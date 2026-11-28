@@ -1,1 +1,5 @@
-# Mark generated/vendored tree-sitter grammars so GitHub Linguist reports TypeScript & Rust accurately\nextensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/** linguist-vendored linguist-generated=true\n
+# Exclude vendored/generated tree-sitter grammars from GitHub Linguist stats
+extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/* linguist-vendored
+extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/*/* linguist-vendored
+extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/*/*/* linguist-vendored
+extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/** linguist-vendored linguist-generated=true
