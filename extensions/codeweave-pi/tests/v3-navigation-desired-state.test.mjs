@@ -42,7 +42,7 @@ test("desired state is pure, deterministic, redacted, and records finalized back
   assert.match(first.desiredStateHash, /^[0-9a-f]{64}$/);
   assert.match(first.rootIdentity, /^[0-9a-f]{64}$/);
   assert.equal(first.lanes.docs.backendVersion, "owned");
-  assert.deepEqual(Object.keys(first.lanes).sort(), ["docs", "graph"], "Core has its own maintenance identity, not an external prepared lane");
+  assert.deepEqual(Object.keys(first.lanes), ["docs"], "Core maintenance is separate and retired graph state is not prepared");
   assert.equal(first.lanes.docs.requested.embeddings, "auto");
   assert.equal(first.lanes.docs.requested.aiSummaries, false);
   assert.equal(desiredStateMatches({ desiredStateHash: first.desiredStateHash, rootIdentity: first.rootIdentity }, first), true);

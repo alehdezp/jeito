@@ -17,6 +17,7 @@ pub(crate) const CAPTURE_TTL: Duration = Duration::from_secs(30);
 pub(crate) enum Collection {
     Symbol { result: SearchResult, candidate_capped: bool, lanes: Option<LaneBundle> },
     Fuzzy { search: FuzzySearch, route: &'static str, lanes: Option<LaneBundle> },
+    File { base: Box<Collection>, file: super::file_context::FileContext },
 }
 
 impl Collection {
@@ -24,18 +25,27 @@ impl Collection {
         match self {
             Self::Symbol { result, .. } => result,
             Self::Fuzzy { search, .. } => &search.result,
+            Self::File { base, .. } => base.result(),
         }
     }
     pub(crate) fn result_mut(&mut self) -> &mut SearchResult {
         match self {
             Self::Symbol { result, .. } => result,
             Self::Fuzzy { search, .. } => &mut search.result,
+            Self::File { base, .. } => base.result_mut(),
         }
     }
     pub(crate) fn lanes(&self) -> Option<&LaneBundle> {
         match self {
             Self::Symbol { lanes, .. } | Self::Fuzzy { lanes, .. } => lanes.as_ref(),
+            Self::File { base, .. } => base.lanes(),
         }
+    }
+    pub(crate) fn file(&self) -> Option<&super::file_context::FileContext> {
+        match self { Self::File { file, .. } => Some(file), _ => None }
+    }
+    pub(crate) fn base(&self) -> &Collection {
+        match self { Self::File { base, .. } => base, _ => self }
     }
 }
 
@@ -73,11 +83,13 @@ impl RankedCapture {
             .saturating_add(matched.def_name.as_ref().map_or(0, String::len))
             .saturating_add(matched.graph_node_id().map_or(0, str::len))
             .saturating_add(matched.syntax_key().map_or(0, |(_, _, kind)| kind.len())));
-        let ranking_bytes = match &collection {
+        let ranking_bytes = match collection.base() {
             Collection::Fuzzy { search, .. } => search.lexical_ranks.len().saturating_mul(std::mem::size_of::<Option<usize>>()),
             Collection::Symbol { .. } => 0,
+            Collection::File { .. } => unreachable!(),
         };
-        let bytes = source_bytes.saturating_add(arguments.to_string().len()).saturating_add(candidate_bytes).saturating_add(ranking_bytes);
+        let bytes = source_bytes.saturating_add(arguments.to_string().len()).saturating_add(candidate_bytes).saturating_add(ranking_bytes)
+            .saturating_add(collection.file().map_or(0, |file| file.bytes()));
         if matches.count() > 20_000 || files > 2048 || bytes > MAX_CAPTURE_BYTES {
             return Err("ranked collection exceeds the 20000-match, 2048-file or 32-MiB retained-source bound".into());
         }

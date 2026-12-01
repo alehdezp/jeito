@@ -1,0 +1,36 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nfailed missing-session.ts: section; phase=preparation; category=section_failure\n  @1 rejected section; Rejected section for missing-session.ts at input line 1: Edit… [excerpt omitted]\nRetry: no retained changes.\n\nRejected section for missing-session.ts at input line 1: Edit rejected: file_not_found; missing-session.ts. Use write({ path, content }) to create new files.\n\nNeeds attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "error",
+  "files": [
+   {
+    "path": "missing-session.ts",
+    "operation": "section",
+    "effect": "not-landed",
+    "status": "failed",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [],
+    "message": "Rejected section for missing-session.ts at input line 1: Edit rejected: file_not_found; missing-session.ts. Use write({ path, content }) to create new files."
+   }
+  ],
+  "changedPaths": [],
+  "refreshPaths": [],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

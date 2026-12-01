@@ -10,13 +10,17 @@ use super::resolve_scope;
 
 #[cfg(test)]
 pub(crate) fn tool_deps(args: &Value, bloom: &Arc<BloomFilterCache>) -> Result<String, String> {
-    tool_deps_output(args, bloom).map(|output| output.text)
+    tool_deps_output(args, bloom, None).map(|output| output.text)
 }
 
 pub(crate) fn tool_deps_output(
     args: &Value,
     bloom: &Arc<BloomFilterCache>,
+    context: Option<&crate::dispatch::OperationContext>,
 ) -> Result<ToolOutput, String> {
+    if let Some(ctx) = context {
+        ctx.check().map_err(|error| error.to_string())?;
+    }
     let path_str = args
         .get("path")
         .and_then(Value::as_str)
@@ -31,8 +35,18 @@ pub(crate) fn tool_deps_output(
         .get("budget")
         .and_then(Value::as_u64)
         .map(|value| value as usize);
-    let result = crate::search::deps::analyze_deps(&path, &scope, bloom)
-        .map_err(|error| error.to_string())?;
+    let admission_root = context
+        .map(|ctx| ctx.root.as_path())
+        .or(root)
+        .unwrap_or(scope.as_path());
+    let sources = crate::search::OperationSources::from_arguments(args, admission_root)?;
+    let result = crate::search::deps::analyze_deps_scoped(
+        &path,
+        &scope,
+        bloom,
+        context,
+        Some(&sources),
+    )?;
     let mut text = scope_warning.unwrap_or_default();
     text.push_str(&crate::search::deps::format_deps(&result, &scope, budget));
     let mut relationships = Vec::new();
@@ -76,9 +90,13 @@ pub(crate) fn tool_deps_output(
                 symbol: None,
             });
         } else {
-            for (_, symbol, line) in &dependent.symbols {
+            for (caller_fn, symbol, line) in &dependent.symbols {
+                let mut from = location(&dependent.path, *line, *line, root, None);
+                if !caller_fn.is_empty() {
+                    from.label = Some(caller_fn.clone());
+                }
                 relationships.push(Relationship {
-                    from: location(&dependent.path, *line, *line, root, None),
+                    from,
                     to: Some(location(&result.target, 1, 1, root, None)),
                     kind: "calls".into(),
                     symbol: Some(symbol.clone()),

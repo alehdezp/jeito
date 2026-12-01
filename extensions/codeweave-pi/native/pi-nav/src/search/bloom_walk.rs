@@ -19,6 +19,7 @@ pub(super) const MAX_FILE_SIZE: u64 = 500_000;
 /// Bloom is probabilistic: a positive may be a false positive. Callers that
 /// need a tighter pre-AST filter (e.g. memchr) should run it on the returned
 /// content before paying for tree-sitter.
+#[cfg(test)]
 pub(super) fn read_with_bloom_check<I, S>(
     path: &Path,
     targets: I,
@@ -37,22 +38,29 @@ pub(super) fn read_with_sources<I, S>(
     sources: Option<&super::OperationSources>,
 ) -> Option<(String, SystemTime)>
 where I: IntoIterator<Item = S>, S: AsRef<str> {
+    if let Some(sources) = sources {
+        if sources.corpus_root().is_some() && !sources.admits_file(path) {
+            return None;
+        }
+    }
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > max_size {
         return None;
     }
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let content = match sources {
-        Some(sources) => sources.read_text(path).ok()?.as_str().to_owned(),
-        None => std::fs::read_to_string(path).ok()?,
-    };
-
+    // Prefilter against bloom using a transient read first so non-matching files
+    // never re-hash corpus policy or bloat `OperationSources` retained-file caps.
+    let probe = std::fs::read_to_string(path).ok()?;
     if !targets
         .into_iter()
-        .any(|t| bloom.contains(path, mtime, &content, t.as_ref()))
+        .any(|t| bloom.contains(path, mtime, &probe, t.as_ref()))
     {
         return None;
     }
+    let content = match sources {
+        Some(sources) => sources.read_text(path).ok()?.as_str().to_owned(),
+        None => probe,
+    };
 
     Some((content, mtime))
 }

@@ -58,6 +58,9 @@ struct Edge {
     line: Option<u32>,
     column: Option<u32>,
     function_reference: bool,
+    // Invocation/value classification is independent of static target binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_binding: Option<&'static str>,
 }
 #[derive(Default)]
 struct Coverage { reasons: BTreeSet<&'static str>, bytes: usize }
@@ -443,8 +446,9 @@ fn induced_edges(nodes: &[ProjectedNode], options: &Options, validated: &Validat
     while let Some(row) = rows.next()? {
         context.check()?;
         if edges.len() == EDGE_LIMIT { coverage.reasons.insert("edge_cap"); break; }
-        let mut edge = Edge { id:row.get(0)?, source:row.get(1)?, target:row.get(2)?, kind:row.get(3)?, line:row.get(4)?, column:row.get(5)?, function_reference:row.get(6)? };
+        let mut edge = Edge { id:row.get(0)?, source:row.get(1)?, target:row.get(2)?, kind:row.get(3)?, line:row.get(4)?, column:row.get(5)?, function_reference:row.get(6)?, target_binding:None };
         if !EDGE_KINDS.contains(&edge.kind.as_str()) { return Err("unsupported indexed edge kind".into()); }
+        if edge.kind == "calls" || edge.function_reference { edge.target_binding = Some("unverified"); }
         let owner = &nodes.iter().find(|node| node.node.id == edge.source).ok_or("induced edge has no source")?.node;
         let (_, text) = validated.content_for(owner)?;
         let valid = edge.line.zip(edge.column).is_some_and(|(line, column)| line.checked_sub(1).and_then(|line| text.lines().nth(line as usize)).is_some_and(|line| valid_column(line, column, false)));

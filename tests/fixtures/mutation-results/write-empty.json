@@ -1,0 +1,93 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[empty-new.txt#E3B0C442]\nCreated empty-new.txt (0 bytes).\nSyntax: no advisory returned (not a complete diagnostic check).\nPreview omitted: no content rows. A hash alone does not authorize unseen source rows."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "empty-new.txt",
+    "operation": "create",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 0
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": false,
+     "before": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     },
+     "after": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 0,
+     "retention": "complete",
+     "groups": [],
+     "writtenRows": [],
+     "writtenRetained": 0,
+     "writtenRetention": "unavailable",
+     "writtenReason": "no-written-rows",
+     "totalGroups": 0,
+     "added": 0,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "hash": "E3B0C442"
+   }
+  ],
+  "changedPaths": [
+   "empty-new.txt"
+  ],
+  "refreshPaths": [
+   "empty-new.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

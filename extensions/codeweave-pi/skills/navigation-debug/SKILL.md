@@ -2,6 +2,7 @@
 name: navigation-debug
 description: Diagnose jeito codeweave-pi during real work in another repository. Capture session/root/scope identity, tool interpretation, native/backend parity, source authority, edit/lifecycle/process failures, and produce one compact regression card. Read-only by default; use navigation-setup only after an approved repair.
 disable-model-invocation: true
+updated: "2026-11-02 13Z"
 ---
 
 # Navigation Debug
@@ -52,7 +53,7 @@ Inspect the actual nested-root result. A path passed by the user is a clue; a co
 
 If the behavior appears after an extension edit/reload, distinguish source state from the handlers/schema already mounted in the current Pi process. A stale loaded session can continue running old lifecycle hooks.
 
-If the loaded package root no longer exists or its source digest changed after process load, classify **loaded-runtime-stale** before project-root or backend diagnosis. Record the loaded package root/version/native target from the runtime warning, stop in-process repair, and hand off to root `jeito-setup` for settings/registration inspection after Pi stops. If the package is current but `.pi-navigation.json` contains an unavailable former absolute command, classify **project-config-stale** and compare doctor `commandIdentity.configured` with `effective`; queries may remain usable through the current owned runtime. If no codeweave-pi copy loads because Pi registration itself points to a missing checkout, this skill cannot run—root setup owns **registration-path-missing**. More than one registered source exposing the same resources is **duplicate-registration** and must be resolved before restart.
+Diagnose the failing operation rather than treating loaded-source drift as a session-wide stop condition. A changed or missing source path is diagnostic information, not proof of broken registration or a reason to rerun setup. Check the actual failing artifact, import or capability; do not infer that already-loaded code includes later source edits. If `.pi-navigation.json` contains an unavailable former absolute command, classify **project-config-stale** and compare doctor `commandIdentity.configured` with `effective`; queries may remain usable through the current owned runtime. If Pi registration itself points to a missing checkout and prevents loading, root setup owns **registration-path-missing**. More than one registered source exposing the same resources is **duplicate-registration**. Registration changes still require approval.
 
 ## Step 2 — reproduce one user task
 
@@ -79,7 +80,7 @@ Choose one primary class:
 1. **Agent misuse** — wrong evidence class, invalid query shape, ignored diagnostics, premature boundary collapse.
 2. **Schema/runtime guidance** — parameter meaning or local recovery is unclear; mounted schema may be stale.
 3. **Renderer/native-output degradation** — backend evidence exists but fields/order/diagnostics/source are lost or misleading.
-4. **Graphify health/freshness** — wrong seed, ambiguous node, missing/old graph, degraded refresh, last-good artifact behavior.
+4. **Graphify (retired)** — a retired map/path/explain or provision request is denied; verify it never activates, provisions, refreshes, migrates or deletes a store, and that the existing graph stays untouched and `graphify-out` corpus exclusions persist.
 5. **Indexed code lane** — package payload missing/stale, consent disabled (`architecture.enabled/autoPrepare`, scope), root not admitted, maintenance child failed or interrupted, or a missing relationship despite prepared graph evidence.
 6. **QMD docs lifecycle** — wrong root/index identity, pi-nav projection failure, pending/coalesced refresh, scope pollution, vector-health mismatch, stale selector, or reconciliation omission.
 7. **Exact normalization** — grep content-vs-regex, find fragment/filename glob, path with spaces, presentation truncation.
@@ -97,18 +98,16 @@ Do not call a surprising result a defect until the test setup, target identity, 
 
 Compare the public output with the backend/artifact that owns the claim. Preserve raw evidence outside canonical docs and redact secrets.
 
-### Graphify
+### Graphify (retired)
 
-Inspect:
+Graphify cross-domain maps are retired. Instead of inspecting a live lane, confirm the refusal contract:
 
-- configured `graphPath` and refresh status;
-- graph mtime/last rich-update report;
-- actual start-node resolution;
-- direct node/edge/path result for the same identities;
-- whether the last good graph is usable despite a failed refresh.
+- a retired map/path/explain, provision or refresh request is refused with a diagnostics-only report;
+- nothing activates, provisions, refreshes, migrates or deletes an existing Graphify store;
+- legacy `graphPath`/provider preferences are diagnosed as refused and left byte-identical;
+- older graphify-out and retired-store corpus exclusions persist so old stores never become searchable source.
 
-Graphify and indexed Core relationships may lag. Check each owner's published identity; bundled pi-nav exact queries certify source independently of graph freshness.
-
+Only indexed Core relationships and QMD are live lanes; bundled pi-nav exact queries still certify source independently of graph freshness.
 ### Core (indexed code lane)
 
 Inspect, read-only:
@@ -117,7 +116,7 @@ Inspect, read-only:
 node scripts/pi-nav-build.mjs check-core --json
 ```
 
-Run from the codeweave-pi package root. This checks shipped assets without fetching, compiling or repairing. Verify the payload (maintenance runtime, grammars, pinned code model), the reported indexed preparation status, consent (`architecture.enabled/autoPrepare` and scope), and `maintenance-status.json` under `storage.indexRoot/codegraph/<root-hash>` (default index root `~/.pi/navigation/indexes`). Compare public relationships with direct prepared output, including edges, diagnostics, qualification, page windows and generation identity.
+Run from the codeweave-pi package root. This checks shipped assets and the pinned encoder without fetching, compiling or repairing; it does **not** report a project's prepared-index status. Separately inspect consent (`architecture.enabled/autoPrepare` and scope) and `maintenance-status.json` under `storage.indexRoot/codegraph/<root-hash>` (default index root `~/.pi/navigation/indexes`). Compare a registered query's validated `indexedRunId` with the shared publication, then inspect relationships, diagnostics and page coverage. A session's busy/unavailable preparation attempt does not invalidate a ready shared run; a successful shared query needs no store repair. See [setup's repair decision tree](../../docs/setup.md#repair-decision-tree) before proposing any recovery.
 
 Failed or interrupted maintenance stays unavailable; automatic recovery is not implemented. Independently supported live queries remain useful, but an unavailable graph is not a zero-relationship result. Retired CRG stores are never read, adopted, migrated or deleted; `.code-review-graph` presence is neither current lane health nor a repair target. Missing prepared tests are not proof tests do not exist.
 
@@ -176,7 +175,7 @@ For edit failures separate:
 - path/symlink/destination/file-operation guard;
 - `staging_failed`, `changed_after_preflight`, `commit_failed`, rollback-incomplete paths.
 
-A rejected edit must leave bytes unchanged. A successful edit's fresh hash and coordinate manifest are the next authority; no automatic confirmation read is required.
+A rejected operation does not land; other operations or files can still land. A successful edit's fresh hash, ledger and complete displayed or authored rows support continuation; no automatic confirmation read is required.
 
 ### Lifecycle/process performance
 
@@ -217,13 +216,13 @@ Never add APPEND text to compensate for a fixable product defect. Never add cano
 Name one smallest test and fixture. Examples:
 
 - renderer/native field loss → `v3-gcformat-output` or owning tool test;
-- trace mapping → `v3-trace-guardrails`;
+- Grep connected evidence and File direction → `v3-analysis-project`, `v3-grep-cap-fallback`, or the owning focused Grep test;
 - QMD projection/lifecycle/current-selector behavior → `v3-qmd-docs-search`, `v3-qmd-docs-refresh`, `v3-navigation-freshen`, `v3-clean-break-navigation`;
 - live authority → `v3-live-source-authority`;
 - edit/recovery/block/transaction → `v3-hashline-read-edit`, `v3-edit-recovery`, `v3-edit-repair`, `v3-structural-block-resolver`;
 - lifecycle/loaded state → `v3-loaded-tools`, `v3-agent-session-loaded`;
 - main-thread docs health → focused doctor/config QMD readiness tests.
-- Core payload/provisioning → `v3-navigation-provision`, `v3-backend-registry`; indexed admission/maintenance → `v3-candidate-analysis-lifecycle`, `v3-prepared-mutation`;
+- Core payload/provisioning → `v3-backend-registry`; indexed admission/maintenance → `v3-candidate-analysis-lifecycle` and focused Core tests;
 
 Run the focused test only after the root cause is proven. Escalate based on blast radius.
 

@@ -1,11 +1,26 @@
 import assert from "node:assert/strict";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import fg from "fast-glob";
 
+async function walkFiles(baseDir, relDir, ext) {
+  const results = [];
+  const dir = path.join(baseDir, relDir);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  for (const entry of entries) {
+    const rel = `${relDir}/${entry.name}`;
+    if (entry.isDirectory()) results.push(...await walkFiles(baseDir, rel, ext));
+    else if (entry.isFile() && entry.name.endsWith(ext)) results.push(rel);
+  }
+  return results;
+}
 import { backendCapability, listBackendCapabilities } from "../src/core/backend-registry.ts";
 import { resolvePreparedLane } from "../src/core/navigation-config.ts";
 
@@ -13,16 +28,16 @@ const root = path.resolve(new URL("..", import.meta.url).pathname);
 
 test("production readiness docs avoid removed backends and name clean-break surface", async () => {
   const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
-  assert.match(readme, /explore.*trace.*docs_search/s);
+  assert.match(readme, /Ranked Grep[\s\S]*docs_search|`grep`[\s\S]*`docs_search`/i);
   assert.match(readme, /Graphify|code-review-graph|QMD|pi-nav/);
   assert.doesNotMatch(readme, /Codanna.*approved|Semble.*approved/i);
 });
 
 test("production readiness backend registry is approved clean-break set only", () => {
-  assert.deepEqual(new Set(listBackendCapabilities().map(row => row.id)), new Set(["qmd", "graphify"]));
-  assert.equal(backendCapability("crg"), undefined, "the retired CRG architecture backend must not remain in the public registry");
-  assert.equal(backendCapability("codanna"), undefined);
-  assert.equal(backendCapability("semble"), undefined);
+  assert.deepEqual(new Set(listBackendCapabilities().map(row => row.id)), new Set(["qmd"]));
+  for (const retired of ["graphify", "crg", "codanna", "semble"]) {
+    assert.throws(() => backendCapability(retired), /retired or unknown/i, `${retired} cannot remain a live backend`);
+  }
 });
 
 test("retired architecture lane refuses before any store mutation or command", async () => {
@@ -46,7 +61,12 @@ test("retired architecture lane refuses before any store mutation or command", a
 
 test("active runtime owners contain no superseded distribution route", async () => {
   const canonical = ["README.md", "AGENTS.md", "docs/README.md", "docs/harness-doctrine.md", "docs/automatic-workflow.md", "docs/evidence.md", "docs/tool-operating-reference.md", "docs/current-truth.md", "docs/setup.md", "docs/evaluation-workflow.md"];
-  const discovered = await fg(["src/**/*.ts", "scripts/**/*.mjs", "tests/**/*.mjs", "skills/**/*.md"], { cwd: root, onlyFiles: true });
+  const discovered = (await Promise.all([
+    walkFiles(root, "src", ".ts"),
+    walkFiles(root, "scripts", ".mjs"),
+    walkFiles(root, "tests", ".mjs"),
+    walkFiles(root, "skills", ".md"),
+  ])).flat();
   const forbidden = /PI_NAV_OWNED_ROOT|runtime-state\.json|crg-py3|graphify-py3|supplementalWheels|requiresBinaryWheels|releaseFingerprint|binary-wheel provisioning|independent versioned/;
   const staleDocs = /lock hashes|patched-wheel identity|hash-locked dependenc|fingerprinted (?:root|runtime)|runtime fingerprint|Python lock generation/;
   const violations = [];
@@ -70,7 +90,11 @@ test("active runtime owners expose no CRG executable import or provisioning", as
     /^\s*(?:import|from)\s+code_review_graph\b/m,
     /\b(?:exec|execFile|execFileSync|execSync|spawn|spawnSync)\s*\([^)]{0,200}["'`][^"'`]*(?:crg-adapter|crg-check|crg-architecture-wrapper|crg-wrapper|code-review-graph)[^"'`]*["'`]/i,
   ];
-  const sources = await fg(["index.ts", "src/**/*.ts", "scripts/**/*.mjs"], { cwd: root, onlyFiles: true });
+  const sources = [
+    ...(existsSync(path.join(root, "index.ts")) ? ["index.ts"] : []),
+    ...await walkFiles(root, "src", ".ts"),
+    ...await walkFiles(root, "scripts", ".mjs"),
+  ];
   const violations = [];
   for (const relative of sources) {
     const text = await readFile(path.join(root, relative), "utf8");

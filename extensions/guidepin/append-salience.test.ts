@@ -1,60 +1,61 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
-  GOAL_REMINDER,
+  DUPLICATE_SPIN_ENTRY_TYPE,
+  DUPLICATE_SPIN_REMINDER,
+  INPUT_REMINDER,
+  INVERT_ENTRY_TYPE,
   MAX_REMINDER_TOKENS,
   REFRESH_ENTRY_TYPE,
+  START_OFFSET,
+  TOKEN_INTERVAL,
+  TWO_STRIKE_INVERT_REMINDER,
   activeEntryStart,
   buildReminderCapsule,
   collectSessionMetrics,
+  createDuplicateSpinTracker,
+  createTwoStrikeTracker,
   estimateStringTokens,
+  extractEditedPaths,
+  isBashFailure,
+  isTestFilePath,
   latestRefreshBucket,
   tokenBucket,
 } from "./append-salience.ts";
-import promptRuntime, { partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
+import promptRuntime, { LENS_ENTRY_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
+import { COMPLETION_CLAIM_GATE_ENTRY_TYPE } from "./completion-claim-gate.ts";
 
-const appendFixture = `# Prompt\n\n## 2. Judge independently\n\n### Think like the partner\n\n- Preserve useful skepticism.\n\n### Establish what is true\nDO NOT COPY THIS SECTION\n\n## At every stop\n\n- Serve the stated goal.\n- Keep evidence current.\n\n⟡ Partner — fixture footer`;
+const appendFixture = "HOST APPEND MUST NOT BE COPIED INTO A REMINDER";
 
-test("builds a bounded non-steering capsule from current APPEND sections", () => {
-  const capsule = buildReminderCapsule(appendFixture);
-  assert.match(capsule, /not a new task/i);
-  assert.match(capsule, /not new intent or permission/i);
-  assert.match(capsule, /Preserve useful skepticism/);
-  assert.match(capsule, /Serve the stated goal/);
-  assert.ok(capsule.includes(GOAL_REMINDER));
-  assert.doesNotMatch(capsule, /DO NOT COPY|fixture footer/);
+test("authored reminders retain distinct roles, 120K cadence constants, and 4 StateHarness records", () => {
+  assert.equal(TOKEN_INTERVAL, 120_000);
+  assert.equal(START_OFFSET, 120_000);
+  const capsule = buildReminderCapsule();
+  assert.match(INPUT_REMINDER, /^⟡ Partner — not executor\./);
+  assert.ok(estimateStringTokens(INPUT_REMINDER) <= 100, "exported totem must stay compact");
+  assert.match(capsule, /not a new task, intent, or permission/);
+  assert.match(capsule, /Real Outcome & Hypothesis/);
+  assert.match(capsule, /Co-Change \/ Blast-Radius Map/);
+  assert.match(capsule, /Broken Premises & Triggered Preferences/);
+  assert.match(capsule, /Rejected Approaches \(& Why\) \+ Open objectives:/);
+  assert.match(capsule, /compress/);
+  assert.ok(!capsule.includes(INPUT_REMINDER));
   assert.ok(estimateStringTokens(capsule) <= MAX_REMINDER_TOKENS);
+  assert.equal(
+    TWO_STRIKE_INVERT_REMINDER,
+    "[2-strike-invert] Two failed attempts on the same target. Stop patching — isolate and test the shared premise with a minimal check before attempt #3.",
+  );
 });
 
-test("the repository prompt contributes current guidance without obsolete selectors", () => {
-  const source = readFileSync(new URL("../../config/APPEND_SYSTEM.md", import.meta.url), "utf8");
-  const capsule = buildReminderCapsule(source);
-  assert.match(capsule, /Assess independently/);
-  assert.match(capsule, /Keep reasoning freedom broad and mutation authority narrow/);
-  assert.ok(capsule.includes(GOAL_REMINDER));
-  assert.doesNotMatch(capsule, /measured 3%|Critical anchors|4\. \*\*Decide\*\*/);
-  assert.ok(estimateStringTokens(capsule) <= MAX_REMINDER_TOKENS);
-});
-
-test("oversized or unfamiliar APPEND preserves the complete non-steering and goal core", () => {
-  const oversized = `### Think like the partner\n${"extra guidance ".repeat(1000)}\n\n## At every stop\n- ${"extra anchor ".repeat(1000)}`;
-  const fallback = buildReminderCapsule(oversized);
-  assert.equal(fallback, buildReminderCapsule("unfamiliar host prompt"));
-  assert.match(fallback, /not a new task/i);
-  assert.match(fallback, /not new intent or permission/i);
-  assert.ok(fallback.includes(GOAL_REMINDER));
-  assert.ok(estimateStringTokens(fallback) <= MAX_REMINDER_TOKENS);
-  assert.throws(() => buildReminderCapsule(oversized, 1), /exceeds 1/);
-});
-
-test("goal reminders reinforce interpretation without requesting record maintenance", () => {
-  assert.match(GOAL_REMINDER, /intended outcome/);
-  assert.match(GOAL_REMINDER, /revise a mistaken framing proactively/);
-  assert.match(GOAL_REMINDER, /not a request to update them/);
-  assert.doesNotMatch(GOAL_REMINDER, /goal\.md|work\.md|decisions\.md|Reconcile affected state/);
-  assert.match(buildReminderCapsule(appendFixture), /does not request file maintenance/);
+test("periodic reminder refuses truncation of its complete contract", () => {
+  const capsule = buildReminderCapsule();
+  assert.ok(capsule.startsWith("<append-salience-refresh>"));
+  assert.ok(capsule.endsWith("</append-salience-refresh>"));
+  assert.throws(() => buildReminderCapsule(1), /exceeds 1/);
 });
 
 test("counts active tokens and tool results across the last compaction boundary", () => {
@@ -72,23 +73,41 @@ test("counts active tokens and tool results across the last compaction boundary"
   assert.ok(metrics.rawTokens > 0);
 });
 
-test("uses token buckets and branch-local refresh entries to suppress repeats", () => {
-  assert.equal(tokenBucket(49_999), 0);
-  assert.equal(tokenBucket(50_000), 1);
-  assert.equal(tokenBucket(79_999), 1);
-  assert.equal(tokenBucket(80_000), 2);
-  assert.equal(tokenBucket(110_000), 3);
+test("120k thresholds and branch-local token positions suppress repeats", () => {
+  for (const [tokens, expected] of [
+    [0, 0],
+    [119_999, 0],
+    [120_000, 1],
+    [239_999, 1],
+    [240_000, 2],
+    [359_999, 2],
+    [360_000, 3],
+  ]) {
+    assert.equal(tokenBucket(tokens), expected, `tokens=${tokens}`);
+  }
+  for (const invalid of [NaN, Infinity, -1]) assert.equal(tokenBucket(invalid), 0);
+
   const entries = [
-    { type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "a", bucket: 1 } },
-    { type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "b", bucket: 3 } },
-    { type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "a", bucket: 2 } },
+    { type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "a", bucket: 1, contextTokens: 120_000 } },
+    { type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "b", bucket: 3, contextTokens: 360_000 } },
+    { type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "a", bucket: 2, contextTokens: 240_000 } },
   ];
   assert.equal(latestRefreshBucket(entries, "a"), 2);
   assert.equal(latestRefreshBucket(entries, "b"), 3);
   assert.equal(latestRefreshBucket(entries, "missing"), 0);
 });
 
-function setupHarness() {
+test("legacy 30k markers translate cleanly into 120k buckets", () => {
+  const marker = (data: Record<string, unknown>) => [{ type: "custom", customType: REFRESH_ENTRY_TYPE, data: { compactionId: "a", ...data } }];
+  // Legacy bucket 1 = 50k (<120k -> 0), bucket 4 = 140k (bucket 1), bucket 8 = 260k (bucket 2).
+  assert.equal(latestRefreshBucket(marker({ bucket: 1 }), "a"), 0);
+  assert.equal(latestRefreshBucket(marker({ bucket: 4 }), "a"), 1);
+  assert.equal(latestRefreshBucket(marker({ bucket: 8 }), "a"), 2);
+  assert.equal(latestRefreshBucket(marker({ bucket: 99, contextTokens: 120_000 }), "a"), 1);
+  assert.equal(latestRefreshBucket(marker({ bucket: NaN, contextTokens: Infinity }), "a"), 0);
+});
+
+function setupHarness(initialTokens = 10_000) {
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const commands: string[] = [];
   const appended: Array<{ customType: string; data: any }> = [];
@@ -114,7 +133,7 @@ function setupHarness() {
   promptRuntime(pi as never);
 
   const ctx: any = {
-    getContextUsage: () => ({ tokens: 100_000, percent: 25 }),
+    getContextUsage: () => ({ tokens: initialTokens, percent: 10 }),
     getSystemPrompt: () => "native-base-prompt",
     sessionManager: { getBranch: () => entries },
     ui: { notify: (message: string) => notices.push(message) },
@@ -123,111 +142,1123 @@ function setupHarness() {
   return { handlers, commands, appended, entries, notices, renderers, ctx };
 }
 
-test("registers only the persistent message hook and zero commands", () => {
-  const { handlers, commands } = setupHarness();
-  assert.deepEqual([...handlers.keys()], ["before_agent_start"]);
-  assert.equal(commands.length, 0);
-});
-
-test("refresh persists a bounded non-steering message once per bucket without overriding system instructions", async () => {
-  const { handlers, appended, notices, ctx } = setupHarness();
-  const before = handlers.get("before_agent_start")!;
-  const event = { prompt: "question", systemPrompt: "native-base-prompt", systemPromptOptions: { appendSystemPrompt: appendFixture } };
-  const first = await before(event, ctx);
-  assert.equal(first.systemPrompt, undefined);
-  assert.match(first.message.content, /<append-salience-refresh>/);
-  assert.match(first.message.content, /not a new task/i);
-  assert.equal(first.message.display, false);
-  assert.equal(appended.filter(e => e.customType === REFRESH_ENTRY_TYPE).length, 1);
-  assert.equal(appended.at(-1)!.data.bucket, 2);
-  assert.match(notices.at(-1)!, /salience refresh/);
-  const originalContent = first.message.content;
-  const repeat = await before(event, ctx);
-  assert.doesNotMatch(repeat.message.content, /append-salience-refresh/);
-  assert.ok(repeat.message.content.includes(GOAL_REMINDER));
-  assert.equal(first.message.content, originalContent);
-  ctx.getContextUsage = () => ({ tokens: 150_000 });
-  const third = await before(event, ctx);
-  assert.match(third.message.content, /append-salience-refresh/);
-  assert.equal(appended.at(-1)!.data.bucket, 4);
-  ctx.getContextUsage = () => ({ tokens: 10_000 });
-  const early = await before(event, ctx);
-  assert.doesNotMatch(early.message.content, /append-salience-refresh/);
-  assert.equal(appended.filter(e => e.customType === REFRESH_ENTRY_TYPE).length, 2);
-});
-
-test("lens is stored separately from user input, skips steering, and deduplicates explicit reminders", async () => {
-  const { handlers, appended, ctx } = setupHarness();
-  ctx.getContextUsage = () => ({ tokens: 1000 });
-  const before = handlers.get("before_agent_start")!;
-  const event = { prompt: "my prompt", systemPrompt: "unchanged" };
-  const result = await before(event, ctx);
-  assert.match(result.message.content, /^⟡ Partner/);
-  assert.equal(result.message.content.split(GOAL_REMINDER).length - 1, 1);
-  assert.equal(result.systemPrompt, undefined);
-  assert.equal(event.prompt, "my prompt");
-  for (const prompt of ["/steer focus on X", "steer: focus on X", result.message.content]) {
-    assert.equal(await before({ ...event, prompt }, ctx), undefined);
+async function withEnv(key: string, value: string | undefined, fn: () => Promise<void> | void) {
+  const previous = process.env[key];
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+  try {
+    await fn();
+  } finally {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
   }
-  assert.equal(appended.length, 1);
+}
+
+test("registers factual inflection + prompt + completion-gate hooks, no provider mutation hook, and /prompt command", () => {
+  const { handlers, commands, renderers } = setupHarness();
+  assert.deepEqual(
+    [...handlers.keys()].sort(),
+    [
+      "agent_end",
+      "agent_settled",
+      "before_agent_start",
+      "session_before_compact",
+      "session_compact",
+      "session_compact_failed",
+      "session_start",
+      "tool_result",
+    ],
+  );
+  assert.equal(handlers.has("before_provider_request"), false);
+  assert.deepEqual(commands, ["prompt"]);
+  assert.deepEqual(renderers.map((r) => r.customType).sort(), [
+    REFRESH_ENTRY_TYPE,
+    INVERT_ENTRY_TYPE,
+    DUPLICATE_SPIN_ENTRY_TYPE,
+    COMPLETION_CLAIM_GATE_ENTRY_TYPE,
+    LENS_ENTRY_TYPE,
+  ].sort());
+  assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
+  assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
+  assert.equal(partnerMarkerLabel(INVERT_ENTRY_TYPE), "⟡ 2-strike invert");
+  assert.equal(partnerMarkerLabel(COMPLETION_CLAIM_GATE_ENTRY_TYPE), "⟡ Completion-claim gate");
+  assert.equal(partnerMarkerLine(INVERT_ENTRY_TYPE), "\x1b[95m⟡ 2-strike invert\x1b[0m");
 });
 
-test("same-model restart preserves cadence and compaction creates an explicit new reminder boundary", async () => {
-  const original = setupHarness();
-  const event = { prompt: "question", systemPrompt: "fixed", systemPromptOptions: { appendSystemPrompt: appendFixture } };
-  const first = await original.handlers.get("before_agent_start")!(event, original.ctx);
-  const persistedContent = first.message.content;
-  const restarted = setupHarness();
-  restarted.entries.push(...structuredClone(original.entries));
-  const resumed = await restarted.handlers.get("before_agent_start")!(event, restarted.ctx);
-  assert.doesNotMatch(resumed.message.content, /append-salience-refresh/);
-  restarted.entries.push({ type: "compaction", id: "new-boundary" });
-  const compacted = await restarted.handlers.get("before_agent_start")!(event, restarted.ctx);
-  assert.match(compacted.message.content, /append-salience-refresh/);
-  assert.equal(restarted.appended.at(-1)!.data.compactionId, "new-boundary");
-  assert.equal(first.message.content, persistedContent);
-  assert.equal(compacted.systemPrompt, undefined);
+test("ordinary turns below 120K emit zero per-turn banner by default (kills banner blindness)", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, appended, ctx } = setupHarness(25_000);
+    const before = handlers.get("before_agent_start")!;
+    const result = await before({ prompt: "fix typo on line 12", systemPrompt: "fixed" }, ctx);
+    assert.equal(result, undefined);
+    assert.equal(appended.length, 0);
+  });
 });
 
-test("markers retain the two borderless labels and stamp once per inserted reminder", async () => {
-  const { handlers, renderers, appended, ctx } = setupHarness();
-  assert.deepEqual(renderers.map(r => r.customType).sort(), ["append-salience-refresh", "harness-partner-lens"]);
-  for (const r of renderers) assert.ok(r.render({ customType: r.customType }, {}, {}));
-  assert.equal(partnerMarkerLine("harness-partner-lens"), "\x1b[95m⟡ Partner lens\x1b[0m");
-  assert.equal(partnerMarkerLine("append-salience-refresh"), "\x1b[95m⟡ Partner refresh\x1b[0m");
-  await handlers.get("before_agent_start")!({ prompt: "question", systemPromptOptions: { appendSystemPrompt: appendFixture } }, ctx);
-  assert.equal(appended.filter(e => e.customType === "harness-partner-lens").length, 1);
-  assert.equal(appended.filter(e => e.customType === REFRESH_ENTRY_TYPE).length, 1);
-  assert.equal(handlers.has("before_provider_request"), false, "tool continuations must not rewrite or restamp reminders");
+test("JEITO_PER_TURN_TOTEM=1 explicitly opts into per-turn INPUT_REMINDER while skipping steers and automated wakes", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", "1", async () => {
+    const { handlers, appended, ctx } = setupHarness(1_000);
+    const before = handlers.get("before_agent_start")!;
+    const event = { prompt: "my prompt", systemPrompt: "unchanged" };
+    const result = await before(event, ctx);
+    assert.equal(result.message.content, INPUT_REMINDER);
+    assert.equal(result.message.customType, LENS_ENTRY_TYPE);
+    assert.equal(result.systemPrompt, undefined);
+    assert.equal(event.prompt, "my prompt");
+
+    for (const skipped of [
+      "/steer focus on X",
+      "steer: focus on X",
+      result.message.content,
+      'Sub-agent "worker-1" completed (12s).\n\n<subagent_report from="worker-1" kind="result">done</subagent_report>',
+      "Continue from where you left off. The previous attempt was cut off by a stalled provider stream; do not repeat work that is already complete.",
+    ]) {
+      assert.equal(await before({ ...event, prompt: skipped }, ctx), undefined);
+    }
+    assert.equal(appended.length, 1);
+  });
 });
 
-// Rebuild every request from persisted messages, as Pi does. Testing a second
-// mutation of the already-decorated payload would hide the historical rewrite.
-test("cache prefix survives new user and asynchronous custom messages", async () => {
-  const { handlers, ctx } = setupHarness();
-  ctx.getContextUsage = () => ({ tokens: 1000 });
-  const start = await handlers.get("before_agent_start")!({ prompt: "first", systemPrompt: "fixed" }, ctx);
-  const history: any[] = [{ role: "user", content: "first" }];
-  if (start?.message) history.push({ role: "user", content: start.message.content });
-  const request = () => {
-    const payload = { instructions: start?.systemPrompt ?? "fixed", input: structuredClone(history) };
-    return handlers.get("before_provider_request")?.({ payload }, ctx) ?? payload;
-  };
-  const first = request();
-  assert.match(JSON.stringify(first), /⟡ Partner/);
-  history.push({ type: "function_call_output", call_id: "test", output: "ok" });
-  assert.deepEqual(request().input.slice(0, first.input.length), first.input);
-  // Pi converts both human input and custom subagent-result messages to user.
-  history.push({ role: "user", content: "asynchronous subagent result" });
-  assert.deepEqual(request().input.slice(0, first.input.length), first.input);
+test("crossing 120K/240K tokens emits zero unsolicited StateHarness sermons by default", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    await withEnv("JEITO_PERIODIC_REFRESH", undefined, async () => {
+      const { handlers, appended, notices, ctx } = setupHarness(120_000);
+      const before = handlers.get("before_agent_start")!;
+      assert.equal(await before({ prompt: "question", systemPrompt: "fixed" }, ctx), undefined);
+      ctx.getContextUsage = () => ({ tokens: 260_000 });
+      assert.equal(await before({ prompt: "next question", systemPrompt: "fixed" }, ctx), undefined);
+      assert.equal(appended.length, 0);
+      assert.equal(notices.length, 0);
+    });
+  });
 });
 
-test("cache prefix keeps system instructions fixed at refresh boundaries", async () => {
-  const { handlers, ctx } = setupHarness();
-  const event = { prompt: "next", systemPrompt: "fixed", systemPromptOptions: { appendSystemPrompt: appendFixture } };
-  const first = await handlers.get("before_agent_start")!(event, ctx);
-  const second = await handlers.get("before_agent_start")!(event, ctx);
-  assert.equal(first?.systemPrompt ?? event.systemPrompt, event.systemPrompt);
-  assert.equal(second?.systemPrompt ?? event.systemPrompt, event.systemPrompt);
-  assert.match(first?.message?.content ?? "", /append-salience-refresh/);
+test("JEITO_PERIODIC_REFRESH=1 opts into 120K StateHarness checkpoint once per bucket, survives restart, and resets across compaction", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    await withEnv("JEITO_PERIODIC_REFRESH", "1", async () => {
+      const original = setupHarness(120_000);
+      const before = original.handlers.get("before_agent_start")!;
+      const event = { prompt: "question", systemPrompt: "fixed", systemPromptOptions: { appendSystemPrompt: appendFixture } };
+
+      const first = await before(event, original.ctx);
+      assert.equal(first.systemPrompt, undefined);
+      assert.equal(first.message.customType, REFRESH_ENTRY_TYPE);
+      assert.equal(first.message.content, buildReminderCapsule());
+      assert.equal(first.message.display, false);
+      assert.equal(original.appended.at(-1)!.data.bucket, 1);
+      assert.match(original.notices.at(-1)!, /StateHarness checkpoint.*120k cadence/);
+
+      // Same bucket -> silent
+      assert.equal(await before(event, original.ctx), undefined);
+
+      // Next bucket at 240K -> fires once
+      original.ctx.getContextUsage = () => ({ tokens: 240_000 });
+      const second = await before(event, original.ctx);
+      assert.equal(second.message.content, buildReminderCapsule());
+      assert.equal(original.appended.at(-1)!.data.bucket, 2);
+
+      // Jump to 380K -> single checkpoint at bucket 3
+      original.ctx.getContextUsage = () => ({ tokens: 380_000 });
+      const jump = await before(event, original.ctx);
+      assert.equal(jump.message.content.split("<append-salience-refresh>").length - 1, 1);
+      assert.equal(original.appended.at(-1)!.data.bucket, 3);
+
+      // Restart preserves bucket state; compaction opens a new boundary
+      const restarted = setupHarness(380_000);
+      restarted.entries.push(...structuredClone(original.entries));
+      const rBefore = restarted.handlers.get("before_agent_start")!;
+      assert.equal(await rBefore(event, restarted.ctx), undefined);
+      restarted.entries.push({ type: "compaction", id: "new-boundary" });
+      const compacted = await rBefore(event, restarted.ctx);
+      assert.equal(compacted.message.content, buildReminderCapsule());
+      assert.equal(restarted.appended.at(-1)!.data.compactionId, "new-boundary");
+    });
+  });
+});
+
+test("unavailable context usage falls back to active-entry estimates when JEITO_PERIODIC_REFRESH=1", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    await withEnv("JEITO_PERIODIC_REFRESH", "1", async () => {
+      for (const tokens of [undefined, NaN, Infinity, -1]) {
+        const { handlers, entries, ctx } = setupHarness(0);
+        ctx.getContextUsage = () => ({ tokens });
+        // ~125k estimated tokens (500_000 chars / 4)
+        entries.push({ type: "message", message: { role: "user", content: "x".repeat(500_000) } });
+        const result = await handlers.get("before_agent_start")!({ prompt: "question" }, ctx);
+        assert.match(result.message.content, /<append-salience-refresh>/);
+      }
+    });
+  });
+});
+
+test("Jacobi 2-strike invert fires once on the 2nd failed post-edit fix attempt and clears on pass, clean lsp_validate, fingerprint change, or new objective", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, appended, ctx } = setupHarness(10_000);
+    const before = handlers.get("before_agent_start")!;
+    const onToolResult = handlers.get("tool_result")!;
+
+    await before({ prompt: "fix test suite" }, ctx);
+
+    // Attempt #1: Edit 1 + first observed failure arms fingerprint F (Strike 1 -> still silent)
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/auth.ts" }, content: [{ type: "text", text: "try 1" }], isError: false }, ctx), undefined);
+    assert.equal(
+      onToolResult({
+        toolName: "bash",
+        input: { command: "npm test" },
+        content: [{ type: "text", text: "AssertionError: expected 200 to equal 401 at src/auth.ts:12:4 (14.2ms)" }],
+        details: { exitCode: 1 },
+        isError: true,
+      }, ctx),
+      undefined,
+    );
+
+    // Read-only git status exit 0 must NOT clear active error state; re-running test without editing must NOT count as Strike 2
+    assert.equal(
+      onToolResult({ toolName: "bash", input: { command: "git status" }, content: [{ type: "text", text: "M src/auth.ts" }], details: { exitCode: 0 }, isError: false }, ctx),
+      undefined,
+    );
+    assert.equal(
+      onToolResult({
+        toolName: "bash",
+        input: { command: "npm test -- --verbose" },
+        content: [{ type: "text", text: "AssertionError: expected 200 to equal 401 at src/auth.ts:12:4 (19.1ms)" }],
+        details: { exitCode: 1 },
+        isError: true,
+      }, ctx),
+      undefined,
+    );
+
+    // Attempt #2: Edit 2 + same failure fingerprint (shifted line & duration jitter) -> Strike 2 fires ONCE and preserves structuredContent
+    assert.equal(onToolResult({ toolName: "write", input: { path: "src/helper.ts" }, content: [{ type: "text", text: "try 2" }], isError: false }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "read", content: [{ type: "text", text: "src" }], isError: false }, ctx), undefined);
+    const structured = { exitCode: 1, isError: true, output: "AssertionError: expected 200 to equal 401 at src/auth.ts:19:4 (9.1ms)" };
+    const hit = onToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: structured.output }],
+      structuredContent: structured,
+      isError: true,
+    }, ctx);
+    assert.ok(hit, "2nd failed post-edit attempt must fire [2-strike-invert] immediately, not wait for a 3rd");
+    assert.equal(hit.structuredContent, structured);
+    assert.equal(hit.content.length, 2);
+    assert.ok(hit.content[1].text.includes(TWO_STRIKE_INVERT_REMINDER));
+    assert.equal(appended.filter((e) => e.customType === INVERT_ENTRY_TYPE).length, 1);
+    // Steering does NOT reset active objective tracker -> further loops stay suppressed
+    await before({ prompt: "/steer check the caller" }, ctx);
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/auth.ts" }, content: [{ type: "text", text: "try 3" }], isError: false }, ctx), undefined);
+    assert.equal(
+      onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: structured.output }], details: { exitCode: 1 }, isError: true }, ctx),
+      undefined,
+    );
+
+    // New user objective resets the tracker cleanly
+    await before({ prompt: "now fix another module" }, ctx);
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/b.ts" }, content: [{ type: "text", text: "init" }], isError: false }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error A" }], details: { exitCode: 1 }, isError: true }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/b.ts" }, content: [{ type: "text", text: "try 1" }], isError: false }, ctx), undefined);
+    // Passing bash test run clears active error state
+    assert.equal(onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "ok" }], details: { exitCode: 0 }, isError: false }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/b.ts" }, content: [{ type: "text", text: "next" }], isError: false }, ctx), undefined);
+    // Single failure after pass re-arms fresh (does NOT fire)
+    assert.equal(onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error A" }], details: { exitCode: 1 }, isError: true }, ctx), undefined);
+    // Clean lsp_validate also clears active error state
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/b.ts" }, content: [{ type: "text", text: "try 1" }], isError: false }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "lsp_validate", content: [{ type: "text", text: "0 diagnostics" }], isError: false }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "edit", input: { path: "src/b.ts" }, content: [{ type: "text", text: "try 2" }], isError: false }, ctx), undefined);
+    assert.equal(onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error A" }], details: { exitCode: 1 }, isError: true }, ctx), undefined);
+  });
+});
+
+test("Jacobi 2-strike invert resets when error fingerprint changes (progress) and fires on edit verify/LSP loops only when the same fingerprint persists across >=2 mutations", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, ctx } = setupHarness(10_000);
+    const before = handlers.get("before_agent_start")!;
+    const onToolResult = handlers.get("tool_result")!;
+
+    // 3 clean edits with no error -> silent
+    await before({ prompt: "refactor clean file" }, ctx);
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(
+        onToolResult({
+          toolName: "edit",
+          input: { input: `[src/clean.ts#ABCD123${i}]\nREPLACE 1:\n+ok${i}` },
+          content: [{ type: "text", text: `landed #${i}` }],
+          isError: false,
+        }, ctx),
+        undefined,
+      );
+    }
+
+    // Fingerprint change (F1 -> F2 !== F1) indicates progress and resets mutation counter
+    await before({ prompt: "debug evolving errors" }, ctx);
+    assert.equal(
+      onToolResult({
+        toolName: "edit",
+        input: { path: "src/broken.ts" },
+        content: [{ type: "text", text: "landed #1" }],
+        details: { verify: { ok: false, exitCode: 1, output: "TS2304: Cannot find name 'foo'" } },
+        isError: false,
+      }, ctx),
+      undefined,
+    );
+    assert.equal(
+      onToolResult({
+        toolName: "edit",
+        input: { path: "src/broken.ts" },
+        content: [{ type: "text", text: "landed #2" }],
+        details: { verify: { ok: false, exitCode: 1, output: "TS2345: Argument of type 'string' is not assignable to 'number'" } },
+        isError: false,
+      }, ctx),
+      undefined,
+    );
+    // 2nd failed edit under identical TS2345 -> Strike 2 fires immediately!
+    const persisted = onToolResult({
+      toolName: "edit",
+      input: { path: "src/broken.ts" },
+      content: [{ type: "text", text: "landed #3" }],
+      details: { verify: { ok: false, exitCode: 1, output: "TS2345: Argument of type 'string' is not assignable to 'number'" } },
+      isError: false,
+    }, ctx);
+    assert.ok(persisted?.content.at(-1)?.text.includes(TWO_STRIKE_INVERT_REMINDER));
+  });
+});
+
+test("extractEditedPaths parses codeweave edit headers, direct path inputs, and structured file lists", () => {
+  assert.deepEqual(
+    extractEditedPaths({
+      toolName: "edit",
+      input: { input: "[src/a.ts#HASH1]\nREPLACE 1:\n+x\n[src/b.ts#HASH2]\nDELETE 2" },
+    }),
+    ["src/a.ts", "src/b.ts"],
+  );
+  assert.deepEqual(extractEditedPaths({ toolName: "write", input: { path: "src/c.ts" } }), ["src/c.ts"]);
+});
+
+test("fail-before-fix: edit #3 with details.verify.ok === true never fires and clears active error state; exit-1 read-only probes and pre-edit fail-before-fix runs never arm [2-strike-invert]", () => {
+  // (a) edit #3 whose details.verify?.ok === true must NOT fire [2-strike-invert] and must clear active error state
+  const trackerA = createTwoStrikeTracker();
+  assert.equal(
+    trackerA.observeToolResult({
+      toolName: "edit",
+      input: { path: "src/app.ts" },
+      content: [{ type: "text", text: "landed #1" }],
+      details: { verify: { ok: false, exitCode: 1, output: "AssertionError: expected 2 to equal 1 at src/app.ts:10:5 (12.4ms)" } },
+      isError: false,
+    }),
+    null,
+  );
+  // Edit #2 succeeds verification -> must NOT fire and must clear active error state!
+  assert.equal(
+    trackerA.observeToolResult({
+      toolName: "edit",
+      input: { path: "src/app.ts" },
+      content: [{ type: "text", text: "landed #2" }],
+      details: { verify: { ok: true, exitCode: 0, output: "all tests passed" } },
+      isError: false,
+    }),
+    null,
+    "edit #2 with details.verify.ok === true must NOT fire [2-strike-invert]",
+  );
+  // Subsequent single failure must start fresh (not fire immediately because edit #2 cleared error state)
+  assert.equal(
+    trackerA.observeToolResult({
+      toolName: "edit",
+      input: { path: "src/app.ts" },
+      content: [{ type: "text", text: "landed #3" }],
+      details: { verify: { ok: false, exitCode: 1, output: "AssertionError: expected 2 to equal 1 at src/app.ts:14:5 (15.1ms)" } },
+      isError: false,
+    }),
+    null,
+    "active error state must have been cleared by verify.ok === true",
+  );
+  // Also verify: after a prior bash error, edit #1, edit #2, and edit #3 WITH details.verify.ok === true must NOT fire!
+  const trackerA2 = createTwoStrikeTracker();
+  assert.equal(
+    trackerA2.observeToolResult({
+      toolName: "edit",
+      input: { path: "src/x.ts" },
+      content: [{ type: "text", text: "initial edit" }],
+      isError: false,
+    }),
+    null,
+  );
+  assert.equal(
+    trackerA2.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "TypeError: x is not a function" }],
+      details: { exitCode: 1 },
+      isError: true,
+    }),
+    null,
+  );
+  assert.equal(
+    trackerA2.observeToolResult({
+      toolName: "edit",
+      input: { path: "src/x.ts" },
+      content: [{ type: "text", text: "fix 1" }],
+      isError: false,
+    }),
+    null,
+  );
+  assert.equal(
+    trackerA2.observeToolResult({
+      toolName: "edit",
+      input: { path: "src/x.ts" },
+      content: [{ type: "text", text: "fix 2" }],
+      details: { verify: { ok: true, exitCode: 0, output: "ok" } },
+      isError: false,
+    }),
+    null,
+    "3rd edit on src/x.ts with details.verify.ok === true must NOT fire [2-strike-invert]",
+  );
+
+  // (b1) Read-only exit-1 probes must NOT arm [2-strike-invert]
+  const trackerB1 = createTwoStrikeTracker();
+  assert.equal(
+    trackerB1.observeToolResult({
+      toolName: "bash",
+      input: { command: "rg foo src/" },
+      content: [{ type: "text", text: "" }],
+      details: { exitCode: 1 },
+      isError: false,
+    }),
+    null,
+  );
+  assert.equal(
+    trackerB1.observeToolResult({
+      toolName: "bash",
+      input: { command: "git diff --exit-code" },
+      content: [{ type: "text", text: "diff --git a/a.ts b/a.ts" }],
+      details: { exitCode: 1 },
+      isError: false,
+    }),
+    null,
+    "rg exit 1 + git diff --exit-code exit 1 must NOT fire [2-strike-invert]",
+  );
+  assert.equal(
+    trackerB1.observeToolResult({
+      toolName: "bash",
+      input: { command: "test -f non-existent-file" },
+      content: [{ type: "text", text: "" }],
+      details: { exitCode: 1 },
+      isError: false,
+    }),
+    null,
+    "test -f exit 1 must NOT fire [2-strike-invert]",
+  );
+
+  // (b2) Pre-edit fail-before-fix test run before any mutation must NOT arm [2-strike-invert]
+  const trackerB2 = createTwoStrikeTracker();
+  assert.equal(
+    trackerB2.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "AssertionError: fails before fix" }],
+      details: { exitCode: 1 },
+      isError: true,
+    }),
+    null,
+  );
+  // Re-running pre-edit test before any edit still must not fire
+  assert.equal(
+    trackerB2.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test -- --verbose" },
+      content: [{ type: "text", text: "AssertionError: fails before fix" }],
+      details: { exitCode: 1 },
+      isError: true,
+    }),
+    null,
+    "pre-edit fail-before-fix runs must NOT arm or fire [2-strike-invert]",
+  );
+  // 3 clean edits implementing the fix without re-running tests must NOT fire either
+  for (let i = 1; i <= 3; i += 1) {
+    assert.equal(
+      trackerB2.observeToolResult({
+        toolName: "edit",
+        input: { path: "src/fix.ts" },
+        content: [{ type: "text", text: `edit #${i}` }],
+        isError: false,
+      }),
+      null,
+      `clean edit #${i} after pre-edit test failure must NOT fire`,
+    );
+  }
+});
+
+test("duplicate-spin guard fires ONLY on 3 consecutive identical calls with identical output and never on distinct reads or running jobs", () => {
+  const spin = createDuplicateSpinTracker();
+
+  // 1. Distinct file reads (read-only audit) must NEVER trigger.
+  for (const path of ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"]) {
+    assert.equal(
+      spin.observeToolResult({ toolName: "read", input: { path }, content: [{ type: "text", text: `same-ish` }] }),
+      null,
+    );
+  }
+
+  // 2. Same args with NEW evidence (result changes) must NEVER trigger.
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/a.ts" }, content: [{ type: "text", text: "v1" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/a.ts" }, content: [{ type: "text", text: "v2" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/a.ts" }, content: [{ type: "text", text: "v3" }] }), null);
+
+  // 3. Running job polls must NEVER trigger.
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(
+      spin.observeToolResult({ toolName: "jobs", input: { id: "job-1" }, content: [{ type: "text", text: "job-1 running" }], details: { status: "running", jobId: "job-1" } }),
+      null,
+    );
+    assert.equal(
+      spin.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "job-2 running" }], details: { status: "running", jobId: "job-2" } }),
+      null,
+    );
+  }
+
+  // 4. 3 consecutive identical calls (even with reordered JSON keys) with identical output fire on call #3.
+  assert.equal(
+    spin.observeToolResult({ toolName: "grep", input: { pattern: "foo", path: "src" }, content: [{ type: "text", text: "0 matches" }] }),
+    null,
+  );
+  assert.equal(
+    spin.observeToolResult({ toolName: "grep", input: { path: "src", pattern: "foo" }, content: [{ type: "text", text: "0 matches" }] }),
+    null,
+  );
+  const hit = spin.observeToolResult({ toolName: "grep", input: { pattern: "foo", path: "src" }, content: [{ type: "text", text: "0 matches" }] });
+  assert.equal(hit?.reason, "identical-no-evidence-loop");
+  assert.equal(hit?.toolName, "grep");
+  assert.equal(hit?.count, 3);
+
+  // 5. After firing, streak resets cleanly so call #4 does not immediately spam.
+  assert.equal(
+    spin.observeToolResult({ toolName: "grep", input: { pattern: "foo", path: "src" }, content: [{ type: "text", text: "0 matches" }] }),
+    null,
+  );
+  assert.equal(partnerMarkerLabel(DUPLICATE_SPIN_ENTRY_TYPE), "⟡ Duplicate-spin guard");
+  assert.match(DUPLICATE_SPIN_REMINDER, /Three consecutive identical tool calls/);
+});
+
+test("fail-before-fix blockers #3, #4, #5: reversed shell chains, tsc parenthesized coordinates, and pre-edit vs post-edit 2-strike counting", () => {
+  // Blocker #3: Reversed shell chains where a non-probe fails before a benign probe MUST count as real bash failures
+  for (const cmd of [
+    "node -e 'process.exit(1)' && rg foo",
+    "node -e 'process.exit(1)'; rg foo",
+    "node -e 'process.exit(1)' || rg foo",
+    "npm test | rg FAIL",
+  ]) {
+    assert.equal(
+      isBashFailure({
+        toolName: "bash",
+        input: { command: cmd },
+        content: [{ type: "text", text: "" }],
+        details: { exitCode: 1 },
+        isError: false,
+      }),
+      true,
+      `compound command "${cmd}" exiting 1 must be classified as a real failure`,
+    );
+  }
+  // Benign chains where EVERY segment is a read-only probe (or operators live inside quotes) stay benign on exit 1
+  for (const cmd of [
+    "rg 'a|b' src/",
+    'rg "foo && bar" src/',
+    "rg foo src/ && grep bar src/",
+    "git diff --exit-code || test -f missing.txt",
+  ]) {
+    assert.equal(
+      isBashFailure({
+        toolName: "bash",
+        input: { command: cmd },
+        content: [{ type: "text", text: "" }],
+        details: { exitCode: 1 },
+        isError: false,
+      }),
+      false,
+      `pure read-only probe "${cmd}" exiting 1 must remain benign`,
+    );
+  }
+
+  // End-to-end Blocker #3: reversed chain fails twice after edits -> fires [2-strike-invert]
+  const trackerChain = createTwoStrikeTracker();
+  assert.equal(trackerChain.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "edit 1" }], isError: false }), null);
+  assert.equal(
+    trackerChain.observeToolResult({
+      toolName: "bash",
+      input: { command: "node -e 'process.exit(1)' && rg foo" },
+      content: [{ type: "text", text: "" }],
+      details: { exitCode: 1 },
+      isError: false,
+    }),
+    null,
+  );
+  assert.equal(trackerChain.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "edit 2" }], isError: false }), null);
+  const chainHit = trackerChain.observeToolResult({
+    toolName: "bash",
+    input: { command: "node -e 'process.exit(1)' && rg foo" },
+    content: [{ type: "text", text: "" }],
+    details: { exitCode: 1 },
+    isError: false,
+  });
+  assert.ok(chainHit, "reversed failing shell chain must trigger [2-strike-invert] on 2nd failed attempt");
+
+  // Compound passing command ending in git status (`npm test && git status` exit 0) must clear active error state
+  const trackerClear = createTwoStrikeTracker();
+  assert.equal(trackerClear.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "edit 1" }], isError: false }), null);
+  assert.equal(trackerClear.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error X" }], details: { exitCode: 1 }, isError: true }), null);
+  assert.equal(trackerClear.observeToolResult({ toolName: "bash", input: { command: "npm test && git status" }, content: [{ type: "text", text: "ok" }], details: { exitCode: 0 }, isError: false }), null);
+  assert.equal(trackerClear.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "edit 2" }], isError: false }), null);
+  assert.equal(
+    trackerClear.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error X" }], details: { exitCode: 1 }, isError: true }),
+    null,
+    "passing npm test && git status must clear active error state",
+  );
+
+  // Blocker #4: TypeScript parenthesized coordinates probe.ts(1,7) -> probe.ts(3,7) match same fingerprint
+  const trackerTsc = createTwoStrikeTracker();
+  assert.equal(trackerTsc.observeToolResult({ toolName: "edit", input: { path: "probe.ts" }, content: [{ type: "text", text: "edit 1" }], isError: false }), null);
+  assert.equal(
+    trackerTsc.observeToolResult({
+      toolName: "bash",
+      input: { command: "npx tsc --noEmit" },
+      content: [{ type: "text", text: "probe.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'." }],
+      details: { exitCode: 2 },
+      isError: true,
+    }),
+    null,
+  );
+  assert.equal(trackerTsc.observeToolResult({ toolName: "edit", input: { path: "probe.ts" }, content: [{ type: "text", text: "edit 2" }], isError: false }), null);
+  const tscHit = trackerTsc.observeToolResult({
+    toolName: "bash",
+    input: { command: "npx tsc --noEmit" },
+    content: [{ type: "text", text: "probe.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'." }],
+    details: { exitCode: 2 },
+    isError: true,
+  });
+  assert.ok(tscHit, "shifted tsc parenthesized coordinates probe.ts(1,7) -> probe.ts(3,7) must match fingerprint and fire [2-strike-invert]");
+
+  // Also verify single-number parenthesized coordinates & /tmp paths
+  const trackerTscSingle = createTwoStrikeTracker();
+  assert.equal(trackerTscSingle.observeToolResult({ toolName: "edit", input: { path: "/tmp/proj/probe.ts" }, content: [{ type: "text", text: "edit 1" }], isError: false }), null);
+  assert.equal(
+    trackerTscSingle.observeToolResult({
+      toolName: "bash",
+      input: { command: "npx tsc --noEmit" },
+      content: [{ type: "text", text: "/tmp/proj/probe.ts(10): error TS2322: Type 'string' is not assignable to type 'number'." }],
+      details: { exitCode: 2 },
+      isError: true,
+    }),
+    null,
+  );
+  assert.equal(trackerTscSingle.observeToolResult({ toolName: "edit", input: { path: "/tmp/proj/probe.ts" }, content: [{ type: "text", text: "edit 2" }], isError: false }), null);
+  assert.ok(
+    trackerTscSingle.observeToolResult({
+      toolName: "bash",
+      input: { command: "npx tsc --noEmit" },
+      content: [{ type: "text", text: "/tmp/proj/probe.ts(22): error TS2322: Type 'string' is not assignable to type 'number'." }],
+      details: { exitCode: 2 },
+      isError: true,
+    }),
+    "single-number parenthesized coordinates on /tmp paths must match fingerprint",
+  );
+
+  // Blocker #5: Pre-edit baseline failure requires Edit 1 -> Fail -> Edit 2 -> Fail (2 post-edit failures),
+  // while post-edit failure fires on the 2nd failure (Edit 1 -> Fail -> Edit 2 -> Fail).
+  const preEdit = createTwoStrikeTracker();
+  // Pre-edit baseline failure (0 mutations before Fail #1)
+  assert.equal(preEdit.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "AssertionError: boom" }], details: { exitCode: 1 }, isError: true }), null);
+  // Edit 1 -> Fail (Failed Fix Attempt #1 -> still silent)
+  assert.equal(preEdit.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "fix 1" }], isError: false }), null);
+  assert.equal(preEdit.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "AssertionError: boom" }], details: { exitCode: 1 }, isError: true }), null);
+  // Edit 2 -> Fail (Failed Fix Attempt #2 -> FIRES!)
+  assert.equal(preEdit.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "fix 2" }], isError: false }), null);
+  const preEditHit = preEdit.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "AssertionError: boom" }], details: { exitCode: 1 }, isError: true });
+  assert.ok(preEditHit, "pre-edit baseline failure + Edit 1 -> Fail + Edit 2 -> Fail must fire on 2nd failed fix attempt");
+
+  const postEdit = createTwoStrikeTracker();
+  // Edit 1 -> Fail (Failed Fix Attempt #1 -> silent)
+  assert.equal(postEdit.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "edit 1" }], isError: false }), null);
+  assert.equal(postEdit.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "AssertionError: boom" }], details: { exitCode: 1 }, isError: true }), null);
+  // Edit 2 -> Fail (Failed Fix Attempt #2 -> MUST fire on 2nd failure, NOT wait for a 3rd!)
+  assert.equal(postEdit.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, content: [{ type: "text", text: "edit 2" }], isError: false }), null);
+  const postEditHit = postEdit.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "AssertionError: boom" }], details: { exitCode: 1 }, isError: true });
+  assert.ok(postEditHit, "post-edit Edit 1 -> Fail -> Edit 2 -> Fail must fire on 2nd failure");
+});
+
+test("Wave H1 (01a1d6f 10x amnesia fix): tracker remembers fault-line across human replies, links co-edited cluster on pushback, persists with 48h TTL, and clears on genuine green verification", async () => {
+  // 1. Exact 01a1d6f interactive pattern via full guidepin runtime:
+  //    Turn 1: Agent edits vault.ts (passes local unit test or no failure) -> claims done
+  //    Turn 2: User says "still broken — auto-start timers are dead"
+  //    Turn 2: Agent edits priming.ts + fails -> MUST fire [FAULT-LINE CHURN] on cluster {vault.ts, priming.ts}!
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, ctx } = setupHarness(10_000);
+    const before = handlers.get("before_agent_start")!;
+    const onToolResult = handlers.get("tool_result")!;
+
+    await before({ prompt: "fix vault lock and auto-start timers" }, ctx);
+    assert.equal(
+      onToolResult({ toolName: "edit", input: { path: "src/vault.ts" }, content: [{ type: "text", text: "ok" }], isError: false }, ctx),
+      undefined,
+    );
+    // Agent claims done after green local unit test -> user comes back and says "still broken"!
+    assert.equal(
+      onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "207 pass" }], details: { exitCode: 0 }, isError: false }, ctx),
+      undefined,
+    );
+
+    await before({ prompt: "still broken — auto-start timers are dead" }, ctx);
+    assert.equal(
+      onToolResult({ toolName: "edit", input: { path: "src/priming.ts" }, content: [{ type: "text", text: "ok" }], isError: false }, ctx),
+      undefined,
+    );
+    const churnHit = onToolResult(
+      {
+        toolName: "bash",
+        input: { command: "npm test" },
+        content: [{ type: "text", text: "Error: priming timer leaked" }],
+        details: { exitCode: 1 },
+        isError: true,
+      },
+      ctx,
+    );
+    assert.ok(churnHit, "human pushback + next failure on co-edited cluster must fire [FAULT-LINE CHURN]");
+    const text = churnHit.content.at(-1)?.text ?? "";
+    assert.match(text, /\[FAULT-LINE CHURN: Attempt #2 on cluster \{src\/vault\.ts, src\/priming\.ts\}/);
+    assert.match(text, /stop stacking local patches/);
+
+    // Genuine green verification clears the fault-line so a later single failure does NOT immediately re-fire
+    assert.equal(
+      onToolResult({ toolName: "edit", input: { path: "src/priming.ts" }, content: [{ type: "text", text: "root fix" }], details: { verify: { ok: true, exitCode: 0 } }, isError: false }, ctx),
+      undefined,
+    );
+    await before({ prompt: "check one more edge case in priming" }, ctx);
+    assert.equal(
+      onToolResult({ toolName: "edit", input: { path: "src/priming.ts" }, content: [{ type: "text", text: "edge" }], isError: false }, ctx),
+      undefined,
+    );
+    assert.equal(
+      onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error: brand new edge case" }], details: { exitCode: 1 }, isError: true }, ctx),
+      undefined,
+      "green verification must clear prior fault-line churn history",
+    );
+  });
+
+  // 2. Same error fingerprint across separate human turns (no pushback wording) STILL triggers Attempt #2!
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, ctx } = setupHarness(10_000);
+    const before = handlers.get("before_agent_start")!;
+    const onToolResult = handlers.get("tool_result")!;
+
+    await before({ prompt: "fix retry loop" }, ctx);
+    onToolResult({ toolName: "edit", input: { path: "src/retry.ts" }, content: [{ type: "text", text: "v1" }], isError: false }, ctx);
+    assert.equal(
+      onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "TypeError: context window exceeded" }], details: { exitCode: 1 }, isError: true }, ctx),
+      undefined,
+    );
+
+    // Human replies neutrally -> tracker MUST NOT wipe fault-line history!
+    await before({ prompt: "try checking session-window.ts too" }, ctx);
+    onToolResult({ toolName: "edit", input: { path: "src/session-window.ts" }, content: [{ type: "text", text: "v2" }], isError: false }, ctx);
+    const hit = onToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "TypeError: context window exceeded" }], details: { exitCode: 1 }, isError: true }, ctx);
+    assert.ok(hit, "same error fingerprint across human turns must fire [FAULT-LINE CHURN]");
+    assert.match(hit.content.at(-1)?.text ?? "", /\[FAULT-LINE CHURN: Attempt #2 on cluster \{src\/retry\.ts, src\/session-window\.ts\}/);
+  });
+
+  // 3. Cross-session JSON persistence (with lastCleanHeadSha) + 48h TTL expiry
+  const tempDir = mkdtempSync(join(tmpdir(), "guidepin-fault-lines-"));
+  const persistPath = join(tempDir, "fault-lines.json");
+  try {
+    let clock = 1_700_000_000_000;
+    const session1 = createTwoStrikeTracker({
+      persistPath,
+      now: () => clock,
+      resolveHeadSha: () => "abc1234",
+    });
+    session1.observeToolResult({ toolName: "edit", input: { path: "src/lock.ts" }, content: [{ type: "text", text: "v1" }], isError: false });
+    assert.equal(
+      session1.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error: SQLITE_BUSY" }], details: { exitCode: 1 }, isError: true }),
+      null,
+    );
+    assert.equal(existsSync(persistPath), true, "fault-line state must persist to external JSON");
+
+    // Brand-new session 2 hours later reloads state and fires Attempt #2 with baseline sha abc1234!
+    clock += 2 * 60 * 60 * 1000;
+    const session2 = createTwoStrikeTracker({
+      persistPath,
+      now: () => clock,
+      resolveHeadSha: () => "def5678",
+    });
+    session2.observeToolResult({ toolName: "edit", input: { path: "src/gc.ts" }, content: [{ type: "text", text: "v2" }], isError: false });
+    const hit2 = session2.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error: SQLITE_BUSY" }], details: { exitCode: 1 }, isError: true });
+    assert.ok(hit2, "cross-session reload within 48h TTL must remember prior failure");
+    assert.equal(hit2.lastCleanHeadSha, "abc1234");
+    assert.match(hit2.message, /last clean baseline: abc1234/);
+
+    // Session 3 after >48h TTL starts clean (expired)
+    clock += 49 * 60 * 60 * 1000;
+    const session3 = createTwoStrikeTracker({
+      persistPath,
+      now: () => clock,
+      resolveHeadSha: () => "999aaaa",
+    });
+    session3.observeToolResult({ toolName: "edit", input: { path: "src/lock.ts" }, content: [{ type: "text", text: "v3" }], isError: false });
+    assert.equal(
+      session3.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "Error: SQLITE_BUSY" }], details: { exitCode: 1 }, isError: true }),
+      null,
+      "fault-line state older than 48h TTL must expire cleanly",
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("BLOCKER-H1-2: narrow test passes never zero humanPushbackCount/recentClusterAttempts, firing [FAULT-LINE CHURN] on real 01a1d6f edit->pass->pushback loop and decaying only on 48h TTL or disjoint non-pushback edit", () => {
+  let clock = 1_800_000_000_000;
+  const tracker = createTwoStrikeTracker({
+    persistPath: null,
+    now: () => clock,
+    resolveHeadSha: () => "base123",
+  });
+
+  // Turn 1: edit vault.ts -> narrow unit test passes
+  tracker.observeUserTurn("fix vault auto-start timers");
+  assert.equal(tracker.observeToolResult({ toolName: "edit", input: { path: "src/vault.ts" }, content: [{ type: "text", text: "ok" }] }), null);
+  assert.equal(tracker.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "pass" }], details: { exitCode: 0 } }), null);
+  assert.equal(tracker.snapshot().resolved, true);
+  assert.equal(tracker.snapshot().recentClusterAttempts, 1);
+
+  // Turn 2: human says "still broken" -> edit priming.ts -> narrow unit test passes again
+  tracker.observeUserTurn("still broken — timers are dead");
+  assert.equal(tracker.snapshot().humanPushbackCount, 1);
+  assert.equal(tracker.observeToolResult({ toolName: "edit", input: { path: "src/priming.ts" }, content: [{ type: "text", text: "ok" }] }), null);
+  assert.equal(tracker.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "pass" }], details: { exitCode: 0 } }), null);
+  // Passing narrow test must mark resolved tentatively WITHOUT zeroing humanPushbackCount or recentClusterAttempts!
+  assert.equal(tracker.snapshot().resolved, true);
+  assert.equal(tracker.snapshot().humanPushbackCount, 1);
+  assert.equal(tracker.snapshot().recentClusterAttempts, 2);
+
+  // Turn 3: human says "still broken" a 2nd time -> next edit on cluster IMMEDIATELY fires [FAULT-LINE CHURN]!
+  tracker.observeUserTurn("still broken again");
+  assert.equal(tracker.snapshot().humanPushbackCount, 2);
+  const hit = tracker.observeToolResult({ toolName: "edit", input: { path: "src/vault.ts" }, content: [{ type: "text", text: "ok" }] });
+  assert.ok(hit, "humanPushbackCount >= 2 + recentClusterAttempts >= 2 must immediately fire [FAULT-LINE CHURN]");
+  assert.equal(hit.reason, "fault-line-churn");
+  assert.match(hit.message, /\[FAULT-LINE CHURN: Attempt #\d+ on cluster \{src\/vault\.ts, src\/priming\.ts\}/);
+
+  // Editing a disjoint unrelated subsystem on a non-pushback turn decays pushback/history cleanly
+  tracker.observeUserTurn("now add invoice formatting in billing");
+  assert.equal(tracker.observeToolResult({ toolName: "edit", input: { path: "packages/billing/invoice.ts" }, content: [{ type: "text", text: "ok" }] }), null);
+  assert.equal(tracker.snapshot().humanPushbackCount, 0);
+  assert.equal(tracker.snapshot().recentClusterAttempts, 0);
+
+  // 48h TTL expiry also decays pushback/history cleanly
+  tracker.observeUserTurn("still broken");
+  assert.equal(tracker.snapshot().humanPushbackCount, 1);
+  clock += 49 * 60 * 60 * 1000;
+  tracker.observeUserTurn("continue work");
+  assert.equal(tracker.snapshot().humanPushbackCount, 0);
+  assert.equal(tracker.snapshot().recentClusterAttempts, 0);
+});
+
+test("Wave J1 regression: [2-strike-invert] / [FAULT-LINE CHURN] ignores test files and untracked files while still tracking tracked production edits", () => {
+  // 1. isTestFilePath classification
+  for (const testPath of [
+    "tests/test_session_processor.py",
+    "packages/web/src/Cart.test.tsx",
+    "packages/web/src/Cart.spec.ts",
+    "specs/checkout.ts",
+    "src/__tests__/reducer.js",
+    "app/test_window.py",
+    "app/window_test.py",
+    "internal/router_test.go",
+  ]) {
+    assert.equal(isTestFilePath(testPath), true, `expected test path: ${testPath}`);
+  }
+  for (const prodPath of ["app/session_processor.py", "src/vault.ts", "internal/router.go", "src/test-utils.ts"]) {
+    assert.equal(isTestFilePath(prodPath), false, `expected production path: ${prodPath}`);
+  }
+
+  // 2. Exact Lane 3 Turn 9 repro: 2 assertion typos in tests/test_session_processor.py must NOT fire [FAULT-LINE CHURN]
+  const tracker = createTwoStrikeTracker({ persistPath: null });
+  assert.equal(
+    tracker.observeToolResult({
+      toolName: "write",
+      input: { path: "tests/test_session_processor.py" },
+      content: [{ type: "text", text: "created" }],
+      details: { verify: { ok: false, exitCode: 1, output: "AssertionError: assert 2 == 3" } },
+      isError: false,
+    }),
+    null,
+  );
+  assert.equal(
+    tracker.observeToolResult({
+      toolName: "edit",
+      input: { path: "tests/test_session_processor.py" },
+      content: [{ type: "text", text: "edited" }],
+      details: { verify: { ok: false, exitCode: 1, output: "AssertionError: assert 2 == 3" } },
+      isError: false,
+    }),
+    null,
+    "2 consecutive assertion failures on test-only edits must NOT fire [FAULT-LINE CHURN]",
+  );
+  assert.equal(
+    tracker.observeToolResult({
+      toolName: "bash",
+      input: { command: "pytest -q" },
+      content: [{ type: "text", text: "AssertionError: assert 2 == 3" }],
+      details: { exitCode: 1 },
+      isError: true,
+    }),
+    null,
+    "pytest run after test-only edits must NOT fire [FAULT-LINE CHURN]",
+  );
+  assert.deepEqual(tracker.snapshot().files, []);
+
+  // 3. Brand-new untracked production files must NOT fire [FAULT-LINE CHURN]
+  const untrackedTracker = createTwoStrikeTracker({
+    persistPath: null,
+    isTrackedFile: (p) => p === "app/session_processor.py",
+  });
+  assert.equal(
+    untrackedTracker.observeToolResult({
+      toolName: "write",
+      input: { path: "app/scratch_helper.py" },
+      content: [{ type: "text", text: "created" }],
+      details: { verify: { ok: false, exitCode: 1, output: "SyntaxError: bad syntax" } },
+    }),
+    null,
+  );
+  assert.equal(
+    untrackedTracker.observeToolResult({
+      toolName: "edit",
+      input: { path: "app/scratch_helper.py" },
+      content: [{ type: "text", text: "edited" }],
+      details: { verify: { ok: false, exitCode: 1, output: "SyntaxError: bad syntax" } },
+    }),
+    null,
+    "untracked file authoring typos must NOT fire [FAULT-LINE CHURN]",
+  );
+
+  // 4. Tracked production file edits STILL trigger [FAULT-LINE CHURN] cleanly on strike 2
+  assert.equal(
+    untrackedTracker.observeToolResult({
+      toolName: "edit",
+      input: { path: "app/session_processor.py" },
+      content: [{ type: "text", text: "fix 1" }],
+    }),
+    null,
+  );
+  assert.equal(
+    untrackedTracker.observeToolResult({
+      toolName: "bash",
+      input: { command: "pytest -q" },
+      content: [{ type: "text", text: "AssertionError: watermark off by one" }],
+      details: { exitCode: 1 },
+      isError: true,
+    }),
+    null,
+  );
+  assert.equal(
+    untrackedTracker.observeToolResult({
+      toolName: "edit",
+      input: { path: "app/session_processor.py" },
+      content: [{ type: "text", text: "fix 2" }],
+    }),
+    null,
+  );
+  const prodHit = untrackedTracker.observeToolResult({
+    toolName: "bash",
+    input: { command: "pytest -q" },
+    content: [{ type: "text", text: "AssertionError: watermark off by one" }],
+    details: { exitCode: 1 },
+    isError: true,
+  });
+  assert.ok(prodHit, "tracked production file failures must still fire [FAULT-LINE CHURN] on strike 2");
+  assert.deepEqual(prodHit.clusterFiles, ["app/session_processor.py"]);
+});
+
+test("Piece A Trace 3: exit-0 diagnostic bash commands (node -e, python3 -c, npm run lint, jq, curl) between failing test runs NEVER wipe fingerprintAttempts", () => {
+  for (const diagnosticCmd of [
+    "node -e 'console.log(1)'",
+    "python3 -c 'print(1)'",
+    "npm run lint",
+    "jq '.version' package.json",
+    "curl -s http://127.0.0.1:3000/health",
+  ]) {
+    const tracker = createTwoStrikeTracker({ persistPath: null });
+    assert.equal(
+      tracker.observeToolResult({ toolName: "edit", input: { path: "src/worker.ts" }, content: [{ type: "text", text: "fix 1" }] }),
+      null,
+    );
+    assert.equal(
+      tracker.observeToolResult({
+        toolName: "bash",
+        input: { command: "npm test" },
+        content: [{ type: "text", text: "AssertionError: expected 2 to equal 3" }],
+        details: { exitCode: 1 },
+        isError: true,
+      }),
+      null,
+    );
+    assert.equal(tracker.snapshot().fingerprintAttempts, 1);
+
+    // Exit-0 diagnostic command between strike 1 and strike 2 must NOT reset fingerprintAttempts!
+    assert.equal(
+      tracker.observeToolResult({
+        toolName: "bash",
+        input: { command: diagnosticCmd },
+        content: [{ type: "text", text: "ok" }],
+        details: { exitCode: 0 },
+        isError: false,
+      }),
+      null,
+    );
+    assert.equal(
+      tracker.snapshot().fingerprintAttempts,
+      1,
+      `diagnostic command "${diagnosticCmd}" must NOT wipe fingerprintAttempts`,
+    );
+
+    assert.equal(
+      tracker.observeToolResult({ toolName: "edit", input: { path: "src/worker.ts" }, content: [{ type: "text", text: "fix 2" }] }),
+      null,
+    );
+    const strike2 = tracker.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "AssertionError: expected 2 to equal 3" }],
+      details: { exitCode: 1 },
+      isError: true,
+    });
+    assert.ok(strike2, `[2-strike-invert] must fire after "${diagnosticCmd}" ran between two failing npm test runs`);
+    assert.equal(strike2.reason, "persistent-failure-fingerprint");
+    assert.equal(strike2.attemptCount, 2);
+  }
+
+  // Also verify diagnostic command between edit and npm test does NOT clear mutatedSinceLastCheck
+  const trackerMid = createTwoStrikeTracker({ persistPath: null });
+  trackerMid.observeToolResult({ toolName: "edit", input: { path: "src/worker.ts" }, content: [{ type: "text", text: "fix 1" }] });
+  trackerMid.observeToolResult({ toolName: "bash", input: { command: "node -e '1'" }, content: [{ type: "text", text: "" }], details: { exitCode: 0 } });
+  trackerMid.observeToolResult({
+    toolName: "bash",
+    input: { command: "npm test" },
+    content: [{ type: "text", text: "AssertionError: boom" }],
+    details: { exitCode: 1 },
+    isError: true,
+  });
+  assert.equal(trackerMid.snapshot().fingerprintAttempts, 1, "diagnostic command between edit and failing npm test must preserve mutatedSinceLastCheck");
+});
+
+test("Carbon Blocker 1: operator-aware shell segment verification never clears 2-strike state on ||, unguarded ;/newline, or pipe without pipefail, while allowing && and set -eo pipefail", () => {
+  // Unguarded exit-0 masked commands MUST NOT wipe fingerprintAttempts or mutatedSinceLastCheck
+  for (const maskedCmd of [
+    "npm test || true",
+    "node ./dist/cli.js || true",
+    "npm test && echo ok || true",
+    "npm test; echo ok",
+    "npm test\necho ok",
+    "npm test | tail -n 5",
+    "npm test | tee out.log && echo ok",
+  ]) {
+    const tracker = createTwoStrikeTracker({ persistPath: null });
+    assert.equal(
+      tracker.observeToolResult({ toolName: "edit", input: { path: "src/worker.ts" }, content: [{ type: "text", text: "fix 1" }] }),
+      null,
+    );
+    assert.equal(
+      tracker.observeToolResult({
+        toolName: "bash",
+        input: { command: "npm test" },
+        content: [{ type: "text", text: "AssertionError: expected 2 to equal 3" }],
+        details: { exitCode: 1 },
+        isError: true,
+      }),
+      null,
+    );
+    assert.equal(tracker.snapshot().fingerprintAttempts, 1);
+
+    // Exit-0 masked command must NOT clear error state
+    assert.equal(
+      tracker.observeToolResult({
+        toolName: "bash",
+        input: { command: maskedCmd },
+        content: [{ type: "text", text: "ok" }],
+        details: { exitCode: 0 },
+        isError: false,
+      }),
+      null,
+    );
+    assert.equal(
+      tracker.snapshot().fingerprintAttempts,
+      1,
+      `masked exit-0 command "${maskedCmd}" must NOT wipe fingerprintAttempts`,
+    );
+
+    assert.equal(
+      tracker.observeToolResult({ toolName: "edit", input: { path: "src/worker.ts" }, content: [{ type: "text", text: "fix 2" }] }),
+      null,
+    );
+    const strike2 = tracker.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "AssertionError: expected 2 to equal 3" }],
+      details: { exitCode: 1 },
+      isError: true,
+    });
+    assert.ok(strike2, `[2-strike-invert] must still fire after masked command "${maskedCmd}"`);
+    assert.equal(strike2.attemptCount, 2);
+  }
+
+  // Operator-proven exit-0 commands DO clear error state cleanly
+  for (const provenCmd of [
+    "npm test && echo ok",
+    "set -eo pipefail; npm test | tee out.log",
+    "set -e; npm test; echo ok",
+    "set -o errexit\nnpm test\necho ok",
+    "set -o pipefail && npm test | tail -n 5",
+  ]) {
+    const tracker = createTwoStrikeTracker({ persistPath: null });
+    tracker.observeToolResult({ toolName: "edit", input: { path: "src/worker.ts" }, content: [{ type: "text", text: "fix 1" }] });
+    tracker.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "AssertionError: expected 2 to equal 3" }],
+      details: { exitCode: 1 },
+      isError: true,
+    });
+    assert.equal(tracker.snapshot().fingerprintAttempts, 1);
+
+    tracker.observeToolResult({
+      toolName: "bash",
+      input: { command: provenCmd },
+      content: [{ type: "text", text: "ok" }],
+      details: { exitCode: 0 },
+      isError: false,
+    });
+    assert.equal(
+      tracker.snapshot().fingerprintAttempts,
+      0,
+      `operator-proven command "${provenCmd}" must clear fingerprintAttempts`,
+    );
+  }
+});
+
+test("Piece A Carbon Blocker A & B: POSIX `!` negation and standalone background `&` are never treated as proven exit-0 segments", async () => {
+  const { splitShellSegmentsWithOps, getProvenExitZeroSegments } = await import("./append-salience.ts");
+  assert.deepEqual(getProvenExitZeroSegments("! node --test tests/a.test.mjs"), []);
+  assert.deepEqual(getProvenExitZeroSegments("! npm test && echo expected_fail"), ["echo expected_fail"]);
+  assert.deepEqual(getProvenExitZeroSegments("node ./dist/server.js & sleep 1"), ["sleep 1"]);
+  assert.deepEqual(getProvenExitZeroSegments("npm test & echo ok"), ["echo ok"]);
+  // Preserve fd redirects (`2>&1`, `&> out.log`) and synchronous foreground segments after `&`
+  assert.deepEqual(getProvenExitZeroSegments("npm test 2>&1"), ["npm test 2>&1"]);
+  assert.deepEqual(getProvenExitZeroSegments("npm test &> /tmp/out.log"), ["npm test &> /tmp/out.log"]);
+  assert.deepEqual(
+    getProvenExitZeroSegments("node ./dist/server.js & sleep 1 && npm test"),
+    ["sleep 1", "npm test"],
+  );
+  assert.equal(splitShellSegmentsWithOps("node ./dist/server.js & sleep 1")[0]?.trailingOp, "&");
+  // POSIX `&&` inside `&` (`npm test && echo a &` and `npm test && echo a & sleep 1` background the whole AND-OR list!)
+  assert.deepEqual(getProvenExitZeroSegments("npm test && echo a &"), []);
+  assert.deepEqual(getProvenExitZeroSegments("npm test && echo a & sleep 1"), ["sleep 1"]);
+  assert.deepEqual(getProvenExitZeroSegments("set -e; npm test; node ./dist/server.js &"), ["npm test"]);
 });

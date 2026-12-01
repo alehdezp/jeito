@@ -3,9 +3,10 @@
 // the installed @dreki-gg/pi-context7 0.2.0 donor — see docs/upstreams/context7.md. The donor is
 // declared-MIT contract evidence (no LICENSE file shipped); no donor code is copied.
 import { classifyHttpFailure, mapFetchFailure, ProviderError, redactCredential } from "../failures.ts";
-import { cacheRoot } from "../fetch-cache.ts";
+import { cacheMetaPath, cacheRoot } from "../fetch-cache.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type {
   Adapter, Context7Candidate, Context7DocsResponse, Context7SearchResponse, FetchedContent,
   LookupIntent, LookupResult, OpContext, ToolDetails,
@@ -265,15 +266,32 @@ export async function context7GetLibraryDocs(
   // Retain the complete raw body as a file; only a bounded representation goes inline.
   const root = ctx.root ?? cacheRoot(process.cwd());
   const docName = resolvedLibraryId.replace(/^\/+/, "").replace(/[/@:]/g, "_");
-  const docsDir = join(root, "docs", docName);
+  // Retained evidence is addressed by request and body, so later queries cannot replace it.
+  const receiptId = createHash("sha256").update(JSON.stringify([resolvedLibraryId, effectiveQuery, controls.responseType ?? "txt", rawBody])).digest("hex");
+  const docsDir = join(root, "docs", docName, receiptId);
   mkdirSync(docsDir, { recursive: true });
   const docsPath = join(docsDir, controls.responseType === "json" ? "full.json" : "full.md");
   writeFileSync(docsPath, rawBody);
-
+  const context7Url = `https://context7.com${resolvedLibraryId}`;
+  const fetchedAt = new Date().toISOString();
+  const title = resolvedCandidate?.title || resolvedLibraryId;
+  writeFileSync(
+    cacheMetaPath(docsPath),
+    `${JSON.stringify({
+      url: context7Url,
+      source_url: context7Url,
+      fetchedAt,
+      fetched_at: fetchedAt,
+      title,
+      provider: "context7",
+      libraryId: resolvedLibraryId,
+    }, null, 2)}\n`,
+  );
   const metadata: Record<string, unknown> = {
     libraryId: resolvedLibraryId,
     resolvedLibraryId,
     requestedVersion,
+    versionSelection: controls.libraryId?.trim() ? "exact-id" : requestedVersion ? "advertised" : "unversioned",
     responseType: controls.responseType ?? "txt",
     page: controls.page,
     docsPath,
@@ -286,8 +304,7 @@ export async function context7GetLibraryDocs(
     if (typeof resolvedCandidate.benchmarkScore === "number") metadata.benchmarkScore = resolvedCandidate.benchmarkScore;
     if (resolvedCandidate.versions?.length) metadata.versions = resolvedCandidate.versions;
   }
-  const title = resolvedCandidate?.title || resolvedLibraryId;
-  return [{ title, url: `https://context7.com${resolvedLibraryId}`, description: resolvedCandidate?.description, content: boundInline(inline, docsPath), metadata }];
+  return [{ title, url: context7Url, description: resolvedCandidate?.description, content: boundInline(inline, docsPath), metadata }];
 }
 
 export function createContext7Adapter(fetchImpl: FetchLike = fetch): Adapter {

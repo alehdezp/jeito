@@ -70,11 +70,21 @@ fn is_test_match(m: &Match) -> bool {
         || text.contains("#[cfg(test)]")
         || text.contains("@Test")
         || text.contains("def test_")
-        || text.contains("it(\"")
-        || text.contains("it('")
-        || text.contains("describe(\"")
-        || text.contains("describe('")
+        || ["it(\"", "it('", "describe(\"", "describe('"]
+            .iter()
+            .any(|marker| starts_call(text, marker))
         || text.contains("func Test")
+}
+
+/// A test-runner call such as `it("…")`, not the tail of another name:
+/// `split("\n")` ends in `it("` but is not a test.
+fn starts_call(text: &str, marker: &str) -> bool {
+    text.match_indices(marker).any(|(index, _)| {
+        text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|before| !(before.is_alphanumeric() || matches!(before, '_' | '$' | '.')))
+    })
 }
 
 /// Check if path is in the same package as the primary definition.
@@ -86,4 +96,41 @@ fn is_same_package(path: &Path, primary_pkg: Option<&PathBuf>) -> bool {
     path.parent()
         .and_then(crate::lang::package_root)
         .is_some_and(|p| p == pkg_root.as_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(text: &str) -> Match {
+        Match {
+            path: PathBuf::from("src/core/render.ts"),
+            line: 1,
+            text: text.into(),
+            is_definition: false,
+            exact: true,
+            file_lines: 1,
+            mtime: std::time::SystemTime::UNIX_EPOCH,
+            declaration: None,
+            source_association: None,
+            def_range: None,
+            def_name: None,
+            def_weight: 0,
+            impl_target: None,
+        }
+    }
+
+    #[test]
+    fn split_call_is_not_a_test_marker() {
+        assert!(!is_test_match(&usage(r#"return cap(lines.join("\n").split("\n"), w);"#)));
+        assert!(!is_test_match(&usage("const parts = value.split('/');")));
+        assert!(!is_test_match(&usage(r#"await emit("done")"#)));
+    }
+
+    #[test]
+    fn test_runner_calls_remain_test_markers() {
+        assert!(is_test_match(&usage(r#"it("caps rendered lines", () => {"#)));
+        assert!(is_test_match(&usage("  describe('render', () => {")));
+        assert!(is_test_match(&usage(r#"rows.forEach(row => it("works", f))"#)));
+    }
 }

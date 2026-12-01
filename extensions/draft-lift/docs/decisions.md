@@ -9,6 +9,8 @@ status: active
 
 # draft-lift — Architecture Decision Records
 
+These records preserve the decisions made at their dates. [Current architecture](architecture.md) owns runtime behavior. ADR-027 supersedes earlier descriptions of separate request paths, provider-body mirroring, automatic retry/cooldown, clipboard recovery and unguarded editor replacement; the approved rewrite instruction is unchanged.
+
 ## ADR-001: Dedicated enhancer system prompt (not the agent system prompt)
 
 **Date:** 2026-07-27  
@@ -855,3 +857,17 @@ The exact wording of `buildEnhancementInstruction(...)` evolves under ADR-005. I
 ### Revisit when
 
 A provider exposes a way to run a side request with a different system prompt while preserving the original conversation prefix for cache reuse.
+
+
+## ADR-027: One captured rewrite operation and guarded review
+
+**Date:** 2026-09-28
+**Status:** Accepted implementation of the approved quality plan.
+
+Direct and comparison interfaces now share one captured operation. Native provider serialization preserves the fresh rewrite instruction; the old main-body mirror is removed. Tooltap supplies only its own pure, synchronous per-instance history projection. Other hooks are not replayed.
+
+Pending identity replaces the cooldown. A repeated pending request shares work; a new one cancels obsolete work. Terminal failure has no automatic retry. Cancellation and finalizers belong to the operation, preventing stale output/cleanup from affecting its successor.
+
+Editor application checks session, conversation revision and exact text. A changed editor retains the candidate for deliberate review; revert only undoes its own accepted replacement. Recovery is in-memory rather than automatic system-clipboard overwrites. This supersedes the clipboard mechanism in ADR-010 and clipboard footer detail in ADR-014, the obsolete two-path detail in ADR-002, and mirror/retry detail in ADR-026. Existing prompt wording, tool declarations and provider choices remain.
+
+The cost is a narrow integration seam for Tooltap and transient candidate storage. Live provider caching and semantic fidelity remain unproved by offline lifecycle tests.

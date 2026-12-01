@@ -489,7 +489,7 @@ fn ancestor_headers_share_the_target_allowance_without_splitting_parameters() {
             );
             let owners = if parameters == 180 {
                 format!(
-                    "function enclosing [1-{}] > binding Holder > anonymous class",
+                    "function enclosing [1..{}] > binding Holder > anonymous class",
                     source.lines().count()
                 )
             } else {
@@ -570,7 +570,7 @@ fn long_binding_type_headers_do_not_hide_the_nearest_initializer_header() {
                     == "  selectedMethod(value: string): string { return value; }"));
             let owners = if type_lines == 180 {
                 format!(
-                    "binding Holder [1-{}] > anonymous class",
+                    "binding Holder [1..{}] > anonymous class",
                     source.lines().count()
                 )
             } else {
@@ -1005,7 +1005,7 @@ fn live_composition_preserves_call_origins_and_source_candidates() {
                         };
                         let number = prefix
                             .strip_prefix('[')
-                            .and_then(|range| range.split('-').next())
+                            .and_then(|range| range.split("..").next())
                             .unwrap_or(prefix)
                             .parse::<usize>()
                             .ok();
@@ -1028,8 +1028,13 @@ fn call_evidence_groups_shared_context_without_losing_sites_or_uncertainty() {
     let calls = rendered.text.split_once("call evidence —").unwrap().1;
     assert_eq!(calls.matches("  calls.rs:\n").count(), 1, "{calls}");
     assert_eq!(calls.matches("same/imported-name candidates; binding unverified").count(), 1, "{calls}");
-    for expression in ["value.len()", "value.clear()", "sink(value)"] {
-        assert!(calls.contains(&format!("call \"{expression}\"")), "{calls}");
+    for (line, name) in [(2, "len"), (3, "clear"), (4, "sink")] {
+        assert!(calls.contains(&format!("call \"{name}\" at {line}:5 — source shown")), "{calls}");
+        let source_line = source.lines().nth(line - 1).unwrap();
+        assert!(rendered.text.lines().any(|text| text.trim_start() == format!("{line}: {source_line}")), "{}", rendered.text);
+        assert!(rendered.structured["data"]["sourceRows"].as_array().unwrap().iter().any(|row|
+            context.root.join(row["path"].as_str().unwrap()) == path
+                && row["line"].as_u64() == Some(line as u64) && row["text"] == source_line), "{}", rendered.text);
     }
     assert_eq!(calls.matches("no declaration candidate established").count(), 2, "{calls}");
     assert!(calls.contains("fn sink(value: &mut Vec<String>) {}"), "{calls}");
@@ -1143,7 +1148,7 @@ fn same_row_lanes_keep_distinct_targets_and_real_recursive_sites() {
         assert!(
             rendered
                 .text
-                .contains(&format!("{expression}\" at 1:{column}")),
+                .contains(&format!("call \"recur\" at 1:{column} — source shown")),
             "{}",
             rendered.text
         );
@@ -1154,6 +1159,9 @@ fn same_row_lanes_keep_distinct_targets_and_real_recursive_sites() {
         "{}",
         rendered.text
     );
+    assert!(rendered.structured["data"]["sourceRows"].as_array().unwrap().iter().any(|row|
+        context.root.join(row["path"].as_str().unwrap()) == path
+            && row["line"].as_u64() == Some(1) && row["text"] == source.trim_end()), "{}", rendered.text);
 
     let result = symbol::search("recur", &path, None, None, true).unwrap();
     let target = result
@@ -1434,7 +1442,7 @@ fn class_inventory_keeps_headers_without_extra_body_allowance() {
 }
 
 #[test]
-fn refused_competing_class_does_not_record_expansion() {
+fn admitted_competing_class_only_credits_current_displayed_source() {
     let (_dir, path, context) = fixture();
     let parameters = (0..151)
         .map(|i| format!("  p{i}_{}: string,\n", "a".repeat(75)))
@@ -1471,16 +1479,9 @@ fn refused_competing_class_does_not_record_expansion() {
         None,
     )
     .unwrap();
-    assert!(
-        rendered.text.contains("class inventory omitted for budget"),
-        "{}",
-        rendered.text
-    );
+    assert!(rendered.text.contains("NOT_PREVIOUSLY_SHOWN"), "dense matching signatures do not displace the other selected class: {}", rendered.text);
     let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(
-        !session.is_expanded(&path, class.line, mtime),
-        "withheld class cannot become already shown"
-    );
+    assert!(session.is_expanded(&path, class.line, mtime), "a fully displayed class may earn the existing native expansion hint");
     result.matches = vec![class];
     let shown = crate::search::format_fuzzy_result_typed(
         &result,
@@ -1489,9 +1490,7 @@ fn refused_competing_class_does_not_record_expansion() {
         None,
     )
     .unwrap();
-    assert!(
-        shown.text.contains("NOT_PREVIOUSLY_SHOWN"),
-        "{}",
-        shown.text
-    );
+    assert!(!shown.text.contains("NOT_PREVIOUSLY_SHOWN"), "the legacy native expansion hint still applies: {}", shown.text);
+    assert!(shown.text.contains("omitted already read this session"));
+    assert!(shown.source_rows.iter().all(|row| !row.text.contains("NOT_PREVIOUSLY_SHOWN")), "undisplayed source earns no current-page authority or exemption");
 }

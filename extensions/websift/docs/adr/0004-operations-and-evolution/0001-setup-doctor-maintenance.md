@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "websift-setup, web-doctor, and websift-maintain contracts"
 audience: mixed
 parent: docs/adr/0004-operations-and-evolution/README.md
@@ -26,7 +26,7 @@ related: [docs/adr/0002-internal-architecture/0004-config-and-credentials.md, do
 
 This micro-decision inherits its objective and settled constraints from [ADR-004 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 Two manually invoked skills (`disable-model-invocation: true`) and two commands follow the jeito setup contract: preview before mutating, confirm, never expose secret values, and remain idempotent. `/web-setup` is the only extension surface that may receive a key through masked local input. It may write exactly one inline `web.yaml` key or one exported assignment in its command-owned shell secret file. `jeito-setup` hands provider and credential choices to these extension-owned surfaces.
 

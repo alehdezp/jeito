@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: tested
 implementation_status: partial
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "The enablement-contract display lifecycle across activation, refresh, and compaction"
 audience: contributor
 code: [extensions/index.ts, test-harness.ts]

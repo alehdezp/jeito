@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, openSync, fstatSync, readSync, closeSync, constants } from "node:fs";
+import { existsSync, readFileSync, realpathSync, lstatSync, statSync, openSync, fstatSync, readSync, closeSync, constants } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 
 import type { PiNavCaller } from "./pi-nav-native.ts";
 import { globalNavigationIgnorePath, projectNavigationIgnorePath, parseIgnoreSections } from "./navigation-ignore.ts";
 import { isBinaryOrHeavyExtension, looksBinary } from "./scan-policy.ts";
+import { NAVIGATION_PREPARE_ERROR_LOG } from "./navigation-value-policy.ts";
 
 export interface NavigationCorpusPolicy {
   root: string;
@@ -93,7 +94,9 @@ export function compileLaneCorpusPolicy(
   const selectedRules = (text: string | undefined): string[] => parseIgnoreSections((text ?? "").split(/\r?\n/))
     .filter(rule => rule.section === "global" || rule.section === lane)
     .map(rule => rule.pattern);
-  const globalRules = selectedRules(readPolicy(globalNavigationIgnorePath(options.home)));
+  // The detached preparer creates this file even without a machine template.
+  // User rules still follow it, so an explicit inclusion remains authoritative.
+  const globalRules = [NAVIGATION_PREPARE_ERROR_LOG, ...selectedRules(readPolicy(globalNavigationIgnorePath(options.home)))];
   const projectRules = selectedRules(readPolicy(projectNavigationIgnorePath(canonicalRoot)));
   const configuration = readPolicy(join(canonicalRoot, ".pi-navigation.json"));
   let configuredExclusions: unknown;
@@ -123,12 +126,70 @@ export function compileLaneCorpusPolicy(
 }
 
 
+const FILE_STAT_MEMO_MAX = 32_768;
+const fileStatMemo = new Map<string, { realPath: string; isBinary: boolean }>();
+
+const CORPUS_CACHE_TTL_MS = 10_000;
+const CORPUS_CACHE_MAX = 8;
+interface CorpusCacheEntry {
+  cachedAt: number;
+  root: string;
+  policyDigest: string;
+  dirSig: string;
+  files: string[];
+  directories: string[];
+  binaryFiles: number;
+}
+const corpusCache = new Map<string, CorpusCacheEntry>();
+
+/** Explicitly invalidate the short-lived admitted-corpus cache (e.g. after edit/write). */
+export function invalidateCorpusCache(root?: string): void {
+  if (!root) {
+    corpusCache.clear();
+    return;
+  }
+  const canonical = canonicalNavigationPath(root);
+  for (const [key, entry] of corpusCache) {
+    if (
+      entry.root === canonical
+      || canonical.startsWith(`${entry.root}/`)
+      || entry.root.startsWith(`${canonical}/`)
+    ) {
+      corpusCache.delete(key);
+    }
+  }
+}
+
+function directoryStatSignature(root: string, scopes?: string[]): string {
+  const targets = scopes && scopes.length > 0
+    ? [root, ...scopes.map(scope => join(root, scope))]
+    : [root];
+  const parts: string[] = [];
+  for (const dir of targets) {
+    try {
+      const st = statSync(dir);
+      parts.push(`${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      parts.push("missing");
+    }
+  }
+  return parts.join("|");
+}
+
+function rememberFileStat(key: string, value: { realPath: string; isBinary: boolean }): void {
+  if (fileStatMemo.size >= FILE_STAT_MEMO_MAX && !fileStatMemo.has(key)) {
+    const oldest = fileStatMemo.keys().next().value;
+    if (oldest !== undefined) fileStatMemo.delete(oldest);
+  }
+  fileStatMemo.set(key, value);
+}
+
 /** Read-only admission census. An older native runtime must refuse, not ignore policy. */
 export async function enumerateNavigationCorpus(
   root: string,
   lane: CorpusLane,
   callNative: PiNavCaller,
-  options: { home?: string; signal?: AbortSignal; maxEntries?: number; timeoutMs?: number; allowDisabledCode?: boolean; metadataOnly?: boolean; visibility?: "project" | "all" } = {},
+  options: { home?: string; signal?: AbortSignal; maxEntries?: number; timeoutMs?: number; allowDisabledCode?: boolean; metadataOnly?: boolean; visibility?: "project" | "all"; corpusScopes?: string[]; allowCorpusCache?: boolean } = {},
 ): Promise<NavigationCorpusSnapshot & { files: string[]; directories: string[]; binaryFiles: number }> {
   const deadline = performance.now() + (options.timeoutMs ?? 25_000);
   const check = () => {
@@ -136,9 +197,32 @@ export async function enumerateNavigationCorpus(
     if (performance.now() >= deadline) throw new Error("Navigation corpus census deadline exceeded");
   };
   check();
+  // Always recompute policy snapshot first so edits to .pi-navigation.json,
+  // .gitignore, or .pi/navigation/ignore take effect with 0ms staleness.
   const snapshot = compileLaneCorpusPolicy(root, undefined, lane, options);
+  const filterBinary = lane === "code" && !options.metadataOnly;
+  const cacheEligible = options.allowCorpusCache === true
+    || (callNative as { __isDefaultPiNavCaller?: boolean }).__isDefaultPiNavCaller === true;
+  const cacheKey = cacheEligible
+    ? `${snapshot.root}|${lane}|${filterBinary ? "1" : "0"}|${options.visibility ?? "project"}|${options.maxEntries ?? ""}|${JSON.stringify(options.corpusScopes ?? null)}|${options.home ?? ""}`
+    : undefined;
+  const initialDirSig = cacheKey ? directoryStatSignature(snapshot.root, options.corpusScopes) : "";
+  if (cacheKey) {
+    const cached = corpusCache.get(cacheKey);
+    if (
+      cached
+      && performance.now() - cached.cachedAt <= CORPUS_CACHE_TTL_MS
+      && cached.policyDigest === snapshot.digest
+      && cached.dirSig === initialDirSig
+    ) {
+      return { ...snapshot, files: [...cached.files], directories: [...cached.directories], binaryFiles: cached.binaryFiles };
+    }
+  }
   const result = await callNative({ root: snapshot.root, operation: "pi_nav_files",
-    args: { corpusPolicy: snapshot.policy, ...(options.visibility === "all" ? { visibility: "all" } : {}), ...(options.maxEntries === undefined ? {} : { maxEntries: options.maxEntries }) },
+    args: { corpusPolicy: snapshot.policy, ...(options.visibility === "all" ? { visibility: "all" } : {}),
+      ...(options.maxEntries === undefined ? {} : { maxEntries: options.maxEntries }),
+      ...(options.corpusScopes === undefined ? {} : { corpusScopes: options.corpusScopes }),
+      ...(filterBinary ? { filterBinary: true } : {}) },
     timeoutMs: options.timeoutMs ?? 25_000, signal: options.signal });
   const data = result.structured.data;
   const paths = (value: unknown, directories: boolean): value is string[] => Array.isArray(value)
@@ -147,33 +231,80 @@ export async function enumerateNavigationCorpus(
         && path.split("/").every(part => part !== "" && part !== "." && part !== "..")));
   if (data.corpusPolicyVersion !== 1 || data.root !== snapshot.root
     || options.visibility === "all" && data.corpusVisibility !== "all"
-    || result.structured.completeness.complete !== true || !paths(data.files, false) || !paths(data.directories, true)) {
+    || options.corpusScopes !== undefined && JSON.stringify(data.corpusScopes) !== JSON.stringify(options.corpusScopes)
+    || result.structured.completeness.complete !== true || !paths(data.files, false) || !paths(data.directories, true)
+    || options.corpusScopes !== undefined && data.files.some((file: string) => !options.corpusScopes!.some(scope => file.startsWith(`${scope}/`)))) {
     throw new Error("Native runtime did not return a complete policy-aware corpus census");
   }
   check();
-  const files: string[] = [];
+  let files: string[];
   let binaryFiles = 0;
-  for (const file of data.files) {
-    check();
-    // Text scans own binary/heavy-file outcomes themselves. Preparation keeps
-    // its existing eligibility filter; neither path changes directory ownership.
-    if (lane === "code" && !options.metadataOnly) {
-      const absolute = join(snapshot.root, file);
-      if (isBinaryOrHeavyExtension(absolute)) { binaryFiles++; continue; }
-      if (realpathSync(absolute) !== absolute) throw new Error(`Corpus path changed: ${file}`);
-      const descriptor = openSync(absolute, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-      try {
-        if (!fstatSync(descriptor).isFile()) throw new Error(`Corpus path is not a regular file: ${file}`);
-        const sample = Buffer.alloc(8192);
-        const length = readSync(descriptor, sample, 0, sample.length, 0);
-        if (looksBinary(sample.subarray(0, length))) { binaryFiles++; continue; }
-      } finally { closeSync(descriptor); }
+  if (filterBinary && data.binaryFiltered === true && typeof data.binaryFiles === "number" && Number.isSafeInteger(data.binaryFiles) && data.binaryFiles >= 0) {
+    // Native Rust census already validated regular-file/O_NOFOLLOW/binary in parallel.
+    files = data.files;
+    binaryFiles = data.binaryFiles;
+  } else {
+    files = [];
+    const sample = Buffer.allocUnsafe(1024);
+    for (const file of data.files) {
+      check();
+      // Text scans own binary/heavy-file outcomes themselves. Preparation keeps
+      // its existing eligibility filter; neither path changes directory ownership.
+      if (filterBinary) {
+        const absolute = join(snapshot.root, file);
+        if (isBinaryOrHeavyExtension(absolute)) { binaryFiles++; continue; }
+        let memoKey: string | undefined;
+        try {
+          const st = lstatSync(absolute);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            memoKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+            const cached = fileStatMemo.get(memoKey);
+            if (cached && cached.realPath === absolute) {
+              if (cached.isBinary) { binaryFiles++; continue; }
+              files.push(file);
+              continue;
+            }
+          }
+        } catch {
+          // Fall through to exact realpathSync/openSync error handling below.
+        }
+        const realPath = realpathSync(absolute);
+        if (realPath !== absolute) throw new Error(`Corpus path changed: ${file}`);
+        const descriptor = openSync(absolute, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        try {
+          const fst = fstatSync(descriptor);
+          if (!fst.isFile()) throw new Error(`Corpus path is not a regular file: ${file}`);
+          const length = readSync(descriptor, sample, 0, sample.length, 0);
+          const isBinary = looksBinary(sample.subarray(0, length));
+          const finalKey = `${fst.dev}:${fst.ino}:${fst.size}:${fst.mtimeMs}`;
+          rememberFileStat(finalKey, { realPath, isBinary });
+          if (isBinary) { binaryFiles++; continue; }
+        } finally { closeSync(descriptor); }
+      }
+      files.push(file);
     }
-    files.push(file);
   }
   check();
   if (compileLaneCorpusPolicy(root, undefined, lane, options).digest !== snapshot.digest) {
     throw new Error("Navigation policy changed during corpus census");
+  }
+  if (cacheKey) {
+    const finalDirSig = directoryStatSignature(snapshot.root, options.corpusScopes);
+    if (finalDirSig === initialDirSig) {
+      if (corpusCache.size >= CORPUS_CACHE_MAX && !corpusCache.has(cacheKey)) {
+        const oldest = corpusCache.keys().next().value;
+        if (oldest !== undefined) corpusCache.delete(oldest);
+      }
+      corpusCache.set(cacheKey, {
+        cachedAt: performance.now(),
+        root: snapshot.root,
+        policyDigest: snapshot.digest,
+        dirSig: finalDirSig,
+        files: [...files],
+        directories: [...data.directories],
+        binaryFiles,
+      });
+    }
   }
   return { ...snapshot, files, directories: data.directories, binaryFiles };
 }

@@ -1,3 +1,4 @@
+<!--
 ---
 title: "jeito codeweave-pi decision register"
 description: "Index of accepted and provisional product and architecture decisions whose reasoning must remain retrievable without confusing proposal with shipped behavior."
@@ -9,6 +10,7 @@ owns: "Which accepted and provisional decisions exist and where their preserved 
 audience: contributor
 related: [docs/current-truth.md, docs/harness-doctrine.md, docs/evidence.md]
 ---
+-->
 
 # Decision register
 
@@ -19,9 +21,9 @@ Accepted decisions keep their reasoning here after the phase plans that produced
 | [R5 CRG clean break](r5-crg-clean-break.md) | historical · superseded by the CRG retirement | Why CRG shipped as pristine stock plus one watch/daemon patch through one extension-local normal-pip runtime; retained for its rejected alternatives |
 | [Owned pi-nav N-API backend](pi-nav-owned-backend.md) | accepted | Why native queries run in an in-process N-API addon instead of a persistent MCP child |
 | [Proof-preserving mutation](proof-preserving-mutation.md) | accepted | Why displayed source becomes edit authority without redundant reads, and why the edit engine salvages provably-safe intent |
+| [V5 polyglot graph, atomic syntax guard, and codemode bridge](v5-polyglot-graph-and-codemode-bridge.md) | accepted | Why atomic syntax-rollback in edit, package-qualified polyglot graphs with honest completeness, zero-disk external state, and verify.closeout won—and why hazard lenses, exploration_paralysis, silent grep rerouting, and 3 GB GGUF QMD were retired |
 | [Provider fusion](current-source-pi-nav-with-prepared-crg-provider-fusion.md) | historical · superseded | Why codeweave-pi implements live alias-aware identity and carriers in pi-nav and once retained CRG for prepared candidates |
 | [Monorepo root is always indexed](monorepo-root-always-indexed.md) | historical · superseded | Why monorepo ambiguity never blocks root preparation, and why per-package fan-out and automatic sibling scanning were rejected |
-
 ## Provisional decisions
 
 | Decision | Status | Owns |

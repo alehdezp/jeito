@@ -21,9 +21,15 @@ export function isSectionSelectorChunk(chunk: string): boolean {
 
 export function parseCompactSectionRef(value: string): CompactSectionRef | undefined {
   const raw = String(value ?? "").trim();
+  const doubleColon = raw.lastIndexOf("::");
+  if (doubleColon > 0) {
+    const docPath = raw.slice(0, doubleColon).trim();
+    const selector = parseSectionSelectorChunk(raw.slice(doubleColon + 2));
+    if (docPath && selector) return { docPath, ...selector };
+  }
   const colon = raw.lastIndexOf(":");
   if (colon <= 0) return undefined;
-  const docPath = raw.slice(0, colon).trim();
+  const docPath = raw.slice(0, colon).trim().replace(/:+$/, "");
   const selector = parseSectionSelectorChunk(raw.slice(colon + 1));
   if (!docPath || !selector) return undefined;
   return { docPath, ...selector };

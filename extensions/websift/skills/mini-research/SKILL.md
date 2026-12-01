@@ -1,87 +1,55 @@
 ---
 name: mini-research
-description: "Bounded W1/W2 web source work: a fact-check against one authoritative source, or a light 2-3 source check for a low-stakes question. Normally stateless — answers in chat with fetched URLs, no research folder. Escalates to skill/research on any W3/W4 trigger: best/superior/comparative, conflicting sources, several hard constraints, fast-moving/frontier/social evidence, a consequential install/architecture/money/security/strategy decision, or repeated searches returning adjacent results. Do not use for a single known URL (just fetch it) or for routine library docs (use web_lookup)."
+description: "Resolve a contained source-dependent question through targeted discovery and source reading. Normally answer in chat without research files; escalate when consequential uncertainty requires a broader investigation. Use web_fetch for known URLs and context7 for routine library documentation."
 disable-model-invocation: false
-updated: "2026-09-23 12Z"
+updated: "2026-10-14 21Z"
 ---
 
-# Mini Research Operator (W1/W2)
+# Mini research
 
-`mini-research` is the default bounded web source check. It answers a low-stakes question with one to three fetched sources and stops. It is **not** the serious-research workflow — that is `skill/research` (`../research/SKILL.md`), which owns multi-lane rejection loops, the Closure Gate, durable research state, and full warrants.
+Use the same evidence-driven loop as [research](../research/SKILL.md), with a small working set of questions. W1/W2 describes contained work, not a query or source quota.
 
-## Activation boundary
+## Answer the actual question
 
-Use ordinary tools without this skill for a single known URL (`web_fetch`) or routine versioned library docs (`web_lookup`).
+Identify the fact or uncertainty to resolve and its version/date/platform. Prefer a known authoritative source when it directly answers the question; search only when the source or required passage is unknown.
 
-Use `mini-research` when:
+Before a call, know what it could establish. After the result:
 
-- **W1 fact-check:** one current fact needs one authoritative source.
-- **W2 light research:** a low-stakes question needs two or three source checks, with no comparison, conflict, or consequential decision.
+- Read the decisive source, including qualifications and surrounding context.
+- Confirm, reject, or narrow the claim.
+- Follow a consequential reference or contradiction.
+- Choose the next call from what remains unknown.
 
-**Escalate to `skill/research` (`../research/SKILL.md`) — hand off, do not continue here — when any W3/W4 trigger is present:**
+A successful search is not the answer. Zero results may reflect vocabulary, indexing, access, or filters. Change the relevant dimension rather than repeating the same query or switching providers without a reason.
 
-- the user explicitly invokes `skill/research`, or says hard/serious/thorough/compare deeply/deep research/W4;
-- the task asks for best, superior, comparative, latest, emerging, frontier, social, or current practitioner evidence;
-- several hard constraints must all hold;
-- sources conflict, freshness is material, or source authority is unclear;
-- a consequential install/architecture/money/security/law/health/strategy decision depends on the answer;
-- repeated ordinary searches return adjacent results instead of the target;
-- a reusable skill/package/tool may avoid significant reinvention but fit and currentness require investigation.
+## Select the operation
 
-If a W2 check surfaces a trigger mid-run, stop the bounded work and escalate. Do not attempt the Closure Gate, multi-lane rejection loops, or full warrants here — those belong to `skill/research`.
+- `web_search`: discover URLs through one TinyFish Search request, never Serper or a provider fallback. Its default freshness is 30 days; use `all` when historical or undated material matters.
+- `web_fetch`: read known sources. `query_terms` adds ranked passages and exact cache ranges; inspect those ranges or broader content as needed. Page mode reuses the saved copy; ordinary-page download refreshes it.
+- `context7`: prefer it for unresolved third-party library API questions; match the project's version. If deferred, request its exact name through the available `tools` control.
+- `web_lookup`: before designing a new Pi extension or agent skill, discover existing ecosystem candidates. The npm branch is Pi packages, not general dependency search; inspect source before recommending.
+- `web_answer`: provisional orientation; verify decisive citations.
 
-## Stateless by default
+Use a specialist when its distinct evidence surface is useful, without automatically turning a contained question into deep research. If it is inactive and the host exposes `tools`, request its exact name and read the live schema. [Tool preflight](../research/references/tool-lane-preflight.md) covers availability and constraints.
 
-Answer in chat. **Do not create a research folder, `.research` link, or other durable state for W1/W2.** Record state only if the user explicitly asks to persist it, or if the work escalates — at which point `skill/research` and its [`references/folder-system.md`](../research/references/folder-system.md#canonical-location-and-identity) own portable W3/W4 storage. Depth should change the work performed, not just the label used; a W1/W2 task that needs durable state is a W3/W4 task and should escalate.
+## Match support to the claim
 
-## Bounded budget
+Search snippets and generated answers are leads. Fetched content proves what that source says, not automatically that it is true or applies locally. One authoritative source can establish its own documented contract; broader or contested claims may need independent evidence.
 
-- **W1:** one authoritative source fetched. Stop when the fact is confirmed or refuted.
-- **W2:** two to three source checks. Stop when the low-stakes question is answered or a trigger appears.
-- Roughly five searches and three fetches is the ceiling before reconsidering scope. If the answer still depends on an untested assumption or an unfetched source, escalate rather than spend more.
+Check source identity, version/date, exact support, and material limits. Cite the source actually read. Keep inference distinguishable from the source's statement. Do not invent cache ranges or other locators.
 
-## Evidence discipline (shared with skill/research)
+Use [evidence and warrants](../research/references/evidence-and-warrants.md) when support is ambiguous, and [social and gated sites](../research/references/social-and-gated-sites.md) when those surfaces matter.
 
-Read the shared reference before relying on a right or warrant; do not duplicate it here.
+## Continue, close, or deepen
 
-- **Evidence rights and warrants:** [`../research/references/evidence-and-warrants.md`](../research/references/evidence-and-warrants.md) — lead-only vs evidence-eligible vs verified, fetched-page content classes, and the minimal warrant.
-- **Tool/lane preflight:** [`../research/references/tool-lane-preflight.md`](../research/references/tool-lane-preflight.md) — only when a provider/lane is named, unavailable, or non-default.
+Stop when the contained question is supported and no unresolved consequential issue requires another action. Continue while a useful next call could resolve missing support; there is no fixed call ceiling.
 
-Core rules that always apply:
+Escalate to [research](../research/SKILL.md) when the answer requires a broader set of dependent questions, difficult comparisons, unresolved consequential contradictions, or investigation proportional to high stakes. Carry forward sources and open questions; do not restart or merely announce a handoff. A keyword such as “latest,” use of a specialist, or a request to save the answer does not by itself require escalation.
 
-1. **Search output is discovery.** `web_search` snippets/rankings/provider answers, `web_answer` syntheses, and catalog rows are `lead-only` until the primary passage is fetched/read with `web_fetch`. Fetch returns full content up to 5K tokens (heading navigation beyond), prints the cache path, and `query_terms` overlays ranked matches with exact line ranges — read the file at those lines instead of refetching.
-2. **Prefer primary sources.** Official docs/specs/changelogs, upstream source, registries, and `web_lookup` context7 for versioned library docs. "Official" is not timeless — check version and date.
-3. **Mechanical check before relying on a Tier 3 or fast-moving source:** the URL resolves and the quoted claim appears in the fetched page. Snippets are not sufficient.
-4. **External evidence does not override local truth.** Bind to pinned version, date, platform, and current local behavior before applying.
-5. **Say "I don't know" when nothing reaches evidence-eligible.** Do not soften unsupported claims with "likely" or "appears to."
+If evidence is inaccessible or necessary work exceeds authorization, give the supported partial result and the concrete blocker. Do not label it complete.
 
-## Live public web surface
+## Keep output and state small
 
-The startup-active tools are `web_search`, `web_fetch`, `web_answer`, and `web_lookup`.
+Answer naturally in chat with decisive sources and material limits. Do not print a per-call ledger or force an Answer/Source/Warrant template.
 
-- `web_search` — lead-only Serper/Google lexical discovery; one provider attempt with no fallback.
-- `web_fetch` — known-URL extraction with full/smart content and ranked `query_terms`; bounded async `crawl` acquires one locally enforced subtree. `llm_answer` generates or reuses immutable answers keyed by retained page content, objective, and `query_terms`; generated prose remains lossy and exact cached lines remain the evidence authority.
-- `web_answer` — one quick provisional Exa answer with no fallback; fetch decisive citations before relying on it. Verification remains this skill's job.
-- `web_lookup` — Context7 library docs plus SkillsMP and Pi-package catalog leads.
-
-The extension also installs five lazy specialists: `web_search_exa`, `web_search_x`, constrained `web_search_tavily`, `web_answer_exa`, and `web_answer_linkup`. Do not activate them merely to broaden a W1/W2 check. When a distinct provider method becomes decision-relevant, the task has crossed into the `skill/research` preflight and should escalate with its current findings.
-
-Internal operations remain non-callable: Exa Contents/Similar/Research, Tavily full Crawl/Research/usage and query-guided Extract, Linkup structured Search/Research/balance, and xAI model/video controls. Comparative provider roles remain task-scoped; state what a source establishes, not a provider winner.
-
-## Social evidence (only if the question is social)
-
-For X/Reddit/HN/gated evidence, read [`../research/references/social-and-gated-sites.md`](../research/references/social-and-gated-sites.md). Social synthesis is a lead; fetch the cited post and record date and source-of-source. A high-engagement post is a prioritization signal, not quality proof.
-
-## Output shape
-
-Answer compactly in chat:
-
-```text
-Answer: <the claim, narrowly worded>
-Source(s): <fetched URL(s); add the exact locator (heading, paragraph, line, timestamp, or URL fragment) when the fetched surface provides one — never fabricate a locator>
-Warrant: <why the source supports this exact claim>
-Limits: <what it does not prove; freshness/conflict>
-Unverified: <anything left lead-only — name it, do not hedge it into the answer>
-```
-
-If the question turns out to need W3/W4 work, say so and hand off to `skill/research` with the objective and what was already checked.
+Remain stateless by default. Save only when requested or useful for continuation, using the shared [folder owner](../research/references/folder-system.md#canonical-location-and-identity). Persistence alone does not change research depth.

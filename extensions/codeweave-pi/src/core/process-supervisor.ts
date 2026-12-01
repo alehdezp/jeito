@@ -82,6 +82,7 @@ export function spawnSupervisedProcess(command: string, args: string[], options:
     terminateProcessGroup(child, "SIGTERM");
     if (!killTimer) {
       killTimer = setTimeout(() => terminateProcessGroup(child, "SIGKILL"), killGraceMs);
+      killTimer.unref?.();
     }
   };
 
@@ -94,6 +95,7 @@ export function spawnSupervisedProcess(command: string, args: string[], options:
 
   if (options.timeoutMs && options.timeoutMs > 0) {
     timeoutTimer = setTimeout(() => terminate("timeout"), options.timeoutMs);
+    timeoutTimer.unref?.();
   }
   if (options.signal?.aborted) onAbort();
   else options.signal?.addEventListener("abort", onAbort, { once: true });

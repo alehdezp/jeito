@@ -1,14 +1,28 @@
+<!--
+---
+title: "fff search: file selection in Pi's editor"
+description: "An indexed @file finder for Pi that respects explicit paths and leaves ordinary completion alone."
+tags: [jeito, fff, autocomplete, file-search]
+created: 2026-08-28
+status: pre-release
+owns: "fff search purpose, divergence, installation, and verification"
+audience: mixed
+related: [LICENSE, ../../docs/getting-started.md]
+updated: "2026-09-23 13Z"
+---
+-->
+
 # fff search
 
-![fff search banner: indexed @file completion for Pi, with a blinking caret and a highlighted file match.](docs/images/v2-banner.svg)
+![FFF Search — indexed @file completion.](docs/images/v2-banner.svg)
 
-**fff search is a finder choice for `@file` completion that puts path knowledge in the person's hands.** Naming the file lets the agent work from a path the person chose instead of one it inferred, and a warm project index answers without rescanning the tree. Pi already has fuzzy `@file` completion, so this is a choice of finder, not a missing feature. The cost is a native dependency, a watcher and local history databases; there is no comparison showing it picks better files or finishes tasks faster than Pi's finder.
+Naming the file in a request lets the agent work from a path you chose rather than one it inferred. Pi already has fuzzy `@file` completion, so fff search is a choice of finder, not a missing feature supplied to Pi. It keeps a project file inventory warm between queries and records the files you select. That costs a native dependency, a watcher and local history databases; there is no comparison showing that it picks better files or finishes tasks faster than Pi's finder.
 
-The finder wraps Pi's autocomplete provider instead of replacing the editor: ordinary completion still goes to Pi, selection inserts the `@path` reference rather than file contents, and a failed or empty search falls back to Pi's suggestions once the extension has loaded. Fallback cannot help if the native library prevents loading in the first place.
+The integration uses Pi's `addAutocompleteProvider` hook. It adds file completion without occupying the custom-editor slot and preserves the existing provider's methods and trigger characters. Ordinary completion still goes to Pi. For an `@` query, it searches its maintained project index and offers up to 20 candidates; selecting one inserts an `@path` reference, not file contents. If that search fails or finds nothing after the extension has loaded, the same query falls back to Pi's suggestions. Fallback cannot help if the native library prevents the extension from loading in the first place.
 
 ## Let the query set the search boundary
 
-A filename fragment searches the nearest Git repository, or the session directory outside Git. The index warms at session start and a filesystem watcher keeps it current, so repeated queries do not rescan the whole project.
+A filename fragment searches the nearest Git repository, or the session directory outside Git. The index warms at interactive session start and a filesystem watcher keeps it current, so repeated queries do not rescan the whole project. Noninteractive sessions do not warm an editor index. If the host lacks the composable autocomplete API, the extension reports that requirement and keeps stock completion.
 
 A path beginning `~/`, `/`, `../` or `./` asks a different question: what is directly inside *this* directory? fff search reads only that directory's immediate entries, without indexing a second tree. This makes paths outside the project available without a broad scan. Directories retain a trailing slash so you can descend; dotfiles appear when you type a dot. Descendants are not searched, and a mistyped parent is not repaired by looking elsewhere. Even `./` paths inside the project take this route.
 
@@ -16,7 +30,7 @@ A path beginning `~/`, `/`, `../` or `./` asks a different question: what is dir
 
 This autocomplete-only integration is forked from [ShpetimA/pi-fff](https://github.com/ShpetimA/pi-fff), a port of [fff.nvim](https://github.com/dmtrKovalenko/fff.nvim). [FFF](https://github.com/dmtrKovalenko/fff) owns the finder engine and ranking. This package owns the Pi editor integration, explicit-directory routing and fallback. It registers session start/shutdown hooks, but no model tools, commands or skills; the agent's read and search tools are unchanged. If Pi's completion already serves your needs, keep it.
 
-fff search requires `@ff-labs/fff-node` 0.10.6 or newer in the 0.10 line. That minimum avoids repeated Git queries when watcher subscriptions refresh. Selections are recorded in per-project `frecency.db` and `history.db` under `<Pi agent directory>/pi-fff/`. Those databases remain after shutdown, upgrades and removal. Restart Pi after upgrading: replacing a native library on disk does not replace the one loaded in a running process.
+fff search requires `@ff-labs/fff-node` 0.10.6 or newer in the 0.10 line. That minimum avoids repeated Git queries when watcher subscriptions refresh. Selections are recorded in per-project `frecency.db` and `history.db` under `<Pi agent directory>/pi-fff/`. Those databases remain after shutdown, upgrades and removal. Runtime shutdown destroys its owned finder, including one whose initialization finishes after shutdown; externally supplied finders retain their original owner. Restart Pi after upgrading: replacing a native library on disk does not replace the one loaded in a running process.
 
 ## Install from a checkout
 
@@ -47,6 +61,6 @@ With development dependencies installed:
 npm run check --workspace @alehdezp/fff-search
 ```
 
-The [runtime test](tests/runtime.test.mjs) exercises initialization, search, selection tracking and explicit paths. The [watcher test](tests/watcher.test.mjs) exercises file creation, renaming and deletion. Neither tests the interactive editor nor measures an improvement over Pi's finder.
+The [runtime test](tests/runtime.test.mjs) exercises native initialization, search, selection tracking, explicit paths and delayed disposal. The [watcher test](tests/watcher.test.mjs) exercises file creation, renaming and deletion. The [provider tests](tests/editor.test.mjs) check prototype delegation, triggers, quoting, fallback, cancellation and selection tracking. These checks do not establish live terminal coexistence or an improvement over Pi's finder.
 
 MIT licensed; see [`LICENSE`](LICENSE).

@@ -1,27 +1,44 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { harnessEnvelope, nativeToolResult, referenceTokenCount as grepTokenCount } from "../core/harness-result.ts";
 import { prepareExactLeads, prepareSourceAuthority } from "../core/source-authority.ts";
+import { formatHeader, formatNumberedLines, intervalsFromLineNumbers } from "../core/read-renderer.ts";
+import { computeTag, snapshots } from "../core/snapshot-store.ts";
+import { resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
 import { nativeSourceEvidence, nativeRecords } from "../core/pi-nav-evidence.ts";
-import { callPiNav, callAnalysisNavigation, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
-import { canonicalProjectPath, detectProjectRoot } from "../core/project-root.ts";
+import { callPiNav, callAnalysisNavigation, graphQueryWithPiNav, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { canonicalProjectPath, detectNearestPackageRoot, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resultText } from "../core/navigation-clean.ts";
 import { renderGrepCall, renderGrepResult } from "../core/tui-render.ts";
 import { S } from "../core/schema.ts";
 import { asToolCallValidationError, boundedInvalidToolCallResult, normalizedEnum, normalizedInteger, ToolCallValidationError, withToolCallNormalizations } from "../core/tool-call-contract.ts";
 import { homedir } from "node:os";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { HIGH_PRIORITY_CODE_DIRS, LOW_PRIORITY_DIRS, isTestLikePath } from "../core/edges-footer.ts";
 import { enumerateNavigationCorpus } from "../core/navigation-corpus-policy.ts";
-import { extractMarkdownFrontmatterRelationships, MARKDOWN_FRONTMATTER_BUDGET } from "../core/markdown-frontmatter.ts";
+import { createMarkdownFrontmatterExposureState, extractMarkdownFrontmatterRelationships, MARKDOWN_FRONTMATTER_BUDGET, selectMarkdownFrontmatter } from "../core/markdown-frontmatter.ts";
 import { resolveAuthoredDocumentationReference } from "../core/frontmatter-relationships.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "../core/text-normalize.ts";
-import { resolveProjectDocsContext, searchDocsWithQmd } from "../core/qmd-docs-search.ts";
+import { resolveAutoDocsContext, resolveProjectDocsContext, searchDocsWithQmd } from "../core/qmd-docs-search.ts";
+import { expandTilde } from "../core/path-resolve.ts";
+import { blendPositionAwareRrf, computePositionAwareRrf, ensureDocsSchema, formatUntrustedWebBadge, isWebCacheDocPath, openDocsDatabase, persistS1CacheRows, readWebCacheSidecarMeta, rerankCandidatesWithSystemOne, type S1RerankCandidate } from "../core/docs-engine.ts";
+import { projectNavigationCodeS1CacheDbPath, projectNavigationGraphDbPath } from "../core/navigation-config.ts";
 import { structuredMatchContext } from "../core/structured-match-context.ts";
-
-
+import { planSourceReference } from "../core/source-selector.ts";
+import { extractGrepMatches, GREP_OUTPUT_SCHEMA, recordLastStructuredResult, structuredGrepError, structuredGrepMatches, structuredGrepRanked, validationIssue, type GrepConceptLead, type GrepConnections, type GrepFileMeta } from "../core/structured-output.ts";
+import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
+import { normalizeGrepArgs } from "../core/intent-normalizer.ts";
+import { evaluateExpectation } from "../core/expect-check.ts";
+import { getSessionSeenLedger, resolveSeenSessionId, type SessionSeenLedger } from "../core/session-seen-ledger.ts";
 const GREP_MAX_TOKENS = 4_000;
-// Native allocation feedback only. Acceptance always counts the complete reply.
+const CODEMODE_GREP_MAX_TOKENS = 64_000;
+const NATIVE_RANKED_ALLOWANCE_MAX = 4_000;
+const clampRankedRenderAllowance = (value: number): number =>
+  Math.max(1, Math.min(NATIVE_RANKED_ALLOWANCE_MAX, Math.trunc(Number.isFinite(value) ? value : NATIVE_RANKED_ALLOWANCE_MAX)));
+// Native allocation feedback only; final Ranked chargeable text is counted below.
 const MATCHES_RENDER_BYTES = 16_000;
 
 const SYNTAXES = new Set(["auto", "literal", "regex", "symbol"]);
@@ -29,21 +46,21 @@ const OUTPUTS = new Set(["ranked", "matches"]);
 const CASES = new Set(["smart", "sensitive", "insensitive"]);
 const VISIBILITIES = new Set(["project", "all"]);
 const FOCUS_EVIDENCE = ["callers", "callees", "uses", "implementations", "documentation"];
-const INITIAL_FIELDS = ["pattern", "query", "target", "paths", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus"];
-const CONTINUATION_FIELDS = ["cursor", "contextLines"];
-
+const CONNECTIONS_STOP_IDENTIFIERS = new Set(["get", "set", "run", "map", "log", "err", "res", "req", "ctx", "val", "key", "str", "num", "obj", "arr", "fn", "cb", "id"]);
+const INITIAL_FIELDS = ["pattern", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expect"];
+const CONTINUATION_FIELDS = ["cursor", "contextLines", "expand", "expect"];
 // DeepSeek/Kimi-class upstreams (including opencode Zen Go gateways) require
 // function parameters to have a top-level object schema. A root-level anyOf
 // makes every request fail with a 400 before the model runs, so initial-search
-// and cursor-continuation fields share one object schema and the two-form
-// exclusivity is enforced in execute() via rejectObsoleteNavigationParams(),
+// and cursor-continuation fields share one object schema. Execution checks any
+// repeated request fields against retained metadata before continuing.
 // mirroring the read.ts path/paths pattern.
 export const grepParams = {
   ...S.object({
     pattern: S.string("Discover code by behavior or inspect a name. Optional with target; when both are supplied, retain this question while selecting target."),
-    target: S.string("Known code: preferably file:symbol (file::symbol also accepted), or a bare/qualified name. No pattern or paths required for standalone inspection."),
-    query: S.string("Compatibility spelling of pattern; use pattern in new calls. Conflicting values are rejected."),
+    target: S.string("Known code: preferably file:symbol (file::symbol also accepted), a bare existing file path for file inspection, or a bare/qualified name. No pattern or paths required for standalone inspection."),
     paths: S.union([S.string(), S.array(S.string())], "Where to search: one file/directory for ranked, ordered exact targets for matches (each gets its own status line, zeros included). Omit to search the whole project root. Wildcards don't go here — use glob. ~ and ../ resolve."),
+    cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
     syntax: S.string("literal = exact text (grep -F); regex = intentional pattern syntax; symbol = exact name inspection (ranked only). auto (default) respects the output and query shape: ranked questions, lowercase concepts, and identifier pipes use behavior discovery; clear names use exact symbol inspection. Explicit syntax always wins; the result reports what ran."),
     output: S.string("ranked = deep comprehension: rich live cards for an exact symbol or behavior-ranked declarations. matches = exhaustive occurrence audit with exact lines, hierarchy, counts, and cursor pages. Choose matches when every textual occurrence matters; ranked when deciding what code owns or implements something."),
     focus: S.union([S.array(S.string()), S.string(), S.object({
@@ -54,15 +71,35 @@ export const grepParams = {
     visibility: S.string("project (default, respects the project's ignore rules) or all (configurable ignores disabled while safety exclusions remain). Use all only when ignored content is itself the claim, or to confirm a project-scoped zero wasn't filter-caused."),
     glob: S.union([S.string(), S.array(S.string())], "Optional include/exclude glob filtering for directory candidates; exact files bypass it. Wildcards belong here, not in paths."),
     contextLines: S.number("lines around each hit, like grep -C NUM — matches only, 0-10."),
-    cursor: S.string("Continue the original ranked investigation or matches audit with only this cursor. Matches alone accepts a contextLines override. Query, focus, scope and source versions are retained; changed or expired inputs require a new search."),
+    expand: S.boolean("Optional (matches): inline the complete numbered enclosing function/section [start..end] for small hits so you can edit immediately without a follow-up read."),
+    cursor: S.string("Continue the original ranked investigation or matches audit; cursor alone is canonical. Repeated ranked question, target, focus or scope fields are accepted only when retained metadata proves them unchanged. Other restrictions or changed inputs require a separate call without cursor. Matches alone accepts a contextLines override."),
   }, []),
-  description: "Initial grep request or cursor continuation. These forms cannot be mixed. A 'More: cursor <ID>' line means remaining evidence: call grep with ONLY cursor. Matches alone permits an optional contextLines override.",
+};
+
+// Optional clean 8-param occurrence grep schema used when JEITO_SPLIT_REFS=1
+// (structural imports/callers/docs/bridge/coupling move to the dedicated `refs` tool).
+const LEGACY_GREP_ARGS = Symbol.for("jeito.grep.legacyArgs.v1");
+export const splitGrepParams = {
+  ...S.object({
+    pattern: S.string("Exact text/regex pattern OR natural-language mechanism question (auto-routes to [SELECTED] ranked structural code+doc neighborhood when literal search finds 0 matches, or directly with output:'ranked')."),
+    paths: S.union([S.string(), S.array(S.string())], "Optional file or directory path(s) to constrain the search. Omit to search the whole project root."),
+    cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
+    glob: S.union([S.string(), S.array(S.string())], "Optional include/exclude glob filter (e.g. 'src/**/*.ts', '!*.test.ts')."),
+    syntax: S.string("auto (default), literal (exact text, grep -F), or regex."),
+    output: S.string("matches (default, exact literal/regex occurrence lines) or ranked (conceptual/behavior code discovery across unfamiliar repos)."),
+    case: S.string("smart (default) follows casing; sensitive = exact case; insensitive = grep -i."),
+    visibility: S.string("project (default, respects ignore rules) or all (disables configurable ignores while keeping safety exclusions)."),
+    contextLines: S.number("Lines of surrounding context around each match (0-10)."),
+    expand: S.boolean("Optional (matches): inline the complete numbered enclosing function/section [start..end] for small hits so you can edit immediately without a follow-up read."),
+    cursor: S.string("Continue a paged grep result; cursor alone is canonical."),
+  }, []),
 };
 
 export function registerGrepTool(
   pi: ExtensionAPI,
-  options: { callNative?: PiNavCaller; analysisProject?: AnalysisProject } = {},
+  options: { callNative?: PiNavCaller; analysisProject?: AnalysisProject; isCodemodeCall?: (toolCallId: string) => boolean; splitRefs?: boolean } = {},
 ): void {
+  const splitRefsMode = options.splitRefs ?? (process.env.JEITO_SPLIT_REFS !== "0");
   const baseCall = options.callNative ?? callPiNav;
   // Explicit callers retain ownership of their transport. Ordinary registration
   // resolves existing indexed context without activation or per-project paths.
@@ -75,10 +112,56 @@ export function registerGrepTool(
     renderShell: "self",
     renderCall: renderGrepCall as any,
     renderResult: renderGrepResult as any,
-    description: "Understand known code with target, or discover it with pattern. Prefer a returned file:symbol address when known; names also work, and pattern-only queries remain rich. Add focus:['callers','documentation'] for evidence priorities; omit it for the connected answer. Paths are optional, ranked is the default, and output:'matches' audits every eligible occurrence. Explicit literal/regex wins. Continue with cursor alone. Example: grep({target:'src/worker.ts:Worker.flush', focus:['callers','documentation']}).",
-    promptGuidelines: ["Use target for known code and pattern for discovery; either is a complete request. When both appear, retain the question and exact target. Focus is an optional list, not a separate search per category. Paths constrain targets, not permitted same-project connections. Use matches for exhaustive auditing and cursor alone for retained continuation. Similarity is not binding; keep ambiguity and source/coverage limits."],
-    parameters: grepParams,
-    async execute(_toolCallId, params: any, signal, _onUpdate, ctx) {
+    description: splitRefsMode
+      ? "Search code and docs by exact text/regex ([EXHAUSTIVE] occurrence counts, AST scopes, definitions-first ordering) OR by natural-language mechanism question (e.g. grep({ pattern: 'how does generated .pb.go filtering interact with scoring' }) -> [SELECTED] ranked structural code+doc neighborhood). Pass output:'ranked' anytime you want ranked structural owners directly. Use `refs` for structural imports, callers, docs, causal bridge paths, and implicit couplings."
+      : "Search code or inspect symbol blast radius. Two core uses: (1) grep({ pattern }) — default output:'ranked' discovers behavior/declarations; output:'matches' audits exhaustive text/regex lines with AST scopes and Connections: (definitions, callers, callees); (2) grep({ target: 'file.ts:Symbol', focus: ['callers','callees','documentation'] }) for targeted blast-radius inspection (a bare file path inspects that file). Paths are optional, explicit literal/regex wins, and cursor alone continues paged results.",
+    promptGuidelines: splitRefsMode
+      ? ["Use grep({ pattern, paths, glob, syntax, case, visibility, contextLines, expand }) for fast occurrence auditing, output:'ranked' for conceptual discovery across unfamiliar repos, and cursor alone for continuation. Use refs({ target }) for imports, callers, docs, bridge paths, and implicit couplings."]
+      : ["Use grep({ pattern }) for discovery/matches and grep({ target: 'file.ts:Symbol', focus: ['callers','callees','documentation'] }) for blast-radius inspection; either is a complete request. Focus is an optional list, not a separate search per category. Paths constrain targets, not permitted same-project connections. Use output:'matches' for exhaustive auditing and cursor alone for continuation."],
+    parameters: splitRefsMode ? splitGrepParams : grepParams,
+    outputSchema: GREP_OUTPUT_SCHEMA as any,
+    prepareArguments(args: unknown) {
+      const out = normalizeGrepArgs(args) as any;
+      if (out && typeof out === "object" && !Array.isArray(out)) {
+        if (out.query !== undefined) {
+          if (out.pattern === undefined) {
+            out.pattern = out.query;
+            delete out.query;
+          } else if (out.pattern === out.query) {
+            delete out.query;
+          }
+        }
+        // Strip legacy/unadvertised keys before Ajv's additionalProperties:false check
+        // while preserving runtime tolerance in executeGrep.
+        const legacy: Record<string, unknown> = {};
+        let hasLegacy = false;
+        const legacyKeys = splitRefsMode ? (["target", "focus", "expect"] as const) : (["expect"] as const);
+        for (const key of legacyKeys) {
+          if (key in out) {
+            legacy[key] = out[key];
+            delete out[key];
+            hasLegacy = true;
+          }
+        }
+        if (hasLegacy) {
+          Object.defineProperty(out, LEGACY_GREP_ARGS, {
+            value: legacy,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      return out;
+    },
+    execute: async function executeGrep(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
+      const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
+      const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
+      const maxTokens = inCodemode ? CODEMODE_GREP_MAX_TOKENS : GREP_MAX_TOKENS;
+      const stashedLegacy = rawParams && typeof rawParams === "object" ? (rawParams as any)[LEGACY_GREP_ARGS] : undefined;
+      const mergedRawParams = stashedLegacy && typeof stashedLegacy === "object"
+        ? { ...stashedLegacy, ...rawParams }
+        : rawParams;
+      let params: any = normalizeGrepArgs(mergedRawParams);
       const deadline = performance.now() + 25_000;
       const remainingBudget = () => {
         signal?.throwIfAborted();
@@ -93,6 +176,9 @@ export function registerGrepTool(
         remainingBudget();
         return output;
       };
+      if (!options.callNative) {
+        (callWithinDeadline as unknown as { __isDefaultPiNavCaller: boolean }).__isDefaultPiNavCaller = true;
+      }
       const normalizations: string[] = [];
       let root: string;
       let nativeArgs: Record<string, unknown>;
@@ -111,70 +197,679 @@ export function registerGrepTool(
         return { ...found, results: (found.results ?? []).map((item: any) => ({ ...item, doc_path: resolve(docsRoot, item.doc_path) })) };
       })();
       let resolvedSyntax = "";
-      const continuation = typeof params.cursor === "string";
+      let requestedExpand: boolean | undefined;
+      const explicitOutputParam = rawParams?.output !== undefined && rawParams?.output !== null;
+      const explicitLiteralOrRegexParam = rawParams?.syntax === "literal" || rawParams?.syntax === "regex";
+      const explicitVisibilityParam = rawParams?.visibility !== undefined && rawParams?.visibility !== null;
+      let autoRankedFromZeroMatches = false;
+      let autoRankedQuestion = false;
+      let explicitWebCacheTarget = false;
+      let continuation = typeof params.cursor === "string";
+      let cursorMetadataInspected = false;
+      route = continuation ? "continuation" : "ranked";
       try {
-        rejectObsoleteNavigationParams("grep", params, continuation ? CONTINUATION_FIELDS : INITIAL_FIELDS);
-        const normalizedRequest = continuation ? { params, targetFile: undefined, focus: undefined } : await normalizeGrepRequest(params, ctx.cwd, normalizations);
-        params = normalizedRequest.params;
-        const paths = params.paths;
-        validatePaths(paths);
-        root = grepRoot(paths ?? normalizedRequest.targetFile, ctx.cwd);
-        const resolvedPaths = resolveGrepPaths(paths, ctx.cwd);
-        const contextLines = params.contextLines === undefined ? undefined : normalizedInteger(params.contextLines, "grep contextLines", 0, 0, 10, normalizations);
-        if (continuation) {
-          const cursor = String(params.cursor ?? "").trim();
-          if (!cursor) throw new ToolCallValidationError("grep cursor must not be empty.", { received: params.cursor });
-          nativeArgs = compact({ cursor, contextLines });
-          route = "continuation";
-        } else {
-          const pattern = String(params.pattern ?? "");
-          if (!pattern) throw new ToolCallValidationError("grep pattern is required and must not be empty.", { received: params.pattern });
-          authoredPattern = pattern;
-          const syntax = normalizedEnum(params.syntax ?? "auto", "grep syntax", [...SYNTAXES], normalizations);
-          resolvedSyntax = syntax;
-          const output = normalizedEnum(params.output ?? "ranked", "grep output", [...OUTPUTS], normalizations);
-          const caseMode = normalizedEnum(params.case ?? "smart", "grep case", [...CASES], normalizations);
-          const visibility = normalizedEnum(params.visibility ?? "project", "grep visibility", [...VISIBILITIES], normalizations);
-          if (output === "matches" && syntax === "symbol") throw new ToolCallValidationError("grep syntax:'symbol' is valid only with output:'ranked'.", { guidance: ["Use syntax:'literal' or 'regex' for deterministic matches output."] });
-          if (output === "ranked" && contextLines !== undefined) throw new ToolCallValidationError("grep contextLines is valid only with output:'matches'.", { guidance: ["Remove contextLines or switch explicitly to output:'matches'."] });
-          const focus = normalizedRequest.focus;
-          if (focus && ["literal", "regex"].includes(syntax)) throw new ToolCallValidationError("grep focus selects a symbol or behavior target; it cannot override explicit literal or regex matching.");
-          if (output === "matches") {
-            nativeArgs = compact({ pattern, paths: resolvedPaths, syntax, output, case: caseMode, glob: params.glob, visibility, contextLines });
-          } else {
-            const rankedPath = rankedScope(resolvedPaths);
-            nativeArgs = compact({ query: pattern, kind: syntax === "literal" ? "content" : syntax, scope: rankedPath, glob: params.glob, case: caseMode, visibility, expand: 2, focus });
+        try {
+          rejectObsoleteNavigationParams("grep", params, continuation ? [...INITIAL_FIELDS, ...CONTINUATION_FIELDS] : INITIAL_FIELDS);
+          if (params.cwd !== undefined && typeof params.cwd !== "string") {
+            throw new ToolCallValidationError("grep cwd must be a directory string.", { received: params.cwd });
           }
-          route = output;
+          const effectiveCwd = typeof params.cwd === "string" && params.cwd.trim()
+            ? resolve(ctx.cwd, expandTilde(params.cwd.trim()))
+            : ctx.cwd;
+          const hasExplicitCwd = typeof params.cwd === "string" && params.cwd.trim().length > 0;
+          if (continuation) {
+            const selected = await normalizeGrepContinuation(params, effectiveCwd, normalizations, async request => {
+              cursorMetadataInspected = true;
+              return callWithinDeadline(request);
+            }, signal);
+            params = selected.params;
+            continuation = selected.kind === "continue";
+            route = continuation ? "continuation" : "ranked";
+          }
+          const normalizedRequest = continuation ? { params, targetFile: undefined, focus: undefined } : await normalizeGrepRequest(params, effectiveCwd, normalizations, splitRefsMode);
+          params = normalizedRequest.params;
+          const paths = params.paths;
+          validatePaths(paths);
+          const resolvedPaths = resolveGrepPaths(paths, effectiveCwd);
+          // Root follows the selected location, including out-of-project paths;
+          // selectors resolve against effective cwd, not the detected project root.
+          const firstPath = Array.isArray(resolvedPaths) ? resolvedPaths[0] : resolvedPaths;
+          const rootSeed = firstPath ?? normalizedRequest.targetFile ?? effectiveCwd;
+          const detectedRoot = detectProjectRoot(rootSeed).root;
+          root = isUnsafePreparationRoot(detectedRoot) && !isUnsafePreparationRoot(rootSeed)
+            ? rootSeed
+            : detectedRoot;
+          const canonicalRoot = canonicalProjectPath(root);
+          const canonicalEffectiveCwd = canonicalProjectPath(effectiveCwd);
+          const effectiveResolvedPaths = resolvedPaths !== undefined
+            ? resolvedPaths
+            : (hasExplicitCwd && !normalizedRequest.targetFile && canonicalEffectiveCwd !== canonicalRoot
+                ? canonicalEffectiveCwd
+                : undefined);
+          const rawPathList = Array.isArray(paths) ? paths : typeof paths === "string" ? [paths] : [];
+          const resolvedPathList = Array.isArray(resolvedPaths) ? resolvedPaths : resolvedPaths ? [resolvedPaths] : [];
+          explicitWebCacheTarget = rawPathList.some(p => isWebCacheDocPath(String(p)))
+            || resolvedPathList.some(p => {
+              const canonicalTarget = canonicalProjectPath(p);
+              const rel = relative(canonicalRoot, canonicalTarget).replace(/\\/g, "/");
+              return isWebCacheDocPath(rel) || isWebCacheDocPath(canonicalTarget) || isWebCacheDocPath(p);
+            });
+          if (!continuation && !firstPath && !normalizedRequest.targetFile && isUnsafePreparationRoot(effectiveCwd)) {
+            const msg = `Refused unbounded grep scan on broad system/home directory (${effectiveCwd}). Pass explicit paths or run inside a project directory.`;
+            return { ...resultText(msg, harnessEnvelope({ status: "error", summary: msg, next_actions: ["Pass paths:'<subdir>' or paths:['<file>']."], artifacts: [] })), structuredContent: structuredGrepError("ranked", msg) };
+          }
+          if (params.expand !== undefined && typeof params.expand !== "boolean") {
+            throw new ToolCallValidationError("grep expand must be a boolean.", { received: params.expand });
+          }
+          requestedExpand = typeof params.expand === "boolean" ? params.expand : undefined;
+          const clampedContextLines = typeof params.contextLines === "number" && Number.isFinite(params.contextLines)
+            ? Math.max(0, Math.min(10, Math.trunc(params.contextLines)))
+            : params.contextLines;
+          const contextLines = clampedContextLines === undefined ? undefined : normalizedInteger(clampedContextLines, "grep contextLines", 0, 0, 10, normalizations);
+          if (continuation) {
+            const cursor = String(params.cursor ?? "").trim();
+            if (!cursor) throw new ToolCallValidationError("grep cursor must not be empty.", { received: params.cursor });
+            nativeArgs = compact({ cursor, contextLines });
+            route = "continuation";
+          } else {
+            const pattern = String(params.pattern ?? "");
+            if (!pattern) throw new ToolCallValidationError("grep pattern is required and must not be empty.", { received: params.pattern });
+            authoredPattern = pattern;
+            const syntax = normalizedEnum(params.syntax ?? "auto", "grep syntax", [...SYNTAXES], normalizations);
+            resolvedSyntax = syntax;
+            const isDirectQuestion = !explicitOutputParam
+              && syntax === "auto"
+              && !params.target
+              && !params.focus
+              && isClearQuestionQuery(pattern);
+            if (isDirectQuestion) autoRankedQuestion = true;
+            const defaultOutput = splitRefsMode && !params.target && !params.focus && params.syntax !== "symbol" && !isDirectQuestion ? "matches" : "ranked";
+            const resolvedOutputInput = isDirectQuestion ? "ranked" : (params.output ?? defaultOutput);
+            const output = normalizedEnum(resolvedOutputInput, "grep output", [...OUTPUTS], normalizations);
+            const caseMode = normalizedEnum(params.case ?? "smart", "grep case", [...CASES], normalizations);
+            const visibility = normalizedEnum(params.visibility ?? "project", "grep visibility", [...VISIBILITIES], normalizations);
+            if (output === "matches" && syntax === "symbol") throw new ToolCallValidationError("grep syntax:'symbol' is valid only with output:'ranked'.", { guidance: ["Use syntax:'literal' or 'regex' for deterministic matches output."] });
+            if (output === "ranked" && contextLines !== undefined) throw new ToolCallValidationError("grep contextLines is valid only with output:'matches'.", { guidance: ["Remove contextLines or switch explicitly to output:'matches'."] });
+            const focus = normalizedRequest.focus;
+            if (focus && ["literal", "regex"].includes(syntax)) throw new ToolCallValidationError("grep focus selects a symbol or behavior target; it cannot override explicit literal or regex matching.");
+            if (output === "matches") {
+              nativeArgs = compact({ pattern, paths: effectiveResolvedPaths, syntax, output, case: caseMode, glob: params.glob, visibility, contextLines });
+            } else {
+              const rankedPath = rankedScope(effectiveResolvedPaths);
+              const subject = (normalizedRequest as { fileSubject?: { path: string; question?: string; syntax: "auto" | "symbol" } }).fileSubject;
+              if (subject) {
+                const fileScope = rankedPath ?? subject.path;
+                nativeArgs = compact({ query: pattern, kind: "file", scope: fileScope, glob: params.glob, case: caseMode, visibility, expand: 2, focus, fileSubject: compact({ path: subject.path, question: subject.question, syntax: subject.syntax }) });
+              } else {
+                const nativeRankedQuery = syntax === "auto" && isNaturalLanguageFallbackQuery(pattern)
+                  ? pattern.replace(/[.]+/g, " ").replace(/\s+/g, " ").trim()
+                  : pattern;
+                nativeArgs = compact({ query: nativeRankedQuery, kind: syntax === "literal" ? "content" : syntax, scope: rankedPath, glob: params.glob, case: caseMode, visibility, expand: 2, focus });
+              }
+            }
+            route = output;
+          }
+        } catch (error) {
+          if (continuation && !(error instanceof ToolCallValidationError)) throw error;
+          const errorMode: "matches" | "ranked" = params?.output === "matches" ? "matches" : "ranked";
+          if (cursorMetadataInspected && error instanceof ToolCallValidationError) {
+            const invalid = boundedInvalidToolCallResult("grep", new ToolCallValidationError(error.message, {
+              guidance: ["Continue with cursor alone, or send the complete intended request separately without cursor."],
+            }), "metadata-only");
+            return { ...invalid, structuredContent: structuredGrepError(errorMode, validationIssue(invalid)) };
+          }
+          const specific = error instanceof ToolCallValidationError && error.details.guidance.length > 0;
+          const invalid = boundedInvalidToolCallResult("grep", asToolCallValidationError(error, {
+            ...(!specific ? {
+              accepted: ["known code: {target:'src/a.ts:Name'}", "discovery: {pattern:'original question'}", "focused: {pattern:'original question', target:'src/a.ts:Name', focus:['callers','documentation']}", "audit: {pattern:'text', paths:['src/a.ts','src/b.ts'], output:'matches'}", "continuation: {cursor:'grep-…'}"],
+              guidance: ["Use output:'matches' for multiple targets; ranked accepts one path.", "Use glob for wildcard filtering and keep visibility:'project' unless ignored content is the claim."],
+            } : {}),
+            received: params,
+          }));
+          return { ...invalid, structuredContent: structuredGrepError(errorMode, validationIssue(invalid)) };
         }
-      } catch (error) {
-        return boundedInvalidToolCallResult("grep", asToolCallValidationError(error, {
-          accepted: ["known code: {target:'src/a.ts:Name'}", "discovery: {pattern:'original question'}", "focused: {pattern:'original question', target:'src/a.ts:Name', focus:['callers','documentation']}", "audit: {pattern:'text', paths:['src/a.ts','src/b.ts'], output:'matches'}", "continuation: {cursor:'grep-…'}"],
-          guidance: ["Use output:'matches' for multiple targets; ranked accepts one path.", "Use glob for wildcard filtering and keep visibility:'project' unless ignored content is the claim."],
-          received: params,
-        }));
-      }
 
-      try {
-        if (route === "ranked" && !["literal", "regex"].includes(resolvedSyntax)
+        const useWideCompactPool = route === "ranked"
+          && !continuation
+          && !nativeArgs.focus
+          && requestedExpand !== true
+          && !options.callNative
+          && !["literal", "regex"].includes(resolvedSyntax)
+          && isNaturalLanguageFallbackQuery(authoredPattern);
+        if (route === "ranked" && !["literal", "regex"].includes(resolvedSyntax) && !useWideCompactPool
           || continuation && String(nativeArgs.cursor).startsWith("grep-ranked-")) {
-          nativeArgs = { ...nativeArgs, retainRankedRender: true, rankedRenderAllowance: GREP_MAX_TOKENS };
+          nativeArgs = { ...nativeArgs, retainRankedRender: true, rankedRenderAllowance: clampRankedRenderAllowance(maxTokens) };
         } else if (route === "matches" || continuation && String(nativeArgs.cursor).startsWith("grep-")) {
           nativeArgs = { ...nativeArgs, retainMatchesRender: true };
         }
-        const output = await callWithinDeadline({
-          root,
-          operation: "pi_nav_search",
-          args: nativeArgs,
-          timeoutMs: 25_000,
-          signal,
-        });
+        let output: NativeOutput;
+        let liveAstFallbackNotice = "";
+        const fallbackSymbol = route === "ranked" && !continuation
+          ? extractFallbackSymbolName(nativeArgs, authoredPattern)
+          : undefined;
+        const runIdentifierMatchesFallback = async (symbolName: string): Promise<NativeOutput> => {
+          const escaped = symbolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const fallbackPaths = typeof nativeArgs.scope === "string" ? nativeArgs.scope : root;
+          const fallbackArgs = compact({
+            pattern: `\\b${escaped}\\b`,
+            paths: fallbackPaths,
+            syntax: "regex",
+            output: "matches",
+            case: "sensitive",
+            glob: nativeArgs.glob,
+            visibility: nativeArgs.visibility,
+            retainMatchesRender: true,
+          });
+          route = "matches";
+          resolvedSyntax = "regex";
+          authoredPattern = fallbackArgs.pattern as string;
+          nativeArgs = fallbackArgs;
+          liveAstFallbackNotice = `Note: unindexed live AST caller walk exceeded budget; showing fast identifier matches for \`${symbolName}\` with enclosing AST scopes.`;
+          return callWithinDeadline({
+            root,
+            operation: "pi_nav_search",
+            args: nativeArgs,
+            timeoutMs: Math.min(10_000, remainingBudget()),
+            signal,
+          });
+        };
+        const runIndexedRankedFallback = async (
+          queryText: string,
+          overrideArgs?: Record<string, unknown>,
+        ): Promise<NativeOutput | undefined> => {
+          const effectiveArgs = overrideArgs ?? nativeArgs;
+          const STOP = new Set([
+            "how", "does", "what", "where", "when", "why", "which", "who", "the", "and", "for", "with",
+            "from", "that", "this", "into", "are", "is", "in", "on", "of", "to", "a", "an", "by", "or",
+            "as", "at", "be", "it", "not", "but", "can", "if", "do", "work", "works", "used", "use",
+            "using", "code", "file", "files", "function", "method", "class", "handle", "handles",
+          ]);
+          const splitIdent = (raw: string): string[] => raw
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+            .replace(/[^A-Za-z0-9]+/g, " ")
+            .toLowerCase()
+            .split(/\s+/)
+            .filter(t => t.length >= 2 && !STOP.has(t));
+          const rawWords = queryText.match(/[A-Za-z0-9_.-]+/g) ?? [];
+          const termSet = new Set<string>();
+          const exactIdentifiers = new Set<string>();
+          for (const w of rawWords) {
+            const low = w.toLowerCase();
+            if (w.length >= 4 && /[A-Z_]/.test(w)) exactIdentifiers.add(low);
+            for (const tok of splitIdent(w)) termSet.add(tok);
+          }
+          const terms = [...termSet];
+          if (terms.length === 0) return undefined;
+          const wantsTestsOrScripts = terms.some(t => ["test", "tests", "spec", "benchmark", "script", "scripts", "eval"].includes(t));
+          const lowPriDirs = new Set([...LOW_PRIORITY_DIRS, "eval", "evals", "fixtures"]);
+
+          let canonicalRoot = root;
+          try { canonicalRoot = await realpath(detectProjectRoot(root).root); } catch {}
+
+          const collectScopeEntries = (source: Record<string, unknown>): string[] => {
+            if (typeof source.scope === "string" && source.scope.trim()) return [source.scope.trim()];
+            if (typeof source.paths === "string" && source.paths.trim()) return [source.paths.trim()];
+            if (Array.isArray(source.paths)) {
+              return source.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(p => p.trim());
+            }
+            return [];
+          };
+          const rawScopeList = collectScopeEntries(effectiveArgs).length > 0
+            ? collectScopeEntries(effectiveArgs)
+            : collectScopeEntries(nativeArgs);
+          const hasExplicitScope = rawScopeList.length > 0;
+          let coversWholeRepo = false;
+          const scopePrefixes: string[] = [];
+          for (const rawTarget of rawScopeList) {
+            let resolvedTarget = resolve(root, rawTarget);
+            try { resolvedTarget = await realpath(resolvedTarget); } catch {}
+            const relScope = relative(canonicalRoot, resolvedTarget).replace(/\\/g, "/").replace(/\/+$/, "");
+            if (relScope === "" || relScope === ".") {
+              coversWholeRepo = true;
+            } else if (!relScope.startsWith("..") && !isAbsolute(relScope)) {
+              scopePrefixes.push(relScope);
+            }
+          }
+          const matchesScope = (fp: string): boolean => {
+            if (!hasExplicitScope || coversWholeRepo) return true;
+            const norm = fp.replace(/\\/g, "/").replace(/^\.\//, "");
+            return scopePrefixes.some(prefix => norm === prefix || norm.startsWith(`${prefix}/`));
+          };
+          const effectiveGlob = effectiveArgs.glob ?? nativeArgs.glob ?? params.glob;
+          const globFilter = compileGrepGlobFilter(effectiveGlob);
+
+          type ScoredHit = {
+            filePath: string;
+            kind: string;
+            name: string;
+            signature: string;
+            startLine: number;
+            endLine: number;
+            score: number;
+          };
+          const scored: ScoredHit[] = [];
+          const dbPath = projectNavigationGraphDbPath(canonicalRoot);
+          let usedGraphSqlite = false;
+
+          if (existsSync(dbPath) && (!hasExplicitScope || coversWholeRepo || scopePrefixes.length > 0)) {
+            let db: DatabaseSync | undefined;
+            try {
+              db = new DatabaseSync(dbPath, { readOnly: true });
+              const rows = (!hasExplicitScope || coversWholeRepo)
+                ? db.prepare("SELECT file_path, kind, name, qualified_name, receiver_type, signature, is_exported, start_line, end_line, authority FROM nodes")
+                    .all()
+                : db.prepare(
+                    `SELECT file_path, kind, name, qualified_name, receiver_type, signature, is_exported, start_line, end_line, authority FROM nodes WHERE ${scopePrefixes.map(() => "(file_path = ? OR file_path LIKE ?)").join(" OR ")}`,
+                  ).all(...scopePrefixes.flatMap(p => [p, `${p}/%`])) as Array<{
+                    file_path: string; kind: string; name: string; qualified_name: string;
+                    receiver_type: string | null; signature: string; is_exported: number;
+                    start_line: number; end_line: number; authority: number;
+                  }>;
+              usedGraphSqlite = true;
+              for (const row of rows as Array<{
+                file_path: string; kind: string; name: string; qualified_name: string;
+                receiver_type: string | null; signature: string; is_exported: number;
+                start_line: number; end_line: number; authority: number;
+              }>) {
+                const fp = String(row.file_path ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+                const name = String(row.name ?? "");
+                if (!fp || !name || name.startsWith("import ")) continue;
+                if (!matchesScope(fp)) continue;
+                if (globFilter && !globFilter(fp)) continue;
+                const kind = String(row.kind ?? "symbol");
+                const sig = String(row.signature ?? "");
+                const qual = String(row.qualified_name ?? "");
+                const nameLow = name.toLowerCase();
+                const fpLow = fp.toLowerCase();
+                const sigLow = sig.toLowerCase();
+                const qualLow = qual.toLowerCase();
+                const nameToks = new Set(splitIdent(name));
+                const fpToks = new Set(splitIdent(fp));
+
+                let rawScore = 0;
+                let matchedTerms = 0;
+                if (exactIdentifiers.has(nameLow)) rawScore += 28;
+                for (const t of terms) {
+                  let hitTerm = false;
+                  if (nameLow === t) { rawScore += 16; hitTerm = true; }
+                  else if (nameToks.has(t)) { rawScore += 9; hitTerm = true; }
+                  else if (nameLow.includes(t) && t.length >= 4) { rawScore += 4.5; hitTerm = true; }
+                  if (fpToks.has(t)) { rawScore += 5.5; hitTerm = true; }
+                  else if (fpLow.includes(t) && t.length >= 4) { rawScore += 2.5; hitTerm = true; }
+                  if (qualLow.includes(t) && t.length >= 4) { rawScore += 2.0; hitTerm = true; }
+                  if (sigLow.includes(t) && t.length >= 4) { rawScore += 2.0; hitTerm = true; }
+                  if (hitTerm) matchedTerms++;
+                }
+                if (matchedTerms === 0 || rawScore < 4) continue;
+                const coverage = matchedTerms / terms.length;
+                let score = rawScore * (0.45 + 1.55 * Math.pow(coverage, 1.25));
+                if (row.is_exported) score *= 1.18;
+                if (kind === "var" || kind === "symbol") score *= 0.55;
+                else if (kind === "function" || kind === "method" || kind === "class" || kind === "interface" || kind === "struct" || kind === "trait") score *= 1.15;
+                score += Math.min(3, Number(row.authority ?? 0) * 0.5);
+                const segs = fpLow.split("/").slice(0, -1);
+                if (!wantsTestsOrScripts) {
+                  if (isTestLikePath(fp)) score *= 0.35;
+                  else if (segs.some(s => lowPriDirs.has(s))) score *= 0.5;
+                  else if (segs.some(s => HIGH_PRIORITY_CODE_DIRS.has(s))) score *= 1.2;
+                }
+                scored.push({
+                  filePath: fp,
+                  kind,
+                  name,
+                  signature: sig,
+                  startLine: Math.max(1, Number(row.start_line ?? 1)),
+                  endLine: Math.max(1, Number(row.end_line ?? row.start_line ?? 1)),
+                  score,
+                });
+              }
+            } catch {
+              // Fall through to definitions-first matches fallback below.
+            } finally {
+              try { db?.close(); } catch {}
+            }
+          } else {
+            scheduleBackgroundGraphWarmup(canonicalRoot);
+          }
+
+          scored.sort((a, b) => b.score - a.score || a.filePath.localeCompare(b.filePath) || a.startLine - b.startLine);
+          const topHits: ScoredHit[] = [];
+          const perFile = new Map<string, number>();
+          const seenSpan = new Set<string>();
+          for (const item of scored) {
+            const n = perFile.get(item.filePath) ?? 0;
+            if (n >= 2) continue;
+            const key = `${item.filePath}:${item.startLine}:${item.name}`;
+            if (seenSpan.has(key)) continue;
+            seenSpan.add(key);
+            perFile.set(item.filePath, n + 1);
+            topHits.push(item);
+            if (topHits.length >= 8) break;
+          }
+
+          // If graph.sqlite was cold or yielded <3 hits, blend fast definitions-first matches!
+          if (topHits.length < 3) {
+            const probeTerms = [...exactIdentifiers, ...terms.sort((a, b) => b.length - a.length)].slice(0, 3);
+            if (probeTerms.length > 0) {
+              try {
+                const escapedPat = probeTerms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+                const fallbackProbePaths = rawScopeList.length === 1
+                  ? rawScopeList[0]
+                  : rawScopeList.length > 1
+                    ? rawScopeList
+                    : root;
+                const mOut = await callWithinDeadline({
+                  root,
+                  operation: "pi_nav_search",
+                  args: compact({
+                    pattern: escapedPat,
+                    paths: fallbackProbePaths,
+                    syntax: "regex",
+                    output: "matches",
+                    case: "insensitive",
+                    glob: effectiveGlob,
+                    visibility: effectiveArgs.visibility ?? nativeArgs.visibility,
+                  }),
+                  timeoutMs: Math.min(400, remainingBudget()),
+                  signal,
+                });
+                const rows = Array.isArray(mOut?.structured?.data?.matches) ? (mOut.structured.data.matches as any[]) : [];
+                const defRe = /^\s*(?:export\s+)?(?:async\s+)?(?:function\*?|class|interface|type|const|fn|def|func|struct|trait)\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
+                for (const m of rows) {
+                  const fp = String(m?.path ?? "");
+                  const ln = Number(m?.line ?? 0);
+                  const txt = String(m?.text ?? "").trim();
+                  if (!fp || ln < 1) continue;
+                  const dm = defRe.exec(txt);
+                  if (!dm?.[1] && topHits.length >= 5) continue;
+                  const name = dm?.[1] ?? String(m?.symbol ?? probeTerms[0]);
+                  const relFp = (isAbsolute(fp) ? relative(canonicalRoot, fp) : fp).replace(/\\/g, "/").replace(/^\.\//, "");
+                  if (!matchesScope(relFp)) continue;
+                  if (globFilter && !globFilter(relFp)) continue;
+                  if ((perFile.get(relFp) ?? 0) >= 2) continue;
+                  perFile.set(relFp, (perFile.get(relFp) ?? 0) + 1);
+                  topHits.push({
+                    filePath: relFp,
+                    kind: dm ? "declaration" : "match",
+                    name,
+                    signature: txt.slice(0, 120),
+                    startLine: ln,
+                    endLine: ln,
+                    score: dm ? 12 : 6,
+                  });
+                  if (topHits.length >= 8) break;
+                }
+              } catch {}
+            }
+          }
+
+          if (topHits.length === 0) {
+            if ((hasExplicitScope || Boolean(globFilter)) && usedGraphSqlite) {
+              return {
+                text: `# Ranked Search: ${JSON.stringify(queryText)} · [SELECTED · indexed graph.sqlite BM25F]\nNo matching symbols within requested scope/glob.`,
+                sourceRoot: canonicalRoot,
+                sourceSnapshots: [],
+                structured: {
+                  schemaVersion: 1,
+                  operation: "pi_nav_search",
+                  data: {
+                    mode: "ranked",
+                    kind: "auto",
+                    query: queryText,
+                    matches: [],
+                    sourceRows: [],
+                  },
+                  completeness: {
+                    complete: false,
+                    returned: 0,
+                    total: 0,
+                    reason: "indexed_fallback",
+                  },
+                  diagnostics: ["Unindexed live AST walk bypassed via indexed graph.sqlite BM25F fallback (0 matches inside requested scope/glob)."],
+                },
+              };
+            }
+            return undefined;
+          }
+          const snapshotsByCanon = new Map<string, NativeSourceSnapshot>();
+          const sourceRows: Array<{ path: string; line: number; text: string; visibility: string; transformation: string }> = [];
+          const matchesData: Array<Record<string, unknown>> = [];
+          const renderedBlocks: string[] = [
+            `# Ranked Search: ${JSON.stringify(queryText)} · [SELECTED · ${usedGraphSqlite ? "indexed graph.sqlite BM25F" : "fast definitions-first fallback"}]`,
+          ];
+
+          for (const hit of topHits) {
+            const abs = resolve(canonicalRoot, hit.filePath);
+            let canon: string;
+            try {
+              canon = await realpath(abs);
+              const relCheck = relative(canonicalRoot, canon);
+              if (relCheck.startsWith("..") || isAbsolute(relCheck)) continue;
+              const st = statSync(canon);
+              if (!st.isFile() || st.size > MAX_SOURCE_PROOF_FILE_BYTES) continue;
+            } catch {
+              continue;
+            }
+            let snap = snapshotsByCanon.get(canon);
+            if (!snap) {
+              try {
+                const raw = readFileSync(canon, "utf8");
+                const stripped = stripBom(raw);
+                const lineEnding: "lf" | "crlf" = /\r\n/.test(stripped.text) ? "crlf" : "lf";
+                const norm = normalizeToLF(stripped.text);
+                snap = {
+                  canonicalPath: canon,
+                  text: norm,
+                  rawDigest: createHash("sha256").update(raw, "utf8").digest("hex").toUpperCase(),
+                  lineEnding,
+                  bom: stripped.bom,
+                };
+                snapshotsByCanon.set(canon, snap);
+              } catch {
+                continue;
+              }
+            }
+            const fileLines = splitLogicalLines(snap.text).lines;
+            const tag = computeTag(snap.text);
+            const sLine = Math.max(1, Math.min(fileLines.length, hit.startLine));
+            const eLine = Math.max(sLine, Math.min(fileLines.length, Math.min(hit.endLine, sLine + 3)));
+            renderedBlocks.push(`\n### [${hit.filePath}#${tag}] ${hit.kind} ${hit.name} (${hit.filePath}:${hit.startLine}..${hit.endLine})`);
+            for (let ln = sLine; ln <= eLine; ln++) {
+              const lineText = fileLines[ln - 1] ?? "";
+              renderedBlocks.push(`${ln}: ${lineText}`);
+              sourceRows.push({
+                path: canon,
+                line: ln,
+                text: lineText,
+                visibility: "visible_complete",
+                transformation: "verbatim",
+              });
+            }
+            matchesData.push({
+              path: hit.filePath,
+              line: hit.startLine,
+              endLine: hit.endLine,
+              symbol: hit.name,
+              kind: hit.kind,
+              score: Math.round(hit.score * 100) / 100,
+              text: hit.signature.slice(0, 140),
+            });
+          }
+
+          if (matchesData.length === 0) return undefined;
+          return {
+            text: renderedBlocks.join("\n"),
+            sourceRoot: canonicalRoot,
+            sourceSnapshots: [...snapshotsByCanon.values()],
+            structured: {
+              schemaVersion: 1,
+              operation: "pi_nav_search",
+              data: {
+                mode: "ranked",
+                kind: "auto",
+                query: queryText,
+                matches: matchesData,
+                sourceRows,
+              },
+              completeness: {
+                complete: false,
+                returned: matchesData.length,
+                total: Math.max(matchesData.length, scored.length),
+                reason: "indexed_fallback",
+              },
+              diagnostics: [
+                usedGraphSqlite
+                  ? "Unindexed live AST walk bypassed via indexed graph.sqlite BM25F fallback."
+                  : "Unindexed live AST walk bypassed via fast definitions-first fallback (background graph warmup scheduled).",
+              ],
+            },
+          };
+        };
+        try {
+          output = await callWithinDeadline({
+            root,
+            operation: "pi_nav_search",
+            args: nativeArgs,
+            timeoutMs: 25_000,
+            signal,
+          });
+          if (
+            route === "matches"
+            && !continuation
+            && explicitWebCacheTarget
+            && !explicitVisibilityParam
+            && Number(output.structured.completeness?.returned ?? 0) === 0
+          ) {
+            // Rust `pi-nav` natively enforces `.pi-navigation.json` `scope.exclude`
+            // under `visibility: "all"`, so retry directly on the explicit `.cache/web`
+            // targets when `.cache/` is suppressed by global ignore or `.git/info/exclude`.
+            const webFallbackArgs = {
+              ...nativeArgs,
+              visibility: "all",
+            };
+            try {
+              const webOut = await callWithinDeadline({
+                root,
+                operation: "pi_nav_search",
+                args: webFallbackArgs,
+                timeoutMs: Math.min(12_000, remainingBudget()),
+                signal,
+              });
+              output = webOut;
+              nativeArgs = webFallbackArgs;
+            } catch {
+              // Fail open to original project-scoped output if fallback fails.
+            }
+          }
+          if (
+            fallbackSymbol
+            && Number(output.structured.completeness?.returned ?? 0) === 0
+            && output.structured.completeness?.complete === false
+            && String(output.structured.completeness?.reason ?? "") === "timeout"
+          ) {
+            output = await runIdentifierMatchesFallback(fallbackSymbol);
+          } else if (
+            route === "matches"
+            && !continuation
+            && !explicitOutputParam
+            && !explicitLiteralOrRegexParam
+            && Number(output.structured.completeness?.returned ?? 0) === 0
+            && isNaturalLanguageFallbackQuery(authoredPattern)
+          ) {
+            const multiPathMatches = Array.isArray(nativeArgs.paths) && nativeArgs.paths.length > 1;
+            const rankedFallbackArgs = compact({
+              query: authoredPattern.replace(/[.]+/g, " ").replace(/\s+/g, " ").trim(),
+              kind: "auto",
+              scope: multiPathMatches ? undefined : rankedScope(nativeArgs.paths),
+              ...(multiPathMatches ? { paths: nativeArgs.paths } : {}),
+              glob: nativeArgs.glob,
+              case: nativeArgs.case,
+              visibility: nativeArgs.visibility,
+              expand: 2,
+              ...(requestedExpand === true || Boolean(options.callNative)
+                ? { retainRankedRender: true, rankedRenderAllowance: clampRankedRenderAllowance(maxTokens) }
+                : {}),
+            });
+            try {
+              const rankedOut = multiPathMatches
+                ? await runIndexedRankedFallback(authoredPattern, rankedFallbackArgs)
+                : await callWithinDeadline({
+                    root,
+                    operation: "pi_nav_search",
+                    args: rankedFallbackArgs,
+                    timeoutMs: Math.min(12_000, remainingBudget()),
+                    signal,
+                  });
+              if (rankedOut && Number(rankedOut.structured.completeness?.returned ?? 0) > 0) {
+                output = rankedOut;
+                route = "ranked";
+                nativeArgs = rankedFallbackArgs;
+                autoRankedFromZeroMatches = true;
+              }
+            } catch (rankedFallbackErr) {
+              const msg = rankedFallbackErr instanceof Error ? rankedFallbackErr.message : String(rankedFallbackErr);
+              if (/\[pi-nav:(?:live_ast_too_large|live_ast_budget|deadline)\]/i.test(msg)) {
+                const idxOut = await runIndexedRankedFallback(authoredPattern, rankedFallbackArgs);
+                if (idxOut && Number(idxOut.structured.completeness?.returned ?? 0) > 0) {
+                  output = idxOut;
+                  route = "ranked";
+                  nativeArgs = rankedFallbackArgs;
+                  autoRankedFromZeroMatches = true;
+                }
+              }
+            }
+          }
+        } catch (primaryError) {
+          const primaryMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
+          const isLiveAstBail = /\[pi-nav:(?:live_ast_too_large|live_ast_budget)\]/i.test(primaryMsg)
+            || (/\[pi-nav:deadline\]/i.test(primaryMsg) && deadline - performance.now() > 250);
+          if (fallbackSymbol && isLiveAstBail) {
+            output = await runIdentifierMatchesFallback(fallbackSymbol);
+          } else if (route === "ranked" && !continuation && isLiveAstBail && authoredPattern.trim()) {
+            const idxOut = await runIndexedRankedFallback(authoredPattern, nativeArgs);
+            if (!idxOut) throw primaryError;
+            output = idxOut;
+          } else {
+            throw primaryError;
+          }
+        }
         if (continuation) {
           route = output.structured.data.mode === "ranked" ? "ranked" : "matches";
           authoredPattern = String(output.structured.data.query ?? "");
         }
+        const explicitFilesOnly = route === "matches" ? await hasExplicitFileTargetsOnly(nativeArgs.paths) : false;
+        const singleExplicitFile = route === "matches" ? await isSingleExplicitFileScope(nativeArgs.paths) : false;
+        const hasRealSession = Boolean((ctx as any)?.sessionManager);
+        const seenLedger = hasRealSession ? getSessionSeenLedger(resolveSeenSessionId(ctx)) : undefined;
+        const branchEntries = (ctx as any)?.sessionManager?.getBranch?.();
+        if (seenLedger && branchEntries) seenLedger.syncBranchCompressMarker(branchEntries);
+        const allowSeenGrepElision = Boolean(
+          seenLedger
+          && !inCodemode
+          && !continuation
+          && route === "matches"
+          && !singleExplicitFile
+          && requestedExpand !== true,
+        );
+        // Rows the delivered page credited, persisted for edit's cold recovery.
+        let credited: Array<{ canonicalPath?: string; tag: string; digest?: string; intervals: Array<{ start: number; end: number }> }> = [];
+        let nearSymbolsChecked = false;
+        let nearSymbolsHint = "";
+        let appliedConceptLeads: GrepConceptLead[] | undefined;
+        let connectionsChecked = false;
+        let connectionsFooter = "";
+        let resolvedConnections: GrepConnections | undefined;
+        let appliedConnections: GrepConnections | undefined;
+        let latestFileMeta: Map<string, GrepFileMeta> | undefined;
         const finish = async (output: NativeOutput, preparedUnavailable = false) => {
           const admittedOutput = output;
+          if (route === "matches" && !explicitWebCacheTarget) {
+            output = stripWebCacheFromMatchesOutput(output, output.sourceRoot ?? root);
+          }
+          const matchingSpans = nativeRecords(output.structured.data._matchingSourceSpans);
+          const { _matchingSourceSpans: _privateAccounting, ...publicData } = output.structured.data;
+          output = { ...output, structured: { ...output.structured, data: publicData } };
           await validateRankedCorpus(admittedOutput, callWithinDeadline, { signal, timeoutMs: remainingBudget() });
           const proofCall: PiNavCaller = async request => {
             await validateRankedCorpus(admittedOutput, callWithinDeadline, { signal, timeoutMs: remainingBudget() });
@@ -183,7 +878,7 @@ export function registerGrepTool(
           };
           remainingBudget();
           if (preparedUnavailable) {
-            const diagnostic = "Prepared connections unavailable: the enriched response was refused by the output safety boundary; this result uses the saved live navigation only.";
+            const diagnostic = "Prepared connections unavailable: the enriched response was withheld by bounded fitting or the output safety boundary; this result uses the saved live navigation only.";
             const { analysis: _analysis, ...data } = output.structured.data;
             output = { ...output, text: `${output.text}\n${diagnostic}`, structured: {
               ...output.structured, data, diagnostics: [...output.structured.diagnostics, diagnostic],
@@ -192,11 +887,17 @@ export function registerGrepTool(
           // Preview proof/footer first: an oversized attempt earns no source authority.
           const sourceRoot = output.sourceRoot ?? root;
           const evidence = nativeSourceEvidence(output.structured, { capability: "grep", backend: "pi-nav", route });
+          const effectiveCwd = typeof params.cwd === "string" && params.cwd.trim()
+            ? resolve(ctx.cwd, expandTilde(params.cwd.trim()))
+            : ctx.cwd;
           const authority = await prepareSourceAuthority({
-            cwd: ctx.cwd, nativeText: output.text,
+            cwd: effectiveCwd, nativeText: output.text,
             evidence: evidence.map(item => ({ ...item, path: resolve(sourceRoot, item.path) })),
             sourceSnapshots: output.sourceSnapshots, signal, callNative: proofCall,
           });
+          const count = (text: string) => grepTokenCount(route === "ranked" ? rankedChargeableText({ text,
+            nativeText: output.text, sourceRoot, spans: matchingSpans, matches: nativeRecords(publicData.matches),
+            authorities: authority.authorities, sourceSnapshots: authority.sourceSnapshots }) : text);
           let authorityText = authority.text;
           if (route === "ranked" && !authority.complete) {
             const { cursor, completedGroups: _completed, remainingGroups: _remaining, ...data } = output.structured.data;
@@ -212,23 +913,123 @@ export function registerGrepTool(
           const completeness = output.structured.completeness ?? {};
           const returned = Number(completeness.returned ?? 0);
           const coverage = output.structured.data?.coverage as Record<string, unknown> | undefined;
-          let baseText = route === "ranked"
-            ? renderRankedGrepEvidence(output.structured, sourceRoot, authoredPattern, resolvedGrepInterpretation(output.text, resolvedSyntax), String(nativeArgs.scope ?? output.structured.data.scope ?? sourceRoot), authorityText)
-            : clarifyMatchesCoverage(authorityText, coverage);
+          const fileMeta = new Map<string, GrepFileMeta>();
+          for (const auth of authority.authorities) {
+            const snap = authority.sourceSnapshots.find(item => item.canonicalPath === auth.evidence.canonicalPath);
+            const snapLines = snap ? splitLogicalLines(normalizeToLF(stripBom(snap.text).text)).lines : undefined;
+            const fileLines = snapLines?.length;
+            const meta: GrepFileMeta = { hash: auth.tag, ...(fileLines !== undefined ? { fileLines } : {}), ...(snapLines ? { lines: snapLines } : {}) };
+            fileMeta.set(auth.path, meta);
+            fileMeta.set(compactGrepPath(auth.evidence.canonicalPath, sourceRoot), meta);
+            for (const group of nativeRecords(output.structured.data.groups)) {
+              if (typeof group.path === "string" && [auth.evidence.path, auth.evidence.canonicalPath].includes(resolve(sourceRoot, group.path))) {
+                fileMeta.set(group.path, meta);
+              }
+            }
+          }
+          latestFileMeta = fileMeta;
+          let usedCompactRanked = false;
+          const compactRankedCredits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }> = [];
+          const binaryOnlySkipped = route === "matches" && onlyCompiledBinaryArtifactsSkipped(output.structured.data);
+          const isMatchesComplete = route === "matches"
+            && (coverage?.complete !== false || binaryOnlySkipped)
+            && (completeness.complete !== false || binaryOnlySkipped)
+            && !Boolean(coverage?.more)
+            && !output.structured.data?.cursor;
+          let baseText = "";
+          if (
+            route === "ranked"
+            && !continuation
+            && !nativeArgs.focus
+            && String(output.structured.data.kind ?? "") === "fuzzy"
+            && requestedExpand !== true
+            && authority.complete
+            && !options.callNative
+          ) {
+            const compactRanked = await buildCompactRankedNeighborhood({
+              structured: output.structured,
+              sourceRoot,
+              scope: String(nativeArgs.scope ?? output.structured.data.scope ?? sourceRoot),
+              pattern: authoredPattern,
+              autoRankedFromZeroMatches,
+              autoRankedQuestion,
+              sourceSnapshots: authority.sourceSnapshots,
+              remainingBudgetMs: Math.max(0, deadline - performance.now()),
+              signal,
+              fetchAspectMatches: async (aspectQuery: string, aspectTimeoutMs: number) => {
+                const aspectOut = await callWithinDeadline({
+                  root: sourceRoot,
+                  operation: "pi_nav_search",
+                  args: compact({
+                    query: aspectQuery,
+                    scope: nativeArgs.scope,
+                    glob: nativeArgs.glob,
+                    visibility: nativeArgs.visibility,
+                    output: "ranked",
+                  }),
+                  timeoutMs: aspectTimeoutMs,
+                });
+                return nativeRecords(aspectOut.structured?.data?.matches);
+              },
+            });
+            if (compactRanked) {
+              baseText = compactRanked.text;
+              compactRankedCredits.push(...compactRanked.credits);
+              usedCompactRanked = true;
+            }
+          }
+          if (!usedCompactRanked) {
+            baseText = route === "ranked"
+              ? renderRankedGrepEvidence(output.structured, sourceRoot, authoredPattern, resolvedGrepInterpretation(output.text, resolvedSyntax), String(nativeArgs.scope ?? output.structured.data.scope ?? sourceRoot), authorityText)
+              : condenseMatchesWireText(clarifyMatchesCoverage(authorityText, coverage), sourceRoot, fileMeta, isMatchesComplete);
+          }
+          let collapsedTailPaths = new Set<string>();
+          if (!usedCompactRanked && route === "matches" && !continuation && !explicitFilesOnly && returned > 0) {
+            const reordered = reorderMatchesFileSections(baseText, authoredPattern, {
+              collapseTestTail: !isMatchesComplete,
+            });
+            baseText = reordered.text;
+            collapsedTailPaths = reordered.collapsedPaths;
+          }
+          const isCollapsedTailAuth = (authPath: string, canonPath: string): boolean => {
+            if (collapsedTailPaths.size === 0) return false;
+            if (collapsedTailPaths.has(authPath)) return true;
+            const rel = compactGrepPath(canonPath, sourceRoot);
+            return collapsedTailPaths.has(rel);
+          };
+          let collapsedSeenPaths = new Set<string>();
+          if (allowSeenGrepElision && seenLedger && returned > 0) {
+            const collapsed = collapseSeenMatchesText({
+              text: baseText,
+              nativeData: output.structured.data,
+              sourceRoot,
+              authorities: authority.authorities,
+              seenLedger,
+            });
+            baseText = collapsed.text;
+            collapsedSeenPaths = collapsed.collapsedCanonicalPaths;
+          }
           if (route === "matches" && returned === 0) {
             // A correct zero needs no source-handoff jargon — pure subtraction.
             baseText = baseText.split("\n").filter(line => !line.startsWith("Source handoff:")).join("\n");
+          }
+          if (liveAstFallbackNotice) {
+            const withNotice = `${liveAstFallbackNotice}\n${baseText}`;
+            if (count(withNotice) <= maxTokens) baseText = withNotice;
           }
           const publicBaseText = baseText;
           const fallbackLeads = route === "ranked"
             ? eligibleExactLineLeads(output.structured, output.text, String(nativeArgs.kind ?? "auto"), evidence)
             : [];
           const exactProof = fallbackLeads.length
-            ? await prepareExactLeads({ cwd: ctx.cwd, nativeText: publicBaseText,
+            ? await prepareExactLeads({ cwd: effectiveCwd, nativeText: publicBaseText,
               leads: fallbackLeads.map(lead => ({ ...lead, path: resolve(sourceRoot, lead.path) })),
               signal, callNative: proofCall })
             : { text: publicBaseText, promoted: false, artifacts: [] as string[], reason: undefined, commit: () => {} };
-          const coverageComplete = coverage?.complete !== false && completeness.complete !== false;
+          const fileInspection = output.structured.data.kind === "file";
+          const hasReturnedEvidence = returned > 0 || fileInspection
+            && (Number(output.structured.data.fileFactsReturned) > 0 || Number(output.structured.data.indexedFileFactsReturned) > 0);
+          const coverageComplete = (coverage?.complete !== false && completeness.complete !== false) || binaryOnlySkipped;
           const total = Number.isFinite(Number(completeness.total)) ? Number(completeness.total) : undefined;
           const replacementComplete = route === "matches"
             ? coverageComplete && !Boolean(coverage?.more)
@@ -236,46 +1037,671 @@ export function registerGrepTool(
           const literalRegexTokenZero = returned === 0
             && (resolvedSyntax === "literal" || /Resolved:\s*literal\b/i.test(output.text))
             && regexLookingToken(authoredPattern);
+          const literalHintCount = Number(output.structured.data?.literalHintCount ?? 0);
+          const isConceptualQuery = isMultiWordConceptualQuery(authoredPattern);
+          if (
+            route === "matches"
+            && returned === 0
+            && !continuation
+            && !literalRegexTokenZero
+            && literalHintCount === 0
+            && !nearSymbolsChecked
+            && (isConceptualQuery || (authoredPattern.trim().length >= 3 && /[A-Za-z_][A-Za-z0-9_.-]{2,}/.test(authoredPattern)))
+          ) {
+            nearSymbolsChecked = true;
+            try {
+              const rawPaths = nativeArgs.paths;
+              const nearScope = typeof rawPaths === "string"
+                ? rawPaths
+                : Array.isArray(rawPaths) && rawPaths.length === 1 && typeof rawPaths[0] === "string"
+                  ? rawPaths[0]
+                  : undefined;
+              const nearBudget = Math.min(500, remainingBudget());
+              const nearQuery = authoredPattern
+                .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+                .replace(/[^A-Za-z0-9]+/g, " ")
+                .trim()
+                .toLowerCase();
+              if (nearBudget > 20 && nearQuery.length >= 3) {
+                const near = await callWithinDeadline({
+                  root: sourceRoot,
+                  operation: "pi_nav_search",
+                  args: compact({
+                    query: nearQuery,
+                    kind: "auto",
+                    scope: nearScope,
+                    visibility: nativeArgs.visibility,
+                    expand: 0,
+                  }),
+                  timeoutMs: nearBudget,
+                  signal,
+                  precomputedAdmission: admittedOutput.corpusAdmission,
+                  liveOnly: true,
+                });
+                const nearRows = nativeRecords(near.structured?.data?.matches);
+                if (isConceptualQuery) {
+                  const leads: GrepConceptLead[] = [];
+                  const seenLeads = new Set<string>();
+                  for (const row of nearRows) {
+                    const loc = row.location as Record<string, unknown> | undefined;
+                    const p = compactGrepPath(String(loc?.path ?? row.path ?? ""), sourceRoot);
+                    const start = Number(loc?.start ?? row.start ?? 1);
+                    const symbol = String(row.symbol ?? row.name ?? loc?.label ?? "").trim() || undefined;
+                    if (!p || !Number.isFinite(start) || start < 1) continue;
+                    const key = `${p}:${start}:${symbol ?? ""}`;
+                    if (seenLeads.has(key)) continue;
+                    seenLeads.add(key);
+                    const rawPreview = String(row.preview ?? row.snippet ?? row.excerpt ?? "").trim();
+                    const preview = rawPreview
+                      ? rawPreview.slice(0, 120)
+                      : await readLinePreview(resolve(sourceRoot, p), start, symbol ?? p);
+                    leads.push({
+                      path: p,
+                      ...(symbol ? { symbol } : {}),
+                      line: start,
+                      preview,
+                    });
+                    if (leads.length >= 5) break;
+                  }
+                  if (leads.length) {
+                    appliedConceptLeads = leads;
+                    const lines = leads.map(lead =>
+                      `- ${lead.path}:${lead.line}${lead.symbol ? ` (${lead.symbol})` : ""} — ${lead.preview}`
+                    );
+                    nearSymbolsHint = `\n\nRelated code/docs by concept (0 literal matches):\n${lines.join("\n")}`;
+                  }
+                } else {
+                  const hints: string[] = [];
+                  const seenHints = new Set<string>();
+                  for (const row of nearRows) {
+                    const loc = row.location as Record<string, unknown> | undefined;
+                    const srcId = row.sourceIdentity as Record<string, unknown> | undefined;
+                    const p = compactGrepPath(String(loc?.path ?? row.path ?? ""), sourceRoot);
+                    const start = Number(loc?.start ?? row.start ?? 0);
+                    const end = Number(loc?.end ?? row.end ?? start);
+                    const rawKind = String(row.kind ?? srcId?.syntaxKind ?? row.role ?? loc?.role ?? "symbol");
+                    const kind = rawKind.replace(/_(?:definition|declaration|item|statement)$/i, "");
+                    const name = String(row.symbol ?? row.name ?? loc?.label ?? "");
+                    if (!p || !Number.isFinite(start) || start < 1 || !name) continue;
+                    const key = `${p}:${start}:${name}`;
+                    if (seenHints.has(key)) continue;
+                    seenHints.add(key);
+                    const range = end > start ? `${start}..${end}` : `${start}`;
+                    hints.push(`- ${p}:${range} ${kind} ${name}`);
+                    if (hints.length >= 3) break;
+                  }
+                  if (hints.length) nearSymbolsHint = `\n\nNear symbols:\n${hints.join("\n")}`;
+                }
+              }
+            } catch {
+              // Best-effort discovery hint never fails a primary zero-match audit.
+            }
+          }
+          if (
+            route === "matches"
+            && !explicitFilesOnly
+            && !continuation
+            && returned > 0
+            && returned <= 25
+            && !connectionsChecked
+            && /^[A-Za-z_][A-Za-z0-9_]{2,}$/.test(authoredPattern)
+            && !CONNECTIONS_STOP_IDENTIFIERS.has(authoredPattern.toLowerCase())
+          ) {
+            connectionsChecked = true;
+            try {
+              const globList = typeof nativeArgs.glob === "string"
+                ? [nativeArgs.glob]
+                : Array.isArray(nativeArgs.glob)
+                  ? nativeArgs.glob.filter((item): item is string => typeof item === "string" && item.length > 0)
+                  : [];
+              const globMatch = (relPath: string): boolean => {
+                if (globList.length === 0) return true;
+                const norm = relPath.replace(/\\/g, "/");
+                const base = norm.includes("/") ? norm.slice(norm.lastIndexOf("/") + 1) : norm;
+                return globList.some(rawPattern => {
+                  const pattern = rawPattern.replace(/\\/g, "/").replace(/^\.\//, "");
+                  const target = pattern.includes("/") ? norm : base;
+                  return globPatternToRegExp(pattern).test(target);
+                });
+              };
+              const rawPaths = nativeArgs.paths;
+              let singleScope: string | undefined;
+              if (typeof rawPaths === "string") {
+                try { if ((await stat(rawPaths)).isDirectory()) singleScope = rawPaths; } catch {}
+              } else if (Array.isArray(rawPaths) && rawPaths.length === 1 && typeof rawPaths[0] === "string") {
+                try { if ((await stat(rawPaths[0])).isDirectory()) singleScope = rawPaths[0]; } catch {}
+              }
+              const connBudget = Math.min(500, remainingBudget());
+              if (connBudget > 20) {
+                const symOut = await callWithinDeadline({
+                  root: sourceRoot,
+                  operation: "pi_nav_search",
+                  args: compact({
+                    query: authoredPattern,
+                    kind: "symbol",
+                    scope: singleScope,
+                    glob: nativeArgs.glob,
+                    visibility: nativeArgs.visibility,
+                    expand: 0,
+                  }),
+                  timeoutMs: connBudget,
+                  signal,
+                  precomputedAdmission: admittedOutput.corpusAdmission,
+                  liveOnly: true,
+                });
+                const symRows = nativeRecords(symOut.structured?.data?.matches);
+                const definitions: string[] = [];
+                const defFiles: string[] = [];
+                const seenDefs = new Set<string>();
+                for (const row of symRows) {
+                  const role = String(row.role ?? (row.location as any)?.role ?? "");
+                  if (role !== "definition") continue;
+                  const loc = row.location as Record<string, unknown> | undefined;
+                  const srcId = row.sourceIdentity as Record<string, unknown> | undefined;
+                  const p = compactGrepPath(String(loc?.path ?? row.path ?? ""), sourceRoot);
+                  const start = Number(loc?.start ?? row.start ?? 0);
+                  const end = Number(loc?.end ?? row.end ?? start);
+                  const rawKind = String(row.kind ?? srcId?.syntaxKind ?? "symbol");
+                  const kind = rawKind.replace(/_(?:definition|declaration|item|statement)$/i, "");
+                  const name = String(row.symbol ?? row.name ?? loc?.label ?? "");
+                  if (!p || !Number.isFinite(start) || start < 1 || !name) continue;
+                  if (!globMatch(p)) continue;
+                  if (name !== authoredPattern && !name.endsWith(`::${authoredPattern}`) && !name.endsWith(`.${authoredPattern}`)) continue;
+                  const key = `${p}:${start}:${name}`;
+                  if (seenDefs.has(key)) continue;
+                  seenDefs.add(key);
+                  const range = end > start ? `${start}..${end}` : `${start}`;
+                  definitions.push(`${p}:${range} ${kind} ${name}`);
+                  if (!defFiles.includes(p)) defFiles.push(p);
+                  if (definitions.length >= 3) break;
+                }
+                if (definitions.length > 0) {
+                  const callers: string[] = [];
+                  let testCallerCount = 0;
+                  const seenCallers = new Set<string>();
+                  const callees: string[] = [];
+                  const seenCallees = new Set<string>();
+                  const isTestPath = (p: string) => /(?:^|\/)(?:__tests__|tests?|spec)\/|(?:\.|_)(?:test|spec)\.[^.]+$|_test\.go$/i.test(p);
+                  for (const defFile of defFiles.slice(0, 2)) {
+                    const depsBudget = Math.min(500, remainingBudget());
+                    if (depsBudget <= 15) break;
+                    try {
+                      const depsOut = await callWithinDeadline({
+                        root: sourceRoot,
+                        operation: "pi_nav_deps",
+                        args: compact({
+                          path: resolve(sourceRoot, defFile),
+                          scope: singleScope ?? sourceRoot,
+                          visibility: nativeArgs.visibility,
+                          ...(symOut.corpusAdmission ? { corpusAdmission: symOut.corpusAdmission } : {}),
+                        }),
+                        timeoutMs: depsBudget,
+                        signal,
+                        precomputedAdmission: symOut.corpusAdmission ?? admittedOutput.corpusAdmission,
+                      });
+                      const rels = nativeRecords(depsOut.structured?.data?.relationships);
+                      for (const rel of rels) {
+                        const from = rel.from as Record<string, unknown> | undefined;
+                        const to = rel.to as Record<string, unknown> | undefined;
+                        const fromPath = compactGrepPath(String(from?.path ?? ""), sourceRoot);
+                        const toPath = to ? compactGrepPath(String(to.path ?? ""), sourceRoot) : "";
+                        const sym = typeof rel.symbol === "string" ? rel.symbol : "";
+                        if (toPath === defFile && fromPath && fromPath !== defFile) {
+                          if (!globMatch(fromPath)) continue;
+                          if (sym && sym !== authoredPattern && !sym.endsWith(`::${authoredPattern}`) && !sym.endsWith(`.${authoredPattern}`)) continue;
+                          const line = Number(from?.start ?? 0);
+                          const callerFn = typeof from?.label === "string" && from.label.trim() ? from.label.trim() : "";
+                          const cKey = `${fromPath}:${line}:${callerFn}`;
+                          if (seenCallers.has(cKey)) continue;
+                          seenCallers.add(cKey);
+                          if (isTestPath(fromPath)) {
+                            testCallerCount += 1;
+                          } else if (callers.length < 5) {
+                            const locStr = line >= 1 ? `${fromPath}:${line}` : fromPath;
+                            callers.push(callerFn ? `${locStr} (in ${callerFn})` : locStr);
+                          }
+                        } else if (fromPath === defFile && toPath && toPath !== defFile && rel.kind !== "external") {
+                          if (!globMatch(toPath)) continue;
+                          const entry = sym ? `${sym} (${toPath})` : toPath;
+                          if (!seenCallees.has(entry) && callees.length < 4) {
+                            seenCallees.add(entry);
+                            callees.push(entry);
+                          }
+                        }
+                      }
+                    } catch {
+                      // Best-effort per-file deps enrichment never fails primary matches.
+                    }
+                  }
+                  if (callers.length === 0 && testCallerCount === 0) {
+                    for (const row of symRows) {
+                      const role = String(row.role ?? (row.location as any)?.role ?? "");
+                      if (role === "definition") continue;
+                      const loc = row.location as Record<string, unknown> | undefined;
+                      const p = compactGrepPath(String(loc?.path ?? row.path ?? ""), sourceRoot);
+                      const line = Number(loc?.start ?? row.start ?? 0);
+                      if (!p || defFiles.includes(p) || !globMatch(p)) continue;
+                      const cKey = `${p}:${line}`;
+                      if (seenCallers.has(cKey)) continue;
+                      seenCallers.add(cKey);
+                      if (isTestPath(p)) {
+                        testCallerCount += 1;
+                      } else if (callers.length < 5) {
+                        callers.push(line >= 1 ? `${p}:${line}` : p);
+                      }
+                    }
+                  }
+                  if (callers.length > 0 || testCallerCount > 0 || callees.length > 0) {
+                    const footerLines = [`Connections:`, `  @def ${definitions.join(", ")}`];
+                    if (callers.length > 0 || testCallerCount > 0) {
+                      const parts = [...callers];
+                      if (testCallerCount > 0) parts.push(`+${testCallerCount} test${testCallerCount === 1 ? "" : "s"}`);
+                      footerLines.push(`  callers: ${parts.join(", ")}`);
+                    }
+                    if (callees.length > 0) {
+                      footerLines.push(`  callees: ${callees.join(", ")}`);
+                    }
+                    connectionsFooter = `\n\n${footerLines.join("\n")}`;
+                    resolvedConnections = compact({
+                      definitions,
+                      callers: callers.length > 0 || testCallerCount > 0
+                        ? [...callers, ...(testCallerCount > 0 ? [`+${testCallerCount} test${testCallerCount === 1 ? "" : "s"}`] : [])]
+                        : undefined,
+                      callees: callees.length > 0 ? callees : undefined,
+                    }) as GrepConnections;
+                  }
+                }
+              }
+            } catch {
+              // Best-effort Connections block never fails a primary matches audit.
+            }
+          }
           const interpretation = route === "ranked" && !authority.complete
             ? "" // The specific certification diagnostic above already explains this refusal.
             : route === "ranked" && !coverageComplete
               ? output.structured.data.cursor
-                ? "\n\nRanked answer is partial; remaining retained evidence is available through the returned cursor."
-                : "\n\nRanked answer is incomplete; see its source, coverage and budget diagnostics. Scoped absence is not established."
+                ? "\n\nPartial ranked page; continue with cursor."
+                : "\n\nPartial ranked result; scoped absence not established."
               : literalRegexTokenZero
-            ? `\n\nLiteral-pattern guidance: ${JSON.stringify(authoredPattern)} contains regex-looking tokens, but Resolved: literal means they were searched as ordinary text. If alternation or grouping was intended, issue one intentional syntax:'regex' request; do not repeat the unchanged literal zero.`
-            : returned === 0 && route === "ranked"
-              ? `\n\nSearch interpretation: zero visible ranked matches in the executed filtered scope; inspect Resolved/Filter and completeness before changing evidence class.`
+            ? `\n\nLiteral-pattern guidance: ${JSON.stringify(authoredPattern)} ran as Resolved: literal; retry once with syntax:'regex' if regex was intended (do not repeat the literal zero).`
+            : !hasReturnedEvidence && route === "ranked"
+              ? `\n\n0 ranked matches in filtered scope.`
               : !coverageComplete
-                ? `\n\nSearch interpretation: scan coverage is partial; returned matches remain usable, but scoped absence is not established.`
+                ? `\n\nPartial coverage; scoped absence not established.`
                 : route === "ranked" && total !== undefined && returned < total
                   ? output.structured.data.cursor
-                    ? "\n\nRanked page is partial; remaining evidence is available through the returned cursor."
-                    : `\n\nRanked page is partial: ${total - returned} further result(s) were not returned; no continuation was retained. Coverage limits remain explicit.`
+                    ? "\n\nPartial ranked page; continue with cursor."
+                    : `\n\nPartial: ${total - returned} more result(s) omitted.`
                   : "";
-          const visibilityGuidance = returned === 0
+          const visibilityGuidance = !hasReturnedEvidence
             && replacementComplete
             && String(nativeArgs.visibility ?? output.structured.data.visibility ?? (output.structured.data.resolved as any)?.visibility ?? "project") === "project"
-            ? `\n\nIgnored content was not searched. Retry explicitly with visibility:'all' only if ignored content is relevant to the claim.`
+            ? `\n\nIgnored scope excluded. Retry explicitly with visibility:'all' only if ignored content is relevant.`
             : "";
-          const text = `${exactProof.text}${interpretation}${visibilityGuidance}`;
+          let text = `${exactProof.text}${nearSymbolsHint}${interpretation}${visibilityGuidance}`.replace(/\n{3,}/g, "\n\n");
+          const expandedCredits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }> = [...compactRankedCredits];
+          if (route === "matches" && returned > 0 && requestedExpand !== false) {
+            const groups = nativeRecords(output.structured.data.groups);
+            const explicitExpand = requestedExpand === true;
+            const scopeHintEligible = !explicitExpand && !continuation && nativeArgs.contextLines === undefined && groups.length >= 1 && groups.length <= 3;
+            if (explicitExpand || scopeHintEligible) {
+              const maxSpan = explicitExpand ? 60 : 35;
+              const maxGroups = explicitExpand ? 4 : 3;
+              const seenScopes = new Set<string>();
+              const blocksToRender: Array<{
+                header: string;
+                body: string;
+                scopeRef: string;
+                canonicalPath: string;
+                snapText: string;
+                rawDigest: string;
+                tag: string;
+                digest: string;
+                start: number;
+                end: number;
+              }> = [];
+              for (const group of groups) {
+                if (blocksToRender.length >= maxGroups) break;
+                if (typeof group.path !== "string") continue;
+                const resolvedGroupPath = resolve(sourceRoot, group.path);
+                const auth = authority.authorities.find(item =>
+                  item.evidence.path === resolvedGroupPath || item.evidence.canonicalPath === resolvedGroupPath,
+                );
+                if (!auth) continue;
+                if (!explicitExpand && collapsedSeenPaths.has(auth.evidence.canonicalPath)) continue;
+                const snap = authority.sourceSnapshots.find(item => item.canonicalPath === auth.evidence.canonicalPath);
+                if (!snap) continue;
+                const normalizedSource = normalizeToLF(stripBom(snap.text).text);
+                const fileLines = splitLogicalLines(normalizedSource).lines;
+                const matchesArr = nativeRecords(group.matches);
+                let owner = (group.owner ?? matchesArr[0]?.owner) as Record<string, unknown> | undefined;
+                let start = Number(owner?.start ?? 0);
+                let end = Number(owner?.end ?? 0);
+                let kind = typeof owner?.kind === "string" ? owner.kind : "";
+                let name = typeof owner?.name === "string" ? owner.name : "";
+                if ((!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > fileLines.length) && explicitExpand) {
+                  const firstLine = Number(matchesArr[0]?.line ?? 0);
+                  if (Number.isInteger(firstLine) && firstLine >= 1 && firstLine <= fileLines.length) {
+                    const structural = await resolveStructuralBlocks({
+                      path: auth.evidence.canonicalPath,
+                      text: normalizedSource,
+                      timeoutMs: Math.min(250, remainingBudget()),
+                      signal,
+                    }).catch(() => undefined);
+                    const enclosing = (structural?.blocks ?? [])
+                      .filter(b => b.start <= firstLine && b.end >= firstLine && (b.end - b.start + 1) <= maxSpan)
+                      .sort((a, b) => (a.end - a.start) - (b.end - b.start))[0];
+                    if (enclosing) {
+                      start = enclosing.start;
+                      end = enclosing.end;
+                      kind = enclosing.kind;
+                      name = enclosing.label;
+                    }
+                  }
+                }
+                if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > fileLines.length) continue;
+                const span = end - start + 1;
+                if (span > maxSpan) continue;
+                const scopeKey = `${auth.evidence.canonicalPath}:${start}:${end}`;
+                if (seenScopes.has(scopeKey)) continue;
+                seenScopes.add(scopeKey);
+                if (!explicitExpand) {
+                  const shownSet = new Set(auth.lines);
+                  let addsLines = false;
+                  for (let ln = start; ln <= end; ln++) {
+                    if (!shownSet.has(ln)) { addsLines = true; break; }
+                  }
+                  if (!addsLines) continue;
+                }
+                const label = [kind, name].filter(Boolean).join(" ");
+                const scopeSuffix = label ? ` (lines ${start}..${end} · ${label})` : ` (lines ${start}..${end})`;
+                const header = `${formatHeader(auth.path, auth.tag)}${scopeSuffix}`;
+                const body = formatNumberedLines(fileLines.slice(start - 1, end), start);
+                blocksToRender.push({
+                  header,
+                  body,
+                  scopeRef: `${auth.path}:${start}..${end} ${formatHeader(auth.path, auth.tag)}`,
+                  canonicalPath: auth.evidence.canonicalPath,
+                  snapText: snap.text,
+                  rawDigest: snap.rawDigest,
+                  tag: auth.tag,
+                  digest: auth.evidence.wholeFileDigest ?? "",
+                  start,
+                  end,
+                });
+              }
+              if (explicitExpand) {
+                const includedBlocks: string[] = [];
+                for (const block of blocksToRender) {
+                  const nextBlocks = [...includedBlocks, `${block.header}\n${block.body}`];
+                  const section = `\n\nExpanded enclosing scopes (edit-ready):\n${nextBlocks.join("\n\n")}`;
+                  if (count(`${text}${section}`) <= maxTokens) {
+                    includedBlocks.push(`${block.header}\n${block.body}`);
+                    let entry = expandedCredits.find(item => item.canonicalPath === block.canonicalPath);
+                    if (!entry) {
+                      entry = {
+                        canonicalPath: block.canonicalPath,
+                        text: block.snapText,
+                        rawDigest: block.rawDigest,
+                        tag: block.tag,
+                        digest: block.digest,
+                        lines: new Set<number>(),
+                      };
+                      expandedCredits.push(entry);
+                    }
+                    for (let ln = block.start; ln <= block.end; ln++) entry.lines.add(ln);
+                  }
+                }
+                if (includedBlocks.length > 0) {
+                  text = `${text}\n\nExpanded enclosing scopes (edit-ready):\n${includedBlocks.join("\n\n")}`;
+                }
+              } else if (blocksToRender.length > 0) {
+                const hintLine = `\nRead/edit scope: ${blocksToRender.map(b => b.scopeRef).join(", ")}`;
+                if (count(`${text}${hintLine}`) <= maxTokens) {
+                  text = `${text}${hintLine}`;
+                }
+              }
+            }
+          }
+          appliedConnections = undefined;
+          if (connectionsFooter && count(`${text}${connectionsFooter}`) <= maxTokens) {
+            text = `${text}${connectionsFooter}`;
+            appliedConnections = resolvedConnections;
+          }
+          // Concise <=2-line ambient `[Graph]` footer on single-identifier `grep("SymbolName")`
+          // surfacing runtime prod callers (highlighting barrel/re-export/value-ref callers literal
+          // grep missed!) + interface implementations from warm `graph.sqlite`.
+          if (
+            route === "matches"
+            && !continuation
+            && !explicitFilesOnly
+            && returned > 0
+            && /^[A-Za-z_][A-Za-z0-9_]{2,}$/.test(authoredPattern)
+            && !CONNECTIONS_STOP_IDENTIFIERS.has(authoredPattern.toLowerCase())
+            && remainingBudget() > 40
+          ) {
+            try {
+              const groups = nativeRecords(output.structured.data.groups);
+              const matchedRelPaths = new Set<string>();
+              const defCandidates: string[] = [];
+              const fallbackCandidates: string[] = [];
+              const isTestFile = (p: string) => /(?:^|\/)(?:__tests__|tests?|spec)\/|(?:\.|_)(?:test|spec)\.[^.]+$|_test\.go$/i.test(p);
+              const defLineRe = new RegExp(`\\b(?:export|function|class|interface|type|struct|trait|enum|fn|def|func|const|let|var)\\b[^\\n]*\\b${authoredPattern}\\b`);
+              for (const g of groups) {
+                if (typeof g.path !== "string") continue;
+                const rel = compactGrepPath(g.path, sourceRoot);
+                if (!rel) continue;
+                matchedRelPaths.add(rel);
+                if (isTestFile(rel)) continue;
+                const ownerName = typeof (g.owner as any)?.name === "string" ? String((g.owner as any).name) : "";
+                const matchesArr = nativeRecords(g.matches);
+                const hasDefLine = ownerName === authoredPattern
+                  || matchesArr.some(m => typeof m.text === "string" && defLineRe.test(m.text));
+                if (hasDefLine && !defCandidates.includes(rel)) defCandidates.push(rel);
+                else if (!fallbackCandidates.includes(rel)) fallbackCandidates.push(rel);
+              }
+              const probeFiles = [...defCandidates, ...fallbackCandidates].slice(0, 2);
+              const runtimeCallers: Array<{ path: string; line: number; edgeKind: string; missed: boolean }> = [];
+              const seenCallerKeys = new Set<string>();
+              const implList: Array<{ path: string; symbol: string; line: number }> = [];
+              const seenImplKeys = new Set<string>();
+              for (const probeRel of probeFiles) {
+                const budget = Math.min(120, remainingBudget());
+                if (budget <= 20) break;
+                const gRes = await graphQueryWithPiNav<{
+                  found?: boolean;
+                  callers?: Array<{ path: string; line: number; role?: string; edgeKind?: string }>;
+                  implements?: Array<{ direction?: string; path: string; symbol?: string | null; line?: number }>;
+                }>({
+                  root: sourceRoot,
+                  op: "refs",
+                  target: `${probeRel}:${authoredPattern}`,
+                  limit: 15,
+                  onePerFile: true,
+                  runtimeOnly: true,
+                  timeoutMs: budget,
+                  signal,
+                });
+                if (!gRes?.ready || !gRes.found) continue;
+                for (const c of (gRes.callers ?? [])) {
+                  if (!c.path || c.path === probeRel) continue;
+                  const ek = String(c.edgeKind ?? "calls");
+                  if (ek === "type_import" || ek === "type_reexport" || ek === "type_ref") continue;
+                  if (c.role && c.role !== "prod") continue;
+                  if (isTestFile(c.path)) continue;
+                  const cKey = `${c.path}:${c.line}`;
+                  if (seenCallerKeys.has(cKey)) continue;
+                  seenCallerKeys.add(cKey);
+                  runtimeCallers.push({
+                    path: c.path,
+                    line: Number(c.line ?? 0),
+                    edgeKind: ek,
+                    missed: !matchedRelPaths.has(c.path),
+                  });
+                }
+                for (const imp of (gRes.implements ?? [])) {
+                  if (!imp.path) continue;
+                  const sym = String(imp.symbol ?? "").trim();
+                  const iKey = `${imp.path}:${sym}:${imp.line ?? 0}`;
+                  if (seenImplKeys.has(iKey)) continue;
+                  seenImplKeys.add(iKey);
+                  implList.push({ path: imp.path, symbol: sym, line: Number(imp.line ?? 0) });
+                }
+              }
+              runtimeCallers.sort((a, b) =>
+                Number(b.missed) - Number(a.missed)
+                || Number(b.edgeKind === "value_ref" || b.edgeKind === "reexports") - Number(a.edgeKind === "value_ref" || a.edgeKind === "reexports")
+                || a.path.localeCompare(b.path),
+              );
+              const graphLines: string[] = [];
+              if (runtimeCallers.length > 0) {
+                const shown = runtimeCallers.slice(0, 4).map(c => {
+                  const loc = c.line > 0 ? `${c.path}:${c.line}` : c.path;
+                  if (c.missed) return `${loc} [${c.edgeKind}, missed by literal grep]`;
+                  if (c.edgeKind === "value_ref" || c.edgeKind === "reexports") return `${loc} [${c.edgeKind}]`;
+                  return loc;
+                });
+                const more = runtimeCallers.length > 4 ? ` (+${runtimeCallers.length - 4} more)` : "";
+                graphLines.push(`[Graph] ${authoredPattern} prod callers (${runtimeCallers.length}): ${shown.join(", ")}${more}`);
+              }
+              if (implList.length > 0) {
+                const shownImpls = implList.slice(0, 4).map(imp => {
+                  const loc = imp.line > 0 ? `${imp.path}:${imp.line}` : imp.path;
+                  return imp.symbol ? `${imp.symbol} (${loc})` : loc;
+                });
+                const moreImpls = implList.length > 4 ? ` (+${implList.length - 4} more)` : "";
+                graphLines.push(`[Graph] ${authoredPattern} implementations (${implList.length}): ${shownImpls.join(", ")}${moreImpls}`);
+              }
+              if (graphLines.length > 0) {
+                const graphFooter = `\n\n${graphLines.slice(0, 2).join("\n")}`;
+                if (count(`${text}${graphFooter}`) <= maxTokens) {
+                  text = `${text}${graphFooter}`;
+                }
+              }
+            } catch {
+              // Best-effort ambient [Graph] footer never blocks or fails grep.
+            }
+          }
           const status = coverageComplete && (returned > 0 || replacementComplete) ? "success" : "warning";
           const artifacts = [...authority.authorities.map(item => `[${item.path}#${item.tag}]`), ...exactProof.artifacts];
           remainingBudget();
           const envelope = harnessEnvelope({
             status,
-            summary: returned > 0
-              ? replacementComplete ? "Exact search completed." : "Exact search returned a stable page with continuation or bounded omissions."
-              : replacementComplete ? "Exact search completed with zero matches in its reported scope." : "Exact search returned no complete replacement set.",
+            summary: fileInspection
+              ? replacementComplete ? "File inspection returned its bounded source evidence." : "File inspection is partial; retained evidence and coverage limits remain explicit."
+              : returned > 0
+                ? replacementComplete ? "Exact search completed." : "Exact search returned a stable page with continuation or bounded omissions."
+                : replacementComplete ? "Exact search completed with zero matches in its reported scope." : "Exact search returned no complete replacement set.",
             next_actions: literalRegexTokenZero ? ["If regex semantics were intended, retry once with syntax:'regex'; otherwise keep the literal zero as executed evidence."] : [],
             artifacts: [...new Set(artifacts)],
             diagnostics: [...(output.structured.diagnostics ?? []), ...(literalRegexTokenZero ? ["literal_zero_contains_regex_looking_tokens"] : []), ...(exactProof.reason ? [`source_proof=${exactProof.reason}`] : [])],
           });
-          const attach = !preparedUnavailable && !continuation && route === "ranked"
+          const rankedDocsEligible = !preparedUnavailable && !continuation && route === "ranked"
             && !["literal", "regex"].includes(resolvedSyntax)
             && nativeArgs.visibility !== "all"
             && !(Array.isArray(nativeArgs.glob) ? nativeArgs.glob.length : nativeArgs.glob)
-            && ["symbol", "fuzzy"].includes(String(output.structured.data.kind));
+            && ["symbol", "fuzzy", "file"].includes(String(output.structured.data.kind));
+          const attach = rankedDocsEligible && !usedCompactRanked;
+          // For natural-language `ranked` queries rendered via `usedCompactRanked`, blend 0–2
+          // relevance-gated QMD doc/ADR sections (never forcing low-similarity noise, never
+          // touching `[EXHAUSTIVE]` `matches`).
+          if (rankedDocsEligible && usedCompactRanked && authoredPattern.trim().length >= 3 && remainingBudget() > 150) {
+            try {
+              const noAutoSetup = /^(1|true|yes)$/i.test(String(process.env.PI_NAV_NO_AUTO_SETUP ?? ""));
+              let docsCtx = await resolveProjectDocsContext(sourceRoot);
+              let autoIndexIfMissing = false;
+              if (docsCtx.status === "unavailable" && docsCtx.reason === "docs_lane_disabled" && !docsCtx.explicitlyDisabled && !noAutoSetup) {
+                docsCtx = resolveAutoDocsContext(sourceRoot, sourceRoot, process.env);
+                autoIndexIfMissing = true;
+              } else if (docsCtx.status === "ready" && !noAutoSetup) {
+                autoIndexIfMissing = true;
+              }
+              if (docsCtx.status === "ready") {
+                const docsBudget = Math.min(1_500, Math.floor(remainingBudget() / 2));
+                const docsSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(Math.max(100, docsBudget))]);
+                const qmdOut = await searchDocsWithQmd(authoredPattern, {
+                  ...docsCtx.options,
+                  autoIndexIfMissing,
+                  limit: 6,
+                  signal: docsSignal,
+                  callNative: callWithinDeadline,
+                }).catch(() => undefined);
+                const STOP_WORDS = new Set([
+                  "the", "and", "for", "with", "how", "does", "from", "that", "this", "what",
+                  "where", "when", "into", "are", "not", "can", "use", "used", "using", "why",
+                  "about", "which", "there", "their", "have", "has", "been", "being", "will",
+                ]);
+                const queryTokens = [...new Set(
+                  authoredPattern
+                    .toLowerCase()
+                    .split(/[^a-z0-9_]+/)
+                    .filter(tok => tok.length >= 3 && !STOP_WORDS.has(tok)),
+                )];
+                const alreadyShown = new Set(compactRankedCredits.map(c => c.canonicalPath));
+                const selectedDocs: Array<{ selector: string; lineRange: string; snippet: string; badge?: string }> = [];
+                const seenDocPaths = new Set<string>();
+                for (const item of (qmdOut?.results ?? []) as Array<any>) {
+                  if (selectedDocs.length >= 2) break;
+                  const rawDocPath = String(item?.doc_path ?? "");
+                  if (!rawDocPath) continue;
+                  const absDoc = resolve(docsCtx.docsRoot, rawDocPath);
+                  if (alreadyShown.has(absDoc)) continue;
+                  const relDoc = compactGrepPath(absDoc, sourceRoot);
+                  if (seenDocPaths.has(relDoc)) continue;
+                  const isMetaDoc = /(?:^|\/)(?:AGENTS|CONTRIBUTING|CHANGELOG|CODE_OF_CONDUCT|SECURITY|LICENSE)\.md$/i.test(relDoc);
+                  if (isMetaDoc && !authoredPattern.toLowerCase().includes(relDoc.split("/").pop()!.replace(/\.md$/i, "").toLowerCase())) {
+                    continue;
+                  }
+                  const snippetRaw = String(item?.project_navigation?.qmd?.snippet ?? item?.snippet ?? "").replace(/\s+/g, " ").trim();
+                  const titleRaw = String(item?.title ?? "").trim();
+                  const selectorRaw = String(item?.selector ?? "");
+                  const haystack = `${relDoc} ${titleRaw} ${selectorRaw} ${snippetRaw}`.toLowerCase();
+                  let matchedTokens = 0;
+                  for (const tok of queryTokens) {
+                    const stem = tok.length >= 6 ? tok.slice(0, 5) : tok;
+                    if (haystack.includes(tok) || haystack.includes(stem)) matchedTokens++;
+                  }
+                  const coverage = queryTokens.length > 0 ? matchedTokens / queryTokens.length : 0;
+                  const score = Number(item?.score ?? item?.project_navigation?.qmd?.score ?? 0);
+                  const isAdrOrDesign = /(?:^|\/)(?:adr|decisions?|architecture|rfcs?|design)\//i.test(relDoc) || /adr/i.test(relDoc);
+                  const passesGate = queryTokens.length === 0
+                    ? score >= 0.5
+                    : (matchedTokens >= 2 || (queryTokens.length <= 2 && matchedTokens >= 1) || (isAdrOrDesign && matchedTokens >= 1 && score >= 0.3))
+                      && coverage >= 0.25;
+                  if (!passesGate) continue;
+                  if (!snippetRaw && !titleRaw) continue;
+                  seenDocPaths.add(relDoc);
+                  const startLine = Number(item?.start_line ?? 0);
+                  const endLine = Number(item?.end_line ?? startLine);
+                  const readSel = selectorRaw && selectorRaw !== "@preamble"
+                    ? `${relDoc}::${selectorRaw}`
+                    : startLine > 0 ? `${relDoc}:${startLine}..${Math.max(startLine, endLine)}` : relDoc;
+                  const lineRange = startLine > 0 ? `L${startLine}..L${Math.max(startLine, endLine)}` : "";
+                  const preview = (snippetRaw || titleRaw).slice(0, 180);
+                  const isWebHit = item?.origin === "web_cache"
+                    || item?.project_navigation?.qmd?.origin === "web_cache"
+                    || Boolean(item?.untrusted_web)
+                    || isWebCacheDocPath(relDoc);
+                  const badge = isWebHit
+                    ? String(item?.untrusted_badge ?? item?.project_navigation?.qmd?.untrusted_badge ?? formatUntrustedWebBadge(item?.source_url ?? item?.project_navigation?.qmd?.source_url, relDoc))
+                    : undefined;
+                  selectedDocs.push({ selector: readSel, lineRange, snippet: preview, ...(badge ? { badge } : {}) });
+                }
+                if (selectedDocs.length > 0) {
+                  const docLines = [
+                    "Docs / ADRs (QMD · relevance-gated):",
+                    ...selectedDocs.map(d => `- ${d.badge ? `${d.badge} ` : ""}${d.selector}${d.lineRange ? ` (${d.lineRange})` : ""}: ${d.snippet}`),
+                  ];
+                  const docsBlock = `\n\n${docLines.join("\n")}`;
+                  if (count(`${text}${docsBlock}`) <= maxTokens) {
+                    text = `${text}${docsBlock}`;
+                  }
+                }
+              }
+            } catch {
+              // Best-effort QMD doc blending never blocks or fails ranked grep.
+            }
+          }
           // All model-facing additions, including input repairs, precede the exact count.
           const normalized = withToolCallNormalizations({ content: [{ type: "text", text }], details: {} as Record<string, unknown> }, normalizations, true);
           const baselineText = normalized.content[0]!.text;
@@ -302,42 +1728,104 @@ export function registerGrepTool(
             }
           }
           let commitAttachment: (() => void) | undefined;
+          let requiredTokens: number | undefined;
           if (attach && baseline.details.envelope.status !== "error") {
             const optionalBudget = Math.floor(Math.max(0, deadline - performance.now()) / 2);
             const attachment = await capturedGrepReference({ ...output, sourceRoot }, { root: sourceRoot }, evidence, callWithinDeadline, optionalBudget, signal,
               docsSignal => searchDocumentation(sourceRoot, authoredPattern, docsSignal));
             const nativeFocus = output.structured.data.focus as Record<string, any> | undefined;
-            const attachedStructured = attachment.kind && nativeFocus ? { ...output.structured, data: { ...output.structured.data,
-              focus: { ...nativeFocus, evidenceStatus: { ...nativeFocus.evidenceStatus,
-                documentation: attachment.kind === "association" ? "source-verified authored association; prose unverified" : "source-verified document lead; code association unverified" } } } } : output.structured;
-            const attachedBaseline = attachment.kind ? baselineText.split("\n").filter(line => !line.startsWith("Requested documentation evidence unavailable:")).join("\n") : baselineText;
-            result = nativeToolResult(`${attachedBaseline}\n\n${attachment.text}`, attachedStructured, envelope, normalized.details);
-            if (result.details.envelope.status === "error") {
-              const limited = nativeToolResult(`${baselineText}\n\nDocumentation attachment withheld by the final output byte guard; no documentation rows credited.`, output.structured, envelope, normalized.details);
-              result = limited.details.envelope.status === "error" ? baseline : limited;
-            } else if (attachment.evidence.length) {
-              try {
-                const prepared = await prepareSourceAuthority({ cwd: ctx.cwd, nativeText: "", evidence: attachment.evidence,
-                  sourceSnapshots: attachment.sourceSnapshots, signal: attachment.signal,
-                  callNative: async () => { throw new Error("Captured YAML certification cannot fetch source proof"); } });
-                const certified = nativeToolResult(`${result.content[0].text}${prepared.text}`, attachedStructured, envelope, normalized.details);
-                if (certified.details.envelope.status !== "error") { result = certified; commitAttachment = prepared.commit; }
-              } catch {
-                // Captured evidence remains useful without an edit-authority receipt.
+            const requestedEvidence = (nativeArgs.focus as { evidence?: string | string[] } | undefined)?.evidence;
+            const documentationRequested = (Array.isArray(requestedEvidence) ? requestedEvidence : [requestedEvidence]).includes("documentation");
+            let delivered = false;
+            let withoutReceipt: ReturnType<typeof nativeToolResult> | undefined;
+            for (const variant of attachment.fallbacks ? [attachment, ...attachment.fallbacks] : [attachment]) {
+              const variantStructured = variant.kind && nativeFocus ? { ...output.structured, data: { ...output.structured.data,
+                focus: { ...nativeFocus, evidenceStatus: { ...nativeFocus.evidenceStatus,
+                  documentation: variant.kind === "association" ? "source-verified authored association; prose unverified" : "source-verified document lead; code association unverified" } } } } : output.structured;
+              const variantBaseline = variant.kind ? baselineText.split("\n").filter(line => !line.startsWith("Requested documentation evidence unavailable:")).join("\n") : baselineText;
+              const variantText = `${variantBaseline}\n\n${variant.text}`;
+              const raw = nativeToolResult(variantText, variantStructured, envelope, normalized.details);
+              const rawTokens = count(variantText);
+              if (documentationRequested && variant === attachment && variant.kind === "association" && rawTokens > maxTokens) {
+                requiredTokens = rawTokens;
               }
+              if (raw.details.envelope.status === "error" || rawTokens > maxTokens) continue;
+              // Keep it only if no independently certified variant fits.
+              withoutReceipt = raw;
+              if (variant.evidence.length) {
+                try {
+                  const prepared = await prepareSourceAuthority({ cwd: effectiveCwd, nativeText: "", evidence: variant.evidence,
+                    sourceSnapshots: variant.sourceSnapshots, signal: variant.signal,
+                    callNative: async () => { throw new Error("Captured authored-reference certification cannot fetch source proof"); } });
+                  const certified = nativeToolResult(`${raw.content[0].text}${prepared.text}`, variantStructured, envelope, normalized.details);
+                  if (documentationRequested && variant === attachment && count(certified.content.map(part => part.text).join("\n")) > maxTokens) {
+                    requiredTokens = count(certified.content.map(part => part.text).join("\n"));
+                  }
+                  if (certified.details.envelope.status !== "error" && count(certified.content.map(part => part.text).join("\n")) <= maxTokens) {
+                    result = certified;
+                    commitAttachment = prepared.commit;
+                    delivered = true;
+                    break;
+                  }
+                } catch {
+                  // Captured evidence remains useful without an edit-authority receipt.
+                }
+              }
+              if (!variant.evidence.length) { result = raw; delivered = true; break; }
+            }
+            if (!delivered) {
+              const limited = nativeToolResult(`${baselineText}\n\nDocumentation attachment withheld by the final output allowance; no documentation rows credited.`, output.structured, envelope, normalized.details);
+              result = withoutReceipt ?? (limited.details.envelope.status === "error" ? baseline : limited);
             }
           }
           const commitBaseline = async () => {
             await validateRankedCorpus(admittedOutput, callWithinDeadline, { signal, timeoutMs: remainingBudget() });
             remainingBudget();
-            authority.commit();
+            if (!usedCompactRanked) {
+              if (collapsedTailPaths.size === 0) {
+                authority.commit();
+              } else {
+                for (const item of authority.authorities) {
+                  if (isCollapsedTailAuth(item.path, item.evidence.canonicalPath)) continue;
+                  const snap = authority.sourceSnapshots.find(s => s.canonicalPath === item.evidence.canonicalPath);
+                  if (snap) snapshots.recordTrustedProof(item.evidence.canonicalPath, snap.text, snap.rawDigest, item.lines);
+                }
+              }
+            }
             exactProof.commit();
+            for (const exp of expandedCredits) {
+              snapshots.recordTrustedProof(exp.canonicalPath, exp.text, exp.rawDigest, exp.lines, undefined, exp.clippedLines);
+            }
+            const mergedByPath = new Map<string, { canonicalPath?: string; tag: string; digest?: string; lines: Set<number> }>();
+            const addCredit = (canonicalPath: string | undefined, tag: string, digest: string | undefined, lines: Iterable<number>) => {
+              const key = `${canonicalPath ?? ""}\0${tag}`;
+              let existing = mergedByPath.get(key);
+              if (!existing) {
+                existing = { canonicalPath, tag, digest, lines: new Set<number>() };
+                mergedByPath.set(key, existing);
+              }
+              for (const ln of lines) existing.lines.add(ln);
+            };
+            if (!usedCompactRanked) {
+              for (const item of authority.authorities) {
+                if (isCollapsedTailAuth(item.path, item.evidence.canonicalPath)) continue;
+                addCredit(item.evidence.canonicalPath, item.tag, item.evidence.wholeFileDigest, item.lines);
+              }
+            }
+            for (const exp of expandedCredits) addCredit(exp.canonicalPath, exp.tag, exp.digest, exp.lines);
+            for (const item of exactProof.seen ?? []) addCredit(item.canonicalPath, item.tag, item.digest, item.lines);
+            credited = [...mergedByPath.values()].map(item => ({
+              canonicalPath: item.canonicalPath,
+              tag: item.tag,
+              digest: item.digest,
+              intervals: intervalsFromLineNumbers([...item.lines].sort((a, b) => a - b)),
+            }));
           };
           const withoutOptionalContext = attach || keyContext.length ? nativeToolResult(`${baselineText}\n\n${attach
             ? "Documentation attachment not delivered within this reply's allowance. Use docs_search with the original question; the code cursor does not page this attachment."
             : "Structured key context withheld within this reply's allowance; exact matches retained."}`,
             output.structured, { ...envelope, status: "warning" }, normalized.details) : undefined;
-          return { result, withoutOptionalContext, commitBaseline, commit: async () => {
+          return { result, count, requiredTokens, withoutOptionalContext, commitBaseline, commit: async () => {
             await commitBaseline();
             try { commitAttachment?.(); } catch { /* Optional authority never enlarges the checked reply. */ }
           } };
@@ -345,39 +1833,89 @@ export function registerGrepTool(
         const fit = async (initial: NativeOutput, preparedUnavailable = false) => {
           let candidate = initial;
           const matches = route === "matches";
-          let allowance = matches ? MATCHES_RENDER_BYTES : GREP_MAX_TOKENS;
+          let allowance = matches ? (inCodemode ? 256_000 : MATCHES_RENDER_BYTES) : clampRankedRenderAllowance(maxTokens);
           const origin = matches ? initial.matchesRenderCursor : initial.rankedRenderCursor;
+          const preparationDiagnostics = initial.structured.diagnostics.filter(diagnostic => diagnostic.startsWith("Prepared connections unavailable:"));
           let codeOnly: { result: ReturnType<typeof nativeToolResult>; commit: () => Promise<void> } | undefined;
-          for (let attempt = 0; attempt <= 8; attempt++) {
+          let fittingAttachment: typeof codeOnly;
+          const maxRefits = matches ? 8 : 1;
+          let lastOverBudget: { result: ReturnType<typeof nativeToolResult>; count: (text: string) => number } | undefined;
+          for (let attempt = 0; attempt <= maxRefits; attempt++) {
+            // A refused private projection is not a zero-hit result or delivered
+            // source-free evidence, and says nothing about the normal page allowance.
+            const boundedWithheld = !matches && !!origin && candidate.rankedRenderCursor === origin
+              && !!candidate.rankedRenderUnavailable && candidate.structured.completeness?.complete === false
+              && candidate.structured.completeness.reason === "budget" && candidate.structured.completeness.returned === 0
+              && candidate.structured.data.cursor == null && nativeRecords(candidate.structured.data.sourceRows).length === 0
+              && nativeRecords(candidate.structured.data.matches).length === 0
+              && !candidate.structured.data.fileFactsReturned && !candidate.structured.data.indexedFileFactsReturned;
             const prepared = await finish(candidate, preparedUnavailable);
-            const tokens = grepTokenCount(prepared.result.content.map(part => part.text).join("\n"));
+            const tokens = Math.max(prepared.count(prepared.result.content.map(part => part.text).join("\n")), prepared.requiredTokens ?? 0);
             remainingBudget();
-            if (prepared.withoutOptionalContext && prepared.withoutOptionalContext.details.envelope.status !== "error"
-              && grepTokenCount(prepared.withoutOptionalContext.content.map(part => part.text).join("\n")) <= GREP_MAX_TOKENS) {
-              codeOnly = { result: prepared.withoutOptionalContext, commit: prepared.commitBaseline };
+            if (!boundedWithheld && prepared.withoutOptionalContext && prepared.withoutOptionalContext.details.envelope.status !== "error"
+              && prepared.count(prepared.withoutOptionalContext.content.map(part => part.text).join("\n")) <= maxTokens) {
+              // Keep the richest fitting code fallback if requested documentation cannot fit.
+              codeOnly ??= { result: prepared.withoutOptionalContext, commit: prepared.commitBaseline };
             }
-            if (tokens <= GREP_MAX_TOKENS) {
-              if (codeOnly && candidate.rankedRenderUnavailable && Number(candidate.structured.completeness?.returned ?? 0) === 0) {
-                await codeOnly.commit(); return codeOnly.result;
+            if (prepared.requiredTokens && prepared.result.details.envelope.status !== "error"
+              && prepared.count(prepared.result.content.map(part => part.text).join("\n")) <= maxTokens) {
+              fittingAttachment ??= { result: prepared.result, commit: prepared.commit };
+            }
+            if (tokens <= maxTokens) {
+              if (boundedWithheld && (fittingAttachment || codeOnly)) {
+                const fallback = (fittingAttachment ?? codeOnly)!;
+                await fallback.commit(); return { result: fallback.result, boundedWithheld: false };
               }
-              if (prepared.result.details.envelope.status !== "error") await prepared.commit();
-              return prepared.result;
+              // finish's error result is an output-byte guard, not a safety refusal;
+              // admission, source, origin and deadline exceptions still propagate.
+              const outputWithheld = prepared.result.details.envelope.status === "error";
+              if (!boundedWithheld && !outputWithheld) await prepared.commit();
+              return { result: prepared.result, boundedWithheld: boundedWithheld || outputWithheld };
             }
-            if (!origin || allowance === 1 || attempt === 8) break;
-            // Feedback starts at rendered bytes, not unused capacity: a token-dense
-            // complete page can be far below 16k bytes and still exceed 4k tokens.
+            if (!matches && !boundedWithheld && prepared.result.details.envelope.status !== "error") {
+              lastOverBudget = { result: prepared.result, count: prepared.count };
+            }
+            if (!origin || allowance === 1 || attempt === maxRefits) break;
             const usedAllowance = matches ? Math.min(allowance, Buffer.byteLength(candidate.text, "utf8")) : allowance;
-            allowance = Math.max(1, Math.min(allowance - 1, Math.floor(usedAllowance * (GREP_MAX_TOKENS - 64) / tokens)));
-            // This estimates allocation only; exact whole-reply counting still governs acceptance.
+            const targetTokens = matches ? maxTokens - 64 : Math.max(800, maxTokens - 1_500);
+            allowance = Math.max(1, Math.min(allowance - 1, Math.floor(usedAllowance * targetTokens / tokens)));
             candidate = await callWithinDeadline({ root: initial.sourceRoot ?? root, operation: "pi_nav_search",
               args: matches ? { renderMatches: origin, matchesRenderBytes: allowance }
-                : { renderRanked: origin, rankedRenderAllowance: allowance,
-                  ...(initial.corpusAdmission ? { corpusAdmission: initial.corpusAdmission } : {}) }, signal });
+                : { renderRanked: origin, rankedRenderAllowance: clampRankedRenderAllowance(allowance),
+                  ...(initial.corpusAdmission ? { corpusAdmission: initial.corpusAdmission } : {}) },
+              signal, precomputedAdmission: initial.corpusAdmission });
             if ((matches ? candidate.matchesRenderCursor : candidate.rankedRenderCursor) !== origin) {
               throw new Error(`[pi-nav:malformed_output] ${route} fitting changed its original progress handle`);
             }
+            // A render-only retry cannot rediscover why preparation failed.
+            // Keep that reason, not just the cursor's generic live-only notice.
+            if (preparationDiagnostics.length && !candidate.structured.data.analysis) {
+              const generic = "Prepared connections unavailable in this retained live capture; no new search or enrichment was run.";
+              const missing = preparationDiagnostics.filter(diagnostic => !candidate.structured.diagnostics.includes(diagnostic));
+              // Preserve the output's non-enumerable admission guards.
+              candidate.text = [...candidate.text.split("\n").filter(line => line !== generic), ...missing].join("\n");
+              candidate.structured = { ...candidate.structured, diagnostics: [...candidate.structured.diagnostics.filter(diagnostic => diagnostic !== generic), ...missing] };
+            }
           }
-          if (codeOnly) { await codeOnly.commit(); return codeOnly.result; }
+          if (fittingAttachment) { await fittingAttachment.commit(); return { result: fittingAttachment.result, boundedWithheld: false }; }
+          if (codeOnly) { await codeOnly.commit(); return { result: codeOnly.result, boundedWithheld: false }; }
+          // After at most 1 native refit in ranked mode, deterministically truncate
+          // trailing lines/sections when still moderately over the 4,000-token cap
+          // (only when no liveFallback is waiting and real ranked output exists).
+          if (!matches && origin && !output.liveFallback && lastOverBudget) {
+            const truncated = truncateRankedTextToBudget(
+              lastOverBudget.result.content.map(part => part.text).join("\n"),
+              lastOverBudget.count,
+              maxTokens,
+            );
+            if (truncated !== undefined) {
+              const boundedResult = {
+                ...lastOverBudget.result,
+                content: [{ type: "text" as const, text: truncated }],
+              };
+              return { result: boundedResult, boundedWithheld: false };
+            }
+          }
           const fitting = origin ? "Retained rendering reached its bounded fitting limit."
             : "No eligible retained rendering was available; no render-only retry was dispatched.";
           const guidance = matches ? "Restart the same audit in smaller path batches; the visible target ledger cannot be hidden to make it fit."
@@ -385,13 +1923,100 @@ export function registerGrepTool(
               ? "Use output:'matches' for an exhaustive literal/regex audit, or narrow the requested path."
               : "Restart the original question with a more precise target or scope.";
           const label = matches ? "Matches" : "Ranked";
-          return nativeToolResult(`${label} output incomplete: the fully composed page could not be delivered within the 4,000-reference-token whole-reply ceiling. ${fitting} No source rows or continuation progress from the withheld output were credited. ${guidance} No recollection was performed.`,
+          return { boundedWithheld: true, result: nativeToolResult(`${label} output incomplete: the fully composed page could not be delivered within the 4,000-reference-token ${matches ? "whole-reply" : "chargeable-text"} ceiling. ${fitting} No source rows or continuation progress from the withheld output were credited. ${guidance} No recollection was performed.`,
             { schemaVersion: 1, operation: "pi_nav_search", data: {}, diagnostics: [], completeness: { complete: false, reason: "budget", returned: 0 } },
-            harnessEnvelope({ status: "error", summary: `${label} fitting could not deliver a bounded page.`, next_actions: [], artifacts: [] }));
+            harnessEnvelope({ status: "error", summary: `${label} fitting could not deliver a bounded page.`, next_actions: [], artifacts: [] })) };
         };
-        let result = await fit(output);
-        if (output.liveFallback && result.details.envelope.status === "error") result = await fit(output.liveFallback, true);
-        return result;
+        let fitted = await fit(output);
+        if (output.liveFallback && fitted.boundedWithheld) fitted = await fit(output.liveFallback, true);
+        if (credited.length) Object.assign(fitted.result.details, { seen: credited });
+        if (
+          route === "ranked"
+          && !continuation
+          && rawParams?.output === undefined
+          && rawParams?.target === undefined
+          && resolvedSyntax !== "symbol"
+          && String(fitted.result.content?.[0]?.text ?? "").includes("No additional coherent ranked source group fits")
+        ) {
+          return executeGrep(toolCallId, { ...(rawParams && typeof rawParams === "object" ? rawParams : {}), output: "matches" }, signal, _onUpdate, ctx);
+        }
+        const mode: "matches" | "ranked" = route === "matches" ? "matches" : "ranked";
+        const envStatus = fitted.result.details?.envelope?.status;
+        const finalText = String(fitted.result.content?.[0]?.text ?? "");
+        let structuredContent;
+        if (fitted.boundedWithheld || envStatus === "error") {
+          structuredContent = structuredGrepError(mode, finalText);
+        } else {
+          const nativeStructured = fitted.result.details?.native;
+          const nativeData = nativeStructured?.data ?? {};
+          const completeness = nativeStructured?.completeness ?? {};
+          const coverage = nativeData?.coverage as Record<string, unknown> | undefined;
+          const binaryOnlySkippedFinal = mode === "matches" && onlyCompiledBinaryArtifactsSkipped(nativeData);
+          const coverageComplete = (coverage?.complete !== false && completeness.complete !== false) || binaryOnlySkippedFinal;
+          const cursor = typeof nativeData?.cursor === "string" && nativeData.cursor ? nativeData.cursor : undefined;
+          const total = Number.isFinite(Number(completeness.total)) ? Number(completeness.total) : undefined;
+          const returned = Number(completeness.returned ?? 0);
+          const complete = mode === "matches"
+            ? coverageComplete && !Boolean(coverage?.more) && !cursor
+            : coverageComplete && !cursor && (total === undefined || returned >= total);
+          const status: "success" | "warning" = envStatus === "warning" ? "warning" : "success";
+          const inferredMatchSyntax = ((): "literal" | "regex" => {
+            const nativeSyn = typeof nativeData?.resolvedSyntax === "string"
+              ? nativeData.resolvedSyntax
+              : typeof nativeData?.syntax === "string"
+                ? nativeData.syntax
+                : undefined;
+            if (nativeSyn === "regex" || nativeSyn === "literal") return nativeSyn;
+            const hdrMatch = /^[^\n]*Resolved:\s*(?:auto→)?(literal|regex)\b/m.exec(finalText);
+            if (hdrMatch?.[1] === "regex" || hdrMatch?.[1] === "literal") return hdrMatch[1];
+            return resolvedSyntax === "regex" ? "regex" : "literal";
+          })();
+          structuredContent = mode === "matches"
+            ? structuredGrepMatches({
+              status,
+              complete,
+              text: finalText,
+              nativeData,
+              fileMeta: latestFileMeta,
+              connections: appliedConnections,
+              conceptLeads: appliedConceptLeads,
+              maxMatches: inCodemode ? 400 : undefined,
+              maxTextChars: inCodemode ? 8_000 : undefined,
+              nativeTotal: total,
+              effectiveSyntax: inferredMatchSyntax,
+            })
+            : structuredGrepRanked({ status, complete, text: finalText, cursor });
+        }
+        const expectExpr = typeof params?.expect === "string" && params.expect.trim() ? params.expect.trim() : undefined;
+        let finalResultObj = fitted.result;
+        if (expectExpr) {
+          const totalMatches = typeof (structuredContent as any)?.totalMatches === "number"
+            ? (structuredContent as any).totalMatches
+            : Array.isArray((structuredContent as any)?.matches)
+              ? (structuredContent as any).matches.length
+              : 0;
+          const evalRes = evaluateExpectation(expectExpr, {
+            tool: "grep",
+            text: finalText,
+            totalMatches,
+          });
+          finalResultObj = {
+            ...fitted.result,
+            content: [{ type: "text" as const, text: `${evalRes.badge}\n${finalText}` }],
+          };
+          structuredContent = {
+            ...(structuredContent as any),
+            expectation: {
+              expr: evalRes.expr,
+              matched: evalRes.matched,
+              ...(evalRes.unverified ? { unverified: true } : {}),
+              summary: evalRes.summary,
+            },
+          };
+        }
+        const finalReply = attachGitHeadShiftNotice({ ...finalResultObj, structuredContent }, root, maxTokens);
+        recordLastStructuredResult("grep", rawParams, finalReply.structuredContent, params);
+        return finalReply;
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         const capGuidance = /response_too_large/i.test(reason)
@@ -400,11 +2025,14 @@ export function registerGrepTool(
             : route === "continuation" ? "\nNo continuation page was delivered."
               : "\nNo ranked page was delivered; see the output safety limitation above."
           : "";
-        const envelope = harnessEnvelope({ status: "error", summary: "Exact search failed; no fallback used.", next_actions: ["Use navigation-debug if this failure is unexpected."], artifacts: [] });
-        const errorResult = nativeToolResult(`ERROR: exact search failed.\nReason: ${reason}${capGuidance}\nNo scanner, command, PATH, build, or navigation fallback was used.`,
+        const label = route === "matches" ? "exact search" : route === "continuation" ? "search continuation" : "ranked search";
+        const envelope = harnessEnvelope({ status: "error", summary: `${label} failed; no result page delivered.`, next_actions: ["Use navigation-debug if this failure is unexpected."], artifacts: [] });
+        const errorResult = nativeToolResult(`ERROR: ${label} failed.\nReason: ${reason}${capGuidance}\nNo result page was delivered. No external scanner, command, PATH, or build fallback was used.`,
           { schemaVersion: 1, operation: "pi_nav_search", data: {}, completeness: { complete: false, returned: 0 }, diagnostics: [] }, envelope);
-        return grepTokenCount(errorResult.content[0].text) <= GREP_MAX_TOKENS ? errorResult
-          : resultText("ERROR: exact search failed. The detailed diagnostic was withheld because it exceeds the 4,000-reference-token reply ceiling. No result page or continuation progress was delivered; no fallback was used.", envelope);
+        const errorMode: "matches" | "ranked" = route === "matches" ? "matches" : "ranked";
+        const finalError = grepTokenCount(errorResult.content[0].text) <= maxTokens ? errorResult
+          : resultText(`ERROR: ${label} failed. The detailed diagnostic was withheld because it exceeds the 4,000-reference-token reply ceiling. No result page or continuation progress was delivered. No external scanner, command, PATH, or build fallback was used.`, envelope);
+        return { ...finalError, structuredContent: structuredGrepError(errorMode, reason) };
       }
     },
   });
@@ -415,7 +2043,8 @@ async function capturedGrepReference(
   output: NativeOutput, project: Pick<AnalysisProject, "root">, visible: ReturnType<typeof nativeSourceEvidence>,
   callNative: PiNavCaller, budgetMs: number, parentSignal?: AbortSignal,
   searchDocumentation?: (signal: AbortSignal) => Promise<any>,
-): Promise<{ text: string; kind?: "association" | "lead"; evidence: ReturnType<typeof nativeSourceEvidence>; sourceSnapshots: NativeSourceSnapshot[]; signal: AbortSignal }> {
+): Promise<{ text: string; kind?: "association" | "lead"; evidence: ReturnType<typeof nativeSourceEvidence>; sourceSnapshots: NativeSourceSnapshot[]; signal: AbortSignal;
+  fallbacks?: Array<{ text: string; kind: "association"; evidence: ReturnType<typeof nativeSourceEvidence>; sourceSnapshots: NativeSourceSnapshot[]; signal: AbortSignal }> }> {
   const signal = AbortSignal.any([...(parentSignal ? [parentSignal] : []), AbortSignal.timeout(Math.max(1, budgetMs))]);
   const deadline = performance.now() + budgetMs;
   const remaining = () => {
@@ -458,7 +2087,9 @@ async function capturedGrepReference(
       const found = await searchDocumentation(signal).catch(() => ({ status: "unavailable", reason: "optional QMD query failed", results: [] }));
       remaining();
       retrievalNote = `QMD: ${found.status ?? "unavailable"}; semantics=${found.semantic?.status ?? "unavailable"}; privacy=${found.privacy ?? "local_index"}; generation=${found.generation ?? "unavailable"}; omitted=${Number(found.omissions?.count ?? 0)}. ${found.reason ?? "Similarity supplies leads, not a code binding."}`;
-      for (const item of (found.results ?? []).slice(0, 3)) {
+      // Use the bounded retrieved page, not three sections that may all belong
+      // to one document. Snapshot admission below preserves the shared file cap.
+      for (const item of (found.results ?? []).slice(0, MAX_SOURCE_PROOF_FILES)) {
         const path = resolve(root, String(item.doc_path ?? ""));
         // Keep QMD's ranking, but do not let a metadata-only hit hide an
         // explanatory section of that same document. QMD already strips
@@ -474,13 +2105,13 @@ async function capturedGrepReference(
         if (!snapshot) continue;
         documents.add(path);
         if (!cached) extraSnapshots.push(snapshot);
-        retrievedSections.set(path, { start: item.start_line, end: item.end_line, selector: `${local(path)}:${item.selector === "@preamble" ? `${item.start_line}-${item.end_line}` : item.selector}`, hash: snapshot.rawDigest, hasExplanation });
+        retrievedSections.set(path, { start: item.start_line, end: item.end_line, selector: `${local(path)}:${item.selector === "@preamble" ? `${item.start_line}..${item.end_line}` : item.selector}`, hash: snapshot.rawDigest, hasExplanation });
       }
     }
     if (!documents.size) return limited("no admitted current documentation candidate");
     const snapshots = new Map<string, NativeSourceSnapshot>();
     const duplicates = new Set<string>();
-    for (const source of [...extraSnapshots, ...(output.sourceSnapshots ?? []).filter(source => !retrievedSections.has(source.canonicalPath))].slice(0, MAX_SOURCE_PROOF_FILES)) {
+    for (const source of [...(output.sourceSnapshots ?? []).filter(source => !retrievedSections.has(source.canonicalPath)), ...extraSnapshots].slice(0, MAX_SOURCE_PROOF_FILES)) {
       remaining();
       const path = source.canonicalPath;
       if (!isAbsolute(path) || !inside(path) || (!documents.has(path) && !definitions.has(path))) continue;
@@ -498,6 +2129,23 @@ async function capturedGrepReference(
     let unboundSection: { path: string; snapshot: NativeSourceSnapshot; text: string; rows: ReturnType<typeof nativeSourceEvidence>[number]["rows"] } | undefined;
     let reason = "no verified association within the returned captured candidates";
     let attempts = 0;
+    let direct: { text: string; path: string; snapshot: NativeSourceSnapshot; target: NonNullable<Awaited<ReturnType<typeof resolveAuthoredDocumentationReference>>["target"]>; field: "code" | "related" | "markdown"; site: { start: number; end: number }; evidence: ReturnType<typeof nativeSourceEvidence>; sourceSnapshots: NativeSourceSnapshot[] } | undefined;
+    const directCandidates: NonNullable<typeof direct>[] = [];
+    let bodyDirect: typeof direct;
+    let linkNote = "";
+    // Cheap eligibility only: the resolver below still owns admission, selectors,
+    // source validation and canonical paths. Unrelated links must not consume
+    // the bounded validation budget needed by a returned code/companion pair.
+    const couldReference = (value: string, owner: string, targets: Iterable<string>) => {
+      const base = detectNearestPackageRoot(owner, root);
+      const paths = new Set(targets);
+      if (paths.has(resolve(base, value.trim()))) return true;
+      try {
+        const plan = planSourceReference(value.trim());
+        return [plan.legacy, ...plan.recovery].some(candidate => paths.has(resolve(base, candidate.filePath)));
+      }
+      catch { return false; }
+    };
     for (const [path, snapshot] of docs) {
       remaining();
       if (!docsAllowed.has(path)) { reason = "returned documentation is not admitted"; continue; }
@@ -511,9 +2159,10 @@ async function capturedGrepReference(
         const text = `QMD document lead: ${section.selector}\nSimilarity is not a code association; authored claims are unverified.\nDocument SHA-256: ${snapshot.rawDigest}\n${sectionText}\n${retrievalNote}`;
         if (Buffer.byteLength(text, "utf8") <= MARKDOWN_FRONTMATTER_BUDGET) unboundSection = { path, snapshot, text, rows: sectionRows };
       }
-      for (const authored of extractMarkdownFrontmatterRelationships(lines)) {
+      for (const authored of extractMarkdownFrontmatterRelationships(lines, path)) {
         remaining();
-        if (++attempts > MAX_SOURCE_PROOF_FILES) return limited("captured-reference inspection bound reached");
+        if (!couldReference(authored.value, path, code.keys())) continue;
+        if (++attempts > MAX_SOURCE_PROOF_FILES) { if (direct) break; return limited("captured-reference inspection bound reached"); }
         const rows = lines.slice(authored.interval.start - 1, authored.interval.end).map((text, index) => ({ line: authored.interval.start + index, text, visibility: "visible_complete" as const, transformation: "verbatim" as const }));
         if (Buffer.byteLength(rows.map(row => `${row.line}:${row.text}`).join("\n"), "utf8") > MARKDOWN_FRONTMATTER_BUDGET) { reason = "complete authored rows exceed the existing frontmatter allowance"; continue; }
         const resolution = await resolveAuthoredDocumentationReference({ projectRoot: root,
@@ -540,54 +2189,345 @@ async function capturedGrepReference(
           const prior = alreadyShown.get(row.line);
           return !prior || prior.text !== row.text || prior.visibility !== "visible_complete" || prior.transformation !== "verbatim";
         });
-        const range = `${authored.interval.start}-${authored.interval.end}`;
+        const range = `${authored.interval.start}..${authored.interval.end}`;
         const targetLabel = target.kind === "file" ? "File mention" : "Resolved selection in returned file (not graph/symbol binding)";
         const text = ["Authored references in captured source; prose unverified",
           `${local(path)}:${range} · ${authored.field}: ${JSON.stringify(authored.value)}`,
-          section ? `Retrieved section: ${section.selector} · ${section.start}-${section.end}${sectionFits ? "" : " (section withheld: use this read selector)"}` : "Captured document candidate",
+          section ? `Retrieved section: ${section.selector} · ${section.start}..${section.end}${sectionFits ? "" : " (section withheld: use this read selector)"}` : "Captured document candidate",
           `Document SHA-256: ${snapshot.rawDigest}`,
           newRows.length ? newRows.map(row => `${row.line}:${row.text}`).join("\n") : "YAML site already shown in this reply.",
-          `${targetLabel}: ${local(target.path)}${target.kind === "selection" ? `:${target.intervals.map(interval => `${interval.start}-${interval.end}`).join(",")}` : ""}`,
+          `${targetLabel}: ${local(target.path)}${target.kind === "selection" ? `:${target.intervals.map(interval => `${interval.start}..${interval.end}`).join(",")}` : ""}`,
           `Target SHA-256: ${target.sourceHash}`,
           `Coverage: first eligible authored association; other associations unassessed. ${retrievalNote}`,
         ].join("\n");
-        if (Buffer.byteLength(text, "utf8") > MARKDOWN_FRONTMATTER_BUDGET) { reason = "attachment exceeds the existing frontmatter allowance"; continue; }
-        // The digest covers explicit policy files, not every nested .gitignore: repeat the native census.
-        const finalDocs = await enumerateNavigationCorpus(root, "docs", call, { signal, timeoutMs: remaining() });
-        const finalCode = await enumerateNavigationCorpus(root, "code", call, { signal, timeoutMs: remaining() });
-        if (finalDocs.digest !== docsCensus.digest || finalCode.digest !== codeCensus.digest
-          || !finalDocs.files.includes(local(path)) || !finalCode.files.includes(local(target.path))
-          || await realpath(path) !== path || await realpath(target.path) !== target.path) return limited("admission changed during attachment");
-        remaining();
-        if (retrievedSections.has(path)) {
-          const currentDoc = await call({ root, operation: "pi_nav_source_proof", args: { paths: [path] } });
-          if (!currentDoc.sourceSnapshots?.some(source => source.canonicalPath === path && source.rawDigest === snapshot.rawDigest)) return limited("document source changed during attachment");
-        }
-        return { text, kind: "association", signal, sourceSnapshots: [snapshot], evidence: newRows.length ? [{ path, rows: newRows, provenance: { capability: "grep", backend: "pi-nav", route: "captured-authored-reference" } }] : [] };
+        if (grepTokenCount(text) > GREP_MAX_TOKENS) { reason = "attachment exceeds the reply allowance"; continue; }
+        // Keep the first direct association as the fallback, but examine the other
+        // bounded returned documents before selecting a complete authored chain.
+        const candidate: NonNullable<typeof direct> = { text, path, snapshot, target, field: authored.field, site: authored.interval,
+          sourceSnapshots: [snapshot], evidence: newRows.length ? [{ path, rows: newRows, provenance: { capability: "grep", backend: "pi-nav", route: "captured-authored-reference" } }] : [] };
+        direct ??= candidate;
+        directCandidates.push(candidate);
       }
+      // Optional source-only grammar facts are useful only for this current QMD
+      // selection. A failed projection cannot demote independent YAML evidence.
+      if (section && section.end <= lines.length && attempts < MAX_SOURCE_PROOF_FILES && !bodyDirect) {
+        try {
+          const projected = await call({ root, operation: "pi_nav_read", args: { path: local(path), markdownStructure: true, includeLinks: true, capturedSource: { text: snapshot.text } } });
+          const data = projected.structured?.data as any;
+          const file = data?.files?.[0];
+          if (data?.basis !== "supplied" || String(data.suppliedSourceHash).toUpperCase() !== snapshot.rawDigest
+            || data.path !== local(path) || !Array.isArray(data.files) || data.files.length !== 1
+            || file?.path !== local(path) || !Array.isArray(file.links)
+            || typeof file.linkCompleteness?.complete !== "boolean" || !Number.isSafeInteger(file.linkCompleteness?.omittedAtLeast) || file.linkCompleteness.omittedAtLeast < 0
+            || !Array.isArray(file.linkCompleteness?.limitations)) {
+            linkNote = "Markdown link projection did not match captured source; read the retrieved section.";
+          } else {
+            const bytes = Buffer.from(snapshot.text, "utf8");
+            const lineAt = (offset: number) => 1 + bytes.subarray(0, offset).reduce((count, byte) => count + Number(byte === 10), 0);
+            const frontmatterEnd = selectMarkdownFrontmatter({ path, lines, canonicalPath: path,
+              exposureState: createMarkdownFrontmatterExposureState(), maxBytes: MAX_SOURCE_PROOF_FILE_BYTES }).intervals[0]?.end ?? 0;
+            const scopedFacts = (file.links as any[]).filter(fact => Number.isSafeInteger(fact?.startLine) && Number.isSafeInteger(fact?.endLine)
+              && fact.startLine > frontmatterEnd && fact.startLine <= section.end && fact.endLine >= section.start);
+            const inspected = Math.min(scopedFacts.length, MAX_SOURCE_PROOF_FILES - attempts);
+            for (const fact of scopedFacts.slice(0, inspected)) {
+              if (++attempts > MAX_SOURCE_PROOF_FILES) break;
+              const { startByte, endByte, startLine, endLine } = fact ?? {};
+              if (!Number.isSafeInteger(startByte) || !Number.isSafeInteger(endByte) || startByte < 0 || endByte <= startByte || endByte > bytes.length
+                || !Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine) || startLine < section.start || endLine > section.end || endLine < startLine
+                || lineAt(startByte) !== startLine || lineAt(endByte - 1) !== endLine) {
+                linkNote = "Markdown link site could not be verified; read the retrieved section.";
+                continue;
+              }
+              let siteText: string;
+              try { siteText = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(startByte, endByte)); }
+              catch { linkNote = "Markdown link byte span is not valid UTF-8; read the retrieved section."; continue; }
+              if (fact.status !== "literal" || fact.reason != null || typeof fact.destination !== "string" || !fact.destination
+                || !siteText.startsWith("[") || !siteText.endsWith(")") || !siteText.includes(fact.destination)) {
+                linkNote = "Markdown link destination requires a supported literal; read the retrieved section.";
+                continue;
+              }
+              const rows = lines.slice(startLine - 1, endLine).map((text, index) => ({ line: startLine + index, text, visibility: "visible_complete" as const, transformation: "verbatim" as const }));
+              const resolution = await resolveAuthoredDocumentationReference({ projectRoot: root,
+                reference: { form: "markdown", value: fact.destination,
+                  site: { path, sourceHash: snapshot.rawDigest, interval: { start: startLine, end: endLine }, startOffset: startByte, endOffset: endByte } },
+                signal, callNative: call,
+                admit: request => request.role === "document"
+                  ? request.path === path && docsAllowed.has(request.path) && docsAllowed.has(request.requestedPath)
+                  : code.has(request.path) && codeAllowed.has(request.path) && codeAllowed.has(request.requestedPath),
+              });
+              remaining();
+              const target = resolution.target;
+              if (resolution.status !== "valid" || !target) {
+                linkNote = "Markdown link target or fragment is not verified; read the retrieved section.";
+                continue;
+              }
+              if (target.sourceHash.toUpperCase() !== code.get(target.path)?.rawDigest
+                || (target.kind === "selection" && !matches.some((match: any) => match.role === "definition"
+                  && resolve(root, match.location?.path ?? "") === target.path
+                  && target.intervals.some(interval => interval.start <= Number(match.location?.end ?? match.location?.start) && interval.end >= Number(match.location?.start))))) {
+                linkNote = "Markdown link does not bind returned code; read the retrieved section.";
+                continue;
+              }
+              const alreadyShown = new Map(visible.filter(item => resolve(root, item.path) === path).flatMap(item => item.rows).map(row => [row.line, row]));
+              const shownRows = [...new Map([...rows, ...(sectionFits ? sectionRows : [])].map(row => [row.line, row])).values()].sort((a, b) => a.line - b.line);
+              const newRows = shownRows.filter(row => {
+                const prior = alreadyShown.get(row.line);
+                return !prior || prior.text !== row.text || prior.visibility !== "visible_complete" || prior.transformation !== "verbatim";
+              });
+              const text = ["Authored Markdown link in retrieved section; prose unverified",
+                `${local(path)}:${startLine}..${endLine} · Markdown link: ${JSON.stringify(fact.destination)}`,
+                `Retrieved section: ${section.selector} · ${section.start}..${section.end}`,
+                `Document SHA-256: ${snapshot.rawDigest}`,
+                newRows.length ? newRows.map(row => `${row.line}:${row.text}`).join("\n") : "Markdown site already shown in this reply.",
+                `File mention: ${local(target.path)}`,
+                `Target SHA-256: ${target.sourceHash}`,
+                `Coverage: one section-local literal link; other links unassessed. ${retrievalNote}`,
+              ].join("\n");
+              if (grepTokenCount(text) > GREP_MAX_TOKENS) {
+                linkNote = "Markdown link attachment exceeds the allowance; read the retrieved section.";
+                continue;
+              }
+              bodyDirect = { text, path, snapshot, target, field: "markdown", site: { start: startLine, end: endLine },
+                sourceSnapshots: [snapshot], evidence: newRows.length ? [{ path, rows: newRows, provenance: { capability: "grep", backend: "pi-nav", route: "captured-authored-reference" } }] : [] };
+              break;
+            }
+            if (!bodyDirect && (file.linkCompleteness.omittedAtLeast > 0 || scopedFacts.length > inspected || (!file.linkCompleteness.complete && !linkNote))) {
+              linkNote = "Markdown links are incomplete or bounded; read the retrieved section.";
+            }
+          }
+        } catch {
+          linkNote = "Markdown link projection unavailable; read the retrieved section.";
+        }
+      }
+      if (attempts > MAX_SOURCE_PROOF_FILES) break;
+    }
+    if (direct || bodyDirect) {
+      let attachment = (bodyDirect ?? direct)!;
+      let chainPrimary: typeof direct | undefined;
+      let chainWithheld = false;
+      for (const primary of directCandidates) {
+        if (primary.field !== "code") continue;
+        for (const [path, snapshot] of docs) {
+          if (path === primary.path || !docsAllowed.has(path)) continue;
+          remaining();
+          const { lines } = splitLogicalLines(normalizeToLF(stripBom(snapshot.text).text));
+          const section = retrievedSections.get(path);
+          const sectionRows = section && section.end <= lines.length
+            ? lines.slice(section.start - 1, section.end).map((text, index) => ({ line: section.start + index, text, visibility: "visible_complete" as const, transformation: "verbatim" as const })) : [];
+          const sectionFits = Buffer.byteLength(sectionRows.map(row => `${row.line}:${row.text}`).join("\n"), "utf8") <= MARKDOWN_FRONTMATTER_BUDGET;
+          for (const authored of extractMarkdownFrontmatterRelationships(lines, path).filter(item => item.field === "related")) {
+            remaining();
+            if (!couldReference(authored.value, path, [primary.path])) continue;
+            if (++attempts > MAX_SOURCE_PROOF_FILES) break;
+            const rows = lines.slice(authored.interval.start - 1, authored.interval.end).map((text, index) => ({ line: authored.interval.start + index, text, visibility: "visible_complete" as const, transformation: "verbatim" as const }));
+            if (Buffer.byteLength(rows.map(row => `${row.line}:${row.text}`).join("\n"), "utf8") > MARKDOWN_FRONTMATTER_BUDGET) continue;
+            const resolution = await resolveAuthoredDocumentationReference({ projectRoot: root,
+              reference: { form: "frontmatter", field: "related", value: authored.value,
+                site: { path, sourceHash: snapshot.rawDigest, interval: authored.interval, startOffset: authored.startOffset, endOffset: authored.endOffset } },
+              signal, callNative: call,
+              admit: request => request.role === "document"
+                ? request.path === path && docsAllowed.has(request.path) && docsAllowed.has(request.requestedPath)
+                : request.path === primary.path && docsAllowed.has(request.path) && docsAllowed.has(request.requestedPath),
+            });
+            remaining();
+            const selected = resolution.target;
+            if (resolution.status !== "valid" || !selected || selected.path !== primary.path || selected.sourceHash.toUpperCase() !== primary.snapshot.rawDigest
+              || (selected.kind === "selection" && (!retrievedSections.has(primary.path) || selected.intervals.length !== 1
+                || selected.intervals[0]!.start !== retrievedSections.get(primary.path)!.start || selected.intervals[0]!.end !== retrievedSections.get(primary.path)!.end))) continue;
+            const alreadyShown = new Map(visible.filter(item => resolve(root, item.path) === path).flatMap(item => item.rows).map(row => [row.line, row]));
+            const shownRows = [...new Map([...rows, ...(sectionFits ? sectionRows : [])].map(row => [row.line, row])).values()].sort((a, b) => a.line - b.line);
+            const newRows = shownRows.filter(row => {
+              const prior = alreadyShown.get(row.line);
+              return !prior || prior.text !== row.text || prior.visibility !== "visible_complete" || prior.transformation !== "verbatim";
+            });
+            const text = [
+              `Authored chain (prose unverified): ${local(path)}:${authored.interval.start}..${authored.interval.end} related → ${local(primary.path)}:${primary.site.start}..${primary.site.end} code → ${local(primary.target.path)}`,
+              `${local(path)}:${authored.interval.start}..${authored.interval.end} · related: ${JSON.stringify(authored.value)}`,
+              section ? `Retrieved section: ${section.selector} · ${section.start}..${section.end}${sectionFits ? "" : " (section withheld: use this read selector)"}` : "Captured document candidate",
+              `Document SHA-256: ${snapshot.rawDigest}`,
+              newRows.length ? newRows.map(row => `${row.line}:${row.text}`).join("\n") : "YAML site already shown in this reply.",
+              primary.text.replace("Coverage: first eligible authored association; other associations unassessed.", "Coverage: one admitted companion; other associations unassessed."),
+            ].join("\n");
+            // The metadata cap governs each authored YAML row, not the composed
+            // association. The whole reply is fitted with its code and receipt.
+            if (grepTokenCount(text) > GREP_MAX_TOKENS) { chainWithheld = true; continue; }
+            attachment = { ...primary, text, sourceSnapshots: [snapshot, primary.snapshot], evidence: [
+              ...(newRows.length ? [{ path, rows: newRows, provenance: { capability: "grep", backend: "pi-nav", route: "captured-authored-reference" } }] : []), ...primary.evidence,
+            ] };
+            chainPrimary = primary;
+            break;
+          }
+          if (chainPrimary || attempts > MAX_SOURCE_PROOF_FILES) break;
+        }
+        if (chainPrimary || attempts > MAX_SOURCE_PROOF_FILES) break;
+      }
+      if (chainWithheld && !chainPrimary && direct && !bodyDirect) attachment = { ...direct, text: direct.text.replace(
+        "Coverage: first eligible authored association; other associations unassessed.",
+        "Coverage: chain withheld (reply allowance); others unassessed.") };
+      // The digest covers explicit policy files, not every nested .gitignore.
+      const finalDocs = await enumerateNavigationCorpus(root, "docs", call, { signal, timeoutMs: remaining() });
+      const finalCode = await enumerateNavigationCorpus(root, "code", call, { signal, timeoutMs: remaining() });
+      if (finalDocs.digest !== docsCensus.digest || finalCode.digest !== codeCensus.digest) return limited("admission changed during attachment");
+      // A section-local authored code link is stronger evidence for the retrieved
+      // passage than a document-wide metadata chain. Keep the chain as fallback.
+      const chainAssociation = chainPrimary ? attachment : undefined;
+      attachment = bodyDirect ?? attachment;
+      const alternatives = [chainAssociation, chainPrimary, direct]
+        .filter((candidate): candidate is NonNullable<typeof direct> => Boolean(candidate)
+        && !(candidate.path === attachment.path && candidate.site.start === attachment.site.start && candidate.field === attachment.field
+          && candidate.sourceSnapshots.length === attachment.sourceSnapshots.length));
+      const candidates = [attachment, ...alternatives.filter((candidate, index) => alternatives.findIndex(other => other.path === candidate.path && other.site.start === candidate.site.start && other.field === candidate.field) === index)];
+      const current = await call({ root, operation: "pi_nav_source_proof", args: { paths: [...new Set(candidates.flatMap(candidate => candidate.sourceSnapshots.map(source => source.canonicalPath)))] } });
+      const verified: typeof candidates = [];
+      for (const candidate of candidates) {
+        if (!finalCode.files.includes(local(candidate.target.path)) || await realpath(candidate.target.path) !== candidate.target.path) continue;
+        let valid = true;
+        for (const source of candidate.sourceSnapshots) {
+          if (!finalDocs.files.includes(local(source.canonicalPath)) || await realpath(source.canonicalPath) !== source.canonicalPath
+            || !current.sourceSnapshots?.some(proof => proof.canonicalPath === source.canonicalPath && proof.rawDigest === source.rawDigest)) { valid = false; break; }
+        }
+        if (valid) verified.push(candidate);
+      }
+      const selected = verified[0];
+      if (!selected) return limited("document source or admission changed during attachment");
+      const preferredChanged = selected !== attachment;
+      const changedNotice = "\nCoverage: preferred authored association withheld (source or admission changed).";
+      return { text: selected.text + (preferredChanged ? changedNotice : ""), kind: "association", signal,
+        sourceSnapshots: selected.sourceSnapshots, evidence: selected.evidence,
+        fallbacks: verified.slice(1).map(candidate => ({ text: preferredChanged ? candidate.text + changedNotice : candidate === chainAssociation
+          ? `${candidate.text}\nCoverage: section-local body link withheld by reply allowance.` : chainPrimary
+          ? candidate.field === "markdown" ? candidate.text.replace(
+            "Coverage: one section-local literal link; other links unassessed.",
+            "Coverage: section link; complete chain withheld by reply allowance.") : candidate.text.replace(
+            "Coverage: first eligible authored association; other associations unassessed.",
+            "Coverage: direct only; complete chain withheld by reply allowance.")
+          : bodyDirect ? candidate.text.replace(
+            "Coverage: first eligible authored association; other associations unassessed.",
+            "Coverage: YAML direct; section link withheld by reply allowance.") : candidate.text,
+          kind: "association" as const, evidence: candidate.evidence, sourceSnapshots: candidate.sourceSnapshots, signal })) };
     }
     if (unboundSection) {
       const finalDocs = await enumerateNavigationCorpus(root, "docs", call, { signal, timeoutMs: remaining() });
       const proof = await call({ root, operation: "pi_nav_source_proof", args: { paths: [unboundSection.path] } });
       if (finalDocs.digest !== docsCensus.digest || !finalDocs.files.includes(local(unboundSection.path))
         || !proof.sourceSnapshots?.some(source => source.canonicalPath === unboundSection.path && source.rawDigest === unboundSection.snapshot.rawDigest)) return limited("document source or admission changed");
-      return { text: `${unboundSection.text}\nCode association unavailable: ${reason}.`, kind: "lead", signal,
+      return { text: `${unboundSection.text}\nCode association unavailable: ${reason}.${linkNote ? ` ${linkNote}` : ""}`, kind: "lead", signal,
         sourceSnapshots: [unboundSection.snapshot], evidence: [{ path: unboundSection.path, rows: unboundSection.rows,
           provenance: { capability: "grep", backend: "qmd", route: "document-section-lead" } }] };
     }
-    return limited(reason);
+    return limited(linkNote ? `${reason}; ${linkNote}` : reason);
   } catch {
     return limited("admission, captured-source validation or optional deadline unavailable");
   }
 }
 
+/** Metadata proves replay equality, not original filters. A fresh request must
+ * supply its own subject and every restriction; it never consumes the old page. */
+async function normalizeGrepContinuation(input: any, cwd: string, notices: string[], call: PiNavCaller, signal?: AbortSignal): Promise<
+  { kind: "continue"; params: any } | { kind: "fresh"; params: any }
+> {
+  const repeated = Object.keys(input).filter(key => !CONTINUATION_FIELDS.includes(key));
+  if (!repeated.length) return { kind: "continue", params: input };
+  const refuse = (reason: string): never => { throw new ToolCallValidationError(`grep cursor ${reason}`, {
+    guidance: ["Continue with cursor alone, or send the complete intended request separately without cursor. The retained request was not changed."],
+  }); };
+  const cursor = input.cursor.trim();
+  if (!cursor) return refuse("must not be empty.");
+  const { cursor: _oldCursor, ...supplied } = input;
+  const complete = await completeGrepFreshRequest(supplied, cwd);
+  const fresh = () => {
+    notices.push("fresh query from complete supplied request; old cursor not consumed");
+    return { kind: "fresh" as const, params: supplied };
+  };
+  if (!complete && repeated.some(key => ["syntax", "case", "glob"].includes(key))) {
+    return refuse("metadata cannot verify repeated syntax, case or glob restrictions.");
+  }
+  let description: NativeOutput;
+  try {
+    description = await call({ root: cwd, operation: "pi_nav_grep_cursor_owner", args: { cursor }, signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Only the transport's exact absent-owner error establishes missing metadata.
+    if (complete && error instanceof Error && error.message === "[pi-nav:domain] cursor is unknown, expired, or evicted; restart the search") return fresh();
+    throw error;
+  }
+  const owns = description.structured.data.ownsCursor;
+  if (typeof owns !== "boolean") throw new Error("[pi-nav:malformed_output] cursor ownership must be a boolean");
+  const retained = rankedCursorDescriptor(description);
+  if (retained && !owns) throw new Error("[pi-nav:malformed_output] ranked descriptor has no cursor owner");
+  if (!owns) return complete ? fresh() : refuse("has no retained ranked request available for comparison.");
+  if (!retained) {
+    // Matches ownership legitimately has no ranked descriptor. The native
+    // ranked cursor prefix, however, asserts a descriptor-bearing ranked owner.
+    if (cursor.startsWith("grep-ranked-")) throw new Error("[pi-nav:malformed_output] retained ranked cursor descriptor is missing");
+    return refuse("has no retained ranked request available for comparison.");
+  }
+  const before = retained.focus?.evidence === undefined ? [] : typeof retained.focus.evidence === "string" ? [retained.focus.evidence] : retained.focus.evidence;
+  if (complete && (complete.focus?.target !== (retained.focus?.target ?? undefined)
+    || JSON.stringify(complete.focus?.evidence ?? []) !== JSON.stringify([...new Set(before)]))) return fresh();
+  if (repeated.some(key => ["syntax", "case", "glob"].includes(key))) {
+    return refuse("metadata cannot verify repeated syntax, case or glob restrictions.");
+  }
+  const nested = input.focus && typeof input.focus === "object" && !Array.isArray(input.focus) ? input.focus : undefined;
+  const { cursor: _cursor, contextLines: _contextLines, ...request } = input;
+  if (request.pattern === undefined && request.query === undefined) request.pattern = retained.query;
+  const normalized = await normalizeGrepRequest(request, cwd, notices);
+  if (normalized.params.pattern !== retained.query) return refuse("question differs from the retained request.");
+  if (normalized.params.output !== "ranked") return refuse("output differs from the retained ranked request.");
+  if (normalized.fileSubject) return refuse("metadata cannot verify a repeated file-subject target.");
+  if ((input.target !== undefined || nested?.target !== undefined)
+    && normalized.focus?.target !== retained.focus?.target) return refuse("target differs from the retained request.");
+  if (input.focus !== undefined && (!nested || nested.evidence !== undefined)) {
+    const before = retained.focus?.evidence === undefined ? [] : typeof retained.focus.evidence === "string" ? [retained.focus.evidence] : retained.focus.evidence;
+    if (JSON.stringify(normalized.focus?.evidence ?? []) !== JSON.stringify(before)) return refuse("focus differs from the retained request.");
+  }
+  if (input.paths !== undefined) {
+    validatePaths(input.paths);
+    if (rankedScope(resolveGrepPaths(input.paths, cwd)) !== retained.scope) return refuse("scope differs from the retained request.");
+  }
+  if (input.visibility !== undefined && normalizedEnum(input.visibility, "grep visibility", [...VISIBILITIES], notices) !== retained.visibility) {
+    return refuse("visibility differs from the retained request.");
+  }
+  notices.push("redundant cursor fields verified against retained request");
+  return { kind: "continue", params: { cursor, ...(input.contextLines !== undefined ? { contextLines: input.contextLines } : {}) } };
+}
+
+/** Stronger than ordinary initial admission: no defaults, inherited fields or
+ * partially understood emphasis may authorize abandoning a retained request. */
+async function completeGrepFreshRequest(input: any, cwd: string): Promise<Awaited<ReturnType<typeof normalizeGrepRequest>> | undefined> {
+  const nonempty = (value: unknown): value is string => typeof value === "string" && !!value.trim() && !value.includes("\0");
+  const nested = input.focus && typeof input.focus === "object" && !Array.isArray(input.focus) ? input.focus : undefined;
+  const rawFocus = nested ? nested.evidence : input.focus;
+  const entries = Array.isArray(rawFocus) ? rawFocus : typeof rawFocus === "string" ? rawFocus.split(",") : [];
+  const paths = typeof input.paths === "string" ? [input.paths] : input.paths;
+  const globs = typeof input.glob === "string" ? [input.glob] : input.glob;
+  if (!(nonempty(input.pattern) || nonempty(input.query)) || !nonempty(input.target ?? nested?.target)
+    || !Array.isArray(paths) || paths.length !== 1 || !paths.every(nonempty)
+    || !Array.isArray(globs) || !globs.length || !globs.every(nonempty)
+    || !entries.length || !entries.every(entry => typeof entry === "string" && FOCUS_EVIDENCE.includes(entry.trim().toLowerCase()))
+    || ["visibility", "output", "syntax", "case"].some(field => input[field] === undefined)) return undefined;
+  const normalized = await normalizeGrepRequest(input, cwd, []);
+  if (normalized.params.output !== "ranked" || !["auto", "symbol"].includes(normalized.params.syntax)) return undefined;
+  if (input.contextLines !== undefined) throw new ToolCallValidationError("grep contextLines is valid only with output:'matches'.", {
+    guidance: ["Remove contextLines or switch explicitly to output:'matches'."],
+  });
+  validatePaths(input.paths);
+  rankedScope(resolveGrepPaths(input.paths, cwd));
+  normalizedEnum(input.visibility, "grep visibility", [...VISIBILITIES], []);
+  normalizedEnum(input.case, "grep case", [...CASES], []);
+  return normalized;
+}
+
 /** Recover only request shapes whose meaning is explicit; identity and scope stay strict. */
-async function normalizeGrepRequest(input: any, cwd: string, notices: string[]): Promise<{
-  params: any; targetFile?: string; focus?: { target?: string; evidence?: string[] };
+async function normalizeGrepRequest(input: any, cwd: string, notices: string[], splitRefsMode = false): Promise<{
+  params: any; targetFile?: string; fileSubject?: { path: string; question?: string; syntax: "auto" | "symbol" }; focus?: { target?: string; evidence?: string[] };
 }> {
   const params = { ...input };
   if (params.query !== undefined) {
-    if (params.pattern !== undefined && params.pattern !== params.query) throw new ToolCallValidationError("grep pattern and query disagree; supply the intended question once.");
+    if (params.pattern !== undefined && params.pattern !== params.query) throw new ToolCallValidationError("grep pattern and query disagree; supply the intended question once.", {
+      accepted: ["{pattern:'intended text or question'}"],
+      guidance: ["Choose the intended value and supply it as pattern; omit query and keep your other matching and scope options unchanged."],
+    });
     params.pattern = params.query;
     delete params.query;
     notices.push("query → pattern");
@@ -614,13 +2554,23 @@ async function normalizeGrepRequest(input: any, cwd: string, notices: string[]):
     if (!evidence.includes(value)) evidence.push(value);
   }
   if (rawFocus !== undefined && JSON.stringify(rawFocus) !== JSON.stringify(evidence)) notices.push(`focus normalized to ${JSON.stringify(evidence)}`);
-  const output = normalizedEnum(params.output ?? "ranked", "grep output", [...OUTPUTS], notices);
   const syntax = normalizedEnum(params.syntax ?? "auto", "grep syntax", [...SYNTAXES], notices);
+  const implicitMatches = params.output === undefined
+    && params.target === undefined
+    && params.focus === undefined
+    && (params.expand === true || (splitRefsMode && syntax !== "symbol"));
+  const defaultOutput = implicitMatches ? "matches" : (params.output ?? "ranked");
+  const output = normalizedEnum(defaultOutput, "grep output", [...OUTPUTS], notices);
   params.output = output;
   params.syntax = syntax;
   if (output === "matches" || ["literal", "regex"].includes(syntax)) {
     if (params.focus !== undefined) notices.push("ranked focus not applied to explicit text matching");
-    if (params.target !== undefined && params.pattern !== undefined && !nested) throw new ToolCallValidationError("An exact code target cannot change explicit text matching. Use pattern and paths for the audit, or omit explicit text matching for target inspection.");
+    if (params.target !== undefined && params.pattern !== undefined && params.target !== params.pattern) {
+      throw new ToolCallValidationError("grep pattern and target disagree for explicit text matching.", {
+        guidance: ["For this text search, remove target and any focus.target; preserve every other argument. To inspect code instead, send a separate {target:'…', output:'ranked'} request without pattern or explicit text syntax."],
+      });
+    }
+    if (params.target !== undefined && params.pattern === params.target) notices.push("identical target and pattern kept as explicit text matching");
     if (params.pattern === undefined && params.target !== undefined) {
       params.pattern = params.target;
       notices.push("target text used as the explicit matching pattern");
@@ -628,6 +2578,7 @@ async function normalizeGrepRequest(input: any, cwd: string, notices: string[]):
     return { params };
   }
   let targetFile: string | undefined;
+  let fileSubject: { path: string; question?: string; syntax: "auto" | "symbol" } | undefined;
   let target = params.target as string | undefined;
   let targetName = target;
   if (target) {
@@ -636,17 +2587,38 @@ async function normalizeGrepRequest(input: any, cwd: string, notices: string[]):
       targetFile = addressed.path;
       targetName = addressed.name;
       target = `${addressed.path}::${addressed.name}`;
-    } else if (/\s/.test(target.trim())) {
-      if (params.pattern !== undefined) throw new ToolCallValidationError("grep target must select code when pattern supplies a question; clarify the target.");
-      target = undefined;
-      notices.push("behavior prose in target used as pattern");
+    } else {
+      // Bare FILE subject: an actual existing regular file (any extension or none,
+      // spaces included) routes as private kind:file. File:symbol and qualified
+      // symbols already returned above and never reach this branch.
+      const candidatePath = resolveGrepTarget(target, cwd);
+      const info = await stat(candidatePath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+        throw error;
+      });
+      if (info?.isFile()) {
+        targetFile = candidatePath;
+        const question = params.pattern as string | undefined;
+        fileSubject = { path: candidatePath, ...(question !== undefined ? { question } : {}), syntax: syntax as "auto" | "symbol" };
+        if (params.pattern === undefined) {
+          params.pattern = target;
+        }
+        target = undefined;
+      } else if (/\s/.test(target.trim())) {
+        if (params.pattern !== undefined) throw new ToolCallValidationError("grep target must select code when pattern supplies a question; clarify the target.");
+        target = undefined;
+        notices.push("behavior prose in target used as pattern");
+      }
     }
-    if (params.pattern === undefined) {
+    if (params.pattern === undefined && !fileSubject) {
       params.pattern = targetName;
       if (target && syntax === "auto") params.syntax = "symbol";
     }
   }
   if (!params.pattern) throw new ToolCallValidationError("grep needs a pattern or target; focus alone does not identify a subject.");
+  if (fileSubject) {
+    return { params, targetFile, fileSubject, ...(evidence.length ? { focus: { evidence } } : {}) };
+  }
   return { params, targetFile, ...((target || evidence.length) ? { focus: { ...(target ? { target } : {}), ...(evidence.length ? { evidence } : {}) } } : {}) };
 }
 
@@ -691,18 +2663,6 @@ function validatePaths(paths: unknown): void {
     throw new ToolCallValidationError("grep paths must be a non-empty string or array of non-empty strings.", { received: paths });
   }
 }
-// ponytail: root follows the search location (mirrors find.ts:38 + resolveNavigationScope)
-// so an explicitly supplied out-of-root path is confined to its own tree instead of
-// rejected. Relative paths anchor to the tool cwd (NOT process.cwd, which broke temp-cwd
-// tests); no paths => whole-project scan against the session project root (unchanged).
-function grepRoot(paths: unknown, cwd: string): string {
-  const raw = typeof paths === "string" ? paths
-    : Array.isArray(paths) && paths.length ? String(paths[0])
-    : undefined;
-  if (!raw) return detectProjectRoot(cwd).root;
-  return detectProjectRoot(resolveGrepTarget(raw, cwd)).root;
-}
-
 // Resolve user paths (including ../, ~, and in-project relative) against cwd
 // before handing them to the native scanner. The native receives `root`
 // (detected project root, often an ancestor of cwd) and treats relative paths as
@@ -718,6 +2678,196 @@ function resolveGrepPaths(paths: unknown, cwd: string): string | string[] | unde
   if (paths === undefined) return undefined;
   if (typeof paths === "string") return resolveGrepTarget(paths, cwd);
   if (Array.isArray(paths)) return paths.map((path) => resolveGrepTarget(String(path), cwd));
+  return undefined;
+}
+
+async function hasExplicitFileTargetsOnly(rawPaths: unknown): Promise<boolean> {
+  const list = typeof rawPaths === "string"
+    ? [rawPaths]
+    : Array.isArray(rawPaths)
+      ? rawPaths.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
+  if (list.length === 0) return false;
+  for (const entry of list) {
+    try {
+      if (!(await stat(entry)).isFile()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function isSingleExplicitFileScope(rawPaths: unknown): Promise<boolean> {
+  const list = typeof rawPaths === "string"
+    ? [rawPaths]
+    : Array.isArray(rawPaths)
+      ? rawPaths.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
+  if (list.length !== 1) return false;
+  try {
+    return (await stat(list[0]!)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+interface SeenCollapsedFileInfo {
+  canonicalPath: string;
+  displayPath: string;
+  tag: string;
+  matchCount: number;
+  matchLines: number[];
+}
+
+function extractMatchesHeaderPath(line: string): string | undefined {
+  const hashed = /^### \[([^#\]]+)#[^\]]+\]/.exec(line);
+  if (hashed?.[1]) return hashed[1];
+  const withRange = /^### ([^:\s]+):\d+(?:\.\.\d+)? \[/.exec(line);
+  if (withRange?.[1]) return withRange[1];
+  const plain = /^### (.+?) · \d+ match(?:es)?$/.exec(line);
+  if (plain?.[1]) return plain[1];
+  return undefined;
+}
+
+function isMatchBlockBodyLine(line: string): boolean {
+  if (line === "") return true;
+  if (/^\s*\[\d+\.\.\d+\]:/.test(line)) return true;
+  if (/^\s*\d+[:-](?:\s|$)/.test(line)) return true;
+  if (/^\s*\[\d+-\d+\][:-](?:\s|$)/.test(line)) return true;
+  if (/^\s*(?:--|\.\.\.|…)\s*$/.test(line)) return true;
+  return false;
+}
+
+function collapseSeenMatchesText(input: {
+  text: string;
+  nativeData: any;
+  sourceRoot: string;
+  authorities: Awaited<ReturnType<typeof prepareSourceAuthority>>["authorities"];
+  seenLedger: SessionSeenLedger;
+}): { text: string; collapsedCanonicalPaths: Set<string> } {
+  const { text, nativeData, sourceRoot, authorities, seenLedger } = input;
+  const collapsedCanonicalPaths = new Set<string>();
+  const matches = extractGrepMatches(nativeData);
+  if (matches.length === 0) return { text, collapsedCanonicalPaths };
+
+  // Group matches by resolved file path so multi-scope files collapse cleanly into 1 line.
+  const byFile = new Map<string, { rawPaths: Set<string>; lines: number[]; matchCount: number }>();
+  for (const m of matches) {
+    const absPath = resolve(sourceRoot, m.path);
+    const canon = canonicalProjectPath(absPath);
+    let rec = byFile.get(canon);
+    if (!rec) {
+      rec = { rawPaths: new Set<string>(), lines: [], matchCount: 0 };
+      byFile.set(canon, rec);
+    }
+    rec.rawPaths.add(m.path);
+    rec.lines.push(m.line);
+    rec.matchCount += 1;
+  }
+
+  const seenByAlias = new Map<string, SeenCollapsedFileInfo>();
+  let matchedFiles = 0;
+  let unseenFiles = 0;
+
+  for (const [canonKey, rec] of byFile.entries()) {
+    matchedFiles += 1;
+    const auth = authorities.find(item =>
+      item.evidence.canonicalPath === canonKey
+      || canonicalProjectPath(item.evidence.canonicalPath) === canonKey
+      || canonicalProjectPath(item.evidence.path) === canonKey
+      || rec.rawPaths.has(item.path)
+      || rec.rawPaths.has(compactGrepPath(item.evidence.canonicalPath, sourceRoot)),
+    );
+    const currentDigest = auth?.evidence.wholeFileDigest;
+    const entry = auth ? seenLedger.get(auth.evidence.canonicalPath) : undefined;
+    if (!auth || !currentDigest || !entry || !entry.fullDelivered || entry.digest !== currentDigest) {
+      unseenFiles += 1;
+      continue;
+    }
+    const uniqueLines = [...new Set(rec.lines)].sort((a, b) => a - b);
+    const info: SeenCollapsedFileInfo = {
+      canonicalPath: auth.evidence.canonicalPath,
+      displayPath: auth.path,
+      tag: auth.tag,
+      matchCount: rec.matchCount,
+      matchLines: uniqueLines,
+    };
+    collapsedCanonicalPaths.add(auth.evidence.canonicalPath);
+    const aliases = new Set<string>([
+      auth.path,
+      auth.evidence.canonicalPath,
+      compactGrepPath(auth.evidence.canonicalPath, sourceRoot),
+      ...rec.rawPaths,
+    ]);
+    for (const alias of aliases) seenByAlias.set(alias, info);
+  }
+
+  if (collapsedCanonicalPaths.size === 0) {
+    return { text, collapsedCanonicalPaths };
+  }
+
+  const formatCollapsedLine = (info: SeenCollapsedFileInfo): string => {
+    const shown = info.matchLines.slice(0, 12).map(n => `L${n}`).join(", ");
+    const extra = info.matchLines.length > 12 ? `, +${info.matchLines.length - 12} more` : "";
+    const countLabel = `${info.matchCount} ${info.matchCount === 1 ? "match" : "matches"}`;
+    return `[already in context: ${info.displayPath}#${info.tag} — ${countLabel} at ${shown}${extra}]`;
+  };
+
+  const lines = text.split("\n");
+  const out: string[] = [];
+  const emitted = new Set<string>();
+  let skippingBlock = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith("### ")) {
+      skippingBlock = false;
+      const headerPath = extractMatchesHeaderPath(line);
+      const info = headerPath ? seenByAlias.get(headerPath) : undefined;
+      if (info) {
+        if (!emitted.has(info.canonicalPath)) {
+          emitted.add(info.canonicalPath);
+          out.push(formatCollapsedLine(info));
+        }
+        skippingBlock = true;
+        continue;
+      }
+      if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+      out.push(line);
+      continue;
+    }
+    if (skippingBlock) {
+      if (isMatchBlockBodyLine(line)) continue;
+      skippingBlock = false;
+      if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+    }
+    out.push(line);
+  }
+
+  let resultText = out.join("\n").replace(/\n{3,}/g, "\n\n");
+  if (matchedFiles > 0 && unseenFiles === 0) {
+    const allSeenLine = "All matched files are already in your active context above (0 unseen files matched).";
+    const authorityIdx = resultText.indexOf("\n\nLive source authority");
+    if (authorityIdx >= 0) {
+      resultText = `${resultText.slice(0, authorityIdx)}\n${allSeenLine}${resultText.slice(authorityIdx)}`;
+    } else {
+      resultText = `${resultText}\n${allSeenLine}`;
+    }
+  }
+  return { text: resultText, collapsedCanonicalPaths };
+}
+
+function extractFallbackSymbolName(nativeArgs: Record<string, unknown>, authoredPattern: string): string | undefined {
+  const focusTarget = (nativeArgs.focus as { target?: unknown } | undefined)?.target;
+  if (typeof focusTarget === "string") {
+    const sep = focusTarget.lastIndexOf("::");
+    const candidate = (sep >= 0 ? focusTarget.slice(sep + 2) : focusTarget).trim();
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(candidate)) return candidate;
+  }
+  if (nativeArgs.kind === "symbol" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(authoredPattern.trim())) {
+    return authoredPattern.trim();
+  }
   return undefined;
 }
 
@@ -763,10 +2913,10 @@ function renderRankedGrepEvidence(structured: any, root: string, pattern: string
   const omitted = Number(completeness.omitted ?? 0) || Math.max(0, (total ?? returned) - returned);
   const complete = completeness.complete !== false && coverage.complete !== false && omitted === 0 && (total === undefined || returned >= total);
   const searchKind = String(data.kind ?? "");
-  const label = searchKind === "fuzzy" ? "Ranked behavior search" : "Ranked exact search";
+  const label = searchKind === "file" ? "Ranked file inspection" : searchKind === "fuzzy" ? "Ranked behavior search" : "Ranked exact search";
   const lines = [
     `${label}: ${JSON.stringify(pattern)}`,
-    `Scope: ${compactGrepPath(scope, root)} · Resolved: ${interpretation || "auto"} · Coverage: ${returned}${total === undefined ? "" : `/${total}`} result(s)${omitted ? ` · ${omitted} omitted` : ""} · ${complete ? "complete" : "partial"}`,
+    `Scope: ${compactGrepPath(scope, root)} · Resolved: ${searchKind === "file" ? "file subject" : interpretation || "auto"} · Coverage: ${returned}${total === undefined ? "" : `/${total}`} ${searchKind === "file" ? "code result(s)" : "result(s)"}${searchKind === "file" ? ` · ${Number(data.fileFactsReturned ?? 0)} module site(s) · ${Number(data.indexedFileFactsReturned ?? 0)} indexed cross-file candidate(s)` : ""}${omitted ? ` · ${omitted} omitted` : ""} · ${complete ? "complete" : "partial"}`,
   ];
   if (certifiedNativeText) return [...lines, "", certifiedNativeText].join("\n");
   if (!matches.length) return [...lines, "", "No ranked matches."].join("\n");
@@ -776,7 +2926,7 @@ function renderRankedGrepEvidence(structured: any, root: string, pattern: string
     const path = compactGrepPath(String(location.path ?? match?.path ?? "?"), root);
     const start = Number(location.start ?? match?.start ?? 0) || undefined;
     const end = Number(location.end ?? match?.end ?? start ?? 0) || start;
-    const site = `${path}${start ? `:${start}${end && end !== start ? `-${end}` : ""}` : ""}`;
+    const site = `${path}${start ? `:${start}${end && end !== start ? `..${end}` : ""}` : ""}`;
     const name = String(match?.symbol ?? match?.name ?? location.label ?? match?.qualified_name ?? match?.qualifiedName ?? match?.role ?? "match");
     const role = String(match?.role ?? location.role ?? match?.kind ?? "match");
     const qualified = String(match?.qualified_name ?? match?.qualifiedName ?? "");
@@ -806,6 +2956,384 @@ function clarifyMatchesCoverage(text: string, coverage: any): string {
   return text.replace(/^Coverage:\s*complete\s*·/m, "Coverage: scan complete · result page incomplete ·");
 }
 
+function webCacheBadgeForGrepPath(path: string, sourceRoot: string): string | undefined {
+  const compactPath = compactGrepPath(resolve(sourceRoot, path), sourceRoot);
+  if (!isWebCacheDocPath(path) && !isWebCacheDocPath(compactPath)) return undefined;
+  const sidecar = readWebCacheSidecarMeta(resolve(sourceRoot, path));
+  return formatUntrustedWebBadge(sidecar?.sourceUrl, compactPath);
+}
+
+function stripWebCacheSectionsFromMatchesText(text: string, sourceRoot: string): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of lines) {
+    if (/^###\s+/.test(line)) {
+      const secPath = extractMatchesSectionPath(line);
+      const rel = secPath ? compactGrepPath(resolve(sourceRoot, secPath), sourceRoot) : "";
+      skipping = Boolean(secPath && (isWebCacheDocPath(secPath) || isWebCacheDocPath(rel)));
+      if (!skipping) out.push(line);
+      continue;
+    }
+    if (skipping && MATCHES_FOOTER_START_RE.test(line)) {
+      skipping = false;
+    }
+    if (!skipping) out.push(line);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+function stripWebCacheFromMatchesOutput(output: NativeOutput, sourceRoot: string): NativeOutput {
+  const data = (output.structured?.data ?? {}) as Record<string, unknown>;
+  const rawGroups = Array.isArray(data.groups) ? data.groups : undefined;
+  const rawMatches = Array.isArray(data.matches) ? data.matches : undefined;
+  const isWebPath = (p: unknown): boolean => {
+    if (typeof p !== "string" || !p) return false;
+    const rel = compactGrepPath(resolve(sourceRoot, p), sourceRoot);
+    return isWebCacheDocPath(p) || isWebCacheDocPath(rel);
+  };
+  const hasWebGroup = Boolean(rawGroups?.some((g: any) => isWebPath(g?.path)));
+  const hasWebMatch = Boolean(rawMatches?.some((m: any) => isWebPath(m?.path)));
+  if (!hasWebGroup && !hasWebMatch && !output.text.includes(".cache/web/")) return output;
+
+  const filteredGroups = rawGroups ? rawGroups.filter((g: any) => !isWebPath(g?.path)) : rawGroups;
+  const filteredMatches = rawMatches ? rawMatches.filter((m: any) => !isWebPath(m?.path)) : rawMatches;
+  const removedCount = (rawGroups ?? [])
+    .filter((g: any) => isWebPath(g?.path))
+    .reduce((acc: number, g: any) => acc + (Array.isArray(g?.matches) ? g.matches.length : 1), 0);
+  const keptCount = filteredGroups
+    ? filteredGroups.reduce((acc: number, g: any) => acc + (Array.isArray(g?.matches) ? g.matches.length : 0), 0)
+    : filteredMatches
+      ? filteredMatches.length
+      : Math.max(0, Number(output.structured?.completeness?.returned ?? 0) - removedCount);
+
+  const nextText = stripWebCacheSectionsFromMatchesText(output.text, sourceRoot)
+    .replace(/^(Coverage:.*?·\s*)\d+(\s+occurrences?)/m, `$1${keptCount}$2`);
+  const prevComp = output.structured.completeness ?? {};
+  const nextComp = {
+    ...prevComp,
+    returned: keptCount,
+    ...(typeof prevComp.total === "number" ? { total: Math.max(keptCount, prevComp.total - removedCount) } : {}),
+  };
+  const nextSnapshots = output.sourceSnapshots?.filter(s => !isWebPath(s.canonicalPath));
+  return {
+    ...output,
+    text: nextText,
+    ...(nextSnapshots ? { sourceSnapshots: nextSnapshots } : {}),
+    structured: {
+      ...output.structured,
+      data: {
+        ...data,
+        ...(filteredGroups !== undefined ? { groups: filteredGroups } : {}),
+        ...(filteredMatches !== undefined ? { matches: filteredMatches } : {}),
+      },
+      completeness: nextComp,
+    },
+  };
+}
+
+const COMPILED_BINARY_ARTIFACT_RE = /(?:^|\/)native\/pi-nav\/bin\/|\.(?:node|dylib|so|wasm|dll|exe|o|a|rlib|pyc|pyo|class|jar)$/i;
+
+function onlyCompiledBinaryArtifactsSkipped(nativeData: Record<string, unknown> | undefined): boolean {
+  if (!nativeData) return false;
+  const coverage = nativeData.coverage as Record<string, unknown> | undefined;
+  if (coverage?.more || nativeData.cursor) return false;
+  if (Number(coverage?.omittedExceptions ?? 0) > 0) return false;
+  const exceptional = Array.isArray(nativeData.exceptional) ? nativeData.exceptional : [];
+  if (exceptional.length === 0) return false;
+  const allBinaries = exceptional.every((item: any) => {
+    const p = String(item?.path ?? "").replace(/\\/g, "/");
+    return Boolean(p && COMPILED_BINARY_ARTIFACT_RE.test(p));
+  });
+  if (!allBinaries) return false;
+  const targets = Array.isArray(nativeData.targets) ? nativeData.targets : [];
+  for (const row of targets) {
+    const reasons = Array.isArray((row as any)?.reasons) ? (row as any).reasons.map(String) : [];
+    if (reasons.some((r: string) => !/(?:^|:\s*)(?:oversized|binary(?:_nul)?|invalid_utf8)\b/i.test(r))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const AST_SCOPE_HEADER_RE = /^(\s*)\[(\d+)\.\.(\d+)\]:\s*(function|class|interface|type|enum|const|let|var|variable|method)\s+(.+)$/;
+
+function condenseMatchesWireText(text: string, sourceRoot: string, fileMeta: Map<string, GrepFileMeta>, isExhaustive = true): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  const scopeTag = isExhaustive ? "[EXHAUSTIVE]" : "[PARTIAL]";
+  let activeMeta: GrepFileMeta | undefined;
+  for (const line of lines) {
+    if (/^Resolved:\s/.test(line)) {
+      const syntaxPart = /^Resolved:\s*([^·]+)/.exec(line)?.[1]?.trim() ?? "literal";
+      const caseInsensitive = /\bcase=[^\s·]*insensitive\b/i.test(line);
+      const explicitCtx = /\bcontext=explicit\s+C(\d+)/i.exec(line);
+      const parts = [scopeTag, `Resolved: ${syntaxPart}`];
+      if (caseInsensitive) parts.push("case=insensitive");
+      if (explicitCtx) parts.push(`C${explicitCtx[1]}`);
+      const resolvedText = parts.join(" · ");
+      if (out.length > 0 && /^# Search:\s/.test(out[out.length - 1]!)) {
+        out[out.length - 1] = `${out[out.length - 1]} · ${resolvedText}`;
+      } else {
+        out.push(resolvedText);
+      }
+      continue;
+    }
+    if (/^Filter:\s*project\s*·\s*(?:exact files bypass ignore selection or no project ignore file|no project ignore file(?:\s*·\s*0 excluded)?)\s*$/.test(line)) {
+      continue;
+    }
+    if (/^0 matches in \d+ searched files?$/.test(line)) {
+      continue;
+    }
+    const targetMatch = /^Target:\s*(.+?)\s*·\s*(.+)$/.exec(line);
+    if (targetMatch) {
+      const compactTarget = compactGrepPath(targetMatch[1]!.trim(), sourceRoot);
+      const rest = targetMatch[2]!
+        .replace(/\s*·\s*explicit ignore bypass\b/gi, "")
+        .replace(/\b1 occurrences\b/g, "1 occurrence")
+        .trim();
+      out.push(`Target: ${compactTarget} · ${rest}`);
+      continue;
+    }
+    const headerWithRange = /^### ([^:\s]+):(\d+(?:\.\.\d+)?) \[(.+)\]$/.exec(line);
+    if (headerWithRange) {
+      const path = headerWithRange[1]!;
+      const meta = fileMeta.get(path);
+      activeMeta = meta;
+      const webBadge = webCacheBadgeForGrepPath(path, sourceRoot);
+      const badgePart = webBadge ? ` ${webBadge}` : "";
+      if (meta?.hash) {
+        const linesLabel = meta.fileLines !== undefined ? ` (${meta.fileLines}L)` : "";
+        out.push(`### [${path}#${meta.hash}]:${headerWithRange[2]}${linesLabel}${badgePart} [${headerWithRange[3]}]`);
+        continue;
+      }
+      if (webBadge) {
+        out.push(`### ${path}:${headerWithRange[2]}${badgePart} [${headerWithRange[3]}]`);
+        continue;
+      }
+    }
+    const headerPlain = /^### (.+?) · (\d+ match(?:es)?)$/.exec(line);
+    if (headerPlain) {
+      const path = headerPlain[1]!;
+      const meta = fileMeta.get(path);
+      activeMeta = meta;
+      const webBadge = webCacheBadgeForGrepPath(path, sourceRoot);
+      const badgePart = webBadge ? ` ${webBadge}` : "";
+      if (meta?.hash) {
+        const linesLabel = meta.fileLines !== undefined ? ` (${meta.fileLines}L)` : "";
+        out.push(`### [${path}#${meta.hash}]${linesLabel}${badgePart} · ${headerPlain[2]}`);
+        continue;
+      }
+      if (webBadge) {
+        out.push(`### ${path}${badgePart} · ${headerPlain[2]}`);
+        continue;
+      }
+    }
+    if (activeMeta?.lines) {
+      const scopeM = AST_SCOPE_HEADER_RE.exec(line);
+      if (scopeM) {
+        const startLine = Number(scopeM[2]);
+        const srcLine = activeMeta.lines[startLine - 1] ?? "";
+        if (/^\s*export\b/.test(srcLine)) {
+          out.push(`${scopeM[1]}[${scopeM[2]}..${scopeM[3]}]: export ${scopeM[4]} ${scopeM[5]}`);
+          continue;
+        }
+      }
+    }
+    if (/^Coverage:\s/.test(line)) {
+      const condensed = line
+        .replace(/\s*·\s*\d+\s+match lines on this page\b/i, "")
+        .replace(/\b1 occurrences\b/, "1 occurrence");
+      out.push(condensed);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+const MATCHES_TEST_MOCK_GEN_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|fixtures?|testdata|mocks?|generated)\/|(?:\.|_)(?:test|spec|mock)\.[^/.]+$|_test\.go$|\.(?:pb\.go|pb\.ts|pb\.js|pb\.rs|gen\.[^/.]+|generated\.[^/.]+)$|_grpc\.pb\.go$|_pb2\.py$|(^|\/)mock_[^/]+$/i;
+const MATCHES_DOC_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+const MATCHES_FOOTER_START_RE = /^(?:Target:|Coverage:|More:|Source handoff:|Live source authority|Connections:|Narrow:|Unsearched:|Note:|---)/;
+const MATCHES_DECL_LINE_RE = /^(?:export\s+(?:default\s+)?(?:declare\s+)?|pub(?:\([^)]*\))?\s+|private\s+|public\s+|protected\s+|static\s+|async\s+|unsafe\s+)*(?:function\*?|class|interface|type|enum|struct|trait|fn|def|func(?:\s*\([^)]*\))?|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/;
+
+function extractMatchesSectionPath(headerLine: string): string {
+  const hashed = /^### \[([^#\]]+)#[A-Fa-f0-9]+\]/.exec(headerLine);
+  if (hashed?.[1]) return hashed[1];
+  const ranged = /^### ([^:\s]+):\d+/.exec(headerLine);
+  if (ranged?.[1]) return ranged[1];
+  const plain = /^### (.+?)(?:\s+·\s+\d+\s+match|\s+\[|$)/.exec(headerLine);
+  return (plain?.[1] ?? headerLine.slice(4)).trim();
+}
+
+function blockHasMatchingAstDecl(blockLines: string[], queryLower: string, queryTokens: string[]): boolean {
+  const scopeStarts = new Map<number, string>();
+  for (const line of blockLines) {
+    const scopeM = /^\s*\[(\d+)\.\.(\d+)\]:\s*(?:export\s+)?(?:function|class|interface|type|enum|struct|trait|const|let|var|def|fn|method|impl|module|variable)\s+([^\s(]+)/.exec(line);
+    if (scopeM?.[1] && scopeM[3]) {
+      scopeStarts.set(Number(scopeM[1]), scopeM[3].toLowerCase());
+    }
+    const hitM = /^(\d+):\s*(.*)$/.exec(line);
+    if (!hitM?.[1]) continue;
+    const lineNum = Number(hitM[1]);
+    const codeText = (hitM[2] ?? "").trim();
+    const scopeName = scopeStarts.get(lineNum);
+    if (scopeName && (
+      (queryLower.length >= 2 && scopeName.includes(queryLower))
+      || queryTokens.some(tok => scopeName.includes(tok))
+    )) {
+      return true;
+    }
+    const declM = MATCHES_DECL_LINE_RE.exec(codeText);
+    if (declM?.[1]) {
+      const declLower = declM[1].toLowerCase();
+      if (
+        (queryLower.length >= 2 && declLower.includes(queryLower))
+        || queryTokens.some(tok => declLower.includes(tok))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const MATCHES_GENERATED_RE = /\.(?:pb\.go|pb\.ts|pb\.js|pb\.rs|gen\.[^/.]+|generated\.[^/.]+)$|_grpc\.pb\.go$|_pb2\.py$|(?:^|\/)generated\//i;
+const MATCHES_MOCK_RE = /(?:^|\/)mocks?\/|(?:\.|_)mock\.[^/.]+$|(^|\/)mock_[^/]+$/i;
+
+function collapseMatchesTailGroup(group: { path: string; blocks: string[][] }): string {
+  const firstHeader = group.blocks[0]?.[0] ?? `### ${group.path}`;
+  const hashed = /^### \[([^#\]]+#[A-Fa-f0-9]+)\]/.exec(firstHeader);
+  const label = hashed?.[1] ? `[${hashed[1]}]` : group.path;
+  const lineNums: number[] = [];
+  const seenLines = new Set<number>();
+  for (const blk of group.blocks) {
+    for (const row of blk) {
+      const m = /^(\d+):/.exec(row);
+      if (m?.[1]) {
+        const ln = Number(m[1]);
+        if (Number.isInteger(ln) && !seenLines.has(ln)) {
+          seenLines.add(ln);
+          lineNums.push(ln);
+        }
+      }
+    }
+  }
+  lineNums.sort((a, b) => a - b);
+  const kindLabel = MATCHES_GENERATED_RE.test(group.path)
+    ? "generated"
+    : MATCHES_MOCK_RE.test(group.path)
+      ? "mock"
+      : "test";
+  const count = lineNums.length;
+  const shownLines = lineNums.slice(0, 6).map(n => `L${n}`).join(", ");
+  const moreTag = lineNums.length > 6 ? `, +${lineNums.length - 6} more` : "";
+  const countWord = count === 1 ? "match" : "matches";
+  return count > 0
+    ? `### ${label} (${count} ${kindLabel} ${countWord} at ${shownLines}${moreTag})`
+    : `### ${label} (${kindLabel} matches collapsed)`;
+}
+
+function reorderMatchesFileSections(
+  text: string,
+  query: string,
+  options: { collapseTestTail?: boolean } = {},
+): { text: string; collapsedPaths: Set<string> } {
+  const collapsedPaths = new Set<string>();
+  const lines = text.split("\n");
+  const firstSectionIdx = lines.findIndex(line => line.startsWith("### "));
+  if (firstSectionIdx < 0) return { text, collapsedPaths };
+  let footerStartIdx = lines.length;
+  for (let i = firstSectionIdx + 1; i < lines.length; i++) {
+    if (MATCHES_FOOTER_START_RE.test(lines[i]!)) {
+      footerStartIdx = i;
+      break;
+    }
+  }
+
+  const preamble = lines.slice(0, firstSectionIdx);
+  while (preamble.length > 0 && preamble[preamble.length - 1] === "") preamble.pop();
+
+  const bodyLines = lines.slice(firstSectionIdx, footerStartIdx);
+  while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === "") bodyLines.pop();
+
+  const footer = lines.slice(footerStartIdx);
+
+  const rawBlocks: Array<{ path: string; lines: string[] }> = [];
+  let current: { path: string; lines: string[] } | undefined;
+  for (const line of bodyLines) {
+    if (line.startsWith("### ")) {
+      if (current) {
+        while (current.lines.length > 0 && current.lines[current.lines.length - 1] === "") current.lines.pop();
+        rawBlocks.push(current);
+      }
+      current = { path: extractMatchesSectionPath(line), lines: [line] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) {
+    while (current.lines.length > 0 && current.lines[current.lines.length - 1] === "") current.lines.pop();
+    rawBlocks.push(current);
+  }
+
+  const fileGroups: Array<{ path: string; blocks: string[][]; originalIndex: number; tier: number }> = [];
+  const byPath = new Map<string, { path: string; blocks: string[][]; originalIndex: number; tier: number }>();
+  for (const blk of rawBlocks) {
+    let group = byPath.get(blk.path);
+    if (!group) {
+      group = { path: blk.path, blocks: [], originalIndex: fileGroups.length, tier: 1 };
+      byPath.set(blk.path, group);
+      fileGroups.push(group);
+    }
+    group.blocks.push(blk.lines);
+  }
+  if (fileGroups.length < 2) return { text, collapsedPaths };
+
+  const queryLower = query.trim().toLowerCase();
+  const queryTokens = queryLower.split(/[^a-z0-9_$]+/).filter(t => t.length >= 2);
+
+  for (const group of fileGroups) {
+    if (MATCHES_TEST_MOCK_GEN_RE.test(group.path)) {
+      group.tier = 3;
+    } else if (MATCHES_DOC_RE.test(group.path)) {
+      group.tier = 2;
+    } else if (group.blocks.some(b => blockHasMatchingAstDecl(b, queryLower, queryTokens))) {
+      group.tier = 0;
+    } else {
+      group.tier = 1;
+    }
+  }
+
+  const sorted = [...fileGroups].sort((a, b) => a.tier - b.tier || a.originalIndex - b.originalIndex);
+  const hasProdOrDef = sorted.some(g => g.tier === 0 || g.tier === 1);
+  const shouldCollapseTail = Boolean(options.collapseTestTail && hasProdOrDef && sorted.some(g => g.tier === 3));
+  if (!shouldCollapseTail && sorted.every((g, i) => g === fileGroups[i])) return { text, collapsedPaths };
+
+  const outBlocks: string[] = [];
+  if (preamble.length > 0) outBlocks.push(preamble.join("\n"));
+  for (const group of sorted) {
+    if (shouldCollapseTail && group.tier === 3) {
+      collapsedPaths.add(group.path);
+      outBlocks.push(collapseMatchesTailGroup(group));
+    } else {
+      for (const blk of group.blocks) {
+        outBlocks.push(blk.join("\n"));
+      }
+    }
+  }
+  if (footer.length > 0) {
+    const filteredFooter = collapsedPaths.size > 0
+      ? footer.filter(line => {
+          const authM = /^\[([^#\]]+)#[A-Fa-f0-9]+\]\s+lines\s/.exec(line);
+          return !(authM?.[1] && collapsedPaths.has(authM[1]));
+        })
+      : footer;
+    if (filteredFooter.length > 0) outBlocks.push(filteredFooter.join("\n"));
+  }
+  return { text: outBlocks.join("\n\n"), collapsedPaths };
+}
+
 function resolvedGrepInterpretation(nativeText: string, fallback: string): string {
   return nativeText.match(/^Resolved:\s*(.+)$/mi)?.[1]?.trim() || fallback;
 }
@@ -832,9 +3360,895 @@ function compact(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
 }
 
+// Remove only admitted, snapshot-validated source bytes from their surviving
+// native display occurrences. Tokenize this representation once: token counts
+// are not additive, so subtracting independently tokenized rows is incorrect.
+function rankedChargeableText(options: {
+  text: string; nativeText: string; sourceRoot: string; spans: Record<string, unknown>[]; matches: Record<string, unknown>[];
+  authorities: Awaited<ReturnType<typeof prepareSourceAuthority>>["authorities"]; sourceSnapshots: NativeSourceSnapshot[];
+}): string {
+  const { text, sourceRoot, matches, authorities, sourceSnapshots } = options;
+  let nativeText = options.nativeText, spans = options.spans;
+  let origin = text.indexOf(nativeText);
+  if (!nativeText || origin !== text.lastIndexOf(nativeText)) return text;
+  // The composer can remove these generated notices, never source rows. Map
+  // occurrences through exactly those deletions; no fuzzy/source-text matching.
+  if (origin < 0) {
+    for (const mask of [1, 2, 3]) {
+      let oldOffset = 0, newOffset = 0;
+      const kept: string[] = [], projected: Record<string, unknown>[] = [];
+      for (const line of options.nativeText.split("\n")) {
+        const length = Buffer.byteLength(line);
+        const remove = mask & 1 && line.startsWith("Requested documentation evidence unavailable:")
+          || mask & 2 && (/^More: cursor\s+/.test(line) || /^\d+ retained source\/evidence group\(s\) remain; compact locators are not completed rich evidence\.$/.test(line));
+        if (!remove) {
+          if (kept.length) newOffset++;
+          for (const span of options.spans.filter(span => Number(span.startByte) >= oldOffset && Number(span.endByte) <= oldOffset + length)) {
+            projected.push({ ...span, startByte: newOffset + Number(span.startByte) - oldOffset, endByte: newOffset + Number(span.endByte) - oldOffset });
+          }
+          kept.push(line); newOffset += length;
+        }
+        oldOffset += length + 1;
+      }
+      const candidate = kept.join("\n"), found = text.indexOf(candidate);
+      if (candidate && found >= 0 && found === text.lastIndexOf(candidate)) {
+        nativeText = candidate; spans = projected; origin = found; break;
+      }
+    }
+  }
+  if (origin < 0) return text;
+  const nativeBytes = Buffer.from(nativeText, "utf8"), bytes = Buffer.from(text, "utf8");
+  const prefixBytes = Buffer.byteLength(text.slice(0, origin), "utf8");
+  const seen = new Set<string>();
+  const removals: Array<{ start: number; end: number }> = [];
+  for (const span of [...spans].sort((a, b) => Number(a.startByte) - Number(b.startByte))) {
+    if (span.role !== "matching" || typeof span.path !== "string" || typeof span.rawDigest !== "string"
+      || ![span.line, span.startByte, span.endByte, span.targetStart, span.targetEnd].every(Number.isSafeInteger)) continue;
+    const line = Number(span.line), start = Number(span.startByte), end = Number(span.endByte);
+    if (line < 1 || start < 0 || start > end || end > nativeBytes.length
+      || Number(span.targetStart) < 1 || Number(span.targetEnd) < Number(span.targetStart)) continue;
+    const path = resolve(sourceRoot, span.path);
+    const authority = authorities.find(item => item.evidence.canonicalPath === path);
+    if (!authority) continue;
+    const source = sourceSnapshots.find(item => item.canonicalPath === path && item.rawDigest === span.rawDigest);
+    const row = authority.evidence.rows.find(row => row.line === line && row.visibility === "visible_complete" && row.transformation === "verbatim");
+    if (!source || !row || !matches.some(match => {
+      const location = match.location as Record<string, unknown> | undefined;
+      const identity = match.sourceIdentity as Record<string, unknown> | undefined;
+      const admittedIdentity = span.sourceIdentity as Record<string, unknown> | undefined;
+      if (identity != null) {
+        if (typeof identity !== "object" || Array.isArray(identity) || !Number.isSafeInteger(identity.startByte)
+          || !Number.isSafeInteger(identity.endByte) || Number(identity.startByte) < 0
+          || Number(identity.endByte) <= Number(identity.startByte) || Number(identity.endByte) > Buffer.byteLength(source.text)
+          || typeof identity.syntaxKind !== "string" || !identity.syntaxKind || !admittedIdentity
+          || ["startByte", "endByte", "syntaxKind"].some(key => identity[key] !== admittedIdentity[key])) return false;
+      } else if (admittedIdentity != null) return false;
+      return match.role === "definition" && typeof location?.path === "string"
+        && canonicalProjectPath(resolve(sourceRoot, location.path)) === path
+        && location.start === span.targetStart && location.end === span.targetEnd;
+    })) continue;
+    const expected = Buffer.from(row.text, "utf8");
+    if (end - start !== expected.length || !nativeBytes.subarray(start, end).equals(expected)
+      || end < nativeBytes.length && nativeBytes[end] !== 10) continue;
+    const lineStart = nativeBytes.lastIndexOf(10, Math.max(0, start - 1)) + 1;
+    const gutter = nativeBytes.subarray(lineStart, start).toString("utf8");
+    if (gutter !== `${line}: ` && !new RegExp(`^\\[${line}-[0-9]+\\]: $`).test(gutter)) continue;
+    const key = `${path}\0${source.rawDigest}\0${line}`;
+    if (seen.has(key) || (removals.at(-1)?.end ?? 0) > prefixBytes + start) continue;
+    seen.add(key);
+    removals.push({ start: prefixBytes + start, end: prefixBytes + end });
+  }
+  const parts: Buffer[] = [];
+  let offset = 0;
+  for (const removal of removals) { parts.push(bytes.subarray(offset, removal.start)); offset = removal.end; }
+  parts.push(bytes.subarray(offset));
+  return Buffer.concat(parts).toString("utf8");
+}
+
+function globPatternToRegExp(pattern: string): RegExp {
+  let out = "^";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        i += 2;
+        if (pattern[i] === "/") {
+          i += 1;
+          out += "(?:.*/)?";
+        } else {
+          out += ".*";
+        }
+      } else {
+        i += 1;
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      i += 1;
+      out += "[^/]";
+    } else if (ch === "{") {
+      const end = pattern.indexOf("}", i + 1);
+      if (end > i) {
+        const alts = pattern.slice(i + 1, end).split(",").map(s => s.replace(/[.+^$|()[\]\\]/g, "\\$&"));
+        out += `(?:${alts.join("|")})`;
+        i = end + 1;
+      } else {
+        out += "\\{";
+        i += 1;
+      }
+    } else if ("+^$.()|[]\\".includes(ch)) {
+      out += `\\${ch}`;
+      i += 1;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return new RegExp(`${out}$`);
+}
+
+function splitGlobPatternSpec(globSpec: unknown): string[] {
+  const rawList = typeof globSpec === "string"
+    ? [globSpec]
+    : Array.isArray(globSpec)
+      ? globSpec.filter((item): item is string => typeof item === "string")
+      : [];
+  const out: string[] = [];
+  for (const raw of rawList) {
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    let cur = "";
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      if (ch === "{" && bracketDepth === 0) braceDepth++;
+      else if (ch === "}" && bracketDepth === 0 && braceDepth > 0) braceDepth--;
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+      if (ch === "," && braceDepth === 0 && bracketDepth === 0) {
+        const t = cur.trim();
+        if (t) out.push(t);
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    const tail = cur.trim();
+    if (tail) out.push(tail);
+  }
+  return out;
+}
+
+function compileGrepGlobFilter(globSpec: unknown): ((relPath: string) => boolean) | undefined {
+  const tokens = splitGlobPatternSpec(globSpec);
+  if (tokens.length === 0) return undefined;
+  const includes: Array<(norm: string, base: string) => boolean> = [];
+  const excludes: Array<(norm: string, base: string) => boolean> = [];
+  for (const rawTok of tokens) {
+    const isNeg = rawTok.startsWith("!");
+    const pat = (isNeg ? rawTok.slice(1) : rawTok).trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!pat) continue;
+    const hasSlash = pat.includes("/");
+    const re = globPatternToRegExp(pat);
+    const matcher = hasSlash
+      ? (norm: string, _base: string) => re.test(norm)
+      : (norm: string, base: string) => re.test(base) || (isNeg && norm.split("/").some(seg => re.test(seg)));
+    if (isNeg) excludes.push(matcher);
+    else includes.push(matcher);
+  }
+  if (includes.length === 0 && excludes.length === 0) return undefined;
+  return (relPath: string): boolean => {
+    const norm = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const base = norm.includes("/") ? norm.slice(norm.lastIndexOf("/") + 1) : norm;
+    if (includes.length > 0 && !includes.some(fn => fn(norm, base))) return false;
+    if (excludes.length > 0 && excludes.some(fn => fn(norm, base))) return false;
+    return true;
+  };
+}
+
 function regexLookingToken(pattern: string): boolean {
   return /(?:\||\(|\[[^\]]*\]|\.\*|\.\+|\{\d+(?:,\d*)?\}|\^|\$)/.test(pattern);
 }
 
+function isMultiWordConceptualQuery(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed || /[\\^$*+?()[\]{}|]/.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/);
+  if (words.length < 2 || words.length > 6) return false;
+  return words.every(word => /^[A-Za-z0-9_'-]{2,}$/.test(word) && /[A-Za-z]/.test(word));
+}
+
+function isNaturalLanguageFallbackQuery(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed || /(?:[\\^$*+?()[\]{}|]|\.\*|\.\+)/.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/);
+  if (words.length < 3) return false;
+  return words.every(word => /^[A-Za-z0-9_.'-]+$/.test(word) && /[A-Za-z]/.test(word));
+}
+
+const CLEAR_QUESTION_PREFIX_RE = /^(?:how|where|why|what|which|when|who)\s+/i;
+
+/**
+ * DF-08: Pre-skip wasted literal scan when `output` is omitted, `syntax` is `"auto"`,
+ * and `pattern` is a >=5-word natural-language interrogative question with no regex metacharacters.
+ */
+function isClearQuestionQuery(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!CLEAR_QUESTION_PREFIX_RE.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/);
+  if (words.length < 5) return false;
+  return isNaturalLanguageFallbackQuery(trimmed);
+}
+
+interface CompactRankedCandidate {
+  id: number;
+  rank: number;
+  baseRank: number;
+  relPath: string;
+  canonicalPath: string;
+  symbol: string;
+  kind: string;
+  start: number;
+  end: number;
+  tag: string;
+  rawText: string;
+  rawDigest: string;
+  digest: string;
+  keyLines: Array<{ line: number; text: string; clipped: boolean }>;
+  excerpt: string;
+  contentHash: string;
+  coveredStems: Set<string>;
+  isDoc: boolean;
+}
+
+const RANKED_QUERY_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "how", "does", "when", "what", "where", "from",
+  "that", "this", "into", "during", "over", "under", "about", "between", "through",
+  "are", "not", "its", "has", "can", "via", "use", "using", "file", "files",
+  "code", "function", "method", "class", "type", "struct",
+]);
+
+function lightStemQueryTerm(raw: string): string {
+  let s = raw.toLowerCase();
+  if (s.length < 4) return s;
+  const suffixes = [
+    "ations", "ation", "itions", "ition", "izers", "izer", "izing", "ising",
+    "izes", "ises", "ize", "ise", "ities", "ity", "ments", "ment",
+    "ings", "ing", "ers", "er", "ies", "ied", "ed", "es", "ty", "ly", "s", "e",
+  ];
+  for (const suf of suffixes) {
+    if (s.endsWith(suf) && s.length - suf.length >= 4) {
+      s = s.slice(0, -suf.length);
+      break;
+    }
+  }
+  return s;
+}
+
+interface QueryAspectTerm {
+  raw: string;
+  stem: string;
+}
+
+function extractQueryAspects(pattern: string): QueryAspectTerm[] {
+  const rawTokens = pattern
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(t => t.length >= 3 && !RANKED_QUERY_STOP_WORDS.has(t));
+  const byStem = new Map<string, QueryAspectTerm>();
+  for (const raw of rawTokens) {
+    const stem = lightStemQueryTerm(raw);
+    if (!byStem.has(stem)) byStem.set(stem, { raw, stem });
+  }
+  return [...byStem.values()];
+}
+
+function extractQueryTermsForSnippet(pattern: string): string[] {
+  return extractQueryAspects(pattern).map(a => a.raw);
+}
+
+function qualifyCompactSymbolName(
+  symbol: string,
+  fileLines: string[],
+  start: number,
+  relPath: string,
+): string {
+  if (!symbol || symbol.includes(".") || symbol.includes("::")) return symbol;
+  const ext = relPath.slice(relPath.lastIndexOf(".")).toLowerCase();
+  const lineIdx = Math.max(0, Math.min(fileLines.length - 1, start - 1));
+  const firstLine = fileLines[lineIdx] ?? "";
+  if (ext === ".go") {
+    const header = `${firstLine} ${fileLines[lineIdx + 1] ?? ""}`;
+    const m = /^\s*func\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]+\])?\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\b/.exec(header);
+    if (m?.[1] && m[2] === symbol) {
+      return `${m[1]}.${symbol}`;
+    }
+  } else if (ext === ".rs") {
+    const fnMatch = /^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(firstLine);
+    if (fnMatch && fnMatch[1]!.length > 0 && fnMatch[2] === symbol) {
+      const fnIndent = fnMatch[1]!.length;
+      for (let i = lineIdx - 1; i >= Math.max(0, lineIdx - 80); i--) {
+        const row = fileLines[i] ?? "";
+        const implM = /^(\s*)impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/.exec(row);
+        if (implM && implM[1]!.length < fnIndent && implM[2]) {
+          return `${implM[2]}::${symbol}`;
+        }
+      }
+    }
+  }
+  return symbol;
+}
+
+function selectCompactKeyLines(
+  fileLines: string[],
+  start: number,
+  end: number,
+  queryTerms: string[],
+  maxLines = 5,
+): Array<{ line: number; text: string; clipped: boolean }> {
+  const clampedStart = Math.max(1, Math.min(fileLines.length, start));
+  const clampedEnd = Math.max(clampedStart, Math.min(fileLines.length, end));
+  const span = clampedEnd - clampedStart + 1;
+  const formatVerbatimLine = (raw: string): { text: string; clipped: boolean } => {
+    if (raw.length <= 200) return { text: raw, clipped: false };
+    return { text: `${raw.slice(0, 199)}…`, clipped: true };
+  };
+  if (span <= maxLines) {
+    const all: Array<{ line: number; text: string; clipped: boolean }> = [];
+    for (let ln = clampedStart; ln <= clampedEnd; ln++) {
+      const formatted = formatVerbatimLine(fileLines[ln - 1] ?? "");
+      all.push({ line: ln, text: formatted.text, clipped: formatted.clipped });
+    }
+    return all;
+  }
+  const chosen = new Set<number>([clampedStart]);
+  if (clampedStart + 1 <= clampedEnd && (fileLines[clampedStart] ?? "").trim().length > 0) {
+    chosen.add(clampedStart + 1);
+  }
+  const queryStems = queryTerms.map(t => ({ raw: t.toLowerCase(), stem: lightStemQueryTerm(t) }));
+  const coveredStems = new Set<string>();
+  const markLineStems = (text: string) => {
+    const low = text.toLowerCase();
+    for (const { raw: term, stem } of queryStems) {
+      if (low.includes(term) || (stem.length >= 4 && low.includes(stem))) coveredStems.add(stem);
+    }
+  };
+  for (const ln of chosen) markLineStems(fileLines[ln - 1] ?? "");
+  const scored: Array<{ line: number; score: number; matchedStems: string[] }> = [];
+  for (let ln = clampedStart + 1; ln <= clampedEnd; ln++) {
+    if (chosen.has(ln)) continue;
+    const raw = fileLines[ln - 1] ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "{" || trimmed === "}") continue;
+    const lower = trimmed.toLowerCase();
+    let score = 0;
+    const matchedStems: string[] = [];
+    for (const { raw: term, stem } of queryStems) {
+      if (lower.includes(term)) {
+        score += 3;
+        matchedStems.push(stem);
+      } else if (stem.length >= 4 && lower.includes(stem)) {
+        score += 2.2;
+        matchedStems.push(stem);
+      } else if (term.length >= 5 && lower.includes(term.slice(0, Math.max(4, term.length - 2)))) {
+        score += 1.2;
+        matchedStems.push(stem);
+      }
+    }
+    if (matchedStems.length >= 2) score += matchedStems.length * 1.5;
+    if (score > 0) scored.push({ line: ln, score, matchedStems });
+  }
+  // Greedily prefer lines that cover newly uncovered query terms so excerpts maximize aspect recall.
+  const pool = [...scored];
+  while (chosen.size < maxLines && pool.length > 0) {
+    let bestIdx = 0;
+    let bestVal = -Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const cand = pool[i]!;
+      let novel = 0;
+      for (const st of cand.matchedStems) if (!coveredStems.has(st)) novel++;
+      const val = cand.score + novel * 4.0;
+      if (val > bestVal || (val === bestVal && cand.line < pool[bestIdx]!.line)) {
+        bestVal = val;
+        bestIdx = i;
+      }
+    }
+    const [pick] = pool.splice(bestIdx, 1);
+    if (!pick) break;
+    chosen.add(pick.line);
+    for (const st of pick.matchedStems) coveredStems.add(st);
+  }
+  for (let ln = clampedStart + 1; ln <= clampedEnd && chosen.size < Math.min(maxLines, 4); ln++) {
+    if ((fileLines[ln - 1] ?? "").trim()) chosen.add(ln);
+  }
+  return [...chosen].sort((a, b) => a - b).map(ln => {
+    const formatted = formatVerbatimLine(fileLines[ln - 1] ?? "");
+    return { line: ln, text: formatted.text, clipped: formatted.clipped };
+  });
+}
+
+function computeCoveredAspectStems(
+  aspects: QueryAspectTerm[],
+  relPath: string,
+  symbol: string,
+  excerpt: string,
+): Set<string> {
+  const hay = `${relPath} ${symbol} ${excerpt}`.toLowerCase();
+  const covered = new Set<string>();
+  for (const aspect of aspects) {
+    if (hay.includes(aspect.raw) || (aspect.stem.length >= 4 && hay.includes(aspect.stem))) {
+      covered.add(aspect.stem);
+    }
+  }
+  return covered;
+}
+
+async function buildCompactRankedNeighborhood(args: {
+  structured: any;
+  sourceRoot: string;
+  scope: string;
+  pattern: string;
+  autoRankedFromZeroMatches: boolean;
+  autoRankedQuestion?: boolean;
+  sourceSnapshots: NativeSourceSnapshot[];
+  remainingBudgetMs: number;
+  signal?: AbortSignal;
+  fetchAspectMatches?: (aspectQuery: string, timeoutMs: number) => Promise<Record<string, unknown>[]>;
+}): Promise<{
+  text: string;
+  credits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }>;
+} | undefined> {
+  const rawMatches = nativeRecords(args.structured?.data?.matches);
+  if (rawMatches.length === 0) return undefined;
+
+  const aspects = extractQueryAspects(args.pattern);
+  const queryTerms = aspects.map(a => a.raw);
+  const snapshotByCanon = new Map<string, NativeSourceSnapshot>();
+  for (const snap of args.sourceSnapshots) {
+    snapshotByCanon.set(snap.canonicalPath, snap);
+  }
+  const fileCache = new Map<string, { rawText: string; rawDigest: string; normalized: string; lines: string[]; tag: string; digest: string } | null>();
+  const loadFile = (absPath: string) => {
+    const canon = canonicalProjectPath(absPath);
+    if (fileCache.has(canon)) return { canon, data: fileCache.get(canon)! };
+    const snap = snapshotByCanon.get(canon);
+    if (snap) {
+      const normalized = normalizeToLF(stripBom(snap.text).text);
+      const lines = splitLogicalLines(normalized).lines;
+      const tag = computeTag(normalized);
+      const digest = createHash("sha256").update(normalized).digest("hex");
+      const data = { rawText: snap.text, rawDigest: snap.rawDigest, normalized, lines, tag, digest };
+      fileCache.set(canon, data);
+      return { canon, data };
+    }
+    try {
+      const st = statSync(canon);
+      if (!st.isFile() || st.size > 512 * 1024) {
+        fileCache.set(canon, null);
+        return { canon, data: null };
+      }
+      const rawText = readFileSync(canon, "utf8");
+      const rawDigest = createHash("sha256").update(rawText).digest("hex");
+      const normalized = normalizeToLF(stripBom(rawText).text);
+      const lines = splitLogicalLines(normalized).lines;
+      const tag = computeTag(normalized);
+      const digest = createHash("sha256").update(normalized).digest("hex");
+      const data = { rawText, rawDigest, normalized, lines, tag, digest };
+      fileCache.set(canon, data);
+      return { canon, data };
+    } catch {
+      fileCache.set(canon, null);
+      return { canon, data: null };
+    }
+  };
+
+  const candidates: CompactRankedCandidate[] = [];
+  const seenKeys = new Set<string>();
+  const rawDistinctFiles = new Set(
+    rawMatches.slice(0, 80).map(m => compactGrepPath(String((m.location as any)?.path ?? m.path ?? ""), args.sourceRoot)).filter(Boolean),
+  ).size;
+  const preS1MaxPerFile = rawDistinctFiles >= 4 ? 2 : 6;
+  const preS1FileCounts = new Map<string, number>();
+
+  const pushRawMatch = (match: Record<string, unknown>, maxPerFile: number, baseRankOverride?: number): boolean => {
+    const loc = (match.location ?? {}) as Record<string, unknown>;
+    const rawPath = String(loc.path ?? match.path ?? "").trim();
+    if (!rawPath) return false;
+    const absPath = isAbsolute(rawPath) ? rawPath : resolve(args.sourceRoot, rawPath);
+    const relPath = compactGrepPath(absPath, args.sourceRoot);
+    if ((preS1FileCounts.get(relPath) ?? 0) >= maxPerFile) return false;
+    const start = Number(loc.start ?? match.start ?? 0);
+    const end = Number(loc.end ?? match.end ?? start);
+    const rawSymbol = String(match.symbol ?? match.name ?? loc.label ?? "match").trim();
+    const kind = String(match.kind ?? match.role ?? loc.role ?? "symbol").trim();
+    if (!Number.isInteger(start) || start < 1) return false;
+    const { canon, data } = loadFile(absPath);
+    if (!data || start > data.lines.length) return false;
+    const symbol = qualifyCompactSymbolName(rawSymbol, data.lines, start, relPath);
+    const dedupeKey = `${relPath}:${start}:${rawSymbol}`;
+    if (seenKeys.has(dedupeKey)) return false;
+    seenKeys.add(dedupeKey);
+    const clampedEnd = Number.isInteger(end) && end >= start ? Math.min(data.lines.length, end) : start;
+    const isMd = /\.mdx?$/i.test(relPath);
+    const keyLines = selectCompactKeyLines(data.lines, start, clampedEnd, queryTerms, isMd ? 3 : 5);
+    const excerpt = keyLines.map(r => `${r.line}: ${r.text}`).join("\n").slice(0, 420);
+    const spanText = data.lines.slice(start - 1, Math.min(clampedEnd, start + 240)).join("\n");
+    const contentHash = createHash("sha256")
+      .update(`${relPath}\0${symbol}\0${start}..${clampedEnd}\0${excerpt}`)
+      .digest("hex");
+    const coveredStems = computeCoveredAspectStems(aspects, relPath, symbol, spanText);
+    preS1FileCounts.set(relPath, (preS1FileCounts.get(relPath) ?? 0) + 1);
+    const nextRank = candidates.length + 1;
+    candidates.push({
+      id: nextRank,
+      rank: nextRank,
+      baseRank: baseRankOverride ?? nextRank,
+      relPath,
+      canonicalPath: canon,
+      symbol,
+      kind,
+      start,
+      end: clampedEnd,
+      tag: data.tag,
+      rawText: data.rawText,
+      rawDigest: data.rawDigest,
+      digest: data.digest,
+      keyLines,
+      excerpt,
+      contentHash,
+      coveredStems,
+      isDoc: isMd,
+    });
+    return true;
+  };
+
+  // Widen candidate pool to top-32 diverse symbols so multi-aspect owners are reachable by S1 + xQuAD.
+  for (const match of rawMatches) {
+    if (candidates.length >= 32) break;
+    pushRawMatch(match, preS1MaxPerFile);
+  }
+  if (candidates.length === 0) return undefined;
+
+  const primaryCount = candidates.length;
+  // xQuAD Sub-Query Aspect Fusion for compound multi-aspect queries (>=4 content terms):
+  // When >=2 aspects are absent from top-6 (or >=1 absent / >=3 scarce on long >=6-term queries),
+  // run ONE bounded sub-query for the underrepresented aspects and fuse its top owners into the pool.
+  if (args.fetchAspectMatches && aspects.length >= 4 && args.remainingBudgetMs > 2_000 && !args.signal?.aborted) {
+    const top6 = candidates.slice(0, 6);
+    const stemFreqTop6 = new Map<string, number>();
+    for (const c of top6) {
+      for (const s of c.coveredStems) stemFreqTop6.set(s, (stemFreqTop6.get(s) ?? 0) + 1);
+    }
+    const uncovered = aspects.filter(a => (stemFreqTop6.get(a.stem) ?? 0) === 0);
+    const sparse = aspects
+      .filter(a => (stemFreqTop6.get(a.stem) ?? 0) === 1 && a.raw.length >= 5)
+      .sort((a, b) => b.raw.length - a.raw.length);
+    const anchor = aspects
+      .filter(a => (stemFreqTop6.get(a.stem) ?? 0) >= 2 && a.raw.length >= 4)
+      .sort((a, b) => (stemFreqTop6.get(a.stem) ?? 0) - (stemFreqTop6.get(b.stem) ?? 0) || b.raw.length - a.raw.length)[0];
+    const needsAspectFusion = uncovered.length >= 2 || (aspects.length >= 6 && (uncovered.length >= 1 || sparse.length >= 2));
+    if (needsAspectFusion) {
+      const subTerms = [
+        ...uncovered.slice(0, 3),
+        ...sparse.slice(0, 2),
+        ...(anchor ? [anchor] : []),
+      ].map(a => a.raw).slice(0, 5);
+      if (subTerms.length >= 2) {
+        try {
+          const aspectRaw = await args.fetchAspectMatches(
+            subTerms.join(" "),
+            Math.min(1_500, Math.max(400, Math.floor(args.remainingBudgetMs - 1_500))),
+          );
+          let fused = 0;
+          for (const m of aspectRaw) {
+            if (fused >= 6 || candidates.length >= 30) break;
+            // Allow up to 3 entries per file for fused orthogonal aspect functions (e.g. a second
+            // handler in the same module that covers uncovered aspects) while capping normal files.
+            if (pushRawMatch(m, Math.max(preS1MaxPerFile, 3), 2 + fused)) {
+              fused++;
+            }
+          }
+        } catch {
+          // Fail open if sub-query times out or errors.
+        }
+      }
+    }
+  }
+
+  let scoredPool: Array<{ cand: CompactRankedCandidate; baseNormScore: number }> = candidates.map(c => ({
+    cand: c,
+    baseNormScore: 1 / (1 + 0.12 * Math.max(0, c.baseRank - 1)),
+  }));
+  let s1Used = false;
+  const s1ApiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (s1ApiKey && process.env.JEITO_CODE_S1 !== "0" && candidates.length >= 2 && args.remainingBudgetMs > 1_500) {
+    const dbPath = projectNavigationCodeS1CacheDbPath(args.sourceRoot);
+    let db: ReturnType<typeof openDocsDatabase> | undefined;
+    try {
+      mkdirSync(dirname(dbPath), { recursive: true });
+      db = openDocsDatabase(dbPath, { readonly: false, timeoutMs: 800 });
+      ensureDocsSchema(db);
+      // Pack the 20-candidate S1 batch: always keep top-4 raw lexical leaders (so co-located
+      // dual-function owners like `callHook` + `normalizeToolCall` both reach S1), then add
+      // file-diverse leaders (1 per distinct file up to 16), then fused aspect owners & tail.
+      const s1Pool: CompactRankedCandidate[] = [];
+      const s1Ids = new Set<number>();
+      const s1Files = new Set<string>();
+      for (const c of candidates.slice(0, Math.min(4, primaryCount))) {
+        s1Files.add(c.relPath);
+        s1Ids.add(c.id);
+        s1Pool.push(c);
+      }
+      for (const c of candidates.slice(0, primaryCount)) {
+        if (s1Pool.length >= 16) break;
+        if (s1Ids.has(c.id) || s1Files.has(c.relPath)) continue;
+        s1Files.add(c.relPath);
+        s1Ids.add(c.id);
+        s1Pool.push(c);
+      }
+      const fusedSlice = candidates.slice(primaryCount).filter(c => !s1Ids.has(c.id)).slice(0, 4);
+      for (const c of fusedSlice) {
+        if (s1Pool.length >= 20) break;
+        s1Ids.add(c.id);
+        s1Pool.push(c);
+      }
+      const tailBudget = Math.max(0, 20 - s1Pool.length);
+      if (tailBudget > 0) {
+        const tailBest = candidates
+          .filter(c => !s1Ids.has(c.id))
+          .sort((a, b) => b.coveredStems.size - a.coveredStems.size || a.baseRank - b.baseRank)
+          .slice(0, tailBudget);
+        s1Pool.push(...tailBest);
+      }
+      const s1Input: S1RerankCandidate[] = s1Pool.map(c => ({
+        id: c.id,
+        docPath: c.relPath,
+        title: c.symbol,
+        hierarchy: `${c.relPath}::${c.symbol} (${c.kind})`,
+        contentHash: c.contentHash,
+        snippet: c.excerpt,
+      }));
+      const s1Out = await rerankCandidatesWithSystemOne({
+        db,
+        query: args.pattern,
+        candidates: s1Input,
+        apiKey: s1ApiKey,
+        timeoutMs: Math.min(2_500, Math.max(1_200, Math.floor(args.remainingBudgetMs - 500))),
+        signal: args.signal,
+      });
+      if (s1Out.newCacheRows.length > 0) {
+        persistS1CacheRows(dbPath, s1Out.newCacheRows);
+      }
+      if (s1Out.scores.size > 0) {
+        s1Used = true;
+        const rrfMap = computePositionAwareRrf([
+          { weight: 2, items: candidates.map(c => ({ id: c.id, rawScore: 1 / c.baseRank })) },
+        ]);
+        const maxRrf = Math.max(1e-9, ...rrfMap.values());
+        const rescored = candidates.map(c => {
+          const rrfNorm = (rrfMap.get(c.id) ?? 0) / maxRrf;
+          const s1 = s1Out.scores.get(c.id);
+          let blended = rrfNorm;
+          if (s1) {
+            const rawBlend = blendPositionAwareRrf(c.baseRank, rrfNorm, s1.relevant);
+            blended = s1.relevant < 0.15 ? Math.min(0.20 * rrfNorm, rawBlend) : rawBlend;
+          }
+          return { cand: c, blended };
+        });
+        rescored.sort((a, b) => b.blended - a.blended || a.cand.baseRank - b.cand.baseRank);
+        const maxBlended = Math.max(1e-9, rescored[0]?.blended ?? 1);
+        scoredPool = rescored.map(r => ({
+          cand: r.cand,
+          baseNormScore: r.blended / maxBlended,
+        }));
+      }
+    } catch {
+      // Fail open on timeout, offline, or read-only cache FS.
+    } finally {
+      try { db?.close(); } catch {}
+    }
+  }
+
+  // Wave-2 HITS centrality boost (`authority / (1 + hub)`) when `graph.sqlite` is warm (<2ms);
+  // cold repos trigger non-blocking background warm-up with zero Turn-1 delay.
+  if (scoredPool.length >= 2 && !args.signal?.aborted) {
+    try {
+      const uniquePaths = [...new Set(scoredPool.map(item => item.cand.relPath))];
+      const hitsRes = await graphQueryWithPiNav<{
+        scores?: Record<string, { authority: number; hub: number; boost: number; peerIn?: number; peerOut?: number }>;
+      }>({
+        root: args.sourceRoot,
+        op: "hits_scores",
+        paths: uniquePaths,
+        timeoutMs: 250,
+        signal: args.signal,
+      });
+      if (hitsRes?.ready === false) {
+        scheduleBackgroundGraphWarmup(args.sourceRoot);
+      } else if (hitsRes?.ready === true && hitsRes.scores && typeof hitsRes.scores === "object") {
+        let maxBoost = 0;
+        let maxPeerIn = 0;
+        for (const item of scoredPool) {
+          const entry = hitsRes.scores[item.cand.relPath];
+          const b = Number(entry?.boost ?? 0);
+          const pin = Number(entry?.peerIn ?? 0);
+          if (b > maxBoost) maxBoost = b;
+          if (pin > maxPeerIn) maxPeerIn = pin;
+        }
+        const boostedPeerFiles = new Set<string>();
+        scoredPool = scoredPool.map(item => {
+          const entry = hitsRes.scores?.[item.cand.relPath];
+          const authority = Number(entry?.authority ?? 0);
+          const hub = Number(entry?.hub ?? 0);
+          const boost = Number(entry?.boost ?? 0);
+          const peerIn = Number(entry?.peerIn ?? 0);
+          let score = item.baseNormScore;
+          if (hub > 3 * authority && authority < 0.01 && peerIn === 0) {
+            // Pure dispatch hub with no query-subgraph authority: gentle 0.92x demotion.
+            score *= 0.92;
+          } else if (maxBoost > 1e-6 && boost > 0 && authority >= 0.01) {
+            // Gentle global tie-break up to 1.06x; leaf domain files with authority == 0 stay 1.0x.
+            score *= 1.0 + 0.06 * (boost / maxBoost);
+          }
+          // Kleinberg query-subgraph core authority: reward shared subsystem cores referenced by
+          // >=2 other files in this query's own candidate pool (scale-invariant, never hurts leaves).
+          // Active orchestrators (`peerOut > 0`) receive full weight; passive type-only leaves get half.
+          if (peerIn >= 2 && maxPeerIn >= 2 && !boostedPeerFiles.has(item.cand.relPath)) {
+            boostedPeerFiles.add(item.cand.relPath);
+            const peerOut = Number(entry?.peerOut ?? 0);
+            const ratio = peerIn / maxPeerIn;
+            const peerSupport = Math.pow(ratio, 1.5) * (peerIn / (peerIn + 1));
+            const weight = peerOut > 0 ? 0.68 : 0.34;
+            score += weight * peerSupport;
+          }
+          return { cand: item.cand, baseNormScore: score };
+        });
+        scoredPool.sort((a, b) => b.baseNormScore - a.baseNormScore || a.cand.baseRank - b.cand.baseRank);
+      }
+    } catch {
+      // Fail open on cold/missing graph.
+    }
+  }
+
+  // xQuAD Greedy Marginal Query-Term Coverage + Per-File Diversity over the candidate pool.
+  const K = Math.min(6, scoredPool.length);
+  const distinctFiles = new Set(scoredPool.map(item => item.cand.relPath)).size;
+  const selected: CompactRankedCandidate[] = [];
+  const remaining = [...scoredPool];
+  const selectedFiles = new Set<string>();
+  const coveredSoFar = new Set<string>();
+
+  if (remaining.length > 0) {
+    const first = remaining.shift()!;
+    selected.push(first.cand);
+    selectedFiles.add(first.cand.relPath);
+    for (const s of first.cand.coveredStems) coveredSoFar.add(s);
+  }
+
+  while (selected.length < K && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestScore = -Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const item = remaining[i]!;
+      let newlyCovered = 0;
+      for (const s of item.cand.coveredStems) {
+        if (!coveredSoFar.has(s)) newlyCovered++;
+      }
+      const newlyCoveredFraction = aspects.length > 0 ? newlyCovered / aspects.length : 0;
+      const totalCoveredFraction = aspects.length > 0 ? item.cand.coveredStems.size / aspects.length : 0;
+      const sameFileAlreadySelected = selectedFiles.has(item.cand.relPath);
+      const isMetaDoc = /(?:^|\/)(?:AGENTS|CONTRIBUTING|CHANGELOG|CODE_OF_CONDUCT|SECURITY)\.md$/i.test(item.cand.relPath);
+      const metaDocPenalty = isMetaDoc ? 0.45 : 0;
+      const sameFilePenalty = !sameFileAlreadySelected
+        ? 0
+        : !item.cand.isDoc && newlyCovered > 0
+          ? 0.18
+          : distinctFiles >= K
+            ? 0.55
+            : 0.35;
+      const marginalScore = item.baseNormScore
+        + 0.38 * newlyCoveredFraction
+        + 0.24 * totalCoveredFraction
+        - sameFilePenalty
+        - metaDocPenalty;
+      if (marginalScore > bestScore) {
+        bestScore = marginalScore;
+        bestIdx = i;
+      }
+    }
+    const [chosen] = remaining.splice(bestIdx, 1);
+    if (!chosen) break;
+    selected.push(chosen.cand);
+    selectedFiles.add(chosen.cand.relPath);
+    for (const s of chosen.cand.coveredStems) coveredSoFar.add(s);
+  }
+
+  const totalFound = Number(args.structured?.completeness?.total ?? rawMatches.length);
+  const header1 = args.autoRankedFromZeroMatches
+    ? `# Search: ${JSON.stringify(args.pattern)} · [SELECTED · 0 literal matches -> ranked structural neighborhood${s1Used ? " · S1" : ""}]`
+    : args.autoRankedQuestion
+      ? `# Search: ${JSON.stringify(args.pattern)} · [SELECTED · question -> ranked structural neighborhood${s1Used ? " · S1" : ""}]`
+      : `Ranked behavior search: ${JSON.stringify(args.pattern)} · [SELECTED · ranked neighborhood${s1Used ? " · S1" : ""}]`;
+  const header2 = `Route: behavior discovery · Scope: ${compactGrepPath(args.scope, args.sourceRoot)} · ${selected.length}/${totalFound} owners`;
+  const blocks: string[] = [`${header1}\n${header2}`];
+  const creditMap = new Map<string, { canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number>; clippedLines: Set<number> }>();
+
+  for (const cand of selected) {
+    const rangeTag = cand.end > cand.start ? `:${cand.start}..${cand.end}` : `:${cand.start}`;
+    const cardLines: string[] = [`# ${cand.symbol} — ${cand.relPath} #${cand.tag} ${rangeTag}`];
+    let prevLine: number | undefined;
+    for (const row of cand.keyLines) {
+      if (prevLine !== undefined && row.line > prevLine + 1) cardLines.push("…");
+      cardLines.push(`${row.line}: ${row.text}`);
+      prevLine = row.line;
+    }
+    blocks.push(cardLines.join("\n"));
+
+    const verbatimLines = cand.keyLines.filter(row => !row.clipped).map(row => row.line);
+    const clippedRows = cand.keyLines.filter(row => row.clipped).map(row => row.line);
+    if (verbatimLines.length > 0 || clippedRows.length > 0) {
+      let credit = creditMap.get(cand.canonicalPath);
+      if (!credit) {
+        credit = {
+          canonicalPath: cand.canonicalPath,
+          text: cand.rawText,
+          rawDigest: cand.rawDigest,
+          tag: cand.tag,
+          digest: cand.digest,
+          lines: new Set<number>(),
+          clippedLines: new Set<number>(),
+        };
+        creditMap.set(cand.canonicalPath, credit);
+      }
+      for (const ln of verbatimLines) {
+        credit.lines.add(ln);
+        credit.clippedLines.delete(ln);
+      }
+      for (const ln of clippedRows) {
+        if (!credit.lines.has(ln)) credit.clippedLines.add(ln);
+      }
+    }
+  }
+
+  return {
+    text: blocks.join("\n\n"),
+    credits: [...creditMap.values()],
+  };
+}
+
+async function readLinePreview(absPath: string, lineNumber: number, fallback: string): Promise<string> {
+  try {
+    const info = await stat(absPath);
+    if (!info.isFile() || info.size > 256 * 1024) return fallback.slice(0, 120);
+    const text = await readFile(absPath, "utf8");
+    const lines = text.split(/\r?\n/);
+    const raw = lines[lineNumber - 1] ?? "";
+    const cleaned = raw.trim().replace(/\s+/g, " ");
+    return (cleaned || fallback).slice(0, 120);
+  } catch {
+    return fallback.slice(0, 120);
+  }
+}
+
 // Internal export for focused unit tests (path resolution contract). Not a public API.
-export const __grepInternals = { resolveGrepPaths, renderRankedGrepEvidence, renderRankedCertifiedSource, clarifyMatchesCoverage };
+export const __grepInternals = { resolveGrepPaths, renderRankedGrepEvidence, renderRankedCertifiedSource, clarifyMatchesCoverage, rankedChargeableText };
+
+function truncateRankedTextToBudget(text: string, count: (value: string) => number, maxTokens: number): string | undefined {
+  const lines = text.split("\n");
+  if (lines.length < 4) return undefined;
+  const footer = "\n… [truncated to fit 4,000-token ranked ceiling; narrow pattern or paths for full lines]";
+  let lo = 1;
+  let hi = lines.length - 1;
+  let best: string | undefined;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = `${lines.slice(0, mid).join("\n")}${footer}`;
+    if (count(candidate) <= maxTokens) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}

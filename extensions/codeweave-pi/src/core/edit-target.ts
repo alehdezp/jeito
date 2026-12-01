@@ -5,12 +5,17 @@ export interface TargetOrigin {
   operationIndex: number;
   inputOrder: number;
   operationLine: number;
+  /** Original island ancestry retained when stale recovery splits a target again. */
+  islandLineage?: number[];
 }
 
 export type TargetIslandKind = "replace" | "delete" | "insert";
 
 export interface TargetIsland extends TargetOrigin {
   islandIndex: number;
+  islandLineage: number[];
+  /** Unique execution association within one parsed invocation. */
+  executionId: string;
   kind: TargetIslandKind;
   /** Zero-based inclusive index into the source used to compile this target. */
   sourceStartIndex: number;
@@ -39,7 +44,7 @@ export function compileTarget(source: readonly string[], hunk: ConcreteHunk, ori
   } else if (hunk.kind === "replace") {
     islands = replacementIslands(original.slice(hunk.start - 1, hunk.end), hunk.body, hunk.start - 1, origin);
   } else {
-    const insertionIndex = hunk.position === "head" ? 0 : hunk.position === "tail" ? original.length : hunk.position === "before" ? hunk.lineNumber - 1 : hunk.lineNumber;
+    const insertionIndex = "lineNumber" in hunk ? hunk.lineNumber - (hunk.position === "before" ? 1 : 0) : hunk.position === "head" ? 0 : original.length;
     const adjacent = hunk.body.length > 0 && (hunk.position === "tail"
       ? exactSliceAt(original, original.length - hunk.body.length, hunk.body)
       : exactSliceAt(original, insertionIndex, hunk.body));
@@ -47,12 +52,7 @@ export function compileTarget(source: readonly string[], hunk: ConcreteHunk, ori
     islands = adjacent
       ? []
       : [{
-          ...origin,
-          islandIndex: 0,
-          kind: "insert",
-          sourceStartIndex: insertionIndex,
-          sourceEndIndex: insertionIndex,
-          body: [...hunk.body],
+          ...island(origin, 0, insertionIndex, insertionIndex, hunk.body),
           requiredRows: hunk.position === "before" || hunk.position === "after" ? [hunk.lineNumber] : [],
         }];
   }
@@ -69,12 +69,22 @@ export function compileTextTarget(source: readonly string[], desired: readonly s
 }
 
 export function applyTargetIslands(source: readonly string[], islands: readonly TargetIsland[]): string[] {
+  return applyTargetSplices(source, islands, change => change.body);
+}
+
+/** One original-coordinate schedule for bytes, simulation, authority and markers. */
+export function applyTargetSplices<T>(source: readonly T[], islands: readonly TargetIsland[], body: (change: TargetIsland) => readonly T[]): T[] {
   const result = [...source];
-  const ordered = islands.slice().sort((left, right) =>
-    right.sourceStartIndex - left.sourceStartIndex || right.islandIndex - left.islandIndex || right.inputOrder - left.inputOrder,
+  // Consumers run before equal-position inserts, so accepted rows cannot be eaten.
+  // Among inserts, later-authored rows execute first to retain final authored order.
+  const ordered = islands.map((change, index) => ({ change, index })).sort((left, right) =>
+    right.change.sourceStartIndex - left.change.sourceStartIndex
+    || Number(right.change.sourceEndIndex > right.change.sourceStartIndex) - Number(left.change.sourceEndIndex > left.change.sourceStartIndex)
+    || right.change.inputOrder - left.change.inputOrder
+    || right.index - left.index,
   );
-  for (const change of ordered) {
-    result.splice(change.sourceStartIndex, change.sourceEndIndex - change.sourceStartIndex, ...change.body);
+  for (const { change } of ordered) {
+    result.splice(change.sourceStartIndex, change.sourceEndIndex - change.sourceStartIndex, ...body(change));
   }
   return result;
 }
@@ -193,9 +203,12 @@ function uniquePositions(lines: readonly string[]): Map<string, number> {
 
 function island(origin: TargetOrigin, islandIndex: number, sourceStartIndex: number, sourceEndIndex: number, body: readonly string[]): TargetIsland {
   const kind: TargetIslandKind = sourceStartIndex === sourceEndIndex ? "insert" : body.length === 0 ? "delete" : "replace";
+  const islandLineage = [...(origin.islandLineage ?? []), islandIndex];
   return {
     ...origin,
     islandIndex,
+    islandLineage,
+    executionId: `${origin.sectionIndex}:${origin.operationIndex}:${islandLineage.join(".")}`,
     kind,
     sourceStartIndex,
     sourceEndIndex,
@@ -217,9 +230,9 @@ function applyConcreteHunk(source: readonly string[], hunk: ConcreteHunk): strin
 
 function validateHunk(lineCount: number, hunk: ConcreteHunk): void {
   if (hunk.kind === "replace" || hunk.kind === "delete") {
-    if (hunk.start < 1 || hunk.end < hunk.start || hunk.end > lineCount) throw new Error(`target_bounds:${hunk.start}..${hunk.end};line_count=${lineCount}`);
+    if (hunk.start < 1 || hunk.end < hunk.start || hunk.end > lineCount) throw new Error(`${hunk.start === hunk.end ? `row ${hunk.start} is` : `rows ${hunk.start}..${hunk.end} are`} outside the file (${lineCount} rows)`);
   } else if ((hunk.position === "before" || hunk.position === "after") && (hunk.lineNumber < 1 || hunk.lineNumber > lineCount)) {
-    throw new Error(`target_bounds:${hunk.lineNumber};line_count=${lineCount}`);
+    throw new Error(`row ${hunk.lineNumber} is outside the file (${lineCount} rows)`);
   }
 }
 

@@ -3,7 +3,7 @@ title: "jeito websift roadmap — complete provider capability with selective ex
 description: "Durable delivery plan for complete provider capability, advanced research quality, token-efficient evidence retrieval, provider-apprenticeship-led interactive selection, local provider onboarding, and lean verification."
 tags: [jeito-websift, roadmap, provider-parity, advanced-research, token-efficiency, provider-setup, provider-apprenticeship, error-recovery]
 created: 2026-07-28
-updated: 2026-08-11
+updated: "2026-10-14 21Z"
 status: active
 owns: "Provider capability map, implementation sequence, public-selection gates, and anti-drift boundaries"
 audience: contributor
@@ -31,7 +31,7 @@ Minimalism applies to scaffolding, abstractions, and proof—not to dropping the
 agreed provider capability. Complete implementation does not imply complete public
 exposure.
 
-The product outcome is not merely consolidation. jeito must make difficult current, novel, strange, AI-heavy, social, video, and long-tail research more accurate and context-efficient. Source review establishes contracts; operation conformance establishes readiness; focused provider apprenticeship establishes practical behavior; targeted comparisons inform unresolved cost/quality trade-offs; `alehdezp` interactively selects provider roles, advanced schemas, fallbacks, and guidance. No lower stage may promote itself into the next authority.
+The product outcome is not merely consolidation. jeito must make difficult current, novel, strange, AI-heavy, social, video, and long-tail research more accurate and context-efficient. Source review establishes contracts; operation conformance establishes readiness; focused provider apprenticeship establishes practical behavior; targeted comparisons inform unresolved cost/quality trade-offs; `apadron` interactively selects provider roles, advanced schemas, fallbacks, and guidance. No lower stage may promote itself into the next authority.
 
 ## Current release state
 
@@ -49,13 +49,17 @@ Bounded `crawl` and async `llm_answer` are active. `llm_answer` binds immutable 
 
 ## Provider operation and parameter inventory
 
+### TinyFish Search surface
+
+The owner selected TinyFish exclusively for public `web_search` on 2026-10-14. [`upstreams/tinyfish.md`](upstreams/tinyfish.md) owns official provenance, query/freshness/location mapping and proof. The tool makes one dedicated web Search GET, returns at most ten unfetched leads and has no retry, Serper route or provider fallback. Other TinyFish products/verticals remain unselected; this change makes no comparative quality claim.
+
 ### Serper reviewed surface
 
 Source: [`upstreams/serper.md`](upstreams/serper.md).
 
 | Operation / field | Status | Mapping or next owner |
 |---|---|---|
-| Search `q`, `num`, `gl`, `hl`; organic/candidates/credits | public subset mapped and live-exercised | forced `web_search is Serper lexical only (site:/quoted/year via query, no requests[]/route)`; count capped at 10; locale normalized; credits and bounded candidates visible |
+| Search `q`, `num`, `gl`, `hl`; organic/candidates/credits | implemented internal; previous public mapping superseded | `serperSearch` remains callable internally; public `web_search` now pins TinyFish with no Serper fallback |
 | Search `location`, `autocorrect`, `tbs`, `page` | implemented internal | `serperOperation(endpoint:"search")`; no public fields until a recurring task needs the distinction |
 | Images, Videos, Places, News, Shopping, Scholar, Patents | implemented internal and live-exercised | preserve endpoint-specific provider records/credits; do not flatten media/local/shopping into ordinary leads |
 | Autocomplete | implemented internal and live-exercised | suggestion discovery; no public lookup mapping selected |
@@ -178,7 +182,7 @@ The roadmap is complete when:
    treating `web_answer` as a replacement;
 7. a small set of integrated proofs establishes real Pi tool behavior and the
    important internal provider boundaries.
-8. hard current/novel/social/video/multi-hop scenarios can be narrowed to source-faithful evidence with measured context use, and final provider/schema/guidance selection is made interactively with `alehdezp`.
+8. hard current/novel/social/video/multi-hop scenarios can be narrowed to source-faithful evidence with measured context use, and final provider/schema/guidance selection is made interactively with `apadron`.
 
 ### Explicit non-goals
 
@@ -246,7 +250,7 @@ staged boundary; and commit only with user authorization.
 
 ### Increment 2 — research-guidance baseline and ownership design
 
-Treat the current `/Users/example/.pi/agent/skills/research/` skill as the historical
+Treat the historical `~/.pi/agent/skills/research/` skill as the historical
 W3/W4 authority and apprenticeship baseline. Audit its W0–W4 router,
 `references/web-tools-playbook.md`, and `references/tool-lane-preflight.md` before
 writing provider descriptions or focused call recipes. Record each old provider
@@ -262,7 +266,7 @@ Prepare the extension-owned final shape without loading duplicate `research` ski
   in `docs/adr/0005-provider-evaluation-and-guidance/`, and active call construction stays in Pi tool
   schemas.
 
-Copy and verification were completed before the explicitly approved cutover. The original global tree remains at `/Users/example/.pi/agent/.skill_backups/research-pre-jeito-20260731`; old and package copies never loaded together.
+Copy and verification were completed before the explicitly approved cutover. The original global tree remains at `~/.pi/agent/.skill_backups/research-pre-jeito-20260731`; old and package copies never loaded together.
 
 **Phase 1 audit and skill migration complete (2026-07-31):** The historical research skill and completed Atlas architecture investigation were audited. All 28 consequential records carry stable `HG-<LANE>-NN` identifiers with exact source selectors, provenance, confidence/evidence limits, current-contract relationships, intended owners, and either disconfirming exercise outcomes or explicit non-comparison proof in [ADR 5.2](adr/0005-provider-evaluation-and-guidance/0002-provider-contract-baseline.md), [ADR 5.4](adr/0005-provider-evaluation-and-guidance/0004-benchmark-and-selection.md), and [ADR 5.5](adr/0005-provider-evaluation-and-guidance/0005-guidance-lifecycle.md). Package-owned `mini-research` and `research` are now live after a stopped-process reload; provider recommendations remain apprenticeship hypotheses.
 
@@ -406,9 +410,9 @@ Each operation needs one representative request/response proof, not one test per
 1. **Closed 2026-07-31:** refreshed Exa Contents and search-content request/response handling away from deprecated `livecrawl`, `numSentences`, and `highlightsPerUrl`; added current freshness, query-guided highlights/summary, structure-aware text controls, per-URL status inspection, and cost retention. This proves the current contract without choosing public exposure or comparative role.
 2. **Focused investigation complete 2026-07-31; architecture unselected:** an eight-source pilot compared Native readable/full retained content, codeweave-pi's existing section-projected QMD lexical path, and current Exa query-guided highlights. Native extraction succeeded 8/8. Local retrieval preserved fixed literal checks with stable selectors and 84.8% median character reduction but saved 0% on a flattened PDF; Exa preserved the checks with 83.1% median reduction and saved 98% on that PDF but returned no stable within-source locator and repeats provider work/cost per query. Nine Exa calls, including one evidence-triggered livecrawl correction, reported $0.009 total under the approved $0.05 ceiling. The result qualifies a complementary query/locator/widening design for interactive review; it does not authorize a websift→codeweave-pi dependency, automatic Exa routing, public schema, cache/index architecture, or superiority claim.
 3. **Deterministic operation inventory complete 2026-07-31; live integration exercised 2026-08-01:** representative proofs cover reviewed HTTP/API request mappings, response envelopes, evidence classes, and shared failure/cancellation boundaries. The Pi package lookup proof reaches its real bounded registry request. GitHub clone/`gh`, PDF `unpdf`, and YouTube `yt-dlp` remain environment-dependent integration paths rather than synthetic unit seams; focused live apprenticeship has now exercised each. Conformance selects no provider role or guidance.
-4. **Research-skill cutover and restarted-process proof complete 2026-07-31:** copied and compared the complete historical method under `.tmp/web-research-skill-migration/`, preserving 33/33 source files, 26 byte-identical files, all templates, six unchanged references, eligibility contracts, rejection mutation, source verification, compact state, and G0–G5 closure. After explicit `alehdezp` approval, moved the global owner to `/Users/example/.pi/agent/.skill_backups/research-pre-jeito-20260731` and installed `skills/research/` plus `skills/mini-research/`. Pi parser and package-resource proof found both package skills model-invocable with no duplicate; after reload, `alehdezp` confirmed both skills are present and working. Provider recommendations, first-use hooks, and expanded guidance now follow accepted apprenticeship recipes and targeted comparisons.
+4. **Research-skill cutover and restarted-process proof complete 2026-07-31:** copied and compared the complete historical method under `.tmp/web-research-skill-migration/`, preserving 33/33 source files, 26 byte-identical files, all templates, six unchanged references, eligibility contracts, rejection mutation, source verification, compact state, and G0–G5 closure. After explicit owner approval, moved the global owner to `~/.pi/agent/.skill_backups/research-pre-jeito-20260731` and installed `skills/research/` plus `skills/mini-research/`. Pi parser and package-resource proof found both package skills model-invocable with no duplicate; after reload, both skills were confirmed present and working. Provider recommendations, first-use hooks, and expanded guidance now follow accepted apprenticeship recipes and targeted comparisons.
 
-Stop for `alehdezp` before prototyping the complementary retrieval architecture, deciding generic-video scope, exceeding the remaining cumulative live-provider budget, or changing APPEND/final provider roles.
+Stop for `apadron` before prototyping the complementary retrieval architecture, deciding generic-video scope, exceeding the remaining cumulative live-provider budget, or changing APPEND/final provider roles.
 
 ### Increment 7 — provider apprenticeship and targeted comparisons
 
@@ -441,7 +445,7 @@ Use a small reusable set of hard situations—unknown vocabulary, exact current 
 
 ### Increment 8 — public selection, guidance, and rollout
 
-Use accepted apprenticeship recipes and targeted comparison results as scoped decision evidence. `alehdezp` interactively selects common fields, provider-specific branches, internal/documented-only operations, fallback roles, and cost/quality trade-offs. One call or task never creates a global provider winner.
+Use accepted apprenticeship recipes and targeted comparison results as scoped decision evidence. `apadron` interactively selects common fields, provider-specific branches, internal/documented-only operations, fallback roles, and cost/quality trade-offs. One call or task never creates a global provider winner.
 
 Fetch-provider selection closed 2026-08-02 after 171 fixed-URL observations over 37 source cases and explicit owner review. Native remains the general default and owns GitHub/PDF/YouTube locator specialties. Tavily basic runs first for the accepted host/path families where it was materially richer for current AI/news/tool/regional research; otherwise it is one visible fallback after an eligible Native empty/thin extraction. Linkup static/rendered stays explicit because rendering rescued zero static failures across 16 candidates, and Tavily advanced stays explicit because it did not earn a general retry role. The same slice repairs origin 401/403 handling so a blocked website cannot disable credential-free Native session-wide.
 
@@ -449,7 +453,7 @@ Owner correction 2026-08-03 supersedes the nine-call packet recommendation. GCF 
 
 After each accepted packet, update the smallest owning surfaces together under [`ADR 5.5 — tool schema, research skills, and APPEND guidance lifecycle`](adr/0005-provider-evaluation-and-guidance/0005-guidance-lifecycle.md): exact call construction in tool schemas; practical cross-call recipes in the shared websift playbook; W1/W2 and W3/W4 method in their skills; and only universal routing in APPEND. Preserve rejection memory, closure gates, primary-source fetching, and evidence rights independently of provider preferences.
 
-The research-skill cutover is complete and live-verified. Keep `/Users/example/.pi/agent/.skill_backups/research-pre-jeito-20260731` as the rollback owner until final rollout is accepted; never restore it while package `research` remains load-eligible.
+The research-skill cutover is complete and live-verified. Keep `~/.pi/agent/.skill_backups/research-pre-jeito-20260731` as the rollback owner until final rollout is accepted; never restore it while package `research` remains load-eligible.
 
 APPEND changes use `$op-edit-system-prompt`: preview, back up, confirm, edit, validate, and update the APPEND decision ledger in the same session. Keep legacy provider packages disabled. Apply host-owned configuration only through preview, exact backup, confirmation, atomic replacement, restart, and loaded-owner verification. Provider/SDK updates re-run contract conformance plus only the affected apprenticeship recipes or targeted comparisons.
 

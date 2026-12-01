@@ -1,4 +1,4 @@
-import { DEFAULT_EMBEDDING_PROVIDER, DEFAULT_GRAPHIFY_MODEL, DEFAULT_GRAPHIFY_PROVIDER } from "./navigation-defaults.ts";
+import { DEFAULT_EMBEDDING_PROVIDER } from "./navigation-defaults.ts";
 type StopRefreshMode = "off" | "enabled-local-only" | "aggressive";
 
 export interface FriendlyNavigationYamlResult {
@@ -134,8 +134,7 @@ function friendlyBackends(backends: any, diagnostics: string[]): Record<string, 
   };
   if (backends.architecture === false) out.architecture = false;
   else if (backends.architecture) out.architecture = laneFlags(backends.architecture);
-  if (backends.graph === false) out.graph = false;
-  else if (backends.graph) out.graph = { primary: "graphify", mode: backends.graph.mode ?? "deepExtract", deepMode: backends.graph.deepMode ?? "deepExtract", provider: backends.graph.provider ?? DEFAULT_GRAPHIFY_PROVIDER, model: backends.graph.model ?? DEFAULT_GRAPHIFY_MODEL, ...laneFlags(backends.graph) };
+  if (backends.graph !== undefined && backends.graph !== false) diagnostics.push("backends.graph requests retired Graphify; ignored for execution. Existing stores and host configuration are unchanged.");
   if (backends.docs === false) out.docs = false;
   else if (backends.docs) out.docs = { primary: "qmd", mode: backends.docs.mode ?? "hybridDocs", embeddings: backends.docs.embeddings ?? "auto", embeddingProvider: backends.docs.embeddingProvider ?? backends.docs.embedding_provider ?? "auto", agentStopFreshen: backends.docs.agentStopFreshen ?? "safe-scoped", maxAutomaticFiles: normalizeDocsFileLimit(backends.docs.maxAutomaticFiles ?? backends.docs.max_automatic_files ?? backends.docs.maxFiles ?? backends.docs.max_files, 300), ...laneFlags(backends.docs) };
   if (backends.tilth) diagnostics.push("obsolete backends.tilth ignored; bundled pi-nav live queries require no backend configuration or migration");

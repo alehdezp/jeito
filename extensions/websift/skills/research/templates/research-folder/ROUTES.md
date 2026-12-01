@@ -6,4 +6,4 @@
 
 Use: `active`, `accepted`, `rejected`, `deferred`, `near-miss`, `needs-trial`, or `superseded`.
 
-A rejected row should preserve enough reason to prevent another agent from repeating the same attractive dead end. A near-miss must state the decisive requirement it fails.
+Keep only routes worth resuming or reasons worth preserving. An active row should name the unresolved question, next action, and what its outcome would change. A deferred row should state its revisit condition. A rejected row prevents repeated dead ends; a near-miss must name the failed hard requirement and cannot fill an exact-fit recommendation slot.

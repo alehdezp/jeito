@@ -9,9 +9,10 @@ use crate::cache::OutlineCache;
 use crate::index::bloom::BloomFilterCache;
 use crate::ops;
 use crate::output::ToolOutput;
+use crate::read::resolver::ModuleResolver;
 use crate::session::Session;
 
-pub(crate) const READ_ONLY_OPERATIONS: [&str; 12] = [
+pub(crate) const READ_ONLY_OPERATIONS: [&str; 16] = [
     "pi_nav_search",
     "pi_nav_files",
     "pi_nav_ls",
@@ -24,6 +25,10 @@ pub(crate) const READ_ONLY_OPERATIONS: [&str; 12] = [
     "pi_nav_savings",
     "pi_nav_session",
     "pi_nav_symbol_range",
+    "pi_nav_outline",
+    "pi_nav_resolve_imports",
+    "pi_nav_graph_sync",
+    "pi_nav_graph_query",
 ];
 
 pub(crate) struct NativeSession {
@@ -31,6 +36,7 @@ pub(crate) struct NativeSession {
     pub(crate) cache: OutlineCache,
     pub(crate) session: Session,
     pub(crate) bloom: Arc<BloomFilterCache>,
+    pub(crate) resolver: Arc<ModuleResolver>,
 }
 
 impl NativeSession {
@@ -42,6 +48,7 @@ impl NativeSession {
             return Err(NativeError::invalid_argument("root must be a directory"));
         }
         crate::configure_thread_pools();
+        let resolver = Arc::new(ModuleResolver::new(&root));
         Ok(Self {
             root: RwLock::new(root),
             cache: OutlineCache::new(),
@@ -51,6 +58,7 @@ impl NativeSession {
                 Session::without_dedup()
             },
             bloom: Arc::new(BloomFilterCache::new()),
+            resolver,
         })
     }
 
@@ -72,6 +80,7 @@ impl NativeSession {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = root;
+        self.resolver.clear_cache(&self.root());
         Ok(())
     }
 }
@@ -214,7 +223,8 @@ fn rooted_args(
         "pi_nav_search" => &["scope", "context"],
         "pi_nav_files" | "pi_nav_grok" | "pi_nav_map" => &["scope"],
         "pi_nav_ls" | "pi_nav_deps" => &["path", "scope"],
-        "pi_nav_read" | "pi_nav_symbol_range" => &["path"],
+        "pi_nav_read" | "pi_nav_symbol_range" | "pi_nav_resolve_imports" => &["path"],
+        "pi_nav_outline" if args.get("suppliedSource").and_then(Value::as_str).is_none() => &["path"],
         "pi_nav_diff" => &["a", "b", "patch"],
 
         _ => &[],
@@ -298,7 +308,16 @@ fn grok_path_line(target: &str) -> Option<(&str, &str)> {
 pub(crate) fn resolve_local_path(root: &Path, raw: &str) -> Result<PathBuf, NativeError> {
     use std::path::Component;
 
-    let candidate = if Path::new(raw).is_absolute() {
+    let expanded_tilde: Option<PathBuf> = if raw == "~" {
+        home::home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home::home_dir().map(|h| h.join(rest))
+    } else {
+        None
+    };
+    let candidate = if let Some(home_path) = expanded_tilde {
+        home_path
+    } else if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
         root.join(raw)
@@ -371,7 +390,8 @@ pub(crate) fn dispatch_read_only(
             ops::tool_files_output(&args, Some(context)).map_err(NativeError::from_operation)
         }
         "pi_nav_deps" => {
-            ops::tool_deps_output(&args, &session.bloom).map_err(NativeError::from_operation)
+            ops::tool_deps_output(&args, &session.bloom, Some(context))
+                .map_err(NativeError::from_operation)
         }
         "pi_nav_grok" => ops::tool_grok_output(&args, &session.bloom, &session.session)
             .map_err(NativeError::from_operation),
@@ -386,6 +406,22 @@ pub(crate) fn dispatch_read_only(
         }
         "pi_nav_symbol_range" => {
             ops::tool_symbol_range_output(&args, &session.cache, Some(&context.root))
+                .map_err(NativeError::from_operation)
+        }
+        "pi_nav_outline" => {
+            ops::tool_outline_output(&args, &session.cache, context)
+                .map_err(NativeError::from_operation)
+        }
+        "pi_nav_resolve_imports" => {
+            ops::tool_resolve_imports_output(&args, &session.resolver, context)
+                .map_err(NativeError::from_operation)
+        }
+        "pi_nav_graph_sync" => {
+            ops::tool_graph_sync_output(&args, &session.resolver, context)
+                .map_err(NativeError::from_operation)
+        }
+        "pi_nav_graph_query" => {
+            ops::tool_graph_query_output(&args, &session.resolver, context)
                 .map_err(NativeError::from_operation)
         }
         "pi_nav_map" => {

@@ -28,6 +28,8 @@ export function redactText(value: unknown, options: RedactionOptions = {}): stri
   return text;
 }
 
+export const redactSecretsText = redactText;
+
 export function redactJson<T>(value: T, options: RedactionOptions = {}): T {
   if (typeof value === "string") return redactText(value, options) as T;
   if (Array.isArray(value)) return value.map(item => redactJson(item, options)) as T;

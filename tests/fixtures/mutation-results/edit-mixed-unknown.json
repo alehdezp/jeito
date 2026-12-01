@@ -1,0 +1,174 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded mix-good.txt: edit [mix-good.txt#D43CF775]; physical=landed\n  @2.1 accepted → lines 1\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nfailed unk-2.txt: edit; phase=rollback-unconfirmed; final state unconfirmed—inspect source/destination; physical=final-state-unconfirmed\n  @5.1 prepared-only accepted\nSyntax mix-good.txt: no advisory returned (not a complete diagnostic check).\nRetry: no retained changes.\n\n[mix-good.txt#D43CF775]\nEdited mix-good.txt: 1 operation, first changed line 1. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:GOOD\n\nPost-edit coordinates under this hash:\n- REPLACE 1..1 → lines 1\n\n\n\nEdit failed: rollback_incomplete. Final state unconfirmed; inspect unk-2.txt before continuing. Commit category=Error; rollback category=Error.\n\nNeeds attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "partial",
+  "files": [
+   {
+    "path": "mix-good.txt",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      },
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 1
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "D43CF775",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "good"
+       ],
+       "newRows": [
+        "GOOD"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "GOOD"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   },
+   {
+    "path": "unk-2.txt",
+    "operation": "edit",
+    "effect": "final-state-unconfirmed",
+    "status": "failed",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "unconfirmed",
+      "operationLine": 5,
+      "island": {
+       "sectionIndex": 4,
+       "operationIndex": 0,
+       "inputOrder": 5,
+       "operationLine": 5,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "4:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      }
+     }
+    ],
+    "message": "Edit failed: rollback_incomplete. Final state unconfirmed; inspect unk-2.txt before continuing. Commit category=Error; rollback category=Error.",
+    "phase": "rollback",
+    "reason": "rollback_incomplete",
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    }
+   }
+  ],
+  "changedPaths": [
+   "mix-good.txt"
+  ],
+  "refreshPaths": [
+   "mix-good.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

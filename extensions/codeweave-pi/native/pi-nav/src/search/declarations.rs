@@ -146,9 +146,14 @@ impl Declaration {
     /// Existing session expansion keys have no column/span. They are usable
     /// only when this source declaration alone owns its start line.
     pub(crate) fn has_unique_start_line(&self, content: &str) -> bool {
-        let start = line_at(content, self.region().declaration.start);
+        let pos = self.region().declaration.start.min(content.len());
+        let bytes = content.as_bytes();
+        let line_start = memchr::memrchr(b'\n', &bytes[..pos]).map_or(0, |i| i + 1);
+        let line_end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
         !self.facts.regions.iter().any(|region| {
-            region.id != self.region().id && line_at(content, region.declaration.start) == start
+            region.id != self.region().id
+                && region.declaration.start >= line_start
+                && region.declaration.start <= line_end
         })
     }
 
@@ -277,11 +282,7 @@ impl Declaration {
 }
 
 pub(crate) fn line_at(content: &str, byte: usize) -> u32 {
-    content.as_bytes()[..byte]
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count() as u32
-        + 1
+    memchr::memchr_iter(b'\n', &content.as_bytes()[..byte]).count() as u32 + 1
 }
 
 pub(crate) fn lines_for(content: &str, span: &Range<usize>) -> (u32, u32) {

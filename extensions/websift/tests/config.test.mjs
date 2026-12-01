@@ -1,5 +1,6 @@
 // Decision protected: malformed, cached, or deleted configuration degrades safely and surfaces one actionable warning across public tools.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,13 +64,14 @@ test("all four tools surface malformed-config warnings without crashing", async 
     writeFileSync(join(root, "web.yaml"), "providers: [unterminated");
     process.env.PI_CODING_AGENT_DIR = root;
     const registry = new AdapterRegistry([
-      fakeAdapter("serper", "search", [{ title: "Result", url: "https://example.com", snippet: "ok" }]),
+      fakeAdapter("tinyfish", "search", [{ title: "Result", url: "https://example.com", snippet: "ok" }]),
       fakeAdapter("native", "fetch", [{ title: "Page", url: "https://example.com", content: "ok" }]),
       fakeAdapter("exa", "answer", { answer: "ok", sources: [] }),
       fakeAdapter("context7", "lookup", [{ title: "Docs", content: "ok" }]),
     ]);
     const tools = new Map();
-    const pi = { registerTool(tool) { tools.set(tool.name, tool); }, appendEntry() {} };
+    const events = new EventEmitter();
+    const pi = { registerTool(tool) { tools.set(tool.name, tool); }, appendEntry() {}, on: events.on.bind(events) };
     registerWebAnswer(pi, registry);
     registerWebSearch(pi, registry);
     registerWebFetch(pi, registry);

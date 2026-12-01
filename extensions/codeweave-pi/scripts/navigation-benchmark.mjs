@@ -52,7 +52,7 @@ export async function runNavigationBenchmark(options = {}) {
   const workspace = await mkdtemp(join(tmpdir(), "pi-nav-benchmark-"));
   const bin = join(workspace, "bin");
   await mkdir(bin, { recursive: true });
-  for (const tool of ["graphify", "qmd", "python3"]) await fakeTool(bin, tool);
+  for (const tool of ["qmd"]) await fakeTool(bin, tool);
   const env = {
     ...process.env,
     PATH: `${bin}${process.env.PATH ? `:${process.env.PATH}` : ""}`,
@@ -188,71 +188,71 @@ function syntheticScenarios() {
       expect: { planPolicy: "auto", actionPolicies: { qmd: "auto" }, firstRead: "docs/navigation.md" },
     },
     {
-      name: "graphify-monorepo-infers-api-scope",
+      name: "docs-monorepo-infers-api-scope",
       query: "Trace the api router flow",
-      backends: ["graphify"],
+      backends: ["qmd"],
       async setup(root) {
         await monorepo(root);
         await touch(join(root, "packages", "api", "src", "router.ts"), "export function apiRouter() { return 'api'; }\n");
         await touch(join(root, "packages", "web", "src", "router.ts"), "export function webRouter() { return 'web'; }\n");
         await touch(join(root, "docs", "architecture.md"), "# Architecture\n");
       },
-      expect: { planPolicy: "auto", actionPolicies: { graphify: "auto" }, selectedScopes: ["packages/api"], firstRead: "packages/api/src/router.ts" },
+      expect: { planPolicy: "auto", actionPolicies: { qmd: "auto" }, selectedScopes: ["packages/api"], firstRead: "packages/api/src/router.ts" },
     },
     {
-      name: "graphify-monorepo-stays-guided-when-ambiguous",
+      name: "docs-monorepo-stays-guided-when-ambiguous",
       query: "Trace the router flow",
-      backends: ["graphify"],
+      backends: ["qmd"],
       async setup(root) {
         await monorepo(root);
         await touch(join(root, "packages", "api", "src", "router.ts"), "export function apiRouter() {}\n");
         await touch(join(root, "packages", "web", "src", "router.ts"), "export function webRouter() {}\n");
       },
-      expect: { planPolicy: "guided", actionPolicies: { graphify: "guided" }, selectedScopes: ["packages/api", "packages/web"] },
+      expect: { planPolicy: "guided", actionPolicies: { qmd: "guided" }, selectedScopes: ["packages/api", "packages/web"] },
     },
     {
       name: "config-first-lead-unprepared-repo",
       query: "Where is the project config?",
-      backends: ["graphify"],
+      backends: ["qmd"],
       async setup(root) {
         await baseRepo(root);
         await touch(join(root, "config", "app.json"), "{\"enabled\":true}\n");
         await touch(join(root, "src", "app.ts"), "export const app = true;\n");
       },
-      expect: { planPolicy: "auto", actionPolicies: { graphify: "auto" }, firstRead: "config/app.json" },
+      expect: { planPolicy: "guided", actionPolicies: { qmd: "guided" }, firstRead: "config/app.json" },
     },
     {
       name: "noisy-unprepared-repo-keeps-safe-source-lead",
       query: "understand the app entry point",
-      backends: ["graphify"],
+      backends: ["qmd"],
       async setup(root) {
         await baseRepo(root);
         await touch(join(root, "src", "app.ts"), "export const app = true;\n");
         await touch(join(root, "node_modules", "pkg", "app.ts"), "export const noise = true;\n");
         await touch(join(root, "dist", "cache", "app.ts"), "export const cacheNoise = true;\n");
       },
-      expect: { planPolicy: "auto", actionPolicies: { graphify: "auto" }, selectedScopes: ["src"], firstRead: "src/app.ts" },
+      expect: { planPolicy: "guided", actionPolicies: { qmd: "guided" }, selectedScopes: ["src"], firstRead: "src/app.ts" },
     },
     {
       name: "no-safe-first-lead-says-so",
       query: "help me understand this repo",
-      backends: ["graphify"],
+      backends: ["qmd"],
       async setup(root) {
         await baseRepo(root);
         await touch(join(root, "assets", "logo.png"), "not really a png\n");
       },
-      expect: { planPolicy: "auto", actionPolicies: { graphify: "auto" }, selectedScopes: ["."], noSafeLead: true },
+      expect: { planPolicy: "guided", actionPolicies: { qmd: "guided" }, selectedScopes: ["."], noSafeLead: true },
     },
     {
-      name: "invalid-config-blocks-prepared-graph-setup",
+      name: "invalid-config-blocks-docs-setup",
       query: "Build graph navigation",
-      backends: ["graphify"],
+      backends: ["qmd"],
       async setup(root) {
         await baseRepo(root);
         await touch(join(root, ".pi-navigation.json"), "{ invalid json");
         await touch(join(root, "src", "main.ts"), "export const value = 1;\n");
       },
-      expect: { planPolicy: "blocked", actionPolicies: { graphify: "blocked" }, selectedScopes: ["src"] },
+      expect: { planPolicy: "blocked", actionPolicies: { qmd: "blocked" }, selectedScopes: ["src"] },
     },
   ];
 }

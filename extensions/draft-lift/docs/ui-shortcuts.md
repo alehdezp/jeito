@@ -1,77 +1,25 @@
 ---
 title: "draft-lift UI and shortcuts"
-description: "Interactive comparison UI, enhancement shortcuts, rejection, retry, cancellation, and revert behavior."
-tags: [draft-lift, ui, shortcuts, editor]
-created: 2026-07-26
-updated: 2026-07-26
+updated: 2026-09-28
 status: active
-owns: "Comparison UI, enhancement shortcuts, and revert behavior"
-audience: contributor
-related: [docs/architecture.md, docs/safety.md]
+owns: "Comparison UI, shortcuts and editor review"
 ---
 
 # UI behavior and shortcuts
 
-## Running indicator
-
-While the sidequest request is in flight, the extension displays:
-
-```text
-✦ Prompt sidequesting…
-```
-
-It sets both:
-
-- a status bar entry using `ctx.ui.setStatus(...)`
-- a small widget below the editor using `ctx.ui.setWidget(...)`
-
-It also configures Pi’s working indicator APIs:
-
-- `ctx.ui.setWorkingMessage(...)`
-- `ctx.ui.setWorkingVisible(true)`
-- `ctx.ui.setWorkingIndicator(...)`
-
-The status and widget are used because direct side calls do not always show the same streaming loader as normal assistant responses.
-
-All UI state is cleared in `finally`, so normal Pi UI state returns after success, skip, or error.
-
-## Commands
-
-| Command | Behavior |
+| Entry point | Effect |
 | --- | --- |
-| `/prompt-sidequest` | Enhance current editor text. |
-| `/prompt-sidequest <draft>` | Enhance explicit draft text. |
-| `/prompt-sidequest log` | Show backlog path. |
-| `/prompt-sidequest backlog` | Show backlog path. |
-| `/prompt-sidequest diag` | Show session/context counts and backlog path. |
-| `/prompt-sidequest cache-diag` | Run the sidequest path and show token/cache usage. |
+| Ctrl+Shift+E | Rewrite the current editor in comparison; share only its identical pending request. |
+| Ctrl+Alt+E / Ctrl+Shift+Q | Rewrite the current editor and insert the result directly. |
+| `/prompt-sidequest [draft]` | Rewrite explicit text or the current editor and insert the result directly. |
+| Ctrl+Shift+Z | Revert this operation's accepted replacement while it still owns the editor contents. |
 
-The revert and stale-editor guards behind these commands live in `extensions/draft-lift/docs/safety.md:safety-behavior/safe-editor-replacement#2`.
+Direct requests own only their named status/widget. They do not overwrite Pi's shared working indicator. Comparison displays progress from the same operation owner. Its header shows the captured model/reasoning, even if the selected model later changes.
 
-## Shortcuts
+## Comparison controls
 
-| Shortcut | Behavior |
-| --- | --- |
-| `ctrl+alt+e` | Quick sidequest current editor text. |
-| `ctrl+shift+e` | Sidequest with comparison dialog. |
-| `ctrl+shift+q` | Alternate quick sidequest. |
-| `ctrl+shift+z` | Revert editor to the previous original text. |
+While working, Enter queues typed feedback for the next refinement. Once ready, Enter with feedback refines the candidate; Enter with an empty field accepts it. After failure, Enter explicitly retries. There is no automatic retry for a failure.
 
-## Comparison dialog
+Esc from the input closes comparison and cancels an active request. A subsequent invocation starts from the current editor rather than reopening the dismissed candidate. In scroll mode, Esc returns to the input; Enter accepts a ready candidate. Arrow keys or j/k scroll in scroll mode. Shift+Enter and backslash+Enter support multiline feedback.
 
-`ctrl+shift+e` opens a comparison overlay with the original draft and enhanced draft.
-
-Actions:
-
-| Key | Action |
-| --- | --- |
-| `Enter` / `A` | Accept enhanced draft. |
-| `R` | Reject and restore original draft. |
-| `E` | Run enhancement again using the enhanced draft as the next draft. |
-| `Esc` | Cancel. |
-
-The dialog guards narrow terminal widths to avoid negative padding crashes.
-
-## Why no `ctrl+e`
-
-`ctrl+e` is intentionally not registered. In some terminal setups, Command+Right sends the Ctrl-E byte sequence for end-of-line. Binding `ctrl+e` caused accidental sidequest triggers during ordinary cursor movement.
+Acceptance inserts the candidate without a second confirmation. The result stays in the editor until you submit it. New invocations make a fresh request unless the identical draft/context request is still pending. [Safety](safety.md) describes exact ownership and revert guards.

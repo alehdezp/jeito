@@ -750,7 +750,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
                 let sig = c.signature.as_deref().unwrap_or("");
                 let _ = writeln!(
                     out,
-                    "    {:<20} [{}-{}]   {}",
+                    "    {:<20} [{}..{}]   {}",
                     c.name, c.start_line, c.end_line, sig
                 );
             }
@@ -806,7 +806,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
             let label = s.signature.as_deref().unwrap_or_else(|| kind_label(s.kind));
             let _ = writeln!(
                 out,
-                "{:<24} [{}-{}]   {}",
+                "{:<24} [{}..{}]   {}",
                 s.name, s.start_line, s.end_line, label
             );
         }

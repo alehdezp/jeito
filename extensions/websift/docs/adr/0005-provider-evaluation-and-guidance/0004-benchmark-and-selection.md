@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Provider apprenticeship, focused comparison, practical recipes, cost authorization, and interactive public selection"
 audience: contributor
 parent: docs/adr/0005-provider-evaluation-and-guidance/README.md
@@ -24,7 +24,7 @@ related: [docs/ROADMAP.md, docs/adr/0005-provider-evaluation-and-guidance/0002-p
 
 This decision inherits the complete-capability and evidence boundaries from [ADR-005 — provider evaluation and guidance](README.md). It does not inherit provider roles or comparative confidence from sibling ADRs.
 
-`alehdezp` replaced the prior benchmark-first plan on 2026-07-31. Current metadata is `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The implementation is useful now, but provider recipes, schema exposure, defaults, and guidance remain provisional until exercised.
+`apadron` replaced the prior benchmark-first plan on 2026-07-31. Current metadata is `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The implementation is useful now, but provider recipes, schema exposure, defaults, and guidance remain provisional until exercised.
 
 ## Decision
 
@@ -61,7 +61,7 @@ The discarded benchmark program exposed useful constraints that remain active:
 - token reduction counts only after evidence fidelity and locators pass;
 - candidate provider output cannot create its own reference truth;
 - validation failures are interaction waste but zero provider spend;
-- cost and latency remain decision evidence for `alehdezp`, never hidden automatic suppression.
+- cost and latency remain decision evidence for `apadron`, never hidden automatic suppression.
 
 The scenario taxonomy also survives as a source of hard tasks: exact provenance, uncertain vocabulary, academic/code origin, current/news/finance, first-hand social evidence, structured/JavaScript/PDF/YouTube extraction, bounded site traversal, and contradiction-heavy multi-hop synthesis.
 
@@ -108,7 +108,7 @@ The first paid packet is seven independent operations with no retry, fallback, P
 | C2 | same URL, highlights mode, query `Which content modes are extractive or abstractive, and which highlight controls are current?`, `maxCharacters:1200` | query-guided narrowing fidelity versus C1 | $0.001 |
 | A1 | `web_answer` forced Exa, answer mode, `requireFetched:false`, asking which Contents modes are extractive versus abstractive | citation/evidence-state behavior for short sourced answers | $0.005 |
 
-Official pricing fetched from `https://exa.ai/pricing` on 2026-07-31: Search $7/1k requests, Deep Search $12/1k, Contents $1/1k pages, Answer $5/1k. Therefore the exact known ceiling is **7 provider operations and $0.040**. Raw responses go only to `.tmp/exa-apprenticeship-20260731/`. Stop the packet on credential/auth/rate-limit/schema drift; report partial results and actual provider-reported cost. Similarity and Research are deliberately excluded until their current price/request ceiling and source observability are grounded. On 2026-07-31 `alehdezp` authorized a cumulative **$5.00 aggregate live-provider budget across all providers**. Continue autonomously under the remaining aggregate ceiling; never interrupt for approval of an individual amount at or below $0.01, and ask again only before a call that could exceed the remaining $5.00 budget or another non-cost stop boundary.
+Official pricing fetched from `https://exa.ai/pricing` on 2026-07-31: Search $7/1k requests, Deep Search $12/1k, Contents $1/1k pages, Answer $5/1k. Therefore the exact known ceiling is **7 provider operations and $0.040**. Raw responses go only to `.tmp/exa-apprenticeship-20260731/`. Stop the packet on credential/auth/rate-limit/schema drift; report partial results and actual provider-reported cost. Similarity and Research are deliberately excluded until their current price/request ceiling and source observability are grounded. On 2026-07-31 `apadron` authorized a cumulative **$5.00 aggregate live-provider budget across all providers**. Continue autonomously under the remaining aggregate ceiling; never interrupt for approval of an individual amount at or below $0.01, and ask again only before a call that could exceed the remaining $5.00 budget or another non-cost stop boundary.
 
 #### Exa packet A results and focused extensions
 
@@ -157,7 +157,7 @@ Context7 normal/fast resolution, text/JSON docs, ambiguity, available-version pi
 
 ### 6. Native and provider-assisted fetch — exercised
 
-Structured HTML, JavaScript-capable documentation, GitHub root/blob, PDF, YouTube transcript, and retained page output were exercised. The packet corrected a PDF byte/timeout bypass and added minute transcript locators. Native extracted the sampled Linkup documentation without rendering. Query-aware retained passage selection remains unimplemented; `alehdezp` deferred the proposed public focus contract on 2026-08-01.
+Structured HTML, JavaScript-capable documentation, GitHub root/blob, PDF, YouTube transcript, and retained page output were exercised. The packet corrected a PDF byte/timeout bypass and added minute transcript locators. Native extracted the sampled Linkup documentation without rendering. Query-aware retained passage selection remains unimplemented; `apadron` deferred the proposed public focus contract on 2026-08-01.
 
 ## Hard research situations
 
@@ -182,7 +182,7 @@ A field, mode, operation, or provider-specific tool becomes model-facing only wh
 4. its evidence state, failure behavior, latency, and known cost are visible;
 5. it improves one named research situation or uniquely satisfies a hard constraint;
 6. concise call-site and research guidance teach when to use it, avoid it, and recover from malformed or weak results;
-7. `alehdezp` accepts the exposure and guidance.
+7. `apadron` accepts the exposure and guidance.
 
 A capability may remain internal for contract preservation and focused maintenance, but internal implementation is not agent capability and cannot satisfy product completeness. If a public route would imply broader provider support than agents can actually use, either expose and teach the missing behavior coherently or state the unsupported gap; do not ship a misleading partial tool merely to keep the tool count low.
 
@@ -248,8 +248,8 @@ No provider role, default, fallback, or universal winner is accepted merely by t
 - 2026-07-28: Created the staged benchmark and selection decision.
 - 2026-07-31: Added hard novel/social/video/context-efficiency scenarios and interactive owner selection.
 - 2026-07-31: Built, then removed, an unexecuted 12/48 benchmark scaffold after it failed to advance practical provider guidance.
-- 2026-07-31: `alehdezp` replaced benchmark-first delivery with provider apprenticeship, immediate scoped learning, and targeted comparisons only for unresolved decisions.
+- 2026-07-31: `apadron` replaced benchmark-first delivery with provider apprenticeship, immediate scoped learning, and targeted comparisons only for unresolved decisions.
 - 2026-08-01: Completed focused packets across Exa, Tavily, Linkup, Serper, X, Context7, SkillsMP, Pi packages, and Native fetch. Recorded scoped recipes and fixes without selecting a universal provider winner; cumulative conservative spend reached $3.081 of the approved $5.00.
-- 2026-08-01: `alehdezp` deferred final public-surface selection and query-aware retained passage narrowing. The current four-tool surface and provider mappings remain unchanged; no `web_fetch.focus` field or automatic provider escalation was authorized.
-- 2026-08-01: `alehdezp` established the public-readiness principle that an uninvestigated, weakly taught, or misleadingly partial tool is worse than no tool. Internal contract preservation no longer counts as agent capability; exposure requires exercised behavior plus call-site guidance.
+- 2026-08-01: `apadron` deferred final public-surface selection and query-aware retained passage narrowing. The current four-tool surface and provider mappings remain unchanged; no `web_fetch.focus` field or automatic provider escalation was authorized.
+- 2026-08-01: `apadron` established the public-readiness principle that an uninvestigated, weakly taught, or misleadingly partial tool is worse than no tool. Internal contract preservation no longer counts as agent capability; exposure requires exercised behavior plus call-site guidance.
 - 2026-08-03: Completed and reviewed the 50-record provider-native answer evidence inventory. No answer consolidation or provider role was selected; the next owner frontier is error/recovery taxonomy, model-relevant GCF output responsibility, public answer shape, then scenario-specific retention. Conservative cumulative spend reached `$3.659/$5.00`.

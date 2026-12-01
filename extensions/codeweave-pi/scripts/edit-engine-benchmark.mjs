@@ -64,7 +64,7 @@ async function editCase(workspace, lineCount, edits) {
   await mkdir(cwd, { recursive: true });
   const path = join(cwd, "large.ts");
   const lines = Array.from({ length: lineCount }, (_, index) => `export const line_${index + 1} = ${index + 1};`);
-  let result = await executeWrite({ cwd, path, content: `${lines.join("\n")}\n` });
+  let result = (await executeWrite({ cwd, path, content: `${lines.join("\n")}\n` })).text;
   const target = Math.floor(lineCount / 2);
   const unit = startWorkUnit({ subsystem: "benchmark", operation: "current_hash_edits", root: cwd, fileCount: 1, lineCount, byteCount: Buffer.byteLength(lines.join("\n")), mode: `${edits}_sequential` });
   const samples = [];

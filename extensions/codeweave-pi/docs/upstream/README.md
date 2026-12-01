@@ -1,3 +1,4 @@
+<!--
 ---
 title: "Upstream navigation backend source digests index"
 description: "Index of pinned source digests proving Graphify and pi-nav native backend capability, plus the historical CRG digest; evidence, not status or plan."
@@ -9,6 +10,7 @@ owns: "Index of pinned upstream backend source digests for capability proof"
 audience: contributor
 related: [crg-official-docs-digest.md, graphify-official-docs-digest.md, pi-nav-native-contracts.md]
 ---
+-->
 
 # Upstream navigation backend sources
 

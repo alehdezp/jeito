@@ -179,16 +179,142 @@ function parseXaiUsage(response: XSearchResponse): XSearchUsage {
   };
 }
 
-// One SearchResult per unique citation. The synthesized text is the snippet (Grok's answer), never
-// source content; every result stays a social lead. Never fabricates post title/author/handle/date/
-// engagement/raw text — the API does not promise raw tweet objects. count bounds returned leads.
+const MAX_LOCALIZED_SNIPPET_CHARS = 400;
+const SYNTHESIS_LEAD_POINTER = "Cited in synthesis (lead #1)";
+const SYNTHESIS_GENERIC_POINTER = "Cited in x_search synthesis";
+
+/** Extract @handle directly from x.com/<handle>/status/<id> URLs (ignoring anonymous /i/status/ URLs). */
+function titleForXCitation(url: string, index: number): string {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|mobile)\./, "");
+    if (host === "x.com" || host === "twitter.com") {
+      const match = /^\/([^/]+)\/status(?:es)?\/\d+/i.exec(parsed.pathname);
+      const handle = match?.[1];
+      if (handle && handle.toLowerCase() !== "i" && handle.toLowerCase() !== "web") {
+        return `X post (@${handle})`;
+      }
+    }
+  } catch { /* fallback to numbered label for non-standard citation URLs */ }
+  return `X source ${index + 1}`;
+}
+
+function clipAroundSpan(line: string, relStart: number, relEnd: number, maxChars: number): string {
+  const trimmed = line.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const leadingSpaces = line.length - line.trimStart().length;
+  const anchorStart = Math.max(0, relStart - leadingSpaces);
+  const anchorEnd = Math.max(anchorStart, Math.min(trimmed.length, relEnd - leadingSpaces));
+  const center = Math.floor((anchorStart + anchorEnd) / 2);
+  let sliceStart = Math.max(0, center - Math.floor(maxChars / 2));
+  let sliceEnd = Math.min(trimmed.length, sliceStart + maxChars);
+  if (sliceEnd - sliceStart < maxChars) sliceStart = Math.max(0, sliceEnd - maxChars);
+  if (sliceStart > 0) {
+    const nextSpace = trimmed.indexOf(" ", sliceStart);
+    if (nextSpace > sliceStart && nextSpace < sliceStart + 40) sliceStart = nextSpace + 1;
+  }
+  if (sliceEnd < trimmed.length) {
+    const prevSpace = trimmed.lastIndexOf(" ", sliceEnd);
+    if (prevSpace > sliceEnd - 40 && prevSpace > sliceStart) sliceEnd = prevSpace;
+  }
+  return `${sliceStart > 0 ? "…" : ""}${trimmed.slice(sliceStart, sliceEnd).trim()}${sliceEnd < trimmed.length ? "…" : ""}`;
+}
+
+/** Extract the enclosing line (or paragraph if the line is only a bare citation marker) around [start, end]. */
+function excerptAroundSpan(text: string, start: number, end: number): string {
+  const safeStart = Math.max(0, Math.min(text.length, Math.trunc(start)));
+  const safeEnd = Math.max(safeStart, Math.min(text.length, Math.trunc(end)));
+  let lineStart = text.lastIndexOf("\n", safeStart > 0 ? safeStart - 1 : 0);
+  lineStart = lineStart === -1 ? 0 : lineStart + 1;
+  let lineEnd = text.indexOf("\n", safeEnd);
+  if (lineEnd === -1) lineEnd = text.length;
+  const line = text.slice(lineStart, lineEnd);
+  const strippedText = line
+    .replace(/\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/[\[\]()•\-*\d.:,\s]+/g, "");
+  if (strippedText.length >= 12) {
+    return clipAroundSpan(line, safeStart - lineStart, safeEnd - lineStart, MAX_LOCALIZED_SNIPPET_CHARS);
+  }
+  // Line only held a citation marker or bare URL — widen to the enclosing paragraph.
+  let paraStart = text.lastIndexOf("\n\n", safeStart);
+  paraStart = paraStart === -1 ? 0 : paraStart + 2;
+  let paraEnd = text.indexOf("\n\n", safeEnd);
+  if (paraEnd === -1) paraEnd = text.length;
+  return clipAroundSpan(text.slice(paraStart, paraEnd), safeStart - paraStart, safeEnd - paraStart, MAX_LOCALIZED_SNIPPET_CHARS);
+}
+
+/** Extract per-citation localized excerpts from annotation spans or inline URLs when present. */
+function extractLocalizedSnippets(response: XSearchResponse, fullText: string, citations: string[]): Map<string, string> {
+  const localized = new Map<string, string>();
+  if (!fullText) return localized;
+
+  // 1. Explicit annotation start_index/end_index spans inside output[].content[].
+  if (Array.isArray(response.output)) {
+    for (const item of response.output) {
+      if (!item || typeof item !== "object" || !Array.isArray(item.content)) continue;
+      for (const content of item.content) {
+        if (!content || typeof content !== "object" || typeof content.text !== "string" || !Array.isArray(content.annotations)) continue;
+        const blockText = content.text;
+        for (const annotation of content.annotations) {
+          if (!annotation || typeof annotation !== "object" || typeof annotation.url !== "string" || !annotation.url.trim()) continue;
+          if (localized.has(annotation.url)) continue;
+          if (typeof annotation.start_index !== "number" || !Number.isFinite(annotation.start_index)) continue;
+          if (annotation.start_index < 0 || annotation.start_index > blockText.length) continue;
+          const endIndex = typeof annotation.end_index === "number" && Number.isFinite(annotation.end_index)
+            ? annotation.end_index
+            : annotation.start_index;
+          const excerpt = excerptAroundSpan(blockText, annotation.start_index, endIndex);
+          if (excerpt && (citations.length === 1 || excerpt.length < fullText.length)) {
+            localized.set(annotation.url, excerpt);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: inline citation URL appearing on a specific line/bullet in fullText.
+  if (citations.length > 1) {
+    for (const url of citations) {
+      if (localized.has(url)) continue;
+      const idx = fullText.indexOf(url);
+      if (idx === -1) continue;
+      const excerpt = excerptAroundSpan(fullText, idx, idx + url.length);
+      if (excerpt && excerpt.length < fullText.length) {
+        localized.set(url, excerpt);
+      }
+    }
+  }
+
+  return localized;
+}
+
+// One SearchResult per unique citation. When annotation spans or inline URLs localize a citation
+// to a line/bullet, each result carries its localized excerpt; otherwise when multiple citations
+// share one unlocalized synthesis, lead #1 carries the synthesis and leads #2+ carry a concise
+// non-duplicating pointer (preventing 10x boilerplate duplication). Never fabricates post metadata.
 export function normalizeXSearch(response: unknown, count?: number): SearchResult[] {
   const parsed = assertXSearchResponse(response);
   const text = extractText(parsed);
   const citations = extractCitations(parsed);
   if (!citations.length) return [];
   const bounded = Number.isInteger(count) && (count as number) > 0 ? citations.slice(0, count) : citations;
-  return bounded.map((url, index) => ({ title: `X source ${index + 1}`, url, snippet: text, sourceType: "social" }));
+  const localized = extractLocalizedSnippets(parsed, text, bounded);
+  const leadZeroLocalized = localized.has(bounded[0]!);
+  return bounded.map((url, index) => {
+    const title = titleForXCitation(url, index);
+    let snippet: string;
+    if (!text) {
+      snippet = "";
+    } else if (localized.has(url)) {
+      snippet = localized.get(url)!;
+    } else if (bounded.length === 1 || index === 0) {
+      snippet = text;
+    } else {
+      snippet = leadZeroLocalized ? SYNTHESIS_GENERIC_POINTER : SYNTHESIS_LEAD_POINTER;
+    }
+    return { title, url, snippet, sourceType: "social" };
+  });
 }
 
 // Focused typed boundary for one xAI x_search call: validates before network, builds the exact

@@ -1,15 +1,37 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 export const REFRESH_ENTRY_TYPE = "append-salience-refresh";
-export const TOKEN_INTERVAL = 30_000;
-export const START_OFFSET = 50_000;
+export const INVERT_ENTRY_TYPE = "harness-2-strike-invert";
+export const DUPLICATE_SPIN_ENTRY_TYPE = "harness-duplicate-spin";
+export const TOKEN_INTERVAL = 120_000;
+export const START_OFFSET = 120_000;
 export const MAX_REMINDER_TOKENS = 1200;
+const LEGACY_START_OFFSET = 50_000;
+const LEGACY_TOKEN_INTERVAL = 30_000;
 
-const REMINDER_HEADER = `APPEND SALIENCE REFRESH — not a new task. The reminder itself is not new intent or permission. Do not reopen closed claims, repeat completed work, or narrate this refresh merely because it appeared. Continue from current evidence and user intent; the reminder does not request file maintenance.`;
+// APPEND owns the full contract; exported for explicit /partner or JEITO_PER_TURN_TOTEM=1 opt-in.
+export const INPUT_REMINDER =
+  `⟡ Partner — not executor. Challenge weak premises, inspect real bytes before agreeing, and surface bolder alternatives or justified deletions proactively. Use Shape Up when complexity warrants it; user owns consequential choices. Not a new task or goal-file request.`;
 
-// One compact reminder for both runtime paths; APPEND owns the full contract.
-export const GOAL_REMINDER = `Work toward the intended outcome, not merely the current plan. Check your interpretation against user input and evidence; name consequential uncertainty and revise a mistaken framing proactively. Goal files preserve that understanding for continuation—this reminder is not a request to update them.`;
+export const TWO_STRIKE_INVERT_REMINDER =
+  "[2-strike-invert] Two failed attempts on the same target. Stop patching — isolate and test the shared premise with a minimal check before attempt #3.";
 
+export const DUPLICATE_SPIN_REMINDER =
+  "[duplicate-spin-guard] Three consecutive identical tool calls returned identical output with zero new evidence. Stop repeating the same call — inspect what already returned, change arguments or strategy, or switch approaches.";
+
+// Periodic 120K checkpoint is strictly opt-in via JEITO_PERIODIC_REFRESH=1.
+const PERIODIC_REMINDER = `<append-salience-refresh>
+STATEHARNESS CONTEXT CHECKPOINT — not a new task, intent, or permission. Do not narrate this checkpoint, restart completed work, or touch goal files merely because it appeared.
+
+Active uncompressed context crossed a 120K-token boundary. At the next clean phase boundary (never mid-edit), fold spent exploration, dead-ends, and verbose subagent logs via compress while preserving verbatim the 4 StateHarness records:
+1. Real Outcome & Hypothesis — the governing user objective, current working hypothesis, and what evidence would falsify it.
+2. Co-Change / Blast-Radius Map — exact path:line, [path#HASH], SHAs, and URLs for coupled callers, types, tests, docs, or copy.
+3. Broken Premises & Triggered Preferences — reality contradictions discovered, user taste corrections, and active constraints.
+4. Rejected Approaches (& Why) + Open objectives: — dead-ends with root causes, mNNNNN anchors, and still-open user objectives verbatim.
+</append-salience-refresh>`;
 type Entry = {
   id?: string;
   type: string;
@@ -97,9 +119,9 @@ export function collectSessionMetrics(entries: Entry[]): SessionMetrics {
   return { rawTokens, toolCalls, compactionId };
 }
 
-export function tokenBucket(tokens: number, interval = TOKEN_INTERVAL): number {
-  if (tokens < START_OFFSET) return 0;
-  return 1 + Math.floor((tokens - START_OFFSET) / interval);
+export function tokenBucket(tokens: number): number {
+  if (!Number.isFinite(tokens) || tokens < START_OFFSET) return 0;
+  return 1 + Math.floor((tokens - START_OFFSET) / TOKEN_INTERVAL);
 }
 
 export function latestRefreshBucket(entries: Entry[], compactionId: string): number {
@@ -107,41 +129,25 @@ export function latestRefreshBucket(entries: Entry[], compactionId: string): num
   for (const entry of entries) {
     if (entry.type !== "custom" || entry.customType !== REFRESH_ENTRY_TYPE) continue;
     if (entry.data?.compactionId !== compactionId) continue;
-    const bucket = entry.data?.bucket;
-    if (typeof bucket === "number" && bucket > latest) latest = bucket;
+    const contextTokens = entry.data?.contextTokens;
+    const legacyBucket = entry.data?.bucket;
+    // Stored token positions survive cadence changes; legacy bucket integers do not.
+    // Old markers without token metadata used a 50k start and 30k interval.
+    const tokens = typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens >= 0
+      ? contextTokens
+      : typeof legacyBucket === "number" && Number.isSafeInteger(legacyBucket) && legacyBucket > 0
+        ? LEGACY_START_OFFSET + (legacyBucket - 1) * LEGACY_TOKEN_INTERVAL
+        : 0;
+    latest = Math.max(latest, tokenBucket(tokens));
   }
   return latest;
 }
 
-function markdownSection(source: string, heading: string): string | undefined {
-  const lines = source.split(/\r?\n/);
-  const start = lines.findIndex((line) => line.trim() === heading);
-  if (start === -1) return undefined;
-  const level = heading.match(/^#+/)![0].length;
-  let end = start + 1;
-  for (; end < lines.length; end += 1) {
-    const nextHeading = lines[end].match(/^(#{1,6})\s+/);
-    if (nextHeading && nextHeading[1].length <= level) break;
+export function buildReminderCapsule(maxTokens = MAX_REMINDER_TOKENS): string {
+  if (estimateStringTokens(PERIODIC_REMINDER) > maxTokens) {
+    throw new Error(`APPEND reminder exceeds ${maxTokens} estimated tokens`);
   }
-  return lines.slice(start, end).join("\n").trim();
-}
-
-export function buildReminderCapsule(appendSource: string, maxTokens = MAX_REMINDER_TOKENS): string {
-  const thinkHeader = markdownSection(appendSource, "### Think like the partner");
-  const anchors = markdownSection(appendSource, "## At every stop")
-    ?.split("\n").filter((line) => line.startsWith("- ")).join("\n");
-  const partnerLens = thinkHeader ? thinkHeader.split("\n").slice(0, 12).join("\n").trim() : "";
-  const stuckGuard = `When stuck, stop and reframe — don't rock the head. If two approaches failed on the same premise, reframe before a third local try. If what you don't understand is not in the project and current evidence is not enough, be honest and get help from the web/docs for that specific unknown — you don't need the user to tell you. websift is part of this problem's solution, not the whole project.`;
-  const overengGuard = `Before adding an abstraction, configurability, a dependency, benchmark infrastructure, or optimization, prove that it serves the accepted task. Abstraction requires the third real duplication. Simplicity is prerequisite for reliability.`;
-  const proveLens = `Check real bytes, not model: "The map is not the territory." — Korzybski. "The first principle is that you must not fool yourself." — Feynman. What would change your mind? What check would falsify the load-bearing certainty? Extraordinary claims require extraordinary evidence. — Sagan. Don't agree until you've asked what would prove it false.`;
-  const core = [REMINDER_HEADER, GOAL_REMINDER, stuckGuard, overengGuard, proveLens];
-  const wrap = (parts: Array<string | undefined>) => `<append-salience-refresh>\n${parts.filter(Boolean).join("\n\n")}\n</append-salience-refresh>`;
-  const full = wrap([...core, partnerLens, anchors]);
-  if (estimateStringTokens(full) <= maxTokens) return full;
-  // Drop optional excerpts, never the anti-steering or intent boundary.
-  const fallback = wrap(core);
-  if (estimateStringTokens(fallback) <= maxTokens) return fallback;
-  throw new Error(`APPEND reminder exceeds ${maxTokens} estimated tokens`);
+  return PERIODIC_REMINDER;
 }
 
 export function reminderSourceHash(capsule: string): string {
@@ -150,4 +156,964 @@ export function reminderSourceHash(capsule: string): string {
 
 export function formatCount(value: number): string {
   return value >= 1000 ? `${Math.round(value / 1000)}k` : String(value);
+}
+
+export interface ToolResultLike {
+  toolName?: string;
+  input?: Record<string, unknown>;
+  content?: Array<{ type?: string; text?: string }>;
+  details?: unknown;
+  structuredContent?: unknown;
+  isError?: boolean;
+}
+
+export const FAULT_LINE_TTL_MS = 48 * 60 * 60 * 1000;
+
+export const HUMAN_PUSHBACK_RE =
+  /\b(?:still\s+broken|same\s+error|didn'?t\s+work|did\s+not\s+work|still\s+fail(?:s|ing)?|broken\s+again|wrong\s+direction|not\s+working|keeps?\s+breaking|fixed\s+the\s+same\s+error|still\s+dead|regressed)\b/i;
+
+export interface TwoStrikeTrigger {
+  reason: "persistent-failure-fingerprint" | "fault-line-churn";
+  detail: string;
+  fingerprint: string;
+  attemptCount: number;
+  clusterFiles: string[];
+  lastCleanHeadSha: string;
+  message: string;
+}
+
+export interface FaultLineState {
+  files: string[];
+  lastCleanHeadSha: string;
+  activeFingerprint: string | null;
+  fingerprintAttempts: number;
+  clusterAttempts: number;
+  recentClusterAttempts: number;
+  humanPushbackCount: number;
+  updatedAt: number;
+  resolved: boolean;
+}
+
+export interface TwoStrikeTrackerOptions {
+  cwd?: string;
+  persistPath?: string | null;
+  ttlMs?: number;
+  now?: () => number;
+  resolveHeadSha?: (cwd?: string) => string | undefined;
+  isTrackedFile?: (filePath: string, cwd?: string) => boolean | undefined;
+}
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function extractResultText(content: ToolResultLike["content"]): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => (block && typeof block === "object" && typeof block.text === "string" ? block.text : ""))
+    .join("\n");
+}
+
+function extractVerifyResult(event: ToolResultLike): { ok?: boolean; exitCode?: number; output?: string } | undefined {
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    const verify = asRecord(container?.verify);
+    if (verify) {
+      return {
+        ok: typeof verify.ok === "boolean" ? verify.ok : undefined,
+        exitCode: typeof verify.exitCode === "number" ? verify.exitCode : undefined,
+        output: typeof verify.output === "string" ? verify.output : undefined,
+      };
+    }
+  }
+  return undefined;
+}
+
+function extractBashExitCode(event: ToolResultLike): number | undefined {
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (container && typeof container.exitCode === "number") return container.exitCode;
+  }
+  return undefined;
+}
+
+export type ShellSegmentOp = "&&" | "||" | ";" | "\n" | "|" | "&" | "EOF";
+
+export interface ShellSegment {
+  text: string;
+  trailingOp: ShellSegmentOp;
+}
+
+export function splitShellSegmentsWithOps(rawCommand: string): ShellSegment[] {
+  const segments: ShellSegment[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i]!;
+    const next = rawCommand[i + 1];
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      current += ch;
+      if (ch === "\\" && next !== undefined) {
+        current += next;
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "\\" && next === "\n") {
+      current += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && next === "\r" && rawCommand[i + 2] === "\n") {
+      current += " ";
+      i += 2;
+      continue;
+    }
+    if (ch === "\\" && next !== undefined) {
+      current += ch + next;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "#" && (current.length === 0 || /\s$/.test(current))) {
+      while (i + 1 < rawCommand.length && rawCommand[i + 1] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "&" && next === "&") {
+      const trimmed = current.trim();
+      if (trimmed) segments.push({ text: trimmed, trailingOp: "&&" });
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "&" && next !== "&" && next !== ">" && !/[<>|]$/.test(current)) {
+      const trimmed = current.trim();
+      if (trimmed) segments.push({ text: trimmed, trailingOp: "&" });
+      current = "";
+      continue;
+    }
+    if (ch === "|" && next === "|") {
+      const trimmed = current.trim();
+      if (trimmed) segments.push({ text: trimmed, trailingOp: "||" });
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && next === "&") {
+      const trimmed = current.trim();
+      if (trimmed) segments.push({ text: trimmed, trailingOp: "|" });
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "\n") {
+      const trimmed = current.trim();
+      if (trimmed) segments.push({ text: trimmed, trailingOp: ch });
+      current = "";
+      continue;
+    }
+    if (ch === "\r" && next === "\n") {
+      const trimmed = current.trim();
+      if (trimmed) segments.push({ text: trimmed, trailingOp: "\n" });
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) return [];
+  const trimmed = current.trim();
+  if (trimmed) segments.push({ text: trimmed, trailingOp: "EOF" });
+  return segments;
+}
+
+function applyShellSetOptions(
+  segmentText: string,
+  state: { errexit: boolean; pipefail: boolean },
+): void {
+  const tokens = segmentText.trim().split(/\s+/);
+  if (tokens[0] !== "set") return;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === "--") break;
+    if ((tok.startsWith("-") || tok.startsWith("+")) && tok.length > 1) {
+      const enable = tok.startsWith("-");
+      const flags = tok.slice(1);
+      const oIdx = flags.indexOf("o");
+      const shortFlags = oIdx === -1 ? flags : flags.slice(0, oIdx);
+      if (shortFlags.includes("e")) state.errexit = enable;
+      if (oIdx !== -1) {
+        let opt = flags.slice(oIdx + 1);
+        if (!opt && i + 1 < tokens.length) {
+          opt = tokens[i + 1]!;
+          i += 1;
+        }
+        if (opt === "errexit") state.errexit = enable;
+        if (opt === "pipefail") state.pipefail = enable;
+      }
+    }
+  }
+}
+
+export function getProvenExitZeroSegmentIndices(segments: readonly ShellSegment[]): Set<number> {
+  const proven = new Set<number>();
+  if (segments.length === 0) return proven;
+  const shellOpts = { errexit: false, pipefail: false };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    const errexitAtSeg = shellOpts.errexit;
+    const pipefailAtSeg = shellOpts.pipefail;
+    applyShellSetOptions(seg.text, shellOpts);
+
+    // POSIX `!` negates exit status (command exited 0 ONLY because the inner test/cmd failed!).
+    if (/^!(?:\s|$)/.test(seg.text)) continue;
+    // Asynchronous background `&` never waits for or verifies the LHS command's exit status.
+    if (seg.trailingOp === "&") continue;
+    // RHS of `||` is a fallback branch and may never have executed when the command exited 0.
+    if (i > 0 && segments[i - 1]!.trailingOp === "||") continue;
+    // Rule (a) direct check on truncated/trailing `||`, and Rule (c): `|` requires preceding `pipefail`.
+    if (seg.trailingOp === "||") continue;
+    if (seg.trailingOp === "|" && !pipefailAtSeg) continue;
+
+    let unguarded = false;
+    let sawAndBeforeUnchained = false;
+    let terminatedSyncList = false;
+    for (let j = i; j < segments.length; j += 1) {
+      const op = segments[j]!.trailingOp;
+      // POSIX precedence: `&&` binds tighter than `&`, so `S_1 && S_2 &` backgrounds the entire AND-OR list!
+      if (!terminatedSyncList && op === "&") {
+        unguarded = true;
+        break;
+      }
+      if (j === segments.length - 1) break;
+      // Rule (a): NO `||` operator may appear at or after S_i.
+      if (op === "||") {
+        unguarded = true;
+        break;
+      }
+      if (op === "&&") {
+        sawAndBeforeUnchained = true;
+      }
+      // Rule (b): NO `;` or `\n` may follow S_i (with another segment after it) unless `set -e` /
+      // `set -o errexit` preceded S_i AND S_i is not on the LHS of an `&&` list (POSIX `set -e`
+      // does not abort on non-final elements of an `&&` list).
+      if (op === ";" || op === "\n") {
+        if (!errexitAtSeg || sawAndBeforeUnchained) {
+          unguarded = true;
+          break;
+        }
+        terminatedSyncList = true;
+      }
+    }
+    if (!unguarded) {
+      proven.add(i);
+    }
+  }
+  return proven;
+}
+
+export function getProvenExitZeroSegments(rawCommand: string): string[] {
+  const segments = splitShellSegmentsWithOps(rawCommand);
+  const provenIndices = getProvenExitZeroSegmentIndices(segments);
+  const out: string[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    if (provenIndices.has(i)) out.push(segments[i]!.text);
+  }
+  return out;
+}
+
+function splitShellSegments(rawCommand: string): string[] {
+  return splitShellSegmentsWithOps(rawCommand).map((seg) => seg.text);
+}
+
+export function normalizeShellSegment(segment: string): string {
+  // Strip leading env assignments (FOO=bar ...) and trailing redirections (2>/dev/null, 2>&1, etc.)
+  return segment
+    .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, "")
+    .replace(/\s+\d*>[>&]?\s*\S+/g, "")
+    .trim();
+}
+
+function isReadOnlyExitOneProbeSegment(cmd: string): boolean {
+  return (
+    /^(?:rg|grep|egrep|fgrep|ag|ack)\b/.test(cmd)
+    || /^git\s+(?:diff\b.*(?:--exit-code|--quiet)|grep\b|check-ignore\b|merge-base\s+--is-ancestor\b)/.test(cmd)
+    || /^(?:test|\[|\[\[)\s/.test(cmd)
+    || /^(?:diff|cmp|which|pgrep|pidof|command\s+-v)\b/.test(cmd)
+  );
+}
+
+function isReadOnlyExitOneProbe(event: ToolResultLike): boolean {
+  if (event.toolName !== "bash") return false;
+  const exitCode = extractBashExitCode(event);
+  if (exitCode !== 1) return false;
+  const input = asRecord(event.input);
+  const rawCommand = typeof input?.command === "string" ? input.command.trim() : "";
+  if (!rawCommand) return false;
+  const segments = splitShellSegments(rawCommand);
+  return segments.length > 0 && segments.every((seg) => isReadOnlyExitOneProbeSegment(normalizeShellSegment(seg)));
+}
+
+const PASSING_VERIFICATION_SUITE_SEGMENT_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify|check|build|typecheck)))\b|node\s+(?:[^\n]*\s)?--test\b|(?:npx\s+)?(?:vitest|jest|mocha|ava|playwright|tsc|tsx?\s+[^\n]*\.(?:test|spec)\.)\b|(?:python3?|uv\s+run)\s+[^\n]*(?:pytest|unittest)\b|(?:pytest|mypy|pyright)\b|cargo\s+(?:test|check)\b|go\s+(?:test|vet|build)\b|make\s+(?:test|check|verify)\b)/i;
+
+function isPassingVerificationBashCommand(event: ToolResultLike): boolean {
+  const input = asRecord(event.input);
+  const rawCommand = typeof input?.command === "string" ? input.command.trim() : "";
+  if (!rawCommand) return false;
+  const provenSegments = getProvenExitZeroSegments(rawCommand);
+  return provenSegments.some((seg) => PASSING_VERIFICATION_SUITE_SEGMENT_RE.test(normalizeShellSegment(seg)));
+}
+
+export function isBashFailure(event: ToolResultLike): boolean {
+  if (isReadOnlyExitOneProbe(event)) return false;
+  if (event.isError === true) return true;
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (!container) continue;
+    if (container.isError === true) return true;
+    if (typeof container.exitCode === "number" && container.exitCode !== 0) return true;
+  }
+  return false;
+}
+
+export function isToolError(event: ToolResultLike): boolean {
+  if (event.isError === true) return true;
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (!container) continue;
+    if (container.isError === true || container.status === "error") return true;
+    const verify = asRecord(container.verify);
+    if (verify && (verify.ok === false || (typeof verify.exitCode === "number" && verify.exitCode !== 0))) {
+      return true;
+    }
+  }
+  if (event.toolName === "edit" || event.toolName === "write") {
+    const text = extractResultText(event.content);
+    if (/\bLSP\b[^\n]*\berror\b/i.test(text)) return true;
+  }
+  return false;
+}
+
+function extractFailureFingerprint(event: ToolResultLike): string {
+  const verify = extractVerifyResult(event);
+  let raw = "";
+  if (verify?.output && verify.output.trim()) {
+    raw = verify.output;
+  } else {
+    for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+      if (typeof container?.output === "string" && container.output.trim()) {
+        raw = container.output;
+        break;
+      }
+      if (typeof container?.error === "string" && container.error.trim()) {
+        raw = container.error;
+        break;
+      }
+    }
+  }
+  if (!raw.trim()) {
+    raw = extractResultText(event.content);
+  }
+
+  const cleaned = raw
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g, "<ts>")
+    .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|µs|us|ns|s)\s*\)/gi, "(<dur>)")
+    .replace(/\bduration_ms\s+\d+(?:\.\d+)?/gi, "duration_ms <dur>")
+    .replace(/\bin\s+\d+(?:\.\d+)?s\b/gi, "in <dur>")
+    .replace(/\(node:\d+\)/g, "(node:<pid>)")
+    .replace(/(\.[a-z0-9]{1,5})(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))/gi, "$1")
+    .replace(/(?:\/private)?\/(?:tmp|var\/folders)\/[^\s:'")]+/g, "<tmp>");
+
+  const allLines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+
+  const errorLineRe = /\b(?:error|fail(?:ed|ing)?|exception|assert(?:ion)?|expected|received|cannot|undefined|syntaxerror|typeerror|referenceerror|ts\d{4}|enoent|eacces|eaddrinuse)\b|[✖✗]|^\s*FAIL\b/i;
+  const salient = allLines.filter((line) => errorLineRe.test(line));
+  const chosen = (salient.length > 0 ? salient : allLines).slice(0, 16).join("\n").slice(0, 1200).toLowerCase();
+
+  const basis = chosen || `${event.toolName ?? "tool"}:exit:${extractBashExitCode(event) ?? "err"}`;
+  return createHash("sha256").update(basis).digest("hex").slice(0, 16);
+}
+
+export function extractEditedPaths(event: ToolResultLike): string[] {
+  const paths = new Set<string>();
+  const input = asRecord(event.input);
+  if (typeof input?.path === "string" && input.path.trim()) {
+    paths.add(input.path.trim());
+  }
+  if (typeof input?.input === "string") {
+    const headerRe = /^\[([^\n#\]]+)#[^\n\]]+\]/gm;
+    let match: RegExpExecArray | null;
+    while ((match = headerRe.exec(input.input)) !== null) {
+      const target = match[1].trim();
+      if (target) paths.add(target);
+    }
+  }
+  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+    if (!container) continue;
+    if (typeof container.path === "string" && container.path.trim()) {
+      paths.add(container.path.trim());
+    }
+    if (Array.isArray(container.files)) {
+      for (const file of container.files) {
+        if (typeof file === "string" && file.trim()) {
+          paths.add(file.trim());
+        } else if (file && typeof file === "object" && typeof (file as { path?: unknown }).path === "string") {
+          const target = ((file as { path: string }).path).trim();
+          if (target) paths.add(target);
+        }
+      }
+    }
+  }
+  return [...paths];
+}
+
+const TEST_DIR_SEGMENT_RE = /(?:^|\/)(?:tests|specs|__tests__|__specs__)(?:\/|$)/i;
+const TEST_FILE_BASENAME_RE =
+  /(?:\.(?:test|spec)\.[^./]+$|^test_[^/]+\.py$|_test\.(?:py|go|rs|ts|tsx|js|jsx|mjs|cjs)$)/i;
+
+export function isTestFilePath(filePath: string): boolean {
+  const normalized = filePath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!normalized) return false;
+  if (TEST_DIR_SEGMENT_RE.test(normalized)) return true;
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return TEST_FILE_BASENAME_RE.test(base);
+}
+
+export function resolveFaultLinesPath(cwd: string): string {
+  const abs = resolve(cwd);
+  const base = basename(abs).toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+  const hash = createHash("sha256").update(abs).digest("hex").slice(0, 12);
+  return join(homedir(), ".pi", "navigation", "projects", `${base}-${hash}`, "fault-lines.json");
+}
+
+function defaultResolveHeadSha(cwd?: string): string | undefined {
+  if (!cwd) return undefined;
+  try {
+    const out = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function defaultIsTrackedFile(filePath: string, cwd?: string): boolean | undefined {
+  if (!cwd) return undefined;
+  const resolved = resolve(cwd, filePath);
+  if (!existsSync(resolved)) return undefined;
+  try {
+    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!top) return undefined;
+    try {
+      execFileSync("git", ["ls-files", "--error-unmatch", "--", resolved], {
+        cwd,
+        encoding: "utf8",
+        timeout: 1000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function isPassingCodemodeProbe(event: ToolResultLike): boolean {
+  if (event.toolName !== "codemode") return false;
+  if (isToolError(event)) return false;
+  const input = asRecord(event.input);
+  const code = typeof input?.code === "string" ? input.code : "";
+  if (!/\b(?:probe\.test|verify\.test|tx\.fork\s*\([\s\S]*\btest\b|sh\s*\(|tools\.bash\s*\()/i.test(code)) {
+    return false;
+  }
+  const text = extractResultText(event.content);
+  if (/["']ok["']\s*:\s*false\b|["']passed["']\s*:\s*false\b|["']exitCode["']\s*:\s*[1-9]\d*\b|\bScript failed\b|\bAssertionError\b/i.test(text)) {
+    return false;
+  }
+  return true;
+}
+
+function emptyFaultLineState(): FaultLineState {
+  return {
+    files: [],
+    lastCleanHeadSha: "HEAD",
+    activeFingerprint: null,
+    fingerprintAttempts: 0,
+    clusterAttempts: 0,
+    recentClusterAttempts: 0,
+    humanPushbackCount: 0,
+    updatedAt: 0,
+    resolved: true,
+  };
+}
+
+export function createTwoStrikeTracker(options: TwoStrikeTrackerOptions = {}) {
+  const now = options.now ?? (() => Date.now());
+  const ttlMs = options.ttlMs ?? FAULT_LINE_TTL_MS;
+  const resolveHeadSha = options.resolveHeadSha ?? defaultResolveHeadSha;
+  const isTrackedFile = options.isTrackedFile ?? defaultIsTrackedFile;
+  let activeCwd: string | undefined = options.cwd;
+  let persistPath: string | null =
+    options.persistPath !== undefined
+      ? options.persistPath
+      : options.cwd
+        ? resolveFaultLinesPath(options.cwd)
+        : null;
+
+  let mutatedSinceLastCheck = false;
+  let emittedThisTurn = false;
+  let awaitingFirstEditAfterNonPushbackTurn = false;
+  let state: FaultLineState = emptyFaultLineState();
+  // Remember unresolved fingerprints across non-pushback module switches within TTL
+  const recentFingerprints = new Map<string, { attempts: number; files: string[]; lastCleanHeadSha: string }>();
+
+  const loadPersisted = () => {
+    if (!persistPath) return;
+    try {
+      if (!existsSync(persistPath)) return;
+      const raw = JSON.parse(readFileSync(persistPath, "utf8"));
+      if (!raw || typeof raw !== "object") return;
+      const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0;
+      if (updatedAt <= 0 || now() - updatedAt > ttlMs) return;
+      state = {
+        files: Array.isArray(raw.files) ? raw.files.filter((f: unknown): f is string => typeof f === "string" && f.length > 0).slice(0, 12) : [],
+        lastCleanHeadSha: typeof raw.lastCleanHeadSha === "string" && raw.lastCleanHeadSha ? raw.lastCleanHeadSha : "HEAD",
+        activeFingerprint: typeof raw.activeFingerprint === "string" ? raw.activeFingerprint : null,
+        fingerprintAttempts: typeof raw.fingerprintAttempts === "number" && raw.fingerprintAttempts >= 0 ? raw.fingerprintAttempts : 0,
+        clusterAttempts: typeof raw.clusterAttempts === "number" && raw.clusterAttempts >= 0 ? raw.clusterAttempts : 0,
+        recentClusterAttempts: typeof raw.recentClusterAttempts === "number" && raw.recentClusterAttempts >= 0 ? raw.recentClusterAttempts : 0,
+        humanPushbackCount: typeof raw.humanPushbackCount === "number" && raw.humanPushbackCount >= 0 ? raw.humanPushbackCount : 0,
+        updatedAt,
+        resolved: Boolean(raw.resolved),
+      };
+    } catch {
+      // Corrupt or unreadable persistence must fail open.
+    }
+  };
+
+  const savePersisted = () => {
+    if (!persistPath) return;
+    try {
+      mkdirSync(dirname(persistPath), { recursive: true });
+      const tmp = `${persistPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmp, persistPath);
+    } catch {
+      // Disk persistence is best-effort and must never break tool execution.
+    }
+  };
+
+  const expireIfStale = () => {
+    if (state.updatedAt > 0 && now() - state.updatedAt > ttlMs) {
+      state = emptyFaultLineState();
+      recentFingerprints.clear();
+      mutatedSinceLastCheck = false;
+      savePersisted();
+    }
+  };
+
+  const clearErrorState = (keepRecentCluster = true) => {
+    if (state.activeFingerprint) {
+      recentFingerprints.delete(state.activeFingerprint);
+    }
+    // Mark tentatively resolved on local pass WITHOUT zeroing humanPushbackCount or
+    // recentClusterAttempts — those decay only on 48h TTL expiry or pivoting to a disjoint
+    // unrelated subsystem without pushback.
+    state.activeFingerprint = null;
+    state.fingerprintAttempts = 0;
+    state.clusterAttempts = 0;
+    state.resolved = true;
+    state.updatedAt = now();
+    if (!keepRecentCluster) {
+      state.files = [];
+      state.lastCleanHeadSha = "HEAD";
+      state.humanPushbackCount = 0;
+      state.recentClusterAttempts = 0;
+    }
+    savePersisted();
+  };
+
+  const buildChurnTrigger = (
+    reason: TwoStrikeTrigger["reason"],
+    fingerprint: string,
+    source: string,
+  ): TwoStrikeTrigger => {
+    emittedThisTurn = true;
+    const attemptCount = Math.max(
+      state.fingerprintAttempts,
+      state.clusterAttempts,
+      state.recentClusterAttempts,
+      state.humanPushbackCount,
+    );
+    const clusterFiles = [...state.files];
+    const filesLabel = clusterFiles.length > 0 ? clusterFiles.join(", ") : "(active cluster)";
+    const sha = state.lastCleanHeadSha || "HEAD";
+    const message =
+      `[FAULT-LINE CHURN: Attempt #${attemptCount} on cluster {${filesLabel}} (last clean baseline: ${sha}) — stop stacking local patches. Diff against ${sha}, map all shared runtime writers/locks/timers, and isolate the broken premise before editing again.]`;
+    return {
+      reason,
+      fingerprint,
+      attemptCount,
+      clusterFiles,
+      lastCleanHeadSha: sha,
+      message,
+      detail: reason === "persistent-failure-fingerprint"
+        ? `failure ${fingerprint.slice(0, 8)} persisted across ${state.fingerprintAttempts} failed fix attempts (${source})`
+        : `cluster {${filesLabel}} churned across ${attemptCount} unresolved attempts (${source})`,
+    };
+  };
+
+  const recordEditedCluster = (editedPaths: string[]) => {
+    expireIfStale();
+    const overlapsActive = editedPaths.some((p) => state.files.includes(p));
+    if (
+      awaitingFirstEditAfterNonPushbackTurn
+      && editedPaths.length > 0
+      && !overlapsActive
+      && state.files.length > 0
+    ) {
+      // Non-pushback turn pivoting to a disjoint module: archive active fingerprint so
+      // recurring errors still fire, and open a fresh cluster for the new module.
+      if (state.activeFingerprint && !state.resolved) {
+        recentFingerprints.set(state.activeFingerprint, {
+          attempts: state.fingerprintAttempts,
+          files: [...state.files],
+          lastCleanHeadSha: state.lastCleanHeadSha,
+        });
+      }
+      state = emptyFaultLineState();
+      state.lastCleanHeadSha = resolveHeadSha(activeCwd) ?? "HEAD";
+    } else if (state.resolved && state.humanPushbackCount === 0 && state.clusterAttempts === 0) {
+      state.files = [];
+      state.recentClusterAttempts = 0;
+      state.lastCleanHeadSha = resolveHeadSha(activeCwd) ?? "HEAD";
+    } else if (state.files.length === 0) {
+      state.lastCleanHeadSha = resolveHeadSha(activeCwd) ?? "HEAD";
+    }
+    awaitingFirstEditAfterNonPushbackTurn = false;
+
+    for (const p of editedPaths) {
+      if (p && !state.files.includes(p)) {
+        state.files.push(p);
+        if (state.files.length > 12) state.files.shift();
+      }
+    }
+    state.updatedAt = now();
+    savePersisted();
+  };
+
+  const recordFailure = (fingerprint: string, source: string): TwoStrikeTrigger | null => {
+    expireIfStale();
+    if (!mutatedSinceLastCheck) {
+      // Pre-edit baseline failure (0 mutations before Failure #1) or diagnostic re-run without
+      // an intervening mutation does not count as a failed fix attempt.
+      return null;
+    }
+    mutatedSinceLastCheck = false;
+    state.resolved = false;
+    state.clusterAttempts += 1;
+    state.recentClusterAttempts += 1;
+    state.updatedAt = now();
+
+    if (state.activeFingerprint === fingerprint) {
+      state.fingerprintAttempts += 1;
+    } else if (recentFingerprints.has(fingerprint)) {
+      const prior = recentFingerprints.get(fingerprint)!;
+      state.activeFingerprint = fingerprint;
+      state.fingerprintAttempts = prior.attempts + 1;
+      for (const f of prior.files) {
+        if (!state.files.includes(f)) state.files.unshift(f);
+      }
+      if (prior.lastCleanHeadSha && prior.lastCleanHeadSha !== "HEAD") {
+        state.lastCleanHeadSha = prior.lastCleanHeadSha;
+      }
+    } else {
+      state.activeFingerprint = fingerprint;
+      state.fingerprintAttempts = 1;
+    }
+    savePersisted();
+
+    const hitSameFingerprint = state.fingerprintAttempts >= 2;
+    const hitClusterChurn =
+      state.clusterAttempts >= 3
+      || (state.humanPushbackCount >= 1 && state.clusterAttempts >= 2)
+      || (state.humanPushbackCount >= 2 && state.recentClusterAttempts >= 2);
+
+    if (!emittedThisTurn && (hitSameFingerprint || hitClusterChurn)) {
+      return buildChurnTrigger(
+        hitSameFingerprint ? "persistent-failure-fingerprint" : "fault-line-churn",
+        fingerprint,
+        source,
+      );
+    }
+    return null;
+  };
+
+  loadPersisted();
+
+  return {
+    configure(next: { cwd?: string; persistPath?: string | null }) {
+      if (next.cwd !== undefined) activeCwd = next.cwd;
+      const nextPersistPath =
+        next.persistPath !== undefined
+          ? next.persistPath
+          : next.cwd
+            ? resolveFaultLinesPath(next.cwd)
+            : persistPath;
+      if (nextPersistPath !== persistPath) {
+        persistPath = nextPersistPath;
+        loadPersisted();
+      }
+    },
+    snapshot(): FaultLineState {
+      return { ...state, files: [...state.files] };
+    },
+    observeUserTurn(prompt?: string) {
+      expireIfStale();
+      // Never wipe fault-line history on human replies — only re-arm per-turn emission latch
+      // and escalate active/recent cluster if the human reports the issue is still broken.
+      emittedThisTurn = false;
+      if (typeof prompt === "string" && HUMAN_PUSHBACK_RE.test(prompt) && state.files.length > 0) {
+        awaitingFirstEditAfterNonPushbackTurn = false;
+        state.resolved = false;
+        state.humanPushbackCount += 1;
+        if (state.clusterAttempts === 0) {
+          state.clusterAttempts = 1;
+        }
+        state.recentClusterAttempts = Math.max(state.recentClusterAttempts, state.humanPushbackCount);
+        state.updatedAt = now();
+        savePersisted();
+      } else {
+        awaitingFirstEditAfterNonPushbackTurn = true;
+      }
+    },
+    reset() {
+      mutatedSinceLastCheck = false;
+      emittedThisTurn = false;
+      awaitingFirstEditAfterNonPushbackTurn = false;
+      recentFingerprints.clear();
+      state = emptyFaultLineState();
+      savePersisted();
+    },
+    observeToolResult(event: ToolResultLike): TwoStrikeTrigger | null {
+      const toolName = event.toolName ?? "";
+
+      if (toolName === "edit" || toolName === "write") {
+        const verify = extractVerifyResult(event);
+        const verifyFailed = verify?.ok === false || (typeof verify?.exitCode === "number" && verify.exitCode !== 0);
+        const hasLspError = /\bLSP\b[^\n]*\berror\b/i.test(extractResultText(event.content));
+        if (!verifyFailed && !hasLspError && verify?.ok !== true && isToolError(event)) {
+          // Pre-write rejection (e.g. stale hash / invalid edit); did not mutate disk.
+          return null;
+        }
+
+        const editedPaths = extractEditedPaths(event);
+        const prodPaths = editedPaths.filter((p) => !isTestFilePath(p));
+        const allTestOnly = editedPaths.length > 0 && prodPaths.length === 0;
+        const allUntracked =
+          !allTestOnly
+          && prodPaths.length > 0
+          && prodPaths.every((p) => isTrackedFile(p, activeCwd) === false);
+        if (allTestOnly || allUntracked) {
+          return null;
+        }
+        recordEditedCluster(prodPaths);
+
+        if (verify?.ok === true) {
+          mutatedSinceLastCheck = false;
+          state.recentClusterAttempts += 1;
+          clearErrorState(true);
+          if (!emittedThisTurn && state.humanPushbackCount >= 2 && state.recentClusterAttempts >= 2) {
+            return buildChurnTrigger("fault-line-churn", "pushback-after-narrow-pass", toolName);
+          }
+          return null;
+        }
+        if (verifyFailed || hasLspError) {
+          mutatedSinceLastCheck = true;
+          return recordFailure(extractFailureFingerprint(event), toolName);
+        }
+        mutatedSinceLastCheck = true;
+        if (!emittedThisTurn && state.humanPushbackCount >= 2 && state.recentClusterAttempts >= 2) {
+          return buildChurnTrigger("fault-line-churn", "pushback-after-narrow-pass", toolName);
+        }
+        return null;
+      }
+
+      if (toolName === "bash") {
+        if (isReadOnlyExitOneProbe(event)) return null;
+        if (isBashFailure(event)) {
+          return recordFailure(extractFailureFingerprint(event), "bash");
+        }
+        if (isPassingVerificationBashCommand(event)) {
+          if (mutatedSinceLastCheck) {
+            state.recentClusterAttempts += 1;
+          }
+          mutatedSinceLastCheck = false;
+          clearErrorState(true);
+        }
+        return null;
+      }
+
+      if (toolName === "lsp_validate") {
+        if (isToolError(event)) {
+          return recordFailure(extractFailureFingerprint(event), "lsp_validate");
+        }
+        if (mutatedSinceLastCheck) {
+          state.recentClusterAttempts += 1;
+        }
+        mutatedSinceLastCheck = false;
+        clearErrorState(true);
+        return null;
+      }
+
+      if (toolName === "codemode") {
+        if (isToolError(event)) {
+          return recordFailure(extractFailureFingerprint(event), "codemode");
+        }
+        if (isPassingCodemodeProbe(event)) {
+          if (mutatedSinceLastCheck) {
+            state.recentClusterAttempts += 1;
+          }
+          mutatedSinceLastCheck = false;
+          clearErrorState(true);
+        }
+        return null;
+      }
+
+      if (isToolError(event)) {
+        return recordFailure(extractFailureFingerprint(event), toolName || "tool");
+      }
+      return null;
+    },
+  };
+}
+
+export interface DuplicateSpinTrigger {
+  reason: "identical-no-evidence-loop";
+  toolName: string;
+  count: number;
+  detail: string;
+}
+
+function canonicalizeJson(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalizeJson);
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const entry = record[key];
+    if (entry !== undefined) sorted[key] = canonicalizeJson(entry);
+  }
+  return sorted;
+}
+
+function isRunningJobPoll(event: ToolResultLike): boolean {
+  const toolName = (event.toolName ?? "").trim();
+  if (toolName === "jobs") return true;
+  const input = asRecord(event.input);
+  if (toolName === "web_fetch" && typeof input?.urls === "string" && /^\s*crawl\s*[-:]/i.test(input.urls)) {
+    return true;
+  }
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (!container) continue;
+    if (container.status === "running" || container.crawlStatus === "running" || container.running === true) {
+      return true;
+    }
+    if (typeof container.jobId === "string" && container.status !== "completed" && container.status !== "failed") {
+      return true;
+    }
+  }
+  const text = extractResultText(event.content);
+  if (/\b(?:job|crawl)[-_:]?\d+\b[^\n]*\brunning\b/i.test(text)) return true;
+  return false;
+}
+
+function duplicateCallSignature(event: ToolResultLike): string | null {
+  const toolName = (event.toolName ?? "").trim();
+  if (!toolName) return null;
+  const canonicalArgs = JSON.stringify(canonicalizeJson(event.input ?? {}));
+  const text = extractResultText(event.content).trim();
+  const structured = event.structuredContent !== undefined
+    ? JSON.stringify(canonicalizeJson(event.structuredContent))
+    : "";
+  const resultDigest = createHash("sha256")
+    .update(`${Boolean(event.isError)}\0${text}\0${structured}`)
+    .digest("hex");
+  return createHash("sha256")
+    .update(`${toolName}\0${canonicalArgs}\0${resultDigest}`)
+    .digest("hex");
+}
+
+/** Zero-false-positive 3-turn identical no-evidence duplicate-call detector.
+ *  Fires ONLY when 3 consecutive tool calls invoke the exact same normalized
+ *  toolName + canonicalArgs + resultDigest with zero new evidence and no running job. */
+export function createDuplicateSpinTracker(threshold = 3) {
+  let lastSignature: string | null = null;
+  let streak = 0;
+
+  return {
+    reset() {
+      lastSignature = null;
+      streak = 0;
+    },
+    observeToolResult(event: ToolResultLike): DuplicateSpinTrigger | null {
+      if (isRunningJobPoll(event)) {
+        lastSignature = null;
+        streak = 0;
+        return null;
+      }
+      const sig = duplicateCallSignature(event);
+      if (!sig) {
+        lastSignature = null;
+        streak = 0;
+        return null;
+      }
+      if (sig === lastSignature) {
+        streak += 1;
+      } else {
+        lastSignature = sig;
+        streak = 1;
+      }
+      if (streak >= threshold) {
+        const count = streak;
+        const toolName = (event.toolName ?? "unknown").trim();
+        lastSignature = null;
+        streak = 0;
+        return {
+          reason: "identical-no-evidence-loop",
+          toolName,
+          count,
+          detail: `${toolName} repeated ${count} consecutive times with identical args and identical output`,
+        };
+      }
+      return null;
+    },
+  };
 }

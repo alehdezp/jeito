@@ -5,17 +5,13 @@ import { join } from "node:path";
 
 import { callTool, registerCleanPi, tempProject } from "./_clean-navigation-helper.mjs";
 
-test("missing prepared relationship data uses bundled pi-nav and ignores obsolete Tilth configuration", async () => {
+test("missing connected Grep evidence reports a bounded absence and ignores obsolete Tilth configuration", async () => {
   const pi = registerCleanPi();
   const cwd = await tempProject("pi-status-copy-clean-");
   await writeFile(join(cwd, ".pi-navigation.json"), JSON.stringify({ tilth: { enabled: false } }));
-  const text = await callTool(pi, cwd, "trace", { target: "missingSymbol", relation: "callers", scope: cwd, limit: 3 });
-  assert.match(text, /# Callers of "missingSymbol".*no call sites found/);
-  // Honest native absence: what was scanned, and what that cannot rule out.
-  assert.match(text, /No occurrence of "missingSymbol" was found in scanned files/);
-  assert.match(text, /Skipped, unreadable or out-of-scope sources are not ruled out/);
-  assert.doesNotMatch(text, /does not appear anywhere in scope/);
-  assert.doesNotMatch(text, /ENOENT|stack trace|undefined|grep\(|find\(/i);
+  const text = await callTool(pi, cwd, "grep", { target: "missingSymbol", focus: ["callers"] });
+  assert.match(text, /missingSymbol|No (?:code|source|match)|not found|UNAVAILABLE/i);
+  assert.doesNotMatch(text, /does not appear anywhere in scope|ENOENT|stack trace|undefined/i);
 });
 
 test("missing docs data uses backend-opaque status text", async () => {

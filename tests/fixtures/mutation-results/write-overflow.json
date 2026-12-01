@@ -1,0 +1,351 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[created-big.txt#861F48A4]\nCreated created-big.txt (1278 bytes).\nSyntax: no advisory returned (not a complete diagnostic check).\nSupplemental preview follows only when it fits. A hash alone does not authorize unseen source rows.\n\n1:export const value1 = 1;\n2:export const value2 = 2;\n3:export const value3 = 3;\n4:export const value4 = 4;\n5:export const value5 = 5;\n6:export const value6 = 6;\n7:export const value7 = 7;\n8:export const value8 = 8;\n9:export const value9 = 9;\n10:export const value10 = 10;\n11:export const value11 = 11;\n12:export const value12 = 12;\n13:export const value13 = 13;\n14:export const value14 = 14;\n15:export const value15 = 15;\n16:export const value16 = 16;\n17:export const value17 = 17;\n18:export const value18 = 18;\n19:export const value19 = 19;\n20:export const value20 = 20;\n21:export const value21 = 21;\n22:export const value22 = 22;\n23:export const value23 = 23;\n24:export const value24 = 24;\n25:export const value25 = 25;\n26:export const value26 = 26;\n27:export const value27 = 27;\n28:export const value28 = 28;\n29:export const value29 = 29;\n30:export const value30 = 30;\n31:export const value31 = 31;\n32:export const value32 = 32;\n33:export const value33 = 33;\n34:export const value34 = 34;\n35:export const value35 = 35;\n36:export const value36 = 36;\n37:export const value37 = 37;\n38:export const value38 = 38;\n39:export const value39 = 39;\n40:export const value40 = 40;"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "created-big.txt",
+    "operation": "create",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 0,
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 48
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     },
+     "after": {
+      "length": 1278,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 48,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [],
+       "newRows": [
+        "export const value1 = 1;",
+        "export const value2 = 2;",
+        "export const value3 = 3;",
+        "export const value4 = 4;",
+        "export const value5 = 5;",
+        "export const value6 = 6;",
+        "export const value7 = 7;",
+        "export const value8 = 8;",
+        "export const value9 = 9;",
+        "export const value10 = 10;",
+        "export const value11 = 11;",
+        "export const value12 = 12;",
+        "export const value13 = 13;",
+        "export const value14 = 14;",
+        "export const value15 = 15;",
+        "export const value16 = 16;",
+        "export const value17 = 17;",
+        "export const value18 = 18;",
+        "export const value19 = 19;",
+        "export const value20 = 20;",
+        "export const value21 = 21;",
+        "export const value22 = 22;",
+        "export const value23 = 23;",
+        "export const value24 = 24;",
+        "export const value25 = 25;",
+        "export const value26 = 26;",
+        "export const value27 = 27;",
+        "export const value28 = 28;",
+        "export const value29 = 29;",
+        "export const value30 = 30;",
+        "export const value31 = 31;",
+        "export const value32 = 32;",
+        "export const value33 = 33;",
+        "export const value34 = 34;",
+        "export const value35 = 35;",
+        "export const value36 = 36;",
+        "export const value37 = 37;",
+        "export const value38 = 38;",
+        "export const value39 = 39;",
+        "export const value40 = 40;",
+        "export const value41 = 41;",
+        "export const value42 = 42;",
+        "export const value43 = 43;",
+        "export const value44 = 44;",
+        "export const value45 = 45;",
+        "export const value46 = 46;",
+        "export const value47 = 47;",
+        "export const value48 = 48;"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "export const value1 = 1;"
+      },
+      {
+       "line": 2,
+       "text": "export const value2 = 2;"
+      },
+      {
+       "line": 3,
+       "text": "export const value3 = 3;"
+      },
+      {
+       "line": 4,
+       "text": "export const value4 = 4;"
+      },
+      {
+       "line": 5,
+       "text": "export const value5 = 5;"
+      },
+      {
+       "line": 6,
+       "text": "export const value6 = 6;"
+      },
+      {
+       "line": 7,
+       "text": "export const value7 = 7;"
+      },
+      {
+       "line": 8,
+       "text": "export const value8 = 8;"
+      },
+      {
+       "line": 9,
+       "text": "export const value9 = 9;"
+      },
+      {
+       "line": 10,
+       "text": "export const value10 = 10;"
+      },
+      {
+       "line": 11,
+       "text": "export const value11 = 11;"
+      },
+      {
+       "line": 12,
+       "text": "export const value12 = 12;"
+      },
+      {
+       "line": 13,
+       "text": "export const value13 = 13;"
+      },
+      {
+       "line": 14,
+       "text": "export const value14 = 14;"
+      },
+      {
+       "line": 15,
+       "text": "export const value15 = 15;"
+      },
+      {
+       "line": 16,
+       "text": "export const value16 = 16;"
+      },
+      {
+       "line": 17,
+       "text": "export const value17 = 17;"
+      },
+      {
+       "line": 18,
+       "text": "export const value18 = 18;"
+      },
+      {
+       "line": 19,
+       "text": "export const value19 = 19;"
+      },
+      {
+       "line": 20,
+       "text": "export const value20 = 20;"
+      },
+      {
+       "line": 21,
+       "text": "export const value21 = 21;"
+      },
+      {
+       "line": 22,
+       "text": "export const value22 = 22;"
+      },
+      {
+       "line": 23,
+       "text": "export const value23 = 23;"
+      },
+      {
+       "line": 24,
+       "text": "export const value24 = 24;"
+      },
+      {
+       "line": 25,
+       "text": "export const value25 = 25;"
+      },
+      {
+       "line": 26,
+       "text": "export const value26 = 26;"
+      },
+      {
+       "line": 27,
+       "text": "export const value27 = 27;"
+      },
+      {
+       "line": 28,
+       "text": "export const value28 = 28;"
+      },
+      {
+       "line": 29,
+       "text": "export const value29 = 29;"
+      },
+      {
+       "line": 30,
+       "text": "export const value30 = 30;"
+      },
+      {
+       "line": 31,
+       "text": "export const value31 = 31;"
+      },
+      {
+       "line": 32,
+       "text": "export const value32 = 32;"
+      },
+      {
+       "line": 33,
+       "text": "export const value33 = 33;"
+      },
+      {
+       "line": 34,
+       "text": "export const value34 = 34;"
+      },
+      {
+       "line": 35,
+       "text": "export const value35 = 35;"
+      },
+      {
+       "line": 36,
+       "text": "export const value36 = 36;"
+      },
+      {
+       "line": 37,
+       "text": "export const value37 = 37;"
+      },
+      {
+       "line": 38,
+       "text": "export const value38 = 38;"
+      },
+      {
+       "line": 39,
+       "text": "export const value39 = 39;"
+      },
+      {
+       "line": 40,
+       "text": "export const value40 = 40;"
+      },
+      {
+       "line": 41,
+       "text": "export const value41 = 41;"
+      },
+      {
+       "line": 42,
+       "text": "export const value42 = 42;"
+      },
+      {
+       "line": 43,
+       "text": "export const value43 = 43;"
+      },
+      {
+       "line": 44,
+       "text": "export const value44 = 44;"
+      },
+      {
+       "line": 45,
+       "text": "export const value45 = 45;"
+      },
+      {
+       "line": 46,
+       "text": "export const value46 = 46;"
+      },
+      {
+       "line": 47,
+       "text": "export const value47 = 47;"
+      },
+      {
+       "line": 48,
+       "text": "export const value48 = 48;"
+      }
+     ],
+     "writtenRetained": 48,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 48,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 48,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "hash": "861F48A4"
+   }
+  ],
+  "changedPaths": [
+   "created-big.txt"
+  ],
+  "refreshPaths": [
+   "created-big.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

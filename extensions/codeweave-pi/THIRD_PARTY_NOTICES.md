@@ -1,15 +1,14 @@
 ---
 title: "Third-party notices for jeito codeweave-pi"
-description: "Licenses and provenance for oh-my-pi hashline, pi-tree-sitter, pi-lens, owned QMD fork, and node-llama-cpp adapted or used by codeweave-pi."
+description: "Licenses and provenance for oh-my-pi hashline, pi-tree-sitter, npm runtime dependencies, and pi-nav Rust crates adapted or used by codeweave-pi."
 tags: [jeito-codeweave-pi, third-party-notices, licensing, provenance]
 created: 2026-07-25
-updated: 2026-07-27
+updated: "2026-12-01"
 status: active
 owns: "Third-party license and provenance index for jeito codeweave-pi"
 audience: contributor
-related: [../../THIRD_PARTY_NOTICES.md, native/qmd/UPSTREAM.md, native/analysis/README.md]
+related: [../../THIRD_PARTY_NOTICES.md, native/pi-nav/UPSTREAM.md]
 ---
-
 # Third-party notices
 
 ## oh-my-pi hashline
@@ -36,6 +35,11 @@ The original MIT license is available in the pinned checkout at
 Node runtime, stricter seen-line provenance, and active-file recovery/revalidation
 model; it does not claim an unmodified upstream integration.
 
+Departure from upstream recovery: unchanged-line remapping accepts anchors
+that share a zero offset. Upstream `recovery.ts:290-293` refuses that case;
+codeweave-pi accepts it so an older hash still targets rows that a later change
+did not move.
+
 ## pi-tree-sitter validation subset
 
 The post-commit syntax diagnostic collector adapts the validation-only
@@ -52,24 +56,23 @@ post-commit advisory semantics; it does not import pi-tree-sitter's extension
 hook, pre-write gate, delimiter fallback, downloader, or edit schema. The EPL
 2.0 license is reproduced at `vendor/pi-tree-sitter/LICENSE`.
 
-## pi-lens LSP subpaths
+## Runtime npm dependencies
 
-jeito codeweave-pi depends on `pi-lens` 3.8.70, npm gitHead
-`0a04bccf628b282d4083adecfb6b9652de744ba4`, and imports only its standalone
-`dist/clients/lsp/index.js` and `dist/clients/lsp/config.js` runtime seams for
-primary-server discovery, lifecycle, warmup, grouping, and diagnostics.
+`extensions/codeweave-pi/package.json` declares three production JavaScript dependencies:
 
-Copyright: pi-lens contributors  
-License: MIT (included in the installed npm package)
+- `diff` (`9.0.0`, BSD-3-Clause) — line and structured diff computation.
+- `js-tiktoken` (`1.0.21`, MIT) — deterministic `o200k_base` reference token accounting.
+- `yaml` (`2.9.0`, ISC) — frontmatter and configuration parsing.
 
-The full extension entrypoint and its public tools, formatting, autofix,
-auxiliary scanners, navigation, context injection, and background scans are
-not loaded by jeito-codeweave-pi.
+Earlier V3/V4 dependencies (`pi-lens`, the vendored `@tobilu/qmd` fork, `node-llama-cpp`, and mandatory Gemma/Qwen GGUF weights) were removed in V5. `docs_search` now runs zero-key local BM25F/FTS5 retrieval over Node's built-in `node:sqlite`.
 
-## Owned QMD fork and local inference runtime
+## Native `pi-nav` Rust crate dependencies
 
-jeito codeweave-pi vendors an owned fork of [`@tobilu/qmd`](https://github.com/tobi/qmd) 2.5.3 at commit `53232770867ccb16538c2c6034e7d891dffc9ce3`. QMD is MIT licensed; the license and exact fork delta are recorded at [`native/qmd/LICENSE`](native/qmd/LICENSE) and [`native/qmd/UPSTREAM.md`](native/qmd/UPSTREAM.md).
+The in-process N-API addon and CLI under [`native/pi-nav/`](native/pi-nav/UPSTREAM.md) are compiled from Rust source (`native/pi-nav/Cargo.toml`) using open-source crates including:
 
-Credential-free semantic document retrieval depends on [`node-llama-cpp`](https://github.com/withcatai/node-llama-cpp) 3.18.1 under the MIT license. npm installs its platform runtime as an ordinary codeweave-pi dependency; codeweave-pi never installs or invokes a global QMD command.
+- **Tree-sitter & language grammars** (`tree-sitter`, `tree-sitter-{rust,javascript,typescript,python,go,java,c,cpp,ruby,php,scala,c-sharp,swift,kotlin-ng,elixir,bash,md}`) — MIT / Apache-2.0.
+- **ripgrep search & walker libraries** (`grep-matcher`, `grep-regex`, `grep-searcher`, `ignore`, `globset`, `regex-syntax`, `memchr`) — Unlicense / MIT.
+- **Bundled SQLite & module resolution** (`rusqlite` with bundled SQLite — MIT / Public Domain; `oxc_resolver` — MIT; `napi` / `napi-derive` — MIT).
+- **Optional local semantic inference** (`model2vec-rs` `0.2.1`, local-only feature — MIT).
 
-The GGUF embedding and reranker files are downloaded only after explicit local-model approval and are not distributed by this repository. Their canonical sources are [`ggml-org/embeddinggemma-300M-GGUF`](https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF) and [`ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`](https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF); each model remains governed by its upstream terms.
+See [`native/pi-nav/UPSTREAM.md`](native/pi-nav/UPSTREAM.md) and [`native/pi-nav/Cargo.toml`](native/pi-nav/Cargo.toml) for complete upstream provenance and pinned crate versions.

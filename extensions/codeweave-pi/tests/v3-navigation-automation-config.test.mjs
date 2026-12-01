@@ -24,12 +24,9 @@ test("bundled automation defaults grant aggressive consent without selecting an 
   const loaded = loadNavigationAutomationConfig({ home, env: {} });
   assert.equal(loaded.exists, false);
   assert.equal(loaded.path, defaultAgentNavigationConfigPath(home));
-  // Selected policy: the bundled default is the Core + QMD stack. It selects no
-  // external prepared code runtime: `architecture` keeps only the host-owned Core
-  // consent surface and carries no preparation knobs, and `graph` is the value false
-  // rather than an object, so an explicit host `graph` object replaces it instead of
-  // deep-merging into a default disable.
-  assert.equal(loaded.config.backends.graph, false, "the bundled default selects no Graphify lane");
+  // Core + QMD are the bundled defaults. A legacy graph key may still exist on disk,
+  // but loading it never selects an extraction runtime or changes stored data.
+  assert.equal(loaded.config.backends.graph, undefined);
   assert.deepEqual(loaded.config.backends.architecture, {}, "the architecture lane is Core consent only; it carries no CRG preparation knobs");
   assert.equal(loaded.config.backends.crg, undefined, "the retired CRG backend id must not reappear in the bundled backends");
   assert.equal(loaded.config.automation.mode, "aggressive");
@@ -44,7 +41,7 @@ test("bundled automation defaults grant aggressive consent without selecting an 
   assert.equal(loaded.config.providers.defaultEmbeddingProvider, "openai");
   assert.equal(loaded.config.providers.secondaryEmbeddingProvider, "voyage");
   assert.equal(loaded.config.providers.defaultLLMProvider, "deepseek");
-  assert.deepEqual(Object.keys(loaded.config.backends).sort(), ["architecture", "docs", "graph"]);
+  assert.deepEqual(Object.keys(loaded.config.backends).sort(), ["architecture", "docs"]);
   assert.equal(loaded.config.backends.docs.maxAutomaticFiles, 300);
   assert.equal(loaded.config.backends.docs.primary, "qmd", "QMD stays a bundled default lane");
   assert.equal(loaded.config.storage.allowVisibleProjectDirs, true);
@@ -52,19 +49,17 @@ test("bundled automation defaults grant aggressive consent without selecting an 
 
   const policy = automationPolicyInput(loaded.config);
   assert.equal(decideAutomationPolicy(backendCapability("qmd"), "lexicalDocs", policy).policy, "auto_logged");
-  assert.equal(decideAutomationPolicy(backendCapability("graphify"), "update", policy).policy, "auto_logged");
+  assert.equal(decideAutomationPolicy(undefined, "deepExtract", policy).policy, "never_auto");
 });
 
-test("the opt-in full-stack preset still selects Graphify deep extraction", () => {
+test("the old full-stack preset now remains Core + QMD", () => {
   const policy = automationPolicyInput(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG);
   assert.equal(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG.automation.mode, "aggressive");
   assert.equal(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG.backends.architecture.primary, undefined, "the retired CRG code owner must not return through the full-stack preset");
   assert.equal(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG.backends.docs.mode, "hybridDocs");
-  assert.equal(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG.backends.graph.deepMode, "deepExtract");
-  assert.notEqual(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG.backends.graph, DEFAULT_NAVIGATION_AUTOMATION_CONFIG.backends.graph,
-    "the full-stack preset must not be the bundled default any more");
+  assert.equal(FULL_STACK_NAVIGATION_AUTOMATION_CONFIG.backends.graph, undefined);
   assert.equal(decideAutomationPolicy(backendCapability("qmd"), "hybridDocs", policy).policy, "auto_logged");
-  assert.equal(decideAutomationPolicy(backendCapability("graphify"), "deepExtract", policy).policy, "auto_logged");
+  assert.equal(decideAutomationPolicy(undefined, "deepExtract", policy).policy, "never_auto");
 });
 
 test("automation config loads global JSON via explicit path or environment override", async () => {
@@ -89,7 +84,7 @@ test("automation config loads global JSON via explicit path or environment overr
   assert.equal(loaded.config.backends.docs.mode, "hybridDocs");
 
   const policy = automationPolicyInput(loaded.config);
-  assert.equal(decideAutomationPolicy(backendCapability("graphify"), "update", policy).policy, "ask_first", "visible graphify-out writes require policy when disabled");
+  assert.equal(loaded.config.backends.graph, undefined);
 });
 
 test("automation config tilde paths expand against OS home option, not config file directory", async () => {
@@ -130,7 +125,7 @@ test("mergeAutomationConfig preserves defaults while allowing project or global 
   assert.deepEqual(merged.backends.architecture, {}, "merging a host graph must not reintroduce a CRG preparation default");
 });
 
-test("selected policy: an explicit host backend selection is preserved without inheriting a default disable", async () => {
+test("legacy host graph backend selection is diagnosed and ignored without changing valid Core and QMD policy", async () => {
   const home = await fixture();
   const configPath = join(home, "navigation-config.json");
   await writeFile(configPath, JSON.stringify({
@@ -141,10 +136,8 @@ test("selected policy: an explicit host backend selection is preserved without i
   }, null, 2));
 
   const loaded = loadNavigationAutomationConfig({ path: configPath, home, env: {} });
-  assert.equal(loaded.config.backends.graph.mode, "deepExtract");
-  assert.equal(loaded.config.backends.graph.provider, "deepseek");
-  assert.equal(loaded.config.backends.graph.model, "deepseek-v4-flash");
-  assert.equal(loaded.config.backends.graph.enabled, undefined, "an opted-in Graphify lane must not inherit an enabled:false default");
+  assert.equal(loaded.config.backends.graph, undefined);
+  assert.match(loaded.diagnostics.join("\n"), /retired Graphify/);
   assert.deepEqual(loaded.config.backends.architecture, { primary: "crg", mode: "embeddings" }, "a host architecture entry is preserved verbatim; retired CRG keys stay inert host data");
   assert.equal(loaded.config.backends.architecture.autoPrepare, undefined, "an opted-in architecture lane must not inherit autoPrepare:false");
   assert.equal(loaded.config.backends.docs.primary, "qmd", "unmentioned lanes keep following the bundled defaults");
@@ -161,7 +154,7 @@ test("selected policy: explicit disables survive the lean defaults", async () =>
   assert.equal(loaded.config.backends.architecture.enabled, false);
   assert.equal(loaded.config.backends.architecture.autoPrepare, false);
   assert.equal(loaded.config.backends.docs.enabled, false);
-  assert.equal(loaded.config.backends.graph, false);
+  assert.equal(loaded.config.backends.graph, undefined, "a retired graph disable is not a live lane");
 
   const wholePath = join(home, "whole-lane.json");
   await writeFile(wholePath, JSON.stringify({ backends: { architecture: false } }));
@@ -176,7 +169,7 @@ test("selected policy: unrelated host keys keep the lean bundled defaults", asyn
 
   const loaded = loadNavigationAutomationConfig({ path: configPath, home, env: {} });
   assert.deepEqual(loaded.config.providers.allowed, ["openai"]);
-  assert.equal(loaded.config.backends.graph, false);
+  assert.equal(loaded.config.backends.graph, undefined);
   assert.equal("primary" in loaded.config.backends.architecture, false);
 });
 
@@ -231,12 +224,13 @@ backends:
   assert.equal(loaded.config.providers.allowCloud, false, "quoted false must not become true");
   assert.equal(loaded.config.providers.allowLLM, true);
   assert.equal(loaded.config.providers.defaultLLMProvider, "deepseek");
-  assert.equal(loaded.config.backends.graph.mode, "deepExtract");
+  assert.equal(loaded.config.backends.graph, undefined);
   assert.equal(loaded.config.backends.docs.embeddingProvider, "openai");
   assert.equal("tilth" in loaded.config.backends, false);
   assert.equal("structural" in loaded.config.backends, false);
   assert.match(loaded.diagnostics.join("\n"), /obsolete backends\.tilth ignored/);
   assert.match(loaded.diagnostics.join("\n"), /backends\.structural ignored/);
+  assert.match(loaded.diagnostics.join("\n"), /retired Graphify/);
   assert.doesNotMatch(JSON.stringify(loaded.config), /yaml-(?:openai|deepseek|minimax|kimi)-secret/);
   assert.doesNotMatch(loaded.diagnostics.join("\n"), /yaml-(?:openai|deepseek|minimax|kimi)-secret/);
 
@@ -271,7 +265,7 @@ backends:
   assert.equal(loaded.config.backends.architecture.enabled, false, "explicit YAML architecture disable must survive load");
   assert.equal(loaded.config.backends.architecture.autoPrepare, false);
   assert.deepEqual(loaded.config.backends.architecture, { enabled: false, autoPrepare: false }, "the architecture lane carries Core consent only; no CRG preparation default is inherited");
-  assert.equal(loaded.config.backends.graph, false, "whole-lane graph false must survive load");
+  assert.equal(loaded.config.backends.graph, undefined, "retired Graphify stays absent even when disabled on disk");
   assert.equal(loaded.config.backends.docs.enabled, false);
   assert.equal(loaded.config.backends.docs.autoPrepare, false, "quoted false is a disable, not a truthy string");
   assert.equal(loaded.config.backends.docs.mode, "hybridDocs");
@@ -292,7 +286,7 @@ backends:
   assert.equal("autoPrepare" in loaded.config.backends.architecture, false);
   assert.equal("enabled" in loaded.config.backends.docs, false);
   assert.equal("autoPrepare" in loaded.config.backends.docs, false);
-  assert.equal(loaded.config.backends.graph, false, "an unmentioned graph lane keeps the bundled lean default");
+  assert.equal(loaded.config.backends.graph, undefined, "unmentioned retired graph lane is absent");
 });
 
 test("friendly YAML whole-lane false for architecture and docs is a disable, not an omission", async () => {

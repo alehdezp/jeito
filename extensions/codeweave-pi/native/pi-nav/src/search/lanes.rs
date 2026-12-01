@@ -26,13 +26,34 @@ pub(crate) struct StoredConnection {
     pub(crate) definition: Option<DeclarationCandidate>,
 }
 
+/// Non-call syntax identity survives live/prepared enrichment. A stored point
+/// without a supported parsed occurrence stays opaque; physical rows are not
+/// occurrence identities and cannot recover meaning or supporting imports.
+#[derive(Debug, Clone)]
+pub(crate) struct FunctionReference {
+    pub(crate) source: CallerMatch,
+    pub(crate) position: Option<usize>,
+    pub(crate) occurrence: Option<ReferenceOccurrence>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReferenceOccurrence {
+    pub(crate) value: std::ops::Range<usize>,
+    pub(crate) owner: Option<crate::tsjs_source::Identity>,
+    pub(crate) regions: Vec<(u32, u32)>,
+    pub(crate) property: bool,
+    /// Controls are retained whole rather than interpreting their effects.
+    pub(crate) whole_control: bool,
+    pub(crate) import: CallerMatch,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SymbolLanes {
     pub(crate) callers: Vec<CallerMatch>,
     pub(crate) test_callers: usize,
     pub(crate) callees: Vec<DeclarationCandidate>,
     pub(crate) connections: Vec<super::callees::CallConnection>,
-    pub(crate) function_references: Vec<CallerMatch>,
+    pub(crate) function_references: Vec<FunctionReference>,
     pub(crate) referenced_functions: Vec<DeclarationCandidate>,
     pub(crate) heuristic_definitions: Vec<DeclarationCandidate>,
     /// Captured contains edges: declaration membership, never an invocation.
@@ -74,6 +95,51 @@ pub(crate) struct LaneBundle {
     /// One isolated bundle per exact card, in SearchResult match order. Keeping
     /// these separate preserves distinct graph owners even on the same source line.
     pub(crate) prepared_cards: Vec<LaneBundle>,
+}
+
+fn merge_references(live: &mut Vec<FunctionReference>, captured: Vec<FunctionReference>) {
+    for reference in captured {
+        let duplicate = live.iter().any(|prior| {
+            if prior.source.path != reference.source.path || prior.source.content != reference.source.content { return false; }
+            match (&prior.occurrence, &reference.occurrence) {
+                (Some(left), Some(right)) => left.value == right.value && left.owner == right.owner,
+                (None, None) => prior.position == reference.position
+                    && prior.source.line == reference.source.line
+                    && prior.source.caller_range == reference.source.caller_range
+                    && prior.source.calling_function == reference.source.calling_function
+                    && prior.source.call_text.trim() == reference.source.call_text.trim(),
+                _ => false,
+            }
+        });
+        if !duplicate { live.push(reference); }
+    }
+    live.sort_by(|left, right| (&left.source.path, left.position, left.source.line)
+        .cmp(&(&right.source.path, right.position, right.source.line)));
+}
+
+fn merge_stored_connections(live: &mut Vec<StoredConnection>, captured: Vec<StoredConnection>) {
+    for connection in captured {
+        let duplicate = live.iter().any(|prior| {
+            let same_source = match (&prior.source, &connection.source) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    let rows = super::callers::merge_caller_rows(
+                        vec![(String::new(), left.clone())], vec![(String::new(), right.clone())]);
+                    rows.len() == 1 && left.content == right.content
+                }
+                _ => false,
+            };
+            let definition_key = |definition: &DeclarationCandidate| (
+                definition.file.clone(), definition.start_line, definition.end_line,
+                definition.name.clone(), definition.signature.clone(),
+                definition.declaration.as_ref().map(|declaration| declaration.region().id.clone()),
+            );
+            prior.kind == connection.kind && prior.heading == connection.heading && prior.note == connection.note
+                && same_source && prior.definition.as_ref().map(definition_key) == connection.definition.as_ref().map(definition_key)
+        });
+        // Distinct annotations/edges survive even when their source is shared.
+        if !duplicate { live.push(connection); }
+    }
 }
 
 impl LaneBundle {
@@ -129,14 +195,13 @@ impl LaneBundle {
             // the common renderer shares source rows without claiming two calls.
             live.connections.extend(evidence.connections);
             live.callees.extend(evidence.callees);
-            live.function_references
-                .extend(evidence.function_references);
+            merge_references(&mut live.function_references, evidence.function_references);
             live.referenced_functions
                 .extend(evidence.referenced_functions);
             live.heuristic_definitions
                 .extend(evidence.heuristic_definitions);
             live.member_definitions.extend(evidence.member_definitions);
-            live.stored_connections.extend(evidence.stored_connections);
+            merge_stored_connections(&mut live.stored_connections, evidence.stored_connections);
             live.connection_notes.extend(evidence.connection_notes);
             live.unresolved_callees.extend(evidence.unresolved_callees);
         }
@@ -180,13 +245,21 @@ impl LaneBundle {
 /// One caller walk serves the set. Duplicate names among selected cards cannot
 /// be assigned to one owner; even a unique card does not prove project-wide
 /// uniqueness or absence of lexical shadowing.
+#[cfg(test)]
 pub(crate) fn collect(
-    targets: &[&Match],
-    result: &SearchResult,
-    bloom: &crate::index::bloom::BloomFilterCache,
-    visibility: Visibility,
-    globs: &[String],
-    context: &OperationContext,
+    targets: &[&Match], result: &SearchResult, bloom: &crate::index::bloom::BloomFilterCache,
+    visibility: Visibility, globs: &[String], context: &OperationContext,
+) -> Result<LaneBundle, String> {
+    collect_with_requested_callers(targets, result, bloom, visibility, globs, context, false)
+}
+
+/// Only explicit caller emphasis opts source-backed test-file caller candidates
+/// into the existing lane. A carrier without precise syntax gets no assertion
+/// source credit; neither kind establishes target binding or test execution.
+pub(crate) fn collect_with_requested_callers(
+    targets: &[&Match], result: &SearchResult, bloom: &crate::index::bloom::BloomFilterCache,
+    visibility: Visibility, globs: &[String], context: &OperationContext,
+    requested_callers: bool,
 ) -> Result<LaneBundle, String> {
     let mut bundle = LaneBundle {
         complete: true,
@@ -235,16 +308,27 @@ pub(crate) fn collect(
                 if !unique_names.contains(name) {
                     continue;
                 }
-                alias_rows.extend(
-                    crate::search::bindings::find_alias_callers_batch_with_sources(
-                        &matched.path,
-                        std::slice::from_ref(name),
-                        caller_scope,
-                        &result.sources,
-                    )
-                    .into_iter()
-                    .map(|(_, caller)| (name.clone(), CallerMatch::from(caller))),
+                let evidence = crate::search::bindings::find_alias_relationships_batch_with_sources(
+                    &matched.path, std::slice::from_ref(name), caller_scope, &result.sources,
                 );
+                alias_rows.extend(evidence.callers.into_iter().map(|(_, caller)| (name.clone(), caller)));
+                let lanes = bundle.by_target.entry(target_key(matched)).or_default();
+                // Import association supplies candidates, not binding proof. Verify
+                // every retained carrier under the same current-source/admission owner.
+                for reference in evidence.references {
+                    match result.sources.read_text(&reference.source.path) {
+                        Ok(current) if current.as_str() == reference.source.content.as_str() => {
+                            merge_references(&mut lanes.function_references, vec![reference]);
+                        }
+                        _ => {
+                            bundle.complete = false;
+                            bundle.diagnostics.push(format!("{}: unavailable or changed during value-reference collection; carrier omitted", reference.source.path.display()));
+                        }
+                    }
+                }
+                let imports = evidence.imports.into_iter().filter(|connection| connection.source.as_ref().is_some_and(|source|
+                    lanes.function_references.iter().any(|reference| reference.source.path == source.path && reference.source.content == source.content))).collect();
+                merge_stored_connections(&mut lanes.stored_connections, imports);
             }
         }
 
@@ -271,7 +355,11 @@ pub(crate) fn collect(
             {
                 let lanes = bundle.by_target.entry(target_key(target)).or_default();
                 if crate::types::is_test_file(&caller.path) {
-                    lanes.test_callers += 1;
+                    if requested_callers {
+                        lanes.callers.push(caller.clone());
+                    } else {
+                        lanes.test_callers += 1;
+                    }
                 } else {
                     lanes.callers.push(caller.clone());
                 }

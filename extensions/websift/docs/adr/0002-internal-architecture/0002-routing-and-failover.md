@@ -3,7 +3,7 @@ title: "ADR 2.2 — Deterministic routing and bounded visible fallback"
 description: "Records operation/mode-aware provider selection, failure classification and recovery, explicit-provider behavior, visible attempt accounting, and the prohibition on hidden billable retries."
 tags: [jeito-websift, adr, routing, failover, billing, failure-classification]
 created: 2026-07-28
-updated: 2026-08-07
+updated: "2026-10-14 22Z"
 status: active
 adr_id: ADR-002.002
 adr_type: child
@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Provider selection, failure classification, and fallback policy"
 audience: contributor
 parent: docs/adr/0002-internal-architecture/README.md
@@ -26,11 +26,11 @@ related: [docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, 
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Decision
 
-Selection is deterministic code over capability metadata plus one accepted, evidence-dated URL preference table for known-URL fetch — **not** natural-language or topic regex classification. The model expresses `kind`/`depth`/`provider`; code owns availability, exact fetch-host preference, cost, failure class, circuit-breaking, and bounded fallback. Auto mode is the default; explicit provider choice is always honored.
+Selection is deterministic code over capability metadata plus one accepted, evidence-dated URL preference table for known-URL fetch — **not** natural-language or topic regex classification. Generic requests without `provider` use automatic ranking; enabled explicit providers bypass that ranking. Public tools first impose their own provider boundary: [ADR 1.3](../0001-product-and-evidence/0003-core-search-and-provider-specialists.md) pins search/answer methods, while [ADR 2.5](0005-webclaw-extraction-redesign.md) restricts public extraction to Webclaw/Tavily. Neither explicit selection nor configured priority overrides disabled-provider policy or public-stack membership.
 
 ## Auto selection (`src/routing.ts::selectProviders`)
 
@@ -38,21 +38,21 @@ Given an intent, build the candidate set in this order:
 
 1. **Operation** — adapters whose `operations` include the intent.
 2. **Mode/filter capability** — fetch modes must appear in `capability.modes`; search kinds and filters must appear in their capability metadata. A page-only adapter is never attempted for `site` or `map`.
-3. **Credentials present** — drop adapters whose credential cannot be resolved (see [`0006`](0004-config-and-credentials.md)).
+3. **Availability and policy** — drop disabled adapters, unresolved required credentials, session-blocked authentication failures, and providers still in quota/rate-limit cooldown (credential precedence: [ADR 2.4](0004-config-and-credentials.md)).
 4. **Priority policy** — apply the configured order ([`0003`](../0005-provider-evaluation-and-guidance/0001-provider-capability-policy.md)).
-5. **Accepted fetch preference** — for page URLs matching the 2026-08-02 table below, move an eligible Tavily adapter to the front. Native remains first everywhere else.
+5. **Accepted fetch preference** — for page URLs matching the 2026-08-02 table below, move an eligible Tavily adapter to the front. Under the current public defaults, Webclaw remains first elsewhere; custom priority still controls ordinary ordering.
 
 Then run **first-fit**: try the top candidate; fall back only on an eligible failure class (below). Never fan out implicitly.
 
 ### Tavily-preferred known-URL research families
 
-`src/routing.ts` holds exact host/path rules for OpenAI News/Index, Anthropic News, Hugging Face Papers, TechCrunch, LinkedIn company posts, Juejin, 36Kr, YourStory, WSJ AI, Ars AI, GitHub Trending, Bloomberg Technology, Bilibili home/AI lists, Inc42 root, and Economic Times Technology. These routes came from the fixed 37-source comparison and explicit `alehdezp` acceptance. Path-specific rules prevent the table from taking PDFs, videos, code, or unrelated pages away from stronger Native handlers. Tavily must still be enabled and credentialed; otherwise ordinary candidate selection continues without it.
+`src/routing.ts` holds exact host/path rules for OpenAI News/Index, Anthropic News, Hugging Face Papers, TechCrunch, LinkedIn company posts, Juejin, 36Kr, YourStory, WSJ AI, Ars AI, GitHub Trending, Bloomberg Technology, Bilibili home/AI lists, Inc42 root, and Economic Times Technology. These routes came from the fixed 37-source comparison and explicit `apadron` acceptance. Path-specific rules keep the preference within those research pages. Tavily must still be enabled and credentialed; otherwise ordinary candidate selection continues without it.
 
 ## Explicit provider
 
-If `provider` is set, that adapter is used exactly. **No auto-fallback** unless
-`fallbackOnExplicit:true`. A failure on an explicit provider is returned as-is.
-This guarantees "choosing the provider is always the agent's option."
+If `provider` is set, that enabled adapter is used exactly. `providers.<id>.enabled: false` takes precedence over an explicit choice, including anonymous providers: return `policy` before any dispatch, with enablement guidance rather than a missing-key diagnosis. The explicit choice bypasses automatic ranking, not the operator's egress policy.
+
+There is **no auto-fallback** unless `fallbackOnExplicit:true`. A failure on an explicit provider is returned as-is. Exhausted automatic or opted-in fallback also preserves the final provider's failure class, message, `retryAfterMs` and `advice`, with the complete bounded `attempts[]`; rebuilding a generic terminal error would lose the caller's safe retry instructions. Credentials are redacted before these fields leave routing.
 
 ## Loud failure classes (`src/failures.ts::classifyHttpFailure` and `mapFetchFailure`)
 
@@ -123,7 +123,7 @@ Every result carries `attempts[]`: provider, operation, status, duration,
 - First-fit keeps cost/latency low and prevents silent billable fan-out.
 - Evidence-backed host/path preference avoids knowingly returning thin Native shells on common research sources.
 - Loud failures make the doc-driven maintenance model work (breaks are detectable).
-- Explicit-override-always honors agent choice.
+- Enabled-only explicit selection honors caller choice without overriding configured provider disablement.
 - Disabling only credentialed adapters on `auth` avoids burning a bad provider key without converting one website's access policy into session-wide Native disablement.
 
 ## What would change this policy
@@ -139,7 +139,7 @@ Model-owned provider routing would hide availability and billing policy inside p
 
 ## Evidence and verification
 
-`src/routing.ts::selectProviders`, `src/routing.ts::runWithFallback`, and `src/failures.ts` are implemented with focused routing/failure proof. The connected fetch-routing trajectory proves a Tavily-preferred URL runs Tavily first, an ordinary Native `empty` result visibly falls back once, and an origin `auth` failure does not disable credential-free Native for the next URL. `tests/failures.test.mjs` proves HTTP 404/410 map to non-retryable `not_found`, 422 remains `invalid_input`, and fetch `empty` recovery no longer recommends search-only parameters. `tests/web-fetch.test.mjs` proves partial URL failures retain successful evidence and print operation-appropriate next actions. Public `web_fetch` mode proof still confirms page-only Native is excluded for `site`/`map`.
+`tests/routing.test.mjs` owns enabled-only selection (credentialed and anonymous), eligible bounded fallback, auth/cooldown behavior, and secret-safe terminal failure metadata. `tests/web-fetch.test.mjs` owns the public extraction allowlist, successful Tavily escalation, per-source failure preservation and caller-visible retry/advice propagation for single and batch reads. `tests/registration.test.mjs` proves a disabled Context7 makes zero mocked HTTP calls; `tests/provider-control.test.mjs` proves liveness likewise refuses disabled providers. Current extraction membership and direct Webclaw command guards belong to [ADR 2.5](0005-webclaw-extraction-redesign.md); earlier Native routing packets below are historical evidence, not the current fetch stack.
 
 ## History
 
@@ -150,3 +150,4 @@ Model-owned provider routing would hide availability and billing policy inside p
 - 2026-08-02: accepted the fixed-URL fetch comparison. Kept Native as general default, promoted Tavily basic for named research host/path families, enabled one visible fetch-empty fallback, calibrated thin Readability against the same page's Markdown, and limited auth circuit-breaking to adapters that own credentials.
 - 2026-08-07: added `quota` (3-agent council + coordinator, verified live): body-aware 4xx classification, fallback-eligible, top-up recovery, 5-minute self-healing cooldown. Operation-aware `empty` recovery stopped naming search knobs no public tool exposes; `fallbackOccurred` unified on `attempts.some(failed)`.
 - 2026-08-04: a live invalid GitHub repository exposed that 404 was incorrectly classified as caller `invalid_input` with schema-repair advice. Added non-fallback `not_found` for 404/410, operation-aware fetch recovery for timeout/network/empty, and per-URL next actions while preserving successful siblings.
+- 2026-10-14: fixed operator-policy bypass for explicit anonymous providers, preserved terminal retry/advice metadata, and tested both through public tools. Public extraction now enforces ADR 2.5's allowlist independently of internal adapter capabilities.

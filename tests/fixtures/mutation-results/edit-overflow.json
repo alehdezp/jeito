@@ -1,0 +1,485 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded big.ts: edit [big.ts#4B9C9863]; physical=landed\n  @2.1 accepted → lines 1-60\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nSyntax big.ts: no advisory returned (not a complete diagnostic check).\nRetry: no retained changes.\n\n[big.ts#4B9C9863]\nEdited big.ts: 1 operation, first changed line 1. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:export const value1 = 1; // replaced\n2:export const value2 = 2; // replaced\n3:export const value3 = 3; // replaced\n4:export const value4 = 4; // replaced\n5:export const value5 = 5; // replaced\n6:export const value6 = 6; // replaced\n7:export const value7 = 7; // replaced\n\nPost-edit coordinates under this hash:\n- REPLACE 1..60 → lines 1-60\n\n"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "big.ts",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 60
+      },
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 60
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "4B9C9863",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 1602,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 60,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 2322,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 60,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "export const value1 = 1;",
+        "export const value2 = 2;",
+        "export const value3 = 3;",
+        "export const value4 = 4;",
+        "export const value5 = 5;",
+        "export const value6 = 6;",
+        "export const value7 = 7;",
+        "export const value8 = 8;",
+        "export const value9 = 9;",
+        "export const value10 = 10;",
+        "export const value11 = 11;",
+        "export const value12 = 12;",
+        "export const value13 = 13;",
+        "export const value14 = 14;",
+        "export const value15 = 15;",
+        "export const value16 = 16;",
+        "export const value17 = 17;",
+        "export const value18 = 18;",
+        "export const value19 = 19;",
+        "export const value20 = 20;",
+        "export const value21 = 21;",
+        "export const value22 = 22;",
+        "export const value23 = 23;",
+        "export const value24 = 24;",
+        "export const value25 = 25;",
+        "export const value26 = 26;",
+        "export const value27 = 27;",
+        "export const value28 = 28;",
+        "export const value29 = 29;",
+        "export const value30 = 30;",
+        "export const value31 = 31;",
+        "export const value32 = 32;",
+        "export const value33 = 33;",
+        "export const value34 = 34;",
+        "export const value35 = 35;",
+        "export const value36 = 36;",
+        "export const value37 = 37;",
+        "export const value38 = 38;",
+        "export const value39 = 39;",
+        "export const value40 = 40;",
+        "export const value41 = 41;",
+        "export const value42 = 42;",
+        "export const value43 = 43;",
+        "export const value44 = 44;",
+        "export const value45 = 45;",
+        "export const value46 = 46;",
+        "export const value47 = 47;",
+        "export const value48 = 48;",
+        "export const value49 = 49;",
+        "export const value50 = 50;",
+        "export const value51 = 51;",
+        "export const value52 = 52;",
+        "export const value53 = 53;",
+        "export const value54 = 54;",
+        "export const value55 = 55;",
+        "export const value56 = 56;",
+        "export const value57 = 57;",
+        "export const value58 = 58;",
+        "export const value59 = 59;",
+        "export const value60 = 60;"
+       ],
+       "newRows": [
+        "export const value1 = 1; // replaced",
+        "export const value2 = 2; // replaced",
+        "export const value3 = 3; // replaced",
+        "export const value4 = 4; // replaced",
+        "export const value5 = 5; // replaced",
+        "export const value6 = 6; // replaced",
+        "export const value7 = 7; // replaced",
+        "export const value8 = 8; // replaced",
+        "export const value9 = 9; // replaced",
+        "export const value10 = 10; // replaced",
+        "export const value11 = 11; // replaced",
+        "export const value12 = 12; // replaced",
+        "export const value13 = 13; // replaced",
+        "export const value14 = 14; // replaced",
+        "export const value15 = 15; // replaced",
+        "export const value16 = 16; // replaced",
+        "export const value17 = 17; // replaced",
+        "export const value18 = 18; // replaced",
+        "export const value19 = 19; // replaced",
+        "export const value20 = 20; // replaced",
+        "export const value21 = 21; // replaced",
+        "export const value22 = 22; // replaced",
+        "export const value23 = 23; // replaced",
+        "export const value24 = 24; // replaced",
+        "export const value25 = 25; // replaced",
+        "export const value26 = 26; // replaced",
+        "export const value27 = 27; // replaced",
+        "export const value28 = 28; // replaced",
+        "export const value29 = 29; // replaced",
+        "export const value30 = 30; // replaced",
+        "export const value31 = 31; // replaced",
+        "export const value32 = 32; // replaced",
+        "export const value33 = 33; // replaced",
+        "export const value34 = 34; // replaced",
+        "export const value35 = 35; // replaced",
+        "export const value36 = 36; // replaced",
+        "export const value37 = 37; // replaced",
+        "export const value38 = 38; // replaced",
+        "export const value39 = 39; // replaced",
+        "export const value40 = 40; // replaced",
+        "export const value41 = 41; // replaced",
+        "export const value42 = 42; // replaced",
+        "export const value43 = 43; // replaced",
+        "export const value44 = 44; // replaced",
+        "export const value45 = 45; // replaced",
+        "export const value46 = 46; // replaced",
+        "export const value47 = 47; // replaced",
+        "export const value48 = 48; // replaced",
+        "export const value49 = 49; // replaced",
+        "export const value50 = 50; // replaced",
+        "export const value51 = 51; // replaced",
+        "export const value52 = 52; // replaced",
+        "export const value53 = 53; // replaced",
+        "export const value54 = 54; // replaced",
+        "export const value55 = 55; // replaced",
+        "export const value56 = 56; // replaced",
+        "export const value57 = 57; // replaced",
+        "export const value58 = 58; // replaced",
+        "export const value59 = 59; // replaced",
+        "export const value60 = 60; // replaced"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "export const value1 = 1; // replaced"
+      },
+      {
+       "line": 2,
+       "text": "export const value2 = 2; // replaced"
+      },
+      {
+       "line": 3,
+       "text": "export const value3 = 3; // replaced"
+      },
+      {
+       "line": 4,
+       "text": "export const value4 = 4; // replaced"
+      },
+      {
+       "line": 5,
+       "text": "export const value5 = 5; // replaced"
+      },
+      {
+       "line": 6,
+       "text": "export const value6 = 6; // replaced"
+      },
+      {
+       "line": 7,
+       "text": "export const value7 = 7; // replaced"
+      },
+      {
+       "line": 8,
+       "text": "export const value8 = 8; // replaced"
+      },
+      {
+       "line": 9,
+       "text": "export const value9 = 9; // replaced"
+      },
+      {
+       "line": 10,
+       "text": "export const value10 = 10; // replaced"
+      },
+      {
+       "line": 11,
+       "text": "export const value11 = 11; // replaced"
+      },
+      {
+       "line": 12,
+       "text": "export const value12 = 12; // replaced"
+      },
+      {
+       "line": 13,
+       "text": "export const value13 = 13; // replaced"
+      },
+      {
+       "line": 14,
+       "text": "export const value14 = 14; // replaced"
+      },
+      {
+       "line": 15,
+       "text": "export const value15 = 15; // replaced"
+      },
+      {
+       "line": 16,
+       "text": "export const value16 = 16; // replaced"
+      },
+      {
+       "line": 17,
+       "text": "export const value17 = 17; // replaced"
+      },
+      {
+       "line": 18,
+       "text": "export const value18 = 18; // replaced"
+      },
+      {
+       "line": 19,
+       "text": "export const value19 = 19; // replaced"
+      },
+      {
+       "line": 20,
+       "text": "export const value20 = 20; // replaced"
+      },
+      {
+       "line": 21,
+       "text": "export const value21 = 21; // replaced"
+      },
+      {
+       "line": 22,
+       "text": "export const value22 = 22; // replaced"
+      },
+      {
+       "line": 23,
+       "text": "export const value23 = 23; // replaced"
+      },
+      {
+       "line": 24,
+       "text": "export const value24 = 24; // replaced"
+      },
+      {
+       "line": 25,
+       "text": "export const value25 = 25; // replaced"
+      },
+      {
+       "line": 26,
+       "text": "export const value26 = 26; // replaced"
+      },
+      {
+       "line": 27,
+       "text": "export const value27 = 27; // replaced"
+      },
+      {
+       "line": 28,
+       "text": "export const value28 = 28; // replaced"
+      },
+      {
+       "line": 29,
+       "text": "export const value29 = 29; // replaced"
+      },
+      {
+       "line": 30,
+       "text": "export const value30 = 30; // replaced"
+      },
+      {
+       "line": 31,
+       "text": "export const value31 = 31; // replaced"
+      },
+      {
+       "line": 32,
+       "text": "export const value32 = 32; // replaced"
+      },
+      {
+       "line": 33,
+       "text": "export const value33 = 33; // replaced"
+      },
+      {
+       "line": 34,
+       "text": "export const value34 = 34; // replaced"
+      },
+      {
+       "line": 35,
+       "text": "export const value35 = 35; // replaced"
+      },
+      {
+       "line": 36,
+       "text": "export const value36 = 36; // replaced"
+      },
+      {
+       "line": 37,
+       "text": "export const value37 = 37; // replaced"
+      },
+      {
+       "line": 38,
+       "text": "export const value38 = 38; // replaced"
+      },
+      {
+       "line": 39,
+       "text": "export const value39 = 39; // replaced"
+      },
+      {
+       "line": 40,
+       "text": "export const value40 = 40; // replaced"
+      },
+      {
+       "line": 41,
+       "text": "export const value41 = 41; // replaced"
+      },
+      {
+       "line": 42,
+       "text": "export const value42 = 42; // replaced"
+      },
+      {
+       "line": 43,
+       "text": "export const value43 = 43; // replaced"
+      },
+      {
+       "line": 44,
+       "text": "export const value44 = 44; // replaced"
+      },
+      {
+       "line": 45,
+       "text": "export const value45 = 45; // replaced"
+      },
+      {
+       "line": 46,
+       "text": "export const value46 = 46; // replaced"
+      },
+      {
+       "line": 47,
+       "text": "export const value47 = 47; // replaced"
+      },
+      {
+       "line": 48,
+       "text": "export const value48 = 48; // replaced"
+      },
+      {
+       "line": 49,
+       "text": "export const value49 = 49; // replaced"
+      },
+      {
+       "line": 50,
+       "text": "export const value50 = 50; // replaced"
+      },
+      {
+       "line": 51,
+       "text": "export const value51 = 51; // replaced"
+      },
+      {
+       "line": 52,
+       "text": "export const value52 = 52; // replaced"
+      },
+      {
+       "line": 53,
+       "text": "export const value53 = 53; // replaced"
+      },
+      {
+       "line": 54,
+       "text": "export const value54 = 54; // replaced"
+      },
+      {
+       "line": 55,
+       "text": "export const value55 = 55; // replaced"
+      },
+      {
+       "line": 56,
+       "text": "export const value56 = 56; // replaced"
+      },
+      {
+       "line": 57,
+       "text": "export const value57 = 57; // replaced"
+      },
+      {
+       "line": 58,
+       "text": "export const value58 = 58; // replaced"
+      },
+      {
+       "line": 59,
+       "text": "export const value59 = 59; // replaced"
+      },
+      {
+       "line": 60,
+       "text": "export const value60 = 60; // replaced"
+      }
+     ],
+     "writtenRetained": 60,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 60,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 60,
+     "removed": 60,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "big.ts"
+  ],
+  "refreshPaths": [
+   "big.ts"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

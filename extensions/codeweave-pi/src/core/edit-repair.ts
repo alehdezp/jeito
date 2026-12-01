@@ -1,7 +1,9 @@
 import type { ConcreteHunk } from "./patch-parser.ts";
 import { splitLogicalLines } from "./text-normalize.ts";
+import { applyTargetIslands, compileTarget } from "./edit-target.ts";
 
-export interface RepairResult { hunks: ConcreteHunk[]; warnings: string[]; }
+/** `byHunk[i]` lists the actions applied to `hunks[i]`, for per-operation reporting. */
+export interface RepairResult { hunks: ConcreteHunk[]; warnings: string[]; byHunk: string[][]; }
 
 /**
  * Conservative adaptation of @oh-my-pi/hashline replacement-boundary repair.
@@ -29,11 +31,11 @@ export function repairConcreteHunks(text: string, hunks: readonly ConcreteHunk[]
       body = body.slice(1, -1);
       note("removed duplicated unchanged boundary lines");
     }
-    if (!actions.has(index) && balancesEqual(removed, body) && body.length > 1 && ((before !== undefined && body[0] === before && isStructuralBoundary(before)) || (after !== undefined && body.at(-1) === after && isStructuralBoundary(after)))) {
-      if (before !== undefined && body[0] === before) {
+    if (!actions.has(index) && balancesEqual(removed, body) && body.length > 1) {
+      if (before !== undefined && body[0] === before && isStructuralBoundary(before) && balancesEqual(removed, body.slice(1))) {
         body = body.slice(1);
         note("removed a balance-neutral duplicated leading boundary line");
-      } else if (after !== undefined && body.at(-1) === after) {
+      } else if (after !== undefined && body.at(-1) === after && isStructuralBoundary(after) && balancesEqual(removed, body.slice(0, -1))) {
         body = body.slice(0, -1);
         note("removed a balance-neutral duplicated trailing boundary line");
       }
@@ -52,10 +54,6 @@ export function repairConcreteHunks(text: string, hunks: readonly ConcreteHunk[]
       }
     }
 
-    if (body.length && after !== undefined && body.at(-1) === after && isStructuralCloser(after)) {
-      body = body.slice(0, -1);
-      note("removed duplicated surviving structural closer");
-    }
     if (actions.has(index) && body.length === 0) {
       throw new Error(`Edit rejected: ambiguous_boundary_repair; REPLACE ${hunk.start}..${hunk.end} would become an empty replacement after removing duplicated boundaries. Use DELETE explicitly if removal is intended.`);
     }
@@ -93,19 +91,27 @@ export function repairConcreteHunks(text: string, hunks: readonly ConcreteHunk[]
     if (target === undefined || anchor === undefined || !indentDeeper(leadingIndent(anchor), target)) continue;
     let landing = hunk.lineNumber;
     let crossed = 0;
+    let reachedTarget = false;
+    let prevCloserIndent: string | undefined;
     for (let line = hunk.lineNumber + 1; line <= source.length; line++) {
       const row = source[line - 1] ?? "";
       if (!row.trim()) continue;
       if (!isStructuralCloser(row)) break;
       const indent = leadingIndent(row);
-      if (!indent.startsWith(target) || targetedLines.has(line)) { landing = hunk.lineNumber; crossed = 0; break; }
+      if (!indent.startsWith(target) || targetedLines.has(line)) break;
+      if (prevCloserIndent !== undefined && !indentDeeper(prevCloserIndent, indent)) break;
+      prevCloserIndent = indent;
       landing = line;
       crossed++;
-      if (indent.length === target.length) break;
+      if (indent.length === target.length) {
+        reachedTarget = true;
+        break;
+      }
     }
-    if (crossed === 0) continue;
+    if (!reachedTarget || crossed === 0 || landing <= hunk.lineNumber) continue;
+    if (usesIdentifierDeclaredImmediatelyBelow(hunk.body, source, landing)) continue;
     repaired[index] = { ...hunk, lineNumber: landing };
-    actions.set(index, [`moved INSERT AFTER ${hunk.lineNumber} outward across ${crossed} structural closer line(s) to line ${landing}`]);
+    actions.set(index, [`moved after ${landing}, past ${crossed} closing line${crossed === 1 ? "" : "s"}`]);
   }
 
   const warnings = [...actions.entries()].map(([index, rows]) => {
@@ -113,7 +119,7 @@ export function repairConcreteHunks(text: string, hunks: readonly ConcreteHunk[]
     const target = hunk.kind === "replace" ? `REPLACE ${hunk.start}..${hunk.end}` : hunk.kind === "insert" ? `INSERT ${hunk.position.toUpperCase()}` : `DELETE ${hunk.start}..${hunk.end}`;
     return `Auto-repaired ${target}: ${unique(rows).join("; ")}.`;
   });
-  return { hunks: repaired, warnings };
+  return { hunks: repaired, warnings, byHunk: repaired.map((_, index) => unique(actions.get(index) ?? [])) };
 }
 
 function matchingTrailingPayload(body: readonly string[], source: readonly string[], endLine: number): number {
@@ -139,23 +145,26 @@ function matchingLeadingPayload(body: readonly string[], source: readonly string
 }
 
 function applyConcreteHunks(source: readonly string[], hunks: readonly ConcreteHunk[]): string[] {
-  const result = [...source];
-  const ordered = hunks.map((hunk, index) => ({ hunk, index, at: hunk.kind === "replace" || hunk.kind === "delete" ? hunk.start : hunk.position === "head" ? 0 : hunk.position === "tail" ? Number.MAX_SAFE_INTEGER : hunk.lineNumber }))
-    .sort((left, right) => right.at - left.at || right.index - left.index);
-  for (const { hunk } of ordered) {
-    if (hunk.kind === "replace") result.splice(hunk.start - 1, hunk.end - hunk.start + 1, ...hunk.body);
-    else if (hunk.kind === "delete") result.splice(hunk.start - 1, hunk.end - hunk.start + 1);
-    else if (hunk.position === "before") result.splice(hunk.lineNumber - 1, 0, ...hunk.body);
-    else if (hunk.position === "after") result.splice(hunk.lineNumber, 0, ...hunk.body);
-    else if (hunk.position === "head") result.splice(0, 0, ...hunk.body);
-    else result.splice(result.length, 0, ...hunk.body);
-  }
-  return result;
+  const islands = hunks.flatMap((hunk, operationIndex) => {
+    // Bounds and the synthetic trailing-row no-op belong to target admission,
+    // not repair. Such operands have no effect on delimiter simulation.
+    if (hunk.kind === "replace" || hunk.kind === "delete") {
+      if (hunk.start < 1 || hunk.end < hunk.start || hunk.end > source.length) return [];
+    } else if ("lineNumber" in hunk && (hunk.lineNumber < 1 || hunk.lineNumber > source.length)) return [];
+    return compileTarget(source, hunk, {
+      sectionIndex: 0, operationIndex, inputOrder: operationIndex, operationLine: hunk.line,
+    }).islands;
+  });
+  return applyTargetIslands(source, islands);
 }
 
 interface Balance { paren: number; bracket: number; brace: number; jsx: string[]; }
 function balancesEqual(a: readonly string[], b: readonly string[]): boolean { return equalBalance(balance(a), balance(b)); }
 function equalBalance(a: Balance, b: Balance): boolean { return a.paren === b.paren && a.bracket === b.bracket && a.brace === b.brace && a.jsx.join("\0") === b.jsx.join("\0"); }
+export function delimiterImbalance(lines: readonly string[]): number {
+  const b = balance(lines);
+  return Math.abs(b.paren) + Math.abs(b.bracket) + Math.abs(b.brace) + b.jsx.length;
+}
 
 function balance(lines: readonly string[]): Balance {
   const result: Balance = { paren: 0, bracket: 0, brace: 0, jsx: [] };
@@ -211,8 +220,37 @@ function indentDeeper(deeper: string, shallower: string): boolean { return deepe
 function isStructuralCloser(text: string): boolean {
   return /^\s*[)\]}]+[;,]?\s*$/.test(text) || /^\s*(?:<\/>|<\/[A-Za-z][\w.:-]*>|\/>)\s*[;,]?\s*$/.test(text);
 }
-function isStructuralBoundary(text: string): boolean {
+export function isStructuralBoundary(text: string): boolean {
   return isStructuralCloser(text) || /(?:\(|\{|\[|=>)\s*$/.test(text) || /^\s*<[A-Za-z][\w.:-]*(?:\s[^<>]*)?>\s*$/.test(text);
+}
+function isCommentOrBlankLine(text: string): boolean {
+  const t = text.trim();
+  return !t || t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("--");
+}
+function usesIdentifierDeclaredImmediatelyBelow(body: readonly string[], source: readonly string[], landingLine: number): boolean {
+  const declaredInBody = new Set<string>();
+  const usedReceivers = new Set<string>();
+  for (const row of body) {
+    if (isCommentOrBlankLine(row)) continue;
+    const bodyDecl = /^\s*(?:(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|([A-Za-z_$][A-Za-z0-9_$]*)\s*:=)/.exec(row);
+    const declared = bodyDecl?.[1] ?? bodyDecl?.[2];
+    if (declared) declaredInBody.add(declared);
+    for (const m of row.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\./g)) {
+      const ident = m[1]!;
+      if (!declaredInBody.has(ident)) usedReceivers.add(ident);
+    }
+  }
+  if (usedReceivers.size === 0) return false;
+  const union = [...usedReceivers].map(id => id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const declRe = new RegExp(`^\\s*(?:(?:const|let|var)\\s+(?:${union})\\b|(?:${union})\\s*:=)`);
+  let seenCodeLines = 0;
+  for (let line = landingLine + 1; line <= source.length && seenCodeLines < 3; line++) {
+    const row = source[line - 1] ?? "";
+    if (isCommentOrBlankLine(row)) continue;
+    seenCodeLines++;
+    if (declRe.test(row)) return true;
+  }
+  return false;
 }
 function clone(hunk: ConcreteHunk): ConcreteHunk { return hunk.kind === "insert" ? { ...hunk, body: [...hunk.body] } : hunk.kind === "replace" ? { ...hunk, body: [...hunk.body] } : { ...hunk }; }
 function unique(values: string[]): string[] { return [...new Set(values)]; }

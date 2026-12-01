@@ -111,7 +111,7 @@ fn projection_exact_identity_ambiguity_and_file_seeds_do_not_guess() {
 fn projection_relations_keep_direction_function_values_and_parallel_records() {
     let fixture = IndexedFixture::new();
     fixture.connection.execute_batch("INSERT INTO edges VALUES
-        (2,'Wanted','Unrelated','calls',1,0,'{}',NULL),
+        (2,'Wanted','Unrelated','calls',1,0,'{\"resolvedBy\":\"method-name-candidate\",\"extra\":\"SECRET_PAYLOAD\"}',NULL),
         (3,'Unrelated','Wanted','references',1,0,'{\"fnRef\":true}',NULL),
         (4,'Caller','Wanted','calls',1,27,'{}',NULL),
         (5,'Caller','Wanted','references',1,0,'{}',NULL);").unwrap();
@@ -119,11 +119,21 @@ fn projection_relations_keep_direction_function_values_and_parallel_records() {
     let edge_ids = incoming["edges"].as_array().unwrap().iter().map(|edge| edge["id"].as_i64().unwrap()).collect::<Vec<_>>();
     assert_eq!(edge_ids, [1,4,3]);
     assert_eq!(incoming["edges"][2]["functionReference"], true);
+    for edge in incoming["edges"].as_array().unwrap() {
+        assert_eq!(edge["targetBinding"], "unverified", "unknown indexed bases remain declaration candidates");
+    }
+    assert!(incoming["analysis"]["scope"].as_str().unwrap().contains("binding unverified"));
+    assert!(!incoming.to_string().contains("SECRET_PAYLOAD"));
     assert_eq!(incoming["edges"][0]["line"], 1);
     let outgoing = data(&fixture, "callees", "Wanted");
     assert_eq!(outgoing["edges"].as_array().unwrap().len(), 1);
     assert_eq!(outgoing["edges"][0]["id"], 2);
     assert_eq!(outgoing["edges"][0]["target"], "Unrelated");
+    assert_eq!(outgoing["edges"][0]["targetBinding"], "unverified");
+    assert!(outgoing["edges"][0].get("metadata").is_none());
+    let traversal = data(&fixture, "traverse", "Wanted");
+    assert_eq!(traversal["edges"].as_array().unwrap().iter().find(|edge| edge["id"] == 5).unwrap()["functionReference"], false);
+    assert!(traversal["edges"].as_array().unwrap().iter().find(|edge| edge["id"] == 5).unwrap().get("targetBinding").is_none(), "ordinary reference is not an invocation");
     // Invalid positions are withheld without deleting the relationship.
     fixture.connection.execute("UPDATE edges SET line=999 WHERE id=2", []).unwrap();
     let outgoing = data(&fixture, "callees", "Wanted");

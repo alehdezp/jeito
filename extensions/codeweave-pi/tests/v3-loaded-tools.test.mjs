@@ -8,7 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import jeitoCodeweavePiExtension from "../index.ts";
-import { extensionRuntimePaths, loadedRuntimeIdentity, setExtensionRuntimeRootForTests, setLoadedExtensionRootForTests } from "../src/core/owned-runtime.ts";
+import { loadedRuntimeIdentity, setLoadedExtensionRootForTests } from "../src/core/owned-runtime.ts";
 import { PI_NAV_GREP_CAPABILITIES, piNavArtifactPaths, resolvePiNavTarget } from "../src/core/pi-nav-native.ts";
 
 function makePi() {
@@ -38,7 +38,7 @@ test("loaded tools expose descriptions/parameters with at most one promptGuideli
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
   const names = pi.getAllTools().map(tool => tool.name).sort();
-  for (const name of ["explore", "trace", "docs_search", "read", "edit", "write", "diff", "grep", "find", "lsp_validate"]) {
+  for (const name of ["docs_search", "read", "edit", "write", "diff", "grep", "find", "lsp_validate"]) {
     assert.ok(names.includes(name), `${name} should load`);
     const tool = pi.tool(name);
     assert.ok(tool.description, `${name} should keep schema/tool description`);
@@ -54,15 +54,11 @@ test("loaded tools expose descriptions/parameters with at most one promptGuideli
   assert.equal(names.includes("context"), false);
   assert.equal(names.includes("code_context"), false, "unproven synthesis must remain internal rather than consume public tool surface");
   assert.equal(names.includes("docs"), false, "legacy docs action tool must remain absent");
-  assert.match(pi.tool("explore").description, /find the code behind a behavior/);
-  assert.match(pi.tool("trace").description, /one wiring question/);
+  assert.equal(names.includes("explore"), false, "retired Explore must not register");
+  assert.equal(names.includes("trace"), false, "retired Trace must not register");
   assert.match(pi.tool("docs_search").description, /search the project's documentation by meaning/i);
-  assert.match(pi.tool("explore").parameters.properties.query.description, /packet of exact things/);
-  assert.match(pi.tool("trace").parameters.properties.target.description, /exactly as the project knows it/);
   assert.match(pi.tool("lsp_validate").description, /LSP diagnostics/i);
   assert.match(pi.tool("read").description, /cat, plus selectors/i);
-  assert.ok(pi.tool("explore").promptGuidelines, "explore should carry non-obvious guidelines");
-  assert.ok(pi.tool("trace").promptGuidelines, "trace should carry non-obvious guidelines");
   assert.ok(pi.tool("docs_search").promptGuidelines, "docs_search should carry non-obvious guidelines");
   assert.ok(pi.tool("grep").promptGuidelines, "grep should carry non-obvious guidelines");
   assert.ok(pi.tool("read").promptGuidelines, "read should carry non-obvious guidelines");
@@ -71,6 +67,85 @@ test("loaded tools expose descriptions/parameters with at most one promptGuideli
   assert.equal(pi.tool("find").promptGuidelines, undefined, "find approves with no guidelines");
   assert.equal(pi.tool("ls").promptGuidelines, undefined, "ls approves with no guidelines");
   assert.equal(pi.tool("write").promptGuidelines, undefined, "write approves with no guidelines");
+});
+
+test("session startup uses the native static indicator only on supported interactive hosts", async () => {
+  for (const [mode, hasUI, supported, expected] of [
+    ["tui", true, true, 1], ["tui", true, false, 0],
+    ["print", false, true, 0], ["rpc", true, true, 0],
+  ]) {
+    const pi = makePi();
+    const stop = new Error("stop before tool activation and project setup");
+    pi.getActiveTools = () => { throw stop; };
+    const calls = [];
+    const ui = supported ? { setWorkingIndicator(options) { assert.equal(this, ui); calls.push(options); } } : {};
+    jeitoCodeweavePiExtension(pi);
+    const start = pi.handler("session_start");
+    for (const reason of ["startup", "reload"]) {
+      calls.length = 0;
+      await assert.rejects(start({ reason }, { mode, hasUI, ui }), error => error === stop);
+      assert.equal(calls.length, expected, `${mode}/${supported}/${reason}`);
+      if (expected) assert.deepEqual(calls[0], { frames: ["●"] });
+    }
+  }
+});
+
+test("session startup selects exactly the nine registered tools without dropping unrelated active tools", async () => {
+  const pi = makePi();
+  const stoppedBeforeSetup = new Error("stop after activation capture");
+  let selected;
+  pi.getActiveTools = () => ["external-tool", "grep"];
+  pi.setActiveTools = names => { selected = names; throw stoppedBeforeSetup; };
+  jeitoCodeweavePiExtension(pi);
+  await assert.rejects(pi.handler("session_start")({}, { cwd: process.cwd() }), error => error === stoppedBeforeSetup);
+  assert.deepEqual(selected, ["external-tool", "grep", "docs_search", "find", "ls", "read", "edit", "write", "diff", "lsp_validate"]);
+  assert.deepEqual(selected.filter(name => name !== "external-tool").sort(), pi.getAllTools().map(tool => tool.name).sort());
+  assert.equal(selected.includes("explore") || selected.includes("trace"), false);
+});
+
+test("owned error envelopes mark Pi tool results failed without discarding diagnostics", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-nav-result-status-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const ctx = { cwd: root, readOnly: true };
+  const rejected = await pi.tool("grep").execute("invalid", { pattern: "one", query: "two" }, undefined, undefined, ctx);
+  assert.equal(rejected.details.envelope.status, "error");
+  assert.doesNotMatch(rejected.content[0].text, /Use glob|known code:|Use output:'matches' for multiple targets/);
+  assert.match(rejected.content[0].text, /Choose the intended value/);
+  const failed = await pi.handler("tool_result")({ toolName: "grep", ...rejected, isError: false }, ctx);
+  assert.equal(failed?.isError, true, "Pi's result event, not an ignored return-property, owns the error flag");
+  assert.equal(failed.content, undefined, "keep the original actionable diagnostic");
+  assert.equal(failed.details, undefined, "keep the structured error envelope");
+  for (const status of ["success", "warning"]) {
+    const update = await pi.handler("tool_result")({ toolName: "grep", details: { envelope: { status } }, isError: false }, ctx);
+    assert.equal(update?.isError, undefined, "useful partial evidence must not be promoted to failure");
+  }
+  const foreign = await pi.handler("tool_result")({ toolName: "foreign", details: rejected.details, isError: false }, ctx);
+  assert.equal(foreign?.isError, undefined, "do not reinterpret another extension's result");
+  const thrown = await pi.handler("tool_result")({ toolName: "grep", details: { envelope: { status: "warning" } }, isError: true }, ctx);
+  assert.equal(thrown?.isError, undefined, "never clear a failure already reported by Pi");
+  assert.equal(existsSync(join(root, ".pi")), false);
+});
+
+test("Bash hints preserve typed results without adding hints to programmatic output", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-nav-bash-structured-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const hook = pi.handler("tool_result");
+  const content = [{ type: "text", text: "bash | FIRST" }];
+  for (const status of ["running", "completed", "failed"]) {
+    const structuredContent = { output: "FIRST", status, isError: status === "failed", ...(status === "running" ? { jobId: "job-1" } : { exitCode: status === "failed" ? 7 : 0 }) };
+    const result = await hook({ toolName: "bash", input: { command: "head -n 1 payload.ts" }, content, structuredContent, isError: structuredContent.isError }, { cwd: root, readOnly: true });
+    assert.strictEqual(result.structuredContent, structuredContent, "preserve the exact typed result, including running/failure state");
+    assert.strictEqual(result.content[0], content[0]);
+    assert.match(result.content.at(-1).text, /jeito hint/);
+    assert.equal(structuredContent.output, "FIRST");
+    assert.equal(result.isError, undefined, "the hint must not override execution status");
+  }
+  const legacy = await hook({ toolName: "bash", input: { command: "cat payload.ts" }, content }, { cwd: root, readOnly: true });
+  assert.equal(Object.hasOwn(legacy, "structuredContent"), false, "do not invent a typed result for legacy tools");
 });
 
 test("doctrine models compound reliability as evolving evidence, not single-tool routing", async () => {
@@ -117,23 +192,23 @@ test("before_agent_start leaves host doctrine ownership intact while adding only
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
 
-  const suppressed = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this repo about? read-only, no setup", systemPromptOptions: { selectedTools: ["explore", "trace", "docs_search"] } }, { cwd: root });
+  const suppressed = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this repo about? read-only, no setup", systemPromptOptions: { selectedTools: ["grep", "docs_search"] } }, { cwd: root });
   assert.match(suppressed.systemPrompt, /^base/);
   assert.match(suppressed.systemPrompt, /Navigation setup notice:/);
   assert.match(suppressed.systemPrompt, /registered prepared capabilities remain directly callable/);
   assert.doesNotMatch(suppressed.systemPrompt, /unavailable prepared capabilities|readiness preflight/i);
   assert.doesNotMatch(suppressed.systemPrompt, /Evidence Navigation Guidelines/);
 
-  const quiet = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "fix the typo in foo.ts", systemPromptOptions: { selectedTools: ["explore"] } }, { cwd: root });
+  const quiet = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "fix the typo in foo.ts", systemPromptOptions: { selectedTools: ["grep"] } }, { cwd: root });
   assert.equal(quiet, undefined);
 
-  const globalDoctrine = await pi.handler("before_agent_start")({ systemPrompt: "base\nPi Evidence Navigation Model", prompt: "fix the typo in foo.ts", systemPromptOptions: { selectedTools: ["explore"] } }, { cwd: root });
+  const globalDoctrine = await pi.handler("before_agent_start")({ systemPrompt: "base\nPi Evidence Navigation Model", prompt: "fix the typo in foo.ts", systemPromptOptions: { selectedTools: ["grep"] } }, { cwd: root });
   assert.equal(globalDoctrine, undefined);
   const noTools = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this repo about?", systemPromptOptions: { selectedTools: [] } }, { cwd: root });
   assert.equal(noTools, undefined);
 });
 
-test("a loaded package root that disappears is reported on the next prompt and cannot self-repair in process", async () => {
+test("changed or missing loaded source does not inject stop instructions or gate startup", async () => {
   const loadedRoot = await mkdtemp(join(tmpdir(), "pi-nav-loaded-root-"));
   await mkdir(join(loadedRoot, "native", "pi-nav"), { recursive: true });
   await writeFile(join(loadedRoot, "package.json"), JSON.stringify({ name: "fixture-codeweave-pi", version: "9.9.9" }));
@@ -144,6 +219,16 @@ test("a loaded package root that disappears is reported on the next prompt and c
     const beforeMove = loadedRuntimeIdentity();
     assert.equal(beforeMove.sourceExists, true);
     assert.equal(beforeMove.packageVersion, "9.9.9");
+    await writeFile(join(loadedRoot, "index.ts"), "export default function updated() {}\n");
+    assert.equal(loadedRuntimeIdentity().stale, true);
+    const editedPi = makePi();
+    jeitoCodeweavePiExtension(editedPi);
+    const notices = [];
+    const ctx = { cwd: process.cwd(), ui: { notify: message => notices.push(message) } };
+    const event = { systemPrompt: "base", prompt: "inspect this code", systemPromptOptions: { selectedTools: ["grep"] } };
+    for (let i = 0; i < 2; i++) assert.equal(await editedPi.handler("before_agent_start")(event, ctx), undefined);
+    assert.deepEqual(notices, [], "source drift must not emit a restart/setup warning");
+    assert.equal((await editedPi.handler("session_start")({ noSetup: true }, ctx)).status, "suppressed");
     await rm(loadedRoot, { recursive: true, force: true });
     const afterMove = loadedRuntimeIdentity();
     assert.equal(afterMove.sourceExists, false);
@@ -151,13 +236,13 @@ test("a loaded package root that disappears is reported on the next prompt and c
 
     const pi = makePi();
     jeitoCodeweavePiExtension(pi);
-    const prompt = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "inspect this code", systemPromptOptions: { selectedTools: ["explore"] } }, { cwd: process.cwd() });
-    assert.match(prompt.systemPrompt, /loaded codeweave-pi package root no longer exists/);
-    assert.match(prompt.systemPrompt, /stop Pi.*repair registration.*restart/i);
-    const session = await pi.handler("session_start")({}, { cwd: process.cwd() });
-    assert.equal(session.status, "loaded-runtime-stale");
+    const prompt = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "inspect this code", systemPromptOptions: { selectedTools: ["grep"] } }, { cwd: process.cwd() });
+    assert.equal(prompt, undefined);
+    const session = await pi.handler("session_start")({ noSetup: true }, { cwd: process.cwd() });
+    assert.equal(session.status, "suppressed", "consent, not source digests, governs startup");
   } finally {
     setLoadedExtensionRootForTests();
+    await rm(loadedRoot, { recursive: true, force: true });
   }
 });
 
@@ -179,12 +264,6 @@ test("aggressive session start remains startup-safe while first prompt cannot la
   const root = await mkdtemp(join(tmpdir(), "pi-nav-session-single-"));
   execFileSync("git", ["init", "-q", root]);
   await writeFile(join(root, "README.md"), "# Demo\n");
-  const runtime = join(root, ".runtime");
-  setExtensionRuntimeRootForTests(runtime);
-  const runtimePaths = extensionRuntimePaths();
-  await mkdir(join(runtime, "bin"), { recursive: true });
-  for (const file of [runtimePaths.python, runtimePaths.graphify]) await writeFile(file, "");
-  await writeFile(runtimePaths.ready, "ready\n");
   const configPath = join(root, "nav-config.json");
   const perfPath = join(root, "perf.jsonl");
   await writeFile(configPath, JSON.stringify({ automation: { mode: "aggressive", autoPrepareOnSessionStart: true, autoPrepareOnFirstBroadRequest: true } }));
@@ -200,7 +279,7 @@ test("aggressive session start remains startup-safe while first prompt cannot la
     jeitoCodeweavePiExtension(pi);
     started = await pi.handler("session_start")({}, { cwd: root });
     assert.equal(started.status, "started", JSON.stringify(started));
-    const broad = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this project about?", systemPromptOptions: { selectedTools: ["explore"] } }, { cwd: root });
+    const broad = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this project about?", systemPromptOptions: { selectedTools: ["grep"] } }, { cwd: root });
     assert.match(broad.systemPrompt, /prepare already running.*session_start/i);
     const events = (await readFile(perfPath, "utf8")).trim().split("\n").map(JSON.parse);
     const launch = events.find(event => event.kind === "lifecycle_launch" && event.trigger === "session_start");
@@ -213,20 +292,15 @@ test("aggressive session start remains startup-safe while first prompt cannot la
     if (oldConfig === undefined) delete process.env.PI_NAV_AUTOMATION_CONFIG; else process.env.PI_NAV_AUTOMATION_CONFIG = oldConfig;
     if (oldPerf === undefined) delete process.env.PI_NAV_PERF_LOG; else process.env.PI_NAV_PERF_LOG = oldPerf;
     if (oldTelemetry === undefined) delete process.env.PI_NAV_PERF_TELEMETRY; else process.env.PI_NAV_PERF_TELEMETRY = oldTelemetry;
-    setExtensionRuntimeRootForTests();
   }
 });
 
-test("loaded explore/trace return actionable invalid-call evidence after repeated registration", async () => {
+test("Grep remains registered after repeated extension loads; Explore and Trace do not return", () => {
   for (let i = 0; i < 3; i++) {
     const pi = makePi();
     jeitoCodeweavePiExtension(pi);
-    const explore = await pi.tool("explore").execute("x", { query: "q", path: ".", detail: "native" }, undefined, undefined, { cwd: process.cwd() });
-    const trace = await pi.tool("trace").execute("x", { target: "x", relation: "callers", path: ".", budget: 1 }, undefined, undefined, { cwd: process.cwd() });
-    assert.match(explore.content[0].text, /INVALID CALL: explore[\s\S]*(?:obsolete|unknown field)/i);
-    assert.match(trace.content[0].text, /INVALID CALL: trace[\s\S]*(?:obsolete|unknown field)/i);
-    assert.equal(explore.details.validation.kind, "tool-call-validation");
-    assert.equal(trace.details.validation.kind, "tool-call-validation");
+    assert.ok(pi.tool("grep"));
+    assert.equal(pi.getAllTools().some(tool => tool.name === "explore" || tool.name === "trace"), false);
   }
 });
 
@@ -246,7 +320,7 @@ test("first broad request starts bounded lifecycle prepare in the background", a
   try {
     const pi = makePi();
     jeitoCodeweavePiExtension(pi);
-    const result = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this project about?", systemPromptOptions: { selectedTools: ["explore"] } }, { cwd: root });
+    const result = await pi.handler("before_agent_start")({ systemPrompt: "base", prompt: "what is this project about?", systemPromptOptions: { selectedTools: ["grep"] } }, { cwd: root });
     assert.match(result.systemPrompt, /Navigation first-prompt readiness before local prepare: Nav:/);
     assert.match(result.systemPrompt, /Navigation lifecycle prepare: started by first_broad_request and not awaited for this turn/);
     assert.match(result.systemPrompt, /Audit log:/);

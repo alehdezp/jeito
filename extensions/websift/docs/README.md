@@ -1,3 +1,4 @@
+<!--
 ---
 title: "jeito websift documentation index"
 description: "Routes product, architecture, provider, research-guidance, operation, provenance, implementation, and execution questions to one current owner."
@@ -9,6 +10,7 @@ owns: "jeito websift documentation routing and cross-reference map"
 audience: mixed
 related: [README.md, docs/adr/README.md, docs/upstreams/README.md, docs/ROADMAP.md]
 ---
+-->
 
 # jeito websift documentation index
 

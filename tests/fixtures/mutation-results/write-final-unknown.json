@@ -1,0 +1,51 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Write failed: io-unknown.txt; phase=filesystem_write category=write_io; final state unconfirmed—inspect the path before continuing."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "error",
+  "files": [
+   {
+    "path": "io-unknown.txt",
+    "operation": "create",
+    "effect": "final-state-unconfirmed",
+    "status": "failed",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "unconfirmed",
+      "operationLine": 0
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "phase": "filesystem_write",
+    "reason": "write_io",
+    "message": "fixture io fault after write"
+   }
+  ],
+  "changedPaths": [],
+  "refreshPaths": [],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

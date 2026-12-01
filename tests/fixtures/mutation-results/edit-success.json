@@ -1,0 +1,270 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded session.ts: edit [session.ts#B35EFDFB]; physical=landed\n  @2.1 accepted → lines 2\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nlanded notes.md: edit [notes.md#DFFE63D5]; physical=landed\n  @5.1 accepted → lines 5\n  @7 skipped no_change\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nSyntax session.ts: no advisory returned (not a complete diagnostic check).\nSyntax notes.md: no advisory returned (not a complete diagnostic check).\nRetry: no retained changes.\n\n[notes.md#DFFE63D5]\nEdited notes.md: 2 operations, first changed line 2. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:---\n2:updated: \"2026-10-05 02Z\"\n3:---\n4:same\n5:same-changed\n6:same\n7:tail\n\nPost-edit coordinates under this hash:\n- REPLACE 5..5 → lines 5\n\n\n\n[session.ts#B35EFDFB]\nEdited session.ts: 1 operation, first changed line 2. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:export function refresh(token) {\n2:  return verifyAndRotate(token);\n3:}\n\nPost-edit coordinates under this hash:\n- REPLACE 2..2 → lines 2\n\n"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "session.ts",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 1,
+       "sourceEndIndex": 2
+      },
+      "coordinates": [
+       {
+        "start": 2,
+        "end": 2
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "B35EFDFB",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 59,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 3,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 68,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 3,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 2,
+       "newStart": 2,
+       "oldRows": [
+        "  return verify(token);"
+       ],
+       "newRows": [
+        "  return verifyAndRotate(token);"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 2,
+       "text": "  return verifyAndRotate(token);"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   },
+   {
+    "path": "notes.md",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 5,
+      "island": {
+       "sectionIndex": 4,
+       "operationIndex": 0,
+       "inputOrder": 5,
+       "operationLine": 5,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "4:0:0",
+       "sourceStartIndex": 4,
+       "sourceEndIndex": 5
+      },
+      "coordinates": [
+       {
+        "start": 5,
+        "end": 5
+       }
+      ]
+     },
+     {
+      "status": "skipped",
+      "application": "unchanged",
+      "operationLine": 7,
+      "reason": "no_change"
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": true,
+     "application": "applied",
+     "updated": "replaced",
+     "readmeWrapper": "none",
+     "spans": [
+      {
+       "kind": "replaced",
+       "start": 2,
+       "end": 2
+      }
+     ]
+    },
+    "hash": "DFFE63D5",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 54,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 7,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 62,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 7,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 3,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 2,
+       "newStart": 2,
+       "oldRows": [
+        "updated: \"1999-01-01 00Z\""
+       ],
+       "newRows": [
+        "updated: \"2026-10-05 02Z\""
+       ],
+       "attribution": "uncertain"
+      },
+      {
+       "oldStart": 5,
+       "newStart": 5,
+       "oldRows": [],
+       "newRows": [
+        "same-changed"
+       ],
+       "attribution": "uncertain"
+      },
+      {
+       "oldStart": 6,
+       "newStart": 7,
+       "oldRows": [
+        "same"
+       ],
+       "newRows": [],
+       "attribution": "uncertain"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 5,
+       "text": "same-changed"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 3,
+     "added": 2,
+     "removed": 2,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "session.ts",
+   "notes.md"
+  ],
+  "refreshPaths": [
+   "session.ts",
+   "notes.md"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

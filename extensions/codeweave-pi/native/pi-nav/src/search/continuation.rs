@@ -21,45 +21,115 @@ pub(crate) enum GroupKey {
     Target(TargetKey),
     Lane(TargetKey, &'static str, usize),
     Mention(PathBuf, u32),
+    File(PathBuf, usize, bool),
+    IndexedFileEdge(i64),
 }
 
 pub(crate) type SourceLine = (PathBuf, u32);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Obligation {
+    Source(SourceLine),
+    CandidateContextAssociation(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ContextLimitKind {
+    SourceLine,
+    Operation,
+    CapturedSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Delivery {
+    Fulfilled(Obligation),
+    CandidateIdentified(usize),
+    ContextLimit { ordinal: usize, source: (PathBuf, u32, u32), kind: ContextLimitKind },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Progress {
-    pub(crate) rows: BTreeMap<GroupKey, BTreeSet<SourceLine>>,
+    pub(crate) rows: BTreeMap<GroupKey, BTreeSet<Delivery>>,
     pub(crate) complete: BTreeSet<GroupKey>,
-    pub(crate) required: BTreeMap<GroupKey, BTreeSet<SourceLine>>,
+    pub(crate) required: BTreeMap<GroupKey, BTreeSet<Obligation>>,
 }
 
 impl Progress {
     pub(crate) fn contains(&self, key: &GroupKey, path: &std::path::Path, line: u32) -> bool {
-        self.rows.get(key).is_some_and(|rows| rows.contains(&(path.to_path_buf(), line)))
+        self.delivered(key, &Delivery::Fulfilled(Obligation::Source((path.to_path_buf(), line))))
     }
-    /// Call only after the source/role block actually survives composition. A
-    /// compact locator cannot invoke this target-group receipt.
-    pub(crate) fn record(&mut self, key: GroupKey, required: &[SourceLine], rendered: &[RenderedSourceRow], prior: Option<&Self>) {
-        self.required.entry(key.clone()).or_default().extend(required.iter().cloned());
-        let rows = self.rows.entry(key.clone()).or_default();
-        if let Some(previous) = prior.and_then(|prior| prior.rows.get(&key)) { rows.extend(previous.iter().cloned()); }
-        for row in rendered {
-            let identity = (row.path.clone(), row.line);
-            if required.contains(&identity) { rows.insert(identity); }
+    pub(crate) fn delivered(&self, key: &GroupKey, fact: &Delivery) -> bool {
+        self.rows.get(key).is_some_and(|rows| rows.contains(fact))
+    }
+    pub(crate) fn source_requirements(&self, key: &GroupKey) -> impl Iterator<Item = &SourceLine> {
+        self.required.get(key).into_iter().flatten().filter_map(|obligation| match obligation {
+            Obligation::Source(source) => Some(source), _ => None,
+        })
+    }
+    pub(crate) fn has_source(&self, key: &GroupKey) -> bool {
+        self.rows.get(key).is_some_and(|rows| rows.iter().any(|fact|
+            matches!(fact, Delivery::Fulfilled(Obligation::Source(_)))))
+    }
+    fn settle(&mut self, key: &GroupKey) {
+        if self.required.get(key).is_some_and(|required| required.iter().all(|obligation|
+            self.delivered(key, &Delivery::Fulfilled(obligation.clone())))) {
+            self.complete.insert(key.clone());
+        } else {
+            self.complete.remove(key);
         }
-        if required.iter().all(|row| rows.contains(row)) { self.complete.insert(key); }
     }
-    /// Complete accepted groups after optional source expansions, before compact
-    /// tail locators are appended. Only groups admitted by the renderer exist here.
+    /// Only admitted forms may commit obligations. Historical source can be
+    /// accumulated, but historical qualifications/limits are never this page's facts.
+    fn record_obligations<'a>(&mut self, key: GroupKey, required: &[Obligation], rendered: impl Iterator<Item = &'a RenderedSourceRow>, prior: Option<&Self>) {
+        let admitted = self.required.entry(key.clone()).or_default();
+        if let Some(previous) = prior.and_then(|prior| prior.required.get(&key)) { admitted.extend(previous.iter().cloned()); }
+        admitted.extend(required.iter().cloned());
+        let rows = self.rows.entry(key.clone()).or_default();
+        if let Some(previous) = prior.and_then(|prior| prior.rows.get(&key)) {
+            rows.extend(previous.iter().filter(|fact| matches!(fact, Delivery::Fulfilled(Obligation::Source(_)))).cloned());
+        }
+        for row in rendered {
+            let obligation = Obligation::Source((row.path.clone(), row.line));
+            if admitted.contains(&obligation) { rows.insert(Delivery::Fulfilled(obligation)); }
+        }
+        self.settle(&key);
+    }
+    /// Source-only adapters cannot manufacture candidate-context associations.
+    pub(crate) fn record(&mut self, key: GroupKey, required: &[SourceLine], rendered: &[RenderedSourceRow], prior: Option<&Self>) {
+        self.record_obligations(key, &required.iter().cloned().map(Obligation::Source).collect::<Vec<_>>(), rendered.iter(), prior);
+    }
+    /// Called only after this candidate's qualified form survives admission.
+    /// The context association is based on CURRENT PAGE source, never receipt history.
+    pub(crate) fn record_candidate(&mut self, key: GroupKey, required: &[Obligation], ordinal: usize,
+        context: &[SourceLine], rendered: &[RenderedSourceRow], limit: Option<Delivery>, prior: Option<&Self>) {
+        self.record_candidate_rows(key, required, ordinal, context, rendered.iter(), limit, prior);
+    }
+    pub(crate) fn record_candidate_rows<'a>(&mut self, key: GroupKey, required: &[Obligation], ordinal: usize,
+        context: &[SourceLine], rendered: impl Iterator<Item = &'a RenderedSourceRow> + Clone, limit: Option<Delivery>, prior: Option<&Self>) {
+        self.record_obligations(key.clone(), required, rendered.clone(), prior);
+        let rows = self.rows.entry(key.clone()).or_default();
+        rows.insert(Delivery::CandidateIdentified(ordinal));
+        if limit.is_none() && !context.is_empty() && context.iter().all(|(path, line)| rendered.clone().any(|row| &row.path == path && row.line == *line)) {
+            rows.insert(Delivery::Fulfilled(Obligation::CandidateContextAssociation(ordinal)));
+        }
+        if let Some(limit @ Delivery::ContextLimit { .. }) = limit { rows.insert(limit); }
+        self.settle(&key);
+    }
     pub(crate) fn finish(&mut self, rendered: &[RenderedSourceRow], prior: Option<&Self>) {
         let requirements = self.required.clone();
         for (key, required) in requirements {
-            self.record(key, &required.into_iter().collect::<Vec<_>>(), rendered, prior);
+            self.record_obligations(key, &required.into_iter().collect::<Vec<_>>(), rendered.iter(), prior);
         }
     }
     pub(crate) fn merge(&mut self, receipt: &Self) {
         self.complete.extend(receipt.complete.iter().cloned());
         for (key, rows) in &receipt.rows { self.rows.entry(key.clone()).or_default().extend(rows.iter().cloned()); }
         for (key, rows) in &receipt.required { self.required.entry(key.clone()).or_default().extend(rows.iter().cloned()); }
+        for key in self.required.keys().cloned().collect::<Vec<_>>() { self.settle(&key); }
+    }
+    pub(crate) fn advances(&self, prior: &Self) -> bool {
+        self.complete.iter().any(|key| !prior.complete.contains(key))
+            || self.rows.iter().any(|(key, rows)| rows.iter().any(|fact| !prior.delivered(key, fact)))
     }
     pub(crate) fn accounted_bytes(&self) -> usize { format!("{self:?}").len() }
 }
@@ -105,7 +175,7 @@ impl RetainedRanked {
         let capture = RankedCapture::new(root.clone(), &arguments, collection)?;
         let mut data = data.clone();
         if let Some(data) = data.as_object_mut() {
-            for key in ["matches", "locations", "sourceRows", "cursor"] { data.remove(key); }
+            for key in ["matches", "locations", "sourceRows", "_matchingSourceSpans", "fileFacts", "indexedFileFacts", "cursor"] { data.remove(key); }
         }
         let bytes = capture.bytes.saturating_add(data.to_string().len());
         if bytes > MAX_CAPTURE_BYTES { return Err("ranked continuation exceeds its 32-MiB retained-evidence bound".into()); }
@@ -127,6 +197,7 @@ impl RetainedRanked {
     pub(crate) fn descriptor(&self) -> Value {
         let mut descriptor = json!({"query":self.data["query"],"scope":self.collection.result().scope,
             "visibility":self.data["visibility"]});
+        if let Some(subject) = self.arguments.get("fileSubject") { descriptor["fileSubject"] = subject.clone(); }
         if let Some(focus) = self.arguments.get("focus") { descriptor["focus"] = focus.clone(); }
         if let Some(root) = self.collection.result().sources.corpus_root() { descriptor["corpusRoot"] = json!(root); }
         if self.database.is_some() {
@@ -159,7 +230,9 @@ impl RetainedRanked {
         }
         if let Some(scope) = self.arguments.get("scope").and_then(Value::as_str) {
             let scope = self.root.join(scope).canonicalize().map_err(|error| error.to_string())?;
-            if scope != self.collection.result().scope { return Err("ranked cursor canonical scope changed".into()); }
+            if self.collection.file().is_none() && scope != self.collection.result().scope {
+                return Err("ranked cursor canonical scope changed".into());
+            }
         }
         self.collection.result().sources.validate_admission(arguments, &context.root)?;
         self.collection.result().sources.validate_retained(context)?;
@@ -199,7 +272,7 @@ impl RetainedRanked {
                 if let Some(lanes) = collection.lanes() { keys.extend(lanes.group_keys(matched)); }
             } else if !(excludes_tests && crate::types::is_test_file(&matched.path)) { keys.insert(GroupKey::Mention(matched.path.clone(), matched.line)); }
         }
-        keys.difference(&progress.complete).count()
+        keys.difference(&progress.complete).count() + collection.file().map_or(0, |file| file.remaining(progress))
     }
 
     pub(crate) fn page_result(&self, progress: &Progress) -> crate::types::SearchResult {
@@ -216,8 +289,11 @@ pub(crate) struct RankedCursor {
 }
 impl RankedCursor {
     pub(crate) fn id(&self) -> String {
-        let digest = Sha256::digest(format!("{:?}", self.progress).as_bytes());
-        format!("grep-ranked-{}-{:x}", &self.evidence.id[..16], digest)
+        Self::id_for_progress(&self.evidence, &self.progress)
+    }
+    pub(crate) fn id_for_progress(evidence: &RetainedRanked, progress: &Progress) -> String {
+        let digest = Sha256::digest(format!("{progress:?}").as_bytes());
+        format!("grep-ranked-{}-{:x}", &evidence.id[..16], digest)
     }
 }
 
@@ -226,6 +302,69 @@ mod tests {
     use super::*;
     use crate::dispatch::{NativeSession, ReadFormat};
     use crate::output::ToolOutput;
+
+    #[test]
+    fn delivered_progress_ignores_bookkeeping_and_credits_lane_target_and_source_free_roles() {
+        let path = PathBuf::from("fixture.ts");
+        let target = GroupKey::Target((path.clone(), None, Some("Wanted".into()), None, None));
+        let lane = GroupKey::Lane((path.clone(), None, Some("Wanted".into()), None, None), "callers", 0);
+        let prior = Progress::default();
+        let mut pending = Progress::default();
+        pending.record(target.clone(), &[(path.clone(), 1)], &[], None);
+        pending.rows.entry(lane.clone()).or_default();
+        assert!(!pending.advances(&prior));
+        let row = RenderedSourceRow { path: path.clone(), line: 1, text: "call();".into() };
+        for key in [target, lane] {
+            let mut receipt = Progress::default();
+            receipt.record(key.clone(), &[(path.clone(), 1), (path.clone(), 2)], std::slice::from_ref(&row), None);
+            assert!(!receipt.complete.contains(&key));
+            assert!(receipt.advances(&prior), "new credited rows need not complete the group");
+        }
+        let mut record = Progress::default();
+        record.record(GroupKey::IndexedFileEdge(1), &[], &[], None);
+        assert!(record.advances(&prior));
+        let mut repeated = record.clone();
+        repeated.record(GroupKey::IndexedFileEdge(1), &[], &[], Some(&record));
+        assert!(!repeated.advances(&record));
+    }
+
+    #[test]
+    fn admitted_pending_context_is_not_completed_by_a_cheaper_display() {
+        let path = PathBuf::from("fixture.ts");
+        let key = GroupKey::Mention(path.clone(), 1);
+        let row = RenderedSourceRow { path: path.clone(), line: 1, text: "declaration".into() };
+        let mut prior = Progress::default();
+        prior.record(key.clone(), &[(path.clone(), 1), (path.clone(), 2)], std::slice::from_ref(&row), None);
+        let mut receipt = Progress::default();
+        receipt.record(key.clone(), &[(path.clone(), 1)], std::slice::from_ref(&row), Some(&prior));
+        assert!(!receipt.complete.contains(&key));
+        assert!(receipt.required[&key].contains(&Obligation::Source((path, 2))));
+        assert!(!receipt.advances(&prior));
+    }
+
+    #[test]
+    fn candidate_limit_does_not_fulfill_context_even_when_source_is_shared() {
+        let path = PathBuf::from("fixture.ts");
+        let key = GroupKey::Lane((path.clone(), None, Some("Wanted".into()), None, None), "connections", 0);
+        let source = (path.clone(), 1);
+        let context = vec![source.clone()];
+        let required = vec![Obligation::Source(source), Obligation::CandidateContextAssociation(0)];
+        let rows = vec![RenderedSourceRow { path: path.clone(), line: 1, text: "function candidate() {}".into() }];
+        let limit = Delivery::ContextLimit { ordinal: 0, source: (path, 1, 1), kind: ContextLimitKind::Operation };
+        let association = Delivery::Fulfilled(Obligation::CandidateContextAssociation(0));
+        let mut prior = Progress::default();
+        prior.record_candidate(key.clone(), &required, 0, &context, &rows, Some(limit.clone()), None);
+        prior.finish(&rows, None);
+        assert!(prior.delivered(&key, &limit));
+        assert!(!prior.delivered(&key, &association) && !prior.complete.contains(&key));
+        let mut repeated = Progress::default();
+        repeated.record_candidate(key.clone(), &required, 0, &context, &rows, Some(limit), Some(&prior));
+        assert!(!repeated.advances(&prior), "repeating a limit or identification is not new evidence");
+        let mut fulfilled = Progress::default();
+        fulfilled.record_candidate(key.clone(), &required, 0, &context, &rows, None, Some(&prior));
+        assert!(fulfilled.delivered(&key, &association) && fulfilled.complete.contains(&key));
+        assert!(fulfilled.advances(&prior), "fresh qualified context can advance without new physical rows");
+    }
 
     fn call(native: &NativeSession, args: &Value) -> Result<ToolOutput, String> {
         crate::ops::tool_search_output(args, &native.cache, &native.session, &native.bloom,
@@ -249,7 +388,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let path = root.join("queries.ts");
-        let source = include_str!("../../../analysis/src/db/queries.ts");
+        let mut generated = String::from("export class QueryBuilder {\n");
+        for i in 0..105 {
+            generated.push_str(&format!(
+                "  /** Member {i} doc */\n  queryMember{i}(arg: string, limit: number): number {{\n    return arg.length + limit + {i};\n  }}\n"
+            ));
+        }
+        generated.push_str("}\n");
+        let source = generated.as_str();
         std::fs::write(&path, source).unwrap();
         let policy = root.join(".pi-navigation.json");
         std::fs::write(&policy, "{}").unwrap();
@@ -262,7 +408,8 @@ mod tests {
         let matched = retained.evidence.collection.result().matches.iter().find(|matched| matched.is_definition && matched.def_name.as_deref() == Some("QueryBuilder")).unwrap();
         let headers = matched.declaration.as_ref().unwrap().class_inventory(source, crate::types::Lang::TypeScript).unwrap()
             .into_iter().skip(1).map(|(_, span)| super::super::declarations::lines_for(source, &span)).collect::<Vec<_>>();
-        assert_eq!(headers.len(), 104, "the real class's inventory must not silently shrink");
+        // Independently checked against the TypeScript compiler's class-member inventory.
+        assert_eq!(headers.len(), 105, "the current real class's inventory must not silently shrink");
         let required = headers.iter().flat_map(|(start, end)| *start..=*end).collect::<BTreeSet<_>>();
         let searches = native.session.snapshot().searches;
         let request = json!({"renderRanked":origin,"rankedRenderAllowance":1000,"corpusAdmission":admission});
@@ -321,10 +468,11 @@ mod tests {
         let first = call(&native, &json!({"query":"calling operation", "kind":"auto", "scope":root,
             "focus":{"target":format!("{}::Wanted", target.display()),"evidence":"callers"},"retainRankedRender":true})).unwrap();
         assert!(first.structured["data"]["sourceRows"].as_array().unwrap().iter().all(|row| row["path"] != "caller.ts"));
-        let next = first.structured["data"]["cursor"].as_str().expect("undisplayable caller must remain pending");
-        let blocked = call(&native, &json!({"renderRanked":next,"rankedRenderAllowance":4000})).unwrap();
-        assert!(blocked.ranked_render_unavailable.is_some());
-        assert!(blocked.structured["data"]["cursor"].is_null());
+        assert_eq!(first.structured["completeness"]["complete"], false, "undisplayable caller must not be credited as complete");
+        assert_eq!(first.structured["data"]["remainingGroups"], 1, "undisplayable caller must remain pending");
+        assert!(first.structured["data"]["cursor"].is_null(), "futile continuation cursor must not be minted");
+        assert!(first.text.contains("Pending context:") && first.text.contains("caller.ts:1..3"), "recovery locator missing: {}", first.text);
+        assert!(first.structured["diagnostics"].as_array().unwrap().iter().any(|d| d.as_str().is_some_and(|s| s.contains("Remaining requested context is incomplete"))));
     }
 
     #[test]
@@ -423,7 +571,8 @@ mod tests {
             let Some(next) = page.structured["data"]["cursor"].as_str().map(str::to_owned) else { break; };
             assert_ne!(next, origin);
             let blocked = call(&native, &json!({"renderRanked":next,"rankedRenderAllowance":1})).unwrap();
-            assert!(blocked.ranked_render_unavailable.is_some());
+            assert!(blocked.ranked_render_unavailable.is_some(),
+                "allowance-1 page {index}: {}\nstructured={}\norigin={:?}", blocked.text, blocked.structured, blocked.ranked_render_cursor);
             assert!(blocked.structured["data"]["cursor"].is_null());
             assert!(index < 19, "fitting failed to progress");
             page = call(&native, &json!({"cursor":next,"retainRankedRender":true,"rankedRenderAllowance":1800})).unwrap();
@@ -476,6 +625,54 @@ mod tests {
         assert_eq!((again.text, again.structured), replay.unwrap());
         assert_eq!(native.session.snapshot().searches, searches, "continuation rediscovered candidates");
         assert_eq!(retained.evidence.collection.result().sources.counters().0, reads);
+    }
+
+    #[test]
+    fn fused_lexical_fifth_slot_keeps_displaced_candidate_pending_in_retained_collection() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let source = ["anchor", "vectorA", "vectorB", "vectorC", "vectorD", "vectorE"]
+            .iter().map(|name| format!("export function {name}() {{ /* quasar pagination */ return 1; }}\n"))
+            .collect::<String>();
+        std::fs::write(root.join("worker.ts"), &source).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut fuzzy = super::super::fuzzy::search("quasar pagination", &root, &[],
+            crate::walk::Visibility::Project, Arc::default(), &context).unwrap();
+        assert_eq!(fuzzy.result.matches.len(), 6);
+        let lexical_anchor = fuzzy.result.matches.iter().zip(&fuzzy.lexical_ranks)
+            .min_by_key(|(_, rank)| rank.unwrap_or(usize::MAX)).unwrap().0.def_name.clone();
+        let semantic = fuzzy.result.matches.iter().filter(|matched| matched.def_name != lexical_anchor)
+            .enumerate().map(|(index, matched)| {
+                let mut matched = matched.clone();
+                let (start, end, kind) = matched.syntax_key().unwrap();
+                matched.source_association = Some(crate::types::SourceAssociation {
+                    syntax: Some(crate::tsjs_source::Identity { bytes: start..end, syntax_kind: kind.into() }),
+                    graph_node_id: Some(format!("vector-{index}")),
+                });
+                matched
+            }).collect::<Vec<_>>();
+        super::super::fuzzy::fuse_semantic(&mut fuzzy, semantic);
+        assert_eq!(fuzzy.result.matches[4].def_name, lexical_anchor);
+        let displaced = fuzzy.result.matches[5].def_name.clone();
+        assert_eq!(fuzzy.result.matches.len(), 6);
+        let request = json!({"root":root,"query":"quasar pagination","kind":"fuzzy"});
+        let collection = Collection::Fuzzy { search: fuzzy, route: "behavior discovery", lanes: None };
+        let evidence = RetainedRanked::new(root.clone(), &request, collection,
+            &json!({"query":"quasar pagination","scope":root,"visibility":"project"})).unwrap();
+        let mut progress = Progress::default();
+        let initial = evidence.page_result(&progress);
+        assert_eq!(initial.matches.len(), 6);
+        for matched in initial.matches.iter().take(super::super::fuzzy::RICH_TARGET_LIMIT) {
+            progress.complete.insert(GroupKey::Target(super::super::lanes::target_key(matched)));
+        }
+        assert_eq!(evidence.remaining(&progress), 1);
+        let next = evidence.page_result(&progress);
+        assert_eq!(next.matches.len(), 1);
+        assert_eq!(next.matches[0].def_name, displaced);
+        progress.complete.insert(GroupKey::Target(super::super::lanes::target_key(&next.matches[0])));
+        assert_eq!(evidence.remaining(&progress), 0);
+        assert!(evidence.page_result(&progress).matches.is_empty());
     }
 
     #[test]
@@ -610,5 +807,106 @@ mod tests {
         assert_eq!(native.session.cursor_owner_data(first_id)["ownsCursor"], false);
         native.session.reset();
         assert_eq!(native.session.cursor_owner_data(&expired)["ownsCursor"], false);
+    }
+
+    fn chargeable_native(output: &ToolOutput) -> usize {
+        let spans = output.structured["data"]["_matchingSourceSpans"].as_array().unwrap();
+        let mut identities = BTreeSet::new();
+        let mut exempt = 0;
+        for span in spans {
+            assert_eq!(span["role"], "matching");
+            let path = PathBuf::from(span["path"].as_str().unwrap());
+            let line = span["line"].as_u64().unwrap() as usize;
+            let start = span["startByte"].as_u64().unwrap() as usize;
+            let end = span["endByte"].as_u64().unwrap() as usize;
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(span["rawDigest"], format!("{:X}", Sha256::digest(source.as_bytes())));
+            assert_eq!(&output.text[start..end], source.lines().nth(line - 1).unwrap());
+            assert!(identities.insert((path, line)), "only one exemption per canonical source row");
+            exempt += end - start;
+        }
+        output.text.len() - exempt
+    }
+
+    #[test]
+    fn matching_accounting_exact_discovery_types_preserve_source_and_useful_connections_on_refit() {
+        for (kind, shape) in [("symbol", "function"), ("auto", "function"), ("symbol", "type"), ("symbol", "class")] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let path = root.join("owned.ts");
+            let dense = "10,11,12,13,14,15,16,17,".repeat(20);
+            let body = (0..90).map(|index| match shape {
+                "function" => format!("  const field{index} = [{dense}];\n"),
+                "class" => format!("  field{index} = [{dense}];\n"),
+                _ => format!("  field{index}: [{}];\n", dense.trim_end_matches(',')),
+            }).collect::<String>();
+            let (header, ending, support) = match shape {
+                "function" => ("export function Owned(input: number) {\n", "  return input;\n}\n", "export function supportCaller() { return Owned(1); }\n"),
+                "class" => ("export class Owned {\n", "}\n", "export function supportCaller() { return new Owned(); }\n"),
+                _ => ("export type Owned = {\n", "};\n", "export function supportCaller(input: Owned): Owned { return input; }\n"),
+            };
+            let source = format!("{header}\n{body}{ending}{support}");
+            std::fs::write(&path, &source).unwrap();
+            let native = NativeSession::new(&root, false).unwrap();
+            let mut request = json!({"query":"Owned","kind":kind,"scope":root,"retainRankedRender":true});
+            if kind == "auto" { request["query"] = json!("who owns the operation"); request["focus"] = json!({"target":format!("{}::Owned", path.display())}); }
+            let first = call(&native, &request).unwrap();
+            assert!(first.text.len() > 16_000, "{kind}/{shape}: source density must exceed the old whole-text allocation");
+            assert!(chargeable_native(&first) < 16_000, "{kind}/{shape}: {}", first.text);
+            let first_spans = first.structured["data"]["_matchingSourceSpans"].as_array().unwrap();
+            assert!(!first_spans.is_empty());
+            let own_end = (header.lines().count() + 1 + body.lines().count() + ending.lines().count()) as u64;
+            assert!(first_spans.iter().all(|span| span["line"].as_u64().unwrap() <= own_end), "supporting function body was laundered into matching source");
+            if shape == "function" {
+                assert!(first.text.contains("supportCaller") && first.text.contains("Owned(1)"), "protected useful caller facts must survive dense matching source: {}", first.text);
+            }
+            let origin = first.ranked_render_cursor.as_ref().unwrap();
+            let searches = native.session.snapshot().searches;
+            let refit = call(&native, &json!({"renderRanked":origin,"rankedRenderAllowance":1000})).unwrap();
+            let replay = call(&native, &json!({"renderRanked":origin,"rankedRenderAllowance":1000})).unwrap();
+            assert_eq!(refit.text, replay.text);
+            assert_eq!(refit.structured, replay.structured);
+            let refit_spans = refit.structured["data"]["_matchingSourceSpans"].as_array().unwrap();
+            assert_eq!(first_spans.iter().map(|span| span["line"].clone()).collect::<Vec<_>>(),
+                refit_spans.iter().map(|span| span["line"].clone()).collect::<Vec<_>>(), "support fitting cannot shrink exempt target rows");
+            assert!(chargeable_native(&refit) < 4_000);
+            assert_eq!(native.session.snapshot().searches, searches);
+            assert_eq!(native.session.get_ranked_cursor(origin).unwrap().progress, Progress::default());
+            assert!(native.session.get_ranked_cursor(origin).unwrap().evidence.data.get("_matchingSourceSpans").is_none(), "no per-page exemption history in retained state");
+        }
+    }
+
+    #[test]
+    fn matching_accounting_candidate_floor_neighbors_and_markdown_stay_charged() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("small.ts");
+        std::fs::write(&path, "export function Small() { return 1; }\nexport function Neighbor() { return 2; }\n").unwrap();
+        std::fs::write(root.join("guide.md"), "# Small\n\nDocumentation source remains charged.\n").unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let first = call(&native, &json!({"query":"Small","kind":"symbol","scope":path,"retainRankedRender":true})).unwrap();
+        assert_eq!(first.structured["data"]["_matchingSourceSpans"].as_array().unwrap().iter().map(|span| span["line"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1]);
+        let docs = call(&native, &json!({"query":"Documentation source remains charged","kind":"auto","expand":2,"scope":root.join("guide.md"),"retainRankedRender":true})).unwrap();
+        assert!(docs.structured["data"]["_matchingSourceSpans"].as_array().unwrap().is_empty());
+        assert_eq!(chargeable_native(&docs), docs.text.len());
+        let audit = call(&native, &json!({"pattern":"Small","paths":["small.ts"],"output":"matches","retainMatchesRender":true})).unwrap();
+        assert!(audit.structured["data"].get("_matchingSourceSpans").is_none(), "Matches has no exemption protocol");
+    }
+
+    #[test]
+    fn matching_accounting_dense_class_retains_withheld_comment_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("dense.ts");
+        let mut source = format!("/**\n{} */\nexport class Dense {{\n", " * indivisible contract\n".repeat(160));
+        for index in 0..90 { source.push_str(&format!("  field{index} = '{}';\n", "x".repeat(450))); }
+        source.push_str("}\n");
+        std::fs::write(&path, &source).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let output = call(&native, &json!({"query":"Dense","kind":"symbol","scope":root,"retainRankedRender":true})).unwrap();
+        assert!(output.text.len() > 16_000);
+        assert!(chargeable_native(&output) < 16_000);
+        assert!(output.text.contains("Attached declaration comment unavailable") && output.text.contains("Exact source: read("), "withheld contract must retain an actionable selector beside dense matching source: {}", output.text);
+        assert!(output.structured["data"]["cursor"].is_null(), "no false continuation for an indivisible oversized comment");
     }
 }

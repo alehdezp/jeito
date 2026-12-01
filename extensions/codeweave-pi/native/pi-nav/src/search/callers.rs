@@ -745,6 +745,26 @@ mod tests {
     }
 
     #[test]
+    fn immediate_test_callback_sources_keep_their_own_assertions() {
+        // Caller ownership is syntax, not a claim that a test ran or binds to
+        // one declaration. Adjacent callbacks may share a physical source row.
+        let source = "describe('suite', () => { test('first', () => { const value = Target(); assert.equal(value, 1); }); test('second', () => { const value = Target(); assert.equal(value, 2); }); });";
+        let mut calls = find_callers_treesitter_batch(Path::new("example.test.ts"), &HashSet::from(["Target".into()]),
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), source, crate::types::Lang::TypeScript);
+        assert_eq!(calls.len(), 2);
+        calls.sort_by_key(|(_, caller)| caller.site.as_ref().unwrap().owner.as_ref().unwrap().bytes.start);
+        for (index, (_, caller)) in calls.iter().enumerate() {
+            let site = caller.site.as_ref().unwrap();
+            let owner = site.owner.as_ref().expect("the immediate callable has a byte identity");
+            let region = &source[owner.bytes.start..owner.bytes.end];
+            assert!(region.contains("Target()"));
+            assert!(region.contains(&format!("assert.equal(value, {})", index + 1)), "{region}");
+            assert!(!region.contains(&format!("assert.equal(value, {})", 2 - index)), "neighbor's assertion leaked: {region}");
+            assert!(!region.contains("describe("), "suite is not the invocation owner");
+        }
+    }
+
+    #[test]
     fn no_callers_message_for_unseen_symbol_says_typo_or_scope() {
         let msg = no_callers_message("doesNotExist", Path::new("/repo"), false, None);
         assert!(msg.contains("was found in scanned files"));

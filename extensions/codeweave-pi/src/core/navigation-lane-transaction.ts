@@ -232,4 +232,4 @@ function bounded(value: number | undefined, fallback: number, min: number, max: 
   return Number.isFinite(value) ? Math.max(min, Math.min(max, Number(value))) : fallback;
 }
 
-function delay(ms: number): Promise<void> { return new Promise(resolvePromise => setTimeout(resolvePromise, ms)); }
+function delay(ms: number): Promise<void> { return new Promise(resolvePromise => { const t = setTimeout(resolvePromise, ms); t.unref?.(); }); }

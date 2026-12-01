@@ -2,28 +2,23 @@
 // parse, vertical shape registry, cache-extract keying, and the LLM lane key read.
 // The npm @webclaw/sdk is cloud-only and never used. No --llm-api-key flag exists in
 // 0.6.16: the OpenAI-compatible lane takes the key via OPENAI_API_KEY env.
-// URL-bearing spawns require a binary inside the reviewed range
-// WEBCLAW_MIN_VERSION <= v < WEBCLAW_MAX_VERSION_EXCLUSIVE (ADR-002.005 revision
-// 2026-09-22): the floor keeps the SSRF review bound, the ceiling keeps fail-closed
-// at the 0.x breaking boundary, and patch drift inside 0.6.x no longer blocks fetch.
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+// URL-bearing spawns retain the reviewed security floor, not a compatibility ceiling.
+// New releases must reach the real operation; an unreviewed version is not evidence
+// of incompatibility (ADR-002.005, forward-compatible version policy).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { getAgentDir } from "./config.ts";
-import { parseGitHubUrl } from "./fetch-handlers/github.ts";
+import { parseGitHubUrl, parseRawGitHubUrl } from "./fetch-handlers/github.ts";
 import { parseYouTubeUrl } from "./fetch-handlers/youtube.ts";
 import { assertAllowedDestination, type DestinationPolicy } from "./destination-policy.ts";
 import { ProviderError } from "./failures.ts";
-
-const exec = promisify(execFile);
+import { runOwnedProcess, type ProcessResult } from "./owned-process.ts";
 
 export const WEBCLAW_LLM_BASE_URL = "https://api.deepseek.com/v1";
 export const WEBCLAW_LLM_MODEL = "deepseek-chat";
 export const WEBCLAW_LLM_TIMEOUT_MS = 30_000; // llm_answer lane (owner 2026-08-08): 30s, was 120s
 export const WEBCLAW_MIN_VERSION = "0.6.16";
-export const WEBCLAW_MAX_VERSION_EXCLUSIVE = "0.7.0";
 
 export function parseWebclawVersion(raw: string): string | undefined {
   return /\b(\d+\.\d+\.\d+)\b/.exec(raw)?.[1];
@@ -40,29 +35,25 @@ function compareVersions(a: string, b: string): number {
 }
 
 export function webclawVersionSupported(version: string): boolean {
-  return compareVersions(version, WEBCLAW_MIN_VERSION) >= 0 && compareVersions(version, WEBCLAW_MAX_VERSION_EXCLUSIVE) < 0;
+  return compareVersions(version, WEBCLAW_MIN_VERSION) >= 0;
 }
 
-export interface SpawnResult { ok: boolean; ms: number; stdout: string; stderr: string; code?: number | string }
-export interface SpawnOptions { env?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; destination?: { url: string; policy: DestinationPolicy } }
+export type SpawnResult = ProcessResult;
+export interface SpawnOptions { env?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; maxOutputBytes?: number; destination?: { url: string; policy: DestinationPolicy } }
 export type SpawnWebclaw = (args: string[], opts?: SpawnOptions) => Promise<SpawnResult>;
 
-async function defaultSpawnWebclaw(args: string[], opts: SpawnOptions = {}): Promise<SpawnResult> {
-  const t0 = Date.now();
-  try {
-    const result = await exec("webclaw", args, { maxBuffer: 256 * 1024 * 1024, timeout: opts.timeoutMs ?? 90_000, env: { ...process.env, ...opts.env }, signal: opts.signal });
-    return { ok: true, ms: Date.now() - t0, stdout: String(result.stdout ?? ""), stderr: String(result.stderr ?? "") };
-  } catch (error: any) {
-    return { ok: false, ms: Date.now() - t0, stdout: error.stdout ?? "", stderr: String(error.stderr ?? error.message ?? error).slice(0, 600), code: error.code };
-  }
+function defaultSpawnWebclaw(args: string[], opts: SpawnOptions = {}): Promise<SpawnResult> {
+  return runOwnedProcess("webclaw", args, opts);
 }
 
 type WebclawVersionReader = () => Promise<string>;
 const defaultVersionReader: WebclawVersionReader = async () => {
   try {
-    const result = await exec("webclaw", ["--version"], { maxBuffer: 64 * 1024, timeout: 5_000 });
+    const result = await runOwnedProcess("webclaw", ["--version"], { maxOutputBytes: 64 * 1024, timeoutMs: 5_000 });
+    if (!result.ok) throw Object.assign(new Error(result.stderr || `webclaw version check exited ${String(result.code)}`), { code: result.code });
     return `${String(result.stdout ?? "")}\n${String(result.stderr ?? "")}`.trim();
   } catch (error: any) {
+    if (error?.code === "UNSUPPORTED_PLATFORM") throw new ProviderError("policy", "webclaw subprocesses require POSIX process groups on this implementation", undefined, "Use a POSIX host for webclaw operations; HTTP provider operations remain available on other hosts.");
     throw new ProviderError(
       "policy",
       `Cannot run \`webclaw --version\`: ${String(error?.message ?? error).slice(0, 200)}`,
@@ -81,7 +72,7 @@ async function ensureWebclawSecurityVersion(): Promise<void> {
       if (!actual) {
         throw new ProviderError(
           "policy",
-          `Cannot determine the webclaw version (expected ${WEBCLAW_MIN_VERSION} <= v < ${WEBCLAW_MAX_VERSION_EXCLUSIVE}); webclaw --version reported: ${raw.slice(0, 120) || "no output"}`,
+          `Cannot determine the webclaw version (minimum ${WEBCLAW_MIN_VERSION}); webclaw --version reported: ${raw.slice(0, 120) || "no output"}`,
           undefined,
           "Run `webclaw --version`; if the binary is missing or broken, install webclaw (macOS: `brew install 0xmassi/webclaw/webclaw`; other platforms: https://github.com/0xMassi/webclaw#install), then retry this same call.",
         );
@@ -89,9 +80,9 @@ async function ensureWebclawSecurityVersion(): Promise<void> {
       if (!webclawVersionSupported(actual)) {
         throw new ProviderError(
           "policy",
-          `webclaw ${actual} is outside the supported range ${WEBCLAW_MIN_VERSION} <= v < ${WEBCLAW_MAX_VERSION_EXCLUSIVE} required for redirect and DNS-rebinding protection; run \`webclaw --version\` and align the binary`,
+          `webclaw ${actual} is below the minimum ${WEBCLAW_MIN_VERSION} required for redirect and DNS-rebinding protection; upgrade the binary`,
           undefined,
-          `Environment problem, not this call: put webclaw inside ${WEBCLAW_MIN_VERSION}–0.6.x (macOS: \`brew upgrade 0xmassi/webclaw/webclaw\`; pinned releases: https://github.com/0xMassi/webclaw/releases), then retry the same call unchanged. /web-doctor reports the installed version's status.`,
+          `Environment problem, not this call: upgrade webclaw to ${WEBCLAW_MIN_VERSION} or newer (macOS: \`brew upgrade 0xmassi/webclaw/webclaw\`; other platforms: https://github.com/0xMassi/webclaw/releases), then retry the same call unchanged. Newer releases have no upper version limit. /web-doctor reports the installed version's status.`,
         );
       }
     })
@@ -183,19 +174,39 @@ export function verticalForUrl(raw: string): string | undefined {
   try { const url = new URL(raw); return VERTICAL_SHAPES.find((shape) => shape.match(url))?.name; } catch { return undefined; }
 }
 
+export const RAW_TEXT_EXTENSIONS = new Set([
+  ".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".rs", ".go", ".c", ".cpp", ".h",
+  ".java", ".rb", ".toml", ".yaml", ".yml", ".json", ".sql", ".sh", ".txt", ".md", ".mdx",
+]);
+
+export function isRawTextUrl(raw: string): boolean {
+  if (parseRawGitHubUrl(raw)) return true;
+  let url: URL;
+  try { url = new URL(raw); } catch { return false; }
+  const host = url.hostname.toLowerCase();
+  // github.com blob/tree URLs are HTML pages owned by the native GitHub handler.
+  if (host === "github.com" || host === "www.github.com") return false;
+  const pathname = url.pathname.toLowerCase();
+  if (pathname.includes("/-/raw/") || (host === "pastebin.com" && pathname.startsWith("/raw/"))) return true;
+  const slash = pathname.lastIndexOf("/");
+  const file = slash >= 0 ? pathname.slice(slash + 1) : pathname;
+  const dot = file.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return RAW_TEXT_EXTENSIONS.has(file.slice(dot));
+}
+
 /** Deterministic cache-extract key per URL (ADR-002.005 single-format lock + native download
  *  class). The webclaw adapter's dispatch is deterministic for a URL, so this key is stable. */
 export function extractForUrl(raw: string): string {
   if (verticalForUrl(raw)) return "vertical";
   try { const url = new URL(raw); if (url.pathname.toLowerCase().endsWith(".pdf")) return "native"; } catch { /* falls through */ }
   if (parseGitHubUrl(raw) || parseYouTubeUrl(raw)) return "native";
+  if (isRawTextUrl(raw)) return "raw";
   return "llm";
 }
 
-/** The LLM lane key: auth.json -> deepseek.key, read in-process, never printed. The
- *  opencode-go account has zero credits (verified 2026-08-06), deepseek direct works.
- *  auth.json is host-owned at ~/.pi/agent/auth.json; getAgentDir() alone is not enough
- *  because XDG_CONFIG_HOME moves it to ~/.config/pi (no auth file there). */
+/** Read deepseek.key in-process without printing it. Prefer the configured agent
+ *  directory, then the host-owned ~/.pi/agent and ~/.pi auth.json fallbacks. */
 function authJsonPath(): string {
   const candidates = [join(getAgentDir(), "auth.json"), join(homedir(), ".pi", "agent", "auth.json"), join(homedir(), ".pi", "auth.json")];
   return candidates.find((path) => existsSync(path)) ?? candidates[0]!;

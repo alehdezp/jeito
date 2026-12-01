@@ -1,14 +1,20 @@
 //! Pinned local encoding shared by maintenance and admitted discovery.
 //! No model acquisition, index mutation, or alternate provider lives here.
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use model2vec_rs::model::StaticModel;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::dispatch::{NativeError, OperationContext};
+#[cfg(feature = "napi-addon")]
+use crate::dispatch::NativeError;
+use crate::dispatch::OperationContext;
+#[cfg(feature = "napi-addon")]
 use crate::output::ToolOutput;
 
 pub(crate) const REPRESENTATION: &str = "codeweave-pi-code-input-v1";
@@ -34,7 +40,137 @@ pub(crate) fn recipe() -> &'static str {
 }
 pub(crate) const DIMENSIONS: usize = 256;
 pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
-const MAX_BATCH: usize = 16;
+const MAX_ENCODE_BATCH: usize = 128;
+#[cfg(feature = "napi-addon")]
+const MAX_PROJECTION_BATCH: usize = 16;
+const MAX_CACHED_MODELS: usize = 4;
+
+type ModelCacheKey = (PathBuf, u64, u128);
+static MODEL_CACHE: OnceLock<Mutex<HashMap<ModelCacheKey, Arc<StaticModel>>>> = OnceLock::new();
+
+fn model_cache() -> &'static Mutex<HashMap<ModelCacheKey, Arc<StaticModel>>> {
+    MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+#[cfg(any(feature = "napi-addon", test))]
+const HF_MODEL_REPO_DIR: &str = "models--minishlab--potion-code-16M-v2";
+
+#[cfg(feature = "napi-addon")]
+type DiscoveryEnvKey = (Option<String>, Option<String>, Option<String>, Option<String>);
+#[cfg(feature = "napi-addon")]
+static DISCOVERED_MODEL_CACHE: OnceLock<Mutex<Option<(DiscoveryEnvKey, Option<PathBuf>)>>> = OnceLock::new();
+
+#[cfg(any(feature = "napi-addon", test))]
+fn verify_model_dir_fast_then_sha256(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    // Fast metadata size check first (follows HuggingFace snapshot symlinks to blobs).
+    let sizes_ok = ASSETS.iter().all(|(name, size, _)| {
+        std::fs::metadata(dir.join(name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == *size)
+    });
+    if !sizes_ok {
+        return false;
+    }
+    // Full pinned SHA-256 verification — zero network, zero unverified weights.
+    ASSETS.iter().all(|(name, size, digest)| asset(dir, name, *size, digest).is_ok())
+}
+
+/// Zero-config local HuggingFace `potion-code-16M-v2` snapshot auto-discovery.
+/// Checks `PI_NAV_SEMANTIC_MODEL_DIR` first; when unset, scans `$HF_HOME/hub`,
+/// `$XDG_CACHE_HOME/huggingface/hub`, and `~/.cache/huggingface/hub` for a
+/// snapshot whose `config.json`, `tokenizer.json`, and `model.safetensors`
+/// match the exact pinned SHA-256 digests in `ASSETS`.
+#[cfg(feature = "napi-addon")]
+pub(crate) fn discover_local_model_dir() -> Option<PathBuf> {
+    let env_explicit = std::env::var("PI_NAV_SEMANTIC_MODEL_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_hf = std::env::var("HF_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_xdg = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_home = std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key: DiscoveryEnvKey = (env_explicit.clone(), env_hf.clone(), env_xdg.clone(), env_home.clone());
+
+    let cache = DISCOVERED_MODEL_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_key, cached_dir)) = guard.as_ref() {
+            if cached_key == &key {
+                return cached_dir.clone();
+            }
+        }
+    }
+
+    let found = discover_local_model_dir_uncached(
+        env_explicit.as_deref(),
+        env_hf.as_deref(),
+        env_xdg.as_deref(),
+        env_home.as_deref(),
+    );
+    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((key, found.clone()));
+    found
+}
+
+#[cfg(any(feature = "napi-addon", test))]
+fn discover_local_model_dir_uncached(
+    explicit: Option<&str>,
+    hf_home: Option<&str>,
+    xdg_cache: Option<&str>,
+    home_env: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        let path = PathBuf::from(dir);
+        if verify_model_dir_fast_then_sha256(&path) {
+            return Some(path);
+        }
+        return None;
+    }
+
+    let mut hub_roots: Vec<PathBuf> = Vec::new();
+    if let Some(hf) = hf_home {
+        hub_roots.push(PathBuf::from(hf).join("hub"));
+    }
+    if let Some(xdg) = xdg_cache {
+        hub_roots.push(PathBuf::from(xdg).join("huggingface").join("hub"));
+    }
+    let home_dir = home_env.map(PathBuf::from).or_else(home::home_dir);
+    if let Some(home) = home_dir {
+        let candidate = home.join(".cache").join("huggingface").join("hub");
+        if !hub_roots.contains(&candidate) {
+            hub_roots.push(candidate);
+        }
+    }
+
+    for hub in hub_roots {
+        let snapshots_dir = hub.join(HF_MODEL_REPO_DIR).join("snapshots");
+        let Ok(entries) = std::fs::read_dir(&snapshots_dir) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        candidates.sort();
+        for candidate in candidates {
+            if verify_model_dir_fast_then_sha256(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
 
 fn asset(directory: &Path, name: &str, size: u64, digest: &str) -> Result<Vec<u8>, String> {
     let file = File::open(directory.join(name)).map_err(|error| format!("local model {name}: {error}"))?;
@@ -49,13 +185,37 @@ fn asset(directory: &Path, name: &str, size: u64, digest: &str) -> Result<Vec<u8
     Ok(bytes)
 }
 
-pub(crate) fn encode(directory: &Path, texts: &[String], context: &OperationContext) -> Result<Vec<Vec<f32>>, String> {
-    context.check().map_err(|error| error.to_string())?;
-    if !directory.is_absolute() || texts.is_empty() || texts.len() > MAX_BATCH
-        || texts.iter().any(|text| text.len() > MAX_TEXT_BYTES)
-    {
-        return Err("local encoding requires an absolute asset directory, 1-16 inputs and at most 64 KiB per input".into());
+fn load_or_get_model(directory: &Path, context: &OperationContext) -> Result<Arc<StaticModel>, String> {
+    let weights_path = directory.join(ASSETS[2].0);
+    let weights_canonical = std::fs::canonicalize(&weights_path)
+        .map_err(|error| format!("local model {}: {error}", ASSETS[2].0))?;
+    let weights_meta = std::fs::metadata(&weights_canonical)
+        .map_err(|error| format!("local model {}: {error}", ASSETS[2].0))?;
+    if !weights_meta.is_file() {
+        return Err(format!("local model {} is not a regular file", ASSETS[2].0));
     }
+    let weights_mtime_ns = weights_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache_key: ModelCacheKey = (weights_canonical, weights_meta.len(), weights_mtime_ns);
+
+    // Fast path: check cached Arc<StaticModel> after verifying sibling asset sizes match recipe.
+    if weights_meta.len() == ASSETS[2].1 {
+        let siblings_ok = ASSETS[..2].iter().all(|(name, size, _)| {
+            std::fs::metadata(directory.join(name))
+                .is_ok_and(|meta| meta.is_file() && meta.len() == *size)
+        });
+        if siblings_ok {
+            let guard = model_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(model) = guard.get(&cache_key) {
+                return Ok(Arc::clone(model));
+            }
+        }
+    }
+
     let load = |index: usize| { let (name, size, digest) = ASSETS[index]; asset(directory, name, size, digest) };
     let config = load(0)?;
     let tokenizer = load(1)?;
@@ -66,8 +226,26 @@ pub(crate) fn encode(directory: &Path, texts: &[String], context: &OperationCont
     // Clear both tokenizer settings AND pass None to encode_with_args.
     tokenizer["padding"] = Value::Null;
     tokenizer["truncation"] = Value::Null;
-    let model = StaticModel::from_bytes(serde_json::to_vec(&tokenizer).map_err(|error| error.to_string())?, weights, config, Some(true))
-        .map_err(|error| error.to_string())?;
+    let model = Arc::new(
+        StaticModel::from_bytes(serde_json::to_vec(&tokenizer).map_err(|error| error.to_string())?, weights, config, Some(true))
+            .map_err(|error| error.to_string())?,
+    );
+    let mut guard = model_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_CACHED_MODELS && !guard.contains_key(&cache_key) {
+        guard.clear();
+    }
+    guard.insert(cache_key, Arc::clone(&model));
+    Ok(model)
+}
+
+pub(crate) fn encode(directory: &Path, texts: &[String], context: &OperationContext) -> Result<Vec<Vec<f32>>, String> {
+    context.check().map_err(|error| error.to_string())?;
+    if !directory.is_absolute() || texts.is_empty() || texts.len() > MAX_ENCODE_BATCH
+        || texts.iter().any(|text| text.len() > MAX_TEXT_BYTES)
+    {
+        return Err("local encoding requires an absolute asset directory, 1-128 inputs and at most 64 KiB per input".into());
+    }
+    let model = load_or_get_model(directory, context)?;
     let mut vectors = Vec::with_capacity(texts.len());
     for text in texts {
         context.check().map_err(|error| error.to_string())?;
@@ -103,10 +281,29 @@ pub(crate) fn decode_vector(bytes: &[u8]) -> Result<Vec<f32>, String> {
 
 #[cfg(feature = "napi-addon")]
 pub(crate) fn encode_operation(arguments: &Value, context: &OperationContext) -> Result<ToolOutput, NativeError> {
-    let directory = arguments["modelDirectory"].as_str().ok_or_else(|| NativeError::invalid_argument("modelDirectory is required"))?;
+    let explicit_dir = arguments
+        .get("modelDirectory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let directory = match explicit_dir {
+        Some(dir) if dir.is_dir() => dir,
+        Some(dir) => {
+            // If explicit dir doesn't contain assets, try zero-config HF auto-discovery before failing.
+            if verify_model_dir_fast_then_sha256(&dir) {
+                dir
+            } else {
+                discover_local_model_dir().unwrap_or(dir)
+            }
+        }
+        None => discover_local_model_dir().ok_or_else(|| {
+            NativeError::invalid_argument("modelDirectory is required (and no verified local potion-code-16M-v2 snapshot was found)")
+        })?,
+    };
     let texts: Vec<String> = serde_json::from_value(arguments["texts"].clone())
         .map_err(|error| NativeError::invalid_argument(error.to_string()))?;
-    let vectors = encode(Path::new(directory), &texts, context).map_err(NativeError::Domain)?;
+    let vectors = encode(&directory, &texts, context).map_err(NativeError::Domain)?;
     Ok(ToolOutput::complete("pi_nav_semantic_encode", String::new(),
         json!({"recipe":recipe(),"dimensions":DIMENSIONS,"vectors":vectors}), texts.len(), texts.len()))
 }
@@ -130,10 +327,23 @@ mod tests {
         let session = NativeSession::new(temp.path(), false).unwrap();
         let context = OperationContext::for_session(&session, ReadFormat::Plain, true);
         assert!(encode(temp.path(), &["x".repeat(MAX_TEXT_BYTES + 1)], &context).unwrap_err().contains("64 KiB"));
-        assert!(encode(temp.path(), &vec!["x".into(); MAX_BATCH + 1], &context).unwrap_err().contains("1-16"));
+        assert!(encode(temp.path(), &vec!["x".into(); MAX_ENCODE_BATCH + 1], &context).unwrap_err().contains("1-128"));
+    }
+
+    #[test]
+    fn discover_local_model_dir_rejects_tampered_hf_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let snap = temp.path().join("hub").join(HF_MODEL_REPO_DIR).join("snapshots").join("rev1");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("config.json"), b"tampered").unwrap();
+        std::fs::write(snap.join("tokenizer.json"), b"tampered").unwrap();
+        std::fs::write(snap.join("model.safetensors"), b"tampered").unwrap();
+        let found = discover_local_model_dir_uncached(None, Some(temp.path().to_str().unwrap()), None, Some(temp.path().to_str().unwrap()));
+        assert!(found.is_none(), "tampered snapshot must never pass SHA-256 verification");
     }
 }
 
+#[cfg(feature = "napi-addon")]
 pub(crate) struct InputOwner {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -143,6 +353,7 @@ pub(crate) struct InputOwner {
     end_column: u32,
 }
 
+#[cfg(feature = "napi-addon")]
 impl InputOwner {
     pub(crate) fn span(&self, text: &str) -> Option<std::ops::Range<usize>> {
         let start = crate::search::prepared::byte_at(text, self.start_line, self.start_column).ok()?;
@@ -151,9 +362,55 @@ impl InputOwner {
     }
 }
 
+/// The closed owner-kind vocabulary for indexed semantic projection.
+///
+/// One declaration generates the enum, the published slice and the exhaustive
+/// name mapping, so `search::fuzzy::semantic_source_kind` cannot classify an
+/// owner as a kind that `napi::get_build_info` omits from the metadata the
+/// producer prunes with, and the two cannot drift by hand. The producer may
+/// treat a stored graph kind outside the published list as unable to reach `ok`
+/// — a necessary, not sufficient, condition. `unsupported` is the absence of a
+/// kind, so it is deliberately not a variant and can never be published.
+#[cfg(feature = "napi-addon")]
+macro_rules! owner_kinds {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) enum OwnerKind {
+            $($variant),+
+        }
+
+        impl OwnerKind {
+            pub(crate) const ALL: &'static [OwnerKind] = &[$(OwnerKind::$variant),+];
+
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    $(OwnerKind::$variant => $name),+
+                }
+            }
+        }
+    };
+}
+
+#[cfg(feature = "napi-addon")]
+owner_kinds! {
+    Class => "class",
+    Constant => "constant",
+    Enum => "enum",
+    Function => "function",
+    Interface => "interface",
+    Method => "method",
+    Module => "module",
+    Namespace => "namespace",
+    Property => "property",
+    Struct => "struct",
+    TypeAlias => "type_alias",
+    Variable => "variable",
+}
+
+#[cfg(feature = "napi-addon")]
 pub(crate) fn input_projection(arguments: &Value, path: &str, text: &str, context: &OperationContext) -> Result<Value, String> {
     let raw = arguments["owners"].as_array().ok_or("owners must be an array")?;
-    if raw.len() > MAX_BATCH { return Err("at most 16 owners per projection".into()); }
+    if raw.len() > MAX_PROJECTION_BATCH { return Err("at most 16 owners per projection".into()); }
     let mut owners = Vec::with_capacity(raw.len());
     let mut seen = std::collections::HashSet::new();
     // Validate before cloning/deserializing: malformed values must not be echoed

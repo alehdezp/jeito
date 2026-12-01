@@ -52,6 +52,7 @@ const MAX_CONTEXT_LINES: u8 = 10;
 const MAX_RENDERED_LINE_BYTES: usize = 2_000;
 const MAX_GROUP_RECORD_BYTES: usize = 64 * 1024;
 const MAX_LEDGER_REASONS: usize = 8;
+const MAX_OWNER_WALK_ENTRIES: usize = 100_000;
 // A tree full of skipped candidates (venvs, build caches) must never turn the
 // response into an exceptions dump — the project-navigation failure rendered
 // ~1.6 MB of "Exceptional:" lines for a single search.
@@ -167,6 +168,19 @@ struct MatchesPolicy {
     policy_files: Vec<super::PolicyInput>,
 }
 
+impl MatchesPolicy {
+    fn is_excluded_path(&self, canonical: &Path) -> bool {
+        if !canonical.starts_with(&self.root) {
+            return false;
+        }
+        self.policy.excluded_prefixes.iter().any(|prefix| {
+            !prefix.is_empty()
+                && !Path::new(prefix).is_absolute()
+                && canonical.starts_with(self.root.join(prefix))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MatchesAdmission {
@@ -203,9 +217,19 @@ impl MatchesAdmission {
         Ok(())
     }
 
+    fn owner_for_path(&self, canonical: &Path) -> Option<&MatchesPolicy> {
+        self.owners
+            .iter()
+            .filter(|owner| canonical.starts_with(&owner.root))
+            .max_by_key(|owner| owner.root.as_os_str().len())
+    }
+
     fn validate_source(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
         if path.canonicalize().ok().as_deref() != Some(path) { return Err("Matches source path changed".into()); }
+        if self.owner_for_path(path).is_some_and(|owner| owner.is_excluded_path(path)) {
+            return Err("Matches source is excluded by project scope.exclude policy; restart the audit".into());
+        }
         if self.explicit_files.contains(path) { return Ok(()); }
         for (directory, index) in &self.directories {
             if !path.starts_with(directory) { continue; }
@@ -233,7 +257,7 @@ fn validate_directory_membership(request: &NormalizedRequest, context: &Operatio
         admission.validate()?;
         let visibility = Visibility::parse(Some(&request.visibility))?;
         let (_, candidates, _, _, _) = plan_targets(&request.paths, &request.requested_paths,
-            &request.globs, visibility, context, Some(admission))?;
+            &request.globs, visibility, context, Some(admission), MAX_OWNER_WALK_ENTRIES)?;
         if request.directory_membership.as_deref() != Some(candidate_membership(&candidates).as_str()) {
             return Err("Matches directory admission changed; restart the audit".into());
         }
@@ -250,6 +274,8 @@ struct NormalizedRequest {
     requested_paths: Vec<String>,
     syntax: String,
     requested_syntax: String,
+    #[serde(default)]
+    auto_literal_fallback_reason: Option<String>,
     case_mode: String,
     effective_case: String,
     visibility: String,
@@ -281,6 +307,8 @@ struct MatchCursorState {
     dataset_path: String,
     group_count: usize,
     total_occurrences: usize,
+    #[serde(default)]
+    literal_hint_count: usize,
     /// Private retained-render page origin: only `renderMatches` may replay it.
     /// An ordinary public cursor request must reject it and never rescan.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -300,6 +328,7 @@ struct ScanResult {
     dataset_path: PathBuf,
     group_count: usize,
     total_occurrences: usize,
+    literal_hint_count: usize,
     signatures: Vec<SourceSignature>,
     diagnostics: Vec<String>,
     coverage_complete: bool,
@@ -418,6 +447,66 @@ struct ValidatingReader<'a> {
     context: &'a OperationContext,
     utf8_tail: Vec<u8>,
     hasher: Sha256,
+    saw_nul: bool,
+    saw_invalid_utf8: bool,
+}
+
+fn is_known_binary_asset(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "avif"
+            | "tiff"
+            | "tif"
+            | "heic"
+            | "pdf"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "wav"
+            | "ogg"
+            | "webm"
+            | "flac"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "dmg"
+            | "wasm"
+            | "node"
+            | "so"
+            | "dylib"
+            | "dll"
+            | "exe"
+            | "pyc"
+            | "class"
+            | "o"
+            | "a"
+            | "sqlite"
+            | "sqlite3"
+            | "db"
+            | "parquet"
+            | "arrow"
+            | "bin"
+    )
 }
 
 impl<'a> ValidatingReader<'a> {
@@ -427,10 +516,30 @@ impl<'a> ValidatingReader<'a> {
             context,
             utf8_tail: Vec::with_capacity(4),
             hasher: Sha256::new(),
+            saw_nul: false,
+            saw_invalid_utf8: false,
         }
     }
 
     fn validate_chunk(&mut self, bytes: &[u8], eof: bool) -> io::Result<()> {
+        // Defer invalid_utf8 until EOF so grep-searcher's BinaryDetection::quit(0)
+        // can classify binary files with invalid UTF-8 bytes before the first NUL
+        // (e.g. PNG/JPEG/WOFF2/PDF headers read in small initial chunks) as binary_nul.
+        if bytes.contains(&0) {
+            self.saw_nul = true;
+            self.utf8_tail.clear();
+            return Ok(());
+        }
+        if self.saw_nul {
+            return Ok(());
+        }
+        if self.saw_invalid_utf8 {
+            return if eof {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "invalid_utf8"))
+            } else {
+                Ok(())
+            };
+        }
         let mut joined = Vec::with_capacity(self.utf8_tail.len() + bytes.len());
         joined.extend_from_slice(&self.utf8_tail);
         joined.extend_from_slice(bytes);
@@ -442,7 +551,14 @@ impl<'a> ValidatingReader<'a> {
                     .extend_from_slice(&joined[error.valid_up_to()..]);
                 Ok(())
             }
-            Err(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid_utf8")),
+            Err(_) => {
+                self.saw_invalid_utf8 = true;
+                if eof {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "invalid_utf8"))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -459,7 +575,7 @@ impl Read for ValidatingReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.context
             .check()
-            .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error.to_string()))?;
+            .map_err(|error| io::Error::other(error.to_string()))?;
         let read = self.file.read(buffer)?;
         if read == 0 {
             self.validate_chunk(&[], true)?;
@@ -474,6 +590,8 @@ impl Read for ValidatingReader<'_> {
 struct MatchSink<'a> {
     matcher: &'a RegexMatcher,
     context: &'a OperationContext,
+    // Raw user pattern (pre-escaping) so crowded-line hints quote what the agent typed.
+    pattern: String,
     writer: BufWriter<File>,
     occurrences: usize,
     binary: bool,
@@ -484,11 +602,13 @@ impl<'a> MatchSink<'a> {
     fn new(
         matcher: &'a RegexMatcher,
         context: &'a OperationContext,
+        pattern: &str,
         writer: BufWriter<File>,
     ) -> Self {
         Self {
             matcher,
             context,
+            pattern: pattern.to_string(),
             writer,
             occurrences: 0,
             binary: false,
@@ -503,27 +623,33 @@ impl Sink for MatchSink<'_> {
     fn matched(&mut self, _searcher: &Searcher, matched: &SinkMatch<'_>) -> io::Result<bool> {
         self.context
             .check()
-            .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error.to_string()))?;
+            .map_err(|error| io::Error::other(error.to_string()))?;
         let raw = matched.bytes();
         let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let text = std::str::from_utf8(raw)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid_utf8"))?;
         let mut spans = Vec::new();
+        let mut prev_byte = 0usize;
+        let mut prev_col = 0usize;
         self.matcher
             .find_iter(raw, |found| {
+                let start_col = prev_col + text[prev_byte..found.start()].chars().count();
+                let end_col = start_col + text[found.start()..found.end()].chars().count();
+                prev_byte = found.end();
+                prev_col = end_col;
                 spans.push(MatchSpan {
                     start_byte: found.start(),
                     end_byte: found.end(),
-                    start_column: text[..found.start()].chars().count(),
-                    end_column: text[..found.end()].chars().count(),
+                    start_column: start_col,
+                    end_column: end_col,
                 });
                 true
             })
             .map_err(|error| io::Error::other(error.to_string()))?;
         if !spans.is_empty() {
             self.occurrences += spans.len();
-            let (display_text, text_clipped) = bounded_line(text, &spans);
+            let (display_text, text_clipped) = bounded_line(text, &spans, &self.pattern);
             serde_json::to_writer(
                 &mut self.writer,
                 &RawMatchedLine {
@@ -567,6 +693,7 @@ fn build_stream_searcher() -> Searcher {
 fn scan_candidate_streaming(
     candidate: Candidate,
     matcher: &RegexMatcher,
+    pattern: &str,
     searcher: &mut Searcher,
     context: &OperationContext,
     metrics: &ScanMetrics,
@@ -578,10 +705,7 @@ fn scan_candidate_streaming(
     // huge discovered set (index backups, node_modules via visibility=all/out-of-root)
     // could peg CPU well past context.deadline. Mirror the early-return error shape so
     // the existing `error.contains("deadline")` -> Partial handling (:822) applies.
-    if context
-        .deadline
-        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-    {
+    if let Err(error) = context.check() {
         return CandidateScan {
             candidate,
             path_label,
@@ -590,7 +714,7 @@ fn scan_candidate_streaming(
             occurrences: 0,
             byte_count: 0,
             binary: false,
-            error: Some("deadline".to_string()),
+            error: Some(error.to_string()),
         };
     }
     let canonical_path = candidate.path.to_string_lossy().into_owned();
@@ -662,7 +786,7 @@ fn scan_candidate_streaming(
         }
     };
     let mut reader = ValidatingReader::new(file, context);
-    let mut sink = MatchSink::new(matcher, context, BufWriter::new(raw_file));
+    let mut sink = MatchSink::new(matcher, context, pattern, BufWriter::new(raw_file));
     let result = searcher.search_reader(matcher, &mut reader, &mut sink);
     let digest = (result.is_ok() && !sink.binary).then(|| reader.digest_hex());
     let error = result.err().map(|error| {
@@ -752,6 +876,7 @@ pub(crate) fn execute(
             dataset_path: PathBuf::from(state.dataset_path),
             group_count: state.group_count,
             total_occurrences: state.total_occurrences,
+            literal_hint_count: state.literal_hint_count,
             signatures: state.signatures,
             diagnostics: state.diagnostics,
             coverage_complete: state.coverage_complete,
@@ -830,6 +955,7 @@ pub(crate) fn execute(
             dataset_path: PathBuf::from(state.dataset_path),
             group_count: state.group_count,
             total_occurrences: state.total_occurrences,
+            literal_hint_count: state.literal_hint_count,
             signatures: state.signatures,
             diagnostics: state.diagnostics,
             coverage_complete: state.coverage_complete,
@@ -855,12 +981,25 @@ pub(crate) fn execute(
     if pattern.is_empty() {
         return Err("pattern must not be empty".into());
     }
-    let requested_syntax = args.get("syntax").and_then(Value::as_str).unwrap_or("auto");
+    let requested_syntax = match args.get("syntax").and_then(Value::as_str) {
+        Some(s) => s,
+        None => match args.get("literal").and_then(Value::as_bool) {
+            Some(false) => "regex",
+            Some(true) => "literal",
+            None => "auto",
+        },
+    };
     if !matches!(requested_syntax, "auto" | "literal" | "regex") {
         return Err("matches syntax must be auto, literal, or regex".into());
     }
+    let mut auto_literal_fallback_reason: Option<String> = None;
     let syntax = if requested_syntax == "auto" && strong_regex_intent(&pattern) {
-        "regex"
+        if RegexMatcher::new(&pattern).is_err() {
+            auto_literal_fallback_reason = Some("unclosed regex meta".to_string());
+            "literal"
+        } else {
+            "regex"
+        }
     } else if requested_syntax == "auto" {
         "literal"
     } else {
@@ -894,6 +1033,7 @@ pub(crate) fn execute(
         requested_paths,
         requested_syntax: requested_syntax.to_string(),
         syntax: syntax.to_string(),
+        auto_literal_fallback_reason,
         case_mode: case_mode.to_string(),
         effective_case: if sensitive {
             "sensitive"
@@ -1060,6 +1200,7 @@ fn scan_request(
         visibility,
         context,
         request.directory_admission.as_ref(),
+        MAX_OWNER_WALK_ENTRIES,
     )?;
     let mut retained_request = request.clone();
     if request.directory_admission.is_some() { retained_request.directory_membership = Some(candidate_membership(&candidates)); }
@@ -1078,6 +1219,15 @@ fn scan_request(
 
     // Indexed parallel iteration preserves candidate order in the collected
     // vector while each Rayon worker reuses its grep-searcher line buffer.
+    let literal_hint_candidates: Vec<PathBuf> = if request.syntax == "regex"
+        && has_regex_metacharacters(&request.pattern)
+    {
+        candidates.iter().map(|c| c.path.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    // Indexed parallel iteration preserves candidate order in the collected
+    // vector while each Rayon worker reuses its grep-searcher line buffer.
     let metrics = Arc::new(ScanMetrics::default());
     let scans: Vec<CandidateScan> = candidates
         .into_par_iter()
@@ -1090,12 +1240,23 @@ fn scan_request(
                 )
             },
             |(searcher, matcher), candidate| {
+                if let Err(error) = context.check() {
+                    if matches!(error, crate::dispatch::NativeError::Cancelled) {
+                        return Err(error.to_string());
+                    }
+                }
                 if let Some(admission) = &request.directory_admission { admission.validate_source(&candidate.path)?; }
-                Ok::<_, String>(scan_candidate_streaming(candidate, matcher, searcher, context, &metrics))
+                let scan = scan_candidate_streaming(candidate, matcher, &request.pattern, searcher, context, &metrics);
+                if context.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(crate::dispatch::NativeError::Cancelled.to_string());
+                }
+                Ok::<_, String>(scan)
             },
         )
         .collect::<Result<Vec<_>, String>>()?;
-
+    if context.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(crate::dispatch::NativeError::Cancelled.to_string());
+    }
     let path = dataset_path();
     let file = OpenOptions::new()
         .create_new(true)
@@ -1115,7 +1276,14 @@ fn scan_request(
         if let Some(signature) = scan.signature.clone() {
             signatures.push(signature);
         }
+        let is_explicit_file = candidate
+            .selectors
+            .iter()
+            .any(|&selector| ledger[selector].explicit_file);
         if scan.binary {
+            if !is_explicit_file && is_known_binary_asset(&candidate.path) {
+                continue;
+            }
             coverage_complete = false;
             exceptions.push(ExceptionalOutcome {
                 path: path_label.clone(),
@@ -1132,6 +1300,9 @@ fn scan_request(
             continue;
         }
         if let Some(error) = scan.error {
+            if error == "invalid_utf8" && !is_explicit_file && is_known_binary_asset(&candidate.path) {
+                continue;
+            }
             coverage_complete = false;
             let (outcome, reason) = if error == "invalid_utf8" {
                 (TargetOutcome::Skipped, error)
@@ -1322,8 +1493,7 @@ fn scan_request(
                     .push(enriched);
             } else {
                 if let Some(group) = pending.take() {
-                    write_group_record(&mut writer, &group)?;
-                    group_count += 1;
+                    group_count += write_group_record(&mut writer, &group)?;
                 }
                 pending = Some(MatchGroup {
                     path: enriched.path.clone(),
@@ -1334,12 +1504,17 @@ fn scan_request(
             }
         }
         if let Some(group) = pending {
-            write_group_record(&mut writer, &group)?;
-            group_count += 1;
+            group_count += write_group_record(&mut writer, &group)?;
         }
         total_occurrences += file_occurrences;
         drop(content);
     }
+
+    let literal_hint_count = if total_occurrences == 0 && !literal_hint_candidates.is_empty() {
+        count_literal_hints(&literal_hint_candidates, &request.pattern, request.effective_case == "insensitive", context)
+    } else {
+        0
+    };
 
     for row in &mut ledger {
         if matches!(
@@ -1376,10 +1551,64 @@ fn scan_request(
         dataset_path: path,
         group_count,
         total_occurrences,
+        literal_hint_count,
         signatures,
         diagnostics,
         coverage_complete,
     })
+}
+
+fn has_regex_metacharacters(pattern: &str) -> bool {
+    pattern.bytes().any(|b| {
+        matches!(
+            b,
+            b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'?' | b'*' | b'+' | b'.' | b'^' | b'$' | b'|' | b'\\'
+        )
+    })
+}
+
+/// Fast SIMD `memchr::memmem` literal occurrence count used when an explicit regex
+/// with metacharacters yields 0 matches, so callers can warn about unescaped literals.
+fn count_literal_hints(
+    paths: &[PathBuf],
+    pattern: &str,
+    case_insensitive: bool,
+    context: &OperationContext,
+) -> usize {
+    if pattern.is_empty() || paths.is_empty() {
+        return 0;
+    }
+    let needle_bytes: Vec<u8> = if case_insensitive {
+        pattern.to_ascii_lowercase().into_bytes()
+    } else {
+        pattern.as_bytes().to_vec()
+    };
+    let finder = memchr::memmem::Finder::new(&needle_bytes);
+    const MAX_HINT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    paths
+        .par_iter()
+        .map(|path| {
+            if context.check().is_err() {
+                return 0usize;
+            }
+            let Ok(meta) = std::fs::metadata(path) else {
+                return 0;
+            };
+            if !meta.is_file() || meta.len() > MAX_HINT_FILE_BYTES {
+                return 0;
+            }
+            let Ok(mut bytes) = std::fs::read(path) else {
+                return 0;
+            };
+            if crate::lang::detection::is_binary(&bytes) {
+                return 0;
+            }
+            if case_insensitive {
+                bytes.make_ascii_lowercase();
+            }
+            finder.find_iter(&bytes).count()
+        })
+        .sum()
 }
 
 fn mark_candidate_exception(
@@ -1411,6 +1640,7 @@ fn plan_targets(
     visibility: Visibility,
     context: &OperationContext,
     admission: Option<&MatchesAdmission>,
+    owner_walk_cap: usize,
 ) -> Result<
     (
         Vec<TargetLedgerRow>,
@@ -1470,8 +1700,16 @@ fn plan_targets(
         row.canonical = Some(canonical.to_string_lossy().into_owned());
         row.explicit_file = metadata.is_file();
         if metadata.is_file() {
-            if admission.is_some_and(|admission| !admission.explicit_files.contains(&canonical)) {
-                return Err("Matches target changed from its admitted kind or identity; restart the audit".into());
+            if let Some(admission) = admission {
+                if admission.owner_for_path(&canonical).is_some_and(|owner| owner.is_excluded_path(&canonical)) {
+                    row.outcome = TargetOutcome::Zero;
+                    row.reasons.push("path excluded by project scope.exclude policy".into());
+                    ledger.push(row);
+                    continue;
+                }
+                if !admission.explicit_files.contains(&canonical) {
+                    return Err("Matches target changed from its admitted kind or identity; restart the audit".into());
+                }
             }
             row.candidates = 1;
             insert_candidate(&mut candidates, &mut by_canonical, canonical, target_index);
@@ -1479,24 +1717,60 @@ fn plan_targets(
             let report = if let Some(admission) = admission {
                 let index = *admission.directories.get(&canonical).ok_or("Matches directory lacks owning-project admission")?;
                 let owner = &admission.owners[index];
-                if !admitted_walks.contains_key(&index) {
-                    // Project admission keeps the compiled corpus walk. A widened
-                    // `all` admission uses the same admitted-root plain walk:
-                    // configurable ignore files are off, while the owning-project
-                    // boundary, symlink refusal and metadata-only contract stay.
-                    let selection = WalkOptions {
-                        policy_root: Some(owner.root.clone()), min_depth: 1,
-                        deadline: context.deadline, cancelled: Some(context.cancelled.clone()),
-                        candidate_cap: Some(100_000), ..Default::default()
-                    };
-                    let report = if admission.all_visibility {
-                        crate::walk::walk(&owner.root, &WalkOptions { visibility: Visibility::All, ..selection })?
-                    } else {
-                        crate::walk::walk_corpus(&owner.root, &selection, &owner.policy)?
-                    };
-                    admitted_walks.insert(index, report);
-                }
-                let report = &admitted_walks[&index];
+                let selection = WalkOptions {
+                    policy_root: Some(owner.root.clone()), min_depth: 1,
+                    deadline: context.deadline, cancelled: Some(context.cancelled.clone()),
+                    candidate_cap: Some(owner_walk_cap), ..Default::default()
+                };
+                // If the caller explicitly targeted an ignored/build/cache directory
+                // (e.g. `frontend/dist/assets` or `.cache/web`) rather than the owner root,
+                // admit that explicit directory without silently dropping it to `.gitignore`
+                // or `BUILTIN_IGNORED_DIRS` while preserving `scope.exclude` and safety bounds.
+                let explicit_ignored_report = if canonical != owner.root
+                    && visibility == Visibility::Project
+                    && !admission.all_visibility
+                    && crate::walk::is_explicit_ignored_dir_target(&owner.root, &canonical, &owner.policy).unwrap_or(false)
+                {
+                    Some(crate::walk::walk_explicit_ignored_dir(&owner.root, &canonical, &selection, &owner.policy)?)
+                } else {
+                    None
+                };
+                let report_ref = if let Some(ref explicit_rep) = explicit_ignored_report {
+                    explicit_rep
+                } else {
+                    if !admitted_walks.contains_key(&index) {
+                        // The owner remains the policy and traversal root. `all`
+                        // disables configurable ignores but keeps native safety bounds.
+                        let mut scopes = admission.directories.iter()
+                            .filter_map(|(directory, owner_index)| (*owner_index == index).then_some(directory.clone()))
+                            .collect::<Vec<_>>();
+                        // An owner-root selector still requests the whole corpus. Otherwise
+                        // prune unrequested branches inside the same owner-root policy walk,
+                        // before its candidate cap, including every rescue pass.
+                        let whole_root = scopes.iter().any(|scope| scope == &owner.root);
+                        let report = if whole_root {
+                            if admission.all_visibility {
+                                crate::walk::walk_all_corpus(&owner.root, &WalkOptions { visibility: Visibility::All, ..selection }, &owner.policy)?
+                            } else {
+                                crate::walk::walk_corpus(&owner.root, &selection, &owner.policy)?
+                            }
+                        } else {
+                            scopes.sort();
+                            scopes.dedup();
+                            let mut selected = Vec::<PathBuf>::new();
+                            for scope in scopes {
+                                if !selected.iter().any(|parent| scope.starts_with(parent)) {
+                                    selected.push(scope);
+                                }
+                            }
+                            crate::walk::walk_scoped_census(&owner.root, &selected,
+                                &WalkOptions { visibility, ..selection }, &owner.policy)?
+                        };
+                        admitted_walks.insert(index, report);
+                    }
+                    &admitted_walks[&index]
+                };
+                let report = report_ref;
                 let (includes, excludes) = crate::walk::compile_patterns(globs)?;
                 let mut entries = report.entries.iter().filter_map(|entry| {
                     let absolute = owner.root.join(&entry.path);
@@ -1699,12 +1973,79 @@ fn group_accepts(group: &MatchGroup, line: &EnrichedLine) -> bool {
     group.path == line.path && same_owner && nearby_plain && group.matches.len() < 20
 }
 
-fn write_group_record(writer: &mut BufWriter<File>, group: &MatchGroup) -> Result<(), String> {
+const TARGET_CHUNK_RECORD_BYTES: usize = 48 * 1024;
+
+fn write_single_group_record(writer: &mut BufWriter<File>, record: &[u8]) -> Result<(), String> {
+    writer
+        .write_all(record)
+        .and_then(|_| writer.write_all(b"\n"))
+        .map_err(|error| format!("write cursor dataset: {error}"))
+}
+
+fn serialize_bounded_single_match(group: &MatchGroup) -> Result<Vec<u8>, String> {
+    let mut stripped = group.clone();
+    stripped.outline.clear();
+    for row in &mut stripped.matches {
+        row.outline.clear();
+    }
+    let record =
+        serde_json::to_vec(&stripped).map_err(|error| format!("write cursor dataset: {error}"))?;
+    if record.len() <= MAX_GROUP_RECORD_BYTES {
+        return Ok(record);
+    }
+    stripped.owner = None;
+    for row in &mut stripped.matches {
+        row.owner = None;
+        row.enrichment = "exact_line_fallback".into();
+        if row.spans.len() > 32 {
+            row.spans.truncate(32);
+            row.text_clipped = true;
+        }
+        let text_cap = if row.text_clipped { 4096 } else { 2048 };
+        if row.text.len() > text_cap {
+            let mut end = text_cap;
+            while !row.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            row.text.truncate(end);
+            row.text_clipped = true;
+            row.spans.retain(|span| (span.end_byte as usize) <= end);
+        }
+    }
+    let record =
+        serde_json::to_vec(&stripped).map_err(|error| format!("write cursor dataset: {error}"))?;
+    if record.len() <= MAX_GROUP_RECORD_BYTES {
+        return Ok(record);
+    }
+    for row in &mut stripped.matches {
+        if row.text.len() > 2048 {
+            let mut end = 2048;
+            while !row.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            row.text.truncate(end);
+            row.text_clipped = true;
+            row.spans.retain(|span| (span.end_byte as usize) <= end);
+        }
+    }
+    let record =
+        serde_json::to_vec(&stripped).map_err(|error| format!("write cursor dataset: {error}"))?;
+    if record.len() <= MAX_GROUP_RECORD_BYTES {
+        return Ok(record);
+    }
+    Err(format!(
+        "match group exceeded the {MAX_GROUP_RECORD_BYTES}-byte response safety limit; narrow the search target"
+    ))
+}
+
+fn write_group_record(writer: &mut BufWriter<File>, group: &MatchGroup) -> Result<usize, String> {
     let mut record =
         serde_json::to_vec(group).map_err(|error| format!("write cursor dataset: {error}"))?;
-    if record.len() > MAX_GROUP_RECORD_BYTES
-        && group.owner.as_ref().is_some_and(|owner| owner.kind == "TOML key")
-    {
+    if record.len() <= MAX_GROUP_RECORD_BYTES {
+        write_single_group_record(writer, &record)?;
+        return Ok(1);
+    }
+    if group.owner.as_ref().is_some_and(|owner| owner.kind == "TOML key") {
         // Optional context must not turn an otherwise deliverable audit into an error.
         let mut plain = group.clone();
         plain.owner = None;
@@ -1716,16 +2057,93 @@ fn write_group_record(writer: &mut BufWriter<File>, group: &MatchGroup) -> Resul
         }
         record = serde_json::to_vec(&plain)
             .map_err(|error| format!("write cursor dataset: {error}"))?;
+        if record.len() <= MAX_GROUP_RECORD_BYTES {
+            write_single_group_record(writer, &record)?;
+            return Ok(1);
+        }
     }
-    if record.len() > MAX_GROUP_RECORD_BYTES {
+    // Unsplittable empty group (e.g. oversized synthetic owner metadata) still
+    // triggers the safety limit rather than silently fabricating rows.
+    if group.matches.is_empty() {
         return Err(format!(
             "match group exceeded the {MAX_GROUP_RECORD_BYTES}-byte response safety limit; narrow the search target"
         ));
     }
-    writer
-        .write_all(&record)
-        .and_then(|_| writer.write_all(b"\n"))
-        .map_err(|error| format!("write cursor dataset: {error}"))
+    // Strip redundant per-row outlines first, then chunk matches into bounded
+    // <= 48 KiB groups so large classes/`impl` blocks never crash exact search.
+    let mut cleaned = group.clone();
+    for row in &mut cleaned.matches {
+        row.outline.clear();
+    }
+    let cleaned_record =
+        serde_json::to_vec(&cleaned).map_err(|error| format!("write cursor dataset: {error}"))?;
+    if cleaned_record.len() <= MAX_GROUP_RECORD_BYTES {
+        write_single_group_record(writer, &cleaned_record)?;
+        return Ok(1);
+    }
+    // If group-level outline alone blows the chunk target, drop optional outline.
+    let header_probe = MatchGroup {
+        path: cleaned.path.clone(),
+        owner: cleaned.owner.clone(),
+        outline: cleaned.outline.clone(),
+        matches: Vec::new(),
+    };
+    let header_bytes = serde_json::to_vec(&header_probe)
+        .map_err(|error| format!("write cursor dataset: {error}"))?
+        .len();
+    if header_bytes > TARGET_CHUNK_RECORD_BYTES / 2 {
+        cleaned.outline.clear();
+    }
+    if cleaned.matches.len() == 1 {
+        let single = serialize_bounded_single_match(&cleaned)?;
+        write_single_group_record(writer, &single)?;
+        return Ok(1);
+    }
+    let mut written = 0usize;
+    let mut chunk = MatchGroup {
+        path: cleaned.path.clone(),
+        owner: cleaned.owner.clone(),
+        outline: cleaned.outline.clone(),
+        matches: Vec::new(),
+    };
+    for row in cleaned.matches {
+        chunk.matches.push(row);
+        let bytes = serde_json::to_vec(&chunk)
+            .map_err(|error| format!("write cursor dataset: {error}"))?;
+        if bytes.len() > TARGET_CHUNK_RECORD_BYTES {
+            if chunk.matches.len() == 1 {
+                let single = serialize_bounded_single_match(&chunk)?;
+                write_single_group_record(writer, &single)?;
+                written += 1;
+                chunk.matches.clear();
+            } else {
+                let overflow = chunk.matches.pop().expect("non-empty chunk");
+                let flush = serde_json::to_vec(&chunk)
+                    .map_err(|error| format!("write cursor dataset: {error}"))?;
+                if flush.len() <= MAX_GROUP_RECORD_BYTES {
+                    write_single_group_record(writer, &flush)?;
+                } else {
+                    let single = serialize_bounded_single_match(&chunk)?;
+                    write_single_group_record(writer, &single)?;
+                }
+                written += 1;
+                chunk.matches.clear();
+                chunk.matches.push(overflow);
+            }
+        }
+    }
+    if !chunk.matches.is_empty() {
+        let flush = serde_json::to_vec(&chunk)
+            .map_err(|error| format!("write cursor dataset: {error}"))?;
+        if flush.len() <= MAX_GROUP_RECORD_BYTES {
+            write_single_group_record(writer, &flush)?;
+        } else {
+            let single = serialize_bounded_single_match(&chunk)?;
+            write_single_group_record(writer, &single)?;
+        }
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// One rendered group: text block plus per-page counters. Built at a chosen
@@ -1764,7 +2182,7 @@ fn render_group_block(
     let range = if start == end {
         start.to_string()
     } else {
-        format!("{start}-{end}")
+        format!("{start}..{end}")
     };
     let occurrences = group
         .matches
@@ -1794,7 +2212,7 @@ fn render_group_block(
         let range = if item.start == item.end {
             item.start.to_string()
         } else {
-            format!("{}-{}", item.start, item.end)
+            format!("{}..{}", item.start, item.end)
         };
         let _ = writeln!(
             text,
@@ -1888,7 +2306,7 @@ fn render_group_block(
         };
         let matched = group.matches.iter().find(|row| row.line == line);
         let (display_value, line_clipped) = matched.map_or_else(
-            || bounded_line(source_value, &[]),
+            || bounded_line(source_value, &[], ""),
             |row| (row.text.clone(), row.text_clipped),
         );
         let separator = if matched_lines.contains(&line) {
@@ -1943,7 +2361,11 @@ fn render_page_metadata(
     let mut head = String::new();
     let _ = writeln!(head, "# Search: {:?}", scan.request.pattern);
     let syntax_label = if scan.request.requested_syntax == "auto" {
-        format!("auto→{}", scan.request.syntax)
+        if let Some(reason) = scan.request.auto_literal_fallback_reason.as_deref() {
+            format!("auto→{} ({reason})", scan.request.syntax)
+        } else {
+            format!("auto→{}", scan.request.syntax)
+        }
     } else {
         scan.request.syntax.clone()
     };
@@ -2012,6 +2434,14 @@ fn render_page_metadata(
         "Coverage: {coverage} · {} occurrences · {page_match_lines} match lines on this page",
         scan.total_occurrences
     );
+    if scan.total_occurrences == 0 && scan.literal_hint_count > 0 {
+        let _ = writeln!(
+            tail,
+            "Hint: 0 regex matches, but literal string {:?} appears {} time(s) — retry with literal: true (syntax: 'literal').",
+            scan.request.pattern,
+            scan.literal_hint_count,
+        );
+    }
     if let Some(receipt) = cursor_receipt {
         let _ = writeln!(tail, "{MORE_CURSOR_PREFIX}{receipt}");
     }
@@ -2086,6 +2516,7 @@ fn render_page(
                     dataset_path: scan.dataset_path.to_string_lossy().into_owned(),
                     group_count: scan.group_count,
                     total_occurrences: scan.total_occurrences,
+                    literal_hint_count: scan.literal_hint_count,
                     retained_render: true,
                     first_page: !continuation,
                 })
@@ -2109,6 +2540,7 @@ fn render_page(
                 exceptions: state.exceptions,
                 group_count: state.group_count,
                 total_occurrences: state.total_occurrences,
+                literal_hint_count: state.literal_hint_count,
                 signatures: state.signatures,
                 diagnostics: state.diagnostics,
                 coverage_complete: state.coverage_complete,
@@ -2370,6 +2802,7 @@ fn render_page(
                 dataset_path: scan.dataset_path.to_string_lossy().into_owned(),
                 group_count: scan.group_count,
                 total_occurrences: scan.total_occurrences,
+                literal_hint_count: scan.literal_hint_count,
                 retained_render: false,
                 first_page: false,
             })
@@ -2442,6 +2875,7 @@ fn render_page(
         "coverage": {
             "complete": scan.coverage_complete,
             "occurrences": scan.total_occurrences,
+            "literalHintCount": scan.literal_hint_count,
             "groups": scan.group_count,
             "returnedGroups": kept,
             "pageStartGroup": start_group,
@@ -2452,6 +2886,7 @@ fn render_page(
             "omittedExceptions": scan.exceptions.len().saturating_sub(MAX_STRUCTURED_EXCEPTIONS),
         },
         "cursor": successor,
+        "literalHintCount": scan.literal_hint_count,
         "executionDiagnostics": scan.diagnostics,
     });
     // Only files represented on this page need to cross the private proof boundary.
@@ -2588,9 +3023,81 @@ fn render_exceptions(text: &mut String, exceptions: &[ExceptionalOutcome]) {
     }
 }
 
-fn bounded_line(value: &str, spans: &[MatchSpan]) -> (String, bool) {
+fn bounded_line(value: &str, spans: &[MatchSpan], pattern: &str) -> (String, bool) {
     if value.len() <= MAX_RENDERED_LINE_BYTES {
         return (value.to_string(), false);
+    }
+    if spans.len() > 1 {
+        const WINDOW_RADIUS: usize = 120;
+        const MAX_WINDOWS: usize = 32;
+        const MAX_MERGED_WINDOW_BYTES: usize = 600;
+
+        struct SpanWindow {
+            start: usize,
+            end: usize,
+            first_col: usize,
+            span_count: usize,
+        }
+
+        let mut merged: Vec<SpanWindow> = Vec::new();
+        for span in spans {
+            let s_start = span.start_byte.min(value.len());
+            let s_end = span.end_byte.min(value.len()).max(s_start);
+            let mut w_start = s_start.saturating_sub(WINDOW_RADIUS);
+            let mut w_end = (s_end + WINDOW_RADIUS).min(value.len());
+            while w_start < s_start && !value.is_char_boundary(w_start) {
+                w_start += 1;
+            }
+            while w_end > s_end && !value.is_char_boundary(w_end) {
+                w_end -= 1;
+            }
+            if let Some(last) = merged.last_mut() {
+                if w_start <= last.end && w_end.saturating_sub(last.start) <= MAX_MERGED_WINDOW_BYTES {
+                    last.end = last.end.max(w_end);
+                    last.span_count += 1;
+                    continue;
+                }
+            }
+            merged.push(SpanWindow {
+                start: w_start,
+                end: w_end,
+                first_col: span.start_column + 1,
+                span_count: 1,
+            });
+        }
+
+        let mut parts = Vec::with_capacity(merged.len().min(MAX_WINDOWS));
+        let mut covered_spans = 0usize;
+        for window in merged.iter().take(MAX_WINDOWS) {
+            covered_spans += window.span_count;
+            let lead = if window.start > 0 { "…" } else { "" };
+            let trail = if window.end < value.len() { "…" } else { "" };
+            parts.push(format!(
+                "@[col {}]: {lead}{}{trail}",
+                window.first_col,
+                &value[window.start..window.end]
+            ));
+        }
+        let mut out = parts.join("  |  ");
+        let omitted_spans = spans.len().saturating_sub(covered_spans);
+        if omitted_spans > 0 {
+            // A crowded minified line still hides matches past the cap, so the
+            // elision notice must be actionable: quote the raw pattern plus the
+            // first identifier near the next hidden match (e.g. `Ec.{0,40}threshold`)
+            // so the agent can re-target specific call sites instead of re-reading
+            // the same oversized line.
+            let _ = match narrowing_hint_example(pattern, spans.get(covered_spans), value) {
+                Some(example) => write!(
+                    out,
+                    " …(+{omitted_spans} more matches on this line — narrow pattern e.g. '{example}' to target specific call sites)"
+                ),
+                None => write!(
+                    out,
+                    " …(+{omitted_spans} more matches on this line — narrow the pattern to target specific call sites)"
+                ),
+            };
+        }
+        return (out, true);
     }
     let anchor = spans
         .first()
@@ -2617,6 +3124,41 @@ fn bounded_line(value: &str, spans: &[MatchSpan]) -> (String, bool) {
         String::new()
     };
     (format!("{prefix}{}{suffix}", &value[start..end]), true)
+}
+
+/// Concrete narrowing example for a crowded line: the raw pattern plus the
+/// first identifier-like token (>= 4 chars) within 40 bytes after the first
+/// omitted match, e.g. `Ec.{0,40}threshold` for `marker.bind(Ec,{threshold:0.42})`.
+fn narrowing_hint_example(
+    pattern: &str,
+    first_omitted: Option<&MatchSpan>,
+    value: &str,
+) -> Option<String> {
+    const LOOKAHEAD_BYTES: usize = 40;
+    const MIN_TOKEN: usize = 4;
+    let span = first_omitted?;
+    let bytes = value.as_bytes();
+    let from = (span.end_byte as usize).min(value.len());
+    let limit = value.len().min(from.saturating_add(LOOKAHEAD_BYTES));
+    let mut index = from;
+    while index < limit {
+        let byte = bytes[index];
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            let mut end = index + 1;
+            while end < value.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end - start >= MIN_TOKEN {
+                // Only ASCII bytes were consumed, so start..end is a valid UTF-8 slice.
+                return Some(format!("{pattern}.{{0,40}}{}", &value[start..end]));
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    None
 }
 
 fn render_filter(policies: &[EffectiveFilterPolicy], visibility: &str) -> String {
@@ -2670,6 +3212,58 @@ mod tests {
     }
 
     #[test]
+    fn admitted_matches_selects_directories_before_owner_walk_cap() {
+        for visibility in [Visibility::All, Visibility::Project] {
+            let project = tempfile::tempdir().unwrap();
+            let root = project.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join(".git")).unwrap();
+            let sibling = root.join("a-wide");
+            std::fs::create_dir(&sibling).unwrap();
+            for index in 0..24 {
+                std::fs::write(sibling.join(format!("{index:02}.txt")), "unrelated\n").unwrap();
+            }
+            let selected = root.join("z-scope");
+            std::fs::create_dir_all(selected.join("deep")).unwrap();
+            let near = selected.join("near.txt");
+            let deep = selected.join("deep/found.txt");
+            std::fs::write(&near, "needle\n").unwrap();
+            std::fs::write(&deep, "needle\n").unwrap();
+            let owner = matches_owner(&root, &[]);
+            let admission: MatchesAdmission = serde_json::from_value(json!({
+                "owners": [owner], "directories": {
+                    selected.to_string_lossy().as_ref(): 0,
+                    selected.join("deep").to_string_lossy().as_ref(): 0,
+                }, "explicitFiles": [], "allVisibility": visibility == Visibility::All,
+            })).unwrap();
+            let (_, context) = context(&root);
+            let selected_paths = vec![selected.to_string_lossy().into_owned(),
+                selected.join("deep").to_string_lossy().into_owned()];
+            let (rows, candidates, _, _, complete) = plan_targets(
+                &selected_paths, &selected_paths, &[], visibility, &context, Some(&admission), 8,
+            ).unwrap();
+            assert!(complete, "selected scope must complete under the same low cap: {rows:?}");
+            assert_eq!(rows.iter().map(|row| row.candidates).collect::<Vec<_>>(), vec![2, 1]);
+            assert_eq!(candidates.len(), 2, "overlapping selectors must deduplicate files");
+            assert_eq!(candidates.iter().find(|candidate| candidate.path == deep).unwrap().selectors, vec![0, 1]);
+            assert_eq!(candidates.iter().find(|candidate| candidate.path == near).unwrap().selectors, vec![0]);
+            assert!(candidates.iter().all(|candidate| !candidate.path.starts_with(&sibling)));
+
+            let root_admission: MatchesAdmission = serde_json::from_value(json!({
+                "owners": [matches_owner(&root, &[])],
+                "directories": { root.to_string_lossy().as_ref(): 0 },
+                "explicitFiles": [], "allVisibility": visibility == Visibility::All,
+            })).unwrap();
+            let root_paths = vec![root.to_string_lossy().into_owned()];
+            let (rows, _, _, _, complete) = plan_targets(
+                &root_paths, &root_paths, &[], visibility, &context, Some(&root_admission), 8,
+            ).unwrap();
+            assert!(!complete, "whole-owner selection still obeys the cap");
+            assert_eq!(rows[0].outcome, TargetOutcome::Partial);
+            assert!(rows[0].reasons.iter().any(|reason| reason.contains("CandidateCap")));
+        }
+    }
+
+    #[test]
     fn admitted_directories_filter_before_opening_and_preserve_mixed_selector_attribution() {
         for syntax in ["literal", "regex"] {
             let a = tempfile::tempdir().unwrap();
@@ -2698,10 +3292,13 @@ mod tests {
                 "syntax": syntax, "paths": paths, "matchesAdmission": admission, "contextLines": 0,
                 "retainMatchesRender": true }), &native.cache, &native.session, &context).unwrap();
             let data = &output.structured["data"];
-            assert_eq!(data["coverage"]["occurrences"], 5, "{}", output.text);
+            // Since the scope.exclude native enforcement (5a52d388), explicit files
+            // no longer bypass a project exclude policy: the gated selector stays in
+            // the ledger with Zero occurrences instead of contributing a match.
+            assert_eq!(data["coverage"]["occurrences"], 4, "{}", output.text);
             let ledger = data["targets"].as_array().unwrap();
             assert_eq!(ledger.len(), 4);
-            assert_eq!(ledger.iter().map(|row| row["occurrences"].as_u64().unwrap()).collect::<Vec<_>>(), vec![3, 1, 1, 3]);
+            assert_eq!(ledger.iter().map(|row| row["occurrences"].as_u64().unwrap()).collect::<Vec<_>>(), vec![3, 1, 0, 3]);
             assert!(output.text.contains("binary_nul"));
             assert!(output.text.contains("data.lock") && output.text.contains("bundle.min.js"));
             for denied in [a.join("src/ignored/hidden.ts"), a.join("src/child/hidden.ts"),
@@ -2710,7 +3307,7 @@ mod tests {
                 assert_eq!(source_read_count(&denied), 0);
             }
             assert_eq!(stream_scan_count(&a.join("src/allowed.ts")), 1, "aliases scan once");
-            assert_eq!(stream_scan_count(&a.join("src/excluded/hidden.ts")), 1, "explicit file override is retained");
+            assert_eq!(stream_scan_count(&a.join("src/excluded/hidden.ts")), 0, "explicit file under scope.exclude is gated before open");
             for row in data["sourceRows"].as_array().unwrap() {
                 let text = std::fs::read_to_string(context.root.join(row["path"].as_str().unwrap())).unwrap();
                 assert_eq!(row["text"].as_str().unwrap(), text.lines().nth(row["line"].as_u64().unwrap() as usize - 1).unwrap());
@@ -2719,7 +3316,7 @@ mod tests {
             assert_eq!(native.session.cursor_owner_data(&origin)["matchesAdmission"], admission);
             let refit = json!({ "renderMatches": origin, "matchesRenderBytes": 12_000 });
             let replay = execute(&refit, &native.cache, &native.session, &context).unwrap();
-            assert_eq!(replay.structured["data"]["coverage"]["occurrences"], 5);
+            assert_eq!(replay.structured["data"]["coverage"]["occurrences"], 4);
             assert_eq!(stream_scan_count(&a.join("src/allowed.ts")), 1);
         }
     }
@@ -2975,6 +3572,63 @@ mod tests {
     }
 
     #[test]
+    fn crowded_minified_line_renders_32_span_windows_and_actionable_narrowing_hint() {
+        let root = tempfile::tempdir().unwrap();
+        // 20 well-spaced fixed-length occurrences on one >2 KB minified line: every
+        // match must render as its own @[col N] window under the 32-window cap,
+        // including match #15, with no elision notice.
+        let occurrence = |index: usize, base: u32| {
+            format!(
+                "{}marker.bind(Ec,{{threshold:{base}.{index:02}}})",
+                if index > 0 { " ".repeat(480) } else { String::new() }
+            )
+        };
+        let spread_line: String = (0..20).map(|i| occurrence(i, 0)).collect();
+        // 40 occurrences: the first 32 render, and the remaining 8 are announced
+        // with a concrete narrowing example built from the pattern plus the first
+        // identifier after the first hidden match (`Ec.{0,40}threshold`).
+        let crowded_line: String = (0..40).map(|i| occurrence(i, 1)).collect();
+        let spread = root.path().join("spread.min.js");
+        let crowded = root.path().join("crowded.min.js");
+        std::fs::write(&spread, format!("{spread_line}\n")).unwrap();
+        std::fs::write(&crowded, format!("{crowded_line}\n")).unwrap();
+        let (native, context) = context(root.path());
+
+        let spread_args = json!({ "pattern": "Ec", "syntax": "literal", "paths": [&spread] });
+        let spread_output = execute(&spread_args, &native.cache, &native.session, &context)
+            .unwrap();
+        // Derive the expected column from the fixture instead of hand-counting bytes:
+        // each occurrence is `marker.bind(Ec,{threshold:0.NN})` (32 bytes) plus 480
+        // padding spaces, so match #15 (0-based 14) starts at 12 + 14 * 512.
+        let pitch = 480 + "marker.bind(Ec,{threshold:0.00})".len();
+        let expected_col = "marker.bind(".len() + 14 * pitch + 1;
+        assert!(spread_output
+            .text
+            .contains(&format!("@[col {expected_col}]")));
+        assert_eq!(
+            spread_output.text.matches("@[col ").count(),
+            20,
+            "all 20 spans must render under the 32-window cap"
+        );
+        assert!(
+            !spread_output.text.contains("more matches on this line"),
+            "no elision notice is allowed while spans fit the cap"
+        );
+
+        let crowded_args = json!({ "pattern": "Ec", "syntax": "literal", "paths": [&crowded] });
+        let crowded_output = execute(&crowded_args, &native.cache, &native.session, &context)
+            .unwrap();
+        assert_eq!(
+            crowded_output.text.matches("@[col ").count(),
+            32,
+            "the crowded line renders exactly 32 span windows"
+        );
+        assert!(crowded_output.text.contains(
+            "…(+8 more matches on this line — narrow pattern e.g. 'Ec.{0,40}threshold' to target specific call sites)"
+        ));
+    }
+
+    #[test]
     fn regex_alternation_invalid_regex_cursor_idempotence_and_source_drift() {
         let root = tempfile::tempdir().unwrap();
         let mut source = String::new();
@@ -3059,14 +3713,18 @@ mod tests {
         )
         .unwrap();
         assert!(auto.text.contains("Resolved: auto→regex"));
-        let invalid_auto = execute(
+        let auto_fallback = execute(
             &json!({ "pattern": "hola|(", "syntax": "auto", "paths": root.path() }),
             &native.cache,
             &native.session,
             &context,
         )
-        .unwrap_err();
-        assert!(invalid_auto.contains("invalid regex"));
+        .unwrap();
+        assert!(
+            auto_fallback.text.contains("Resolved: auto→literal (unclosed regex meta)"),
+            "auto syntax with broken regex meta must fall back to literal: {}",
+            auto_fallback.text
+        );
     }
 
     #[test]
@@ -4427,6 +5085,89 @@ mod tests {
         assert_eq!(source_read_count(&deep), reads_before, "a revoked refit must not re-read admitted source");
     }
 
+    /// `scope.exclude` (`excludedPrefixes`) is a hard security/privacy boundary
+    /// that MUST remain enforced under `visibility: "all"` (both scoped and
+    /// whole-root) and on direct explicit file targets without ever opening the
+    /// excluded file.
+    #[test]
+    fn all_visibility_and_explicit_file_enforce_excluded_prefixes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for relative in [
+            ".cache/web/docs.example.com/public.html",
+            ".cache/web/docs.example.com/private/secret.html",
+        ] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "NEEDLE_SCOPE_EXCLUDE_7711\n").unwrap();
+        }
+        let secret = root.join(".cache/web/docs.example.com/private/secret.html").canonicalize().unwrap();
+        let public = root.join(".cache/web/docs.example.com/public.html").canonicalize().unwrap();
+        let owner = matches_owner(&root, &[".cache/web/docs.example.com/private"]);
+        let (native, context) = context(&root);
+
+        // 1. Scoped visibility=all skips excludedPrefixes without opening secret.html
+        let scoped_admission = json!({
+            "owners": [owner.clone()],
+            "directories": { root.join(".cache/web").to_string_lossy().as_ref(): 0 },
+            "explicitFiles": [],
+            "allVisibility": true,
+        });
+        let scoped = execute(
+            &json!({ "pattern": "NEEDLE_SCOPE_EXCLUDE_7711", "syntax": "literal", "paths": [root.join(".cache/web")],
+                "visibility": "all", "matchesAdmission": scoped_admission, "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        ).unwrap();
+        let scoped_groups = scoped.structured["data"]["groups"].as_array().unwrap();
+        assert_eq!(scoped_groups.len(), 1, "expected only public.html: {scoped_groups:?}");
+        assert_eq!(
+            root.join(scoped_groups[0]["path"].as_str().unwrap()).canonicalize().unwrap(),
+            public,
+        );
+        assert_eq!(stream_scan_count(&secret), 0, "scoped all-visibility opened secret.html");
+        assert_eq!(source_read_count(&secret), 0, "scoped all-visibility read secret.html");
+
+        // 2. Whole-root visibility=all skips excludedPrefixes without opening secret.html
+        let whole_admission = json!({
+            "owners": [owner.clone()],
+            "directories": { root.to_string_lossy().as_ref(): 0 },
+            "explicitFiles": [],
+            "allVisibility": true,
+        });
+        let whole = execute(
+            &json!({ "pattern": "NEEDLE_SCOPE_EXCLUDE_7711", "syntax": "literal", "paths": [root.clone()],
+                "visibility": "all", "matchesAdmission": whole_admission, "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        ).unwrap();
+        let whole_groups = whole.structured["data"]["groups"].as_array().unwrap();
+        assert_eq!(whole_groups.len(), 1, "expected only public.html in whole-root all: {whole_groups:?}");
+        assert_eq!(stream_scan_count(&secret), 0, "whole-root all-visibility opened secret.html");
+        assert_eq!(source_read_count(&secret), 0, "whole-root all-visibility read secret.html");
+
+        // 3. Direct explicit file inside excludedPrefixes returns 0 hits and never opens secret.html
+        let file_admission = json!({
+            "owners": [owner],
+            "directories": {},
+            "explicitFiles": [],
+            "allVisibility": false,
+        });
+        let direct = execute(
+            &json!({ "pattern": "NEEDLE_SCOPE_EXCLUDE_7711", "syntax": "literal", "paths": [secret.clone()],
+                "visibility": "project", "matchesAdmission": file_admission, "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        ).unwrap();
+        assert_eq!(direct.structured["data"]["groups"].as_array().unwrap().len(), 0);
+        assert_eq!(stream_scan_count(&secret), 0, "direct explicit file opened secret.html");
+        assert_eq!(source_read_count(&secret), 0, "direct explicit file read secret.html");
+    }
+
     #[test]
     fn admission_visibility_must_match_the_request() {
         let project = tempfile::tempdir().unwrap();
@@ -4448,5 +5189,131 @@ mod tests {
         accepted["matchesAdmission"] = widened_admission;
         accepted["visibility"] = json!("all");
         assert!(execute(&accepted, &native.cache, &native.session, &context).is_ok());
+    }
+
+    #[test]
+    fn regex_zero_matches_surfaces_memmem_literal_hint_count() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("sample.ts"),
+            "const a = items[0];\nconst b = items[0] + items[0];\n",
+        )
+        .unwrap();
+        let (native, context) = context(&root);
+        // `items[0]` in regex matches `items0`, which has 0 matches here,
+        // while the literal string `items[0]` occurs 3 times.
+        let output = execute(
+            &json!({ "pattern": "items[0]", "literal": false, "paths": [root.join("sample.ts")], "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(output.structured["data"]["coverage"]["occurrences"], 0);
+        assert_eq!(output.structured["data"]["literalHintCount"], 3);
+        assert_eq!(output.structured["data"]["coverage"]["literalHintCount"], 3);
+        assert!(
+            output.text.contains("appears 3 time(s)"),
+            "expected literal hint in text: {}",
+            output.text
+        );
+    }
+
+    #[test]
+    fn cancelled_matches_scan_aborts_immediately_without_eintr_livelock() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let payload = "alpha beta gamma delta\n".repeat(4_000);
+        for i in 0..8 {
+            std::fs::write(root.join(format!("file-{i}.txt")), &payload).unwrap();
+        }
+        let (native, context) = context(&root);
+        context
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let err = execute(
+            &json!({ "pattern": "alpha", "syntax": "literal", "paths": [root.join("file-0.txt")], "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "cancelled scan took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.starts_with("[pi-nav:cancelled]"),
+            "expected cancelled error, got: {err}"
+        );
+        // Direct scan_candidate_streaming must also exit cleanly without EINTR livelock
+        // when ValidatingReader::read encounters a cancelled context.
+        let mut searcher = build_stream_searcher();
+        let matcher = RegexMatcher::new("alpha").unwrap();
+        let metrics = ScanMetrics::default();
+        let mut reader = ValidatingReader::new(
+            std::fs::File::open(root.join("file-0.txt")).unwrap(),
+            &context,
+        );
+        let raw_path = dataset_path();
+        let raw_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&raw_path)
+            .unwrap();
+        let mut sink = MatchSink::new(&matcher, &context, "alpha", BufWriter::new(raw_file));
+        let reader_started = std::time::Instant::now();
+        let res = searcher.search_reader(&matcher, &mut reader, &mut sink);
+        let _ = std::fs::remove_file(&raw_path);
+        assert!(
+            reader_started.elapsed() < std::time::Duration::from_secs(2),
+            "search_reader livelocked on cancel"
+        );
+        assert!(res.is_err());
+        let _ = metrics;
+    }
+
+    #[test]
+    fn directory_walk_skips_png_binary_assets_without_false_partial_coverage() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.ts"), "export const needle = 1;\n").unwrap();
+        // PNG signature has invalid UTF-8 byte 0x89 BEFORE the NUL bytes in IHDR.
+        std::fs::write(
+            root.join("logo.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01",
+        )
+        .unwrap();
+        let (native, context) = context(&root);
+        let dir_output = execute(
+            &json!({ "pattern": "needle", "syntax": "literal", "paths": [&root], "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(dir_output.structured["data"]["coverage"]["complete"], true);
+        assert!(
+            dir_output.text.contains("Coverage: complete"),
+            "expected complete coverage when skipping .png in dir walk: {}",
+            dir_output.text
+        );
+        // Explicit file target on the PNG still reports binary_nul (not invalid_utf8).
+        let explicit_output = execute(
+            &json!({ "pattern": "needle", "syntax": "literal", "paths": [root.join("logo.png")], "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        )
+        .unwrap();
+        assert!(
+            explicit_output.text.contains("binary_nul"),
+            "explicit PNG should report binary_nul, not invalid_utf8: {}",
+            explicit_output.text
+        );
+        assert!(!explicit_output.text.contains("invalid_utf8"));
     }
 }

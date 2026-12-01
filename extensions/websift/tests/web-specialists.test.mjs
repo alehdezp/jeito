@@ -184,6 +184,7 @@ test("specialist failure recovery is operation-aware", async () => {
   const searchTools = new Map();
   registerWebSearchSpecialists({ registerTool(tool) { searchTools.set(tool.name, tool); } }, searchRegistry);
   const searchFailure = await searchTools.get("web_search_exa").execute("id", { query: "q" });
+  assert.equal(searchFailure.isError, true);
   assert.equal(searchFailure.details.failureClass, "empty");
   assert.match(searchFailure.content[0].text, /one changed lexical constraint/);
 
@@ -193,6 +194,7 @@ test("specialist failure recovery is operation-aware", async () => {
   const answerTools = new Map();
   registerWebAnswerSpecialists({ registerTool(tool) { answerTools.set(tool.name, tool); } }, answerRegistry);
   const answerFailure = await answerTools.get("web_answer_exa").execute("id", { question: "q" });
+  assert.equal(answerFailure.isError, true);
   assert.equal(answerFailure.details.failureClass, "empty");
   assert.match(answerFailure.content[0].text, /Reformulate the question or fetch decisive sources/);
 });

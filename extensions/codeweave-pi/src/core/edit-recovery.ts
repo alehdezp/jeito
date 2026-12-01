@@ -3,15 +3,14 @@ import type { ConcreteHunk } from "./patch-parser.ts";
 import { joinLogicalLines, splitLogicalLines } from "./text-normalize.ts";
 import { Worker } from "node:worker_threads";
 
-export type RecoveryMethod = "same_coordinate" | "three_way" | "line_remap" | "session_replay" | "head_tail_drift";
-export type RecoveryRefusal = "not_recovered" | "ambiguous" | "changed_anchor" | "budget_exceeded" | "unknown_snapshot" | "cancelled";
+export type RecoveryMethod = "three_way" | "line_remap" | "session_replay" | "head_tail_drift";
+export type RecoveryRefusal = "not_recovered" | "ambiguous" | "changed_anchor" | "budget_exceeded" | "cancelled";
 
 export interface RecoveryBudget { maxBytes: number; maxLines: number; deadlineMs: number; }
 export interface RecoveryRequest {
   previousText: string;
   currentText: string;
   hunks: ConcreteHunk[];
-  authorizedLines: ReadonlySet<number>;
   isHeadSnapshot?: boolean;
   signal?: AbortSignal;
   budget?: Partial<RecoveryBudget>;
@@ -22,7 +21,6 @@ export interface RecoverySuccess {
   method: RecoveryMethod;
   text: string;
   hunks: ConcreteHunk[];
-  authorizedAfterLines: Set<number>;
   warnings: string[];
 }
 export interface RecoveryFailure { ok: false; reason: RecoveryRefusal; detail: string; }
@@ -41,7 +39,7 @@ export async function recoverEditAsync(request: RecoveryRequest): Promise<Recove
   if (bytes < byteThreshold && lines < lineThreshold) return recoverEdit(request);
   return await new Promise(resolve => {
     const worker = new Worker(new URL("./edit-recovery-worker.ts", import.meta.url), {
-      workerData: { ...request, authorizedLines: [...request.authorizedLines], signal: undefined, now: undefined },
+      workerData: { ...request, signal: undefined, now: undefined },
       execArgv: [],
     });
     let settled = false;
@@ -53,12 +51,10 @@ export async function recoverEditAsync(request: RecoveryRequest): Promise<Recove
       resolve(result);
     };
     const timeout = setTimeout(() => { void worker.terminate(); finish({ ok: false, reason: "budget_exceeded", detail: "recovery worker exceeded its deadline" }); }, recoveryBudget(request.budget).deadlineMs);
+    timeout.unref?.();
     const abort = () => { void worker.terminate(); finish({ ok: false, reason: "cancelled", detail: "recovery worker was cancelled" }); };
     request.signal?.addEventListener("abort", abort, { once: true });
-    worker.once("message", message => {
-      const result = message as RecoveryResult & { authorizedAfterLines?: number[] };
-      finish(result.ok ? { ...result, authorizedAfterLines: new Set(result.authorizedAfterLines ?? []) } : result);
-    });
+    worker.once("message", message => finish(message as RecoveryResult));
     worker.once("error", error => finish({ ok: false, reason: "not_recovered", detail: `recovery worker failed: ${error.message}` }));
   });
 }
@@ -71,7 +67,7 @@ export function recoverEdit(request: RecoveryRequest): RecoveryResult {
   const headTailOnly = request.hunks.length > 0 && request.hunks.every(hunk => hunk.kind === "insert" && (hunk.position === "head" || hunk.position === "tail"));
   if (headTailOnly) {
     const text = applyConcreteHunks(request.currentText, request.hunks);
-    return success("head_tail_drift", text, request.hunks, request, ["Recovered stale start/end insertion against current content; no historical line anchor was remapped."]);
+    return success("head_tail_drift", text, request.hunks, ["Recovered stale start/end insertion against current content; no historical line anchor was remapped."]);
   }
 
   let stopped = checkpoint();
@@ -81,7 +77,7 @@ export function recoverEdit(request: RecoveryRequest): RecoveryResult {
     const patch = structuredPatch("file", "file", request.previousText, historicalEdited, "", "", { context: 3 });
     const merged = applyStructuredPatch(request.currentText, patch, { fuzzFactor: 0 });
     if (typeof merged === "string" && merged !== request.currentText) {
-      return success("three_way", merged, request.hunks, request, [request.isHeadSnapshot === false ? "Recovered an older in-session hash by exact-context three-way merge." : "Recovered external file drift by exact-context three-way merge with fuzz 0."]);
+      return success("three_way", merged, request.hunks, [request.isHeadSnapshot === false ? "Recovered an older in-session hash by exact-context three-way merge." : "Recovered external file drift by exact-context three-way merge with fuzz 0."]);
     }
   }
 
@@ -91,7 +87,7 @@ export function recoverEdit(request: RecoveryRequest): RecoveryResult {
   if (remapped.ok) {
     const text = safeApply(request.currentText, remapped.hunks);
     if (text !== undefined && text !== request.currentText) {
-      return success("line_remap", text, remapped.hunks, request, [`Recovered the stale hash by unchanged-line remapping with one uniform ${signed(remapped.offset)} line offset.`]);
+      return success("line_remap", text, remapped.hunks, [remapped.offset === 0 ? "Recovered the stale hash: its target rows did not move." : `Recovered the stale hash by unchanged-line remapping with one uniform ${signed(remapped.offset)} line offset.`]);
     }
   }
 
@@ -99,7 +95,7 @@ export function recoverEdit(request: RecoveryRequest): RecoveryResult {
   if (stopped) return stopped;
   if (request.isHeadSnapshot === false && equalLineCount(request.previousText, request.currentText) && anchorsHaveSameContent(request.previousText, request.currentText, request.hunks)) {
     const text = safeApply(request.currentText, request.hunks);
-    if (text !== undefined && text !== request.currentText) return success("session_replay", text, request.hunks, request, ["Recovered an older in-session hash by guarded session-chain replay; verify the compact edit result."]);
+    if (text !== undefined && text !== request.currentText) return success("session_replay", text, request.hunks, ["Recovered an older in-session hash by guarded session-chain replay; verify the compact edit result."]);
   }
 
   return { ok: false, reason: remapped.reason ?? "not_recovered", detail: remapped.detail ?? "historical anchors could not be recovered uniquely" };
@@ -130,22 +126,8 @@ export function cloneConcreteHunks(hunks: readonly ConcreteHunk[]): ConcreteHunk
   return hunks.map(hunk => hunk.kind === "replace" || hunk.kind === "insert" ? { ...hunk, body: [...hunk.body] } : { ...hunk }) as ConcreteHunk[];
 }
 
-function success(method: RecoveryMethod, text: string, hunks: ConcreteHunk[], request: RecoveryRequest, warnings: string[]): RecoverySuccess {
-  return { ok: true, method, text, hunks: cloneConcreteHunks(hunks), authorizedAfterLines: provenanceAfterText(request.currentText, text, sameCoordinateAuthorized(request)), warnings };
-}
-function provenanceAfterText(currentText: string, afterText: string, currentSeen: ReadonlySet<number>): Set<number> {
-  const current = splitLogicalLines(currentText).lines;
-  const after = splitLogicalLines(afterText).lines;
-  const seen = new Set<number>();
-  let currentLine = 1;
-  let afterLine = 1;
-  for (const change of diffArrays(current, after)) {
-    const count = change.value.length;
-    if (change.added) { for (let offset = 0; offset < count; offset++) seen.add(afterLine + offset); afterLine += count; }
-    else if (change.removed) currentLine += count;
-    else { for (let offset = 0; offset < count; offset++) if (currentSeen.has(currentLine + offset)) seen.add(afterLine + offset); currentLine += count; afterLine += count; }
-  }
-  return seen;
+function success(method: RecoveryMethod, text: string, hunks: ConcreteHunk[], warnings: string[]): RecoverySuccess {
+  return { ok: true, method, text, hunks: cloneConcreteHunks(hunks), warnings };
 }
 function safeApply(text: string, hunks: ConcreteHunk[]): string | undefined { try { return applyConcreteHunks(text, hunks); } catch { return undefined; } }
 function applyConcreteHunks(text: string, hunks: ConcreteHunk[]): string {
@@ -187,7 +169,7 @@ function remapHunks(previousText: string, currentText: string, hunks: ConcreteHu
     if (!contextMatches(line, mapped, anchorSet, map, previous.length, duplicate)) return { ok: false, reason: "ambiguous", detail: `anchor line ${line} has no unique unchanged context` };
     offsets.push(mapped - line);
   }
-  if (!offsets.every(offset => offset === offsets[0]) || offsets[0] === 0) return { ok: false, reason: "ambiguous", detail: "anchors do not share one non-zero offset" };
+  if (!offsets.every(offset => offset === offsets[0])) return { ok: false, reason: "ambiguous", detail: "anchors do not share one offset" };
   return { ok: true, offset: offsets[0]!, hunks: shiftHunks(hunks, offsets[0]!) };
 }
 function buildLineMap(previous: string[], current: string[]): Map<number, number> {
@@ -214,7 +196,6 @@ function anchorLines(hunks: ConcreteHunk[]): number[] { const out = new Set<numb
 function shiftHunks(hunks: ConcreteHunk[], offset: number): ConcreteHunk[] { return hunks.map(hunk => hunk.kind === "replace" ? { ...hunk, start: hunk.start + offset, end: hunk.end + offset, body: [...hunk.body] } : hunk.kind === "delete" ? { ...hunk, start: hunk.start + offset, end: hunk.end + offset } : hunk.position === "before" || hunk.position === "after" ? { ...hunk, lineNumber: hunk.lineNumber + offset, body: [...hunk.body] } : { ...hunk, body: [...hunk.body] }); }
 function anchorsHaveSameContent(previousText: string, currentText: string, hunks: ConcreteHunk[]): boolean { const previous = splitLogicalLines(previousText).lines, current = splitLogicalLines(currentText).lines; return anchorLines(hunks).every(line => line <= previous.length && line <= current.length && previous[line - 1] === current[line - 1]); }
 function equalLineCount(a: string, b: string): boolean { return splitLogicalLines(a).lines.length === splitLogicalLines(b).lines.length; }
-function sameCoordinateAuthorized(request: RecoveryRequest): Set<number> { const previous = splitLogicalLines(request.previousText).lines, current = splitLogicalLines(request.currentText).lines; return new Set([...request.authorizedLines].filter(line => line <= previous.length && line <= current.length && previous[line - 1] === current[line - 1])); }
 function countLines(text: string): number { if (!text) return 1; let count = 1; for (let index = 0; index < text.length; index++) if (text.charCodeAt(index) === 10) count++; return count; }
 function positiveInteger(value: number | undefined, fallback: number): number { return Number.isFinite(value) && Number(value) > 0 ? Math.floor(Number(value)) : fallback; }
 function signed(value: number): string { return value > 0 ? `+${value}` : String(value); }

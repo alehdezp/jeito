@@ -4,7 +4,7 @@
 // Ranker: heading weighting, relevance floor, not-found contract.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { headingNav, queryDocuments, querySections, SUB_CHARS } from "../src/section-rank.ts";
+import { headingNav, queryDocuments, querySections, rankSnippets, splitRankedUnits, SUB_CHARS, WEAK_SCORE_FLOOR } from "../src/section-rank.ts";
 
 test("heading-looking lines inside code fences do not split sections", () => {
   const body = "# Title\n\n## Real heading\n\n```sh\n# not a heading\nnpm install -g tool\n```\n\nafter the fence\n";
@@ -84,4 +84,192 @@ test("queryDocuments ranks one shared corpus and preserves source-local line ran
   assert.equal(tool.startLine, 4, "line ranges remain local to the source document");
   assert.equal(rank.notFound, false);
   assert.equal(rank.documentCount, 3);
+});
+
+test("splitRankedUnits preserves fence-safe sub-splitting and exact 1-based line ranges across large code blocks", () => {
+  const codeLines = Array.from({ length: 45 }, (_, i) => `# comment line ${i + 1}: const step_${i + 1} = "${"x".repeat(45)}";`);
+  const body = [
+    "# Guide",
+    "",
+    "## Large Code Section",
+    "",
+    "Intro prose mentioning setup.",
+    "",
+    "```ts",
+    ...codeLines,
+    "```",
+    "",
+    "## After Code",
+    "",
+    "Final verification paragraph.",
+  ].join("\n");
+  const bodyLines = body.split("\n");
+  const units = splitRankedUnits(body);
+  assert.ok(units.length >= 3, `expected large code section to sub-split, got ${units.length} units`);
+  // None of the `# comment line ...` lines inside the fence may become headings.
+  assert.equal(units.some((u) => u.heading.startsWith("comment line")), false);
+  // Every unit's startLine..endLine must slice back to the exact original lines.
+  for (const unit of units) {
+    const sliced = bodyLines.slice(unit.startLine - 1, unit.endLine).join("\n").trim();
+    assert.equal(unit.text, sliced, `unit "${unit.heading}" lines ${unit.startLine}-${unit.endLine} must match exact source lines`);
+  }
+  const after = units.find((u) => u.heading === "After Code");
+  assert.ok(after);
+  assert.equal(bodyLines[after.startLine - 1], "");
+  assert.equal(bodyLines[after.endLine - 1], "Final verification paragraph.");
+});
+
+test("CamelCase, acronym, digit, and snake_case sub-tokenization connects identifiers and prose", () => {
+  const body = [
+    "# API Reference",
+    "",
+    "## Server Implementation",
+    "",
+    "```ts",
+    "export class HTTPServer2 {",
+    "  async oauth2_refresh_token(grant: string) { return grant; }",
+    "}",
+    "```",
+    "",
+    "## Unrelated Notes",
+    "",
+    "1. First unrelated bullet.",
+    "2. Second unrelated bullet mentioning nothing about networking.",
+    "",
+    "## Prose Overview",
+    "",
+    "This guide explains how an HTTP server handles an OAuth 2 refresh token lifecycle.",
+  ].join("\n");
+
+  // Prose query hits code identifier HTTPServer2 and prose overview.
+  const fromProse = querySections(body, "http server", 3);
+  assert.equal(fromProse.notFound, false);
+  assert.ok(fromProse.sections.some((s) => s.heading === "Server Implementation"), "prose query must match CamelCase/acronym identifier HTTPServer2");
+  assert.ok(fromProse.sections.some((s) => s.heading === "Prose Overview"));
+
+  // Identifier query hits BOTH the exact identifier section (ranked #1 via compound token) and prose.
+  const fromIdent = querySections(body, "HTTPServer2", 3);
+  assert.equal(fromIdent.notFound, false);
+  assert.equal(fromIdent.sections[0].heading, "Server Implementation", "exact compound identifier must rank #1");
+  assert.ok(fromIdent.sections.some((s) => s.heading === "Prose Overview"), "sub-tokens of HTTPServer2 must also match prose");
+  // Lone stray digit "2" in Unrelated Notes must NOT match HTTPServer2.
+  assert.equal(fromIdent.sections.some((s) => s.heading === "Unrelated Notes"), false);
+
+  // Snake-case + digit identifier query hits prose "OAuth 2 refresh token" and code.
+  const fromSnake = querySections(body, "oauth2_refresh_token", 3);
+  assert.equal(fromSnake.notFound, false);
+  assert.ok(fromSnake.sections.some((s) => s.heading === "Server Implementation"));
+  assert.ok(fromSnake.sections.some((s) => s.heading === "Prose Overview"));
+});
+
+test("per-field BM25F normalizes heading, hierarchy, prose, and code_fence independently", () => {
+  const fillerCodeLines = Array.from({ length: 25 }, (_, i) => `const filler_${i} = ${i};`).join("\n");
+  const body = [
+    "# Platform",
+    "",
+    "## Authentication",
+    "",
+    "General auth notes.",
+    "",
+    "### Timeout",
+    "",
+    "Session expiration settings are documented below.",
+    "",
+    "## Storage",
+    "",
+    "General disk notes.",
+    "",
+    "### Timeout",
+    "",
+    "Disk flush settings are documented below.",
+    "",
+    "## Prose vs Code",
+    "",
+    "The retry backoff policy uses jitter.",
+    "",
+    "```js",
+    fillerCodeLines,
+    "```",
+    "",
+    "## Code Only",
+    "",
+    "Unrelated description text here.",
+    "",
+    "```js",
+    "// The retry backoff policy uses jitter.",
+    fillerCodeLines,
+    "```",
+  ].join("\n");
+
+  // Hierarchy disambiguates identically named child headings.
+  const nested = querySections(body, "authentication timeout", 3);
+  assert.equal(nested.sections[0].heading, "Timeout");
+  assert.match(nested.sections[0].text, /Session expiration/);
+
+  // Same total length and same tf=1, but prose (w=1.0, b=0.50) outranks code_fence (w=0.75, b=0.70)
+  // and unrelated code length never inflates prose length normalization.
+  const fieldRank = querySections(body, "retry backoff policy jitter", 3);
+  assert.equal(fieldRank.sections[0].heading, "Prose vs Code");
+  assert.equal(fieldRank.sections[1].heading, "Code Only");
+  assert.ok(fieldRank.sections[0].score > fieldRank.sections[1].score);
+  assert.ok(fieldRank.topScore >= WEAK_SCORE_FLOOR);
+});
+test("exact phrase and tight-span proximity boost outranks scattered term mentions", () => {
+  const fillerLine = "Background telemetry operational metadata and routine pipeline diagnostics.";
+  const scatteredLines = [
+    "First we validate the token structure during request ingress.",
+    ...Array.from({ length: 12 }, () => fillerLine),
+    "Later a background worker schedules a refresh pass for active sessions.",
+    ...Array.from({ length: 12 }, () => fillerLine),
+    "Finally the socket enforces a timeout guard when upstream stalls.",
+  ].join("\n");
+  const adjacentLines = [
+    ...Array.from({ length: 12 }, () => fillerLine),
+    "Configure the token refresh timeout to 30 seconds for strict expiry.",
+    ...Array.from({ length: 12 }, () => fillerLine),
+  ].join("\n");
+
+  const body = [
+    "# Operations",
+    "",
+    "## Scattered Notes",
+    "",
+    scatteredLines,
+    "",
+    "## Direct Configuration",
+    "",
+    adjacentLines,
+    "",
+    "## Other",
+    "",
+    "Completely unrelated appendix material about billing invoices.",
+  ].join("\n");
+
+  const rank = querySections(body, "token refresh timeout", 3);
+  assert.equal(rank.sections[0].heading, "Direct Configuration", "exact adjacent phrase must strongly outrank scattered mentions");
+  assert.ok(rank.sections[0].score > rank.sections[1].score * 1.15, `expected clear proximity boost, got ${rank.sections[0].score.toFixed(2)} vs ${rank.sections[1].score.toFixed(2)}`);
+
+  // rankSnippets also highlights the exact phrase line.
+  const snips = rankSnippets(body, "token refresh timeout", 2);
+  assert.equal(snips.snippets[0].heading, "Direct Configuration");
+  assert.match(snips.snippets[0].context.find((c) => c.line === snips.snippets[0].matchLine).text, /token refresh timeout/);
+});
+
+test("tilde code fences and root-level fences before the first heading are preserved", () => {
+  const body = [
+    "~~~bash",
+    "# not a markdown heading",
+    "curl https://api.example.com/v2/health",
+    "~~~",
+    "",
+    "## Real Section",
+    "",
+    "Other content.",
+  ].join("\n");
+  const nav = headingNav(body);
+  assert.deepEqual(nav, [{ level: 2, text: "Real Section", line: 6 }]);
+  const units = splitRankedUnits(body);
+  assert.equal(units[0].heading, "");
+  assert.equal(units[0].startLine, 1);
+  assert.match(units[0].text, /curl https:\/\/api\.example\.com/);
 });

@@ -1,5 +1,3 @@
-import type { KeybindingsManager } from "@earendil-works/pi-coding-agent";
-import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui";
 import type { FffRuntime } from "./fff.ts";
 
@@ -65,11 +63,20 @@ function toSuggestion(relativePath: string, label: string, description: string, 
 	};
 }
 
-class FffAtAutocompleteProvider implements AutocompleteProvider {
+export class FffAtAutocompleteProvider implements AutocompleteProvider {
+	// Pi merges every wrapper's triggers into the final provider during setup/rebind.
+	triggerCharacters: string[];
+	private readonly baseProvider: AutocompleteProvider;
+	private readonly runtime: FffRuntime;
+
 	constructor(
-		private readonly baseProvider: AutocompleteProvider,
-		private readonly runtime: FffRuntime,
-	) {}
+		baseProvider: AutocompleteProvider,
+		runtime: FffRuntime,
+	) {
+		this.baseProvider = baseProvider;
+		this.runtime = runtime;
+		this.triggerCharacters = [...new Set([...(baseProvider.triggerCharacters ?? []), "@"])];
+	}
 
 	async getSuggestions(
 		lines: string[],
@@ -85,7 +92,8 @@ class FffAtAutocompleteProvider implements AutocompleteProvider {
 
 		const { rawQuery, isQuotedPrefix } = parseAtPrefix(atPrefix);
 		const candidatesResult = await this.runtime.searchFileCandidates(rawQuery, MAX_RESULTS);
-		if (options.signal.aborted || candidatesResult.isErr() || candidatesResult.value.length === 0) {
+		if (options.signal.aborted) return null;
+		if (candidatesResult.isErr() || candidatesResult.value.length === 0) {
 			return this.baseProvider.getSuggestions(lines, cursorLine, cursorCol, options);
 		}
 
@@ -94,7 +102,7 @@ class FffAtAutocompleteProvider implements AutocompleteProvider {
 			items: candidatesResult.value.map((candidate) => {
 				const matchType = candidate.score?.matchType ? ` · ${candidate.score.matchType}` : "";
 				return toSuggestion(
-					candidate.item.relativePath,
+					candidate.insertionPath ?? candidate.item.relativePath,
 					candidate.item.fileName || candidate.item.relativePath,
 					`${candidate.item.relativePath}${matchType}`,
 					isQuotedPrefix,
@@ -110,7 +118,7 @@ class FffAtAutocompleteProvider implements AutocompleteProvider {
 		item: AutocompleteItem,
 		prefix: string,
 	): { lines: string[]; cursorLine: number; cursorCol: number } {
-		void this.runtime.trackQuery(prefix, normalizeInsertedPath(item.value));
+		if (prefix.startsWith("@") && item.value.startsWith("@")) void this.runtime.trackQuery(prefix, normalizeInsertedPath(item.value));
 		return this.baseProvider.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
 	}
 
@@ -119,26 +127,5 @@ class FffAtAutocompleteProvider implements AutocompleteProvider {
 			shouldTriggerFileCompletion?: (l: string[], line: number, col: number) => boolean;
 		};
 		return candidate.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
-	}
-}
-
-export class FffEditor extends CustomEditor {
-	// The running app's TUI/theme instances come from the pi-tui copy bundled
-	// inside pi-coding-agent, not this workspace's hoisted (older) pi-tui.
-	// Deriving ctor types from typeof CustomEditor keeps both sides on one identity.
-	private readonly runtime: FffRuntime;
-
-	constructor(
-		tui: ConstructorParameters<typeof CustomEditor>[0],
-		theme: ConstructorParameters<typeof CustomEditor>[1],
-		keybindings: KeybindingsManager,
-		runtime: FffRuntime,
-	) {
-		super(tui, theme, keybindings);
-		this.runtime = runtime;
-	}
-
-	override setAutocompleteProvider(provider: AutocompleteProvider): void {
-		super.setAutocompleteProvider(new FffAtAutocompleteProvider(provider, this.runtime));
 	}
 }

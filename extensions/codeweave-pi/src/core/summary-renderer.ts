@@ -158,5 +158,5 @@ function braceSpanIsExact(lines: string[], start: number, end: number): boolean 
 
 function nativeSmartReadUnavailable(input: SummaryInput): string {
   const lineText = typeof input.lines?.length === "number" ? `${input.lines.length} lines. ` : "";
-  return `[${input.displayPath} · smart read unavailable · no edit hash]\n${lineText}No structural provider returned a usable summary. Use a grouped exact selector (e.g. ${input.displayPath}:1-80) for proof/edit authority.`;
+  return `[${input.displayPath} · smart read unavailable · no edit hash]\n${lineText}No structural provider returned a usable summary. Read the needed symbol, section, or line range directly.`;
 }

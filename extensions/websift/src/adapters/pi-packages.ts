@@ -29,9 +29,20 @@ export function createPiPackagesAdapter(fetchImpl: FetchLike = fetch): Adapter {
     },
     async lookup(intent: LookupIntent, ctx: OpContext): Promise<LookupResult[]> {
       try {
-      const url = new URL("https://registry.npmjs.org/-/v1/search");
-      url.searchParams.set("text", `keywords:pi-package ${intent.query}`.trim());
-      url.searchParams.set("size", String(Math.max(1, Math.min(20, intent.limit ?? 5))));
+        const rawLimit = intent.limit ?? 5;
+        const page = intent.page ?? 1;
+        if (!Number.isSafeInteger(rawLimit) || rawLimit < 1 || !Number.isSafeInteger(page) || page < 1) {
+          throw new ProviderError("invalid_input", "Pi package page and limit must produce a safe offset; limit is 1–20.");
+        }
+        const limit = Math.min(20, rawLimit);
+        const offset = (page - 1) * limit;
+        if (!Number.isSafeInteger(offset)) {
+          throw new ProviderError("invalid_input", "Pi package page and limit must produce a safe offset; limit is 1–20.");
+        }
+        const url = new URL("https://registry.npmjs.org/-/v1/search");
+        url.searchParams.set("text", `keywords:pi-package ${intent.query}`.trim());
+        url.searchParams.set("size", String(limit));
+        url.searchParams.set("from", String(offset));
         const response = await fetchImpl(url, { headers: { Accept: "application/json" }, signal: ctx.signal });
         if (!response.ok) {
           const errorBody = await response.text().catch(() => "");

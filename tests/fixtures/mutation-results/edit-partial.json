@@ -1,0 +1,146 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nfailed stale-file.ts: section; phase=preparation; category=section_failure\n  @1 rejected section; Rejected section for stale-file.ts at input line 1: Edit reje… [excerpt omitted]\nlanded good.txt: edit [good.txt#1C30B980]; physical=landed\n  @5.1 accepted → lines 1\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nSyntax good.txt: no advisory returned (not a complete diagnostic check).\nRetry: no retained changes.\n\n[good.txt#1C30B980]\nEdited good.txt: 1 operation, first changed line 1. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:landed\n\nPost-edit coordinates under this hash:\n- REPLACE 1..1 → lines 1\n\n\n\nRejected section for stale-file.ts at input line 1: Edit rejected: file_not_found; stale-file.ts. Use write({ path, content }) to create new files.\n\nNeeds attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "partial",
+  "files": [
+   {
+    "path": "stale-file.ts",
+    "operation": "section",
+    "effect": "not-landed",
+    "status": "failed",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [],
+    "message": "Rejected section for stale-file.ts at input line 1: Edit rejected: file_not_found; stale-file.ts. Use write({ path, content }) to create new files."
+   },
+   {
+    "path": "good.txt",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 5,
+      "island": {
+       "sectionIndex": 4,
+       "operationIndex": 0,
+       "inputOrder": 5,
+       "operationLine": 5,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "4:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      },
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 1
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "1C30B980",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 7,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "good"
+       ],
+       "newRows": [
+        "landed"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "landed"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "good.txt"
+  ],
+  "refreshPaths": [
+   "good.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

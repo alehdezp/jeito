@@ -6,12 +6,18 @@ export function cleanPath(input: string): string {
   return input.startsWith("@") ? input.slice(1) : input;
 }
 
+/** Expand leading `~`, `~/`, or `~\` to `home` (never rewriting `~otheruser`). */
+export function expandTilde(input: string, home = homedir()): string {
+  const cleaned = cleanPath(input.trim());
+  if (cleaned === "~") return home;
+  if (cleaned.startsWith("~/") || cleaned.startsWith("~\\")) {
+    return join(home, cleaned.slice(2));
+  }
+  return cleaned;
+}
+
 export function resolvePath(cwd: string, input: string): string {
-  const cleaned = cleanPath(input);
-  const expanded = cleaned.startsWith("~")
-    ? cleaned === "~" ? homedir()
-    : join(homedir(), cleaned.slice(1))
-    : cleaned;
+  const expanded = expandTilde(input);
   return isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
 }
 

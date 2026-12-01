@@ -1,14 +1,16 @@
+<!--
 ---
 title: "Upstream provenance ledger — jeito websift"
 description: "Index and format of provenance records for every upstream source jeito websift ports from or derives a contract from, with grounding status and upkeep commands."
 tags: [jeito, web, provenance, upstreams, licensing, ledger]
 created: 2026-07-27
-updated: "2026-09-24 08Z"
+updated: "2026-10-14 21Z"
 status: active
 owns: "Upstream provenance ledger index and format"
 audience: contributor
 related: [docs/README.md, docs/adr/0004-operations-and-evolution/0002-provenance-and-upkeep.md, THIRD_PARTY_NOTICES.md]
 ---
+-->
 
 # Upstream provenance ledger
 
@@ -29,6 +31,7 @@ comparison command.
 
 | Source | Package | Version | License | Role | Grounded |
 |---|---|---|---|---|---|
+| [`tinyfish.md`](tinyfish.md) | dedicated TinyFish Search HTTP API | reviewed 2026-10-14 | no upstream source copied | exclusive public `web_search` provider | official reference/OpenAPI read; registered-tool live call passed |
 | [`pi-web-access.md`](pi-web-access.md) | `pi-web-access` | 0.13.0 | MIT | fetch pipeline donor | ✅ source read |
 | [`tavily.md`](tavily.md) | `@weihan28/pi-tavily` | 1.0.2 | MIT (confirm) | Tavily adapter contract | ✅ source read |
 | [`serper.md`](serper.md) | `@alehdezp/serper-search` | 0.1.0 | UNLICENSED (first-party) | Serper adapter (absorbed) | ✅ source read |
@@ -72,7 +75,7 @@ npm run vendor:fetch    # clone/refresh all at pinned refs
 | context7 | `vendor/pi-context7` (subpath `packages/context7`) | reference | main |
 | pi-package-search | `vendor/pi-package-search` | reference | main |
 
-`port` = code is copied into first-party sources; `reference` = inspected to derive an adapter
+`port` = we copy code from it; `reference` = we inspect it to derive an adapter
 (the runtime uses the vendor's npm SDK). First-party serper/skillsmp are absorbed
 from sibling extensions, not vendored. Refs are best-known; `vendor:fetch` prints
 the resolved commit SHA — **record it in each provenance doc** so the snapshot is

@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Vendoring mechanism, extension evolution, installability, migration, and rollback"
 audience: contributor
 parent: docs/adr/0004-operations-and-evolution/README.md
@@ -26,7 +26,7 @@ related: [docs/upstreams/README.md, AGENTS.md, docs/adr/0004-operations-and-evol
 
 This micro-decision inherits its objective and settled constraints from [ADR-004 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 Two owner requirements, settled here: (1) keep the source of every upstream we
 touch **locally, for inspection and evolution**; (2) make the extension

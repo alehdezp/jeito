@@ -71,7 +71,7 @@ function captureTool(register, options) {
   return tool;
 }
 
-test("find execute keeps a complete project zero to one native scan", async () => {
+test("find execute auto-probes visibility:'all' once on a complete project zero", async () => {
   const root = mkdtempSync(join(tmpdir(), "find-zero-"));
   const calls = [];
   const callNative = async (input) => {
@@ -81,10 +81,11 @@ test("find execute keeps a complete project zero to one native scan", async () =
   const tool = captureTool(registerFindTool, { callNative });
   const result = await tool.execute("id", { pattern: "index.ts", scope: root }, undefined, undefined, { cwd: root });
   const text = result.content[0].text;
-  assert.equal(calls.length, 1, "project zero must not trigger an implicit all-visibility scan");
+  assert.equal(calls.length, 2, "complete project zero triggers one automatic all-visibility probe");
   assert.equal(calls[0].args.visibility, "project");
-  assert.match(text, /Retry explicitly with visibility:'all' only if ignored content is relevant/);
-  assert.doesNotMatch(JSON.stringify(result), /zero_visibility_probe=/);
+  assert.equal(calls[1].args.visibility, "all");
+  assert.match(text, /absence is verified across both filtered and unfiltered scopes/);
+  assert.match(JSON.stringify(result), /zero_visibility_probe=verified_zero/);
 });
 
 test("grep execute keeps a complete project zero to one native scan", async () => {

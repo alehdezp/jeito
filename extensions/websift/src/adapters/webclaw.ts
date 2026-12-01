@@ -6,11 +6,18 @@
 // binary is policy (no fallback — tavily cannot help an environment problem).
 import { ProviderError, classifyHttpFailure, mapFetchFailure } from "../failures.ts";
 import type { Adapter, FetchedContent, FetchIntent, OpContext } from "../types.ts";
-import { extractGitHub, parseGitHubUrl } from "../fetch-handlers/github.ts";
+import { extractGitHub, parseGitHubUrl, parseRawGitHubUrl } from "../fetch-handlers/github.ts";
 import { extractYouTube, parseYouTubeUrl } from "../fetch-handlers/youtube.ts";
 import { extractPdf, isPDF } from "../fetch-handlers/pdf.ts";
+import {
+  formatStructuredContent,
+  isStructuredEndpointUrl,
+  structuredKindFromContentType,
+  structuredKindFromUrl,
+  type StructuredKind,
+} from "../fetch-handlers/structured.ts";
 import { cacheRoot } from "../fetch-cache.ts";
-import { bodyMetrics, parseLlmOutput, runWebclaw, verticalForUrl } from "../webclaw-spawn.ts";
+import { bodyMetrics, isRawTextUrl, parseLlmOutput, runWebclaw, verticalForUrl } from "../webclaw-spawn.ts";
 import { clearJsNeed, hasJsNeed, jsNeedsRule, recordJsNeed } from "../js-needs.ts";
 import { assertAllowedDestination, fetchWithDestinationPolicy, type DestinationFetch, type DestinationPolicy } from "../destination-policy.ts";
 
@@ -57,7 +64,15 @@ async function fetchOne(url: string, ctx: OpContext, options: WebclawAdapterOpti
   }
   if (parseYouTubeUrl(url)) return extractYouTube(url, { timeoutMs: ctx.timeoutMs, signal: ctx.signal });
   if (isPDF(url)) return fetchPdf(url, ctx, options);
-
+  const structuredEndpoint = isStructuredEndpointUrl(url);
+  if (structuredEndpoint.candidate) {
+    const structuredResult = await fetchStructuredData(url, ctx, options, policy, structuredEndpoint);
+    if (structuredResult) return structuredResult;
+  }
+  if (isRawTextUrl(url)) {
+    const rawResult = await fetchRawText(url, ctx, options, policy);
+    if (rawResult) return rawResult;
+  }
   const vertical = verticalForUrl(url);
   if (vertical) {
     const verticalResult = await runWebclaw(["vertical", vertical, url], { timeoutMs: ctx.timeoutMs, signal: ctx.signal, destination: { url, policy } });
@@ -101,14 +116,23 @@ async function fetchOne(url: string, ctx: OpContext, options: WebclawAdapterOpti
   };
 }
 
-async function directBytes(url: string, ctx: OpContext, options: WebclawAdapterOptions, policy: DestinationPolicy): Promise<{ bytes: Uint8Array; contentType: string; effectiveUrl: string }> {
+async function directBytes(
+  url: string,
+  ctx: OpContext,
+  options: WebclawAdapterOptions,
+  policy: DestinationPolicy,
+  headers?: Record<string, string>,
+): Promise<{ bytes: Uint8Array; contentType: string; effectiveUrl: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ctx.timeoutMs);
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
   try {
     const { response, effectiveUrl } = await fetchWithDestinationPolicy(url, {
       signal,
-      headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/122 Safari/537.36" },
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/122 Safari/537.36",
+        ...headers,
+      },
     }, policy, options.fetchImpl);
     if (!response.ok) {
       const errorBody = await response.text().catch(() => "");
@@ -130,17 +154,122 @@ async function fetchPdf(url: string, ctx: OpContext, options: WebclawAdapterOpti
   return extractPdf(fetched.bytes, fetched.effectiveUrl);
 }
 
+function isHtmlContentType(contentType: string): boolean {
+  return /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType);
+}
+
+function isBinaryMediaContentType(contentType: string): boolean {
+  return /\b(?:image\/|audio\/|video\/|application\/zip|application\/gzip|application\/x-tar)\b/i.test(contentType);
+}
+
+function rawTextTitle(url: string, effectiveUrl: string): string {
+  const gh = parseRawGitHubUrl(url) ?? parseRawGitHubUrl(effectiveUrl);
+  if (gh?.repo) return `${gh.owner}/${gh.repo} - ${gh.path}`;
+  if (gh) return `${gh.owner}/${gh.path}`;
+  return effectiveUrl;
+}
+
+function structuredTitle(url: string, effectiveUrl: string, parsed?: unknown): string {
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const record = parsed as Record<string, unknown>;
+    const info = record.info && typeof record.info === "object" && !Array.isArray(record.info)
+      ? (record.info as Record<string, unknown>)
+      : undefined;
+    const infoTitle = typeof info?.title === "string" && info.title.trim()
+      ? (typeof info.version === "string" && info.version.trim() ? `${info.title.trim()} (${info.version.trim()})` : info.title.trim())
+      : undefined;
+    if (infoTitle) return infoTitle;
+    for (const key of ["title", "name", "full_name"]) {
+      if (typeof record[key] === "string" && (record[key] as string).trim()) return (record[key] as string).trim();
+    }
+  }
+  return rawTextTitle(url, effectiveUrl);
+}
+
+async function fetchStructuredData(
+  url: string,
+  ctx: OpContext,
+  options: WebclawAdapterOptions,
+  policy: DestinationPolicy,
+  hint: { explicit: boolean; expectedKind?: StructuredKind },
+): Promise<FetchedContent | null> {
+  let fetched: { bytes: Uint8Array; contentType: string; effectiveUrl: string };
+  try {
+    fetched = await directBytes(url, ctx, options, policy, {
+      Accept: "application/json, application/yaml, text/yaml, text/plain;q=0.9, */*;q=0.5",
+    });
+  } catch (error) {
+    if (error instanceof ProviderError && ["aborted", "policy", "invalid_input"].includes(error.failureClass)) throw error;
+    if (!hint.explicit) return null;
+    throw error;
+  }
+  if (isPDF(fetched.effectiveUrl) || fetched.contentType.includes("application/pdf")) {
+    return extractPdf(fetched.bytes, fetched.effectiveUrl);
+  }
+  // If an API or .json/.yaml URL actually returned an HTML page, fall through to webclaw.
+  if (isHtmlContentType(fetched.contentType)) return null;
+  if (fetched.contentType && isBinaryMediaContentType(fetched.contentType)) {
+    throw new ProviderError("policy", `Structured URL returned unsupported binary content type: ${fetched.contentType}`);
+  }
+  const kind = structuredKindFromContentType(fetched.contentType)
+    ?? hint.expectedKind
+    ?? structuredKindFromUrl(fetched.effectiveUrl);
+  if (!kind) return null;
+  const decoded = new TextDecoder().decode(fetched.bytes);
+  const formatted = formatStructuredContent(decoded, kind);
+  return {
+    url: fetched.effectiveUrl,
+    title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed),
+    content: formatted.content,
+    contentType: formatted.contentType,
+  };
+}
+
+async function fetchRawText(url: string, ctx: OpContext, options: WebclawAdapterOptions, policy: DestinationPolicy): Promise<FetchedContent | null> {
+  const fetched = await directBytes(url, ctx, options, policy);
+  if (isPDF(fetched.effectiveUrl) || fetched.contentType.includes("application/pdf")) {
+    return extractPdf(fetched.bytes, fetched.effectiveUrl);
+  }
+  // If a raw-extension URL actually returned an HTML viewer page, fall through to webclaw.
+  if (isHtmlContentType(fetched.contentType)) return null;
+  if (fetched.contentType && isBinaryMediaContentType(fetched.contentType)) {
+    throw new ProviderError("policy", `Raw text URL returned unsupported binary content type: ${fetched.contentType}`);
+  }
+  const decoded = new TextDecoder().decode(fetched.bytes);
+  const structuredKind = structuredKindFromContentType(fetched.contentType) ?? structuredKindFromUrl(fetched.effectiveUrl) ?? structuredKindFromUrl(url);
+  if (structuredKind) {
+    const formatted = formatStructuredContent(decoded, structuredKind);
+    return {
+      url: fetched.effectiveUrl,
+      title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed),
+      content: formatted.content,
+      contentType: formatted.contentType,
+    };
+  }
+  const contentType = fetched.contentType || "text/plain";
+  return { url: fetched.effectiveUrl, title: rawTextTitle(url, fetched.effectiveUrl), content: decoded, contentType };
+}
+
 async function fetchConfiguredLocal(url: string, ctx: OpContext, options: WebclawAdapterOptions, policy: DestinationPolicy): Promise<FetchedContent> {
   const fetched = await directBytes(url, ctx, options, policy);
   if (isPDF(fetched.effectiveUrl) || fetched.contentType.includes("application/pdf")) return extractPdf(fetched.bytes, fetched.effectiveUrl);
-  if (fetched.contentType && !/(?:text\/|json|xml|javascript)/.test(fetched.contentType)) throw new ProviderError("policy", `Configured local destination returned unsupported content type: ${fetched.contentType}`);
-  const content = new TextDecoder().decode(fetched.bytes);
-  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(content)?.[1]?.replace(/\s+/g, " ").trim() || fetched.effectiveUrl;
-  return { url: fetched.effectiveUrl, title, content, contentType: fetched.contentType || "text/plain" };
+  if (fetched.contentType && !/(?:text\/|json|yaml|xml|javascript)/.test(fetched.contentType)) throw new ProviderError("policy", `Configured local destination returned unsupported content type: ${fetched.contentType}`);
+  const decoded = new TextDecoder().decode(fetched.bytes);
+  const structuredKind = structuredKindFromContentType(fetched.contentType) ?? structuredKindFromUrl(fetched.effectiveUrl);
+  if (structuredKind) {
+    const formatted = formatStructuredContent(decoded, structuredKind);
+    return { url: fetched.effectiveUrl, title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed), content: formatted.content, contentType: formatted.contentType };
+  }
+  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(decoded)?.[1]?.replace(/\s+/g, " ").trim() || fetched.effectiveUrl;
+  return { url: fetched.effectiveUrl, title, content: decoded, contentType: fetched.contentType || "text/plain" };
 }
 
 export function mapSpawnFailure(result: { stderr: string; code?: number | string }): ProviderError {
   const message = result.stderr.slice(0, 300) || `webclaw exited ${String(result.code)}`;
+  if (result.code === "UNSUPPORTED_PLATFORM") return new ProviderError("policy", message);
+  if (result.code === "ABORT_ERR") return new ProviderError("aborted", "webclaw request aborted");
+  if (result.code === "ETIMEDOUT") return new ProviderError("timeout", "webclaw request timed out");
+  if (result.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return new ProviderError("policy", message);
   if (result.code === "ENOENT")
     return new ProviderError(
       "policy",

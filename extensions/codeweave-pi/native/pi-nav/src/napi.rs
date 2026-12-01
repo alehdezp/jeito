@@ -25,6 +25,7 @@ pub struct BuildInfo {
     pub capabilities: Vec<String>,
     pub semantic_recipe: String,
     pub semantic_dimensions: u32,
+    pub semantic_owner_kinds: Vec<String>,
 }
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,10 +94,14 @@ pub fn get_build_info() -> BuildInfo {
         target: env!("PI_NAV_BUILD_TARGET").into(),
         semantic_recipe: crate::semantic::recipe().into(),
         semantic_dimensions: crate::semantic::DIMENSIONS as u32,
+        semantic_owner_kinds: crate::semantic::OwnerKind::ALL
+            .iter()
+            .map(|kind| kind.name().to_string())
+            .collect(),
         capabilities: READ_ONLY_OPERATIONS
             .iter()
             .map(|operation| (*operation).to_string())
-            .chain(["source_proof_v1", "grep_cursor_owner_v1", "ranked_capture_v1", "ranked_focus_v1", "ranked_cursor_v1", "semantic_encode_v1", "captured_source_v1", "semantic_inputs_v1", "ranked_corpus_v1", "ranked_render_v1", "matches_render_v1", "matches_corpus_v1"].map(str::to_string))
+            .chain(["source_proof_v1", "grep_cursor_owner_v1", "ranked_capture_v1", "ranked_focus_v1", "ranked_file_v1", "ranked_cursor_v1", "semantic_encode_v1", "captured_source_v1", "semantic_inputs_v1", "ranked_corpus_v1", "ranked_render_v1", "matches_render_v1", "matches_corpus_v1", "graph_sqlite_v1"].map(str::to_string))
             .collect(),
     }
 }
@@ -180,8 +185,8 @@ impl BlockingWork for NativeCall {
             && (self.operation != "pi_nav_search" || self.args.get("capturedSource").is_some()) {
             return Err(NativeError::invalid_argument("retained rendering is private to search"));
         }
-        if self.args.get("corpusAdmission").is_some() && (!matches!(self.operation.as_str(), "pi_nav_search" | "pi_nav_source_proof") || self.args.get("capturedSource").is_some()) {
-            return Err(NativeError::invalid_argument("corpus admission is only valid for ranked search and its source proof"));
+        if self.args.get("corpusAdmission").is_some() && (!matches!(self.operation.as_str(), "pi_nav_search" | "pi_nav_source_proof" | "pi_nav_deps") || self.args.get("capturedSource").is_some()) {
+            return Err(NativeError::invalid_argument("corpus admission is only valid for ranked search, deps, and source proof"));
         }
         // Presence is checked before EVERY dispatch, including private operations.
         if let Some((path, text)) = captured_request(&self.operation, &self.args)? {
@@ -218,6 +223,12 @@ impl BlockingWork for NativeCall {
                 0,
             )
             .into())
+        } else if self.operation == "pi_nav_graph_sync" {
+            // Dedicated 2-thread background QoS pool (isolated from foreground read/grep/refs).
+            crate::index::graph::graph_bg_pool().install(|| {
+                dispatch_read_only(&self.operation, &self.args, &self.session, &self.context)
+                    .map(NativeOutput::from)
+            })
         } else {
             dispatch_read_only(&self.operation, &self.args, &self.session, &self.context)
                 .map(NativeOutput::from)
@@ -281,7 +292,7 @@ fn captured_request<'a>(operation: &str, args: &'a Value) -> std::result::Result
     let allowed: &[&str] = match operation {
         "pi_nav_semantic_inputs" => &["path", "capturedSource", "owners"],
         "pi_nav_symbol_range" => &["path", "capturedSource", "name"],
-        "pi_nav_read" if args["markdownStructure"] == true => &["path", "capturedSource", "markdownStructure", "includeSections", "selector", "byteOffset"],
+        "pi_nav_read" if args["markdownStructure"] == true => &["path", "capturedSource", "markdownStructure", "includeSections", "includeLinks", "selector", "byteOffset"],
         _ => return Err(invalid()),
     };
     if args.as_object().is_none_or(|map| map.keys().any(|key| !allowed.contains(&key.as_str()))) { return Err(invalid()); }
@@ -297,6 +308,7 @@ fn captured_request<'a>(operation: &str, args: &'a Value) -> std::result::Result
     if operation == "pi_nav_read" {
         if !matches!(crate::lang::detect_file_type(std::path::Path::new(path)), crate::types::FileType::Markdown)
             || args.get("includeSections").is_some_and(|v| !v.is_boolean())
+            || args.get("includeLinks").is_some_and(|v| !v.is_boolean())
             || args.get("selector").is_some_and(|v| v.as_str().is_none_or(|selector| selector.len() > 4096))
             || args.get("byteOffset").is_some_and(|v| v.as_u64().is_none_or(|offset| offset > text.len() as u64 || !text.is_char_boundary(offset as usize))) {
             return Err(invalid());
@@ -511,10 +523,31 @@ mod tests {
             READ_ONLY_OPERATIONS
                 .iter()
                 .copied()
-                .chain(["source_proof_v1", "grep_cursor_owner_v1", "ranked_capture_v1", "ranked_focus_v1", "ranked_cursor_v1", "semantic_encode_v1", "captured_source_v1", "semantic_inputs_v1", "ranked_corpus_v1", "ranked_render_v1", "matches_render_v1", "matches_corpus_v1"])
+                .chain(["source_proof_v1", "grep_cursor_owner_v1", "ranked_capture_v1", "ranked_focus_v1", "ranked_file_v1", "ranked_cursor_v1", "semantic_encode_v1", "captured_source_v1", "semantic_inputs_v1", "ranked_corpus_v1", "ranked_render_v1", "matches_render_v1", "matches_corpus_v1", "graph_sqlite_v1"])
                 .collect::<Vec<_>>()
         );
         assert!(!info.capabilities.iter().any(|name| name.contains("write")));
+    }
+
+    /// The published vocabulary is derived from the same declaration the
+    /// classifier returns (`OwnerKind`), so the producer's necessary condition
+    /// cannot drift from the native derivation without failing here. `unsupported`
+    /// is the absence of a kind and must never be published as eligible.
+    #[test]
+    fn build_info_publishes_the_native_owner_kind_vocabulary() {
+        let info = get_build_info();
+        let expected = crate::semantic::OwnerKind::ALL
+            .iter()
+            .map(|kind| kind.name().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(info.semantic_owner_kinds, expected);
+        assert!(!info.semantic_owner_kinds.iter().any(|kind| kind == "unsupported"));
+        let distinct = info.semantic_owner_kinds.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(distinct.len(), info.semantic_owner_kinds.len(), "published kinds must be distinct");
+        for kind in &info.semantic_owner_kinds {
+            assert!(!kind.is_empty() && kind.len() <= 64);
+            assert!(kind.chars().all(|character| character.is_ascii_lowercase() || character == '_'));
+        }
     }
 }
 
@@ -567,6 +600,34 @@ mod captured_tests {
         let ordinary_symbol = run(&session, "pi_nav_symbol_range", json!({"path":"ghost.rs","name":"replacement"})).unwrap();
         assert_eq!(ordinary_symbol.structured["data"]["verified"], true);
         assert_eq!(ordinary_symbol.structured["data"]["found"], true);
+    }
+
+    #[test]
+    fn captured_markdown_links_are_opt_in_supplied_facts_not_live_authority() {
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        let session = Arc::new(NativeSession::new(temp.path(), false).unwrap());
+        let text = "# Supplied\n[Owner](../src/owner.ts)\n";
+        let mut args = json!({"path":"docs/ghost.md","markdownStructure":true,"includeLinks":true,"capturedSource":{"text":text}});
+        let output = run(&session, "pi_nav_read", args.clone()).unwrap();
+        let data = &output.structured["data"];
+        assert_eq!(data["basis"], "supplied");
+        assert_eq!(data["suppliedSourceHash"], format!("{:x}", Sha256::digest(text.as_bytes())));
+        assert_eq!(data["files"][0]["links"][0]["destination"], "../src/owner.ts");
+        assert_eq!(data["files"][0]["links"][0]["startLine"], 2);
+        assert_eq!(data["files"][0]["linkCompleteness"]["complete"], true);
+        assert!(data["files"][0].get("sourceHash").is_none());
+        assert!(output.source_snapshots.is_none());
+        std::fs::create_dir(temp.path().join("docs")).unwrap();
+        std::fs::write(temp.path().join("docs/ghost.md"), "# Live\n[Other](different.ts)\n").unwrap();
+        assert_eq!(run(&session, "pi_nav_read", args.clone()).unwrap().structured, output.structured);
+        args.as_object_mut().unwrap().remove("includeLinks");
+        assert!(run(&session, "pi_nav_read", args.clone()).unwrap().structured["data"]["files"][0].get("links").is_none());
+        for invalid in [Value::Null, json!(0), json!("true"), json!([])] {
+            args["includeLinks"] = invalid;
+            assert!(run(&session, "pi_nav_read", args.clone()).is_err());
+        }
+        assert_eq!(session.session.snapshot().reads, 0);
     }
 
     #[test]
@@ -661,6 +722,93 @@ mod captured_tests {
         assert_eq!(empty.structured["data"]["owners"], json!([]));
     }
 
+
+    #[test]
+    fn captured_semantic_methods_use_syntax_not_the_coarse_outline_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = Arc::new(NativeSession::new(temp.path(), false).unwrap());
+        for (path, text, method) in [
+            ("worker.go", "package worker\ntype Worker struct{}\nfunc (w *Worker) run() int { return 7 }\n", "func (w *Worker) run() int { return 7 }"),
+            ("Worker.java", "class Worker { int run() { return 7; } }", "int run() { return 7; }"),
+        ] {
+            let output = run(&session, "pi_nav_semantic_inputs", json!({
+                "path":path, "capturedSource":{"text":text},
+                "owners":[owner(text,method,"method","method"),owner(text,method,"wrong-kind","function")]
+            })).unwrap();
+            let owners = &output.structured["data"]["owners"];
+            assert_eq!(owners[0]["status"], "ok", "{path}: {owners}");
+            let input: Value = serde_json::from_str(owners[0]["input"].as_str().unwrap()).unwrap();
+            assert_eq!(input[3], "method");
+            assert!(input[6].as_str().unwrap().contains("return 7"));
+            assert_eq!(owners[1]["status"], "kind_mismatch");
+        }
+        let text = "package worker\nfunc run() int { return 7 }\n";
+        let body = "func run() int { return 7 }";
+        let output = run(&session, "pi_nav_semantic_inputs", json!({
+            "path":"worker.go", "capturedSource":{"text":text},
+            "owners":[owner(text,body,"function","function"),owner(text,body,"wrong-kind","method")]
+        })).unwrap();
+        assert_eq!(output.structured["data"]["owners"][0]["status"], "ok");
+        assert_eq!(output.structured["data"]["owners"][1]["status"], "kind_mismatch");
+        assert_eq!(session.session.snapshot().reads, 0);
+    }
+
+    #[test]
+    fn captured_c_semantic_inputs_retain_healthy_owners_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = Arc::new(NativeSession::new(temp.path(), false).unwrap());
+        let healthy = "static void *allocate(unsigned size) { return malloc(size); }";
+        let broken = "int broken(void) { return +; }";
+        for suffix in ["TS_PUBLIC void *(*allocator)(unsigned) = allocate;", broken, "int broken(void) { return 1;"] {
+            let text = format!("{healthy}\n{suffix}\n");
+            let good = owner(&text, healthy, "healthy", "function");
+            let bad = owner(&text, suffix, "unsafe", "function");
+            let mut wrong_kind = good.clone();
+            wrong_kind["id"] = json!("wrong-kind");
+            wrong_kind["kind"] = json!("class");
+            let output = run(&session, "pi_nav_semantic_inputs", json!({
+                "path":"alloc.c", "capturedSource":{"text":text},
+                "owners":[good,bad,wrong_kind]
+            })).unwrap();
+            let owners = &output.structured["data"]["owners"];
+            assert_eq!(owners[0]["status"], "ok", "healthy declaration beside {suffix}");
+            let input: Value = serde_json::from_str(owners[0]["input"].as_str().unwrap()).unwrap();
+            assert!(input[6].as_str().unwrap().contains("return malloc(size)"));
+            assert!(!owners[0]["input"].as_str().unwrap().contains(suffix));
+            assert_eq!(owners[1]["status"], "invalid_syntax");
+            assert!(owners[1].get("input").is_none());
+            assert_eq!(owners[2]["status"], "kind_mismatch");
+            assert!(owners[2].get("input").is_none());
+        }
+        assert_eq!(session.session.snapshot().reads, 0);
+    }
+
+    #[test]
+    fn captured_semantic_inputs_keep_recovered_containers_and_ts_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = Arc::new(NativeSession::new(temp.path(), false).unwrap());
+        for (path, lang, text, body) in [
+            ("bad.rs", crate::types::Lang::Rust,
+             "mod example { fn healthy() {} fn broken( }", "fn healthy() {}"),
+            ("bad.ts", crate::types::Lang::TypeScript,
+             "function healthy() { return 1; }\nconst broken = ;", "function healthy() { return 1; }"),
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&crate::lang::outline::outline_language(lang).unwrap()).unwrap();
+            let tree = parser.parse(text, None).unwrap();
+            assert!(tree.root_node().has_error());
+            let start = text.find(body).unwrap();
+            let node = tree.root_node().descendant_for_byte_range(start, start + body.len() - 1).unwrap();
+            assert!(!node.has_error(), "the selected declaration itself must be healthy");
+            let output = run(&session, "pi_nav_semantic_inputs", json!({
+                "path":path, "capturedSource":{"text":text},
+                "owners":[owner(text, body, "healthy", "function")]
+            })).unwrap();
+            assert_eq!(output.structured["data"]["owners"][0]["status"], "invalid_syntax", "{path}");
+            assert!(output.structured["data"]["owners"][0].get("input").is_none());
+        }
+        assert_eq!(session.session.snapshot().reads, 0);
+    }
 
     #[test]
     fn captured_projection_accounts_for_full_envelope_and_escaped_inputs() {

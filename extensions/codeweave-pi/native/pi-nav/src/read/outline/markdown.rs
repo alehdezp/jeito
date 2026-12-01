@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
+use tree_sitter::{Node, Parser, Range};
 
 use crate::lang::outline::{heading_level, heading_text, parse_markdown};
 
@@ -30,6 +31,168 @@ pub struct MarkdownStructure {
     pub total_lines: u32,
     pub code_block_count: u32,
     pub sections: Vec<MarkdownSection>,
+}
+
+/// Source-site facts only: a literal destination has not been admitted or resolved.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownLink {
+    pub destination: Option<String>,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownLinks {
+    pub links: Vec<MarkdownLink>,
+    pub completeness: MarkdownLinkCompleteness,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownLinkCompleteness {
+    pub complete: bool,
+    pub omitted_at_least: usize,
+    pub limitations: Vec<&'static str>,
+}
+
+const MAX_LINKS: usize = 512;
+const MAX_LINK_FACT_BYTES: usize = 96 * 1024;
+const MAX_DESTINATION_BYTES: usize = 1024;
+const MAX_INLINE_BLOCKS: usize = 4096;
+
+/// Opt-in inline association over the same block grammar as `structure`.
+/// Included ranges skip block continuations; parsing each `inline` in isolation
+/// prevents code blocks and neighboring block text from becoming apparent links.
+#[must_use]
+pub fn links(content: &str) -> Option<MarkdownLinks> {
+    let block = parse_markdown(content)?;
+    let mut inline_nodes = Vec::new();
+    let inline_capped = !collect_inline_nodes(block.root_node(), &mut inline_nodes);
+    let mut parser = Parser::new();
+    parser.set_language(&tree_sitter_md::INLINE_LANGUAGE.into()).ok()?;
+    let mut result = MarkdownLinks {
+        links: Vec::new(),
+        completeness: MarkdownLinkCompleteness { complete: true, omitted_at_least: 0, limitations: Vec::new() },
+    };
+    if inline_capped {
+        result.completeness.complete = false;
+        result.completeness.omitted_at_least = 1;
+        result.completeness.limitations.push("inline_block_cap");
+    }
+    let mut used = 0;
+    for node in inline_nodes {
+        let mut range = node.range();
+        let mut ranges = Vec::new();
+        let mut cursor = node.walk();
+        // The upstream MarkdownParser uses these exact gaps around named
+        // block-continuation children, instead of reparsing transformed text.
+        if cursor.goto_first_child() {
+            while cursor.goto_next_sibling() {
+                if !cursor.node().is_named() { continue; }
+                let child = cursor.node().range();
+                ranges.push(Range { start_byte: range.start_byte, start_point: range.start_point,
+                    end_byte: child.start_byte, end_point: child.start_point });
+                range.start_byte = child.end_byte;
+                range.start_point = child.end_point;
+            }
+        }
+        ranges.push(range);
+        if parser.set_included_ranges(&ranges).is_err() {
+            result.completeness.complete = false;
+            result.completeness.limitations.push("inline_ranges_unavailable");
+            break;
+        }
+        let Some(tree) = parser.parse(content, None) else {
+            result.completeness.complete = false;
+            result.completeness.limitations.push("inline_parse_unavailable");
+            break;
+        };
+        if tree.root_node().has_error() {
+            result.completeness.complete = false;
+            if !result.completeness.limitations.contains(&"malformed_inline_syntax") {
+                result.completeness.limitations.push("malformed_inline_syntax");
+            }
+        }
+        if !collect_link_facts(tree.root_node(), content, &mut result, &mut used) { break; }
+    }
+    Some(result)
+}
+
+fn collect_inline_nodes<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
+    if matches!(node.kind(), "fenced_code_block" | "indented_code_block") { return true; }
+    if matches!(node.kind(), "inline" | "pipe_table_cell") {
+        if out.len() == MAX_INLINE_BLOCKS { return false; }
+        out.push(node);
+        return true;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !collect_inline_nodes(child, out) { return false; }
+    }
+    true
+}
+
+fn collect_link_facts(node: Node, content: &str, output: &mut MarkdownLinks, used: &mut usize) -> bool {
+    match node.kind() {
+        "inline_link" | "full_reference_link" | "collapsed_reference_link" | "shortcut_link" => {
+            if output.links.len() == MAX_LINKS {
+                output.completeness.complete = false;
+                output.completeness.omitted_at_least = 1;
+                output.completeness.limitations.push("link_count_cap");
+                return false;
+            }
+            let mut destination = None;
+            let mut reason = if node.has_error() { Some("malformed_link") }
+                else if node.kind() == "inline_link" { None }
+                else { Some("reference_definition_not_resolved") };
+            if reason.is_none() {
+                let mut cursor = node.walk();
+                let target = node.named_children(&mut cursor).find(|child| child.kind() == "link_destination");
+                if let Some(target) = target {
+                    if let Some(raw) = content.get(target.byte_range()) {
+                        let literal = raw.strip_prefix('<').and_then(|value| value.strip_suffix('>')).unwrap_or(raw);
+                        if target.has_error() { reason = Some("malformed_link"); }
+                        else if literal.contains(['\\', '&']) { reason = Some("escaped_or_entity_destination"); }
+                        else if literal.len() > MAX_DESTINATION_BYTES { reason = Some("destination_too_long"); }
+                        else { destination = Some(literal.to_owned()); }
+                    } else { reason = Some("invalid_destination_span"); }
+                } else { reason = Some("missing_destination"); }
+            }
+            let fact = MarkdownLink { destination, status: if reason.is_some() { "unresolved" } else { "literal" },
+                reason, start_byte: node.start_byte(), end_byte: node.end_byte(),
+                start_line: node.start_position().row as u32 + 1, end_line: inclusive_end_line(node) };
+            let size = serde_json::to_vec(&fact).map_or(MAX_LINK_FACT_BYTES + 1, |bytes| bytes.len());
+            if *used + size > MAX_LINK_FACT_BYTES {
+                output.completeness.complete = false;
+                output.completeness.omitted_at_least = 1;
+                output.completeness.limitations.push("link_fact_byte_cap");
+                return false;
+            }
+            *used += size;
+            if reason.is_some() && !output.completeness.limitations.contains(&"unresolved_links") {
+                output.completeness.complete = false;
+                output.completeness.limitations.push("unresolved_links");
+            }
+            output.links.push(fact);
+            // An outer link owns its source site; never mistake links nested in
+            // its text for independent top-level relationships.
+            return true;
+        }
+        "code_span" | "image" => return true,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !collect_link_facts(child, content, output, used) { return false; }
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -178,7 +341,7 @@ pub fn outline(buf: &[u8], max_lines: usize) -> String {
                 section.title.clone()
             };
             format!(
-                "[{}-{}] {indent}{hashes} {title}",
+                "[{}..{}] {indent}{hashes} {title}",
                 section.heading_start_line, section.subtree_end_line
             )
         })
@@ -295,7 +458,7 @@ mod tests {
         assert_eq!(owner.selector, "a/b#2");
         assert_eq!(
             outline(input.as_bytes(), 100).lines().next(),
-            Some("[1-6] # A")
+            Some("[1..6] # A")
         );
     }
 
@@ -333,5 +496,73 @@ mod tests {
         assert!(structure.sections.is_empty());
         assert_eq!(structure.total_lines, 0);
         assert_eq!(outline(b"", 100), "");
+    }
+    #[test]
+    fn projects_real_document_relative_link_and_code_exclusions() {
+        let content = include_str!("../../../../../docs/management.md");
+        let facts = links(content).unwrap();
+        let site = content.find("[`src/core/markdown-frontmatter.ts`](../src/core/markdown-frontmatter.ts)").unwrap();
+        let found = facts.links.iter().find(|fact| fact.start_byte == site).unwrap();
+        assert_eq!(found.destination.as_deref(), Some("../src/core/markdown-frontmatter.ts"));
+        assert_eq!(found.start_line, 47);
+        assert_eq!(found.end_line, 47);
+        assert_eq!(found.status, "literal");
+        let sample = "[real](../a.md) ` [fake](bad.md) `\n```md\n[fake](fenced.md)\n```\n    [fake](indented.md)\n";
+        let found = links(sample).unwrap();
+        assert_eq!(found.links.len(), 1);
+        assert_eq!(found.links[0].destination.as_deref(), Some("../a.md"));
+    }
+
+    #[test]
+    fn keeps_utf8_crlf_positions_and_unresolved_facts() {
+        let content = "# Niño\r\nα [sí](<../hello world.md>)\r\n[ref][id] [gone][] [escape](../a\\.md) [entity](a&amp;b.md)\r\n\r\n[id]: ../target.md\r\n";
+        let facts = links(content).unwrap();
+        assert_eq!(facts.links.len(), 5);
+        assert_eq!(facts.links[1].reason, Some("reference_definition_not_resolved"));
+        assert_eq!(facts.links[2].reason, Some("reference_definition_not_resolved"));
+        assert_eq!(facts.links[3].reason, Some("escaped_or_entity_destination"));
+        assert_eq!(facts.links[4].reason, Some("escaped_or_entity_destination"));
+        let first = &facts.links[0];
+        assert_eq!(first.destination.as_deref(), Some("../hello world.md"));
+        assert_eq!(first.start_byte, content.find("[sí]").unwrap());
+        assert_eq!(first.end_byte, content.find("\r\n[ref]").unwrap());
+        assert_eq!((first.start_line, first.end_line), (2, 2));
+        for fact in facts.links.iter().skip(1) {
+            assert_eq!(fact.status, "unresolved");
+            assert!(fact.destination.is_none());
+            assert!(content.is_char_boundary(fact.start_byte));
+            assert!(content.is_char_boundary(fact.end_byte));
+        }
+        assert!(!facts.completeness.complete);
+        assert!(facts.completeness.limitations.contains(&"unresolved_links"));
+    }
+
+    #[test]
+    fn refuses_oversize_destination_and_marks_unvisited_inline_blocks() {
+        let long = format!("[a]({})", "x".repeat(MAX_DESTINATION_BYTES + 1));
+        let facts = links(&long).unwrap();
+        assert_eq!(facts.links.len(), 1);
+        assert_eq!(facts.links[0].reason, Some("destination_too_long"));
+        assert!(facts.links[0].destination.is_none());
+        assert!(!facts.completeness.complete);
+        let paragraphs = format!("{}[last](x.md)", "plain\n\n".repeat(MAX_INLINE_BLOCKS));
+        let facts = links(&paragraphs).unwrap();
+        assert!(facts.links.is_empty());
+        assert_eq!(facts.completeness.omitted_at_least, 1);
+        assert!(facts.completeness.limitations.contains(&"inline_block_cap"));
+    }
+
+    #[test]
+    fn reports_both_fact_count_and_byte_caps_without_false_completeness() {
+        let many = "[a](x.md) ".repeat(520);
+        let facts = links(&many).unwrap();
+        assert_eq!(facts.links.len(), MAX_LINKS);
+        assert_eq!(facts.completeness.omitted_at_least, 1);
+        assert!(facts.completeness.limitations.contains(&"link_count_cap"));
+        let large = format!("[a]({}) ", "x".repeat(900)).repeat(140);
+        let facts = links(&large).unwrap();
+        assert!(facts.links.len() < 140);
+        assert_eq!(facts.completeness.omitted_at_least, 1);
+        assert!(facts.completeness.limitations.contains(&"link_fact_byte_cap"));
     }
 }

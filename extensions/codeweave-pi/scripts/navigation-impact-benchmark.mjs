@@ -244,7 +244,6 @@ function evaluateThresholds(metrics) {
 function backendCandidates() {
   return [
     { backend: "pi-nav", status: "bundled", policy: "read-only live query; no prepared index or command lookup", used_in_harness: false, reason: "proof harness uses deterministic fixture truth instead of depending on native artifact execution" },
-    { backend: "graphify", status: "skipped", policy: "only when existing graph is usable; never build at query time", used_in_harness: false, reason: "path/explain graph relationships do not prove directional blast radius here" },
   ];
 }
 

@@ -179,7 +179,7 @@ fn format_detail(overlay: &FileOverlay, name: Option<&str>, budget: Option<u64>)
         let _ = writeln!(out, "\n## {marker} {} — {label}", symbol_name(change));
         for (side, snapshot) in [("BEFORE", &change.old), ("AFTER", &change.new)] {
             if let Some(snapshot) = snapshot {
-                let _ = writeln!(out, "  {side}: {} (L{}-{})", snapshot_name(snapshot), snapshot.start_line, snapshot.end_line);
+                let _ = writeln!(out, "  {side}: {} (L{}..{})", snapshot_name(snapshot), snapshot.start_line, snapshot.end_line);
             }
         }
         if matches!(change.change, ChangeType::SignatureChanged) {
@@ -392,10 +392,10 @@ fn format_symbol_line(change: &SymbolChange) -> String {
         _ => {}
     }
     if let Some(old) = &change.old {
-        let _ = write!(s, "  [before {} L{}-{}]", snapshot_name(old), old.start_line, old.end_line);
+        let _ = write!(s, "  [before {} L{}..{}]", snapshot_name(old), old.start_line, old.end_line);
     }
     if let Some(new) = &change.new {
-        let _ = write!(s, "  [after L{}-{}]", new.start_line, new.end_line);
+        let _ = write!(s, "  [after L{}..{}]", new.start_line, new.end_line);
     }
     if let MatchConfidence::Ambiguous(count) = change.match_confidence {
         let _ = write!(s, "  ({count} possible correspondences; identity unverified)");

@@ -10,6 +10,7 @@ pub mod deps;
 pub mod facets;
 pub mod fuzzy;
 pub(crate) mod focus;
+pub(crate) mod file_context;
 pub mod glob;
 pub mod grok;
 pub mod lanes;
@@ -27,7 +28,7 @@ mod callee_query;
 pub mod scope;
 
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -110,7 +111,7 @@ pub(crate) fn scoped_files(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SourceInputProbe {
     Missing,
-    Present { canonical: PathBuf, file: bool, directory: bool },
+    Present { canonical: PathBuf, file: bool, directory: bool, file_size: Option<u64> },
 }
 
 impl SourceInputProbe {
@@ -118,6 +119,7 @@ impl SourceInputProbe {
         match fs::metadata(path) {
             Ok(metadata) => Ok(Self::Present {
                 canonical: path.canonicalize()?, file: metadata.is_file(), directory: metadata.is_dir(),
+                file_size: metadata.is_file().then(|| metadata.len()),
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::Missing),
             Err(error) => Err(error),
@@ -174,6 +176,34 @@ mod ranked_corpus_tests {
     }
 
     #[test]
+    fn callback_reference_admission_and_retained_version_are_enforced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("private")).unwrap();
+        fs::write(root.join("target.ts"), "export function Wanted() { return 7; }\n").unwrap();
+        let consumer = "import { Wanted as callback } from './target';\nexport function Register(api) {\n  api.register({\n    renderResult: callback,\n  });\n}\n";
+        fs::write(root.join("consumer.ts"), consumer).unwrap();
+        fs::write(root.join("private/consumer.ts"), consumer.replace("'./target'", "'../target'")).unwrap();
+        let mut args = admission(&root, &["target.ts", "consumer.ts"]);
+        args["query"] = json!("Wanted"); args["kind"] = json!("auto"); args["scope"] = json!(root.join("target.ts"));
+        let sources = Arc::new(OperationSources::from_arguments(&args, &root).unwrap());
+        let context = context(&root);
+        let search = fuzzy::search("Wanted", &root.join("target.ts"), &[], crate::walk::Visibility::Project, sources.clone(), &context).unwrap();
+        let targets = search.result.matches.iter().collect::<Vec<_>>();
+        let bundle = lanes::collect(&targets, &search.result, &crate::index::bloom::BloomFilterCache::new(), crate::walk::Visibility::Project, &[], &context).unwrap();
+        let references = targets.iter().flat_map(|target| bundle.get(target).unwrap().function_references.iter()).collect::<Vec<_>>();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].source.path, root.join("consumer.ts"));
+        assert!(sources.content_reads.lock().unwrap().iter().all(|path| sources.admits(path, false)));
+        let collection = capture::Collection::Fuzzy { search, route: "symbol inspection", lanes: Some(bundle) };
+        let retained = continuation::RetainedRanked::new(root.clone(), &args, collection, &json!({"query":"Wanted","visibility":"project"})).unwrap();
+        let next = json!({"cursor":"test", "corpusAdmission":args["corpusAdmission"]});
+        retained.validate(&next, &context).unwrap();
+        fs::write(root.join("consumer.ts"), consumer.replace("renderResult: callback", "renderResult: other")).unwrap();
+        assert!(retained.validate(&next, &context).is_err(), "a stale reference must refuse continuation, not retain authority");
+    }
+
+    #[test]
     fn ranked_corpus_refuses_import_neighbor_bloom_and_symlink_reads() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -197,6 +227,35 @@ mod ranked_corpus_tests {
             assert!(sources.read_text(&root.join("target.ts")).is_err());
             assert!(sources.content_reads.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn admitted_import_reads_bound_allocation_and_refuse_incomplete_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let main = root.join("src/lib.rs");
+        let helper = root.join("src/helper.rs");
+        let caller = "use crate::helper::helper;\npub fn run() { helper(); }\n";
+        fs::write(&main, caller).unwrap();
+        fs::File::create(&helper).unwrap().set_len(32 * 1024 * 1024).unwrap();
+        let args = admission(&root, &["src/lib.rs", "src/helper.rs"]);
+        let sources = OperationSources::from_arguments(&args, &root).unwrap();
+        let bloom = crate::index::bloom::BloomFilterCache::new();
+        callees::connections(&main, caller, crate::types::Lang::Rust, None, None, &bloom, &sources);
+        assert!(!sources.files.lock().unwrap().contains_key(&helper), "oversized imports must not enter the retained image");
+        assert!(sources.capture_size().unwrap_err().contains("bounded source"));
+
+        // A previously cached image must obey a later caller's smaller bound too.
+        fs::write(&helper, "éé").unwrap();
+        let cached = OperationSources::from_arguments(&args, &root).unwrap();
+        assert_eq!(cached.read_text(&helper).unwrap().len(), 4);
+        assert!(cached.read_text_bounded(&helper, 3).unwrap_err().to_string().contains("exceeds"));
+        let fresh = OperationSources::from_arguments(&args, &root).unwrap();
+        assert!(fresh.read_text_bounded(&helper, 2).unwrap_err().to_string().contains("exceeds"), "report the bound before decoding a truncated UTF-8 character");
+        let exact = OperationSources::from_arguments(&args, &root).unwrap();
+        assert_eq!(exact.read_text_bounded(&helper, 4).unwrap().as_str(), "éé");
+        assert!(exact.capture_size().is_ok());
     }
 
     #[test]
@@ -331,7 +390,7 @@ mod ranked_corpus_tests {
         }
         let mut output = String::new();
         append_ranked_references_with_progress(&mut output, &mut Vec::new(), &result, None, &cache,
-            4_000, None, &mut continuation::Progress::default());
+            4_000, None, &mut continuation::Progress::default(), &mut scope::RenderScopeCache::default());
         assert!(output.contains("Before docs"), "{output}");
         assert!(!output.contains("After"), "{output}");
         assert_eq!(*sources.content_reads.lock().unwrap(), reads, "formatting must reuse the captured bytes");
@@ -434,8 +493,35 @@ fn validate_policy_inputs(inputs: &[PolicyInput]) -> std::io::Result<()> {
 
 // Same no-follow, regular-file boundary as native evidence capture. Compare the
 // opened handle to the path before reading, not just after consuming its bytes.
-fn open_source(path: &Path) -> std::io::Result<fs::File> {
-    if path.canonicalize()? != path { return Err(std::io::Error::other("corpus source path changed")); }
+pub(crate) fn open_source(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        if parent.canonicalize()? != parent {
+            return Err(std::io::Error::other("corpus source path changed"));
+        }
+    }
+    open_source_leaf(path)
+}
+
+fn open_source_cached(path: &Path, verified_dirs: &Mutex<HashSet<PathBuf>>) -> std::io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        let already_verified = verified_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(parent);
+        if !already_verified {
+            if parent.canonicalize()? != parent {
+                return Err(std::io::Error::other("corpus source path changed"));
+            }
+            verified_dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(parent.to_path_buf());
+        }
+    }
+    open_source_leaf(path)
+}
+
+fn open_source_leaf(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)] {
@@ -444,11 +530,13 @@ fn open_source(path: &Path) -> std::io::Result<fs::File> {
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || path.canonicalize()? != path { return Err(std::io::Error::other("corpus source handle changed")); }
+    if !metadata.is_file() { return Err(std::io::Error::other("corpus source handle changed")); }
     #[cfg(unix)] {
         use std::os::unix::fs::MetadataExt;
-        let current = fs::metadata(path)?;
-        if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) { return Err(std::io::Error::other("corpus source was replaced")); }
+        let current = fs::symlink_metadata(path)?;
+        if current.file_type().is_symlink() || (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) {
+            return Err(std::io::Error::other("corpus source was replaced"));
+        }
     }
     Ok(file)
 }
@@ -461,8 +549,10 @@ pub(crate) struct OperationSources {
     #[cfg(test)]
     content_reads: Mutex<Vec<PathBuf>>,
     files: Mutex<HashMap<PathBuf, Arc<String>>>,
+    verified_dirs: Mutex<HashSet<PathBuf>>,
     inputs: Mutex<SourceInputs>,
     reads: AtomicUsize,
+    validate_ticks: AtomicUsize,
     duplicate_paths: AtomicUsize,
     canonical_aliases: AtomicUsize,
 }
@@ -498,6 +588,10 @@ impl OperationSources {
             admission.files.contains(local) || directories && (local.as_os_str().is_empty() || admission.files.iter().any(|file| file.starts_with(local)))))
     }
 
+    pub(crate) fn admits_file(&self, path: &Path) -> bool {
+        self.admits(path, false)
+    }
+
     pub(crate) fn scoped_files(&self, scope: &Path, options: &crate::walk::WalkOptions) -> Result<ScopedFiles, String> {
         let Some(admission) = &self.admission else { return scoped_files(scope, options); };
         admission.validate().map_err(|error| error.to_string())?;
@@ -510,19 +604,63 @@ impl OperationSources {
         Ok(ScopedFiles { paths, complete: true, reason: None, diagnostics: Vec::new() })
     }
 
-    pub(crate) fn walker(&self, scope: &Path, glob: Option<&str>) -> Result<ignore::WalkParallel, TilthError> {
-        if self.admission.is_none() { return walker(scope, glob); }
-        let options = crate::walk::WalkOptions { patterns: glob.filter(|value| !value.is_empty()).map(|value| vec![value.to_owned()]).unwrap_or_default(), ..Default::default() };
-        let files = self.scoped_files(scope, &options).map_err(|reason| TilthError::InvalidQuery { query: scope.display().to_string(), reason })?.paths;
-        // Feed admitted files to the existing walker. Disable directory descent
-        // and secondary ignore matching: the census already owns those decisions.
-        let mut builder = ignore::WalkBuilder::new(files.first().map_or(scope, PathBuf::as_path));
-        builder.max_depth(Some(0)).follow_links(false).hidden(false).ignore(false)
-            .git_ignore(false).git_global(false).git_exclude(false).parents(false);
-        for file in files.iter().skip(1) { builder.add(file); }
-        let allowed: HashSet<_> = files.into_iter().collect();
-        builder.filter_entry(move |entry| allowed.contains(entry.path()));
-        Ok(builder.build_parallel())
+    /// Fast parallel file visitor. When an admitted corpus is present, iterates
+    /// the pre-enumerated admitted paths directly with `rayon` (avoiding
+    /// `ignore::WalkBuilder::add` O(N) root-stack construction over thousands of files).
+    pub(crate) fn for_each_file_with_state<S, Init, F>(
+        &self,
+        scope: &Path,
+        glob: Option<&str>,
+        init: Init,
+        visit: F,
+    ) -> Result<(), TilthError>
+    where
+        S: Send,
+        Init: Fn() -> S + Send + Sync,
+        F: Fn(&mut S, &Path) -> ignore::WalkState + Send + Sync,
+    {
+        if self.admission.is_some() {
+            use rayon::prelude::*;
+            let options = crate::walk::WalkOptions {
+                patterns: glob
+                    .filter(|value| !value.is_empty())
+                    .map(|value| vec![value.to_owned()])
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let files = self
+                .scoped_files(scope, &options)
+                .map_err(|reason| TilthError::InvalidQuery {
+                    query: scope.display().to_string(),
+                    reason,
+                })?
+                .paths;
+            let quit = std::sync::atomic::AtomicBool::new(false);
+            files.par_iter().for_each_init(&init, |state, path| {
+                if quit.load(Ordering::Relaxed) {
+                    return;
+                }
+                if visit(state, path.as_path()) == ignore::WalkState::Quit {
+                    quit.store(true, Ordering::Relaxed);
+                }
+            });
+            return Ok(());
+        }
+        let w = walker(scope, glob)?;
+        w.run(|| {
+            let mut state = init();
+            let visit = &visit;
+            Box::new(move |entry| {
+                let Ok(entry) = entry else {
+                    return ignore::WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return ignore::WalkState::Continue;
+                }
+                visit(&mut state, entry.path())
+            })
+        });
+        Ok(())
     }
 
     /// A continuation owns fixed input maps. Optional work may extend its own
@@ -530,51 +668,107 @@ impl OperationSources {
     pub(crate) fn fork(&self) -> Self {
         let inputs = self.inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let files = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let verified_dirs = self.verified_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         Self {
-            files: Mutex::new(files), inputs: Mutex::new(inputs),
+            files: Mutex::new(files),
+            verified_dirs: Mutex::new(verified_dirs),
+            inputs: Mutex::new(inputs),
             admission: self.admission.clone(),
             #[cfg(test)]
             content_reads: Mutex::new(self.content_reads.lock().unwrap().clone()),
             reads: AtomicUsize::new(self.reads.load(Ordering::Relaxed)),
+            validate_ticks: AtomicUsize::new(self.validate_ticks.load(Ordering::Relaxed)),
             duplicate_paths: AtomicUsize::new(self.duplicate_paths.load(Ordering::Relaxed)),
             canonical_aliases: AtomicUsize::new(self.canonical_aliases.load(Ordering::Relaxed)),
         }
     }
 
     pub(crate) fn read_text(&self, path: &Path) -> std::io::Result<Arc<String>> {
+        self.read_text_inner(path, None)
+    }
+
+    pub(crate) fn read_text_bounded(&self, path: &Path, max_bytes: u64) -> std::io::Result<Arc<String>> {
+        let result = self.read_text_inner(path, Some(max_bytes));
+        if let Err(error) = &result {
+            // A skipped input with unknown contents cannot certify a retained answer.
+            self.capture_unavailable(format!("unverifiable bounded source {}: {error}", path.display()));
+        }
+        result
+    }
+
+    fn read_text_inner(&self, path: &Path, max_bytes: Option<u64>) -> std::io::Result<Arc<String>> {
+        use std::io::Read;
+        let check_size = |bytes: usize| -> std::io::Result<()> {
+            if max_bytes.is_some_and(|limit| bytes as u64 > limit) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "source exceeds its retained-read byte bound"));
+            }
+            Ok(())
+        };
         if let Some(admission) = &self.admission {
-            admission.validate()?;
-            if !self.admits(path, false) { return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "source is outside the admitted corpus")); }
+            if !self.admits(path, false) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "source is outside the admitted corpus"));
+            }
+            if (self.validate_ticks.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+                admission.validate()?;
+            }
+            if let Some(text) = self
+                .files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(path)
+                .cloned()
+            {
+                check_size(text.len())?;
+                self.duplicate_paths.fetch_add(1, Ordering::Relaxed);
+                return Ok(text);
+            }
         }
-        let canonical = path.canonicalize()?;
-        if canonical != path {
-            self.canonical_aliases.fetch_add(1, Ordering::Relaxed);
-        }
-        if self.admission.is_some() && canonical != path { return Err(std::io::Error::other("corpus source path changed")); }
-        if let Some(text) = self
-            .files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&canonical)
-            .cloned()
-        {
-            self.duplicate_paths.fetch_add(1, Ordering::Relaxed);
-            return Ok(text);
+        let canonical = if self.admission.is_some() {
+            path.to_path_buf()
+        } else {
+            let resolved = path.canonicalize()?;
+            if resolved != path {
+                self.canonical_aliases.fetch_add(1, Ordering::Relaxed);
+            }
+            resolved
+        };
+        if self.admission.is_none() {
+            if let Some(text) = self
+                .files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&canonical)
+                .cloned()
+            {
+                check_size(text.len())?;
+                self.duplicate_paths.fetch_add(1, Ordering::Relaxed);
+                return Ok(text);
+            }
         }
 
-        let text = Arc::new(if self.admission.is_some() {
-            use std::io::Read;
-            let mut file = open_source(path)?;
+        let mut file = if self.admission.is_some() {
+            let file = open_source_cached(path, &self.verified_dirs)?;
             #[cfg(test)] self.content_reads.lock().unwrap().push(path.to_path_buf());
+            file
+        } else {
+            fs::File::open(&canonical)?
+        };
+        let text = Arc::new(if let Some(limit) = max_bytes {
+            let mut bytes = Vec::new();
+            file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+            check_size(bytes.len())?;
+            String::from_utf8(bytes).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        } else {
             let mut text = String::new();
             file.read_to_string(&mut text)?;
             text
-        } else { fs::read_to_string(&canonical)? });
+        });
         let mut files = self
             .files
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(retained) = files.get(&canonical) {
+            check_size(retained.len())?;
             self.duplicate_paths.fetch_add(1, Ordering::Relaxed);
             return Ok(retained.clone());
         }
@@ -622,6 +816,14 @@ impl OperationSources {
 
     pub(crate) fn input_is_file(&self, path: &Path) -> bool {
         matches!(self.input_probe(path), Ok(SourceInputProbe::Present { file: true, .. }))
+    }
+
+    /// Retain size-based eligibility even for siblings whose bodies are not read.
+    pub(crate) fn input_file_size(&self, path: &Path) -> Option<u64> {
+        match self.input_probe(path) {
+            Ok(SourceInputProbe::Present { canonical, file_size, .. }) if canonical == path => file_size,
+            _ => None,
+        }
     }
 
     pub(crate) fn input_canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
@@ -1034,6 +1236,136 @@ pub(crate) struct RenderedSourceRow {
     pub(crate) text: String,
 }
 
+// Reply-local occurrences, not seen-source history. Only selected code cards
+// mint these; numbered supporting rows and inline captions cannot earn credit.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MatchingSourceSpan {
+    role: &'static str,
+    path: PathBuf,
+    raw_digest: String,
+    line: u32,
+    start_byte: usize,
+    end_byte: usize,
+    target_start: u32,
+    target_end: u32,
+    source_identity: Option<serde_json::Value>,
+}
+
+fn matching_card_kind(matched: &Match, regions: &[RankedRegion], content: &str, kind: &str) -> bool {
+    if !matched.is_definition { return false; }
+    if let Some(declaration) = &matched.declaration {
+        use crate::tsjs_source::Kind;
+        let region = declaration.region();
+        if region.recovered { return false; }
+        if matches!(region.kind, Kind::Function | Kind::Method | Kind::MethodSignature
+            | Kind::Class | Kind::Interface | Kind::Enum | Kind::TypeAlias) { return true; }
+        // Existing small enclosing-callable promotion keeps the binding identity,
+        // but only its structurally owned callable region is matching source.
+        return region.kind == Kind::Binding && declaration.ancestors().iter().any(|owner| {
+            let (start, end) = declarations::lines_for(content, &owner.declaration);
+            !owner.recovered && matches!(owner.kind, Kind::Function | Kind::Method)
+                && regions.iter().any(|region| region.start == start && region.end == end)
+        });
+    }
+    matches!(kind.split_whitespace().next(), Some("fn" | "function" | "method" | "class" | "struct" | "trait" | "interface" | "type" | "enum"))
+}
+
+fn matching_row_owned(matched: &Match, content: &str, regions: &[RankedRegion], line: u32, fallback: &[crate::types::OutlineEntry]) -> bool {
+    use crate::types::{OutlineEntry, OutlineKind};
+    let Some(declaration) = &matched.declaration else {
+        let Some((start, end)) = matched.def_range else { return false; };
+        let Some(primary) = find_outline_entry(fallback, start, end, matched.def_name.as_deref()) else { return false; };
+        fn contains(entry: &OutlineEntry, primary: &OutlineEntry) -> bool {
+            std::ptr::eq(entry, primary) || entry.children.iter().any(|child| contains(child, primary))
+        }
+        fn conflicts(entry: &OutlineEntry, primary: &OutlineEntry, line: u32, range: (u32, u32), regions: &[RankedRegion]) -> bool {
+            if std::ptr::eq(entry, primary) || entry.kind == OutlineKind::Module && rust_impl_targets_symbol(&entry.name, &primary.name) && regions.iter().any(|region| {
+                (region.start, region.end) != range && region.start <= entry.start_line && entry.end_line <= region.end
+            }) { return false; }
+            if entry.start_line <= line && line <= entry.end_line {
+                if !contains(entry, primary) || line == entry.start_line || line == entry.end_line { return true; }
+            }
+            entry.children.iter().any(|child| conflicts(child, primary, line, range, regions))
+        }
+        let owned = line <= primary.end_line || regions.iter().any(|region| {
+            (region.start, region.end) != (start, end) && region.start <= line && line <= region.end
+        });
+        return owned && !fallback.iter().any(|entry| conflicts(entry, primary, line, (start, end), regions));
+    };
+    let ancestors = declaration.ancestors();
+    let owner = if declaration.region().kind == crate::tsjs_source::Kind::Binding {
+        ancestors.iter().rev().find(|owner| {
+            let (start, end) = declarations::lines_for(content, &owner.declaration);
+            matches!(owner.kind, crate::tsjs_source::Kind::Function | crate::tsjs_source::Kind::Method)
+                && regions.iter().any(|region| region.start == start && region.end == end)
+        }).copied().unwrap_or(declaration.region())
+    } else { declaration.region() };
+    let start = content.split_inclusive('\n').take(line.saturating_sub(1) as usize).map(str::len).sum::<usize>();
+    let end = start + content.lines().nth(line.saturating_sub(1) as usize).map_or(0, str::len);
+    // A complete physical row can carry another declaration or parent framing.
+    // Keep such mixed boundary rows charged rather than invent partial-row credit.
+    !declaration.facts().regions.iter().any(|other| {
+        let range = &other.declaration;
+        let own = &owner.declaration;
+        range.start < end && start < range.end && !(own.start <= range.start && range.end <= own.end)
+            && (!(range.start <= own.start && own.end <= range.end)
+                || range.start >= start && range.start < own.start || range.end <= end && range.end > own.end)
+    })
+}
+
+fn capture_matching_source(output: &str, from: usize, rows: &[RenderedSourceRow], matched: &Match,
+    content: &str, regions: &[RankedRegion], kind: &str, spans: &mut Vec<MatchingSourceSpan>) {
+    if !matching_card_kind(matched, regions, content, kind) { return; }
+    let Some((target_start, target_end)) = matched.def_range else { return; };
+    let Ok(path) = matched.path.canonicalize() else { return; };
+    let raw_digest = format!("{:X}", Sha256::digest(content.as_bytes()));
+    let fallback = if matched.declaration.is_none() {
+        if let FileType::Code(lang) = crate::lang::detect_file_type(&matched.path) { crate::lang::outline::get_outline_entries(content, lang) } else { Vec::new() }
+    } else { Vec::new() };
+    let mut offset = from;
+    for display in output[from..].split_inclusive('\n') {
+        let display = display.strip_suffix('\n').unwrap_or(display);
+        // Both full rows and inventory range gutters are structurally emitted.
+        let gutter = display.split_once(": ").and_then(|(prefix, _)| {
+            let number = prefix.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                .map_or(prefix, |s| s.split("..").next().unwrap_or(s));
+            number.parse::<u32>().ok().map(|line| (line, prefix.len() + 2))
+        });
+        if let Some((line, gutter)) = gutter {
+            let source = &display[gutter..];
+            if regions.iter().any(|region| region.start <= line && line <= region.end)
+                && content.lines().nth(line.saturating_sub(1) as usize) == Some(source)
+                && rows.iter().any(|row| row.path == matched.path && row.line == line && row.text == source)
+                && matching_row_owned(matched, content, regions, line, &fallback)
+                && !spans.iter().any(|span| span.path == path && span.raw_digest == raw_digest && span.line == line)
+            {
+                spans.push(MatchingSourceSpan { role: "matching", path: path.clone(), raw_digest: raw_digest.clone(),
+                    line, start_byte: offset + gutter, end_byte: offset + display.len(), target_start, target_end,
+                    source_identity: matched.declaration.as_ref().map(|declaration| {
+                        let (start, end, kind) = declaration.key();
+                        serde_json::json!({"startByte":start,"endByte":end,"syntaxKind":kind})
+                    }) });
+            }
+        }
+        offset += display.len() + 1;
+    }
+}
+
+pub(crate) fn matching_chargeable_bytes(text: &str, spans: &[MatchingSourceSpan]) -> usize {
+    text.len().saturating_sub(spans.iter().filter(|span| span.end_byte <= text.len())
+        .map(|span| span.end_byte - span.start_byte).sum::<usize>())
+}
+
+pub(crate) fn matching_source_metadata(text: &str, body: &str, spans: &[MatchingSourceSpan]) -> serde_json::Value {
+    let Some(offset) = text.find(body).filter(|_| !body.is_empty() && text.matches(body).count() == 1) else {
+        return serde_json::json!([]);
+    };
+    let mut shifted = spans.to_vec();
+    for span in &mut shifted { span.start_byte += offset; span.end_byte += offset; }
+    serde_json::json!(shifted)
+}
+
 struct ExpandedMatch {
     code: String,
     content: String,
@@ -1043,9 +1375,21 @@ struct ExpandedMatch {
 pub(crate) struct FormattedSearchResult {
     pub(crate) text: String,
     pub(crate) source_rows: Vec<RenderedSourceRow>,
+    pub(crate) matching_source: Vec<MatchingSourceSpan>,
     pub(crate) source_snapshots: Vec<crate::source_proof::SourceSnapshot>,
     pub(crate) omitted_relationship_evidence: usize,
     pub(crate) receipt: continuation::Progress,
+}
+
+fn optional_matching_expansion_fits_transport(expanded: &FormattedSearchResult) -> bool {
+    // Mirror the existing bridge byte guards (src/core/pi-nav-native.ts), with
+    // its ordinary 4k allocation's byte headroom for outer framing/sidecars.
+    // This only rejects discretionary depth; source/token limits are not raised.
+    let framing = FUZZY_CARD_HARD_TOKENS as usize * 4;
+    if expanded.text.len() > 128 * 1024 - framing { return false; }
+    let rows = expanded.source_rows.iter().map(|row| serde_json::json!({"path":row.path,"line":row.line,
+        "text":row.text,"visibility":"visible_complete","transformation":"verbatim"})).collect::<Vec<_>>();
+    serde_json::json!({"sourceRows":rows,"_matchingSourceSpans":expanded.matching_source}).to_string().len() <= 256 * 1024 - framing
 }
 
 fn required_source_lines(path: &Path, content: &str, regions: &[RankedRegion]) -> Vec<continuation::SourceLine> {
@@ -1056,13 +1400,43 @@ fn required_source_lines(path: &Path, content: &str, regions: &[RankedRegion]) -
     }).collect()
 }
 
+struct ClassComment<'a> {
+    owner: &'a crate::tsjs_source::Region,
+    regions: Vec<RankedRegion>,
+}
+
+// Captured ownership is shared by delivery, completion and exact-read handoffs.
+// In particular, line arithmetic around a header loses comments on the same row.
+fn class_comments<'a>(matched: &'a Match, content: &str) -> Vec<ClassComment<'a>> {
+    let Some(declaration) = &matched.declaration else { return Vec::new(); };
+    let Some(class) = declaration.class_region() else { return Vec::new(); };
+    declaration.facts().regions.iter().filter(|region| {
+        use crate::tsjs_source::Kind;
+        region.id == declaration.region().id || region.id == class.id
+            || (region.parent.as_ref() == Some(&class.id)
+                && matches!(region.kind, Kind::Method | Kind::MethodSignature | Kind::Field | Kind::PropertySignature))
+    }).filter(|region| !region.comments.is_empty()).map(|owner| ClassComment {
+        owner,
+        regions: owner.comments.iter().map(|span| {
+            let (start, end) = declarations::lines_for(content, span);
+            RankedRegion { start, end }
+        }).collect(),
+    }).collect()
+}
+
+pub(crate) fn has_target_comment_context(result: &SearchResult) -> bool {
+    result.matches.iter().any(|matched| result.sources.retained_text(&matched.path)
+        .is_some_and(|content| !class_comments(matched, &content).is_empty()))
+}
+
 fn target_requirements(matched: &Match, content: &str, regions: &[RankedRegion]) -> Vec<continuation::SourceLine> {
     if let (Some(declaration), FileType::Code(lang)) = (&matched.declaration, crate::lang::detect_file_type(&matched.path)) {
         if let Some(headers) = declaration.class_inventory(content, lang) {
-            let headers = headers.iter().map(|(_, span)| {
+            let mut headers = headers.iter().map(|(_, span)| {
                 let (start, end) = declarations::lines_for(content, span);
                 RankedRegion { start, end }
             }).collect::<Vec<_>>();
+            headers.extend(class_comments(matched, content).into_iter().flat_map(|comment| comment.regions));
             return required_source_lines(&matched.path, content, &headers);
         }
     }
@@ -1282,7 +1656,7 @@ fn format_grouped_usages(group: &[&Match], scope: &Path, sources: &OperationSour
 }
 
 /// Format a comma-separated line list, collapsing consecutive runs.
-/// e.g. [50, 55, 56, 57, 58, 63, 67] → "50,55-58,63,67"
+/// e.g. [50, 55, 56, 57, 58, 63, 67] → "50,55..58,63,67"
 fn format_line_list(lines: &[u32]) -> String {
     if lines.is_empty() {
         return String::new();
@@ -1295,7 +1669,7 @@ fn format_line_list(lines: &[u32]) -> String {
             run_end = line;
         } else {
             if run_end > run_start + 1 {
-                parts.push(format!("{run_start}-{run_end}"));
+                parts.push(format!("{run_start}..{run_end}"));
             } else if run_end > run_start {
                 parts.push(format!("{run_start},{run_end}"));
             } else {
@@ -1306,7 +1680,7 @@ fn format_line_list(lines: &[u32]) -> String {
         }
     }
     if run_end > run_start + 1 {
-        parts.push(format!("{run_start}-{run_end}"));
+        parts.push(format!("{run_start}..{run_end}"));
     } else if run_end > run_start {
         parts.push(format!("{run_start},{run_end}"));
     } else {
@@ -1390,7 +1764,7 @@ fn format_single_match_with_sources(
         if let Some((start, end)) = m.def_range {
             let _ = write!(
                 out,
-                "\n\n### {}:{}-{} [{kind}]",
+                "\n\n### {}:{}..{} [{kind}]",
                 rel(&m.path, scope),
                 start,
                 end
@@ -1532,7 +1906,7 @@ fn format_single_match_with_sources(
             if let Some((start, end)) = m.def_range {
                 let _ = write!(
                     out,
-                    "\n\n[shown earlier] {}:{}-{} {}",
+                    "\n\n[shown earlier] {}:{}..{} {}",
                     rel(&m.path, scope),
                     start,
                     end,
@@ -1671,7 +2045,7 @@ fn append_match_connections(
         for candidate in connection.candidates.iter().take(remaining) {
             let _ = write!(
                 out,
-                "\n  declaration candidate: {}  {}:{}-{}",
+                "\n  declaration candidate: {}  {}:{}..{}",
                 candidate.name,
                 rel(&candidate.file, scope),
                 candidate.start_line,
@@ -1711,7 +2085,7 @@ fn append_match_connections(
         }
         let _ = write!(
             out,
-            "\n\n-- candidate body: {}  {}:{}-{}; not a resolved call chain --",
+            "\n\n-- candidate body: {}  {}:{}..{}; not a resolved call chain --",
             node.declaration.name,
             rel(&node.declaration.file, scope),
             node.declaration.start_line,
@@ -1736,7 +2110,7 @@ fn append_match_connections(
             for candidate in connection.candidates.iter().take(remaining) {
                 let _ = write!(
                     out,
-                    "\n    declaration candidate: {}  {}:{}-{}",
+                    "\n    declaration candidate: {}  {}:{}..{}",
                     candidate.name,
                     rel(&candidate.file, scope),
                     candidate.start_line,
@@ -1788,7 +2162,7 @@ fn append_match_connections(
             let (start, end) = declarations::lines_for(content, &sibling.declaration);
             let _ = write!(
                 out,
-                "\n  {}  {}:{}-{}  {}",
+                "\n  {}  {}:{}..{}  {}",
                 sibling.name.as_deref().unwrap(),
                 rel(&m.path, scope),
                 start,
@@ -1806,7 +2180,7 @@ fn append_match_connections(
             for sibling in resolved {
                 let _ = write!(
                     out,
-                    "\n  {}  {}:{}-{}  {}",
+                    "\n  {}  {}:{}..{}  {}",
                     sibling.name,
                     rel(&m.path, scope),
                     sibling.start_line,
@@ -1889,6 +2263,9 @@ pub(crate) fn format_token_count(tokens: u64) -> String {
     } else {
         format!("~{tokens}")
     }
+}
+pub(crate) fn ranked_token_badge(tokens: u64) -> String {
+    format!("\n\n({} chargeable tokens estimated; matching source excluded)", format_token_count(tokens))
 }
 
 /// Fallback: lightweight directory walk to find a basename-matching file
@@ -2075,7 +2452,7 @@ fn append_live_hierarchy(
                         .any(|(ancestor, _, _, _)| ancestor.id == region.id)
                     {
                         let (start, end) = declarations::lines_for(content, &region.declaration);
-                        format!("{label} [{start}-{end}]")
+                        format!("{label} [{start}..{end}]")
                     } else {
                         label
                     }
@@ -2099,9 +2476,9 @@ fn append_live_hierarchy(
         for (ancestor, start, end, undisplayable) in omitted.into_iter().rev() {
             if undisplayable {
                 let span = declarations::Declaration::hierarchy_signature(ancestor);
-                let _ = writeln!(out, "[{start}-{end}: enclosing {} signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard; UTF-8 bytes {}..{}]", declarations::label(ancestor), span.start, span.end);
+                let _ = writeln!(out, "[{start}..{end}: enclosing {} signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard; UTF-8 bytes {}..{}]", declarations::label(ancestor), span.start, span.end);
             } else {
-                let _ = writeln!(out, "[{start}-{end}: enclosing {} header omitted at the existing target allowance; target signature takes priority]", declarations::label(ancestor));
+                let _ = writeln!(out, "[{start}..{end}: enclosing {} header omitted at the existing target allowance; target signature takes priority]", declarations::label(ancestor));
             }
         }
     }
@@ -2169,14 +2546,34 @@ fn ranked_regions(
     matched: &Match,
     content: &str,
     lang: crate::types::Lang,
+    syntax: &mut scope::RenderScopeCache,
 ) -> (Vec<RankedRegion>, String) {
     let Some((start, end)) = matched.def_range else {
         return (Vec::new(), "definition".into());
     };
     if let Some(declaration) = &matched.declaration {
+        let mut start = declaration.context_start(content);
+        let mut end = end;
+        // A discovery hit on a local initializer often hides the control flow
+        // that gives it meaning. Reuse its parser-owned enclosing callable only
+        // when the whole callable fits the existing minimum rich-card allowance.
+        if declaration.region().kind == crate::tsjs_source::Kind::Binding
+            && declaration.region().body.is_none()
+            && !declaration.region().recovered
+        {
+            if let Some(owner) = declaration.ancestors().into_iter().rev().find(|owner| {
+                matches!(owner.kind, crate::tsjs_source::Kind::Function | crate::tsjs_source::Kind::Method)
+            }) {
+                if !owner.recovered && content[owner.declaration.clone()].lines()
+                    .take(RANKED_CARD_MIN_NONBLANK + 1).count() <= RANKED_CARD_MIN_NONBLANK
+                {
+                    (start, end) = declarations::lines_for(content, &owner.declaration);
+                }
+            }
+        }
         return (
             vec![RankedRegion {
-                start: declaration.context_start(content),
+                start,
                 end,
             }],
             declarations::label(declaration.region()),
@@ -2184,7 +2581,12 @@ fn ranked_regions(
     }
     let entries = crate::lang::outline::get_outline_entries(content, lang);
     let primary = find_outline_entry(&entries, start, end, matched.def_name.as_deref());
-    let mut regions = vec![RankedRegion { start, end }];
+    let source_start = if lang == crate::types::Lang::Rust {
+        syntax.leading_declaration_prefix_start(&matched.path, content, start, end).unwrap_or(start)
+    } else {
+        start
+    };
+    let mut regions = vec![RankedRegion { start: source_start, end }];
     let mut kind = primary.map_or_else(
         || "definition".into(),
         |entry| entry.kind.as_label().to_string(),
@@ -2226,8 +2628,13 @@ fn result_name(matched: &Match) -> String {
         .unwrap_or_else(|| matched.text.trim().to_string())
 }
 
+// Selection and source certification must agree about clipped physical rows.
+fn ranked_source_line_is_unclipped(source: &str) -> bool {
+    source.len() <= RANKED_SOURCE_LINE_BYTES
+}
+
 fn ranked_line_text(source: &str) -> (String, bool) {
-    if source.len() <= RANKED_SOURCE_LINE_BYTES {
+    if ranked_source_line_is_unclipped(source) {
         return (source.to_string(), false);
     }
     (
@@ -2255,7 +2662,7 @@ fn push_ranked_source_line(
     }
     let (display, clipped) = ranked_line_text(source);
     if let Some(region) = region.filter(|region| region.start < region.end) {
-        let _ = writeln!(output, "[{}-{}]: {display}", region.start, region.end);
+        let _ = writeln!(output, "[{}..{}]: {display}", region.start, region.end);
     } else {
         let _ = writeln!(output, "{line_number}: {display}");
     }
@@ -2266,6 +2673,27 @@ fn push_ranked_source_line(
             text: source.to_string(),
         });
     }
+}
+
+// A compact call caption is safe only when its entire expression is already
+// literal source in this candidate page. Previous progress, matching text in
+// another file and clipped lines cannot stand in for these exact physical rows.
+fn ranked_call_caption(site: &callee_query::CallSite, path: &Path, content: &str,
+    rows: &[RenderedSourceRow]) -> String {
+    ranked_call_caption_rows(site, path, content, rows.iter())
+}
+
+fn ranked_call_caption_rows<'a>(site: &callee_query::CallSite, path: &Path, content: &str,
+    rows: impl Iterator<Item = &'a RenderedSourceRow> + Clone) -> String {
+    let span = &site.expression;
+    let shown = span.start < span.end && content.get(span.clone()).is_some_and(|text| !text.is_empty())
+        && {
+            let (start, end) = declarations::lines_for(content, span);
+            let source = content.lines().collect::<Vec<_>>();
+            (start..=end).all(|line| source.get(line as usize - 1).is_some_and(|text|
+                rows.clone().any(|row| row.path == path && row.line == line && row.text == *text)))
+        };
+    site.caption_with_source(content, shown)
 }
 
 fn nonblank_count(lines: &[&str], region: RankedRegion) -> usize {
@@ -2284,7 +2712,13 @@ fn render_ranked_regions(output: &mut String, rows: &mut Vec<RenderedSourceRow>,
     render_ranked_regions_with_progress(output, rows, matched, content, regions, session, nonblank_cap, None)
 }
 
-fn render_ranked_regions_with_progress(
+fn render_ranked_regions_with_progress(output: &mut String, rows: &mut Vec<RenderedSourceRow>, matched: &Match,
+    content: &str, regions: &[RankedRegion], session: Option<&Session>, nonblank_cap: usize,
+    progress: Option<&continuation::Progress>) -> Option<std::time::SystemTime> {
+    render_ranked_regions_with_budget(output, rows, matched, content, regions, session, nonblank_cap, progress, FUZZY_CARD_HARD_TOKENS, false)
+}
+
+fn render_ranked_regions_with_budget(
     output: &mut String,
     rows: &mut Vec<RenderedSourceRow>,
     matched: &Match,
@@ -2293,6 +2727,8 @@ fn render_ranked_regions_with_progress(
     session: Option<&Session>,
     nonblank_cap: usize,
     progress: Option<&continuation::Progress>,
+    comment_allowance: u64,
+    matching_source: bool,
 ) -> Option<std::time::SystemTime> {
     // Preserve legacy collapse only where its line key cannot merge source identities.
     let session = session.filter(|_| {
@@ -2302,6 +2738,7 @@ fn render_ranked_regions_with_progress(
             .is_none_or(|declaration| declaration.has_unique_start_line(content))
     });
     let lines: Vec<&str> = content.lines().collect();
+    let target_key = continuation::GroupKey::Target(lanes::target_key(matched));
     let signature = matched
         .declaration
         .as_ref()
@@ -2403,7 +2840,7 @@ fn render_ranked_regions_with_progress(
                     let span = &declaration.region().signature;
                     format!("; UTF-8 bytes {}..{}", span.start, span.end)
                 });
-            let _ = writeln!(output, "[{}-{}: signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard{bytes}; target body not expanded]", signature.start, signature.end);
+            let _ = writeln!(output, "[{}..{}: signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard{bytes}; target body not expanded]", signature.start, signature.end);
             return None;
         }
         let required = nonblank_count(&lines, signature);
@@ -2419,7 +2856,7 @@ fn render_ranked_regions_with_progress(
     });
     // Inventory governs first look, not a new native-session redisplay policy.
     if let Some(headers) = inventory.filter(|_| !seen) {
-        let key = continuation::GroupKey::Target(lanes::target_key(matched));
+        let key = target_key.clone();
         let delivered = |line| progress.is_some_and(|prior| prior.contains(&key, &matched.path, line));
         // A shared physical row may begin another multi-line member header.
         // Merge overlapping headers transitively so selecting one never clips its neighbor.
@@ -2431,143 +2868,179 @@ fn render_ranked_regions_with_progress(
                 last.end = last.end.max(header.end);
             } else { units.push(header); }
         }
+        let comments = class_comments(matched, content);
+        let comment_lines = comments.iter().flat_map(|comment| comment.regions.iter()
+            .flat_map(|region| region.start..=region.end)).collect::<HashSet<_>>();
+        let anchored_comments = comments.iter().filter_map(|comment| headers.iter().find(|(member, _, _)|
+            member.region().id == comment.owner.id || (member.key() == matched.declaration.as_ref().unwrap().key()
+                && matched.declaration.as_ref().unwrap().class_region().is_some_and(|class| class.id == comment.owner.id)))
+            .map(|(_, header, _)| (comment, header))).collect::<Vec<_>>();
+        let comment_safeguard = comment_lines.iter().any(|line| lines.get(line.saturating_sub(1) as usize)
+            .is_some_and(|source| source.len() > RANKED_SOURCE_LINE_BYTES));
+        let mut displayed_regions = regions.to_vec();
+        displayed_regions.extend(comments.iter().flat_map(|comment| comment.regions.iter().copied()));
+        displayed_regions.sort_by_key(|region| (region.start, region.end));
+
+        // One emitter owns both final text and comment-admission pricing. This
+        // is the local class source component, never a page/lane recomposition.
+        // Shared rows, omission ranges and declaration framing are charged together.
+        let emit = |selected: &HashSet<u32>, output: &mut String, rows: &mut Vec<RenderedSourceRow>| {
+            let mut selected = selected.clone();
+            let (mut omitted, mut complete, mut undisplayable) = (None, true, false);
+            let mut refused_rows = HashSet::new();
+            let mut retained_member_rows = HashSet::new();
+            // Refuse identities independently before unioning shared physical rows.
+            for (index, (member, header, full)) in headers.iter().enumerate() {
+                if (header.start..=header.end).any(|line| lines.get(line.saturating_sub(1) as usize)
+                    .is_some_and(|source| source.len() > RANKED_SOURCE_LINE_BYTES)) {
+                    refused_rows.extend(full.start..=full.end);
+                    let _ = writeln!(output, "[{}..{}: {} at {} undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard]",
+                        full.start, full.end, declarations::label(member.region()), member.position(content));
+                    undisplayable = true;
+                } else if index != 0 {
+                    retained_member_rows.extend((full.start..=full.end).filter(|line| selected.contains(line)));
+                }
+            }
+            selected.retain(|line| !refused_rows.contains(line) || retained_member_rows.contains(line));
+            for (comment, header) in &anchored_comments {
+                if comment.regions.iter().any(|region| (region.start..=region.end).any(|line| selected.contains(&line) && !delivered(line)))
+                    && !(header.start..=header.end).all(|line| selected.contains(&line))
+                    && (header.start..=header.end).all(delivered) {
+                    let owner = if comment.owner.id == matched.declaration.as_ref().unwrap().region().id {
+                        result_name(matched).to_string()
+                    } else {
+                        format!("{}::{}", result_name(matched), comment.owner.name.as_deref().unwrap_or("anonymous member"))
+                    };
+                    let _ = writeln!(output, "Attached comment for {} {} at UTF-8 bytes {}..{}; declaration source delivered on a previous page.",
+                        declarations::label(comment.owner), owner,
+                        comment.owner.id.bytes.start, comment.owner.id.bytes.end);
+                }
+            }
+            if regions.iter().any(|region| (region.start..=region.end).any(|line| !selected.contains(&line))) {
+                let _ = writeln!(output, "Class declaration inventory{}; body and context allowance unchanged.",
+                    if undisplayable { " incomplete" } else { "" });
+            }
+            let omission_reason = if undisplayable || comment_safeguard { "omitted for budget or per-line safeguard" } else { "omitted for budget" };
+            let mut printed = HashSet::new();
+            for region in &displayed_regions {
+                for line in region.start..=region.end {
+                    if !printed.insert(line) { continue; }
+                    if !selected.contains(&line) {
+                        omitted.get_or_insert(line);
+                        complete = false;
+                        continue;
+                    }
+                    if let Some(start) = omitted.take() { let _ = writeln!(output, "[{start}..{}: {omission_reason}]", line - 1); }
+                    let Some(source) = lines.get(line.saturating_sub(1) as usize) else { continue; };
+                    let header = headers.iter().filter(|(member, header, full)| header.start == line
+                        && (member.key() == matched.declaration.as_ref().unwrap().key()
+                            || (full.start..=full.end).any(|line| !selected.contains(&line))))
+                        .map(|(_, _, full)| *full).max_by_key(|full| full.end);
+                    push_ranked_source_line(output, rows, &matched.path, line, source, header);
+                }
+                if let Some(start) = omitted.take() { let _ = writeln!(output, "[{start}..{}: {omission_reason}]", region.end); }
+            }
+            let mut same_row = BTreeMap::<u32, Vec<&declarations::Declaration>>::new();
+            for (member, header, full) in headers.iter().skip(1) {
+                same_row.entry(header.start).or_default().push(member);
+                if full.end != header.start { same_row.entry(full.end).or_default().push(member); }
+            }
+            for (line, members) in same_row.iter().filter(|(_, members)| members.len() > 1) {
+                let _ = writeln!(output, "Shared source row {line}: {}", members.iter().map(|member| format!("{} at {}",
+                    member.region().name.as_deref().unwrap_or("anonymous member"), member.position(content))).collect::<Vec<_>>().join("; "));
+            }
+            complete && !undisplayable
+        };
+
         let class_header = headers[0].1;
-        let mut selected = (class_header.start..=class_header.end).collect::<HashSet<_>>();
-        let mut remaining = nonblank_cap.saturating_sub(nonblank_count(&lines, class_header));
+        // New comment-only tails need identity framing, not a repeated signature
+        // consuming their allowance (a long class signature may use it all).
+        let comment_only = !comments.is_empty() && progress.is_some_and(|prior| !prior.complete.contains(&key))
+            && headers.iter().all(|(_, header, _)| (header.start..=header.end).all(|line| delivered(line)
+                || lines.get(line.saturating_sub(1) as usize).is_none_or(|source| source.trim().is_empty())));
+        let mut selected = if comment_only { HashSet::new() } else { (class_header.start..=class_header.end).collect::<HashSet<_>>() };
+        let mut remaining = nonblank_cap.saturating_sub(if comment_only { 0 } else { nonblank_count(&lines, class_header) });
         let mut selected_member = false;
-        for unit in units {
+        // Keep the existing header reservation and true signature exception.
+        for unit in &units {
             if (unit.start..=unit.end).all(|line| delivered(line) || lines.get(line.saturating_sub(1) as usize).is_none_or(|text| text.trim().is_empty())) { continue; }
             let cost = (unit.start..=unit.end).filter(|line| !selected.contains(line)
                 && lines.get(line.saturating_sub(1) as usize).is_some_and(|text| !text.trim().is_empty())).count();
-            // Retain one complete pending header even below its row allowance,
-            // just like a standalone signature; never turn the whole inventory into a floor.
             if cost > remaining && selected_member { break; }
             selected.extend(unit.start..=unit.end);
             remaining = remaining.saturating_sub(cost);
             selected_member |= headers.iter().skip(1).any(|(_, header, _)| header.start <= unit.end && unit.start <= header.end);
         }
-        // Only an unpaged first look can spend spare rows on bodies. Otherwise
-        // body filling could reintroduce part of a deferred/already delivered header.
+        for (comment, header) in &anchored_comments {
+            if !(header.start..=header.end).all(|line| selected.contains(&line) || delivered(line)) { continue; }
+            let mut context = comment.regions.iter().flat_map(|region| region.start..=region.end).collect::<HashSet<_>>();
+            if context.iter().all(|line| delivered(*line) || selected.contains(line)) { continue; }
+            // Comment rows can intersect a neighboring multi-line signature.
+            for unit in &units {
+                if (unit.start..=unit.end).any(|line| context.contains(&line)) { context.extend(unit.start..=unit.end); }
+            }
+            if context.iter().any(|line| lines.get(line.saturating_sub(1) as usize).is_some_and(|source| source.len() > RANKED_SOURCE_LINE_BYTES)) { continue; }
+            let cost = context.iter().filter(|line| !selected.contains(line)
+                && lines.get(line.saturating_sub(1) as usize).is_some_and(|text| !text.trim().is_empty())).count();
+            if cost > remaining { continue; }
+            let mut candidate = selected.clone();
+            candidate.extend(context);
+            let (mut text, mut candidate_rows) = (String::new(), rows.clone());
+            emit(&candidate, &mut text, &mut candidate_rows);
+            let mut candidate_matching = Vec::new();
+            if matching_source {
+                capture_matching_source(&text, 0, &candidate_rows, matched, content, &displayed_regions, "", &mut candidate_matching);
+            }
+            if estimate_tokens((output.len() + matching_chargeable_bytes(&text, &candidate_matching)) as u64) > comment_allowance { continue; }
+            selected = candidate;
+            remaining -= cost;
+        }
+        // Preserve optional body selection; it never slices a withheld comment.
         let mut optional = if progress.is_none() && reserved_lines.iter().all(|line| selected.contains(line)) { remaining } else { 0 };
         for region in regions {
             for line in region.start..=region.end {
-                if selected.contains(&line) {
-                    continue;
-                }
-                let Some(source) = lines.get(line.saturating_sub(1) as usize) else {
-                    continue;
-                };
+                if selected.contains(&line) || comment_lines.contains(&line) { continue; }
+                let Some(source) = lines.get(line.saturating_sub(1) as usize) else { continue; };
                 if optional > 0 {
                     selected.insert(line);
                     optional -= usize::from(!source.trim().is_empty());
                 }
             }
         }
-        let mut omitted = None;
-        let mut complete = true;
-        let mut undisplayable = false;
-        // Refuse by member identity, then union physical rows. A safe row may
-        // finish a refused member and also carry a neighboring declaration.
-        let mut refused_rows = HashSet::new();
-        let mut retained_member_rows = HashSet::new();
-        for (index, (member, header, full)) in headers.iter().enumerate() {
-            if (header.start..=header.end).any(|line| {
-                lines
-                    .get(line.saturating_sub(1) as usize)
-                    .is_some_and(|source| source.len() > RANKED_SOURCE_LINE_BYTES)
-            }) {
-                refused_rows.extend(full.start..=full.end);
-                let _ = writeln!(output, "[{}-{}: {} at {} undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard]", full.start, full.end, declarations::label(member.region()), member.position(content));
-                undisplayable = true;
-            } else if index != 0 {
-                retained_member_rows
-                    .extend((full.start..=full.end).filter(|line| selected.contains(line)));
-            }
-        }
-        selected.retain(|line| !refused_rows.contains(line) || retained_member_rows.contains(line));
-        let compacted = regions
-            .iter()
-            .any(|region| (region.start..=region.end).any(|line| !selected.contains(&line)));
-        if compacted {
-            let _ = writeln!(
-                output,
-                "Class declaration inventory{}; body and context allowance unchanged.",
-                if undisplayable { " incomplete" } else { "" }
-            );
-        }
-        let omission_reason = if undisplayable {
-            "omitted for budget or per-line safeguard"
-        } else {
-            "omitted for budget"
-        };
-        for region in regions {
-            for line in region.start..=region.end {
-                if !selected.contains(&line) {
-                    omitted.get_or_insert(line);
-                    complete = false;
-                    continue;
-                }
-                if let Some(start) = omitted.take() {
-                    let _ = writeln!(output, "[{start}-{}: {omission_reason}]", line - 1);
-                }
-                let Some(source) = lines.get(line.saturating_sub(1) as usize) else {
-                    continue;
-                };
-                let header = headers
-                    .iter()
-                    .filter(|(member, header, full)| {
-                        header.start == line
-                            && (member.key() == matched.declaration.as_ref().unwrap().key()
-                                || (full.start..=full.end).any(|line| !selected.contains(&line)))
-                    })
-                    .map(|(_, _, full)| *full)
-                    .max_by_key(|full| full.end);
-                push_ranked_source_line(output, rows, &matched.path, line, source, header);
-            }
-            if let Some(start) = omitted.take() {
-                let _ = writeln!(output, "[{start}-{}: {omission_reason}]", region.end);
-            }
-        }
-        let mut same_row = BTreeMap::<u32, Vec<&declarations::Declaration>>::new();
-        for (member, header, full) in headers.iter().skip(1) {
-            same_row.entry(header.start).or_default().push(member);
-            if full.end != header.start {
-                same_row.entry(full.end).or_default().push(member);
-            }
-        }
-        for (line, members) in same_row.iter().filter(|(_, members)| members.len() > 1) {
-            let _ = writeln!(
-                output,
-                "Shared source row {line}: {}",
-                members
-                    .iter()
-                    .map(|member| format!(
-                        "{} at {}",
-                        member
-                            .region()
-                            .name
-                            .as_deref()
-                            .unwrap_or("anonymous member"),
-                        member.position(content)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
-        }
-        return (complete && !undisplayable && !seen && session.is_some())
-            .then_some(current_mtime)
-            .flatten();
+        return (emit(&selected, output, rows) && !seen && session.is_some()).then_some(current_mtime).flatten();
     }
     let union = regions.len() > 1;
     let mut nonblank_rendered = 0usize;
     let mut complete = true;
+    // Optional owner context must not displace the binding in either formatter.
+    // Keep the ordinary initializer budget; it is not a callable signature floor.
+    let binding_context = matched.declaration.as_ref().and_then(|declaration| {
+        let (start, end) = declarations::lines_for(content, &declaration.region().declaration);
+        (declaration.region().kind == crate::tsjs_source::Kind::Binding
+            && declaration.region().body.is_none()
+            && regions.iter().any(|region| region.start < declaration.context_start(content) || region.end > end))
+            .then_some(RankedRegion { start, end })
+    });
+    let signature_already_delivered = signature.is_some_and(|signature| {
+        progress.is_some_and(|prior| {
+            (signature.start..=signature.end).all(|line| {
+                lines.get(line.saturating_sub(1) as usize).is_none_or(|source| {
+                    source.trim().is_empty() || prior.contains(&target_key, &matched.path, line)
+                })
+            })
+        })
+    });
 
     for region in regions {
         let mut region = *region;
-        if let Some(signature) = signature {
+        if seen {
+            if let Some(binding) = binding_context { region = binding; }
+        }
+        if let Some(signature) = signature.or(binding_context) {
             let start = signature.start;
             let signature_end = signature.end;
             if region.start < start
+                && !signature_already_delivered
                 && region.end >= signature_end
                 && nonblank_count(
                     &lines,
@@ -2579,7 +3052,7 @@ fn render_ranked_regions_with_progress(
             {
                 let _ = writeln!(
                     output,
-                    "[{}-{}: leading comments omitted at the existing card allowance]",
+                    "[{}..{}: leading comments omitted at the existing card allowance]",
                     region.start,
                     start - 1
                 );
@@ -2603,7 +3076,7 @@ fn render_ranked_regions_with_progress(
             );
             let _ = writeln!(
                 output,
-                "[{}-{}: omitted already read this session]",
+                "[{}..{}: omitted already read this session]",
                 region.start + 1,
                 region.end - 1
             );
@@ -2637,7 +3110,7 @@ fn render_ranked_regions_with_progress(
                 let remaining = region.end.saturating_sub(line_number) + 1;
                 let _ = writeln!(
                     output,
-                    "[{line_number}-{}]: remaining target — {remaining} lines omitted at the {nonblank_cap}-line card limit",
+                    "[{line_number}..{}]: remaining target — {remaining} lines omitted at the {nonblank_cap}-line card limit",
                     region.end
                 );
                 complete = false;
@@ -2651,7 +3124,7 @@ fn render_ranked_regions_with_progress(
             {
                 let _ = writeln!(
                     output,
-                    "[{line_number}-{}: omitted already read this session]",
+                    "[{line_number}..{}: omitted already read this session]",
                     region.end - 1
                 );
                 push_ranked_source_line(
@@ -2669,7 +3142,7 @@ fn render_ranked_regions_with_progress(
                 let start = declarations::line_at(content, declaration.region().declaration.start);
                 (line_number == start).then_some(RankedRegion {
                     start,
-                    end: region.end,
+                    end: declarations::lines_for(content, &declaration.region().declaration).1,
                 })
             } else {
                 (union && offset == 0).then_some(region)
@@ -2693,7 +3166,7 @@ fn render_ranked_regions_with_progress(
 #[cfg(test)]
 fn append_ranked_references(output: &mut String, rows: &mut Vec<RenderedSourceRow>, result: &SearchResult,
     primary: Option<&Match>, cache: &OutlineCache, budget: u64) -> usize {
-    append_ranked_references_with_progress(output, rows, result, primary, cache, budget, None, &mut continuation::Progress::default())
+    append_ranked_references_with_progress(output, rows, result, primary, cache, budget, None, &mut continuation::Progress::default(), &mut scope::RenderScopeCache::default())
 }
 
 fn append_ranked_references_with_progress(
@@ -2705,6 +3178,7 @@ fn append_ranked_references_with_progress(
     budget: u64,
     progress: Option<&continuation::Progress>,
     receipt: &mut continuation::Progress,
+    syntax: &mut scope::RenderScopeCache,
 ) -> usize {
     let mut by_path: BTreeMap<String, Vec<&Match>> = BTreeMap::new();
     let mut excluded_tests = HashSet::new();
@@ -2778,7 +3252,7 @@ fn append_ranked_references_with_progress(
                     };
                     let source_lines = content.lines().collect::<Vec<_>>();
                     let signature_end =
-                        scope::declaration_end_line(&reference.path, &content, *start, *end)
+                        syntax.declaration_end_line(&reference.path, &content, *start, *end)
                             .unwrap_or(*start);
                     let Some(signature) =
                         source_lines.get(start.saturating_sub(1) as usize..signature_end as usize)
@@ -2881,33 +3355,34 @@ fn append_ranked_references_with_progress(
     omitted
 }
 
+#[cfg(test)]
 fn enclosing_declaration_block(
-    path: &Path,
-    content: &str,
-    start: u32,
-    end: u32,
+    path: &Path, content: &str, start: u32, end: u32,
     covered: &[&RenderedSourceRow],
 ) -> (String, Vec<RenderedSourceRow>) {
-    enclosing_declaration_block_at(path, content, start, end, covered, None)
+    enclosing_declaration_block_cached(path, content, start, end, covered, &mut scope::RenderScopeCache::default())
 }
 
-fn enclosing_declaration_block_at(
-    path: &Path,
-    content: &str,
-    start: u32,
-    end: u32,
-    covered: &[&RenderedSourceRow],
-    byte: Option<usize>,
+fn enclosing_declaration_block_cached(
+    path: &Path, content: &str, start: u32, end: u32,
+    covered: &[&RenderedSourceRow], syntax: &mut scope::RenderScopeCache,
+) -> (String, Vec<RenderedSourceRow>) {
+    enclosing_declaration_block_at_cached(path, content, start, end, covered, None, syntax)
+}
+
+fn enclosing_declaration_block_at_cached(
+    path: &Path, content: &str, start: u32, end: u32,
+    covered: &[&RenderedSourceRow], byte: Option<usize>, syntax: &mut scope::RenderScopeCache,
 ) -> (String, Vec<RenderedSourceRow>) {
     let lines: Vec<_> = content.lines().collect();
     let mut output = String::new();
     let mut rows: Vec<RenderedSourceRow> = Vec::new();
-    for parent in scope::enclosing_containers_at(path, content, start, byte) {
+    for parent in syntax.enclosing_containers_at(path, content, start, byte) {
         if parent.start > start || parent.end < end || (parent.start == start && parent.end == end)
         {
             continue;
         }
-        let declaration_end = scope::declaration_end_line(path, content, parent.start, parent.end)
+        let declaration_end = syntax.declaration_end_line(path, content, parent.start, parent.end)
             .unwrap_or(parent.start);
         // Never emit later parent source before its nested target. A same-line
         // parent is already present in that target's complete physical row.
@@ -2933,41 +3408,188 @@ fn enclosing_declaration_block_at(
     (output, rows)
 }
 
-fn caller_requirements(caller: &crate::search::callers::CallerMatch) -> Vec<continuation::SourceLine> {
-    // Completion owns the selected coherent context, not every line in an
-    // enclosing function. A minimum record alone cannot earn this receipt.
-    let (_, rows) = caller_lane_block(&[caller], None, false, &[]);
-    let (start, end) = caller.caller_range.unwrap_or((caller.line, caller.line));
-    if rows.is_empty()
-        || scope::call_in_recovery_clause(
-            &caller.path,
-            &caller.content,
-            caller.line,
-            caller.site.as_ref().map(|site| site.expression.start),
-        )
-    {
-        // A recovery/finalization owner's whole operation is the accepted
-        // context. When that whole owner cannot fit its safeguards, the
-        // withheld caption is not operation coverage, so the entire owner
-        // range stays required: never degrade to signature/site because the
-        // render came back empty.
-        return required_source_lines(&caller.path, &caller.content, &[RankedRegion { start, end }]);
+/// Non-call records own their captured context independently. Unsupported
+/// prepared neighbors retain full recorded context (or a read handoff); they
+/// cannot turn a supported reference into a generic caller statement.
+fn value_reference_lane_block(
+    reference: &lanes::FunctionReference, covered: &[&RenderedSourceRow],
+) -> (String, Vec<RenderedSourceRow>, Vec<continuation::SourceLine>, bool) {
+    let caller = &reference.source;
+    let context = reference.occurrence.as_ref().map(|occurrence| occurrence.regions.clone())
+        .unwrap_or_else(|| vec![caller.caller_range.unwrap_or((caller.line, caller.line))]);
+    let regions = context.iter().map(|&(start, end)| RankedRegion { start, end }).collect::<Vec<_>>();
+    let required = required_source_lines(&caller.path, &caller.content, &regions);
+    let selected = context.iter().flat_map(|&(start, end)| start..=end).collect::<BTreeSet<_>>();
+    let withhold = |reason: &str| {
+        let start = selected.first().copied().unwrap_or(caller.line);
+        let end = selected.last().copied().unwrap_or(caller.line);
+        let selector = format!("{}:{start}..{end}", caller.path.display());
+        (format!("reference context withheld at {}: {reason}; target binding unverified. Exact source: read({{path: {}}})",
+            caller.line, serde_json::to_string(&selector).expect("string rendering cannot fail")), Vec::new(), required.clone(), true)
+    };
+    if caller.content.lines().enumerate().any(|(index, source)| selected.contains(&(index as u32 + 1))
+        && source.len() > RANKED_SOURCE_LINE_BYTES) {
+        return withhold(&format!("supporting line exceeds the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard"));
     }
-    let signature_end = caller.site.as_ref().and_then(|site| site.owner_signature.as_ref())
-        .map(|signature| declarations::lines_for(&caller.content, signature).1)
-        .unwrap_or_else(|| scope::declaration_end_line(&caller.path, &caller.content, start, end).unwrap_or(end));
-    // Undisplayable signature rows cannot disappear from completion requirements.
-    let mut required = required_source_lines(&caller.path, &caller.content, &[RankedRegion { start, end: signature_end }]);
-    required.extend(rows.into_iter().map(|row| (row.path, row.line)));
-    required
+    let column = reference.position.filter(|byte| *byte <= caller.content.len() && caller.content.is_char_boundary(*byte))
+        .map(|byte| caller.content[caller.content[..byte].rfind('\n').map_or(0, |newline| newline + 1)..byte].encode_utf16().count() + 1);
+    let location = column.map_or_else(|| caller.line.to_string(), |column| format!("{}:{column}", caller.line));
+    let owner = caller.caller_range.map_or_else(|| caller.calling_function.clone(), |(start, end)|
+        format!("{} [{start}..{end}]", caller.calling_function));
+    let mut text = if let Some(occurrence) = &reference.occurrence {
+        let kind = if occurrence.property { "property-value context" } else { "function-value context" };
+        let mode = if occurrence.whole_control { "whole controlling context retained" } else { "supporting context only, not the full body" };
+        format!("{owner}: {kind} for {:?} at {location}; {mode}; target binding unverified\n", &caller.content[occurrence.value.clone()])
+    } else {
+        format!("{owner}: recorded function-value candidate at {location}; occurrence unavailable; full recorded owner context, not a recovered property; target binding unverified\n")
+    };
+    let mut rows = Vec::new();
+    for (index, source) in caller.content.lines().enumerate() {
+        let line = index as u32 + 1;
+        if !selected.contains(&line) || covered.iter().any(|row| row.path == caller.path && row.line == line && row.text == source) { continue; }
+        push_ranked_source_line(&mut text, &mut rows, &caller.path, line, source, None);
+        if estimate_tokens(text.len() as u64) > FUZZY_CARD_HARD_TOKENS { return withhold("context exceeds the whole-card safeguard"); }
+    }
+    (text, rows, required, false)
 }
 
-fn callee_requirements(callee: &crate::search::callees::DeclarationCandidate, result: &SearchResult) -> Vec<continuation::SourceLine> {
-    let Some(content) = result.sources.retained_text(&callee.file) else { return vec![(callee.file.clone(), callee.start_line)]; };
+#[derive(Clone)]
+struct CallerContextSelection {
+    // Signature first, then ancestor declarations and coherent body windows.
+    // Keep each site's obligations separate until physical windows are merged.
+    regions: Vec<RankedRegion>,
+    required: Vec<continuation::SourceLine>,
+}
+
+fn select_caller_context(
+    caller: &crate::search::callers::CallerMatch,
+    whole: bool,
+    syntax: &mut scope::RenderScopeCache,
+) -> CallerContextSelection {
+    let recovery = syntax.call_in_recovery_clause(&caller.path, &caller.content,
+        caller.line, caller.site.as_ref().map(|site| site.expression.start));
+    let test_caller = whole && crate::types::is_test_file(&caller.path);
+    let test_owner = caller.site.as_ref().filter(|_| test_caller)
+        .and_then(|site| site.owner.as_ref().filter(|owner|
+            owner.bytes.start <= site.expression.start && owner.bytes.end >= site.expression.end
+                && owner.bytes.end <= caller.content.len()));
+    let immediate = test_owner.map(|owner| declarations::lines_for(&caller.content, &owner.bytes))
+        .or(caller.caller_range).unwrap_or((caller.line, caller.line));
+    let mut owner = immediate;
+    let parents = syntax.enclosing_containers_at(&caller.path, &caller.content,
+        caller.line, caller.site.as_ref().map(|site| site.expression.start));
+    if whole && !test_caller && caller.calling_function == "<anonymous>" {
+        if let Some(parent) = parents.iter().rev().find(|parent|
+            parent.kind == "function" && (parent.start < owner.0 || parent.end > owner.1)) {
+            owner = (parent.start, parent.end);
+        }
+    }
+    let (start, end) = owner;
+    let signature_end = caller.site.as_ref().and_then(|site| site.owner_signature.as_ref())
+        .filter(|_| immediate == owner)
+        .map(|signature| declarations::lines_for(&caller.content, signature).1)
+        .unwrap_or_else(|| syntax.declaration_end_line(&caller.path, &caller.content, start, end).unwrap_or(end));
+    let mut regions = vec![RankedRegion { start, end: signature_end }];
+    if !test_caller {
+        for parent in syntax.enclosing_containers_at(&caller.path, &caller.content, start,
+            caller.site.as_ref().map(|site| site.expression.start)) {
+            if parent.start > start || parent.end < end || (parent.start == start && parent.end == end) { continue; }
+            let declaration_end = syntax.declaration_end_line(&caller.path, &caller.content, parent.start, parent.end)
+                .unwrap_or(parent.start).min(start.saturating_sub(1));
+            if parent.start <= declaration_end {
+                regions.push(RankedRegion { start: parent.start, end: declaration_end });
+            }
+        }
+    }
+    let ancestor_count = regions.len();
+    let lines = caller.content.lines().collect::<Vec<_>>();
+    let whole = whole || recovery || test_caller;
+    let context_end = if !whole && caller.calling_function == "<anonymous>" {
+        syntax.complete_statement_window(&caller.path, &caller.content, start, end).1
+    } else { end };
+    let owner_available = start > 0 && (start as usize) <= lines.len()
+        && start <= context_end.min(lines.len() as u32);
+    let nonblank = lines.iter().enumerate().filter(|(index, source)|
+        (start..=context_end).contains(&(*index as u32 + 1)) && !source.trim().is_empty()).count();
+    if whole || nonblank <= 15 {
+        if signature_end < context_end {
+            regions.push(RankedRegion { start: signature_end + 1, end: context_end });
+        }
+    } else {
+        let window_start = caller.line.saturating_sub(3).max(signature_end + 1).max(start);
+        let window_end = (caller.line + 3).min(end);
+        if window_start <= window_end {
+            let (start, end) = syntax.complete_statement_window(&caller.path, &caller.content, window_start, window_end);
+            regions.push(RankedRegion { start, end });
+        }
+    }
+    let oversized = |region: &RankedRegion| lines.iter().enumerate().any(|(index, source)|
+        (region.start..=region.end).contains(&(index as u32 + 1)) && !ranked_source_line_is_unclipped(source));
+    let signature_withheld = oversized(&regions[0]);
+    let ancestor_rows = lines.iter().enumerate().filter(|(index, source)|
+        ranked_source_line_is_unclipped(source) && regions[1..ancestor_count].iter().any(|region|
+            region.start <= *index as u32 + 1 && *index as u32 + 1 <= region.end))
+        .map(|(index, _)| (caller.path.clone(), index as u32 + 1)).collect::<Vec<_>>();
+    // The standalone source safeguards used to decide obligations indirectly
+    // through a discarded render. Model their source decisions here instead:
+    // an unavailable operation retains its owner; an undisplayable signature
+    // can retain only certified ancestor source plus its signature obligation.
+    let unavailable = !owner_available || (test_caller && test_owner.is_none())
+        || (!signature_withheld && regions[ancestor_count..].iter().any(oversized))
+        || (signature_withheld && ancestor_rows.is_empty());
+    let required = if whole || unavailable {
+        required_source_lines(&caller.path, &caller.content, &[RankedRegion { start: immediate.0, end: immediate.1 }])
+    } else if signature_withheld {
+        let mut required = required_source_lines(&caller.path, &caller.content, &regions[..1]);
+        required.extend(ancestor_rows);
+        required
+    } else {
+        // Ordinary coherent context includes authored blank rows, as did the
+        // actual standalone source rows; whole-owner policies omit blanks.
+        let mut required = ancestor_rows;
+        required.extend(lines.iter().enumerate().filter(|(index, _)|
+            regions[..1].iter().chain(&regions[ancestor_count..]).any(|region|
+                region.start <= *index as u32 + 1 && *index as u32 + 1 <= region.end))
+            .map(|(index, _)| (caller.path.clone(), index as u32 + 1)));
+        required
+    };
+    CallerContextSelection { regions, required }
+}
+
+#[cfg(test)]
+fn caller_requirements(caller: &crate::search::callers::CallerMatch) -> Vec<continuation::SourceLine> {
+    select_caller_context(caller, false, &mut scope::RenderScopeCache::default()).required
+}
+
+fn callee_source_range_cached(
+    callee: &crate::search::callees::DeclarationCandidate, content: &str,
+    context: bool, syntax: &mut scope::RenderScopeCache,
+) -> RankedRegion {
+    if context {
+        // Without a supported smaller cut, offer the coherent operation to the
+        // allocator. Size alone cannot prove that a longer operation is useless.
+        return RankedRegion {
+            start: callee.declaration.as_ref().map_or_else(
+                || syntax.leading_declaration_prefix_start(&callee.file, content, callee.start_line, callee.end_line).unwrap_or(callee.start_line),
+                |declaration| declaration.context_start(content)),
+            end: callee.end_line,
+        };
+    }
     let end = callee.declaration.as_ref().map_or_else(
-        || scope::declaration_end_line(&callee.file, &content, callee.start_line, callee.end_line).unwrap_or(callee.end_line),
-        |declaration| declarations::lines_for(&content, &declaration.region().signature).1);
-    required_source_lines(&callee.file, &content, &[RankedRegion { start: callee.start_line, end }])
+        || syntax.declaration_end_line(&callee.file, content, callee.start_line, callee.end_line).unwrap_or(callee.end_line),
+        |declaration| declarations::lines_for(content, &declaration.region().signature).1);
+    RankedRegion { start: callee.start_line, end }
+}
+
+fn callee_requirements_cached(callee: &crate::search::callees::DeclarationCandidate, result: &SearchResult, syntax: &mut scope::RenderScopeCache, context: bool) -> Vec<continuation::SourceLine> {
+    let Some(content) = result.sources.retained_text(&callee.file) else { return vec![(callee.file.clone(), callee.start_line)]; };
+    let region = callee_source_range_cached(callee, &content, context, syntax);
+    required_source_lines(&callee.file, &content, &[region])
+}
+
+fn callee_context_handoff(callee: &crate::search::callees::DeclarationCandidate, start: u32, reason: &str) -> String {
+    let selector = format!("{}:{}..{}", callee.file.display(), start, callee.end_line);
+    format!("callee form limited: {reason}. Exact source: read({{path: {}}})\n", serde_json::to_string(&selector).expect("string rendering cannot fail"))
 }
 
 /// A recovery/finalization owner that cannot fit either per-line or whole-card
@@ -2978,7 +3600,7 @@ fn whole_recovery_withheld_caption(path: &Path, region: (u32, u32), reason: &str
     let location = if start == end {
         format!("{start}")
     } else {
-        format!("{start}-{end}")
+        format!("{start}..{end}")
     };
     // Identity/range stays readable for the agent; the suggested read argument
     // is JSON-escaped so quote/backslash filenames cannot break the call.
@@ -2990,9 +3612,28 @@ fn whole_recovery_withheld_caption(path: &Path, region: (u32, u32), reason: &str
     )
 }
 
+/// A test-file name and call expression locate a candidate, not a recognized
+/// test framework, executed assertion or resolved binding. Withheld source is
+/// never placed in sourceRows or credited by the caller receipt.
+fn test_caller_withheld_caption(caller: &crate::search::callers::CallerMatch, region: (u32, u32), reason: &str) -> String {
+    let selector = format!("{}:{}..{}", caller.path.display(), region.0, region.1);
+    let identity = caller.site.as_ref().map_or_else(|| format!("line {}", caller.line),
+        |site| format!("call expression bytes {}..{} on line {}", site.expression.start, site.expression.end, caller.line));
+    format!("test-file invocation candidate ({identity}); assertion context unavailable: {reason}. Exact source: read({{path: {}}})\n",
+        serde_json::to_string(&selector).expect("string rendering cannot fail"))
+}
+
+#[cfg(test)]
 fn caller_lane_block(callers: &[&crate::search::callers::CallerMatch], session: Option<&Session>, whole: bool,
     covered: &[&RenderedSourceRow]) -> (String, Vec<RenderedSourceRow>) {
-    let (text, rows, _) = caller_lane_block_progress(callers, session, whole, covered, false);
+    caller_lane_block_cached(callers, session, whole, covered, &mut scope::RenderScopeCache::default())
+}
+
+#[cfg(test)]
+fn caller_lane_block_cached(callers: &[&crate::search::callers::CallerMatch], session: Option<&Session>, whole: bool,
+    covered: &[&RenderedSourceRow], syntax: &mut scope::RenderScopeCache) -> (String, Vec<RenderedSourceRow>) {
+    let selections = callers.iter().map(|caller| select_caller_context(caller, whole, syntax)).collect::<Vec<_>>();
+    let (text, rows, _) = render_caller_context(callers, &selections, session, whole, covered, false, syntax);
     (text, rows)
 }
 
@@ -3002,32 +3643,49 @@ fn caller_lane_block_progress(
     whole: bool,
     covered: &[&RenderedSourceRow],
     minimum: bool,
+    syntax: &mut scope::RenderScopeCache,
+) -> (String, Vec<RenderedSourceRow>, bool) {
+    let selections = callers.iter().map(|caller| select_caller_context(caller, whole, syntax)).collect::<Vec<_>>();
+    render_caller_context(callers, &selections, session, whole, covered, minimum, syntax)
+}
+
+fn render_caller_context(
+    callers: &[&crate::search::callers::CallerMatch],
+    selections: &[CallerContextSelection],
+    session: Option<&Session>,
+    whole: bool,
+    covered: &[&RenderedSourceRow],
+    minimum: bool,
+    syntax: &mut scope::RenderScopeCache,
 ) -> (String, Vec<RenderedSourceRow>, bool) {
     let first = callers[0];
     // Recovery/finalization cannot be explained by the nearby call alone: the
     // same owner establishes its pending state, outcome and retry conditions.
-    // Requirements call this renderer too, so an unfit operation stays pending.
-    let recovery = callers.iter().any(|caller| scope::call_in_recovery_clause(
+    // Whole-owner policies remain pending when source cannot fit its safeguards.
+    let recovery = callers.iter().any(|caller| syntax.call_in_recovery_clause(
         &caller.path, &caller.content, caller.line, caller.site.as_ref().map(|site| site.expression.start)));
-    let minimum = minimum && !recovery;
+    let test_caller = whole && crate::types::is_test_file(&first.path);
+    let minimum = minimum && !recovery && !test_caller;
+    let test_owner = first.site.as_ref().filter(|_| test_caller).and_then(|site| site.owner.as_ref()
+        .filter(|owner| owner.bytes.start <= site.expression.start && owner.bytes.end >= site.expression.end
+            && owner.bytes.end <= first.content.len()));
     let lines = first.content.lines().collect::<Vec<_>>();
-    let caller_region = first.caller_range.unwrap_or((first.line, first.line));
-    let mut region = caller_region;
-    let parents = scope::enclosing_containers_at(
+    let caller_region = test_owner.map(|owner| declarations::lines_for(&first.content, &owner.bytes))
+        .or(first.caller_range).unwrap_or((first.line, first.line));
+    if test_caller && test_owner.is_none() {
+        return (test_caller_withheld_caption(first, caller_region, "immediate callable byte identity not established"), Vec::new(), true);
+    }
+    let signature = selections[0].regions[0];
+    let region = if whole && !test_caller && first.calling_function == "<anonymous>" {
+        (signature.start, selections[0].regions.iter().map(|region| region.end).max().unwrap_or(caller_region.1))
+    } else { caller_region };
+    let parents = syntax.enclosing_containers_at(
         &first.path,
         &first.content,
         first.line,
         first.site.as_ref().map(|site| site.expression.start),
     );
-    // A callback's identity remains anonymous; its surrounding callable can supply context.
-    if whole && first.calling_function == "<anonymous>" {
-        if let Some(parent) = parents.iter().rev().find(|parent| {
-            parent.kind == "function" && (parent.start < region.0 || parent.end > region.1)
-        }) {
-            region = (parent.start, parent.end);
-        }
-    }
-    let whole = whole || recovery;
+    let whole = whole || recovery || test_caller;
     let (start, end) = region;
     // Outer context is not a replacement identity. Annotate the callback's
     // existing physical row instead of emitting that source a second time.
@@ -3040,54 +3698,50 @@ fn caller_lane_block_progress(
         )
     };
     let start_index = start.saturating_sub(1) as usize;
-    let context_end = if !whole && first.calling_function == "<anonymous>" {
-        scope::complete_statement_window(&first.path, &first.content, start, end).1
-    } else {
-        end
-    };
+    let context_end = selections[0].regions.iter().map(|region| region.end).max().unwrap_or(end).max(end);
     let end_index = (context_end as usize).min(lines.len());
     if start_index >= end_index {
         return (String::new(), Vec::new(), false);
     }
-    let (mut output, parent_rows) = enclosing_declaration_block_at(
-        &first.path,
-        &first.content,
-        start,
-        end,
-        covered,
-        first.site.as_ref().map(|site| site.expression.start),
-    );
+    let (mut output, parent_rows) = {
+        let mut output = String::new();
+        let mut rows = Vec::new();
+        for parent in selections[0].regions.iter().skip(1).filter(|region| region.end < start) {
+            for line in parent.start..=parent.end {
+                if let Some(source) = lines.get(line.saturating_sub(1) as usize) {
+                    if covered.iter().any(|row| row.path == first.path && row.line == line && row.text == *source) { continue; }
+                    let header = (line == parent.start).then(|| parents.iter().find(|owner| owner.start == parent.start)
+                        .map_or(*parent, |owner| RankedRegion { start: owner.start, end: owner.end }));
+                    push_ranked_source_line(&mut output, &mut rows, &first.path, line, source, header);
+                }
+            }
+        }
+        (output, rows)
+    };
     let mut rows = covered
         .iter()
         .map(|row| (**row).clone())
         .collect::<Vec<_>>();
     let prior = rows.len();
     rows.extend(parent_rows);
-    let captions = callers
-        .iter()
-        .filter_map(|caller| {
-            caller
-                .site
-                .as_ref()
-                .map(|site| format!("{}\n", site.caption(&caller.content)))
-        })
-        .collect::<String>();
-    let captions = if captions.is_empty()
-        && (covered.iter().any(|row| {
-            row.path == first.path && row.line == start && row.text == lines[start_index]
-        }) || callers.iter().all(|caller| {
-            covered.iter().any(|row| {
-                row.path == caller.path && row.line == caller.line && row.text == caller.call_text
-            })
-        })) {
-        let location = if start == end {
-            start.to_string()
-        } else {
-            format!("{start}-{end}")
-        };
-        format!("{} [{location}]: source above\n", first.calling_function)
-    } else {
-        captions
+    if let Some(owner) = test_owner {
+        let _ = writeln!(output, "test-file invocation candidate — immediate callable bytes {}..{}; physical rows may also contain adjacent callbacks", owner.bytes.start, owner.bytes.end);
+    }
+    let captions = |rows: &[RenderedSourceRow]| {
+        let captions = callers.iter().filter_map(|caller| caller.site.as_ref().map(|site|
+            format!("{}\n", ranked_call_caption(site, &caller.path, &caller.content, rows))))
+            .collect::<String>();
+        if captions.is_empty()
+            && (covered.iter().any(|row| {
+                row.path == first.path && row.line == start && row.text == lines[start_index]
+            }) || callers.iter().all(|caller| {
+                covered.iter().any(|row| {
+                    row.path == caller.path && row.line == caller.line && row.text == caller.call_text
+                })
+            })) {
+            let location = if start == end { start.to_string() } else { format!("{start}..{end}") };
+            format!("{} [{location}]: source above\n", first.calling_function)
+        } else { captions }
     };
     if first.calling_function == "<anonymous>"
         && (caller_region.0 == caller_region.1
@@ -3096,28 +3750,24 @@ fn caller_lane_block_progress(
         let location = if caller_region.0 == caller_region.1 {
             caller_region.0.to_string()
         } else {
-            format!("{}-{}", caller_region.0, caller_region.1)
+            format!("{}..{}", caller_region.0, caller_region.1)
         };
         let _ = writeln!(output, "<anonymous> [{location}]");
     }
-    let signature_end = first
-        .site
-        .as_ref()
-        .and_then(|site| site.owner_signature.as_ref())
-        .filter(|_| caller_region == region)
-        .map(|signature| declarations::lines_for(&first.content, signature).1)
-        .unwrap_or_else(|| {
-            scope::declaration_end_line(&first.path, &first.content, start, end).unwrap_or(end)
-        });
+    let signature_end = selections[0].regions[0].end;
     if lines[start_index..(signature_end as usize).min(lines.len())]
         .iter()
-        .any(|line| line.len() > RANKED_SOURCE_LINE_BYTES)
+        .any(|line| !ranked_source_line_is_unclipped(line))
     {
-        if recovery {
+        if recovery && !test_caller {
             return (whole_recovery_withheld_caption(&first.path, region,
                 &format!("owner signature exceeds the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard")), Vec::new(), true);
         }
-        let _ = writeln!(output, "{captions}[{start}-{signature_end}: signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard; caller body not expanded]");
+        if test_caller {
+            return (test_caller_withheld_caption(first, region,
+                &format!("owner line exceeds the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard")), Vec::new(), true);
+        }
+        let _ = writeln!(output, "{}[{start}..{signature_end}: signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard; caller body not expanded]", captions(&rows));
         return (output, rows.split_off(prior), false);
     }
     push_ranked_source_line(
@@ -3143,7 +3793,7 @@ fn caller_lane_block_progress(
     let current_mtime = std::fs::metadata(&first.path)
         .ok()
         .and_then(|metadata| metadata.modified().ok());
-    let seen = !recovery && session.is_some_and(|state| {
+    let seen = !recovery && !test_caller && session.is_some_and(|state| {
         current_mtime.is_some_and(|mtime| state.is_expanded(&first.path, start, mtime))
     });
     let mut call_lines = callers.iter().map(|caller| caller.line).collect::<Vec<_>>();
@@ -3151,7 +3801,7 @@ fn caller_lane_block_progress(
     call_lines.dedup();
     if seen {
         if caller_region != region {
-            let callback_signature_end = scope::declaration_end_line(
+            let callback_signature_end = syntax.declaration_end_line(
                 &first.path,
                 &first.content,
                 caller_region.0,
@@ -3175,7 +3825,7 @@ fn caller_lane_block_progress(
                 callback_header(line),
             );
         }
-        output.push_str(&captions);
+        output.push_str(&captions(&rows));
         return (output, rows.split_off(prior), false);
     }
 
@@ -3186,7 +3836,7 @@ fn caller_lane_block_progress(
         for caller in callers {
             let (first_line, last_line) = caller.site.as_ref().map_or((caller.line, caller.line),
                 |site| declarations::lines_for(&caller.content, &site.expression));
-            if lines.iter().enumerate().any(|(index, line)| (first_line..=last_line).contains(&(index as u32 + 1)) && line.len() > RANKED_SOURCE_LINE_BYTES) {
+            if lines.iter().enumerate().any(|(index, line)| (first_line..=last_line).contains(&(index as u32 + 1)) && !ranked_source_line_is_unclipped(line)) {
                 return (String::new(), Vec::new(), false);
             }
             for line in first_line..=last_line {
@@ -3196,18 +3846,20 @@ fn caller_lane_block_progress(
                 }
             }
         }
-        output.push_str(&captions);
+        output.push_str(&captions(&rows));
         return (output, rows.split_off(prior), false);
     }
-    let nonblank = lines[start_index..end_index]
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .count();
-    if whole || nonblank <= 15 {
-        if lines[start_index..end_index].iter().any(|line| line.len() > RANKED_SOURCE_LINE_BYTES) {
-            if recovery {
+    let full_context = selections[0].regions.iter().skip(1).any(|region|
+        region.start == signature_end + 1 && region.end == context_end);
+    if whole || full_context {
+        if lines[start_index..end_index].iter().any(|line| !ranked_source_line_is_unclipped(line)) {
+            if recovery && !test_caller {
                 return (whole_recovery_withheld_caption(&first.path, region,
                     &format!("one or more owner lines exceed the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard")), Vec::new(), true);
+            }
+            if test_caller {
+                return (test_caller_withheld_caption(first, region,
+                    &format!("owner line exceeds the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard")), Vec::new(), true);
             }
             return (String::new(), Vec::new(), false);
         }
@@ -3223,30 +3875,24 @@ fn caller_lane_block_progress(
             // A complete owner larger than any support page stays unavailable;
             // truncating it must not turn a recovery operation into a fragment.
             if whole && estimate_tokens(output.len() as u64) > FUZZY_CARD_HARD_TOKENS {
-                if recovery {
+                if recovery && !test_caller {
                     return (whole_recovery_withheld_caption(&first.path, region,
                         &format!("whole owner exceeds the {FUZZY_CARD_HARD_TOKENS}-token whole-card safeguard")), Vec::new(), true);
+                }
+                if test_caller {
+                    return (test_caller_withheld_caption(first, region,
+                        &format!("whole immediate callable exceeds the {FUZZY_CARD_HARD_TOKENS}-token whole-card safeguard")), Vec::new(), true);
                 }
                 return (String::new(), Vec::new(), false);
             }
         }
-        output.push_str(&captions);
+        output.push_str(&captions(&rows));
         return (output, rows.split_off(prior), false);
     }
 
-    let mut windows = call_lines
-        .into_iter()
-        .map(|line| {
-            (
-                line.saturating_sub(3).max(signature_end + 1).max(start),
-                (line + 3).min(end),
-            )
-        })
-        .filter(|(window_start, window_end)| window_start <= window_end)
-        .map(|(start, end)| {
-            scope::complete_statement_window(&first.path, &first.content, start, end)
-        })
-        .collect::<Vec<_>>();
+    let mut windows = selections.iter().flat_map(|selection| selection.regions.iter().skip(1))
+        .filter(|region| region.end > signature_end)
+        .map(|region| (region.start, region.end)).collect::<Vec<_>>();
     windows.sort_unstable();
     let mut merged = Vec::<(u32, u32)>::new();
     for (window_start, window_end) in windows {
@@ -3258,7 +3904,7 @@ fn caller_lane_block_progress(
         }
         merged.push((window_start, window_end));
     }
-    if merged.iter().any(|(start, end)| lines.iter().enumerate().any(|(index, line)| (*start..=*end).contains(&(index as u32 + 1)) && line.len() > RANKED_SOURCE_LINE_BYTES)) {
+    if merged.iter().any(|(start, end)| lines.iter().enumerate().any(|(index, line)| (*start..=*end).contains(&(index as u32 + 1)) && !ranked_source_line_is_unclipped(line))) {
         return (String::new(), Vec::new(), false);
     }
     for (window_start, window_end) in merged {
@@ -3274,15 +3920,34 @@ fn caller_lane_block_progress(
             push_ranked_source_line(&mut output, &mut rows, &first.path, line, source, region);
         }
     }
-    output.push_str(&captions);
+    output.push_str(&captions(&rows));
     (output, rows.split_off(prior), false)
 }
 
+#[cfg(test)]
 fn callee_lane_block(
     callee: &crate::search::callees::DeclarationCandidate,
     result: &SearchResult,
     covered: &[&RenderedSourceRow],
 ) -> Option<(String, Vec<RenderedSourceRow>)> {
+    callee_lane_block_cached(callee, result, covered, &mut scope::RenderScopeCache::default(), false)
+}
+
+fn callee_lane_block_cached(
+    callee: &crate::search::callees::DeclarationCandidate,
+    result: &SearchResult,
+    covered: &[&RenderedSourceRow],
+    syntax: &mut scope::RenderScopeCache,
+    context: bool,
+) -> Option<(String, Vec<RenderedSourceRow>)> {
+    callee_lane_block_progress(callee, result, covered, syntax, context).map(|(text, rows, _)| (text, rows))
+}
+
+fn callee_lane_block_progress(
+    callee: &crate::search::callees::DeclarationCandidate,
+    result: &SearchResult, covered: &[&RenderedSourceRow],
+    syntax: &mut scope::RenderScopeCache, context: bool,
+) -> Option<(String, Vec<RenderedSourceRow>, Option<(continuation::ContextLimitKind, String)>)> {
     let content = result.sources.retained_text(&callee.file)?;
     let lines = content.lines().collect::<Vec<_>>();
     let start_index = callee.start_line.saturating_sub(1) as usize;
@@ -3290,9 +3955,19 @@ fn callee_lane_block(
     if start_index >= end_index {
         return None;
     }
+    let region = callee_source_range_cached(callee, &content, context, syntax);
+    let withhold = |kind, reason: &str, syntax: &mut scope::RenderScopeCache| {
+        let (mut text, rows) = callee_lane_block_cached(callee, result, covered, syntax, false)?;
+        let caption = callee_context_handoff(callee, region.start, reason);
+        text.push_str(&caption);
+        Some((text, rows, Some((kind, caption))))
+    };
+    if context && lines[region.start.saturating_sub(1) as usize..end_index].iter().any(|line| line.len() > RANKED_SOURCE_LINE_BYTES) {
+        return withhold(continuation::ContextLimitKind::SourceLine, &format!("one or more operation lines exceed the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard"), syntax);
+    }
     let signature_end = callee.declaration.as_ref().map_or_else(
         || {
-            scope::declaration_end_line(&callee.file, &content, callee.start_line, callee.end_line)
+            syntax.declaration_end_line(&callee.file, &content, callee.start_line, callee.end_line)
                 .unwrap_or(callee.end_line)
         },
         |declaration| declarations::lines_for(&content, &declaration.region().signature).1,
@@ -3301,9 +3976,11 @@ fn callee_lane_block(
         .iter()
         .any(|line| line.len() > RANKED_SOURCE_LINE_BYTES)
     {
-        return Some((format!("{} [{}-{}]: signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard\n", callee.name, callee.start_line, callee.end_line), Vec::new()));
+        let caption = callee_context_handoff(callee, region.start,
+            &format!("owner signature exceeds the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard"));
+        return Some((format!("{} [{}..{}]: signature undisplayable at the {RANKED_SOURCE_LINE_BYTES}-byte per-line safeguard\n{caption}", callee.name, callee.start_line, callee.end_line), Vec::new(), Some((continuation::ContextLimitKind::SourceLine, caption))));
     }
-    let (mut output, parent_rows) = enclosing_declaration_block_at(
+    let (mut output, parent_rows) = enclosing_declaration_block_at_cached(
         &callee.file,
         &content,
         callee.start_line,
@@ -3313,16 +3990,12 @@ fn callee_lane_block(
             .declaration
             .as_ref()
             .map(|declaration| declaration.region().id.bytes.start),
+        syntax,
     );
-    let mut rows = covered
-        .iter()
-        .map(|row| (**row).clone())
-        .collect::<Vec<_>>();
-    let prior = rows.len();
-    rows.extend(parent_rows);
+    let mut rows = parent_rows;
     if let Some(declaration) = &callee.declaration {
         let already_displayed = (callee.start_line..=signature_end).all(|line| {
-            rows.iter()
+            covered.iter().copied().chain(rows.iter())
                 .any(|row| row.path == callee.file && row.line == line)
         });
         if already_displayed || !declaration.has_unique_start_line(&content) {
@@ -3339,35 +4012,196 @@ fn callee_lane_block(
             );
         }
     }
-    for line in callee.start_line..=signature_end {
+    for line in region.start..=region.end {
         let source = lines.get(line.saturating_sub(1) as usize)?;
         let region = (line == callee.start_line).then_some(RankedRegion {
             start: callee.start_line,
             end: callee.end_line,
         });
-        push_ranked_source_line(&mut output, &mut rows, &callee.file, line, source, region);
+        if !covered.iter().any(|row| row.path == callee.file && row.line == line && row.text == *source) {
+            push_ranked_source_line(&mut output, &mut rows, &callee.file, line, source, region);
+        }
+        if context && estimate_tokens(output.len() as u64) > FUZZY_CARD_HARD_TOKENS {
+            return withhold(continuation::ContextLimitKind::Operation, &format!("coherent operation exceeds the {FUZZY_CARD_HARD_TOKENS}-token whole-card safeguard"), syntax);
+        }
     }
     if callee.declaration.is_none() {
         let location = if callee.start_line == callee.end_line {
             callee.start_line.to_string()
         } else {
-            format!("{}-{}", callee.start_line, callee.end_line)
+            format!("{}..{}", callee.start_line, callee.end_line)
         };
-        let state = if rows.len() == prior {
+        let state = if rows.is_empty() {
             "source above"
         } else {
             "declaration candidate"
         };
         let _ = writeln!(output, "{} [{location}]: {state}", callee.name);
     }
-    Some((output, rows.split_off(prior)))
+    Some((output, rows, None))
 }
+
+// The live site is independent of candidate admission. Never rebuild every
+// candidate merely to retain the site's source and binding qualification.
+fn connection_site_block(
+    connection: &callees::CallConnection, result: &SearchResult,
+    covered: &[&RenderedSourceRow], prefix: &str,
+) -> Option<(String, Vec<RenderedSourceRow>)> {
+    let content = result.sources.retained_text(&connection.path)?;
+    let mut block = prefix.to_string();
+    let unresolved = if connection.candidates.is_empty() { " — no declaration candidate established" } else { "" };
+    let mut site_source = String::new();
+    let mut rows = Vec::new();
+    let (start, end) = declarations::lines_for(&content, &connection.site.target);
+    for (index, source) in content.lines().enumerate() {
+        let line = index as u32 + 1;
+        if (start..=end).contains(&line) && !covered.iter().any(|row|
+            row.path == connection.path && row.line == line && row.text == source) {
+            push_ranked_source_line(&mut site_source, &mut rows, &connection.path, line, source, None);
+        }
+    }
+    let shown = covered.iter().copied().chain(rows.iter());
+    let _ = writeln!(block, "    {}{unresolved}", ranked_call_caption_rows(&connection.site, &connection.path, &content, shown));
+    block.push_str(&site_source);
+    Some((block, rows))
+}
+
+fn callee_context_obligations(
+    candidates: &[callees::DeclarationCandidate], site: Vec<continuation::SourceLine>,
+    result: &SearchResult, syntax: &mut scope::RenderScopeCache, context: bool,
+) -> Vec<continuation::Obligation> {
+    let mut required = site.into_iter().map(continuation::Obligation::Source).collect::<Vec<_>>();
+    for (ordinal, candidate) in candidates.iter().enumerate() {
+        required.extend(callee_requirements_cached(candidate, result, syntax, context).into_iter().map(continuation::Obligation::Source));
+        required.push(continuation::Obligation::CandidateContextAssociation(ordinal));
+    }
+    required
+}
+
+struct CalleeCandidateProposal {
+    text: String,
+    source: Vec<RenderedSourceRow>,
+    receipt: continuation::Progress,
+}
+
+impl CalleeCandidateProposal {
+    fn commit(self, output: &mut String, rows: &mut Vec<RenderedSourceRow>, receipt: &mut continuation::Progress) {
+        output.push_str(&self.text);
+        rows.extend(self.source);
+        receipt.merge(&self.receipt);
+    }
+}
+
+/// One candidate-local proposal; rejection cannot alter page text, rows or facts.
+fn propose_callee_candidate(
+    output: &str, rows: &[RenderedSourceRow], receipt: &continuation::Progress,
+    key: &continuation::GroupKey, ordinal: usize, total: usize,
+    candidate: &callees::DeclarationCandidate, connection: Option<&callees::CallConnection>,
+    prefix: &str, required: &[continuation::Obligation], result: &SearchResult,
+    context: bool, render_context: bool, minimum_allowed: bool, budget: u64, base_bytes: usize, prior: Option<&continuation::Progress>,
+    syntax: &mut scope::RenderScopeCache,
+) -> Option<CalleeCandidateProposal> {
+    use continuation::{Delivery, Obligation, ContextLimitKind};
+    let association = Delivery::Fulfilled(Obligation::CandidateContextAssociation(ordinal));
+    if receipt.delivered(key, &association) || prior.is_some_and(|prior| prior.delivered(key, &association)) { return None; }
+    let selected = callee_requirements_cached(candidate, result, syntax, context);
+    let identified_here = receipt.delivered(key, &Delivery::CandidateIdentified(ordinal));
+    if identified_here && !selected.is_empty() && selected.iter().all(|(path, line)|
+        rows.iter().any(|row| &row.path == path && row.line == *line)) {
+        let mut proposed = continuation::Progress::default();
+        proposed.record_candidate(key.clone(), required, ordinal, &selected, rows, None, prior);
+        return Some(CalleeCandidateProposal { text: String::new(), source: Vec::new(), receipt: proposed });
+    }
+    let start = result.sources.retained_text(&candidate.file).map_or(candidate.start_line, |content|
+        callee_source_range_cached(candidate, &content, context, syntax).start);
+    let mut form = |covered: &[RenderedSourceRow], rich: bool| {
+        let covered_refs = covered.iter().collect::<Vec<_>>();
+        let (mut text, mut source) = if let Some(connection) = connection {
+            connection_site_block(connection, result, &covered_refs, prefix)?
+        } else { (prefix.to_string(), Vec::new()) };
+        if !identified_here {
+            let _ = writeln!(text, "    candidate {}/{} — {}; declaration candidate, target binding unverified:",
+                ordinal + 1, total, candidate.name);
+        }
+        if connection.is_none_or(|site| candidate.file != site.path) {
+            let _ = writeln!(text, "  {}:", rel(&candidate.file, &result.scope));
+        }
+        let coverage = covered.iter().chain(source.iter()).collect::<Vec<_>>();
+        let (body, extra, limit) = callee_lane_block_progress(candidate, result,
+            &coverage, syntax, rich).unwrap_or_else(|| {
+                let caption = callee_context_handoff(candidate, start, "source is unavailable in the retained capture");
+                (caption.clone(), Vec::new(), Some((ContextLimitKind::CapturedSource, caption)))
+            });
+        text.push_str(&body.lines().map(|line| format!("    {line}\n")).collect::<String>());
+        source.extend(extra);
+        Some((text, source, limit))
+    };
+    let Some((mut block, mut source, mut limit)) = form(rows, context) else { return None; };
+    let fits = |block: &str| estimate_tokens(output.len().saturating_sub(base_bytes).saturating_add(block.len()) as u64) <= budget;
+    if !minimum_allowed && (limit.is_some() || !fits(&block)
+        || selected.iter().any(|(path, line)| !rows.iter().chain(source.iter()).any(|row| &row.path == path && row.line == *line))) { return None; }
+    if minimum_allowed && (!render_context || !fits(&block)) {
+        let actual_limit = limit.take();
+        let Some((minimum, minimum_source, minimum_limit)) = form(rows, false) else { return None; };
+        block = minimum;
+        source = minimum_source;
+        if minimum_limit.is_some() {
+            // The minimum producer already rendered its own source-bound limit.
+            limit = minimum_limit;
+        } else {
+            limit = actual_limit;
+            if let Some((_, caption)) = &limit { block.push_str(&format!("    {caption}")); }
+            else if selected.iter().any(|(path, line)| !rows.iter().chain(source.iter()).any(|row| &row.path == path && row.line == *line)) {
+                block.push_str("    header-only form\n");
+            }
+        }
+    }
+    if !fits(&block) { return None; }
+    let limit = limit.map(|(kind, _)| Delivery::ContextLimit {
+        ordinal, source: (candidate.file.clone(), start, candidate.end_line), kind,
+    });
+    let mut proposed = continuation::Progress::default();
+    proposed.record_candidate_rows(key.clone(), required, ordinal, &selected, rows.iter().chain(source.iter()), limit, prior);
+    // Reuse the receipt's actual facts: a repeated minimum or limit must not
+    // spend the next page before an unseen candidate gets its opportunity.
+    if !proposed.rows.get(key).is_some_and(|facts| facts.iter().any(|fact|
+        !receipt.delivered(key, fact) && !prior.is_some_and(|prior| prior.delivered(key, fact)))) {
+        return None;
+    }
+    Some(CalleeCandidateProposal { text: block, source, receipt: proposed })
+}
+
+fn admit_callee_candidate(
+    output: &mut String, rows: &mut Vec<RenderedSourceRow>, receipt: &mut continuation::Progress,
+    key: &continuation::GroupKey, ordinal: usize, total: usize,
+    candidate: &callees::DeclarationCandidate, connection: Option<&callees::CallConnection>,
+    prefix: &str, required: &[continuation::Obligation], result: &SearchResult,
+    context: bool, render_context: bool, minimum_allowed: bool, budget: u64, base_bytes: usize, prior: Option<&continuation::Progress>,
+    syntax: &mut scope::RenderScopeCache,
+) -> bool {
+    let Some(proposal) = propose_callee_candidate(output, rows, receipt, key, ordinal, total, candidate,
+        connection, prefix, required, result, context, render_context, minimum_allowed, budget, base_bytes, prior, syntax) else { return false; };
+    proposal.commit(output, rows, receipt);
+    true
+}
+
+fn callee_definition_heading(bundle: &lanes::LaneBundle, facet: &str) -> &'static str {
+    match facet {
+        "callees" if bundle.prepared_kind.is_some() => "callees — prepared candidate definitions:\n",
+        "callees" => "callees — definitions resolved in the same or imported code:\n",
+        "referenced_functions" => "referenced function definitions — invocation not established:\n",
+        "heuristic_definitions" => "heuristic connections — neither calls nor implementation satisfaction proven:\n",
+        "member_definitions" => "captured member definitions — membership, not invocation:\n",
+        _ => unreachable!("definition facet"),
+    }
+}
+
 
 struct CallerExpansion<'a> {
     text_range: std::ops::Range<usize>,
     row_range: std::ops::Range<usize>,
     preview: String,
-    callers: Vec<crate::search::callers::CallerMatch>,
+    callers: Vec<(crate::search::callers::CallerMatch, CallerContextSelection)>,
     session: Option<&'a Session>,
     prefix: String,
 }
@@ -3379,6 +4213,7 @@ fn expand_reserved_callers(
     expansions: Vec<CallerExpansion<'_>>,
     budget: u64,
     exempt_bytes: usize,
+    syntax: &mut scope::RenderScopeCache,
 ) {
     let remaining = budget.saturating_sub(estimate_tokens(
         output.len().saturating_sub(exempt_bytes) as u64,
@@ -3409,8 +4244,10 @@ fn expand_reserved_callers(
             .filter(|(index, _)| !expansion.row_range.contains(index))
             .map(|(_, row)| row)
             .collect::<Vec<_>>();
-        let callers = expansion.callers.iter().collect::<Vec<_>>();
-        let (text, expanded_rows) = caller_lane_block(&callers, expansion.session, false, &covered);
+        let (callers, selections): (Vec<_>, Vec<_>) = expansion.callers.into_iter().unzip();
+        let callers = callers.iter().collect::<Vec<_>>();
+        let (text, expanded_rows, _) = render_caller_context(&callers, &selections,
+            expansion.session, false, &covered, false, syntax);
         if text.is_empty() {
             continue;
         }
@@ -3426,6 +4263,370 @@ fn expand_reserved_callers(
         rows.splice(expansion.row_range, expanded_rows);
     }
 }
+/// Optional focused source after all admitted relationship records. An offer
+/// does not become a continuation obligation until its complete block lands.
+fn offer_focused_caller_operations(
+    output: &mut String, rows: &mut Vec<RenderedSourceRow>, receipt: &mut continuation::Progress,
+    cards: &[(&Match, &lanes::LaneBundle)], prior: Option<&continuation::Progress>,
+    scope: &Path, allowance: u64, syntax: &mut scope::RenderScopeCache,
+) -> usize {
+    let mut omitted = 0;
+    for (matched, bundle) in cards {
+        if !bundle.emphasizes("callers") { continue; }
+        let target = lanes::target_key(matched);
+        // A completed source card can still have pending relationships. Only a
+        // fully answered target is absent from a real continuation's page_result.
+        if prior.is_some_and(|state| state.complete.contains(&continuation::GroupKey::Target(target.clone()))
+            && bundle.group_keys(matched).iter().all(|key| state.complete.contains(key))) { continue; }
+        let Some(carriers) = bundle.get(matched) else { continue; };
+        for (index, caller) in carriers.callers.iter().enumerate() {
+            let key = continuation::GroupKey::Lane(target.clone(), "callers", index);
+            // Only a relationship admitted on this page or a prior receipt
+            // can own an offer. Source alone cannot create a caller.
+            if !receipt.required.contains_key(&key)
+                && !prior.is_some_and(|state| state.required.contains_key(&key)
+                    && state.has_source(&key)) { continue; }
+            if crate::types::is_test_file(&caller.path) || caller.calling_function == "<anonymous>"
+                || syntax.call_in_recovery_clause(&caller.path, &caller.content, caller.line,
+                    caller.site.as_ref().map(|site| site.expression.start)) { continue; }
+            let Some(site) = caller.site.as_ref() else { continue; };
+            let Some(owner) = site.owner.as_ref() else { continue; };
+            if owner.bytes.start > site.expression.start || owner.bytes.end < site.expression.end
+                || owner.bytes.end > caller.content.len() { continue; }
+            let (start, end) = declarations::lines_for(&caller.content, &owner.bytes);
+            if caller.caller_range != Some((start, end)) { continue; }
+            let required = required_source_lines(&caller.path, &caller.content,
+                &[RankedRegion { start, end }]);
+            if required.is_empty() { continue; }
+            if prior.is_some_and(|state| required.iter().all(|row|
+                state.source_requirements(&key).any(|known| known == row) && state.contains(&key, &row.0, row.1))) { continue; }
+            if required.iter().all(|(path, line)| rows.iter().any(|row| &row.path == path && row.line == *line)) {
+                // The role was admitted and the entire immediate owner is on
+                // this page through shared source. Credit those real rows now;
+                // otherwise a later page could offer an already-seen operation.
+                receipt.record(key, &required, rows, prior);
+                continue;
+            }
+
+            let covered = rows.iter().collect::<Vec<_>>();
+            // The named, byte-identified immediate owner cannot trigger the
+            // renderer's anonymous-callback widening. Reuse its source guards.
+            let (source, extra, unavailable) = caller_lane_block_progress(
+                &[caller], None, true, &covered, false, syntax);
+            let complete = !unavailable && !source.is_empty() && required.iter().all(|(path, line)|
+                rows.iter().chain(&extra).any(|row| &row.path == path && row.line == *line));
+            let binding = if bundle.prepared_kind.is_some() {
+                "prepared static candidate; not runtime-dispatch proof"
+            } else { "name/alias candidate; target binding unverified" };
+            if complete {
+                let digest = format!("{:X}", Sha256::digest(caller.content.as_bytes()));
+                let block = format!("\ncaller operation — {binding}:\n  {} #{}:\n{}\n",
+                    rel(&caller.path, scope), &digest[..8], source.lines().map(|line| format!("    {line}"))
+                        .collect::<Vec<_>>().join("\n"));
+                if estimate_tokens(output.len().saturating_add(block.len()) as u64) <= allowance {
+                    output.push_str(&block);
+                    rows.extend(extra);
+                    // Never extend an already-complete receipt with unseen rows.
+                    // All required whole rows are in the composed page first.
+                    receipt.record(key, &required, rows, prior);
+                    continue;
+                }
+            }
+            // Report physical omissions, not an invented consumer explanation.
+            // This is optional context, never a reason to mint another cursor.
+            let mut gaps = Vec::<(u32, u32)>::new();
+            for (_, line) in required.iter().filter(|(path, line)|
+                !rows.iter().any(|row| &row.path == path && row.line == *line)) {
+                if let Some(last) = gaps.last_mut().filter(|(_, end)| *line == *end + 1) {
+                    last.1 = *line;
+                } else { gaps.push((*line, *line)); }
+            }
+            let ranges = gaps.iter().map(|(start, end)| format!("{start}..{end}"))
+                .collect::<Vec<_>>().join(",");
+            let selector = format!("{}:{ranges}", caller.path.display());
+            let reason = if unavailable || !complete { "source safeguard" } else { "page allowance" };
+            let marker = format!("\ncaller {} [{ranges}: omitted for {reason}]; optional operation context. Exact source: read({{path: {}}})\n",
+                rel(&caller.path, scope), serde_json::to_string(&selector).unwrap());
+            if estimate_tokens(output.len().saturating_add(marker.len()) as u64) <= allowance {
+                output.push_str(&marker);
+            } else { omitted += 1; }
+        }
+    }
+    omitted
+}
+
+// Parser-owned prefix source follows an admitted caller. Optional comments
+// neither create pending work nor revive a completed target investigation.
+fn offer_caller_declaration_prefixes(
+    output: &mut String, rows: &mut Vec<RenderedSourceRow>, receipt: &mut continuation::Progress,
+    cards: &[(&Match, &lanes::LaneBundle)], prior: Option<&continuation::Progress>,
+    protected_len: usize, scope: &Path, allowance: u64, syntax: &mut scope::RenderScopeCache,
+) {
+    // A compact tail can carry source, but it did not admit any relationship.
+    // Only rows present before that tail, plus accepted offers here, earn credit.
+    let mut eligible = rows[..protected_len].to_vec();
+    for (matched, bundle) in cards {
+        let target = lanes::target_key(matched);
+        if prior.is_some_and(|state| state.complete.contains(&continuation::GroupKey::Target(target.clone()))
+            && bundle.group_keys(matched).iter().all(|key| state.complete.contains(key))) { continue; }
+        let Some(carriers) = bundle.get(matched) else { continue; };
+        for (index, caller) in carriers.callers.iter().enumerate() {
+            let key = continuation::GroupKey::Lane(target.clone(), "callers", index);
+            let admitted_here = receipt.required.contains_key(&key);
+            let admitted_prior = prior.is_some_and(|state| state.required.contains_key(&key)
+                && state.has_source(&key));
+            if !admitted_here && !admitted_prior { continue; }
+            let Some(site) = caller.site.as_ref() else { continue; };
+            let Some(owner) = site.owner.as_ref() else { continue; };
+            if owner.bytes.start > site.expression.start || owner.bytes.end < site.expression.end
+                || owner.bytes.end > caller.content.len() { continue; }
+            let (start, end) = declarations::lines_for(&caller.content, &owner.bytes);
+            if caller.caller_range != Some((start, end)) { continue; }
+            let lines = caller.content.lines().collect::<Vec<_>>();
+            let on_page = |line: u32, source_rows: &[RenderedSourceRow]| source_rows.iter().any(|row|
+                row.path == caller.path && row.line == line
+                    && lines.get(line.saturating_sub(1) as usize).is_some_and(|source| row.text == *source));
+            let Some(prefix_start) = syntax.leading_declaration_prefix_start(&caller.path, &caller.content, start, end)
+                .filter(|prefix| *prefix < start) else { continue; };
+            let prefix = (prefix_start..start).filter_map(|line|
+                lines.get((line - 1) as usize).map(|source| (line, *source))).collect::<Vec<_>>();
+            if prefix.len() != (start - prefix_start) as usize
+                || prefix.iter().any(|(_, source)| source.len() > RANKED_SOURCE_LINE_BYTES) { continue; }
+            let prefix_rows = prefix.iter().map(|(line, _)| (caller.path.clone(), *line)).collect::<Vec<_>>();
+            if prior.is_some_and(|state| prefix_rows.iter().all(|(path, line)| state.contains(&key, path, *line))) {
+                continue;
+            }
+            // Never borrow an unadmitted compact-tail row as a caller anchor or
+            // as part of a supposedly complete, parser-owned comment prefix.
+            if (prefix_start..start).chain([start, caller.line]).any(|line|
+                on_page(line, rows) && !on_page(line, &eligible)) { continue; }
+            let needs_anchor = !on_page(start, &eligible) || !on_page(caller.line, &eligible);
+            let (anchor, anchor_rows) = if needs_anchor {
+                if !admitted_prior || crate::types::is_test_file(&caller.path)
+                    || caller.calling_function == "<anonymous>"
+                    || syntax.call_in_recovery_clause(&caller.path, &caller.content, caller.line,
+                        Some(site.expression.start)) { continue; }
+                let (text, rendered, unavailable) = caller_lane_block_progress(
+                    &[caller], None, false, &eligible.iter().collect::<Vec<_>>(), true, syntax);
+                if unavailable || text.is_empty() || [start, caller.line].iter().any(|line|
+                    !on_page(*line, &eligible) && !on_page(*line, &rendered)) { continue; }
+                (text, rendered)
+            } else { (String::new(), Vec::new()) };
+            let mut source = String::new();
+            let mut offered = Vec::new();
+            for (line, text) in prefix {
+                if !on_page(line, &eligible) {
+                    push_ranked_source_line(&mut source, &mut offered, &caller.path, line, text, None);
+                }
+            }
+            let mut required = receipt.source_requirements(&key).cloned()
+                .chain(prior.into_iter().flat_map(|state| state.source_requirements(&key).cloned()))
+                .collect::<Vec<_>>();
+            required.extend(prefix_rows);
+            if offered.is_empty() && !needs_anchor {
+                // Same-page shared source carries the comment without another
+                // block; still credit this already-admitted caller role.
+                receipt.record(key, &required, &eligible, prior);
+                continue;
+            }
+            let digest = format!("{:X}", Sha256::digest(caller.content.as_bytes()));
+            let binding = if bundle.prepared_kind.is_some() {
+                "prepared static candidate; not runtime-dispatch proof"
+            } else { "name/alias candidate; target binding unverified" };
+            let block = format!("\ncaller declaration context — {binding}; {} [{start}..{end}]:\n  {} #{}:\n{}{}\n",
+                caller.calling_function, rel(&caller.path, scope), &digest[..8],
+                source.lines().map(|line| format!("    {line}\n")).collect::<String>(),
+                anchor.lines().map(|line| format!("    {line}\n")).collect::<String>());
+            if estimate_tokens(output.len().saturating_add(block.len()) as u64) > allowance { continue; }
+            output.push_str(&block);
+            rows.extend(anchor_rows.iter().cloned().chain(offered.iter().cloned()));
+            eligible.extend(anchor_rows.iter().cloned().chain(offered.iter().cloned()));
+            receipt.record(key, &required, &eligible, prior);
+            // Accepted anchors and prefixes can settle other admitted groups;
+            // eligible excludes every unrelated compact-tail row.
+            receipt.finish(&eligible, prior);
+        }
+    }
+}
+
+pub(crate) struct ContextHandoff {
+    pub caption: String,
+    pub source: Option<(PathBuf, u32, u32)>,
+}
+
+/// One entry per pending group with atomic handoff captions, never completion credit. Source safeguards
+/// are independent of the current page allowance. Page-bound handoffs are only
+/// used after the caller proves that a full-size continuation cannot advance.
+pub(crate) fn requested_context_handoffs(
+    result: &SearchResult, bundle: Option<&lanes::LaneBundle>, progress: &continuation::Progress,
+    include_page_bound: bool,
+) -> Vec<Vec<ContextHandoff>> {
+    let mut syntax = scope::RenderScopeCache::default();
+    let mut withheld = BTreeMap::new();
+    for matched in result.matches.iter().filter(|matched| matched.is_definition) {
+        let target_key = continuation::GroupKey::Target(lanes::target_key(matched));
+        if include_page_bound && !progress.complete.contains(&target_key) {
+            if let Some(content) = result.sources.retained_text(&matched.path) {
+                let comments = class_comments(matched, &content);
+                let missing = progress.source_requirements(&target_key).filter(|(path, line)| !progress.contains(&target_key, path, *line)).collect::<Vec<_>>();
+                let mut ranges = comments.iter().filter(|comment| comment.regions.iter().any(|region|
+                    missing.iter().any(|(_, line)| region.start <= *line && *line <= region.end)))
+                    .flat_map(|comment| comment.regions.iter().copied()).collect::<Vec<_>>();
+                if !ranges.is_empty() && missing.iter().all(|(path, _)| path == &matched.path) {
+                    // A comment can share an unsafe row with a complete header.
+                    // Reuse the actual inventory obligations, not a second header
+                    // parser or guessed declaration range. The full-page probe
+                    // still permits every affordable target-row advance.
+                    ranges.extend(missing.iter().map(|(_, line)| RankedRegion { start: *line, end: *line }));
+                    ranges.sort_by_key(|range| (range.start, range.end));
+                    let mut merged: Vec<RankedRegion> = Vec::new();
+                    for range in ranges {
+                        if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end.saturating_add(1)) {
+                            last.end = last.end.max(range.end);
+                        } else { merged.push(range); }
+                    }
+                    let handoffs = merged.into_iter().map(|range| {
+                        let selector = format!("{}:{}..{}", matched.path.display(), range.start, range.end);
+                        ContextHandoff {
+                            caption: format!("Attached declaration comment unavailable for {} (including pending inventory source): complete context does not fit source safeguards or the default ranked page. Exact source: read({{path: {}}})\n",
+                                result_name(matched), serde_json::to_string(&selector).unwrap()),
+                            source: Some((matched.path.clone(), range.start, range.end)),
+                        }
+                    }).collect();
+                    withheld.insert(target_key, handoffs);
+                }
+            }
+        }
+        let Some(bundle) = bundle else { continue; };
+        let card = bundle.prepared_cards.iter().find(|card| card.get(matched).is_some()).unwrap_or(bundle);
+        let Some(lanes) = card.get(matched) else { continue; };
+        let key = |facet, index| continuation::GroupKey::Lane(lanes::target_key(matched), facet, index);
+        if card.emphasizes("callers") {
+            for (index, caller) in lanes.callers.iter().enumerate() {
+                let key = key("callers", index);
+                if progress.complete.contains(&key) { continue; }
+                if crate::types::is_test_file(&caller.path) {
+                    let (caption, _, unavailable) = caller_lane_block_progress(&[caller], None, true, &[], false, &mut syntax);
+                    if unavailable { withheld.insert(key, vec![ContextHandoff { caption, source: None }]); }
+                } else if include_page_bound {
+                    let range = caller.caller_range.unwrap_or((caller.line, caller.line));
+                    let selector = format!("{}:{}..{}", caller.path.display(), range.0, range.1);
+                    let caption = format!(
+                        "caller context unavailable for {}: call site or owner does not fit source safeguards or default ranked page. Exact source: read({{path: {}}})\n",
+                        caller.calling_function,
+                        serde_json::to_string(&selector).unwrap()
+                    );
+                    withheld.insert(key, vec![ContextHandoff { caption, source: Some((caller.path.clone(), range.0, range.1)) }]);
+                }
+            }
+        }
+        if !card.emphasizes("callees") { continue; }
+        let mut handoff = |key: &continuation::GroupKey, ordinal, callee: &crate::search::callees::DeclarationCandidate| {
+            if progress.delivered(key, &continuation::Delivery::Fulfilled(continuation::Obligation::CandidateContextAssociation(ordinal))) { return None; }
+            let start = result.sources.retained_text(&callee.file).map_or(callee.start_line, |content|
+                callee_source_range_cached(callee, &content, true, &mut syntax).start);
+            let caption = match callee_lane_block_progress(callee, result, &[], &mut syntax, true) {
+                Some((_, _, Some((_, caption)))) => Some(caption),
+                None => Some(callee_context_handoff(callee, start, "source is unavailable in the retained capture")),
+                _ if include_page_bound => Some(callee_context_handoff(callee, start,
+                    "requested candidate context remains pending after default-page composition")),
+                _ => None,
+            }?;
+            Some(ContextHandoff { caption, source: Some((callee.file.clone(), start, callee.end_line)) })
+        };
+        for (index, connection) in lanes.connections.iter().enumerate() {
+            let key = key("connections", index);
+            if progress.complete.contains(&key) { continue; }
+            let captions = connection.candidates.iter().enumerate().filter_map(|(ordinal, callee)| handoff(&key, ordinal, callee)).collect::<Vec<_>>();
+            if !captions.is_empty() { withheld.insert(key, captions); }
+        }
+        for (facet, definitions) in [("callees", &lanes.callees),
+            ("referenced_functions", &lanes.referenced_functions), ("heuristic_definitions", &lanes.heuristic_definitions)] {
+            for (index, callee) in definitions.iter().enumerate() {
+                let key = key(facet, index);
+                if progress.complete.contains(&key) { continue; }
+                if let Some(caption) = handoff(&key, 0, callee) { withheld.insert(key, vec![caption]); }
+            }
+        }
+    }
+    withheld.into_values().collect()
+}
+
+pub(crate) fn handoff_omission_notice(count: usize) -> String {
+    format!("\n{count} handoff detail(s) omitted at page allowance; requested context remains incomplete.\n")
+}
+
+// Pressure-only form: preserve candidate order within each file and first-file
+// order, using the read tool's existing comma-separated range selector syntax.
+fn compact_context_handoffs(handoffs: &[&ContextHandoff]) -> String {
+    let mut ranges: HashMap<&PathBuf, Vec<String>> = HashMap::new();
+    for handoff in handoffs {
+        if let Some((path, start, end)) = &handoff.source {
+            ranges.entry(path).or_default().push(format!("{start}..{end}"));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut output = String::new();
+    for handoff in handoffs {
+        if let Some((path, _, _)) = &handoff.source {
+            if seen.insert(path) {
+                let selector = format!("{}:{}", path.display(), ranges[path].join(","));
+                let _ = write!(output, "\ncallee context unavailable: candidate source (not binding proof). Exact source: read({{path: {}}})\n",
+                    serde_json::to_string(&selector).expect("string rendering cannot fail"));
+            }
+        } else {
+            let _ = write!(output, "\n{}\n", handoff.caption.trim());
+        }
+    }
+    output
+}
+
+/// Fit handoff detail into the reply's remaining allowance without cutting
+/// source or changing group progress. Return an omission notice even when the
+/// structural reply leaves no room to append it; the caller retains that notice
+/// in its existing unavailable reason/diagnostics rather than overflowing text.
+pub(crate) fn append_requested_context_handoffs(
+    output: &mut String, groups: &[Vec<ContextHandoff>], allowance: u64,
+) -> Option<String> {
+    let mut seen = HashSet::new();
+    let missing = groups.iter().flatten().filter(|handoff| {
+        let caption = handoff.caption.trim();
+        !caption.is_empty() && seen.insert(caption) && !output.contains(caption)
+    }).collect::<Vec<_>>();
+    if missing.is_empty() { return None; }
+    let heading = "\nPending context:\n";
+    let full = format!("{heading}{}", missing.iter().map(|handoff| format!("\n{}\n", handoff.caption.trim())).collect::<String>());
+    if estimate_tokens(output.len().saturating_add(full.len()) as u64) <= allowance {
+        output.push_str(&full);
+        return None;
+    }
+    let compact = format!("{heading}{}", compact_context_handoffs(&missing));
+    if estimate_tokens(output.len().saturating_add(compact.len()) as u64) <= allowance {
+        output.push_str(&compact);
+        return None;
+    }
+    // Shared path costs are not additive: admit in original order against the
+    // actual compact form, reserving the maximum possible omission notice.
+    let reserve = handoff_omission_notice(missing.len()).len();
+    let mut selected = Vec::new();
+    let mut detail = String::new();
+    for handoff in &missing {
+        selected.push(*handoff);
+        let candidate = format!("{heading}{}", compact_context_handoffs(&selected));
+        if estimate_tokens(output.len().saturating_add(candidate.len()).saturating_add(reserve) as u64) <= allowance {
+            detail = candidate;
+        } else { selected.pop(); }
+    }
+    let omitted = missing.len() - selected.len();
+    output.push_str(&detail);
+    let notice = handoff_omission_notice(omitted);
+    let notice = if detail.is_empty() { format!("{heading}{notice}") } else { notice };
+    if estimate_tokens(output.len().saturating_add(notice.len()) as u64) <= allowance {
+        output.push_str(&notice);
+    }
+    Some(notice.trim().to_string())
+}
+
 /// Native lane stages. Emphasis reorders stages only: it never deletes a
 /// category. Requested categories run first in the supplied category order so
 /// an earlier stage cannot spend the lane budget ahead of a requested one;
@@ -3478,24 +4679,150 @@ fn append_ranked_lanes<'a>(
     lane_budget: u64,
     progress: Option<&continuation::Progress>,
     receipt: &mut continuation::Progress,
+    syntax: &mut scope::RenderScopeCache,
 ) -> (Vec<CallerExpansion<'a>>, usize) {
-    let start = output.len();
-    let mut call_tail = None;
-    // A recovery caption admitted once must not repeat in the breadth pass.
-    let mut withheld_this_render = Vec::new();
-    let (mut expansions, _) = append_ranked_lane_pass(output, rows, result, matched, bundle, session,
-        lane_budget, progress, receipt, true, &mut call_tail, &mut withheld_this_render);
-    let mut reserved = progress.cloned().unwrap_or_default();
-    reserved.merge(receipt);
-    let remaining = lane_budget.saturating_sub(estimate_tokens((output.len() - start) as u64));
-    let (additional, omitted) = append_ranked_lane_pass(output, rows, result, matched, bundle, session,
-        remaining, Some(&reserved), receipt, false, &mut call_tail, &mut withheld_this_render);
-    expansions.extend(additional);
-    (expansions, omitted)
+    append_ranked_lane_cards(output, rows, result, &[(matched, bundle, String::new())], false,
+        session, lane_budget, progress, receipt, syntax)
 }
 
-/// First reserve one coherent pending group per facet; only then spend on
-/// repetitive breadth. Both passes use the same source renderer and receipts.
+#[cfg(test)]
+thread_local! {
+    static LANE_COMPOSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Traverse frozen owners either to nominate one cheapest coherent opportunity,
+/// or to expand later context in original order. Both use the same proposals.
+fn append_callee_contexts(
+    output: &mut String, rows: &mut Vec<RenderedSourceRow>, receipt: &mut continuation::Progress,
+    result: &SearchResult, cards: &[(&Match, &lanes::LaneBundle, String)], headings: bool, last_card: &mut Option<usize>,
+    budget: u64, prefix_bytes: usize, progress: Option<&continuation::Progress>,
+    syntax: &mut scope::RenderScopeCache, coherent_representative: bool,
+) {
+    let mut best: Option<(usize, CalleeCandidateProposal)> = None;
+    let mut offer = |proposal: Option<CalleeCandidateProposal>, card_index,
+        output: &mut String, rows: &mut Vec<RenderedSourceRow>, receipt: &mut continuation::Progress,
+        last_card: &mut Option<usize>| {
+        let Some(proposal) = proposal else { return; };
+        if coherent_representative {
+            // Strictly lower emitted byte cost; ties retain original traversal order.
+            if best.as_ref().is_none_or(|(_, best)| proposal.text.len() < best.text.len()) {
+                best = Some((card_index, proposal));
+            }
+        } else {
+            let emitted = !proposal.text.is_empty();
+            proposal.commit(output, rows, receipt);
+            if emitted { *last_card = Some(card_index); }
+        }
+    };
+    for (card_index, (matched, bundle, position)) in cards.iter().enumerate() {
+        if !bundle.emphasizes("callees") { continue; }
+        let Some(lanes) = bundle.get(matched) else { continue; };
+        let key = |facet, index| continuation::GroupKey::Lane(lanes::target_key(matched), facet, index);
+        for (index, connection) in lanes.connections.iter().enumerate() {
+            let key = key("connections", index);
+            if progress.is_some_and(|state| state.complete.contains(&key)) { continue; }
+            let Some(content) = result.sources.retained_text(&connection.path) else { continue; };
+            let (start, end) = declarations::lines_for(&content, &connection.site.target);
+            let required = callee_context_obligations(&connection.candidates,
+                required_source_lines(&connection.path, &content, &[RankedRegion { start, end }]), result, syntax, true);
+            for (ordinal, candidate) in connection.candidates.iter().enumerate() {
+                let heading = if headings && *last_card != Some(card_index) {
+                    format!("\n\nconnections for {} — {}:{position}\n", result_name(matched), rel(&matched.path, &result.scope))
+                } else { String::new() };
+                let prefix = if receipt.required.contains_key(&key) {
+                    format!("{heading}\ncandidate context — {}; role/binding above:\n  {}:\n", connection.origin, rel(&connection.path, &result.scope))
+                } else { format!("{heading}\ncall evidence — {}:\n  {}:\n    {}\n", connection.origin, rel(&connection.path, &result.scope), connection.basis) };
+                let proposal = propose_callee_candidate(output, rows, receipt, &key, ordinal, connection.candidates.len(), candidate,
+                    Some(connection), &prefix, &required, result, true, true, !coherent_representative,
+                    budget, prefix_bytes, progress, syntax).filter(|proposal| !coherent_representative || proposal.receipt.delivered(&key,
+                        &continuation::Delivery::Fulfilled(continuation::Obligation::CandidateContextAssociation(ordinal))));
+                offer(proposal, card_index, output, rows, receipt, last_card);
+            }
+        }
+        for (facet, candidates) in [("callees", &lanes.callees), ("referenced_functions", &lanes.referenced_functions), ("heuristic_definitions", &lanes.heuristic_definitions)] {
+            for (index, candidate) in candidates.iter().enumerate() {
+                let key = key(facet, index);
+                if progress.is_some_and(|state| state.complete.contains(&key)) { continue; }
+                let required = callee_context_obligations(std::slice::from_ref(candidate), Vec::new(), result, syntax, true);
+                let heading = if headings && *last_card != Some(card_index) {
+                    format!("\n\nconnections for {} — {}:{position}\n", result_name(matched), rel(&matched.path, &result.scope))
+                } else { String::new() };
+                let prefix = if receipt.delivered(&key, &continuation::Delivery::CandidateIdentified(0)) {
+                    format!("{heading}\n")
+                } else { format!("{heading}\n{}", callee_definition_heading(bundle, facet)) };
+                let proposal = propose_callee_candidate(output, rows, receipt, &key, 0, 1, candidate, None, &prefix, &required,
+                    result, true, true, !coherent_representative, budget, prefix_bytes, progress, syntax)
+                    .filter(|proposal| !coherent_representative || proposal.receipt.delivered(&key,
+                        &continuation::Delivery::Fulfilled(continuation::Obligation::CandidateContextAssociation(0))));
+                offer(proposal, card_index, output, rows, receipt, last_card);
+            }
+        }
+    }
+    if let Some((card_index, proposal)) = best {
+        let emitted = !proposal.text.is_empty();
+        proposal.commit(output, rows, receipt);
+        if emitted { *last_card = Some(card_index); }
+    }
+    receipt.finish(rows, progress);
+}
+
+fn lane_omission_notice(count: usize) -> String {
+    format!("… {count} relationship carrier(s) omitted at the 4,000-token lane boundary\n")
+}
+
+/// Protect original representatives/category coverage, then one coherent
+/// candidate opportunity before signature breadth and later context expansion.
+/// Caller selections and their spans survive unchanged.
+fn append_ranked_lane_cards<'a>(
+    output: &mut String, rows: &mut Vec<RenderedSourceRow>, result: &SearchResult,
+    cards: &[(&Match, &lanes::LaneBundle, String)], headings: bool,
+    session: Option<&'a Session>, lane_budget: u64, progress: Option<&continuation::Progress>,
+    receipt: &mut continuation::Progress, syntax: &mut scope::RenderScopeCache,
+) -> (Vec<CallerExpansion<'a>>, usize) {
+    #[cfg(test)]
+    LANE_COMPOSITIONS.with(|count| count.set(count.get() + 1));
+    let prefix_bytes = output.len();
+    // One final omission footer, priced before representatives or context spend.
+    let groups = cards.iter().map(|(matched, bundle, _)| bundle.group_keys(matched).len()).sum();
+    let lane_budget = lane_budget.saturating_sub(estimate_tokens(format!("\n{}", lane_omission_notice(groups)).len() as u64));
+    let (mut expansions, mut omitted, mut omitted_notes) = (Vec::new(), 0, 0);
+    let (mut tail, mut withheld, mut last_card) = (None, Vec::new(), None);
+    for representative in [true, false] {
+        let mut admitted = progress.cloned().unwrap_or_default();
+        admitted.merge(receipt);
+        for (index, (matched, bundle, position)) in cards.iter().enumerate() {
+            let heading = if headings && last_card != Some(index) {
+                format!("\n\nconnections for {} — {}:{position}", result_name(matched), rel(&matched.path, &result.scope))
+            } else { String::new() };
+            let remaining = lane_budget.saturating_sub(estimate_tokens((output.len() - prefix_bytes + heading.len()) as u64));
+            let start = output.len();
+            output.push_str(&heading);
+            let body = output.len();
+            let (extra, skipped, skipped_notes) = append_ranked_lane_pass(output, rows, result, matched, bundle, session,
+                remaining, Some(&admitted), receipt, representative, &mut tail, &mut withheld, syntax, true);
+            if output.len() == body { output.truncate(start); } else { last_card = Some(index); }
+            expansions.extend(extra);
+            omitted += skipped;
+            omitted_notes += skipped_notes;
+        }
+        if representative {
+            let before = output.len();
+            append_callee_contexts(output, rows, receipt, result, cards, headings, &mut last_card,
+                lane_budget, prefix_bytes, progress, syntax, true);
+            if output.len() != before { tail = None; }
+        }
+    }
+    // Finishing a historical carrier does not reduce the unseen-carrier count.
+    let new_records = |state: &continuation::Progress| state.required.keys().filter(|key|
+        !progress.is_some_and(|prior| prior.required.contains_key(*key))).count();
+    let represented = new_records(receipt);
+    append_callee_contexts(output, rows, receipt, result, cards, headings, &mut last_card, lane_budget, prefix_bytes, progress, syntax, false);
+    omitted = omitted.saturating_sub(new_records(receipt).saturating_sub(represented));
+    if omitted > 0 { output.push_str(&format!("\n{}", lane_omission_notice(omitted))); }
+    (expansions, omitted + omitted_notes)
+}
+
+/// Representative and breadth use the same candidate-local source/receipt owner.
 fn append_ranked_lane_pass<'a>(
     output: &mut String,
     rows: &mut Vec<RenderedSourceRow>,
@@ -3509,15 +4836,24 @@ fn append_ranked_lane_pass<'a>(
     representative: bool,
     call_tail: &mut Option<CallEvidenceTail>,
     withheld_this_render: &mut Vec<continuation::GroupKey>,
-) -> (Vec<CallerExpansion<'a>>, usize) {
+    syntax: &mut scope::RenderScopeCache,
+    defer_omissions: bool,
+) -> (Vec<CallerExpansion<'a>>, usize, usize) {
     let Some(lanes) = bundle.get(matched) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, 0);
     };
     let incoming_tail = call_tail.take().filter(|tail|
         tail.output_end == output.len() && tail.target == lanes::target_key(matched));
     let mut next_tail = None;
     let group_key = |facet: &'static str, index: usize| continuation::GroupKey::Lane(crate::search::lanes::target_key(matched), facet, index);
     let done = |key: &continuation::GroupKey| progress.is_some_and(|progress| progress.complete.contains(key));
+    let omission_notice = lane_omission_notice;
+    let note_notice = |count| format!("… {count} connection annotation(s) omitted at the lane boundary; binding/inference explanations are incomplete\n");
+    // These notices are emitted after admission. Reserve their actual largest
+    // possible forms, plus the pass separator, so coherent fallback also fits.
+    let framing = 2 + if defer_omissions { 0 } else { omission_notice(bundle.group_keys(matched).len()).len() }
+        + if lanes.connection_notes.is_empty() { 0 } else { note_notice(lanes.connection_notes.len()).len() };
+    let lane_budget = lane_budget.saturating_sub(estimate_tokens(framing as u64));
     let mut lane_output = String::new();
     let mut lane_rows = Vec::new();
     let mut omitted = 0usize;
@@ -3551,21 +4887,15 @@ fn append_ranked_lane_pass<'a>(
     } else {
         "callers — name/alias candidates; target binding unverified:\n"
     };
-    for (facet, heading, carriers) in [
-        ("callers", caller_heading, &lanes.callers),
-        ("function_references", "function references — passed as a value, not an invocation:\n", &lanes.function_references),
-    ] {
-        if carriers.is_empty() {
-            continue;
-        }
+    let facet = "callers";
+    let carriers = &lanes.callers;
         let mut by_path = BTreeMap::<
             PathBuf,
             BTreeMap<
                 (u32, u32, String, Option<(usize, usize, String)>),
-                Vec<&crate::search::callers::CallerMatch>,
+                Vec<(usize, &crate::search::callers::CallerMatch)>,
             >,
         >::new();
-        let all_carriers = carriers;
         for (index, caller) in carriers.iter().enumerate() {
             let key = group_key(facet, index);
             if done(&key) || withheld_this_render.contains(&key) { continue; }
@@ -3590,21 +4920,25 @@ fn append_ranked_lane_pass<'a>(
                         }),
                 ))
                 .or_default()
-                .push(caller);
+                .push((index, caller));
         }
-        if by_path.is_empty() { continue; }
-        lane_output.push_str(heading);
+    if !by_path.is_empty() {
+        lane_output.push_str(caller_heading);
         let mut visited = false;
         for (path, carriers) in by_path {
             let mut path_started = false;
-            for callers in carriers.values() {
+            for sites in carriers.values() {
                 if representative && visited { continue; }
                 let covered: Vec<_> = rows.iter().chain(lane_rows.iter()).collect();
                 let coherent = representative || bundle.prepared_relation.is_some() || bundle.emphasizes("callers");
-                let (carrier, carrier_rows, recovery_withheld) =
-                    caller_lane_block_progress(callers, session, false, &covered, !coherent);
+                let requested_test = bundle.emphasizes("callers") && crate::types::is_test_file(&path);
+                let callers = sites.iter().map(|(_, caller)| *caller).collect::<Vec<_>>();
+                let selections = callers.iter().map(|caller| select_caller_context(caller, requested_test, syntax)).collect::<Vec<_>>();
+                let (carrier, carrier_rows, recovery_withheld) = render_caller_context(&callers, &selections,
+                    session, requested_test, &covered, !coherent, syntax);
                 if carrier.is_empty() { omitted += 1; continue; }
-                let (full, _) = if !coherent { caller_lane_block(callers, session, false, &covered) } else { (String::new(), Vec::new()) };
+                let (full, _, _) = if !coherent { render_caller_context(&callers, &selections,
+                    session, false, &covered, false, syntax) } else { (String::new(), Vec::new(), false) };
                 let prefix = if path_started {
                     "".to_string()
                 } else {
@@ -3622,8 +4956,7 @@ fn append_ranked_lane_pass<'a>(
                     omitted += 1;
                     continue;
                 }
-                let requirements = callers.iter().map(|caller| caller_requirements(caller)).collect::<Vec<_>>();
-                if coherent && !recovery_withheld && requirements.iter().flatten().any(|(path, line)|
+                if coherent && !recovery_withheld && selections.iter().flat_map(|selection| &selection.required).any(|(path, line)|
                     !covered.iter().any(|row| &row.path == path && row.line == *line)
                         && !carrier_rows.iter().any(|row| &row.path == path && row.line == *line)) {
                     omitted += 1;
@@ -3641,7 +4974,7 @@ fn append_ranked_lane_pass<'a>(
                         text_range: lane_output.len()..lane_output.len() + block.len(),
                         row_range: lane_rows.len()..lane_rows.len() + carrier_rows.len(),
                         preview: full_block,
-                        callers: callers.iter().map(|caller| (**caller).clone()).collect(),
+                        callers: callers.iter().zip(&selections).map(|(caller, selection)| ((**caller).clone(), selection.clone())).collect(),
                         session,
                         prefix: prefix.clone(),
                     });
@@ -3654,127 +4987,109 @@ fn append_ranked_lane_pass<'a>(
                 lane_output.push('\n');
                 lane_rows.extend(carrier_rows);
                 let rendered = rows.iter().chain(lane_rows.iter()).cloned().collect::<Vec<_>>();
-                for (caller, required) in callers.iter().zip(&requirements) {
-                    let index = all_carriers.iter().position(|candidate| std::ptr::eq(candidate, *caller)).expect("retained caller");
-                    let key = group_key(facet, index);
-                    receipt.record(key.clone(), required, &rendered, progress);
+                for ((index, _), selection) in sites.iter().zip(&selections) {
+                    let key = group_key(facet, *index);
+                    if !(recovery_withheld && requested_test) {
+                        receipt.record(key.clone(), &selection.required, &rendered, progress);
+                    }
                     if recovery_withheld { withheld_this_render.push(key); }
                 }
             }
         }
     }
+    let mut reference_admitted = false;
+    for (index, reference) in lanes.function_references.iter().enumerate() {
+        let key = group_key("function_references", index);
+        if done(&key) || withheld_this_render.contains(&key) { continue; }
+        if representative && reference_admitted { continue; }
+        let covered = rows.iter().chain(lane_rows.iter()).collect::<Vec<_>>();
+        let (source, extra, required, withheld) = value_reference_lane_block(reference, &covered);
+        let heading = if reference_admitted { "" } else { "\nfunction references — value-use candidates, not invocation proof; target binding unverified:\n" };
+        let block = format!("{heading}  {}:\n{}\n", rel(&reference.source.path, &result.scope),
+            source.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
+        if estimate_tokens((lane_output.len() + block.len()) as u64) > lane_budget {
+            omitted += 1;
+            continue;
+        }
+        lane_output.push_str(&block);
+        lane_rows.extend(extra);
+        let rendered = rows.iter().chain(lane_rows.iter()).cloned().collect::<Vec<_>>();
+        receipt.record(key.clone(), &required, &rendered, progress);
+        if withheld { withheld_this_render.push(key); } else { reference_admitted = true; }
+    }
         }
         LaneStage::CallEvidence => {
+    let ordered = lanes.connections.iter().enumerate()
+        .filter(|(_, connection)| representative && !connection.candidates.is_empty())
+        .chain(lanes.connections.iter().enumerate().filter(|(_, connection)| !representative || connection.candidates.is_empty()));
+    let mut admitted = false;
     let mut previous_origin = None;
     let mut previous_path = None;
     let mut previous_basis = None;
-    // Try declaration-bearing connections first, in their existing order;
-    // an unfit or unsupported candidate does not consume the reservation.
-    let ordered = lanes.connections.iter().enumerate()
-        .filter(|(_, connection)| representative && !connection.candidates.is_empty())
-        .chain(lanes.connections.iter().enumerate()
-            .filter(|(_, connection)| !representative || connection.candidates.is_empty()));
-    let mut admitted = false;
     for (index, connection) in ordered {
         let key = group_key("connections", index);
-        if done(&key) { continue; }
+        if done(&key) || withheld_this_render.contains(&key) { continue; }
         if representative && admitted { break; }
-        let Some(content) = result.sources.retained_text(&connection.path) else {
-            omitted += 1;
-            continue;
-        };
-        if !admitted {
-            let shared = incoming_tail.as_ref().filter(|tail| lane_output.is_empty()
-                && tail.origin == connection.origin && tail.path == connection.path
-                && tail.basis == connection.basis);
-            previous_origin = shared.map(|tail| tail.origin);
-            previous_path = shared.map(|tail| &tail.path);
-            previous_basis = shared.map(|tail| tail.basis);
-        }
-        let new_origin = previous_origin != Some(connection.origin);
-        let mut block = if new_origin {
-            format!("\ncall evidence — {}:\n", connection.origin)
-        } else {
-            String::new()
-        };
-        let mut block_path = &connection.path;
-        let mut crossed_file = false;
-        if new_origin || previous_path != Some(block_path) {
-            let _ = writeln!(block, "  {}:", rel(block_path, &result.scope));
-        }
-        if new_origin || previous_path != Some(block_path) || previous_basis != Some(connection.basis) {
-            let _ = writeln!(block, "    {}", connection.basis);
-        }
-        let unresolved = if connection.candidates.is_empty() {
-            " — no declaration candidate established"
-        } else {
-            ""
-        };
-        let _ = writeln!(block, "    {}{unresolved}", connection.site.caption(&content));
-        let mut block_rows = rows
-            .iter()
-            .chain(lane_rows.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let prior = block_rows.len();
-        let lines = content.lines().collect::<Vec<_>>();
+        let Some(content) = result.sources.retained_text(&connection.path) else { omitted += 1; continue; };
         let (start, end) = declarations::lines_for(&content, &connection.site.target);
-        for line in start..=end {
-            if let Some(source) = lines.get(line.saturating_sub(1) as usize) {
-                push_ranked_source_line(
-                    &mut block,
-                    &mut block_rows,
-                    &connection.path,
-                    line,
-                    source,
-                    None,
-                );
+        let site = required_source_lines(&connection.path, &content, &[RankedRegion { start, end }]);
+        let focused = bundle.emphasizes("callees");
+        let required = callee_context_obligations(&connection.candidates, site.clone(), result, syntax, focused);
+        if previous_origin.is_none() && lane_output.is_empty() {
+            if let Some(tail) = &incoming_tail {
+                previous_origin = Some(tail.origin);
+                previous_path = Some(tail.path.clone());
+                previous_basis = Some(tail.basis);
             }
         }
-        for candidate in &connection.candidates {
-            if let Some((definition, new_rows)) =
-                callee_lane_block(candidate, result, &block_rows.iter().collect::<Vec<_>>())
-            {
-                if block_path != &candidate.file {
-                    let _ = writeln!(block, "  {}:", rel(&candidate.file, &result.scope));
-                    block_path = &candidate.file;
-                    crossed_file = true;
-                }
-                let _ = writeln!(
-                    block,
-                    "{}",
-                    definition
-                        .lines()
-                        .map(|line| format!("    {line}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                block_rows.extend(new_rows);
+        let prefix = if receipt.required.contains_key(&key) {
+            format!("\ncandidate context — {}; role/binding above:\n  {}:\n", connection.origin, rel(&connection.path, &result.scope))
+        } else if previous_origin == Some(connection.origin) && previous_path.as_ref() == Some(&connection.path) {
+            if previous_basis == Some(connection.basis) { String::new() } else { format!("    {}\n", connection.basis) }
+        } else { format!("\ncall evidence — {}:\n  {}:\n    {}\n", connection.origin, rel(&connection.path, &result.scope), connection.basis) };
+        let mut rendered = rows.iter().chain(lane_rows.iter()).cloned().collect::<Vec<_>>();
+        let previous = rendered.len();
+        let mut accepted = false;
+        if connection.candidates.is_empty() {
+            if let Some((block, source)) = connection_site_block(connection, result, &rendered.iter().collect::<Vec<_>>(), &prefix) {
+                if estimate_tokens((lane_output.len() + block.len()) as u64) <= lane_budget {
+                    lane_output.push_str(&block);
+                    rendered.extend(source);
+                    receipt.record(key.clone(), &site, &rendered, progress);
+                    admitted = true;
+                    accepted = true;
+                } else { omitted += 1; }
             }
-        }
-        let mut required = required_source_lines(&connection.path, &content, &[RankedRegion { start, end }]);
-        for candidate in &connection.candidates { required.extend(callee_requirements(candidate, result)); }
-        if representative && required.iter().any(|(path, line)|
-            !block_rows.iter().any(|row| &row.path == path && row.line == *line)) {
-            omitted += 1;
-            continue;
-        }
-        if estimate_tokens((lane_output.len() + block.len()) as u64) > lane_budget {
-            omitted += 1;
         } else {
-            admitted = true;
-            previous_origin = (!crossed_file).then_some(connection.origin);
-            previous_path = (!crossed_file).then_some(block_path);
-            previous_basis = (!crossed_file).then_some(connection.basis);
-            receipt.record(key, &required, &block_rows, progress);
-            lane_output.push_str(&block);
-            next_tail = (!crossed_file).then(|| CallEvidenceTail {
-                target: lanes::target_key(matched),
-                output_end: lane_output.trim_end_matches('\n').len(),
-                origin: connection.origin, path: block_path.clone(), basis: connection.basis,
-            });
-            lane_rows.extend(block_rows.split_off(prior));
+            for (ordinal, candidate) in connection.candidates.iter().enumerate() {
+                let prefix = if receipt.required.contains_key(&key) {
+                    format!("\ncandidate context — {}; role/binding above:\n  {}:\n", connection.origin, rel(&connection.path, &result.scope))
+                } else { prefix.clone() };
+                if admit_callee_candidate(&mut lane_output, &mut rendered, receipt, &key, ordinal,
+                    connection.candidates.len(), candidate, Some(connection), &prefix, &required,
+                    result, focused, representative && !focused, !representative || focused, lane_budget, 0, progress, syntax) {
+                    admitted = true;
+                    accepted = true;
+                    if candidate.file != connection.path {
+                        previous_origin = None; previous_path = None; previous_basis = None;
+                        next_tail = None;
+                    } else {
+                        previous_origin = Some(connection.origin); previous_path = Some(connection.path.clone()); previous_basis = Some(connection.basis);
+                        next_tail = Some(CallEvidenceTail { target: lanes::target_key(matched), origin: connection.origin,
+                            path: connection.path.clone(), basis: connection.basis, output_end: lane_output.trim_end_matches('\n').len() });
+                    }
+                    if representative { break; }
+                }
+            }
+            if !accepted && !representative && !receipt.required.contains_key(&key)
+                && !progress.is_some_and(|prior| prior.required.contains_key(&key)) { omitted += 1; }
         }
+        if accepted && connection.candidates.is_empty() {
+            previous_origin = Some(connection.origin); previous_path = Some(connection.path.clone()); previous_basis = Some(connection.basis);
+            next_tail = Some(CallEvidenceTail { target: lanes::target_key(matched), origin: connection.origin,
+                path: connection.path.clone(), basis: connection.basis, output_end: lane_output.trim_end_matches('\n').len() });
+        }
+        lane_rows.extend(rendered.into_iter().skip(previous));
     }
         }
         LaneStage::Heritage => {
@@ -3795,9 +5110,10 @@ fn append_ranked_lane_pass<'a>(
             .cloned()
             .collect::<Vec<_>>();
         let prior = block_rows.len();
-        if let Some(source) = &connection.source {
-            let (body, new_rows) = caller_lane_block(&[source], session, false,
-                &block_rows.iter().collect::<Vec<_>>());
+        let selection = connection.source.as_ref().map(|caller| select_caller_context(caller, false, syntax));
+        if let (Some(source), Some(selection)) = (&connection.source, &selection) {
+            let (body, new_rows, _) = render_caller_context(&[source], std::slice::from_ref(selection), session, false,
+                &block_rows.iter().collect::<Vec<_>>(), false, syntax);
             if !body.is_empty() {
                 let _ = writeln!(
                     block,
@@ -3813,7 +5129,7 @@ fn append_ranked_lane_pass<'a>(
         }
         if let Some(definition) = &connection.definition {
             if let Some((body, new_rows)) =
-                callee_lane_block(definition, result, &block_rows.iter().collect::<Vec<_>>())
+                callee_lane_block_cached(definition, result, &block_rows.iter().collect::<Vec<_>>(), syntax, false)
             {
                 let _ = writeln!(
                     block,
@@ -3832,8 +5148,8 @@ fn append_ranked_lane_pass<'a>(
         if estimate_tokens((lane_output.len() + block.len()) as u64) > lane_budget {
             omitted += 1;
         } else {
-            let mut required = connection.source.as_ref().map(caller_requirements).unwrap_or_default();
-            if let Some(definition) = &connection.definition { required.extend(callee_requirements(definition, result)); }
+            let mut required = selection.map(|selection| selection.required).unwrap_or_default();
+            if let Some(definition) = &connection.definition { required.extend(callee_requirements_cached(definition, result, syntax, false)); }
             receipt.record(key, &required, &block_rows, progress);
             stored_headings.insert(connection.heading);
             lane_output.push_str(&block);
@@ -3843,130 +5159,48 @@ fn append_ranked_lane_pass<'a>(
         }
         LaneStage::ExcludedTests => {
     if representative && lanes.test_callers > 0 {
-        let _ = writeln!(
-            lane_output,
-            "tests: {} caller candidate(s) excluded by default",
-            lanes.test_callers
-        );
+        let _ = writeln!(lane_output, "tests: {} caller candidate(s) excluded by default", lanes.test_callers);
     }
         }
         LaneStage::Definitions => {
 
-    let callee_heading = if bundle.prepared_kind.is_some() {
-        "callees — prepared candidate definitions:\n"
-    } else {
-        "callees — definitions resolved in the same or imported code:\n"
-    };
-    for (facet, heading, definitions, membership) in [
-        ("callees", callee_heading, &lanes.callees, false),
-        ("referenced_functions", "referenced function definitions — invocation not established:\n", &lanes.referenced_functions, false),
-        ("heuristic_definitions", "heuristic connections — neither calls nor implementation satisfaction proven:\n", &lanes.heuristic_definitions, false),
-        ("member_definitions", "captured member definitions — membership, not invocation:\n", &lanes.member_definitions, true),
+    for (facet, definitions, membership) in [
+        ("callees", &lanes.callees, false),
+        ("referenced_functions", &lanes.referenced_functions, false),
+        ("heuristic_definitions", &lanes.heuristic_definitions, false),
+        ("member_definitions", &lanes.member_definitions, true),
     ] {
-        let original_definitions = definitions;
-        if membership {
-            for (index, definition) in definitions.iter().enumerate() {
-                let required = callee_requirements(definition, result);
-                let rendered = rows.iter().chain(lane_rows.iter()).cloned().collect::<Vec<_>>();
-                if required.iter().all(|(path, line)| rendered.iter().any(|row| &row.path == path && row.line == *line)) {
-                    receipt.record(group_key(facet, index), &required, &rendered, progress);
-                }
-            }
-        }
-        // Decide coverage after target compaction: physical containment alone
-        // does not establish that the member declaration was actually displayed.
-        let definitions: Vec<_> = definitions
-            .iter()
-            .filter(|callee| {
-                let index = original_definitions.iter().position(|candidate| std::ptr::eq(candidate, *callee)).expect("retained definition");
-                if done(&group_key(facet, index)) { return false; }
-                !membership
-                    || callee_lane_block(
-                        callee,
-                        result,
-                        &rows.iter().chain(lane_rows.iter()).collect::<Vec<_>>(),
-                    )
-                    .is_some_and(|(_, declaration)| {
-                        !declaration.iter().all(|candidate| {
-                            rows.iter().chain(lane_rows.iter()).any(|prior| {
-                                prior.path == candidate.path
-                                    && prior.line == candidate.line
-                                    && prior.text == candidate.text
-                            })
-                        })
-                    })
-            })
-            .collect();
-        if definitions.is_empty() {
-            continue;
-        }
-        lane_output.push_str(heading);
-        let mut by_path =
-            BTreeMap::<PathBuf, Vec<&crate::search::callees::DeclarationCandidate>>::new();
-        for callee in definitions {
-            by_path.entry(callee.file.clone()).or_default().push(callee);
-        }
+        let heading = callee_definition_heading(bundle, facet);
         let mut visited = false;
-        for (path, callees) in by_path {
-            let mut path_started = false;
-            for callee in callees {
-                if representative && visited { continue; }
-                let Some((mut definition, mut definition_rows)) = callee_lane_block(
-                    callee,
-                    result,
-                    &rows.iter().chain(lane_rows.iter()).collect::<Vec<_>>(),
-                ) else {
-                    continue;
-                };
-                if !definition_rows.is_empty()
-                    && definition_rows.iter().all(|candidate| {
-                        rows.iter().chain(lane_rows.iter()).any(|prior| {
-                            prior.path == candidate.path
-                                && prior.line == candidate.line
-                                && prior.text == candidate.text
-                        })
-                    })
-                {
-                    let location = if callee.start_line == callee.end_line {
-                        callee.start_line.to_string()
-                    } else {
-                        format!("{}-{}", callee.start_line, callee.end_line)
-                    };
-                    definition = format!("{} [{location}]: source above\n", callee.name);
-                    definition_rows.clear();
-                }
-                let prefix = if path_started {
-                    "".to_string()
-                } else {
-                    format!("  {}:\n", rel(&path, &result.scope))
-                };
-                let block = format!(
-                    "{prefix}{}",
-                    definition
-                        .lines()
-                        .map(|line| format!("    {line}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                if estimate_tokens((lane_output.len() + block.len()) as u64) > lane_budget {
-                    omitted += 1;
+        for (index, callee) in definitions.iter().enumerate() {
+            let key = group_key(facet, index);
+            if done(&key) || (representative && visited) { continue; }
+            let mut rendered = rows.iter().chain(lane_rows.iter()).cloned().collect::<Vec<_>>();
+            let previous = rendered.len();
+            if membership {
+                let required = callee_requirements_cached(callee, result, syntax, false);
+                if required.iter().all(|(path, line)| rendered.iter().any(|row| &row.path == path && row.line == *line)) {
+                    receipt.record(key, &required, &rendered, progress);
                     continue;
                 }
-                let required = callee_requirements(callee, result);
-                if representative && required.iter().any(|(path, line)|
-                    !rows.iter().chain(lane_rows.iter()).chain(definition_rows.iter())
-                        .any(|row| &row.path == path && row.line == *line)) {
-                    omitted += 1;
-                    continue;
-                }
-                visited = true;
-                path_started = true;
+                let Some((text, extra)) = callee_lane_block_cached(callee, result, &rendered.iter().collect::<Vec<_>>(), syntax, false) else { continue; };
+                let block = format!("\n{heading}  {}:\n{}", rel(&callee.file, &result.scope), text.lines().map(|line| format!("    {line}\n")).collect::<String>());
+                if estimate_tokens((lane_output.len() + block.len()) as u64) > lane_budget { omitted += 1; continue; }
                 lane_output.push_str(&block);
-                lane_output.push('\n');
-                lane_rows.extend(definition_rows);
-                let index = original_definitions.iter().position(|candidate| std::ptr::eq(candidate, callee)).expect("retained definition");
-                receipt.record(group_key(facet, index), &required, &rows.iter().chain(lane_rows.iter()).cloned().collect::<Vec<_>>(), progress);
+                rendered.extend(extra);
+                receipt.record(key, &required, &rendered, progress);
+                visited = true;
+            } else {
+                let focused = bundle.emphasizes("callees");
+                let required = callee_context_obligations(std::slice::from_ref(callee), Vec::new(), result, syntax, focused);
+                if admit_callee_candidate(&mut lane_output, &mut rendered, receipt, &key, 0, 1,
+                    callee, None, &format!("\n{heading}"), &required, result, focused,
+                    representative && !focused, !representative || focused, lane_budget, 0, progress, syntax) {
+                    visited = true;
+                } else if !representative && !receipt.required.contains_key(&key)
+                    && !progress.is_some_and(|prior| prior.required.contains_key(&key)) { omitted += 1; }
             }
+            lane_rows.extend(rendered.into_iter().skip(previous));
         }
     }
         }
@@ -4017,16 +5251,13 @@ fn append_ranked_lane_pass<'a>(
         }
     }
     if omitted_notes > 0 {
-        let _ = writeln!(lane_output, "… {omitted_notes} connection annotation(s) omitted at the lane boundary; binding/inference explanations are incomplete");
+        lane_output.push_str(&note_notice(omitted_notes));
     }
         }
         }
     }
-    if omitted > 0 && !representative {
-        let _ = writeln!(
-            lane_output,
-            "… {omitted} relationship carrier(s) omitted at the 4,000-token lane boundary"
-        );
+    if omitted > 0 && !representative && !defer_omissions {
+        lane_output.push_str(&omission_notice(omitted));
     }
     if let Some(state) = session {
         for caller in &lanes.callers {
@@ -4068,7 +5299,7 @@ fn append_ranked_lane_pass<'a>(
     } else {
         *call_tail = incoming_tail;
     }
-    (expansions, if representative { 0 } else { omitted + omitted_notes })
+    (expansions, if representative { 0 } else { omitted }, if representative { 0 } else { omitted_notes })
 }
 
 pub(crate) fn format_exact_ranked_card(
@@ -4087,6 +5318,7 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
     // A shared expansion key is not same-agent delivered-row coverage, especially
     // for newly added leading context. Prepared cards keep it live until that
     // delivery boundary is integrated; the public N-API already disables dedup.
+    let mut syntax = scope::RenderScopeCache::default();
     let session = session.filter(|_| !lanes.is_some_and(|bundle| bundle.prepared_kind.is_some()));
     let matched = exact_primary_definition(result)?;
     let content = result.sources.read_text(&matched.path).ok()?;
@@ -4094,12 +5326,19 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
         return None;
     };
     let mut omitted_comments = None;
+    let mut required_regions = None;
     let (mut regions, kind) =
         if let Some(kind) = lanes.and_then(|bundle| bundle.prepared_kind.as_ref()) {
             let (start, end) = matched.def_range?;
+            let source_start = if lang == crate::types::Lang::Rust {
+                syntax.leading_declaration_prefix_start(&matched.path, &content, start, end).unwrap_or(start)
+            } else {
+                start
+            };
             let context_start = lanes
                 .and_then(|bundle| bundle.prepared_comment_start)
-                .unwrap_or(start);
+                .map_or(source_start, |prepared| prepared.min(source_start));
+            required_regions = Some(vec![RankedRegion { start: context_start, end }]);
             let lines: Vec<_> = content.lines().collect();
             let context = RankedRegion {
                 start: context_start,
@@ -4108,6 +5347,7 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
             // Adding context must not evict the declaration or displace target code.
             let start = if context_start < start
                 && nonblank_count(&lines, context) > RANKED_TARGET_NONBLANK_CAP
+                && matched.declaration.as_ref().is_none_or(|declaration| declaration.class_region().is_none())
             {
                 omitted_comments = Some((context_start, start - 1));
                 start
@@ -4116,11 +5356,20 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
             };
             (vec![RankedRegion { start, end }], kind.clone())
         } else {
-            ranked_regions(matched, &content, lang)
+            ranked_regions(matched, &content, lang, &mut syntax)
         };
+    // Prepared display labels are graph metadata, not source-role authority.
+    let source_kind = if matched.declaration.is_none() && lanes.is_some_and(|bundle| bundle.prepared_kind.is_some()) {
+        ranked_regions(matched, &content, lang, &mut syntax).1
+    } else { kind.clone() };
     if regions.is_empty() {
         return None;
     }
+    let required = target_requirements(
+        matched,
+        &content,
+        required_regions.as_deref().unwrap_or(&regions),
+    );
     let digest = format!("{:X}", Sha256::digest(content.as_bytes()));
     let mut output = format!(
         "# {} — {} #{} :{}\nkind: {kind}\n\n",
@@ -4133,27 +5382,30 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
             .map_or_else(|| matched.line.to_string(), |d| d.position(&content))
     );
     if let Some(name) = matched.declaration.as_ref().and_then(focus::declaration_name) {
-        let _ = writeln!(output, "Focus target: {}::{}\n", matched.path.display(), name.replace("::", "."));
+        let _ = writeln!(output, "Address: {}:{}\n", rel(&matched.path, &result.scope), name.replace("::", "."));
     }
     if let Some((start, end)) = omitted_comments {
         if start == end {
             let _ = writeln!(output, "[{start}: omitted for budget]");
         } else {
-            let _ = writeln!(output, "[{start}-{end}: omitted for budget]");
+            let _ = writeln!(output, "[{start}..{end}: omitted for budget]");
         }
     }
     let mut source_rows = Vec::new();
-    let mut target_allowance = (RANKED_TARGET_NONBLANK_CAP as u64 * allowance / FUZZY_CARD_HARD_TOKENS).max(1) as usize;
+    let mut matching_source = Vec::new();
+    let matching_start = output.len();
+    let mut target_allowance = if matching_card_kind(matched, &regions, &content, &source_kind) { RANKED_TARGET_NONBLANK_CAP }
+        else { (RANKED_TARGET_NONBLANK_CAP as u64 * allowance / FUZZY_CARD_HARD_TOKENS).max(1) as usize };
     if lanes.is_some_and(|bundle| bundle.prepared_kind.is_some()) {
         let (start, end) = matched.def_range?;
         let (parents, parent_rows) =
-            enclosing_declaration_block(&matched.path, &content, start, end, &[]);
+            enclosing_declaration_block_cached(&matched.path, &content, start, end, &[], &mut syntax);
         let parent_count = parent_rows
             .iter()
             .filter(|row| !row.text.trim().is_empty())
             .count();
         let signature_end =
-            scope::declaration_end_line(&matched.path, &content, start, end).unwrap_or(start);
+            syntax.declaration_end_line(&matched.path, &content, start, end).unwrap_or(start);
         let lines: Vec<_> = content.lines().collect();
         let required = nonblank_count(
             &lines,
@@ -4174,10 +5426,11 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
                         end: signature_end,
                     },
                 ) > target_allowance
+                && matched.declaration.as_ref().is_none_or(|declaration| declaration.class_region().is_none())
             {
                 let _ = writeln!(
                     output,
-                    "[{}-{}: leading context omitted for budget]",
+                    "[{}..{}: leading context omitted for budget]",
                     regions[0].start,
                     start - 1
                 );
@@ -4187,7 +5440,7 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
             output.push_str("Enclosing declarations omitted at the existing target allowance; target declaration takes priority.\n");
         }
     }
-    let expansion = render_ranked_regions(
+    let expansion = render_ranked_regions_with_budget(
         &mut output,
         &mut source_rows,
         matched,
@@ -4195,48 +5448,46 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
         &regions,
         session,
         target_allowance,
+        None,
+        allowance,
+        matching_card_kind(matched, &regions, &content, &source_kind),
     );
+    capture_matching_source(&output, matching_start, &source_rows, matched, &content, &regions, &source_kind, &mut matching_source);
     if let (Some(state), Some(mtime)) = (session, expansion) {
         state.record_expand(&matched.path, matched.line, mtime);
     }
     let mut receipt = continuation::Progress::default();
-    receipt.record(continuation::GroupKey::Target(lanes::target_key(matched)), &target_requirements(matched, &content, &regions), &source_rows, None);
-    let reference_allowance = allowance.saturating_sub(estimate_tokens(output.len() as u64));
+    receipt.record(continuation::GroupKey::Target(lanes::target_key(matched)), &required, &source_rows, None);
+    let reference_allowance = allowance.saturating_sub(estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64));
     let mut omitted_relationship_evidence = append_ranked_references_with_progress(
-        &mut output,
-        &mut source_rows,
-        result,
-        Some(matched),
-        cache,
-        reference_allowance,
-        None, &mut receipt,
+        &mut output, &mut source_rows, result, Some(matched), cache,
+        reference_allowance, None, &mut receipt, &mut syntax,
     );
     if let Some(bundle) = lanes {
-        let lane_budget = allowance.saturating_sub(estimate_tokens(output.len() as u64));
+        let lane_budget = allowance.saturating_sub(estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64));
         let (expansions, omitted) = append_ranked_lanes(
-            &mut output,
-            &mut source_rows,
-            result,
-            matched,
-            bundle,
-            session,
-            lane_budget,
-            None, &mut receipt,
+            &mut output, &mut source_rows, result, matched, bundle, session,
+            lane_budget, None, &mut receipt, &mut syntax,
         );
         omitted_relationship_evidence += omitted;
+        let output_exempt_bytes = output.len() - matching_chargeable_bytes(&output, &matching_source);
+        let support_allowance = allowance + estimate_tokens(output_exempt_bytes as u64);
         expand_reserved_callers(
-            &mut output,
-            &mut source_rows,
-            expansions,
-            allowance,
-            0,
+            &mut output, &mut source_rows, expansions, allowance, output_exempt_bytes, &mut syntax,
         );
+        omitted_relationship_evidence += offer_focused_caller_operations(
+            &mut output, &mut source_rows, &mut receipt, &[(matched, bundle)],
+            None, &result.scope, support_allowance, &mut syntax,
+        );
+        let protected_len = source_rows.len();
+        offer_caller_declaration_prefixes(&mut output, &mut source_rows, &mut receipt,
+            &[(matched, bundle)], None, protected_len, &result.scope, support_allowance, &mut syntax);
     }
     while output.ends_with('\n') {
         output.pop();
     }
-    let tokens = estimate_tokens(output.len() as u64);
-    let _ = write!(output, "\n\n({} tokens)", format_token_count(tokens));
+    let tokens = estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64);
+    output.push_str(&ranked_token_badge(tokens));
 
     receipt.finish(&source_rows, None);
     let mut snapshot_paths = HashSet::new();
@@ -4253,12 +5504,14 @@ pub(crate) fn format_exact_ranked_card_with_allowance(
     Some(FormattedSearchResult {
         text: output,
         source_rows,
+        matching_source,
         source_snapshots,
         omitted_relationship_evidence,
         receipt,
     })
 }
 
+const RANKED_CARD_MIN_NONBLANK: usize = 20;
 const FUZZY_CARD_SOFT_TOKENS: u64 = 3_000;
 const FUZZY_CARD_HARD_TOKENS: u64 = 4_000;
 
@@ -4291,6 +5544,19 @@ fn format_fuzzy_cards(
     progress: Option<&continuation::Progress>,
     allowance: u64,
 ) -> Option<FormattedSearchResult> {
+    format_fuzzy_cards_cached(result, cache, session, lanes, expanded, progress, allowance, &mut scope::RenderScopeCache::default())
+}
+
+fn format_fuzzy_cards_cached(
+    result: &SearchResult,
+    cache: &OutlineCache,
+    session: Option<&Session>,
+    lanes: Option<&crate::search::lanes::LaneBundle>,
+    expanded: Option<&[bool]>,
+    progress: Option<&continuation::Progress>,
+    allowance: u64,
+    syntax: &mut scope::RenderScopeCache,
+) -> Option<FormattedSearchResult> {
     let definitions = result
         .matches
         .iter()
@@ -4308,6 +5574,7 @@ fn format_fuzzy_cards(
     let weight_total = weights.iter().sum::<u64>().max(1);
     let mut output = String::new();
     let mut source_rows = Vec::new();
+    let mut matching_source = Vec::new();
 
     let mut receipt = continuation::Progress::default();
     let mut omitted_relationship_evidence = 0;
@@ -4339,15 +5606,20 @@ fn format_fuzzy_cards(
             FileType::Code(lang) => {
                 if let Some(prepared) = card_lanes.filter(|bundle| bundle.prepared_kind.is_some()) {
                     let (start, end) = matched.def_range?;
+                    let source_start = if lang == crate::types::Lang::Rust {
+                        syntax.leading_declaration_prefix_start(&matched.path, &content, start, end).unwrap_or(start)
+                    } else {
+                        start
+                    };
                     (
                         vec![RankedRegion {
-                            start: prepared.prepared_comment_start.unwrap_or(start),
+                            start: prepared.prepared_comment_start.map_or(source_start, |prepared| prepared.min(source_start)),
                             end,
                         }],
                         prepared.prepared_kind.clone()?,
                     )
                 } else {
-                    ranked_regions(matched, &content, lang)
+                    ranked_regions(matched, &content, lang, syntax)
                 }
             }
             FileType::Markdown => {
@@ -4392,7 +5664,7 @@ fn format_fuzzy_cards(
         );
 
         if let Some(name) = matched.declaration.as_ref().and_then(focus::declaration_name) {
-            let _ = writeln!(output, "Focus target: {}::{}\n", matched.path.display(), name.replace("::", "."));
+            let _ = writeln!(output, "Address: {}:{}\n", rel(&matched.path, &result.scope), name.replace("::", "."));
         }
         if let (Some(structure), Some(section)) = (markdown.as_ref(), section) {
             let mut hierarchy = Vec::new();
@@ -4401,7 +5673,7 @@ fn format_fuzzy_cards(
                 crate::read::outline::markdown::section_by_selector(structure, selector)
             }) {
                 hierarchy.push(format!(
-                    "{} [{}-{}]",
+                    "{} [{}..{}]",
                     ancestor.title, ancestor.heading_start_line, ancestor.subtree_end_line
                 ));
                 parent = ancestor.parent.as_deref();
@@ -4411,8 +5683,15 @@ fn format_fuzzy_cards(
                 let _ = writeln!(output, "in {}\n", hierarchy.join(" > "));
             }
         }
+        let matching_start = output.len();
+        let source_kind = if matched.declaration.is_none() && card_lanes.is_some_and(|bundle| bundle.prepared_kind.is_some()) {
+            if let FileType::Code(lang) = crate::lang::detect_file_type(&matched.path) { ranked_regions(matched, &content, lang, syntax).1 }
+            else { kind.clone() }
+        } else { kind.clone() };
+        let matching_card = matching_card_kind(matched, &regions, &content, &source_kind);
         let mut nonblank_cap = if top_count == 1 {
-            (RANKED_TARGET_NONBLANK_CAP as u64 * allowance / FUZZY_CARD_HARD_TOKENS).max(1) as usize
+            if matching_card { RANKED_TARGET_NONBLANK_CAP }
+            else { (RANKED_TARGET_NONBLANK_CAP as u64 * allowance / FUZZY_CARD_HARD_TOKENS).max(1) as usize }
         } else {
             let lines = content.lines().collect::<Vec<_>>();
             let mut sampled_bytes = 0usize;
@@ -4430,8 +5709,8 @@ fn format_fuzzy_cards(
             }
             let average_tokens =
                 estimate_tokens((sampled_bytes / sampled_lines.max(1)).max(4) as u64).max(1);
-            let share = FUZZY_CARD_SOFT_TOKENS.min(allowance) * weights[index] / weight_total;
-            (share / average_tokens).clamp(20, 50) as usize
+            let share = FUZZY_CARD_SOFT_TOKENS.min(if matching_card { FUZZY_CARD_HARD_TOKENS } else { allowance }) * weights[index] / weight_total;
+            (share / average_tokens).clamp(RANKED_CARD_MIN_NONBLANK as u64, 50) as usize
         };
         if expanded.is_some_and(|selected| selected[index]) {
             nonblank_cap = RANKED_TARGET_NONBLANK_CAP;
@@ -4440,13 +5719,13 @@ fn format_fuzzy_cards(
             let (start, end) = matched.def_range?;
             let lines: Vec<_> = content.lines().collect();
             let signature_end =
-                scope::declaration_end_line(&matched.path, &content, start, end).unwrap_or(start);
-            let (parents, parent_rows) = enclosing_declaration_block(
+                syntax.declaration_end_line(&matched.path, &content, start, end).unwrap_or(start);
+            let (parents, parent_rows) = enclosing_declaration_block_cached(
                 &matched.path,
                 &content,
                 start,
                 end,
-                &source_rows.iter().collect::<Vec<_>>(),
+                &source_rows.iter().collect::<Vec<_>>(), &mut *syntax,
             );
             let parent_count = parent_rows
                 .iter()
@@ -4468,7 +5747,16 @@ fn format_fuzzy_cards(
             } else if !parent_rows.is_empty() {
                 output.push_str("Enclosing declarations omitted at the existing target allowance; target declaration takes priority.\n");
             }
+            let signature_delivered = progress.is_some_and(|prior| {
+                let key = continuation::GroupKey::Target(lanes::target_key(matched));
+                (start..=signature_end).all(|line| {
+                    lines.get(line.saturating_sub(1) as usize).is_none_or(|source| {
+                        source.trim().is_empty() || prior.contains(&key, &matched.path, line)
+                    })
+                })
+            });
             if regions[0].start < start
+                && !signature_delivered
                 && nonblank_count(
                     &lines,
                     RankedRegion {
@@ -4476,10 +5764,11 @@ fn format_fuzzy_cards(
                         end: signature_end,
                     },
                 ) > nonblank_cap
+                && matched.declaration.as_ref().is_none_or(|declaration| declaration.class_region().is_none())
             {
                 let _ = writeln!(
                     output,
-                    "[{}-{}: leading context omitted for budget]",
+                    "[{}..{}: leading context omitted for budget]",
                     regions[0].start,
                     start - 1
                 );
@@ -4490,7 +5779,7 @@ fn format_fuzzy_cards(
         // large enclosing operation cannot fit. Reserve their exact signatures
         // inside this card's allowance, not as extra independent target cards.
         let grouped = matched.declaration.as_ref().map(|owner| {
-            definitions.iter().take(5).filter_map(|seed| {
+            definitions.iter().take(fuzzy::RICH_TARGET_LIMIT).filter_map(|seed| {
                 let declaration = seed.declaration.as_ref()?;
                 (seed.path == matched.path
                     && matches!(declaration.region().kind,
@@ -4511,8 +5800,10 @@ fn format_fuzzy_cards(
         baseline_regions.extend_from_slice(&regions);
         let body_start = output.len();
         let body_rows_start = source_rows.len();
-        let mut expansion = render_ranked_regions_with_progress(
-            &mut output, &mut source_rows, matched, &content, &regions, session, nonblank_cap, progress,
+        let comment_allowance = allowance + estimate_tokens((output.len() - matching_chargeable_bytes(&output, &matching_source)) as u64);
+        let mut expansion = render_ranked_regions_with_budget(
+            &mut output, &mut source_rows, matched, &content, &regions, session, nonblank_cap, progress, comment_allowance,
+            matching_card,
         );
         if baseline_regions.len() > regions.len() && !baseline_regions[..baseline_regions.len() - regions.len()]
             .iter().all(|region| (region.start..=region.end).all(|line| {
@@ -4525,20 +5816,22 @@ fn format_fuzzy_cards(
         {
             output.truncate(body_start);
             source_rows.truncate(body_rows_start);
-            expansion = render_ranked_regions_with_progress(&mut output, &mut source_rows, matched, &content,
-                &baseline_regions, session, nonblank_cap, progress);
+            expansion = render_ranked_regions_with_budget(&mut output, &mut source_rows, matched, &content,
+                &baseline_regions, session, nonblank_cap, progress, comment_allowance, matching_card);
         }
+        capture_matching_source(&output, matching_start, &source_rows, matched, &content, &regions, &source_kind, &mut matching_source);
         if top_count > 1
             && matched
                 .declaration
                 .as_ref()
                 .is_some_and(|declaration| declaration.class_region().is_some())
-            && estimate_tokens(output.len() as u64) > allowance
+            && estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64) > allowance
         {
             output.truncate(body_start);
             source_rows.truncate(body_rows_start);
+            matching_source.retain(|span| span.end_byte <= body_start);
             let (start, end) = matched.def_range?;
-            let _ = writeln!(output, "[{start}-{end}: class inventory omitted for budget; complete declarations do not fit the shared page]");
+            let _ = writeln!(output, "[{start}..{end}: class inventory omitted for budget; complete declarations do not fit the shared page]");
             omitted_relationship_evidence += 1;
             continue;
         }
@@ -4561,8 +5854,12 @@ fn format_fuzzy_cards(
                     full.path == row.path && full.line == row.line && full.text == row.text
                 }))
             {
-                target_expansions.push((index,
-                    estimate_tokens(full.len().saturating_sub(output.len() - body_start) as u64)));
+                let mut full_matching = Vec::new();
+                capture_matching_source(&full, 0, &full_rows, matched, &content, &regions, &source_kind, &mut full_matching);
+                let full_cost = matching_chargeable_bytes(&full, &full_matching);
+                let current_cost = matching_chargeable_bytes(&output, &matching_source)
+                    .saturating_sub(matching_chargeable_bytes(&output[..body_start], &matching_source));
+                target_expansions.push((index, estimate_tokens(full_cost.saturating_sub(current_cost) as u64)));
             }
         }
         if let Some(mtime) = expansion {
@@ -4570,7 +5867,7 @@ fn format_fuzzy_cards(
         }
         receipt.record(continuation::GroupKey::Target(lanes::target_key(matched)), &required, &source_rows, progress);
         if result.query.split_whitespace().take(2).count() > 1 && !result.query.contains('|') {
-            for seed in result.matches.iter().filter(|seed| seed.is_definition).take(5) {
+            for seed in result.matches.iter().filter(|seed| seed.is_definition).take(fuzzy::RICH_TARGET_LIMIT) {
                 let Some(declaration) = seed.declaration.as_ref() else { continue; };
                 if seed.path != matched.path || declaration.region().body.is_some()
                     || !matches!(declaration.region().kind, crate::tsjs_source::Kind::Binding | crate::tsjs_source::Kind::PropertySignature)
@@ -4590,7 +5887,7 @@ fn format_fuzzy_cards(
     }
 
     let reference_budget =
-        allowance.saturating_sub(estimate_tokens(output.len() as u64));
+        allowance.saturating_sub(estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64));
     omitted_relationship_evidence += append_ranked_references_with_progress(
         &mut output,
         &mut source_rows,
@@ -4598,66 +5895,63 @@ fn format_fuzzy_cards(
         None,
         cache,
         reference_budget,
-        progress, &mut receipt,
+        progress, &mut receipt, syntax,
     );
     // Preserve live occurrence evidence, then the connections that explain the
     // selected declarations. A weak discovery tail cannot spend their allowance.
-    let mut caller_expansions = Vec::new();
-    let mut call_tail = None;
-    // Recovery captions stay pending; neither representative iteration repeats them.
-    let mut withheld_this_render = Vec::new();
-    for representative in [true, false] {
-        let mut reserved = progress.cloned().unwrap_or_default();
-        reserved.merge(&receipt);
-        for &(matched, bundle, ref position) in &pending_lanes {
-            let heading = format!(
-                "\n\nconnections for {} — {}:{position}",
-                result_name(matched),
-                rel(&matched.path, &result.scope)
-            );
-            let lane_budget = allowance
-                .saturating_sub(estimate_tokens((output.len() + heading.len()) as u64));
-            let section_start = output.len();
-            output.push_str(&heading);
-            let body_start = output.len();
-            let (expansions, omitted) = append_ranked_lane_pass(
-                &mut output,
-                &mut source_rows,
-                result,
-                matched,
-                bundle,
-                if representative && !target_expansions.is_empty() { None } else { session },
-                lane_budget,
-                Some(&reserved), &mut receipt, representative, &mut call_tail, &mut withheld_this_render,
-            );
-            if output.len() == body_start { output.truncate(section_start); }
-            caller_expansions.extend(expansions);
-            omitted_relationship_evidence += omitted;
-        }
-        if representative && !target_expansions.is_empty() {
-            // Reserve connected context across cards before optional target depth.
-            let costs = target_expansions.iter().map(|(_, cost)| (0, *cost)).collect::<Vec<_>>();
-            let remaining = allowance.saturating_sub(estimate_tokens(output.len() as u64));
-            let keep = alloc::select_within_budget(&costs, remaining);
-            let mut selected = vec![false; targets.len()];
-            for ((index, _), keep) in target_expansions.iter().zip(keep) { selected[*index] = keep; }
-            if selected.iter().any(|keep| *keep) {
-                return format_fuzzy_cards(result, cache, session, lanes, Some(&selected), progress, allowance);
+    let lane_budget = allowance.saturating_sub(estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64));
+    let (caller_expansions, omitted) = append_ranked_lane_cards(&mut output, &mut source_rows,
+        result, &pending_lanes, true, session, lane_budget, progress, &mut receipt, syntax);
+    omitted_relationship_evidence += omitted;
+    // Optional target depth cannot bypass protected connection records and
+    // affordable fresh context. Existing M2 target priority over optional caller
+    // expansion remains; source sharing is recomputed by the same renderer.
+    if !target_expansions.is_empty() {
+        let costs = target_expansions.iter().map(|(_, cost)| (0, *cost)).collect::<Vec<_>>();
+        let remaining = allowance.saturating_sub(estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64));
+        let keep = alloc::select_within_budget(&costs, remaining);
+        let mut selected = vec![false; targets.len()];
+        for ((index, _), keep) in target_expansions.iter().zip(keep) { selected[*index] = keep; }
+        if selected.iter().any(|keep| *keep) {
+            // Preview without session writes: a rejected target expansion must
+            // not leave an expansion hint for source that was never retained.
+            if let Some(expanded) = format_fuzzy_cards_cached(result, cache, None, lanes, Some(&selected), progress, allowance, syntax) {
+                if optional_matching_expansion_fits_transport(&expanded)
+                    && receipt.required.iter().all(|(key, required)| expanded.receipt.required.get(key).is_some_and(|next| required.is_subset(next)))
+                    && receipt.complete.is_subset(&expanded.receipt.complete)
+                    && receipt.rows.iter().all(|(key, facts)| facts.iter().all(|fact|
+                        expanded.receipt.delivered(key, fact) || matches!(fact,
+                            continuation::Delivery::ContextLimit { ordinal, .. } if expanded.receipt.delivered(key,
+                                &continuation::Delivery::Fulfilled(continuation::Obligation::CandidateContextAssociation(*ordinal)))))) {
+                    if let Some(session) = session {
+                        for (path, line, mtime) in &retained_expansions { session.record_expand(path, *line, *mtime); }
+                    }
+                    return Some(expanded);
+                }
             }
         }
     }
     if let Some(session) = session {
         for (path, line, mtime) in retained_expansions { session.record_expand(&path, line, mtime); }
     }
+    let output_exempt_bytes = output.len() - matching_chargeable_bytes(&output, &matching_source);
+    let support_allowance = allowance + estimate_tokens(output_exempt_bytes as u64);
     expand_reserved_callers(
         &mut output,
         &mut source_rows,
         caller_expansions,
         allowance,
-        0,
+        output_exempt_bytes,
+        syntax,
+    );
+    omitted_relationship_evidence += offer_focused_caller_operations(
+        &mut output, &mut source_rows, &mut receipt,
+        &pending_lanes.iter().map(|(matched, bundle, _)| (*matched, *bundle)).collect::<Vec<_>>(),
+        progress, &result.scope, support_allowance, syntax,
     );
 
     receipt.finish(&source_rows, progress);
+    let protected_rows_len = source_rows.len();
     let mut tail_omitted = definitions.iter().skip(fuzzy::COMPACT_CANDIDATE_LIMIT)
         .filter(|matched| !targets.iter().any(|target| std::ptr::eq(**matched, *target))).count();
     for matched in definitions.iter().take(fuzzy::COMPACT_CANDIDATE_LIMIT).filter(|matched| {
@@ -4735,7 +6029,7 @@ fn format_fuzzy_cards(
                     if start == end {
                         start.to_string()
                     } else {
-                        format!("{start}-{end}")
+                        format!("{start}..{end}")
                     }
                 },
             );
@@ -4750,7 +6044,7 @@ fn format_fuzzy_cards(
                 range
             )
         };
-        if estimate_tokens((output.len() + row.len()) as u64) > allowance {
+        if estimate_tokens((matching_chargeable_bytes(&output, &matching_source) + row.len()) as u64) > allowance {
             tail_omitted += 1;
             continue;
         }
@@ -4770,11 +6064,15 @@ fn format_fuzzy_cards(
             "\n… {tail_omitted} lower-ranked declaration(s) omitted at the 4,000-token page boundary"
         );
     }
+    // Preserve lower-ranked declaration records before optional caller rationale.
+    offer_caller_declaration_prefixes(&mut output, &mut source_rows, &mut receipt,
+        &pending_lanes.iter().map(|(matched, bundle, _)| (*matched, *bundle)).collect::<Vec<_>>(),
+        progress, protected_rows_len, &result.scope, support_allowance, syntax);
     while output.ends_with('\n') {
         output.pop();
     }
-    let tokens = estimate_tokens(output.len() as u64);
-    let _ = write!(output, "\n\n({} tokens)", format_token_count(tokens));
+    let tokens = estimate_tokens(matching_chargeable_bytes(&output, &matching_source) as u64);
+    output.push_str(&ranked_token_badge(tokens));
 
     let mut snapshot_paths = HashSet::new();
     let mut source_snapshots = Vec::new();
@@ -4790,6 +6088,7 @@ fn format_fuzzy_cards(
     Some(FormattedSearchResult {
         text: output,
         source_rows,
+        matching_source,
         source_snapshots,
         omitted_relationship_evidence,
         receipt,
@@ -5063,6 +6362,7 @@ pub(crate) fn format_search_result_typed(
     Ok(FormattedSearchResult {
         text: out,
         source_rows,
+        matching_source: Vec::new(),
         source_snapshots,
         omitted_relationship_evidence: 0,
         receipt: continuation::Progress::default(),
@@ -5119,7 +6419,7 @@ fn expand_match(m: &Match, scope: &Path, sources: &OperationSources) -> Option<E
 
     let mut out = String::new();
     let mut source_rows = Vec::new();
-    let _ = write!(out, "\n```{}:{}-{}", rel(&m.path, scope), start, end);
+    let _ = write!(out, "\n```{}:{}..{}", rel(&m.path, scope), start, end);
 
     // Track consecutive blank lines for collapsing
     let mut prev_blank = false;
@@ -5366,7 +6666,7 @@ fn walk_md_for_enclosing<'a>(
     }
 }
 
-/// Extract (`start_line`, `end_line`) from an outline entry like "[20-115]" or "[16]".
+/// Extract (`start_line`, `end_line`) from an outline entry like "[20..115]" or "[16]".
 fn extract_line_range(line: &str) -> Option<(u32, u32)> {
     let trimmed = line.trim();
     if !trimmed.starts_with('[') {
@@ -5374,9 +6674,9 @@ fn extract_line_range(line: &str) -> Option<(u32, u32)> {
     }
     let end = trimmed.find(']')?;
     let range_str = &trimmed[1..end];
-    if let Some((a, b)) = range_str.split_once('-') {
+    if let Some((a, b)) = range_str.split_once("..").or_else(|| range_str.split_once('-')) {
         let start: u32 = a.trim().parse().ok()?;
-        // Handle import ranges like "[1-]"
+        // Handle import ranges like "[1..]"
         let end: u32 = if b.trim().is_empty() {
             start
         } else {
@@ -6648,6 +7948,88 @@ mod tests {
     }
 
     #[test]
+    fn callback_reference_production_registration_keeps_context_without_body_dump() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let owner = root.join("src/core/tui-render.ts");
+        let consumer = root.join("src/tools/edit.ts");
+        std::fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(consumer.parent().unwrap()).unwrap();
+        std::fs::write(&owner, "export function renderEditResult(result) { return result; }\n").unwrap();
+        let source = include_str!("../../../../src/tools/edit.ts");
+        std::fs::write(&consumer, source).unwrap();
+        // Derive positions from the live source so edits to edit.ts do not stale the pins.
+        let line_of = |needle: &str| source.lines().position(|line| line.contains(needle)).map(|index| index as u32 + 1).expect(needle);
+        let shown = [line_of("renderEditCall, renderEditResult }"), line_of("export function registerEditTool"),
+            line_of("pi.registerTool({"), line_of("renderResult: renderEditResult")];
+        let render_result = shown[3];
+        let unrelated = [line_of("    description: "), line_of("    promptGuidelines: "), line_of("    async execute(")];
+        let result = symbol::search("renderEditResult", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = crate::dispatch::NativeSession::new(&root, false).unwrap();
+        let context = crate::dispatch::OperationContext::for_session(&native, crate::dispatch::ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom, crate::walk::Visibility::Project, &[], &context).unwrap();
+        let evidence = bundle.get(target).unwrap();
+        assert_eq!(evidence.function_references.len(), 1, "the registration uses a function value, not a call");
+        assert!(evidence.callers.is_empty());
+        assert!(evidence.function_references[0].source.site.is_none(), "a value reference must not fabricate a selected-renderer CallSite");
+        assert!(evidence.stored_connections.iter().any(|connection| connection.kind == "imports"));
+        let before = bundle.get(target).unwrap().clone();
+        bundle.enrich(lanes::LaneBundle::from_prepared(target, before.clone(), "function".into(), None));
+        assert_eq!(bundle.get(target).unwrap().function_references.len(), 1, "identical live/prepared reference carriers must not accumulate");
+        assert_eq!(bundle.get(target).unwrap().stored_connections.len(), 1, "one supporting import is shared");
+        let mut distinct = before.clone();
+        distinct.stored_connections[0].note.push_str("; distinct prepared annotation");
+        bundle.enrich(lanes::LaneBundle::from_prepared(target, distinct, "function".into(), None));
+        assert_eq!(bundle.get(target).unwrap().stored_connections.len(), 2, "distinct evidence annotations must survive shared source");
+        for focus in [vec![], vec!["uses".into(), "callers".into()]] {
+            bundle.focus(&focus);
+            let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&bundle), 4_000).unwrap();
+            assert!(card.text.contains("function references") && card.text.contains("target binding unverified"), "{}", card.text);
+            let rows = card.source_rows.iter().filter(|row| row.path == consumer).collect::<Vec<_>>();
+            for line in shown {
+                assert!(rows.iter().any(|row| row.line == line), "missing reference context line {line}: {}", card.text);
+            }
+            assert!(!rows.iter().any(|row| unrelated.contains(&row.line)), "unrelated registration source must not be dumped or credited: {}", card.text);
+            let mut unique = HashSet::new();
+            for row in rows {
+                assert!(unique.insert(row.line), "supporting source must be shared");
+                assert_eq!(source.lines().nth(row.line as usize - 1), Some(row.text.as_str()));
+            }
+            let key = continuation::GroupKey::Lane(lanes::target_key(target), "function_references", 0);
+            assert!(card.receipt.complete.contains(&key));
+            assert!(!card.receipt.required[&key].contains(&continuation::Obligation::Source((consumer.clone(), unrelated[0]))));
+            assert!(estimate_tokens(matching_chargeable_bytes(&card.text, &card.matching_source) as u64) <= 4_000);
+            assert!(card.matching_source.iter().all(|span| span.path != consumer), "supporting reference context is chargeable");
+            // Exercise the existing transport/proof consumer, not only its
+            // formatter seam. A fresh session does not borrow prior source.
+            let native = crate::dispatch::NativeSession::new(&root, false).unwrap();
+            let args = serde_json::json!({"root":root, "query":"renderEditResult", "kind":"symbol", "scope":root,
+                "focus":{"target":format!("{}::renderEditResult", owner.display()), "evidence":focus}});
+            let output = crate::ops::tool_search_output(&args, &native.cache, &native.session, &native.bloom, &context).unwrap();
+            let visible = output.structured["data"]["sourceRows"].as_array().unwrap();
+            for line in shown {
+                assert!(visible.iter().any(|row| row["path"] == "src/tools/edit.ts" && row["line"] == line), "native transport dropped reference line {line}: {}", output.text);
+            }
+            assert!(!visible.iter().any(|row| row["path"] == "src/tools/edit.ts" && unrelated[..2].iter().any(|line| row["line"] == *line)));
+            let snapshot = output.source_snapshots.iter().find(|snapshot| snapshot.canonical_path == consumer.to_string_lossy()).unwrap();
+            assert_eq!(snapshot.text, source);
+            assert_eq!(snapshot.raw_digest, format!("{:X}", Sha256::digest(source.as_bytes())));
+        }
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "function_references", 0);
+        let (mut text, mut rows, mut first) = (String::new(), Vec::new(), continuation::Progress::default());
+        let mut syntax = scope::RenderScopeCache::default();
+        append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle, None, 100, None, &mut first, &mut syntax);
+        assert!(!first.complete.contains(&key), "an unfit reference context cannot earn completion");
+        assert!(!rows.iter().any(|row| row.path == consumer && row.line == render_result));
+        let (mut text, mut rows, mut next) = (String::new(), Vec::new(), continuation::Progress::default());
+        append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle, None, 1_500, Some(&first), &mut next, &mut syntax);
+        assert!(next.complete.contains(&key), "retained reference context must advance: {text}");
+        assert!(rows.iter().any(|row| row.path == consumer && row.line == render_result));
+        assert!(!rows.iter().any(|row| row.path == consumer && unrelated[..2].contains(&row.line)));
+    }
+
+    #[test]
     fn caller_context_keeps_callable_hierarchy_and_live_declarations() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("runner.ts");
@@ -6674,19 +8056,19 @@ mod tests {
         for line in [7, 9, 15] {
             let (text, rows) = caller_lane_block(&[caller(line)], None, false, &[]);
             if line != 15 {
-                assert!(text.contains("[2-14]: class Runner {"), "{text}");
-                assert!(text.contains("[3-13]:   run("), "{text}");
+                assert!(text.contains("[2..14]: class Runner {"), "{text}");
+                assert!(text.contains("[3..13]:   run("), "{text}");
                 assert!(text.contains("4:     value: number,"));
                 assert!(text.contains("5:   ) {"));
             } else {
                 assert!(text.starts_with("15: const top = needle(0);"), "{text}");
-                assert!(!text.contains("[15-15]"));
+                assert!(!text.contains("[15..15]"));
             }
             if line == 7 {
                 assert!(text.contains("12:     return callback(first);"));
             }
             if line == 9 {
-                assert!(text.contains("[8-11]:     const callback"));
+                assert!(text.contains("[8..11]:     const callback"));
             }
             for row in rows {
                 assert_eq!(
@@ -6702,7 +8084,7 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().unwrap(),
         );
         let (seen, _) = caller_lane_block(&[caller(7)], Some(&session), false, &[]);
-        assert!(seen.contains("[2-14]: class Runner {"));
+        assert!(seen.contains("[2..14]: class Runner {"));
         assert!(seen.contains("7:     const first = needle(value);"));
         assert!(!seen.contains("return callback(first)"));
         session.record_expand(
@@ -6713,6 +8095,60 @@ mod tests {
         let (seen_callback, _) = caller_lane_block(&[caller(9)], Some(&session), false, &[]);
         assert!(seen_callback.contains("9:       const second = needle(next);"));
         assert!(!seen_callback.contains("return second"));
+        // Reach both clipping cases through live parsed caller production, not
+        // manually constructed owner ranges or stale call-site byte identities.
+        let mut failures = Vec::new();
+        for signature_clipped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("clipped.ts");
+            let comment = "x".repeat(RANKED_SOURCE_LINE_BYTES + 1);
+            let own_comment = if signature_clipped { format!(" // {comment}") } else { String::new() };
+            let source = format!("function needle(value: number) {{ return value; }}\nclass Clipped {{ // {comment}\n  run() {{{own_comment}\n\n    const result = needle(1);\n    return result;\n  }}\n}}\n");
+            std::fs::write(&path, &source).unwrap();
+            let result = symbol::search("needle", root.path(), None, None, false).unwrap();
+            let target = exact_primary_definition(&result).unwrap();
+            let native = crate::dispatch::NativeSession::new(root.path(), false).unwrap();
+            let context = crate::dispatch::OperationContext::for_session(&native, crate::dispatch::ReadFormat::Plain, true);
+            let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+                crate::walk::Visibility::Project, &[], &context).unwrap();
+            bundle.focus(&["callers".into()]);
+            let callers = &bundle.get(target).unwrap().callers;
+            let (index, caller) = callers.iter().enumerate().find(|(_, caller)| caller.line == 5).unwrap();
+            assert_eq!(caller.caller_range, Some((3, 7)));
+            let site = caller.site.as_ref().unwrap();
+            assert!(site.owner.is_some() && site.owner_signature.is_some(), "live callable identity must be established");
+            let mut syntax = scope::RenderScopeCache::default();
+            let selection = select_caller_context(caller, false, &mut syntax);
+            assert!(selection.regions.iter().any(|region| region.start == 2 && region.end == 2),
+                "the real parser must select the oversized class ancestor");
+            let (text, rows, _) = render_caller_context(&[caller], std::slice::from_ref(&selection),
+                None, false, &[], false, &mut syntax);
+            assert!(text.contains("class Clipped") && !rows.iter().any(|row| row.line == 2),
+                "clipped ancestor framing must not become complete source authority");
+            assert!(selection.required.contains(&(path.clone(), 3)), "the own signature remains mandatory");
+            if selection.required.contains(&(path.clone(), 2)) {
+                failures.push(format!("signature_clipped={signature_clipped}: uncertified ancestor row became an obligation"));
+            }
+            let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", index);
+            let card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 4_000).unwrap();
+            assert!(!card.source_rows.iter().any(|row| row.line == 2), "the composer must not certify clipped source");
+            if signature_clipped {
+                assert!(rows.is_empty(), "all ancestor rows and the own signature are clipped");
+                for line in [5, 6, 7] {
+                    if !selection.required.contains(&(path.clone(), line)) {
+                        failures.push(format!("all-clipped ancestors lost whole-owner obligation {line}"));
+                    }
+                }
+                assert!(!card.receipt.complete.contains(&key), "a clipped own signature cannot earn completion");
+            } else {
+                assert!(rows.iter().any(|row| row.line == 4 && row.text.is_empty()), "ordinary context retains authored blanks");
+                assert!(rows.iter().any(|row| row.line == 6 && row.text.trim() == "return result;"));
+                if !card.receipt.complete.contains(&key) {
+                    failures.push("coherent ordinary caller was discarded despite certifiable signature, call and result".into());
+                }
+            }
+        }
+        assert!(failures.is_empty(), "ancestor certification contract violated: {failures:?}");
     }
 
     #[test]
@@ -6868,11 +8304,11 @@ mod tests {
             let card = format_exact_ranked_card(&result, &OutlineCache::new(), None, Some(&bundle))
                 .unwrap();
             assert!(
-                card.text.contains("[1-11]: function make("),
+                card.text.contains("[1..11]: function make("),
                 "{}",
                 card.text
             );
-            assert!(card.text.contains("[4-10]:   class Box"), "{}", card.text);
+            assert!(card.text.contains("[4..10]:   class Box"), "{}", card.text);
             for line in (1..=5).chain(start..=end) {
                 assert_eq!(
                     card.source_rows
@@ -6894,8 +8330,8 @@ mod tests {
                 declaration: None,
             };
             let (text, rows) = callee_lane_block(&definition, &result, &[]).unwrap();
-            assert!(text.contains("[1-11]: function make("));
-            assert!(text.contains("[4-10]:   class Box"));
+            assert!(text.contains("[1..11]: function make("));
+            assert!(text.contains("[4..10]:   class Box"));
             let coverage: Vec<_> = card.source_rows.iter().collect();
             let (_, remaining) = callee_lane_block(&definition, &result, &coverage).unwrap();
             assert!(remaining.iter().all(|row| row.line >= start));
@@ -6907,6 +8343,85 @@ mod tests {
             parents.is_empty(),
             "same-line declaration row already carries its enclosing class"
         );
+    }
+
+    #[test]
+    fn local_binding_cards_include_short_enclosing_control_flow() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = "export const parse = (schema) => {\n  const result = schema.run();\n  if (result instanceof Promise) {\n    throw new Error('async schema');\n  }\n  return result;\n};\n";
+        for extension in ["ts", "js"] {
+            let path = directory.path().join(format!("parse.{extension}"));
+            std::fs::write(&path, source).unwrap();
+            let mut result = symbol::search("result", &path, None, None, false).unwrap();
+            // Behavior discovery carries declarations, not exact-name use-site matches.
+            result.matches.retain(|matched| matched.is_definition);
+            let target = exact_primary_definition(&result).unwrap();
+            assert_eq!(target.def_range, Some((2, 2)), "context must not widen declaration identity");
+            let card = format_ranked_with_allowance(&result, &OutlineCache::new(), None, None, 4_000).unwrap();
+            assert!(card.text.contains("throw new Error('async schema')"), "{}", card.text);
+            assert!(card.text.contains("enclosing source: function parse"), "{}", card.text);
+            let delivered = card.source_rows.iter().map(|row| row.line).collect::<Vec<_>>();
+            assert_eq!(delivered, (1..=7).collect::<Vec<_>>(), "{}", card.text);
+            for row in &card.source_rows {
+                assert_eq!(source.lines().nth(row.line as usize - 1), Some(row.text.as_str()));
+            }
+        }
+    }
+    #[test]
+    fn local_binding_context_keeps_target_during_refit_and_repeat() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("late.ts");
+        let source = format!("function owner() {{\n{}  const result = load();\n  return result;\n}}\n", "  prepare();\n".repeat(16));
+        std::fs::write(&path, &source).unwrap();
+        let mut result = symbol::search("result", &path, None, None, false).unwrap();
+        result.matches.retain(|matched| matched.is_definition);
+        let session = Session::new();
+        let cache = OutlineCache::new();
+        for card in [
+            format_ranked_with_allowance(&result, &cache, None, None, 400).unwrap(),
+            format_exact_ranked_card_with_allowance(&result, &cache, None, None, 400).unwrap(),
+            format_fuzzy_result_typed(&result, &cache, Some(&session), None).unwrap(),
+            format_fuzzy_result_typed(&result, &cache, Some(&session), None).unwrap(),
+        ] {
+            assert!(card.source_rows.iter().any(|row| row.line == 18 && row.text == "  const result = load();"),
+                "the target must survive optional enclosing context: {}", card.text);
+            assert!(!card.text.contains("[18..20]"), "context must not widen the binding header: {}", card.text);
+        }
+        let first = format_ranked_with_allowance(&result, &cache, None, None, 400).unwrap();
+        let next = format_ranked_with_allowance(&result, &cache, None, Some(&first.receipt), 4_000).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let key = continuation::GroupKey::Target(lanes::target_key(target));
+        assert!(first.receipt.complete.contains(&key), "the small structurally promoted owner fits without source charges");
+        assert!(next.source_rows.iter().all(|row| row.line == 1 || row.line == 18), "only the binding signature and supporting parent header may repeat, never the completed enclosing body: {}", next.text);
+        assert!(next.matching_source.is_empty(), "a repeated binding signature cannot inherit its prior enclosing-function role");
+    }
+
+    #[test]
+    fn local_binding_context_stays_inside_small_nearest_callable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scope.ts");
+        let cases = [
+            ("const result = load();\nconst unrelated = 1;\n".to_string(), 1, 1),
+            (format!("function large() {{\n  const result = load();\n{}  return result;\n}}\n", "\n".repeat(30)), 2, 2),
+            ("function outer() {\n  const worker = () => {\n    const result = load();\n    if (!result) throw new Error();\n    return result;\n  };\n  unrelated();\n}\n".to_string(), 2, 6),
+            ("consume(() => {\n  const result = load();\n  return result;\n});\nunrelated();\n".to_string(), 1, 4),
+            ("function broken() {\n  const result = load();\n  return );\n}\n".to_string(), 2, 2),
+        ];
+        for (source, expected_start, expected_end) in cases {
+            std::fs::write(&path, &source).unwrap();
+            let mut result = symbol::search("result", &path, None, None, false).unwrap();
+            result.matches.retain(|matched| matched.is_definition);
+            let target = exact_primary_definition(&result).unwrap();
+            let (regions, _) = ranked_regions(target, &source, crate::types::Lang::TypeScript, &mut scope::RenderScopeCache::default());
+            assert_eq!(regions.len(), 1);
+            assert_eq!((regions[0].start, regions[0].end), (expected_start, expected_end));
+            let card = format_ranked_with_allowance(&result, &OutlineCache::new(), None, None, 4_000).unwrap();
+            assert!(!card.text.contains("unrelated"), "{}", card.text);
+            assert!(card.source_rows.iter().all(|row| source.lines().nth(row.line as usize - 1) == Some(row.text.as_str())));
+            let (start, end) = target.def_range.unwrap();
+            assert!(!card.text.contains(&format!("[{start}..{}]:", regions[0].end)) || end == regions[0].end,
+                "context must not relabel the binding's declaration range: {}", card.text);
+        }
     }
 
     #[test]
@@ -6984,6 +8499,119 @@ mod tests {
     }
 
     #[test]
+    fn class_comment_does_not_inherit_a_long_method_signature_exception() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-signature.ts");
+        let mut source = "class LongSignature {\n  /**\n   * A required method contract.\n   */\n  run(\n".to_string();
+        for index in 0..160 { writeln!(source, "    value{index}: number,").unwrap(); }
+        source.push_str("  ): number {\n    return 1;\n  }\n}\n");
+        std::fs::write(&path, &source).unwrap();
+        let result = symbol::search("LongSignature", directory.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let regions = [RankedRegion { start: 1, end: source.lines().count() as u32 }];
+        let (mut text, mut rows) = (String::new(), Vec::new());
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, &source, &regions, None, 150, None);
+        assert!((5..=166).all(|line| rows.iter().any(|row| row.line == line)), "a true signature remains whole: {text}");
+        assert!(!rows.iter().any(|row| (2..=4).contains(&row.line)), "comments get no signature exception: {text}");
+        let key = continuation::GroupKey::Target(lanes::target_key(matched));
+        let required = target_requirements(matched, &source, &regions);
+        let mut prior = continuation::Progress::default();
+        prior.record(key.clone(), &required, &rows, None);
+        assert!(!prior.complete.contains(&key));
+        text.clear(); rows.clear();
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, &source, &regions, None, 150, Some(&prior));
+        assert_eq!(rows.iter().map(|row| row.line).collect::<Vec<_>>(), vec![2, 3, 4], "{text}");
+        assert!(text.contains("run at UTF-8 bytes"), "{text}");
+        let mut next = continuation::Progress::default();
+        next.record(key.clone(), &required, &rows, Some(&prior));
+        assert!(next.complete.contains(&key));
+    }
+
+    #[test]
+    fn class_comment_continues_after_a_long_class_signature() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-class.ts");
+        let mut source = "/**\n * Class contract.\n */\nclass LongClass<\n".to_string();
+        for index in 0..160 { writeln!(source, "  T{index},").unwrap(); }
+        source.push_str("> {\n  kept = 1;\n}\n");
+        std::fs::write(&path, &source).unwrap();
+        let result = symbol::search("LongClass", directory.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let regions = [RankedRegion { start: 1, end: 167 }];
+        let (mut text, mut rows) = (String::new(), Vec::new());
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, &source, &regions, None, 150, None);
+        assert!((4..=166).all(|line| rows.iter().any(|row| row.line == line)), "{text}");
+        assert!(!rows.iter().any(|row| row.line <= 3));
+        let key = continuation::GroupKey::Target(lanes::target_key(matched));
+        let required = target_requirements(matched, &source, &regions);
+        let mut prior = continuation::Progress::default();
+        prior.record(key.clone(), &required, &rows, None);
+        text.clear(); rows.clear();
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, &source, &regions, None, 150, Some(&prior));
+        assert_eq!(rows.iter().map(|row| row.line).collect::<Vec<_>>(), vec![1, 2, 3], "{text}");
+        assert!(text.contains("LongClass at UTF-8 bytes") && text.contains("previous page"), "{text}");
+        let mut next = continuation::Progress::default();
+        next.record(key.clone(), &required, &rows, Some(&prior));
+        assert!(next.complete.contains(&key));
+    }
+
+    #[test]
+    fn class_comment_only_continuation_preserves_identity_not_body_obligations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("comments.ts");
+        let source = "/** Class rationale. */\nclass Box {\n  /** Method contract\n   * preserves pending work\n   * until explicit commit.\n   */\n  run(\n    input: string\n  ): string {\n    const optionalBody = input.trim();\n    return optionalBody;\n  }\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("Box", directory.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let regions = [RankedRegion { start: 1, end: 13 }];
+        let required = target_requirements(matched, source, &regions);
+        assert!((1..=9).all(|line| required.contains(&(path.clone(), line))));
+        assert!(!required.iter().any(|(_, line)| *line > 9), "method bodies must not become inventory obligations");
+        let (mut text, mut rows) = (String::new(), Vec::new());
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, source, &regions, None, 5, None);
+        assert_eq!(rows.iter().map(|row| row.line).collect::<Vec<_>>(), vec![1, 2, 7, 8, 9], "{text}");
+        let key = continuation::GroupKey::Target(lanes::target_key(matched));
+        let mut progress = continuation::Progress::default();
+        progress.record(key.clone(), &required, &rows, None);
+        assert!(!progress.complete.contains(&key));
+        text.clear(); rows.clear();
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, source, &regions, None, 5, Some(&progress));
+        assert_eq!(rows.iter().map(|row| row.line).collect::<Vec<_>>(), vec![3, 4, 5, 6], "{text}");
+        assert!(text.contains("run at UTF-8 bytes") && text.contains("declaration source delivered on a previous page"), "{text}");
+        assert!(!text.contains("optionalBody"));
+        let mut receipt = continuation::Progress::default();
+        receipt.record(key.clone(), &required, &rows, Some(&progress));
+        assert!(receipt.complete.contains(&key));
+        let prepared = lanes::LaneBundle::from_prepared(matched, lanes::SymbolLanes::default(), "class".into(), Some(1));
+        for rendered in [format_exact_ranked_card(&result, &OutlineCache::new(), None, None),
+            format_exact_ranked_card(&result, &OutlineCache::new(), None, Some(&prepared)),
+            format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 4000)] {
+            let rendered = rendered.unwrap();
+            assert!(rendered.source_rows.iter().any(|row| row.line == 1), "{}", rendered.text);
+            assert!((3..=6).all(|line| rendered.source_rows.iter().any(|row| row.line == line)), "{}", rendered.text);
+        }
+    }
+
+    #[test]
+    fn class_comments_share_physical_rows_without_merging_declarations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shared-comment.ts");
+        let source = "class Shared {\n  /** first */ a() {} /** second */ b(\n    value: string\n  ): string { return value; } c(\n  ): number { return 1; }\n  d() {}\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("Shared", directory.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let comments = class_comments(matched, source);
+        let identities = comments.iter().map(|comment| &comment.owner.id).collect::<HashSet<_>>();
+        assert_eq!(identities.len(), comments.len());
+        assert!(comments.iter().any(|comment| comment.owner.name.as_deref() == Some("a")));
+        assert!(comments.iter().any(|comment| comment.owner.name.as_deref() == Some("b")));
+        let (mut text, mut rows) = (String::new(), Vec::new());
+        render_ranked_regions_with_progress(&mut text, &mut rows, matched, source, &[RankedRegion { start: 1, end: 7 }], None, 3, None);
+        assert_eq!(rows.iter().map(|row| row.line).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5], "{text}");
+        assert!(text.contains("a at 2:") && text.contains("b at 2:") && text.contains("c at 4:"), "{text}");
+    }
+
+    #[test]
     fn class_inventory_paging_keeps_overlapping_header_rows_atomic() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("shared.ts");
@@ -7025,13 +8653,13 @@ mod tests {
         .unwrap();
         assert!(output.starts_with("# Card — card.ts #"));
         assert!(output.contains("kind: class"));
-        assert!(output.contains("[1-12]: export class Card {"));
+        assert!(output.contains("[1..12]: export class Card {"));
         assert!(output.contains("12: }"));
         assert!(!output.contains(" | "));
         assert!(!output.contains("### card.ts"));
-        assert!(output.contains("[14-16]: export function build(): Card {"));
+        assert!(output.contains("[14..16]: export function build(): Card {"));
         assert!(!output.contains("14: export function build"));
-        assert!(!output.contains("[14-16]: function build\n"));
+        assert!(!output.contains("[14..16]: function build\n"));
         assert!(output.contains("15:   return new Card(1);"));
     }
 
@@ -7052,7 +8680,7 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].1.caller_range, Some((4, 4)));
         let (compact, _) = caller_lane_block(&[&matches[0].1], None, false, &[]);
-        assert!(compact.contains("[2-11]: function pipeline"));
+        assert!(compact.contains("[2..11]: function pipeline"));
         assert!(
             compact.contains("5:     .sort((a, b) => a - b);"),
             "{compact}"
@@ -7079,6 +8707,66 @@ mod tests {
                 (2, 5)
             );
         }
+        // Two sites can share one display window without inheriting each
+        // other's source obligations, including display-only bridge rows.
+        let path = dir.path().join("separate.ts");
+        let mut source = String::from("function owner() {\n");
+        for line in 2..=26 {
+            if line == 8 { source.push('\n'); }
+            else if [9, 18].contains(&line) { source.push_str("  Needle(1);\n"); }
+            else { let _ = writeln!(source, "  const value{line} = {line};"); }
+        }
+        source.push_str("  return value26;\n}\n");
+        std::fs::write(&path, &source).unwrap();
+        let matches = callers::find_callers_batch(&HashSet::from(["Needle".into()]), &path,
+            &crate::index::bloom::BloomFilterCache::new(), None, 100).unwrap();
+        let callers = matches.iter().map(|(_, caller)| caller).collect::<Vec<_>>();
+        assert_eq!(callers.len(), 2);
+        let mut syntax = scope::RenderScopeCache::default();
+        let selections = callers.iter().map(|caller| select_caller_context(caller, false, &mut syntax)).collect::<Vec<_>>();
+        let (_, rows, _) = render_caller_context(&callers, &selections, None, false, &[], false, &mut syntax);
+        for bridge in [13, 14] {
+            assert!(rows.iter().any(|row| row.line == bridge), "merged display keeps bridge {bridge}");
+            assert!(selections.iter().all(|selection| !selection.required.contains(&(path.clone(), bridge))),
+                "a display bridge cannot become either site's obligation");
+        }
+        let first = callers.iter().position(|caller| caller.line == 9).unwrap();
+        assert!(selections[first].required.contains(&(path.clone(), 8)), "coherent blank rows remain required");
+        assert!(!selections[first].required.contains(&(path.clone(), 18)), "separate sites retain separate requirements");
+        assert!(!selections[first].required.contains(&(path.clone(), 27)), "ordinary context is not a mandatory whole body");
+        let (_, minimum, _) = render_caller_context(&[callers[first]], &selections[first..=first],
+            None, false, &[], true, &mut syntax);
+        assert!(selections[first].required.iter().any(|(_, line)| !minimum.iter().any(|row| row.line == *line)),
+            "the minimum record cannot redefine coherent completion");
+        let mut oversized = callers[first].clone();
+        oversized.content = Arc::new(source.replace("const value11 = 11;", &format!("const value11 = '{}';", "x".repeat(1100))));
+        let selection = select_caller_context(&oversized, false, &mut syntax);
+        assert!(selection.required.contains(&(path.clone(), 27)), "unavailable coherent context retains its owner obligation");
+        let (_, rows, _) = render_caller_context(&[&oversized], std::slice::from_ref(&selection),
+            None, false, &[], false, &mut syntax);
+        assert!(rows.is_empty(), "source safeguards must withhold the oversized coherent context");
+        let (_, rows, _) = render_caller_context(&[&oversized], &[selection], None, false, &[], true, &mut syntax);
+        assert!(rows.iter().any(|row| row.line == 9), "an affordable minimum record does not erase the withheld owner obligation");
+        // A complete statement can start on the declaration's physical row.
+        // Sharing that row must not discard the rest of the selected statement.
+        let path = dir.path().join("overlapping.ts");
+        let mut source = String::from("function overlapping() { if (ready) {\n");
+        for line in 2..=22 {
+            if line == 5 { source.push_str("  Needle(1);\n"); }
+            else { let _ = writeln!(source, "  const value{line} = {line};"); }
+        }
+        source.push_str("  }\n  return ready;\n}\n");
+        std::fs::write(&path, &source).unwrap();
+        let matches = callers::find_callers_batch(&HashSet::from(["Needle".into()]), &path,
+            &crate::index::bloom::BloomFilterCache::new(), None, 100).unwrap();
+        let caller = &matches[0].1;
+        let selection = select_caller_context(caller, false, &mut syntax);
+        assert!(selection.regions.iter().skip(1).any(|region| region.start == 1 && region.end == 23));
+        let (_, rows, _) = render_caller_context(&[caller], std::slice::from_ref(&selection),
+            None, false, &[], false, &mut syntax);
+        assert!(selection.required.iter().all(|(_, line)| rows.iter().any(|row| row.line == *line)),
+            "the complete statement survives its overlap with the signature");
+        assert!(!selection.required.contains(&(path, 24)), "a coherent statement is not a mandatory whole operation");
     }
 
     #[test]
@@ -7122,9 +8810,9 @@ mod tests {
             }
             let fitted = dispatch_read_only("pi_nav_search", &serde_json::json!({"renderRanked":origin,
                 "rankedRenderAllowance":1200}), &native, &context).unwrap();
-            for page in [&first, &fitted] {
+            for (page, allowance) in [(&first, 4_000), (&fitted, 1_200)] {
                 assert!(page.text.contains("whole recovery context withheld"), "{safeguard}: {}", page.text);
-                assert!(page.text.contains(&format!("{}:{start}-{end}", path.display())), "{}", page.text);
+                assert!(page.text.contains(&format!("{}:{start}..{end}", path.display())), "{}", page.text);
                 assert!(page.text.contains("read({path:"), "{}", page.text);
                 assert!(page.text.contains("return this.ready;"), "usable sibling lost: {}", page.text);
                 assert!(!page.text.contains("UNRELATED_SIBLING_SENTINEL"));
@@ -7134,15 +8822,22 @@ mod tests {
                     assert!(!(start..=end).contains(&line), "withheld body received source authority");
                     assert_eq!(row["text"], input[line as usize - 1]);
                 }
-                let cursor = page.structured["data"]["cursor"].as_str().unwrap();
-                let pending = native.session.get_ranked_cursor(cursor).unwrap();
-                assert!(!pending.progress.complete.contains(&key), "caption completed recovery group");
-                let refused = dispatch_read_only("pi_nav_search", &serde_json::json!({"cursor":cursor}), &native, &context);
-                assert!(refused.is_err(), "nonprogress must refuse, not return another public cursor");
-                let private = dispatch_read_only("pi_nav_search", &serde_json::json!({"renderRanked":cursor}), &native, &context).unwrap();
-                assert!(private.ranked_render_unavailable.is_some());
-                assert!(private.structured["data"]["cursor"].is_null());
-                assert_eq!(private.structured["data"]["sourceRows"], serde_json::json!([]));
+                // The current gate rejects a predicted no-progress page before
+                // advertising a public cursor; useful source and its private
+                // retained origin remain available despite withheld context.
+                assert!(page.structured["data"]["cursor"].is_null(), "nonprogress must not advertise another public cursor: {}", page.text);
+                assert!(page.structured["data"]["remainingGroups"].as_u64().unwrap() > 0);
+                assert_eq!(page.structured["completeness"]["complete"], false);
+                assert!(page.ranked_render_unavailable.is_none(), "a useful partial page is not a whole-render refusal");
+                assert_eq!(page.ranked_render_cursor.as_ref(), Some(origin));
+                let composed = format_ranked_with_allowance(retained.evidence.collection.result(), &OutlineCache::new(),
+                    retained.evidence.collection.lanes(), None, allowance).unwrap();
+                assert!(!composed.receipt.complete.contains(&key), "caption completed recovery group");
+                assert!(required.iter().all(|row| composed.receipt.source_requirements(&key).any(|known| known == row)),
+                    "source safeguards must retain the whole owner's obligation");
+                assert!(!composed.receipt.rows.get(&key).is_some_and(|rows| rows.iter().any(|fact| matches!(fact,
+                    continuation::Delivery::Fulfilled(continuation::Obligation::Source((_, line))) if (start..=end).contains(line)))),
+                    "a withheld operation cannot earn source credit");
             }
         }
     }
@@ -7157,13 +8852,31 @@ mod tests {
             "whole owner exceeds the 4000-token whole-card safeguard",
         );
         assert!(
-            caption.contains("whole recovery context withheld: /tmp/a\"b\\c.ts:7-12"),
+            caption.contains("whole recovery context withheld: /tmp/a\"b\\c.ts:7..12"),
             "{caption}"
         );
         assert!(
-            caption.contains("Exact source: read({path: \"/tmp/a\\\"b\\\\c.ts:7-12\"})"),
+            caption.contains("Exact source: read({path: \"/tmp/a\\\"b\\\\c.ts:7..12\"})"),
             "{caption}"
         );
+    }
+
+    #[test]
+    fn requested_test_caller_without_immediate_identity_withholds_assertion_context() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("case.test.ts");
+        let source = "test('one', () => {\n  Wanted();\n  assert.equal(true, true);\n});\n";
+        std::fs::write(&path, source).unwrap();
+        let caller = callers::CallerMatch { path: path.clone(), line: 2,
+            calling_function: "<anonymous>".into(), call_text: "Wanted();".into(),
+            caller_range: Some((1, 4)), content: Arc::new(source.into()), site: None };
+        let (caption, rows, withheld) = caller_lane_block_progress(&[&caller], None, true, &[], false,
+            &mut scope::RenderScopeCache::default());
+        assert!(withheld && rows.is_empty());
+        assert!(caption.contains("line 2") && caption.contains("immediate callable byte identity not established"), "{caption}");
+        assert!(caption.contains(&format!("Exact source: read({{path: \"{}:1..4\"}})", path.display())), "{caption}");
+        assert!(!caption.contains("assert.equal"), "{caption}");
+        assert_eq!(select_caller_context(&caller, true, &mut scope::RenderScopeCache::default()).required.len(), 4);
     }
 
     #[test]
@@ -7303,6 +9016,221 @@ mod tests {
     }
 
     #[test]
+    fn focused_callee_context_includes_real_clean_path_operation() {
+        use crate::dispatch::{dispatch_read_only, NativeSession, OperationContext, ReadFormat};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("path-resolve.ts");
+        let source = include_str!("../../../../src/core/path-resolve.ts");
+        std::fs::write(&path, source).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        for query in ["resolvePath", "How does resolvePath handle an initial @ prefix?"] {
+            let args = serde_json::json!({
+                "query":query, "kind":"symbol", "case":"smart", "scope":root,
+                "visibility":"project", "expand":2, "retainRankedRender":true,
+                "focus":{"target":format!("{}::resolvePath", path.display()), "evidence":["callees"]}
+            });
+            let output = dispatch_read_only("pi_nav_search", &args, &native, &context).unwrap();
+            let operation = source.lines().nth(10).unwrap();
+            assert!(operation.contains("cleanPath("), "expected expandTilde cleanPath call: {operation}");
+            assert!(output.text.contains(&format!("11: {operation}")), "{query}: {}", output.text);
+            let rows = output.structured["data"]["sourceRows"].as_array().unwrap();
+            assert!(rows.iter().any(|row| row["line"] == 11 && row["text"] == operation));
+            let identities = rows.iter().map(|row| (row["path"].as_str().unwrap(), row["line"].as_u64().unwrap())).collect::<HashSet<_>>();
+            assert_eq!(identities.len(), rows.len());
+        }
+    }
+
+    #[test]
+    fn focused_callee_context_preserves_rust_and_go_rationale_comments() {
+        use crate::dispatch::{dispatch_read_only, NativeSession, OperationContext, ReadFormat};
+        let mut missing = Vec::new();
+        for (file, source, comment_line, operation) in [
+            ("paths.rs", "/// A leading @ escapes shell interpolation; a second @ belongs to the path.\nfn clean_path(input: &str) -> &str {\n  input.strip_prefix('@').unwrap_or(input)\n}\npub fn resolve_path(input: &str) -> &str { clean_path(input) }\n", 1, "input.strip_prefix('@').unwrap_or(input)"),
+            ("paths.go", "package paths\n// A leading @ escapes shell interpolation; a second @ belongs to the path.\nfunc clean_path(input string) string {\n  if len(input) > 0 && input[0] == '@' { return input[1:] }\n  return input\n}\nfunc resolve_path(input string) string { return clean_path(input) }\n", 2, "return input[1:]"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let path = root.join(file);
+            std::fs::write(&path, source).unwrap();
+            let native = NativeSession::new(&root, false).unwrap();
+            let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+            let output = dispatch_read_only("pi_nav_search", &serde_json::json!({
+                "query":"resolve_path", "kind":"symbol", "scope":root, "retainRankedRender":true,
+                "focus":{"target":format!("{}::resolve_path", path.display()), "evidence":["callees"]}
+            }), &native, &context).unwrap();
+            assert!(output.text.contains(operation), "the operation must remain visible: {}", output.text);
+            let comment = source.lines().nth(comment_line - 1).unwrap();
+            let rows = output.structured["data"]["sourceRows"].as_array().unwrap();
+            if !output.text.contains(comment) || !rows.iter().any(|row| row["line"] == comment_line && row["text"] == comment) {
+                missing.push(format!("{file}: missing certified rationale row {comment_line}\n{}", output.text));
+            }
+            assert!(output.text.contains("binding unverified"), "comment ownership must not upgrade binding certainty");
+            let identities = rows.iter().map(|row| (row["path"].as_str().unwrap(), row["line"].as_u64().unwrap())).collect::<HashSet<_>>();
+            assert_eq!(identities.len(), rows.len());
+        }
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn focused_callee_comment_handoff_includes_the_withheld_rationale() {
+        use crate::dispatch::{dispatch_read_only, NativeSession, OperationContext, ReadFormat};
+        for (file, source) in [
+            ("paths.rs", format!("/// Rationale exceeds a source-row safeguard: {}\nfn clean_path(input: &str) -> &str {{\n  input.strip_prefix('@').unwrap_or(input)\n}}\npub fn resolve_path(input: &str) -> &str {{ clean_path(input) }}\n", "x".repeat(1100))),
+            ("paths.ts", format!("/** Rationale exceeds a source-row safeguard: {} */\nfunction clean_path(input: string) {{\n  return input.startsWith('@') ? input.slice(1) : input;\n}}\nexport function resolve_path(input: string) {{ return clean_path(input); }}\n", "x".repeat(1100))),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let path = root.join(file);
+            std::fs::write(&path, source).unwrap();
+            let native = NativeSession::new(&root, false).unwrap();
+            let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+            let output = dispatch_read_only("pi_nav_search", &serde_json::json!({
+                "query":"resolve_path", "kind":"symbol", "scope":root, "retainRankedRender":true,
+                "focus":{"target":format!("{}::resolve_path", path.display()), "evidence":["callees"]}
+            }), &native, &context).unwrap();
+            assert!(output.text.contains("callee form limited") || output.text.contains("callee context unavailable"), "{}", output.text);
+            assert!(output.text.contains(&format!("{file}:1..4")), "the exact read must include the missing rationale, not just the declaration: {}", output.text);
+            assert!(!output.structured["data"]["sourceRows"].as_array().unwrap().iter().any(|row| row["line"] == 1), "a read handoff is not displayed-source authority");
+            if file == "paths.ts" {
+                let retained = native.session.get_ranked_cursor(output.ranked_render_cursor.as_ref().unwrap()).unwrap();
+                let collection = &retained.evidence.collection;
+                let groups = requested_context_handoffs(collection.result(), collection.lanes(), &continuation::Progress::default(), false);
+                assert!(groups.iter().flatten().any(|handoff| handoff.source.as_ref().is_some_and(|(file, start, end)| file == &path && *start == 1 && *end == 4)),
+                    "compact selectors must retain the same comment-inclusive range as full captions");
+            }
+        }
+    }
+
+    #[test]
+    fn focused_callee_context_retains_affordable_larger_operation() {
+        use crate::dispatch::{dispatch_read_only, NativeSession, OperationContext, ReadFormat};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("source.ts");
+        let source = "function larger(input, fallback) {\n  if (typeof input !== 'string') {\n    throw new TypeError('path must be a string');\n  }\n  const original = input;\n  const cleaned = input.startsWith('@') ? input.slice(1) : input;\n  let normalized;\n  try {\n    normalized = cleaned.normalize();\n  } catch (error) {\n    if (!fallback) {\n      throw error;\n    }\n    normalized = fallback;\n  }\n  if (!normalized) {\n    return { path: original, changed: false };\n  }\n  return { path: normalized, changed: normalized !== original };\n}\nfunction independent(input) {\n  return input + 1;\n}\nfunction Target(input) { return larger(input, '.') + independent(input); }\n";
+        std::fs::write(&path, &source).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let args = serde_json::json!({"query":"Target", "kind":"symbol", "case":"smart", "scope":root,
+            "visibility":"project", "expand":2, "retainRankedRender":true,
+            "focus":{"target":format!("{}::Target", path.display()), "evidence":["callees"]}});
+        let output = dispatch_read_only("pi_nav_search", &args, &native, &context).unwrap();
+        assert!(source.lines().take_while(|line| !line.starts_with("function independent")).count() > 15);
+        for operation in ["const original = input;", "if (!fallback)", "throw error;", "return { path: normalized, changed: normalized !== original };"] {
+            assert!(output.text.contains(operation), "missing coherent operation {operation}: {}", output.text);
+        }
+        assert!(output.text.contains("return input + 1;"));
+        assert_eq!(output.structured["data"]["remainingGroups"], 0, "an affordable larger operation is not unsupported: {}", output.text);
+        // Complete source already shown elsewhere on the page is evidence,
+        // even when this owner is too large for the compact-operation form.
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        let candidate = &bundle.get(target).unwrap().connections.iter().find(|connection| connection.site.name == "larger").unwrap().candidates[0];
+        let covered = source.lines().take(candidate.end_line as usize).enumerate().map(|(index, text)| RenderedSourceRow {
+            path: path.clone(), line: index as u32 + 1, text: text.into(),
+        }).collect::<Vec<_>>();
+        let mut syntax = scope::RenderScopeCache::default();
+        let (text, added) = callee_lane_block_cached(candidate, &result, &covered.iter().collect::<Vec<_>>(), &mut syntax, true).unwrap();
+        assert!(added.is_empty());
+        assert!(!text.contains("callee context pending"), "actual row coverage is not a function-level guess: {text}");
+        assert_eq!(callee_requirements_cached(candidate, &result, &mut syntax, true).len(), candidate.end_line as usize);
+    }
+
+    #[test]
+    fn focused_callee_context_unions_comments_and_already_displayed_rows() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("source.ts");
+        let source = "// Preserve the original input when normalization fails.\nfunction normalize(input) {\n  if (!input) return input;\n  const original = input;\n  try {\n    const result = input.trim();\n    return result;\n  } catch {\n    return original;\n  }\n}\nfunction Target(input) { return normalize(input); }\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callees".into()]);
+        let candidate = &bundle.get(target).unwrap().connections.iter().find(|connection| connection.site.name == "normalize").unwrap().candidates[0];
+        let mut syntax = scope::RenderScopeCache::default();
+        let signature = RenderedSourceRow { path: path.clone(), line: 2, text: source.lines().nth(1).unwrap().into() };
+        let (text, added) = callee_lane_block_cached(candidate, &result, &[&signature], &mut syntax, true).unwrap();
+        assert!(text.contains("signature displayed above"), "{text}");
+        assert!(text.contains("1: // Preserve the original input"), "{text}");
+        assert!(!added.iter().any(|row| row.line == 2));
+        for line in 3..=11 { assert!(added.iter().any(|row| row.line == line), "missing operation row {line}: {text}"); }
+        let mut covered = vec![signature];
+        covered.extend(added);
+        let (text, added) = callee_lane_block_cached(candidate, &result, &covered.iter().collect::<Vec<_>>(), &mut syntax, true).unwrap();
+        assert!(added.is_empty(), "same-page source must be unioned: {text}");
+        let required = callee_requirements_cached(candidate, &result, &mut syntax, true);
+        assert_eq!(required.len(), 11, "comments and complete coherent operation own completion");
+        let mut output = String::new();
+        let mut receipt = continuation::Progress::default();
+        append_ranked_lanes(&mut output, &mut covered, &result, target, &bundle, None, 2000, None, &mut receipt, &mut syntax);
+        assert!(bundle.group_keys(target).iter().all(|key| receipt.complete.contains(key)), "already-covered source must still complete the relationship: {output}");
+    }
+
+    #[test]
+    fn focused_callee_context_pressure_keeps_independent_evidence_and_continues() {
+        use crate::dispatch::{dispatch_read_only, NativeSession, OperationContext, ReadFormat};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("source.ts");
+        let mut source = String::from("/**\n");
+        for _ in 0..12 { writeln!(source, " * {}", "An authored failure and ownership contract. ".repeat(8)).unwrap(); }
+        source.push_str(" */\nfunction expensive(input) {\n  return input.trim();\n}\nfunction independent(input) {\n  return input + 1;\n}\nfunction Target(input) { return expensive(input) + independent(input); }\n");
+        std::fs::write(&path, &source).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let args = serde_json::json!({"query":"Target", "kind":"symbol", "case":"smart", "scope":root,
+            "visibility":"project", "expand":2, "retainRankedRender":true,
+            "focus":{"target":format!("{}::Target", path.display()), "evidence":["callees"]}});
+        let initial = dispatch_read_only("pi_nav_search", &args, &native, &context).unwrap();
+        let origin = initial.ranked_render_cursor.as_ref().unwrap();
+        let refit = serde_json::json!({"renderRanked":origin,"rankedRenderAllowance":450});
+        let first = dispatch_read_only("pi_nav_search", &refit, &native, &context).unwrap();
+        assert!(first.text.contains("return input + 1;"), "independent affordable operation must survive: {}", first.text);
+        assert!(!first.text.contains("return input.trim();"), "this operation and its comments exceed the allowance: {}", first.text);
+        assert!(first.text.contains("function expensive(input)"), "retain an affordable minimum: {}", first.text);
+        assert!(first.text.contains("header-only form"), "{}", first.text);
+        assert!(first.structured["data"]["remainingGroups"].as_u64().unwrap() > 0);
+        let cursor = first.structured["data"]["cursor"].as_str().expect("undelivered context must remain pageable");
+        let retained = native.session.get_ranked_cursor(cursor).unwrap();
+        assert!(!retained.progress.complete.contains(&continuation::GroupKey::Lane(
+            lanes::target_key(exact_primary_definition(retained.evidence.collection.result()).unwrap()), "connections", 0)), "signature is not rich context");
+        let next = dispatch_read_only("pi_nav_search", &serde_json::json!({"cursor":cursor}), &native, &context).unwrap();
+        assert!(next.text.contains("return input.trim();"), "{}", next.text);
+        assert!(next.text.contains("An authored failure and ownership contract."));
+        assert_eq!(next.structured["data"]["remainingGroups"], 0, "{}", next.text);
+        // The prepared-definition carrier uses the same context and receipt
+        // owner; this is a renderer seam test, not indexed collection proof.
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let live = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        let definitions = live.get(target).unwrap().connections.iter().flat_map(|connection| connection.candidates.iter().cloned()).collect();
+        let mut prepared = lanes::LaneBundle::from_prepared(target,
+            lanes::SymbolLanes { callees: definitions, ..Default::default() }, "function".into(), None);
+        prepared.focus(&["callees".into()]);
+        let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        let mut syntax = scope::RenderScopeCache::default();
+        append_ranked_lanes(&mut text, &mut rows, &result, target, &prepared, None, 450, None, &mut receipt, &mut syntax);
+        assert!(text.contains("function expensive(input)") && text.contains("header-only form"), "{text}");
+        assert!(text.contains("return input + 1;") && !text.contains("return input.trim();"), "{text}");
+        let pending = continuation::GroupKey::Lane(lanes::target_key(target), "callees", 0);
+        assert!(!receipt.complete.contains(&pending));
+        let (mut next_text, mut next_rows, mut next_receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        append_ranked_lanes(&mut next_text, &mut next_rows, &result, target, &prepared, None, 3000, Some(&receipt), &mut next_receipt, &mut syntax);
+        assert!(next_text.contains("return input.trim();"), "{next_text}");
+        assert!(next_receipt.complete.contains(&pending));
+    }
+
+    #[test]
     fn connected_pressure_preserves_consequence_before_breadth_and_advances_retained_groups() {
         use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
         let directory = tempfile::tempdir().unwrap();
@@ -7353,7 +9281,7 @@ mod tests {
                 assert!(rendered.text.contains("entry.deadline < now"), "{mode}: {}", rendered.text);
                 assert!(rendered.text.contains("return records.get(key)"), "{mode}: {}", rendered.text);
                 assert!(rendered.text.contains("function recordRemoval"), "{mode}: {}", rendered.text);
-                assert_eq!(rendered.text.matches("lookup [2-5]: call \"prune(records)\" at 3:3").count(), 1, "{}", rendered.text);
+                assert_eq!(rendered.text.matches("lookup [2..5]: call \"prune\" at 3:3 — source shown").count(), 1, "{}", rendered.text);
                 if mode == "discovery" {
                     assert!(rendered.text.contains("function sweep"), "{}", rendered.text);
                     assert!(rendered.text.contains("return count + 1"), "{}", rendered.text);
@@ -7372,8 +9300,79 @@ mod tests {
                 assert!(!rendered.source_rows.iter().any(|row| row.path == caller_path && row.line == 85));
                 let next = format_ranked_with_allowance(&current, &cache, Some(&connected), Some(&rendered.receipt), allowance).unwrap();
                 assert!(next.receipt.complete.iter().any(|key| !rendered.receipt.complete.contains(key)), "retained page must advance: {}", next.text);
-                assert!(!next.text.contains("lookup [2-5]: call"), "completed caller repeated: {}", next.text);
+                assert!(!next.text.contains("lookup [2..5]: call"), "completed caller repeated: {}", next.text);
             }
+        }
+    }
+
+    #[test]
+    fn fuzzy_connections_heading_tracks_adjacent_target_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let alpha_path = root.join("alpha.ts");
+        let beta_path = root.join("beta.ts");
+        std::fs::write(&alpha_path, "export function Alpha() { return 1; }\n").unwrap();
+        std::fs::write(&beta_path, "export function Beta() { return 2; }\n").unwrap();
+        let mut result = symbol::search("Alpha", &root, None, None, false).unwrap();
+        result.matches.retain(|matched| matched.is_definition);
+        let alpha = exact_primary_definition(&result).unwrap().clone();
+        let other = symbol::search("Beta", &root, None, None, false).unwrap();
+        let beta = exact_primary_definition(&other).unwrap().clone();
+        result.query = "Alpha|Beta".into();
+
+        let mut alpha_evidence = lanes::SymbolLanes::default();
+        alpha_evidence.connection_notes.push("alpha breadth annotation".into());
+        let alpha_bundle = lanes::LaneBundle::from_prepared(&alpha, alpha_evidence, "function".into(), None);
+        let beta_evidence = lanes::SymbolLanes::default();
+        let beta_bundle = lanes::LaneBundle::from_prepared(&beta, beta_evidence, "function".into(), None);
+        let cache = OutlineCache::new();
+
+        let one = format_fuzzy_result_typed(&result, &cache, None, Some(&alpha_bundle)).unwrap();
+        let blocks = one.text.split("\n\nconnections for ").skip(1).collect::<Vec<_>>();
+        assert_eq!(blocks.len(), 1, "{}", one.text);
+        assert!(blocks[0].contains("callers: no additional call candidate"), "{}", one.text);
+        assert!(blocks[0].contains("alpha breadth annotation"), "{}", one.text);
+
+        result.matches.push(beta);
+        let both = lanes::LaneBundle::from_prepared_cards(vec![alpha_bundle, beta_bundle]);
+        let many = format_fuzzy_result_typed(&result, &cache, None, Some(&both)).unwrap();
+        let blocks = many.text.split("\n\nconnections for ").skip(1).collect::<Vec<_>>();
+        assert_eq!(blocks.len(), 3, "{}", many.text);
+        assert!(blocks[0].starts_with("Alpha — alpha.ts:"), "{}", many.text);
+        assert!(blocks[0].contains("callers: no additional call candidate"), "{}", many.text);
+        assert!(!blocks[0].contains("alpha breadth annotation"), "{}", many.text);
+        assert!(blocks[1].starts_with("Beta — beta.ts:"), "{}", many.text);
+        assert!(blocks[1].contains("callers: no additional call candidate"), "{}", many.text);
+        assert!(!blocks[1].contains("alpha breadth annotation"), "{}", many.text);
+        assert!(blocks[2].starts_with("Alpha — alpha.ts:"), "{}", many.text);
+        assert!(blocks[2].contains("alpha breadth annotation"), "{}", many.text);
+    }
+
+    #[test]
+    fn ranked_render_shares_one_parse_across_same_source_cards_and_refits() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("shared.ts");
+        std::fs::write(&path, "export function Alpha() { return 1; }\nexport function Beta() { return Alpha(); }\n").unwrap();
+        let mut result = symbol::search("Alpha", &root, None, None, false).unwrap();
+        result.matches.retain(|matched| matched.is_definition);
+        let alpha = exact_primary_definition(&result).unwrap().clone();
+        let alpha_lane = lanes::LaneBundle::from_prepared(&alpha, lanes::SymbolLanes::default(), "function".into(), None);
+        let outline = OutlineCache::new();
+        let exact = format_exact_ranked_card_with_allowance(&result, &outline, None, Some(&alpha_lane), 4000).unwrap();
+        assert!(exact.source_rows.iter().any(|row| row.path == path && row.line == 1));
+        let other = symbol::search("Beta", &root, None, None, false).unwrap();
+        let beta = exact_primary_definition(&other).unwrap().clone();
+        let beta_lane = lanes::LaneBundle::from_prepared(&beta, lanes::SymbolLanes::default(), "function".into(), None);
+        result.matches.push(beta);
+        result.query = "Alpha|Beta".into();
+        let lanes = lanes::LaneBundle::from_prepared_cards(vec![alpha_lane, beta_lane]);
+        for allowance in [4000, 3000] {
+            let mut syntax = scope::RenderScopeCache::default();
+            let rendered = format_fuzzy_cards_cached(&result, &outline, None, Some(&lanes), None, None, allowance, &mut syntax).unwrap();
+            assert!(rendered.source_rows.iter().any(|row| row.path == path && row.line == 1), "{}", rendered.text);
+            assert!(rendered.source_rows.iter().any(|row| row.path == path && row.line == 2), "{}", rendered.text);
+            assert_eq!(syntax.parse_attempts(), 1, "both declarations and their lanes share one render-local source tree");
         }
     }
 
@@ -7412,10 +9411,11 @@ mod tests {
             let bundle = lanes::LaneBundle::from_prepared(target, evidence.clone(), "function".into(), None);
             let (mut text, mut rows, mut receipt, mut tail) =
                 (String::new(), Vec::new(), continuation::Progress::default(), None);
+            let mut syntax = scope::RenderScopeCache::default();
             append_ranked_lane_pass(&mut text, &mut rows, &result, target, &bundle, None,
-                4000, None, &mut receipt, true, &mut tail, &mut Vec::new());
-            assert!(text.contains("call \"sink(value)\""));
-            assert!(!text.contains("call \"value.len()\""), "representative order changed");
+                4000, None, &mut receipt, true, &mut tail, &mut Vec::new(), &mut syntax, false);
+            assert!(text.contains("call \"sink\" at 4:5 — source shown"));
+            assert!(!text.contains("call \"len\" at"), "representative order changed");
             if change == "external-section" { text.push_str("\n\nintervening section: unrelated context\n"); }
             for connection in evidence.connections.iter_mut().filter(|connection| connection.candidates.is_empty()) {
                 match change {
@@ -7430,10 +9430,13 @@ mod tests {
             let next = lanes::LaneBundle::from_prepared(&next_target, evidence, "function".into(), None);
             let prior = receipt.clone();
             append_ranked_lane_pass(&mut text, &mut rows, &result, &next_target, &next, None,
-                4000, Some(&prior), &mut receipt, false, &mut tail, &mut Vec::new());
-            assert_eq!(text.matches("call evidence —").count(), if change == "none" { 1 } else { 2 }, "{change}: {text}");
-            assert!(text.contains("call \"value.len()\""), "{change}: {text}");
-            assert!(text.contains("call \"value.clear()\""), "{change}: {text}");
+                4000, Some(&prior), &mut receipt, false, &mut tail, &mut Vec::new(), &mut syntax, false);
+            assert_eq!(text.matches("call evidence —").count(), if change == "none" || change == "basis" { 1 } else { 2 }, "{change}: {text}");
+            if change == "basis" {
+                assert!(text.contains("    other candidate basis; binding unverified\n"), "{change}: {text}");
+            }
+            assert!(text.contains("call \"len\" at 2:5 — source shown"), "{change}: {text}");
+            assert!(text.contains("call \"clear\" at 3:5 — source shown"), "{change}: {text}");
             if change == "callee-file" {
                 assert_eq!(text.matches(&format!("  {}:\n", rel(&path, &result.scope))).count(), 2, "{text}");
             }
@@ -7502,7 +9505,7 @@ mod tests {
             let bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
             let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
             append_ranked_lane_pass(&mut text, &mut rows, &result, target, &bundle, None,
-                300, None, &mut receipt, true, &mut None, &mut Vec::new());
+                300, None, &mut receipt, true, &mut None, &mut Vec::new(), &mut scope::RenderScopeCache::default(), false);
             assert!(rows.iter().any(|row| row.path == good_path && row.line == 1), "{facet}/{failure}: {text}");
             if facet == "callers" { assert!(text.contains("return 42"), "{failure}: {text}"); }
             assert!(!receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(target), facet, 0)));
@@ -7511,11 +9514,776 @@ mod tests {
     }
 
     #[test]
+    fn deferred_shared_callee_completes_prior_roles_without_locator_only_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("target.ts");
+        let source = "function Target(value: number) {\n  shared(value); shared(value);\n  small(value);\n  impossible(value);\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("Target", &path, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let mut shared = "function shared(value: number) {\n".to_string();
+        for index in 0..100 { writeln!(shared, "  value = ((value + {index}) ^ 17) >>> 0;").unwrap(); }
+        shared.push_str("  return value;\n}\n");
+        let definitions = [("shared", shared), ("small", "function small(value: number) {\n  return value + 1;\n}\n".to_string()),
+            ("impossible", format!("function impossible(value: number) {{\n  return '{}';\n}}\n", "x".repeat(1100)))];
+        let calls = callers::find_callers_treesitter_batch(&path,
+            &definitions.iter().map(|(name, _)| (*name).to_string()).collect(),
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), source, crate::types::Lang::TypeScript);
+        let mut evidence = lanes::SymbolLanes::default();
+        for (name, content) in &definitions {
+            let file = root.join(format!("{name}.ts"));
+            std::fs::write(&file, content).unwrap(); result.sources.read_text(&file).unwrap();
+            for (_, caller) in calls.iter().filter(|(called, _)| called == name) {
+                evidence.connections.push(callees::CallConnection { path: path.clone(), site: caller.site.clone().unwrap(),
+                    origin: "direct origin", basis: "binding unverified", candidates: vec![callees::DeclarationCandidate {
+                        file: file.clone(), name: (*name).into(), start_line: 1, end_line: content.lines().count() as u32,
+                        signature: None, declaration: None }] });
+            }
+        }
+        let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        bundle.focus(&["callees".into()]);
+        let page = |allowance, prior: Option<&continuation::Progress>| {
+            let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+            append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle, None, allowance, prior, &mut receipt,
+                &mut scope::RenderScopeCache::default());
+            (text, rows, receipt)
+        };
+        let (first, _, prior) = page(700, None);
+        let key = |index| continuation::GroupKey::Lane(lanes::target_key(target), "connections", index);
+        for index in [0, 1] {
+            assert!(prior.required.contains_key(&key(index)), "both source roles must really be represented: {first}");
+            assert!(!prior.complete.contains(&key(index)), "both shared operations must really be deferred: {first}");
+        }
+        assert!(prior.complete.contains(&key(2)), "independent coherent source must survive: {first}");
+        let (second, rows, next) = page(4000, Some(&prior));
+        assert!(next.complete.contains(&key(0)) && next.complete.contains(&key(1)), "{second}");
+        assert!(!next.complete.contains(&key(3)));
+        assert_eq!(second.matches("call \"shared\" at 2:3 — source shown").count(), 1, "a prior role can complete from genuinely shared new source, without another locator: {second}");
+        assert!(rows.iter().any(|row| row.path == root.join("shared.ts") && row.text.contains("return value;")));
+    }
+
+
+    #[test]
     fn representative_skips_unadmitted_callers() { assert_representative_skips_unadmitted("callers"); }
     #[test]
     fn representative_skips_unadmitted_callees() { assert_representative_skips_unadmitted("callees"); }
     #[test]
     fn representative_skips_unadmitted_connections() { assert_representative_skips_unadmitted("connections"); }
+
+    #[test]
+    fn deferred_callee_context_owns_cross_file_framing_and_shared_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let target_path = root.join("target.ts");
+        let foreign_path = root.join("foreign.ts");
+        let target_source = "function Target(value: number) {\n  Same(value);\n  Cross(value);\n  Same(value);\n}\nfunction Same(value: number) {\n  return value;\n}\n/** Local rationale. */\nfunction Cross(value: number) {\n  return value + 1;\n}\n";
+        let foreign_source = "/** Foreign rationale. */\nfunction Cross(value: number) {\n  return value + 2;\n}\n";
+        std::fs::write(&target_path, target_source).unwrap();
+        std::fs::write(&foreign_path, foreign_source).unwrap();
+        let result = symbol::search("Target", &target_path, None, None, false).unwrap();
+        result.sources.read_text(&foreign_path).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let calls = callers::find_callers_treesitter_batch(&target_path, &HashSet::from(["Same".into(), "Cross".into()]),
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), target_source, crate::types::Lang::TypeScript);
+        let candidate = |file: &PathBuf, name: &str, start_line, end_line| callees::DeclarationCandidate {
+            file: file.clone(), name: name.into(), start_line, end_line, signature: None, declaration: None,
+        };
+        let mut evidence = lanes::SymbolLanes::default();
+        for (name, line) in [("Same", 2), ("Cross", 3), ("Same", 4)] {
+            let candidates = if name == "Same" { vec![candidate(&target_path, name, 6, 8)] } else {
+                vec![candidate(&target_path, name, 10, 12), candidate(&foreign_path, name, 2, 4)]
+            };
+            evidence.connections.push(callees::CallConnection { path: target_path.clone(),
+                site: calls.iter().find(|(called, caller)| called == name && caller.line == line).unwrap().1.site.clone().unwrap(),
+                origin: "direct origin", basis: "same-name alternatives; binding unverified", candidates });
+        }
+        let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        bundle.focus(&["callees".into()]);
+        let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        let mut syntax = scope::RenderScopeCache::default();
+        append_ranked_lane_pass(&mut text, &mut rows, &result, target, &bundle, None, 4000, None,
+            &mut receipt, false, &mut None, &mut Vec::new(), &mut syntax, false);
+        let baseline = text.clone();
+        let baseline_rows = rows.clone();
+        assert_eq!(baseline.matches("call \"Same\" at ").count(), 2);
+        assert_eq!(baseline.matches("same-name alternatives; binding unverified").count(), 2,
+            "adjacent records must exercise shared basis framing before the cross-file reset");
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "connections", 1);
+        let connection = &bundle.get(target).unwrap().connections[1];
+        let required = receipt.required[&key].iter().cloned().collect::<Vec<_>>();
+        let prefix = format!("\ncandidate context — direct origin; role/binding above:\n  {}:\n", rel(&target_path, &result.scope));
+        let before = receipt.clone();
+        let (mut priced_text, mut priced_rows, mut priced_receipt) = (text.clone(), rows.clone(), receipt.clone());
+        assert!(admit_callee_candidate(&mut priced_text, &mut priced_rows, &mut priced_receipt, &key, 0, 2,
+            &connection.candidates[0], Some(connection), &prefix, &required, &result, true, true, false,
+            4000, 0, None, &mut syntax));
+        let exact_cost = estimate_tokens(priced_text.len() as u64);
+        assert!(!admit_callee_candidate(&mut text, &mut rows, &mut receipt, &key, 0, 2,
+            &connection.candidates[0], Some(connection), &prefix, &required, &result, true, true, false,
+            exact_cost - 1, 0, None, &mut syntax));
+        assert_eq!(text, baseline, "unpriced framing crossed the allowance");
+        assert_eq!(receipt, before, "rejected context earned progress");
+        assert_eq!(rows.len(), baseline_rows.len(), "rejected context earned source");
+        // Rejection before the FIRST form must not install any carrier promises.
+        let (mut empty_text, mut empty_rows, mut empty_receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        assert!(!admit_callee_candidate(&mut empty_text, &mut empty_rows, &mut empty_receipt, &key, 0, 2,
+            &connection.candidates[0], Some(connection), &prefix, &required, &result, true, true, true,
+            1, 0, None, &mut syntax));
+        assert!(empty_text.is_empty() && empty_rows.is_empty());
+        assert_eq!(empty_receipt, continuation::Progress::default());
+        assert!(admit_callee_candidate(&mut text, &mut rows, &mut receipt, &key, 0, 2,
+            &connection.candidates[0], Some(connection), &prefix, &required, &result, true, true, false,
+            exact_cost, 0, None, &mut syntax));
+        assert!(estimate_tokens(text.len() as u64) <= exact_cost);
+        assert!(!receipt.complete.contains(&key), "one coherent candidate cannot complete its carrier");
+        assert!(admit_callee_candidate(&mut text, &mut rows, &mut receipt, &key, 1, 2,
+            &connection.candidates[1], Some(connection), &prefix, &required, &result, true, true, false,
+            4000, 0, None, &mut syntax));
+        assert!(receipt.complete.contains(&key));
+        assert!(text.starts_with(&baseline), "candidate admission altered independent evidence");
+        for row in &baseline_rows { assert!(rows.iter().any(|next| next.path == row.path && next.line == row.line)); }
+        let mut current_path = None;
+        let mut visible = HashSet::new();
+        for line in text.lines() {
+            for path in [&target_path, &foreign_path] {
+                if line == format!("  {}:", rel(path, &result.scope)) { current_path = Some(path); }
+            }
+            let source = line.trim_start();
+            let number = source.split(':').next().unwrap().trim_start_matches('[').split("..").next().unwrap();
+            if let Ok(number) = number.parse::<u32>() {
+                let path = current_path.expect("source row lacks a file heading");
+                assert!(visible.insert((path.clone(), number)), "duplicate/shared source row");
+                let expected = result.sources.retained_text(path).unwrap();
+                assert_eq!(source.split_once(": ").unwrap().1, expected.lines().nth(number as usize - 1).unwrap(),
+                    "source text inherited the wrong file framing");
+            }
+        }
+        for path in [&target_path, &foreign_path] {
+            let line = if path == &target_path { 11 } else { 3 };
+            assert!(visible.contains(&(path.clone(), line)), "missing coherent context");
+        }
+        assert!(text.contains("Local rationale") && text.contains("Foreign rationale"));
+    }
+
+    #[test]
+    fn same_page_deferred_context_preserves_roles_without_repeating_admitted_qualification() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let target_path = root.join("target.ts");
+        let foreign_path = root.join("foreign.ts");
+        let target_source = "function Target(value: number) {\n  Same(value);\n  Cross(value);\n  Same(value);\n}\nfunction Same(value: number) {\n  return value;\n}\n/** Local negative-value guard. */\nfunction Cross(value: number) {\n  if (value < 0) {\n    return -1;\n  }\n  return value + 1;\n}\n";
+        let foreign_source = "/** Foreign zero-value guard. */\nfunction Cross(value: number) {\n  if (value === 0) {\n    return 2;\n  }\n  return value + 2;\n}\n";
+        std::fs::write(&target_path, target_source).unwrap();
+        std::fs::write(&foreign_path, foreign_source).unwrap();
+        let result = symbol::search("Target", &target_path, None, None, false).unwrap();
+        result.sources.read_text(&foreign_path).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let calls = callers::find_callers_treesitter_batch(&target_path, &HashSet::from(["Same".into(), "Cross".into()]),
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), target_source, crate::types::Lang::TypeScript);
+        let candidate = |file: &PathBuf, name: &str, start_line, end_line| callees::DeclarationCandidate {
+            file: file.clone(), name: name.into(), start_line, end_line, signature: None, declaration: None,
+        };
+        let mut evidence = lanes::SymbolLanes::default();
+        for (name, line, origin, basis) in [
+            ("Same", 2, "live first site", "same-file candidate; binding unverified"),
+            ("Cross", 3, "live alternatives", "live same-name candidates; binding unverified"),
+            ("Cross", 3, "prepared alternatives", "prepared same-name candidates; binding unverified"),
+            ("Same", 4, "live distinct site", "distinct call site; binding unverified"),
+        ] {
+            let candidates = if name == "Same" { vec![candidate(&target_path, name, 6, 8)] } else {
+                vec![candidate(&target_path, name, 10, 15), candidate(&foreign_path, name, 2, 7)]
+            };
+            evidence.connections.push(callees::CallConnection { path: target_path.clone(),
+                site: calls.iter().find(|(called, caller)| called == name && caller.line == line).unwrap().1.site.clone().unwrap(),
+                origin, basis, candidates });
+        }
+        let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        bundle.focus(&["callees".into()]);
+        let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        let mut syntax = scope::RenderScopeCache::default();
+        append_ranked_lane_pass(&mut text, &mut rows, &result, target, &bundle, None, 4000, None,
+            &mut receipt, false, &mut None, &mut Vec::new(), &mut syntax, false);
+        receipt.finish(&rows, None);
+        let baseline = text.clone();
+        let baseline_rows = rows.clone();
+        let before = receipt.clone();
+        let live = continuation::GroupKey::Lane(lanes::target_key(target), "connections", 1);
+        let prepared = continuation::GroupKey::Lane(lanes::target_key(target), "connections", 2);
+        let order = [live.clone(), prepared.clone()];
+        let cards = [(target, &bundle, String::new())];
+        for key in &order {
+            assert!(receipt.required.contains_key(key), "fixture must admit both current-page roles");
+            assert!(!receipt.complete.contains(key), "a candidate signature is not its guarded operation");
+        }
+        for qualification in ["live same-name candidates; binding unverified", "prepared same-name candidates; binding unverified"] {
+            assert_eq!(baseline.matches(qualification).count(), 1, "fixture must qualify each admitted role");
+        }
+        assert!(baseline.contains("call \"Cross\" at ") && baseline.contains("call \"Same\" at "));
+
+        // No room beyond the independently retained records: rejected bodies
+        // cannot add rows, upgrade requirements, or earn completion authority.
+        append_callee_contexts(&mut text, &mut rows, &mut receipt, &result, &cards,
+            false, &mut None, estimate_tokens(baseline.len() as u64), 0, None, &mut syntax, false);
+        assert_eq!(text, baseline, "rejected expansion changed admitted evidence");
+        assert_eq!(rows.iter().map(|row| (&row.path, row.line, &row.text)).collect::<Vec<_>>(),
+            baseline_rows.iter().map(|row| (&row.path, row.line, &row.text)).collect::<Vec<_>>(),
+            "rejected expansion earned displayed-row authority");
+        assert_eq!(receipt, before, "rejected expansion changed delivery authority");
+
+        append_callee_contexts(&mut text, &mut rows, &mut receipt, &result, &cards,
+            false, &mut None, 4000, 0, None, &mut syntax, false);
+        assert!(text.starts_with(&baseline), "expansion must not erase admitted roles or sites");
+        for key in &order { assert!(receipt.complete.contains(key), "shared source must satisfy each admitted role"); }
+        for row in &baseline_rows { assert!(rows.iter().any(|next| next.path == row.path && next.line == row.line)); }
+
+        let mut current_path = None;
+        let mut visible = HashSet::new();
+        for line in text.lines() {
+            for path in [&target_path, &foreign_path] {
+                if line == format!("  {}:", rel(path, &result.scope)) { current_path = Some(path); }
+            }
+            let source = line.trim_start();
+            let number = source.split(':').next().unwrap().trim_start_matches('[').split("..").next().unwrap();
+            if let Ok(number) = number.parse::<u32>() {
+                let path = current_path.expect("source row lacks current file framing");
+                assert!(visible.insert((path.clone(), number)), "same-page source row was repeated");
+                let expected = if path == &target_path { target_source } else { foreign_source };
+                assert_eq!(source.split_once(": ").unwrap().1, expected.lines().nth(number as usize - 1).unwrap(),
+                    "same-name candidates inherited each other's source");
+            }
+        }
+        // These expectations come from the fixture's independent source facts,
+        // not the renderer's own required-row calculation.
+        for line in [2, 3, 4, 9, 10, 11, 12, 13, 14, 15] {
+            assert!(visible.contains(&(target_path.clone(), line)), "local site/guard/result row {line} was lost");
+        }
+        for line in [1, 2, 3, 4, 5, 6, 7] {
+            assert!(visible.contains(&(foreign_path.clone(), line)), "foreign guard/result row {line} was lost");
+        }
+        assert!(text.contains("call evidence — live alternatives") && text.contains("call evidence — prepared alternatives"));
+        assert!(text.contains("Local negative-value guard") && text.contains("Foreign zero-value guard"));
+        // History can queue a candidate, but it cannot qualify its context on
+        // a new page. A rejected first proposal leaves all current state empty.
+        let (mut historical_text, mut historical_rows, mut historical_receipt) =
+            (String::new(), Vec::new(), continuation::Progress::default());
+        append_callee_contexts(&mut historical_text, &mut historical_rows, &mut historical_receipt,
+            &result, &cards, false, &mut None, 1, 0, Some(&before), &mut syntax, false);
+        assert!(historical_text.is_empty() && historical_rows.is_empty());
+        assert_eq!(historical_receipt, continuation::Progress::default());
+        append_callee_contexts(&mut historical_text, &mut historical_rows, &mut historical_receipt,
+            &result, &cards, false, &mut None, 4000, 0, Some(&before), &mut syntax, false);
+        for qualification in ["live same-name candidates; binding unverified", "prepared same-name candidates; binding unverified"] {
+            assert_eq!(historical_text.matches(qualification).count(), 1,
+                "history cannot supply qualification for a new page: {historical_text}");
+        }
+        assert!(historical_text.contains("call evidence — live alternatives")
+            && historical_text.contains("call evidence — prepared alternatives"));
+        assert!(historical_text.contains("Target [1..5]: call \"Cross\" at 3:3"));
+        for (path, line) in [(&target_path, 11), (&target_path, 12), (&target_path, 14), (&target_path, 15),
+            (&foreign_path, 3), (&foreign_path, 4), (&foreign_path, 6), (&foreign_path, 7)] {
+            let expected = if path == &target_path { target_source } else { foreign_source };
+            assert!(historical_rows.iter().any(|row| &row.path == path && row.line == line
+                && row.text == expected.lines().nth(line as usize - 1).unwrap()), "historical guard/result source was lost");
+        }
+        for key in &order { assert!(historical_receipt.complete.contains(key)); }
+
+        for qualification in ["live same-name candidates; binding unverified", "prepared same-name candidates; binding unverified"] {
+            assert_eq!(text.matches(qualification).count(), 1,
+                "deferred context repeated the qualification of an already admitted current-page role: {text}");
+        }
+        assert!(text.contains("candidate context — live alternatives; role/binding above:\n  target.ts:\n    Target [1..5]: call \"Cross\" at 3:3"),
+            "compacted context must retain its exact original-site/hierarchy anchor: {text}");
+    }
+
+    #[test]
+    fn candidate_context_association_requires_current_qualified_source_not_history_or_same_row_identity() {
+        use continuation::{Delivery, Obligation, Progress};
+        for same_row in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("source.ts");
+            let source = if same_row {
+                "function Target(value: number) { return Cross(value); }\nfunction Cross(value: number) { return value + 1; } function Cross(value: number) { return value + 2; }\n"
+            } else {
+                "function Target(value: number) {\n  return Cross(value);\n}\nfunction Cross(value: number) {\n  function Cross(inner: number) {\n    if (inner < 0) return -1;\n    return inner + 1;\n  }\n  return Cross(value);\n}\n"
+            };
+            std::fs::write(&path, source).unwrap();
+            let result = symbol::search("Target", &path, None, None, false).unwrap();
+            let target = exact_primary_definition(&result).unwrap();
+            let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&language).unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let candidates = declarations::collect(tree.root_node(), source).into_iter()
+                .filter(|declaration| declaration.region().name.as_deref() == Some("Cross"))
+                .map(|declaration| {
+                    let region = declaration.region();
+                    let (start_line, end_line) = declarations::lines_for(source, &region.id.bytes);
+                    callees::DeclarationCandidate { file: path.clone(), name: "Cross".into(), start_line, end_line,
+                        signature: Some(source[region.signature.clone()].to_owned()), declaration: Some(declaration) }
+                }).collect::<Vec<_>>();
+            assert_eq!(candidates.len(), 2);
+            assert_ne!(candidates[0].declaration.as_ref().unwrap().key(), candidates[1].declaration.as_ref().unwrap().key());
+            let site = callers::find_callers_treesitter_batch(&path, &HashSet::from(["Cross".into()]), &language,
+                source, crate::types::Lang::TypeScript).into_iter().find(|(_, caller)| caller.line == if same_row { 1 } else { 2 }).unwrap().1.site.unwrap();
+            let connection = callees::CallConnection { path: path.clone(), site, origin: "parsed source",
+                basis: "same-name declaration alternatives; binding unverified", candidates };
+            let mut syntax = scope::RenderScopeCache::default();
+            let (start, end) = declarations::lines_for(source, &connection.site.target);
+            let required = callee_context_obligations(&connection.candidates,
+                required_source_lines(&path, source, &[RankedRegion { start, end }]), &result, &mut syntax, true);
+            let key = continuation::GroupKey::Lane(lanes::target_key(target), "connections", 0);
+            let association = |ordinal| Delivery::Fulfilled(Obligation::CandidateContextAssociation(ordinal));
+            let prefix = "\ncall evidence — parsed source:\n  source.ts:\n    same-name declaration alternatives; binding unverified\n";
+            let (mut rejected_text, mut rejected_rows, mut rejected) = ("retained prefix\n".to_string(), Vec::new(), Progress::default());
+            assert!(!admit_callee_candidate(&mut rejected_text, &mut rejected_rows, &mut rejected, &key, 0, 2,
+                &connection.candidates[0], Some(&connection), prefix, &required, &result,
+                true, true, true, 1, 0, None, &mut syntax));
+            assert_eq!(rejected_text, "retained prefix\n");
+            assert!(rejected_rows.is_empty());
+            assert_eq!(rejected, Progress::default(), "a rejected first form must not install carrier obligations");
+            let (mut first_text, mut first_rows, mut first) = (String::new(), Vec::new(), Progress::default());
+            assert!(admit_callee_candidate(&mut first_text, &mut first_rows, &mut first, &key, 0, 2,
+                &connection.candidates[0], Some(&connection), prefix, &required, &result,
+                true, true, false, 4000, 0, None, &mut syntax));
+            assert!(first.delivered(&key, &association(0)));
+            let second_context = callee_requirements_cached(&connection.candidates[1], &result, &mut syntax, true);
+            assert!(second_context.iter().all(|(path, line)| first_rows.iter().any(|row| &row.path == path && row.line == *line)),
+                "A must actually display every B context row");
+            first.finish(&first_rows, None);
+            assert!(!first.delivered(&key, &association(1)), "physical source identity cannot create B qualification");
+            assert!(!first.complete.contains(&key));
+            let prior = first.clone();
+            if !same_row {
+                let (mut text, mut rows, mut minimum) = (String::new(), Vec::new(), Progress::default());
+                assert!(admit_callee_candidate(&mut text, &mut rows, &mut minimum, &key, 1, 2,
+                    &connection.candidates[1], Some(&connection), prefix, &required, &result,
+                    true, false, true, 4000, 0, Some(&prior), &mut syntax));
+                assert!(!rows.iter().any(|row| row.path == path && row.line == 7), "minimum must not contain B's result");
+                minimum.finish(&rows, Some(&prior));
+                assert!(minimum.delivered(&key, &Delivery::CandidateIdentified(1)));
+                assert!(!minimum.delivered(&key, &association(0)), "historical associations are not this page's qualification");
+                assert!(!minimum.delivered(&key, &association(1)), "history plus a fresh minimum cannot complete B context");
+                let mut after_minimum = prior.clone();
+                after_minimum.merge(&minimum);
+                assert!(after_minimum.advances(&prior) && !after_minimum.complete.contains(&key));
+                let (mut repeat_text, mut repeat_rows, mut repeated) = (String::new(), Vec::new(), Progress::default());
+                assert!(!admit_callee_candidate(&mut repeat_text, &mut repeat_rows, &mut repeated, &key, 1, 2,
+                    &connection.candidates[1], Some(&connection), prefix, &required, &result,
+                    true, false, true, 4000, 0, Some(&after_minimum), &mut syntax));
+                let mut repeated_progress = after_minimum.clone();
+                repeated_progress.merge(&repeated);
+                assert!(!repeated_progress.advances(&after_minimum), "repeated identification is not new evidence");
+                assert!(repeat_text.is_empty() && repeat_rows.is_empty(), "old identification must leave room for unseen candidates");
+                assert_eq!(repeated, Progress::default());
+                let (mut rich_text, mut rich_rows, mut rich) = (String::new(), Vec::new(), Progress::default());
+                assert!(admit_callee_candidate(&mut rich_text, &mut rich_rows, &mut rich, &key, 1, 2,
+                    &connection.candidates[1], Some(&connection), prefix, &required, &result,
+                    true, true, false, 4000, 0, Some(&after_minimum), &mut syntax));
+                for line in 5..=8 { assert!(rich_rows.iter().any(|row| row.path == path && row.line == line
+                    && row.text == source.lines().nth(line as usize - 1).unwrap())); }
+                assert!(rich.delivered(&key, &association(1)));
+                after_minimum.merge(&rich);
+                assert!(after_minimum.complete.contains(&key));
+            }
+            let before = first_rows.len();
+            assert!(admit_callee_candidate(&mut first_text, &mut first_rows, &mut first, &key, 1, 2,
+                &connection.candidates[1], Some(&connection), prefix, &required, &result,
+                true, false, true, 4000, 0, None, &mut syntax));
+            assert_eq!(first_rows.len(), before, "same-page sharing should not duplicate source");
+            assert!(first.delivered(&key, &association(1)) && first.complete.contains(&key));
+        }
+    }
+
+    #[test]
+    fn focused_callee_allocation_preserves_context_inside_an_incomplete_ambiguous_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let target_path = root.join("target.ts");
+        let target_source = "export function Target(value: number) {\n  maybe(value);\n  Small(value);\n}\n";
+        std::fs::write(&target_path, target_source).unwrap();
+        let sources = [
+            ("good.ts", "maybe", "/** The supported alternative preserves the increment. */\nexport function maybe(value: number) {\n  return value + 1;\n}\n".to_string()),
+            ("bad.ts", "maybe", format!("/** {} */\nexport function maybe(value: number) {{\n  return value;\n}}\n", "x".repeat(1100))),
+            ("small.ts", "Small", "export function Small(value: number) {\n  return value;\n}\n".to_string()),
+        ];
+        for (file, _, source) in &sources { std::fs::write(root.join(file), source).unwrap(); }
+        let result = symbol::search("Target", &target_path, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let calls = callers::find_callers_treesitter_batch(&target_path,
+            &HashSet::from(["maybe".into(), "Small".into()]), &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            target_source, crate::types::Lang::TypeScript);
+        let mut evidence = lanes::SymbolLanes::default();
+        for name in ["maybe", "Small"] {
+            let candidates = sources.iter().filter(|(_, candidate, _)| *candidate == name).map(|(file, _, source)| {
+                let file = root.join(file);
+                result.sources.read_text(&file).unwrap();
+                callees::DeclarationCandidate { file, name: name.into(), start_line: if name == "maybe" { 2 } else { 1 },
+                    end_line: source.lines().count() as u32, signature: None, declaration: None }
+            }).collect();
+            evidence.connections.push(callees::CallConnection { path: target_path.clone(),
+                site: calls.iter().find(|(called, _)| called == name).unwrap().1.site.clone().unwrap(),
+                origin: "direct origin", basis: "same-name alternatives; binding unverified", candidates });
+        }
+        let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        bundle.focus(&["callees".into()]);
+        let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle, None, 4000, None, &mut receipt,
+            &mut scope::RenderScopeCache::default());
+        assert!(rows.iter().any(|row| row.path == root.join("good.ts") && row.line == 3),
+            "one unrenderable alternative must not erase affordable independent context: {text}");
+        assert!(text.contains("binding unverified") && text.contains("callee form limited"), "{text}");
+        assert!(!rows.iter().any(|row| row.path == root.join("bad.ts") && row.line == 1));
+        assert!(!receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(target), "connections", 0)));
+        assert!(receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(target), "connections", 1)));
+    }
+
+    #[test]
+    fn lane_omissions_count_carriers_not_representative_and_breadth_attempts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("target.ts");
+        let source = "function Target(value) { missing(value); }\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("Target", &path, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let calls = callers::find_callers_treesitter_batch(&path, &HashSet::from(["missing".into()]),
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), source, crate::types::Lang::TypeScript);
+        let caller = calls[0].1.clone();
+        for caller_only in [false, true] {
+            let mut evidence = lanes::SymbolLanes::default();
+            if caller_only { evidence.callers.push(caller.clone()); } else {
+                evidence.connections.push(callees::CallConnection { path: path.clone(), site: caller.site.clone().unwrap(),
+                    origin: "direct origin", basis: "binding unverified", candidates: Vec::new() });
+            }
+            let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+            bundle.focus(&[if caller_only { "callers" } else { "callees" }.into()]);
+            let facet = if caller_only { "callers" } else { "connections" };
+            let key = continuation::GroupKey::Lane(lanes::target_key(target), facet, 0);
+            let render = |allowance, prior: Option<&continuation::Progress>| {
+                let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+                let (_, omitted) = append_ranked_lane_cards(&mut text, &mut rows, &result,
+                    &[(target, &bundle, String::new())], false, None, allowance, prior, &mut receipt,
+                    &mut scope::RenderScopeCache::default());
+                (text, rows, receipt, omitted)
+            };
+            let (text, rows, receipt, omitted) = render(1, None);
+            assert_eq!(omitted, 1, "one {facet} rejected in both passes: {text}");
+            assert!(text.contains("1 relationship carrier(s) omitted") && !text.contains("2 relationship carrier(s) omitted"));
+            assert!(rows.is_empty() && receipt.required.is_empty(), "rejection earned credit");
+            let (text, _, admitted, omitted) = render(4000, None);
+            assert_eq!(omitted, 0, "later represented {facet}: {text}");
+            assert!(admitted.complete.contains(&key), "{text}");
+            let (text, _, replay, omitted) = render(1, Some(&admitted));
+            assert_eq!(omitted, 0, "historical completed carrier is not unseen: {text}");
+            assert!(!replay.advances(&admitted), "historical replay earned progress");
+        }
+    }
+
+    #[test]
+    fn coherent_representative_uses_current_marginal_cost_and_stable_frozen_ties() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let target_path = root.join("target.ts");
+        std::fs::write(&target_path, "export function Target(value) { return Large(value) + Medium(value) + CheapA(value) + CheapB(value) + Unsafe(value); }\n").unwrap();
+        let names = ["Large", "Medium", "CheapA", "CheapB", "Unsafe"];
+        let sources = names.iter().map(|name| {
+            let mut source = format!("export function {name}(value) {{\n");
+            if *name == "Unsafe" { writeln!(source, "  value += '{}';", "x".repeat(2000)).unwrap(); }
+            for index in 0..match *name { "Large" => 100, "Medium" => 20, _ => 0 } {
+                writeln!(source, "  value += {index}; // retained operation step").unwrap();
+            }
+            source.push_str("  return value;\n}\n");
+            let path = root.join(format!("{name}.ts"));
+            std::fs::write(&path, &source).unwrap();
+            (path, source)
+        }).collect::<Vec<_>>();
+        let result = symbol::search("Target", &target_path, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let candidates = sources.iter().zip(names).map(|((path, source), name)| {
+            result.sources.read_text(path).unwrap();
+            callees::DeclarationCandidate { file: path.clone(), name: name.into(), start_line: 1,
+                end_line: source.lines().count() as u32, signature: None, declaration: None }
+        }).collect();
+        let mut bundle = lanes::LaneBundle::from_prepared(target,
+            lanes::SymbolLanes { callees: candidates, ..Default::default() }, "function".into(), None);
+        bundle.focus(&["callees".into()]);
+        let key = |index| continuation::GroupKey::Lane(lanes::target_key(target), "callees", index);
+        let medium_rows = sources[1].1.lines().enumerate().map(|(index, text)| RenderedSourceRow {
+            path: sources[1].0.clone(), line: index as u32 + 1, text: text.into() }).collect::<Vec<_>>();
+        // The same expensive body is either literal CURRENT PAGE coverage or
+        // historical source under another role. Only current sharing lowers cost.
+        for current_sharing in [false, true] {
+            let mut prior = continuation::Progress::default();
+            let requirements = medium_rows.iter().map(|row| (row.path.clone(), row.line)).collect::<Vec<_>>();
+            prior.record(continuation::GroupKey::Target(lanes::target_key(target)), &requirements, &medium_rows, None);
+            let (mut text, mut rows, mut receipt, mut syntax) = (String::new(), Vec::new(),
+                continuation::Progress::default(), scope::RenderScopeCache::default());
+            if current_sharing {
+                text.push_str(&format!("  {}:\n", rel(&sources[1].0, &result.scope)));
+                for row in &medium_rows { writeln!(text, "{}: {}", row.line, row.text).unwrap(); }
+                rows.extend(medium_rows.iter().cloned());
+            }
+            append_ranked_lane_pass(&mut text, &mut rows, &result, target, &bundle, None,
+                4000, Some(&prior), &mut receipt, true, &mut None, &mut Vec::new(), &mut syntax, false);
+            assert!(receipt.required.contains_key(&key(0)), "original representative minimum must survive");
+            assert!(!receipt.complete.contains(&key(0)), "Large minimum is not its operation");
+            let (before_text, before_rows, before_receipt) = (text.clone(), rows.clone(), receipt.clone());
+            let cards = [(target, &bundle, String::new())];
+            append_callee_contexts(&mut text, &mut rows, &mut receipt, &result, &cards, false,
+                &mut None, estimate_tokens(before_text.len() as u64), 0, Some(&prior), &mut syntax, true);
+            assert_eq!(text, before_text, "rejected opportunity changed text");
+            assert_eq!(rows.iter().map(|row| (&row.path, row.line, &row.text)).collect::<Vec<_>>(),
+                before_rows.iter().map(|row| (&row.path, row.line, &row.text)).collect::<Vec<_>>(), "rejected opportunity credited rows");
+            assert_eq!(receipt, before_receipt, "rejected opportunity changed receipts");
+            append_callee_contexts(&mut text, &mut rows, &mut receipt, &result, &cards, false,
+                &mut None, 4000, 0, Some(&prior), &mut syntax, true);
+            let chosen = if current_sharing { 1 } else { 2 };
+            assert_eq!(receipt.required.len(), 2, "exactly one coherent representative opportunity");
+            assert_eq!(receipt.complete, BTreeSet::from([key(chosen)]),
+                "nomination must use current marginal cost; equal CheapA/CheapB costs retain original order");
+            assert!(text.contains(&format!("candidate 1/1 — {};", names[chosen])));
+            for line in 1..=sources[chosen].1.lines().count() as u32 {
+                assert!(rows.iter().any(|row| row.path == sources[chosen].0 && row.line == line), "false source completion");
+            }
+            assert!(!rows.iter().any(|row| row.path == sources[4].0), "a source-limit form is not a coherent operation");
+            assert_eq!(bundle.get(target).unwrap().callees.iter().map(|candidate| candidate.name.as_str()).collect::<Vec<_>>(), names);
+            assert_eq!(prior.source_requirements(&continuation::GroupKey::Target(lanes::target_key(target))).count(), medium_rows.len());
+        }
+        // Three frozen cards force the later (middle) winner to pay a real
+        // heading after the last card's mixed caller/callee representatives.
+        let mut other_results = Vec::new();
+        for name in ["Later", "Last"] {
+            let path = root.join(format!("{name}.ts"));
+            std::fs::write(&path, format!("export function {name}(value) {{ return value; }}\n")).unwrap();
+            result.sources.read_text(&path).unwrap();
+            other_results.push(symbol::search(name, &path, None, None, false).unwrap());
+        }
+        let targets = [target, exact_primary_definition(&other_results[0]).unwrap(),
+            exact_primary_definition(&other_results[1]).unwrap()];
+        let mut mixed = Vec::new();
+        let mut caller_paths = Vec::new();
+        for (index, matched) in targets.iter().enumerate() {
+            let name = result_name(matched);
+            let path = root.join(format!("invoke{index}.ts"));
+            let source = format!("export function Invoke{index}(value) {{\n  return {name}(value);\n}}\n");
+            std::fs::write(&path, &source).unwrap(); result.sources.read_text(&path).unwrap();
+            let calls = callers::find_callers_treesitter_batch(&path, &HashSet::from([name.to_string()]),
+                &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), &source, crate::types::Lang::TypeScript);
+            let indices = if index == 1 { vec![1, 2] } else { vec![0] };
+            let mut card = lanes::LaneBundle::from_prepared(matched, lanes::SymbolLanes {
+                callers: vec![calls[0].1.clone()], callees: indices.iter().map(|index|
+                    bundle.get(target).unwrap().callees[*index].clone()).collect(), ..Default::default()
+            }, "function".into(), None);
+            card.focus(&["callees".into(), "callers".into()]);
+            caller_paths.push(path); mixed.push(card);
+        }
+        let positions = ["1/3", "2/3", "3/3"];
+        let cards = targets.iter().zip(&mixed).zip(positions).map(|((matched, card), position)|
+            (*matched, card, position.to_string())).collect::<Vec<_>>();
+        let original_keys = targets.iter().map(|matched| lanes::target_key(matched)).collect::<Vec<_>>();
+        let original_groups = cards.iter().map(|(matched, card, _)| card.group_keys(matched)).collect::<Vec<_>>();
+        let (mut text, mut rows, mut receipt, mut syntax) = (String::new(), Vec::new(),
+            continuation::Progress::default(), scope::RenderScopeCache::default());
+        for (matched, card, position) in &cards {
+            text.push_str(&format!("\n\nconnections for {} — {}:{position}", result_name(matched), rel(&matched.path, &result.scope)));
+            append_ranked_lane_pass(&mut text, &mut rows, &result, matched, card, None, 4000,
+                None, &mut receipt, true, &mut None, &mut Vec::new(), &mut syntax, true);
+        }
+        let representative_text = text.clone();
+        let representative_rows = rows.len();
+        for (_index, matched) in targets.iter().enumerate() {
+            assert!(receipt.required.contains_key(&continuation::GroupKey::Lane(lanes::target_key(matched), "callees", 0)));
+            assert!(receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(matched), "callers", 0)));
+        }
+        let heading = format!("\n\nconnections for Later — {}:2/3\n", rel(&targets[1].path, &result.scope));
+        let candidate = &mixed[1].get(targets[1]).unwrap().callees[1];
+        let winner_key = continuation::GroupKey::Lane(original_keys[1].clone(), "callees", 1);
+        let required = callee_context_obligations(std::slice::from_ref(candidate), Vec::new(), &result, &mut syntax, true);
+        let prefix = format!("{heading}\n{}", callee_definition_heading(&mixed[1], "callees"));
+        let priced = propose_callee_candidate(&text, &rows, &receipt, &winner_key, 0, 1, candidate, None,
+            &prefix, &required, &result, true, true, false, 4000, 0, None, &mut syntax).unwrap();
+        assert!(priced.text.starts_with(&heading));
+        let actual_cost = priced.text.len();
+        append_callee_contexts(&mut text, &mut rows, &mut receipt, &result, &cards, true,
+            &mut Some(2), 4000, 0, None, &mut syntax, true);
+        assert_eq!(text, format!("{representative_text}{}", priced.text), "only the later cheapest coherent form commits, with its actual heading");
+        assert_eq!(text.len() - representative_text.len(), actual_cost);
+        assert!(receipt.complete.contains(&winner_key));
+        for (_index, matched) in targets.iter().enumerate() {
+            assert!(receipt.required.contains_key(&continuation::GroupKey::Lane(lanes::target_key(matched), "callees", 0)));
+            assert!(!receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(matched), "callees", 0)));
+            assert!(receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(matched), "callers", 0)));
+        }
+        assert!(rows[representative_rows..].iter().all(|row| row.path == sources[2].0));
+        let mut unique = HashSet::new();
+        for row in &rows {
+            assert!(unique.insert((&row.path, row.line)), "duplicate physical source row");
+            assert_eq!(result.sources.retained_text(&row.path).unwrap().lines().nth(row.line as usize - 1), Some(row.text.as_str()));
+        }
+        for path in &caller_paths { for line in 1..=3 { assert!(rows.iter().any(|row| &row.path == path && row.line == line)); } }
+        assert_eq!(targets.iter().map(|matched| lanes::target_key(matched)).collect::<Vec<_>>(), original_keys);
+        assert_eq!(cards.iter().map(|(matched, card, _)| card.group_keys(matched)).collect::<Vec<_>>(), original_groups);
+        assert_eq!(cards.iter().map(|(_, _, position)| position.as_str()).collect::<Vec<_>>(), positions);
+        let (mut composed, mut composed_rows, mut composed_receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+        append_ranked_lane_cards(&mut composed, &mut composed_rows, &result, &cards, true, None, 4000, None,
+            &mut composed_receipt, &mut scope::RenderScopeCache::default());
+        assert!(composed.find("candidate 1/1 — CheapA;").unwrap()
+            < composed.find("value += 0; // retained operation step").unwrap(),
+            "full composer must nominate the cheap operation before later rich expansions: {composed}");
+        assert!(composed.contains(&format!("{heading}\ncallees")));
+        for (index, matched) in targets.iter().enumerate() {
+            for facet in ["callers", "callees"] { assert!(composed_receipt.required.contains_key(
+                &continuation::GroupKey::Lane(original_keys[index].clone(), facet, 0)), "missing {facet} for {}", result_name(matched)); }
+        }
+    }
+
+    #[test]
+    fn focused_callee_allocation_preserves_records_and_advances_context() {
+        for small_count in [9, 32] {
+        for prepared in [false, true] {
+        // Definitions have less framing than live calls; exercise real pressure
+        // at a refit allowance without pretending an affordable full page is bad.
+        let allowance = if prepared { 1400 } else { 2000 };
+        for large_is_representative in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let target_path = root.join("target.ts");
+            let mut names = vec!["Large".to_string()];
+            names.extend((0..small_count).map(|index| format!("Small{index}")));
+            if !large_is_representative { names.swap(0, 1); }
+            let target_source = format!("export function Target(value: number) {{\n{}}}\n",
+                names.iter().map(|name| format!("  {name}(value);\n")).collect::<String>());
+            std::fs::write(&target_path, &target_source).unwrap();
+            let sources = names.iter().enumerate().map(|(index, name)| {
+                let mut source = format!("/** Negative input has no contribution. */\nexport function {name}(value: number) {{\n  if (value < 0) return 0;\n");
+                if name == "Large" {
+                    for stage in 0..100 { writeln!(source, "  value = ((value + {stage}) ^ 17) >>> 0;").unwrap(); }
+                }
+                source.push_str("  return value;\n}\n");
+                // Prepared definitions retain file order; live fixtures keep
+                // the original discriminator's paths byte-for-byte.
+                let path = root.join(if prepared { format!("{index:02}-{name}.ts") } else { format!("{name}.ts") });
+                std::fs::write(&path, &source).unwrap();
+                (path, source)
+            }).collect::<Vec<_>>();
+            let result = symbol::search("Target", &target_path, None, None, false).unwrap();
+            let target = exact_primary_definition(&result).unwrap();
+            let calls = callers::find_callers_treesitter_batch(&target_path,
+                &names.iter().cloned().collect(), &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                &target_source, crate::types::Lang::TypeScript);
+            let mut evidence = lanes::SymbolLanes::default();
+            for (name, (path, source)) in names.iter().zip(&sources) {
+                result.sources.read_text(path).unwrap();
+                let caller = &calls.iter().find(|(called, _)| called == name).unwrap().1;
+                let candidate = callees::DeclarationCandidate { file: path.clone(), name: name.clone(),
+                    start_line: 2, end_line: source.lines().count() as u32, signature: None, declaration: None };
+                if prepared { evidence.callees.push(candidate); } else {
+                    evidence.connections.push(callees::CallConnection {
+                        path: target_path.clone(), site: caller.site.clone().unwrap(), origin: "direct origin",
+                        basis: "declaration candidate; binding unverified", candidates: vec![candidate],
+                    });
+                }
+            }
+            let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+            bundle.focus(&["callees".into()]);
+            let key = |index| continuation::GroupKey::Lane(lanes::target_key(target), if prepared { "callees" } else { "connections" }, index);
+            let page = |prior: &continuation::Progress| {
+                let (mut text, mut rows, mut receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+                let mut syntax = scope::RenderScopeCache::default();
+                LANE_COMPOSITIONS.with(|count| count.set(0));
+                let (expansions, omitted) = append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle,
+                    None, allowance, Some(prior), &mut receipt, &mut syntax);
+                assert!(LANE_COMPOSITIONS.with(|count| count.get()) <= 2,
+                    "whole-page compositions must not grow with focused groups: {}", LANE_COMPOSITIONS.with(|count| count.get()));
+                expand_reserved_callers(&mut text, &mut rows, expansions, allowance, 0, &mut syntax);
+                receipt.finish(&rows, Some(prior));
+                let unseen = (0..names.len()).filter(|index| !prior.required.contains_key(&key(*index))
+                    && !receipt.required.contains_key(&key(*index))).count();
+                assert_eq!(omitted, unseen, "deferred expansion must not leave a stale omission count");
+                (text, rows, receipt)
+            };
+            let visible = |text: &str, rows: &[RenderedSourceRow], name: &str| if prepared {
+                text.contains(&format!("function {name}("))
+            } else {
+                text.contains(&format!("call \"{name}(value)\"")) ||
+                    (text.contains(&format!("call \"{name}\" at ")) && rows.iter().any(|row|
+                        row.path == target_path && row.text.contains(&format!("{name}(value);"))))
+            };
+            let mut progress = continuation::Progress::default();
+            let mut delivered = BTreeSet::new();
+            let large = names.iter().position(|name| name == "Large").unwrap();
+            for turn in 0..names.len() {
+                let (text, rows, receipt) = page(&progress);
+                assert!(estimate_tokens(text.len() as u64) <= allowance, "{text}");
+                assert!(receipt.complete.iter().any(|key| !progress.complete.contains(key)),
+                    "represented minima must advance to coherent context: {text}");
+                if turn == 0 {
+                    let session = Session::new();
+                    let (mut committed, mut committed_rows, mut committed_receipt) = (String::new(), Vec::new(), continuation::Progress::default());
+                    LANE_COMPOSITIONS.with(|count| count.set(0));
+                    append_ranked_lanes(&mut committed, &mut committed_rows, &result, target, &bundle,
+                        Some(&session), allowance, Some(&progress), &mut committed_receipt, &mut scope::RenderScopeCache::default());
+                    assert!(LANE_COMPOSITIONS.with(|count| count.get()) <= 3, "session materialization is one extra composition, not one per group");
+                    assert_eq!(committed, text);
+                    assert_eq!(committed_receipt, receipt);
+                }
+                if turn == 0 && small_count == 9 {
+                    assert!(text.contains("header-only form"),
+                        "prepared={prepared} small_count={small_count} large_is_representative={large_is_representative}: {text}\nreceipt={receipt:?}");
+                    assert!(!text.contains("undisplayed source remains pending"), "same-page expanded contexts must not carry a pending claim");
+                    for name in &names { assert!(visible(&text, &rows, name), "missing {name}: {text}"); }
+                    for name in &names {
+                        assert_eq!(text.matches(&format!("candidate 1/1 — {name};")).count(), 1,
+                            "each frozen candidate must be qualified once on this page");
+                    }
+                    if prepared {
+                        assert_eq!(text.matches("callees — prepared candidate definitions:").count(), names.len(),
+                            "same-page deferred context cannot repeat prepared qualification");
+                    }
+                    assert_eq!(receipt.complete.len(), 9, "all nine affordable small contexts must survive with the ten records; prepared={prepared} representative_large={large_is_representative}: {text}\nreceipt={receipt:?}");
+                    assert!(!receipt.complete.contains(&key(large)), "a minimum cannot complete the large operation");
+                    assert!(rows.iter().any(|row| row.path == sources[large].0 && row.line == 2));
+                    assert!(!rows.iter().any(|row| row.path == sources[large].0 && row.line == 4));
+                }
+                assert!(text.contains(if prepared { "prepared candidate definitions" } else { "binding unverified" }));
+                let mut unique = HashSet::new();
+                for row in &rows {
+                    assert!(unique.insert((&row.path, row.line)), "duplicate source row");
+                    assert_eq!(result.sources.retained_text(&row.path).unwrap().lines().nth(row.line as usize - 1), Some(row.text.as_str()));
+                    delivered.insert((row.path.clone(), row.line));
+                }
+                for index in 0..names.len() {
+                    if receipt.complete.contains(&key(index)) {
+                        // The fixture, not renderer-selected windows, defines
+                        // comment/guard/operation/result obligations.
+                        for line in 1..=sources[index].1.lines().count() as u32 {
+                            assert!(delivered.contains(&(sources[index].0.clone(), line)), "false context completion");
+                        }
+                    }
+                }
+                progress.merge(&receipt);
+                eprintln!("production allocation prepared={prepared} count={} representative={large_is_representative} page={turn}: {} tokens; completed={}",
+                    names.len(), estimate_tokens(text.len() as u64), progress.complete.len());
+                if progress.complete.len() == names.len() { break; }
+            }
+            assert_eq!(progress.complete.len(), names.len(), "every affordable retained unit must eventually complete");
+            if small_count == 9 {
+                // Shared composition also owns exact/fuzzy and allowance refits.
+                for exact in [true, false] {
+                    let formatted = if exact {
+                        format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&bundle), allowance)
+                    } else { format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, allowance) }.unwrap();
+                    for name in &names { assert!(visible(&formatted.text, &formatted.source_rows, name), "{exact}: {}", formatted.text); }
+                    if (0..names.len()).any(|index| !formatted.receipt.complete.contains(&key(index))) {
+                        let next = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), Some(&formatted.receipt), FUZZY_CARD_HARD_TOKENS).unwrap();
+                        assert!(next.receipt.complete.iter().any(|key| !formatted.receipt.complete.contains(key)));
+                    }
+                }
+            }
+        }
+        }
+        }
+    }
 
     #[test]
     fn caller_expansion_reserves_other_connections_before_spending_spare_budget() {
@@ -7555,9 +10323,10 @@ mod tests {
         for budget in [500, 2500] {
             let mut text = String::new();
             let mut rows = Vec::new();
+            let mut syntax = scope::RenderScopeCache::default();
             let (expansions, _) =
-                append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle, None, budget, None, &mut continuation::Progress::default());
-            expand_reserved_callers(&mut text, &mut rows, expansions, budget, 0);
+                append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle, None, budget, None, &mut continuation::Progress::default(), &mut syntax);
+            expand_reserved_callers(&mut text, &mut rows, expansions, budget, 0, &mut syntax);
             assert!(text.contains("function Small()"), "{text}");
             assert!(text.contains("function helper(value"), "{text}");
             assert!(
@@ -7580,6 +10349,992 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn attached_caller_rationale_survives_with_real_immediate_operation() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("pi-nav-native.ts");
+        let source = include_str!("../../../../src/core/pi-nav-native.ts");
+        std::fs::write(&path, source).unwrap();
+        // Derive positions from the live source so edits to pi-nav-native.ts do not stale the pins.
+        let call_line = source.lines().position(|line| line == "  await validateMatchesCorpus(output, callNative, options);")
+            .map(|index| index as u32 + 1).expect("validateRankedCorpus call");
+        let (rationale, start, end) = (call_line - 2, call_line - 1, call_line + 9);
+        let result = symbol::search("validateMatchesCorpus", &path, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        let caller = bundle.get(target).unwrap().callers.iter().find(|caller|
+            caller.path == path && caller.line == call_line).expect("parser-owned real caller");
+        assert_eq!(caller.caller_range, Some((start, end)));
+        let mut syntax = scope::RenderScopeCache::default();
+        assert_eq!(syntax.leading_declaration_prefix_start(&path, source, start, end), Some(rationale));
+        for prepared in [false, true] {
+            let mut evidence = lanes::SymbolLanes::default();
+            evidence.callers = bundle.get(target).unwrap().callers.clone();
+            let mut carrier = if prepared { lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None) }
+                else { bundle.clone() };
+            for focus in [false, true] {
+                if focus { carrier.focus(&["callers".into()]); }
+                let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&carrier), 4000).unwrap();
+                assert!(card.text.contains("callers — name/alias candidates; target binding unverified") || prepared,
+                    "live caller qualification was lost: {}", card.text);
+                assert!(card.text.contains("callers — prepared static candidates; not runtime-dispatch proof") || !prepared,
+                    "prepared caller qualification was lost: {}", card.text);
+                assert!(card.text.contains(&format!("{call_line}:   await validateMatchesCorpus(output, callNative, options);")),
+                    "call source absent: {}", card.text);
+                for line in start..=end {
+                    assert!(card.source_rows.iter().any(|row| row.path == path && row.line == line),
+                        "caller operation {line} missing: {}", card.text);
+                    let row = card.source_rows.iter().find(|row| row.path == path && row.line == line).unwrap();
+                    assert_eq!(row.text, source.lines().nth(line as usize - 1).unwrap());
+                }
+                assert!(card.text.contains("caller declaration context —"),
+                    "comment must retain its caller role: {}", card.text);
+                assert!(card.text.contains(&format!("{rationale}: /** Re-admit before certification/fallback; this never opens a graph or prepares data. */")),
+                    "useful attached rationale missing: {}", card.text);
+                assert!(card.source_rows.iter().any(|row| row.path == path && row.line == rationale
+                    && row.text == "/** Re-admit before certification/fallback; this never opens a graph or prepares data. */"));
+                assert!(estimate_tokens(card.text.len() as u64) <= 4000);
+            }
+        }
+    }
+
+    #[test]
+    fn caller_prefix_is_optional_page_local_and_never_borrows_another_owner() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        for (source, comment_line) in [
+            ("/** belongs to Other */\nfunction Other() {}\nfunction Caller() { Target(); }\n".to_string(), 1),
+            ("/** detached */\n\nfunction Caller() { Target(); }\n".to_string(), 1),
+            (format!("/** {} */\nfunction Caller() {{ Target(); }}\n", "x".repeat(RANKED_SOURCE_LINE_BYTES)), 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::write(root.join("target.ts"), "function Target() {}\n").unwrap();
+            let caller_path = root.join("caller.ts");
+            std::fs::write(&caller_path, &source).unwrap();
+            let result = symbol::search("Target", &root, None, None, false).unwrap();
+            let target = exact_primary_definition(&result).unwrap();
+            let native = NativeSession::new(&root, false).unwrap();
+            let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+            let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+                crate::walk::Visibility::Project, &[], &context).unwrap();
+            bundle.focus(&["callers".into()]);
+            let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&bundle), 4000).unwrap();
+            let caller = &bundle.get(target).unwrap().callers[0];
+            assert!(card.source_rows.iter().any(|row| row.path == caller_path && row.line == caller.line), "{}", card.text);
+            assert!(!card.source_rows.iter().any(|row| row.path == caller_path && row.line == comment_line),
+                "unowned or unrenderable comment was credited: {}", card.text);
+            assert!(card.receipt.complete.contains(&continuation::GroupKey::Lane(lanes::target_key(target), "callers", 0)),
+                "optional comment must not force a body-only cursor");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("target.ts"), "function Target() {}\n").unwrap();
+        let caller_path = root.join("caller.ts");
+        let source = "/** caller rationale */\nfunction Caller() {\n  Target();\n}\n";
+        std::fs::write(&caller_path, source).unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let mut text = String::new();
+        let mut rows = Vec::new();
+        let mut receipt = continuation::Progress::default();
+        let mut syntax = scope::RenderScopeCache::default();
+        let (expansions, _) = append_ranked_lanes(&mut text, &mut rows, &result, target, &bundle,
+            None, 1000, None, &mut receipt, &mut syntax);
+        expand_reserved_callers(&mut text, &mut rows, expansions, 1000, 0, &mut syntax);
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", 0);
+        assert!(receipt.complete.contains(&key) && rows.iter().any(|row| row.path == caller_path && row.line == 3), "{text}");
+        let base = (text.clone(), rows.clone(), receipt.clone());
+        let cards = [(target, &bundle)];
+        let baseline_allowance = estimate_tokens(text.len() as u64);
+        offer_caller_declaration_prefixes(&mut text, &mut rows, &mut receipt, &cards, None,
+            base.1.len(), &root, baseline_allowance, &mut syntax);
+        assert_eq!(text, base.0, "unaffordable comment displaced caller text");
+        assert_eq!(rows.len(), base.1.len(), "unaffordable comment displaced caller source");
+        assert_eq!(receipt, base.2, "unaffordable comment changed completion");
+        offer_caller_declaration_prefixes(&mut text, &mut rows, &mut receipt, &cards, None,
+            base.1.len(), &root, 4000, &mut syntax);
+        assert!(text.contains("1: /** caller rationale */") && rows.iter().any(|row|
+            row.path == caller_path && row.line == 1 && row.text == "/** caller rationale */"));
+        assert!(receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((caller_path.clone(), 1))));
+        let delivered = (text.clone(), rows.clone());
+        offer_caller_declaration_prefixes(&mut text, &mut rows, &mut receipt, &cards, None, delivered.1.len(), &root, 4000, &mut syntax);
+        assert_eq!(text, delivered.0, "same-page comment text duplicated");
+        assert_eq!(rows.len(), delivered.1.len(), "same-page source duplicated");
+        let prior = receipt.clone();
+        let (mut next_text, mut next_rows, mut next_receipt) = base.clone();
+        let next_protected_len = next_rows.len();
+        offer_caller_declaration_prefixes(&mut next_text, &mut next_rows, &mut next_receipt,
+            &cards, Some(&prior), next_protected_len, &root, 4000, &mut syntax);
+        assert!(!next_text.contains("caller rationale"), "previous-page comment was repeated");
+        assert!(!next_rows.iter().any(|row| row.path == caller_path && row.line == 1));
+        let (mut shared_text, mut shared_rows, mut shared_receipt) = base;
+        push_ranked_source_line(&mut shared_text, &mut shared_rows, &caller_path, 1,
+            "/** caller rationale */", None);
+        let before_shared = (shared_text.clone(), shared_rows.len());
+        let protected_len = shared_rows.len();
+        offer_caller_declaration_prefixes(&mut shared_text, &mut shared_rows, &mut shared_receipt,
+            &cards, None, protected_len, &root, 4000, &mut syntax);
+        assert_eq!((shared_text, shared_rows.len()), before_shared, "already-visible prefix must not be duplicated");
+        assert!(shared_receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((caller_path.clone(), 1)))
+            && shared_receipt.contains(&key, &caller_path, 1), "the admitted role must credit shared source");
+    }
+
+    #[test]
+    fn caller_prefix_credits_only_its_new_source_across_admitted_groups() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mutual.ts");
+        let source = "/** Caller rationale. */\nfunction Caller() { Target(); }\nfunction Target() { Caller(); }\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into(), "callees".into()]);
+        let lanes = bundle.get(target).unwrap();
+        let caller = lanes.callers.iter().find(|caller| caller.line == 2).unwrap();
+        let connection_index = lanes.connections.iter().position(|connection|
+            connection.candidates.iter().any(|candidate| candidate.name == "Caller")).unwrap();
+        let connection = &lanes.connections[connection_index];
+        let candidate = connection.candidates.iter().find(|candidate| candidate.name == "Caller").unwrap();
+        let mut syntax = scope::RenderScopeCache::default();
+        let callee_required = callee_requirements_cached(candidate, &result, &mut syntax, true);
+        assert!(callee_required.contains(&(path.clone(), 1)) && callee_required.contains(&(path.clone(), 2)));
+        let caller_key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", 0);
+        let callee_key = continuation::GroupKey::Lane(lanes::target_key(target), "connections", connection_index);
+        let target_key = continuation::GroupKey::Target(lanes::target_key(target));
+        let (mut text, mut rows) = caller_lane_block_cached(&[caller], None, false, &[], &mut syntax);
+        assert!(rows.iter().any(|row| row.path == path && row.line == 2) && !rows.iter().any(|row| row.line == 1));
+        let mut receipt = continuation::Progress::default();
+        receipt.record(caller_key.clone(), &select_caller_context(caller, false, &mut syntax).required, &rows, None);
+        receipt.record(callee_key.clone(), &callee_required, &rows, None);
+        receipt.record(target_key.clone(), &[(path.clone(), 3)], &[], None);
+        assert!(!receipt.complete.contains(&callee_key) && !receipt.complete.contains(&target_key));
+        let (mut tail_text, mut tail_rows, mut tail_receipt) = (text.clone(), rows.clone(), receipt.clone());
+        let protected_len = tail_rows.len();
+        push_ranked_source_line(&mut tail_text, &mut tail_rows, &path, 1, source.lines().next().unwrap(), None);
+        offer_caller_declaration_prefixes(&mut tail_text, &mut tail_rows, &mut tail_receipt,
+            &[(target, &bundle)], None, protected_len, &root, 4000, &mut syntax);
+        assert_eq!(tail_receipt, receipt, "a tail-only prefix cannot complete either admitted role");
+        assert_eq!(tail_rows.len(), protected_len + 1, "tail-only source must not be duplicated");
+        // Tail locators have exact source but no admitted relationship credit.
+        let protected_len = rows.len();
+        rows.push(RenderedSourceRow { path: path.clone(), line: 3, text: source.lines().nth(2).unwrap().into() });
+        offer_caller_declaration_prefixes(&mut text, &mut rows, &mut receipt, &[(target, &bundle)],
+            None, protected_len, &root, 4000, &mut syntax);
+        assert!(rows.iter().any(|row| row.path == path && row.line == 1), "{text}");
+        assert!(receipt.complete.contains(&callee_key), "newly admitted prefix completes an already-admitted callee role");
+        assert!(!receipt.complete.contains(&target_key), "tail-only source cannot complete another group");
+        // A continuation can admit a callee role before its source. The caller
+        // offer then publishes both its prefix and the needed current anchor.
+        let (_, prior_rows) = caller_lane_block_cached(&[caller], None, false, &[], &mut syntax);
+        let mut prior = continuation::Progress::default();
+        prior.record(caller_key, &select_caller_context(caller, false, &mut syntax).required, &prior_rows, None);
+        let mut next_receipt = continuation::Progress::default();
+        next_receipt.record(callee_key.clone(), &callee_required, &[], None);
+        next_receipt.record(target_key.clone(), &[(path.clone(), 3)], &[], None);
+        let mut next_text = String::new();
+        let mut next_rows = vec![RenderedSourceRow {
+            path: path.clone(), line: 3, text: source.lines().nth(2).unwrap().into(),
+        }];
+        offer_caller_declaration_prefixes(&mut next_text, &mut next_rows, &mut next_receipt,
+            &[(target, &bundle)], Some(&prior), 0, &root, 4000, &mut syntax);
+        assert!(next_rows.iter().any(|row| row.line == 1) && next_rows.iter().any(|row| row.line == 2), "{next_text}");
+        assert!(next_receipt.complete.contains(&callee_key), "newly admitted anchor and prefix must both earn source credit");
+        assert!(!next_receipt.complete.contains(&target_key), "new anchor credit must not admit a tail-only row");
+    }
+
+    #[test]
+    fn focused_caller_optional_operation_uses_actual_composer_and_keeps_records() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("write.ts");
+        let source = include_str!("../../../../src/tools/write.ts");
+        std::fs::write(&path, source).unwrap();
+        std::fs::write(root.join("write-core.ts"),
+            "export async function executeWrite(options: any) { return { content: options.content }; }\n").unwrap();
+        let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let caller = &bundle.get(target).unwrap().callers.iter().find(|caller| caller.path == path && caller.line == 46).unwrap();
+        assert_eq!(caller.caller_range, Some((35, 75)));
+        let call_line = source.lines().nth(45).unwrap();
+        let call_column = call_line.find("executeWrite(").unwrap() + 1;
+        assert_eq!(call_column, 28, "current ASCII call column from source bytes");
+        let call_caption = format!("execute [35..75]: call \"executeWrite\" at 46:{call_column} — source shown");
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers",
+            bundle.get(target).unwrap().callers.iter().position(|candidate| std::ptr::eq(candidate, *caller)).unwrap());
+        // A previously delivered window-start row retains its range gutter;
+        // optional full-owner context adds only uncovered rows.
+        let printed_row = |output: &str, line: u32, expected: &str| output.lines().any(|display| {
+            let Some((gutter, actual)) = display.trim_start().split_once(": ") else { return false; };
+            let start = if let Some(range) = gutter.strip_prefix('[').and_then(|range| range.strip_suffix(']')) {
+                let Some((start, end)) = range.split_once("..") else { return false; };
+                let Ok(start) = start.parse::<u32>() else { return false; };
+                end.parse::<u32>().ok().filter(|end| *end >= start).map(|_| start)
+            } else { gutter.parse::<u32>().ok() };
+            start == Some(line) && actual == expected
+        });
+        assert!(printed_row("    33: source", 33, "source"));
+        assert!(printed_row("    [33..35]: source", 33, "source"));
+        assert!(!printed_row("[32..35]: source", 33, "source"));
+        assert!(!printed_row("[33..35]:", 33, "source"));
+        assert!(!printed_row("[33..35]: source extra", 33, "source"));
+        let card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 3000).unwrap();
+        assert!(card.text.contains("caller operation — name/alias candidate; target binding unverified"), "{}", card.text);
+        let digest = format!("{:X}", Sha256::digest(source.as_bytes()));
+        let source_heading = format!("write.ts #{}:", &digest[..8]);
+        assert!(card.text.contains(&source_heading), "missing caller source identity: {}", card.text);
+        assert!(card.text.contains("      const result = await executeWrite")
+            && card.text.contains("      try { if (result.details.refreshPaths.length) scheduleQmdDocsRefresh"), "{}", card.text);
+        assert!(card.text.contains(&call_caption), "{}", card.text);
+        assert!(!card.text.contains("execute [35..75]: call \"executeWrite({"), "duplicated complete expression: {}", card.text);
+        let caller_signature = source.lines().nth(34).unwrap();
+        assert!(printed_row(&card.text, 35, caller_signature), "missing caller signature: {}", card.text);
+        assert!(card.source_rows.iter().any(|row| row.path == path && row.line == 46
+            && row.text.contains("executeWrite({ cwd: ctx.cwd, path: params.path, content: params.content, overwrite: params.overwrite, signal })")));
+        for line in 35..=75 {
+            let expected = source.lines().nth(line as usize - 1).unwrap();
+            assert!(card.source_rows.iter().any(|row| row.path == path && row.line == line && row.text == expected), "line {line}: {}", card.text);
+            assert!(printed_row(&card.text, line, expected), "unprinted caller row {line}: {}", card.text);
+        }
+        assert!(card.text.contains("      catch (error) { warning =")
+            && card.text.contains("      if (warning) {")
+            && card.text.contains("        result.text = appendMutationWarning(result.text, warning, \"qmd_refresh\");")
+            && card.text.contains("        for (const file of result.details.files) file.confirmation.refresh = \"unconfirmed\";")
+            && printed_row(&card.text, 74, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", card.text);
+        assert!(!card.text.contains("caller write.ts [") && estimate_tokens(card.text.len() as u64) <= 3000);
+        assert!(card.receipt.complete.contains(&key));
+        let required = card.receipt.source_requirements(&key).cloned().collect::<BTreeSet<_>>();
+        for line in 35..=75 { assert!(required.contains(&(path.clone(), line)), "missing admitted caller requirement {line}"); }
+        for row in card.source_rows.iter().filter(|row| row.path == path) {
+            assert_eq!(source.lines().nth(row.line as usize - 1), Some(row.text.as_str()));
+        }
+        let mut evidence = lanes::SymbolLanes::default();
+        evidence.callers = bundle.get(target).unwrap().callers.clone();
+        let mut prepared = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        prepared.focus(&["callers".into()]);
+        let prepared_card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 3000).unwrap();
+        assert!(prepared_card.text.contains("caller operation — prepared static candidate; not runtime-dispatch proof"), "{}", prepared_card.text);
+        assert!(prepared_card.text.contains(&call_caption), "{}", prepared_card.text);
+        assert!(prepared_card.text.contains(&source_heading), "missing prepared caller source identity: {}", prepared_card.text);
+        assert!(printed_row(&prepared_card.text, 35, caller_signature), "missing prepared caller signature: {}", prepared_card.text);
+        for line in 35..=75 {
+            let expected = source.lines().nth(line as usize - 1).unwrap();
+            assert!(prepared_card.source_rows.iter().any(|row| row.path == path && row.line == line && row.text == expected), "prepared {line}: {}", prepared_card.text);
+            assert!(printed_row(&prepared_card.text, line, expected), "unprinted prepared caller row {line}: {}", prepared_card.text);
+        }
+        assert!(printed_row(&prepared_card.text, 74, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", prepared_card.text);
+        assert!(prepared_card.receipt.complete.contains(&key));
+        let prepared_required = prepared_card.receipt.source_requirements(&key).cloned().collect::<BTreeSet<_>>();
+        for line in 35..=75 { assert!(prepared_required.contains(&(path.clone(), line)), "missing prepared caller requirement {line}"); }
+        assert!(estimate_tokens(prepared_card.text.len() as u64) <= 3000);
+    }
+
+    #[test]
+    fn ranked_connection_caption_compacts_only_with_composed_same_page_source() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("source.ts");
+        std::fs::write(&path, "function helper(value: number) { return value; }\nfunction Target(value: number) { return helper(value); }\n").unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut live = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        live.focus(&["callees".into()]);
+        let live_card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&live), None, 3000).unwrap();
+        let caption = "call \"helper\" at 2:41 — source shown";
+        assert!(live_card.text.contains(caption), "{}", live_card.text);
+        assert!(live_card.source_rows.iter().any(|row| row.path == path && row.line == 2
+            && row.text.contains("return helper(value);")));
+        assert!(live_card.text.contains("source-container candidates; binding unverified"), "{}", live_card.text);
+        assert!(live_card.receipt.complete.contains(&continuation::GroupKey::Lane(
+            lanes::target_key(target), "connections", 0)));
+        // Reuse one certified site with a different connection provenance:
+        // shortening its caption must not erase or relabel that evidence.
+        let mut evidence = live.get(target).unwrap().clone();
+        evidence.connections[0].basis = "prepared graph candidate; binding unverified";
+        let mut prepared = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        prepared.focus(&["callees".into()]);
+        let prepared_card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 3000).unwrap();
+        assert!(prepared_card.text.contains(caption), "{}", prepared_card.text);
+        assert!(prepared_card.text.contains("prepared graph candidate; binding unverified"), "{}", prepared_card.text);
+        assert!(!prepared_card.text.contains("source-container candidates; binding unverified"));
+        assert!(prepared_card.receipt.complete.contains(&continuation::GroupKey::Lane(
+            lanes::target_key(target), "connections", 0)));
+    }
+
+    #[test]
+    fn ranked_call_caption_requires_every_exact_current_page_expression_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sites.ts");
+        let source = "function inspect(value: number) {\n  const combined = Needle(\n    value,\n    value + 1\n  );\n  const pair = Needle(1) + Needle(2);\n  const created = new Widget(value);\n  const π = Needle(3);\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let matches = callers::find_callers_batch(&HashSet::from(["Needle".into(), "Widget".into()]),
+            &path, &crate::index::bloom::BloomFilterCache::new(), None, 100).unwrap();
+        let sites = matches.iter().map(|(_, caller)| caller.site.as_ref().unwrap()).collect::<Vec<_>>();
+        let multi = sites.iter().find(|site| source[site.expression.clone()].contains("Needle(\n")).unwrap();
+        let mut output = String::new();
+        let mut rows = Vec::new();
+        for (index, text) in source.lines().enumerate() {
+            push_ranked_source_line(&mut output, &mut rows, &path, index as u32 + 1, text, None);
+        }
+        let full = ranked_call_caption(multi, &path, source, &rows);
+        assert!(full.contains("inspect [1..9]: call \"Needle\" at 2:") && full.ends_with(" — source shown"), "{full}");
+        assert!(output.contains("3:     value,") && output.contains("4:     value + 1"));
+        assert!(!full.contains("value + 1"), "expression should come from certified source: {full}");
+        let partial = rows.iter().filter(|row| row.line != 4).cloned().collect::<Vec<_>>();
+        assert_eq!(ranked_call_caption(multi, &path, source, &partial), multi.caption(source));
+        let mut wrong_path = rows.clone();
+        wrong_path.iter_mut().find(|row| row.line == 4).unwrap().path = dir.path().join("other.ts");
+        assert_eq!(ranked_call_caption(multi, &path, source, &wrong_path), multi.caption(source));
+        let mut wrong_text = rows.clone();
+        wrong_text.iter_mut().find(|row| row.line == 4).unwrap().text.push('!');
+        assert_eq!(ranked_call_caption(multi, &path, source, &wrong_text), multi.caption(source));
+        assert_eq!(ranked_call_caption(multi, &path, source, &[]), multi.caption(source), "previous-page rows confer no credit");
+        let same_line = sites.iter().filter(|site| site.line == 6 && site.name == "Needle")
+            .map(|site| ranked_call_caption(site, &path, source, &rows)).collect::<Vec<_>>();
+        assert_eq!(same_line.len(), 2);
+        assert_ne!(same_line[0], same_line[1], "same-line sites need distinct coordinates");
+        assert!(same_line.iter().all(|caption| caption.contains("call \"Needle\" at 6:") && caption.ends_with(" — source shown")));
+        // The caller finder owns invocations; a captured construction site
+        // exercises the same caption owner without claiming it is a caller.
+        let mut constructor = (**multi).clone();
+        let at = source.find("new Widget(value)").unwrap();
+        constructor.expression = at..at + "new Widget(value)".len();
+        constructor.name = "Widget".into();
+        constructor.construction = true;
+        constructor.line = 7;
+        assert!(ranked_call_caption(&constructor, &path, source, &rows).contains("construction \"Widget\" at 7:"));
+        let unicode = sites.iter().find(|site| site.line == 8).unwrap();
+        let unicode_line = source.lines().nth(7).unwrap();
+        let column = unicode_line[..unicode_line.find("Needle(3)").unwrap()].chars().count() + 1;
+        assert!(ranked_call_caption(unicode, &path, source, &rows).contains(&format!("at 8:{column} — source shown")));
+
+        let long_path = dir.path().join("clipped.ts");
+        let long_source = format!("function inspect() {{ const value = Needle(\"{}\"); }}\n", "x".repeat(1200));
+        std::fs::write(&long_path, &long_source).unwrap();
+        let long = callers::find_callers_batch(&HashSet::from(["Needle".into()]), &long_path,
+            &crate::index::bloom::BloomFilterCache::new(), None, 100).unwrap();
+        let long_site = long[0].1.site.as_ref().unwrap();
+        let mut clipped_text = String::new();
+        let mut clipped_rows = Vec::new();
+        push_ranked_source_line(&mut clipped_text, &mut clipped_rows, &long_path, 1, &long_source, None);
+        assert!(clipped_rows.is_empty() && clipped_text.contains("line clipped"));
+        assert_eq!(ranked_call_caption(long_site, &long_path, &long_source, &clipped_rows), long_site.caption(&long_source));
+    }
+
+    #[test]
+    fn attached_caller_prefix_can_follow_completed_caller_on_existing_continuation() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let caller_path = root.join("caller.ts");
+        let caller_source = "/** The caller re-admits the project before certification; never prepare a graph here. */\nexport function Caller() {\n  const result = Target();\n  return result;\n}\n";
+        std::fs::write(&caller_path, caller_source).unwrap();
+        let mut target_source = String::from("export function Target() {\n");
+        for index in 0..300 { writeln!(target_source, "  const stage{index} = {index};").unwrap(); }
+        target_source.push_str("  return 1;\n}\n");
+        std::fs::write(root.join("target.ts"), target_source).unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", 0);
+        let target_key = continuation::GroupKey::Target(lanes::target_key(target));
+        let cache = OutlineCache::new();
+        let first = (300..=1000).step_by(10).find_map(|allowance| {
+            let page = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, allowance)?;
+            (page.receipt.complete.contains(&key) && !page.receipt.complete.contains(&target_key)
+                && page.source_rows.iter().any(|row| row.path == caller_path && row.line == 4)
+                && !page.source_rows.iter().any(|row| row.path == caller_path && row.line == 1)).then_some(page)
+        }).expect("charged support can complete the caller before its optional rationale");
+        assert!(first.receipt.complete.contains(&key) && !first.receipt.complete.contains(&target_key)
+            && first.source_rows.iter().any(|row| row.path == caller_path && row.line == 4)
+            && !first.source_rows.iter().any(|row| row.path == caller_path && row.line == 1),
+            "complete caller, pending target and unshown optional comment must coexist: {}", first.text);
+        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 3000).unwrap();
+        assert!(next.text.contains("caller declaration context — name/alias candidate; target binding unverified"), "{}", next.text);
+        assert!(next.source_rows.iter().any(|row| row.path == caller_path && row.line == 1
+            && row.text == caller_source.lines().next().unwrap()), "{}", next.text);
+        assert!(next.source_rows.iter().any(|row| row.path == caller_path && row.line == 2)
+            && next.source_rows.iter().any(|row| row.path == caller_path && row.line == 3),
+            "comment needs current declaration and call source: {}", next.text);
+        assert!(!next.source_rows.iter().any(|row| row.path == caller_path && row.line == 4),
+            "the already-delivered caller body should not be replayed: {}", next.text);
+        assert!(next.receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((caller_path.clone(), 1))));
+        let after = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&next.receipt), 3000).unwrap();
+        assert!(!after.text.contains("caller declaration context —") && !after.text.contains("caller operation —"),
+            "a delivered prefix/body must not repeat: {}", after.text);
+        let mut evidence = lanes::SymbolLanes::default();
+        evidence.callers = bundle.get(target).unwrap().callers.clone();
+        let mut prepared = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        prepared.focus(&["callers".into()]);
+        let prepared_first = (300..=1000).step_by(10).find_map(|allowance| {
+            let page = format_ranked_with_allowance(&result, &cache, Some(&prepared), None, allowance)?;
+            (page.receipt.complete.contains(&key) && !page.receipt.complete.contains(&target_key)
+                && page.source_rows.iter().any(|row| row.path == caller_path && row.line == 4)
+                && !page.source_rows.iter().any(|row| row.path == caller_path && row.line == 1)).then_some(page)
+        }).expect("prepared caller completed while its comment and target remain pending");
+        let prepared_next = format_ranked_with_allowance(&result, &cache, Some(&prepared), Some(&prepared_first.receipt), 3000).unwrap();
+        assert!(prepared_next.text.contains("caller declaration context — prepared static candidate; not runtime-dispatch proof"),
+            "{}", prepared_next.text);
+        for line in [1, 2, 3] {
+            assert!(prepared_next.source_rows.iter().any(|row| row.path == caller_path && row.line == line),
+                "prepared continuation {line}: {}", prepared_next.text);
+        }
+        assert!(!prepared_next.source_rows.iter().any(|row| row.path == caller_path && row.line == 4),
+            "prepared already-delivered body repeated: {}", prepared_next.text);
+    }
+
+    #[test]
+    fn focused_caller_optional_offer_on_existing_target_continuation() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("write.ts");
+        std::fs::write(&path, include_str!("../../../../src/tools/write.ts")).unwrap();
+        let mut target_source = String::from("export async function executeWrite(options: any) {\n");
+        for index in 0..300 { writeln!(target_source, "  options.value = options.value + {index};").unwrap(); }
+        target_source.push_str("  return options.value;\n}\n");
+        std::fs::write(root.join("write-core.ts"), target_source).unwrap();
+        let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", 0);
+        let target_key = continuation::GroupKey::Target(lanes::target_key(target));
+        let cache = OutlineCache::new();
+        let first = (400..=2000).step_by(20).find_map(|allowance| {
+            let page = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, allowance)?;
+            (page.receipt.complete.contains(&key) && !page.receipt.complete.contains(&target_key)
+                && !page.source_rows.iter().any(|row| row.path == path && row.line == 68)).then_some(page)
+        }).expect("protected caller window fits before its optional operation");
+        assert!(first.receipt.complete.contains(&key) && !first.receipt.complete.contains(&target_key),
+            "caller window and pending target must coexist: {}", first.text);
+        assert!(!first.source_rows.iter().any(|row| row.path == path && row.line == 68));
+        assert!(first.receipt.required.get(&key).is_some_and(|rows| !rows.contains(&continuation::Obligation::Source((path.clone(), 68)))));
+        let second = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 3000).unwrap();
+        assert!(second.text.contains("caller operation — name/alias candidate"), "{}", second.text);
+        for line in 35..=74 { assert!(second.source_rows.iter().any(|row| row.path == path && row.line == line), "{line}: {}", second.text); }
+        assert!(second.receipt.complete.contains(&key));
+        assert!(second.receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((path.clone(), 71))));
+        assert!(!second.text.contains("omitted for page allowance"), "{}", second.text);
+        assert!(!second.receipt.complete.contains(&target_key), "second page must still have a pending target");
+        let third = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&second.receipt), 3000).unwrap();
+        assert!(!third.text.contains("caller operation —"), "already delivered operation repeated: {}", third.text);
+        println!("focused caller continuation first allowance=1000; second operation delivered; third not repeated with target pending");
+    }
+
+    #[test]
+    fn combined_focus_real_write_sources_disclose_result_transfer_under_component_pressure() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        // Real direct source modules, not synthetic bodies or pressure ballast.
+        let modules = [
+            ("src/tools/write.ts", include_str!("../../../../src/tools/write.ts")),
+            ("src/core/write-core.ts", include_str!("../../../../src/core/write-core.ts")),
+            ("src/core/mutation-queue.ts", include_str!("../../../../src/core/mutation-queue.ts")),
+            ("src/core/path-resolve.ts", include_str!("../../../../src/core/path-resolve.ts")),
+            ("src/core/read-renderer.ts", include_str!("../../../../src/core/read-renderer.ts")),
+            ("src/core/snapshot-store.ts", include_str!("../../../../src/core/snapshot-store.ts")),
+            ("src/core/text-normalize.ts", include_str!("../../../../src/core/text-normalize.ts")),
+            ("src/core/syntax-validation.ts", include_str!("../../../../src/core/syntax-validation.ts")),
+            ("src/core/harness-result.ts", include_str!("../../../../src/core/harness-result.ts")),
+            ("src/core/mutation-result.ts", include_str!("../../../../src/core/mutation-result.ts")),
+        ];
+        for (relative, source) in modules {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, source).unwrap();
+            eprintln!("component source {relative} SHA-256: {:x}", Sha256::digest(source.as_bytes()));
+        }
+        let target_path = root.join("src/core/write-core.ts");
+        let consumer_path = root.join("src/tools/write.ts");
+        let mutation_path = root.join("src/core/mutation-result.ts");
+        let target_source = modules.iter().find(|(path, _)| *path == "src/core/write-core.ts").unwrap().1;
+        let mutation_source = modules.iter().find(|(path, _)| *path == "src/core/mutation-result.ts").unwrap().1;
+        let line_of = |source: &str, needle: &str| source.lines().position(|line| line.contains(needle)).unwrap() as u32 + 1;
+        let reference_line = line_of(target_source, "const file: MutationFile =");
+        let mutation_start = line_of(mutation_source, "export interface MutationFile");
+        let mutation_end = mutation_start + mutation_source.lines().skip(mutation_start as usize).position(|line| line == "}").unwrap() as u32 + 1;
+        let transfer_line = line_of(modules[0].1, "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };");
+        let syntax_line = line_of(target_source, "Syntax: threw after landing");
+        let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        let evidence = bundle.get(target).unwrap();
+        let consumer = evidence.callers.iter().find(|caller| caller.path == consumer_path).unwrap().clone();
+        assert!(consumer.caller_range.is_some_and(|(start, end)| start <= transfer_line && transfer_line <= end));
+        assert!(!evidence.connections.is_empty());
+
+        // Sampled recorded reference visible in retained CONTINUATION-1-TEXT.
+        // This does not recreate its omitted prepared arrays or their coverage.
+        // Borrow only the parser-owned enclosing carrier, never its call role.
+        let calls = callers::find_callers_treesitter_batch(&target_path, &HashSet::from(["mutationConfirmation".into()]),
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), target_source, crate::types::Lang::TypeScript);
+        let mut reference_source = calls.into_iter().find(|(_, caller)| caller.line == reference_line).unwrap().1;
+        reference_source.site = None;
+        reference_source.call_text = target_source.lines().nth(reference_line as usize - 1).unwrap().into();
+        let mut captured = lanes::SymbolLanes::default();
+        captured.stored_connections.push(lanes::StoredConnection {
+            kind: "reference".into(), heading: "references — not function calls",
+            note: format!("reference: executeWrite -> MutationFile (src/core/mutation-result.ts:{mutation_start}, interface); src/core/write-core.ts:{reference_line}; sampled saved recorded reference; not an invocation"),
+            source: Some(reference_source),
+            definition: Some(callees::DeclarationCandidate { file: mutation_path, name: "MutationFile".into(),
+                start_line: mutation_start, end_line: mutation_end, signature: None, declaration: None }),
+        });
+        bundle.enrich(lanes::LaneBundle::from_prepared(target, captured, "function".into(), None));
+        bundle.focus(&["callers".into(), "callees".into(), "documentation".into()]);
+        let cache = OutlineCache::new();
+        let mut progress = continuation::Progress::default();
+        let mut returned = false;
+        let mut callee_qualified = false;
+        let mut reference_qualified = false;
+        let mut component_stop = None;
+        let mut terminal_omission = false;
+        let mut terminal_with_caller_cost = 0;
+        let mut syntax = scope::RenderScopeCache::default();
+        let digest = format!("{:X}", Sha256::digest(consumer.content.as_bytes()));
+        let (isolated_source, isolated_rows, unavailable) = caller_lane_block_progress(&[&consumer], None, true, &[], false, &mut syntax);
+        assert!(!unavailable);
+        assert!(isolated_rows.iter().any(|row| row.path == consumer_path && row.line == transfer_line
+            && row.text.trim() == "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"));
+        let isolated_block = format!("\ncaller operation — name/alias candidate; target binding unverified:\n  {} #{}:\n{}\n",
+            rel(&consumer_path, &root), &digest[..8], isolated_source.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
+        let isolated_cost = estimate_tokens(isolated_block.len() as u64);
+        assert!(isolated_cost <= 4_000, "the actual caller operation must be individually affordable in this native component");
+        eprintln!("component isolated caller operation: native cost={isolated_cost}; actual returned fields validated; this does not select caller-first allocation");
+        // A finite guard is not a terminal page. Failure here is explicitly
+        // inconclusive; real cursor/no-progress policy is outside this module.
+        for page_number in 1..=32 {
+            let page = format_ranked_with_allowance(&result, &cache, Some(&bundle),
+                if page_number == 1 { None } else { Some(&progress) }, 4_000).unwrap();
+            let mut delivered = BTreeMap::<String, Vec<u32>>::new();
+            for row in &page.source_rows {
+                let source = result.sources.retained_text(&row.path).unwrap();
+                assert_eq!(source.lines().nth(row.line as usize - 1), Some(row.text.as_str()), "non-verbatim delivery");
+                delivered.entry(rel(&row.path, &root)).or_default().push(row.line);
+            }
+            let transfer = page.source_rows.iter().find(|row| row.path == consumer_path && row.line == transfer_line);
+            if let Some(row) = transfer {
+                assert_eq!(row.text.trim(), "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };");
+            }
+            let attributable_omission = page.text.lines().filter(|line| line.starts_with("caller src/tools/write.ts ["))
+                .filter_map(|line| line.split_once('[')?.1.split_once(": omitted for ").map(|(ranges, _)| ranges))
+                .flat_map(|ranges| ranges.split(','))
+                .filter_map(|range| { let (start, end) = range.split_once("..")?; Some((start.parse::<u32>().ok()?, end.parse::<u32>().ok()?)) })
+                .any(|(start, end)| start <= transfer_line && end >= transfer_line);
+            let pending = bundle.group_keys(target).iter().filter(|key| !page.receipt.complete.contains(*key)
+                && !progress.complete.contains(*key)).count();
+            eprintln!("component page {page_number}; native allowance=4000 (not final reference-token proof); returned_now={}; previously_returned={returned}; attributable_omission={attributable_omission}; pending_groups={pending}; actual delivered rows={}",
+                transfer.is_some(), serde_json::to_string(&delivered).unwrap());
+            eprintln!("component page {page_number} text:\n{}", page.text);
+            if page_number == 1 {
+                assert!(pending > 0, "the real source slice did not establish component pressure");
+                assert!(page.source_rows.iter().any(|row| row.path == target_path && row.line == syntax_line
+                    && row.text.contains("Syntax: threw after landing")), "the independent syntax-failure answer must survive");
+            }
+            callee_qualified |= page.text.contains("same/imported-name candidates; binding unverified")
+                || page.text.contains("source-container candidates; binding unverified");
+            reference_qualified |= page.text.contains("sampled saved recorded reference; not an invocation");
+            let chargeable_bytes = matching_chargeable_bytes(&page.text, &page.matching_source);
+            let (extra_source, extra_rows, extra_unavailable) = caller_lane_block_progress(&[&consumer], None, true,
+                &page.source_rows.iter().collect::<Vec<_>>(), false, &mut syntax);
+            assert!(!extra_unavailable);
+            let extra_block = format!("\ncaller operation — name/alias candidate; target binding unverified:\n  {} #{}:\n{}\n",
+                rel(&consumer_path, &root), &digest[..8], extra_source.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
+            terminal_with_caller_cost = estimate_tokens(chargeable_bytes.saturating_add(extra_block.len()) as u64);
+            eprintln!("component allocation page {page_number}: native chargeable={} tokens; append-caller total={terminal_with_caller_cost}; additional caller rows={}; competing source rows are recorded above",
+                estimate_tokens(chargeable_bytes as u64), serde_json::to_string(&extra_rows.iter().map(|row| row.line).collect::<Vec<_>>()).unwrap());
+            returned |= transfer.is_some();
+            let previous = progress.clone();
+            progress.merge(&page.receipt);
+            let required_complete = progress.complete.contains(&continuation::GroupKey::Target(lanes::target_key(target)))
+                && bundle.group_keys(target).iter().all(|key| progress.complete.contains(key));
+            if required_complete || progress == previous {
+                component_stop = Some(if required_complete { "completed retained component groups" } else { "unchanged component progress" });
+                terminal_omission = attributable_omission;
+                eprintln!("component stopping condition at page {page_number}: {}; NOT the real cursor gate", component_stop.unwrap());
+                break;
+            }
+        }
+        assert!(callee_qualified && reference_qualified, "competing callee/reference meanings must survive");
+        assert!(component_stop.is_some(), "INCONCLUSIVE: 32-page safety guard reached while component progress continued; no terminal limit established");
+        eprintln!("component disposition: returned result.text/details delivered={returned}; stop={}; sampled reference only; no complete prepared replay, cursor-gate execution, documentation attachment, or final wrapper/token proof", component_stop.unwrap());
+        if !returned {
+            assert!(terminal_omission, "undelivered returned fields need an attributable limit at the component stopping condition");
+            assert!(terminal_with_caller_cost > 4_000,
+                "caller expansion fits beside the actual terminal allocation; omission is not an established competing-allocation limit");
+        }
+    }
+
+    #[test]
+    fn focused_caller_continuation_with_completed_target_source_and_pending_relationship() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("write.ts");
+        let current_write_source = include_str!("../../../../src/tools/write.ts");
+        eprintln!("current write.ts source SHA-256: {:x}", <sha2::Sha256 as sha2::Digest>::digest(current_write_source.as_bytes()));
+        std::fs::write(&path, current_write_source).unwrap();
+        std::fs::write(root.join("write-core.ts"),
+            "export async function executeWrite(options: any) { return options.content; }\n").unwrap();
+        let test_path = root.join("recovery.ts");
+        let test_source = format!("export function flush() {{\n  try {{\n{}  }} finally {{\n    executeWrite(1);\n  }}\n}}\n",
+            (0..200).map(|index| format!("    const step{index} = '{}';\n", "x".repeat(70))).collect::<String>());
+        std::fs::write(&test_path, test_source).unwrap();
+        let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let carriers = &bundle.get(target).unwrap().callers;
+        let index = |path: &Path| carriers.iter().position(|caller| caller.path == path).unwrap();
+        let key = |index| continuation::GroupKey::Lane(lanes::target_key(target), "callers", index);
+        let target_key = continuation::GroupKey::Target(lanes::target_key(target));
+        let cache = OutlineCache::new();
+        let first = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, 1100).unwrap();
+        assert!(first.receipt.complete.contains(&target_key), "target source should fit: {}", first.text);
+        assert!(first.receipt.complete.contains(&key(index(&path))), "ordinary caller window must be represented: {}", first.text);
+        assert!(!first.receipt.complete.contains(&key(index(&test_path))), "recovery relationship must remain pending");
+        assert!(!first.source_rows.iter().any(|row| row.path == path && row.line == 68));
+        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 3000).unwrap();
+        assert!(next.text.contains("caller operation — name/alias candidate"), "{}", next.text);
+        for line in 35..=75 {
+            assert!(next.source_rows.iter().any(|row| row.path == path && row.line == line), "{line}: {}", next.text);
+        }
+        assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), 71))));
+        let transferred = next.source_rows.iter().find(|row| row.path == path && row.line == 74).unwrap();
+        assert_eq!(transferred.text.trim(), "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };",
+            "the caller must transfer the landed result's text and details, not merely display an earlier warning row");
+        assert!(next.source_rows.iter().any(|row| row.path == path && row.line == 71
+            && row.text.contains("appendMutationWarning(result.text, warning, \"qmd_refresh\")")),
+            "the consumer warning is QMD refresh handling, not syntax-validation failure");
+        assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), 74))),
+            "displayed result transfer must belong to the caller-operation receipt");
+        let again = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&next.receipt), 3000).unwrap();
+        assert!(!again.text.contains("caller operation —"), "already delivered while recovery remains pending: {}", again.text);
+    }
+
+    #[test]
+    fn focused_caller_does_not_revive_a_fully_completed_target() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("write.ts");
+        std::fs::write(&path, include_str!("../../../../src/tools/write.ts")).unwrap();
+        std::fs::write(root.join("write-core.ts"), "export function executeWrite(value: any) { return value; }\n").unwrap();
+        let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let target_key = continuation::GroupKey::Target(lanes::target_key(target));
+        let cache = OutlineCache::new();
+        let complete = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, 1000).unwrap();
+        assert!(complete.receipt.complete.contains(&target_key)
+            && bundle.group_keys(target).iter().all(|key| complete.receipt.complete.contains(key)),
+            "target and relationships must all be complete: {}", complete.text);
+        assert!(!complete.source_rows.iter().any(|row| row.path == path && row.line == 68));
+        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&complete.receipt), 3000).unwrap();
+        assert!(!next.text.contains("caller operation —"), "complete answer revived: {}", next.text);
+        assert!(!next.receipt.required.values().any(|lines| lines.contains(&continuation::Obligation::Source((path.clone(), 68)))));
+    }
+
+    #[test]
+    fn focused_caller_shared_target_source_credits_the_admitted_role() {
+        use crate::dispatch::{NativeSession, OperationContext, ReadFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("recursive.ts");
+        let source = format!("export function Target(value: number) {{\n  if (value <= 0) return 0;\n  const result = Target(value - 1);\n{}  return result;\n}}\n",
+            (0..20).map(|index| format!("  const step{index} = value + {index};\n")).collect::<String>());
+        std::fs::write(&path, &source).unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let native = NativeSession::new(&root, false).unwrap();
+        let context = OperationContext::for_session(&native, ReadFormat::Plain, true);
+        let mut bundle = lanes::collect(&[target], &result, &native.bloom,
+            crate::walk::Visibility::Project, &[], &context).unwrap();
+        bundle.focus(&["callers".into()]);
+        let caller = &bundle.get(target).unwrap().callers;
+        let index = caller.iter().position(|caller| caller.path == path && caller.line == 3).unwrap();
+        let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", index);
+        let last = source.lines().count() as u32;
+        assert!(!caller_requirements(&caller[index]).contains(&(path.clone(), last - 1)),
+            "ordinary window alone must not already require the shared return row");
+        let card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 3000).unwrap();
+        assert!(card.source_rows.iter().any(|row| row.path == path && row.line == last - 1), "{}", card.text);
+        assert!(card.receipt.complete.contains(&key));
+        assert!(card.receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((path.clone(), last - 1))),
+            "shared return row should be credited to caller after relationship admission");
+        assert!(!card.text.contains("caller operation —"), "shared full source should not be repeated: {}", card.text);
+    }
+
+    #[test]
+    fn focused_caller_unaffordable_offer_marks_source_without_forcing_pagination_or_widening_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target_path = root.join("target.ts");
+        std::fs::write(&target_path, "function Target(value: number) { return value; }\n").unwrap();
+        let large_path = root.join("large.ts");
+        let large = format!("function large() {{\n  const result = Target(1);\n{}  return result;\n}}\n",
+            (0..100).map(|index| format!("  const step{index} = '{}';\n", "x".repeat(70))).collect::<String>());
+        std::fs::write(&large_path, &large).unwrap();
+        let callback_path = root.join("callback.ts");
+        std::fs::write(&callback_path,
+            "function outer(items: number[]) {\n  return items.map(item => {\n    const result = Target(item);\n    return result;\n  });\n}\n").unwrap();
+        let result = symbol::search("Target", &root, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let calls = [large_path.clone(), callback_path.clone()].into_iter().map(|path| {
+            callers::find_callers_batch(&HashSet::from(["Target".into()]), &path,
+                &crate::index::bloom::BloomFilterCache::new(), None, 100).unwrap()[0].1.clone()
+        }).collect::<Vec<_>>();
+        assert_eq!(calls[1].calling_function, "<anonymous>");
+        let mut evidence = lanes::SymbolLanes::default();
+        evidence.callers = calls;
+        let mut bundle = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
+        bundle.focus(&["callers".into()]);
+        let card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 1500).unwrap();
+        assert!(card.text.contains("const result = Target(1)") && card.text.contains("const result = Target(item)"), "{}", card.text);
+        assert!(card.text.contains("omitted for page allowance") && card.text.contains("Exact source: read({path:"), "{}", card.text);
+        assert!(!card.source_rows.iter().any(|row| row.path == large_path && row.text.contains("return result;")));
+        assert!(!card.text.contains("caller operation —"), "neither unaffordable body nor enclosing callback is an offer: {}", card.text);
+        let large_key = continuation::GroupKey::Lane(lanes::target_key(target), "callers", 0);
+        assert!(card.receipt.complete.contains(&large_key), "optional source cannot force another page");
+        assert!(!card.receipt.required.get(&large_key).unwrap().contains(&continuation::Obligation::Source((large_path.clone(), 103))));
+        assert!(estimate_tokens(card.text.len() as u64) <= 1500);
+        bundle.focus(&[]);
+        let ordinary = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 1500).unwrap();
+        assert!(!ordinary.text.contains("caller operation —") && !ordinary.text.contains("optional operation context"));
+    }
+
+    #[test]
+    fn ranked_rust_type_preserves_outer_attributes_and_associated_comment() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lanes.rs");
+        let source = "#![allow(dead_code)]\n\n/// Lane selection state.\n#[derive(\n    Debug,\n    Default,\n    Clone,\n)]\n#[cfg_attr(test, derive(PartialEq, Eq))]\nstruct LaneBundle {\n    prepared_kind: Option<String>,\n}\n\nimpl LaneBundle {\n    fn prepared(&self) -> bool {\n        self.prepared_kind.is_some()\n    }\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let result = symbol::search("LaneBundle", root.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let prepared = lanes::LaneBundle::from_prepared(
+            matched,
+            lanes::SymbolLanes::default(),
+            "struct".into(),
+            Some(10),
+        );
+        for (mode, card) in [
+            ("live exact", format_exact_ranked_card(&result, &OutlineCache::new(), None, None)),
+            ("live ranked", format_ranked_with_allowance(&result, &OutlineCache::new(), None, None, 4_000)),
+            ("prepared exact", format_exact_ranked_card(&result, &OutlineCache::new(), None, Some(&prepared))),
+            ("prepared ranked", format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 4_000)),
+        ] {
+            let card = card.unwrap();
+            let lines = card.source_rows.iter().filter(|row| row.path == path)
+                .map(|row| row.line).collect::<HashSet<_>>();
+            assert!((3..=12).all(|line| lines.contains(&line)), "{mode}: {}", card.text);
+            assert!(!lines.contains(&1), "inner module attributes do not belong to the type: {mode}: {}", card.text);
+            assert!(lines.contains(&14) && card.text.contains("impl LaneBundle {"), "{mode}: {}", card.text);
+        }
+    }
+
+    #[test]
+    fn ranked_rust_outer_attributes_survive_blank_lines_and_intervening_comments() {
+        for (name, source, declaration_line) in [
+            (
+                "BlankSeparated",
+                "#[derive(Debug, Default, Clone)]\n\nstruct BlankSeparated;\n",
+                3,
+            ),
+            (
+                "CommentSeparated",
+                "#[derive(Debug, Default, Clone)]\n// A regular comment does not detach the attribute.\n\nstruct CommentSeparated;\n",
+                4,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("attributes.rs");
+            std::fs::write(&path, source).unwrap();
+            let result = symbol::search(name, root.path(), None, None, false).unwrap();
+            let matched = exact_primary_definition(&result).unwrap();
+            let prepared = lanes::LaneBundle::from_prepared(
+                matched,
+                lanes::SymbolLanes::default(),
+                "struct".into(),
+                Some(declaration_line),
+            );
+            for (mode, card) in [
+                ("live exact", format_exact_ranked_card(&result, &OutlineCache::new(), None, None)),
+                ("live ranked", format_ranked_with_allowance(&result, &OutlineCache::new(), None, None, 4_000)),
+                ("prepared exact", format_exact_ranked_card(&result, &OutlineCache::new(), None, Some(&prepared))),
+                ("prepared ranked", format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 4_000)),
+            ] {
+                let card = card.unwrap();
+                let lines = card.source_rows.iter().filter(|row| row.path == path)
+                    .map(|row| row.line).collect::<HashSet<_>>();
+                assert!(lines.contains(&1), "{name}/{mode}: {}", card.text);
+                assert!(lines.contains(&declaration_line), "{name}/{mode}: {}", card.text);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_rust_attributes_remain_pending_and_advance_without_signature_exemption() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.rs");
+        let mut source = String::from("/// Large declaration prefix.\n");
+        for index in 0..160 {
+            let _ = writeln!(source, "#[doc = \"attribute {index}\"]");
+        }
+        source.push_str("struct Large {\n    value: i32,\n}\n\nimpl Large {\n    fn value(&self) -> i32 {\n        self.value\n    }\n}\n");
+        std::fs::write(&path, &source).unwrap();
+        let result = symbol::search("Large", root.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let key = continuation::GroupKey::Target(lanes::target_key(matched));
+        let first = format_ranked_with_allowance(
+            &result,
+            &OutlineCache::new(),
+            None,
+            None,
+            4_000,
+        ).unwrap();
+        assert!(!first.receipt.complete.contains(&key), "withheld attributes are required source: {}", first.text);
+        assert!(first.source_rows.iter().filter(|row| row.line <= 161).count() <= RANKED_TARGET_NONBLANK_CAP,
+            "attributes do not inherit the declaration signature exception: {}", first.text);
+
+        let prepared = lanes::LaneBundle::from_prepared(
+            matched,
+            lanes::SymbolLanes::default(),
+            "struct".into(),
+            Some(162),
+        );
+        let prepared_first = format_exact_ranked_card_with_allowance(
+            &result,
+            &OutlineCache::new(),
+            None,
+            Some(&prepared),
+            4_000,
+        ).unwrap();
+        assert!(!prepared_first.receipt.complete.contains(&key),
+            "prepared trimming cannot mark an omitted source prefix complete: {}", prepared_first.text);
+        let prepared_refit = format_ranked_with_allowance(
+            &result,
+            &OutlineCache::new(),
+            Some(&prepared),
+            Some(&prepared_first.receipt),
+            4_000,
+        ).unwrap();
+        assert!(prepared_refit.source_rows.iter().any(|row| row.line < 162),
+            "a prepared refit must advance into its structurally recovered prefix: {}", prepared_refit.text);
+        assert!(prepared_refit.source_rows.iter().filter(|row| row.line <= 161).count() <= RANKED_TARGET_NONBLANK_CAP,
+            "prepared refits retain the existing target-row safeguard: {}", prepared_refit.text);
+
+        let second = format_ranked_with_allowance(
+            &result,
+            &OutlineCache::new(),
+            None,
+            Some(&first.receipt),
+            4_000,
+        ).unwrap();
+        assert!(second.source_rows.iter().any(|row| row.line < 162), "continuation must advance into the prefix: {}", second.text);
+        assert!(second.source_rows.iter().filter(|row| row.line <= 161).count() <= RANKED_TARGET_NONBLANK_CAP,
+            "continuation retains the existing target-row safeguard: {}", second.text);
+        let third = format_ranked_with_allowance(
+            &result,
+            &OutlineCache::new(),
+            None,
+            Some(&second.receipt),
+            4_000,
+        ).unwrap();
+        assert!(third.receipt.complete.contains(&key), "bounded continuation must finish without a stuck cursor: {}", third.text);
+        assert!(third.source_rows.iter().any(|row| row.line == 1), "the associated comment remains required: {}", third.text);
+    }
+
+    #[test]
+    fn oversized_single_multiline_rust_attribute_pages_without_false_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("multiline.rs");
+        let mut source = String::from("#[cfg_attr(any(),\n");
+        for index in 0..160 {
+            let _ = writeln!(source, "    doc = \"attribute {index}\",");
+        }
+        source.push_str(")]\nstruct MultilineAttribute;\n");
+        std::fs::write(&path, &source).unwrap();
+        let result = symbol::search("MultilineAttribute", root.path(), None, None, false).unwrap();
+        let matched = exact_primary_definition(&result).unwrap();
+        let key = continuation::GroupKey::Target(lanes::target_key(matched));
+        let declaration_line = 163;
+        let mut prior = None;
+        let mut seen = HashSet::new();
+        let mut completed = false;
+        for page in 0..4 {
+            let card = format_ranked_with_allowance(
+                &result,
+                &OutlineCache::new(),
+                None,
+                prior.as_ref(),
+                4_000,
+            ).unwrap();
+            let page_lines = card.source_rows.iter().filter(|row| row.path == path)
+                .map(|row| row.line).collect::<HashSet<_>>();
+            assert!(page_lines.iter().filter(|line| **line < declaration_line).count()
+                <= RANKED_TARGET_NONBLANK_CAP,
+                "a multiline attribute does not inherit the signature exception: {}", card.text);
+            let prior_count = seen.len();
+            seen.extend(page_lines);
+            let advanced = seen.len() > prior_count;
+            if page == 0 {
+                assert!(!card.receipt.complete.contains(&key),
+                    "an omitted part of one multiline attribute remains required: {}", card.text);
+            }
+            if card.receipt.complete.contains(&key) {
+                completed = true;
+                break;
+            }
+            assert!(advanced, "an incomplete multiline-attribute cursor must advance: {}", card.text);
+            prior = Some(card.receipt);
+        }
+        assert!(completed, "bounded continuation must finish the multiline attribute");
+        let missing = (1..=declaration_line).filter(|line| !seen.contains(line)).collect::<Vec<_>>();
+        assert!(missing.is_empty(),
+            "completion cannot omit source inside the declaration-owned attribute: {missing:?}");
     }
 
     #[test]
@@ -7604,10 +11359,10 @@ mod tests {
         )
         .unwrap();
         assert!(output.contains("kind: struct + impl blocks"));
-        assert!(output.contains("[1-3]: struct Widget {"));
-        assert!(output.contains("[5-9]: impl Widget {"));
-        assert!(output.contains("[11-15]: impl std::fmt::Display for Widget {"));
-        assert!(output.contains("[17-19]: fn build() {"));
+        assert!(output.contains("[1..3]: struct Widget {"));
+        assert!(output.contains("[5..9]: impl Widget {"));
+        assert!(output.contains("[11..15]: impl std::fmt::Display for Widget {"));
+        assert!(output.contains("[17..19]: fn build() {"));
         assert!(!output.contains("17: fn build() {"));
         assert!(output.contains("18:     let _ = Widget::new();"));
     }
@@ -7636,7 +11391,7 @@ mod tests {
             Some(4_000),
         )
         .unwrap();
-        assert!(output.contains("[1-166]: export function enormous("));
+        assert!(output.contains("[1..166]: export function enormous("));
         assert!(output.contains("2:   first: number,"));
         assert!(output.contains("3:   second: number,"));
         assert!(output.contains("4: ): number {"));
@@ -7680,8 +11435,8 @@ mod tests {
             Some(4_000),
         )
         .unwrap();
-        assert!(second.contains("[1-12]: class Seen {"));
-        assert!(second.contains("[2-11: omitted already read this session]"));
+        assert!(second.contains("[1..12]: class Seen {"));
+        assert!(second.contains("[2..11: omitted already read this session]"));
         assert!(second.contains("12: }"));
 
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -7846,8 +11601,8 @@ mod tests {
                 );
             }
             let (text, rows) = caller_lane_block(&[caller], Some(&session), true, &[]);
-            assert!(text.contains("[2-10]: function outer"), "{text}");
-            assert!(text.contains("[3-9]:   return items.map(("), "{text}");
+            assert!(text.contains("[2..10]: function outer"), "{text}");
+            assert!(text.contains("[3..9]:   return items.map(("), "{text}");
             for line in 3..=7 {
                 assert_eq!(
                     rows.iter().filter(|row| row.line == line).count(),
@@ -7881,7 +11636,7 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().unwrap(),
         );
         let (text, rows) = caller_lane_block(&[&matches[0].1], Some(&session), true, &[]);
-        assert!(text.contains("[3-6]:   return items.map(("), "{text}");
+        assert!(text.contains("[3..6]:   return items.map(("), "{text}");
         for line in 3..=6 {
             assert_eq!(
                 rows.iter().filter(|row| row.line == line).count(),
@@ -8016,7 +11771,7 @@ mod tests {
                 "{}",
                 card.text
             );
-            assert!(!card.text.contains("[2-2]:"), "{}", card.text);
+            assert!(!card.text.contains("[2..2]:"), "{}", card.text);
             assert!(card.text.contains("use [2]: source above"), "{}", card.text);
             assert!(
                 card.text.contains("not runtime-dispatch proof"),
@@ -8131,5 +11886,61 @@ mod tests {
             3
         );
         assert!(!refused.contains("fn small()"));
+    }
+
+    #[test]
+    fn matching_accounting_rejects_prepared_role_laundering_and_mixed_physical_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("constant.rs");
+        std::fs::write(&path, "pub const Owned: i32 = 1;\n").unwrap();
+        let result = symbol::search("Owned", &path, None, None, false).unwrap();
+        let target = exact_primary_definition(&result).unwrap();
+        let bundle = lanes::LaneBundle::from_prepared(target, lanes::SymbolLanes::default(), "function".into(), None);
+        let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&bundle), 4000).unwrap();
+        assert!(card.matching_source.is_empty(), "a prepared function label cannot turn constant source into matching callable code");
+        for (name, source) in [("mixed.ts", "function Owned() { return 1; } function Neighbor() { return 2; }\n"),
+            ("mixed.ts", "class Parent { Owned() { return 1; } }\n"),
+            ("mixed.rs", "fn Owned() -> i32 { 1 } fn Neighbor() -> i32 { 2 }\n"),
+            ("mixed.rs", "impl Parent { fn Owned() -> i32 { 1 } }\n")] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            let result = symbol::search("Owned", &path, None, None, false).unwrap();
+            let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, None, 4000).unwrap();
+            assert!(!card.source_rows.is_empty(), "complete mixed rows remain certified source");
+            assert!(card.matching_source.is_empty(), "supporting sibling/parent code sharing the physical row stays charged: {}", card.text);
+        }
+    }
+
+    #[test]
+    fn matching_accounting_discretionary_depth_cannot_replace_a_transport_safe_connected_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owners.ts");
+        let mut source = String::new();
+        for owner in 0..4 {
+            source.push_str(&format!("export function quasarOperation{owner}() {{\n"));
+            for row in 0..90 { source.push_str(&format!("  const field{row} = '{}';\n", "x".repeat(850))); }
+            source.push_str("  return helper();\n}\n");
+        }
+        source.push_str("function helper() { return 1; }\n");
+        std::fs::write(&path, &source).unwrap();
+        let mut result = symbol::search("quasarOperation0", &path, None, None, false).unwrap();
+        result.matches.retain(|matched| matched.is_definition);
+        for owner in 1..4 {
+            result.matches.extend(symbol::search(&format!("quasarOperation{owner}"), &path, None, None, false).unwrap().matches.into_iter().filter(|matched| matched.is_definition));
+        }
+        result.query = "quasar operation".into();
+        result.total_found = result.matches.len();
+        result.definitions = result.matches.len();
+        let targets = fuzzy::rich_targets(&result);
+        assert_eq!(targets.len(), 4);
+        let native = crate::dispatch::NativeSession::new(directory.path(), false).unwrap();
+        let context = crate::dispatch::OperationContext::for_session(&native, crate::dispatch::ReadFormat::Plain, true);
+        let bundle = lanes::collect(&targets, &result, &native.bloom, crate::walk::Visibility::Project, &[], &context).unwrap();
+        let formatted = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 4000).unwrap();
+        assert!(formatted.text.len() > 16_000 && formatted.text.len() < 128 * 1024,
+            "free source must retain the safe baseline rather than compel >128-KiB discretionary bodies: {} bytes", formatted.text.len());
+        assert!(formatted.text.contains("helper") && formatted.text.contains("connections"), "protected connections survive the rejected depth offer");
+        assert!(estimate_tokens(matching_chargeable_bytes(&formatted.text, &formatted.matching_source) as u64) < 4000);
+        assert!(formatted.receipt.complete.len() < formatted.receipt.required.len(), "withheld matching bodies remain pending, never credited");
     }
 }

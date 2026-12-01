@@ -57,7 +57,7 @@ test("docs_search, ls, and read return typed invalid-call evidence before execut
   const file = join(cwd, "a.ts");
   await writeFile(file, "export const a = 1;\n");
   assert.match(await call(pi.tool("docs_search"), { query: "x", page: 0 }, cwd), /INVALID CALL: docs_search[\s\S]*nothing ran/i);
-  assert.match(await call(pi.tool("ls"), { path: file }, cwd), /INVALID CALL: ls[\s\S]*directory[\s\S]*nothing ran/i);
+  assert.match(await call(pi.tool("ls"), { path: file }, cwd), /a\.ts\s+file · 1L ·/);
   assert.match(await call(pi.tool("read"), {}, cwd), /INVALID CALL: read[\s\S]*nothing ran/i);
 });
 
@@ -78,9 +78,10 @@ test("grep clean-break union returns actionable invalid-call evidence and valida
     { query: "target", kind: "content", scope: file },
     { pattern: "target", paths: file, output: "ranked", contextLines: 1 },
     { pattern: "target", paths: file, output: "matches", syntax: "symbol" },
-    { cursor: "opaque", pattern: "target" },
-    { pattern: "target", paths: file, output: "matches", contextLines: 11 },
   ]) assert.match(await call(pi.tool("grep"), params, cwd), /INVALID CALL: grep[\s\S]*(?:Nothing ran|nothing ran)/i);
+  const clamped = await call(pi.tool("grep"), { pattern: "target", paths: file, output: "matches", contextLines: 11 }, cwd);
+  assert.doesNotMatch(clamped, /INVALID CALL: grep/);
+  assert.match(clamped, /const target = 1/);
   assert.match(await call(pi.tool("grep"), { pattern: "target", paths: [file, file], output: "ranked" }, cwd), /INVALID CALL: grep[\s\S]*multiple targets/);
 });
 
@@ -91,42 +92,6 @@ test("grep explains regex-looking tokens after a literal zero", async () => {
   await writeFile(file, "const oldName = 1;\n");
   const text = await call(pi.tool("grep"), { pattern: "oldName|newName", paths: file, output: "matches", syntax: "literal" }, cwd);
   assert.match(text, /Literal-pattern guidance:[\s\S]*Resolved: literal[\s\S]*syntax:'regex'[\s\S]*do not repeat/i);
-});
-
-test("explore enforces clean-break schema and limit", async () => {
-  const pi = makePi();
-  jeitoCodeweavePiExtension(pi);
-  const cwd = await mkdtemp(join(tmpdir(), "param-explore-"));
-  await writeFile(join(cwd, "README.md"), "# Demo\n");
-  assert.match(await call(pi.tool("explore"), { query: "help me understand this repo", view: "code", scope: cwd, limit: 0 }, cwd), /INVALID CALL: explore[\s\S]*limit/i);
-  assert.match(await call(pi.tool("explore"), { query: "help me understand this repo", view: "code", scope: cwd, limit: -1 }, cwd), /INVALID CALL: explore[\s\S]*limit/i);
-  assert.match(await call(pi.tool("explore"), { query: "help me understand this repo", view: "code", path: cwd }, cwd), /INVALID CALL: explore[\s\S]*(?:obsolete|unknown field)/i);
-  assert.match(await call(pi.tool("explore"), { query: "help me understand this repo", view: "code", scope: cwd, detail: "verbose" }, cwd), /INVALID CALL: explore[\s\S]*(?:obsolete|unknown field)/i);
-  const unavailable = await call(pi.tool("explore"), { query: "help me understand this repo", view: "map", scope: cwd, limit: 1 }, cwd);
-  assert.match(unavailable, /UNAVAILABLE: graph map unavailable/);
-});
-
-test("trace enforces strict single and batch contracts", async () => {
-  const pi = makePi();
-  jeitoCodeweavePiExtension(pi);
-  const cwd = await mkdtemp(join(tmpdir(), "param-trace-"));
-  await writeFile(join(cwd, "a.ts"), "export function target() {}\n");
-  const invalid = [
-    { target: "target", relation: "callers", scope: cwd, limit: 0 },
-    { target: "target", relation: "callers", scope: cwd, limit: -1 },
-    { target: "target", relation: "usages", scope: cwd },
-    { target: "target", relation: "callers", path: cwd },
-    { target: "target", targets: ["a", "b"], relation: "callers", scope: cwd },
-    { targets: ["a", "b"], relation: "path", to: "Node", scope: cwd },
-    { targets: ["a", "b"], relation: "callers", scope: cwd, page: 2 },
-    { targets: ["a", "b"], relation: "callers", scope: cwd, limit: 16 },
-    { targets: ["target"], relation: "callers", scope: cwd },
-    { targets: ["target", "target"], relation: "callers", scope: cwd },
-    { targets: "target", relation: "callers", scope: cwd },
-  ];
-  for (const params of invalid) assert.match(await call(pi.tool("trace"), params, cwd), /INVALID CALL: trace/);
-  assert.match(pi.tool("trace").description, /one wiring question/);
-  assert.match(pi.tool("trace").parameters.properties.relation.description, /callers\/callees\/tests for symbols[\s\S]*imports\/importers for files[\s\S]*path\/explain for graph nodes/);
 });
 
 
@@ -145,9 +110,8 @@ test("diff rejects invalid view/legacy selectors and validates numeric params", 
     { a: "a.txt", b: "b.txt", detail: "verbose", view: "patch" },
     { a: "a.txt", b: "b.txt", cwd, view: "patch" },
     { a: "a.txt", b: "b.txt", search: "target", view: "patch" },
-    { root: cwd, view: "structure", expand: 1 },
+    { a: "a.txt", b: "b.txt", view: "structure", expand: 1 },
   ]) assert.match(await call(pi.tool("diff"), params, cwd), /INVALID CALL: diff[\s\S]*nothing ran/i);
-  // valid expand/budget still work
   const ok = await call(pi.tool("diff"), { a: "a.txt", b: "b.txt", expand: 1, budget: 5000, view: "patch" }, cwd);
   assert.match(ok, /three|two/);
 });
@@ -163,7 +127,7 @@ test("diff schema documents source separation and parameter combination limits",
   assert.match(properties.source.description, /index-only/);
   assert.match(properties.scope.description, /deleted paths accepted/);
   assert.match(properties.a.description, /Requires b/);
-  assert.match(properties.search.description, /structure view only/i);
+  assert.match(properties.search.description, /Review\/default and structure: case-insensitive substring selection/);
   assert.match(properties.expand.description, /a\/b summary\/patch only/);
   assert.match(properties.budget.description, /means incomplete/);
 });
@@ -190,10 +154,11 @@ test("diff source:'staged' uses cached/staged diff, not a raw positional ref", a
   assert.match(staged, /pineapple/, `staged diff must show the staged README change; got:\n${staged}`);
   assert.doesNotMatch(staged, /durian/, `staged diff must not leak unstaged working-tree changes; got:\n${staged}`);
 
-  const summary = await call(pi.tool("diff"), { source: "staged", root: cwd }, cwd);
-  assert.match(summary, /Read-only staged\/index summary/);
-  assert.match(summary, /Changed files \(1\)/);
-  assert.match(summary, /README\.md/);
+  const review = await call(pi.tool("diff"), { source: "staged", root: cwd }, cwd);
+  assert.match(review, /Diff review — staged\/index/);
+  assert.match(review, /Before\/after rows are comparison evidence, not current edit authority/);
+  assert.match(review, /pineapple/);
+  assert.doesNotMatch(review, /durian/, "default review must not include the unstaged change");
 
   const working = await call(pi.tool("diff"), { root: cwd, view: "patch" }, cwd);
   assert.match(working, /Read-only unstaged working-tree patch/, `working diff should explain it is read-only:\n${working}`);
@@ -235,7 +200,7 @@ test("diff rejects option-like and invalid sources in every repository view", as
   }
 });
 
-test("diff budget truncation includes an explicit marker", async () => {
+test("diff tiny patch budget refuses to deliver incomplete comparison identity", async () => {
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
   const cwd = await mkdtemp(join(tmpdir(), "param-diff-truncate-"));
@@ -248,6 +213,7 @@ test("diff budget truncation includes an explicit marker", async () => {
   await writeFile(join(cwd, "README.md"), `${"changed line\n".repeat(80)}`);
 
   const out = await call(pi.tool("diff"), { root: cwd, budget: 200, view: "patch" }, cwd);
-  assert.match(out, /Output truncated at 200 chars/);
-  assert.match(out, /larger budget or narrower scope/);
+  assert.match(out, /ERROR: patch budget cannot hold comparison identity and omission\/status evidence/);
+  assert.match(out, /No patch source delivered/);
+  assert.doesNotMatch(out, /^diff --git/m);
 });

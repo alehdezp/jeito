@@ -1,0 +1,95 @@
+---
+name: subagent-mastery
+description: "Coordinate host-agnostic persistent teammates (challenger, zone-<area>, research-lead), maintain versioned TeammateCapsule state in LEDGER.md, apply child-context role slimming, and recover continuity honestly across Herdr and T3 Code."
+disable-model-invocation: false
+---
+
+# Host-Agnostic Persistent Teammates & Continuity
+
+Stop spawning disposable cold-start strangers on every turn of a hard, multi-round undertaking. Treat delegation as a deliberate architectural choice between **inline work**, **1–2 persistent teammates**, and **cold zero-context judges**.
+
+## 1. Choose the Right Execution Shape
+
+| Shape | When to use it | When NOT to use it |
+|---|---|---|
+| **Inline** | The Resume Test passes (`prompt + git diff` is enough to resume cleanly), or the slice is a focused 1–3 file change provable in one bounded pass. | Multi-subsystem work with parallel write zones, heavy multi-turn design debate, or independent adversarial verification. |
+| **1–2 Persistent Teammates** | At the start of a multi-round, multi-checkpoint, or multi-subsystem undertaking where shared memory across turns compounds quality. | Trivial one-shot edits where handoff overhead outweighs the work. |
+| **Cold Zero-Context Spawn** | **Strictly** for blind Goldfish verification (`$egm-review` / cross-family adversarial audit that must not inherit your confirmation bias) or stateless embarrassingly parallel sweeps. | Ongoing feature design or iterative implementation where forgetting prior rejected premises causes regression loops. |
+
+### Core Persistent Teammate Roles
+
+Establish only the roles the undertaking genuinely requires (typically 1–2):
+
+1. **`challenger`** — Sincere multi-turn logical sparring partner. Pushes back on weak premises, hidden races, second-order seams, and surface patches without seeking agreement. Never agrees out of politeness; challenges across checkpoints.
+2. **`zone-<area>`** — Cohesive subsystem owner (e.g., `zone-shell`, `zone-storage`, `zone-websift-release`). Owns one strict, disjoint file/directory boundary across iterations and checkpoints so context compounds instead of resetting.
+3. **`research-lead`** — Owns external specifications, versioned library docs, live web/X retrieval, and URL-provenance verification across turns.
+
+## 2. Host Adapters (Match the Loaded Runtime)
+
+Inspect the active session's registered tools before calling any delegation API. Never assume tool names from another host or spawn raw nested `pi` CLI processes to fake missing delegation tools.
+
+### Herdr (`pi-herdr-agents`)
+
+- **Spawn a persistent teammate:** Call `subagent` with `persistent: true` (and `isolation: "worktree"` for code writers so each writer owns a clean branch/worktree from committed `HEAD`).
+- **Continue across turns:** Send follow-ups, peer findings, and concrete byte pushback to the live teammate via `subagent_send`.
+- **Reopen after pane exit:** Use `subagent_resume({ sessionPath, message })` to continue a persisted session file in a new pane. `subagent_resume` does **not** reattach a deleted worktree — state the current worktree path, branch, and `TeammateCapsule` explicitly in `message`.
+
+### T3 Code (`mcp__t3-code__delegate_task`)
+
+- **Discover once:** Call `orchestrator_capabilities` once per session to confirm available runtimes, models, and isolation modes.
+- **Delegate & argue across turns:** Call `mcp__t3-code__delegate_task` (`isolation: "worktree"` for code writers) and continue across 2–4 short turns via `t3_thread_send` / the returned thread handle rather than prompt-and-forget.
+- **Hard RPC guard:** **Never** launch async Herdr `subagent` background wakeups inside a T3 RPC thread — unsolicited post-turn wakeups trip T3's `PI_UNSOLICITED_ACTIVITY_ERROR` guard.
+
+## 3. Versioned `TeammateCapsule` in `LEDGER.md`
+
+Runtime handles expire; sessions move across worktrees or hosts (Herdr ↔ T3 Code). Persist one compact, versioned `TeammateCapsule` per active teammate inside your undertaking's shared `LEDGER.md` (or `.pi/goals/<intent>/LEDGER.md`) so any replacement or resumed teammate recovers real state without re-discovering dead-ends:
+
+```yaml
+# TeammateCapsule v1
+role: zone-websift-release # challenger | zone-<area> | research-lead
+zone:
+  write:
+    - extensions/websift/**
+    - extensions/guidepin/**
+  readOnly:
+    - extensions/codeweave-pi/**
+hypothesis: >
+  Direct SSRF-guarded HTTP fast-path for application/json and YAML/OpenAPI specs
+  prevents HTML readability mangling and preserves lossless .cache/web/ retention.
+acceptedFacts:
+  - "extensions/websift/tests/web-fetch.test.mjs:81 expects lossless GCF for <=5K JSON."
+  - "encodeGcfRecords drops single records >inlineChars into omittedRecords: 1."
+rejectedApproaches:
+  - "Global HEAD probe before every webclaw call — breaks offline spawn-mocked unit tests."
+openQuestions:
+  - "Should download mode summarize large YAML specs using the same OpenAPI path index?"
+sourceGeneration: "git:6893163c"
+continuityHandle: "herdr:pane-3 / session:/path/to/session.jsonl" # optional; advisory only
+```
+
+### Keep Four Identities Separate
+
+1. **Continuity handle:** Host-specific runtime ID (Herdr pane/agent ID or T3 thread handle). Advisory only; expiry does not erase work.
+2. **Transcript:** Read-only output log for auditing. Never treat a transcript as a live resumable process.
+3. **Persisted session:** Session `.jsonl` file reopenable via `subagent_resume` (or host thread resume), which may mint a new runtime handle.
+4. **Durable `TeammateCapsule` (`LEDGER.md`):** Host-agnostic, version-stamped truth (`sourceGeneration` + accepted facts + rejected approaches). Survives handle expiry, worktree moves, and Herdr ↔ T3 host switches.
+
+When recovering from an expired handle, seed the replacement with the latest `TeammateCapsule`, bump `sourceGeneration` to current `HEAD`, and explicitly disclose the continuity break.
+
+## 4. Child-Context Role Slimming & Verbatim Handoffs
+
+Bounded child spawns degrade when flooded with parent-only orchestration rituals, unrelated subsystem docs, or vague paraphrased asks. Slim the child's context deliberately while preserving exact intent:
+
+1. **Verbatim user prompt:** Include the user's exact request — never a smoothed paraphrase that drops taste, urgency, or hard constraints.
+2. **Active `TeammateCapsule`:** Pass the role's current `hypothesis`, `acceptedFacts`, `rejectedApproaches`, and `openQuestions`.
+3. **Exact disjoint zone boundary:** Name exact writable paths and explicit forbidden paths (`Do NOT touch ...`) so parallel zone writers never collide.
+4. **Relevant ADR clauses only:** Include only the 2–4 normative ADR/contract rules that govern this zone — not unrelated repo manuals.
+5. **Role tool allowlist & Anti-Lenses:** Specify the tools appropriate for the role (e.g., read-only tools for `challenger` / blind Goldfish judge) and explicit **Drift Traps** (how NOT to think: e.g., *"Do not soften pushback to seek consensus; do not mock internal collaborators"*).
+6. **Strip parent-only blocks:** Do not forward parent orchestration policies, unrelated sibling plans, or multi-session bookkeeping instructions to bounded workers.
+
+## 5. Multi-Turn Cross-Examination, Zero-Praise Sparring & Independent Breaking
+
+- **Resume and argue across 2–4 short turns (no prompt-and-forget):** Even frontier models carry conventional priors, framing bias, or missed seams in Turn 1. Seed design/review teammates (`challenger`, selective cross-model council) with raw byte outputs and traces rather than your preferred conclusion, treat Turn 1 strictly as an opening hypothesis, and argue across 2–4 short turns (`subagent_send` / `subagent_resume` / `t3_thread_send`) with concrete `path:line` and causal objections until every claim survives scrutiny.
+- **Never praise concessions:** Complimenting a teammate for agreeing or conceding lowers next-turn epistemic resistance and trains sycophancy. Acknowledge verified facts neutrally and move straight to the next concrete falsifier or unresolved seam.
+- **Symmetric anti-capitulation for bounded helpers:** Caller briefs are hypotheses, not gospel. Instruct helpers to verify every factual premise in real bytes, disagree directly with `path:line` proof when the brief is wrong, and never fold on a byte-verified claim under rhetorical pushback without counter-bytes or a failing probe.
+- **Separate check-writing/breaking from building (`arena` or distinct model family):** A builder's first `"done"` is a claim, not proof — never trust `"All verified!"` in a worker summary. Inspect `git status`, `git diff`, and real gate outputs yourself, and use a distinct model family, an `arena` breaker, or a fresh zero-context blind reviewer (`$egm-review` with anonymized diffs, host contracts, and acceptance criteria) who did not author the implementation to write adversarial checks and break weak assumptions.

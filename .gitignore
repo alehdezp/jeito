@@ -1,6 +1,7 @@
 # Dependencies and extension-owned runtimes
 node_modules/
 .runtime/
+.pi-runtime/
 vendor/
 
 # Generated project navigation, graph, and retrieval state
@@ -24,6 +25,7 @@ vendor/
 .claude/
 .pi/goals/
 .pi/plans/
+.pi/experiments/
 .pi/subagents.json
 .pi/subagent-schedules/
 agents/findings/
@@ -46,3 +48,6 @@ opencode.json
 
 # Sweet Search local index
 .sweet-search/
+
+node_modules
+**/node_modules

@@ -5,6 +5,8 @@ import { isAbsolute, join } from "node:path";
 import test from "node:test";
 
 import jeitoCodeweavePiExtension from "../index.ts";
+import { referenceTokenCount } from "../src/core/harness-result.ts";
+import { createMarkdownFrontmatterExposureState } from "../src/core/markdown-frontmatter.ts";
 import { certifyExactLeads } from "../src/core/source-authority.ts";
 import { renderRead, renderReadBatch } from "../src/core/read-renderer.ts";
 import { canonicalExistingPath } from "../src/core/path-resolve.ts";
@@ -110,7 +112,7 @@ test("multi-file read groups canonical aliases, keeps modes adjacent, and return
       "alias.ts:3-3",
       "a.ts:raw",
       "missing.ts:1-2",
-      "folder",
+      "folder:1-2",
       "pixel.png",
       "data.bin",
     ],
@@ -118,16 +120,16 @@ test("multi-file read groups canonical aliases, keeps modes adjacent, and return
   const text = textOf(result);
   const files = result.details.files;
   assert.deepEqual(files.map(file => file.requestIndexes), [[0, 2], [3], [1], [4], [5], [6], [7]]);
-  assert.deepEqual(files.map(file => file.status), ["shown", "shown", "shown", "error", "error", "shown_no_authority", "shown_no_authority"]);
+  assert.deepEqual(files.map(file => file.status), ["shown", "shown_no_authority", "shown", "error", "error", "shown_no_authority", "shown_no_authority"]);
   assert.deepEqual(files[0].selectors, ["a.ts:1-1", "alias.ts:3-3"]);
   assert.equal(files[0].mergedRequestCount, 2);
   assert.equal(files[0].retrySelector, "a.ts:1-1,3-3");
   assert.ok(files[0].tag);
   assert.deepEqual(files[0].intervals, [{ start: 1, end: 1 }, { start: 3, end: 3 }]);
-  assert.equal(files[1].tag, files[0].tag);
-  assert.deepEqual(files[1].intervals, [{ start: 1, end: 3 }]);
+  assert.equal(files[1].tag, undefined);
+  assert.equal(files[1].raw, true);
   assert.match(text, /1:alpha\n…\n3:gamma/);
-  assert.ok(text.indexOf("Raw full file") < text.indexOf("## Install"), "same-file raw group must stay adjacent to exact group");
+  assert.ok(text.indexOf("alpha\nbeta\ngamma\n") < text.indexOf("## Install"), "same-file raw group must stay adjacent to exact group");
   assert.match(text, /Read failed: Read refused: file not found: missing\.ts/);
   assert.match(text, /is a directory\. Use ls/);
   assert.match(text, /Read batch skipped image\/media input/);
@@ -260,4 +262,166 @@ test("aborted batches commit no authority while explicit external rows certify i
   assert.equal(tooManyDirectRanges.promoted, true);
   assert.match(tooManyDirectRanges.reason, /were rejected.*visible proof limit/i);
   assert.ok(snapshots.byTag(manyCanonical, computeTag(manyText)));
+});
+
+test("dense single-file Read streams a safe prefix with partial authority while raw stays bounded", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-token-"));
+  const path = join(cwd, "dense.ts");
+  // Scale fixture > 45 KB / > 16,000 tokens so single-file explicit range streams a safe prefix.
+  const source = Array.from({ length: 160 }, (_, index) => `// ${index} ${"😅".repeat(65)}`).join("\n") + "\n";
+  await writeFile(path, source);
+  const canonical = canonicalExistingPath(path);
+  snapshots.invalidate(canonical);
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const tool = pi.tool("read");
+  const exact = await execute(tool, { path: "dense.ts:1-160" }, cwd);
+  const exactText = textOf(exact);
+  assert.ok(referenceTokenCount(exactText) <= 16_000);
+  assert.ok(Buffer.byteLength(exactText, "utf8") <= 45_000);
+  assert.match(exactText, /Delivered lines 1\.\.(\d+) of 160 \(\[#[0-9A-F]{8}\]\); continue: read\("dense\.ts:\d+\.\.160"\)/);
+  const deliveredEnd = Number(exactText.match(/Delivered lines 1\.\.(\d+) of 160/)[1]);
+  assert.ok(exact.details.tag);
+  const snap = snapshots.byTag(canonical, computeTag(source));
+  assert.equal(snap?.seenLines.size, deliveredEnd);
+  assert.ok(!snap?.seenLines.has(deliveredEnd + 1));
+
+  snapshots.invalidate(canonical);
+  await assert.rejects(execute(tool, { path: "dense.ts:raw" }, cwd), /Raw extraction is too large/);
+  assert.equal(snapshots.byTag(canonical, computeTag(source)), undefined);
+
+  const narrow = await execute(tool, { path: "dense.ts:1-1" }, cwd);
+  assert.match(textOf(narrow), /1:\/\/ 0 😅/);
+  assert.ok(narrow.details.tag);
+  assert.ok(snapshots.byTag(canonical, computeTag(source))?.seenLines.has(1));
+});
+
+test("token-fitted batches keep affordable siblings, precise omissions and only shown authority", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-token-batch-"));
+  const large = join(cwd, "large.ts");
+  const small = join(cwd, "small.ts");
+  const medium = join(cwd, "medium.ts");
+  // Stage 2 raised direct READ_TEXT_TOKENS from 8,000 to 16,000; scale fixtures above 16,000 tokens.
+  const largeText = Array.from({ length: 160 }, (_, index) => `// ${index} ${"😅".repeat(65)}`).join("\n") + "\n";
+  const mediumText = Array.from({ length: 140 }, (_, index) => `// ${index} ${"😅".repeat(65)}`).join("\n") + "\n";
+  await writeFile(large, largeText);
+  await writeFile(small, "small sibling\n");
+  await writeFile(medium, mediumText);
+  for (const file of [large, small, medium]) snapshots.invalidate(canonicalExistingPath(file));
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const result = await execute(pi.tool("read"), { paths: ["large.ts:1-160", "medium.ts:1-140", "small.ts:1-1", "missing.ts:1-1"] }, cwd);
+  const text = textOf(result);
+  assert.ok(referenceTokenCount(text) <= 16_000);
+  assert.equal(result.details.complete, false);
+  assert.deepEqual(result.details.files.map(file => file.status), ["omitted", "omitted", "shown", "error"]);
+  assert.match(text, /1:small sibling/);
+  assert.match(text, /try large\.ts:1\.\.20/, "the retry advances by a complete affordable range, not a tokenless single line");
+  assert.match(text, /Read failed: Read refused: file not found/);
+  assert.equal(snapshots.byTag(canonicalExistingPath(large), computeTag(largeText)), undefined);
+  assert.equal(snapshots.byTag(canonicalExistingPath(medium), computeTag(mediumText)), undefined);
+  assert.ok(snapshots.byTag(canonicalExistingPath(small), computeTag("small sibling\n")));
+});
+
+test("structural map refits complete rows; appended relationship context cannot bypass text ceiling", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-token-map-"));
+  const map = Array.from({ length: 150 }, (_, index) => `# Section ${index} ${"😅".repeat(120)}\nBody ${index} ${"😅".repeat(120)}.`).join("\n") + "\n";
+  await writeFile(join(cwd, "map.md"), map);
+  const mapped = await renderRead({ cwd, path: "map.md" });
+  assert.ok(referenceTokenCount(mapped.text) <= 16_000);
+  assert.match(mapped.text, /Structural source map/);
+  assert.match(mapped.text, /map groups omitted/);
+  assert.ok(mapped.tag);
+  const mapSnapshot = snapshots.byTag(canonicalExistingPath(join(cwd, "map.md")), computeTag(map));
+  assert.deepEqual(mapSnapshot?.seenLines, new Set(mapped.text.split("\n").flatMap(row => /^\d+:/.test(row) ? [Number(row.split(":")[0])] : [])));
+
+  const frontmatter = `---\ntitle: Dense relationships\ndescription: Large source and authored reference.\ncode:\n  - missing.ts::work\n---\n# Guide\n${"😅".repeat(65)}\n`;
+  await writeFile(join(cwd, "guide.md"), frontmatter);
+  const state = createMarkdownFrontmatterExposureState();
+  const first = await renderRead({ cwd, path: "guide.md:1-8", frontmatterExposureState: state, frontmatterMaxBytes: 10_000 });
+  assert.ok(referenceTokenCount(first.text) <= 16_000);
+  assert.match(first.text, /Relationship selectors:.*invalid=1/);
+});
+
+test("an indivisible dense line gets an honest refusal and invalid-call echoes stay bounded", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-indivisible-"));
+  const onlyLine = "😅 ".repeat(9_000) + "\n";
+  await writeFile(join(cwd, "only.ts"), onlyLine);
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const tool = pi.tool("read");
+  await assert.rejects(execute(tool, { path: "only.ts:raw" }, cwd), /selected line cannot fit/);
+  assert.equal(snapshots.byTag(canonicalExistingPath(join(cwd, "only.ts")), computeTag(onlyLine)), undefined);
+
+  const rejected = await execute(tool, { path: "only.ts", unexpected: "😅 ".repeat(9_000) }, cwd);
+  assert.ok(referenceTokenCount(textOf(rejected)) <= 16_000);
+  assert.match(textOf(rejected), /INVALID CALL: read/);
+  assert.match(textOf(rejected), /nothing ran/);
+  assert.doesNotMatch(textOf(rejected), /(?:😅 ){200}/);
+});
+
+test("a batch over the aggregate token ceiling drops the costly first group but keeps later source", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-aggregate-tokens-"));
+  const first = Array.from({ length: 120 }, (_, index) => `// ${index} ${"😅".repeat(60)}`).join("\n") + "\n";
+  const next = Array.from({ length: 40 }, (_, index) => `// ${index} ${"😅".repeat(60)}`).join("\n") + "\n";
+  await writeFile(join(cwd, "first.ts"), first);
+  await writeFile(join(cwd, "next.ts"), next);
+  const result = await renderReadBatch({ cwd, paths: ["first.ts:1-120", "next.ts:1-40"] });
+  assert.ok(referenceTokenCount(result.text) <= 16_000);
+  assert.deepEqual(result.files.map(file => file.status), ["omitted", "shown"]);
+  assert.equal(result.files[0].tag, undefined);
+  assert.equal(snapshots.byTag(canonicalExistingPath(join(cwd, "first.ts")), computeTag(first)), undefined);
+  assert.ok(snapshots.byTag(canonicalExistingPath(join(cwd, "next.ts")), computeTag(next)));
+  const strict = await renderReadBatch({ cwd, paths: ["first.ts:1-120", "next.ts:1-40"], strictAuthority: true });
+  assert.equal(strict.complete, true, "internal strict source batches retain their original byte/line contract");
+  assert.ok(referenceTokenCount(strict.text) > 16_000);
+});
+
+test("oversized range with frontmatter streams a safe prefix within ceiling with partial authority", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-relationship-tokens-"));
+  const front = "---\ntitle: Many rows\ndescription: Authored relation.\ncode:\n  - absent.ts::work\n---\n# Guide\n";
+  const body = Array.from({ length: 132 }, (_, index) => `row-${index} ${"😅".repeat(60)}`).join("\n") + "\n";
+  const file = join(cwd, "guide.md");
+  const source = front + body;
+  await writeFile(file, source);
+  const state = createMarkdownFrontmatterExposureState();
+  const read = await renderRead({ cwd, path: "guide.md:8-139", frontmatterExposureState: state, frontmatterMaxBytes: 10_000 });
+  assert.ok(referenceTokenCount(read.text) <= 16_000);
+  assert.ok(Buffer.byteLength(read.text, "utf8") <= 45_000);
+  assert.match(read.text, /Delivered lines 1\.\.\d+ of 139 \(\[#[0-9A-F]{8}\]\); continue: read\("guide\.md:\d+\.\.139"\)/);
+  assert.ok(read.tag);
+  const deliveredEnd = Number(read.text.match(/Delivered lines 1\.\.(\d+) of 139/)[1]);
+  const snap = snapshots.byTag(canonicalExistingPath(file), computeTag(source));
+  assert.ok(snap?.seenLines.has(deliveredEnd));
+  assert.ok(!snap?.seenLines.has(deliveredEnd + 1));
+});
+
+test("a raw sibling cannot expose or certify metadata from an omitted numbered group", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-frontmatter-replay-"));
+  const front = "---\ntitle: Replay\ndescription: Preserve first exposure.\n---\n# Guide\nIntro\n";
+  const dense = Array.from({ length: 112 }, (_, index) => `row ${index} ${"😅".repeat(60)}`).join("\n") + "\n";
+  const guide = front + dense;
+  const sibling = Array.from({ length: 40 }, (_, index) => `// ${index} ${"😅".repeat(60)}`).join("\n") + "\n";
+  await writeFile(join(cwd, "guide.md"), guide);
+  await writeFile(join(cwd, "sibling.ts"), sibling);
+  const state = createMarkdownFrontmatterExposureState();
+  const result = await renderReadBatch({ cwd, paths: ["guide.md:7-118", "guide.md:7-7:raw", "sibling.ts:1-40"], frontmatterExposureState: state, frontmatterMaxBytes: 1_200 });
+  assert.ok(referenceTokenCount(result.text) <= 16_000);
+  assert.deepEqual(result.files.map(file => file.status), ["omitted", "shown_no_authority", "shown"]);
+  assert.doesNotMatch(result.text, /2:title: Replay/);
+  assert.equal(state.seenPaths.has(canonicalExistingPath(join(cwd, "guide.md"))), false);
+  assert.equal(snapshots.byTag(canonicalExistingPath(join(cwd, "guide.md")), computeTag(guide)), undefined);
+  assert.ok(result.text.includes(dense.split("\n")[0]), "raw body is still returned without metadata");
+});
+
+test("even eight pathological error paths fit the complete batch wrapper", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "p6-error-tokens-"));
+  const paths = Array.from({ length: 8 }, (_, index) => `${"𐍈".repeat(360)}${index}.ts`);
+  const result = await renderReadBatch({ cwd, paths });
+  assert.ok(referenceTokenCount(result.text) <= 16_000);
+  assert.equal(result.counts.requested, 8);
+  assert.equal(result.counts.errors, 8);
+  assert.equal(result.complete, false);
+  assert.equal(result.files.length, 8);
+  assert.ok(result.files.every(file => file.status === "error" || file.status === "omitted"));
 });

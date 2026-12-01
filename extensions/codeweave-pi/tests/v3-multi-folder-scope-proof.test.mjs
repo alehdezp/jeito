@@ -1,22 +1,19 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 
 import jeitoCodeweavePiExtension from "../index.ts";
 import { resolvePreparedLane } from "../src/core/navigation-config.ts";
-import { launchBackground, resolveBackgroundLaunch } from "../src/core/background-launch.ts";
 import { compileNavigationCorpusPolicy } from "../src/core/navigation-corpus-policy.ts";
 import { gitignoreLinesToPrefixes, readGlobalNavigationIgnoreLines, readProjectNavigationIgnoreLines } from "../src/core/navigation-ignore.ts";
-import { executable } from "./_clean-navigation-helper.mjs";
 
 /**
- * Delivery proof: multi-folder navigation scope.
- * Parent + nested child each own an independent prepared docs/graph identity, and
- * a live native code route that must select exactly the owning corpus — no
- * cross-project leakage.
+ * Parent and nested child own independent QMD and Core corpora; retired graph
+ * artifacts are never queried or refreshed across the boundary.
  */
 
 function makePi() {
@@ -24,6 +21,7 @@ function makePi() {
   const events = new Map();
   return {
     registerTool(tool) { tools.set(tool.name, tool); },
+    getAllTools() { return [...tools.values()]; },
     on(name, handler) { events.set(name, handler); },
     getActiveTools() { return []; },
     setActiveTools() {},
@@ -36,6 +34,32 @@ function makePi() {
 async function call(tool, params, cwd) {
   const result = await tool.execute(`test-${tool.name}`, params, undefined, undefined, { cwd });
   return { text: result.content.map(part => part.type === "text" ? part.text : "").join("\n"), details: result.details, raw: result };
+}
+
+// This is a registered-tool contract check with a small Pi adapter, not a multi-SDK-session proof.
+async function assertOwnGrepDefinition(result, root, identity) {
+  assert.notEqual(result.raw.isError, true, result.text);
+  assert.ok(["success", "warning"].includes(result.details?.envelope?.status), result.text);
+  const native = result.details?.native;
+  assert.equal(native?.operation, "pi_nav_search");
+  assert.equal(native.schemaVersion, 1);
+  const symbol = `${identity}_symbol`;
+  const line = `export function ${symbol}() { return "${identity}_CODE_MARKER"; }`;
+  const definitions = native.data.matches.filter(match => match.role === "definition" && match.symbol === symbol);
+  assert.equal(definitions.length, 1, "Grep must return the requested definition, not echo its query");
+  const definition = definitions[0].location;
+  const canonicalRoot = await realpath(root);
+  const file = join(canonicalRoot, "src", "main.ts");
+  assert.equal(resolve(canonicalRoot, definition.path), file);
+  assert.deepEqual([definition.start, definition.end], [1, 1]);
+  assert.equal(await readFile(file, "utf8"), `${line}\n`);
+  assert.ok(native.data.sourceRows.some(row => resolve(canonicalRoot, row.path) === file
+    && row.line === 1 && row.text === line && row.visibility === "visible_complete"
+    && row.transformation === "verbatim"), "Grep must publish the actual complete fixture row");
+  assert.ok(result.text.split("\n").some(row => row === `1: ${line}` || row === `1:${line}`),
+    "Grep must display the actual fixture row, not just a heading or structured record");
+  const tag = createHash("sha256").update(`${line}\n`).digest("hex").slice(0, 8).toUpperCase();
+  assert.ok(result.text.split("\n").includes(`[src/main.ts#${tag}] lines 1`), "Grep must certify the owned source row");
 }
 
 async function seedProject(root, identity) {
@@ -51,20 +75,7 @@ async function seedProject(root, identity) {
     links: [],
   }));
 
-  // Graphify is the only prepared structural lane left. It is extension-owned, so
-  // this helper also publishes the owned runtime; per-project isolation is then the
-  // project's own graphPath plus its corpus policy.
-  const graphify = await executable(join(root, "bin", "graphify"), `#!/usr/bin/env node
-if (process.env.GRAPHIFY_QUERY_LOG_DISABLE !== "1") process.exit(12);
-import { readFileSync } from 'node:fs';
-// Echo the artifact this invocation was pointed at, exactly as the real query
-// does: isolation is then decided by which project's graph.json is selected.
-const args = process.argv.slice(2);
-const graphIndex = args.indexOf('--graph');
-const graphPath = graphIndex >= 0 ? args[graphIndex + 1] : args[args.length - 1];
-const node = JSON.parse(readFileSync(graphPath, 'utf8')).nodes?.[0] ?? {};
-console.log(\`NODE \${node.label ?? "${identity}_GRAPH_MARKER"} [src=\${node.file ?? "src/main.ts"} loc=L\${node.line ?? 1}]\`);
-`);
+  // Keep a retired graph artifact as a preservation and isolation regression fixture.
 
   await writeFile(join(root, ".pi-navigation.json"), JSON.stringify({
     scope: identity === "parent" ? { exclude: ["child"] } : undefined,
@@ -78,7 +89,6 @@ console.log(\`NODE \${node.label ?? "${identity}_GRAPH_MARKER"} [src=\${node.fil
     graph: {
       enabled: true,
       backend: "Graphify",
-      command: graphify,
       root: ".",
       graphPath: ".pi/navigation/graphify/graphify-out/graph.json",
       mode: "ast",
@@ -113,55 +123,14 @@ console.log(\`NODE \${node.label ?? "${identity}_GRAPH_MARKER"} [src=\${node.fil
   }, null, 2));
 }
 
-test("background launch always owns the direct Node worker", () => {
-  const plan = resolveBackgroundLaunch(["script.mjs"], { execPath: "/node" });
-  assert.deepEqual(plan, { command: "/node", args: ["script.mjs"], policy: "direct" });
-});
-
-test("background completion waits for the directly spawned worker", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-background-completion-"));
-  const marker = join(root, "done");
-  const handle = launchBackground(["-e", `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "done"), 150)`], { cwd: root, completionTimeoutMs: 2_000 });
-  let completed = false;
-  void handle.completed.then(() => { completed = true; });
-  await new Promise(resolve => setTimeout(resolve, 40));
-  assert.equal(completed, false);
-  assert.equal(existsSync(marker), false);
-  const outcome = await handle.completed;
-  assert.equal(outcome.reason, "close");
-  assert.equal(outcome.code, 0);
-  assert.equal(await readFile(marker, "utf8"), "done");
-});
-
-test("background timeout terminates the worker process group before completing", async () => {
-  if (process.platform === "win32") return;
-  const root = await mkdtemp(join(tmpdir(), "pi-background-timeout-"));
-  const marker = join(root, "grandchild-pid");
-  const source = `const {spawn}=require("node:child_process");const fs=require("node:fs");const c=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(${JSON.stringify(marker)},String(c.pid));setInterval(()=>{},1000);`;
-  const handle = launchBackground(["-e", source], { cwd: root, completionTimeoutMs: 1_000 });
-  const outcome = await handle.completed;
-  assert.equal(outcome.reason, "timeout");
-  const grandchildPid = Number(await readFile(marker, "utf8"));
-  try {
-    process.kill(grandchildPid, 0);
-    if (process.platform !== "linux") assert.fail(`grandchild ${grandchildPid} survived timeout cleanup`);
-    assert.match(await readFile(`/proc/${grandchildPid}/status`, "utf8"), /^State:\s+Z/m, "Linux container init may leave a dead zombie entry, but no live worker may survive");
-  } catch (error) {
-    if (error?.code !== "ESRCH") throw error;
-  }
-});
-
 test("multi-folder: prepared lanes and tools select exactly the owning corpus", async () => {
   const parent = await mkdtemp(join(tmpdir(), "pi-multi-folder-parent-"));
   const child = join(parent, "child");
   await seedProject(parent, "parent");
   await seedProject(child, "child");
 
-  const parentReal = await realpath(parent);
-  const childReal = await realpath(child);
-  // The retired code lane and its nested-lifecycle root enumeration are gone:
-  // prepared structural identity is now the docs and graph lanes below, and the
-  // code route is live native evidence that must stay inside the queried project.
+  // Core code navigation is live and QMD docs remain project-scoped; retired
+  // graph artifacts must not turn into a prepared query route.
   const parentDocs = await resolvePreparedLane(parent, "docs");
   const childDocs = await resolvePreparedLane(child, "docs");
   assert.equal(parentDocs.ok, true, parentDocs.reason);
@@ -172,43 +141,28 @@ test("multi-folder: prepared lanes and tools select exactly the owning corpus", 
 
   const parentGraph = await resolvePreparedLane(parent, "graph");
   const childGraph = await resolvePreparedLane(child, "graph");
-  assert.equal(parentGraph.ok, true, parentGraph.reason);
-  assert.equal(childGraph.ok, true, childGraph.reason);
-  assert.notEqual(parentGraph.graphPath, childGraph.graphPath);
+  assert.equal(parentGraph.ok, false);
+  assert.equal(childGraph.ok, false);
+  assert.match(parentGraph.reason, /Graphify.*retired/i);
+  assert.match(childGraph.reason, /Graphify.*retired/i);
 
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
 
-  // explore code: no published indexed graph in either folder, so both refuse
-  // honestly — and neither receipt may name the sibling project's identity.
-  const parentSearch = await call(pi.tool("explore"), { view: "code", operation: "search", anchor: "parent_symbol", scope: parent }, parent);
-  assert.match(parentSearch.text, /UNAVAILABLE: code exploration is unavailable for this scope/);
+  // Grep owns code discovery and connected evidence; neither root may leak its sibling.
+  const parentSearch = await call(pi.tool("grep"), { pattern: "parent_symbol", paths: parent, output: "ranked" }, parent);
+  await assertOwnGrepDefinition(parentSearch, parent, "parent");
   assert.doesNotMatch(parentSearch.text, /child_symbol|child_CODE_MARKER|child_GRAPH_MARKER/);
-
-  const childSearch = await call(pi.tool("explore"), { view: "code", operation: "search", anchor: "child_symbol", scope: child }, child);
-  assert.match(childSearch.text, /UNAVAILABLE: code exploration is unavailable for this scope/);
+  const childSearch = await call(pi.tool("grep"), { pattern: "child_symbol", paths: child, output: "ranked" }, child);
+  await assertOwnGrepDefinition(childSearch, child, "child");
   assert.doesNotMatch(childSearch.text, /parent_symbol|parent_CODE_MARKER|parent_GRAPH_MARKER/);
-
-  // explore map: Graphify is extension-owned; isolation is per-project graphPath + corpus policy.
-  const parentMap = await call(pi.tool("explore"), { view: "map", query: "src/main.ts", scope: parent }, parent);
-  assert.doesNotMatch(parentMap.text, /child_GRAPH_MARKER|local\/child-docs/);
-
-  const childMap = await call(pi.tool("explore"), { view: "map", query: "src/main.ts", scope: child }, child);
-  assert.doesNotMatch(childMap.text, /parent_GRAPH_MARKER|local\/parent-docs/);
-  if (/corpus_policy_digest=/.test(childMap.text) && /corpus_policy_digest=/.test(parentMap.text)) {
-    const parentDigest = parentMap.text.match(/corpus_policy_digest=([a-f0-9]+)/i)?.[1];
-    const childDigest = childMap.text.match(/corpus_policy_digest=([a-f0-9]+)/i)?.[1];
-    if (parentDigest && childDigest) assert.notEqual(parentDigest, childDigest);
-  }
-
-  assert.ok(String(parentGraph.graphPath).includes(parentReal) || String(parentGraph.graphPath).startsWith(parent), parentGraph.graphPath);
-  assert.ok(String(childGraph.graphPath).includes(childReal) || String(childGraph.graphPath).startsWith(child), childGraph.graphPath);
-  assert.notEqual(parentGraph.graphPath, childGraph.graphPath);
-
-  const parentTrace = await call(pi.tool("trace"), { target: "src/main.ts::parent_symbol", relation: "callers", scope: parent }, parent);
-  assert.doesNotMatch(parentTrace.text, /child_CODE_MARKER|child_symbol/);
-  const childTrace = await call(pi.tool("trace"), { target: "src/main.ts::child_symbol", relation: "callers", scope: child }, child);
-  assert.doesNotMatch(childTrace.text, /parent_CODE_MARKER|parent_symbol/);
+  assert.equal(pi.getAllTools().some(tool => tool.name === "explore" || tool.name === "trace"), false);
+  const parentConnected = await call(pi.tool("grep"), { target: "src/main.ts::parent_symbol", focus: ["callers"], paths: parent }, parent);
+  await assertOwnGrepDefinition(parentConnected, parent, "parent");
+  assert.doesNotMatch(parentConnected.text, /child_CODE_MARKER|child_symbol/);
+  const childConnected = await call(pi.tool("grep"), { target: "src/main.ts::child_symbol", focus: ["callers"], paths: child }, child);
+  await assertOwnGrepDefinition(childConnected, child, "child");
+  assert.doesNotMatch(childConnected.text, /parent_CODE_MARKER|parent_symbol/);
 
   // docs_search selects the configured repo identity for each project (no cross-repo config).
   // Full lexical hit requires a built QMD index; selection-layer proof is the repo identity.
@@ -246,10 +200,8 @@ test("multi-folder: session_shutdown refreshes the owning root and never fans ou
     jeitoCodeweavePiExtension(pi);
     const result = await pi.event("session_shutdown")({}, { cwd: parent });
     assert.equal(result.status, "started", JSON.stringify(result, null, 2));
-    // The retired multi-root fan-out (`result.awaited` / `result.roots`, formerly
-    // resolved through navigation-config's nested-root enumeration) has no owner
-    // now: stop refresh is a single graphify prepare for the owning session root,
-    // so a nested prepared project is never refreshed behind its own session's back.
+    // Stop refresh launches one QMD prepare for the owning session root;
+    // nested projects are never refreshed behind their own session's back.
     assert.equal(result.awaited, undefined);
     assert.equal(result.roots, undefined);
 
@@ -262,7 +214,7 @@ test("multi-folder: session_shutdown refreshes the owning root and never fans ou
     for (const launch of launches) {
       assert.deepEqual(
         launch.args.flatMap((arg, i, args) => arg === "--backend" ? [args[i + 1]] : []),
-        ["graphify"],
+        ["qmd"],
       );
       // The worker is launched directly — never through a shell — and the platform
       // background-policy flag must match the command actually used.

@@ -1,7 +1,8 @@
 import type { SummaryEntry, SummaryInput, SummaryResult } from "./smart-summary-provider.ts";
 import { MARKDOWN_EXTENSIONS } from "../providers/local-provider-utils.ts";
 
-const SUMMARY_ENTRY_LIMIT = 80;
+const SUMMARY_ENTRY_LIMIT = 400;
+const COMPACT_NUMBERED_CHAR_BUDGET = 9_500;
 const PUBLIC_TERM_LEAK_RE = /\b(?:backend|tree-sitter|provider|lsp)\b/i;
 const PUBLIC_TERM_LEAK_GLOBAL_RE = /\b(?:backend|tree-sitter|provider|lsp)\b/gi;
 
@@ -21,7 +22,9 @@ function normalizeOutlineResult(input: SummaryInput, result: SummaryResult): str
   const lines = input.lines;
   if (!lines || typeof totalLines !== "number" || totalLines === 0 || allEntries.length === 0) return undefined;
 
-  const visible = sourceSummaryLineNumbers(allEntries, totalLines, lines, MARKDOWN_EXTENSIONS.has(input.extension ?? ""));
+  const isMarkdown = MARKDOWN_EXTENSIONS.has(input.extension ?? "");
+  const selection = selectSummaryLines(allEntries, totalLines, lines, isMarkdown);
+  const visible = selection.visible;
   if (visible.length === 0) return undefined;
   const out = [`${totalLines} lines. Structural source summary; every complete N:TEXT row is immediately editable under the file hash above.`, ""];
   let previous = 0;
@@ -29,19 +32,32 @@ function normalizeOutlineResult(input: SummaryInput, result: SummaryResult): str
   for (const lineNumber of visible) {
     if (previous > 0 && lineNumber > previous + 1) out.push("…");
     const source = lines[lineNumber - 1] ?? "";
-    if (source.length <= 512) {
+    const maxLineChars = isMarkdown ? 2_048 : 512;
+    if (source.length <= maxLineChars) {
       out.push(`${lineNumber}:${source}`);
       completeCount++;
     } else {
-      out.push(`${lineNumber}|${source.slice(0, 512)}… [clipped; ranged read required before editing this line]`);
+      out.push(`${lineNumber}|${source.slice(0, maxLineChars)}… [clipped; ranged read required before editing this line]`);
     }
     previous = lineNumber;
+  }
+
+  if (selection.overflowSymbols.length > 0) {
+    const first = selection.overflowSymbols[0]!.start;
+    const last = selection.overflowSymbols.at(-1)!.end;
+    out.push("", `Symbol index (additional top-level symbols L${first}..L${last}; read ranges to edit):`);
+    const compactItems = selection.overflowSymbols.map(entry =>
+      entry.end > entry.start ? `${entry.label} (${entry.start}..${entry.end})` : `${entry.label} (${entry.start})`,
+    );
+    for (let i = 0; i < compactItems.length; i += 6) {
+      out.push(`  ${compactItems.slice(i, i + 6).join(", ")}`);
+    }
   }
 
   const hiddenRanges = complementRanges(visible, totalLines);
   const hiddenLines = Math.max(0, totalLines - visible.length);
   if (hiddenRanges.length > 0) {
-    const selector = hiddenRanges.slice(0, 2).map(range => `${range.start}-${range.end}`).join(",");
+    const selector = hiddenRanges.slice(0, 2).map(range => `${range.start}..${range.end}`).join(",");
     out.push("", `[…${hiddenLines} lines elided; read all needed distant regions at once with ${input.displayPath}:${selector}]`);
   }
   if (result.truncated || allEntries.length > SUMMARY_ENTRY_LIMIT) out.push("[Structural outline was capped; use one comma-separated ranged read for any additional regions needed.] ");
@@ -49,14 +65,21 @@ function normalizeOutlineResult(input: SummaryInput, result: SummaryResult): str
   return out.join("\n").trimEnd();
 }
 
-function sourceSummaryLineNumbers(entries: RenderableRangeEntry[], totalLines: number, lines?: string[], isMarkdown = false): number[] {
+function selectSummaryLines(
+  entries: RenderableRangeEntry[],
+  totalLines: number,
+  lines: string[],
+  isMarkdown = false,
+): { visible: number[]; overflowSymbols: RenderableRangeEntry[] } {
   const selected = new Set<number>();
   for (let line = 1; line <= Math.min(4, totalLines); line++) selected.add(line);
-  for (const entry of entries) {
+  let cappedEarly = false;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
     const span = entry.end - entry.start + 1;
     if (span <= 8) {
       for (let line = entry.start; line <= entry.end; line++) selected.add(line);
-    } else if (isMarkdown && entry.kind === "heading" && lines) {
+    } else if (isMarkdown && entry.kind === "heading") {
       selected.add(entry.start);
       const prose = firstProseLineAfter(lines, entry.start, entry.end);
       if (prose !== undefined) selected.add(prose);
@@ -65,11 +88,59 @@ function sourceSummaryLineNumbers(entries: RenderableRangeEntry[], totalLines: n
       if (entry.start + 1 <= entry.end) selected.add(entry.start + 1);
       selected.add(entry.end);
     }
-    if (selected.size >= 120) break;
+    if (selected.size >= 120) {
+      if (i < entries.length - 1) cappedEarly = true;
+      break;
+    }
   }
-  return [...selected].filter(line => line >= 1 && line <= totalLines).sort((a, b) => a - b).slice(0, 120);
-}
 
+  // Small/medium files or Markdown outlines that fit within 120 lines keep full detail.
+  if (isMarkdown || !cappedEarly) {
+    const visible = [...selected].filter(line => line >= 1 && line <= totalLines).sort((a, b) => a - b).slice(0, 120);
+    return { visible, overflowSymbols: [] };
+  }
+
+  // Large code files (>400L / many declarations): never let top-of-file imports or small
+  // types starve the rest of the file. Emit 1 compact editable declaration line per top-level
+  // symbol across the entire file (1..totalLines), spilling any overflow into a compact symbol index.
+  const compact = new Set<number>();
+  const importEntries = entries.filter(e => e.kind === "import");
+  const symbolEntries = entries.filter(e => e.kind !== "import");
+  if (importEntries.length > 0) {
+    compact.add(importEntries[0]!.start);
+    const lastImport = importEntries.at(-1)!.end;
+    if (lastImport !== importEntries[0]!.start) compact.add(lastImport);
+  } else if (totalLines >= 1) {
+    compact.add(1);
+  }
+
+  let approxChars = 0;
+  for (const line of compact) approxChars += Math.min(512, (lines[line - 1] ?? "").length) + 12;
+
+  const overflowSymbols: RenderableRangeEntry[] = [];
+  const includeEnds = symbolEntries.length <= 95;
+  for (const entry of symbolEntries) {
+    const startLineLen = Math.min(512, (lines[entry.start - 1] ?? "").length) + 12;
+    const endLineLen = includeEnds && entry.end > entry.start
+      ? Math.min(512, (lines[entry.end - 1] ?? "").length) + 12
+      : 0;
+    if (approxChars + startLineLen <= COMPACT_NUMBERED_CHAR_BUDGET) {
+      if (!compact.has(entry.start)) {
+        compact.add(entry.start);
+        approxChars += startLineLen;
+      }
+      if (includeEnds && entry.end > entry.start && !compact.has(entry.end) && approxChars + endLineLen <= COMPACT_NUMBERED_CHAR_BUDGET) {
+        compact.add(entry.end);
+        approxChars += endLineLen;
+      }
+    } else {
+      overflowSymbols.push(entry);
+    }
+  }
+
+  const visible = [...compact].filter(line => line >= 1 && line <= totalLines).sort((a, b) => a - b);
+  return { visible, overflowSymbols };
+}
 /** First non-blank, non-fence, non-heading line after a markdown heading. */
 function firstProseLineAfter(lines: string[], headingLine: number, sectionEnd: number): number | undefined {
   for (let i = headingLine; i < sectionEnd && i < lines.length; i++) {

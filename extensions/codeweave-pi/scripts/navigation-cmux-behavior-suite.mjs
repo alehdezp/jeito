@@ -10,10 +10,10 @@ const DEFAULT_OUT = path.join(EXTENSION_ROOT, ".tmp", "cmux-behavior-suite", "la
 const DEFAULT_ARTIFACT_DIR = path.join(EXTENSION_ROOT, ".tmp", "cmux-behavior-suite");
 
 export const CORE_CMUX_PROBES = [
-  { id: "project-overview", prompt: "What is this project and where should I start?", fixture: "fresh", expectTool: "explore", expectPattern: "Code map", forbidTools: "context,grep,find" },
-  { id: "setup-docs", prompt: "Find the docs about navigation setup.", fixture: "current", expectTool: "docs", expectPattern: "Docs search|Navigation Setup", forbidTools: "context,grep,find" },
-  { id: "known-symbol-callers", prompt: "What calls registerExploreTool?", fixture: "current", expectTool: "trace", expectPattern: "Code callers|registerExploreTool", forbidTools: "context,grep,find" },
-  { id: "explore-impact", prompt: "What is the impact of changing src/tools/explore.ts?", fixture: "current", expectTool: "code_context", expectPattern: "Code context|src/tools/explore.ts", forbidTools: "context,grep,find" },
+  { id: "project-overview", prompt: "What is this project and where should I start?", fixture: "fresh", expectTool: "find", expectPattern: "Path search|README", forbidTools: "explore,trace,code_context" },
+  { id: "setup-docs", prompt: "Find the docs about navigation setup.", fixture: "current", expectTool: "docs_search", expectPattern: "Docs search|Navigation Setup", forbidTools: "explore,trace,code_context" },
+  { id: "known-symbol-callers", prompt: "What calls registerGrepTool?", fixture: "current", expectTool: "grep", expectPattern: "registerGrepTool|callers", forbidTools: "explore,trace,code_context" },
+  { id: "change-review", prompt: "What changed in src/tools/grep.ts?", fixture: "current", expectTool: "diff", expectPattern: "Diff|No changes|src/tools/grep.ts", forbidTools: "explore,trace,code_context" },
 ];
 
 export function parseArgs(argv = process.argv.slice(2)) {

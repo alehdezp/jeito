@@ -2,6 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import {
   cp,
   chmod,
@@ -22,9 +23,53 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { piNavArtifactPaths, resolvePiNavTarget, PI_NAV_BASE_CAPABILITIES, PI_NAV_GREP_CAPABILITIES } from "../src/core/pi-nav-native.ts";
-import { ANALYSIS_REVISION, KERNEL_VERSION, ANALYSIS_OUTPUT_ARTIFACTS, MAINTENANCE_OUTPUT_ARTIFACTS, SEMANTIC_MODEL_DIRECTORY } from "../native/analysis/identity.mjs";
 
 const extensionRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const repoRoot = path.basename(path.dirname(extensionRoot)) === "extensions"
+  ? path.resolve(extensionRoot, "..", "..")
+  : extensionRoot;
+function canonicalPathVariants(targetPath) {
+  if (!targetPath) return [];
+  const resolved = path.resolve(targetPath);
+  const variants = [targetPath, resolved];
+  try {
+    variants.push(realpathSync(resolved));
+  } catch {}
+  return [...new Set(variants.filter(Boolean))];
+}
+
+export function cargoBuildEnv(extraEnv = {}, baseEnv = process.env) {
+  const home = os.homedir();
+  const cargoHome = baseEnv.CARGO_HOME || (home ? path.join(home, ".cargo") : "");
+  const rustupHome = baseEnv.RUSTUP_HOME || (home ? path.join(home, ".rustup") : "");
+  // Order broadest -> most specific: rustc evaluates --remap-path-prefix in reverse order
+  // (later flags win), so /cargo, /rustup, and '.' override the broad '~' home fallback.
+  const prefixMappings = [];
+  const seenSources = new Set();
+  const addMappings = (sourcePath, target) => {
+    for (const variant of canonicalPathVariants(sourcePath)) {
+      if (seenSources.has(variant)) continue;
+      seenSources.add(variant);
+      prefixMappings.push([variant, target]);
+    }
+  };
+  addMappings(home, "~");
+  addMappings(cargoHome, "/cargo");
+  addMappings(rustupHome, "/rustup");
+  addMappings(repoRoot, ".");
+
+  const remapFlags = prefixMappings.map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
+  const cRemapFlags = prefixMappings.map(([from, to]) => `-ffile-prefix-map=${from}=${to}`);
+  const existingRustflags = String(extraEnv.RUSTFLAGS ?? baseEnv.RUSTFLAGS ?? "").trim();
+  const existingCflags = String(extraEnv.CFLAGS ?? baseEnv.CFLAGS ?? "").trim();
+  const existingCxxflags = String(extraEnv.CXXFLAGS ?? baseEnv.CXXFLAGS ?? "").trim();
+  return {
+    ...extraEnv,
+    RUSTFLAGS: [existingRustflags, ...remapFlags].filter(Boolean).join(" "),
+    CFLAGS: [existingCflags, ...cRemapFlags].filter(Boolean).join(" "),
+    CXXFLAGS: [existingCxxflags, ...cRemapFlags].filter(Boolean).join(" "),
+  };
+}
 const PACKAGE_VERSION = "0.9.0";
 const MANIFEST_NAME = "RELEASE-MANIFEST.json";
 const MANIFEST_SCHEMA_VERSION = 1;
@@ -35,6 +80,7 @@ const SOURCE_FILES = [
   "package-lock.json",
   "README.md",
   "AGENTS.md",
+  "THIRD_PARTY_NOTICES.md",
 ];
 const SOURCE_DIRECTORIES = ["src", "scripts", "skills", "docs/upstream", "docs/decisions"];
 const CANONICAL_DOCS = [
@@ -51,50 +97,21 @@ const CANONICAL_DOCS = [
 // Ignored local tool-state mounts are not package inputs.
 const EXCLUDED_SOURCE_PATHS = new Set([
   "src/.codanna", "src/.fastembed_cache", "src/graphify-out",
-  "native/qmd/runtime/bench", "native/qmd/runtime/cli", "native/qmd/runtime/mcp",
-  // Container/dev test harnesses are QA tooling, not runtime — never ship them.
-  "scripts/test-graphify-minimax.sh",
 ]);
-const CORE_RUNTIME_FILES = [...Object.values(ANALYSIS_OUTPUT_ARTIFACTS),
-  ...Object.values(MAINTENANCE_OUTPUT_ARTIFACTS)].map(name => `native/analysis/runtime/${name}`);
-const CODE_MODEL_FILES = ["config.json", "tokenizer.json", "model.safetensors"]
-  .map(name => `native/analysis/runtime/${SEMANTIC_MODEL_DIRECTORY}/${name}`);
 const NATIVE_FILES = [
-  "native/analysis/identity.mjs",
-  "native/analysis/README.md",
-  ...CORE_RUNTIME_FILES,
-  ...CODE_MODEL_FILES,
   "native/pi-nav/README.md",
   "native/pi-nav/ARCHITECTURE.md",
   "native/pi-nav/UPSTREAM.md",
   "native/pi-nav/AGENTS.md",
   "native/pi-nav/LICENSE",
   "native/pi-nav/artifacts.json",
-  "native/qmd/LICENSE",
-  "native/qmd/UPSTREAM.md",
 ];
-const NATIVE_DIRECTORIES = ["native/pi-nav/prompts", "native/qmd/runtime", "native/analysis/runtime/wasm"];
+const NATIVE_DIRECTORIES = ["native/pi-nav/prompts"];
 const ALLOWED_EXECUTABLE_SOURCE_FILES = new Set([
   "scripts/navigation-tool-feel-eval.mjs",
   "scripts/navigation-freshen.mjs",
   "scripts/navigation-doctor.mjs",
 ]);
-
-const ANALYSIS_SOURCE_DIR = path.join(extensionRoot, "native", "analysis");
-const ANALYSIS_ENTRY = path.join(ANALYSIS_SOURCE_DIR, "entry.ts");
-const ANALYSIS_KERNEL_CRATE = path.join(ANALYSIS_SOURCE_DIR, "codegraph-kernel");
-const ANALYSIS_KERNEL_MANIFEST = path.join(ANALYSIS_KERNEL_CRATE, "Cargo.toml");
-const ANALYSIS_SCHEMA = path.join(ANALYSIS_SOURCE_DIR, "schema.sql");
-// Sealed entry contract: the bundle must export these runtime callables, and the
-// sealed kernel loader resolves only the adjacent .node (no host fallback).
-const ANALYSIS_REQUIRED_EXPORTS = [
-  "QueryBuilder",
-  "ReferenceResolver",
-  "decodeExtractBuffers",
-  "getKernel",
-  "installSource",
-  "assertSourceBoundary",
-];
 class PiNavPackageError extends Error {
   constructor(code, message, details) {
     super(message);
@@ -107,15 +124,33 @@ class PiNavPackageError extends Error {
 const [command, ...commandArgs] = process.argv.slice(2);
 const jsonOutput = commandArgs.includes("--json");
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export function parseBuildOptions(args = []) {
+  let profile = "fast";
+  let addonOnly = false;
+  for (const argument of args) {
+    if (argument === "--json") continue;
+    if (argument === "--dist" || argument === "--release") { profile = "release"; continue; }
+    if (argument === "--addon-only") { addonOnly = true; continue; }
+    throw new PiNavPackageError("usage", `build: unknown argument ${argument}`);
+  }
+  return { profile, addonOnly };
+}
+
+const isMainEntry = (() => {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const argPath = path.resolve(process.argv[1]);
+  if (argPath === selfPath) return true;
+  try { return realpathSync(argPath) === realpathSync(selfPath); } catch { return false; }
+})();
+if (isMainEntry) {
 try {
   let result;
-  if (command === "build") result = await build();
+  if (command === "build") result = await build(parseBuildOptions(commandArgs));
   else if (command === "check") result = await check(extensionRoot);
   else if (command === "check-core") result = await checkCore(extensionRoot);
   else if (command === "package") result = await packageRelease(parsePackageOptions(commandArgs));
-  else if (command === "analysis-build") result = await analysisBuild(commandArgs);
-  else throw new PiNavPackageError("usage", "usage: node scripts/pi-nav-build.mjs <build|check|check-core|package|analysis-build> [--development] [--core-runtime <sealed directory>] [--json]");
+  else throw new PiNavPackageError("usage", "usage: node scripts/pi-nav-build.mjs <build|check|check-core|package> [--dist] [--addon-only] [--development] [--json]");
   if (jsonOutput) console.log(JSON.stringify({ ok: true, ...result }));
 } catch (error) {
   const failure = normalizeFailure(error);
@@ -125,22 +160,29 @@ try {
 }
 }
 
-async function build() {
+async function build({ profile = "fast", addonOnly = false } = {}) {
   const target = resolvePiNavTarget();
   const artifacts = piNavArtifactPaths(extensionRoot, target);
+  const profileArgs = profile === "release" ? ["--release"] : ["--profile", "fast"];
+  const profileDir = profile === "release" ? "release" : "fast";
+  if (addonOnly) {
+    await assertRegularFile(artifacts.cli, "missing_cli");
+  }
   await mkdir(path.join(extensionRoot, ".tmp"), { recursive: true });
   const tempRoot = await mkdtemp(path.join(extensionRoot, ".tmp", "pi-nav-build-"));
   try {
     const outputDir = path.join(tempRoot, "addon");
-    const targetDir = path.join(extensionRoot, ".tmp", "pi-nav-cargo", "addon");
+    // Single shared Cargo target dir across addon & CLI so all 17 tree-sitter C
+    // grammars, bundled rusqlite, model2vec-rs, and oxc_resolver compile once.
+    const targetDir = path.join(extensionRoot, ".tmp", "pi-nav-cargo", "shared");
     await mkdir(outputDir, { recursive: true });
     // Build the host artifact directly: NapiCli's unfiltered metadata request needs
     // unrelated platform dependencies even when the selected target is cached offline.
     const output = await capture(process.env.CARGO ?? "cargo", [
       "build", "--locked", "--manifest-path", path.join(extensionRoot, "native", "pi-nav", "Cargo.toml"),
-      "--package", "pi-nav", "--lib", "--features", "napi-addon", "--release",
+      "--package", "pi-nav", "--lib", "--features", "napi-addon", ...profileArgs,
       "--target", target.rustTarget, "--target-dir", targetDir, "--message-format=json",
-    ]);
+    ], { env: cargoBuildEnv() });
     const nativeOutputs = output.trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
       .filter(message => message.reason === "compiler-artifact" && message.target.name === "pi_nav"
         && message.target.crate_types.includes("cdylib"))
@@ -152,26 +194,28 @@ async function build() {
     await normalizeDarwinInstallName(target, builtAddon);
     await signDarwinDevelopmentArtifact(target, builtAddon);
 
-    const cliTargetDir = path.join(extensionRoot, ".tmp", "pi-nav-cargo", "cli");
-    await run("cargo", [
-      "build",
-      "--locked",
-      "--release",
-      "--manifest-path",
-      path.join(extensionRoot, "native", "pi-nav", "Cargo.toml"),
-      "--bin",
-      "pi-nav",
-      "--target",
-      target.rustTarget,
-      "--target-dir",
-      cliTargetDir,
-    ]);
-    // Preserve Cargo's cached executable; signing and publication use a staged copy.
-    const builtCli = path.join(tempRoot, target.platform === "win32" ? "pi-nav.exe" : "pi-nav");
-    await copyFile(path.join(cliTargetDir, target.rustTarget, "release", path.basename(builtCli)), builtCli);
-    if (target.platform !== "win32") await chmod(builtCli, 0o755);
-    await signDarwinDevelopmentArtifact(target, builtCli);
-    const staged = { addon: builtAddon, cli: builtCli };
+    let builtCli;
+    if (!addonOnly) {
+      await run(process.env.CARGO ?? "cargo", [
+        "build",
+        "--locked",
+        ...profileArgs,
+        "--manifest-path",
+        path.join(extensionRoot, "native", "pi-nav", "Cargo.toml"),
+        "--bin",
+        "pi-nav",
+        "--target",
+        target.rustTarget,
+        "--target-dir",
+        targetDir,
+      ], { env: cargoBuildEnv() });
+      // Preserve Cargo's cached executable; signing and publication use a staged copy.
+      builtCli = path.join(tempRoot, target.platform === "win32" ? "pi-nav.exe" : "pi-nav");
+      await copyFile(path.join(targetDir, target.rustTarget, profileDir, path.basename(builtCli)), builtCli);
+      if (target.platform !== "win32") await chmod(builtCli, 0o755);
+      await signDarwinDevelopmentArtifact(target, builtCli);
+    }
+    const staged = { addon: builtAddon, cli: builtCli ?? artifacts.cli };
     await verifyNativeCompatibility(target, staged);
     await inspectAddonAndSmoke(extensionRoot, staged, target);
     await mkdir(path.dirname(artifacts.addon), { recursive: true });
@@ -179,265 +223,15 @@ async function build() {
     // Never truncate a loaded addon or running CLI inode. Finish and check both candidates
     // before replacement; rename is atomic per file, not a two-file release transaction.
     await rename(builtAddon, artifacts.addon);
-    await rename(builtCli, artifacts.cli);
+    if (builtCli) await rename(builtCli, artifacts.cli);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
   const checked = await check(extensionRoot);
-  if (!jsonOutput) console.log(`pi-nav build ok (${target.releaseKey}, ${target.rustTarget})`);
-  return { command: "build", target: target.releaseKey, check: checked };
+  if (!jsonOutput) console.log(`pi-nav build ok (${target.releaseKey}, ${target.rustTarget}, profile=${profile}${addonOnly ? ", addon-only" : ""})`);
+  return { command: "build", target: target.releaseKey, profile, addonOnly, check: checked };
 }
 
-// Isolated analysis build. Bundles native/analysis/entry.ts to core.cjs using the
-// extension's declared dev dependencies, stages the codegraph-kernel artifact from
-// the crate's persistent dev target dir adjacent as codegraph-kernel.node, and
-// copies schema.sql — all into one explicit output directory. Never writes
-// installed native/runtime paths and never rebuilds the pi-nav addon/CLI: the
-// kernel comes from an incremental dev `cargo build` (no --release, no --target).
-async function analysisBuild(commandArgs) {
-  const { ANALYSIS_OUTPUT_ARTIFACTS, MAINTENANCE_OUTPUT_ARTIFACTS } = await import(new URL('../native/analysis/identity.mjs', import.meta.url));
-  const { outputDir, maintenanceGrammars, semanticModel } = parseAnalysisBuildOptions(commandArgs);
-  // Explicit existing input only: no cache discovery, downloads or grammar swaps.
-  let grammarNames = [];
-  if (maintenanceGrammars !== undefined) {
-    if (!path.isAbsolute(maintenanceGrammars) || await realpath(maintenanceGrammars) !== maintenanceGrammars
-      || !(await lstat(maintenanceGrammars)).isDirectory()) {
-      throw new PiNavPackageError('analysis_grammars', '--maintenance-grammars requires a canonical existing directory');
-    }
-    grammarNames = (await readdir(maintenanceGrammars)).filter(name => /^tree-sitter-[\w-]+\.wasm$/.test(name)).sort();
-    if (!grammarNames.length) throw new PiNavPackageError('analysis_grammars', 'maintenance grammar directory contains no tree-sitter WASM files');
-    for (const name of grammarNames) await assertRegularFile(path.join(maintenanceGrammars, name), 'analysis_grammar');
-  }
-  const modelNames = semanticModel === undefined ? [] : ["config.json", "tokenizer.json", "model.safetensors"];
-  if (semanticModel !== undefined) {
-    if (!maintenanceGrammars || !path.isAbsolute(semanticModel) || await realpath(semanticModel) !== semanticModel
-      || !(await lstat(semanticModel)).isDirectory()) throw new PiNavPackageError('analysis_model', '--semantic-model requires a canonical existing directory and --maintenance-grammars');
-    for (const name of modelNames) await assertRegularFile(path.join(semanticModel, name), 'analysis_model');
-  }
-  let existingParent = path.resolve(outputDir);
-  while (!(await stat(existingParent).catch(error => { if (error.code === "ENOENT") return null; throw error; }))) existingParent = path.dirname(existingParent);
-  const resolvedOutput = path.join(await realpath(existingParent), path.relative(existingParent, path.resolve(outputDir)));
-  const localOutput = path.relative(await realpath(extensionRoot), resolvedOutput);
-  if (!localOutput.startsWith(`..${path.sep}`) && !path.isAbsolute(localOutput) && !localOutput.startsWith(`.tmp${path.sep}`)) {
-    throw new PiNavPackageError("analysis_output", "analysis-build requires an isolated directory, not installed source/runtime paths");
-  }
-  await assertRegularFile(ANALYSIS_ENTRY, "analysis_entry");
-  await assertRegularFile(ANALYSIS_KERNEL_MANIFEST, "analysis_cargo");
-  await assertRegularFile(ANALYSIS_SCHEMA, "analysis_schema");
-  const crateVersion = await readAnalysisCrateVersion(ANALYSIS_KERNEL_MANIFEST);
-  await mkdir(resolvedOutput, { recursive: true });
-  const staging = await mkdtemp(path.join(path.dirname(resolvedOutput), ".analysis-build-"));
-  const staged = Object.values(ANALYSIS_OUTPUT_ARTIFACTS).map(name => path.join(staging, name));
-  let checked;
-  let kernelPreserved = false;
-  const maintenanceFiles = maintenanceGrammars === undefined ? [] : Object.values(MAINTENANCE_OUTPUT_ARTIFACTS);
-  const grammarFiles = grammarNames.map(name => path.join('wasm', name));
-  try {
-    await bundleAnalysisEntry(staged[0]);
-    await buildAnalysisKernel(staged[1]);
-    await copyFile(ANALYSIS_SCHEMA, staged[2]);
-    const noticeFiles = ["LICENSE", "KOTLIN-NOTICE", "codegraph-kernel/grammars/dart/LICENSE", "codegraph-kernel/grammars/lua/LICENSE", "codegraph-kernel/grammars/scala/LICENSE"];
-    const notices = [];
-    for (const name of noticeFiles) {
-      const source = path.join(ANALYSIS_SOURCE_DIR, name);
-      await assertRegularFile(source, "analysis_notice");
-      notices.push(`${name}\n\n${await readFile(source, "utf8")}`);
-    }
-    await writeFile(staged[3], notices.join("\n\n"));
-    if (maintenanceGrammars !== undefined) {
-      const entries = {
-        entry: 'maintenance.ts',
-        parseWorker: 'src/extraction/parse-worker.ts',
-        storeWorker: 'src/extraction/store-worker.ts',
-      };
-      for (const [key, source] of Object.entries(entries)) {
-        await bundleAnalysisEntry(path.join(staging, MAINTENANCE_OUTPUT_ARTIFACTS[key]), path.join(ANALYSIS_SOURCE_DIR, source));
-      }
-      await copyFile(path.join(ANALYSIS_SOURCE_DIR, 'src/db/schema.sql'), path.join(staging, MAINTENANCE_OUTPUT_ARTIFACTS.schema));
-      await writeFile(path.join(staging, MAINTENANCE_OUTPUT_ARTIFACTS.package), JSON.stringify({ type: 'commonjs' }) + '\n');
-      await mkdir(path.join(staging, 'wasm'));
-      for (const name of grammarNames) await copyFile(path.join(maintenanceGrammars, name), path.join(staging, 'wasm', name));
-      const kernelDestination = path.join(resolvedOutput, ANALYSIS_OUTPUT_ARTIFACTS.kernel);
-      if (await pathExists(kernelDestination)) {
-        await assertRegularFile(kernelDestination, 'analysis_kernel');
-        if (await sha256File(kernelDestination) !== await sha256File(staged[1])) {
-          throw new PiNavPackageError('analysis_kernel_identity', 'maintenance staging will not replace an existing kernel; use a fresh isolated output directory');
-        }
-        kernelPreserved = true;
-      }
-      for (const directory of ['wasm', SEMANTIC_MODEL_DIRECTORY]) {
-        const destination = path.join(resolvedOutput, directory);
-        if (await pathExists(destination) && (!(await lstat(destination)).isDirectory() || await realpath(destination) !== destination)) {
-          throw new PiNavPackageError('analysis_output', 'asset output must be a real directory, not an alias');
-        }
-      }
-      await verifyMaintenanceRuntime(staging, MAINTENANCE_OUTPUT_ARTIFACTS);
-    }
-    if (modelNames.length) {
-      await mkdir(path.join(staging, SEMANTIC_MODEL_DIRECTORY));
-      for (const name of modelNames) await copyFile(path.join(semanticModel, name), path.join(staging, SEMANTIC_MODEL_DIRECTORY, name));
-    }
-    checked = await verifyAnalysisRuntime(staging, crateVersion, ANALYSIS_OUTPUT_ARTIFACTS);
-    // Each artifact lands by same-directory rename so a consumer never observes a
-    // truncated inode; staged leftovers are removed on any failure.
-    const artifactNames = [...Object.values(ANALYSIS_OUTPUT_ARTIFACTS), ...maintenanceFiles, ...grammarFiles,
-      ...modelNames.map(name => path.join(SEMANTIC_MODEL_DIRECTORY, name))];
-    if (grammarFiles.length) await mkdir(path.join(resolvedOutput, 'wasm'), { recursive: true });
-    if (modelNames.length) await mkdir(path.join(resolvedOutput, SEMANTIC_MODEL_DIRECTORY), { recursive: true });
-    for (const name of artifactNames) {
-      if (kernelPreserved && name === ANALYSIS_OUTPUT_ARTIFACTS.kernel) continue;
-      // Publish individual grammar files, never replace the runtime/wasm directory.
-      await rename(path.join(staging, name), path.join(resolvedOutput, name));
-    }
-  } finally {
-    await rm(staging, { recursive: true, force: true });
-  }
-  if (!jsonOutput) console.log(`analysis build ok (kernel ${crateVersion}, ${resolvedOutput})`);
-  return { command: 'analysis-build', outputDir: resolvedOutput, artifacts: ANALYSIS_OUTPUT_ARTIFACTS, kernel: checked,
-    ...(maintenanceGrammars === undefined ? {} : { maintenanceArtifacts: MAINTENANCE_OUTPUT_ARTIFACTS,
-      maintenance: { grammarDirectory: maintenanceGrammars, grammarFiles, kernelPreserved } }) };
-}
-
-function parseAnalysisBuildOptions(commandArgs) {
-  let outputDir, maintenanceGrammars, semanticModel;
-  for (let index = 0; index < commandArgs.length; index++) {
-    const argument = commandArgs[index];
-    if (argument === "--json") continue;
-    if (argument === '--maintenance-grammars' || argument.startsWith('--maintenance-grammars=')) {
-      if (maintenanceGrammars !== undefined) throw new PiNavPackageError('usage', 'analysis-build: --maintenance-grammars given more than once');
-      const value = argument === '--maintenance-grammars' ? commandArgs[++index] : argument.slice('--maintenance-grammars='.length);
-      if (!value || value.startsWith('--')) throw new PiNavPackageError('usage', 'analysis-build: --maintenance-grammars requires a directory path');
-      maintenanceGrammars = value;
-      continue;
-    }
-    if (argument === '--semantic-model' || argument.startsWith('--semantic-model=')) {
-      if (semanticModel !== undefined) throw new PiNavPackageError('usage', 'analysis-build: --semantic-model given more than once');
-      const value = argument === '--semantic-model' ? commandArgs[++index] : argument.slice('--semantic-model='.length);
-      if (!value || value.startsWith('--')) throw new PiNavPackageError('usage', 'analysis-build: --semantic-model requires a directory path');
-      semanticModel = value;
-      continue;
-    }
-    if (argument === "--output-dir" || argument.startsWith("--output-dir=")) {
-      if (outputDir !== undefined) throw new PiNavPackageError("usage", "analysis-build: --output-dir given more than once");
-      const value = argument === "--output-dir" ? commandArgs[++index] : argument.slice("--output-dir=".length);
-      if (!value || value.startsWith("--")) throw new PiNavPackageError("usage", "analysis-build: --output-dir requires a directory path");
-      outputDir = value;
-      continue;
-    }
-    throw new PiNavPackageError("usage", `analysis-build: unknown argument ${argument}`);
-  }
-  if (outputDir === undefined) {
-    throw new PiNavPackageError('usage', 'usage: node scripts/pi-nav-build.mjs analysis-build --output-dir <directory> [--maintenance-grammars <canonical directory> --semantic-model <canonical directory>] [--json]');
-  }
-  return { outputDir, maintenanceGrammars, semanticModel };
-}
-
-async function bundleAnalysisEntry(outfile, entry = ANALYSIS_ENTRY) {
-  let esbuild;
-  try {
-    esbuild = await import("esbuild");
-  } catch (error) {
-    throw new PiNavPackageError("analysis_esbuild", `esbuild is not resolvable from the extension; install its devDependencies first: ${error?.message ?? error}`);
-  }
-  const result = await esbuild.build({
-    entryPoints: [entry],
-    bundle: true,
-    platform: "node",
-    format: "cjs",
-    target: "node22",
-    // Package deps must resolve to their module build: jsonc-parser's UMD build
-    // bundles silently without the exports the retained code calls.
-    mainFields: ["module", "main"],
-    // Match Node's explicit dependency search path in isolated contributor builds.
-    nodePaths: (process.env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean),
-    external: entry === ANALYSIS_ENTRY ? [] : ['better-sqlite3', 'web-tree-sitter'],
-    outfile,
-    write: true,
-    logLevel: "silent",
-  });
-  if (result.errors.length) {
-    const detail = result.errors.map((error) => error.text ?? String(error)).join("; ");
-    throw new PiNavPackageError('analysis_bundle', `esbuild bundle of ${entry} failed: ${detail}`);
-  }
-}
-
-async function verifyMaintenanceRuntime(outputDir, artifacts) {
-  const { MAINTENANCE_REVISION } = await import(new URL('../native/analysis/identity.mjs', import.meta.url));
-  for (const key of ['parseWorker', 'storeWorker']) {
-    await capture(process.execPath, ['--check', path.join(outputDir, artifacts[key])], { cwd: outputDir, timeoutMs: 30_000 });
-  }
-  await capture(process.execPath, ['--input-type=commonjs', '--eval', `
-    const maintenance = require(${JSON.stringify(path.join(outputDir, artifacts.entry))});
-    if (maintenance.MAINTENANCE_REVISION !== ${JSON.stringify(MAINTENANCE_REVISION)}
-      || typeof maintenance.assertSourceBoundary !== 'function'
-      || typeof maintenance.maintainAdmittedProject !== 'function' || !maintenance.getKernel()) {
-      throw new Error('maintenance entry or adjacent kernel is unavailable');
-    }
-  `], { cwd: outputDir, timeoutMs: 30_000 });
-}
-
-async function buildAnalysisKernel(stagedKernel) {
-  let output;
-  try {
-    output = await capture("cargo", ["build", "--locked", "--manifest-path", ANALYSIS_KERNEL_MANIFEST, "--message-format=json"], { timeoutMs: 1_200_000 });
-  } catch (error) {
-    throw new PiNavPackageError("analysis_cargo", `cargo dev build of the analysis kernel failed: ${error?.message ?? error}`);
-  }
-  // Cargo reports the actual artifact even with a configured target/target-dir.
-  // Guessing target/debug can otherwise select a stale artifact from another build.
-  const artifacts = output.trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
-    .filter(message => message.reason === "compiler-artifact" && message.target.name === "codegraph_kernel")
-    .flatMap(message => message.filenames).filter(file => /\.(dylib|so|dll)$/.test(file));
-  if (artifacts.length !== 1) throw new PiNavPackageError("analysis_kernel_artifact", "Cargo did not report exactly one analysis shared library");
-  await copyFile(artifacts[0], stagedKernel);
-  if (process.platform === "darwin") await run("codesign", ["--sign", "-", "--force", stagedKernel]);
-}
-
-async function readAnalysisCrateVersion(manifestPath) {
-  const manifest = await readFile(manifestPath, "utf8");
-  const version = /^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
-  if (!version) throw new PiNavPackageError("analysis_cargo", `analysis kernel manifest has no version: ${manifestPath}`);
-  return version;
-}
-
-async function verifyAnalysisRuntime(outputDir, crateVersion, artifacts) {
-  const corePath = path.join(outputDir, artifacts.core);
-  const childSource = String.raw`
-    import { createRequire } from 'node:module';
-    const require = createRequire(import.meta.url);
-    let core;
-    try { core = require(${JSON.stringify(corePath)}); }
-    catch (error) { throw new Error('[pi-nav:analysis_load] ' + (error?.message ?? error)); }
-    const required = ${JSON.stringify(ANALYSIS_REQUIRED_EXPORTS)};
-    const missing = required.filter(name => typeof core[name] !== 'function');
-    if (missing.length) throw new Error('[pi-nav:analysis_exports] sealed core is missing exports: ' + missing.join(','));
-    if (core.ANALYSIS_REVISION !== ${JSON.stringify(ANALYSIS_REVISION)} || core.KERNEL_VERSION !== ${JSON.stringify(KERNEL_VERSION)}) {
-      throw new Error('[pi-nav:analysis_identity] sealed core interpretation does not match this package');
-    }
-    // Sealed loader contract: the adjacent kernel is the only source; getKernel()
-    // returns null when the addon is absent or fails its own contract verification.
-    const kernel = core.getKernel();
-    if (!kernel) throw new Error('[pi-nav:analysis_kernel] sealed loader could not load the adjacent kernel');
-    const info = kernel.contractInfo();
-    if (!info || info.kernelVersion !== ${JSON.stringify(crateVersion)}) {
-      throw new Error('[pi-nav:analysis_kernel_version] kernel version mismatch, expected ${JSON.stringify(crateVersion)}');
-    }
-    console.log(JSON.stringify({ kernelVersion: info.kernelVersion, languages: Array.isArray(info.languages) ? info.languages.length : 0 }));
-  `;
-  let output;
-  try {
-    output = await capture(process.execPath, ["--input-type=module", "--eval", childSource], { cwd: outputDir, timeoutMs: 30_000 });
-  } catch (error) {
-    const message = String(error?.message ?? error);
-    const tagged = /\[pi-nav:([a-z_]+)\]\s*([^\n]*)/.exec(message);
-    throw new PiNavPackageError(tagged?.[1] ?? "analysis_check", tagged?.[2] || message);
-  }
-  try {
-    return JSON.parse(output.trim().split("\n").at(-1));
-  } catch {
-    throw new PiNavPackageError("analysis_check", "sealed analysis core returned malformed kernel info");
-  }
-}
 
 async function normalizeDarwinInstallName(target, artifact) {
   if (target.platform !== "darwin") return;
@@ -491,14 +285,53 @@ async function signDarwinDevelopmentArtifact(target, artifact) {
 }
 
 async function check(root) {
-  const target = resolvePiNavTarget();
+  const isPostinstall = process.env.npm_lifecycle_event === "postinstall";
+  let target;
+  try {
+    target = resolvePiNavTarget();
+  } catch (error) {
+    if (isPostinstall && String(error?.message ?? error).includes("unsupported_target")) {
+      const message = `No prebuilt pi-nav binary ships for ${process.platform}-${process.arch}. Run: npm --prefix extensions/codeweave-pi run pi-nav:build (requires Rust cargo)`;
+      console.warn(`[pi-nav:prebuilt_unavailable] ${message}`);
+      return {
+        command: "check",
+        target: `${process.platform}-${process.arch}`,
+        prebuilt: false,
+        needsLocalBuild: true,
+        buildCommand: "npm --prefix extensions/codeweave-pi run pi-nav:build",
+        message,
+      };
+    }
+    throw error;
+  }
   const artifacts = piNavArtifactPaths(root, target);
+  if (isPostinstall && (!(await pathExists(artifacts.addon)) || !(await pathExists(artifacts.cli)))) {
+    const artifactsManifest = await readJsonIfExists(path.join(root, "native", "pi-nav", "artifacts.json"));
+    const prebuiltTargets = artifactsManifest?.targets && typeof artifactsManifest.targets === "object"
+      ? Object.keys(artifactsManifest.targets)
+      : [];
+    if (!prebuiltTargets.includes(target.releaseKey)) {
+      const message = `No prebuilt pi-nav binary ships for ${target.releaseKey}. Run: npm --prefix extensions/codeweave-pi run pi-nav:build (requires Rust cargo)`;
+      console.warn(`[pi-nav:prebuilt_unavailable] ${message}`);
+      return {
+        command: "check",
+        target: target.releaseKey,
+        rustTarget: target.rustTarget,
+        prebuilt: false,
+        needsLocalBuild: true,
+        buildCommand: "npm --prefix extensions/codeweave-pi run pi-nav:build",
+        message,
+      };
+    }
+  }
   await assertRegularFile(artifacts.addon, "missing_addon");
   await assertRegularFile(artifacts.cli, "missing_cli");
-  await verifyNativeCompatibility(target, artifacts);
   const manifestPath = path.join(root, MANIFEST_NAME);
   const manifest = await readJsonIfExists(manifestPath);
-  if (manifest) await verifyReleaseManifest(root, manifest, target, artifacts);
+  // The publisher audits unsealed staging before writing this manifest. Consumers
+  // verify those sealed bytes and execute native smoke checks without developer tools.
+  if (manifest !== undefined) await verifyReleaseManifest(root, manifest, target, artifacts);
+  else await verifyNativeCompatibility(target, artifacts);
 
   const addonInfo = await inspectAddonAndSmoke(root, artifacts, target);
   if (manifest) verifyManifestRuntime(manifest, addonInfo, target);
@@ -517,50 +350,32 @@ async function check(root) {
   };
 }
 
-/** Default-install contract: check shipped assets, never fetch, build or repair. */
+/** Default-install contract: check shipped pi-nav assets, never fetch, build or repair. */
 export async function checkCore(root = extensionRoot) {
-  await assertCorePackageInputs(root);
   const native = await check(root);
-  const runtime = path.join(root, "native/analysis/runtime");
-  await verifyMaintenanceRuntime(runtime, MAINTENANCE_OUTPUT_ARTIFACTS);
-  await verifyAnalysisRuntime(runtime, KERNEL_VERSION, ANALYSIS_OUTPUT_ARTIFACTS);
-  // Native encoding owns the exact model hashes and dimensions. A file-presence
-  // check alone could bless unrelated weights or a structural-only package.
-  const loader = pathToFileURL(path.join(root, "src/core/pi-nav-native.ts")).href;
-  await capture(process.execPath, ["--input-type=module", "--eval", `
-    import { callPiNav } from ${JSON.stringify(loader)};
-    const result = await callPiNav({ root: ${JSON.stringify(root)}, operation: 'pi_nav_semantic_encode',
-      args: { modelDirectory: ${JSON.stringify(path.join(runtime, SEMANTIC_MODEL_DIRECTORY))}, texts: ['code navigation'] }, timeoutMs: 30000 });
-    const data = result.structured.data;
-    if (data.dimensions !== 256 || data.vectors?.length !== 1 || data.vectors[0].length !== 256)
-      throw new Error('Pinned code semantic model did not produce the required vector');
-  `], { cwd: root, timeoutMs: 30_000 });
-  return { ...native, command: "check-core", maintenance: true, codeSemantics: true };
+  return { ...native, command: "check-core", maintenance: true, codeSemantics: false };
 }
 
-export async function assertCorePackageInputs(root) {
-  for (const relative of [...CORE_RUNTIME_FILES, ...CODE_MODEL_FILES]) {
-    await assertRegularFile(path.join(root, relative), "missing_core_asset");
-    if ((await stat(path.join(root, relative))).size === 0) throw new PiNavPackageError("empty_core_asset", `Empty Core asset: ${relative}`);
-  }
-  const grammars = path.join(root, "native/analysis/runtime/wasm");
-  const info = await lstat(grammars).catch(() => undefined);
-  if (!info?.isDirectory() || info.isSymbolicLink()
-      || !(await readdir(grammars)).some(name => /^tree-sitter-[\w-]+\.wasm$/.test(name))) {
-    throw new PiNavPackageError("missing_core_grammars", "Packaged maintenance grammars are missing; prepare the release assets before installation");
-  }
+export async function assertCorePackageInputs(_root) {
+  // pi-nav addon + CLI are verified by check(); retired native/analysis assets are no longer required.
 }
 
 export async function inspectAddonAndSmoke(root, artifacts, target) {
   const loaderUrl = pathToFileURL(path.join(root, "src", "core", "pi-nav-native.ts")).href;
   const childSource = String.raw`
-    import { createRequire } from 'node:module';
-    import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
+    import { createRequire, registerHooks } from 'node:module';
+    import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
     import { tmpdir } from 'node:os';
     import { join } from 'node:path';
-    import { registerGrepTool } from ${JSON.stringify(pathToFileURL(path.join(root, 'src/tools/grep.ts')).href)};
-    import { callPiNav } from ${JSON.stringify(loaderUrl)};
-    import { enumerateNavigationCorpus } from ${JSON.stringify(pathToFileURL(path.join(root, 'src/core/navigation-corpus-policy.ts')).href)};
+    import { pathToFileURL } from 'node:url';
+    const nestedPiTui = join(process.env.PI_NAV_CHECK_ROOT, 'node_modules/pi-lens/node_modules/@earendil-works/pi-tui/dist/index.js');
+    if (!existsSync(join(process.env.PI_NAV_CHECK_ROOT, 'node_modules/@earendil-works/pi-tui/package.json')) && existsSync(nestedPiTui)) {
+      const fallbackUrl = pathToFileURL(nestedPiTui).href;
+      registerHooks({ resolve(specifier, ctx, next) { return specifier === '@earendil-works/pi-tui' ? { url: fallbackUrl, shortCircuit: true } : next(specifier, ctx); } });
+    }
+    const { registerGrepTool } = await import(${JSON.stringify(pathToFileURL(path.join(root, 'src/tools/grep.ts')).href)});
+    const { callPiNav } = await import(${JSON.stringify(loaderUrl)});
+    const { enumerateNavigationCorpus } = await import(${JSON.stringify(pathToFileURL(path.join(root, 'src/core/navigation-corpus-policy.ts')).href)});
     const require = createRequire(import.meta.url);
     let addon;
     try { addon = require(process.env.PI_NAV_CHECK_ADDON); }
@@ -630,8 +445,14 @@ export async function inspectAddonAndSmoke(root, artifacts, target) {
         throw new Error('[pi-nav:smoke_corpus] policy-aware census lost allowed source or admitted an independent child');
       if (process.env.PI_NAV_CHECK_PACKAGED !== '1' && stagedCalls === 0)
         throw new Error('[pi-nav:smoke_matches] staged addon was not exercised by registered Matches');
-      const ambiguous = await invoke({ ...request, query: 'different intent' });
-      if (ambiguous.details?.envelope?.status !== 'error') throw new Error('[pi-nav:smoke_matches] conflicting query aliases were accepted');
+      let ambiguousRejected = false;
+      try {
+        const ambiguous = await invoke({ ...request, query: 'different intent' });
+        ambiguousRejected = ambiguous?.isError === true || ambiguous?.details?.envelope?.status === 'error';
+      } catch {
+        ambiguousRejected = true;
+      }
+      if (!ambiguousRejected) throw new Error('[pi-nav:smoke_matches] conflicting query aliases were accepted');
     } finally { rmSync(fixture, { recursive: true, force: true }); }
     console.log(JSON.stringify(info));
   `;
@@ -725,12 +546,6 @@ async function packageRelease({ development, coreRuntime }) {
     // directories at every nested dependency level, so remove all of them before
     // enforcing the link-free archive contract.
     await removeNpmCommandShims(path.join(stagedRoot, "node_modules"));
-    // npm ci --ignore-scripts skips the native build; copy the host-built binary from
-    // either a standalone or workspace-hoisted dependency resolution.
-    const betterSqliteBin = path.join(stagedRoot, "node_modules/better-sqlite3/build/Release/better_sqlite3.node");
-    const installedBetterSqliteBin = path.resolve(path.dirname(fileURLToPath(import.meta.resolve("better-sqlite3"))), "../build/Release/better_sqlite3.node");
-    await mkdir(path.dirname(betterSqliteBin), { recursive: true });
-    await copyFile(installedBetterSqliteBin, betterSqliteBin);
     const lockAfter = await sha256File(lockPath);
     if (lockAfter !== lockBefore) throw new PiNavPackageError("lock_mutated", "npm ci changed package-lock.json in staging");
     await assertProductionTree(stagedRoot);
@@ -785,8 +600,7 @@ async function packageRelease({ development, coreRuntime }) {
 
 async function signAndNotarizeDarwin(root, target, artifacts, { identity, profile }) {
   const signatures = [];
-  const kernel = path.join(root, 'native/analysis/runtime', ANALYSIS_OUTPUT_ARTIFACTS.kernel);
-  for (const artifact of [artifacts.addon, artifacts.cli, kernel]) {
+  for (const artifact of [artifacts.addon, artifacts.cli]) {
     await run("codesign", ["--force", "--sign", identity, "--options", "runtime", "--timestamp", artifact]);
     await run("codesign", ["--verify", "--strict", "--verbose=2", artifact]);
     signatures.push(await inspectDarwinDistributionSignature(artifact));
@@ -801,8 +615,6 @@ async function signAndNotarizeDarwin(root, target, artifacts, { identity, profil
     await mkdir(path.join(payload, "bin"), { recursive: true });
     await copyFile(artifacts.addon, path.join(payload, "native", path.basename(artifacts.addon)));
     await copyFile(artifacts.cli, path.join(payload, "bin", path.basename(artifacts.cli)));
-    await copyFile(kernel, path.join(payload, "native", path.basename(kernel)));
-    const zip = path.join(temp, `pi-nav-${target.releaseKey}.zip`);
     await run("ditto", ["-c", "-k", "--keepParent", payload, zip]);
     const text = await capture("xcrun", ["notarytool", "submit", zip, "--keychain-profile", profile, "--wait", "--output-format", "json"], { timeoutMs: 30 * 60_000 });
     let response;
@@ -829,15 +641,9 @@ async function inspectDarwinDistributionSignature(artifact) {
   return { authority, teamIdentifier };
 }
 
-export async function copyPackageSources(stagedRoot, sourceRoot = extensionRoot, coreRuntime) {
-  if (coreRuntime !== undefined && (!path.isAbsolute(coreRuntime)
-      || await realpath(coreRuntime) !== coreRuntime || !(await lstat(coreRuntime)).isDirectory())) {
-    throw new PiNavPackageError("core_runtime", "--core-runtime requires a canonical existing directory from analysis-build");
-  }
+export async function copyPackageSources(stagedRoot, sourceRoot = extensionRoot) {
   for (const relative of [...SOURCE_FILES, ...CANONICAL_DOCS, ...NATIVE_FILES, ...SOURCE_DIRECTORIES, ...NATIVE_DIRECTORIES]) {
-    const override = coreRuntime !== undefined && relative.startsWith("native/analysis/runtime/")
-      ? path.join(coreRuntime, relative.slice("native/analysis/runtime/".length)) : undefined;
-    await copyRelative(relative, stagedRoot, sourceRoot, override);
+    await copyRelative(relative, stagedRoot, sourceRoot);
   }
   await assertCorePackageInputs(stagedRoot);
 }
@@ -849,7 +655,7 @@ async function copyRelative(relative, stagedRoot, sourceRoot, sourceOverride) {
   if (!info) throw new PiNavPackageError("allowlist_missing", `required package source is missing: ${relative}`);
   if (info.isSymbolicLink()) throw new PiNavPackageError("source_link", `package source may not be a symlink: ${relative}`);
   if (sourceOverride !== undefined && await realpath(source) !== source) {
-    throw new PiNavPackageError("source_link", `publisher Core asset may not traverse a symlink: ${relative}`);
+    throw new PiNavPackageError("source_link", `publisher asset may not traverse a symlink: ${relative}`);
   }
   await mkdir(path.dirname(destination), { recursive: true });
   if (info.isDirectory()) await copySourceDirectory(source, destination, relative);
@@ -863,9 +669,7 @@ async function copySourceDirectory(source, destination, relativeRoot) {
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const relative = posixPath(path.join(relativeRoot, entry.name));
-    if (relativeRoot === "native/analysis/runtime/wasm" && (!entry.isFile() || !/^tree-sitter-[\w-]+\.wasm$/.test(entry.name))) {
-      throw new PiNavPackageError("allowlist_path", `Core grammar payload contains an undeclared file: ${relative}`);
-    }
+    // Exclude ignored local tool-state mounts and Python bytecode caches.
     if (EXCLUDED_SOURCE_PATHS.has(relative) || entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
     const from = path.join(source, entry.name);
     const to = path.join(destination, entry.name);
@@ -945,7 +749,7 @@ function isAllowedExecutable(relative, target) {
   const artifacts = piNavArtifactPaths("", target);
   // The shared library can carry executable mode on the publisher's platform.
   return relative === posixPath(artifacts.addon) || relative === posixPath(artifacts.cli)
-    || relative === `native/analysis/runtime/${ANALYSIS_OUTPUT_ARTIFACTS.kernel}` || ALLOWED_EXECUTABLE_SOURCE_FILES.has(relative);
+    || ALLOWED_EXECUTABLE_SOURCE_FILES.has(relative);
 }
 
 export function assertAllowedPackagePath(relative, target) {
@@ -959,9 +763,6 @@ export function assertAllowedPackagePath(relative, target) {
     posixPath(artifacts.cli),
   ]);
   if (exact.has(relative)) return;
-  if (relative.startsWith("native/analysis/runtime/wasm/") && !/^native\/analysis\/runtime\/wasm\/tree-sitter-[\w-]+\.wasm$/.test(relative)) {
-    throw new PiNavPackageError("allowlist_path", `Core grammar path is outside the release allowlist: ${relative}`);
-  }
   const prefixes = [...SOURCE_DIRECTORIES, ...NATIVE_DIRECTORIES, "node_modules"].map((value) => `${value}/`);
   if (prefixes.some((prefix) => relative.startsWith(prefix))) return;
   throw new PiNavPackageError("allowlist_path", `package path is outside the release allowlist: ${relative}`);

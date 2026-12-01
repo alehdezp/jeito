@@ -3,7 +3,7 @@ title: "guidepin append-only reminder delivery"
 description: "Persistent reminder insertion, Pi hook ownership, prefix-cache invariants, and the rejected payload/system rewrite designs."
 tags: [jeito, guidepin, pi-hooks, cache-stability, reminders]
 created: 2026-08-25
-updated: 2026-09-17
+updated: "2026-09-23 14Z"
 status: active
 owns: "Reminder insertion rationale, Pi persistence boundary, cache verification, and rejected designs"
 audience: contributor
@@ -21,15 +21,15 @@ The hook/transport observations below came from Pi's extension documentation and
 
 The message is hidden from normal conversation display (`display:false`), not hidden from the model. It contains the partner lens and, when due, the salience capsule. Display-only `pi.appendEntry` records render the two familiar borderless labels. Plain custom state entries are not model messages; custom **message** entries are.
 
-Only a new agent run inserts a reminder. Tool continuations and asynchronous subagent-result delivery do not regenerate or reposition prior reminders. Later APPEND changes affect only newly inserted capsules. Existing conversation bytes remain the authority for replay and resume.
+Only a new agent run inserts a reminder. Tool continuations and asynchronous subagent-result delivery do not regenerate or reposition prior reminders. Changes to the authored payloads affect new insertions after module reload; earlier conversation bytes remain the authority for replay and resume. Eligibility at a token threshold does not guarantee delivery during an uninterrupted tool loop.
 
 ## Preserve lens meaning and refresh cadence
 
-- The lens skips prompt text beginning with `/steer` or `steer:` and skips a prompt already containing its explicit marker. Its wording uses `GOAL_REMINDER` from `append-salience.ts` to reinforce interpretation, consequential uncertainty and proactive reframing—not a file-maintenance procedure. The reminder explicitly does not request goal-file updates; the skill owns selective persistence and decomposition.
-- The refresh first becomes eligible at 50k context tokens and then each 30k bucket. `ctx.getContextUsage()` is primary; `collectSessionMetrics` is fallback. `latestRefreshBucket` reads branch-local marker entries scoped by the latest compaction identity. Existing marker entries remain compatible across restart.
-- `buildReminderCapsule` preserves the non-steering header, goal reminder, and bounded APPEND excerpts. The 1200-estimated-token limit is unchanged. A reminder is not new intent or permission.
-- Missing or unreadable APPEND suppresses only the refresh, not the independent lens. No fallback changes system instructions or provider fields.
-- A compaction explicitly changes the conversation boundary; the next eligible refresh belongs to that new boundary. It never rewrites earlier retained messages.
+- The input lens skips prompt text beginning with `/steer` or `steer:` and skips a prompt already containing its explicit marker. `INPUT_REMINDER` in `append-salience.ts` reinforces shared understanding, independent assessment, and ambitious alternatives across domains. The periodic payload reinforces reassessment of the agent's own approach, accumulated assumptions, drift, and evidence. Both explicitly avoid initiating goal-file maintenance; the skill owns selective persistence and decomposition.
+- The refresh becomes eligible at 50k context tokens and then each 50k bucket: 100k, 150k, and so on. Finite, nonnegative `ctx.getContextUsage().tokens` is primary; `collectSessionMetrics` is fallback. These are context tokens, not cumulative billing usage. A jump across several thresholds inserts one current checkpoint, not catch-up messages for each missed threshold.
+- `latestRefreshBucket` reads branch-local marker entries scoped by the latest compaction identity. It maps stored `contextTokens` onto the current cadence. Legacy markers without valid token positions are interpreted using their original 50k start and 30k interval, not as new 50k bucket numbers. History is never rewritten. Every new marker retains its actual token position, so restart does not depend on remembering the old cadence.
+- `buildReminderCapsule` returns a complete, explicitly authored periodic payload and enforces the 1200-estimated-token limit without truncating boundary sentences. APPEND still owns baseline behavior, but the capsule no longer extracts heading-dependent excerpts or reads the host APPEND file. Missing APPEND therefore no longer suppresses a due refresh; this is an intentional change from the previous extraction contract. Host-specific APPEND additions are not copied into reminders.
+- A compaction explicitly changes the conversation boundary; the next eligible refresh belongs to that new boundary. It never rewrites earlier retained messages. Refresh accounting failures do not suppress the independent input lens, and no fallback changes system instructions or provider fields.
 
 ## Why per-request decoration and transient system refresh were removed
 
@@ -47,12 +47,12 @@ The earlier historical transport fixes—handling Responses `input_text` instead
 
 The root `npm run test:cache-prefix` runs `tests/tooltap-prompt-prefix.test.mjs` against real Pi session persistence/conversion and the installed Responses serializer/deferral classifier, with a mocked tool registry and fixed system instructions. Both native and gateway fixtures preserve complete previous input prefixes across enablement, repeated execution, custom results, refresh and same-model reminder-extension restart. This proves reminder/serialization behavior, not native activation's effect on Pi's generated system prompt.
 
-Additional checks cover capsule meaning, steering exclusions, display markers, same-model restart, and compaction-scoped cadence. Final-stack verification must also inspect provider serialization after all extension hooks: stable tool declarations/order, system instructions, cache key, and the previous input prefix. A Stow-only snapshot before another extension runs is insufficient.
+Additional checks cover capsule meaning, steering exclusions, display markers, same-model restart, and compaction-scoped cadence. Final-stack verification must also inspect provider serialization after all extension hooks: stable tool declarations/order, system instructions, cache key, and the previous input prefix. A Tooltap-only snapshot before another extension runs is insufficient.
 
 Live verification used `openai-codex/gpt-5.6-luna` with fixed system instructions: ordinary-tool, native deferred and gateway sessions preserved request prefixes and measured cache reuse. A separate normal-Pi-system preflight found a remaining native-activation defect: `setActiveToolsByName` rebuilds the system prompt with a late tool's snippet/guidelines. The fixed-system runs do not clear that defect or authorize expanding native routing. Cache usage is supporting evidence, not a guarantee of provider availability or retention.
 
 ## Diagnostics and rollout limits
 
-`GUIDEPIN_DEBUG=<path>` writes newly inserted reminder text only. It does not dump user input or final provider requests. Treat APPEND excerpts as potentially private and keep diagnostics outside version control.
+`GUIDEPIN_DEBUG=<path>` writes newly inserted reminder text only. It does not dump user input, host APPEND, or final provider requests. Keep diagnostics outside version control.
 
 Restart Pi to load the repaired module. Prior payload-only decorations were never persisted, so deployment into an old session is a one-time cache boundary; do not fabricate historical messages to imitate them. Future reminders are replayed unchanged. Other extensions, deliberate model switches, compaction, and provider-side cache lifetime remain separate boundaries. Persistent delivery proves neither model adherence nor every custom provider's request semantics.

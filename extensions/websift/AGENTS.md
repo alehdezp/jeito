@@ -3,14 +3,14 @@ title: "jeito websift contributor invariants"
 description: "Current jeito websift invariants for explicit provider methods, research-skill ownership, evidence rights, recovery, billing, provenance, security, and lean verification."
 tags: [jeito-websift, contributor-guide, evidence, provider-adapters, research-skills, verification]
 created: 2026-07-28
-updated: 2026-08-11
+updated: "2026-10-14 21Z"
 status: active
 ---
 
 # jeito websift contributor invariants
 
 - Read [`docs/adr/AGENTS.md`](docs/adr/AGENTS.md) before adding or changing a consequential decision. It explains what jeito websift is building, the numbered master/child ADR hierarchy, five confidence levels, evidence and implementation metadata, concrete code/document edges, and the user stop gates. `docs/adr/` is the only decision-record authority; `docs/ROADMAP.md` owns execution status.
-- Preserve the current ADR-001.003 target: `web_search` is one Serper lexical attempt; `web_answer` is one provisional Exa orientation attempt; five lazy specialists each own one provider/method with no fallback; `$mini-research`/`$research` own verification and investigation; structured provider output uses GCF; fetch/lookup keep their distinct evidence boundaries.
+- Preserve the current ADR-001.003 target: `web_search` is one TinyFish Search attempt, never Serper or a provider fallback; `web_answer` is one provisional Exa orientation attempt; five lazy specialists each own one provider/method with no fallback; `$mini-research`/`$research` own verification and investigation; structured provider output uses GCF; fetch/lookup keep their distinct evidence boundaries.
 - Fully map and implement the reviewed provider surface, but expose only coherent high-value behavior through the common core or a taught provider specialist. Internal-only provider operations are code, not hidden tools or `tool_search` activation targets. [`docs/ROADMAP.md`](docs/ROADMAP.md) owns the selection reason and sequence.
 - Use the installed official SDK contracts for Exa and Tavily and installed source for direct-HTTP providers; do not skip an existing reviewed operation because the current public schema lacks it. [`docs/adr/0005-provider-evaluation-and-guidance/0002-provider-contract-baseline.md`](docs/adr/0005-provider-evaluation-and-guidance/0002-provider-contract-baseline.md) accounts for previous tools versus current capability.
 - Search results are leads until fetched. Catalog records remain catalog evidence; never upgrade provider snippets, synthesis, or package/skill records to fetched evidence. `src/types.ts::Source` owns this boundary.

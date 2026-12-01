@@ -1,0 +1,137 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[notes-created.md#ADA625F5]\nCreated notes-created.md (68 bytes).\nSyntax: no advisory returned (not a complete diagnostic check).\nSupplemental preview follows only when it fits. A hash alone does not authorize unseen source rows.\n\n1:---\n2:created: 2026-10-05\n3:updated: \"2026-10-05 02Z\"\n4:---\n5:one\n6:two\n7:three"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "notes-created.md",
+    "operation": "create",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 0,
+      "coordinates": [
+       {
+        "start": 5,
+        "end": 7
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": true,
+     "application": "applied",
+     "updated": "inserted",
+     "readmeWrapper": "none",
+     "spans": [
+      {
+       "kind": "frontmatter",
+       "start": 1,
+       "end": 4
+      }
+     ]
+    },
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     },
+     "after": {
+      "length": 68,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 7,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [],
+       "newRows": [
+        "---",
+        "created: 2026-10-05",
+        "updated: \"2026-10-05 02Z\"",
+        "---",
+        "one",
+        "two",
+        "three"
+       ],
+       "attribution": "uncertain"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 5,
+       "text": "one"
+      },
+      {
+       "line": 6,
+       "text": "two"
+      },
+      {
+       "line": 7,
+       "text": "three"
+      }
+     ],
+     "writtenRetained": 3,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 3,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 7,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "hash": "ADA625F5"
+   }
+  ],
+  "changedPaths": [
+   "notes-created.md"
+  ],
+  "refreshPaths": [
+   "notes-created.md"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

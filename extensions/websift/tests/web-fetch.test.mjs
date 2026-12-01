@@ -7,19 +7,24 @@
 // local scope, dedupe, cap-before-cache, identical-job reuse, and shutdown abort.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { decodeGeneric } from "@blackwell-systems/gcf";
 import { ProviderError } from "../src/failures.ts";
 import { __setDestinationLookupForTest } from "../src/destination-policy.ts";
 import { AdapterRegistry } from "../src/registry.ts";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import { resetRoutingState } from "../src/routing.ts";
 import { __setLlmAnswerGenerationForTest, registerWebFetch } from "../src/tools/web-fetch.ts";
+import { createWebclawAdapter } from "../src/adapters/webclaw.ts";
 import { Check } from "typebox/value";
 import { __setLlmKeyForTest, __setWebclawSpawnForTest, __setWebclawVersionForTest, parseLlmOutput } from "../src/webclaw-spawn.ts";
-import { crawlScope, createCrawlJobManager, createLlmAnswerJobManager, parseCrawlFormat } from "../src/crawl-jobs.ts";
-import { cacheRoot, estimateTokens, smartView, writeCache } from "../src/fetch-cache.ts";
+import { crawlScope, createCrawlJobManager, createLlmAnswerJobManager, parseCrawlFormat, formatCrawlJob, MAX_RETAINED_CRAWL_JOBS, MAX_RETAINED_CRAWL_BYTES } from "../src/crawl-jobs.ts";
+import { cacheRoot, estimateTokens, smartView, writeCache, MAX_CRAWL_BYTES } from "../src/fetch-cache.ts";
+import { renderWebFetchResult, resetDisplayDensityForTests, cycleDensity } from "../src/ui/tui-render.ts";
 import { summaryPathFor, writeSummary } from "../src/summary-file.ts";
+import { __setS1ApiKeyForTest, __setS1FetchForTest, clearSystemOneRescueCache, DEFAULT_S1_MODEL } from "../src/s1-rescue.ts";
 
 __setDestinationLookupForTest(async () => [{ address: "8.8.8.8", family: 4 }]);
 __setWebclawVersionForTest(async () => "webclaw 0.6.16");
@@ -41,7 +46,7 @@ function fetchAdapter(id = "webclaw", behavior = () => [{ url: "https://example.
 function setup(adapters, cwd = process.cwd()) {
   const tools = [];
   const events = {};
-  const pi = { registerTool(tool) { tools.push(tool); }, appendEntry() {}, on(event, handler) { events[event] = handler; } };
+  const pi = { registerTool(tool) { tools.push(tool); }, appendEntry() {}, on(event, handler) { const previous = events[event]; events[event] = (...args) => { previous?.(...args); return handler(...args); }; } };
   registerWebFetch(pi, new AdapterRegistry(adapters));
   const ctx = { cwd, sessionManager: { getBranch: () => [] } };
   return { tool: tools[0], ctx, events };
@@ -175,13 +180,15 @@ test("web_fetch map survives hostile spawn output without leaking TypeErrors", a
 
 test("web_fetch map keeps valid URLs when webclaw exits non-zero with partial stdout", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-map-partial-"));
-  __setWebclawSpawnForTest(async () => ({ ok: false, ms: 500, stdout: "https://example.com/a\nhttps://example.com/b\n", stderr: "Fetched 2 URLs (2 ok, 0 errors) in 0.3s\n", code: 1 }));
+  __setWebclawSpawnForTest(async () => ({ ok: false, ms: 500, stdout: "https://example.com/a\nhttps://example.com/b\nhttps://example.com/cut", stderr: "Fetched 2 URLs (2 ok, 0 errors) in 0.3s\n", code: 1 }));
   try {
     const { tool, ctx } = setup([fetchAdapter()], cwd);
     const result = await tool.execute("id", { urls: "https://example.com", mode: "map" }, undefined, undefined, ctx);
     const decoded = decodeEmbeddedGcf(result.content[0].text);
     assert.equal(decoded.totalRecords, 2, "exit 1 with valid stdout must not discard the URLs");
-    assert.match(result.content[0].text, /partial results shown/, "the partial nature is reported");
+    assert.match(result.content[0].text, /output incomplete/, "the partial nature is reported");
+    assert.equal(result.details.status, "partial");
+    assert.match(result.details.cache[0].note, /output incomplete/);
   } finally {
     __setWebclawSpawnForTest(undefined);
     rmSync(cwd, { recursive: true, force: true });
@@ -312,28 +319,67 @@ test("web_fetch query_terms returns a not-found note on small pages and never tr
   }
 });
 
-test("web_fetch single-URL no-quality-match rescue fires the LLM only on pages over 5K", async () => {
+test("web_fetch single-URL no-quality-match rescue fires lossless System One only on pages over 5K", async () => {
+  clearSystemOneRescueCache();
   const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-fetch-"));
   const filler = "unrelated vocabulary ".repeat(1800); // ~39K chars ≈ 9.8K tokens > 5K
-  const body = `# Big page\n\n${filler}\n`;
+  const body = `# Big page\n\n## Session Lifecycle\n\nCredentials rotate every 900 seconds via silent renewal.\n\n## Background\n\n${filler}\n`;
   const adapter = fetchAdapter("webclaw", () => [{ url: "https://example.com/big", title: "Big", content: body, contentType: "text/markdown" }]);
-  __setLlmKeyForTest("test-key");
-  let llmCalls = 0;
-  __setWebclawSpawnForTest(async (args) => {
-    if (!args.includes("--extract-prompt")) return { ok: true, ms: 10, stdout: "page", stderr: "" };
-    llmCalls++;
-    return { ok: true, ms: 10, stdout: "the page discusses token refresh in section X", stderr: "" };
+  __setS1ApiKeyForTest("test-or-key");
+  let s1Calls = 0;
+  let webclawSpawns = 0;
+  __setWebclawSpawnForTest(async () => { webclawSpawns++; throw new Error("automatic rescue must not spawn webclaw"); });
+  __setS1FetchForTest(async (_url, init) => {
+    s1Calls++;
+    const payload = JSON.parse(String(init?.body ?? "{}"));
+    const answers = { page_type: { type: "choice", choice: "answers_query" }, prompt_injection: { type: "noul", noul: 0.01 } };
+    for (const [key, unit] of Object.entries(payload.state.units)) {
+      answers[key] = { type: "noul", noul: unit.heading === "Session Lifecycle" ? 0.92 : 0.05 };
+    }
+    return new Response(JSON.stringify({ model: DEFAULT_S1_MODEL, answers, usage: { input_tokens: 300, output_tokens: 12, cost: 0.00001 } }), { status: 200, headers: { "content-type": "application/json" } });
   });
   try {
     const { tool, ctx } = setup([adapter], cwd);
     const result = await tool.execute("id", { urls: "https://example.com/big", query_terms: "token refresh", objective: "Where are token refreshes explained?" }, undefined, undefined, ctx);
     assert.match(result.content[0].text, /No section matched any query term/, "the deterministic verdict stays first");
-    assert.match(result.content[0].text, /LLM fallback read/);
-    assert.match(result.content[0].text, /token refresh in section X/);
-    assert.equal(llmCalls, 1);
+    assert.match(result.content[0].text, /System One lossless rescue/);
+    assert.match(result.content[0].text, /Credentials rotate every 900 seconds via silent renewal/);
+    assert.equal(s1Calls, 1);
+    assert.equal(webclawSpawns, 0, "automatic rescue must never re-fetch the URL via webclaw");
+    const receipt = result.details.generations[0];
+    assert.equal(receipt.status, "ok");
+    assert.equal(receipt.provider, "openrouter");
+    assert.equal(receipt.model, DEFAULT_S1_MODEL);
+    assert.equal(receipt.input.kind, "cached_snapshot");
+    assert.equal(receipt.input.sameSnapshot, true);
+    assert.equal(receipt.input.unitsSkipped, 0);
+    assert.match(receipt.input.retainedContentHash, /^[a-f0-9]{64}$/);
+    assert.deepEqual(receipt.usage, { inputTokens: 300, outputTokens: 12, totalTokens: 312 });
+    assert.equal(receipt.reportedCostUsd, 0.00001);
+    assert.equal(result.details.attempts.length, 1, "rescue is a separate receipt, not another extraction attempt");
+    clearSystemOneRescueCache();
+    __setS1ApiKeyForTest("");
+    const skipped = await tool.execute("skip", { urls: "https://example.com/big", query_terms: "token refresh" }, undefined, undefined, ctx);
+    assert.equal(skipped.details.generations[0].status, "skipped");
+    assert.equal(skipped.details.generations[0].failureClass, "missing_credential");
+    assert.equal(s1Calls, 1);
+    clearSystemOneRescueCache();
+    __setS1ApiKeyForTest("test-or-key");
+    __setS1FetchForTest(async () => { s1Calls++; throw new Error("provider error echoing test-or-key"); });
+    const failed = await tool.execute("failed", { urls: "https://example.com/big", query_terms: "token refresh" }, undefined, undefined, ctx);
+    assert.equal(failed.details.sources[0].fetched, true, "rescue failure preserves fetched evidence");
+    assert.equal(failed.details.generations[0].status, "failed");
+    assert.match(failed.content[0].text, /System One rescue failed/);
+    assert.doesNotMatch(JSON.stringify(failed), /test-or-key/);
+    writeCache({ canonicalUrl: "https://example.com/big", sourceUrl: "https://example.com/big", provider: "fixture", fetchMode: "page", extract: "llm", title: "Strong", body: `# Big\n\n## Token refresh\n\nToken refresh uses rotation.\n\n## Other\n\n${filler}` }, cacheRoot(cwd));
+    const matched = await tool.execute("match", { urls: "https://example.com/big", query_terms: "token refresh" }, undefined, undefined, ctx);
+    assert.equal(s1Calls, 2, "strong lexical matches do not trigger System One rescue");
+    assert.deepEqual(matched.details.generations, []);
   } finally {
+    clearSystemOneRescueCache();
     __setWebclawSpawnForTest(undefined);
-    __setLlmKeyForTest(undefined);
+    __setS1FetchForTest(undefined);
+    __setS1ApiKeyForTest(undefined);
     rmSync(cwd, { recursive: true, force: true });
   }
 });
@@ -479,7 +525,7 @@ test("crawl worker enforces local scope, dedupe, cap, and shutdown abort before 
     assert.deepEqual(job.pages.map((entry) => entry.url), ["https://example.com/docs/a", "https://example.com/docs/b"]);
     assert.match(job.note, /page\(s\) rejected locally/);
     assert.equal(job.pages.every((entry) => existsSync(entry.path)), true);
-    assert.equal(manager.drainCompletions()[0].id, job.id);
+    assert.equal(manager.pendingCompletions()[0].id, job.id);
 
     let aborted = false;
     const blocking = createCrawlJobManager(pi, async (_args, options) => new Promise((resolve) => {
@@ -724,9 +770,11 @@ test("web_fetch tolerance accepts scheme-less hosts, aliases, and mode arrays wi
     const siteAlias = await tool.execute("id", { urls: "https://example.com/*", mode: ["site"] }, undefined, undefined, ctx);
     assert.match(siteAlias.content[0].text, /site.*normalized to map/, "array-form site alias still tolerated with a note");
     const scalarSite = await tool.execute("id", { urls: "https://example.com/*", mode: "site" }, undefined, undefined, ctx);
-    assert.match(scalarSite.content[0].text, /Mode "site" is removed/, "scalar site is no longer a valid mode");
+    assert.equal(scalarSite.isError, undefined, "scalar site alias normalizes cleanly to map");
+    assert.equal(scalarSite.details.operation, "map");
     const scalarRefresh = await tool.execute("id", { urls: "https://example.com/a", mode: "refresh" }, undefined, undefined, ctx);
-    assert.match(scalarRefresh.content[0].text, /Mode "refresh" is removed/, "scalar refresh is no longer a valid mode");
+    assert.equal(scalarRefresh.isError, undefined, "scalar refresh alias normalizes cleanly to download");
+    assert.equal(scalarRefresh.details.operation, "download");
     const refreshAlias = await tool.execute("id", { urls: "https://example.com/a", mode: ["refresh"] }, undefined, undefined, ctx);
     assert.match(refreshAlias.content[0].text, /refresh.*merged into download/, "array-form refresh alias still tolerated with a note");
   } finally {
@@ -780,7 +828,7 @@ test("web_fetch schema v2: urls is the only required parameter; legacy params ar
   assert.equal(Check(tool.parameters, { urls: "https://example.com", mode: ["download", "llm_answer"] }), true, "mode arrays are accepted");
   assert.equal(Check(tool.parameters, { urls: "https://example.com", urls2: "x" }), false);
   assert.match(tool.parameters.properties.urls.description, /Required: one URL string or a batch array/);
-  assert.match(tool.parameters.properties.query_terms.description, /exact line ranges/);
+  assert.match(tool.parameters.properties.query_terms.description, /exact (?:cache )?line ranges/);
   assert.match(tool.parameters.properties.wait.description, /Seconds to wait for background jobs/);
   assert.doesNotMatch(tool.promptGuidelines[0], /webclaw|enforced locally/); // enforcement is invisible to callers by design
   assert.match(tool.promptGuidelines[0], /Cache: \.cache\/web/);
@@ -808,19 +856,41 @@ test("web_fetch multi-source page returns every source independently with live c
     return [{ url: intent.url, title: intent.url, content: `# ${intent.url}\n\n${fact} ${"detail ".repeat(40)}`, contentType: "text/markdown" }];
   });
   try {
+    writeCache({ canonicalUrl: "https://example.com/coffee", sourceUrl: "https://example.com/coffee", provider: "fixture", fetchMode: "page", extract: "llm", title: "Cached coffee", body: "# Coffee\nBULK_TOOL_FACT" }, cacheRoot(cwd));
     const { tool, ctx } = setup([adapter], cwd);
     const updates = [];
     const onUpdate = (update) => updates.push(update);
-    const result = await tool.execute("id", { urls: ["https://example.com/coffee", "https://example.com/change", "https://example.com/failed", "https://example.com/tea"] }, undefined, onUpdate, ctx);
+    const result = await tool.execute("id", { urls: ["https://example.com/coffee", "https://example.com/change", "https://example.com/failed", "https://example.com/tea", "https://example.com/five", "https://example.com/six", "https://example.com/seven"] }, undefined, onUpdate, ctx);
     assert.equal(result.details.failureClass, undefined);
-    assert.match(result.content[0].text, /4 sources requested · 3 succeeded · 1 failed/);
+    assert.match(result.content[0].text, /7 sources requested · 6 succeeded · 1 failed/);
     assert.match(result.content[0].text, /fresh fetch/, "batch cards identify network-fetched snapshots");
-    assert.equal(updates.length, 4, "one cumulative update is emitted for every settled source");
-    assert.match(updates.at(-1).content[0].text, /\[4\/4\]/);
+    assert.equal(updates.length, 7, "one cumulative update is emitted for every settled source");
+    assert.match(updates.at(-1).content[0].text, /\[7\/7\]/);
     assert.match(updates.at(-1).content[0].text, /BULK_TOOL_FACT/);
     assert.match(updates.at(-1).content[0].text, /BULK_CHANGE_FACT/);
     assert.match(updates.at(-1).content[0].text, /https:\/\/example\.com\/failed \[failed\]/);
-    assert.equal(result.details.cache.filter((entry) => entry.path).length, 3, "every fetched source prints a cache path");
+    assert.equal(result.details.cache.filter((entry) => entry.path).length, 6, "every fetched source prints a cache path");
+    assert.equal(result.details.status, "partial");
+    assert.equal(result.details.cache[0].status, "cache_hit");
+    assert.equal(result.details.cache[2].status, "error");
+    assert.match(result.details.cache[2].failure.message, /fixture unavailable/);
+    resetDisplayDensityForTests();
+    const block = renderWebFetchResult(result, {}, { fg: (_style, text) => text, bold: text => text });
+    const ultra = block.render(400).join("\n");
+    assert.match(ultra, /6\/7 fetched.*1 failed/);
+    assert.match(ultra, /◐/);
+    cycleDensity();
+    assert.match(block.render(400).join("\n"), /Ctrl\+U/);
+    cycleDensity();
+    for (let phase = 0; phase < 2; phase++) {
+      const shown = block.render(400).join("\n");
+      assert.match(shown, /failed.*error/);
+      assert.match(shown, /fixture unavailable/);
+      assert.match(shown, /cache_hit/);
+      assert.match(shown, /example.com\/six/);
+      assert.match(shown, /example.com\/seven/);
+      cycleDensity();
+    }
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -831,4 +901,669 @@ test("parseLlmOutput keeps body-level blockquote metadata out of the header", ()
   const { header, body } = parseLlmOutput(out);
   assert.equal(header.title, "T");
   assert.match(body, /> Author:/, "tweet-style trailing metadata stays in the body");
+});
+
+
+test("crawl body eviction preserves completion delivery and verifies original bytes after cache refresh", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-retention-"));
+  const root = cacheRoot(cwd);
+  const jobs = [];
+  const manager = createCrawlJobManager({ on() {} }, async (args, options) => {
+    assert.equal(options.maxOutputBytes, MAX_CRAWL_BYTES);
+    return { ok: true, ms: 1, stdout: llmPage(args[0], "Original", args[0].endsWith("/large") ? "x".repeat(MAX_RETAINED_CRAWL_BYTES + 1) : "# Original\n\nORIGINAL_SNAPSHOT_FACT retained evidence"), stderr: "" };
+  });
+  try {
+    for (let i = 0; i <= MAX_RETAINED_CRAWL_JOBS; i++) {
+      const job = manager.start({ seed: `https://example.com/page${i}`, include: [], exclude: [], depth: 1, maxPages: 1, root, destinationPolicy: { allowPrivateHosts: [] } });
+      await manager.wait(job, 1);
+      jobs.push(job);
+    }
+    assert.equal(jobs[0].pages[0].body, undefined);
+    assert.equal(jobs.filter(job => job.pages.some(page => page.body !== undefined)).length, MAX_RETAINED_CRAWL_JOBS);
+    assert.equal(manager.pendingCompletions().length, jobs.length, "eviction cannot discard an unreported completion");
+    manager.acknowledge(jobs.map(job => job.id));
+    assert.match(formatCrawlJob(jobs[0], "ORIGINAL_SNAPSHOT_FACT"), /1 matched/);
+    const page = jobs[0].pages[0];
+    writeCache({ canonicalUrl: page.url, sourceUrl: page.url, provider: "fixture", fetchMode: "download", extract: "llm", title: "Refresh", body: "# Refresh\nDIFFERENT_NEW_CONTENT" }, root);
+    const old = formatCrawlJob(jobs[0], "DIFFERENT_NEW_CONTENT");
+    assert.match(old, /original content unavailable/);
+    assert.doesNotMatch(old, /1 matched/);
+    assert.equal(manager.get(jobs[0].id).pages[0].contentHash, page.contentHash);
+    const retainedBytes = jobs.flatMap(job => job.pages).reduce((sum, page) => sum + Buffer.byteLength(page.body ?? ""), 0);
+    assert.ok(retainedBytes <= MAX_RETAINED_CRAWL_BYTES);
+    const large = manager.start({ seed: "https://example.com/large", include: [], exclude: [], depth: 1, maxPages: 1, root, destinationPolicy: { allowPrivateHosts: [] } });
+    await manager.wait(large, 2);
+    assert.equal(large.status, "completed");
+    assert.equal(large.pages[0].body, undefined, "one snapshot exceeding the byte budget is evicted even below the job-count cap");
+    assert.ok(existsSync(large.pages[0].path));
+    assert.equal(manager.pendingCompletions()[0].id, large.id);
+    manager.stopAll();
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("interrupted crawls retain only delimiter-closed snapshots, including timeouts and nonzero exits", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-incomplete-crawl-"));
+  const cases = [
+    { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", outputTruncated: true },
+    { code: "ETIMEDOUT", outputIncomplete: true },
+    { code: 1 },
+  ];
+  try {
+    for (const outcome of cases) {
+      const manager = createCrawlJobManager({ on() {} }, async () => ({ ...outcome, ok: false, ms: 1, stdout: `${llmPage("https://example.com/a", "Complete", "# Complete\nEvidence")}\n---\n${llmPage("https://example.com/b", "Incomplete", "CUT_OFF")}`, stderr: "fixture interruption" }));
+      try {
+        const job = manager.start({ seed: "https://example.com", include: [], exclude: [], depth: 1, maxPages: 2, root: cacheRoot(cwd), destinationPolicy: { allowPrivateHosts: [] } });
+        await manager.wait(job, 1);
+        assert.equal(job.status, "completed");
+        assert.equal(job.partial, true);
+        assert.deepEqual(job.pages.map(page => page.url), ["https://example.com/a"]);
+        assert.match(job.note, /incomplete final page discarded/);
+        assert.match(readFileSync(job.manifestPath, "utf8"), /example.com\/a/);
+        assert.doesNotMatch(readFileSync(job.manifestPath, "utf8"), /example.com\/b/);
+        assert.equal(manager.pendingCompletions()[0].id, job.id);
+      } finally { manager.stopAll(); }
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("mixed maps preserve each seed outcome and show failures beside discovery leads", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-mixed-map-"));
+  __setWebclawSpawnForTest(async args => args[0].endsWith("/bad")
+    ? { ok: false, ms: 1, stdout: "", stderr: "fixture map timed out", code: "ETIMEDOUT" }
+    : { ok: true, ms: 1, stdout: "https://example.com/good/a\nhttps://example.com/good/b\n", stderr: "", code: 0 });
+  try {
+    const { tool, ctx } = setup([], cwd);
+    const updates = [];
+    const result = await tool.execute("mixed-map", { urls: ["https://example.com/good", "https://example.com/bad"], mode: "map" }, undefined, update => updates.push(update), ctx);
+    assert.equal(result.details.status, "partial");
+    assert.equal(result.details.failureClass, undefined);
+    assert.equal(result.details.cache.length, 2);
+    assert.equal(result.details.cache[0].status, "lead");
+    assert.equal(result.details.cache[1].status, "error");
+    assert.equal(result.details.cache[1].failure.failureClass, "timeout");
+    assert.match(result.details.cache[1].failure.message, /webclaw request timed out/);
+    assert.equal(result.details.sources.length, 2);
+    assert.ok(result.details.sources.every(source => !source.fetched && source.evidenceStatus === "lead"));
+    assert.equal(updates.at(-1).details.cache.length, 2);
+    assert.equal(updates.at(-1).details.status, "partial");
+    const blocked = await tool.execute("blocked-map", { urls: ["https://example.com/good", "http://127.0.0.1/private"], mode: "map" }, undefined, undefined, ctx);
+    assert.equal(blocked.details.status, "partial", "a thrown destination-policy rejection is one seed outcome");
+    assert.equal(blocked.details.cache.length, 2);
+    assert.equal(blocked.details.cache[1].failure.failureClass, "policy");
+    assert.equal(blocked.details.sources.length, 2, "the independent safe seed still returns leads");
+    resetDisplayDensityForTests();
+    const block = renderWebFetchResult(result, {}, { fg: (_style, text) => text, bold: text => text });
+    assert.match(block.render(300).join("\n"), /◐.*1\/2 map seeds.*2 leads.*1 failed/);
+    cycleDensity(); cycleDensity();
+    for (let phase = 0; phase < 2; phase++) {
+      const shown = block.render(300).join("\n");
+      assert.match(shown, /example.com\/good.*lead/);
+      assert.match(shown, /example.com\/bad.*error/);
+      assert.match(shown, /webclaw request timed out/);
+      cycleDensity();
+    }
+  } finally { __setWebclawSpawnForTest(undefined); resetDisplayDensityForTests(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("crawl completion receipts survive rejected calls and preserve failure or partial causes exactly once", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-completion-receipts-"));
+  let finishSpawn;
+  let markStarted;
+  __setWebclawSpawnForTest(() => new Promise(resolve => { finishSpawn = resolve; markStarted(); }));
+  try {
+    const { tool, ctx } = setup([fetchAdapter()], cwd);
+    for (const partial of [false, true]) {
+      const started = new Promise(resolve => { markStarted = resolve; });
+      const begin = await tool.execute("start", { urls: "https://example.com", mode: "crawl", wait: 0 }, undefined, undefined, ctx);
+      await started;
+      assert.equal(begin.details.crawlStatus, "running");
+      finishSpawn({ ok: false, ms: 1, code: "ETIMEDOUT", outputIncomplete: true, stderr: "fixture crawl timed out", stdout: partial ? `${llmPage("https://example.com/complete", "Complete", "Evidence")}\n---\n${llmPage("https://example.com/incomplete", "Incomplete", "CUT_OFF")}` : "" });
+      await new Promise(resolve => setImmediate(resolve));
+      const invalidPoll = await tool.execute("invalid-poll", { urls: `crawl:${begin.details.crawlId}`, mode: {} }, undefined, undefined, ctx);
+      assert.equal(invalidPoll.details.failureClass, "invalid_input");
+      const rejected = await tool.execute("rejected-crawl", { urls: "http://127.0.0.1/private", mode: "crawl" }, undefined, undefined, ctx);
+      assert.equal(rejected.details.failureClass, "policy");
+      const delivered = await tool.execute("ordinary-fetch", { urls: "https://example.com/demo" }, undefined, undefined, ctx);
+      const receipt = delivered.details.completions[0];
+      assert.equal(receipt.id, begin.details.crawlId);
+      assert.equal(receipt.status, partial ? "completed" : "failed");
+      assert.match(receipt.text, /fixture crawl timed out/);
+      assert.match(delivered.content[0].text, /fixture crawl timed out/);
+      if (partial) { assert.match(receipt.text, /completed \(partial\): 1 page/); assert.match(receipt.text, /incomplete final page discarded/); assert.doesNotMatch(receipt.text, /CUT_OFF/); }
+      else assert.doesNotMatch(receipt.text, /completed/);
+      resetDisplayDensityForTests(); cycleDensity(); cycleDensity();
+      const shown = renderWebFetchResult(delivered, {}, { fg: (_style, text) => text, bold: text => text }).render(300).join("\n");
+      assert.match(shown, /fixture crawl timed out/);
+      const next = await tool.execute("next-fetch", { urls: "https://example.com/demo" }, undefined, undefined, ctx);
+      assert.equal(next.details.completions, undefined);
+      assert.doesNotMatch(next.content[0].text, /fixture crawl timed out/);
+    }
+  } finally { __setWebclawSpawnForTest(undefined); resetDisplayDensityForTests(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+
+test("multiple compact crawl completions leave current source visible and retain full inventories for explicit polls", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-compact-completions-"));
+  const pending = [];
+  let markStarted;
+  __setWebclawSpawnForTest(args => new Promise(resolve => { pending.push({ seed: args[0], resolve }); markStarted(); }));
+  try {
+    const { tool, ctx } = setup([fetchAdapter("webclaw", intent => [{ url: intent.url, title: "Current source", content: "CURRENT_SOURCE_FACT", contentType: "text/markdown" }])], cwd);
+    const ids = [];
+    for (let index = 0; index < 3; index++) {
+      const started = new Promise(resolve => { markStarted = resolve; });
+      const result = await tool.execute("start", { urls: `https://example.com/batch${index}`, mode: "crawl", wait: 0 }, undefined, undefined, ctx);
+      await started;
+      assert.equal(result.details.crawlStatus, "running");
+      ids.push(result.details.crawlId);
+    }
+    for (const [index, spawn] of pending.entries()) {
+      spawn.resolve({ ok: true, code: 0, ms: 1, stderr: "", stdout: Array.from({ length: 8 }, (_, page) => llmPage(`${spawn.seed}/page${page}`, `Inventory ${index} Page ${page}`, `Evidence ${index}-${page}`)).join("\n---\n") });
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    const result = await tool.execute("current", { urls: "https://example.com/current-source" }, undefined, undefined, ctx);
+    assert.equal(result.details.completions.length, 3);
+    assert.ok(result.content[0].text.indexOf("CURRENT_SOURCE_FACT") < result.content[0].text.indexOf("Background completions"));
+    for (const receipt of result.details.completions) {
+      assert.match(receipt.text, /completed: 8 page\(s\)/);
+      assert.ok(receipt.text.includes(`web_fetch({urls:"crawl:${receipt.id}"})`));
+      assert.doesNotMatch(receipt.text, /Inventory|Evidence/, "automatic receipt does not repeat retained page inventory");
+    }
+    resetDisplayDensityForTests(); cycleDensity(); cycleDensity();
+    const shown = renderWebFetchResult(result, {}, { fg: (_style, text) => text, bold: text => text }).render(300).join("\n");
+    assert.match(shown, /example.com\/current-source/);
+    assert.ok(shown.indexOf("example.com/current-source") < shown.indexOf(`crawl:${ids[0]}`));
+    for (const id of ids) assert.ok(shown.includes(`web_fetch({urls:"crawl:${id}"})`), "normal density shows every compact receipt and its retrieval route");
+    for (const [index, id] of ids.entries()) {
+      const inventory = await tool.execute("poll", { urls: `crawl:${id}` }, undefined, undefined, ctx);
+      assert.equal(inventory.details.crawlStatus, "completed");
+      for (let page = 0; page < 8; page++) assert.ok(inventory.content[0].text.includes(`Inventory ${index} Page ${page}`), "explicit poll retains every page");
+      assert.equal(inventory.details.completions, undefined, "retrieving retained inventory does not repeat inbox delivery");
+    }
+  } finally { __setWebclawSpawnForTest(undefined); resetDisplayDensityForTests(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+
+test("repository downloads own their paths, retain only accepted source-correct clones, and cancel before cleanup", { skip: process.platform === "win32" }, async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-repositories-"));
+  const log = join(cwd, "calls.jsonl");
+  const previousPath = process.env.PATH;
+  const previousMode = process.env.JEITO_REPOSITORY_FIXTURE;
+  const roots = new Set();
+  const executable = (name, body) => { const path = join(cwd, name); writeFileSync(path, `#!${process.execPath}\n${body}`); chmodSync(path, 0o700); };
+  executable("git", `const fs = require("node:fs"); const args = process.argv.slice(2); if (args[0] === "clone") { const path = args.at(-1); fs.mkdirSync(path + "/.git", {recursive:true}); fs.writeFileSync(path + "/.git/origin", args.at(-2)); fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({args,path,pid:process.pid}) + "\\n"); if (process.env.JEITO_REPOSITORY_FIXTURE === "cancel") { process.on("SIGTERM", () => {}); setInterval(() => {}, 1000); } } else if (args[2] === "rev-parse") { if (fs.existsSync(args[1] + "/.git")) process.stdout.write("true\\n"); else process.exitCode = 1; } else if (args[2] === "config") { process.stdout.write(fs.readFileSync(args[1] + "/.git/origin", "utf8")); } else process.exitCode = 2;`);
+  executable("du", `if (process.env.JEITO_REPOSITORY_FIXTURE === "size-error") process.exit(2); const kb = process.env.JEITO_REPOSITORY_FIXTURE === "oversize" ? 2097153 : 1024; process.stdout.write(kb + "\\t" + process.argv.at(-1) + "\\n");`);
+  const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+  const run = (tool, ctx, name, signal) => tool.execute(name, {urls:`https://github.com/fixture/${name}`, mode:"download"}, signal, undefined, ctx);
+  process.env.PATH = `${cwd}:${previousPath}`;
+  try {
+    const {tool, ctx, events} = setup([], cwd);
+    const first = await run(tool, ctx, "retained");
+    assert.equal(first.details.cache[0].status, "fresh");
+    const path = first.details.cache[0].path;
+    const reused = await run(tool, ctx, "retained");
+    assert.equal(reused.details.cache[0].status, "cache_hit");
+    assert.equal(reused.details.cache[0].path, path);
+    assert.equal(calls().length, 1, "valid reuse does not clone again");
+    assert.ok(calls()[0].args.includes("--filter=blob:none"), `expected --filter=blob:none in clone args: ${JSON.stringify(calls()[0].args)}`);
+    const depthIdx = calls()[0].args.indexOf("--depth");
+    assert.equal(depthIdx >= 0 ? calls()[0].args[depthIdx + 1] : undefined, "50", `expected --depth 50 in clone args: ${JSON.stringify(calls()[0].args)}`);
+    const hosts = await tool.execute("hosts", {urls:["https://github.com/same/name", "https://gitlab.com/same/name"], mode:"download"}, undefined, undefined, ctx);
+    assert.equal(new Set(hosts.details.cache.map(row => row.path)).size, 2);
+    assert.deepEqual(calls().slice(1).map(call => call.args.at(-2)).sort(), ["https://github.com/same/name.git", "https://gitlab.com/same/name.git"]);
+    const retainedRoot = dirname(path);
+    const moved = retainedRoot + "-fixture-moved";
+    renameSync(retainedRoot, moved); roots.add(moved);
+    mkdirSync(retainedRoot); writeFileSync(join(retainedRoot, "user-file"), "keep");
+    const replaced = await run(tool, ctx, "retained");
+    assert.equal(replaced.details.cache[0].status, "fresh");
+    assert.notEqual(replaced.details.cache[0].path, path);
+    assert.equal(readFileSync(join(retainedRoot, "user-file"), "utf8"), "keep", "replacement directories are never deleted");
+    for (const mode of ["oversize", "size-error"]) {
+      process.env.JEITO_REPOSITORY_FIXTURE = mode;
+      const failed = await run(tool, ctx, mode);
+      assert.ok(failed.details.failureClass);
+      assert.equal(failed.details.cache[0].status, "error");
+      assert.match(failed.content[0].text, /Owned partial copy removed/);
+      assert.equal(existsSync(dirname(calls().at(-1).path)), false);
+      delete process.env.JEITO_REPOSITORY_FIXTURE;
+      const retry = await run(tool, ctx, mode);
+      assert.equal(retry.details.cache[0].status, "fresh", "failed size acceptance cannot poison reuse");
+    }
+    process.env.JEITO_REPOSITORY_FIXTURE = "cancel";
+    const controller = new AbortController();
+    const before = calls().length;
+    const pending = run(tool, ctx, "cancel", controller.signal);
+    const deadline = Date.now() + 3000;
+    while (calls().length === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(calls().length, before + 1, "event loop stays responsive during clone");
+    const cancelledCall = calls().at(-1);
+    controller.abort();
+    const cancelled = await pending;
+    assert.equal(cancelled.details.failureClass, "aborted");
+    assert.throws(() => process.kill(cancelledCall.pid, 0), {code:"ESRCH"});
+    assert.equal(existsSync(dirname(cancelledCall.path)), false);
+    delete process.env.JEITO_REPOSITORY_FIXTURE;
+    assert.equal((await run(tool, ctx, "cancel")).details.cache[0].status, "fresh");
+    writeFileSync(join(replaced.details.cache[0].path, ".git", "origin"), "https://github.com/different/source.git");
+    const repointed = await run(tool, ctx, "retained");
+    assert.equal(repointed.details.cache[0].status, "fresh");
+    assert.notEqual(repointed.details.cache[0].path, replaced.details.cache[0].path, "repointed clones are not claimed as the original source");
+    process.env.JEITO_REPOSITORY_FIXTURE = "cancel";
+    const beforeShutdown = calls().length;
+    const shutting = run(tool, ctx, "shutdown");
+    const shutdownDeadline = Date.now() + 3000;
+    while (calls().length === beforeShutdown && Date.now() < shutdownDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(calls().length, beforeShutdown + 1);
+    events.session_shutdown();
+    assert.equal((await shutting).details.failureClass, "aborted");
+    assert.equal(existsSync(dirname(calls().at(-1).path)), false);
+    delete process.env.JEITO_REPOSITORY_FIXTURE;
+    const other = setup([], cwd);
+    assert.notEqual((await run(other.tool, other.ctx, "retained")).details.cache[0].path, replaced.details.cache[0].path, "registered instances do not share clone ownership");
+  } finally {
+    for (const call of calls()) roots.add(dirname(call.path));
+    for (const root of roots) rmSync(root, {recursive:true, force:true});
+    process.env.PATH = previousPath;
+    if (previousMode === undefined) delete process.env.JEITO_REPOSITORY_FIXTURE; else process.env.JEITO_REPOSITORY_FIXTURE = previousMode;
+    rmSync(cwd, {recursive:true, force:true});
+  }
+});
+
+
+test("repository download validates a real local Git clone without changing host configuration", { skip: process.platform === "win32" }, async t => {
+  const {runOwnedProcess} = await import("../src/owned-process.ts");
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-local-git-"));
+  const origin = join(cwd, "origin.git");
+  const config = join(cwd, "gitconfig");
+  const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
+  const previousSystem = process.env.GIT_CONFIG_NOSYSTEM;
+  const paths = [];
+  try {
+    writeFileSync(config, `[url "file://${origin}"]\n  insteadOf = https://github.com/fixture/local.git\n`);
+    process.env.GIT_CONFIG_GLOBAL = config;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    const initialized = await runOwnedProcess("git", ["init", "--bare", origin], {timeoutMs:5000});
+    if (initialized.code === "ENOENT") { t.skip("local Git is not installed"); return; }
+    assert.equal(initialized.ok, true);
+    const {tool, ctx} = setup([], cwd);
+    const first = await tool.execute("real-git", {urls:"https://github.com/fixture/local", mode:"download"}, undefined, undefined, ctx);
+    assert.equal(first.details.failureClass, undefined, first.content[0].text);
+    const path = first.details.cache[0].path; paths.push(dirname(path));
+    assert.equal(first.details.cache[0].status, "fresh");
+    const recorded = await runOwnedProcess("git", ["-C", path, "config", "--local", "--get", "remote.origin.url"], {timeoutMs:5000});
+    assert.equal(recorded.stdout.trim(), "https://github.com/fixture/local.git", "Git records requested identity while transport uses the isolated file fixture");
+    const second = await tool.execute("real-git-reuse", {urls:"https://github.com/fixture/local", mode:"download"}, undefined, undefined, ctx);
+    assert.equal(second.details.cache[0].status, "cache_hit");
+    assert.equal(second.details.cache[0].path, path);
+  } finally {
+    if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
+    if (previousSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = previousSystem;
+    for (const path of paths) rmSync(path, {recursive:true, force:true});
+    rmSync(cwd, {recursive:true, force:true});
+  }
+});
+
+test("public fetch keeps internal providers out even under custom priority and still escalates to Tavily", async () => {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  try {
+    for (const tavilyEnabled of [false, true]) {
+      resetRoutingState();
+      const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-fetch-boundary-"));
+      process.env.PI_CODING_AGENT_DIR = cwd;
+      const config = structuredClone(DEFAULT_CONFIG);
+      config.providers.tavily.enabled = tavilyEnabled;
+      config.priority.fetch = ["webclaw", "linkup", "tavily"];
+      writeFileSync(join(cwd, "web.yaml"), JSON.stringify(config), { mode: 0o600 });
+      const calls = [];
+      const webclaw = fetchAdapter("webclaw", () => { calls.push("webclaw"); throw new ProviderError("unavailable", "fixture shell failure"); });
+      const linkup = fetchAdapter("linkup", () => { calls.push("linkup"); throw new Error("internal provider must not run"); });
+      const tavily = fetchAdapter("tavily", (intent) => { calls.push("tavily"); return [{ url: intent.url, title: "Public fetch", content: "# Public fetch\n\nRetained Tavily evidence.", contentType: "text/markdown" }]; });
+      try {
+        const { tool, ctx } = setup([webclaw, linkup, tavily], cwd);
+        const result = await tool.execute("boundary", { urls: "https://example.com/boundary" }, undefined, undefined, ctx);
+        assert.deepEqual(calls, tavilyEnabled ? ["webclaw", "tavily"] : ["webclaw"]);
+        assert.deepEqual(result.details.attempts.map(({ provider }) => provider), calls);
+        assert.equal(result.details.failureClass, tavilyEnabled ? undefined : "unavailable");
+        if (tavilyEnabled) assert.ok(result.details.sources.every(({ fetched, provider }) => fetched && provider === "tavily"));
+      } finally { rmSync(cwd, { recursive: true, force: true }); }
+    }
+  } finally {
+    resetRoutingState();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+  }
+});
+
+test("public single and batch fetch preserve terminal retry timing, advice and failed-provider attribution", async () => {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-fetch-retry-"));
+  process.env.PI_CODING_AGENT_DIR = cwd;
+  writeFileSync(join(cwd, "web.yaml"), JSON.stringify(DEFAULT_CONFIG), { mode: 0o600 });
+  const calls = [];
+  const webclaw = fetchAdapter("webclaw", () => { calls.push("webclaw"); throw new ProviderError("network", "offline"); });
+  const tavily = fetchAdapter("tavily", () => { calls.push("tavily"); throw new ProviderError("rate_limited", "limited", 42_000, "Wait for the provider window"); });
+  try {
+    const { tool, ctx } = setup([webclaw, tavily], cwd);
+    for (const urls of ["https://example.com/first", ["https://example.com/first", "https://example.com/second"]]) {
+      resetRoutingState(); calls.length = 0;
+      const result = await tool.execute("retry", { urls }, undefined, undefined, ctx);
+      assert.equal(result.details.provider, "tavily");
+      assert.equal(result.details.failureClass, "rate_limited");
+      assert.equal(result.details.recovery.retryAfterMs, 42_000);
+      assert.equal(result.details.recovery.action, "Wait for the provider window");
+      assert.ok(result.details.cache.every(({ failure }) => failure.retryAfterMs === 42_000 && failure.advice === "Wait for the provider window"));
+      assert.match(result.content[0].text, /Wait for the provider window/);
+      assert.ok(!calls.includes("linkup"));
+    }
+  } finally {
+    resetRoutingState();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("disabled Webclaw prevents direct map, crawl and generation commands while retaining cached evidence", async () => {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-disabled-webclaw-"));
+  process.env.PI_CODING_AGENT_DIR = cwd;
+  writeFileSync(join(cwd, "web.yaml"), "providers:\n  webclaw: { enabled: false }\n  tavily: { enabled: false }\n  openrouter: { enabled: false }\n", { mode: 0o600 });
+  let spawns = 0;
+  let s1Calls = 0;
+  __setWebclawSpawnForTest(async () => { spawns++; throw new Error("disabled provider must not spawn"); });
+  __setS1FetchForTest(async () => { s1Calls++; throw new Error("disabled openrouter must not fetch"); });
+  __setS1ApiKeyForTest("fixture-or-key");
+  __setLlmKeyForTest("fixture-only-key");
+  __setLlmAnswerGenerationForTest(true);
+  try {
+    const { tool, ctx } = setup([], cwd);
+    for (const mode of ["map", "crawl"]) {
+      const result = await tool.execute("disabled", { urls: "https://example.com/disabled", mode }, undefined, undefined, ctx);
+      assert.equal(result.details.failureClass, "policy");
+      assert.match(result.details.recovery.action, /enabled/);
+    }
+    const url = "https://example.com/cached";
+    seedRetainedSummary(cwd, url, "retained intent", undefined);
+    const retained = await tool.execute("retained", { urls: url, mode: "llm_answer", objective: "retained intent" }, undefined, undefined, ctx);
+    assert.equal(retained.details.failureClass, undefined);
+    assert.match(retained.content[0].text, /EXACT_RETAINED_ANSWER/);
+    const blocked = await tool.execute("new-intent", { urls: url, mode: "llm_answer", objective: "new intent" }, undefined, undefined, ctx);
+    assert.equal(blocked.details.failureClass, "policy");
+    assert.match(blocked.details.recovery.action, /enabled/);
+    const largeUrl = "https://example.com/large";
+    writeCache({ canonicalUrl: largeUrl, sourceUrl: largeUrl, provider: "fixture", fetchMode: "page", extract: "llm", title: "Large", body: `# Large\n\n${"content ".repeat(10_000)}` }, cacheRoot(cwd));
+    const rescue = await tool.execute("rescue", { urls: largeUrl, query_terms: "unmatchedquerytoken" }, undefined, undefined, ctx);
+    assert.equal(rescue.details.failureClass, undefined);
+    assert.equal(rescue.details.generations[0].failureClass, "policy");
+    assert.equal(rescue.details.generations[0].status, "skipped");
+    assert.match(rescue.content[0].text, /fetched page remains available/i);
+    assert.equal(spawns, 0);
+    assert.equal(s1Calls, 0);
+  } finally {
+    __setWebclawSpawnForTest(undefined); __setS1FetchForTest(undefined); __setS1ApiKeyForTest(undefined); __setLlmKeyForTest(undefined); __setLlmAnswerGenerationForTest(false);
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch preserves query-string commas/semicolons and fragments without greedy pre-splitting", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-comma-"));
+  const fetched = [];
+  const adapter = fetchAdapter("webclaw", (intent) => {
+    fetched.push(intent.url);
+    return [{ url: intent.url, title: "API", content: "# API\n\nOK", contentType: "text/markdown" }];
+  });
+  try {
+    const { tool, ctx } = setup([adapter], cwd);
+    const single = await tool.execute(
+      "comma-single",
+      { urls: "https://api.example.com/v1/items?fields=id,name,owner&tags=a;b#sec,1" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(single.isError, undefined);
+    assert.deepEqual(fetched, ["https://api.example.com/v1/items?fields=id,name,owner&tags=a;b"]);
+    assert.doesNotMatch(single.content[0].text, /invalid token/i);
+
+    fetched.length = 0;
+    const grouped = await tool.execute(
+      "comma-grouped",
+      { urls: "https://api.example.com/a?cols=x,y, https://api.example.com/b?tags=p;q" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(grouped.isError, undefined);
+    assert.deepEqual(fetched, [
+      "https://api.example.com/a?cols=x,y",
+      "https://api.example.com/b?tags=p;q",
+    ]);
+    assert.doesNotMatch(grouped.content[0].text, /invalid token/i);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch sets isError: true on total failures and omits isError on partial batch success", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-iserror-"));
+  const adapter = fetchAdapter("webclaw", (intent) => {
+    if (intent.url.includes("fail")) throw new ProviderError("network", "boom");
+    return [{ url: intent.url, title: "OK", content: "# OK\n\nGood body", contentType: "text/markdown" }];
+  });
+  try {
+    const { tool, ctx } = setup([adapter], cwd);
+    const invalid = await tool.execute("inv", { urls: "" }, undefined, undefined, ctx);
+    assert.equal(invalid.isError, true);
+
+    const singleFail = await tool.execute("sf", { urls: "https://example.com/fail-1" }, undefined, undefined, ctx);
+    assert.equal(singleFail.isError, true);
+
+    const allFail = await tool.execute("af", { urls: ["https://example.com/fail-1", "https://example.com/fail-2"] }, undefined, undefined, ctx);
+    assert.equal(allFail.isError, true);
+
+    const partial = await tool.execute("part", { urls: ["https://example.com/ok-1", "https://example.com/fail-1"] }, undefined, undefined, ctx);
+    assert.equal(partial.isError, undefined, "partial batch success must NOT set isError: true");
+    assert.equal(partial.details.status, "partial");
+    assert.equal(partial.structuredContent.status, "partial");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch wires docsHint, stale >7d cache_hit notice, and .cache/web docs_search handoff tip", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-hints-"));
+  const largeBody = `# Guide\n\n## Intro\n\n${"documentation detail ".repeat(800)}\n`; // >3,000 tokens
+  const adapter = fetchAdapter("webclaw", (intent) => {
+    if (intent.url.includes("/docs/")) return [{ url: intent.url, title: "Library Docs", content: largeBody, contentType: "text/markdown" }];
+    return [{ url: intent.url, title: "Small Post", content: "# Small\n\nShort body.", contentType: "text/markdown" }];
+  });
+  try {
+    const { tool, ctx } = setup([adapter], cwd);
+    const docsRes = await tool.execute("docs", { urls: "https://example.com/docs/getting-started" }, undefined, undefined, ctx);
+    assert.match(docsRes.content[0].text, /prefer context7/i, "docsHint should fire for /docs/ URLs");
+    assert.match(docsRes.content[0].text, /docs_search\(\{ query: "\.\.\.", scope: "\.cache\/web" \}\)/, "large >3K cached doc should emit docs_search handoff tip");
+
+    const smallRes = await tool.execute("small", { urls: "https://example.com/blog/post" }, undefined, undefined, ctx);
+    assert.doesNotMatch(smallRes.content[0].text, /prefer context7/i);
+    assert.doesNotMatch(smallRes.content[0].text, /docs_search\(\{ query:/);
+
+    // Age the cached small page to 10 days ago and verify stale notice without failing the cache hit.
+    const cachedPath = smallRes.details.cache[0].path;
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    utimesSync(cachedPath, tenDaysAgo, tenDaysAgo);
+    const staleHit = await tool.execute("stale", { urls: "https://example.com/blog/post" }, undefined, undefined, ctx);
+    assert.equal(staleHit.isError, undefined);
+    assert.equal(staleHit.details.cache[0].status, "cache_hit");
+    assert.match(staleHit.content[0].text, /cached 10d ago — pass mode:"download" to refresh if currentness matters/);
+
+    // Multi-URL (>=2 pages) emits the .cache/web docs_search handoff tip.
+    const batch = await tool.execute("batch", { urls: ["https://example.com/blog/post", "https://example.com/blog/two"] }, undefined, undefined, ctx);
+    assert.match(batch.content[0].text, /docs_search\(\{ query: "\.\.\.", scope: "\.cache\/web" \}\)/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch fires objective-only S1 rescue on >5K page and caps multi-URL batch S1 rescue at top 2", async () => {
+  clearSystemOneRescueCache();
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-s1batch-"));
+  const filler = "background prose ".repeat(2_000); // >5K tokens
+  const makePage = (tag) => `# Page ${tag}\n\n## Hidden Answer ${tag}\n\nSecret rotation cadence for ${tag} is 45 minutes.\n\n## Filler\n\n${filler}\n`;
+  const adapter = fetchAdapter("webclaw", (intent) => {
+    const tag = intent.url.split("/").pop();
+    return [{ url: intent.url, title: `Page ${tag}`, content: makePage(tag), contentType: "text/markdown" }];
+  });
+  __setS1ApiKeyForTest("test-or-key");
+  const rescuedUrls = [];
+  __setS1FetchForTest(async (_url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}"));
+    rescuedUrls.push(payload.state.url);
+    const answers = { page_type: { type: "choice", choice: "answers_query" }, prompt_injection: { type: "noul", noul: 0.01 } };
+    for (const [k, u] of Object.entries(payload.state.units)) {
+      answers[k] = { type: "noul", noul: u.heading.startsWith("Hidden Answer") ? 0.93 : 0.02 };
+    }
+    return new Response(JSON.stringify({ model: DEFAULT_S1_MODEL, answers, usage: { input_tokens: 200, output_tokens: 8 } }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+  try {
+    const { tool, ctx } = setup([adapter], cwd);
+    // 1. Objective-only rescue (no query_terms)
+    const objOnly = await tool.execute("obj-only", { urls: "https://example.com/single-obj", objective: "What is the rotation cadence?" }, undefined, undefined, ctx);
+    assert.equal(objOnly.details.generations.length, 1);
+    assert.equal(objOnly.details.generations[0].status, "ok");
+    assert.match(objOnly.content[0].text, /Secret rotation cadence for single-obj is 45 minutes/);
+    assert.doesNotMatch(objOnly.content[0].text, /objective is dormant here/);
+
+    // 2. Multi-URL batch of 4 large (>5K) pages rescues at most top 2
+    rescuedUrls.length = 0;
+    const batch = await tool.execute(
+      "batch-s1",
+      {
+        urls: ["https://example.com/p1", "https://example.com/p2", "https://example.com/p3", "https://example.com/p4"],
+        query_terms: "completelyunmatchedterm",
+        objective: "Find the rotation cadence",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(batch.details.generations.length, 2, "multi-URL batch must cap S1 rescue at top 2 pages");
+    assert.equal(rescuedUrls.length, 2);
+    assert.match(batch.content[0].text, /Secret rotation cadence for p1 is 45 minutes/);
+    assert.match(batch.content[0].text, /Secret rotation cadence for p2 is 45 minutes/);
+  } finally {
+    clearSystemOneRescueCache();
+    __setS1FetchForTest(undefined);
+    __setS1ApiKeyForTest(undefined);
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch preserves raw.githubusercontent.com and non-HTML code URLs byte-for-byte via directBytes", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-raw-code-"));
+  const rawTs = [
+    "export const MAX_BYTES = 2 * 1024 * 1024;",
+    "export function normalizeRecord<T extends Record<string, unknown>>(input: T): Record<string, unknown> {",
+    "  const scaled = 4 * 1024;",
+    "  return { ...input, scaled };",
+    "}",
+  ].join("\n");
+  let spawnCalls = 0;
+  __setWebclawSpawnForTest(async () => {
+    spawnCalls += 1;
+    return { ok: true, ms: 5, stdout: "> URL: https://example.com/blog.md\n> Title: Rendered HTML\n\n# Rendered HTML\n\nArticle body content ".repeat(10), stderr: "" };
+  });
+  const fetchImpl = async (url) => {
+    const href = String(url);
+    if (href === "https://raw.githubusercontent.com/tobi/qmd/main/src/jev.ts") {
+      return new Response(rawTs, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (href === "https://example.com/blog.md") {
+      return new Response("<html><head><title>Blog</title></head><body><h1>Blog</h1></body></html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    const adapter = createWebclawAdapter({ fetchImpl });
+    const { tool, ctx } = setup([adapter], cwd);
+    const res = await tool.execute("raw-ts", { urls: "https://raw.githubusercontent.com/tobi/qmd/main/src/jev.ts" }, undefined, undefined, ctx);
+    assert.equal(res.isError, undefined, res.content[0].text);
+    assert.equal(spawnCalls, 0, "raw.githubusercontent.com must bypass webclaw -f llm");
+    const text = res.content[0].text;
+    assert.ok(text.includes("export const MAX_BYTES = 2 * 1024 * 1024;"), "multiplication operators must survive untouched");
+    assert.ok(text.includes("Record<string, unknown>"), "TypeScript generics must survive untouched");
+    assert.ok(text.includes("  const scaled = 4 * 1024;"), "indentation must survive untouched");
+    const cachedFile = readFileSync(res.details.cache[0].path, "utf8");
+    assert.ok(cachedFile.endsWith(rawTs) || cachedFile.includes(rawTs), "cached body must preserve exact raw UTF-8 bytes");
+
+    // A .md URL that actually serves text/html falls through to webclaw instead of dumping raw HTML.
+    const htmlMd = await tool.execute("html-md", { urls: "https://example.com/blog.md" }, undefined, undefined, ctx);
+    assert.equal(htmlMd.isError, undefined);
+    assert.equal(spawnCalls, 1, "text/html response on a .md URL must fall through to webclaw");
+  } finally {
+    __setWebclawSpawnForTest(undefined);
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch multi-URL batch inlines small docs within shared 5K token budget before falling back to TOC", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-multi-inline-"));
+  const smallA = `# Small A\n\n## Details\n\nUNIQUE_SMALL_A_BODY ${"word ".repeat(180)}`;
+  const smallB = `# Small B\n\n## Details\n\nUNIQUE_SMALL_B_BODY ${"term ".repeat(220)}`;
+  const hugeC = `# Huge C\n\n## Intro\n\nHUGE_C_INTRO\n\n## Deep\n\n${"padding prose ".repeat(2_000)}`;
+  const adapter = fetchAdapter("webclaw", (intent) => {
+    if (intent.url.endsWith("/a")) return [{ url: intent.url, title: "Small A", content: smallA, contentType: "text/markdown" }];
+    if (intent.url.endsWith("/b")) return [{ url: intent.url, title: "Small B", content: smallB, contentType: "text/markdown" }];
+    return [{ url: intent.url, title: "Huge C", content: hugeC, contentType: "text/markdown" }];
+  });
+  try {
+    const { tool, ctx } = setup([adapter], cwd);
+    const result = await tool.execute("multi-inline", { urls: ["https://example.com/a", "https://example.com/b", "https://example.com/c"] }, undefined, undefined, ctx);
+    assert.equal(result.isError, undefined);
+    const text = result.content[0].text;
+    assert.match(text, /UNIQUE_SMALL_A_BODY/, "first small doc should inline in full");
+    assert.match(text, /UNIQUE_SMALL_B_BODY/, "second small doc should inline within remaining 5K budget");
+    assert.doesNotMatch(text, /padding prose padding prose padding prose/, "huge doc exceeding remaining budget should fall back to TOC index");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("web_fetch unified focus populates both query_terms and objective without spurious dormant note", async () => {
+  clearSystemOneRescueCache();
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-focus-"));
+  const smallPage = "# Auth Guide\n\n## Intro\n\nOverview text.\n\n## Rotation\n\nFOCUS_TOKEN_ROTATION happens every 15 minutes.\n";
+  const filler = "background prose ".repeat(2_000);
+  const largePage = `# Large Guide\n\n## Secret Section\n\nFOCUS_LARGE_RESCUE_FACT is 90 seconds.\n\n## Filler\n\n${filler}\n`;
+  const adapter = fetchAdapter("webclaw", (intent) => [{
+    url: intent.url,
+    title: intent.url.includes("large") ? "Large Guide" : "Auth Guide",
+    content: intent.url.includes("large") ? largePage : smallPage,
+    contentType: "text/markdown",
+  }]);
+  __setS1ApiKeyForTest("test-or-key");
+  __setS1FetchForTest(async (_url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}"));
+    const answers = { page_type: { type: "choice", choice: "answers_query" }, prompt_injection: { type: "noul", noul: 0.01 } };
+    for (const [k, u] of Object.entries(payload.state.units)) {
+      answers[k] = { type: "noul", noul: u.heading.includes("Secret Section") ? 0.94 : 0.02 };
+    }
+    return new Response(JSON.stringify({ model: DEFAULT_S1_MODEL, answers, usage: { input_tokens: 100, output_tokens: 8 } }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+  try {
+    const { tool, ctx } = setup([adapter], cwd);
+    const smallRes = await tool.execute("focus-small", { urls: "https://example.com/small", focus: "FOCUS_TOKEN_ROTATION" }, undefined, undefined, ctx);
+    assert.equal(smallRes.isError, undefined);
+    assert.match(smallRes.content[0].text, /★ focus #1/, "focus should drive deterministic passage ranking");
+    assert.doesNotMatch(smallRes.content[0].text, /objective is dormant here/, "focus must not trigger dormant-objective warning on small pages");
+
+    const largeRes = await tool.execute("focus-large", { urls: "https://example.com/large", focus: "unmatched vocabulary about timeout cadence" }, undefined, undefined, ctx);
+    assert.equal(largeRes.isError, undefined);
+    assert.equal(largeRes.details.generations.length, 1, "focus should drive large-page S1 rescue via objective+query_terms");
+    assert.match(largeRes.content[0].text, /FOCUS_LARGE_RESCUE_FACT is 90 seconds/);
+  } finally {
+    clearSystemOneRescueCache();
+    __setS1FetchForTest(undefined);
+    __setS1ApiKeyForTest(undefined);
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

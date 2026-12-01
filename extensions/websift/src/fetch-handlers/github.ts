@@ -450,12 +450,12 @@ async function cloneRepo(owner: string, repo: string, ref: string | undefined, c
   }
   const timeoutMs = config.cloneTimeoutSeconds * 1000;
   if (await checkGhAvailable()) {
-    const args = ["gh", "repo", "clone", `${owner}/${repo}`, localPath, "--", "--depth", "1", "--single-branch"];
+    const args = ["gh", "repo", "clone", `${owner}/${repo}`, localPath, "--", "--filter=blob:none", "--depth", "50", "--single-branch"];
     if (ref) args.push("--branch", ref);
     return execClone(args, localPath, timeoutMs, signal);
   }
   const gitUrl = `https://github.com/${owner}/${repo}.git`;
-  const args = ["git", "clone", "--depth", "1", "--single-branch"];
+  const args = ["git", "clone", "--filter=blob:none", "--depth", "50", "--single-branch"];
   if (ref) args.push("--branch", ref);
   args.push(gitUrl, localPath);
   return execClone(args, localPath, timeoutMs, signal);
@@ -504,6 +504,41 @@ export function parseGitHubUrl(url: string): GitHubUrlInfo | null {
   const pathParts = segments.slice(4);
   const path = pathParts.length > 0 ? pathParts.join("/") : "";
   return { owner, repo, ref, refIsFullSha, path, type: action as "blob" | "tree" };
+}
+
+export interface RawGitHubUrlInfo {
+  host: "raw.githubusercontent.com" | "gist.githubusercontent.com";
+  owner: string;
+  repo?: string;
+  ref?: string;
+  path: string;
+}
+
+export function parseRawGitHubUrl(url: string): RawGitHubUrlInfo | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "raw.githubusercontent.com" && host !== "gist.githubusercontent.com") return null;
+  const segments = parsed.pathname
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+  if (host === "raw.githubusercontent.com") {
+    if (segments.length < 4) return null;
+    return { host, owner: segments[0]!, repo: segments[1]!, ref: segments[2]!, path: segments.slice(3).join("/") };
+  }
+  if (segments.length < 2) return null;
+  return { host, owner: segments[0]!, path: segments.slice(1).join("/") };
 }
 
 export interface GitHubFetchOptions {

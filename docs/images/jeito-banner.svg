@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title description">
+<title id="title">jeito</title>
+<desc id="description">jeito: Evidence the next step can use. Static extension banner.</desc>
+<rect width="1200" height="340" rx="20" fill="#202725"/>
+<rect x="10" y="10" width="1180" height="320" rx="14" fill="none" stroke="#46564e" stroke-width="2"/>
+<path d="M56 64h86" stroke="#80d5bd" stroke-width="6" stroke-linecap="round"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="52" y="176" fill="#f4f1e9" font-size="92" font-weight="700" letter-spacing="-1">jeito</text>
+<text x="56" y="234" font-size="42" fill="#c5d3cc">Evidence the next step can use</text>
+</g>
+<rect x="788" y="60" width="280" height="220" rx="24" fill="#293b33"/>
+<g fill="none" stroke="#80d5bd" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M837 126h41m26 0h41m26 0h41M837 209h41m26 0h41m26 0h41m-154-62v41m67-41v41m67-41v41"/><path d="m824 165 17 17 31-37"/></g>
+</svg>

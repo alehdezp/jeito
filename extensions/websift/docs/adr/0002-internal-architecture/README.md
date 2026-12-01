@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 2 — Internal provider architecture"
 description: "Master ADR for provider layering, normalized contracts, routing and bounded fallback, composable fetching, and configuration/credential resolution."
@@ -11,13 +12,14 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Internal architecture and shared runtime invariants"
 audience: contributor
 parent: docs/adr/README.md
 children: [docs/adr/0002-internal-architecture/0001-layered-provider-architecture.md, docs/adr/0002-internal-architecture/0002-routing-and-failover.md, docs/adr/0002-internal-architecture/0003-fetch-pipeline.md, docs/adr/0002-internal-architecture/0004-config-and-credentials.md, docs/adr/0002-internal-architecture/0005-webclaw-extraction-redesign.md]
 related: [docs/DESIGN.md, docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, docs/adr/0003-engineering-stewardship/0002-maintainability-and-testing.md]
 ---
+-->
 
 # ADR 2 — Internal provider architecture
 

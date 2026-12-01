@@ -1,0 +1,131 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded large.txt: edit [large.txt#A09D0590]; physical=landed\n  @2.1 accepted → lines 1\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nSyntax large.txt: no advisory returned (not a complete diagnostic check).\nRetry: no retained changes.\n\n[large.txt#A09D0590]\nEdited large.txt: 1 operation, first changed line 1. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:row 1 CHANGED\n2:row 2 padding padding padding padding\n3:row 3 padding padding padding padding\n4:row 4 padding padding padding padding\n5:row 5 padding padding padding padding\n6:row 6 padding padding padding padding\n7:row 7 padding padding padding padding\n\nPost-edit coordinates under this hash:\n- REPLACE 1..1 → lines 1\n\n"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "large.txt",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      },
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 1
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "A09D0590",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 11892,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 300,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 11868,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 300,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "row 1 padding padding padding padding"
+       ],
+       "newRows": [
+        "row 1 CHANGED"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "row 1 CHANGED"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "large.txt"
+  ],
+  "refreshPaths": [
+   "large.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

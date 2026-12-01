@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { VALUE_EXCLUDE_DIR_NAMES } from "./navigation-value-policy.ts";
 
 export type ProjectRootConfidence = "high" | "medium" | "low";
 
@@ -26,7 +27,7 @@ export const PACKAGE_ROOT_MARKERS = [
 const ROOT_MARKERS = [...HIGH_CONFIDENCE_MARKERS, ...PACKAGE_ROOT_MARKERS] as const;
 
 /** Pure marker walk shared by lifecycle and live native-query consumers. */
-export function detectProjectRoot(startPath: string): ProjectRootInfo {
+export function detectProjectRoot(startPath: string, homePath = homedir()): ProjectRootInfo {
   let start = canonicalProjectPath(startPath);
   try {
     if (statSync(start).isFile()) start = dirname(start);
@@ -37,6 +38,14 @@ export function detectProjectRoot(startPath: string): ProjectRootInfo {
     const markers = ROOT_MARKERS.filter(marker => existsSync(join(current, marker)));
     if (!nearest && markers.length) nearest = { root: current, markers: [...markers] };
     if (markers.some(marker => HIGH_CONFIDENCE_MARKERS.includes(marker as typeof HIGH_CONFIDENCE_MARKERS[number]))) {
+      // Home dotfiles repositories must not swallow a nearer project. Select it
+      // here so admission, preflight and queries retain the same ownership key.
+      // Explicit boundaries and incidental dependency/cache trees never narrow.
+      if (nearest && nearest.root !== current && !markers.includes(".pi-navigation.json")
+          && isUnsafePreparationRoot(current, homePath)
+          && !relative(current, nearest.root).split(sep).some(part => VALUE_EXCLUDE_DIR_NAMES.includes(part))) {
+        return { root: canonicalProjectPath(nearest.root), confidence: "medium", markers: nearest.markers };
+      }
       return { root: canonicalProjectPath(current), confidence: "high", markers: [...markers] };
     }
     const parent = dirname(current);
@@ -79,8 +88,16 @@ export function isUnsafePreparationRoot(rootPath: string, homePath = homedir()):
   const root = canonicalProjectPath(rootPath);
   const home = canonicalProjectPath(homePath);
   const homeRelative = relative(root, home);
-  return root === dirname(root) || root === canonicalProjectPath(tmpdir())
+  const systemTemp = canonicalProjectPath(tmpdir());
+  const unsafeExact = new Set([systemTemp, "/tmp", "/private/tmp", "/var", "/private/var"]);
+  return root === dirname(root) || unsafeExact.has(root)
     || homeRelative === "" || (!isAbsolute(homeRelative) && homeRelative !== ".." && !homeRelative.startsWith(`..${sep}`));
+}
+
+/** Ephemeral orchestrator worktrees stay zero-disk by default during auto-startup. */
+export function isEphemeralWorktreePath(rootPath: string): boolean {
+  const normalized = canonicalProjectPath(rootPath).replace(/\\/g, "/");
+  return /(?:^|\/)\.t3\/worktrees(?:\/|$)/.test(normalized);
 }
 
 const execFileAsync = promisify(execFile);
@@ -98,12 +115,7 @@ export async function resolvePreparationRoot(startPath: string, options: { home?
     return { root: resolve(startPath), confidence: "low", markers: [], allowed: false, reason: "Project path is unavailable; live tools can still address explicit readable paths." };
   }
 
-  let info = detectProjectRoot(start);
-  // A dotfiles repository at home must not swallow a real, nearer package.
-  if (isUnsafePreparationRoot(info.root, options.home)) {
-    const packageRoot = detectNearestPackageRoot(start, info.root);
-    info = { root: packageRoot, confidence: "medium", markers: PACKAGE_ROOT_MARKERS.filter(marker => existsSync(join(packageRoot, marker))) };
-  }
+  const info = detectProjectRoot(start, options.home);
   if (isUnsafePreparationRoot(info.root, options.home)) {
     return { ...info, allowed: false, reason: "Choose a bounded project root; automatic preparation does not scan home, its ancestors or the system temporary directory." };
   }

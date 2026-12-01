@@ -3,7 +3,7 @@ title: "ADR 2.4 — Configuration and credential resolution"
 description: "Records web.yaml ownership, credential precedence, host-owned local-network exceptions, masked persistence, permission handling, reload behavior, and secret-safe output."
 tags: [jeito-websift, adr, configuration, credentials, yaml, secrets, network-policy]
 created: 2026-07-28
-updated: 2026-08-11
+updated: "2026-10-14 21Z"
 status: active
 adr_id: ADR-002.004
 adr_type: child
@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Configuration format, credential precedence, host-owned local-network policy, and secret-safe behavior"
 audience: mixed
 parent: docs/adr/0002-internal-architecture/README.md
@@ -26,7 +26,7 @@ related: [docs/adr/0004-operations-and-evolution/0001-setup-doctor-maintenance.m
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Decision
 
@@ -52,12 +52,12 @@ The command may inspect a bounded set of shell startup files locally for recogni
 
 ```yaml
 providers:
-  serper: { enabled: true }                      # env defaults to SERPER_API_KEY
+  tinyfish: { enabled: true }                    # env defaults to TINYFISH_API_KEY
   exa:    { enabled: true, env: EXA_API_KEY }    # explicit env name
   tavily: { enabled: true, apiKey: "tvly-..." }  # OPTIONAL inline key (plaintext)
   linkup: { enabled: true, env: MY_LINKUP_KEY }  # custom env name
 priority:                                        # starting policy, unmeasured (ADR-005.001)
-  search: [serper, exa, tavily, linkup]
+  search: [tinyfish]                              # web_search explicitly pins TinyFish regardless of priority
   fetch:  [native, tavily]
   answer: [exa, linkup]
 defaults:

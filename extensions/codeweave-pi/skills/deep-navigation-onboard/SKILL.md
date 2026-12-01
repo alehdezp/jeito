@@ -1,12 +1,13 @@
 ---
 name: deep-navigation-onboard
-description: First-time machine onboarding for jeito-codeweave-pi. Verify the shipped Core payload and QMD models (non-global, publisher-owned) and guide the user through their global navigation.yaml choices—graph LLM provider/model, docs embedding provider/model default, and provider credentials. Reads the current navigation.yaml (which Pi seeds with max-quality defaults on first startup) and adjusts it only with preview, backup, and confirmation; then hands off to navigation-setup for per-project readiness. For per-project prepare/repair use navigation-setup; for diagnosis use navigation-debug.
+description: First-time machine onboarding for jeito-codeweave-pi. Verify the shipped Core payload and QMD models (non-global, publisher-owned) and guide the user through global docs embedding provider/model and provider credential choices. Reads the current navigation.yaml (which Pi seeds with max-quality defaults on first startup) and adjusts it only with preview, backup, and confirmation; the retired Graphify lane is treated as refused and left untouched; then hands off to navigation-setup for per-project readiness. For per-project prepare/repair use navigation-setup; for diagnosis use navigation-debug.
 disable-model-invocation: true
+updated: "2026-09-28 20Z"
 ---
 
 # Deep Navigation Onboard
 
-Use this skill once per machine to establish the user's jeito-codeweave-pi preferences. It is the guided front door: it verifies the shipped Core payload and QMD models, and walks the user through the global configuration choices that are theirs to make—graph LLM provider/model, docs embedding provider/model default, and credentials. It writes only the global `~/.pi/agent/navigation.yaml`, and only with the user's confirmation.
+Use this skill once per machine to establish the user's jeito-codeweave-pi preferences. It is the guided front door: it verifies the shipped Core payload and QMD models, and walks the user through the global configuration choices that are theirs to make—docs embedding provider/model default and credentials. The retired Graphify graph lane is never configured here: its requests are refused and existing stores are left untouched. It writes only the global `~/.pi/agent/navigation.yaml`, and only with the user's confirmation.
 
 This is a post-install skill. From a cloned jeito checkout, the bootstrap entry point is `npm run install:codeweave-pi`; it performs the codeweave-pi-only npm install, runtime verification, and Pi registration before this skill can be loaded. Never tell an uninstalled user to begin with this skill or with `pi install ./extensions/codeweave-pi` alone.
 
@@ -19,13 +20,13 @@ Scope boundaries, so this skill never duplicates another owner:
 
 ## Non-negotiable boundaries
 
-- Onboarding is guidance plus one confirmed config write, never silent auto-configuration. Every cloud provider/model/credential choice is the user's: recommend from the registry catalog, accept any custom model string, and confirm before writing. The package-owned local QMD model pair is installation state, not a provider-consent question.
+- Onboarding is guidance plus one confirmed config write, never silent auto-configuration. Every cloud provider/model/credential choice is the user's: recommend from the registry catalog, accept any custom model string, and confirm before writing. The package-owned local QMD model pair is installation state, not a provider choice — but its first acquisition still needs one-time explicit terms acceptance at setup time, never inferred from onboarding activity.
 - Pi seeds a max-quality `navigation.yaml` on first startup, so the file usually already exists with defaults the user has not explicitly chosen. Read it, show those choices, and let the user keep or change them. Never overwrite without showing the change and receiving explicit confirmation; existing private provider configuration is authoritative.
-- Tool installation is local, non-global, and publisher-owned: the Core maintenance runtime, pinned code model, grammars, the owned QMD fork, `node-llama-cpp`, and the required embedding/reranker are package or cache state, not something this skill installs. `npm run nav:provision` only verifies the shipped Core payload and then provisions/verifies the QMD models; a missing Core payload requires a complete prepared package and cannot be manufactured here. The optional Graphify runtime is the only Python piece and is a separate stopped-Pi step (`npm run nav:provision:legacy`, which writes `.runtime/.ready`). Never install a backend globally, add a PATH fallback, or install one Python backend separately.
-- No Python install or repair while Pi runs. The optional Graphify runtime is provisioned only with Pi stopped, then Pi restarts; Core and QMD verification need no Python.
+- Core verification and QMD model setup are different operations. From the installed package root, `node scripts/pi-nav-build.mjs check-core --json` verifies Core only; `npm run qmd:model-provision -- --verify-only` verifies cached QMD models offline. `npm run nav:provision -- --verify-only` combines both. `--accept-model-terms` authorizes model-cache writes and possible acquisition, so use it only after the exact setup action is approved; omitting both flags is not verification mode. Missing Core assets require a complete prepared package. Never install a global backend or add a PATH fallback; the retired Graphify runtime is not provisioned.
+- No Python install or repair while Pi runs. Core and QMD verification need no Python; the optional Graphify runtime is retired and never provisioned.
 - Credentials stay host-owned and the skill never prints, echoes, or otherwise handles a raw API key value. Two supported routes, both delivered to the backends the same way: (a) recommended — the user exports the provider's env var in their own terminal; (b) the user fills the `# api_key:` placeholder under the provider block in their own 0600 `navigation.yaml` (an openai-compatible endpoint takes `base_url` + `api_key` + optional `model`). The skill writes only config structure with commented placeholders. Confirm presence, never value.
-- Local QMD semantic inference is installed and is the keyless default. Provider onboarding may optionally configure ZeroEntropy or Voyage; per-project `navigation-setup` may persist a cloud or lexical override without reacquiring local models.
-- Query-time navigation tools must never build, index, install, embed, call providers, or download models. Onboarding is a setup-time operation.
+- Verified local QMD models provide keyless inference. They do not override `auto`: an allowed configured ZeroEntropy or Voyage credential can select cloud inference. Preview the effective provider; persist `local` explicitly when local-only project inference is requested, through `navigation-setup`.
+- Query-time navigation never builds or installs runtimes, prepares or repairs indexes, embeds repository nodes, or acquires models. Policy-permitted query embedding and reranking may use an already verified semantic lane; see `docs/automatic-workflow.md` → Navigation query. Onboarding does not widen that policy.
 
 ## Workflow
 
@@ -34,20 +35,21 @@ Scope boundaries, so this skill never duplicates another owner:
 Without mutating, report:
 
 - Is `~/.pi/agent/navigation.yaml` present, and what providers/models does it currently select? (Absent ⇒ Pi has not seeded it yet; present ⇒ show the current choices.)
-- Is the shipped Core payload present and are the QMD models verified? (`npm run pi-nav-build.mjs check-core --json` and `npm run qmd:model-provision -- --verify-only`.) Is the optional Graphify runtime ready? (`extensions/codeweave-pi/.runtime/.ready` exists.)
+- Is the shipped Core payload present and are the QMD models verified? From the installed package root use `node scripts/pi-nav-build.mjs check-core --json` and `npm run qmd:model-provision -- --verify-only`. These check package/cache assets, not a project's index readiness. A legacy Graphify store is retired and left untouched; `.runtime/.ready` is not a prerequisite.
 - Which provider env vars are already present? (Presence only, never values.)
 
 State the detected state before proposing anything. This skill runs whether or not the file exists; it adjusts, never clobbers.
 
-### 2. Verify the shipped Core payload and QMD models (plus the optional Graphify runtime)
+### 2. Verify the shipped Core payload and QMD models
 
-The shipped Core payload and QMD models must be present before provider work. Core assets are publisher-prepared and self-contained: they are verified here, never installed, downloaded, compiled or repaired. Stop Pi before any provisioning step, then from the extension root run:
+Start with read-only checks from the installed extension root; neither requires stopping Pi:
 
 ```bash
-npm run nav:provision
+node scripts/pi-nav-build.mjs check-core --json
+npm run qmd:model-provision -- --verify-only
 ```
 
-This verifies the complete Core payload (maintenance runtime, grammars, pinned code model) and then provisions or verifies the required QMD embedding/reranker, reusing a valid cache. If Core verification fails, the user needs the complete prepared package — this command cannot manufacture missing assets. `npm run qmd:model-provision -- --verify-only` is the read-only check for the QMD pair and may be run at any time. Do not continue until both pass. Optional Graphify cross-domain maps are never required here: with Pi stopped, `npm run nav:provision:legacy` prepares the Graphify-only `.runtime` venv and writes `.runtime/.ready`. See `docs/setup.md` for prerequisites and recovery.
+If Core verification fails, obtain a complete prepared package through the staged-update procedure in `docs/setup.md`; never build over loaded assets. If QMD models are missing, preview the pinned assets, terms, cache writes and possible downloads before requesting approval for `npm run qmd:model-provision -- --accept-model-terms`. Reuse pin-verified cache assets, then repeat verification. Model setup does not replace the loaded Core runtime or require a blanket Pi stop. No Graphify runtime or existing store is repaired. These asset checks do not establish per-project readiness.
 
 ### 3. Guide the global provider/model choices
 
@@ -55,7 +57,7 @@ The source of truth for providers and their known models is `extensions/codeweav
 
 Guide, then let the user choose:
 
-- **Graph LLM provider + model** (drives the Graphify lane). Recommend from catalogs—e.g. `openai → gpt-5.6-sol`, `google → gemini-3.6-flash`, `deepseek → deepseek-v4`, `kimi → kimi-k3`, `minimax → MiniMax-M3`. Any custom model string for the chosen provider is valid; the catalog is advisory, never a gate. The model reaches Graphify via `--model`, the single authoritative source.
+- **Graph LLM provider + model (retired):** the Graphify graph lane is retired. No graph provider/model is recommended or configured, and any retired Graphify provider/model preference is diagnosed as refused without enabling, adopting or migrating anything.
 - **Embedding provider + model default** (drives the docs-lane default). Recommend from catalogs—e.g. `openai → text-embedding-3-small`, `voyage → voyage-4-large` (general docs+code retrieval), `google → gemini-embedding-001`. State locality and whether content leaves the machine. The per-project QMD semantic choice (local models / ZeroEntropy / Voyage / lexical) is made later in `navigation-setup`, not here.
 
 For each chosen provider, state its `requiredEnv` credential and its locality/privacy (cloud vs local; content-leaves-machine).
@@ -106,7 +108,7 @@ Read-only checks from the extension root:
 npm run nav:doctor -- --json
 ```
 
-Confirm the reported lane readiness (QMD docs, plus Graphify when chosen) and that each chosen provider resolves to policy `allowed` (via the registry's `decideProviderPolicy`): it is in `providers.allowed`, the relevant `allow*` gate is on, and its `requiredEnv` is present. Core payload verification belongs to step 2, not to doctor.
+Confirm the reported lane readiness (QMD docs) and that each chosen provider resolves to policy `allowed` (via the registry's `decideProviderPolicy`): it is in `providers.allowed`, the relevant `allow*` gate is on, and its `requiredEnv` is present. Core payload verification belongs to step 2, not to doctor. The retired Graphify lane reports a refused-only diagnostic and is never enabled.
 
 ### 7. Hand off
 
@@ -116,9 +118,9 @@ Onboarding is global and once-per-machine. For each project the user wants prepa
 
 ```text
 Core payload verified (package version) and QMD models verified, or the exact blocker:
-optional Graphify runtime ready or absent (never required):
+retired Graphify runtime/store untouched (never required):
 current navigation.yaml state (seeded defaults vs user choices):
-global providers + models chosen (graph LLM / embedding):
+global providers + models chosen (embedding):
 credentials confirmed present (names only, never values):
 navigation.yaml written (path + backup) or left untouched:
 doctor result and per-provider policy:

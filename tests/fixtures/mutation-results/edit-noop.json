@@ -1,0 +1,89 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nskipped noop.txt: edit prepared #A6328AFC (current state not revalidated)\n  @2 skipped no_change\nRetry: no retained changes.\n\n[noop.txt#A6328AFC]\nSkipped 1 already-satisfied change for noop.txt; the file already matches the requested target. The hash above remains current for a normal follow-up edit.\n\n1:same"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "noop.txt",
+    "operation": "edit",
+    "effect": "unchanged-at-preparation",
+    "status": "skipped",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [
+     {
+      "status": "skipped",
+      "application": "unchanged",
+      "operationLine": 2,
+      "reason": "no_change"
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": false,
+     "before": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 0,
+     "retention": "complete",
+     "groups": [],
+     "writtenRows": [],
+     "writtenRetained": 0,
+     "writtenRetention": "unavailable",
+     "writtenReason": "no-written-rows",
+     "totalGroups": 0,
+     "added": 0,
+     "removed": 0,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [],
+  "refreshPaths": [],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

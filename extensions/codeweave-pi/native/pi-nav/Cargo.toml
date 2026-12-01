@@ -107,6 +107,8 @@ percent-encoding = "2.3"
 home = "0.5"
 
 # Terminal size detection (TIOCGWINSZ ioctl, falls back to env vars)
+# Module resolution (TS/JS tsconfig paths, package exports, workspace symlinks)
+oxc_resolver = "11.24.3"
 terminal_size = "0.4"
 
 # O_NOFOLLOW open flag for pi_nav_write's overwrite path (refuse symlink follow)
@@ -131,9 +133,11 @@ overflow-checks = false
 [profile.release.build-override]
 opt-level = 2
 
-# Optimized but fast to compile — for benchmarking during development
+# Optimized (`-O3`, thin-local LTO) with incremental compilation — <45s dev rebuilds
 [profile.fast]
 inherits = "release"
-lto = "thin"
-codegen-units = 8
-strip = false
+opt-level = 3
+lto = false
+codegen-units = 16
+incremental = true
+strip = "symbols"

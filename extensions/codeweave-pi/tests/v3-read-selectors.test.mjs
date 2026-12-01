@@ -8,6 +8,208 @@ import { fileURLToPath } from "node:url";
 
 import jeitoCodeweavePiExtension from "../index.ts";
 import { commitMarkdownFrontmatterExposure, createMarkdownFrontmatterExposureState, extractMarkdownFrontmatterRelationships, selectMarkdownFrontmatter } from "../src/core/markdown-frontmatter.ts";
+import { renderRead } from "../src/core/read-renderer.ts";
+import { planSourceReference, resolveSourceSelector, selectSourceReference, splitSourceReference } from "../src/core/source-selector.ts";
+
+test("qualified boundary planning preserves legacy grammar, delimiters and raw suffixes", async () => {
+  assert.deepEqual(splitSourceReference("addon.cpp::AddonModel::Tokenize"), { filePath: "addon.cpp::AddonModel", selector: "Tokenize", raw: false, explicitSelector: true });
+  for (const delimiter of [":", "::"]) {
+    const path = `colon:dir/addon.cpp${delimiter}AddonModel::Tokenize,2-3::RaW`;
+    const plan = planSourceReference(path);
+    assert.equal(plan.literal.filePath, path);
+    assert.deepEqual(plan.recovery, [
+      ...(delimiter === "::" ? [{ filePath: "colon", selector: "dir/addon.cpp::AddonModel::Tokenize,2-3", raw: true, explicitSelector: true }] : []),
+      { filePath: "colon:dir/addon.cpp", selector: "AddonModel::Tokenize,2-3", raw: true, explicitSelector: true },
+    ], "pure eligibility retains the permissive segment grammar; only caller probes establish the file boundary");
+  }
+  for (const suffix of ["Owner:method", "Owner:::method", "::method", "Owner::", "Owner::bad name", "Owner::method,Other:bad", "Owner ::method", "Owner:: method"]) {
+    assert.ok(!planSourceReference(`addon.cpp::${suffix}`).recovery.some(item => item.filePath === "addon.cpp"), suffix);
+  }
+  for (const selector of ["2-2, Owner::method", "Owner::method , 2-2", " Owner::method ,2-2 "]) {
+    const path = `a.cpp::${selector}::RaW`;
+    const plan = planSourceReference(path);
+    assert.equal(plan.literal.filePath, path, "literal filename bytes precede selector trimming/raw stripping");
+    assert.equal(plan.recovery.find(item => item.filePath === "a.cpp").selector, selector.trim());
+    const recovered = await selectSourceReference(path, async filePath => filePath === "a.cpp" ? true : undefined);
+    assert.equal(recovered.reference.filePath, "a.cpp");
+    assert.equal(recovered.reference.selector, selector.trim());
+    assert.equal(recovered.reference.raw, true);
+    const probes = [];
+    const literal = await selectSourceReference(path, async filePath => { probes.push(filePath); return filePath === path ? true : undefined; });
+    assert.deepEqual(probes, [path]);
+    assert.deepEqual(literal.reference, { filePath: path, raw: false, explicitSelector: false });
+  }
+  assert.deepEqual(planSourceReference("addon.cpp:::Owner::method").recovery.map(item => item.filePath), ["addon.cpp:"]);
+  for (const path of ["service.ts::work", "guide.md::root/child/#2,6-6", "literal:raw", "literal::RAW"]) {
+    assert.equal(planSourceReference(path).recovery.length, 0);
+    assert.deepEqual(planSourceReference(path).legacy, splitSourceReference(path));
+  }
+});
+
+test("qualified boundary probes are sequential, final on precedence, bounded and fail closed", async () => {
+  const path = "a.cpp::A::B::method";
+  const seen = [];
+  const choose = existing => selectSourceReference(path, async filePath => { seen.push(filePath); return existing.has(filePath) ? { path: filePath } : undefined; });
+  assert.equal((await choose(new Set([path, "a.cpp"])) ).reference.filePath, path);
+  assert.deepEqual(seen.splice(0), [path]);
+  assert.equal((await choose(new Set(["a.cpp::A::B", "a.cpp"])) ).reference.filePath, "a.cpp::A::B");
+  assert.deepEqual(seen.splice(0), [path, "a.cpp::A::B"]);
+  assert.equal((await choose(new Set(["a.cpp"])) ).reference.selector, "A::B::method");
+  assert.deepEqual(seen.splice(0), [path, "a.cpp::A::B", "a.cpp", "a.cpp::A"]);
+  await assert.rejects(() => choose(new Set(["a.cpp", "a.cpp::A"])), /file boundary is ambiguous/);
+  assert.deepEqual(seen.splice(0), [path, "a.cpp::A::B", "a.cpp", "a.cpp::A"]);
+  for (const message of ["EACCES", "cancelled", "canonical escape", "admission denied"]) {
+    await assert.rejects(() => selectSourceReference(path, async filePath => { seen.push(filePath); throw Error(message); }), new RegExp(message));
+    assert.deepEqual(seen.splice(0), [path]);
+  }
+  const many = "a.cpp::" + Array.from({ length: 19 }, (_, index) => `N${index}`).join("::");
+  assert.equal(planSourceReference(many).recoveryOverflow, true);
+  await assert.rejects(() => selectSourceReference(many, async filePath => { seen.push(filePath); }), /exceeds 16 candidates/);
+  assert.deepEqual(seen.splice(0), [many, splitSourceReference(many).filePath]);
+  for (const existing of [many, splitSourceReference(many).filePath]) {
+    assert.equal((await selectSourceReference(many, async filePath => filePath === existing ? true : undefined)).reference.filePath, existing, "recovery cap must not reject literal/legacy requests");
+  }
+});
+
+test("qualified symbols preserve exact native requests and source/hash/range refusals", async () => {
+  const sourceText = "void Owner::method() {\n\n}\nnext\n";
+  const { createHash } = await import("node:crypto");
+  const sourceHash = createHash("sha256").update(sourceText).digest("hex");
+  const lines = sourceText.trimEnd().split("\n");
+  const base = { selector: "Owner::method,4-4", lines, display: "a.cpp", cwd: "/tmp", absolutePath: "/tmp/a.cpp", sourceText };
+  const requests = [];
+  const invoke = (data, selector = base.selector) => resolveSourceSelector({ ...base, selector, callNative: async request => { requests.push(request.args.name); return { structured: { data: { sourceHash, verified: true, found: true, name: "Owner::method", bodyStart: 1, bodyEnd: 3, ...data } } }; } });
+  assert.deepEqual((await invoke({})).intervals, [{ start: 1, end: 4 }]);
+  assert.deepEqual(requests.splice(0), ["Owner::method"]);
+  for (const selector of ["2-2, Owner::method", "Owner::method , 2-2", " Owner::method ,2-2 "]) {
+    assert.deepEqual((await invoke({}, selector)).intervals, [{ start: 1, end: 3 }]);
+    assert.deepEqual(requests.splice(0), ["Owner::method"], "chunk padding must trim without dropping qualification");
+  }
+  for (const [data, error] of [[{ sourceHash: "0".repeat(64) }, /changed while resolving/], [{ verified: false }, /unavailable/], [{ found: false }, /was not found/], [{ ambiguous: true }, /is ambiguous/], [{ bodyEnd: 20 }, /range .* invalid/]]) {
+    await assert.rejects(() => invoke(data), error);
+    assert.deepEqual(requests.splice(0), ["Owner::method"]);
+  }
+  await assert.rejects(() => resolveSourceSelector({ ...base, selector: "Other::method", callNative: async request => { assert.equal(request.args.name, "Other::method"); return { structured: { data: { sourceHash, verified: true, found: false } } }; } }), /was not found/);
+  for (const selector of ["Owner:method", "Owner:::method", "::method", "Owner::", "Owner::bad name", "Owner ::method", "Owner:: method"]) {
+    await assert.rejects(() => resolveSourceSelector({ ...base, selector, callNative: async () => { throw Error("must not look up malformed identity"); } }), /unsupported selector/);
+  }
+});
+
+test("registered Read qualified handoff preserves original rows, precedence and refusal authority", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "read-qualified-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = fileURLToPath(new URL("./fixtures/AddonModel.cpp", import.meta.url));
+  const child = spawnSync(process.execPath, ["--experimental-test-module-mocks", "--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import { mock } from 'node:test';
+    import * as fs from 'node:fs/promises';
+    import { createHash } from 'node:crypto';
+    import { join } from 'node:path';
+    const root = ${JSON.stringify(root)}, original = ${JSON.stringify(original)};
+    const digest = text => createHash('sha256').update(text).digest('hex');
+    const originalText = await fs.readFile(original, 'utf8');
+    assert.equal(digest(originalText), 'ea77c976c2e4b5946ca7bd008f901e72afcfa8423cd0e4aec7545da1eb71f35d');
+    const originalRows = originalText.split('\\n');
+    assert.equal(originalRows[425], 'Napi::Value AddonModel::Tokenize(const Napi::CallbackInfo& info) {');
+    for (const row of [431, 434, 436, 441]) assert.equal(originalRows[row - 1].trim(), '');
+    assert.match(originalRows[432], /bool specialTokens/);
+    assert.match(originalRows[443], /AddonModel::Detokenize/);
+    const calls = [];
+    let mode = 'found';
+    mock.module(${JSON.stringify(new URL("../src/core/pi-nav-native.ts", import.meta.url).href)}, { namedExports: {
+      callPiNav: async request => {
+        const text = await fs.readFile(request.args.path, 'utf8');
+        if (request.operation === 'pi_nav_read') return { structured: { data: { files: [{ sourceHash: digest(text), sections: [] }] } } };
+        if (request.operation === 'pi_nav_outline') return { structured: { data: { entries: [], syntaxErrors: [] } } };
+        calls.push(request.args.name);
+        assert.equal(request.operation, 'pi_nav_symbol_range');
+        const correct = request.args.name === (request.args.path === original ? 'AddonModel::Tokenize' : 'Owner::method');
+        return { structured: { data: {
+          verified: mode !== 'unsupported', sourceHash: mode === 'stale' ? '0'.repeat(64) : digest(text),
+          found: correct, ambiguous: mode === 'ambiguous', name: request.args.name,
+          bodyStart: request.args.path === original ? 426 : 1, bodyEnd: mode === 'invalid' ? 99999 : request.args.path === original ? 443 : text.trimEnd().split('\\n').length,
+          all: [{ bodyStart: 1, bodyEnd: 3 }, { bodyStart: 5, bodyEnd: 7 }],
+        } } };
+      },
+    } });
+    const { registerReadTool } = await import(${JSON.stringify(new URL("../src/tools/read.ts", import.meta.url).href)});
+    const { snapshots, computeTag } = await import(${JSON.stringify(new URL("../src/core/snapshot-store.ts", import.meta.url).href)});
+    let tool;
+    registerReadTool({ registerTool(value) { tool = value; } });
+    const read = async path => {
+      const result = await tool.execute('qualified', { path }, undefined, undefined, { cwd: root });
+      return result.content[0].text;
+    };
+    for (const delimiter of [':', '::']) {
+      const output = await read(original + delimiter + 'AddonModel::Tokenize');
+      assert.match(output, /#[A-F0-9]{8}]/);
+      const numbered = [...output.matchAll(/^(\\d+):(.*)$/gm)].map(match => [Number(match[1]), match[2]]);
+      assert.deepEqual(numbered, Array.from({ length: 18 }, (_, index) => [426 + index, originalRows[425 + index]]), 'all 18 original rows including blanks, no Detokenize');
+      const snapshot = snapshots.byTag(original, computeTag(originalText));
+      assert.deepEqual([...snapshot.seenLines].sort((a, b) => a - b), Array.from({ length: 18 }, (_, index) => 426 + index));
+    }
+    await assert.rejects(() => read(original + '::OtherModel::Tokenize'), /was not found/);
+    const mixed = await read(original + '::AddonModel::Tokenize,1-1');
+    assert.match(mixed, /^1:/m);
+    assert.match(mixed, /^443:}/m);
+    await fs.mkdir(join(root, 'colon:dir'));
+    const code = 'void Owner::method() {\\n\\n}\\n';
+    await fs.writeFile(join(root, 'colon:dir/a.cpp'), code);
+    for (const selector of ['2-2, Owner::method', 'Owner::method , 2-2']) {
+      const output = await read('colon:dir/a.cpp::' + selector);
+      assert.match(output, /^1:void Owner::method/m);
+      assert.match(output, /^2:$/m);
+      assert.match(output, /^3:}/m);
+      assert.equal(calls.at(-1), 'Owner::method', 'registered Read preserves the complete qualified identity in both comma orders');
+    }
+    await fs.writeFile(join(root, 'README.md'), '---\\ntitle: Qualified\\ncode: colon:dir/a.cpp::Owner::method\\n---\\n# Qualified\\nbody\\n');
+    assert.match(await read('README.md:6-6'), /Relationship selectors: valid=1 · invalid=0 · ambiguous=0 · unverified=0/);
+    assert.match(await read('colon:dir/a.cpp::Owner::method'), /^2:$/m);
+    assert.deepEqual(calls.slice(-1), ['Owner::method']);
+    await fs.writeFile(join(root, 'a.cpp::Owner::method'), 'literal full path\\n');
+    await fs.writeFile(join(root, 'a.cpp::Owner'), 'legacy prefix\\n');
+    await fs.writeFile(join(root, 'a.cpp'), code);
+    calls.length = 0;
+    assert.match(await read('a.cpp::Owner::method'), /literal full path/);
+    assert.deepEqual(calls, []);
+    await fs.rm(join(root, 'a.cpp::Owner::method'));
+    await assert.rejects(() => read('a.cpp::Owner::method'), /symbol "method" was not found/);
+    assert.deepEqual(calls.splice(0), ['method'], 'selected legacy failure cannot retry a.cpp');
+    await fs.rm(join(root, 'a.cpp::Owner'));
+    await fs.mkdir(join(root, 'a.cpp::Owner'));
+    await assert.rejects(() => read('a.cpp::Owner::method'), /is a directory/);
+    assert.deepEqual(calls, []);
+    await fs.rm(join(root, 'a.cpp::Owner'), { recursive: true });
+    await fs.symlink(join(root, 'missing-destination'), join(root, 'a.cpp::Owner'));
+    await assert.rejects(() => read('a.cpp::Owner::method'), { code: 'ENOENT' });
+    assert.deepEqual(calls, [], 'dangling legacy symlink must not permit qualified recovery');
+    await fs.rm(join(root, 'a.cpp::Owner'));
+    await fs.writeFile(join(root, 'a.cpp::Owner'), code);
+    await assert.rejects(() => read('a.cpp::Owner::Nested::method'), /file boundary is ambiguous/);
+    assert.deepEqual(calls, []);
+    await fs.rm(join(root, 'a.cpp::Owner'));
+    for (const [failure, pattern] of [['stale', /changed while resolving/], ['unsupported', /unavailable/], ['ambiguous', /is ambiguous/], ['invalid', /range .* invalid/]]) {
+      mode = failure;
+      await assert.rejects(() => read('a.cpp::Owner::method'), pattern);
+      assert.deepEqual(calls.splice(0), ['Owner::method']);
+    }
+    mode = 'found';
+    const raw = await read('a.cpp::Owner::method::RaW');
+    assert.equal(raw, code);
+    await fs.writeFile(join(root, 'literal::RAW'), 'literal reserved suffix\\n');
+    assert.match(await read('literal::RAW'), /literal reserved suffix/);
+    await fs.writeFile(join(root, 'a.cpp:'), code);
+    assert.match(await read('a.cpp:::Owner::method'), /void Owner::method/);
+    await fs.writeFile(join(root, 'wide.cpp'), 'void Owner::method() {\\n' + ('x'.repeat(500) + '\\n').repeat(180) + '}\\n');
+    const wide = await read('wide.cpp::Owner::method');
+    assert.match(wide, /exceeds budget.*No edit hash was created/s);
+    assert.doesNotMatch(wide, /#[A-F0-9]{8}]/);
+    assert.equal(digest(await fs.readFile(original, 'utf8')), digest(originalText), 'dependency bytes stay pristine');
+    console.log('qualified registered wrapper and original-byte rows verified; native transport controlled');
+  `], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout, /original-byte rows verified/);
+});
 
 const TAG_RE = /^\[(.+)#([0-9A-F]{4,})\]/m;
 
@@ -61,10 +263,8 @@ test("read valid selectors still work and mint hashes only for shown source", as
   assert.doesNotMatch(ranged, /line three/);
 
   const raw = await call(pi.tool("read"), { path: "README.md:raw" }, cwd);
-  assert.match(raw, TAG_RE);
-  assert.match(raw, /Raw full file lines 1-3; full-file edit authority\. Warning:/);
-  assert.doesNotMatch(raw, /inspection only|no edit hash|re-read exact/);
-  assert.match(raw, /line three/);
+  assert.equal(raw, "line one\nline two\nline three\n");
+  assert.doesNotMatch(raw, TAG_RE);
   const doubleColonRaw = await call(pi.tool("read"), { path: "README.md::raw" }, cwd);
   assert.equal(doubleColonRaw, raw);
 });
@@ -101,6 +301,28 @@ test("read accepts permissive Markdown double-colon selectors and mixed ranges",
   assert.doesNotMatch(output, /5:# Other/);
 });
 
+test("missing Markdown parents suggest a current selector without guessing or granting rows", async t => {
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const cwd = await mkdtemp(join(tmpdir(), "read-markdown-parent-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "guide.md"), "# Root\n## Middle\n### Child\nanswer\n");
+  await assert.rejects(() => call(pi.tool("read"), { path: "guide.md::root/child#3" }, cwd), error => {
+    assert.match(error.message, /Current selector for that heading: root\/middle\/child#3/);
+    assert.match(error.message, /structure was inspected; no requested section was returned/);
+    assert.doesNotMatch(error.message, TAG_RE);
+    return true;
+  });
+  const corrected = await call(pi.tool("read"), { path: "guide.md::root/middle/child#3" }, cwd);
+  assert.match(corrected, /3:### Child\n4:answer/);
+  await writeFile(join(cwd, "guide.md"), "# Root\n## One\n### Child\nfirst\n## Two\n### Child\nsecond\n");
+  await assert.rejects(() => call(pi.tool("read"), { path: "guide.md::root/child#3" }, cwd), error => {
+    assert.match(error.message, /More than one current section has that heading/);
+    assert.doesNotMatch(error.message, /Current selector for that heading:/);
+    return true;
+  });
+});
+
 test("read refuses ambiguous code symbols with current candidate ranges", async () => {
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
@@ -108,7 +330,7 @@ test("read refuses ambiguous code symbols with current candidate ranges", async 
   await writeFile(join(cwd, "service.ts"), "class A { run() { return 1; } }\nclass B { run() { return 2; } }\n");
   await assert.rejects(
     () => call(pi.tool("read"), { path: "service.ts::run" }, cwd),
-    /symbol selector "run" is ambiguous.*Matches: 1-1, 2-2/,
+    /1\.\.1, 2\.\.2/,
   );
 });
 
@@ -126,7 +348,7 @@ test("read explicit bounded selectors above default summary budget still mint ha
   assert.doesNotMatch(output, /exceeds budget/);
 });
 
-test("read explicit bounded selectors still refuse truly oversized output without a hash", async () => {
+test("read explicit bounded selectors over 45 KB stream a safe complete-line prefix with partial authority", async () => {
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
   const cwd = await mkdtemp(join(tmpdir(), "read-sel-too-wide-"));
@@ -134,9 +356,10 @@ test("read explicit bounded selectors still refuse truly oversized output withou
   await writeFile(join(cwd, "too-wide.md"), veryWideLine.repeat(180));
 
   const output = await call(pi.tool("read"), { path: "too-wide.md:1-180" }, cwd);
-  assert.match(output, /Read refused: exact selector output for too-wide\.md exceeds budget/);
-  assert.match(output, /No edit hash was created/);
-  assert.doesNotMatch(output, TAG_RE);
+  assert.ok(Buffer.byteLength(output, "utf8") <= 45_000);
+  assert.match(output, TAG_RE);
+  assert.match(output, /Delivered lines 1\.\.\d+ of 180 \(\[#[0-9A-F]{8}\]\); continue: read\("too-wide\.md:\d+\.\.180"\)/);
+  assert.doesNotMatch(output, /No edit hash was created/);
 });
 
 test("read exposes Markdown frontmatter once per session and falls back to title and description", async () => {
@@ -277,6 +500,29 @@ test("authored frontmatter extraction preserves item sites independently of old 
   assert.deepEqual(extractMarkdownFrontmatterRelationships(lines), references);
 });
 
+test("hidden README metadata keeps exact rows, relationship offsets and first exposure", async t => {
+  const source = '<!--\n---\ntitle: Guide\ncode: ["src/a.ts::work"]\n---\n-->\n\n# Guide\nBody\n';
+  const lines = source.trimEnd().split("\n");
+  const state = createMarkdownFrontmatterExposureState();
+  const params = { path: "README.md", lines, canonicalPath: "/README.md", exposureState: state, maxBytes: 10_000 };
+  const first = selectMarkdownFrontmatter(params);
+  assert.equal(first.status, "full");
+  assert.deepEqual(first.intervals, [{ start: 1, end: 6 }]);
+  const reference = extractMarkdownFrontmatterRelationships(lines, "README.md")[0];
+  assert.equal(reference.interval.start, 4);
+  assert.equal(source.slice(reference.startOffset, reference.endOffset), '"src/a.ts::work"');
+  assert.equal(selectMarkdownFrontmatter({ ...params, path: "other.md" }).status, "absent");
+  assert.equal(selectMarkdownFrontmatter({ ...params, lines: ['<!--', '---', 'title: "leaks --> after"', '---', '-->'], canonicalPath: '/invalid-README.md' }).status, "absent");
+  commitMarkdownFrontmatterExposure(state, params.canonicalPath, first.digest);
+  assert.equal(selectMarkdownFrontmatter(params).status, "already_seen");
+  const cwd = await mkdtemp(join(tmpdir(), "read-hidden-readme-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "README.md"), source);
+  const read = await renderRead({ cwd, path: "README.md:8-9", frontmatterExposureState: createMarkdownFrontmatterExposureState(), frontmatterMaxBytes: 10_000 });
+  assert.match(read.text, /1:<!--\n2:---\n3:title: Guide/);
+  assert.match(read.text, /6:-->/);
+});
+
 test("authored references gate content reads and use only the injected selector transport", async (t) => {
   const scratch = fileURLToPath(new URL("../../../.tmp/", import.meta.url));
   await mkdir(scratch, { recursive: true });
@@ -383,6 +629,25 @@ test("authored references gate content reads and use only the injected selector 
     assert.equal(calls.at(-1).args.path, 'feature/src/target.ts');
     assert.equal(calls.at(-1).args.capturedSource.text, await fs.readFile(target, 'utf8'));
     assert.equal(calls.at(-1).args.name, 'work');
+    await fs.writeFile(join(root, 'feature/src/target.cpp'), 'void Owner::method() {\\n\\n}\\n');
+    for (const delimiter of [':', '::']) {
+      for (const selector of ['Owner::method,2-2', '2-2, Owner::method', 'Owner::method , 2-2']) {
+        const qualified = await run('src/target.cpp' + delimiter + selector);
+        assert.equal(qualified.status, 'valid');
+        assert.equal(qualified.target.selector, selector);
+        assert.deepEqual(qualified.target.intervals, [{ start: 1, end: 3 }]);
+        assert.equal(calls.at(-1).args.name, 'Owner::method');
+        assert.equal(calls.at(-1).args.path, 'feature/src/target.cpp');
+      }
+    }
+    for (const failure of ['stale', 'unsupported', 'ambiguous', 'absent']) {
+      mode = failure;
+      const refused = await run('src/target.cpp::OtherOwner::method');
+      assert.equal(refused.status, failure === 'ambiguous' ? 'ambiguous' : failure === 'absent' ? 'invalid' : 'unverified');
+      assert.equal(refused.target, undefined);
+      assert.equal(calls.at(-1).args.name, 'OtherOwner::method');
+    }
+    mode = 'valid';
     const markdown = await run('docs/guide.md::guide#1');
     assert.equal(markdown.status, 'valid');
     assert.deepEqual(markdown.target.intervals, [{ start: 1, end: 2 }]);
@@ -457,6 +722,20 @@ test("authored references gate content reads and use only the injected selector 
       assert.equal(calls.length, previousCalls, 'blocked target must not reach native resolution');
       return result;
     };
+    assert.equal((await noRead(() => run('../../../outside.cpp::Owner::method'))).status, 'invalid', 'lexical escape stays invalid before probing content');
+    await noRead(() => run('src/target.cpp::Owner::method', 'project', { admit: request => request.role === 'document' }));
+    await fs.symlink('/etc/hosts', join(root, 'feature/src/escape.cpp'));
+    await noRead(() => run('src/escape.cpp::Owner::method'));
+    await fs.writeFile(join(root, 'feature/src/target.cpp::Owner'), 'legacy winner');
+    await noRead(() => run('src/target.cpp::Owner::method', 'project', { admit: request => request.role === 'document' || request.path.endsWith('target.cpp') }));
+    assert.equal((await noRead(() => run('src/target.cpp::Owner::Nested::method'))).status, 'ambiguous');
+    await fs.unlink(join(root, 'feature/src/target.cpp::Owner'));
+    await fs.symlink(join(root, 'missing-destination'), join(root, 'feature/src/target.cpp::Owner'));
+    await noRead(() => run('src/target.cpp::Owner::method'));
+    assert.equal((await noRead(() => run('src/target.cpp::Owner::Nested::method'))).status, 'ambiguous', 'dangling recovered prefix still competes');
+    await fs.unlink(join(root, 'feature/src/target.cpp::Owner'));
+    await noRead(() => run('src/target.cpp::Owner:::method'));
+    assert.equal((await noRead(() => run('../src/target.cpp#Owner::method', 'markdown'))).status, 'unverified');
     const denied = await noRead(() => run('src/target.ts::work', 'project', { admit: request => request.role === 'document' }));
     assert.match(denied.reason, /not admitted/);
     await noRead(() => run('../foreign/secret.ts', 'project', { admit: request => !request.path.includes('/foreign/') }));
@@ -501,4 +780,43 @@ test("authored references gate content reads and use only the injected selector 
   `], { encoding: "utf8", timeout: 30_000 });
   assert.equal(child.status, 0, child.stdout + child.stderr);
   assert.match(child.stdout, /association admission, bases, identity/);
+});
+
+test("read keeps numeric range multi-selectors on one file while still splitting comma-packed multi-file paths", async () => {
+  const pi = makePi();
+  jeitoCodeweavePiExtension(pi);
+  const cwd = await mkdtemp(join(tmpdir(), "read-split-multi-"));
+  const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`);
+  await writeFile(join(cwd, "file.md"), `${lines.join("\n")}\n`);
+  await writeFile(join(cwd, "code.ts"), [
+    ...Array.from({ length: 10 }, (_, i) => `// pad ${i + 1}`),
+    "function splitMultiFilePaths(raw: string) {",
+    "  return raw;",
+    "}",
+    ...Array.from({ length: 100 }, (_, i) => `const v${i + 14} = ${i + 14};`),
+  ].join("\n") + "\n");
+  await writeFile(join(cwd, "a.ts"), "a1\na2\na3\n");
+  await writeFile(join(cwd, "b.ts"), "b1\nb2\nb3\n");
+
+  const rawChunks = await pi.tool("read").execute("test-raw-chunks", { path: "file.md:33..35,249..251:raw" }, undefined, undefined, { cwd });
+  assert.equal(rawChunks.details.files, undefined, "single-file numeric range chunks must not split into batch read");
+  assert.equal(rawChunks.details.raw, true);
+  const rawText = rawChunks.content[0].text;
+  assert.match(rawText, /line 33/);
+  assert.match(rawText, /line 249/);
+  assert.doesNotMatch(rawText, /file not found/i);
+
+  const symAndRange = await pi.tool("read").execute("test-sym-range", { path: "code.ts::splitMultiFilePaths,96..98" }, undefined, undefined, { cwd });
+  assert.equal(symAndRange.details.files, undefined, "symbol + numeric range chunk must stay a single-file read");
+  const symText = symAndRange.content[0].text;
+  assert.match(symText, /function splitMultiFilePaths/);
+  assert.match(symText, /96:const v96 = 96;/);
+  assert.doesNotMatch(symText, /file not found/i);
+
+  const packedFiles = await pi.tool("read").execute("test-packed-files", { path: "a.ts:1..2,b.ts:2..3" }, undefined, undefined, { cwd });
+  assert.ok(Array.isArray(packedFiles.details.files), "comma-packed distinct files must still split into a batch read");
+  assert.equal(packedFiles.details.files.length, 2);
+  const packedText = packedFiles.content[0].text;
+  assert.match(packedText, /1:a1/);
+  assert.match(packedText, /2:b2/);
 });

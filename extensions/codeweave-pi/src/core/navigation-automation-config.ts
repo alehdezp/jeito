@@ -4,9 +4,9 @@ import { homedir } from "node:os";
 
 import type { AutomationPolicyInput } from "./backend-registry.ts";
 import { readFriendlyNavigationYaml } from "./navigation-friendly-yaml.ts";
-import { DEFAULT_GRAPHIFY_PROVIDER, DEFAULT_GRAPHIFY_MODEL, DEFAULT_EMBEDDING_PROVIDER, DEFAULT_LLM_PROVIDER } from "./navigation-defaults.ts";
+import { DEFAULT_EMBEDDING_PROVIDER, DEFAULT_LLM_PROVIDER } from "./navigation-defaults.ts";
 // Re-export for existing importers that expect these from this module.
-export { DEFAULT_GRAPHIFY_PROVIDER, DEFAULT_GRAPHIFY_MODEL, DEFAULT_EMBEDDING_MODEL_OPENAI, DEFAULT_EMBEDDING_MODEL_VOYAGE, DEFAULT_LLM_PROVIDER, DEFAULT_LLM_MODEL_OPENAI, DEFAULT_EMBEDDING_PROVIDER } from "./navigation-defaults.ts";
+export { DEFAULT_EMBEDDING_MODEL_OPENAI, DEFAULT_EMBEDDING_MODEL_VOYAGE, DEFAULT_LLM_PROVIDER, DEFAULT_LLM_MODEL_OPENAI, DEFAULT_EMBEDDING_PROVIDER } from "./navigation-defaults.ts";
 
 export type AutomationMode = "auto-local" | "aggressive" | "guided" | "disabled";
 export type StopRefreshMode = "off" | "enabled-local-only" | "aggressive";
@@ -118,28 +118,15 @@ export const DEFAULT_NAVIGATION_AUTOMATION_CONFIG: NavigationAutomationConfig = 
     monorepoMode: "ask-or-infer-from-query",
     defaultIgnoresProfile: "enterprise",
   },
-  // Selected policy: the bundled default selects no external prepared code runtime.
-  // `architecture` is the Core code-maintenance lane: its consent keys (enabled,
-  // autoPrepare, root, scope) stay host-owned and are read by the lifecycle owner, so
-  // the lane is kept as an opted-in-empty object and carries no CRG preparation
-  // defaults. `graph` is the value `false`, not an object: an explicit host `graph`
-  // object then replaces it wholesale during deep merge instead of inheriting a
-  // default disable.
+  // Core consent remains host-owned. Only QMD is a prepared backend.
   backends: {
     architecture: {},
     docs: { primary: "qmd", mode: "hybridDocs", embeddings: "auto", embeddingProvider: "auto", aiSummaries: "auto", summarizerProvider: "deepseek", agentStopFreshen: "safe-scoped", maxAutomaticFiles: 300 },
-    graph: false,
   },
 };
 
-// Opt-in semantic-stack preset (Graphify deep extraction). This is no longer the
-// bundled default; a host that wants it must say so in its own navigation config.
-// Layered onto the defaults so unrelated keys keep following them.
-export const FULL_STACK_NAVIGATION_AUTOMATION_CONFIG: NavigationAutomationConfig = mergeAutomationConfig(DEFAULT_NAVIGATION_AUTOMATION_CONFIG, {
-  backends: {
-    graph: { primary: "graphify", mode: "deepExtract", deepMode: "deepExtract", provider: "deepseek", model: "deepseek-v4-flash" },
-  },
-});
+// Historical full-stack callers now receive the same Core + QMD baseline.
+export const FULL_STACK_NAVIGATION_AUTOMATION_CONFIG: NavigationAutomationConfig = DEFAULT_NAVIGATION_AUTOMATION_CONFIG;
 
 export function defaultAutomationConfigPath(home = homedir()): string {
   return join(home, ".pi", "navigation", "config.json");
@@ -159,7 +146,10 @@ export function loadNavigationAutomationConfig(options: LoadAutomationConfigOpti
     const loaded = readAutomationConfigFile(configPath);
     const merged = expandAutomationConfigPaths(mergeAutomationConfig(DEFAULT_NAVIGATION_AUTOMATION_CONFIG, loaded.config), options.home);
     const migrated = migrateObsoleteDocsAutomation(merged);
-    return { path: configPath, exists: true, config: migrated.config, diagnostics: [...loaded.diagnostics, ...migrated.diagnostics], providerEnv: loaded.providerEnv };
+    const retired = merged.backends.graph !== undefined && merged.backends.graph !== false
+      ? ["backends.graph requests retired Graphify; ignored for execution. Existing stores and host configuration are unchanged."] : [];
+    const { graph: _retiredGraph, ...activeBackends } = migrated.config.backends;
+    return { path: configPath, exists: true, config: { ...migrated.config, backends: activeBackends }, diagnostics: [...loaded.diagnostics, ...migrated.diagnostics, ...retired], providerEnv: loaded.providerEnv };
   } catch (error: any) {
     return {
       path: configPath,
@@ -174,7 +164,7 @@ export function loadNavigationAutomationConfig(options: LoadAutomationConfigOpti
 function migrateObsoleteDocsAutomation(config: NavigationAutomationConfig): { config: NavigationAutomationConfig; diagnostics: string[] } {
   const docs = config.backends.docs ?? {};
   if (String(docs.mode ?? "") !== "richDocs") return { config, diagnostics: [] };
-  const allowed = [...new Set([...(config.providers.allowed ?? []), "zeroentropy"])];
+  const allowed = [...new Set([...(config.providers.allowed ?? []), "zeroentropy", "openrouter"])];
   return {
     config: mergeAutomationConfig(config, {
       providers: { allowed },
@@ -189,20 +179,6 @@ export function envWithNavigationProviders(loaded: LoadedAutomationConfig, baseE
   return { ...merged, PATH: navigationBackendPath(merged.PATH, home) };
 }
 
-/** Builds the child-process environment for a prepared backend run. Only the
- * selected backend's own provider variables survive; unrelated credentials and API
- * keys are dropped before a prepared backend is spawned. */
-export function envForNavigationBackend(
-  backend: "graphify",
-  loaded: LoadedAutomationConfig,
-  baseEnv: Record<string, string | undefined> = process.env,
-): Record<string, string | undefined> {
-  const configured = envWithNavigationProviders(loaded, baseEnv);
-  const output = Object.fromEntries(Object.entries(baseEnv).filter(([name]) => !/(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(name)));
-  const allowed = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "MINIMAX_API_KEY", "KIMI_API_KEY"];
-  for (const name of allowed) if (configured[name]) output[name] = configured[name];
-  return output;
-}
 
 function navigationBackendPath(pathValue: string | undefined, home: string): string | undefined {
   if (pathValue === "") return pathValue;

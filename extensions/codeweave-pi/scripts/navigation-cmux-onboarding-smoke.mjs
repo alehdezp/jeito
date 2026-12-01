@@ -21,9 +21,9 @@ function parseArgs(argv = process.argv.slice(2)) {
     feedbackPrompt: "Now debug the navigation experience you just had: what broke, what instruction/tool behavior was confusing, and the smallest useful fix?",
     model: "openai-codex/gpt-5.6-luna",
     fixture: "fresh",
-    expectTool: "explore",
-    expectPattern: "Code map",
-    forbidTools: "context,grep,find",
+    expectTool: "find",
+    expectPattern: "Path search|README",
+    forbidTools: "explore,trace,code_context",
     waitReadyMs: 25_000,
     waitAnswerMs: 120_000,
     keepSurface: false,
@@ -145,7 +145,7 @@ export function assertTranscript(text, root, prompt, args = {}) {
   if (args.fixture === "fresh") checks.push({ id: "startup-notice-or-audit-visible", ok: /Project navigation: preparing|navigation-setup\.log\.jsonl/.test(text) });
   if (expectedTool) checks.push({ id: `expected-tool-${expectedTool}`, ok: toolWasInvoked(afterPrompt, expectedTool) });
   if (expectedPattern) checks.push({ id: "expected-output-pattern", ok: Boolean(toolOutput.trim()) && new RegExp(expectedPattern, "i").test(toolOutput) });
-  if (expectedTool === "explore") checks.push({ id: "prepared-code-output-not-empty", ok: preparedCodeOutputLooksUseful(toolOutput, args.fixture) });
+  if (expectedTool === "grep") checks.push({ id: "prepared-code-output-not-empty", ok: preparedCodeOutputLooksUseful(toolOutput, args.fixture) });
   for (const tool of forbidden) checks.push({ id: `forbid-tool-${tool}`, ok: !forbiddenToolWasInvoked(afterPrompt, tool) });
   const analysis = analyzeTranscript(text, prompt, args);
   checks.push({ id: "transcript-tool-order-captured", ok: analysis.toolInvocations.length > 0 });
@@ -156,7 +156,7 @@ export function assertTranscript(text, root, prompt, args = {}) {
 export function analyzeTranscript(text, prompt = "", args = {}) {
   const boundedText = args.untilPrompt ? transcriptUntilPrompt(text, args.untilPrompt) : text;
   const afterPrompt = transcriptAfterPrompt(boundedText, prompt);
-  const knownTools = new Set(["explore", "code_context", "trace", "docs", "grep", "find", "read", "edit", "write", "diff", "bash"]);
+  const knownTools = new Set(["docs_search", "grep", "find", "read", "edit", "write", "diff", "bash"]);
   const lines = afterPrompt.split("\n");
   const toolInvocations = [];
   const rawParamSnippets = [];
@@ -219,8 +219,7 @@ function transcriptUntilPrompt(text, prompt) {
 function preparedCodeOutputLooksUseful(output, fixture) {
   const text = String(output ?? "");
   if (!text.trim() || /No file-backed code candidates returned/.test(text)) return false;
-  if (/Graph (?:map|context)/i.test(text)) return fixture === "current" ? /Graphify|QMD|docs\/|README\.md/.test(text) : /[\w./-]+\.(?:ts|tsx|js|mjs|md)\b|NODE\s+/i.test(text);
-  if (!/Code (?:map|structure|context)/i.test(text)) return false;
+  if (!/Search:|ranked|callers|matches/i.test(text)) return false;
   if (fixture === "fresh") return /(src\/server\.ts|src\/config\.ts|src\/routes\.ts)/.test(text);
   if (fixture === "current") return /(\bindex\.ts\b|src\/(?:tools|core)\/|scripts\/navigation-|tests\/v3-)/.test(text);
   return /[\w./-]+\.(?:ts|tsx|js|mjs|md)\b/.test(text);
@@ -247,7 +246,7 @@ function commandLikeToolLine(line, tool) {
 function commandLikeToolRegex(tool, flags = "i") {
   if (!["grep", "find", "read", "bash"].includes(tool)) return /$a/;
   const finalFlags = flags.includes("i") ? flags : `${flags}i`;
-  return new RegExp(`\\n\\s*${escapeRegex(tool)}\\s+[^\\n]+`, finalFlags);
+  return new RegExp(`\\n[ \\t]*${escapeRegex(tool)}[ \\t]+[^\\n]+`, finalFlags);
 }
 
 function forbiddenToolWasInvoked(text, tool) {

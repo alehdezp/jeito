@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createAgentSession } from "/Users/example/.local/share/mise/installs/node/24.15.0/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js";
+import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import { freshenDocs } from "../scripts/navigation-freshen.mjs";
 
+const AGENT_DIR = process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent");
 const TAG_RE = /^\[(.+)#([0-9A-F]{4,})\]/m;
 const ANSI_RE = /\x1b\[[0-9;]*m/;
 const PROJECT_NAV = fileURLToPath(new URL("../index.ts", import.meta.url));
@@ -31,11 +32,6 @@ function minimalCtx(cwd) {
   };
 }
 
-async function executable(file, content) {
-  await writeFile(file, content);
-  await chmod(file, 0o755);
-  return file;
-}
 
 
 
@@ -113,9 +109,8 @@ async function runGates(session, label) {
   assert.equal(await readFile(file, "utf8"), "ALPHA\nBETA\ngamma\ndelta\n");
 
   const raw = await call(session, cwd, "read", { path: `${file}:1-2:raw` });
-  assert.match(raw, /Raw range lines 1-2; shown-range edit authority\. Warning:/);
-  assert.match(raw, /ALPHA\nBETA/);
-  assert.match(raw, TAG_RE);
+  assert.equal(raw, "ALPHA\nBETA\n");
+  assert.doesNotMatch(raw, TAG_RE);
 
   const largeCode = join(cwd, "large.ts");
   await writeFile(largeCode, ["import x from 'x'", "", "export function target() {", "  return 1", "}", ...Array.from({ length: 140 }, (_, i) => `// filler ${i}`)].join("\n") + "\n");
@@ -160,7 +155,7 @@ async function runGates(session, label) {
 test("actual AgentSession loaded-tool gates after fresh start and reloads", async () => {
   const { session } = await createAgentSession({
     cwd: await mkdtemp(join(tmpdir(), "pi-nav-v3-session-cwd-")),
-    agentDir: "/Users/example/.pi/agent",
+    agentDir: AGENT_DIR,
     noTools: "builtin",
     tools: ["read", "edit", "write", "lsp_validate"],
   });
@@ -179,7 +174,7 @@ test("actual AgentSession loaded-tool gates after fresh start and reloads", asyn
 
 test("fresh AgentSession loads docs_search without the legacy docs action tool", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-nav-v3-session-docs-search-"));
-  const { session } = await createAgentSession({ cwd, agentDir: "/Users/example/.pi/agent", noTools: "builtin", tools: ["docs_search"] });
+  const { session } = await createAgentSession({ cwd, agentDir: AGENT_DIR, noTools: "builtin", tools: ["docs_search"] });
   try {
     const tool = session.getToolDefinition("docs_search");
     assert.equal(session.getAllTools().find(item => item.name === "docs_search")?.sourceInfo?.path, PROJECT_NAV);
@@ -200,7 +195,7 @@ test("fresh loaded docs_search reads and refreshes one edited QMD section", asyn
 
   const priorNoSetup = process.env.PI_NAV_NO_AUTO_SETUP;
   process.env.PI_NAV_NO_AUTO_SETUP = "1";
-  const { session } = await createAgentSession({ cwd, agentDir: "/Users/example/.pi/agent", noTools: "builtin", tools: ["docs_search", "read", "edit"] });
+  const { session } = await createAgentSession({ cwd, agentDir: AGENT_DIR, noTools: "builtin", tools: ["docs_search", "read", "edit"] });
   if (priorNoSetup === undefined) delete process.env.PI_NAV_NO_AUTO_SETUP; else process.env.PI_NAV_NO_AUTO_SETUP = priorNoSetup;
   try {
     const found = await call(session, cwd, "docs_search", { query: "original lifecycle marker", scope: cwd });
@@ -226,46 +221,31 @@ test("fresh loaded docs_search reads and refreshes one edited QMD section", asyn
   }
 });
 
-test("actual AgentSession loaded explore uses clean-break graph routing after reload", async () => {
+test("actual AgentSession omits retired Explore and Trace after reload without touching existing graph", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-nav-v3-session-explore-"));
-  await mkdir(join(cwd, "bin"), { recursive: true });
   await mkdir(join(cwd, "src", "tools"), { recursive: true });
   await mkdir(join(cwd, ".pi", "navigation", "graphify", "graphify-out"), { recursive: true });
   await mkdir(join(cwd, ".pi", "navigation"), { recursive: true });
   await writeFile(join(cwd, "src", "tools", "grep.ts"), "export function registerGrepTool() {}\n");
   await writeFile(join(cwd, "index.ts"), "import { registerGrepTool } from './src/tools/grep.js';\nexport default function extension(pi) { registerGrepTool(pi); }\n");
-  await writeFile(join(cwd, ".pi", "navigation", "graphify", "graphify-out", "graph.json"), JSON.stringify({ directed: true, multigraph: false, graph: {}, nodes: [{ id: "registerGrepTool", label: "registerGrepTool", type: "function", source_file: "src/tools/grep.ts", source_location: "L1" }, { id: "projectNavigation", label: "projectNavigation", type: "module", source_file: "index.ts", source_location: "L1" }], links: [{ source: "projectNavigation", target: "registerGrepTool", relation: "calls" }] }));
-  const graphify = await executable(join(cwd, "bin", "graphify"), `#!/usr/bin/env node
-if (process.env.GRAPHIFY_QUERY_LOG_DISABLE !== '1') { console.error('missing query log disable'); process.exit(3); }
-const query = process.argv[3] ?? process.argv[2];
-if (/grep|tool_search|search/.test(query)) console.log('NODE registerGrepTool [src=src/tools/grep.ts loc=L1]\\nNODE projectNavigation [src=index.ts loc=L1]');
-else console.log('No matching nodes found.');
-`);
-  await writeFile(join(cwd, ".pi-navigation.json"), JSON.stringify({
-    preparedIntelligence: { maxAgeMs: 86_400_000 },
-    graph: { enabled: true, backend: "Graphify", command: graphify, root: ".", graphPath: ".pi/navigation/graphify/graphify-out/graph.json" },
-  }, null, 2));
-  await writeFile(join(cwd, ".pi", "navigation", "state.json"), JSON.stringify({ indexes: { graph: { root: ".", graphPath: ".pi/navigation/graphify/graphify-out/graph.json", updatedAt: new Date().toISOString() } } }, null, 2));
+  const graph = join(cwd, ".pi", "navigation", "graphify", "graphify-out", "graph.json");
+  await writeFile(graph, "{}\n");
+  await writeFile(join(cwd, ".pi-navigation.json"), JSON.stringify({ graph: { enabled: true, backend: "Graphify", graphPath: ".pi/navigation/graphify/graphify-out/graph.json" } }));
+  await writeFile(join(cwd, ".pi", "navigation", "state.json"), JSON.stringify({ indexes: { graph: { graphPath: ".pi/navigation/graphify/graphify-out/graph.json" } } }));
 
   const { session } = await createAgentSession({
     cwd,
-    agentDir: "/Users/example/.pi/agent",
+    agentDir: AGENT_DIR,
     noTools: "builtin",
-    tools: ["explore"],
+    tools: ["grep"],
   });
   try {
-    const schemaKeys = Object.keys(session.getToolDefinition("explore").parameters.properties).sort();
-    assert.deepEqual(schemaKeys, ["anchor", "depth", "kind", "limit", "operation", "page", "query", "scope", "view"]);
     for (const label of ["fresh", "reload"]) {
       if (label === "reload") await session.reload();
-      const invalid = await session.getToolDefinition("explore").execute("legacy", { query: "where is grep implemented", path: cwd, detail: "diagnostic" }, undefined, undefined, minimalCtx(cwd));
-      const invalidText = typeof invalid === "string" ? invalid : (invalid?.content ?? []).map((c) => c?.text ?? "").join("\n");
-      assert.match(invalidText, /obsolete|path|detail|rejected/i, `${label}: legacy fields should be rejected`);
-      const text = await call(session, cwd, "explore", { query: "where is grep implemented", view: "map", scope: cwd, limit: 5 });
-      assert.match(text, /Graph map/, `${label}:\n${text}`);
-      assert.match(text, /NODE registerGrepTool \[src=src\/tools\/grep\.ts loc=L1/, `${label}:\n${text}`);
-      assert.doesNotMatch(text, /GRAPHIFY_QUERY_LOG_DISABLE|backend/i, `${label}: normal output should not expose debug plumbing:\n${text}`);
-      assert.doesNotMatch(text, /files used|grep fallback|find fallback/i, `${label}: no lexical fallback should run:\n${text}`);
+      assert.equal(session.getToolDefinition("explore"), undefined, `${label}: Explore must not register`);
+      assert.equal(session.getToolDefinition("trace"), undefined, `${label}: Trace must not register`);
+      assert.ok(session.getToolDefinition("grep"), `${label}: Grep remains available`);
+      assert.equal(await readFile(graph, "utf8"), "{}\n");
     }
   } finally {
     session.dispose();
@@ -278,18 +258,19 @@ test("fresh loaded AgentSession executes the grep matches contract and custom fi
   await mkdir(join(cwd, ".pi", "navigation"), { recursive: true });
   await writeFile(join(cwd, ".gitignore"), "git-only.txt\n");
   await writeFile(join(cwd, ".pi", "navigation", "ignore"), "custom-skip.txt\n");
-  await writeFile(join(cwd, "many.txt"), Array.from({ length: 200 }, (_, index) => `hello ${index} goodbye`).join("\n") + "\n");
+  // Exceed the complete-reply token allowance so this actually exercises paging.
+  await writeFile(join(cwd, "many.txt"), Array.from({ length: 1000 }, (_, index) => `hello ${index} goodbye`).join("\n") + "\n");
   await writeFile(join(cwd, "git-only.txt"), "hello|goodbye\n");
   await writeFile(join(cwd, "custom-skip.txt"), "hello custom goodbye\n");
   await writeFile(join(cwd, "binary.dat"), Buffer.from([0x68, 0x69, 0x00, 0x78]));
   await symlink("git-only.txt", join(cwd, "git-alias.txt"));
   await writeFile(join(cwd, ".pi", "navigation", "private.txt"), "hiddenQueryState\n");
 
-  const { session } = await createAgentSession({ cwd, agentDir: "/Users/example/.pi/agent", noTools: "builtin", tools: ["grep", "ls", "find"] });
+  const { session } = await createAgentSession({ cwd, agentDir: AGENT_DIR, noTools: "builtin", tools: ["grep", "ls", "find"] });
   try {
     assert.equal(session.getAllTools().find(tool => tool.name === "grep")?.sourceInfo?.path, PROJECT_NAV);
     const ranked = await callDetailed(session, cwd, "grep", { pattern: "hello" });
-    assert.match(ranked.text, /Search:/);
+    assert.match(ranked.text, /^Ranked behavior search: "hello"/);
 
     const first = await callDetailed(session, cwd, "grep", {
       pattern: "hello|goodbye",
@@ -332,11 +313,13 @@ test("fresh loaded AgentSession executes the grep matches contract and custom fi
     assert.match(aliases.text, /Target: .*git-alias\.txt · Searched/);
     assert.match(aliases.text, /Target: .*git-only\.txt · Searched/);
     assert.match(aliases.result.details.native.data.executionDiagnostics.join("\n"), /1 streamed files/);
+    await writeFile(join(cwd, "included.txt"), "hello admitted\n");
     const filtered = await callDetailed(session, cwd, "grep", { pattern: "hello", syntax: "literal", output: "matches", visibility: "project" });
-    assert.match(filtered.text, /git-only\.txt/);
+    assert.match(filtered.text, /included\.txt/);
+    assert.doesNotMatch(filtered.text, /git-only\.txt/);
     assert.doesNotMatch(filtered.text, /custom-skip\.txt/);
-    assert.match(filtered.text, /\.pi\/navigation\/ignore active/);
-    assert.equal(filtered.result.details.native.data.filter[0].source, "custom_navigation_ignore");
+    assert.match(filtered.text, /\.pi\/navigation\/ignore layered · gitignore respected/);
+    assert.equal(filtered.result.details.native.data.filter[0].source, "code_corpus_policy");
     const queryState = await callDetailed(session, cwd, "grep", { pattern: "hiddenQueryState", syntax: "literal", output: "matches", visibility: "all", glob: "**/*.txt" });
     assert.match(queryState.text, /0 matches/);
     assert.match(queryState.text, /Coverage: complete/);
@@ -352,7 +335,7 @@ test("fresh loaded AgentSession executes the grep matches contract and custom fi
 
 test("fresh loaded edit scenarios preserve partial landing, retry continuation, syntax states, and multi-file truth", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-nav-v3-loaded-edit-closure-"));
-  const { session } = await createAgentSession({ cwd, agentDir: "/Users/example/.pi/agent", noTools: "builtin", tools: ["read", "edit", "write", "lsp_validate"] });
+  const { session } = await createAgentSession({ cwd, agentDir: AGENT_DIR, noTools: "builtin", tools: ["read", "edit", "write", "lsp_validate"] });
   try {
     const partialPath = join(cwd, "partial.txt");
     await writeFile(partialPath, "one\ntwo\nthree\n");
@@ -371,21 +354,30 @@ test("fresh loaded edit scenarios preserve partial landing, retry continuation, 
     await writeFile(good, "good\n");
     await writeFile(bad, "bad\n");
     const goodRead = await call(session, cwd, "read", { path: `${good}:1` });
-    const multi = await call(session, cwd, "edit", { input: `${parseTag(goodRead).header}\nREPLACE 1:\n+GOOD\n[${bad}#DEADBEEF]\nREPLACE 1:\n+BAD` });
+    const multiPatch = `${parseTag(goodRead).header}\nREPLACE 1:\n+GOOD\n[${bad}#DEADBEEF]\nREPLACE 1:\n+BAD`;
+    const atomicMulti = await callDetailed(session, cwd, "edit", { input: multiPatch });
+    assert.equal(atomicMulti.result.details.status, "error");
+    assert.equal(await readFile(good, "utf8"), "good\n");
+    assert.equal(await readFile(bad, "utf8"), "bad\n");
+    const multi = await call(session, cwd, "edit", { input: `ALLOW PARTIAL\n${multiPatch}` });
     assert.match(multi, /Needs attention/);
     assert.equal(await readFile(good, "utf8"), "GOOD\n");
     assert.equal(await readFile(bad, "utf8"), "bad\n");
-
     const syntaxPath = join(cwd, "syntax.ts");
     const syntaxWrite = await call(session, cwd, "write", { path: syntaxPath, content: "export const value = 1;\n" });
-    const syntax = await call(session, cwd, "edit", { input: `${parseTag(syntaxWrite).header}\nREPLACE 1:\n+export const value = ;` });
+    const syntaxRefused = await call(session, cwd, "edit", { input: `${parseTag(syntaxWrite).header}\nREPLACE 1:\n+export const value = ;` });
+    assert.match(syntaxRefused, /syntax_regression_refused/);
+    assert.equal(await readFile(syntaxPath, "utf8"), "export const value = 1;\n");
+    const syntax = await call(session, cwd, "edit", { input: `${parseTag(syntaxWrite).header}\nALLOW SYNTAX\nREPLACE 1:\n+export const value = ;` });
     assert.match(syntax, /Syntax check found/);
     assert.equal(await readFile(syntaxPath, "utf8"), "export const value = ;\n");
 
     const largePath = join(cwd, "over-budget.ts");
-    const large = await call(session, cwd, "write", { path: largePath, content: `// ${"x".repeat(256 * 1024)}\n` });
-    assert.match(large, /exceeds the bounded 262144-byte parse budget/);
-    assert.ok((await readFile(largePath)).byteLength > 256 * 1024);
+    const large = await call(session, cwd, "write", { path: largePath, content: `// ${"x".repeat(2 * 1024 * 1024)}\n` });
+    assert.match(large, /Created .*over-budget\.ts/);
+    assert.match(large, /Syntax: unavailable; 0 diagnostic\(s\)/);
+    assert.match(large, /Preview\/diff omitted/);
+    assert.ok((await readFile(largePath)).byteLength > 2 * 1024 * 1024);
   } finally {
     session.dispose();
   }
@@ -398,7 +390,7 @@ test("opt-in loaded lsp_validate and CHECK LSP use the current primary server", 
   const broken = join(cwd, "broken.ts");
   await writeFile(clean, "export const value: string = 'ok';\n");
   await writeFile(broken, "export const value: string = 1;\n");
-  const { session } = await createAgentSession({ cwd, agentDir: "/Users/example/.pi/agent", noTools: "builtin", tools: ["read", "edit", "lsp_validate"] });
+  const { session } = await createAgentSession({ cwd, agentDir: AGENT_DIR, noTools: "builtin", tools: ["read", "edit", "lsp_validate"] });
   try {
     const standalone = await call(session, cwd, "lsp_validate", { paths: [clean, broken] });
     assert.match(standalone, /(?:Clean|Unconfirmed): .*clean\.ts/);

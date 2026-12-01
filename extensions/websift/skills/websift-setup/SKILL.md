@@ -2,7 +2,7 @@
 name: websift-setup
 description: "Review and configure jeito websift with minimal user work. Inventory web.yaml, presence-only credential and shell-assignment status, operation coverage, provider account links, usage visibility, and restart needs. Guide the local /web-setup command for masked inline or Fish/Zsh/Bash persistence and explicit liveness checks; never receive a secret value in model context. Comparative provider quality remains apprenticeship-owned."
 disable-model-invocation: true
-updated: "2026-09-22 13Z"
+updated: "2026-10-20 22Z"
 ---
 
 # jeito websift review and setup
@@ -27,7 +27,7 @@ When `/skill:jeito-setup` supplies a `schemaVersion: 1` machine snapshot contain
 1. inspect `web.yaml` presence/parse state and read installed `DEFAULT_CONFIG` plus `DEFAULT_ENV`;
 2. check every recognized websift credential name and configured custom name by presence only;
 3. obtain current shell and bounded assignment-name/loader status from `/web-setup` without reading values or private-file content;
-4. **check the webclaw binary** (the local extraction engine): run `webclaw --version` (or read `/web-doctor`'s report). Missing binary = a fetch-lane blocker with a clear fix; offer installation with confirmation — macOS: `brew install 0xmassi/webclaw/webclaw`; Linux/Windows: the GitHub-release/cargo path in the project README (`https://github.com/0xMassi/webclaw#install`). A version outside `0.6.16 <= v < 0.7.0` is likewise a fetch-lane blocker (`/web-doctor` warns `webclaw_version_mismatch`): offer `brew upgrade 0xmassi/webclaw/webclaw` (macOS) or a build from `https://github.com/0xMassi/webclaw/releases`. Never install silently at runtime; the tool itself returns the same exact command in its error message;
+4. **check the webclaw binary** (the local extraction engine): run `webclaw --version` (or read `/web-doctor`'s report). Missing binary = a fetch-lane blocker with a clear fix; offer installation with confirmation — macOS: `brew install 0xmassi/webclaw/webclaw`; Linux/Windows: the GitHub-release/cargo path in the project README (`https://github.com/0xMassi/webclaw#install`). Only a version below the security minimum `0.6.16`, or an unreadable version, is a version-related blocker (`webclaw_version_mismatch`): offer an upgrade or repair. There is no upper version limit or exact pin; never recommend a downgrade just because a newer minor or major release is installed. `/web-doctor` checks the minimum, not operation compatibility; diagnose actual command failures from the attempted operation. Never install silently at runtime;
 5. map enabled providers to search, fetch, answer, social, and lookup operations, effective priority/fallback, limits, account links, and available usage checks;
 6. distinguish local readiness from live API compatibility and measured comparative quality.
 An absent `web.yaml` means the installed package’s defaults are the active policy. Explain that behavior rather than calling websift simply “ready”: which adapters are enabled (webclaw + tavily own fetch under the defaults), which operation uses each priority chain, which present credentials make an adapter locally available, and which calls remain untested.
@@ -64,11 +64,10 @@ Do not create a file merely because it is absent. Propose only provider enableme
 
 ```yaml
 providers:
-  serper: { enabled: true }
+  tinyfish: { enabled: true }
   exa: { enabled: true, env: EXA_API_KEY }
 priority:
-  search: [serper, exa, tavily, linkup]
-  fetch: [native, tavily]
+  search: [tinyfish] # web_search pins TinyFish even if a host's priority differs
   fetch: [webclaw, tavily]
 defaults: { depth: standard, strategy: single, maxAttempts: 2 }
 limits: { timeoutMs: 20000, concurrency: 3, inlineChars: 12000, siteMapCap: 25 }

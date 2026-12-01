@@ -2,7 +2,16 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { envWithNavigationProviders, loadNavigationAutomationConfig } from "./navigation-automation-config.ts";
+import {
+  hasInRepoNavigationState,
+  projectNavigationConfigPath,
+  projectNavigationStateDir,
+  projectNavigationStatePath,
+  readOpenRouterApiKey,
+} from "./navigation-config.ts";
 import { withLaneTransaction } from "./navigation-lane-transaction.ts";
+import { existsSync } from "node:fs";
+import { defaultDocsCacheDbPath } from "./docs-engine.ts";
 import { syncQmdDocs } from "./qmd-docs-search.ts";
 import { detectProjectRoot } from "./project-root.ts";
 
@@ -14,7 +23,6 @@ export interface QmdDocsRefreshInput {
   paths?: string[];
   trigger?: "edit" | "write";
   env?: Record<string, string | undefined>;
-  zeroEntropyFetch?: typeof fetch;
   providerFetch?: typeof fetch;
 }
 
@@ -73,6 +81,8 @@ export async function shutdownQmdDocsRefreshes(): Promise<void> {
 interface PreparedRefresh {
   ok: true;
   root: string;
+  lockRoot: string;
+  stateFile: string;
   docsRoot: string;
   indexPath: string;
   repo: string;
@@ -80,26 +90,32 @@ interface PreparedRefresh {
   trigger: string;
   desiredStateHash: string;
   apiKey?: string;
-  semanticProvider?: "local" | "zeroentropy" | "voyage" | "openrouter";
-  embeddingModel?: string;
+  semanticProvider?: "local" | "openrouter";
   providerFetch?: typeof fetch;
 }
 
 function prepare(input: QmdDocsRefreshInput): PreparedRefresh | { ok: false; reason: string } {
   const root = canonical(detectProjectRoot(input.cwd || process.cwd()).root);
   const env = { ...process.env, ...input.env };
-  const state = readJson(join(root, ".pi", "navigation", "state.json"));
-  const config = readJson(join(root, ".pi-navigation.json"));
+  const stateFile = projectNavigationStatePath(root, env);
+  const configFile = projectNavigationConfigPath(root, env);
+  const lockRoot = hasInRepoNavigationState(root) ? root : projectNavigationStateDir(root, env);
+  const state = readJson(stateFile);
+  const config = readJson(configFile);
   if (config?.docs?.enabled !== true) return { ok: false, reason: "docs lane not enabled" };
-  if (String(config.docs.backend ?? "").toLowerCase() !== "qmd" || config.docs.queryCommand || config.docs.queryTransport || config.docs.indexCommand) {
+  const backend = String(config.docs.backend ?? "").toLowerCase();
+  if ((backend !== "qmd" && backend !== "docs-engine") || config.docs.queryCommand || config.docs.queryTransport || config.docs.indexCommand) {
     return { ok: false, reason: "docs lane awaits QMD lifecycle migration" };
   }
   const repo = String(config.docs.repo ?? "").replace(/^local\//, "");
-  const configuredIndex = String(config.docs.indexPath ?? ".pi/navigation/qmd");
   if (!repo) return { ok: false, reason: "docs lane missing repo" };
+  const rawConfiguredIndex = typeof config.docs.indexPath === "string" && config.docs.indexPath.trim() ? config.docs.indexPath.trim() : undefined;
+  const isDefaultInRepoIndex = rawConfiguredIndex?.replace(/\\/g, "/").replace(/^\.\//, "") === ".pi/navigation/qmd";
+  const configuredIndex = rawConfiguredIndex && (!isDefaultInRepoIndex || hasInRepoNavigationState(root)) ? rawConfiguredIndex : undefined;
+  const legacyDir = resolve(root, ".pi", "navigation", "qmd");
   const docsRoot = canonical(resolve(root, String(config.docs.root ?? ".")));
   if (!inside(root, docsRoot)) return { ok: false, reason: "configured docs root escapes the project" };
-  const indexPath = isAbsolute(configuredIndex) ? configuredIndex : resolve(root, configuredIndex);
+  const indexPath = configuredIndex ? (isAbsolute(configuredIndex) ? configuredIndex : resolve(root, configuredIndex)) : existsSync(legacyDir) ? legacyDir : defaultDocsCacheDbPath(root, `local/${repo}`, env);
   const requested = [...new Set(input.paths ?? [])]
     .map(value => selectorPath(root, value))
     .filter((value): value is string => Boolean(value && inside(docsRoot, value) && extname(value).toLowerCase() === ".md"));
@@ -108,28 +124,36 @@ function prepare(input: QmdDocsRefreshInput): PreparedRefresh | { ok: false; rea
   const automation = loadNavigationAutomationConfig({ env });
   const providerEnv = envWithNavigationProviders(automation, env);
   const semanticStatus = String(state?.indexes?.docs?.qmd?.semantic?.status ?? "unavailable");
-  const semanticProvider = semanticStatus === "ready" || semanticStatus === "degraded"
-    ? String(state?.indexes?.docs?.qmd?.semantic_provider ?? config.docs.embeddingProvider ?? "")
+  const rawSemanticProvider = semanticStatus === "ready" || semanticStatus === "degraded"
+    ? String(state?.indexes?.docs?.qmd?.semantic_provider ?? config.docs.embeddingProvider ?? "").toLowerCase()
     : "";
+  const openRouterKey = readOpenRouterApiKey(providerEnv);
+  const semanticProvider: "local" | "openrouter" | undefined =
+    rawSemanticProvider === "openrouter" || ((rawSemanticProvider === "zeroentropy" || rawSemanticProvider === "voyage") && openRouterKey)
+      ? "openrouter"
+      : rawSemanticProvider === "local"
+        ? "local"
+        : undefined;
   return {
     ok: true,
     root,
+    lockRoot,
+    stateFile,
     docsRoot,
     indexPath,
     repo,
     paths,
     trigger: input.trigger ?? "edit",
     desiredStateHash: String(state?.indexes?.docs?.desiredStateHash ?? "qmd-sections-v3"),
-    semanticProvider: ["local", "zeroentropy", "voyage", "openrouter"].includes(semanticProvider) ? semanticProvider as "local" | "zeroentropy" | "voyage" | "openrouter" : undefined,
-    apiKey: semanticProvider === "zeroentropy" ? providerEnv.ZEROENTROPY_API_KEY : semanticProvider === "voyage" ? providerEnv.VOYAGE_API_KEY : semanticProvider === "openrouter" ? providerEnv.OPENROUTER_API_KEY : undefined,
-    embeddingModel: semanticProvider === "voyage" ? providerEnv.VOYAGE_EMBEDDING_MODEL : undefined,
-    providerFetch: input.providerFetch ?? input.zeroEntropyFetch,
+    semanticProvider,
+    apiKey: semanticProvider === "openrouter" ? openRouterKey : undefined,
+    providerFetch: input.providerFetch,
   };
 }
 
 async function refresh(input: PreparedRefresh): Promise<void> {
   await withLaneTransaction({
-    root: input.root,
+    root: input.lockRoot,
     lane: "docs",
     desiredStateHash: input.desiredStateHash,
     extensionVersion: "0.9.0",
@@ -145,16 +169,15 @@ async function refresh(input: PreparedRefresh): Promise<void> {
       repo: `local/${input.repo}`,
       apiKey: input.apiKey,
       semanticProvider: input.semanticProvider,
-      embeddingModel: input.embeddingModel,
       fetchImpl: input.providerFetch,
       paths: input.paths.length ? input.paths : undefined,
     });
-    recordHealth(input.root, qmd.status === "ready" || qmd.status === "lexical_ready", qmd.status === "degraded" ? String(qmd.reason ?? "QMD degraded") : undefined, input.trigger, qmd);
+    recordHealth(input.root, qmd.status === "ready" || qmd.status === "lexical_ready", qmd.status === "degraded" ? String(qmd.reason ?? "QMD degraded") : undefined, input.trigger, qmd, input.stateFile);
   });
 }
 
-function recordHealth(root: string, ok: boolean, error: string | undefined, trigger: string, qmd?: Record<string, unknown>): void {
-  const file = join(root, ".pi", "navigation", "state.json");
+function recordHealth(root: string, ok: boolean, error: string | undefined, trigger: string, qmd?: Record<string, unknown>, stateFile?: string): void {
+  const file = stateFile ?? projectNavigationStatePath(root);
   const state = readJson(file) ?? {};
   state.indexes ??= {};
   state.indexes.docs ??= {};

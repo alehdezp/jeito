@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { compileLaneCorpusPolicy, compileNavigationCorpusPolicy, enumerateNavigationCorpus, navigationPathIsExcluded } from "../src/core/navigation-corpus-policy.ts";
 import { ensureGlobalNavigationIgnore, gitignoreLinesToPrefixes, globalNavigationIgnorePath, mergeVersionedTemplate, parseIgnoreSections, readGlobalNavigationIgnoreLines, readGlobalNavigationIgnoreSections, readProjectNavigationIgnoreLines, readProjectNavigationIgnoreSections } from "../src/core/navigation-ignore.ts";
+import { NAVIGATION_PREPARE_ERROR_LOG } from "../src/core/navigation-value-policy.ts";
+import { callPiNav } from "../src/core/pi-nav-native.ts";
 
 async function fixture(prefix = "pi-nav-ignore-") {
   return mkdtemp(join(tmpdir(), prefix));
@@ -61,7 +63,7 @@ test("lane compilation preserves ordered full patterns and separate policy origi
   writeFileSync(join(root, ".gitignore"), "git-private/\n");
   const code = compileLaneCorpusPolicy(root, undefined, "code", { home });
   const docs = compileLaneCorpusPolicy(root, undefined, "docs", { home });
-  assert.deepEqual(code.policy.globalRules, ["defaults/", "!defaults/", "!private/"]);
+  assert.deepEqual(code.policy.globalRules, [NAVIGATION_PREPARE_ERROR_LOG, "defaults/", "!defaults/", "!private/"]);
   assert.deepEqual(code.policy.projectRules, ["examples/", "private/", "!src/**/*.ts", "src/private/", "!curated/"]);
   assert.deepEqual(docs.policy.projectRules, ["examples/", "private/", "!examples/", "src/private/", "!curated/"]);
   assert.deepEqual(code.policy.excludedPrefixes, ["curated"]);
@@ -115,6 +117,43 @@ test("code eligibility excludes ordinary binaries but refuses unreadable require
   assert.deepEqual(docs.files, files, "this change does not replace the docs lane's own filtering");
   files.push("missing.ts");
   await assert.rejects(enumerateNavigationCorpus(root, "code", native, { home }), /ENOENT/);
+});
+
+test("generated prepare stderr does not invalidate admitted code, with absent or older global template", async t => {
+  const root = realpathSync(await fixture());
+  const home = await fixture("home-");
+  t.after(() => Promise.all([root, home].map(path => rm(path, { recursive: true, force: true }))));
+  assert.ok(readFileSync(new URL("../index.ts", import.meta.url), "utf8")
+    .includes(`join(cwd, ".pi", "${basename(NAVIGATION_PREPARE_ERROR_LOG)}")`), "the default is the preparer's exact log path");
+  mkdirSync(join(root, ".pi"));
+  writeFileSync(join(root, "ready.ts"), "export function Ready() {}\n");
+  writeFileSync(join(root, "authored.log"), "authored project log\n");
+  writeFileSync(join(root, ".pi", "authored.log"), "authored agent log\n");
+  const census = () => enumerateNavigationCorpus(root, "code", callPiNav, { home });
+  for (const olderTemplate of [false, true]) {
+    if (existsSync(join(root, NAVIGATION_PREPARE_ERROR_LOG))) unlinkSync(join(root, NAVIGATION_PREPARE_ERROR_LOG));
+    if (olderTemplate) {
+      const template = ensureGlobalNavigationIgnore(home);
+      writeFileSync(template, readFileSync(template, "utf8").split("\n")
+        .filter(line => line !== NAVIGATION_PREPARE_ERROR_LOG && line !== ".pi/").join("\n"));
+    }
+    const before = await census();
+    assert.ok(before.files.includes("authored.log"), "an unrelated authored log remains admitted");
+    assert.ok(before.files.includes(".pi/authored.log"), "the default does not blanket-exclude .pi");
+    writeFileSync(join(root, NAVIGATION_PREPARE_ERROR_LOG), "background stderr\n");
+    const after = await census();
+    assert.deepEqual(after.files, before.files, olderTemplate ? "existing template" : "no template");
+    assert.equal(after.digest, before.digest);
+    assert.ok(!after.files.includes(NAVIGATION_PREPARE_ERROR_LOG));
+  }
+  writeFileSync(globalNavigationIgnorePath(home), "# existing template v1\n[global]\n!.pi/\n!" + NAVIGATION_PREPARE_ERROR_LOG + "\n");
+  const globalIncluded = await census();
+  assert.ok(globalIncluded.files.includes(NAVIGATION_PREPARE_ERROR_LOG), "an explicit global inclusion overrides the default");
+  writeFileSync(globalNavigationIgnorePath(home), "# existing template v1\n[global]\n!.pi/\n");
+  mkdirSync(join(root, ".pi", "navigation"), { recursive: true });
+  writeFileSync(join(root, ".pi", "navigation", "ignore"), "!" + NAVIGATION_PREPARE_ERROR_LOG + "\n");
+  const projectIncluded = await census();
+  assert.ok(projectIncluded.files.includes(NAVIGATION_PREPARE_ERROR_LOG), "an explicit project inclusion overrides the default");
 });
 
 test("missing HOME uses the operating-system home; explicit relative policy home is refused", async t => {

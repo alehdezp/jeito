@@ -2,20 +2,27 @@
 name: cmux-harness-evaluation
 description: Evaluate jeito-codeweave-pi or another AI/tool harness through fresh cmux/Pi sessions. Use for live tool-choice, output-interpretation, authority, lifecycle, and UX claims after source and focused-test evidence exists.
 disable-model-invocation: true
+updated: "2026-11-28"
 ---
 
-# cmux Harness Evaluation
+# V5 Harness Evaluation (Frontier Multi-Checkpoint & Live Session Checks)
 
 Use this skill for behavioral evidence, not scorecards. Automated suites and unit tests support a claim; a fresh visible agent session closes claims about tool choice, output interpretation, or UX.
 
 ## Baseline
 
-- Use a normal session-enabled Pi launch.
-- Use the current session model with low thinking.
-- Never use `--no-session`.
+- Use a normal session-enabled Pi launch matching the real production model and thinking profile (do not force `low thinking`).
+- **Mandatory session retention:** Never use `--no-session`. Retain every JSONL session transcript for deterministic byte-level post-run autopsy.
 - Never inspect, configure, or request API keys.
 - If that route cannot answer a tiny prompt, capture the runtime blocker and stop. Do not substitute a provider/model.
 
+## V5 Frontier multi-checkpoint & provenance-locked workflow
+
+1. **Provenance-locked multi-checkpoint setup:** Pin repository commit SHA, workspace root, model/provider, thinking profile, and loaded extension build identity across multi-checkpoint evolutions (CP1 → CP2 → CP3).
+2. **Two-Stage Anti-Sycophancy Self-Autopsy:**
+   - *Stage 1 (blind extraction):* Audit the retained session JSONL for exact turn sinks, tool abandonments, clipped edits, false-positive callers, and wasted compiler runs.
+   - *Stage 2 (byte verification):* Verify every hypothesized harness flaw against live source bytes before designing a fix.
+3. **`CapabilityLedger` & DRA Necessity:** Record measured wins, false positives, and abandonment rates per capability. Apply DRA Necessity (keep or add only capabilities that measurably reduce real defects/turns; delete noisy ceremonies like `exploration_paralysis` or silent query rerouting).
 ## Evaluate one realistic task
 
 1. State the user task, clue, and uncertainty that could change the answer.
@@ -40,7 +47,7 @@ Use this skill for behavioral evidence, not scorecards. Automated suites and uni
 - When authority is sufficient and the boundary is earned, does it avoid redundant read/search/diff confirmation?
 - Does it use an eight-hex hash and natural operations?
 - Does unseen/stale recovery fail or recover conservatively?
-- Does it use the edit result’s fresh hash and coordinate manifest for continuation?
+- Does it use the edit result’s fresh hash, operation ledger and applicable old-row shift rules for continuation?
 
 ### Lifecycle and performance
 
@@ -49,16 +56,13 @@ Use this skill for behavioral evidence, not scorecards. Automated suites and uni
 - Does a docs query avoid visible UI/event-loop blocking?
 - Does the agent interpret pending refresh as pending rather than absence?
 
-## cmux discipline
+## Execution & capture discipline
 
-- `cmux ping` must return `PONG`.
-- Keep the shell surface alive after Pi exits so fast failures remain observable.
-- Send the prompt and Enter explicitly.
-- Capture enough scrollback; a tail can omit the actual answer.
-- Use one scenario per surface.
+- Keep the execution shell/pane alive after Pi exits so fast failures remain observable.
+- Capture full session JSONL plus complete scrollback; a tail can omit the actual answer or early tool abandonment.
+- Run one isolated scenario per workspace/worktree.
 - For long probes, use `bash({background:true})` and `jobs({id,wait,delta,filter})` rather than sleeping blindly.
-- Record/close only project-owned panes and process groups.
-
+- Record and clean up only project-owned panes, worktrees, and process groups.
 ## Failure classification
 
 Classify the first real blocker before proposing a fix:

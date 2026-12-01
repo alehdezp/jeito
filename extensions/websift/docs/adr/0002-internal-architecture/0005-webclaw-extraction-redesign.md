@@ -1,9 +1,9 @@
 ---
 title: "ADR 2.5 — webclaw extraction redesign: native text extraction superseded"
-description: "Records the accepted webclaw/Tavily extraction redesign, crawl and llm_answer architecture, pi-nav source views, and pinned webclaw DNS/redirect enforcement."
+description: "Records the accepted webclaw/Tavily extraction redesign, crawl and llm_answer architecture, pi-nav source views, and forward-compatible webclaw security minimum."
 tags: [jeito-websift, adr, webclaw, tavily, extraction, crawl, escalation, llm-answer, redesign, ssrf]
 created: 2026-08-06
-updated: "2026-09-22 13Z"
+updated: "2026-10-20 22Z"
 status: active
 adr_id: ADR-002.005
 adr_type: child
@@ -11,8 +11,8 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
-owns: "The webclaw+tavily extraction stack, escalation policy, crawl/map scope, llm_answer persistence, pi-nav source view, and pinned webclaw DNS/redirect contract"
+decision_owner: apadron
+owns: "The webclaw+tavily extraction stack, escalation policy, crawl/map scope, llm_answer persistence, pi-nav source view, and webclaw security-minimum policy"
 audience: contributor
 parent: docs/adr/0002-internal-architecture/README.md
 code: [src/tools/web-fetch.ts, src/fetch-cache.ts, src/destination-policy.ts, src/crawl-jobs.ts, src/js-needs.ts, src/webclaw-spawn.ts, src/adapters/webclaw.ts, src/adapters/tavily.ts, src/routing.ts, src/config.ts, src/fetch-handlers/github.ts, src/fetch-handlers/pdf.ts, src/fetch-handlers/youtube.ts]
@@ -25,7 +25,7 @@ related: [docs/adr/0002-internal-architecture/0003-fetch-pipeline.md, docs/adr/0
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, `implementation_status: validated`. The extraction stack, bounded crawl, and async `llm_answer` generation are active.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, `implementation_status: validated`. The extraction stack, bounded crawl, and async `llm_answer` generation are active.
 
 **Crawl safety repair (2026-08-11).** `mode:"crawl"` is active again after local postconditions and lifecycle repair: bare-glob scopes seed webclaw at their literal path prefix; every reported URL must be present, same-origin, included, not excluded, destination-policy-approved, deduplicated, and inside the local 25-page cap before cache write. Identical running jobs share one subprocess and session shutdown aborts it. Deterministic regressions cover scope/cap/dedupe/abort, and a bounded live `https://tokio.rs/tokio/topics/*` call retained five scoped pages with no root leakage.
 
@@ -39,6 +39,10 @@ The web extension's text-extraction stack is:
 2. **tavily is the paid escalation lane** — JS-rendered pages and webclaw failures only.
 3. **native is KEPT for the download/intelligence class** — PDF, YouTube, git clone, and further download features the owner will define later. Native's readability text-extraction role ends.
 4. **crw, exa, linkup, lightpanda are out of the fetch stack.** Existing search/answer adapters (serper, xsearch, exa, linkup) stay untouched — the port list is extraction only.
+
+Public extraction membership is enforced by `src/tools/web-fetch.ts::registerWebFetch` before generic routing: only Webclaw and Tavily enter its extraction registry, even under custom `priority.fetch`. Retaining an internal Linkup Fetch operation is not permission to call it through `web_fetch`, and adding a removed `renderJs` parameter would not fix that ownership error. Native PDF/YouTube dispatch remains inside `src/adapters/webclaw.ts::fetchOne`; repository downloading remains separate in `src/tools/web-fetch.ts::ensureOne`.
+
+Configured provider disablement also governs direct Webclaw map/crawl commands and new LLM generation/rescue, not just adapter routing. Disabled providers return `policy` before their new command runs; cached page evidence, exact retained answers and existing crawl-handle retrieval remain available. `tests/web-fetch.test.mjs` owns these caller-visible zero-spawn and retained-evidence checks; [ADR 2.2](0002-routing-and-failover.md) owns common disabled-provider and terminal retry/advice semantics.
 
 Implementation completed and cut over 2026-08-06 (webclaw adapter + async crawl/map + verticals + llm_answer + js-needs DB v2; 238-test suite green; live smoke against the real binary). The quality rule throughout was that anything answerable by docs, code reading, or experiment was answered that way before being asked.
 
@@ -114,13 +118,21 @@ At cutover this ADR supersedes parts of [ADR 2.3](0003-fetch-pipeline.md): `src/
 
 - Redesign experiments (this decision): `extensions/websift/.tmp/webclaw-port/` — `probe-e2e.ts` (embed contract), `exp-maincontent.ts` (13 hosts × 2 modes), `exp-jsneeds.ts` (16 pages + rule evaluation), `exp-summarize.ts`/`exp-summarize2.ts` (LLM lane incl. the credits failure), `exp-crawl.ts` (include/exclude/depth/sitemap/split/listing), `out/` artifacts.
 - Stack-selection evidence: `extensions/websift/.tmp/provider-fetch-comparison/` (53-page run, 16-page × 6-lane v2 run, records + report).
-- **Version-matched redirect/DNS security evidence (2026-08-11):** webclaw v0.6.16 [`url_security.rs`](https://github.com/0xMassi/webclaw/blob/v0.6.16/crates/webclaw-fetch/src/url_security.rs) rejects mixed/private/internal DNS answers, including embedded IPv4; [`tls.rs`](https://github.com/0xMassi/webclaw/blob/v0.6.16/crates/webclaw-fetch/src/tls.rs) installs a public-only resolver and asynchronously validates every redirect destination. `src/destination-policy.ts` owns extension preflight, pinned direct fetches, and direct redirects; `src/webclaw-spawn.ts` refuses URL-bearing work from any other binary version, and webclaw/crawl-reported URLs re-enter policy before persistence.
+- **Version-matched redirect/DNS security evidence (2026-08-11):** webclaw v0.6.16 [`url_security.rs`](https://github.com/0xMassi/webclaw/blob/v0.6.16/crates/webclaw-fetch/src/url_security.rs) rejects mixed/private/internal DNS answers, including embedded IPv4; [`tls.rs`](https://github.com/0xMassi/webclaw/blob/v0.6.16/crates/webclaw-fetch/src/tls.rs) installs a public-only resolver and asynchronously validates every redirect destination. This review established the security floor, not a proof about every future release. `src/destination-policy.ts` owns extension preflight, pinned direct fetches, and direct redirects; webclaw/crawl-reported URLs re-enter policy before persistence. The original exact pin and later ceiling are superseded by the forward-compatible policy below.
 - Session record: `/tmp/webclaw-redesign-handoff.md` (rounds 1–3, verified facts, grill quality rules). Superseded design grill: `.pi/goals/web-fetch-v2-design-grill.md`.
 
-## Version guard revision (2026-09-22)
+## Historical version guard revision (2026-09-22, superseded)
 
 The exact pin `v === 0.6.16` blocked every URL-bearing fetch for seven days once Homebrew moved the binary to 0.6.23 (symlink 2026-09-15): the guard failed closed as designed, but the generic `policy` recovery text misdirected callers, `/web-doctor` only checked presence, and the failed check was memoized for the whole session. Review of the 0.6.16→0.6.23 delta: `url_security.rs` changed by one test-assertion line, `tls.rs` by one pool-size constant, zero security commits in the range, and every CLI surface this extension uses (`-f llm`, `vertical`, `--map*`, `--crawl*`, `--file`, `--extract-prompt`, `--llm-*`) verified present and smoke-tested on 0.6.23. Decision: the guard becomes the reviewed **range 0.6.16 <= v < 0.7.0** — the floor keeps this ADR's SSRF evidence bound, the ceiling keeps fail-closed at the 0.x breaking boundary — failed checks re-read instead of memoizing, version/PATH policy errors carry site-owned `advice` with the exact fix, and `/web-doctor` reports range conformance (`webclaw_version_mismatch`). This satisfies the deferred "revisit on upgrade from 0.6.16" condition below.
 
+## Forward-compatible version policy
+
+The owner rejected version pins and compatibility ceilings after the `0.7.0` upgrade blocked all three requested Obsidian pages before any fetch was attempted. The earlier range repair merely postponed the same outage to the next minor release. `src/webclaw-spawn.ts::webclawVersionSupported` therefore enforces only **webclaw >= 0.6.16**, with no upper limit, and `runWebclaw` attempts newer minor and major versions. Actual subprocess failures flow through the existing operation error handling; do not reinstate a speculative ceiling or advise downgrading solely because a release is newer.
+
+This is the owner's availability trade-off, not a claim that all future binaries preserve the CLI or security behavior. The security floor, destination preflight, effective-URL postconditions, and direct-lane DNS/redirect checks remain. Connection-time DNS and intermediate redirect enforcement inside subprocesses still depend on webclaw. `/web-doctor` reports whether the minimum is established and explicitly does not certify operation compatibility. Failed version checks remain retryable on the next call.
+
+`tests/destination-policy.test.mjs` owns regression proof that the security floor and later patch/minor/major versions reach execution, older binaries remain blocked, and actual operation errors survive. `tests/doctor.test.mjs` owns newer-version health reporting. These tests do not certify future upstream behavior.
+
 ## Deferred and revisit conditions
 
-Deferred by the owner: more native download features beyond pdf/youtube/git-clone; the llm_answer lane's deeper design (quality eval, summary-file schema for a future pi-nav/QMD reader). Revisit this ADR when webclaw's CLI contract changes materially (upgrade from 0.6.16), when tavily's escalation economics or truncation behavior change, or when a local JS-rendering engine re-enters the evidence with comparative proof. The pi-nav source-view integration is the active alignment item: web must consume `pi_nav_read` over cache paths and degrade to headers-only when the lane is absent.
+Deferred by the owner: more native download features beyond pdf/youtube/git-clone; the llm_answer lane's deeper design (quality eval, summary-file schema for a future pi-nav/QMD reader). Revisit compatibility when an actual webclaw command or security regression is observed, not merely when the version increases; also revisit when tavily's escalation economics or truncation behavior change, or when a local JS-rendering engine re-enters the evidence with comparative proof. The pi-nav source-view integration is the active alignment item: web must consume `pi_nav_read` over cache paths and degrade to headers-only when the lane is absent.

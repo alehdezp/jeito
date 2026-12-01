@@ -1,0 +1,1016 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { existsSync, statSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { buildFactualBoundaryInventory } from "../core/boundary-inventory.ts";
+import { queryHumanWhyArcs } from "../core/human-why-arcs.ts";
+import { isTestLikePath } from "../core/edges-footer.ts";
+import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext } from "../core/doc-code-index.ts";
+import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
+import { detectProjectRoot } from "../core/project-root.ts";
+import { S } from "../core/schema.ts";
+import {
+  extractPeerContractSignature,
+  graphBridge,
+  graphCallers,
+  graphCoupled,
+  graphDocs,
+  graphImports,
+  graphReach,
+  graphSiblingCowiring,
+  normalizeGraphTargetSpec,
+  parseTargetSpec,
+  resolveEffectiveProjectRoot,
+  symbolHasFfiWireSignal,
+  targetHasGoInterface,
+  type GraphBridgeResult,
+  type GraphCallersResult,
+  type GraphCompleteness,
+  type GraphCoupledResult,
+  type GraphDocsResult,
+  type GraphImportsResult,
+  type GraphReachResult,
+  type GraphSiblingCowiringResult,
+} from "../core/graph-primitives.ts";
+import { renderRefsCall, renderRefsResult } from "../core/tui-render.ts";
+import { recordLastStructuredResult } from "../core/structured-output.ts";
+import { evaluateExpectation } from "../core/expect-check.ts";
+import { buildStateMap, isGenericStateTarget } from "../core/state-map.ts";
+import { normalizeRefsArgs } from "../core/intent-normalizer.ts";
+import { buildCausalNeighborhood, type CausalNeighborhoodResult } from "../core/connected-slice.ts";
+import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+import {
+  UNPROVEN_NEGATIVE_BADGE,
+  verifyZeroCallersWithCanary,
+  type NegativeProofResult,
+} from "../core/proof-carrying-negatives.ts";
+
+const VALID_INCLUDES = new Set(["imports", "callers", "docs", "coupled"]);
+const DEFAULT_INCLUDES = ["imports", "callers", "docs"] as const;
+const VALID_VIEWS = new Set(["default", "flat", "compare", "state", "neighborhood"]);
+const STATIC_MANIFEST_DENYLIST = new Set([
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "tsconfig.json",
+  "jsconfig.json",
+  "biome.json",
+  "biome.jsonc",
+  "cargo.toml",
+  "cargo.lock",
+  "pyproject.toml",
+  "poetry.lock",
+  "uv.lock",
+  "go.mod",
+  "go.sum",
+]);
+const STATIC_MANIFEST_PATTERN_RE = /^tsconfig\.[^/]+\.json$/i;
+const AUTO_STATE_DATA_EXT_RE = /\.(?:json|db|sqlite|sqlite3|yaml|yml|toml|lock)$/i;
+const AUTO_STATE_STORAGE_KEY_RE = /^(?:(?:localStorage|sessionStorage)\.[A-Za-z0-9_.-]+|(?:process\.)?env\.[A-Z][A-Z0-9_]*)$/i;
+const AUTO_STATE_ENV_VAR_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
+const FILE_EXTENSION_SUFFIX_RE = /\.[A-Za-z0-9]{1,8}$/;
+
+function isStaticManifestPath(target: string): boolean {
+  const base = basename(target.replace(/\\/g, "/")).toLowerCase();
+  return STATIC_MANIFEST_DENYLIST.has(base) || STATIC_MANIFEST_PATTERN_RE.test(base);
+}
+
+function pathExistsInWorkspace(target: string, cwd: string): boolean {
+  try {
+    const abs = resolve(cwd, expandTilde(target));
+    if (existsSync(abs)) return true;
+  } catch {}
+  try {
+    const root = detectProjectRoot(cwd).root;
+    if (root && root !== cwd && existsSync(resolve(root, target))) return true;
+  } catch {}
+  return false;
+}
+
+function isAutoStateTarget(target: string, cwd: string): boolean {
+  const trimmed = target.trim();
+  if (!trimmed || trimmed.includes(":")) return false;
+  if (isStaticManifestPath(trimmed)) return false;
+  if (AUTO_STATE_DATA_EXT_RE.test(trimmed)) return true;
+  if (AUTO_STATE_STORAGE_KEY_RE.test(trimmed)) return true;
+  if (AUTO_STATE_ENV_VAR_RE.test(trimmed)) {
+    return !pathExistsInWorkspace(trimmed, cwd);
+  }
+  // Non-file storage/identifier keys (e.g. `persistKey`, `__jeito_ego_state__`) without path separators or extensions
+  if (
+    !/[/\\]/.test(trimmed)
+    && !FILE_EXTENSION_SUFFIX_RE.test(trimmed)
+    && !isGenericStateTarget(trimmed)
+    && !pathExistsInWorkspace(trimmed, cwd)
+  ) {
+    return true;
+  }
+  return false;
+}
+const LEGACY_REFS_ARGS = Symbol.for("jeito.refs.legacyArgs.v1");
+
+export const refsParams = S.object({
+  target: S.string("File path, 'path:Symbol' / 'path::Symbol', data/DB/storage target, or directory prefix to inspect relationships for."),
+  include: S.array(S.string(), "Optional relationship categories: any subset of ['imports','callers','docs','coupled']. Defaults to ['imports','callers','docs']."),
+  bridgeTo: S.string("Optional second endpoint (path, 'path:Symbol' / 'path::Symbol', or directory prefix) to find shortest causal paths."),
+  to: S.string("Alias for bridgeTo; accepts a file, 'file:Symbol' / 'file::Symbol', or directory prefix for reachability and cycle analysis."),
+  runtimeOnly: S.boolean("When true, exclude TypeScript 'import type'/'export type' edges, type-only references, and test files."),
+  cycles: S.boolean("When true, run Tarjan SCC cycle detection across files/subtrees and pinpoint barrel cut-points."),
+  cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
+  view: {
+    type: "string",
+    enum: ["default", "flat", "compare", "state", "neighborhood"],
+    description: "Optional view mode: 'default' (auto-enriches 'path:Symbol'/'path::Symbol' with edit-ready causal neighborhood + auto-routes data/DB/lock/storage targets to shared-state map, keeping imports/callers/docs intact), 'flat' (flat graph edges only without causal neighborhood), 'neighborhood' (1-call edit-ready causal packet), 'compare' (sibling peer outlier matrix), or 'state' (cross-file writers, readers, timers & sync-IO map).",
+  },
+  limit: S.number("Optional max items per section (1-100, default 15)."),
+}, ["target"]);
+
+export const REFS_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["ok", "status", "target", "complete"],
+  properties: {
+    ok: { type: "boolean" },
+    status: { type: "string", enum: ["success", "warning", "error"] },
+    target: { type: "string" },
+    completeness: { type: "string", enum: ["exact", "conventional", "heuristic", "unsupported"] },
+    imports: { type: "object" },
+    callers: { type: "object" },
+    docs: { type: "object" },
+    coupled: { type: "object" },
+    bridge: { type: "object" },
+    reach: { type: "object" },
+    comparison: { type: "object" },
+    state: { type: "object" },
+    neighborhood: { type: "object" },
+    vault: { type: "object" },
+    expectation: { type: "object" },
+    negativeProof: { type: "object" },
+    complete: { type: "boolean" },
+    error: { type: "string" },
+  },
+} as const;
+function normalizeIncludes(raw: unknown): Array<"imports" | "callers" | "docs" | "coupled"> {
+  if (!Array.isArray(raw) || raw.length === 0) return [...DEFAULT_INCLUDES];
+  const out: Array<"imports" | "callers" | "docs" | "coupled"> = [];
+  for (const item of raw) {
+    const v = String(item ?? "").trim().toLowerCase();
+    if (VALID_INCLUDES.has(v) && !out.includes(v as any)) {
+      out.push(v as "imports" | "callers" | "docs" | "coupled");
+    }
+  }
+  return out.length > 0 ? out : [...DEFAULT_INCLUDES];
+}
+
+export function registerRefsTool(
+  pi: ExtensionAPI,
+  options: { isCodemodeCall?: (toolCallId: string) => boolean } = {},
+): void {
+  pi.registerTool({
+    name: "refs",
+    label: "refs",
+    renderShell: "self",
+    renderCall: renderRefsCall as any,
+    renderResult: renderRefsResult as any,
+    description: "Inspect structural code & documentation relationships for a file, 'path:Symbol' / 'path::Symbol', or data/DB/storage target: symbol targets auto-enrich with an edit-ready causal neighborhood (owner + barrel-unwrapped 1-hop types + top prod caller ±3L windows with SnapshotStore edit authority) alongside imports/callers/docs; data/DB/lock/storage targets (e.g. 'cm-store.json', 'index.db', 'localStorage.auth') auto-route to the shared-state Writers/Readers/Timers map (or pass view: 'state'); also supports causal bridge paths (bridgeTo), sibling peer comparison (view: 'compare'), and flat edges (view: 'flat').",
+    promptGuidelines: ["Use refs({ target: 'src/a.ts:Symbol' }) (or 'src/a.ts::Symbol') for graph edges + edit-ready causal neighborhood (owner + 1-hop types + top prod caller ±3L windows authorized for immediate Turn-2 edit), refs({ target: 'index.db' }) / refs({ target: 'cm-store.json' }) for automatic shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
+    parameters: refsParams,
+    outputSchema: REFS_OUTPUT_SCHEMA as any,
+    prepareArguments(args: unknown) {
+      const normalized = normalizeRefsArgs(args);
+      if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) return normalized as any;
+      if (!("expect" in (normalized as Record<string, unknown>))) return normalized as any;
+      const out = { ...(normalized as Record<string, unknown>) };
+      const legacy = { expect: out.expect };
+      delete out.expect;
+      Object.defineProperty(out, LEGACY_REFS_ARGS, {
+        value: legacy,
+        enumerable: false,
+        configurable: true,
+      });
+      return out;
+    },
+    async execute(toolCallId, rawParamsInput: any, signal, _onUpdate, ctx) {
+      const stashedLegacy = rawParamsInput && typeof rawParamsInput === "object" ? (rawParamsInput as any)[LEGACY_REFS_ARGS] : undefined;
+      const mergedParams = stashedLegacy && typeof stashedLegacy === "object"
+        ? { ...stashedLegacy, ...rawParamsInput }
+        : rawParamsInput;
+      let rawParams: any;
+      try {
+        rawParams = normalizeRefsArgs(mergedParams);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text" as const, text: `INVALID CALL: refs — ${message}` }],
+          isError: true,
+          structuredContent: { ok: false, status: "error" as const, target: "", complete: false, error: message },
+        };
+      }
+      const rawTarget = typeof rawParams?.target === "string" ? rawParams.target.trim() : "";
+      const target = normalizeGraphTargetSpec(rawTarget);
+      if (!target) {
+        const error = "refs requires a non-empty target (file path or 'path:Symbol').";
+        return {
+          content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
+          isError: true,
+          structuredContent: { ok: false, status: "error" as const, target: "", complete: false, error },
+        };
+      }
+
+      const viewOmitted = rawParams?.view === undefined;
+      const rawView = viewOmitted ? "default" : String(rawParams.view).trim().toLowerCase();
+      if (!VALID_VIEWS.has(rawView)) {
+        const error = `refs view must be 'default', 'flat', 'neighborhood', 'compare', or 'state' (received '${rawView}').`;
+        return {
+          content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
+          isError: true,
+          structuredContent: { ok: false, status: "error" as const, target, complete: false, error },
+        };
+      }
+
+      const baseCwd = ctx?.cwd ?? process.cwd();
+      const cwd = typeof rawParams?.cwd === "string" && rawParams.cwd.trim()
+        ? resolve(baseCwd, expandTilde(rawParams.cwd.trim()))
+        : baseCwd;
+      const limit = typeof rawParams?.limit === "number" && Number.isFinite(rawParams.limit)
+        ? Math.max(1, Math.min(100, Math.trunc(rawParams.limit)))
+        : 15;
+
+      if (rawView === "neighborhood") {
+        const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
+        const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
+        const sessionId = resolveSeenSessionId(ctx);
+        const branchEntries = ctx?.sessionManager?.getBranch?.();
+        const nb = await buildCausalNeighborhood({
+          cwd,
+          target,
+          limit: typeof rawParams?.limit === "number" ? Math.max(1, Math.min(8, Math.trunc(rawParams.limit))) : 5,
+          sessionId,
+          branchEntries,
+          signal,
+          inCodemode,
+        });
+        const structuredContent = {
+          ok: nb.ok,
+          status: nb.ok ? ("success" as const) : ("error" as const),
+          target,
+          neighborhood: nb,
+          complete: nb.complete,
+          ...(nb.error ? { error: nb.error } : {}),
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: nb.text }],
+          ...(nb.ok ? {} : { isError: true }),
+          details: { target, view: "neighborhood", complete: nb.complete, seen: nb.seen },
+          structuredContent,
+        };
+      }
+
+      if (rawView === "state") {
+        const stateRes = await buildStateMap(target, { cwd, limit, signal });
+        const structuredContent = {
+          ok: stateRes.ok,
+          status: !stateRes.ok ? ("error" as const) : (stateRes.complete ? ("success" as const) : ("warning" as const)),
+          target,
+          state: stateRes,
+          complete: stateRes.ok && stateRes.complete,
+          ...(stateRes.error ? { error: stateRes.error } : {}),
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: stateRes.text }],
+          ...(stateRes.ok ? {} : { isError: true }),
+          details: { target, view: "state", complete: stateRes.ok && stateRes.complete },
+          structuredContent,
+        };
+      }
+
+      if (rawView === "compare") {
+        const cowiring: GraphSiblingCowiringResult = await graphSiblingCowiring(target, { cwd, limit, signal });
+        if (!cowiring.ok) {
+          const error = cowiring.error ?? "sibling comparison unavailable";
+          const structuredContent = { ok: false, status: "error" as const, target, complete: false, error };
+          recordLastStructuredResult("refs", rawParams, structuredContent);
+          return {
+            content: [{ type: "text" as const, text: `[refs: ${target} | view: compare]\nComparison unavailable: ${error}` }],
+            isError: true,
+            details: { target, view: "compare", complete: false },
+            structuredContent,
+          };
+        }
+
+        const targetFile = parseTargetSpec(target).filePart;
+        const compareRoot = cowiring.projectRoot || resolveEffectiveProjectRoot(cwd, resolve(cwd, targetFile));
+        const resolveSiblingAbs = (relPath: string): string => {
+          const fromRoot = resolve(compareRoot, relPath);
+          if (existsSync(fromRoot)) return fromRoot;
+          return resolve(cwd, relPath);
+        };
+        const cappedSiblings = cowiring.siblings.slice(0, Math.min(limit, 15));
+        const peerStats = await Promise.all(
+          cappedSiblings.map(async sib => {
+            const sibTarget = sib.symbol ? `${sib.path}:${sib.symbol}` : sib.path;
+            const [impRes, callRes] = await Promise.all([
+              graphImports(sib.path, { cwd: compareRoot, limit: 40, signal }),
+              graphCallers(sibTarget, { cwd: compareRoot, limit: 40, includeTypeFamily: true, signal }),
+            ]);
+            const contract = extractPeerContractSignature(resolveSiblingAbs(sib.path));
+            const importPaths = [...new Set((impRes.ok ? impRes.items : []).map(i => i.path))];
+            const seenProd = new Set<string>();
+            const seenTest = new Set<string>();
+            for (const c of (callRes.ok ? callRes.items : [])) {
+              if (isTestLikePath(c.path)) seenTest.add(c.path);
+              else seenProd.add(c.path);
+            }
+            return {
+              path: sib.path,
+              symbol: sib.symbol,
+              line: sib.line,
+              importPaths,
+              importCount: importPaths.length,
+              importedSymbols: contract.importedSymbols,
+              contractProps: contract.contractProps,
+              prodCallers: seenProd.size,
+              testCallers: seenTest.size,
+            };
+          }),
+        );
+
+        const commonThreshold = Math.max(2, Math.ceil(peerStats.length / 2));
+        const computeCommon = (extract: (p: (typeof peerStats)[number]) => string[]): string[] => {
+          const freq = new Map<string, number>();
+          for (const p of peerStats) {
+            for (const item of new Set(extract(p))) {
+              freq.set(item, (freq.get(item) ?? 0) + 1);
+            }
+          }
+          return [...freq.entries()]
+            .filter(([, count]) => count >= commonThreshold)
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .map(([item]) => item);
+        };
+
+        const commonImports = computeCommon(p => p.importPaths);
+        const commonImportedSymbols = computeCommon(p => p.importedSymbols);
+        const commonProps = computeCommon(p => p.contractProps);
+
+        const anyProdWired = peerStats.some(p => p.prodCallers > 0);
+        const totalCowiredFiles = cowiring.cowiredFiles.length;
+
+        const comparisonSiblings = peerStats.map(p => {
+          const impSet = new Set(p.importPaths);
+          const symSet = new Set(p.importedSymbols);
+          const propSet = new Set(p.contractProps);
+          const missingCommonImports = commonImports.filter(ci => !impSet.has(ci));
+          const missingCommonImportedSymbols = commonImportedSymbols.filter(cs => !symSet.has(cs));
+          const missingCommonProps = commonProps.filter(cp => !propSet.has(cp));
+          const cowiredIn = cowiring.cowiredFiles.filter(cf => cf.siblings.includes(p.path)).map(cf => cf.path);
+          const missingCowiring = cowiring.cowiredFiles
+            .filter(cf => cf.referencedSiblings >= 2 && !cf.siblings.includes(p.path))
+            .map(cf => cf.path);
+          const outliers: string[] = [];
+          if (anyProdWired && p.prodCallers === 0 && p.testCallers > 0) {
+            outliers.push("test-only (0 prod callers)");
+          } else if (anyProdWired && p.prodCallers === 0 && p.testCallers === 0) {
+            outliers.push("unreferenced (0 callers)");
+          }
+          if (missingCommonProps.length > 0) {
+            outliers.push(`missing common prop: ${missingCommonProps.slice(0, 3).join(", ")}${missingCommonProps.length > 3 ? ` (+${missingCommonProps.length - 3})` : ""}`);
+          }
+          if (missingCommonImports.length > 0) {
+            outliers.push(`missing common import: ${missingCommonImports.slice(0, 2).join(", ")}${missingCommonImports.length > 2 ? ` (+${missingCommonImports.length - 2})` : ""}`);
+          }
+          if (missingCommonImportedSymbols.length > 0) {
+            outliers.push(`missing imported symbol: ${missingCommonImportedSymbols.slice(0, 3).join(", ")}${missingCommonImportedSymbols.length > 3 ? ` (+${missingCommonImportedSymbols.length - 3})` : ""}`);
+          }
+          if (missingCowiring.length > 0) {
+            outliers.push(`not co-wired in: ${missingCowiring.slice(0, 2).join(", ")}${missingCowiring.length > 2 ? ` (+${missingCowiring.length - 2})` : ""}`);
+          }
+          return {
+            path: p.path,
+            symbol: p.symbol,
+            line: p.line,
+            prodCallers: p.prodCallers,
+            testCallers: p.testCallers,
+            importCount: p.importCount,
+            cowiredCount: cowiredIn.length,
+            missingCommonImports,
+            missingCommonImportedSymbols,
+            missingCommonProps,
+            outliers,
+          };
+        });
+
+        const outlierEntries = comparisonSiblings
+          .filter(s => s.outliers.length > 0)
+          .map(s => ({ path: s.path, symbol: s.symbol, reasons: s.outliers }));
+
+        const sections: string[] = [`[refs: ${target} | view: compare]`];
+        if (!cowiring.ready) {
+          sections.push("Graph index warming in background; retry shortly for peer comparison.");
+        } else if (comparisonSiblings.length === 0) {
+          if (cowiring.interfaces.length > 0) {
+            sections.push(`Interfaces: ${cowiring.interfaces.map(i => i.name).join(", ")}`);
+          } else {
+            sections.push("Interfaces: none");
+          }
+          sections.push("Peer Matrix: no sibling implementations found for target.");
+        } else {
+          if (cowiring.interfaces.length > 0) {
+            sections.push(`Interfaces: ${cowiring.interfaces.map(i => i.name).join(", ")}`);
+          } else if (cowiring.discoveryMode === "cowired-siblings") {
+            sections.push(`Peer Family: co-wired siblings in ${cowiring.peerDirectory ?? "."}`);
+          } else {
+            sections.push("Interfaces: none");
+          }
+          if (commonProps.length > 0) {
+            sections.push(`Common Props/Contracts: ${commonProps.slice(0, 10).join(", ")}${commonProps.length > 10 ? ` (+${commonProps.length - 10})` : ""}`);
+          }
+          if (commonImportedSymbols.length > 0) {
+            sections.push(`Common Imported Symbols: ${commonImportedSymbols.slice(0, 10).join(", ")}${commonImportedSymbols.length > 10 ? ` (+${commonImportedSymbols.length - 10})` : ""}`);
+          }
+          sections.push(`Peer Matrix (${comparisonSiblings.length} sibling${comparisonSiblings.length === 1 ? "" : "s"}):`);
+          const labelOf = (s: { path: string; symbol: string }) => s.symbol ? `${s.symbol} (${s.path})` : s.path;
+          const colWidth = Math.min(48, Math.max(12, ...comparisonSiblings.map(s => labelOf(s).length)));
+          sections.push(`  ${"Sibling".padEnd(colWidth)} | Prod | Test | Imports | Co-wired | Outliers`);
+          sections.push(`  ${"-".repeat(colWidth)}-+------+------+---------+----------+---------`);
+          for (const s of comparisonSiblings) {
+            const lbl = labelOf(s).slice(0, colWidth).padEnd(colWidth);
+            const prod = String(s.prodCallers).padStart(4);
+            const test = String(s.testCallers).padStart(4);
+            const imps = String(s.importCount).padStart(7);
+            const cow = `${s.cowiredCount}/${totalCowiredFiles}`.padStart(8);
+            const out = s.outliers.length > 0 ? s.outliers.join("; ") : "-";
+            sections.push(`  ${lbl} | ${prod} | ${test} | ${imps} | ${cow} | ${out}`);
+          }
+          if (cowiring.cowiredFiles.length > 0) {
+            sections.push(`Co-wired Peers (${cowiring.cowiredFiles.length} file${cowiring.cowiredFiles.length === 1 ? "" : "s"} referencing >=2 siblings):`);
+            for (const cf of cowiring.cowiredFiles) {
+              const lineTag = cf.lines.length > 0 ? ` · lines ${cf.lines.join(", ")}` : "";
+              sections.push(`  - ${cf.path} (${cf.referencedSiblings} siblings: ${cf.siblings.join(", ")}${lineTag})`);
+            }
+          } else {
+            sections.push("Co-wired Peers: none");
+          }
+        }
+
+        const comparison = {
+          ready: cowiring.ready,
+          ...(cowiring.discoveryMode ? { discoveryMode: cowiring.discoveryMode } : {}),
+          ...(cowiring.peerDirectory ? { peerDirectory: cowiring.peerDirectory } : {}),
+          interfaces: cowiring.interfaces,
+          siblings: comparisonSiblings,
+          cowiredFiles: cowiring.cowiredFiles,
+          commonImports,
+          commonImportedSymbols,
+          commonProps,
+          outliers: outlierEntries,
+        };
+        const structuredContent = {
+          ok: true,
+          status: cowiring.ready ? ("success" as const) : ("warning" as const),
+          target,
+          comparison,
+          complete: cowiring.ready && comparisonSiblings.length >= cowiring.siblings.length,
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: sections.join("\n") }],
+          details: { target, view: "compare", complete: structuredContent.complete },
+          structuredContent,
+        };
+      }
+
+      const rawBridgeTo = typeof rawParams?.bridgeTo === "string" && rawParams.bridgeTo.trim()
+        ? rawParams.bridgeTo.trim()
+        : (typeof rawParams?.to === "string" ? rawParams.to.trim() : "");
+      const bridgeTo = normalizeGraphTargetSpec(rawBridgeTo);
+      const expectExpr = typeof rawParams?.expect === "string" && rawParams.expect.trim() ? rawParams.expect.trim() : undefined;
+      const runtimeOnly = rawParams?.runtimeOnly === true;
+      const cycles = rawParams?.cycles === true || Boolean(expectExpr && /\bcycles?\b/i.test(expectExpr));
+      const isDirPath = (raw: string): boolean => {
+        if (!raw) return false;
+        try {
+          const p = resolve(cwd, expandTilde(raw));
+          return existsSync(p) && statSync(p).isDirectory();
+        } catch {
+          return false;
+        }
+      };
+      const targetIsDir = isDirPath(target);
+      const toIsDir = isDirPath(bridgeTo);
+      const useReach = cycles || targetIsDir || toIsDir || (Boolean(bridgeTo) && runtimeOnly);
+      const hasExplicitInclude = Array.isArray(rawParams?.include) && rawParams.include.length > 0;
+      const vaultTargetCanonical = (() => {
+        if (targetIsDir || bridgeTo || useReach) return undefined;
+        const rawFile = target.split("::")[0]?.replace(/#.*$/, "").trim() ?? "";
+        if (!rawFile || !isVaultDocPath(rawFile)) return undefined;
+        try {
+          const abs = resolve(cwd, expandTilde(rawFile));
+          if (existsSync(abs) && statSync(abs).isFile()) return canonicalExistingPath(abs);
+        } catch {}
+        return undefined;
+      })();
+      const isVaultDocTarget = Boolean(vaultTargetCanonical);
+      const baseInclude = (bridgeTo || useReach) && !hasExplicitInclude
+        ? []
+        : isVaultDocTarget && !hasExplicitInclude
+          ? (["docs"] as Array<"imports" | "callers" | "docs" | "coupled">)
+          : normalizeIncludes(rawParams?.include);
+      const needsCallersForExpect = Boolean(expectExpr && /\bcallers?\b/i.test(expectExpr));
+      const include = needsCallersForExpect && !baseInclude.includes("callers")
+        ? [...baseInclude, "callers" as const]
+        : baseInclude;
+      const parsedTarget = parseTargetSpec(target);
+      const hasSymbolTarget = !isVaultDocTarget && Boolean(parsedTarget.symbol);
+
+      // Auto-route data/DB/lock/storage/env targets to shared-state map when view is omitted
+      if (
+        viewOmitted
+        && !hasExplicitInclude
+        && !cycles
+        && !bridgeTo
+        && !targetIsDir
+        && !isVaultDocTarget
+        && !hasSymbolTarget
+        && isAutoStateTarget(target, cwd)
+      ) {
+        const stateRes = await buildStateMap(target, { cwd, limit, signal });
+        const structuredContent = {
+          ok: stateRes.ok,
+          status: !stateRes.ok ? ("error" as const) : (stateRes.complete ? ("success" as const) : ("warning" as const)),
+          target,
+          state: stateRes,
+          complete: stateRes.ok && stateRes.complete,
+          ...(stateRes.error ? { error: stateRes.error } : {}),
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: stateRes.text }],
+          ...(stateRes.ok ? {} : { isError: true }),
+          details: { target, view: "state", autoState: true, complete: stateRes.ok && stateRes.complete },
+          structuredContent,
+        };
+      }
+
+      const shouldAutoEnrichNeighborhood = rawView === "default"
+        && !cycles
+        && !bridgeTo
+        && !targetIsDir
+        && !isVaultDocTarget
+        && !hasExplicitInclude
+        && hasSymbolTarget;
+
+      const tasks: Promise<void>[] = [];
+      let importsRes: GraphImportsResult | undefined;
+      let callersRes: GraphCallersResult | undefined;
+      let docsRes: GraphDocsResult | undefined;
+      let coupledRes: GraphCoupledResult | undefined;
+      let bridgeRes: GraphBridgeResult | undefined;
+      let reachRes: GraphReachResult | undefined;
+      let vaultRes: MarkdownVaultContext | undefined;
+      let neighborhoodRes: CausalNeighborhoodResult | undefined;
+
+      if (shouldAutoEnrichNeighborhood) {
+        const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
+        const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
+        const sessionId = resolveSeenSessionId(ctx);
+        const branchEntries = ctx?.sessionManager?.getBranch?.();
+        tasks.push(
+          buildCausalNeighborhood({
+            cwd,
+            target,
+            limit: Math.min(limit, 5),
+            sessionId,
+            branchEntries,
+            signal,
+            inCodemode,
+          }).then(nb => { neighborhoodRes = nb; }).catch(() => undefined),
+        );
+      }
+
+      if (vaultTargetCanonical) {
+        const vaultRoot = detectProjectRoot(vaultTargetCanonical).root;
+        tasks.push(
+          resolveMarkdownVaultContext({
+            cwd,
+            canonicalPath: vaultTargetCanonical,
+            projectRoot: vaultRoot,
+            signal,
+          }).then(v => { vaultRes = v; }),
+        );
+      }
+      if (include.includes("imports")) {
+        tasks.push(graphImports(target, { cwd, limit, runtimeOnly, signal }).then(r => { importsRes = r; }));
+      }
+      if (include.includes("callers")) {
+        tasks.push(graphCallers(target, { cwd, limit, runtimeOnly, signal }).then(r => { callersRes = r; }));
+      }
+      if (include.includes("docs")) {
+        tasks.push(graphDocs(target, { cwd, limit, signal }).then(r => { docsRes = r; }));
+      }
+      if (include.includes("coupled")) {
+        tasks.push(graphCoupled(target, { cwd, limit, signal }).then(r => { coupledRes = r; }));
+      } else if (!hasExplicitInclude && !bridgeTo && !useReach && !isVaultDocTarget) {
+        tasks.push((async () => {
+          const kinds: Array<"ffi_wire" | "go_impl" | "codegen_twin"> = [];
+          if (hasSymbolTarget && await symbolHasFfiWireSignal(target, { cwd, signal })) {
+            kinds.push("ffi_wire", "codegen_twin");
+          }
+          if (targetHasGoInterface(target, { cwd })) {
+            kinds.push("go_impl");
+          }
+          if (kinds.length > 0) {
+            const autoCoupled = await graphCoupled(target, { cwd, kind: kinds, limit, signal });
+            if (autoCoupled.ok && autoCoupled.items.length > 0) {
+              coupledRes = autoCoupled;
+            }
+          }
+        })());
+      }
+      if (useReach) {
+        tasks.push(
+          graphReach(target, {
+            to: bridgeTo || undefined,
+            runtimeOnly,
+            cycles,
+            cwd,
+            limit,
+            maxPaths: 5,
+            maxDepth: 6,
+            signal,
+          }).then(r => { reachRes = r; }),
+        );
+      } else if (bridgeTo) {
+        tasks.push(graphBridge(target, bridgeTo, { cwd, maxPaths: 3, maxDepth: 6, signal }).then(r => { bridgeRes = r; }));
+      }
+      await Promise.all(tasks);
+      let negativeProof: NegativeProofResult | undefined;
+      if (callersRes && callersRes.ok && callersRes.items.length === 0 && !isVaultDocTarget && !targetIsDir) {
+        const rawFilePart = target.split("::")[0]?.replace(/:[A-Za-z_$][A-Za-z0-9_$.]*$/, "").trim() ?? "";
+        let targetCanon: string | undefined;
+        for (const candidate of [rawFilePart, callersRes.path ?? ""]) {
+          if (!candidate) continue;
+          try {
+            const abs = resolve(cwd, expandTilde(candidate));
+            if (existsSync(abs) && statSync(abs).isFile()) {
+              targetCanon = canonicalExistingPath(abs);
+              break;
+            }
+          } catch {}
+        }
+        if (targetCanon) {
+          const proofRoot = resolveEffectiveProjectRoot(cwd, targetCanon);
+          negativeProof = await verifyZeroCallersWithCanary({
+            target,
+            canonicalPath: targetCanon,
+            projectRoot: proofRoot,
+            displayBase: cwd,
+            symbol: callersRes.symbol,
+            capped: callersRes.capped,
+            complete: callersRes.complete,
+            completeness: callersRes.completeness,
+            signal,
+          });
+          callersRes.negativeProof = negativeProof as unknown as Record<string, unknown>;
+        }
+      }
+      const headerFlags = [
+        ...(runtimeOnly ? ["runtimeOnly"] : []),
+        ...(cycles ? ["cycles"] : []),
+      ];
+      const flagSuffix = headerFlags.length > 0 ? ` | ${headerFlags.join(", ")}` : "";
+      const sections: string[] = [`[refs: ${target}${bridgeTo ? ` → ${bridgeTo}` : ""}${flagSuffix}]`];
+      if (vaultRes) {
+        if (vaultRes.supersededBy.length > 0) {
+          sections.push(`[SUPERSEDED BY ${vaultRes.supersededBy.join(", ")}]`);
+        } else if (vaultRes.status) {
+          sections.push(`[STATUS: ${vaultRes.status}]`);
+        }
+        if (vaultRes.referencedByDetails.length > 0) {
+          const cappedRefs = vaultRes.referencedByDetails.slice(0, limit);
+          sections.push(`Referenced By (${cappedRefs.length}/${vaultRes.referencedByDetails.length}):`);
+          for (const item of cappedRefs) {
+            sections.push(`  - ${item.displayPath}:${item.line} (${item.kind} · ${item.matchedBy})`);
+          }
+        } else {
+          sections.push("Referenced By: none");
+        }
+        if (vaultRes.outgoingDocs.length > 0) {
+          const cappedOut = vaultRes.outgoingDocs.slice(0, limit);
+          sections.push(`Outgoing Docs (${cappedOut.length}/${vaultRes.outgoingDocs.length}):`);
+          for (const d of cappedOut) sections.push(`  - ${d}`);
+        }
+        if (vaultRes.imports.length > 0) {
+          const cappedCode = vaultRes.imports.slice(0, limit);
+          sections.push(`Linked Code (${cappedCode.length}/${vaultRes.imports.length}):`);
+          for (const c of cappedCode) sections.push(`  - ${c}`);
+        }
+        if (vaultRes.brokenCodeRefs.length > 0) {
+          sections.push(`[broken code refs: ${vaultRes.brokenCodeRefs.slice(0, limit).join(", ")}]`);
+        }
+        if (vaultRes.historicalCodeRefs.length > 0) {
+          sections.push(`[historical code refs (superseded doc — do not rewrite history): ${vaultRes.historicalCodeRefs.slice(0, limit).join(", ")}]`);
+        }
+      }
+      if (importsRes) {
+        const visibleItems = importsRes.items.filter(item => item.symbol !== "_");
+        if (!importsRes.ok) {
+          sections.push(`Imports: unavailable (${importsRes.error ?? "error"})`);
+        } else if (visibleItems.length === 0) {
+          sections.push("Imports: none");
+        } else {
+          // Group Imports 1 line per target file: `path (@ L16): symA, symB, ...`
+          const grouped = new Map<string, { path: string; lines: number[]; symbols: string[] }>();
+          for (const item of visibleItems) {
+            let entry = grouped.get(item.path);
+            if (!entry) {
+              entry = { path: item.path, lines: [], symbols: [] };
+              grouped.set(item.path, entry);
+            }
+            if (item.line && !entry.lines.includes(item.line)) entry.lines.push(item.line);
+            if (item.symbol && item.symbol !== "_" && !entry.symbols.includes(item.symbol)) entry.symbols.push(item.symbol);
+          }
+          sections.push(`Imports (${visibleItems.length}/${importsRes.total}):`);
+          for (const group of grouped.values()) {
+            const lineTag = group.lines.length > 0 ? ` (@ L${group.lines.join(",")})` : "";
+            const symTag = group.symbols.length > 0 ? `: ${group.symbols.join(", ")}` : "";
+            sections.push(`  - ${group.path}${lineTag}${symTag}`);
+          }
+        }
+      }
+      if (callersRes) {
+        const scanMeta = callersRes.scanned !== undefined
+          ? ` · scanned ${callersRes.scanned}${callersRes.capped ? ", capped" : ""}`
+          : callersRes.capped
+            ? " · capped"
+            : "";
+        if (!callersRes.ok) {
+          sections.push(`Callers: unavailable (${callersRes.error ?? "error"})`);
+        } else if (callersRes.items.length === 0) {
+          if (negativeProof && !negativeProof.verified) {
+            sections.push(`Callers: ${UNPROVEN_NEGATIVE_BADGE}${negativeProof.reason ? ` (${negativeProof.reason})` : ""}${scanMeta}`);
+          } else if (negativeProof?.verified) {
+            sections.push(`Callers: none${scanMeta} [verified: planted_canary]`);
+          } else {
+            sections.push(`Callers: none${scanMeta}`);
+          }
+        } else {
+          const prodItems = callersRes.items.filter(c => !isTestLikePath(c.path));
+          const testItems = callersRes.items.filter(c => isTestLikePath(c.path));
+          const orderedItems = [...prodItems, ...testItems];
+          callersRes = { ...callersRes, items: orderedItems };
+          sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod, ${testItems.length} test${scanMeta}):`);
+          for (const item of orderedItems) {
+            sections.push(`  - ${item.path}:${item.line}${item.symbol ? ` (${item.symbol})` : ""} — ${item.preview}`);
+          }
+        }
+      }
+      // Wave E1: Neutral Factual Boundary & Side-Effect Inventory on default refs (NEVER emits "safe to delete")
+      const emittedBoundaryLines = new Set<string>();
+      if (!isVaultDocTarget && !targetIsDir && !bridgeTo && !useReach && !signal?.aborted) {
+        const rawFilePart = parsedTarget.filePart;
+        const symPart = parsedTarget.symbol;
+        let targetCanon: string | undefined;
+        for (const candidate of [rawFilePart, callersRes?.path ?? "", importsRes?.path ?? ""]) {
+          if (!candidate) continue;
+          try {
+            const abs = resolve(cwd, expandTilde(candidate));
+            if (existsSync(abs) && statSync(abs).isFile()) {
+              targetCanon = canonicalExistingPath(abs);
+              break;
+            }
+          } catch {}
+        }
+        if (targetCanon) {
+          try {
+            const st = statSync(targetCanon);
+            if (st.size <= 256 * 1024) {
+              const src = readFileSync(targetCanon, "utf8");
+              const bRoot = resolveEffectiveProjectRoot(cwd, targetCanon);
+              const prodCount = callersRes?.ok
+                ? callersRes.items.filter(c => !isTestLikePath(c.path)).length
+                : undefined;
+              const testCount = callersRes?.ok
+                ? callersRes.items.filter(c => isTestLikePath(c.path)).length
+                : undefined;
+              const inv = await buildFactualBoundaryInventory({
+                cwd,
+                canonicalPath: targetCanon,
+                projectRoot: bRoot,
+                symbolHint: symPart,
+                sourceText: src,
+                callerCount: prodCount,
+                testCallerCount: testCount,
+                negativeVerified: negativeProof?.verified,
+                includeGitPins: true,
+                signal,
+              });
+              for (const line of inv.lines) {
+                sections.push(line);
+                emittedBoundaryLines.add(line);
+              }
+              try {
+                const whyRes = queryHumanWhyArcs({
+                  cwd,
+                  path: targetCanon,
+                  symbol: symPart,
+                  limit: 2,
+                });
+                for (const line of whyRes.lines) sections.push(line);
+              } catch {}
+            }
+          } catch {}
+        }
+      }
+      if (docsRes && !vaultRes) {
+        if (!docsRes.ok) {
+          sections.push(`Docs: unavailable (${docsRes.error ?? "error"})`);
+        } else if (docsRes.items.length === 0) {
+          sections.push("Docs: none");
+        } else {
+          sections.push(`Docs (${docsRes.items.length}/${docsRes.total}):`);
+          for (const item of docsRes.items) {
+            sections.push(`  - [${item.authorityRole}] ${item.selector} (L${item.line}, ${item.linkKind})`);
+          }
+        }
+      }
+      if (coupledRes) {
+        if (!coupledRes.ok) {
+          sections.push(`Coupled: unavailable (${coupledRes.error ?? "error"})`);
+        } else if (coupledRes.items.length === 0) {
+          sections.push("Coupled: none");
+        } else {
+          sections.push(`Coupled (${coupledRes.items.length}/${coupledRes.total}):`);
+          for (const item of coupledRes.items) {
+            const loc = item.line ? `:${item.line}` : "";
+            const sym = item.symbol ? ` (${item.symbol})` : "";
+            sections.push(`  - [${item.kind}] ${item.path}${loc}${sym} — ${item.evidence}`);
+          }
+        }
+      }
+      if (bridgeRes) {
+        if (!bridgeRes.ok) {
+          sections.push(`Bridge: unavailable (${bridgeRes.error ?? "error"})`);
+        } else if (bridgeRes.paths.length === 0) {
+          sections.push(`Bridge (${bridgeRes.from} → ${bridgeRes.to}): no path within maxDepth`);
+        } else {
+          sections.push(`Bridge (${bridgeRes.paths.length} path${bridgeRes.paths.length === 1 ? "" : "s"}): [SELECTED · verified causal bridge]`);
+          for (const path of bridgeRes.paths) {
+            const chain = path.nodes.map(n => {
+              const loc = n.line ? `:${n.line}` : "";
+              const sym = n.symbol ? ` (${n.symbol})` : "";
+              const adr = n.adr ? ` [ADR: ${n.adr}]` : "";
+              return `${n.path}${loc}${sym}${adr}`;
+            }).join(" → ");
+            sections.push(`  - (${path.hops} hops) ${chain}`);
+          }
+        }
+      }
+      if (reachRes) {
+        if (!reachRes.ok) {
+          sections.push(`Reach: unavailable (${reachRes.error ?? "error"})`);
+        } else if (!reachRes.ready) {
+          sections.push("Reach: graph index warming in background; retry shortly.");
+        } else {
+          const scopeTag = reachRes.runtimeOnly ? "runtime-only" : "all edges";
+          if (reachRes.to) {
+            if (reachRes.paths.length === 0) {
+              sections.push(`Reach (${reachRes.from} → ${reachRes.to} · ${scopeTag}): unreachable (0 paths within maxDepth)`);
+            } else {
+              sections.push(`Reach (${reachRes.from} → ${reachRes.to} · ${scopeTag}): ${reachRes.paths.length} path${reachRes.paths.length === 1 ? "" : "s"}`);
+              for (const p of reachRes.paths) {
+                const chain = p.nodes.map(n => {
+                  const loc = n.line ? `:${n.line}` : "";
+                  const kindTag = n.edgeKind && n.edgeKind !== "start" ? ` [${n.edgeKind}]` : "";
+                  return `${n.path}${loc}${kindTag}`;
+                }).join(" → ");
+                sections.push(`  - (${p.hops} hops) ${chain}`);
+              }
+            }
+          } else {
+            sections.push(`Reach (${reachRes.from} · ${scopeTag}): ${reachRes.totalReachable} reachable file${reachRes.totalReachable === 1 ? "" : "s"}`);
+            for (const rf of reachRes.reachableFiles.slice(0, limit)) {
+              sections.push(`  - [${rf.hops}h] ${rf.path} (via ${rf.via}:${rf.line} · ${rf.edgeKind})`);
+            }
+          }
+          if (cycles) {
+            if (reachRes.cycles.length === 0) {
+              sections.push(`Cycles (${scopeTag}): none`);
+            } else {
+              sections.push(`Cycles (${reachRes.cycles.length} SCC${reachRes.cycles.length === 1 ? "" : "s"} · ${scopeTag}):`);
+              for (const cyc of reachRes.cycles) {
+                const cuts = cyc.cutPoints.map(cp => `${cp.path} [${cp.reason}, in=${cp.inScc}/out=${cp.outScc}]`).join(", ");
+                const wit = cyc.witness.length > 0 ? cyc.witness.join(" → ") : cyc.files.join(", ");
+                sections.push(`  - SCC(${cyc.size} files${cyc.spansFromTo ? ", spans from→to" : ""}): ${wit}`);
+                if (cuts) sections.push(`    cut-points: ${cuts}`);
+              }
+            }
+          }
+        }
+      }
+
+      if (neighborhoodRes?.ok && neighborhoodRes.text) {
+        const strippedNb = neighborhoodRes.text
+          .replace(/^\[refs:[^\n]*\]\n+/, "")
+          .split("\n")
+          .filter(line => !emittedBoundaryLines.has(line))
+          .join("\n")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+        if (strippedNb) {
+          sections.push("", "=== Causal Neighborhood (edit-ready) ===", strippedNb);
+        }
+      }
+
+      const subResults = [importsRes, callersRes, docsRes, coupledRes, bridgeRes, reachRes].filter(Boolean);
+      const primaryResults = [importsRes, callersRes, docsRes, bridgeRes, reachRes].filter(Boolean);
+      const anyOk = Boolean(vaultRes) || subResults.some(r => r!.ok);
+      const allOk = (Boolean(vaultRes) || subResults.length > 0) && subResults.every(r => r!.ok);
+      // Keep coupled.complete scoped inside `coupled` so broad coupling counts (>limit)
+      // do not downgrade top-level complete when primary sections are complete.
+      const negativeUnproven = Boolean(negativeProof && !negativeProof.verified);
+      const allComplete = !negativeUnproven && (
+        primaryResults.length > 0
+          ? primaryResults.every(r => r!.ok && r!.complete) && (!coupledRes || coupledRes.ok)
+          : Boolean(vaultRes) || Boolean(coupledRes && coupledRes.ok && coupledRes.complete)
+      );
+      const firstError = subResults.find(r => !r!.ok)?.error;
+      const completeness: GraphCompleteness | undefined = vaultRes
+        ? "exact"
+        : callersRes?.completeness ?? importsRes?.completeness ?? coupledRes?.completeness;
+      // Normal per-section limit capping carries its own { items, total, complete } per section;
+      // reserve top-level "warning" for partial sub-query failures or unproven negatives, and "error" for total failure.
+      const status = !anyOk ? "error" : (allOk && !negativeUnproven) ? "success" : "warning";
+      if (completeness && completeness !== "exact") {
+        sections[0] = `[refs: ${target}${bridgeTo ? ` → ${bridgeTo}` : ""}${flagSuffix} | completeness: ${completeness}]`;
+      }
+      const rawText = sections.join("\n");
+      let expectation: ReturnType<typeof evaluateExpectation> | undefined;
+      if (expectExpr) {
+        const hasCallerData = Boolean(callersRes?.ok && !negativeUnproven);
+        const callerItems = callersRes?.items ?? [];
+        let prodCallers: number | undefined;
+        let testCallers: number | undefined;
+        if (hasCallerData) {
+          prodCallers = 0;
+          testCallers = 0;
+          for (const c of callerItems) {
+            if (isTestLikePath(c.path)) testCallers++;
+            else prodCallers++;
+          }
+        }
+        const totalCallers = hasCallerData ? (callersRes?.total ?? callerItems.length) : undefined;
+        const hasCycleData = Boolean(reachRes?.ok && reachRes?.ready);
+        const cycleCount = hasCycleData ? (reachRes?.cycles?.length ?? 0) : undefined;
+        expectation = evaluateExpectation(expectExpr, {
+          tool: "refs",
+          text: rawText,
+          totalCallers,
+          prodCallers,
+          testCallers,
+          hasCallerData,
+          cycleCount,
+          hasCycleData,
+        });
+      }
+      const text = expectation ? `${expectation.badge}\n${rawText}` : rawText;
+
+      const structuredContent = {
+        ok: anyOk,
+        status: status as "success" | "warning" | "error",
+        target,
+        ...(completeness ? { completeness } : {}),
+        ...(importsRes ? { imports: importsRes } : {}),
+        ...(callersRes ? { callers: callersRes } : {}),
+        ...(docsRes ? { docs: docsRes } : {}),
+        ...(coupledRes ? { coupled: coupledRes } : {}),
+        ...(bridgeRes ? { bridge: bridgeRes } : {}),
+        ...(reachRes ? { reach: reachRes } : {}),
+        ...(neighborhoodRes?.ok ? { neighborhood: neighborhoodRes } : {}),
+        ...(vaultRes ? { vault: vaultRes } : {}),
+        ...(expectation ? { expectation: { expr: expectation.expr, matched: expectation.matched, ...(expectation.unverified ? { unverified: true } : {}), summary: expectation.summary } } : {}),
+        ...(negativeProof ? { negativeProof } : {}),
+        complete: allComplete,
+        ...(!anyOk && firstError ? { error: firstError } : {}),
+      };
+      recordLastStructuredResult("refs", rawParams, structuredContent);
+      return {
+        content: [{ type: "text" as const, text }],
+        details: {
+          target,
+          ...(bridgeTo ? { bridgeTo } : {}),
+          include,
+          ...(neighborhoodRes?.ok && neighborhoodRes.seen.length > 0 ? { seen: neighborhoodRes.seen } : {}),
+          ...(expectation ? { expectation } : {}),
+          complete: allComplete,
+        },
+        structuredContent,
+      };
+    },
+  });
+}

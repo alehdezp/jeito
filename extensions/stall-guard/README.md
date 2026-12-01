@@ -1,8 +1,25 @@
+<!--
+---
+title: "stall-guard: resume a session cut off by a stalled provider stream"
+description: "Detects the watchdog-tagged stalled-stream failure and continues the session, bounded at ten consecutive resumes that reset on progress."
+tags: [jeito, pi, extension, stall-recovery, provider-resilience, codex]
+created: 2026-09-15
+updated: "2026-11-17 21Z"
+status: active
+owns: "Continuation of runs cut short by a stalled provider stream"
+audience: contributor
+related: [index.ts, ../../docs/recommendations.md]
+code: [index.ts]
+---
+-->
+
 # stall-guard
 
-**stall-guard turns a verified transport stall back into progress.** The settled harness behavior leaves a false choice: a watchdog must abort a silent request, but that abort defeats Pi's ordinary retry, so the turn dies and someone has to type `continue`. stall-guard waits until Pi settles and resumes only the watchdog-tagged stall, only while nothing newer exists — a user abort, a reply or a newer turn is never touched.
+## Why it exists
 
-The watchdog marks the failure like this:
+A provider can stop sending data while Pi is working on a turn. A separate stall watchdog aborts the silent request, but that abort also prevents Pi's ordinary retry from running. The agent goes idle and waits for someone to type `continue`. A stalled connection has now stopped work that the user never asked to stop.
+
+stall-guard waits until Pi has settled and then resumes the tagged turn, provided no one has moved the conversation on. The watchdog marks the failure like this:
 
 ```
 Error: Request was aborted
@@ -12,11 +29,11 @@ Error: Request was aborted
 
 ## How it resumes safely
 
-One continuation is requested only after Pi settles and only while the stalled message is still the newest message on the active branch. This prevents a late recovery from interrupting a user reply or another turn.
+Pi cannot retry while the abort is active. On `agent_settled`, when no automatic retry, compaction or queued continuation will run, stall-guard checks that the stalled message is still the newest message on the active branch. Only then does it request one continuation. This prevents a late recovery from interrupting a user reply or another turn.
 
 Bounds and resets:
 
-- At most **3 consecutive resumes**. After the cap it stops and notifies `stall-guard: 3 resumes in a row made no progress; waiting for your input`, so a permanently dead provider cannot burn tokens in a loop.
+- At most **10 consecutive resumes**. After the cap it stops and notifies `stall-guard: 10 resumes in a row made no progress; waiting for your input`, so a permanently dead provider cannot burn tokens in a loop while surviving ~15+ minute transient stall/503 waves.
 - A completed turn (any assistant message that is not a tagged stall) resets the bound.
 - Input that did not come from an extension — a human typing, or an RPC client — resets the bound. The guard's own continuation is `source: "extension"` and deliberately does not.
 - A new session resets the bound.
@@ -48,4 +65,4 @@ npm install --omit=dev
 npm test
 ```
 
-The suite drives the extension with fake harness events and asserts classification, the single resume, staleness, the three-resume cap, and each reset condition.
+The suite drives the extension with fake harness events and asserts classification, the single resume, staleness, the resume cap, and each reset condition.

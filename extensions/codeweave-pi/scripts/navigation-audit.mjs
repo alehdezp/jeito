@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { scanTextForSecrets } from "../src/core/redaction.ts";
+import { projectNavigationSetupLogPath } from "../src/core/navigation-config.ts";
 
 const REQUIRED_RECORD_FIELDS = ["undo", "verification", "writes", "command"];
 
@@ -30,7 +31,11 @@ export async function summarizeNavigationAudit(argv = process.argv.slice(2), opt
   if (args.help) return { help: true, text: helpText() };
 
   const root = path.resolve(args.path ?? process.cwd());
-  const logPath = path.resolve(root, args.log ?? ".pi/navigation-setup.log.jsonl");
+  const legacyLogPath = path.resolve(root, ".pi", "navigation-setup.log.jsonl");
+  const defaultLogPath = existsSync(legacyLogPath)
+    ? legacyLogPath
+    : projectNavigationSetupLogPath(root, options.env ?? process.env);
+  const logPath = args.log ? path.resolve(root, args.log) : defaultLogPath;
   const now = options.now ?? new Date();
   const since = args.since ? parseSince(args.since, now) : undefined;
   if (!existsSync(logPath)) {
@@ -218,7 +223,7 @@ function relativeDisplay(root, file) {
 }
 
 function helpText() {
-  return `Usage: node scripts/navigation-audit.mjs [--path DIR] [--log FILE] [--since 24h|7d|ISO] [--json]\n\nReads .pi/navigation-setup.log.jsonl without mutating it, summarizes setup outcomes, reports malformed lines, flags records missing undo/verification/writes/command, and reports unredacted secret findings without printing secret values.`;
+  return `Usage: node scripts/navigation-audit.mjs [--path DIR] [--log FILE] [--since 24h|7d|ISO] [--json]\n\nReads ~/.pi/navigation/projects/<slug>-<hash>/setup.log.jsonl by default (or legacy .pi/navigation-setup.log.jsonl if present, or --log FILE) without mutating it, summarizes setup outcomes, reports malformed lines, flags records missing undo/verification/writes/command, and reports unredacted secret findings without printing secret values.`;
 }
 
 function renderText(result) {

@@ -1,5 +1,5 @@
 export type ConcreteHunk =
-  | { kind: "replace"; start: number; end: number; body: string[]; line: number }
+  | { kind: "replace"; start: number; end: number; body: string[]; expectedOldLines?: string[]; line: number }
   | { kind: "delete"; start: number; end: number; line: number }
   | { kind: "insert"; position: "before" | "after"; lineNumber: number; body: string[]; line: number }
   | { kind: "insert"; position: "head" | "tail"; body: string[]; line: number };
@@ -7,7 +7,12 @@ export type ConcreteHunk =
 export type Hunk = ConcreteHunk
   | { kind: "block_replace"; anchor: number; body: string[]; line: number }
   | { kind: "block_delete"; anchor: number; line: number }
-  | { kind: "block_insert_after"; anchor: number; body: string[]; line: number };
+  | { kind: "block_insert_before"; anchor: number; body: string[]; line: number }
+  | { kind: "block_insert_after"; anchor: number; body: string[]; line: number }
+  | { kind: "symbol_replace"; symbol: string; body: string[]; line: number }
+  | { kind: "symbol_delete"; symbol: string; line: number }
+  | { kind: "symbol_insert"; position: "before" | "after"; symbol: string; body: string[]; line: number }
+  | { kind: "match_replace"; oldLines: string[]; body: string[]; line: number };
 export type FileOperation =
   | { kind: "delete_file"; line: number }
   | { kind: "move_file"; destination: string; line: number };
@@ -18,6 +23,7 @@ export interface PatchSection {
   hunks: Hunk[];
   fileOperation?: FileOperation;
   checkLsp?: boolean;
+  allowSyntax?: boolean;
   headerLine: number;
   warnings: string[];
 }
@@ -33,25 +39,50 @@ export interface PatchSectionFailure {
 export interface ParsedPatch {
   sections: PatchSection[];
   failures: PatchSectionFailure[];
+  allowPartial?: boolean;
 }
 
 const HEADER_RE = /^\[([^#\]\r\n]+)#([0-9A-Fa-f]{8})\]\s*$/;
 const REPLACE_BLOCK_RE = /^REPLACE\s+BLOCK\s+AT\s+(\d+)\s*:\s*$/i;
-const DELETE_BLOCK_RE = /^DELETE\s+BLOCK\s+AT\s+(\d+)\s*$/i;
+const DELETE_BLOCK_RE = /^DELETE\s+BLOCK\s+AT\s+(\d+)\s*(?::\s*)?$/i;
+const INSERT_BEFORE_BLOCK_RE = /^INSERT\s+BEFORE\s+BLOCK\s+AT\s+(\d+)\s*:\s*$/i;
 const INSERT_AFTER_BLOCK_RE = /^INSERT\s+AFTER\s+BLOCK\s+AT\s+(\d+)\s*:\s*$/i;
-const REPLACE_RE = /^REPLACE\s+(\d+)(?:\s*\.\.\s*(\d+))?\s*:\s*$/i;
-const DELETE_RE = /^DELETE\s+(\d+)(?:\s*\.\.\s*(\d+))?\s*$/i;
+const REPLACE_SYMBOL_RE = /^REPLACE\s+SYMBOL\s+(.+?)\s*:\s*$/i;
+const DELETE_SYMBOL_RE = /^DELETE\s+SYMBOL\s+(.+?)\s*(?::\s*)?$/i;
+const INSERT_SYMBOL_RE = /^INSERT\s+(BEFORE|AFTER)\s+SYMBOL\s+(.+?)\s*:\s*$/i;
+const REPLACE_RE = /^REPLACE\s+(\d+)(?:\s*(?:\.\.|-)\s*(\d+))?\s*:\s*$/i;
+const DELETE_RE = /^DELETE\s+(\d+)(?:\s*(?:\.\.|-)\s*(\d+))?\s*(?::\s*)?$/i;
 const INSERT_ANCHOR_RE = /^INSERT\s+(BEFORE|AFTER)\s+(\d+)\s*:\s*$/i;
 const INSERT_EDGE_RE = /^INSERT\s+AT\s+(START|END)\s*:\s*$/i;
 const DELETE_FILE_RE = /^DELETE\s+FILE\s*$/i;
 const MOVE_FILE_RE = /^MOVE\s+FILE\s+TO\s+(.+?)\s*$/i;
 const CHECK_LSP_RE = /^CHECK\s+LSP\s*$/i;
+const ALLOW_SYNTAX_RE = /^(?:ALLOW|FORCE)\s+SYNTAX\s*$/i;
+const ALLOW_PARTIAL_RE = /^ALLOW\s+PARTIAL\s*$/i;
+const REPLACE_MATCH_RE = /^REPLACE\s+MATCH\s*:\s*$/i;
+const MATCH_RE = /^MATCH\s*:\s*$/i;
+const WITH_RE = /^WITH\s*:\s*$/i;
 
 interface PendingBody {
   section: PatchSection;
-  hunk: Extract<Hunk, { body: string[] }>;
+  hunk: Exclude<Extract<Hunk, { body: string[] }>, { kind: "match_replace" }>;
   rows: Array<{ text: string; bare: boolean }>;
+  oldRows: Array<{ text: string; sourceLine: number }>;
   deferredBlankCount: number;
+}
+
+interface PendingMatch {
+  section: PatchSection;
+  hunk: Extract<Hunk, { kind: "match_replace" }>;
+  style: "replace_match" | "match_with";
+  phase: "unified" | "match" | "with";
+  oldRows: string[];
+  newRows: string[];
+  oldRawRows: Array<{ text: string; explicit: boolean }>;
+  newRawRows: Array<{ text: string; explicit: boolean }>;
+  deferredUnifiedBlanks: number;
+  deferredOldBlanks: number;
+  deferredNewBlanks: number;
 }
 
 function parsePatchSection(input: string): ParsedPatch {
@@ -59,9 +90,62 @@ function parsePatchSection(input: string): ParsedPatch {
   const sections: PatchSection[] = [];
   let current: PatchSection | undefined;
   let pending: PendingBody | undefined;
+  let pendingMatch: PendingMatch | undefined;
+
+  const isAllPrefixed = (rows: Array<{ text: string; explicit: boolean }>, sigil: string): boolean =>
+    rows.some(row => row.explicit || row.text !== "")
+    && rows.every(row => (!row.explicit && row.text === "") || row.text.startsWith(sigil));
+
+  const stripPrefix = (rows: Array<{ text: string; explicit: boolean }>, sigil: string): string[] =>
+    rows.map(row => row.text.startsWith(sigil) ? row.text.slice(1) : row.text);
+
+  const finishPendingMatch = () => {
+    if (!pendingMatch) return;
+    if (pendingMatch.style === "replace_match") {
+      if (pendingMatch.oldRows.length === 0) {
+        throw new Error(`Line ${pendingMatch.hunk.line}: REPLACE MATCH requires at least one -OLD row to match.`);
+      }
+      const resolvedNew = pendingMatch.newRawRows.length > 0
+        ? (isAllPrefixed(pendingMatch.newRawRows, "+") ? stripPrefix(pendingMatch.newRawRows, "+") : pendingMatch.newRawRows.map(row => row.text))
+        : [];
+      pendingMatch.hunk.oldLines.push(...pendingMatch.oldRows);
+      pendingMatch.hunk.body.push(...pendingMatch.newRows, ...resolvedNew);
+      pendingMatch = undefined;
+      return;
+    }
+    if (pendingMatch.oldRawRows.length === 0) {
+      throw new Error(`Line ${pendingMatch.hunk.line}: MATCH requires at least one row to match.`);
+    }
+    if (pendingMatch.phase !== "with") {
+      throw new Error(`Line ${pendingMatch.hunk.line}: MATCH requires a WITH: section for replacement rows.`);
+    }
+    const withAllPlus = pendingMatch.newRawRows.length > 0 && isAllPrefixed(pendingMatch.newRawRows, "+");
+    const matchAllPlus = isAllPrefixed(pendingMatch.oldRawRows, "+");
+    const matchAllMinus = !matchAllPlus
+      && isAllPrefixed(pendingMatch.oldRawRows, "-")
+      && (pendingMatch.newRawRows.length === 0 || withAllPlus);
+    const resolvedOld = matchAllPlus
+      ? stripPrefix(pendingMatch.oldRawRows, "+")
+      : matchAllMinus
+        ? stripPrefix(pendingMatch.oldRawRows, "-")
+        : pendingMatch.oldRawRows.map(row => row.text);
+    const resolvedNew = withAllPlus
+      ? stripPrefix(pendingMatch.newRawRows, "+")
+      : pendingMatch.newRawRows.map(row => row.text);
+    pendingMatch.hunk.oldLines.push(...resolvedOld);
+    pendingMatch.hunk.body.push(...resolvedNew);
+    pendingMatch = undefined;
+  };
 
   const finishPending = () => {
     if (!pending) return;
+    if (pending.oldRows.length > 0) {
+      const hasPlusRows = pending.rows.some(row => !row.bare);
+      if (pending.hunk.kind !== "replace" || !hasPlusRows) {
+        throw new Error(`Line ${pending.oldRows[0]!.sourceLine}: '-' rows are not valid; the REPLACE range already names removed lines. Prefix a literal Markdown bullet with '+': '+- item'.`);
+      }
+      pending.hunk.expectedOldLines = pending.oldRows.map(row => row.text);
+    }
     if (pending.rows.length === 0) {
       throw new Error(`Line ${pending.hunk.line}: ${hunkName(pending.hunk)} requires at least one +TEXT body row.`);
     }
@@ -89,6 +173,10 @@ function parsePatchSection(input: string): ParsedPatch {
         pending.rows.push({ text: raw.slice(1), bare: false });
         continue;
       }
+      if (pending.hunk.kind === "replace" && raw.startsWith("-")) {
+        pending.oldRows.push({ text: raw.slice(1), sourceLine });
+        continue;
+      }
       if (trimmed === "") {
         if (pending.rows.length > 0) pending.deferredBlankCount++;
         continue;
@@ -104,9 +192,80 @@ function parsePatchSection(input: string): ParsedPatch {
       }
       finishPending();
     }
+    if (pendingMatch) {
+      if (WITH_RE.test(trimmed)) {
+        if (pendingMatch.phase === "with") {
+          throw new Error(`Line ${sourceLine}: duplicate WITH: inside ${pendingMatch.style === "replace_match" ? "REPLACE MATCH" : "MATCH"}.`);
+        }
+        pendingMatch.phase = "with";
+        pendingMatch.deferredUnifiedBlanks = 0;
+        pendingMatch.deferredOldBlanks = 0;
+        continue;
+      }
+      if (pendingMatch.phase === "unified") {
+        const flushUnifiedBlanks = () => {
+          for (let count = 0; count < pendingMatch!.deferredUnifiedBlanks; count++) {
+            pendingMatch!.oldRows.push("");
+            pendingMatch!.newRows.push("");
+          }
+          pendingMatch!.deferredUnifiedBlanks = 0;
+        };
+        if (raw.startsWith("-")) {
+          flushUnifiedBlanks();
+          pendingMatch.oldRows.push(raw.slice(1));
+          continue;
+        }
+        if (raw.startsWith("+")) {
+          flushUnifiedBlanks();
+          pendingMatch.newRows.push(raw.slice(1));
+          continue;
+        }
+        if (raw.startsWith(" ") && !isHeaderOrOperation(trimmed)) {
+          flushUnifiedBlanks();
+          const contextLine = raw.slice(1);
+          pendingMatch.oldRows.push(contextLine);
+          pendingMatch.newRows.push(contextLine);
+          continue;
+        }
+        if (trimmed === "") {
+          if (pendingMatch.oldRows.length > 0 || pendingMatch.newRows.length > 0) {
+            pendingMatch.deferredUnifiedBlanks++;
+          }
+          continue;
+        }
+        if (!isHeaderOrOperation(trimmed)) {
+          throw new Error(`Line ${sourceLine}: REPLACE MATCH expects -OLD and +NEW rows (or WITH: before replacement rows).`);
+        }
+        finishPendingMatch();
+      } else if (pendingMatch.phase === "match") {
+        if (trimmed === "") {
+          if (pendingMatch.oldRawRows.length > 0) pendingMatch.deferredOldBlanks++;
+          continue;
+        }
+        if (!isHeaderOrOperation(trimmed)) {
+          for (let count = 0; count < pendingMatch.deferredOldBlanks; count++) pendingMatch.oldRawRows.push({ text: "", explicit: false });
+          pendingMatch.deferredOldBlanks = 0;
+          pendingMatch.oldRawRows.push({ text: raw, explicit: true });
+          continue;
+        }
+        finishPendingMatch();
+      } else {
+        if (trimmed === "") {
+          if (pendingMatch.newRawRows.length > 0) pendingMatch.deferredNewBlanks++;
+          continue;
+        }
+        if (!isHeaderOrOperation(trimmed)) {
+          for (let count = 0; count < pendingMatch.deferredNewBlanks; count++) pendingMatch.newRawRows.push({ text: "", explicit: false });
+          pendingMatch.deferredNewBlanks = 0;
+          pendingMatch.newRawRows.push({ text: raw, explicit: true });
+          continue;
+        }
+        finishPendingMatch();
+      }
+    }
 
     if (trimmed === "" || trimmed === "*** Begin Patch") continue;
-    if (trimmed === "*** End Patch" || trimmed === "*** Abort") break;
+    if (trimmed === "*** End Patch") break;
 
     const header = HEADER_RE.exec(trimmed);
     if (header) {
@@ -121,6 +280,13 @@ function parsePatchSection(input: string): ParsedPatch {
 
     if (CHECK_LSP_RE.test(trimmed)) {
       current.checkLsp = true;
+      continue;
+    }
+    if (ALLOW_SYNTAX_RE.test(trimmed)) {
+      current.allowSyntax = true;
+      continue;
+    }
+    if (ALLOW_PARTIAL_RE.test(trimmed)) {
       continue;
     }
     if (DELETE_FILE_RE.test(trimmed)) {
@@ -141,7 +307,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const anchor = positiveLine(replaceBlock[1], sourceLine);
       const hunk: Hunk = { kind: "block_replace", anchor, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -156,7 +322,54 @@ function parsePatchSection(input: string): ParsedPatch {
       const anchor = positiveLine(insertAfterBlock[1], sourceLine);
       const hunk: Hunk = { kind: "block_insert_after", anchor, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      continue;
+    }
+
+    const insertBeforeBlock = INSERT_BEFORE_BLOCK_RE.exec(trimmed);
+    if (insertBeforeBlock) {
+      const anchor = positiveLine(insertBeforeBlock[1], sourceLine);
+      const hunk: Hunk = { kind: "block_insert_before", anchor, body: [], line: sourceLine };
+      current.hunks.push(hunk);
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      continue;
+    }
+
+    const replaceSymbol = REPLACE_SYMBOL_RE.exec(trimmed);
+    if (replaceSymbol) {
+      const symbol = replaceSymbol[1]!.trim();
+      const hunk: Hunk = { kind: "symbol_replace", symbol, body: [], line: sourceLine };
+      current.hunks.push(hunk);
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      continue;
+    }
+
+    const deleteSymbol = DELETE_SYMBOL_RE.exec(trimmed);
+    if (deleteSymbol) {
+      current.hunks.push({ kind: "symbol_delete", symbol: deleteSymbol[1]!.trim(), line: sourceLine });
+      continue;
+    }
+
+    const insertSymbol = INSERT_SYMBOL_RE.exec(trimmed);
+    if (insertSymbol) {
+      const position = insertSymbol[1]!.toUpperCase() === "BEFORE" ? "before" : "after";
+      const symbol = insertSymbol[2]!.trim();
+      const hunk: Hunk = { kind: "symbol_insert", position, symbol, body: [], line: sourceLine };
+      current.hunks.push(hunk);
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      continue;
+    }
+    if (REPLACE_MATCH_RE.test(trimmed)) {
+      const hunk: Extract<Hunk, { kind: "match_replace" }> = { kind: "match_replace", oldLines: [], body: [], line: sourceLine };
+      current.hunks.push(hunk);
+      pendingMatch = { section: current, hunk, style: "replace_match", phase: "unified", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: 0, deferredOldBlanks: 0, deferredNewBlanks: 0 };
+      continue;
+    }
+
+    if (MATCH_RE.test(trimmed)) {
+      const hunk: Extract<Hunk, { kind: "match_replace" }> = { kind: "match_replace", oldLines: [], body: [], line: sourceLine };
+      current.hunks.push(hunk);
+      pendingMatch = { section: current, hunk, style: "match_with", phase: "match", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: 0, deferredOldBlanks: 0, deferredNewBlanks: 0 };
       continue;
     }
 
@@ -167,7 +380,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const hunk: Hunk = { kind: "replace", start, end, body: [], line: sourceLine };
       validateRange(start, end, sourceLine);
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -186,7 +399,7 @@ function parsePatchSection(input: string): ParsedPatch {
       if (lineNumber < 1) throw new Error(`Line ${sourceLine}: line number must be positive.`);
       const hunk: Hunk = { kind: "insert", position: insertion[1]!.toUpperCase() === "BEFORE" ? "before" : "after", lineNumber, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -194,17 +407,18 @@ function parsePatchSection(input: string): ParsedPatch {
     if (edge) {
       const hunk: Hunk = { kind: "insert", position: edge[1]!.toUpperCase() === "START" ? "head" : "tail", body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
       continue;
     }
 
     if (/^(?:SWAP|DEL|INS(?:\.|\s))/i.test(trimmed)) {
-      throw new Error(`Line ${sourceLine}: SWAP/DEL/INS syntax is not supported. Use the single canonical REPLACE/DELETE/INSERT language, including BLOCK AT only when the hashed structural read certified a block.`);
+      throw new Error(`Line ${sourceLine}: SWAP/DEL/INS syntax is not supported. Use the single canonical REPLACE/DELETE/INSERT language (including BLOCK AT N and SYMBOL <name> on hashed files).`);
     }
-    throw new Error(`Line ${sourceLine}: expected REPLACE [BLOCK AT], DELETE [BLOCK AT|FILE], INSERT BEFORE|AFTER|AT START|AT END|AFTER BLOCK AT, MOVE FILE TO path, or another [PATH#HASH] header.`);
+    throw new Error(`Line ${sourceLine}: expected REPLACE [MATCH|BLOCK AT|SYMBOL], MATCH:, DELETE [BLOCK AT|SYMBOL|FILE], INSERT BEFORE|AFTER|AT START|AT END|BEFORE BLOCK AT|AFTER BLOCK AT|BEFORE SYMBOL|AFTER SYMBOL, MOVE FILE TO path, or another [PATH#HASH] header.`);
   }
 
   finishPending();
+  finishPendingMatch();
   if (sections.length === 0) throw new Error("No [PATH#HASH] edit sections found.");
   for (const section of sections) {
     if (section.fileOperation && section.hunks.length > 0) throw new Error(`Line ${section.fileOperation.line}: ${section.fileOperation.kind === "delete_file" ? "DELETE FILE" : "MOVE FILE TO"} must be the only operation under ${section.path}.`);
@@ -213,20 +427,45 @@ function parsePatchSection(input: string): ParsedPatch {
   return { sections, failures: [] };
 }
 
+const OUTER_FENCE_RE = /^```[^\n]*\n([\s\S]*?)\n```$/;
+
+function stripOuterPatchFence(normalized: string): string {
+  const trimmed = normalized.trim();
+  const match = OUTER_FENCE_RE.exec(trimmed);
+  if (!match) return normalized;
+  if (/^[ \t]*```[ \t]*$/m.test(match[1]!)) return normalized;
+  return match[1]!;
+}
+
 export function parsePatch(input: string): ParsedPatch {
-  const normalized = input.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const normalized = stripOuterPatchFence(input.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n"));
   const lines = normalized.split("\n");
+  // Both terminators end the whole input, so honouring them inside one section
+  // would silently drop everything the caller wrote after them.
+  const abort = lines.findIndex(line => line.trim() === "*** Abort");
+  if (abort >= 0) throw new Error(`Line ${abort + 1}: *** Abort rejects the whole input; nothing was written (a literal row is written +*** Abort).`);
+  const end = lines.findIndex(line => line.trim() === "*** End Patch");
+  const afterEnd = end >= 0 ? lines.findIndex((line, index) => index > end && line.trim() !== "") : -1;
+  if (afterEnd >= 0) throw new Error(`Line ${afterEnd + 1}: *** End Patch at line ${end + 1} must be the last non-blank line; content after it would be dropped unapplied.`);
   const headers: Array<{ index: number; path: string; tag: string }> = [];
   for (let index = 0; index < lines.length; index++) {
     const trimmed = (lines[index] ?? "").trim();
     const header = HEADER_RE.exec(trimmed);
     if (header) headers.push({ index, path: unquotePath(header[1]!.trim()), tag: header[2]!.toUpperCase() });
-    else if (trimmed.startsWith("[")) throw new Error(`Line ${index + 1}: expected [PATH#HASH] with the eight-hex hash copied from read/edit output.`);
+    else if (isAttemptedHeader(trimmed)) throw new Error(`Line ${index + 1}: expected [PATH#HASH] with the eight-hex hash copied from read/edit output (a literal row starting with [ is written +[…).`);
   }
   if (headers.length === 0) return parsePatchSection(normalized);
+  let allowPartial = false;
   for (let index = 0; index < headers[0]!.index; index++) {
     const trimmed = (lines[index] ?? "").trim();
+    if (ALLOW_PARTIAL_RE.test(trimmed)) {
+      allowPartial = true;
+      continue;
+    }
     if (trimmed && trimmed !== "*** Begin Patch") throw new Error(`Line ${index + 1}: input before the first [PATH#HASH] section is not recognized.`);
+  }
+  if (!allowPartial && lines.some(line => ALLOW_PARTIAL_RE.test(line.trim()))) {
+    allowPartial = true;
   }
 
   const sections: PatchSection[] = [];
@@ -247,13 +486,16 @@ export function parsePatch(input: string): ParsedPatch {
       failures.push({ path: header.path, tag: header.tag, headerLine: header.index + 1, inputOrder, message: error instanceof Error ? error.message : String(error) });
     }
   }
-  return { sections, failures };
+  return { sections, failures, ...(allowPartial ? { allowPartial: true } : {}) };
 }
 
-function hunkName(hunk: Extract<Hunk, { body: string[] }>): string {
+function hunkName(hunk: Exclude<Extract<Hunk, { body: string[] }>, { kind: "match_replace" }>): string {
   if (hunk.kind === "replace") return "REPLACE";
   if (hunk.kind === "block_replace") return "REPLACE BLOCK AT";
+  if (hunk.kind === "block_insert_before") return "INSERT BEFORE BLOCK AT";
   if (hunk.kind === "block_insert_after") return "INSERT AFTER BLOCK AT";
+  if (hunk.kind === "symbol_replace") return "REPLACE SYMBOL";
+  if (hunk.kind === "symbol_insert") return hunk.position === "before" ? "INSERT BEFORE SYMBOL" : "INSERT AFTER SYMBOL";
   if (hunk.position === "head") return "INSERT AT START";
   if (hunk.position === "tail") return "INSERT AT END";
   return hunk.position === "before" ? "INSERT BEFORE" : "INSERT AFTER";
@@ -265,7 +507,15 @@ function unquotePath(value: string): string {
 }
 
 function isHeaderOrOperation(line: string): boolean {
-  return HEADER_RE.test(line) || CHECK_LSP_RE.test(line) || DELETE_FILE_RE.test(line) || MOVE_FILE_RE.test(line) || REPLACE_BLOCK_RE.test(line) || DELETE_BLOCK_RE.test(line) || INSERT_AFTER_BLOCK_RE.test(line) || REPLACE_RE.test(line) || DELETE_RE.test(line) || INSERT_ANCHOR_RE.test(line) || INSERT_EDGE_RE.test(line) || line === "*** End Patch" || line === "*** Abort";
+  return HEADER_RE.test(line) || CHECK_LSP_RE.test(line) || ALLOW_SYNTAX_RE.test(line) || ALLOW_PARTIAL_RE.test(line) || DELETE_FILE_RE.test(line) || MOVE_FILE_RE.test(line) || REPLACE_MATCH_RE.test(line) || MATCH_RE.test(line) || REPLACE_BLOCK_RE.test(line) || DELETE_BLOCK_RE.test(line) || INSERT_BEFORE_BLOCK_RE.test(line) || INSERT_AFTER_BLOCK_RE.test(line) || REPLACE_SYMBOL_RE.test(line) || DELETE_SYMBOL_RE.test(line) || INSERT_SYMBOL_RE.test(line) || REPLACE_RE.test(line) || DELETE_RE.test(line) || INSERT_ANCHOR_RE.test(line) || INSERT_EDGE_RE.test(line) || line === "*** End Patch" || line === "*** Abort";
+}
+
+/** A `#` before the first `]` is aimed at a section header (even with trailing
+ * text or no `]`), never literal file text: as a body row it would silently move
+ * the next operations into the previous file. Other bracketed lines
+ * (`[workspace]`, `[link](#anchor)`, `[^1]`) are ordinary TOML/markdown body rows. */
+function isAttemptedHeader(line: string): boolean {
+  return /^\[[^\]]*#/.test(line);
 }
 
 function positiveLine(value: string | undefined, sourceLine: number): number {

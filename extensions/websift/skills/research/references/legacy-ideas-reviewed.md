@@ -7,10 +7,10 @@ This file records which ideas from prior local research notes influenced the cur
 
 Sources considered included:
 
-- `/Users/example/atlas/research/research-methods/workflow/improve-pi-research-workflow/plan/`
-- `/Users/example/atlas/research/research-methods/workflow/improve-pi-research-workflow/passes/2026-05-round-1/`
-- `/Users/example/atlas/research/research-methods/workflow/improve-pi-research-workflow/references/quick-discovery-recipes/`
-- `/Users/example/atlas/research/knowledge-systems/memory-and-context/design-agent-memory-governor/00-meta/`
+- `<previous-research-repo>/research/research-methods/workflow/improve-pi-research-workflow/plan/`
+- `<previous-research-repo>/research/research-methods/workflow/improve-pi-research-workflow/passes/2026-05-round-1/`
+- `<previous-research-repo>/research/research-methods/workflow/improve-pi-research-workflow/references/quick-discovery-recipes/`
+- `<previous-research-repo>/research/knowledge-systems/memory-and-context/design-agent-memory-governor/00-meta/`
 - `~/.pi/.tmp/navigation-tool-research/*`
 - related tool-ecosystem and search-workflow notes under `~/.pi/.tmp/`
 

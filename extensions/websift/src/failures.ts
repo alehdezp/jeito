@@ -46,14 +46,14 @@ export function mapFetchFailure(error: unknown, outerSignal?: AbortSignal): Prov
   return new ProviderError("network", error instanceof Error ? error.message : "Provider request failed");
 }
 
-/** Replace a resolved credential appearing in a mapped failure message with [redacted]. Shared by
- *  adapters whose credential can be echoed back by a transport error (Context7, SkillsMP, Serper).
- *  Not a general sanitizer — it scrubs only the exact known credential string. */
+/** Scrub the resolved credential from both surfaced failure text and recovery advice. */
 export function redactCredential(error: ProviderError, credential?: string): ProviderError {
-  if (credential && error.message.includes(credential)) {
-    return new ProviderError(error.failureClass, error.message.split(credential).join("[redacted]"), error.retryAfterMs, error.advice);
-  }
-  return error;
+  if (!credential) return error;
+  const message = error.message.split(credential).join("[redacted]");
+  const advice = error.advice?.split(credential).join("[redacted]");
+  return message === error.message && advice === error.advice
+    ? error
+    : new ProviderError(error.failureClass, message, error.retryAfterMs, advice);
 }
 
 export function recoveryAdvice(error: ProviderError, provider: string, config: WebConfig, operation?: Operation): RecoveryAdvice {
@@ -71,6 +71,7 @@ function classRecoveryAdvice(error: ProviderError, provider: string, config: Web
     case "rate_limited":
       return { retryable: true, retryAfterMs: error.retryAfterMs, action: error.retryAfterMs === undefined ? "Retry later; if the evidence is time-sensitive, deliberately choose another explicit evidence method." : `Retry after ${Math.ceil(error.retryAfterMs / 1000)} seconds.` };
     case "timeout":
+      if (provider === "tinyfish" && operation === "search") return { retryable: true, action: "TinyFish Search timed out; retry deliberately if still needed, or refine the query. Result count and depth are not public web_search controls." };
       return { retryable: true, action: operation === "fetch" ? "Retry once; a smaller source or cached copy may complete faster." : "Retry once with a smaller result count (search) or faster depth (answer); otherwise deliberately choose another evidence method." };
     case "network":
     case "unavailable":
@@ -80,6 +81,7 @@ function classRecoveryAdvice(error: ProviderError, provider: string, config: Web
     case "not_found":
       return { retryable: false, action: "Verify the source URL or return to discovery for its current canonical location; retrying the same URL unchanged will not help." };
     case "invalid_input": {
+      if (provider === "tinyfish" && operation === "search") return { retryable: false, action: "Use web_search with query (1–2000 characters), optional freshness (hour/day/week/month/year/all), and optional two-letter country code (us/gb/in). No provider, limit, count, or depth parameter." };
       const msg = error.message.toLowerCase();
       if (provider === "serper" && operation === "search" && (msg.includes("limit") || msg.includes("count") || msg.includes("num"))) {
         return { retryable: false, action: "web_search count is fixed at 10 — remove limit/count/num; keep 2–6 distinctive terms and at most one site:, quoted identity, year, or exclusion." };

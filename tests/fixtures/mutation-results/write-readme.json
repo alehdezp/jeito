@@ -1,0 +1,144 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[README.md#0BDA2D45]\nCreated README.md (88 bytes).\nSyntax: no advisory returned (not a complete diagnostic check).\nSupplemental preview follows only when it fits. A hash alone does not authorize unseen source rows.\n\n1:<!--\n2:---\n3:created: 2026-10-05\n4:updated: \"2026-10-05 02Z\"\n5:---\n6:-->\n7:# Project\n8:Body line one."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "README.md",
+    "operation": "create",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 0,
+      "coordinates": [
+       {
+        "start": 7,
+        "end": 8
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": true,
+     "application": "applied",
+     "updated": "inserted",
+     "readmeWrapper": "added",
+     "spans": [
+      {
+       "kind": "readme-wrapper",
+       "start": 1,
+       "end": 1
+      },
+      {
+       "kind": "frontmatter",
+       "start": 2,
+       "end": 5
+      },
+      {
+       "kind": "readme-wrapper",
+       "start": 6,
+       "end": 6
+      }
+     ]
+    },
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     },
+     "after": {
+      "length": 88,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 8,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [],
+       "newRows": [
+        "<!--",
+        "---",
+        "created: 2026-10-05",
+        "updated: \"2026-10-05 02Z\"",
+        "---",
+        "-->",
+        "# Project",
+        "Body line one."
+       ],
+       "attribution": "uncertain"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 7,
+       "text": "# Project"
+      },
+      {
+       "line": 8,
+       "text": "Body line one."
+      }
+     ],
+     "writtenRetained": 2,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 2,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 8,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "hash": "0BDA2D45"
+   }
+  ],
+  "changedPaths": [
+   "README.md"
+  ],
+  "refreshPaths": [
+   "README.md"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

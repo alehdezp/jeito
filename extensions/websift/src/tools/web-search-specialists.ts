@@ -9,6 +9,7 @@ import { detailsForSearch, formatSearch } from "../output.ts";
 import { AdapterRegistry } from "../registry.ts";
 import { runWithFallback } from "../routing.ts";
 import type { Attempt, ExaSearchEnvelope, SearchIntent, SearchResult, SearchResultList, TavilySearchEnvelope, ToolDetails, XSearchEnvelope } from "../types.ts";
+import { SEARCH_OUTPUT_SCHEMA, structuredSearchError, structuredSearchSuccess } from "../structured-output.ts";
 
 const searchTypes = Type.Union([
   Type.Literal("keyword"), Type.Literal("neural"), Type.Literal("auto"), Type.Literal("hybrid"), Type.Literal("fast"),
@@ -21,7 +22,7 @@ const exaParameters = Type.Object({
   searchType: Type.Optional(searchTypes),
   category: Type.Optional(Type.Union([Type.Literal("company"), Type.Literal("publication"), Type.Literal("news"), Type.Literal("personal site"), Type.Literal("financial report"), Type.Literal("people")], { description: "Exa source-category focus, not an exact result-class guarantee. company/people cannot combine with publication bounds or excludeDomains." })),
   publishedWithinDays: Type.Optional(Type.Number({ minimum: 1, description: "Request links published within the last N days unless startPublishedDate is set. Exa documents this as a hard bound, but returned dates still require caller verification." })),
-  startPublishedDate: Type.Optional(Type.String({ description: "Inclusive YYYY-MM-DD publication lower bound. Exa documents this as hard; verify returned publishedAt because a retained call violated it." })),
+  startPublishedDate: Type.Optional(Type.String({ description: "Inclusive YYYY-MM-DD publication lower bound. Exa documents this as hard; verify returned publishedAt on fetched sources." })),
   endPublishedDate: Type.Optional(Type.String({ description: "Inclusive YYYY-MM-DD publication upper bound. Exa documents this as hard; verify returned publishedAt." })),
   includeDomains: Type.Optional(Type.Array(Type.String(), { description: "Only consider these domains." })),
   excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "Provider hard exclusion. Not compatible with company/people categories." })),
@@ -44,13 +45,13 @@ const xParameters = Type.Object({
   toDate: Type.Optional(Type.String({ description: "Inclusive YYYY-MM-DD upper bound." })),
   maxTurns: Type.Optional(Type.Integer({ minimum: 1, description: "Bound Responses API turns; not a direct x_search-call ceiling." })),
   maxOutputTokens: Type.Optional(Type.Integer({ minimum: 1, description: "Bound requested output tokens; not a direct x_search-call ceiling." })),
-  parallelToolCalls: Type.Optional(Type.Boolean({ description: "Allow xAI tool calls in parallel. In one matched narrow task true used 4 x_search calls/14,586 tokens versus false at 1/6,442 and made a window error; prefer false when bounded work and chronology matter. This is task-scoped evidence, not a universal quality ranking." })),
-  enableImageUnderstanding: Type.Optional(Type.Boolean({ description: "Allow image understanding for a genuinely visual claim. One matched pair changed citations/work but not the decision, and returned synthesis rather than inspectable image evidence." })),
+  parallelToolCalls: Type.Optional(Type.Boolean({ description: "Allow xAI tool calls in parallel. Prefer false when bounded work and chronology matter." })),
+  enableImageUnderstanding: Type.Optional(Type.Boolean({ description: "Allow image understanding for a genuinely visual claim; returns synthesis rather than inspectable image evidence." })),
 }, { additionalProperties: false });
 
 const tavilyParameters = Type.Object({
   query: Type.String({ minLength: 1, description: "Search query sent to Tavily basic general search." }),
-  country: Type.Optional(Type.String({ minLength: 1, description: "Full country name used as Tavily's ranking boost. One matched India task added a decision-relevant primary document; treat the control as provisional outside that task shape." })),
+  country: Type.Optional(Type.String({ minLength: 1, description: "Full country name used as Tavily's regional ranking boost." })),
 }, { additionalProperties: false });
 
 type ExaParams = {
@@ -71,10 +72,10 @@ function exactDates(start: string | undefined, end: string | undefined, provider
   if (start && end && start > end) throw new ProviderError("invalid_input", `${provider} start date must not be after end date`);
 }
 
-function failedSearch(toolName: string, provider: "exa" | "xsearch" | "tavily", error: unknown, attempts: Attempt[], config: WebConfig): { content: [{ type: "text"; text: string }]; details: ToolDetails } {
+function failedSearch(toolName: string, provider: "exa" | "xsearch" | "tavily", error: unknown, attempts: Attempt[], config: WebConfig): { content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown; isError: true } {
   const failure = error instanceof ProviderError ? error : new ProviderError("network", error instanceof Error ? error.message : `${provider} search failed`);
   const recovery = recoveryAdvice(failure, provider, config, "search");
-  return { content: [{ type: "text", text: `${toolName} failed: ${failure.failureClass}. ${failure.message}\nFix: ${recovery.action}` }], details: { provider, attempts, sources: [], fallbackOccurred: false, cached: false, warnings: config.warnings, failureClass: failure.failureClass, recovery } };
+  return { isError: true, content: [{ type: "text", text: `${toolName} failed: ${failure.failureClass}. ${failure.message}\nFix: ${recovery.action}` }], details: { provider, attempts, sources: [], fallbackOccurred: false, cached: false, warnings: config.warnings, failureClass: failure.failureClass, recovery }, structuredContent: structuredSearchError(`${failure.failureClass}: ${failure.message}`) };
 }
 
 function effectiveControlsText(provider: "exa" | "xsearch" | "tavily", intent: SearchIntent): string {
@@ -113,7 +114,7 @@ function zeroSearchReceipt(
   routed: { attempts: Attempt[] },
   envelope: { exa?: ExaSearchEnvelope; xsearch?: XSearchEnvelope; tavily?: TavilySearchEnvelope },
   warnings: string[],
-): { content: [{ type: "text"; text: string }]; details: ToolDetails } {
+): { content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown } {
   const action = zeroMutation(provider);
   const adjudication = provider === "exa" ? envelope.exa?.adjudication : undefined;
   const head = adjudication
@@ -135,10 +136,10 @@ function zeroSearchReceipt(
     details.tavily = envelope.tavily;
     if (envelope.tavily.usageCredits !== undefined) details.reportedUsageCredits = envelope.tavily.usageCredits;
   }
-  return { content: [{ type: "text", text }], details };
+  return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess([]) };
 }
 
-async function executeSearch(toolName: string, provider: "exa" | "xsearch" | "tavily", intent: SearchIntent, registry: AdapterRegistry, signal?: AbortSignal): Promise<{ content: [{ type: "text"; text: string }]; details: ToolDetails }> {
+async function executeSearch(toolName: string, provider: "exa" | "xsearch" | "tavily", intent: SearchIntent, registry: AdapterRegistry, signal?: AbortSignal): Promise<{ content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown; isError?: boolean }> {
   const config = loadConfig();
   try {
     const routed = await runWithFallback<SearchResult[]>(registry, intent, config, { signal, timeoutMs: config.limits.timeoutMs, persist() {} });
@@ -164,7 +165,7 @@ async function executeSearch(toolName: string, provider: "exa" | "xsearch" | "ta
       const rejected = verdict.rejected.map((entry) => `${entry.reason} (${entry.count})`).join("; ");
       text += `\n\nExa local adjudication: ${verdict.providerCount} returned, ${verdict.qualifyingCount} qualifying, ${verdict.unverifiableCount} unverifiable${rejected ? `; rejected: ${rejected}` : ""}.`;
     }
-    return { content: [{ type: "text", text }], details };
+    return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess(routed.value) };
   } catch (error) {
     return failedSearch(toolName, provider, error, (error as { attempts?: Attempt[] }).attempts ?? [], config);
   }
@@ -174,14 +175,15 @@ async function executeSearch(toolName: string, provider: "exa" | "xsearch" | "ta
 export function registerWebSearchSpecialists(pi: ExtensionAPI, registry: AdapterRegistry): void {
   pi.registerTool({
     name: "web_search_exa", label: "Exa Search",
-    description: "Try a different retrieval shape on the same question — lexical, semantic or filtered. Use when wording, date, domain or text filter is the miss; both Exa and Tavily can help on the same question — verify by fetching. Pro: `web_search_exa({query: 'Sessa 2604.18580', searchType: 'keyword', includeDomains: ['arxiv.org']})` → leads; advanced modes (neural/hybrid/deep) are expected probes, not upgrades.",
+    description: "Try a different retrieval shape on the same question — lexical, semantic or filtered. Use when wording, date, domain or text filter is the miss; both Exa and Tavily can help on the same question — verify by fetching. Pro: `web_search_exa({query: 'exact paper or library name', searchType: 'keyword', includeDomains: ['arxiv.org']})` → leads; advanced modes (neural/hybrid/deep) are expected probes, not upgrades.",
     promptSnippet: "Use web_search_exa to test a different query shape — keyword for exact identity, neural/hybrid/deep to probe a vocabulary or expansion gap; verify by fetching.",
     promptGuidelines: [`What it is: same question, different retrieval shape. When: lexical missed due to wording, or you need an exact date/domain/text filter or a semantic expansion. Both Exa and Tavily can help — pick the gap you need to test, not a winner. How pro calls it: one identity for keyword, mechanism + artifact for neural/hybrid, one multi-query bundle for deep-lite/deep/deep-reasoning. Advanced combos are expected — use category, publishedWithinDays/start/end, includeDomains/excludeDomains, includeText/excludeText to test a missing class. Evidence: lead-only until web_fetch; fetch survivors and re-query with one changed dimension on miss.`],
     parameters: exaParameters,
+    outputSchema: SEARCH_OUTPUT_SCHEMA,
     renderShell: "self",
     renderCall: renderWebSearchExaCall as any,
     renderResult: renderWebSearchExaResult as any,
-    async execute(_toolCallId, params: ExaParams, signal) {
+    async execute(_toolCallId: string, params: ExaParams, signal: AbortSignal | undefined) {
       try {
         const query = params.query.trim();
         if (!query) throw new ProviderError("invalid_input", "Exa query is blank");
@@ -200,7 +202,7 @@ export function registerWebSearchSpecialists(pi: ExtensionAPI, registry: Adapter
         return failedSearch("web_search_exa", "exa", error, [], loadConfig());
       }
     },
-  });
+  } as any);
 
   pi.registerTool({
     name: "web_search_x", label: "X Search",
@@ -208,28 +210,30 @@ export function registerWebSearchSpecialists(pi: ExtensionAPI, registry: Adapter
     promptSnippet: "Use web_search_x when the X post itself is evidence — event window + handles, verify timestamps.",
     promptGuidelines: [`What it is: first-hand X evidence, not general web truth. When: you need who posted what when. How pro calls it: event-covering window (fromDate/toDate) + allowedHandles or excludedHandles, count limits returned URLs only. Advanced handle/date work is expected — use it to test provenance, not to boost authority. Evidence: synthesis + citations are leads until you open the post; zero citations is no retrieved evidence, not absence; verify timestamps and media directly.`],
     parameters: xParameters,
+    outputSchema: SEARCH_OUTPUT_SCHEMA,
     renderShell: "self",
     renderCall: renderWebSearchXCall as any,
     renderResult: renderWebSearchXResult as any,
-    async execute(_toolCallId, params: XParams, signal) {
+    async execute(_toolCallId: string, params: XParams, signal: AbortSignal | undefined) {
       return executeSearch("web_search_x", "xsearch", {
         operation: "search", query: params.query.trim(), kind: "social", depth: "standard", strategy: "single", provider: "xsearch", fallbackOnExplicit: false,
         count: params.count ?? 10, recency: { from: params.fromDate, to: params.toDate },
         xsearch: { allowedHandles: params.allowedHandles, excludedHandles: params.excludedHandles, maxTurns: params.maxTurns, maxOutputTokens: params.maxOutputTokens, parallelToolCalls: params.parallelToolCalls, enableImageUnderstanding: params.enableImageUnderstanding },
       }, registry, signal);
     },
-  });
+  } as any);
 
   pi.registerTool({
     name: "web_search_tavily", label: "Tavily Search",
-    description: "Try an alternative general lane when you need independent guides or a regional angle the first search missed. Use one focused query + optional full country name; both Serper and Tavily can help — verify after. Pro: `web_search_tavily({query: 'IndiaAI Safety technical guide', country: 'india'})` → leads.",
+    description: "Try an alternative general lane when you need independent guides or a regional angle the first search missed. Use one focused query + optional full country name; choose it for a named evidence gap and verify by fetching. Pro: `web_search_tavily({query: 'IndiaAI Safety technical guide', country: 'india'})` → leads.",
     promptSnippet: "Use web_search_tavily to test an alternative general lane — one focused query + optional country; verify after.",
-    promptGuidelines: [`What it is: same question, alternative general index. When: first lane missed independent guides or a regional source class. Both Serper and Tavily can help — pick the gap, not a winner. How pro calls it: one focused query + full country name only when region matters; basic/general and 10 leads are fixed. Advanced breadth is expected — one focused, well-formed query is the pro move; verify survivors by fetching.`],
+    promptGuidelines: [`What it is: same question, alternative general index. When: first lane missed independent guides or a regional source class. Pick the evidence gap, not a universal provider winner. How pro calls it: one focused query + full country name only when region matters; basic/general and 10 leads are fixed. Advanced breadth is expected — one focused, well-formed query is the pro move; verify survivors by fetching.`],
     parameters: tavilyParameters,
+    outputSchema: SEARCH_OUTPUT_SCHEMA,
     renderShell: "self",
     renderCall: renderWebSearchTavilyCall as any,
     renderResult: renderWebSearchTavilyResult as any,
-    async execute(_toolCallId, params: TavilyParams, signal) {
+    async execute(_toolCallId: string, params: TavilyParams, signal: AbortSignal | undefined) {
       try {
         const query = params.query.trim();
         if (!query) throw new ProviderError("invalid_input", "Tavily query is blank");
@@ -242,5 +246,5 @@ export function registerWebSearchSpecialists(pi: ExtensionAPI, registry: Adapter
         return failedSearch("web_search_tavily", "tavily", error, [], loadConfig());
       }
     },
-  });
+  } as any);
 }

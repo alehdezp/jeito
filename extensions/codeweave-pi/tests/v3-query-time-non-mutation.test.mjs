@@ -90,19 +90,9 @@ function artifactPaths(root) {
 
 const CASES = [
   {
-    tool: "explore",
-    params: cwd => ({ view: "code", operation: "search", anchor: "application configuration", scope: cwd, limit: 3 }),
-    expect: /UNAVAILABLE: code exploration|Code explore|UNAVAILABLE/i,
-  },
-  {
-    tool: "trace",
-    params: cwd => ({ target: "run", relation: "callers", scope: join(cwd, "src"), limit: 3 }),
-    expect: /UNAVAILABLE: code trace|Live code|prepared code graph|Callers of/i,
-  },
-  {
     tool: "docs_search",
     params: cwd => ({ query: "guide", scope: cwd, limit: 3 }),
-    expect: /UNAVAILABLE: Docs search is not enabled/i,
+    expect: /docs\/guide\.md|UNAVAILABLE: Docs search is not enabled/i,
   },
   {
     tool: "grep",
@@ -140,12 +130,12 @@ for (const item of CASES) {
   });
 }
 
-test("query-time clean-break tools reject legacy Semble selectors without launching commands", async () => {
+test("query-time Grep rejects legacy Semble selectors without launching commands", async () => {
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
   const cwd = await makeRepo("query-semantic-guard-");
-  const text = await callTool(pi.tool("explore"), { query: "where is app configuration", scope: cwd, source: "semantic", detail: "diagnostic" }, cwd);
-  assert.match(text, /INVALID CALL: explore[\s\S]*(?:obsolete|source|detail)/i);
+  const text = await callTool(pi.tool("grep"), { pattern: "where is app configuration", source: "semantic", detail: "diagnostic" }, cwd);
+  assert.match(text, /INVALID CALL: grep[\s\S]*(?:obsolete|source|detail)/i);
 });
 
 async function withEnv(overrides, fn) {

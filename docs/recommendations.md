@@ -1,94 +1,110 @@
 ---
 title: "jeito third-party package recommendations and rejection record"
-description: "Independent third-party packages recommended for a personal setup, optional alternatives, and the reasons for each choice."
+description: "Independent third-party packages and skills recommended for the Full Cofounder Stack, optional provider/terminal packs, and the durable rejection record."
 tags: [jeito, recommendations, third-party, catalog, decisions, rejection-record]
 created: 2026-07-28
-updated: "2026-09-23 14Z"
+updated: "2026-12-01"
 status: active
 owns: "Third-party recommendation catalog and rejection record"
 audience: mixed
-related: [README.md, AGENTS.md, THIRD_PARTY_NOTICES.md]
+related: [README.md, AGENTS.md, docs/getting-started.md, THIRD_PARTY_NOTICES.md]
 ---
 
 # jeito third-party recommendations
 
-jeito ships its own first-party extensions for the harness core: web research and catalog discovery (`extensions/websift`), navigation/evidence (`extensions/codeweave-pi`), shell (`extensions/shell`), and prompt enhancement (`extensions/draft-lift`). Third-party packages are recommended only where they fill a gap the first-party suite deliberately does not own.
+`jeito` Core works standalone on stock Pi with any provider and zero third-party packages (see [Install jeito](getting-started.md)). First-party extensions own the harness core: evidence and navigation (`extensions/codeweave-pi`), shell and `codemode` (`extensions/shell`), cache-safe tool discovery (`extensions/tooltap`), web research (`extensions/websift`), prompt enhancement (`extensions/draft-lift`), partner-salience reminders (`extensions/guidepin`), stalled-stream recovery (`extensions/stall-guard`), URL/argument blocking (`extensions/blocklist`), and file search (`extensions/fff-search`).
 
-Every recommendation is an **independent third-party Pi package**. jeito never imports, vendors, patches, re-exports, or republishes their code (see [`../AGENTS.md`](../AGENTS.md) "Recommendation ownership"). Install each with `pi install npm:<name>`; `pi update --extensions` owns updates. Declining any recommendation is a healthy state and produces no warning.
+Every recommendation below is an **independent third-party Pi package or external skill**. `jeito` never imports, vendors, patches, re-exports, or auto-installs third-party code (see [`../AGENTS.md`](../AGENTS.md)). Install only what you want independently (`pi install npm:<name>` or the skill's own install path); `pi update --extensions` owns package updates. Declining any or all recommendations is a healthy state and produces no warning.
 
 ## Selection principles: why this stack and not others
 
-- **First-party owns the core.** websift search/fetch/answer, code navigation, shell compression, skill-catalog discovery, and continuation of a run cut short by a stalled provider stream are built by jeito. Any third-party package duplicating those is rejected as redundant.
-- **Third-party fills the gaps the suite deliberately leaves open:** theming, provider-side cache economy, provider error classification and stall detection, autonomous sub-agents, and inline skill referencing.
-- **Providers are conditional.** Model registries and provider-routing packages are recommended only to users who select that provider — never forced on everyone.
+- **First-party owns the core.** Code navigation, hash-authorized editing, zero-key local BM25F `docs_search`, shell/codemode pipelines, web search/fetch, cache-safe tool routing, and stalled-stream continuation are owned by `jeito`. Third-party packages duplicating those are rejected as redundant.
+- **Third-party fills the gaps the suite deliberately leaves open:** long-session context compression/hygiene, transient provider retry backoff, prompt-cache/context-window visibility, multi-agent orchestration hosts, zero-context external design review, and optional provider/terminal/theme packs.
+- **Providers and hosts are conditional.** Provider kits and terminal-multiplexer tools are recommended only for users running that provider or host — never forced on everyone.
 - **Keep the optional list deliberate.** If we cannot state plainly what a package does and why someone would choose it, leave it out.
 
-## Suggested extras for a full personal setup
+## Core Companion Stack (Full Cofounder Experience)
 
-These packages are separate recommendations. Installing jeito does not install them. Choose and install any you want independently:
+These independent third-party packages and skills pair with `jeito` Core for **Track 2 — Full Cofounder Stack** in [Install jeito](getting-started.md). None are bundled or auto-installed by `jeito`.
 
-| Package | What it does | Why it is recommended |
+| Package / Tool | What it does | Why it is recommended |
 |---|---|---|
-| `@victor-software-house/pi-curated-themes` | A curated collection of Pi color themes. | One maintained theme source ships a good look out of the box. |
-| `pi-theme-picker` | Interactive theme selection UI. | Pairs with curated-themes so users can switch themes without hand-editing settings. |
-| `pi-cache-optimizer` | Improves provider-side KV/prompt cache hit rates: keeps stable system-prompt content at the front, adds an OpenAI-compatible `prompt_cache_key` fallback, warns on proxy cache-routing gaps, and shows footer cache stats. | Direct token-cost and latency savings on every session; low-risk and best-effort. |
-| `@narumitw/pi-retry` | Treats transient provider failures as retryable — empty-detail errors, Codex websocket-limit and explicitly-retryable backend errors, and stalled streams — feeding Pi's built-in retry path. | Makes long sessions resilient to upstream flakes the user cannot control. |
-| `@tintinweb/pi-subagents` | Claude Code-style autonomous sub-agents (`Agent`, `get_subagent_result`, `steer_subagent`): parallel background agents, fleet view, custom agent types, mid-run steering, git-worktree isolation. | First-class parallel/delegated work; the suite does not otherwise provide sub-agents. |
-| `pi-skillrefs` | Adds `$skill` autocomplete in the editor and injects referenced skill bodies as visible turn context. | Makes the skill system usable inline; maintained as an independent external package. |
+| `billion-context` | Adds `compress`, `search_context`, `acp_status`, `decompress`, `acp_read_original_image`, and `[bili]` image downscaling for long-horizon context management. | Pairs directly with `config/APPEND_SYSTEM.md`'s `<!-- section: context-hygiene -->` section and `config/tool.yaml`'s `context-hygiene` group. Install upstream `pi install npm:billion-context` (`https://github.com/ranxianglei/billion-context`), or the prebuilt release `.tgz` from `alehdezp/billion-context` for multi-pane SQLite hardening and extended Gemini gateway compatibility. |
+| `ego-browser` | Live Chromium browser CLI for visual QA, responsive/mobile viewport checks, `page.audit()`, `page.styles()`, `visualDiff`, and `captureStrip` via `codemode`'s `ego.*` bridge. | Detected dynamically by `extensions/shell`: when installed on PATH (or via `JEITO_EGO_BIN`), `codemode` exposes the complete `ego.*` textbook cards and inline screenshot forwarding; when absent on standalone installs, `codemode` replaces those cards with a 2-line optional note (zero nerf when installed, zero noise when absent). |
+| `@monotykamary/pi-retry` | Resilient backoff on transient provider rate limits (`429`) and `5xx` failures without dropping session progress. | Keeps long sessions alive across upstream flakes; replaces older Pi `<1.0` `@narumitw/pi-retry`. |
+| `pi-cache-optimizer` | Improves provider-side KV/prompt cache hit rates, adds OpenAI-compatible `prompt_cache_key` support, warns on proxy cache-routing gaps, and surfaces footer cache stats. | Direct token-cost and latency visibility/savings on every session; low-risk and best-effort. |
+| `pi-context-view` | Inspects active context-window usage and token breakdown inside Pi. | Pairs with `pi-cache-optimizer` and `billion-context` so context pressure is visible before quality degrades. |
+| `OPENROUTER_API_KEY` *(optional env)* | Enables fast `s1.{filter,rank,bool}` System One semantic triage (override model/endpoint via `JEITO_S1_MODEL` / `JEITO_S1_ENDPOINT`). | Completely optional — when unset, `s1.*` falls back cleanly offline and all 9 first-party extensions operate with zero API keys. |
 
-Install individually:
+Install independently as desired:
 
 ```bash
-pi install npm:@victor-software-house/pi-curated-themes
-pi install npm:pi-theme-picker
+pi install npm:billion-context
+pi install npm:@monotykamary/pi-retry
 pi install npm:pi-cache-optimizer
-pi install npm:@narumitw/pi-retry
-pi install npm:@tintinweb/pi-subagents
-pi install npm:pi-skillrefs
+pi install npm:pi-context-view
 ```
 
-## Recommend actively, not auto-installed
+> **Note on `billion-context`:** Install upstream via `pi install npm:billion-context` ([`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context)), or install the prebuilt release tarball (`pi install npm:billion-context@https://github.com/alehdezp/billion-context/releases/download/<tag>/billion-context-<ver>.tgz`) for multi-pane SQLite hardening and extended Gemini gateway compatibility rather than vendoring patches into `jeito`. Set `"compaction": { "enabled": false }` in `~/.pi/agent/settings.json` when `billion-context` is active. If you choose not to install `billion-context`, you may omit `<!-- section: context-hygiene -->` from `~/.pi/agent/APPEND_SYSTEM.md` during `/skill:jeito-setup`.
 
-Genuinely valuable, but a behavior layer the user should opt into rather than have forced.
+### Orchestration Host (pick your environment)
 
-| Package | What it actually does | Why recommend-only |
+Pick the delegation host that matches how you run Pi — do not mix async Herdr background wakeups inside a T3 RPC thread:
+
+- **T3 Code desktop (`mcp__t3-code__delegate_task`):** Works automatically via `tooltap` MCP discovery with no extra Pi package required. Preferred when working inside T3 Code desktop threads with isolated worktrees.
+- **`npm:pi-herdr-agents`:** Terminal-multiplexer subagent panes (`subagent`, `subagent_resume`, `subagent_send`) and managed git worktrees inside Herdr. Preferred for terminal-first multi-agent workflows:
+  ```bash
+  pi install npm:pi-herdr-agents
+  ```
+
+### Zero-Context Design & Implementation Review Skill
+
+- **`google/elephant-goldfish-model` (`egm` skill: `$egm-review` / `$egm-drift-report`):** Independent zero-context adversarial review lenses (`zoom_out`, `inventive_catalyst`, `design_critic`, `implementation_readiness`, `codebase_details`). Recommended in place of any hardcoded in-process diff reviewer so design and implementation audits run with a genuinely clean context and your own chosen models. Install independently:
+  ```bash
+  git clone https://github.com/google/elephant-goldfish-model
+  # Symlink or copy skills/egm-* into ~/.pi/agent/skills/ (or ~/.agents/skills/):
+  ln -s "$PWD/elephant-goldfish-model/skills"/egm-* ~/.pi/agent/skills/
+  ```
+
+### Zero-Bloat JS/TS Runtime & Browser Debugging Companions
+
+When debugging live JS/TS services or browser flows, attach to warm external runtimes instead of keeping a stateful persistent Node REPL inside `codemode`. A persistent Node ESM process pins stale module graphs across edits, masking import/init bugs and leaking state; keeping `codemode` execution ephemeral while attaching read-only/targeted inspectors to the real external debuggee or browser target preserves edit-to-test truth with zero baseline prompt bloat:
+
+| Package / Tool | What it does | Why it is recommended |
 |---|---|---|
-| `@dietrichgebert/ponytail` | Injects the "lazy senior developer / YAGNI ladder" system-prompt layer that biases the agent toward the smallest working change. | Load-bearing for maintainers who want restraint, but it reshapes agent behavior globally — an opinion the user must choose. |
+| `pi-debugger` (`npm:pi-debugger`) | Zero-dependency V8 Inspector + DAP runtime debugger with conditional `debug_probe` breakpoint capture. | Configure as **codemode-only** (`access: codemode` in `tool.yaml`) so it adds **0 baseline prompt tokens** while giving live stack/variable capture on external Node/TS targets without restarting or polluting `codemode` with a stale ESM cache. |
+| `@narumitw/pi-chrome-devtools` (`npm:@narumitw/pi-chrome-devtools`) | Codemode-discoverable Chrome DevTools Protocol (CDP) inspector for live console logs, network requests, and DOM/runtime truth. | Pairs cleanly alongside `ego-browser` when you need raw CDP console/network evidence from a warm external browser target without bloating baseline tool schemas. |
+
+Install independently when needed:
 
 ```bash
-pi install npm:@dietrichgebert/ponytail
+pi install npm:pi-debugger
+pi install npm:@narumitw/pi-chrome-devtools
 ```
 
-## Conditional / provider-specific
+## Optional Provider, Terminal & Theme Packs
 
-Recommend only when the user selects the matching provider. Silent otherwise.
+Install only when matching your provider, terminal, or editor preferences. Silent otherwise.
 
-| Package | What it actually does | Condition |
+| Package / Pack | What it does | Condition |
 |---|---|---|
+| `pi-opencode-go-kit` | Quota-safe rotation and Gemini dispatch for OpenCode Go routes. | User routes models through OpenCode Go. |
+| Herdr idle-pane hibernation | Suspends idle Herdr terminal panes to reclaim resources during long multi-agent sessions. | User runs multi-pane Herdr sessions. |
+| `npm:pi-theme-picker` | Interactive Pi theme selection UI. | User wants interactive theme switching. |
+| `npm:@victor-software-house/pi-curated-themes` | Curated collection of Pi color themes; pairs with `pi-theme-picker`. | User wants a curated theme pack. |
+| `npm:pi-skillrefs` | Adds `$skill` autocomplete in the editor and injects referenced skill bodies as visible turn context. | User wants inline `$skill` expansion. |
 | `pi-alibaba-models` | Registers Alibaba/Qwen model definitions. | User runs an Alibaba/Qwen provider. |
 | `pi-clinepass-provider` | Provider routing through Clinepass. | User routes through Clinepass. |
 | `@estebanforge/pi-glm-tweaks` | Tuning tweaks for GLM models. | User runs GLM models. |
 
-## Development profile (proposed — recommend-only, not default)
+## Opt-in behavior layers & extension authoring
 
-For users authoring Pi extensions, skills, themes, or packages — not for end-users of the harness.
+These are opinionated or specialist packages — opt-in only, never default.
 
-| Package | What it actually does | Why recommend-only |
+| Package | What it does | Why opt-in only |
 |---|---|---|
-| `@gaodes/pi-dev-kit` | Extension-authoring toolkit (MIT fork of `@aliou/pi-dev-kit`). Introspection tools `pi_version`, `pi_docs`, `pi_changelog`, `pi_changelog_versions`, `pi_ext_benchmark`, `loaded_tools`, `detect_package_manager`; the `/tools` command; and the `pi-extension` (12 API reference docs) and `demo-setup` skills. | Useful only when building Pi packages. A typical jeito user never needs it; the suite maintainer keeps it installed locally. |
-
-```bash
-pi install npm:@gaodes/pi-dev-kit
-```
-
-## Open decisions
-
-These are installed on the maintainer host but not yet assigned a final recommendation tier:
-
-| Package | Current understanding | What is needed |
-|---|---|---|
-| `pi-blackhole` | Unknown surface; it appeared in an early `core-workflow` draft. | Confirm what it does before keep/reject. Not documented here as a recommendation yet. |
-| `pi-experiences` | Provides the `agent-experience` habit system (`agent_experience_*` tools) that stores short "When/Do" habits after discussing a pattern. Loaded and active. | Decide default vs recommend-only vs reject. Leaning recommend-only (a behavior layer not everyone wants). |
+| `@dietrichgebert/ponytail` | Injects a "lazy senior developer / YAGNI ladder" system-prompt layer biasing toward minimal changes. | Reshapes agent behavior globally — an opinion the user must explicitly choose. |
+| `@gaodes/pi-dev-kit` | Pi extension-authoring toolkit (`pi_version`, `pi_docs`, `pi_changelog`, `pi_ext_benchmark`, `loaded_tools`, `/tools`, `pi-extension` skill). | Useful only when developing Pi packages/extensions, not for ordinary end-users. |
 
 ## Ignored / rejected packages — do not re-litigate
 
@@ -96,7 +112,9 @@ This is the durable rejection record. Packages below were evaluated and delibera
 
 | Package | Verdict | Reason |
 |---|---|---|
-| `@capyup/pi-exa` | Reject | websift search is owned by first-party `extensions/websift`. Redundant. |
+| `@narumitw/pi-retry` | Superseded | Older Pi `<1.0` retry package; replaced by `@monotykamary/pi-retry` in the Core Companion Stack above. |
+| `@tintinweb/pi-subagents` | Superseded | Replaced by environment-matched orchestration hosts (T3 Code desktop `mcp__t3-code__delegate_task` or `npm:pi-herdr-agents`). |
+| `@capyup/pi-exa` | Reject | Web search is owned by first-party `extensions/websift`. Redundant. |
 | `@weihan28/pi-tavily` | Reject | Same — superseded by `extensions/websift`. |
 | `@aliou/pi-linkup` | Reject | Same — third web-search provider already dropped. |
 | `@pi-lab/xsearch` | Reject | Niche X/Twitter search; not day-to-day. |
@@ -105,11 +123,11 @@ This is the durable rejection record. Packages below were evaluated and delibera
 | `pi-package-search` | Reject | Pi-package discovery is already provided by first-party `web_lookup` in `extensions/websift`. Redundant. |
 | `@juicesharp/rpiv-ask-user-question` | Reject | Overlaps Pi's built-in steering / ask-user flow. |
 | `@juicesharp/rpiv-todo` | Reject | Removed. Note: this provided the `todo` task-list tool; removing it drops that tool. |
-| `@narumitw/pi-goal` | Reject | `/goal` autonomous loop removed (independent of `@narumitw/pi-retry`, which is kept). |
-| `@ogulcancelik/pi-herdr` | Reject | Terminal-multiplexer pane control; not day-to-day for the recommended stack. |
-| `harpy-theme` | Reject | Redundant with the recommended `pi-curated-themes` and `pi-theme-picker` pairing. |
+| `@narumitw/pi-goal` | Reject | `/goal` autonomous loop removed. |
+| `@ogulcancelik/pi-herdr` | Reject | Superseded by `npm:pi-herdr-agents` for users choosing Herdr orchestration. |
+| `harpy-theme` | Reject | Redundant with `pi-curated-themes` and `pi-theme-picker`. |
 | `pi-terminal-theme` | Reject | Same — redundant theme pack. |
 | `@tifan/pi-rename` | Reject | Unneeded; no clear day-to-day role. |
 | `@mrclrchtr/supi-context` | Reject | Unknown surface; no justifiable default role. |
 | `pi-prompt-control` | Reject | Unknown surface; no justifiable default role. |
-| `@diegopetrucci/pi-context-inspector` | Reject | Development-only context debugging; not for end-users. |
+| `@diegopetrucci/pi-context-inspector` | Reject | Development-only context debugging; superseded by `pi-context-view` for end-users. |

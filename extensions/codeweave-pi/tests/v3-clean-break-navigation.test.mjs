@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,7 +8,6 @@ import test from "node:test";
 import jeitoCodeweavePiExtension from "../index.ts";
 import { parseFileBackedLeadsFromJson, runCommand } from "../src/core/navigation-clean.ts";
 import { harnessEnvelope, nativeToolResult } from "../src/core/harness-result.ts";
-import { extensionRuntimePaths, setExtensionRuntimeRootForTests } from "../src/core/owned-runtime.ts";
 
 async function seedR2DocsState(root) {
   await mkdir(join(root, ".pi", "navigation"), { recursive: true });
@@ -43,44 +42,51 @@ async function call(tool, params, cwd) {
   return { text: result.content.map(part => part.type === "text" ? part.text : "").join("\n"), details: result.details };
 }
 
-async function executable(path, content) {
-  await mkdir(join(path, ".."), { recursive: true });
-  await writeFile(path, content);
-  await chmod(path, 0o755);
-  return path;
-}
 
 
 test("public navigation schemas are clean-break only", async () => {
-  const pi = makePi();
-  jeitoCodeweavePiExtension(pi);
-  assert.deepEqual(Object.keys(pi.tool("explore").parameters.properties).sort(), ["anchor", "depth", "kind", "limit", "operation", "page", "query", "scope", "view"]);
-  assert.equal(pi.getAllTools().some(tool => tool.name === "context"), false, "context must not remain as an advertised compatibility alias");
-  assert.equal(pi.events.has("tool_execution_start"), false, "docs no longer uses a tool-cadence scheduler");
-  assert.equal(pi.getAllTools().some(tool => tool.name === "code_context"), false, "unproven synthesis is internal, not public");
-  assert.deepEqual(Object.keys(pi.tool("trace").parameters.properties).sort(), ["limit", "page", "relation", "scope", "target", "targets", "to"]);
-  assert.deepEqual(Object.keys(pi.tool("docs_search").parameters.properties).sort(), ["glob", "limit", "page", "path", "query", "scope"]);
-  const grepSchema = pi.tool("grep").parameters;
-  assert.equal(grepSchema.type, "object", "grep must keep a top-level object schema; a root-level anyOf is rejected with a 400 by DeepSeek/Kimi-class upstreams (e.g. opencode Zen Go)");
-  assert.deepEqual(Object.keys(grepSchema.properties).sort(), ["case", "contextLines", "cursor", "focus", "glob", "output", "paths", "pattern", "query", "syntax", "target", "visibility"]);
-  assert.match(grepSchema.properties.paths.description, /one file\/directory for ranked.*ordered exact targets for matches/is);
-  const focusBranches = grepSchema.properties.focus.anyOf;
-  assert.deepEqual(focusBranches.map(branch => branch.type), ["array", "string", "object"], "focus accepts a string, a string array, or the recovered {target,evidence} object");
-  assert.deepEqual(focusBranches[0].items, { type: "string" });
-  assert.equal(focusBranches[2].properties.target.type, "string");
-  assert.deepEqual(focusBranches[2].properties.evidence.anyOf.map(branch => branch.type), ["array", "string"]);
-  assert.deepEqual(Object.keys(pi.tool("find").parameters.properties).sort(), ["budget", "pattern", "patterns", "scope", "sort", "type", "visibility"]);
+  const prevSplit = process.env.JEITO_SPLIT_REFS;
+  try {
+    // Default split mode (JEITO_SPLIT_REFS !== "0"): clean 11-param occurrence grep + dedicated refs tool
+    delete process.env.JEITO_SPLIT_REFS;
+    const piDefault = makePi();
+    jeitoCodeweavePiExtension(piDefault);
+    assert.equal(piDefault.getAllTools().some(tool => tool.name === "explore" || tool.name === "trace"), false, "retired tools must not register");
+    assert.equal(piDefault.getAllTools().some(tool => tool.name === "refs"), true, "refs registers by default when JEITO_SPLIT_REFS !== '0'");
+    const splitGrepSchema = piDefault.tool("grep").parameters;
+    assert.equal(splitGrepSchema.type, "object", "grep must keep a top-level object schema; a root-level anyOf is rejected with a 400 by DeepSeek/Kimi-class upstreams (e.g. opencode Zen Go)");
+    assert.deepEqual(Object.keys(splitGrepSchema.properties).sort(), ["case", "contextLines", "cursor", "cwd", "expand", "glob", "output", "paths", "pattern", "syntax", "visibility"]);
+    assert.equal(Object.hasOwn(splitGrepSchema.properties, "expect"), false, "grep must not advertise unused expect param");
+    const refsSchema = piDefault.tool("refs").parameters;
+    assert.equal(Object.hasOwn(refsSchema.properties, "expect"), false, "refs must not advertise unused expect param");
+    // Legacy unified mode (JEITO_SPLIT_REFS=0): unified 13-param grep schema, no refs tool
+    process.env.JEITO_SPLIT_REFS = "0";
+    const pi = makePi();
+    jeitoCodeweavePiExtension(pi);
+    assert.equal(pi.getAllTools().some(tool => tool.name === "explore" || tool.name === "trace"), false, "retired tools must not register");
+    assert.equal(pi.getAllTools().some(tool => tool.name === "refs"), false, "refs must not register when JEITO_SPLIT_REFS=0");
+    assert.deepEqual(Object.keys(pi.tool("docs_search").parameters.properties).sort(), ["cwd", "glob", "includeWebCache", "limit", "page", "path", "queries", "query", "scope", "view"]);
+    const grepSchema = pi.tool("grep").parameters;
+    assert.equal(grepSchema.type, "object", "grep must keep a top-level object schema; a root-level anyOf is rejected with a 400 by DeepSeek/Kimi-class upstreams (e.g. opencode Zen Go)");
+    assert.deepEqual(Object.keys(grepSchema.properties).sort(), ["case", "contextLines", "cursor", "cwd", "expand", "focus", "glob", "output", "paths", "pattern", "syntax", "target", "visibility"]);
+    assert.match(grepSchema.properties.paths.description, /one file\/directory for ranked.*ordered exact targets for matches/is);
+    const focusBranches = grepSchema.properties.focus.anyOf;
+    assert.deepEqual(focusBranches.map(branch => branch.type), ["array", "string", "object"], "focus accepts a string, a string array, or the recovered {target,evidence} object");
+    assert.deepEqual(focusBranches[0].items, { type: "string" });
+    assert.equal(focusBranches[2].properties.target.type, "string");
+    assert.deepEqual(focusBranches[2].properties.evidence.anyOf.map(branch => branch.type), ["array", "string"]);
+    assert.deepEqual(Object.keys(pi.tool("find").parameters.properties).sort(), ["budget", "cwd", "pattern", "patterns", "scope", "sort", "type", "visibility"]);
 
-  assert.deepEqual(Object.keys(pi.tool("ls").parameters.properties).sort(), ["budget", "depth", "glob", "path", "sort", "view", "visibility"]);
-  for (const toolName of ["explore", "trace", "docs_search"]) {
-    const properties = pi.tool(toolName).parameters.properties;
-    const obsoleteFields = toolName === "docs_search" ? ["action", "maxTokens", "detail", "source", "mode", "output", "content", "backend", "doc", "ref", "section"] : toolName === "explore" ? ["path", "detail", "source", "output", "content", "backend", "focus"] : ["path", "detail", "source", "mode", "output", "content", "backend"];
-    for (const old of obsoleteFields) assert.equal(Object.hasOwn(properties, old), false, `${toolName} leaked old field ${old}`);
+    assert.deepEqual(Object.keys(pi.tool("ls").parameters.properties).sort(), ["budget", "cwd", "depth", "glob", "path", "sort", "view", "visibility"]);
+    const properties = pi.tool("docs_search").parameters.properties;
+    for (const old of ["action", "maxTokens", "detail", "source", "mode", "output", "content", "backend", "doc", "ref", "section"]) assert.equal(Object.hasOwn(properties, old), false, `docs_search leaked old field ${old}`);
+    assert.equal(Object.hasOwn(grepSchema.properties, "query"), false, "deprecated query is decluttered from exposed grep schema (normalized by prepareArguments/execute)");
+    assert.equal(Object.hasOwn(grepSchema.properties, "kind") || Object.hasOwn(grepSchema.properties, "scope"), false, "grep leaked obsolete public fields");
+    assert.equal(Object.hasOwn(pi.tool("find").parameters.properties, "maxDepth"), false, "find must not preserve scanner maxDepth param");
+  } finally {
+    if (prevSplit === undefined) delete process.env.JEITO_SPLIT_REFS;
+    else process.env.JEITO_SPLIT_REFS = prevSplit;
   }
-  assert.equal(Object.hasOwn(grepSchema.properties, "query"), true, "query remains the documented compatibility spelling of pattern");
-  assert.match(grepSchema.properties.query.description, /Compatibility spelling of pattern/);
-  assert.equal(Object.hasOwn(grepSchema.properties, "kind") || Object.hasOwn(grepSchema.properties, "scope"), false, "grep leaked obsolete public fields");
-  assert.equal(Object.hasOwn(pi.tool("find").parameters.properties, "maxDepth"), false, "find must not preserve scanner maxDepth param");
 });
 
 test("extension wires heavy stop refresh only to session_shutdown", async () => {
@@ -121,10 +127,11 @@ test("session_shutdown honors the host no-setup contract and does not launch sto
   }
 });
 
-test("session_shutdown refresh launches only Graphify at background priority", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-stop-refresh-graphify-only-"));
-  await writeFile(join(root, "package.json"), JSON.stringify({ name: "graphify-only-fixture" }));
+test("session_shutdown refresh schedules only QMD at background priority", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-stop-refresh-qmd-only-"));
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "qmd-only-fixture" }));
   await mkdir(join(root, ".pi", "navigation"), { recursive: true });
+  await writeFile(join(root, ".pi-navigation.json"), JSON.stringify({ version: 1 }));
   const configPath = join(root, "navigation-config.json");
   const perfPath = join(root, "perf.jsonl");
   await writeFile(configPath, JSON.stringify({ version: 1, automation: { mode: "auto-local", autoRefreshOnStop: "enabled-local-only" } }));
@@ -147,7 +154,7 @@ test("session_shutdown refresh launches only Graphify at background priority", a
     const launch = records.find(record => record.kind === "lifecycle_launch" && record.trigger === "stop_refresh");
     assert.ok(launch, JSON.stringify(records, null, 2));
     const backends = launch.args.flatMap((arg, index, args) => arg === "--backend" ? [args[index + 1]] : []);
-    assert.deepEqual(backends, ["graphify"]);
+    assert.deepEqual(backends, ["qmd"]);
     assert.equal(launch.args.includes("--full-stack"), false, "session shutdown must not request full-stack prepare");
     assert.equal(launch.args.includes("--startup-safe"), false, "session shutdown is not session-start prepare");
     if (process.platform === "darwin") {
@@ -236,41 +243,21 @@ test("query-time navigation rejects old fields and fails closed without lexical 
   const cwd = await mkdtemp(join(tmpdir(), "pi-clean-break-"));
   await writeFile(join(cwd, "README.md"), "# Fixture\n");
 
-  assert.match((await call(pi.tool("explore"), { query: "overview", view: "code", path: cwd }, cwd)).text, /INVALID CALL: explore[\s\S]*(?:path|obsolete|unknown field)/i);
-  assert.match((await call(pi.tool("trace"), { target: "x", relation: "callers", source: "graph" }, cwd)).text, /INVALID CALL: trace[\s\S]*(?:source|obsolete|unknown field)/i);
+  assert.match((await call(pi.tool("grep"), { pattern: "overview", view: "code", operation: "search", anchor: "overview" }, cwd)).text, /INVALID CALL: grep[\s\S]*(?:obsolete|unknown field)/i);
   assert.match((await call(pi.tool("docs_search"), { query: "fixture", mode: "multi-source" }, cwd)).text, /INVALID CALL: docs_search[\s\S]*(?:mode|obsolete|unknown field)/i);
 
-  const { text } = await call(pi.tool("explore"), { query: "overview", view: "map", scope: cwd }, cwd);
-  assert.match(text, /UNAVAILABLE: graph map unavailable/);
-  assert.doesNotMatch(text, /README\.md/);
-  assert.match(text, /No query-time setup|no fallback/i);
+  assert.equal(pi.getAllTools().some(tool => tool.name === "explore" || tool.name === "trace"), false);
 });
 
-test("Graphify path/explain uses query-log-disable env and preserves native output", async () => {
+test("Graphify path/explain is refused without reading or altering an existing store", async () => {
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
   const cwd = await mkdtemp(join(tmpdir(), "pi-clean-graph-"));
+  const graph = join(cwd, ".pi", "navigation", "graphify", "graphify-out", "graph.json");
   await mkdir(join(cwd, ".pi", "navigation", "graphify", "graphify-out"), { recursive: true });
-  await mkdir(join(cwd, "src"), { recursive: true });
-  await writeFile(join(cwd, "src", "a.ts"), "export const a = 1;\n");
-  await writeFile(join(cwd, ".pi", "navigation", "graphify", "graphify-out", "graph.json"), "{}\n");
-  const runtime = join(cwd, ".runtime");
-  setExtensionRuntimeRootForTests(runtime);
-  const paths = extensionRuntimePaths();
-  const fakeGraphify = await executable(paths.graphify, `#!/usr/bin/env node\nif (process.env.GRAPHIFY_QUERY_LOG_DISABLE !== '1') { console.error('missing disable'); process.exit(2); }\nconsole.log('native graph output src/a.ts:1-1');\n`);
-  await executable(paths.python, "#!/bin/sh\nexit 0\n");
-  await writeFile(paths.ready, "ready\n");
-  await writeFile(join(cwd, ".pi-navigation.json"), JSON.stringify({ graph: { enabled: true, backend: "Graphify", graphPath: ".pi/navigation/graphify/graphify-out/graph.json", root: "." } }, null, 2));
-
-  try {
-    const { text, details } = await call(pi.tool("trace"), { target: "A", relation: "explain", scope: cwd }, cwd);
-    assert.match(text, /native graph output/);
-    assert.match(text, /src\/a\.ts:1-1/);
-    assert.equal(details.envelope.diagnostics, undefined, "normal result diagnostics must not expose backend debug details");
-    assert.deepEqual(details.envelope.next_actions, [], "normal success envelope must not repeat read-this-next workflow boilerplate");
-  } finally {
-    setExtensionRuntimeRootForTests();
-  }
+  await writeFile(graph, "{}\n");
+  assert.equal(pi.getAllTools().some(tool => tool.name === "trace" || tool.name === "explore"), false);
+  assert.equal(await readFile(graph, "utf8"), "{}\n");
 });
 
 test("retired architecture config cannot resurrect a code graph at query time", async () => {
@@ -281,8 +268,8 @@ test("retired architecture config cannot resurrect a code graph at query time", 
     architecture: { enabled: true, backend: "code-review-graph", indexPath: ".code-review-graph/graph.db", root: "." },
   }, null, 2));
 
-  const { text } = await call(pi.tool("explore"), { view: "code", operation: "search", anchor: "missing graph identity", scope: cwd }, cwd);
-  assert.match(text, /UNAVAILABLE|not available|missing/i);
+  const { text } = await call(pi.tool("grep"), { pattern: "missing graph identity", output: "ranked", paths: cwd }, cwd);
+  assert.doesNotMatch(text, /code-review-graph\/graph\.db.*ready|prepared graph is ready/i);
   assert.equal(existsSync(join(cwd, ".code-review-graph", "graph.db")), false, "query-time must not create/fall back to a default graph");
   assert.equal(existsSync(join(cwd, ".pi", "navigation", "crg", "graph.db")), false, "query-time must not build the intended graph");
 });
@@ -392,7 +379,7 @@ test("pi-nav exact utilities use bundled read-only operations and preserve typed
   const grepOut = await call(pi.tool("grep"), { pattern: "target", syntax: "symbol", paths: cwd }, cwd);
   assert.match(grepOut.text, /Ranked exact search:[\s\S]*export function target/);
   assert.match(grepOut.text, /Live source authority[\s\S]*src\/a\.ts/);
-  const fuzzyOut = await call(pi.tool("grep"), { pattern: "target function", paths: cwd }, cwd);
+  const fuzzyOut = await call(pi.tool("grep"), { pattern: "target function", output: "ranked", paths: cwd }, cwd);
   assert.match(fuzzyOut.text, /Ranked behavior search:[\s\S]*Route: behavior discovery/);
   assert.match(fuzzyOut.text, /# target — src\/a\.ts #[A-F0-9]{8} :1[\s\S]*1: export function target/);
   const literalOut = await call(pi.tool("grep"), { pattern: "context({", syntax: "literal", paths: cwd }, cwd);

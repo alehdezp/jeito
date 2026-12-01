@@ -1,0 +1,89 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[same.txt#A6328AFC]\nUnchanged overwrite same.txt (5 bytes). No content changes; equality at preparation, no write by this call.\nSyntax: no advisory returned (not a complete diagnostic check).\nPreview omitted: comparison complete with no line-level rows; byte facts above. A hash alone does not authorize unseen source rows."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "same.txt",
+    "operation": "write",
+    "effect": "unchanged-at-preparation",
+    "status": "skipped",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "unchanged",
+      "operationLine": 0
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": false,
+     "before": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 5,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 0,
+     "retention": "complete",
+     "groups": [],
+     "writtenRows": [],
+     "writtenRetained": 0,
+     "writtenRetention": "unavailable",
+     "writtenReason": "no-written-rows",
+     "totalGroups": 0,
+     "added": 0,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "hash": "A6328AFC"
+   }
+  ],
+  "changedPaths": [],
+  "refreshPaths": [],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

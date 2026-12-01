@@ -1,11 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import type { NavigationLane } from "./navigation-config.ts";
+import { DANGEROUS_SCAN_ROOT_ERROR, isDangerousScanRoot, type NavigationLane } from "./navigation-config.ts";
 import type { NavigationPreflightReport } from "./navigation-preflight.ts";
 import type { MonorepoMode, NavigationAutomationConfig } from "./navigation-automation-config.ts";
 import { VALUE_EXCLUDE_DIR_NAMES, VALUE_EXCLUDE_PATHS } from "./navigation-value-policy.ts";
-
 export type ScopePlanMode = "auto" | "guided" | "blocked";
 export type ScopePlanConfidence = "high" | "medium" | "low";
 
@@ -47,10 +46,14 @@ export function planNavigationScope(preflight: NavigationPreflightReport, option
   const maxAutoBytes = options.maxAutoBytes ?? options.config?.scoping.maxAutoBytes ?? 1_000_000_000;
   const monorepoMode = options.monorepoMode ?? options.config?.scoping.monorepoMode ?? "ask-or-infer-from-query";
 
+  if (isDangerousScanRoot(preflight.root) && explicitInclude.length === 0 && !requestedScopeRelativeToRoot(preflight)) {
+    const mergedBlockers = unique([...blockers, DANGEROUS_SCAN_ROOT_ERROR]);
+    return plan({ preflight, selectedScopes: preflight.recommendedScopes, excluded, confidence: "low", mode: "blocked", reason: DANGEROUS_SCAN_ROOT_ERROR, warnings, blockers: mergedBlockers });
+  }
+
   if (blockers.length > 0) {
     return plan({ preflight, selectedScopes: explicitInclude.length ? explicitInclude : preflight.recommendedScopes, excluded, confidence: "low", mode: "blocked", reason: blockers[0], warnings, blockers });
   }
-
   const requestedRel = requestedScopeRelativeToRoot(preflight);
   if (explicitInclude.length > 0) {
     const requestedOutsideOverride = requestedRel && !scopeCoveredByAny(requestedRel, explicitInclude);

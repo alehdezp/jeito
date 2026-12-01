@@ -81,7 +81,7 @@ function validateGlobalConfig(loaded, env) {
   const errors = [];
   const warnings = [];
   const providerChecks = [];
-  for (const [capability, provider] of [["embedding", config.providers.defaultEmbeddingProvider], ["llm", config.providers.defaultLLMProvider]]) {
+  for (const [capability, provider] of [["embedding", config.providers.defaultEmbeddingProvider]]) {
     if (!provider) continue;
     const decision = decideProviderPolicy({ config, provider, capability, env, requireEnv: true });
     providerChecks.push({

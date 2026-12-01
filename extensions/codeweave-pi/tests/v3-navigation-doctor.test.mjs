@@ -20,12 +20,12 @@ test("navigation doctor detects project root and clean-break lanes", async () =>
   assert.equal(detectProjectRoot(join(root, "src", "nested")), root);
   const report = inspectNavigation(join(root, "src", "nested"), { env: { PATH: "" } });
   assert.equal(report.root, root);
-  for (const lane of ["docs", "graph"]) assert.ok(report.lanes.some(item => item.name === lane), lane);
+  assert.deepEqual(report.lanes.map(item => item.name), ["docs"]);
   assert.equal(report.lanes.some(item => item.name === "semantic" || item.name === "codanna"), false);
   assert.equal(report.lanes.some(item => item.name === "tilth"), false);
 });
 
-test("navigation doctor distinguishes stale configured commands from current extension-owned commands", async () => {
+test("navigation doctor diagnoses and ignores retired graph configuration without probing a command", async () => {
   const root = await fixture();
   await writeFile(join(root, "package.json"), JSON.stringify({ name: "moved-runtime" }));
   const staleGraph = join(root, "old-install", "graphify");
@@ -33,11 +33,8 @@ test("navigation doctor distinguishes stale configured commands from current ext
     graph: { enabled: false, command: staleGraph },
   }));
   const report = inspectNavigation(root, { env: { ...process.env } });
-  const graph = report.lanes.find(lane => lane.name === "graph");
-  assert.equal(graph.commandIdentity.configured, staleGraph);
-  assert.notEqual(graph.commandIdentity.effective, staleGraph);
-  assert.equal(graph.commandIdentity.staleConfiguredIgnored, true);
-  assert.ok(report.warnings.some(warning => /stale configured graph command.*ignored/i.test(warning)));
+  assert.equal(report.lanes.some(lane => lane.name === "graph"), false);
+  assert.ok(report.warnings.some(warning => /Graphify.*retired/.test(warning)));
 });
 
 
@@ -101,7 +98,7 @@ test("navigation doctor does not warn when parent and child configs point at the
   assert.ok(!report.warnings.some(warning => /nested navigation config/.test(warning)), JSON.stringify(report.warnings));
 });
 
-test("navigation doctor preserves Graphify quality evidence while legacy identity remains warming", async () => {
+test("navigation doctor leaves retired Graphify quality evidence in existing state, not a live lane", async () => {
   const root = await fixture();
   await writeFile(join(root, "package.json"), JSON.stringify({ name: "graph-quality" }));
   await mkdir(join(root, ".pi", "navigation", "graphify", "graphify-out"), { recursive: true });
@@ -115,12 +112,8 @@ test("navigation doctor preserves Graphify quality evidence while legacy identit
   } }));
 
   const report = inspectNavigation(root, { env: { PATH: "" }, now });
-  const graph = report.lanes.find(lane => lane.name === "graph");
-
-  assert.equal(graph.status, "warming", JSON.stringify(graph));
-  assert.equal(graph.semanticExtractionObserved, true);
-  assert.equal(graph.semanticAnswerQualityCertified, false);
-  assert.equal(graph.semanticQuality, "semantic_extraction_observed_answer_quality_uncertified");
+  assert.equal(report.lanes.some(lane => lane.name === "graph"), false);
+  assert.ok(report.warnings.some(warning => /Graphify.*retired/.test(warning)));
 });
 
 test("navigation doctor still warns when parent config would supply a missing local lane", async () => {
@@ -147,7 +140,7 @@ test("navigation doctor reports legacy navigation state without treating it read
 
   assert.ok(report.warnings.some(warning => /legacy navigation state .*\.pi\/navigation-state\.json/.test(warning)), JSON.stringify(report.warnings));
   assert.ok(report.next_actions.some(action => /not used as a ready lane.*canonical/.test(action)), JSON.stringify(report.next_actions));
-  assert.deepEqual(report.lanes.map(lane => lane.name), ["docs", "graph"]);
+  assert.deepEqual(report.lanes.map(lane => lane.name), ["docs"]);
 });
 
 test("navigation doctor reports obsolete Tilth config/state once and reports bundled pi-nav separately", async () => {
@@ -160,7 +153,7 @@ test("navigation doctor reports obsolete Tilth config/state once and reports bun
   const report = inspectNavigation(root, { env: { PATH: "" } });
   const obsolete = report.warnings.filter(warning => /obsolete per-project tilth config\/state/i.test(warning));
   assert.equal(obsolete.length, 1, JSON.stringify(report.warnings));
-  assert.deepEqual(report.lanes.map(lane => lane.name), ["docs", "graph"]);
+  assert.deepEqual(report.lanes.map(lane => lane.name), ["docs"]);
   assert.equal(report.tools.pi_nav.available, true, JSON.stringify(report.tools.pi_nav));
   assert.match(report.tools.pi_nav.addon, /pi_nav\.(?:darwin|linux)-(?:arm64|x64)\.node$/);
 });
@@ -177,7 +170,7 @@ test("navigation doctor writes safe clean-break config/state skeleton", async ()
   assert.equal(config.docs.backend, "qmd");
   assert.equal(config.docs.queryTransport, undefined);
   assert.equal(config.docs.command, undefined);
-  assert.equal(config.graph.enabled, false);
+  assert.equal(config.graph, undefined);
   assert.equal(config.semantic, undefined);
   assert.equal(config.codanna, undefined);
 });

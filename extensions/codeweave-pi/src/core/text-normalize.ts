@@ -35,7 +35,7 @@ export function splitLogicalLines(text: string): { lines: string[]; trailingNewl
 
 export function joinLogicalLines(lines: string[], trailingNewline: boolean): string {
   const body = lines.join("\n");
-  return trailingNewline ? `${body}\n` : body;
+  return trailingNewline && lines.length > 0 ? `${body}\n` : body;
 }
 
 export function assertTextLike(path: string, text: string): void {

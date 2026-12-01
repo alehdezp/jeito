@@ -23,6 +23,8 @@ export interface SearchResult {
   publishedAt?: string;
   score?: number;
   sourceType?: string;
+  tinyfish?: TinyFishEnvelope;
+  tinyfishResult?: Record<string, unknown>;
   serper?: SerperEnvelope;
   exa?: ExaSearchEnvelope;
   tavily?: TavilySearchEnvelope;
@@ -31,6 +33,7 @@ export interface SearchResult {
 
 /** Search rows plus provider metadata that must survive even when a valid search returns zero rows. */
 export type SearchResultList = SearchResult[] & {
+  tinyfish?: TinyFishEnvelope;
   serper?: SerperEnvelope;
   exa?: ExaSearchEnvelope;
   xsearch?: XSearchEnvelope;
@@ -62,6 +65,30 @@ export interface RecoveryAdvice {
   retryAfterMs?: number;
 }
 
+/** Rescue interpretation receipt, separate from fetched source evidence and extraction attempts. */
+export interface GenerationReceipt {
+  kind: "automatic_rescue";
+  trigger: "no_quality_match" | "weak_match";
+  provider: "openrouter";
+  model: string;
+  status: "ok" | "failed" | "skipped";
+  input: {
+    kind: "cached_snapshot";
+    url: string;
+    retainedContentHash: string;
+    sameSnapshot: true;
+    unitCount: number;
+    chunksSent: number;
+    cacheHits: number;
+    unitsSkipped: number;
+  };
+  durationMs: number;
+  failureClass?: FailureClass;
+  usage: { inputTokens: number; outputTokens: number; totalTokens: number } | null;
+  reportedCostUsd: number | null;
+  outputEstimatedTokens?: number;
+}
+
 export interface ToolDetails {
   provider: string;
   attempts: Attempt[];
@@ -72,7 +99,16 @@ export interface ToolDetails {
   recovery?: RecoveryAdvice;
   results?: SearchResult[];
   derivedCalls?: number;
+  generations?: GenerationReceipt[];
+  completions?: Array<{ kind: "crawl" | "llm_answer"; id: string; status: string; text: string }>;
   [key: string]: unknown;
+}
+
+export interface TinyFishEnvelope {
+  effective: { query: string; limit: number; page: 0; domainType: "web"; location?: string; recencyMinutes?: number };
+  /** Native top-level response; native rows are retained in SearchResult.tinyfishResult. */
+  native: Record<string, unknown>;
+  warnings: string[];
 }
 
 export interface ExaSearchEnvelope {
@@ -361,8 +397,15 @@ export type XSearchUsage = {
 
 /** Raw xAI Responses API shape (loose — fields optional until asserted). Internal validation target
  *  for one x_search call; see docs/upstreams/xsearch.md. */
+export type XSearchAnnotation = {
+  url?: string;
+  start_index?: number;
+  end_index?: number;
+  title?: string;
+};
+
 export type XSearchResponse = {
-  output?: Array<{ content?: Array<{ text?: string; annotations?: Array<{ url?: string }> }> }>;
+  output?: Array<{ content?: Array<{ text?: string; annotations?: XSearchAnnotation[] }> }>;
   citations?: string[];
   usage?: {
     input_tokens?: number;
@@ -442,6 +485,7 @@ export interface SearchIntent {
   tavily?: TavilySearchControls;
   xsearch?: XSearchPublicOptions;
   serper?: SerperPublicOptions;
+  tinyfish?: { country?: string; recencyMinutes?: number };
 }
 
 export interface FetchIntent {

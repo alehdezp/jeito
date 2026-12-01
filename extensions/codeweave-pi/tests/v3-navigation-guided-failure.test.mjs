@@ -6,12 +6,12 @@ import { laneUnavailableText, unavailableResult } from "../src/core/navigation-c
 const graphReadiness = { lane: "graph", ok: false, reason: "graph artifact missing", command: undefined };
 const crgReadiness = { lane: "crg", ok: false, reason: "no code graph", command: undefined };
 
-test("F6: graph-lane unavailable message gives automatic-mode deployment diagnostics", () => {
+test("retired graph-lane unavailable message refuses repair or provider work", () => {
   const text = laneUnavailableText("graph map", graphReadiness);
   assert.match(text, /UNAVAILABLE: graph map unavailable/);
-  assert.match(text, /Automatic mode schedules safe graph preparation\/refresh/);
-  assert.match(text, /navigation-prepare-err\.log/);
-  assert.match(text, /nav:doctor/);
+  assert.match(text, /Graphify graph maps are retired/);
+  assert.match(text, /no graph provisioning, refresh, provider call, replacement, or repair/i);
+  assert.doesNotMatch(text, /Automatic mode schedules safe graph|navigation-prepare-err/);
 });
 
 test("F6: non-graph lane keeps the prepare/repair guidance, not the build-graph note", () => {
@@ -21,11 +21,12 @@ test("F6: non-graph lane keeps the prepare/repair guidance, not the build-graph 
   assert.match(text, /navigation-setup to prepare the missing lane/);
 });
 
-test("F6: unavailableResult envelope next_actions are graph-specific for graph lanes", () => {
+test("retired graph next actions do not recommend setup or refresh", () => {
   const r = unavailableResult("graph trace", graphReadiness);
   const actions = r.details?.envelope?.next_actions ?? [];
   assert.ok(Array.isArray(actions) && actions.length > 0);
-  assert.ok(actions.some((a) => /nav:doctor/.test(a)), JSON.stringify(actions));
+  assert.ok(actions.some((a) => /retired/.test(a)));
+  assert.equal(actions.some((a) => /nav:doctor|navigation-setup|run .*refresh/.test(a)), false);
 });
 
 test("F6: unavailableResult still reports no mutation/fallback occurred", () => {

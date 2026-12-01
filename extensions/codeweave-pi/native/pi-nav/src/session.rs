@@ -354,6 +354,7 @@ impl Session {
         self.cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).and_then(|record| record.ranked.clone())
     }
 
+#[cfg(any(feature = "napi-addon", test))]
     pub(crate) fn cursor_owner_data(&self, id: &str) -> Value {
         let cursors = self.cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut data = serde_json::json!({"ownsCursor":cursors.contains_key(id)});
@@ -368,6 +369,7 @@ impl Session {
 
     /// Routing only: expiration and source validation still belong to `get_cursor`
     /// and `matches::execute`. Looking for an owner must not evict or remove files.
+#[cfg(test)]
     pub(crate) fn contains_cursor(&self, id: &str) -> bool {
         self.cursors
             .lock()

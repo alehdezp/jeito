@@ -59,7 +59,7 @@ pub(crate) fn tool_symbol_range_output(
             return Ok(ToolOutput::complete(
                 "pi_nav_symbol_range",
                 format!(
-                    "{} {raw_path}:{}:[{}-{}]",
+                    "{} {raw_path}:{}:[{}..{}]",
                     scope.kind, line, scope.start, scope.end
                 ),
                 data,
@@ -142,7 +142,7 @@ pub(crate) fn tool_symbol_range_output(
         crate::search::scope::SymbolLookup::Found(found) => {
             let doc_line = found.doc.as_deref().and_then(first_doc_line);
             let text = format!(
-                "{} {raw_path}:{}:[{}-{}]{}{}",
+                "{} {raw_path}:{}:[{}..{}]{}{}",
                 found
                     .signature
                     .clone()
@@ -180,6 +180,7 @@ pub(crate) fn tool_symbol_range_output(
 }
 
 /// A name lookup within supplied bytes, not a current-file verification.
+#[cfg(feature = "napi-addon")]
 pub(crate) fn captured_symbol_projection(args: &Value, path: &str, text: &str) -> Result<Value, String> {
     use crate::search::scope::{lookup_in_entries, SymbolLookup};
     let name = args["name"].as_str().filter(|name| !name.is_empty() && name.len() <= 4096)
@@ -375,7 +376,7 @@ mod tests {
         assert_eq!(data.get("bodyStart").and_then(Value::as_u64), Some(1));
         assert_eq!(data.get("bodyEnd").and_then(Value::as_u64), Some(3));
         assert!(
-            out.text.contains(":[1-3]"),
+            out.text.contains(":[1..3]"),
             "text carries block range: {}",
             out.text
         );

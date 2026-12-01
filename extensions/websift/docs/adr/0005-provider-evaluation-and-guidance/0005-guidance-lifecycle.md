@@ -3,7 +3,7 @@ title: "ADR 5.5 — Tool schema, research skills, and APPEND guidance lifecycle"
 description: "Records authority and migration for Pi tool definitions, first-use hooks, provider-expanded guidance, mini-research W1/W2, research W3/W4, cross-tool APPEND routing, apprenticeship evidence, and the APPEND decision ledger."
 tags: [jeito-websift, adr, tool-schema, first-use-hooks, mini-research, research-skill, append]
 created: 2026-07-28
-updated: 2026-08-04
+updated: "2026-09-30 12Z"
 status: active
 adr_id: ADR-005.005
 adr_type: child
@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Provider/research guidance lifecycle, W1/W2, W3/W4, first-use hooks, cross-tool APPEND routing, and recommendation evolution"
 audience: contributor
 parent: docs/adr/0005-provider-evaluation-and-guidance/README.md
@@ -25,7 +25,7 @@ related: [docs/WORK-PLAN.md, docs/adr/0005-provider-evaluation-and-guidance/0004
 
 This micro-decision inherits its objective and settled constraints from [ADR-005 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. Extension-owned skills, tool-local first-use guidance, scenario-bounded provider guidance, and package-resource proof are implemented; restarted-process identity after the 2026-08-04 collision repair remains open.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. Extension-owned skills, tool-local first-use guidance, scenario-bounded provider guidance, and package-resource proof are implemented; restarted-process identity after the 2026-08-04 collision repair remains open.
 
 ## Authority by layer
 
@@ -33,7 +33,7 @@ This micro-decision inherits its objective and settled constraints from [ADR-005
 - **Focused execution:** whether jeito maps and represents that contract correctly.
 - **Focused comparative execution:** which provider/mode performs better for a named task under a recorded version and cost.
 - **Registered Pi tool definition:** the role and evidence boundary in `description`, exact field contracts in parameter descriptions, one high-attention `promptSnippet`, and one coherent `promptGuidelines` string containing the complete ordinary-use flow. [ADR-001.005](../0001-product-and-evidence/0005-tool-local-agent-guidance.md) owns this stack-wide boundary.
-- **`mini-research`:** bounded W1/W2 source work using the four startup-active websift tools; it escalates instead of loading lazy specialists merely for breadth.
+- **`mini-research`:** contained W1/W2 source work using the same adaptive loop as research; it may use a relevant specialist without automatic escalation or call quotas.
 - **`research`:** consequential W3/W4 method, lane selection, exact-name activation of one decision-relevant provider specialist, rejection memory, source verification, compact state, and closure.
 - **APPEND:** stable cross-tool evidence rights, external-evidence routing, and the activation boundary between ordinary calls, W1/W2 mini-research, and W3/W4 `$research`; never the owner of operation-level tool usage.
 - **First-use hooks and provider-expanded guidance:** concise situational help after the live schema exists and accepted apprenticeship evidence plus interactive owner review establishes what should be taught; never an inferred provider manual or automatic winner announcement.
@@ -43,10 +43,7 @@ No lower layer may manufacture a claim owned by a higher one. Provider documenta
 
 ## Canonical skill ownership and migration
 
-The current source to preserve and challenge is
-`/Users/example/.pi/agent/skills/research/`. It owns the historical W0–W4 router,
-provider playbook, evidence rights, rejection loop, and G0–G5 closure behavior used by
-the previous extensions.
+The historical migration baseline was `~/.pi/agent/skills/research/`, including its W0–W4 router, provider playbook, evidence rights, rejection loop, and G0–G5 closure. It is preserved provenance, not the current runtime owner.
 
 The final source-controlled owners are:
 
@@ -62,26 +59,25 @@ not fork provider recommendations or evidence rules into a second independent co
 `research` owns W3/W4 and the shared reference corpus. Both ship from the web extension
 and evolve in the same provider/apprenticeship slice.
 
-Migration used stage-copy-verify, then an explicitly approved cutover. The complete source and candidate were compared under `.tmp/web-research-skill-migration/`, outside package discovery. After approval, the global owner moved to `/Users/example/.pi/agent/.skill_backups/research-pre-jeito-20260731`, and the verified `research` plus `mini-research` candidates moved into the final paths above. The websift manifest recursively collects `./skills`; the aggregate recursively collects `./extensions/*/skills`.
+Migration used stage-copy-verify, then an explicitly approved cutover. The complete source and candidate were compared under `.tmp/web-research-skill-migration/`, outside package discovery. After approval, the global owner moved to `~/.pi/agent/.skill_backups/research-pre-jeito-20260731`, and the verified `research` plus `mini-research` candidates moved into the final paths above. The websift manifest recursively collects `./skills`; the aggregate recursively collects `./extensions/*/skills`.
 
 Pi skill loading makes duplicate ownership a concrete risk: `dist/core/skills.js::loadSkills` keeps the first skill for a name. The 2026-07-31 cutover removed the old `~/.pi/agent/skills/research` owner and proved the package skills after restart. A separate generic `~/.agents/skills/research` later shadowed the package on a 2026-08-04 reload; it was renamed to manual-only `background-research`, leaving `extensions/websift/skills/research` as the only load-eligible `research`. Current parser and package-resource proof passes; another Pi restart must confirm live owner selection. Rollback of the original cutover remains the preserved backup procedure, not simultaneous registration.
 
-## Research depth boundary
+## Research depth boundary — owner refinement, 2026-09-30
 
-- **W0 known source:** fetch/read the known source directly; no skill ceremony.
-- **W1 fact check:** one current authoritative source, fetched and checked against the exact claim.
-- **W2 mini-research:** normally two or three independent source checks, primary-source fetching for the consequential claim, one contradiction check, and explicit limits. No Atlas folder unless the work becomes resumable or consequential.
-- **W3 structured decision:** eligibility contract, mini-ledger, scoped warrants, adversarial checks, and primary-source verification.
-- **W4 deep investigation:** multiple required lanes, compact durable state, criticism/provenance checks, rejection mutation, evidence debt, and G0–G5 closure.
+- **W0 known source:** read it directly.
+- **W1/W2 contained work:** targeted discovery and source reading for a small set of questions, normally stateless.
+- **W3/W4 investigation:** consequential comparisons, conflicts, and dependent uncertainties; deeper source, failure, provenance, and applicability checks as needed.
 
-Escalate from `mini-research` to `$research` when sources conflict, the user asks for
-best/superior/current comparative judgment, the decision affects architecture, money,
-security, law, or strategy, social/frontier evidence is consequential, or a central
-claim remains a provider summary rather than fetched primary evidence.
+The owner approved replacing exhaustive query/provider quotas and keyword-triggered escalation with an adaptive set of unresolved questions. Every meaningful result updates that set; the next action targets evidence that could change the answer. A relevant specialist or persistence alone does not change depth.
+
+One authoritative source can establish its documented contract; broader or contested claims may need independent evidence. Source lineage and method determine independence, not domain or provider counts. Exact-fit constraints remain binding. Stop answered work when consequential questions are resolved; report a scoped no-winner without claiming global absence. A material inaccessible question remains incomplete or blocked.
+
+No central APPEND or host-default mutation is part of this refinement. The skill and tool-local changes are source-implemented; typecheck passed, but live Pi research behavior and provider calls were not evaluated.
 
 ## Previous guidance is an apprenticeship baseline
 
-Retain these current hypotheses until challenged:
+These historical baseline hypotheses are retained as provenance, not public call instructions. Current tool schemas and accepted provider decisions govern callable operations:
 
 - lexical/Google-style search for exact names, official pages, dates, criticism, and provenance;
 - Exa semantic/hybrid search for unfamiliar vocabulary and adjacent fields;
@@ -100,9 +96,9 @@ recommendation rather than disappearing.
 
 ## Phase 1 audit: historical guidance inventory
 
-The global research skill (`/Users/example/.pi/agent/skills/research/`) and the Atlas
+The global research skill (`~/.pi/agent/skills/research/`) and the Atlas
 architecture investigation
-(`/Users/example/atlas/research/pi-systems/tool-runtime/design-owned-web-retrieval-stack/`)
+(`<local-atlas>/research/pi-systems/tool-runtime/design-owned-web-retrieval-stack/`)
 were audited for consequential recommendations. Each carries a stable `HG-<LANE>-NN`
 identifier. Provider-comparative and operational hypotheses appear in
 [ADR 5.2](0002-provider-contract-baseline.md) with contract relationship and in
@@ -136,9 +132,9 @@ Pi schema routing controls and the ADR routing architecture.
 
 Later owner: shared research reference.
 
-### Skill-collision status (verified)
+### Historical skill-collision probe (before the July 31 cutover)
 
-No `extensions/websift/skills/research/SKILL.md` exists. Pi's `loadSkills` keeps the first
+At that probe date, no `extensions/websift/skills/research/SKILL.md` existed. Pi's `loadSkills` keeps the first
 skill for a name and emits a collision diagnostic for the later path. A focused probe
 retained the global `research` owner and rejected the second path. The extension-owned
 `research` owner waits for the explicit stopped-process cutover gate (Phase 6).
@@ -174,7 +170,7 @@ After an accepted contract or apprenticeship decision:
 6. preserve the replaced recommendation and reason in the apprenticeship ADR decision history;
 7. add multi-provider and repeated-query examples only after the live schema lands;
 8. keep rejection mutation, primary-source fetching, and closure independent of provider rankings.
-9. update first-use hooks and provider-expanded guidance only after the current contract, conformance, focused evidence, and interactive `alehdezp` selection agree; keep the universal APPEND route separate.
+9. update first-use hooks and provider-expanded guidance only after the current contract, conformance, focused evidence, and interactive `apadron` selection agree; keep the universal APPEND route separate.
 
 Every provider/tool exercise that can change guidance must leave durable evidence in
 this extension: contracts in `docs/upstreams/`, apprenticeship method/results/decisions in
@@ -198,7 +194,7 @@ APPEND may retain only the stable cross-tool routing needed before a particular 
 - search, answer, and catalog results are leads;
 - fetch surviving primary sources before recommendation-driving claims;
 - route discovery, known-source retrieval, versioned docs/catalogs, and bounded synthesis to their owning active tools;
-- use `mini-research` for bounded W1/W2 source work and `$research` for W3/W4 hard, current, comparative, social, multi-constraint, or consequential investigation.
+- route contained source work to `mini-research` and broader consequential investigation to `$research` according to the current research-depth boundary. The September 30 refinement did not edit APPEND; any wording reconciliation remains a separate prompt change.
 
 APPEND must not teach websift fields, call construction, adaptive page flow, cache reuse, provider tactics, or operation-level recovery. [ADR-001.005](../0001-product-and-evidence/0005-tool-local-agent-guidance.md) assigns that complete ordinary-use guidance to each registered tool's description, parameter descriptions, prompt snippet, and single coherent guideline string. Skills retain research method and deeper provider recipes; project documentation records architecture and current behavior rather than acting as a parallel runtime prompt.
 
@@ -223,10 +219,12 @@ The preserved migration backup and source manifests prove the historical method:
 
 ## History
 
+- 2026-09-30: owner-approved adaptive research refinement implemented in skills, shared references, and ordinary search/fetch guidance. Effective Serper freshness is now included in model-visible receipts. Fixed query/provider minima and mandatory reading receipts were removed; public parameters, past-month default, provider exposure/billing, APPEND, and host configuration were preserved. Typecheck passed; live agent research behavior remains unverified.
+
 - 2026-07-28: Preserved the existing decision while moving it into the numbered master/child ADR hierarchy.
 - 2026-07-28: Verified the duplicate `research` name behavior against current Pi loading: the first path wins and the later owner is rejected with a collision diagnostic.
 - 2026-07-31: added first-use hooks and provider-expanded guidance as post-contract, post-conformance, post-apprenticeship, interactive-owner rollout surfaces; no trigger or provider recommendation was selected.
 - 2026-07-31: after explicit owner approval, completed the disk cutover to package-owned `research` and `mini-research`, moved the original global tree to the rollback path, and verified parser/resource identity.
-- 2026-07-31: `alehdezp` reloaded Pi and confirmed both package-owned skills are present and working, closing restarted-process identity verification.
+- 2026-07-31: `apadron` reloaded Pi and confirmed both package-owned skills are present and working, closing restarted-process identity verification.
 - 2026-08-04: narrowed APPEND to cross-tool evidence routing and delegated complete ordinary tool use to ADR-001.005 and each registered tool definition.
 - 2026-08-04: a later `~/.agents/skills/research` collision was observed after reload. Renamed that generic helper to manual-only `background-research`, restored the websift extension as the sole active `$research` owner, updated W3/W4 guidance for four startup tools plus four exact-name lazy specialists, and added standalone websift skill-resolution proof; restart verification remains pending.

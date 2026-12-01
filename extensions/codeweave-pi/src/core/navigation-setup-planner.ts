@@ -1,11 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-
 import { automationPolicyInput, type NavigationAutomationConfig } from "./navigation-automation-config.ts";
+import { projectNavigationSetupLogPath } from "./navigation-config.ts";
 import { backendCapability, decideAutomationPolicy, type BackendCapability, type BackendPrepareMode, type NavigationBackendId, type SetupPolicy } from "./backend-registry.ts";
 import type { NavigationPreflightReport } from "./navigation-preflight.ts";
 import { planNavigationScope, type ProjectScopeOverride, type ScopePlan } from "./scope-planner.ts";
-import { planGraphifyScope } from "./graphify-scope-policy.ts";
 import { decideProviderPolicy } from "./provider-registry.ts";
 
 export type SetupActionPolicy = "auto" | "guided" | "blocked";
@@ -22,7 +21,6 @@ export interface NavigationSetupPlannerOptions {
   projectScope?: ProjectScopeOverride;
   allowAutoPrepare?: boolean;
   disabledBackends?: NavigationBackendId[];
-  graphifyBin?: string;
   docsMaxFiles?: number | "all";
 }
 
@@ -62,8 +60,10 @@ export interface NavigationSetupPlan {
 
 export function planNavigationSetup(preflight: NavigationPreflightReport, config: NavigationAutomationConfig, options: NavigationSetupPlannerOptions = {}): NavigationSetupPlan {
   const trigger = options.trigger ?? "manual_prepare";
+  const requested = options.requestedBackends ?? ["qmd"];
+  const retired = requested.find(backend => backend !== "qmd");
+  if (retired) throw new Error(retired === "graphify" ? "Graphify is retired; setup refuses graph requests without provisioning, replacement or state changes" : `unknown or retired prepared backend: ${retired}; no setup or state change performed`);
   const scopePlan = planNavigationScope(preflight, { query: options.query, projectScope: options.projectScope, config });
-  const requested = options.requestedBackends ?? ["qmd", "graphify"];
   const actions = requested.map(backend => planBackendAction(backend, preflight, config, scopePlan, options));
   const summary = {
     automatic: actions.filter(action => action.policy === "auto").length,
@@ -79,12 +79,12 @@ export function planNavigationSetup(preflight: NavigationPreflightReport, config
     actions,
     summary,
     nextMessages: nextMessages(actions, scopePlan),
-    confirmationPrompt: confirmationPrompt(preflight.root, actions, scopePlan),
+    confirmationPrompt: confirmationPrompt(preflight.root, actions, scopePlan, options.env),
   };
 }
 
 /** Prepared backend to the existing machine lane key that owns its policy. */
-const MACHINE_LANE: Record<NavigationBackendId, string> = { qmd: "docs", graphify: "graph" };
+const MACHINE_LANE: Record<NavigationBackendId, string> = { qmd: "docs" };
 
 /** Machine-level lane policy from the navigation config, which is where prepared
  * lanes are opt-in. `false`/`enabled:false` is a prohibition for this lane;
@@ -107,51 +107,16 @@ function planBackendAction(backendId: NavigationBackendId, preflight: Navigation
   if (installed === false) reasons.push(`${capability.name} is not installed; package preparation must complete before project setup can use it`);
   if (options.allowAutoPrepare === false) reasons.push("project automation disables automatic prepare");
   if (options.disabledBackends?.includes(backendId)) reasons.push(`${capability.name} automatic prepare is disabled by project config`);
-  // Machine policy is decided before the lane action is built: an owned graph
-  // artifact or an inferred scope must not re-enable a lane the config withdrew.
+  // Machine opt-outs govern QMD even when a project already has an index.
   const machinePolicy = machineLanePolicy(config, backendId);
   if (machinePolicy === "off") reasons.unshift(`${capability.name} is disabled by machine navigation config: backends.${MACHINE_LANE[backendId]} is false or enabled: false`);
   else if (machinePolicy === "manual") reasons.unshift(`${capability.name} automatic prepare is disabled by machine navigation config: backends.${MACHINE_LANE[backendId]}.autoPrepare is false`);
   const setupPolicy: SetupPolicy = machinePolicy === "off" ? "never_auto" : backendDecision.policy;
 
-  // Startup-safe means UI-safe/background. QMD embedding is bounded lifecycle
-  // work; Graphify provider-backed extraction remains deferred from startup.
-  if (options.startupSafe && mode.usesLLM && backendId !== "qmd") {
-    reasons.push(`startup-safe: ${capability.name} ${modeName} is deferred (LLM work needs guided/manual or non-startup prepare)`);
-  }
+  if (capability.defaults.requiresScopePreflight && scopePlan.mode === "blocked") reasons.push(scopePlan.reason);
 
-  if (capability.defaults.requiresScopePreflight) {
-    if (scopePlan.mode === "blocked") reasons.push(scopePlan.reason);
-    else if (scopePlan.mode === "guided" && backendId !== "qmd") reasons.push(scopePlan.reason);
-  }
-
-  if (backendId === "graphify") return graphifyAction(capability, modeName, mode, preflight, config, scopePlan, options, setupPolicy, reasons, installed);
   if (backendId === "qmd") return docsAction(capability, modeName, mode, preflight, config, scopePlan, options, setupPolicy, reasons, installed);
   throw new Error(`unsupported prepared backend: ${backendId}`);
-}
-function graphifyAction(capability: BackendCapability, modeName: string, mode: BackendPrepareMode, preflight: NavigationPreflightReport, config: NavigationAutomationConfig, scopePlan: ScopePlan, options: NavigationSetupPlannerOptions, setupPolicy: SetupPolicy, reasons: string[], installed: boolean | undefined): NavigationSetupAction {
-  const graphify = planGraphifyScope(preflight, scopePlan, { mode: modeName === "update" ? "update" : "deepExtract", graphifyBin: options.graphifyBin, config, provider: config.backends.graph?.provider ?? config.providers.defaultLLMProvider, env: options.env });
-  reasons.push(...graphify.blockers, ...graphify.warnings);
-  if ((isLifecycleTrigger(options.trigger) || options.startupSafe) && (modeName === "update" || modeName === "richUpdate") && !hasExistingGraphifyArtifact(preflight.root)) {
-    reasons.unshift("Graphify lifecycle refresh requires an existing owned graph artifact; fresh folders should leave Graphify unavailable until explicit/manual graph setup");
-  }
-  const command = ["node", "scripts/navigation-freshen.mjs", "graph", "--path", preflight.root];
-  command.push("--graphify-mode", modeName === "deepExtract" ? "deep" : modeName === "richUpdate" ? "rich-update" : "update");
-  if (graphify.scope && graphify.scope !== ".") command.push("--scope", graphify.scope);
-  if (options.graphifyBin) command.push("--graphify-bin", options.graphifyBin);
-  if ((modeName === "deepExtract" || modeName === "richUpdate") && graphify.provider) command.push("--graphify-provider", graphify.provider);
-  const modelIndex = graphify.command?.indexOf("--model") ?? -1;
-  const graphifyModel = modelIndex >= 0 ? graphify.command?.[modelIndex + 1] : undefined;
-  if ((modeName === "deepExtract" || modeName === "richUpdate") && graphifyModel) command.push("--graphify-model", graphifyModel);
-  const graphOut = ".pi/navigation/graphify/graphify-out";
-  const writes = [`${graphOut}/graph.json`, `${graphOut}/GRAPH_REPORT.md`, `${graphOut}/graph.html`, ".pi-navigation.json lane updates", ".pi/navigation/state.json"];
-  const backendCommand = modeName === "richUpdate" ? ["python", "scripts/graphify-rich-update.py", preflight.root, graphify.scope || ".", ".pi/navigation/graphify", graphify.provider ?? "<provider>", graphifyModel ?? "<model>", "0"] : graphify.command;
-  return action({ capability, modeName, mode, setupPolicy, command, backendCommand, writes, reasons, scope: graphify.scope, providers: graphify.provider ? [graphify.provider] : [], installed });
-}
-
-function hasExistingGraphifyArtifact(root: string): boolean {
-  return existsSync(join(root, ".pi", "navigation", "graphify", "graphify-out", "graph.json"))
-    || existsSync(join(root, "graphify-out", "graph.json"));
 }
 
 function docsAction(capability: BackendCapability, modeName: string, mode: BackendPrepareMode, preflight: NavigationPreflightReport, config: NavigationAutomationConfig, scopePlan: ScopePlan, options: NavigationSetupPlannerOptions, setupPolicy: SetupPolicy, reasons: string[], installed: boolean | undefined): NavigationSetupAction {
@@ -170,7 +135,7 @@ function docsAction(capability: BackendCapability, modeName: string, mode: Backe
     if (configuredProvider === "local" && localAllowed) {
       providers.push("local");
       command.push("--docs-provider", "local");
-      effectiveReasons.push("QMD local inference uses the embedding and reranker models installed with codeweave-pi");
+      effectiveReasons.push("QMD local inference reads only the pair verified during explicit model setup");
     } else if (configuredProvider === "zeroentropy" && zeroEntropy.policy === "allowed") {
       providers.push("zeroentropy");
       command.push("--docs-provider", "zeroentropy");
@@ -187,7 +152,7 @@ function docsAction(capability: BackendCapability, modeName: string, mode: Backe
     } else if (configuredProvider === "auto" && localAllowed) {
       providers.push("local");
       command.push("--docs-provider", "local");
-      effectiveReasons.push("QMD defaults to installed local embedding and reranker models when no configured API credential is available");
+      effectiveReasons.push("QMD defaults to verified local embedding and reranker models when no configured API credential is available");
     } else if (isLifecycleTrigger(options.trigger)) {
       effectiveModeName = "lexicalDocs";
       effectiveMode = capability.prepareModes.lexicalDocs;
@@ -274,16 +239,8 @@ function classifyPolicy(setupPolicy: SetupPolicy, reasons: string[]): SetupActio
 }
 
 
-function selectModeName(capability: BackendCapability, config: NavigationAutomationConfig, fullStack = false, startupSafe = false, firstBroad = false, stopRefresh = false): string {
-  const aggressive = fullStack || config.automation.mode === "aggressive";
-  const lifecycle = startupSafe || firstBroad || stopRefresh;
-  if (capability.id === "qmd" && lifecycle) return lifecycleDocsMode(config);
-  if (capability.id === "graphify") {
-    const configured = graphifyConfiguredMode(config, capability, aggressive);
-    if (startupSafe || firstBroad) return "update";
-    if (stopRefresh) return config.automation.autoRefreshOnStop === "aggressive" && configured === "deepExtract" ? "richUpdate" : "update";
-    return configured;
-  }
+function selectModeName(capability: BackendCapability, config: NavigationAutomationConfig, _fullStack = false, startupSafe = false, firstBroad = false, stopRefresh = false): string {
+  if (startupSafe || firstBroad || stopRefresh) return lifecycleDocsMode(config);
   return capability.defaults.recommendedMode;
 }
 
@@ -291,18 +248,13 @@ function isLifecycleTrigger(trigger: NavigationSetupPlannerOptions["trigger"]): 
   return trigger === "session_start" || trigger === "first_broad_request" || trigger === "stop_refresh";
 }
 
-function graphifyConfiguredMode(config: NavigationAutomationConfig, capability: BackendCapability, aggressive: boolean): string {
-  const raw = aggressive && config.backends.graph?.deepMode ? String(config.backends.graph.deepMode) : String(config.backends.graph?.mode ?? capability.defaults.recommendedMode);
-  if (/^(deep|deepextract|preferred-if-provider-allowed)$/i.test(raw)) return "deepExtract";
-  if (/^(update|local|local-update)$/i.test(raw)) return "update";
-  return capability.defaults.recommendedMode;
-}
 
 function lifecycleDocsMode(config: NavigationAutomationConfig): string {
   const docs = config.backends.docs ?? {};
   const requested = String(docs.mode ?? "");
   if (requested === "lexicalDocs" || docs.embeddings === false || docs.embeddings === "false") return "lexicalDocs";
-  return config.providers.allowEmbeddings && (config.providers.allowCloud || config.providers.allowLocalModelDownloads) ? "hybridDocs" : "lexicalDocs";
+  // Acquisition permission is separate from using the setup-verified local pair.
+  return config.providers.allowEmbeddings ? "hybridDocs" : "lexicalDocs";
 }
 
 function substitute(command: string[], root: string, scopes: string[]): string[] {
@@ -327,7 +279,7 @@ function nextMessages(actions: NavigationSetupAction[], scopePlan: ScopePlan): s
   return messages;
 }
 
-function confirmationPrompt(root: string, actions: NavigationSetupAction[], scopePlan: ScopePlan): string {
+function confirmationPrompt(root: string, actions: NavigationSetupAction[], scopePlan: ScopePlan, env?: Record<string, string | undefined>): string {
   const runnable = actions.filter(action => action.policy !== "blocked");
   const considered = runnable.length ? runnable : actions;
   const writes = unique(considered.flatMap(action => action.writes)).slice(0, 8);
@@ -340,7 +292,7 @@ function confirmationPrompt(root: string, actions: NavigationSetupAction[], scop
     "Confirm navigation setup before anything is written.",
     `Scope: root ${root}; selected ${selected}; scope decision ${scopePlan.mode} (${scopePlan.reason}).`,
     `Expected writes: ${writes.length ? writes.join("; ") : "no project writes declared for selected actions"}.`,
-    `Audit log: ${join(root, ".pi", "navigation-setup.log.jsonl")}.`,
+    `Audit log: ${projectNavigationSetupLogPath(root, env)}.`,
     `Provider/model/network risk: ${providers.length ? `providers ${providers.join(", ")}; ` : ""}${riskReasons.length ? riskReasons.join("; ") : "no provider/model/network risk declared by selected actions"}.`,
     `Quality gates: ${gates.length ? gates.join("; ") : "no gates declared"}.`,
     `Undo/retry: ${undo.length ? undo.join("; ") : "disable prepared lanes or remove declared writes"}; retry dry-run with nav:prepare -- --path ${JSON.stringify(root)} --dry-run --json.`,

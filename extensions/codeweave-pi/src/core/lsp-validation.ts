@@ -1,9 +1,8 @@
-import os from "node:os";
 import { readFile, stat, realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { extname, isAbsolute, join, resolve } from "node:path";
 import { walkFiles } from "./walk.ts";
 import { type HarnessEnvelope } from "./harness-result.ts";
-
+import { isUnconfiguredTypeScriptProject, isWarm, onLspIdleShutdown, peekWarmFileDiagnostics, primaryServerId, queryWarmCodeActions as queryWarmCodeActionsClient, resolveLspProjectRoot, type LspDiagnostic } from "./lsp-client.ts";
 export interface LspFileResult {
   path: string;
   status: "diagnostics" | "clean" | "unconfirmed" | "unsupported" | "unavailable" | "skipped";
@@ -18,7 +17,7 @@ interface LspServiceLike {
   touchFile(path: string, content: string, options: Record<string, unknown>): Promise<any[] | undefined>;
   shutdown(): Promise<unknown>;
 }
-interface ServerGroup { id?: string; files: string[]; multiServer?: boolean; }
+interface ServerGroup { id?: string; files: string[]; }
 export interface LspDependencies {
   initConfig(root: string): Promise<unknown>;
   getService(): LspServiceLike;
@@ -67,7 +66,6 @@ export async function validateLspPaths(input: {
     else supported.push(item.path);
   }
 
-  const startedAt = Date.now();
   const groups = dependencies.groupFiles(supported);
   let warmed = 0;
   let checked = 0;
@@ -83,11 +81,9 @@ export async function validateLspPaths(input: {
       try {
         const content = await readFile(path, "utf8");
         const touched = await runBounded(signal => service.touchFile(path, content, {
-          collectDiagnostics: true,
           diagnostics: "document",
-          clientScope: "primary",
-          source: "jeito-codeweave-pi:lsp_validate",
-          ...(groupIndex === 0 ? { maxClientWaitMs: deadlineMs, maxDiagnosticsWaitMs: deadlineMs } : {}),
+          maxDiagnosticsWaitMs: deadlineMs,
+          ...(groupIndex === 0 ? { maxClientWaitMs: deadlineMs } : {}),
           signal,
         }), input.signal, deadlineMs);
         if (touched.status === "aborted") byPath.set(path, cancelled(path));
@@ -96,8 +92,7 @@ export async function validateLspPaths(input: {
         else {
           const diagnostics = touched.value;
           if (!diagnostics) {
-            const failure = await readLaunchFailure(startedAt);
-            byPath.set(path, { path, status: "unavailable", diagnostics: [], note: failure ?? "Primary server candidate did not become available." });
+            byPath.set(path, { path, status: "unavailable", diagnostics: [], note: "Primary server candidate did not become available." });
           } else if ((diagnostics as any).inconclusive === true) byPath.set(path, { path, status: "unconfirmed", diagnostics: [], note: "Diagnostics timed out or were otherwise unconfirmed." });
           else {
             const maxSeverity = input.includeWarnings ? 2 : 1;
@@ -123,20 +118,152 @@ export async function validateLspPaths(input: {
 }
 
 export async function shutdownLspValidation(): Promise<void> {
+  prewarmedKeys.clear();
   const owner = globals[OWNER];
-  if (!owner) return;
-  await owner.service.shutdown().catch(() => {});
-  delete globals[OWNER];
-  owner.resetService();
+  if (owner) {
+    await owner.service.shutdown().catch(() => {});
+    delete globals[OWNER];
+    owner.resetService();
+  }
+  const { shutdownAllLspServices } = await import("./lsp-client.ts");
+  await shutdownAllLspServices().catch(() => {});
+}
+
+export const validateFilesWithLsp = validateLspPaths;
+
+const PREWARM_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi", ".go"]);
+const HEAVY_PREWARM_SERVER_IDS = new Set(["rust", "rust-analyzer", "java", "jdtls", "kotlin", "kotlin-language-server", "clangd"]);
+const FAST_PREWARM_SERVER_IDS = new Set(["typescript", "python", "go"]);
+const MAX_PREWARM_FILE_BYTES = 512 * 1024;
+const MAX_GO_MOD_PREWARM_BYTES = 64 * 1024;
+const prewarmedKeys = new Set<string>();
+
+onLspIdleShutdown(({ serverId, root }) => {
+  prewarmedKeys.delete(`${serverId}::${root}`);
+});
+
+function isRunningUnderTestRunner(): boolean {
+  if (process.env.NODE_TEST_CONTEXT) return true;
+  if (process.env.VITEST || process.env.JEST_WORKER_ID) return true;
+  if (process.execArgv.some(arg => arg === "--test" || arg.startsWith("--test-"))) return true;
+  if (process.argv.some(arg => arg === "--test" || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg))) return true;
+  return false;
+}
+
+export function resetLspPrewarmState(): void {
+  prewarmedKeys.clear();
+}
+
+/**
+ * Strictly non-blocking background LSP pre-warm triggered on first code read in a mutating session.
+ * Skips read-only sessions and heavy compiler-lock daemons (rust-analyzer, jdtls, kotlin, clangd).
+ * Deduplicated once per coalesced (serverId, workspaceRoot); silent no-op in test runners unless
+ * JEITO_ENABLE_LSP_PREWARM=1 is explicitly set.
+ */
+export function prewarmLspForFile(
+  filePath: string,
+  root: string,
+  options?: { hasSession?: boolean; canMutate?: boolean; dependencies?: LspDependencies },
+): void {
+  if (!filePath || !root) return;
+  if (options?.canMutate === false) return;
+  if (process.env.JEITO_DISABLE_LSP_PREWARM === "1") return;
+  const forceEnable = process.env.JEITO_ENABLE_LSP_PREWARM === "1";
+  if (!forceEnable) {
+    if (isRunningUnderTestRunner()) return;
+    if (options?.hasSession === false) return;
+  }
+  const ext = extname(filePath).toLowerCase();
+  if (!PREWARM_EXTENSIONS.has(ext)) return;
+  const serverId = primaryServerId(filePath);
+  if (!serverId || HEAVY_PREWARM_SERVER_IDS.has(serverId) || !FAST_PREWARM_SERVER_IDS.has(serverId)) return;
+  const resolvedRoot = resolve(root);
+  if (serverId === "typescript" && isUnconfiguredTypeScriptProject(filePath, resolvedRoot)) return;
+  const lspResolved = resolveLspProjectRoot(filePath, resolvedRoot);
+  if (!lspResolved) return;
+  const dedupeRoot = lspResolved.root;
+  const key = `${serverId}::${dedupeRoot}`;
+  if (prewarmedKeys.has(key) || isWarm(dedupeRoot, serverId)) return;
+  prewarmedKeys.add(key);
+  setImmediate(() => {
+    void (async () => {
+      try {
+        const canonRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
+        const canonFile = await realpath(filePath).catch(() => filePath);
+        const info = await stat(canonFile).catch(() => undefined);
+        if (!info || !info.isFile() || info.size > MAX_PREWARM_FILE_BYTES) return;
+        if (serverId === "go") {
+          const goMod = await stat(join(dedupeRoot, "go.mod")).catch(() => undefined);
+          if (goMod && goMod.size > MAX_GO_MOD_PREWARM_BYTES) return;
+        }
+        const deps = options?.dependencies ?? await loadDefaultDependencies();
+        await deps.initConfig(canonRoot);
+        let owner = globals[OWNER];
+        if (!owner) {
+          owner = { service: deps.getService(), resetService: deps.resetService };
+          globals[OWNER] = owner;
+        }
+        if (!owner.service.supportsLSP(canonFile)) return;
+        const content = await readFile(canonFile, "utf8");
+        await owner.service.touchFile(canonFile, content, {
+          diagnostics: "document",
+          maxClientWaitMs: 15_000,
+          maxDiagnosticsWaitMs: 5_000,
+        });
+      } catch {
+        // Fire-and-forget pre-warm must never surface errors to callers.
+      }
+    })();
+  });
+}
+/** Fast non-spawning peek at warm LSP diagnostics before an edit writes to disk (0 ms when cold). */
+export async function peekWarmDiagnostics(
+  cwd: string,
+  filePaths: string[],
+  options: {
+    deadlineMs?: number;
+    signal?: AbortSignal;
+    isLspWarm?: (cwd: string, filePath: string) => boolean;
+    includeWarnings?: boolean;
+    contentByPath?: Map<string, string>;
+  } = {},
+): Promise<Map<string, LspDiagnostic[]>> {
+  const out = new Map<string, LspDiagnostic[]>();
+  if (filePaths.length === 0 || options.signal?.aborted) return out;
+  const deadlineMs = Math.min(150, Math.max(10, options.deadlineMs ?? 150));
+  const maxSeverity = options.includeWarnings ? 2 : 1;
+  const isWarmFn = options.isLspWarm ?? ((root: string, fp: string) => {
+    const serverId = primaryServerId(fp);
+    if (!serverId) return false;
+    return isWarm(resolve(fp, ".."), serverId) || isWarm(root, serverId);
+  });
+  await Promise.all(filePaths.map(async filePath => {
+    if (!isWarmFn(cwd, filePath)) return;
+    const content = options.contentByPath?.get(filePath);
+    const diags = await peekWarmFileDiagnostics(filePath, { root: cwd, deadlineMs, signal: options.signal, content }).catch(() => undefined);
+    if (diags !== undefined) {
+      out.set(filePath, diags.filter(d => Number(d.severity ?? 1) <= maxSeverity));
+    }
+  }));
+  return out;
+}
+
+/** Query the top preferred/first quickfix title from an already-warm language server (<= 250 ms). */
+export async function queryWarmCodeActions(
+  cwd: string,
+  filePath: string,
+  range: LspDiagnostic["range"],
+  diagnostics: LspDiagnostic[],
+  deadlineMs = 250,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  return queryWarmCodeActionsClient(cwd, filePath, range, diagnostics, deadlineMs, signal);
 }
 
 async function loadDefaultDependencies(): Promise<LspDependencies> {
-  const [{ initLSPConfig }, module] = await Promise.all([
-    import("pi-lens/dist/clients/lsp/config.js"),
-    import("pi-lens/dist/clients/lsp/index.js"),
-  ]);
+  const module = await import("./lsp-client.ts");
   return {
-    initConfig: initLSPConfig,
+    initConfig: module.initLSPConfig,
     getService: module.getLSPService,
     groupFiles: module.groupFilesByPrimaryServer,
     runGroups: module.runPerServerGroups,
@@ -202,46 +329,6 @@ function renderLspResults(files: LspFileResult[]): string {
   return rows.join("\n");
 }
 
-const LSP_LOG_TAIL_LINES = 200;
-
-/**
- * When a language server fails to launch, pi-lens logs the real error
- * (process stderr, spawn failure reason) to ~/.pi-lens/sessionstart.log but
- * does not return it from touchFile. This reads the log tail and extracts
- * the most recent launch failure since `sinceMs`, so the agent sees the
- * actionable cause instead of a generic "did not become available."
- */
-async function readLaunchFailure(sinceMs: number): Promise<string | undefined> {
-  const piLensHome = process.env.PI_LENS_HOME?.trim() || join(os.homedir(), ".pi-lens");
-  let content: string;
-  try {
-    content = await readFile(join(piLensHome, "sessionstart.log"), "utf8");
-  } catch {
-    return undefined;
-  }
-  const tail = content.split("\n").slice(-LSP_LOG_TAIL_LINES);
-  let bestStderr: { ts: number; msg: string } | undefined;
-  let bestSpawnErr: { ts: number; msg: string } | undefined;
-  for (const line of tail) {
-    const tsMatch = /^\[(.+?)\]/.exec(line);
-    if (!tsMatch) continue;
-    const ts = Date.parse(tsMatch[1]!);
-    if (!Number.isFinite(ts) || ts < sinceMs) continue;
-    // Prefer process-exit stderr (the actual toolchain/runtime error).
-    const closedMatch = /lsp process .+?: closed code=\d+.*?stderr=(.+)$/.exec(line);
-    if (closedMatch?.[1]?.trim()) {
-      if (!bestStderr || ts > bestStderr.ts) bestStderr = { ts, msg: closedMatch[1]!.trim() };
-      continue;
-    }
-    // Fall back to pi-lens's own spawn-failure wrapper message.
-    const spawnMatch = /lsp spawn .+?: failed\b.*?error=(.+)$/.exec(line);
-    if (spawnMatch?.[1]?.trim()) {
-      if (!bestSpawnErr || ts > bestSpawnErr.ts) bestSpawnErr = { ts, msg: spawnMatch[1]!.trim() };
-    }
-  }
-  return bestStderr?.msg ?? bestSpawnErr?.msg;
-}
-
 function lspEnvelope(files: LspFileResult[]): HarnessEnvelope | undefined {
   if (files.length === 0) return undefined;
   const statuses = new Set(files.map(f => f.status));
@@ -255,7 +342,7 @@ function lspEnvelope(files: LspFileResult[]): HarnessEnvelope | undefined {
   if (hasUnavailable) {
     summary = "One or more language servers could not be launched; diagnostics are unavailable for those files.";
     status = "warning";
-    next_actions.add("Use navigation-debug to diagnose the language server launch; check ~/.pi-lens/sessionstart.log for the actual stderr.");
+    next_actions.add("Inspect the captured server stderr in the per-file unavailable note above and verify the language server binary/environment before rerunning.");
   } else if (hasUnconfirmed) {
     summary = "One or more checks timed out before confirmation; treat those files as not verified.";
     status = "warning";

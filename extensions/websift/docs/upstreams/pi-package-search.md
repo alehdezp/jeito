@@ -3,7 +3,7 @@ title: "Provenance — Pi package catalog contract and apprenticeship"
 description: "Current npm-backed Pi package discovery contract plus live ranking, evidence, and installation-boundary findings."
 tags: [jeito, web, provenance, pi-package-search, lookup, npm, apprenticeship]
 created: 2026-07-27
-updated: 2026-08-12
+updated: "2026-09-30 12Z"
 status: active
 owns: "Pi package lookup adapter provenance"
 audience: contributor
@@ -20,7 +20,7 @@ related: [docs/upstreams/README.md, docs/adr/0005-provider-evaluation-and-guidan
 
 ## npm registry query and normalized package records
 
-The adapter queries `https://registry.npmjs.org/-/v1/search` with `text=keywords:pi-package <query>` and a 1–20 size bound. Package name, version, description, date, npm/homepage links, and score become lookup records. `installCommand` is returned as inert metadata only.
+The adapter queries `https://registry.npmjs.org/-/v1/search` with `text=keywords:pi-package <query>`, a 1–20 size bound, and `from=(page-1)*size`. The [official npm registry API](https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md#get-v1search), read 2026-09-30, defines `from` as the result offset. This is Pi-package discovery, not unrestricted npm dependency search. Package name, version, description, date, npm/homepage links, and score become lookup records. `installCommand` is returned as inert metadata only.
 
 The upstream extension also registers an install tool that executes `pi install`; jeito websift deliberately omits it. `web_lookup(source:"pi-packages")` performs discovery only and never mutates package state.
 

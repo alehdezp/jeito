@@ -27,9 +27,9 @@ export const localSourceHeuristicProvider: SmartSummaryProvider = {
     if (deduped.length === 0) return null;
     return {
       title: "source summary",
-      entries: deduped.slice(0, 80),
+      entries: deduped.slice(0, 400),
       totalLines: lines.length,
-      truncated: deduped.length > 80,
+      truncated: deduped.length > 400,
       providerName: "local-source-heuristic",
     };
   },

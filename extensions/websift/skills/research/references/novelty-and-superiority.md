@@ -85,7 +85,7 @@ A trend verdict may be strong while a quality verdict remains weak, or vice vers
 
 ## Frontier search pattern
 
-Use non-overlapping lanes:
+Choose relevant lanes for the unresolved questions; this is a menu, not mandatory full coverage:
 
 1. **Official/release:** new versions, changelogs, model cards, standards, announcements.
 2. **Implementation:** repos, source, packages, demos, issues, PRs, benchmarks with code.

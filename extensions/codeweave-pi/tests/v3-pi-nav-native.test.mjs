@@ -11,6 +11,7 @@ const execFileAsync = promisify(execFile);
 
 import {
   callPiNav,
+  eligibleOwnerKinds,
   getPiNavSemanticInfo,
   assertPiNavGrepAvailable,
   PI_NAV_GREP_CAPABILITIES,
@@ -35,7 +36,7 @@ function currentBuildInfo() {
     capabilities: [
       "pi_nav_search", "pi_nav_files", "pi_nav_ls", "pi_nav_read", "pi_nav_diff",
       "pi_nav_deps", "pi_nav_grok", "pi_nav_map", "pi_nav_overview",
-      "pi_nav_savings", "pi_nav_session", "pi_nav_symbol_range", "source_proof_v1", "grep_cursor_owner_v1",
+      "pi_nav_savings", "pi_nav_session", "pi_nav_symbol_range", "pi_nav_outline", "source_proof_v1", "grep_cursor_owner_v1",
       "matches_corpus_v1",
     ],
   };
@@ -72,7 +73,7 @@ test("Matches admission refuses an older addon before source dispatch", async t 
     assert.match(error.message, /\[pi-nav:incompatible_addon\].*Matches corpus admission is unavailable/);
     assert.match(error.message, /lacks matches_corpus_v1/);
     assert.match(error.message, /not a pattern or paths formatting error/);
-    assert.match(error.message, /With approval, stop Pi/);
+    assert.match(error.message, /complete verified package.*deployment approval.*fully restart adopting Pi processes/);
     assert.match(error.message, /No unrestricted fallback is allowed; no repair was attempted/);
     return true;
   });
@@ -97,7 +98,7 @@ test("Grep readiness rejects same-version missing capabilities without creating 
     PiNavSession: class { constructor() { sessions++; } },
   } }) };
   await assertPiNavGrepAvailable();
-  for (const capability of ["matches_corpus_v1", "matches_render_v1", "grep_cursor_owner_v1", "ranked_corpus_v1", "ranked_focus_v1", "ranked_cursor_v1", "ranked_render_v1"]) {
+  for (const capability of ["matches_corpus_v1", "matches_render_v1", "grep_cursor_owner_v1", "ranked_corpus_v1", "ranked_focus_v1", "ranked_file_v1", "ranked_cursor_v1", "ranked_render_v1"]) {
     build.capabilities = build.capabilities.filter(value => value !== capability);
     await assert.rejects(assertPiNavGrepAvailable(), error => {
       assert.match(error.message, /\[pi-nav:incompatible_addon\] Grep is unavailable/);
@@ -107,6 +108,66 @@ test("Grep readiness rejects same-version missing capabilities without creating 
     build.capabilities.push(capability);
   }
   assert.equal(sessions, 0, "startup readiness must not scan, create sessions or prepare a project");
+});
+
+test("FILE subject admission refuses a legacy addon at readiness and before dispatch while base navigation stays available", async () => {
+  resetState();
+  const directory = await realpath(await scratch());
+  const build = currentBuildInfo();
+  // The addon that satisfies every capability required before native FILE
+  // subjects existed. It advertises the same package/API identity as current
+  // source, so ranked_file_v1 alone separates the two artifacts.
+  build.capabilities = [...new Set([...build.capabilities,
+    ...PI_NAV_GREP_CAPABILITIES.filter(capability => capability !== "ranked_file_v1")])];
+  const calls = [];
+  let sessions = 0;
+  globalThis[stateSymbol] = { roots: new Map(), loadPromise: Promise.resolve({ target: resolvePiNavTarget(), addon: {
+    getBuildInfo: () => build,
+    PiNavSession: class { constructor() { sessions++; } async call(operation, args) { calls.push({ operation, args }); return {
+      text: "", structured: { schemaVersion: 1, operation, data: { mode: "ranked", kind: String(args.kind ?? "auto") },
+        completeness: { complete: true, returned: 0, total: 0 }, diagnostics: [] } }; } },
+  } }) };
+  // The public FILE contract as Grep issues it: an authored target plus its private subject.
+  const fileArgs = { query: "sample.js", kind: "file", scope: directory,
+    fileSubject: { path: path.join(directory, "sample.js"), syntax: "auto" } };
+  try {
+    await assert.rejects(assertPiNavGrepAvailable(), error => {
+      assert.match(error.message, /\[pi-nav:incompatible_addon\] Grep is unavailable/);
+      assert.ok(error.message.includes("ranked_file_v1"), error.message);
+      return true;
+    });
+    await assert.rejects(call(directory, "pi_nav_search", fileArgs), error => {
+      assert.match(error.message, /\[pi-nav:incompatible_addon\] FILE subject navigation is unavailable/);
+      assert.ok(error.message.includes("ranked_file_v1"), error.message);
+      assert.match(error.message, /complete verified package.*deployment approval.*fully restart adopting Pi processes/);
+      assert.doesNotMatch(error.message, /stop Pi, replace the installed pi-nav addon/);
+      assert.match(error.message, /No unrestricted fallback is allowed; no repair was attempted/);
+      return true;
+    });
+    assert.equal(calls.length, 0, "a FILE subject must never reach an addon that cannot rank it");
+    assert.equal(sessions, 0, "a refused FILE request must not construct a source session");
+    // Base read, literal matching and ordinary ranked search predate FILE
+    // subjects and must not be rejected merely because the capability is absent.
+    await call(directory, "pi_nav_read", { path: "sample.js", mode: "full", budget: 4000 });
+    await call(directory, "pi_nav_search", { pattern: "Ready", paths: [directory], syntax: "literal", output: "matches",
+      matchesAdmission: { owners: [], directories: {}, explicitFiles: [] } });
+    await call(directory, "pi_nav_search", { query: "Ready" });
+    assert.deepEqual(calls.map(entry => entry.operation), ["pi_nav_read", "pi_nav_search", "pi_nav_search"]);
+    assert.equal(calls[1].args.output, "matches");
+    assert.equal(calls[2].args.kind, undefined);
+    assert.equal(calls[2].args.fileSubject, undefined, "the FILE guard must not add or strip private FILE intent");
+    assert.equal(sessions, 1);
+    // Positive control: the same FILE contract dispatches unchanged once native advertises it.
+    build.capabilities.push("ranked_file_v1");
+    await assertPiNavGrepAvailable();
+    await call(directory, "pi_nav_search", fileArgs);
+    assert.equal(calls.at(-1).args.kind, "file");
+    assert.equal(calls.at(-1).args.scope, directory);
+    assert.deepEqual(calls.at(-1).args.fileSubject, fileArgs.fileSubject);
+  } finally {
+    resetState();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("pi-nav target and artifact mapping is exact and import-safe", () => {
@@ -459,9 +520,10 @@ test("abort forwarding preserves caller signal behavior, removes listeners, and 
       args: {},
       signal: queued.signal,
     });
+    const secondRejection = assert.rejects(second, { name: "AbortError" });
     queued.abort();
     await first;
-    await assert.rejects(second, { name: "AbortError" });
+    await secondRejection;
     assert.equal(propertyCalls, 1);
     assert.equal(queued.signal.onabort, propertyHandler);
 
@@ -584,8 +646,6 @@ test("build-info validation rejects every incompatible identity and write capabi
   const fixture = await mkdtemp(path.join(os.tmpdir(), "pi-nav-validation-"));
   const loaderDir = path.join(fixture, "src", "core");
   await mkdir(loaderDir, { recursive: true });
-  await mkdir(path.join(fixture, "native", "analysis"), { recursive: true });
-  await copyFile(path.join(root, "native", "analysis", "identity.mjs"), path.join(fixture, "native", "analysis", "identity.mjs"));
   const productionSource = await readFile(path.join(root, "src", "core", "pi-nav-native.ts"), "utf8");
   const instrumented = productionSource.replace(
     "function validateBuildInfo(",
@@ -594,6 +654,8 @@ test("build-info validation rejects every incompatible identity and write capabi
   assert.notEqual(instrumented, productionSource, "validation instrumentation anchor must match");
   await writeFile(path.join(loaderDir, "pi-nav-native.ts"), instrumented);
   await copyFile(path.join(root, "src", "core", "project-root.ts"), path.join(loaderDir, "project-root.ts"));
+  await copyFile(path.join(root, "src", "core", "navigation-config.ts"), path.join(loaderDir, "navigation-config.ts"));
+  await copyFile(path.join(root, "src", "core", "navigation-value-policy.ts"), path.join(loaderDir, "navigation-value-policy.ts"));
   await writeFile(path.join(fixture, "package.json"), JSON.stringify({ version: "0.9.0", type: "module" }));
   try {
     const moduleUrl = pathToFileURL(path.join(loaderDir, "pi-nav-native.ts")).href;
@@ -607,7 +669,7 @@ test("build-info validation rejects every incompatible identity and write capabi
       capabilities: [
         "pi_nav_search", "pi_nav_files", "pi_nav_ls", "pi_nav_read", "pi_nav_diff",
         "pi_nav_deps", "pi_nav_grok", "pi_nav_map", "pi_nav_overview",
-        "pi_nav_savings", "pi_nav_session", "pi_nav_symbol_range", "source_proof_v1", "pi_nav_future_read_only",
+        "pi_nav_savings", "pi_nav_session", "pi_nav_symbol_range", "pi_nav_outline", "source_proof_v1", "pi_nav_future_read_only",
       ],
     };
     assert.doesNotThrow(() => module.validateBuildInfo(valid, "0.9.0", target));
@@ -721,11 +783,11 @@ test("isolated copied loader diagnoses missing and corrupt addon without fallbac
   const loaderDir = path.join(fixture, "src", "core");
   await mkdir(loaderDir, { recursive: true });
   await mkdir(path.join(fixture, "native", "pi-nav"), { recursive: true });
-  await mkdir(path.join(fixture, "native", "analysis"), { recursive: true });
-  await copyFile(path.join(root, "native", "analysis", "identity.mjs"), path.join(fixture, "native", "analysis", "identity.mjs"));
   await writeFile(path.join(fixture, "native", "pi-nav", "Cargo.toml"), "[package]\nname='fixture'\n");
   await copyFile(path.join(root, "src", "core", "pi-nav-native.ts"), path.join(loaderDir, "pi-nav-native.ts"));
   await copyFile(path.join(root, "src", "core", "project-root.ts"), path.join(loaderDir, "project-root.ts"));
+  await copyFile(path.join(root, "src", "core", "navigation-config.ts"), path.join(loaderDir, "navigation-config.ts"));
+  await copyFile(path.join(root, "src", "core", "navigation-value-policy.ts"), path.join(loaderDir, "navigation-value-policy.ts"));
   await writeFile(path.join(fixture, "package.json"), JSON.stringify({ version: "0.9.0", type: "module" }));
   const moduleUrl = pathToFileURL(path.join(loaderDir, "pi-nav-native.ts")).href;
   try {
@@ -951,4 +1013,41 @@ test("matches retained rendering is capability-gated, search-only and private to
     resetState();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("optional owner-kind metadata is published only when the addon supplies usable vocabulary", async t => {
+  resetState();
+  t.after(resetState);
+  const build = {
+    ...currentBuildInfo(),
+    capabilities: [...currentBuildInfo().capabilities, "semantic_encode_v1", "semantic_inputs_v1"],
+    semanticRecipe: "a".repeat(64),
+    semanticDimensions: 256,
+    semanticOwnerKinds: ["function", "method"],
+  };
+  globalThis[stateSymbol] = { roots: new Map(), loadPromise: Promise.resolve({ target: resolvePiNavTarget(), addon: {
+    getBuildInfo: () => build,
+    PiNavSession: class {},
+  } }) };
+  assert.deepEqual((await getPiNavSemanticInfo()).eligibleOwnerKinds, ["function", "method"]);
+  // An older addon that publishes nothing, or metadata that is empty, duplicated
+  // or malformed, keeps the recipe contract and simply does not prune.
+  for (const value of [undefined, [], ["function", "function"], ["function", 7], "function",
+    ["\ud800"], ["function", "\ud800"], ["function", "x".repeat(65)],
+    Array.from({ length: 33 }, () => "kind")]) {
+    if (value === undefined) delete build.semanticOwnerKinds; else build.semanticOwnerKinds = value;
+    const info = await getPiNavSemanticInfo();
+    assert.equal(info.recipe, "a".repeat(64));
+    assert.equal(info.dimensions, 256);
+    assert.equal("eligibleOwnerKinds" in info, false, `no pruning vocabulary for ${JSON.stringify(value)}`);
+  }
+  build.semanticOwnerKinds = ["function"];
+  assert.deepEqual((await getPiNavSemanticInfo()).eligibleOwnerKinds, ["function"]);
+  // A well-formed kind this bridge has never heard of is published unchanged: no
+  // JS-side vocabulary, so a future addon keeps its own necessary condition.
+  build.semanticOwnerKinds = ["function", "future_kind"];
+  assert.deepEqual((await getPiNavSemanticInfo()).eligibleOwnerKinds, ["function", "future_kind"]);
+  // The required recipe/dimensions contract is unchanged and still enforced.
+  build.semanticDimensions = 384;
+  await assert.rejects(getPiNavSemanticInfo(), /no compatible semantic input recipe/);
 });

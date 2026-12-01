@@ -1,0 +1,110 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[bytes.txt#DAEE1CD2]\nOverwrote bytes.txt (4 bytes). Raw bytes changed.\nSyntax: no advisory returned (not a complete diagnostic check).\nPreview omitted: comparison complete with no line-level rows; byte facts above. A hash alone does not authorize unseen source rows."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "bytes.txt",
+    "operation": "write",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 0,
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 2
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 6,
+      "bom": false,
+      "eol": {
+       "crlf": 2,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 4,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 2,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 0,
+     "retention": "complete",
+     "groups": [],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "A"
+      },
+      {
+       "line": 2,
+       "text": "B"
+      }
+     ],
+     "writtenRetained": 2,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 2,
+     "writtenOmitted": 0,
+     "totalGroups": 0,
+     "added": 0,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "hash": "DAEE1CD2"
+   }
+  ],
+  "changedPaths": [
+   "bytes.txt"
+  ],
+  "refreshPaths": [
+   "bytes.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

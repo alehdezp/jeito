@@ -1,0 +1,81 @@
+# Declarative Track-2 Companion Kit Blueprint (ready to extract to alehdezp/jeito-kit)
+#
+# Core `alehdezp/jeito` ships 9 first-party extensions, provider-neutral defaults,
+# and `npm run doctor` with zero mandatory third-party packages.
+# This manifest defines the optional Track-2 "Full Cofounder Stack" overlay
+# that layers onto `alehdezp/jeito` without polluting core defaults.
+
+kit_version: 1
+name: "@alehdezp/jeito-kit"
+requires:
+  jeito_core: ">=0.1.0"
+  pi: ">=1.6.0"
+  node: ">=22.19.0 <23 || >=24"
+
+overlays:
+  append_system:
+    # Uses guidepin's existing <!-- section: ... --> parser — zero second merge engine.
+    sections_file: "./APPEND.kit-sections.md"
+    section_prefix: "kit:"
+  tool_policy:
+    # Optional Track-2 tool.yaml additions layered by operator/kit installer over core config/tool.yaml
+    startup_additions:
+      - compress
+      - search_context
+      - subagent
+    groups:
+      context-hygiene:
+        tools: [compress, decompress, search_context, acp_status, acp_cache, acp_read_original_image]
+      orchestration:
+        tools: [subagent, subagent_send, subagent_resume, subagent_interrupt, subagents_list]
+
+companions:
+  context_compression:
+    name: "billion-context"
+    source: "github:ranxianglei/billion-context"
+    kind: "pi-package-and-proxy"
+    optional: true
+    purpose: "ACP token tagging, phase-boundary compress/decompress, search_context, and image downscaling."
+  delegation:
+    name: "pi-herdr-agents"
+    source: "npm:pi-herdr-agents"
+    kind: "pi-package"
+    optional: true
+    purpose: "Persistent terminal/worktree subagents (subagent, subagent_send, subagent_resume) for standalone Herdr Pi."
+  adversarial_review:
+    name: "elephant-goldfish-model"
+    source: "github:google/elephant-goldfish-model"
+    kind: "skills-pack"
+    skills: ["egm-review"]
+    optional: true
+    purpose: "Fresh zero-context Goldfish adversarial review skill ($egm-review) for large multi-subsystem diffs."
+  provider_pack:
+    name: "opencode-go"
+    source: "optional-provider-extension"
+    kind: "provider"
+    optional: true
+    purpose: "Optional cross-family model routing provider configured only in host-owned user:model-routing."
+  runtime_debugger:
+    name: "pi-debugger"
+    source: "npm:pi-debugger"
+    kind: "pi-package"
+    exposure: "codemode"
+    optional: true
+    purpose: "Zero-dep V8 Inspector + DAP debug_probe conditional breakpoint capture on warm external targets (codemode-only: 0 baseline prompt cost; avoids stale-ESM-cache persistent Node REPL inside codemode)."
+  browser_cdp:
+    name: "@narumitw/pi-chrome-devtools"
+    source: "npm:@narumitw/pi-chrome-devtools"
+    kind: "pi-package"
+    exposure: "codemode"
+    optional: true
+    purpose: "Codemode-discoverable CDP console/network runtime truth alongside ego-browser against a warm external browser target."
+
+skills:
+  # Core skills stay in alehdezp/jeito (./skills/); kit-specific workflow packs belong in alehdezp/jeito-kit.
+  core_inherited:
+    - jeito-setup
+    - subagent-mastery
+    - architecture-deepen
+    - founder-gtm
+  kit_optional:
+    - egm-review

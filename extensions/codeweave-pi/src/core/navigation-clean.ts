@@ -9,6 +9,7 @@ import { encodeGenericGCFormat } from "./gcformat.ts";
 import { recordPerfEvent } from "./perf-telemetry.ts";
 import { runSupervisedCommand } from "./process-supervisor.ts";
 import { ToolCallValidationError } from "./tool-call-contract.ts";
+import { expandTilde } from "./path-resolve.ts";
 import type { NativeOutput } from "./pi-nav-native.ts";
 
 /** One shape adapter for Explore, Trace and Diff. IDs remain graph identities;
@@ -36,7 +37,9 @@ export function indexedGraphEvidence(output: NativeOutput): any {
     }
     return { id: row.id, source: source.qualified_name, target: target.qualified_name,
       source_id: row.source, target_id: row.target, kind: row.kind, file_path: source.file_path,
-      line: row.line ?? undefined, column: row.column ?? undefined, functionReference: row.functionReference === true };
+      line: row.line ?? undefined, column: row.column ?? undefined, functionReference: row.functionReference === true,
+      // Current source coordinates do not prove receiver-to-declaration binding.
+      ...(row.kind === "calls" || row.functionReference === true ? { targetBinding: "unverified" } : {}) };
   });
   const roots = data.roots.map((id: string) => {
     const root = byId.get(id);
@@ -54,7 +57,7 @@ export function indexedGraphEvidence(output: NativeOutput): any {
     source_claims: claims,
     project_navigation: { backend: "indexed", root_identity: output.sourceRoot,
       graph_generation_identity: `${data.analysis.indexedRunId}:${data.analysis.indexedStatusDigest}`,
-      evidence_basis: data.analysis.scope, coverage: data.coverage,
+      evidence_basis: `${data.analysis.scope ?? "best-effort indexed relationships"}; call/function-reference targets are declaration candidates; binding unverified`, coverage: data.coverage,
       search_mode: ["available", "partial"].includes(data.analysis.semanticStatus) ? "hybrid" : "lexical" },
   };
 }
@@ -134,7 +137,7 @@ export function rejectObsoleteNavigationParams(tool: string, params: Record<stri
   }
 }
 export async function resolveNavigationScope(cwd: string, scope?: string): Promise<{ ok: true; scope: string; isFile: boolean } | { ok: false; text: string; envelope: HarnessEnvelope }> {
-  const expanded = scope ? (scope.startsWith("~") ? join(homedir(), scope.startsWith("~/") ? scope.slice(2) : scope.slice(1)) : scope) : undefined;
+  const expanded = scope ? expandTilde(scope) : undefined;
   const target = expanded ? (isAbsolute(expanded) ? expanded : resolve(cwd, expanded)) : cwd;
   const info = await stat(target).catch(() => undefined);
   if (!info) {
@@ -153,14 +156,13 @@ export async function resolveRequiredLane(scope: string, lane: NavigationLane): 
 
 export function publicLaneName(lane: NavigationLane): string {
   if (lane === "docs") return "docs index";
-  if (lane === "graph") return "graph map";
+  if (lane === "graph") return "retired graph map";
   return "navigation lane";
 }
 
 export function sanitizeAgentText(text: string): string {
   return String(text ?? "")
     .replace(/\b(code graph|docs index|graph map|live structural utility)\s+backend\b/gi, "$1 capability")
-    .replace(/GRAPHIFY_QUERY_LOG_DISABLE=1/g, "query logging disabled")
     .replace(/Backend\/lane:/gi, "Failing layer:");
 }
 
@@ -168,7 +170,7 @@ export function laneUnavailableText(kind: string, readiness: PreparedLaneResolut
   const layer = publicLaneName(readiness.lane);
   const isGraph = /^graph\b/i.test(kind) || /graph/i.test(layer);
   const guidance = isGraph
-    ? "Automatic mode schedules safe graph preparation/refresh for eligible Git projects, but query time never repairs artifacts. Check .pi/navigation-prepare-err.log and .pi/navigation-setup.log.jsonl, run `npm run nav:doctor -- --path <project> --json`, then use /navigation-setup only when guided repair or initial provider setup is required."
+    ? "Graphify graph maps are retired. Existing stores and configuration are unchanged; no graph provisioning, refresh, provider call, replacement, or repair will run. Use current Core code navigation or QMD docs search for their own separate tasks."
     : "Use navigation-debug for diagnosis or navigation-setup to prepare the missing lane.";
   return [
     `UNAVAILABLE: ${kind} unavailable for this scope.`,
@@ -194,9 +196,9 @@ export function resultText(text: string, envelope?: HarnessEnvelope) {
 
 export function unavailableResult(kind: string, readiness: PreparedLaneResolution) {
   const text = laneUnavailableText(kind, readiness);
-  const isGraph = /^graph\b/i.test(kind);
+  const isGraph = readiness.lane === "graph" || /^graph\b/i.test(kind);
   const nextActions = isGraph
-    ? ["Inspect .pi/navigation-prepare-err.log and .pi/navigation-setup.log.jsonl.", "Run `npm run nav:doctor -- --path <project> --json`; use navigation-debug or /navigation-setup for the diagnosed repair."]
+    ? ["Graphify map/path/explain is retired; existing stores remain untouched. Use current Core code navigation or QMD docs search only where appropriate."]
     : ["Use navigation-debug for diagnosis, or navigation-setup to prepare the missing lane outside query-time."];
   return resultText(text, harnessEnvelope({ status: "warning", summary: `${kind} unavailable.`, next_actions: nextActions, artifacts: [], diagnostics: [`reason=${sanitizeAgentText(readiness.reason)}`, ...(readiness.diagnostics ?? []).map(value => sanitizeAgentText(value))] }));
 }
@@ -274,10 +276,6 @@ function splitCommand(command: string): string[] {
 
 
 
-export function graphifyQueryEnv(env: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
-  const safe = Object.fromEntries(Object.entries(env).filter(([name]) => !/(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(name)));
-  return { ...safe, GRAPHIFY_QUERY_LOG_DISABLE: "1" };
-}
 
 export function relativeDisplay(root: string, path: string): string {
   const rel = relative(root, path).replace(/\\/g, "/");
@@ -285,7 +283,7 @@ export function relativeDisplay(root: string, path: string): string {
 }
 
 export function selectorForLead(lead: Lead): string {
-  const range = lead.start ? `:${lead.start}${lead.end && lead.end !== lead.start ? `-${lead.end}` : ""}` : "";
+  const range = lead.start ? `:${lead.start}${lead.end && lead.end !== lead.start ? `..${lead.end}` : ""}` : "";
   return `${lead.path}${range}`;
 }
 
@@ -355,49 +353,6 @@ export function formatBackendJsonForOutput(raw: any): string {
   return gcf || JSON.stringify(compact, null, 2);
 }
 
-export function sanitizeGraphifyResult(value: unknown, root: string): { value: unknown; diagnostics: string[]; staleFileNodeCount: number } {
-  const stalePaths = new Set<string>();
-  const rootPath = resolve(root);
-  const visit = (item: any, parentKey = ""): any => {
-    if (Array.isArray(item)) {
-      const filtered = item.filter(candidate => {
-        if (!["nodes", "path", "results"].includes(parentKey) || !isGraphifyFileNode(candidate)) return true;
-        const source = firstString(candidate.source_file, candidate.file_path, candidate.path);
-        if (!source) return true;
-        const candidatePath = resolve(rootPath, source);
-        const inRoot = candidatePath === rootPath || candidatePath.startsWith(`${rootPath}${pathSeparator()}`);
-        if (inRoot && existsSync(candidatePath)) return true;
-        stalePaths.add(source);
-        return false;
-      });
-      return filtered.map(candidate => visit(candidate, parentKey));
-    }
-    if (!item || typeof item !== "object") return item;
-    const out: Record<string, unknown> = {};
-    for (const [key, nested] of Object.entries(item)) out[key] = visit(nested, key);
-    return out;
-  };
-  const sanitized = visit(value);
-  const diagnostics = stalePaths.size ? [`graphify_stale_file_nodes=${stalePaths.size}`, `graphify_stale_file_sample=${[...stalePaths].sort().slice(0, 5).join(",")}`] : [];
-  if (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)) {
-    const record = sanitized as Record<string, any>;
-    record.project_navigation = {
-      ...(record.project_navigation && typeof record.project_navigation === "object" ? record.project_navigation : {}),
-      graphify_hygiene: { stale_file_node_count: stalePaths.size, stale_file_sample: [...stalePaths].sort().slice(0, 5), lifecycle_refresh_required: stalePaths.size > 0 },
-    };
-  }
-  return { value: sanitized, diagnostics, staleFileNodeCount: stalePaths.size };
-}
-
-function isGraphifyFileNode(value: any): boolean {
-  if (!value || typeof value !== "object") return false;
-  const type = `${value.kind ?? ""} ${value.type ?? ""} ${value.category ?? ""} ${value.label ?? ""}`;
-  return Boolean(firstString(value.source_file, value.file_path, value.path)) && /(?:^|\W)file(?:$|\W)/i.test(type);
-}
-
-function pathSeparator(): string {
-  return process.platform === "win32" ? "\\" : "/";
-}
 
 function compactBackendJson(value: any, depth = 0): any {
   if (value === null || value === undefined) return value;
@@ -623,10 +578,6 @@ export function scopeRootForLane(readiness: PreparedLaneResolution, fallback: st
 export function commandForLane(readiness: PreparedLaneResolution): string {
   if (!readiness.ok || !readiness.command) throw new Error("prepared lane has no verified extension-owned command");
   return readiness.command;
-}
-
-export function graphPathForLane(readiness: PreparedLaneResolution): string | undefined {
-  return readiness.ok ? readiness.graphPath ?? readiness.indexPath : undefined;
 }
 
 export function describeLeadSource(name: string, readiness: PreparedLaneResolution): string {

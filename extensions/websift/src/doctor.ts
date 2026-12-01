@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { credentialStatus, getAgentDir, loadConfig } from "./config.ts";
 import type { AdapterRegistry } from "./registry.ts";
 import type { Operation } from "./types.ts";
-import { parseWebclawVersion, runWebclaw, webclawVersionSupported, WEBCLAW_MAX_VERSION_EXCLUSIVE, WEBCLAW_MIN_VERSION } from "./webclaw-spawn.ts";
+import { parseWebclawVersion, runWebclaw, webclawVersionSupported, WEBCLAW_MIN_VERSION } from "./webclaw-spawn.ts";
 
 export interface DoctorReport {
   text: string;
@@ -36,9 +36,9 @@ export async function buildDoctorReport(registry: AdapterRegistry, path = join(g
   if (binary.ok) {
     const version = parseWebclawVersion(binary.stdout);
     if (version && webclawVersionSupported(version)) {
-      providerLines.push(`- webclaw binary: found (webclaw ${version}) — inside the supported range ${WEBCLAW_MIN_VERSION} <= v < ${WEBCLAW_MAX_VERSION_EXCLUSIVE}`);
+      providerLines.push(`- webclaw binary: found (webclaw ${version}) — meets security minimum ${WEBCLAW_MIN_VERSION}; no upper version limit (operation compatibility is checked when used)`);
     } else {
-      providerLines.push(`- webclaw binary: found (${binary.stdout.trim().split("\n")[0] ?? "version unknown"}) — OUTSIDE the supported range ${WEBCLAW_MIN_VERSION} <= v < ${WEBCLAW_MAX_VERSION_EXCLUSIVE}: URL fetches (page/crawl/map/llm_answer) are blocked until aligned`);
+      providerLines.push(`- webclaw binary: found (${binary.stdout.trim().split("\n")[0] ?? "version unknown"}) — security minimum ${WEBCLAW_MIN_VERSION} not established: URL fetches (page/crawl/map/llm_answer) are blocked until upgraded or the version is readable`);
       warnings.push("webclaw_version_mismatch");
     }
   } else {
@@ -57,7 +57,7 @@ export async function buildDoctorReport(registry: AdapterRegistry, path = join(g
     ...(config.warnings.includes("config_parse_error") ? [`Fix ${path}, then run /web-doctor again.`] : []),
     ...(warnings.includes("config_permissions_too_open") ? [`Run chmod 600 ${path}.`] : []),
     ...(warnings.includes("webclaw_binary_missing") ? ["Install webclaw: `brew install 0xmassi/webclaw/webclaw` (macOS) or the Linux/Windows path in https://github.com/0xMassi/webclaw#install, then restart Pi."] : []),
-    ...(warnings.includes("webclaw_version_mismatch") ? [`Align webclaw into ${WEBCLAW_MIN_VERSION} <= v < ${WEBCLAW_MAX_VERSION_EXCLUSIVE}: \`brew upgrade 0xmassi/webclaw/webclaw\` (macOS) or install a build from https://github.com/0xMassi/webclaw/releases, then run /web-doctor again. A failed version check re-reads automatically on the next web_fetch — no restart needed.`] : []),
+    ...(warnings.includes("webclaw_version_mismatch") ? [`Use webclaw ${WEBCLAW_MIN_VERSION} or newer: \`brew upgrade 0xmassi/webclaw/webclaw\` (macOS) or install a build from https://github.com/0xMassi/webclaw/releases, then run /web-doctor again. There is no upper version limit. A failed version check re-reads automatically on the next web_fetch — no restart needed.`] : []),
     ...(Object.values(operations).some((providers) => !providers.length) ? ["Run /skill:websift-setup for exact environment-variable instructions."] : []),
     "Restart Pi after changing environment variables or limits.responseBytes; other web.yaml settings reload on modification.",
   ];

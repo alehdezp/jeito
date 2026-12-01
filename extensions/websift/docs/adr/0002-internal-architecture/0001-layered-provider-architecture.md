@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Internal layering, capability registry, normalized types, and dependency direction"
 audience: contributor
 parent: docs/adr/0002-internal-architecture/README.md
@@ -26,7 +26,7 @@ related: [docs/DESIGN.md, docs/adr/0001-product-and-evidence/0002-tool-surface-a
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Decision
 

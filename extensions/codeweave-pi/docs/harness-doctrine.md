@@ -3,11 +3,11 @@ title: "Navigation harness doctrine and invariants"
 description: "Product reasoning, evidence-capability routing, source and mutation authority, native-output preservation, query-time purity, and change-classification invariants."
 tags: [jeito-codeweave-pi, doctrine, invariants, evidence-acquisition, mutation-authority]
 created: 2026-07-25
-updated: "2026-10-06 16Z"
+updated: "2026-11-29"
 status: active
 owns: "Product reasoning, evidence-capability routing, and timeless architecture invariants"
 audience: contributor
-code: [src/core/source-authority.ts, src/core/prepared-page.ts, src/core/tool-call-contract.ts]
+code: [src/core/source-authority.ts, src/core/tool-call-contract.ts]
 related: [docs/evidence.md, docs/automatic-workflow.md, docs/current-truth.md, docs/decisions/proof-preserving-mutation.md]
 ---
 
@@ -33,7 +33,7 @@ Throughout a task, distinguish intent/constraints, observed project facts, infer
 
 Batching is conditional rather than a default efficiency move. Batch only independently earned items that ask one authority the same already-defined question and whose results are all required regardless of earlier answers. Keep work sequential whenever one result could change the next target, relation, purpose, range, scope, or evidence capability; do not multi-read speculative files before ownership, callers, impact, or the failing operation are established. Advanced options are warranted only when they close a named remaining claim—more parameters or more tools are not inherently more rigorous.
 
-Known identity does not waive discovery. A recognized symbol may seed `explore(code/map)`, `code_context`, or `trace`; a known file may seed topology, task synthesis, structural qualification, or written-authority retrieval. Exact grep/read closes literal or source claims but cannot establish that no unseen owner, caller, lifecycle, policy, generated artifact, or test matters. Confirmation that the task is contained is a useful prepared result. The prepared capabilities and the boundary each owns are catalogued in `docs/evidence.md:current-evidence-map/public-prepared-tools#2`.
+Known identity does not waive discovery. A recognized symbol may seed ranked `grep` with an exact `target` and relevant `focus`; a known file can seed its typed dependencies and reverse view, while docs search can establish written intent. Exact grep matches/read closes literal or source claims but cannot establish that no unseen owner, caller, lifecycle, policy, generated artifact or test matters. The prepared capabilities and their boundaries are catalogued in `docs/evidence.md:current-evidence-map/public-prepared-tools#2`.
 
 Use the smallest stable loop:
 
@@ -42,7 +42,7 @@ Use the smallest stable loop:
 3. **Inspect** what actually executed and returned: normalized input, graph starts, qualified target, native evidence, diagnostics, omissions, and contradictions. Update fact, inference, and unresolved risk.
 4. **Decide** from the updated truth: continue, refine, switch evidence class, revise the boundary, ask for user intent, mutate, or stop.
 
-Hard tasks benefit from a sequence of hypothesis-updating observations. After each meaningful result, name what became fact, what remains inference, and which unresolved claim could change the next action. Keep prepared discovery active before and after source reading whenever ownership, topology, tests, impact, or another connection remains open. A ranked test, helper, or adjacent type can prove connection to a subsystem without proving implementation ownership; inspect candidate kinds, signatures, paths, coverage, and consequential continuation pages, then refine with returned vocabulary when it increases discrimination. Once an identity is qualified, topology can expose the neighborhood while focused relations, current diff, written contracts, and current source close their distinct claims. Later evidence that reveals a new owner or abstraction is a stronger prepared anchor. Complexity increases the value of updating and testing the project model across observations.
+Hard tasks benefit from hypothesis-updating observations. A ranked test, helper or adjacent type may locate a subsystem without proving implementation ownership; inspect candidate kind, signature, path, coverage and useful continuation, then refine from returned vocabulary. Once an identity is qualified, Grep's connected focus, current diff, written contracts and current source close their distinct claims. Complexity increases the value of testing the project model across observations.
 
 Ask users for intent, preference, permission, priority, or external context. Investigate project facts with the harness.
 
@@ -50,19 +50,17 @@ Ask users for intent, preference, permission, priority, or external context. Inv
 
 Tools observe different project realities. Their names do not define a fixed workflow, and the syntactic shape of a clue does not choose between them. Prepared tools actively discover boundaries the agent cannot know to ask for yet; exact tools close already-defined literal, path, source, and change claims.
 
-- Graphify backs cross-domain graph evidence used by `explore(map)` and graph `path`/`explain` relations.
-- The package-owned Core indexed graph supplies typed code nodes and relationships for `explore(code)`, `trace`, and Diff planning. A call graph is not proof of runtime flow, test execution, or complete impact; unavailable relations remain explicit.
+- Graphify maps and the public Explore/Trace wrappers are retired; no code/map/path/explain route registers, and existing graph stores remain unchanged.
+- The package-owned Core indexed graph supplies typed code nodes and relationships to ranked `grep` and Diff planning. A graph relation is not proof of runtime flow, test execution, or complete impact; unavailable relations remain explicit.
 - QMD backs prepared written-project section retrieval used by `docs_search`; bundled pi-nav owns live Markdown hierarchy and current reads.
-- Bundled pi-nav backs exact directory/path/content identity and typed current-byte source evidence used by `ls`, `grep`, `find`, native trace/read consumers, and source expansion.
+- Bundled pi-nav backs exact directory/path/content identity and typed current-byte source evidence used by `ls`, `grep`, `find`, read and source expansion.
 - Git/pi-nav change evidence backs current patch and change-aware review context used by `diff`.
 - Hashed reads and certified current-byte rows can authorize mutation.
 - Focused execution can prove only the runtime behavior it exercised.
 
-Prepared capabilities may be complementary in one investigation: map for cross-domain connections, code view for topology/lifecycle, trace for one structural edge, and docs_search for written authority. Use more than one when those are independent boundary risks. This is not a mandatory sequence; it is protection against source-first tunnel vision. The backend health and lifecycle of these capabilities is owned by `docs/evidence.md:current-evidence-map/lifecycle-and-backend-health#2`.
+Prepared Grep and docs search may complement one another: connected code for ownership and structure, QMD for written authority. Use both when those are independent risks; there is no mandatory sequence. Health and lifecycle are owned by `docs/evidence.md:current-evidence-map/lifecycle-and-backend-health#2`.
 
-When an explanation depends on how multiple project components or layers work together and no returned evidence connects them, cross-domain topology remains unresolved. Invoke `explore(map)` at the first concrete identity instead of treating separate document, source, or code-identity hits as a connection. Re-enter map when later evidence supplies a stronger identity that could change the model; use `trace` only when one exact relation is already the question. If the agent recognizes this omission while the task remains active, corrective execution—not a postmortem—closes it.
-
-When implementation ownership is consequential but no qualified owner has been observed, code identity remains unresolved. Invoke `explore(code, search)` at the first behavior/signature clue. In mixed results, non-test candidates lead while an excluded-test count and `kind:"Test"` opt-in remain visible; a test-only result set remains available as subsystem evidence. Returned tests/helpers locate a subsystem without proving ownership, so inspect secondary candidates, refine, or page while the owner could change the answer. When an exact code identity is known but its neighborhood remains inferred, invoke traversal; when one exact relation remains, invoke trace. Re-enter any of these after a stronger identity. Separate grep, source, and document hits cannot impersonate the missing structural evidence, and postmortem recognition does not close it.
+When connections matter, inspect typed connecting evidence rather than infer topology from separate hits. Grep can return connected code/document evidence, exact-target callers/callees, File dependencies and test-source candidates; `docs_search` handles authored sections. Revisit the capability that owns the unresolved claim as evidence changes. Current registration is mapped in `docs/evidence.md:current-evidence-map/public-prepared-tools#2`.
 
 A direct tool-result-hash → edit is correct when prepared or explicit evidence has earned containment and the complete displayed current-byte source is sufficient. The same transition is wrong when containment is only assumed because the symbol or file looked familiar.
 
@@ -82,17 +80,17 @@ For every public capability, preserve this bridge:
 
 This is operational literacy, not a fixed route and not a prose schema copy. A question→tool table or mandatory sequence erases the evolving project model; a bare schema leaves strategy implicit and buries powerful modes behind familiar low-dimensional calls. Conditional playbooks and worked calls are appropriate when they teach how to adapt from current evidence without requiring that sequence for every task.
 
-Operational literacy is behavioral, not recitation. A model that correctly explains why a capability applied but omits the call, fails to re-enter after a stronger identity, or stops with that capability's claim unresolved has not crossed the bridge.
+An agent's explanation of a possible call does not prove the evidence was obtained. Diagnose the missing claim from actual execution and output; do not convert this principle into a tool-choice score or compulsory call sequence.
 
 Registered prepared capabilities are callable by default. Agent-facing guidance must say to invoke the owning capability when its evidence class matters, without speculative readiness, enablement, indexing, freshness, or “if it works” preconditions. The capability owns its preflight. Actual result diagnostics remain mandatory because they calibrate that returned claim; they must never be generalized into lower confidence in the capability or used to avoid later calls with a different identity.
 
 Search construction must be implementation-derived. For semantic, hybrid, lexical, graph, and document retrieval, guidance must teach one confident default query/identity shape, explain token/phrase matching and dominant anchors, and use the active mode reported by the result to refine the next call. Hard filters remain explicit. Generic advice to “be specific,” readiness preflights, and fallback speculation do not close the bridge.
 
-Ownership is layered rather than exclusive. APPEND owns durable selection, construction, composition, and adaptation strategy. Public descriptions and schemas own accepted forms, mode-specific mechanics, and limits; runtime result and error messages own local recovery — the static layers never pre-teach what a message will explain. Tool results own the evidence actually returned plus request-specific continuation identity; normal renderers do not invent a generic next call. Evaluation owns observed agent operation (`docs/evaluation-workflow.md:agent-evaluation-workflow/operational-literacy-evaluation#2`). Verification of a complex capability must test all four surfaces rather than treating source/schema review as behavioral proof.
+Ownership is layered rather than exclusive. APPEND owns durable selection, construction, composition, and adaptation strategy. Public descriptions and schemas own accepted forms, mode-specific mechanics, and limits; runtime result and error messages own local recovery. Tool results own the evidence actually returned plus request-specific continuation identity; normal renderers do not invent a generic next call. `docs/evaluation-workflow.md:agent-evaluation-workflow#1` owns scripted contracts and bounded natural-use tool-functionality checks, not broad agent-operation scoring. Source/schema review does not prove loaded behavior.
 
-`docs/tool-operating-reference.md:jeito-codeweave-pi-tool-operating-reference-and-coverage-audit/how-to-audit-tool-coverage#2` is the exhaustive audit owner for this extension. It must inventory every registered public parameter and agent-facing advanced operation, map each feature to APPEND/schema/result/test/behavioral coverage, and explain implementation-derived query construction. Defaults and ceilings must include operational guidance for when to omit a control, widen it, or preserve continuation identity through paging. A schema-drift test must fail when the registered surface grows without the reference. APPEND need not duplicate volatile numbers, but every consequential strategy or buried high-leverage feature must be discoverable at its owning layer.
+`docs/tool-operating-reference.md:jeito-codeweave-pi-tool-operating-reference-and-coverage-audit/how-to-audit-tool-coverage#2` inventories registered parameters and agent-facing operations, maps them to descriptions/schema, results, and focused tests, and explains implementation-derived query construction. Defaults and ceilings should say when to omit or widen controls and how to preserve continuation identity. A schema-drift test should expose an unrecorded registered feature. This is a discoverability audit, not a requirement to score model adherence or impose a behavioral release gate.
 
-Every registered project-work tool needs enough guidance to expose its consequential modes and high-leverage features. A feature that exists in source but is absent from the operating reference, APPEND strategy, public description/schema, normal result guidance where applicable, and evaluation is not operationally shipped to agents.
+Every registered project-work tool needs guidance for its consequential public modes and high-leverage features. Check discoverability in the operating reference, registered description/schema, and returned diagnostics, then verify the specific changed contract with focused execution. Missing guidance is a coverage gap, not permission to impose a behavioral release gate.
 
 ## Source and mutation authority
 
@@ -104,7 +102,7 @@ Keep these concepts separate:
 
 Complete, current, verbatim displayed project rows with path and line identity may be certified by any capability after byte/identity validation. `read` supplies missing source authority; it is not the only possible authority origin. Clipped snippets, transformed prose, historical removals, generated text, summaries, inferred text, stale versions, and path-only results are never mutation authority.
 
-Full raw text reads with a current `[path#HASH]` grant full-file edit authority; raw range reads grant authority for the displayed ranges. The warning about unnumbered text is advisory: count from the stated start for line operations, without a mandatory numbered re-read. Reply-budget omissions and refusals do not grant authority.
+Numbered, hash-certified source is the editing surface. `:full` requests complete numbered source; ordinary large-file reads retain smart summaries and targeted selectors. `:raw` extracts original text for inspection or automation without a hash, snapshot authority, or injected metadata. Raw results, including legacy raw receipts, cannot recover edit authority; earlier valid numbered observations remain usable. Whole-file output stays bounded: if a full request cannot fit, the response explicitly says the file was not delivered and supplies an affordable outline when available. Only complete certified rows actually shown are editable; omitted source never gains authority.
 
 Source authority is orthogonal to routing: a hash does not prove the boundary is complete or editing is next. The implemented flow is `docs/automatic-workflow.md:implemented-runtime-flows/3-unified-source-authority#2`; the proof-preserving rationale is `docs/decisions/proof-preserving-mutation.md:proof-preserving-source-authority-and-the-salvage-edit-engine/part-a-unified-source-authority#2`.
 
@@ -153,19 +151,16 @@ Prepared collection results use `page` as a 1-based window and `limit` as page s
 
 Structural paging replaces duplicate prefix truncation, not native semantics. Safe unknown fields, relationships, ranks, diagnostics, provenance, confidence, and omission reasons remain visible on their owning row or are truthfully retrievable through another page.
 
-## Query-time purity and lifecycle ownership
+## Target-repository purity and external state ownership
 
-Navigation queries consume prepared evidence or current project files. They do not:
+Navigation queries strictly preserve **target-repository purity** — they never:
 
-- install packages;
-- build/rebuild/delete indexes;
-- call summary providers or embedding providers for repository-node indexing; semantic code search may call the lifecycle-selected embedding provider only for the bounded query and must expose provider/model/privacy/readiness plus degraded lexical status;
-- start watchers;
-- mutate project/global configuration;
-- silently fall back to another evidence class.
+- write indexes, `.cache` directories, or sidecar files inside the user's git checkout (`git status` remains untouched);
+- install packages or download unpinned runtime binaries;
+- mutate project or global user configuration;
+- silently blur an `EXHAUSTIVE` occurrence audit with a `SELECTED` or `FUZZY` ranked view (every result states its epistemic scope on Line 1).
 
-Lifecycle/setup owns preparation and repair (`docs/setup.md:setup-health-repair-and-migration/install-update-and-repair-codeweave-pi#2`). Destructive migration requires explicit approval and rollback material. The query-time/lifecycle split is implemented in `docs/automatic-workflow.md:implemented-runtime-flows/9-docs-query-coordination#2`.
-
+External harness caches under `~/.pi/navigation/projects/<slug>-<hash>/` may self-warm and reconcile incrementally (content-hash keyed, cross-process safe, fail-open on read-only hosts) so AST symbols, typed relationships, and local `model2vec` features are available out-of-the-box on fresh checkouts and git worktrees without manual setup commands. Semantic/System-One query reranking exposes active mode and degrades cleanly when offline. Destructive store migration requires explicit approval and rollback material (`docs/setup.md:setup-health-repair-and-migration/install-update-and-repair-codeweave-pi#2`).
 ## Mutation doctrine
 
 The edit engine must preserve these invariants:
@@ -181,7 +176,7 @@ The edit engine must preserve these invariants:
 - deterministic path locks and revalidation;
 - same-filesystem staging for atomic per-file landing;
 - explicit rollback and incomplete-rollback reporting;
-- current post-edit hash and coordinate manifest for continuation.
+- current post-edit hash, per-operation ledger and shift rules for continuation.
 
 Do not copy upstream conveniences that weaken provenance, accept ambiguous short hashes, bypass stale seen-line checks, or make mutation depend on an index/provider. These invariants are realized by the structural-block flow (`docs/automatic-workflow.md:implemented-runtime-flows/6-structural-blocks#2`); the salvage-over-all-or-nothing rationale is `docs/decisions/proof-preserving-mutation.md:proof-preserving-source-authority-and-the-salvage-edit-engine/part-b-salvage-edit-engine#2`.
 
@@ -215,9 +210,9 @@ A wall-time improvement that adds wrong targets, premature edits, missing eviden
 Diagnostics constrain claims; they are not chatter.
 
 - Zero `grep`/`find` matches supports “not found in this searched scope.”
-- A healthy qualified `trace` relation from the prepared code graph with no edge supports “no structural edge for this relation.”
+- A complete, correctly qualified Grep relation within its admitted corpus can support a bounded structural zero; a missing or partial prepared relation cannot.
 - Empty orientation/docs/task retrieval means that query produced no usable evidence—not universal nonexistence. A weak document lead is a ranked refinement candidate, not an answer or an absence claim; only answer-bearing returned content supports an answer within its stated scope.
-- Cross-domain project graph neighborhood absence is bounded by the returned scope and graph-health diagnostics.
+- Retired Graphify cross-domain neighborhood requests are refused; their absence bound is the refusal diagnostic, never an enabled zone.
 - Missing prepared tests are not proof no tests exist.
 
 Inspect rendered normalization and target qualification before diagnosing a tool defect.
@@ -252,17 +247,25 @@ When a finding appears, classify it before editing guidance:
 | Operator procedure | setup/debug skill |
 | Current limitation/future proposal | current plan |
 
-A defect may reveal a durable reasoning lesson, but defect-specific workarounds do not belong in runtime guidance. The change-surface decision procedure is `docs/evaluation-workflow.md:agent-evaluation-workflow/change-surface-decision#2`.
+A defect may reveal a durable reasoning lesson, but defect-specific workarounds do not belong in runtime guidance. Match verification to the changed surface using `docs/evaluation-workflow.md:agent-evaluation-workflow/release-implementation-validation-tiers/change-surface-routing-matrix#3`.
 
 ## Verification standard
 
-Match evidence to the claim (the full ladder is owned by `docs/evaluation-workflow.md:agent-evaluation-workflow/evidence-ladder#2`):
+Match evidence to the claim (`docs/evaluation-workflow.md:agent-evaluation-workflow#1` owns the practical checks):
 
 - source/unit tests: implementation contract;
 - fake backend fixtures: wrapper behavior;
 - direct real backend probes: integration parity;
 - doctor/audit: setup and artifact health;
-- focused Pi execution: runtime behavior;
-- fresh session-enabled interactive evaluation: agent choice, interpretation, and UX.
+- focused loaded Pi execution: public callability and observed functionality;
+- a bounded natural-use task: that specific intent and environment, not general agent performance.
 
-Use the model, thinking level, and session baseline owned by `docs/evaluation-workflow.md:agent-evaluation-workflow/required-baseline#2`. Never inspect or configure API keys. Automated capture may assist collection but does not replace transcript-level judgment.
+No model is forced for releases. Follow the task's model authorization; a bounded check grants no future exception. Never inspect or configure API keys. Automated capture assists evidence collection but does not make agent-behavior scoring a readiness condition.
+
+## V5 operational invariants
+
+- **Zero-disk external project state:** Derived caches, SQLite docs indexes, and `lib.*` project lenses live under `~/.pi/navigation/projects/` rather than mutating target repositories.
+- **Atomic syntax-rollback `edit`:** Newly introduced or worsened Tree-sitter grammar errors refuse atomically before writing disk bytes, preserving `[path#CURRENT_HASH]` and returning the untouched boundary window (explicit `ALLOW SYNTAX` / `FORCE SYNTAX` opts out when intentional).
+- **Polyglot `WorkspaceGraph` with honest `completeness`:** Imports, callers, and `[impact]` stay ecosystem-scoped and package-alias-qualified across Go, Rust, Python, C/C++, JVM, and TS/JS; every `refs` / `graph.*` reply carries `completeness: "exact" | "conventional" | "heuristic" | "unsupported"` so unsupported grammars never pretend `callers: [], complete: true`.
+- **Normative ADR co-location:** `read` and `code.slice` surface up to 3 concise, session-deduped normative clauses (`MUST` / `NEVER` / `WITHOUT` / `INVARIANT`, `<=120` tokens) from governing ADRs/decision docs.
+- **Deterministic pre-delivery closeout (`verify.closeout()`):** Inspects `git diff HEAD` for unmodified callers, dead unexported local symbol residue in touched files, warm LSP errors, test slop findings, and contradicted doc claims.

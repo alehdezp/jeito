@@ -5,9 +5,9 @@ export const PUBLIC_HASH_LENGTH = 8;
 export interface SnapshotBlock {
   start: number;
   end: number;
-  kind: "function" | "class" | "heading";
+  kind: "function" | "class" | "interface" | "type" | "const" | "heading";
   label: string;
-  parser?: "tree-sitter-wasm" | "deterministic-local";
+  parser?: "pi-nav-native" | "tree-sitter-wasm" | "deterministic-local";
   grammar?: string;
   grammarVersion?: string;
 }
@@ -21,6 +21,8 @@ export interface Snapshot {
   byteLength: number;
   /** 1-indexed complete source lines actually shown under this file hash. */
   seenLines?: Set<number>;
+  /** 1-indexed lines that were ellipsis-clipped in compact search output and not yet read verbatim. */
+  clippedLines?: Set<number>;
   /** Exact high-confidence structural spans minted by the read that produced this snapshot. */
   blocks?: SnapshotBlock[];
 }
@@ -35,6 +37,7 @@ export function computeTag(text: string): string {
 
 interface SnapshotAuthority {
   ranges?: [number, number][];
+  clipped?: number[];
   blocks?: SnapshotBlock[];
 }
 
@@ -45,8 +48,12 @@ export class SnapshotStore {
   #maxBytes: number;
   // Text is expensive; evicting it must not discard the authority earned by
   // delivered rows. Compact receipts share the existing byte budget, no disk.
+  // Tiny non-evicted ledger of ellipsis-clipped line numbers per (path, digest) so
+  // memory-pressure snapshot text eviction never silently unlocks clipped-line edits.
+  #clipped = new Map<string, Set<number>>();
   #authority = new Map<string, string>();
   #authorityBytes = 0;
+  #forgotten = new WeakSet<Snapshot>();
 
   constructor(options: { maxVersionsPerPath?: number; maxPaths?: number; maxBytes?: number } = {}) {
     this.#maxVersionsPerPath = options.maxVersionsPerPath ?? 8;
@@ -54,7 +61,24 @@ export class SnapshotStore {
     this.#maxBytes = options.maxBytes ?? snapshotByteLimit();
   }
 
-  record(canonicalPath: string, text: string, seenLines?: Iterable<number>, blocks?: Iterable<SnapshotBlock>): Snapshot {
+  record(
+    canonicalPath: string,
+    text: string,
+    seenLines?: Iterable<number>,
+    blocks?: Iterable<SnapshotBlock>,
+    clippedLines?: Iterable<number>,
+  ): Snapshot {
+    return this.#recordImpl(canonicalPath, text, seenLines, blocks, clippedLines, false);
+  }
+
+  #recordImpl(
+    canonicalPath: string,
+    text: string,
+    seenLines?: Iterable<number>,
+    blocks?: Iterable<SnapshotBlock>,
+    clippedLines?: Iterable<number>,
+    isRestore = false,
+  ): Snapshot {
     const normalized = normalizeForSnapshot(text);
     const digest = computeDigest(normalized);
     // Eight public hex digits reduce cross-path collision risk while the full
@@ -71,14 +95,41 @@ export class SnapshotStore {
         snapshot.seenLines = new Set<number>();
         for (const [start, end] of receipt.ranges) for (let line = start; line <= end; line++) snapshot.seenLines.add(line);
       }
+      if (receipt.clipped?.length) {
+        snapshot.clippedLines = new Set<number>(receipt.clipped);
+      }
       snapshot.blocks = receipt.blocks;
     }
     snapshot.recordedAt = Date.now();
     snapshot.byteLength = byteLength;
+    const clipKey = `${canonicalPath}\0${digest}`;
+    if (!isRestore && seenLines === undefined && clippedLines === undefined) {
+      snapshot.clippedLines?.clear();
+      this.#clipped.delete(clipKey);
+    }
     mergeSeenLines(snapshot, seenLines);
+    if (seenLines !== undefined) {
+      const pinned = this.#clipped.get(clipKey);
+      if (pinned) {
+        for (const ln of snapshot.seenLines ?? []) pinned.delete(ln);
+        if (pinned.size === 0) this.#clipped.delete(clipKey);
+      }
+    }
+    mergeClippedLines(snapshot, clippedLines);
+    if (snapshot.clippedLines?.size) {
+      let pinned = this.#clipped.get(clipKey);
+      if (!pinned) {
+        pinned = new Set<number>();
+        this.#clipped.set(clipKey, pinned);
+      }
+      for (const ln of snapshot.clippedLines) pinned.add(ln);
+    }
+    const activePinned = this.#clipped.get(clipKey);
+    if (activePinned?.size) {
+      snapshot.clippedLines = new Set<number>(activePinned);
+    }
     mergeBlocks(snapshot, blocks);
     this.#rememberAuthority(snapshot);
-    this.#versions.delete(canonicalPath);
     this.#versions.set(canonicalPath, [snapshot, ...history.filter(s => s !== snapshot)].slice(0, this.#maxVersionsPerPath));
     while (this.#versions.size > this.#maxPaths) {
       const oldest = this.#versions.keys().next().value;
@@ -90,8 +141,9 @@ export class SnapshotStore {
   }
   restore(canonicalPath: string, text: string): Snapshot | undefined {
     const digest = computeDigest(text);
-    if (!this.#authority.has(`${canonicalPath}\0${digest}`)) return undefined;
-    return this.record(canonicalPath, text);
+    const key = `${canonicalPath}\0${digest}`;
+    if (!this.#authority.has(key) && !this.#clipped.has(key)) return undefined;
+    return this.#recordImpl(canonicalPath, text, undefined, undefined, undefined, true);
   }
 
   #rememberAuthority(snapshot: Snapshot): void {
@@ -102,7 +154,8 @@ export class SnapshotStore {
       if (last && line === last[1] + 1) last[1] = line;
       else ranges!.push([line, line]);
     }
-    const encoded = JSON.stringify({ ranges, blocks: snapshot.blocks } satisfies SnapshotAuthority);
+    const clipped = snapshot.clippedLines?.size ? [...snapshot.clippedLines].sort((a, b) => a - b) : undefined;
+    const encoded = JSON.stringify({ ranges, ...(clipped ? { clipped } : {}), blocks: snapshot.blocks } satisfies SnapshotAuthority);
     const previous = this.#authority.get(key);
     if (previous) this.#authorityBytes -= Buffer.byteLength(key) + Buffer.byteLength(previous);
     this.#authority.delete(key);
@@ -115,14 +168,29 @@ export class SnapshotStore {
     }
   }
 
-  recordTrustedProof(canonicalPath: string, rawText: string, rawDigest: string, seenLines?: Iterable<number>, blocks?: Iterable<SnapshotBlock>): Snapshot {
+  recordTrustedProof(
+    canonicalPath: string,
+    rawText: string,
+    rawDigest: string,
+    seenLines?: Iterable<number>,
+    blocks?: Iterable<SnapshotBlock>,
+    clippedLines?: Iterable<number>,
+  ): Snapshot {
     const observedRawDigest = createHash("sha256").update(rawText).digest("hex").toUpperCase();
     if (observedRawDigest !== rawDigest.toUpperCase()) {
       throw new Error(`Native source proof digest mismatch for ${canonicalPath}`);
     }
-    return this.record(canonicalPath, rawText, seenLines, blocks);
+    return this.record(canonicalPath, rawText, seenLines, blocks, clippedLines);
   }
 
+
+  clippedLinesFor(canonicalPath: string, textOrDigest: string, isDigest = false): ReadonlySet<number> | undefined {
+    const digest = isDigest ? textOrDigest.toUpperCase() : computeDigest(normalizeForSnapshot(textOrDigest));
+    const pinned = this.#clipped.get(`${canonicalPath}\0${digest}`);
+    if (pinned?.size) return pinned;
+    const snap = (this.#versions.get(canonicalPath) ?? []).find(s => s.digest === digest);
+    return snap?.clippedLines?.size ? snap.clippedLines : undefined;
+  }
 
   byTag(canonicalPath: string, tag: string): Snapshot | undefined {
     const matches = (this.#versions.get(canonicalPath) ?? []).filter(s => s.tag === tag.toUpperCase());
@@ -161,6 +229,9 @@ export class SnapshotStore {
       this.#authorityBytes -= Buffer.byteLength(key) + Buffer.byteLength(encoded);
       this.#authority.delete(key);
     }
+    for (const key of this.#clipped.keys()) {
+      if (key.startsWith(`${canonicalPath}\0`)) this.#clipped.delete(key);
+    }
   }
 
   relocate(oldCanonicalPath: string, newCanonicalPath: string, digest: string): boolean {
@@ -181,10 +252,36 @@ export class SnapshotStore {
     return total;
   }
 
+  // A session switch or /tree move changes which conversation the agent is in.
+  // Seen rows belong to that conversation, so drop them; cached text stays for
+  // old-hash remaps, and edit replays the active branch once to re-earn authority.
+  forgetAuthority(): void {
+    for (const history of this.#versions.values()) for (const snapshot of history) {
+      snapshot.seenLines = new Set(); // undefined would mean the whole file
+      snapshot.blocks = undefined;
+      snapshot.clippedLines = undefined;
+      this.#forgotten.add(snapshot);
+    }
+    this.#authority.clear();
+    this.#authorityBytes = 0;
+    this.#clipped.clear();
+  }
+
+  /** Grants replayed rows to a snapshot whose authority was forgotten; true when it was. */
+  reearn(snapshot: Snapshot, recover: (text: string) => { lines: Iterable<number>; blocks?: SnapshotBlock[] } | undefined): boolean {
+    if (!this.#forgotten.delete(snapshot)) return false;
+    const recovered = recover(snapshot.text);
+    mergeSeenLines(snapshot, recovered?.lines);
+    mergeBlocks(snapshot, recovered?.blocks);
+    this.#rememberAuthority(snapshot);
+    return true;
+  }
+
   clear(): void {
     this.#versions.clear();
     this.#authority.clear();
     this.#authorityBytes = 0;
+    this.#clipped.clear();
   }
 
   #evictToByteLimit(): void {
@@ -201,7 +298,22 @@ export class SnapshotStore {
 function mergeSeenLines(snapshot: Snapshot, lines: Iterable<number> | undefined): void {
   if (lines === undefined) return;
   snapshot.seenLines ??= new Set<number>();
-  for (const line of lines) if (Number.isInteger(line) && line >= 1) snapshot.seenLines.add(line);
+  for (const line of lines) {
+    if (Number.isInteger(line) && line >= 1) {
+      snapshot.seenLines.add(line);
+      snapshot.clippedLines?.delete(line);
+    }
+  }
+}
+
+function mergeClippedLines(snapshot: Snapshot, lines: Iterable<number> | undefined): void {
+  if (lines === undefined) return;
+  for (const line of lines) {
+    if (!Number.isInteger(line) || line < 1) continue;
+    if (snapshot.seenLines?.has(line)) continue;
+    snapshot.clippedLines ??= new Set<number>();
+    snapshot.clippedLines.add(line);
+  }
 }
 
 function mergeBlocks(snapshot: Snapshot, blocks: Iterable<SnapshotBlock> | undefined): void {

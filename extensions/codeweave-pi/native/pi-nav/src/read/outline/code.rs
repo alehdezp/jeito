@@ -128,7 +128,7 @@ fn format_imports(imports: &[&str], start: u32, lang: Lang) -> String {
         String::new()
     };
     let condensed = parts.join(", ");
-    format!("[{start}-]   imports: {condensed}{suffix}")
+    format!("[{start}..]   imports: {condensed}{suffix}")
 }
 
 /// Format a single outline entry with optional indentation.
@@ -137,7 +137,7 @@ fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
     let range = if entry.start_line == entry.end_line {
         format!("[{}]", entry.start_line)
     } else {
-        format!("[{}-{}]", entry.start_line, entry.end_line)
+        format!("[{}..{}]", entry.start_line, entry.end_line)
     };
 
     let kind_label = match entry.kind {

@@ -7,6 +7,7 @@ export interface ToolCallValidationDetails {
   accepted: string[];
   guidance: string[];
   received?: unknown;
+  execution?: string;
 }
 
 export class ToolCallValidationError extends Error {
@@ -32,17 +33,23 @@ export function asToolCallValidationError(error: unknown, options: { accepted?: 
     received: error.details.received ?? options.received,
   });
 }
-export function invalidToolCallResult(tool: string, error: ToolCallValidationError) {
-  const validation: ToolCallValidationDetails = { kind: "tool-call-validation", tool, ...error.details };
+export function invalidToolCallResult(tool: string, error: ToolCallValidationError, execution?: "metadata-only") {
+  const validation: ToolCallValidationDetails = { kind: "tool-call-validation", tool, ...error.details,
+    // UI and structured consumers get the same preview, never a hidden raw-input copy.
+    received: error.details.received === undefined ? undefined : safeValue(error.details.received),
+    execution: execution === "metadata-only"
+      ? "retained cursor metadata inspected; no search page or source authority was produced. The retained request was not changed."
+      : "nothing ran; no project evidence was produced.",
+  };
   const text = [
     `INVALID CALL: ${tool}`,
     `Issue: ${validation.issue}`,
-    validation.received !== undefined ? `Received: ${safeValue(validation.received)}` : "",
+    validation.received !== undefined ? `Received: ${validation.received}` : "",
     validation.accepted.length ? "Accepted forms:" : "",
     ...validation.accepted.map(item => `- ${item}`),
     validation.guidance.length ? "Guidance:" : "",
     ...validation.guidance.map(item => `- ${item}`),
-    "Execution: nothing ran; no project evidence was produced.",
+    `Execution: ${validation.execution}`,
   ].filter(Boolean).join("\n");
   return {
     content: [{ type: "text" as const, text }],
@@ -50,7 +57,7 @@ export function invalidToolCallResult(tool: string, error: ToolCallValidationErr
       validation,
       envelope: harnessEnvelope({
         status: "error",
-        summary: `${tool} call was rejected before execution.`,
+        summary: execution === "metadata-only" ? `${tool} call was refused after metadata inspection; no result page delivered.` : `${tool} call was rejected before execution.`,
         next_actions: validation.guidance,
         artifacts: [],
         diagnostics: [validation.issue],
@@ -60,14 +67,14 @@ export function invalidToolCallResult(tool: string, error: ToolCallValidationErr
 }
 
 /** Routine navigation diagnostics must not bypass the complete-reply ceiling. */
-export function boundedInvalidToolCallResult(tool: string, error: ToolCallValidationError) {
-  const result = invalidToolCallResult(tool, error);
+export function boundedInvalidToolCallResult(tool: string, error: ToolCallValidationError, execution?: "metadata-only") {
+  const result = invalidToolCallResult(tool, error, execution);
   if (referenceTokenCount(result.content[0].text) <= 4_000) return result;
   // Do not retain the oversized rejected input in details as a second escape.
   return invalidToolCallResult(tool, new ToolCallValidationError(
     "The detailed diagnostic exceeds the 4,000-reference-token reply ceiling and was withheld.",
     { guidance: ["Use only the documented parameters and a concise request."] },
-  ));
+  ), execution);
 }
 
 export function withToolCallNormalizations<T extends { content?: Array<{ type?: string; text?: string }>; details?: Record<string, unknown> }>(result: T, normalizations: string[], boundEcho = false): T {
@@ -111,10 +118,11 @@ export function normalizedInteger(value: unknown, label: string, defaultValue: n
 }
 
 function safeValue(value: unknown): string {
+  let rendered: string;
   try {
-    const rendered = JSON.stringify(value);
-    return rendered && rendered.length > 500 ? `${rendered.slice(0, 500)}…` : rendered ?? String(value);
+    rendered = JSON.stringify(value) ?? String(value);
   } catch {
-    return String(value);
+    rendered = String(value);
   }
+  return rendered.length > 500 ? `${rendered.slice(0, 500)}…` : rendered;
 }

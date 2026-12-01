@@ -12,10 +12,9 @@ import { summarizeNavigationAudit } from "./navigation-audit.mjs";
 
 const EXTENSION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT = ".tmp/navigation-real-backend-matrix/latest.json";
-const BACKENDS = ["qmd", "graphify"];
+const BACKENDS = ["qmd"];
 const LOCAL_RUNNERS = {
   qmd: { fixture: "docs-only", expected: [".pi/navigation/state.json", ".pi-navigation.json"] },
-  graphify: { fixture: "tiny-code", expected: [".graphifyignore", ".pi/navigation/graphify/graphify-out/graph.json", ".pi/navigation/state.json", ".pi-navigation.json"] },
 };
 const UNSAFE_SEGMENTS = new Set(["node_modules", "vendor", "dist", "build", "target", "coverage", ".codanna", ".codedb-mcp", ".codescope", ".trace-mcp", "graphify-out", ".pi"]);
 
@@ -130,7 +129,6 @@ async function backendRow(backend, ctx) {
 async function runLocalSmoke(backend, runner, fixtures, env) {
   const fixture = fixtures.find(item => item.name === runner.fixture);
   if (!fixture) return { status: "failed", reason: `fixture ${runner.fixture} missing` };
-  if (backend === "graphify") await touch(join(fixture.root, ".pi", "navigation", "graphify", "graphify-out", "graph.json"), JSON.stringify({ seeded: true }));
   const before = await snapshotTree(fixture.root);
   const result = await prepareNavigation(["--path", fixture.root, "--auto", "--trigger", "first_broad_request", "--backend", backend, "--query", fixture.query], { env });
   const audit = await summarizeNavigationAudit(["--path", fixture.root], { env });
@@ -155,16 +153,9 @@ async function runLocalSmoke(backend, runner, fixtures, env) {
 
 function detectInstalled(root, env) {
   const report = inspectNavigation(root, { env });
-  const tools = report.tools ?? {};
-  const details = {
-    qmd: tools.pi_nav,
-    graphify: tools.graphify,
-    pi_nav: tools.pi_nav,
-  };
   return {
-    qmd: Boolean(tools.pi_nav?.available),
-    graphify: Boolean(tools.graphify?.available),
-    details,
+    qmd: Boolean(report.tools.pi_nav?.available),
+    details: { qmd: report.tools.pi_nav },
   };
 }
 
@@ -228,7 +219,7 @@ async function offlineEnv(options, workspace) {
   if (options.toolDir) env.PATH = [resolve(options.toolDir), base.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter);
   if (options.runLocal && !env.PI_NAV_AUTOMATION_CONFIG) {
     const configPath = join(workspace, "local-offline-navigation-config.json");
-    await writeFile(configPath, `${JSON.stringify({ providers: { allowLLM: false, allowCloud: false }, backends: { graph: { mode: "update", deepMode: "disabled" }, docs: { mode: "lexicalDocs", embeddings: false, aiSummaries: false } } }, null, 2)}\n`);
+    await writeFile(configPath, `${JSON.stringify({ providers: { allowLLM: false, allowCloud: false }, backends: { docs: { mode: "lexicalDocs", embeddings: false, aiSummaries: false } } }, null, 2)}\n`);
     env.PI_NAV_AUTOMATION_CONFIG = configPath;
   }
   return env;
@@ -269,7 +260,7 @@ function safeScope(scope) {
 }
 
 function expectedSmokeWrite(file) {
-  return file === ".pi-navigation.json" || file === ".graphifyignore" || file.startsWith(".pi/");
+  return file === ".pi-navigation.json" || file.startsWith(".pi/");
 }
 
 function relativePath(root, file) {

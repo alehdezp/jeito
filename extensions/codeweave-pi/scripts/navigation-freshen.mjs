@@ -6,17 +6,23 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { detectProjectRoot } from "./navigation-doctor.mjs";
-import { envForNavigationBackend, envWithNavigationProviders, loadNavigationAutomationConfig } from "../src/core/navigation-automation-config.ts";
 import { compileNavigationDesiredState, desiredLaneStateHash } from "../src/core/navigation-desired-state.ts";
-import { publishExistingArtifactGenerationSync } from "../src/core/navigation-generation.ts";
 import { VALUE_EXCLUDE_DIR_NAMES } from "../src/core/navigation-value-policy.ts";
 import { withLaneTransaction, withLaneTransactionSync } from "../src/core/navigation-lane-transaction.ts";
 import { appendLifecycleAuditSync } from "../src/core/navigation-lifecycle-audit.ts";
 import { syncQmdDocs } from "../src/core/qmd-docs-search.ts";
-import { ownedGraphifyBinIfPresent } from "../src/core/backend-registry.ts";
-import { defaultModelForProvider } from "../src/core/provider-registry.ts";
-import { ownedBackendRuntime } from "../src/core/owned-runtime.ts";
-
+import { loadNavigationAutomationConfig, envWithNavigationProviders } from "../src/core/navigation-automation-config.ts";
+import {
+  externalProjectStateDir,
+  hasInRepoNavigationState,
+  readOpenRouterApiKey,
+} from "../src/core/navigation-config.ts";
+import { readCandidateMetadata } from "../src/core/prepared-mutation.ts";
+import { resolvePreparationRoot } from "../src/core/project-root.ts";
+import { preflightNavigationTarget } from "../src/core/navigation-preflight.ts";
+import { planNavigationScope } from "../src/core/scope-planner.ts";
+import { enumerateNavigationCorpus } from "../src/core/navigation-corpus-policy.ts";
+import { callPiNav, graphSyncWithPiNav } from "../src/core/pi-nav-native.ts";
 
 const CONFIG_NAME = ".pi-navigation.json";
 const STATE_NAME = path.join(".pi", "navigation", "state.json");
@@ -26,7 +32,6 @@ const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_PREPARED_BUILD_TIMEOUT_MS = 20 * 60 * 1000;
 const DEFAULT_DOCS_INDEX_TIMEOUT_MS = DEFAULT_PREPARED_BUILD_TIMEOUT_MS;
 const DOC_EXTENSIONS = new Set([".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".asciidoc", ".asc", ".ipynb", ".html", ".htm"]);
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".java", ".kt", ".kts", ".rb", ".php", ".cs", ".c", ".h", ".cpp", ".hpp", ".swift", ".scala", ".sh", ".bash", ".zsh", ".fish"]);
 const DOC_SKIP_DIRS = new Set([".git", ".svn", "node_modules", "vendor", "dist", "build", "target", "coverage", ".tmp", ".pi", ".research", ".code-review-graph", "graphify-out", ".codanna", ".codedb-mcp", ".codescope", ".codesearch.db", ".rtfm", ".venv", "venv", ".cache"]);
 const DOC_IGNORE_PATTERNS = [
   ".git/", ".svn/", ".tmp/", ".pi/", ".research/", ".cache/", ".venv/", "venv/", "node_modules/", "vendor/", "dist/", "build/", "target/", "coverage/", ".code-review-graph/", "graphify-out/", ".codanna/", ".codedb-mcp/", ".codescope/", ".codesearch.db/", ".rtfm/",
@@ -42,10 +47,9 @@ const QUALITY_UNSAFE_SEGMENTS = new Set([
   ".agents", ".agent", ".claude", ".codex", ".research", ".rtfm", ".gsd",
   ".codanna", ".code-review-graph", ".codescope", ".codedb-mcp", ".codesearch.db", ".trace-mcp", ".semble", ".fastembed_cache",
 ]);
-const DEFAULT_GRAPH_QUALITY_BYTES = 64 * 1024 * 1024;
 
 export function parseArgs(argv = process.argv.slice(2)) {
-  const args = { lane: undefined, path: process.cwd(), json: false, trigger: undefined, graphifyBin: undefined, graphifyPython: undefined, graphifyMode: undefined, graphifyProvider: undefined, graphifyModel: undefined, graphifyFallbackProvider: undefined, graphifyFallbackModel: undefined, docsRepo: undefined, docsIndexPath: undefined, docsProvider: undefined, query: undefined, scope: undefined, semanticCache: undefined, timeoutMs: undefined };
+  const args = { lane: undefined, path: process.cwd(), json: false, inRepo: false, trigger: undefined, docsRepo: undefined, docsIndexPath: undefined, docsProvider: undefined, query: undefined, scope: undefined, semanticCache: undefined, timeoutMs: undefined };
   const rest = [...argv];
   if (rest[0] && !rest[0].startsWith("--")) args.lane = rest.shift();
   for (let i = 0; i < rest.length; i++) {
@@ -57,10 +61,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
     };
     if (flag === "--path" || flag === "-C") args.path = value();
     else if (flag === "--json") args.json = true;
+    else if (flag === "--in-repo") args.inRepo = true;
     else if (flag === "--trigger") args.trigger = value();
-    else if (flag === "--graphify-mode") args.graphifyMode = value();
-    else if (flag === "--graphify-provider") args.graphifyProvider = value();
-    else if (flag === "--graphify-model") args.graphifyModel = value();
+    else if (flag.startsWith("--graphify-")) throw new Error("Graphify is retired; no extraction, replacement or state change was attempted");
     else if (flag === "--docs-repo") args.docsRepo = value();
     else if (flag === "--docs-index-path") args.docsIndexPath = value();
     else if (flag === "--docs-provider") args.docsProvider = value();
@@ -77,6 +80,10 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (flag === "--verify-timeout-ms") args.verifyTimeoutMs = Number(value());
     else if (flag === "--help" || flag === "-h") args.help = true;
     else throw new Error(`unknown argument: ${flag}`);
+  }
+  if (args.lane === "code") {
+    const unsupported = ["trigger", "docsRepo", "docsIndexPath", "docsProvider", "maxFiles", "query", "scope", "semanticCache", "useEmbeddings", "useAiSummaries", "forceReindex", "cleanupLegacyDocs", "timeoutMs", "verifyTimeoutMs"].filter(key => args[key] !== undefined);
+    if (unsupported.length) throw new Error(`Code refresh does not accept docs-only parameters: ${unsupported.join(", ")}`);
   }
   return args;
 }
@@ -96,10 +103,52 @@ function withFreshenTransaction(lane, root, options, operation) {
 }
 
 
+/** A manual request uses the existing admission, private store and supervised
+ * writer, but never acquires the process-local automatic lifecycle reservation. */
+export async function freshenCode(startPath = process.cwd(), options = {}) {
+  const signal = options.signal ?? new AbortController().signal;
+  const root = realpathSync.native(resolveFreshenRoot(startPath));
+  const refused = (root_cause, extra = {}) => errorReport({ summary: "Code index refresh refused.", root, root_cause,
+    stop_condition: "Preserve existing state; inspect project or automation policy.", next_actions: [], diagnostics: ["code_maintenance_refused"], ...extra });
+  try {
+    signal.throwIfAborted();
+    const loaded = loadNavigationAutomationConfig(options.configOptions ?? {});
+    if (loaded.loadFailed) throw new Error("Code refresh requires a readable machine automation configuration");
+    const config = loaded.config;
+    const local = readCandidateMetadata(root, ".pi-navigation.json") ?? {};
+    readCandidateMetadata(root, ".pi/navigation/state.json");
+    if (local.architecture === false || local.architecture?.enabled === false
+      || config.backends.architecture === false || config.backends.architecture?.enabled === false
+      || config.backends.crg?.enabled === false) throw new Error("Code analysis is explicitly disabled by project or backend policy");
+    const admitted = await resolvePreparationRoot(root, { home: options.home, signal });
+    if (!admitted.allowed || admitted.root !== root) throw new Error(admitted.reason);
+    const timeoutMs = Math.min(1_200_000, config.automation.startupAutoPrepareActionTimeoutMs);
+    const synced = await graphSyncWithPiNav({ root, force: Boolean(options.forceReindex), timeoutMs, signal, callNative: options.callNative ?? callPiNav });
+    if (!synced?.ok) {
+      return errorReport({ summary: "Code graph refresh did not complete.", root, root_cause: "pi-nav graph sync returned unavailable",
+        stop_condition: "Retry after checking pi-nav runtime status.", next_actions: [], diagnostics: ["code_graph_sync_unavailable"] });
+    }
+    return {
+      status: "success",
+      summary: `Code graph refreshed (${synced.totalFiles ?? 0} files, ${synced.totalNodes ?? 0} nodes, ${synced.totalEdges ?? 0} edges).`,
+      root,
+      next_actions: [`Inspect code with grep({pattern:'KnownSymbol', paths:'${root}'}).`],
+      diagnostics: ["freshened_lane=code", "engine=pi-nav-graph-sqlite"],
+    };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return refused(String(error?.message ?? error));
+  }
+}
+
 export async function freshenDocs(startPath = process.cwd(), options = {}) {
+  const env = options.env ?? lifecycleFreshenEnv(process.env);
   const root = resolveFreshenRoot(startPath);
+  const useInRepo = Boolean(options.inRepo) || hasInRepoNavigationState(root);
+  const effectiveHome = options.home ?? (options.env && !("HOME" in options.env) ? root : undefined);
+  const lockRoot = useInRepo ? root : externalProjectStateDir(root, env, effectiveHome);
   return withLaneTransaction({
-    root,
+    root: lockRoot,
     lane: "docs",
     desiredStateHash: "qmd-sections-v3",
     extensionVersion: "0.9.0",
@@ -107,7 +156,7 @@ export async function freshenDocs(startPath = process.cwd(), options = {}) {
     operation: "qmd_section_reconcile",
     timeoutMs: 120_000,
     staleMs: 60_000,
-  }, () => freshenDocsUnlocked(startPath, options));
+  }, () => freshenDocsUnlocked(startPath, { ...options, env, inRepo: useInRepo }));
 }
 
 async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
@@ -115,8 +164,11 @@ async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
   const root = resolveFreshenRoot(startPath);
   const scopeRel = options.scope ? relativeDisplay(root, path.resolve(root, options.scope)) : ".";
   const docsRoot = scopeRel === "." ? root : path.resolve(root, scopeRel);
-  const configPath = path.join(root, CONFIG_NAME);
-  const statePath = path.join(root, STATE_NAME);
+  const useInRepo = Boolean(options.inRepo) || hasInRepoNavigationState(root);
+  const effectiveHome = options.home ?? (options.env && !("HOME" in options.env) ? root : undefined);
+  const stateDir = useInRepo ? path.join(root, ".pi", "navigation") : externalProjectStateDir(root, env, effectiveHome);
+  const configPath = useInRepo ? path.join(root, CONFIG_NAME) : path.join(stateDir, "config.json");
+  const statePath = path.join(stateDir, "state.json");
   const config = readJson(configPath) ?? {};
   const existingDocs = typeof config.docs === "object" ? config.docs : {};
   const repoName = options.docsRepo || env.PI_NAV_DOC_REPO?.replace(/^local\//, "") || String(existingDocs.repo ?? "").replace(/^local\//, "") || currentDocsRepoName(root);
@@ -126,10 +178,11 @@ async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
     && !String(existingDocs.queryTransport ?? "").trim()
     && !String(existingDocs.indexCommand ?? "").trim();
   const existingQmdIndexPath = existingIsQmd ? existingDocs.indexPath : undefined;
-  const docsIndexPath = path.resolve(root, String(options.docsIndexPath ?? existingQmdIndexPath ?? path.join(".pi", "navigation", "qmd")));
-  const docsIndexPathRel = relativeDisplay(root, docsIndexPath);
-  const automation = loadNavigationAutomationConfig({ env, home: options.home ?? (options.env && !("HOME" in options.env) ? root : undefined) });
-  const docsEnv = envWithNavigationProviders(automation, env);
+  const defaultDocsIndexPath = useInRepo ? path.join(root, ".pi", "navigation", "qmd") : path.join(stateDir, "docs.sqlite");
+  const docsIndexPath = path.resolve(root, String(options.docsIndexPath ?? existingQmdIndexPath ?? defaultDocsIndexPath));
+  const docsIndexPathStored = useInRepo ? relativeDisplay(root, docsIndexPath) : docsIndexPath;
+  const automation = loadNavigationAutomationConfig({ env, home: effectiveHome });
+  const docsEnv = envWithNavigationProviders(automation, env, effectiveHome);
   console.error(`[navigation-freshen] Reconciling QMD Markdown sections for ${scopeRel}…`);
   let qmd;
   let requestedProvider = "lexical";
@@ -137,39 +190,50 @@ async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
     const configuredProvider = String(options.docsProvider ?? existingDocs.embeddingProvider ?? existingDocs.embedding_provider ?? automation.config.backends.docs?.embeddingProvider ?? "auto").trim().toLowerCase();
     requestedProvider = options.useEmbeddings === false || options.useEmbeddings === "false" ? "lexical" : configuredProvider;
     if (!["auto", "local", "zeroentropy", "voyage", "openrouter", "lexical"].includes(requestedProvider)) throw new Error(`Unsupported QMD docs provider: ${requestedProvider}. Use auto, local, zeroentropy, voyage, openrouter, or lexical.`);
-    const zeroEntropyAllowed = automation.config.providers.allowCloud && automation.config.providers.allowEmbeddings && automation.config.providers.allowed.includes("zeroentropy");
     const localAllowed = automation.config.providers.allowEmbeddings;
     if (requestedProvider === "local" && !localAllowed) throw new Error("QMD local inference is disabled by providers.allow_embeddings.");
-    if (requestedProvider === "zeroentropy" && !zeroEntropyAllowed) throw new Error("ZeroEntropy docs inference is disabled by provider policy.");
-    const voyageAllowed = automation.config.providers.allowCloud && automation.config.providers.allowEmbeddings && automation.config.providers.allowed.includes("voyage");
-    if (requestedProvider === "voyage" && !voyageAllowed) throw new Error("Voyage docs inference is disabled by provider policy.");
-    const openRouterAllowed = automation.config.providers.allowCloud && automation.config.providers.allowEmbeddings && automation.config.providers.allowed.includes("openrouter");
+    const allowedList = Array.isArray(automation.config.providers.allowed) ? automation.config.providers.allowed : [];
+    const openRouterAllowed = automation.config.providers.allowCloud
+      && automation.config.providers.allowEmbeddings
+      && (allowedList.includes("openrouter") || allowedList.includes("zeroentropy") || allowedList.includes("voyage") || requestedProvider === "auto");
     if (requestedProvider === "openrouter" && !openRouterAllowed) throw new Error("OpenRouter docs inference is disabled by provider policy.");
-    const semanticProvider = requestedProvider === "local"
-      ? "local"
-      : requestedProvider === "zeroentropy"
-        ? "zeroentropy"
-        : requestedProvider === "voyage"
-          ? "voyage"
-          : requestedProvider === "openrouter"
+    const offline = docsEnv.PI_OFFLINE === "1";
+    const openRouterKey = readOpenRouterApiKey(docsEnv, effectiveHome);
+    const semanticProvider = requestedProvider === "lexical"
+      ? undefined
+      : requestedProvider === "local"
+        ? "local"
+        : requestedProvider === "openrouter"
+          ? "openrouter"
+          : (!options.qmdLlm && openRouterAllowed && openRouterKey && !offline)
             ? "openrouter"
-            : requestedProvider === "auto" && zeroEntropyAllowed && docsEnv.ZEROENTROPY_API_KEY
-              ? "zeroentropy"
-              : requestedProvider === "auto" && voyageAllowed && docsEnv.VOYAGE_API_KEY
-                ? "voyage"
-                : requestedProvider === "auto" && localAllowed
-                  ? "local"
-                  : undefined;
-    const apiKey = semanticProvider === "zeroentropy" ? docsEnv.ZEROENTROPY_API_KEY : semanticProvider === "voyage" ? docsEnv.VOYAGE_API_KEY : semanticProvider === "openrouter" ? docsEnv.OPENROUTER_API_KEY : undefined;
-    // Manual freshen retains its documented interrupted-download recovery;
-    // startup, broad-request and cadence work may use only installed assets.
-    const allowModelDownloads = options.trigger == null || options.trigger === "manual_prepare" || options.trigger === "manual_freshen";
-    qmd = await syncQmdDocs({ root: docsRoot, projectRoot: root, indexPath: docsIndexPath, repo, semanticProvider, apiKey, llm: options.qmdLlm, fetchImpl: options.providerFetch ?? options.zeroEntropyFetch, callNative: options.callNative, signal: options.signal, paths: options.paths, allowModelDownloads });
+            : localAllowed
+              ? "local"
+              : undefined;
+    const apiKey = semanticProvider === "openrouter" ? openRouterKey : undefined;
+    // Project reconciliation cannot acquire models or bypass machine-setup verification.
+    qmd = await syncQmdDocs({
+      root: docsRoot,
+      projectRoot: root,
+      indexPath: docsIndexPath,
+      repo,
+      semanticProvider,
+      apiKey,
+      openRouterApiKey: semanticProvider === "openrouter" ? openRouterKey : "",
+      allowCloud: automation.config.providers.allowCloud !== false,
+      offline,
+      env: docsEnv,
+      llm: options.qmdLlm,
+      fetchImpl: options.providerFetch ?? options.zeroEntropyFetch,
+      callNative: options.callNative,
+      signal: options.signal,
+      paths: options.paths,
+    });
   } catch (error) {
     return errorReport({
       summary: "QMD section reconciliation failed",
       root,
-      root_cause: String(error?.message ?? error).replace(/ze_[A-Za-z0-9]+/g, "<redacted>"),
+      root_cause: String(error?.message ?? error).replace(/(?:ze_|sk-or-)[A-Za-z0-9_-]+/g, "<redacted>"),
       safe_retry: "Fix the reported QMD/pi-nav/filesystem failure and rerun incremental docs freshen.",
       stop_condition: "Do not report current docs readiness from a failed reconciliation.",
       diagnostics: ["qmd_docs_reconcile_failed=true"],
@@ -189,7 +253,7 @@ async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
     backend: "qmd",
     repo,
     root: scopeRel,
-    indexPath: docsIndexPathRel,
+    indexPath: docsIndexPathStored,
     embeddingProvider: requestedProvider,
   };
   for (const key of ["queryCommand", "queryTransport", "indexCommand", "quality", "aiSummaries", "summaryProvider", "summaryModel", "useEmbeddings", "useAiSummaries"]) delete config.docs[key];
@@ -200,7 +264,7 @@ async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
     backend: "qmd",
     repo,
     root: scopeRel,
-    indexPath: docsIndexPathRel,
+    indexPath: docsIndexPathStored,
     indexedAt: new Date().toISOString(),
     generationId: qmd.generation,
     refreshStatus: "ready",
@@ -225,452 +289,10 @@ async function freshenDocsUnlocked(startPath = process.cwd(), options = {}) {
 
 
 
-export function freshenGraph(startPath = process.cwd(), options = {}) {
-  const lockRoot = detectProjectRoot(startPath);
-  return withFreshenTransaction("graph", lockRoot, options, () => freshenGraphUnlocked(startPath, options));
+export function freshenGraph(_startPath = process.cwd(), _options = {}) {
+  throw new Error("Graphify is retired; existing graph stores and configuration were not changed");
 }
 
-function freshenGraphUnlocked(startPath = process.cwd(), options = {}) {
-  let env = options.env ?? lifecycleFreshenEnv(process.env);
-  const root = resolveFreshenRoot(startPath);
-  const command = options.graphifyBin || ownedGraphifyBinIfPresent();
-  if (!command) {
-    return errorReport({
-      summary: "Extension-owned Graphify runtime is unavailable",
-      root,
-      root_cause: "The verified extension-owned Graphify executable is not provisioned.",
-      safe_retry: "Run /navigation-setup in Pi, then retry graph preparation.",
-      stop_condition: "Do not enable the graph lane until /navigation-setup verifies Graphify 0.9.23.",
-      next_actions: ["Run /navigation-setup in Pi."],
-      diagnostics: ["missing_graphify_bin=true"],
-    });
-  }
-
-  const updateTarget = options.scope ? path.resolve(root, options.scope) : root;
-  const graphOutDir = path.join(root, ".pi", "navigation", "graphify");
-  const graphPath = path.join(graphOutDir, "graphify-out", "graph.json");
-  const graphManifestPath = path.join(graphOutDir, "graphify-out", "manifest.json");
-  const graphPathRel = relativeDisplay(root, graphPath);
-  const scopeRel = path.resolve(updateTarget) === path.resolve(root) ? "." : relativeDisplay(root, updateTarget);
-  const configPath = path.join(root, CONFIG_NAME);
-  const statePath = path.join(root, STATE_NAME);
-  const graphifySettings = graphifyExtractionSettings(options, env);
-  // MiniMax (and any OpenAI-compatible graph provider) rides graphify's built-in
-  // openai backend via a scoped env, so the extension needs no machine-local
-  // ~/.graphify/providers.json and never clobbers the global OPENAI_* the QMD lane
-  // may use. See graphifyProviderEnv below + docs/graphify/upgrade-0.9.23.md (D3).
-  const automation = loadNavigationAutomationConfig({ env, home: options.home ?? (options.env && !("HOME" in options.env) ? root : undefined) });
-  env = { ...envForNavigationBackend("graphify", automation, env), ...graphifyProviderEnv(graphifySettings.primary.backend, env) };
-  const existingConfig = readJson(configPath) ?? {};
-  const existingState = readJson(statePath) ?? {};
-  // Local updates never select a provider. Do not hash inferred cloud defaults
-  // that this path deliberately omits from the persisted graph configuration.
-  const desiredProvider = graphifySettings.mode === "update" ? {} : {
-    provider: graphifySettings.primary.backend,
-    ...(graphifySettings.primary.model ? { model: graphifySettings.primary.model } : {}),
-  };
-  const desired = compileNavigationDesiredState({
-    root,
-    automation: automation.config,
-    projectConfig: { ...existingConfig, graph: { ...(typeof existingConfig.graph === "object" ? existingConfig.graph : {}), enabled: true, root: scopeRel, mode: graphifySettings.mode, ...desiredProvider } },
-    oneRun: options.graphifyMode ? { graph: { mode: graphifySettings.mode, aiSummaries: /deep|rich/i.test(graphifySettings.mode), ...desiredProvider } } : undefined,
-    trigger: options.trigger ?? "manual_freshen",
-    backendIdentities: { graph: { available: true, compatible: true, version: options.graphifyVersion ?? env.PI_NAV_GRAPHIFY_VERSION ?? "0.9.23", schemaVersion: "1" } },
-    providerAvailable: { graph: graphifyProviderAvailable(graphifySettings.mode, graphifySettings.primary.backend, env) },
-  });
-  const desiredGraph = desired.lanes.graph;
-  const graphDesiredHash = desiredLaneStateHash(desired, "graph");
-  desired.desiredStateHash = graphDesiredHash;
-  const graphifyIgnore = ensureGraphifyIgnoreDefaults(root);
-  const baselineRestore = restoreVerifiedGraphifyWorkingBaseline({ root, graphPath, graphManifestPath, config: existingConfig, state: existingState });
-  let preservedGeneration;
-  if (existsSync(graphPath)) {
-    try {
-      preservedGeneration = preserveExistingGraphForQueries({ root, graphPath, graphManifestPath, configPath, statePath, command, scopeRel, desired, desiredGraph });
-    } catch (error) {
-      return errorReport({
-        summary: "Graphify refresh refused to risk the existing graph",
-        root,
-        root_cause: `The existing graph could not be published as an immutable fallback before refresh: ${String(error?.message ?? error)}`,
-        safe_retry: "Repair or verify the existing graph, then rerun the explicit Graphify refresh.",
-        stop_condition: "Do not remove or overwrite graphify-out until a verified fallback generation is queryable.",
-        diagnostics: ["graphify_existing_generation_preserve_failed=true"],
-      });
-    }
-  }
-  const graphFailure = report => {
-    const failure = errorReport(report);
-    if (preservedGeneration) recordGraphRefreshUnavailable({ root, configPath, statePath, failure });
-    return failure;
-  };
-  const initialGraphSanitize = sanitizeExternalGraphSourceFiles({ root, graphPath });
-  const preclean = inspectGraphRepairNeed({ root, graphPath, scopeRel, configPath, statePath });
-  const ignorePolicyChanged = graphifyIgnorePolicyNewerThanGraph({ root, updateTarget, graphPath });
-  const rebuildDiagnostics = [...graphifyIgnore.diagnostics, ...baselineRestore.diagnostics, ...initialGraphSanitize.diagnostics, ...(preservedGeneration ? [`graphify_existing_generation_preserved=${preservedGeneration.id}`] : []), ...preclean.diagnostics, ...(ignorePolicyChanged ? ["graphify_ignore_policy_changed=true"] : [])];
-  if (graphifySettings.mode === "rich-update") {
-    const scopeRepairReason = (preclean.reasons ?? []).find(reason => reason.startsWith("scope_changed:"));
-    const graphQualityBeforeUpdate = verifyGraphIndexQuality(graphPath);
-    const baselineRebuildReason = !existsSync(graphPath)
-      ? "existing graph is missing"
-      : !validGraphifyManifest(graphManifestPath)
-        ? existsSync(graphManifestPath) ? "incremental manifest is structurally invalid" : "incremental manifest is missing"
-        : graphQualityBeforeUpdate.status !== "success" && !(graphQualityBeforeUpdate.diagnostics ?? []).includes("graph_unsafe_path=true")
-          ? "existing graph is structurally unreadable"
-          : scopeRepairReason;
-    let rich;
-    if (baselineRebuildReason) {
-      const recovery = runGraphifyBaselineRebuild({ root, updateTarget, graphPath, graphManifestPath, graphOutDir, command, settings: graphifySettings.primary, options, env, repairDiagnostics: [`graphify_full_rebuild_reason=${baselineRebuildReason}`, ...rebuildDiagnostics] });
-      if (recovery.status !== "success") {
-        recordGraphRefreshUnavailable({ root, configPath, statePath, failure: recovery });
-        return errorReport({ summary: recovery.summary, root, root_cause: recovery.root_cause, safe_retry: recovery.safe_retry, stop_condition: preservedGeneration ? "The verified graph remains query-ready while automatic lifecycle retry is pending." : "Graph map remains unavailable until the unusable baseline is rebuilt and verified.", stdout: recovery.stdout, stderr: recovery.stderr, next_actions: recovery.next_actions, diagnostics: recovery.diagnostics });
-      }
-      rich = recovery;
-    } else {
-      rich = runGraphifyIncrementalCandidate({ root, updateTarget, graphPath, graphManifestPath, graphOutDir, command, settings: graphifySettings.primary, options, env, repairDiagnostics: rebuildDiagnostics });
-      if (rich.status !== "success") {
-        recordGraphRefreshUnavailable({ root, configPath, statePath, failure: rich });
-        return errorReport({ summary: rich.summary, root, root_cause: rich.root_cause, safe_retry: rich.safe_retry, stop_condition: preservedGeneration ? "The verified graph remains query-ready; automatic mode retries the refresh after backoff." : "Graph map remains unavailable until the specific incremental failure is repaired or an explicit baseline rebuild is justified.", stdout: rich.stdout, stderr: rich.stderr, next_actions: rich.next_actions, diagnostics: ["graphify_full_rebuild_skipped=incremental_failure", ...rich.diagnostics] });
-      }
-    }
-    // The source tree may change while a long rich extraction is running. Do
-    // not publish that already-stale candidate: incrementally catch up against
-    // the just-written manifest until one atomic snapshot matches live mtimes.
-    let convergenceAttempts = 0;
-    for (;;) {
-      const drift = graphifyManifestDrift(root, graphManifestPath);
-      if (!drift) break;
-      if (convergenceAttempts >= 2) {
-        return graphFailure({
-          summary: "Graphify source kept changing during refresh",
-          root,
-          root_cause: `The candidate manifest changed again before publication (${drift}).`,
-          safe_retry: "Automatic lifecycle will retry after source activity settles.",
-          stop_condition: "The verified graph remains query-ready; no stale candidate was published.",
-          failureClass: "source_churn",
-          recoveryDecision: "retry_next_lifecycle",
-          diagnostics: ["graphify_convergence_retry_exhausted=true", `graphify_convergence_last_drift=${drift}`],
-        });
-      }
-      convergenceAttempts += 1;
-      rich = runGraphifyIncrementalCandidate({ root, updateTarget, graphPath, graphManifestPath, graphOutDir, command, settings: graphifySettings.primary, options, env, repairDiagnostics: [...rebuildDiagnostics, `graphify_convergence_retry=${convergenceAttempts}`, `graphify_convergence_drift=${drift}`] });
-      if (rich.status !== "success") {
-        recordGraphRefreshUnavailable({ root, configPath, statePath, failure: rich });
-        return errorReport({ summary: rich.summary, root, root_cause: rich.root_cause, safe_retry: rich.safe_retry, stop_condition: "The verified graph remains query-ready; automatic mode retries the refresh after backoff.", stdout: rich.stdout, stderr: rich.stderr, next_actions: rich.next_actions, diagnostics: ["graphify_convergence_retry_failed=true", ...rich.diagnostics] });
-      }
-    }
-    if (!existsSync(graphPath)) {
-      return graphFailure({ summary: "Graphify rich update completed but graph.json was not created", root, root_cause: `Graphify rich update reported success, but ${graphPath} does not exist.`, safe_retry: "Inspect rich update output and rerun navigation-freshen graph.", stop_condition: "Do not enable the graph lane until graphify-out/graph.json exists.", stdout: rich.stdout, stderr: rich.stderr, diagnostics: ["graphify_graph_missing_after_rich_update=true", ...rich.diagnostics] });
-    }
-    const richGraphSanitize = sanitizeExternalGraphSourceFiles({ root, graphPath });
-    const graphQuality = verifyGraphIndexQuality(graphPath);
-    if (graphQuality.status !== "success") {
-      return graphFailure({ summary: "Graphify rich update produced a graph but quality verification failed", root, root_cause: graphQuality.root_cause, safe_retry: graphQuality.safe_retry, stop_condition: "Do not enable the graph lane until graph paths exclude generated/vendor/cache/archive noise.", stdout: rich.stdout, stderr: rich.stderr, next_actions: ["Fix .graphifyignore/scope selection, clean graph artifacts, then rerun navigation-freshen graph."], diagnostics: ["graphify_quality_verify_failed=true", ...(graphQuality.diagnostics ?? []), ...richGraphSanitize.diagnostics, ...rich.diagnostics] });
-    }
-    const verify = verifyGraphifyQuery({ root, command, graphPath, env, query: options.query || "project structure", timeoutMs: options.verifyTimeoutMs ?? 60_000 });
-    if (verify.status !== "success") {
-      return graphFailure({ summary: "Graphify rich update produced a graph but query verification failed", root, root_cause: verify.root_cause, safe_retry: verify.safe_retry, stop_condition: "Do not enable the graph lane until Graphify query can read the refreshed graph.", stdout: rich.stdout, stderr: verify.stderr, next_actions: ["Fix Graphify graph/query issues, then rerun navigation-freshen graph."], diagnostics: ["graphify_query_verify_failed=true", ...(verify.diagnostics ?? []), ...rich.diagnostics] });
-    }
-    const freshenedAt = new Date().toISOString();
-    const graphMtime = statSync(graphPath).mtime.toISOString();
-    const config = readJson(configPath) ?? {};
-    const state = readJson(statePath) ?? {};
-    state.indexes = state.indexes ?? {};
-    const semanticExtractionObserved = rich.semanticExtractionObserved || firstBoolean(config?.graph?.semanticExtractionObserved, state?.indexes?.graph?.semanticExtractionObserved) === true;
-    const lastRichUpdate = rich.metrics ? {
-      operation: rich.metrics.operation,
-      changedFiles: rich.metrics.changedFiles,
-      codeFiles: rich.metrics.codeFiles,
-      semanticFiles: rich.metrics.semanticFiles,
-      deletedFiles: rich.metrics.deletedFiles,
-      inputTokens: rich.metrics.inputTokens,
-      outputTokens: rich.metrics.outputTokens,
-      durationMs: rich.metrics.durationMs,
-      llmRichness: rich.metrics.llmRichness,
-      nodes: rich.metrics.nodes,
-      edges: rich.metrics.edges,
-      ...(rich.metrics.identityCollisionRemaps ? { identityCollisionRemaps: rich.metrics.identityCollisionRemaps } : {}),
-      ...(rich.metrics.skippedEdgeCollisions ? { skippedEdgeCollisions: rich.metrics.skippedEdgeCollisions } : {}),
-      reportPath: rich.metrics.reportPath,
-      historyPath: rich.metrics.historyPath,
-      ...(rich.metrics.shrinkRecovery ? { shrinkRecovery: rich.metrics.shrinkRecovery } : {}),
-    } : undefined;
-    const providerFields = { provider: graphifySettings.primary.backend, ...(graphifySettings.primary.model ? { model: graphifySettings.primary.model } : {}) };
-    const sourceSnapshotIdentity = existsSync(graphManifestPath) ? createHash("sha256").update(readFileSync(graphManifestPath)).digest("hex") : undefined;
-    const generation = publishGraphifyGeneration(root, graphPath, graphManifestPath, desired, desiredGraph);
-    const publishedGraphPath = path.join(generation.artifactPath, "graph.json");
-    const publishedManifestPath = path.join(generation.artifactPath, "manifest.json");
-    const sourceManifestPath = existsSync(publishedManifestPath) ? relativeDisplay(root, publishedManifestPath) : undefined;
-    const publishedGraphPathRel = relativeDisplay(root, publishedGraphPath);
-    const graphConfig = { ...(typeof config.graph === "object" ? config.graph : {}), enabled: true, backend: "Graphify", command, graphPath: publishedGraphPathRel, root: scopeRel, mode: "richUpdate", semanticExtractionObserved, updatedAt: freshenedAt, graphMtime, sourceSnapshotIdentity, sourceManifestPath, ...(lastRichUpdate ? { lastRichUpdate } : {}), ...providerFields, refreshStatus: "ready", sourceFreshnessStatus: "current" };
-    const graphState = { ...(typeof state.indexes.graph === "object" ? state.indexes.graph : {}), graphPath: publishedGraphPathRel, root: scopeRel, updatedAt: freshenedAt, graphMtime, mode: "richUpdate", semanticExtractionObserved, sourceSnapshotIdentity, sourceManifestPath, ...(lastRichUpdate ? { lastRichUpdate } : {}), ...providerFields, desiredStateHash: desired.desiredStateHash, rootIdentity: desired.rootIdentity, ownedScopeDigest: desiredGraph.scopeDigest, requestedQuality: desiredGraph.requested, effectiveQuality: desiredGraph.effective, backendIdentity: { name: desiredGraph.backend, version: desiredGraph.backendVersion, schemaVersion: desiredGraph.schemaVersion }, generationId: generation.id, artifactGeneration: generation, lastProbeStatus: "ready", lastProbeAt: new Date().toISOString(), refreshStatus: "ready", sourceFreshnessStatus: "current" };
-    for (const value of [graphConfig, graphState]) {
-      delete value.lastRefreshFailure;
-      delete value.dirtySince;
-      delete value.dirtyTrigger;
-      delete value.dirtyPaths;
-    }
-    config.graph = graphConfig;
-    state.indexes = state.indexes ?? {};
-    state.indexes.graph = graphState;
-    writeJson(configPath, config);
-    writeJson(statePath, state);
-    return { status: "success", summary: rich.summary, root, configPath, statePath, graphPath: publishedGraphPath, graphPathRel: publishedGraphPathRel, scope: scopeRel, stdout: rich.stdout, stderr: rich.stderr, verify: { summary: verify.summary, outputBytes: verify.outputBytes, semanticExtractionObserved, lastRichUpdate }, next_actions: [`explore({ view:"map", query:"${escapeForAction(options.query || "project structure")}", scope:"${escapeForAction(root)}" })`], diagnostics: ["query_time_rebuild=false", "freshened_lane=graph", "graphify_mode=richUpdate", `desired_state_hash=${desired.desiredStateHash}`, `graphify_generation=${generation.id}`, `graphify_backend=${graphifySettings.primary.backend}`, ...(graphifySettings.primary.model ? [`graphify_model=${graphifySettings.primary.model}`] : []), semanticExtractionObserved ? "graphify_semantic_extraction_observed=true" : "graphify_semantic_extraction_observed=preserved_or_not_needed", `graph_scope=${scopeRel}`, `verified_output_bytes=${verify.outputBytes}`, ...richGraphSanitize.diagnostics, ...rich.diagnostics] };
-  }
-  if (preclean.needsRepair) {
-    const scopeChanged = (preclean.reasons ?? []).some(reason => reason.startsWith("scope_changed:"));
-    return graphFailure({ summary: scopeChanged ? "Graphify baseline scope changed" : "Graphify working graph requires incremental source cleanup", root, root_cause: `The existing graph requires repair (${(preclean.reasons ?? []).join(", ")}); deleting it before refresh is not allowed.`, safe_retry: scopeChanged ? "Use rich-update so the scope transition is handled by a staged baseline rebuild." : "Use rich-update so stale generated/vendor provenance is pruned incrementally with provenance verification.", stop_condition: "Do not delete or replace the working graph before a verified candidate is available.", failureClass: scopeChanged ? "baseline_scope_incompatible" : "source_policy_reconciliation_required", recoveryDecision: scopeChanged ? "baseline_rebuild_allowed" : "fail_closed", diagnostics: ["graphify_destructive_preclean_skipped=true", ...rebuildDiagnostics] });
-  }
-  const primaryArgs = graphifyExtractArgs(updateTarget, graphOutDir, graphifySettings.primary, graphifySettings.mode);
-  const graphifyEnv = graphifySettings.mode === "update" ? graphifyUpdateEnv(env, graphOutDir) : { ...env, GRAPHIFY_FORCE: "1" };
-  let update = spawnSync(command, primaryArgs, {
-    cwd: root,
-    env: graphifyEnv,
-    encoding: "utf8",
-    timeout: Number(options.timeoutMs ?? 600_000),
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  let graphifyRun = graphifySettings.primary;
-  let graphifyArgs = primaryArgs;
-  let fallbackAttempt;
-  if ((update.error || update.status !== 0) && graphifySettings.fallback) {
-    const fallbackArgs = graphifyExtractArgs(updateTarget, graphOutDir, graphifySettings.fallback, graphifySettings.mode);
-    fallbackAttempt = { status: update.status, stderr: trim(update.stderr || update.error?.message), stdout: trim(update.stdout) };
-    update = spawnSync(command, fallbackArgs, {
-      cwd: root,
-      env: graphifyEnv,
-      encoding: "utf8",
-      timeout: Number(options.timeoutMs ?? 600_000),
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    graphifyRun = graphifySettings.fallback;
-    graphifyArgs = fallbackArgs;
-  }
-
-  const graphifyOperation = graphifySettings.mode === "update" ? "Graphify update" : "Graphify deep extract";
-  const graphifyFailureCause = graphifySettings.mode === "update"
-    ? "The explicit Graphify update command returned a non-zero status or failed to start."
-    : "The explicit Graphify extract --mode deep command returned a non-zero status or failed to start.";
-  const graphifyRetry = graphifySettings.mode === "update"
-    ? "Inspect Graphify stdout/stderr and rerun navigation-freshen graph with --graphify-mode update."
-    : "Inspect Graphify stderr/stdout, provider API keys/model names, and rerun navigation-freshen graph.";
-
-  if (update.error || update.status !== 0) {
-    return graphFailure({
-      summary: `${graphifyOperation} failed${update.status === null ? "" : ` (${update.status})`}`,
-      root,
-      root_cause: graphifyFailureCause,
-      safe_retry: graphifyRetry,
-      stop_condition: "Do not enable the graph lane from this run; graphify-out/graph.json was not refreshed successfully.",
-      stdout: trim(update.stdout),
-      stderr: trim(update.stderr || update.error?.message),
-      next_actions: [graphifySettings.mode === "update" ? "Inspect Graphify update output, then rerun local graph update." : "Inspect Graphify extract output, provider configuration, and model name, then rerun navigation-freshen graph."],
-      diagnostics: [graphifySettings.mode === "update" ? "graphify_update_failed=true" : "graphify_extract_failed=true", ...(graphifySettings.mode === "update" ? [] : [`graphify_backend=${graphifyRun.backend}`, ...(graphifyRun.model ? [`graphify_model=${graphifyRun.model}`] : [])]), ...(fallbackAttempt ? ["graphify_fallback_attempted=true", `graphify_primary_status=${fallbackAttempt.status}`] : []), ...rebuildDiagnostics],
-    });
-  }
-
-  if (!existsSync(graphPath)) {
-    return graphFailure({
-      summary: "Graphify refresh completed but graph.json was not created",
-      root,
-      root_cause: `Graphify exited successfully, but ${graphPath} does not exist.`,
-      safe_retry: "Check Graphify version/output directory handling and rerun navigation-freshen graph.",
-      stop_condition: "Do not enable the graph lane until graphify-out/graph.json exists.",
-      stdout: trim(update.stdout),
-      stderr: trim(update.stderr),
-      next_actions: [graphifySettings.mode === "update" ? "Run graphify update directly to inspect output paths." : "Run Graphify deep extraction directly to inspect output paths."],
-      diagnostics: ["graphify_graph_missing_after_update=true"],
-    });
-  }
-
-  const graphSanitize = sanitizeExternalGraphSourceFiles({ root, graphPath });
-  const graphQuality = verifyGraphIndexQuality(graphPath);
-  if (graphQuality.status !== "success") {
-    return graphFailure({
-      summary: "Graphify graph refreshed but quality verification failed",
-      root,
-      root_cause: graphQuality.root_cause,
-      safe_retry: graphQuality.safe_retry,
-      stop_condition: "Do not enable the graph lane until graph paths exclude generated/vendor/cache/archive noise.",
-      stdout: trim(update.stdout),
-      stderr: trim(update.stderr),
-      next_actions: ["Fix .graphifyignore/scope selection, clean graph artifacts, then rerun navigation-freshen graph."],
-      diagnostics: ["graphify_quality_verify_failed=true", ...(graphQuality.diagnostics ?? []), ...graphSanitize.diagnostics, ...rebuildDiagnostics],
-    });
-  }
-
-  const verify = verifyGraphifyQuery({ root, command, graphPath, env, query: options.query || "project structure", timeoutMs: options.verifyTimeoutMs ?? 60_000 });
-  if (verify.status !== "success") {
-    return graphFailure({
-      summary: "Graphify graph refreshed but query verification failed",
-      root,
-      root_cause: verify.root_cause,
-      safe_retry: verify.safe_retry,
-      stop_condition: "Do not enable the graph lane until Graphify query can read the refreshed graph.",
-      stdout: trim(update.stdout),
-      stderr: verify.stderr,
-      next_actions: ["Fix Graphify graph/query issues, then rerun navigation-freshen graph."],
-      diagnostics: ["graphify_query_verify_failed=true", ...(verify.diagnostics ?? []), ...graphSanitize.diagnostics, ...rebuildDiagnostics],
-    });
-  }
-
-  const semanticExtractionObserved = graphifySettings.mode === "deep" && graphifySemanticExtractionObserved(update.stdout, graphifyRun.backend);
-  const recordedMode = graphifySettings.mode === "update" ? "update" : semanticExtractionObserved ? "deepExtract" : "deepExtractAstOnly";
-  const semanticDiagnostics = graphifySettings.mode === "update"
-    ? ["graphify_local_update=true"]
-    : semanticExtractionObserved
-      ? ["graphify_semantic_extraction_observed=true"]
-      : ["graphify_semantic_extraction_observed=false", "graphify_degraded=ast_only_no_semantic_llm_output"];
-
-  const freshenedAt = new Date().toISOString();
-  const graphMtime = statSync(graphPath).mtime.toISOString();
-  const config = readJson(configPath) ?? {};
-  const state = readJson(statePath) ?? {};
-  const providerFields = recordedMode === "update" ? {} : { provider: graphifyRun.backend, ...(graphifyRun.model ? { model: graphifyRun.model } : {}) };
-  let generation;
-  try { generation = publishGraphifyGeneration(root, graphPath, undefined, desired, desiredGraph); }
-  catch (error) { return graphFailure({ summary: "Graphify graph verified but generation publication failed", root, root_cause: String(error?.message ?? error), safe_retry: "Rerun approved Graphify freshen; the prior published generation remains last-good.", stop_condition: "Do not mark the new Graphify generation ready until staged verification and atomic publication succeed.", diagnostics: ["graphify_generation_publish_failed=true"] }); }
-  const publishedGraphPath = path.join(generation.artifactPath, "graph.json");
-  const publishedGraphPathRel = relativeDisplay(root, publishedGraphPath);
-  config.graph = { ...(typeof config.graph === "object" ? config.graph : {}), enabled: true, backend: "Graphify", command, graphPath: publishedGraphPathRel, root: scopeRel, mode: recordedMode, semanticExtractionObserved, updatedAt: freshenedAt, graphMtime, ...providerFields, sourceFreshnessStatus: "current" };
-  state.indexes = state.indexes ?? {};
-  state.indexes.graph = { ...(typeof state.indexes.graph === "object" ? state.indexes.graph : {}), graphPath: publishedGraphPathRel, root: scopeRel, updatedAt: freshenedAt, graphMtime, mode: recordedMode, semanticExtractionObserved, ...providerFields, desiredStateHash: desired.desiredStateHash, rootIdentity: desired.rootIdentity, ownedScopeDigest: desiredGraph.scopeDigest, requestedQuality: desiredGraph.requested, effectiveQuality: desiredGraph.effective, backendIdentity: { name: desiredGraph.backend, version: desiredGraph.backendVersion, schemaVersion: desiredGraph.schemaVersion }, generationId: generation.id, artifactGeneration: generation, lastProbeStatus: "ready", lastProbeAt: new Date().toISOString(), sourceFreshnessStatus: "current" };
-  for (const laneState of [config.graph, state.indexes.graph]) {
-    laneState.refreshStatus = "ready";
-    delete laneState.lastRefreshFailure;
-    delete laneState.lastRichUpdate;
-    delete laneState.dirtySince;
-    delete laneState.dirtyTrigger;
-    delete laneState.dirtyPaths;
-  }
-  writeJson(configPath, config);
-  writeJson(statePath, state);
-
-  return {
-    status: "success",
-    summary: recordedMode === "update" ? "graph lane freshened with Graphify local update" : semanticExtractionObserved ? "graph lane freshened with Graphify deep extract" : "graph lane freshened with Graphify deep mode (AST-only; no semantic LLM extraction observed)",
-    root,
-    configPath,
-    statePath,
-    graphPath: publishedGraphPath,
-    graphPathRel: publishedGraphPathRel,
-    scope: scopeRel,
-    stdout: graphifySettings.mode === "update" ? sanitizeLocalGraphifyUpdateOutput(update.stdout) : trim(update.stdout),
-    stderr: graphifySettings.mode === "update" ? sanitizeLocalGraphifyUpdateOutput(update.stderr) : trim(update.stderr),
-    verify: { summary: verify.summary, outputBytes: verify.outputBytes, semanticExtractionObserved },
-    next_actions: [`explore({ view:"map", query:"${escapeForAction(options.query || "project structure")}", scope:"${escapeForAction(root)}" })`],
-    diagnostics: ["query_time_rebuild=false", "freshened_lane=graph", `graphify_mode=${recordedMode}`, ...(recordedMode === "update" ? [] : [`graphify_backend=${graphifyRun.backend}`, ...(graphifyRun.model ? [`graphify_model=${graphifyRun.model}`] : [])]), `desired_state_hash=${desired.desiredStateHash}`, `graphify_generation=${generation.id}`, ...semanticDiagnostics, `graph_scope=${scopeRel}`, `verified_output_bytes=${verify.outputBytes}`, ...(fallbackAttempt ? ["graphify_fallback_used=true"] : []), ...graphSanitize.diagnostics, ...rebuildDiagnostics],
-  };
-}
-
-function sanitizeLocalGraphifyUpdateOutput(value) {
-  return trim(String(value ?? "").split(/\r?\n/).filter(line => !/\/(?:graphify)\b|\b(?:provider|model)\s*[:=]/i.test(line)).join("\n"));
-}
-
-function graphifyProviderAvailable(mode, provider, env) {
-  if (mode === "update") return true;
-  const keys = { openai: "OPENAI_API_KEY", deepseek: "DEEPSEEK_API_KEY", minimax: "MINIMAX_API_KEY", google: "GOOGLE_API_KEY", gemini: "GOOGLE_API_KEY", anthropic: "ANTHROPIC_API_KEY", kimi: "KIMI_API_KEY" };
-  const key = keys[String(provider ?? "").toLowerCase()];
-  return key ? Boolean(env[key]) : false;
-}
-
-function absoluteMaybe(root, value) {
-  return typeof value === "string" && value.trim() ? (path.isAbsolute(value) ? path.resolve(value) : path.resolve(root, value)) : undefined;
-}
-
-function restoreVerifiedGraphifyWorkingBaseline({ root, graphPath, graphManifestPath, config, state }) {
-  const current = readJson(path.join(root, ".pi", "navigation", "graphify", "current.json"));
-  const candidates = [
-    current?.artifactPath ? [path.join(current.artifactPath, "graph.json"), path.join(current.artifactPath, "manifest.json"), "current_pointer"] : undefined,
-    [absoluteMaybe(root, config?.graph?.graphPath), absoluteMaybe(root, config?.graph?.sourceManifestPath), "config"],
-    [absoluteMaybe(root, state?.indexes?.graph?.graphPath), absoluteMaybe(root, state?.indexes?.graph?.sourceManifestPath), "state"],
-  ].filter(Boolean);
-  let selected;
-  const generationsRoot = path.resolve(root, ".pi", "navigation", "graphify", "generations");
-  for (const [candidateGraph, candidateManifest, source] of candidates) {
-    if (!candidateGraph || !candidateManifest || path.dirname(candidateGraph) !== path.dirname(candidateManifest)) continue;
-    const relativeGenerationPath = path.relative(generationsRoot, path.resolve(candidateGraph));
-    if (relativeGenerationPath.startsWith("..") || path.isAbsolute(relativeGenerationPath) || path.basename(candidateGraph) !== "graph.json") continue;
-    if (verifyGraphIndexQuality(candidateGraph).status !== "success" || !validGraphifyManifest(candidateManifest)) continue;
-    selected = { publishedGraph: candidateGraph, publishedManifest: candidateManifest, source };
-    break;
-  }
-  if (!selected) return { restored: false, diagnostics: candidates.length ? ["graphify_verified_baseline_restore_skipped=no_valid_published_pair"] : [] };
-  const { publishedGraph, publishedManifest, source } = selected;
-  if (sameFileDigest(graphPath, publishedGraph) && sameFileDigest(graphManifestPath, publishedManifest)) return { restored: false, diagnostics: [] };
-  mkdirSync(path.dirname(graphPath), { recursive: true });
-  for (const [from, target] of [[publishedGraph, graphPath], [publishedManifest, graphManifestPath]]) {
-    const temporary = `${target}.restore.${process.pid}`;
-    copyFileSync(from, temporary);
-    renameSync(temporary, target);
-  }
-  return { restored: true, diagnostics: [`graphify_working_baseline_restored=${source}`] };
-}
-
-function sameFileDigest(left, right) {
-  if (!existsSync(left) || !existsSync(right)) return false;
-  return createHash("sha256").update(readFileSync(left)).digest("hex") === createHash("sha256").update(readFileSync(right)).digest("hex");
-}
-
-function publishGraphifyGeneration(root, graphPath, manifestPath, desired, desiredGraph) {
-  const bundle = path.join(path.dirname(path.dirname(graphPath)), `.publication-${process.pid}-${Date.now()}`);
-  mkdirSync(bundle, { recursive: true });
-  try {
-    copyFileSync(graphPath, path.join(bundle, "graph.json"));
-    if (manifestPath && existsSync(manifestPath)) copyFileSync(manifestPath, path.join(bundle, "manifest.json"));
-    return publishExistingArtifactGenerationSync({
-      root,
-      lane: "graph",
-      sourcePath: bundle,
-      desiredStateHash: desired.desiredStateHash,
-      rootIdentity: desired.rootIdentity,
-      backendVersion: desiredGraph.backendVersion,
-      verify: stagedPath => {
-        const quality = verifyGraphIndexQuality(path.join(stagedPath, "graph.json"));
-        if (quality.status !== "success") throw new Error(quality.root_cause ?? "staged Graphify generation verification failed");
-        if (manifestPath && !validGraphifyManifest(path.join(stagedPath, "manifest.json"))) throw new Error("staged Graphify generation manifest is missing or structurally invalid");
-      },
-    });
-  } finally {
-    rmSync(bundle, { recursive: true, force: true });
-  }
-}
-
-function preserveExistingGraphForQueries({ root, graphPath, graphManifestPath, configPath, statePath, command, scopeRel, desired, desiredGraph }) {
-  if (existsSync(graphManifestPath) && !validGraphifyManifest(graphManifestPath)) return undefined;
-  if (verifyGraphIndexQuality(graphPath).status !== "success") return undefined;
-  const config = readJson(configPath) ?? {};
-  const state = readJson(statePath) ?? {};
-  const configuredPath = firstString(config?.graph?.graphPath, state?.indexes?.graph?.graphPath);
-  if (configuredPath) {
-    const resolved = path.resolve(root, configuredPath);
-    if (resolved !== path.resolve(graphPath) && existsSync(resolved)) return undefined;
-  }
-  const generation = publishGraphifyGeneration(root, graphPath, existsSync(graphManifestPath) ? graphManifestPath : undefined, desired, desiredGraph);
-  const publishedGraphPathRel = relativeDisplay(root, path.join(generation.artifactPath, "graph.json"));
-  const publishedManifestPath = path.join(generation.artifactPath, "manifest.json");
-  const publishedManifestPathRel = existsSync(publishedManifestPath) ? relativeDisplay(root, publishedManifestPath) : undefined;
-  config.graph = { ...(typeof config.graph === "object" ? config.graph : {}), enabled: true, backend: "Graphify", command, graphPath: publishedGraphPathRel, ...(publishedManifestPathRel ? { sourceManifestPath: publishedManifestPathRel } : {}), ...(!config?.graph?.root ? { root: scopeRel } : {}) };
-  state.indexes = state.indexes ?? {};
-  state.indexes.graph = { ...(typeof state.indexes.graph === "object" ? state.indexes.graph : {}), graphPath: publishedGraphPathRel, ...(publishedManifestPathRel ? { sourceManifestPath: publishedManifestPathRel } : {}), ...(!state?.indexes?.graph?.root ? { root: scopeRel } : {}), desiredStateHash: desired.desiredStateHash, rootIdentity: desired.rootIdentity, generationId: generation.id, artifactGeneration: generation };
-  writeJson(configPath, config);
-  writeJson(statePath, state);
-  return generation;
-}
-
-function graphifySemanticExtractionObserved(stdout, backend) {
-  const text = String(stdout ?? "");
-  const escaped = String(backend ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (escaped && new RegExp(`semantic extraction on .* via ${escaped}`, "i").test(text)) return true;
-  return /semantic extraction on .* via /i.test(text);
-}
-
-
-function verifyGraphifyQuery({ root, command, graphPath, env, query, timeoutMs }) {
-  const child = spawnSync(command, ["query", query, "--graph", graphPath, "--budget", "500"], { cwd: root, env, encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 });
-  if (child.error || child.status !== 0) return { status: "error", root_cause: `Graphify query exited ${child.status ?? "before completion"}: ${trim(child.stderr || child.error?.message)}`, safe_retry: "Check the Graphify command and graph.json, then rerun navigation-freshen graph.", stderr: trim(child.stderr || child.error?.message), diagnostics: ["graphify_query_nonzero=true"] };
-  const text = trim(child.stdout);
-  return { status: "success", summary: text ? "graph query verified" : "graph query verified with an empty result", outputBytes: Buffer.byteLength(text), stdout: text, stderr: trim(child.stderr), diagnostics: text ? [] : ["graphify_query_empty_result=true"] };
-}
 
 export function freshenSemantic(startPath = process.cwd(), options = {}) {
   const env = options.env ?? process.env;
@@ -981,435 +603,10 @@ function validCodannaSymbolPath(codeRoot, symbol) {
   return rel && !rel.startsWith("..") && existsSync(absolute);
 }
 
-const PREPARED_DEFAULT_IGNORE_PATTERNS = [
-  "# Generated navigation state and tool caches",
-  ".tmp/", "**/.tmp/", ".ua/", "**/.ua/", ".pi/navigation/", "**/.pi/navigation/", ".cache/", "**/.cache/", ".rtfm/", "**/.rtfm/", ".codanna/", "**/.codanna/", ".codedb-mcp/", "**/.codedb-mcp/", ".codescope/", "**/.codescope/", ".codesearch.db/", "**/.codesearch.db/", ".trace-mcp/", "**/.trace-mcp/", ".fastembed_cache/", "**/.fastembed_cache/", ".semble/", "**/.semble/",
-  "# Nested VCS metadata",
-  ".git/", "**/.git/", ".svn/", "**/.svn/", ".hg/", "**/.hg/",
-  "# Dependencies, caches, and generated output",
-  "node_modules/", "**/node_modules/", ".venv/", "**/.venv/", "venv/", "**/venv/", "vendor/", "**/vendor/", "__pycache__/", "**/__pycache__/", "*.pyc", "dist/", "**/dist/", "build/", "**/build/", "out/", "**/out/", "target/", "**/target/", "coverage/", "**/coverage/",
-  "*.min.js", "*.min.css", "*.map", "*.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Cargo.lock",
-  "*.db", "*.sqlite", "*.sqlite3", "*.db-journal", "logs/", "**/logs/", "*.log", "graphify-out/", "**/graphify-out/",
-];
-const GRAPHIFY_IGNORE_BLOCK_START = "# >>> jeito-codeweave-pi default Graphify ignores";
-const GRAPHIFY_IGNORE_BLOCK_END = "# <<< jeito-codeweave-pi default Graphify ignores";
-const GRAPHIFY_DEFAULT_IGNORE_PATTERNS = PREPARED_DEFAULT_IGNORE_PATTERNS;
-function ensureGraphifyIgnoreDefaults(root) {
-  return ensureIgnoreDefaults({
-    root,
-    filename: ".graphifyignore",
-    startMarker: GRAPHIFY_IGNORE_BLOCK_START,
-    endMarker: GRAPHIFY_IGNORE_BLOCK_END,
-    patterns: GRAPHIFY_DEFAULT_IGNORE_PATTERNS,
-    diagnosticPrefix: "graphify_ignore_defaults",
-  });
-}
-
-
-function ensureIgnoreDefaults({ root, filename, startMarker, endMarker, patterns, diagnosticPrefix }) {
-  const ignorePath = path.join(root, filename);
-  const block = [startMarker, ...patterns, endMarker, ""].join("\n");
-  try {
-    const current = existsSync(ignorePath) ? readFileSync(ignorePath, "utf8") : "";
-    const start = current.indexOf(startMarker);
-    const end = current.indexOf(endMarker);
-    if (start >= 0 && end >= start) {
-      const afterEnd = end + endMarker.length;
-      const next = `${current.slice(0, start)}${block}${current.slice(afterEnd).replace(/^\r?\n/, "")}`;
-      if (next === current) return { diagnostics: [`${diagnosticPrefix}=present`] };
-      writeFileSync(ignorePath, next);
-      return { diagnostics: [`${diagnosticPrefix}=updated`] };
-    }
-    writeFileSync(ignorePath, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${block}`);
-    return { diagnostics: [current ? `${diagnosticPrefix}=appended` : `${diagnosticPrefix}=created`] };
-  } catch (error) {
-    return { diagnostics: [`${diagnosticPrefix}_failed=true`, `${diagnosticPrefix}_error=${String(error?.message ?? error).slice(0, 160)}`] };
-  }
-}
-
-
-
-
-function sanitizeDiagnostic(value) {
-  return String(value ?? "").replace(/\s+/g, " ").slice(0, 180);
-}
-
-function runGraphifyRichUpdate({ root, updateTarget, graphOutDir, command, settings, options, env, strictRepair, repairDiagnostics = [] }) {
-  const python = resolveGraphifyPython({ command, options, env });
-  if (!python) {
-    return {
-      status: "error",
-      summary: "Graphify rich update could not find a Graphify Python environment",
-      root_cause: "No --graphify-python, PI_NAV_GRAPHIFY_PYTHON/GRAPHIFY_PYTHON, Graphify CLI Python shebang, or python3 candidate was available.",
-      safe_retry: "Pass --graphify-python pointing at the Python interpreter that has the graphify package installed, or rerun manual Graphify setup first.",
-      stdout: "",
-      stderr: "",
-      next_actions: ["Set --graphify-python /path/to/graphify/python for rich incremental lifecycle refresh."],
-      diagnostics: ["graphify_rich_python_missing=true", ...repairDiagnostics],
-    };
-  }
-  const helper = path.join(EXTENSION_ROOT, "scripts", "graphify-rich-update.py");
-  const repairReason = strictRepair ? repairDiagnostics.find(item => item.startsWith("graphify_full_rebuild_reason=")) || "baseline_unusable" : "incremental";
-  const child = spawnSync(python, [helper, root, updateTarget, graphOutDir, graphifyCliBackend(settings.backend) || "deepseek", settings.model || "", strictRepair ? "1" : "0", repairReason], {
-    cwd: root,
-    env,
-    encoding: "utf8",
-    timeout: options.timeoutMs ?? 10 * 60_000,
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  const parsed = parseJsonFromStdout(child.stdout);
-  const acceptedStatus = parsed?.status === "success";
-  if (child.error || child.status !== 0 || !parsed || !acceptedStatus) {
-    const diagnostics = [
-      "graphify_rich_update_failed=true",
-      `graphify_rich_exit_status=${child.status ?? "error"}`,
-      `graphify_rich_python=${python}`,
-      ...repairDiagnostics,
-      ...(Array.isArray(parsed?.diagnostics) ? parsed.diagnostics : []),
-    ];
-    const reportPath = typeof parsed?.report_path === "string" ? relativeDisplay(root, parsed.report_path) : undefined;
-    const historyPath = typeof parsed?.history_path === "string" ? relativeDisplay(root, parsed.history_path) : undefined;
-    if (reportPath) diagnostics.push(`graphify_rich_report=${reportPath}`);
-    if (historyPath) diagnostics.push(`graphify_rich_history=${historyPath}`);
-    if (parsed?.duration_ms != null) diagnostics.push(`graphify_rich_duration_ms=${Number(parsed.duration_ms)}`);
-    if (parsed?.llm_richness) diagnostics.push(`graphify_rich_llm_richness=${String(parsed.llm_richness)}`);
-    const failureClass = String(parsed?.failure_class || "incremental_failure");
-    const recoveryDecision = String(parsed?.recovery_decision || "retry_next_lifecycle");
-    diagnostics.push(`graphify_failure_class=${failureClass}`, `graphify_recovery_decision=${recoveryDecision}`);
-    if (parsed?.provenance) {
-      diagnostics.push(`graphify_provenance_attributed_drops=${Number(parsed.provenance.attributed_drop_count ?? 0)}`, `graphify_provenance_unexplained_drops=${Number(parsed.provenance.unexplained_drop_count ?? 0)}`, `graphify_provenance_attributed_sample_omitted=${Number(parsed.provenance.attributed_sample_omitted ?? 0)}`, `graphify_provenance_unexplained_sample_omitted=${Number(parsed.provenance.unexplained_sample_omitted ?? 0)}`);
-    }
-    return {
-      status: "error",
-      summary: parsed?.summary || "Graphify rich incremental update failed",
-      root_cause: parsed?.root_cause || trim(child.stderr || child.error?.message || "Graphify rich update returned non-JSON or unsuccessful output."),
-      safe_retry: parsed?.safe_retry || "Inspect Graphify rich update stderr and rerun navigation-freshen graph after fixing the provider/input issue.",
-      failureClass,
-      recoveryDecision,
-      provenance: parsed?.provenance,
-      stdout: trim(child.stdout, 20_000),
-      stderr: trim(child.stderr || child.error?.message, 20_000),
-      next_actions: parsed?.next_actions || ["If this is first setup, run explicit/manual Graphify setup before lifecycle rich update.", "For media/video changes, run guided Graphify update until media support is wired here."],
-      diagnostics,
-    };
-  }
-  const changed = Number(parsed.changed_total ?? 0);
-  const semanticCount = Number(parsed.semantic_file_count ?? 0);
-  const codeCount = Number(parsed.code_file_count ?? 0);
-  const deletedCount = Number(parsed.deleted_count ?? 0);
-  const inputTokens = Number(parsed.input_tokens ?? 0);
-  const outputTokens = Number(parsed.output_tokens ?? 0);
-  const durationMs = Number(parsed.duration_ms ?? 0);
-  const operation = String(parsed.operation || "rich_incremental");
-  const llmRichness = String(parsed.llm_richness || (operation === "rich_noop" ? "unchanged_noop" : semanticCount > 0 ? "llm_semantic_extraction" : codeCount > 0 ? "local_ast_only" : deletedCount > 0 ? "delete_prune_only" : "no_llm_observed"));
-  const reportPath = typeof parsed.report_path === "string" ? relativeDisplay(root, parsed.report_path) : undefined;
-  const historyPath = typeof parsed.history_path === "string" ? relativeDisplay(root, parsed.history_path) : undefined;
-  const degraded = parsed.status === "degraded";
-  const summary = degraded
-    ? "Graphify rich refresh failed; existing graph preserved"
-    : operation === "rich_noop"
-      ? "Graphify rich incremental update found no changed files"
-      : `Graphify ${operation} updated ${changed} changed file(s), ${deletedCount} deletion(s)`;
-  return {
-    status: "success",
-    refreshStatus: degraded ? "degraded" : "ready",
-    refreshFailure: degraded ? { rootCause: parsed.root_cause, safeRetry: parsed.safe_retry, reportPath, historyPath } : undefined,
-    summary,
-    stdout: trim(child.stdout, 20_000),
-    stderr: trim(child.stderr, 20_000),
-    semanticExtractionObserved: parsed.semantic_extraction_observed === true,
-    metrics: degraded ? undefined : { operation, changedFiles: changed, codeFiles: codeCount, semanticFiles: semanticCount, deletedFiles: deletedCount, inputTokens, outputTokens, durationMs, llmRichness, nodes: parsed.nodes ?? undefined, edges: parsed.edges ?? undefined, reportPath, historyPath, shrinkRecovery: parsed.shrink_recovery ?? undefined, identityCollisionRemaps: Number(parsed.identity_collision_remaps ?? 0), skippedEdgeCollisions: Number(parsed.skipped_edge_collisions ?? 0) },
-    diagnostics: [
-      ...(degraded ? ["graphify_rich_refresh_degraded=true"] : []),
-      ...repairDiagnostics,
-      `graphify_rich_python=${python}`,
-      `graphify_rich_operation=${operation}`,
-      `graphify_rich_changed_files=${changed}`,
-      `graphify_rich_code_files=${codeCount}`,
-      `graphify_rich_semantic_files=${semanticCount}`,
-      `graphify_rich_deleted_files=${deletedCount}`,
-      `graphify_rich_input_tokens=${inputTokens}`,
-      `graphify_rich_output_tokens=${outputTokens}`,
-      `graphify_rich_duration_ms=${durationMs}`,
-      `graphify_rich_llm_richness=${llmRichness}`,
-      ...(parsed.shrink_recovery?.mode === "baseline_full_rebuild" ? [
-        "graphify_rich_recovery=baseline_full_rebuild",
-      ] : parsed.shrink_recovery?.forced === true ? [
-        "graphify_rich_shrink=accepted_current_snapshot",
-        `graphify_rich_shrink_attributed_drops=${Number(parsed.shrink_recovery.attributed_drop_count ?? 0)}`,
-        `graphify_rich_shrink_unexplained_drops=${Number(parsed.shrink_recovery.unexplained_drop_count ?? 0)}`,
-      ] : []),
-      `graphify_rich_identity_collision_remaps=${Number(parsed.identity_collision_remaps ?? 0)}`,
-      `graphify_rich_skipped_edge_collisions=${Number(parsed.skipped_edge_collisions ?? 0)}`,
-      ...(reportPath ? [`graphify_rich_report=${reportPath}`] : []),
-      ...(historyPath ? [`graphify_rich_history=${historyPath}`] : []),
-      parsed.nodes != null ? `graphify_rich_nodes=${parsed.nodes}` : "graphify_rich_nodes=unchanged",
-      parsed.edges != null ? `graphify_rich_edges=${parsed.edges}` : "graphify_rich_edges=unchanged",
-    ],
-  };
-}
-
-function runGraphifyIncrementalCandidate({ root, updateTarget, graphPath, graphManifestPath, graphOutDir, command, settings, options, env, repairDiagnostics = [] }) {
-  const stageRoot = path.join(graphOutDir, `.incremental-${process.pid}-${Date.now()}`);
-  const candidateDir = path.join(stageRoot, "graphify-out");
-  mkdirSync(candidateDir, { recursive: true });
-  copyFileSync(graphPath, path.join(candidateDir, "graph.json"));
-  copyFileSync(graphManifestPath, path.join(candidateDir, "manifest.json"));
-  try {
-    const result = runGraphifyRichUpdate({ root, updateTarget, graphPath: path.join(candidateDir, "graph.json"), graphOutDir: stageRoot, command, settings, options, env, strictRepair: false, repairDiagnostics });
-    const stableDiagnostics = (result.diagnostics ?? []).filter(item => !/^graphify_rich_(?:report|history)=/.test(item));
-    if (result.status !== "success") return { ...result, diagnostics: stableDiagnostics };
-    const candidateGraph = path.join(candidateDir, "graph.json");
-    const candidateManifest = path.join(candidateDir, "manifest.json");
-    if (!existsSync(candidateGraph) || !validGraphifyManifest(candidateManifest)) {
-      const graphExists = existsSync(candidateGraph);
-      const manifestExists = existsSync(candidateManifest);
-      const manifestValid = manifestExists && validGraphifyManifest(candidateManifest);
-      return { status: "error", summary: "Graphify incremental candidate is incomplete", root_cause: `Incremental refresh candidate graph exists=${graphExists}; manifest exists=${manifestExists}; manifest valid=${manifestValid}.`, safe_retry: "Automatic lifecycle will retry the candidate; inspect Graphify output if it recurs.", failureClass: "malformed_candidate", recoveryDecision: "retry_next_lifecycle", diagnostics: ["graphify_incremental_candidate_invalid=true", `graphify_incremental_candidate_graph_exists=${graphExists}`, `graphify_incremental_candidate_manifest_exists=${manifestExists}`, `graphify_incremental_candidate_manifest_valid=${manifestValid}`, ...stableDiagnostics] };
-    }
-    const sanitized = sanitizeExternalGraphSourceFiles({ root, graphPath: candidateGraph });
-    const quality = verifyGraphIndexQuality(candidateGraph);
-    if (quality.status !== "success") return { ...quality, status: "error", summary: "Graphify incremental candidate failed quality verification", failureClass: "candidate_quality_failure", recoveryDecision: "retry_next_lifecycle", diagnostics: ["graphify_incremental_candidate_quality_failed=true", ...sanitized.diagnostics, ...(quality.diagnostics ?? []), ...stableDiagnostics] };
-    const verify = verifyGraphifyQuery({ root, command, graphPath: candidateGraph, env, query: options.query || "project structure", timeoutMs: options.verifyTimeoutMs ?? 60_000 });
-    if (verify.status !== "success") return { ...verify, status: "error", summary: "Graphify incremental candidate failed query verification", failureClass: "candidate_query_failure", recoveryDecision: "retry_next_lifecycle", diagnostics: ["graphify_incremental_candidate_query_failed=true", ...(verify.diagnostics ?? []), ...stableDiagnostics] };
-    for (const [source, target] of [[candidateGraph, graphPath], [candidateManifest, graphManifestPath]]) {
-      const temporary = `${target}.candidate.${process.pid}`;
-      copyFileSync(source, temporary);
-      renameSync(temporary, target);
-    }
-    const realReport = path.join(graphOutDir, "graphify-out", "rich-update-report.json");
-    const realHistory = path.join(graphOutDir, "graphify-out", "rich-update-history.jsonl");
-    const stageReport = path.join(candidateDir, "rich-update-report.json");
-    const stageHistory = path.join(candidateDir, "rich-update-history.jsonl");
-    if (existsSync(stageReport)) copyFileSync(stageReport, realReport);
-    if (existsSync(stageHistory)) writeFileSync(realHistory, readFileSync(stageHistory), { flag: "a" });
-    return { ...result, metrics: result.metrics ? { ...result.metrics, reportPath: existsSync(realReport) ? relativeDisplay(root, realReport) : undefined, historyPath: existsSync(realHistory) ? relativeDisplay(root, realHistory) : undefined } : result.metrics, diagnostics: ["graphify_incremental_staged=true", ...sanitized.diagnostics, ...stableDiagnostics, ...(existsSync(realReport) ? [`graphify_rich_report=${relativeDisplay(root, realReport)}`] : []), ...(existsSync(realHistory) ? [`graphify_rich_history=${relativeDisplay(root, realHistory)}`] : [])] };
-  } finally {
-    rmSync(stageRoot, { recursive: true, force: true });
-  }
-}
-
-function runGraphifyBaselineRebuild({ root, updateTarget, graphPath, graphManifestPath, graphOutDir, command, settings, options, env, repairDiagnostics = [] }) {
-  const stageRoot = path.join(graphOutDir, `.baseline-rebuild-${process.pid}-${Date.now()}`);
-  mkdirSync(stageRoot, { recursive: true });
-  try {
-    const rebuilt = runGraphifyRichUpdate({ root, updateTarget, graphOutDir: stageRoot, command, settings, options, env, strictRepair: true, repairDiagnostics: [...repairDiagnostics, "graphify_baseline_full_rebuild=true"] });
-    const stableDiagnostics = (rebuilt.diagnostics ?? []).filter(item => !/^graphify_rich_(?:report|history)=/.test(item));
-    if (rebuilt.status !== "success") return { ...rebuilt, diagnostics: stableDiagnostics };
-    const candidateDir = path.join(stageRoot, "graphify-out");
-    const candidateGraph = path.join(candidateDir, "graph.json");
-    const candidateManifest = path.join(candidateDir, "manifest.json");
-    if (!existsSync(candidateGraph) || !validGraphifyManifest(candidateManifest)) return { status: "error", summary: "Graphify baseline rebuild produced an incomplete candidate", root_cause: "The staged baseline rebuild did not produce a valid graph/manifest pair.", safe_retry: "Automatic lifecycle will retry; inspect the Graphify runtime/provider if it recurs.", failureClass: "malformed_baseline_candidate", recoveryDecision: "retry_next_lifecycle", diagnostics: ["graphify_baseline_rebuild_incomplete=true", ...stableDiagnostics] };
-    const sanitized = sanitizeExternalGraphSourceFiles({ root, graphPath: candidateGraph });
-    const quality = verifyGraphIndexQuality(candidateGraph);
-    if (quality.status !== "success") return { ...quality, status: "error", summary: "Graphify baseline rebuild failed quality verification", failureClass: "candidate_quality_failure", recoveryDecision: "retry_next_lifecycle", diagnostics: ["graphify_baseline_rebuild_quality_failed=true", ...sanitized.diagnostics, ...(quality.diagnostics ?? []), ...stableDiagnostics] };
-    const verify = verifyGraphifyQuery({ root, command, graphPath: candidateGraph, env, query: options.query || "project structure", timeoutMs: options.verifyTimeoutMs ?? 60_000 });
-    if (verify.status !== "success") return { ...verify, status: "error", summary: "Graphify baseline rebuild failed query verification", failureClass: "candidate_query_failure", recoveryDecision: "retry_next_lifecycle", diagnostics: ["graphify_baseline_rebuild_query_failed=true", ...(verify.diagnostics ?? []), ...stableDiagnostics] };
-    mkdirSync(path.dirname(graphPath), { recursive: true });
-    for (const [source, target] of [[candidateManifest, graphManifestPath], [candidateGraph, graphPath]]) {
-      const temporary = `${target}.tmp.${process.pid}`;
-      copyFileSync(source, temporary);
-      renameSync(temporary, target);
-    }
-    return { ...rebuilt, refreshStatus: "ready", summary: "Graphify baseline was unusable; a staged full rebuild published a verified current graph", metrics: rebuilt.metrics ? { ...rebuilt.metrics, reportPath: undefined, historyPath: undefined } : rebuilt.metrics, diagnostics: ["graphify_baseline_full_rebuild=true", ...sanitized.diagnostics, ...stableDiagnostics] };
-  } finally {
-    rmSync(stageRoot, { recursive: true, force: true });
-  }
-}
-
-function recordGraphRefreshUnavailable({ root, configPath, statePath, failure }) {
-  const failedAt = new Date().toISOString();
-  const config = readJson(configPath) ?? {};
-  const state = readJson(statePath) ?? {};
-  const generationIdentity = firstString(state?.indexes?.graph?.generationId, config?.graph?.artifactGeneration?.id, state?.indexes?.graph?.artifactGeneration?.id);
-  const priorFailure = state?.indexes?.graph?.lastRefreshFailure ?? config?.graph?.lastRefreshFailure;
-  const sameFailure = priorFailure?.failureClass === failure.failureClass && priorFailure?.rootCause === (failure.root_cause ?? failure.summary);
-  const retryAttempt = sameFailure ? Number(priorFailure?.retryAttempt ?? 1) + 1 : 1;
-  const retryDelayMs = Math.min(60 * 60_000, 5 * 60_000 * (2 ** Math.min(4, retryAttempt - 1)));
-  const retryAfter = failure.recoveryDecision === "retry_next_lifecycle" ? new Date(Date.now() + retryDelayMs).toISOString() : undefined;
-  const refreshFailure = { rootCause: failure.root_cause ?? failure.summary, safeRetry: failure.safe_retry, failedAt, ...(generationIdentity ? { generationIdentity } : {}), ...(failure.failureClass ? { failureClass: failure.failureClass } : {}), ...(failure.recoveryDecision ? { recoveryDecision: failure.recoveryDecision } : {}), ...(retryAfter ? { retryAttempt, retryAfter } : {}), ...(failure.provenance ? { provenance: failure.provenance } : {}) };
-  const freshnessStatus = failure.recoveryDecision === "retry_next_lifecycle" ? "retry_pending" : "blocked";
-  if (config.graph && typeof config.graph === "object") {
-    config.graph.refreshStatus = "ready";
-    config.graph.sourceFreshnessStatus = freshnessStatus;
-    config.graph.lastRefreshFailure = refreshFailure;
-  }
-  if (state?.indexes?.graph && typeof state.indexes.graph === "object") {
-    state.indexes.graph.refreshStatus = "ready";
-    state.indexes.graph.sourceFreshnessStatus = freshnessStatus;
-    state.indexes.graph.lastProbeStatus = "ready";
-    state.indexes.graph.lastRefreshFailure = refreshFailure;
-  }
-  writeJson(configPath, config);
-  writeJson(statePath, state);
-}
-
-function resolveGraphifyPython({ options, env }) {
-  if (typeof options.graphifyPython === "string" && options.graphifyPython.trim() && existsSync(options.graphifyPython)) return options.graphifyPython;
-  return ownedBackendRuntime("graphify")?.python;
-}
-
-
-function parseJsonFromStdout(stdout) {
-  const text = String(stdout ?? "").trim();
-  if (!text) return undefined;
-  try { return JSON.parse(text); } catch {}
-  for (const line of text.split(/\r?\n/).reverse()) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
-    try { return JSON.parse(trimmed); } catch {}
-  }
-  return undefined;
-}
-
-function inspectGraphRepairNeed({ root, graphPath, scopeRel, configPath, statePath }) {
-  if (!existsSync(graphPath) || !ownedGraphArtifact(root, graphPath)) return { removed: false, needsRepair: false, reasons: [], diagnostics: [] };
-  const diagnostics = [];
-  const reasons = [];
-  const quality = verifyGraphIndexQuality(graphPath);
-  if (quality.status !== "success" && (quality.diagnostics ?? []).includes("graph_unsafe_path=true")) {
-    reasons.push("unsafe_existing_graph");
-    diagnostics.push(...(quality.diagnostics ?? []).filter(item => item.startsWith("unsafe_path=")).map(item => `graph_existing_${item}`));
-  }
-  const config = readJson(configPath) ?? {};
-  const state = readJson(statePath) ?? {};
-  const priorRoot = firstString(config?.graph?.root, state?.indexes?.graph?.root);
-  if (priorRoot && priorRoot !== scopeRel) reasons.push(`scope_changed:${priorRoot}->${scopeRel}`);
-  if (!reasons.length) return { removed: false, needsRepair: false, reasons: [], diagnostics };
-  return { removed: false, needsRepair: true, reasons, diagnostics: [`graph_existing_needs_repair=${reasons.join(",")}`, ...diagnostics] };
-}
-
-
-function ownedGraphArtifact(root, graphPath) {
-  const rel = path.relative(root, graphPath).replace(/\\/g, "/");
-  return rel === ".pi/navigation/graphify/graphify-out/graph.json";
-}
-
-function graphifyIgnorePolicyNewerThanGraph({ root, updateTarget, graphPath }) {
-  if (!existsSync(graphPath)) return false;
-  const graphInfo = safeStat(graphPath);
-  if (!graphInfo) return false;
-  const ignoreFiles = [path.join(root, ".graphifyignore"), path.join(updateTarget, ".graphifyignore")];
-  return ignoreFiles.some(file => {
-    const info = safeStat(file);
-    return info && info.mtimeMs > graphInfo.mtimeMs;
-  });
-}
-
-function sanitizeExternalGraphSourceFiles({ root, graphPath }) {
-  if (!existsSync(graphPath)) return { count: 0, diagnostics: [] };
-  const info = safeStat(graphPath);
-  if (!info || info.size > DEFAULT_GRAPH_QUALITY_BYTES) return { count: 0, diagnostics: [] };
-  let parsed;
-  try { parsed = JSON.parse(readFileSync(graphPath, "utf8")); } catch { return { count: 0, diagnostics: [] }; }
-  let count = 0;
-  const samples = [];
-  const visit = (value, seen = new Set()) => {
-    if (!value || typeof value !== "object" || seen.has(value)) return;
-    seen.add(value);
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item, seen);
-      return;
-    }
-    for (const [key, item] of Object.entries(value)) {
-      if (key === "source_file" && typeof item === "string" && isExternalGraphSourceFile(item, root)) {
-        if (samples.length < 3) samples.push(item.replace(/\s+/g, " ").slice(0, 160));
-        value[key] = null;
-        count += 1;
-        continue;
-      }
-      visit(item, seen);
-    }
-  };
-  visit(parsed);
-  if (!count) return { count: 0, diagnostics: [] };
-  writeJson(graphPath, parsed);
-  return { count, diagnostics: [`graph_external_source_file_sanitized=${count}`, ...samples.map(sample => `graph_external_source_file_sample=${sanitizeDiagnostic(sample)}`)] };
-}
-
-function isExternalGraphSourceFile(value, root) {
-  const text = String(value ?? "").trim();
-  if (!text) return false;
-  if (text.startsWith("~/")) return true;
-  if (!path.isAbsolute(text)) return false;
-  const rel = path.relative(root, text);
-  return rel.startsWith("..") || path.isAbsolute(rel);
-}
-
-
-function validGraphifyManifest(manifestPath) {
-  if (!existsSync(manifestPath)) return false;
-  try {
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return false;
-    return Object.entries(manifest).every(([source, value]) => typeof source === "string" && source.length > 0 && value && typeof value === "object" && Number.isFinite(Number(value.mtime)) && typeof value.ast_hash === "string" && typeof value.semantic_hash === "string");
-  } catch {
-    return false;
-  }
-}
-
-function graphifyManifestDrift(root, manifestPath) {
-  if (!existsSync(manifestPath)) return "manifest missing";
-  let manifest;
-  try { manifest = JSON.parse(readFileSync(manifestPath, "utf8")); }
-  catch (error) { return `manifest unreadable: ${String(error?.message ?? error)}`; }
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return "manifest structurally invalid";
-  const resolvedRoot = path.resolve(root);
-  for (const [relativePath, recorded] of Object.entries(manifest)) {
-    const sourcePath = path.resolve(root, relativePath);
-    if (sourcePath !== resolvedRoot && !sourcePath.startsWith(`${resolvedRoot}${path.sep}`)) return `path escapes root: ${relativePath}`;
-    try {
-      const currentMtime = statSync(sourcePath).mtimeMs / 1000;
-      const recordedMtime = Number(recorded?.mtime);
-      if (!Number.isFinite(recordedMtime) || Math.abs(currentMtime - recordedMtime) > 0.001) {
-        const digest = createHash("md5").update(readFileSync(sourcePath)).digest("hex");
-        if (digest !== recorded?.ast_hash && digest !== recorded?.semantic_hash) return `source changed: ${relativePath}`;
-      }
-    } catch {
-      return `source missing: ${relativePath}`;
-    }
-  }
-  return undefined;
-}
-
-function verifyGraphIndexQuality(graphPath) {
-  const info = safeStat(graphPath);
-  if (!info) return { status: "error", root_cause: "graph.json is unreadable after Graphify update.", safe_retry: "Rerun navigation-freshen graph after fixing Graphify output permissions.", diagnostics: ["graph_quality_unreadable=true"] };
-  if (info.size > DEFAULT_GRAPH_QUALITY_BYTES) return { status: "success", diagnostics: ["graph_quality_scan_skipped=too_large"] };
-  let parsed;
-  try { parsed = JSON.parse(readFileSync(graphPath, "utf8")); } catch (error) { return { status: "error", root_cause: `graph.json is not valid JSON: ${String(error?.message ?? error)}`, safe_retry: "Fix Graphify output or rerun navigation-freshen graph.", diagnostics: ["graph_quality_non_json=true"] }; }
-  const unsafe = firstUnsafeGraphPath(parsed);
-  if (unsafe) return { status: "error", root_cause: `Graphify graph contains generated/vendor/cache/archive path: ${unsafe}`, safe_retry: "Tighten .graphifyignore or choose a narrower scope, clean graph artifacts, then rerun navigation-freshen graph.", diagnostics: ["graph_unsafe_path=true", `unsafe_path=${unsafe}`] };
-  return { status: "success", diagnostics: [] };
-}
-
 function firstUnsafeSembleResult(results) {
   const top = results[0];
   const candidate = top?.chunk?.file_path ?? top?.chunk?.path ?? top?.file_path ?? top?.path ?? top?.location;
   return typeof candidate === "string" && isUnsafeNavigationPath(candidate) ? candidate : undefined;
-}
-
-function firstUnsafeGraphPath(value, seen = new Set(), pathContext = false) {
-  if (typeof value === "string") return pathContext && looksPathLike(value) && isUnsafeNavigationPath(value) ? value : undefined;
-  if (!value || typeof value !== "object" || seen.has(value)) return undefined;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = firstUnsafeGraphPath(item, seen, pathContext);
-      if (found) return found;
-    }
-    return undefined;
-  }
-  for (const [key, item] of Object.entries(value)) {
-    const nextPathContext = pathContext || /(path|file|source|target|location|module)/i.test(key);
-    const found = firstUnsafeGraphPath(item, seen, nextPathContext);
-    if (found) return found;
-  }
-  return undefined;
-}
-
-function looksPathLike(value) {
-  return /[\\/]/.test(value) || /\.[A-Za-z0-9]{1,8}(:\d+)?$/.test(value);
 }
 
 function isUnsafeNavigationPath(value) {
@@ -1422,35 +619,6 @@ function safeStat(file) {
   try { return statSync(file); } catch { return undefined; }
 }
 
-
-function findIndexableSource(root) {
-  const found = [];
-  walkSource(root, root, found, 500);
-  return found;
-}
-
-function walkSource(root, dir, found, cap) {
-  if (found.length >= cap) return;
-  let entries;
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-  for (const entry of entries) {
-    if (found.length >= cap) return;
-    if (entry.name.startsWith(".") && DOC_SKIP_DIRS.has(entry.name)) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (DOC_SKIP_DIRS.has(entry.name)) continue;
-      walkSource(root, full, found, cap);
-    } else if (entry.isFile() && SOURCE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-      found.push(path.relative(root, full).replace(/\\/g, "/"));
-    }
-  }
-}
-
-
-function firstBoolean(...values) {
-  for (const value of values) if (typeof value === "boolean") return value;
-  return undefined;
-}
 
 function currentDocsRepoName(root) {
   const safeBase = path.basename(root).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
@@ -1484,59 +652,6 @@ function hasProjectMarker(dir) {
 function lifecycleFreshenEnv(env = process.env) {
   const loaded = loadNavigationAutomationConfig({ env, home: env.HOME });
   return loaded.exists ? envWithNavigationProviders(loaded, env, env.HOME) : env;
-}
-
-function graphifyExtractionSettings(options = {}, env = process.env) {
-  const loaded = loadNavigationAutomationConfig({ env, home: env.HOME });
-  const config = loaded.config ?? {};
-  const configuredProvider = firstString(config?.providers?.defaultLLMProvider, config?.backends?.graph?.provider);
-  const provider = firstString(options.graphifyProvider, configuredProvider, "deepseek");
-  const providerModel = config?.providers?.openaiCompatible?.[provider]?.model;
-  const configuredModel = config?.backends?.graph?.model;
-  const model = firstString(options.graphifyModel, configuredModel, providerModel, defaultModelForProvider(provider));
-  const rawMode = String(options.graphifyMode ?? env.PI_NAV_GRAPHIFY_MODE ?? "deep").trim().toLowerCase();
-  const mode = ["update", "local", "local-update"].includes(rawMode) ? "update" : ["rich-update", "rich", "semantic-update", "incremental-rich"].includes(rawMode) ? "rich-update" : "deep";
-  return {
-    mode,
-    primary: { backend: provider, model },
-    fallback: undefined,
-  };
-}
-
-function graphifyExtractArgs(target, outDir, settings, mode = "deep") {
-  if (mode === "update") return ["update", "--force", target];
-  const args = ["extract", target, "--mode", "deep", "--backend", graphifyCliBackend(settings.backend), "--out", outDir];
-  if (settings.model) args.push("--model", settings.model);
-  return args;
-}
-
-function graphifyUpdateEnv(env, outDir) {
-  // Installed graphify update accepts [--force] [--no-cluster] [path] and
-  // chooses its output directory from GRAPHIFY_OUT. Force is supplied in argv
-  // so legitimate shrink never strands the local-only automatic path.
-  return { ...env, GRAPHIFY_OUT: path.join(outDir, "graphify-out"), GRAPHIFY_FORCE: "1" };
-}
-
-// MiniMax has no native graphify backend. Reach its OpenAI-compatible endpoint
-// through graphify's built-in openai backend with a scoped env (injected into the
-// graphify child only): OPENAI_BASE_URL + OPENAI_API_KEY carry routing; the model
-// arrives via --model (resolved from the provider catalog in graphifyExtractionSettings),
-// so OPENAI_MODEL is deliberately NOT set here — graphify honors --model first.
-// A generous output budget lets the reasoning model finish thinking AND emit the JSON
-// graphify parses. graphifyCliBackend maps the logical provider to the backend name
-// graphify understands. ponytail: minimax base_url hardcoded; move to navigation.yaml
-// openaiCompatible config if a second OpenAI-compatible graph provider is ever needed.
-const MINIMAX_OPENAI_BASE_URL = "https://api.minimax.io/v1";
-function graphifyCliBackend(backend) {
-  return String(backend ?? "").toLowerCase() === "minimax" ? "openai" : backend;
-}
-function graphifyProviderEnv(backend, env) {
-  if (String(backend ?? "").toLowerCase() !== "minimax") return {};
-  return {
-    OPENAI_BASE_URL: MINIMAX_OPENAI_BASE_URL,
-    OPENAI_API_KEY: env.MINIMAX_API_KEY ?? "",
-    GRAPHIFY_MAX_OUTPUT_TOKENS: env.GRAPHIFY_MAX_OUTPUT_TOKENS || "20000",
-  };
 }
 
 function relativeDisplay(root, target) {
@@ -1582,7 +697,6 @@ function render(report) {
   lines.push(`Root: ${report.root}`);
   if (report.repo) lines.push(`Repo: ${report.repo}`);
   if (report.indexPath) lines.push(`Index: ${report.indexPath}`);
-  if (report.graphPath) lines.push(`Graph: ${report.graphPath}`);
   if (report.configPath) lines.push(`Config: ${report.configPath}`);
   if (report.statePath) lines.push(`State: ${report.statePath}`);
   if (report.stdout) lines.push(`stdout: ${report.stdout}`);
@@ -1615,19 +729,11 @@ function mergeReports(reports) {
 export async function main(argv = process.argv.slice(2), signal) {
   const args = { ...parseArgs(argv), signal };
   if (args.help) {
-    console.log("Usage: navigation-freshen.mjs <docs|graph|all> --path <repo> [--scope relative/path] [--trigger session_start|first_broad_request|manual_freshen|stop_refresh] [--timeout-ms ms] [--graphify-mode update|deep|rich-update] [--json]\n\nBuilds/freshens prepared navigation indexes outside query-time use and updates .pi/navigation/state.json. Graphify resolves only the extension-owned runtime installed by npm postinstall or /navigation-setup. Provider/model settings come from ~/.pi/agent/navigation.yaml. This command never installs missing backends and query tools never repair indexes. Code navigation is not prepared here: it comes from Core maintenance.");
+    console.log("Usage: navigation-freshen.mjs docs|code --path <repo> [--json]. Docs accepts QMD-specific options; code is a one-shot admitted Core refresh. Graphify is retired.");
     return 0;
   }
-  if (args.lane === "architecture") throw new Error("the architecture lane was retired with the CRG runtime; code navigation comes from Core maintenance, so freshen docs or graph instead");
-  if (!["docs", "graph", "all"].includes(args.lane)) throw new Error(`unsupported lane: ${args.lane ?? "(none)"}; expected docs, graph or all`);
-  const report = args.lane === "docs"
-    ? await freshenDocs(args.path, { ...args, query: args.query ?? "docs" })
-    : args.lane === "graph"
-      ? freshenGraph(args.path, { ...args, query: args.query ?? "project structure" })
-      : mergeReports([
-        await freshenDocs(args.path, { ...args, query: args.query ?? "docs" }),
-        freshenGraph(args.path, { ...args, query: args.query ?? "project structure" }),
-      ]);
+  if (args.lane !== "docs" && args.lane !== "code") throw new Error(`unsupported lane ${args.lane ?? "(none)"}; Graphify graph/all is retired and existing stores were not touched. Use docs for QMD or code for Core.`);
+  const report = args.lane === "code" ? await freshenCode(args.path, args) : await freshenDocs(args.path, { ...args, query: args.query ?? "docs" });
   console.log(args.json ? JSON.stringify(report, null, 2) : render(report));
   return report.status === "success" ? 0 : 1;
 }

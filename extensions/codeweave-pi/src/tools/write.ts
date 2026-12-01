@@ -1,16 +1,28 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { existsSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { S } from "../core/schema.ts";
-import { executeWrite } from "../core/write-core.ts";
+import { executeWrite, appendMutationWarning } from "../core/write-core.ts";
 import { renderWriteCall, renderWriteResult } from "../core/tui-render.ts";
 import { scheduleQmdDocsRefresh } from "../core/qmd-docs-refresh.ts";
-import { notifyPreparedMutation } from "../core/prepared-mutation.ts";
+import { invalidateCorpusCache } from "../core/navigation-corpus-policy.ts";
+import { clearEdgesFooterShown, invalidateEdgesCache } from "../core/edges-footer.ts";
 import { rejectObsoleteNavigationParams } from "../core/navigation-clean.ts";
-import { asToolCallValidationError, invalidToolCallResult, ToolCallValidationError } from "../core/tool-call-contract.ts";
+import { asToolCallValidationError, boundedInvalidToolCallResult, ToolCallValidationError } from "../core/tool-call-contract.ts";
+import { WRITE_OUTPUT_SCHEMA, structuredWriteError, structuredWriteResult, validationIssue } from "../core/structured-output.ts";
+import { normalizeWriteArgs } from "../core/intent-normalizer.ts";
+import { invalidateSeenFileAcrossSessions } from "../core/session-seen-ledger.ts";
+import { canonicalMutationPath, expandTilde } from "../core/path-resolve.ts";
+import { detectProjectRoot } from "../core/project-root.ts";
+import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
+import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+import { recordSessionMutationForTelemetry } from "../core/unread-dependents.ts";
 
 export const writeParams = S.object({
   path: S.string("Where to create; parent directories are made as needed. If the file exists, write refuses unless overwrite:true."),
-  content: S.string("The complete file."),
+  content: S.string("The complete file, written exactly as given."),
   overwrite: S.boolean("Required, exactly true, to replace an existing file. Omit to create."),
+  cwd: S.string("Optional working directory (absolute or relative to session cwd) for resolving relative path."),
 }, ["path", "content"]);
 
 export function registerWriteTool(pi: ExtensionAPI): void {
@@ -18,24 +30,63 @@ export function registerWriteTool(pi: ExtensionAPI): void {
     name: "write",
     label: "write",
     renderShell: "self",
-    description: "Create a new file, or replace one whole file on purpose — the counterpart to edit, which changes files in place. Use write only for a new file or a deliberate full rewrite; use read + edit for targeted changes. Example: write({path:'src/new.ts', content:'the whole file'}). Markdown writes add or refresh YAML updated in UTC as \"YYYY-MM-DD HHZ\"; new files also receive created (YYYY-MM-DD) if absent. Missing frontmatter is added. Unchanged overwrites and dependency material are not stamped. Invalid or complex timestamp metadata is refused rather than rewritten ambiguously. Returned hashes describe the final bytes.",
+    description: "Create a new file, or replace one whole file on purpose — the counterpart to edit, which changes files in place. Use write only for a new file or a deliberate full rewrite; use edit for targeted changes to already observed source. Example: write({path:'src/new.ts', content:'the whole file'}). Returned hashes describe the final bytes.",
     parameters: writeParams,
+    outputSchema: WRITE_OUTPUT_SCHEMA as any,
     renderCall: renderWriteCall,
     renderResult: renderWriteResult,
-    async execute(_toolCallId, params: any, signal, _onUpdate, ctx) {
+    prepareArguments(args: unknown) { return normalizeWriteArgs(args) as any; },
+    async execute(_toolCallId, rawParams: any, signal, _onUpdate, ctx) {
+      const params: any = normalizeWriteArgs(rawParams);
+      let effectiveCwd = ctx.cwd;
       try {
-        rejectObsoleteNavigationParams("write", params, ["path", "content", "overwrite"]);
+        rejectObsoleteNavigationParams("write", params, ["path", "content", "overwrite", "cwd"]);
         if (typeof params?.path !== "string" || !params.path.trim()) throw new ToolCallValidationError("write path is required and must be non-empty.", { received: params?.path });
         if (typeof params?.content !== "string") throw new ToolCallValidationError("write content is required and must be a string; an empty string is valid.", { received: typeof params?.content });
         if (params.overwrite !== undefined && params.overwrite !== true) throw new ToolCallValidationError("write overwrite must be omitted or exactly true.", { received: params.overwrite, guidance: ["Omit overwrite when creating a new file; use overwrite:true only for an intentional whole-file replacement."] });
+        if (params.cwd !== undefined) {
+          if (typeof params.cwd !== "string" || !params.cwd.trim()) {
+            throw new ToolCallValidationError("write cwd must be a non-empty directory path string.", { received: params.cwd });
+          }
+          effectiveCwd = resolve(ctx.cwd, expandTilde(params.cwd.trim()));
+          if (!existsSync(effectiveCwd) || !statSync(effectiveCwd).isDirectory()) {
+            throw new ToolCallValidationError(`write cwd does not exist or is not a directory: ${params.cwd}`, { received: params.cwd });
+          }
+        }
       } catch (error) {
-        return invalidToolCallResult("write", asToolCallValidationError(error, { accepted: ["create: {path:'new/file.ts', content:'complete content'}", "replace: {path:'existing.ts', content:'complete content', overwrite:true}"], received: params }));
+        const invalid = boundedInvalidToolCallResult("write", asToolCallValidationError(error, { accepted: ["create: {path:'new/file.ts', content:'complete content'}", "replace: {path:'existing.ts', content:'complete content', overwrite:true}"], received: params }));
+        return { ...invalid, structuredContent: structuredWriteError(invalid.content[0].text, validationIssue(invalid)) };
       }
-      let text = await executeWrite({ cwd: ctx.cwd, path: params.path, content: params.content, overwrite: params.overwrite, signal });
-      scheduleQmdDocsRefresh({ cwd: ctx.cwd, paths: [params.path], trigger: "write" });
-      const warning = notifyPreparedMutation({ cwd: ctx.cwd, paths: [params.path], trigger: "write" });
-      if (warning) text = `${text}\n\nWARNING: ${warning}`;
-      return { content: [{ type: "text", text }], details: {} };
+      const result = await executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal });
+      if (result.details.files.some(file => file.effect === "landed")) {
+        invalidateCorpusCache(effectiveCwd);
+        invalidateEdgesCache(effectiveCwd);
+        for (const file of result.details.files) {
+          if (file.effect === "landed" && file.path) {
+            const resolvedPath = resolve(effectiveCwd, file.path);
+            invalidateCorpusCache(resolvedPath);
+            invalidateEdgesCache(resolvedPath);
+            const canonicalTarget = canonicalMutationPath(resolvedPath);
+            clearEdgesFooterShown(canonicalTarget);
+            invalidateSeenFileAcrossSessions(canonicalTarget);
+            recordSessionMutationForTelemetry(resolveSeenSessionId(ctx), [canonicalTarget]);
+          }
+        }
+        const landedWritePaths = result.details.files
+          .filter(file => file.effect === "landed" && file.path)
+          .map(file => canonicalMutationPath(resolve(effectiveCwd, file.path!)));
+        if (landedWritePaths.length > 0) {
+          syncGraphPathsInBackground(detectProjectRoot(landedWritePaths[0]!).root, landedWritePaths);
+        }
+      }
+      let warning = "";
+      try { if (result.details.refreshPaths.length) scheduleQmdDocsRefresh({ cwd: effectiveCwd, paths: result.details.refreshPaths, trigger: "write" }); }
+      catch (error) { warning = `QMD refresh scheduling threw ${error instanceof Error ? error.name : "UnknownError"}.`; }
+      if (warning) {
+        result.text = appendMutationWarning(result.text, warning, "qmd_refresh");
+        for (const file of result.details.files) file.confirmation.refresh = "unconfirmed";
+      }
+      return { content: [{ type: "text", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === "error" };
     }
   });
 }

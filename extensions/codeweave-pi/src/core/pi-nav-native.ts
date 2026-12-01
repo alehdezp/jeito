@@ -1,9 +1,12 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { detectProjectRoot } from "./project-root.ts";
-import { ANALYSIS_REVISION, MAINTENANCE_REVISION, MAINTENANCE_STATUS_FILE, SEMANTIC_MODEL_DIRECTORY } from "../../native/analysis/identity.mjs";
+import { detectProjectRoot, isUnsafePreparationRoot } from "./project-root.ts";
+import { projectNavigationGraphDbPath } from "./navigation-config.ts";
+const MAINTENANCE_REVISION = "codeweave-pi.maintenance.1";
+const SEMANTIC_MODEL_DIRECTORY = "semantic-model";
 
 export const PI_NAV_BASE_CAPABILITIES = [
   "pi_nav_search",
@@ -18,6 +21,7 @@ export const PI_NAV_BASE_CAPABILITIES = [
   "pi_nav_savings",
   "pi_nav_session",
   "pi_nav_symbol_range",
+  "pi_nav_outline",
   "source_proof_v1",
 ] as const;
 
@@ -25,15 +29,20 @@ export const PI_NAV_BASE_CAPABILITIES = [
 // separate from base reads so a partial upgrade does not disable read or ls.
 export const PI_NAV_GREP_CAPABILITIES = [
   "grep_cursor_owner_v1", "matches_corpus_v1", "matches_render_v1",
-  "ranked_corpus_v1", "ranked_focus_v1", "ranked_cursor_v1", "ranked_render_v1",
+  "ranked_corpus_v1", "ranked_focus_v1", "ranked_file_v1", "ranked_cursor_v1", "ranked_render_v1",
 ] as const;
+const PI_NAV_UPDATE_GUIDANCE = "Stage a complete verified package; with deployment approval, switch the single effective owner "
+  + "and fully restart adopting Pi processes. See docs/setup.md#stage-verify-and-adopt-a-prepared-version. ";
 export const PI_NAV_ADDON_API_VERSION = 2;
 const RESULT_SCHEMA_VERSION = 1;
 const MAX_NATIVE_TEXT_BYTES = 128 * 1024;
 const MAX_NATIVE_STRUCTURED_BYTES = 256 * 1024;
-// Private proof packets, not answer-file limits. Keep in step with source_proof.rs.
+const MAX_CENSUS_STRUCTURED_BYTES = 8 * 1024 * 1024;
+const NATIVE_CONCURRENCY_LIMIT = 2;
 export const MAX_SOURCE_PROOF_FILES = 32;
 export const MAX_SOURCE_PROOF_FILE_BYTES = 8 * 1024 * 1024;
+export const LARGE_UNINDEXED_LIVE_AST_FILES = 800;
+export const UNINDEXED_LIVE_AST_BUDGET_MS = 4_000;
 // Private semantic inputs may carry source text; this does not raise model-facing guards.
 const MAX_SEMANTIC_PROJECTION_BYTES = 2 * 1024 * 1024;
 const EXTENSION_ROOT = realpathSync.native(path.resolve(fileURLToPath(new URL("../..", import.meta.url))));
@@ -63,6 +72,7 @@ type BuildInfo = {
   capabilities: string[];
   semanticRecipe?: string;
   semanticDimensions?: number;
+  semanticOwnerKinds?: string[];
 };
 
 export type NativeStructured = {
@@ -82,7 +92,7 @@ export type NativeSourceSnapshot = {
 };
 
 
-type RankedCorpusAdmission = { root: string; files: string[]; policyDigest: string; policyFiles: { path: string; digest: string | null }[] };
+export type RankedCorpusAdmission = { root: string; files: string[]; policyDigest: string; policyFiles: { path: string; digest: string | null }[] };
 
 type MatchesAdmission = {
   owners: { root: string; policy: Record<string, unknown>; policyDigest: string; policyFiles: { path: string; digest: string | null }[] }[];
@@ -109,7 +119,7 @@ export type NativeOutput = {
   readonly liveFallback?: NativeOutput;
   /** Private query admission; never serialize it into model-facing details. */
   readonly corpusAdmission?: RankedCorpusAdmission;
-  readonly corpusOptions?: { metadataOnly: boolean; visibility: "project" | "all" };
+  readonly corpusOptions?: { metadataOnly: boolean; visibility: "project" | "all"; corpusScopes?: string[] };
   readonly matchesAdmission?: MatchesAdmission;
 };
 
@@ -119,8 +129,11 @@ export type PiNavCaller = (input: {
   args: Record<string, unknown>;
   timeoutMs?: number;
   signal?: AbortSignal;
+  precomputedAdmission?: RankedCorpusAdmission;
+  liveOnly?: boolean;
+  liveAstFileLimit?: number;
+  liveAstTimeoutMs?: number;
 }) => Promise<NativeOutput>;
-
 /** Private context, derived from the owning root and machine storage; never query activation.
  * Explicit G1 contexts remain available for retained development candidates. */
 export type AnalysisProject = { root: string; directory: string; modelDirectory?: string; kind?: "indexed" };
@@ -134,7 +147,7 @@ type RankedCursorDescriptor = {
 };
 
 /** Private retained-state metadata is an admission input, never a freshness claim. */
-function rankedCursorDescriptor(output: NativeOutput): RankedCursorDescriptor | undefined {
+export function rankedCursorDescriptor(output: NativeOutput): RankedCursorDescriptor | undefined {
   const value = output.structured.data.rankedCursor;
   if (value === undefined || value === null) return undefined;
   const object = value as RankedCursorDescriptor;
@@ -176,68 +189,14 @@ export type IndexedGraphProjection = { nodeKinds?: string[] } & (
 );
 
 /** Read an existing indexed graph for retained consumers. Missing preparation
- * is not permission to create it, and explicit legacy ownership never changes.
+ * is not permission to create it. Retired stores and bindings are not adopted.
  * Numbered slicing stays with pagePreparedEvidence, not this reader. */
 export async function callIndexedGraphNavigation(
-  request: { root: string; query: string; projection: IndexedGraphProjection; signal?: AbortSignal; timeoutMs?: number; runId?: string },
-  callNative: PiNavCaller = callPiNav,
+  _request: { root: string; query: string; projection: IndexedGraphProjection; signal?: AbortSignal; timeoutMs?: number; runId?: string },
+  _callNative: PiNavCaller = callPiNav,
 ): Promise<NativeOutput | undefined> {
-  const started = performance.now();
-  const remaining = () => {
-    request.signal?.throwIfAborted();
-    const timeout = Math.floor((request.timeoutMs ?? 25_000) - (performance.now() - started));
-    if (timeout <= 0) throw new Error("[pi-nav:deadline] indexed graph query deadline exceeded");
-    return timeout;
-  };
-  remaining();
-  const root = realpathSync(request.root);
-  const owner = detectProjectRoot(root);
-  if (owner.confidence === "low" || realpathSync(owner.root) !== root) return undefined;
-  // Metadata validation before any indexed read: malformed, aliased or oversized
-  // candidate metadata refuses here instead of being treated as absent.
-  const { inspectCodeMaintenanceOwner } = await import("./prepared-mutation.ts");
-  inspectCodeMaintenanceOwner(root);
-  const { loadNavigationAutomationConfig } = await import("./navigation-automation-config.ts");
-  const loaded = loadNavigationAutomationConfig();
-  if (loaded.loadFailed) throw new Error("Machine indexed storage configuration is unavailable");
-  const { deriveAnalysisProject, analysisProjectPaths, validateAnalysisProjectFiles } = await import("./analysis-project.mjs");
-  const project = deriveAnalysisProject(root, loaded.config.storage.indexRoot);
-  if (!existsSync(path.join(project.directory, MAINTENANCE_STATUS_FILE))) return undefined;
-  // Resolve ownership first so deleted-only legacy reviews keep their path, but
-  // do not send an invalid empty impact query to the indexed reader.
-  if (request.projection.operation === "impact" && (!Array.isArray(request.projection.files)
-    || request.projection.files.length < 1 || request.projection.files.length > 128)) {
-    throw new Error("Indexed impact requires 1–128 current file seeds");
-  }
-  const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
-  compileLaneCorpusPolicy(root, undefined, "code");
-  const census = await enumerateNavigationCorpus(root, "code", callNative, { signal: request.signal, timeoutMs: remaining() });
-  const admission: RankedCorpusAdmission = { root, files: census.files, policyDigest: census.digest, policyFiles: census.policyFiles };
-  const selected = analysisProjectPaths(project, false);
-  const before = validateAnalysisProjectFiles(selected);
-  const query = request.projection.operation === "impact" ? "current-file impact" : request.query;
-  const output = await callNative({ root, operation: "pi_nav_search", signal: request.signal, timeoutMs: remaining(), args: {
-    query, scope: root, analysisProjection: request.projection,
-    analysisDatabase: selected.database, analysisRevision: MAINTENANCE_REVISION,
-    analysisCorpusFiles: census.files, analysisPolicyDigest: census.digest, corpusAdmission: admission,
-    ...(request.runId ? { analysisRunId: request.runId } : {}),
-    ...(request.projection.operation === "search" ? { analysisModelDirectory: analysisSemanticModelDirectory() } : {}),
-  } });
-  const after = validateAnalysisProjectFiles(selected);
-  if (before.dev !== after.dev || before.ino !== after.ino) throw new Error("Indexed graph identity changed during read");
-  await validateRankedCorpus({ corpusAdmission: admission }, callNative, { signal: request.signal, timeoutMs: remaining() });
-  const data = output.structured.data;
-  const analysis = data.analysis as Record<string, unknown> | undefined;
-  if (data.mode !== "analysis_projection" || data.operation !== request.projection.operation
-    || data.query !== query || !["ok", "not_found", "ambiguous", "incomplete"].includes(String(data.status))
-    || ![data.nodes, data.edges, data.candidates, data.roots].every(Array.isArray)
-    || !analysis || analysis.interpretationRevision !== MAINTENANCE_REVISION || analysis.policyDigest !== census.digest
-    || typeof analysis.indexedRunId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(analysis.indexedRunId)
-    || typeof analysis.indexedStatusDigest !== "string" || !/^[a-f0-9]{64}$/i.test(analysis.indexedStatusDigest)
-    || request.runId !== undefined && analysis.indexedRunId !== request.runId) {
-    throw new Error("[pi-nav:malformed_output] indexed graph projection or completed-run identity is unavailable");
-  }
-  return Object.defineProperty({ ...output, sourceRoot: root }, "corpusAdmission", { value: admission });
+  // Legacy native/analysis indexed store retired in Wave 2; pi-nav graph.sqlite owns code graph queries.
+  return undefined;
 }
 
 /** Project directory Matches needs policy, not preparation's sampled file eligibility. */
@@ -259,6 +218,18 @@ async function callAdmittedMatches(request: Parameters<PiNavCaller>[0], callNati
     const paths = Array.isArray(selectors) ? selectors : [selectors ?? request.args.scope ?? "."];
     admission = { owners: [], directories: {}, explicitFiles: [], ...(request.args.visibility === "all" ? { allVisibility: true } : {}) };
     const { compileLaneCorpusPolicy } = await import("./navigation-corpus-policy.ts");
+    const ensureOwner = (ownerRoot: string): { index: number; excludedPrefixes: string[] } => {
+      let index = admission!.owners.findIndex(owner => owner.root === ownerRoot);
+      if (index < 0) {
+        const snapshot = compileLaneCorpusPolicy(ownerRoot, undefined, "code", { allowDisabledCode: true });
+        index = admission!.owners.length;
+        admission!.owners.push({ root: snapshot.root, policy: snapshot.policy as unknown as Record<string, unknown>,
+          policyDigest: snapshot.digest, policyFiles: snapshot.policyFiles });
+      }
+      const rawExcluded = (admission!.owners[index].policy as { excludedPrefixes?: unknown } | undefined)?.excludedPrefixes;
+      const excludedPrefixes = Array.isArray(rawExcluded) ? rawExcluded.filter((v): v is string => typeof v === "string") : [];
+      return { index, excludedPrefixes };
+    };
     for (const selector of paths) {
       remaining();
       if (typeof selector !== "string") throw new Error("[pi-nav:invalid_argument] invalid Matches selector");
@@ -266,16 +237,20 @@ async function callAdmittedMatches(request: Parameters<PiNavCaller>[0], callNati
       try { canonical = realpathSync(path.resolve(root, selector)); }
       catch (error: any) { if (["ENOENT", "ENOTDIR"].includes(error?.code)) continue; throw error; }
       const kind = statSync(canonical);
-      if (kind.isFile()) { admission.explicitFiles.push(canonical); continue; }
+      if (kind.isFile()) {
+        const ownerRoot = realpathSync(detectProjectRoot(canonical).root);
+        const { excludedPrefixes } = ensureOwner(ownerRoot);
+        const relPosix = path.relative(ownerRoot, canonical).split(path.sep).join("/");
+        const isExcluded = Boolean(
+          relPosix && !relPosix.startsWith("..") && !path.isAbsolute(relPosix)
+          && excludedPrefixes.some(prefix => relPosix === prefix || relPosix.startsWith(`${prefix}/`)),
+        );
+        if (!isExcluded) admission.explicitFiles.push(canonical);
+        continue;
+      }
       if (!kind.isDirectory()) continue;
       const ownerRoot = realpathSync(detectProjectRoot(canonical).root);
-      let index = admission.owners.findIndex(owner => owner.root === ownerRoot);
-      if (index < 0) {
-        const snapshot = compileLaneCorpusPolicy(ownerRoot, undefined, "code", { allowDisabledCode: true });
-        index = admission.owners.length;
-        admission.owners.push({ root: snapshot.root, policy: snapshot.policy as unknown as Record<string, unknown>,
-          policyDigest: snapshot.digest, policyFiles: snapshot.policyFiles });
-      }
+      const { index } = ensureOwner(ownerRoot);
       admission.directories[canonical] = index;
     }
     admission.explicitFiles = [...new Set(admission.explicitFiles)];
@@ -286,18 +261,93 @@ async function callAdmittedMatches(request: Parameters<PiNavCaller>[0], callNati
   const output = await callNative({ ...request, root, timeoutMs: remaining(),
     args: { ...request.args, ...(admission && typeof cursor !== "string" ? { matchesAdmission: admission } : {}) } });
   if (!admission) return output;
-  const sealed = Object.defineProperty({ ...output }, "matchesAdmission", { value: admission });
+  const sealed = Object.defineProperties({ ...output }, {
+    matchesAdmission: { value: admission },
+    ...(typeof cursor !== "string" ? { matchesNonCursor: { value: true } } : {}),
+  });
   await validateRankedCorpus(sealed, callNative, { signal: request.signal, timeoutMs: remaining() });
   return sealed;
 }
 
-async function validateMatchesCorpus(output: Pick<NativeOutput, "matchesAdmission" | "sourceSnapshots">, callNative: PiNavCaller,
+async function validateMatchedSnapshotsDirect(
+  admission: MatchesAdmission,
+  sourceSnapshots: NativeOutput["sourceSnapshots"],
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { compileLaneCorpusPolicy } = await import("./navigation-corpus-policy.ts");
+  const allowed = new Set(admission.explicitFiles);
+  const ownerDirs: Array<{ owner: MatchesAdmission["owners"][number]; directories: string[]; excludedPrefixes: string[] }> = [];
+  for (let index = 0; index < admission.owners.length; index++) {
+    signal?.throwIfAborted();
+    const owner = admission.owners[index];
+    const current = compileLaneCorpusPolicy(owner.root, undefined, "code", { allowDisabledCode: true });
+    if (current.root !== owner.root || current.digest !== owner.policyDigest) {
+      throw new Error("[pi-nav:domain] Matches policy changed; restart the audit");
+    }
+    if (Math.floor(deadline - performance.now()) <= 0) {
+      throw new Error("[pi-nav:deadline] Matches readmission deadline exceeded");
+    }
+    const directories = Object.entries(admission.directories).filter(([, ownerIndex]) => ownerIndex === index).map(([directory]) => directory);
+    for (const directory of directories) {
+      if (realpathSync(directory) !== directory || realpathSync(detectProjectRoot(directory).root) !== owner.root) {
+        throw new Error("[pi-nav:domain] Matches directory owner changed; restart the audit");
+      }
+    }
+    const rawExcluded = (owner.policy as { excludedPrefixes?: unknown } | undefined)?.excludedPrefixes;
+    const excludedPrefixes = Array.isArray(rawExcluded) ? rawExcluded.filter((v): v is string => typeof v === "string") : [];
+    ownerDirs.push({ owner, directories, excludedPrefixes });
+  }
+  for (const source of sourceSnapshots ?? []) {
+    signal?.throwIfAborted();
+    const canonical = source.canonicalPath;
+    let statOk = false;
+    try {
+      const lst = lstatSync(canonical);
+      statOk = !lst.isSymbolicLink() && lst.isFile() && realpathSync(canonical) === canonical;
+    } catch { statOk = false; }
+    if (!statOk) throw new Error("[pi-nav:domain] Matches source admission was revoked; restart the audit");
+    if (allowed.has(canonical)) continue;
+    let admittedByDir = false;
+    for (const entry of ownerDirs) {
+      if (!entry.directories.some(directory => canonical.startsWith(`${directory}${path.sep}`))) continue;
+      const relPosix = path.relative(entry.owner.root, canonical).split(path.sep).join("/");
+      if (!relPosix || relPosix.startsWith("..") || path.isAbsolute(relPosix)) continue;
+      if (entry.excludedPrefixes.some(prefix => relPosix === prefix || relPosix.startsWith(`${prefix}/`))) continue;
+      let cur = path.dirname(canonical);
+      let safe = true;
+      while (cur !== entry.owner.root && cur.startsWith(`${entry.owner.root}${path.sep}`)) {
+        try {
+          if (lstatSync(cur).isSymbolicLink() || existsSync(path.join(cur, ".git")) || existsSync(path.join(cur, ".pi-navigation.json"))) {
+            safe = false;
+            break;
+          }
+        } catch { safe = false; break; }
+        const parent = path.dirname(cur);
+        if (parent === cur) { safe = false; break; }
+        cur = parent;
+      }
+      if (safe) { admittedByDir = true; break; }
+    }
+    if (!admittedByDir) throw new Error("[pi-nav:domain] Matches source admission was revoked; restart the audit");
+  }
+  for (const { owner } of ownerDirs) {
+    if (compileLaneCorpusPolicy(owner.root, undefined, "code", { allowDisabledCode: true }).digest !== owner.policyDigest) {
+      throw new Error("[pi-nav:domain] Matches policy changed during readmission");
+    }
+  }
+}
+
+async function validateMatchesCorpus(output: Pick<NativeOutput, "matchesAdmission" | "sourceSnapshots"> & { matchesNonCursor?: boolean }, callNative: PiNavCaller,
   options: { signal?: AbortSignal; timeoutMs?: number }): Promise<void> {
   const admission = output.matchesAdmission;
   if (!admission) return;
-  const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
   const deadline = performance.now() + (options.timeoutMs ?? 25_000);
-  const allowed = new Set(admission.explicitFiles);
+  if (output.matchesNonCursor === true || Array.isArray(output.sourceSnapshots)) {
+    await validateMatchedSnapshotsDirect(admission, output.sourceSnapshots, deadline, options.signal);
+    return;
+  }
+  const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
   for (let index = 0; index < admission.owners.length; index++) {
     options.signal?.throwIfAborted();
     const owner = admission.owners[index];
@@ -305,22 +355,25 @@ async function validateMatchesCorpus(output: Pick<NativeOutput, "matchesAdmissio
     if (current.root !== owner.root || current.digest !== owner.policyDigest) throw new Error("[pi-nav:domain] Matches policy changed; restart the audit");
     const timeoutMs = Math.floor(deadline - performance.now());
     if (timeoutMs <= 0) throw new Error("[pi-nav:deadline] Matches readmission deadline exceeded");
-    const census = await enumerateNavigationCorpus(owner.root, "code", callNative,
-      { ...options, timeoutMs, allowDisabledCode: true, metadataOnly: true, visibility: admission.allVisibility ? "all" : "project" });
-    if (census.digest !== owner.policyDigest) throw new Error("[pi-nav:domain] Matches policy changed during readmission");
     const directories = Object.entries(admission.directories).filter(([, ownerIndex]) => ownerIndex === index).map(([directory]) => directory);
     for (const directory of directories) if (realpathSync(directory) !== directory || realpathSync(detectProjectRoot(directory).root) !== owner.root) {
       throw new Error("[pi-nav:domain] Matches directory owner changed; restart the audit");
     }
-    for (const relative of census.files) {
-      const file = path.join(owner.root, relative);
-      if (directories.some(directory => file.startsWith(`${directory}${path.sep}`))) allowed.add(file);
+    // Collapse overlaps before the single owner-root walk. A selected owner root
+    // still uses the original whole-root census; empty owners need no walk.
+    const relative = directories.map(directory => path.relative(owner.root, directory).split(path.sep).join("/"));
+    const corpusScopes = relative.includes("") ? undefined : relative.sort().filter((scope, position, sorted) =>
+      !sorted.slice(0, position).some(parent => scope === parent || scope.startsWith(`${parent}/`)));
+    if (directories.length) {
+      const census = await enumerateNavigationCorpus(owner.root, "code", callNative,
+        { ...options, timeoutMs, allowDisabledCode: true, metadataOnly: true,
+          visibility: admission.allVisibility ? "all" : "project", corpusScopes });
+      if (census.digest !== owner.policyDigest) throw new Error("[pi-nav:domain] Matches policy changed during readmission");
     }
     if (compileLaneCorpusPolicy(owner.root, undefined, "code", { allowDisabledCode: true }).digest !== owner.policyDigest) {
       throw new Error("[pi-nav:domain] Matches policy changed during readmission");
     }
   }
-  if (output.sourceSnapshots?.some(source => !allowed.has(source.canonicalPath))) throw new Error("[pi-nav:domain] Matches source admission was revoked; restart the audit");
 }
 
 /** Live navigation is independent; selected prepared evidence may enrich it, never gate it. */
@@ -331,6 +384,38 @@ export async function callAnalysisNavigation(
 ): Promise<NativeOutput> {
   if (request.operation === "pi_nav_search" && (request.args.output === "matches" || typeof request.args.renderMatches === "string"
     || typeof request.args.cursor === "string" && request.args.cursor.startsWith("grep-") && !request.args.cursor.startsWith("grep-ranked-"))) return callAdmittedMatches(request, callNative);
+  if (request.operation === "pi_nav_deps") {
+    if (Object.hasOwn(request.args, "corpusAdmission")) return callNative(request);
+    const started = performance.now();
+    const remaining = () => {
+      request.signal?.throwIfAborted();
+      const timeout = Math.floor((request.timeoutMs ?? 25_000) - (performance.now() - started));
+      if (timeout <= 0) throw new Error("[pi-nav:deadline] navigation query deadline exceeded");
+      return timeout;
+    };
+    const targetPath = typeof request.args.path === "string"
+      ? realpathSync(path.resolve(request.root, request.args.path))
+      : realpathSync(path.resolve(request.root, "."));
+    const owner = detectProjectRoot(targetPath);
+    const selectedRoot = project ? realpathSync(project.root) : undefined;
+    const withinSelected = selectedRoot !== undefined && (targetPath === selectedRoot || targetPath.startsWith(`${selectedRoot}${path.sep}`));
+    const admittedRoot = owner.confidence === "low" && withinSelected ? selectedRoot! : realpathSync(owner.root);
+    const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
+    let admission: RankedCorpusAdmission;
+    if (
+      request.precomputedAdmission
+      && request.precomputedAdmission.root === admittedRoot
+      && request.args.visibility !== "all"
+      && compileLaneCorpusPolicy(admittedRoot, undefined, "code", { allowDisabledCode: true }).digest === request.precomputedAdmission.policyDigest
+    ) {
+      admission = request.precomputedAdmission;
+    } else {
+      const census = await enumerateNavigationCorpus(admittedRoot, "code", callNative,
+        { metadataOnly: true, visibility: request.args.visibility === "all" ? "all" : "project", allowDisabledCode: true, signal: request.signal, timeoutMs: remaining() });
+      admission = { root: admittedRoot, files: census.files, policyDigest: census.digest, policyFiles: census.policyFiles };
+    }
+    return callNative({ ...request, root: admittedRoot, args: { ...request.args, path: targetPath, corpusAdmission: admission }, timeoutMs: remaining() });
+  }
   if (request.operation !== "pi_nav_search") return callNative(request);
   const automatic = project === undefined;
   const renderOnly = typeof request.args.renderRanked === "string";
@@ -373,7 +458,6 @@ export async function callAnalysisNavigation(
   if (description && !cursor?.corpusRoot) throw new Error("[pi-nav:domain] ranked cursor lacks corpus admission; restart the query");
   const allVisibility = (cursor?.visibility ?? liveArgs.visibility) === "all";
   const textSearch = ["content", "regex"].includes(String(liveArgs.kind));
-  const corpusOptions = { metadataOnly: textSearch || allVisibility, visibility: allVisibility ? "all" as const : "project" as const };
 
   // Privacy admission precedes all live source collection. Prepared readiness
   // is a separate, optional decision and cannot authorize a wider baseline.
@@ -390,21 +474,62 @@ export async function callAnalysisNavigation(
   // that fallback root does not activate it or authorize background preparation.
   const admittedRoot = owner.confidence === "low" && withinSelected ? selectedRoot! : realpathSync(owner.root);
   if (cursor?.corpusRoot && cursor.corpusRoot !== admittedRoot) throw new Error("[pi-nav:domain] owning project changed; restart within the intended project");
-  const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
-  const census = await enumerateNavigationCorpus(admittedRoot, "code", callNative,
-    { ...corpusOptions, allowDisabledCode: true, signal: request.signal, timeoutMs: remaining() });
   const local = path.relative(admittedRoot, requestedPath).split(path.sep).join("/");
+  const scopedSubdir = textSearch && local !== "" && statSync(requestedPath).isDirectory() ? [local] : undefined;
+  const corpusOptions = {
+    metadataOnly: textSearch || allVisibility,
+    visibility: allVisibility ? "all" as const : "project" as const,
+    ...(scopedSubdir ? { corpusScopes: scopedSubdir } : {}),
+  };
+  const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
+  const precomputed = request.precomputedAdmission;
+  const singleFileFastAdmission = Boolean(
+    request.liveOnly
+    && !continuation
+    && local
+    && !local.startsWith("..")
+    && !path.isAbsolute(local)
+    && statSync(requestedPath).isFile(),
+  );
+  let census: { files: string[]; digest: string; policyFiles: { path: string; digest: string | null }[] };
+  if (singleFileFastAdmission) {
+    const snap = compileLaneCorpusPolicy(admittedRoot, undefined, "code", { allowDisabledCode: true });
+    census = { files: [local], digest: snap.digest, policyFiles: snap.policyFiles };
+  } else if (
+    precomputed
+    && precomputed.root === admittedRoot
+    && !scopedSubdir
+    && !allVisibility
+    && compileLaneCorpusPolicy(admittedRoot, undefined, "code", { allowDisabledCode: true }).digest === precomputed.policyDigest
+  ) {
+    census = { files: precomputed.files, digest: precomputed.policyDigest, policyFiles: precomputed.policyFiles };
+  } else {
+    census = await enumerateNavigationCorpus(admittedRoot, "code", callNative,
+      { ...corpusOptions, allowDisabledCode: true, signal: request.signal, timeoutMs: remaining() });
+  }
   if (local && !census.files.some(file => file === local || file.startsWith(`${local}/`))) throw new Error("[pi-nav:domain] requested path is outside the admitted text corpus");
   const admission: RankedCorpusAdmission = { root: admittedRoot, files: census.files, policyDigest: census.digest, policyFiles: census.policyFiles };
   const seal = (output: NativeOutput): NativeOutput => Object.defineProperties({ ...output }, {
     corpusAdmission: { value: admission }, corpusOptions: { value: corpusOptions },
   });
-  const assertCurrent = () => validateRankedCorpus({ corpusAdmission: admission, corpusOptions }, callNative, { signal: request.signal, timeoutMs: remaining() });
+  const assertCurrent = () => singleFileFastAdmission
+    ? Promise.resolve().then(() => {
+      if (compileLaneCorpusPolicy(admittedRoot, undefined, "code", { allowDisabledCode: true }).digest !== admission.policyDigest || !existsSync(requestedPath)) {
+        throw new Error("[pi-nav:domain] ranked corpus changed; restart the query without reusing the old baseline");
+      }
+    })
+    : validateRankedCorpus({ corpusAdmission: admission, corpusOptions }, callNative, { signal: request.signal, timeoutMs: remaining() });
   const transport = { ...request, root: admittedRoot };
   if (!continuation) {
     liveArgs.scope = requestedPath;
     // Admission and focus must use the same path namespace (e.g. /var aliases
     // /private/var on macOS). Native still enforces scope and corpus membership.
+    const fileSubject = liveArgs.fileSubject;
+    if (liveArgs.kind === "file" && fileSubject && typeof fileSubject === "object"
+      && !Array.isArray(fileSubject) && typeof (fileSubject as Record<string, unknown>).path === "string") {
+      liveArgs.fileSubject = { ...fileSubject,
+        path: realpathSync(path.resolve(request.root, (fileSubject as { path: string }).path)) };
+    }
     const focus = liveArgs.focus;
     if (focus && typeof focus === "object" && !Array.isArray(focus)) {
       const target = (focus as Record<string, unknown>).target;
@@ -419,106 +544,53 @@ export async function callAnalysisNavigation(
     }
   }
   liveArgs.corpusAdmission = admission;
-  if (textSearch || allVisibility) {
+  const focusTarget = liveArgs.focus && typeof liveArgs.focus === "object" && !Array.isArray(liveArgs.focus)
+    ? (liveArgs.focus as Record<string, unknown>).target
+    : undefined;
+  const hasNamedSymbolFocus = typeof focusTarget === "string" && focusTarget.includes("::");
+  const isRankedAutoWalk = !continuation && !textSearch && (liveArgs.kind === "auto" || liveArgs.kind === undefined);
+  const isLiveAstWalk = !continuation && !textSearch && (liveArgs.kind === "symbol" || isRankedAutoWalk || hasNamedSymbolFocus || request.liveOnly === true);
+  const runUnindexedLiveSearch = async (): Promise<NativeOutput> => {
+    if (isLiveAstWalk) {
+      const envLimit = Number(process.env.PI_NAV_LIVE_AST_FILE_LIMIT);
+      const fileLimit = request.liveAstFileLimit ?? (Number.isInteger(envLimit) && envLimit > 0 ? envLimit : LARGE_UNINDEXED_LIVE_AST_FILES);
+      if (census.files.length > fileLimit) {
+        throw new Error(`[pi-nav:live_ast_too_large] unindexed corpus has ${census.files.length} files (limit ${fileLimit}); live AST walk skipped`);
+      }
+      const envBudget = Number(process.env.PI_NAV_LIVE_AST_BUDGET_MS);
+      const defaultCap = isRankedAutoWalk ? Math.min(UNINDEXED_LIVE_AST_BUDGET_MS, 2_500) : UNINDEXED_LIVE_AST_BUDGET_MS;
+      const budgetCap = request.liveAstTimeoutMs ?? (Number.isInteger(envBudget) && envBudget > 0 ? envBudget : defaultCap);
+      const liveBudget = Math.min(remaining(), isRankedAutoWalk ? Math.min(budgetCap, 2_500) : budgetCap);
+      try {
+        const output = await callNative({ ...transport, args: liveArgs, timeoutMs: liveBudget });
+        const sealed = seal(output);
+        await validateRankedCorpus(sealed, callNative, { signal: request.signal, timeoutMs: remaining() });
+        return sealed;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/\[pi-nav:deadline\]/i.test(message) && remaining() > 200) {
+          throw new Error(`[pi-nav:live_ast_budget] live AST walk exceeded ${liveBudget}ms budget: ${message}`);
+        }
+        throw error;
+      }
+    }
     const output = await callNative({ ...transport, args: liveArgs, timeoutMs: remaining() });
-    await assertCurrent();
-    return seal(output);
-  }
-  if (!project) {
-    try {
-      const { loadNavigationAutomationConfig } = await import("./navigation-automation-config.ts");
-      const loaded = loadNavigationAutomationConfig();
-      if (loaded.loadFailed) throw new Error("Invalid machine storage configuration");
-      const { deriveAnalysisProject } = await import("./analysis-project.mjs");
-      const derived = deriveAnalysisProject(admittedRoot, loaded.config.storage.indexRoot);
-      project = { root: derived.root, directory: derived.directory, kind: "indexed" };
-      selectedRoot = admittedRoot;
-    } catch {
-      if (cursor?.corpusRoot) throw new Error("[pi-nav:domain] machine storage configuration is unavailable; restart after correcting it");
-      const output = await callNative({ ...transport, args: liveArgs, timeoutMs: remaining() });
-      await assertCurrent();
-      const diagnostic = "Prepared connections unavailable: machine storage configuration is unavailable; using live navigation.";
-      return seal({ ...output, text: `${output.text}\n${diagnostic}`,
-        structured: { ...output.structured, diagnostics: [...output.structured.diagnostics, diagnostic] } });
-    }
-    // Presence is only a routing hint. Native owns ready-run, identity and corpus
-    // validation. Missing data never triggers query-time creation or repair.
-    if (!cursor?.corpusRoot && !existsSync(path.join(project.directory, MAINTENANCE_STATUS_FILE))) {
-      const output = await callNative({ ...transport, args: liveArgs, timeoutMs: remaining() });
-      await assertCurrent();
-      return seal(output);
-    }
+    const sealed = seal(output);
+    await validateRankedCorpus(sealed, callNative, { signal: request.signal, timeoutMs: remaining() });
+    return sealed;
+  };
+  if (textSearch || allVisibility || request.liveOnly) {
+    return runUnindexedLiveSearch();
   }
   if (continuation && !cursor?.analysis) {
     const output = await callNative({ ...transport, args: liveArgs, timeoutMs: remaining() });
-    await assertCurrent();
+    const sealed = seal(output);
+    await validateRankedCorpus(sealed, callNative, { signal: request.signal, timeoutMs: remaining() });
     const diagnostic = "Prepared connections unavailable in this retained live capture; no new search or enrichment was run.";
     return seal({ ...output, text: `${output.text}\n${diagnostic}`,
       structured: { ...output.structured, diagnostics: [...output.structured.diagnostics, diagnostic] } });
   }
-  const filtered = Array.isArray(liveArgs.glob) ? liveArgs.glob.length > 0 : Boolean(liveArgs.glob);
-  const capture = !continuation && !relation && !filtered;
-  const collected = description ?? await callNative({ ...transport, args: { ...liveArgs, ...(capture ? { captureRanked: true } : {}) }, timeoutMs: remaining() });
-  await assertCurrent();
-  const { searchCapture, searchCaptureUnavailable: _unavailable, ...cleanBaseline } = collected;
-  const baseline = seal(cleanBaseline);
-  let resumeAttempted = false;
-  const live = async (reason: string): Promise<NativeOutput> => {
-    await assertCurrent();
-    if (continuation) throw new Error(`[pi-nav:domain] ranked continuation is no longer valid: ${reason}; restart the query`);
-    const diagnostic = `Prepared connections unavailable: ${reason}; this result uses policy-admitted live navigation only.`;
-    return seal({ ...baseline, ...(resumeAttempted ? { sourceSnapshots: undefined } : {}), text: `${baseline.text}\n${diagnostic}`,
-      structured: { ...baseline.structured, diagnostics: [...baseline.structured.diagnostics, diagnostic] } });
-  };
-  const rankedIntent = baseline.structured.data.kind === "symbol" || baseline.structured.data.kind === "fuzzy";
-  if (!continuation && !rankedIntent) return live("this request has no eligible ranked intent");
-  if (filtered) return live("this request uses filtered search");
-  if (admittedRoot !== selectedRoot) return live("requested path belongs to another project; no ancestor graph was opened");
-  try {
-    // The default compiler still enforces preparation-disabled for every existing
-    // preparation caller. Only live admission explicitly bypasses that readiness gate.
-    compileLaneCorpusPolicy(admittedRoot, undefined, "code");
-    // The native transaction owns SQL identity/schema/publication validation.
-    // A better-sqlite3 metadata read here races its independent WAL bookkeeping.
-    const { analysisProjectPaths, validateAnalysisProjectFiles } = await import("./analysis-project.mjs");
-    const selected = analysisProjectPaths(project, false);
-    const before = validateAnalysisProjectFiles(selected);
-    resumeAttempted = searchCapture !== undefined;
-    const output = await callNative({ ...transport, timeoutMs: Math.max(1, Math.floor(remaining() / 2)), args: {
-      ...(continuation ? liveArgs : searchCapture ? { ...liveArgs, resumeRanked: searchCapture } : { ...request.args, scope: requestedPath }),
-      corpusAdmission: admission,
-      analysisDatabase: selected.database, analysisRevision: project.kind === "indexed" ? MAINTENANCE_REVISION : ANALYSIS_REVISION,
-      analysisCorpusFiles: census.files,
-      ...(project.kind === "indexed" ? { analysisPolicyDigest: census.digest } : {}),
-      ...(!continuation && (project.kind === "indexed" ? request.args.kind !== "symbol" : !!project.modelDirectory)
-        ? { analysisModelDirectory: project.kind === "indexed" ? analysisSemanticModelDirectory() : project.modelDirectory } : {}),
-    } });
-    const after = validateAnalysisProjectFiles(selected);
-    if (before.dev !== after.dev || before.ino !== after.ino) return live("database identity changed during read");
-    await assertCurrent();
-    // Transport permits both private fields only for an empty, incomplete refusal.
-    // It carries no prepared rows; publication/admission were checked above.
-    if (continuation && output.rankedRenderCursor && output.rankedRenderUnavailable) {
-      if (output.rankedRenderCursor !== cursorId) return live("returned refusal changed the original progress handle");
-      return seal(output);
-    }
-    const evidence = output.structured.data.analysis as Record<string, unknown> | undefined;
-    if (!evidence || relation && evidence.relation !== relation) return live("no supported prepared response for this request");
-    if (continuation) {
-      const pinned = cursor!.analysis!;
-      const sameRun = "indexedRunId" in pinned
-        ? evidence.indexedRunId === pinned.indexedRunId && evidence.corpusDigest === pinned.corpusDigest
-          && !Object.hasOwn(evidence, "generation") && !Object.hasOwn(evidence, "captureDigest")
-        : evidence.generation === pinned.generation && evidence.captureDigest === pinned.captureDigest
-          && !Object.hasOwn(evidence, "indexedRunId");
-      if (!sameRun || output.structured.data.mode !== "ranked" || output.structured.data.query !== cursor!.query
-        || evidence.interpretationRevision !== pinned.interpretationRevision
-        || (evidence.policyDigest ?? null) !== (pinned.policyDigest ?? null)) return live("returned page does not match the frozen investigation");
-    }
-    return continuation ? seal(output) : Object.defineProperty(seal(output), "liveFallback", { value: baseline });
-  } catch (error: any) {
-    return live(error?.code === "ENOENT" ? "project has not been prepared" : error instanceof Error ? error.message : "selected evidence could not be validated");
-  }
+  return runUnindexedLiveSearch();
 }
 
 /** Re-admit before certification/fallback; this never opens a graph or prepares data. */
@@ -527,7 +599,34 @@ export async function validateRankedCorpus(output: Pick<NativeOutput, "corpusAdm
   const admission = output.corpusAdmission;
   if (!admission) return;
   if (realpathSync(admission.root) !== admission.root) throw new Error("[pi-nav:domain] ranked corpus root changed");
-  const { enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
+  const { compileLaneCorpusPolicy, enumerateNavigationCorpus } = await import("./navigation-corpus-policy.ts");
+  const currentPolicy = compileLaneCorpusPolicy(admission.root, undefined, "code", { allowDisabledCode: true });
+  if (currentPolicy.digest !== admission.policyDigest) {
+    throw new Error("[pi-nav:domain] ranked corpus changed; restart the query without reusing the old baseline");
+  }
+  // Fast O(matched-files) snapshot verification when policy digest is unchanged and snapshots are present,
+  // avoiding a duplicate full-repository `enumerateNavigationCorpus` walk on every ranked finish/proof step.
+  if (Array.isArray(output.sourceSnapshots)) {
+    const admittedSet = new Set(admission.files);
+    for (const snap of output.sourceSnapshots) {
+      options.signal?.throwIfAborted();
+      const canonical = snap.canonicalPath;
+      let statOk = false;
+      try {
+        const lst = lstatSync(canonical);
+        statOk = !lst.isSymbolicLink() && lst.isFile() && realpathSync(canonical) === canonical;
+      } catch { statOk = false; }
+      if (!statOk) throw new Error("[pi-nav:domain] ranked corpus changed; restart the query without reusing the old baseline");
+      const relPosix = path.relative(admission.root, canonical).split(path.sep).join("/");
+      if (!relPosix || relPosix.startsWith("..") || path.isAbsolute(relPosix) || !admittedSet.has(relPosix)) {
+        throw new Error("[pi-nav:domain] ranked corpus changed; restart the query without reusing the old baseline");
+      }
+    }
+    if (compileLaneCorpusPolicy(admission.root, undefined, "code", { allowDisabledCode: true }).digest !== admission.policyDigest) {
+      throw new Error("[pi-nav:domain] ranked corpus changed; restart the query without reusing the old baseline");
+    }
+    return;
+  }
   const current = await enumerateNavigationCorpus(admission.root, "code", callNative, { ...options, ...output.corpusOptions, allowDisabledCode: true });
   if (current.digest !== admission.policyDigest || JSON.stringify(current.files) !== JSON.stringify(admission.files)) {
     throw new Error("[pi-nav:domain] ranked corpus changed; restart the query without reusing the old baseline");
@@ -553,11 +652,84 @@ type RootState = {
   tail: Promise<void>;
 };
 
+type SemaphoreWaiter = {
+  resolve: (release: () => void) => void;
+  reject: (error: unknown) => void;
+  cleanup: () => void;
+};
+
+class NativeSemaphore {
+  #limit: number;
+  #active = 0;
+  #queue: SemaphoreWaiter[] = [];
+
+  constructor(limit: number) {
+    this.#limit = limit;
+  }
+
+  acquire(signal?: AbortSignal, deadline?: number): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(abortError(signal.reason));
+    if (deadline !== undefined && performance.now() >= deadline) {
+      return Promise.reject(new Error("[pi-nav:deadline] operation deadline exceeded while queued or locating a cursor"));
+    }
+    if (this.#active < this.#limit) {
+      this.#active += 1;
+      return Promise.resolve(this.#makeRelease());
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const remove = () => {
+        const idx = this.#queue.indexOf(waiter);
+        if (idx >= 0) this.#queue.splice(idx, 1);
+      };
+      const onAbort = () => {
+        remove();
+        cleanup();
+        reject(abortError(signal?.reason));
+      };
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+        if (timer !== undefined) clearTimeout(timer);
+      };
+      const waiter: SemaphoreWaiter = { resolve, reject, cleanup };
+      this.#queue.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (deadline !== undefined) {
+        const delay = Math.max(0, Math.ceil(deadline - performance.now()));
+        timer = setTimeout(() => {
+          remove();
+          cleanup();
+          reject(new Error("[pi-nav:deadline] operation deadline exceeded while queued or locating a cursor"));
+        }, delay);
+        timer.unref?.();
+      }
+    });
+  }
+
+  #makeRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.#queue.shift();
+      if (next) {
+        next.cleanup();
+        next.resolve(this.#makeRelease());
+      } else {
+        this.#active = Math.max(0, this.#active - 1);
+      }
+    };
+  }
+}
+
 type GlobalState = {
   loadPromise?: Promise<{ addon: NativeAddon; target: PiNavTarget }>;
   roots: Map<string, RootState>;
+  semaphore?: NativeSemaphore;
+  backgroundGraphSemaphore?: NativeSemaphore;
+  graphWarmupInFlight?: Map<string, Promise<void>>;
+  graphWarmupAttempted?: Map<string, number>;
 };
-
 export function resolvePiNavTarget(
   platform = process.platform,
   arch = process.arch,
@@ -590,20 +762,102 @@ export function piNavArtifactPaths(extensionRoot: string, target: PiNavTarget): 
   };
 }
 
-/** One package-owned location shared by indexed producer and query. No lookup,
- * provisioning or repository configuration is performed here. */
+const PINNED_SEMANTIC_ASSETS: ReadonlyArray<readonly [string, number]> = [
+  ["config.json", 59],
+  ["tokenizer.json", 1_024_340],
+  ["model.safetensors", 32_490_072],
+];
+const HF_POTION_CODE_REPO = "models--minishlab--potion-code-16M-v2";
+
+function hasPinnedSemanticAssets(dir: string): boolean {
+  try {
+    return PINNED_SEMANTIC_ASSETS.every(([name, expectedSize]) => {
+      const st = statSync(path.join(dir, name));
+      return st.isFile() && st.size === expectedSize;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve the local `potion-code-16M-v2` model directory with zero network calls:
+ * 1. `PI_NAV_SEMANTIC_MODEL_DIR` if explicitly configured,
+ * 2. package-owned `native/pi-nav/semantic-model` if present,
+ * 3. local HuggingFace cache (`$HF_HOME/hub`, `$XDG_CACHE_HOME/huggingface/hub`,
+ *    `~/.cache/huggingface/hub`) snapshot matching exact pinned asset sizes
+ *    (full SHA-256 verification is always enforced by Rust `semantic.rs`),
+ * 4. fallback to package-owned default path. */
 export function analysisSemanticModelDirectory(): string {
-  return path.join(EXTENSION_ROOT, "native", "analysis", "runtime", SEMANTIC_MODEL_DIRECTORY);
+  const explicit = process.env.PI_NAV_SEMANTIC_MODEL_DIR?.trim();
+  if (explicit) return explicit;
+  const bundled = path.join(EXTENSION_ROOT, "native", "pi-nav", SEMANTIC_MODEL_DIRECTORY);
+  if (hasPinnedSemanticAssets(bundled)) return bundled;
+
+  const hubRoots: string[] = [];
+  const hfHome = process.env.HF_HOME?.trim();
+  if (hfHome) hubRoots.push(path.join(hfHome, "hub"));
+  const xdgCache = process.env.XDG_CACHE_HOME?.trim();
+  if (xdgCache) hubRoots.push(path.join(xdgCache, "huggingface", "hub"));
+  const home = process.env.HOME?.trim() || homedir();
+  if (home) {
+    const defHub = path.join(home, ".cache", "huggingface", "hub");
+    if (!hubRoots.includes(defHub)) hubRoots.push(defHub);
+  }
+  for (const hub of hubRoots) {
+    const snapshotsDir = path.join(hub, HF_POTION_CODE_REPO, "snapshots");
+    try {
+      const entries = readdirSync(snapshotsDir, { withFileTypes: true })
+        .filter(e => e.isDirectory())
+        .map(e => e.name)
+        .sort();
+      for (const name of entries) {
+        const candidate = path.join(snapshotsDir, name);
+        if (hasPinnedSemanticAssets(candidate)) return candidate;
+      }
+    } catch {
+      // Snapshot dir absent or unreadable; try next candidate root.
+    }
+  }
+  return bundled;
+}
+
+/** Owner kinds the loaded native can ever derive for an indexed semantic owner.
+ *
+ * Necessary, not sufficient: a projection is `ok` only when the kind derived
+ * from the source equals the owner's stored kind, and `semantic_source_kind`
+ * returns only these. A stored kind outside the published set therefore cannot
+ * bind, which is what lets the producer skip it instead of paying a projection.
+ *
+ * Absent, empty, duplicated or malformed metadata disables only that pruning:
+ * the recipe/dimensions contract and the legacy projection path are unchanged,
+ * so an older addon never silently loses coverage. Unknown but well-formed kinds
+ * pass through — this deliberately owns no vocabulary of its own. */
+export function eligibleOwnerKinds(info: BuildInfo): string[] | null {
+  const value = (info as { semanticOwnerKinds?: unknown }).semanticOwnerKinds;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 32) return null;
+  const kinds = new Set<string>();
+  for (const kind of value) {
+    if (typeof kind !== "string" || kind.length === 0 || !kind.isWellFormed()) return null;
+    if (new TextEncoder().encode(kind).byteLength > 64 || /\p{Cc}/u.test(kind)) return null;
+    if (kinds.has(kind)) return null;
+    kinds.add(kind);
+  }
+  return [...kinds];
 }
 
 /** Native owns the recipe; code preparation needs it even for an empty corpus.
- * Reading build metadata creates no source session and loads no model assets. */
-export async function getPiNavSemanticInfo(): Promise<{ recipe: string; dimensions: 256 }> {
+ * Reading build metadata creates no source session and loads no model assets.
+ * `eligibleOwnerKinds` is present only when this addon published usable
+ * vocabulary metadata; its absence is the ordinary older-addon path. */
+export async function getPiNavSemanticInfo(): Promise<{ recipe: string; dimensions: 256; eligibleOwnerKinds?: string[] }> {
   const state = globalState();
   state.loadPromise ??= loadAddon();
   const { addon } = await state.loadPromise;
   const info = validateBuildInfo(addon.getBuildInfo(), packageVersion(), resolvePiNavTarget(), true);
-  return { recipe: info.semanticRecipe!, dimensions: 256 };
+  const kinds = eligibleOwnerKinds(info);
+  return kinds
+    ? { recipe: info.semanticRecipe!, dimensions: 256, eligibleOwnerKinds: kinds }
+    : { recipe: info.semanticRecipe!, dimensions: 256 };
 }
 
 /** Metadata-only readiness: no project session, scan, model load or repair. */
@@ -615,7 +869,7 @@ export async function assertPiNavGrepAvailable(): Promise<void> {
   const missing = PI_NAV_GREP_CAPABILITIES.filter(capability => !info.capabilities.includes(capability));
   if (missing.length) {
     throw new Error(`[pi-nav:incompatible_addon] Grep is unavailable: the loaded native addon lacks ${missing.join(", ")}. `
-      + "Replace the matching addon/CLI through the package build or delivery flow, then fully restart Pi. "
+      + PI_NAV_UPDATE_GUIDANCE
       + "Restarting unchanged binaries or changing search arguments cannot fix this. No automatic repair or unrestricted fallback was attempted.");
   }
 }
@@ -667,12 +921,12 @@ export async function callPiNav({
       throw new Error("[pi-nav:incompatible_addon] Matches corpus admission is unavailable: the loaded native addon lacks matches_corpus_v1. "
         + "This is a source/addon compatibility mismatch, not a pattern or paths formatting error. "
         + "Reloading unchanged binaries or rewriting the request cannot repair it. "
-        + "With approval, stop Pi, replace the installed pi-nav addon/CLI with matching verified artifacts, then restart Pi. "
+        + PI_NAV_UPDATE_GUIDANCE
         + "No unrestricted fallback is allowed; no repair was attempted.");
     }
   }
   if (Object.hasOwn(args, "corpusAdmission") && (!(buildInfo as BuildInfo).capabilities.includes("ranked_corpus_v1")
-    || !["pi_nav_search", "pi_nav_source_proof"].includes(operation))) {
+    || !["pi_nav_search", "pi_nav_source_proof", "pi_nav_deps"].includes(operation))) {
     throw new Error("[pi-nav:incompatible_addon] ranked corpus admission is unavailable; no unrestricted fallback is allowed");
   }
   if ((operation === "pi_nav_semantic_encode" || args.analysisModelDirectory !== undefined)
@@ -690,6 +944,17 @@ export async function callPiNav({
   }
   if (operation === "pi_nav_search" && args.focus !== undefined && !(buildInfo as BuildInfo).capabilities.includes("ranked_focus_v1")) {
     throw new Error("[pi-nav:incompatible_addon] focused ranked navigation is unavailable in the loaded addon; focus was not ignored");
+  }
+  // A FILE subject ranks whole-file structure, not a symbol or fuzzy query. An
+  // older addon would read kind:file as an unknown search kind, so refuse with
+  // the compatibility guidance instead of a confusing request error.
+  if (operation === "pi_nav_search" && (args.kind === "file" || Object.hasOwn(args, "fileSubject"))
+    && !(buildInfo as BuildInfo).capabilities.includes("ranked_file_v1")) {
+    throw new Error("[pi-nav:incompatible_addon] FILE subject navigation is unavailable: the loaded native addon lacks ranked_file_v1. "
+      + "This is a source/addon compatibility mismatch, not a query or path formatting error. "
+      + "Reloading unchanged binaries or rewriting the request cannot repair it. "
+      + PI_NAV_UPDATE_GUIDANCE
+      + "No unrestricted fallback is allowed; no repair was attempted.");
   }
   if (["retainRankedRender", "renderRanked", "rankedRenderAllowance"].some(key => Object.hasOwn(args, key))
     && (operation !== "pi_nav_search" || !(buildInfo as BuildInfo).capabilities.includes("ranked_render_v1"))) {
@@ -709,25 +974,35 @@ export async function callPiNav({
     args = ordinaryArgs;
   }
 
+  const isBackgroundGraphSync = operation === "pi_nav_graph_sync";
+  const semaphore = isBackgroundGraphSync
+    ? (state.backgroundGraphSemaphore ??= new NativeSemaphore(1))
+    : (state.semaphore ??= new NativeSemaphore(NATIVE_CONCURRENCY_LIMIT));
+  const callAbort = signal ? new AbortController() : undefined;
+  const forwardCallAbort = () => callAbort?.abort(signal?.reason);
+  if (signal?.aborted) callAbort?.abort(signal.reason);
+  else signal?.addEventListener("abort", forwardCallAbort, { once: true });
+  const cleanupCallerSignal = () => { signal?.removeEventListener("abort", forwardCallAbort); };
+  const innerSignal = callAbort?.signal;
+
   const invoke = async (owner: RootState, nativeOperation: string, nativeArgs: Record<string, unknown>) => {
-    if (signal?.aborted) throw abortError(signal.reason);
-    const remainingTimeoutMs = absoluteDeadline === undefined
-      ? undefined
-      : Math.ceil(absoluteDeadline - performance.now());
-    if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
-      throw new Error("[pi-nav:deadline] operation deadline exceeded while queued or locating a cursor");
-    }
-    const controller = signal ? new AbortController() : undefined;
-    const forwardAbort = () => controller?.abort(signal?.reason);
-    signal?.addEventListener("abort", forwardAbort, { once: true });
+    if (innerSignal?.aborted) throw abortError(innerSignal.reason);
+    const release = await semaphore.acquire(innerSignal, absoluteDeadline);
     try {
-      const output = await owner.session.call(nativeOperation, nativeArgs, remainingTimeoutMs, controller?.signal);
+      if (innerSignal?.aborted) throw abortError(innerSignal.reason);
+      const remainingTimeoutMs = absoluteDeadline === undefined
+        ? undefined
+        : Math.ceil(absoluteDeadline - performance.now());
+      if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
+        throw new Error("[pi-nav:deadline] operation deadline exceeded while queued or locating a cursor");
+      }
+      const output = await owner.session.call(nativeOperation, nativeArgs, remainingTimeoutMs, innerSignal);
       return validateOutput(output, nativeOperation, Object.hasOwn(nativeArgs, "capturedSource"));
     } finally {
-      signal?.removeEventListener("abort", forwardAbort);
+      release();
     }
   };
-
+  try {
   let canonicalRoot: string;
   let rootState: RootState;
   const cursorId = typeof args.renderRanked === "string" ? args.renderRanked
@@ -758,20 +1033,75 @@ export async function callPiNav({
     }
     if (!owner) throw new Error("[pi-nav:domain] cursor is unknown, expired, or evicted; restart the search");
     [canonicalRoot, rootState] = owner;
-    if (operation === "pi_nav_grep_cursor_owner") return { ...ownerDescription!, sourceRoot: canonicalRoot };
+    if (operation === "pi_nav_grep_cursor_owner") { cleanupCallerSignal(); return { ...ownerDescription!, sourceRoot: canonicalRoot }; }
   } else {
     canonicalRoot = realpathSync.native(root);
     const existing = state.roots.get(canonicalRoot);
     rootState = existing ?? { session: new addon.PiNavSession(canonicalRoot), tail: Promise.resolve() };
     if (!existing) state.roots.set(canonicalRoot, rootState);
   }
-
-  const run = rootState.tail.catch(() => undefined).then(async () => ({
-    ...await invoke(rootState, operation, args), sourceRoot: canonicalRoot,
-  }));
-  rootState.tail = run.then(() => undefined, () => undefined);
+  // Stateless read-only operations and background WAL graph sync run concurrently
+  // on N-API AsyncTask workers behind Rust's thread-safe locks without serializing
+  // behind per-root FIFO `rootState.tail` (so a slow `grep` never stalls parallel
+  // `read`/`outline`/`files`/`ls`/`graph_query` calls!). Cursor-mutating and
+  // session-mutating operations stay serialized through `rootState.tail`.
+  const isStatelessReadOnlyOp = isBackgroundGraphSync
+    || operation === "pi_nav_read"
+    || operation === "pi_nav_outline"
+    || operation === "pi_nav_files"
+    || operation === "pi_nav_ls"
+    || operation === "pi_nav_graph_query"
+    || operation === "pi_nav_symbol_range"
+    || operation === "pi_nav_resolve_imports"
+    || operation === "pi_nav_source_proof"
+    || (operation === "pi_nav_search" && typeof cursorId !== "string");
+  if (isStatelessReadOnlyOp) {
+    return invoke(rootState, operation, args)
+      .then(result => ({ ...result, sourceRoot: canonicalRoot }))
+      .finally(cleanupCallerSignal);
+  }
+  const prevTail = rootState.tail.catch(() => undefined);
+  const waitForTurn = async (): Promise<void> => {
+    if (innerSignal?.aborted) throw abortError(innerSignal.reason);
+    if (absoluteDeadline !== undefined && performance.now() >= absoluteDeadline) {
+      throw new Error("[pi-nav:deadline] operation deadline exceeded while queued");
+    }
+    const racers: Promise<unknown>[] = [prevTail];
+    let onAbort: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (innerSignal) {
+      racers.push(new Promise<never>((_, reject) => {
+        onAbort = () => reject(abortError(innerSignal.reason));
+        innerSignal.addEventListener("abort", onAbort, { once: true });
+      }));
+    }
+    if (absoluteDeadline !== undefined) {
+      const remainingMs = Math.max(0, Math.ceil(absoluteDeadline - performance.now()));
+      racers.push(new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("[pi-nav:deadline] operation deadline exceeded while queued")), remainingMs);
+        timer.unref?.();
+      }));
+    }
+    try {
+      await Promise.race(racers);
+    } finally {
+      if (onAbort && innerSignal) innerSignal.removeEventListener("abort", onAbort);
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  const run = waitForTurn()
+    .then(async () => ({
+      ...await invoke(rootState, operation, args), sourceRoot: canonicalRoot,
+    }))
+    .finally(cleanupCallerSignal);
+  rootState.tail = Promise.allSettled([prevTail, run]).then(() => undefined);
   return run;
+  } catch (error) {
+    cleanupCallerSignal();
+    throw error;
+  }
 }
+(callPiNav as unknown as { __isDefaultPiNavCaller: boolean }).__isDefaultPiNavCaller = true;
 
 function executableName(target: PiNavTarget): string {
   return target.platform === "win32" ? "pi-nav.exe" : "pi-nav";
@@ -880,7 +1210,10 @@ function validateOutput(raw: unknown, operation: string, suppliedSource = false)
     if (supplied && ["sourceHash", "verified", "sourceSnapshots"].includes(key)) currentAuthority = true;
     return value;
   })).byteLength;
-  const structuredLimit = operation === "pi_nav_semantic_inputs" ? MAX_SEMANTIC_PROJECTION_BYTES : MAX_NATIVE_STRUCTURED_BYTES;
+  const structuredLimit =
+    operation === "pi_nav_files" || operation === "pi_nav_outline" ? MAX_CENSUS_STRUCTURED_BYTES
+    : operation === "pi_nav_semantic_inputs" || operation === "pi_nav_semantic_encode" ? MAX_SEMANTIC_PROJECTION_BYTES
+    : MAX_NATIVE_STRUCTURED_BYTES;
   if (structuredBytes > structuredLimit) {
     throw new Error(`[pi-nav:response_too_large] native structured output exceeded ${structuredLimit} bytes (got ${structuredBytes}); payload withheld`);
   }
@@ -964,4 +1297,240 @@ function abortError(reason: unknown): Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export interface ResolvedSymbolTarget {
+  name: string;
+  localName?: string;
+  typeOnly?: boolean;
+  definedIn?: string;
+  resolvedPath?: string;
+  canonicalPath?: string;
+  startLine?: number;
+  endLine?: number;
+  hops?: number;
+  barrelHops?: number;
+}
+export interface ResolvedImportEntry {
+  specifier: string;
+  kind: "workspace" | "external" | "builtin" | "unresolved" | string;
+  resolvedPath?: string;
+  canonicalPath?: string;
+  typeOnly?: boolean;
+  startLine?: number;
+  endLine?: number;
+  symbols?: ResolvedSymbolTarget[];
+}
+
+export interface ResolvedImportsOutput {
+  path: string;
+  canonicalPath: string;
+  imports: ResolvedImportEntry[];
+}
+
+/** Resolve workspace imports and barrel re-exports via native `oxc_resolver` (`pi_nav_resolve_imports`). */
+export async function resolveImportsWithPiNav(request: {
+  root: string;
+  path: string;
+  clearCache?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  callNative?: PiNavCaller;
+}): Promise<ResolvedImportsOutput> {
+  const callNative = request.callNative ?? callPiNav;
+  const output = await callNative({
+    root: request.root,
+    operation: "pi_nav_resolve_imports",
+    args: {
+      path: request.path,
+      ...(request.clearCache ? { clearCache: true } : {}),
+    },
+    timeoutMs: request.timeoutMs ?? 10_000,
+    signal: request.signal,
+  });
+  const data = (output?.structured?.data ?? {}) as Record<string, unknown>;
+  return {
+    path: typeof data.path === "string" ? data.path : request.path,
+    canonicalPath: typeof data.canonicalPath === "string" ? data.canonicalPath : request.path,
+    imports: Array.isArray(data.imports) ? (data.imports as ResolvedImportEntry[]) : [],
+  };
+}
+
+export interface PiNavGraphSyncOutput {
+  ok: boolean;
+  status?: "ok" | "skipped_unsafe_root" | "capped_background_limit" | string;
+  reason?: string;
+  capped?: boolean;
+  seededFromWorktree?: boolean;
+  dbPath: string;
+  totalFiles: number;
+  filesParsed: number;
+  filesDeleted: number;
+  partialFiles: number;
+  nodes: number;
+  edges: number;
+  elapsedMs: number;
+  hitsIterations: number;
+  targeted: boolean;
+}
+
+export interface PiNavGraphStatusOutput {
+  ready: boolean;
+  dbPath: string;
+  files: number;
+  partialFiles: number;
+  nodes: number;
+  edges: number;
+  lastSyncEpochMs?: number | null;
+}
+
+/** Sync or inspect `pi-nav`'s external `graph.sqlite` for `request.root`. */
+export async function graphSyncWithPiNav(request: {
+  root: string;
+  paths?: string[];
+  force?: boolean;
+  statusOnly?: boolean;
+  maxFiles?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  callNative?: PiNavCaller;
+}): Promise<PiNavGraphSyncOutput | PiNavGraphStatusOutput> {
+  const callNative = request.callNative ?? callPiNav;
+  const args: Record<string, unknown> = {};
+  if (request.paths && request.paths.length > 0) args.paths = request.paths;
+  if (request.force) args.force = true;
+  if (request.statusOnly) args.statusOnly = true;
+  if (request.maxFiles !== undefined) args.maxFiles = request.maxFiles;
+  if (request.maxBytes !== undefined) args.maxBytes = request.maxBytes;
+  const output = await callNative({
+    root: request.root,
+    operation: "pi_nav_graph_sync",
+    args,
+    timeoutMs: request.timeoutMs ?? 60_000,
+    signal: request.signal,
+  });
+  return (output?.structured?.data ?? {}) as unknown as PiNavGraphSyncOutput | PiNavGraphStatusOutput;
+}
+
+export type PiNavSeamAuditChangedFile =
+  | string
+  | { path: string; status?: string; ranges?: Array<[number, number]> };
+
+export type PiNavSeamAuditOverride = { path: string; content: string | null };
+
+/** Query `pi-nav`'s read-only `graph.sqlite` (`refs`, `bridge`, `reach`, `connected`, `sibling_cowiring`, `hits_scores`, `seam_audit`, `affected_tests`). */
+export async function graphQueryWithPiNav<T extends Record<string, unknown> = Record<string, unknown>>(request: {
+  root: string;
+  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests";
+  target?: string;
+  targets?: Array<{ path: string; ranges?: Array<[number, number]> } | string>;
+  bridgeTo?: string;
+  from?: string;
+  to?: string;
+  runtimeOnly?: boolean;
+  cycles?: boolean;
+  includeTypeFamily?: boolean;
+  paths?: string[];
+  limit?: number;
+  maxPaths?: number;
+  maxDepth?: number;
+  excludeSelf?: boolean;
+  onePerFile?: boolean;
+  changedFiles?: PiNavSeamAuditChangedFile[];
+  allowedFiles?: string[];
+  overrides?: PiNavSeamAuditOverride[] | Record<string, string | null>;
+  maxDeclsPerFile?: number;
+  extraArgs?: Record<string, unknown>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  callNative?: PiNavCaller;
+}): Promise<(T & { ready: boolean }) | undefined> {
+  const callNative = request.callNative ?? callPiNav;
+  const args: Record<string, unknown> = { ...(request.extraArgs ?? {}), op: request.op };
+  if (request.target !== undefined) args.target = request.target;
+  if (request.targets !== undefined) args.targets = request.targets;
+  if (request.bridgeTo !== undefined) args.bridgeTo = request.bridgeTo;
+  if (request.from !== undefined) args.from = request.from;
+  if (request.to !== undefined) args.to = request.to;
+  if (request.runtimeOnly !== undefined) args.runtimeOnly = request.runtimeOnly;
+  if (request.cycles !== undefined) args.cycles = request.cycles;
+  if (request.includeTypeFamily !== undefined) args.includeTypeFamily = request.includeTypeFamily;
+  if (request.paths !== undefined) args.paths = request.paths;
+  if (request.limit !== undefined) args.limit = request.limit;
+  if (request.maxPaths !== undefined) args.maxPaths = request.maxPaths;
+  if (request.maxDepth !== undefined) args.maxDepth = request.maxDepth;
+  if (request.excludeSelf !== undefined) args.excludeSelf = request.excludeSelf;
+  if (request.onePerFile !== undefined) args.onePerFile = request.onePerFile;
+  if (request.changedFiles !== undefined) args.changedFiles = request.changedFiles;
+  if (request.allowedFiles !== undefined) args.allowedFiles = request.allowedFiles;
+  if (request.overrides !== undefined) args.overrides = request.overrides;
+  if (request.maxDeclsPerFile !== undefined) args.maxDeclsPerFile = request.maxDeclsPerFile;
+  try {
+    const output = await callNative({
+      root: request.root,
+      operation: "pi_nav_graph_query",
+      args,
+      timeoutMs: request.timeoutMs ?? (request.op === "seam_audit" ? 5_000 : 2_000),
+      signal: request.signal,
+    });
+    const data = output?.structured?.data;
+    if (!data || typeof data !== "object") return undefined;
+    return data as T & { ready: boolean };
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalGraphRoot(root: string): string {
+  try {
+    return realpathSync.native(path.resolve(root));
+  } catch {
+    return path.resolve(root);
+  }
+}
+
+/**
+ * Trigger one non-blocking background `pi_nav_graph_sync` for a cold workspace so subsequent
+ * queries (`refs`, `bridge`, `read` `[Connected]`, `grep` HITS) hit warm `graph.sqlite`.
+ * Never blocks Turn 1 and never throws.
+ */
+export function scheduleBackgroundGraphWarmup(root: string): void {
+  if (process.env.PI_NAV_DISABLE_AUTO_GRAPH === "1") return;
+  const canon = canonicalGraphRoot(root);
+  if (isUnsafePreparationRoot(canon)) return;
+  const state = globalState();
+  state.graphWarmupInFlight ??= new Map();
+  state.graphWarmupAttempted ??= new Map();
+  if (state.graphWarmupInFlight.has(canon)) return;
+  const lastAttempt = state.graphWarmupAttempted.get(canon);
+  if (lastAttempt !== undefined && Date.now() - lastAttempt < 60_000) return;
+  state.graphWarmupAttempted.set(canon, Date.now());
+  const task = new Promise<void>((resolveTask) => {
+    const timer = setTimeout(() => {
+      graphSyncWithPiNav({ root: canon, timeoutMs: 30_000 })
+        .then(() => {})
+        .catch(() => {})
+        .finally(() => {
+          state.graphWarmupInFlight?.delete(canon);
+          resolveTask();
+        });
+    }, 400);
+    timer.unref?.();
+  });
+  state.graphWarmupInFlight.set(canon, task);
+}
+
+/**
+ * Incrementally re-sync changed file paths after landed `edit`/`write` mutations.
+ * Runs non-blocking and only when `graph.sqlite` already exists for the workspace.
+ */
+export function syncGraphPathsInBackground(root: string, paths: string[]): void {
+  if (process.env.PI_NAV_DISABLE_AUTO_GRAPH === "1" || paths.length === 0) return;
+  const canon = canonicalGraphRoot(root);
+  if (isUnsafePreparationRoot(canon)) return;
+  if (!existsSync(projectNavigationGraphDbPath(canon))) return;
+  const uniquePaths = [...new Set(paths.filter(Boolean))];
+  if (uniquePaths.length === 0) return;
+  void graphSyncWithPiNav({ root: canon, paths: uniquePaths, timeoutMs: 5_000 }).catch(() => {});
 }

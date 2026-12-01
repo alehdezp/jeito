@@ -1,4 +1,4 @@
-use crate::lang::treesitter::node_text_simple;
+use crate::lang::treesitter::{declarator_name, node_text_simple};
 use crate::types::{Lang, OutlineEntry, OutlineKind};
 
 /// Get the tree-sitter Language for a given Lang variant.
@@ -139,6 +139,16 @@ fn node_to_entry(
         | "protocol_function_declaration" => {
             let name = find_child_text(node, "name", lines)
                 .or_else(|| find_child_text(node, "identifier", lines))
+                .or_else(|| {
+                    // C/C++ hide the name inside the declarator spine; reuse the
+                    // shared descent rather than a second lookup. Other languages
+                    // keep their existing fields-only behavior below.
+                    if !matches!(lang, Lang::C | Lang::Cpp) {
+                        return None;
+                    }
+                    node.child_by_field_name("declarator")
+                        .and_then(|declarator| declarator_name(declarator, lines))
+                })
                 .unwrap_or_else(|| {
                     // Swift deinit has no name field — use the node kind as name
                     if kind_str == "deinit_declaration" {
@@ -177,7 +187,25 @@ fn node_to_entry(
             let name = find_child_text(node, "name", lines).unwrap_or_else(|| "<anonymous>".into());
             (OutlineKind::TypeAlias, name, None)
         }
-
+        // Go `type Foo struct { ... }` / `type Bar interface { ... }` / `type Baz = ...`
+        "type_declaration" => {
+            let mut cursor = node.walk();
+            let spec = node
+                .children(&mut cursor)
+                .find(|c| matches!(c.kind(), "type_spec" | "type_alias"));
+            if let Some(spec) = spec {
+                let name = find_child_text(spec, "name", lines).unwrap_or_else(|| "<anonymous>".into());
+                let kind = match spec.child_by_field_name("type").map(|t| t.kind()) {
+                    Some("struct_type") => OutlineKind::Struct,
+                    Some("interface_type") => OutlineKind::Interface,
+                    _ => OutlineKind::TypeAlias,
+                };
+                let sig = extract_signature(node, lines);
+                (kind, name, Some(sig))
+            } else {
+                return None;
+            }
+        }
         // Enums
         "enum_item" | "enum_declaration" | "enum_definition" => {
             let name = find_child_text(node, "name", lines).unwrap_or_else(|| "<anonymous>".into());
@@ -633,7 +661,7 @@ fn elixir_call_to_entry(
         Vec::new()
     };
 
-    // Extract @doc / @moduledoc from previous sibling
+    // Extract @doc / @moduledoc across intervening @spec declarations only.
     let doc = elixir_extract_doc(node, lines);
 
     Some(OutlineEntry {
@@ -801,24 +829,29 @@ fn elixir_collect_children(
     children
 }
 
-/// Extract @doc or @moduledoc text from the previous sibling of an Elixir definition.
+/// Extract @doc or @moduledoc text from the nearest preceding Elixir attribute,
+/// crossing only @spec siblings. Other attributes and definitions are boundaries.
 ///
-/// In Elixir, `@doc "text"` is a `unary_operator` node. We check if the
-/// previous sibling is such a node and extract the string content.
+/// In Elixir, attributes are `unary_operator` nodes whose operands are calls.
 fn elixir_extract_doc(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
-    let prev = node.prev_sibling()?;
-    if prev.kind() != "unary_operator" {
-        return None;
-    }
-    let operand = prev.child_by_field_name("operand")?;
-    if operand.kind() != "call" {
-        return None;
-    }
-    let target = operand.child_by_field_name("target")?;
-    let attr = node_text(target, lines);
-    if attr != "doc" && attr != "moduledoc" {
-        return None;
-    }
+    let mut prev = node.prev_sibling()?;
+    let operand = loop {
+        if prev.kind() != "unary_operator"
+            || prev.child_by_field_name("operator")?.kind() != "@"
+        {
+            return None;
+        }
+        let operand = prev.child_by_field_name("operand")?;
+        if operand.kind() != "call" {
+            return None;
+        }
+        let target = operand.child_by_field_name("target")?;
+        match node_text(target, lines).as_str() {
+            "spec" => prev = prev.prev_sibling()?,
+            "doc" | "moduledoc" => break operand,
+            _ => return None,
+        }
+    };
     // Get the doc argument — use tree-sitter node types to handle all forms:
     //   `@doc "text"`           → string node
     //   `@doc """heredoc"""`    → string node (multi-line)
@@ -1246,5 +1279,134 @@ main() {
         // `source\t./lib.sh` (tab separator) must be parsed correctly.
         let result = extract_import_source("source\t./lib/utils.sh", Some(Lang::Bash));
         assert_eq!(result, "./lib/utils.sh");
+    }
+}
+
+#[cfg(test)]
+mod c_function_outline_tests {
+    use super::*;
+
+    fn parse_c(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&outline_language(Lang::C).expect("C grammar ships"))
+            .expect("grammar loads");
+        parser.parse(src, None).expect("source parses")
+    }
+
+    #[test]
+    fn c_pointer_return_function_has_name() {
+        // Generic outline must agree with the exact-symbol path: the name, not
+        // "<anonymous>".
+        let src = "void *ts_malloc_default(size_t size) {\n    return 0;\n}\n";
+        let tree = parse_c(src);
+        let lines: Vec<&str> = src.lines().collect();
+        let entries = walk_top_level(tree.root_node(), &lines, Lang::C);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["ts_malloc_default"], "outline names: {names:?}");
+    }
+}
+
+#[cfg(test)]
+mod elixir_doc_outline_tests {
+    use super::get_outline_entries;
+    use crate::types::{Lang, OutlineEntry};
+
+    fn functions(source: &str) -> Vec<OutlineEntry> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::outline_language(Lang::Elixir).unwrap()).unwrap();
+        assert!(!parser.parse(source, None).unwrap().root_node().has_error());
+        let modules = get_outline_entries(source, Lang::Elixir);
+        assert_eq!(modules.len(), 1, "expected one module: {modules:?}");
+        modules.into_iter().next().unwrap().children
+    }
+
+    #[test]
+    fn docs_cross_only_specs_and_remain_attached_to_their_own_definition() {
+        let entries = functions(
+            r#"defmodule Docs do
+  @doc "Adjacent marker"
+  def adjacent(x), do: x
+
+  @doc "Single spec marker"
+  @spec single(integer()) :: integer()
+  def single(x), do: x
+
+  @doc ~S"Sigil marker"
+  @spec sigil(integer()) :: integer()
+  def sigil(x), do: x
+
+  @doc "Multiple specs marker"
+  @spec multiple(integer()) :: integer()
+  @spec multiple(atom()) :: atom()
+  def multiple(x), do: x
+
+  @doc false
+  @spec hidden(integer()) :: integer()
+  def hidden(x), do: x
+
+  @doc "Blocked marker"
+  @deprecated "use adjacent/1"
+  @spec blocked(integer()) :: integer()
+  def blocked(x), do: x
+
+  @doc "Do not cross an ordinary expression"
+  -spec(1)
+  def expression_boundary(x), do: x
+
+  -doc("Not an attribute")
+  def not_documented(x), do: x
+
+  def previous(x), do: x
+  @doc "Next only marker"
+  @spec next(integer()) :: integer()
+  def next(x), do: x
+  def following(x), do: x
+end
+"#,
+        );
+        let doc = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("missing {name}: {entries:?}"))
+                .doc
+                .as_deref()
+        };
+        assert_eq!(doc("adjacent"), Some("Adjacent marker"));
+        assert_eq!(doc("single"), Some("Single spec marker"));
+        assert_eq!(doc("sigil"), Some("Sigil marker"));
+        assert_eq!(doc("multiple"), Some("Multiple specs marker"));
+        assert_eq!(doc("hidden"), None);
+        assert_eq!(doc("blocked"), None);
+        assert_eq!(doc("expression_boundary"), None);
+        assert_eq!(doc("not_documented"), None);
+        assert_eq!(doc("previous"), None);
+        assert_eq!(doc("next"), Some("Next only marker"));
+        assert_eq!(doc("following"), None);
+    }
+
+    #[test]
+    fn grok_displays_doc_separated_by_spec() {
+        use crate::index::bloom::BloomFilterCache;
+        use crate::search::grok::{format_grok, grok, GrokCaps};
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("fixture.ex"),
+            "defmodule Docs do\n  @doc \"Grok marker\"\n  @spec target(integer()) :: integer()\n  def target(x), do: x\nend\n",
+        )
+        .unwrap();
+        let result = grok(
+            "fixture.ex:4",
+            tmp.path(),
+            &BloomFilterCache::default(),
+            &crate::session::Session::default(),
+            GrokCaps::default(),
+        )
+        .unwrap();
+        assert_eq!(result.target.name, "target");
+        assert_eq!(result.target.doc.as_deref(), Some("Grok marker"));
+        assert!(format_grok(&result, tmp.path()).contains("Grok marker"));
     }
 }

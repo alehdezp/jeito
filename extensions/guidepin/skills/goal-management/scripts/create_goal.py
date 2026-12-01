@@ -59,6 +59,12 @@ def main():
         # Read every template before creating the destination.
         for filename, (label, ownership) in FILES.items():
             body = (templates / filename).read_text(encoding="utf-8")
+            # Template maintenance metadata is not metadata for the new goal.
+            if body.startswith("---\n"):
+                _, separator, body = body[4:].partition("\n---\n")
+                if not separator:
+                    raise ValueError(f"Unclosed template frontmatter: {filename}")
+                body = body.lstrip("\n")
             heading = f"{title} — {label}"
             rendered[filename] = (
                 "---\n"
@@ -79,7 +85,7 @@ def main():
             with (destination / filename).open("x", encoding="utf-8") as output:
                 output.write(content)
 
-    except (OSError, UnicodeError) as error:
+    except (OSError, UnicodeError, ValueError) as error:
         parser.exit(
             1,
             f"Could not create goal: {error}\n"

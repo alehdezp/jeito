@@ -1,0 +1,30 @@
+{
+  "name": "@alehdezp/blocklist",
+  "version": "0.1.0",
+  "description": "Refuses tool calls whose arguments mention a configured URL fragment or word, from one plain-text list shared by the command, edit, and web surfaces.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "blocklist",
+    "url-blocklist",
+    "policy-guard"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.82.1"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test index.test.mjs",
+    "typecheck": "tsc --noEmit --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck index.ts"
+  }
+}

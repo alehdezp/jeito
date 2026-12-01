@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 0 — jeito websift decision system"
 description: "Master architecture decision record for the numbered jeito websift ADR hierarchy, confidence and implementation metadata, ownership, and code/document relationships."
@@ -11,12 +12,13 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "ADR hierarchy, metadata contract, confidence vocabulary, and decision-change procedure"
 audience: contributor
 children: [docs/adr/0001-product-and-evidence/README.md, docs/adr/0002-internal-architecture/README.md, docs/adr/0003-engineering-stewardship/README.md, docs/adr/0004-operations-and-evolution/README.md, docs/adr/0005-provider-evaluation-and-guidance/README.md]
 related: [docs/adr/AGENTS.md, docs/ROADMAP.md, docs/DESIGN.md, docs/WORK-PLAN.md]
 ---
+-->
 
 # ADR 0 — jeito websift decision system
 
@@ -48,7 +50,7 @@ decision_status: proposed | accepted | superseded | rejected
 confidence: idea | inferred | user-stated | evidence-backed | confirmed
 evidence_grade: none | lead | mixed | verified
 implementation_status: not-applicable | planned | in-progress | implemented | validated | deferred
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "one consequential decision boundary"
 parent: docs/adr/<numbered-folder>/README.md       # child ADRs
 children: [...]                          # master ADRs

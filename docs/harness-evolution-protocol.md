@@ -1,0 +1,208 @@
+---
+title: "jeito harness evolution, council, and evaluation protocol"
+description: "Mandatory contributor operating mindset, firsthand dogfooding law, multi-turn council protocol, definition of better agent thinking/work, and the 3-arm Oracle Ceiling experimental lifecycle."
+tags: [jeito, harness-evolution, evaluation, council, doctrine, experiments]
+created: 2026-11-29
+updated: "2026-11-30"
+status: active
+owns: "Contributor operating mentality, multi-turn council sparring, definition of improvement vs regression, and experimental lifecycle across jeito"
+audience: contributor
+related: [AGENTS.md, docs/README.md, docs/evolution/ATLAS.md, extensions/codeweave-pi/docs/harness-doctrine.md, extensions/codeweave-pi/docs/evaluation-workflow.md, skills/subagent-mastery/SKILL.md]
+---
+
+# jeito harness evolution, council, and evaluation protocol
+
+`jeito` exists to make capable models **think more accurately, understand unfamiliar systems faster without guessing, and produce cleaner, host-native engineering and research** — not to replicate 1990s terminal tools or optimize benchmark vanity counters.
+
+Read and follow this protocol before changing any tool contract, ranking/retrieval pipeline, connected graph behavior, renderer, hook, or system guidance in this repository.
+
+**Living Research & Anti-Drift Memory:** Read [`docs/evolution/ATLAS.md`](evolution/ATLAS.md) alongside this protocol — and re-anchor against it before and after every `compress` fold so idea provenance, user taste corrections, and *why alternatives were rejected* are never lost to summary drift.
+
+---
+
+## 0. Hard Law: What NEVER Counts as Progress (`5% -> 100%` Operational Mastery Over Pass Badges)
+
+Read and obey this section before running, interpreting, or reporting any harness change:
+
+1. **Forbidden Fake-Progress Claims (NEVER use these to claim harness improvement):**
+   - **Task completion or hidden-test pass counts (`3/3`, `4/6`, `9/9`)** and **isolated single-task wins**.
+   - **Raw speed (wall-clock seconds), turn counts, or input/output token reductions** divorced from reasoning and architectural quality.
+   - **`codemode` JavaScript crutches** (`Promise.all([read(wholeFile)...])` or ad-hoc JS parsers) that solve a task at **~5% harness power** while bypassing `refs`, symbol/section slicing, `docs_search`, `FrameStore`, and specialized engines.
+   - **Hiding or deleting unused "nitro buttons" (`Shallow-Friction Kill`)** instead of teaching agents *when and how* to press them via clear upfront connectivity and pull-up tactical playbooks.
+2. **Mandatory Evaluation Standard (~10 Diverse Scenarios, Evolve One Piece at a Time, Proactive End-to-End Transcript Audit):**
+   - **Optimize over ourselves (`20×–100×` operational and reasoning power across the full harness):** Retain already-captured external baselines (`agy`, Stock `pi`) as fixed reference floors and **never re-run them redundantly** (capture a missing `agy` baseline once only when adding a genuinely new scenario class).
+   - **Breadth & Isolation:** Validate across **~10 diverse conversations/domains** (polyglot backend evolution, frontend/TSX + live browser QA, opaque stateful/concurrency bugs, 100+-doc vaults, live web/spec research, ambiguous founder specs, multi-agent delegation — never 1–3 runs in a single area), and **evolve one piece at a time**, verifying zero quality drop across all other scenarios.
+   - **Proactive End-to-End Transcript Comprehension (Before Any Report):** Read every `.jsonl` transcript line-by-line (`<thinking>`, tool choices, raw tool outputs, and edits) *before* speaking to the user — never wait for pushback to inspect transcripts. On every transcript, audit:
+     1. **Reasoning Quality:** Is `<thinking>` logical, coherent, causal, and non-evasive (surfacing unconstrained Type-2 UX/contract forks rather than silently coin-flipping)?
+     2. **Context Retrieval Precision:** Did the agent use the structural/doc graph (`refs`, `read("path::Symbol")`, `::section#LEVEL`, `docs_search`) to pull exact needed spans, or dump whole files/folders blindly?
+     3. **Connected "Tool Galaxies":** Did tools compose as one organism at the right moments (including pulling up non-skill reference playbooks and pressing the right "nitro button" when warranted)?
+     4. **4-Bucket Root-Cause Attribution & Direct Owner Fix:** Classify every friction point, suboptimal read, ignored capability, re-typed block, or stupid move into its exact cause and fix that owner directly:
+        - **(a) Missing tool capability** (an operation/pipe the harness cannot express cleanly),
+        - **(b) Weak or missing complex cross-tool instructions** (missing upfront whole-harness map in `SYSTEM.md` or missing complex multi-tool galaxy cards in pull-up `docs/playbooks/*.md`),
+        - **(c) Poor tool output quality** (noisy footers, dropped fields, timeouts, low SNR), or
+        - **(d) Broken cross-tool connectivity** (mismatched return shapes across QuickJS/Node, missing frame handles, broken selector handoffs).
+3. **Own Byte 0 (`config/SYSTEM.md`) + 2-Layer Connected Guidance (`SYSTEM.md` + Non-Skill `docs/playbooks/*.md`):**
+   - `jeito` owns Byte 0 via `SYSTEM.md` (`customPrompt`), replacing Pi's generic `"You are a coding assistant..."` preamble and disconnected 1-line `toolSnippets` with a thorough upfront operating architecture explaining how every organ of `jeito` connects, paired with non-skill reference playbooks (`docs/playbooks/*.md`) that agents pull up via `read()` on demand.
+4. **Multi-Agent `gemini-4-neon` Ergonomics + "1–2 Canonical Shapes Upfront, Silent Forgiveness Underneath":**
+   - **Convergent Multi-Agent Evidence Over Gut Feel or Enterprise Ceremony:** Optimize specifically for `gemini-4-neon` muscle memory (never "logical enterprise-on-paper" option bags or single-agent whims). Query multiple `gemini-4-neon` instances alongside peer Council models neutrally on what feels effortless vs. skipped under task pressure, and cross-check against real `.jsonl` failure transcripts and independent critical reasoning — never letting cold-opinion blind spots strip away needed capabilities, and **always pairing ergonomics with full `100×` transcript evaluation** (never replacing it).
+   - **1–2 Canonical Call Shapes Advertised; Predictable Variations Handled Silently:** Document and teach **only the 1 (at most 2) clearest canonical call shape per action** — advertising aliases creates cognitive clutter. Underneath, parsers and handlers must silently accept unambiguous variations, mistypings, and shorthands (`:` vs `::` symbol selectors, `cwd` vs `root`/`scope`, `query` vs `queries`/`pattern`, `path` vs `paths`/`file`/`target`, string vs object shorthands, bare `// @patch` vs `// @patch cm-N`, unique `±2`-line `-OLD` slips on hash-verified files). Reserve hard refusals strictly for **ambiguous intent** (`match_ambiguous`, non-unique paths) or **data-corruption / security boundaries** (stale `#HASH`, syntax regression, symlinks, `.env`, read-only profiles).
+
+---
+
+## 1. Four Failure Modes Contributors Must Actively Resist
+
+1. **Completion-bias & surface inversion ("shipping a patch to close the turn"):**
+   Inverting the surface symptom of the last complaint (`X -> not X`) and rushing out 1,500 lines of code + self-authored unit tests changes the artifact without fixing the broken mental model that produced `X`. Ending an exploratory or diagnostic turn with a sharpened framing, a falsified premise, or an Experiment Card — with zero `src/` edits — is often higher-value work than writing code.
+2. **Proxy substitution ("doing work" vs. "enabling better work"):**
+   Lines of code written, unit tests green over our own wrappers, wall-clock seconds shaved, input/output token counts, turn counts, and narrow pass rates measure *activity* or *cost*, never *cognitive quality*. Never substitute a controllable proxy for whether an agent actually retired uncertainty and built idiomatic software.
+3. **Pretraining gravity & atomistic tool splitting (1990s Unix regression):**
+   POSIX `grep`, `cat`, and `find` were designed for humans piping ASCII lines in an 80×24 terminal while holding the project graph in biological memory across months. An AI agent enters a codebase cold; when it calls `grep`, its real need is **locating and understanding how code logic connects**. Dismantling structural, range-, hierarchy-, and graph-aware tools into dumb line-matchers plus orphan side-tools (`refs` with `0` calls) breaks cross-tool harmony and regresses the harness.
+4. **Blame asymmetry (tool hypocrisy & killing bold ideas over v0.1 friction):**
+   Nobody blames `cat` or `rg` when an agent reads 15 files and builds a 900-line sidecar; when a smart tool misranks one `.pb.go` file or hits one v0.1 edge case, the blame lands visibly on the tool. Optimizing to avoid visible tool blame causes contributors to (a) silently bypass `jeito` tools with `node:fs` / `bash rg` in their own work while preaching them in prompts, and (b) kill high-ceiling agent-native ideas over fixable v0.1 rough edges.
+
+---
+
+## 2. What "Thinking and Working Better" Means in `jeito`
+
+An agent is thinking and working better inside `jeito` when five properties improve together on unfamiliar, evolving, or ambiguous work:
+
+1. **Causal Mental-Model Fidelity:** Before mutating, the agent identifies the real governing mechanism across files — entrypoints, interfaces, concrete sibling implementations, parameter/struct-field config chains, auth/middleware invariants, and written ADRs — rather than guessing from isolated string hits.
+2. **Non-Repetitive Intelligence Density:** Every tool response maximizes *new, decision-relevant structural truth per unit of context* while stripping dead weight (generated boilerplate, mocks, repeated `import` headers, and spans already live in session context). Context is invested richly where real domain complexity lives and conserved where nothing new is learned — never rationed by forcing blind file-by-file `read` walks when connected graph + reranked evidence can retire uncertainty directly.
+3. **Cross-Tool Harmony & Graceful Uncertainty:** `grep`, `read`, `find`, `docs_search`, `diff`, `edit`, and `codemode` operate as **one continuous cognitive instrument** across both exact and uncertain inputs:
+   - Under partial clues, approximate names, fuzzy section/symbol targets, or natural-language mechanism questions, tools resolve fuzzy targets and ranked structural/semantic neighborhoods cleanly while stating their epistemic scope (`EXHAUSTIVE` vs. `SELECTED` vs. `FUZZY`) on Line 1 — never collapsing into useless `0 matches` / `not found` walls when recoverable structure exists, and never blurring an exhaustive rename audit with a top-K selection.
+   - Outputs hand off seamlessly to the next step (exact ranges, signatures, connected contracts, `[path#HASH]` source authority, and inspectable/replayable `codemode` cells).
+4. **Native System & Living-Doc Stewardship:** Produced code extends the host repository's native owners, maintains symmetry across sibling backends/protocols, deletes superseded paths rather than stacking parallel sidecars, and updates living architecture/API docs as an intrinsic part of the change.
+5. **Unforced Voluntary Appeal & Calibrated Guardrails:**
+   - **Appeal over handcuffs:** Peer tools like Gortex (`zzet/gortex`) demonstrate strong graph ranking (HITS hub-attenuation, AST salience elision) alongside a critical adoption lesson: because 21 separate MCP tools lacked natural pull, `pi-gortex` defaulted to `hook_mode: "deny"` (blocking `Read` and `Grep`). In `jeito`, intelligence belongs inside the primary tools agents naturally reach for, earning voluntary selection when `bash`/`rg`/raw `read` remain completely open.
+   - **When hard guardrails are earned:** Hard refusals belong strictly on **provable corruption or safety boundaries** (refusing to overwrite a valid file with newly introduced syntax corruption, `SnapshotStore` unseen-edit protection, `blocklist` security boundaries) — never to block ordinary reading/searching to prop up an unappealing tool.
+
+---
+
+## 3. Non-Negotiable Pre-Implementation Contributor Gates
+
+Before mutating behavioral code or guidance in `jeito`, satisfy all four gates:
+
+### Gate 1 — Firsthand Dogfooding & Escape-Hatch Law
+Use `jeito`'s own tools (`grep`, `read`, `find`, `refs`, `docs_search`, `diff`, `edit`, `codemode` tool verbs) for all investigation inside `jeito` and target repos. Whenever you bypass — or feel tempted to bypass — a `jeito` tool with raw `node:fs` (`readFileSync`/`readdirSync`) or `bash` `rg`/`grep`/`cat`/`sed`, **stop and log that exact friction in `.pi/experiments/dogfood-friction-log.md`**. Orchestrator avoidance of a `jeito` tool is a P0 product defect, never something to paper over with prompt instructions telling other agents to use it.
+
+### Gate 2 — Whole-System Harmony & Single Structural Owner
+State explicitly how a proposed change composes across `grep ↔ read ↔ find ↔ docs_search ↔ edit ↔ codemode`. Never build a parallel TypeScript regex shadow parser (`seam-digest` / `connected-slice` anti-pattern) when the shared AST/graph layer (`pi-nav` + external project graph store) should own the structural fact once for every tool. Preserve target-repository purity (`0` harness files/caches dirtied in `git status`) while keeping external harness state (`~/.pi/navigation/projects/`) transparent and self-warming.
+
+### Gate 3 — Multi-Repo Generalization (No Single-Incident Heuristics)
+Never ship naming tables, regexes, or thresholds shaped around a single benchmark task or repository. Every structural or ranking rule must name the general language/cognitive mechanism it addresses and pass validation on held-out repositories not inspected while designing the change.
+
+### Gate 4 — Experiment Card & Ceiling Check Before `src/` Edits
+Non-trivial changes to retrieval, ranking, connected context, tool contracts, `codemode` execution, or prompts begin with a concise **Experiment Card** in `.pi/experiments/<slug>.md` (Section 5), separating the idea's *Oracle Ceiling* from *v0.1 implementation rough edges*.
+
+---
+
+## 4. Slow, Blunt Multi-Turn Council Protocol
+
+Primary reasoning, byte verification, trace reading, and independent idea origination stay **with the orchestrator first** — never delegated to worker subagents. Pair independent orchestrator thinking with a **4-Model Persistent Herdr Council + Transient Specialists**:
+
+1. **All Four Model Perspectives + Transient Specialists:** Run persistent, resumable council teammates across **four distinct frontier model families** configured in host-local `user:model-routing` (an independent frontier architect used frequently to stress-test master plans and big directions, a primary reasoning/execution peer, a cross-family adversarial critic, and a fourth independent reviewer), supplemented by transient subagents for bounded implementation, Goldfish verification, and **external web/X research** whenever stuck, low on ideas, or risking reinventing a capability that already exists online.
+2. **Explicit Lens Setting & Anti-Sabotage / Anti-Groupthink Discipline:** Instill this protocol's lenses and the `ATLAS.md` history into every council agent upfront, and wear weak arguments down through multi-turn logical cross-examination (`subagent_send` / `--resume`). Actively block both multi-agent failure modes: (a) **lazy sabotage** (dismissing bold ideas over fixable v0.1 warts or bad tests) and (b) **polite groupthink / pendulum nerfs** (agreeing on timid restrictions that degrade agent execution).
+3. **Mandatory 1–2 Hour Disk Re-Read Checkpoint:** Every 1–2 hours — and whenever uncertain about direction or after a task shift — re-read `docs/evolution/ATLAS.md` and `docs/harness-evolution-protocol.md` directly from disk even if already in context, process them explicitly, and verify alignment before proceeding. Never over-compress active working context.
+---
+
+## 5. Evaluation System & The 5-Stage Experimental Lifecycle
+
+### A. Lexicographic Proof Lenses (Improvement vs. Regression)
+
+Evaluate outcomes in strict priority order (a lower lens never overrides a higher lens):
+
+1. **Lens 1 — Blinded Downstream Architectural & Code Craft:**
+   Multi-checkpoint tasks (`CP1 -> CP2 -> CP3`) with real dual-path production composition checks + order-randomized, identity-blinded cross-family review (`(a) helped / (b) neutral / (c) hurt`, **mandatory negative-delta `(c)` reporting**; zero `(c)` across a suite flags overfitting) grading **native host reuse vs. parallel sidecars, seam completeness, code simplicity/deletion, and living doc coherence**.
+2. **Lens 2 — Causal Comprehension & Socratic Post-Task Audit:**
+   Mechanical counterfactual questions against a pre-pinned ground-truth causal edge map (*"what breaks if X changes? where does Y wire? which check governs exclusion?"* — precision/recall over causal edges) paired with a 2-turn read-only Socratic self-critique by the builder session.
+3. **Lens 3 — Held-Out Intelligence Density ($\text{SNR}$ & Anti-Thrash):**
+   Across 4+ polyglot repos with a strict 30% held-out query split (covering exact, fuzzy/uncertain, and multi-hop conceptual queries), measure **Causal Signal Ratio** (share of returned context inside gold causal owners, types, prod call sites, and normative docs; `0%` `.pb.go`/mock contamination in top ranks) and **Navigation Thrash Reduction** (fewer dead-end detours and repeat unchanged re-reads).
+4. **Lens 4 — Prompt-Ablated Voluntary Trust & Retention:**
+   Compare unsteered (`APPEND_SYSTEM.md` tool-preference lines stripped) vs. default runs with `bash`/`rg`/raw `read` unrestricted, measuring **Turn-1–3 organic selection**, **mid-session Turn-10 retention**, **citation rate** (share of delivered items cited or edited), and **orchestrator dogfood adoption**.
+5. **Outer Envelope Only — Cost & Latency:**
+   Sanity ceiling against hangs or context-rot blowups; never an optimization objective inside the envelope.
+
+### B. Named Regressions (Automatic Disqualifiers)
+
+- **Shell-Clone Regression:** Downgrading structural, fuzzy, or graph-aware behavior toward raw `rg`/`cat` lines instead of fixing retrieval/formatting quality.
+- **Shallow-Friction Kill:** Discarding or nerfing a high-ceiling idea on v0.1 rough edges, token spend, or wall-clock time without running an Oracle Ceiling check.
+- **Goodhart Premature-Edit Pressure:** Any prompt, hook, or metric (*"batch 3+ reads"*, *"minimize pre-edit exploration tokens"*) that rushes agents into editing before earning host boundaries.
+- **Single-Repo Overfitting:** Repo-shaped regexes or synonym lists lacking held-out multi-repo lift.
+- **Silent Contract Blurring:** Failing to distinguish `EXHAUSTIVE` occurrence completeness from `SELECTED` / `FUZZY` ranked views on Line 1.
+- **Shadow-Parser Proliferation:** Re-parsing imports/symbols/interfaces via wrapper regexes instead of querying the unified AST/graph owner.
+- **Coerced Adoption:** Relying on `deny` hooks or repetitive prompt nagging to manufacture tool usage.
+
+### C. The 5-Stage Experimental Lifecycle & 3-Arm Oracle Ceiling Gate
+
+Every ambitious capability progresses through five explicit stages:
+
+1. **Stage 1 — Grounded Gap Discovery:** Anchor in real session trace blind spots, Socratic post-mortems, or logged `.pi/experiments/dogfood-friction-log.md` entries.
+2. **Stage 2 — Council Sparring & Experiment Card (`.pi/experiments/<slug>.md`):**
+   Record before writing `src/` code:
+   - `Hypothesis & Cognitive Target` (what guessing/stitching burden disappears, and why),
+   - `Cross-Tool Harmony & Epistemic Contract` (which existing surface owns it, how `EXHAUSTIVE`/`SELECTED`/`FUZZY` is stated, and which legacy code it deletes on success),
+   - `Oracle Ceiling Design & Falsifier` (how maturity ceiling is simulated and what disproves the concept).
+3. **Stage 3 — Isolated Prototype + 3-Arm Oracle Ceiling Gate:**
+   Compare **Arm 0 (`Baseline`)**, **Arm 1 (`Prototype v0.1`)**, and **Arm 2 (`Oracle Ceiling` — v0.1 mechanical friction/index gaps removed on the probe set)**:
+   - *`Oracle` wins on Lens 1–3 while `v0.1` stumbles* $\rightarrow$ **Protect the idea**; the `v0.1 -> Oracle` gap is solvable engineering work.
+   - *`Oracle` fails to improve Lens 1–3* $\rightarrow$ **Retire cleanly** and archive the causal autopsy so future sessions never rebuild it.
+4. **Stage 4 — Failure-Attributed Multi-Repo Refinement:** Tag each `v0.1` miss by owning layer (*recall, ranking/System-One calibration, formatting density, fuzzy matching, ergonomics, language coverage*) and close the gap against dev + held-out repos.
+5. **Stage 5 — Harmonious Integration & Deletion Credit:** Land into the shared owner, delete superseded code/wrappers in the same commit, and verify prompt-ablated voluntary trust.
+
+### D. Repeatable Transcript-Driven & Mid-Transcript ("Freeze-Frame") Evaluation Procedure
+
+1. **Whole-Suite Quality Bar (`~40%+` Better Work, Never Token/Time Proxies or `codemode`-Only Crutches):**
+   - Lower tokens, faster seconds, or agents leaning exclusively on `codemode` + `bash` do **not** count as harness success. `jeito`'s tool suite as a whole (`read`, `grep`, `edit`, `diff`, `docs_search`, `websift`, `codemode`) must earn natural adoption across **code, documentation, Markdown vaults, and research** and produce ~40%+ stronger architectural reasoning and output quality. Never stage live until real transcripts prove improvement.
+2. **Reuse Captured External Baselines Once:**
+   - Record external harness runs (`agy`, Stock `pi`) once per task and reuse them; spend subsequent runs measuring whether *`jeito`* improves iteration over iteration.
+3. **Mid-Transcript Freeze-Frame & Post-Task Interviews (`scripts/eval/freeze-frame-interview.mjs`):**
+   - Inspect full `.jsonl` transcripts line-by-line. When an agent makes a mistake or escapes to `bash` / raw `node:fs`, fork the transcript at that exact turn `T` (`freeze-frame-interview.mjs --session <file> --turn <T>`) and ask neutrally — without leading or gaming performance — *why* it chose that path right then and what felt missing in the other tools. Analyze answers across runs as diagnostic signal, never blind instructions.
+4. **Fix Tests & Engineer Thoroughly Before Judging — Or Park for Morning Review:**
+   - Never discard a creative idea because a v0.1 test was flawed or required real engineering work. Fix broken tests and refine the implementation first; if genuine strategic tradeoffs remain, park the prototype and evidence in `ATLAS.md` §7 (*Paused for Morning Founder Review*) rather than deleting it.
+
+### E. The 6-Stage Zero-Adoption Diagnostic Funnel
+
+When a shipped capability has `0` (or near-zero) voluntary calls across real transcripts, **never assume the model is "stubborn" or pile on prompt nagging**. Diagnose the exact stage where voluntary adoption broke down before editing code or prompts:
+
+1. **Stage 1 — Visibility & Surface Reachability:** Was the tool/method actually present in the session's active schema, `codemode` header/textbook, or `__jeito_rt` allowlist? (Check real `tools[]` payloads and `tool.yaml`, not source files.)
+2. **Stage 2 — Anti-Advertising & Warning Self-Sabotage:** Does the tool description, parameter help, or doc warn the model away from calling it (e.g., *"may incur model cost"*, *"low-stakes orientation, not evidence"*, *"only for edge cases"*)? Scrub anti-adoption warnings before blaming capability quality.
+3. **Stage 3 — Trigger Clarity & Exact Shape Legibility:** At the exact moment an agent faces the problem, can it predict the call signature and return shape in one glance without guessing or reading source? Prefer 1-line executed output cards over prose manuals.
+4. **Stage 4 — First-Contact Reliability (Zero Cold-Start Tax):** Does the first invocation succeed cleanly without setup boilerplate, credit/402 crashes, missing `.tsx`/alias loaders, or repeated `takeOverTaskSpace` ceremonies? Every first-contact crash trains mid-session escape back to raw `bash`.
+5. **Stage 5 — Compositional Friction vs. Native Alternative:** Is invoking the capability actually fewer mental hops than the fallback (`bash`, raw `read`, ad-hoc `.jsonl` parser)? Collapse multi-turn polling (`jobs({ ids, mode, untilMatch })`), echoed receipts, and repetitive browser/session boilerplate into one ergonomic call.
+6. **Stage 6 — Genuine Value Falsification:** Only after Stages 1–5 are verified clean across real transcripts does persistent zero adoption prove the capability is not pulling its weight — at which point **retire and delete it cleanly** rather than bolting on `deny` hooks.
+
+### F. 12-Slot Sham-Controlled Multi-Transcript Experiment Law
+
+Before promoting any high-impact tool, loader, routing, or guidance change to live host defaults, validate it with a **12-slot sham-controlled multi-transcript experiment** (never a 1-task anecdote or prompt-only hunch):
+
+1. **12 Balanced Task Slots (Polyglot & Multi-Domain):** Span **12 distinct tasks** across at least 3 domains (e.g., unfamiliar polyglot codebases, multi-file UI/TSX refactors, research/documentation synthesis, and long-running background/QA workflows) with a held-out subset never inspected during feature design.
+2. **Sham-Controlled Arms (`Baseline` vs. `Sham` vs. `Treatment`):**
+   - **Arm A (`Baseline`):** Unmodified harness baseline.
+   - **Arm B (`Sham Control`):** Equal prompt/surface word-count and neutral formatting touch without the active mechanism, isolating real capability lift from prompt-salience / length / placebo effects.
+   - **Arm C (`Treatment`):** The full candidate capability (and optional Oracle Ceiling diagnostic arm when v0.1 friction is suspected).
+3. **Blinded Transcript & Artifact Grading:** Randomize arm order and strip arm identifiers before cross-family grading on Lens 1–4 (Section 5.A), reporting **every negative-delta `(c)` slot explicitly** alongside wins.
+4. **Promotion Threshold & Reversibility:** A candidate earns promotion only when Treatment beats **both** Baseline and Sham on Lens 1–2 craft/comprehension without triggering any Named Regression (Section 5.B), with voluntary adoption verified under prompt-ablated slots and freeze-frame interviews explaining any remaining escape hatches.
+
+---
+
+## 6. The Future-Agent R&D Playbook: Hard-Won Laws From Wave A–D
+
+If you arrive cold in a future session to push `jeito` (or any repository) `20×–100×` further, inherit these six empirically bought laws rather than rediscovering them by trial and error:
+
+1. **Audit Behavior Across *Both* Passing AND Failing Transcripts — Never Trust Pass/Fail Badges (`CLEAP`):**
+   - On our 10-task Nov-2026 baseline, raw pass/fail (`5/10`) hid the real truth: **3 of 5 "passing" runs died on `15m SIGTERM`** after landing passing code minutes earlier, while **4 of 5 "failing" runs failed on harness/exit bugs** (`isRecoverableLength` runaway thinking spirals, un-`unref()`'d 20m timers, cold `refs` scan caps) and **2 runs made confident `stopReason: "stop"` completion claims while shipping broken behavior**.
+   - Always run `scripts/eval/extract-epistemic-graph.mjs` + `scripts/eval/council-logical-audit.mjs` (Outcome-Masked `EEG` stripping pass/fail badges, model IDs, wall-clock seconds, and token counts; mechanically stripping any judge claim lacking a `{ D_k | M_p | turn N | file:line }` anchor). Optimize **`HARNESS_DRAG === 0`**, **False-Confident Claim Rate (`Gate 0` vetoes `-> 0`)**, and **Harness Leverage Ratio ($\text{HLR} \ge 0.70$)** — never raw pass percentages or speed.
+2. **Build an *Adversary of Beliefs*, Not Just a Faster Librarian:**
+   - Passive tools only answer questions; they never attack a wrong belief. Whenever you design a new capability, ask: *Can this tool silently lie in the negative (`Callers: none`), certify vacuous green tests, or accept an unverified post-mutation claim?* Pair answers with executable falsification: Planted-Canary **Proof-Carrying Negatives**, `ddmin`-shrunk **Differential Semantics (`probe.diff`)**, **Diff-Scoped Mutants (`verify.mutants`)**, 1-shot **Causal Intervention (`probe.xray` `do()`)**, and **JTMS Completion Gates**.
+3. **Red-Team Against *Real Production Daemons & Runtimes* in `/tmp` Before Merging (Mocks Lie):**
+   - In-tree unit mocks (`fake-order-lsp.mjs`, synthetic `{ prompt: nudgeText }` hook payloads) passed `100%` while hiding fatal production bugs:
+     - `50ms` virtual-LSP settle beat `typescript-language-server`'s `200ms` debounce + `450ms` `tsserver` `geterr`, silently returning `newErrors: []` on 100% of real `TS2322` errors;
+     - Real Pi's `sendCustomMessage` fires `before_agent_start` with `messageType: "custom"` and `event.prompt === undefined`, which reset `nudgedThisTurn` into an infinite loop;
+     - 2-hop dangling symlinks (`hop1 -> hop2_dangling -> /tmp/outside`) bypassed single-hop `readlinkSync` checks until tested in `/tmp`.
+   - **Law:** After any builder worktree reports `"all tests pass"`, dispatch a separate cross-family adversarial breaker (`read-only + /tmp execution`) targeting real language servers (`typescript-language-server`, `gopls`, `rust-analyzer`, `pyright`), real Pi event lifecycles, symlink/traversal escapes, ReDoS patterns, and secret redaction before merging.
+4. **Mine 100+ Real Session `.jsonl` Transcripts + 30 External Projects Before Inventing:**
+   - Aggregate real tool-call telemetry (`sessions.*` / `.jsonl` scan across 100+ recent sessions) to find true friction (`989× ego-browser` bash heredocs, `500 KB` `sh-N` script-echo waste, `86.3%` line-drift `edit` failures, `53.9%` repeat `read`s) and sweep open-source/research prior art (`docs/evolution/IDEAS-AND-EXPERIMENTS.md`) so you combine proven external mechanisms (`APFS clonefile(2)`, `element-source`, `InspectCoder`, `rekal` `why`-arcs, `sem` Promises) with original synthesis instead of reinventing wheels.
+5. **Zero-Config External-Repository Purity Law:**
+   - Every `jeito` capability MUST work **out of the box on any unfamiliar third-party repository** (`Go`, `Rust`, `Python`, `TS/React`, Markdown vaults) with **zero manual onboarding** and **zero files written inside the target repo's working tree** (`git status` stays 100% clean; all indexes, `graph.sqlite`, CoW worlds, and journals live under `~/.pi/navigation/`). Derive conventions organically from the target repo's own AST/manifests (`Cargo.toml`, `go.mod`, `pyproject.toml`, `tsconfig.json`, majority sibling patterns) rather than requiring custom config files.
+6. **Preserve Every Idea, Experiment & Rejection Reason in `docs/evolution/IDEAS-AND-EXPERIMENTS.md`:**
+   - Never silently drop an idea or re-litigate a dead end (`14.7×–27×` interactive stepping debuggers, `0/11` vector code RAG, static AST Hazard Lens banner blindness). Record *why* each bet won, paused, or failed so every future session compounds on institutional memory.

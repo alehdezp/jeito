@@ -15,9 +15,9 @@
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=0.82.1",
-    "@earendil-works/pi-coding-agent": ">=0.82.1",
-    "@earendil-works/pi-tui": ">=0.82.1"
+    "@earendil-works/pi-ai": ">=0.87.1",
+    "@earendil-works/pi-coding-agent": ">=0.87.1",
+    "@earendil-works/pi-tui": ">=0.87.1"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-ai": {
@@ -28,9 +28,9 @@
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "0.82.1",
-    "@earendil-works/pi-coding-agent": "0.82.1",
-    "@earendil-works/pi-tui": "0.82.1"
+    "@earendil-works/pi-ai": "0.87.1",
+    "@earendil-works/pi-coding-agent": "0.87.1",
+    "@earendil-works/pi-tui": "0.87.1"
   },
   "pi": {
     "extensions": [
@@ -38,7 +38,7 @@
     ]
   },
   "scripts": {
-    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check clean.ts",
-    "test": "node --experimental-strip-types --test index.test.mjs"
+    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check operation.ts && node --experimental-strip-types --check instruction.ts && node --experimental-strip-types --check clean.ts",
+    "test": "node --experimental-strip-types --test index.test.mjs operation.test.mjs"
   }
 }

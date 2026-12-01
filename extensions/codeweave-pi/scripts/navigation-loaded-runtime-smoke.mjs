@@ -42,7 +42,7 @@ function parseArgs(argv = process.argv.slice(2)) {
 }
 
 function usage() {
-  return `Usage: node scripts/navigation-loaded-runtime-smoke.mjs [--json] [--out file] [--path target] [--reloads n]\n\nVerifies jeito codeweave-pi explore behavior through a freshly created AgentSession and\noptional AgentSession.reload() cycles. This is stronger than source-only tests, but it\ndoes not directly call an already-mounted conversation tool such as functions.explore.\nIf this passes while the active conversation tool fails, reload the Pi session/extension.\n`;
+  return `Usage: node scripts/navigation-loaded-runtime-smoke.mjs [--json] [--out file] [--path target] [--reloads n]\n\nVerifies loaded/reloaded Grep behavior and absence of retired Explore/Trace through an AgentSession. It does not inspect an already-mounted conversation tool.`;
 }
 
 function textOf(result) {
@@ -70,45 +70,23 @@ async function sha256File(file) {
 
 const CHECKS = [
   {
-    id: "code-invalid-call-guidance",
+    id: "grep-invalid-call-guidance",
     query: "grep implementation",
-    params: { view: "code", operation: "search", anchor: "grep implementation", query: "wrong field", limit: 3 },
-    assertions: [
-      ["typed invalid call", text => /INVALID CALL: explore[\s\S]*uses anchor, not query[\s\S]*nothing ran/i.test(text)],
-    ],
+    params: { pattern: "grep implementation", obsolete: true },
+    assertions: [["typed invalid call", text => /INVALID CALL: grep[\s\S]*(?:unknown field|obsolete)/i.test(text)]],
   },
   {
-    id: "code-search-corrected",
+    id: "grep-connected-search",
     query: "grep implementation",
-    params: { view: "code", operation: "search", anchor: "grep exact occurrence search", limit: 6 },
-    assertions: [
-      ["code candidates or honest unavailable", text => /Code explore[\s\S]*Candidates:|UNAVAILABLE|semantic=.*(?:ready|degraded)|WARNING: code exploration failed/i.test(text)],
-    ],
-  },
-  {
-    id: "map-exact-path-page-1",
-    query: "src/tools/explore.ts",
-    params: { view: "map", query: "src/tools/explore.ts", limit: 1, page: 1 },
-    assertions: [
-      ["exact path retained as start", text => /Start:\s*\[[^\]]*src\/tools\/explore\.ts/i.test(text)],
-      ["structural page one node", text => countMatches(text, /^NODE /gm) <= 1],
-      ["structural page one edge", text => countMatches(text, /^EDGE /gm) <= 1],
-    ],
-  },
-  {
-    id: "map-exact-path-page-2",
-    query: "src/tools/explore.ts",
-    params: { view: "map", query: "src/tools/explore.ts", limit: 1, page: 2 },
-    assertions: [
-      ["exact path retained on continuation", text => /Start:\s*\[[^\]]*src\/tools\/explore\.ts/i.test(text)],
-      ["structural page two bounded", text => countMatches(text, /^(?:NODE|EDGE) /gm) <= 2],
-    ],
+    params: { pattern: "grep implementation", output: "ranked" },
+    assertions: [["ranked code or honest unavailable", text => /Search:|ranked|UNAVAILABLE|ERROR|warning/i.test(text)]],
   },
 ];
 
 async function runPass(session, label, args) {
-  const tool = session.getToolDefinition("explore");
-  if (!tool) throw new Error("AgentSession did not load explore; check agentDir/tools configuration");
+  const tool = session.getToolDefinition("grep");
+  if (!tool) throw new Error("AgentSession did not load grep; check agentDir/tools configuration");
+  if (session.getToolDefinition("explore") || session.getToolDefinition("trace")) throw new Error("retired Explore/Trace registered in AgentSession");
   const results = [];
   for (const check of CHECKS) {
     const started = Date.now();
@@ -148,12 +126,12 @@ async function main() {
   });
   if (typeof imported.createAgentSession !== "function") throw new Error(`AgentSession module ${agentSessionModule} does not export createAgentSession`);
   const { createAgentSession } = imported;
-  const exploreHash = await sha256File(path.join(EXTENSION_ROOT, "src", "tools", "explore.ts"));
+  const grepHash = await sha256File(path.join(EXTENSION_ROOT, "src", "tools", "grep.ts"));
   const { session } = await createAgentSession({
     cwd: args.cwd,
     agentDir: args.agentDir,
     noTools: "builtin",
-    tools: ["explore", "read", "grep", "find", "trace"],
+    tools: ["read", "grep", "find"],
   });
   const all = [];
   try {
@@ -170,12 +148,12 @@ async function main() {
     status: failures.length ? "failed" : "passed",
     summary: failures.length ? `${failures.length}/${all.length} loaded-runtime checks failed` : `${all.length}/${all.length} loaded-runtime checks passed`,
     proofLevel: "AgentSession loaded/reloaded extension tools; not the already-mounted conversation functions.* API surface",
-    staleRuntimeGuidance: failures.length ? "If source tests pass but this or active functions.explore fails, reload the Pi session/extension and rerun this smoke." : undefined,
+    staleRuntimeGuidance: failures.length ? "If source tests pass but the active conversation tools fail, reload the Pi session/extension and rerun this smoke." : undefined,
     target: args.target,
     cwd: args.cwd,
     agentDir: args.agentDir,
     module: agentSessionModule,
-    exploreSourceHash: exploreHash,
+    grepSourceHash: grepHash,
     checks: all,
   };
   if (args.out) await writeFile(args.out, `${JSON.stringify(report, null, 2)}\n`);

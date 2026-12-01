@@ -3,7 +3,7 @@ title: "websift and source tool playbook"
 description: "Call-construction and evidence-right guidance for explicit jeito websift provider/method tools used in W3/W4 research."
 tags: [jeito-websift, research, provider-recipes, evidence-rights, tool-routing]
 created: 2026-07-31
-updated: 2026-08-12
+updated: "2026-10-14 21Z"
 status: active
 ---
 
@@ -13,11 +13,11 @@ Read only the sections needed for the active W3/W4 lanes after `tool-lane-prefli
 
 The purpose is not to use every provider. It is to make each call enforce the eligibility contract and produce a result shape that can change the decision.
 
-The websift extension installs nine tools. `web_search` (Serper Search), `web_fetch`, `web_answer`, and `web_lookup` are startup-active. Five one-provider specialists are lazy: `web_search_exa`, `web_search_x`, constrained `web_search_tavily`, `web_answer_exa`, and `web_answer_linkup`. Activate one exact method only after its distinct evidence hypothesis is selected. `bash` + `curl` covers raw HTTP and registry APIs. Internal operations remain non-callable.
+The websift extension installs ten tools. The aggregate normally starts with `web_search` (TinyFish Search only), `web_fetch`, `web_answer`, and `web_lookup`; `context7` owns library documentation. Host policy controls activation and standalone installations may differ. Five one-provider specialists are: `web_search_exa`, `web_search_x`, constrained `web_search_tavily`, `web_answer_exa`, and `web_answer_linkup`. Activate one exact method only after its distinct evidence hypothesis is selected. `bash` + `curl` covers raw HTTP and registry APIs. Internal operations remain non-callable.
 
-## Universal query compiler
+## Query dimensions
 
-Build queries from:
+Choose dimensions that discriminate the current question; these are options, not a required query template:
 
 ```text
 <decisive mechanism>
@@ -40,9 +40,9 @@ after:2026-04-01
 
 After each result set, use `search-steering.md` to update positive discriminators, exclusions, or source type. Never run the same query shape on another provider/method and call that progress; name the different retrieval error or source class first.
 
-## Google-style lexical discovery (`web_search`, Serper Search)
+## General web discovery (`web_search`, TinyFish Search)
 
-Use `web_search` for Google/Serper lexical discovery. Begin with 2–6 distinctive terms and at most one constraint: one `site:`, one quoted identity, one year, or one exclusion. Country may shape ranking through `gl`; it does not prove geographic authorship. One invocation is one Serper attempt with up to 10 lead-only rows and no fallback.
+Use `web_search` for TinyFish-only web discovery. Select distinctive terms and only supported constraints; TinyFish documents `site:` and `-site:` but other Google-specific operators are not promised equivalent behavior. `freshness` defaults to 30 days; use `all` when older or undated evidence matters and check source dates/versions. Country maps to `location`, which also selects a paired result language; it is not proof of geographic authorship. One invocation is one TinyFish Search GET with up to ten unfetched leads, no bundled fetch, no retry and no provider fallback.
 
 First call:
 
@@ -50,9 +50,9 @@ First call:
 search agent off-target hard negatives
 ```
 
-After inspecting the result, change one dimension only. Add `site:` when the owner domain is known, quote an exact identity when spelling matters, add a year when freshness changes eligibility, or exclude one repeated noise class. In a harder W3/W4 lane, constraints may accumulate across evidence-driven mutations; do not paste the full eligibility contract into the first query.
+After inspecting results, change the dimension likely responsible for the gap. A one-dimension change is useful for diagnosis, not mandatory for every follow-up. Add source or identity constraints when justified; avoid hiding unknown candidates with premature exclusions.
 
-A response with zero organic rows is a successful scoped search outcome, not a provider failure. Use the printed query and next-action receipt: remove one constraint from a narrow query or add one to a broad query, then search again. Authentication, quota, network, timeout, and malformed provider responses remain actual failures.
+Zero organic rows is a successful scoped search outcome, not a provider failure or proof of absence. Inspect the query and effective freshness receipt, then diagnose terminology, source constraints, time bounds, or indexing. Read a known primary URL directly when available. Authentication, quota, network, timeout, and malformed responses remain actual failures.
 
 Rankings, snippets, answer boxes, and knowledge graphs are leads. Fetch the canonical survivor instead of gathering more rankings. Current Images/Videos/Places/News/Shopping/Scholar/Patents/Autocomplete/Maps/Reviews/Lens/Webpage operations are internal and must not be invented as public `web_search` parameters.
 
@@ -136,9 +136,9 @@ Site downloads: `mode:"crawl"` downloads a site or subtree as an async job — t
 
 Text extraction is single-format webclaw `-f llm` (no extract knob). JS-rendered pages escalate to tavily automatically (js-needs DB). Typed vertical JSON arrives automatically for npm/pypi/crates.io/docker hub/arxiv/Hugging Face/Stack Overflow/Hacker News URLs. For GitHub, prefer repository/blob URLs when source structure matters; PDFs preserve page markers via the native handler; for YouTube cite transcript minute headings. After fetching, capture the smallest exact locator that proves or rejects the requirement and do not refetch successful content for reassurance.
 
-## Context7/versioned library documentation (web_lookup context7 branch)
+## Context7/versioned library documentation (`context7`)
 
-Use before implementing against an unfamiliar or fast-moving third-party API. Pass the library name and focused retrieval question. If resolution returns several same-named candidates, do not pick the first or highest provider score: resolve the exact library ID and pin a version advertised by that candidate. An absent version is a valid refusal, not permission to fetch unversioned docs. Prefer `responseType:"txt"` for model reading; use JSON only when code/info snippet structure matters. Use `fast:true` when latency matters more than LLM reranking.
+Use before implementing against an unfamiliar or fast-moving third-party API. Pass the library name and focused retrieval question. If resolution returns several same-named candidates, do not pick the first or highest provider score: resolve the exact library ID and pin a version advertised by that candidate. An absent version is a valid refusal, not permission to fetch unversioned docs. The public tool owns text retrieval and reranking internally; it does not expose `responseType` or `fast`. Use only fields in its live schema.
 
 Context7 evidence can prove documented API/library behavior for its returned version. It cannot prove:
 
@@ -205,14 +205,14 @@ Provider answers remain discovery evidence. Fetch decisive primary sources and a
 | New obscure exact-fit | Primary source → maintenance/integrity → independent signal → criticism. |
 | Social hype cluster | Activate `web_search_x`; exclude launch handles/product and search first-hand use/failure. |
 | JS/login shell | Escalates automatically to tavily via the js-needs lane; otherwise an alternate primary source. |
-| Library API uncertainty | Versioned docs (`web_lookup` context7) → pinned version/source → local smoke if needed. |
+| Library API uncertainty | Versioned docs (`context7`) → pinned version/source → local smoke if needed. |
 | Candidate repo/package | Repository/registry verification; stop generic search. |
 | Same reject classes twice | Change source type/search mode, not adjectives. |
-| Three non-overlapping lanes exhausted | No-winner/clarify/relax a named constraint. |
+| No qualifying survivor and no productive required branch | Scoped no-winner with searched scope and missing evidence; do not imply global absence. |
 
 ## Call-level self-check
 
-Before every external call:
+Use these questions when call intent is unclear; do not print a ritual receipt:
 
 - Which exact requirement does this call test?
 - What result shape would qualify?
@@ -220,4 +220,4 @@ Before every external call:
 - Why is this provider/lane discriminating rather than merely available?
 - What will I do differently after success, zero, or adjacent results?
 
-If none of those answers changes the query, do not call the tool.
+Choose the next operation from unresolved consequential questions; a known decisive source may need reading rather than another query.

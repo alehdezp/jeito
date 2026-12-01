@@ -45,6 +45,7 @@ test("web_answer never falls back to Linkup when Exa fails", async () => {
   ]));
 
   const result = await tool.execute("id", { question: "What is Pi?" });
+  assert.equal(result.isError, true);
   assert.equal(result.details.failureClass, "network");
   assert.equal(result.details.attempts.length, 1);
   assert.equal(result.details.attempts[0].provider, "exa");

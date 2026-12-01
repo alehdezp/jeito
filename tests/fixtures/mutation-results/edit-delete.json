@@ -1,0 +1,96 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded gone.txt: delete source #E33DBD20 invalidated; physical=landed\n  @1 landed delete\nRetry: no retained changes.\n\nDeleted file gone.txt (verified hash #E33DBD20)."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "success",
+  "files": [
+   {
+    "path": "gone.txt",
+    "operation": "delete",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "invalidated",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 10,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "delete me"
+       ],
+       "newRows": [],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [],
+     "writtenRetained": 0,
+     "writtenRetention": "unavailable",
+     "writtenReason": "no-written-rows",
+     "totalGroups": 1,
+     "added": 0,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "gone.txt"
+  ],
+  "refreshPaths": [
+   "gone.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

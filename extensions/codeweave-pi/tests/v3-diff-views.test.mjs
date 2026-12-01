@@ -178,7 +178,7 @@ test("diff view:structure preserves typed pi-nav changed-symbol evidence", async
   const out = await call(pi.tool("diff"), { root, scope: "src/app.ts", view: "structure", search: "changed", budget: 6000 }, root);
   assert.match(out, /# Diff: src\/app\.ts/);
   assert.match(out, /changedSymbol/);
-  assert.match(out, /L1-3|src\/app\.ts:1-3/);
+  assert.match(out, /L1\.\.3|src\/app\.ts:1\.\.3/);
   assert.doesNotMatch(out, /Handoff identities/);
   assert.doesNotMatch(out, /grep|scanner|fallback navigation/i);
 });
@@ -310,7 +310,7 @@ test('direct Diff bounds whole replies and hands off oversized paired lines with
     assert.ok(!text.includes(dense.slice(0, 40)), 'no broken source line may survive');
     for (const [name, source] of [['before.txt', before], ['after.txt', after]]) {
       assert.ok(text.includes(createHash('sha256').update(source).digest('hex')), 'digest must cover raw BOM/CRLF bytes, not decoded text');
-      assert.ok(text.includes(JSON.stringify({ path: `${join(root, name)}:1-1` })));
+      assert.ok(text.includes(JSON.stringify({ path: `${join(root, name)}:1..1` })));
     }
     assert.match(text, /verify the captured digests/);
     const tiny = await callResult(pi.tool('diff'), { a: 'before.txt', b: 'after.txt', view, budget: 1 }, root);

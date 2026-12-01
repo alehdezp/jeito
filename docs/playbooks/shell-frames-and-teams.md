@@ -1,0 +1,114 @@
+# Shell, Frames, Jobs, Context & Teams Playbook
+
+Executed recipes for choosing `codemode` runtimes, zero-retype cell patching, `FrameStore`/`spill` piping, background job barriers, multi-agent delegation, and signal-preserving context compression.
+
+---
+
+## 1. Choosing the Right `codemode` Runtime (`quickjs` | `node` | `python3`)
+
+| Runtime | Use When | Key Strengths |
+|---|---|---|
+| `quickjs` *(default)* | Parallel tool orchestration, file/graph/doc/web pipelines, quick transforms | Fastest startup; 1:1 stripped TS; verbatim `r'''...'''` raw strings; fluent `Pipe` verbs (`read`, `grep`, `find`, `refs`, `docs_search`, `all`, `batch`); auto-carry notebook bindings (`<=8MB`) + `export async function helper()`. |
+| `node` | Importing project `.ts`/`.tsx`/`.mjs` modules directly, SQLite, crypto, AST/JSON transforms, live repro probes | Native Node 24 in `ctx.cwd` with `--import` ambient globals (`tools`, `read`, `grep`, `refs`, `fs`, `s1`, `spill`, `store`, `load`), resilient `.tsx`/CSS/alias loader, structured tool return parity, 1:1 error lines. |
+| `python3` | Python repos, `pytest`/hypothesis fuzzing, data/CSV/JSONL analysis, calling project Python packages directly | Native Python 3 (`builtins.jeito` / `import jeito`) over Unix-socket bridge with structured tool parity, notebook carry-forward, zero temporary files left in repo. |
+
+Always pass structured payloads cleanly via `codemode({ data: { ... } })` (`globalThis.data` in QuickJS/Node, `jeito.data` in Python 3) or verbatim `r'''...'''` (`r#'''...'''#` when the body contains `'''`) instead of escaping nested backticks or `${}`.
+
+---
+
+## 2. Zero-Retype Notebook Iteration & `// @patch`
+
+Every executed `codemode` script is saved as a monotonic cell (`cm-N#HASH`). Top-level variables (`<=8MB`, JSON-serializable) auto-carry forward across cells, `export async function helper()` auto-imports into later cells, and `$last` reads `load("_last")` (the previous cell's return value).
+
+Never rewrite a 50-line script to fix 2 lines — patch the previous cell directly with bare `// @patch` + `REPLACE MATCH:` (supporting unified-diff `' '` context lines, `-old`, `+new`, or `REPLACE N..M:`):
+
+```js
+// @patch
+REPLACE MATCH:
+ async function audit(files) {
+-  const limit = 10;
++  const limit = 50;
+   return files.slice(0, limit);
+ }
+```
+
+Target an older cell explicitly with `// @patch cm-3#A1B2C3D4`, inspect a saved cell without running it via `codemode({ id: "cm-3", action: ["show"] })`, or replay with cached read-only tool calls via `codemode({ id: "cm-3", action: ["run"], resume: true })`.
+
+---
+
+## 3. Frames, Auto-Spills & Zero-Copy Piping
+
+Every non-secret tool result (including failed `bash`, `grep`, `refs`, `diff`, `docs_search`, `codemode`, and `web_fetch` pages) is captured in `FrameStore`. Any `codemode` return over `42KB` (`~10.5K` tokens) auto-spills to `ev_xxx` with named section keys:
+
+```ts
+// Read or search the last bash/grep/codemode output without re-running the command
+const lastBash = await frames.last("bash");
+const slice    = await frames.slice("last:bash", 1, 80);
+const errs     = await frames.search("last:bash", "FAIL|Error:");
+
+// Pipe a captured frame straight to a workspace file (guarded against secret paths)
+await frames.pipe("last:bash", "tmp/test-summary.txt");
+
+// Query an auto-spilled ev_xxx artifact by section key, JSON path, or regex
+const sec  = await spill.slice("ev_xxx", "sectionKey");
+const item = await spill.get("ev_xxx", "hits[0..4].path");
+const hits = await spill.search("ev_xxx", "ERR_MODULE_NOT_FOUND");
+```
+
+---
+
+## 4. Shell Discipline, `cwd` & Background Jobs
+
+- **Pass `cwd` explicitly (`~/...` and sibling worktrees supported uniformly)** on `read`, `grep`, `find`, `ls`, `refs`, `diff`, `edit`, `write`, `lsp_validate`, `codemode`, `git.*`, and `bash` instead of running `cd ../other-worktree && ...`.
+- **Chain independent verification suites with `&&`** in one `bash` command (`npm --prefix extensions/guidepin test && npm --prefix extensions/shell test`) instead of 4 sequential tool turns.
+- **Remote SSH & `docker --context` builds:** Use `bash({ command, wait: 60 })` (or `{ background: true, wait: 60 }`) and follow up with `jobs({ id, wait: 60, delta: true, untilMatch })` — never redirect to `> /tmp/*.log` with manual `tail` polling loops. Always pass `-o BatchMode=yes` on non-interactive SSH commands so broken auth fails fast instead of hanging, and `-f -N -o ExitOnForwardFailure=yes` for SSH port-forwarding tunnels.
+- **Background long builds, dev servers, or full suites — never spin-poll with `wait: 0` or `sleep` loops:**
+
+```ts
+// Start in background, then wake immediately on pattern match or completion
+const started = await tools.bash({ command: "npm run dev -- --port 4173", background: true, cwd: "." });
+const ready = await jobs(started.jobId, { wait: 60, delta: true, untilMatch: "Listening|Local:|EADDRINUSE|ERROR" });
+
+// Wait across multiple parallel jobs in one barrier call
+const done = await jobs(["job-1", "job-2"], { mode: "all", wait: 180 });
+// Cancel cleanly when done
+await jobs(started.jobId, { signal: "term" });
+```
+
+---
+
+## 5. Multi-Agent Delegation & Conflict Resolution
+
+Work directly on contained tasks when `prompt + git diff` suffices. On hard, multi-round, or multi-subsystem work, reuse 1–2 persistent teammates (`challenger` for adversarial verification, `zone-<area>` for a disjoint code zone, `research-lead` for external specs):
+
+- **Match the active delegation host:**
+  - **T3 Code** (`mcp__t3-code__delegate_task` present): call `orchestrator_capabilities` once, delegate with `isolation: "worktree"` for writers, and continue via `t3_thread_send`. Never launch async Herdr `subagent` wakeups inside a T3 RPC thread.
+  - **Standalone Herdr Pi:** use `subagent` (`persistent: true`, `isolation: "worktree"` for parallel writers) and continue via `subagent_send` / `subagent_resume({ sessionPath, message })`.
+- **Zero-retype handoff attachments:** Reference prior prompts or teammate outputs with `JEITO_ATTACH: prompt:last, sa:<slug>` instead of re-typing 20KB of context.
+- **Handoff hygiene:** Always pass the verbatim user prompt, exact disjoint file scope, governing ADR clauses only, and explicit drift traps. Treat Turn-1 replies as opening hypotheses; push back across 2–4 turns with concrete `path:line` falsifiers, never praise concessions, and verify `git status` / `git diff` / tests yourself.
+- **Check model routing first:** Read `~/.pi/agent/APPEND_SYSTEM.md` (`user:model-routing`) or `~/.config/<project>/AGENTS.md` before choosing subagent models.
+- **Merge conflicts:** Inspect or apply structured merge resolution via `git.resolveConflict({ path: "src/a.ts", apply: false })` (preview) -> `apply: true` once verified.
+
+---
+
+## 6. Context Hygiene (`compress`) & Session Forensics (`sessions.*`)
+
+- **Compress by signal quality, not arbitrary token counters:** Keep active code, traces, and live constraints raw. Fold completed task phases or large dead-end logs via `compress` in one batched call.
+- **Never write sterile changelog stubs (`"landed SHA X"`):** Every compressed block must preserve:
+  1. Overall goal & how it evolved,
+  2. Decisions + causal *why*,
+  3. Rejected approaches + *why not*,
+  4. Exact `path:line`s, signatures, error strings, and magic values,
+  5. Verbatim `Open objectives:` with `mNNNNN` anchors and any media refs.
+- Use `search_context` before `decompress`.
+- **Session transcript forensics (zero manual JSONL parsers):**
+  ```ts
+  const recent = await sessions.list({ limit: 10 });
+  // -> { ok: true, rootDir, totalFound, sessions: [{ id, path, cwd, mtimeMs, sizeBytes }] }
+  const digest = await sessions.digest(recent.sessions[0].path);
+  // -> { turns, toolCalls, toolCounts, errorCount, nonZeroExitCount, errorsPreview }
+  const errs   = await sessions.errors(recent.sessions[0].path);
+  // -> { ok: true, totalErrors, errors: [{ line, turn, toolName, isError, exitCode?, snippet }] }
+  const turns  = await sessions.turns(recent.sessions[0].path, { includeThinking: true, limit: 20 });
+  const why    = await intent.why("src/tools/edit.ts::execute");
+  ```

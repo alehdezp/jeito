@@ -3,13 +3,28 @@ title: "jeito websift changelog"
 description: "Auditable release history for owned and ported jeito websift behavior."
 tags: [jeito, web, changelog, releases]
 created: 2026-07-28
-updated: "2026-09-22 13Z"
+updated: "2026-10-20 22Z"
 status: active
 owns: "jeito websift release history"
 audience: contributor
 ---
 
 # jeito websift changelog
+
+## Unreleased — webclaw upgrade reliability
+
+- [fix] Removed the webclaw upper-version guard that rejected 0.7.0 before execution. The security minimum remains 0.6.16, but newer minor and major releases are attempted without an exact pin. Actual operation failures remain visible; `/web-doctor` and setup guidance no longer demand a downgrade solely for a newer release. Regression tests cover later releases, real-operation errors, and preserved destination blocking.
+
+## Unreleased — 2026-09-30
+
+- [fix] Catalog source/query and numeric controls are normalized and validated before request construction; missing source fails before provider selection. Pi-package pages now map to npm offsets, and output reports effective source/page/limit.
+- [fix] Context7 preserves exact IDs supplied through its documented `library` field instead of dropping them before dispatch.
+- [fix] Context7 retains query/body-addressed documentation so later requests cannot overwrite earlier evidence. Output reserves library identity, version-selection status, and the retained path before budgeting excerpts; catalog output uses the configured budget without duplicated candidate summaries. Malformed inputs fail locally as `invalid_input`.
+- [docs] Startup-visible web tool guidance now points unresolved library API questions toward Context7 and new Pi-extension/agent-skill discovery toward catalog lookup. Host activation policy and agent selection behavior are separate from these source changes.
+
+- [owned] Research and mini-research now follow unresolved questions and evidence-driven next actions; fixed query/provider quotas and mandatory reference receipts were removed. Supporting references share the same stopping and evidence rules.
+- [fix] Serper search exposes the effective freshness filter in successful output/details and zero-result receipts. Recovery diagnoses terminology, constraints, and time bounds without automatic extra calls. The default remains past month.
+- [docs] Fetch guidance now distinguishes deterministic query-term ranking from model-answer objectives, cache reuse from refresh, and map links from page-body evidence. Current references route library documentation to `context7`.
 
 ## Unreleased — 2026-08-25
 

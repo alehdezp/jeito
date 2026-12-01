@@ -1,34 +1,26 @@
-## Outcome and why
+---
+updated: "2026-11-24 15Z"
+---
+## 1. Real Outcome & Hypothesis
 
-[Our current understanding of the desired outcome and why it matters.
-Describe the result, not a predetermined implementation.]
+- Outcome & why: [Desired user outcome or question, time horizon, and what proves success.]
+- Working hypothesis: [Current best explanation or bet — and what observation would falsify it.]
 
-## Understanding that shapes this goal
+## 2. Co-Change / Blast-Radius Map
 
-[Keep only what changes how the parent intent, success or boundaries should be
-understood. This is not a project briefing. Branch findings belong in work.md
-or their brief. Omit empty categories; a filled template does not prove alignment.]
+- Owners & callers: [`path:line`, `[path#HASH]`, types, tests, docs, or URLs coupled to this change.]
+- Active seams: [Boundaries, contracts, or external surfaces that must stay in sync.]
 
-- Agreed direction: [What has been established with the user.]
-- Established facts: [Evidence that shapes the parent understanding.]
-- Provisional interpretation: [What we currently infer, not an agreed objective.]
-- Unresolved: [A question whose answer could reshape the parent intent.]
+## 3. Broken Premises & Triggered Preferences
 
-## Success
+- Broken premises: [Assumptions contradicted by real bytes or evidence, and what replaced them.]
+- Triggered preferences: [Tradeoffs surfaced mid-work and user taste corrections.]
 
-[What would demonstrate that the desired outcome has been achieved?]
+## 4. Rejected Approaches (& Why) + Open Objectives
 
-## Boundaries and near misses
+- Rejected: [Dead-ends tried or ruled out — concrete reason so future turns do not retry them.]
+- Open objectives: [Still-open user-requested work verbatim with message/issue refs.]
 
-- Authorized: [Current scope and the instruction establishing it.]
-- Governing limits: [Actual constraints, exclusions and protected behavior.]
+## Decided (user-bound)
 
-### Tempting alternatives that miss the intent
-
-[Include only plausible alternatives that could misdirect this work.
-These may concern the outcome, approach, or what would count as success.
-Remove this subsection if no meaningful distinction has emerged.]
-
-- [Tempting alternative] — misses the intent because [brief reason].
-  Basis: [User direction, governing requirement, evidence, or provisional interpretation.]
-  [Optional: What could look successful while still getting this wrong?]
+- Authorized & protected: [User-selected direction, appetite/no-gos, and explicit boundaries. Omit empty items.]

@@ -1,0 +1,63 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\ncancelled cancel-edit.txt: edit; phase=pre-commit; category=cancelled\n  @2.1 prepared-only accepted\nRetry: no retained changes.\n\nCancelled before file landing.\n\nNeeds attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "error",
+  "files": [
+   {
+    "path": "cancel-edit.txt",
+    "operation": "edit",
+    "effect": "not-landed",
+    "status": "cancelled",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "prepared-only",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      }
+     }
+    ],
+    "message": "Cancelled before file landing.",
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    }
+   }
+  ],
+  "changedPaths": [],
+  "refreshPaths": [],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  },
+  "cancelled": true
+ }
+}

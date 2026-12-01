@@ -1,55 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { streamSimple } from "@earendil-works/pi-ai/compat";
-import registerPromptSidequest, { buildEnhancementInstruction, resolveStreamFn } from "./index.ts";
+import { buildEnhancementInstruction } from "./instruction.ts";
+import { enhancementOverlay } from "./index.ts";
 
-test("routes extension-registered providers (commandcode) to their own streamSimple", () => {
-  const providerStream = () => { throw new Error("registered stream invoked"); };
-  const ctx = {
-    modelRegistry: {
-      getRegisteredProviderConfig: (provider) =>
-        provider === "commandcode" ? { api: "commandcode-custom", streamSimple: providerStream } : undefined,
-      getRegisteredNativeProvider: () => undefined,
-    },
+test("comparison redraws on progress without a cosmetic timer", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let component, listener, renders = 0, unsubscribed = false;
+  const operation = {
+    capture: { model: { id: "test-model" }, reasoning: "off" },
+    progress: { thinking: "", text: "" },
+    subscribe(callback) { listener = callback; callback(this); return () => { unsubscribed = true; }; },
   };
-  assert.equal(resolveStreamFn(ctx, { provider: "commandcode" }), providerStream);
-});
-
-test("routes native-registered providers to their streamSimple", () => {
-  const nativeStream = () => {};
-  const ctx = {
-    modelRegistry: {
-      getRegisteredProviderConfig: () => undefined,
-      getRegisteredNativeProvider: () => ({ streamSimple: nativeStream }),
-    },
-  };
-  assert.equal(resolveStreamFn(ctx, { provider: "opencode-go" }), nativeStream);
-});
-
-test("keeps builtin providers on compat streamSimple (no regression)", () => {
-  const ctx = {
-    modelRegistry: {
-      getRegisteredProviderConfig: () => undefined,
-      getRegisteredNativeProvider: () => undefined,
-    },
-  };
-  assert.equal(resolveStreamFn(ctx, { provider: "opencode-go" }), streamSimple);
-});
-
-test("registers the experimental command, provider hook, and safe shortcuts", () => {
-  const events = [];
-  const commands = [];
-  const shortcuts = [];
-  registerPromptSidequest({
-    on(name) { events.push(name); },
-    registerCommand(name) { commands.push(name); },
-    registerShortcut(name) { shortcuts.push(name); },
-  });
-  assert.deepEqual(events, ["session_start", "before_provider_request"]);
-  assert.deepEqual(commands, ["prompt-sidequest"]);
-  assert.deepEqual(shortcuts, ["ctrl+shift+e", "ctrl+alt+e", "ctrl+shift+q", "ctrl+shift+z"]);
-  assert.ok(!shortcuts.includes("ctrl+e"));
+  const tui = { terminal: { rows: 40, columns: 100 }, requestRender() { renders++; } };
+  const theme = { fg: (_role, text) => text, bold: text => text };
+  const ctx = { ui: { custom(factory) { component = factory(tui, theme, {}, () => {}); return Promise.resolve({}); } } };
+  await enhancementOverlay("Original draft", ctx, {}, { owns: () => false }, () => operation);
+  const initialRenders = renders;
+  assert.match(component.render(100).join("\n"), /… enhancing/);
+  t.mock.timers.tick(800);
+  assert.equal(renders, initialRenders, "waiting alone must not redraw the transcript");
+  operation.progress.thinking = "New progress";
+  listener(operation);
+  assert.ok(renders > initialRenders, "real progress must request a redraw");
+  assert.match(component.render(100).join("\n"), /New progress/);
+  operation.outcome = { ok: true, text: "New candidate", usage: { cacheRead: 0 } };
+  listener(operation);
+  assert.match(component.render(100).join("\n"), /New candidate/);
+  component.dispose();
+  assert.equal(unsubscribed, true);
+  const disposedRenders = renders;
+  listener(operation);
+  assert.equal(renders, disposedRenders, "disposed overlays ignore late updates");
 });
 
 test("enhancement instruction carries the intent-preservation and safe-expansion contract", () => {
@@ -62,6 +44,8 @@ test("enhancement instruction carries the intent-preservation and safe-expansion
   assert.match(instruction, /smallest focused check needed to verify it/);
   assert.match(instruction, /prevent a predictable execution error without changing the requested outcome/);
   assert.match(instruction, /Remove anything speculative, disproportionate, ceremonial, or likely to become work of its own/);
+  assert.match(instruction, /Preserve exploratory uncertainty and tentative hypotheses/);
+  assert.match(instruction, /keep it framed as a hypothesis for the agent to verify first/);
   assert.match(instruction, /\[\[REWRITE\]\] and \[\[\/REWRITE\]\]/);
   assert.match(instruction, /fix this bug/);
 });

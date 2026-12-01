@@ -30,6 +30,31 @@ test("oversized xsearch synthesis is omitted as one record without dropping cita
   assert.equal(decoded.omittedRecords, 1);
 });
 
+test("xsearch multi-citation GCF emits exactly one synthesis record and keeps distinct localized excerpts", () => {
+  const fullSynthesis = "- @alice shipped SSE.\n- @bob added backoff.";
+  const xsearch = { model: "grok-4-1-fast-non-reasoning", usage: { totalTokens: 200, xSearchCalls: 1 }, synthesis: fullSynthesis };
+  const localized = [
+    { title: "X post (@alice)", url: "https://x.com/alice/status/1", snippet: "- @alice shipped SSE.", sourceType: "social", xsearch },
+    { title: "X post (@bob)", url: "https://x.com/bob/status/2", snippet: "- @bob added backoff.", sourceType: "social" },
+  ];
+  const decodedLocalized = decodeGeneric(formatSearch(localized, 12_000));
+  assert.equal(decodedLocalized.records.filter((r) => r.recordType === "xsearch-synthesis").length, 1);
+  const syn = decodedLocalized.records.find((r) => r.recordType === "xsearch-synthesis");
+  assert.equal(syn.text, fullSynthesis);
+  assert.equal(syn.xsearch.synthesis, undefined, "synthesis text must not be duplicated inside nested xsearch envelope");
+  assert.equal(decodedLocalized.records[0].snippet, "- @alice shipped SSE.");
+  assert.equal(decodedLocalized.records[1].snippet, "- @bob added backoff.");
+
+  const pointerDeduped = [
+    { title: "X source 1", url: "https://x.com/i/status/1", snippet: fullSynthesis, sourceType: "social", xsearch },
+    { title: "X source 2", url: "https://x.com/i/status/2", snippet: "Cited in synthesis (lead #1)", sourceType: "social" },
+  ];
+  const decodedPointers = decodeGeneric(formatSearch(pointerDeduped, 12_000));
+  assert.equal(decodedPointers.records.filter((r) => r.recordType === "xsearch-synthesis").length, 1);
+  assert.equal(decodedPointers.records[0].snippet, undefined);
+  assert.equal(decodedPointers.records[1].snippet, undefined);
+});
+
 test("GCF model output round-trips nested provider data and truncates only whole records", () => {
   const records = Array.from({ length: 6 }, (_, index) => ({ index, body: `row-${index}:` + "x".repeat(180), nested: { ok: true, values: [index, index + 1] } }));
   const content = encodeGcfRecords(records, { maxChars: 650, comments: ["lead-only"], metadata: { provider: "fixture" } });

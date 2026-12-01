@@ -8,12 +8,14 @@
 // site or the /test subtree; * is one path segment, ** is recursive (depth capped);
 // brackets are optional around a single include glob; -[excl] adds exclusions.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { redactUrl, writeCache, writeCrawlManifest } from "./fetch-cache.ts";
+import { MAX_CRAWL_BYTES, readCachePath, redactUrl, writeCache, writeCrawlManifest } from "./fetch-cache.ts";
 import { parseLlmOutput, runWebclaw, splitCrawlPages, type SpawnWebclaw, type SpawnOptions } from "./webclaw-spawn.ts";
 import { rankSnippets, snippetBlockText } from "./section-rank.ts";
 import { assertAllowedDestination, type DestinationPolicy } from "./destination-policy.ts";
 
 export const CRAWL_JOB_TIMEOUT_MS = 120_000;
+export const MAX_RETAINED_CRAWL_BYTES = 32 * 1024 * 1024;
+export const MAX_RETAINED_CRAWL_JOBS = 8;
 export const CRAWL_RANK_TOP_N = 2; // per crawled page (schema v2 hierarchy: single 5 / multi 3 / crawl 2)
 export const MAX_RECURSIVE_DEPTH = 25;
 
@@ -36,7 +38,8 @@ export interface LlmAnswerJobManager {
   fail(job: LlmAnswerJob, error: string): void;
   get(id: string): LlmAnswerJob | undefined;
   wait(job: LlmAnswerJob, seconds: number): Promise<void>;
-  drainCompletions(): LlmAnswerJob[];
+  pendingCompletions(): LlmAnswerJob[];
+  acknowledge(ids: string[]): void;
   stopAll(): void;
 }
 export function createLlmAnswerJobManager(pi: ExtensionAPI): LlmAnswerJobManager {
@@ -64,16 +67,11 @@ export function createLlmAnswerJobManager(pi: ExtensionAPI): LlmAnswerJobManager
     controllers.delete(job.id);
     unreported.add(job.id);
   }
-  function get(id: string): LlmAnswerJob | undefined {
-    const job = jobs.get(id);
-    if (job) unreported.delete(job.id);
-    return job;
+  function get(id: string): LlmAnswerJob | undefined { return jobs.get(id); }
+  function pendingCompletions(): LlmAnswerJob[] {
+    return [...unreported].map((id) => jobs.get(id)).filter((job): job is LlmAnswerJob => Boolean(job));
   }
-  function drainCompletions(): LlmAnswerJob[] {
-    const done = [...unreported].map((id) => jobs.get(id)).filter((job): job is LlmAnswerJob => Boolean(job));
-    unreported.clear();
-    return done;
-  }
+  function acknowledge(ids: string[]): void { for (const id of ids) unreported.delete(id); }
   async function wait(job: LlmAnswerJob, seconds: number): Promise<void> {
     const until = Date.now() + seconds * 1000;
     while (job.status === "running" && Date.now() < until) await delay(200);
@@ -90,7 +88,7 @@ export function createLlmAnswerJobManager(pi: ExtensionAPI): LlmAnswerJobManager
     findRunning: (summaryPath) => running.get(summaryPath),
     complete: (job) => finish(job, "completed"),
     fail: (job, error) => finish(job, "failed", error),
-    get, wait, drainCompletions, stopAll,
+    get, wait, pendingCompletions, acknowledge, stopAll,
   };
 }
 
@@ -110,7 +108,9 @@ export interface CrawlPage {
   description?: string;
   estimatedTokens: number;
   path: string;
-  body?: string; // raw llm body kept in memory so poll-time ranking needs no disk read
+  body?: string; // bounded in-memory original; fallback verifies the same snapshot from cache
+  contentHash: string;
+  bodyStartLine: number;
 }
 export interface CrawlJob {
   id: string;
@@ -123,13 +123,15 @@ export interface CrawlJob {
   terms?: string;
   error?: string;
   note?: string;
+  partial?: boolean;
 }
 export interface CrawlJobManager {
   start(request: CrawlRequest): CrawlJob;
   get(id: string): CrawlJob | undefined;
   wait(job: CrawlJob, seconds: number): Promise<void>;
-  /** Completed jobs not yet reported; the next web_fetch call of any kind surfaces them. */
-  drainCompletions(): CrawlJob[];
+  /** Read-only snapshot; acknowledge only IDs included in a returned result. */
+  pendingCompletions(): CrawlJob[];
+  acknowledge(ids: string[]): void;
   stopAll(): void;
 }
 
@@ -246,21 +248,27 @@ export function formatCrawlJob(job: CrawlJob, terms?: string): string {
   if (!job.pages?.length) return `${head} · 0 page(s)${job.note ? ` — ${job.note}` : ""}`;
   const query = terms ?? job.terms;
   if (!query) {
-    const lines = [`crawl:${job.id} [completed] ${elapsed}s · ${job.pages.length} page(s)${job.note ? ` — ${job.note}` : ""}`, ...job.pages.map(pageLine)];
+    const lines = [`crawl:${job.id} [${job.partial ? "completed; partial" : "completed"}] ${elapsed}s · ${job.pages.length} page(s)${job.note ? ` — ${job.note}` : ""}`, ...job.pages.map(pageLine)];
     if (job.manifestPath) lines.push(`Manifest: ${job.manifestPath}`);
     return lines.join("\n");
   }
-  const ranked = job.pages
-    .map((page) => ({ page, rank: page.body ? rankSnippets(page.body, query, CRAWL_RANK_TOP_N) : undefined }))
-    .filter((entry): entry is { page: CrawlPage; rank: NonNullable<ReturnType<typeof rankSnippets>> } => Boolean(entry.rank));
-  const matched = ranked.filter((entry) => !entry.rank.notFound).sort((a, b) => b.rank.topScore - a.rank.topScore);
-  const noMatch = ranked.filter((entry) => entry.rank.notFound);
-  const lines = [`crawl:${job.id} [completed] ${elapsed}s · ${job.pages.length} page(s) · ${matched.length} matched · ${noMatch.length} no quality match · query "${query}"${job.note ? ` — ${job.note}` : ""}`];
-  for (const { page, rank } of matched) {
+  const ranked = job.pages.map(page => {
+    // Read once and rank those same bytes. A refreshed mutable cache path cannot substitute a new page.
+    const cached = page.body === undefined ? readCachePath(page.path) : undefined;
+    const body = page.body ?? (cached?.meta.contentHash === page.contentHash ? cached.body : undefined);
+    const offset = page.body === undefined && cached ? cached.bodyStartLine - 1 : page.bodyStartLine - 1;
+    return { page, offset, rank: body === undefined ? undefined : rankSnippets(body, query, CRAWL_RANK_TOP_N) };
+  });
+  const matched = ranked.filter(entry => entry.rank && !entry.rank.notFound).sort((a, b) => b.rank!.topScore - a.rank!.topScore);
+  const noMatch = ranked.filter(entry => entry.rank?.notFound);
+  const unavailable = ranked.filter(entry => !entry.rank);
+  const lines = [`crawl:${job.id} [${job.partial ? "completed; partial" : "completed"}] ${elapsed}s · ${job.pages.length} page(s) · ${matched.length} matched · ${noMatch.length} no quality match · ${unavailable.length} original unavailable · query "${query}"${job.note ? ` — ${job.note}` : ""}`];
+  for (const { page, rank, offset } of matched) {
     lines.push(`## ${pageLine(page)}`);
-    for (const snippet of rank.snippets) lines.push(snippetBlockText(snippet, 0));
+    for (const snippet of rank!.snippets) lines.push(snippetBlockText(snippet, offset));
   }
-  for (const { page } of noMatch) lines.push(`- ${pageLine(page)} — no quality match; read or grep the file`);
+  for (const { page } of noMatch) lines.push(`- ${pageLine(page)} — no quality match in original snapshot`);
+  for (const { page } of unavailable) lines.push(`- ${pageLine(page)} — original content unavailable (evicted and cache changed or missing); fetch again for a new observation`);
   if (job.manifestPath) lines.push(`Manifest: ${job.manifestPath}`);
   return lines.join("\n");
 }
@@ -272,6 +280,20 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
   const controllers = new Map<string, AbortController>();
   let counter = 0;
   let stopped = false;
+
+  function trimCompletedBodies(): void {
+    let bytes = 0;
+    let count = 0;
+    // Keep the newest completed snapshots within both budgets. Completion records remain reportable.
+    for (const job of [...jobs.values()].reverse()) {
+      if (job.status !== "completed" || !job.pages) continue;
+      const size = job.pages.reduce((sum, page) => sum + (page.body === undefined ? 0 : Buffer.byteLength(page.body)), 0);
+      if (!size) continue;
+      if (count >= MAX_RETAINED_CRAWL_JOBS || bytes + size > MAX_RETAINED_CRAWL_BYTES) {
+        for (const page of job.pages) delete page.body;
+      } else { count++; bytes += size; }
+    }
+  }
 
   function start(request: CrawlRequest): CrawlJob {
     const key = JSON.stringify([request.root, request.seed, request.include, request.exclude, request.depth, request.maxPages]);
@@ -286,7 +308,7 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
     const args = [request.seed, "--crawl", "--depth", String(request.depth), "--max-pages", String(request.maxPages), "--sitemap", "--concurrency", "5", "--delay", "100", "-f", "llm"];
     if (include.length) args.push("--include-paths", include.join(","));
     if (request.exclude.length) args.push("--exclude-paths", request.exclude.map((raw) => (raw.startsWith("/") ? raw : `/${raw}`)).join(","));
-    const options: SpawnOptions = { timeoutMs: CRAWL_JOB_TIMEOUT_MS, signal: controller.signal, destination: { url: request.seed, policy: request.destinationPolicy } };
+    const options: SpawnOptions = { timeoutMs: CRAWL_JOB_TIMEOUT_MS, maxOutputBytes: MAX_CRAWL_BYTES, signal: controller.signal, destination: { url: request.seed, policy: request.destinationPolicy } };
     void (async () => {
       try {
         const result = await spawn(args, options);
@@ -295,7 +317,15 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
         const pages: CrawlPage[] = [];
         const seen = new Set<string>();
         let rejected = 0;
-        for (const page of splitCrawlPages(String(result.stdout ?? ""))) {
+        const raw = String(result.stdout ?? "");
+        const overBudget = Buffer.byteLength(raw) > MAX_CRAWL_BYTES;
+        const outputTruncated = result.outputTruncated || overBudget;
+        const outputIncomplete = outputTruncated || result.outputIncomplete || !result.ok;
+        const bounded = overBudget ? Buffer.from(raw).subarray(0, MAX_CRAWL_BYTES).toString("utf8") : raw;
+        const completePages = splitCrawlPages(bounded);
+        // A killed/truncated final page is not a complete snapshot. Earlier delimiter-closed pages survive.
+        if (outputIncomplete) completePages.pop();
+        for (const page of completePages) {
           const { header, body } = parseLlmOutput(page);
           if (!header.url) { rejected += 1; continue; }
           const candidate = crawlPageInScope(header.url, request);
@@ -309,12 +339,12 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
           seen.add(url);
           if (pages.length >= request.maxPages) { rejected += 1; continue; }
           const entry = writeCache({ canonicalUrl: scoped.href, sourceUrl: scoped.href, provider: "webclaw", fetchMode: "crawl", extract: "llm", title: header.title ?? scoped.href, body, crawlSeed: request.seed, description: header.description, author: header.author, language: header.language, wordCount: header.wordCount }, request.root);
-          pages.push({ url, title: entry.meta.title, description: header.description, estimatedTokens: entry.meta.estimatedTokens, path: entry.path, body });
+          pages.push({ url, title: entry.meta.title, description: header.description, estimatedTokens: entry.meta.estimatedTokens, path: entry.path, body, contentHash: entry.meta.contentHash, bodyStartLine: entry.bodyStartLine });
         }
-        if (!result.ok && !pages.length) {
+        if (outputIncomplete && !pages.length) {
           job.status = "failed";
           job.finishedAt = Date.now();
-          job.error = stderr || `webclaw crawl exited ${String(result.code)}`;
+          job.error = outputTruncated ? `Crawl output exceeded ${MAX_CRAWL_BYTES} bytes; no complete page retained` : `${stderr || `webclaw crawl exited ${String(result.code)}`}; incomplete final page discarded; no complete page retained`;
           unreported.add(job.id);
           return;
         }
@@ -324,16 +354,19 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
         job.pages = pages;
         job.manifestPath = writeCrawlManifest(seedUrl.host, manifestIdentity, {
           seed: redactUrl(request.seed), created: new Date().toISOString(),
-          entries: pages.map((page) => ({ url: page.url, title: page.title, description: page.description, path: page.path, estimated_tokens: page.estimatedTokens })),
+          entries: pages.map((page) => ({ url: page.url, title: page.title, description: page.description, path: page.path, estimated_tokens: page.estimatedTokens, content_hash: page.contentHash })),
           totals: { pages: pages.length },
         }, request.root);
         const notes = [
+          ...(outputTruncated ? [`output byte budget reached (${MAX_CRAWL_BYTES}); incomplete final page discarded`] : outputIncomplete ? ["output interrupted; incomplete final page discarded"] : []),
           ...(!result.ok ? [`partial: webclaw exited ${String(result.code)}; ${pages.length} page(s) parsed — ${stderr.split("\n")[0] ?? "stderr empty"}`] : []),
           ...(rejected ? [`${rejected} off-scope, malformed, over-cap, or headerless page(s) rejected locally`] : []),
         ];
         if (notes.length) job.note = notes.join("; ");
+        job.partial = Boolean(outputIncomplete || rejected);
         job.status = "completed";
         job.finishedAt = Date.now();
+        trimCompletedBodies();
         unreported.add(job.id);
       } catch (error) {
         if (job.status === "cancelled") return;
@@ -349,17 +382,12 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
     return job;
   }
 
-  function get(id: string): CrawlJob | undefined {
-    const job = jobs.get(id);
-    if (job) unreported.delete(job.id);
-    return job;
-  }
+  function get(id: string): CrawlJob | undefined { return jobs.get(id); }
 
-  function drainCompletions(): CrawlJob[] {
-    const done = [...unreported].map((id) => jobs.get(id)).filter((job): job is CrawlJob => Boolean(job));
-    unreported.clear();
-    return done;
+  function pendingCompletions(): CrawlJob[] {
+    return [...unreported].map((id) => jobs.get(id)).filter((job): job is CrawlJob => Boolean(job));
   }
+  function acknowledge(ids: string[]): void { for (const id of ids) unreported.delete(id); }
 
   async function wait(job: CrawlJob, seconds: number): Promise<void> {
     const until = Date.now() + seconds * 1000;
@@ -377,5 +405,5 @@ export function createCrawlJobManager(pi: ExtensionAPI, spawn: SpawnWebclaw = ru
   }
 
   pi.on?.("session_shutdown", stopAll);
-  return { start, get, wait, drainCompletions, stopAll };
+  return { start, get, wait, pendingCompletions, acknowledge, stopAll };
 }

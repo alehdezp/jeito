@@ -8,16 +8,22 @@ import { renderRead } from "../src/core/read-renderer.ts";
 
 const TAG_RE = /^\[(.+)#([0-9A-F]{4,})\]/m;
 
-test("directory read refuses and points to ls", async () => {
+test("directory read returns a compact orientation map for bare dirs and refuses explicit selectors", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "dir-read-1-"));
   const dir = join(cwd, "overview");
   await mkdir(dir);
   await writeFile(join(dir, "index.ts"), "export const value = 1\n");
 
+  const map = await renderRead({ cwd, path: dir });
+  assert.equal(map.tag, undefined, "directory map must not mint an edit hash");
+  assert.equal(map.complete, true);
+  assert.match(map.text, /index\.ts \(1L ·/);
+  assert.ok(map.text.split("\n").length < 40);
+
   await assert.rejects(
-    () => renderRead({ cwd, path: dir }),
+    () => renderRead({ cwd, path: `${dir}::value` }),
     /is a directory\. Use ls for directory listing\./,
-    "directory read must refuse with a clear error pointing to ls",
+    "directory read with explicit selector must still refuse",
   );
 });
 

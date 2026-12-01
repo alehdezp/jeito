@@ -14,6 +14,7 @@ import { createPiPackagesAdapter } from "../src/adapters/pi-packages.ts";
 import { createSerperAdapter } from "../src/adapters/serper.ts";
 import { createSkillsMpAdapter } from "../src/adapters/skillsmp.ts";
 import { createTavilyAdapter } from "../src/adapters/tavily.ts";
+import { createTinyFishAdapter } from "../src/adapters/tinyfish.ts";
 import { createXSearchAdapter } from "../src/adapters/xsearch.ts";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { AdapterRegistry } from "../src/registry.ts";
@@ -23,7 +24,7 @@ import {
   scanShellEnvPresence, shellDescriptor, updateSecretFile, writeConfigAtomic,
 } from "../src/provider-control.ts";
 
-const ENV_NAMES = ["SERPER_API_KEY", "EXA_API_KEY", "TAVILY_API_KEY", "LINKUP_API_KEY", "XAI_API_KEY", "CONTEXT7_API_KEY", "SKILLSMP_API_KEY"];
+const ENV_NAMES = ["TINYFISH_API_KEY", "SERPER_API_KEY", "EXA_API_KEY", "TAVILY_API_KEY", "LINKUP_API_KEY", "XAI_API_KEY", "CONTEXT7_API_KEY", "SKILLSMP_API_KEY"];
 
 // Runs fn with the provider env vars cleared (then optionally set per `set`), restoring after.
 function withCleanEnv(set, fn) {
@@ -39,6 +40,7 @@ function withCleanEnv(set, fn) {
 
 function makeRegistry() {
   return new AdapterRegistry([
+    createTinyFishAdapter(),
     createSerperAdapter(), createExaAdapter(), createTavilyAdapter(), createLinkupAdapter(), createXSearchAdapter(),
     createWebclawAdapter({ responseBytes: 5_000_000 }), createContext7Adapter(), createSkillsMpAdapter(), createPiPackagesAdapter(),
   ]);
@@ -113,7 +115,7 @@ test("opening /web-setup makes zero network calls and reports local credential s
     // Local status classification under a clean env: no provider reports a credential present.
     withCleanEnv({}, () => {
       const lines = buildStatusLines(makeRegistry(), structuredClone(DEFAULT_CONFIG));
-      assert.equal(lines.length, 9);
+      assert.equal(lines.length, 10);
       assert.ok(lines.every((line) => /credential missing|works anonymously|local, no account/.test(line)));
     });
   } finally {
@@ -123,6 +125,9 @@ test("opening /web-setup makes zero network calls and reports local credential s
 
 test("the catalog exposes exact grounded routes, local no-account providers, and only applicable actions", async () => {
   const urls = Object.fromEntries(PROVIDER_PAGES.flatMap((entry) => entry.pages.map((page) => [`${entry.id}:${page.label}`, page.url])));
+  assert.equal(urls["tinyfish:Dashboard"], "https://agent.tinyfish.ai/");
+  assert.equal(urls["tinyfish:API keys"], "https://agent.tinyfish.ai/api-keys");
+  assert.equal(urls["tinyfish:Docs"], "https://docs.tinyfish.ai/search-api");
   assert.equal(urls["serper:Dashboard"], "https://serper.dev/dashboard");
   assert.equal(urls["serper:API keys"], "https://serper.dev/api-keys");
   assert.equal(urls["serper:Billing"], "https://serper.dev/billing");
@@ -634,7 +639,7 @@ test("zsh: loader-backed write creates 0600 secret + 0700 dir, adds guarded idem
 
 test("liveness: one direct call, classified failure, missing credential, cancellation, no automatic dispatch", async () => {
   // Probe table: exactly one per provider, search count=1, native fetch, lookups limit=1.
-  assert.equal(Object.keys(LIVENESS_PROBES).length, 9);
+  assert.equal(Object.keys(LIVENESS_PROBES).length, 10);
   for (const [provider, probe] of Object.entries(LIVENESS_PROBES)) {
     assert.ok(["search", "fetch", "lookup"].includes(probe.operation), `${provider} operation`);
     if (probe.operation === "search") assert.equal(probe.intent.count, 1, `${provider} search count`);
@@ -642,6 +647,15 @@ test("liveness: one direct call, classified failure, missing credential, cancell
   }
   assert.equal(LIVENESS_PROBES.context7.intent.context7.mode, "resolve");
   assert.equal(LIVENESS_PROBES.context7.intent.library, "react");
+  const tinyfishConfig = structuredClone(DEFAULT_CONFIG);
+  tinyfishConfig.providers.tinyfish.apiKey = "test-tinyfish-key";
+  let tinyfishCalls = 0;
+  const tinyfishRegistry = new AdapterRegistry([createTinyFishAdapter(async () => {
+    tinyfishCalls += 1;
+    return Response.json({ results: [{ title: "lead", url: "https://example.com" }] });
+  })]);
+  assert.equal((await runLivenessProbe("tinyfish", tinyfishRegistry, tinyfishConfig)).ok, true);
+  assert.equal(tinyfishCalls, 1);
 
   const config = structuredClone(DEFAULT_CONFIG);
   config.providers.serper.apiKey = "test-serper-key";
@@ -679,6 +693,18 @@ test("liveness: one direct call, classified failure, missing credential, cancell
   assert.equal(missing.ok, false);
   assert.equal(missing.failureClass, "missing_credential");
   assert.equal(fetchCalls, 0);
+
+  // Disabled policy precedes credential handling even for providers that allow anonymous calls.
+  const disabledConfig = structuredClone(config);
+  disabledConfig.providers.serper.enabled = false;
+  disabledConfig.providers.context7.enabled = false;
+  const disabledRegistry = new AdapterRegistry([createSerperAdapter(mockFetch), createContext7Adapter(mockFetch)]);
+  for (const provider of ["serper", "context7"]) {
+    const blocked = await runLivenessProbe(provider, disabledRegistry, disabledConfig);
+    assert.equal(blocked.failureClass, "policy");
+    assert.equal(blocked.ok, false);
+    assert.equal(fetchCalls, 0);
+  }
 
   // Cancellation: aborted signal → aborted, zero calls.
   fetchCalls = 0;

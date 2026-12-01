@@ -7,6 +7,7 @@ import { createPiPackagesAdapter } from "./src/adapters/pi-packages.ts";
 import { createSerperAdapter } from "./src/adapters/serper.ts";
 import { createSkillsMpAdapter } from "./src/adapters/skillsmp.ts";
 import { createTavilyAdapter } from "./src/adapters/tavily.ts";
+import { createTinyFishAdapter } from "./src/adapters/tinyfish.ts";
 import { createXSearchAdapter } from "./src/adapters/xsearch.ts";
 import { loadConfig } from "./src/config.ts";
 import { registerWebDoctor } from "./src/doctor.ts";
@@ -22,14 +23,18 @@ import { registerWebSearchSpecialists } from "./src/tools/web-search-specialists
 
 export default function jeitoWeb(pi: ExtensionAPI): void {
   const config = loadConfig();
+  const tinyfish = createTinyFishAdapter();
+  const exa = createExaAdapter();
+  const tavily = createTavilyAdapter();
+  const xsearch = createXSearchAdapter();
   const registry = new AdapterRegistry([
-    createSerperAdapter(), createExaAdapter(), createTavilyAdapter(), createLinkupAdapter(), createXSearchAdapter(),
+    tinyfish, createSerperAdapter(), exa, tavily, createLinkupAdapter(), xsearch,
     createWebclawAdapter({ timeoutMs: config.limits.timeoutMs, responseBytes: config.limits.responseBytes, destinationPolicy: config.network }), createContext7Adapter(), createSkillsMpAdapter(), createPiPackagesAdapter(),
   ]);
   registerWebDoctor(pi, registry);
   registerWebSetup(pi, registry);
   registerWebAnswer(pi, registry);
-  registerWebSearch(pi, registry);
+  registerWebSearch(pi, { tinyfish, exa, tavily, xsearch });
   registerWebFetch(pi, registry);
   registerWebLookup(pi, registry);
   registerContext7(pi, registry);

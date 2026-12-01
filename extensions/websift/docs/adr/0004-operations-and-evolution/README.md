@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 4 — Operations and evolution"
 description: "Master ADR for setup and diagnosis, provider provenance and drift handling, vendored inspection source, installation, migration, and rollback."
@@ -11,13 +12,14 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Setup, diagnosis, provenance, evolution, installation, and rollback boundaries"
 audience: contributor
 parent: docs/adr/README.md
 children: [docs/adr/0004-operations-and-evolution/0001-setup-doctor-maintenance.md, docs/adr/0004-operations-and-evolution/0002-provenance-and-upkeep.md, docs/adr/0004-operations-and-evolution/0003-vendoring-evolution-install.md]
 related: [docs/upstreams/README.md, THIRD_PARTY_NOTICES.md, AGENTS.md]
 ---
+-->
 
 # ADR 4 — Operations and evolution
 

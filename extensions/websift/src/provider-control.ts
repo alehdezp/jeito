@@ -16,7 +16,7 @@ import { CURSOR_MARKER, Input, sliceByColumn, truncateToWidth } from "@earendil-
 import { parseDocument } from "yaml";
 import { linkupGetBalance } from "./adapters/linkup.ts";
 import { tavilyGetUsage } from "./adapters/tavily.ts";
-import { credentialStatus, getAgentDir, loadConfig, resolveCredential, type CredentialStatus, type WebConfig } from "./config.ts";
+import { credentialStatus, getAgentDir, loadConfig, providerEnabled, resolveCredential, type CredentialStatus, type WebConfig } from "./config.ts";
 import { ProviderError, redactCredential } from "./failures.ts";
 import type { AdapterRegistry } from "./registry.ts";
 import type { FailureClass, Intent, OpContext, Operation, SearchIntent, TavilyUsageResponse } from "./types.ts";
@@ -35,6 +35,11 @@ export interface ProviderPage { label: string; url: string }
 export interface ProviderCatalogEntry { id: string; label: string; pages: ProviderPage[]; local?: boolean }
 
 export const PROVIDER_PAGES: ProviderCatalogEntry[] = [
+  { id: "tinyfish", label: "TinyFish", pages: [
+    { label: "Dashboard", url: "https://agent.tinyfish.ai/" },
+    { label: "API keys", url: "https://agent.tinyfish.ai/api-keys" },
+    { label: "Docs", url: "https://docs.tinyfish.ai/search-api" },
+  ] },
   { id: "serper", label: "Serper", pages: [
     { label: "Dashboard", url: "https://serper.dev/dashboard" },
     { label: "API keys", url: "https://serper.dev/api-keys" },
@@ -562,6 +567,7 @@ function searchProbe(kind: SearchIntent["kind"]): SearchIntent {
 // One minimal contract-valid probe per provider: search count=1 (xsearch social; Linkup fast),
 // native fetch of one stable URL, Context7 resolve, SkillsMP/Pi Packages lookup limit=1.
 export const LIVENESS_PROBES: Record<string, LivenessProbe> = {
+  tinyfish: { operation: "search", description: "Search API (one request, at most 1 retained lead; no bundled fetch)", intent: searchProbe("general") },
   serper: { operation: "search", description: "search (count=1)", intent: searchProbe("general") },
   exa: { operation: "search", description: "search (count=1)", intent: searchProbe("general") },
   tavily: { operation: "search", description: "search (count=1)", intent: searchProbe("general") },
@@ -581,6 +587,7 @@ export async function runLivenessProbe(providerId: string, registry: AdapterRegi
   const adapter = registry.get(providerId);
   if (!probe || !adapter) return { provider: providerId, operation: "search", ok: false, failureClass: "policy", durationMs: 0 };
   if (signal?.aborted) return { provider: providerId, operation: probe.operation, ok: false, failureClass: "aborted", durationMs: 0 };
+  if (!providerEnabled(providerId, config)) return { provider: providerId, operation: probe.operation, ok: false, failureClass: "policy", durationMs: 0 };
   const credential = resolveCredential(providerId, config);
   if ((adapter.capability.credentials.length ?? 0) > 0 && !credential) {
     return { provider: providerId, operation: probe.operation, ok: false, failureClass: "missing_credential", durationMs: 0 };

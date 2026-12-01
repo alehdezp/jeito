@@ -1,39 +1,78 @@
+<!--
+---
+title: "jeito: a coding harness that can show its work"
+description: "Why I built a Pi extension suite around source evidence, careful edits, controlled context and recoverable execution."
+tags: [jeito, pi, extensions, agent-harness]
+created: 2026-07-26
+status: pre-release
+owns: "The public entry point and extension router"
+audience: mixed
+related: [docs/README.md, docs/getting-started.md, docs/recommendations.md, CONTRIBUTING.md, SECURITY.md]
+updated: "2026-12-01"
+---
+-->
+
 # jeito
 
-jeito is a [Pi coding agent](https://pi.dev/) harness built on one claim: the quality of an agent's work cannot exceed the quality of the context it works from, and context quality is an engineering surface with its own design. The conventional agent-harness default spends context for throughput: full tool inventory from the first turn, retrieval answered as completely as possible, edits applied on the strength of a plausible patch. jeito refuses each default where correctness depends on the difference. Capability is admitted when it earns its context. Evidence arrives bounded but continuable, with the authority of its source intact. An edit is authorized only by current source the agent has inspected.
+![jeito — evidence the next step can use.](docs/images/jeito-banner.svg)
 
-The design goal is decision quality under a context budget: fewer unsupported implementation choices, and a codebase that stays safe to change over months. Speed and token economy are accepted or refused per decision; they are never the objective in themselves. When a caller, a written contract or a conflicting result could change the implementation, the harness spends another question, because a confidently wrong change costs more than an extra turn. Focused tests verify individual delivery and edit contracts; improved agent outcomes, speed and patch quality are not measured claims.
+jeito is an evidence-first extension suite for the [Pi coding agent](https://pi.dev/), built and prebuilt first for **macOS Apple Silicon (`darwin-arm64`)** (with clean Rust source builds for Intel macOS and Linux). Instead of forcing models through raw `cat`/`sed`/`rg`/`bash` loops, jeito gives Pi nine connected tools: AST symbol `read` + call-graph `refs`, hash-verified atomic `edit` with Tree-sitter rollback and scoped `lsp_validate`, zero-key local BM25F `docs_search`, non-blocking LeanCTX `bash`/`jobs` with QuickJS/Node/Python `codemode`, cache-safe `tooltap`, multi-lane `websift`, indexed `@file` `fff-search`, `draft-lift`, `guidepin`, `stall-guard`, and `blocklist`.
 
-This is a source-only work in progress used in its author's setup, not a supported release. The public tree omits prebuilt native components and codeweave-pi's production Core payload; a clean-machine full-suite install has not been proven. [Documentation](docs/README.md) · [Installation notes](docs/getting-started.md) · [Distribution gaps](docs/publication-readiness.md).
+## One-Prompt Agent Setup on macOS
 
-![Animated jeito diagram: understand the task, choose relevant evidence, inspect its limits, then act and check. The sequence is illustrative.](docs/images/jeito-system-hero.gif)
+Paste this into your existing Pi, Claude Code, or Codex session to install and verify `jeito` on macOS without touching unrelated host config:
 
-## The idea behind each extension
+```text
+Clone https://github.com/alehdezp/jeito into ~/src/jeito (or pull if present), run `npm install --omit=dev`, ensure `~/.pi/agent/settings.json` has `"codemode": { "mode": "on" }` (back up first), register the suite with `pi install "$PWD"` (verifying no duplicate extension owners in `pi list`), run `node scripts/jeito-doctor.mjs`, and show me a preview before optionally applying `config/SYSTEM.md`, `config/APPEND_SYSTEM.md`, and `config/tool.yaml` via `/skill:jeito-setup`.
+```
 
-| Extension (read more) | The idea it defends |
+Prefer manual commands? See [installation](docs/getting-started.md) (`npm install --omit=dev && pi install "$PWD" && npm run doctor`).
+
+## Standalone Mode vs. Recommended Mac Power Kit
+
+- **Track 1 — Standalone Core (zero API keys, zero third-party companions):** All 9 first-party extensions work out of the box on stock Pi `>=1.5.0` (`1.7+` recommended) with **any** provider (Anthropic Claude, OpenAI GPT, Gemini, OpenRouter, local). `docs_search` runs local `node:sqlite` BM25F offline, `pi-nav` ships prebuilt for `darwin-arm64`, and optional companion capabilities stay cleanly out of the way when absent.
+- **Track 2 — Recommended Mac Power Kit:** Layer independent third-party companions whenever you want them — [`billion-context`](docs/recommendations.md#core-companion-stack-full-cofounder-experience) (long-horizon `compress` / `search_context`), **`ego-browser`** (live Chromium `ego.run` / `page.audit()` / `visualDiff` / `captureStrip`, detected dynamically with zero nerf), [`pi-herdr-agents`](docs/recommendations.md#orchestration-host-pick-your-environment) or T3 Code (multi-agent worktrees), optional `OPENROUTER_API_KEY` (fast `s1.{filter,rank,bool}` semantic triage), plus `@monotykamary/pi-retry`, `pi-cache-optimizer`, `pi-context-view`, and `egm-*`. See [third-party recommendations](docs/recommendations.md) and [two-repo architecture](docs/two-repo-architecture.md).
+
+## Long-Term Zero-Loss Updates & Safe Customization
+
+Host files under `~/.pi/agent/` remain yours across upstream upgrades:
+
+```bash
+git pull && npm install --omit=dev && node scripts/activate-live.mjs --apply --reconcile-append-system
+```
+
+- Put personal model routing, machine notes, or companion overlays inside `<!-- section: user:* -->` or `<!-- section: kit:* -->` blocks (modeled on [`config/user-sections.example.md`](config/user-sections.example.md)); `activate-live.mjs` and `guidepin` preserve every `user:*` and `kit:*` block verbatim with timestamped backups and rollback.
+- Inspect or edit prompt drift anytime inside Pi with `/prompt status`, `/prompt diff`, and `/prompt edit`.
+- Customize tool groups or model routing in `~/.pi/agent/tool.yaml` (or project-local `.pi/tool.yaml`). Unlisted Anthropic `claude-*` models and `gpt-*` auto-route to Pi's `native` deferral; `gemini-4^` stays on cache-safe `gateway`.
+
+## Understand the code before changing it
+
+[codeweave-pi](extensions/codeweave-pi/README.md) connects source, relationships and project documentation. Grep can investigate a behavior or inspect a known symbol; Read can expand the source the task needs.
+
+Edits require current source lines the agent has inspected, checked against the file's hash. Grep and Read can both supply those lines. A location or summary alone cannot. If the source changes before an edit, the tool checks the requested change again and reports what needs recovery.
+
+## Keep useful output available
+
+[Shell](extensions/shell/README.md) separates how long a command runs from how long the agent waits. Work can continue in the background, with a bounded preview and a captured log for later inspection. Select uncompressed capture before running commands whose exact output matters.
+
+[websift](extensions/websift/README.md) provides different ways to search, retrieve pages and investigate sources. Retrieved material stays available for a wider reading. Search snippets, generated answers and fetched source retain their different evidence status. Provider requirements and charges are explained alongside setup.
+
+[tooltap](extensions/tooltap/README.md) makes additional tools available through one stable `tools` control. Its gateway keeps tool declarations unchanged as additional tools become available within the same provider/API/model epoch, preserving an opportunity for provider cache reuse. Runtime capabilities determine which execution paths are available.
+
+## Shape the working session
+
+| Extension | What it contributes |
 | --- | --- |
-| [codeweave-pi](extensions/codeweave-pi/README.md) | Evidence keeps its authority class: a ranked lead, an exhaustive audit and a current source read make different claims, and an edit answers only to inspected source. |
-| [tooltap](extensions/tooltap/README.md) | Capability is separate from permission: a tool arrives when it earns its context without repricing the turns before it, and discoverability never executes. |
-| [shell](extensions/shell/README.md) | Process lifetime and agent attention are separate resources: long work runs on, its result stays recoverable, and the turn answers from what is known. |
-| [websift](extensions/websift/README.md) | A research claim is worth its source: pages stay saved and inspectable, and generated prose never stands in as evidence. |
-| [guidepin](extensions/guidepin/README.md) | Governing intent outlives plan churn: reminders resurface it for reassessment and can never speak as the user. |
-| [draft-lift](extensions/draft-lift/README.md) | The request belongs to the person: revision happens outside the coding conversation, and the agent receives only the wording they send. |
-| [fff search](extensions/fff-search/README.md) | Path knowledge from the person is signal, and ownership stays a question for evidence. |
-| [stall-guard](extensions/stall-guard/README.md) | A stalled transport and a deliberate stop are different events: recovery applies only to watchdog-tagged stalls after Pi settles. |
-| [context diagnostics](extensions/context-diagnostics/README.md) (standalone) | Diagnosis starts from the context the runtime assembled, not from what the configuration appears to promise. |
+| [Draft Lift](extensions/draft-lift/README.md) | Compare a rewritten request before sending it to the working conversation. |
+| [Guidepin](extensions/guidepin/README.md) | Append working reminders and supply the suite's goal-management skill. |
+| [FFF Search](extensions/fff-search/README.md) | Add indexed `@file` completion to Pi's editor. |
+| [Stall Guard](extensions/stall-guard/README.md) | Resume a still-current stalled turn tagged by a separately installed watchdog. |
+| [Blocklist](extensions/blocklist/README.md) | Refuse tool calls (`bash`, `edit`, `write`, web, and nested `codemode`) matching configured blocked URL fragments or terms. |
 
-Four extensions share one mechanism: the conversation is append-only, so a turn's context is spent once and everything kept out of it stays recoverable.
+[Context Diagnostics](extensions/context-diagnostics/README.md) is a separate development package for inspecting Pi-assembled state. Its captures can contain private conversation and tool data.
 
-![Mechanism diagram: earlier conversation turns stay byte-stable while tooltap's late tool contract, guidepin's reminder, shell's job preview and websift's focused passage land at the tail, and detail kept outside the turn stays recoverable. Static labels carry the full explanation.](docs/images/append-only-session.svg)
+## Explore the implementation
 
-## What the harness guarantees
+The [documentation index](docs/README.md) routes behavior and design questions to their owners. The [source-authority tests](extensions/codeweave-pi/tests/v3-live-source-authority.test.mjs), [Tooltap contract](extensions/tooltap/docs/contract.md) and [Websift design](extensions/websift/docs/DESIGN.md) show concrete behavior and its limits.
 
-The [versioned system prompt](config/APPEND_SYSTEM.md) states the working contract: frame the task before acting, separate observation from inference, return to current source before an edit. Behavioral instructions hold as far as the model follows them. The guarantees below are enforced rather than requested: a bounded result reports what it omits; an exhaustive audit that cannot account for every occurrence fails instead of degrading into a ranked sample; omitted detail stays reachable; an edit cannot touch source the agent has not inspected. Choosing the right question stays with the agent, and another turn spent checking is a cost the design accepts.
-
-The same discipline governs mutation: evidence keeps its authority class until the edit gate.
-
-![Mechanism diagram: current source and fail-closed exhaustive search carry authority while relationships, document sections and human path hints stay leads; both pass an edit gate requiring complete inspected lines and the file hash, after which matching targets land per file and changed targets return for review.](docs/images/authority-narrows.svg)
-
-## Trying jeito
-
-The public tree cannot prepare the full suite from a bare clone because codeweave-pi's production Core is absent. For a smaller experiment, the [installation guide](docs/getting-started.md#install-one-extension-from-a-checkout) explains how to prepare an eligible extension with npm before registering its local path with Pi. Do not register a separate copy beside the aggregate. Cloning does not apply the versioned system prompt or host tool settings; [jeito-setup](.agents/skills/jeito-setup/SKILL.md) previews those changes before applying them.
+Continue with [installation](docs/getting-started.md), [contribution](CONTRIBUTING.md) or [publication readiness](docs/publication-readiness.md). [Licenses and attribution](THIRD_PARTY_NOTICES.md) and the [security policy](SECURITY.md) describe the corresponding project boundaries.

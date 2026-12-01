@@ -3,7 +3,7 @@ title: "pi-nav upstream provenance and synchronization"
 description: "Pinned Tilth base, oh-my-pi reference, owned adaptations per phase, and the synchronization contract for the pi-nav Rust backend."
 tags: [pi-nav, upstream, provenance, tilth, oh-my-pi, synchronization]
 created: 2026-07-25
-updated: 2026-09-17
+updated: "2026-10-07 16Z"
 status: active
 owns: "pi-nav upstream provenance, adaptation record, and sync contract"
 audience: contributor
@@ -29,7 +29,15 @@ oh-my-pi code or crate.
 
 Prepared support now joins the existing live selection and source composition instead of replacing it with graph-ordered ranked cards. Preserve exact declaration/site/owner identities, distinct directed trace edges, non-call kinds and nullable positions when synchronizing; a node name, equal line number or stored confidence cannot reconstruct discarded evidence. `src/search/mod.rs::append_ranked_lanes` shares displayed source across roles while retaining their annotations. The current behavior and concrete owners live in [prepared connections retain live selection](ARCHITECTURE.md#prepared-connections-retain-live-selection); session redisplay and exhaustive matches remain separate.
 
-The unwired indexed-run reader is an owned adaptation in `src/search/prepared.rs`, not a donor query-engine port. `AnalysisIdentity` distinguishes G1 captures from supplied completed-run context; the two openers share stored-row/source projection while retaining distinct validation and metadata. Keep indexed relationships explicitly best effort and selected-source hashes as coordinate checks, not binding-currentness proof. Synchronization must not fabricate a G1 manifest for donor output or expose this seam through normal tools before storage/admission/readiness integration. `ARCHITECTURE.md#status` owns its current reachability limits.
+`src/search/mod.rs::format_fuzzy_cards` retains representative-before-breadth allocation but repeats a connection heading only when the last nonempty connection block belongs to another target. Preserve this adjacency condition when synchronizing: global once-per-target deduplication would misattribute interleaved A/B/A evidence. `fuzzy_connections_heading_tracks_adjacent_target_evidence` covers both contiguous and interleaved passes without changing evidence, source authority or continuation policy.
+
+`src/search/mod.rs::ranked_regions` reuses TS/JS declaration ancestry for bounded local-binding context; it does not widen the binding's identity or declaration header. Preserve this distinction when synchronizing. [Search seed identity and source evidence](ARCHITECTURE.md#search-seed-identity-and-source-evidence) owns the size, recovery and rendering limits.
+
+The indexed-run reader is an owned adaptation in `src/search/prepared.rs`, not a donor query-engine port. `AnalysisIdentity` distinguishes G1 captures from completed indexed-run context; the openers share stored-row/source projection while retaining distinct validation and metadata. Keep indexed relationships explicitly best effort and selected-source hashes as coordinate checks, not binding-currentness proof. Synchronization must not fabricate a G1 manifest for donor output or bypass the bridge's storage/admission/readiness checks. `ARCHITECTURE.md#status` owns current source wiring and activation limits.
+
+The reader's bounded `method-name-candidate` normalization and explicit unverified call/function-reference target qualifier are owned interpretation, not a donor binding guarantee. Preserve site classification, target candidate meaning and projection topology through the TypeScript adapter; never promote unknown or sole-name resolution to verified dispatch during synchronization. [Prepared connections retain live selection](ARCHITECTURE.md#prepared-connections-retain-live-selection) owns the consumer contract.
+
+Imported callback-value capture and exact prepared-position association are owned adaptations in `bindings.rs`, `lanes.rs`, `prepared.rs` and `mod.rs` under `src/search/`. Preserve parsed occurrence identity and per-occurrence supporting imports when synchronizing; row-text reconstruction confused neighboring references and split multiline properties. The [function-value reference contract](ARCHITECTURE.md#function-value-references-retain-parsed-occurrence-context) owns scope, context safeguards and proof limits. No persisted graph schema or upstream resolver changes accompany this adaptation.
 
 ## Prepared policy-version handoff
 
@@ -64,6 +72,8 @@ fixture proving that stale MCP operation names are rejected; it is not an alias.
 
 P1/P2 added jeito-codeweave-pi's shared walker/visibility policy, typed `ToolOutput`, transport-neutral read-only operation owners, `NativeSession`/`OperationContext`/read-only dispatch, exact `ls`, deterministic multi-pattern files, search additions, typed metadata, root confinement, cancellation checkpoints, and Git-child reaping. These are owned product changes, not claims about upstream Tilth. The final P2 gate passed with 634 library, 4 binary, and 5 MCP integration tests.
 
+The scoped-census correction reuses the pinned `ignore` worker traversal with one worker rather than modifying upstream or introducing another walker. [Architecture](ARCHITECTURE.md#scoped-census-preserves-owner-policy) owns the policy-preserving design; the [traversal contract digest](../../docs/upstream/pi-nav-native-contracts.md#scoped-traversal-ordering) owns the relied-on dependency ordering and revalidation trigger.
+
 ## Native runtime and release references
 
 `../../docs/upstream/pi-nav-native-contracts.md` is the source-backed owner for napi-rs, Node, Rust panic, npm frozen staging, Pi local-package, platform-floor, Apple signing/notarization, and pinned oh-my-pi behavior relied on by P3–P7. Its package entries now map to `../../scripts/pi-nav-build.mjs`, `../../scripts/navigation-doctor.mjs::inspectPiNavPackage`, and `../../tests/v3-pi-nav-package.test.mjs`; P7 revalidates source versions and shipped behavior.
@@ -80,7 +90,13 @@ The owned cursor correction adds private membership lookup in `src/napi.rs`/`src
 
 The private ranked collection/resume handoff is also an owned adaptation, not an upstream cursor feature. Preserve its original request identity, independent source/dependency revalidation and live-preserving refusal behavior; the [ranked collection contract](ARCHITECTURE.md#ranked-collection-survives-optional-enrichment) owns the bounds and distinction between refused retention and failed resume. Do not replace it with a single last-search slot or restore discovery during resume.
 
+Go sibling discovery in `src/search/callees.rs::collect_same_package_candidates` now retains size-based eligibility through `src/search/mod.rs::OperationSources`, rather than unconditionally refusing ranked capture. Preserve the admitted path list, canonical regular-file probes (including skipped oversized siblings), sorted 20-body cap and bounded reads. Reuse must reject changed eligibility as well as changed selected bytes; never restore physical enumeration of excluded siblings or read all bodies before applying the cap.
+
+`src/search/fuzzy.rs::semantic_source_kind` uses exact legacy method syntax (`method_declaration` / `method_definition`) before the coarse callable outline category. Preserve this distinction: Go receiver methods and Java methods are stored as methods, not functions. Incorrect owner kinds must still be refused; qualified C++ spelling alone does not prove method ownership. Captured-input regressions in `src/napi.rs` distinguish methods from free functions without reading the filesystem.
+
 Immutable ranked render-only fitting and complete class-header paging are owned adaptations too: `src/search/continuation.rs::RankedCursor` retains original progress, while `src/search/mod.rs::render_ranked_regions_with_progress` selects atomic pending header units. Preserve these rather than restoring an all-header floor or crediting discarded previews. Native allowances remain estimates; the TypeScript Grep owner performs pinned whole-reply accounting and staged authority. The [result contract](ARCHITECTURE.md#result-contract) and [cursor contract](ARCHITECTURE.md#cursor-continuation-and-source-identity) own the protocol, limits and evidence boundary.
+
+Candidate-level context paging is also first-party: preserve qualified current-page context, carrier identity and the coherent candidate opportunity before signature breadth. Do not restore carrier-atomic fitting, whole-page reservation replay or completion credit for limits during synchronization. [Ranked candidate context paging](ARCHITECTURE.md#ranked-candidate-context-paging) owns the source-form, scheduling and terminal-recovery rules.
 
 ## P5 package adaptation
 
@@ -105,6 +121,10 @@ The live-composition correction carries call expression, receiver and immediate-
 Body/document candidate collection and within-answer declaration-inventory reuse are owned navigation changes, not donor semantic resolution. Preserve source-bounded collection and the identity/complete-signature reuse guard described in the [search architecture](ARCHITECTURE.md#search-seed-identity-and-source-evidence); otherwise a synchronization can again spend the page on a second member index rather than useful connection source.
 
 Admitted ranked search now carries the existing corpus policy through collection, dependency reads, capture reopening and rendering. Preserve normalized-before-probe TS/JS imports and captured-source outline/scope/Markdown decoration during synchronization: ordinary sibling imports must remain capturable, and neither a selected path nor a shared mtime cache authorizes reading a replacement file. The [search architecture](ARCHITECTURE.md#search-seed-identity-and-source-evidence) and `src/search/mod.rs::ranked_corpus_tests` own this correction; protected read helpers and legacy non-admitted operations remain distinct.
+
+Opt-in authored Markdown link facts are an owned adaptation over the installed `tree-sitter-md` block/inline grammars, not a new parser or general URL/fragment resolver. Preserve the supplied-source N-API whitelist, digest/no-live-authority boundary, grammar occurrence spans and explicit unresolved/omitted status during synchronization; [the architecture contract](ARCHITECTURE.md#opt-in-markdown-link-facts-from-supplied-source) owns their limits. Do not make ordinary Read perform association extraction by default.
+
+`src/search/scope.rs::kind_label` preserves Swift's `class_declaration.declaration_kind` (`class`, `struct`, `enum`, `actor`, `extension`) rather than calling every form a class; unknown forms remain `definition`. Swift protocols retain their label and enclosing-container membership. The parser-backed `swift_type_hierarchy_uses_declaration_kind_not_class_node_name` and `swift_protocol_definition_is_labelled_protocol` tests exercise both declaration and member-context consumers. This is a Grep scope projection correction, not a change to protected Read outlines or graph-kind semantics.
 
 ## Updating
 

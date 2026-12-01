@@ -6,23 +6,31 @@ import type { AnswerResult, Attempt, SearchResult, Source, ToolDetails } from ".
 export function searchSources(provider: string, results: SearchResult[]): Source[] {
   return results.map((result) => ({ url: result.url, title: result.title, passage: result.snippet, fetched: false, evidenceStatus: "lead", provider }));
 }
+function isXSearchSynthesisPointer(snippet: string | undefined): boolean {
+  return snippet === "Cited in synthesis (lead #1)" || snippet === "Cited in x_search synthesis";
+}
+
 function xsearchRecords(results: SearchResult[], decorate: (result: SearchResult) => Record<string, unknown> = () => ({})): Record<string, unknown>[] {
   const xsearch = results.find((result) => result.xsearch)?.xsearch;
   if (!xsearch) return results.map((result) => ({ ...decorate(result), ...result }));
-  const syntheses = [...new Set(results.flatMap((result) => result.snippet ? [result.snippet] : []))];
+  const synthesisText = xsearch.synthesis ?? results.find((result) => result.snippet && !isXSearchSynthesisPointer(result.snippet))?.snippet;
+  const { synthesis: _inlineSynthesis, ...xsearchMeta } = xsearch;
   const citations = results.map((result) => {
-    const { snippet: _duplicateSynthesis, xsearch: _duplicateEnvelope, ...citation } = result;
-    return { ...decorate(result), recordType: "search-result", ...citation };
+    const { snippet, xsearch: _duplicateEnvelope, ...citation } = result;
+    const keepLocalizedSnippet = Boolean(snippet && snippet !== synthesisText && !isXSearchSynthesisPointer(snippet));
+    return { ...decorate(result), recordType: "search-result", ...citation, ...(keepLocalizedSnippet ? { snippet } : {}) };
   });
-  return [...citations, ...syntheses.map((text) => ({ recordType: "xsearch-synthesis", text, xsearch }))];
+  return synthesisText
+    ? [...citations, { recordType: "xsearch-synthesis", text: synthesisText, xsearch: xsearchMeta }]
+    : citations;
 }
 
 
-export function formatSearch(results: SearchResult[], inlineChars: number): string {
+export function formatSearch(results: SearchResult[], inlineChars: number, freshness?: string): string {
   return encodeGcfRecords(xsearchRecords(results), {
     maxChars: inlineChars,
     comments: ["websift search results are lead-only; fetch surviving sources before citing them."],
-    metadata: { evidenceStatus: "lead" },
+    metadata: { evidenceStatus: "lead", ...(freshness ? { freshness } : {}) },
   });
 }
 

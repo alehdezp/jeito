@@ -9,8 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { syncBuiltinESMExports } from "node:module";
-import { createStore } from "../native/qmd/runtime/index.js";
-
+import { encodeVectorBlob, openDocsDatabase } from "../src/core/docs-engine.ts";
 import { searchDocsWithQmd, syncQmdDocs } from "../src/core/qmd-docs-search.ts";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -271,16 +270,14 @@ test("query admission and provider retrieval share one SQLite snapshot", async (
     llm.embedBatch = async texts => {
       if (!inserted) {
         inserted = true;
-        const writer = await createStore({ dbPath: f.indexFile, llm: recordingLlm() });
+        const writer = openDocsDatabase(f.indexFile);
         try {
           const now = new Date().toISOString();
-          const body = 'File: private/secret.md\nAuthority role: current_authority\nSection: Hidden answer\n\nsecret-marker-body';
+          const body = "File: private/secret.md\nAuthority role: current_authority\nSection: Hidden answer\n\nsecret-marker-body";
           const hash = digest(body);
-          writer.internal.insertContent(hash, body, now);
-          writer.internal.insertDocument('docs', 'sections/private%2Fsecret.md@hidden-answer%232.md', 'Hidden answer', hash, now, now);
-          await writer.embed({ collection: 'docs', chunkStrategy: 'regex' });
-          assert.equal(writer.internal.db.prepare('SELECT count(*) AS n FROM content_vectors WHERE hash=?').get(hash).n, 1);
-        } finally { await writer.close(); }
+          writer.prepare(`INSERT INTO docs_sections(virtual_path, doc_path, selector, title, hierarchy, level, parent, start_line, end_line, source_hash, content_hash, authority_role, source_url, body, retrieval_text, embedding, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run("sections/private%2Fsecret.md@hidden-answer%232.md", "private/secret.md", "hidden-answer#2", "Hidden answer", "Hidden answer", 2, null, 1, 3, hash, hash, "current_authority", null, body, body, encodeVectorBlob([1, 0, 0]), now);
+          assert.equal(writer.prepare("SELECT count(*) AS n FROM docs_sections WHERE content_hash = ? AND embedding IS NOT NULL").get(hash).n, 1);
+        } finally { writer.close(); }
       }
       return originalEmbed(texts);
     };

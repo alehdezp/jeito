@@ -6,10 +6,8 @@ import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { piNavArtifactPaths, resolvePiNavTarget } from "../src/core/pi-nav-native.ts";
 import { loadNavigationAutomationConfig } from "../src/core/navigation-automation-config.ts";
+import { projectNavigationConfigPath, projectNavigationStatePath } from "../src/core/navigation-config.ts";
 import { compileNavigationDesiredState, desiredLaneStateHash } from "../src/core/navigation-desired-state.ts";
-import { graphifyReinstallCommand, ownedGraphifyBinIfPresent, GRAPHIFY_PIN } from "../src/core/backend-registry.ts";
-import { extensionRuntimePaths } from "../src/core/owned-runtime.ts";
-
 const CONFIG_NAME = ".pi-navigation.json";
 const STATE_NAME = path.join(".pi", "navigation", "state.json");
 const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -62,14 +60,15 @@ function ancestorChain(start) {
 export function inspectNavigation(startPath = process.cwd(), options = {}) {
   const env = options.env ?? process.env;
   const root = detectProjectRoot(startPath);
-  const configPath = path.join(root, CONFIG_NAME);
-  const statePath = navigationStatePath(root);
+  const effectiveHome = options.home ?? (options.env && !("HOME" in options.env) ? root : undefined);
+  const configPath = projectNavigationConfigPath(root, env, effectiveHome);
+  const statePath = projectNavigationStatePath(root, env, effectiveHome);
   const config = readJsonIfExists(configPath);
   const state = readJsonIfExists(statePath);
   const targetRoot = resolveInspectionTargetRoot(root, startPath, options);
   const requestedPath = normalizeStartPath(startPath);
   const tools = inspectTooling(env);
-  const automation = loadNavigationAutomationConfig({ env, home: options.home ?? (options.env && !("HOME" in options.env) ? root : undefined) });
+  const automation = loadNavigationAutomationConfig({ env, home: effectiveHome });
   const desired = compileNavigationDesiredState({
     root,
     automation: automation.config,
@@ -78,18 +77,16 @@ export function inspectNavigation(startPath = process.cwd(), options = {}) {
     trigger: "query",
     backendIdentities: {
       docs: { available: tools.pi_nav.available && Boolean(config.value?.docs?.repo), compatible: tools.pi_nav.available, version: "qmd-2.5.3", schemaVersion: "sections-v2" },
-      graph: { available: tools.graphify.available || Boolean(config.value?.graph?.command && commandAvailable(config.value.graph.command, env)), compatible: true, version: env.PI_NAV_GRAPHIFY_VERSION ?? GRAPHIFY_PIN, schemaVersion: "1" },
     },
     providerAvailable: {
       docs: providerConfigured("docs", automation.config, env),
-      graph: providerConfigured("graph", automation.config, env),
     },
   });
   const lanes = inspectLanes({ root, targetRoot, config: config.value, state: state.value, tools, env, now: options.now ? new Date(options.now) : new Date(), desired });
   const ready = lanes.filter(lane => lane.status === "ready").map(lane => lane.name);
   const blocked = lanes.filter(lane => lane.status === "blocked").map(lane => lane.name);
   const disabled = lanes.filter(lane => lane.status === "disabled").map(lane => lane.name);
-  const warnings = [...nestedConfigWarnings(root, targetRoot), ...legacyArtifactWarnings(root, config.value, state.value), ...globalConfigDriftWarnings(env), ...lanes.flatMap(lane => lane.warnings ?? [])];
+  const warnings = [...automation.diagnostics, ...(config.value?.graph !== undefined || state.value?.indexes?.graph !== undefined ? ["Graphify project graph preference/state is retired; ignored for execution and left unchanged."] : []), ...nestedConfigWarnings(root, targetRoot), ...legacyArtifactWarnings(root, config.value, state.value), ...globalConfigDriftWarnings(env), ...lanes.flatMap(lane => lane.warnings ?? [])];
   const nextActions = buildNextActions({ root, targetRoot, config, state, lanes, warnings });
   const status = blocked.length || warnings.length ? "warning" : ready.length ? "success" : "warning";
   const warningSummary = warnings.length ? `, ${warnings.length} warning(s)` : "";
@@ -106,7 +103,7 @@ export function inspectNavigation(startPath = process.cwd(), options = {}) {
     state: { exists: state.exists, error: state.error },
     exactSearchPolicy: inspectExactSearchPolicy(root),
     tools,
-    desiredState: { version: desired.version, hash: desired.desiredStateHash, rootIdentity: desired.rootIdentity, globalPolicyIdentity: desired.globalPolicyIdentity, projectOverrideIdentity: desired.projectOverrideIdentity, laneHashes: { docs: desiredLaneStateHash(desired, "docs"), graph: desiredLaneStateHash(desired, "graph") }, lanes: desired.lanes },
+    desiredState: { version: desired.version, hash: desired.desiredStateHash, rootIdentity: desired.rootIdentity, globalPolicyIdentity: desired.globalPolicyIdentity, projectOverrideIdentity: desired.projectOverrideIdentity, laneHashes: { docs: desiredLaneStateHash(desired, "docs") }, lanes: desired.lanes },
     lanes,
     warnings,
     next_actions: nextActions,
@@ -118,6 +115,7 @@ export function writeBootstrap(root, options = {}) {
   const report = inspectNavigation(root, options);
   const configPath = path.join(report.root, CONFIG_NAME);
   const statePath = path.join(report.root, STATE_NAME);
+  if (force && (readJsonIfExists(configPath).value?.graph !== undefined || readJsonIfExists(statePath).value?.indexes?.graph !== undefined)) throw new Error("Graphify is retired: refusing --force bootstrap over existing graph configuration/state; no files were changed");
   const writes = [];
   const warnings = [];
   if (existsSync(configPath) && !force) {
@@ -181,11 +179,7 @@ function stateDisplayName(root) {
 }
 
 function inspectTooling(env) {
-  const piNav = inspectPiNavPackage(EXTENSION_ROOT, env);
-  return {
-    graphify: commandInfo(ownedGraphifyBinIfPresent() || "", env),
-    pi_nav: piNav,
-  };
+  return { pi_nav: inspectPiNavPackage(EXTENSION_ROOT, env) };
 }
 
 export function inspectPiNavPackage(packageRoot, env = process.env) {
@@ -248,11 +242,8 @@ function parseLastJson(text) {
 }
 
 
-function inspectLanes({ root, targetRoot, config, state, tools, env, now, desired }) {
-  return [
-    inspectDocsLane(root, config, config?.docs, state?.indexes?.docs, tools, env, now, desired.lanes.docs, desired),
-    inspectGraphLane(root, targetRoot, config, config?.graph, state?.indexes?.graph, tools, env, now, desired.lanes.graph, desired),
-  ];
+function inspectLanes({ root, config, state, tools, env, now, desired }) {
+  return [inspectDocsLane(root, config, config?.docs, state?.indexes?.docs, tools, env, now, desired.lanes.docs, desired)];
 }
 
 function inspectDocsLane(root, _config, configLane, stateLane, tools, _env, _now, _desiredLane, _desired) {
@@ -281,70 +272,6 @@ function inspectDocsLane(root, _config, configLane, stateLane, tools, _env, _now
   });
 }
 
-function inspectGraphLane(root, targetRoot, config, configLane, stateLane, tools, env, now, desiredLane, desired) {
-  const enabled = configLane?.enabled === true || stateLane?.enabled === true;
-  const graphPath = absoluteMaybe(root, firstString(configLane?.graphPath, stateLane?.graphPath, stateLane?.path, ".pi/navigation/graphify/graphify-out/graph.json"));
-  const laneRoot = absoluteMaybe(root, firstString(configLane?.root, stateLane?.root, ".")) ?? root;
-  const mode = firstString(configLane?.mode, stateLane?.mode);
-  const provider = firstString(configLane?.provider, stateLane?.provider);
-  const model = firstString(configLane?.model, stateLane?.model);
-  const effectiveCommand = tools.graphify.path ?? extensionRuntimePaths().graphify;
-  const commandIdentity = inspectCommandIdentity("graph", firstString(configLane?.command, stateLane?.command), effectiveCommand, env);
-  const semanticExtractionObserved = firstBoolean(configLane?.semanticExtractionObserved, stateLane?.semanticExtractionObserved);
-  const semanticAnswerQualityCertified = firstBoolean(configLane?.semanticAnswerQualityCertified, stateLane?.semanticAnswerQualityCertified) === true;
-  const semanticQuality = semanticQualitySummary({ mode, semanticExtractionObserved, semanticAnswerQualityCertified });
-  const problems = outOfScopeProblems(laneRoot, targetRoot, "Graphify graph");
-  if (!tools.graphify.available && !configLane?.command) problems.push("Graphify command not found/configured");
-  if (!existsSync(graphPath)) problems.push(`Graphify graph missing at ${relativeDisplay(root, graphPath)}`);
-  if (mode && /deep/i.test(mode) && semanticExtractionObserved === false) problems.push("Graphify deep extraction recorded AST-only quality (semanticExtractionObserved=false)");
-  // F2: provider-key discovery for "any user computer" reliability. When semantic/deep
-  // graph mode is configured, the corresponding provider key must be present or rich
-  // extraction will fail with a confusing auth error. Maps provider -> key env var.
-  if (provider && /deep|rich/i.test(String(mode))) {
-    const keyVar = providerKeyEnv(provider);
-    if (keyVar && !env[keyVar]) problems.push(`Graphify ${mode} mode needs ${keyVar} for provider "${provider}" (semantic/LLM extraction); set it in ~/.pi/agent/navigation.yaml or your shell environment`);
-  }
-  // F3: for OpenAI-compatible graph providers (currently minimax), the rich-update
-  // helper drives extraction through the OpenAI SDK. If the graphify runtime lacks
-  // the openai package, semantic extraction silently hollows (0 tokens) and the graph
-  // shrinks. Detect this early so fresh machines get an actionable install hint.
-  if (provider && /deep|rich/i.test(String(mode)) && String(provider).toLowerCase() === "minimax" && tools.graphify.available) {
-    const graphifyDir = path.dirname(tools.graphify.path);
-    const graphifyPython = [path.join(graphifyDir, "python"), path.join(graphifyDir, "python3")].find(p => existsSync(p));
-    if (graphifyPython) {
-      const probe = spawnSync(graphifyPython, ["-c", "import openai"], { encoding: "utf8", timeout: 10_000, env: { ...env, PYTHONNOUSERSITE: "1" } });
-      if (probe.error || probe.status !== 0) {
-        problems.push(`Graphify provider "${provider}" needs the openai SDK for rich semantic extraction; reinstall it into the owned runtime: ${graphifyReinstallCommand(env)}`);
-      }
-    }
-  }
-  const richReportPath = path.join(path.dirname(graphPath), "rich-update-report.json");
-  const richReport = readJsonIfExists(richReportPath).value;
-  const reportFailure = richReport && String(richReport.status) === "error" ? { rootCause: richReport.root_cause, summary: richReport.summary, reportPath: relativeDisplay(root, richReportPath) } : undefined;
-  const refreshStatus = firstString(stateLane?.refreshStatus, configLane?.refreshStatus, reportFailure ? "unavailable" : undefined);
-  const refreshFailure = stateLane?.lastRefreshFailure ?? configLane?.lastRefreshFailure ?? reportFailure;
-  const warnings = commandIdentity.warning ? [commandIdentity.warning] : [];
-  if (refreshStatus && refreshStatus !== "ready") {
-    const detail = firstString(refreshFailure?.rootCause, refreshFailure?.summary);
-    problems.push(`Graphify refresh ${refreshStatus}; current map queries are unavailable${detail ? `: ${detail}` : ""}`);
-  }
-  problems.push(...desiredStateProblems(stateLane, desiredLane, desired));
-  return lane("graph", enabled, problems, {
-    backend: "Graphify",
-    graphPath: relativeDisplay(root, graphPath),
-    commandIdentity,
-    mode,
-    provider,
-    model,
-    semanticExtractionObserved,
-    semanticAnswerQualityCertified,
-    semanticQuality,
-    refreshStatus,
-    lastRefreshFailure: refreshFailure,
-    warnings,
-    setup: `node ${shellQuote(FRESHEN_SCRIPT)} graph --path ${shellQuote(root)}`,
-  });
-}
 
 
 function lane(name, enabled, problems, details) {
@@ -363,8 +290,7 @@ function classifyLaneStatus(problems) {
 
 function desiredStateProblems(stateLane, desiredLane, desired) {
   const problems = [];
-  const lane = desiredLane.backend === "qmd" ? "docs" : "graph";
-  const expectedHash = desiredLaneStateHash(desired, lane);
+  const expectedHash = desiredLaneStateHash(desired, "docs");
   if (!stateLane?.desiredStateHash) problems.push("desired-state identity missing");
   else if (stateLane.desiredStateHash !== expectedHash) problems.push("desired-state mismatch");
   if (!stateLane?.rootIdentity) problems.push("root identity missing");
@@ -390,7 +316,7 @@ function buildNextActions({ root, targetRoot, config, state, lanes, warnings = [
   }
   for (const item of lanes) {
     const itemOutOfScope = item.problems.some(isOutOfScopeProblem);
-    if ((item.name === "docs" || item.name === "graph") && item.status === "blocked" && item.setup && !itemOutOfScope) {
+    if (item.name === "docs" && item.status === "blocked" && item.setup && !itemOutOfScope) {
       actions.push(item.setup);
     }
     if (item.status === "blocked") actions.push(`Fix ${item.name}: ${item.problems.join("; ")}`);
@@ -405,11 +331,8 @@ function isOutOfScopeProblem(problem) {
 
 // Scaffold external prepared lanes only. Core inherits its existing machine and
 // project consent; initialization must not invent a new code-lane opt-out.
-function skeletonConfig(report) {
-  return {
-    docs: { enabled: false, backend: "qmd", repo: "", indexPath: ".pi/navigation/qmd", root: "." },
-    graph: { enabled: false, backend: "Graphify", command: report.tools.graphify.path ?? "", graphPath: ".pi/navigation/graphify/graphify-out/graph.json", root: "." },
-  };
+function skeletonConfig(_report) {
+  return { docs: { enabled: false, backend: "qmd", repo: "", indexPath: ".pi/navigation/qmd", root: "." } };
 }
 
 function readJsonIfExists(file) {
@@ -461,7 +384,6 @@ function localLaneOwnsTarget({ laneName, localRoot, localConfig, targetRoot }) {
 function laneSignature(laneName, configRoot, laneConfig) {
   const laneRoot = path.resolve(absoluteMaybe(configRoot, firstString(laneConfig.root, ".")) ?? configRoot);
   if (laneName === "docs") return [laneRoot, path.resolve(absoluteMaybe(configRoot, firstString(laneConfig.indexPath)) ?? path.join(laneRoot, ".pi", "navigation", "qmd"))];
-  if (laneName === "graph") return [laneRoot, path.resolve(absoluteMaybe(configRoot, firstString(laneConfig.graphPath, laneConfig.indexPath)) ?? path.join(laneRoot, ".pi", "navigation", "graphify", "graphify-out", "graph.json"))];
   return [laneRoot];
 }
 
@@ -476,7 +398,7 @@ function legacyArtifactWarnings(root, config, state) {
 function coveringLaneNames(configRoot, config, targetRoot) {
   if (!config || typeof config !== "object") return [];
   const lanes = [];
-  for (const name of ["docs", "graph"]) {
+  for (const name of ["docs"]) {
     const laneConfig = config[name];
     if (!laneConfig || laneConfig.enabled === false) continue;
     const laneRoot = absoluteMaybe(configRoot, firstString(laneConfig.root, ".")) ?? configRoot;
@@ -645,17 +567,6 @@ function normalizeSummaryText(value) {
 }
 
 
-function semanticQualitySummary({ mode, semanticExtractionObserved, semanticAnswerQualityCertified }) {
-  if (!mode || !/deep/i.test(String(mode))) return "not_applicable";
-  if (semanticExtractionObserved === false) return "ast_only_no_semantic_extraction";
-  if (semanticExtractionObserved === true && semanticAnswerQualityCertified === true) return "semantic_answer_quality_certified";
-  if (semanticExtractionObserved === true) return "semantic_extraction_observed_answer_quality_uncertified";
-  return "semantic_extraction_unknown";
-}
-function firstBoolean(...values) {
-  for (const value of values) if (typeof value === "boolean") return value;
-  return undefined;
-}
 
 // F2: map a configured provider to the env var holding its API key, for discovery.
 function providerKeyEnv(provider) {
@@ -668,19 +579,13 @@ function providerKeyEnv(provider) {
   return undefined; // unknown/custom providers: don't false-warn
 }
 
-function providerConfigured(lane, config, env) {
-  if (lane === "docs") {
-    const docs = config?.backends?.docs ?? {};
-    const needsEmbedding = config?.providers?.allowEmbeddings === true && docs.embeddings !== false && docs.embeddings !== "none";
-    const needsSummary = config?.providers?.allowLLM === true && (docs.aiSummaries === true || docs.aiSummaries === "auto");
-    const embeddingKey = providerKeyEnv(docs.embeddingProvider ?? config?.providers?.defaultEmbeddingProvider);
-    const summaryKey = providerKeyEnv(docs.summarizerProvider ?? config?.providers?.defaultLLMProvider);
-    return (!needsEmbedding || (embeddingKey ? Boolean(env[embeddingKey]) : false)) && (!needsSummary || (summaryKey ? Boolean(env[summaryKey]) : false));
-  }
-  const graph = config?.backends?.graph ?? {};
-  if (!/deep|rich/i.test(String(graph.mode ?? graph.deepMode ?? ""))) return true;
-  const key = providerKeyEnv(graph.provider);
-  return key ? Boolean(env[key]) : false;
+function providerConfigured(_lane, config, env) {
+  const docs = config?.backends?.docs ?? {};
+  const needsEmbedding = config?.providers?.allowEmbeddings === true && docs.embeddings !== false && docs.embeddings !== "none";
+  const needsSummary = config?.providers?.allowLLM === true && (docs.aiSummaries === true || docs.aiSummaries === "auto");
+  const embeddingKey = providerKeyEnv(docs.embeddingProvider ?? config?.providers?.defaultEmbeddingProvider);
+  const summaryKey = providerKeyEnv(docs.summarizerProvider ?? config?.providers?.defaultLLMProvider);
+  return (!needsEmbedding || (embeddingKey ? Boolean(env[embeddingKey]) : false)) && (!needsSummary || (summaryKey ? Boolean(env[summaryKey]) : false));
 }
 
 function unsafeDocsCommandFileReason(command, env = process.env) {
@@ -715,23 +620,6 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'"'"'`)}'`;
 }
 
-function inspectCommandIdentity(lane, configured, effective, env = process.env) {
-  const configuredValue = typeof configured === "string" && configured.trim() ? configured.trim() : undefined;
-  const effectiveValue = typeof effective === "string" && effective.trim() ? effective.trim() : undefined;
-  const configuredResolved = configuredValue ? findCommand(configuredValue, env) : undefined;
-  const same = Boolean(configuredValue && effectiveValue && path.resolve(configuredResolved ?? configuredValue) === path.resolve(effectiveValue));
-  const configuredIgnored = Boolean(configuredValue && effectiveValue && !same);
-  const staleConfiguredIgnored = Boolean(configuredIgnored && !configuredResolved);
-  const warning = staleConfiguredIgnored
-    ? `stale configured ${lane} command ${configuredValue} was ignored; effective extension-owned command is ${effectiveValue}`
-    : undefined;
-  return { configured: configuredValue, effective: effectiveValue, configuredAvailable: Boolean(configuredResolved), configuredIgnored, staleConfiguredIgnored, warning };
-}
-
-function commandInfo(command, env = process.env) {
-  const found = findCommand(command, env);
-  return found ? { available: true, path: found } : { available: false, command: command ? String(command) : undefined };
-}
 
 
 function findCommand(command, env = process.env) {

@@ -3,7 +3,7 @@ title: "jeito websift — design overview (the whole system in one read)"
 description: "The integrated jeito websift design: everyday tools, explicit provider specialists, evidence boundaries, persistent retrieval, research briefs, routing, evolution, and credentials."
 tags: [jeito, web, design-overview, architecture, tools, provider-specialists, research-brief, fallback, config, network-policy]
 created: 2026-07-27
-updated: "2026-09-23 13Z"
+updated: "2026-10-20 22Z"
 status: active
 owns: "Integrated system overview"
 audience: mixed
@@ -14,7 +14,7 @@ related: [docs/README.md, docs/adr/README.md, docs/adr/0001-product-and-evidence
 # jeito websift — design overview
 
 One Pi extension, `@alehdezp/websift`, that replaces nine fragmented web/discovery
-packages with four startup evidence tools plus five explicit provider/method
+packages with four startup evidence tools, dedicated library documentation, and five explicit provider/method
 specialists over thin adapters. The per-decision rationale lives in the numbered [`docs/adr/`](adr/README.md) hierarchy; this document is the integrated current picture.
 
 ## 1. What we are building and why
@@ -24,10 +24,7 @@ Linkup, xsearch, pi-web-access, Context7, SkillsMP, pi-package-search, plus the
 standalone jeito serper-search/skillsmp-search) — ~23 tools, inconsistent
 schemas, no shared evidence discipline, drift to track in nine places.
 
-**Why a build, not a wrapper.** Pi's `ExtensionAPI` (0.82.1) can register and
-inspect tools but **cannot execute another registered tool**. A facade over the
-existing packages is therefore impossible without private internals — so we build
-a small owned stack instead.
+**Original architecture rationale (Pi 0.82.1).** At that design point, the public API could register and inspect tools but did not expose execution of another registered tool. That historical limitation helped motivate an owned adapter stack; it is not a claim about the current Pi API. Provider contracts, output, and lifecycle remain owned here.
 
 **Guiding principle.** *Own the stable, rent the volatile, isolate the volatile.*
 We own the parts that rarely change and define the system (the tool contracts,
@@ -43,7 +40,7 @@ Each everyday tool is one **evidence verb** an agent already thinks in:
 
 | Tool | Verb | Returns | Evidence status |
 |---|---|---|---|
-| `web_search` | Serper lexical find | leads (title/url/snippet) | **lead** — fetch before citing |
+| `web_search` | TinyFish web Search | leads (title/url/snippet) | **lead** — fetch before citing |
 | `web_fetch` | read | extracted page/repo/PDF/transcript | **fetched content** |
 | `context7` | library docs | version-pinned docs | **fetched content** |
 | `web_lookup` | catalog | skills / packages | **catalog** — inspect source before use |
@@ -66,13 +63,14 @@ The invariant is explicit: search and catalog output stay leads until an owned f
 
 Every startup tool has a concise path. Five specialists retain evidence-bounded recipes. W12 constrained `web_search_tavily` and removed public Linkup Search after it failed the distinctive-value gate; `web_answer_linkup` and internal Linkup operations remain. Registration establishes no provider superiority, fallback role, or automatic diversity.
 
-### web_search (Serper Search)
+### web_search (TinyFish Search)
 | Param | Default | Meaning |
 |---|---|---|
-| `query` | required | grounded Google/Serper lexical query; aliases `q`/`term` are accepted when equal, while conflicting values fail before dispatch |
-| `country` | — | raw Serper `gl` locale/ranking code; the adapter validates, normalizes, and emits the receipt |
+| `query` | required at execution | discriminating lexical query; aliases are not accepted |
+| `freshness` | `month` | hour/day/week/month/year/all mapped to TinyFish `recency_minutes`; month is 30 days, year is 365 days, all omits the filter. The effective receipt is retained. |
+| `country` | — | two-letter code normalized to TinyFish `location`; location also selects a paired result language; omitted locale defaults to US/en |
 
-`web_search` always forces Serper once with no fallback and fixes 10 leads. It has no provider route, batch, compare, language, depth, typed dates, or typed domains. Answer boxes and knowledge graphs are unfetched leads in `details.serper`.
+`web_search` always forces one TinyFish Search request with no retry or provider fallback and caps output at ten unfetched leads. It has no provider route, batch, compare, language, depth, typed dates or typed domains. The provider documents `site:` and `-site:`; Google-specific operators are not promised equivalent semantics. Native metadata is retained in `details.tinyfish` and GCF output. [TinyFish provenance](upstreams/tinyfish.md) owns the exact request, failures and proof limits.
 
 ### web_search_tavily (constrained basic general search)
 | Param | Default | Meaning |
@@ -93,43 +91,32 @@ Every startup tool has a concise path. Five specialists retain evidence-bounded 
 ### web_answer
 | Param | Default | Meaning |
 |---|---|---|
-| `question` | required | one question for a quick provisional Exa answer; aliases `q`/`query` are accepted |
+| `question` | required at execution | one concrete question for provisional Exa orientation; aliases are not accepted |
 
-`web_answer` makes one disclosed Exa attempt with no fallback. Its prose and citations are leads. Fetch decisive sources, use `$mini-research` for one-to-three-source verification, and use `$research` for comparisons, conflicts, hard constraints, or consequential decisions. Provider-native structured Exa and date/domain-bounded Linkup questions stay in their lazy specialists.
+`web_answer` makes one disclosed Exa attempt with no fallback. Its prose and citations are leads. Fetch decisive sources, use `$mini-research` for contained source verification, and use `$research` for comparisons, conflicts, hard constraints, or consequential decisions. Provider-native structured Exa and date/domain-bounded Linkup questions stay in their lazy specialists.
 ### web_lookup
-A **source-discriminated union**: each `source` branch is a closed object, so Context7-only
-fields are rejected on the catalog sources and vice versa (no shared flat bag).
+
+Catalog discovery only. Both `source` (`skillsmp` or `pi-packages`) and nonblank `query` are required at execution; missing source never enters generic provider selection. Numeric strings containing decimal digits are normalized visibly before request construction; invalid, fractional, nonfinite, and out-of-range values fail before dispatch. `page` defaults to 1; `limit` is capped at 100/default 20 for SkillsMP and 20/default 5 for Pi packages. Pi-package pagination sends npm `from = (page - 1) × limit`. Results expose the effective catalog, page and limit; native details retain query and controls.
+
+SkillsMP additionally accepts `sortBy` (`stars` or `recent`), `category`, `occupation`, and `language`. Catalog records are `fetched:false` metadata, not implementation or safety evidence. SkillsMP rate headers are operational state, not quality ranking.
+
+### context7
+
+Library documentation is a separate flat tool:
 
 | Param | Default | Meaning |
 |---|---|---|
-| `source` | required | `context7` (library docs) \| `skillsmp` (skills) \| `pi-packages` (Pi packages, discovery only) |
-| `query` | required except exact Context7 ID | `query`/`q`/`term` is required for catalog search and name resolution; exact `context7.libraryId` or slash-shaped `library` may omit it and uses neutral provider query `overview` |
-| `library` / `version` | context7 | library name to resolve; `version` pins the resolved ID via the official `@<version>` suffix |
-| `page` | 1 | Context7 donor-compatible retrieval hint, or catalog result page |
-| `limit` | catalog | results per page — **catalog sources only**; rejected on Context7 (no grounded meaning) |
-| `context7` | — | closed options: `mode` (`docs` default \| `resolve`), `libraryId` (exact, bypasses resolution), `topic`, `fast`, `responseType` (`txt` default \| `json`) |
-| `sortBy` | `stars` | SkillsMP only: `stars` \| `recent` sort |
-| `category` | — | SkillsMP only: category slug filter |
-| `occupation` | — | SkillsMP only: SOC occupation slug filter |
-| `language` | — | SkillsMP only: detected Skill content-language ISO code; `mul` mixed, `und` undetermined |
+| `library` | — | library name or exact /owner/repo[@version] identity |
+| `query` | required unless exact identity | focused documentation question |
+| `version` | — | advertised version to pin; unadvertised versions are refused |
+| `libraryId` | — | exact identity from a candidate menu; overrides library/version |
+| `mode` | `docs` | documentation or `resolve` candidates only |
+| `topic` | — | optional subtopic |
 
-Requested versions fail closed when no candidate advertises them. Version-miss guidance is rendered before generic ambiguity guidance and never recommends unpinned docs or automatic rank-one selection.
+Exact `/owner/repo` IDs supplied through either `library` or `libraryId` are preserved in dispatch. Ambiguity returns candidates rather than silently choosing rank one. Resolve output is catalog metadata; docs output is fetched documentation for the returned version with a retained cache body. The public tool fixes text retrieval and reranking internally; `fast` and `responseType` are not public parameters. Match the local pinned version before applying retrieved guidance.
 
-**Context7 evidence + retention.** `mode:"resolve"` returns **catalog** candidates (`fetched:false`,
-no docs file). `mode:"docs"` resolves safely (a unique/defensible candidate only — no silent
-first-candidate fallback), pins the requested version, and returns **fetched** documentation: a
-bounded inline excerpt plus the complete raw body (txt, or the exact json) saved to
-`.cache/web/docs/<doc>/full.md|json`; the printed docs path is the handle — the agent reads it with the read tool. Ambiguous or unversionable resolution
-returns candidates and performs no docs request.
 
-**SkillsMP / pi-packages evidence.** Catalog branches return **catalog** records (`fetched:false`,
-**no docs file**) — discovery leads, never fetched evidence. The SkillsMP branch adds
-`sortBy`/`category`/`occupation`/`language` filters and parses grounded `x-ratelimit-*` headers into
-`details.rateLimits` (operational state, not a ranking signal). The API documentation does not define
-a response-pagination object, so no pagination shape is inferred. A catalog record carries no claim
-that the skill's source, license, or scripts are safe or compatible; inspect before installing.
-
-**Why the search surface is provider/method explicit:** search providers expose different query languages, costs, result shapes, and failure modes. Packing them into one discriminated union duplicated specialist lanes and made the caller learn every provider at once. `web_search` is the owner-selected Serper naming exception; retained search specialists are `web_search_exa`, `web_search_x`, and constrained `web_search_tavily`. Public Linkup Search was removed after W12; its answer/fetch/internal operations retain their separate contracts.
+**Why the search surface is provider/method explicit:** search providers expose different query languages, costs, result shapes, and failure modes. Packing them into one discriminated union duplicated specialist lanes and made the caller learn every provider at once. `web_search` is the owner-selected TinyFish-only core; retained search specialists are `web_search_exa`, `web_search_x`, and constrained `web_search_tavily`. Public Linkup Search was removed after W12; its answer/fetch/internal operations retain their separate contracts.
 
 Each method performs one named provider attempt without hidden fallback. `$research` owns deliberate diversity: another method runs only after naming the source class, language/region, chronology, semantic neighborhood, social provenance, or sequential-retrieval error it could expose. The historical typed multi-provider `requests[]` contract is superseded by [ADR 1.3](adr/0001-product-and-evidence/0003-core-search-and-provider-specialists.md) and retained only in stale [ADR 5.3](adr/0005-provider-evaluation-and-guidance/0003-multi-provider-search-schema.md).
 
@@ -177,7 +164,7 @@ providers are added.
 |---|---|---|
 | Language/runtime | TypeScript on Node ≥22.19 | host convention; runs via `node --experimental-strip-types` |
 | Schemas | `typebox` | the host's schema standard; the schemas *are* the agent-facing contract |
-| Provider access | official SDK where stable (`@tavily/core`, `exa-js`), direct HTTP where trivial (Serper ≈ 30 lines) | the SDK is the stable vendor boundary — we rent it, not re-implement it |
+| Provider access | official SDK where stable (`@tavily/core`, `exa-js`), direct HTTP for TinyFish and other simple provider contracts | use the documented provider boundary without adding an unnecessary SDK |
 | Fetch pipeline | webclaw local binary (`-f llm`, single format) as universal text extractor + tavily escalation via js-needs DB v2 + 8 proven vertical shapes; native handlers own github/youtube/pdf; LLM lane = webclaw extract-prompt over deepseek direct | per [ADR 2.5](adr/0002-internal-architecture/0005-webclaw-extraction-redesign.md); `extract`/`linkup`/`llm_rich` params removed |
 | Config | YAML (`yaml` pkg) | owner requires non-JSON; matches host convention (`tool.yaml`) |
 | Persistence | `pi.appendEntry` + in-memory `Map` | the Pi-supported way to persist custom state across restarts |
@@ -200,7 +187,7 @@ extensions/websift/
     tools/                # the four schemas (the stable agent contract)
       web-search.ts web-fetch.ts web-answer.ts web-lookup.ts
     adapters/             # one thin file per provider
-      serper.ts exa.ts tavily.ts linkup.ts xsearch.ts
+      tinyfish.ts serper.ts exa.ts tavily.ts linkup.ts xsearch.ts
       context7.ts skillsmp.ts pi-packages.ts
     fetch-handlers/       # generic fetch, one content type each (ported)
       http.ts github.ts pdf.ts youtube.ts
@@ -224,7 +211,7 @@ what we avoid — it returns noise from every query and buries the edge you need
 **Auto selection** (when `provider` is omitted) builds the candidate set in
 order: **operation** (which adapters can do search/fetch/answer/lookup) →
 **kind/strength match** (`kind:"social"`→xsearch, `kind:"academic"`→exa) →
-**credentials present** (drop providers with no resolvable key) → **priority
+**provider enabled and credentials present** (drop disabled providers and those with no resolvable required key) → **priority
 policy** (configured order; explicitly *unmeasured* until focused comparisons justify
 it). Then **first-fit**: try the top candidate, fall back only on an eligible
 failure. **Not fan-out** — max two providers per ordinary request, bounded
@@ -251,11 +238,11 @@ Two refinements that matter:
   `ok` + a `low_yield` warning — never an automatic fallback trigger. This keeps
   the threshold deterministic, not per-adapter judgment, and prevents
   double-spending on merely-thin results.
-- **`Retry-After` is honored.** On a 429 we seed the cooldown from the server's
-  `Retry-After` so we don't immediately re-select a throttled provider.
+- **`Retry-After` is retained.** A 429 seeds the session cooldown from the server's value; terminal fallback also preserves the last provider's retry delay and specific recovery advice through single/batch `web_fetch` results.
 
-**Explicit override is always honored:** set `provider` and that engine is used
-exactly, with no silent fallback (unless you opt in via `fallbackOnExplicit`).
+**Explicit choice honors configured disablement:** an explicit provider bypasses automatic ranking, never `providers.<id>.enabled: false`. Disabled credentialed and anonymous providers return `policy` with enablement guidance and no dispatch, not missing-key advice. An enabled explicit choice has no silent fallback unless `fallbackOnExplicit` opts in.
+
+**Public fetch membership is narrower than internal capability:** `registerWebFetch` restricts its extraction registry to Webclaw/Tavily per [ADR 2.5](adr/0002-internal-architecture/0005-webclaw-extraction-redesign.md). Internal Linkup Fetch cannot leak into that stack under a custom priority. Direct Webclaw commands obey the same configured disablement; retained cache/native reads are not new provider work.
 
 **The reasoning in one line:** first-fit + loud failures + bounded attempts give
 low cost/latency with no *silent* billable cascades, while never-fallback on
@@ -288,11 +275,14 @@ returned shells so the next call escalates before spawning webclaw.
 
 - **Persistent page cache:** exact page hits reuse `.cache/web/<host>/` indefinitely. Content at or below ~5,000 estimated tokens returns in full. Larger pages return the pi-nav smart-read source view (web metadata + pi-nav `pi_nav_read` outline over the cache file; pi-nav's own thresholds decide full vs outline; headers-only fallback when pi-nav is absent). `download` always re-fetches and updates the cache. YAML provenance redacts URL userinfo and secret-looking query values.
 - **Targeted section retrieval:** `query_terms` is an addition, never a replacement — full content always shows first; ranked matches (score, exact line ranges, 3 context lines) overlay it. Single-URL top 5, multi-URL top 3 per source. No quality match → verdict-first line with the cache file path.
-- **LLM lanes:** `mode:"llm_answer"` reads exact retained page bytes and either reuses a matching immutable sidecar or starts one asynchronous DeepSeek job. Sidecars are keyed by cache path, current content hash, objective, and `query_terms`; a different intent creates a separate artifact, while legacy `<cachePath>.summary.md` files remain exact-match readable. Separately, the deterministic single-URL rescue may call the LLM only when a cached/fetched page exceeds 5K tokens and `query_terms` has no/weak match below `WEAK_SCORE_FLOOR` 2.0.
+- **LLM lanes:** `mode:"llm_answer"` reads exact retained page bytes and either reuses a matching immutable sidecar or starts one asynchronous DeepSeek job. Sidecars are keyed by cache path, current content hash, objective, and `query_terms`; a different intent creates a separate artifact, while legacy `<cachePath>.summary.md` files remain exact-match readable. Separately, the deterministic single-URL rescue runs lossless System One (`openrouter/liquid/d1.2`) classification only when a cached/fetched page exceeds 5K tokens and `query_terms` has no/weak match below `WEAK_SCORE_FLOOR` 2.0. It operates exclusively over the already-retained cached Markdown snapshot (`sameSnapshot: true`, zero URL re-fetch), respects `PI_OFFLINE=1` and `web.yaml` `providers.openrouter.enabled` policy, and appends an explicit `unitsSkipped` coverage note when a giant page exceeds the 2-chunk budget cap. Its `details.generations` receipt is separate from extraction attempts and preserves status, trigger, provider/model, chunk/cache/skipped counts, duration, and reported usage/cost. Rescue failure leaves the retrieved source available.
 - **Provider deadline and degradation:** webclaw spawn failures and js-needs hits route to Tavily through the same fallback machinery as search. Failure is reported honestly; ordinary source output remains authoritative.
-- **Bounded site operations:** `map` retains each seed's URL list while returning leads only. `crawl` starts one session-local bounded subtree job and enforces same-origin scope, include/exclude rules, dedupe, page cap, destination policy, and shutdown cancellation before cache writes.
-- **Outbound destination boundary:** `src/destination-policy.ts` rejects any loopback/private/link-local/reserved/metadata address before direct request or subprocess. Direct fetches pin an approved resolved address and manually validate every redirect. URL-bearing subprocesses fail closed unless the binary reports a version in the reviewed range 0.6.16 <= v < 0.7.0 (ADR-002.005 revision 2026-09-22); webclaw in that range independently validates initial URLs, all DNS answers, connection-time resolution, and each redirect. Webclaw/crawl-reported effective URLs re-enter extension policy before attribution or cache writes. Exact host-owned `network.allowPrivateHosts` entries permit only loopback/RFC1918/ULA local development through the direct lane. Effective URLs own evidence attribution; requested URLs remain visible and own cache identity.
-- **GitHub/PDF/YouTube handlers are implemented and live-exercised; their optional runtimes remain lazy** (`git`/optional `gh`, `unpdf`, `yt-dlp`). They report `unavailable` if absent and never block base install. There is no `video.ts`/ffmpeg baseline. PDF transport shares the 5 MB/default timeout guard before parsing and extracts at most 100 pages; GitHub repos over `maxRepoSizeMB` use the bounded API view; YouTube captions preserve minute locators and degrade to metadata-only when unavailable.
+- **Bounded site operations:** `map` retains each seed's URL list while returning leads only. `crawl` starts one session-local bounded subtree job and enforces same-origin scope, include/exclude rules, dedupe, page cap, destination policy, and shutdown cancellation before cache writes. Process capture enforces a 50 MiB combined stdout/stderr ceiling during acquisition; complete earlier pages survive an overflow, while the final incomplete page is discarded. Completed bodies retain at most 32 MiB measured as UTF-8 bytes across at most eight jobs, newest first. Body eviction preserves job metadata and unread completion notifications. Later ranking reads the cached body once and verifies its hash against the original crawl; a refreshed or missing file reports the original snapshot unavailable. This bounds retained body text, not total JavaScript heap or metadata growth.
+- **Outbound destination boundary:** `src/destination-policy.ts` rejects any loopback/private/link-local/reserved/metadata address before direct request or subprocess. Direct fetches pin an approved resolved address and manually validate every redirect. URL-bearing subprocesses require webclaw >= 0.6.16, the reviewed security floor, with no compatibility ceiling or exact pin ([ADR-002.005 forward-compatible version policy](adr/0002-internal-architecture/0005-webclaw-extraction-redesign.md#forward-compatible-version-policy)). Newer releases reach the actual command; runtime failures remain visible. Subprocess redirect and connection-time DNS enforcement still depend on webclaw; meeting the minimum does not prove every future release safe or compatible. Webclaw/crawl-reported effective URLs re-enter extension policy before attribution or cache writes. Exact host-owned `network.allowPrivateHosts` entries permit only loopback/RFC1918/ULA local development through the direct lane. Effective URLs own evidence attribution; requested URLs remain visible and own cache identity.
+- **GitHub/PDF/YouTube handlers are implemented and live-exercised; their optional runtimes remain lazy** (`git`/optional `gh`, `unpdf`, `yt-dlp`). They report `unavailable` if absent and never block base install. There is no `video.ts`/ffmpeg baseline. PDF transport shares the 5 MB/default timeout guard before parsing and extracts at most 100 pages; GitHub repos over `maxRepoSizeMB` use the bounded API view; YouTube metadata and caption subprocesses are asynchronous and cancellable. Captions preserve minute locators; a failed selected English-caption download yields metadata only and does not imply that captions in other languages are absent. Cancellation stays a cancellation instead of becoming metadata-only success.
+- **Repository downloads:** GitHub/GitLab repository-root downloads use an instance-owned source map and unique private temporary directories. Git clone, working-tree/origin validation and `du -sk` run asynchronously through the same owned subprocess boundary, with a 120-second acquisition/validation budget. Reuse checks both directory identity and the recorded source; missing or changed retained copies are left untouched and a new owned attempt is made. Only successful copies at or below 2 GiB measured allocated space enter reuse state. This is a post-download acceptance check, not a transfer quota. Caller cancellation and session shutdown prevent success admission; failed scratch is removed asynchronously only after process settlement and unchanged ownership. Successful research paths have no automatic expiry or deletion.
+- **Subprocess lifetime:** webclaw (including version checks), yt-dlp and repository download commands share a bounded capture owner and one short-lived Node supervisor per invocation. The live supervisor alone signals its private POSIX process group: TERM, then KILL after 250 ms if needed; ordinary completion also ends inherited descendants. Target output writes directly to capture descriptors, and the caller waits for supervisor exit and pipe closure. Interrupted output is marked incomplete. If cleanup ownership cannot be established, the result fails and subtitle temporary files are retained. Deliberately detached descendants that leave the group are outside this guarantee. Windows subprocess operations fail explicitly; HTTP provider operations remain independent. This adds one Node process per invocation and up to 250 ms of cancellation grace.
+- **Per-source outcomes:** progress and final results share the same cache/fresh/refresh/error receipts, including failure cause and recovery. A mixed fetch reports partial success. Source rows remain available when Pi density expands; condensed rendering does not delete later rows.
 - **No response-id session store:** the `responseId` mechanism was removed; Context7 inline docs save their body to `.cache/web/docs/<doc>/full.<md|json>` and the result names that path.
 - **Divergence, on record:** webclaw is spawned user-side (AGPL-3.0, no linking); the extension never bundles or distributes it. The accepted host/path table and priority are evidence-dated; [`ADR 2.2`](adr/0002-internal-architecture/0002-routing-and-failover.md) owns routing, [`ADR 2.5`](adr/0002-internal-architecture/0005-webclaw-extraction-redesign.md) owns the webclaw extraction design.
 
@@ -308,11 +298,11 @@ returned shells so the next call escalates before spawning webclaw.
 
 ```yaml
 providers:
-  serper: { enabled: true }                        # → SERPER_API_KEY (env)
+  tinyfish: { enabled: true }                     # → TINYFISH_API_KEY (env)
   exa:    { enabled: true, env: MY_EXA_TOKEN }     # → custom env name
   tavily: { enabled: true, apiKey: "tvly-..." }    # → hardcoded inline key
 priority:                                          # starting policy, unmeasured
-  search: [serper, exa, tavily, linkup]
+  search: [tinyfish]                              # public web_search pins this provider regardless of priority
   fetch:  [webclaw, tavily]
   answer: [exa, linkup]
 defaults: { depth: standard, strategy: single, maxAttempts: 2 }
@@ -352,7 +342,7 @@ Inline masked entry still mutates exactly `providers.<id>.apiKey`, preserves com
 - **Test gates:** a `FakeAdapter` that throws a given failure class proves the
   routing/fallback chain deterministically; a per-provider fixture corpus proves
   normalization; a shared no-secret-in-output gate runs against every adapter;
-  registration asserts exactly nine tools with no duplicates; `tsc --noEmit` guards
+  registration owns tool identity and duplicate checks for the ten registered tools; `tsc --noEmit` guards
   the schemas as the public contract.
 
 ## 11. Setup, the `/web-setup` command, and maintenance
@@ -364,14 +354,22 @@ Inline masked entry still mutates exactly `providers.<id>.apiKey`, preserves com
 
 Setup distinguishes local readiness, one-operation live compatibility, Tavily/Linkup quota visibility, and accepted comparative quality. Only focused comparative evidence plus interactive owner review may choose provider winners or final ordering.
 
+## Research execution
+
+The tool definitions own ordinary call selection and recovery; the skills own cross-call method. Both research depths maintain unresolved consequential questions and select the next operation from the evidence. Depth scales with stakes and dependencies, not provider or call quotas. References supply conditional mechanics and examples, not mandatory reading receipts.
+
+A documented contract may be established by one authoritative source. Broader effectiveness or contested claims may need independent evidence. Independence follows provenance and method, not domain/provider count. A scoped no-winner describes the search boundary; it does not prove global nonexistence. Material missing questions remain incomplete or blocked.
+
+The 2026-09-30 guidance rewrite is source-implemented; typecheck passes. No live provider or Pi research-trajectory evaluation was run for this change.
+
 ## 12. What is settled vs pending
 
 - **Settled and validated:** lead/catalog/provider-citation/fetched evidence rights, GCF for model-visible structured provider JSON, file hierarchy, config/credential resolution, fetch-handler pipeline, and human-reviewed upkeep.
-- **Search method split:** `web_search` is Serper-only. `web_search_exa` and `web_search_x` retain mastered scoped recipes; W12 constrained `web_search_tavily` to query/full-name-country basic search and removed public Linkup Search. The removed multi-provider `requests[]` surface is historical, not a fallback path.
+- **Search method split:** `web_search` is TinyFish-only with no retry or fallback; Serper remains internal. `web_search_exa` and `web_search_x` retain scoped recipes; W12 constrained `web_search_tavily` to query/full-name-country basic search and removed public Linkup Search. The removed multi-provider `requests[]` surface is historical, not a fallback path.
 - **Answer methods:** `web_answer` is one provisional Exa orientation attempt; `web_answer_exa` and `web_answer_linkup` expose provider-native answer controls. Verification and research are skill-owned.
 - **Grounded by source read:** every shipped adapter and the pi-web-access fetch donor.
 - **Native fetch baseline:** GitHub/PDF/model-free YouTube are live-exercised under ADR-002.003; PDFs preserve page markers and guarded transport, YouTube captions preserve minute locators, and generic visual-video understanding remains an unresolved owner-gated capability question.
-- **Implementation status:** current registration contains four startup tools plus five provider/method specialists. Aggregate policy keeps the startup four visible and specialists lazy-discoverable; search/catalog/structured-fetch output uses pinned official GCF `2.4.0`; answer prose remains text.
+- **Implementation status:** current registration contains four startup tools, dedicated `context7`, and five provider/method specialists. Aggregate policy keeps the startup four visible and specialists lazy-discoverable; search/catalog/structured-fetch output uses pinned official GCF `2.4.0`; answer prose remains text.
 - **Provider diversity is not a ranking.** Retain a method only when mastered calls show distinctive decision-changing evidence, a unique source class, or reproduced constraint/cost value. See [`docs/WORK-PLAN.md`](WORK-PLAN.md) W8c.
 - **Migration runtime fact:** `pi-web-access` already registers `web_search`, so
   `tool.yaml` exclusion cannot prevent the registration-time collision. Slice
@@ -431,6 +429,7 @@ baggage, not minimal lines written.
 
 | Upstream | We take at runtime | How | Why |
 |---|---|---|---|
+| TinyFish | nothing (call the dedicated Search API) | `src/adapters/tinyfish.ts` → `api.search.tinyfish.ai` | owner-selected public Search; no bundled fetch or browser-agent call |
 | Serper | nothing (call the API) | own ~30-line HTTP adapter → `google.serper.dev` | trivial API, no SDK needed |
 | Exa (`@capyup/pi-exa`) | nothing from the extension | own thin adapter → official `exa-js` SDK | the SDK is the stable boundary — rent it |
 | Tavily (`@weihan28/pi-tavily`) | nothing from the extension | own thin adapter → official `@tavily/core` SDK | same |

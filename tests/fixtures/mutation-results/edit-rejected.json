@@ -1,0 +1,137 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded reject.txt: edit [reject.txt#D9016363]; physical=landed\n  @2.1 accepted → lines 1\n  @4 rejected bounds\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nSyntax reject.txt: no advisory returned (not a complete diagnostic check).\nRetry: no retained changes.\n\n[reject.txt#D9016363]\nEdited reject.txt: 2 operations, first changed line 1. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:ONE\n2:two\n3:three\n\nPost-edit coordinates under this hash:\n- REPLACE 1..1 → lines 1\n\n\n\nWarnings:\nRejected change from input line 4: its resolved target is outside the current source bounds.\n\nNeeds attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "partial",
+  "files": [
+   {
+    "path": "reject.txt",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      },
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 1
+       }
+      ]
+     },
+     {
+      "status": "rejected",
+      "application": "rejected",
+      "operationLine": 4,
+      "reason": "bounds"
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "D9016363",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 14,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 3,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 14,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 3,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "one"
+       ],
+       "newRows": [
+        "ONE"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "ONE"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "reject.txt"
+  ],
+  "refreshPaths": [
+   "reject.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

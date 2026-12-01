@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 0 — tooltap decision records"
 description: "Master index for one-control configured routing and model-epoch enabled-tool rebasing."
@@ -11,12 +12,13 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "tooltap ADR index, metadata contract, and decision-change procedure"
 audience: contributor
 code: [extensions/index.ts]
 children: [0001-top-level-tools-byte-stability.md, 0002-openai-native-client-tool-search.md, 0003-hidden-tool-activation-routing.md, 0004-skeleton-shape-only-schemas.md, 0005-tolerant-teachable-tool-proxy.md, 0006-native-enablement-guidelines-in-description.md, 0007-guidelines-marker-fallback-custom-prompts.md, 0008-enablement-contract-redisplay-compaction.md, 0009-pi-native-additive-activation.md, 0010-configured-cache-safe-routing.md, 0011-model-epoch-enabled-tool-rebasing.md]
 ---
+-->
 
 # ADR 0 — tooltap decision records
 

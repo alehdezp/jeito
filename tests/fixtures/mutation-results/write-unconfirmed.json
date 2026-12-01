@@ -1,0 +1,118 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "[unconfirmed.txt#9E706D07]\nCreated unconfirmed.txt (18 bytes).\nSyntax: no advisory returned (not a complete diagnostic check). Snapshot recording failed; row authority is unconfirmed. Inspect the path.\nSupplemental preview follows only when it fits. A hash alone does not authorize unseen source rows.\n\n1:authority pending"
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "partial",
+  "files": [
+   {
+    "path": "unconfirmed.txt",
+    "operation": "create",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "unconfirmed",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 0,
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 1
+       }
+      ]
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 0,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 0,
+       "cr": 0
+      },
+      "eofNewline": false,
+      "lossy": false
+     },
+     "after": {
+      "length": 18,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 1,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [],
+       "newRows": [
+        "authority pending"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "authority pending"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 0,
+     "omittedGroups": 0
+    },
+    "phase": "postpreparation",
+    "reason": "snapshot_unconfirmed",
+    "message": "Snapshot recording failed; row authority is unconfirmed. Inspect the path."
+   }
+  ],
+  "changedPaths": [
+   "unconfirmed.txt"
+  ],
+  "refreshPaths": [
+   "unconfirmed.txt"
+  ],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

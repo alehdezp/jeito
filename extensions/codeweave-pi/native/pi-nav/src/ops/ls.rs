@@ -63,7 +63,8 @@ pub(crate) fn tool_ls_output(
         Some(Value::String(_)) => return Err("glob must not be empty".into()),
         Some(_) => return Err("glob must be a string".into()),
     };
-    let report = walk::walk(
+    let hard_excluded = super::files::load_scope_excluded_prefixes(&scope, root, args);
+    let report = walk::walk_with_hard_excludes(
         &scope,
         &WalkOptions {
             visibility,
@@ -75,6 +76,7 @@ pub(crate) fn tool_ls_output(
             cancelled: Some(context.cancelled.clone()),
             candidate_cap: None,
         },
+        &hard_excluded,
     )?;
     let policy = report.policy.clone();
     let complete_scan = report.complete;
@@ -144,7 +146,7 @@ pub(crate) fn tool_ls_output(
         for group in subtree_groups(&entries) {
             let block: String = group
                 .iter()
-                .map(|entry| render_entry(entry, true))
+                .map(|entry| render_entry(entry, true, &scope))
                 .collect();
             if crate::types::estimate_tokens((text.len() + block.len()) as u64) > budget {
                 continue;
@@ -154,7 +156,7 @@ pub(crate) fn tool_ls_output(
         }
     } else {
         for entry in &entries {
-            let line = render_entry(entry, false);
+            let line = render_entry(entry, false, &scope);
             if crate::types::estimate_tokens((text.len() + line.len()) as u64) > budget {
                 break;
             }
@@ -237,14 +239,54 @@ fn mtime_then_path(left: &WalkEntry, right: &WalkEntry) -> Ordering {
     }
 }
 
-fn render_entry(entry: &WalkEntry, tree: bool) -> String {
+const LS_LINE_COUNT_MAX_BYTES: u64 = 256 * 1024;
+
+fn count_text_lines(path: &Path) -> Option<usize> {
+    let bytes = std::fs::read(path).ok()?;
+    let probe = bytes.len().min(4096);
+    if bytes[..probe].contains(&0) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    Some(if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    })
+}
+
+fn format_human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn render_entry(entry: &WalkEntry, tree: bool, scope: &Path) -> String {
     let indent = if tree {
         "  ".repeat(entry.path.components().count().saturating_sub(1))
     } else {
         String::new()
     };
     let suffix = match entry.kind {
-        EntryKind::File => format!("~{} tokens", entry.token_estimate),
+        EntryKind::File => {
+            let size = format_human_size(entry.size);
+            if entry.size <= LS_LINE_COUNT_MAX_BYTES {
+                if let Some(lines) = count_text_lines(&scope.join(&entry.path)) {
+                    format!("{lines}L · {size}")
+                } else {
+                    size
+                }
+            } else {
+                size
+            }
+        }
         EntryKind::Directory => "directory".into(),
         EntryKind::Symlink => "symlink".into(),
     };

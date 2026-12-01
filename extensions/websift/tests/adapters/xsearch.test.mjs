@@ -10,7 +10,7 @@ const fixture = JSON.parse(await readFile(new URL("../fixtures/xsearch/search.js
 const complete = JSON.parse(await readFile(new URL("../fixtures/xsearch/complete.json", import.meta.url), "utf8"));
 const ctx = { credential: "secret", timeoutMs: 1000, persist() {} };
 
-test("normalizes xAI citations into social leads", () => assert.deepEqual(normalizeXSearch(fixture), [{ title: "X source 1", url: "https://x.com/example/status/1", snippet: "Current X discussion", sourceType: "social" }]));
+test("normalizes xAI citations into social leads", () => assert.deepEqual(normalizeXSearch(fixture), [{ title: "X post (@example)", url: "https://x.com/example/status/1", snippet: "Current X discussion", sourceType: "social" }]));
 
 // Proof 1: complete request body with dates, handles, model, image/video flags.
 test("xSearchResponses builds the complete x_search request body", async () => {
@@ -130,13 +130,82 @@ test("adapter.search threads specialist controls and applies intent.count only t
 });
 
 // Proof 6: synthesized text is a lead-only snippet, never fetched evidence; no fabricated post fields.
-test("normalizeXSearch keeps synthesized text as a snippet and never fabricates post metadata", () => {
-  for (const result of normalizeXSearch(complete)) {
+test("normalizeXSearch avoids repeating unlocalized synthesis across citations and never fabricates post metadata", () => {
+  const results = normalizeXSearch(complete);
+  assert.equal(results.length, 4);
+  assert.equal(results[0].snippet, "Grok synthesized summary, part one.\n\nGrok synthesized summary, part two.");
+  for (let i = 1; i < results.length; i += 1) {
+    assert.equal(results[i].snippet, "Cited in synthesis (lead #1)");
+  }
+  for (const result of results) {
     assert.equal(result.sourceType, "social");
-    assert.equal(result.snippet, "Grok synthesized summary, part one.\n\nGrok synthesized summary, part two.");
-    assert.match(result.title, /^X source \d+$/);
+    assert.equal(result.title, "X post (@example)");
     for (const forbidden of ["publishedAt", "score", "author", "handle"]) assert.equal(result[forbidden], undefined);
   }
+});
+
+test("normalizeXSearch prevents 10x duplicate-essay bloat and keeps /i/status/ URLs as X source N", () => {
+  const essay = "Long Grok synthesis paragraph covering OpenFeature OFREP evolution and event streaming design decisions. ".repeat(24).trim();
+  const citations = Array.from({ length: 10 }, (_, idx) => `https://x.com/i/status/${100000 + idx}`);
+  const results = normalizeXSearch({
+    output: [{ content: [{ text: essay, annotations: citations.map((url) => ({ url })) }] }],
+    citations,
+  });
+  assert.equal(results.length, 10);
+  assert.equal(results[0].title, "X source 1");
+  assert.equal(results[0].snippet, essay);
+  for (let i = 1; i < results.length; i += 1) {
+    assert.equal(results[i].title, `X source ${i + 1}`);
+    assert.equal(results[i].snippet, "Cited in synthesis (lead #1)");
+  }
+  const combinedSnippetChars = results.reduce((sum, r) => sum + r.snippet.length, 0);
+  assert.ok(combinedSnippetChars < essay.length + 500, `snippets must not repeat the essay 10x (got ${combinedSnippetChars} chars for ${essay.length}-char essay)`);
+});
+
+test("normalizeXSearch extracts localized excerpts from annotation spans and inline URLs, plus @handle titles", async () => {
+  const bullet1 = "- @alice announced OFREP event streaming support in v0.3 [1].";
+  const bullet2 = "- @bob benchmarked SSE vs WebSockets for flag updates [2].";
+  const bullet3 = "- Anonymous status thread clarified retry backoff defaults [3].";
+  const essay = `${bullet1}\n${bullet2}\n${bullet3}`;
+  const spanResponse = {
+    output: [{
+      content: [{
+        text: essay,
+        annotations: [
+          { url: "https://x.com/alice/status/111", start_index: essay.indexOf("[1]"), end_index: essay.indexOf("[1]") + 3 },
+          { url: "https://x.com/bob/status/222", start_index: essay.indexOf("[2]"), end_index: essay.indexOf("[2]") + 3 },
+          { url: "https://x.com/i/status/333", start_index: essay.indexOf("[3]"), end_index: essay.indexOf("[3]") + 3 },
+        ],
+      }],
+    }],
+    usage: { total_tokens: 90, server_side_tool_usage_details: { x_search_calls: 1 } },
+  };
+  const localized = normalizeXSearch(spanResponse);
+  assert.deepEqual(localized.map((r) => r.title), ["X post (@alice)", "X post (@bob)", "X source 3"]);
+  assert.equal(localized[0].snippet, bullet1);
+  assert.equal(localized[1].snippet, bullet2);
+  assert.equal(localized[2].snippet, bullet3);
+
+  // Adapter envelope still carries the full synthesis once on results[0].xsearch.synthesis.
+  const adapter = createXSearchAdapter(async () => new Response(JSON.stringify(spanResponse)));
+  const list = await adapter.search({ operation: "search", query: "ofrep", kind: "social", depth: "standard", strategy: "single", fallbackOnExplicit: false, count: 10 }, ctx);
+  assert.equal(list[0].xsearch.synthesis, essay);
+  assert.equal(list[1].xsearch, undefined);
+
+  // Inline URL fallback without start_index/end_index still localizes per bullet line.
+  const inlineEssay = [
+    "- Maintainer note on ADR-0008 (https://x.com/carol/status/444)",
+    "- Follow-up implementation PR (https://x.com/dave/status/555)",
+  ].join("\n");
+  const inlineResults = normalizeXSearch({
+    output: [{ content: [{ text: inlineEssay, annotations: [{ url: "https://x.com/carol/status/444" }, { url: "https://x.com/dave/status/555" }] }] }],
+  });
+  assert.equal(inlineResults[0].title, "X post (@carol)");
+  assert.match(inlineResults[0].snippet, /ADR-0008/);
+  assert.doesNotMatch(inlineResults[0].snippet, /implementation PR/);
+  assert.equal(inlineResults[1].title, "X post (@dave)");
+  assert.match(inlineResults[1].snippet, /implementation PR/);
+  assert.doesNotMatch(inlineResults[1].snippet, /ADR-0008/);
 });
 
 // Proof 7: pre-abort, local timeout, HTTP classes, malformed JSON/shape.

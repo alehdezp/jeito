@@ -176,7 +176,7 @@ test("context7GetLibraryDocs retains the complete txt body as a file and inlines
   assert.match(results[0].content, /excerpt truncated/);
   const docsPath = results[0].metadata.docsPath;
   assert.equal(typeof docsPath, "string");
-  assert.match(docsPath, /docs\/t_l\/full\.md$/);
+  assert.match(docsPath, /docs\/t_l\/[a-f0-9]{64}\/full\.md$/);
   assert.equal(await readFile(docsPath, "utf8"), longBody); // complete raw body retained as a file
 });
 

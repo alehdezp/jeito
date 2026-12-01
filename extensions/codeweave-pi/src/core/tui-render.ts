@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { visibleWidth as tuiVisibleWidth, truncateToWidth as tuiTruncateToWidth } from "@earendil-works/pi-tui";
 import { parsePatch } from "./patch-parser.ts";
+import { JEITO_DENSITY_BUDGETS, nextDensityReveals, physicalLineCount, selectCardRows, selectFooterTokens, splitPhysicalLines, footerOmissionTiers, fitOmissionFooter, type JeitoCardRow, type JeitoFooterToken, type JeitoRowSelection } from "./jeito-card-layout.ts";
 
 const EXPAND_HINT = " • Ctrl+U to cycle view";
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
@@ -12,13 +13,7 @@ const ANSI_AT_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\
 const TAB_STOP = 8;
 export type ThemeLike = Pick<Theme, "fg" | "bold">;
 type FrameStatus = "pending" | "success" | "partial" | "warning" | "error";
-const MAX_RENDERED_UI_LINES = 30;
-const EDIT_RENDERED_UI_LINES = 50;
-const DEFAULT_DIFF_COLLAPSED_ROWS = 18;
-const EDIT_DIFF_COLLAPSED_ROWS = EDIT_RENDERED_UI_LINES - 5;
-const WRITE_RENDERED_UI_LINES = 50;
-const WRITE_SOURCE_COLLAPSED_ROWS = 40;
-const WRITE_DIFF_COLLAPSED_ROWS = WRITE_RENDERED_UI_LINES - 5;
+const MAX_RENDERED_UI_LINES = JEITO_DENSITY_BUDGETS.normal;
 const ANSI_RESET = "\x1b[0m";
 const ANSI_BG_RESET = "\x1b[49m";
 const DIFF_ADD_BG = "\x1b[48;2;22;45;34m";
@@ -88,8 +83,8 @@ const NERD_TOOL_ICONS: Record<string, string> = {
 type DisplayDensity = "ultra" | "condensed" | "normal" | "extended";
 const DENSITY_LEVELS: DisplayDensity[] = ["ultra", "condensed", "normal", "extended"];
 const JEITO_DENSITY_KEY = Symbol.for("pi.agent.jeitoDensity.v1");
-const CONDENSED_RENDERED_UI_LINES = 8;
-const EXTENDED_RENDERED_UI_LINES = 120;
+const CONDENSED_RENDERED_UI_LINES = JEITO_DENSITY_BUDGETS.condensed;
+const EXTENDED_RENDERED_UI_LINES = JEITO_DENSITY_BUDGETS.extended;
 /** Own jeito density — cycled only by Ctrl+U, intentionally ignores Pi's ctx.expanded (Ctrl+O). */
 const JEITO_DENSITY_STATE: { level: number } = (() => {
   const g = globalThis as any;
@@ -234,12 +229,49 @@ function frameBodyLines(lines: string[], status: FrameStatus, theme: ThemeLike, 
   const rail = toolBorder(tool, "│");
   void status;
   return lines.map(line => {
-    const bodyLine = /Ctrl\+U to show/u.test(stripAnsi(line)) && !line.includes("\x1b[") ? fg(theme, "muted", line) : line;
-    return `${rail} ${clampLineToWidth(bodyLine, Math.max(1, width - 2))}`;
+    return `${rail} ${clampLineToWidth(line, Math.max(1, width - 2))}`;
   });
 }
 
-class jeitoDensityBlock {
+// One frame per component, as in Pi's Text. No timers or global component registry.
+abstract class CachedBlock {
+  private frame: { width: number; density: string; childRevision: number; lines: string[] } | undefined;
+  revision = 0;
+  protected childRevision(): number { return 0; }
+  invalidate(): void { this.frame = undefined; this.revision++; }
+  render(width: number): string[] {
+    const density = currentDensity(), childRevision = this.childRevision();
+    if (this.frame && this.frame.width === width && this.frame.density === density && this.frame.childRevision === childRevision) return this.frame.lines;
+    const lines = this.renderLines(width);
+    this.frame = { width, density, childRevision, lines };
+    return lines;
+  }
+  protected abstract renderLines(width: number): string[];
+}
+
+/** Footer token priorities below this value stay ink (outcome, counts,
+ * authority, identity); omission and metric tokens keep the muted role. */
+const TOKEN_MUTED_PRIORITY = 4;
+function joinMutationTokens(tokens: JeitoFooterToken[], theme: ThemeLike): string {
+  return tokens.map(token => token.priority >= TOKEN_MUTED_PRIORITY ? fg(theme, "muted", token.text) : token.text).join(" • ");
+}
+function mutationRowLine(text: string, theme: ThemeLike): string {
+  if (text.startsWith("! ")) return fg(theme, "error", text);
+  if (text.startsWith("+ ")) return `${DIFF_ADD_FG}${text}${ANSI_RESET}`;
+  if (text.startsWith("- ")) return `${DIFF_REMOVE_FG}${text}${ANSI_RESET}`;
+  if (text.startsWith("~ ") || text.startsWith("? ")) return fg(theme, "muted", text);
+  return text;
+}
+
+/** Surface-level eligibility rank on top of the shared row shape: higher
+ * ranks only join at wider densities (0 condensed+, 1 normal+, 2 extended). */
+interface MutationRow extends JeitoCardRow { rank?: number }
+interface JeitoSemanticCard {
+  rows: MutationRow[];
+  tokens: JeitoFooterToken[];
+}
+
+class jeitoDensityBlock extends CachedBlock {
   private lines: string[];
   private label: string;
   private status: FrameStatus;
@@ -247,36 +279,92 @@ class jeitoDensityBlock {
   private width: number;
   private tool: string;
   private maxLines: number;
-  constructor(lines: string[], label: string, status: FrameStatus, theme: ThemeLike, width: number, tool: string, maxLines: number) {
-    this.lines = lines; this.label = label; this.status = status; this.theme = theme; this.width = width; this.tool = tool; this.maxLines = maxLines;
+  private semantic: JeitoSemanticCard | undefined;
+  /** True when a unified call+result card will prepend its header line; the
+   * density budget is fleet-wide and includes that header. */
+  embedded = false;
+  constructor(lines: string[], label: string, status: FrameStatus, theme: ThemeLike, width: number, tool: string, maxLines: number, semantic?: JeitoSemanticCard) {
+    super();
+    this.lines = lines; this.label = label; this.status = status; this.theme = theme; this.width = width; this.tool = tool; this.maxLines = maxLines; this.semantic = semantic;
   }
-  setText(text: string): void { this.lines = text.split("\n"); }
-  invalidate(): void {}
-  get bodyLines(): string[] { return this.lines; }
+  setText(text: string): void { this.lines = text.split("\n"); this.semantic = undefined; this.invalidate(); }
+  get bodyLines(): string[] { return this.semantic ? this.semantic.rows.map(row => row.text) : this.lines; }
   get labelText(): string { return this.label; }
   get blockStatus(): FrameStatus { return this.status; }
   get budget(): number { return this.maxLines; }
-  render(width: number): string[] {
+  private layoutRows(): MutationRow[] {
+    if (this.semantic) return this.semantic.rows;
+    return this.lines.map((text, index) => ({ id: `line:${index}`, order: index, priority: 0, text }));
+  }
+  /** Width-ordered omission candidates for the footer. The expand hint appears
+   * only when the NEXT density's actual selection reveals retained evidence;
+   * at extended, Ctrl+U wraps to ultra, so state the limit and promise nothing. */
+  private omissionCandidates(selection: JeitoRowSelection, rows: MutationRow[], density: DisplayDensity, total: number, header: number): string[] {
+    if (selection.hiddenCount === 0) return [];
+    const extended = density === "extended";
+    const nextTotal = density === "ultra" ? CONDENSED_RENDERED_UI_LINES : density === "condensed" ? MAX_RENDERED_UI_LINES : EXTENDED_RENDERED_UI_LINES;
+    // Rows that become eligible at the NEXT density count as revealed only if
+    // that density's own selection actually surfaces them.
+    const nextRank = density === "condensed" ? 1 : density === "ultra" ? 0 : 2;
+    const nextRows = rows.filter(row => (row.rank ?? 0) <= nextRank);
+    const reveals = !extended && nextDensityReveals(nextRows, selection, nextTotal - header - 1);
+    return footerOmissionTiers(density, total, reveals);
+  }
+  private footerLabel(selection: JeitoRowSelection, rows: JeitoCardRow[], density: DisplayDensity, total: number, header: number, w: number): string {
+    const suffixes = this.omissionCandidates(selection, rows, density, total, header);
+    // Reserve room for the smallest omission indicator before budgeting footer
+    // tokens, so identity tokens and an indicator both survive narrow widths.
+    const reserve = suffixes.length ? visibleWidth(" — …") : 0;
+    let base: string;
+    if (this.semantic) {
+      const budget = Math.max(0, w - 8 - reserve);
+      const { visible } = selectFooterTokens(this.semantic.tokens, budget, text => visibleWidth(text));
+      base = labelWithStatus(this.status, joinMutationTokens(visible, this.theme), this.theme);
+    } else {
+      base = this.label;
+    }
+    const room = Math.max(1, w - 6);
+    // Mutation tokens were preallocated for physical truth: prefer a compact
+    // notice over clipping their mandatory summary. Generic cards instead
+    // reserve the richer notice and clip their optional label tail.
+    if (this.semantic) {
+      for (const suffix of suffixes) if (visibleWidth(base + suffix) <= room) return base + fg(this.theme, "muted", suffix);
+    }
+    const { head, suffix } = fitOmissionFooter(base, suffixes, room, visibleWidth, clampLineToWidth);
+    return head + fg(this.theme, "muted", suffix);
+  }
+  protected renderLines(width: number): string[] {
     const w = normalizeWidth(width ?? this.width, 100);
     const density = currentDensity();
-    const effectiveMax = density === "extended" ? EXTENDED_RENDERED_UI_LINES : density === "condensed" ? CONDENSED_RENDERED_UI_LINES : MAX_RENDERED_UI_LINES;
-    const diagnostic = density === "ultra" && (this.status === "warning" || this.status === "error")
-      ? this.lines.find(line => /(?:reason|failed|error|unavailable|weak anchor|requested callable|ambiguous|degraded|target:|exceptional:)/i.test(stripAnsi(line)))
-      : undefined;
-    const effectiveLabel = diagnostic ? `${this.label} · ${fg(this.theme, "muted", stripAnsi(diagnostic!).trim())}` : this.label;
-    const sourceLines = density === "ultra" ? [] : this.lines;
-    const maxBodyLines = effectiveMax - 1;
-    const keep = Math.max(0, maxBodyLines - 1);
-    const visibleLines = sourceLines.length > maxBodyLines
-      ? [...sourceLines.slice(0, keep), fg(this.theme, "muted", `… ${sourceLines.length - keep} more UI lines hidden · Ctrl+U to show`)]
-      : sourceLines;
-    const body = visibleLines.length ? [...frameBodyLines(visibleLines, this.status, this.theme, w, this.tool), frameBottom(effectiveLabel, this.status, this.theme, w, this.tool)] : [frameBottom(effectiveLabel, this.status, this.theme, w, this.tool)];
-    return capRenderedLines(clampLinesToWidth(body.join("\n").split("\n"), w), w, effectiveMax, toolBorder(this.tool, "│"), this.theme);
+    const total = density === "ultra" ? JEITO_DENSITY_BUDGETS.ultra : density === "condensed" ? CONDENSED_RENDERED_UI_LINES : density === "normal" ? MAX_RENDERED_UI_LINES : EXTENDED_RENDERED_UI_LINES;
+    const header = this.embedded ? 1 : 0;
+    const rows = this.layoutRows();
+    if (density === "ultra") {
+      const diagnostic = (this.status === "warning" || this.status === "error")
+        ? rows.map(row => row.text).find(line => /(?:reason|failed|error|unavailable|weak anchor|requested callable|ambiguous|degraded|target:|exceptional:)/i.test(stripAnsi(line)))
+        : undefined;
+      const effectiveLabel = diagnostic ? `${this.label} · ${fg(this.theme, "muted", stripAnsi(diagnostic).trim())}` : this.label;
+      return [frameBottom(effectiveLabel, this.status, this.theme, w, this.tool)];
+    }
+    // Exact fleet budget: body + footer ≤ total − header, selected by the
+    // shared priority-prefix core (never an arbitrary tail slice).
+    const bodyBudget = Math.max(0, total - header - 1);
+    const rank = density === "condensed" ? 0 : density === "normal" ? 1 : 2;
+    const selection = selectCardRows(rows.filter(row => (row.rank ?? 0) <= rank), bodyBudget);
+    const visibleTexts: string[] = [];
+    for (const row of selection.visible) {
+      for (const physical of splitPhysicalLines(row.text)) visibleTexts.push(this.semantic ? mutationRowLine(physical, this.theme) : physical);
+    }
+    const bodyLines = visibleTexts.length ? frameBodyLines(visibleTexts, this.status, this.theme, w, this.tool) : [];
+    const bottom = frameBottom(this.footerLabel(selection, rows, density, total, header, w), this.status, this.theme, w, this.tool);
+    const composed = [...bodyLines, bottom];
+    return capRenderedLines(clampLinesToWidth(composed.join("\n").split("\n"), w), w, Math.max(1, total - header), toolBorder(this.tool, "│"), this.theme);
   }
 }
-function framed(lines: string[], label: string, status: FrameStatus, theme: ThemeLike, width: number, tool = "default", maxRenderedLines = MAX_RENDERED_UI_LINES): jeitoDensityBlock | UnifiedCardBlock | ZeroLineBlock {
-  const block = new jeitoDensityBlock(lines, label, status, theme, width, tool, maxRenderedLines);
+function framed(lines: string[], label: string, status: FrameStatus, theme: ThemeLike, width: number, tool = "default", maxRenderedLines = MAX_RENDERED_UI_LINES, semantic?: JeitoSemanticCard): jeitoDensityBlock | UnifiedCardBlock | ZeroLineBlock {
+  const block = new jeitoDensityBlock(lines, label, status, theme, width, tool, maxRenderedLines, semantic);
   if (activeResultCard) {
+    block.embedded = true;
     activeResultCard.receiveBlock(block);
     const stub = ZERO_LINE_BLOCK;
     activeResultCard = undefined;
@@ -303,13 +391,12 @@ function labelWithStatus(status: FrameStatus, text: string, theme: ThemeLike): s
   return `${fg(theme, statusColor(status), statusIcon(status))} ${text}`;
 }
 
-export class TextBlock {
+export class TextBlock extends CachedBlock {
   private text: string;
   private readonly maxRenderedLines: number;
-  constructor(text = "", maxRenderedLines = MAX_RENDERED_UI_LINES) { this.text = text; this.maxRenderedLines = maxRenderedLines; }
-  setText(text: string): void { this.text = text; }
-  invalidate(): void {}
-  render(width: number): string[] {
+  constructor(text = "", maxRenderedLines = MAX_RENDERED_UI_LINES) { super(); this.text = text; this.maxRenderedLines = maxRenderedLines; }
+  setText(text: string): void { if (text !== this.text) { this.text = text; this.invalidate(); } }
+  protected renderLines(width: number): string[] {
     return capRenderedLines(clampLinesToWidth(this.text.split("\n"), width), width, this.maxRenderedLines);
   }
 }
@@ -354,15 +441,19 @@ function compactUltraMetric(tool: string, label: string): string {
   const segments = label.split(/\s*[•·]\s*/u).map(segment => segment.trim()).filter(Boolean);
   const hashIndex = segments.findIndex(segment => /^hash\s+/i.test(segment));
   const hash = hashIndex >= 0 ? segments.splice(hashIndex, 1)[0] : "";
+  const markerIndex = segments.findIndex(segment => /^(?:legacy|unknown data)$/u.test(segment));
+  const marker = markerIndex >= 0 ? segments.splice(markerIndex, 1)[0] : "";
   if (tool === "read" && /[/\\]|\.[A-Za-z0-9]+$/u.test(segments[0] ?? "")) segments.shift();
   if (tool === "write" && /^created\s+/i.test(segments[0] ?? "")) segments.shift();
-  if (tool === "edit") {
-    const counts = /([+-]\d+\s+[+-]\d+)$/u.exec(segments[0] ?? "")?.[1];
-    if (counts) segments[0] = counts;
+  if (tool === "edit" || tool === "write") {
+    // Required failure/rejection/unconfirmed counts lead the single line —
+    // ahead of the hash and any path — so they can never disappear.
+    const critical = segments.filter(segment => /^(?:\d+ (?:files?|changes?) (?:failed|unconfirmed|held|rejected|not applied|cancelled)|files (?:and rows )?(?:failed|unconfirmed|cancelled)|rows unconfirmed)/u.test(segment));
+    if (critical.length) return [...critical, hash, marker, ...segments.filter(segment => !critical.includes(segment))].filter(Boolean).join(" • ");
   }
-  return [hash, ...segments].filter(Boolean).join(" • ");
+  return [hash, marker, ...segments].filter(Boolean).join(" • ");
 }
-export class UnifiedCardBlock {
+export class UnifiedCardBlock extends CachedBlock {
   private tool: string;
   private theme: ThemeLike;
   private width: number;
@@ -370,6 +461,7 @@ export class UnifiedCardBlock {
   private target: string;
   private block: jeitoDensityBlock | undefined;
   constructor(tool: string, theme: ThemeLike, width: number, titleText: string, target: string) {
+    super();
     this.tool = tool;
     this.theme = theme;
     this.width = width;
@@ -377,15 +469,17 @@ export class UnifiedCardBlock {
     this.target = target;
   }
   refreshCall(titleText: string, target: string, theme: ThemeLike, width: number): void {
+    this.invalidate();
     this.titleText = titleText;
     this.target = target;
     this.theme = theme;
     this.width = width;
   }
   wantsLeadingSpacer(): boolean { return currentDensity() !== "ultra"; }
-  receiveBlock(block: jeitoDensityBlock): void { this.block = block; }
+  receiveBlock(block: jeitoDensityBlock): void { this.block = block; this.invalidate(); }
   setText(_text: string): void {}
-  invalidate(): void {}
+  protected childRevision(): number { return this.block?.revision ?? 0; }
+  invalidate(): void { super.invalidate(); this.block?.invalidate(); }
   private ultraTool(): string {
     return fg(this.theme, "toolTitle", bold(this.theme, this.tool));
   }
@@ -410,7 +504,7 @@ export class UnifiedCardBlock {
     const metric = [compactUltraMetric(this.tool, plainLabel), diag].filter(Boolean).join(" · ");
     return ultraHierarchyLine(head, targetPart, metric, this.theme, w);
   }
-  render(width: number): string[] {
+  protected renderLines(width: number): string[] {
     const w = normalizeWidth(width ?? this.width, 100);
     const density = currentDensity();
     const block = this.block;
@@ -455,12 +549,23 @@ export function clampLinesToWidth(lines: string[], width: unknown): string[] {
 function capRenderedLines(lines: string[], width: unknown, maxRenderedLines = MAX_RENDERED_UI_LINES, rail = "│", theme?: ThemeLike): string[] {
   if (lines.length <= maxRenderedLines) return lines;
   const bottom = lines[lines.length - 1] ?? "";
-  const message = `… UI truncated to ${maxRenderedLines} lines · Ctrl+U to show`;
-  const mutedMessage = theme
-    ? fg(theme, "muted", message)
-    : `\x1b[38;2;139;148;158m${message}\x1b[0m`;
-  const footer = clampLineToWidth(`${rail} ${mutedMessage}`, width);
-  if (stripAnsi(bottom).startsWith("╰")) return [...lines.slice(0, maxRenderedLines - 2), footer, bottom];
+  // At extended, Ctrl+U wraps back to ultra: state the limit, never promise more.
+  const extended = currentDensity() === "extended";
+  const message = extended
+    ? `… UI ${maxRenderedLines}-line limit`
+    : `… UI truncated to ${maxRenderedLines} lines · Ctrl+U to show`;
+  const muted = (text: string) => theme ? fg(theme, "muted", text) : `\x1b[38;2;139;148;158m${text}\x1b[0m`;
+  if (stripAnsi(bottom).startsWith("╰")) {
+    // Footer-only: the indicator appends to the existing bottom line — never a
+    // separate notice row and never a muted body row.
+    const room = Math.max(1, normalizeWidth(width) - 6);
+    const merged = `${bottom} — ${muted(message)}`;
+    const compactText = `… UI ${maxRenderedLines}-line ${extended ? "limit" : "cap"}`;
+    const compact = `${bottom} — ${muted(compactText)}`;
+    const chosen = visibleWidth(merged) <= room ? merged : visibleWidth(compact) <= room ? compact : bottom;
+    return [...lines.slice(0, maxRenderedLines - 1), clampLineToWidth(chosen, normalizeWidth(width))];
+  }
+  const footer = clampLineToWidth(`${rail} ${muted(message)}`, width);
   return [...lines.slice(0, maxRenderedLines - 1), footer];
 }
 
@@ -773,7 +878,7 @@ export function renderReadResult(result: any, options: any, theme: ThemeLike, co
   const status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
   if (status === "pending") return framed([], labelWithStatus(status, "pending read", theme), status, theme, width, "read");
-  if (status === "error") return framed(previewBody(text || "read failed", expanded, 18), labelWithStatus(status, "read failed", theme), status, theme, width, "read");
+  if (status === "error") return framed(previewBody(text || "read failed"), labelWithStatus(status, "read failed", theme), status, theme, width, "read");
 
   if (Array.isArray(result?.details?.files)) {
     const files = result.details.files;
@@ -893,7 +998,6 @@ export function renderReadResult(result: any, options: any, theme: ThemeLike, co
   const visibleCount = parsed.sourceLineCount || Math.max(0, lines.filter(Boolean).length);
   const shouldShowAllRange = parsed.tagged && explicitSelector;
   let shownRaw: string[];
-  let shouldInterleaveGaps = false;
   if (expanded || shouldShowAllRange) { shownRaw = lines; }
   else {
     // Normal density: show first chunk, then gap marker, then next chunk — not \u2026 blindly
@@ -920,22 +1024,21 @@ export function renderReadResult(result: any, options: any, theme: ThemeLike, co
       // Render each chunk through highlighter separately so gap is a separate body line
       const firstRendered = renderReadSourceLines(theme, firstChunk, parsed.path ?? (typeof context?.args?.path === "string" ? context.args.path : undefined));
       const rest = lines.slice(gapAt);
-      const restRendered = renderReadSourceLines(theme, rest.slice(0, Math.max(0, 10 - firstRendered.length - 1)), parsed.path ?? (typeof context?.args?.path === "string" ? context.args.path : undefined));
+      const restRendered = renderReadSourceLines(theme, rest, parsed.path ?? (typeof context?.args?.path === "string" ? context.args.path : undefined));
       const body2 = [...firstRendered, gapLine, ...restRendered];
-      const omitted2 = Math.max(0, lines.length - firstChunk.length - restRendered.length);
-      if (omitted2 > 0) body2.push(fg(theme, "muted", `… ${omitted2} more UI lines hidden · Ctrl+U to show`));
       const pathPart2 = parsed.path ? `${shortenDisplayText(parsed.path, context)} · ` : "";
       const tagPart2 = parsed.tag ? ` · hash ${parsed.tag}` : " · no edit hash";
       const label2 = labelWithStatus(status, `${pathPart2}${visibleCount} ${visibleCount === 1 ? "line" : "lines"}${tagPart2}`, theme);
       return framed(body2, label2, status, theme, width, "read");
     }
-    shownRaw = lines.slice(0, 10);
+    // Retain every source row until render(width): the density block owns
+    // physical-row selection, the exact fleet budget and the footer-only
+    // omission indicator — no hook-time slice and no baked body notice.
+    shownRaw = lines;
   }
   const body = renderReadSourceLines(theme, shownRaw, parsed.path ?? (typeof context?.args?.path === "string" ? context.args.path : undefined));
-  const omitted = Math.max(0, lines.length - shownRaw.length);
   const pathPart = parsed.path ? `${shortenDisplayText(parsed.path, context)} • ` : "";
   const tagPart = parsed.tag ? ` • hash ${parsed.tag}` : " • no edit hash";
-  if (omitted > 0) body.push(fg(theme, "muted", `… ${omitted} more UI lines hidden · Ctrl+U to show`));
   const label = labelWithStatus(status, `${pathPart}${visibleCount} ${visibleCount === 1 ? "line" : "lines"}${tagPart}`, theme);
   return framed(body, label, status, theme, width, "read");
 }
@@ -962,15 +1065,6 @@ export function renderEditCall(args: any, theme: ThemeLike, context: any = {}): 
 }
 
 interface DiffRow { kind: "add" | "remove" | "context" | "meta"; line?: number; text: string }
-
-function extractDiff(text: string): string {
-  const standaloneIndex = text.indexOf("\nDiff:\n");
-  if (standaloneIndex >= 0) return text.slice(standaloneIndex + 1);
-  const inlineIndex = text.search(/\nDiff:/);
-  if (inlineIndex >= 0) return text.slice(inlineIndex + 1);
-  if (text.startsWith("Diff:")) return text;
-  return "";
-}
 
 function parseSimpleDiff(diff: string): DiffRow[] {
   const rows: DiffRow[] = [];
@@ -1123,12 +1217,13 @@ function inlineSpanMap(rows: DiffRow[]): Map<number, DiffSpan> {
   return spans;
 }
 
-function renderPrettyDiffRows(rows: DiffRow[], theme: ThemeLike, expanded: boolean, width: number, maxCollapsedRows = DEFAULT_DIFF_COLLAPSED_ROWS, filePath?: string, headerLabel = "diff"): string[] {
+function renderPrettyDiffRows(rows: DiffRow[], theme: ThemeLike, width: number, filePath?: string, headerLabel = "diff"): string[] {
   const contentWidth = Math.max(24, width - 2);
   const stats = diffStats(rows);
   const usefulRows = rows.filter(row => row.kind !== "meta" || !/^Diff:/i.test(row.text));
-  const maxRows = expanded ? usefulRows.length : maxCollapsedRows;
-  const shown = usefulRows.slice(0, maxRows);
+  // Retain every diff row until render(width): the density block owns
+  // selection, the exact fleet budget and the footer-only omission indicator.
+  const shown = usefulRows;
   const numberWidth = lineNumberWidth(usefulRows);
   const spans = inlineSpanMap(usefulRows);
   const header = [
@@ -1153,38 +1248,299 @@ function renderPrettyDiffRows(rows: DiffRow[], theme: ThemeLike, expanded: boole
     const code = applyBackgroundToVisibleRange(highlightedDiffCode(row.text, filePath), spans.get(index), emphasisBg, rowBg ?? ANSI_BG_RESET);
     rendered.push(paintDiffRow(`${marker} ${gutter} ${divider} ${code}`, rowBg, contentWidth));
   }
-  if (usefulRows.length > shown.length) rendered.push(fg(theme, "muted", `… ${usefulRows.length - shown.length} more diff rows hidden · Ctrl+U to show`));
   return rendered;
 }
 
-function renderDiffRows(rows: DiffRow[], theme: ThemeLike, expanded: boolean, width: number, _split = false, maxCollapsedRows = DEFAULT_DIFF_COLLAPSED_ROWS, filePath?: string, headerLabel = "diff"): string[] {
-  return renderPrettyDiffRows(rows, theme, expanded, width, maxCollapsedRows, filePath, headerLabel);
+
+// ---- schemaVersion1 mutation card model -------------------------------------
+// Local tool extraction: actual DTO outcomes become semantic rows plus footer
+// tokens once per renderResult hook. Density/width selection happens later in
+// render(width); nothing here slices by density.
+interface MutationCardModel { rows: MutationRow[]; tokens: JeitoFooterToken[] }
+
+const ROW_EXCEPTION = 0;
+const ROW_IDENTITY = 10;
+const ROW_CHANGE = 20;
+const ROW_REMOVED = 24;
+const ROW_METADATA = 30;
+const ROW_CONTEXT = 40;
+const TOKEN_OUTCOME = 0;
+const TOKEN_COUNTS = 1;
+const TOKEN_IDENTITY = 3;
+const TOKEN_OMISSION = 4;
+const TOKEN_METRIC = 5;
+/** The path is optional evidence: critical counts and identity outrank it so
+ * a long path can never crowd them out of a narrow footer. */
+const TOKEN_PATH = 5;
+
+function claimsSchemaV1(details: any): boolean {
+  return Boolean(details && typeof details === "object" && details.schemaVersion === 1);
 }
 
-function sourceRowsToAddedDiffRows(sourceRows: string[]): DiffRow[] {
-  return sourceRows.map((line, index) => {
-    const match = /^(\d+):(.*)$/.exec(line);
-    return { kind: "add", line: match ? Number(match[1]) : index + 1, text: match?.[2] ?? line };
-  });
+/** Minimal structural boundary over every persisted field the mutation model
+ * actually consumes. A details object that claims schemaVersion1 but fails
+ * here is malformed saved data: render it through the conservative text view
+ * with an unknown-data label instead of trusting partial fields for counts. */
+function isMutationDetails(details: any): boolean {
+  if (!claimsSchemaV1(details) || !Array.isArray(details.files)) return false;
+  const isString = (value: unknown): value is string => typeof value === "string";
+  const isOptString = (value: unknown): value is string | undefined => value === undefined || typeof value === "string";
+  // Numeric domains follow the producer DTO: counts are nonnegative integers,
+  // row positions are 1-based positive integers, and operationLine is 0 when a
+  // write has no input line. Unconsumed fields are intentionally not checked.
+  const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const isPosition = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+  const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const isRow = (row: any): boolean => Boolean(row && typeof row === "object" && isPosition(row.line) && isString(row.text));
+  const isGroup = (group: any): boolean => Boolean(group && typeof group === "object"
+    && isPosition(group.oldStart) && isPosition(group.newStart)
+    && Array.isArray(group.oldRows) && group.oldRows.every(isString)
+    && Array.isArray(group.newRows) && group.newRows.every(isString));
+  const isDelta = (delta: any): boolean => delta === undefined || Boolean(delta && typeof delta === "object"
+    && isOptString(delta.comparison)
+    && (delta.added === undefined || isCount(delta.added))
+    && (delta.removed === undefined || isCount(delta.removed))
+    && (delta.omittedGroups === undefined || isCount(delta.omittedGroups))
+    && (delta.writtenOmitted === undefined || isCount(delta.writtenOmitted))
+    && (delta.writtenTotal === undefined || isCount(delta.writtenTotal))
+    && (delta.groups === undefined || (Array.isArray(delta.groups) && delta.groups.every(isGroup)))
+    && (delta.writtenBasis === undefined || (isString(delta.writtenBasis) && Array.isArray(delta.writtenRows) && delta.writtenRows.every(isRow))));
+  for (const file of details.files) {
+    if (!file || typeof file !== "object") return false;
+    if (!isString(file.path) || !isString(file.effect) || !isString(file.status)) return false;
+    if (![file.destination, file.hash, file.message, file.phase, file.reason, file.operation].every(isOptString)) return false;
+    if (file.bytes !== undefined && (typeof file.bytes !== "object" || file.bytes === null
+      || (file.bytes.changed !== undefined && typeof file.bytes.changed !== "boolean"))) return false;
+    if (!isDelta(file.delta)) return false;
+    if (file.metadata !== undefined && (typeof file.metadata !== "object" || file.metadata === null)) return false;
+    const spans = file.metadata?.spans;
+    if (spans !== undefined && (!Array.isArray(spans) || !spans.every(span => span && typeof span === "object"
+      && isPosition(span.start) && isPosition(span.end) && isOptString(span.kind)))) return false;
+    if (!Array.isArray(file.changes)) return false;
+    for (const change of file.changes) {
+      if (!change || typeof change !== "object") return false;
+      if (!isString(change.status) || !isString(change.application) || !isOptString(change.reason)) return false;
+      if (!isIndex(change.operationLine)) return false;
+    }
+  }
+  return true;
+}
+
+function mutationCardModel(result: any, tool: "edit" | "write", context: any): MutationCardModel {
+  const text = textOf(result);
+  const parsed = parseReadBody(text);
+  if (!isMutationDetails(result?.details)) return conservativeMutationModel(text, parsed, tool, context, claimsSchemaV1(result?.details) ? "unknown data" : "legacy");
+  const details = result.details;
+  const files: any[] = details.files;
+  const rows: MutationRow[] = [];
+  const tokens: JeitoFooterToken[] = [];
+  let order = 0;
+  const add = (row: Omit<MutationRow, "order">) => { rows.push({ ...row, order: order++ }); };
+  const short = (path: unknown) => shortenDisplayText(String(path ?? ""), context);
+  const displayPathOf = (file: any) => file.destination ? `${short(file.path)} → ${short(file.destination)}` : short(file.path);
+
+  const landedFiles = files.filter(file => file.effect === "landed");
+  const failedFiles = files.filter(file => file.status !== "cancelled" && file.effect !== "final-state-unconfirmed" && (file.status === "failed" || file.effect === "not-landed" || file.effect === "restored-after-failure"));
+  const unconfirmedFiles = files.filter(file => file.effect === "final-state-unconfirmed");
+  const cancelledFiles = files.filter(file => file.status === "cancelled");
+  const authorityFiles = files.filter(file => file.confirmation?.snapshot === "unconfirmed");
+  let heldCount = 0; let rejectedCount = 0; let notAppliedCount = 0;
+  for (const file of files) for (const change of file.changes ?? []) {
+    if (change.status === "held") heldCount++;
+    else if (change.status === "rejected") rejectedCount++;
+    else if ((change.status === "accepted" || change.status === "repaired") && change.application === "prepared-only") notAppliedCount++;
+  }
+
+  for (const file of files) {
+    const display = displayPathOf(file);
+    const group = file.path;
+    const delta = file.delta;
+    // Metadata spans exist only in legacy persisted receipts; current edit/write emit none.
+    const spans: any[] = file.metadata?.spans ?? [];
+    const spanAt = (line: number) => spans.find(span => line >= span.start && line <= span.end);
+    const netComplete = delta?.comparison === "complete";
+    const netNew = new Map<number, string>();
+    const replaceRemoved: { line: number; text: string }[] = [];
+    const deletionOnly: { line: number; text: string }[] = [];
+    if (netComplete) {
+      for (const groupRow of delta.groups ?? []) {
+        if (groupRow.newRows.length === 0) groupRow.oldRows.forEach((rowText: string, index: number) => deletionOnly.push({ line: groupRow.oldStart + index, text: rowText }));
+        else {
+          groupRow.newRows.forEach((rowText: string, index: number) => netNew.set(groupRow.newStart + index, rowText));
+          groupRow.oldRows.forEach((rowText: string, index: number) => replaceRemoved.push({ line: groupRow.oldStart + index, text: rowText }));
+        }
+      }
+    }
+    const covered = new Set<number>();
+    const content: { priority: number; rank?: number; text: string }[] = [];
+    // Operation evidence: written rows pin what the operation actually wrote.
+    // Marker "?" = fallback evidence when alignment is unavailable; "·" rows
+    // are written-but-unchanged operation evidence (never a net delta).
+    const writtenLines = new Set<number>();
+    if (delta?.writtenBasis && Array.isArray(delta.writtenRows)) {
+      for (const written of delta.writtenRows) {
+        writtenLines.add(written.line);
+        covered.add(written.line);
+        if (spanAt(written.line)) continue;
+        const marker = !netComplete ? "?" : netNew.has(written.line) ? "+" : "·";
+        content.push({ priority: marker === "·" ? ROW_CONTEXT : ROW_CHANGE, rank: marker === "·" ? 1 : 0, text: `${marker} ${written.line}:${written.text}` });
+      }
+    }
+    if (netComplete) {
+      for (const line of [...netNew.keys()].sort((left, right) => left - right)) {
+        covered.add(line);
+        if (writtenLines.has(line) || spanAt(line)) continue; // dedup: operation evidence and managed spans own their lines
+        content.push({ priority: ROW_CHANGE, text: `+ ${line}:${netNew.get(line)!}` });
+      }
+      for (const row of deletionOnly) content.push({ priority: ROW_CHANGE, text: `- ${row.line}:${row.text}` });
+      for (const row of replaceRemoved) content.push({ priority: ROW_REMOVED, text: `- ${row.line}:${row.text}` });
+    }
+    for (const span of spans) {
+      const spanRows: { line: number; text: string }[] = [];
+      if (netComplete) for (const [line, rowText] of netNew) if (line >= span.start && line <= span.end) spanRows.push({ line, text: rowText });
+      if (spanRows.length) for (const row of spanRows) content.push({ priority: ROW_METADATA, text: `~ ${row.line}:${row.text}` });
+      else content.push({ priority: ROW_METADATA, text: `~ rows ${span.start}-${span.end} managed ${span.kind}` });
+    }
+    // Unchanged context from the delivered receipt (single-file receipts only);
+    // TUI rows are display evidence and never grant source authority.
+    if (files.length === 1) {
+      for (const line of parsed.bodyLines) {
+        const match = /^(\d+):(.*)$/.exec(line);
+        if (!match) continue;
+        const lineNumber = Number(match[1]);
+        if (covered.has(lineNumber) || spans.some(span => lineNumber >= span.start && lineNumber <= span.end)) continue;
+        content.push({ priority: ROW_CONTEXT, rank: 1, text: line });
+      }
+    }
+    const exceptions: string[] = [];
+    if (file.effect === "not-landed") exceptions.push(`${display}: not landed${file.phase ? ` (${file.phase})` : ""}${file.reason ? ` ${file.reason}` : ""}`);
+    else if (file.effect === "restored-after-failure") exceptions.push(`${display}: restored after failure; change not applied`);
+    else if (file.effect === "final-state-unconfirmed") exceptions.push(`${display}: final state unconfirmed${file.phase ? ` (${file.phase})` : ""} — inspect before continuing`);
+    if (file.status === "cancelled") exceptions.push(`${display}: cancelled`);
+    for (const change of file.changes ?? []) {
+      if (change.status === "held") exceptions.push(`${display} @${change.operationLine}: held ${change.reason}`);
+      else if (change.status === "rejected") exceptions.push(`${display} @${change.operationLine}: rejected ${change.reason}`);
+      else if ((change.status === "accepted" || change.status === "repaired") && change.application !== "applied" && change.application !== "unchanged") exceptions.push(`${display} @${change.operationLine}: ${change.application} — not applied`);
+    }
+    if (file.confirmation?.snapshot === "unconfirmed") exceptions.push(`${display}: snapshot unconfirmed — authority unconfirmed`);
+    if (file.message && file.status === "failed" && !exceptions.some(existing => existing.startsWith(`${display}: `))) exceptions.push(`${display}: ${file.message}`);
+    if (content.length) {
+      const heading = file.hash ? `${display} [${file.hash}]` : `${display}${file.operation === "delete" ? " (deleted)" : ""}`;
+      add({ id: `${group}#identity`, priority: ROW_IDENTITY, text: heading, group, heading: true });
+    } else if (file.effect === "unchanged-at-preparation") {
+      add({ id: `${group}#unchanged`, priority: ROW_CONTEXT, rank: 1, text: `${display}: unchanged — identical bytes, no write by this call` });
+    }
+    for (const message of exceptions) add({ id: `${group}!${order}`, priority: ROW_EXCEPTION, text: `! ${message}` });
+    for (const row of content) add({ ...row, id: `${group}:${order}`, group });
+  }
+
+  // Footer tokens: outcome and counts first, authority identity next, then
+  // omission/continuation, optional metrics last. Counts come from the whole
+  // outcome, never from the visible slice.
+  const primary = files[0];
+  const primaryPath = primary ? displayPathOf(primary) : "";
+  // The main physical outcome comes from the DTO, never from prose parsing:
+  // noop/cancelled/failed/unconfirmed/landed are distinct outcomes.
+  const status = tool === "edit"
+    ? landedFiles.length === 0
+      ? cancelledFiles.length ? "edit cancelled"
+        : unconfirmedFiles.length ? "edit unconfirmed"
+        : failedFiles.length ? "edit failed"
+        : "unchanged"
+      : primary?.operation === "delete" ? "deleted"
+      : primary?.operation === "move" ? "moved"
+      : files.length > 1 ? `edited ${landedFiles.length}/${files.length} files` : "edited"
+    : landedFiles.length === 0
+      ? cancelledFiles.length ? "write cancelled"
+        : failedFiles.length ? "write failed"
+        : unconfirmedFiles.length ? "write unconfirmed"
+        : "unchanged"
+      : files.length > 1 ? `wrote ${files.length} files`
+      : primary?.effect === "unchanged-at-preparation" ? "unchanged"
+      : primary?.operation === "create" ? "created" : "overwritten";
+  const unit = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
+  // Physical exceptions lead as ONE outcome token: greedy optional fitting
+  // must not retain a file metric while silently losing unknown final state.
+  const physicalCounts: { id: string; text: string }[] = [];
+  if (unconfirmedFiles.length) physicalCounts.push({ id: "counts-unconfirmed", text: `${unit(unconfirmedFiles.length, "file")} unconfirmed` });
+  if (failedFiles.length) physicalCounts.push({ id: "counts-failed", text: `${unit(failedFiles.length, "file")} failed` });
+  if (cancelledFiles.length) physicalCounts.push({ id: "counts-cancelled", text: `${unit(cancelledFiles.length, "file")} cancelled` });
+  // Keep at most two exact file/authority facts in the indivisible leading
+  // token. The published details bound limits file-count digits; this fits
+  // the narrow footer without dropping unknown count or rows-unconfirmed.
+  // Every other physical count and the WHOLE outcome remain separate tokens
+  // so render-time width fitting, not extraction, decides what else appears.
+  const leadingCounts = physicalCounts.slice(0, authorityFiles.length ? 1 : 2);
+  const criticalSummary = [...leadingCounts.map(count => count.text), ...(authorityFiles.length ? ["rows unconfirmed"] : [])].join(", ");
+  tokens.push({ id: "status", priority: TOKEN_OUTCOME, text: criticalSummary || status });
+  if (criticalSummary) tokens.push({ id: "outcome", priority: TOKEN_COUNTS, text: status });
+  const countUnits: { id: string; text: string }[] = physicalCounts.slice(leadingCounts.length);
+  if (rejectedCount) countUnits.push({ id: "counts-rejected", text: `${unit(rejectedCount, "change")} rejected` });
+  if (heldCount) countUnits.push({ id: "counts-held", text: `${unit(heldCount, "change")} held` });
+  if (notAppliedCount) countUnits.push({ id: "counts-notapplied", text: `${unit(notAppliedCount, "change")} not applied` });
+  for (const count of countUnits) tokens.push({ id: count.id, priority: TOKEN_COUNTS, text: count.text });
+  const hashes = landedFiles.map(file => file.hash).filter(Boolean);
+  if (hashes.length >= 1) tokens.push({ id: "hash", priority: TOKEN_IDENTITY, text: hashes.length === 1 ? `hash ${hashes[0]}` : `hash ${hashes[0]} +${hashes.length - 1} more` });
+  const deltas = files.map(file => file.delta).filter(Boolean);
+  const netCompleteAll = deltas.length > 0 && deltas.every(delta => delta.comparison === "complete");
+  const added = deltas.reduce((sum, delta) => sum + (delta.added ?? 0), 0);
+  const removed = deltas.reduce((sum, delta) => sum + (delta.removed ?? 0), 0);
+  const omittedGroups = deltas.reduce((sum, delta) => sum + (delta.omittedGroups ?? 0), 0);
+  const omittedRows = deltas.reduce((sum, delta) => sum + (delta.writtenOmitted ?? 0), 0);
+  const omissionParts: string[] = [];
+  if (deltas.length && !netCompleteAll) omissionParts.push(`comparison ${deltas.some(delta => delta.comparison === "failed") ? "failed" : "unavailable"}`);
+  if (omittedGroups || omittedRows) {
+    const parts: string[] = [];
+    if (omittedGroups) parts.push(`${omittedGroups} group${omittedGroups === 1 ? "" : "s"}`);
+    if (omittedRows) parts.push(`${omittedRows} row${omittedRows === 1 ? "" : "s"}`);
+    omissionParts.push(`${parts.join(", ")} omitted`);
+  }
+  if (details.retry?.available) omissionParts.push("RETRY available");
+  if (omissionParts.length) tokens.push({ id: "omission", priority: TOKEN_OMISSION, text: omissionParts.join(" · ") });
+  if (files.length === 1 && primaryPath) tokens.push({ id: "path", priority: TOKEN_PATH, text: primaryPath });
+  const bytesChanged = files.some(file => file.bytes?.changed);
+  const deltaUnknown = files.some(file => file.effect === "final-state-unconfirmed");
+  // Whole ±line totals require every physically-affected file to report a
+  // complete delta: a final-unknown file's delta is unknown, not zero. A zero
+  // net delta is only shown with its cause (byte-only), in explicit units.
+  if (netCompleteAll && !deltaUnknown) tokens.push({ id: "net", priority: TOKEN_METRIC, text: `+${added} -${removed} lines${bytesChanged && added === 0 && removed === 0 ? " (byte-only)" : ""}` });
+  if (files.length > 1) tokens.push({ id: "files", priority: TOKEN_METRIC, text: `${files.length} files` });
+  if (tool === "write") {
+    const writtenTotal = deltas.reduce((sum, delta) => sum + (delta.writtenTotal ?? 0), 0);
+    if (writtenTotal > 0) tokens.push({ id: "written-lines", priority: TOKEN_METRIC, text: `${writtenTotal} written line${writtenTotal === 1 ? "" : "s"}` });
+  }
+  return { rows, tokens };
+}
+
+function conservativeMutationModel(text: string, parsed: ReturnType<typeof parseReadBody>, tool: string, context: any, marker: "legacy" | "unknown data"): MutationCardModel {
+  // Historical or malformed receipts: labelled conservative view of the
+  // outcome text only — no computed ±counts, no parseSimpleDiff statistics,
+  // no counts mixed from untrusted fields.
+  const rows: JeitoCardRow[] = parsed.bodyLines.map((line, index) => ({ id: `legacy:${index}`, order: index, priority: 0, text: line }));
+  const tokens: JeitoFooterToken[] = [];
+  const state = tool === "write" ? writeStateFromText(text) : undefined;
+  const path = parsed.path ? shortenDisplayText(parsed.path, context) : "";
+  const outcome = tool === "write"
+    ? state === "created" || state === "overwritten" ? `${state}${path ? ` ${path}` : ""}` : firstLine(text, "write result")
+    : /^Edited\s/m.test(text) ? `edited${path ? ` ${path}` : ""}` : firstLine(text, "edit result");
+  tokens.push({ id: "outcome", priority: TOKEN_OUTCOME, text: outcome });
+  if (parsed.tag) tokens.push({ id: "identity-marker", priority: TOKEN_IDENTITY, text: `hash ${parsed.tag} (${marker})` });
+  else tokens.push({ id: "identity-marker", priority: TOKEN_IDENTITY, text: marker });
+  return { rows, tokens };
 }
 
 export function renderEditResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
   bindResultCard(context);
-  const expanded = isExpanded(options, context, theme);
   const text = textOf(result);
   const status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
   if (status === "pending") return framed([], labelWithStatus(status, "pending edit", theme), status, theme, width, "edit");
-  if (status === "error") return framed(previewBody(text || "edit failed", expanded, 18), labelWithStatus(status, "edit failed", theme), status, theme, width, "edit");
-  const parsed = parseReadBody(text);
-  const pathLabel = parsed.path ? shortenDisplayText(parsed.path, context) : undefined;
-  const rows = parseSimpleDiff(extractDiff(text));
-  const stats = diffStats(rows);
-  const body = rows.length ? renderDiffRows(rows, theme, expanded, width, false, EDIT_DIFF_COLLAPSED_ROWS, parsed.path, "edit diff") : previewBody(firstLine(text, "Edited."), true, 1);
-  const label = `edited${pathLabel ? ` ${pathLabel}` : ""} +${stats.added} -${stats.removed}${parsed.tag ? ` • hash ${parsed.tag}` : ""}`;
-  return framed(body, labelWithStatus(status, label, theme), status, theme, width, "edit", EDIT_RENDERED_UI_LINES);
+  const hasDto = isMutationDetails(result?.details);
+  if (status === "error" && !hasDto) return framed(previewBody(text || "edit failed"), labelWithStatus(status, "edit failed", theme), status, theme, width, "edit");
+  const model = mutationCardModel(result, "edit", context);
+  const label = labelWithStatus(status, joinMutationTokens(model.tokens, theme), theme);
+  return framed([], label, status, theme, width, "edit", MAX_RENDERED_UI_LINES, model);
 }
-
 export function renderWriteCall(args: any, theme: ThemeLike, context: any = {}): any {
   const path = typeof args?.path === "string" ? args.path : "...";
   const content = typeof args?.content === "string" ? args.content : "";
@@ -1203,31 +1559,16 @@ function writeStateFromText(text: string): "created" | "overwritten" | "error" |
 
 export function renderWriteResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
   bindResultCard(context);
-  const expanded = isExpanded(options, context, theme);
   const text = textOf(result);
   const state = writeStateFromText(text);
   const status: FrameStatus = state === "error" ? "error" : frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
   if (status === "pending") return framed([], labelWithStatus(status, "pending write", theme), status, theme, width, "write");
-  if (status === "error") return framed(previewBody(text || "write failed", expanded, 18), labelWithStatus(status, "write failed", theme), status, theme, width, "write");
-
-  const parsed = parseReadBody(text);
-  const pathLabel = parsed.path ? shortenDisplayText(parsed.path, context) : undefined;
-
-  if (state === "overwritten") {
-    const rows = parseSimpleDiff(extractDiff(text));
-    const stats = diffStats(rows);
-    const label = `overwritten${pathLabel ? ` ${pathLabel}` : ""} +${stats.added} -${stats.removed}${parsed.tag ? ` • hash ${parsed.tag}` : ""}`;
-    return framed(renderDiffRows(rows, theme, expanded, width, false, WRITE_DIFF_COLLAPSED_ROWS, parsed.path, "overwrite diff"), labelWithStatus(status, label, theme), status, theme, width, "write", WRITE_RENDERED_UI_LINES);
-  }
-
-  const bodyLines = parsed.bodyLines;
-  const sourceRows = bodyLines.filter(line => /^\d+:/.test(line));
-  const addedRows = sourceRowsToAddedDiffRows(sourceRows);
-  const body = addedRows.length ? renderDiffRows(addedRows, theme, expanded, width, false, WRITE_SOURCE_COLLAPSED_ROWS, parsed.path, "created file") : previewBody(text, expanded, 18);
-  if (!expanded && sourceRows.length > WRITE_SOURCE_COLLAPSED_ROWS) body.push(fg(theme, "muted", `… ${sourceRows.length - WRITE_SOURCE_COLLAPSED_ROWS} more written lines hidden · Ctrl+U to show`));
-  const label = state === "created" ? `created${pathLabel ? ` ${pathLabel}` : ""}${sourceRows.length ? ` • ${sourceRows.length} ${sourceRows.length === 1 ? "line" : "lines"}` : ""}${parsed.tag ? ` • hash ${parsed.tag}` : ""}` : firstLine(text, "wrote file");
-  return framed(body, labelWithStatus(status, label, theme), status, theme, width, "write", WRITE_RENDERED_UI_LINES);
+  const hasDto = isMutationDetails(result?.details);
+  if (status === "error" && !hasDto) return framed(previewBody(text || "write failed"), labelWithStatus(status, "write failed", theme), status, theme, width, "write");
+  const model = mutationCardModel(result, "write", context);
+  const label = labelWithStatus(status, joinMutationTokens(model.tokens, theme), theme);
+  return framed([], label, status, theme, width, "write", MAX_RENDERED_UI_LINES, model);
 }
 
 function countLines(text: string): number {
@@ -1235,12 +1576,10 @@ function countLines(text: string): number {
   return text.split("\n").filter(line => line.length > 0).length;
 }
 
-function previewBody(text: string, expanded: boolean, maxCollapsed = 12): string[] {
-  const lines = String(text ?? "").split("\n").filter(line => line.length > 0);
-  const shown = expanded ? lines : lines.slice(0, maxCollapsed);
-  const out = [...shown];
-  if (!expanded && lines.length > shown.length) out.push(`… ${lines.length - shown.length} more UI lines hidden · Ctrl+U to show`);
-  return out;
+function previewBody(text: string): string[] {
+  // Late owner: retain every available row and let the density block select
+  // at render(width); truncation is announced only by the footer indicator.
+  return String(text ?? "").split("\n").filter(line => line.length > 0);
 }
 function renderToolCallValidation(result: any, theme: ThemeLike, context: any, tool: string): any | undefined {
   const validation = result?.details?.validation;
@@ -1251,7 +1590,8 @@ function renderToolCallValidation(result: any, theme: ThemeLike, context: any, t
     validation.received ? `${fg(theme, "muted", "Received:")} ${String(validation.received)}` : "",
     ...(Array.isArray(validation.accepted) && validation.accepted.length ? [fg(theme, "accent", "Accepted forms:"), ...validation.accepted.map((item: unknown) => `  • ${String(item)}`)] : []),
     ...(Array.isArray(validation.guidance) && validation.guidance.length ? [fg(theme, "accent", "Guidance:"), ...validation.guidance.map((item: unknown) => `  • ${String(item)}`)] : []),
-    fg(theme, "muted", "Nothing executed; no project evidence was produced."),
+    fg(theme, "muted", String(validation.execution ?? "Nothing executed; no project evidence was produced.")),
+    ...(tool === "grep" ? grepRequestLines(context?.args) : []),
   ].filter(Boolean);
   return framed(lines, labelWithStatus("error", `${tool} invalid call`, theme), "error", theme, width, tool);
 }
@@ -1294,7 +1634,7 @@ export function renderLspValidateResult(result: any, options: any, theme: ThemeL
   if (!files.length) {
     const progress = result?.details?.progress;
     const label = progress ? `${progress.phase} ${Number(progress.completed ?? 0)}/${Number(progress.total ?? 0)}` : firstLine(text, "LSP validation");
-    return framed(previewBody(text, expanded, 18), labelWithStatus(baseStatus, label, theme), baseStatus, theme, width, "lsp_validate");
+    return framed(previewBody(text), labelWithStatus(baseStatus, label, theme), baseStatus, theme, width, "lsp_validate");
   }
 
   const counts = new Map<string, number>();
@@ -1315,18 +1655,16 @@ export function renderLspValidateResult(result: any, options: any, theme: ThemeL
         : uncertain > 0
           ? "warning"
           : "success";
-  const fileLimit = expanded ? files.length : Math.min(files.length, 12);
   const lines: string[] = [...callNormalizationLines(result, theme)];
-  for (const file of files.slice(0, fileLimit)) {
+  for (const file of files) {
     const fileStatus = String(file?.status ?? "unconfirmed");
     const count = Array.isArray(file?.diagnostics) ? file.diagnostics.length : 0;
     const color: ThemeColor = fileStatus === "clean" ? "success" : fileStatus === "diagnostics" ? "warning" : "muted";
     lines.push(`${fg(theme, color, fileStatus[0]?.toUpperCase() + fileStatus.slice(1))}: ${fg(theme, "toolOutput", String(file?.path ?? ""))}${count ? ` · ${count} ${count === 1 ? "diagnostic" : "diagnostics"}` : ""}${file?.note ? ` · ${file.note}` : ""}`);
-    const diagnosticLimit = expanded ? count : Math.min(count, 2);
-    for (const diagnostic of (file?.diagnostics ?? []).slice(0, diagnosticLimit)) lines.push(`  ${fg(theme, "warning", "→")} ${lspDiagnosticLabel(diagnostic)}`);
-    if (!expanded && count > diagnosticLimit) lines.push(`  … ${count - diagnosticLimit} more diagnostics hidden · Ctrl+U to show`);
+    for (const diagnostic of file?.diagnostics ?? []) lines.push(`  ${fg(theme, "warning", "→")} ${lspDiagnosticLabel(diagnostic)}`);
   }
-  if (!expanded && files.length > fileLimit) lines.push(`… ${files.length - fileLimit} more files hidden · Ctrl+U to show`);
+  // Every file and diagnostic row is retained until render(width); the density
+  // block owns selection, the exact fleet budget and the footer-only omission.
   const summary = [
     diagnostics ? `${diagnostics} ${diagnostics === 1 ? "diagnostic file" : "diagnostic files"}` : "",
     clean ? `${clean} clean` : "",
@@ -1363,15 +1701,15 @@ function pathCandidateCount(text: string): number {
   return Math.max(0, countLines(text) - 3);
 }
 
-function pathSearchPreview(text: string, expanded: boolean): string[] {
-  return previewBody(text, expanded, expanded ? 80 : 22);
+function pathSearchPreview(text: string): string[] {
+  return previewBody(text);
 }
 
-function structuredFindPreview(result: any, expanded: boolean, theme: ThemeLike): string[] | undefined {
+function structuredFindPreview(result: any, theme: ThemeLike): string[] | undefined {
   const data = result?.details?.native?.data;
   if (!Array.isArray(data?.entries) || !Array.isArray(data?.patterns)) return undefined;
   const lines: string[] = [];
-  const patterns = data.patterns.map((pattern: any) => String(pattern?.input ?? pattern?.normalized ?? "*"));
+  const patterns: string[] = data.patterns.map((pattern: any) => String(pattern?.input ?? pattern?.normalized ?? "*"));
   if (patterns.length === 1) {
     const count = data.entries.filter((entry: any) => Array.isArray(entry?.matchedPatterns) && entry.matchedPatterns.includes(patterns[0])).length;
     lines.push(`${fg(theme, "accent", patterns[0]!)} ${fg(theme, "muted", "·")} ${count} ${count === 1 ? "file" : "files"}`);
@@ -1382,15 +1720,13 @@ function structuredFindPreview(result: any, expanded: boolean, theme: ThemeLike)
     });
     lines.push(parts.join(` ${fg(theme, "muted", "·")} `));
   }
-  const entryLimit = expanded ? data.entries.length : Math.min(data.entries.length, Math.max(8, 21 - patterns.length));
-  for (const entry of data.entries.slice(0, entryLimit)) {
+  for (const entry of data.entries) {
     const attribution = Array.isArray(entry?.matchedPatterns) && entry.matchedPatterns.length > 1
       ? ` · ${entry.matchedPatterns.join(", ")}`
       : "";
     const tokens = Number(entry?.tokenEstimate) > 0 ? `  ${fg(theme, "muted", `~${entry.tokenEstimate} tokens`)}` : "";
     lines.push(`${fileIcon(theme, String(entry?.path ?? ""), String(entry?.kind ?? "file"))}${fg(theme, "toolOutput", String(entry?.path ?? ""))}${tokens}${attribution}`);
   }
-  if (!expanded && data.entries.length > entryLimit) lines.push(`… ${data.entries.length - entryLimit} more paths hidden · Ctrl+U to show`);
   return lines;
 }
 
@@ -1398,8 +1734,9 @@ function structuredLsPreview(result: any, expanded: boolean, theme: ThemeLike, c
   const entries = nativeDataRecords(result, "entries");
   if (!entries.length) return undefined;
   const view = String(context?.args?.view ?? "list");
-  const limit = expanded ? entries.length : Math.min(entries.length, 24);
-  const shown = entries.slice(0, limit);
+  // Retain every entry until render(width): the density block owns selection,
+  // the exact fleet budget and the footer-only omission indicator.
+  const shown = entries;
   const decorate = (entry: any, name: string) => {
     const path = String(entry?.path ?? "");
     const kind = String(entry?.kind ?? "file");
@@ -1432,20 +1769,18 @@ function structuredLsPreview(result: any, expanded: boolean, theme: ThemeLike, c
   } else {
     lines = shown.map((entry: any) => decorate(entry, basename(String(entry?.path ?? "")) || String(entry?.path ?? "")));
   }
-  if (!expanded && entries.length > limit) lines.push(`… ${entries.length - limit} more entries hidden · Ctrl+U to show`);
   return lines;
 }
 
 export function renderFindResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
   bindResultCard(context);
-  const expanded = isExpanded(options, context, theme);
   const text = textOf(result);
   const status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
   if (status === "pending") return framed([], labelWithStatus(status, "pending path search", theme), status, theme, width, "find");
-  if (status === "error") return framed(previewBody(text || "find failed", expanded, 18), labelWithStatus(status, "path search failed", theme), status, theme, width, "find");
+  if (status === "error") return framed(previewBody(text || "find failed"), labelWithStatus(status, "path search failed", theme), status, theme, width, "find");
   const paths = nativeReturned(result) ?? pathCandidateCount(text);
-  return framed(structuredFindPreview(result, expanded, theme) ?? pathSearchPreview(text, expanded), labelWithStatus(status, `${paths} ${paths === 1 ? "file" : "files"}`, theme), status, theme, width, "find");
+  return framed(structuredFindPreview(result, theme) ?? pathSearchPreview(text), labelWithStatus(status, `${paths} ${paths === 1 ? "file" : "files"}`, theme), status, theme, width, "find");
 }
 
 export function renderLsCall(args: any, theme: ThemeLike, context: any = {}): any {
@@ -1463,21 +1798,44 @@ export function renderLsResult(result: any, options: any, theme: ThemeLike, cont
   const status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
   if (status === "pending") return framed([], labelWithStatus(status, "pending directory shape", theme), status, theme, width, "ls");
-  if (status === "error") return framed(previewBody(text || "ls failed", expanded, 18), labelWithStatus(status, "directory listing failed", theme), status, theme, width, "ls");
+  if (status === "error") return framed(previewBody(text || "ls failed"), labelWithStatus(status, "directory listing failed", theme), status, theme, width, "ls");
   const entries = nativeDataRecords(result, "entries");
   const files = entries.filter(entry => entry?.kind === "file").length;
   const directories = entries.filter(entry => entry?.kind === "directory").length;
-  return framed(structuredLsPreview(result, expanded, theme, context) ?? previewBody(text, expanded, expanded ? 100 : 24), labelWithStatus(status, `${files} ${files === 1 ? "file" : "files"} • ${directories} ${directories === 1 ? "directory" : "directories"}`, theme), status, theme, width, "ls");
+  return framed(structuredLsPreview(result, expanded, theme, context) ?? previewBody(text), labelWithStatus(status, `${files} ${files === 1 ? "file" : "files"} • ${directories} ${directories === 1 ? "directory" : "directories"}`, theme), status, theme, width, "ls");
 }
+
+// These are supplied arguments, not execution normalization or resolved scope.
+// Optional request annotations follow delivered facts in the existing selector.
+function grepRequestLines(args: any): string[] {
+  if (typeof args?.cursor === "string") return [];
+  const legacy = args?.focus && typeof args.focus === "object" && !Array.isArray(args.focus) ? args.focus : undefined;
+  const targeted = args?.target !== undefined || legacy?.target !== undefined;
+  if (!targeted && args?.focus === undefined) return [];
+  const lines: string[] = [];
+  if (args?.target !== undefined) lines.push(`Target: ${JSON.stringify(args.target)}`);
+  if (legacy?.target !== undefined) lines.push(`Focus target: ${JSON.stringify(legacy.target)}`);
+  if (legacy) {
+    if (legacy.evidence !== undefined) lines.push(`Focus evidence: ${JSON.stringify(legacy.evidence)}`);
+    if (Object.keys(legacy).some(key => key !== "target" && key !== "evidence") || (legacy.target === undefined && legacy.evidence === undefined)) lines.push(`Focus (raw): ${JSON.stringify(legacy)}`);
+  } else if (args?.focus !== undefined) lines.push(`Focus: ${JSON.stringify(args.focus)}`);
+  if (args?.pattern !== undefined) lines.push(`${targeted ? "Question" : "Pattern"}: ${JSON.stringify(args.pattern)}`);
+  if (args?.query !== undefined) lines.push(`Query alias: ${JSON.stringify(args.query)}`);
+  if (args?.paths !== undefined) lines.push(`Paths: ${JSON.stringify(args.paths)}`);
+  return lines;
+}
+
 
 export function renderGrepCall(args: any, theme: ThemeLike, context: any = {}): any {
   if (typeof args?.cursor === "string") return framedCall("grep", `continue ${args.cursor}${args?.contextLines !== undefined ? ` · C${args.contextLines}` : ""}`, theme, context);
-  const subject = args?.pattern ?? args?.query ?? args?.target ?? args?.focus?.target;
-  const pattern = typeof subject === "string" ? JSON.stringify(subject) : "\"\"";
-  const output = typeof args?.output === "string" ? args.output : "ranked";
-  const paths = Array.isArray(args?.paths) ? `${args.paths.length} targets` : typeof args?.paths === "string" ? args.paths : ".";
+  const target = args?.target !== undefined ? args.target : args?.focus?.target;
+  const subject = target !== undefined ? target : args?.pattern ?? args?.query;
+  const output = args?.output === undefined ? "ranked" : String(args.output);
+  const request = grepRequestLines(args);
+  const paths = args?.paths !== undefined ? `paths ${JSON.stringify(args.paths)}` : target === undefined ? "paths default" : "";
   const semantics = [args?.syntax ?? "auto", args?.case ?? "smart", args?.visibility ?? "project", args?.contextLines !== undefined ? `C${args.contextLines}` : "", args?.glob ? `glob ${args.glob}` : ""].filter(Boolean).join(" · ");
-  return framedCall("grep", `${output} ${pattern} in ${paths} · ${semantics}`, theme, context);
+  const detail = [`${output} ${JSON.stringify(subject === undefined ? "" : subject)}`, ...request.slice(target !== undefined ? 1 : 0), request.length ? "" : paths, semantics].filter(Boolean).join(" · ");
+  return framedCall("grep", detail, theme, context);
 }
 
 function grepCounts(text: string): { matches: number; files: number } {
@@ -1487,22 +1845,6 @@ function grepCounts(text: string): { matches: number; files: number } {
   return { matches, files };
 }
 
-function grepPreview(text: string, expanded: boolean): string[] {
-  if (expanded) return previewBody(text, true, 100);
-  const lines = text.split("\n");
-  const keep = lines.filter(line => /^(Exact search|Scope:|Glob:|# Search:|###\s+|Live source authority|\[[^\]]+#[0-9A-F]{8}\] lines\s|\s*→|\s*\d+\s*[│|]|```)/.test(line));
-  const shown = keep.slice(0, 22);
-  if (keep.length > shown.length) shown.push(`… ${keep.length - shown.length} more match rows hidden · Ctrl+U to show`);
-  return shown;
-}
-
-function compactOutline(outline: any[], expanded: boolean, groupCount: number): any[] {
-  if (!Array.isArray(outline) || !outline.length) return [];
-  if (expanded) return outline;
-  const selected = Math.max(0, outline.findIndex(item => item?.selected));
-  const radius = groupCount === 1 ? 2 : groupCount === 2 ? 1 : 0;
-  return outline.slice(Math.max(0, selected - radius), Math.min(outline.length, selected + radius + 1));
-}
 
 function compactLineRanges(lines: number[]): string {
   const sorted = [...new Set(lines.filter(Number.isInteger))].sort((a, b) => a - b);
@@ -1517,11 +1859,11 @@ function compactLineRanges(lines: number[]): string {
   return ranges.join(",");
 }
 
-function highlightedEvidenceRow(theme: ThemeLike, path: string, line: number, text: string, matched: boolean): string {
+function highlightedEvidenceRow(theme: ThemeLike, path: string, line: number, text: string, matched: boolean, notice = ""): string {
   const code = highlightReadCodeBlock(text, readLanguage(path))[0] ?? text;
   const marker = matched ? fg(theme, "accent", "→") : " ";
   const gutter = `${fg(theme, "dim", String(line).padStart(4, " "))} ${fg(theme, "muted", matched ? "│" : "┆")}`;
-  return `${marker} ${gutter} ${matched ? bold(theme, code) : code}${ANSI_RESET}`;
+  return `${marker} ${gutter} ${notice}${matched ? bold(theme, code) : code}${ANSI_RESET}`;
 }
 function coverageReasonSuffix(completeness: unknown): string {
   if (!completeness || typeof completeness !== "object") return "";
@@ -1538,10 +1880,14 @@ function coverageReasonSuffix(completeness: unknown): string {
   return label ? ` · incomplete: ${label}` : " · incomplete: unspecified";
 }
 
-function structuredMatchesPreview(result: any, expanded: boolean, theme: ThemeLike): string[] | undefined {
+function structuredMatchesPreview(result: any, theme: ThemeLike): JeitoCardRow[] | undefined {
   const data = result?.details?.native?.data;
   if (data?.mode !== "matches" || !Array.isArray(data.groups)) return undefined;
-  const lines: string[] = [];
+  const rows: JeitoCardRow[] = [];
+  const add = (text: string, priority = 0, group?: string, heading = false) => {
+    const order = rows.length;
+    rows.push({ id: `matches:${order}`, order, priority, text, group, heading });
+  };
   const resolved = data.resolved ?? {};
   const resolvedSyntax = String(resolved.syntax ?? "matches");
   const filters = Array.isArray(data.filter) ? data.filter : [];
@@ -1549,66 +1895,114 @@ function structuredMatchesPreview(result: any, expanded: boolean, theme: ThemeLi
   const filterLabel = filters.some((filter: any) => filter?.customOverride) ? "custom nav"
     : filters.some((filter: any) => filter?.source === "gitignore") ? "gitignore"
     : "explicit";
-  lines.push(`${fg(theme, "muted", resolvedSyntax)} ${fg(theme, "muted", "·")} ${fg(theme, "muted", filterLabel)} ${Number(resolved.contextLines ?? 0) ? fg(theme, "muted", `C${Number(resolved.contextLines)}`) : ""}`.trim());
+  add(`${fg(theme, "muted", resolvedSyntax)} ${fg(theme, "muted", "·")} ${fg(theme, "muted", filterLabel)} ${Number(resolved.contextLines ?? 0) ? fg(theme, "muted", `C${Number(resolved.contextLines)}`) : ""}`.trim());
 
   const sourceRows = Array.isArray(data.sourceRows) ? data.sourceRows : [];
-  const groupLimit = expanded ? data.groups.length : Math.min(data.groups.length, 4);
-  const rowLimit = expanded ? Number.POSITIVE_INFINITY : data.groups.length === 1 ? 9 : data.groups.length === 2 ? 5 : 3;
-  for (const group of data.groups.slice(0, groupLimit)) {
+  // Native blocks and groups have the same order. Owner ranges cannot recover
+  // context attribution: an owner may split after 20 matches, and shared
+  // context is emitted only in its first block. Read the delivered boundaries,
+  // never private source snapshots or a guessed numeric context radius.
+  const matchesGroupHeader = (line: string, group: any): boolean => {
+    if (!line.startsWith("### ") || !/\d+\s+match(?:es)?\]?$/.test(line)) return false;
+    const headerMatch = /^### (?:\[([^#\]]+)#[0-9A-F]{8}\]|([^:\s]+))/.exec(line);
+    const headerPath = headerMatch?.[1] ?? headerMatch?.[2];
+    if (headerPath !== group?.path) return false;
+    if (group?.outline?.length) return line.includes(" · ");
+    const start = group?.owner?.start ?? group?.matches?.[0]?.line ?? 1;
+    const end = group?.owner?.end ?? group?.matches?.at?.(-1)?.line ?? start;
+    const label = group?.owner ? `${group.owner.kind} ${group.owner.name}` : "exact lines";
+    const rangeA = start === end ? String(start) : `${start}-${end}`;
+    const rangeB = start === end ? String(start) : `${start}..${end}`;
+    return (line.includes(`:${rangeA}`) || line.includes(`:${rangeB}`)) && line.includes(`[${label} · `);
+  };
+  const delivered: Map<number, string>[] = data.groups.map(() => new Map<number, string>());
+  let blockIndex = -1;
+  let inBlock = false;
+  const footerConnections: string[] = [];
+  const footerNearSymbols: string[] = [];
+  let footerSection: "none" | "connections" | "near" = "none";
+  for (const line of textOf(result).split("\n")) {
+    if (line === "Connections:") { inBlock = false; footerSection = "connections"; continue; }
+    if (line === "Near symbols:") { inBlock = false; footerSection = "near"; continue; }
+    if (footerSection === "connections") {
+      if (line.startsWith("  ")) { footerConnections.push(line.trim()); continue; }
+      footerSection = "none";
+    } else if (footerSection === "near") {
+      if (line.startsWith("- ")) { footerNearSymbols.push(line.slice(2).trim()); continue; }
+      footerSection = "none";
+    }
+    if (blockIndex + 1 < data.groups.length && matchesGroupHeader(line, data.groups[blockIndex + 1])) {
+      blockIndex++;
+      inBlock = true;
+      continue;
+    }
+    if (!inBlock) continue;
+    const source = /^(\d+)[:-] /.exec(line);
+    if (source) delivered[blockIndex]!.set(Number(source[1]), line.slice(source[0].length));
+    else if (line === "" && delivered[blockIndex]!.size) inBlock = false;
+  }
+  const hasBlocks = data.groups.length > 0 && blockIndex === data.groups.length - 1;
+  // Older data-only receipts can bind rows when their path has one group. If
+  // same-path attribution is absent, preserve the delivered text instead of
+  // inventing ownership or duplicating every row under every same-path owner.
+  if (!hasBlocks && sourceRows.some((row: any) => data.groups.filter((group: any) => group?.path === row?.path).length > 1)) return undefined;
+  for (const [groupIndex, group] of data.groups.entries()) {
+    const identity = `matches-group:${groupIndex}`;
     const owner = group?.owner;
     const start = owner?.start ?? group?.matches?.[0]?.line ?? 1;
     const end = owner?.end ?? group?.matches?.at?.(-1)?.line ?? start;
     const label = owner ? `${owner.kind} ${owner.name}` : "exact lines";
-    lines.push(`${fg(theme, "toolOutput", `${group.path}:${start}-${end}`)} ${fg(theme, "accent", `[${label}]`)}`);
-    for (const item of compactOutline(group?.outline ?? [], expanded, data.groups.length)) {
+    add(`${fg(theme, "toolOutput", `${group.path}:${start}-${end}`)} ${fg(theme, "accent", `[${label}]`)}`, 0, identity, true);
+    const outline = Array.isArray(group?.outline) ? group.outline : [];
+    const selected = Math.max(0, outline.findIndex((item: any) => item?.selected));
+    for (const [index, item] of outline.entries()) {
       const marker = item?.selected ? fg(theme, "accent", "→") : fg(theme, "muted", "·");
       const itemName = String(item?.name ?? "");
       const outlineLabel = String(item?.kind ?? "") === "import" && itemName.startsWith("import ") ? itemName : `${item?.kind} ${itemName}`;
-      lines.push(`${marker} ${fg(theme, "muted", `[${item?.start}-${item?.end}]`)} ${outlineLabel}`);
+      add(`${marker} ${fg(theme, "muted", `[${item?.start}-${item?.end}]`)} ${outlineLabel}`, item?.selected ? 0 : 2 + Math.abs(index - selected), identity);
     }
     const matchLines = new Set((group?.matches ?? []).map((match: any) => Number(match?.line)));
-    const context = Number(resolved.contextLines ?? 0);
-    const bounds = (group?.matches ?? []).reduce((value: { low: number; high: number }, match: any) => ({
-      low: Math.min(value.low, Math.max(1, Number(match?.line ?? 1) - context)),
-      high: Math.max(value.high, Number(match?.line ?? 1) + context),
-    }), { low: Number.POSITIVE_INFINITY, high: 0 });
-    const allRows = sourceRows
-      .filter((row: any) => row?.path === group?.path && Number(row?.line) >= bounds.low && Number(row?.line) <= bounds.high);
-    const rows = (expanded ? allRows : [...allRows]
-      .sort((left: any, right: any) => {
-        const distance = (row: any) => Math.min(...[...matchLines].map(line => Math.abs(Number(row?.line) - Number(line))));
-        return distance(left) - distance(right) || Number(left?.line) - Number(right?.line);
-      })
-      .slice(0, rowLimit))
-      .sort((left: any, right: any) => Number(left?.line) - Number(right?.line));
-    for (const row of rows) lines.push(highlightedEvidenceRow(theme, group.path, Number(row.line), String(row.text ?? ""), matchLines.has(Number(row.line))));
-    if (!rows.length) {
-      for (const match of (group?.matches ?? []).slice(0, rowLimit)) lines.push(highlightedEvidenceRow(theme, group.path, Number(match.line), String(match.text ?? ""), true));
-    } else if (!expanded && data.groups.length <= 2 && allRows.length > rows.length) {
-      lines.push(`  … ${allRows.length - rows.length} more context ${allRows.length - rows.length === 1 ? "row" : "rows"} hidden`);
+    const owned = new Map<number, string>(hasBlocks ? delivered[groupIndex] : []);
+    if (!hasBlocks) for (const row of sourceRows) {
+      if (row?.path === group?.path) owned.set(Number(row.line), String(row.text ?? ""));
+    }
+    // Clipped matches remain display evidence even though native sourceRows
+    // intentionally omits them. Merge by line, not only when ALL context is
+    // absent; do not add these fragments to the authority manifest below.
+    for (const match of group?.matches ?? []) {
+      const line = Number(match.line);
+      if (!owned.has(line)) owned.set(line, String(match.text ?? ""));
+    }
+    const distance = (line: number) => Math.min(...[...matchLines].map(matchLine => Math.abs(line - Number(matchLine))));
+    for (const [line, text] of [...owned].sort((left, right) => left[0] - right[0])) {
+      const matched = matchLines.has(line);
+      const clipped = (group?.matches ?? []).some((match: any) => Number(match.line) === line && match.textClipped)
+        || (hasBlocks && !sourceRows.some((row: any) => row?.path === group?.path && Number(row.line) === line && row.text === text));
+      const fragment = clipped ? fg(theme, "warning", "[clipped; not source authority] ") : "";
+      add(highlightedEvidenceRow(theme, group.path, line, text, matched, fragment), matched ? 0 : 2 + distance(line), identity);
     }
   }
 
   for (const exception of Array.isArray(data.exceptions) ? data.exceptions : []) {
-    lines.push(`${fg(theme, "warning", "Exceptional:")} ${exception?.path} · ${String(exception?.outcome ?? "exception").toLowerCase()} · ${exception?.reason ?? "unspecified"}`);
+    add(`${fg(theme, "warning", "Exceptional:")} ${exception?.path} · ${String(exception?.outcome ?? "exception").toLowerCase()} · ${exception?.reason ?? "unspecified"}`);
   }
   const targets = Array.isArray(data.targets) ? data.targets : [];
   if (targets.length > 1) {
     const completed = targets.filter((target: any) => ["searched", "zero"].includes(String(target?.outcome).toLowerCase())).length;
-    lines.push(`Targets: ${completed} completed · ${targets.length - completed} exceptional`);
+    add(`Targets: ${completed} completed · ${targets.length - completed} exceptional`);
   }
   for (const target of targets) {
     const outcome = String(target?.outcome ?? "").toLowerCase();
     if (outcome !== "searched" || Number(target?.occurrences ?? 0) === 0) {
       const reasons = Array.isArray(target?.reasons) && target.reasons.length ? ` · ${target.reasons.join("; ")}` : "";
-      lines.push(`${fg(theme, outcome === "error" ? "error" : "warning", "Target:")} ${target?.requested} · ${outcome}${reasons}`);
+      add(`${fg(theme, outcome === "error" ? "error" : "warning", "Target:")} ${target?.requested} · ${outcome}${reasons}`);
     }
   }
   const coverage = data.coverage ?? {};
   const clipped = Number(coverage.clippedSourceLines ?? 0);
   if (clipped > 0) {
-    lines.push(`Presentation: ${clipped} oversized source ${clipped === 1 ? "line" : "lines"} clipped · exact spans preserved`);
-    lines.push(fg(theme, "warning", "Authority: clipped source rows are not certified"));
+    add(`Presentation: ${clipped} oversized source ${clipped === 1 ? "line" : "lines"} clipped · exact spans preserved`);
+    add(fg(theme, "warning", "Authority: clipped source rows are not certified"));
   }
   const artifacts = Array.isArray(result?.details?.envelope?.artifacts) ? result.details.envelope.artifacts : [];
   for (const artifact of artifacts) {
@@ -1616,73 +2010,85 @@ function structuredMatchesPreview(result: any, expanded: boolean, theme: ThemeLi
     if (!match) continue;
     const authorityLines = sourceRows.filter((row: any) => row?.path === match[1]).map((row: any) => Number(row.line));
     const rangeText = compactLineRanges(authorityLines);
-    lines.push(fg(theme, "success", rangeText ? `[${match[1]}#${match[2]}] lines ${rangeText}` : `[${match[1]}#${match[2]}] live authority`));
+    add(fg(theme, "success", rangeText ? `[${match[1]}#${match[2]}] lines ${rangeText}` : `[${match[1]}#${match[2]}] live authority`));
   }
   const occurrenceCount = Number(coverage.occurrences ?? 0);
-  lines.push(`${fg(theme, "muted", "◉")} ${occurrenceCount} ${occurrenceCount === 1 ? "occurrence" : "occurrences"}${fg(theme, "muted", coverage.complete === false ? " · partial" : "")}${coverageReasonSuffix(result?.details?.native?.completeness)}`);
-  if (typeof data.cursor === "string") lines.push(`More matches: continue with grep({cursor:"${data.cursor}", contextLines:N}) — cursor only, no other fields`);
-  if (!expanded && data.groups.length > groupLimit) lines.push(`… ${data.groups.length - groupLimit} more blocks hidden · Ctrl+U to show`);
-  return lines;
+  add(`${fg(theme, "muted", "◉")} ${occurrenceCount} ${occurrenceCount === 1 ? "occurrence" : "occurrences"}${fg(theme, "muted", coverage.complete === false ? " · partial" : "")}${coverageReasonSuffix(result?.details?.native?.completeness)}`);
+  if (footerConnections.length) {
+    add(fg(theme, "accent", "Connections:"), 1, "matches:connections", true);
+    for (const item of footerConnections) add(`  ${fg(theme, "muted", item)}`, 1, "matches:connections");
+  }
+  if (footerNearSymbols.length) {
+    add(fg(theme, "accent", "Near symbols:"), 1, "matches:near", true);
+    for (const item of footerNearSymbols) add(`  ${fg(theme, "muted", item)}`, 1, "matches:near");
+  }
+  if (typeof data.cursor === "string") add(`More matches: continue with grep({cursor:"${data.cursor}", contextLines:N}) — cursor only, no other fields`);
+  return rows;
 }
-function structuredRankedPreview(result: any, expanded: boolean, theme: ThemeLike): string[] | undefined {
+function structuredRankedPreview(result: any, theme: ThemeLike): string[] | undefined {
   const data = result?.details?.native?.data;
   if (data?.mode === "matches" || !Array.isArray(data?.matches)) return undefined;
-  const lines: string[] = [];
   const definitions = Number(data.definitions ?? data.matches.filter((match: any) => match?.role === "definition").length);
   const usages = Number(data.usages ?? data.matches.filter((match: any) => match?.role !== "definition").length);
+  const symbol = String(data.matches[0]?.symbol ?? data.query ?? data.kind ?? "ranked");
   const facets = data.facetTotals ?? {};
-  const primarySymbol = String(data.matches[0]?.symbol ?? data.query ?? data.kind ?? "ranked");
-  const headerParts = [
-    `${definitions} def`,
-    `${usages} use`,
-    Number(facets.tests ?? 0) ? `${facets.tests} test${Number(facets.tests)===1?"":"s"}` : "",
-    Number(facets.implementations ?? 0) ? `${facets.implementations} impl` : "",
-  ].filter(Boolean).join(` ${fg(theme, "muted", "·")} `);
-  lines.push(`${fg(theme, "accent", "◉")} ${fg(theme, "toolOutput", primarySymbol)} ${fg(theme, "muted", "—")} ${headerParts}`);
-  const sourceRows = Array.isArray(data.sourceRows) ? data.sourceRows : [];
-  const shownRows: Array<{ path: string; line: number }> = [];
-  const limit = expanded ? data.matches.length : Math.min(data.matches.length, 6);
-  for (const match of data.matches.slice(0, limit)) {
-    const location = match?.location ?? {};
-    const path = String(location.path ?? "");
-    const start = Number(location.start ?? 1);
-    const end = Number(location.end ?? start);
-    const label = [match?.role, match?.symbol].filter(Boolean).join(" ") || "ranked match";
-    const row = sourceRows.find((candidate: any) => candidate?.path === path && Number(candidate?.line) === start)
-      ?? sourceRows.find((candidate: any) => candidate?.path === path && Number(candidate?.line) >= start && Number(candidate?.line) <= end);
-    if (row) {
-      shownRows.push({ path, line: Number(row.line) });
-      const code = highlightReadCodeBlock(String(row.text ?? ""), readLanguage(path))[0] ?? String(row.text ?? "");
-      const roleTag = fg(theme, "muted", ` [${label.split(" ").pop() ?? label}]`);
-      lines.push(`${fg(theme, "accent", "→")} ${fg(theme, "toolOutput", `${path}:${start}`)} ${fg(theme, "muted", "│")} ${code}${roleTag}${ANSI_RESET}`);
-    } else {
-      lines.push(`${fg(theme, "toolOutput", `${path}:${start}-${end}`)} ${fg(theme, "accent", `[${label}]`)}`);
-    }
-  }
-  if (!expanded && data.matches.length > limit) lines.push(`… ${data.matches.length - limit} more ranked matches hidden · Ctrl+U to show`);
-  const artifacts = Array.isArray(result?.details?.envelope?.artifacts) ? result.details.envelope.artifacts : [];
-  for (const artifact of artifacts) {
-    const parsed = /^\[([^#\]]+)#([0-9A-F]{8})\]$/.exec(String(artifact));
-    if (!parsed) continue;
-    const visible = shownRows.filter(row => row.path === parsed[1]).map(row => row.line);
-    if (visible.length) lines.push(fg(theme, "success", `[${parsed[1]}#${parsed[2]}] lines ${compactLineRanges(visible)}`));
-  }
+  const counts = [`${definitions} def`, `${usages} use`,
+    Number(facets.tests ?? 0) ? `${facets.tests} test${Number(facets.tests) === 1 ? "" : "s"}` : "",
+    Number(facets.implementations ?? 0) ? `${facets.implementations} impl` : ""].filter(Boolean).join(" · ");
   const total = Number(data.totalFound ?? result?.details?.native?.completeness?.total ?? data.matches.length);
-  lines.push(`Coverage: ranked page · ${data.matches.length}/${total} structured matches shown${coverageReasonSuffix(result?.details?.native?.completeness)}`);
-  return lines;
+  const controls = [
+    `${fg(theme, "accent", "◉")} ${fg(theme, "toolOutput", symbol)} — selected matches: ${counts}`,
+    `Coverage: ranked page · ${data.matches.length}/${total} structured matches shown${coverageReasonSuffix(result?.details?.native?.completeness)}`,
+  ];
+  const body: string[] = [];
+  const sourceRows = Array.isArray(data.sourceRows) ? data.sourceRows : [];
+  // Keep the delivered composition, not a one-row-per-match reconstruction.
+  // The shared frame reads density on every render and reveals this full body.
+  const text = textOf(result);
+  for (const original of text.split("\n")) {
+    const line = stripAnsi(original);
+    if (!line.trim()) continue;
+    // Source text cannot become metadata, even without structured authority.
+    const numbered = /^\s*(?:\[(\d+)-\d+\]|(\d+)):\s?(.*)$/.exec(line);
+    if (numbered) {
+      const row = sourceRows.find((candidate: any) => Number(candidate?.line) === Number(numbered[1] ?? numbered[2]) && String(candidate?.text ?? "") === numbered[3]);
+      body.push(row ? `${line.slice(0, line.length - numbered[3]!.length)}${highlightReadCodeBlock(numbered[3]!, readLanguage(String(row.path)))[0] ?? numbered[3]}${ANSI_RESET}` : original);
+      continue;
+    }
+    const identity = /^\[([^#\]]+)#([0-9A-F]{8})\](?: lines .*)?$/.exec(line);
+    if (identity) {
+      // Model authority may include rows hidden or width-clipped by this UI.
+      controls.push(`Source identity: [${identity[1]}#${identity[2]}] (not UI row authority)`);
+      continue;
+    }
+    const limitation = /^(?:Documentation attachment|Prepared connections unavailable|Connection coverage remains limited|Structured key context withheld)/.test(line);
+    if (/^(?:Scope:|Filter:|More:|Authored references limited:)/.test(line) || limitation) {
+      controls.push(fg(theme, limitation || /(?:unavailable|limited|withheld)/i.test(line) ? "warning" : "muted", original));
+      continue;
+    }
+    // Focus target is the address spelling saved by earlier versions.
+    if (/^(?:Ranked behavior search:|Resolved:|Question:|Focus:|Question terms:|Selected by |Focus target:|Address:|kind:|Live source authority|\(~)/.test(line)) continue;
+    body.push(original);
+  }
+  if (!text.trim()) body.push(fg(theme, "warning", "Delivered body unavailable; native source is not substituted."));
+  return [...controls, ...body];
 }
 
 export function renderGrepResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
   bindResultCard(context);
   const validation = renderToolCallValidation(result, theme, context, "grep");
   if (validation) return validation;
-  const expanded = isExpanded(options, context, theme);
   const text = textOf(result);
   const status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
-  if (status === "pending") return framed([], labelWithStatus(status, "pending exact search", theme), status, theme, width, "grep");
-  if (status === "error") return framed(previewBody(text || "grep failed", expanded, 18), labelWithStatus(status, "exact search failed", theme), status, theme, width, "grep");
-  const structured = structuredMatchesPreview(result, expanded, theme) ?? structuredRankedPreview(result, expanded, theme);
+  const request = grepRequestLines(context?.args);
+  const data = result?.details?.native?.data;
+  const mode = data?.mode ?? data?.resolved?.output ?? context?.args?.output;
+  const search = mode === "ranked" || mode === "matches" ? `${mode} search` : "search";
+  if (status === "pending") return framed(request, labelWithStatus(status, `pending ${search}`, theme), status, theme, width, "grep");
+  if (status === "error") return framed([...previewBody(text || "grep failed"), ...request], labelWithStatus(status, `${search} failed`, theme), status, theme, width, "grep");
+  const matchRows = structuredMatchesPreview(result, theme);
+  const structured = matchRows ? undefined : structuredRankedPreview(result, theme);
   const fallback = grepCounts(text);
   const coverage = result?.details?.native?.data?.coverage;
   const matches = Number.isInteger(coverage?.occurrences) ? coverage.occurrences : (nativeReturned(result) ?? fallback.matches);
@@ -1697,206 +2103,33 @@ export function renderGrepResult(result: any, options: any, theme: ThemeLike, co
     nativeDataRecords(result, "exceptions").length,
     nativeDataRecords(result, "targets").filter(target => !["searched", "zero"].includes(String(target?.outcome ?? "").toLowerCase())).length,
   );
-  const body = structured ? [...callNormalizationLines(result, theme), ...structured] : grepPreview(text, expanded);
-  return framed(body, labelWithStatus(status, `${matches} ${matches === 1 ? "match" : "matches"}${files ? ` • ${files} ${files === 1 ? "file" : "files"}` : ""}${exceptionCount ? ` • ${exceptionCount} ${exceptionCount === 1 ? "exception" : "exceptions"}` : ""}`, theme), status, theme, width, "grep");
-}
-
-export function renderExploreCall(args: any, theme: ThemeLike, context: any = {}): any {
-  const view = typeof args?.view === "string" ? `${args.view}` : "code";
-  const operation = view === "code" && typeof args?.operation === "string" ? ` · ${args.operation}` : "";
-  const identityValue = view === "map" ? args?.query : args?.anchor;
-  const identity = (typeof identityValue === "string" && identityValue) || typeof identityValue === "number" ? ` · ${JSON.stringify(identityValue)}` : "";
-  const scope = typeof args?.scope === "string" ? ` in ${args.scope}` : "";
-  const incompatible = view === "code" && args?.query !== undefined
-    ? `supplied query ${JSON.stringify(args.query)}`
-    : view === "map" && args?.anchor !== undefined
-      ? `supplied anchor ${JSON.stringify(args.anchor)}`
-      : "";
-  const semantics = [incompatible, args?.kind, args?.depth ? `depth ${args.depth}` : "", `page ${args?.page ?? 1}`, `limit ${args?.limit ?? 5}`].filter(Boolean).join(" · ");
-  return framedCall("explore", `${view}${operation}${identity}${scope} · ${semantics}`, theme, context);
+  // Preserve the fallback body across live density changes; the shared frame owns clipping.
+  const normalization = callNormalizationLines(result, theme);
+  const body = [...(structured ? [...normalization, ...structured] : previewBody(text)), ...request];
+  const summary = `${matches} ${matches === 1 ? "match" : "matches"}${files ? ` • ${files} ${files === 1 ? "file" : "files"}` : ""}${exceptionCount ? ` • ${exceptionCount} ${exceptionCount === 1 ? "exception" : "exceptions"}` : ""}`;
+  const requestPriority = (matchRows ?? []).reduce((priority, row) => Math.max(priority, row.priority), 0) + 1;
+  const semantic = matchRows ? {
+    rows: [...normalization.map((text, index) => ({ id: `normalization:${index}`, order: index - normalization.length, priority: 0, text })), ...matchRows,
+      ...request.map((text, index) => ({ id: `request:${index}`, order: matchRows.length + index, priority: requestPriority, text }))],
+    tokens: [{ id: "summary", priority: 0, text: summary }],
+  } : undefined;
+  return framed(body, labelWithStatus(status, summary, theme), status, theme, width, "grep", MAX_RENDERED_UI_LINES, semantic);
 }
 
 
 function navigationPreview(text: string, expanded: boolean): string[] {
-  if (expanded) return previewBody(text, true, 120);
-  const lines = text.split("\n");
-  // Keep the natural first-page preview, then surface compact live authority
-  // even when a long native relationship result places it at the end.
-  const nonEmpty = lines.filter(line => line.trim() !== "");
-  const shown = nonEmpty.slice(0, 22);
+  if (expanded) return previewBody(text);
+  const nonEmpty = text.split("\n").filter(line => line.trim() !== "");
+  // Preserve the compact preview's existing first-page/authority ordering,
+  // then retain its previously omitted tail for render-time selection.
+  const firstPage = nonEmpty.slice(0, 22);
   const authority = nonEmpty.filter(line => line === "Live source authority" || /^\[[^\]]+#[0-9A-F]{8}\] lines\s/.test(line));
-  for (const line of authority) if (!shown.includes(line)) shown.push(line);
-  if (nonEmpty.length > shown.length) shown.push(`… more navigation context hidden · Ctrl+U to show`);
-  return shown;
-}
-
-function structuredExplorePreview(result: any, expanded: boolean, theme: ThemeLike): { body: string[]; summary: string; status?: FrameStatus } | undefined {
-  const presentation = result?.details?.presentation;
-  if (presentation?.kind !== "explore") return undefined;
-  const body: string[] = [];
-  if (presentation.view === "code") {
-    body.push(`Operation: ${presentation.operation} · Identity: ${presentation.identity}`);
-    const nativeStatus = String(presentation.status ?? "ok");
-    const nonSuccess = ["not_found", "ambiguous", "unavailable", "error"].includes(nativeStatus);
-    const generation = typeof presentation.generation === "string" ? presentation.generation.slice(0, 8) : undefined;
-    const windows = Array.isArray(presentation.pageWindows) ? presentation.pageWindows : [];
-    const primaryPath = presentation.operation === "search" ? "results" : "traversal";
-    const window = windows.find((item: any) => item?.path === primaryPath);
-    const fetch = presentation.backendFetch ?? {};
-    const pageLine = [
-      `page ${window?.page ?? 1}`,
-      `${window?.returned_count ?? 0} shown`,
-      `${fetch.fetched_count ?? window?.total_count ?? 0}${fetch.lower_bound ? "+ fetched lower-bound" : " fetched"}`,
-      presentation.nextPage ? `next ${presentation.nextPage}` : "",
-      generation ? `generation ${generation}` : "",
-      fetch.native_truncated ? "native truncated" : "",
-    ].filter(Boolean).join(" · ");
-    const ambiguity = Array.isArray(presentation.ambiguityCandidates) ? presentation.ambiguityCandidates : [];
-    const appendAmbiguity = () => {
-      if (!ambiguity.length) return;
-      body.push(fg(theme, "warning", "Ambiguous identities:"));
-      const ambiguityLimit = expanded ? ambiguity.length : Math.min(ambiguity.length, 6);
-      for (const row of ambiguity.slice(0, ambiguityLimit)) {
-        const range = row?.path ? `${row.path}${row.start ? `:${row.start}${row.end && row.end !== row.start ? `-${row.end}` : ""}` : ""}` : "unknown location";
-        body.push(`  ${row?.kind ?? "Node"} ${row?.name ?? "candidate"} · ${fg(theme, "toolOutput", range)}`);
-      }
-    };
-
-    if (presentation.operation === "search") {
-      const candidates = Array.isArray(presentation.candidates) ? presentation.candidates : Array.isArray(presentation.results) ? presentation.results : [];
-      const semanticApplicable = presentation.semanticApplicable !== false && presentation.semanticStatus !== "not_applicable";
-      const lexicalOnly = semanticApplicable && (nativeStatus === "degraded" || presentation.semanticStatus === "unavailable" || presentation.semanticStatus === "degraded");
-      if (!semanticApplicable) {
-        body.push(`Search mode: ${presentation.searchMode ?? "keyword"} · lexical File identity evidence active`);
-      } else {
-        const readiness = presentation.semanticReadiness ?? {};
-        body.push(`Search mode: ${presentation.searchMode ?? "unknown"} · ${lexicalOnly ? "lexical code evidence active" : "semantic + lexical code evidence active"}`);
-        if (expanded && (readiness.provider || readiness.model || readiness.privacy)) body.push(`Search implementation: ${readiness.provider ?? "unknown"}/${readiness.model ?? "unknown"} · ${readiness.privacy ?? "unknown"}`);
-        if (expanded && Number.isFinite(readiness.currentNodes) && Number.isFinite(readiness.vectorCount)) body.push(`Index coverage: ${readiness.vectorCount}/${readiness.currentNodes} vectors`);
-      }
-      appendAmbiguity();
-      const limit = expanded ? candidates.length : Math.min(candidates.length, 8);
-      for (const row of candidates.slice(0, limit)) {
-        const range = row?.path ? `${row.path}${row.start ? `:${row.start}${row.end && row.end !== row.start ? `-${row.end}` : ""}` : ""}` : "";
-        body.push(`${fg(theme, "accent", String(row?.kind ?? "result"))} ${row?.name ?? "result"}${range ? ` · ${fg(theme, "toolOutput", range)}` : ""}`);
-        const signals = [row?.score !== undefined ? `retrieval-rank=${Number(row.score).toFixed(3)}` : "", row?.provenance].filter(Boolean);
-        if (signals.length) body.push(`  ${signals.join(" · ")}`);
-        if (expanded && row?.signature) body.push(`  ${fg(theme, "muted", String(row.signature).replace(/\s+/g, " ").slice(0, 240))}`);
-      }
-      if (!expanded && candidates.length > limit) body.push(`… ${candidates.length - limit} more ranked identities hidden · Ctrl+U to show`);
-      body.push(pageLine);
-      if (presentation.nextPage) body.push("Restart at page 1 if the generation differs from the prior page.");
-      const authority = Array.isArray(presentation.authority) ? presentation.authority : [];
-      body.push(authority.length ? `Current source authority: ${authority.length} hash-certified ${authority.length === 1 ? "range" : "ranges"}` : "Ranges: locators; no current source rows certified in this view.");
-      const status: FrameStatus | undefined = nativeStatus === "error" ? "error" : nonSuccess ? "warning" : undefined;
-      const summary = nativeStatus === "not_found" ? "no code identity found" : nativeStatus === "ambiguous" ? `ambiguous code identity · ${ambiguity.length} candidates` : `${candidates.length} ranked code ${candidates.length === 1 ? "identity" : "identities"} · ${presentation.searchMode ?? "search"}`;
-      return { body, summary, status };
-    }
-
-    const topology = presentation.traversal ?? {};
-    const nodes = Array.isArray(topology.nodes) ? topology.nodes : [];
-    const edges = Array.isArray(topology.edges) ? topology.edges : [];
-    appendAmbiguity();
-    body.push(`Start: ${topology.startNode ?? "unresolved"} · ${topology.mode ?? "bfs"} depth ${topology.maxDepth ?? "?"}${topology.truncated ? " · native truncated" : ""}`);
-    const nodeLimit = expanded ? nodes.length : Math.min(nodes.length, 6);
-    const edgeLimit = expanded ? edges.length : Math.min(edges.length, 6);
-    for (const row of nodes.slice(0, nodeLimit)) {
-      const range = row?.path ? `${row.path}${row.start ? `:${row.start}${row.end && row.end !== row.start ? `-${row.end}` : ""}` : ""}` : "unknown location";
-      body.push(`${fg(theme, "accent", "NODE")} d${row?.depth ?? "?"} ${row?.kind ?? "Node"} ${row?.name ?? "node"} · ${fg(theme, "toolOutput", range)}`);
-    }
-    for (const row of edges.slice(0, edgeLimit)) {
-      const site = row?.path ? `${row.path}${row.line ? `:${row.line}` : ""}` : "unknown site";
-      const quality = [row?.provenance, row?.confidence !== undefined ? `confidence=${row.confidence}` : ""].filter(Boolean).join(" · ");
-      body.push(`${fg(theme, "muted", "EDGE")} ${row?.source ?? "?"} --${row?.kind ?? "EDGE"}${quality ? ` [${quality}]` : ""}--> ${row?.target ?? "?"} · ${site}`);
-    }
-    if (!expanded && nodes.length + edges.length > nodeLimit + edgeLimit) body.push(`… ${nodes.length + edges.length - nodeLimit - edgeLimit} more topology rows hidden · Ctrl+U to show`);
-    body.push(pageLine);
-    if (presentation.nextPage) body.push("Restart at page 1 if the generation differs from the prior page.");
-    const authority = Array.isArray(presentation.authority) ? presentation.authority : [];
-    body.push(authority.length ? `Current source authority: ${authority.length} hash-certified ${authority.length === 1 ? "range" : "ranges"}` : "Topology ranges are locators; no current source rows certified in this view.");
-    const status: FrameStatus | undefined = nativeStatus === "error" ? "error" : nonSuccess ? "warning" : topology.truncated || presentation.nextPage ? "partial" : undefined;
-    const summary = nativeStatus === "not_found" ? "topology start not found" : nativeStatus === "ambiguous" ? `ambiguous topology start · ${ambiguity.length} candidates` : `${nodes.length} topology ${nodes.length === 1 ? "node" : "nodes"} • ${edges.length} ${edges.length === 1 ? "edge" : "edges"}`;
-    return { body, summary, status };
-  }
-  if (presentation.view === "map") {
-    body.push(`Anchoring: ${presentation.anchoring ?? "native"}`);
-    const starts = Array.isArray(presentation.starts) ? presentation.starts : [];
-    body.push(`Starts: ${starts.length ? starts.join(", ") : "none reported"}`);
-    const query = String(presentation.query ?? "");
-    const callable = query.match(/\b([A-Za-z_$][\w$]*)\(\)/)?.[1];
-    const requestedPath = query.match(/(?:^|\s)([^\s]+\/[^\s]*\.[A-Za-z0-9]{1,10})(?=\s|$)/)?.[1]?.replace(/^\.\//, "");
-    const requestedBase = requestedPath?.split("/").pop();
-    const missedCallable = Boolean(callable) && !starts.some((start: string) => start.replace(/\(\)$/, "") === callable);
-    const missedPath = Boolean(requestedPath) && !starts.some((start: string) => start === requestedPath || start === requestedBase);
-    if (missedCallable) body.push(fg(theme, "warning", `Requested callable ${callable}() was not selected as a graph start`));
-    if (missedPath) body.push(fg(theme, "warning", `Requested path ${requestedPath} was not retained as a graph start`));
-    const nodes = Array.isArray(presentation.nodes) ? presentation.nodes : [];
-    const edges = Array.isArray(presentation.edges) ? presentation.edges : [];
-    const nodeLimit = expanded ? nodes.length : Math.min(nodes.length, 6);
-    const edgeLimit = expanded ? edges.length : Math.min(edges.length, 6);
-    for (const node of nodes.slice(0, nodeLimit)) body.push(`${fg(theme, "accent", "NODE")} ${String(node).replace(/^NODE\s+/, "")}`);
-    for (const edge of edges.slice(0, edgeLimit)) body.push(`${fg(theme, "muted", "EDGE")} ${String(edge).replace(/^EDGE\s+/, "")}`);
-    if (!expanded && nodes.length + edges.length > nodeLimit + edgeLimit) body.push(`… ${nodes.length + edges.length - nodeLimit - edgeLimit} more graph rows hidden · Ctrl+U to show`);
-    const windows = Array.isArray(presentation.pageWindows) ? presentation.pageWindows : [];
-    const nodeWindow = windows.find((item: any) => item?.path === "nodes");
-    const edgeWindow = windows.find((item: any) => item?.path === "edges");
-    if (nodeWindow || edgeWindow) body.push(`Page ${nodeWindow?.page ?? edgeWindow?.page ?? 1}/${Math.max(Number(nodeWindow?.total_pages ?? 1), Number(edgeWindow?.total_pages ?? 1))} · nodes ${nodeWindow?.returned_count ?? nodes.length}/${nodeWindow?.total_count ?? nodes.length} · edges ${edgeWindow?.returned_count ?? edges.length}/${edgeWindow?.total_count ?? edges.length}${presentation.nextPage ? ` · next ${presentation.nextPage}` : ""}`);
-    const weakStart = missedCallable || missedPath;
-    return { body, summary: `${nodes.length} nodes • ${edges.length} edges`, status: weakStart ? "warning" : presentation.nextPage ? "partial" : undefined };
-  }
-  return undefined;
-}
-
-function structuredTracePreview(result: any, expanded: boolean, theme: ThemeLike): { body: string[]; summary: string } | undefined {
-  const presentation = result?.details?.presentation;
-  if (presentation?.kind === "trace-batch" && Array.isArray(presentation.items)) {
-    const body: string[] = [`${presentation.relation} · ${presentation.items.length} ordered targets`];
-    for (const item of presentation.items) {
-      const rows = Array.isArray(item?.presentation?.rows) ? item.presentation.rows : [];
-      body.push(`${item?.status === "success" ? "✓" : item?.status === "error" ? "✗" : "◐"} ${String(item?.target ?? "target")} · ${rows.length} ${rows.length === 1 ? "row" : "rows"}`);
-      const shown = expanded ? rows.slice(0, 6) : rows.slice(0, 2);
-      for (const row of shown) {
-        const start = Number(row?.start ?? 0) || undefined;
-        body.push(`  ${fg(theme, "toolOutput", `${row?.path}${start ? `:${start}` : ""}`)}`);
-      }
-      if (rows.length > shown.length) body.push(`  … ${rows.length - shown.length} more rows`);
-    }
-    const artifacts = (Array.isArray(result?.details?.envelope?.artifacts) ? result.details.envelope.artifacts : [])
-      .filter((artifact: unknown) => /^\[[^\]]+#[0-9A-F]{8}\]$/.test(String(artifact)));
-    for (const artifact of artifacts.slice(0, expanded ? artifacts.length : 4)) body.push(fg(theme, "success", `${artifact} live authority`));
-    return { body, summary: `${presentation.items.length} trace queries` };
-  }
-  if (presentation?.kind !== "trace" || !Array.isArray(presentation.rows)) return undefined;
-  if (presentation.relation === "path" || presentation.relation === "explain") return undefined;
-  const body: string[] = [];
-  const direct = presentation.rows.filter((row: any) => row?.origin === "tests_for" || row?.isTest);
-  const supplemental = presentation.rows.filter((row: any) => !direct.includes(row));
-  if (presentation.relation === "tests") body.push(`Tests: ${direct.length} direct · ${supplemental.length} supplemental candidates`);
-  if (!presentation.rows.length) {
-    const summaries = [result?.details?.envelope?.summary, presentation.summary].filter((value: unknown, index: number, values: unknown[]) => value && values.indexOf(value) === index);
-    for (const summary of summaries.length ? summaries : ["No structural relationship rows returned."]) body.push(String(summary));
-  }
-  const rows = expanded ? presentation.rows : presentation.rows.slice(0, 8);
-  for (const row of rows) {
-    const start = Number(row?.start ?? 0) || undefined;
-    const end = Number(row?.end ?? start ?? 0) || start;
-    const location = `${row?.path}${start ? `:${start}${end && end !== start ? `-${end}` : ""}` : ""}`;
-    const origin = row?.origin === "tests_for" ? "direct test" : row?.origin === "callers_of" ? "caller candidate" : String(row?.origin ?? presentation.relation);
-    body.push(`${fg(theme, "toolOutput", location)} ${fg(theme, row?.origin === "callers_of" ? "muted" : "accent", `[${origin}]`)}`);
-    if (row?.label && row.label !== presentation.relation) body.push(`  ${String(row.label)}`);
-  }
-  if (!expanded && presentation.rows.length > rows.length) body.push(`… ${presentation.rows.length - rows.length} more relationship rows hidden · Ctrl+U to show`);
-  const artifacts = (Array.isArray(result?.details?.envelope?.artifacts) ? result.details.envelope.artifacts : [])
-    .filter((artifact: unknown) => /^\[[^\]]+#[0-9A-F]{8}\]$/.test(String(artifact)));
-  for (const artifact of artifacts) body.push(fg(theme, "success", `${artifact} live authority`));
-  const windows = Array.isArray(presentation.pageWindows) ? presentation.pageWindows : [];
-  const pageWindow = windows.find((window: any) => window?.path === "results") ?? windows[0];
-  if (pageWindow) body.push(`Page ${pageWindow.page ?? 1}/${pageWindow.total_pages ?? pageWindow.totalPages ?? 1} · ${pageWindow.complete === false ? "partial" : "complete"}`);
-  return { body, summary: `${presentation.rows.length} ${presentation.rows.length === 1 ? "relationship row" : "relationship rows"}` };
+  return [...firstPage, ...authority.filter(line => !firstPage.includes(line)),
+    ...nonEmpty.slice(22).filter(line => !authority.includes(line))];
 }
 
 
-function structuredDocsSearchPreview(result: any, expanded: boolean, theme: ThemeLike): { body: string[]; summary: string; status?: FrameStatus } | undefined {
+function structuredDocsSearchPreview(result: any, theme: ThemeLike): { body: string[]; summary: string; status?: FrameStatus } | undefined {
   const presentation = result?.details?.presentation;
   if (presentation?.kind !== "docs-search" || !Array.isArray(presentation.items)) return undefined;
   const body: string[] = [];
@@ -1916,42 +2149,41 @@ function structuredDocsSearchPreview(result: any, expanded: boolean, theme: Them
   const filterParts = [filters.path ? `path ${filters.path}` : undefined, filters.glob ? `glob ${filters.glob}` : undefined, filters.scope ? `scope ${filters.scope}` : undefined].filter(Boolean);
   if (filterParts.length) body.push(`Filters: ${filterParts.join(" · ")}`);
   if (presentation.generation) body.push(`Generation: ${fg(theme, "muted", String(presentation.generation))} · current selectors${presentation.latencyMs !== undefined ? ` · ${presentation.latencyMs}ms` : ""}`);
-  if (expanded && presentation.privacy) body.push(`Privacy: ${presentation.privacy}`);
-  if (expanded && presentation.health) body.push(`Index coverage: ${Number(presentation.health.totalDocs ?? 0) - Number(presentation.health.needsEmbedding ?? 0)}/${Number(presentation.health.totalDocs ?? 0)} section vectors`);
+  if (presentation.privacy) body.push(`Privacy: ${presentation.privacy}`);
+  if (presentation.health) body.push(`Index coverage: ${Number(presentation.health.totalDocs ?? 0) - Number(presentation.health.needsEmbedding ?? 0)}/${Number(presentation.health.totalDocs ?? 0)} section vectors`);
   if (candidateWindow.saturated) body.push(`Candidate window: ${candidateWindow.returned}/${candidateWindow.limit} · lower bound; additional candidates omitted before paging`);
-  if (presentation.answerability && presentation.answerability.status !== "not_assessed" && (expanded || Number(presentation.answerability.weak_lead_count ?? 0) > 0)) {
+  if (presentation.answerability && presentation.answerability.status !== "not_assessed") {
     body.push(`Answerability: ${Number(presentation.answerability.answer_bearing_count ?? 0)} answer-bearing · ${Number(presentation.answerability.weak_lead_count ?? 0)} weak lead(s) · scores rank candidates, not confidence probabilities`);
     if (presentation.answerability.status === "weak_leads_only") body.push("Weak leads only: inspect the ranked sections, but do not treat them as an answer or universal absence.");
   }
-  const itemLimit = expanded ? presentation.items.length : Math.min(presentation.items.length, 8);
-  for (const item of presentation.items.slice(0, itemLimit)) {
+  const provenance: string[] = [];
+  for (const item of presentation.items) {
     const role = docsAuthorityLabel(item.authorityRole);
     const range = item.startLine && item.endLine ? ` · L${item.startLine}-${item.endLine}` : "";
     const retrievalRank = Number.isFinite(item.retrievalRank) ? ` · retrieval #${item.retrievalRank}` : "";
     const strength = item.answerability?.status === "weak_lead" ? ` · ${fg(theme, "warning", "weak lead")}` : "";
     body.push(`${fg(theme, "accent", `${item.rank}.`)} ${bold(theme, docsHeadingLabel(item.label))}${role ? ` · ${role}` : ""}${retrievalRank}${strength}`);
     body.push(`   ${fg(theme, "muted", "↳")} read ${fg(theme, "toolOutput", String(item.readSelector ?? item.ref ?? item.path ?? ""))}${range}`);
-    if (item.snippet) body.push(`   ${docsSnippet(item.snippet, expanded ? 420 : 260)}`);
-    if (expanded && Number.isFinite(item.finalScore)) body.push(`   Retrieval score ${numberScore(item.retrievalScore)} · title ${signedScore(item.titlePrior)} · authority ${signedScore(item.authorityPrior)} · final ${numberScore(item.finalScore)}${Number.isFinite(item.nativeScore) ? ` · native ${numberScore(item.nativeScore)}` : ""}`);
-    if (expanded) {
-      const explain = docsExplain(item.explain);
-      if (explain) body.push(`   Provenance: ${explain}`);
-    }
+    if (item.snippet) body.push(`   ${docsSnippet(item.snippet)}`);
+    // Keep ranked sections scannable before optional scoring/provenance detail.
+    if (Number.isFinite(item.finalScore)) provenance.push(`   #${item.rank} Retrieval score ${numberScore(item.retrievalScore)} · title ${signedScore(item.titlePrior)} · authority ${signedScore(item.authorityPrior)} · final ${numberScore(item.finalScore)}${Number.isFinite(item.nativeScore) ? ` · native ${numberScore(item.nativeScore)}` : ""}`);
+    const explain = docsExplain(item.explain);
+    if (explain) provenance.push(`   #${item.rank} Provenance: ${explain}`);
   }
   if (!presentation.items.length) {
     if (presentation.status === "unavailable") body.push("No document index answered this request; the diagnostic above is specific to this call.");
     else if ((filters.path || filters.glob) && Number(counts.candidates ?? 0) > 0 && Number(counts.filtered ?? 0) === 0) body.push("No current candidates survived the requested path/glob filter.");
     else body.push("No current matching Markdown sections.");
   }
-  if (!expanded && presentation.items.length > itemLimit) body.push(`… ${presentation.items.length - itemLimit} more sections hidden · Ctrl+U to show`);
   if (Number(omissions.count ?? 0) > 0) {
     body.push(`Selector omissions: ${omissions.count}`);
-    for (const omission of (omissions.paths ?? []).slice(0, expanded ? 10 : 3)) body.push(`   ${fg(theme, "warning", String(omission.path ?? "unknown"))} · ${String(omission.reason ?? "omitted")}`);
+    for (const omission of omissions.paths ?? []) body.push(`   ${fg(theme, "warning", String(omission.path ?? "unknown"))} · ${String(omission.reason ?? "omitted")}`);
   }
-  for (const diagnostic of (presentation.diagnostics ?? []).filter(Boolean).slice(0, expanded ? 8 : 2)) if (diagnostic !== semantic.reason) body.push(`Diagnostic: ${diagnostic}`);
+  for (const diagnostic of (presentation.diagnostics ?? []).filter(Boolean)) if (diagnostic !== semantic.reason) body.push(`Diagnostic: ${diagnostic}`);
   const windows = Array.isArray(presentation.pageWindows) ? presentation.pageWindows : [];
   const pageWindow = windows.find((window: any) => window?.path === "results") ?? windows[0];
   if (pageWindow) body.push(`Page ${pageWindow.page ?? 1}/${pageWindow.total_pages ?? pageWindow.totalPages ?? 1} · ${pageWindow.returned_count ?? presentation.items.length}/${pageWindow.total_count ?? presentation.items.length} shown${pageWindow.complete === false ? ` · next ${pageWindow.next_page ?? "available"}` : " · complete"} · omitted ${pageWindow.omitted_before ?? 0}/${pageWindow.omitted_after ?? 0}`);
+  body.push(...provenance);
   let status: FrameStatus | undefined;
   if (presentation.status === "error") status = "error";
   else if (presentation.status === "unavailable") status = "warning";
@@ -1967,7 +2199,7 @@ function docsAuthorityLabel(role: unknown): string | undefined {
   return ({ current_authority: "current authority", operator_runbook: "runbook", implementation_or_historical_plan: "plan/history", generated_or_prompt: "generated/prompt", supporting_documentation: "supporting" } as Record<string, string>)[String(role ?? "")];
 }
 
-function docsSnippet(value: unknown, limit: number): string { const text = String(value ?? "").replace(/\s+/g, " ").trim(); return text.length > limit ? `${text.slice(0, limit - 1)}…` : text; }
+function docsSnippet(value: unknown): string { return String(value ?? "").replace(/\s+/g, " ").trim(); }
 function numberScore(value: unknown): string { return Number.isFinite(Number(value)) ? Number(value).toFixed(4) : "unknown"; }
 function signedScore(value: unknown): string { const number = Number(value); return Number.isFinite(number) ? `${number >= 0 ? "+" : ""}${number.toFixed(4)}` : "unknown"; }
 function docsExplain(value: any): string | undefined {
@@ -1989,44 +2221,6 @@ function renderNavigationResult(kind: string, result: any, options: any, theme: 
   return framed(navigationPreview(text, expanded), labelWithStatus(status, summary, theme), status, theme, width, tool);
 }
 
-export function renderExploreResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
-  bindResultCard(context);
-  const validation = renderToolCallValidation(result, theme, context, "explore");
-  if (validation) return validation;
-  const expanded = isExpanded(options, context, theme);
-  const text = textOf(result);
-  const baseStatus = frameStatus(result, options, context, text);
-  const width = frameWidth(options, context);
-  const structured = structuredExplorePreview(result, expanded, theme);
-  if (structured) {
-    const status = structured.status ?? baseStatus;
-    return framed([...callNormalizationLines(result, theme), ...structured.body], labelWithStatus(status, structured.summary, theme), status, theme, width, "explore");
-  }
-  return renderNavigationResult("explore", result, options, theme, context, "explore");
-}
-
-export function renderTraceCall(args: any, theme: ThemeLike, context: any = {}): any {
-  const targets = Array.isArray(args?.targets) ? args.targets : typeof args?.targets === "string" ? [args.targets] : undefined;
-  const target = targets ? `${targets.length} target${targets.length === 1 ? "" : "s"}${targets[0] ? ` · ${targets[0]}` : ""}` : typeof args?.target === "string" ? args.target : "missing target";
-  const relation = typeof args?.relation === "string" ? args.relation : "missing relation";
-  const to = typeof args?.to === "string" ? ` → ${args.to}` : "";
-  const scope = typeof args?.scope === "string" ? ` in ${args.scope}` : "";
-  return framedCall("trace", `${relation} · ${target}${to}${scope} · page ${args?.page ?? 1} · limit ${args?.limit ?? 5}`, theme, context);
-}
-
-export function renderTraceResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
-  bindResultCard(context);
-  const validation = renderToolCallValidation(result, theme, context, "trace");
-  if (validation) return validation;
-  const expanded = isExpanded(options, context, theme);
-  const text = textOf(result);
-  const status = frameStatus(result, options, context, text);
-  const width = frameWidth(options, context);
-  const structured = structuredTracePreview(result, expanded, theme);
-  if (structured) return framed([...callNormalizationLines(result, theme), ...structured.body], labelWithStatus(status, structured.summary, theme), status, theme, width, "trace");
-  return renderNavigationResult("trace", result, options, theme, context, "trace");
-}
-
 export function renderDocsSearchCall(args: any, theme: ThemeLike, context: any = {}): any {
   const query = typeof args?.query === "string" ? JSON.stringify(args.query) : "query";
   const filters = [args?.path ? `path ${args.path}` : undefined, args?.glob ? `glob ${args.glob}` : undefined, args?.scope ? `scope ${args.scope}` : undefined].filter(Boolean).join(" · ");
@@ -2035,7 +2229,6 @@ export function renderDocsSearchCall(args: any, theme: ThemeLike, context: any =
 
 export function renderDocsSearchResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
   bindResultCard(context);
-  const expanded = isExpanded(options, context, theme);
   const text = textOf(result);
   const status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
@@ -2045,7 +2238,7 @@ export function renderDocsSearchResult(result: any, options: any, theme: ThemeLi
     const body = [presentation?.query ? `Query: ${fg(theme, "toolOutput", JSON.stringify(presentation.query))}` : "", filters.path ? `Path: ${filters.path}` : "", filters.glob ? `Glob: ${filters.glob}` : ""].filter(Boolean);
      return framed(body, labelWithStatus("pending", "searching document sections", theme), "pending", theme, width, "docs_search");
   }
-  const structured = structuredDocsSearchPreview(result, expanded, theme);
+  const structured = structuredDocsSearchPreview(result, theme);
   if (structured) {
     const renderedStatus = structured.status ?? status;
     return framed(structured.body, labelWithStatus(renderedStatus, structured.summary, theme), renderedStatus, theme, width, "docs_search");
@@ -2053,6 +2246,20 @@ export function renderDocsSearchResult(result: any, options: any, theme: ThemeLi
   return renderNavigationResult("docs_search", result, options, theme, context, "docs_search");
 }
 
+export function renderRefsCall(args: any, theme: ThemeLike, context: any = {}): any {
+  const target = typeof args?.target === "string" ? args.target : "target";
+  const bridgeTo = typeof args?.bridgeTo === "string" && args.bridgeTo ? ` → ${args.bridgeTo}` : "";
+  const inc = Array.isArray(args?.include) && args.include.length ? ` · ${args.include.join(",")}` : "";
+  const limit = args?.limit !== undefined ? ` · limit ${args.limit}` : "";
+  return framedCall("refs", `${target}${bridgeTo}${inc}${limit}`, theme, context);
+}
+
+export function renderRefsResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
+  bindResultCard(context);
+  const validation = renderToolCallValidation(result, theme, context, "refs");
+  if (validation) return validation;
+  return renderNavigationResult("refs", result, options, theme, context, "refs");
+}
 
 export function renderDiffCall(args: any, theme: ThemeLike, context: any = {}): any {
   const view = typeof args?.view === "string" ? args.view : "summary";
@@ -2061,13 +2268,13 @@ export function renderDiffCall(args: any, theme: ThemeLike, context: any = {}): 
   return framedCall("diff", `${view}: ${target} · ${semantics}`, theme, context);
 }
 
-function structuredDiffPreview(result: any, expanded: boolean, theme: ThemeLike): { body: string[]; label: string } | undefined {
+function structuredDiffPreview(result: any, theme: ThemeLike): { body: string[]; label: string; semantic?: JeitoSemanticCard } | undefined {
   const native = result?.details?.native;
   const data = native?.data;
   if (!Array.isArray(data?.symbols) || !Array.isArray(data?.files)) return undefined;
   const changed = data.symbols.filter((symbol: any) => symbol?.change !== "unchanged");
   const contextual = data.symbols.filter((symbol: any) => symbol?.change === "unchanged");
-  const rows = expanded ? [...changed, ...contextual] : changed.slice(0, 14);
+  const rows = [...changed, ...contextual];
   const body = rows.map((symbol: any) => {
     const location = symbol?.location ?? {};
     const range = `${location.path ?? "?"}:${location.start ?? "?"}-${location.end ?? location.start ?? "?"}`;
@@ -2075,15 +2282,21 @@ function structuredDiffPreview(result: any, expanded: boolean, theme: ThemeLike)
     const color: ThemeColor = symbol?.change === "deleted" ? "error" : symbol?.change === "unchanged" ? "muted" : "accent";
     return `${fg(theme, color, change)} · ${fg(theme, "toolOutput", range)} · ${symbol?.name ?? location.label ?? "symbol"}`;
   });
-  if (!body.length) body.push(...data.files.slice(0, expanded ? 30 : 14).map((file: any) => `${fg(theme, "accent", String(file?.change ?? "changed"))} · ${fg(theme, "toolOutput", file?.path ?? "?")}`));
-  if (!expanded && changed.length > rows.length) body.push(`… ${changed.length - rows.length} more changed symbols hidden · Ctrl+U to show`);
+  if (!body.length) body.push(...data.files.map((file: any) => `${fg(theme, "accent", String(file?.change ?? "changed"))} · ${fg(theme, "toolOutput", file?.path ?? "?")}`));
   const completeness = native?.completeness;
   if (completeness?.complete === false) body.push(`… ${completeness.omitted ?? "some"} ${completeness.unit ?? "items"} omitted (${completeness.reason ?? "incomplete"})`);
   const total = Number(completeness?.total ?? data.files.length);
-  return { body, label: `${total} ${total === 1 ? "file" : "files"} • ${changed.length} changed ${changed.length === 1 ? "symbol" : "symbols"}` };
+  const label = `${total} ${total === 1 ? "file" : "files"} • ${changed.length} changed ${changed.length === 1 ? "symbol" : "symbols"}`;
+  return { body, label, semantic: {
+    rows: body.map((text, index) => ({ id: `diff:${index}`, order: index, priority: 0, text,
+      // Contextual symbols were extended-only before; retain that eligibility
+      // without throwing them away when the result hooks at a lower density.
+      rank: index < rows.length && rows[index]?.change === "unchanged" ? 2 : 0 })),
+    tokens: [{ id: "summary", priority: 0, text: label }],
+  } };
 }
 
-function preparedDiffPreview(result: any, view: string, expanded: boolean, theme: ThemeLike): { body: string[]; label: string } | undefined {
+function preparedDiffPreview(result: any, view: string, theme: ThemeLike): { body: string[]; label: string; semantic?: JeitoSemanticCard } | undefined {
   const prepared = result?.details?.prepared;
   if (!prepared || (view !== "impact" && view !== "review")) return undefined;
   const values = view === "impact" ? [prepared.impact] : [prepared.detect, prepared.context];
@@ -2091,7 +2304,7 @@ function preparedDiffPreview(result: any, view: string, expanded: boolean, theme
   for (const value of values.filter(Boolean)) {
     const review = value?.review ?? value?.review_context ?? value?.context ?? value;
     const rows = value?.impacted_nodes ?? review?.impacted_nodes ?? value?.changed_functions ?? review?.changed_functions ?? value?.review_priorities ?? review?.review_priorities ?? [];
-    for (const row of rows.slice(0, expanded ? 20 : 8)) {
+    for (const row of rows) {
       const path = row?.path ?? row?.file_path ?? row?.file ?? "?";
       const name = row?.name ?? row?.qualified_name ?? row?.label ?? "item";
       body.push(`${fg(theme, "accent", name)} · ${fg(theme, "toolOutput", path)}`);
@@ -2102,23 +2315,22 @@ function preparedDiffPreview(result: any, view: string, expanded: boolean, theme
 
 export function renderDiffResult(result: any, options: any, theme: ThemeLike, context: any = {}): any {
   bindResultCard(context);
-  const expanded = isExpanded(options, context, theme);
   const text = textOf(result);
   let status = frameStatus(result, options, context, text);
   const width = frameWidth(options, context);
   if (status === "pending") return framed([], labelWithStatus(status, "pending diff", theme), status, theme, width, "diff");
-  if (status === "error") return framed(previewBody(text || "diff failed", expanded, 18), labelWithStatus(status, "diff failed", theme), status, theme, width, "diff");
+  if (status === "error") return framed(previewBody(text || "diff failed"), labelWithStatus(status, "diff failed", theme), status, theme, width, "diff");
   if (/^No changes\.?$/m.test(text.trim())) return framed([], labelWithStatus(status, "no changes", theme), status, theme, width, "diff");
   const view = String(context?.args?.view ?? "summary");
-  const structured = view === "summary" || view === "structure" ? structuredDiffPreview(result, expanded, theme) : preparedDiffPreview(result, view, expanded, theme);
-  if (structured) return framed(structured.body, labelWithStatus(status, structured.label, theme), status, theme, width, "diff");
+  const structured = view === "summary" || view === "structure" ? structuredDiffPreview(result, theme) : preparedDiffPreview(result, view, theme);
+  if (structured) return framed(structured.body, labelWithStatus(status, structured.label, theme), status, theme, width, "diff", MAX_RENDERED_UI_LINES, structured.semantic);
   if (!looksLikePatchDiff(text)) {
     const label = semanticDiffLabel(text);
-    return framed(previewBody(text, expanded, 24), labelWithStatus(status, label, theme), status, theme, width, "diff");
+    return framed(previewBody(text), labelWithStatus(status, label, theme), status, theme, width, "diff");
   }
   const rows = text.startsWith("Diff:") ? parseSimpleDiff(text) : parseUnifiedDiff(text);
   const stats = diffStats(rows);
-  const body = rows.length ? renderDiffRows(rows, theme, expanded, width) : previewBody(text, expanded, 18);
+  const body = rows.length ? renderPrettyDiffRows(rows, theme, width) : previewBody(text);
   if (text.includes("[Output truncated")) {
     status = "partial";
     body.push("… output truncated; narrow scope or raise budget");

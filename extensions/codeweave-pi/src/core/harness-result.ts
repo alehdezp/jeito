@@ -9,8 +9,8 @@ export function referenceTokenCount(text: string): number {
   return referenceTokenizer.encode(text, [], []).length;
 }
 
-const MAX_MODEL_TEXT_BYTES = 128 * 1024;
-const MAX_MODEL_DETAILS_BYTES = 256 * 1024;
+export const MAX_MODEL_TEXT_BYTES = 128 * 1024;
+export const MAX_MODEL_DETAILS_BYTES = 256 * 1024;
 
 const PRIVATE_EVIDENCE_KEYS = new Set([
   "source_claims",

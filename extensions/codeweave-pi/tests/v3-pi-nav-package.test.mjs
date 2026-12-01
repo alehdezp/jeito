@@ -9,7 +9,6 @@ import { pathToFileURL } from "node:url";
 import { inspectPiNavPackage } from "../scripts/navigation-doctor.mjs";
 import { piNavArtifactPaths, resolvePiNavTarget, PI_NAV_GREP_CAPABILITIES } from "../src/core/pi-nav-native.ts";
 import { assertAllowedPackagePath, assertCorePackageInputs, checkCore, copyPackageSources, inspectAddonAndSmoke, parsePackageOptions } from "../scripts/pi-nav-build.mjs";
-import { ANALYSIS_OUTPUT_ARTIFACTS, MAINTENANCE_OUTPUT_ARTIFACTS, SEMANTIC_MODEL_DIRECTORY } from "../native/analysis/identity.mjs";
 
 const root = path.resolve(new URL("..", import.meta.url).pathname);
 const buildScript = path.join(root, "scripts", "pi-nav-build.mjs");
@@ -41,7 +40,7 @@ test("package check refuses same-version missing Grep admission and preserves th
   t.after(() => rm(fixture, { recursive: true, force: true }));
   const info = { packageVersion: "0.9.0", addonApiVersion: 2, resultSchemaVersion: 1, target: resolvePiNavTarget().rustTarget,
     capabilities: ["pi_nav_search", "pi_nav_files", "pi_nav_ls", "pi_nav_read", "pi_nav_diff", "pi_nav_deps", "pi_nav_grok",
-      "pi_nav_map", "pi_nav_overview", "pi_nav_savings", "pi_nav_session", "pi_nav_symbol_range", "source_proof_v1",
+      "pi_nav_map", "pi_nav_overview", "pi_nav_savings", "pi_nav_session", "pi_nav_symbol_range", "pi_nav_outline", "source_proof_v1",
       ...PI_NAV_GREP_CAPABILITIES.filter(value => value !== "matches_corpus_v1")] };
   const addon = path.join(fixture, "old-addon.cjs");
   await writeFile(addon, `module.exports = { getBuildInfo: () => (${JSON.stringify(info)}), PiNavSession: class { constructor() { throw new Error('must not dispatch'); } } };`);
@@ -52,37 +51,63 @@ test("package check refuses same-version missing Grep admission and preserves th
   });
 });
 
-test('ordinary query identity module is included in the native package source allowlist', async () => {
-  const source = await readFile(buildScript, 'utf8');
-  const nativeFiles = source.match(/const NATIVE_FILES = \[([\s\S]*?)\];/);
-  assert.ok(nativeFiles, 'native source allowlist must be explicit');
-  assert.match(nativeFiles[1], /["']native\/analysis\/identity\.mjs["']/);
-  assert.ok((await readFile(path.join(root, 'native/analysis/identity.mjs'), 'utf8')).length);
-  assert.match(nativeFiles[1], /["']native\/analysis\/README\.md["']/);
-  assert.match(await readFile(path.join(root, 'native/analysis/README.md'), 'utf8'), /minishlab\/potion-code-16M-v2/);
-});
-
-test("Core package accepts every maintenance and code-model artifact, rejects incomplete inputs", async t => {
-  const fixture = await mkdtemp(path.join(os.tmpdir(), "codeweave-pi-core-package-"));
-  t.after(() => rm(fixture, { recursive: true, force: true }));
-  const files = [...Object.values(ANALYSIS_OUTPUT_ARTIFACTS), ...Object.values(MAINTENANCE_OUTPUT_ARTIFACTS),
-    ...["config.json", "tokenizer.json", "model.safetensors"].map(name => `${SEMANTIC_MODEL_DIRECTORY}/${name}`)];
-  for (const name of [...files, "wasm/tree-sitter-typescript.wasm"]) {
-    const relative = `native/analysis/runtime/${name}`;
-    assert.doesNotThrow(() => assertAllowedPackagePath(relative, resolvePiNavTarget()));
-    await mkdir(path.dirname(path.join(fixture, relative)), { recursive: true });
-    await writeFile(path.join(fixture, relative), "fixture asset");
+test("sealed consumer checks need no binary inspectors but retain integrity and native-load refusal", async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "pi-nav-consumer-audit-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const fixture = path.join(temp, "package"), inspectors = path.join(temp, "inspectors");
+  const invoked = path.join(temp, "inspector-used"), selectedTarget = resolvePiNavTarget();
+  const artifacts = piNavArtifactPaths(fixture, selectedTarget);
+  const relative = file => path.relative(fixture, file).split(path.sep).join("/");
+  const contents = new Map([
+    ["package.json", JSON.stringify({ type: "module", version: "0.9.0" })],
+    ["package-lock.json", "{}"],
+    ["src/tools/grep.ts", "export function registerGrepTool() {}"],
+    ["src/core/pi-nav-native.ts", "export function callPiNav() {}"],
+    ["src/core/navigation-corpus-policy.ts", "export function enumerateNavigationCorpus() {}"],
+    [relative(artifacts.addon), "not a native addon"],
+    [relative(artifacts.cli), "not a native CLI"],
+  ]);
+  const files = [];
+  for (const [name, content] of contents) {
+    await mkdir(path.dirname(path.join(fixture, name)), { recursive: true });
+    await writeFile(path.join(fixture, name), content);
+    files.push({ path: name, size: Buffer.byteLength(content), executable: false,
+      sha256: createHash("sha256").update(content).digest("hex") });
   }
-  await assertCorePackageInputs(fixture); // Presence only; runtime verification is separate.
-  for (const name of files) {
-    const file = path.join(fixture, "native/analysis/runtime", name);
-    await rm(file);
-    await assert.rejects(assertCorePackageInputs(fixture), /missing|regular/i, name);
-    await writeFile(file, "fixture asset");
+  const manifest = { schemaVersion: 1, packageVersion: "0.9.0", releaseMode: "development",
+    releaseKey: selectedTarget.releaseKey, rustTarget: selectedTarget.rustTarget,
+    packageLockSha256: files.find(file => file.path === "package-lock.json").sha256,
+    files: files.sort((a, b) => a.path.localeCompare(b.path)) };
+  const manifestPath = path.join(fixture, "RELEASE-MANIFEST.json");
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await mkdir(inspectors);
+  for (const name of ["readelf", "file", "otool", "codesign"]) {
+    const program = path.join(inspectors, name);
+    await writeFile(program, `#!/bin/sh\necho used > ${JSON.stringify(invoked)}\nexit 93\n`);
+    await chmod(program, 0o755);
   }
-  await rm(path.join(fixture, "native/analysis/runtime/wasm"), { recursive: true });
-  await assert.rejects(assertCorePackageInputs(fixture), /grammars are missing/);
-  assert.throws(() => assertAllowedPackagePath("native/analysis/runtime/project.sqlite", resolvePiNavTarget()), /allowlist/);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${inspectors}${path.delimiter}${oldPath}`;
+  try {
+    await assert.rejects(checkCore(fixture), error => error.code === "corrupt_addon",
+      "a sealed payload must still reach and fail its actual native-load check");
+    assert.equal(await lstat(invoked).then(() => true, () => false), false);
+    manifest.files[0].sha256 = "0".repeat(64);
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    await assert.rejects(checkCore(fixture), error => error.code === "manifest_checksum");
+    assert.equal(await lstat(invoked).then(() => true, () => false), false);
+    for (const invalid of [null, false, 0, ""]) {
+      await writeFile(manifestPath, JSON.stringify(invalid));
+      await assert.rejects(checkCore(fixture), error => error.code === "manifest_schema");
+    }
+    assert.equal(await lstat(invoked).then(() => true, () => false), false);
+    await rm(manifestPath);
+    await assert.rejects(checkCore(fixture));
+    assert.equal(await readFile(invoked, "utf8"), "used\n", "unsealed/source checks retain the external audit");
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+  }
 });
 
 test("retired code backend is not a package input or command", async () => {
@@ -94,81 +119,40 @@ test("retired code backend is not a package input or command", async () => {
   assert.equal(scripts["test:crg-lifecycle"], undefined);
 });
 
-test("Core is the default install gate; Python provisioning remains an explicit optional command", async () => {
+test("Core remains the sole install and provision gate; QMD GGUF and Graphify Python provisioning are retired", async () => {
   const { scripts } = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-  for (const name of ["postinstall", "nav:provision"]) {
-    assert.match(scripts[name], /pi-nav-build\.mjs check-core.*&&.*qmd-model-provision\.mjs/);
-    assert.doesNotMatch(scripts[name], /navigation-provision\.mjs|python|pip/);
-  }
-  assert.equal(scripts["nav:provision:legacy"], "node scripts/navigation-provision.mjs");
+  assert.equal(scripts.postinstall, "node scripts/pi-nav-build.mjs check --json");
+  assert.equal(scripts["nav:provision"], "node scripts/pi-nav-build.mjs check-core --json");
+  assert.doesNotMatch(scripts["nav:provision"], /qmd-model-provision\.mjs|navigation-provision\.mjs|python|pip/);
+  assert.equal(scripts["nav:provision:legacy"], undefined);
 });
 
-test("publisher Core input is explicit and unambiguous", () => {
-  assert.deepEqual(parsePackageOptions(["--development", "--core-runtime", "/publisher/core", "--json"]), { development: true, coreRuntime: "/publisher/core" });
-  assert.deepEqual(parsePackageOptions(["--core-runtime=/publisher/core"]), { development: false, coreRuntime: "/publisher/core" });
-  for (const args of [["--core-runtime"], ["--core-runtime", "--json"], ["--core-runtime=/a", "--core-runtime=/b"], ["--unknown"]]) {
-    assert.throws(() => parsePackageOptions(args), error => error.code === "usage");
-  }
-});
-
-test("publisher Core input refuses relative and aliased directories before staging", async t => {
-  const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), "codeweave-pi-core-input-")));
-  t.after(() => rm(fixture, { recursive: true, force: true }));
-  const stage = path.join(fixture, "stage");
-  const assets = path.join(fixture, "assets");
-  await mkdir(assets);
-  const alias = path.join(fixture, "alias");
-  await symlink(assets, alias);
-  for (const input of ["relative", alias]) {
-    await assert.rejects(copyPackageSources(stage, root, input), error => error.code === "core_runtime");
-    await assert.rejects(lstat(stage), /ENOENT/);
-  }
-});
-
-test("publisher supplied Core assets stage without deploying into the source checkout", { skip: !process.env.PI_NAV_TEST_CORE_RUNTIME }, async t => {
-  const assets = process.env.PI_NAV_TEST_CORE_RUNTIME;
-  // Match the publisher's staging location so offline checks reuse the checkout's
-  // dependency ancestry, including workspace-hoisted modules; this is not installation.
+test("publisher stages owned docs engine and pi-nav assets without retired native/qmd or native/analysis", async t => {
   await mkdir(path.join(root, ".tmp"), { recursive: true });
-  const fixture = await realpath(await mkdtemp(path.join(root, ".tmp", "codeweave-pi-core-staging-")));
+  const fixture = await realpath(await mkdtemp(path.join(root, ".tmp", "docs-engine-publisher-test-")));
   t.after(() => rm(fixture, { recursive: true, force: true }));
-  const destination = path.join(fixture, "package");
-  await copyPackageSources(destination, root, assets);
-  const names = [...Object.values(ANALYSIS_OUTPUT_ARTIFACTS), ...Object.values(MAINTENANCE_OUTPUT_ARTIFACTS),
-    ...["config.json", "tokenizer.json", "model.safetensors"].map(name => `${SEMANTIC_MODEL_DIRECTORY}/${name}`),
-    ...(await readdir(path.join(assets, "wasm"))).map(name => `wasm/${name}`)];
-  for (const name of new Set(names)) {
-    assert.deepEqual(await readFile(path.join(destination, "native/analysis/runtime", name)), await readFile(path.join(assets, name)), name);
-  }
-  await assert.rejects(lstat(path.join(destination, "native/crg")), /ENOENT/);
-  await assert.rejects(lstat(path.join(destination, "scripts/crg-adapter.py")), /ENOENT/);
-  const installed = piNavArtifactPaths(root, resolvePiNavTarget());
-  const staged = piNavArtifactPaths(destination, resolvePiNavTarget());
-  await mkdir(path.dirname(staged.addon), { recursive: true });
-  await copyFile(installed.addon, staged.addon);
-  await mkdir(path.dirname(staged.cli), { recursive: true });
-  await copyFile(installed.cli, staged.cli);
-  assert.equal((await checkCore(destination)).codeSemantics, true);
-  const core = path.join(destination, "native/analysis/runtime", ANALYSIS_OUTPUT_ARTIFACTS.core);
-  const original = await readFile(core, "utf8");
-  for (const [mutation, code] of [
-    ['module.exports = {...module.exports, ANALYSIS_REVISION: "stale"};', "analysis_identity"],
-    ['module.exports = {...module.exports, getKernel: () => ({ contractInfo: () => ({kernelVersion: "stale"}) })};', "analysis_kernel_version"],
-    ['module.exports = {...module.exports, QueryBuilder: undefined};', "analysis_exports"],
-  ]) {
-    await writeFile(core, `${original}\n${mutation}\n`);
-    await assert.rejects(checkCore(destination), error => error.code === code, code);
-  }
-  await writeFile(core, original);
-  const model = path.join(destination, "native/analysis/runtime", SEMANTIC_MODEL_DIRECTORY);
-  const movedModel = path.join(fixture, "model");
-  await rename(model, movedModel);
-  await symlink(movedModel, model, "dir");
-  await assert.rejects(copyPackageSources(path.join(fixture, "aliased"), root, path.join(destination, "native/analysis/runtime")), error => error.code === "source_link");
-  await rm(model);
-  await rename(movedModel, model);
-  await writeFile(path.join(destination, "native/analysis/runtime/wasm/private.log"), "must not ship");
-  await assert.rejects(copyPackageSources(path.join(fixture, "unexpected"), root, path.join(destination, "native/analysis/runtime")), error => error.code === "allowlist_path");
+
+  const retiredOutput = path.join(fixture, "compiled");
+  const refused = run(["qmd-build", "--output-dir", retiredOutput, "--json"]);
+  assert.notEqual(refused.status, 0);
+  assert.equal(lastJson(refused.stderr)?.code, "usage");
+  assert.throws(() => parsePackageOptions(["--qmd-runtime", retiredOutput]), error => error.code === "usage");
+  assert.throws(() => assertAllowedPackagePath("native/qmd/runtime/index.js", resolvePiNavTarget()), /allowlist/);
+  assert.throws(() => assertAllowedPackagePath("native/analysis/runtime/core.cjs", resolvePiNavTarget()), /allowlist/);
+
+  const staged = path.join(fixture, "package");
+  await copyPackageSources(staged, root);
+  assert.deepEqual(await readFile(path.join(staged, "THIRD_PARTY_NOTICES.md")), await readFile(path.join(root, "THIRD_PARTY_NOTICES.md")));
+  assert.deepEqual(await readFile(path.join(staged, "src/core/docs-engine.ts")), await readFile(path.join(root, "src/core/docs-engine.ts")));
+  assert.equal(await lstat(path.join(staged, "native/qmd")).then(() => true, () => false), false, "retired native/qmd must not be staged");
+  assert.equal(await lstat(path.join(staged, "native/analysis")).then(() => true, () => false), false, "retired native/analysis must not be staged");
+  const { openDocsDatabase } = await import(pathToFileURL(path.join(staged, "src/core/docs-engine.ts")).href);
+  const db = openDocsDatabase(":memory:");
+  try {
+    db.exec("CREATE VIRTUAL TABLE docs USING fts5(body)");
+    db.prepare("INSERT INTO docs(body) VALUES (?)").run("fresh maintained source");
+    assert.equal(db.prepare("SELECT body FROM docs WHERE docs MATCH ?").get("maintained").body, "fresh maintained source");
+  } finally { db.close(); }
 });
 
 async function extract(archive) {
@@ -255,7 +239,7 @@ async function assertPiInstallRestart(piBin, archive, t) {
   const cliPath = await realpath(discoveredBin);
   const piPackageRoot = path.dirname(path.dirname(cliPath));
   const { createAgentSession } = await import(pathToFileURL(path.join(piPackageRoot, "dist", "index.js")).href);
-  const publicPiNavTools = ["ls", "find", "grep", "read", "trace", "diff", "docs_search"];
+  const publicPiNavTools = ["ls", "find", "grep", "read", "diff", "docs_search"];
   const { session } = await createAgentSession({ cwd: project, agentDir: env.PI_CODING_AGENT_DIR, noTools: "builtin", tools: publicPiNavTools });
   try {
     for (const name of publicPiNavTools) {
@@ -265,6 +249,8 @@ async function assertPiInstallRestart(piBin, archive, t) {
       assert.ok(loadedInfo?.sourceInfo?.path, `packaged ${name} source identity was not recorded`);
       assert.equal(path.resolve(loadedInfo.sourceInfo.path), path.join(extracted.packageRoot, "index.ts"));
     }
+    assert.equal(session.getToolDefinition("explore"), undefined);
+    assert.equal(session.getToolDefinition("trace"), undefined);
     const loadedLs = session.getToolDefinition("ls");
     assert.deepEqual(Object.keys(loadedLs.parameters.properties).sort(), ["budget", "depth", "glob", "path", "sort", "view", "visibility"]);
     assert.equal(Object.hasOwn(loadedLs.parameters.properties, "limit"), false);
@@ -290,9 +276,9 @@ async function assertPiInstallRestart(piBin, archive, t) {
     assert.doesNotMatch(toolText(smartRead), /summary · no edit hash/);
     assert.match(toolText(smartRead), /item0|item1/);
 
-    const traceResult = await executeLoadedTool(session, project, "trace", { target: "src/alpha.ts", relation: "importers", scope: ".", limit: 4 });
-    assert.equal(traceResult.details?.native?.operation, "pi_nav_deps");
-    assert.match(toolText(traceResult), /beta\.ts/);
+    const connected = await executeLoadedTool(session, project, "grep", { target: "src/alpha.ts", focus: ["uses"] });
+    assert.equal(connected.details?.native?.operation, "pi_nav_search");
+    assert.match(toolText(connected), /alpha\.ts/);
 
     const diffResult = await executeLoadedTool(session, project, "diff", { view: "structure", scope: "src/alpha.ts" });
     assert.equal(diffResult.details?.native?.operation, "pi_nav_diff");
@@ -396,19 +382,16 @@ test("P5 development package is self-contained, manifested, offline-checkable, a
     assert.ok(manifest.files.some((entry) => entry.path.endsWith(`/pi-nav`) && entry.executable));
     assert.ok(manifest.files.some((entry) => entry.path.endsWith(`pi_nav.${target}.node`)));
     assert.ok(!manifest.files.some((entry) => entry.path.startsWith("docs/plan/") || entry.path.startsWith("tests/") || entry.path.startsWith("vendor/") || entry.path.startsWith("python/") || entry.path.startsWith(".runtime/") || entry.path.startsWith("src/graphify-out/")));
-    for (const required of new Set([...Object.values(ANALYSIS_OUTPUT_ARTIFACTS), ...Object.values(MAINTENANCE_OUTPUT_ARTIFACTS),
-      ...["config.json", "tokenizer.json", "model.safetensors"].map(name => `${SEMANTIC_MODEL_DIRECTORY}/${name}`)])) {
-      assert.ok(manifest.files.some(entry => entry.path === `native/analysis/runtime/${required}`), `missing packaged Core asset: ${required}`);
-    }
-    assert.ok(!manifest.files.some(entry => /^(?:native\/crg\/|scripts\/crg[-.]|src\/core\/crg[-.])/.test(entry.path)));
+    assert.ok(!manifest.files.some(entry => /^(?:native\/crg\/|native\/analysis\/|scripts\/crg[-.]|src\/core\/crg[-.])/.test(entry.path)));
     assert.ok(!manifest.files.some(entry => entry.path.includes("/__pycache__/") || entry.path.endsWith(".pyc")));
-    for (const required of ["native/qmd/LICENSE", "native/qmd/UPSTREAM.md", "native/qmd/runtime/index.js", "native/qmd/runtime/store.js", "native/qmd/runtime/zeroentropy.js"]) {
-      assert.ok(manifest.files.some((entry) => entry.path === required), `missing packaged QMD runtime file: ${required}`);
+    for (const required of ["src/core/docs-engine.ts", "src/core/qmd-docs-search.ts"]) {
+      assert.ok(manifest.files.some((entry) => entry.path === required), `missing packaged owned docs engine file: ${required}`);
     }
-    assert.ok(!manifest.files.some((entry) => /^native\/qmd\/runtime\/(?:bench|cli|mcp)\//.test(entry.path)));
+    assert.ok(!manifest.files.some((entry) => entry.path.startsWith("native/qmd/")));
     assert.equal(await collectLinks(extracted.packageRoot).then((links) => links.length), 0);
-    assert.equal(await lstat(path.join(extracted.packageRoot, "node_modules", "@napi-rs", "cli")).then(() => true, () => false), false);
-    assert.equal(await lstat(path.join(extracted.packageRoot, "node_modules", "@earendil-works", "pi-coding-agent")).then(() => true, () => false), false);
+    for (const absent of ["@napi-rs/cli", "@earendil-works/pi-coding-agent", "node-llama-cpp", "sqlite-vec", "fast-glob", "picomatch", "better-sqlite3"]) {
+      assert.equal(await lstat(path.join(extracted.packageRoot, "node_modules", ...absent.split("/"))).then(() => true, () => false), false, `retired/dev dependency must not ship: ${absent}`);
+    }
   });
 
   await t.test("extracted package validates and smokes without install, source checkout, or network", async () => {

@@ -1,117 +1,332 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
-import stow from '../extensions/tooltap/extensions/index.ts';
+import { zstdDecompressSync } from 'node:zlib';
 
-// Exercise patched production SDK code, not a mock activation API. Only a
-// disposable first-party test copy is modified; the installed package is read-only.
-const sourceRoot = process.env.PI_TEST_RUNTIME ?? dirname(dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'))));
-const temporaryRoot = resolve('.tmp');
-mkdirSync(temporaryRoot, { recursive: true });
-const fixtureRoot = mkdtempSync(join(temporaryRoot, 'stow-native-runtime-'));
-const patch = fileURLToPath(new URL('../extensions/tooltap/patches/ensure-pi-registered-tool-api.mjs', import.meta.url));
+const DEFAULT_STOCK_ROOT = resolve(dirname(process.execPath), '..', 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent');
+const stockRoot = process.env.PI_STOCK_ROOT
+  ?? (existsSync(DEFAULT_STOCK_ROOT)
+    ? DEFAULT_STOCK_ROOT
+    : dirname(dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent')))));
+const stockParentUrl = pathToFileURL(join(stockRoot, 'package.json')).href;
+const stockDistPrefix = pathToFileURL(join(stockRoot, 'dist/')).href;
 
-await test('normal Pi prompt: native/gateway activation, refresh and same-model restore preserve the prefix', async () => {
+let bakSubstituted = 0;
+const moduleHooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@earendil-works/pi-coding-agent' || specifier.startsWith('@earendil-works/pi-')) {
+      return nextResolve(specifier, { ...context, parentURL: stockParentUrl });
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith(stockDistPrefix) && url.endsWith('.js')) {
+      const filePath = fileURLToPath(url);
+      const dir = dirname(filePath);
+      const base = filePath.slice(dir.length + 1);
+      const match = readdirSync(dir).find(name => name.startsWith(`${base}.pre-deferred-tools-api-`) && name.endsWith('.bak'));
+      if (match) {
+        bakSubstituted++;
+        return { format: 'module', source: readFileSync(join(dir, match), 'utf8'), shortCircuit: true };
+      }
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const sdk = await import('@earendil-works/pi-coding-agent');
+const ai = await import('@earendil-works/pi-ai');
+const { default: tooltap } = await import('../extensions/tooltap/extensions/index.ts');
+
+test.after(() => {
+  moduleHooks.deregister();
+});
+
+function makeCodexJwt(accountId = 'acct_offline_native_runtime') {
+  const b64 = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${b64({ alg: 'none', typ: 'JWT' })}.${b64({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })}.sig`;
+}
+
+function decodeFetchBody(init) {
+  const headers = new Headers(init?.headers);
+  const raw = init?.body;
+  if (typeof raw === 'string') return JSON.parse(raw);
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const text = headers.get('content-encoding') === 'zstd'
+    ? zstdDecompressSync(bytes).toString('utf8')
+    : Buffer.from(bytes).toString('utf8');
+  return JSON.parse(text);
+}
+
+function makeCodexSseResponse(step, seq) {
+  const events = [];
+  if (step.type === 'toolCall') {
+    const item = {
+      type: 'function_call',
+      id: `fc_${seq}`,
+      call_id: `call_${seq}`,
+      name: step.name,
+      arguments: JSON.stringify(step.arguments),
+    };
+    events.push({ type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } });
+    events.push({ type: 'response.function_call_arguments.delta', output_index: 0, delta: JSON.stringify(step.arguments) });
+    events.push({ type: 'response.output_item.done', output_index: 0, item });
+    events.push({
+      type: 'response.completed',
+      response: { id: `resp_${seq}`, status: 'completed', output: [item], usage: { input_tokens: 100, output_tokens: 12, total_tokens: 112 } },
+    });
+  } else {
+    const item = { type: 'message', id: `msg_${seq}`, role: 'assistant', content: [{ type: 'output_text', text: step.text }] };
+    events.push({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: `msg_${seq}`, role: 'assistant', content: [] } });
+    events.push({ type: 'response.output_text.delta', output_index: 0, delta: step.text });
+    events.push({ type: 'response.output_item.done', output_index: 0, item });
+    events.push({
+      type: 'response.completed',
+      response: { id: `resp_${seq}`, status: 'completed', output: [item], usage: { input_tokens: 120, output_tokens: 8, total_tokens: 128 } },
+    });
+  }
+  const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+test('unpatched stock Pi 1.5.2: native, gateway/proxy, and mid-system fallback preserve prefixes and restore cleanly', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => { throw new Error('Runtime regression tests must not make network requests'); };
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const fixtureRoot = mkdtempSync(join(tmpdir(), 'tooltap-native-runtime-'));
+  process.env.PI_CODING_AGENT_DIR = fixtureRoot;
+
   try {
-    cpSync(join(sourceRoot, 'dist'), join(fixtureRoot, 'dist'), { recursive: true });
-    cpSync(join(sourceRoot, 'package.json'), join(fixtureRoot, 'package.json'));
-    symlinkSync(join(sourceRoot, 'node_modules'), join(fixtureRoot, 'node_modules'), 'dir');
-    execFileSync(process.execPath, [patch, '--pi', fixtureRoot], { encoding: 'utf8' });
-    execFileSync(process.execPath, [patch, '--pi', fixtureRoot, '--check'], { encoding: 'utf8' });
-    const sdk = await import(pathToFileURL(join(fixtureRoot, 'dist/index.js')).href);
-    const model = { id: 'gpt-5.6-luna', name: 'Luna fixture', provider: 'openai-codex', api: 'openai-codex-responses', baseUrl: 'https://invalid.example', reasoning: false, input: ['text'], contextWindow: 128000, maxTokens: 2048, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat: { supportsAdditionalTools: true } };
-    const modelRuntime = await sdk.ModelRuntime.create({ allowModelNetwork: false });
-    for (const route of ['native', 'proxy']) {
-      const cwd = join(fixtureRoot, route);
-      mkdirSync(cwd);
-      const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false } });
+    const expectedStockVersion = JSON.parse(readFileSync(join(stockRoot, 'package.json'), 'utf8')).version;
+    assert.equal(sdk.VERSION, expectedStockVersion);
+    const hasPreDeferredBak = existsSync(join(stockRoot, 'dist/core/extensions'))
+      && readdirSync(join(stockRoot, 'dist/core/extensions')).some(n => n.includes('.pre-deferred-tools-api-') && n.endsWith('.bak'));
+    if (hasPreDeferredBak) assert.ok(bakSubstituted > 0, 'expected .pre-deferred-tools-api-*.bak stock Pi files to be loaded in memory');
+    const baseModel = {
+      id: 'gpt-5.6-luna',
+      name: 'Luna fixture',
+      provider: 'openai-codex',
+      api: 'openai-codex-responses',
+      baseUrl: 'https://offline.invalid/v1',
+      reasoning: false,
+      input: ['text'],
+      contextWindow: 128000,
+      maxTokens: 2048,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      compat: { supportsAdditionalTools: true, supportsMidConvoSystemMessages: true },
+    };
+
+    const routeCases = [
+      { name: 'native', requestedRoute: 'native', effectiveRoute: 'native', midSystem: true },
+      { name: 'gateway', requestedRoute: 'gateway', effectiveRoute: 'gateway', midSystem: true },
+      { name: 'proxy', requestedRoute: 'proxy', effectiveRoute: 'gateway', midSystem: true },
+      { name: 'native-without-mid-system', requestedRoute: 'native', effectiveRoute: 'gateway', midSystem: false },
+    ];
+
+    for (const routeCase of routeCases) {
+      const cwd = join(fixtureRoot, routeCase.name);
+      mkdirSync(cwd, { recursive: true });
+
+      const modelRuntime = await sdk.ModelRuntime.create({
+        credentials: new ai.InMemoryCredentialStore(),
+        modelsPath: null,
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+      });
+      modelRuntime.hasConfiguredAuth = () => true;
+      modelRuntime.getAuth = async () => ({ auth: { apiKey: makeCodexJwt() }, env: {} });
+      modelRuntime.registerProvider('openai-codex', {
+        api: 'openai-codex-responses',
+        baseUrl: 'https://offline.invalid/v1',
+        apiKey: makeCodexJwt(),
+        models: [{
+          ...baseModel,
+          compat: { supportsAdditionalTools: true, supportsMidConvoSystemMessages: routeCase.midSystem },
+        }],
+      });
+      const activeModel = modelRuntime.getModel('openai-codex', 'gpt-5.6-luna');
+
+      const settingsManager = sdk.SettingsManager.inMemory({
+        defaultTools: [],
+        transport: 'sse',
+        cacheWarming: 'off',
+        compaction: { enabled: false },
+        retry: { enabled: false },
+      });
       const sessionManager = sdk.SessionManager.inMemory(cwd);
+
+      const requests = [];
+      const queue = [];
+      const observed = [];
+      const toolResults = [];
       let api;
+
+      globalThis.fetch = async (url, init) => {
+        assert.equal(new URL(String(url)).hostname, 'offline.invalid');
+        requests.push(decodeFetchBody(init));
+        assert.ok(queue.length > 0, `${routeCase.name}: unexpected provider request #${requests.length}`);
+        return makeCodexSseResponse(queue.shift(), requests.length);
+      };
+
       const openSession = async () => {
         const loader = new sdk.DefaultResourceLoader({
-          cwd, agentDir: cwd, settingsManager,
-          noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-          // Deliberately NO systemPrompt override: Pi's generated prompt is the regression boundary.
+          cwd,
+          agentDir: cwd,
+          settingsManager,
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
           extensionFactories: [pi => {
             api = pi;
             for (const name of ['baseline_probe', 'late_probe', 'second_probe']) {
-              pi.registerTool({ name, label: name, description: `Return a harmless ${name} result.`,
-                promptSnippet: `${name} SNIPPET`, promptGuidelines: [`${name} GUIDELINE`],
-                parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false },
-                execute: async (_id, args) => ({ content: [{ type: 'text', text: `observed:${args.value}` }] }),
+              pi.registerTool({
+                name,
+                label: name,
+                description: `Return a harmless ${name} result.`,
+                promptSnippet: `${name} SNIPPET`,
+                promptGuidelines: [`${name} GUIDELINE`],
+                parameters: {
+                  type: 'object',
+                  properties: { value: { type: 'string' } },
+                  required: ['value'],
+                  additionalProperties: false,
+                },
+                execute: async (_id, args) => {
+                  observed.push(`${name}:${args.value}`);
+                  return { content: [{ type: 'text', text: `observed:${args.value}` }], details: { tool: name, value: args.value } };
+                },
               });
             }
-            stow(pi, { userConfigOverride: { policy: { core: ['baseline_probe'] }, routing: { [route]: ['gpt-^'] }, notifyOnSessionStart: false, logPayloads: false } });
+            tooltap(pi, {
+              agentDir: cwd,
+              cwd,
+              projectTrusted: false,
+              userConfigOverride: {
+                defaults: { access: 'on-demand' },
+                tools: { baseline_probe: { access: 'always' } },
+                routing: { [routeCase.requestedRoute]: ['gpt-^'] },
+                notifyOnSessionStart: false,
+                diagnostics: false,
+              },
+            });
           }],
         });
         await loader.reload();
         assert.deepEqual(loader.getExtensions().errors, []);
-        const { session } = await sdk.createAgentSession({ cwd, agentDir: cwd, model, modelRuntime, resourceLoader: loader, settingsManager, sessionManager, noTools: 'builtin' });
-        await session.bindExtensions({ onError: error => { throw new Error(error.message); } });
+        const { session } = await sdk.createAgentSession({
+          cwd,
+          agentDir: cwd,
+          model: activeModel,
+          modelRuntime,
+          resourceLoader: loader,
+          settingsManager,
+          sessionManager,
+          thinkingLevel: 'off',
+        });
+        await session.bindExtensions({ onError: error => { throw new Error(String(error.error)); } });
+        session.subscribe(event => {
+          if (event.type === 'tool_execution_end') {
+            toolResults.push({ toolName: event.toolName, isError: event.isError, result: event.result });
+          }
+        });
         return session;
       };
+
       let session = await openSession();
       try {
-        assert.equal(typeof api.setActiveToolsWithDeferred, 'function', 'real extension API was not patched');
-        const initial = session.agent.state.systemPrompt;
-        // Negative control: the old native call really does rewrite Pi's
-        // generated instructions, even with stable provider-deferred schemas.
-        const baselineNames = session.getActiveToolNames();
-        api.setActiveTools([...baselineNames, 'late_probe']);
-        assert.notEqual(session.agent.state.systemPrompt, initial);
-        assert.ok(session.agent.state.systemPrompt.includes('late_probe SNIPPET'));
-        api.setActiveToolsWithDeferred(baselineNames, []);
-        assert.equal(session.agent.state.systemPrompt, initial);
-        // A failing prompt rebuild must not leave a newly executable tool
-        // behind without its successful activation/deferral result.
-        const rebuild = session._rebuildSystemPrompt;
-        const deferredBefore = session._deferredToolNames;
-        session._rebuildSystemPrompt = () => { throw new Error('fixture rebuild failure'); };
-        try {
-          assert.throws(() => api.setActiveToolsWithDeferred([...baselineNames, 'late_probe'], ['late_probe']), /fixture rebuild failure/);
-          assert.deepEqual(session.getActiveToolNames(), baselineNames, 'failed activation leaked executable state');
-          assert.equal(session.agent.state.systemPrompt, initial);
-          assert.equal(session._deferredToolNames, deferredBefore);
-        } finally {
-          session._rebuildSystemPrompt = rebuild;
-        }
-        assert.ok(initial.includes('baseline_probe SNIPPET') && initial.includes('baseline_probe GUIDELINE'));
-        assert.ok(!initial.includes('late_probe SNIPPET') && !initial.includes('late_probe GUIDELINE'));
-        const ctx = { model, ui: { notify() {}, setStatus() {} } };
-        for (const name of ['late_probe', 'second_probe']) {
-          const result = await api.getRegisteredTool('tools').execute(`enable-${name}`, { request: name }, undefined, undefined, ctx);
-          assert.equal(result.details.strategy, route, 'native assertion must not silently pass through gateway fallback');
-          assert.ok(result.content[0].text.includes(`${name} SNIPPET`) && result.content[0].text.includes(`${name} GUIDELINE`), 'guidance was lost instead of moved to the activation result');
-          assert.equal(session.agent.state.systemPrompt, initial, `${route} changed the generated system prefix`);
-          for (const value of ['first', 'second']) {
-            const execution = route === 'native'
-              ? await session.agent.state.tools.find(tool => tool.name === name).execute(`exec-${name}`, { value }, undefined, undefined)
-              : await api.getRegisteredTool('tools').execute(`exec-${name}`, { request: name, arguments: { value } }, undefined, undefined, ctx);
-            assert.equal(execution.content[0].text, `observed:${value}`);
-            assert.equal(session.agent.state.systemPrompt, initial);
+        // Prove unpatched stock Pi 1.5.2 (patched APIs absent).
+        assert.equal(typeof api.getRegisteredTool, 'undefined', 'stock Pi must not expose patched getRegisteredTool');
+        assert.equal(typeof api.setActiveToolsWithDeferred, 'undefined', 'stock Pi must not expose patched setActiveToolsWithDeferred');
+
+        const initialPrompt = session.systemPrompt;
+        assert.ok(initialPrompt.includes('baseline_probe SNIPPET') && initialPrompt.includes('baseline_probe GUIDELINE'));
+        assert.ok(!initialPrompt.includes('late_probe SNIPPET') && !initialPrompt.includes('late_probe GUIDELINE'));
+        assert.ok(!initialPrompt.includes('second_probe SNIPPET') && !initialPrompt.includes('second_probe GUIDELINE'));
+
+        const isNative = routeCase.effectiveRoute === 'native';
+        queue.push(
+          { type: 'toolCall', name: 'tools', arguments: { request: 'late_probe' } },
+          isNative
+            ? { type: 'toolCall', name: 'late_probe', arguments: { value: 'first' } }
+            : { type: 'toolCall', name: 'tools', arguments: { request: 'late_probe', arguments: { value: 'first' } } },
+          { type: 'toolCall', name: 'tools', arguments: { request: 'second_probe' } },
+          isNative
+            ? { type: 'toolCall', name: 'second_probe', arguments: { value: 'second' } }
+            : { type: 'toolCall', name: 'tools', arguments: { request: 'second_probe', arguments: { value: 'second' } } },
+          { type: 'text', text: 'Completed probes.' },
+        );
+
+        await session.prompt('Enable and run late_probe and second_probe.');
+        assert.equal(queue.length, 0);
+        assert.deepEqual(observed, ['late_probe:first', 'second_probe:second']);
+
+        const req0 = requests[0];
+        const req0Text = JSON.stringify(req0);
+        assert.ok(!req0Text.includes('late_probe SNIPPET') && !req0Text.includes('late_probe GUIDELINE'));
+        assert.ok(!req0Text.includes('second_probe SNIPPET') && !req0Text.includes('second_probe GUIDELINE'));
+
+        const enableResults = toolResults.filter(entry => entry.toolName === 'tools' && !entry.result?.content?.[0]?.text?.startsWith('observed:'));
+        assert.ok(enableResults.length >= 2);
+        const lateEnableText = enableResults[0].result.content.map(part => part.text ?? '').join('\n');
+        assert.ok(lateEnableText.includes('late_probe SNIPPET') && lateEnableText.includes('late_probe GUIDELINE'));
+
+        for (let i = 1; i < requests.length; i++) {
+          assert.equal(requests[i].instructions, req0.instructions, `${routeCase.name}: instructions mutated at request ${i}`);
+          assert.deepEqual(requests[i].tools, req0.tools, `${routeCase.name}: top-level tools[] mutated at request ${i}`);
+          assert.deepEqual(
+            requests[i].input.slice(0, requests[i - 1].input.length),
+            requests[i - 1].input,
+            `${routeCase.name}: wire input prefix mutated at request ${i}`,
+          );
+          if (!isNative) {
+            const wireJson = JSON.stringify({ tools: requests[i].tools, input: requests[i].input });
+            assert.ok(!wireJson.includes('"name":"late_probe"'), `${routeCase.name}: gateway leaked late_probe schema`);
+            assert.ok(!wireJson.includes('"name":"second_probe"'), `${routeCase.name}: gateway leaked second_probe schema`);
           }
         }
-        // Internal registry refreshes still call the ordinary setter; they
-        // must not accidentally reinsert deferred instructions on the next turn.
-        session._refreshToolRegistry({ activeToolNames: session.getActiveToolNames() });
-        assert.equal(session.agent.state.systemPrompt, initial, 'registry refresh reinserted late guidance');
-        session.dispose();
+
+        if (isNative) {
+          const allInputJson = JSON.stringify(requests.at(-1).input);
+          assert.ok(allInputJson.includes('"type":"additional_tools"'));
+          assert.ok(allInputJson.includes('"name":"late_probe"'));
+          assert.ok(allInputJson.includes('"name":"second_probe"'));
+        } else {
+          assert.equal(session.systemPrompt, initialPrompt, `${routeCase.name}: changed generated systemPrompt`);
+          session._refreshToolRegistry({ activeToolNames: session.getActiveToolNames() });
+          assert.equal(session.systemPrompt, initialPrompt, `${routeCase.name}: registry refresh reinserted late guidance`);
+        }
+
+        // Same-model session restoration.
+        await session.dispose();
         session = await openSession();
-        assert.equal(session.agent.state.systemPrompt, initial, 'same-model restoration reinserted late guidance');
-        assert.equal(session.getActiveToolNames().includes('late_probe'), route === 'native');
+        assert.equal(api.getActiveTools().includes('late_probe'), true);
+        assert.equal(api.getActiveTools().includes('second_probe'), true);
+        if (!isNative) {
+          assert.equal(session.systemPrompt, initialPrompt, `${routeCase.name}: same-model restore leaked late guidance`);
+        }
+
+        queue.push(
+          isNative
+            ? { type: 'toolCall', name: 'late_probe', arguments: { value: 'restored' } }
+            : { type: 'toolCall', name: 'tools', arguments: { request: 'late_probe', arguments: { value: 'restored' } } },
+          { type: 'text', text: 'Restored run complete.' },
+        );
+        await session.prompt('Run restored late_probe.');
+        assert.equal(queue.length, 0);
+        assert.deepEqual(observed, ['late_probe:first', 'second_probe:second', 'late_probe:restored']);
       } finally {
-        session.dispose();
+        await session.dispose();
       }
     }
-    console.log(`Verified generated prompts using Pi ${JSON.parse(readFileSync(join(sourceRoot, 'package.json'), 'utf8')).version}`);
-    if (process.env.STOW_KEEP_RUNTIME_FIXTURE) console.log(`Retained patched test runtime: ${fixtureRoot}`);
   } finally {
     globalThis.fetch = originalFetch;
-    if (!process.env.STOW_KEEP_RUNTIME_FIXTURE) rmSync(fixtureRoot, { recursive: true, force: true });
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    rmSync(fixtureRoot, { recursive: true, force: true });
   }
 });

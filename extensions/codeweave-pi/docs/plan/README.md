@@ -1,3 +1,4 @@
+<!--
 ---
 title: "Nested navigation projects PRD and investigation index"
 description: "Active product requirements, implemented nested-corpus lifecycle status, and remaining published-delivery gates for CRG, Graphify, and QMD."
@@ -10,6 +11,7 @@ audience: mixed
 code: [index.ts, scripts/navigation-freshen.mjs::freshenGraph, src/core/navigation-config.ts::resolvePreparedLane, src/core/navigation-config.ts::preparedLifecycleProjectRoots, src/core/project-root.ts::detectProjectRoot, src/core/scope-planner.ts::planNavigationScope]
 related: [docs/plan/adversarial-review-prompt.md, docs/plan/corpus-contract.md, docs/plan/evidence-ledger.md, docs/plan/implementation.md, docs/current-truth.md, docs/harness-doctrine.md]
 ---
+-->
 
 # Nested navigation projects PRD and investigation index
 

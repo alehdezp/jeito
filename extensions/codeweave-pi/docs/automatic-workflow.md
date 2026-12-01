@@ -3,7 +3,7 @@ title: "Implemented jeito-codeweave-pi installation and runtime flows"
 description: "Source-backed installation and runtime flows, including query purity, session-scoped Markdown frontmatter, mutation, recovery, and shutdown."
 tags: [jeito-codeweave-pi, lifecycle, postinstall, qmd-local-models, frontmatter, runtime-provisioning, query-purity]
 created: 2026-07-25
-updated: "2026-10-06 16Z"
+updated: "2026-11-02 13Z"
 status: active
 owns: "End-to-end lifecycle: installation, startup, query, mutation, reconciliation, shutdown"
 audience: contributor
@@ -13,27 +13,37 @@ related: [docs/setup.md, docs/evidence.md, docs/decisions/r5-crg-clean-break.md,
 
 # Implemented runtime flows
 
-This document owns the current source lifecycle. Ordinary registration now selects indexed Core code maintenance on eligible, unowned projects; retired CRG bindings and stores are never adopted, migrated or deleted, and independent Core can coexist with them. QMD and Graphify remain independent lanes. This source integration is not installed-runtime activation or clean-install acceptance. Setup and destructive repair remain in `docs/setup.md`; backend health expectations are in `docs/evidence.md`.
+This document owns the current source lifecycle. Ordinary registration selects indexed Core maintenance on eligible projects without adopting retired stores. QMD remains independent; Graphify requests are retired and modify no retained store. [Current truth](current-truth.md#active-native-migration) separates installed delivery from later source-only changes; [setup](setup.md) owns approved activation and repair, and [evidence](evidence.md) maps behavior to its owners.
 
 ## Indexed lifecycle — ordinary startup
 
 The default `index.ts` extension registers `registerCandidateAnalysisLifecycle` before its other lifecycle handlers, so the indexed owner reserves the process-local code writer first. The exported hook also supports isolated development proofs; ordinary registration needs no injected project, native caller or maintainer. Retired CRG bindings and stores are not consulted for ownership and cannot acquire a code writer through later mutation. No project database/model configuration or public tool is added.
 
-The hook reuses `resolvePreparationRoot`, `planNavigationScope`, the code corpus census and `native-maintenance.ts::createAnalysisLifecycle`. It requires aggressive mode with automatic startup explicitly enabled and honors host, prompt, project/backend and scope prohibitions. Initial denial or missing packaged maintenance assets leaves ownership unchanged; loaded-source staleness also refuses preparation. Once selected, indexed ownership remains latched after revocation. `native-maintenance.ts::assertPackagedMaintenanceAvailable` checks required packaged artifacts without loading code or requiring semantic models; the worker still validates compatibility. `analysis-project.mjs::ensureAnalysisProjectParent` allocates only missing private machine parents; it never repairs existing permissions or adopts a store. The supervised child owns the graph and writer lock. Busy/building/failed state remains unavailable; no automatic recovery is selected.
+The hook reuses `resolvePreparationRoot`, `planNavigationScope`, the code corpus census and `native-maintenance.ts::createAnalysisLifecycle`. The shipped defaults are `automation.mode: aggressive` and `autoPrepareOnSessionStart: true`; existing machine, host/prompt, project/backend and scope prohibitions still govern. Initial denial or missing packaged assets leaves ownership unchanged. Once selected, process-local ownership remains reserved after revocation so later hooks cannot take over. The supervised `analysis-maintenance-worker.mjs` child owns initialization, the shared writer lock and CodeGraph incremental maintenance; no daemon or second index is added. A `busy` worker receipt means lock contention. A stored `building` marker cannot establish whether a worker is alive; `failed` retains no cause. These states are refused without automatic recovery. Readers independently admit the shared ready store, which may have been published by another session.
 
-`index.ts::registerCandidateAnalysisLifecycle` forwards the validated census directories to the existing lifecycle before maintenance. Shallow watches subscribe only to those directories, close retired subscriptions and request a coalesced full reconciliation on external edits; no donor watcher or second scheduler is started. Events during maintenance queue a follow-up pass. `automaticPreparationAllowed` rechecks current permission on watcher activity so external revocation closes subscriptions before more maintenance; shutdown aborts and awaits work. Watches are hints, not current-content or privacy proof: turn checkpoints still reconcile and query-time guards remain independent. Writes inside an existing unwatched `.pi`/excluded subtree do not create work, though creating/removing the directory entry can trigger its admitted parent's shallow watch.
+`index.ts::registerCandidateAnalysisLifecycle` forwards the validated census directories to the existing lifecycle before maintenance. Shallow watches subscribe only to those directories, close retired subscriptions and request a coalesced full reconciliation on external edits; no donor watcher or second scheduler is started. Events during maintenance normally queue a follow-up, but a `busy` result retires the pending hint and reports the lifecycle unavailable; there is no autonomous busy retry. The next agent-turn checkpoint or another admitted event can request reconciliation. `automaticPreparationAllowed` rechecks current permission on watcher activity so external revocation closes subscriptions before more maintenance; shutdown aborts and awaits work. Watches are hints, not current-content or privacy proof: turn checkpoints still reconcile and query-time guards remain independent. Writes inside an existing unwatched `.pi`/excluded subtree do not create work, though creating/removing the directory entry can trigger its admitted parent's shallow watch.
 
-An offline Darwin ARM64/Node24 fixture drove the **default extension**, emitted startup/mutation/shutdown events, and exercised twelve registered queries with real matching native and maintenance assets. A Git project with no `.pi-navigation.json` prepared automatically; Explore and Trace delivered certified source, callers retained distinct same-line/nested/value-reference evidence, tests included direct and one-hop-indirect candidates but excluded unrelated imports, and Diff kept exact changes separate from file-level planning. Stale source refused, refresh produced a new run, queries preserved database/status bytes, and user revocation stopped maintenance. The existing semantic/document pressure fixture was also rerun through default registration, preserving condition/consequence/prose and privacy controls. Its documents were explicitly prepared lexically with automatic docs preparation disabled. Both emitters are fixtures, not real Pi sessions. Cached assets were staged through existing builders; no install, acquisition or activation occurred. See the [producer/reader contract](../native/analysis/README.md#complete-indexed-semantics-before-publishing-readiness) for limits.
+Bounded registered Pi SDK witnesses establish startup/external-edit maintenance, shared reads after rename and useful live fallback, not universal freshness or efficiency. In one three-session 96-file copy, initial maintenance took 29.7 seconds; subsequent unchanged completed workers took 1.35–1.42 seconds and reported zero file/node deltas, with two contenders returning busy. All three readers consumed the refreshed shared run. The aggregate probe failed its teardown harness, so clean whole-process exit remains unproved. Worker CPU and semantic re-embedding were not measured. [Current truth](current-truth.md#active-native-migration) distinguishes these candidate results from installed delivery; earlier Explore/Trace lifecycle receipts are historical.
 
 ### Ordinary startup preserves ownership and consent
 
-Code-owner selection is not preparation consent. Initial refusal leaves a root unselected; after selection, revocation keeps the reservation so a queued refresh cannot resume prepared work. No branch retains Python readiness checks or legacy configuration seeding: indexed Core checks its packaged maintenance assets instead, QMD selection is independent of Python/code asset readiness and does not seed host configuration, and Graphify remains an independent graph lane with its existing policy-gated shutdown refresh.
+Code-owner selection is not preparation consent. Initial refusal leaves a root unselected; after selection, revocation keeps the reservation so a queued refresh cannot resume prepared work. No branch retains Python readiness checks or legacy configuration seeding: indexed Core checks its packaged maintenance assets instead, QMD selection is independent of Python/code asset readiness and does not seed host configuration, and the Graphify lane is retired: its requests are refused and no graph shutdown refresh runs.
 
-The indexed hook currently requires `automation.mode: aggressive` and `autoPrepareOnSessionStart: true`, then honors host/read-only and prompt suppression, explicit project/backend disables, and root/scope admission. `detect-only`, `quick-local`, guided and disabled settings do not grant that permission. Although `auto-local` exists in the configuration type, that alone does not establish full-indexing consent. Generic `architecture.enabled/autoPrepare: false` and `backends.crg.enabled: false` settings remain explicit prohibitions, not disposable predecessor configuration; retired CRG stores are neither ownership evidence nor grounds to refuse it.
+The indexed hook requires `automation.mode: aggressive` and `autoPrepareOnSessionStart: true`, then honors host/read-only and prompt suppression, explicit project/backend disables, and root/scope admission. `detect-only`, `quick-local`, guided and disabled settings do not grant that permission. Generic `architecture.enabled/autoPrepare: false` and `backends.crg.enabled: false` remain automatic-preparation prohibitions, not disposable predecessor configuration. `autoRefreshOnStop` belongs to QMD's stop-refresh path; Core shutdown closes watches, aborts and awaits work rather than starting a fresh Core pass.
 
 Focused tests exercise the complete ordinary handler chain: host/prompt prohibitions stay latched across later events, guided mode and missing assets do not launch code maintenance, and retired CRG bindings/configuration remain unchanged and are never adopted. Only explicit input/prompt fields can revoke consent; returned tool text cannot. A separate launch-only QMD test verifies backend selection without executing preparation or model work. The ordinary-entrypoint proof above does not certify package provisioning, installation, real-Pi activation or all repository/language behavior.
 
-Automatic QMD maintenance does not grant model acquisition: `qmd-docs-search.ts::qmdInference` requires an explicit manual-maintenance allowance, and read-only queries override it. `navigation-freshen.mjs::freshenDocsUnlocked` grants it only for manual entry, `manual_prepare` or `manual_freshen`, preserving the documented interrupted-download recovery; startup, broad-request, stop/cadence and mutation work use installed assets. `qmd-docs-refresh.ts::refresh` passes the owning project root separately from the docs subfolder so exact mutation paths cannot bypass parent exclusions. Model provisioning remains owned by `scripts/qmd-model-provision.mjs`, not a new startup installer.
+Automatic QMD maintenance does not grant model acquisition: `qmd-docs-search.ts::qmdInference` requires an explicit manual-maintenance allowance, and read-only queries override it. `navigation-freshen.mjs::freshenDocsUnlocked` grants it only for manual entry, `manual_prepare` or `manual_freshen`; interrupted-download recovery belongs to the explicit model provisioner, never to freshen. Startup, broad-request, stop/cadence and mutation work use installed assets. `qmd-docs-refresh.ts::refresh` passes the owning project root separately from the docs subfolder so exact mutation paths cannot bypass parent exclusions. Model provisioning remains owned by `scripts/qmd-model-provision.mjs`, not a new startup installer.
+
+### Automatic detection keeps one bounded project identity
+
+`src/core/project-root.ts::detectProjectRoot` owns the identity used by admission, lifecycle, preflight and queries. A Git repository at home must not hide a nearer manifest project: when the encompassing root is unsafe for preparation, detection selects the nearer package before any caller discards the starting folder. Ordinary bounded monorepo roots keep their existing precedence.
+
+This recovery never crosses an explicit `.pi-navigation.json` boundary or promotes a manifest through a directory excluded by `navigation-value-policy.ts::VALUE_EXCLUDE_DIR_NAMES`. A name such as `archive` may hold a real project, but manifest promotion there is intentionally conservative; an explicit project boundary disambiguates it. Home itself remains ineligible. `resolvePreparationRoot` validates the same selected root rather than privately selecting a different one. Root detection does not grant consent, override corpus exclusions or relax current-source checks.
+
+`resolvePreparationRoot` admits a validated Git worktree, a bounded manifest project (Git is not required), or a valid explicit `.pi-navigation.json`; an unmarked folder remains live-only until its root is selected. Home, its ancestors and the system temporary directory are refused. A marker establishes identity, not network permission or a reason to override opt-outs. [Project activation](setup.md#activate-a-bounded-project-without-git) owns the manual non-Git procedure.
+
+Core preparation currently takes the owning root with exclusions. A narrower `architecture.root` or `scope.include` is refused rather than silently widened. Use the existing `scope.exclude` paths and ignore policy; do not treat a Grep `paths` filter as an index-size limit. The native bounded census (`native/pi-nav/src/walk.rs::builder_with_policy`) prunes independent child `.git`/`.pi-navigation.json` projects, generated state and excluded branches. Selecting a genuine child project changes the graph boundary; it is not cross-project graph federation. File/byte budgets can require guided scope selection. Arbitrary narrow-include Core preparation remains unsupported, not a reason to add another scheduler.
 
 ## 1. Package installation and folder startup
 
@@ -42,11 +52,11 @@ cloned-suite `npm run install:codeweave-pi`
   -> verify Pi/Node/platform prerequisites
   -> run frozen production npm install inside extensions/codeweave-pi with workspaces disabled
        install owned QMD dependencies and node-llama-cpp locally; no root/sibling install or global QMD command
-  -> postinstall verifies the shipped Core maintenance/code-semantic payload; no Python is installed
-       download/validate the required QMD embedding and reranker GGUF files
+  -> postinstall verifies the shipped Core maintenance/code-semantic payload only; no Python is installed and no models are downloaded
+  -> explicit QMD model setup (selected flow, never postinstall): pinned embedding/reranker pair plus terms acceptance, SHA-256/size verified
        run one embedding and reranking inference smoke with downloads disabled
-       the optional Graphify runtime stays a separate stopped-Pi step: `npm run nav:provision:legacy`
-  -> verify packaged pi-nav artifacts
+       the former optional Graphify runtime stays retired: `npm run nav:provision:legacy` is not run and no `.runtime` venv is prepared
+  -> verify the Core payload, the pin-verified QMD model pair, and run the QMD in-memory SQLite/FTS/vector and no-download inference-runtime checks
   -> register the absolute extension checkout with `pi install` only after every check passes
 
 Pi Git package installation runs the same npm/postinstall runtime lifecycle in Pi's managed clone.
@@ -57,17 +67,17 @@ Pi loads extension
        eligible unowned root -> supervised CodeGraph maintenance in private machine storage
        denial/missing assets -> no code writer, installer or repair; prepared queries keep live source
   -> policy-approved detached QMD preparation uses existing docs assets independently
-       trigger/root locks prevent overlapping prepared-backend work
+       trigger records suppress detected duplicate launches; the per-root Docs transaction serializes reconciliation, and contenders may wait and reconcile again
        provider policy reuses persisted local/ZeroEntropy/Voyage/lexical choice
        pi-nav projects admitted current Markdown sections into QMD
-  -> Graphify keeps its separate query/lifecycle contract, and retired CRG stores are never adopted, migrated or deleted
+  -> the Graphify lane is retired and refused; retired CRG stores are never adopted, migrated or deleted
 
 No startup or query/tool execution invokes npm, pip, Python dependency installation, repair, or global backend command resolution.
 ```
 
 Owners:
 
-- checkout bootstrap: `scripts/install-from-checkout.mjs`; optional Graphify Python runtime: `scripts/navigation-provision.mjs` (stopped-Pi `npm run nav:provision:legacy`); cached-only QMD probe: `scripts/qmd-local-runtime-smoke.mjs`;
+- checkout bootstrap: `scripts/install-from-checkout.mjs`; no optional Graphify Python runtime is provisioned (retired); cached-only QMD probe: `scripts/qmd-local-runtime-smoke.mjs`;
 - extension-relative readiness: `src/core/owned-runtime.ts`;
 - root/setup gating and hooks: `index.ts` (`detectProjectRoot`, lifecycle locks, `startBackgroundPrepare`, extension registration);
 - setup policy: `src/core/navigation-setup-planner.ts`, `src/core/navigation-automation-config.ts`;
@@ -76,9 +86,9 @@ Owners:
 
 Failure boundaries:
 
-- an optional Graphify `pip` or verification failure leaves `.runtime/.ready` absent and exits that command non-zero; a Core verification failure prevents registration;
+- no optional Graphify runtime is provisioned (retired); a Core verification failure prevents registration;
 - ambiguous or unsafe project scope fails guided/blocked rather than broad-indexing;
-- a startup lock proves project preparation ownership, not backend readiness;
+- a launch record indicates preparation activity, not exclusive writer ownership or backend readiness;
 - query tools fail closed only when their required artifact is absent, unreadable, unsafe, or unqueryable;
 - startup never waits for installation or provider-heavy full-stack work. The retired CRG installation baseline is historical: `docs/decisions/r5-crg-clean-break.md:r5-crg-clean-break-stock-plus-one-watchdaemon-patch/decision#2`.
 
@@ -100,18 +110,18 @@ The capability routing behind this query flow is `docs/harness-doctrine.md:navig
 
 Owners:
 
-- public tools: `src/tools/{explore,trace,docs-search,ls,grep,find,diff}.ts`; internal synthesis owner: `src/tools/context.ts`;
-- common shaping/paging: `src/core/navigation-clean.ts`, `src/core/prepared-page.ts`, `src/core/gcformat.ts`;
+- public tools: `src/tools/{docs-search,ls,grep,find,diff}.ts`; internal synthesis owner: `src/tools/context.ts`;
+- common shaping/paging: `src/core/navigation-clean.ts`, `src/core/gcformat.ts`;
 - lane resolution/health: `src/core/navigation-config.ts`;
 - UI summaries: `src/core/tui-render.ts` (page/editable counts are presentation only).
 
 Backend boundaries:
 
-- `explore(map)` resolves the first exact current path or `file::symbol` through native Graphify `explain`, queries from that node ID, verifies the requested identity against actual Start/NODE rows, and returns warning when it was not retained; map and `trace(path|explain)` inherit graph freshness diagnostics;
-- indexed `explore(code)`, `trace(callers|callees|tests)` and Diff planning reuse `pi-nav-native.ts::callIndexedGraphNavigation` and the existing fenced native projection. Numbered pages carry generation labels, not a cross-call server pin; restart when the generation changes. Source hashes certify displayed bytes, never graph bindings. Trace tests follows incoming calls/function references up to one indirect hop, then reports path-classified test-file candidates—not coverage. Diff planning is file-scoped and explicitly omits unsupported risk, coverage and flow verdicts. [The reader contract](../native/analysis/README.md#project-indexed-evidence-for-retained-consumers) owns limits and admission details;
-- `explore(code)` executes one explicit `search` or `traverse` identity contract. Mixed search results prioritize non-test implementation candidates while reporting the excluded-test count and `kind:"Test"` opt-in; test-only results remain visible as subsystem evidence. Traversal pages only `traversal` and `edges`, with edges touching the exact start ordered first before depth/order peers. `trace(tests)` pages direct/supplemental candidate origins to the requested limit, and source certification canonicalizes relative/absolute prepared hash aliases. Additive sidecars cannot manufacture continuation or authority. `code_context` composes only purpose-valid internal inputs, and prepared-code trace enforces file-versus-symbol identities against the ready indexed graph;
-- `docs_search` queries the local QMD section index. Exact plus bounded relaxed FTS5 queries are available after lexical preparation. A semantically ready lane combines exact FTS5 with compatible vectors from local QMD models, ZeroEntropy `zembed-1`, Voyage `voyage-code-3`, or explicit OpenRouter `nvidia/nemotron-3-embed-1b:free`, then reranks the bounded set with the selected local reranker, `zerank-2`, `rerank-2`, or `nvidia/llama-nemotron-rerank-vl-1b-v2:free`. Retrieval signals classify each candidate as answer-bearing or a weak ranked lead; weak leads remain visible under warning status and never claim an answer. Inference failure falls back to read-only relaxed lexical retrieval. Current-authority priors are disabled for explicit plan/history queries. Returned selectors are checked against current pi-nav structure/source hashes; ranking/provenance, provider/model identity, answerability, generation, latency, privacy, filters, paging, saturation, and currentness omissions remain visible. The corpus is never uploaded to managed zsearch; `read` owns all live Markdown content and hierarchy presentation.
-- ls/grep/find and supported pi-nav trace routes query the live tree in process. The maintained selected-analysis candidate obtains live ranked output before admission and reuses an eligible private collection for enrichment; otherwise the existing fresh enriched search remains available. Failed resume preserves the baseline without recollection. The [native ranked collection contract](../native/pi-nav/ARCHITECTURE.md#ranked-collection-survives-optional-enrichment) owns source checks and limits; this is not installed activation or public ranked continuation.
+- Graphify map/path/explain and public Explore/Trace are retired. They are not registered; existing graph stores are neither adopted nor migrated, refreshed or deleted.
+- Ranked Grep obtains live evidence first, then enriches eligible discovery or exact-target requests from indexed Core under the existing admission fence. Typed relationships, file dependencies and test-source candidates retain direction, provenance, completeness and source-hash limits; a candidate does not prove execution or coverage. Diff planning retains `pi-nav-native.ts::callIndexedGraphNavigation` and `indexedGraphEvidence` independently. The [native architecture contract](../native/pi-nav/ARCHITECTURE.md) owns admission and projection limits (legacy `native/analysis/README.md` was retired in V5).
+- Grep owns implementation discovery and focused connections through `pattern`, exact `target` and optional `focus`; it never silently interprets a retired Explore or Trace parameter shape. `code_context` remains internal.
+- `docs_search` queries the local QMD section index. Exact plus bounded relaxed FTS5 queries are available after lexical preparation. A semantically ready lane adds compatible vectors and reranks a bounded set using its selected local, ZeroEntropy, Voyage or explicit OpenRouter provider. [Setup](setup.md#select-qmd-semantic-inference) owns model defaults; receipts report the effective provider/model identity. Answerability signals distinguish useful candidates from weak leads, which remain visible without claiming an answer. Inference failure falls back to read-only lexical retrieval. Current-authority priors are disabled for explicit plan/history queries. Selectors are checked against live pi-nav structure/source hashes; generation, latency, privacy, filtering, paging and omissions stay visible. No managed corpus is uploaded; `read` owns live Markdown content and hierarchy.
+- ls/grep/find query the live tree in process. The maintained selected-analysis candidate obtains live ranked output before admission and reuses an eligible private collection for enrichment; otherwise the existing fresh enriched search remains available. Failed resume preserves the baseline without recollection. The [native ranked collection contract](../native/pi-nav/ARCHITECTURE.md#ranked-collection-survives-optional-enrichment) owns source checks and limits; this is not installed activation or public ranked continuation.
 - diff combines exact Git/pi-nav change evidence with constrained review synthesis.
 
 ## 3. Unified source authority
@@ -137,13 +147,14 @@ read selector
   -> exact file bytes are normalized; pi-nav resolves exact code symbols and returns a source hash checked against those bytes
   -> missing, ambiguous, stale, unsupported, over-budget, or escaping selectors fail closed before authority is minted
   -> on a Markdown file's first session exposure, numbered frontmatter rows attach within the metadata budget; visible `code`/`related` values run through the same selector resolver without reading targets into context
-  -> structural summary, exact numbered rows, or hash-bearing raw text is rendered; full raw text authorizes the whole file, raw ranges authorize their shown rows, with only an advisory line-counting warning
+  -> raw branch: original text is extracted without a hash, snapshot, injected metadata, or edit authority
+  -> numbered branch: structural summary or exact numbered source is rendered; :full requests the complete numbered file within existing limits
   -> structural-block-resolver certifies displayed complete constructs
   -> SnapshotStore records digest, eight-hex hash, seen lines, blocks
 
 edit input
   -> patch-parser isolates trusted [path#HASH] sections and parses natural operations, RETRY, and CHECK LSP
-  -> if full text was evicted, restore compact full-digest row/block authority; the public wrapper can also recover complete numbered rows or validated raw ranges from existing active-branch read results
+  -> if full text was evicted, restore compact full-digest row/block authority; the public wrapper can also recover complete numbered rows or validated raw ranges from active-branch read results, and numbered rows from confirmed edit/write results
   -> an unknown hash alone provides no row authority; normal held-row disclosure and safe salvage remain available
   -> edit-target compiles authored hunks into desired states and conservative change islands
   -> deterministic repair and stale recovery run without bypassing seen-line provenance
@@ -167,9 +178,9 @@ Core owners:
 - LSP: `src/core/lsp-validation.ts`, `src/tools/lsp-validate.ts`;
 - public wrappers: `src/tools/read.ts`, `edit.ts`, `write.ts`.
 
-Continuation rule: the successful edit result is exact mutation evidence and the next authority. Use its post-edit coordinate manifest for distant hunks; do not automatically reread or diff unless a broader change question remains. Mutation invariants are `docs/harness-doctrine.md:navigation-harness-doctrine/mutation-doctrine#2`; the salvage rationale is `docs/decisions/proof-preserving-mutation.md:proof-preserving-source-authority-and-the-salvage-edit-engine/part-b-salvage-edit-engine#2`.
+Continuation rule: inspect the per-operation ledger and its final-coordinate previews, applying the last applicable old-row shift rule to known unchanged rows. Earlier tags with their original coordinates may recover unchanged anchors. Do not automatically reread or diff unless required rows were not established or a broader change question remains. Mutation invariants are `docs/harness-doctrine.md:navigation-harness-doctrine/mutation-doctrine#2`.
 
-Cache eviction controls memory, not permission: `SnapshotStore` keeps compact full-digest row/block receipts within the existing encoded-byte budget. `src/tools/edit.ts::recoverReadRows` uses existing active-branch read results only when memory cannot supply proof; canonical path, tag, complete delivered text and recorded intervals must agree with current source. Raw ranges are checked as complete verbatim spans, including when numbered and raw groups share one file. Compaction does not itself revoke earlier reads. Cold recovery currently does not reconstruct native/edit-only receipts or certified block metadata; these remain integration gaps, not a blanket reread policy.
+Cache eviction controls memory, not permission. After restart or reload, `src/tools/edit.ts::recoverDisplayedRows` rebuilds authority from structured active-branch result details: complete displayed rows and authored rows carried through confirmed edits and moves. Digest-less legacy reads require a reread. Hidden deltas, coordinates, hashes and long-row markers alone grant no authority; compaction does not itself revoke earlier observations.
 
 ## 5. Stale edit recovery
 
@@ -233,6 +244,8 @@ edit/write/delete/move
   -> reconcile changed or missing Markdown identities incrementally
 ```
 
+Every-ten-tool cadence coalesces a canonical detached QMD-only reconciliation request. [`index.ts`](../index.ts)::`startDocsCadence` constructs that fixed-purpose request; `handoffPendingCadence` owns its bounded deferred handoff. Both require the servicing session's continuing consent. Other immediate launches keep their own options and may service later cadence through their live consent callback; exported callers cannot establish deferred intent. Refusal or failed handoff preserves intent where possible and reports “service not established” through existing warning/audit surfaces; enqueue or launch acceptance does not establish successful source coverage. The exact-path mutation refresh queue in `src/core/qmd-docs-refresh.ts` remains separate and is awaited at shutdown.
+
 Owners:
 
 - refresh queue, path filtering, and shutdown waiting: `src/core/qmd-docs-refresh.ts`;
@@ -240,7 +253,7 @@ Owners:
 - lifecycle transaction/state: `scripts/navigation-freshen.mjs` and existing lane-transaction owners;
 - live Markdown parsing: bundled pi-nav.
 
-Package postinstall is the sole automatic QMD model-acquisition owner. It downloads and verifies the 318 MiB embedding and 610 MiB reranker GGUF files (928 MiB measured cache); repeat installs reuse valid cached files. Project setup selects local, ZeroEntropy, Voyage, or lexical behavior without reacquiring models. codeweave-pi omits QMD's optional 1.19 GiB query-expansion model because structured docs retrieval never calls it.
+Package postinstall never acquires QMD models: it verifies the shipped Core payload only. The explicit model provisioner (`scripts/qmd-model-provision.mjs` owns its description) is the sole acquisition owner — it transfers the pinned 318 MiB embedding and 610 MiB reranker GGUF files (972744128 bytes measured) only after explicit terms acceptance, verifies SHA-256/size identity, and reuses valid cached files offline. Project setup selects local, ZeroEntropy, Voyage, or lexical behavior without reacquiring models. codeweave-pi omits QMD's optional 1.19 GiB query-expansion model because structured docs retrieval never calls it.
 
 There is no docs broker, MCP session, filesystem watcher, hierarchy cache, copied-store rollback, summary layer, or query-time repair. The runtime docs-retrieval contracts are `docs/evidence.md:current-evidence-map/documentation-retrieval-and-live-markdown#2`; query-time purity is `docs/harness-doctrine.md:navigation-harness-doctrine/query-time-purity-and-lifecycle-ownership#2`.
 
@@ -254,7 +267,7 @@ The backend lifecycle map is `docs/evidence.md:current-evidence-map/lifecycle-an
 ### Core
 
 - `index.ts::registerCandidateAnalysisLifecycle` owns admission, scheduling and writer selection for the package-owned indexed code graph. Queries read ready evidence only and never prepare, build or repair it;
-- `native/analysis/maintenance.ts::maintainAdmittedProject` runs inside the supervised maintenance child and reuses CodeGraph initialization and incremental sync; [`../native/analysis/README.md#maintain-an-admitted-project-in-one-isolated-child`](../native/analysis/README.md#maintain-an-admitted-project-in-one-isolated-child) owns the child contract and limits;
+- Historically, `native/analysis/maintenance.ts::maintainAdmittedProject` ran inside the supervised maintenance child; V5 consolidated indexing into the native `pi-nav` `graph.sqlite` backend ([`../native/pi-nav/ARCHITECTURE.md`](../native/pi-nav/ARCHITECTURE.md));
 - `scripts/pi-nav-build.mjs::checkCore` verifies the required maintenance payload and grammars, loads the adjacent kernel/bundle, and exercises the packaged code encoder. The package-relative `semantic-model` assets are distinct from QMD's GGUF cache, and there is no per-project model path or downloader;
 - an explicit `architecture.enabled/autoPrepare: false` or `backends.crg.enabled: false` remains an honored prohibition of automatic code preparation rather than disposable predecessor configuration;
 - failed or interrupted maintenance leaves indexed relations unavailable; automatic recovery is not implemented. Independent live Grep and Git evidence remain separate capabilities, not a promise of a fallback inside every prepared query;
@@ -263,20 +276,16 @@ The retired CRG delivery record is historical reasoning only: `docs/decisions/r5
 
 ### Graphify
 
-- query-time map/path/explain consumes the last verified generation and remains available while refresh is pending/retrying; missing, unreadable, unsafe, or backend-unqueryable artifacts fail closed;
-- successful edit/write mutations schedule Graphify refresh; duplicate work is a stock hash no-op;
-- every-ten-tool cadence includes a Graphify incremental/currentness checkpoint so externally added files—not present in the prior manifest and therefore invisible to mtime comparison—are discovered without waiting for session shutdown;
-- routine rich refresh repairs changed, deleted, moved, no-longer-selected, and colliding source identities inside the incremental update and publishes only after exact-manifest, source/path quality, and representative-query verification;
-- graph-size reduction is normal current state. The isolated rich candidate always uses Graphify's forced write, records provenance-loss telemetry, and publishes only after manifest/path/query verification;
-- a failed incremental operation keeps the verified generation query-ready. Retryable provider/backend failures retain backoff and retry automatically; only actionable blockers such as authentication, unsupported media, a missing/corrupt artifact, or an unsafe scope require operator intervention;
-- legacy explicit `update`/`deep` paths also force legitimate shrink and no longer strand refresh merely because ignore policy is newer. Unsafe output provenance, incompatible scope, missing/corrupt artifacts, or a nonzero backend query remain the fail-closed boundaries.
+- the Graphify lane is retired: map/path/explain and Graphify CLI requests are refused without preparing, refreshing, adopting, migrating or deleting a store;
+- legacy Graphify preferences are diagnosed as refused and left byte-identical; no Python runtime, provision or refresh is ever scheduled;
+- older graphify-out and retired-store corpus exclusions persist so old stores never become searchable source.
 
-The observed shrink failure had six project-owned causes rather than a generic Graphify outage: the shared ignore defaults omitted the generated `.ua/` analysis tree; incremental manifest publication merged deleted entries back into the manifest; the detector's category-to-path map was later mistaken for manifest entries; incremental `build_merge` first ran Graphify's global fuzzy deduplication over the loaded baseline and, even with that disabled, whole-graph canonicalization and simple-graph identity collisions reassigned unchanged node/edge provenance; and an older graph retained `vendor/tilth-patched` provenance that current detection no longer selected while the shrink gate admitted only explicitly changed/deleted sources. The lifecycle now excludes `.ua/`, creates an exact valid manifest from current detection, treats no-longer-detected provenance and edges removed with changed/retired endpoints as attributable retirement, disables whole-baseline merge canonicalization, preserves parallel existing edges with a multigraph candidate, deterministically remaps changed-node IDs that collide with unchanged-source IDs, and isolates candidate graph/manifest mutation until quality and query verification pass.
+The observed Graphify shrink-failure record is historical reasoning for the retired lane, retained as evidence only; it does not authorize restoring any Graphify runtime, refresh or store operation.
 
 Upstream Graphify behavior is `docs/upstream/graphify-official-docs-digest.md:graphify-official-docs-digest#1`.
 ### Bundled pi-nav
 
-- `ls`, grep/find, smart read, supported structural trace, and structural diff use the archive-owned N-API addon;
+- `ls`, grep/find, smart read and structural diff use the archive-owned N-API addon;
 - no prepared index, setup lane, command lookup, PATH fallback, provider, or query-time process is involved;
 - canonical-root sessions are reused per Pi process and calls are FIFO per root; cancellation and deadlines remain cooperative;
 - exact utility semantics remain distinct: `ls` observes directory shape, grep searches content, and find discovers paths.
@@ -290,7 +299,7 @@ session_shutdown
        await queued/coalesced docs reconciliation
   -> always shutdownStructuralBlockResolver
        terminate parser worker
-  -> when setup is allowed: one lock-coalesced Graphify stop refresh
+  -> (retired Graphify stop refresh: none, the lane is retired)
   -> when PI_NAV_NO_AUTO_SETUP / read-only host policy applies: no heavy stop refresh
 ```
 
@@ -298,12 +307,11 @@ There is no heavy `agent_end` refresh. Orphaned refresh/parser processes are def
 
 ## 12. Setup, repair, and destructive boundaries
 
-Query-time failure must not trigger repair. `/navigation-setup` only reports runtime status and the exact stopped-Pi `npm run nav:provision` command. The approved setup workflow in `docs/setup.md:setup-health-repair-and-migration/repair-decision-tree#2` owns:
+Query-time failure must not trigger repair. `/navigation-setup` reports installed runtime status and read-only Core/QMD verification commands; it executes no setup and requires no blanket Pi stop. The [setup workflow](setup.md#repair-decision-tree) owns approved changes:
 
-- complete shared-runtime rebuild after missing/failed postinstall;
-- initial lane preparation and targeted freshen;
+- stage and verify a complete replacement package when required runtime assets are missing;
+- initial docs preparation and targeted freshen (not a Core CLI or failed-store recovery route);
 - provider/config changes;
-- Graphify deep rebuild;
 - scope migration;
 - index quarantine/restore/delete.
 

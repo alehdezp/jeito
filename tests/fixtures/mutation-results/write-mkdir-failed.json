@@ -1,0 +1,51 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Write failed: ro-dir/sub/child.txt; phase=mkdir category=mkdir_failed; content not written."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "error",
+  "files": [
+   {
+    "path": "ro-dir/sub/child.txt",
+    "operation": "create",
+    "effect": "not-landed",
+    "status": "failed",
+    "confirmation": {
+     "snapshot": "not-requested",
+     "syntax": "not-requested",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "not-requested"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "prepared-only",
+      "operationLine": 0
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "phase": "mkdir",
+    "reason": "mkdir_failed",
+    "message": "EACCES: permission denied, mkdir '/var/folders/6g/xk3rqr8s2yq9mw54rzzzm3fw0000gn/T/mutation-fixture-CVoOpR/ro-dir/sub'"
+   }
+  ],
+  "changedPaths": [],
+  "refreshPaths": [],
+  "residuals": [],
+  "retry": {
+   "available": false,
+   "count": 0
+  }
+ }
+}

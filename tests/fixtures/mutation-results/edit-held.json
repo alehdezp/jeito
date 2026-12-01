@@ -1,0 +1,157 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "Edit outcome (preview/diff/diagnostic excerpts omitted from this mandatory ledger; supplemental detail follows only if it fits; a hash alone does not authorize unseen rows):\nlanded held.txt: edit [held.txt#C78A5EC2]; physical=landed\n  @2.1 accepted → lines 1\n  @4.1 held unseen\n  Post-edit coordinates under this hash: → positions above; only displayed rows may carry row authority; re-read if snapshot recording failed.\nSyntax held.txt: no advisory returned (not a complete diagnostic check).\nRETRY 1: held.txt @4 unseen\nedit({ input: \"RETRY\" })\n\n[held.txt#C78A5EC2]\nEdited held.txt: 2 operations, first changed line 1. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n1:ONE\n2:two\n\nPost-edit coordinates under this hash:\n- REPLACE 1..1 → lines 1\n\n\n\nWarnings:\nHeld remaining change(s) for held.txt: source line(s) 2 were not displayed under [held.txt#C3F9C8C2].\nActual file content at those lines:\n  2:two\n\nRemaining change 1 for held.txt (input line 4):\n1:ONE\n2:two\n\nRetry with edit({ input: \"RETRY\" }).\n\nNeeds attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed."
+  }
+ ],
+ "details": {
+  "schemaVersion": 1,
+  "status": "partial",
+  "files": [
+   {
+    "path": "held.txt",
+    "operation": "edit",
+    "effect": "landed",
+    "status": "landed",
+    "confirmation": {
+     "snapshot": "recorded",
+     "syntax": "unavailable",
+     "lsp": "not-requested",
+     "refresh": "not-requested",
+     "presentation": "recorded"
+    },
+    "changes": [
+     {
+      "status": "accepted",
+      "application": "applied",
+      "operationLine": 2,
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 0,
+       "inputOrder": 2,
+       "operationLine": 2,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:0:0",
+       "sourceStartIndex": 0,
+       "sourceEndIndex": 1
+      },
+      "coordinates": [
+       {
+        "start": 1,
+        "end": 1
+       }
+      ]
+     },
+     {
+      "status": "held",
+      "application": "held",
+      "operationLine": 4,
+      "reason": "unseen",
+      "island": {
+       "sectionIndex": 1,
+       "operationIndex": 1,
+       "inputOrder": 4,
+       "operationLine": 4,
+       "islandIndex": 0,
+       "islandLineage": [
+        0
+       ],
+       "executionId": "1:1:0",
+       "sourceStartIndex": 1,
+       "sourceEndIndex": 2
+      }
+     }
+    ],
+    "metadata": {
+     "kind": "updated-field/README-wrapper",
+     "changed": false,
+     "application": "unchanged",
+     "updated": "unchanged",
+     "readmeWrapper": "none"
+    },
+    "hash": "C78A5EC2",
+    "bytes": {
+     "changed": true,
+     "before": {
+      "length": 8,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 2,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     },
+     "after": {
+      "length": 8,
+      "bom": false,
+      "eol": {
+       "crlf": 0,
+       "lf": 2,
+       "cr": 0
+      },
+      "eofNewline": true,
+      "lossy": false
+     }
+    },
+    "delta": {
+     "comparison": "complete",
+     "basis": "captured-before/final",
+     "retainedGroups": 1,
+     "retention": "complete",
+     "groups": [
+      {
+       "oldStart": 1,
+       "newStart": 1,
+       "oldRows": [
+        "one"
+       ],
+       "newRows": [
+        "ONE"
+       ],
+       "attribution": "authored"
+      }
+     ],
+     "writtenRows": [
+      {
+       "line": 1,
+       "text": "ONE"
+      }
+     ],
+     "writtenRetained": 1,
+     "writtenRetention": "complete",
+     "writtenBasis": "operation/final-content",
+     "writtenTotal": 1,
+     "writtenOmitted": 0,
+     "totalGroups": 1,
+     "added": 1,
+     "removed": 1,
+     "omittedGroups": 0
+    }
+   }
+  ],
+  "changedPaths": [
+   "held.txt"
+  ],
+  "refreshPaths": [
+   "held.txt"
+  ],
+  "residuals": [
+   {
+    "ordinal": 1,
+    "path": "held.txt",
+    "operationLine": 4,
+    "reason": "unseen"
+   }
+  ],
+  "retry": {
+   "available": true,
+   "count": 1
+  }
+ }
+}

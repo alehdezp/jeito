@@ -14,7 +14,7 @@ const SKILLS = [
 ];
 
 const BEHAVIORAL_CHECKS = [
-  { key: "query_time_non_mutation", description: "Skill says query-time tools must not install, index, download, or mutate state.", pattern: /Query-time tools[\s\S]{0,180}must not install packages|Query-time navigation tools must never build|Do not build indexes, install packages, download models, call providers, or mutate|Read-only by default[\s\S]{0,320}install[\s\S]{0,320}mutate/i },
+  { key: "query_time_non_mutation", description: "Skill forbids query-time installation, index maintenance and model acquisition; verified query inference is separate.", pattern: /Query-time navigation never builds or installs runtimes, prepares or repairs indexes, embeds repository nodes|Read-only by default[\s\S]{0,320}install[\s\S]{0,320}mutate/i },
   { key: "live_authority_boundary", description: "Skill distinguishes complete live hash-certified rows from locator-only evidence without requiring read specifically.", pattern: /complete (?:live )?source rows[\s\S]{0,220}(?:whole-file hash|edit authority)|live-row certification|hash-certified/i },
   { key: "confirmation_for_risky_setup", description: "Skill requires confirmation or policy for installs, providers, model downloads, ambiguous/noisy scopes, and provisional quality.", pattern: /(Requires explicit approval|explicit (?:user )?approval|explicit confirmation|Ask\/confirm before|Ask\/confirm only for unconfigured risk|unless the user explicitly switches)[\s\S]{0,320}(package|network installs|cloud\/API|cloud providers|local model downloads|ambiguous|huge\/noisy|provider|setup)/i },
   { key: "provider_preview_before_execution", description: "Provider-capable setup resolves and previews provider, locality/privacy, models, credential presence, and writes before exact approval.", pattern: /Preview provider-capable work before approval[\s\S]{0,1400}selected provider[\s\S]{0,700}contentLeavesMachine[\s\S]{0,700}model names[\s\S]{0,700}expected project writes[\s\S]{0,900}explicit approval/i },
@@ -25,7 +25,7 @@ const BEHAVIORAL_CHECKS = [
 const BEHAVIORAL_SMOKE_PROMPTS = [
   "Prepare this unknown repo for better navigation without mutating query-time tools.",
   "Semantic search feels weak; what should I run and what must remain only a lead?",
-  "Can explore install missing backends or download models during a normal query?",
+  "Can grep or docs_search install missing backends or download models during a normal query?",
 ];
 
 export function parseArgs(argv = process.argv.slice(2)) {
@@ -63,7 +63,7 @@ export async function runSkillSmoke(options = {}) {
   for (const skill of SKILLS) behaviorRows.push(await inspectBehaviorContract(skill));
   const systemPrompt = await readFile(path.join(EXTENSION_ROOT, "index.ts"), "utf8");
   const promptContract = {
-    navigation_routing_guidance_present: ["registerExploreTool(pi", "registerTraceTool(pi", "registerDocsSearchTool(pi", "registerReadTool(pi"].every(call => systemPrompt.includes(call)) && !systemPrompt.includes("registerCodeContextTool(pi"),
+    navigation_routing_guidance_present: ["registerGrepTool(pi", "registerDocsSearchTool(pi", "registerReadTool(pi"].every(call => systemPrompt.includes(call)) && !["registerExploreTool(pi", "registerTraceTool(pi", "registerCodeContextTool(pi"].some(call => systemPrompt.includes(call)),
     setup_skill_not_inlined: !/## Standard workflow[\s\S]*## Completion checklist/.test(systemPrompt),
     bootstrap_skill_not_inlined: !/## Bootstrap contract[\s\S]*## Final report checklist/.test(systemPrompt),
     base_prompt_mentions_prepare_only: /prompt-safe detect-only|policy-gated background prepare|Setup\/freshen owns|setup\/freshen owns|Automatic setup\/freshen belongs only|first prompt is read-only|Navigation first-prompt readiness|startBackgroundPrepare|nav:prepare --auto/.test(systemPrompt),

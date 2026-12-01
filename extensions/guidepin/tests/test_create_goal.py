@@ -53,15 +53,19 @@ class CreateGoalTests(unittest.TestCase):
             self.assertTrue(json.loads(fields["owns"]))
             self.assertIn(f"# {title} — ", body)
             template = (SKILL / "templates" / filename).read_text(encoding="utf-8")
+            if template.startswith("---\n"):
+                template = template.split("---", 2)[2].lstrip("\n")
+            self.assertEqual(content.count("\n---\n"), 1, "only the generated goal's metadata may be emitted")
             self.assertTrue(body.endswith(template.rstrip() + "\n"))
         goal = (folder / "goal.md").read_text(encoding="utf-8")
         work = (folder / "work.md").read_text(encoding="utf-8")
-        self.assertIn("## Boundaries and near misses", goal)
-        self.assertIn("provisional interpretation", goal)
-        self.assertIn("## Understanding that shapes this goal", goal)
-        self.assertIn("Agreed direction:", goal)
-        self.assertIn("Established facts:", goal)
-        self.assertIn("not a project briefing", goal)
+        self.assertIn("## 1. Real Outcome & Hypothesis", goal)
+        self.assertIn("## 2. Co-Change / Blast-Radius Map", goal)
+        self.assertIn("## 3. Broken Premises & Triggered Preferences", goal)
+        self.assertIn("## 4. Rejected Approaches (& Why) + Open Objectives", goal)
+        self.assertIn("## Decided (user-bound)", goal)
+        self.assertIn("Working hypothesis:", goal)
+        self.assertIn("Open objectives:", goal)
         self.assertIn("not a list of implementation steps", work)
         self.assertIn("Silence is not approval", work)
         self.assertIn("Remove possibilities contradicted by the user", work)
@@ -155,6 +159,24 @@ class CreateGoalTests(unittest.TestCase):
         result = self.run_goal("goal", script=copied_script)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.project / ".pi").exists())
+
+    def test_template_metadata_is_not_copied_and_unclosed_metadata_is_refused(self):
+        copied_skill = self.project / "skill"
+        shutil.copytree(SKILL, copied_skill)
+        copied_script = copied_skill / "scripts" / SCRIPT.name
+        template = copied_skill / "templates" / "goal.md"
+        template.write_text('---\ntitle: TEMPLATE ONLY\nupdated: old\n---\n\n## Test body\n')
+        result = self.run_goal("metadata", script=copied_script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        content = (self.project / ".pi" / "goals" / "metadata" / "goal.md").read_text()
+        self.assertNotIn("TEMPLATE ONLY", content)
+        self.assertNotIn("updated: old", content)
+        self.assertTrue(content.endswith("## Test body\n"))
+        template.write_text("---\ntitle: unclosed\n")
+        failure = self.run_goal("invalid-metadata", script=copied_script)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn("Unclosed template frontmatter", failure.stderr)
+        self.assertFalse((self.project / ".pi" / "goals" / "invalid-metadata").exists())
 
     def test_partial_write_reports_failure_and_preserves_created_files(self):
         main = runpy.run_path(str(SCRIPT))["main"]

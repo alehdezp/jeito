@@ -84,13 +84,16 @@ test("blocked destinations stop both direct requests and webclaw subprocesses", 
   }
 });
 
-test("URL-bearing webclaw spawns require the security-reviewed binary version", async () => {
+test("URL-bearing webclaw spawns reject a binary below the security floor with upgrade advice", async () => {
   let spawnCalls = 0;
   __setDestinationLookupForTest(publicLookup);
   __setWebclawVersionForTest(async () => "webclaw 0.6.15");
   __setWebclawSpawnForTest(async () => { spawnCalls += 1; return { ok: true, ms: 1, stdout: "", stderr: "" }; });
   try {
-    await assert.rejects(() => runWebclaw(["https://public.example"], { destination: { url: "https://public.example", policy: denyPrivate } }), { failureClass: "policy" });
+    await assert.rejects(
+      () => runWebclaw(["https://public.example"], { destination: { url: "https://public.example", policy: denyPrivate } }),
+      (error) => error.failureClass === "policy" && /below the minimum/.test(error.message) && /brew upgrade/.test(error.advice),
+    );
     assert.equal(spawnCalls, 0);
   } finally {
     __setDestinationLookupForTest(undefined);
@@ -99,14 +102,18 @@ test("URL-bearing webclaw spawns require the security-reviewed binary version", 
   }
 });
 
-test("URL-bearing webclaw spawns accept an in-range newer binary (patch drift does not break fetch)", async () => {
+test("URL-bearing webclaw spawns accept the security floor and newer patch, minor, and major releases", async () => {
   let spawnCalls = 0;
   __setDestinationLookupForTest(publicLookup);
-  __setWebclawVersionForTest(async () => "webclaw 0.6.23");
   __setWebclawSpawnForTest(async () => { spawnCalls += 1; return { ok: true, ms: 1, stdout: "", stderr: "" }; });
   try {
-    await runWebclaw(["https://public.example"], { destination: { url: "https://public.example", policy: denyPrivate } });
-    assert.equal(spawnCalls, 1, "an in-range version must reach the spawn");
+    const versions = ["0.6.16", "0.6.23", "0.7.0", "0.8.0", "1.0.0", "10.0.0"];
+    for (const version of versions) {
+      __setWebclawVersionForTest(async () => `webclaw ${version}`);
+      const result = await runWebclaw(["https://public.example"], { destination: { url: "https://public.example", policy: denyPrivate } });
+      assert.equal(result.ok, true, `${version} must reach the operation, not a version ceiling`);
+    }
+    assert.equal(spawnCalls, versions.length);
   } finally {
     __setDestinationLookupForTest(undefined);
     __setWebclawVersionForTest(undefined);
@@ -133,17 +140,14 @@ test("a failed webclaw version check re-reads on the next call instead of poison
   }
 });
 
-test("URL-bearing webclaw spawns reject a binary above the 0.x ceiling with owned advice", async () => {
-  let spawnCalls = 0;
+test("new webclaw releases expose actual operation failures instead of a version-policy rejection", async () => {
   __setDestinationLookupForTest(publicLookup);
-  __setWebclawVersionForTest(async () => "webclaw 0.7.0");
-  __setWebclawSpawnForTest(async () => { spawnCalls += 1; return { ok: true, ms: 1, stdout: "", stderr: "" }; });
+  __setWebclawVersionForTest(async () => "webclaw 1.0.0");
+  const failure = { ok: false, ms: 1, stdout: "", stderr: "error: unexpected argument '-f' found", code: 2 };
+  __setWebclawSpawnForTest(async () => failure);
   try {
-    await assert.rejects(
-      () => runWebclaw(["https://public.example"], { destination: { url: "https://public.example", policy: denyPrivate } }),
-      (error) => error.failureClass === "policy" && /0\.7\.0/.test(error.message) && /supported range/.test(error.message) && typeof error.advice === "string" && /brew upgrade|webclaw releases/.test(error.advice),
-    );
-    assert.equal(spawnCalls, 0);
+    assert.deepEqual(await runWebclaw(["https://public.example", "-f", "llm"], { destination: { url: "https://public.example", policy: denyPrivate } }), failure);
+    await assert.rejects(() => runWebclaw(["http://127.0.0.1"], { destination: { url: "http://127.0.0.1", policy: denyPrivate } }), { failureClass: "policy" });
   } finally {
     __setDestinationLookupForTest(undefined);
     __setWebclawVersionForTest(undefined);

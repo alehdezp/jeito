@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, realpath, stat } from "node:fs/promises";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { MarkdownFrontmatterRelationship } from "./markdown-frontmatter.ts";
 import { detectNearestPackageRoot } from "./project-root.ts";
 import { DEFAULT_BROAD_TEXT_FILE_BYTES, isBinaryOrHeavyExtension, looksBinary, readTextFileSafely } from "./scan-policy.ts";
-import { EXPLICIT_SELECTOR_OUTPUT_BUDGET, renderedSourceSelectionLength, resolveSourceSelector, splitSourceReference } from "./source-selector.ts";
+import { EXPLICIT_SELECTOR_OUTPUT_BUDGET, renderedSourceSelectionLength, resolveSourceSelector, selectSourceReference, splitSourceReference } from "./source-selector.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 import type { PiNavCaller } from "./pi-nav-native.ts";
 import type { SourceInterval } from "./source-selector.ts";
@@ -78,13 +78,14 @@ export async function resolveAuthoredDocumentationReference(params: {
     } else {
       if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return finding("unverified", "external URL is not resolved");
       if (isAbsolute(value)) return finding("invalid", "project references must be relative");
-      const literal = resolve(referenceRoot, value);
-      if (!inside(root, literal)) return finding("invalid", "target escapes project root");
-      const literalInfo = await stat(literal).catch((error: any) => {
-        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return undefined;
-        throw error;
-      });
-      parsed = literalInfo ? { filePath: value, raw: false, explicitSelector: false } : splitSourceReference(value);
+      const candidateBases = reference.form === "frontmatter"
+        ? buildFrontmatterCandidateBases(ownerPath, root)
+        : [referenceRoot];
+      const found = await selectFromCandidateBases(value, candidateBases, root, signal);
+      if (found.escaped && !found.selected) return finding("invalid", "target escapes project root");
+      if (!found.selected) return finding("invalid", "target not found");
+      referenceRoot = found.base;
+      parsed = found.selected.reference;
     }
     if (parsed.raw) return finding("unverified", "raw is an output modifier, not a relationship selector");
     const requestedPath = resolve(referenceRoot, parsed.filePath);
@@ -136,7 +137,7 @@ export async function resolveAuthoredDocumentationReference(params: {
     signal?.throwIfAborted();
     const reason = String(error instanceof Error ? error.message : error).replace(/^Read refused:\s*/, "").replace(/\s+/g, " ").trim().slice(0, 300);
     if (/\bambiguous\b/i.test(reason)) return finding("ambiguous", reason);
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT" || /was not found|unsupported selector|Invalid range|beyond end of file/i.test(reason)) return finding("invalid", reason);
+    if (reason === "target escapes project root" || (error as NodeJS.ErrnoException)?.code === "ENOENT" || /was not found|unsupported selector|Invalid range|beyond end of file/i.test(reason)) return finding("invalid", reason);
     return finding("unverified", reason);
   }
 }
@@ -162,16 +163,21 @@ export async function validateFrontmatterRelationships(params: {
 }): Promise<RelationshipSelectorValidation | undefined> {
   if (params.relationships.length === 0) return undefined;
   const projectRoot = await realpath(params.projectRoot);
-  const referenceRoot = detectNearestPackageRoot(params.ownerPath ?? projectRoot, projectRoot);
+  let canonicalOwnerPath: string | undefined;
+  if (params.ownerPath) {
+    canonicalOwnerPath = await realpath(params.ownerPath).catch(() => resolve(projectRoot, params.ownerPath!));
+  }
+  const candidateBases = buildFrontmatterCandidateBases(canonicalOwnerPath, projectRoot);
   const findings: RelationshipSelectorFinding[] = [];
   const memo = new Map<string, Promise<Omit<RelationshipSelectorFinding, "field" | "value">>>();
   for (const relationship of params.relationships) {
     const value = relationship.value.trim();
     let validation = memo.get(value);
     if (!validation) {
-      validation = validateReference(referenceRoot, projectRoot, value, params.signal).catch(error => {
+      validation = validateReference(candidateBases, projectRoot, value, params.signal).catch(error => {
         if (params.signal?.aborted) throw error;
-        return { status: "unverified" as const, reason: String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim().slice(0, 300) };
+        const reason = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim().slice(0, 300);
+        return { status: /\bambiguous\b/i.test(reason) ? "ambiguous" as const : reason === "target escapes project root" ? "invalid" as const : "unverified" as const, reason };
       });
       memo.set(value, validation);
     }
@@ -182,26 +188,69 @@ export async function validateFrontmatterRelationships(params: {
   return { counts, findings, text: renderRelationshipValidation(counts, findings) };
 }
 
-async function validateReference(referenceRoot: string, projectRoot: string, value: string, signal?: AbortSignal): Promise<{ status: RelationshipSelectorStatus; reason: string }> {
+function buildFrontmatterCandidateBases(ownerPath: string | undefined, projectRoot: string): string[] {
+  const bases: string[] = [];
+  const add = (dir: string | undefined) => {
+    if (!dir) return;
+    if (!inside(projectRoot, dir)) return;
+    if (!bases.includes(dir)) bases.push(dir);
+  };
+  if (ownerPath) add(dirname(ownerPath));
+  add(detectNearestPackageRoot(ownerPath ?? projectRoot, projectRoot));
+  add(projectRoot);
+  return bases;
+}
+
+async function selectFromCandidateBases(
+  value: string,
+  candidateBases: string[],
+  projectRoot: string,
+  signal?: AbortSignal,
+): Promise<{ base: string; selected?: { reference: ReturnType<typeof splitSourceReference>; evidence: Stats }; escaped: boolean }> {
+  let escaped = false;
+  const valueCandidates = [value];
+  if (!value.includes(":") && !extname(value)) {
+    valueCandidates.push(`${value}.md`, `${value}.mdx`);
+  }
+  for (const base of candidateBases) {
+    for (const candidateValue of valueCandidates) {
+      try {
+        const selected = await selectSourceReference<Stats>(candidateValue, async filePath => {
+          signal?.throwIfAborted();
+          const requested = resolve(base, filePath);
+          if (!inside(projectRoot, requested)) throw new Error("target escapes project root");
+          return lstat(requested).catch((error: any) => {
+            if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return undefined;
+            throw error;
+          });
+        });
+        if (selected) return { base, selected, escaped: false };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (error instanceof Error && error.message === "target escapes project root") {
+          escaped = true;
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+  return { base: candidateBases[0] ?? projectRoot, escaped };
+}
+
+async function validateReference(candidateBases: string[], projectRoot: string, value: string, signal?: AbortSignal): Promise<{ status: RelationshipSelectorStatus; reason: string }> {
   if (!value) return { status: "invalid", reason: "empty reference" };
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return { status: "unverified", reason: "external URL is not validated" };
   if (isAbsolute(value)) return { status: "invalid", reason: "frontmatter references must be project-relative" };
-  const literalPath = resolve(referenceRoot, value);
-  if (!inside(projectRoot, literalPath)) return { status: "invalid", reason: "target escapes project root" };
-  const literalInfo = await stat(literalPath).catch((error: any) => {
-    if (error?.code === "ENOENT") return undefined;
-    throw error;
-  });
-  const reference = literalInfo
-    ? { filePath: value, raw: false, explicitSelector: false as const }
-    : splitSourceReference(value);
-  const absolutePath = literalInfo ? literalPath : resolve(referenceRoot, reference.filePath);
-  if (!inside(projectRoot, absolutePath)) return { status: "invalid", reason: "target escapes project root" };
-  const info = literalInfo ?? await stat(absolutePath).catch((error: any) => {
-    if (error?.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (!info) return { status: "invalid", reason: `target not found: ${reference.filePath}` };
+  const found = await selectFromCandidateBases(value, candidateBases, projectRoot, signal);
+  if (!found.selected) {
+    if (found.escaped) return { status: "invalid", reason: "target escapes project root" };
+    return { status: "invalid", reason: `target not found: ${splitSourceReference(value).filePath}` };
+  }
+  const referenceRoot = found.base;
+  const { reference, evidence } = found.selected;
+  const absolutePath = resolve(referenceRoot, reference.filePath);
+  const info = evidence.isSymbolicLink() ? await stat(absolutePath) : evidence;
   if (!info.isFile()) return { status: "invalid", reason: "target is not a regular file" };
   const canonical = await realpath(absolutePath);
   if (!inside(projectRoot, canonical)) return { status: "invalid", reason: "target symlink escapes project root" };
@@ -214,7 +263,7 @@ async function validateReference(referenceRoot: string, projectRoot: string, val
   const normalized = normalizeToLF(text);
   const { lines } = splitLogicalLines(normalized);
   try {
-    const resolved = await resolveSourceSelector({ selector: reference.selector, lines, display: reference.filePath, cwd: referenceRoot, absolutePath: canonical, sourceText: safe.text, signal });
+    const resolved = await resolveSourceSelector({ selector: reference.selector, lines, display: reference.filePath, cwd: referenceRoot, absolutePath: canonical, sourceText: safe.text, signal, allowFuzzySymbol: false, allowFuzzyMarkdown: false });
     if (renderedSourceSelectionLength(reference.filePath, lines, resolved.intervals, resolved.context) > EXPLICIT_SELECTOR_OUTPUT_BUDGET) {
       return { status: "unverified", reason: "resolved selection exceeds the read output budget" };
     }

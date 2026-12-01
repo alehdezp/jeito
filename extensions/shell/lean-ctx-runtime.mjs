@@ -3,14 +3,16 @@ import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const LEAN_CTX_VERSION = "3.9.12";
+export const LEAN_CTX_VERSION = "3.10.5";
+// 3.9.12 remains a verified startup predecessor while staged adoption proceeds.
+export const LEAN_CTX_COMPATIBLE_VERSIONS = Object.freeze(["3.9.12", LEAN_CTX_VERSION]);
 export const LEAN_CTX_ARTIFACTS = Object.freeze({
-  "aarch64-apple-darwin": { file: "lean-ctx-aarch64-apple-darwin.tar.gz", sha256: "ba441a98e59490a3a41826041c9f12bc18d7b4b660113031be72693f280c5861" },
-  "x86_64-apple-darwin": { file: "lean-ctx-x86_64-apple-darwin.tar.gz", sha256: "77e240b7498cc51d594f1287497d2d431a6aeaf11b87e22e88c47418329338db" },
-  "aarch64-unknown-linux-gnu": { file: "lean-ctx-aarch64-unknown-linux-gnu.tar.gz", sha256: "c049662abc2cb5e30db127e0ce71e2d7c4ef63d50ac23d76967c4c43603c7211" },
-  "aarch64-unknown-linux-musl": { file: "lean-ctx-aarch64-unknown-linux-musl.tar.gz", sha256: "3ba2fe886e905cb3797fe69072bac1b41f30c4a8232ea14073bac462aa01527c" },
-  "x86_64-unknown-linux-gnu": { file: "lean-ctx-x86_64-unknown-linux-gnu.tar.gz", sha256: "57982aa9891537ff7323f52b49c1aae2c0452bfe2f89178b6436980aa0e7a802" },
-  "x86_64-unknown-linux-musl": { file: "lean-ctx-x86_64-unknown-linux-musl.tar.gz", sha256: "4f19d1f2b9522ae9629d40d73433ff38b71750d14ab0230c26a1c1a5d309c014" },
+  "aarch64-apple-darwin": { file: "lean-ctx-aarch64-apple-darwin.tar.gz", sha256: "b5a899ea2010205af97263b0d2fdd86f785d7a4522f16c520c79685b72fb9dbd" },
+  "x86_64-apple-darwin": { file: "lean-ctx-x86_64-apple-darwin.tar.gz", sha256: "0343fd6b013f1999122ddd00aa4817bed272d4a1b7f0f65151f5303b26e3434e" },
+  "aarch64-unknown-linux-gnu": { file: "lean-ctx-aarch64-unknown-linux-gnu.tar.gz", sha256: "a43d69a7eba3dd5dc994fbe86616f435f43cf557b40ebbd79500cfcc50491932" },
+  "aarch64-unknown-linux-musl": { file: "lean-ctx-aarch64-unknown-linux-musl.tar.gz", sha256: "ed83795987b21f689ea3b331d3df84fa06e4d5c83951e11b2f676e961ee75174" },
+  "x86_64-unknown-linux-gnu": { file: "lean-ctx-x86_64-unknown-linux-gnu.tar.gz", sha256: "917b292beca6aee29f81b58407452e5193ca62702557ab8abcbd1a6282abb878" },
+  "x86_64-unknown-linux-musl": { file: "lean-ctx-x86_64-unknown-linux-musl.tar.gz", sha256: "d9937d4277dfc73413ba1f260bce2bed87ef3c9b1d0fcde3277ed3dc16d5bee7" },
 });
 
 const DEFAULT_ROOT = dirname(fileURLToPath(import.meta.url));
@@ -38,7 +40,7 @@ export function inspectLeanCtxRuntime(extensionRoot) {
   try {
     const ready = JSON.parse(readFileSync(paths.ready, "utf8"));
     const target = leanCtxTarget();
-    if (ready.version !== LEAN_CTX_VERSION || ready.target !== target) return { ok: false, reason: `LeanCTX runtime identity mismatch; reinstall this extension for ${target}` };
+    if (!LEAN_CTX_COMPATIBLE_VERSIONS.includes(ready.version) || ready.target !== target) return { ok: false, reason: `LeanCTX runtime identity mismatch; reinstall this extension for ${target}` };
     if (ready.binarySha256 !== sha256(paths.binary)) return { ok: false, reason: "LeanCTX runtime checksum mismatch; reinstall this extension" };
     return { ok: true, root: paths.root, binary: paths.binary, version: ready.version, target };
   } catch (error) { return { ok: false, reason: `LeanCTX runtime metadata is invalid: ${error instanceof Error ? error.message : String(error)}` }; }
@@ -50,19 +52,26 @@ export function requireLeanCtxRuntime(extensionRoot) {
   return runtime;
 }
 
-export function leanCtxEnv(runtime, base = process.env) {
+export function leanCtxEnv(runtime, base = process.env, directories = {}) {
   const dataRoot = join(runtime.root, "data");
-  return {
+  const env = {
     ...base,
     LEAN_CTX_COMPRESS: "1",
     LEAN_CTX_SAVINGS_FOOTER: "always",
     LEAN_CTX_SHELL_SECURITY: "off",
+    // Upstream v3.10.5 ignores zero and falls back to its tier deadline.
+    // Keep the existing ceiling until upstream offers a real disable switch.
     LEAN_CTX_SHELL_TIMEOUT_MS: "604800000",
-    LEAN_CTX_CONFIG_DIR: dataRoot,
-    LEAN_CTX_DATA_DIR: dataRoot,
-    LEAN_CTX_STATE_DIR: dataRoot,
-    LEAN_CTX_CACHE_DIR: dataRoot,
+    LEAN_CTX_CONFIG_DIR: directories.config ?? dataRoot,
+    LEAN_CTX_DATA_DIR: directories.data ?? dataRoot,
+    LEAN_CTX_STATE_DIR: directories.state ?? dataRoot,
+    LEAN_CTX_CACHE_DIR: directories.cache ?? dataRoot,
   };
+  // A parent wrapper may have launched this agent or test runner. Each explicit
+  // Shell lean invocation owns its own compression; raw is the bypass contract.
+  delete env.LEAN_CTX_WRAPPED;
+  delete env.LEAN_CTX_DISABLED;
+  return env;
 }
 
 

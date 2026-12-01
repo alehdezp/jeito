@@ -8,10 +8,10 @@ import { __grepInternals } from "../src/tools/grep.ts";
 const { resolveGrepPaths, renderRankedGrepEvidence, clarifyMatchesCoverage } = __grepInternals;
 
 test("resolveGrepPaths resolves parent-relative and sibling paths against cwd", () => {
-  const cwd = "/Users/example/.pi/agent/extensions/codeweave-pi";
+  const cwd = "/workspace/.pi/agent/extensions/codeweave-pi";
   // The reported bug: ../sibling escaped the wrong base and returned ENOENT.
-  assert.equal(resolveGrepPaths("../lean-bash/index.ts", cwd), "/Users/example/.pi/agent/extensions/lean-bash/index.ts");
-  assert.equal(resolveGrepPaths("../lean-bash", cwd), "/Users/example/.pi/agent/extensions/lean-bash");
+  assert.equal(resolveGrepPaths("../lean-bash/index.ts", cwd), "/workspace/.pi/agent/extensions/lean-bash/index.ts");
+  assert.equal(resolveGrepPaths("../lean-bash", cwd), "/workspace/.pi/agent/extensions/lean-bash");
 });
 
 test("resolveGrepPaths leaves absolute paths untouched", () => {

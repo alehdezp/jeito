@@ -1,5 +1,6 @@
 pub mod imports;
 pub mod outline;
+pub(crate) mod resolver;
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -430,7 +431,7 @@ fn resolve_range(buf: &[u8], range: &str) -> Result<(usize, usize), TilthError> 
     } else {
         parse_range(range).ok_or_else(|| TilthError::InvalidQuery {
             query: range.to_string(),
-            reason: "expected format: \"start-end\" (e.g. \"45-89\") or heading (e.g. \"## Architecture\")".into(),
+            reason: "expected format: \"start..end\" (e.g. \"45..89\") or heading (e.g. \"## Architecture\")".into(),
         })
     }
 }
@@ -489,7 +490,7 @@ pub(crate) fn read_ranges_from_bytes(
         budget.map(|limit| limit.saturating_sub(estimate_tokens(header.len() as u64)));
     for (index, block) in blocks.iter().enumerate() {
         let chunk = format!(
-            "\n\n─── lines {}-{} ───\n{}",
+            "\n\n─── lines {}..{} ───\n{}",
             block.start, block.end, block.text
         );
         if let Some(tokens_left) = remaining {
@@ -502,7 +503,7 @@ pub(crate) fn read_ranges_from_bytes(
                     ));
                 }
                 let marker = format!(
-                    "\n\n─── lines {}-{} ───\n... section omitted (budget exhausted) ...",
+                    "\n\n─── lines {}..{} ───\n... section omitted (budget exhausted) ...",
                     block.start, block.end
                 );
                 let marker_tokens = estimate_tokens(marker.len() as u64);
@@ -576,9 +577,9 @@ fn collect_blocks_from_buf(
     Ok((blocks, total_bytes, total_lines))
 }
 
-/// Parse "45-89" into (45, 89). 1-indexed.
+/// Parse "45..89" into (45, 89). 1-indexed.
 fn parse_range(s: &str) -> Option<(usize, usize)> {
-    let (a, b) = s.split_once('-')?;
+    let (a, b) = s.split_once("..").or_else(|| s.split_once('-'))?;
     let start: usize = a.trim().parse().ok()?;
     let end: usize = b.trim().parse().ok()?;
     if start == 0 || end < start {
@@ -916,9 +917,9 @@ mod tests {
             "pi_nav_test_ranges_disjoint.txt",
             "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
         );
-        let out = read_ranges(&path, &["1-2", "6-7"], false).unwrap();
-        assert!(out.contains("─── lines 1-2 ───"), "first delimiter: {out}");
-        assert!(out.contains("─── lines 6-7 ───"), "second delimiter: {out}");
+        let out = read_ranges(&path, &["1..2", "6-7"], false).unwrap();
+        assert!(out.contains("─── lines 1..2 ───"), "first delimiter: {out}");
+        assert!(out.contains("─── lines 6..7 ───"), "second delimiter: {out}");
         assert!(
             out.contains("1  l1") && out.contains("7  l7"),
             "content: {out}"
@@ -933,8 +934,8 @@ mod tests {
         // Out-of-order ranges are NOT sorted — emit verbatim.
         let path = write_temp("pi_nav_test_ranges_order.txt", "a\nb\nc\nd\ne\nf\n");
         let out = read_ranges(&path, &["5-6", "1-2"], false).unwrap();
-        let later = out.find("─── lines 5-6 ───").unwrap();
-        let earlier = out.find("─── lines 1-2 ───").unwrap();
+        let later = out.find("─── lines 5..6 ───").unwrap();
+        let earlier = out.find("─── lines 1..2 ───").unwrap();
         assert!(
             later < earlier,
             "5-6 must appear before 1-2 (user order): {out}"
@@ -947,8 +948,8 @@ mod tests {
         // Overlap is honored — duplicated content, no coalescing.
         let path = write_temp("pi_nav_test_ranges_overlap.txt", "x1\nx2\nx3\nx4\nx5\n");
         let out = read_ranges(&path, &["1-3", "2-4"], false).unwrap();
-        assert!(out.contains("─── lines 1-3 ───"), "first block: {out}");
-        assert!(out.contains("─── lines 2-4 ───"), "second block: {out}");
+        assert!(out.contains("─── lines 1..3 ───"), "first block: {out}");
+        assert!(out.contains("─── lines 2..4 ───"), "second block: {out}");
         // line 2 ("x2") appears in both blocks
         let occurrences = out.matches("  x2\n").count();
         assert_eq!(
@@ -966,12 +967,12 @@ mod tests {
         );
         let out = read_ranges(&path, &["1-2", "## Bar"], false).unwrap();
         assert!(
-            out.contains("─── lines 1-2 ───"),
+            out.contains("─── lines 1..2 ───"),
             "line-range delimiter: {out}"
         );
         // "## Bar" lives at lines 5-6 in this fixture
         assert!(
-            out.contains("─── lines 5-6 ───"),
+            out.contains("─── lines 5..6 ───"),
             "heading-resolved delimiter: {out}"
         );
         assert!(
@@ -1013,8 +1014,8 @@ mod tests {
         );
         let out = read_ranges(&path, &["1-2", "5-6"], true).unwrap();
         // Both delimiters present
-        assert!(out.contains("─── lines 1-2 ───"), "first delimiter: {out}");
-        assert!(out.contains("─── lines 5-6 ───"), "second delimiter: {out}");
+        assert!(out.contains("─── lines 1..2 ───"), "first delimiter: {out}");
+        assert!(out.contains("─── lines 5..6 ───"), "second delimiter: {out}");
         // Hashline anchors present for at least one line in each block (the
         // exact hash depends on FNV-1a so just check the `<n>:<hex>|` shape).
         let line_one_match = out
@@ -1049,13 +1050,13 @@ mod tests {
         let out =
             read_ranges_with_budget(&path, &["1-3", "10-12", "20-22"], false, budget).unwrap();
 
-        assert!(out.contains("─── lines 1-3 ───"), "first marker: {out}");
+        assert!(out.contains("─── lines 1..3 ───"), "first marker: {out}");
         assert!(
-            out.contains("─── lines 10-12 ───\n... section omitted (budget exhausted) ..."),
+            out.contains("─── lines 10..12 ───\n... section omitted (budget exhausted) ..."),
             "second omitted: {out}"
         );
         assert!(
-            out.contains("─── lines 20-22 ───\n... section omitted (budget exhausted) ..."),
+            out.contains("─── lines 20..22 ───\n... section omitted (budget exhausted) ..."),
             "third omitted: {out}"
         );
         assert!(
@@ -1095,15 +1096,15 @@ mod tests {
         let budget = 240u64;
         let out =
             read_ranges_with_budget(&path, &["20-22", "1-3", "10-12"], false, budget).unwrap();
-        let pos_first = out.find("─── lines 20-22 ───").expect("first marker");
-        let pos_second = out.find("─── lines 1-3 ───").expect("second marker");
-        let pos_third = out.find("─── lines 10-12 ───").expect("third marker");
+        let pos_first = out.find("─── lines 20..22 ───").expect("first marker");
+        let pos_second = out.find("─── lines 1..3 ───").expect("second marker");
+        let pos_third = out.find("─── lines 10..12 ───").expect("third marker");
         assert!(
             pos_first < pos_second && pos_second < pos_third,
             "order: {out}"
         );
         assert!(
-            out.contains("─── lines 10-12 ───\n... section omitted (budget exhausted) ..."),
+            out.contains("─── lines 10..12 ───\n... section omitted (budget exhausted) ..."),
             "third must be omitted: {out}"
         );
         assert!(

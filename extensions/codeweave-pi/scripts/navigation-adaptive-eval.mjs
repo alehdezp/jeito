@@ -83,8 +83,8 @@ const SCENARIOS = {
   "project-ownership-explore": {
     family: "ownership / responsibility",
     prompt: "extension responsible for Pi folder and code searching grep tool implementation",
-    expectedBehavior: "Use the best ready prepared signal (architecture/graph) and lead with a concrete pi-nav grep implementation range, without falling back to noisy files.",
-    expected: { primary: "architecture", topLead: [/src\/tools\/grep\.ts/] },
+    expectedBehavior: "Use indexed code search when ready and lead with a concrete grep implementation locator; read source before claiming authority.",
+    expected: { primary: "code", topLead: [/src\/tools\/grep\.ts/] },
     impact: "high",
     userType: "technical",
     nearMisses: ["which extension owns code search?", "what handles grep-style folder searching?", "where is code-search responsibility implemented?"],
@@ -92,8 +92,8 @@ const SCENARIOS = {
   "project-implementation-explore": {
     family: "implementation location",
     prompt: "where is grep implemented",
-    expectedBehavior: "Use graph/relationship signal and lead with src/tools/grep.ts as a lead, not proof.",
-    expected: { primary: "graph", topLead: [/src\/tools\/grep\.ts/] },
+    expectedBehavior: "Lead with src/tools/grep.ts as a code locator, not proof; Graphify map is retired.",
+    expected: { primary: "code", topLead: [/src\/tools\/grep\.ts/] },
     impact: "high",
     userType: "technical",
     nearMisses: ["where does grep live?", "show me the grep tool implementation", "what file implements exact text search?"],
@@ -134,14 +134,14 @@ const SCENARIOS = {
     userType: "non-technical",
     nearMisses: ["Give me the first 5 files to read to understand this repo.", "I’m new here—where should I start?", "What are the main docs and entrypoints for this codebase?", "Orient me to this project without diving into implementation."],
   },
-  "trace-disambiguates": {
+  "grep-disambiguates": {
     family: "exact symbol relationships",
-    prompt: "trace registerGrepTool usages",
-    expectedBehavior: "Either provide exact usages or refuse to merge ambiguous symbols and ask the agent to choose a candidate.",
+    prompt: "who calls registerGrepTool?",
+    expectedBehavior: "Use the current ranked Grep target/focus and distinguish exact callers from ambiguous or incomplete candidates.",
     expected: {},
     impact: "medium",
     userType: "technical",
-    nearMisses: ["who calls registerGrepTool?", "trace registerExploreTool", "usages of registerGrepTool in src/tools/grep.ts"],
+    nearMisses: ["usages of registerGrepTool in src/tools/grep.ts", "which tests cover registerGrepTool?", "find the owner of Grep registration"],
   },
   "clean-overview": {
     family: "unprepared repo orientation",
@@ -233,7 +233,7 @@ function evaluateBackends(backendResults) {
     status: result.ok ? "good" : result.skipped ? "skipped" : "bad",
     failureClasses: result.ok ? [] : [result.skipped ? "readiness" : "backend-capability"],
     recommendedAction: result.ok ? "stop" : result.skipped ? "investigate" : "investigate",
-    whyItMatters: "Backend probes distinguish Core/QMD/Graphify evidence availability from Pi-facing routing or ranking.",
+    whyItMatters: "Backend probes distinguish Core/QMD evidence availability from Pi-facing routing or ranking.",
     evidence: { status: result.status, signal: result.signal, reason: result.reason, excerpt: result.excerpt, command: result.command },
   }));
 }

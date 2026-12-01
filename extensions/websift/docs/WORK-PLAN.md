@@ -1,20 +1,18 @@
 ---
-title: "jeito websift release work plan — resumable subgoal queue"
-description: "Single release-readiness work queue. Every subgoal names the decision it unlocks, its resume pointers, definition of done, budget, and stop conditions, so any agent can pick one up and continue without re-deriving state."
+title: "Historical websift release work plan — August 2026"
+description: "Retained August 2026 release queue and experiment ledger. Historical context, not current execution authority."
 tags: [jeito-websift, work-plan, release-readiness, subgoals, provider-experiments, resume-protocol]
 created: 2026-08-04
-updated: 2026-08-12
-status: active
-owns: "Release work queue, subgoal resume contract, and experiment intent doctrine"
+updated: 2026-09-28
+status: historical
+owns: "Historical August 2026 planning and budget record"
 audience: contributing-agent
 related: [docs/ROADMAP.md, docs/adr/0005-provider-evaluation-and-guidance/0004-benchmark-and-selection.md]
 ---
 
-# jeito websift release work plan
+# Historical websift release work plan
 
-This is the single queue of remaining work. The ROADMAP records delivery history;
-this file records what is left, in pickup order, so a fresh agent can resume one
-subgoal without confusion.
+This August 2026 queue is retained for its decisions, experiment accounting and resume evidence. Its statuses, budgets and instructions are historical; they do not authorize new work or spending. Current runtime behavior lives in [DESIGN.md](DESIGN.md), and release gaps live in the [repository publication record](../../../docs/publication-readiness.md). The September refinement is tracked in the [quality implementation plan](../../../docs/assessments/2026-09-28-quality/implementation-plan.md).
 
 ## Resume protocol (every session, before any work)
 
@@ -26,13 +24,13 @@ subgoal without confusion.
 3. Re-derive the budget from the ledger below; never trust an in-chat running total.
 4. Pick exactly one open subgoal. Update its status line here when starting,
    and record its outcome before moving to the next.
-5. Stop for `alehdezp` at: public contract changes, provider role/default selection,
+5. Stop for `apadron` at: public contract changes, provider role/default selection,
    skill-owner cutover, APPEND wording, commit boundaries that touch non-web paths,
    destructive actions, or budget exhaustion.
 
 ## Budget ledger (owner authority)
 
-- Cumulative ceiling: **$13.00** (raised by `alehdezp` 2026-08-04 from $10.00 with an additional $3.00 creative-provider mastery allowance).
+- Cumulative ceiling: **$13.00** (raised by `apadron` 2026-08-04 from $10.00 with an additional $3.00 creative-provider mastery allowance).
 - Conservative consumed through apprenticeship v2: **$6.815** = $3.732
   (through the harness-learning pre-master, goal checkpoint) + $3.083
   (apprenticeship v2 95-cell operation;
@@ -119,7 +117,7 @@ Status values: `open` | `in-progress` | `blocked-on-owner` | `done`.
 - **Resume:** `.tmp/apprenticeship-v2-adjudication-and-tool-decisions-20260803.md`
   §7 and `.tmp/w1-credential-free/source-adjudication.md`.
 - **Work:** two governance rounds and both primary-source adjudications completed.
-- **Done:** `alehdezp` accepted §7 and corrected the answer names to
+- **Done:** `apadron` accepted §7 and corrected the answer names to
   `web_answer_exa` and `web_answer_linkup`; reviewer objections remain recorded.
 - **Budget:** $0 planned; $0.016 route incident tracked in the ledger above.
 
@@ -156,7 +154,7 @@ Status values: `open` | `in-progress` | `blocked-on-owner` | `done`.
 
 - **Decision it unlocks:** agents construct advanced calls correctly on first contact.
 - **Resume:** `src/tools/web-search-specialists.ts`, `src/tools/web-answer-specialists.ts`, and `tests/web-specialists.test.mjs`.
-- **Work:** `alehdezp` accepted the council-reviewed W3-derived wording. At the W4 checkpoint, every then-dormant specialist owned one concise `promptSnippet` and exactly one coherent active-only `promptGuidelines` string; registration, APPEND, defaults, and activation remained untouched until the later owner gate.
+- **Work:** `apadron` accepted the council-reviewed W3-derived wording. At the W4 checkpoint, every then-dormant specialist owned one concise `promptSnippet` and exactly one coherent active-only `promptGuidelines` string; registration, APPEND, defaults, and activation remained untouched until the later owner gate.
 - **Done:** coordinator-run focused specialist tests pass 2/2 and package typecheck is clean. A fresh Qwen trajectory, given only the `web_search_x` and `web_answer_exa` cards plus two hard scenarios, produced first-attempt-valid calls under the current TypeBox schemas and correctly kept synthesis/structured output unfetched until primary-source verification. Independent Qwen and DeepSeek agents then received the same W4 source-verification task and both returned PASS; neither substituted for the coordinator checks.
 - **Budget:** $0.
 
@@ -190,7 +188,7 @@ Status values: `open` | `in-progress` | `blocked-on-owner` | `done`.
 
 ### W8 — Deferred and owner-gated items
 
-- Public specialist activation — **done 2026-08-04**. `alehdezp` accepted all four; `index.ts` registers them with no fallback/default change. The aggregate full-harness policy keeps the everyday four at startup and the specialists lazy-discoverable.
+- Public specialist activation — **done 2026-08-04**. `apadron` accepted all four; `index.ts` registers them with no fallback/default change. The aggregate full-harness policy keeps the everyday four at startup and the specialists lazy-discoverable.
 - Query-aware retained passage narrowing remains deferred (2026-08-01; reopen gate in ROADMAP Increment 7).
 - APPEND wording evolution remains owner-gated via `op-edit-system-prompt`; activation required no APPEND change because tool-local guidance and the research playbook already own specialist behavior.
 

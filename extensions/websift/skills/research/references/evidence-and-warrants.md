@@ -29,9 +29,9 @@ Default result rights:
 - `web_search` snippet, ranking, or provider-route answer: Lead-only.
 - `web_answer` summary, or a web-search answer summary: Candidate until exact sources are fetched/read.
 - `web_fetch` (page mode), exact URL fetch: Evidence-eligible only for returned target content.
-- `web_lookup` context7 docs: Evidence-eligible for library/API claims at the returned version, not product/news/social claims.
+- `context7` docs: Evidence-eligible for library/API claims at the returned version, not product/news/social claims.
 - GitHub/npm/PyPI/registry metadata (via `web_fetch` or `bash curl`): Evidence-eligible for repo/package/version facts; source/tarball needed for implementation claims.
-- Bounded site traversal output (`web_fetch` map): Evidence-eligible per fetched page when target content is present. A dedicated crawl endpoint (Tavily Crawl, Crawl4AI) is an internal/apprenticeship hypothesis with no public call.
+- `web_fetch` map links: discovery only. Page/crawl content is Evidence-eligible only for the target content actually read; a listing of cached paths is not body evidence.
 - X/social result (`web_search_x`): Signal-only or Candidate; not sole factual proof unless claim is about that post/thread.
 - Raw HTTP (`bash curl`): Evidence-eligible for status, headers, redirects, and raw body; semantic claims need cleaned/read content.
 
@@ -58,6 +58,8 @@ Source classes decide what verification and scope are required; they are not a t
 | Noisy/unverifiable | SEO listicle, anonymous summary, AI-generated content, repeated marketing | Discovery only or reject. |
 
 A current, mechanically verified independent source can be more applicable than old official docs for a changed interface. Official current docs can still be wrong for a project pinned to an older version. State the applicability boundary.
+
+One authoritative source can establish its own documented contract. Broader, contested, or effectiveness claims may require independent corroboration or reproducible evidence. Independence follows source lineage and method, not domain or provider count. A mirror or summary of the same origin adds no independent support.
 
 ## Mechanical source verification
 
@@ -108,6 +110,4 @@ Check budgets:
 
 ## Stop rule
 
-Stop when the key claim has evidence-eligible support and a scoped warrant, recommendation-driving claims passed required checks, further searches repeat known weak sources, and remaining uncertainty is named and acceptable.
-
-Do not keep searching to look rigorous. Continue only when the answer is still plausible-but-unproven, marketing-shaped, source-thin, or mismatched to the objective.
+Use [Research's closure rule](../SKILL.md#close-honestly). Stop answered work when claims have applicable support and no consequential unresolved question requires a productive next action. Repetition can close one branch; it does not resolve independent missing questions. If a material question remains inaccessible, report the supported result and blocker rather than claiming completion.

@@ -88,27 +88,6 @@ test("tool operating reference preserves registered numeric limits and defaults"
 test("tool operating reference keeps high-leverage and query-construction features reviewable", async () => {
   const markdown = await readFile(referenceUrl, "utf8");
   const expectations = new Map([
-    ["explore", [
-      /Default code-search call/i,
-      /Invocation trigger:[\s\S]*which implementation owns a behavior/i,
-      /Mixed results prioritize non-test candidates[\s\S]*test-only result sets remain visible/i,
-      /orders edges touching the start identity first/i,
-      /After a result reports FTS\/keyword mode/i,
-      /qualified-name\/kind boosts/i,
-      /native `explain` resolution[\s\S]*exact graph node ID/i,
-      /Start nodes/i,
-      /NODE and EDGE rows page independently/i,
-      /Invocation trigger:[\s\S]*call map as soon as one concrete path/i,
-      /Re-enter map when any result supplies a stronger identity/i,
-      /exact_anchor_status/i,
-      /BFS depth 1–6, default 2/i,
-      /Page size 1–300, default 80/i,
-      /Start normal search, traversal, and map calls by omitting `limit`[\s\S]*default 80/i,
-      /Raise `limit` toward 300[\s\S]*omitted candidates, nodes, or edges/i,
-      /up to 80 nodes plus 80 edges/i,
-      /does not filter code\/map results to a subtree/i,
-    ]],
-    ["trace", [/Invocation trigger:[\s\S]*call trace as soon as the exact identity is known/i, /2-4 identities sharing one relation/i, /single targets default to 50, batches default to and cap at 15/i, /Start normal single-target relations by omitting `limit`[\s\S]*default 50/i, /`limit:100`–`200`[\s\S]*dense relation/i, /Batches remain fixed at 15 rows per target/i, /Continue each batch target separately/i, /direct relationship edges from supplemental `tests_for` candidates/i, /exact versus synthetic site/i]],
     ["docs_search", [
       /first six unique meaningful terms/i,
       /One query drives every active ranking path/i,
@@ -133,7 +112,7 @@ test("tool operating reference keeps high-leverage and query-construction featur
       /current hash and seen-line authority/i,
       /1–8 known-file selectors; each string is capped at 4096 characters/i,
     ]],
-    ["diff", [/`summary` default/i, /Non-negative context lines/i, /never merges staged and unstaged/i, /byte-first/i, /separately statused planning context/i]],
+    ["diff", [/Repository default: `review`/i, /Direct a\/b still defaults to `summary`/i, /Non-negative context lines/i, /never merges staged and unstaged/i, /byte-first/i, /missing transport may retain exact Git patch evidence/i, /Legacy graph planning remains explicitly advisory/i]],
     ["lsp_validate", [/Resolved-file limit 1–100, default\/hard maximum 100/i, /Clean, diagnostics, unsupported, timeout, skipped, and unconfirmed are distinct/i]],
     ["edit", [
       /Multi-file edit/i,
@@ -152,8 +131,10 @@ test("tool operating reference keeps high-leverage and query-construction featur
   }
   assert.match(markdown, /Confidence rule:[\s\S]*normal callable evidence capabilities/i);
 
-  assert.match(markdown, /Fresh GPT-5\.6 Sol\/low agent-choice evaluation passes\./);
-  assert.match(markdown, /Fresh GPT-5\.6 Luna\/low release evaluation passes\./);
+  assert.match(markdown, /current task's authorized model\/provider and verify the actual identity/i);
+  assert.match(markdown, /no model is required for release/i);
+  assert.match(markdown, /one authorization grants no standing permission/i);
+  assert.doesNotMatch(markdown, /\.pi\/goals\//i);
 });
 
 test("harness doctrine requires exhaustive implementation-derived operational literacy", async () => {
@@ -164,23 +145,37 @@ test("harness doctrine requires exhaustive implementation-derived operational li
   assert.match(doctrine, /without speculative readiness, enablement, indexing, freshness, or “if it works” preconditions/i);
   assert.match(doctrine, /Search construction must be implementation-derived/i);
   assert.match(doctrine, /semantic, hybrid, lexical, graph, and document retrieval/i);
-  assert.match(doctrine, /tool-operating-reference\.md[\s\S]*every registered public parameter and agent-facing advanced operation/i);
-  assert.match(doctrine, /schema-drift test must fail/i);
-  assert.match(doctrine, /all four surfaces rather than treating source\/schema review as behavioral proof/i);
-  assert.match(doctrine, /cross-domain topology remains unresolved[\s\S]*Invoke `explore\(map\)` at the first concrete identity/i);
-  assert.match(doctrine, /correctly explains why a capability applied but omits the call/i);
-  assert.match(doctrine, /implementation ownership is consequential[\s\S]*Invoke `explore\(code, search\)` at the first behavior\/signature clue/i);
-  assert.match(doctrine, /exact code identity is known but its neighborhood remains inferred[\s\S]*invoke traversal/i);
+  assert.match(doctrine, /tool-operating-reference\.md[\s\S]*inventories registered parameters and agent-facing operations/i);
+  assert.match(doctrine, /schema-drift test should expose an unrecorded registered feature/i);
+  assert.match(doctrine, /Source\/schema review does not prove loaded behavior/i);
+  assert.match(doctrine, /there is no mandatory sequence/i);
+  assert.match(doctrine, /Grep can return connected code\/document evidence, exact-target callers\/callees, File dependencies and test-source candidates/i);
+  assert.match(doctrine, /Explore\/Trace wrappers are retired/i);
 });
 
-test("evaluation treats prepared-tool confidence as adherence rather than readiness", async () => {
+test("evaluation separates safe contracts from uncoached natural-use functionality", async () => {
   const evaluation = await readFile(evaluationUrl, "utf8");
-  assert.match(evaluation, /directly callable without health preflight/i);
-  assert.match(evaluation, /Lexical or otherwise reduced active modes must remain usable prepared evidence/i);
-  assert.match(evaluation, /request-specific diagnostics must constrain the returned claim without reducing willingness/i);
-  assert.match(evaluation, /capture\/runtime blocker does not establish that prepared tools are unavailable or unreliable/i);
-  assert.match(evaluation, /implementation questions, score identity and structural closure/i);
-  assert.match(evaluation, /stops after rank one, or explains the omitted CRG call postmortem fails/i);
+  assert.match(evaluation, /directly callable without a speculative health preflight/i);
+  assert.match(evaluation, /Lexical or otherwise reduced active modes still return usable evidence/i);
+  assert.match(evaluation, /request-specific diagnostics to bound that result/i);
+  assert.match(evaluation, /scripted contract checks[\s\S]*natural-use checks/i);
+  assert.match(evaluation, /no tool name, required call order, or planted parameter recipe/i);
+  assert.match(evaluation, /actual model-driven calls separately from SDK calls with stubbed inference/i);
+  assert.match(evaluation, /candidate path or source checkout does not establish installed or loaded identity/i);
+  assert.match(evaluation, /model\/provider identity[\s\S]*installed and loaded artifact\/build identities/i);
+  assert.match(evaluation, /Recover malformed parameters only when one safe interpretation is clear/i);
+  assert.match(evaluation, /malformed-parameter validation must run no backend, mutation, download, or other side effect/i);
+  assert.match(evaluation, /source-dependent refusal may already have inspected current bytes or structure read-only/i);
+  assert.match(evaluation, /report that inspection and whether any requested item was returned/i);
+  assert.match(evaluation, /Never silently change explicit scope, matching mode, or privacy controls/i);
+  assert.match(evaluation, /Poor or inefficient use may expose a description\/guidance defect/i);
+  assert.match(evaluation, /Inspect each batch item and its returned text\/status/i);
+  assert.match(evaluation, /transport `isError:false` can still wrap unavailable, error, or partial results/i);
+  assert.match(evaluation, /Do not score broad agent behavior, guideline adherence, tool choice, or task performance/i);
+  assert.match(evaluation, /model\/provider authorized for the current task/i);
+  assert.match(evaluation, /report unavailability rather than silently substituting another route/i);
+  assert.match(evaluation, /One task's authorization grants no standing permission/i);
+  assert.doesNotMatch(evaluation, /\.pi\/goals\//i);
 });
 
 test("APPEND-maintainer skill enforces exhaustive tool-guidance intent", { skip: !process.env.PI_APPEND_MAINTAINER_SKILL_PATH }, async () => {
@@ -199,15 +194,15 @@ test("APPEND-maintainer skill enforces exhaustive tool-guidance intent", { skip:
 
 test("prepared public descriptions recommend direct use without speculative health gates", () => {
   const tools = registeredTools();
-  for (const name of ["explore", "trace", "docs_search"]) {
+  for (const name of ["grep", "docs_search"]) {
     const tool = tools.get(name);
     const text = [tool.description, ...Object.values(tool.parameters?.properties ?? {}).map(value => value.description ?? "")].join("\n");
     assert.doesNotMatch(text, /when semantic[^\n]*ready|if semantic[^\n]*degrad|embedding readiness|semantic readiness|might not work|could be stale|potentially lagging/i, `${name} contains a speculative confidence deterrent`);
   }
-  assert.match(tools.get("explore").description, /find the code behind a behavior/);
-  assert.match(tools.get("explore").description, /look around a symbol you already found/);
-  assert.match(tools.get("explore").description, /how code and docs connect/);
-  assert.match(tools.get("trace").description, /one wiring question/);
+  assert.equal(tools.has("explore"), false);
+  assert.equal(tools.has("trace"), false);
+  assert.match(tools.get("grep").description, /target|pattern/i);
+  assert.match(tools.get("grep").description, /code|documentation/i);
   assert.match(tools.get("docs_search").description, /search the project's documentation by meaning/i);
   assert.match(tools.get("docs_search").description, /grep for docs, but matching ideas, not words/);
 });

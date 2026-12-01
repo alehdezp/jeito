@@ -2,9 +2,10 @@
 // pattern search, and bounded crawl manifests.
 // Cache lives indefinitely under <cwd>/.cache/web/<host>/; files stay flat per host.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse, stringify } from "yaml";
+import { isJsonContentType, isYamlContentType } from "./fetch-handlers/structured.ts";
 import { nativeMarkdownOutline } from "./pi-nav-outline.ts";
 
 export const TOKEN_CHARS = 4; // deterministic ceil(chars/4) token estimate
@@ -15,6 +16,8 @@ export const HEADING_CAP = 10;
 export const MAX_EXPLICIT_BATCH = 10;
 export const MAX_CRAWL_PAGES = 25;
 export const MAX_CRAWL_BYTES = 50 * 1024 * 1024;
+export const STALE_CACHE_DAYS = 7;
+export const STALE_CACHE_MS = STALE_CACHE_DAYS * 24 * 60 * 60 * 1000;
 
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / TOKEN_CHARS);
@@ -64,7 +67,7 @@ export interface NormalizedUrls { urls: string[]; truncated: number; invalidCoun
 /** Flatten string/array inputs, group-split each string, resolve relative tokens
  *  against the current HTTP(S) origin, canonicalize, drop fragments, dedupe, and
  *  visibly cap explicit batches at MAX_EXPLICIT_BATCH. */
-export function normalizeUrls(raw: Array<string | string[]>): NormalizedUrls {
+export function normalizeUrls(raw: Array<string | string[]>, opts?: { alreadySplit?: boolean }): NormalizedUrls {
   const seen = new Set<string>();
   const urls: string[] = [];
   let origin: URL | undefined;
@@ -72,7 +75,8 @@ export function normalizeUrls(raw: Array<string | string[]>): NormalizedUrls {
   for (const item of raw) {
     const group = Array.isArray(item) ? item : [item];
     for (const value of group) {
-      for (const token of splitGrouped(value ?? "")) {
+      const parts = opts?.alreadySplit ? [value ?? ""].map((t) => t.trim()).filter(Boolean) : splitGrouped(value ?? "");
+      for (const token of parts) {
         let canonical: string | undefined;
         try {
           const u = /^https?:\/\//i.test(token) ? new URL(token) : origin ? new URL(token, origin) : null;
@@ -131,6 +135,7 @@ export interface CacheMeta {
   estimatedTokens: number;
   extract: string;
   title: string;
+  contentType?: string;
   pattern?: string;
   crawlSeed?: string;
   description?: string;
@@ -139,18 +144,109 @@ export interface CacheMeta {
   wordCount?: number;
 }
 
-export interface CacheEntry { path: string; meta: CacheMeta; body: string; bodyStartLine: number }
+export interface CacheEntry { path: string; meta: CacheMeta; body: string; bodyStartLine: number; mtimeMs?: number }
+
+export function staleCacheNotice(entry: CacheEntry, nowMs = Date.now()): string | undefined {
+  const mtimeMs = entry.mtimeMs;
+  if (mtimeMs === undefined || !Number.isFinite(mtimeMs)) return undefined;
+  const ageMs = nowMs - mtimeMs;
+  if (ageMs <= STALE_CACHE_MS) return undefined;
+  const days = Math.floor(ageMs / (24 * 60 * 60 * 1000));
+  return `cached ${days}d ago — pass mode:"download" to refresh if currentness matters`;
+}
 
 export function cacheRoot(cwd: string): string {
   return join(cwd, ".cache", "web");
 }
 
-export function cachePath(canonicalUrl: string, extract: string, root: string): string {
+export type CacheExtension = ".md" | ".json" | ".yaml";
+
+const ALL_CACHE_EXTENSIONS: readonly CacheExtension[] = [".json", ".yaml", ".md"];
+
+export function cacheMetaPath(filePath: string): string {
+  return `${filePath}.meta.json`;
+}
+
+function structuredCacheExtension(contentType?: string): ".json" | ".yaml" | undefined {
+  if (isJsonContentType(contentType)) return ".json";
+  if (isYamlContentType(contentType)) return ".yaml";
+  return undefined;
+}
+
+export function cachePath(canonicalUrl: string, extract: string, root: string, ext: CacheExtension = ".md"): string {
   const u = new URL(canonicalUrl);
   const segments = u.pathname.split("/").filter(Boolean);
   const base = (segments.length ? segments.join("_") : "index").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "index";
   const digest = createHash("sha256").update(`${canonicalUrl}::${extract}`).digest("hex").slice(0, 8);
-  return join(root, u.host, `${base}_${digest}.md`);
+  return join(root, u.host, `${base}_${digest}${ext}`);
+}
+
+/** Resolve a Git repository or Git worktree's local common `info/exclude` file and
+ *  idempotently append `/.cache/` (or relative cache path) without touching `.gitignore`. */
+export function ensureGitInfoExclude(root: string): void {
+  try {
+    // Locate the `.cache` directory for this cache root (e.g. `<cwd>/.cache/web` -> `<cwd>/.cache`).
+    let cacheDir = resolve(root);
+    while (basename(cacheDir) !== ".cache") {
+      const parent = dirname(cacheDir);
+      if (parent === cacheDir) return; // custom non-.cache root
+      cacheDir = parent;
+    }
+
+    // Walk upward from the parent of `.cache` to locate the enclosing `.git` directory or worktree pointer.
+    let repoRoot = dirname(cacheDir);
+    let dotGit: string | undefined;
+    while (true) {
+      const candidate = join(repoRoot, ".git");
+      if (existsSync(candidate)) {
+        dotGit = candidate;
+        break;
+      }
+      const parent = dirname(repoRoot);
+      if (parent === repoRoot) return;
+      repoRoot = parent;
+    }
+
+    let commonGitDir: string;
+    const st = statSync(dotGit);
+    if (st.isDirectory()) {
+      commonGitDir = dotGit;
+    } else if (st.isFile()) {
+      const pointer = readFileSync(dotGit, "utf8");
+      const match = /^gitdir:\s*(.+)$/m.exec(pointer);
+      if (!match?.[1]) return;
+      const gitDir = resolve(repoRoot, match[1].trim());
+      const commonDirFile = join(gitDir, "commondir");
+      if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
+        const relCommon = readFileSync(commonDirFile, "utf8").trim();
+        commonGitDir = relCommon ? resolve(gitDir, relCommon) : gitDir;
+      } else {
+        commonGitDir = gitDir;
+      }
+    } else {
+      return;
+    }
+
+    const relCache = relative(repoRoot, cacheDir).split(sep).join("/");
+    if (!relCache || relCache.startsWith("..") || isAbsolute(relCache)) return;
+    const normalizedRel = relCache.replace(/^\/+|\/+$/g, "");
+    const pattern = `/${normalizedRel}/`;
+    const equivalents = new Set([pattern, `/${normalizedRel}`, `${normalizedRel}/`, normalizedRel]);
+
+    const excludePath = join(commonGitDir, "info", "exclude");
+    let existing = "";
+    if (existsSync(excludePath)) {
+      existing = readFileSync(excludePath, "utf8");
+      const lines = existing.split(/\r?\n/).map((line) => line.trim());
+      if (lines.some((line) => equivalents.has(line))) return;
+    } else {
+      mkdirSync(dirname(excludePath), { recursive: true });
+    }
+    const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+    writeFileSync(excludePath, `${existing}${prefix}${pattern}\n`, "utf8");
+  } catch {
+    /* Best-effort git hygiene: never block cache writes on read-only or unusual .git layouts. */
+  }
 }
 
 function atomicWrite(path: string, text: string): void {
@@ -191,6 +287,7 @@ function cacheMeta(raw: Record<string, unknown>): CacheMeta | undefined {
     estimatedTokens: raw.estimated_tokens as number,
     extract: raw.extract as string,
     title: raw.title as string,
+    ...(typeof raw.content_type === "string" ? { contentType: raw.content_type } : {}),
     ...(typeof raw.pattern === "string" ? { pattern: raw.pattern } : {}),
     ...(typeof raw.crawl_seed === "string" ? { crawlSeed: raw.crawl_seed } : {}),
     ...(typeof raw.description === "string" ? { description: raw.description } : {}),
@@ -200,20 +297,42 @@ function cacheMeta(raw: Record<string, unknown>): CacheMeta | undefined {
   };
 }
 
+function readSidecarMeta(path: string): CacheMeta | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(cacheMetaPath(path), "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    return cacheMeta(raw as Record<string, unknown>);
+  } catch {
+    return undefined;
+  }
+}
+
 export function readCachePath(path: string): CacheEntry | undefined {
   let text: string;
-  try { text = readFileSync(path, "utf8"); } catch { return undefined; }
+  let mtimeMs: number | undefined;
+  try {
+    text = readFileSync(path, "utf8");
+    mtimeMs = statSync(path).mtimeMs;
+  } catch { return undefined; }
+  if (path.endsWith(".json") || path.endsWith(".yaml")) {
+    const meta = readSidecarMeta(path);
+    if (!meta || createHash("sha256").update(text).digest("hex") !== meta.contentHash) return undefined;
+    return { path, meta, body: text, bodyStartLine: 1, ...(mtimeMs !== undefined ? { mtimeMs } : {}) };
+  }
   const parsed = parseFrontmatter(text);
   if (!parsed) return undefined;
   const meta = cacheMeta(parsed.meta);
   if (!meta || createHash("sha256").update(parsed.body).digest("hex") !== meta.contentHash) return undefined;
-  return { path, meta, body: parsed.body, bodyStartLine: parsed.bodyStartLine };
+  return { path, meta, body: parsed.body, bodyStartLine: parsed.bodyStartLine, ...(mtimeMs !== undefined ? { mtimeMs } : {}) };
 }
 
 export function readCache(canonicalUrl: string, extract: string, root: string): CacheEntry | undefined {
-  const entry = readCachePath(cachePath(canonicalUrl, extract, root));
-  if (!entry || entry.meta.canonicalUrl !== redactUrl(canonicalUrl) || entry.meta.extract !== extract) return undefined;
-  return entry;
+  const redacted = redactUrl(canonicalUrl);
+  for (const ext of ALL_CACHE_EXTENSIONS) {
+    const entry = readCachePath(cachePath(canonicalUrl, extract, root, ext));
+    if (entry && entry.meta.canonicalUrl === redacted && entry.meta.extract === extract) return entry;
+  }
+  return undefined;
 }
 
 export interface CacheWriteInput {
@@ -224,6 +343,7 @@ export interface CacheWriteInput {
   extract: string;
   title: string;
   body: string;
+  contentType?: string;
   createdAt?: string; // preserve `created` on refresh
   pattern?: string;
   crawlSeed?: string;
@@ -233,6 +353,7 @@ export interface CacheWriteInput {
   wordCount?: number;
 }
 export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
+  ensureGitInfoExclude(root);
   const existing = readCache(input.canonicalUrl, input.extract, root);
   const now = new Date().toISOString();
   const created = existing?.meta.created ?? input.createdAt ?? now;
@@ -248,9 +369,10 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     estimatedTokens: estimateTokens(input.body),
     extract: input.extract,
     title: redactTitle(input.title),
+    ...(input.contentType !== undefined ? { contentType: input.contentType } : {}),
     ...(input.pattern !== undefined ? { pattern: input.pattern } : {}),
     ...(input.crawlSeed !== undefined ? { crawlSeed: redactUrl(input.crawlSeed) } : {}),
-    ...(input.description !== undefined ? { description: input.description }: {}),
+    ...(input.description !== undefined ? { description: input.description } : {}),
     ...(input.author !== undefined ? { author: input.author } : {}),
     ...(input.language !== undefined ? { language: input.language } : {}),
     ...(input.wordCount !== undefined ? { wordCount: input.wordCount } : {}),
@@ -259,6 +381,7 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     source_url: meta.sourceUrl, canonical_url: meta.canonicalUrl, created: meta.created, updated: meta.updated,
     fetched_at: meta.fetchedAt, provider: meta.provider, fetch_mode: meta.fetchMode, content_hash: meta.contentHash,
     estimated_tokens: meta.estimatedTokens, extract: meta.extract, title: meta.title,
+    ...(meta.contentType !== undefined ? { content_type: meta.contentType } : {}),
     ...(meta.pattern !== undefined ? { pattern: meta.pattern } : {}),
     ...(meta.crawlSeed !== undefined ? { crawl_seed: meta.crawlSeed } : {}),
     ...(meta.description !== undefined ? { description: meta.description } : {}),
@@ -266,10 +389,31 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     ...(meta.language !== undefined ? { language: meta.language } : {}),
     ...(meta.wordCount !== undefined ? { word_count: meta.wordCount } : {}),
   };
-  const path = cachePath(input.canonicalUrl, input.extract, root);
+  const ext = structuredCacheExtension(input.contentType) ?? ".md";
+  const path = cachePath(input.canonicalUrl, input.extract, root, ext);
+  // Remove any stale sibling extension for the same URL+extract when content-type changes on refresh.
+  for (const otherExt of ALL_CACHE_EXTENSIONS) {
+    if (otherExt === ext) continue;
+    const stalePath = cachePath(input.canonicalUrl, input.extract, root, otherExt);
+    try { unlinkSync(stalePath); } catch { /* absent */ }
+    try { unlinkSync(cacheMetaPath(stalePath)); } catch { /* absent */ }
+  }
+  const sidecarMeta = {
+    url: meta.sourceUrl,
+    fetchedAt: meta.fetchedAt,
+    title: meta.title,
+    ...diskMeta,
+    sha256: meta.contentHash,
+  };
+  if (ext === ".json" || ext === ".yaml") {
+    atomicWrite(path, input.body);
+    atomicWrite(cacheMetaPath(path), `${JSON.stringify(sidecarMeta, null, 2)}\n`);
+    return { path, meta, body: input.body, bodyStartLine: 1, mtimeMs: Date.now() };
+  }
   const prefix = `---\n${stringify(diskMeta)}---\n`;
   atomicWrite(path, prefix + input.body);
-  return { path, meta, body: input.body, bodyStartLine: prefix.split("\n").length };
+  atomicWrite(cacheMetaPath(path), `${JSON.stringify(sidecarMeta, null, 2)}\n`);
+  return { path, meta, body: input.body, bodyStartLine: prefix.split("\n").length, mtimeMs: Date.now() };
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +480,71 @@ function excerpt(text: string, chars: number): string {
   const lastSpace = cut.lastIndexOf(" ");
   return (lastSpace > chars * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd() + " …";
 }
+export interface MarkdownSectionSelector {
+  heading: string;
+  level: number;
+  selector: string;
+  line: number;
+}
+
+function slugifyHeading(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[`*_~[\]()]/g, "")
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .trim()
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-");
+}
+
+/** Extract fence-aware `read`-compatible `parent/heading#LEVEL` selectors from cached Markdown. */
+export function extractMarkdownSectionSelectors(body: string, limit = 5): MarkdownSectionSelector[] {
+  const all: MarkdownSectionSelector[] = [];
+  const stack: Array<{ level: number; slug: string }> = [];
+  const lines = body.split("\n");
+  let inFence = false;
+  let fenceChar = "";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fenceMatch = line.match(/^(\s*)(```|~~~)/);
+    if (fenceMatch) {
+      const marker = fenceMatch[2]!;
+      if (!inFence) { inFence = true; fenceChar = marker; }
+      else if (marker === fenceChar) { inFence = false; fenceChar = ""; }
+      continue;
+    }
+    if (inFence) continue;
+    const m = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (!m) continue;
+    const level = m[1]!.length;
+    const heading = m[2]!.trim();
+    const slug = slugifyHeading(heading);
+    if (!slug) continue;
+    while (stack.length > 0 && stack[stack.length - 1]!.level >= level) stack.pop();
+    const prefix = stack.map(item => item.slug).join("/");
+    stack.push({ level, slug });
+    all.push({ heading, level, selector: `${prefix ? `${prefix}/` : ""}${slug}#${level}`, line: i + 1 });
+  }
+  const subHeadings = all.filter(item => item.level >= 2);
+  const chosen = subHeadings.length > 0 ? subHeadings : all;
+  return chosen.slice(0, Math.max(0, limit));
+}
+
+function formatReadSectionSelectorsLine(path: string, body: string, maxSelectors = 4, maxLineChars = 340): string | undefined {
+  if (!/\.mdx?$/i.test(path)) return undefined;
+  const selectors = extractMarkdownSectionSelectors(body, maxSelectors);
+  if (!selectors.length) return undefined;
+  const rendered: string[] = [];
+  let totalChars = "Sections: ".length;
+  for (const item of selectors) {
+    const token = `${path}::${item.selector}`;
+    const sepLen = rendered.length > 0 ? 2 : 0;
+    if (rendered.length > 0 && totalChars + sepLen + token.length > maxLineChars) break;
+    rendered.push(token);
+    totalChars += sepLen + token.length;
+  }
+  return rendered.length ? `Sections: ${rendered.join(", ")}` : undefined;
+}
 
 
 export interface SmartViewOptions {
@@ -352,6 +561,7 @@ export interface SmartViewOptions {
   author?: string;
   language?: string;
   wordCount?: number;
+  staleNotice?: string;
 }
 
 function cacheStatusText(status: string): string {
@@ -372,6 +582,7 @@ export function smartViewHead(opts: SmartViewOptions): string[] {
   if (opts.author) meta.push(`Author: ${opts.author}`);
   if (opts.language) meta.push(`Language: ${opts.language}`);
   if (opts.wordCount !== undefined && Number.isFinite(opts.wordCount)) meta.push(`Words: ${opts.wordCount.toLocaleString()}`);
+  const sectionsLine = formatReadSectionSelectorsLine(opts.path, opts.body);
   return [
     `# ${opts.title}`,
     "",
@@ -379,7 +590,8 @@ export function smartViewHead(opts: SmartViewOptions): string[] {
     ...(meta.length ? [meta.join(" · ")] : []),
     `Source: ${opts.url}`,
     ...(opts.requestedUrl && opts.requestedUrl !== opts.url ? [`Requested: ${opts.requestedUrl}`] : []),
-    `Cache: ${opts.path} · ~${opts.tokens} tokens · ${cacheStatusText(opts.status)}${opts.fetchedAt ? ` · fetched ${opts.fetchedAt.slice(0, 10)}` : ""}`,
+    `Cache: ${opts.path} · ~${opts.tokens} tokens · ${cacheStatusText(opts.status)}${opts.fetchedAt ? ` · fetched ${opts.fetchedAt.slice(0, 10)}` : ""}${opts.staleNotice ? ` · ${opts.staleNotice}` : ""}`,
+    ...(sectionsLine ? [sectionsLine] : []),
     "",
   ];
 }
@@ -509,12 +721,14 @@ export function smartViewIndex(opts: SmartViewOptions): string {
   const h2 = sections.filter((s) => /^##\s+/.test(s.heading));
   const offset = opts.bodyStartLine - 1;
   const bodyLineCount = opts.body.split("\n").length;
+  const sectionsLine = formatReadSectionSelectorsLine(opts.path, opts.body);
   const lines: string[] = [
     `### ${opts.title}`,
     ...(opts.description ? [`> ${opts.description.replace(/\s*\n+\s*/g, " ").trim()}`] : []),
     `Source: ${opts.url}`,
     ...(opts.requestedUrl && opts.requestedUrl !== opts.url ? [`Requested: ${opts.requestedUrl}`] : []),
-    `Cache: ${opts.path} · ~${opts.tokens} tokens · ${cacheStatusText(opts.status)}${opts.fetchedAt ? ` · fetched ${opts.fetchedAt.slice(0, 10)}` : ""}`,
+    `Cache: ${opts.path} · ~${opts.tokens} tokens · ${cacheStatusText(opts.status)}${opts.fetchedAt ? ` · fetched ${opts.fetchedAt.slice(0, 10)}` : ""}${opts.staleNotice ? ` · ${opts.staleNotice}` : ""}`,
+    ...(sectionsLine ? [sectionsLine] : []),
   ];
   if (!h2.length) {
     lines.push("(no ## sections)");
@@ -525,12 +739,13 @@ export function smartViewIndex(opts: SmartViewOptions): string {
     const start = offset + s.headingLine!;
     const end = i + 1 < h2.length ? offset + h2[i + 1]!.headingLine! - 1 : offset + bodyLineCount;
     const text = s.heading.replace(/^##\s+/, "");
-    lines.push(`## ${text} (read ${start}-${end})`);
+    lines.push(`## ${text} (read ${start}-${end}) · ${opts.path}:${start}..${end}`);
   }
   return lines.join("\n");
 }
 
 export function writeCrawlManifest(host: string, seed: string, data: unknown, root: string): string {
+  ensureGitInfoExclude(root);
   const digest = createHash("sha256").update(seed).digest("hex").slice(0, 8);
   const path = join(root, host, `_crawl_${digest}.json`);
   atomicWrite(path, JSON.stringify(data, null, 2) + "\n");

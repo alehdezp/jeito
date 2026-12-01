@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::error::TilthError;
 use crate::lang::detect_file_type;
@@ -15,10 +16,14 @@ use crate::search::callers::find_callers_batch;
 use crate::types::{FileType, OutlineKind};
 
 /// Maximum number of exported symbols to search for in the reverse direction.
-const MAX_EXPORTED_SYMBOLS: usize = 25;
+const MAX_EXPORTED_SYMBOLS: usize = 24;
 
 /// Maximum number of dependents to show before truncation.
 const MAX_DEPENDENTS: usize = 15;
+
+/// Bounded sub-deadline for live file-level dependency analysis so huge repos
+/// return partial facts cleanly instead of timing out.
+const DEPS_SUB_DEADLINE: Duration = Duration::from_millis(800);
 
 /// Result of a full dependency analysis for a single file.
 pub struct DepsResult {
@@ -31,8 +36,9 @@ pub struct DepsResult {
     pub exported_count: usize,
     /// Actual number of symbols searched (may be < `exported_count` if capped).
     pub searched_count: usize,
+    /// True when the bounded sub-deadline stopped scanning early.
+    pub partial: bool,
 }
-
 /// A local file dependency with the symbols used from it.
 pub struct LocalDep {
     pub path: PathBuf,
@@ -57,17 +63,63 @@ pub fn analyze_deps(
     scope: &Path,
     bloom: &crate::index::bloom::BloomFilterCache,
 ) -> Result<DepsResult, TilthError> {
+    analyze_deps_inner(path, scope, bloom, None, None)
+}
+
+/// Context- and admission-aware dependency analysis across all 17 Tree-Sitter languages.
+/// Honors cancellation/deadlines and `OperationSources` corpus admission so excluded files never leak.
+pub(crate) fn analyze_deps_scoped(
+    path: &Path,
+    scope: &Path,
+    bloom: &crate::index::bloom::BloomFilterCache,
+    context: Option<&crate::dispatch::OperationContext>,
+    sources: Option<&super::OperationSources>,
+) -> Result<DepsResult, String> {
+    if let Some(ctx) = context {
+        ctx.check().map_err(|error| error.to_string())?;
+    }
+    let canonical_path = path.canonicalize().map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(src) = sources {
+        if src.corpus_root().is_some() && !src.admits_file(&canonical_path) {
+            return Err("dependency target is outside the admitted corpus".into());
+        }
+    }
+    let canonical_scope = scope.canonicalize().unwrap_or_else(|_| scope.to_path_buf());
+    let result = analyze_deps_inner(&canonical_path, &canonical_scope, bloom, context, sources)
+        .map_err(|error| error.to_string())?;
+    if let Some(ctx) = context {
+        ctx.check().map_err(|error| error.to_string())?;
+    }
+    Ok(result)
+}
+
+fn analyze_deps_inner(
+    path: &Path,
+    scope: &Path,
+    bloom: &crate::index::bloom::BloomFilterCache,
+    context: Option<&crate::dispatch::OperationContext>,
+    sources: Option<&super::OperationSources>,
+) -> Result<DepsResult, TilthError> {
     // Canonicalize for reliable path comparison (callers return absolute paths).
     let path = &path.canonicalize().map_err(|e| TilthError::IoError {
         path: path.to_path_buf(),
         source: e,
     })?;
 
-    let content = fs::read_to_string(path).map_err(|e| TilthError::IoError {
-        path: path.clone(),
-        source: e,
-    })?;
-
+    let content: String = if let Some(src) = sources {
+        src.read_text_bounded(path, 1_048_576)
+            .map_err(|e| TilthError::IoError {
+                path: path.clone(),
+                source: e,
+            })?
+            .as_str()
+            .to_owned()
+    } else {
+        fs::read_to_string(path).map_err(|e| TilthError::IoError {
+            path: path.clone(),
+            source: e,
+        })?
+    };
     let FileType::Code(lang) = detect_file_type(path) else {
         // Non-code file: return empty deps gracefully.
         return Ok(DepsResult {
@@ -78,6 +130,7 @@ pub fn analyze_deps(
             total_dependents: 0,
             exported_count: 0,
             searched_count: 0,
+            partial: false,
         });
     };
 
@@ -112,18 +165,52 @@ pub fn analyze_deps(
         all_names.len()
     };
 
+    let sub_deadline = {
+        let local = Instant::now() + DEPS_SUB_DEADLINE;
+        match context.and_then(|ctx| ctx.deadline) {
+            Some(outer) if outer < local => outer,
+            _ => local,
+        }
+    };
+    let mut partial = false;
+
     // ── Phase 2: Forward dependencies ────────────────────────────────────────
 
     // Names-only declaration alternatives; imports prove file connections, not call binding.
-    let callee_names = extract_callee_names(&content, lang, None);
-    let resolved = structural_declaration_candidates(&callee_names, path, &content, bloom);
+    let mut callee_names = extract_callee_names(&content, lang, None);
+    if callee_names.len() > MAX_EXPORTED_SYMBOLS {
+        callee_names.truncate(MAX_EXPORTED_SYMBOLS);
+        partial = true;
+    }
+    let resolved = if Instant::now() >= sub_deadline {
+        partial = true;
+        Vec::new()
+    } else if let Some(src) = sources {
+        crate::search::callees::structural_candidates_with_sources(&callee_names, path, &content, bloom, Some(src))
+    } else {
+        structural_declaration_candidates(&callee_names, path, &content, bloom)
+    };
+    let is_admitted = |candidate: &Path| -> bool {
+        if let Some(src) = sources {
+            if src.corpus_root().is_some() && !src.admits_file(candidate) {
+                return false;
+            }
+            if let Some(ctx) = context {
+                if !super::file_context::in_owner(candidate, &ctx.root, src) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
 
     // Group structural declaration candidates by file.
     let mut local_by_file: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for callee in resolved {
-        if callee.file != *path {
+        let dep_path = callee.file.canonicalize().unwrap_or(callee.file);
+        if dep_path != *path && is_admitted(&dep_path) {
             local_by_file
-                .entry(callee.file)
+                .entry(dep_path)
                 .or_default()
                 .push(callee.name);
         }
@@ -131,9 +218,16 @@ pub fn analyze_deps(
 
     // Merge in import-resolved files (may not have resolved callees if symbols
     // weren't matched, but the import relationship itself is meaningful)
-    let import_files = resolve_related_files_with_content(path, &content);
+    let import_files = if let Some(src) = sources {
+        crate::read::imports::resolve_related_files_with_sources(path, &content, src)
+    } else {
+        resolve_related_files_with_content(path, &content)
+    };
     for import_path in import_files {
-        local_by_file.entry(import_path).or_default();
+        let dep_path = import_path.canonicalize().unwrap_or(import_path);
+        if dep_path != *path && is_admitted(&dep_path) {
+            local_by_file.entry(dep_path).or_default();
+        }
     }
 
     // Sort symbols within each dep, then build the list sorted by path
@@ -149,7 +243,6 @@ pub fn analyze_deps(
         })
         .collect();
     uses_local.sort_by(|a, b| a.path.cmp(&b.path));
-
     // External deps via line-level import parsing
     let mut external_set: HashSet<String> = HashSet::new();
     for line in content.lines() {
@@ -170,42 +263,77 @@ pub fn analyze_deps(
 
     // ── Phase 3: Reverse dependencies ────────────────────────────────────────
 
-    let mut used_by = if searched_count > 0 {
+    let mut used_by = if searched_count > 0 && Instant::now() < sub_deadline {
         let symbols_set: HashSet<String> = all_names.iter().cloned().collect();
-        let raw_matches = find_callers_batch(
-            &symbols_set,
-            scope,
-            bloom,
-            None,
-            crate::search::callers::BATCH_EARLY_QUIT,
-        )?;
+        let raw_matches = if let Some(src) = sources {
+            let walk_options = crate::walk::WalkOptions {
+                visibility: crate::walk::Visibility::Project,
+                deadline: Some(sub_deadline),
+                cancelled: context.map(|ctx| ctx.cancelled.clone()),
+                ..Default::default()
+            };
+            match crate::search::callers::find_callers_batch_with_sources(
+                &symbols_set,
+                scope,
+                bloom,
+                &walk_options,
+                crate::search::callers::BATCH_EARLY_QUIT,
+                src,
+            ) {
+                Ok(batch) => {
+                    if !batch.complete {
+                        partial = true;
+                    }
+                    batch.matches
+                }
+                Err(_) => {
+                    partial = true;
+                    Vec::new()
+                }
+            }
+        } else {
+            find_callers_batch(
+                &symbols_set,
+                scope,
+                bloom,
+                None,
+                crate::search::callers::BATCH_EARLY_QUIT,
+            )?
+        };
 
         // Alias-aware dependents: import aliases, chained named re-exports,
         // and tsconfig `baseUrl`/`paths` carriers of the searched exports.
         // The binder is a no-op for non-TS/JS targets. The matched local name
         // is kept as the call-site carrier so rows dedupe by the exact
         // (path, line, carrier) identity.
-        let alias_matches: Vec<(String, crate::search::callers::CallerMatch)> =
+        let alias_matches: Vec<(String, crate::search::callers::CallerMatch)> = if Instant::now() >= sub_deadline {
+            partial = true;
+            Vec::new()
+        } else if let Some(src) = sources {
+            crate::search::bindings::find_alias_callers_batch_with_context(path, &all_names, scope, src, context)
+                .into_iter()
+                .map(|(local, ac)| (local, crate::search::callers::CallerMatch::from(ac)))
+                .collect()
+        } else {
             crate::search::bindings::find_alias_callers_batch(path, &all_names, scope)
                 .into_iter()
                 .map(|(local, ac)| (local, crate::search::callers::CallerMatch::from(ac)))
-                .collect();
+                .collect()
+        };
         let merged = crate::search::callers::merge_caller_rows(raw_matches, alias_matches);
-
-        // Group by file path
         let mut by_file: HashMap<PathBuf, Vec<(String, String, u32)>> = HashMap::new();
         for (matched_symbol, caller_match) in merged {
-            // Exclude calls from within the target file itself (self-references)
-            if caller_match.path == *path {
+            let caller_path = caller_match.path.canonicalize().unwrap_or(caller_match.path);
+            // Exclude calls from within the target file itself (self-references) or outside admission
+            if caller_path == *path || !is_admitted(&caller_path) {
                 continue;
             }
-            by_file.entry(caller_match.path).or_default().push((
+            by_file.entry(caller_path).or_default().push((
                 caller_match.calling_function,
                 matched_symbol,
                 caller_match.line,
             ));
         }
-
         // Build Dependent list
         let target_dir = path.parent();
         let mut dependents: Vec<Dependent> = by_file
@@ -234,6 +362,9 @@ pub fn analyze_deps(
 
         dependents
     } else {
+        if searched_count > 0 {
+            partial = true;
+        }
         Vec::new()
     };
 
@@ -248,6 +379,7 @@ pub fn analyze_deps(
         total_dependents,
         exported_count,
         searched_count,
+        partial,
     })
 }
 
@@ -732,7 +864,6 @@ mod tests {
             by_name.keys().collect::<Vec<_>>()
         );
     }
-    use super::*;
 
     #[test]
     fn go_stdlib_fmt_is_stdlib() {

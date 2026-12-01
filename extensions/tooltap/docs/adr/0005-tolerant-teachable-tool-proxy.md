@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: verified
 implementation_status: done
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "The reliability/intuitiveness design for tool_proxy on the explicit-proxy route: strict tolerance + general schema-derived teaching, args parameter, multi-form deferred"
 audience: contributor
 code: [extensions/index.ts::registerToolProxy, extensions/index.ts::buildDescription, extensions/index.ts::buildProxyContextMessage]

@@ -14,11 +14,8 @@
     clippy::missing_panics_doc,        // same
 )]
 
-// Compile the maintained source facts in this crate's existing parser context.
-// No semantic kernel/Node linkage or protected read-outliner replacement.
-#[path = "../../analysis/codegraph-kernel/src/comment_ranges.rs"]
+// Owned source facts compiled directly in this crate's parser context.
 mod docstring;
-#[path = "../../analysis/codegraph-kernel/src/tsjs/source.rs"]
 pub(crate) mod tsjs_source;
 
 pub(crate) mod budget;

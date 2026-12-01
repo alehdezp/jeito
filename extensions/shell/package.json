@@ -13,7 +13,8 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@earendil-works/pi-tui": "0.82.1"
+    "@earendil-works/pi-tui": "0.82.1",
+    "typescript": "^5.8.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.82.1"
@@ -21,11 +22,19 @@
   "pi": {
     "extensions": [
       "./index.ts"
-    ]
+    ],
+    "skills": ["./skills"]
   },
   "scripts": {
     "postinstall": "node scripts/install-lean-ctx.mjs",
     "setup:lean-ctx": "node scripts/install-lean-ctx.mjs",
-    "test": "node --experimental-strip-types --test index.test.mjs install-lean-ctx.test.mjs"
+    "setup:pi-runtime": "node pi-runtime/install.mjs stage",
+    "doctor:pi-runtime": "node pi-runtime/install.mjs doctor",
+    "rollback:pi-runtime": "node pi-runtime/install.mjs rollback",
+    "pi:runtime": "node pi-runtime/launch.mjs",
+    "test:pi-runtime": "node --test pi-runtime/guards.test.mjs pi-runtime/runtime.test.mjs pi-runtime/shell-integration.test.mjs pi-runtime/mcp-integration.test.mjs",
+    "test:bootstrap": "node --test pi-runtime/source-discovery.test.mjs pi-runtime/bootstrap.test.mjs pi-runtime/facade.test.mjs pi-runtime/guards.test.mjs",
+    "test:stock-pi": "node --test pi-runtime/stock-runtime.test.mjs",
+    "test": "node --experimental-strip-types --test --test-concurrency=2 *.test.mjs"
   }
 }

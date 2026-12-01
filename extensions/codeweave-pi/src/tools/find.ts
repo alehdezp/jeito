@@ -1,25 +1,35 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { harnessEnvelope, nativeToolResult } from "../core/harness-result.ts";
+import { resolve } from "node:path";
+import { harnessEnvelope, nativeToolResult, referenceTokenCount } from "../core/harness-result.ts";
 import { callPiNav, type PiNavCaller } from "../core/pi-nav-native.ts";
-import { canonicalProjectPath, detectProjectRoot } from "../core/project-root.ts";
+import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resolveNavigationScope, resultText } from "../core/navigation-clean.ts";
 import { renderFindCall, renderFindResult } from "../core/tui-render.ts";
 import { S } from "../core/schema.ts";
-import { asToolCallValidationError, invalidToolCallResult, normalizedEnum, normalizedInteger, ToolCallValidationError, withToolCallNormalizations } from "../core/tool-call-contract.ts";
+import { asToolCallValidationError, boundedInvalidToolCallResult, normalizedEnum, normalizedInteger, ToolCallValidationError, withToolCallNormalizations } from "../core/tool-call-contract.ts";
+import { FIND_OUTPUT_SCHEMA, structuredFindError, structuredFindResult, validationIssue } from "../core/structured-output.ts";
+import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
+import { normalizeFindArgs } from "../core/intent-normalizer.ts";
+import { expandTilde } from "../core/path-resolve.ts";
 
 export const findParams = S.object({
   pattern: S.string("A name fragment or glob — README.md, *.ts, src/**/*.ts, or **/*.{ts,tsx}. A plain word is a name prefix; a dotted name is an exact basename; a slash shapes an exact path; glob characters become a pattern."),
   patterns: S.array(S.string(), "A small batch of independent patterns instead of pattern; each reports its own matches and zeros."),
   scope: S.string("Directory to search under, or a path that picks the subproject. Defaults to the working directory."),
+  cwd: S.string("Optional working directory (alias for scope, or base for relative scope)."),
   type: S.string("Entry type: any, file, or directory. Defaults to any — filter early rather than after."),
   visibility: S.string("project (default, respects ignore rules) or all. A project-scoped zero can be filter-caused — confirm with all when absence matters."),
   sort: S.string("path for a stable hierarchy view, mtime for what changed recently. Defaults to mtime."),
-  budget: S.number("Cap on how much comes back; raise only after an explicit truncation."),
+  budget: S.number("Cap on output size (increase if truncated)."),
 }, []);
+
+const FIND_CODEMODE_DEFAULT_BUDGET = 40_000;
+const FIND_CODEMODE_MAX_ENTRIES = 2_000;
+const FIND_CODEMODE_REPLY_TOKENS = 48_000;
 
 export function registerFindTool(
   pi: ExtensionAPI,
-  options: { callNative?: PiNavCaller } = {},
+  options: { callNative?: PiNavCaller; isCodemodeCall?: (toolCallId: string) => boolean } = {},
 ): void {
   const callNative = options.callNative ?? callPiNav;
   pi.registerTool({
@@ -28,13 +38,18 @@ export function registerFindTool(
     renderShell: "self",
     renderCall: renderFindCall,
     renderResult: renderFindResult,
-    description: "Find files and folders by name or glob — find(1) for the project. Use it when you know part of a path but not where it lives. Returns paths with size hints, never contents. A project-scoped zero is complete only under project ignore rules; retry explicitly with visibility:'all' only when ignored content matters. Example: find({pattern:'src/tools/*.ts', scope:'extensions/codeweave-pi', type:'file'}).",
+    description: "Find files and folders by name or glob — find(1) for the project. Use it when you know part of a path but not where it lives. Returns paths with size hints, never contents. A complete zero under project ignore rules triggers one automatic all-visibility probe, so ignored matches are reported instead of silently emptied. Example: find({pattern:'src/tools/*.ts', scope:'extensions/codeweave-pi', type:'file'}).",
     parameters: findParams,
-    async execute(_toolCallId, params: any, signal, _onUpdate, ctx) {
+    outputSchema: FIND_OUTPUT_SCHEMA as any,
+    prepareArguments(args: unknown) { return normalizeFindArgs(args) as any; },
+    async execute(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
+      const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
+      const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
+      const params: any = normalizeFindArgs(rawParams);
       const normalizations: string[] = [];
       let request: any;
       try {
-        rejectObsoleteNavigationParams("find", params, ["pattern", "patterns", "scope", "type", "visibility", "sort", "budget"]);
+        rejectObsoleteNavigationParams("find", params, ["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget"]);
         const pattern = typeof params.pattern === "string" ? params.pattern.trim() : "";
         const patterns = Array.isArray(params.patterns) ? params.patterns.map((item: unknown) => typeof item === "string" ? item.trim() : "") : undefined;
         if (Boolean(pattern) === Boolean(patterns?.length)) throw new ToolCallValidationError("find requires exactly one of pattern or non-empty patterns.", { received: { pattern: params.pattern, patterns: params.patterns } });
@@ -45,13 +60,30 @@ export function registerFindTool(
         const budget = params.budget === undefined ? undefined : normalizedInteger(params.budget, "find budget", 1, 1, 1_000_000, normalizations);
         request = { ...params, pattern: pattern || undefined, patterns, type, visibility, sort, budget };
       } catch (error) {
-        return invalidToolCallResult("find", asToolCallValidationError(error, { accepted: ["{pattern:'README.md', scope:'.'}", "{patterns:['*.test.mjs','docs/**/*.md'], scope:'.'}"], guidance: ["Supply pattern or patterns, never both."], received: params }));
+        const invalid = boundedInvalidToolCallResult("find", asToolCallValidationError(error, { accepted: ["{pattern:'README.md', scope:'.'}", "{patterns:['*.test.mjs','docs/**/*.md'], scope:'.'}"], guidance: ["Supply pattern or patterns, never both."], received: params }));
+        return { ...invalid, structuredContent: structuredFindError(validationIssue(invalid)) };
       }
-      const resolved = await resolveNavigationScope(ctx.cwd, request.scope);
-      if (!resolved.ok) return resultText(resolved.text, resolved.envelope);
-      if (resolved.isFile) return invalidToolCallResult("find", new ToolCallValidationError("find scope must be a directory.", { received: params.scope, guidance: ["Use read directly when the file path is already known."] }));
-      const root = detectProjectRoot(resolved.scope).root;
+      const effectiveCwd = typeof request.cwd === "string" && request.cwd.trim()
+        ? resolve(ctx.cwd, expandTilde(request.cwd.trim()))
+        : ctx.cwd;
+      const expandedFindScope = typeof request.scope === "string" ? expandTilde(request.scope) : undefined;
+      const resolved = await resolveNavigationScope(effectiveCwd, expandedFindScope);
+      if (!resolved.ok) return referenceTokenCount(resolved.text) <= 4_000 ? { ...resultText(resolved.text, resolved.envelope), structuredContent: structuredFindError(resolved.envelope?.summary ?? resolved.text) } : withheldDiscoveryReply("Scope resolution failed; its diagnostic is too large to display. Use a shorter explicit scope.");
+      if (resolved.isFile) {
+        const invalid = boundedInvalidToolCallResult("find", new ToolCallValidationError("find scope must be a directory.", { received: params.scope, guidance: ["Use read directly when the file path is already known."] }));
+        return { ...invalid, structuredContent: structuredFindError(validationIssue(invalid)) };
+      }
+      if (isUnsafePreparationRoot(resolved.scope)) {
+        const msg = `Refused unbounded find scan on broad system/home directory (${resolved.scope}). Pass an explicit project or subdirectory scope.`;
+        return { ...resultText(msg, harnessEnvelope({ status: "error", summary: msg, next_actions: ["Pass scope:'<subdir>' to search a specific folder."], artifacts: [] })), structuredContent: structuredFindError(msg) };
+      }
+      const detectedRoot = detectProjectRoot(resolved.scope).root;
+      const root = isUnsafePreparationRoot(detectedRoot) && !isUnsafePreparationRoot(resolved.scope)
+        ? resolved.scope
+        : detectedRoot;
       try {
+        const replyTokenCap = inCodemode ? FIND_CODEMODE_REPLY_TOKENS : 4_000;
+        const retryBudget = inCodemode ? 8_000 : 875;
         const nativeArgs = compact({
           pattern: request.pattern,
           patterns: request.patterns,
@@ -59,39 +91,75 @@ export function registerFindTool(
           type: request.type,
           visibility: request.visibility,
           sort: request.sort,
-          budget: request.budget,
+          budget: request.budget ?? (inCodemode ? FIND_CODEMODE_DEFAULT_BUDGET : 3_000),
         });
-        const output = await callNative({
-          root,
-          operation: "pi_nav_files",
-          args: nativeArgs,
-          timeoutMs: 20_000,
-          signal,
-        });
-        // Filtered scans are complete only within their filters — say so where it counts.
-        const text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
-        const completeness = output.structured.completeness;
-        const complete = completeness.complete !== false;
-        const returned = Number(completeness.returned ?? 0);
-        const interpretation = returned === 0
-          ? `\n\nDiscovery interpretation: zero matches for the executed scope, visibility=${String(request.visibility)}, and native pattern normalization; this is not an exact known-path existence check.${request.visibility === "project" ? " Retry explicitly with visibility:'all' only if ignored content is relevant to the claim." : ""}`
-          : !complete ? `\n\nDiscovery interpretation: scan incomplete (${String(completeness.reason ?? "unknown")}); returned candidates are usable but absence is not established.` : "";
-        const patternOutcomes = renderPatternOutcomes(output.structured);
-        return withToolCallNormalizations(nativeToolResult(`${text}${patternOutcomes}${interpretation}`, output.structured, harnessEnvelope({
-          status: complete ? "success" : "warning",
-          summary: complete ? "Path discovery completed." : "Path discovery returned an honest partial result.",
-          next_actions: [],
-          artifacts: [],
-          diagnostics: output.structured.diagnostics ?? [],
-        })), normalizations);
+        let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const output = await callNative({ root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
+          // The backend owns complete entry units. A single bounded rescan
+          // reuses its fitter rather than parsing or clipping a rendered list.
+          const text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
+          const completeness = output.structured.completeness;
+          const complete = completeness.complete !== false;
+          const returned = Number(completeness.returned ?? 0);
+          let escalationText = "";
+          let escalationDiagnostic: string | undefined;
+          if (shouldProbeZero({ returned, complete, visibility: request.visibility })) {
+            zeroProbe ??= await probeZeroVisibility({ callNative, root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
+            escalationText = zeroProbe.text;
+            escalationDiagnostic = zeroProbe.diagnostic;
+          }
+          const interpretation = returned === 0 && complete
+            ? (escalationText ? "" : `\n\n0 matches (visibility=${String(request.visibility)}; not an exact path-existence check).`)
+            : !complete ? `\n\nPartial discovery (${String(completeness.reason ?? "unknown")}); absence not established.` : "";
+          const structuredForDetails = inCodemode && Array.isArray(output.structured?.data?.entries) && output.structured.data.entries.length > 200
+            ? {
+              ...output.structured,
+              data: {
+                ...output.structured.data,
+                entries: output.structured.data.entries.slice(0, FIND_CODEMODE_MAX_ENTRIES).map((e: any) => (
+                  typeof e === "string" ? e : { path: e?.path, kind: e?.kind, ...(typeof e?.size === "number" ? { size: e.size } : {}) }
+                )),
+              },
+            }
+            : output.structured;
+          const response = withToolCallNormalizations(nativeToolResult(`${text}${renderPatternOutcomes(output.structured)}${interpretation}${escalationText}`, structuredForDetails, harnessEnvelope({
+            status: complete ? "success" : "warning",
+            summary: complete ? "Path discovery completed." : "Path discovery returned an honest partial result.",
+            next_actions: [], artifacts: [], diagnostics: [...(output.structured.diagnostics ?? []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
+          })), normalizations);
+          if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
+            const structuredContent = response.details?.envelope?.status === "error"
+              ? structuredFindError(response.content[0].text)
+              : structuredFindResult(output.structured, complete, inCodemode ? FIND_CODEMODE_MAX_ENTRIES : undefined);
+            return { ...response, structuredContent };
+          }
+          if (Number(nativeArgs.budget ?? 24_000) <= retryBudget) break;
+          // Native budgets use bytes/4. 875 reserves <=3,500 entry bytes,
+          // leaving wrapper space; the complete reply is still counted exactly.
+          nativeArgs.budget = retryBudget;
+        }
+        return withheldDiscoveryReply(`The complete reply cannot fit ${replyTokenCap.toLocaleString("en-US")} reference tokens, even after bounded native fitting. Narrow scope or use fewer, shorter patterns; no absence claim is made.`);
       } catch (error) {
-        return resultText(
-          `ERROR: path discovery failed.\nReason: ${error instanceof Error ? error.message : String(error)}\nNo scanner, command, PATH, build, or navigation fallback was used.`,
-          harnessEnvelope({ status: "error", summary: "Path discovery failed; no fallback used.", next_actions: ["Use navigation-debug if this failure is unexpected."], artifacts: [] }),
-        );
+        return {
+          ...resultText(
+            referenceTokenCount(String(error instanceof Error ? error.message : error)) <= 3_800
+              ? `ERROR: path discovery failed.\nReason: ${error instanceof Error ? error.message : String(error)}\nNo scanner, command, PATH, build, or navigation fallback was used.`
+              : "ERROR: path discovery failed. The backend diagnostic exceeds the reply budget and is withheld. No fallback or absence claim was made.",
+            harnessEnvelope({ status: "error", summary: "Path discovery failed; no fallback used.", next_actions: ["Use navigation-debug if this failure is unexpected."], artifacts: [] }),
+          ),
+          structuredContent: structuredFindError(error),
+        };
       }
     },
   });
+}
+
+function withheldDiscoveryReply(reason: string) {
+  return {
+    ...resultText(`Path discovery reply withheld. ${reason}`, harnessEnvelope({ status: "warning", summary: "Path discovery reply withheld; no candidate or absence claim.", next_actions: [], artifacts: [] })),
+    structuredContent: structuredFindError(reason),
+  };
 }
 
 function renderPatternOutcomes(native: any): string {
@@ -103,7 +171,8 @@ function renderPatternOutcomes(native: any): string {
     const count = entries.filter((entry: any) => Array.isArray(entry?.matchedPatterns) && entry.matchedPatterns.includes(input)).length;
     return `${JSON.stringify(input)}=${count}`;
   });
-  return `\nPattern outcomes: ${counts.join(" · ")}`;
+  const label = native?.completeness?.complete === false ? "Pattern outcomes (returned entries only; zero does not establish absence)" : "Pattern outcomes";
+  return `\n${label}: ${counts.join(" · ")}`;
 }
 
 function compact(value: Record<string, unknown>): Record<string, unknown> {

@@ -1254,8 +1254,8 @@ mod tests {
             let line = source.lines().position(|line| line == content).unwrap() + 1;
             assert!(result.text.contains(&format!("{marker} {line}| {content}")), "{}", result.text);
         }
-        assert!(result.text.contains("BEFORE: changed (L1-32)"), "{}", result.text);
-        assert!(result.text.contains("AFTER: changed (L3-33)"), "{}", result.text);
+        assert!(result.text.contains("BEFORE: changed (L1..32)"), "{}", result.text);
+        assert!(result.text.contains("AFTER: changed (L3..33)"), "{}", result.text);
     }
 
     #[test]

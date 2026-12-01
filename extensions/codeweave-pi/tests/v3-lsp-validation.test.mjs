@@ -82,11 +82,13 @@ async function fakeLspServer(cwd) {
   return server;
 }
 
-test("pinned pi-lens compatibility seam exports only the required standalone LSP primitives", async () => {
-  const lsp = await import("pi-lens/dist/clients/lsp/index.js");
-  const config = await import("pi-lens/dist/clients/lsp/config.js");
-  for (const name of ["getLSPService", "resetLSPService", "groupFilesByPrimaryServer", "runPerServerGroups"]) assert.equal(typeof lsp[name], "function");
-  for (const name of ["initLSPConfig", "primaryServerId", "getServersForFileWithConfig"]) assert.equal(typeof config[name], "function");
+test("owned first-party lsp-client exports all required standalone LSP primitives and warm query helpers", async () => {
+  const lsp = await import("../src/core/lsp-client.ts");
+  for (const name of [
+    "getLSPService", "resetLSPService", "groupFilesByPrimaryServer", "runPerServerGroups",
+    "initLSPConfig", "primaryServerId", "getServersForFileWithConfig",
+    "isWarm", "queryWarmHover", "queryWarmDefinition",
+  ]) assert.equal(typeof lsp[name], "function");
 });
 
 test("public lsp_validate normalizes safe scalar calls and renders actionable invalid-call evidence", async () => {
@@ -100,7 +102,11 @@ test("public lsp_validate normalizes safe scalar calls and renders actionable in
   assert.equal(invalid.details.validation.kind, "tool-call-validation");
   assert.match(invalid.content[0].text, /INVALID CALL: lsp_validate[\s\S]*at least one non-empty/);
   const rendered = plain(renderLspValidateResult(invalid, {}, {}, {}).render(140).join("\n"));
-  assert.match(rendered, /Accepted forms:[\s\S]*Nothing executed[\s\S]*lsp_validate invalid call/);
+  assert.match(invalid.content[0].text, /Execution: nothing ran; no project evidence was produced/);
+  assert.match(invalid.details.envelope.summary, /rejected before execution/);
+  assert.match(rendered, /Accepted forms:[\s\S]*lsp_validate invalid call/);
+  // UI density may hide explanatory rows, never the model-visible refusal.
+  assert.match(rendered, /Nothing executed|UI truncated to \d+ lines|UI \d+-line cap/);
 });
 
 test("scoped validation preserves input order and distinguishes unsupported from missing", async () => {
@@ -135,7 +141,7 @@ test("CHECK LSP validates only the final landed canonical path and remains advis
   assert.ok(match);
   const result = await applyPatch({ cwd, patch: `[${match[1]}#${match[2]}]\nREPLACE 1:\n+ONE\nCHECK LSP` });
   assert.equal(result.details.status, "success");
-  assert.match(result.text, /Unsupported: .*checked\.txt/);
+  assert.match(result.text, /LSP [^\n]*checked\.txt: unsupported\./);
   assert.equal(await readFile(path, "utf8"), "ONE\n");
 });
 
@@ -147,7 +153,7 @@ test("CHECK LSP with no landed content reports skipped", async () => {
   const match = HEADER_RE.exec(read);
   assert.ok(match);
   const result = await applyPatch({ cwd, patch: `[${match[1]}#${match[2]}]\nCHECK LSP` });
-  assert.match(result.text, /LSP validation skipped/);
+  assert.match(result.text, /LSP [^\n]*unchanged\.txt: skipped/);
   assert.equal(await readFile(path, "utf8"), "one\n");
 });
 
@@ -229,7 +235,7 @@ test("symlinked external files are accepted and pinned TypeScript roots use near
   const escaped = await validateLspPaths({ cwd, paths: ["escape.ts"], dependencies: fake.dependencies });
   assert.equal(escaped.files.length, 1);
 
-  const { initLSPConfig, getServersForFileWithConfig } = await import("pi-lens/dist/clients/lsp/config.js");
+  const { initLSPConfig, getServersForFileWithConfig } = await import("../src/core/lsp-client.ts");
   const mono = join(cwd, "mono");
   const pkg = join(mono, "packages", "app");
   await mkdir(join(pkg, "src"), { recursive: true });
@@ -255,12 +261,13 @@ test("symlinked external files are accepted and pinned TypeScript roots use near
   assert.equal(await getServersForFileWithConfig(denoFile)[0].root(denoFile), undefined);
 });
 
-test("runtime module-load trace imports narrow pi-lens LSP subpaths without the full entrypoint", async () => {
+test("runtime module-load trace imports zero pi-lens modules", async () => {
   const cwd = await fixture();
   const hook = join(cwd, "hook.mjs");
   const script = join(cwd, "probe.mjs");
   const log = join(cwd, "loads.log");
-  await writeFile(hook, `import { registerHooks } from 'node:module'; import { appendFileSync } from 'node:fs'; registerHooks({ resolve(specifier, context, nextResolve) { if (specifier.startsWith('pi-lens')) appendFileSync(${JSON.stringify(log)}, specifier + '\\n'); return nextResolve(specifier, context); } });`);
+  await writeFile(log, "");
+  await writeFile(hook, `import { registerHooks } from 'node:module'; import { appendFileSync } from 'node:fs'; registerHooks({ resolve(specifier, context, nextResolve) { if (specifier.includes('pi-lens')) appendFileSync(${JSON.stringify(log)}, specifier + '\\n'); return nextResolve(specifier, context); } });`);
   await writeFile(script, `import { writeFile } from 'node:fs/promises'; import { join } from 'node:path'; import { validateLspPaths, shutdownLspValidation } from ${JSON.stringify(new URL("../src/core/lsp-validation.ts", import.meta.url).href)}; const file=join(${JSON.stringify(cwd)},'x.txt'); await writeFile(file,'x'); await validateLspPaths({cwd:${JSON.stringify(cwd)},paths:['x.txt']}); await shutdownLspValidation();`);
   const child = spawn(process.execPath, ["--import", hook, script], { cwd, stdio: ["ignore", "pipe", "pipe"] });
   const stderr = [];
@@ -268,9 +275,7 @@ test("runtime module-load trace imports narrow pi-lens LSP subpaths without the 
   const status = await new Promise(resolve => child.once("exit", resolve));
   assert.equal(status, 0, Buffer.concat(stderr).toString());
   const loads = await readFile(log, "utf8");
-  assert.match(loads, /pi-lens\/dist\/clients\/lsp\/config\.js/);
-  assert.match(loads, /pi-lens\/dist\/clients\/lsp\/index\.js/);
-  assert.doesNotMatch(loads, /^pi-lens$|pi-lens\/dist\/index\.js/m);
+  assert.equal(loads.trim(), "", `expected zero pi-lens imports, got: ${loads}`);
 });
 
 

@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 
 import { callTool, makePi, registerCleanPi, tempProject } from "./_clean-navigation-helper.mjs";
+import { shutdownLspValidation } from "../src/core/lsp-validation.ts";
 import jeitoCodeweavePiExtension from "../index.ts";
+
+after(async () => {
+  await shutdownLspValidation();
+});
 
 // Tolerance contract model (reconciled against the registered public schemas):
 //
@@ -52,13 +57,13 @@ test("grep refuses initial search fields beside a cursor instead of silently dro
   // The cursor owns continuation; initial search fields are an unsafe intent mix.
   // The guard reports whichever initial fields are present, never a dispatched search.
   const withOutput = await callTool(pi, cwd, "grep", { cursor: "grep-opaque", pattern: "target", paths: cwd, output: "matches", syntax: "literal" });
-  assertTypedRefusal(withOutput, { fields: ["output"] });
-  assert.match(withOutput, /continuation: \{cursor:'grep-…'\}/);
+  assertTypedRefusal(withOutput, { reason: /grep cursor metadata cannot verify repeated syntax, case or glob restrictions/ });
+  assert.match(withOutput, /nothing ran; no project evidence was produced/);
   const withoutOutput = await callTool(pi, cwd, "grep", { cursor: "grep-opaque", pattern: "target", paths: cwd, syntax: "literal" });
-  assertTypedRefusal(withoutOutput, { fields: ["pattern", "paths", "syntax"] });
+  assertTypedRefusal(withoutOutput, { reason: /grep cursor metadata cannot verify repeated syntax, case or glob restrictions/ });
   const onlyCursor = await callTool(pi, cwd, "grep", { cursor: "grep-opaque", contextLines: 2 });
   assert.match(onlyCursor, /cursor is unknown, expired, or evicted/);
-  assert.match(onlyCursor, /No scanner, command, PATH, build, or navigation fallback was used/);
+  assert.match(onlyCursor, /No (?:external )?scanner, command, PATH, or build fallback was used/);
 });
 
 test("grep rejects contextLines on ranked as a hard error", async () => {
@@ -88,7 +93,7 @@ test("grep treats read-style selectors in paths as literal paths and fails close
     const refused = await callTool(pi, cwd, "grep", { pattern: "needle", paths: `${join(cwd, "sub", "a.ts")}${selector}`, syntax: "literal" });
     assert.match(refused, /ERROR:/, refused);
     assert.ok(refused.includes(`a.ts${selector}`), `the exact refused path must be named: ${refused}`);
-    assert.match(refused, /No scanner, command, PATH, build, or navigation fallback was used/);
+    assert.match(refused, /No (?:external )?scanner, command, PATH, or build fallback was used/);
   }
 });
 
@@ -138,10 +143,11 @@ test("find accepts the declared patterns list and refuses a list in the scalar p
   assertTypedRefusal(await callTool(pi, cwd, "find", { pattern: "*.ts", patterns: ["*.md"] }), { reason: /find requires exactly one of pattern or non-empty patterns/ });
 });
 
-test("find refuses path, name and paths aliases with named replacements", async () => {
+test("find normalizes path→scope and refuses name and paths aliases with named replacements", async () => {
   const pi = registerCleanPi();
   const cwd = await project("tolerance-find-alias-", { "src/a.ts": "x\n" });
-  assertTypedRefusal(await callTool(pi, cwd, "find", { pattern: "*.ts", path: "src" }), { fields: ["path"] });
+  const normalized = await callTool(pi, cwd, "find", { pattern: "*.ts", path: "src" });
+  assert.match(normalized, /a\.ts/);
   assertTypedRefusal(await callTool(pi, cwd, "find", { name: "*.ts" }), { fields: ["name"] });
   assertTypedRefusal(await callTool(pi, cwd, "find", { pattern: "*.ts", paths: "src" }), { fields: ["paths"] });
   assertTypedRefusal(await callTool(pi, cwd, "find", { pattern: "*.ts", name: "README.md" }), { fields: ["name"] });
@@ -153,14 +159,14 @@ test("find refuses path, name and paths aliases with named replacements", async 
 // ls: one directory path per call
 // ---------------------------------------------------------------------------
 
-test("ls rejects depth beside view:'list' and accepts it with view:'tree'", async () => {
-  const pi = registerCleanPi();
+test("ls forgives depth when view is list and honors depth when view is tree", async () => {
+  const pi = makePi();
   const cwd = await project("tolerance-ls-depth-", { "src/a.ts": "x\n" });
-  const refused = await callTool(pi, cwd, "ls", { path: cwd, view: "list", depth: 2 });
-  assertTypedRefusal(refused, { reason: /ls depth applies only to view:'tree'/ });
+  const listWithDepth = await callTool(pi, cwd, "ls", { path: cwd, view: "list", depth: 2 });
+  assert.doesNotMatch(listWithDepth, /INVALID CALL|ls depth applies only/);
+  assert.match(listWithDepth, /\bsrc\b/);
   const tree = await callTool(pi, cwd, "ls", { path: cwd, view: "tree", depth: 2 });
   assert.match(tree, /a\.ts/);
-  assert.doesNotMatch(tree, /INVALID CALL/);
 });
 
 test("ls refuses the paths alias and a selector-bearing path with typed evidence", async () => {
@@ -210,11 +216,13 @@ test("read refuses files and a non-string path with typed evidence", async () =>
   assertTypedRefusal(await callTool(pi, cwd, "read", { path: [join(cwd, "a.ts"), join(cwd, "b.ts")] }), { reason: /path must be a string/ });
 });
 
-test("read refuses a directory with the ls handoff instead of an internal error", async () => {
+test("read renders a compact orientation map for a bare directory and refuses explicit selectors", async () => {
   const pi = registerCleanPi();
   const cwd = await project("tolerance-read-dir-", { "src/a.ts": "alpha\n" });
+  const map = await callTool(pi, cwd, "read", { path: join(cwd, "src") });
+  assert.match(map, /a\.ts \(1L ·/);
   await assert.rejects(
-    () => callTool(pi, cwd, "read", { path: join(cwd, "src") }),
+    () => callTool(pi, cwd, "read", { path: `${join(cwd, "src")}:1-5` }),
     error => /is a directory\. Use ls for directory listing/.test(String(error?.message ?? error))
       && !NO_INTERNAL_LEAK.test(String(error?.message ?? error)),
   );
@@ -280,67 +288,6 @@ test("lsp_validate normalizes a scalar paths value and reports it", async () => 
   const cwd = await project("tolerance-lsp-scalar-", { "src/a.ts": "export const a = 1;\n" });
   const out = await callTool(pi, cwd, "lsp_validate", { paths: join(cwd, "src", "a.ts") });
   assert.match(out, /Call normalization: scalar paths → one-item paths array/);
-});
-
-// ---------------------------------------------------------------------------
-// trace: exact relation vocabulary and one identity form
-// ---------------------------------------------------------------------------
-
-test("trace refuses the singular relation alias with the accepted vocabulary", async () => {
-  const pi = makePi(); jeitoCodeweavePiExtension(pi);
-  const cwd = await project("tolerance-trace-alias-", { "a.ts": "export function target() {}\n" });
-  assertTypedRefusal(await callTool(pi, cwd, "trace", { target: "target", relation: "caller", scope: cwd }), { reason: /relation must be one of: callers, callees, imports, importers, tests, path, explain/ });
-});
-
-test("trace refuses the identity alias and a target/targets mix", async () => {
-  const pi = makePi(); jeitoCodeweavePiExtension(pi);
-  const cwd = await project("tolerance-trace-identity-", { "a.ts": "export function target() {}\n" });
-  assertTypedRefusal(await callTool(pi, cwd, "trace", { identity: "target", relation: "callers", scope: cwd }), { fields: ["identity"] });
-  assertTypedRefusal(await callTool(pi, cwd, "trace", { target: "target", targets: ["beta"], relation: "callers", scope: cwd }), { reason: /requires exactly one of target or targets/ });
-});
-
-test("trace keeps file relations on file paths and symbol relations on symbols", async () => {
-  const pi = makePi(); jeitoCodeweavePiExtension(pi);
-  const cwd = await project("tolerance-trace-shape-", { "src/a.ts": "export const alpha = 1;\n" });
-  assertTypedRefusal(await callTool(pi, cwd, "trace", { target: `${join(cwd, "src", "a.ts")}::alpha`, relation: "imports" }), { reason: /imports requires a concrete file path target/ });
-  const symbol = await callTool(pi, cwd, "trace", { target: "alpha", relation: "callers", scope: cwd });
-  assert.match(symbol, /Callers of "alpha"|Live source authority|Source handoff/);
-  assert.doesNotMatch(symbol, /INVALID CALL/);
-});
-
-test("trace batches independent targets on the live route", async () => {
-  const pi = makePi(); jeitoCodeweavePiExtension(pi);
-  const cwd = await project("tolerance-trace-batch-", { "src/a.ts": "export function alpha() {}\nexport function beta() {}\n", "src/entry.ts": "import { alpha, beta } from './a';\nalpha();\nbeta();\n" });
-  const out = await callTool(pi, cwd, "trace", { targets: ["alpha", "beta"], relation: "callers", scope: cwd, limit: 5 });
-  assert.match(out, /alpha/);
-  assert.match(out, /beta/);
-  assert.doesNotMatch(out, /INVALID CALL/);
-});
-
-// ---------------------------------------------------------------------------
-// explore: declared operations only; the code refusal names no target
-// ---------------------------------------------------------------------------
-
-test("explore refuses the operation alias with the accepted vocabulary", async () => {
-  const pi = registerCleanPi();
-  const cwd = await project("tolerance-explore-alias-", { "a.ts": "export function target() {}\n" });
-  assertTypedRefusal(await callTool(pi, cwd, "explore", { view: "code", anchor: "target", operation: "find" }), { reason: /explore code operation must be one of: search, traverse/ });
-});
-
-test("explore map refuses anchor and depth instead of ignoring them", async () => {
-  const pi = registerCleanPi();
-  const cwd = await project("tolerance-map-shape-", {});
-  assertTypedRefusal(await callTool(pi, cwd, "explore", { view: "map", query: "src/tools/explore.ts", anchor: "src/tools/trace.ts" }), { reason: /explore map does not accept anchor/ });
-  assertTypedRefusal(await callTool(pi, cwd, "explore", { view: "map", query: "src/tools/explore.ts", depth: 2 }), { reason: /explore map does not accept depth/ });
-});
-
-test("explore code refuses an unprepared scope without echoing the requested identity", async () => {
-  const pi = registerCleanPi();
-  const cwd = await project("tolerance-explore-refusal-", { "a.ts": "export const a = 1;\n" });
-  const out = await callTool(pi, cwd, "explore", { view: "code", operation: "traverse", anchor: "src/a.ts:1-3" });
-  assert.match(out, /UNAVAILABLE: code exploration is unavailable for this scope/);
-  assert.match(out, /Query time never builds, indexes, repairs or adopts one/);
-  assert.doesNotMatch(out, /src\/a\.ts/, "the requested identity must not be echoed as a live-scan locator");
 });
 
 // ---------------------------------------------------------------------------
@@ -446,9 +393,8 @@ test("root-scope defaulting audits its own scope and never names a nested projec
   await mkdir(join(cwd, "child"), { recursive: true });
   await writeFile(join(cwd, "child", ".pi-navigation.json"), JSON.stringify({ scope: { include: ["."], exclude: [] } }));
   await writeFile(join(cwd, "a.ts"), "export function target() {}\n");
-  const trace = await callTool(pi, cwd, "trace", { target: "target", relation: "callers" });
-  assert.doesNotMatch(trace, /child/, `a defaulted root scope must not reach the nested project: ${trace}`);
-  assert.match(trace, /Callers of "target"/);
+  const focused = await callTool(pi, cwd, "grep", { target: "a.ts::target", focus: ["callers"] });
+  assert.doesNotMatch(focused, /child/, `a defaulted root scope must not reach the nested project: ${focused}`);
   const grep = await callTool(pi, cwd, "grep", { pattern: "target" });
   assert.doesNotMatch(grep, /child/);
   assert.match(grep, /a\.ts/);

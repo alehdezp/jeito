@@ -20,6 +20,16 @@ pub fn resolve_related_files(file_path: &Path) -> Vec<PathBuf> {
 
 /// Same as `resolve_related_files` but takes pre-read content to avoid a redundant file read.
 pub fn resolve_related_files_with_content(file_path: &Path, content: &str) -> Vec<PathBuf> {
+    resolve_with_content(file_path, content, None)
+}
+
+/// The ranked path retains every positive and negative precedence probe.
+/// A missing or excluded path is not permission to inspect it outside admission.
+pub(crate) fn resolve_related_files_with_sources(file_path: &Path, content: &str, sources: &crate::search::OperationSources) -> Vec<PathBuf> {
+    resolve_with_content(file_path, content, Some(sources))
+}
+
+fn resolve_with_content(file_path: &Path, content: &str, sources: Option<&crate::search::OperationSources>) -> Vec<PathBuf> {
     let FileType::Code(lang) = detect_file_type(file_path) else {
         return Vec::new();
     };
@@ -37,10 +47,13 @@ pub fn resolve_related_files_with_content(file_path: &Path, content: &str) -> Ve
             continue;
         }
         let source = crate::lang::outline::extract_import_source(line, Some(lang));
-        if source.is_empty() || is_external(&source, lang) {
+        if source.is_empty() {
             continue;
         }
-        if let Some(path) = resolve(dir, &source, lang) {
+        if is_external(&source, lang) && lang != Lang::Python {
+            continue;
+        }
+        if let Some(path) = resolve_with_sources(dir, &source, lang, sources) {
             if !results.contains(&path) {
                 results.push(path);
             }
@@ -91,17 +104,31 @@ pub(crate) fn is_external(source: &str, lang: Lang) -> bool {
     }
 }
 
-fn resolve(dir: &Path, source: &str, lang: Lang) -> Option<PathBuf> {
+fn resolve_with_sources(dir: &Path, source: &str, lang: Lang, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     let raw = match lang {
-        Lang::Rust => resolve_rust(dir, source),
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => resolve_js(dir, source),
-        Lang::Python => resolve_python(dir, source),
-        Lang::C | Lang::Cpp => resolve_c_include(dir, source),
-        Lang::Bash => resolve_bash(dir, source),
+        Lang::Rust => resolve_rust(dir, source, sources),
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => resolve_js_with_sources(dir, source, sources),
+        Lang::Python => resolve_python(dir, source, sources),
+        Lang::C | Lang::Cpp => resolve_c_include(dir, source, sources),
+        Lang::Bash => resolve_bash(dir, source, sources),
         // Elixir, Go, Java, etc. — module-to-file mapping requires build system conventions.
         _ => None,
     };
     raw.map(|p| normalize_path(&p))
+}
+
+fn exists(path: &Path, sources: Option<&crate::search::OperationSources>) -> bool {
+    match sources {
+        Some(sources) => sources.input_exists(&normalize_path(path)),
+        None => path.exists(),
+    }
+}
+
+fn is_file(path: &Path, sources: Option<&crate::search::OperationSources>) -> bool {
+    match sources {
+        Some(sources) => sources.input_is_file(&normalize_path(path)),
+        None => path.is_file(),
+    }
 }
 
 /// Lexically collapse `.` and `..` components without touching the filesystem.
@@ -133,14 +160,14 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
 
 // --- Rust ---
 
-fn resolve_rust(dir: &Path, source: &str) -> Option<PathBuf> {
+fn resolve_rust(dir: &Path, source: &str, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     if let Some(rest) = source.strip_prefix("crate::") {
-        let src_dir = find_src_ancestor(dir)?;
-        try_rust_path(src_dir, rest)
+        let src_dir = find_src_ancestor(dir).unwrap_or(dir);
+        try_rust_path(src_dir, rest, sources)
     } else if let Some(rest) = source.strip_prefix("self::") {
-        try_rust_path(dir, rest)
+        try_rust_path(dir, rest, sources)
     } else if let Some(rest) = source.strip_prefix("super::") {
-        try_rust_path(dir.parent()?, rest)
+        try_rust_path(dir.parent()?, rest, sources)
     } else {
         None
     }
@@ -149,24 +176,24 @@ fn resolve_rust(dir: &Path, source: &str) -> Option<PathBuf> {
 /// Try progressively shorter paths until one resolves.
 /// `cache::OutlineCache` → try cache/OutlineCache.rs (no) → cache.rs (yes).
 /// `read::imports` → try read/imports.rs (yes) → stop.
-fn try_rust_path(base: &Path, rest: &str) -> Option<PathBuf> {
+fn try_rust_path(base: &Path, rest: &str, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     let segments: Vec<&str> = rest.split("::").collect();
     for len in (1..=segments.len()).rev() {
         let rel: PathBuf = segments[..len].iter().collect();
-        if let Some(found) = try_rust_module(&base.join(&rel)) {
+        if let Some(found) = try_rust_module(&base.join(&rel), sources) {
             return Some(found);
         }
     }
     None
 }
 
-fn try_rust_module(base: &Path) -> Option<PathBuf> {
+fn try_rust_module(base: &Path, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     let with_rs = base.with_extension("rs");
-    if with_rs.exists() {
+    if exists(&with_rs, sources) {
         return Some(with_rs);
     }
     let mod_rs = base.join("mod.rs");
-    if mod_rs.exists() {
+    if exists(&mod_rs, sources) {
         return Some(mod_rs);
     }
     None
@@ -184,23 +211,23 @@ fn find_src_ancestor(start: &Path) -> Option<&Path> {
 
 // --- JS/TS ---
 
-fn resolve_js(dir: &Path, source: &str) -> Option<PathBuf> {
+fn resolve_js_with_sources(dir: &Path, source: &str, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     let base = dir.join(source);
     // Try with extensions
     for ext in &[".ts", ".tsx", ".js", ".jsx"] {
         let candidate = PathBuf::from(format!("{}{ext}", base.display()));
-        if candidate.exists() {
+        if exists(&candidate, sources) {
             return Some(candidate);
         }
     }
     // Already has extension
-    if base.exists() && base.is_file() {
+    if exists(&base, sources) && is_file(&base, sources) {
         return Some(base);
     }
     // Index files
     for name in &["index.ts", "index.tsx", "index.js", "index.jsx"] {
         let candidate = base.join(name);
-        if candidate.exists() {
+        if exists(&candidate, sources) {
             return Some(candidate);
         }
     }
@@ -209,9 +236,18 @@ fn resolve_js(dir: &Path, source: &str) -> Option<PathBuf> {
 
 // --- Python ---
 
-fn resolve_python(dir: &Path, source: &str) -> Option<PathBuf> {
+fn resolve_python(dir: &Path, source: &str, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     let dots = source.bytes().take_while(|&b| b == b'.').count();
     if dots == 0 {
+        let rel = source.replace('.', "/");
+        let as_file = dir.join(format!("{rel}.py"));
+        if exists(&as_file, sources) {
+            return Some(as_file);
+        }
+        let as_pkg = dir.join(&rel).join("__init__.py");
+        if exists(&as_pkg, sources) {
+            return Some(as_pkg);
+        }
         return None;
     }
     // Each dot beyond the first goes up one directory.
@@ -223,15 +259,15 @@ fn resolve_python(dir: &Path, source: &str) -> Option<PathBuf> {
     if module_part.is_empty() {
         // Bare `from . import X`
         let init = base.join("__init__.py");
-        return if init.exists() { Some(init) } else { None };
+        return exists(&init, sources).then_some(init);
     }
     let rel = module_part.replace('.', "/");
     let as_file = base.join(format!("{rel}.py"));
-    if as_file.exists() {
+    if exists(&as_file, sources) {
         return Some(as_file);
     }
     let as_pkg = base.join(&rel).join("__init__.py");
-    if as_pkg.exists() {
+    if exists(&as_pkg, sources) {
         return Some(as_pkg);
     }
     None
@@ -239,26 +275,23 @@ fn resolve_python(dir: &Path, source: &str) -> Option<PathBuf> {
 
 // --- C/C++ ---
 
-fn resolve_c_include(dir: &Path, source: &str) -> Option<PathBuf> {
+fn resolve_c_include(dir: &Path, source: &str, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     let clean = source.trim_matches('"');
     let candidate = dir.join(clean);
-    if candidate.exists() {
-        Some(candidate)
-    } else {
-        None
-    }
+    exists(&candidate, sources).then_some(candidate)
 }
 
 // --- Bash ---
 
-fn resolve_bash(dir: &Path, source: &str) -> Option<PathBuf> {
+fn resolve_bash(dir: &Path, source: &str, sources: Option<&crate::search::OperationSources>) -> Option<PathBuf> {
     // Only resolve literal relative paths — no extension inference. A single
-    // metadata() stat avoids the exists()+is_file() two-call TOCTOU; resolution
-    // is best-effort, so a stale result only ever costs a related-file hint.
+    // metadata() stat avoids the exists()+is_file() two-call TOCTOU for ordinary
+    // hints; source-aware queries instead retain their file/non-file probe.
     let candidate = dir.join(source);
-    std::fs::metadata(&candidate)
-        .is_ok_and(|m| m.is_file())
-        .then_some(candidate)
+    match sources {
+        Some(_) => is_file(&candidate, sources).then_some(candidate),
+        None => std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()).then_some(candidate),
+    }
 }
 
 #[cfg(test)]
@@ -292,7 +325,7 @@ mod tests {
         fs::create_dir_all(root.join("temporal/utils")).unwrap();
         fs::write(root.join("temporal/utils/activityProxies.ts"), "").unwrap();
 
-        let resolved = resolve_js(&root.join("temporal/workflows"), "../utils/activityProxies")
+        let resolved = resolve_js_with_sources(&root.join("temporal/workflows"), "../utils/activityProxies", None)
             .expect("should resolve");
         let normalized = normalize_path(&resolved);
         assert_eq!(normalized, root.join("temporal/utils/activityProxies.ts"));
@@ -316,9 +349,9 @@ mod tests {
         fs::write(root.join("a/b/target.ts"), "").unwrap();
 
         let from_sibling =
-            resolve(&root.join("a/b"), "./target", Lang::TypeScript).expect("sibling");
+            resolve_with_sources(&root.join("a/b"), "./target", Lang::TypeScript, None).expect("sibling");
         let from_cousin =
-            resolve(&root.join("a/c"), "../b/target", Lang::TypeScript).expect("cousin");
+            resolve_with_sources(&root.join("a/c"), "../b/target", Lang::TypeScript, None).expect("cousin");
 
         assert_eq!(
             from_sibling, from_cousin,
@@ -349,5 +382,89 @@ mod tests {
             !is_import_line(".bashrc", Lang::Bash),
             ".bashrc must not be detected as an import line"
         );
+    }
+    #[test]
+    fn tracked_rust_precedence_detects_created_and_deleted_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let source = root.join("src/lib.rs");
+        let earlier = root.join("src/helper/helper.rs");
+        let later = root.join("src/helper.rs");
+        fs::create_dir_all(root.join("src/helper")).unwrap();
+        let content = "use crate::helper::helper;\nfn run() { helper(); }\n";
+        fs::write(&source, content).unwrap();
+        fs::write(&later, "fn helper() {}\n").unwrap();
+        let native = crate::dispatch::NativeSession::new(&root, false).unwrap();
+        let context = crate::dispatch::OperationContext::for_session(&native, crate::dispatch::ReadFormat::Plain, true);
+        let sources = crate::search::OperationSources::default();
+        assert_eq!(resolve_related_files_with_sources(&source, content, &sources), vec![later.clone()]);
+        assert!(sources.validate_retained(&context).is_ok());
+        fs::write(&earlier, "fn helper() {}\n").unwrap();
+        assert!(sources.validate_retained(&context).unwrap_err().contains("source input changed"));
+        let sources = crate::search::OperationSources::default();
+        assert_eq!(resolve_related_files_with_sources(&source, content, &sources), vec![earlier.clone()]);
+        fs::remove_file(&earlier).unwrap();
+        assert!(sources.validate_retained(&context).unwrap_err().contains("source input changed"));
+        assert_eq!(resolve_related_files_with_content(&source, content), vec![later]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_rust_import_retarget_is_not_replayed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let source = root.join("src/lib.rs");
+        let target = root.join("src/helper.rs");
+        let replacement = root.join("src/replacement.rs");
+        let content = "use crate::helper::run;\n";
+        fs::write(&source, content).unwrap();
+        fs::write(&target, "fn run() {}\n").unwrap();
+        fs::write(&replacement, "fn run() {}\n").unwrap();
+        let native = crate::dispatch::NativeSession::new(&root, false).unwrap();
+        let context = crate::dispatch::OperationContext::for_session(&native, crate::dispatch::ReadFormat::Plain, true);
+        let sources = crate::search::OperationSources::default();
+        assert_eq!(resolve_related_files_with_sources(&source, content, &sources), vec![target.clone()]);
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&replacement, &target).unwrap();
+        assert!(sources.validate_retained(&context).unwrap_err().contains("source input changed"));
+    }
+
+    #[test]
+    fn admitted_probe_excludes_private_import_but_ordinary_hints_remain() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let source = root.join("src/lib.rs");
+        let private = root.join("src/helper.rs");
+        let content = "use crate::helper::run;\n";
+        fs::write(&source, content).unwrap();
+        fs::write(&private, "fn run() { secret(); }\n").unwrap();
+        let admission = json!({"corpusAdmission":{"root":root,"files":["src/lib.rs"],
+            "policyDigest":"a".repeat(64),"policyFiles":[{"path":root.join(".pi/navigation/ignore"),"digest":null}]}});
+        let sources = crate::search::OperationSources::from_arguments(&admission, &root).unwrap();
+        assert!(resolve_related_files_with_sources(&source, content, &sources).is_empty());
+        assert!(sources.read_text(&private).is_err());
+        assert_eq!(resolve_related_files_with_content(&source, content), vec![private]);
+    }
+
+    #[test]
+    fn tracked_bash_file_probe_uses_normalized_source_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("scripts")).unwrap();
+        let source = root.join("scripts/start.sh");
+        let lib = root.join("lib.sh");
+        let content = "source ../lib.sh\n";
+        fs::write(&source, content).unwrap();
+        fs::write(&lib, "echo ok\n").unwrap();
+        let native = crate::dispatch::NativeSession::new(&root, false).unwrap();
+        let context = crate::dispatch::OperationContext::for_session(&native, crate::dispatch::ReadFormat::Plain, true);
+        let sources = crate::search::OperationSources::default();
+        assert_eq!(resolve_related_files_with_sources(&source, content, &sources), vec![lib.clone()]);
+        assert_eq!(resolve_related_files_with_content(&source, content), vec![lib.clone()]);
+        fs::remove_file(&lib).unwrap();
+        assert!(sources.validate_retained(&context).unwrap_err().contains("source input changed"));
     }
 }

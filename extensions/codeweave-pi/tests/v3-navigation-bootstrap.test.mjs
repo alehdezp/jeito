@@ -49,9 +49,9 @@ test("navigation bootstrap write-config writes safe skeleton only when explicit"
   assert.ok(result.writes.includes(".pi-navigation.json"));
   assert.ok(result.writes.includes(".pi/navigation/state.json"));
   const config = JSON.parse(await readFile(join(root, ".pi-navigation.json"), "utf8"));
-  assert.equal(config.architecture.enabled, false);
+  assert.equal("architecture" in config, false, "bootstrap must not invent Core consent");
   assert.equal(config.docs.enabled, false);
-  assert.equal(config.graph.enabled, false);
+  assert.equal("graph" in config, false);
   assert.equal(existsSync(join(root, "node_modules")), false);
   assert.equal(existsSync(join(root, "graphify-out")), false);
 });
@@ -64,16 +64,15 @@ test("navigation bootstrap reports provider env var names without secret values"
       allowCloud: true,
       allowLLM: true,
       allowEmbeddings: true,
-      defaultLLMProvider: "openai",
-      defaultEmbeddingProvider: "openai",
+      defaultEmbeddingProvider: "voyage",
     },
   }));
 
-  const result = await bootstrapNavigation(["--path", root, "--config", configPath, "--dry-run"], { env: { PATH: "", CRG_PYTHON: "/missing/python", OPENAI_API_KEY: SECRET } });
+  const result = await bootstrapNavigation(["--path", root, "--config", configPath, "--dry-run"], { env: { PATH: "", CRG_PYTHON: "/missing/python", VOYAGE_API_KEY: SECRET } });
   const rendered = JSON.stringify(result);
 
-  assert.equal(result.global_config.providers.length, 2);
-  assert.ok(result.global_config.providers.every(item => item.required_env.includes("OPENAI_API_KEY")));
+  assert.equal(result.global_config.providers.length, 1);
+  assert.deepEqual(result.global_config.providers[0].required_env, ["VOYAGE_API_KEY"]);
   assert.equal(rendered.includes(SECRET), false);
 });
 

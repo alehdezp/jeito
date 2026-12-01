@@ -1,33 +1,60 @@
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative } from "node:path";
+import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, relative } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { diffArrays } from "diff";
 import { withLocalFileMutationQueues } from "./mutation-queue.ts";
-import { renderSimpleDiff, firstChangedLine } from "./diff-renderer.ts";
 import { displayPath, resolvePath, canonicalMutationPath } from "./path-resolve.ts";
 import { type ConcreteHunk, type Hunk, parsePatch, type PatchSection, type PatchSectionFailure } from "./patch-parser.ts";
-import { repairConcreteHunks } from "./edit-repair.ts";
-import { applyTargetIslands, compileTarget, compileTextTarget, serializeTargetIsland, targetIslandToHunk, type TargetIsland } from "./edit-target.ts";
-import { parseRetryCommand, recordNoChangeAttempt, replaceRetryCapsule, resetNoChangeAttempts, resolveRetryCommand, type StoredRetryResidual } from "./edit-retry.ts";
-import { formatHeader, formatNumberedLines } from "./read-renderer.ts";
+import { delimiterImbalance, isStructuralBoundary, repairConcreteHunks } from "./edit-repair.ts";
+import { applyTargetIslands, compileTarget, compileTextTarget, targetIslandToHunk, type TargetIsland } from "./edit-target.ts";
+import { recordNoChangeAttempt, resetNoChangeAttempts } from "./edit-retry.ts";
+import { formatHeader } from "./read-renderer.ts";
 import { computeDigest, computeTag, type Snapshot, type SnapshotBlock, snapshots } from "./snapshot-store.ts";
-import { assertTextLike, detectLineEnding, joinLogicalLines, normalizeForSnapshot, normalizeToLF, restoreLineEndings, splitLogicalLines, stripBom } from "./text-normalize.ts";
-import { validateLspPaths, type LspValidationResult } from "./lsp-validation.ts";
-import { validateLandedSyntax, type SyntaxDiagnosticsResolver } from "./syntax-validation.ts";
-import { isUpdatedFieldEligiblePath, stampUpdatedField, type MarkdownStamp } from "./updated-field-stamp.ts";
-
-const SEEN_LINE_REVEAL_CAP = 40;
-const SEEN_LINE_REVEAL_MAX_COLUMNS = 512;
+import { extractBlockSymbolInfo, matchSymbolInBlocks, resolveStructuralBlocks, structuralLanguage, type SyntaxDiagnostic } from "./structural-block-resolver.ts";
+import { assertTextLike, detectLineEnding, joinLogicalLines, normalizeToLF, restoreLineEndings, splitLogicalLines, stripBom } from "./text-normalize.ts";
+import { isWarm, primaryServerId, syncWarmDocuments, type LspDiagnostic } from "./lsp-client.ts";
+import { peekWarmDiagnostics, queryWarmCodeActions, validateLspPaths, type LspFileResult, type LspValidationResult } from "./lsp-validation.ts";
+import { callAnalysisNavigation } from "./pi-nav-native.ts";
+import { areCompatibleCodeLanguages, CODE_EDGE_EXTS, findDirectImportersFast } from "./edges-footer.ts";
+import { detectProjectRoot } from "./project-root.ts";
+import { changedOutputRange, diffSyntaxDiagnostics, resolveCachedSyntaxDiagnostics, validateLandedSyntax, type SyntaxDiagnosticsResolver, type SyntaxValidationNote } from "./syntax-validation.ts";
+import { referenceTokenCount } from "./harness-result.ts";
+import { composeMutationText, fits, withTextBudgetNote, MUTATION_REPLY_TOKENS, MUTATION_WARNING } from "./write-core.ts";
+import { capturedBytes, capturedDelta, displayRows, fitMutationDetails, mutationConfirmation, reserveMutationResult, boundedReason, shiftRows, type MutationResult, type MutationFile, type MutationDetails, type MutationDelta, type PhysicalEffect, type MutationConfirmation } from "./mutation-result.ts";
+import { computeInlineEditGuardrailNotes } from "./edit-guardrails.ts";
+import { invalidateSeenFileAcrossSessions } from "./session-seen-ledger.ts";
+const WARM_LSP_DEADLINE_MS = 500;
+const QUICKFIX_DEADLINE_MS = 250;
+const IMPACT_HINT_DEADLINE_MS = 120;
+const GIT_COCHANGE_TTL_MS = 60_000;
+const MISMATCH_WINDOW_RADIUS = 5;
+const MISMATCH_MAX_LINES = 24;
+const MISMATCH_MAX_COLS = 160;
 const execFileP = promisify(execFile);
 const extendedAttributePresence = new Map<string, boolean>();
-type LspValidator = (input: { cwd: string; paths: string[]; root?: string; signal?: AbortSignal }) => Promise<LspValidationResult>;
+const gitCochangeCache = new Map<string, { at: number; pairs: Map<string, Map<string, number>> }>();
+const CODE_IMPACT_EXTS = CODE_EDGE_EXTS;
 
+const EXPORTED_DECLARATION_RE = new RegExp(
+  [
+    "^\\s*export\\s+(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|const|let|var|enum)\\b",
+    "^\\s*pub(?:\\s*\\([^)]*\\))?\\s+(?:async\\s+)?(?:unsafe\\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\\b",
+    "^(?:async\\s+)?def\\s+",
+    "^func\\s+(?:\\([^)]+\\)\\s*)?[A-Z]\\w*",
+    "^type\\s+[A-Z]\\w*\\b",
+  ].join("|"),
+);
+
+type LspValidator = (input: { cwd: string; paths: string[]; root?: string; signal?: AbortSignal; deadlineMs?: number }) => Promise<LspValidationResult>;
+type BeforeDiagnosticsPeeker = (cwd: string, filePaths: string[]) => Promise<Map<string, LspDiagnostic[]>>;
+type QuickfixQuery = (cwd: string, filePath: string, range: LspDiagnostic["range"], diagnostics: LspDiagnostic[], deadlineMs?: number) => Promise<string | undefined>;
+type ImpactHintComputer = (cwd: string, filePath: string, display: string, signal?: AbortSignal, options?: { exportedChanged?: boolean }) => Promise<string | undefined>;
 export type ChangeOutcome =
   | { status: "accepted"; island: TargetIsland; hunk: ConcreteHunk }
   | { status: "repaired"; island: TargetIsland; hunk: ConcreteHunk; warning: string }
   | { status: "skipped"; reason: "no_change"; operationLine: number }
-  | { status: "held"; reason: "unseen" | "stale"; island: TargetIsland; residual: string; detail?: string }
   | { status: "rejected"; reason: "bounds" | "conflict" | "repair_ambiguous"; operationLine: number; island?: TargetIsland; detail: string };
 
 interface PreparedSection {
@@ -40,20 +67,24 @@ interface PreparedSection {
   destinationDisplay?: string;
   beforeNormalized: string;
   beforeRaw: string;
+  beforeBytes: Buffer;
+  finalBytes?: Buffer;
+  /** Encoded-final text (bytes decoded, BOM/line-ending convention of
+   * afterNormalized): the single owner for snapshots, hashes and delivered
+   * rows. Equals afterNormalized except where Node replaced lone surrogates. */
+  finalText?: string;
+  effect?: PhysicalEffect;
+  confirmation?: MutationConfirmation;
+  failure?: { phase: string; reason: string };
   beforeDigest: string;
   sourceIdentity: string;
   afterNormalized: string;
-  beforeSeenLines: Set<number>;
   beforeBlocks?: SnapshotBlock[];
-  afterSeenLines: Set<number>;
   afterBlocks?: SnapshotBlock[];
-  resolvedHunks?: ConcreteHunk[];
+  resolvedTargets?: TargetIsland[];
   warnings: string[];
   bom: string;
   lineEnding: "\n" | "\r\n";
-  firstChanged?: number;
-  metadataInsertion?: MarkdownStamp["insertion"];
-  metadataTime?: Date;
   mode: number;
   sessionKey: string;
   outcomes: ChangeOutcome[];
@@ -69,44 +100,226 @@ interface StagedSection {
   preserveBackup?: boolean;
 }
 
-export interface RetryResidual {
-  path: string;
-  operationLine: number;
-  reason: "unseen" | "stale";
-  input: string;
-}
-
 export interface FileOutcome {
   path: string;
   status: "landed" | "skipped" | "failed" | "cancelled";
   operation?: "edit" | "delete" | "move";
   changes: ChangeOutcome[];
   message?: string;
+  item?: PreparedSection;
 }
 
-export interface ApplyPatchResult {
-  text: string;
-  details: {
-    status: "success" | "partial" | "error";
-    files: FileOutcome[];
-    changedPaths: string[];
-    refreshPaths: string[];
-    residuals: RetryResidual[];
-    cancelled?: boolean;
-  };
-}
+export type ApplyPatchResult = MutationResult;
 
 interface SectionApplyFailure { path: string; text: string }
 
-export type RecoverEditAuthority = (canonicalPath: string, text: string) => Iterable<number> | undefined;
+export type RecoverEditAuthority = (canonicalPath: string, text: string) => { lines: Iterable<number>; blocks?: SnapshotBlock[] } | undefined;
 
-export async function applyPatch(params: { cwd: string; patch: string; signal?: AbortSignal; sessionId?: string; retryInvocation?: boolean; carriedResiduals?: StoredRetryResidual[]; syntaxResolver?: SyntaxDiagnosticsResolver; lspValidator?: LspValidator; recoverAuthority?: RecoverEditAuthority }): Promise<ApplyPatchResult> {
-  const sessionId = params.sessionId ?? params.cwd;
-  const retryCommand = parseRetryCommand(params.patch);
-  if (retryCommand) {
-    const resolved = resolveRetryCommand(sessionId, retryCommand);
-    return applyPatch({ ...params, patch: resolved.input, sessionId, retryInvocation: true, carriedResiduals: resolved.remaining });
+export interface DryRunPreparedFile {
+  canonicalPath: string;
+  absolutePath: string;
+  display: string;
+  operation: "edit" | "delete" | "move";
+  destinationPath?: string;
+  destinationDisplay?: string;
+  beforeHash: string;
+  beforeDigest: string;
+  beforeBytes: Buffer;
+  beforeNormalized: string;
+  afterNormalized: string;
+  finalText: string;
+  finalBytes: Buffer;
+  touchedRanges: Array<[number, number]>;
+  syntaxOk: boolean;
+  syntaxMessage?: string;
+  syntaxNewErrorCount: number;
+}
+
+export interface PreparePatchDryRunResult {
+  ok: boolean;
+  files: DryRunPreparedFile[];
+  failures: Array<{ path: string; message: string }>;
+  syntaxErrors: Array<{ path: string; message: string; newErrors: number }>;
+}
+
+function touchedLineRangesFromOutcomes(outcomes: ChangeOutcome[], beforeText: string, afterText: string): Array<[number, number]> {
+  const shift = editShift(acceptedTargets(outcomes));
+  const ranges: Array<[number, number]> = [];
+  for (const writtenGroup of shift.written) {
+    for (const r of writtenGroup) {
+      if (r.start >= 1 && r.end >= r.start) ranges.push([r.start, r.end]);
+    }
   }
+  if (ranges.length === 0 && beforeText !== afterText) {
+    const changed = changedOutputRange(beforeText, afterText);
+    if (changed.start >= 1 && changed.end >= changed.start) {
+      ranges.push([changed.start, changed.end]);
+    }
+  }
+  return ranges;
+}
+
+export async function formatPostEditSymbolSpanMap(
+  canonicalPath: string,
+  afterText: string,
+  touchedRanges: Array<[number, number]>,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (signal?.aborted || !structuralLanguage(canonicalPath)) return undefined;
+  const ext = extname(canonicalPath).toLowerCase();
+  if (ext === ".md" || ext === ".mdx" || ext === ".markdown") return undefined;
+  const resolved = await resolveStructuralBlocks({ path: canonicalPath, text: afterText, timeoutMs: 800, signal }).catch(() => undefined);
+  const { lines } = splitLogicalLines(afterText);
+  const infos = extractBlockSymbolInfo(resolved?.blocks ?? [], lines);
+  const symbols = infos.length > 0 ? infos : matchSymbolInBlocks("", resolved?.blocks ?? [], lines, canonicalPath).available;
+  if (symbols.length === 0) return undefined;
+
+  const distanceToTouched = (start: number, end: number): number => {
+    if (touchedRanges.length === 0) return start;
+    let best = Number.POSITIVE_INFINITY;
+    for (const [a, b] of touchedRanges) {
+      if (start <= b && end >= a) return 0;
+      const d = end < a ? a - end : start - b;
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  const seen = new Set<string>();
+  const deduped = symbols.filter(info => {
+    const key = `${info.qualifiedName}@${info.block.start}:${info.block.end}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const picked = [...deduped]
+    .sort((a, b) =>
+      distanceToTouched(a.block.start, a.block.end) - distanceToTouched(b.block.start, b.block.end)
+      || a.block.start - b.block.start,
+    )
+    .slice(0, 10)
+    .sort((a, b) => a.block.start - b.block.start || a.block.end - b.block.end);
+  if (picked.length === 0) return undefined;
+  return `[Symbols: ${picked.map(info => `${info.qualifiedName} ${info.block.start}..${info.block.end}`).join(" · ")}]`;
+}
+
+export async function preparePatchDryRun(params: {
+  cwd: string;
+  patch: string;
+  signal?: AbortSignal;
+  syntaxResolver?: SyntaxDiagnosticsResolver;
+  recoverAuthority?: RecoverEditAuthority;
+}): Promise<PreparePatchDryRunResult> {
+  let parsed;
+  try {
+    parsed = parsePatch(params.patch);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      files: [],
+      failures: [{ path: "(patch)", message: `Edit rejected: syntax_error; no files were written.\n${message}` }],
+      syntaxErrors: [],
+    };
+  }
+  let prepared: PreparedSection[] = [];
+  const sectionFailures: SectionApplyFailure[] = parsed.failures.map(failure => ({ path: failure.path, text: renderParsedSectionFailure(failure) }));
+  for (const section of parsed.sections) {
+    try {
+      prepared.push(await prepareSection(params.cwd, section, params.signal, params.recoverAuthority, params.syntaxResolver));
+    } catch (error) {
+      sectionFailures.push({ path: section.path, text: sectionFailureText(section.headerLine, error instanceof Error ? error.message : String(error)) });
+    }
+  }
+  prepared = combinePreparedSections(prepared, sectionFailures);
+  try {
+    assertUniqueMutationPaths(prepared);
+  } catch (error) {
+    sectionFailures.push({ path: "(conflict)", message: error instanceof Error ? error.message : String(error) } as any);
+    return {
+      ok: false,
+      files: [],
+      failures: sectionFailures.map(f => ({ path: f.path, message: (f as any).message ?? f.text })),
+      syntaxErrors: [],
+    };
+  }
+  const files: DryRunPreparedFile[] = [];
+  const syntaxErrors: Array<{ path: string; message: string; newErrors: number }> = [];
+  for (const item of prepared) {
+    const afterText = item.operation === "move" ? item.beforeNormalized : item.afterNormalized;
+    const persisted = item.operation === "delete"
+      ? ""
+      : `${item.bom}${item.lineEnding === "\r\n" ? afterText.replace(/\n/g, "\r\n") : afterText}`;
+    const finalBytes = item.operation === "delete" ? Buffer.alloc(0) : Buffer.from(persisted, "utf8");
+    const touchedRanges = item.operation === "edit"
+      ? touchedLineRangesFromOutcomes(item.outcomes, item.beforeNormalized, afterText)
+      : [];
+    let syntaxOk = true;
+    let syntaxMessage: string | undefined;
+    let syntaxNewErrorCount = 0;
+    if (item.operation === "edit" && item.beforeNormalized !== item.afterNormalized && !item.section.allowSyntax) {
+      const gate = await validateLandedSyntax({
+        path: item.canonicalPath,
+        before: item.beforeNormalized,
+        after: item.afterNormalized,
+        signal: params.signal,
+        resolveDiagnostics: params.syntaxResolver,
+        mode: "refuse",
+      });
+      if (gate?.status === "worsened") {
+        syntaxOk = false;
+        syntaxNewErrorCount = gate.newlyIntroduced ?? Math.max(1, gate.diagnostics.length);
+        syntaxMessage = gate.text;
+        syntaxErrors.push({ path: item.display, message: gate.text, newErrors: syntaxNewErrorCount });
+      }
+    }
+    files.push({
+      canonicalPath: item.canonicalPath,
+      absolutePath: item.absolutePath,
+      display: item.display,
+      operation: item.operation,
+      ...(item.destinationPath ? { destinationPath: item.destinationPath } : {}),
+      ...(item.destinationDisplay ? { destinationDisplay: item.destinationDisplay } : {}),
+      beforeHash: computeTag(item.beforeNormalized),
+      beforeDigest: item.beforeDigest,
+      beforeBytes: item.beforeBytes,
+      beforeNormalized: item.beforeNormalized,
+      afterNormalized: afterText,
+      finalText: afterText,
+      finalBytes,
+      touchedRanges,
+      syntaxOk,
+      ...(syntaxMessage ? { syntaxMessage } : {}),
+      syntaxNewErrorCount,
+    });
+  }
+  return {
+    ok: sectionFailures.length === 0 && syntaxErrors.length === 0,
+    files,
+    failures: sectionFailures.map(f => ({ path: f.path, message: f.text })),
+    syntaxErrors,
+  };
+}
+export function isLspWarmForPath(cwd: string, filePath: string): boolean {
+  const serverId = primaryServerId(filePath);
+  if (!serverId) return false;
+  return isWarm(dirname(filePath), serverId) || isWarm(cwd, serverId);
+}
+
+export async function applyPatch(params: {
+  cwd: string;
+  patch: string;
+  signal?: AbortSignal;
+  sessionId?: string;
+  syntaxResolver?: SyntaxDiagnosticsResolver;
+  lspValidator?: LspValidator;
+  isLspWarm?: (cwd: string, filePath: string) => boolean;
+  peekBeforeDiagnostics?: BeforeDiagnosticsPeeker;
+  queryQuickfix?: QuickfixQuery;
+  computeImpactHint?: ImpactHintComputer;
+  recoverAuthority?: RecoverEditAuthority;
+}): Promise<ApplyPatchResult> {
+  const isWarmFn = params.isLspWarm ?? isLspWarmForPath;
   let parsed;
   try {
     parsed = parsePatch(params.patch);
@@ -119,47 +332,198 @@ export async function applyPatch(params: { cwd: string; patch: string; signal?: 
   const sectionFailures: SectionApplyFailure[] = parsed.failures.map(failure => ({ path: failure.path, text: renderParsedSectionFailure(failure) }));
   for (const section of parsed.sections) {
     try {
-      prepared.push(await prepareSection(params.cwd, section, params.recoverAuthority));
+      prepared.push(await prepareSection(params.cwd, section, params.signal, params.recoverAuthority, params.syntaxResolver));
     } catch (error) {
-      sectionFailures.push({ path: section.path, text: `Rejected section for ${section.path} at input line ${section.headerLine}: ${error instanceof Error ? error.message : String(error)}` });
+      sectionFailures.push({ path: section.path, text: sectionFailureText(section.headerLine, error instanceof Error ? error.message : String(error)) });
     }
   }
   prepared = combinePreparedSections(prepared, sectionFailures);
+  reserveEditReceipt(prepared, sectionFailures, params.cwd, isWarmFn);
   assertUniqueMutationPaths(prepared);
 
   const actionable = prepared.filter(item => item.operation !== "edit" || item.beforeNormalized !== item.afterNormalized);
   const unchanged = prepared.filter(item => item.operation === "edit" && item.beforeNormalized === item.afterNormalized);
+  const fileOutcomes: FileOutcome[] = [];
+  const keptUnchanged: PreparedSection[] = [];
   for (const item of unchanged) {
     if (item.outcomes.length > 0 && item.outcomes.every(outcome => outcome.status === "skipped")) {
       const attempts = recordNoChangeAttempt(item.sessionKey, item.canonicalPath);
-      if (attempts >= 3) throw new Error(`Edit rejected: repeated_no_change; ${item.display} already matches the requested target. Stop retrying the same operation and use the fresh source coordinates if another change is needed.\nNo files were written.`);
+      if (attempts >= 3) {
+        fileOutcomes.push({
+          path: item.display,
+          status: "failed",
+          operation: item.operation,
+          changes: item.outcomes,
+          message: sectionFailureText(
+            item.section.headerLine,
+            `Edit rejected: repeated_no_change; ${item.display} already matches the requested target. Stop retrying the same operation and use the fresh source coordinates if another change is needed.`,
+          ),
+          item,
+        });
+        continue;
+      }
     }
+    keptUnchanged.push(item);
+    fileOutcomes.push({ path: item.display, status: "skipped", operation: item.operation, changes: item.outcomes, item });
   }
-
-  const fileOutcomes: FileOutcome[] = unchanged.map(item => ({ path: item.display, status: "skipped", operation: item.operation, changes: item.outcomes }));
   fileOutcomes.push(...sectionFailures.map(failure => ({ path: failure.path, status: "failed" as const, changes: [], message: failure.text })));
-  const textParts = [...unchanged.map(renderUnchangedResult), ...sectionFailures.map(failure => failure.text)];
+  const previews: { item: PreparedSection; text: string }[] = [];
+  const syntaxRefusalParts: string[] = [];
+  const validationParts: string[] = [];
+  const validationRows: string[] = [];
   const changedPaths: string[] = [];
   let cancelled = false;
 
+  // Capture warm pre-edit diagnostics BEFORE writing to disk (0 ms when cold; <= 150 ms when warm),
+  // plus up to 3 warm 1-hop prod importers when an exported declaration changes (Wave E1).
+  let beforeDiagsByPath = new Map<string, LspDiagnostic[]>();
+  const warmImportersByEditedPath = new Map<string, string[]>();
+  if (actionable.length > 0 && !params.signal?.aborted) {
+    const beforeContentByPath = new Map<string, string>();
+    const warmBeforePaths: string[] = [];
+    const seenWarmBefore = new Set<string>();
+    const pushWarmPath = (p: string) => {
+      if (!seenWarmBefore.has(p)) {
+        seenWarmBefore.add(p);
+        warmBeforePaths.push(p);
+      }
+    };
+    for (const item of actionable) {
+      if (item.operation === "delete") continue;
+      const targetPath = item.destinationPath ?? item.absolutePath;
+      if (!isWarmFn(params.cwd, targetPath)) continue;
+      if (!beforeContentByPath.has(targetPath)) {
+        beforeContentByPath.set(targetPath, item.beforeNormalized);
+        pushWarmPath(targetPath);
+      }
+      if (
+        item.operation === "edit"
+        && CODE_IMPACT_EXTS.has(extname(targetPath).toLowerCase())
+        && didEditTouchExportedDeclaration(item.beforeNormalized, item.afterNormalized, item.outcomes)
+      ) {
+        try {
+          const projectRoot = detectProjectRoot(targetPath).root;
+          const importers = findDirectImportersFast(params.cwd, targetPath, projectRoot, { deadlineMs: 20 });
+          const warmImporters: string[] = [];
+          for (const rel of importers) {
+            const abs = resolve(params.cwd, rel);
+            if (abs === targetPath) continue;
+            if (!isWarmFn(params.cwd, abs)) continue;
+            warmImporters.push(abs);
+            pushWarmPath(abs);
+            if (warmImporters.length >= 3) break;
+          }
+          if (warmImporters.length > 0) {
+            warmImportersByEditedPath.set(targetPath, warmImporters);
+          }
+        } catch {}
+      }
+    }
+    if (warmBeforePaths.length > 0) {
+      const peeker = params.peekBeforeDiagnostics
+        ?? ((cwd: string, filePaths: string[]) => peekWarmDiagnostics(cwd, filePaths, {
+          isLspWarm: isWarmFn,
+          signal: params.signal,
+          contentByPath: beforeContentByPath,
+        }));
+      beforeDiagsByPath = await peeker(params.cwd, warmBeforePaths).catch(() => new Map<string, LspDiagnostic[]>());
+    }
+  }
   if (actionable.length > 0) {
     await withLocalFileMutationQueues(mutationPaths(actionable), async () => {
       const staged: StagedSection[] = [];
+      const preCheckedSyntax = new Map<PreparedSection, { note?: SyntaxValidationNote; afterText: string }>();
       if (!params.signal?.aborted) {
         for (const item of actionable) {
           try {
             await revalidatePrepared([item], "before staging");
+            const allowBrokenSyntax = Boolean(item.section.allowSyntax) || process.env.JEITO_ALLOW_BROKEN_SYNTAX === "1";
+            if (item.operation === "edit" && !allowBrokenSyntax) {
+              let gate: SyntaxValidationNote | undefined;
+              let gateThrew = false;
+              try {
+                gate = await validateLandedSyntax({
+                  path: item.destinationPath ?? item.absolutePath,
+                  before: item.beforeNormalized,
+                  after: item.afterNormalized,
+                  signal: params.signal,
+                  resolveDiagnostics: params.syntaxResolver,
+                  mode: "gate",
+                });
+              } catch {
+                gateThrew = true;
+              }
+              if (!gateThrew) {
+                preCheckedSyntax.set(item, { note: gate, afterText: item.afterNormalized });
+              }
+              if (gate?.status === "worsened") {
+                item.effect = "not-landed";
+                item.confirmation = mutationConfirmation();
+                item.confirmation.syntax = "worsened";
+                item.failure = { phase: "syntax_guard", reason: "syntax_regression_refused" };
+                const isolation = await isolateSyntaxCulprits(item, gate, params.syntaxResolver, params.signal);
+                const refusal = renderSyntaxRefusalDetails(item, gate, isolation);
+                fileOutcomes.push({
+                  path: item.display,
+                  status: "failed",
+                  operation: item.operation,
+                  changes: item.outcomes,
+                  message: refusal.summary,
+                  item,
+                });
+                syntaxRefusalParts.push(refusal.detail);
+                continue;
+              }
+            }
             staged.push(...await stagePrepared([item]));
           } catch (error) {
-            fileOutcomes.push({ path: item.display, status: "failed", operation: item.operation, changes: item.outcomes, message: error instanceof Error ? error.message : String(error) });
+            item.failure ??= { phase: "preparation", reason: "preparation_failed" };
+            fileOutcomes.push({ path: item.display, status: "failed", operation: item.operation, changes: item.outcomes, message: error instanceof Error ? error.message : String(error), item });
           }
         }
       }
       if (params.signal?.aborted) {
         cancelled = true;
         await cleanupStaged(staged);
-        for (const item of actionable.filter(candidate => !fileOutcomes.some(outcome => outcome.path === candidate.display))) {
-          fileOutcomes.push({ path: item.display, status: "cancelled", operation: item.operation, changes: item.outcomes, message: "Cancelled before file landing." });
+        for (const item of actionable.filter(candidate => !fileOutcomes.some(outcome => outcome.item === candidate))) {
+          fileOutcomes.push({ path: item.display, status: "cancelled", operation: item.operation, changes: item.outcomes, message: "Cancelled before file landing.", item });
+        }
+        return;
+      }
+      const allowPartial = parsed.allowPartial === true;
+      const isMultiSectionBatch = (parsed.sections.length + parsed.failures.length) > 1;
+      const batchHasFailure =
+        sectionFailures.length > 0
+        || syntaxRefusalParts.length > 0
+        || fileOutcomes.some(outcome => outcome.status === "failed")
+        || (isMultiSectionBatch && actionable.some(item => item.outcomes.some(change => change.status === "rejected")));
+      if (batchHasFailure && !allowPartial && staged.length > 0) {
+        await cleanupStaged(staged);
+        for (const entry of staged) {
+          entry.item.effect = "not-landed";
+          entry.item.confirmation = mutationConfirmation();
+          const hasOwnRejectedHunk = entry.item.outcomes.some(change => change.status === "rejected");
+          if (hasOwnRejectedHunk) {
+            entry.item.failure = { phase: "preflight", reason: "hunk_rejected" };
+            fileOutcomes.push({
+              path: entry.item.display,
+              status: "failed",
+              operation: entry.item.operation,
+              changes: entry.item.outcomes,
+              message: "hunk_rejected (atomic batch aborted; disk untouched)",
+              item: entry.item,
+            });
+          } else {
+            entry.item.failure = { phase: "atomic_batch", reason: "aborted_atomic" };
+            fileOutcomes.push({
+              path: entry.item.display,
+              status: "cancelled",
+              operation: entry.item.operation,
+              changes: entry.item.outcomes,
+              message: "aborted_atomic (hunks valid — ready to re-submit once failing section is fixed)",
+              item: entry.item,
+            });
+          }
         }
         return;
       }
@@ -167,28 +531,54 @@ export async function applyPatch(params: { cwd: string; patch: string; signal?: 
         const entry = staged[index]!;
         if (params.signal?.aborted) {
           cancelled = true;
-          for (const remaining of staged.slice(index)) fileOutcomes.push({ path: remaining.item.display, status: "cancelled", operation: remaining.item.operation, changes: remaining.item.outcomes, message: "Cancelled before this file landed." });
+          for (const remaining of staged.slice(index)) fileOutcomes.push({ path: remaining.item.display, status: "cancelled", operation: remaining.item.operation, changes: remaining.item.outcomes, message: "Cancelled before this file landed.", item: remaining.item });
           await cleanupStaged(staged.slice(index));
           break;
         }
         try {
           await revalidatePrepared([entry.item], "after staging");
-          textParts.unshift(await commitStaged([entry]));
+          const committed = await commitStaged([entry], params.signal);
+          previews.push({ item: entry.item, text: committed });
           changedPaths.push(...landedPaths(entry.item));
+          fileOutcomes.push({
+            path: entry.item.display,
+            status: "landed",
+            operation: entry.item.operation,
+            changes: entry.item.outcomes,
+            item: entry.item,
+            ...(entry.item.confirmation?.snapshot === "unconfirmed"
+              ? { message: "post_commit_snapshot_unconfirmed" }
+              : entry.item.confirmation?.presentation === "unconfirmed"
+                ? { message: "post_commit_presentation_unconfirmed" }
+                : {}),
+          });
           if (entry.item.operation !== "delete") {
-            const syntaxPath = entry.item.destinationPath ?? entry.item.absolutePath;
-            const syntax = await validateLandedSyntax({
-              path: syntaxPath,
-              before: entry.item.operation === "move" ? entry.item.afterNormalized : entry.item.beforeNormalized,
-              after: entry.item.afterNormalized,
-              signal: params.signal,
-              resolveDiagnostics: params.syntaxResolver,
-            });
-            if (syntax) textParts.push(syntax.text);
+            try {
+              const finalAfter = entry.item.finalText ?? entry.item.afterNormalized;
+              const cachedPreCheck = preCheckedSyntax.get(entry.item);
+              const syntax = cachedPreCheck && cachedPreCheck.afterText === finalAfter
+                ? cachedPreCheck.note
+                : await validateLandedSyntax({
+                    path: entry.item.destinationPath ?? entry.item.absolutePath,
+                    before: entry.item.operation === "move" ? entry.item.afterNormalized : entry.item.beforeNormalized,
+                    after: finalAfter,
+                    signal: params.signal,
+                    resolveDiagnostics: params.syntaxResolver,
+                  });
+              entry.item.confirmation!.syntax = syntax?.status ?? "unavailable";
+              if (syntax) {
+                const [summary, ...diagnostics] = syntax.text.split("\n");
+                validationRows.push(summary!);
+                if (diagnostics.length) validationParts.push(diagnostics.join("\n"));
+              }
+            } catch {
+              entry.item.confirmation!.syntax = "unconfirmed";
+              validationRows.push(`Syntax ${entry.item.display}: threw after landing; diagnostics unavailable (phase=post-land, category=syntax_validation).`);
+            }
           }
-          fileOutcomes.push({ path: entry.item.display, status: "landed", operation: entry.item.operation, changes: entry.item.outcomes });
         } catch (error) {
-          fileOutcomes.push({ path: entry.item.display, status: "failed", operation: entry.item.operation, changes: entry.item.outcomes, message: error instanceof Error ? error.message : String(error) });
+          entry.item.failure ??= { phase: "precommit", reason: "revalidation_failed" };
+          fileOutcomes.push({ path: entry.item.display, status: "failed", operation: entry.item.operation, changes: entry.item.outcomes, message: error instanceof Error ? error.message : String(error), item: entry.item });
         } finally {
           await cleanupStaged([entry]);
         }
@@ -196,95 +586,1279 @@ export async function applyPatch(params: { cwd: string; patch: string; signal?: 
     });
   }
 
+  const quickfixFn: QuickfixQuery = params.queryQuickfix
+    ?? ((cwd, filePath, range, diagnostics, deadlineMs) => queryWarmCodeActions(cwd, filePath, range, diagnostics, deadlineMs, params.signal));
+
+  // Multi-file LSP batch sync: notify warm language servers of ALL landed files in the batch
+  // BEFORE querying per-file diagnostics so cross-file signature changes resolve atomically.
+  if (!params.signal?.aborted) {
+    const landedForLsp = prepared.filter(item =>
+      fileOutcomes.some(file => file.item === item && file.status === "landed")
+      && isWarmFn(params.cwd, item.destinationPath ?? item.absolutePath),
+    );
+    if (landedForLsp.length > 1) {
+      const batchDocs = await Promise.all(landedForLsp.map(async item => {
+        const filePath = item.destinationPath ?? item.absolutePath;
+        if (item.operation === "delete") return { filePath, content: null as string | null };
+        const fallback = item.operation === "move" ? item.beforeNormalized : (item.finalText ?? item.afterNormalized);
+        const content = await readFile(filePath, "utf8").catch(() => fallback);
+        return { filePath, content };
+      }));
+      await syncWarmDocuments(params.cwd, batchDocs, { signal: params.signal }).catch(() => {});
+    }
+  }
+
+  // Explicit CHECK LSP: full cold-start + validation up to default deadline (30s).
   const lspRequested = prepared.filter(item => item.section.checkLsp);
   if (lspRequested.length > 0) {
-    const landed = lspRequested.filter(item => fileOutcomes.some(file => file.path === item.display && file.status === "landed"));
-    if (landed.length === 0) textParts.push("LSP validation skipped: CHECK LSP was requested, but no corresponding file landed.");
-    else {
-      const lsp = await (params.lspValidator ?? validateLspPaths)({ cwd: params.cwd, root: params.cwd, paths: [...new Set(landed.map(item => item.destinationPath ?? item.absolutePath))], signal: params.signal });
-      textParts.push(lsp.text);
-    }
-  }
-
-  const hasAttention = cancelled || fileOutcomes.some(file => file.status === "failed" || file.status === "cancelled" || file.changes.some(change => change.status === "held" || change.status === "rejected"));
-  for (const file of fileOutcomes) if (file.message && !textParts.includes(file.message)) textParts.push(file.message);
-  const residuals = [...(params.carriedResiduals ?? []), ...buildRetryResiduals(prepared, fileOutcomes)];
-  const capsule = replaceRetryCapsule(sessionId, residuals);
-  if (residuals.length > 0 && capsule.ok) textParts.push(renderRetryResiduals(residuals));
-  else if (!capsule.ok) textParts.push(`Retry unavailable: ${capsule.reason}. Use the displayed source and a normal edit instead.`);
-  if (hasAttention) textParts.push("Needs attention: one or more changes were held, rejected, cancelled, or failed; successful files remain landed.");
-  const paths = [...new Set(changedPaths)];
-  return {
-    text: textParts.join("\n\n"),
-    details: {
-      status: hasAttention ? (paths.length ? "partial" : "error") : "success",
-      files: fileOutcomes,
-      changedPaths: paths,
-      refreshPaths: paths,
-      residuals: residuals.map(({ context: _context, ...residual }) => residual),
-      ...(cancelled ? { cancelled: true } : {}),
-    },
-  };
-}
-
-function buildRetryResiduals(items: PreparedSection[], files: FileOutcome[]): StoredRetryResidual[] {
-  const residuals: StoredRetryResidual[] = [];
-  for (const item of items) {
-    if (!files.some(file => file.path === item.display && file.status === "landed")) continue;
-    const held = item.outcomes.filter((outcome): outcome is Extract<ChangeOutcome, { status: "held" }> => outcome.status === "held");
-    if (held.length === 0) continue;
-    const snapshot = snapshots.head(item.canonicalPath);
-    if (!snapshot) continue;
-    const before = splitLogicalLines(item.beforeNormalized).lines;
-    const landed = splitLogicalLines(item.afterNormalized).lines;
-    const accepted = item.outcomes.flatMap(outcome => outcome.status === "accepted" || outcome.status === "repaired" ? [outcome.island] : []);
-    for (const outcome of held) {
-      const currentHashAuthored = item.section.tag === computeTag(item.beforeNormalized);
-      let compiled: ReturnType<typeof compileTextTarget> | undefined;
-      if (currentHashAuthored) {
-        let target = applyTargetIslands(before, [...accepted, outcome.island]);
-        try {
-          // Retry the requested change, not removal of metadata added at landing.
-          if (item.metadataTime) target = splitLogicalLines(stampUpdatedField(joinLogicalLines(target, true), item.metadataTime).text).lines;
-          compiled = compileTextTarget(landed, target, outcome.island);
-        } catch {
-          // Pending invalid YAML retains its original hash/intent for normal
-          // recovery and validation; it must not undo an already landed file.
+    const landed = lspRequested.filter(item => fileOutcomes.some(file => file.item === item && file.status === "landed"));
+    for (const item of lspRequested.filter(candidate => !landed.includes(candidate))) validationRows.push(`LSP ${item.display}: skipped; file did not land.`);
+    if (landed.length > 0) {
+      try {
+        const paths = [...new Set(landed.map(item => item.destinationPath ?? item.absolutePath))];
+        const lsp = await (params.lspValidator ?? validateLspPaths)({ cwd: params.cwd, root: params.cwd, paths, signal: params.signal });
+        for (const path of paths) {
+          const file = lsp.files.find(result => result.path === path);
+          const item = landed.find(candidate => (candidate.destinationPath ?? candidate.absolutePath) === path)!;
+          await recordLspOutcome({
+            cwd: params.cwd,
+            item,
+            path,
+            file,
+            beforeDiags: beforeDiagsByPath.get(path),
+            allowQuickfix: Boolean(params.queryQuickfix) || isWarmFn(params.cwd, path),
+            quickfixFn,
+            warmAuto: false,
+            validationRows,
+            validationParts,
+          });
+        }
+      } catch {
+        for (const item of landed) {
+          item.confirmation!.lsp = "unconfirmed";
+          validationRows.push(`LSP ${item.destinationDisplay ?? item.display}: threw after landing; diagnostics unavailable (phase=post-land, category=lsp_validation).`);
         }
       }
-      const changes = compiled?.islands.length ? compiled.islands : [outcome.island];
-      for (const change of changes) {
-        const tag = compiled ? snapshot.tag : item.section.tag;
-        const sourceLineCount = compiled ? landed.length : before.length;
-        residuals.push({
-          path: item.display,
-          operationLine: outcome.island.operationLine,
-          reason: outcome.reason,
-          input: `[${item.display}#${tag}]\n${serializeTargetIsland(change, sourceLineCount)}`,
-          context: retryContext(item.afterNormalized, change),
+    }
+  }
+
+  // Automatic inline warm LSP: when a server is ALREADY warm (zero cold-spawn
+  // penalty), run a tight <=500ms check on landed code files (+ up to 3 warm 1-hop prod importers
+  // when an exported declaration changed) and surface strictly newly introduced errors inline.
+  const warmAutoItems = prepared.filter(item =>
+    !item.section.checkLsp
+    && item.operation !== "delete"
+    && fileOutcomes.some(file => file.item === item && file.status === "landed")
+    && isWarmFn(params.cwd, item.destinationPath ?? item.absolutePath),
+  );
+  if (warmAutoItems.length > 0 && !params.signal?.aborted) {
+    try {
+      const editedPaths = [...new Set(warmAutoItems.map(item => item.destinationPath ?? item.absolutePath))];
+      const editedSet = new Set(editedPaths);
+      const importerPaths: string[] = [];
+      for (const ep of editedPaths) {
+        for (const imp of warmImportersByEditedPath.get(ep) ?? []) {
+          if (!editedSet.has(imp) && !importerPaths.includes(imp) && importerPaths.length < 3) {
+            importerPaths.push(imp);
+          }
+        }
+      }
+      const allWarmPaths = [...editedPaths, ...importerPaths];
+      const lsp = await (params.lspValidator ?? validateLspPaths)({ cwd: params.cwd, root: params.cwd, paths: allWarmPaths, signal: params.signal, deadlineMs: WARM_LSP_DEADLINE_MS });
+      for (const path of editedPaths) {
+        const file = lsp.files.find(result => result.path === path);
+        const item = warmAutoItems.find(candidate => (candidate.destinationPath ?? candidate.absolutePath) === path)!;
+        await recordLspOutcome({
+          cwd: params.cwd,
+          item,
+          path,
+          file,
+          beforeDiags: beforeDiagsByPath.get(path),
+          allowQuickfix: true,
+          quickfixFn,
+          warmAuto: true,
+          validationRows,
+          validationParts,
         });
+      }
+      // Surface strictly newly introduced severity === 1 (Error) diagnostics in 1-hop importers (capped to <=3 lines)
+      const importerErrorLines: string[] = [];
+      for (const impPath of importerPaths) {
+        const file = lsp.files.find(result => result.path === impPath);
+        if (!file || file.status !== "ok") continue;
+        const beforeKeys = new Set(
+          (beforeDiagsByPath.get(impPath) ?? [])
+            .filter(d => d.severity === 1)
+            .map(d => `${d.line}:${d.code ?? ""}:${d.message}`),
+        );
+        const newErrors = file.diagnostics.filter(d =>
+          d.severity === 1 && !beforeKeys.has(`${d.line}:${d.code ?? ""}:${d.message}`),
+        );
+        const impDisp = displayPath(params.cwd, impPath);
+        for (const d of newErrors) {
+          importerErrorLines.push(`  ${impDisp}:${d.line}:${d.column} error${d.code ? ` [${d.code}]` : ""}: ${d.message}`);
+          if (importerErrorLines.length >= 3) break;
+        }
+        if (importerErrorLines.length >= 3) break;
+      }
+      if (importerErrorLines.length > 0) {
+        validationParts.push(`1-hop importer LSP errors (newly introduced):\n${importerErrorLines.join("\n")}`);
+      }
+    } catch {
+      for (const item of warmAutoItems) item.confirmation!.lsp = "unconfirmed";
+    }
+  }
+
+  // Lightweight post-edit blast-radius, lazy Git co-change hint, and high-risk file class notes (<= 120 ms, non-blocking).
+  if (previews.length > 0 && !params.signal?.aborted) {
+    const impactFn = params.computeImpactHint ?? computePostEditImpactHint;
+    await Promise.all(previews.map(async preview => {
+      const item = preview.item;
+      if (item.operation !== "edit") return;
+      const targetPath = item.destinationPath ?? item.absolutePath;
+      const afterText = item.finalText ?? item.afterNormalized;
+      const touchedRanges = touchedLineRangesFromOutcomes(item.outcomes, item.beforeNormalized, afterText);
+      const [notes, symbolMap] = await Promise.all([
+        computeHighRiskEditNotes(params.cwd, targetPath, item.display, item.beforeNormalized, afterText).catch(() => [] as string[]),
+        formatPostEditSymbolSpanMap(item.destinationPath ?? item.canonicalPath, afterText, touchedRanges, params.signal).catch(() => undefined),
+      ]);
+      let hint: string | undefined;
+      if (CODE_IMPACT_EXTS.has(extname(targetPath).toLowerCase())) {
+        const exportedChanged = didEditTouchExportedDeclaration(
+          item.beforeNormalized,
+          afterText,
+          item.outcomes,
+        );
+        hint = await impactFn(params.cwd, targetPath, item.display, params.signal, { exportedChanged }).catch(() => undefined);
+      }
+      const extras = [...(symbolMap ? [symbolMap] : []), ...(hint ? [hint] : []), ...notes];
+      if (extras.length > 0) preview.text = `${preview.text}\n${extras.join("\n")}`;
+    }));
+  }
+
+  const hasAttention = cancelled || fileOutcomes.some(file => file.status === "failed" || file.status === "cancelled" || file.message === "post_commit_snapshot_unconfirmed" || file.changes.some(change => change.status === "rejected"));
+  const paths = [...new Set(changedPaths)];
+  previews.push(...keptUnchanged.map(item => ({ item, text: renderUnchangedResult(item) })).filter(preview => preview.text));
+  // EXP-05 Irrecoverability Priority: deduplicated/compacted diagnostics (syntax/LSP)
+  // MUST pack ahead of self-echo previews so agents are never blinded by `text budget`.
+  const compactedValidation = validationParts
+    .map(raw => compactDiagnosticBlock(raw))
+    .filter(entry => entry.text.length > 0);
+  const nonEmptySyntaxRefusals = syntaxRefusalParts.filter(part => part.length > 0);
+  let text: string;
+  if (nonEmptySyntaxRefusals.length > 0) {
+    // Piece 1B: Un-Truncatable Top-of-Card Syntax Diagnostic Budget.
+    // Reserve up to 1,200 tokens at the VERY TOP (ahead of renderEditReceipt hunk-echo tables)
+    // so 20+ hunk batches NEVER clip or withhold the culprit hunk, error line, >>> proposed window, or [path#HASH].
+    const topCard = packTopSyntaxRefusalCard(nonEmptySyntaxRefusals, 1_200);
+    const otherParts: Array<{ item?: PreparedSection; text: string; isValidation: boolean }> = [
+      ...compactedValidation.map(entry => ({ text: entry.text, isValidation: true })),
+      ...previews.map(preview => ({ item: preview.item, text: preview.text, isValidation: false })),
+    ];
+    const receiptFull = renderEditReceipt(fileOutcomes, validationRows, new Set(previews.map(preview => preview.item)));
+    const receiptCompact = fits(topCard, receiptFull)
+      ? receiptFull
+      : renderEditReceipt(fileOutcomes, validationRows, new Set(previews.map(preview => preview.item)), false, 6);
+    const baseWithTop = fits(topCard, receiptCompact)
+      ? `${topCard}\n\n${receiptCompact}`
+      : topCard;
+    const included: typeof otherParts = [];
+    let anyWithheld = compactedValidation.some(entry => entry.truncated);
+    for (const part of otherParts) {
+      const candidate = [...included, part].map(entry => entry.text).join("\n\n");
+      if (fits(baseWithTop, candidate)) {
+        included.push(part);
+      } else if (part.isValidation) {
+        const trimmed = truncateDiagnosticToFit(baseWithTop, included.map(entry => entry.text), part.text);
+        if (trimmed) included.push({ ...part, text: trimmed });
+        anyWithheld = true;
+      } else {
+        anyWithheld = true;
+      }
+    }
+    const shownItems = new Set(included.filter(entry => entry.item).map(entry => entry.item!));
+    const finalReceipt = fits(topCard, renderEditReceipt(fileOutcomes, validationRows, new Set(previews.map(preview => preview.item).filter(item => !shownItems.has(item)))))
+      ? renderEditReceipt(fileOutcomes, validationRows, new Set(previews.map(preview => preview.item).filter(item => !shownItems.has(item))))
+      : receiptCompact;
+    const finalMinimum = fits(topCard, finalReceipt) ? `${topCard}\n\n${finalReceipt}` : topCard;
+    const composed = composeMutationText(finalMinimum, included.map(entry => entry.text).join("\n\n"));
+    text = withTextBudgetNote(composed, anyWithheld || included.length < otherParts.length);
+  } else {
+    const parts: Array<{ item?: PreparedSection; text: string; isValidation: boolean }> = [
+      ...compactedValidation.map(entry => ({ text: entry.text, isValidation: true })),
+      ...previews.map(preview => ({ item: preview.item, text: preview.text, isValidation: false })),
+    ];
+    const included: typeof parts = [];
+    let anyWithheld = compactedValidation.some(entry => entry.truncated);
+    const worst = renderEditReceipt(fileOutcomes, validationRows, new Set(previews.map(preview => preview.item)));
+    for (const part of parts) {
+      const candidate = [...included, part].map(entry => entry.text).join("\n\n");
+      if (fits(worst, candidate)) {
+        included.push(part);
+      } else if (part.isValidation) {
+        // Truncate diagnostic tail rather than dropping diagnostics all-or-nothing.
+        const trimmed = truncateDiagnosticToFit(worst, included.map(entry => entry.text), part.text);
+        if (trimmed) {
+          included.push({ ...part, text: trimmed });
+        }
+        anyWithheld = true;
+      } else {
+        anyWithheld = true;
+      }
+    }
+    const shownItems = new Set(included.filter(entry => entry.item).map(entry => entry.item!));
+    const minimum = renderEditReceipt(fileOutcomes, validationRows, new Set(previews.map(preview => preview.item).filter(item => !shownItems.has(item))));
+    const composed = composeMutationText(minimum, included.map(entry => entry.text).join("\n\n"));
+    text = withTextBudgetNote(composed, anyWithheld || included.length < parts.length);
+  }
+  const compactFiles = projectMutationFiles(fileOutcomes, true);
+
+  // Record full post-mutation row authority (1..lineCount) on every landed edit/move receipt.
+  compactFiles.forEach((file, index) => {
+    const outcome = fileOutcomes[index]!;
+    const item = outcome.item;
+    if (!item || outcome.status !== "landed" || file.confirmation.snapshot !== "recorded") return;
+    if (item.operation === "edit" || item.operation === "move") {
+      const landedText = item.operation === "move" ? item.beforeNormalized : (item.finalText ?? item.afterNormalized);
+      const lineCount = splitLogicalLines(landedText).lines.length;
+      const tag = computeTag(landedText);
+      const digest = computeDigest(landedText);
+      file.seen = [{ tag, digest, intervals: lineCount > 0 ? [{ start: 1, end: lineCount }] : [] }];
+    }
+  });
+
+  const details: MutationDetails = {
+    schemaVersion: 1,
+    status: hasAttention ? (paths.length ? "partial" : "error") : "success",
+    files: compactFiles,
+    changedPaths: paths,
+    refreshPaths: paths,
+    residuals: [],
+    retry: { available: false, count: 0 },
+    ...(cancelled ? { cancelled: true } : {}),
+  };
+  return { text, details: fitMutationDetails(details) };
+}
+
+function compactDiagnosticBlock(rawText: string, maxDistinct = 15, maxBytes = 12_000): { text: string; truncated: boolean } {
+  const rawLines = rawText.replace(/\r\n?/g, "\n").split("\n").map(line => line.trimEnd()).filter(line => line.length > 0);
+  if (rawLines.length === 0) return { text: "", truncated: false };
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+  for (const line of rawLines) {
+    const prev = counts.get(line) ?? 0;
+    if (prev === 0) order.push(line);
+    counts.set(line, prev + 1);
+  }
+  const out: string[] = [];
+  let truncated = false;
+  let distinctIncluded = 0;
+  let usedBytes = 0;
+  for (const line of order) {
+    const count = counts.get(line)!;
+    const isHeader = count === 1 && distinctIncluded === 0 && /:\s*$/.test(line);
+    if (!isHeader && distinctIncluded >= maxDistinct) {
+      truncated = true;
+      break;
+    }
+    const formatted = count > 1 ? `${count}× ${line}` : line;
+    const lineBytes = Buffer.byteLength(formatted, "utf8") + 1;
+    if (out.length > 0 && usedBytes + lineBytes > maxBytes) {
+      truncated = true;
+      break;
+    }
+    out.push(formatted);
+    usedBytes += lineBytes;
+    if (!isHeader) distinctIncluded++;
+  }
+  if (truncated) {
+    const omitted = Math.max(0, order.length - out.length);
+    if (omitted > 0) out.push(`… (+${omitted} more distinct diagnostic line(s) omitted)`);
+  }
+  return { text: out.join("\n"), truncated };
+}
+
+function truncateDiagnosticToFit(worst: string, existingTexts: string[], blockText: string): string | undefined {
+  const lines = blockText.split("\n");
+  const kept: string[] = [];
+  for (const line of lines) {
+    const trial = [...existingTexts, [...kept, line, "… (diagnostics truncated to text budget)"].join("\n")].join("\n\n");
+    if (!fits(worst, trial)) break;
+    kept.push(line);
+  }
+  if (kept.length === 0) return undefined;
+  return [...kept, "… (diagnostics truncated to text budget)"].join("\n");
+}
+
+function lspDiagKey(diagnostic: { severity?: number; message?: string; code?: unknown }): string {
+  return `${diagnostic.code ?? ""}:${diagnostic.severity ?? ""}:${diagnostic.message ?? ""}`;
+}
+
+function diffLspDiagnostics(
+  before: LspDiagnostic[],
+  after: LspDiagnostic[],
+): { introduced: LspDiagnostic[]; resolvedCount: number; preExistingCount: number } {
+  const remaining = new Map<string, number>();
+  for (const diag of before) {
+    const key = lspDiagKey(diag);
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+  const introduced: LspDiagnostic[] = [];
+  let preExistingCount = 0;
+  for (const diag of after) {
+    const key = lspDiagKey(diag);
+    const count = remaining.get(key) ?? 0;
+    if (count > 0) {
+      remaining.set(key, count - 1);
+      preExistingCount++;
+    } else {
+      introduced.push(diag);
+    }
+  }
+  let resolvedCount = 0;
+  for (const count of remaining.values()) resolvedCount += count;
+  return { introduced, resolvedCount, preExistingCount };
+}
+
+async function recordLspOutcome(input: {
+  cwd: string;
+  item: PreparedSection;
+  path: string;
+  file: LspFileResult | undefined;
+  beforeDiags: LspDiagnostic[] | undefined;
+  allowQuickfix: boolean;
+  quickfixFn: QuickfixQuery;
+  warmAuto: boolean;
+  validationRows: string[];
+  validationParts: string[];
+}): Promise<void> {
+  const { cwd, item, path, file, beforeDiags, allowQuickfix, quickfixFn, warmAuto, validationRows, validationParts } = input;
+  const display = item.destinationDisplay ?? item.display;
+  const status = ["diagnostics", "clean", "unconfirmed", "unsupported", "unavailable", "skipped"].includes(file?.status ?? "") ? file!.status : "unconfirmed";
+  item.confirmation!.lsp = status;
+  const after = (file?.diagnostics ?? []) as LspDiagnostic[];
+
+  const formatWithQuickfix = async (diags: LspDiagnostic[]): Promise<string[]> => {
+    const fixes = allowQuickfix
+      ? await Promise.all(diags.slice(0, 3).map(d => quickfixFn(cwd, path, d.range, [d], QUICKFIX_DEADLINE_MS).catch(() => undefined)))
+      : [];
+    return diags.map((diag, idx) => formatLspDiagnostic(display, diag, fixes[idx]));
+  };
+
+  if (beforeDiags !== undefined && (status === "diagnostics" || status === "clean")) {
+    const { introduced, resolvedCount, preExistingCount } = diffLspDiagnostics(beforeDiags, after);
+    const resolvedPart = resolvedCount > 0 ? `✓ ${resolvedCount} error(s) resolved` : "";
+    const prePart = preExistingCount > 0 ? ` (${preExistingCount} pre-existing unchanged)` : "";
+    if (introduced.length > 0) {
+      validationRows.push(`LSP ${display}: diagnostics; ${introduced.length} new error(s)${resolvedPart ? `, ${resolvedPart}` : ""}${prePart}.`);
+      const formatted = await formatWithQuickfix(introduced);
+      const detailLines = [file?.note, ...formatted].filter(Boolean);
+      if (detailLines.length) validationParts.push(detailLines.join("\n"));
+    } else if (resolvedCount > 0) {
+      validationRows.push(`LSP ${display}: ${resolvedPart}${prePart}.`);
+    } else if (preExistingCount > 0) {
+      validationRows.push(`LSP ${display}: diagnostics; 0 new${prePart}.`);
+    }
+    return;
+  }
+
+  if (warmAuto) {
+    if (status === "diagnostics" && after.length > 0) {
+      validationRows.push(`LSP ${display}: diagnostics; ${after.length} diagnostic(s).`);
+      const formatted = await formatWithQuickfix(after);
+      validationParts.push(formatted.join("\n"));
+    }
+    return;
+  }
+
+  if (status !== "clean") validationRows.push(`LSP ${display}: ${status}${status === "diagnostics" ? `; ${after.length} diagnostic(s)` : ""}.`);
+  if (status !== "clean" && file) {
+    const formatted = status === "diagnostics" && after.length > 0 ? await formatWithQuickfix(after) : [];
+    const detailLines = [file.note, ...formatted].filter(Boolean);
+    if (detailLines.length) validationParts.push(detailLines.join("\n"));
+  }
+}
+
+function formatLspDiagnostic(
+  display: string,
+  diagnostic: { severity?: number; message?: string; range?: unknown; source?: string; code?: unknown },
+  quickfixTitle?: string,
+): string {
+  const start = (diagnostic.range as { start?: { line?: number } } | undefined)?.start;
+  const line = typeof start?.line === "number" ? `:${start.line + 1}` : "";
+  const rawCode = diagnostic.code;
+  const codeText = rawCode === undefined || rawCode === null || rawCode === ""
+    ? ""
+    : diagnostic.source === "typescript" && typeof rawCode === "number"
+      ? ` [TS${rawCode}]`
+      : ` [${rawCode}]`;
+  const fixText = quickfixTitle ? ` · fix: ${quickfixTitle}` : "";
+  return `${display}${line}: severity ${diagnostic.severity ?? "?"}${codeText}: ${diagnostic.message ?? "diagnostic"}${fixText}`;
+}
+
+async function getGitCochangeTable(cwd: string): Promise<Map<string, Map<string, number>>> {
+  const now = Date.now();
+  const cached = gitCochangeCache.get(cwd);
+  if (cached && now - cached.at <= GIT_COCHANGE_TTL_MS) return cached.pairs;
+  const pairs = new Map<string, Map<string, number>>();
+  try {
+    const { stdout } = await execFileP(
+      "git",
+      ["log", "-n", "60", "--name-only", "--pretty=format:---"],
+      { cwd, timeout: 250, maxBuffer: 512 * 1024 },
+    );
+    for (const block of stdout.split("---")) {
+      const files = [...new Set(block.split(/\r?\n/).map(line => line.trim().replace(/\\/g, "/")).filter(Boolean))];
+      if (files.length < 2 || files.length > 25) continue;
+      for (let i = 0; i < files.length; i++) {
+        const a = files[i]!;
+        let map = pairs.get(a);
+        if (!map) { map = new Map(); pairs.set(a, map); }
+        for (let j = 0; j < files.length; j++) {
+          if (i === j) continue;
+          const b = files[j]!;
+          map.set(b, (map.get(b) ?? 0) + 1);
+        }
+      }
+    }
+    gitCochangeCache.set(cwd, { at: now, pairs });
+  } catch (err: any) {
+    // Cache empty map when not a git repo (exit 128), but never poison cache on a transient timeout.
+    if (!err?.killed && err?.code === 128) gitCochangeCache.set(cwd, { at: now, pairs });
+  }
+  return pairs;
+}
+
+export function didEditTouchExportedDeclaration(
+  beforeText: string,
+  afterText: string,
+  outcomes?: readonly ChangeOutcome[],
+): boolean {
+  const beforeLines = splitLogicalLines(beforeText).lines;
+  const applied = (outcomes ?? []).filter(
+    (outcome): outcome is Extract<ChangeOutcome, { status: "accepted" | "repaired" }> =>
+      outcome.status === "accepted" || outcome.status === "repaired",
+  );
+  if (applied.length > 0) {
+    for (const outcome of applied) {
+      const { hunk } = outcome;
+      const oldSlice = hunk.kind === "insert"
+        ? []
+        : beforeLines.slice(Math.max(0, hunk.start - 1), Math.min(beforeLines.length, hunk.end));
+      const newSlice = hunk.kind === "delete" ? [] : (hunk.body ?? []);
+      let prefix = 0;
+      while (prefix < oldSlice.length && prefix < newSlice.length && oldSlice[prefix] === newSlice[prefix]) prefix++;
+      let oldEnd = oldSlice.length;
+      let newEnd = newSlice.length;
+      while (oldEnd > prefix && newEnd > prefix && oldSlice[oldEnd - 1] === newSlice[newEnd - 1]) {
+        oldEnd--;
+        newEnd--;
+      }
+      for (let i = prefix; i < oldEnd; i++) {
+        if (EXPORTED_DECLARATION_RE.test(oldSlice[i]!)) return true;
+      }
+      for (let i = prefix; i < newEnd; i++) {
+        if (EXPORTED_DECLARATION_RE.test(newSlice[i]!)) return true;
+      }
+    }
+    return false;
+  }
+  const afterLines = splitLogicalLines(afterText).lines;
+  let prefix = 0;
+  while (prefix < beforeLines.length && prefix < afterLines.length && beforeLines[prefix] === afterLines[prefix]) prefix++;
+  let oldEnd = beforeLines.length;
+  let newEnd = afterLines.length;
+  while (oldEnd > prefix && newEnd > prefix && beforeLines[oldEnd - 1] === afterLines[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  for (let i = prefix; i < oldEnd; i++) {
+    if (EXPORTED_DECLARATION_RE.test(beforeLines[i]!)) return true;
+  }
+  for (let i = prefix; i < newEnd; i++) {
+    if (EXPORTED_DECLARATION_RE.test(afterLines[i]!)) return true;
+  }
+  return false;
+}
+
+export async function computePostEditImpactHint(
+  cwd: string,
+  absolutePath: string,
+  _display: string,
+  signal?: AbortSignal,
+  options?: { exportedChanged?: boolean },
+): Promise<string | undefined> {
+  if (signal?.aborted) return undefined;
+  const relEdited = relative(cwd, absolutePath).replace(/\\/g, "/");
+  const norm = (p: string) => p.replace(/\\/g, "/").replace(/^\.\//, "");
+  const editedNorm = norm(relEdited);
+
+  const depsPromise = (async (): Promise<string[]> => {
+    const callers = new Set<string>();
+    try {
+      const depsOut = await callAnalysisNavigation({
+        root: cwd,
+        operation: "pi_nav_deps",
+        args: { path: absolutePath, scope: cwd },
+        timeoutMs: 90,
+        signal,
+      });
+      const rels = Array.isArray(depsOut.structured?.data?.relationships) ? depsOut.structured.data.relationships : [];
+      for (const rel of rels as Array<Record<string, any>>) {
+        const fromRaw = typeof rel?.from?.path === "string" ? rel.from.path : "";
+        const toRaw = typeof rel?.to?.path === "string" ? rel.to.path : "";
+        if (!fromRaw || !toRaw) continue;
+        const fromRel = norm(relative(cwd, fromRaw.startsWith("/") ? fromRaw : join(cwd, fromRaw)));
+        const toRel = norm(relative(cwd, toRaw.startsWith("/") ? toRaw : join(cwd, toRaw)));
+        if (toRel === editedNorm && fromRel && fromRel !== editedNorm && areCompatibleCodeLanguages(absolutePath, fromRel)) callers.add(basename(fromRel));
+      }
+    } catch {
+      // Fall through to bounded header scan below.
+    }
+    if (callers.size === 0 && !signal?.aborted) {
+      try {
+        const fast = findDirectImportersFast(cwd, absolutePath, detectProjectRoot(absolutePath).root, { deadlineMs: 25 });
+        for (const importer of fast) callers.add(basename(importer));
+      } catch {
+        // Best-effort fallback never fails edit.
+      }
+    }
+    return [...callers];
+  })();
+
+  const cochangePromise = (async (): Promise<string[]> => {
+    const pairs = await getGitCochangeTable(cwd);
+    const neighbors = pairs.get(editedNorm);
+    if (!neighbors) return [];
+    return [...neighbors.entries()]
+      .filter(([file, count]) => count >= 2 && (!CODE_EDGE_EXTS.has(extname(file).toLowerCase()) || areCompatibleCodeLanguages(absolutePath, file)))
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 3)
+      .map(([file]) => basename(file));
+  })();
+
+  let timer: NodeJS.Timeout | undefined;
+  const raced = await Promise.race([
+    Promise.all([depsPromise, cochangePromise]).then(res => res),
+    new Promise<null>(res => { timer = setTimeout(() => res(null), IMPACT_HINT_DEADLINE_MS); timer.unref?.(); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+  if (!raced) return undefined;
+
+  const [dependents, cochanges] = raced;
+  const parts: string[] = [];
+  if (options?.exportedChanged && dependents.length > 0) {
+    const shown = dependents.slice(0, 3).join(", ");
+    const extra = dependents.length > 3 ? `, +${dependents.length - 3}` : "";
+    parts.push(`exported contract changed — verify callers: ${shown}${extra}`);
+  } else if (dependents.length >= 2) {
+    const shown = dependents.slice(0, 2).join(", ");
+    const extra = dependents.length > 2 ? `, +${dependents.length - 2}` : "";
+    parts.push(`${dependents.length} dependents (${shown}${extra})`);
+  }
+  if (cochanges.length > 0) {
+    parts.push(`cochanges: ${cochanges.join(", ")}`);
+  }
+  return parts.length > 0 ? `  [impact: ${parts.join(" · ")}]` : undefined;
+}
+
+const MIGRATION_FILE_RE = /(?:^|\/)migrations?\/.*\.(?:sql|go|ts|js|py)$/i;
+const GENERATED_MARKER_RE = /(?:Code generated\b[^\n]*DO NOT EDIT|@generated\b)/i;
+
+async function isPathCommittedInGitHead(cwd: string, absolutePath: string): Promise<boolean> {
+  try {
+    const top = await execFileP("git", ["rev-parse", "--show-toplevel"], {
+      cwd: dirname(absolutePath),
+      timeout: 350,
+      maxBuffer: 64 * 1024,
+    });
+    const gitRoot = top.stdout.trim();
+    if (!gitRoot) return false;
+    const canonRoot = await realpath(gitRoot).catch(() => gitRoot);
+    const canonFile = await realpath(absolutePath).catch(() => absolutePath);
+    const repoRel = relative(canonRoot, canonFile).replace(/\\/g, "/");
+    if (!repoRel || repoRel.startsWith("../")) return false;
+    await execFileP("git", ["cat-file", "-e", `HEAD:${repoRel}`], {
+      cwd: canonRoot,
+      timeout: 350,
+      maxBuffer: 64 * 1024,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function computeHighRiskEditNotes(
+  cwd: string,
+  absolutePath: string,
+  display: string,
+  beforeText: string,
+  afterText: string,
+): Promise<string[]> {
+  const notes: string[] = [];
+  const normalizedRel = display.replace(/\\/g, "/");
+  const normalizedAbs = absolutePath.replace(/\\/g, "/");
+  if (MIGRATION_FILE_RE.test(normalizedRel) || MIGRATION_FILE_RE.test(normalizedAbs)) {
+    if (await isPathCommittedInGitHead(cwd, absolutePath)) {
+      notes.push(`[Note: ${display} already exists in HEAD; editing a committed migration in place will not re-run on already-upgraded databases — verify upgrade behavior from the prior schema.]`);
+    }
+  }
+  const firstFiveBefore = splitLogicalLines(beforeText).lines.slice(0, 5).join("\n");
+  const firstFiveAfter = splitLogicalLines(afterText).lines.slice(0, 5).join("\n");
+  if (GENERATED_MARKER_RE.test(firstFiveBefore) || GENERATED_MARKER_RE.test(firstFiveAfter)) {
+    notes.push(`[Note: ${display} is marked generated; hand edits may be overwritten on regeneration.]`);
+  }
+  notes.push(...computeInlineEditGuardrailNotes({
+    cwd,
+    absolutePath,
+    display,
+    beforeText,
+    afterText,
+  }));
+  return notes;
+}
+
+// A conservative byte envelope: each UTF-8 byte requires at most one BPE token.
+// Every variable mandatory row is charged before staging. A refusal never silently
+// shrinks the requested batch.
+function reserveEditReceipt(
+  items: PreparedSection[],
+  failures: SectionApplyFailure[],
+  cwd: string,
+  isWarmFn: (cwd: string, filePath: string) => boolean,
+): void {
+  const hypothetical: FileOutcome[] = items.map(item => ({ path: item.display, operation: item.operation, status: "landed", changes: item.outcomes, message: "post_commit_snapshot_unconfirmed", item }));
+  hypothetical.push(...failures.map(failure => ({ path: failure.path, status: "failed" as const, changes: [], message: failure.text })));
+  const validation = items.flatMap(item => [
+    `Syntax ${item.display}: threw after landing; diagnostics unavailable (phase=post-land, category=syntax_validation).`,
+    ...(item.section.checkLsp || (item.operation !== "delete" && isWarmFn(cwd, item.destinationPath ?? item.absolutePath))
+      ? [`LSP ${item.destinationDisplay ?? item.display}: diagnostics; 999999999 new error(s), ✓ 999999999 error(s) resolved (999999999 pre-existing unchanged).`]
+      : []),
+  ]);
+  const text = renderEditReceipt(hypothetical, validation, new Set(), true);
+  const files = projectMutationFiles(hypothetical, false);
+  for (const file of files) {
+    file.effect = "final-state-unconfirmed";
+    file.message = "\u0001".repeat(160);
+    file.phase = "rollback-unconfirmed"; file.reason = "destination_changed_after_preflight";
+    file.confirmation = mutationConfirmation();
+    for (const change of file.changes) {
+      change.application = "prepared-only";
+      if (change.island) change.coordinates = Array.from({ length: 4 }, () => ({ start: Number.MAX_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER }));
+    }
+    file.delta = { comparison: "complete", basis: "captured-before/final", added: Number.MAX_SAFE_INTEGER, removed: Number.MAX_SAFE_INTEGER, totalGroups: Number.MAX_SAFE_INTEGER, retainedGroups: Number.MAX_SAFE_INTEGER, omittedGroups: Number.MAX_SAFE_INTEGER, retention: "unavailable", reason: "X".repeat(32), groups: [], writtenBasis: "operation/final-content", writtenTotal: Number.MAX_SAFE_INTEGER, writtenRetained: Number.MAX_SAFE_INTEGER, writtenOmitted: Number.MAX_SAFE_INTEGER, writtenRetention: "unavailable", writtenReason: "X".repeat(32), writtenRows: [] } satisfies Required<MutationDelta>;
+    file.hash = file.beforeHash = "FFFFFFFF";
+    file.digest = file.beforeDigest = "F".repeat(64);
+    file.bytes = { changed: false, before: { length: Number.MAX_SAFE_INTEGER, bom: false, eol: { lf: Number.MAX_SAFE_INTEGER, crlf: Number.MAX_SAFE_INTEGER, cr: Number.MAX_SAFE_INTEGER }, eofNewline: false, lossy: false }, after: { length: Number.MAX_SAFE_INTEGER, bom: false, eol: { lf: Number.MAX_SAFE_INTEGER, crlf: Number.MAX_SAFE_INTEGER, cr: Number.MAX_SAFE_INTEGER }, eofNewline: false, lossy: false } };
+  }
+  try {
+    reserveMutationResult(
+      `${text}\n${MUTATION_WARNING}\n${items.map(item => `failed ${item.display}: final-state-unconfirmed; restored-after-failure; not-landed; unchanged-at-preparation`).join("\n")}`,
+      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true } satisfies Required<MutationDetails>,
+    );
+  } catch {
+    throw new Error("Edit rejected: receipt_cannot_fit; no files were written. Split the invocation by file or operation and retry.");
+  }
+}
+
+interface AuthoredHunkGroup {
+  /** 0-based index among active authored hunks (1-based for display: #1, #2, ...). */
+  index: number;
+  label: string;
+  islands: TargetIsland[];
+  outcomes: Array<Extract<ChangeOutcome, { status: "accepted" | "repaired" }>>;
+  beforeSpan: { start: number; end: number };
+  outputSpan: { start: number; end: number };
+}
+
+interface CulpritHunkInfo {
+  group: AuthoredHunkGroup;
+  addedErrors: number;
+  firstDiag?: SyntaxDiagnostic;
+  proposedLines?: string[];
+}
+
+interface SyntaxCulpritIsolation {
+  groups: AuthoredHunkGroup[];
+  culprits: CulpritHunkInfo[];
+  cleanIndices: number[];
+}
+
+function formatConcreteHunkLabel(hunk: ConcreteHunk): string {
+  if (hunk.kind === "replace") return hunk.start === hunk.end ? `REPLACE ${hunk.start}` : `REPLACE ${hunk.start}..${hunk.end}`;
+  if (hunk.kind === "delete") return hunk.start === hunk.end ? `DELETE ${hunk.start}` : `DELETE ${hunk.start}..${hunk.end}`;
+  if (hunk.position === "head") return "INSERT AT START";
+  if (hunk.position === "tail") return "INSERT AT END";
+  return `INSERT ${hunk.position.toUpperCase()} ${hunk.lineNumber}`;
+}
+
+function formatAuthoredHunkLabel(hunk: Hunk | undefined, fallbackOutcomes: ReadonlyArray<Extract<ChangeOutcome, { status: "accepted" | "repaired" }>>): string {
+  if (hunk) {
+    if (hunk.kind === "replace" || hunk.kind === "delete" || hunk.kind === "insert") return formatConcreteHunkLabel(hunk);
+    if (hunk.kind === "block_replace") return `REPLACE BLOCK AT ${hunk.anchor}`;
+    if (hunk.kind === "block_delete") return `DELETE BLOCK AT ${hunk.anchor}`;
+    if (hunk.kind === "block_insert_before") return `INSERT BEFORE BLOCK AT ${hunk.anchor}`;
+    if (hunk.kind === "block_insert_after") return `INSERT AFTER BLOCK AT ${hunk.anchor}`;
+    if (hunk.kind === "symbol_replace") return `REPLACE SYMBOL ${hunk.symbol}`;
+    if (hunk.kind === "symbol_delete") return `DELETE SYMBOL ${hunk.symbol}`;
+    if (hunk.kind === "symbol_insert") return `INSERT ${hunk.position.toUpperCase()} SYMBOL ${hunk.symbol}`;
+    if (hunk.kind === "match_replace") return "REPLACE MATCH";
+  }
+  return formatConcreteHunkLabel(fallbackOutcomes[0]!.hunk);
+}
+
+function formatHunkIndexRanges(oneBased: number[]): string {
+  if (oneBased.length === 0) return "";
+  const sorted = [...new Set(oneBased)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  let runStart = sorted[0]!;
+  let runEnd = sorted[0]!;
+  for (let i = 1; i < sorted.length; i++) {
+    const value = sorted[i]!;
+    if (value === runEnd + 1) {
+      runEnd = value;
+    } else {
+      parts.push(runEnd >= runStart + 2 ? `#${runStart}..#${runEnd}` : runEnd === runStart + 1 ? `#${runStart}, #${runEnd}` : `#${runStart}`);
+      runStart = value;
+      runEnd = value;
+    }
+  }
+  parts.push(runEnd >= runStart + 2 ? `#${runStart}..#${runEnd}` : runEnd === runStart + 1 ? `#${runStart}, #${runEnd}` : `#${runStart}`);
+  return parts.join(", ");
+}
+
+function clipDiagnosticRow(text: string): string {
+  return text.length > MISMATCH_MAX_COLS ? `${text.slice(0, MISMATCH_MAX_COLS - 1)}…` : text;
+}
+
+function hunkBeforeSpan(hunk: ConcreteHunk, totalLines: number): { start: number; end: number } {
+  const maxLine = Math.max(1, totalLines);
+  const clamp = (n: number) => Math.max(1, Math.min(maxLine, n));
+  if (hunk.kind === "replace" || hunk.kind === "delete") {
+    return { start: clamp(hunk.start), end: clamp(hunk.end) };
+  }
+  if (hunk.position === "head") return { start: 1, end: 1 };
+  if (hunk.position === "tail") return { start: maxLine, end: maxLine };
+  const anchor = clamp(hunk.lineNumber);
+  return { start: anchor, end: anchor };
+}
+
+function groupActiveAuthoredHunks(item: PreparedSection): AuthoredHunkGroup[] {
+  const activeOutcomes = item.outcomes.filter(
+    (outcome): outcome is Extract<ChangeOutcome, { status: "accepted" | "repaired" }> =>
+      outcome.status === "accepted" || outcome.status === "repaired",
+  );
+  if (activeOutcomes.length === 0) return [];
+
+  // Compute post-edit output span for every island in sorted source order.
+  const islandSpans = new Map<TargetIsland, { start: number; end: number }>();
+  const sortedIslands = activeOutcomes
+    .map(outcome => outcome.island)
+    .sort((a, b) => a.sourceStartIndex - b.sourceStartIndex || a.sourceEndIndex - b.sourceEndIndex);
+  let delta = 0;
+  for (const island of sortedIslands) {
+    const outStart = Math.max(1, island.sourceStartIndex + 1 + delta);
+    const outEnd = outStart + Math.max(0, island.body.length - 1);
+    islandSpans.set(island, { start: outStart, end: outEnd });
+    delta += island.body.length - (island.sourceEndIndex - island.sourceStartIndex);
+  }
+
+  const totalLines = splitLogicalLines(item.beforeNormalized).lines.length;
+  const byKey = new Map<string, Array<Extract<ChangeOutcome, { status: "accepted" | "repaired" }>>>();
+  const order: string[] = [];
+  for (const outcome of activeOutcomes) {
+    const key = `${outcome.island.sectionIndex}:${outcome.island.operationIndex}`;
+    const existing = byKey.get(key);
+    if (existing) existing.push(outcome);
+    else {
+      byKey.set(key, [outcome]);
+      order.push(key);
+    }
+  }
+
+  return order.map((key, index) => {
+    const groupOutcomes = byKey.get(key)!;
+    const firstIsland = groupOutcomes[0]!.island;
+    const authoredHunk = firstIsland.sectionIndex === item.section.headerLine
+      ? item.section.hunks[firstIsland.operationIndex]
+      : undefined;
+    const label = formatAuthoredHunkLabel(authoredHunk, groupOutcomes);
+    const beforeSpans = groupOutcomes.map(o => hunkBeforeSpan(o.hunk, totalLines));
+    const outSpans = groupOutcomes.map(o => islandSpans.get(o.island) ?? { start: 1, end: 1 });
+    return {
+      index,
+      label,
+      islands: groupOutcomes.map(o => o.island),
+      outcomes: groupOutcomes,
+      beforeSpan: {
+        start: Math.min(...beforeSpans.map(s => s.start)),
+        end: Math.max(...beforeSpans.map(s => s.end)),
+      },
+      outputSpan: {
+        start: Math.min(...outSpans.map(s => s.start)),
+        end: Math.max(...outSpans.map(s => s.end)),
+      },
+    };
+  });
+}
+
+async function isolateSyntaxCulprits(
+  item: PreparedSection,
+  gate: SyntaxValidationNote,
+  syntaxResolver: SyntaxDiagnosticsResolver | undefined,
+  signal: AbortSignal | undefined,
+): Promise<SyntaxCulpritIsolation | undefined> {
+  const groups = groupActiveAuthoredHunks(item);
+  const k = groups.length;
+  if (k < 2 || signal?.aborted) return undefined;
+
+  const targetPath = item.destinationPath ?? item.absolutePath;
+  const before = item.beforeNormalized;
+  const fullAfter = item.afterNormalized;
+  const beforeDiags = await resolveCachedSyntaxDiagnostics({
+    path: targetPath,
+    text: before,
+    signal,
+    resolveDiagnostics: syntaxResolver,
+  });
+  if (!beforeDiags || signal?.aborted) return undefined;
+
+  const fullDiff = diffSyntaxDiagnostics(before, fullAfter, beforeDiags, gate.diagnostics);
+  const fullNewErrors = Math.max(1, gate.newlyIntroduced ?? fullDiff.unabsorbed.length);
+  const fullAfterLines = splitLogicalLines(fullAfter).lines;
+
+  type SubsetEval = { text: string; newErrors: number; attributable: SyntaxDiagnostic[]; unabsorbed: SyntaxDiagnostic[] };
+  const evalSubset = async (indices: number[]): Promise<SubsetEval | undefined> => {
+    if (indices.length === 0) return { text: before, newErrors: 0, attributable: [], unabsorbed: [] };
+    const subsetTargets = indices.flatMap(i => groups[i]!.islands);
+    const subsetText = applyTargets(before, subsetTargets);
+    const subsetDiags = await resolveCachedSyntaxDiagnostics({
+      path: targetPath,
+      text: subsetText,
+      signal,
+      resolveDiagnostics: syntaxResolver,
+    });
+    if (!subsetDiags || signal?.aborted) return undefined;
+    const diff = diffSyntaxDiagnostics(before, subsetText, beforeDiags, subsetDiags);
+    return { text: subsetText, newErrors: diff.unabsorbed.length, attributable: diff.attributable, unabsorbed: diff.unabsorbed };
+  };
+
+  const allIndices = groups.map((_, i) => i);
+  let culpritIndices: number[] = [];
+  const onlyMap = new Map<number, SubsetEval>();
+  const exceptMap = new Map<number, SubsetEval>();
+  if (k <= 10) {
+    const [exceptResults, onlyResults] = await Promise.all([
+      Promise.all(allIndices.map(i => evalSubset(allIndices.filter(j => j !== i)))),
+      Promise.all(allIndices.map(i => evalSubset([i]))),
+    ]);
+    if (exceptResults.some(r => !r) || onlyResults.some(r => !r)) return undefined;
+    for (let i = 0; i < k; i++) {
+      exceptMap.set(i, exceptResults[i]!);
+      onlyMap.set(i, onlyResults[i]!);
+    }
+    // 1. Leave-one-out exact isolation: if removing hunk i yields 0 new errors,
+    //    hunk i alone explains the failure (preserving valid split-wrapper pairs!).
+    const zeroExcept = allIndices.filter(i => exceptMap.get(i)!.newErrors === 0);
+    if (zeroExcept.length === 1) {
+      culpritIndices = zeroExcept;
+    } else if (zeroExcept.length > 1) {
+      const soloBroken = zeroExcept.filter(i => onlyMap.get(i)!.newErrors > 0);
+      culpritIndices = soloBroken.length > 0 ? soloBroken : zeroExcept;
+    } else {
+      // 2. Multi-culprit strict error reducers: removing a broken hunk strictly drops error count,
+      //    whereas removing one half of a valid split-wrapper pair leaves errors >= fullNewErrors.
+      const reducers = allIndices.filter(i => exceptMap.get(i)!.newErrors < fullNewErrors);
+      if (reducers.length > 0) {
+        culpritIndices = reducers;
+      } else {
+        // 3. Fallback when errors collapse in count: hunks that break when applied solo.
+        const brokenSolo = allIndices.filter(i => onlyMap.get(i)!.newErrors > 0);
+        culpritIndices = brokenSolo;
+      }
+    }
+  } else {
+    // Bisect for k > 10: isolate up to 3 culprits in O(c log k) syntax parses.
+    const found = new Set<number>();
+    const bisect = async (cleanFixed: number[], suspects: number[]): Promise<void> => {
+      if (suspects.length === 0 || found.size >= 3 || signal?.aborted) return;
+      if (suspects.length === 1) {
+        const idx = suspects[0]!;
+        found.add(idx);
+        const solo = await evalSubset([idx]);
+        if (solo) onlyMap.set(idx, solo);
+        return;
+      }
+      const mid = Math.floor(suspects.length / 2);
+      const left = suspects.slice(0, mid);
+      const right = suspects.slice(mid);
+      const [leftEval, rightEval] = await Promise.all([
+        evalSubset([...cleanFixed, ...left]),
+        evalSubset([...cleanFixed, ...right]),
+      ]);
+      if (!leftEval || !rightEval) return;
+      if (leftEval.newErrors === 0) {
+        await bisect([...cleanFixed, ...left], right);
+      } else if (rightEval.newErrors === 0) {
+        await bisect([...cleanFixed, ...right], left);
+      } else {
+        await bisect(cleanFixed, left);
+        await bisect(cleanFixed, right);
+      }
+    };
+    await bisect([], allIndices);
+    culpritIndices = [...found].sort((a, b) => a - b);
+  }
+
+  if (culpritIndices.length === 0) {
+    // Pure interaction fallback: rank hunks by proximity to the first unabsorbed diagnostic.
+    const anchorDiag = fullDiff.attributable[0] ?? fullDiff.unabsorbed[0] ?? gate.diagnostics[0];
+    if (anchorDiag) {
+      const closest = allIndices
+        .map(i => {
+          const span = groups[i]!.outputSpan;
+          const dist = anchorDiag.line < span.start ? span.start - anchorDiag.line : anchorDiag.line > span.end ? anchorDiag.line - span.end : 0;
+          return { i, dist };
+        })
+        .sort((a, b) => a.dist - b.dist || a.i - b.i)
+        .slice(0, 3)
+        .map(entry => entry.i);
+      culpritIndices = closest;
+    }
+  }
+
+  if (culpritIndices.length === 0) return undefined;
+  const culpritSet = new Set(culpritIndices);
+  const cleanIndices = allIndices.filter(i => !culpritSet.has(i));
+  const culprits: CulpritHunkInfo[] = culpritIndices.map(index => {
+    const group = groups[index]!;
+    const onlyEval = onlyMap.get(index);
+    const exceptEval = exceptMap.get(index);
+    const addedErrors = onlyEval && onlyEval.newErrors > 0
+      ? onlyEval.newErrors
+      : exceptEval && fullNewErrors > exceptEval.newErrors
+        ? fullNewErrors - exceptEval.newErrors
+        : fullNewErrors;
+    const span = group.outputSpan;
+    const fullMatchedDiag =
+      fullDiff.attributable.find(d => d.endLine >= span.start - 2 && d.line <= span.end + 2)
+      ?? fullDiff.unabsorbed.find(d => d.endLine >= span.start - 2 && d.line <= span.end + 2);
+    let firstDiag: SyntaxDiagnostic | undefined = fullMatchedDiag;
+    let proposedLines: string[] | undefined = fullMatchedDiag ? fullAfterLines : undefined;
+    if (!firstDiag && onlyEval) {
+      const soloDiag = onlyEval.attributable[0] ?? onlyEval.unabsorbed[0];
+      if (soloDiag) {
+        firstDiag = soloDiag;
+        proposedLines = splitLogicalLines(onlyEval.text).lines;
+      }
+    }
+    if (!firstDiag) {
+      firstDiag = gate.attributable?.[0] ?? gate.diagnostics[0];
+      proposedLines = fullAfterLines;
+    }
+    return { group, addedErrors, firstDiag, proposedLines };
+  });
+  return { groups, culprits, cleanIndices };
+}
+
+function packTopSyntaxRefusalCard(refusals: readonly string[], reservedTokens = 1_200): string {
+  const ceiling = Math.min(MUTATION_REPLY_TOKENS - 600, Math.max(reservedTokens, 1_200));
+  const picked: string[] = [];
+  for (const part of refusals) {
+    const trial = [...picked, part].join("\n\n");
+    if (picked.length === 0) {
+      if (referenceTokenCount(trial) <= ceiling) {
+        picked.push(part);
+      } else {
+        // Keep the top lines within the reserved top-of-card budget so the culprit hunk,
+        // error message, >>> proposed window, and [path#HASH] anchor survive intact.
+        const lines = part.split("\n");
+        const kept: string[] = [];
+        for (const line of lines) {
+          const next = [...kept, line].join("\n");
+          if (referenceTokenCount(next) > ceiling) break;
+          kept.push(line);
+        }
+        picked.push(kept.length > 0 ? kept.join("\n") : lines.slice(0, 20).join("\n"));
+      }
+    } else if (referenceTokenCount(trial) <= ceiling) {
+      picked.push(part);
+    }
+  }
+  return picked.join("\n\n");
+}
+
+function renderProposedErrorWindow(lines: readonly string[], diag: SyntaxDiagnostic, heading: string): string {
+  const pStart = Math.max(1, diag.line - 3);
+  const pEnd = Math.min(lines.length, diag.line + 3);
+  const out: string[] = [heading];
+  for (let ln = pStart; ln <= pEnd; ln++) {
+    const marker = ln === diag.line ? ">>> " : "    ";
+    out.push(`${marker}${ln}:${clipDiagnosticRow(lines[ln - 1] ?? "")}`);
+  }
+  return out.join("\n");
+}
+
+function renderCompactDiskWindow(
+  display: string,
+  currentTag: string,
+  beforeLines: readonly string[],
+  start: number,
+  end: number,
+  label: string,
+  focusLine?: number,
+): string {
+  const maxLine = beforeLines.length;
+  if (maxLine === 0) {
+    return `${label} — disk & [${display}#${currentTag}] remain unchanged:\n[${display}#${currentTag}]`;
+  }
+  const clamp = (n: number) => Math.max(1, Math.min(maxLine, n));
+  const cStart = clamp(start);
+  const cEnd = clamp(Math.max(start, end));
+  const out: string[] = [];
+  if (cEnd - cStart <= 12) {
+    const wStart = Math.max(1, cStart - 6);
+    const wEnd = Math.min(maxLine, cEnd + 6);
+    // Cap total lines shown to <= 16 lines around the focus or hunk center
+    let finalStart = wStart;
+    let finalEnd = wEnd;
+    if (finalEnd - finalStart + 1 > 16) {
+      const center = focusLine !== undefined ? clamp(focusLine) : Math.floor((cStart + cEnd) / 2);
+      finalStart = Math.max(1, center - 6);
+      finalEnd = Math.min(maxLine, center + 6);
+    }
+    out.push(`${label} (${finalStart}..${finalEnd}) — disk & [${display}#${currentTag}] remain unchanged:`);
+    out.push(`[${display}#${currentTag}]`);
+    for (let ln = finalStart; ln <= finalEnd; ln++) {
+      out.push(`${ln}:${clipDiagnosticRow(beforeLines[ln - 1] ?? "")}`);
+    }
+  } else if (focusLine !== undefined) {
+    const center = clamp(focusLine);
+    const wStart = Math.max(1, center - 6);
+    const wEnd = Math.min(maxLine, center + 6);
+    out.push(`${label} (${wStart}..${wEnd}) — disk & [${display}#${currentTag}] remain unchanged:`);
+    out.push(`[${display}#${currentTag}]`);
+    for (let ln = wStart; ln <= wEnd; ln++) {
+      out.push(`${ln}:${clipDiagnosticRow(beforeLines[ln - 1] ?? "")}`);
+    }
+  } else {
+    const topStart = Math.max(1, cStart - 3);
+    const topEnd = Math.min(maxLine, cStart + 3);
+    const botStart = Math.max(topEnd + 1, cEnd - 3);
+    const botEnd = Math.min(maxLine, cEnd + 3);
+    out.push(`${label} (${topStart}..${topEnd}, ${botStart}..${botEnd}) — disk & [${display}#${currentTag}] remain unchanged:`);
+    out.push(`[${display}#${currentTag}]`);
+    for (let ln = topStart; ln <= topEnd; ln++) {
+      out.push(`${ln}:${clipDiagnosticRow(beforeLines[ln - 1] ?? "")}`);
+    }
+    if (botStart > topEnd + 1) out.push("…");
+    for (let ln = botStart; ln <= botEnd; ln++) {
+      out.push(`${ln}:${clipDiagnosticRow(beforeLines[ln - 1] ?? "")}`);
+    }
+  }
+  return out.join("\n");
+}
+
+const STRUCTURAL_BOUNDARY_LINE_RE = /^\s*(?:(?:export\s+|async\s+|default\s+|pub(?:\([^)]*\))?\s+)*(?:function|class|interface|type|def|func|with|impl|struct|enum|trait|mod|describe|it|test)\b|<\/[A-Za-z][A-Za-z0-9._-]*>|[}\])]+[,;]?$)/;
+
+function detectBoundaryEatHints(
+  beforeLines: readonly string[],
+  afterText: string,
+  groups: ReadonlyArray<{ label: string; beforeSpan: { start: number; end: number } }>,
+): string[] {
+  const hints: string[] = [];
+  const afterSet = new Set(splitLogicalLines(afterText).lines.map(l => l.trim()));
+  const seenLine = new Set<number>();
+  for (const g of groups.slice(0, 3)) {
+    const edgeLines = [...new Set([g.beforeSpan.start, g.beforeSpan.end])];
+    for (const ln of edgeLines) {
+      if (seenLine.has(ln) || ln < 1 || ln > beforeLines.length) continue;
+      const raw = beforeLines[ln - 1] ?? "";
+      const trimmed = raw.trim();
+      if (!trimmed || !STRUCTURAL_BOUNDARY_LINE_RE.test(raw)) continue;
+      // Flag when a structural opening/closing boundary at the edge of REPLACE N..M was clipped/dropped
+      const isClosing = /^[}\])]+[,;]?$/.test(trimmed) || /^<\/[A-Za-z]/.test(trimmed);
+      const dropped = isClosing
+        ? (beforeLines.filter(l => l.trim() === trimmed).length > splitLogicalLines(afterText).lines.filter(l => l.trim() === trimmed).length)
+        : !afterSet.has(trimmed);
+      if (dropped) {
+        seenLine.add(ln);
+        const snippet = trimmed.length > 72 ? `${trimmed.slice(0, 69)}...` : trimmed;
+        hints.push(`Boundary-eat hint (${g.label}): clipped boundary line L${ln} \`${snippet}\` — verify whether L${ln} should remain outside the replaced range.`);
       }
     }
   }
-  return residuals;
+  return hints.slice(0, 2);
+}
+function renderSyntaxRefusalDetails(
+  item: PreparedSection,
+  gate: SyntaxValidationNote,
+  isolation?: SyntaxCulpritIsolation,
+): { summary: string; detail: string } {
+  const currentTag = computeTag(item.beforeNormalized);
+  const count = gate.newlyIntroduced ?? Math.max(1, gate.diagnostics.length);
+  const summary = `syntax_regression_refused (${count} newly introduced grammar problem(s); disk & [${item.display}#${currentTag}] untouched; pass ALLOW SYNTAX to bypass)`;
+  const ext = extname(item.canonicalPath).toLowerCase();
+  const isJsxOrTsx = ext === ".tsx" || ext === ".jsx";
+  const hasBareLineReplace = item.section.hunks.some(h => h.kind === "replace");
+  const jsxTip = isJsxOrTsx && hasBareLineReplace
+    ? "Tip: For .tsx/.jsx edits, prefer REPLACE MATCH: (-OLD / +NEW) or REPLACE SYMBOL <name>: to avoid line-boundary drift."
+    : undefined;
+
+  const beforeLines = splitLogicalLines(item.beforeNormalized).lines;
+  const afterLines = splitLogicalLines(item.afterNormalized).lines;
+  const parts: string[] = [];
+
+  if (isolation && isolation.culprits.length > 0) {
+    const culpritList = isolation.culprits
+      .map(c => `#${c.group.index + 1} (${c.group.label} — +${c.addedErrors} grammar error${c.addedErrors === 1 ? "" : "s"})`)
+      .join(", ");
+    const cleanOneBased = isolation.cleanIndices.map(i => i + 1);
+    const cleanClause = cleanOneBased.length > 0
+      ? `; Hunk${cleanOneBased.length === 1 ? "" : "s"} ${formatHunkIndexRanges(cleanOneBased)} parse${cleanOneBased.length === 1 ? "s" : ""} cleanly.`
+      : ".";
+    parts.push(`Culprit hunk(s): ${culpritList}${cleanClause}`);
+    parts.push(gate.text);
+    const eatHints = detectBoundaryEatHints(beforeLines, item.afterNormalized, isolation.culprits.map(c => c.group));
+    if (eatHints.length > 0) parts.push(eatHints.join("\n"));
+
+    const shownCulprits = isolation.culprits.slice(0, 2);
+    for (const culprit of shownCulprits) {
+      const hunkTag = `#${culprit.group.index + 1} (${culprit.group.label})`;
+      if (culprit.firstDiag && culprit.proposedLines && culprit.proposedLines.length > 0) {
+        parts.push(renderProposedErrorWindow(
+          culprit.proposedLines,
+          culprit.firstDiag,
+          `Proposed result for hunk ${hunkTag} around L${culprit.firstDiag.line}:${culprit.firstDiag.column}:`,
+        ));
+      }
+      const focusDiskLine = culprit.firstDiag
+        ? Math.max(culprit.group.beforeSpan.start, Math.min(culprit.group.beforeSpan.end, culprit.firstDiag.line))
+        : undefined;
+      parts.push(renderCompactDiskWindow(
+        item.display,
+        currentTag,
+        beforeLines,
+        culprit.group.beforeSpan.start,
+        culprit.group.beforeSpan.end,
+        `Untouched current disk around hunk ${hunkTag}`,
+        focusDiskLine,
+      ));
+    }
+    if (isolation.culprits.length > shownCulprits.length) {
+      parts.push(`… (+${isolation.culprits.length - shownCulprits.length} more culprit hunk(s) omitted; fix the first ${shownCulprits.length} and retry)`);
+    }
+    if (jsxTip) parts.push(jsxTip);
+    return { summary, detail: parts.join("\n\n") };
+  }
+
+  const activeGroups = groupActiveAuthoredHunks(item);
+  if (activeGroups.length > 0) {
+    const culpritLabel = activeGroups.slice(0, 2).map(g => `#${g.index + 1} (${g.label})`).join(", ");
+    parts.push(`Culprit hunk(s): ${culpritLabel}.`);
+  }
+  parts.push(gate.text);
+  const firstDiag = gate.attributable?.[0] ?? gate.diagnostics[0];
+  if (firstDiag && afterLines.length > 0) {
+    parts.push(renderProposedErrorWindow(
+      afterLines,
+      firstDiag,
+      `Proposed result around L${firstDiag.line}:${firstDiag.column}:`,
+    ));
+  }
+
+  if (activeGroups.length > 0) {
+    const eatHints = detectBoundaryEatHints(beforeLines, item.afterNormalized, activeGroups);
+    if (eatHints.length > 0) parts.push(eatHints.join("\n"));
+    for (const group of activeGroups.slice(0, 2)) {
+      const focusDiskLine = firstDiag
+        ? Math.max(group.beforeSpan.start, Math.min(group.beforeSpan.end, firstDiag.line))
+        : undefined;
+      parts.push(renderCompactDiskWindow(
+        item.display,
+        currentTag,
+        beforeLines,
+        group.beforeSpan.start,
+        group.beforeSpan.end,
+        "Untouched current disk lines",
+        focusDiskLine,
+      ));
+    }
+  } else {
+    const changed = changedOutputRange(item.beforeNormalized, item.afterNormalized);
+    parts.push(renderCompactDiskWindow(
+      item.display,
+      currentTag,
+      beforeLines,
+      changed.start,
+      changed.end,
+      "Untouched current disk lines",
+      firstDiag?.line,
+    ));
+  }
+  if (jsxTip) parts.push(jsxTip);
+  return { summary, detail: parts.join("\n\n") };
 }
 
-function retryContext(text: string, change: TargetIsland): string {
-  const lines = splitLogicalLines(text).lines;
-  const anchor = Math.min(lines.length, Math.max(1, change.sourceStartIndex + 1));
-  const start = Math.max(1, anchor - 2);
-  const end = Math.min(lines.length, Math.max(anchor, change.sourceEndIndex) + 2);
-  return formatNumberedLines(lines.slice(start - 1, end), start);
+function renderEditReceipt(files: FileOutcome[], validation: string[], withheld: Set<PreparedSection>, reserve = false, maxLedgerRowsPerFile?: number): string {
+  const rows: string[] = [];
+  for (const file of files) {
+    const item = file.item;
+    const operation = file.operation ?? "section";
+    const identity = item && file.status === "landed"
+      ? item.operation === "delete"
+        ? ` source #${item.section.tag} invalidated`
+        : item.operation === "move"
+          ? ` → [${item.destinationDisplay}#${item.section.tag}] (source invalidated)`
+          : ""
+      : item && file.status === "skipped"
+        ? ` prepared #${computeTag(item.beforeNormalized)} (current state not revalidated)`
+        : "";
+    const category = item?.effect === "final-state-unconfirmed"
+      ? "; phase=rollback-unconfirmed; final state unconfirmed—inspect source/destination"
+      : file.message
+        ? file.message === "post_commit_snapshot_unconfirmed"
+          ? "; phase=post-commit; category=snapshot_unconfirmed; source-row authority unconfirmed—inspect path"
+          : file.message === "post_commit_presentation_unconfirmed"
+            ? "; phase=post-commit; category=presentation_unconfirmed; snapshot recorded; optional explanation unavailable"
+            : `; ${file.message}`
+        : "";
+    rows.push(item && file.status === "landed" && item.operation === "edit"
+      ? `[${item.display}#${computeTag(item.beforeNormalized)}] → [${item.display}#${computeTag(item.finalText ?? item.afterNormalized)}]${category}`
+      : item && file.status === "skipped" && item.operation === "edit"
+        ? `[${item.display}#${computeTag(item.beforeNormalized)}] not edited (${splitLogicalLines(item.beforeNormalized).lines.length} rows)${category}`
+        : `${file.status} ${file.path}: ${operation}${identity}${category}${item?.effect && item.effect !== file.status ? `; physical=${item.effect}` : ""}`);
+    if (item && item.operation === "edit") {
+      const ledger = editLedger(item, reserve, file.status === "landed");
+      if (maxLedgerRowsPerFile !== undefined && ledger.length > maxLedgerRowsPerFile) {
+        rows.push(...ledger.slice(0, maxLedgerRowsPerFile));
+        rows.push(`  … (+${ledger.length - maxLedgerRowsPerFile} more hunk(s) omitted to preserve syntax diagnostic)`);
+      } else {
+        rows.push(...ledger);
+      }
+    }
+    if (item && (reserve || withheld.has(item))) rows.push("  preview withheld: text budget");
+  }
+  rows.push(...validation);
+  const landed = files.some(file => file.status === "landed");
+  const attention = files.some(file => file.status === "failed" || file.status === "cancelled" || file.changes.some(change => change.status === "rejected"));
+  if (attention) rows.push(landed ? "Needs attention: successful files remain landed." : "No changes landed.");
+  return rows.join("\n");
 }
 
-function renderRetryResiduals(residuals: StoredRetryResidual[]): string {
-  const rows = residuals.map((residual, index) => `Remaining change ${index + 1} for ${residual.path} (input line ${residual.operationLine}):\n${residual.context}`);
-  const command = residuals.length === 1 ? `edit({ input: "RETRY" })` : `edit({ input: "RETRY N" }) for one, or edit({ input: "RETRY ALL" }) for all`;
-  return `${rows.join("\n\n")}\n\nRetry with ${command}.`;
+function brief(text: string, maxBytes: number): string {
+  const buffer = Buffer.from(text.replaceAll(/[\r\n]+/g, " "), "utf8");
+  if (buffer.length <= maxBytes) return text.replaceAll(/[\r\n]+/g, " ");
+  return `${new TextDecoder("utf-8", { fatal: false }).decode(buffer.subarray(0, Math.max(0, maxBytes - 14)))}… [excerpt omitted]`;
 }
 
 function renderParsedSectionFailure(failure: PatchSectionFailure): string {
-  return `Rejected section for ${failure.path} at input line ${failure.headerLine}: ${failure.message}`;
+  return sectionFailureText(failure.headerLine, failure.message);
+}
+
+function sectionFailureText(headerLine: number, message: string): string {
+  const reason = message.replace(/^Edit rejected: /, "");
+  return /^(?:Line \d+:|.*\(edit input line \d+\):)/.test(reason) ? reason : `input line ${headerLine}: ${reason}`;
 }
 
 function combinePreparedSections(items: PreparedSection[], failures: SectionApplyFailure[]): PreparedSection[] {
@@ -311,34 +1885,29 @@ function combinePreparedSections(items: PreparedSection[], failures: SectionAppl
       continue;
     }
     const outcomes = rejectTargetConflicts(group.flatMap(item => item.outcomes));
-    const hunks = acceptedHunks(outcomes);
-    const afterNormalized = applyHunks(first.beforeNormalized, hunks, first.display);
-    const changed = firstChangedLine(first.beforeNormalized, afterNormalized);
-    const afterSeenLines = seenLinesAfterEdit(first.beforeNormalized, hunks, first.beforeSeenLines);
-    if (changed !== undefined) {
-      const context = editContextRange(afterNormalized, changed);
-      for (let line = context.start; line <= context.end; line++) afterSeenLines.add(line);
-    }
+    const targets = acceptedTargets(outcomes);
+    const afterNormalized = applyTargets(first.beforeNormalized, targets);
+    const shift = editShift(targets);
+    const lineCount = splitLogicalLines(first.beforeNormalized).lines.length;
     const section: PatchSection = {
       ...first.section,
       hunks: group.flatMap(item => item.section.hunks),
       checkLsp: group.some(item => item.section.checkLsp),
+      allowSyntax: group.some(item => item.section.allowSyntax),
       warnings: group.flatMap(item => item.section.warnings),
     };
     combined.push({
       ...first,
       section,
       afterNormalized,
-      afterSeenLines,
-      afterBlocks: blocksAfterEdit(first.beforeBlocks, first.beforeNormalized, hunks),
-      resolvedHunks: hunks.map(cloneConcreteHunk),
+      afterBlocks: blocksAfterEdit(first.beforeBlocks, shift, lineCount),
+      resolvedTargets: targets,
       outcomes,
-      warnings: [...group.flatMap(item => item.warnings), ...conflictWarnings(outcomes), `Composed ${group.length} same-path sections in input order under one atomic file replacement.`],
-      firstChanged: changed,
+      warnings: [...group.flatMap(item => item.warnings), `Composed ${group.length} same-path sections in input order under one atomic file replacement.`],
     });
   }
   return combined;
- }
+}
 
 function landedPaths(item: PreparedSection): string[] {
   if (item.operation === "move") return [item.display, item.destinationDisplay!];
@@ -348,10 +1917,10 @@ function landedPaths(item: PreparedSection): string[] {
 async function revalidatePrepared(prepared: PreparedSection[], phase: string): Promise<void> {
   for (const item of prepared) {
     if (await currentFileIdentity(item.canonicalPath) !== item.sourceIdentity) {
-      throw new Error(`Edit rejected: changed_after_preflight; ${item.display} changed ${phase}. No files were written. Re-read the affected range and retry.`);
+      throw new Error(`Edit rejected: changed_after_preflight; ${item.display} changed ${phase}. This file did not land; earlier files may have landed. Re-read the affected range and retry.`);
     }
     if (item.destinationPath && await pathExists(item.destinationPath)) {
-      throw new Error(`Edit rejected: destination_changed_after_preflight; ${item.destinationDisplay} appeared ${phase}. No files were written.`);
+      throw new Error(`Edit rejected: destination_changed_after_preflight; ${item.destinationDisplay} appeared ${phase}. This file did not land; earlier files may have landed.`);
     }
   }
 }
@@ -362,56 +1931,50 @@ async function stagePrepared(prepared: PreparedSection[]): Promise<StagedSection
   try {
     for (let index = 0; index < prepared.length; index++) {
       const item = prepared[index]!;
-      if (item.operation === "edit" && isUpdatedFieldEligiblePath(item.canonicalPath)) {
-        item.metadataTime = new Date();
-        const stamp = stampUpdatedField(item.afterNormalized, item.metadataTime);
-        // The preview moves to the metadata if that becomes the first change.
-        // Retain observed/authored rows, not the former preview's unseen neighbors.
-        item.afterSeenLines = seenLinesAfterEdit(item.beforeNormalized, item.resolvedHunks ?? [], item.beforeSeenLines);
-        const insertion = stamp.insertion;
-        if (insertion) {
-          const hunk: ConcreteHunk = { kind: "insert", position: "before", lineNumber: insertion.line, line: item.section.headerLine, body: splitLogicalLines(stamp.text).lines.slice(insertion.line - 1, insertion.line - 1 + insertion.count) };
-          item.afterSeenLines = seenLinesAfterEdit(item.afterNormalized, [hunk], item.afterSeenLines);
-          item.afterBlocks = blocksAfterEdit(item.afterBlocks, item.afterNormalized, [hunk]);
-          for (let line = insertion.line; line < insertion.line + insertion.count; line++) item.afterSeenLines.delete(line);
-          item.metadataInsertion = insertion;
-        }
-        if (stamp.text !== item.afterNormalized) item.afterSeenLines.delete(stamp.updatedLine);
-        item.afterNormalized = stamp.text;
-        item.firstChanged = firstChangedLine(item.beforeNormalized, stamp.text);
-        const context = editContextRange(stamp.text, item.firstChanged ?? 1);
-        for (let line = context.start; line <= context.end; line++) item.afterSeenLines.add(line);
-      }
+      item.effect = "not-landed";
+      item.confirmation = mutationConfirmation();
       const stem = `.${basename(item.canonicalPath)}.pi-edit-${batchId}-${index}`;
       const temporaryPath = join(dirname(item.canonicalPath), `${stem}.tmp`);
       const backupPath = join(dirname(item.canonicalPath), `${stem}.bak`);
       const persisted = item.operation === "edit" ? item.bom + restoreLineEndings(item.afterNormalized, item.lineEnding) : item.beforeRaw;
+      item.finalBytes = item.operation === "edit" ? Buffer.from(persisted) : item.operation === "delete" ? Buffer.alloc(0) : item.beforeBytes;
+      const decoded = item.finalBytes.toString("utf8");
+      item.finalText = normalizeToLF(item.bom && decoded.startsWith(item.bom) ? decoded.slice(item.bom.length) : decoded);
       const entry: StagedSection = { item, temporaryPath, backupPath, persisted, temporaryPresent: true, backupPresent: false };
       staged.push(entry);
       if (item.operation === "edit") {
         await stageAtomicEdit(item.canonicalPath, temporaryPath, persisted, item.mode);
       } else {
-        await writeFile(temporaryPath, persisted, { encoding: "utf8", mode: item.mode & 0o777 });
+        await writeFile(temporaryPath, item.beforeBytes, { mode: item.mode & 0o777 });
       }
     }
     return staged;
   } catch (error) {
+    for (const item of prepared) item.failure = { phase: "staging", reason: "staging_failed" };
     await cleanupStaged(staged);
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Edit rejected: staging_failed; no files were written.\n${message}`);
+    throw new Error(`Edit rejected: staging_failed; this file did not land; earlier files may have landed.\n${message}`);
   }
 }
 
-async function commitStaged(staged: StagedSection[]): Promise<string> {
+async function commitStaged(staged: StagedSection[], signal?: AbortSignal): Promise<string> {
   if (staged.length !== 1) throw new Error(`internal_edit_contract: file-local commit expected one staged file, received ${staged.length}`);
   const entry = staged[0]!;
   try {
     if (entry.item.operation === "edit") {
       if ((entry.item.mode & 0o222) === 0) throw new Error(`EACCES: ${entry.item.display} is not writable`);
-      await link(entry.item.canonicalPath, entry.backupPath);
+      try {
+        await link(entry.item.canonicalPath, entry.backupPath);
+      } catch (linkError: any) {
+        if (linkError?.code === "EXDEV" || linkError?.code === "ENOTSUP" || linkError?.code === "EPERM") {
+          await copyFile(entry.item.canonicalPath, entry.backupPath);
+        } else {
+          throw linkError;
+        }
+      }
       entry.backupPresent = true;
-      const backupRaw = await readFile(entry.backupPath, "utf8");
-      if (backupRaw !== entry.item.beforeRaw) throw new Error(`changed_after_preflight: ${entry.item.display} changed immediately before atomic replacement`);
+      const backupBytes = await readFile(entry.backupPath);
+      if (!backupBytes.equals(entry.item.beforeBytes)) throw new Error(`changed_after_preflight: ${entry.item.display} changed immediately before atomic replacement`);
       await rename(entry.temporaryPath, entry.item.canonicalPath);
       entry.temporaryPresent = false;
     } else if (entry.item.operation === "delete") {
@@ -419,53 +1982,88 @@ async function commitStaged(staged: StagedSection[]): Promise<string> {
     } else {
       await rename(entry.item.canonicalPath, entry.item.destinationPath!);
     }
+    entry.item.effect = "landed";
   } catch (error) {
+    entry.item.failure = { phase: "commit", reason: "commit_failed" };
     try {
-      await rollbackEntry(entry);
+      const restored = await rollbackEntry(entry);
+      entry.item.effect = restored ? "restored-after-failure" : "not-landed";
     } catch (rollbackError) {
+      entry.item.failure = { phase: "rollback", reason: "rollback_incomplete" };
       entry.preserveBackup = true;
-      throw new Error(`Edit failed: rollback_incomplete. Inspect ${entry.item.display} before continuing.\nCommit error: ${error instanceof Error ? error.message : String(error)}\nRollback error: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
+      entry.item.effect = "final-state-unconfirmed";
+      throw new Error(`Edit failed: rollback_incomplete. Final state unconfirmed; inspect ${entry.item.display} before continuing. Commit category=${error instanceof Error ? error.name : "unknown"}; rollback category=${rollbackError instanceof Error ? rollbackError.name : "unknown"}.`);
     }
-    throw new Error(`Edit rejected: commit_failed; ${entry.item.display} was restored and unrelated successful files remain landed.\n${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`Edit rejected: commit_failed; ${entry.item.display} was restored and unrelated successful files remain landed. Category=${error instanceof Error ? error.name : "unknown"}.`);
   }
 
-  resetNoChangeAttempts(entry.item.sessionKey, entry.item.canonicalPath);
-  if (entry.item.operation === "edit") {
-    const snapshot = snapshots.record(entry.item.canonicalPath, entry.item.afterNormalized, entry.item.afterSeenLines, entry.item.afterBlocks);
-    return renderEditResult(entry.item, snapshot.tag);
+  // Nothing below can undo the physical commit. Snapshot, render and advisory
+  // failures must not turn a landed file into a false failed/no-write receipt.
+  try {
+    resetNoChangeAttempts(entry.item.sessionKey, entry.item.canonicalPath);
+    invalidateSeenFileAcrossSessions(entry.item.canonicalPath);
+    if (entry.item.destinationPath) invalidateSeenFileAcrossSessions(entry.item.destinationPath);
+    if (entry.item.operation === "edit") {
+      const finalText = entry.item.finalText ?? entry.item.afterNormalized;
+      const finalLineCount = splitLogicalLines(finalText).lines.length;
+      const allLines = Array.from({ length: finalLineCount }, (_, index) => index + 1);
+      const structural = await resolveStructuralBlocks({ path: entry.item.canonicalPath, text: finalText, timeoutMs: 2_000, signal }).catch(() => undefined);
+      const blocks = structural?.blocks ?? entry.item.afterBlocks;
+      const snapshot = snapshots.record(entry.item.canonicalPath, finalText, allLines, blocks);
+      entry.item.afterBlocks = blocks;
+      entry.item.confirmation!.snapshot = "recorded";
+      const result = renderEditResult(entry.item, snapshot.tag);
+      entry.item.confirmation!.presentation = "recorded";
+      return result;
+    }
+    if (entry.item.operation === "delete") {
+      snapshots.invalidate(entry.item.canonicalPath);
+      entry.item.confirmation!.snapshot = "invalidated";
+      entry.item.confirmation!.presentation = "recorded";
+      return `Deleted file ${entry.item.display} (verified hash #${entry.item.section.tag}).`;
+    }
+    snapshots.invalidate(entry.item.destinationPath!);
+    const movedLines = Array.from({ length: splitLogicalLines(entry.item.beforeNormalized).lines.length }, (_, index) => index + 1);
+    const structural = await resolveStructuralBlocks({ path: entry.item.destinationPath!, text: entry.item.beforeNormalized, timeoutMs: 2_000, signal }).catch(() => undefined);
+    const blocks = structural?.blocks ?? entry.item.afterBlocks;
+    if (!snapshots.relocate(entry.item.canonicalPath, entry.item.destinationPath!, entry.item.beforeDigest)) {
+      snapshots.invalidate(entry.item.canonicalPath);
+      snapshots.record(entry.item.destinationPath!, entry.item.beforeNormalized, movedLines, blocks);
+    } else {
+      snapshots.record(entry.item.destinationPath!, entry.item.beforeNormalized, movedLines, blocks);
+    }
+    entry.item.confirmation!.snapshot = "recorded";
+    entry.item.confirmation!.presentation = "recorded";
+    return `${formatHeader(entry.item.destinationDisplay!, entry.item.section.tag)}\nMoved file ${entry.item.display} to ${entry.item.destinationDisplay}.`;
+  } catch {
+    entry.item.confirmation!.presentation = "unconfirmed";
+    entry.item.failure = { phase: "postcommit", reason: "snapshot_or_presentation_unconfirmed" };
+    if (entry.item.confirmation!.snapshot === "not-requested") entry.item.confirmation!.snapshot = "unconfirmed";
+    return `Post-commit snapshot/render failed for ${entry.item.display}; filesystem operation landed. ${entry.item.confirmation!.snapshot === "unconfirmed" ? "Source-row authority unconfirmed; inspect the path before another edit." : "Snapshot recorded; optional explanation unavailable."}`;
   }
-  if (entry.item.operation === "delete") {
-    snapshots.invalidate(entry.item.canonicalPath);
-    return `Deleted file ${entry.item.display} (verified hash #${entry.item.section.tag}).`;
-  }
-  snapshots.invalidate(entry.item.destinationPath!);
-  if (!snapshots.relocate(entry.item.canonicalPath, entry.item.destinationPath!, entry.item.beforeDigest)) {
-    snapshots.invalidate(entry.item.canonicalPath);
-    snapshots.record(entry.item.destinationPath!, entry.item.beforeNormalized, entry.item.afterSeenLines, entry.item.afterBlocks);
-  }
-  return `${formatHeader(entry.item.destinationDisplay!, entry.item.section.tag)}\nMoved file ${entry.item.display} to ${entry.item.destinationDisplay}. The hash and previously displayed line authority moved with the file.`;
 }
 
-async function rollbackEntry(entry: StagedSection): Promise<void> {
+async function rollbackEntry(entry: StagedSection): Promise<boolean> {
   const item = entry.item;
   if (item.operation === "edit") {
-    if (await pathExists(item.canonicalPath) && computeDigest(normalizeForSnapshot(await readFile(item.canonicalPath, "utf8"))) === item.beforeDigest) return;
+    if (await pathExists(item.canonicalPath) && (await readFile(item.canonicalPath)).equals(item.beforeBytes)) return false;
     if (entry.backupPresent && await pathExists(entry.backupPath)) {
       await rename(entry.backupPath, item.canonicalPath);
       entry.backupPresent = false;
       await syncDirectory(dirname(item.canonicalPath));
-    } else await writeFile(item.canonicalPath, item.beforeRaw, "utf8");
-    return;
+    } else await writeFile(item.canonicalPath, item.beforeBytes);
+    return true;
   }
   if (item.operation === "delete") {
-    if (!await pathExists(item.canonicalPath)) await writeFile(item.canonicalPath, item.beforeRaw, { encoding: "utf8", mode: item.mode & 0o777 });
-    else if (computeDigest(normalizeForSnapshot(await readFile(item.canonicalPath, "utf8"))) !== item.beforeDigest) throw new Error("source path contains unexpected bytes during rollback");
-    return;
+    if (!await pathExists(item.canonicalPath)) { await writeFile(item.canonicalPath, item.beforeBytes, { mode: item.mode & 0o777 }); return true; }
+    if (!(await readFile(item.canonicalPath)).equals(item.beforeBytes)) throw new Error("source path contains unexpected bytes during rollback");
+    return false;
   }
   const sourceExists = await pathExists(item.canonicalPath);
   const destinationExists = await pathExists(item.destinationPath!);
-  if (!sourceExists && destinationExists) await rename(item.destinationPath!, item.canonicalPath);
-  else if (!sourceExists || destinationExists) throw new Error("move rollback found an ambiguous source/destination state");
+  if (!sourceExists && destinationExists) { await rename(item.destinationPath!, item.canonicalPath); return true; }
+  if (!sourceExists || destinationExists) throw new Error("move rollback found an ambiguous source/destination state");
+  return false;
 }
 
 async function cleanupStaged(staged: StagedSection[]): Promise<void> {
@@ -499,8 +2097,6 @@ async function sourceHasExtendedAttributes(source: string): Promise<boolean> {
     extendedAttributePresence.set(source, present);
     return present;
   } catch {
-    // If metadata inspection itself is unavailable, preserve by taking the
-    // slower metadata-copy path rather than silently dropping attributes.
     extendedAttributePresence.set(source, true);
     return true;
   }
@@ -512,7 +2108,18 @@ async function syncDirectory(path: string): Promise<void> {
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
-async function prepareSection(cwd: string, section: PatchSection, recoverAuthority?: RecoverEditAuthority): Promise<PreparedSection> {
+function reearned<T extends Snapshot | undefined>(snapshot: T, canonicalPath: string, recoverAuthority?: RecoverEditAuthority): T {
+  if (snapshot) snapshots.reearn(snapshot, text => recoverAuthority?.(canonicalPath, text));
+  return snapshot;
+}
+
+async function prepareSection(
+  cwd: string,
+  section: PatchSection,
+  signal?: AbortSignal,
+  recoverAuthority?: RecoverEditAuthority,
+  syntaxResolver?: SyntaxDiagnosticsResolver,
+): Promise<PreparedSection> {
   let absolutePath = resolvePath(cwd, section.path);
   let pathRecoveryWarning: string | undefined;
   let info;
@@ -531,7 +2138,8 @@ async function prepareSection(cwd: string, section: PatchSection, recoverAuthori
   if (section.fileOperation && (await lstat(absolutePath)).isSymbolicLink()) throw new Error(`Edit rejected: symlink_source; whole-file operations refuse symlink sources: ${section.path}.`);
   const canonicalPath = canonicalMutationPath(absolutePath);
   const display = displayPath(cwd, absolutePath, section.path);
-  const beforeRaw = await readFile(canonicalPath, "utf8");
+  const beforeBytes = await readFile(canonicalPath);
+  const beforeRaw = beforeBytes.toString("utf8");
   const sourceIdentity = fileIdentity(info);
   assertTextLike(section.path, beforeRaw);
   const { bom, text } = stripBom(beforeRaw);
@@ -539,23 +2147,15 @@ async function prepareSection(cwd: string, section: PatchSection, recoverAuthori
   const beforeNormalized = normalizeToLF(text);
   const beforeDigest = computeDigest(beforeNormalized);
   const liveTag = computeTag(beforeNormalized);
-  const stored = snapshots.byTag(canonicalPath, section.tag);
-  let provenance: Snapshot | undefined;
-  let appliedHunks: ConcreteHunk[] = [];
-  let outcomes: ChangeOutcome[] = [];
-  let currentSeenLines: Set<number> | undefined;
+  const stored = reearned(snapshots.byTag(canonicalPath, section.tag), canonicalPath, recoverAuthority);
   const warnings: string[] = [...section.warnings, ...(pathRecoveryWarning ? [pathRecoveryWarning] : [])];
 
   if (section.fileOperation) {
     const projectRoot = await realpath(cwd);
-    if (liveTag !== section.tag) throw mismatchError(display, section, liveTag, beforeNormalized, Boolean(stored), "whole-file operations require the exact current hash; stale recovery is not allowed");
-    provenance = snapshots.byContent(canonicalPath, beforeNormalized) ?? snapshots.restore(canonicalPath, beforeNormalized);
-    if (!provenance) {
-      // Whole-file intent still needs the current hash, not a whole-file read.
-      // But moving a file must not invent row authority for later line edits.
-      provenance = snapshots.record(canonicalPath, beforeNormalized, recoverAuthority?.(canonicalPath, beforeNormalized) ?? []);
+    if (liveTag !== section.tag) {
+      throw mismatchError(display, section, liveTag, beforeNormalized, Boolean(stored), "whole-file operations require the exact current hash");
     }
-    if (provenance.tag !== section.tag) throw mismatchError(display, section, liveTag, beforeNormalized, false, "exact current-content snapshot is unavailable or ambiguous");
+    const existing = reearned(snapshots.byContent(canonicalPath, beforeNormalized), canonicalPath, recoverAuthority);
     let destinationPath: string | undefined;
     let destinationDisplay: string | undefined;
     if (section.fileOperation.kind === "move_file") {
@@ -575,58 +2175,113 @@ async function prepareSection(cwd: string, section: PatchSection, recoverAuthori
       beforeDigest,
       sourceIdentity,
       afterNormalized: beforeNormalized,
-      beforeSeenLines: new Set(provenance.seenLines ?? []),
-      beforeBlocks: provenance.blocks ? [...provenance.blocks] : undefined,
-      afterBlocks: provenance.blocks ? [...provenance.blocks] : undefined,
-      afterSeenLines: new Set(provenance.seenLines ?? []),
+      beforeBlocks: existing?.blocks ? [...existing.blocks] : undefined,
+      afterBlocks: existing?.blocks ? [...existing.blocks] : undefined,
       warnings,
       bom,
       lineEnding,
       beforeRaw,
+      beforeBytes,
       mode: info.mode,
       sessionKey: cwd,
       outcomes: [],
     };
   }
 
-  if (liveTag === section.tag) {
-    provenance = snapshots.byContent(canonicalPath, beforeNormalized);
-    if (!provenance) {
-      provenance = snapshots.restore(canonicalPath, beforeNormalized)
-        ?? snapshots.record(canonicalPath, beforeNormalized, recoverAuthority?.(canonicalPath, beforeNormalized) ?? []);
-      if (provenance.seenLines === undefined || provenance.seenLines.size > 0) {
-        warnings.push(`Re-authorized ${display} from previously delivered unchanged source; no additional read required.`);
+  let appliedTargets: TargetIsland[] = [];
+  let outcomes: ChangeOutcome[] = [];
+  let beforeBlocks: SnapshotBlock[] | undefined;
+
+  const assertNoClippedHunkEdits = (clipped: ReadonlySet<number> | undefined, hunks: ConcreteHunk[]) => {
+    if (!clipped?.size) return;
+    for (const h of hunks) {
+      if (h.kind !== "replace" && h.kind !== "delete") continue;
+      for (let ln = h.start; ln <= h.end; ln++) {
+        if (clipped.has(ln)) {
+          const winStart = Math.max(1, h.start - 2);
+          const winEnd = h.end + 2;
+          throw new Error(
+            `Line ${ln} in ${display} was clipped with "…" in compact search output and has not been read verbatim; call read({ path: "${display}:${winStart}..${winEnd}" }) before modifying line ${ln}.`,
+          );
+        }
       }
     }
-    currentSeenLines = provenance.seenLines;
-    const resolved = resolveBlockHunks(section.hunks, provenance, display);
-    const repaired = repairResolvedHunks(provenance.text, resolved.hunks);
-    const preparedTargets = compileCurrentTargetOutcomes(section, provenance, resolved.hunks, repaired.hunks, repaired.warningsByOperation, repaired.outcomes);
+  };
+
+  if (liveTag === section.tag) {
+    // V3 Contract: exact [path#HASH] match = full current-file coordinate authority,
+    // except lines explicitly ellipsis-clipped in compact search output until read verbatim.
+    const existing = reearned(
+      snapshots.byContent(canonicalPath, beforeNormalized) ?? snapshots.restore(canonicalPath, beforeNormalized),
+      canonicalPath,
+      recoverAuthority,
+    );
+    const resolved = await resolveSectionHunks(section.hunks, beforeNormalized, existing?.blocks, canonicalPath, display, liveTag, signal, true, syntaxResolver);
+    assertNoClippedHunkEdits(
+      existing?.clippedLines ?? snapshots.clippedLinesFor(canonicalPath, beforeDigest, true),
+      resolved.hunks,
+    );
+    beforeBlocks = resolved.blocks;
+    const repaired = await filterRepairsBySyntaxMonotonicity({
+      path: canonicalPath,
+      baseText: beforeNormalized,
+      resolved: resolved.hunks,
+      repaired: repairResolvedHunks(beforeNormalized, resolved.hunks, resolved.skipRepair),
+      syntaxResolver,
+      signal,
+    });
+    const preparedTargets = compileCurrentTargetOutcomes(
+      section,
+      beforeNormalized,
+      splitLogicalLines(beforeNormalized).lines,
+      resolved.hunks,
+      repaired.hunks,
+      repaired.warningsByOperation,
+      repaired.outcomes,
+      resolved.snappedNotes,
+    );
     outcomes = preparedTargets.outcomes;
-    appliedHunks = preparedTargets.hunks;
-    warnings.push(...resolved.warnings, ...repaired.warnings, ...preparedTargets.warnings);
+    appliedTargets = preparedTargets.targets;
+    warnings.push(...resolved.warnings, ...preparedTargets.warnings);
   } else if (stored) {
-    provenance = stored;
-    const resolved = resolveBlockHunks(section.hunks, stored, display);
-    const repaired = repairResolvedHunks(stored.text, resolved.hunks);
-    const preparedTargets = await compileStaleTargetOutcomes(section, canonicalPath, stored, beforeNormalized, resolved.hunks, repaired.hunks, repaired.warningsByOperation, repaired.outcomes);
+    // Shifted prior-snapshot recovery: succeeds cleanly ONLY when every target row is
+    // unchanged, non-clipped, and non-conflicting on disk; otherwise fails cleanly with [display#CURRENT_TAG].
+    const resolved = await resolveSectionHunks(section.hunks, stored.text, stored.blocks, canonicalPath, display, stored.tag, signal);
+    assertNoClippedHunkEdits(
+      stored.clippedLines ?? snapshots.clippedLinesFor(canonicalPath, stored.digest, true),
+      resolved.hunks,
+    );
+    const repaired = await filterRepairsBySyntaxMonotonicity({
+      path: canonicalPath,
+      baseText: stored.text,
+      resolved: resolved.hunks,
+      repaired: repairResolvedHunks(stored.text, resolved.hunks, resolved.skipRepair),
+      syntaxResolver,
+      signal,
+    });
+    const preparedTargets = await compileStaleTargetOutcomes(
+      section,
+      canonicalPath,
+      display,
+      stored,
+      beforeNormalized,
+      liveTag,
+      resolved.hunks,
+      repaired.hunks,
+      repaired.warningsByOperation,
+      repaired.outcomes,
+    );
     outcomes = preparedTargets.outcomes;
-    appliedHunks = preparedTargets.hunks;
-    const currentSnapshot = snapshots.byContent(canonicalPath, beforeNormalized);
-    currentSeenLines = currentSnapshot?.seenLines ?? seenLinesStillAtSameCoordinates(stored, beforeNormalized);
-    warnings.push(...resolved.warnings, ...repaired.warnings, ...preparedTargets.warnings);
+    appliedTargets = preparedTargets.targets;
+    warnings.push(...resolved.warnings, ...preparedTargets.warnings);
   } else {
     throw mismatchError(display, section, liveTag, beforeNormalized, false);
   }
 
-  const afterNormalized = applyHunks(beforeNormalized, appliedHunks, display);
-  const changed = firstChangedLine(beforeNormalized, afterNormalized);
-  const afterSeenLines = seenLinesAfterEdit(beforeNormalized, appliedHunks, currentSeenLines);
-  const afterBlocks = liveTag === section.tag ? blocksAfterEdit(provenance?.blocks, beforeNormalized, appliedHunks) : undefined;
-  if (changed !== undefined) {
-    const context = editContextRange(afterNormalized, changed);
-    for (let line = context.start; line <= context.end; line++) afterSeenLines.add(line);
-  }
+  const afterNormalized = applyTargets(beforeNormalized, appliedTargets);
+  const shift = editShift(appliedTargets);
+  const lineCount = splitLogicalLines(beforeNormalized).lines.length;
+  const afterBlocks = liveTag === section.tag ? blocksAfterEdit(beforeBlocks, shift, lineCount) : undefined;
   return {
     section,
     operation: "edit",
@@ -636,23 +2291,20 @@ async function prepareSection(cwd: string, section: PatchSection, recoverAuthori
     beforeNormalized,
     beforeDigest,
     sourceIdentity,
-    beforeSeenLines: new Set(currentSeenLines ?? []),
-    beforeBlocks: liveTag === section.tag && provenance?.blocks ? [...provenance.blocks] : undefined,
+    beforeBlocks: liveTag === section.tag && beforeBlocks ? [...beforeBlocks] : undefined,
     afterNormalized,
-    afterSeenLines,
     afterBlocks,
-    resolvedHunks: appliedHunks.map(hunk => hunk.kind === "replace" || hunk.kind === "insert" ? { ...hunk, body: [...hunk.body] } : { ...hunk }),
+    resolvedTargets: appliedTargets,
     warnings,
     bom,
     lineEnding,
     beforeRaw,
-    firstChanged: changed,
+    beforeBytes,
     mode: info.mode,
     sessionKey: cwd,
     outcomes,
   };
 }
-
 
 async function recoverMissingSectionPath(cwd: string, section: PatchSection, authoredPath: string): Promise<string | undefined> {
   const name = basename(authoredPath);
@@ -666,59 +2318,711 @@ async function recoverMissingSectionPath(cwd: string, section: PatchSection, aut
   return info?.isFile() && !info.isSymbolicLink() ? candidate : undefined;
 }
 
+interface ResolvedSectionHunks {
+  hunks: ConcreteHunk[];
+  skipRepair: boolean[];
+  warnings: string[];
+  snappedNotes: Map<number, string>;
+  blocks?: SnapshotBlock[];
+}
+
+function formatAmbiguousMatchContexts(sourceLines: string[], matches: number[], matchLen: number): string {
+  const MAX_SITES = 4;
+  const shown = matches.slice(0, MAX_SITES);
+  const pickNeighbor = (startIdx: number, allStarts: number[]): { lineNum: number; text: string } | undefined => {
+    const offsets: number[] = [];
+    for (let d = 1; d <= 3; d++) offsets.push(-d, matchLen - 1 + d);
+    let fallback: { lineNum: number; text: string } | undefined;
+    for (const off of offsets) {
+      const idx = startIdx + off;
+      if (idx < 0 || idx >= sourceLines.length) continue;
+      const trimmed = (sourceLines[idx] ?? "").trim();
+      if (!trimmed) continue;
+      const candidate = { lineNum: idx + 1, text: clipDiagnosticRow(trimmed, 96) };
+      if (!fallback) fallback = candidate;
+      const sameElsewhere = allStarts.some(other => {
+        if (other === startIdx) return false;
+        const oIdx = other + off;
+        return oIdx >= 0 && oIdx < sourceLines.length && (sourceLines[oIdx] ?? "").trim() === trimmed;
+      });
+      if (!sameElsewhere) return candidate;
+    }
+    return fallback;
+  };
+  const lines: string[] = [];
+  for (const startIdx of shown) {
+    const first = startIdx + 1;
+    const last = startIdx + matchLen;
+    const rangeLabel = first === last ? `L${first}` : `L${first}..${last}`;
+    const neighbor = pickNeighbor(startIdx, shown);
+    if (neighbor) {
+      lines.push(`  ${rangeLabel} (near L${neighbor.lineNum}: ${neighbor.text})`);
+    } else {
+      lines.push(`  ${rangeLabel}: ${clipDiagnosticRow((sourceLines[startIdx] ?? "").trim(), 96)}`);
+    }
+  }
+  if (matches.length > MAX_SITES) {
+    lines.push(`  … (+${matches.length - MAX_SITES} more match site(s))`);
+  }
+  return lines.length ? `\n${lines.join("\n")}` : "";
+}
+
+async function resolveSectionHunks(
+  hunks: Hunk[],
+  text: string,
+  cachedBlocks: SnapshotBlock[] | undefined,
+  canonicalPath: string,
+  display: string,
+  tag: string,
+  signal?: AbortSignal,
+  allowExpectedOldSnap = false,
+  syntaxResolver?: SyntaxDiagnosticsResolver,
+): Promise<ResolvedSectionHunks> {
+  const resolved: ConcreteHunk[] = [];
+  const skipRepair: boolean[] = [];
+  const warnings: string[] = [];
+  const snappedNotes = new Map<number, string>();
+  const sourceLines = splitLogicalLines(text).lines;
+  let blocks = cachedBlocks ? [...cachedBlocks] : undefined;
+  let liveResolved = false;
+
+  for (const hunk of hunks) {
+    if (hunk.kind === "replace" || hunk.kind === "delete" || hunk.kind === "insert") {
+      if (hunk.kind === "replace" && hunk.expectedOldLines && hunk.expectedOldLines.length > 0) {
+        const rangeLabel = hunk.start === hunk.end ? `${hunk.start}` : `${hunk.start}..${hunk.end}`;
+        const inBounds = hunk.start >= 1 && hunk.end <= sourceLines.length;
+        const actual = inBounds ? sourceLines.slice(hunk.start - 1, hunk.end) : [];
+        const matches = inBounds
+          && hunk.expectedOldLines.length === actual.length
+          && hunk.expectedOldLines.every((expected, idx) => expected.trim() === (actual[idx] ?? "").trim());
+        if (!matches) {
+          let snapped: { start: number; end: number } | undefined;
+          if (allowExpectedOldSnap) {
+            const expectedLen = hunk.expectedOldLines.length;
+            const statedLen = hunk.end - hunk.start + 1;
+            const winStart = Math.max(1, hunk.start - 2);
+            const winEnd = Math.min(sourceLines.length, hunk.end + 2);
+            if (Math.abs(expectedLen - statedLen) <= 2 && expectedLen <= winEnd - winStart + 1) {
+              const candidates: number[] = [];
+              for (let candStart = winStart; candStart + expectedLen - 1 <= winEnd; candStart++) {
+                let allMatch = true;
+                for (let idx = 0; idx < expectedLen; idx++) {
+                  if (hunk.expectedOldLines[idx]!.trim() !== (sourceLines[candStart - 1 + idx] ?? "").trim()) {
+                    allMatch = false;
+                    break;
+                  }
+                }
+                if (allMatch) candidates.push(candStart);
+              }
+              if (candidates.length === 1) {
+                const candStart = candidates[0]!;
+                const candEnd = candStart + expectedLen - 1;
+                const trialLines = [
+                  ...sourceLines.slice(0, candStart - 1),
+                  ...hunk.body,
+                  ...sourceLines.slice(candEnd),
+                ];
+                const trialText = joinLogicalLines(trialLines, text.endsWith("\n"));
+                const gate = await validateLandedSyntax({
+                  path: canonicalPath,
+                  before: text,
+                  after: trialText,
+                  signal,
+                  resolveDiagnostics: syntaxResolver,
+                  mode: "gate",
+                }).catch(() => undefined);
+                if (gate?.status !== "worsened") {
+                  snapped = { start: candStart, end: candEnd };
+                }
+              }
+            }
+          }
+          if (snapped) {
+            const snapLabel = snapped.start === snapped.end ? `${snapped.start}` : `${snapped.start}..${snapped.end}`;
+            const note = `snapped REPLACE ${rangeLabel} to unique -OLD match at ${snapLabel}`;
+            snappedNotes.set(resolved.length, note);
+            resolved.push({ kind: "replace", start: snapped.start, end: snapped.end, body: [...hunk.body], line: hunk.line });
+            skipRepair.push(true);
+            continue;
+          }
+          const wStart = Math.max(1, Math.min(hunk.start, Math.max(1, sourceLines.length)) - 1);
+          const wEnd = Math.min(sourceLines.length, Math.max(hunk.end, wStart) + 1);
+          const cappedEnd = Math.min(wEnd, wStart + MISMATCH_MAX_LINES - 1);
+          const excerpt: string[] = [`[${display}#${tag}]`];
+          for (let ln = wStart; ln <= cappedEnd; ln++) {
+            excerpt.push(`${ln}:${clipDiagnosticRow(sourceLines[ln - 1] ?? "")}`);
+          }
+          if (cappedEnd < wEnd) excerpt.push(`… (${wEnd - cappedEnd} more line(s) omitted)`);
+          throw new Error(
+            `Edit rejected: stale_content_assertion; ${display} (edit input line ${hunk.line}): -OLD rows under REPLACE ${rangeLabel}: did not match current lines ${rangeLabel} in #${tag} (expected ${hunk.expectedOldLines.length} line(s), range has ${actual.length}).\n${excerpt.join("\n")}`,
+          );
+        }
+        resolved.push({ kind: "replace", start: hunk.start, end: hunk.end, body: [...hunk.body], line: hunk.line });
+      } else {
+        resolved.push(hunk);
+      }
+      skipRepair.push(false);
+      continue;
+    }
+    if (hunk.kind === "match_replace") {
+      const matches = findExactLineMatches(sourceLines, hunk.oldLines);
+      if (matches.length === 0) {
+        const nearestHint = formatNearestMatchCandidate(sourceLines, hunk.oldLines);
+        throw new Error(`Edit rejected: match_not_found; ${display} (edit input line ${hunk.line}): REPLACE MATCH block did not match any contiguous lines in #${tag}. Check indentation/content or read the target range.${nearestHint}`);
+      }
+      if (matches.length > 1) {
+        const ranges = matches.map(start => {
+          const first = start + 1;
+          const last = start + hunk.oldLines.length;
+          return first === last ? `${first}` : `${first}..${last}`;
+        });
+        const firstStart = matches[0]! + 1;
+        const firstEnd = firstStart + hunk.oldLines.length - 1;
+        const firstRange = firstStart === firstEnd ? `${firstStart}` : `${firstStart}..${firstEnd}`;
+        const siteContext = formatAmbiguousMatchContexts(sourceLines, matches, hunk.oldLines.length);
+        throw new Error(`Edit rejected: match_ambiguous; ${display} (edit input line ${hunk.line}): matched at lines ${ranges.join(" and ")} — add 1–2 surrounding context lines or use REPLACE ${firstRange}:.${siteContext}`);
+      }
+      const start = matches[0]! + 1;
+      const end = start + hunk.oldLines.length - 1;
+      resolved.push(
+        hunk.body.length === 0
+          ? { kind: "delete", start, end, line: hunk.line }
+          : { kind: "replace", start, end, body: [...hunk.body], line: hunk.line },
+      );
+      skipRepair.push(true);
+      continue;
+    }
+
+    if (hunk.kind === "symbol_replace" || hunk.kind === "symbol_delete" || hunk.kind === "symbol_insert") {
+      if (!liveResolved) {
+        liveResolved = true;
+        const live = await resolveStructuralBlocks({ path: canonicalPath, text, timeoutMs: 2_000, signal }).catch(() => undefined);
+        if (live?.blocks?.length) {
+          blocks = mergeBlockLists(blocks, live.blocks);
+        }
+      }
+      const { matches, available } = matchSymbolInBlocks(hunk.symbol, blocks ?? [], sourceLines, canonicalPath);
+      if (matches.length === 0) {
+        const topAvail = available.slice(0, 12).map(info => `${info.qualifiedName} (${info.block.start}..${info.block.end})`).join(", ");
+        const availHint = topAvail ? ` Available symbols: ${topAvail}.` : " Use a concrete REPLACE/DELETE range or REPLACE MATCH:.";
+        throw new Error(`Edit rejected: symbol_not_found; ${display} hash #${tag} has no symbol matching ${JSON.stringify(hunk.symbol)}.${availHint}`);
+      }
+      if (matches.length > 1) {
+        const candidates = matches
+          .map(info => `${info.qualifiedName} (${info.block.start}..${info.block.end})`)
+          .join("; ");
+        const first = matches[0]!.block;
+        throw new Error(`Edit rejected: symbol_ambiguous; ${display} symbol ${JSON.stringify(hunk.symbol)} matched ${matches.length} declarations: ${candidates}. Use BLOCK AT ${first.start} or REPLACE ${first.start}..${first.end}.`);
+      }
+      const matched = matches[0]!;
+      const block = matched.block;
+      if (hunk.kind === "symbol_replace") {
+        resolved.push({ kind: "replace", start: block.start, end: block.end, body: [...hunk.body], line: hunk.line });
+      } else if (hunk.kind === "symbol_delete") {
+        resolved.push({ kind: "delete", start: block.start, end: block.end, line: hunk.line });
+      } else {
+        resolved.push({
+          kind: "insert",
+          position: hunk.position,
+          lineNumber: hunk.position === "before" ? block.start : block.end,
+          body: [...hunk.body],
+          line: hunk.line,
+        });
+      }
+      skipRepair.push(false);
+      const operation = hunk.kind === "symbol_replace"
+        ? "REPLACE SYMBOL"
+        : hunk.kind === "symbol_delete"
+          ? "DELETE SYMBOL"
+          : hunk.position === "before"
+            ? "INSERT BEFORE SYMBOL"
+            : "INSERT AFTER SYMBOL";
+      warnings.push(`Resolved ${operation} ${hunk.symbol} to original lines ${block.start}..${block.end} (${block.label}).`);
+      continue;
+    }
+
+    // Structural BLOCK AT N: use cached blocks first, or resolve live via native pi_nav_outline (~0.2ms).
+    let matches = (blocks ?? []).filter(block => block.start === hunk.anchor);
+    if (matches.length === 0 && !liveResolved) {
+      liveResolved = true;
+      const live = await resolveStructuralBlocks({ path: canonicalPath, text, timeoutMs: 2_000, signal }).catch(() => undefined);
+      if (live?.blocks?.length) {
+        blocks = mergeBlockLists(blocks, live.blocks);
+        matches = blocks.filter(block => block.start === hunk.anchor);
+      }
+    }
+    if (matches.length === 0) {
+      const nearby = extractBlockSymbolInfo(blocks ?? [], sourceLines)
+        .sort((a, b) => Math.abs(a.block.start - hunk.anchor) - Math.abs(b.block.start - hunk.anchor))
+        .slice(0, 4)
+        .map(info => `${info.qualifiedName} (${info.block.start}..${info.block.end})`);
+      const nearbyHint = nearby.length ? ` Nearby blocks: ${nearby.join(", ")}.` : "";
+      throw new Error(`Edit rejected: block_unavailable; ${display} hash #${tag} has no structural block beginning at line ${hunk.anchor}.${nearbyHint} Use a concrete REPLACE/DELETE range, SYMBOL <name>, or REPLACE MATCH:.`);
+    }
+    if (matches.length > 1) {
+      throw new Error(`Edit rejected: block_ambiguous; ${display} line ${hunk.anchor} maps to ${matches.length} structural spans (${matches.map(block => `${block.start}..${block.end} ${block.label}`).join("; ")}). Use a concrete range.`);
+    }
+    const block = matches[0]!;
+    if (hunk.kind === "block_replace") resolved.push({ kind: "replace", start: block.start, end: block.end, body: [...hunk.body], line: hunk.line });
+    else if (hunk.kind === "block_delete") resolved.push({ kind: "delete", start: block.start, end: block.end, line: hunk.line });
+    else if (hunk.kind === "block_insert_before") resolved.push({ kind: "insert", position: "before", lineNumber: block.start, body: [...hunk.body], line: hunk.line });
+    else resolved.push({ kind: "insert", position: "after", lineNumber: block.end, body: [...hunk.body], line: hunk.line });
+    skipRepair.push(false);
+    const operation = hunk.kind === "block_replace"
+      ? "REPLACE BLOCK AT"
+      : hunk.kind === "block_delete"
+        ? "DELETE BLOCK AT"
+        : hunk.kind === "block_insert_before"
+          ? "INSERT BEFORE BLOCK AT"
+          : "INSERT AFTER BLOCK AT";
+    warnings.push(`Resolved ${operation} ${hunk.anchor} to original lines ${block.start}..${block.end} (${block.label}).`);
+  }
+  return { hunks: resolved, skipRepair, warnings, snappedNotes, blocks };
+}
+
+function findExactLineMatches(source: readonly string[], needle: readonly string[]): number[] {
+  const hits: number[] = [];
+  if (needle.length === 0 || needle.length > source.length) return hits;
+  const maxStart = source.length - needle.length;
+  for (let start = 0; start <= maxStart; start++) {
+    let ok = true;
+    for (let offset = 0; offset < needle.length; offset++) {
+      if (source[start + offset] !== needle[offset]) { ok = false; break; }
+    }
+    if (ok) hits.push(start);
+  }
+  return hits;
+}
+
+const FUZZY_MATCH_MAX_LINES = 12;
+
+function normalizeLineForFuzzy(line: string): string {
+  return line.trim().replace(/\s+/g, " ");
+}
+
+function tokenizeLineForFuzzy(line: string): Set<string> {
+  const tokens = line.toLowerCase().match(/[a-z0-9_$]+/g);
+  return new Set(tokens ?? []);
+}
+
+function fuzzyLineSimilarity(a: string, b: string): number {
+  if (a === b) return 1.0;
+  const ta = a.trim();
+  const tb = b.trim();
+  if (ta === tb) return ta.length === 0 ? 0.95 : 0.92;
+  const na = normalizeLineForFuzzy(a);
+  const nb = normalizeLineForFuzzy(b);
+  if (na === nb) return 0.88;
+  if (na.replace(/['"`]/g, '"') === nb.replace(/['"`]/g, '"')) return 0.85;
+  const tokA = tokenizeLineForFuzzy(na);
+  const tokB = tokenizeLineForFuzzy(nb);
+  if (tokA.size === 0 && tokB.size === 0) return 0;
+  let inter = 0;
+  for (const t of tokA) if (tokB.has(t)) inter++;
+  const union = tokA.size + tokB.size - inter;
+  return union > 0 ? (inter / union) * 0.82 : 0;
+}
+
+function classifyLineMismatch(actual: string, expected: string): string {
+  if (actual.trim() === expected.trim()) return "whitespace/indent differs";
+  const na = normalizeLineForFuzzy(actual);
+  const nb = normalizeLineForFuzzy(expected);
+  if (na === nb) return "spacing differs";
+  if (na.replace(/['"`]/g, '"') === nb.replace(/['"`]/g, '"')) return "quote/spacing differs";
+  return "content differs";
+}
+
+function alignFuzzyWindow(
+  windowLines: readonly string[],
+  oldLines: readonly string[],
+): { score: number; pairs: Array<{ diskIdx: number | null; oldIdx: number | null; sim: number }> } {
+  const m = windowLines.length;
+  const n = oldLines.length;
+  if (m === n) {
+    let sum = 0;
+    const pairs: Array<{ diskIdx: number | null; oldIdx: number | null; sim: number }> = [];
+    for (let i = 0; i < m; i++) {
+      const sim = fuzzyLineSimilarity(windowLines[i]!, oldLines[i]!);
+      sum += sim;
+      pairs.push({ diskIdx: i, oldIdx: i, sim });
+    }
+    return { score: m > 0 ? sum / m : 0, pairs };
+  }
+  if (m > 60 || n > 60) {
+    const minLen = Math.min(m, n);
+    let sum = 0;
+    const pairs: Array<{ diskIdx: number | null; oldIdx: number | null; sim: number }> = [];
+    for (let i = 0; i < minLen; i++) {
+      const sim = fuzzyLineSimilarity(windowLines[i]!, oldLines[i]!);
+      sum += sim;
+      pairs.push({ diskIdx: i, oldIdx: i, sim });
+    }
+    return { score: sum / Math.max(m, n), pairs };
+  }
+  // Monotone DP alignment to detect missing or extra lines inside the block
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  const step: Uint8Array[] = Array.from({ length: m + 1 }, () => new Uint8Array(n + 1)); // 1=diag, 2=up(extra disk), 3=left(missing old)
+  for (let i = 1; i <= m; i++) step[i]![0] = 2;
+  for (let j = 1; j <= n; j++) step[0]![j] = 3;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const diag = dp[i - 1]![j - 1]! + fuzzyLineSimilarity(windowLines[i - 1]!, oldLines[j - 1]!);
+      const up = dp[i - 1]![j]!;
+      const left = dp[i]![j - 1]!;
+      if (diag >= up && diag >= left) {
+        dp[i]![j] = diag;
+        step[i]![j] = 1;
+      } else if (up >= left) {
+        dp[i]![j] = up;
+        step[i]![j] = 2;
+      } else {
+        dp[i]![j] = left;
+        step[i]![j] = 3;
+      }
+    }
+  }
+  const pairs: Array<{ diskIdx: number | null; oldIdx: number | null; sim: number }> = [];
+  let i = m;
+  let j = n;
+  while (i > 0 || j > 0) {
+    const dir = step[i]![j]!;
+    if (dir === 1 && i > 0 && j > 0) {
+      pairs.push({ diskIdx: i - 1, oldIdx: j - 1, sim: fuzzyLineSimilarity(windowLines[i - 1]!, oldLines[j - 1]!) });
+      i--;
+      j--;
+    } else if (dir === 2 && i > 0) {
+      pairs.push({ diskIdx: i - 1, oldIdx: null, sim: 0 });
+      i--;
+    } else if (j > 0) {
+      pairs.push({ diskIdx: null, oldIdx: j - 1, sim: 0 });
+      j--;
+    } else {
+      break;
+    }
+  }
+  pairs.reverse();
+  const denom = Math.max(m, n);
+  const rawScore = denom > 0 ? dp[m]![n]! / denom : 0;
+  const lengthPenalty = 0.03 * Math.abs(m - n);
+  return { score: Math.max(0, rawScore - lengthPenalty), pairs };
+}
+
+function formatNearestMatchCandidate(sourceLines: readonly string[], oldLines: readonly string[]): string {
+  const N = sourceLines.length;
+  const M = oldLines.length;
+  if (N === 0 || M === 0) return "";
+
+  const normSource = sourceLines.map(normalizeLineForFuzzy);
+  const normOld = oldLines.map(normalizeLineForFuzzy);
+  const candidateStarts = new Set<number>();
+
+  // Phase 1: anchor on any non-empty normalized line match (including first/last anchors)
+  const normIndex = new Map<string, number[]>();
+  for (let i = 0; i < N; i++) {
+    const key = normSource[i]!;
+    if (!key) continue;
+    let list = normIndex.get(key);
+    if (!list) { list = []; normIndex.set(key, list); }
+    if (list.length < 32) list.push(i);
+  }
+  for (let j = 0; j < M; j++) {
+    const key = normOld[j]!;
+    if (!key) continue;
+    const hits = normIndex.get(key);
+    if (!hits) continue;
+    for (const idx of hits) {
+      candidateStarts.add(Math.max(0, Math.min(N - 1, idx - j)));
+    }
+  }
+
+  // Phase 2: fallback anchor via highest-similarity single line (handles quote/typo diffs on every line)
+  if (candidateStarts.size === 0) {
+    let anchorJ = 0;
+    for (let j = 1; j < M; j++) {
+      if (normOld[j]!.length > normOld[anchorJ]!.length) anchorJ = j;
+    }
+    if (normOld[anchorJ]!.length > 0) {
+      const scored: Array<{ idx: number; sim: number }> = [];
+      for (let i = 0; i < N; i++) {
+        const sim = fuzzyLineSimilarity(sourceLines[i]!, oldLines[anchorJ]!);
+        if (sim >= 0.45) scored.push({ idx: i, sim });
+      }
+      scored.sort((a, b) => b.sim - a.sim || a.idx - b.idx);
+      for (const hit of scored.slice(0, 20)) {
+        candidateStarts.add(Math.max(0, Math.min(N - 1, hit.idx - anchorJ)));
+      }
+    }
+  }
+
+  if (candidateStarts.size === 0) return "";
+
+  const tryLengths = M === 1
+    ? [1]
+    : M <= 60
+      ? [...new Set([M, M + 1, Math.max(1, M - 1), M + 2, Math.max(1, M - 2)])]
+      : [M];
+
+  let best:
+    | { start: number; end: number; score: number; pairs: Array<{ diskIdx: number | null; oldIdx: number | null; sim: number }> }
+    | undefined;
+
+  for (const start of candidateStarts) {
+    for (const len of tryLengths) {
+      if (start + len > N) continue;
+      const slice = sourceLines.slice(start, start + len);
+      const aligned = alignFuzzyWindow(slice, oldLines);
+      if (!best || aligned.score > best.score) {
+        best = { start, end: start + len - 1, score: aligned.score, pairs: aligned.pairs };
+      }
+    }
+  }
+
+  const minScore = M === 1 ? 0.5 : 0.45;
+  if (!best || best.score < minScore) return "";
+
+  const renderedRows: string[] = [];
+  let firstDiffRow = -1;
+  for (const pair of best.pairs) {
+    if (pair.diskIdx !== null && pair.oldIdx !== null) {
+      const ln = best.start + pair.diskIdx + 1;
+      const actual = sourceLines[best.start + pair.diskIdx] ?? "";
+      const expected = oldLines[pair.oldIdx] ?? "";
+      if (actual === expected) {
+        renderedRows.push(`    ${ln}:${clipDiagnosticRow(actual)}`);
+      } else {
+        if (firstDiffRow < 0) firstDiffRow = renderedRows.length;
+        const reason = classifyLineMismatch(actual, expected);
+        const expPreview = clipDiagnosticRow(expected).slice(0, 72);
+        renderedRows.push(`>>> ${ln}:${clipDiagnosticRow(actual)}  // ${reason} (vs -OLD: ${JSON.stringify(expPreview)})`);
+      }
+    } else if (pair.diskIdx !== null) {
+      if (firstDiffRow < 0) firstDiffRow = renderedRows.length;
+      const ln = best.start + pair.diskIdx + 1;
+      const actual = sourceLines[best.start + pair.diskIdx] ?? "";
+      renderedRows.push(`>>> ${ln}:${clipDiagnosticRow(actual)}  // extra line on disk (not in -OLD)`);
+    } else if (pair.oldIdx !== null) {
+      if (firstDiffRow < 0) firstDiffRow = renderedRows.length;
+      const expected = oldLines[pair.oldIdx] ?? "";
+      const expPreview = clipDiagnosticRow(expected).slice(0, 80);
+      renderedRows.push(`>>> (missing on disk) -OLD: ${JSON.stringify(expPreview)}`);
+    }
+  }
+
+  let displayRows = renderedRows;
+  let omittedCount = 0;
+  if (renderedRows.length > FUZZY_MATCH_MAX_LINES) {
+    const focus = firstDiffRow >= 0 ? firstDiffRow : 0;
+    const maxSlice = FUZZY_MATCH_MAX_LINES - 1;
+    const sliceStart = Math.max(0, Math.min(renderedRows.length - maxSlice, focus - 2));
+    displayRows = renderedRows.slice(sliceStart, sliceStart + maxSlice);
+    omittedCount = renderedRows.length - displayRows.length;
+  }
+
+  const startLine = best.start + 1;
+  const endLine = best.end + 1;
+  const lines = [
+    `Nearest candidate at L${startLine}..${endLine}:`,
+    ...displayRows,
+    ...(omittedCount > 0 ? [`    … (${omittedCount} more line(s) omitted)`] : []),
+  ];
+  return `\n${lines.join("\n")}`;
+}
+
+function mergeBlockLists(existing: SnapshotBlock[] | undefined, incoming: SnapshotBlock[]): SnapshotBlock[] {
+  const byId = new Map((existing ?? []).map(block => [`${block.start}:${block.end}:${block.kind}:${block.label}`, block]));
+  for (const block of incoming) byId.set(`${block.start}:${block.end}:${block.kind}:${block.label}`, block);
+  return [...byId.values()].sort((a, b) => a.start - b.start || a.end - b.end || a.label.localeCompare(b.label));
+}
+
 interface RepairedOperations {
   hunks: Array<ConcreteHunk | undefined>;
-  warnings: string[];
   warningsByOperation: string[][];
   outcomes: ChangeOutcome[];
 }
 
-function repairResolvedHunks(text: string, hunks: ConcreteHunk[]): RepairedOperations {
+function repairResolvedHunks(text: string, hunks: ConcreteHunk[], skipRepair: boolean[]): RepairedOperations {
+  const repairableIndices = hunks.map((_, index) => index).filter(index => !skipRepair[index]);
+  if (repairableIndices.length === 0) {
+    return { hunks: [...hunks], warningsByOperation: hunks.map(() => []), outcomes: [] };
+  }
+  const repairableHunks = repairableIndices.map(index => hunks[index]!);
   try {
-    const whole = repairConcreteHunks(text, hunks);
-    const warningsByOperation = whole.hunks.map((hunk, index) => hunksEqual(hunks[index], hunk) ? [] : [...whole.warnings]);
-    return { hunks: whole.hunks, warnings: whole.warnings, warningsByOperation, outcomes: [] };
+    const whole = repairConcreteHunks(text, repairableHunks);
+    const outHunks: Array<ConcreteHunk | undefined> = [...hunks];
+    const warningsByOperation: string[][] = hunks.map(() => []);
+    repairableIndices.forEach((origIndex, pos) => {
+      outHunks[origIndex] = whole.hunks[pos];
+      warningsByOperation[origIndex] = whole.byHunk[pos] ?? [];
+    });
+    return { hunks: outHunks, warningsByOperation, outcomes: [] };
   } catch {
-    // Fall back to per-operation repair so one ambiguous operation cannot erase
-    // deterministic repairs and valid siblings. The whole-patch pass is used
-    // whenever it is itself unambiguous.
+    // Fall back to per-operation repair so one ambiguous operation cannot erase valid siblings.
   }
   const repaired: Array<ConcreteHunk | undefined> = [];
-  const warnings: string[] = [];
   const warningsByOperation: string[][] = [];
   const outcomes: ChangeOutcome[] = [];
-  for (const hunk of hunks) {
+  for (let index = 0; index < hunks.length; index++) {
+    const hunk = hunks[index]!;
+    if (skipRepair[index]) {
+      repaired.push(hunk);
+      warningsByOperation.push([]);
+      continue;
+    }
     try {
       const result = repairConcreteHunks(text, [hunk]);
       repaired.push(result.hunks[0]);
-      warningsByOperation.push(result.warnings);
-      warnings.push(...result.warnings);
+      warningsByOperation.push(result.byHunk[0] ?? []);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       repaired.push(undefined);
       warningsByOperation.push([]);
       outcomes.push({ status: "rejected", reason: "repair_ambiguous", operationLine: hunk.line, detail });
-      warnings.push(`Rejected change from input line ${hunk.line}: deterministic repair was ambiguous.`);
     }
   }
-  return { hunks: repaired, warnings, warningsByOperation, outcomes };
+  return { hunks: repaired, warningsByOperation, outcomes };
+}
+
+async function filterRepairsBySyntaxMonotonicity(input: {
+  path: string;
+  baseText: string;
+  resolved: ConcreteHunk[];
+  repaired: RepairedOperations;
+  syntaxResolver?: SyntaxDiagnosticsResolver;
+  signal?: AbortSignal;
+}): Promise<RepairedOperations> {
+  const repairedIndices: number[] = [];
+  for (let i = 0; i < input.resolved.length; i++) {
+    const cand = input.repaired.hunks[i];
+    if (cand && !hunksEqual(input.resolved[i], cand)) repairedIndices.push(i);
+  }
+  if (repairedIndices.length === 0 || !structuralLanguage(input.path) || input.signal?.aborted) {
+    return input.repaired;
+  }
+
+  const split = splitLogicalLines(input.baseText);
+  const sourceLines = split.lines;
+  const applyCandidate = (hunks: ReadonlyArray<ConcreteHunk | undefined>): string => {
+    const islands: TargetIsland[] = [];
+    for (let opIdx = 0; opIdx < hunks.length; opIdx++) {
+      const hunk = hunks[opIdx];
+      if (!hunk) continue;
+      try {
+        const compiled = compileTarget(sourceLines, hunk, {
+          sectionIndex: 0,
+          operationIndex: opIdx,
+          inputOrder: hunk.line,
+          operationLine: hunk.line,
+        });
+        islands.push(...compiled.islands);
+      } catch {
+        // Out-of-bounds hunks are reported later by compileCurrentTargetOutcomes.
+      }
+    }
+    return joinLogicalLines(applyTargetIslands(sourceLines, islands), split.trailingNewline);
+  };
+
+  const beforeDiags = await resolveCachedSyntaxDiagnostics({
+    path: input.path,
+    text: input.baseText,
+    signal: input.signal,
+    resolveDiagnostics: input.syntaxResolver,
+  });
+
+  const chosenHunks: Array<ConcreteHunk | undefined> = input.resolved.map((hunk, i) =>
+    input.repaired.hunks[i] === undefined ? undefined : hunk,
+  );
+  const chosenWarnings: string[][] = input.resolved.map(() => []);
+
+  if (!beforeDiags || input.signal?.aborted) {
+    // Syntax oracle unavailable: never accept destructive line removals blindly.
+    for (const idx of repairedIndices) {
+      const lit = input.resolved[idx]!;
+      const cand = input.repaired.hunks[idx]!;
+      const isDestructiveRemoval = lit.kind === "replace" && cand.kind === "replace" && cand.body.length < lit.body.length;
+      if (!isDestructiveRemoval) {
+        chosenHunks[idx] = cand;
+        chosenWarnings[idx] = input.repaired.warningsByOperation[idx] ?? [];
+      }
+    }
+    return { hunks: chosenHunks, warningsByOperation: chosenWarnings, outcomes: input.repaired.outcomes };
+  }
+
+  for (const idx of repairedIndices) {
+    const lit = input.resolved[idx]!;
+    const cand = input.repaired.hunks[idx]!;
+    const isDestructiveRemoval = lit.kind === "replace" && cand.kind === "replace" && cand.body.length < lit.body.length;
+    const isCloserRestore = lit.kind === "replace" && cand.kind === "replace" && cand.body.length > lit.body.length;
+    const isInsertShift = lit.kind === "insert" && cand.kind === "insert" && lit.position === "after" && cand.position === "after" && cand.lineNumber !== lit.lineNumber;
+
+    const baseCandidateText = applyCandidate(chosenHunks);
+    const trialHunks = chosenHunks.map((h, j) => j === idx ? cand : h);
+    const repairedCandidateText = applyCandidate(trialHunks);
+    if (baseCandidateText === repairedCandidateText) continue;
+
+    const [baseDiags, candDiags] = await Promise.all([
+      resolveCachedSyntaxDiagnostics({ path: input.path, text: baseCandidateText, signal: input.signal, resolveDiagnostics: input.syntaxResolver }),
+      resolveCachedSyntaxDiagnostics({ path: input.path, text: repairedCandidateText, signal: input.signal, resolveDiagnostics: input.syntaxResolver }),
+    ]);
+    if (!baseDiags || !candDiags || input.signal?.aborted) {
+      if (!isDestructiveRemoval) {
+        chosenHunks[idx] = cand;
+        chosenWarnings[idx] = input.repaired.warningsByOperation[idx] ?? [];
+      }
+      continue;
+    }
+
+    const baseErr = diffSyntaxDiagnostics(input.baseText, baseCandidateText, beforeDiags, baseDiags).unabsorbed.length;
+    const candErr = diffSyntaxDiagnostics(input.baseText, repairedCandidateText, beforeDiags, candDiags).unabsorbed.length;
+    let accept = false;
+    if (isDestructiveRemoval) {
+      const opWarnings = input.repaired.warningsByOperation[idx] ?? [];
+      const pureNonStructuralTwoSidedEcho = opWarnings.length > 0
+        && opWarnings.every(w => w === "removed duplicated unchanged boundary lines")
+        && lit.kind === "replace"
+        && lit.body.length >= 2
+        && !isStructuralBoundary(lit.body[0]!)
+        && !isStructuralBoundary(lit.body.at(-1)!);
+      // Never delete a structural/one-sided boundary line unless it strictly reduces Tree-sitter errors.
+      accept = pureNonStructuralTwoSidedEcho ? candErr <= baseErr : candErr < baseErr;
+    } else if (isCloserRestore) {
+      accept = candErr < baseErr
+        || (candErr <= baseErr && delimiterImbalance(splitLogicalLines(repairedCandidateText).lines) < delimiterImbalance(splitLogicalLines(baseCandidateText).lines));
+    } else if (isInsertShift) {
+      accept = candErr <= baseErr
+        && delimiterImbalance(splitLogicalLines(repairedCandidateText).lines) <= delimiterImbalance(splitLogicalLines(baseCandidateText).lines);
+    } else {
+      accept = candErr <= baseErr;
+    }
+    if (accept) {
+      chosenHunks[idx] = cand;
+      chosenWarnings[idx] = input.repaired.warningsByOperation[idx] ?? [];
+    }
+  }
+  return { hunks: chosenHunks, warningsByOperation: chosenWarnings, outcomes: input.repaired.outcomes };
 }
 
 interface TargetOutcomePreparation {
   outcomes: ChangeOutcome[];
-  hunks: ConcreteHunk[];
+  targets: TargetIsland[];
   warnings: string[];
 }
 
-function compileCurrentTargetOutcomes(section: PatchSection, snapshot: Snapshot, resolved: ConcreteHunk[], repaired: Array<ConcreteHunk | undefined>, repairWarnings: string[][], initialOutcomes: ChangeOutcome[]): TargetOutcomePreparation {
-  const source = splitLogicalLines(snapshot.text).lines;
+function compileCurrentTargetOutcomes(
+  section: PatchSection,
+  beforeNormalized: string,
+  source: string[],
+  resolved: ConcreteHunk[],
+  repaired: Array<ConcreteHunk | undefined>,
+  repairWarnings: string[][],
+  initialOutcomes: ChangeOutcome[],
+  snappedNotes?: ReadonlyMap<number, string>,
+): TargetOutcomePreparation {
   const outcomes: ChangeOutcome[] = [...initialOutcomes];
-  const unseen = new Set<number>();
   let phantomDeletes = 0;
   for (let operationIndex = 0; operationIndex < repaired.length; operationIndex++) {
     const hunk = repaired[operationIndex];
     if (!hunk) continue;
-    if (snapshot.text.endsWith("\n") && hunk.kind === "delete" && hunk.start === source.length + 1 && hunk.end === hunk.start) {
+    if (beforeNormalized.endsWith("\n") && hunk.kind === "delete" && hunk.start === source.length + 1 && hunk.end === hunk.start) {
       outcomes.push({ status: "skipped", reason: "no_change", operationLine: hunk.line });
       phantomDeletes++;
       continue;
@@ -735,35 +3039,119 @@ function compileCurrentTargetOutcomes(section: PatchSection, snapshot: Snapshot,
       outcomes.push({ status: "skipped", reason: "no_change", operationLine: hunk.line });
       continue;
     }
-    const wasRepaired = !hunksEqual(resolved[operationIndex], hunk);
-    for (const compiledChange of target.islands) {
-      const change = bindOperationAuthority(compiledChange, section.hunks[operationIndex]);
-      const missing = snapshot.seenLines ? change.requiredRows.filter(line => !snapshot.seenLines!.has(line)) : [];
-      if (missing.length > 0) {
-        for (const line of missing) unseen.add(line);
-        outcomes.push({ status: "held", reason: "unseen", island: change, residual: serializeTargetIsland(change, source.length) });
-        continue;
-      }
-      const concrete = target.islands.length === 1 ? cloneConcreteHunk(hunk) : targetIslandToHunk(change, source.length);
+    const snappedWarning = snappedNotes?.get(operationIndex);
+    const wasRepaired = Boolean(snappedWarning) || !hunksEqual(resolved[operationIndex], hunk);
+    const combinedWarning = [snappedWarning, ...(repairWarnings[operationIndex] ?? [])].filter(Boolean).join("; ");
+    for (const change of target.islands) {
+      const concrete = hunk.kind === "insert" ? { ...hunk, body: [...hunk.body] } : targetIslandToHunk(change, source.length);
       outcomes.push(wasRepaired
-        ? { status: "repaired", island: change, hunk: concrete, warning: repairWarnings[operationIndex]?.join(" ") || "The authored replacement was deterministically repaired." }
+        ? { status: "repaired", island: change, hunk: concrete, warning: combinedWarning || "The authored replacement was deterministically repaired." }
         : { status: "accepted", island: change, hunk: concrete });
     }
   }
   const conflicted = rejectTargetConflicts(outcomes);
   return {
     outcomes: conflicted,
-    hunks: acceptedHunks(conflicted),
-    warnings: [...(phantomDeletes ? [`Skipped ${phantomDeletes} deletion(s) of the synthetic trailing split row; the real final newline and blank lines are unchanged.`] : []), ...(unseen.size > 0 ? [renderHeldUnseen(section, snapshot, [...unseen])] : []), ...rejectionWarnings(conflicted), ...conflictWarnings(conflicted)],
+    targets: acceptedTargets(conflicted),
+    warnings: phantomDeletes ? [`Skipped ${phantomDeletes} deletion(s) of the synthetic trailing split row; the real final newline and blank lines are unchanged.`] : [],
   };
 }
 
-async function compileStaleTargetOutcomes(section: PatchSection, canonicalPath: string, snapshot: Snapshot, currentText: string, resolved: ConcreteHunk[], repaired: Array<ConcreteHunk | undefined>, repairWarnings: string[][], initialOutcomes: ChangeOutcome[]): Promise<TargetOutcomePreparation> {
+function summarizeExternalDriftRanges(previousLines: readonly string[], currentLines: readonly string[]): string {
+  if (previousLines.length + currentLines.length > 40_000) {
+    let start = 0;
+    const minLen = Math.min(previousLines.length, currentLines.length);
+    while (start < minLen && previousLines[start] === currentLines[start]) start++;
+    let prevEnd = previousLines.length - 1;
+    let curEnd = currentLines.length - 1;
+    while (prevEnd >= start && curEnd >= start && previousLines[prevEnd] === currentLines[curEnd]) {
+      prevEnd--;
+      curEnd--;
+    }
+    if (curEnd >= start) {
+      const s = start + 1;
+      const e = curEnd + 1;
+      return `external changes at ${s === e ? `L${s}` : `L${s}..${e}`}`;
+    }
+    if (prevEnd >= start) {
+      const s = start + 1;
+      const e = prevEnd + 1;
+      return `external changes at deleted old ${s === e ? `L${s}` : `L${s}..${e}`}`;
+    }
+    return "external changes at trailing newline";
+  }
+  const chunks = diffArrays([...previousLines], [...currentLines]);
+  const ranges: string[] = [];
+  let prevLine = 1;
+  let curLine = 1;
+  for (let i = 0; i < chunks.length; ) {
+    const chunk = chunks[i]!;
+    if (!chunk.added && !chunk.removed) {
+      prevLine += chunk.value.length;
+      curLine += chunk.value.length;
+      i++;
+      continue;
+    }
+    const prevStart = prevLine;
+    const curStart = curLine;
+    let removedCount = 0;
+    let addedCount = 0;
+    while (i < chunks.length && (chunks[i]!.added || chunks[i]!.removed)) {
+      const c = chunks[i]!;
+      if (c.removed) {
+        removedCount += c.value.length;
+        prevLine += c.value.length;
+      } else if (c.added) {
+        addedCount += c.value.length;
+        curLine += c.value.length;
+      }
+      i++;
+    }
+    if (addedCount > 0) {
+      const curEnd = curStart + addedCount - 1;
+      ranges.push(curStart === curEnd ? `L${curStart}` : `L${curStart}..${curEnd}`);
+    } else if (removedCount > 0) {
+      const prevEnd = prevStart + removedCount - 1;
+      const oldSpan = prevStart === prevEnd ? `L${prevStart}` : `L${prevStart}..${prevEnd}`;
+      const atCur = currentLines.length === 0 ? "file emptied" : curStart > currentLines.length ? "at EOF" : `at L${curStart}`;
+      ranges.push(`deleted old ${oldSpan} (${atCur})`);
+    }
+  }
+  if (ranges.length === 0) return "external changes at trailing newline";
+  const shown = ranges.slice(0, 6);
+  const more = ranges.length > shown.length ? ` (+${ranges.length - shown.length} more)` : "";
+  return `external changes at ${shown.join(", ")}${more}`;
+}
+
+async function compileStaleTargetOutcomes(
+  section: PatchSection,
+  canonicalPath: string,
+  display: string,
+  snapshot: Snapshot,
+  currentText: string,
+  currentTag: string,
+  resolved: ConcreteHunk[],
+  repaired: Array<ConcreteHunk | undefined>,
+  repairWarnings: string[][],
+  initialOutcomes: ChangeOutcome[],
+): Promise<TargetOutcomePreparation> {
   const previousLines = splitLogicalLines(snapshot.text).lines;
   const currentLines = splitLogicalLines(currentText).lines;
+  const isHeadSnapshot = snapshots.head(canonicalPath) === snapshot;
+  const isExternalDrift = isHeadSnapshot || !snapshots.byContent(canonicalPath, currentText);
+  if (process.env.JEITO_STRICT_EXTERNAL_HASH === "1" && isExternalDrift) {
+    const externalNote = summarizeExternalDriftRanges(previousLines, currentLines);
+    throw mismatchError(
+      display,
+      section,
+      currentTag,
+      currentText,
+      true,
+      `[external edit detected under multiplayer strict-hash mode] ${externalNote}`,
+    );
+  }
   const outcomes: ChangeOutcome[] = [...initialOutcomes];
   const warnings: string[] = [];
-  const unseen = new Set<number>();
   let phantomDeletes = 0;
   const { recoverEditAsync } = await import("./edit-recovery.ts");
 
@@ -788,28 +3176,26 @@ async function compileStaleTargetOutcomes(section: PatchSection, canonicalPath: 
       continue;
     }
     const wasRepaired = !hunksEqual(resolved[operationIndex], authored);
-    for (const compiledChange of target.islands) {
-      const change = bindOperationAuthority(compiledChange, section.hunks[operationIndex]);
-      const missing = snapshot.seenLines ? change.requiredRows.filter(line => !snapshot.seenLines!.has(line)) : [];
-      if (missing.length > 0) {
-        for (const line of missing) unseen.add(line);
-        outcomes.push({ status: "held", reason: "unseen", island: change, residual: serializeTargetIsland(change, previousLines.length) });
-        continue;
-      }
+    for (const change of target.islands) {
       const recovered = await recoverEditAsync({
         previousText: snapshot.text,
         currentText,
         hunks: [targetIslandToHunk(change, previousLines.length)],
-        authorizedLines: snapshot.seenLines ?? new Set<number>(),
-        isHeadSnapshot: snapshots.head(canonicalPath) === snapshot,
+        isHeadSnapshot,
       });
       if (!recovered.ok) {
-        outcomes.push({ status: "held", reason: "stale", island: change, residual: serializeTargetIsland(change, previousLines.length), detail: `${recovered.reason}: ${recovered.detail}` });
-        warnings.push(`Held remaining change from input line ${change.operationLine}: stale source could not be remapped safely (${recovered.reason}).`);
-        continue;
+        // Zero HELD/RETRY ceremony: fail cleanly with fresh [display#CURRENT_TAG] + ±5 window.
+        throw mismatchError(display, section, currentTag, currentText, true, `${recovered.reason}: ${recovered.detail}`);
+      }
+      const recoveredLines = splitLogicalLines(recovered.text).lines;
+      const recoveredTarget = compileTextTarget(currentLines, recoveredLines, change);
+      if (recovered.method === "three_way" && !recoveredTarget.converged) {
+        const guardFailure = verifyThreeWayPreImage(previousLines, currentLines, change, recoveredTarget.islands);
+        if (guardFailure) {
+          throw mismatchError(display, section, currentTag, currentText, true, guardFailure);
+        }
       }
       warnings.push(...recovered.warnings);
-      const recoveredTarget = compileTextTarget(currentLines, splitLogicalLines(recovered.text).lines, change);
       if (recoveredTarget.converged) {
         outcomes.push({ status: "skipped", reason: "no_change", operationLine: change.operationLine });
         continue;
@@ -817,16 +3203,54 @@ async function compileStaleTargetOutcomes(section: PatchSection, canonicalPath: 
       for (const recoveredIsland of recoveredTarget.islands) {
         const concrete = targetIslandToHunk(recoveredIsland, currentLines.length);
         outcomes.push(wasRepaired
-          ? { status: "repaired", island: recoveredIsland, hunk: concrete, warning: repairWarnings[operationIndex]?.join(" ") || "The authored replacement was deterministically repaired." }
+          ? { status: "repaired", island: recoveredIsland, hunk: concrete, warning: repairWarnings[operationIndex]?.join("; ") || "The authored replacement was deterministically repaired." }
           : { status: "accepted", island: recoveredIsland, hunk: concrete });
       }
     }
   }
-  if (unseen.size > 0) warnings.push(renderHeldUnseen(section, snapshot, [...unseen]));
   const conflicted = rejectTargetConflicts(outcomes);
   if (phantomDeletes) warnings.push(`Skipped ${phantomDeletes} deletion(s) of the synthetic trailing split row; the real final newline and blank lines are unchanged.`);
-  warnings.push(...rejectionWarnings(conflicted), ...conflictWarnings(conflicted));
-  return { outcomes: conflicted, hunks: acceptedHunks(conflicted), warnings };
+  return { outcomes: conflicted, targets: acceptedTargets(conflicted), warnings };
+}
+
+function verifyThreeWayPreImage(
+  previousLines: readonly string[],
+  currentLines: readonly string[],
+  change: TargetIsland,
+  recoveredIslands: readonly TargetIsland[],
+): string | undefined {
+  if (recoveredIslands.length === 0) return undefined;
+  if (change.kind !== "insert") {
+    const preImage = previousLines.slice(change.sourceStartIndex, change.sourceEndIndex);
+    if (preImage.length === 0) return undefined;
+    const relStart = Math.min(...recoveredIslands.map(island => island.sourceStartIndex));
+    const relEnd = Math.max(...recoveredIslands.map(island => island.sourceEndIndex));
+    const currentSlice = currentLines.slice(relStart, relEnd);
+    if (currentSlice.length !== preImage.length || !currentSlice.every((line, index) => line === preImage[index])) {
+      return "ambiguous_three_way: relocated target rows no longer match the snapshot pre-image";
+    }
+    const matches = findExactLineMatches(currentLines, preImage);
+    if (matches.length !== 1) {
+      return `ambiguous_three_way: target pre-image appears ${matches.length} times in current file`;
+    }
+    return undefined;
+  }
+  const ctxStart = Math.max(0, change.sourceStartIndex - 1);
+  const ctxEnd = Math.min(previousLines.length, change.sourceStartIndex + 1);
+  const preContext = previousLines.slice(ctxStart, ctxEnd);
+  if (preContext.length === 0) return undefined;
+  const relPoint = recoveredIslands[0]!.sourceStartIndex;
+  const beforeCount = change.sourceStartIndex - ctxStart;
+  const afterCount = ctxEnd - change.sourceStartIndex;
+  const currentContext = currentLines.slice(relPoint - beforeCount, relPoint + afterCount);
+  if (currentContext.length !== preContext.length || !currentContext.every((line, index) => line === preContext[index])) {
+    return "ambiguous_three_way: insertion anchor context no longer matches the snapshot pre-image";
+  }
+  const matches = findExactLineMatches(currentLines, preContext);
+  if (matches.length !== 1) {
+    return `ambiguous_three_way: insertion anchor context appears ${matches.length} times in current file`;
+  }
+  return undefined;
 }
 
 function rejectTargetConflicts(outcomes: ChangeOutcome[]): ChangeOutcome[] {
@@ -854,44 +3278,8 @@ function targetIslandsConflict(left: TargetIsland, right: TargetIsland): boolean
   return left.sourceStartIndex < right.sourceEndIndex && right.sourceStartIndex < left.sourceEndIndex;
 }
 
-function bindOperationAuthority(change: TargetIsland, authored: Hunk | undefined): TargetIsland {
-  if (authored?.kind === "block_replace" || authored?.kind === "block_delete" || authored?.kind === "block_insert_after") {
-    return { ...change, requiredRows: [authored.anchor] };
-  }
-  return change;
-}
-
-function acceptedHunks(outcomes: ChangeOutcome[]): ConcreteHunk[] {
-  return outcomes.flatMap(outcome => outcome.status === "accepted" || outcome.status === "repaired" ? [outcome.hunk] : []);
-}
-
-function cloneConcreteHunk(hunk: ConcreteHunk): ConcreteHunk {
-  return hunk.kind === "replace" || hunk.kind === "insert" ? { ...hunk, body: [...hunk.body] } : { ...hunk };
-}
-
-function rejectionWarnings(outcomes: ChangeOutcome[]): string[] {
-  return outcomes.flatMap(outcome => outcome.status === "rejected" && outcome.reason === "bounds"
-    ? [`Rejected change from input line ${outcome.operationLine}: its resolved target is outside the current source bounds.`]
-    : []);
-}
-
-function conflictWarnings(outcomes: ChangeOutcome[]): string[] {
-  const lines = outcomes.flatMap(outcome => outcome.status === "rejected" && outcome.reason === "conflict" ? [outcome.operationLine] : []);
-  return lines.length ? [`Rejected conflicting changes from input line(s) ${[...new Set(lines)].sort((a, b) => a - b).join(", ")}; unrelated changes remain eligible.`] : [];
-}
-
-function renderHeldUnseen(section: PatchSection, snapshot: Snapshot, lines: number[]): string {
-  const source = splitLogicalLines(snapshot.text).lines;
-  const sorted = [...new Set(lines)].sort((a, b) => a - b);
-  const reveal = sorted.slice(0, SEEN_LINE_REVEAL_CAP).flatMap(line => {
-    if (line < 1 || line > source.length) return [];
-    const text = source[line - 1] ?? "";
-    return [{ line, text: text.length > SEEN_LINE_REVEAL_MAX_COLUMNS ? `${text.slice(0, SEEN_LINE_REVEAL_MAX_COLUMNS)}…` : text, clipped: text.length > SEEN_LINE_REVEAL_MAX_COLUMNS }];
-  });
-  const truncated = sorted.length > reveal.length || reveal.some(row => row.clipped);
-  if (!truncated) snapshots.recordSeenLines(snapshot.canonicalPath, snapshot.tag, reveal.map(row => row.line));
-  const preview = reveal.map(row => `  ${row.line}:${row.text}`).join("\n");
-  return `Held remaining change(s) for ${section.path}: source line(s) ${formatLineRanges(sorted)} were not displayed under [${section.path}#${section.tag}].${preview ? `\nActual file content at those lines:\n${preview}` : ""}${truncated ? "\nRead the complete held range before retrying it." : ""}`;
+function acceptedTargets(outcomes: ChangeOutcome[]): TargetIsland[] {
+  return outcomes.flatMap(outcome => outcome.status === "accepted" || outcome.status === "repaired" ? [outcome.island] : []);
 }
 
 function hunksEqual(left: ConcreteHunk | undefined, right: ConcreteHunk): boolean {
@@ -905,39 +3293,36 @@ async function currentFileIdentity(path: string): Promise<string> {
 function fileIdentity(info: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
 }
-function resolveBlockHunks(hunks: Hunk[], snapshot: Snapshot, display: string): { hunks: ConcreteHunk[]; warnings: string[] } {
-  const resolved: ConcreteHunk[] = [];
-  const warnings: string[] = [];
-  for (const hunk of hunks) {
-    if (hunk.kind === "replace" || hunk.kind === "delete" || hunk.kind === "insert") {
-      resolved.push(hunk);
-      continue;
-    }
-    const matches = (snapshot.blocks ?? []).filter(block => block.start === hunk.anchor);
-    if (matches.length === 0) {
-      throw new Error(`Edit rejected: block_unavailable; ${display} hash #${snapshot.tag} has no exact certified block beginning at line ${hunk.anchor}. Use one concrete REPLACE/DELETE range after a grouped read.`);
-    }
-    if (matches.length > 1) {
-      throw new Error(`Edit rejected: block_ambiguous; ${display} line ${hunk.anchor} maps to ${matches.length} structural spans (${matches.map(block => `${block.start}..${block.end} ${block.label}`).join("; ")}). Use a concrete range.`);
-    }
-    const block = matches[0]!;
-    if (hunk.kind === "block_replace") resolved.push({ kind: "replace", start: block.start, end: block.end, body: [...hunk.body], line: hunk.line });
-    else if (hunk.kind === "block_delete") resolved.push({ kind: "delete", start: block.start, end: block.end, line: hunk.line });
-    else resolved.push({ kind: "insert", position: "after", lineNumber: block.end, body: [...hunk.body], line: hunk.line });
-    const operation = hunk.kind === "block_replace" ? "REPLACE BLOCK AT" : hunk.kind === "block_delete" ? "DELETE BLOCK AT" : "INSERT AFTER BLOCK AT";
-    warnings.push(`Resolved ${operation} ${hunk.anchor} to original lines ${block.start}..${block.end} (${block.label}).`);
-  }
-  return { hunks: resolved, warnings };
-}
 
-
-function hunkAnchorLines(hunks: Hunk[]): number[] {
+function hunkAnchorLines(hunks: Hunk[], currentLines: readonly string[] = []): number[] {
   const lines = new Set<number>();
   for (const hunk of hunks) {
     if (hunk.kind === "replace" || hunk.kind === "delete") {
       for (let line = hunk.start; line <= hunk.end; line++) lines.add(line);
     } else if (hunk.kind === "insert") {
       if (hunk.position === "before" || hunk.position === "after") lines.add(hunk.lineNumber);
+    } else if (hunk.kind === "match_replace") {
+      if (currentLines.length > 0 && hunk.oldLines.length > 0) {
+        const full = findExactLineMatches(currentLines, hunk.oldLines);
+        if (full.length > 0) {
+          for (let offset = 0; offset < hunk.oldLines.length; offset++) lines.add(full[0]! + 1 + offset);
+        } else {
+          let anchored = false;
+          for (const candidate of hunk.oldLines) {
+            if (!candidate.trim()) continue;
+            const exactIdx = currentLines.indexOf(candidate);
+            if (exactIdx >= 0) { lines.add(exactIdx + 1); anchored = true; break; }
+          }
+          if (!anchored) {
+            for (const candidate of hunk.oldLines) {
+              const needle = candidate.trim();
+              if (!needle) continue;
+              const trimmedIdx = currentLines.findIndex(row => row.trim() === needle);
+              if (trimmedIdx >= 0) { lines.add(trimmedIdx + 1); break; }
+            }
+          }
+        }
+      }
     } else {
       lines.add(hunk.anchor);
     }
@@ -947,182 +3332,204 @@ function hunkAnchorLines(hunks: Hunk[]): number[] {
 
 function mismatchError(display: string, section: PatchSection, currentTag: string, currentText: string, recognized: boolean, recoveryDetail?: string): Error {
   const lines = splitLogicalLines(currentText).lines;
-  const anchors = hunkAnchorLines(section.hunks);
+  const anchors = hunkAnchorLines(section.hunks, lines);
   const contextLines = new Set<number>();
-  for (const anchor of anchors) {
-    for (let line = Math.max(1, anchor - 2); line <= Math.min(lines.length, anchor + 2); line++) contextLines.add(line);
+  if (anchors.length > 0) {
+    for (const anchor of anchors) {
+      const clamped = Math.min(Math.max(1, anchor), Math.max(1, lines.length));
+      for (let line = Math.max(1, clamped - MISMATCH_WINDOW_RADIUS); line <= Math.min(lines.length, clamped + MISMATCH_WINDOW_RADIUS); line++) {
+        contextLines.add(line);
+        if (contextLines.size >= MISMATCH_MAX_LINES) break;
+      }
+      if (contextLines.size >= MISMATCH_MAX_LINES) break;
+    }
+  } else {
+    for (let line = 1; line <= Math.min(lines.length, MISMATCH_MAX_LINES); line++) contextLines.add(line);
   }
   const sorted = [...contextLines].sort((a, b) => a - b);
-  const preview = sorted.map(line => `  ${line}:${lines[line - 1] ?? ""}`).join("\n");
-  const selector = formatLineRanges(anchors);
-  const currentHashWithoutAuthority = !recognized && section.tag === currentTag;
-  const failureKind = recognized ? "stale_hash_unrecoverable" : currentHashWithoutAuthority ? "current_hash_without_authority" : "unknown_hash";
+  const preview = sorted.map(line => {
+    const raw = lines[line - 1] ?? "";
+    const shown = raw.length > MISMATCH_MAX_COLS ? `${raw.slice(0, MISMATCH_MAX_COLS)}… (${raw.length} chars)` : raw;
+    return `${line}:${shown}`;
+  }).join("\n");
+  const failureKind = recognized ? "stale_hash" : "unknown_hash";
   const reason = recognized
-    ? `the file changed since #${section.tag} was issued — applying your patch could overwrite that work`
-    : currentHashWithoutAuthority
-      ? `this app restarted since #${section.tag} was issued — edit authority is session-scoped by design, though nothing on disk changed`
-      : `hash #${section.tag} was not created for this path in this session`;
-  const remedy = `read({path:"${display}:${selector}"}) to re-certify these ranges, then rebuild your section against the fresh hashes.`;
-  return new Error(`Edit rejected: ${failureKind}; ${display}: ${reason}. Current file hash is #${currentTag}.\nLive content at the lines your patch targets:\n${preview}\nRemedy: ${remedy}`);
+    ? `the file changed since #${section.tag}${recoveryDetail ? ` (${recoveryDetail})` : ""}`
+    : `hash #${section.tag} does not match current file #${currentTag}`;
+  return new Error(
+    `Edit rejected: ${failureKind}; ${display}: ${reason}.\n[${display}#${currentTag}]\n${preview}\nRetry using [${display}#${currentTag}] and the current line numbers above.`,
+  );
 }
 
-function applyHunks(text: string, hunks: ConcreteHunk[], display: string): string {
+function applyTargets(text: string, targets: TargetIsland[]): string {
   const split = splitLogicalLines(text);
-  const lines = [...split.lines];
-  const lineCount = lines.length;
-  for (const hunk of hunks) validateBounds(hunk, lineCount, display);
-  const ordered = hunks.map((hunk, index) => ({ hunk, index, at: hunkSortLine(hunk) })).sort((a, b) => b.at - a.at || b.index - a.index);
-  for (const { hunk } of ordered) {
-    if (hunk.kind === "replace") lines.splice(hunk.start - 1, hunk.end - hunk.start + 1, ...hunk.body);
-    else if (hunk.kind === "delete") lines.splice(hunk.start - 1, hunk.end - hunk.start + 1);
-    else if (hunk.position === "before") lines.splice(hunk.lineNumber - 1, 0, ...hunk.body);
-    else if (hunk.position === "after") lines.splice(hunk.lineNumber, 0, ...hunk.body);
-    else if (hunk.position === "head") lines.splice(0, 0, ...hunk.body);
-    else lines.splice(lines.length, 0, ...hunk.body);
-  }
-  return joinLogicalLines(lines, split.trailingNewline);
+  return joinLogicalLines(applyTargetIslands(split.lines, targets), split.trailingNewline);
 }
 
-function seenLinesStillAtSameCoordinates(snapshot: Snapshot, currentText: string): Set<number> {
-  const before = splitLogicalLines(snapshot.text).lines;
-  const current = splitLogicalLines(currentText).lines;
-  return new Set([...(snapshot.seenLines ?? [])].filter(line => line <= before.length && line <= current.length && before[line - 1] === current[line - 1]));
+type EditShift = ReturnType<typeof shiftRows> & { ordered: TargetIsland[] };
+
+function editShift(targets: readonly TargetIsland[]): EditShift {
+  const ordered = [...targets].sort((a, b) => a.inputOrder - b.inputOrder);
+  return { ordered, ...shiftRows(ordered.map(change => ({ sourceStartIndex: change.sourceStartIndex, sourceEndIndex: change.sourceEndIndex, written: change.body.length }))) };
 }
 
-function seenLinesAfterEdit(text: string, hunks: ConcreteHunk[], previouslySeen?: Set<number>): Set<number> {
-  const split = splitLogicalLines(text);
-  const lines = [...split.lines];
-  const seen = lines.map((_, index) => previouslySeen?.has(index + 1) ?? false);
-  const lineCount = lines.length;
-  for (const hunk of hunks) validateBounds(hunk, lineCount, "snapshot provenance");
-  const ordered = hunks.map((hunk, index) => ({ hunk, index, at: hunkSortLine(hunk) })).sort((a, b) => b.at - a.at || b.index - a.index);
-  for (const { hunk } of ordered) {
-    if (hunk.kind === "replace") seen.splice(hunk.start - 1, hunk.end - hunk.start + 1, ...hunk.body.map(() => true));
-    else if (hunk.kind === "delete") seen.splice(hunk.start - 1, hunk.end - hunk.start + 1);
-    else if (hunk.position === "before") seen.splice(hunk.lineNumber - 1, 0, ...hunk.body.map(() => true));
-    else if (hunk.position === "after") seen.splice(hunk.lineNumber, 0, ...hunk.body.map(() => true));
-    else if (hunk.position === "head") seen.splice(0, 0, ...hunk.body.map(() => true));
-    else seen.splice(seen.length, 0, ...hunk.body.map(() => true));
-  }
-  return new Set(seen.flatMap((value, index) => value ? [index + 1] : []));
+function rangeRows(range: { start: number; end: number }): number[] {
+  return Array.from({ length: range.end - range.start + 1 }, (_, offset) => range.start + offset);
 }
 
-function blocksAfterEdit(blocks: SnapshotBlock[] | undefined, text: string, hunks: ConcreteHunk[]): SnapshotBlock[] | undefined {
-  if (!blocks?.length) return undefined;
-  const lineCount = splitLogicalLines(text).lines.length;
-  const tokens = applyTokenHunks(Array.from({ length: lineCount }, (_, index) => `old:${index + 1}`), hunks);
-  const remapped: SnapshotBlock[] = [];
-  for (const block of blocks) {
-    const start = tokens.indexOf(`old:${block.start}`);
-    const end = tokens.indexOf(`old:${block.end}`);
-    if (start < 0 || end < start) continue;
-    const expected = Array.from({ length: block.end - block.start + 1 }, (_, index) => `old:${block.start + index}`);
-    const actual = tokens.slice(start, end + 1);
-    if (actual.length !== expected.length || actual.some((token, index) => token !== expected[index])) continue;
-    remapped.push({ ...block, start: start + 1, end: end + 1 });
-  }
+export function blocksAfterEdit(blocks: SnapshotBlock[] | undefined, shift: Pick<EditShift, "row">, lineCount: number): SnapshotBlock[] | undefined {
+  const remapped = (blocks ?? []).flatMap(block => {
+    const start = block.end <= lineCount ? shift.row(block.start) : undefined;
+    if (start === undefined) return [];
+    for (let line = block.start; line <= block.end; line++) if (shift.row(line) !== start + line - block.start) return [];
+    return [{ ...block, start, end: start + block.end - block.start }];
+  });
   return remapped.length ? remapped : undefined;
 }
 
-function renderPostEditCoordinates(text: string, hunks: ConcreteHunk[], insertion?: MarkdownStamp["insertion"]): string {
-  if (!hunks.length) return "";
-  const needsTailCoordinate = hunks.some(hunk => hunk.kind === "insert" && hunk.position === "tail");
-  const lineCount = needsTailCoordinate ? logicalLineCount(text) : 0;
-  const coordinates = new Array<string>(hunks.length);
-  let delta = 0;
-  const ordered = hunks.map((hunk, index) => ({ hunk, index, base: postEditBaseLine(hunk, lineCount) }))
-    .sort((a, b) => a.base - b.base || a.index - b.index);
-  for (const { hunk, index, base } of ordered) {
-    const removed = hunk.kind === "replace" || hunk.kind === "delete" ? hunk.end - hunk.start + 1 : 0;
-    const added = hunk.kind === "delete" ? 0 : hunk.body.length;
-    const start = base + delta;
-    const remap = (line: number) => line + (insertion && line >= insertion.line ? insertion.count : 0);
-    coordinates[index] = added > 0 ? `lines ${remap(start)}${added > 1 ? `-${remap(start + added - 1)}` : ""}` : "removed";
-    delta += added - removed;
-  }
-  const rows = hunks.map((hunk, index) => {
-    const target = hunk.kind === "replace" ? `REPLACE ${hunk.start}..${hunk.end}`
-      : hunk.kind === "delete" ? `DELETE ${hunk.start}..${hunk.end}`
-      : hunk.position === "before" || hunk.position === "after" ? `INSERT ${hunk.position.toUpperCase()} ${hunk.lineNumber}`
-      : `INSERT AT ${hunk.position.toUpperCase()}`;
-    return `- ${target} → ${coordinates[index]}`;
+function editLedger(item: PreparedSection, reserve: boolean, landed = true, operationLine?: number): string[] {
+  const accepted = item.outcomes.filter((outcome): outcome is Extract<ChangeOutcome, { status: "accepted" | "repaired" }> => outcome.status === "accepted" || outcome.status === "repaired");
+  const shift = editShift(landed ? accepted.map(outcome => outcome.island) : []);
+  const before = splitLogicalLines(item.beforeNormalized).lines.length;
+  const final = splitLogicalLines(item.finalText ?? item.afterNormalized).lines.length;
+  const wide = "9".repeat(String(before + accepted.reduce((rows, outcome) => rows + outcome.island.body.length, 0) + 8).length);
+  const rules: { operationLine: number; line: number; shift: number }[] = [];
+  let previousShift = 0;
+  const positioned = [...shift.ordered].sort((a, b) => a.sourceEndIndex - b.sourceEndIndex || a.inputOrder - b.inputOrder);
+  positioned.forEach((island, index) => {
+    const line = island.sourceEndIndex + 1, mapped = line <= before ? shift.row(line) : undefined;
+    if (mapped === undefined || positioned[index + 1]?.sourceEndIndex === island.sourceEndIndex) return;
+    if (mapped - line !== previousShift) rules.push({ operationLine: island.operationLine, line, shift: mapped - line });
+    previousShift = mapped - line;
   });
-  return `Post-edit coordinates under this hash:\n${rows.join("\n")}`;
-}
-
-function postEditBaseLine(hunk: ConcreteHunk, lineCount: number): number {
-  if (hunk.kind === "replace" || hunk.kind === "delete") return hunk.start;
-  if (hunk.position === "before") return hunk.lineNumber;
-  if (hunk.position === "after") return hunk.lineNumber + 1;
-  return hunk.position === "head" ? 1 : lineCount + 1;
-}
-
-function logicalLineCount(text: string): number {
-  if (!text) return 0;
-  let count = text.endsWith("\n") ? 0 : 1;
-  for (let index = 0; index < text.length; index++) if (text.charCodeAt(index) === 10) count++;
-  return count;
-}
-
-function applyTokenHunks(initial: string[], hunks: ConcreteHunk[], operationMarkers = false): string[] {
-  const tokens = [...initial];
-  const ordered = hunks.map((hunk, index) => ({ hunk, index, at: hunkSortLine(hunk) })).sort((a, b) => b.at - a.at || b.index - a.index);
-  for (const { hunk, index } of ordered) {
-    const body = hunk.kind === "delete" ? [] : hunk.body.map((_, bodyIndex) => operationMarkers ? `op:${index}:${bodyIndex}` : `new:${index}:${bodyIndex}`);
-    if (hunk.kind === "replace") tokens.splice(hunk.start - 1, hunk.end - hunk.start + 1, ...body);
-    else if (hunk.kind === "delete") tokens.splice(hunk.start - 1, hunk.end - hunk.start + 1);
-    else if (hunk.position === "before") tokens.splice(hunk.lineNumber - 1, 0, ...body);
-    else if (hunk.position === "after") tokens.splice(hunk.lineNumber, 0, ...body);
-    else if (hunk.position === "head") tokens.splice(0, 0, ...body);
-    else tokens.splice(tokens.length, 0, ...body);
-  }
-  return tokens;
-}
-
-function editContextRange(text: string, changed: number): { start: number; end: number } {
-  const lineCount = splitLogicalLines(text).lines.length;
-  return { start: Math.max(1, changed - 2), end: Math.min(lineCount, changed + 6) };
-}
-
-function hunkSortLine(hunk: ConcreteHunk): number {
-  if (hunk.kind === "replace" || hunk.kind === "delete") return hunk.start;
-  if (hunk.position === "before" || hunk.position === "after") return hunk.lineNumber;
-  return hunk.position === "tail" ? Number.MAX_SAFE_INTEGER : 0;
-}
-
-function validateBounds(hunk: ConcreteHunk, lineCount: number, display: string): void {
-  const max = Math.max(1, lineCount);
-  if (hunk.kind === "replace" || hunk.kind === "delete") {
-    if (hunk.end > lineCount) throw new Error(`Edit rejected: out_of_bounds; ${display} has ${lineCount} lines, but ${hunk.kind.toUpperCase()} targets ${hunk.start}..${hunk.end}.`);
-  } else if ((hunk.position === "before" || hunk.position === "after") && hunk.lineNumber > max) {
-    throw new Error(`Edit rejected: out_of_bounds; ${display} has ${lineCount} lines, but INSERT ${hunk.position.toUpperCase()} targets line ${hunk.lineNumber}.`);
-  }
+  const entries = item.section.hunks.filter(hunk => operationLine === undefined || hunk.line === operationLine).map(hunk => {
+    const changes = item.outcomes.filter(change => ("island" in change && change.island ? change.island.operationLine : "operationLine" in change ? change.operationLine : 0) === hunk.line);
+    const applied = accepted.filter(change => change.island.operationLine === hunk.line);
+    const islands = shift.ordered.filter(island => island.operationLine === hunk.line);
+    const written = islands.flatMap(island => shift.written[shift.ordered.indexOf(island)]!.flatMap(rangeRows));
+    if (landed && applied.length && hunk.kind === "replace" && item.section.tag === computeTag(item.beforeNormalized) && !changes.some(change => change.status === "rejected")) {
+      for (let old = hunk.start; old <= hunk.end; old++) { const row = shift.row(old); if (row !== undefined) written.push(row); }
+    }
+    if (landed && applied.length && (hunk.kind === "replace" || hunk.kind === "block_replace" || hunk.kind === "match_replace") && !changes.some(change => change.status === "rejected") && written.length && (hunk.kind !== "replace" || item.section.tag !== computeTag(item.beforeNormalized))) {
+      const rows = splitLogicalLines(item.finalText ?? item.afterNormalized).lines;
+      const first = Math.min(...written), last = Math.max(...written);
+      const starts: number[] = [];
+      for (let start = Math.max(1, last - hunk.body.length + 1); start <= first; start++) {
+        if (hunk.body.every((text, index) => rows[start + index - 1] === text)) starts.push(start);
+      }
+      if (starts.length === 1) written.push(...hunk.body.map((_, index) => starts[0]! + index));
+    }
+    const source = hunk.kind === "replace" || hunk.kind === "delete"
+      ? `${hunk.start}${hunk.end === hunk.start ? "" : `..${hunk.end}`}`
+      : "anchor" in hunk
+        ? `${hunk.anchor}`
+        : "symbol" in hunk
+          ? hunk.symbol
+          : "lineNumber" in hunk
+            ? `${hunk.lineNumber}`
+            : "";
+    const command = hunk.kind === "replace"
+      ? "REPLACE"
+      : hunk.kind === "delete"
+        ? "DELETE"
+        : hunk.kind === "match_replace"
+          ? "REPLACE MATCH"
+          : hunk.kind === "block_replace"
+            ? "REPLACE BLOCK AT"
+            : hunk.kind === "block_delete"
+              ? "DELETE BLOCK AT"
+              : hunk.kind === "block_insert_before"
+                ? "INSERT BEFORE BLOCK AT"
+                : hunk.kind === "block_insert_after"
+                  ? "INSERT AFTER BLOCK AT"
+                  : hunk.kind === "symbol_replace"
+                    ? "REPLACE SYMBOL"
+                    : hunk.kind === "symbol_delete"
+                      ? "DELETE SYMBOL"
+                      : hunk.kind === "symbol_insert"
+                        ? (hunk.position === "before" ? "INSERT BEFORE SYMBOL" : "INSERT AFTER SYMBOL")
+                        : hunk.position === "head"
+                          ? "INSERT AT START"
+                          : hunk.position === "tail"
+                            ? "INSERT AT END"
+                            : `INSERT ${hunk.position.toUpperCase()}`;
+    const gap = islands.length
+      ? Math.min(...islands.map(island => shift.at[shift.ordered.indexOf(island)]!))
+      : "start" in hunk
+        ? hunk.start
+        : "anchor" in hunk
+          ? hunk.anchor
+          : "lineNumber" in hunk
+            ? hunk.lineNumber
+            : hunk.kind === "insert" && hunk.position === "head"
+              ? 1
+              : before + 1;
+    const rejected = changes.find(change => change.status === "rejected");
+    const repaired = applied.find(change => change.status === "repaired");
+    const status = rejected?.status === "rejected"
+      ? `REJECTED: ${brief(rejected.detail, 120)}`
+      : changes.every(change => change.status === "skipped")
+        ? "unchanged"
+        : "prepared-only";
+    const target = written.length ? formatLineRanges(written) : gap > final ? "removed at end" : `removed at ${gap}`;
+    const reservedTarget = reserve ? [target, formatLineRanges(islands.flatMap(island => shift.written[shift.ordered.indexOf(island)]!.flatMap(rangeRows)))].map(span => span.replace(/\d+/g, wide)).sort((a, b) => b.length - a.length)[0]! : target;
+    const note = repaired?.status === "repaired" ? ` (repaired: ${brief(repaired.warning, 90)})` : "";
+    return {
+      at: written.length ? Math.min(...written) : gap,
+      source: islands.length ? Math.min(...islands.map(island => island.sourceStartIndex)) : gap,
+      text: `${command}${source ? ` ${source}` : ""} → ${landed && applied.length ? reserve ? `${reservedTarget}; ${status}${note}` : `${target}${note}${rejected ? `; ${status}` : ""}` : status}`,
+      rules: reserve ? Array.from({ length: Math.max(1, islands.length) }, () => ({ line: Number(wide), shift: Number(wide) })) : rules.filter(rule => rule.operationLine === hunk.line),
+    };
+  });
+  entries.sort((a, b) => a.at - b.at || a.source - b.source);
+  return entries.map(entry => `  ${entry.text}${entry.rules.map(rule => `; old ${rule.line}+ shifted ${rule.shift >= 0 ? "+" : ""}${rule.shift}`).join("")}`);
 }
 
 function renderUnchangedResult(item: PreparedSection): string {
-  const tag = computeTag(item.beforeNormalized);
-  const { lines } = splitLogicalLines(item.beforeNormalized);
-  const context = formatNumberedLines(lines.slice(0, Math.min(lines.length, 7)), 1);
-  const skipped = item.outcomes.filter(outcome => outcome.status === "skipped").length;
-  const held = item.outcomes.filter(outcome => outcome.status === "held").length;
-  const rejected = item.outcomes.filter(outcome => outcome.status === "rejected").length;
-  const summary = held || rejected
-    ? `No changes landed for ${item.display}: ${held} held, ${rejected} rejected.`
-    : `Skipped ${skipped || item.section.hunks.length} already-satisfied ${skipped === 1 ? "change" : "changes"} for ${item.display}; the file already matches the requested target.`;
-  const warnings = item.warnings.length ? `\n\nWarnings:\n${item.warnings.join("\n")}` : "";
-  return `${formatHeader(item.display, tag)}\n${summary} The hash above remains current for a normal follow-up edit.\n\n${context}${warnings}`;
+  return item.warnings.join("\n");
 }
 
 function renderEditResult(item: PreparedSection, tag: string): string {
-  const changed = item.firstChanged ?? 1;
-  const { lines } = splitLogicalLines(item.afterNormalized);
-  const { start, end } = editContextRange(item.afterNormalized, changed);
-  const context = formatNumberedLines(lines.slice(start - 1, end), start);
-  const opWord = item.section.hunks.length === 1 ? "operation" : "operations";
-  const coordinates = renderPostEditCoordinates(item.beforeNormalized, item.resolvedHunks ?? [], item.metadataInsertion);
+  const { lines } = splitLogicalLines(item.finalText ?? item.afterNormalized);
+  const shift = editShift(acceptedTargets(item.outcomes));
+  const changed = new Set(shift.written.flat().flatMap(rangeRows));
+  const long = (line: number) => lines[line - 1]!.length > 160;
+  const blank = (line: number) => lines[line - 1]!.trim() === "";
+  const shown = new Set<number>();
+  const context = (from: number, step: number) => {
+    const picked: number[] = [];
+    for (let line = from; Math.abs(line - from) < 6 && line >= 1 && line <= lines.length && !changed.has(line) && picked.filter(row => !blank(row)).length < 6; line += step) {
+      if (!long(line)) picked.push(line);
+    }
+    while (picked.length && blank(picked.at(-1)!)) picked.pop();
+    for (const line of picked) shown.add(line);
+  };
+  shift.written.forEach((ranges, index) => {
+    const gap = shift.at[index]!;
+    for (const run of ranges.length ? ranges : [{ start: gap, end: gap - 1 }]) {
+      const rows = rangeRows(run);
+      for (const line of rows.length <= 6 ? rows : [...rows.slice(0, 2), ...rows.slice(-2)]) shown.add(line);
+      context(run.start - 1, -1);
+      context(run.end + 1, 1);
+    }
+  });
+  let blanks: number[] = [];
+  for (const line of [...[...shown].sort((a, b) => a - b), 0]) {
+    if (line && blank(line) && (!blanks.length || blanks.at(-1) === line - 1)) { blanks.push(line); continue; }
+    if (blanks.length > 5) for (const row of blanks.slice(2, -2)) shown.delete(row);
+    blanks = line && blank(line) ? [line] : [];
+  }
+  const rows: string[] = [];
+  let previous = 0;
+  for (const line of [...shown].sort((a, b) => a - b)) {
+    if (previous && line > previous + 1) rows.push(line === previous + 2 ? `… line ${previous + 1} omitted …` : `… lines ${previous + 1}..${line - 1} omitted …`);
+    if (long(line)) rows.push(`${line}| (${lines[line - 1]!.length} chars not shown)`);
+    else rows.push(`${line}:${lines[line - 1]}`);
+    previous = line;
+  }
+  if (previous === lines.length) rows.push(`EOF after ${lines.length}`);
   const warnings = item.warnings.length ? `\n\nWarnings:\n${item.warnings.join("\n")}` : "";
-  const diff = renderSimpleDiff(item.beforeNormalized, item.afterNormalized);
-  return `${formatHeader(item.display, tag)}\nEdited ${item.display}: ${item.section.hunks.length} ${opWord}, first changed line ${changed}. Next edit: use this hash with current coordinates, or reuse an earlier in-session hash with that snapshot's original coordinates for unchanged anchors; recovery fails closed if changed or ambiguous.\n\n${context}${coordinates ? `\n\n${coordinates}` : ""}\n\n${diff}${warnings}`;
+  return `${formatHeader(item.display, tag)}\n${rows.join("\n")}${warnings}`;
 }
 
 function formatLineRanges(lines: number[]): string {
@@ -1132,7 +3539,7 @@ function formatLineRanges(lines: number[]): string {
     const start = sorted[index]!;
     let end = start;
     while (index + 1 < sorted.length && sorted[index + 1] === end + 1) end = sorted[++index]!;
-    parts.push(start === end ? `${start}` : `${start}-${end}`);
+    parts.push(start === end ? `${start}` : `${start}..${end}`);
     index++;
   }
   return parts.join(", ");
@@ -1143,13 +3550,14 @@ function mutationPaths(prepared: PreparedSection[]): string[] {
 }
 
 function assertUniqueMutationPaths(prepared: PreparedSection[]): void {
-  const seen = new Map<string, string>();
+  const seen = new Map<string, { display: string; line: number }>();
   for (const item of prepared) {
     for (const path of item.destinationPath ? [item.canonicalPath, item.destinationPath] : [item.canonicalPath]) {
       const key = path.toLowerCase();
       const previous = seen.get(key);
-      if (previous) throw new Error(`Edit rejected: conflicting_paths; ${path} collides with a path used by ${previous} and ${item.section.path}.`);
-      seen.set(key, item.section.path);
+      const display = path === item.destinationPath ? item.destinationDisplay : item.display;
+      if (previous) throw new Error(`Edit rejected: conflicting_paths; ${display} collides with a path used by ${previous.display} (input line ${previous.line}) and ${item.display} (input line ${item.section.headerLine}). No files were written.`);
+      seen.set(key, { display: item.display, line: item.section.headerLine });
     }
   }
 }
@@ -1169,11 +3577,63 @@ async function prepareMoveDestination(cwd: string, projectRoot: string, sourcePa
   return { path, display: displayPath(projectRoot, path, requested) };
 }
 
-
 async function pathExists(path: string): Promise<boolean> {
   try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
 export async function ensureParent(path: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
+}
+
+function projectMutationFiles(files: FileOutcome[], compare: boolean): MutationFile[] {
+  return files.map(file => {
+    const item = file.item;
+    const accepted = file.changes.filter((change): change is Extract<ChangeOutcome, { status: "accepted" | "repaired" }> => change.status === "accepted" || change.status === "repaired");
+    const effect: PhysicalEffect = item?.effect ?? (file.status === "skipped" && file.changes.every(change => change.status === "skipped") ? "unchanged-at-preparation" : "not-landed");
+    const confirmation = { ...(item?.confirmation ?? mutationConfirmation()) };
+    const result: MutationFile = {
+      path: file.path,
+      ...(item?.destinationDisplay ? { destination: item.destinationDisplay } : {}),
+      operation: file.operation ?? "section",
+      effect,
+      status: effect === "landed" ? "landed" : file.status,
+      confirmation,
+      changes: file.changes.map(change => {
+        const island = "island" in change ? change.island : undefined;
+        const status = change.status;
+        const application = status === "accepted" || status === "repaired" ? effect === "landed" ? "applied" : effect === "final-state-unconfirmed" ? "unconfirmed" : "prepared-only" : status === "skipped" ? "unchanged" : status;
+        return {
+          status,
+          application,
+          operationLine: island?.operationLine ?? ("operationLine" in change ? change.operationLine : 0),
+          ...("reason" in change ? { reason: change.reason } : {}),
+          ...(status === "repaired" ? { warning: boundedReason(change.warning) } : {}),
+          ...(island ? { island: { sectionIndex: island.sectionIndex, operationIndex: island.operationIndex, inputOrder: island.inputOrder, operationLine: island.operationLine, islandIndex: island.islandIndex, islandLineage: [...island.islandLineage], executionId: island.executionId, sourceStartIndex: island.sourceStartIndex, sourceEndIndex: island.sourceEndIndex } } : {}),
+        };
+      }),
+      ...(file.message ? { message: boundedReason(file.message) } : {}),
+    };
+    if (item?.failure) { result.phase = item.failure.phase; result.reason = item.failure.reason; }
+    if (!item) return result;
+    if (confirmation.snapshot === "recorded") { result.hash = computeTag(item.finalText ?? item.afterNormalized); result.digest = computeDigest(item.finalText ?? item.afterNormalized); }
+    if (confirmation.snapshot === "recorded" && effect === "landed" && result.operation === "edit") { result.beforeHash = computeTag(item.beforeNormalized); result.beforeDigest = item.beforeDigest; }
+    const afterBytes = effect === "landed" ? item.finalBytes! : effect === "unchanged-at-preparation" || effect === "restored-after-failure" ? item.beforeBytes : undefined;
+    if (afterBytes) {
+      result.bytes = capturedBytes(item.beforeBytes, afterBytes);
+      if (compare) {
+        const finalRows = displayRows(afterBytes);
+        const written: { line: number; text: string }[] = [];
+        if (effect === "landed") {
+          const shift = editShift(accepted.map(change => change.island));
+          for (const change of accepted) {
+            const ranges = shift.written[shift.ordered.indexOf(change.island)]!;
+            result.changes.find(outcome => outcome.island?.executionId === change.island.executionId)!.coordinates = ranges;
+            for (const range of ranges) for (let line = range.start; line <= range.end; line++) if (finalRows[line - 1] !== undefined) written.push({ line, text: finalRows[line - 1]! });
+          }
+        }
+        result.delta = capturedDelta(item.beforeBytes, afterBytes, written);
+      }
+    }
+    return result;
+  });
 }

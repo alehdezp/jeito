@@ -1,0 +1,156 @@
+// Shared credential & secret redactor for jeito Shell (bash raw D9 + codemode Evidence store).
+
+const CREDENTIAL_FILE_RE = /(?:^|[\s"'/=,:;(`{])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|(?:auth|mcp|models)\.json)(?:$|[\s"'/;:,|&>)}\]]|$)/i;
+
+const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const KNOWN_TOKEN_PREFIX_RE = /\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g;
+const GOOGLE_OAUTH_TOKEN_RE = /(?<![A-Za-z0-9_])ya29\.[A-Za-z0-9._-]{16,}/g;
+const BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/-]{12,}=*)/gi;
+
+const EXACT_JSON_CREDENTIAL_KEY_NAMES =
+  "apiKey|api_key|api-key|apikey|x-api-key|access|refresh|accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|sessionToken|session_token|bearerToken|bearer_token|oauthToken|oauth_token|clientSecret|client_secret|appSecret|app_secret|signingSecret|signing_secret|webhookSecret|webhook_secret|privateKey|private_key|secretKey|secret_key|password|passwd|pwd|secret|token|cookie|credential|credentials|authorization|Authorization|databaseUrl|database_url|connectionString|connection_string";
+const UPPER_ENV_CREDENTIAL_KEY_NAMES =
+  "(?:(?:[A-Z][A-Z0-9_]*_)?(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIAL|CREDENTIALS|COOKIE|AUTH)(?:_[A-Z0-9_]+)*|DATABASE_URL|CONNECTION_STRING)";
+const URL_QUERY_CREDENTIAL_KEY_NAMES =
+  "apiKey|api_key|api-key|apikey|x-api-key|accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|sessionToken|session_token|bearerToken|bearer_token|oauthToken|oauth_token|clientSecret|client_secret|appSecret|app_secret|signingSecret|signing_secret|webhookSecret|webhook_secret|privateKey|private_key|secretKey|secret_key|password|passwd|pwd|secret|token|authorization|credential|credentials";
+
+const JSON_CREDENTIAL_KEY_RE = new RegExp(
+  `("(?:${EXACT_JSON_CREDENTIAL_KEY_NAMES})"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n])+)"`,
+  "g",
+);
+const JSON_ENV_CREDENTIAL_KEY_RE = new RegExp(
+  `("${UPPER_ENV_CREDENTIAL_KEY_NAMES}"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n])+)"`,
+  "g",
+);
+// Unquoted or single/double-quoted JS/util.inspect object literal credential keys
+const JS_INSPECT_CREDENTIAL_KEY_RE = new RegExp(
+  `(?<![A-Za-z0-9_$-])((?:"(?:${EXACT_JSON_CREDENTIAL_KEY_NAMES})"|'(?:${EXACT_JSON_CREDENTIAL_KEY_NAMES})'|(?:${EXACT_JSON_CREDENTIAL_KEY_NAMES}))\\s*:\\s*)(["'])((?:\\\\.|[^"'\\\\\\r\\n])+)\\2`,
+  "g",
+);
+const JS_INSPECT_ENV_CREDENTIAL_KEY_RE = new RegExp(
+  `(?<![A-Za-z0-9_$-])((?:"${UPPER_ENV_CREDENTIAL_KEY_NAMES}"|'${UPPER_ENV_CREDENTIAL_KEY_NAMES}'|${UPPER_ENV_CREDENTIAL_KEY_NAMES})\\s*:\\s*)(["'])((?:\\\\.|[^"'\\\\\\r\\n])+)\\2`,
+  "g",
+);
+const URL_QUERY_CREDENTIAL_RE = new RegExp(
+  `([?&#](?:${URL_QUERY_CREDENTIAL_KEY_NAMES})=)([^&#\\s"'<>]+)`,
+  "gi",
+);
+const JSON_GENERIC_KEY_RE = /("key"\s*:\s*)"((?:\\.|[^"\\\r\n])+)"/g;
+
+// Strict ALL-UPPERCASE env assignments only (case-sensitive; catches AWS_SECRET_ACCESS_KEY, STRIPE_SECRET_KEY,
+// GITHUB_TOKEN, DATABASE_URL, CONNECTION_STRING while never mangling camelCase/lowercase monkey, primaryKey, maxTokens, author).
+const ENV_QUOTED_ASSIGNMENT_RE = new RegExp(
+  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)(["'])((?:\\\\.|[^"'\\\\\\r\\n])+)\\2`,
+  "gm",
+);
+const ENV_BARE_ASSIGNMENT_RE = new RegExp(
+  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)([^\\s"'#;,]+)`,
+  "gm",
+);
+
+export const SENSITIVE_EXACT_OBJECT_KEY_RE = new RegExp(`^(?:${EXACT_JSON_CREDENTIAL_KEY_NAMES})$`);
+export const SENSITIVE_ENV_OBJECT_KEY_RE = new RegExp(`^${UPPER_ENV_CREDENTIAL_KEY_NAMES}$`);
+
+const SECRET_EXACT_NAMES = new Set([
+  "auth.json", "mcp.json", "models.json", "credentials.json",
+  "secrets.json", "secrets.yaml", "secrets.yml",
+  ".npmrc", ".netrc", ".pypirc",
+  "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+]);
+const SECRET_DIR_SEGMENTS = new Set([".ssh", ".aws", ".gnupg"]);
+
+export function isSecretWorkspacePath(filePath: string): boolean {
+  if (typeof filePath !== "string" || !filePath) return false;
+  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  for (let idx = 0; idx < segments.length; idx++) {
+    const lower = segments[idx]!.toLowerCase();
+    if (idx < segments.length - 1 && SECRET_DIR_SEGMENTS.has(lower)) return true;
+  }
+  const base = (segments[segments.length - 1] ?? filePath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (SECRET_EXACT_NAMES.has(base)) return true;
+  if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
+  return false;
+}
+
+export function stripAnsiSgr(text: string): string {
+  if (typeof text !== "string" || !text) return text;
+  return text.replace(ANSI_SGR_RE, "");
+}
+
+export function isSensitiveKeyName(key: string): boolean {
+  return SENSITIVE_EXACT_OBJECT_KEY_RE.test(key) || SENSITIVE_ENV_OBJECT_KEY_RE.test(key);
+}
+
+export function isSensitiveCaptureExpression(expr: string): boolean {
+  if (typeof expr !== "string" || !expr) return false;
+  if (isSensitiveKeyName(expr.trim())) return true;
+  for (const m of expr.matchAll(/["']([^"'\\\r\n]+)["']/g)) {
+    if (m[1] && isSensitiveKeyName(m[1])) return true;
+  }
+  for (const m of expr.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) {
+    if (m[0] && isSensitiveKeyName(m[0])) return true;
+  }
+  return false;
+}
+
+export function commandTargetsCredentialFile(command: string): boolean {
+  if (typeof command !== "string" || !command) return false;
+  return CREDENTIAL_FILE_RE.test(command);
+}
+
+export function redactSecretsText(text: string, options: { credentialFile?: boolean } = {}): string {
+  if (typeof text !== "string" || !text) return text;
+  let out = text
+    .replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PRIVATE_KEY]")
+    .replace(KNOWN_TOKEN_PREFIX_RE, "[REDACTED]")
+    .replace(GOOGLE_OAUTH_TOKEN_RE, "[REDACTED]")
+    .replace(BEARER_RE, "$1[REDACTED]")
+    .replace(JSON_CREDENTIAL_KEY_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`
+    ))
+    .replace(JSON_ENV_CREDENTIAL_KEY_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`
+    ))
+    .replace(JS_INSPECT_CREDENTIAL_KEY_RE, (full, prefix, quote, val) => (
+      val === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
+    ))
+    .replace(JS_INSPECT_ENV_CREDENTIAL_KEY_RE, (full, prefix, quote, val) => (
+      val === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
+    ))
+    .replace(URL_QUERY_CREDENTIAL_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}[REDACTED]`
+    ))
+    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, quote, val) => (
+      val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
+    ))
+    .replace(ENV_BARE_ASSIGNMENT_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}[REDACTED]`
+    ));
+  if (options.credentialFile) {
+    out = out.replace(JSON_GENERIC_KEY_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`
+    ));
+  }
+  return out;
+}
+
+export function redactSecretsValue<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === "string") return redactSecretsText(value) as T;
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value as object)) return value;
+  seen.add(value as object);
+  if (Array.isArray(value)) {
+    return value.map(item => redactSecretsValue(item, seen)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" && v.length > 0 && isSensitiveKeyName(k)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = redactSecretsValue(v, seen);
+    }
+  }
+  return out as T;
+}

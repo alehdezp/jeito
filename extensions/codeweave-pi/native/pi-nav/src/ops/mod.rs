@@ -2,9 +2,12 @@ mod deps;
 mod diff;
 mod files;
 mod grok;
+mod graph;
 mod ls;
+mod outline;
 mod read;
 mod savings;
+mod resolve_imports;
 mod search;
 mod session;
 mod symbol;
@@ -13,13 +16,18 @@ pub(crate) use deps::tool_deps_output;
 pub(crate) use diff::tool_diff_output;
 pub(crate) use files::tool_files_output;
 pub(crate) use grok::tool_grok_output;
+pub(crate) use graph::{tool_graph_query_output, tool_graph_sync_output};
 pub(crate) use ls::tool_ls_output;
+pub(crate) use outline::tool_outline_output;
 pub(crate) use read::tool_read_output;
+pub(crate) use resolve_imports::tool_resolve_imports_output;
 pub(crate) use savings::tool_savings_output;
 pub(crate) use search::tool_search_output;
 pub(crate) use session::tool_session_output;
 pub(crate) use symbol::tool_symbol_range_output;
+#[cfg(feature = "napi-addon")]
 pub(crate) use read::markdown_projection;
+#[cfg(feature = "napi-addon")]
 pub(crate) use symbol::captured_symbol_projection;
 
 use std::path::PathBuf;

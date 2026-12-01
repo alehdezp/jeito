@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { parse, stringify } from "yaml";
-
+import { cacheMetaPath, readCachePath } from "./fetch-cache.ts";
 export interface SummaryMeta {
   sourceUrl: string;
   cachePath: string;
@@ -103,7 +103,16 @@ function parseSummaryFile(text: string): { meta: SummaryMeta } | undefined {
 }
 
 function readCacheIdentity(cachePath: string): { sourceUrl: string; contentHash: string } | undefined {
+  const entry = readCachePath(cachePath);
+  if (entry) return { sourceUrl: entry.meta.sourceUrl, contentHash: entry.meta.contentHash };
   try {
+    if (cachePath.endsWith(".json") || cachePath.endsWith(".yaml")) {
+      const raw = JSON.parse(readFileSync(cacheMetaPath(cachePath), "utf8")) as Record<string, unknown>;
+      if (typeof raw?.source_url === "string" && typeof raw?.content_hash === "string") {
+        return { sourceUrl: raw.source_url, contentHash: raw.content_hash };
+      }
+      return undefined;
+    }
     const text = readFileSync(cachePath, "utf8");
     const parsed = parse(text.replace(/^---\n/, "").split("\n---\n")[0] ?? "{}");
     if (parsed && typeof parsed === "object") {

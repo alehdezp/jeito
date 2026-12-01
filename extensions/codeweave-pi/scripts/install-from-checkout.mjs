@@ -28,7 +28,7 @@ function assertPrerequisites() {
   const target = `${process.platform}-${process.arch}`;
   if (!supportedTargets.has(target)) throw new Error(`Unsupported target ${target}; supported targets are darwin-arm64 and linux-arm64.`);
   const [major, minor] = process.versions.node.split(".").map(Number);
-  if (major < 22 || (major === 22 && minor < 19)) throw new Error(`Node 22.19+ is required; found ${process.versions.node}.`);
+  if (major < 22 || (major === 22 && minor < 19) || major === 23) throw new Error(`Node 22.19+ (22.x) or 24+ is required; found ${process.versions.node}. Node 23 lacks required SQLite APIs.`);
   const piVersion = run("pi", ["--version"], suiteRoot, "Pi version check", { capture: true });
   const match = /(\d+)\.(\d+)\.(\d+)/.exec(piVersion);
   const [piMajor, piMinor, piPatch] = match ? match.slice(1).map(Number) : [];
@@ -38,8 +38,7 @@ function assertPrerequisites() {
 
 function assertInstalledRuntime() {
   const required = [
-    "native/qmd/runtime/index.js",
-    "node_modules/node-llama-cpp/package.json",
+    "src/core/docs-engine.ts",
   ];
   for (const relative of required) {
     if (!existsSync(path.join(extensionRoot, relative))) throw new Error(`codeweave-pi installation is incomplete: missing ${relative}.`);
@@ -47,16 +46,27 @@ function assertInstalledRuntime() {
 }
 
 try {
-  if (process.argv.length > 2) throw new Error("install:codeweave-pi accepts no arguments. Python is only needed for optional Graphify setup.");
+  const args = process.argv.slice(2);
+  if (args.length > 0 && args.some(arg => arg !== "--accept-model-terms")) throw new Error("install:codeweave-pi accepts no required flags (legacy --accept-model-terms is a no-op).");
   assertPrerequisites();
-  console.log("Installing only jeito codeweave-pi from this checkout…");
-  run("npm", ["ci", "--omit=dev", "--workspaces=false", "--no-audit", "--no-fund"], extensionRoot, "codeweave-pi npm installation");
+  const prepared = existsSync(path.join(extensionRoot, "RELEASE-MANIFEST.json"));
+  if (!prepared && !existsSync(path.join(extensionRoot, "native/pi-nav/Cargo.toml"))) {
+    throw new Error("Missing RELEASE-MANIFEST.json for a prepared package. Restore the complete publisher artifact; dependencies were not reinstalled.");
+  }
+  if (prepared) {
+    // npm lifecycle scripts can rewrite sealed dependency bytes. Verify the
+    // delivered tree instead; any failure below must stop without repair.
+    console.log("Verifying prepared jeito codeweave-pi without reinstalling dependencies…");
+  } else {
+    console.log("Installing only jeito codeweave-pi from this source checkout…");
+    run("npm", ["ci", "--omit=dev", "--workspaces=false", "--no-audit", "--no-fund"], extensionRoot, "codeweave-pi npm installation");
+  }
   assertInstalledRuntime();
-  run(process.execPath, ["scripts/pi-nav-build.mjs", "check-core", "--json"], extensionRoot, "Core runtime and code-semantic verification");
+  run(process.execPath, ["scripts/pi-nav-build.mjs", "check", "--json"], extensionRoot, "pi-nav native runtime verification");
   run("pi", ["install", extensionRoot], suiteRoot, "Pi local-path registration");
   console.log(`\njeito codeweave-pi is installed from ${extensionRoot}`);
-  console.log("Keep this checkout at the same path. Restart Pi; eligible projects use automatic Core code and QMD document preparation under the configured consent policy.");
-  console.log("Graphify cross-domain maps are optional: npm run nav:provision:legacy. Existing stores are not migrated.");
+  console.log("Core runtime passed verification (owned node:sqlite docs engine requires zero GGUF downloads). Keep this checkout at the same path. Restart Pi to load this installation.");
+  console.log("Graphify maps and path/explain are retired; existing stores are not migrated or deleted.");
 } catch (error) {
   console.error(`[jeito-codeweave-pi:checkout-install] ${error instanceof Error ? error.message : String(error)}`);
   console.error("codeweave-pi was not registered unless every installation and runtime check completed first.");

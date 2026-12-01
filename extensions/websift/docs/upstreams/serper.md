@@ -1,9 +1,9 @@
 ---
 title: "Provenance — current Serper platform contract and apprenticeship"
-description: "Current official Serper Search, specialist discovery, local/media, and webpage contracts plus focused live behavior, credits, and selective public mapping."
+description: "Official Serper Search, local/media and webpage provenance retained for internal provider operations, with historical focused behavior and credit accounting."
 tags: [jeito, web, provenance, serper, lexical-search, media-search, apprenticeship]
 created: 2026-07-27
-updated: 2026-08-12
+updated: "2026-10-14 21Z"
 status: active
 owns: "Serper adapter provenance and focused provider recipes"
 audience: contributor
@@ -14,6 +14,8 @@ related: [docs/upstreams/README.md, docs/adr/0005-provider-evaluation-and-guidan
 # Current Serper platform contract and focused provider recipes
 
 Serper provides Google-backed lexical and vertical discovery. Search-like results, answer boxes, knowledge graphs, media, local records, and suggestions are leads. The Webpage endpoint returns extracted content but remains internal until its evidence/retention mapping is compared with existing `web_fetch` paths.
+
+Since the owner's 2026-10-14 selection, public `web_search` uses [TinyFish only](tinyfish.md). Serper remains internal; earlier public mapping and comparison evidence below is historical, not a live route or fallback.
 
 ## Current authority and generally available surface
 
@@ -33,7 +35,7 @@ The generally available official endpoint list is Search, Images, Videos, Places
 - **Webpage:** `POST https://scrape.serper.dev` with one HTTP(S) URL and optional Markdown/images/links/videos flags; returns text plus requested extracted forms and metadata.
 - Every focused live response carried numeric `credits`; `serperOperation` requires this metadata and preserves the full provider record.
 
-`serperSearch` remains the normalized Search boundary: trimmed `q`, `num` capped at 10, and adapter-owned `gl`/`hl` validation plus normalization receipts. Public `web_search` fixes `num:10`, exposes `query` aliases and optional raw `country`, and never pre-normalizes locale input. The adapter preserves credits plus bounded `answerBox`/`knowledgeGraph` candidates in `details.serper`; wider operations remain internal.
+`serperSearch` remains the internal normalized Search boundary: trimmed `q`, `num` capped at ten, adapter-owned `gl`/`hl` validation and normalization receipts, credits and bounded `answerBox`/`knowledgeGraph` leads. The former public `web_search` mapping is superseded by TinyFish; no Serper operation is currently exposed through that tool.
 
 ## Current pricing and exact credit accounting
 
@@ -63,6 +65,6 @@ Search `organic:[]` is a successful zero outcome and may still carry candidate m
 
 ## Owning proof and upkeep
 
-- `tests/adapters/serper.test.mjs` owns public normalization plus representative query/local/Lens/Webpage internal request mapping, credit retention, unsafe-input rejection, timeout, failure classification, and secret exclusion.
-- `tests/web-search.test.mjs` owns the fixed-10 closed schema, conflict-safe query aliases, raw-country handoff, and one-attempt/no-fallback boundary.
+- `tests/adapters/serper.test.mjs` owns internal normalization plus representative query/local/Lens/Webpage request mapping, credit retention, unsafe-input rejection, timeout, failure classification and secret exclusion.
+- `tests/web-search.test.mjs` now owns TinyFish-only public dispatch and proves Serper is not used, even on failures.
 - Re-fetch the live official bundles when the build ID or endpoint behavior changes; do not infer gated endpoints are available to every account.

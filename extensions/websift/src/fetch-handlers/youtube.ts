@@ -2,13 +2,13 @@
 // pi-web-access@0.13.0 youtube-extract.ts (7bdc30a65cf7) — see docs/upstreams/pi-web-access.md.
 // Divergence (owner decision): pi-web-access pulls a stream and sends it to Gemini/Perplexity;
 // we extract the captions + metadata with yt-dlp and return them directly — no model dependency.
-import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderError } from "../failures.ts";
 import type { FetchedContent } from "../types.ts";
 import { formatSeconds, isTimeoutError, readExecError } from "./utils.ts";
+import { runOwnedProcess } from "../owned-process.ts";
 
 const YOUTUBE_REGEX = /(?:(?:www\.|m\.)?youtube\.com\/(?:watch\?.*v=|shorts\/|live\/|embed\/|v\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
 
@@ -27,7 +27,10 @@ export interface SubtitleFetchOptions {
 }
 
 function mapYtDlpError(err: unknown): ProviderError {
+  if (err instanceof ProviderError) return err;
+  if ((err as any)?.name === "AbortError" || (err as any)?.code === "ABORT_ERR") return new ProviderError("aborted", "YouTube fetch aborted");
   const { code, stderr, message } = readExecError(err);
+  if (code === "UNSUPPORTED_PLATFORM") return new ProviderError("unavailable", "YouTube subprocesses require POSIX process groups on this implementation");
   if (code === "ENOENT") return new ProviderError("unavailable", "yt-dlp is not installed. Install with: brew install yt-dlp");
   if (isTimeoutError(err)) return new ProviderError("timeout", "yt-dlp timed out fetching the video");
   const snippet = (stderr || message).replace(/\s+/g, " ").trim().slice(0, 200);
@@ -44,59 +47,34 @@ interface VideoMeta {
   description?: unknown;
 }
 
-function fetchMetadata(url: string, timeoutMs: number): VideoMeta {
+async function fetchMetadata(url: string, options: SubtitleFetchOptions): Promise<VideoMeta> {
+  if (options.signal?.aborted) throw new ProviderError("aborted", "YouTube fetch aborted");
   try {
-    const stdout = execFileSync("yt-dlp", ["-J", "--no-warnings", "--no-playlist", url], { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, encoding: "utf-8" });
-    return JSON.parse(stdout) as VideoMeta;
-  } catch (error) {
-    throw mapYtDlpError(error);
-  }
+    const result = await runOwnedProcess("yt-dlp", ["-J", "--no-warnings", "--no-playlist", url], { timeoutMs: options.timeoutMs, maxOutputBytes: 10 * 1024 * 1024, signal: options.signal });
+    if (!result.ok) throw mapYtDlpError(result);
+    return JSON.parse(result.stdout) as VideoMeta;
+  } catch (error) { throw mapYtDlpError(error); }
 }
 
-function fetchSubtitleText(url: string, options: SubtitleFetchOptions): Promise<string | null> {
+async function fetchSubtitleText(url: string, options: SubtitleFetchOptions): Promise<string | null> {
+  if (options.signal?.aborted) throw new ProviderError("aborted", "YouTube fetch aborted");
   const dir = mkdtempSync(join(tmpdir(), "jeito-yt-"));
-  const cleanup = () => {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // best-effort cleanup of the temp subtitle dir
-    }
-  };
-  return new Promise<string | null>((resolve, reject) => {
-    // A precise language set (not the greedy "en.*" glob) avoids fanning out into
-    // translated variants like en-de that YouTube rate-limits (HTTP 429), which would
-    // otherwise make yt-dlp exit non-zero even after the English captions landed.
+  let cleanupComplete = true;
+  try {
+    // A precise English language set avoids translated-variant fan-out and its extra requests.
     const args = ["--skip-download", "--no-warnings", "--no-playlist", "--write-subs", "--write-auto-subs", "--sub-langs", "en,en-US,en-GB", "--sub-format", "vtt/srt/best", "-o", join(dir, "%(id)s"), url];
-    const readSubtitles = (): string | null => {
-      try {
-        const subFile = readdirSync(dir).find((name) => /\.(vtt|srt)$/i.test(name));
-        return subFile ? vttToText(readFileSync(join(dir, subFile), "utf-8")) : null;
-      } catch {
-        return null;
-      }
-    };
-    const child = execFile("yt-dlp", args, { timeout: options.timeoutMs }, (error) => {
-      // Salvage any captions that landed even if yt-dlp exits non-zero (e.g. one
-      // requested variant was rate-limited); only a total failure yields null.
-      const salvaged = readSubtitles();
-      cleanup();
-      if (salvaged) {
-        resolve(salvaged);
-        return;
-      }
-      if (error) {
-        reject(mapYtDlpError(error));
-        return;
-      }
-      resolve(null);
-    });
-    if (options.signal) {
-      const onAbort = () => child.kill();
-      options.signal.addEventListener("abort", onAbort, { once: true });
-      child.on("exit", () => options.signal?.removeEventListener("abort", onAbort));
-    }
-    void readSubtitles;
-  });
+    const result = await runOwnedProcess("yt-dlp", args, { timeoutMs: options.timeoutMs, maxOutputBytes: 1024 * 1024, signal: options.signal });
+    cleanupComplete = result.cleanupComplete !== false;
+    if (options.signal?.aborted || result.code === "ABORT_ERR") throw new ProviderError("aborted", "YouTube fetch aborted");
+    if (!cleanupComplete || result.outputIncomplete) throw mapYtDlpError(result);
+    // Only read landed captions after the owned process group has finished.
+    const subFile = readdirSync(dir).find(name => /\.(vtt|srt)$/i.test(name));
+    if (subFile) return vttToText(readFileSync(join(dir, subFile), "utf8"));
+    if (!result.ok) throw mapYtDlpError(result);
+    return null;
+  } finally {
+    if (cleanupComplete) try { rmSync(dir, { recursive: true, force: true }); } catch { /* Best-effort disposal. */ }
+  }
 }
 
 // Group captions into minute buckets so long transcripts retain stable, human-readable
@@ -129,7 +107,7 @@ export function vttToText(vtt: string): string {
 }
 
 export async function extractYouTube(url: string, options: SubtitleFetchOptions): Promise<FetchedContent> {
-  const meta = fetchMetadata(url, options.timeoutMs);
+  const meta = await fetchMetadata(url, options);
   const title = typeof meta.title === "string" && meta.title ? meta.title : "YouTube video";
   const channel = typeof meta.channel === "string" ? meta.channel : typeof meta.uploader === "string" ? meta.uploader : undefined;
   const duration = typeof meta.duration === "number" ? formatSeconds(Math.floor(meta.duration)) : undefined;
@@ -145,6 +123,6 @@ export async function extractYouTube(url: string, options: SubtitleFetchOptions)
   }
 
   const header = [`# ${title}`, "", `> Source: ${url}`, [channel && `Channel: ${channel}`, duration && `Duration: ${duration}`, uploaded && `Uploaded: ${uploaded}`].filter(Boolean).map((item) => `> ${item}`).join("\n")].filter(Boolean);
-  const body = transcript ? `## Transcript\n\n${transcript}` : "No captions were available for this video, so only metadata could be retrieved. Captions require the video to have manual or auto-generated subtitles.";
+  const body = transcript ? `## Transcript\n\n${transcript}` : "No selected English captions (en, en-US, en-GB) could be retrieved; this result contains metadata only. Captions in other languages or unavailable subtitle downloads have not been ruled out.";
   return { url, title, content: `${header.join("\n")}\n\n${body}`, contentType: "text/youtube-transcript" };
 }

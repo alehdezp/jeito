@@ -113,7 +113,7 @@ fn apply_edits(path: &Path, edits: &[Edit]) -> Result<EditResult, TilthError> {
         }
         if edit.end_line < edit.start_line {
             mismatches.push(format!(
-                "Invalid range: {}-{} (end < start)",
+                "Invalid range: {}..{} (end < start)",
                 edit.start_line, edit.end_line
             ));
             continue;
@@ -163,7 +163,7 @@ fn apply_edits(path: &Path, edits: &[Edit]) -> Result<EditResult, TilthError> {
         if pair[0].1 >= pair[1].0 {
             return Err(TilthError::InvalidQuery {
                 query: format!(
-                    "lines {}-{} and {}-{}",
+                    "lines {}..{} and {}..{}",
                     pair[0].0, pair[0].1, pair[1].0, pair[1].1
                 ),
                 reason: "overlapping edit ranges in batch".into(),
@@ -304,7 +304,7 @@ fn format_diffs(diffs: &[EditDiff]) -> String {
         } else {
             let new_end = d.new_start + d.new_lines.len().saturating_sub(1);
             let end = old_end.max(new_end);
-            let _ = write!(out, ":{}-{}", d.old_start, end);
+            let _ = write!(out, ":{}..{}", d.old_start, end);
         }
 
         // Removed lines with hashline anchors (original line numbers)

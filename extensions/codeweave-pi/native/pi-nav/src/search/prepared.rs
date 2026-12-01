@@ -146,6 +146,41 @@ pub(crate) struct PreparedSearch {
     pub metadata: Value,
 }
 
+/// Keep complete prepared cards and cursor evidence private. Ordinary ranked
+/// replies publish record counts, not an unbounded second copy of graph rows.
+pub(crate) fn summarize_ranked_metadata(structured: &mut Value) {
+    const RECORDS: [&str; 3] = ["connections", "memberNodes", "unresolvedReferences"];
+    let Some(analysis) = structured.get_mut("data").and_then(|data| data.get_mut("analysis")).and_then(Value::as_object_mut) else { return; };
+    if analysis.get("relation").is_some_and(Value::is_string) { return; }
+    if analysis.get("metadataView").and_then(Value::as_str) == Some("ranked-summary") { return; }
+
+    let summarize = |card: &mut serde_json::Map<String, Value>| {
+        let mut counts = card.get("selectedRecordCounts").and_then(Value::as_object).cloned().unwrap_or_default();
+        for key in RECORDS {
+            if let Some(length) = card.get(key).and_then(Value::as_array).map(Vec::len) {
+                card.remove(key);
+                counts.insert(key.into(), json!(length));
+            }
+        }
+        if !counts.is_empty() { card.insert("selectedRecordCounts".into(), json!(counts)); }
+        counts
+    };
+    let mut counts = summarize(analysis);
+    if let Some(targets) = analysis.get_mut("targets").and_then(Value::as_array_mut) {
+        for target in targets {
+            let Some(card) = target.as_object_mut() else { continue; };
+            for (key, count) in summarize(card) {
+                let total = counts.get(&key).and_then(Value::as_u64).unwrap_or(0);
+                counts.insert(key, json!(total.saturating_add(count.as_u64().unwrap_or(0))));
+            }
+        }
+    }
+    if counts.is_empty() { return; }
+    analysis.insert("selectedRecordCounts".into(), json!(counts));
+    analysis.insert("metadataView".into(), json!("ranked-summary"));
+    analysis.insert("selectedRecordScope".into(), json!("Counts describe selected graph records, not delivered source evidence or completeness; these record arrays are omitted from ordinary ranked metadata."));
+}
+
 pub(crate) fn load(
     query: &str,
     sensitive: bool,
@@ -301,7 +336,7 @@ impl ValidatedAnalysis {
                 object.insert("policyDigest".into(), json!(run.status.record.policy_digest));
                 object.insert("corpusDigest".into(), json!(run.status.record.corpus_digest));
                 object.insert("indexedStatusDigest".into(), json!(run.status.pin_digest()));
-                object.insert("scope".into(), json!("best-effort indexed relationships; selected source independently verified; not current relationship or absence proof"));
+                object.insert("scope".into(), json!("best-effort indexed relationships; selected source independently verified; call/function-reference targets are declaration candidates, binding unverified (including unknown or method-name-only resolution); not current relationship or absence proof"));
                 object.insert("semanticStatus".into(), json!("unavailable"));
                 object.insert("continuationStatus".into(), json!("retained-evidence-only"));
                 object.remove("nextPage");
@@ -332,6 +367,7 @@ impl ValidatedAnalysis {
         let mut sites = Vec::new();
         let mut excluded_tests = Vec::new();
         let mut syntax_tree = None;
+        let mut function_values = std::collections::HashMap::new();
         if let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(&path) {
             if let Some(language) = crate::lang::outline::outline_language(lang) {
                 let mut parser = tree_sitter::Parser::new();
@@ -339,6 +375,8 @@ impl ValidatedAnalysis {
                 if let Some(tree) = parser.parse(text.as_str(), None) {
                     if super::declarations::supports(lang) {
                         let facts = Arc::new(crate::tsjs_source::collect(tree.root_node(), &text));
+                        function_values = super::bindings::capture_function_values(tree.root_node(), text.clone(), &path)
+                            .into_iter().map(|reference| (reference.position.unwrap(), reference)).collect();
                         let lines = text.lines().collect::<Vec<_>>();
                         for reference in &facts.references {
                             let Some(mut expression) = tree.root_node().descendant_for_byte_range(
@@ -384,6 +422,7 @@ impl ValidatedAnalysis {
             syntax_tree,
             declarations,
             sites,
+            function_values,
         });
         self.source_facts
             .borrow_mut()
@@ -555,6 +594,7 @@ struct CapturedSource {
     excluded_tests: Vec<std::ops::Range<usize>>,
     declarations: Vec<super::declarations::Declaration>,
     sites: Vec<super::callee_query::CallSite>,
+    function_values: std::collections::HashMap<usize, super::lanes::FunctionReference>,
 }
 
 // Private completed-run binding; never parsed from ordinary tool arguments.
@@ -787,6 +827,83 @@ fn load_indexed(
     sources.validate_retained(context)?;
     validated.validate_indexed_run()?;
     Ok(result)
+}
+
+/// Source-validated cross-file relationships for an optional FILE capture.
+/// File-path-only donor projections discard the reason and its carrier site.
+pub(crate) fn indexed_file_edges(
+    arguments: &Value, subject: &Path, context: &OperationContext, sources: Arc<OperationSources>,
+) -> Result<(Vec<super::file_context::IndexedFileFact>, usize, Value)> {
+    let database = Path::new(arguments["analysisDatabase"].as_str().ok_or("indexed FILE database missing")?);
+    let validated = open_indexed("", arguments, database, context, sources.clone())?;
+    let relative = subject.strip_prefix(&context.root)?.to_str().ok_or("non-UTF8 FILE subject")?;
+    if !validated.contains_file(relative)? { return Err("indexed FILE subject has no stored source".into()); }
+    let mut statement = validated.connection.prepare("SELECT
+        s.id,s.kind,s.name,s.qualified_name,s.file_path,s.start_line,s.end_line,s.start_column,s.end_column,
+        t.id,t.kind,t.name,t.qualified_name,t.file_path,t.start_line,t.end_line,t.start_column,t.end_column,
+        e.id,e.kind,e.line,e.col,e.provenance,e.metadata
+        FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
+        WHERE (s.file_path=?1 OR t.file_path=?1) AND s.file_path!=t.file_path AND e.kind!='contains'
+        ORDER BY e.id LIMIT 257")?;
+    let mut facts = Vec::new();
+    let mut omitted = 0;
+    for row in statement.query_map([relative], |row| {
+        Ok((node(row)?, Node { id:row.get(9)?, kind:row.get(10)?, name:row.get(11)?, qualified:row.get(12)?,
+            file:row.get(13)?, start:row.get(14)?, end:row.get(15)?, start_column:row.get(16)?, end_column:row.get(17)? },
+            row.get::<_, i64>(18)?, row.get::<_, String>(19)?, row.get::<_, Option<u32>>(20)?,
+            row.get::<_, Option<u32>>(21)?, row.get::<_, Option<String>>(22)?, row.get::<_, Option<String>>(23)?))
+    })? {
+        context.check()?;
+        if facts.len() + omitted == 256 { omitted += 1; break; }
+        let (source, target, id, kind, line, column, provenance, metadata) = row?;
+        if !matches!(kind.as_str(), "calls" | "imports" | "exports" | "references" | "instantiates" | "extends" | "implements" | "type_of" | "returns" | "overrides" | "decorates") {
+            return Err("unsupported indexed FILE edge kind".into());
+        }
+        // Corpus membership alone cannot adopt a mistakenly admitted nested
+        // project; check both endpoints before reading either source.
+        if !super::file_context::in_owner(&context.root.join(&source.file), &context.root, &sources)
+            || !super::file_context::in_owner(&context.root.join(&target.file), &context.root, &sources) {
+            return Err("indexed FILE edge crosses an independent owning project".into());
+        }
+        let source_text = match validated.content_for(&source) {
+            Ok((_, text)) => text,
+            Err(error) if error.downcast_ref::<IndexedSourceOmission>().is_some() => { omitted += 1; continue; },
+            Err(error) => return Err(error),
+        };
+        match validated.content_for(&target) {
+            Ok(_) => {},
+            Err(error) if error.downcast_ref::<IndexedSourceOmission>().is_some() => { omitted += 1; continue; },
+            Err(error) => return Err(error),
+        }
+        let Some((line, column)) = line.zip(column).and_then(|(line, column)| line.checked_sub(1)
+            .and_then(|index| source_text.lines().nth(index as usize))
+            .filter(|row| valid_column(row, column, false)
+                && (source.kind == "file" || ((line, column) >= (source.start, source.start_column)
+                    && (line, column) < (source.end, source.end_column))))
+            .map(|_| (line, column))) else {
+            omitted += 1;
+            continue;
+        };
+        let metadata = metadata.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok());
+        let resolution = metadata.as_ref().and_then(|value| value["resolvedBy"].as_str())
+            .filter(|value| value.len() <= 80 && !value.chars().any(char::is_control)).map(str::to_owned);
+        let confidence = metadata.as_ref().and_then(|value| value["confidence"].as_f64())
+            .filter(|value| (0.0..=1.0).contains(value));
+        facts.push(super::file_context::IndexedFileFact {
+            id, source_path:context.root.join(&source.file), source_id:source.id, source_name:source.qualified,
+            source_kind:source.kind, source_range:(source.start, source.end),
+            target_path:context.root.join(&target.file), target_id:target.id, target_name:target.qualified,
+            target_kind:target.kind, target_range:(target.start, target.end),
+            kind, line:Some(line), column:Some(column),
+            provenance:provenance.filter(|value| matches!(value.as_str(), "heuristic" | "resolution" | "extraction")),
+            resolution, confidence,
+            incoming:target.file == relative,
+        });
+    }
+    sources.validate_admission(arguments, &context.root)?;
+    sources.validate_retained(context)?;
+    validated.validate_indexed_run()?;
+    Ok((facts, omitted, validated.metadata(json!({"status":"ok","relationshipScope":"bounded indexed FILE edges; source positions checked, binding unverified"}))))
 }
 
 fn open_indexed(run_id: &str, arguments: &Value, database: &Path,
@@ -1514,8 +1631,8 @@ fn project_graph(
             lanes.member_definitions.push(validated.candidate(member)?);
         }
         lanes.connection_notes.push(match &validated.identity {
-            AnalysisIdentity::Captured(_) => format!("Prepared connections cover {captured_files} captured files, not the whole project."),
-            AnalysisIdentity::Indexed(_) => "Best-effort indexed relationships; matching current source verifies coordinates, not current bindings or absence. Continuation replays retained evidence only.".into(),
+            AnalysisIdentity::Captured(_) => format!("Prepared connections cover {captured_files} captured files, not the whole project. Call and function-reference targets are declaration candidates; binding unverified."),
+            AnalysisIdentity::Indexed(_) => "Best-effort indexed relationships; matching current source verifies coordinates, not current bindings or absence. Call and function-reference targets are declaration candidates; binding unverified, including unknown or method-name-only resolution. Continuation replays retained evidence only.".into(),
         });
         if has_declared_members {
             lanes.connection_notes.push("Captured member declarations may cross files; membership and heritage do not prove invocation, signature satisfaction or runtime dispatch.".into());
@@ -1586,7 +1703,7 @@ fn project_graph(
                         if metadata[key] == true { safe.insert(key.into(), json!(true)); }
                     }
                     if metadata["refKind"] == "function_ref" { safe.insert("refKind".into(), json!("function_ref")); }
-                    if let Some(method @ ("fuzzy" | "framework")) = metadata["resolvedBy"].as_str() {
+                    if let Some(method @ ("fuzzy" | "framework" | "method-name-candidate")) = metadata["resolvedBy"].as_str() {
                         safe.insert("resolvedBy".into(), json!(method));
                     }
                     if metadata.get("synthesizedBy").is_some() {
@@ -1687,6 +1804,7 @@ fn project_graph(
                 else { "source-node carrier start" },
             "metadata":metadata,"provenance":edge.provenance,"resolvedBy":method,"self":recursive,
             "sourceIdentity":source_identity(source_declaration.as_ref()),"targetIdentity":source_identity(destination_declaration.as_ref()),"site":site_identity});
+                if call_relation { connection_evidence["targetBinding"] = json!("unverified"); }
                 if indexed { connection_evidence.as_object_mut().unwrap().remove("metadata"); }
                 evidence.push(connection_evidence);
                 // The sidecar is not model-visible. Keep non-obvious binding and
@@ -1790,15 +1908,16 @@ fn project_graph(
                     ));
                 } else if recursive {
                     lanes.connection_notes.push(format!(
-                        "self {classification}: {} at {site}; resolution: {}",
+                        "self {classification}: {} at {site}; resolution: {}; target declaration candidate, binding unverified",
                         source.qualified,
                         method.unwrap_or("basis unavailable"),
                     ));
-                } else if reference_name.is_some_and(|name| name != destination.name)
+                } else if method == Some("method-name-candidate")
+                    || reference_name.is_some_and(|name| name != destination.name)
                     || destination.qualified != destination.name
                 {
                     lanes.connection_notes.push(format!(
-                "{classification} binding at {site}: {} -> {} ({}:{}, column {}); resolution: {}",
+                "{classification} target at {site}: {} -> {} ({}:{}, column {}); resolution: {}; target declaration candidate, binding unverified",
                 reference_name.unwrap_or(&destination.name),
                 destination.qualified,
                 destination.file,
@@ -1832,7 +1951,7 @@ fn project_graph(
                             site,
                             origin,
                             candidates: vec![validated.candidate(destination)?],
-                            basis: "prepared static target; runtime dispatch unverified",
+                            basis: "prepared static target declaration candidate; binding and runtime dispatch unverified",
                         });
                         continue;
                     }
@@ -1854,6 +1973,11 @@ fn project_graph(
                         }
                     }
                 } else if let Some((line, call_text)) = ordinary_site {
+                    let reference = if edge.kind == "references" {
+                        let position = edge.column.map(|column| byte_at(&opposite_text, line, column)).transpose()?;
+                        let facts = validated.source_facts(&edge.opposite)?;
+                        Some((position, position.and_then(|position| facts.function_values.get(&position)).cloned()))
+                    } else { None };
                     let caller = CallerMatch {
                         path: opposite_path,
                         line,
@@ -1871,7 +1995,12 @@ fn project_graph(
                         site: precise_site,
                     };
                     if edge.kind == "references" {
-                        lanes.function_references.push(caller);
+                        let (position, captured) = reference.unwrap();
+                        let reference = captured.unwrap_or(super::lanes::FunctionReference {
+                            source: caller, position, occurrence: None,
+                        });
+                        if let Some(import) = super::bindings::supporting_value_import(&reference) { lanes.stored_connections.push(import); }
+                        lanes.function_references.push(reference);
                     } else {
                         lanes.callers.push(caller);
                     }
@@ -2008,6 +2137,59 @@ fn project_graph(
 mod tests {
     use super::*;
     mod projection;
+
+    #[test]
+    fn ranked_metadata_summary_bounds_published_records_without_touching_evidence() {
+        let records = (0..180).map(|index| json!({"edgeId":index,"sourceNode":{"name":"A","body":"x".repeat(1600)}})).collect::<Vec<_>>();
+        let card = json!({"targetId":"target","target":{"id":"target","kind":"function"},
+            "connections":records,"memberNodes":[{"id":"member"}],"unresolvedReferences":[{"name":"unbound"}],
+            "returnedConnections":180,"omittedConnections":0,"indexedRunId":"run", "scope":"selected graph identities"});
+        let mut output = json!({"data":{"analysis":{"targets":[card.clone(),card.clone()],"indexedRunId":"run",
+            "semantic":{"status":"partial"},"omittedTargets":3,"extractionDiagnostics":[{"kind":"partial"}],
+            "scope":"best-effort indexed relationships"},"sourceRows":[{"line":1,"text":"source"}],"fuzzy":{"ranking":"semantic"}},
+            "diagnostics":["partial coverage"]});
+        let before = output.clone();
+        assert!(before.to_string().len() > 262_144);
+        summarize_ranked_metadata(&mut output);
+        assert!(output.to_string().len() < 262_144);
+        assert_eq!(output["data"]["sourceRows"], before["data"]["sourceRows"]);
+        assert_eq!(output["data"]["fuzzy"], before["data"]["fuzzy"]);
+        assert_eq!(output["diagnostics"], before["diagnostics"]);
+        let analysis = &output["data"]["analysis"];
+        for key in ["indexedRunId","semantic","omittedTargets","extractionDiagnostics","scope"] {
+            assert_eq!(analysis[key], before["data"]["analysis"][key]);
+        }
+        assert_eq!(analysis["metadataView"], "ranked-summary");
+        assert_eq!(analysis["selectedRecordCounts"], json!({"connections":360,"memberNodes":2,"unresolvedReferences":2}));
+        assert!(analysis["selectedRecordScope"].as_str().unwrap().contains("not delivered source evidence or completeness"));
+        for target in analysis["targets"].as_array().unwrap() {
+            assert_eq!(target["targetId"], "target");
+            assert_eq!(target["target"], card["target"]);
+            assert_eq!(target["returnedConnections"], 180);
+            assert_eq!(target["selectedRecordCounts"], json!({"connections":180,"memberNodes":1,"unresolvedReferences":1}));
+            for key in ["connections","memberNodes","unresolvedReferences"] { assert!(target.get(key).is_none()); }
+        }
+        let once = output.clone();
+        summarize_ranked_metadata(&mut output);
+        assert_eq!(output, once, "a return through both output tails must not double-count");
+
+        let mut singleton = json!({"data":{"analysis":card}});
+        summarize_ranked_metadata(&mut singleton);
+        assert_eq!(singleton["data"]["analysis"]["targetId"], "target");
+        assert_eq!(singleton["data"]["analysis"]["selectedRecordCounts"], json!({"connections":180,"memberNodes":1,"unresolvedReferences":1}));
+        assert!(singleton["data"]["analysis"].get("connections").is_none());
+        let mut relation = json!({"data":{"analysis":{"relation":"callers","connections":[{"edgeId":1}]}}});
+        let original = relation.clone();
+        summarize_ranked_metadata(&mut relation);
+        assert_eq!(relation, original, "explicit relation retains its full graph contract");
+        let mut absent = json!({"data":{"mode":"ranked"}});
+        summarize_ranked_metadata(&mut absent);
+        assert_eq!(absent, json!({"data":{"mode":"ranked"}}));
+        let mut semantic_only = json!({"data":{"analysis":{"semanticStatus":"partial","extractionDiagnostics":[]}}});
+        let original = semantic_only.clone();
+        summarize_ranked_metadata(&mut semantic_only);
+        assert_eq!(semantic_only, original, "no graph records means no summary claim");
+    }
     struct IndexedFixture {
         _directory: tempfile::TempDir,
         native: crate::dispatch::NativeSession,
@@ -2101,9 +2283,376 @@ mod tests {
             retry
         }
 
+        fn callback_fixture(source: &str) -> Self {
+            let fixture = Self::new();
+            for (file, text) in [("target.ts", "export function Wanted() { return 7; }\n"),
+                ("unrelated.ts", "export function Other() { return 1; }\n"), ("caller.ts", source)] {
+                std::fs::write(fixture.context.root.join(file), text).unwrap();
+                fixture.connection.execute("UPDATE files SET content_hash=?1 WHERE path=?2",
+                    rusqlite::params![format!("{:x}", Sha256::digest(text.as_bytes())), file]).unwrap();
+                if file != "caller.ts" {
+                    let id = if file == "target.ts" { "Wanted" } else { "Unrelated" };
+                    let name = if file == "target.ts" { "Wanted" } else { "Other" };
+                    fixture.connection.execute("UPDATE nodes SET name=?1,qualified_name=?1,start_column=7,end_column=?2 WHERE id=?3",
+                        rusqlite::params![name, text.trim_end().encode_utf16().count() as u32, id]).unwrap();
+                }
+            }
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let facts = crate::tsjs_source::collect(tree.root_node(), source);
+            let owner = facts.regions.iter().find(|region| region.name.as_deref() == Some("Caller")).unwrap();
+            let start = owner.id.bytes.start;
+            let coordinate = |byte: usize| {
+                let line = source[..byte].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
+                let row_start = source[..byte].rfind('\n').map_or(0, |index| index + 1);
+                (line, source[row_start..byte].encode_utf16().count() as u32)
+            };
+            let (line, column) = coordinate(start);
+            let (end_line, end_column) = coordinate(owner.id.bytes.end);
+            let kind = if owner.kind == crate::tsjs_source::Kind::Method { "method" } else { "function" };
+            fixture.connection.execute("UPDATE nodes SET kind=?1,start_line=?2,start_column=?3,end_line=?4,end_column=?5 WHERE id='Caller'",
+                rusqlite::params![kind, line, column, end_line, end_column]).unwrap();
+            fixture.connection.execute("DELETE FROM edges", []).unwrap();
+            // Function-reference producers locate the value identifier, not an
+            // object property's key or its whole physical row (tsjs/fnref.rs).
+            for (id, name, target) in [(1, "Wanted", "Wanted"), (2, "Other", "Unrelated")] {
+                let Some(byte) = source.rfind(name).filter(|byte| *byte > start) else { continue; };
+                let row = source[..byte].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
+                let row_start = source[..byte].rfind('\n').map_or(0, |index| index + 1);
+                let column = source[row_start..byte].encode_utf16().count() as u32;
+                fixture.connection.execute("INSERT INTO edges VALUES (?1,'Caller',?2,'references',?3,?4,'{\"fnRef\":true}',NULL)",
+                    rusqlite::params![id, target, row, column]).unwrap();
+            }
+            fixture.write_status(fixture.status());
+            fixture
+        }
+
         fn load(&self, sources: Arc<OperationSources>) -> Result<Option<PreparedSearch>> {
             load_indexed_run("Wanted", "", &self.arguments, &self.database, &self.context, sources)
         }
+    }
+
+    #[test]
+    fn callback_reference_prepared_argument_does_not_borrow_neighboring_property() {
+        for source in [
+            "import { Wanted } from './target';\nimport { Other } from './unrelated';\nfunction Caller(api) {\n  api.register({render: Wanted}); consume(Other);\n}\n",
+            "import { Wanted } from './target'; import { Other } from './unrelated';\nfunction Caller(api) {\n  api.register({render: Wanted}); consume(Other);\n}\n",
+            "import { Wanted } from './target';\nimport { Other } from './unrelated';\nfunction Caller(api) {\n  /* 😀é */ api.register({render: Wanted}); consume(Other);\n}\n",
+        ] {
+            let fixture = IndexedFixture::callback_fixture(source);
+            let mut args = fixture.ordinary_arguments();
+            args["query"] = json!("Other");
+            let prepared = load_indexed_run("Other", "", &args, &fixture.database, &fixture.context, fixture.sources()).unwrap().unwrap();
+            assert!(prepared.result.matches[0].syntax_key().is_some(), "fixture must have an exact live-associable declaration");
+            assert_eq!(prepared.lanes.get(&prepared.result.matches[0]).unwrap().function_references.len(), 1);
+            let reference = &prepared.lanes.get(&prepared.result.matches[0]).unwrap().function_references[0];
+            assert_eq!(reference.position, source.rfind("Other"));
+            let occurrence = reference.occurrence.as_ref().unwrap();
+            assert!(!occurrence.property);
+            assert_eq!(occurrence.import.call_text, "import { Other } from './unrelated';");
+            let import_line = occurrence.import.line;
+            let wanted = fixture.load(fixture.sources()).unwrap().unwrap();
+            let neighbor = &wanted.lanes.get(&wanted.result.matches[0]).unwrap().function_references[0];
+            // Actual prepared carriers collide under the deleted row-based
+            // reconstruction predicate, but not under parsed value identity.
+            assert_eq!((&reference.source.path, reference.source.line, reference.source.caller_range, &reference.source.call_text),
+                (&neighbor.source.path, neighbor.source.line, neighbor.source.caller_range, &neighbor.source.call_text));
+            assert_ne!(reference.position, neighbor.position);
+            assert!(neighbor.occurrence.as_ref().unwrap().property);
+            args["focus"] = json!({"target":format!("{}::Other", fixture.context.root.join("unrelated.ts").display()), "evidence":["uses","callers"]});
+            let output = fixture.call(&args).unwrap();
+            assert_eq!(output.structured["data"]["analysis"]["unassociatedTargetCount"], 0, "{}", output.structured);
+            assert!(!output.text.contains("property-value context"), "an argument is not the neighboring property: {}", output.text);
+            let rows = output.structured["data"]["sourceRows"].as_array().unwrap();
+            assert!(rows.iter().any(|row| row["path"] == "caller.ts" && row["line"] == import_line), "the reference needs its own import: {}", output.text);
+            if import_line == 2 { assert!(!rows.iter().any(|row| row["path"] == "caller.ts" && row["line"] == 1)); }
+        }
+    }
+
+    #[test]
+    fn callback_reference_prepared_keeps_multiline_constructor_header_without_arguments_dump() {
+        let source = format!("import {{ Wanted }} from './target';\nimport {{ Other }} from './unrelated';\nfunction Caller(api) {{\n  return new Registry<\n    RegistryOptions\n  >({{\n    description: '{}',\n    renderResult:\n      Wanted,\n  }});\n}}\n", "x".repeat(1800));
+        let fixture = IndexedFixture::callback_fixture(&source);
+        let prepared = fixture.load(fixture.sources()).unwrap().unwrap();
+        let target = &prepared.result.matches[0];
+        let reference = &prepared.lanes.get(target).unwrap().function_references[0];
+        assert!(reference.source.site.is_none());
+        let card = super::super::format_exact_ranked_card_with_allowance(&prepared.result, &crate::cache::OutlineCache::new(), None, Some(&prepared.lanes), 4_000).unwrap();
+        for line in [1, 3, 4, 5, 6, 8, 9] {
+            assert!(card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == line), "missing constructor context row {line}: {}", card.text);
+        }
+        assert!(!card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == 7));
+    }
+
+    #[test]
+    fn callback_reference_prepared_ambiguous_constructor_syntax_withholds_compact_association() {
+        let source = format!("import {{ Wanted }} from './target';\nimport {{ Other }} from './unrelated';\nfunction Caller(api) {{\n  return new\n    Registry({{\n      description: '{}',\n      renderResult:\n        Wanted,\n    }});\n}}\n", "x".repeat(1800));
+        let fixture = IndexedFixture::callback_fixture(&source);
+        let prepared = fixture.load(fixture.sources()).unwrap().unwrap();
+        let target = &prepared.result.matches[0];
+        assert!(prepared.lanes.get(target).unwrap().function_references[0].occurrence.is_none());
+        let live = super::super::lanes::collect(&[target], &prepared.result, &fixture.native.bloom,
+            crate::walk::Visibility::Project, &[], &fixture.context).unwrap();
+        assert!(live.get(target).unwrap().function_references.is_empty());
+        let card = super::super::format_exact_ranked_card_with_allowance(&prepared.result, &crate::cache::OutlineCache::new(), None, Some(&prepared.lanes), 4_000).unwrap();
+        let key = super::super::continuation::GroupKey::Lane(super::super::lanes::target_key(target), "function_references", 0);
+        assert!(!card.receipt.complete.contains(&key));
+        assert!(card.text.contains("reference context withheld") && card.text.contains("Exact source: read("));
+        assert!(!card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == 8));
+    }
+
+    #[test]
+    fn callback_reference_prepared_interior_column_stays_opaque() {
+        let source = "import { Wanted } from './target';\nimport { Other } from './unrelated';\nfunction Caller(api) {\n  api.register({render: Wanted}); consume(Other);\n}\n";
+        let fixture = IndexedFixture::callback_fixture(source);
+        fixture.connection.execute("UPDATE edges SET col=col+1 WHERE id=2", []).unwrap();
+        let prepared = load_indexed_run("Other", "", &fixture.ordinary_arguments(), &fixture.database, &fixture.context, fixture.sources()).unwrap().unwrap();
+        let reference = &prepared.lanes.get(&prepared.result.matches[0]).unwrap().function_references[0];
+        assert_eq!(reference.position, source.rfind("Other").map(|byte| byte + 1));
+        assert!(reference.occurrence.is_none(), "legal coordinates inside a name cannot rescue an occurrence by row or spelling");
+        assert!(reference.source.site.is_none());
+        assert!(prepared.lanes.get(&prepared.result.matches[0]).unwrap().stored_connections.is_empty());
+        let card = super::super::format_exact_ranked_card_with_allowance(&prepared.result, &crate::cache::OutlineCache::new(), None, Some(&prepared.lanes), 4_000).unwrap();
+        assert!(card.text.contains("occurrence unavailable; full recorded owner context"));
+        assert!(!card.text.contains("property-value context"));
+    }
+
+    #[test]
+    fn callback_reference_prepared_multiline_deduplicates_and_survives_unsupported_neighbor() {
+        let source = format!("import {{ Wanted }} from './target';\nimport {{ Other }} from './unrelated';\nfunction Caller(api) {{\n  api.register({{\n    description: '{}',\n    renderResult:\n      Wanted,\n  }});\n  consume({{Other}});\n}}\n", "x".repeat(1800));
+        let fixture = IndexedFixture::callback_fixture(&source);
+        fixture.connection.execute("UPDATE edges SET target='Wanted' WHERE id=2", []).unwrap();
+        let args = fixture.ordinary_arguments();
+        let prepared = load_indexed_run("Wanted", "", &args, &fixture.database, &fixture.context, fixture.sources()).unwrap().unwrap();
+        let target = &prepared.result.matches[0];
+        let mut live = super::super::lanes::collect(&[target], &prepared.result, &fixture.native.bloom,
+            crate::walk::Visibility::Project, &[], &fixture.context).unwrap();
+        assert_eq!(live.get(target).unwrap().function_references.len(), 1);
+        live.enrich(prepared.lanes.clone());
+        assert_eq!(live.get(target).unwrap().function_references.len(), 2, "one occurrence plus an opaque prepared neighbor, not two key/value copies");
+        assert_eq!(live.get(target).unwrap().function_references.iter().filter(|reference| reference.occurrence.is_some()).count(), 1);
+        live.focus(&["uses".into(), "callers".into()]);
+        let card = super::super::format_exact_ranked_card_with_allowance(&prepared.result, &crate::cache::OutlineCache::new(), None, Some(&live), 4_000).unwrap();
+        assert!(card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == 7), "supported reference was swallowed: {}", card.text);
+        assert!(!card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == 5));
+    }
+
+    #[test]
+    fn callback_reference_prepared_keeps_class_hierarchy_and_whole_multiline_guard() {
+        let source = "import { Wanted } from './target';\nimport { Other } from './unrelated';\nclass Registry extends Base {\n  Caller(api, enabled) {\n    if (\n      enabled &&\n      api.ready()\n    ) {\n      api.register({\n        renderResult:\n          Wanted,\n      });\n    }\n  }\n}\n";
+        let fixture = IndexedFixture::callback_fixture(source);
+        let prepared = fixture.load(fixture.sources()).unwrap().unwrap();
+        let target = &prepared.result.matches[0];
+        let reference = &prepared.lanes.get(target).unwrap().function_references[0];
+        assert!(reference.occurrence.as_ref().unwrap().whole_control);
+        assert!(reference.source.site.is_none());
+        let key = super::super::continuation::GroupKey::Lane(super::super::lanes::target_key(target), "function_references", 0);
+        let card = super::super::format_exact_ranked_card_with_allowance(&prepared.result, &crate::cache::OutlineCache::new(), None, Some(&prepared.lanes), 4_000).unwrap();
+        for line in 3..=13 {
+            assert!(card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == line), "missing hierarchy/guard row {line}: {}", card.text);
+        }
+        assert!(card.receipt.complete.contains(&key));
+        for row in &card.source_rows {
+            assert_eq!(std::fs::read_to_string(&row.path).unwrap().lines().nth(row.line as usize - 1), Some(row.text.as_str()));
+        }
+        // A control that cannot meet the safeguards must be withheld, not
+        // reduced to a call header and a value while earning full completion.
+        let large = source.replace("      enabled &&", &format!("      {} &&", "enabled".repeat(180)));
+        let fixture = IndexedFixture::callback_fixture(&large);
+        let prepared = fixture.load(fixture.sources()).unwrap().unwrap();
+        let target = &prepared.result.matches[0];
+        let key = super::super::continuation::GroupKey::Lane(super::super::lanes::target_key(target), "function_references", 0);
+        let card = super::super::format_exact_ranked_card_with_allowance(&prepared.result, &crate::cache::OutlineCache::new(), None, Some(&prepared.lanes), 4_000).unwrap();
+        assert!(!card.receipt.complete.contains(&key));
+        assert!(card.text.contains("reference context withheld") && card.text.contains("Exact source: read("));
+        assert!(!card.source_rows.iter().any(|row| row.path == fixture.context.root.join("caller.ts") && row.line == 11));
+    }
+
+    fn indexed_rust_file_fixture() -> IndexedFixture {
+        let mut fixture = IndexedFixture::new();
+        let root = &fixture.context.root;
+        let caller = "fn run() { work(); work(); }\n";
+        let target = "pub fn work() {}\npub fn other() {}\n";
+        for (file, text) in [("caller.rs", caller), ("target.rs", target)] {
+            std::fs::write(root.join(file), text).unwrap();
+            fixture.connection.execute("INSERT INTO files VALUES (?1,?2,NULL)",
+                rusqlite::params![file,format!("{:x}", Sha256::digest(text.as_bytes()))]).unwrap();
+        }
+        fixture.connection.execute("INSERT INTO nodes VALUES ('rust-caller','function','run','run','caller.rs',1,1,0,28)", []).unwrap();
+        fixture.connection.execute("INSERT INTO nodes VALUES ('rust-target','function','work','work','target.rs',1,1,0,16)", []).unwrap();
+        fixture.connection.execute("INSERT INTO nodes VALUES ('rust-other','function','other','other','target.rs',2,2,0,17)", []).unwrap();
+        fixture.connection.execute_batch("INSERT INTO edges VALUES
+            (10,'rust-caller','rust-target','calls',1,11,'{}','resolution'),
+            (11,'rust-caller','rust-target','calls',1,19,'{}','resolution'),
+            (12,'rust-caller','rust-other','imports',1,11,'{}','extraction'),
+            (13,'rust-caller','rust-caller','contains',1,11,'{}',NULL),
+            (14,'rust-caller','rust-caller','references',1,11,'{}',NULL);").unwrap();
+        fixture.connection.execute("UPDATE edges SET metadata=?1 WHERE id=10",
+            [r#"{"confidence":0.7,"resolvedBy":"instance-method","refName":"work"}"#]).unwrap();
+        fixture.arguments["corpusAdmission"]["files"] = json!(["target.ts", "caller.ts", "unrelated.ts", "caller.rs", "target.rs"]);
+        fixture.write_status(fixture.status());
+        fixture
+    }
+
+    fn file_request(fixture: &IndexedFixture, file: &str) -> Value {
+        let mut args = fixture.ordinary_arguments();
+        for key in ["analysisDatabase", "analysisRevision", "analysisCorpusFiles", "analysisPolicyDigest", "retainRankedRender"] { args.as_object_mut().unwrap().remove(key); }
+        args["kind"] = json!("file");
+        args["query"] = json!(file);
+        args["fileSubject"] = json!({"path":file,"syntax":"auto"});
+        args["captureRanked"] = json!(true);
+        args
+    }
+
+    fn captured_file(fixture: &IndexedFixture, file: &str) -> crate::output::ToolOutput {
+        let mut args = file_request(fixture, file);
+        let live = fixture.call(&args).unwrap();
+        assert!(live.structured["data"]["indexedFileFacts"].as_array().unwrap().is_empty());
+        assert!(live.search_capture.is_some(), "{:?}", live.search_capture_unavailable);
+        args.as_object_mut().unwrap().remove("captureRanked");
+        args["resumeRanked"] = json!(live.search_capture.unwrap());
+        let prepared = fixture.ordinary_arguments();
+        for key in ["analysisDatabase", "analysisRevision", "analysisCorpusFiles", "analysisPolicyDigest"] { args[key] = prepared[key].clone(); }
+        fixture.call(&args).unwrap()
+    }
+
+    #[test]
+    fn indexed_file_edges_are_directed_typed_distinct_and_source_bearing() {
+        let fixture = indexed_rust_file_fixture();
+        let outgoing = captured_file(&fixture, "caller.rs");
+        let edges = outgoing.structured["data"]["indexedFileFacts"].as_array().unwrap();
+        assert_eq!(edges.iter().map(|edge| edge["edgeId"].as_i64().unwrap()).collect::<Vec<_>>(), [10,11,12]);
+        assert_eq!(edges.iter().map(|edge| edge["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["calls","calls","imports"]);
+        assert!(edges.iter().all(|edge| edge["incoming"] == false && edge["sourceNodeId"] == "rust-caller"
+            && edge["targetPath"].as_str().unwrap().ends_with("target.rs") && edge["targetBinding"] == "unverified"));
+        assert_eq!(edges[0]["resolution"], "instance-method");
+        assert_eq!(edges[0]["indexedConfidence"], 0.7);
+        assert_eq!(edges[0]["provenance"], "resolution");
+        assert_eq!(outgoing.structured["data"]["indexedFileFactsOmittedAtLeast"], 0);
+        assert!(outgoing.source_snapshots.iter().any(|snapshot| snapshot.canonical_path.ends_with("caller.rs")));
+        assert!(outgoing.text.contains("fn run() { work(); work(); }"), "{}", outgoing.text);
+        assert!(outgoing.text.contains(&format!("{}:1..1", fixture.context.root.join("target.rs").display())),
+            "the model-visible FILE answer must identify the destination file and range: {}", outgoing.text);
+        assert!(outgoing.text.contains("instance-method") && outgoing.text.contains("producer score: 0.7"),
+            "indexed resolution hints must be visible and qualified, not hidden only in details: {}", outgoing.text);
+        assert!(outgoing.text.contains("col0 UTF-16=11"), "source column units must be explicit: {}", outgoing.text);
+        assert!(!outgoing.text.contains("no admitted prepared enrichment"), "bare FILE must not claim a failed symbol lookup: {}", outgoing.text);
+        let incoming = captured_file(&fixture, "target.rs");
+        let reverse = incoming.structured["data"]["indexedFileFacts"].as_array().unwrap();
+        assert_eq!(reverse.len(), 3);
+        assert!(reverse.iter().all(|edge| edge["incoming"] == true && edge["sourceNodeId"] == "rust-caller"));
+        assert!(incoming.text.contains("indexed dependent: run → work"), "{}", incoming.text);
+    }
+
+    #[test]
+    fn indexed_file_site_must_belong_to_its_source_owner() {
+        let fixture = indexed_rust_file_fixture();
+        let content = "fn run() { work(); work(); }\nfn unrelated() {}\n";
+        std::fs::write(fixture.context.root.join("caller.rs"), content).unwrap();
+        fixture.connection.execute("UPDATE files SET content_hash=?1 WHERE path='caller.rs'",
+            [format!("{:x}", Sha256::digest(content.as_bytes()))]).unwrap();
+        fixture.connection.execute("UPDATE edges SET line=2,col=3 WHERE id=10", []).unwrap();
+        let outside = captured_file(&fixture, "caller.rs");
+        assert_eq!(outside.structured["data"]["indexedFileFactsReturned"], 2);
+        assert_eq!(outside.structured["data"]["indexedFileFactsOmittedAtLeast"], 1);
+        assert!(!outside.structured["data"]["indexedFileFacts"].as_array().unwrap().iter().any(|edge| edge["edgeId"] == 10));
+        // File nodes own file-level sites; their stored declaration span is not a callable boundary.
+        fixture.connection.execute("UPDATE nodes SET kind='file' WHERE id='rust-caller'", []).unwrap();
+        let file_owner = captured_file(&fixture, "caller.rs");
+        assert_eq!(file_owner.structured["data"]["indexedFileFactsReturned"], 3);
+        assert!(file_owner.structured["data"]["indexedFileFacts"].as_array().unwrap().iter().any(|edge| edge["edgeId"] == 10 && edge["line"] == 2));
+    }
+
+    #[test]
+    fn indexed_file_optional_stale_missing_and_excluded_keep_live_source() {
+        let fixture = indexed_rust_file_fixture();
+        std::fs::write(fixture.context.root.join("target.rs"), "pub fn work() { /* changed */ }\npub fn other() {}\n").unwrap();
+        let stale = captured_file(&fixture, "caller.rs");
+        assert_eq!(stale.structured["data"]["indexedFileFactsReturned"], 0);
+        assert_eq!(stale.structured["data"]["indexedFileFactsOmittedAtLeast"], 3);
+        assert!(stale.text.contains("fn run()"));
+        let no_site = indexed_rust_file_fixture();
+        no_site.connection.execute("UPDATE edges SET line=900 WHERE id=10", []).unwrap();
+        let situated = captured_file(&no_site, "caller.rs");
+        assert_eq!(situated.structured["data"]["indexedFileFactsReturned"], 2);
+        assert_eq!(situated.structured["data"]["indexedFileFactsOmittedAtLeast"], 1);
+        assert!(situated.text.contains("fn run()"));
+        let fresh = indexed_rust_file_fixture();
+        std::fs::remove_file(fresh.database.parent().unwrap().join("maintenance-status.json")).unwrap();
+        let missing = captured_file(&fresh, "caller.rs");
+        assert_eq!(missing.structured["data"]["indexedFileFactsReturned"], 0);
+        assert!(missing.structured["data"]["indexedFileNote"].as_str().unwrap().contains("unavailable"));
+        assert!(missing.text.contains("fn run()"));
+        let mut excluded = indexed_rust_file_fixture();
+        excluded.arguments["corpusAdmission"]["files"] = json!(["target.ts", "caller.ts", "unrelated.ts", "caller.rs"]);
+        excluded.write_status(excluded.status());
+        let withheld = captured_file(&excluded, "caller.rs");
+        assert_eq!(withheld.structured["data"]["indexedFileFactsReturned"], 0);
+        assert!(withheld.structured["data"]["indexedFileNote"].as_str().unwrap().contains("unavailable"));
+        assert!(!withheld.text.contains("indexed dependency: run → work"));
+        let mut nested = indexed_rust_file_fixture();
+        let child = nested.context.root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(child.join(".git")).unwrap();
+        std::fs::write(child.join("target.rs"), "pub fn work() {}\npub fn other() {}\n").unwrap();
+        nested.connection.execute("UPDATE nodes SET file_path='child/target.rs' WHERE id='rust-target'", []).unwrap();
+        nested.connection.execute("INSERT INTO files SELECT 'child/target.rs',content_hash,errors FROM files WHERE path='target.rs'", []).unwrap();
+        nested.arguments["corpusAdmission"]["files"] = json!(["target.ts", "caller.ts", "unrelated.ts", "caller.rs", "target.rs", "child/target.rs"]);
+        nested.write_status(nested.status());
+        let mut request = file_request(&nested, "caller.rs");
+        let first = nested.call(&request).unwrap();
+        request.as_object_mut().unwrap().remove("captureRanked");
+        request["resumeRanked"] = json!(first.search_capture.unwrap());
+        let prepared = nested.ordinary_arguments();
+        for key in ["analysisDatabase", "analysisRevision", "analysisCorpusFiles", "analysisPolicyDigest"] { request[key] = prepared[key].clone(); }
+        let refusal = nested.call(&request).unwrap_err();
+        assert!(refusal.to_string().contains("independent child marker outside retained admission inputs"));
+        let mut ts = indexed_rust_file_fixture();
+        std::fs::write(ts.context.root.join("subject.ts"), "import './side';\nexport function Widget() {}\n").unwrap();
+        std::fs::write(ts.context.root.join("side.ts"), "export const side = 1;\n").unwrap();
+        ts.arguments["corpusAdmission"]["files"] = json!(["target.ts", "caller.ts", "unrelated.ts", "caller.rs", "target.rs", "subject.ts", "side.ts"]);
+        ts.write_status(ts.status());
+        let live = captured_file(&ts, "subject.ts");
+        assert!(live.structured["data"]["fileFacts"].as_array().unwrap().iter().any(|fact| fact["specifier"] == "./side"));
+        assert_eq!(live.structured["data"]["indexedFileFactsReturned"], 0);
+        assert!(live.structured["data"]["indexedFileNote"].as_str().unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn indexed_file_edges_refit_and_page_each_same_row_edge_once() {
+        let fixture = indexed_rust_file_fixture();
+        for id in 100..160 {
+            fixture.connection.execute("INSERT INTO edges VALUES (?1,'rust-caller','rust-target','calls',1,11,'{}','resolution')", [id]).unwrap();
+        }
+        let mut args = file_request(&fixture, "caller.rs");
+        let live = fixture.call(&args).unwrap();
+        args.as_object_mut().unwrap().remove("captureRanked");
+        args["resumeRanked"] = json!(live.search_capture.unwrap());
+        let prepared = fixture.ordinary_arguments();
+        for key in ["analysisDatabase", "analysisRevision", "analysisCorpusFiles", "analysisPolicyDigest"] { args[key] = prepared[key].clone(); }
+        args["retainRankedRender"] = json!(true);
+        args["rankedRenderAllowance"] = json!(900);
+        let refit = fixture.call(&args).unwrap();
+        let origin = refit.ranked_render_cursor.as_ref().expect("private refit retains original progress");
+        assert_eq!(refit.structured["data"]["analysis"]["indexedRunId"], fixture.status()["runId"]);
+        let mut same_origin = json!({"renderRanked":origin,"rankedRenderAllowance":1800,"root":fixture.context.root});
+        for key in ["corpusAdmission", "analysisDatabase", "analysisRevision", "analysisCorpusFiles", "analysisPolicyDigest"] { same_origin[key] = args[key].clone(); }
+        let wider = fixture.call(&same_origin).unwrap();
+        assert!(wider.structured["data"]["indexedFileFactsReturned"].as_u64().unwrap() >= refit.structured["data"]["indexedFileFactsReturned"].as_u64().unwrap());
+        assert!(wider.structured["data"]["cursor"].as_str().is_some(), "fixture must exercise continuation");
+        let mut observed = std::collections::BTreeSet::new();
+        let mut page = wider;
+        for _ in 0..15 {
+            for edge in page.structured["data"]["indexedFileFacts"].as_array().unwrap() {
+                assert!(observed.insert(edge["edgeId"].as_i64().unwrap()), "an edge was credited twice");
+            }
+            let Some(id) = page.structured["data"]["cursor"].as_str() else { break; };
+            let mut next = json!({"cursor":id,"root":fixture.context.root});
+            for key in ["corpusAdmission", "analysisDatabase", "analysisRevision", "analysisCorpusFiles", "analysisPolicyDigest"] { next[key] = args[key].clone(); }
+            page = fixture.call(&next).unwrap();
+        }
+        assert_eq!(observed.len(), 63, "retained pagination must not lose equal-row edges");
     }
 
     impl IndexedFixture {
@@ -2368,6 +2917,20 @@ mod tests {
         let mut arguments = fixture.ordinary_arguments();
         arguments["rankedRenderAllowance"] = json!(800);
         let output = fixture.call(&arguments).unwrap();
+        let origin = output.ranked_render_cursor.as_ref().expect("render origin must retain full selected evidence");
+        let retained = fixture.native.session.get_ranked_cursor(origin).unwrap();
+        assert!(retained.evidence.data["analysis"]["connections"].as_array().unwrap().len() > 0);
+        assert!(retained.evidence.data["analysis"]["memberNodes"].is_array());
+        assert!(retained.evidence.data["analysis"]["unresolvedReferences"].is_array());
+        assert!(retained.evidence.data["analysis"].get("metadataView").is_none());
+        let published = &output.structured["data"]["analysis"];
+        assert_eq!(published["metadataView"], "ranked-summary");
+        assert_eq!(published["selectedRecordCounts"]["connections"], retained.evidence.data["analysis"]["connections"].as_array().unwrap().len());
+        for key in ["connections","memberNodes","unresolvedReferences"] { assert!(published.get(key).is_none()); }
+        let refit = fixture.call(&fixture.retry(origin)).unwrap();
+        assert_eq!(refit.structured["data"]["analysis"]["selectedRecordCounts"], published["selectedRecordCounts"]);
+        assert!(refit.structured["data"]["analysis"].get("connections").is_none());
+        assert_eq!(refit.structured["data"]["analysis"]["indexedRunId"], published["indexedRunId"]);
         let id = output.structured["data"]["cursor"].as_str().expect("long selected source must retain a remainder");
         let mut next = fixture.retry(id);
         next.as_object_mut().unwrap().remove("renderRanked");
@@ -2379,6 +2942,10 @@ mod tests {
         assert_eq!(page.structured["data"]["analysis"]["indexedRunId"], fixture.status()["runId"]);
         assert_eq!(page.structured["data"]["scope"], json!(fixture.context.root));
         assert!(page.text.contains("Ranked continuation"));
+        assert_eq!(page.structured["data"]["analysis"]["metadataView"], "ranked-summary");
+        assert_eq!(page.structured["data"]["analysis"]["selectedRecordCounts"], published["selectedRecordCounts"]);
+        assert!(page.structured["data"]["analysis"].get("connections").is_none());
+        assert!(page.structured["data"]["sourceRows"].as_array().is_some_and(|rows| !rows.is_empty()));
         let replay = fixture.call(&next).unwrap();
         assert_eq!(page.structured, replay.structured);
         assert_eq!(page.text, replay.text);
@@ -2705,6 +3272,72 @@ mod tests {
         assert!(result.metadata["unresolvedReferences"][0].get("candidates").is_none());
         assert!(!format!("{:?}", result.lanes).contains("SECRET"), "rendered lanes cannot retain metadata-derived free text");
         assert_eq!(result.metadata["indexedRunCounts"]["filesIndexed"], 3.0);
+    }
+
+    #[test]
+    fn indexed_call_targets_keep_method_name_basis_without_claiming_binding() {
+        let fixture = IndexedFixture::new();
+        fixture.connection.execute("UPDATE edges SET metadata=?1 WHERE id=1",
+            [r#"{"resolvedBy":"method-name-candidate","refName":"SECRET_REFERENCE","extra":"SECRET_PAYLOAD"}"#]).unwrap();
+        let value_source = "function Unrelated() { return Wanted; }\n";
+        std::fs::write(fixture.context.root.join("unrelated.ts"), value_source).unwrap();
+        fixture.connection.execute("UPDATE files SET content_hash=?1 WHERE path='unrelated.ts'",
+            [format!("{:x}", Sha256::digest(value_source.as_bytes()))]).unwrap();
+        fixture.connection.execute("UPDATE nodes SET end_column=?1 WHERE id='Unrelated'",
+            [value_source.trim_end().encode_utf16().count() as u32]).unwrap();
+        fixture.connection.execute("INSERT INTO edges VALUES (2,'Unrelated','Wanted','references',1,?1,?2,NULL)",
+            rusqlite::params![value_source.find("Wanted").unwrap() as u32, r#"{"fnRef":true,"resolvedBy":"method-name-candidate"}"#]).unwrap();
+        fixture.connection.execute_batch("INSERT INTO edges VALUES
+            (3,'Wanted','Wanted','calls',1,0,'{}',NULL),
+            (4,'Wanted','Unrelated','references',1,0,'{}',NULL);").unwrap();
+        let mut args = fixture.ordinary_arguments();
+        args.as_object_mut().unwrap().remove("analysisRelation");
+        let result = load_indexed_run("Wanted", "", &args, &fixture.database, &fixture.context, fixture.sources()).unwrap().unwrap();
+        let edges = result.metadata["connections"].as_array().unwrap();
+        let edge = |id| edges.iter().find(|edge| edge["edgeId"] == id).unwrap();
+        assert_eq!(edge(1)["classification"], "call");
+        assert_eq!(edge(1)["resolvedBy"], "method-name-candidate");
+        assert_eq!(edge(1)["targetBinding"], "unverified");
+        assert_eq!(edge(1)["positionSemantics"], "source-node carrier start");
+        assert_eq!(edge(2)["classification"], "function-reference");
+        assert_eq!(edge(2)["targetBinding"], "unverified");
+        assert_eq!(edge(3)["classification"], "call");
+        assert!(edge(3)["resolvedBy"].is_null(), "unknown legacy basis stays unknown");
+        assert_eq!(edge(3)["targetBinding"], "unverified");
+        assert_eq!(edge(4)["classification"], "reference");
+        assert!(edge(4).get("targetBinding").is_none());
+        assert_eq!(edge(4)["positionSemantics"], "recorded source position; not an invocation");
+        assert!(!result.metadata.to_string().contains("SECRET"));
+        let wanted = &result.result.matches[0];
+        let notes = &result.lanes.get(wanted).unwrap().connection_notes;
+        assert!(notes.iter().any(|note| note.contains("method-name-candidate") && note.contains("binding unverified")));
+        assert!(notes.iter().any(|note| note.contains("self call") && note.contains("basis unavailable") && note.contains("binding unverified")));
+        assert!(notes.iter().any(|note| note.contains("Call and function-reference targets are declaration candidates")));
+        assert!(!format!("{:?}", result.lanes).contains("SECRET"));
+        let ranked = fixture.call(&args).unwrap();
+        assert!(ranked.text.contains("binding unverified"), "ranked evidence must not present a verified destination");
+        assert!(!ranked.text.contains("SECRET"));
+        args["analysisRelation"] = json!("callees");
+        let outgoing = load_indexed_run("Caller", "", &args, &fixture.database, &fixture.context, fixture.sources()).unwrap().unwrap();
+        let lanes = outgoing.lanes.get(&outgoing.result.matches[0]).unwrap();
+        assert!(lanes.connections.iter().all(|call| call.basis.contains("binding and runtime dispatch unverified")));
+        assert!(!lanes.connections.is_empty(), "outgoing source site should retain its candidate lane");
+        assert!(outgoing.metadata["connections"].as_array().unwrap().iter().all(|edge| edge["targetBinding"] == "unverified"));
+        args["query"] = json!("Caller");
+        let rendered = fixture.call(&args).unwrap();
+        assert!(rendered.text.contains("binding unverified"));
+        assert!(!rendered.text.contains("SECRET"));
+        args["query"] = json!("Wanted");
+        args["analysisRelation"] = json!("callers");
+        let incoming = load_indexed_run("Wanted", "", &args, &fixture.database, &fixture.context, fixture.sources()).unwrap().unwrap();
+        let lanes = incoming.lanes.get(&incoming.result.matches[0]).unwrap();
+        assert!(!lanes.callers.is_empty());
+        assert!(!lanes.function_references.is_empty());
+        assert!(lanes.connection_notes.iter().any(|note| note.contains("binding unverified")));
+        assert!(incoming.metadata["connections"].as_array().unwrap().iter().all(|edge| edge["targetBinding"] == "unverified"));
+        let rendered = fixture.call(&args).unwrap();
+        assert!(rendered.text.contains("binding unverified"));
+        assert!(!rendered.text.contains("SECRET"));
     }
 
     /// Parent supplies a closed donor-maintained database and admitted fixture
@@ -4027,6 +4660,10 @@ mod tests {
         assert_eq!(by_id(6)["classification"], "function-reference");
         assert_eq!(by_id(7)["sourceNode"]["endLine"], 4);
         assert_eq!(by_id(8)["classification"], "reference");
+        for id in [1, 3, 4, 5, 6, 7, 9, 10, 11, 12] {
+            assert_eq!(by_id(id)["targetBinding"], "unverified", "G1 call/function-reference basis {id} is not a verified binding");
+        }
+        assert!(by_id(8).get("targetBinding").is_none(), "ordinary references remain non-invocation evidence");
         assert!(
             by_id(8)["line"].is_null()
                 && by_id(8)["column"].is_null()

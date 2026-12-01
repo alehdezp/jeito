@@ -1,0 +1,1093 @@
+// Whole-System Shared-State Lens (`refs(target, { view: "state" })` + ambient `diff(seams)`).
+// Projects a compact (<=18-line) cross-file writers/readers/timers/sync-IO matrix for a shared
+// DB, config file, lock path, storage key, SQLite table, or module-level state identifier.
+
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { basename, extname, join, relative, resolve } from "node:path";
+import { CODE_EDGE_EXTS, SKIP_DIRS, isTestLikePath } from "./doc-code-index.ts";
+import { detectProjectRoot } from "./project-root.ts";
+import { normalizeToLF, stripBom } from "./text-normalize.ts";
+
+export type StateContextTag = "timer/interval" | "sync-sqlite" | "http-handler" | "unlocked-write";
+
+export interface StateAccessSite {
+  path: string;
+  line: number;
+  role: "WRITER" | "READER";
+  contexts: StateContextTag[];
+  preview: string;
+  isTest: boolean;
+}
+
+export interface StateMapResult {
+  ok: boolean;
+  target: string;
+  complete: boolean;
+  writers: StateAccessSite[];
+  readers: StateAccessSite[];
+  risks: string[];
+  unresolvedAccessors?: string[];
+  text: string;
+  error?: string;
+}
+
+const GENERIC_STATE_TARGETS = new Set([
+  "id", "data", "key", "state", "value", "config", "options", "result", "item", "items",
+  "name", "type", "error", "status", "index", "count", "path", "text", "node", "file",
+  "list", "info", "args", "meta", "opts", "ctx", "req", "res", "err", "val", "obj",
+  "arr", "str", "num", "fn", "cb", "map", "set", "get", "run", "log", "true", "false",
+  "null", "undefined", "this", "self", "root", "cwd", "line", "lines", "code", "out",
+]);
+
+const MAX_SCAN_FILES = 1_500;
+const MAX_FILE_BYTES = 512 * 1024;
+const MAX_OUTPUT_LINES = 18;
+
+function escapeRe(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normRel(p: string): string {
+  return p.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+/** Strip comments while preserving exact line breaks so line numbers remain 1:1. */
+export function stripCommentsPreserveLines(src: string, ext: string): string {
+  const preserveNewlines = (match: string) => match.replace(/[^\n]/g, " ");
+  if (ext === ".py" || ext === ".pyi" || ext === ".rb" || ext === ".sh" || ext === ".yaml" || ext === ".yml" || ext === ".toml") {
+    return src.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|#[^\n]*/g, (m) => (m.startsWith("#") ? preserveNewlines(m) : m));
+  }
+  return src.replace(
+    /`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
+    (m) => (m.startsWith("//") || m.startsWith("/*") ? preserveNewlines(m) : m),
+  );
+}
+
+function collectWorkspaceCodeFiles(root: string, maxFiles = MAX_SCAN_FILES): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (out.length >= maxFiles || depth > 10) return;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (out.length >= maxFiles) break;
+      const name = ent.name;
+      if (ent.isDirectory()) {
+        if (SKIP_DIRS.has(name) || name === ".git" || name === "node_modules") continue;
+        walk(join(dir, name), depth + 1);
+      } else if (ent.isFile()) {
+        if (CODE_EDGE_EXTS.has(extname(name).toLowerCase())) {
+          out.push(join(dir, name));
+        }
+      }
+    }
+  };
+  walk(root, 0);
+  return out;
+}
+
+function blankQuotedStrings(line: string): string {
+  return line.replace(/`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, '""');
+}
+
+const FILE_WRITE_RE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|renameSync|rename|unlinkSync|unlink|rmSync|truncateSync|createWriteStream|WriteFile|Rename|Remove|fs::write|write_all|dump|save)\s*\(/;
+const OPEN_WRITE_CALL_RE = /\bopen(?:Sync)?\s*\(/;
+const OPEN_WRITE_MODE_RE = /\bopen(?:Sync)?\s*\([^)]*['"`][wa][^'"`]*['"`]/;
+const SQL_WRITE_RE = /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE\s+[A-Za-z_"`[]+\s+SET|DELETE\s+FROM|REPLACE\s+INTO|VACUUM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE)\b/i;
+const SQL_READ_RE = /\bSELECT\b[\s\S]*?\bFROM\b|\bPRAGMA\b/i;
+const SQL_TX_CONTROL_RE = /^\s*(?:BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+const SQL_CALLER_RE = /\b(?:prepare|exec|execute|query|run|all|get|sql|sqlite|DatabaseSync|Database|db|conn|cursor|tx)\b/i;
+const STORAGE_WRITE_RE = /\b(?:localStorage|sessionStorage)\.(?:setItem|removeItem|clear)\s*\(/;
+const STORAGE_READ_RE = /\b(?:localStorage|sessionStorage)\.(?:getItem|key)\s*\(/;
+const FILE_READ_OR_LOCK_RE = /\b(?:readFileSync|readFile|existsSync|statSync|stat|lstatSync|accessSync|openSync|open|createReadStream|ReadFile|fs::read|read_to_string|withFileLock|acquireLock|flock|lockfile)\s*\(/;
+const DB_HANDLE_RE = /\b(?:DatabaseSync|better-sqlite3|sqlite3?|new\s+Database|sql\.Open)\b/i;
+const DB_OP_RE = /\b(?:DatabaseSync|Database|sqlite3?|prepare|exec|execute|query)\s*\(/i;
+const PATH_CONSTRUCT_RE = /\b(?:join|resolve|fromFileUrl|filepath\.Join|Path|PathBuf::from)\s*\(/;
+const MUTATION_METHOD_RE = /\.(?:set|delete|clear|push|splice|pop|shift|unshift|add|put|write|exec|run|commit|save|remove|unlink)\s*\(/;
+const TIMER_CONTEXT_RE = /\b(?:setInterval|setTimeout|cron|schedule|watchdog|ticker|newTicker|time\.Tick|threading\.Timer)\b/i;
+const SYNC_SQLITE_RE = /\b(?:DatabaseSync|better-sqlite3|sqlite3|new\s+Database\b|PRAGMA\b|VACUUM\b|db\.exec\s*\(|db\.prepare\s*\()/i;
+const HTTP_HANDLER_RE = /\b(?:createServer|http\.Server|app\.(?:get|post|put|patch|delete|use|all)|router\.(?:get|post|put|patch|delete)|handleRequest|serveHttp|ServeHTTP|@app\.route|FastAPI|IncomingMessage|ServerResponse)\b/;
+const LOCK_OR_ATOMIC_RE = /\b(?:lock|mutex|flock|proper-lockfile|acquireLock|withLock|withFileLock|BEGIN\s+IMMEDIATE|BEGIN\s+EXCLUSIVE|transaction|\.tmp\b|atomicWrite|renameSync)\b/i;
+const PURE_IMPORT_OR_TYPE_RE = /^\s*(?:import\b|export\s+type\b|type\s+[A-Za-z_$]|interface\s+[A-Za-z_$]|from\s+\S+\s+import\b|use\s+)/;
+
+function hasRealIoOrPathOp(combined: string, outsideStrings: string): boolean {
+  if (
+    FILE_WRITE_RE.test(outsideStrings)
+    || FILE_READ_OR_LOCK_RE.test(outsideStrings)
+    || STORAGE_WRITE_RE.test(outsideStrings)
+    || STORAGE_READ_RE.test(outsideStrings)
+    || DB_OP_RE.test(outsideStrings)
+    || PATH_CONSTRUCT_RE.test(outsideStrings)
+  ) {
+    return true;
+  }
+  if ((SQL_WRITE_RE.test(combined) || SQL_READ_RE.test(combined)) && SQL_CALLER_RE.test(outsideStrings)) {
+    return true;
+  }
+  return false;
+}
+
+function hasRealReadOp(combined: string, outsideStrings: string, isPathOrLiteral = false): boolean {
+  if (
+    FILE_READ_OR_LOCK_RE.test(outsideStrings)
+    || STORAGE_READ_RE.test(outsideStrings)
+    || /\b(?:prepare|query|getItem)\s*\(/i.test(outsideStrings)
+    || (!isPathOrLiteral && /\.(?:get|has|all)\s*\(/.test(outsideStrings))
+  ) {
+    return true;
+  }
+  if (SQL_READ_RE.test(combined) && SQL_CALLER_RE.test(outsideStrings)) return true;
+  return false;
+}
+
+function isWriteLine(
+  combined: string,
+  outsideStrings: string,
+  targetTokens: string[],
+  isPathOrLiteral: boolean,
+  isBindingLine: boolean,
+): boolean {
+  if (FILE_WRITE_RE.test(outsideStrings) || STORAGE_WRITE_RE.test(outsideStrings)) return true;
+  if (OPEN_WRITE_CALL_RE.test(outsideStrings) && OPEN_WRITE_MODE_RE.test(combined)) return true;
+  if (SQL_WRITE_RE.test(combined) && SQL_CALLER_RE.test(outsideStrings)) return true;
+  if (isBindingLine) return false;
+  for (const tok of targetTokens) {
+    if (!/^(?:(?:this|self)\.)?[A-Za-z_$][A-Za-z0-9_$]*$/.test(tok)) continue;
+    const esc = escapeRe(tok);
+    if (!isPathOrLiteral) {
+      // Direct assignment on identifier state: `tok = ...` (not `==`, `===`, `!=`, `<=`, `>=`, `=>`), or `tok +=`, `tok++`
+      const withoutDecl = outsideStrings.replace(
+        new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=(?![=>])`, "g"),
+        "",
+      );
+      if (new RegExp(`(?<![A-Za-z0-9_$.])${esc}\\s*(?:=(?![=>])|\\+=|-=|\\*=|\\/=|\\|\\|=|&&=|\\?\\?=|\\+\\+|--)`).test(withoutDecl)) {
+        return true;
+      }
+      if (new RegExp(`(?<![A-Za-z0-9_$.])${esc}\\s*\\[[^\\]]+\\]\\s*=(?![=>])`).test(outsideStrings)) return true;
+    }
+    if (/\b(?:prepare|exec|execute|query)\s*\(/i.test(outsideStrings)) {
+      const sqlLit = /['"`]([^'"`]{3,160})['"`]/.exec(combined)?.[1];
+      if (sqlLit && (SQL_READ_RE.test(sqlLit) || SQL_TX_CONTROL_RE.test(sqlLit))) continue;
+      if (/\bprepare\s*\(/i.test(outsideStrings) && !SQL_WRITE_RE.test(combined)) continue;
+      if (/\bexec\s*\(/i.test(outsideStrings) && !SQL_WRITE_RE.test(combined)) continue;
+    }
+    if (new RegExp(`(?<![A-Za-z0-9_$.])${esc}${MUTATION_METHOD_RE.source}`).test(outsideStrings)) return true;
+  }
+  return false;
+}
+
+function findEnclosingClassSpan(lines: string[], lineIdx: number, ext: string): { minLine: number; maxLine: number } {
+  if (ext === ".py" || ext === ".pyi") {
+    const indentOf = (s: string) => s.length - s.trimStart().length;
+    const curInd = indentOf(lines[lineIdx] ?? "");
+    let classStart = -1;
+    let classInd = -1;
+    for (let i = lineIdx - 1; i >= 0; i--) {
+      const ln = lines[i]!;
+      if (!ln.trim()) continue;
+      const ind = indentOf(ln);
+      if (ind < curInd && /^\s*class\s+[A-Za-z_]/.test(ln)) {
+        classStart = i;
+        classInd = ind;
+        break;
+      }
+    }
+    if (classStart < 0) return { minLine: 0, maxLine: lines.length - 1 };
+    let classEnd = lines.length - 1;
+    for (let i = classStart + 1; i < lines.length; i++) {
+      const ln = lines[i]!;
+      if (!ln.trim()) continue;
+      if (indentOf(ln) <= classInd) {
+        classEnd = i - 1;
+        break;
+      }
+    }
+    return { minLine: classStart, maxLine: classEnd };
+  }
+
+  const countB = (s: string) => {
+    const noStr = blankQuotedStrings(s);
+    let open = 0;
+    let close = 0;
+    for (const ch of noStr) {
+      if (ch === "{") open++;
+      else if (ch === "}") close++;
+    }
+    return { open, close };
+  };
+
+  let upDepth = 0;
+  let classStart = -1;
+  for (let i = lineIdx - 1; i >= 0; i--) {
+    const ln = lines[i]!;
+    const { open, close } = countB(ln);
+    upDepth += close - open;
+    if (upDepth < 0) {
+      if (/^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+[A-Za-z_$]/.test(ln)) {
+        classStart = i;
+        break;
+      }
+      upDepth = 0;
+    }
+  }
+  if (classStart < 0) return { minLine: 0, maxLine: lines.length - 1 };
+  let depth = 0;
+  let started = false;
+  for (let i = classStart; i < lines.length; i++) {
+    const { open, close } = countB(lines[i]!);
+    if (open > 0) started = true;
+    depth += open - close;
+    if (started && depth <= 0) return { minLine: classStart, maxLine: i };
+  }
+  return { minLine: classStart, maxLine: lines.length - 1 };
+}
+
+function detectContexts(
+  lines: string[],
+  idx: number,
+  opts: {
+    fileHasSyncSqlite: boolean;
+    isWriter: boolean;
+    targetIsSqlite: boolean;
+    siteIsSqlite: boolean;
+    outsideStrings: string;
+  },
+): StateContextTag[] {
+  const tags: StateContextTag[] = [];
+  const winStart = Math.max(0, idx - 14);
+  const winEnd = Math.min(lines.length, idx + 8);
+  const windowText = lines.slice(winStart, winEnd).join("\n");
+  const curLine = lines[idx] ?? "";
+
+  if (TIMER_CONTEXT_RE.test(windowText)) tags.push("timer/interval");
+  const isSqliteContext = (opts.targetIsSqlite || opts.siteIsSqlite)
+    && (opts.siteIsSqlite || SYNC_SQLITE_RE.test(curLine) || (opts.targetIsSqlite && opts.fileHasSyncSqlite && SYNC_SQLITE_RE.test(windowText)));
+  if (isSqliteContext) tags.push("sync-sqlite");
+  if (HTTP_HANDLER_RE.test(windowText)) tags.push("http-handler");
+  if (
+    opts.isWriter
+    && (FILE_WRITE_RE.test(opts.outsideStrings) || (SQL_WRITE_RE.test(curLine) && SQL_CALLER_RE.test(opts.outsideStrings)))
+    && !LOCK_OR_ATOMIC_RE.test(windowText)
+  ) {
+    tags.push("unlocked-write");
+  }
+  return tags;
+}
+
+/** Validate whether a target string is specific enough for `view: "state"`. */
+export function isGenericStateTarget(rawTarget: string): boolean {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed.length < 3) return true;
+  if (/[./\\:-]/.test(trimmed)) return false;
+  return GENERIC_STATE_TARGETS.has(trimmed.toLowerCase());
+}
+
+interface BoundAlias {
+  token: string;
+  re: RegExp;
+  minLine: number;
+  maxLine: number;
+  isSqlite: boolean;
+}
+
+/** Discovered cross-file accessor (path constant, path getter, handle factory, or mutator helper). */
+interface StateAccessor {
+  name: string;
+  kind: "path_const" | "path_getter" | "handle_factory" | "writer_helper";
+  path: string;
+  line: number;
+  isSqlite: boolean;
+  resolvedSites: number;
+}
+
+interface EnclosingFunctionSpan {
+  name: string;
+  isExported: boolean;
+  isAsync: boolean;
+  startLine: number; // 0-based
+  endLine: number;   // 0-based
+}
+
+const GENERIC_ACCESSOR_NAMES = new Set([
+  ...GENERIC_STATE_TARGETS,
+  "open", "close", "init", "load", "save", "read", "write", "create", "update", "delete",
+  "reset", "clear", "start", "stop", "check", "parse", "format", "render", "handle", "process",
+  "execute", "build", "fetch", "query", "getpath", "getfile", "getconfig", "getdata", "getdir",
+  "constructor", "tostring", "valueof", "main", "setup", "teardown",
+]);
+
+function findEnclosingFunctionSpan(lines: string[], lineIdx: number, ext: string): EnclosingFunctionSpan | undefined {
+  if (ext === ".py" || ext === ".pyi") {
+    const indentOf = (s: string) => s.length - s.trimStart().length;
+    const curInd = indentOf(lines[lineIdx] ?? "");
+    for (let i = lineIdx; i >= 0; i--) {
+      const ln = lines[i]!;
+      if (!ln.trim()) continue;
+      const ind = indentOf(ln);
+      const m = /^\s*(async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(ln);
+      if (m && (i === lineIdx || ind < curInd)) {
+        let endLine = lines.length - 1;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (!lines[j]!.trim()) continue;
+          if (indentOf(lines[j]!) <= ind) { endLine = j - 1; break; }
+        }
+        return {
+          name: m[2]!,
+          isExported: !m[2]!.startsWith("_"),
+          isAsync: Boolean(m[1]),
+          startLine: i,
+          endLine,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  const countB = (s: string) => {
+    const noStr = blankQuotedStrings(s);
+    let open = 0;
+    let close = 0;
+    for (const ch of noStr) {
+      if (ch === "{") open++;
+      else if (ch === "}") close++;
+    }
+    return { open, close };
+  };
+
+  const matchFnHeader = (ln: string): { name: string; isExported: boolean; isAsync: boolean } | undefined => {
+    let m = /^\s*(export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/.exec(ln);
+    if (m?.[3]) return { name: m[3], isExported: Boolean(m[1]), isAsync: Boolean(m[2]) };
+    m = /^\s*(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=>/.exec(ln);
+    if (m?.[2]) return { name: m[2], isExported: Boolean(m[1]), isAsync: Boolean(m[3]) };
+    m = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]/.exec(ln);
+    if (m?.[1]) return { name: m[1], isExported: /^\s*pub\b/.test(ln), isAsync: /\basync\b/.test(ln) };
+    m = /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(ln);
+    if (m?.[1]) return { name: m[1], isExported: /^[A-Z]/.test(m[1]), isAsync: false };
+    return undefined;
+  };
+
+  const curHdr = matchFnHeader(lines[lineIdx] ?? "");
+  if (curHdr) {
+    let depth = 0;
+    let started = false;
+    let endLine = lineIdx;
+    for (let j = lineIdx; j < lines.length; j++) {
+      const { open, close } = countB(lines[j]!);
+      if (open > 0) started = true;
+      depth += open - close;
+      endLine = j;
+      if (started && depth <= 0) break;
+      if (!started && j > lineIdx + 3) break;
+    }
+    return { ...curHdr, startLine: lineIdx, endLine };
+  }
+
+  let upDepth = 0;
+  for (let i = lineIdx - 1; i >= 0; i--) {
+    const ln = lines[i]!;
+    const { open, close } = countB(ln);
+    upDepth += close - open;
+    if (upDepth < 0) {
+      for (let h = i; h >= Math.max(0, i - 3); h--) {
+        const hdr = matchFnHeader(lines[h]!);
+        if (hdr) {
+          let depth = 0;
+          let started = false;
+          let endLine = lines.length - 1;
+          for (let j = h; j < lines.length; j++) {
+            const b = countB(lines[j]!);
+            if (b.open > 0) started = true;
+            depth += b.open - b.close;
+            if (started && depth <= 0) { endLine = j; break; }
+          }
+          return { ...hdr, startLine: h, endLine };
+        }
+      }
+      upDepth = 0;
+    }
+  }
+  return undefined;
+}
+
+function buildMultiLineStatementWindow(lines: string[], idx: number, maxExtraLines = 5): string {
+  let acc = lines[idx] ?? "";
+  const trimmed = acc.trim();
+  let openParens = 0;
+  let backticks = 0;
+  const scanChars = (s: string) => {
+    const noQuotes = s.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, '""');
+    for (const ch of noQuotes) {
+      if (ch === "(") openParens++;
+      else if (ch === ")") openParens--;
+      else if (ch === "`") backticks++;
+    }
+  };
+  scanChars(acc);
+  const needsMore = (cur: string, nextLine?: string): boolean => {
+    if (openParens > 0 || backticks % 2 === 1) return true;
+    const t = cur.trimEnd();
+    if (/[=(,?:]$/.test(t)) return true;
+    if (nextLine && /^\s*\.(?:prepare|exec|execute|query|run|get|all|then)\b/.test(nextLine)) return true;
+    return false;
+  };
+  if (!needsMore(trimmed, lines[idx + 1])) return acc;
+  for (let off = 1; off <= maxExtraLines && idx + off < lines.length; off++) {
+    const next = lines[idx + off]!;
+    acc += " " + next.trim();
+    scanChars(next);
+    if (!needsMore(next, lines[idx + off + 1]) && /;\s*$/.test(next.trim())) break;
+    if (openParens <= 0 && backticks % 2 === 0 && !needsMore(next, lines[idx + off + 1])) break;
+  }
+  return acc;
+}
+
+/** Build a compact (`<=18`-line) cross-file shared-state matrix for a DB, config, lock, table, or store. */
+export async function buildStateMap(
+  rawTarget: string,
+  options: { cwd?: string; limit?: number; signal?: AbortSignal } = {},
+): Promise<StateMapResult> {
+  const target = String(rawTarget ?? "").trim();
+  if (!target || isGenericStateTarget(target)) {
+    const error = `Target '${target}' is too generic for view:'state'; pass a specific DB/config/lock/table/store identifier (e.g. 'index.db', 'settings.json', 'cm-store.json', 'thinkingLevel').`;
+    return {
+      ok: false,
+      target,
+      complete: false,
+      writers: [],
+      readers: [],
+      risks: [],
+      text: `[STATE MAP: ${target || "(empty)"}]\nError: ${error}`,
+      error,
+    };
+  }
+
+  const baseCwd = options.cwd ?? process.cwd();
+  let scanRoot = detectProjectRoot(baseCwd).root;
+  try {
+    scanRoot = realpathSync(scanRoot);
+  } catch {
+    scanRoot = resolve(scanRoot);
+  }
+  if (!existsSync(scanRoot)) {
+    const error = `Workspace root does not exist: ${scanRoot}`;
+    return { ok: false, target, complete: false, writers: [], readers: [], risks: [], text: `[STATE MAP: ${target}]\nError: ${error}`, error };
+  }
+
+  const isPathOrLiteral = /[./\\-]/.test(target);
+  const targetIsSqlite = /\.(?:db|sqlite\d*)$/i.test(target);
+  const targetIsInTests = isTestLikePath(target) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(target);
+  const baseName = isPathOrLiteral ? basename(target.replace(/^~[\\/]/, "")) : target;
+  const storageKeyMatch = /^(localStorage|sessionStorage)\.([A-Za-z0-9_.-]+)$/i.exec(target);
+  const primaryRe = storageKeyMatch
+    ? new RegExp(
+        `(?:${escapeRe(target)}|${escapeRe(storageKeyMatch[1]!)}\\.(?:getItem|setItem|removeItem)\\s*\\(\\s*['"\`]${escapeRe(storageKeyMatch[2]!)}['"\`])`,
+        "i",
+      )
+    : isPathOrLiteral
+      ? new RegExp(`(?:${escapeRe(target)}|${escapeRe(baseName)})`, "i")
+      : new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(target)}(?![A-Za-z0-9_$])`);
+  const purePathConstRhsRe = isPathOrLiteral
+    ? new RegExp(`=\\s*['"\`][^'"\`\\n]*?(?:${escapeRe(target)}|${escapeRe(baseName)})['"\`]\\s*;?\\s*$`, "i")
+    : null;
+
+  const files = collectWorkspaceCodeFiles(scanRoot);
+  const writers: StateAccessSite[] = [];
+  const readers: StateAccessSite[] = [];
+  const seenSite = new Set<string>();
+
+  const accessorsByName = new Map<string, StateAccessor>();
+  const fileCache = new Map<string, {
+    rel: string;
+    ext: string;
+    isTest: boolean;
+    raw: string;
+    origLines: string[];
+    stripped: string;
+    strippedLines: string[];
+    fileHasSyncSqlite: boolean;
+  }>();
+  let cachedRawBytes = 0;
+  const MAX_CACHED_RAW_BYTES = 48 * 1024 * 1024;
+
+  const eligibleFiles: Array<{ abs: string; rel: string; ext: string; isTest: boolean }> = [];
+  for (const abs of files) {
+    const rel = normRel(relative(scanRoot, abs));
+    const isTest = isTestLikePath(rel);
+    if (isTest && !targetIsInTests) continue;
+    eligibleFiles.push({ abs, rel, ext: extname(abs).toLowerCase(), isTest });
+  }
+
+  const getFileRaw = (abs: string): string | undefined => {
+    const existing = fileCache.get(abs);
+    if (existing) return existing.raw;
+    try {
+      const st = statSync(abs);
+      if (!st.isFile() || st.size > MAX_FILE_BYTES) return undefined;
+      return readFileSync(abs, "utf8");
+    } catch {
+      return undefined;
+    }
+  };
+
+  const loadParsedFile = (entry: { abs: string; rel: string; ext: string; isTest: boolean }, rawOverride?: string) => {
+    const cached = fileCache.get(entry.abs);
+    if (cached) return cached;
+    const raw = rawOverride ?? getFileRaw(entry.abs);
+    if (raw === undefined) return undefined;
+    const normalized = normalizeToLF(stripBom(raw).text);
+    const stripped = stripCommentsPreserveLines(normalized, entry.ext);
+    const parsed = {
+      rel: entry.rel,
+      ext: entry.ext,
+      isTest: entry.isTest,
+      raw,
+      origLines: normalized.split("\n"),
+      stripped,
+      strippedLines: stripped.split("\n"),
+      fileHasSyncSqlite: /\b(?:DatabaseSync|better-sqlite3|node:sqlite|sqlite3)\b/.test(stripped),
+    };
+    if (cachedRawBytes + raw.length <= MAX_CACHED_RAW_BYTES) {
+      fileCache.set(entry.abs, parsed);
+      cachedRawBytes += raw.length;
+    }
+    return parsed;
+  };
+
+  const NON_ALIAS_VARS = new Set([
+    ...GENERIC_STATE_TARGETS,
+    "content", "contents", "raw", "buf", "buffer", "json", "parsed", "body", "payload",
+    "src", "source", "entry", "entries", "st", "stat", "stats", "ok", "exists", "found",
+  ]);
+  const DIRECT_CONTENT_READ_RE = /\b(?:readFileSync|readFile|read_to_string|ReadFile|existsSync|statSync|lstatSync|getItem)\s*\(/;
+
+  const registerAccessor = (acc: Omit<StateAccessor, "resolvedSites">) => {
+    if (acc.name.length < 4 || GENERIC_ACCESSOR_NAMES.has(acc.name.toLowerCase())) return;
+    if (!accessorsByName.has(acc.name) && accessorsByName.size < 32) {
+      accessorsByName.set(acc.name, { ...acc, resolvedSites: 0 });
+    }
+  };
+
+  const recordSiteGlobal = (
+    parsed: { rel: string; origLines: string[]; strippedLines: string[]; fileHasSyncSqlite: boolean; isTest: boolean },
+    lineIdx: number,
+    role: "WRITER" | "READER",
+    outsideStrings: string,
+    siteIsSqlite: boolean,
+    attribution?: StateAccessor[],
+  ): boolean => {
+    const lineNo = lineIdx + 1;
+    const key = `${parsed.rel}:${lineNo}`;
+    if (seenSite.has(key)) return false;
+    seenSite.add(key);
+    const contexts = detectContexts(parsed.strippedLines, lineIdx, {
+      fileHasSyncSqlite: parsed.fileHasSyncSqlite,
+      isWriter: role === "WRITER",
+      targetIsSqlite,
+      siteIsSqlite,
+      outsideStrings,
+    });
+    const preview = (parsed.origLines[lineIdx] ?? "").trim().replace(/\s+/g, " ").slice(0, 96);
+    const site: StateAccessSite = { path: parsed.rel, line: lineNo, role, contexts, preview, isTest: parsed.isTest };
+    if (role === "WRITER") writers.push(site);
+    else readers.push(site);
+    if (attribution) {
+      for (const acc of attribution) acc.resolvedSites++;
+    }
+    return true;
+  };
+
+  const scanFileWithTriggers = (
+    entry: { abs: string; rel: string; ext: string; isTest: boolean },
+    raw: string,
+    opts: {
+      triggerRe: RegExp;
+      isPrimaryPass: boolean;
+      hopLevel: number;
+      matchedAccessors?: StateAccessor[];
+    },
+  ) => {
+    const parsed = loadParsedFile(entry, raw);
+    if (!parsed) return;
+    const { rel, ext, strippedLines, fileHasSyncSqlite } = parsed;
+    const triggerIsPathOrLiteral = opts.isPrimaryPass ? isPathOrLiteral : false;
+    const anyMatchedSqlite = Boolean(opts.matchedAccessors?.some(a => a.isSqlite));
+    const writerHelperAccessors = (opts.matchedAccessors ?? []).filter(a => a.kind === "writer_helper");
+
+    const boundAliases: BoundAlias[] = [];
+    const aliasTokensSet = new Set<string>();
+    const targetBindingLines = new Set<number>();
+    if (opts.isPrimaryPass && !isPathOrLiteral) aliasTokensSet.add(target);
+    const addAlias = (tok: string, minLine: number, maxLine: number, isSqlite: boolean, lineIdx: number) => {
+      const existing = boundAliases.find(a => a.token === tok && a.minLine === minLine && a.maxLine === maxLine);
+      if (existing) {
+        if (isSqlite) existing.isSqlite = true;
+        targetBindingLines.add(lineIdx);
+        return;
+      }
+      boundAliases.push({
+        token: tok,
+        re: new RegExp(`(?<![A-Za-z0-9_$.])${escapeRe(tok)}(?![A-Za-z0-9_$])`),
+        minLine,
+        maxLine,
+        isSqlite,
+      });
+      aliasTokensSet.add(tok);
+      targetBindingLines.add(lineIdx);
+    };
+
+    // Pass A: Direct trigger bindings + exported accessor discovery
+    for (let i = 0; i < strippedLines.length; i++) {
+      const sl = strippedLines[i]!;
+      if (!sl.trim() || PURE_IMPORT_OR_TYPE_RE.test(sl)) continue;
+      if (!opts.triggerRe.test(sl)) continue;
+      const outside = blankQuotedStrings(sl);
+      if (DIRECT_CONTENT_READ_RE.test(outside) && !DB_HANDLE_RE.test(outside)) continue;
+
+      const validBindingRhs = opts.isPrimaryPass
+        ? (isPathOrLiteral
+            ? (hasRealIoOrPathOp(sl, outside) || Boolean(purePathConstRhsRe?.test(sl)))
+            : (opts.triggerRe.test(outside) || hasRealIoOrPathOp(sl, outside)))
+        : opts.triggerRe.test(outside);
+
+      const isSqliteBinding = DB_HANDLE_RE.test(outside)
+        || anyMatchedSqlite
+        || (targetIsSqlite && (PATH_CONSTRUCT_RE.test(outside) || Boolean(purePathConstRhsRe?.test(sl))) && (fileHasSyncSqlite || opts.isPrimaryPass));
+
+      if (validBindingRhs) {
+        const memberM = /^\s*(this|self)\.([A-Za-z_$][A-Za-z0-9_$]{1,40})\s*=(?![=>])/.exec(outside);
+        if (memberM?.[1] && memberM[2]) {
+          const tok = `${memberM[1]}.${memberM[2]}`;
+          const span = findEnclosingClassSpan(strippedLines, i, ext);
+          addAlias(tok, span.minLine, span.maxLine, isSqliteBinding, i);
+        } else {
+          const bindM = /^\s*(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*(?::[^=]+)?=(?![=>])/.exec(outside)
+            ?? /^\s*([A-Za-z_][A-Za-z0-9_]{0,40})\s*:?=\s*/.exec(outside);
+          if (bindM?.[2] || bindM?.[1]) {
+            const isExp = Boolean(bindM[2] ? bindM[1] : false);
+            const tok = (bindM[2] ?? bindM[1])!;
+            const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+            if (fnSpan) {
+              if (tok.length >= 1 && !NON_ALIAS_VARS.has(tok.toLowerCase())) {
+                addAlias(tok, fnSpan.startLine, fnSpan.endLine, isSqliteBinding, i);
+              }
+            } else if (tok.length >= 2 && !NON_ALIAS_VARS.has(tok.toLowerCase())) {
+              addAlias(tok, 0, strippedLines.length - 1, isSqliteBinding, i);
+            }
+            if (opts.hopLevel === 0 && isExp && (PATH_CONSTRUCT_RE.test(outside) || Boolean(purePathConstRhsRe?.test(sl)))) {
+              registerAccessor({
+                name: tok,
+                kind: "path_const",
+                path: rel,
+                line: i + 1,
+                isSqlite: targetIsSqlite || isSqliteBinding,
+              });
+            }
+          } else {
+            // Single-line function inline binding, e.g. `export function writeProd() { const db = getDb(); db.exec(...); }`
+            const inlineBindM = /[{;]\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{1,40})\s*(?::[^=]+)?=(?![=>])([^;]*)/.exec(outside);
+            if (inlineBindM?.[1] && inlineBindM[2] && opts.triggerRe.test(inlineBindM[2]) && !NON_ALIAS_VARS.has(inlineBindM[1].toLowerCase())) {
+              const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+              boundAliases.push({
+                token: inlineBindM[1],
+                re: new RegExp(`(?<![A-Za-z0-9_$.])${escapeRe(inlineBindM[1])}(?![A-Za-z0-9_$])`),
+                minLine: fnSpan ? fnSpan.startLine : i,
+                maxLine: fnSpan ? fnSpan.endLine : i,
+                isSqlite: isSqliteBinding,
+              });
+              aliasTokensSet.add(inlineBindM[1]);
+            }
+          }
+        }
+      }
+
+      // Hop 1 discovery: exported path getter function returning the literal/path
+      if (opts.hopLevel === 0 && (PATH_CONSTRUCT_RE.test(outside) || Boolean(purePathConstRhsRe?.test(sl)) || /\breturn\b/.test(outside))) {
+        if (!FILE_WRITE_RE.test(outside) && !FILE_READ_OR_LOCK_RE.test(outside) && !DB_HANDLE_RE.test(outside)) {
+          const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+          if (fnSpan && fnSpan.isExported) {
+            registerAccessor({
+              name: fnSpan.name,
+              kind: "path_getter",
+              path: rel,
+              line: fnSpan.startLine + 1,
+              isSqlite: targetIsSqlite,
+            });
+          }
+        }
+      }
+
+      // Hop 1/2 discovery: exported DB/handle factory
+      if (opts.hopLevel <= 1 && DB_HANDLE_RE.test(outside)) {
+        const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+        if (fnSpan && fnSpan.isExported) {
+          registerAccessor({
+            name: fnSpan.name,
+            kind: "handle_factory",
+            path: rel,
+            line: fnSpan.startLine + 1,
+            isSqlite: true,
+          });
+        }
+      }
+    }
+
+    // Pass A2: Local derived aliases (`const db = new DatabaseSync(dbPath)` or ``const tmpPath = `${journalPath}.tmp` ``)
+    if (boundAliases.length > 0) {
+      const snapshotAliases = [...boundAliases];
+      for (let i = 0; i < strippedLines.length; i++) {
+        const sl = strippedLines[i]!;
+        if (!sl.trim() || PURE_IMPORT_OR_TYPE_RE.test(sl)) continue;
+        const outside = blankQuotedStrings(sl);
+        const hitAlias = snapshotAliases.find(a => i >= a.minLine && i <= a.maxLine && (a.re.test(outside) || a.re.test(sl)));
+        if (!hitAlias) continue;
+        if (DIRECT_CONTENT_READ_RE.test(outside) && !DB_HANDLE_RE.test(outside)) continue;
+        const derivesHandle = DB_HANDLE_RE.test(outside);
+        const derivesPath = PATH_CONSTRUCT_RE.test(outside) || sl.includes("${" + hitAlias.token);
+        if (!derivesHandle && !derivesPath) continue;
+        const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+        const bindM = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*(?::[^=]+)?=(?![=>])/.exec(outside);
+        if (bindM?.[1] && !NON_ALIAS_VARS.has(bindM[1].toLowerCase())) {
+          if (fnSpan) {
+            if (bindM[1].length >= 1) {
+              addAlias(bindM[1], fnSpan.startLine, fnSpan.endLine, hitAlias.isSqlite || derivesHandle, i);
+            }
+          } else if (bindM[1].length >= 2) {
+            addAlias(bindM[1], 0, strippedLines.length - 1, hitAlias.isSqlite || derivesHandle, i);
+          }
+        }
+        if (opts.hopLevel <= 1 && derivesHandle) {
+          if (fnSpan && fnSpan.isExported) {
+            registerAccessor({
+              name: fnSpan.name,
+              kind: "handle_factory",
+              path: rel,
+              line: fnSpan.startLine + 1,
+              isSqlite: true,
+            });
+          }
+        }
+      }
+    }
+
+    const aliasTokens = [...aliasTokensSet];
+    const fileWritersBefore = writers.length;
+    const fileWriterLineIdxs: number[] = [];
+
+    // Pass B: Classify actual WRITER / READER sites across the file
+    for (let i = 0; i < strippedLines.length; i++) {
+      const sl = strippedLines[i]!;
+      if (!sl.trim() || PURE_IMPORT_OR_TYPE_RE.test(sl)) continue;
+
+      const combined = buildMultiLineStatementWindow(strippedLines, i, 5);
+      const outsideStrings = blankQuotedStrings(combined);
+
+      const directHit = opts.triggerRe.test(sl);
+      const matchedAlias = !directHit
+        ? boundAliases.find(a => i >= a.minLine && i <= a.maxLine && a.re.test(outsideStrings))
+        : undefined;
+      if (!directHit && !matchedAlias) continue;
+
+      if (!opts.isPrimaryPass && /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+/.test(sl)) {
+        const braceIdx = sl.indexOf("{");
+        const inlineBody = braceIdx >= 0 ? sl.slice(braceIdx + 1).trim() : "";
+        if (!inlineBody) continue;
+        const bodyDirectHit = opts.triggerRe.test(inlineBody);
+        const bodyAliasHit = boundAliases.some(a => i >= a.minLine && i <= a.maxLine && a.re.test(blankQuotedStrings(inlineBody)));
+        if (!bodyDirectHit && !bodyAliasHit) continue;
+      }
+
+      const isBindingLine = targetBindingLines.has(i);
+      const siteIsSqlite = Boolean(matchedAlias?.isSqlite)
+        || anyMatchedSqlite
+        || DB_HANDLE_RE.test(outsideStrings)
+        || ((SQL_WRITE_RE.test(combined) || SQL_READ_RE.test(combined)) && SQL_CALLER_RE.test(outsideStrings));
+
+      const matchedWriterHelper = writerHelperAccessors.find(wh =>
+        new RegExp(`(?<![A-Za-z0-9_$.])${escapeRe(wh.name)}\\s*\\(`).test(outsideStrings),
+      );
+      if (matchedWriterHelper) {
+        if (recordSiteGlobal(parsed, i, "WRITER", outsideStrings, siteIsSqlite, opts.matchedAccessors)) {
+          fileWriterLineIdxs.push(i);
+        }
+        continue;
+      }
+
+      if (directHit) {
+        if (opts.isPrimaryPass && isPathOrLiteral) {
+          if (!hasRealIoOrPathOp(combined, outsideStrings)) continue;
+        } else if (opts.isPrimaryPass) {
+          const codeHit = opts.triggerRe.test(outsideStrings);
+          if (!codeHit && !hasRealIoOrPathOp(combined, outsideStrings)) continue;
+        } else {
+          if (!opts.triggerRe.test(outsideStrings)) continue;
+          const hasInlineIo = FILE_WRITE_RE.test(outsideStrings)
+            || FILE_READ_OR_LOCK_RE.test(outsideStrings)
+            || STORAGE_WRITE_RE.test(outsideStrings)
+            || STORAGE_READ_RE.test(outsideStrings)
+            || /\.(?:prepare|exec|execute|query)\s*\(/i.test(outsideStrings)
+            || ((SQL_WRITE_RE.test(combined) || SQL_READ_RE.test(combined)) && SQL_CALLER_RE.test(outsideStrings));
+          if (!hasInlineIo) continue;
+        }
+      }
+
+      const activeTokens = matchedAlias ? [matchedAlias.token] : aliasTokens;
+      const writer = isWriteLine(combined, outsideStrings, activeTokens, triggerIsPathOrLiteral, isBindingLine);
+      if (writer) {
+        if (recordSiteGlobal(parsed, i, "WRITER", outsideStrings, siteIsSqlite, opts.matchedAccessors)) {
+          fileWriterLineIdxs.push(i);
+        }
+      } else if (directHit) {
+        const isPurePathOnly = PATH_CONSTRUCT_RE.test(outsideStrings) && !hasRealReadOp(combined, outsideStrings, isPathOrLiteral) && !DB_HANDLE_RE.test(outsideStrings);
+        const isPureBinding = isBindingLine && !hasRealReadOp(combined, outsideStrings, isPathOrLiteral);
+        if (!isPureBinding && !isPurePathOnly) {
+          recordSiteGlobal(parsed, i, "READER", outsideStrings, siteIsSqlite, opts.matchedAccessors);
+        }
+      } else if (hasRealReadOp(combined, outsideStrings, isPathOrLiteral)) {
+        recordSiteGlobal(parsed, i, "READER", outsideStrings, siteIsSqlite, opts.matchedAccessors);
+      }
+    }
+
+    // Pass C: Exported writer helpers (e.g. `compactAuditJournal`) -> Hop 3 timer callers
+    if (opts.hopLevel <= 1 && writers.length > fileWritersBefore) {
+      const internalWriterFnNames = new Set<string>();
+      for (const wIdx of fileWriterLineIdxs) {
+        const fnSpan = findEnclosingFunctionSpan(strippedLines, wIdx, ext);
+        if (!fnSpan) continue;
+        internalWriterFnNames.add(fnSpan.name);
+        if (fnSpan.isExported) {
+          registerAccessor({
+            name: fnSpan.name,
+            kind: "writer_helper",
+            path: rel,
+            line: fnSpan.startLine + 1,
+            isSqlite: anyMatchedSqlite || targetIsSqlite,
+          });
+        }
+      }
+      if (internalWriterFnNames.size > 0) {
+        const internalRe = new RegExp(`(?<![A-Za-z0-9_$.])(?:${[...internalWriterFnNames].map(escapeRe).join("|")})\\s*\\(`);
+        for (let i = 0; i < strippedLines.length; i++) {
+          const outside = blankQuotedStrings(strippedLines[i]!);
+          if (!internalRe.test(outside)) continue;
+          const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+          if (fnSpan && fnSpan.isExported) {
+            registerAccessor({
+              name: fnSpan.name,
+              kind: "writer_helper",
+              path: rel,
+              line: fnSpan.startLine + 1,
+              isSqlite: anyMatchedSqlite || targetIsSqlite,
+            });
+          }
+        }
+      }
+      // Also register sibling exported mutators in the same writer file (e.g. `compactAuditJournal(journalPath, max)`)
+      for (let i = 0; i < strippedLines.length; i++) {
+        const sl = strippedLines[i]!;
+        const outside = blankQuotedStrings(sl);
+        if (!FILE_WRITE_RE.test(outside) && !STORAGE_WRITE_RE.test(outside) && !(SQL_WRITE_RE.test(sl) && SQL_CALLER_RE.test(outside))) continue;
+        const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
+        if (fnSpan && fnSpan.isExported) {
+          registerAccessor({
+            name: fnSpan.name,
+            kind: "writer_helper",
+            path: rel,
+            line: fnSpan.startLine + 1,
+            isSqlite: anyMatchedSqlite || targetIsSqlite,
+          });
+        }
+      }
+    }
+  };
+
+  // Hop 0: Direct literal/identifier scan
+  for (const entry of eligibleFiles) {
+    if (options.signal?.aborted) break;
+    const raw = getFileRaw(entry.abs);
+    if (!raw || !primaryRe.test(raw)) continue;
+    scanFileWithTriggers(entry, raw, { triggerRe: primaryRe, isPrimaryPass: true, hopLevel: 0 });
+  }
+
+  // Hops 1..2: Follow discovered exported path getters, path constants, handle factories, and writer helpers
+  const tracedAccessorNames = new Set<string>();
+  for (let hop = 1; hop <= 2; hop++) {
+    if (options.signal?.aborted) break;
+    const pending = [...accessorsByName.values()].filter(a => !tracedAccessorNames.has(a.name));
+    if (pending.length === 0) break;
+    for (const acc of pending) tracedAccessorNames.add(acc.name);
+
+    const hopPattern = pending.map(a => escapeRe(a.name)).join("|");
+    const hopRe = new RegExp(`(?<![A-Za-z0-9_$])(?:${hopPattern})(?![A-Za-z0-9_$])`);
+    for (const entry of eligibleFiles) {
+      if (options.signal?.aborted) break;
+      const raw = getFileRaw(entry.abs);
+      if (!raw || !hopRe.test(raw)) continue;
+      const matchedAccs = pending.filter(a =>
+        a.path !== entry.rel && new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(a.name)}(?![A-Za-z0-9_$])`).test(raw),
+      );
+      if (matchedAccs.length === 0) continue;
+      const fileTriggerRe = new RegExp(`(?<![A-Za-z0-9_$])(?:${matchedAccs.map(a => escapeRe(a.name)).join("|")})(?![A-Za-z0-9_$])`);
+      scanFileWithTriggers(entry, raw, {
+        triggerRe: fileTriggerRe,
+        isPrimaryPass: false,
+        hopLevel: hop,
+        matchedAccessors: matchedAccs,
+      });
+    }
+  }
+
+  // Sort prod sites first, then path + line
+  const sortSites = (a: StateAccessSite, b: StateAccessSite) =>
+    (a.isTest ? 1 : 0) - (b.isTest ? 1 : 0) || a.path.localeCompare(b.path) || a.line - b.line;
+  writers.sort(sortSites);
+  readers.sort(sortSites);
+
+  const effectiveWriters = targetIsInTests ? writers : writers.filter(w => !w.isTest);
+  const effectiveReaders = targetIsInTests ? readers : readers.filter(r => !r.isTest);
+
+  const writerFiles = new Set(effectiveWriters.map(w => w.path));
+  const readerFiles = new Set(effectiveReaders.map(r => r.path));
+  const risks: string[] = [];
+
+  if (writerFiles.size >= 2) {
+    risks.push(`multi-writer: ${writerFiles.size} distinct files mutate ${target}`);
+  }
+  const timerWriters = effectiveWriters.filter(w => w.contexts.includes("timer/interval"));
+  if (timerWriters.length > 0 && (writerFiles.size >= 2 || effectiveReaders.length > 0)) {
+    const first = timerWriters[0]!;
+    risks.push(`timer/interval writer (${first.path}:${first.line}) can interleave with concurrent access`);
+  }
+  const syncSqliteSites = [...effectiveWriters, ...effectiveReaders].filter(s => s.contexts.includes("sync-sqlite"));
+  const httpSyncSqlite = syncSqliteSites.filter(s => s.contexts.includes("http-handler"));
+  if (httpSyncSqlite.length > 0) {
+    const first = httpSyncSqlite[0]!;
+    risks.push(`sync-sqlite I/O on HTTP handler (${first.path}:${first.line}) risks event-loop stall`);
+  } else if (syncSqliteSites.length > 0 && writerFiles.size >= 2) {
+    risks.push(`sync-sqlite across ${writerFiles.size} writer files risks SQLITE_BUSY / event-loop stall`);
+  }
+  const unlockedWriters = effectiveWriters.filter(w => w.contexts.includes("unlocked-write"));
+  if (unlockedWriters.length >= 2 && writerFiles.size >= 2) {
+    risks.push(`unlocked-write: ${unlockedWriters.length} write sites lack lock or atomic-rename guard`);
+  }
+
+  // Detect READ -> await -> WRITE TOCTOU hazards inside the same async function
+  const readAwaitWriteSeen = new Set<string>();
+  const sitesByFile = new Map<string, { writers: StateAccessSite[]; readers: StateAccessSite[] }>();
+  for (const w of effectiveWriters) {
+    const bucket = sitesByFile.get(w.path) ?? { writers: [], readers: [] };
+    bucket.writers.push(w);
+    sitesByFile.set(w.path, bucket);
+  }
+  for (const r of effectiveReaders) {
+    const bucket = sitesByFile.get(r.path) ?? { writers: [], readers: [] };
+    bucket.readers.push(r);
+    sitesByFile.set(r.path, bucket);
+  }
+  for (const [relPath, bucket] of sitesByFile.entries()) {
+    if (bucket.writers.length === 0 || bucket.readers.length === 0) continue;
+    const absPath = resolve(scanRoot, relPath);
+    const parsed = fileCache.get(absPath);
+    if (!parsed) continue;
+    for (const r of bucket.readers) {
+      const fnSpan = findEnclosingFunctionSpan(parsed.strippedLines, r.line - 1, parsed.ext);
+      if (!fnSpan || !fnSpan.isAsync) continue;
+      const fnKey = `${relPath}:${fnSpan.startLine}`;
+      if (readAwaitWriteSeen.has(fnKey)) continue;
+      const fnText = parsed.strippedLines.slice(fnSpan.startLine, fnSpan.endLine + 1).join("\n");
+      if (LOCK_OR_ATOMIC_RE.test(fnText)) continue;
+      for (const w of bucket.writers) {
+        if (w.line <= r.line || w.line - 1 > fnSpan.endLine) continue;
+        let awaitLine = -1;
+        for (let lnIdx = r.line - 1; lnIdx <= w.line - 1; lnIdx++) {
+          if (/\bawait\b/.test(blankQuotedStrings(parsed.strippedLines[lnIdx] ?? ""))) {
+            awaitLine = lnIdx + 1;
+            break;
+          }
+        }
+        if (awaitLine > 0) {
+          readAwaitWriteSeen.add(fnKey);
+          risks.push(`READ_AWAIT_WRITE: ${relPath}:${r.line} -> await L${awaitLine} -> write L${w.line} in ${fnSpan.name}() (TOCTOU risk)`);
+          break;
+        }
+      }
+    }
+  }
+
+  // Honesty Law: track accessors (getters/factories/consts) whose downstream callers couldn't be resolved
+  const accessors = [...accessorsByName.values()];
+  if (effectiveWriters.length > 0 || effectiveReaders.length > 0) {
+    for (const acc of accessors) {
+      if (acc.resolvedSites > 0) continue;
+      const accRe = new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(acc.name)}(?![A-Za-z0-9_$])`);
+      for (const downstream of accessors) {
+        if (downstream.resolvedSites <= 0 || downstream.path === acc.path) continue;
+        const parsedDown = fileCache.get(resolve(scanRoot, downstream.path));
+        if (parsedDown && accRe.test(parsedDown.stripped)) {
+          acc.resolvedSites += downstream.resolvedSites;
+          break;
+        }
+      }
+    }
+  }
+  const unresolvedAccessors = accessors
+    .filter(a => a.kind !== "writer_helper" && a.resolvedSites === 0)
+    .map(a => `${a.path}:${a.line} (${a.name})`);
+  const complete = unresolvedAccessors.length === 0
+    && !(effectiveWriters.length === 0 && effectiveReaders.length === 0 && accessors.length > 0);
+
+  // Format strictly <= 18 lines
+  const lines: string[] = [
+    `[STATE MAP: ${target}] writers=${effectiveWriters.length} (${writerFiles.size} files) · readers=${effectiveReaders.length} (${readerFiles.size} files)${!complete ? " · INCOMPLETE (unresolved accessors)" : ""}`,
+  ];
+
+  const fmtSite = (s: StateAccessSite) => {
+    const tagStr = s.contexts.length > 0 ? ` [${s.contexts.join(", ")}]` : "";
+    return `  - ${s.path}:${s.line}${tagStr} ${s.preview}`;
+  };
+
+  if (effectiveWriters.length === 0 && effectiveReaders.length === 0 && unresolvedAccessors.length === 0) {
+    lines.push("  No non-comment writers or readers found in workspace.");
+  } else {
+    if (effectiveWriters.length > 0) {
+      lines.push("Writers:");
+      const shown = effectiveWriters.slice(0, 6);
+      for (const w of shown) lines.push(fmtSite(w));
+      if (effectiveWriters.length > shown.length) lines.push(`  … (+${effectiveWriters.length - shown.length} more writer(s))`);
+    }
+    if (effectiveReaders.length > 0 && lines.length < MAX_OUTPUT_LINES - 3) {
+      lines.push("Readers:");
+      const readerBudget = Math.max(1, Math.min(4, MAX_OUTPUT_LINES - lines.length - (risks.length > 0 ? Math.min(risks.length, 3) + 1 : 0)));
+      const shown = effectiveReaders.slice(0, readerBudget);
+      for (const r of shown) lines.push(fmtSite(r));
+      if (effectiveReaders.length > shown.length && lines.length < MAX_OUTPUT_LINES - 1) {
+        lines.push(`  … (+${effectiveReaders.length - shown.length} more reader(s))`);
+      }
+    }
+    if (risks.length > 0 && lines.length < MAX_OUTPUT_LINES) {
+      lines.push("Risks:");
+      for (const risk of risks) {
+        if (lines.length >= MAX_OUTPUT_LINES) break;
+        lines.push(`  - ${risk}`);
+      }
+    }
+    if (unresolvedAccessors.length > 0 && lines.length < MAX_OUTPUT_LINES) {
+      lines.push(`Unresolved accessors (complete: false): ${unresolvedAccessors.slice(0, 4).join(", ")}${unresolvedAccessors.length > 4 ? ` (+${unresolvedAccessors.length - 4})` : ""}`);
+    }
+  }
+
+  return {
+    ok: true,
+    target,
+    complete,
+    writers: effectiveWriters,
+    readers: effectiveReaders,
+    risks,
+    ...(unresolvedAccessors.length > 0 ? { unresolvedAccessors } : {}),
+    text: lines.slice(0, MAX_OUTPUT_LINES).join("\n"),
+  };
+}

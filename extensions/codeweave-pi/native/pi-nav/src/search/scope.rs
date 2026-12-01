@@ -313,31 +313,137 @@ pub(crate) fn walk_to_enclosing_callable<'a>(
     None
 }
 
+/// Render-local syntax snapshots. A path may appear with different retained bytes;
+/// neither a path-only key nor a cache shared across renders is source-safe.
+#[derive(Default)]
+pub(crate) struct RenderScopeCache {
+    parsed: std::collections::HashMap<
+        std::path::PathBuf,
+        Vec<(String, Option<(crate::types::Lang, tree_sitter::Tree)>)>,
+    >,
+    #[cfg(test)]
+    parse_attempts: usize,
+}
+
+impl RenderScopeCache {
+    fn parsed(
+        &mut self,
+        path: &Path,
+        content: &str,
+    ) -> Option<(&tree_sitter::Tree, crate::types::Lang)> {
+        let versions = self.parsed.entry(path.to_path_buf()).or_default();
+        let index = versions
+            .iter()
+            .position(|(source, _)| source == content)
+            .unwrap_or_else(|| {
+                #[cfg(test)]
+                { self.parse_attempts += 1; }
+                versions.push((content.to_owned(), parse_scope_tree(path, content)));
+                versions.len() - 1
+            });
+        versions[index].1.as_ref().map(|(lang, tree)| (tree, *lang))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_attempts(&self) -> usize { self.parse_attempts }
+
+    pub(crate) fn enclosing_containers_at(
+        &mut self, path: &Path, content: &str, line: u32, byte: Option<usize>,
+    ) -> Vec<EnclosingScope> {
+        self.parsed(path, content).map_or_else(Vec::new, |(tree, lang)| {
+            enclosing_containers_in_tree(tree, content, lang, line, byte)
+        })
+    }
+
+    pub(crate) fn complete_statement_window(
+        &mut self, path: &Path, content: &str, start: u32, end: u32,
+    ) -> (u32, u32) {
+        self.parsed(path, content).map_or((start, end), |(tree, lang)| {
+            complete_statement_window_in_tree(tree, content, lang, start, end)
+        })
+    }
+
+    pub(crate) fn call_in_recovery_clause(
+        &mut self, path: &Path, content: &str, line: u32, byte: Option<usize>,
+    ) -> bool {
+        self.parsed(path, content).is_some_and(|(tree, lang)| {
+            call_in_recovery_clause_in_tree(tree, content, lang, line, byte)
+        })
+    }
+
+    /// Line-only candidates supply no columns. Admit one structural declaration,
+    /// treating its known wrappers as the same owner, but refuse competing spans.
+    /// Rust outer attributes and their associated comments are declaration source;
+    /// inner attributes remain attached to their containing module or block.
+    pub(crate) fn leading_declaration_prefix_start(
+        &mut self, path: &Path, content: &str, start: u32, end: u32,
+    ) -> Option<u32> {
+        let (tree, lang) = self.parsed(path, content)?;
+        let lines = content.lines().collect::<Vec<_>>();
+        let mut pending = vec![tree.root_node()];
+        let mut found: Option<tree_sitter::Node<'_>> = None;
+        while let Some(node) = pending.pop() {
+            let first = node.start_position().row as u32 + 1;
+            let last = node.end_position().row as u32 + 1;
+            if first > start || last < end { continue; }
+            if first == start && last == end && is_declaration_boundary_node(node, &lines, lang) {
+                if let Some(prior) = found {
+                    let nested = (prior.start_byte() <= node.start_byte() && node.end_byte() <= prior.end_byte())
+                        || (node.start_byte() <= prior.start_byte() && prior.end_byte() <= node.end_byte());
+                    if !nested || leading_comment_anchor(prior, lang).id() != leading_comment_anchor(node, lang).id() {
+                        return None;
+                    }
+                    if node.byte_range().len() < prior.byte_range().len() { found = Some(node); }
+                } else { found = Some(node); }
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+        leading_declaration_prefix_start_at(found?, content, lang)
+    }
+
+    pub(crate) fn declaration_end_line(
+        &mut self, path: &Path, content: &str, start: u32, end: u32,
+    ) -> Option<u32> {
+        declaration_end(declaration_boundary_in_tree(self.parsed(path, content)?, content, start, end))
+    }
+
+#[cfg(test)]
+    pub(crate) fn signature_end_line(
+        &mut self, path: &Path, content: &str, start: u32, end: u32,
+    ) -> Option<u32> {
+        match declaration_boundary_in_tree(self.parsed(path, content)?, content, start, end)? {
+            DeclarationBoundary::Signature(line) => Some(line),
+            DeclarationBoundary::WholeDefinition(_) => None,
+        }
+    }
+}
+
+fn parse_scope_tree(path: &Path, content: &str) -> Option<(crate::types::Lang, tree_sitter::Tree)> {
+    let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(path) else {
+        return None;
+    };
+    let language = crate::lang::outline::outline_language(lang)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    Some((lang, parser.parse(content, None)?))
+}
+
 /// Structural parents from the same captured source used for live caller rows.
 /// This is source hierarchy, not additional call edges or target-binding proof.
+#[cfg(test)]
 pub(crate) fn enclosing_containers(path: &Path, content: &str, line: u32) -> Vec<EnclosingScope> {
     enclosing_containers_at(path, content, line, None)
 }
 
+#[cfg(test)]
 pub(crate) fn enclosing_containers_at(
     path: &Path,
     content: &str,
     line: u32,
     byte: Option<usize>,
 ) -> Vec<EnclosingScope> {
-    let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(path) else {
-        return Vec::new();
-    };
-    let Some(language) = crate::lang::outline::outline_language(lang) else {
-        return Vec::new();
-    };
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(content, None) else {
-        return Vec::new();
-    };
+    let Some((lang, tree)) = parse_scope_tree(path, content) else { return Vec::new(); };
     enclosing_containers_in_tree(&tree, content, lang, line, byte)
 }
 
@@ -381,7 +487,10 @@ pub(crate) fn enclosing_containers_in_tree(
             {
                 scopes.push(source_scope(node, content, false));
             }
-        } else if is_callable(node, &lines, lang) || TYPE_KINDS.contains(&node.kind()) {
+        } else if is_callable(node, &lines, lang)
+            || TYPE_KINDS.contains(&node.kind())
+            || (lang == crate::types::Lang::Swift && node.kind() == "protocol_declaration")
+        {
             scopes.push(EnclosingScope {
                 kind: kind_label(node, &lines, lang),
                 name: extract_definition_name(node, &lines)
@@ -398,26 +507,19 @@ pub(crate) fn enclosing_containers_in_tree(
 
 /// Widen a sampled window to complete boundary statements and their controlling
 /// statements, stopping at callable/type ownership. This is syntax, not dataflow.
+#[cfg(test)]
 pub(crate) fn complete_statement_window(
     path: &Path,
     content: &str,
     start: u32,
     end: u32,
 ) -> (u32, u32) {
+    let Some((lang, tree)) = parse_scope_tree(path, content) else { return (start, end); };
+    complete_statement_window_in_tree(&tree, content, lang, start, end)
+}
+
+fn complete_statement_window_in_tree(tree: &tree_sitter::Tree, content: &str, lang: crate::types::Lang, start: u32, end: u32) -> (u32, u32) {
     let original = (start, end);
-    let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(path) else {
-        return original;
-    };
-    let Some(language) = crate::lang::outline::outline_language(lang) else {
-        return original;
-    };
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return original;
-    }
-    let Some(tree) = parser.parse(content, None) else {
-        return original;
-    };
     let lines = content.lines().collect::<Vec<_>>();
     let boundary = |line: u32| -> Option<(u32, u32)> {
         let row = line.checked_sub(1)? as usize;
@@ -461,12 +563,13 @@ pub(crate) fn complete_statement_window(
 /// A call in catch/finally depends on state established by the containing
 /// operation. Its short window cannot stand in for that recovery operation.
 /// Stop at the immediate callable: an outer handler does not own a callback.
+#[cfg(test)]
 pub(crate) fn call_in_recovery_clause(path: &Path, content: &str, line: u32, byte: Option<usize>) -> bool {
-    let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(path) else { return false; };
-    let Some(language) = crate::lang::outline::outline_language(lang) else { return false; };
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() { return false; }
-    let Some(tree) = parser.parse(content, None) else { return false; };
+    let Some((lang, tree)) = parse_scope_tree(path, content) else { return false; };
+    call_in_recovery_clause_in_tree(&tree, content, lang, line, byte)
+}
+
+fn call_in_recovery_clause_in_tree(tree: &tree_sitter::Tree, content: &str, lang: crate::types::Lang, line: u32, byte: Option<usize>) -> bool {
     let lines = content.lines().collect::<Vec<_>>();
     let Some(row) = line.checked_sub(1).map(|row| row as usize) else { return false; };
     let Some(source) = lines.get(row) else { return false; };
@@ -546,7 +649,11 @@ pub(crate) fn declaration_end_line(
     start: u32,
     end: u32,
 ) -> Option<u32> {
-    declaration_boundary(path, content, start, end).map(|boundary| match boundary {
+    declaration_end(declaration_boundary(path, content, start, end))
+}
+
+fn declaration_end(boundary: Option<DeclarationBoundary>) -> Option<u32> {
+    boundary.map(|boundary| match boundary {
         DeclarationBoundary::Signature(line) | DeclarationBoundary::WholeDefinition(line) => line,
     })
 }
@@ -566,13 +673,16 @@ fn declaration_boundary(
     start: u32,
     end: u32,
 ) -> Option<DeclarationBoundary> {
-    let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(path) else {
-        return None;
-    };
-    let language = crate::lang::outline::outline_language(lang)?;
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    let tree = parser.parse(content, None)?;
+    let (lang, tree) = parse_scope_tree(path, content)?;
+    declaration_boundary_in_tree((&tree, lang), content, start, end)
+}
+
+fn is_declaration_boundary_node(node: tree_sitter::Node, lines: &[&str], lang: crate::types::Lang) -> bool {
+    DEFINITION_KINDS.contains(&node.kind()) || is_callable(node, lines, lang)
+        || (lang == crate::types::Lang::Go && matches!(node.kind(), "type_spec" | "type_alias"))
+}
+
+fn declaration_boundary_in_tree((tree, lang): (&tree_sitter::Tree, crate::types::Lang), content: &str, start: u32, end: u32) -> Option<DeclarationBoundary> {
     let lines: Vec<_> = content.lines().collect();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
@@ -581,12 +691,7 @@ fn declaration_boundary(
         if first > start || last < end {
             continue;
         }
-        if first == start
-            && last == end
-            && (DEFINITION_KINDS.contains(&node.kind())
-                || is_callable(node, &lines, lang)
-                || (lang == crate::types::Lang::Go
-                    && matches!(node.kind(), "type_spec" | "type_alias")))
+        if first == start && last == end && is_declaration_boundary_node(node, &lines, lang)
         {
             let declaration = match node.kind() {
                 "export_statement" => node.child_by_field_name("declaration").unwrap_or(node),
@@ -675,13 +780,7 @@ pub(crate) fn leading_comment_start(
     start: (u32, u32),
     end: (u32, u32),
 ) -> Option<u32> {
-    let crate::types::FileType::Code(lang) = crate::lang::detect_file_type(path) else {
-        return None;
-    };
-    let language = crate::lang::outline::outline_language(lang)?;
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    let tree = parser.parse(content, None)?;
+    let (lang, tree) = parse_scope_tree(path, content)?;
     let lines: Vec<_> = content.lines().collect();
     let at = |point: tree_sitter::Point, expected: (u32, u32)| {
         point.row as u32 + 1 == expected.0
@@ -701,64 +800,144 @@ pub(crate) fn leading_comment_start(
             && at(node.start_position(), start)
             && at(node.end_position(), end)
         {
-            let mut anchor = node;
-            while let Some(parent) = anchor.parent() {
-                let mut cursor = parent.walk();
-                let wrapper = matches!(
-                    parent.kind(),
-                    "export_statement"
-                        | "decorated_definition"
-                        | "lexical_declaration"
-                        | "variable_declaration"
-                        | "variable_declarator"
-                        | "ambient_declaration"
-                ) || (lang == crate::types::Lang::Go
-                    && parent.kind() == "type_declaration"
-                    && !parent
-                        .children(&mut cursor)
-                        .any(|child| child.kind() == "("));
-                if !wrapper {
-                    break;
-                }
-                anchor = parent;
-            }
-            let mut boundary = anchor.start_byte();
-            let mut first = None;
-            let mut previous = anchor.prev_named_sibling();
-            while let Some(comment) = previous {
-                if !matches!(
-                    comment.kind(),
-                    "comment" | "line_comment" | "block_comment" | "documentation_comment"
-                ) {
-                    break;
-                }
-                let gap = content.get(comment.end_byte()..boundary)?;
-                if !gap.trim().is_empty() || gap.bytes().filter(|byte| *byte == b'\n').count() > 1 {
-                    break;
-                }
-                let raw = content.get(comment.byte_range())?;
-                // Go trailing comments (including blocks) belong to the prior declaration.
-                let line_comment = comment.kind() == "line_comment"
-                    || raw.starts_with("//")
-                    || raw.starts_with('#')
-                    || raw.starts_with("--");
-                if (line_comment || lang == crate::types::Lang::Go)
-                    && comment.prev_named_sibling().is_some_and(|prior| {
-                        prior.end_position().row == comment.start_position().row
-                    })
-                {
-                    break;
-                }
-                first = Some(comment.start_position().row as u32 + 1);
-                boundary = comment.start_byte();
-                previous = comment.prev_named_sibling();
-            }
-            return first;
+            return leading_comment_start_at(node, content, lang);
         }
         let mut cursor = node.walk();
         pending.extend(node.named_children(&mut cursor));
     }
     None
+}
+
+fn leading_comment_anchor<'tree>(mut anchor: tree_sitter::Node<'tree>, lang: crate::types::Lang) -> tree_sitter::Node<'tree> {
+    while let Some(parent) = anchor.parent() {
+        let mut cursor = parent.walk();
+        let wrapper = matches!(parent.kind(), "export_statement" | "decorated_definition"
+            | "lexical_declaration" | "variable_declaration" | "variable_declarator" | "ambient_declaration")
+            || (lang == crate::types::Lang::Go && parent.kind() == "type_declaration"
+                && !parent.children(&mut cursor).any(|child| child.kind() == "("));
+        if !wrapper { break; }
+        anchor = parent;
+    }
+    anchor
+}
+
+fn leading_comment_start_at(node: tree_sitter::Node, content: &str, lang: crate::types::Lang) -> Option<u32> {
+    let anchor = leading_comment_anchor(node, lang);
+    let mut boundary = anchor.start_byte();
+    let mut first = None;
+    let mut previous = anchor.prev_named_sibling();
+    while let Some(comment) = previous {
+        if !matches!(comment.kind(), "comment" | "line_comment" | "block_comment" | "documentation_comment") { break; }
+        let raw = content.get(comment.byte_range())?;
+        // Some grammars include the terminating newline in a comment node.
+        // Count the physical gap after its text, not after grammar-owned whitespace.
+        let text_end = comment.start_byte() + raw.trim_end().len();
+        let gap = content.get(text_end..boundary)?;
+        if !gap.trim().is_empty() || gap.bytes().filter(|byte| *byte == b'\n').count() > 1 { break; }
+        // Go trailing comments (including blocks) belong to the prior declaration.
+        let line_comment = comment.kind() == "line_comment" || raw.starts_with("//") || raw.starts_with('#') || raw.starts_with("--");
+        if (line_comment || lang == crate::types::Lang::Go)
+            && comment.prev_named_sibling().is_some_and(|prior| prior.end_position().row == comment.start_position().row) { break; }
+        first = Some(comment.start_position().row as u32 + 1);
+        boundary = comment.start_byte();
+        previous = comment.prev_named_sibling();
+    }
+    first
+}
+
+fn rust_outer_attribute_precedes_comments(
+    mut comment: tree_sitter::Node,
+    content: &str,
+) -> bool {
+    while let Some(previous) = comment.prev_named_sibling() {
+        if previous.kind() == "attribute_item" {
+            return true;
+        }
+        if !matches!(
+            previous.kind(),
+            "comment" | "line_comment" | "block_comment" | "documentation_comment"
+        ) {
+            return false;
+        }
+        let Some(raw) = content.get(previous.byte_range()) else {
+            return false;
+        };
+        let prior_on_same_row = previous.prev_named_sibling().is_some_and(|prior| {
+            content
+                .get(prior.byte_range())
+                .and_then(|raw| {
+                    let text_end = prior.start_byte() + raw.trim_end().len();
+                    content.get(text_end..previous.start_byte())
+                })
+                .is_some_and(|gap| !gap.contains('\n'))
+        });
+        let line_comment = previous.kind() == "line_comment"
+            || raw.starts_with("//")
+            || raw.starts_with('#')
+            || raw.starts_with("--");
+        if line_comment && prior_on_same_row {
+            return false;
+        }
+        comment = previous;
+    }
+    false
+}
+
+fn leading_declaration_prefix_start_at(
+    node: tree_sitter::Node,
+    content: &str,
+    lang: crate::types::Lang,
+) -> Option<u32> {
+    let anchor = leading_comment_anchor(node, lang);
+    let mut boundary = anchor.start_byte();
+    let mut first = None;
+    let mut previous = anchor.prev_named_sibling();
+    while let Some(prefix) = previous {
+        let comment = matches!(prefix.kind(),
+            "comment" | "line_comment" | "block_comment" | "documentation_comment");
+        let outer_attribute = lang == crate::types::Lang::Rust && prefix.kind() == "attribute_item";
+        if !comment && !outer_attribute { break; }
+        if lang == crate::types::Lang::Rust
+            && comment
+            && prefix.child_by_field_name("inner").is_some()
+        {
+            break;
+        }
+        let raw = content.get(prefix.byte_range())?;
+        let text_end = prefix.start_byte() + raw.trim_end().len();
+        let gap = content.get(text_end..boundary)?;
+        if !gap.trim().is_empty()
+            || (gap.bytes().filter(|byte| *byte == b'\n').count() > 1
+                && !outer_attribute
+                && !(lang == crate::types::Lang::Rust
+                    && comment
+                    && rust_outer_attribute_precedes_comments(prefix, content)))
+        {
+            break;
+        }
+        let prior_on_same_row = prefix.prev_named_sibling().is_some_and(|prior| {
+            content.get(prior.byte_range()).and_then(|raw| {
+                let text_end = prior.start_byte() + raw.trim_end().len();
+                content.get(text_end..prefix.start_byte())
+            }).is_some_and(|gap| !gap.contains('\n'))
+        });
+        if outer_attribute && prior_on_same_row
+            && prefix.prev_named_sibling().is_some_and(|prior| prior.kind() != "attribute_item")
+        {
+            return None;
+        }
+        let line_comment = prefix.kind() == "line_comment"
+            || raw.starts_with("//")
+            || raw.starts_with('#')
+            || raw.starts_with("--");
+        if comment && (line_comment || lang == crate::types::Lang::Go) && prior_on_same_row {
+            break;
+        }
+        first = Some(prefix.start_position().row as u32 + 1);
+        boundary = prefix.start_byte();
+        previous = prefix.prev_named_sibling();
+    }
+    first
 }
 
 /// A definition resolved by symbol name: its current def line, body span, and —
@@ -899,7 +1078,22 @@ fn kind_label(node: tree_sitter::Node, lines: &[&str], lang: crate::types::Lang)
         | "method_definition"
         | "method_declaration"
         | "decorated_definition" => "function",
+        // Swift uses one grammar node for five distinct source declarations.
+        "class_declaration" if lang == crate::types::Lang::Swift => {
+            match node
+                .child_by_field_name("declaration_kind")
+                .map(|kind| kind.kind())
+            {
+                Some("class") => "class",
+                Some("struct") => "struct",
+                Some("enum") => "enum",
+                Some("actor") => "actor",
+                Some("extension") => "extension",
+                _ => "definition",
+            }
+        }
         "class_declaration" | "class_definition" => "class",
+        "protocol_declaration" if lang == crate::types::Lang::Swift => "protocol",
         "struct_item" => "struct",
         "interface_declaration" => "interface",
         "trait_declaration" | "trait_item" => "trait",
@@ -947,6 +1141,58 @@ mod tests {
         let p = dir.join(name);
         fs::write(&p, content).unwrap();
         p
+    }
+
+    #[test]
+    fn render_scope_reuses_exact_bytes_and_reparses_changed_content_at_same_path() {
+        let mut cache = RenderScopeCache::default();
+        for (path, source, line) in [
+            ("run.rs", "impl Worker { fn run() { work(); } }\n", 1),
+            ("run.go", "package main\ntype Worker struct {}\nfunc (w Worker) Run() { work() }\n", 3),
+            ("run.java", "class Worker { void run() { work(); } }\n", 1),
+            ("run.ts", "class Worker { run() { work(); } }\n", 1),
+            ("run.js", "class Worker { run() { work(); } }\n", 1),
+        ] {
+            let path = Path::new(path);
+            let end = source.lines().count() as u32;
+            let expected = enclosing_containers_at(path, source, line, None).into_iter()
+                .map(|scope| (scope.kind, scope.name, scope.start, scope.end)).collect::<Vec<_>>();
+            for _ in 0..3 {
+                let actual = cache.enclosing_containers_at(path, source, line, None).into_iter()
+                    .map(|scope| (scope.kind, scope.name, scope.start, scope.end)).collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{path:?}");
+                assert_eq!(cache.declaration_end_line(path, source, line, end), declaration_end_line(path, source, line, end));
+                assert_eq!(cache.signature_end_line(path, source, line, end), signature_end_line(path, source, line, end));
+                assert_eq!(cache.complete_statement_window(path, source, line, line), complete_statement_window(path, source, line, line));
+                assert_eq!(cache.call_in_recovery_clause(path, source, line, None), call_in_recovery_clause(path, source, line, None));
+                assert_eq!(cache.leading_declaration_prefix_start(path, source, line, end), None);
+            }
+        }
+        assert_eq!(cache.parse_attempts, 5, "each distinct source is parsed once per render");
+        let path = Path::new("run.rs");
+        let changed = "impl Worker { fn new() { work(); } }\n";
+        let names = cache.enclosing_containers_at(path, changed, 1, Some(changed.find("work()").unwrap()))
+            .into_iter().map(|scope| scope.name).collect::<Vec<_>>();
+        assert!(names.iter().any(|name| name == "new"), "{names:?}");
+        assert_eq!(cache.parse_attempts, 6, "same path with changed bytes is a new syntax snapshot");
+        cache.enclosing_containers_at(path, changed, 1, None);
+        assert_eq!(cache.leading_declaration_prefix_start(path, changed, 1, 1), None);
+        assert_eq!(cache.parse_attempts, 6);
+        let mut next_render = RenderScopeCache::default();
+        next_render.enclosing_containers_at(path, changed, 1, None);
+        assert_eq!(next_render.parse_attempts, 1, "the parsed tree must not survive a render");
+    }
+
+    #[test]
+    fn render_scope_preserves_recovery_and_statement_boundaries() {
+        let path = Path::new("recovery.ts");
+        let source = "function run() {\n  try { work(); } catch (error) {\n    report(error);\n  }\n}\n";
+        let mut cache = RenderScopeCache::default();
+        let byte = source.find("report(error)").unwrap();
+        assert_eq!(cache.call_in_recovery_clause(path, source, 3, Some(byte)), call_in_recovery_clause(path, source, 3, Some(byte)));
+        assert!(cache.call_in_recovery_clause(path, source, 3, Some(byte)));
+        assert_eq!(cache.complete_statement_window(path, source, 3, 3), complete_statement_window(path, source, 3, 3));
+        assert_eq!(cache.parse_attempts, 1);
     }
 
     #[test]
@@ -1139,6 +1385,100 @@ mod tests {
     }
 
     #[test]
+    fn swift_type_hierarchy_uses_declaration_kind_not_class_node_name() {
+        for (source, keyword) in [
+            ("class Widget {\n    func run() { work() }\n}\n", "class"),
+            ("struct Widget {\n    func run() { work() }\n}\n", "struct"),
+            ("enum Widget {\n    case ready\n}\n", "enum"),
+            ("actor Widget {\n    func run() { work() }\n}\n", "actor"),
+            (
+                "extension Widget {\n    func run() { work() }\n}\n",
+                "extension",
+            ),
+        ] {
+            let path = Path::new("Widget.swift");
+            let (lang, tree) = parse_scope_tree(path, source).expect("Swift grammar available");
+            assert_eq!(lang, crate::types::Lang::Swift);
+            assert!(!tree.root_node().has_error(), "parse failed for {keyword}");
+            let declaration = tree.root_node().named_child(0).expect("Swift declaration");
+            assert_eq!(declaration.kind(), "class_declaration", "{keyword}");
+            assert_eq!(
+                declaration
+                    .child_by_field_name("declaration_kind")
+                    .map(|node| node.kind()),
+                Some(keyword)
+            );
+
+            let cache = OutlineCache::new();
+            let tmp = tempfile::tempdir().unwrap();
+            let file = write(tmp.path(), "Widget.swift", source);
+            let definition = enclosing_definition_at(&file, 1, &cache)
+                .unwrap()
+                .expect("definition");
+            assert_eq!(
+                (definition.kind, definition.name.as_str()),
+                (keyword, "Widget"),
+                "definition for {keyword}"
+            );
+
+            let inner = source
+                .find(if keyword == "enum" { "ready" } else { "run()" })
+                .unwrap();
+            let containers = enclosing_containers_at(path, source, 2, Some(inner));
+            assert_eq!(
+                containers
+                    .first()
+                    .map(|scope| (scope.kind, scope.name.as_str())),
+                Some((keyword, "Widget")),
+                "containers for {keyword}"
+            );
+            if keyword != "enum" {
+                assert_eq!(
+                    containers
+                        .last()
+                        .map(|scope| (scope.kind, scope.name.as_str())),
+                    Some(("function", "run")),
+                    "the nested Swift method remains callable for {keyword}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swift_protocol_definition_is_labelled_protocol() {
+        let source = "protocol Runnable {\n    func run()\n}\n";
+        let path = Path::new("Runnable.swift");
+        let (_, tree) = parse_scope_tree(path, source).expect("Swift grammar available");
+        assert!(!tree.root_node().has_error());
+        let declaration = tree
+            .root_node()
+            .named_child(0)
+            .expect("protocol declaration");
+        assert_eq!(declaration.kind(), "protocol_declaration");
+        assert_eq!(
+            declaration
+                .child_by_field_name("declaration_kind")
+                .map(|node| node.kind()),
+            Some("protocol")
+        );
+        let containers = enclosing_containers_at(path, source, 2, Some(source.find("run()").unwrap()));
+        assert_eq!(
+            containers.first().map(|scope| (scope.kind, scope.name.as_str())),
+            Some(("protocol", "Runnable")),
+            "a protocol must remain visible around its member declaration"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let file = write(tmp.path(), "Runnable.swift", source);
+        let definition = enclosing_definition_at(&file, 1, &OutlineCache::new())
+            .unwrap()
+            .expect("protocol definition");
+        assert_eq!(
+            (definition.kind, definition.name.as_str()),
+            ("protocol", "Runnable")
+        );
+    }
+
+    #[test]
     fn enclosing_at_kind_labels_for_common_definition_kinds() {
         // One case per kind_label match arm beyond `function`/`module`,
         // so a regression that miscategorizes (e.g.) a Rust `struct` as
@@ -1301,6 +1641,8 @@ mod tests {
 
     #[test]
     fn comments_follow_exact_spans_and_go_declaration_structure() {
+        assert_eq!(leading_comment_start(Path::new("work.rs"), "/// detached\n\nfn work() {}\n", (3, 0), (3, 12)), None);
+        assert_eq!(leading_comment_start(Path::new("work.rs"), "/// adjacent\nfn work() {}\n", (2, 0), (2, 12)), Some(1));
         let path = Path::new("contract.go");
         let source = "// Contract docs\ntype Contract interface {\n\t// Call docs\n\tCall()\n}\n";
         assert_eq!(leading_comment_start(path, source, (2, 5), (5, 1)), Some(1));
@@ -1357,6 +1699,54 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cached_declaration_prefixes_preserve_ownership_and_refuse_ambiguous_rows() {
+        for (file, source, start, end, expected) in [
+            ("work.rs", "/// rationale\nfn work() {\n  run();\n}\n", 2, 4, Some(1)),
+            ("work.rs", "impl Worker {\n  /// method rationale\n  fn work() {\n    run();\n  }\n}\n", 3, 5, Some(2)),
+            ("work.rs", "/// prior docs\nfn prior() {}\nfn work() {}\n", 3, 3, None),
+            ("work.rs", "/// detached\n\nfn work() {}\n", 3, 3, None),
+            ("work.rs", "/// adjacent\r\nfn work() {}\r\n", 2, 2, Some(1)),
+            ("work.rs", "/// detached\r\n\r\nfn work() {}\r\n", 3, 3, None),
+            ("work.rs", "fn prior() {} // prior trailing\nfn work() {}\n", 2, 2, None),
+            ("work.rs", "/// only prior\nfn prior() {} fn work() {}\n", 2, 2, None),
+            ("work.rs", "/// outer only\nfn outer() { fn work() {} }\n", 2, 2, None),
+            ("work.rs", "/// type rationale\n#[derive(\n  Debug,\n  Clone,\n)]\n#[repr(C)]\nstruct Work;\n", 7, 7, Some(1)),
+            ("work.rs", "#![allow(dead_code)]\n#[derive(Debug)]\nstruct Work;\n", 3, 3, Some(2)),
+            ("work.rs", "#![allow(dead_code)]\nstruct Work;\n", 2, 2, None),
+            ("work.rs", "/// detached\n\n#[derive(Debug)]\nstruct Work;\n", 4, 4, Some(3)),
+            ("work.rs", "fn prior() {} // prior trailing\n#[derive(Debug)]\nstruct Work;\n", 3, 3, Some(2)),
+            ("work.rs", "fn prior() {} #[derive(Debug)]\nstruct Work;\n", 2, 2, None),
+            ("work.rs", "#[derive(Debug, Default, Clone)]\n\nstruct BlankSeparated;\n", 3, 3, Some(1)),
+            ("work.rs", "#[derive(Debug, Default, Clone)]\n// A regular comment does not detach the attribute.\n\nstruct CommentSeparated;\n", 4, 4, Some(1)),
+            ("work.go", "package p\n// rationale\nfunc work() {}\n", 3, 3, Some(2)),
+            ("work.go", "package p\n// prior docs\nfunc prior() {}\nfunc work() {}\n", 4, 4, None),
+            ("work.go", "package p\n// detached\n\nfunc work() {}\n", 4, 4, None),
+            ("work.go", "package p\nfunc prior() {} // prior trailing\nfunc work() {}\n", 3, 3, None),
+            ("work.go", "package p\nfunc prior() {} /* prior block */\nfunc work() {}\n", 3, 3, None),
+            ("work.go", "// wrapper rationale\ntype Contract interface { Call() }\n", 2, 2, Some(1)),
+            ("work.py", "# decorated rationale\n@decorator\ndef work():\n  return 1\n", 2, 4, Some(1)),
+            ("work.ts", "/** exported rationale */\nexport function work() {}\n", 2, 2, Some(1)),
+            ("work.ts", "// two operations, no column identity\nconst first = () => 1, second = () => 2;\n", 2, 2, None),
+        ] {
+            let path = Path::new(file);
+            let mut cache = RenderScopeCache::default();
+            cache.declaration_end_line(path, source, start, end);
+            for _ in 0..3 {
+                let actual = cache.leading_declaration_prefix_start(path, source, start, end);
+                if actual != expected {
+                    let (tree, _) = cache.parsed(path, source).unwrap();
+                    let mut cursor = tree.root_node().walk();
+                    for node in tree.root_node().named_children(&mut cursor) {
+                        eprintln!("{} {:?} {:?}: {:?}", node.kind(), node.byte_range(), node.end_position(), &source[node.byte_range()]);
+                    }
+                }
+                assert_eq!(actual, expected, "{file}: {source}");
+            }
+            assert_eq!(cache.parse_attempts(), 1, "prefix lookup must reuse the declaration-boundary tree");
+        }
     }
 
     #[test]

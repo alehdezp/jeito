@@ -170,7 +170,7 @@ export async function prepareExactLeads(options: {
   requireVersion?: boolean;
   signal?: AbortSignal;
   callNative?: PiNavCaller;
-}): Promise<{ text: string; promoted: boolean; selectors: string[]; artifacts: string[]; reason?: string; commit: () => void }> {
+}): Promise<{ text: string; promoted: boolean; selectors: string[]; artifacts: string[]; reason?: string; seen?: Array<{ canonicalPath: string; tag: string; digest: string; lines: number[] }>; commit: () => void }> {
   let commit = () => { options.signal?.throwIfAborted(); };
   const rejected: string[] = [];
   const exactLeads: Lead[] = [];
@@ -308,6 +308,7 @@ export async function prepareExactLeads(options: {
     selectors: formattedSelectors,
     artifacts,
     reason: rejected.length ? `${rejected.length} exact source claim(s) were rejected: ${rejected.join("; ")}` : undefined,
+    seen: prepared.map(item => { const digest = computeDigest(item.rawText); return { canonicalPath: item.canonical, tag: digest.slice(0, PUBLIC_HASH_LENGTH), digest, lines: [...item.seen].sort((a, b) => a - b) }; }),
     commit,
   };
 }
@@ -347,7 +348,7 @@ function mergeRanges(ranges: NumericSelector["ranges"]): NumericSelector["ranges
 }
 
 function formatSelector(selector: NumericSelector): string {
-  return `${selector.path}:${selector.ranges.map(range => `${range.start}-${range.end}`).join(",")}`;
+  return `${selector.path}:${selector.ranges.map(range => `${range.start}..${range.end}`).join(",")}`;
 }
 
 function validSnapshot(snapshot: NativeSourceSnapshot, canonical: string): boolean {
@@ -375,9 +376,9 @@ function formatLineSet(lines: number[]): string {
   let end = start;
   for (const line of lines.slice(1)) {
     if (line === end + 1) { end = line; continue; }
-    ranges.push(start === end ? String(start) : `${start}-${end}`);
+    ranges.push(start === end ? String(start) : `${start}..${end}`);
     start = end = line;
   }
-  ranges.push(start === end ? String(start) : `${start}-${end}`);
+  ranges.push(start === end ? String(start) : `${start}..${end}`);
   return ranges.join(",");
 }

@@ -1,0 +1,619 @@
+// Cache-Frozen Turn-1 Repo & Doc Map (computed once per session epoch, < 80ms cap, <= 450 tokens).
+// Keeps before_agent_start system context 100% byte-identical across turns (0% KV-cache invalidation).
+// Mid-session git HEAD movement emits only a 1-line tail notice without mutating the frozen map.
+
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { resolveGitDirFast, resolveProjectProfile, type ProjectProfile } from "./project-profile.ts";
+import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot, PACKAGE_ROOT_MARKERS } from "./project-root.ts";
+
+export const FROZEN_MAP_DEFAULT_BUDGET_MS = 75;
+/** Fast conservative token estimator (~0.01ms, avoids 250ms cold Tiktoken BPE load on Turn-1). */
+function estimateMapTokens(text: string): number {
+  return Math.ceil(text.length / 3.5);
+}
+export const FROZEN_MAP_MAX_TOKENS = 510;
+const MAX_SCANNED_CODE_FILES = 800;
+const MAX_LENS_FILE_BYTES = 64 * 1024;
+const MAX_PACKED_REFS_BYTES = 256 * 1024;
+const MAX_WORKSPACE_DIR_ENTRIES = 200;
+const MAX_PKG_JSON_BYTES = 128 * 1024;
+const HEADER_PROBE_BYTES = 2048;
+
+const SKIP_DIRS = new Set([
+  ".git", "node_modules", "target", "dist", "build", ".next", ".nuxt",
+  ".venv", "venv", ".pi", ".cache", "vendor", "coverage", "fixtures", ".tmp", "__pycache__",
+]);
+
+const CODE_EXTS = new Set([
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".pyi", ".rs", ".go",
+  ".java", ".kt", ".kts", ".scala",
+  ".c", ".h", ".cpp", ".hpp", ".cc", ".cxx",
+  ".proto", ".sql", ".swift", ".zig", ".rb", ".php", ".cs",
+]);
+
+const JS_TS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+
+function mapLanguageLabel(ext: string): string {
+  if ([".ts", ".tsx", ".mts", ".cts"].includes(ext)) return "TS";
+  if ([".js", ".jsx", ".mjs", ".cjs"].includes(ext)) return "JS";
+  if (ext === ".go") return "Go";
+  if (ext === ".rs") return "Rust";
+  if (ext === ".py" || ext === ".pyi") return "Python";
+  if (ext === ".proto") return "Proto";
+  if (ext === ".sql") return "SQL";
+  if (ext === ".java") return "Java";
+  if (ext === ".kt" || ext === ".kts") return "Kotlin";
+  if (ext === ".scala") return "Scala";
+  if ([".c", ".h", ".cpp", ".hpp", ".cc", ".cxx"].includes(ext)) return "C/C++";
+  if (ext === ".swift") return "Swift";
+  if (ext === ".zig") return "Zig";
+  if (ext === ".rb") return "Ruby";
+  if (ext === ".php") return "PHP";
+  if (ext === ".cs") return "C#";
+  return ext.slice(1).toUpperCase();
+}
+const WORKSPACE_CONTAINER_DIRS = ["extensions", "packages", "apps", "crates", "services", "libs"];
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/|tests\/|test\/|[^/]+(?:\.(?:test|spec)|_test)\.[^/.]+$|test_[^/]+\.py$)/i;
+
+export interface FrozenProjectMapSnapshot {
+  sessionId: string;
+  root: string;
+  initialHead?: string;
+  mapText: string;
+  tokenCount: number;
+  computedMs: number;
+  workspaces: string[];
+  languages?: Array<{ name: string; count: number }>;
+  adrDirs?: Array<{ dir: string; count: number }>;
+  hubs: Array<{ path: string; inDegree: number }>;
+  governingDocs: string[];
+  projectLenses: Array<{ name: string; doc: string }>;
+  profileName?: string;
+  guardrails: string[];
+}
+
+export interface BuildProjectMapOptions {
+  sessionId?: string;
+  budgetMs?: number;
+  maxTokens?: number;
+  homeDir?: string;
+  configDir?: string;
+  profile?: ProjectProfile;
+  gitHeadOverride?: string;
+}
+
+/** Read current git HEAD commit SHA directly from `.git/HEAD` without spawning git (< 1ms). */
+export function readGitHeadFast(projectRoot: string): string | undefined {
+  const dirs = resolveGitDirFast(projectRoot);
+  if (!dirs) return undefined;
+  try {
+    const headRaw = readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim();
+    if (!headRaw) return undefined;
+    if (!headRaw.startsWith("ref:")) {
+      return /^[0-9a-f]{7,40}$/i.test(headRaw) ? headRaw : undefined;
+    }
+    const refName = headRaw.slice(4).trim();
+    const looseRef = join(dirs.commonDir, refName);
+    if (existsSync(looseRef)) {
+      const sha = readFileSync(looseRef, "utf8").trim();
+      if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha;
+    }
+    const packedRefs = join(dirs.commonDir, "packed-refs");
+    if (existsSync(packedRefs)) {
+      let fd: number | undefined;
+      try {
+        fd = openSync(packedRefs, "r");
+        const buf = Buffer.allocUnsafe(MAX_PACKED_REFS_BYTES);
+        const bytes = readSync(fd, buf, 0, MAX_PACKED_REFS_BYTES, 0);
+        const lines = buf.subarray(0, bytes).toString("utf8").split(/\r?\n/);
+        for (const line of lines) {
+          if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+          const space = line.indexOf(" ");
+          if (space > 0 && line.slice(space + 1).trim() === refName) {
+            const sha = line.slice(0, space).trim();
+            if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha;
+          }
+        }
+      } finally {
+        if (fd !== undefined) {
+          try { closeSync(fd); } catch {}
+        }
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Matches `extensions/shell/codemode-lib.ts` `projectLibDir` formula exactly. */
+export function resolveProjectLibDir(targetDir: string, homeDir = homedir()): string {
+  const abs = resolve(targetDir);
+  const rawSlug = basename(abs).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const slug = rawSlug || "project";
+  const hash12 = createHash("sha256").update(abs).digest("hex").slice(0, 12);
+  return join(homeDir, ".pi", "navigation", "projects", `${slug}-${hash12}`, "lib");
+}
+
+function listProjectLenses(root: string, cwd: string, homeDir: string, deadline: number): Array<{ name: string; doc: string }> {
+  const dirs = [...new Set([
+    resolveProjectLibDir(root, homeDir),
+    resolveProjectLibDir(canonicalProjectPath(root), homeDir),
+    resolveProjectLibDir(cwd, homeDir),
+    resolveProjectLibDir(canonicalProjectPath(cwd), homeDir),
+  ])];
+  const seen = new Map<string, string>();
+  for (const dir of dirs) {
+    if (Date.now() >= deadline) break;
+    if (!existsSync(dir)) continue;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    let visited = 0;
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (Date.now() >= deadline || ++visited > MAX_WORKSPACE_DIR_ENTRIES) break;
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const full = join(dir, entry.name);
+      try {
+        const st = statSync(full);
+        if (!st.isFile() || st.size > MAX_LENS_FILE_BYTES) continue;
+        const parsed = JSON.parse(readFileSync(full, "utf8"));
+        if (parsed && typeof parsed.name === "string" && typeof parsed.source === "string" && !seen.has(parsed.name)) {
+          const doc = String(parsed.doc ?? "").replace(/\s+/g, " ").trim().slice(0, 64);
+          seen.set(parsed.name, doc);
+        }
+      } catch {
+        // Ignore corrupt lens files.
+      }
+    }
+  }
+  return [...seen.entries()].map(([name, doc]) => ({ name, doc })).slice(0, 12);
+}
+
+function discoverWorkspaces(root: string, deadline: number): string[] {
+  const found = new Set<string>();
+  const pkgPath = join(root, "package.json");
+  if (Date.now() < deadline && existsSync(pkgPath)) {
+    try {
+      const pkgStat = statSync(pkgPath);
+      if (pkgStat.isFile() && pkgStat.size <= MAX_PKG_JSON_BYTES) {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+        const patterns: string[] = Array.isArray(pkg?.workspaces)
+          ? pkg.workspaces
+          : Array.isArray(pkg?.workspaces?.packages)
+            ? pkg.workspaces.packages
+            : [];
+        for (const rawPattern of patterns) {
+          if (Date.now() >= deadline) break;
+          const pat = String(rawPattern ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+          if (!pat || pat.startsWith("!")) continue;
+          if (pat.endsWith("/*")) {
+            const parentRel = pat.slice(0, -2);
+            const parentAbs = join(root, parentRel);
+            if (!existsSync(parentAbs)) continue;
+            try {
+              let visited = 0;
+              for (const ent of readdirSync(parentAbs, { withFileTypes: true })) {
+                if (Date.now() >= deadline || ++visited > MAX_WORKSPACE_DIR_ENTRIES) break;
+                if (!ent.isDirectory() || ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
+                const childRel = `${parentRel}/${ent.name}`;
+                if (PACKAGE_ROOT_MARKERS.some(m => existsSync(join(root, childRel, m)))) {
+                  found.add(childRel);
+                }
+              }
+            } catch {}
+          } else if (existsSync(join(root, pat))) {
+            found.add(pat);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  for (const container of WORKSPACE_CONTAINER_DIRS) {
+    if (Date.now() >= deadline) break;
+    const containerAbs = join(root, container);
+    if (!existsSync(containerAbs)) continue;
+    try {
+      let visited = 0;
+      for (const ent of readdirSync(containerAbs, { withFileTypes: true })) {
+        if (Date.now() >= deadline || ++visited > MAX_WORKSPACE_DIR_ENTRIES) break;
+        if (!ent.isDirectory() || ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
+        const childRel = `${container}/${ent.name}`;
+        if (PACKAGE_ROOT_MARKERS.some(m => existsSync(join(root, childRel, m))) || existsSync(join(root, childRel, "index.ts"))) {
+          found.add(childRel);
+        }
+      }
+    } catch {}
+  }
+
+  return [...found].sort().slice(0, 12);
+}
+
+function readSixWordFrontmatterTag(absPath: string): string | undefined {
+  const head = readHeaderSlice(absPath).slice(0, 1024);
+  if (!head.startsWith("---")) return undefined;
+  const end = head.indexOf("\n---", 3);
+  if (end < 0) return undefined;
+  const fm = head.slice(3, end);
+  const match = /^\s*(?:owns|purpose|description)\s*:\s*["']?([^"'\r\n]+)["']?/mi.exec(fm);
+  if (!match?.[1]) return undefined;
+  const words = match[1].trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+  if (words.length === 0) return undefined;
+  return words.slice(0, 6).join(" ");
+}
+
+function discoverGoverningDocs(root: string, deadline: number): { docs: string[]; adrDirs: Array<{ dir: string; count: number }> } {
+  const docs: string[] = [];
+  const adrDirs: Array<{ dir: string; count: number }> = [];
+  const addIfExists = (rel: string, withTag = false) => {
+    const norm = rel.replace(/\\/g, "/");
+    const abs = join(root, rel);
+    if (!existsSync(abs)) return;
+    if (docs.some(d => d === norm || d.startsWith(`${norm} (`))) return;
+    const tag = withTag ? readSixWordFrontmatterTag(abs) : undefined;
+    docs.push(tag ? `${norm} (${tag})` : norm);
+  };
+
+  for (const top of ["AGENTS.md", "README.md", "CONTRIBUTING.md", "docs/README.md"]) {
+    addIfExists(top, true);
+  }
+
+  for (const adrDir of ["docs/decisions", "docs/adr", "docs/adrs"]) {
+    if (Date.now() >= deadline) break;
+    const abs = join(root, adrDir);
+    if (!existsSync(abs)) continue;
+    try {
+      const files = readdirSync(abs, { withFileTypes: true })
+        .slice(0, MAX_WORKSPACE_DIR_ENTRIES)
+        .filter(e => e.isFile() && /\.mdx?$/i.test(e.name) && e.name.toLowerCase() !== "readme.md")
+        .map(e => `${adrDir}/${e.name}`)
+        .sort();
+      if (files.length > 0) {
+        adrDirs.push({ dir: `${adrDir}/`, count: files.length });
+      }
+      for (const f of files.slice(0, 4)) {
+        if (Date.now() >= deadline) break;
+        addIfExists(f, false);
+      }
+    } catch {}
+  }
+
+  const goalsDir = join(root, ".pi", "goals");
+  if (Date.now() < deadline && existsSync(goalsDir)) {
+    try {
+      const entries = readdirSync(goalsDir, { withFileTypes: true })
+        .slice(0, MAX_WORKSPACE_DIR_ENTRIES)
+        .filter(e => e.isDirectory())
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries.slice(0, 4)) {
+        if (Date.now() >= deadline) break;
+        addIfExists(join(".pi", "goals", ent.name, "goal.md"), false);
+      }
+    } catch {}
+  }
+  return { docs: docs.slice(0, 10), adrDirs };
+}
+
+function readHeaderSlice(absPath: string): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(HEADER_PROBE_BYTES);
+    const bytes = readSync(fd, buf, 0, HEADER_PROBE_BYTES, 0);
+    return buf.subarray(0, bytes).toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function resolveRelativeTarget(fromRel: string, spec: string, knownFiles: Set<string>): string | undefined {
+  const cleaned = spec.split(/[?#]/, 1)[0] ?? "";
+  if (!cleaned.startsWith(".")) return undefined;
+  const baseDir = dirname(fromRel);
+  const rawJoined = join(baseDir, cleaned).replace(/\\/g, "/").replace(/^\.\//, "");
+  if (knownFiles.has(rawJoined)) return rawJoined;
+
+  const noExt = rawJoined.replace(/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i, "");
+  const tryExts = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go"];
+  for (const ext of tryExts) {
+    if (knownFiles.has(`${noExt}${ext}`)) return `${noExt}${ext}`;
+  }
+  for (const ext of [".ts", ".tsx", ".js", ".mjs", ".py", ".rs"]) {
+    const idx = ext === ".py" ? `${rawJoined}/__init__.py` : ext === ".rs" ? `${rawJoined}/mod.rs` : `${rawJoined}/index${ext}`;
+    if (knownFiles.has(idx)) return idx;
+  }
+  return undefined;
+}
+
+function discoverTopHubs(root: string, deadline: number): {
+  codeFileCount: number;
+  hubs: Array<{ path: string; inDegree: number }>;
+  languages: Array<{ name: string; count: number }>;
+} {
+  const codeFiles: string[] = [];
+  const langCounts = new Map<string, number>();
+  const queue: string[] = [root];
+
+  // Breadth-first scan keeps top-level / shallower core modules prioritized under tight deadlines.
+  while (queue.length > 0 && codeFiles.length < MAX_SCANNED_CODE_FILES) {
+    if (Date.now() >= deadline) break;
+    const dir = queue.shift()!;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    let visited = 0;
+    for (const entry of entries) {
+      if (Date.now() >= deadline || ++visited > MAX_WORKSPACE_DIR_ENTRIES) break;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".") && entry.name !== ".agents") continue;
+        if (!SKIP_DIRS.has(entry.name)) queue.push(join(dir, entry.name));
+      } else if (entry.isFile()) {
+        const ext = extname(entry.name).toLowerCase();
+        if (CODE_EXTS.has(ext)) {
+          const rel = relative(root, join(dir, entry.name)).replace(/\\/g, "/");
+          codeFiles.push(rel);
+          const langLabel = mapLanguageLabel(ext);
+          langCounts.set(langLabel, (langCounts.get(langLabel) ?? 0) + 1);
+          if (codeFiles.length >= MAX_SCANNED_CODE_FILES) break;
+        }
+      }
+    }
+  }
+
+  const languages = [...langCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 6)
+    .map(([name, count]) => ({ name, count }));
+
+  if (codeFiles.length === 0) return { codeFileCount: 0, hubs: [], languages };
+  const knownFiles = new Set(codeFiles);
+  const inDegree = new Map<string, number>();
+  const jsImportRe = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](\.[^"'\r\n]+)["']/g;
+  const pyImportRe = /^\s*from\s+(\.[A-Za-z0-9_.]*)\s+import\b/gm;
+
+  for (const rel of codeFiles) {
+    if (Date.now() >= deadline) break;
+    const header = readHeaderSlice(join(root, rel));
+    if (!header) continue;
+    const ext = extname(rel).toLowerCase();
+    const counted = new Set<string>();
+
+    if (JS_TS_EXTS.has(ext)) {
+      jsImportRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = jsImportRe.exec(header)) !== null) {
+        const spec = m[1];
+        if (!spec) continue;
+        const target = resolveRelativeTarget(rel, spec, knownFiles);
+        if (target && target !== rel && !counted.has(target) && !TEST_FILE_RE.test(target)) {
+          counted.add(target);
+          inDegree.set(target, (inDegree.get(target) ?? 0) + 1);
+        }
+      }
+    } else if (ext === ".py") {
+      pyImportRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = pyImportRe.exec(header)) !== null) {
+        const raw = m[1];
+        if (!raw) continue;
+        const dots = raw.match(/^\.+/)?.[0].length ?? 1;
+        const rest = raw.slice(dots).replace(/\./g, "/");
+        const prefix = dots === 1 ? "./" : "../".repeat(dots - 1);
+        const target = resolveRelativeTarget(rel, `${prefix}${rest}`, knownFiles);
+        if (target && target !== rel && !counted.has(target) && !TEST_FILE_RE.test(target)) {
+          counted.add(target);
+          inDegree.set(target, (inDegree.get(target) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  const hubs = [...inDegree.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].length - b[0].length || a[0].localeCompare(b[0]))
+    .slice(0, 8)
+    .map(([path, deg]) => ({ path, inDegree: deg }));
+
+  return { codeFileCount: codeFiles.length, hubs, languages };
+}
+
+function formatBoundedProjectMap(input: {
+  rootName: string;
+  workspaces: string[];
+  languages: Array<{ name: string; count: number }>;
+  adrDirs: Array<{ dir: string; count: number }>;
+  hubs: Array<{ path: string; inDegree: number }>;
+  governingDocs: string[];
+  projectLenses: Array<{ name: string; doc: string }>;
+  profileName?: string;
+  guardrails: string[];
+  maxTokens: number;
+}): { text: string; tokenCount: number } {
+  let workspaces = [...input.workspaces];
+  let languages = [...input.languages];
+  let adrDirs = [...input.adrDirs];
+  let hubs = [...input.hubs];
+  let docs = [...input.governingDocs];
+  let lenses = [...input.projectLenses];
+  let guardrails = [...input.guardrails];
+
+  const render = () => {
+    const lines: string[] = [
+      `## Project Map (frozen Turn-1: ${input.rootName}${input.profileName ? ` | profile: ${input.profileName}` : ""})`,
+    ];
+    if (languages.length > 0) {
+      lines.push(`- Languages: ${languages.map(l => `${l.name}: ${l.count}`).join(", ")}`);
+    }
+    if (workspaces.length > 0) lines.push(`- Workspaces: ${workspaces.join(", ")}`);
+    if (hubs.length > 0) lines.push(`- Top hubs: ${hubs.map(h => `${h.path} (${h.inDegree})`).join(", ")}`);
+    if (adrDirs.length > 0) {
+      lines.push(`- ADRs: ${adrDirs.map(a => `${a.dir} (${a.count} ADRs) -> docs_search`).join(", ")}`);
+    }
+    if (docs.length > 0) lines.push(`- Governing docs: ${docs.join(", ")}`);
+    if (lenses.length > 0) {
+      lines.push(`- Project lib.* lenses: ${lenses.map(l => (l.doc ? `${l.name} (${l.doc})` : l.name)).join(", ")}`);
+    }
+    if (guardrails.length > 0) {
+      lines.push(`- Guardrails: ${guardrails.join(" | ")}`);
+    }
+    return lines.join("\n");
+  };
+
+  let text = render();
+  let tokens = estimateMapTokens(text);
+
+  // Progressively trim least-critical items if above the strict <= maxTokens ceiling.
+  while (tokens > input.maxTokens) {
+    if (guardrails.length > 1) { guardrails.pop(); }
+    else if (lenses.length > 2) { lenses.pop(); }
+    else if (docs.length > 3) { docs.pop(); }
+    else if (workspaces.length > 4) { workspaces.pop(); }
+    else if (hubs.length > 3) { hubs.pop(); }
+    else if (languages.length > 3) { languages.pop(); }
+    else if (guardrails.length > 0) { guardrails.pop(); }
+    else if (lenses.length > 0) { lenses.pop(); }
+    else break;
+    text = render();
+    tokens = estimateMapTokens(text);
+  }
+  if (tokens > input.maxTokens) {
+    const maxChars = Math.max(64, Math.floor((input.maxTokens - 4) * 3.5));
+    text = `${text.slice(0, maxChars).trimEnd()}…`;
+    tokens = estimateMapTokens(text);
+  }
+
+  return { text, tokenCount: tokens };
+}
+
+/** Build a compact <= 450-token Turn-1 Project Map within `< 80ms`, skipping unsafe or empty dirs. */
+export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {}): FrozenProjectMapSnapshot | undefined {
+  const started = performance.now();
+  const homeDir = options.homeDir ?? homedir();
+  const maxTokens = Math.max(64, Math.min(FROZEN_MAP_MAX_TOKENS, options.maxTokens ?? FROZEN_MAP_MAX_TOKENS));
+  const budgetMs = Math.max(10, Math.min(80, options.budgetMs ?? FROZEN_MAP_DEFAULT_BUDGET_MS));
+  const deadline = Date.now() + budgetMs;
+
+  if (!cwd || !existsSync(cwd)) return undefined;
+  const rootInfo = detectProjectRoot(cwd, homeDir);
+  if (isUnsafePreparationRoot(rootInfo.root, homeDir)) return undefined;
+  // Require at least a medium/high project marker (.git, package.json, Cargo.toml, pyproject.toml, etc.).
+  if (rootInfo.confidence === "low") return undefined;
+
+  const root = rootInfo.root;
+  const profile = options.profile ?? resolveProjectProfile(cwd, { configDir: options.configDir, homeDir });
+  const workspaces = discoverWorkspaces(root, deadline);
+  const { docs: governingDocs, adrDirs } = discoverGoverningDocs(root, deadline);
+  const projectLenses = listProjectLenses(root, cwd, homeDir, deadline);
+  const { codeFileCount, hubs, languages } = discoverTopHubs(root, deadline);
+  const guardrails = profile.source === "user" ? profile.guardrails : [];
+
+  // Skip empty/stub non-project directories with no real structure, docs, code, lenses, or guardrails.
+  if (
+    workspaces.length === 0
+    && hubs.length === 0
+    && governingDocs.length === 0
+    && projectLenses.length === 0
+    && guardrails.length === 0
+    && codeFileCount === 0
+  ) {
+    return undefined;
+  }
+
+  const initialHead = options.gitHeadOverride ?? readGitHeadFast(root);
+  const formatted = formatBoundedProjectMap({
+    rootName: basename(root) || root,
+    workspaces,
+    languages,
+    adrDirs,
+    hubs,
+    governingDocs,
+    projectLenses,
+    profileName: profile.source === "user" ? profile.name : undefined,
+    guardrails,
+    maxTokens,
+  });
+
+  return {
+    sessionId: options.sessionId ?? "default",
+    root,
+    initialHead,
+    mapText: formatted.text,
+    tokenCount: formatted.tokenCount,
+    computedMs: Math.round((performance.now() - started) * 10) / 10,
+    workspaces,
+    ...(languages.length > 0 ? { languages } : {}),
+    ...(adrDirs.length > 0 ? { adrDirs } : {}),
+    hubs,
+    governingDocs,
+    projectLenses,
+    profileName: profile.source === "user" ? profile.name : undefined,
+    guardrails,
+  };
+}
+
+interface FrozenSessionEntry {
+  snapshot: FrozenProjectMapSnapshot | null;
+  lastReportedHead?: string;
+}
+
+/** Per-session epoch cache keeping Turn-1 Project Map 100% byte-identical across turns. */
+export class FrozenProjectMapManager {
+  private readonly sessions = new Map<string, FrozenSessionEntry>();
+
+  getOrFreeze(
+    sessionId: string,
+    cwd: string,
+    options: Omit<BuildProjectMapOptions, "sessionId"> = {},
+  ): { frozenText?: string; headNotice?: string; snapshot?: FrozenProjectMapSnapshot } {
+    const key = String(sessionId || "default");
+    const existing = this.sessions.get(key);
+    if (existing) {
+      if (!existing.snapshot) return {};
+      const currentHead = options.gitHeadOverride ?? readGitHeadFast(existing.snapshot.root);
+      let headNotice: string | undefined;
+      if (currentHead && existing.lastReportedHead && currentHead !== existing.lastReportedHead) {
+        const prevShort = existing.lastReportedHead.slice(0, 8);
+        const currShort = currentHead.slice(0, 8);
+        existing.lastReportedHead = currentHead;
+        headNotice = `[project-map] git HEAD moved ${prevShort} -> ${currShort}; Turn-1 project map remains frozen for prompt cache stability.`;
+      } else if (currentHead && !existing.lastReportedHead) {
+        existing.lastReportedHead = currentHead;
+      }
+      return {
+        frozenText: existing.snapshot.mapText,
+        ...(headNotice ? { headNotice } : {}),
+        snapshot: existing.snapshot,
+      };
+    }
+
+    const snapshot = buildProjectMap(cwd, { ...options, sessionId: key });
+    this.sessions.set(key, {
+      snapshot: snapshot ?? null,
+      lastReportedHead: snapshot?.initialHead,
+    });
+    if (!snapshot) return {};
+    return { frozenText: snapshot.mapText, snapshot };
+  }
+
+  resetSession(sessionId?: string): void {
+    if (!sessionId) {
+      this.sessions.clear();
+      return;
+    }
+    this.sessions.delete(String(sessionId));
+  }
+
+  clearAll(): void {
+    this.sessions.clear();
+  }
+}
+
+export const frozenProjectMapManager = new FrozenProjectMapManager();

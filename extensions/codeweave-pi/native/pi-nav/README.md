@@ -1,3 +1,4 @@
+<!--
 ---
 title: "pi-nav owned Rust navigation backend"
 description: "Status, owners, development checks, and invariants for the owned Rust navigation backend loaded by jeito codeweave-pi."
@@ -10,6 +11,7 @@ audience: contributor
 code: [src/walk.rs, src/output.rs, src/ops/, src/dispatch.rs, src/napi.rs, src/mcp/]
 related: [ARCHITECTURE.md, UPSTREAM.md, AGENTS.md, ../../docs/upstream/pi-nav-native-contracts.md]
 ---
+-->
 
 # pi-nav
 

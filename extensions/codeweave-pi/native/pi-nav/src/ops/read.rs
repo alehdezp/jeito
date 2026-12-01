@@ -265,6 +265,28 @@ fn markdown_structure_output(
     let content = std::str::from_utf8(&bytes).map_err(|_| "Markdown file is not valid UTF-8")?;
     let mut data = markdown_projection(args, &relative_path(&path, root), content)?;
     data["files"][0]["sourceHash"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+    if args.get("includeLinks").and_then(Value::as_bool).unwrap_or(false) {
+        // The generic budget fitter can remove entries from any array without
+        // updating linkCompleteness. Fit link facts here, or refuse oversized
+        // section metadata rather than report an apparently complete link set.
+        let limit = crate::budget::DEFAULT_BUDGET as usize * 4;
+        loop {
+            let output = ToolOutput::complete("pi_nav_read", String::new(), data.clone(), 1, 1);
+            if output.structured.to_string().len() <= limit { return Ok(output); }
+            if data["files"][0]["links"].as_array_mut().is_some_and(|links| links.pop().is_some()) {
+                let completeness = &mut data["files"][0]["linkCompleteness"];
+                completeness["complete"] = json!(false);
+                let omitted = completeness["omittedAtLeast"].as_u64().unwrap_or(0);
+                completeness["omittedAtLeast"] = json!(omitted + 1);
+                let limitations = completeness["limitations"].as_array_mut().expect("link limitations array");
+                if !limitations.iter().any(|value| value == "response_budget_cap") {
+                    limitations.push(json!("response_budget_cap"));
+                }
+            } else {
+                return Err("Markdown link projection exceeds response budget even without links; narrow sections".into());
+            }
+        }
+    }
     Ok(ToolOutput::bounded("pi_nav_read", String::new(), data, 1, 1, crate::budget::DEFAULT_BUDGET))
 }
 
@@ -307,7 +329,7 @@ pub(crate) fn markdown_projection(args: &Value, path: &str, content: &str) -> Re
         .get("includeSections")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let data = json!({
+    let mut data = json!({
         "files": [{
             "path": path,
             "totalLines": structure.total_lines,
@@ -319,6 +341,12 @@ pub(crate) fn markdown_projection(args: &Value, path: &str, content: &str) -> Re
             "sections": include_sections.then_some(&structure.sections),
         }],
     });
+    if args.get("includeLinks").and_then(Value::as_bool).unwrap_or(false) {
+        let facts = crate::read::outline::markdown::links(content)
+            .ok_or("could not parse Markdown links")?;
+        data["files"][0]["links"] = json!(facts.links);
+        data["files"][0]["linkCompleteness"] = json!(facts.completeness);
+    }
     Ok(data)
 }
 
@@ -500,7 +528,7 @@ fn selected_ranges(args: &Value, total: usize) -> Option<Vec<(usize, usize)>> {
     };
     let mut ranges = Vec::new();
     for value in raw {
-        let (start, end) = value.split_once('-')?;
+        let (start, end) = value.split_once("..").or_else(|| value.split_once('-'))?;
         let start = start.trim().parse::<usize>().ok()?;
         let end = end.trim().parse::<usize>().ok()?;
         if start == 0 || start > end {
@@ -1145,6 +1173,43 @@ mod tests {
         assert_eq!(file["owner"]["ancestors"][0]["selector"], "root#1");
         assert_eq!(file["sections"].as_array().map(Vec::len), Some(2));
         assert!(output.source_snapshots.is_empty());
+    }
+    #[test]
+    fn markdown_link_projection_is_opt_in_and_source_only() {
+        let content = "# Intro\r\nα [link](../src/core/markdown-frontmatter.ts)\r\n";
+        let ordinary = markdown_projection(&serde_json::json!({}), "docs/management.md", content).unwrap();
+        let file = &ordinary["files"][0];
+        assert!(file.get("links").is_none());
+        assert!(file.get("linkCompleteness").is_none());
+        let included = markdown_projection(&serde_json::json!({ "includeLinks": true }), "docs/management.md", content).unwrap();
+        let file = &included["files"][0];
+        assert_eq!(file["links"][0]["destination"], "../src/core/markdown-frontmatter.ts");
+        assert_eq!(file["links"][0]["startByte"], content.find("[link]").unwrap());
+        assert_eq!(file["links"][0]["startLine"], 2);
+        assert_eq!(file["linkCompleteness"]["complete"], true);
+        assert_eq!(file["linkCompleteness"]["omittedAtLeast"], 0);
+        assert_eq!(file["sections"], ordinary["files"][0]["sections"]);
+    }
+
+    #[test]
+    fn private_markdown_link_budget_keeps_omission_explicit() {
+        let root = tempfile::tempdir().unwrap();
+        let content = format!("# Links\n{}", format!("[x]({}) ", "a".repeat(900)).repeat(140));
+        std::fs::write(root.path().join("links.md"), &content).unwrap();
+        let native = crate::dispatch::NativeSession::new(root.path(), false).unwrap();
+        let context = crate::dispatch::OperationContext::for_session(
+            &native, crate::dispatch::ReadFormat::Plain, true,
+        );
+        let args = serde_json::json!({ "root": root.path(), "path": "links.md", "markdownStructure": true, "includeLinks": true });
+        let output = tool_read_output(&args, &native.cache, &native.session, false, &context).unwrap();
+        let file = &output.structured["data"]["files"][0];
+        assert!(file["links"].as_array().unwrap().len() < 140);
+        assert_eq!(file["linkCompleteness"]["complete"], false);
+        assert!(file["linkCompleteness"]["omittedAtLeast"].as_u64().unwrap() > 0);
+        assert!(file["linkCompleteness"]["limitations"].as_array().unwrap().iter()
+            .any(|value| value == "response_budget_cap"));
+        assert_eq!(file["sourceHash"], format!("{:x}", Sha256::digest(content.as_bytes())));
+        assert!(output.structured.to_string().len() <= crate::budget::DEFAULT_BUDGET as usize * 4);
     }
 
     #[test]

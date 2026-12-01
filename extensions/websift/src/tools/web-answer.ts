@@ -8,6 +8,8 @@ import { formatAnswer } from "../output.ts";
 import { AdapterRegistry } from "../registry.ts";
 import { runWithFallback } from "../routing.ts";
 import type { AnswerIntent, AnswerResult, Attempt, FailureClass, ToolDetails } from "../types.ts";
+import { ANSWER_OUTPUT_SCHEMA, structuredAnswerError, structuredAnswerSuccess } from "../structured-output.ts";
+import { normalizeWebAnswerArgs } from "../core/intent-normalizer.ts";
 
 const DEFAULT_ANSWER_PROVIDER = "exa";
 
@@ -21,17 +23,24 @@ export function registerWebAnswer(pi: ExtensionAPI, registry: AdapterRegistry): 
   pi.registerTool({
     name: "web_answer",
     label: "websift Answer",
-    description: "Get one quick prose take when a ranked list would slow you — low-stakes orientation, not evidence. For verified claims use `web_search` + `web_fetch` or `$mini-research`/`$research`. Pro: `web_answer({question: 'what does GCF encoding do?'})` → provisional answer + provider-citation to fetch.",
+    description: "Get a fast prose answer with provider citations when a ranked search list would slow you down. Follow citations with `web_fetch` when you need exact source verification, or use `web_search` + `web_fetch` or `$mini-research`/`$research` for multi-source synthesis. Example: `web_answer({question: 'what does GCF encoding do?'})` → answer + provider citations to fetch.",
     parameters,
+    outputSchema: ANSWER_OUTPUT_SCHEMA,
     renderShell: "self",
     renderCall: renderWebAnswerCall as any,
     renderResult: renderWebAnswerResult as any,
     promptSnippet: "Use web_answer for a quick provisional take — fetch citations before relying.",
-    promptGuidelines: [`What it is: provisional synthesis, not fetched evidence. When: you need orientation fast. For verified or comparative claims use web_search + web_fetch or $mini-research/$research. How pro calls it: one concrete question. Evidence: answer + citations are provider-citation (fetched:false, evidenceStatus: provider-citation) until you web_fetch them; fetch decisive pages before citing.`],
-    async execute(_toolCallId, params: Params, signal): Promise<{ content: [{ type: "text"; text: string }]; details: ToolDetails }> {
-      const normalized = params as Record<string, unknown>;
+    promptGuidelines: ["Prefer context7 for unresolved library API contracts, or web_lookup when discovering an existing Pi extension/agent skill. Use one concrete question for provisional orientation when it can reveal terminology, sources, or a missing relationship. Treat the prose and citations as hypotheses: read decisive sources, check exact support and applicability, and update the unresolved questions. A missing fact in the generated answer is not evidence of absence. Continue with targeted reading/search or the appropriate research depth when consequential uncertainty remains."],
+    prepareArguments(args: unknown) { return normalizeWebAnswerArgs(args) as Params; },
+    async execute(_toolCallId: string, params: Params, signal: AbortSignal | undefined): Promise<{ content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown; isError?: boolean }> {
       const config = loadConfig();
       try {
+        let normalized: Record<string, unknown>;
+        try {
+          normalized = normalizeWebAnswerArgs(params) as Record<string, unknown>;
+        } catch (error) {
+          throw new ProviderError("invalid_input", error instanceof Error ? error.message : String(error));
+        }
         const question = typeof normalized.question === "string" ? normalized.question.trim() : "";
         if (!question) throw new ProviderError("invalid_input", "question cannot be blank");
 
@@ -59,17 +68,23 @@ export function registerWebAnswer(pi: ExtensionAPI, registry: AdapterRegistry): 
             nativeResult: routed.value.nativeResult,
             ...(routed.value.reportedCostUsd !== undefined ? { reportedCostUsd: routed.value.reportedCostUsd } : {}),
           },
+          structuredContent: structuredAnswerSuccess(routed.value.answer, sources, routed.value.structuredData),
         };
       } catch (error) {
         const failure = error instanceof ProviderError ? error : new ProviderError("network", error instanceof Error ? error.message : "Answer failed");
         return failed(failure.failureClass, failure.message, (error as { attempts?: Attempt[] }).attempts ?? [], config);
       }
     },
-  });
+  } as any);
 }
 
-function failed(failureClass: FailureClass, message: string, attempts: Attempt[], config: WebConfig): { content: [{ type: "text"; text: string }]; details: ToolDetails } {
+function failed(failureClass: FailureClass, message: string, attempts: Attempt[], config: WebConfig): { content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown; isError: true } {
   const provider = attempts.at(-1)?.provider ?? DEFAULT_ANSWER_PROVIDER;
   const recovery = recoveryAdvice(new ProviderError(failureClass, message), provider, config, "answer");
-  return { content: [{ type: "text", text: `web_answer failed: ${failureClass}. ${message}\nFix: ${recovery.action}` }], details: { provider, attempts, sources: [], fallbackOccurred: false, cached: false, warnings: config.warnings, failureClass, recovery } };
+  return {
+    isError: true,
+    content: [{ type: "text", text: `web_answer failed: ${failureClass}. ${message}\nFix: ${recovery.action}` }],
+    details: { provider, attempts, sources: [], fallbackOccurred: false, cached: false, warnings: config.warnings, failureClass, recovery },
+    structuredContent: structuredAnswerError(`${failureClass}: ${message}`),
+  };
 }

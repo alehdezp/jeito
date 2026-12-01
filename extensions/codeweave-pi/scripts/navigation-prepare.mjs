@@ -8,12 +8,13 @@ import { inspectNavigation } from "./navigation-doctor.mjs";
 import { envWithNavigationProviders, FULL_STACK_NAVIGATION_AUTOMATION_CONFIG, loadNavigationAutomationConfig, mergeAutomationConfig } from "../src/core/navigation-automation-config.ts";
 import { preflightNavigationTarget } from "../src/core/navigation-preflight.ts";
 import { planNavigationSetup } from "../src/core/navigation-setup-planner.ts";
+import { projectNavigationSetupLogPath } from "../src/core/navigation-config.ts";
 import { canonicalProjectPath } from "../src/core/project-root.ts";
 import { byteLength, recordPerfEvent } from "../src/core/perf-telemetry.ts";
 import { redactJson } from "../src/core/redaction.ts";
 
 const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const VALID_BACKENDS = new Set(["qmd", "graphify"]);
+const VALID_BACKENDS = new Set(["qmd"]);
 
 export function parseArgs(argv = process.argv.slice(2)) {
   const args = { path: process.cwd(), query: undefined, trigger: undefined, dryRun: false, auto: false, guided: false, fullStack: false, startupSafe: false, startupBudgetMs: undefined, actionTimeoutMs: undefined, docsMaxFiles: undefined, json: false, config: undefined, backends: [] };
@@ -30,7 +31,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (flag === "--trigger") args.trigger = value();
     else if (flag === "--backend") {
       const backend = value();
-      if (!VALID_BACKENDS.has(backend)) throw new Error(`unknown backend: ${backend}`);
+      if (!VALID_BACKENDS.has(backend)) throw new Error(backend === "graphify" ? "Graphify is retired; no provisioning or replacement will be attempted" : `unknown backend: ${backend}`);
       args.backends.push(backend);
     } else if (flag === "--dry-run") args.dryRun = true;
     else if (flag === "--auto") args.auto = true;
@@ -66,7 +67,7 @@ export async function prepareNavigation(argv = process.argv.slice(2), options = 
   const doctor = inspectNavigation(target, { env: providerEnv });
   const installedBackends = installedBackendsFromDoctor(doctor);
   const startupSafe = args.startupSafe || (trigger === "session_start" && config.automation.autoPrepareOnSessionStart === "quick-local");
-  const requestedBackends = args.backends.length ? args.backends : trigger === "stop_refresh" ? ["graphify"] : undefined;
+  const requestedBackends = args.backends.length ? args.backends : ["qmd"];
   const plan = planNavigationSetup(preflight, config, {
     query: args.query,
     trigger,
@@ -118,9 +119,9 @@ function summarizeExecution(records) {
 }
 
 function executeAutoActions(plan, options = {}) {
-  const logPath = path.join(plan.root, ".pi", "navigation-setup.log.jsonl");
-  mkdirSync(path.dirname(logPath), { recursive: true });
   const redactionEnv = { ...process.env, ...(options.env ?? {}) };
+  const logPath = projectNavigationSetupLogPath(plan.root, redactionEnv);
+  mkdirSync(path.dirname(logPath), { recursive: true });
   const budgetMs = options.startupBudgetMs === undefined ? 20 * 60_000 : positiveNumber(options.startupBudgetMs, 0);
   const actionTimeoutMs = options.actionTimeoutMs === undefined ? 20 * 60_000 : positiveNumber(options.actionTimeoutMs, 20 * 60_000);
   const budgetStarted = Date.now();
@@ -225,6 +226,7 @@ export function shouldSkipAlreadyReadyAction(trigger, action) {
   // already reports ready. Stop-refresh deliberately re-verifies prepared lanes, and
   // QMD lifecycle work is bounded local indexing a startup or opening checkpoint is
   // expected to run, so neither is skipped here.
+  if (action.backend !== "qmd") throw new Error(`unknown or retired prepared backend: ${action.backend}`);
   if (trigger === "stop_refresh") return false;
   if ((trigger === "session_start" || trigger === "first_broad_request") && action.backend === "qmd") return false;
   return true;
@@ -235,9 +237,6 @@ function actionAlreadyReady(action, doctor, plan) {
   const lane = doctor?.lanes?.find(item => item?.name === action.lane);
   if (lane?.status !== "ready") return false;
   if (action.backend === "qmd" && action.modeName === "hybridDocs") return lane.qmd?.status === "ready" && Number(lane.qmd?.health?.needsEmbedding ?? 0) === 0;
-  if (action.backend === "graphify" && action.modeName === "deepExtract") {
-    return /deep/i.test(String(lane.mode ?? "")) && lane.semanticExtractionObserved !== false;
-  }
   return true;
 }
 
@@ -246,7 +245,6 @@ function orderedActionsForExecution(actions, plan, options = {}) {
   const priority = action => {
     if (action.policy !== "auto") return 80;
     if (action.backend === "qmd") return 10;
-    if (action.backend === "graphify") return 50;
     return 60;
   };
   return [...actions].sort((left, right) => priority(left) - priority(right));
@@ -275,10 +273,7 @@ function commandCwd(command, root) {
 
 function installedBackendsFromDoctor(doctor) {
   const tools = doctor.tools ?? {};
-  return {
-    qmd: Boolean(tools.pi_nav?.available),
-    graphify: Boolean(tools.graphify?.available),
-  };
+  return { qmd: Boolean(tools.pi_nav?.available) };
 }
 
 function preflightSummary(preflight) {
@@ -299,11 +294,7 @@ function readProjectConfig(configPath) {
 }
 
 function disabledBackendsFromProjectConfig(config) {
-  const pairs = [
-    ["qmd", "docs"],
-    ["graphify", "graph"],
-  ];
-  return pairs.filter(([, lane]) => config?.[lane]?.autoPrepare === false).map(([backend]) => backend);
+  return config?.docs?.autoPrepare === false ? ["qmd"] : [];
 }
 function actionTimeoutFor(action, options, budgetMs, actionTimeoutMs, budgetStarted) {
   const remaining = budgetMs > 0 ? Math.max(1000, Math.min(actionTimeoutMs, budgetMs - (Date.now() - budgetStarted))) : Math.max(1000, actionTimeoutMs);
@@ -320,12 +311,8 @@ function commandWithInnerTimeout(command, timeoutMs) {
 
 // REGRESSION GUARD — startup-safe means UI-safe/background, not local-only.
 // QMD changed-section embeddings may run when provider policy/credentials allow;
-// Graphify provider-backed extraction remains outside startup-safe preparation.
 function isStartupSafeAction(action, plan) {
-  if (action.backend === "qmd" && ["lexicalDocs", "hybridDocs"].includes(action.modeName) && action.policy === "auto" && isDocsStartupScope(action.scope, plan.root)) return true;
-  if (plan.scopePlan?.mode !== "auto" || plan.scopePlan?.confidence !== "high") return false;
-  if (action.backend === "graphify" && action.modeName === "update" && isConcreteNarrowScope(action.scope, plan.root)) return true;
-  return false;
+  return action.backend === "qmd" && ["lexicalDocs", "hybridDocs"].includes(action.modeName) && action.policy === "auto" && isDocsStartupScope(action.scope, plan.root);
 }
 
 function isDocsStartupScope(scope, root) {
@@ -360,7 +347,7 @@ function trim(value, limit = 8000) {
 }
 
 function helpText() {
-  return `Usage: node scripts/navigation-prepare.mjs [--path DIR] [--dry-run|--auto|--guided] [--startup-safe] [--startup-budget-ms N] [--action-timeout-ms N] [--docs-max-files N|all] [--full-stack] [--backend qmd|graphify] [--query TEXT] [--json]\n\nPlans controlled automatic setup for the two prepared backends only. Bundled pi-nav live queries require no prepare action, and code navigation comes from Core maintenance rather than this script. --dry-run is the default and never writes. --auto executes only actions classified automatic and writes .pi/navigation-setup.log.jsonl. Prepared builds are bounded to 20 minutes by default. Automatic QMD discovery defaults to 300 ranked, non-ignored files; --docs-max-files or docs.maxFiles may set a positive limit or all.`;
+  return `Usage: node scripts/navigation-prepare.mjs [--path DIR] [--dry-run|--auto|--guided] [--startup-safe] [--startup-budget-ms N] [--action-timeout-ms N] [--docs-max-files N|all] [--full-stack] [--backend qmd] [--query TEXT] [--json]\n\nPlans controlled QMD docs preparation only. Explicit graphify requests are refused as retired. Bundled pi-nav live queries require no prepare action, and code navigation comes from Core maintenance rather than this script. --dry-run is the default and never writes. --auto executes only actions classified automatic and writes setup.log.jsonl in the external project state store (~/.pi/navigation/projects/<slug>-<hash>/setup.log.jsonl) so clean target repositories stay untracked-free. Prepared builds are bounded to 20 minutes by default. Automatic QMD discovery defaults to 300 ranked, non-ignored files; --docs-max-files or docs.maxFiles may set a positive limit or all.`;
 }
 
 export function renderText(result) {
@@ -393,7 +380,7 @@ export function renderText(result) {
     }
   }
   if (result.plan.confirmationPrompt && !result.execution) lines.push("", result.plan.confirmationPrompt);
-  if (result.execution) lines.push(`Audit log: ${result.execution[0]?.auditLog ?? path.join(result.root, ".pi", "navigation-setup.log.jsonl")}`);
+  if (result.execution) lines.push(`Audit log: ${result.execution[0]?.auditLog ?? projectNavigationSetupLogPath(result.root)}`);
   return lines.join("\n");
 }
 

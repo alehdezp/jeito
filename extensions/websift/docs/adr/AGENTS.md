@@ -71,7 +71,7 @@ decision_status: proposed | accepted | superseded | rejected
 confidence: idea | inferred | user-stated | evidence-backed | confirmed
 evidence_grade: none | lead | mixed | verified
 implementation_status: not-applicable | planned | in-progress | implemented | validated | deferred
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "one explicit decision boundary"
 audience: mixed | contributor
 parent: docs/adr/<numbered-folder>/README.md   # children only

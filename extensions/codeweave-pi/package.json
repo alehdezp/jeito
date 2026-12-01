@@ -5,11 +5,8 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "postinstall": "node scripts/pi-nav-build.mjs check-core --json && node scripts/qmd-model-provision.mjs",
-    "nav:provision": "node scripts/pi-nav-build.mjs check-core --json && node scripts/qmd-model-provision.mjs",
-    "nav:provision:legacy": "node scripts/navigation-provision.mjs",
-    "qmd:model-provision": "node scripts/qmd-model-provision.mjs",
-    "qmd:runtime-smoke": "node scripts/qmd-local-runtime-smoke.mjs",
+    "postinstall": "node scripts/pi-nav-build.mjs check --json",
+    "nav:provision": "node scripts/pi-nav-build.mjs check-core --json",
     "nav:doctor": "node scripts/navigation-doctor.mjs",
     "nav:init": "node scripts/navigation-doctor.mjs init --write",
     "nav:freshen": "node scripts/navigation-freshen.mjs",
@@ -32,9 +29,8 @@
     "pi-nav:build": "node scripts/pi-nav-build.mjs build",
     "pi-nav:check": "node scripts/pi-nav-build.mjs check",
     "pi-nav:package": "node scripts/pi-nav-build.mjs package",
+    "release:local": "node scripts/local-release.mjs",
     "validate:inner": "node scripts/validate-release.mjs inner",
-    "validate:qmd": "node scripts/validate-release.mjs qmd",
-    "validate:qmd:linux": "node scripts/validate-qmd-container.mjs",
     "validate:checkpoint": "node scripts/validate-release.mjs checkpoint",
     "validate:release": "node scripts/validate-release.mjs release",
     "test:nav-cmux": "node scripts/navigation-cmux-onboarding-smoke.mjs --json"
@@ -48,47 +44,33 @@
     ]
   },
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22.19.0 <23 || >=24"
   },
   "napi": {
     "binaryName": "pi_nav"
   },
   "dependencies": {
-    "@earendil-works/pi-tui": "0.82.1",
-    "@lumis-sh/wasm-go": "0.26.1",
-    "@lumis-sh/wasm-java": "0.26.1",
-    "@lumis-sh/wasm-javascript": "0.26.2",
-    "@lumis-sh/wasm-kotlin": "0.26.3",
-    "@lumis-sh/wasm-markdown": "0.26.1",
-    "@lumis-sh/wasm-python": "0.26.1",
-    "@lumis-sh/wasm-rust": "0.26.3",
-    "@lumis-sh/wasm-tsx": "0.26.1",
-    "@lumis-sh/wasm-typescript": "0.26.1",
-    "better-sqlite3": "12.10.0",
     "diff": "9.0.0",
-    "fast-glob": "3.3.3",
     "js-tiktoken": "1.0.21",
-    "node-llama-cpp": "3.18.1",
-    "pi-lens": "3.8.70",
-    "picomatch": "4.0.4",
-    "sqlite-vec": "0.1.9",
-    "web-tree-sitter": "0.26.10",
     "yaml": "2.9.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.82.1"
+    "@earendil-works/pi-coding-agent": ">=0.82.1",
+    "@earendil-works/pi-tui": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
       "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
     }
   },
   "devDependencies": {
+    "@earendil-works/pi-tui": "0.82.1",
     "@napi-rs/cli": "3.7.0",
-    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.13.3",
-    "esbuild": "0.28.1",
-    "jsonc-parser": "3.3.1"
+    "typescript": "5.9.3"
   },
   "description": "Opinionated project evidence, prepared semantic navigation, live source authority, mutation, change review, and diagnostics for Pi."
 }

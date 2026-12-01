@@ -21,6 +21,7 @@ export interface WebConfig {
 }
 
 const DEFAULT_ENV: Record<string, string> = {
+  tinyfish: "TINYFISH_API_KEY",
   serper: "SERPER_API_KEY",
   exa: "EXA_API_KEY",
   tavily: "TAVILY_API_KEY",
@@ -32,12 +33,13 @@ const DEFAULT_ENV: Record<string, string> = {
 
 export const DEFAULT_CONFIG: WebConfig = {
   providers: {
+    tinyfish: { enabled: true },
     serper: { enabled: true }, exa: { enabled: true }, tavily: { enabled: true },
     linkup: { enabled: true }, xsearch: { enabled: true }, context7: { enabled: true },
     skillsmp: { enabled: true }, "pi-packages": { enabled: true }, webclaw: { enabled: true },
   },
   priority: {
-    search: ["serper", "exa", "tavily", "linkup", "xsearch"],
+    search: ["tinyfish", "exa", "tavily", "linkup", "xsearch"],
     fetch: ["webclaw", "tavily"],
     answer: ["exa", "linkup"],
     lookup: ["context7", "skillsmp", "pi-packages"],

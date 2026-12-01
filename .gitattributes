@@ -1,5 +1,0 @@
-# Exclude vendored/generated tree-sitter grammars from GitHub Linguist stats
-extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/* linguist-vendored
-extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/*/* linguist-vendored
-extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/*/*/* linguist-vendored
-extensions/codeweave-pi/native/analysis/codegraph-kernel/grammars/** linguist-vendored linguist-generated=true

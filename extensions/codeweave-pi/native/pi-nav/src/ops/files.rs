@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::path::PathBuf;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -12,7 +13,51 @@ use super::resolve_scope;
 // A safety bound for retained metadata before filtering/sorting. It is not a
 // latency target; reaching it returns honest candidate-cap incompleteness.
 const MAX_FIND_WALK_ENTRIES: usize = 100_000;
+// Native N-API structured census ceiling (8 MiB holds 100k+ relative paths in RAM).
+const MAX_CORPUS_CENSUS_BYTES: usize = 8 * 1024 * 1024;
 
+fn is_binary_or_heavy_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "7z" | "a" | "avi" | "avif" | "bin" | "bmp" | "bz2" | "class" | "db" | "dll" | "dmg"
+            | "doc" | "docx" | "dylib" | "eot" | "exe" | "gif" | "gz" | "heic" | "ico" | "jar"
+            | "jpeg" | "jpg" | "mov" | "mp3" | "mp4" | "o" | "otf" | "pdf" | "png" | "p12"
+            | "pfx" | "ppt" | "pptx" | "pyc" | "rar" | "rlib" | "sqlite" | "sqlite3" | "so"
+            | "tar" | "tgz" | "ttf" | "wasm" | "webm" | "webp" | "woff" | "woff2" | "xls"
+            | "xlsx" | "xz" | "zip" | "zst"
+    )
+}
+
+fn sample_looks_binary(sample: &[u8]) -> bool {
+    if sample.is_empty() {
+        return false;
+    }
+    if memchr::memchr(0, sample).is_some() {
+        return true;
+    }
+    let mut suspicious = 0usize;
+    for &byte in sample {
+        if byte < 7 || (byte > 13 && byte < 32) {
+            suspicious += 1;
+        }
+    }
+    (suspicious as f64) / (sample.len() as f64) > 0.08
+}
+
+fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
 #[cfg(test)]
 pub(crate) fn tool_files(
     args: &Value,
@@ -56,7 +101,8 @@ pub(crate) fn tool_files_output(
     let pattern_info: Vec<_> = matchers.iter().map(FileMatcher::info).collect();
     #[cfg(test)]
     TEST_WALK_INVOCATIONS.with(|count| count.set(count.get() + 1));
-    let report = crate::walk::walk(
+    let hard_excluded = load_scope_excluded_prefixes(&scope, root, args);
+    let report = crate::walk::walk_with_hard_excludes(
         &scope,
         &crate::walk::WalkOptions {
             visibility,
@@ -68,6 +114,7 @@ pub(crate) fn tool_files_output(
             cancelled: context.map(|value| value.cancelled.clone()),
             candidate_cap: Some(MAX_FIND_WALK_ENTRIES),
         },
+        &hard_excluded,
     )?;
     let policy = report.policy.clone();
     let mut complete_scan = report.complete;
@@ -114,11 +161,19 @@ pub(crate) fn tool_files_output(
     } else {
         "project · no project ignore file"
     };
-    let _ = writeln!(
-        output,
-        "Filter: {filter_label} · {} excluded",
-        policy.excluded
-    );
+    if policy.scope_excluded > 0 {
+        let _ = writeln!(
+            output,
+            "Filter: {filter_label} · {} excluded ({} excluded by scope.exclude)",
+            policy.excluded, policy.scope_excluded
+        );
+    } else {
+        let _ = writeln!(
+            output,
+            "Filter: {filter_label} · {} excluded",
+            policy.excluded
+        );
+    }
     let mut metadata_entries = Vec::new();
     for (entry, matched) in entries {
         if let Some(reason) = context_stop_reason(context) {
@@ -209,6 +264,20 @@ fn corpus_census(
             .filter(|value| (1..=MAX_FIND_WALK_ENTRIES).contains(value))
             .ok_or("maxEntries must be an integer in 1..=100000")?,
     };
+    // Private opt-in census: only owner-relative directory branches are walked.
+    // Reject malformed requests instead of silently treating them as whole-root.
+    let scopes = args.get("corpusScopes").map(|value| -> Result<Vec<String>, String> {
+        let values = value.as_array().ok_or("corpusScopes must be a nonempty array")?;
+        if values.is_empty() || value.to_string().len() > 128 * 1024 { return Err("invalid corpusScopes bounds".into()); }
+        values.iter().map(|value| {
+            let relative = value.as_str().ok_or("invalid corpus scope")?;
+            if relative.is_empty() || relative.contains(['\\', '\0']) || relative.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+                || Path::new(relative).is_absolute() || Path::new(relative).components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+                return Err("corpus scopes must be normalized owner-relative directories".into());
+            }
+            Ok(relative.to_owned())
+        }).collect()
+    }).transpose()?;
     let options = crate::walk::WalkOptions {
         visibility,
         policy_root: Some(root.clone()),
@@ -217,8 +286,11 @@ fn corpus_census(
         candidate_cap: Some(cap),
         ..crate::walk::WalkOptions::default()
     };
-    let report = if visibility == crate::walk::Visibility::All {
-        crate::walk::walk(&root, &options)?
+    let report = if let Some(scopes) = &scopes {
+        let paths = scopes.iter().map(|scope| root.join(scope)).collect::<Vec<_>>();
+        crate::walk::walk_scoped_census(&root, &paths, &options, &policy)?
+    } else if visibility == crate::walk::Visibility::All {
+        crate::walk::walk_all_corpus(&root, &options, &policy)?
     } else {
         crate::walk::walk_corpus(&root, &options, &policy)?
     };
@@ -251,8 +323,65 @@ fn corpus_census(
     files.dedup();
     directories.sort();
     directories.dedup();
+    let filter_binary = args
+        .get("filterBinary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut binary_files = 0usize;
+    if filter_binary {
+        use rayon::prelude::*;
+        use std::io::Read;
+        let checked: Result<Vec<Option<String>>, String> = files
+            .into_par_iter()
+            .map(|relative| {
+                if let Some(ctx) = context {
+                    ctx.check().map_err(|error| error.to_string())?;
+                }
+                let absolute = root.join(&relative);
+                if is_binary_or_heavy_extension(&absolute) {
+                    return Ok(None);
+                }
+                let canonical = absolute
+                    .canonicalize()
+                    .map_err(|error| format!("Corpus path changed ({relative}): {error}"))?;
+                if canonical != absolute {
+                    return Err(format!("Corpus path changed: {relative}"));
+                }
+                let mut file = open_regular_nofollow(&absolute)
+                    .map_err(|error| format!("Corpus path unreadable ({relative}): {error}"))?;
+                let meta = file
+                    .metadata()
+                    .map_err(|error| format!("Corpus path metadata failed ({relative}): {error}"))?;
+                if !meta.is_file() {
+                    return Err(format!("Corpus path is not a regular file: {relative}"));
+                }
+                let mut sample = [0u8; 8192];
+                let n = file
+                    .read(&mut sample)
+                    .map_err(|error| format!("Corpus path read failed ({relative}): {error}"))?;
+                if sample_looks_binary(&sample[..n]) {
+                    return Ok(None);
+                }
+                Ok(Some(relative))
+            })
+            .collect();
+        let checked = checked?;
+        let mut kept = Vec::with_capacity(checked.len());
+        for item in checked {
+            match item {
+                Some(path) => kept.push(path),
+                None => binary_files += 1,
+            }
+        }
+        files = kept;
+    }
     let count = files.len();
     let mut data = json!({ "corpusPolicyVersion": 1, "root": root, "files": files, "directories": directories, "visited": report.visited });
+    if filter_binary {
+        data["binaryFiltered"] = json!(true);
+        data["binaryFiles"] = json!(binary_files);
+    }
+    if let Some(scopes) = scopes { data["corpusScopes"] = json!(scopes); }
     if visibility == crate::walk::Visibility::All {
         data["corpusVisibility"] = json!("all");
     }
@@ -263,8 +392,8 @@ fn corpus_census(
         count,
         count,
     );
-    // Stay below the existing native transport bound; do not add a second limit owner.
-    if output.structured.to_string().len() > 240 * 1024 {
+    // Stay below the native transport bound (8 MiB); do not add a second limit owner.
+    if output.structured.to_string().len() > MAX_CORPUS_CENSUS_BYTES {
         return Err(
             "corpus census exceeds native transport capacity; no admission set returned".into(),
         );
@@ -458,6 +587,79 @@ fn root_relative(path: &Path, root: Option<&Path>) -> std::path::PathBuf {
         .to_path_buf()
 }
 
+pub(crate) fn load_scope_excluded_prefixes(scope: &Path, root: Option<&Path>, args: &Value) -> Vec<PathBuf> {
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    let canonical_scope = scope.canonicalize().unwrap_or_else(|_| scope.to_path_buf());
+    let canonical_root = root.map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
+
+    // Locate nearest owning `.pi-navigation.json` (preferring owner dir between scope and root).
+    let mut owner_dir: Option<PathBuf> = None;
+    let mut cursor = Some(canonical_scope.as_path());
+    while let Some(dir) = cursor {
+        if dir.join(".pi-navigation.json").is_file() {
+            owner_dir = Some(dir.to_path_buf());
+            break;
+        }
+        if canonical_root.as_deref() == Some(dir) || dir.join(".git").exists() {
+            if dir.join(".pi-navigation.json").is_file() {
+                owner_dir = Some(dir.to_path_buf());
+            }
+            break;
+        }
+        cursor = dir.parent();
+    }
+    if owner_dir.is_none() {
+        if let Some(ref cr) = canonical_root {
+            if cr.join(".pi-navigation.json").is_file() {
+                owner_dir = Some(cr.clone());
+            }
+        }
+    }
+
+    let push_rel = |base: &Path, raw: &str, out: &mut Vec<PathBuf>| {
+        let trimmed = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.split('/').any(|s| s == "..") {
+            return;
+        }
+        let joined = base.join(&trimmed);
+        let resolved = joined.canonicalize().unwrap_or(joined);
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    };
+
+    if let Some(ref owner) = owner_dir {
+        if let Ok(raw) = std::fs::read_to_string(owner.join(".pi-navigation.json")) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = parsed
+                    .get("scope")
+                    .and_then(|s| s.get("exclude"))
+                    .and_then(Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            push_rel(owner, s, &mut prefixes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = args.get("excludedPrefixes").and_then(Value::as_array) {
+        let base = canonical_root.as_deref().unwrap_or(canonical_scope.as_path());
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_rel(base, s, &mut prefixes);
+            }
+        }
+    }
+    prefixes
+}
 fn visibility_name(visibility: crate::walk::Visibility) -> &'static str {
     match visibility {
         crate::walk::Visibility::Project => "project",
@@ -740,6 +942,40 @@ mod tests {
         for absent in ["src/child/hidden.ts", "src/git-child/hidden.ts", ".pi/navigation/state.ts"] {
             assert!(!files.contains(&absent), "widened census crossed a boundary with {absent}: {files:?}");
         }
+        // A bounded owner-root traversal visits only selected branches, while
+        // replies remain owner-relative and acknowledge the exact request.
+        let whole_low = tool_files_output(&serde_json::json!({ "root": root, "corpusPolicy": policy(),
+            "visibility": "all", "maxEntries": 4 }), None).unwrap_err();
+        assert!(whole_low.contains("corpus census incomplete"), "{whole_low}");
+        let scoped = tool_files_output(&serde_json::json!({ "root": root, "corpusPolicy": policy(),
+            "visibility": "all", "corpusScopes": ["src/sub"], "maxEntries": 4 }), None).unwrap();
+        assert_eq!(scoped.structured["data"]["corpusScopes"], serde_json::json!(["src/sub"]));
+        assert_eq!(scoped.structured["data"]["files"], serde_json::json!(["src/sub/deep.ts"]));
+        assert_eq!(scoped.structured["data"]["directories"], serde_json::json!(["", "src", "src/sub"]));
+        let scoped_capped = tool_files_output(&serde_json::json!({ "root": root, "corpusPolicy": policy(),
+            "visibility": "all", "corpusScopes": ["src/sub"], "maxEntries": 2 }), None).unwrap_err();
+        assert!(scoped_capped.contains("corpus census incomplete"), "{scoped_capped}");
+        let overlap = tool_files_output(&serde_json::json!({ "root": root, "corpusPolicy": policy(),
+            "visibility": "all", "corpusScopes": ["src/sub", "src"], "maxEntries": 1000 }), None).unwrap();
+        let members = overlap.structured["data"]["files"].as_array().unwrap();
+        assert_eq!(members.iter().filter(|value| *value == "src/sub/deep.ts").count(), 1);
+        #[cfg(unix)] {
+            // A colon inside a Unix filename is ordinary source, not a drive
+            // prefix. Whole-root and scoped admission must agree on it.
+            let colon = "src/cache:v2/entry.ts";
+            std::fs::create_dir(root.join("src/cache:v2")).unwrap();
+            std::fs::write(root.join(colon), "token\n").unwrap();
+            let whole = tool_files_output(&serde_json::json!({ "root": root, "corpusPolicy": policy(),
+                "visibility": "all", "maxEntries": 1000 }), None).unwrap();
+            assert!(whole.structured["data"]["files"].as_array().unwrap().contains(&serde_json::json!(colon)));
+            for visibility in ["all", "project"] {
+                let selected = tool_files_output(&serde_json::json!({ "root": root, "corpusPolicy": policy(),
+                    "visibility": visibility, "corpusScopes": ["src/cache:v2"], "maxEntries": 1000 }), None).unwrap();
+                assert_eq!(selected.structured["data"]["files"], serde_json::json!([colon]));
+                assert_eq!(selected.structured["data"]["directories"], serde_json::json!(["", "src", "src/cache:v2"]));
+                assert_eq!(selected.structured["data"]["corpusScopes"], serde_json::json!(["src/cache:v2"]));
+            }
+        }
         // The project default is unchanged and carries no widened acknowledgement.
         let default_census = tool_files_output(
             &serde_json::json!({ "root": root, "corpusPolicy": policy(), "maxEntries": 1000 }),
@@ -772,5 +1008,46 @@ mod tests {
         .unwrap();
         assert_eq!(linked_census.structured["data"]["files"], serde_json::json!(["target.ts"]));
         assert_eq!(linked_census.structured["data"]["directories"], serde_json::json!([""]));
+    }
+
+    #[test]
+    fn all_visibility_enforces_scope_exclude_and_reports_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("private/secrets")).unwrap();
+        std::fs::write(
+            root.join(".pi-navigation.json"),
+            r#"{"scope":{"exclude":["private"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/app.ts"), "export const ok = 1;\n").unwrap();
+        std::fs::write(root.join("private/secrets/keys.ts"), "export const secret = 1;\n").unwrap();
+
+        let out = tool_files_output(
+            &serde_json::json!({
+                "root": root,
+                "scope": ".",
+                "pattern": "*.ts",
+                "visibility": "all",
+                "sort": "path"
+            }),
+            None,
+        )
+        .unwrap();
+        let entries: Vec<&str> = out.structured["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert_eq!(entries, vec!["src/app.ts"]);
+        assert!(
+            out.text.contains("excluded by scope.exclude"),
+            "expected honest scope.exclude report: {}",
+            out.text
+        );
+        assert!(out.structured["data"]["filter"]["scopeExcluded"].as_u64().unwrap_or(0) >= 1);
     }
 }

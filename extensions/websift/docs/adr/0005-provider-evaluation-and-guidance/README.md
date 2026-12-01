@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 5 — Provider evaluation and research guidance"
 description: "Master ADR for provider contract accounting, typed multi-provider calls, provider apprenticeship, targeted comparisons, extension-owned research skills, and evidence-backed guidance rollout."
@@ -11,13 +12,14 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Provider evaluation program, child boundaries, and evidence-to-guidance lifecycle"
 audience: contributor
 parent: docs/adr/README.md
 children: [docs/adr/0005-provider-evaluation-and-guidance/0001-provider-capability-policy.md, docs/adr/0005-provider-evaluation-and-guidance/0002-provider-contract-baseline.md, docs/adr/0005-provider-evaluation-and-guidance/0003-multi-provider-search-schema.md, docs/adr/0005-provider-evaluation-and-guidance/0004-benchmark-and-selection.md, docs/adr/0005-provider-evaluation-and-guidance/0005-guidance-lifecycle.md]
 related: [docs/ROADMAP.md, docs/upstreams/README.md, docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, docs/adr/0003-engineering-stewardship/0002-maintainability-and-testing.md]
 ---
+-->
 
 # ADR 5 — Provider evaluation and research guidance
 
@@ -95,4 +97,4 @@ Revisit this master when the reviewed provider set changes, Pi's schema/runtime 
 
 This family previously lived in an incorrectly named decision-record folder. On 2026-07-28 the user corrected the artifact type to ADR and requested master/child grouping, five-level confidence, and concrete code/non-ADR relationships. The provider decisions and execution objective were preserved while authority moved to `docs/adr/0005-provider-evaluation-and-guidance/`.
 
-On 2026-07-31 `alehdezp` replaced the benchmark-first 12/48 plan with provider apprenticeship and targeted comparisons after the scaffold grew without producing practical provider guidance.
+On 2026-07-31 `apadron` replaced the benchmark-first 12/48 plan with provider apprenticeship and targeted comparisons after the scaffold grew without producing practical provider guidance.

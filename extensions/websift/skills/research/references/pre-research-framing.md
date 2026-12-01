@@ -1,74 +1,34 @@
 ---
-updated: "2026-09-23 12Z"
+updated: "2026-09-30 12Z"
 ---
-# Serious-Research Framing
+# Research framing
 
-Use this when a W3/W4 objective is not already clear from the user's request or when creating/resuming canonical research state. Do not turn an explicit `$research` request into an unnecessary approval ceremony.
+Use this when the objective is ambiguous or prior research may be reusable. [Research](../SKILL.md#frame-the-decision) owns the operating contract.
 
-## Frame the decision
+## Identify what would change the answer
 
-Capture:
+Capture the decision, requested result, hard requirements, preferences, relevant baseline, and date/version/platform. For a comparison, identify the improvement needed and unacceptable regressions.
 
-```text
-Decision supported:
-Exact target:
-Why it matters:
-Must-have requirements:
-Disqualifiers:
-Baseline and superiority dimension:
-Date/version/platform window:
-Evidence needed:
-Quality/adoption signals:
-No-winner condition:
-```
+Choose the evidence needed for the actual claims. Do not complete empty template fields just to start. Ask only when an unknown materially changes eligibility, risk, scope, or the decision; an existing proceed instruction does not need another approval round.
 
-Ask the user only when an unknown field would materially change eligibility, source lanes, risk, or the decision. If the user already supplied exact requirements and asked to proceed, that is launch approval.
+## Inspect applicable local facts
 
-## Resolve prior state
+When the question serves a project, inspect pinned versions, configuration, current plans and accepted decisions, baseline behavior, and prior evidence. External docs do not override the project's actual version or observed behavior.
 
-1. Resolve the root according to [`folder-system.md`](./folder-system.md#canonical-location-and-identity). Read its `AGENTS.md` and group/subgroup indexes if present; do not require a maintainer-local Atlas checkout.
-2. Search objectives/routes by the actual decision and hard constraints.
-3. Resume when decision and success criteria match; use a pass for another date/source round.
-4. Start a sibling only when the supported decision or boundary is materially different.
-5. Read `ACTIVE.md` first for continuation, then only currently relevant routes/evidence.
+## Reuse state when useful
 
-## Scan local context when applicable
+For substantial or resumable work, resolve the root through [folder-system](./folder-system.md#canonical-location-and-identity) and search by decision and constraints. Resume an objective when its decision and success criteria match. A new date or provider is not a new objective.
 
-Before external search, inspect first-party facts that constrain eligibility:
+Read `ACTIVE.md` first, then relevant routes/evidence. Keep only useful restart state: the current answer, consequential unresolved questions, next action, and blockers. The folder owner defines file roles; do not create empty parallel ledgers.
 
-- pinned versions, manifests, current configuration;
-- project plans/status/architecture and explicit permissions;
-- prior accepted/rejected routes;
-- known baselines and current local behavior;
-- previous research freshness and evidence debt.
+## Start with a consequential question
 
-Local context constrains applicability; it does not prove external semantics that belong to current official/upstream sources.
+Choose the uncertainty whose resolution would most affect the next decision. Identify a likely source and construct the first call for it. Supporting references are read when their mechanics are needed, without a mandatory loaded-reference receipt.
 
-## Write launch state
+Avoid:
 
-Keep it compact:
-
-- `OBJECTIVE.md`: contract and drift warnings;
-- `ACTIVE.md`: current state, loaded-reference receipt, next actions, blockers;
-- `ROUTES.md`: initial lanes plus known false-positive classes;
-- `FINDINGS.md`/`EVIDENCE.md`: only verified framing facts worth preserving.
-
-## Preflight completion
-
-Launch when:
-
-- hard requirements are distinguishable from preferences/signals;
-- no critical user clarification remains;
-- the relevant mandatory references were read and receipt recorded;
-- each initial lane tests a named requirement;
-- the first query includes decisive positive discriminators and known exclusions;
-- the no-winner/stop condition is explicit.
-
-## Failure modes
-
-- Asking approval again after an explicit proceed instruction.
-- Starting from topic keywords before eligibility is defined.
-- Treating existing research state as timeless truth.
-- Creating empty files instead of useful restart state.
-- Launching every source lane without saying which requirement it tests.
-- Quietly relaxing a hard constraint because initial searches returned no candidates.
+- silently relaxing a hard constraint after empty searches;
+- treating prior findings as timeless;
+- loading every provider or source lane;
+- turning planning into a search log;
+- declaring an answer complete while a consequential dependency remains.

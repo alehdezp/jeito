@@ -1,93 +1,30 @@
 ---
-title: "draft-lift editor and shortcut safety"
-description: "Guards against stale editor replacement, duplicate requests, recursive prompts, shortcut conflicts, and logging failures."
-tags: [draft-lift, safety, editor, shortcuts]
-created: 2026-07-26
-updated: 2026-07-26
+title: "draft-lift editor and operation safety"
+updated: 2026-09-28
 status: active
-owns: "Editor replacement, duplicate request, and shortcut safety guards"
-audience: contributor
-related: [docs/architecture.md, docs/ui-shortcuts.md]
+owns: "Editor replacement, cancellation, duplicate requests and revert"
 ---
 
 # Safety behavior
 
-`draft-lift` includes several guards to avoid accidental editor mutation, recursive requests, and terminal shortcut surprises.
-
 ## Safe editor replacement
 
-The extension captures the editor text before the async sidequest request starts.
+The operation captures the draft, session and conversation revision before awaiting credentials. A successful direct request inserts its result; comparison inserts when you accept it. Neither asks for a second confirmation. This can replace text edited while the request was pending; revert saves the actual text replaced. Only the current operation in its original session may insert. Opening comparison after changing the draft starts a new request and cancels the previous one.
 
-This protects the asynchronous side-request flow described in `extensions/draft-lift/docs/architecture.md:architecture-and-request-flow/high-level-flow#2`, where the editor may change between capture and response.
+Revert restores the exact text replaced by the accepted operation only when the current editor still equals that operation's replacement in the same session. It does not overwrite later unrelated work. Failed or cancelled operations leave the editor untouched.
 
-When the response returns, it replaces the editor only if the current editor text still matches the captured original draft. If you typed or pasted something while the request was running, replacement is skipped and the extension reports:
+## Pending operation ownership
 
-```text
-Editor changed; skipped replacement
-```
+Identical pending invocations share one request. A distinct invocation supersedes and cancels the prior operation. This replaces the former clock-based cooldown and ineffective hidden retry. After a terminal failure, invoking again is an explicit new attempt.
 
-This prevents stale async results from overwriting newer user edits.
+Comparison Esc/disposal, Pi cancellation, a model change and session shutdown cancel owned work. Only the current operation may publish or apply. A provider that ignores cancellation may continue remotely; its later result cannot affect the editor. No tool execution loop exists.
 
-## Duplicate draft cooldown
+## Recovery and private state
 
-The extension tracks recent attempts by session and draft hash. Repeating the same draft in the same session within the cooldown window is skipped.
+Completed candidates are not reused by later invocations. The accepted replacement has a guarded one-step revert. A new operation/session or reload replaces this transient state. The extension does not automatically overwrite the system clipboard.
 
-Current cooldown:
+Diagnostic failures do not fail rewriting. New directories/files use 0700/0600 modes. Diagnostics persist hashes, counts, categories and usage rather than raw content, provider error text or credentials. Existing log permissions are not changed automatically.
 
-```ts
-const RECENT_ENHANCE_COOLDOWN_MS = 10_000;
-```
+## No Ctrl+E
 
-Backlog skip reason:
-
-```text
-duplicate_draft_cooldown
-```
-
-This helps prevent accidental double-triggering and makes cache tests easier to interpret.
-
-## Recursive prompt guard
-
-The extension refuses drafts that look like the wrapper prompt used by the sidequest itself, including drafts starting with:
-
-```text
-Enhance this prompt draft using the full conversation context above.
-```
-
-or:
-
-```text
-Draft to enhance:
-```
-
-Backlog skip reason:
-
-```text
-recursive_enhancer_prompt
-```
-
-This prevents draft-lift from sidequesting its own sidequest wrapper.
-
-## No `ctrl+e`
-
-The extension does not bind `ctrl+e`.
-
-Reason: some terminals send Ctrl-E for unrelated editor/navigation actions such as Command+Right/end-of-line. Binding it caused accidental prompt enhancement.
-
-Use `ctrl+alt+e`, `ctrl+shift+e`, or `ctrl+shift+q` instead.
-
-## Logging must not break enhancement
-
-Backlog writes are wrapped in a best-effort helper. If logging fails, prompt enhancement continues.
-
-## Privacy-preserving logs
-
-The extension logs hashes/counts/metadata only. It does not write conversation text or draft text into backlog files.
-
-Runtime diagnostics live outside the installed extension:
-
-```text
-<PI_CODING_AGENT_DIR>/draft-lift/backlog.jsonl
-```
-
-Treat the backlog as private host state and delete it after cache/parity investigations.
+Ctrl+E remains available for terminal/editor navigation. Public entry points remain Ctrl+Shift+E, Ctrl+Alt+E, Ctrl+Shift+Q, Ctrl+Shift+Z and `/prompt-sidequest`.

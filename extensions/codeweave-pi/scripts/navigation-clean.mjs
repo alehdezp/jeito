@@ -1,16 +1,13 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 
-const LANES = new Set(["all", "docs", "graph", "audit", "state"]);
-const CONFIG_NAME = ".pi-navigation.json";
-const STATE_NAME = path.join(".pi", "navigation", "state.json");
-const LEGACY_STATE_NAME = path.join(".pi", "navigation-state.json");
+const LANES = new Set(["docs", "audit"]);
 const AUDIT_NAME = path.join(".pi", "navigation-setup.log.jsonl");
 
 export function parseArgs(argv = process.argv.slice(2)) {
-  const args = { path: process.cwd(), lane: "all", dryRun: false, apply: false, json: false, help: false };
+  const args = { path: process.cwd(), lane: "docs", dryRun: false, apply: false, json: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     const value = () => {
@@ -26,7 +23,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (flag === "--help" || flag === "-h") args.help = true;
     else throw new Error(`unknown argument: ${flag}`);
   }
-  if (!LANES.has(args.lane)) throw new Error(`unknown lane ${JSON.stringify(args.lane)}; allowed: ${[...LANES].join(", ")}`);
+  if (!LANES.has(args.lane)) throw new Error(`retired or unknown cleanup lane ${JSON.stringify(args.lane)}; only docs and audit are supported. Graphify stores and mixed state are never deleted.`);
   if (!args.apply) args.dryRun = true;
   if (args.apply && args.dryRun) throw new Error("choose either --dry-run or --apply, not both");
   return args;
@@ -36,8 +33,8 @@ export async function cleanNavigation(argv = process.argv.slice(2), options = {}
   const args = Array.isArray(argv) ? parseArgs(argv) : argv;
   if (args.help) return { help: true, text: helpText() };
   const root = path.resolve(args.path ?? process.cwd());
-  const lane = args.lane ?? "all";
-  if (!LANES.has(lane)) throw new Error(`unknown lane ${JSON.stringify(lane)}; allowed: ${[...LANES].join(", ")}`);
+  const lane = args.lane ?? "docs";
+  if (!LANES.has(lane)) throw new Error(`retired or unknown cleanup lane ${JSON.stringify(lane)}; only docs and audit are supported. Graphify stores and mixed state are never deleted.`);
   const mode = args.apply ? "apply" : "dry-run";
   const candidates = await ownedArtifacts(root, lane);
   const existing = [];
@@ -68,7 +65,7 @@ export async function cleanNavigation(argv = process.argv.slice(2), options = {}
     artifacts: existing.map(item => display(root, item.path)),
     recovery: {
       safe_retry: `npm run nav:clean -- --path ${JSON.stringify(root)} --lane ${lane} --dry-run --json`,
-      stop_conditions: ["artifact is not recorded in config/state/audit", "path resolves outside target root", "global/shared cache deletion is requested", "dry-run output includes an unexpected path"],
+      stop_conditions: ["path is not in the docs/audit allowlist", "path resolves outside target root", "global/shared cache deletion is requested", "dry-run output includes an unexpected path"],
     },
     mode,
     root,
@@ -81,9 +78,6 @@ export async function cleanNavigation(argv = process.argv.slice(2), options = {}
 }
 
 async function ownedArtifacts(root, lane) {
-  const config = await readJson(path.join(root, CONFIG_NAME));
-  const state = await readJson(navigationStatePath(root));
-  const audit = await readAudit(root);
   const items = [];
   const add = (item) => {
     if (!item || !inside(root, item.path)) return;
@@ -91,77 +85,10 @@ async function ownedArtifacts(root, lane) {
     if (!items.some(existing => `${existing.kind}:${existing.path}` === key)) items.push(item);
   };
 
-  if (lane === "all" || lane === "state") {
-    add(file(root, STATE_NAME, "navigation state is harness-owned"));
-    if (existsSync(path.join(root, LEGACY_STATE_NAME))) add(file(root, LEGACY_STATE_NAME, "legacy navigation state is obsolete and harness-owned"));
-  }
-  if (lane === "all" || lane === "audit") add(file(root, AUDIT_NAME, "navigation setup audit log is harness-owned"));
-  if (lane === "all" || lane === "docs") add(dir(root, path.join(".pi", "navigation", "qmd"), "QMD docs index directory is harness-owned"));
-  if (lane === "all" || lane === "graph") {
-    for (const source of [config?.graph?.graphPath, state?.indexes?.graph?.graphPath, ...auditGraphWrites(audit)]) {
-      const graphDir = graphifyDir(root, source);
-      if (graphDir) add({ lane: "graph", kind: "dir", path: graphDir, reason: `Graphify output recorded by config/state/audit: ${source}` });
-    }
-  }
+  if (lane === "docs") add({ lane: "docs", kind: "dir", path: path.join(root, ".pi", "navigation", "qmd"), reason: "QMD docs index directory is harness-owned" });
+  if (lane === "audit") add({ lane: "audit", kind: "file", path: path.join(root, AUDIT_NAME), reason: "navigation setup audit log is harness-owned" });
   return items.sort((a, b) => display(root, a.path).localeCompare(display(root, b.path)));
 }
-
-function file(root, rel, reason) {
-  return { lane: laneFor(rel), kind: "file", path: path.join(root, rel), reason };
-}
-
-function dir(root, rel, reason) {
-  return { lane: laneFor(rel), kind: "dir", path: path.join(root, rel), reason };
-}
-
-function laneFor(rel) {
-  if (rel.includes("/qmd") || rel.endsWith("qmd")) return "docs";
-  if (rel.includes("graphify")) return "graph";
-  if (rel.includes("setup.log")) return "audit";
-  return "state";
-}
-
-function graphifyDir(root, value) {
-  if (typeof value !== "string" || !value.includes("graphify-out")) return undefined;
-  const parts = value.split(/[\\/]/);
-  const index = parts.lastIndexOf("graphify-out");
-  if (index < 0) return undefined;
-  return safeJoin(root, parts.slice(0, index + 1).join(path.sep));
-}
-
-function auditGraphWrites(records) {
-  const writes = [];
-  for (const record of records) {
-    if (record?.backend !== "graphify" && record?.lane !== "graph") continue;
-    for (const item of Array.isArray(record.writes) ? record.writes : []) if (typeof item === "string" && item.includes("graphify-out")) writes.push(item);
-    for (const item of Array.isArray(record.command) ? record.command : []) if (typeof item === "string" && item.includes("graphify-out")) writes.push(item);
-  }
-  return writes;
-}
-
-async function readAudit(root) {
-  const text = await readFile(path.join(root, AUDIT_NAME), "utf8").catch(() => "");
-  const records = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try { records.push(JSON.parse(line)); } catch {}
-  }
-  return records;
-}
-
-async function readJson(file) {
-  try { return JSON.parse(await readFile(file, "utf8")); } catch { return undefined; }
-}
-
-function navigationStatePath(root) {
-  return path.join(root, STATE_NAME);
-}
-
-function safeJoin(root, rel) {
-  const resolved = path.resolve(root, rel);
-  return inside(root, resolved) ? resolved : undefined;
-}
-
 function inside(root, target) {
   const rel = path.relative(root, target);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -183,7 +110,7 @@ function nextActions({ mode, lane, existing, errors }) {
 }
 
 function helpText() {
-  return `Usage: node scripts/navigation-clean.mjs [--path DIR] [--lane all|docs|graph|audit|state] [--dry-run|--apply] [--json]\n\nRemoves only project-local navigation artifacts owned by this harness. Dry-run is the default. Shared/global caches, Core stores and retired code stores are never removed.`;
+  return `Usage: node scripts/navigation-clean.mjs [--path DIR] [--lane docs|audit] [--dry-run|--apply] [--json]\n\nOnly QMD docs and audit artifacts are eligible. Graphify stores and mixed navigation state, including via --lane all, are preserved.`;
 }
 
 function renderText(result) {

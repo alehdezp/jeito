@@ -16,9 +16,10 @@ First-party jeito code and documentation are licensed under [`LICENSE`](LICENSE)
 
 | Extension | License or notice owner |
 |---|---|
-| codeweave-pi | [`LICENSE`](extensions/codeweave-pi/LICENSE), [`THIRD_PARTY_NOTICES.md`](extensions/codeweave-pi/THIRD_PARTY_NOTICES.md), and backend-local license/provenance files |
+| Blocklist | [`LICENSE`](extensions/blocklist/LICENSE) |
+| codeweave-pi | [`LICENSE`](extensions/codeweave-pi/LICENSE), [`THIRD_PARTY_NOTICES.md`](extensions/codeweave-pi/THIRD_PARTY_NOTICES.md), and `pi-nav` / CodeGraph-derived Core provenance files (QMD and `pi-lens` removed in V5) |
 | Context Diagnostics | [`LICENSE`](extensions/context-diagnostics/LICENSE) |
-| FFF Search | [`LICENSE`](extensions/fff-search/LICENSE), with upstream lineage in its README |
+| FFF Search | [`LICENSE`](extensions/fff-search/LICENSE), with upstream `ShpetimA/pi-fff` / `fff.nvim` lineage in its README |
 | guidepin | [`LICENSE`](extensions/guidepin/LICENSE) and [`THIRD_PARTY_NOTICES.md`](extensions/guidepin/THIRD_PARTY_NOTICES.md) for adapted `pi-blackhole` accounting |
 | draft-lift | [`LICENSE`](extensions/draft-lift/LICENSE) |
 | Shell | [`LICENSE`](extensions/shell/LICENSE), [`THIRD_PARTY_NOTICES.md`](extensions/shell/THIRD_PARTY_NOTICES.md), and bundled LeanCTX notices under `extensions/shell/LICENSES/` |

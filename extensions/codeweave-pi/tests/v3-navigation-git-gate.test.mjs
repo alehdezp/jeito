@@ -57,11 +57,62 @@ test("a Git marker at home cannot admit home or swallow a nearer bounded package
   await mkdir(pkg, { recursive: true });
   git(home, "init", "--quiet");
   await writeFile(join(pkg, "package.json"), "{}");
+  const nested = join(pkg, "src");
+  await mkdir(nested);
+  const detected = detectProjectRoot(nested, home);
+  assert.equal(detected.root, pkg, "live discovery must retain the nearer package before admission");
+  assert.equal(detected.confidence, "medium");
   assert.equal((await resolvePreparationRoot(home, { home })).allowed, false);
   assert.equal((await resolvePreparationRoot(base, { home })).allowed, false);
-  const admitted = await resolvePreparationRoot(pkg, { home });
+  const admitted = await resolvePreparationRoot(detected.root, { home });
   assert.equal(admitted.allowed, true);
-  assert.equal(admitted.root, pkg);
+  assert.equal(admitted.root, detected.root);
+});
+
+test("home Git recovery does not promote dependency or cache manifests", async t => {
+  const base = await fixture(t);
+  const home = join(base, "home");
+  const project = join(home, "project");
+  await mkdir(project, { recursive: true });
+  git(home, "init", "--quiet");
+  await writeFile(join(project, "package.json"), "{}");
+  for (const segment of ["node_modules", ".cache", ".pi"]) {
+    const dependency = join(project, segment, "package");
+    await mkdir(dependency, { recursive: true });
+    await writeFile(join(dependency, "package.json"), "{}");
+    assert.equal(detectProjectRoot(dependency, home).root, home);
+    assert.equal((await resolvePreparationRoot(dependency, { home })).allowed, false);
+  }
+});
+
+test("an excluded ancestor needs an explicit project boundary rather than automatic manifest promotion", async t => {
+  const base = await fixture(t);
+  const home = join(base, "home");
+  const project = join(home, "archive", "myapp");
+  await mkdir(project, { recursive: true });
+  git(home, "init", "--quiet");
+  await writeFile(join(project, "package.json"), "{}");
+  assert.equal((await resolvePreparationRoot(project, { home })).allowed, false);
+  await writeFile(join(project, ".pi-navigation.json"), "{}");
+  const admitted = await resolvePreparationRoot(project, { home });
+  assert.equal(admitted.allowed, true);
+  assert.equal(admitted.root, project, "explicit project selection disambiguates an otherwise excluded folder");
+});
+
+test("an explicit encompassing configuration is not bypassed by manifest recovery", async t => {
+  const base = await fixture(t);
+  const home = join(base, "home");
+  const pkg = join(home, "project");
+  await mkdir(pkg, { recursive: true });
+  git(home, "init", "--quiet");
+  await writeFile(join(pkg, "package.json"), "{}");
+  for (const config of [{}, { automation: { allowAutoPrepare: false } }]) {
+    await writeFile(join(home, ".pi-navigation.json"), JSON.stringify(config));
+    assert.equal(detectProjectRoot(pkg, home).root, home);
+    const admitted = await resolvePreparationRoot(pkg, { home });
+    assert.equal(admitted.allowed, false, "an unsafe explicit boundary requires selection, not silent narrowing");
+    assert.equal(admitted.root, home);
+  }
 });
 
 test("invalid Git identity, invalid config and unavailable paths cannot authorize preparation", async t => {

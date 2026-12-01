@@ -21,7 +21,7 @@
     ]
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.84.2"
+    "@earendil-works/pi-coding-agent": ">=1.5.0"
   },
   "dependencies": {
     "typebox": "^1.1.24",
@@ -33,19 +33,20 @@
     "typescript": "^5.7.3"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck extensions/index.ts",
-    "test": "PI_CODING_AGENT_DIR=$PWD/fixtures/test-agent tsx test-harness.ts && node --test patches/runtime-api.test.mjs",
+    "typecheck": "tsc --noEmit --allowImportingTsExtensions --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck extensions/index.ts extensions/policy.ts extensions/discovery.ts extensions/render.ts extensions/manager.ts test-harness.ts policy.test.ts",
+    "test": "PI_CODING_AGENT_DIR=$PWD/fixtures/test-agent tsx test-harness.ts && npm run test:policy",
+    "test:policy": "tsx --test policy.test.ts",
     "pack:dry": "npm pack --dry-run",
     "verify": "npm run typecheck && npm test && npm run pack:dry"
   },
   "files": [
-    "extensions/index.ts",
-    "patches/*.mjs",
+    "extensions/*.ts",
     "fixtures/test-agent/tool.yaml",
     "docs/**/*.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
-    "test-harness.ts"
+    "test-harness.ts",
+    "policy.test.ts"
   ]
 }

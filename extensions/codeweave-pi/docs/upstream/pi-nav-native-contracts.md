@@ -1,11 +1,11 @@
 ---
 title: "pi-nav native runtime contracts digest"
-description: "Source-backed digest of napi-rs, Node, Rust/Cargo, npm staging, Apple signing, and Pi-package contracts relied on by the pi-nav N-API bridge and release lifecycle."
+description: "Source-backed digest of traversal, napi-rs, Node, Rust/Cargo, npm staging, Apple signing, and Pi-package contracts relied on by pi-nav."
 tags: [jeito-codeweave-pi, upstream, pi-nav, napi, release-lifecycle, evidence-digest]
 created: 2026-07-13
-updated: 2026-09-21
+updated: "2026-10-04 22Z"
 status: active
-owns: "Source-backed napi-rs, Node, npm, Apple, and Pi-package contracts for pi-nav"
+owns: "Source-backed traversal, napi-rs, Node, npm, Apple, and Pi-package contracts for pi-nav"
 audience: contributor
 related: [README.md, ../../native/pi-nav/UPSTREAM.md, ../../native/pi-nav/ARCHITECTURE.md]
 ---
@@ -22,6 +22,14 @@ For each relied-on contract, keep five facts together: pinned source/version, co
 - Imported-code provenance and upstream synchronization belong in `native/pi-nav/UPSTREAM.md`.
 - Contributor reading order and commands belong in `native/pi-nav/AGENTS.md`.
 - User install/repair behavior belongs in canonical root README/setup docs.
+
+## Scoped traversal ordering
+
+- Locked sources: `ignore` 0.4.27 and `walkdir` 2.5.0 in `native/pi-nav/Cargo.lock`; inspected crate owners are `ignore::walk::Worker::generate_work`, `Worker::run_one`, `DirEntryRaw::from_entry`, and `walkdir::IntoIter::handle_entry`. Upstream source routes: [ignore](https://docs.rs/crate/ignore/0.4.27/source/src/walk.rs), [walkdir](https://docs.rs/crate/walkdir/2.5.0/source/src/lib.rs).
+- Contract: sequential traversal can check a directory's device and open it before `filter_entry`. The worker path applies that predicate before queuing directory work and device checks; visitor `WalkState::Skip` is too late because `run_one` has already opened the directory. `DirEntry::file_type()` still precedes the predicate, so this does not establish zero rejected-entry metadata access on every filesystem/platform.
+- Applied in: `native/pi-nav/src/walk.rs::builder_with_policy` rejects unrelated lexical branches before its own filesystem calls; `walk_inner` uses one worker only when scopes are present. [Architecture](../../native/pi-nav/ARCHITECTURE.md#scoped-census-preserves-owner-policy) owns the retained owner-root semantics and common collector.
+- Proved by: Darwin `walk::tests::scoped_census_confines_filesystem_work` reproduces the old refusal under real metadata denial and checks successful out-of-scope isolation versus in-scope refusal, through both walker and native census output; it also checks scoped cap/cancellation/deadline incompleteness. `corpus_layers_preserve_precedence_git_and_hard_boundaries` and `ops::files::tests` cover owner policy and admission consumers. These are local native tests, not installed SDK or universal filesystem proof.
+- Revalidate when: either locked dependency changes, the walker mode/predicate/visitor changes, or a different filesystem/platform is claimed.
 
 ## N-API task and value boundary
 

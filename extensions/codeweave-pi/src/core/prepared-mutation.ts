@@ -1,8 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, type Stats } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
+import { join } from "node:path";
 
-import { graphLaneMaintenanceProblems } from "./navigation-config.ts";
-import { canonicalProjectPath, detectProjectRoot } from "./project-root.ts";
+import { canonicalProjectPath } from "./project-root.ts";
 
 // Process-local candidate choice only. Keeping the selection after stop prevents
 // a queued shutdown/refresh callback from resuming prepared work.
@@ -79,50 +78,4 @@ export function selectCandidateCodeOwner(root: string): void {
   // Validate before reserving: an unreadable binding is not a missing one.
   inspectCodeMaintenanceOwner(root);
   indexedRoots.add(root);
-}
-
-export function notifyPreparedMutation(options: { cwd: string; paths: string[]; trigger: "edit" | "write" }): string | undefined {
-  const root = detectProjectRoot(options.cwd).root;
-  return markGraphifyRefreshPending(root, options.paths, options.trigger);
-}
-
-function markGraphifyRefreshPending(root: string, changedPaths: string[], trigger: "edit" | "write"): string | undefined {
-  const statePath = join(root, ".pi", "navigation", "state.json");
-  const state = readJson(statePath);
-  const graph = state?.indexes?.graph;
-  if (!graph || typeof graph !== "object") return undefined;
-  graph.refreshStatus = "ready";
-  graph.sourceFreshnessStatus = "refresh_pending";
-  graph.lastProbeStatus = "ready";
-  graph.dirtySince = new Date().toISOString();
-  graph.dirtyTrigger = trigger;
-  graph.dirtyPaths = [...new Set(changedPaths.map(String).filter(Boolean))].slice(0, 20);
-  try {
-    mkdirSync(dirname(statePath), { recursive: true });
-    const temporary = `${statePath}.tmp.${process.pid}`;
-    writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
-    renameSync(temporary, statePath);
-    return undefined;
-  } catch (error) {
-    return `Graphify freshness could not be invalidated after ${trigger}: ${error instanceof Error ? error.message : String(error)}`;
-  }
-}
-
-export function dirtyPreparedBackends(root: string, now = Date.now()): string[] {
-  const state = readJson(join(root, ".pi", "navigation", "state.json"));
-  if (!state) return [];
-  const graph = state?.indexes?.graph;
-  const graphStatus = String(graph?.sourceFreshnessStatus ?? graph?.refreshStatus ?? "");
-  const retryAfter = Date.parse(String(graph?.lastRefreshFailure?.retryAfter ?? ""));
-  const recoveryDecision = String(graph?.lastRefreshFailure?.recoveryDecision ?? "");
-  const retryEligible = recoveryDecision === "retry_next_lifecycle" && Number.isFinite(retryAfter) && retryAfter <= now;
-  const retryBlocked = recoveryDecision === "retry_next_lifecycle" && (!Number.isFinite(retryAfter) || retryAfter > now);
-  const terminalFailure = recoveryDecision === "fail_closed";
-  const sourceOrIdentityDrift = graphLaneMaintenanceProblems(root, graph).length > 0;
-  return graphStatus === "dirty" || graphStatus === "refresh_pending" || graphStatus === "refreshing" || retryEligible || (sourceOrIdentityDrift && !retryBlocked && !terminalFailure) ? ["graphify"] : [];
-}
-
-function readJson(path: string): any {
-  try { return JSON.parse(readFileSync(path, "utf8")); }
-  catch { return undefined; }
 }

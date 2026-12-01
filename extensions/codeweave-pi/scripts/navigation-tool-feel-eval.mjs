@@ -7,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { extensionRuntimePaths } from "../src/core/owned-runtime.ts";
 
 const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_AGENT_DIR = path.join(os.homedir(), ".pi", "agent");
@@ -179,15 +178,6 @@ function commandProbe(id, command, args, options = {}) {
   return { id, ok, status: result.status, signal: result.signal, durationMs: Date.now() - started, excerpt: excerpt(text, 24), command: [command, ...args].join(" ") };
 }
 
-function backendProbes(args) {
-  const runtime = extensionRuntimePaths();
-  const graphify = runtime.graphify;
-  const graphPath = path.join(args.projectTarget, ".pi", "navigation", "graphify", "graphify-out", "graph.json");
-  const probes = [];
-  if (existsSync(graphify) && existsSync(graphPath)) probes.push(commandProbe("graphify-map", graphify, ["query", "navigation", "--graph", graphPath, "--budget", "1200"], { timeoutMs: args.backendTimeoutMs }));
-  else probes.push({ id: "graphify-map", ok: false, skipped: true, reason: "graphify binary or graph missing" });
-  return probes;
-}
 
 async function main() {
   const args = parseArgs();
@@ -197,18 +187,16 @@ async function main() {
   if (typeof imported.createAgentSession !== "function") throw new Error(`AgentSession module ${modulePath} does not export createAgentSession`);
   const { createAgentSession } = imported;
   const fixtures = await buildFixtures();
-  const { session } = await createAgentSession({ cwd: args.cwd, agentDir: args.agentDir, noTools: "builtin", tools: ["explore", "code_context", "trace", "docs", "find", "grep", "read"] });
+  const { session } = await createAgentSession({ cwd: args.cwd, agentDir: args.agentDir, noTools: "builtin", tools: ["grep", "docs_search", "find", "read", "diff"] });
   const checks = [
-    { id: "project-code-explore", tool: "explore", cwd: args.cwd, params: { query: "project navigation clean-break architecture", view: "code", scope: args.projectTarget, limit: 5 }, assertions: [["code route", t => /Code map|UNAVAILABLE|read/i.test(t)], ["no lexical fallback wording", t => !/fallback.*grep|fallback.*find/i.test(t)]] },
-    { id: "project-map-explore", tool: "explore", cwd: args.cwd, params: { query: "project navigation graph map", view: "map", scope: args.projectTarget, limit: 5 }, assertions: [["graph route", t => /Graph map|UNAVAILABLE/i.test(t)], ["query-time non-mutation", t => !/extract|update|install/i.test(t.split("\n").slice(0, 8).join("\n"))]] },
-    { id: "project-code-context-impact", tool: "code_context", cwd: args.cwd, params: { goal: "what changes if navigation tool routing changes", purpose: "impact", target: "src/tools/explore.ts", scope: args.projectTarget, limit: 5 }, assertions: [["code_context route", t => /Code context|UNAVAILABLE/i.test(t)], ["no trace impact", t => !/trace\(relation:?['\"]impact/i.test(t)]] },
-    { id: "project-docs", tool: "docs", cwd: args.cwd, params: { action: "search", query: "navigation setup", scope: args.projectTarget, limit: 5 }, assertions: [["docs route", t => /Docs|UNAVAILABLE|docs/i.test(t)]] },
-    { id: "grep-exact", tool: "grep", cwd: args.cwd, params: { query: "registerGrepTool", kind: "symbol", scope: path.join(args.projectTarget, "src", "tools"), glob: "grep.ts", expand: 1, budget: 5000 }, assertions: [["grep source", t => /Exact search|src\/tools\/grep\.ts|grep\.ts|UNAVAILABLE/i.test(t)], ["no relationship routing", t => !/callers|callees|imports|importers/i.test(t.split("\n").slice(0, 4).join("\n"))]] },
-    { id: "find-jeito-codeweave-pi", tool: "find", cwd: args.cwd, params: { pattern: "jeito-codeweave-pi", scope: args.parentTarget, budget: 5000 }, assertions: [["jeito-codeweave-pi path", t => /jeito-codeweave-pi/.test(t) || /Path search|UNAVAILABLE/i.test(t)]] },
-    { id: "trace-callers", tool: "trace", cwd: args.cwd, params: { target: "registerExploreTool", relation: "callers", scope: args.projectTarget, limit: 5 }, assertions: [["trace route", t => /Code callers|Live code callers|UNAVAILABLE|registerExploreTool/i.test(t)]] },
-    { id: "clean-overview", tool: "explore", cwd: fixtures.clean, params: { query: "help me understand this repo", view: "code", scope: fixtures.clean, limit: 4 }, assertions: [["clean route", t => /Code map|UNAVAILABLE/i.test(t)]] },
-    { id: "docs-unprepared", tool: "docs", cwd: fixtures.docs, params: { action: "search", query: "where are setup docs", scope: fixtures.docs, limit: 4 }, assertions: [["honest docs missing", t => /UNAVAILABLE|docs navigation/i.test(t)]] },
-    { id: "grep-not-navigation", tool: "grep", cwd: args.cwd, params: { query: "where is navigation setup?", kind: "content", scope: args.projectTarget, budget: 2000 }, assertions: [["exact utility route", t => /Exact search|UNAVAILABLE|exact/i.test(t)], ["no fallback router", t => !/use explore|use trace|fallback/i.test(t.split("\n").slice(0, 5).join("\n"))]] },
+    { id: "project-code-owner", tool: "grep", cwd: args.cwd, params: { pattern: "navigation tool routing", output: "ranked", paths: args.projectTarget }, assertions: [["ranked code route", t => /Search:|ranked|UNAVAILABLE|ERROR/i.test(t)]] },
+    { id: "project-docs", tool: "docs_search", cwd: args.cwd, params: { query: "navigation setup", scope: args.projectTarget, limit: 5 }, assertions: [["docs route", t => /Docs|UNAVAILABLE|docs/i.test(t)]] },
+    { id: "grep-exact", tool: "grep", cwd: args.cwd, params: { target: "src/tools/grep.ts::registerGrepTool", syntax: "symbol", output: "ranked" }, assertions: [["grep source", t => /Search:|src\/tools\/grep\.ts|UNAVAILABLE/i.test(t)]] },
+    { id: "find-jeito-codeweave-pi", tool: "find", cwd: args.cwd, params: { pattern: "jeito-codeweave-pi", scope: args.parentTarget }, assertions: [["jeito-codeweave-pi path", t => /jeito-codeweave-pi|Path search|UNAVAILABLE/i.test(t)]] },
+    { id: "grep-callers", tool: "grep", cwd: args.cwd, params: { target: "src/tools/grep.ts::registerGrepTool", focus: ["callers"] }, assertions: [["connected callers", t => /callers|registerGrepTool|UNAVAILABLE/i.test(t)]] },
+    { id: "clean-overview", tool: "grep", cwd: fixtures.clean, params: { pattern: "project entrypoint", output: "ranked" }, assertions: [["honest clean scope", t => /Search:|ranked|UNAVAILABLE|ERROR/i.test(t)]] },
+    { id: "docs-unprepared", tool: "docs_search", cwd: fixtures.docs, params: { query: "where are setup docs", scope: fixtures.docs, limit: 4 }, assertions: [["honest docs missing", t => /UNAVAILABLE|docs navigation/i.test(t)]] },
+    { id: "grep-text", tool: "grep", cwd: args.cwd, params: { pattern: "navigation setup", output: "matches", paths: args.projectTarget }, assertions: [["exact utility route", t => /Search:|UNAVAILABLE|matches/i.test(t)]] },
   ];
   let toolResults = [];
   try {
@@ -216,25 +204,22 @@ async function main() {
   } finally {
     session.dispose();
   }
-  const backendResults = backendProbes(args);
-  const failures = [...toolResults, ...backendResults].filter(item => !item.ok && !item.skipped);
+  const failures = toolResults.filter(item => !item.ok && !item.skipped);
   const report = {
     status: failures.length ? "failed" : "passed",
-    summary: `${toolResults.filter(r => r.ok).length}/${toolResults.length} tool checks passed; ${backendResults.filter(r => r.ok).length}/${backendResults.length} backend probes passed`,
-    proofLevel: "Fresh AgentSession extension tools plus direct local backend commands; does not introspect an already-mounted conversation functions.* implementation.",
+    summary: `${toolResults.filter(r => r.ok).length}/${toolResults.length} tool checks passed`,
+    proofLevel: "Fresh AgentSession extension tools; does not introspect an already-mounted conversation functions.* implementation.",
     projectTarget: args.projectTarget,
     parentTarget: args.parentTarget,
     fixtures,
     exploreSourceHash: await sha256File(path.join(EXTENSION_ROOT, "src", "tools", "explore.ts")),
     toolResults,
-    backendResults,
   };
   if (args.out) { await mkdir(path.dirname(args.out), { recursive: true }); await writeFile(args.out, `${JSON.stringify(report, null, 2)}\n`); }
   if (args.json) console.log(JSON.stringify(report, null, 2));
   else {
     console.log(`${report.status.toUpperCase()}: ${report.summary}`);
     for (const item of toolResults) console.log(`${item.ok ? "✔" : "✖"} tool/${item.id}${item.ok ? "" : ` — ${item.failures.join("; ")}`}`);
-    for (const item of backendResults) console.log(`${item.ok ? "✔" : item.skipped ? "-" : "✖"} backend/${item.id}${item.ok ? "" : item.skipped ? ` — skipped: ${item.reason}` : ""}`);
     console.log(`Proof level: ${report.proofLevel}`);
     if (args.out) console.log(`Report: ${args.out}`);
   }

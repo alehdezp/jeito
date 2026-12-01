@@ -133,8 +133,17 @@ impl CallSite {
     }
 
     pub(crate) fn caption(&self, content: &str) -> String {
+        self.caption_with_source(content, false)
+    }
+
+    /// Ranked rendering may omit a duplicated expression only after its
+    /// complete physical source rows are present in the same candidate page.
+    /// Other callers keep the original self-contained caption.
+    pub(crate) fn caption_with_source(&self, content: &str, source_shown: bool) -> String {
         let expression = &content[self.expression.clone()];
-        let shown = if expression.len() <= 1000 {
+        let shown = if source_shown {
+            format!("{:?}", self.name)
+        } else if expression.len() <= 1000 {
             format!("{expression:?}")
         } else {
             "[expression exceeds per-line safeguard]".to_string()
@@ -148,7 +157,7 @@ impl CallSite {
             if start == end {
                 format!(" [{start}]")
             } else {
-                format!(" [{start}-{end}]")
+                format!(" [{start}..{end}]")
             }
         });
         let row_start = content[..self.expression.start]
@@ -156,13 +165,14 @@ impl CallSite {
             .map_or(0, |index| index + 1);
         let column = content[row_start..self.expression.start].chars().count() + 1;
         format!(
-            "{owner}{range}: {} {shown} at {}:{column}",
+            "{owner}{range}: {} {shown} at {}:{column}{}",
             if self.construction {
                 "construction"
             } else {
                 "call"
             },
-            super::declarations::line_at(content, self.expression.start)
+            super::declarations::line_at(content, self.expression.start),
+            if source_shown { " — source shown" } else { "" },
         )
     }
 }

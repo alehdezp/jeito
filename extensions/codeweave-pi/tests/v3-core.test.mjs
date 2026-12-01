@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
@@ -8,7 +8,7 @@ import { visibleWidth as tuiVisibleWidth } from "@earendil-works/pi-tui";
 import { applyPatch as applyPatchResult } from "../src/core/patch-apply.ts";
 import { renderRead } from "../src/core/read-renderer.ts";
 import { renderSmartSummary } from "../src/core/summary-renderer.ts";
-import { configuredNerdFont, cycleDensity, renderDiffResult, renderDocsSearchCall, renderDocsSearchResult, renderEditCall, renderEditResult, renderExploreCall, renderExploreResult, renderFindResult, renderGrepCall, renderGrepResult, renderLspValidateCall, renderLspValidateResult, renderLsResult, renderReadResult, renderTraceResult, renderWriteResult, resetDisplayDensityForTests } from "../src/core/tui-render.ts";
+import { configuredNerdFont, cycleDensity, renderDiffCall, renderDiffResult, renderDocsSearchCall, renderDocsSearchResult, renderEditCall, renderEditResult, renderFindCall, renderFindResult, renderGrepCall, renderGrepResult, renderLspValidateCall, renderLspValidateResult, renderLsResult, renderReadResult, renderWriteCall, renderWriteResult, resetDisplayDensityForTests } from "../src/core/tui-render.ts";
 import { loadNavigationConfig, resolvePreparedLane } from "../src/core/navigation-config.ts";
 import { executeWrite } from "../src/core/write-core.ts";
 const applyPatch = async params => (await applyPatchResult(params)).text;
@@ -44,7 +44,7 @@ const FULL_ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1
 const LEGACY_OR_BACKEND_RE = /range:|\bsections?\b|intent|oldText|newText|files\[\]|\b(?:Tilth|Graphify|Semble|backend|provider)\b/i;
 
 function tagOf(text) {
-  const match = TAG_RE.exec(text);
+  const match = TAG_RE.exec(text.replace(/^.* → (?=\[)/gm, ""));
   assert.ok(match, `missing tag in:\n${text}`);
   return { header: match[0], path: match[1], tag: match[2] };
 }
@@ -199,25 +199,6 @@ function r2DocsState() {
   return { backend: "qmd", generationId: "fixture-g1", refreshStatus: "ready", qmd: { status: "lexical_ready", generation: "fixture-g1", health: { needsEmbedding: 0 } } };
 }
 
-async function readyArchitectureFixture(root, rootRel) {
-  const architectureRoot = join(root, ...rootRel.split("/"));
-  const graph = join(architectureRoot, ".code-review-graph", "graph.db");
-  const wrapper = join(root, "crg-wrapper.mjs");
-  const python = join(root, "crg-python");
-  const command = join(root, "owned-crg");
-  const alias = `fixture-${rootRel.replace(/[^A-Za-z0-9]+/g, "-")}`;
-  await mkdir(join(graph, ".."), { recursive: true });
-  await writeFile(graph, "fake graph");
-  await writeFile(wrapper, "#!/usr/bin/env node\n");
-  await writeFile(python, "#!/bin/sh\nexit 0\n");
-  await writeFile(command, `#!${process.execPath}\nprocess.exit(0);\n`);
-  await Promise.all([chmod(wrapper, 0o755), chmod(python, 0o755), chmod(command, 0o755)]);
-  return {
-    config: { enabled: true, backend: "code-review-graph", root: rootRel, indexPath: `${rootRel}/.code-review-graph/graph.db`, command: wrapper, python, embeddingProvider: "local", embeddingModel: "fixture", daemon: { enabled: true, alias } },
-    state: { root: rootRel, indexPath: `${rootRel}/.code-review-graph/graph.db`, embeddingReadiness: { ready: true, status: "ready", providerIdentity: "local:fixture", provider: "local", model: "fixture", dimension: 3, graphRevision: "r1", embeddingRevision: "r1", currentNodeCount: 1, currentVectorCount: 1, orphanCount: 0 } },
-    env: { CRG_BIN: command, PATH: "" },
-  };
-}
 
 
 function assertNavigationSummary(text, label) {
@@ -226,7 +207,7 @@ function assertNavigationSummary(text, label) {
   assert.doesNotMatch(text, LEGACY_OR_BACKEND_RE, `${label} leaked legacy/backend term:\n${text}`);
   assert.match(text, /Structural source summary/, `${label} should identify the source summary`);
   assert.match(text, /^\d+:/m, `${label} should expose complete editable source rows`);
-  assert.match(text, /read all needed distant regions at once with .*:\d+-\d+/, `${label} should teach one grouped range read:\n${text}`);
+  assert.match(text, /read all needed distant regions at once with .*:\d+\.\.\d+/, `${label} should teach one grouped range read:\n${text}`);
 }
 
 // Measure rendered lines with the SAME width function the TUI's over-width crash
@@ -248,8 +229,6 @@ test("custom TUI renderers clamp ANSI, tabs, and CJK output to narrow terminal w
     renderEditResult({ content: [{ type: "text", text: `[src/a.ts#ABCD1234]\nEdited src/a.ts: 1 hunk, first changed line 1.\n\nDiff: first changed region only.\n-1:${editEmojiBoundaryShape}\n+1:${editEmojiBoundaryShape}` }] }, { expanded: true }, {}, {}),
     renderFindResult({ content: [{ type: "text", text: `OK: 1 path from live filesystem. Paths only, not edit authority.\n${crashShape}` }] }, { expanded: true }, {}, {}),
     renderGrepResult({ content: [{ type: "text", text: `1 returned matches in 1 matched files.\n${crashShape}` }] }, { expanded: true }, {}, {}),
-    renderExploreResult({ content: [{ type: "text", text: `OK: 1 safe first-read lead; 0 unsafe leads demoted. Leads only, not edit authority.\nSources: semantic used (${crashShape})\n\n${crashShape}` }] }, { expanded: true }, {}, {}),
-    renderTraceResult({ content: [{ type: "text", text: `OK: trace complete. Leads only, not edit authority.\nSources: graph used (${crashShape}).\n\n${crashShape}` }] }, { expanded: true }, {}, {}),
     renderWriteResult({ content: [{ type: "text", text: `[src/a.md#ABCD1234]\n${crashShape}` }] }, { expanded: true }, {}, {}),
     renderDiffResult({ content: [{ type: "text", text: `diff --git a/a b/a\n+${crashShape}` }] }, { expanded: true }, {}, {}),
   ];
@@ -422,6 +401,166 @@ test("density levels preserve typed evidence ordering and ignore ctx.expanded", 
   assert.match(stripAnsi(targetCall.render(100).join("\n")), /Worker\.flush/, "target-only requests must not render as an empty pattern");
 });
 
+test("grep TUI request labels retain target question and focus without normalizing inputs", () => {
+  setDensityLevel("normal");
+  const cases = [
+    { args: { output: "ranked", target: "docs/grep-design.md", pattern: "Why did a code-understanding request select Markdown instead of the implementation?", focus: ["callers", "documentation"] }, rows: ['Target: "docs/grep-design.md"', 'Focus: ["callers","documentation"]', 'Question: "Why did a code-understanding request'] },
+    { args: { query: "Explain the selected declaration", focus: { target: "src/worker.ts:Worker.flush", evidence: "callees" } }, rows: ['Focus target: "src/worker.ts:Worker.flush"', 'Focus evidence: "callees"', 'Query alias: "Explain the selected declaration"'] },
+    { args: { target: "Gamma", pattern: "Explain gamma", focus: "callers" }, rows: ['Target: "Gamma"', 'Focus: "callers"', 'Question: "Explain gamma"'] },
+    { args: { query: "Explain delta", focus: { target: "Delta", evidence: ["callees", "uses"] } }, rows: ['Focus target: "Delta"', 'Focus evidence: ["callees","uses"]', 'Query alias: "Explain delta"'] },
+    { args: { target: "Gamma", focus: [" CALLERS ", "not-a-category"] }, rows: ['Focus: [" CALLERS ","not-a-category"]'] },
+    { args: { target: "Alpha", pattern: "first", query: "conflicting", focus: { target: "Beta", evidence: ["uses", 42], unknown: true }, paths: ["src", "tests"] }, rows: ['Target: "Alpha"', 'Focus target: "Beta"', 'Focus evidence: ["uses",42]', 'Focus (raw):', 'Question: "first"', 'Query alias: "conflicting"', 'Paths: ["src","tests"]'] },
+    { args: { target: "Alpha", focus: ["callers", 42] }, rows: ['Target: "Alpha"', 'Focus: ["callers",42]'] },
+    { args: { target: "Alpha", focus: 17 }, rows: ['Focus: 17'] },
+  ];
+  for (const { args, rows } of cases) {
+    const before = JSON.stringify(args);
+    const result = { content: [{ type: "text", text: "Prepared connections unavailable for this request." }], details: { envelope: { status: "error" }, native: { data: { mode: "ranked" } } } };
+    const resultBefore = JSON.stringify(result);
+    const context = { args, state: {}, width: 160 };
+    const call = renderGrepCall(args, {}, context);
+    const pending = stripAnsi(call.render(160).join("\n"));
+    assert.doesNotMatch(pending, / in \.|Paths: "\."/, "an explicit target is not a resolved current-directory scope");
+    if (args.target) {
+      const targetAt = pending.indexOf(args.target);
+      const questionAt = pending.indexOf(args.pattern ?? args.query ?? "\u0000");
+      assert.ok(targetAt >= 0 && (questionAt < 0 || targetAt < questionAt), "target leads any question visible in the width-limited title");
+    }
+    const stub = renderGrepResult(result, {}, {}, context);
+    assert.deepEqual(stub.render(160), [], "result stays attached to the existing card");
+    const rendered = stripAnsi(call.render(160).join("\n"));
+    for (const row of rows) assert.ok(rendered.includes(row), `${row} missing:\n${rendered}`);
+    assert.equal(JSON.stringify(args), before);
+    assert.equal(JSON.stringify(result), resultBefore);
+  }
+});
+
+test("grep TUI long Markdown-target diagnostic keeps fields separate at normal and narrow widths", () => {
+  const args = { target: "docs/grep-design.md", output: "ranked", pattern: "Explain why this long natural-language question about code understanding returned Markdown declarations and unresolved caller names rather than selecting the implementing code owner.", focus: ["callers", "documentation"] };
+  const context = { args, state: {}, width: 160 };
+  const call = renderGrepCall(args, {}, context);
+  const result = { content: [{ type: "text", text: "Prepared connections unavailable; no whole-project relationship coverage." }], details: { envelope: { status: "error" }, native: { data: { mode: "ranked" } } } };
+  renderGrepResult(result, {}, {}, context);
+  for (const width of [160, 80, 42]) {
+    for (const density of ["condensed", "normal", "extended"]) {
+      setDensityLevel(density);
+      const lines = call.render(width).map(stripAnsi);
+      const text = lines.join("\n");
+      assert.ok(lines.every(line => tuiVisibleWidth(line) <= width));
+      assert.match(lines[0], /docs\/grep-design\.md/, "target must precede the long question even in a narrow title");
+      for (const label of ["Target:", "Question:", "Focus:"]) assert.match(text, new RegExp(`^│ ${label}`, "m"), `independent ${label} row at ${density}/${width}`);
+      assert.match(text, /callers.*documentation/);
+      assert.match(text, /ranked search failed/);
+      if (width === 42) assert.match(text, /…/, "narrow clipping must remain explicit, not claimed as full visibility");
+    }
+  }
+  setDensityLevel("ultra");
+  assert.equal(call.render(42).length, 1, "ultra is intentionally lossy");
+});
+
+test("grep TUI pending and failure labels use typed mode or stay neutral", () => {
+  setDensityLevel("normal");
+  const cases = [
+    { native: { mode: "ranked" }, args: { output: "matches" }, expected: "ranked search" },
+    { native: { mode: "matches" }, args: { output: "ranked" }, expected: "matches search" },
+    { native: { resolved: { output: "ranked" } }, args: {}, expected: "ranked search" },
+    { args: { output: "ranked" }, expected: "ranked search" },
+    { args: { output: "matches" }, expected: "matches search" },
+    { args: { cursor: "retained-page" }, expected: "search" },
+    { args: { output: "invalid" }, expected: "search" },
+    { native: { mode: "invalid" }, args: { output: "matches" }, expected: "search" },
+  ];
+  for (const { native, args, expected } of cases) {
+    const result = { content: [{ type: "text", text: "ranked matches exact search failed: prose is not mode metadata" }], details: { envelope: { status: "error" }, ...(native ? { native: { data: native } } : {}) } };
+    const before = JSON.stringify({ result, args });
+    const error = stripAnsi(renderGrepResult(result, {}, {}, { args }).render(160).at(-1));
+    assert.ok(error.includes(`✗ ${expected} failed`), error);
+    const pending = stripAnsi(renderGrepResult(result, { isPartial: true }, {}, { args }).render(160).at(-1));
+    assert.ok(pending.includes(`… pending ${expected}`), pending);
+    assert.equal(JSON.stringify({ result, args }), before);
+  }
+  const cursor = renderGrepCall({ cursor: "retained-page", contextLines: 3 }, {}, { state: {} });
+  assert.match(stripAnsi(cursor.render(160).join("\n")), /continue retained-page · C3/);
+});
+
+test("grep TUI request rows survive partial validation and typed success projections", () => {
+  setDensityLevel("normal");
+  const args = { target: "src/worker.ts:run", pattern: "Explain the actual return", focus: ["callers", "documentation"] };
+  const fixtures = [
+    { result: { content: [{ type: "text", text: "warming" }], details: { native: { data: { mode: "ranked" } } } }, options: { isPartial: true } },
+    { result: { content: [{ type: "text", text: "validation" }], details: { validation: { kind: "tool-call-validation", issue: "invalid focus", execution: "Nothing executed." } } }, expected: /Issue: invalid focus/ },
+    { result: { content: [{ type: "text", text: "definition body" }], details: { native: { data: { mode: "ranked", matches: [{ role: "definition", symbol: "run" }] } } } }, expected: /definition body/ },
+    { result: { content: [{ type: "text", text: "exact groups" }], details: { native: { data: { mode: "matches", resolved: { syntax: "literal" }, groups: [], sourceRows: [], coverage: { occurrences: 0, complete: true } } } } }, expected: /0 occurrences/ },
+  ];
+  for (const { result, options = {}, expected } of fixtures) {
+    const before = JSON.stringify({ args, result });
+    const context = { args, state: {} };
+    const card = renderGrepCall(args, {}, context);
+    renderGrepResult(result, options, {}, context);
+    const text = stripAnsi(card.render(160).join("\n"));
+    for (const label of ["Target:", "Question:", "Focus:"]) assert.match(text, new RegExp(`^│ ${label}`, "m"));
+    if (expected) assert.match(text, expected);
+    assert.equal(JSON.stringify({ args, result }), before);
+  }
+});
+
+test("grep TUI supplied target cannot replace an existing ultra failure reason", () => {
+  const args = { target: "run", output: "ranked" };
+  const result = { content: [{ type: "text", text: "Reason: missing parser\nAction: read src/run.ts:1-8\nCoverage: no result page delivered" }], details: { envelope: { status: "error" }, native: { data: { mode: "ranked" } } } };
+  const context = { args, state: {} };
+  const before = JSON.stringify({ args, result });
+  const card = renderGrepCall(args, {}, context);
+  renderGrepResult(result, {}, {}, context);
+  setDensityLevel("ultra");
+  const text = stripAnsi(card.render(160).join("\n"));
+  assert.match(text, /Reason: missing parser/, "a previously visible real failure cause must not be displaced by supplied Target metadata");
+  assert.doesNotMatch(text, /· Target:/);
+  assert.equal(JSON.stringify({ args, result }), before);
+});
+
+test("grep TUI condensed conflicts preserve actionable failure source and coverage before request annotations", () => {
+  const args = { target: "Alpha", pattern: "Explain the real code path", query: "conflicting question", focus: { target: "Beta", evidence: ["uses", 42], unknown: true }, paths: ["src", "tests"] };
+  const text = "Reason: missing parser\nAction: read src/run.ts:1-8\nCoverage: no result page delivered\nSource: src/run.ts:1-2\n1:export function run() {\n2:  return parser();";
+  const fixtures = [
+    { content: [{ type: "text", text }], details: { envelope: { status: "error" }, native: { data: { mode: "ranked" } } } },
+    { content: [{ type: "text", text: "Reason: missing parser\nAction: read src/run.ts:1-8\n1:export function run() {\n2:  return parser();" }], details: { envelope: { status: "warning" }, native: { completeness: { complete: false, reason: "error", returned: 1, total: 1 }, data: { mode: "ranked", matches: [{ role: "definition", symbol: "run" }] } } } },
+  ];
+  for (const result of fixtures) {
+    const before = JSON.stringify({ args, result });
+    const context = { args, state: {} };
+    const card = renderGrepCall(args, {}, context);
+    renderGrepResult(result, {}, {}, context);
+    setDensityLevel("condensed");
+    const condensed = stripAnsi(card.render(160).join("\n"));
+    for (const fact of ["Reason: missing parser", "Action: read src/run.ts:1-8", "Coverage:", "1:export function run()", "2:  return parser();"]) assert.ok(condensed.includes(fact), `${fact} displaced:\n${condensed}`);
+    assert.doesNotMatch(condensed, /^│ (?:Target:|Focus target:|Focus evidence:|Focus \(raw\):|Question:|Query alias:|Paths:)/m, "secondary request annotations cannot consume six already-useful body slots");
+    setDensityLevel("normal");
+    const normal = stripAnsi(card.render(160).join("\n"));
+    assert.match(normal, /Focus evidence: \["uses",42\]/, "malformed members remain raw when annotation budget is available");
+    assert.match(normal, /Query alias: "conflicting question"/);
+    assert.equal(JSON.stringify({ args, result }), before);
+  }
+});
+
+test("grep TUI request annotations cannot displace typed Matches context and exception selection", () => {
+  const result = matchesPageFixture([{ owner: { kind: "function", name: "run", start: 1, end: 3 }, delivered: [{ line: 1, text: "before", matched: false }, { line: 2, text: "needle", matched: true }, { line: 3, text: "after", matched: false }] }], 1);
+  result.details.native.data.exceptions = [{ path: "missing.ts", outcome: "error", reason: "missing parser" }];
+  const compare = args => {
+    const context = { args, state: {} };
+    const card = renderGrepCall(args, {}, context);
+    renderGrepResult(result, {}, {}, context);
+    return card;
+  };
+  const plain = compare({ output: "matches", pattern: "needle" });
+  const supplied = compare({ output: "matches", pattern: "needle", target: "run", focus: { target: "other", evidence: ["callers", 42], extra: true }, query: "conflict", paths: ["src", "tests"] });
+  for (const density of ["condensed", "normal", "extended"]) {
+    setDensityLevel(density);
+    const original = plain.render(160).map(stripAnsi).slice(1, -1);
+    const current = supplied.render(160).map(stripAnsi).slice(1, -1);
+    assert.deepEqual(current.slice(0, original.length), original, `${density}: preserve all originally selected typed facts before lower-priority request annotations`);
+  }
+});
+
 test("batch read TUI pins failed groups and marks usable partial evidence", () => {
   const result = {
     content: [{ type: "text", text: "[src/a.ts#ABCD1234]\n1:alpha\n\n[missing.ts:1-2]\nRead failed: file not found" }],
@@ -494,31 +633,110 @@ test("diff summary TUI renders typed changed-symbol units instead of expanding f
   assert.doesNotMatch(plain, /import x/);
 });
 
-test("ranked grep TUI uses typed owner ranges and bounded source instead of slicing the full body", () => {
-  const result = {
-    content: [{ type: "text", text: "# Search: registerGrepTool\nlarge function body\n-- calls --\nmany repeated relationships" }],
-    details: {
-      envelope: { status: "success", artifacts: ["[src/tools/grep.ts#A38A03BB]"] },
-      native: {
-        completeness: { returned: 1, total: 2 },
-        data: {
-          kind: "symbol", case: "sensitive", totalFound: 2, definitions: 2, usages: 0,
-          facetTotals: { definitions: 2, implementations: 0, tests: 0 },
-          matches: [{ role: "definition", symbol: "registerGrepTool", location: { path: "src/tools/grep.ts", start: 38, end: 162 } }],
-          sourceRows: [{ path: "src/tools/grep.ts", line: 38, text: "export function registerGrepTool(" }],
-        },
-      },
-    },
-  };
-  const rendered = renderGrepResult(result, { expanded: false }, {}, {}).render(160).join("\n");
-  assert.match(rendered, /\x1b\[/, "ranked grep source should retain syntax highlighting");
-  const plain = stripAnsi(rendered);
-  assert.match(plain, /registerGrepTool — 2 def · 0 use/);
-  assert.match(plain, /src\/tools\/grep\.ts:38/);
-  assert.match(plain, /38 │ export function registerGrepTool/);
-  assert.match(plain, /\[src\/tools\/grep\.ts#A38A03BB\] lines 38/);
-  assert.match(plain, /Coverage: ranked page · 1\/2 structured matches shown/);
-  assert.doesNotMatch(plain, /large function body|many repeated relationships/);
+test("ranked grep TUI reveals delivered implementation and evidence on the same live card", () => {
+  const implementation = Array.from({ length: 16 }, (_, index) => ({ path: "src/worker.ts", line: index + 1,
+    text: index === 0 ? "export function run() {" : index === 1 ? "  helper();" : index === 15 ? "}" : `  const row${index + 1} = ${index + 1};`,
+    transformation: "verbatim", visibility: "visible_complete" }));
+  const cursor = "grep-ranked-02008f738cf629a5-00f540a1b61535104930ed09a27ee93b08c4a3607cba8cebed836f5a0c75b60e";
+  assert.equal(cursor.length, 93);
+  const text = [
+    'Ranked behavior search: "run"', 'Scope: src · Coverage: partial', 'Filter: project · glob *.ts',
+    '# run — src/worker.ts #A38A03BB :1:1', '[1-16]: export function run() {',
+    ...implementation.slice(1).map(row => `${row.line}: ${row.text}`),
+    'callers — name/alias candidates; target binding unverified:',
+    '  src/caller.ts:', '    [30-32]: function caller() {', '31:   run();', '32: }',
+    '    caller [30-32]: call "run()" at 31:3',
+    'tests: 4 caller candidate(s) excluded by default',
+    'call evidence — direct origin:', '    run [1-16]: call "helper()" at 2:3',
+    ...Array.from({ length: 40 }, (_, index) => `supporting delivered evidence ${index + 1}`),
+    'Prepared connections unavailable: indexed status is not compatible; live candidates only.',
+    'Prepared connections unavailable in this retained live capture; no new search or enrichment was run.',
+    'Documentation attachment withheld by the final output allowance; no documentation rows credited.',
+    "Documentation attachment not delivered within this reply's allowance. Use docs_search with the original question; the code cursor does not page this attachment.",
+    "Structured key context withheld within this reply's allowance; exact matches retained.",
+    'Connection coverage remains limited to the retained selection; unsupported or partial relationships are not completed by advancing source groups.',
+    `More: cursor ${cursor}`, 'Live source authority', '[src/worker.ts#A38A03BB] lines 1-16',
+  ].join("\n");
+  const result = { content: [{ type: "text", text }], details: {
+    envelope: { status: "warning", artifacts: ["[src/worker.ts#A38A03BB]"] },
+    native: { completeness: { complete: false, returned: 1, total: 2, reason: "budget" }, data: {
+      mode: "ranked", definitions: 1, usages: 0, totalFound: 2, cursor,
+      matches: [{ role: "definition", symbol: "run", location: { path: "src/worker.ts", start: 1, end: 16 } }],
+      sourceRows: [...implementation, { path: "src/secret.ts", line: 99, text: "UNDELIVERED_NATIVE_CONTEXT" }],
+    } },
+  } };
+  setDensityLevel("ultra");
+  const context = { args: { target: "src/worker.ts:run" }, state: {} };
+  const card = renderGrepCall(context.args, {}, context);
+  renderGrepResult(result, {}, {}, context);
+  const draw = (density, width = 160) => { setDensityLevel(density); return card.render(width); };
+  assert.equal(draw("ultra").length, 1);
+  assert.ok(draw("condensed").length <= 8);
+  const normal = draw("normal"), extended = draw("extended");
+  const plain = stripAnsi(normal.join("\n")), all = stripAnsi(extended.join("\n"));
+  assert.ok(normal.length <= 30); assert.ok(extended.length <= 120);
+  assert.ok(extended.length > normal.length, "the existing card must reveal delivered evidence without renderer reinvocation");
+  for (const expected of [/export function run/, /const row3 = 3/, /Prepared connections unavailable:/, /Prepared connections unavailable in this retained live capture/, /Documentation attachment withheld/, /Documentation attachment not delivered/, /Structured key context withheld/, /Connection coverage remains limited/, /selected matches: 1 def · 0 use/, new RegExp(`More: cursor ${cursor}`), /incomplete: budget/, /Filter: project/]) {
+    assert.match(plain, expected); assert.match(all, expected);
+  }
+  const callerSection = ['callers — name/alias candidates; target binding unverified:', '  src/caller.ts:',
+    '    [30-32]: function caller() {', '31:   run();', '32: }', '    caller [30-32]: call "run()" at 31:3'];
+  assert.ok(all.includes(callerSection.map(line => `│ ${line}`).join("\n")), "extended preserves the complete delivered caller section in order");
+  assert.match(all, /4 caller candidate/);
+  assert.doesNotMatch(all, /src\/caller\.ts: caller/);
+  for (const row of implementation.slice(1)) assert.ok(all.includes(`${row.line}: ${row.text}`), `extended must retain exact delivered implementation row ${row.line}`);
+  assert.match(all, /helper\(\)/); assert.match(all, /supporting delivered evidence 40/);
+  assert.match(normal.join("\n"), /\x1b\[/, "source highlighting survives framing");
+  assert.doesNotMatch(all, /UNDELIVERED_NATIVE_CONTEXT/);
+  assert.doesNotMatch(all, /\[src\/worker\.ts#A38A03BB\] lines/, "UI must not certify model ranges after hiding or clipping rows");
+  assert.match(all, /Source identity: \[src\/worker\.ts#A38A03BB\]/);
+  const narrow = draw("extended", 42);
+  assert.ok(narrow.every(line => tuiVisibleWidth(line) <= 42));
+  assert.doesNotMatch(stripAnsi(narrow.join("\n")), /\] lines 1-16/);
+  const empty = structuredClone(result); empty.content = [];
+  const emptyText = stripAnsi(renderGrepResult(empty, {}, {}, {}).render(160).join("\n"));
+  assert.match(emptyText, /Delivered body unavailable/);
+  assert.doesNotMatch(emptyText, /export function run|UNDELIVERED_NATIVE_CONTEXT/);
+  assert.equal(draw("ultra").length, 1);
+});
+
+test("ranked grep TUI treats numbered and ranged source as data before caller metadata", () => {
+  const literal = `    9: const example = 'caller [30-32]: call "run()" at 31:3';`;
+  const ranged = `    [9-9]: const example = 'caller [30-32]: call "run()" at 31:3';`;
+  const pathLiteral = "  14: // src/not-the-owner.ts:";
+  const text = ["callers — name/alias candidates; target binding unverified:", "  src/test.ts:",
+    literal, ranged, pathLiteral, '    test [8-11]: call "run()" at 10:1'].join("\n");
+  const result = { content: [{ type: "text", text }], details: { native: {
+    completeness: { complete: true, returned: 1, total: 1 },
+    data: { mode: "ranked", definitions: 1, usages: 0, totalFound: 1, sourceRows: [],
+      matches: [{ role: "definition", symbol: "run", location: { path: "src/worker.ts", start: 1, end: 16 } }] },
+  } } };
+  // These delivered rows intentionally have no structured authority. They still
+  // remain literal display, never a caller caption or an enclosing file path.
+  for (const density of ["normal", "extended"]) {
+    setDensityLevel(density);
+    const plain = stripAnsi(renderGrepResult(result, {}, {}, {}).render(160).join("\n"));
+    assert.match(plain, /src\/test\.ts:/);
+    assert.ok(plain.indexOf("  src/test.ts:") < plain.indexOf('    test [8-11]: call "run()" at 10:1'));
+    assert.match(plain, /test \[8-11\]: call "run\(\)" at 10:1/);
+    assert.match(plain, /binding unverified/);
+    for (const row of [literal, ranged, pathLiteral]) assert.ok(plain.includes(`│ ${row}`), "literal source stays in the body unchanged after the shared frame rail");
+    assert.doesNotMatch(plain, /src\/test\.ts: (?:test|9:|\[9-9\]:)/);
+    assert.doesNotMatch(plain, /src\/not-the-owner\.ts: test/);
+    assert.doesNotMatch(plain, /Source identity:|\] lines/);
+  }
+});
+
+test("ranked grep TUI preserves section switches without inventing caller attribution", () => {
+  const delivered = ["callers — name/alias candidates; target binding unverified:", "  src/old-caller.ts:",
+    "connections for Other — src/other.ts:7:1", '    Other [7-10]: call "run()" at 8:1'];
+  const result = { content: [{ type: "text", text: delivered.join("\n") }], details: { native: {
+    completeness: { complete: true, returned: 1, total: 1 }, data: { mode: "ranked", matches: [], sourceRows: [] },
+  } } };
+  setDensityLevel("extended");
+  const plain = stripAnsi(renderGrepResult(result, {}, {}, {}).render(160).join("\n"));
+  assert.ok(plain.includes(delivered.map(line => `│ ${line}`).join("\n")), "delivered section boundaries and annotation stay together in order");
+  assert.doesNotMatch(plain, /src\/old-caller\.ts: Other/);
 });
 
 test("ranked grep TUI surfaces truncation cause when completeness.reason marks the response incomplete", () => {
@@ -628,7 +846,7 @@ test("grep TUI does not label a complete zero target as an exception", () => {
 });
 
 
-test("edit TUI renders inline diff output and gives edits a 50-line preview budget", () => {
+test("edit TUI keeps legacy receipts conservative: outcome text preserved, no computed prose counts", () => {
   const editText = [
     "[src/a.ts#ABCD1234]",
     "Edited src/a.ts: 1 hunk, first changed line 10.",
@@ -641,35 +859,46 @@ test("edit TUI renders inline diff output and gives edits a 50-line preview budg
     "+9:const answer = 42;",
     ...Array.from({ length: 80 }, (_, index) => ` ${index + 10}:context ${index}`),
   ].join("\n");
+  setDensityLevel("normal");
   const rendered = renderEditResult({ content: [{ type: "text", text: editText }] }, { expanded: false }, {}, {}).render(160);
   const plain = stripAnsi(rendered.join("\n"));
-  assert.match(plain, /edit diff \+1 -1/);
-  assert.match(plain, /-\s*9\s+│ const answer = 41/);
-  assert.match(plain, /\+\s*9\s+│ const answer = 42/);
-  assert.match(plain, /╰── ✓ edited src\/a\.ts \+1 -1 • hash ABCD1234/);
-  assert.ok(rendered.length <= 50, plain);
+  // Legacy receipts keep their outcome text and identity but never compute
+  // ±counts from parseSimpleDiff prose.
+  assert.match(plain, /edited src\/a\.ts/);
+  assert.match(plain, /hash ABCD1234/);
+  assert.match(plain, /hash ABCD1234 \(legacy\)/);
+  assert.doesNotMatch(plain, /\+1 -1/);
+  assert.match(plain, /-9:const answer = 41;/);
+  // UI truncation is a footer indicator, never a muted body row.
+  assert.match(plain, /UI truncated to 30 lines/);
+  assert.ok(rendered.slice(1, -1).every(line => !/UI truncated|more UI lines hidden/.test(line)), plain);
+  assert.ok(rendered.length <= 30, plain);
 });
 
-test("write TUI shows written file preview with inferable compressed path", () => {
+test("write TUI keeps legacy receipts conservative with footer-only truncation", () => {
   const writeText = [
-    "[/Users/example/work/project/src/generated/demo.ts#BEEF5678]",
-    "Created /Users/example/work/project/src/generated/demo.ts (500 bytes).",
+    "[/workspace/project/src/generated/demo.ts#BEEF5678]",
+    "Created /workspace/project/src/generated/demo.ts (500 bytes).",
     "",
     ...Array.from({ length: 40 }, (_, index) => `${index + 1}:export const value${index + 1} = ${index + 1};`),
   ].join("\n");
-  const normal = renderWriteResult({ content: [{ type: "text", text: writeText }] }, { expanded: false }, {}, { cwd: "/Users/example/work/project" }).render(180);
+  setDensityLevel("normal");
+  const normal = renderWriteResult({ content: [{ type: "text", text: writeText }] }, { expanded: false }, {}, { cwd: "/workspace/project" }).render(180);
   const normalPlain = stripAnsi(normal.join("\n"));
-  assert.match(normalPlain, /1\s+│ export const value1 = 1;/);
-  assert.match(normalPlain, /14 more UI lines hidden/);
-  assert.doesNotMatch(normalPlain, /40\s+│ export const value40 = 40;/);
-  assert.match(normalPlain, /╰── ✓ created src\/generated\/demo\.ts • 40 lines • hash BEEF5678/);
+  assert.match(normalPlain, /1:export const value1 = 1;/);
+  assert.doesNotMatch(normalPlain, /40:export const value40 = 40;/);
+  assert.match(normalPlain, /╰── ✓ created src\/generated\/demo\.ts • hash BEEF5678/);
+  assert.match(normalPlain, /hash BEEF5678 \(legacy\)/);
+  assert.doesNotMatch(normalPlain, /• 40 lines/);
+  assert.match(normalPlain, /UI truncated to 30 lines/);
+  assert.ok(normal.slice(1, -1).every(line => !/UI truncated|more UI lines hidden/.test(line)), normalPlain);
   assert.ok(normal.length <= 30, normalPlain);
 
   setDensityLevel("extended");
-  const extended = renderWriteResult({ content: [{ type: "text", text: writeText }] }, { expanded: false }, {}, { cwd: "/Users/example/work/project" }).render(180);
+  const extended = renderWriteResult({ content: [{ type: "text", text: writeText }] }, { expanded: false }, {}, { cwd: "/workspace/project" }).render(180);
   const extendedPlain = stripAnsi(extended.join("\n"));
-  assert.match(extendedPlain, /40\s+│ export const value40 = 40;/);
-  assert.doesNotMatch(extendedPlain, /more UI lines hidden/);
+  assert.match(extendedPlain, /40:export const value40 = 40;/);
+  assert.doesNotMatch(extendedPlain, /UI truncated|more UI lines hidden/);
   assert.ok(extended.length > normal.length && extended.length <= 120, extendedPlain);
 });
 
@@ -678,72 +907,6 @@ test("native navigation rendering does not append handoff identities", () => {
   assert.match(text, /Code structure[\s\S]*## results/);
   assert.doesNotMatch(text, /Handoff identities/);
   assert.doesNotMatch(text, /^\d+\.\s+src\/a\.ts/m);
-});
-
-test("trace TUI renders typed relationship rows once with origin, range, page, and authority", () => {
-  const result = {
-    content: [{ type: "text", text: "raw trace metadata that should not drive the collapsed TUI\n## results\n## edges\n## metadata" }],
-    details: {
-      envelope: { status: "success", summary: "verbose trace summary", artifacts: ["[tests/a.test.ts#ABCD1234]"] },
-      presentation: {
-        kind: "trace",
-        relation: "tests",
-        target: "src/a.ts::run",
-        rows: [
-          { origin: "tests_for", path: "tests/a.test.ts", start: 10, end: 18, label: "run rejects stale input", isTest: true },
-          { origin: "callers_of", path: "index.ts", start: 20, end: 20, label: "projectExtension" },
-        ],
-        pageWindows: [{ path: "results", page: 1, total_pages: 1, complete: true }],
-      },
-    },
-  };
-  const plain = stripAnsi(renderTraceResult(result, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(plain, /Tests: 1 direct · 1 supplemental candidate/);
-  assert.match(plain, /tests\/a\.test\.ts:10-18 \[direct test\]/);
-  assert.match(plain, /index\.ts:20 \[caller candidate\]/);
-  assert.match(plain, /\[tests\/a\.test\.ts#ABCD1234\] live authority/);
-  assert.match(plain, /Page 1\/1 · complete/);
-  assert.doesNotMatch(plain, /## metadata/);
-});
-
-test("trace graph TUI preserves path and explain evidence instead of reducing it to source rows", () => {
-  for (const relation of ["path", "explain"]) {
-    const text = relation === "path"
-      ? "Graph path: A -> B\n\nGraph context\nShortest path (1 hops):\n  A --calls [EXTRACTED]--> B"
-      : "Graph explain: A\n\nGraph context\nNode: A\n  ID: node_a\n\nConnections (1):\n  --> B [calls] [EXTRACTED] src/a.ts:L7";
-    const result = { content: [{ type: "text", text }], details: { envelope: { status: "success", summary: `Graph ${relation}: evidence`, artifacts: [] }, presentation: { kind: "trace", relation, target: "A", rows: [], pageWindows: [] } } };
-    const plain = stripAnsi(renderTraceResult(result, { expanded: true }, {}, {}).render(180).join("\n"));
-    assert.match(plain, relation === "path" ? /Shortest path \(1 hops\)/ : /Connections \(1\)/);
-    assert.doesNotMatch(plain, /0 relationship rows/);
-  }
-});
-
-test("trace TUI surfaces the reason when a focused relation returns no rows", () => {
-  const result = { content: [{ type: "text", text: "empty trace" }], details: { envelope: { status: "warning", summary: "Code callers: no leads found", artifacts: [] }, presentation: { kind: "trace", relation: "callers", target: "push", rows: [], summary: "'push' is a common builtin — callers_of skipped to avoid noise.", pageWindows: [] } } };
-  const plain = stripAnsi(renderTraceResult(result, { expanded: false }, {}, {}).render(180).join("\n"));
-  assert.match(plain, /Code callers: no leads found/);
-  assert.match(plain, /common builtin — callers_of skipped to avoid noise/);
-});
-
-test("trace batch TUI preserves ordered target statuses and compact exact rows", () => {
-  const result = {
-    content: [{ type: "text", text: "large batch model output" }],
-    details: {
-      envelope: { status: "warning", artifacts: ["[src/a.ts#ABCD1234]"] },
-      presentation: {
-        kind: "trace-batch", relation: "callers", items: [
-          { target: "alpha", status: "success", presentation: { rows: [{ path: "src/entry.ts", start: 8 }] } },
-          { target: "beta", status: "warning", presentation: { rows: [] } },
-        ],
-      },
-    },
-  };
-  const plain = stripAnsi(renderTraceResult(result, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(plain, /2 trace queries/);
-  assert.match(plain, /alpha · 1 row/);
-  assert.match(plain, /src\/entry\.ts:8/);
-  assert.match(plain, /beta · 0 rows/);
-  assert.match(plain, /\[src\/a\.ts#ABCD1234\] live authority/);
 });
 
 test("docs_search TUI presents active ranking, provenance, selectors, snippets, validity, and paging", () => {
@@ -814,204 +977,42 @@ test("docs_search TUI covers active lexical and hybrid modes plus zero, filtered
   assert.match(stripAnsi(renderDocsSearchResult(error, {}, {}, {}).render(140).join("\n")), /✗ 0 ranked sections · lexical/);
 });
 
-test("explore call rendering exposes incompatible supplied identities", () => {
-  const plain = stripAnsi(renderExploreCall({ view: "code", operation: "search", anchor: "rankedScope", query: "hidden map query", depth: 2 }, {}, {}).render(180).join("\n"));
-  assert.match(plain, /rankedScope/);
-  assert.match(plain, /supplied query.*hidden map query/);
-  assert.match(plain, /depth 2/);
-});
-
-test("explore code TUI presents lexical mode as active evidence without readiness deterrents", () => {
-  const result = {
-    content: [{ type: "text", text: "Native code evidence\n## semantic_readiness\nprovider_identity=secretly-long\n## metadata" }],
-    details: {
-      envelope: { status: "success", summary: "Code search completed in lexical mode", artifacts: [] },
-      presentation: {
-        kind: "explore", view: "code", operation: "search", identity: "source authority certification",
-        status: "degraded", searchMode: "keyword", semanticStatus: "unavailable",
-        semanticReadiness: { reason: "graph changed after embedding generation", currentNodes: 5968, vectorCount: 5921, staleDeleted: 45 },
-        candidates: [], pageWindows: [{ path: "results", page: 1, returned_count: 0, total_count: 0 }],
-      },
-    },
-  };
-  const plain = stripAnsi(renderExploreResult(result, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(plain, /Search mode: keyword · lexical code evidence active/);
-  assert.doesNotMatch(plain, /Semantic recall unavailable|Reason:|stale\/deleted|semantic limited/);
-  assert.match(plain, /╰── ✓ 0 ranked code identities · keyword/);
-  assert.doesNotMatch(plain, /provider_identity/);
-});
-
-test("explore code TUI preserves useful lexical candidates without demoting the prepared result", () => {
-  const result = {
-    content: [{ type: "text", text: "bounded degraded result" }],
-    details: {
-      envelope: { status: "success", artifacts: [] },
-      presentation: {
-        kind: "explore", view: "code", operation: "search", identity: "qmd refresh", status: "degraded", searchMode: "fts_keyword", semanticStatus: "degraded",
-        semanticReadiness: { reason: "graph changed after embedding generation", currentNodes: 6136, vectorCount: 6051, staleDeleted: 69 },
-        candidates: [{ kind: "Function", name: "src/core/qmd-native-refresh.ts::refresh", path: "src/core/qmd-native-refresh.ts", start: 99, end: 146, score: 0.016393 }],
-        pageWindows: [{ path: "results", page: 1, returned_count: 1, total_count: 1 }],
-      },
-    },
-  };
-  const plain = stripAnsi(renderExploreResult(result, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(plain, /Function src\/core\/qmd-native-refresh\.ts::refresh/);
-  assert.match(plain, /retrieval-rank=0\.016/);
-  assert.match(plain, /1 ranked code identity · fts_keyword/);
-  assert.doesNotMatch(plain, /confidence=/);
-});
-
-test("explore File identity TUI presents lexical identity evidence directly", () => {
-  const result = {
-    content: [{ type: "text", text: "File identity" }],
-    details: { envelope: { status: "success", artifacts: [] }, presentation: {
-      kind: "explore", view: "code", operation: "search", identity: "index.ts", status: "ok", searchMode: "fts_keyword", semanticStatus: "not_applicable", semanticApplicable: false,
-      candidates: [{ kind: "File", name: "index.ts", path: "index.ts", start: 1, end: 427, score: 0.065574 }],
-      generation: "abcdef012345", pageWindows: [{ path: "results", page: 1, returned_count: 1, total_count: 1 }], backendFetch: { fetched_count: 1, lower_bound: false },
-    } },
-  };
-  const plain = stripAnsi(renderExploreResult(result, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(plain, /Search mode: fts_keyword · lexical File identity evidence active/);
-  assert.match(plain, /File index\.ts · index\.ts:1-427/);
-  assert.match(plain, /╰── ✓ 1 ranked code identity · fts_keyword/);
-  assert.doesNotMatch(plain, /Semantic recall unavailable|semantic limited/);
-});
-
-test("explore traversal TUI renders topology, paging, generation, and truthful not-found status", () => {
-  const success = { content: [{ type: "text", text: "topology" }], details: { envelope: { status: "warning", artifacts: [] }, presentation: {
-    kind: "explore", view: "code", operation: "traverse", identity: "index.ts", status: "ok", generation: "abcdef012345", nextPage: 2,
-    backendFetch: { fetched_count: 6, lower_bound: true, native_truncated: true }, pageWindows: [{ path: "traversal", page: 1, returned_count: 5, total_count: 6 }],
-    traversal: { startNode: "index.ts", mode: "bfs", maxDepth: 1, truncated: true, nodes: [{ kind: "File", name: "index.ts", path: "index.ts", start: 1, end: 427, depth: 0 }], edges: [{ kind: "CONTAINS", source: "index.ts", target: "index.ts::start", path: "index.ts", line: 1, confidence: 1, provenance: "EXTRACTED" }] }, authority: [],
-  } } };
-  const plain = stripAnsi(renderExploreResult(success, { expanded: false }, {}, {}).render(180).join("\n"));
-  assert.match(plain, /Start: index\.ts · bfs depth 1 · native truncated/);
-  assert.match(plain, /NODE d0 File index\.ts/);
-  assert.match(plain, /EDGE index\.ts --CONTAINS \[EXTRACTED · confidence=1\]--> index\.ts::start/);
-  assert.match(plain, /page 1 · 5 shown · 6\+ fetched lower-bound · next 2 · generation abcdef01 · native truncated/);
-  assert.match(plain, /╰── ◐ 1 topology node • 1 edge/);
-
-  const missing = { content: [{ type: "text", text: "not found" }], details: { envelope: { status: "warning", artifacts: [] }, presentation: { kind: "explore", view: "code", operation: "traverse", identity: "missing.ts", status: "not_found", traversal: { nodes: [], edges: [] }, pageWindows: [{ path: "traversal", page: 1, returned_count: 0, total_count: 0 }] } } };
-  const missingPlain = stripAnsi(renderExploreResult(missing, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(missingPlain, /╰── ⚠ topology start not found/);
-  assert.doesNotMatch(missingPlain, /✓ 0 code candidates/);
-
-  const ambiguous = { content: [{ type: "text", text: "ambiguous" }], details: { envelope: { status: "warning", artifacts: [] }, presentation: { kind: "explore", view: "code", operation: "traverse", identity: "src/index.ts", status: "ambiguous", traversal: { nodes: [], edges: [] }, ambiguityCandidates: [{ kind: "File", name: "packages/a/src/index.ts", path: "packages/a/src/index.ts", start: 1, end: 20 }, { kind: "File", name: "packages/b/src/index.ts", path: "packages/b/src/index.ts", start: 1, end: 30 }] } } };
-  const ambiguousPlain = stripAnsi(renderExploreResult(ambiguous, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(ambiguousPlain, /Ambiguous identities:/);
-  assert.match(ambiguousPlain, /packages\/a\/src\/index\.ts/);
-  assert.match(ambiguousPlain, /╰── ⚠ ambiguous topology start · 2 candidates/);
-});
-
-test("explore map TUI warns when the requested callable is not an actual graph start", () => {
-  const result = {
-    content: [{ type: "text", text: "large graph metadata" }],
-    details: {
-      envelope: { status: "success", summary: "Graph map: 2 leads", artifacts: [] },
-      presentation: {
-        kind: "explore", view: "map", query: "src/core/tui-render.ts renderGrepResult()", anchoring: "explicit-seeded",
-        starts: ["render()", "tui-render.ts"],
-        nodes: ["NODE tui-render.ts [src=src/core/tui-render.ts loc=L1]"],
-        edges: ["EDGE render() --contains [EXTRACTED]--> tui-render.ts"],
-        pageWindows: [{ path: "nodes", page: 1, returned_count: 1, total_count: 9, total_pages: 9 }, { path: "edges", page: 1, returned_count: 1, total_count: 2, total_pages: 2 }],
-        nextPage: 2,
-      },
-    },
-  };
-  const plain = stripAnsi(renderExploreResult(result, { expanded: false }, {}, {}).render(160).join("\n"));
-  assert.match(plain, /Starts: render\(\), tui-render\.ts/);
-  assert.match(plain, /Requested callable renderGrepResult\(\) was not selected as a graph start/);
-  assert.match(plain, /NODE tui-render\.ts/);
-  assert.match(plain, /Page 1\/9 · nodes 1\/9 · edges 1\/2 · next 2/);
-  assert.match(plain, /╰── ⚠ 1 nodes • 1 edges/);
-});
-
-test("explore TUI result uses native status summary and does not duplicate Sources", () => {
-  const text = [
-    "OK: native graph context returned; 10 handoff identities available.",
-    "Primary: tilth (structural-fallback; code relationship terms without a concrete trace target).",
-    "Sources: graph skipped (relationship graph navigation is not set up for this folder); tilth used (query variants: read).",
-    "Navigation setup needed: relationship graph is not ready. I’m using structural handoff identities below instead. Live find/grep/read still work for current-file proof. Safe next step: ask to “prepare this folder for better navigation”.",
-    "",
-    "1. [tilth]",
-    "   src/tools/read.ts:1-80",
-    "   why: structural match for read",
-    "   next: read({ path:\"src/tools/read.ts:1-80\" })",
-  ].join("\n");
-  const block = renderExploreResult({ content: [{ type: "text", text }] }, { expanded: true }, {}, {});
-  const rendered = block.render(240).join("\n");
-  const plainRendered = stripAnsi(rendered);
-  assert.match(plainRendered, /✓ OK: native graph context returned/);
-  assert.doesNotMatch(plainRendered, /✓ 0 leads/);
-  assert.equal((plainRendered.match(/^│ Sources:/gm) ?? []).length, 1, rendered);
-  assert.match(plainRendered, /Navigation setup needed: relationship graph is not ready/);
-});
-
-test("explore TUI result uses native summary after an interpreted preface", () => {
-  const text = [
-    "Interpreted as: ownership/responsibility.",
-    "WARNING: native architecture context returned; 5 handoff identities available.",
-    "Planned primary: architecture (ownership).",
-    "",
-    "1. [files]",
-    "   src/tools/grep.ts:23-80",
-    "   next: read({ path:\"src/tools/grep.ts:23-80\" })",
-  ].join("\n");
-  const block = renderExploreResult({ content: [{ type: "text", text }] }, { expanded: false }, {}, {});
-  const rendered = block.render(240).join("\n");
-  assert.match(rendered, /⚠ Interpreted as: ownership\/responsibility\./);
-  assert.doesNotMatch(rendered, /⚠ 0 leads/);
-});
-
-test("explore TUI result uses useful starting point summary", () => {
-  const text = [
-    "Found: 3 useful starting points.",
-    "Starter summary: begin with README.md:1-80; read before making claims.",
-    "Best source: current files.",
-    "",
-    "1. README.md:1-80",
-    "   next: read({ path:\"README.md:1-80\" })",
-  ].join("\n");
-  const block = renderExploreResult({ content: [{ type: "text", text }] }, { expanded: false }, {}, {});
-  const rendered = block.render(240).join("\n");
-  assert.match(rendered, /✓ Found: 3 useful starting points\./);
-  assert.doesNotMatch(rendered, /✓ 0 leads/);
-});
-
-test("navigation config contract resolves exactly three hook-maintained prepared lanes", async () => {
+test("navigation config resolves docs, refuses graph and retired lanes without modifying legacy bytes", async () => {
   const cwd = await fixture();
   const nested = join(cwd, "src", "feature");
   const docsReady = await readyDocsFixture(cwd, "local/demo-docs", "docs");
-  const architectureReady = await readyArchitectureFixture(cwd, "agent/extensions/codeweave-pi");
   await mkdir(nested, { recursive: true });
   await mkdir(join(cwd, ".pi", "navigation"), { recursive: true });
   await mkdir(join(cwd, "graphify-out"), { recursive: true });
   await writeFile(join(cwd, "graphify-out", "graph.json"), JSON.stringify({ nodes: [], links: [] }));
-  await writeFile(join(cwd, ".pi-navigation.json"), JSON.stringify({
+  const retiredStore = join(cwd, ".code-review-graph", "graph.db");
+  await mkdir(join(cwd, ".code-review-graph"), { recursive: true });
+  const retiredBytes = Buffer.from([0, 255, 1, 67, 82, 71]);
+  await writeFile(retiredStore, retiredBytes);
+  const configPath = join(cwd, ".pi-navigation.json");
+  const statePath = join(cwd, ".pi", "navigation", "state.json");
+  await writeFile(configPath, JSON.stringify({
     preparedIntelligence: { maxAgeMs: 60_000 },
-    architecture: architectureReady.config,
+    architecture: { enabled: true, backend: "crg", indexPath: ".code-review-graph/graph.db" },
     docs: { enabled: true, backend: "QMD", repo: "local/demo-docs", root: "docs", ...docsReady },
     graph: { enabled: true, backend: "Graphify", graphPath: "graphify-out/graph.json" },
   }, null, 2));
-  await writeFile(join(cwd, ".pi", "navigation", "state.json"), JSON.stringify({
-    indexes: {
-      architecture: architectureReady.state,
-      docs: { repo: "local/demo-docs", root: "docs", indexPath: ".pi/navigation/qmd", indexedAt: "2026-06-17T00:00:10.000Z", ...r2DocsState() },
-      graph: { graphPath: "graphify-out/graph.json", updatedAt: "2026-06-17T00:00:20.000Z" },
-    },
-  }, null, 2));
+  await writeFile(statePath, JSON.stringify({ indexes: {
+    architecture: { indexPath: ".code-review-graph/graph.db" },
+    docs: { repo: "local/demo-docs", root: "docs", indexPath: ".pi/navigation/qmd", indexedAt: "2026-06-17T00:00:10.000Z", ...r2DocsState() },
+    graph: { graphPath: "graphify-out/graph.json", updatedAt: "2026-06-17T00:00:20.000Z" },
+  } }, null, 2));
+  const before = await Promise.all([retiredStore, configPath, statePath].map(path => readFile(path)));
 
   const bundle = await loadNavigationConfig(nested);
   assert.equal(bundle.root, cwd);
-  assert.match(bundle.configPath, /\.pi-navigation\.json$/);
-  assert.match(bundle.statePath, /\.pi\/navigation\/state\.json$/);
+  assert.equal(bundle.configPath, configPath);
+  assert.equal(bundle.statePath, statePath);
 
   const now = new Date("2026-06-17T00:00:40.000Z");
-  const architecture = await resolvePreparedLane(nested, "architecture", { now, env: architectureReady.env });
-  assert.equal(architecture.ok, true, architecture.reason);
-  assert.equal(architecture.root, join(cwd, "agent", "extensions", "codeweave-pi"));
-  assert.equal(architecture.indexPath, join(cwd, "agent", "extensions", "codeweave-pi", ".code-review-graph", "graph.db"));
-  assert.match(architecture.reason, /code-review-graph enabled/);
-
+  for (const lane of ["architecture", "semantic", "tilth"]) {
+    await assert.rejects(resolvePreparedLane(nested, lane, { now }), /Unknown prepared lane; code navigation uses Core maintenance/);
+  }
   const docs = await resolvePreparedLane(nested, "docs", { now });
   assert.equal(docs.ok, true, docs.reason);
   assert.equal(docs.repo, "local/demo-docs");
@@ -1019,64 +1020,73 @@ test("navigation config contract resolves exactly three hook-maintained prepared
   assert.match(docs.reason, /qmd repo local\/demo-docs/i);
 
   const graph = await resolvePreparedLane(nested, "graph", { now });
-  assert.equal(graph.ok, true, graph.reason);
-  assert.equal(graph.graphPath, join(cwd, "graphify-out", "graph.json"));
-
-  const missingOldLane = await resolvePreparedLane(nested, "semantic", { now });
-  assert.equal(missingOldLane.ok, false);
-  assert.match(missingOldLane.reason, /semantic lane not configured/);
-
-  const obsolete = await resolvePreparedLane(nested, "tilth", { now });
-  assert.equal(obsolete.ok, false);
-  assert.match(obsolete.reason, /tilth lane not configured/);
+  assert.equal(graph.ok, false);
+  assert.match(graph.reason, /Graphify.*retired/i);
+  for (const [i, path] of [retiredStore, configPath, statePath].entries()) {
+    assert.deepEqual(await readFile(path), before[i], `resolution must not alter ${path}`);
+  }
+  assert.deepEqual(await readFile(retiredStore), retiredBytes);
 });
 
-test("navigation config inherits the three prepared lanes from a covering parent while ignoring obsolete child state", async () => {
+test("navigation config inherits docs from a covering parent, refuses graph and honors child docs opt-out", async () => {
   const cwd = await fixture();
   const childRel = "agent/extensions/codeweave-pi";
   const child = join(cwd, ...childRel.split("/"));
   const docsReady = await readyDocsFixture(cwd, "local/parent-docs", childRel);
-  const architectureReady = await readyArchitectureFixture(cwd, childRel);
   await mkdir(join(cwd, ".pi", "navigation"), { recursive: true });
   await mkdir(join(child, ".pi", "navigation"), { recursive: true });
   await mkdir(join(child, "graphify-out"), { recursive: true });
   await writeFile(join(child, "graphify-out", "graph.json"), JSON.stringify({ nodes: [], links: [] }));
-  await writeFile(join(cwd, ".pi-navigation.json"), JSON.stringify({
+  const retiredStore = join(child, ".code-review-graph", "graph.db");
+  await mkdir(join(child, ".code-review-graph"), { recursive: true });
+  const retiredBytes = Buffer.from([0, 255, 2, 67, 82, 71]);
+  await writeFile(retiredStore, retiredBytes);
+  const parentConfig = join(cwd, ".pi-navigation.json");
+  const parentState = join(cwd, ".pi", "navigation", "state.json");
+  const childConfig = join(child, ".pi-navigation.json");
+  const childState = join(child, ".pi", "navigation", "state.json");
+  await writeFile(parentConfig, JSON.stringify({
     preparedIntelligence: { maxAgeMs: 60_000 },
     docs: { enabled: true, backend: "QMD", repo: "local/parent-docs", root: childRel, ...docsReady },
     graph: { enabled: true, backend: "Graphify", root: childRel, graphPath: `${childRel}/graphify-out/graph.json` },
-    architecture: architectureReady.config,
+    architecture: { enabled: true, backend: "crg", indexPath: `${childRel}/.code-review-graph/graph.db` },
   }, null, 2));
-  await writeFile(join(cwd, ".pi", "navigation", "state.json"), JSON.stringify({ indexes: {
+  await writeFile(parentState, JSON.stringify({ indexes: {
     docs: { repo: "local/parent-docs", root: childRel, indexPath: ".pi/navigation/qmd", indexedAt: "2026-06-17T00:00:00.000Z", ...r2DocsState() },
     graph: { root: childRel, graphPath: `${childRel}/graphify-out/graph.json`, updatedAt: "2026-06-17T00:00:00.000Z" },
-    architecture: architectureReady.state,
+    architecture: { indexPath: `${childRel}/.code-review-graph/graph.db` },
   } }, null, 2));
-  await writeFile(join(child, ".pi-navigation.json"), JSON.stringify({
+  await writeFile(childConfig, JSON.stringify({
     preparedIntelligence: { maxAgeMs: 60_000 },
     tilth: { enabled: true, backend: "Tilth", glob: "src/**/*.ts" },
   }, null, 2));
-  await writeFile(join(child, ".pi", "navigation", "state.json"), JSON.stringify({ indexes: {
+  await writeFile(childState, JSON.stringify({ indexes: {
     tilth: { root: ".", updatedAt: "2026-06-17T00:00:00.000Z" },
   } }, null, 2));
+  const tracked = [retiredStore, parentConfig, parentState, childConfig, childState];
+  const before = await Promise.all(tracked.map(path => readFile(path)));
   const now = new Date("2026-06-17T00:00:01.000Z");
 
+  for (const lane of ["architecture", "semantic", "tilth"]) {
+    await assert.rejects(resolvePreparedLane(child, lane, { now }), /Unknown prepared lane; code navigation uses Core maintenance/);
+  }
   const docs = await resolvePreparedLane(child, "docs", { now });
   const graph = await resolvePreparedLane(child, "graph", { now });
-  const architecture = await resolvePreparedLane(child, "architecture", { now, env: architectureReady.env });
-  const obsolete = await resolvePreparedLane(child, "tilth", { now });
-
   assert.equal(docs.ok, true, docs.reason);
-  assert.equal(docs.configPath, join(cwd, ".pi-navigation.json"));
-  assert.equal(graph.ok, true, graph.reason);
-  assert.equal(architecture.ok, true, architecture.reason);
-  assert.equal(obsolete.ok, false);
-  assert.match(obsolete.reason, /tilth lane not configured/);
+  assert.equal(docs.configPath, parentConfig);
+  assert.equal(graph.ok, false);
+  assert.match(graph.reason, /Graphify.*retired/i);
+  for (const [i, path] of tracked.entries()) assert.deepEqual(await readFile(path), before[i], `resolution must not alter ${path}`);
+  assert.deepEqual(await readFile(retiredStore), retiredBytes);
 
-  await writeFile(join(child, ".pi-navigation.json"), JSON.stringify({ docs: { enabled: false } }, null, 2));
+  await writeFile(childConfig, JSON.stringify({ docs: { enabled: false } }, null, 2));
   const disabledDocs = await resolvePreparedLane(child, "docs", { now });
   assert.equal(disabledDocs.ok, false);
   assert.match(disabledDocs.reason, /docs disabled/);
+  const inheritedGraph = await resolvePreparedLane(child, "graph", { now });
+  assert.equal(inheritedGraph.ok, false);
+  assert.match(inheritedGraph.reason, /Graphify.*retired/i);
+  assert.deepEqual(await readFile(retiredStore), retiredBytes);
 });
 
 test("navigation config does not reject usable prepared lanes based on age", async () => {
@@ -1096,7 +1106,7 @@ test("navigation config does not reject usable prepared lanes based on age", asy
   assert.match(docs.reason, /qmd/i);
   const graph = await resolvePreparedLane(cwd, "graph", { now: new Date("2026-06-17T00:00:05.000Z") });
   assert.equal(graph.ok, false);
-  assert.match(graph.reason, /graph disabled/);
+  assert.match(graph.reason, /Graphify.*retired/i);
 
   const noDocs = await resolvePreparedLane(await fixture(), "docs", { now: new Date("2026-06-17T00:00:00.000Z"), env: {} });
   assert.equal(noDocs.ok, false);
@@ -1104,7 +1114,7 @@ test("navigation config does not reject usable prepared lanes based on age", asy
 });
 
 
-test("graph lane remains query-ready when its last update is old", async () => {
+test("old graph stores are never query-ready, without changing their bytes", async () => {
   const root = await fixture();
   const graphPath = join(root, ".pi", "navigation", "graphify", "graphify-out", "graph.json");
   await mkdir(join(root, ".pi", "navigation", "graphify", "graphify-out"), { recursive: true });
@@ -1116,16 +1126,18 @@ test("graph lane remains query-ready when its last update is old", async () => {
     indexes: { graph: { graphPath: ".pi/navigation/graphify/graphify-out/graph.json", updatedAt: "2020-01-01T00:00:00.000Z" } },
   }, null, 2));
 
+  const before = await readFile(graphPath);
   const lane = await resolvePreparedLane(root, "graph", { now: new Date("2026-07-11T00:00:00.000Z") });
-  assert.equal(lane.ok, true, lane.reason);
-  assert.match(lane.reason, /Graphify graph/);
+  assert.equal(lane.ok, false);
+  assert.match(lane.reason, /Graphify.*retired/i);
+  assert.deepEqual(await readFile(graphPath), before);
 });
 
 test("public schemas expose only current hashline read/edit/write fields", () => {
   assert.deepEqual(Object.keys(readParams.properties).sort(), ["path", "paths"]);
   assert.equal(readParams.properties.paths.maxItems, 8);
-  assert.deepEqual(Object.keys(editParams.properties).sort(), ["input"]);
-  assert.deepEqual(Object.keys(writeParams.properties).sort(), ["content", "overwrite", "path"]);
+  assert.deepEqual(Object.keys(editParams.properties).sort(), ["cwd", "input", "verify"]);
+  assert.deepEqual(Object.keys(writeParams.properties).sort(), ["content", "cwd", "overwrite", "path"]);
   const schemas = { readParams: [readParams.properties], editParams: [editParams.properties], writeParams: [writeParams.properties] };
   for (const [name, variants] of Object.entries(schemas)) {
     for (const properties of variants) for (const forbidden of ["range", "budget", "changes", "files", "section", "sections", "oldText", "newText", "intent", "offset", "limit", "heading"]) {
@@ -1138,7 +1150,7 @@ test("write/read/edit/stale/multihunk/raw/malformed gates", async () => {
   const cwd = await fixture();
   const path = join(cwd, "smoke.txt");
 
-  const writeOut = await executeWrite({ cwd, path, content: "alpha\nbeta\ngamma\n" });
+  const writeOut = (await executeWrite({ cwd, path, content: "alpha\nbeta\ngamma\n" })).text;
   assert.match(writeOut, TAG_RE);
   assert.doesNotMatch(writeOut, ANSI_RE);
   const old = tagOf(writeOut);
@@ -1158,7 +1170,7 @@ test("write/read/edit/stale/multihunk/raw/malformed gates", async () => {
 
   assert.match(
     await applyPatch({ cwd, patch: `${old.header}\nREPLACE 2:\n+SECOND` }),
-    /stale source could not be remapped safely/,
+    /REPLACE 2 → HELD: stale/,
   );
   assert.equal(await readFile(path, "utf8"), "alpha\nBETA\ngamma\n");
 
@@ -1167,9 +1179,8 @@ test("write/read/edit/stale/multihunk/raw/malformed gates", async () => {
   assert.equal(await readFile(path, "utf8"), "ALPHA\nBETA\ngamma\ndelta\n");
 
   const raw = (await renderRead({ cwd, path: `${path}:1-2:raw` })).text;
-  assert.match(raw, /Raw range lines 1-2; shown-range edit authority\. Warning:/);
-  assert.match(raw, /ALPHA\nBETA/);
-  assert.match(raw, TAG_RE);
+  assert.equal(raw, "ALPHA\nBETA\n");
+  assert.doesNotMatch(raw, TAG_RE);
 
   assert.match(
     await applyPatch({ cwd, patch: `${tagOf(multiOut).header}\nREPLACE 2:\n-BETA` }),
@@ -1181,7 +1192,7 @@ test("write/read/edit/stale/multihunk/raw/malformed gates", async () => {
     /Write refused:[\s\S]*already exists[\s\S]*overwrite:true/,
   );
   assert.equal(await readFile(path, "utf8"), "ALPHA\nBETA\ngamma\ndelta\n");
-  const overwriteOut = await executeWrite({ cwd, path, content: "replacement\n", overwrite: true });
+  const overwriteOut = (await executeWrite({ cwd, path, content: "replacement\n", overwrite: true })).text;
   assert.match(overwriteOut, /Overwrote/);
   assert.match(overwriteOut, TAG_RE);
   assert.equal(await readFile(path, "utf8"), "replacement\n");
@@ -1190,10 +1201,10 @@ test("write/read/edit/stale/multihunk/raw/malformed gates", async () => {
 test("overlapping natural edit operations reject their conflict group before writing", async () => {
   const cwd = await fixture();
   const path = join(cwd, "overlap.txt");
-  const header = tagOf(await executeWrite({ cwd, path, content: "one\ntwo\nthree\n" })).header;
+  const header = tagOf((await executeWrite({ cwd, path, content: "one\ntwo\nthree\n" })).text).header;
   assert.match(
     await applyPatch({ cwd, patch: `${header}\nREPLACE 1..2:\n+ONE\n\nREPLACE 2..3:\n+TWO` }),
-    /Rejected conflicting changes|Needs attention/,
+    /REPLACE 1\.\.2 → REJECTED: [^\n]*conflicts[\s\S]*REPLACE 2\.\.3 → REJECTED: [^\n]*conflicts/,
   );
   assert.equal(await readFile(path, "utf8"), "one\ntwo\nthree\n");
 });
@@ -1460,7 +1471,7 @@ test("native smart-read provider preserves editable structural source rows", asy
   assert.match(summary, /1:import express/);
   assert.match(summary, /6:export function Widget/);
   assert.match(summary, /9:export class Service/);
-  assert.match(summary, /read all needed distant regions at once with .*native-large\.ts:\d+-\d+/);
+  assert.match(summary, /read all needed distant regions at once with .*native-large\.ts:\d+\.\.\d+/);
   assert.doesNotMatch(summary, TAG_RE, "renderSmartSummary returns the body; renderRead owns the file hash header");
   assert.doesNotMatch(summary, LEGACY_OR_BACKEND_RE);
 
@@ -1489,7 +1500,7 @@ test("native smart-read entry caps keep grouped follow-up guidance", async () =>
   assert.match(summary, /120:export function f120/);
   assert.doesNotMatch(summary, /121:export function f121/);
   assert.match(summary, /Structural outline was capped/);
-  assert.match(summary, /read all needed distant regions at once with .*:\d+-\d+/);
+  assert.match(summary, /read all needed distant regions at once with .*:\d+\.\.\d+/);
 });
 
 test("native smart-read typed metadata rejects invalid ranges and uses bounded local structural fallback", async () => {
@@ -1550,7 +1561,7 @@ test("smart summary providers degrade to local fallback and normalize public out
   assert.ok(fallback, "expected local fallback summary");
   assert.match(fallback, /Structural source summary/);
   assert.match(fallback, /1:export function target\(\)/);
-  assert.match(fallback, /read all needed distant regions at once with .*fallback\.ts:\d+-\d+/);
+  assert.match(fallback, /read all needed distant regions at once with .*fallback\.ts:\d+\.\.\d+/);
   assert.doesNotMatch(fallback, TAG_RE, "renderSmartSummary returns the body; renderRead owns the hash header");
   assert.doesNotMatch(fallback, LEGACY_OR_BACKEND_RE);
 
@@ -1562,7 +1573,7 @@ test("smart summary providers degrade to local fallback and normalize public out
   assert.ok(normalized, "expected valid provider output to normalize");
   assert.match(normalized, /Structural source summary/);
   assert.doesNotMatch(normalized, LEGACY_OR_BACKEND_RE);
-  assert.match(normalized, /read all needed distant regions at once with .*fallback\.ts:\d+-\d+/);
+  assert.match(normalized, /read all needed distant regions at once with .*fallback\.ts:\d+\.\.\d+/);
 });
 
 test("diff TUI preserves typed omissions and patch truncation", () => {
@@ -1618,3 +1629,438 @@ test("ultra edit line carries hash when informative", () => {
   assert.match(line, /✓|…|◐|⚠|✗/);
 });
 
+// Hook one real call/result pair, then exercise the retained mounted component.
+// No result re-extraction is allowed to rescue a row discarded at hook time.
+function mountedPreview(call, resultRenderer, result, args = {}) {
+  setDensityLevel("condensed");
+  const context = { state: {}, args, width: 160, cwd: "/fixture" };
+  const theme = { fg: (_style, text) => `\x1b[36m${text}\x1b[0m`, bold: text => `\x1b[1m${text}\x1b[0m` };
+  const card = call(args, theme, context);
+  resultRenderer(result, {}, theme, context);
+  return (density, width = 160) => {
+    setDensityLevel(density);
+    const lines = card.render(width).map(stripAnsi);
+    const budget = { ultra: 1, condensed: 8, normal: 30, extended: 120 }[density];
+    assert.ok(lines.length <= budget, `${density}: ${lines.length} > ${budget}`);
+    assert.ok(lines.every(line => testDisplayWidth(line) <= width));
+    assert.ok(lines.slice(1, -1).every(line => !/UI truncated|UI \d+-line|more .* hidden|Ctrl\+U/.test(line)), lines.join("\n"));
+    return lines;
+  };
+}
+
+test("Find retains typed paths for mounted cycling with footer-only UI omissions", () => {
+  const entries = Array.from({ length: 45 }, (_, index) => ({ path: `src/path-${index + 1}.ts`, kind: "file", tokenEstimate: 100 + index, matchedPatterns: ["*.ts", "src/*"] }));
+  const result = { content: [{ type: "text", text: "path results" }], details: { envelope: { status: "success" }, native: { data: { entries, patterns: [{ input: "*.ts" }, { input: "src/*" }, { input: "*.missing" }] }, completeness: { returned: entries.length, complete: true } } } };
+  const draw = mountedPreview(renderFindCall, renderFindResult, result, { patterns: ["*.ts", "src/*", "*.missing"] });
+  for (const density of ["condensed", "normal"]) {
+    const lines = draw(density);
+    assert.equal(lines.length, density === "condensed" ? 8 : 30);
+    assert.match(lines.at(-1), /…/);
+    assert.doesNotMatch(lines.join("\n"), /path-45\.ts/);
+  }
+  const extended = draw("extended").join("\n");
+  assert.match(extended, /path-45\.ts.*~144 tokens.*\*\.ts, src\/\*/);
+  assert.match(extended, /\*\.missing \(0\)/);
+  assert.doesNotMatch(draw("extended").at(-1), /UI .*limit|Ctrl\+U/);
+  assert.deepEqual(draw("condensed"), draw("condensed"), "cached repeat is stable");
+});
+
+test("Matches retains nearest context, complete outlines and source group identities", () => {
+  const path = "src/context.ts";
+  const result = { content: [{ type: "text", text: "match rows" }], details: { envelope: { status: "success", artifacts: ["[src/context.ts#ABCD1234]"] }, native: {
+    completeness: { returned: 1, complete: false, reason: "budget" }, data: {
+      mode: "matches", resolved: { syntax: "literal", contextLines: 20 },
+      groups: [{ path, owner: { kind: "function", name: "target", start: 1, end: 41 }, matches: [{ line: 21, text: "needle-21" }],
+        outline: Array.from({ length: 35 }, (_, index) => ({ kind: "function", name: `outline-${index + 1}`, start: index + 1, end: index + 1, selected: index === 20 })) }],
+      sourceRows: Array.from({ length: 41 }, (_, index) => ({ path, line: index + 1, text: index === 20 ? "needle-21" : `context-${index + 1}` })),
+      coverage: { occurrences: 1, complete: false }, cursor: "retained-next",
+    },
+  } } };
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal", contextLines: 20 });
+  const condensed = draw("condensed").join("\n");
+  assert.match(condensed, /src\/context\.ts:1-41 \[function target\]/);
+  assert.match(condensed, /21 │ needle-21/);
+  assert.doesNotMatch(condensed, /1 ┆ context-1\b/);
+  const normal = draw("normal").join("\n");
+  assert.match(normal, /20 ┆ context-20/);
+  assert.match(normal, /22 ┆ context-22/);
+  assert.ok(normal.indexOf("20 ┆") < normal.indexOf("21 │") && normal.indexOf("21 │") < normal.indexOf("22 ┆"));
+  const extended = draw("extended").join("\n");
+  assert.match(extended, /41 ┆ context-41/);
+  assert.match(extended, /outline-35/);
+  assert.match(extended, /\[src\/context\.ts#ABCD1234\] lines 1-41/);
+  assert.match(extended, /incomplete: budget/);
+  assert.match(extended, /More matches:.*retained-next/);
+});
+
+test("Matches retains later groups and never drops their owner headings", () => {
+  const groups = Array.from({ length: 36 }, (_, index) => ({ path: `src/group-${index + 1}.ts`, owner: { kind: "function", name: `owner-${index + 1}`, start: 1, end: 2 }, matches: [{ line: 1, text: `match-${index + 1}` }], outline: [] }));
+  const result = { content: [{ type: "text", text: "groups" }], details: { envelope: { status: "success" }, native: { data: { mode: "matches", resolved: { syntax: "literal" }, groups, sourceRows: [], coverage: { occurrences: 36 } } } } };
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "match", syntax: "literal" });
+  assert.doesNotMatch(draw("normal").join("\n"), /match-36/);
+  const extended = draw("extended").join("\n");
+  for (let index = 1; index <= 36; index++) {
+    assert.match(extended, new RegExp(`group-${index}\\.ts:1-2 \\[function owner-${index}\\]`));
+    assert.match(extended, new RegExp(`1 │ match-${index}\\b`));
+  }
+});
+
+test("Docs Search retains later typed sections, long snippets and optional detail without rehook", () => {
+  const items = Array.from({ length: 35 }, (_, index) => ({ rank: index + 1, label: `Section ${index + 1}`, readSelector: `docs/guide.md::section-${index + 1}#2`, snippet: `snippet-${index + 1}`, authorityRole: "current_authority", startLine: index + 1, endLine: index + 2, finalScore: 0.7, retrievalScore: 0.6, titlePrior: 0.1, authorityPrior: 0 }));
+  const result = { content: [{ type: "text", text: "docs result" }], details: { envelope: { status: "success" }, presentation: {
+    kind: "docs-search", status: "success", ranking: { mode: "lexical" }, items,
+    candidateWindow: { saturated: true, returned: 35, limit: 35 },
+    omissions: { count: 2, paths: [{ path: "docs/old.md", reason: "selector_not_current" }, { path: "docs/gone.md", reason: "deleted" }] },
+    diagnostics: ["producer detail"], pageWindows: [{ path: "results", page: 1, total_pages: 2, returned_count: 35, total_count: 70, complete: false, next_page: 2, omitted_after: 35 }],
+  } } };
+  const draw = mountedPreview(renderDocsSearchCall, renderDocsSearchResult, result, { query: "sections" });
+  for (const density of ["condensed", "normal"]) {
+    const lines = draw(density);
+    assert.match(lines.at(-1), /…/);
+    assert.doesNotMatch(lines.join("\n"), /Section 35/);
+  }
+  const extended = draw("extended").join("\n");
+  assert.match(extended, /35\. Section 35 · current authority/);
+  assert.match(extended, /read docs\/guide\.md::section-35#2 · L35-36/);
+  assert.match(extended, /snippet-35/);
+  assert.match(extended, /additional candidates omitted before paging/);
+  assert.match(extended, /Selector omissions: 2/);
+  assert.match(extended, /docs\/gone\.md · deleted/);
+  assert.match(extended, /Page 1\/2 · 35\/70 shown · next 2/);
+  assert.match(draw("extended").at(-1), /120-line limit/);
+  assert.doesNotMatch(draw("extended").at(-1), /Ctrl\+U/);
+
+  // A small result lets every formerly extended-only detail surface. Width
+  // exceeds the old snippet cap so horizontal clipping cannot mask its loss.
+  const detail = structuredClone(result);
+  detail.details.presentation.items = [{ ...items[0], snippet: `${"x".repeat(450)} tail-evidence`, explain: { lexical: 0.7 } }];
+  detail.details.presentation.privacy = "local only";
+  detail.details.presentation.health = { totalDocs: 10, needsEmbedding: 2 };
+  detail.details.presentation.answerability = { status: "answer_bearing", answer_bearing_count: 1, weak_lead_count: 0 };
+  detail.details.presentation.diagnostics = Array.from({ length: 10 }, (_, index) => `diagnostic-${index + 1}`);
+  const detailsDraw = mountedPreview(renderDocsSearchCall, renderDocsSearchResult, detail, { query: "detail" });
+  const complete = detailsDraw("extended", 600).join("\n");
+  assert.match(complete, /tail-evidence/);
+  assert.match(complete, /Privacy: local only/);
+  assert.match(complete, /Index coverage: 8\/10/);
+  assert.match(complete, /Answerability: 1 answer-bearing/);
+  assert.match(complete, /diagnostic-10/);
+  assert.match(complete, /#1 Retrieval score/);
+});
+
+test("Diff retains changed/context symbols and fallback files on one mounted card", () => {
+  const symbols = Array.from({ length: 45 }, (_, index) => ({ name: `symbol-${index + 1}`, change: index < 35 ? "modified" : "unchanged", location: { path: "src/diff.ts", start: index + 1, end: index + 1 } }));
+  const files = Array.from({ length: 45 }, (_, index) => ({ path: `src/diff-${index + 1}.ts`, change: "modified" }));
+  const result = { content: [{ type: "text", text: "typed diff" }], details: { envelope: { status: "success" }, native: { data: { symbols, files }, completeness: { total: 50, returned: 45, complete: false, omitted: 5, unit: "files", reason: "budget" } } } };
+  const draw = mountedPreview(renderDiffCall, renderDiffResult, result, { view: "summary" });
+  assert.doesNotMatch(draw("normal").join("\n"), /symbol-45/);
+  const extended = draw("extended").join("\n");
+  assert.match(extended, /modified · src\/diff\.ts:35-35 · symbol-35/);
+  assert.match(extended, /unchanged · src\/diff\.ts:45-45 · symbol-45/);
+  assert.match(extended, /5 files omitted \(budget\)/);
+  const fallback = structuredClone(result); fallback.details.native.data.symbols = [];
+  const fileDraw = mountedPreview(renderDiffCall, renderDiffResult, fallback, { view: "structure" });
+  assert.doesNotMatch(fileDraw("normal").join("\n"), /diff-45\.ts/);
+  assert.match(fileDraw("extended").join("\n"), /src\/diff-45\.ts/);
+});
+
+test("prepared Diff retains impact and both review streams beyond every old cap", () => {
+  const impacted_nodes = Array.from({ length: 40 }, (_, index) => ({ name: `caller-${index + 1}`, file_path: `src/caller-${index + 1}.ts` }));
+  for (const view of ["impact", "review"]) {
+    const prepared = view === "impact" ? { impact: { impacted_nodes } } : { detect: { review: { changed_functions: impacted_nodes } }, context: { review_context: { review_priorities: [{ name: "review-tail", path: "src/tail.ts" }] } } };
+    const result = { content: [{ type: "text", text: "unused prose" }], details: { envelope: { status: "success" }, prepared } };
+    const draw = mountedPreview(renderDiffCall, renderDiffResult, result, { view });
+    assert.doesNotMatch(draw("normal").join("\n"), /caller-40/);
+    assert.match(draw("extended").join("\n"), /caller-40 · src\/caller-40\.ts/);
+    if (view === "review") assert.match(draw("extended").join("\n"), /review-tail · src\/tail\.ts/);
+  }
+});
+
+function mutationUiFile(path, effect = "landed", changes = [{ status: "accepted", application: "applied", operationLine: 1 }]) {
+  return { path, operation: "edit", effect, status: effect === "landed" ? "landed" : "failed", changes,
+    confirmation: { snapshot: effect === "landed" ? "recorded" : "not-requested", syntax: "not-requested", lsp: "not-requested", refresh: "not-requested", presentation: "recorded" },
+    ...(effect === "landed" ? { hash: "12345678", delta: { comparison: "complete", added: 5, removed: 0, groups: [{ oldStart: 1, newStart: 1, oldRows: [], newRows: ["alpha", "bravo", "charlie", "delta", "echo"] }], writtenBasis: "operation/final-content", writtenRows: ["alpha", "bravo", "charlie", "delta", "echo"].map((text, index) => ({ line: index + 1, text })), writtenTotal: 5 } } : {}),
+  };
+}
+
+test("mutation footer protects mixed physical state at 56/88/120 without inventing net totals", () => {
+  // Source-achievable DTO shapes, not filesystem fault injection.
+  const result = { content: [{ type: "text", text: "mixed outcome" }], details: { schemaVersion: 1, status: "partial", files: [
+    mutationUiFile("a.ts"),
+    mutationUiFile("b.ts", "restored-after-failure", [{ status: "accepted", application: "prepared-only", operationLine: 8 }]),
+    mutationUiFile("c.ts", "final-state-unconfirmed", [{ status: "accepted", application: "unconfirmed", operationLine: 13 }]),
+  ] } };
+  const draw = mountedPreview(renderEditCall, renderEditResult, result, { input: "" });
+  for (const width of [56, 88, 120]) {
+    const lines = draw("condensed", width);
+    assert.equal(lines.length, 8);
+    const footer = lines.at(-1);
+    assert.match(footer, /1 file unconfirmed/);
+    assert.match(footer, /1 file failed/);
+    assert.doesNotMatch(footer, /\+5|\+\d+ -\d+/);
+    assert.match(footer, /…/);
+    if (width >= 88) assert.match(footer, /1 change not applied/);
+  }
+  assert.match(draw("ultra", 56)[0], /1 file unconfirmed/);
+  assert.match(draw("extended").join("\n"), /restored after failure; change not applied/);
+  assert.match(draw("extended").join("\n"), /final state unconfirmed/);
+});
+
+test("mutation critical summary preserves exact unknown count with cancelled/rejected/held counts", () => {
+  const result = { content: [{ type: "text", text: "mixed outcome" }], details: { schemaVersion: 1, status: "partial", files: [
+    mutationUiFile("a.ts"), mutationUiFile("unknown.ts", "final-state-unconfirmed", [{ status: "accepted", application: "unconfirmed", operationLine: 1 }]),
+    mutationUiFile("failed.ts", "not-landed", [{ status: "rejected", application: "rejected", operationLine: 2, reason: "invalid" }]),
+    { ...mutationUiFile("cancelled.ts", "unchanged-at-preparation", [{ status: "held", application: "held", operationLine: 3, reason: "stale" }]), status: "cancelled" },
+  ] } };
+  const draw = mountedPreview(renderEditCall, renderEditResult, result, { input: "" });
+  assert.match(draw("condensed", 56).at(-1), /1 file unconfirmed/);
+  assert.match(draw("ultra", 56)[0], /1 file unconfirmed/);
+  const wide = draw("extended", 220);
+  const footer = wide.at(-1);
+  for (const expected of [/1 file unconfirmed/, /1 file failed/, /1 file cancelled/, /1 change rejected/, /1 change held/]) assert.match(footer, expected);
+  assert.doesNotMatch(footer, /\+\d+ -\d+/);
+  assert.match(wide.join("\n"), /cancelled/);
+  assert.match(wide.join("\n"), /rejected invalid/);
+  assert.match(wide.join("\n"), /held stale/);
+});
+
+test("mutation footer skips oversized optional paths but retains authority and short metrics", () => {
+  const file = mutationUiFile(`src/${"long-optional-path/".repeat(30)}result.ts`);
+  file.confirmation.snapshot = "unconfirmed";
+  const result = { content: [{ type: "text", text: "written rows" }], details: { schemaVersion: 1, status: "success", files: [file] } };
+  const draw = mountedPreview(renderWriteCall, renderWriteResult, result, { path: file.path, content: "alpha" });
+  const footer = draw("extended", 88).at(-1);
+  assert.match(footer, /rows unconfirmed/);
+  assert.match(footer, /hash 12345678/);
+  assert.match(footer, /\+5 -0 lines/);
+  assert.doesNotMatch(footer, /long-optional-path/);
+});
+
+test("ordinary errors and legacy hash receipts survive mounted density cycling", () => {
+  const error = { isError: true, content: [{ type: "text", text: "find failed: permission denied" }] };
+  const errorDraw = mountedPreview(renderFindCall, renderFindResult, error, { patterns: ["*.ts"] });
+  for (const density of ["condensed", "normal", "extended"]) {
+    assert.match(errorDraw(density).join("\n"), /permission denied/);
+    assert.match(errorDraw(density).at(-1), /path search failed/);
+  }
+  const legacy = { content: [{ type: "text", text: "[src/legacy.ts#ABCD1234]\nEdited src/legacy.ts: first changed line 1.\n\n1:old receipt" }] };
+  const legacyDraw = mountedPreview(renderEditCall, renderEditResult, legacy, { input: "" });
+  for (const density of ["condensed", "normal", "extended"]) {
+    const lines = legacyDraw(density);
+    assert.match(lines.at(-1), /hash ABCD1234 \(legacy\)/);
+    assert.doesNotMatch(lines.at(-1), /\+\d+ -\d+/);
+  }
+});
+
+function matchesPageFixture(blocks, contextLines) {
+  const path = "src/matches.ts";
+  const groups = blocks.map(block => ({ path, owner: block.owner, outline: block.outline ?? [], matches: block.delivered.filter(row => row.matched).map(row => ({ path, line: row.line, text: row.text, textClipped: Boolean(row.clipped), spans: [{ startByte: 0, endByte: 6 }], role: "use", owner: block.owner, outline: block.outline ?? [], enrichment: "parsed" })) }));
+  const sourceRows = blocks.flatMap(block => block.delivered.filter(row => !row.clipped).map(row => ({ path, line: row.line, text: row.text, visibility: "visible_complete", transformation: "verbatim" })));
+  const clipped = blocks.flatMap(block => block.delivered).filter(row => row.clipped).length;
+  const text = blocks.map((block, index) => {
+    const header = groups[index].outline.length ? `### ${path} · ${groups[index].matches.length} matches`
+      : `### ${path}:${block.owner.start}-${block.owner.end} [${block.owner.kind} ${block.owner.name} · ${groups[index].matches.length} matches]`;
+    const outline = groups[index].outline.map(item => `[${item.start}-${item.end}]: ${item.kind} ${item.name}`).join("\n");
+    return `${header}\n${outline}\n${block.delivered.map(row => `${row.line}${row.matched ? ":" : "-"} ${row.text}`).join("\n")}\n`;
+  }).join("\n");
+  const count = groups.reduce((sum, group) => sum + group.matches.length, 0);
+  const tier = contextLines ?? 2;
+  return { content: [{ type: "text", text }], details: { envelope: { status: "success", artifacts: [`[${path}#ABCD1234]`] }, native: { schemaVersion: 1, operation: "pi_nav_search", diagnostics: [], completeness: { returned: count, total: count, complete: true }, data: {
+    mode: "matches", groups, sourceRows, filter: [], targets: [], exceptions: [], cursor: null, executionDiagnostics: [],
+    resolved: { pattern: "needle", syntax: "literal", case: "smart", effectiveCase: "sensitive", contextLines, contextMode: contextLines === null ? "auto" : "explicit", contextDefaultTier: tier, contextWindows: { c2: tier === 2 ? blocks.length : 0, c1: tier === 1 ? blocks.length : 0, c0: tier === 0 ? blocks.length : 0 } },
+    coverage: { complete: true, occurrences: count, groups: groups.length, returnedGroups: groups.length, pageStartGroup: 0, pageStartMatch: 0, nextMatch: 0, more: false, clippedSourceLines: clipped, omittedExceptions: 0 },
+  } } } };
+}
+
+test("Matches auto context retains delivered useful rows under their true same-path owners", () => {
+  const result = matchesPageFixture([
+    { owner: { kind: "function", name: "alpha", start: 1, end: 90 }, delivered: [10, 40, 50, 60, 80].map(line => ({ line, text: `${line === 50 ? "needle " : ""}alpha-${line}`, matched: line === 50 })) },
+    { owner: { kind: "function", name: "beta", start: 91, end: 180 }, delivered: [100, 120, 130, 140, 160].map(line => ({ line, text: `${line === 130 ? "needle " : ""}beta-${line}`, matched: line === 130 })) },
+  ], null);
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal" });
+  const extended = draw("extended").join("\n");
+  for (const line of [10, 40, 60, 80]) assert.match(extended, new RegExp(`${line} ┆ alpha-${line}`));
+  for (const line of [100, 120, 140, 160]) assert.match(extended, new RegExp(`${line} ┆ beta-${line}`));
+  const alpha = extended.slice(extended.indexOf("[function alpha]"), extended.indexOf("src/matches.ts:91-180"));
+  const beta = extended.slice(extended.indexOf("[function beta]"));
+  assert.doesNotMatch(alpha, /beta-\d+/);
+  assert.doesNotMatch(beta, /alpha-\d+/);
+  const condensed = draw("condensed").join("\n");
+  assert.match(condensed, /50 │ needle alpha-50/);
+  assert.match(condensed, /130 │ needle beta-130/);
+});
+
+test("Matches clipped match remains beside complete context without certifying its fragment", () => {
+  const result = matchesPageFixture([{ owner: { kind: "function", name: "clipped", start: 1, end: 40 }, delivered: [
+    { line: 20, text: "before" }, { line: 21, text: "…[100 bytes omitted] needle fragment", matched: true, clipped: true }, { line: 22, text: "after" },
+  ] }], 1);
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal", contextLines: 1 });
+  const extended = draw("extended").join("\n");
+  assert.match(extended, /20 ┆ before/);
+  assert.match(extended, /21 │ .*needle fragment/);
+  assert.match(extended, /21 │ \[clipped; not source authority\].*needle fragment/);
+  assert.match(extended, /22 ┆ after/);
+  assert.match(extended, /Presentation: 1 oversized source line clipped/);
+  assert.match(extended, /Authority: clipped source rows are not certified/);
+  assert.match(extended, /\[src\/matches\.ts#ABCD1234\] lines 20,22/);
+  assert.doesNotMatch(extended, /lines 20-22/);
+});
+
+test("Matches explicit C2 preserves blank-gap context and first-block ownership after coalescing splits", () => {
+  const owner = { kind: "function", name: "flood", start: 1, end: 100 };
+  const outline = [{ ...owner, selected: true }];
+  // Native groups cap at 20 matches even within the SAME owner. C2 counts
+  // useful rows, not numerical distance; shared 45/50 context is emitted once.
+  const first = [10, 15, ...Array.from({ length: 20 }, (_, index) => index + 20), 45, 50].map(line => ({ line, text: line >= 20 && line <= 39 ? `needle-${line}` : `context-${line}`, matched: line >= 20 && line <= 39 }));
+  const second = [...Array.from({ length: 20 }, (_, index) => index + 60), 90, 95].map(line => ({ line, text: line <= 79 ? `needle-${line}` : `context-${line}`, matched: line <= 79 }));
+  const result = matchesPageFixture([{ owner, outline, delivered: first }, { owner, outline, delivered: second }], 2);
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal", contextLines: 2 });
+  const extended = draw("extended").join("\n");
+  const headers = [...extended.matchAll(/src\/matches\.ts:1-100 \[function flood\]/g)].map(match => match.index);
+  assert.equal(headers.length, 2);
+  const firstBlock = extended.slice(headers[0], headers[1]);
+  const secondBlock = extended.slice(headers[1]);
+  for (const line of [10, 15, 45, 50]) assert.match(firstBlock, new RegExp(`${line} ┆ context-${line}`));
+  for (const line of [90, 95]) assert.match(secondBlock, new RegExp(`${line} ┆ context-${line}`));
+  assert.doesNotMatch(firstBlock, /needle-60|context-90/);
+  assert.doesNotMatch(secondBlock, /needle-20|context-45|context-50/);
+  assert.equal((extended.match(/45 ┆ context-45/g) ?? []).length, 1);
+  assert.match(firstBlock, /39 │ needle-39/);
+  assert.match(secondBlock, /79 │ needle-79/);
+  assert.doesNotMatch(extended, /clipped; not source authority/);
+});
+
+test("Matches saved same-path data without delivered block identity falls back without guessed owners", () => {
+  const result = matchesPageFixture([
+    { owner: { kind: "function", name: "alpha", start: 1, end: 40 }, delivered: [{ line: 20, text: "needle alpha", matched: true }] },
+    { owner: { kind: "function", name: "beta", start: 41, end: 80 }, delivered: [{ line: 60, text: "needle beta", matched: true }] },
+  ], null);
+  result.content[0].text = "Saved source context without group attribution\n20:needle alpha\n60:needle beta";
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal" });
+  const extended = draw("extended").join("\n");
+  assert.match(extended, /20:needle alpha/);
+  assert.match(extended, /60:needle beta/);
+  assert.doesNotMatch(extended, /\[function alpha\]|\[function beta\]/);
+});
+
+test("mutation mounted width reflow restores the whole outcome after a compact critical footer", () => {
+  const result = { content: [{ type: "text", text: "mixed outcome" }], details: { schemaVersion: 1, status: "partial", files: [
+    mutationUiFile("a.ts"), mutationUiFile("b.ts", "restored-after-failure", [{ status: "accepted", application: "prepared-only", operationLine: 8 }]),
+    mutationUiFile("c.ts", "final-state-unconfirmed", [{ status: "accepted", application: "unconfirmed", operationLine: 13 }]),
+  ] } };
+  const draw = mountedPreview(renderEditCall, renderEditResult, result, { input: "" });
+  const narrow = draw("condensed", 56).at(-1);
+  assert.match(narrow, /1 file unconfirmed/);
+  assert.match(narrow, /1 file failed/);
+  assert.doesNotMatch(narrow, /\+\d+ -\d+/);
+  for (const width of [88, 120]) {
+    const footer = draw("condensed", width).at(-1);
+    assert.match(footer, /1 file unconfirmed/);
+    assert.match(footer, /1 file failed/);
+    assert.match(footer, /edited 1\/3 files/);
+    assert.doesNotMatch(footer, /\+\d+ -\d+/);
+  }
+  assert.equal(draw("condensed", 56).at(-1), narrow, "width reflow returns to the same compact result without rehook");
+});
+
+test("mutation many-category footer keeps exact unknown count and rows marker before long optional paths", () => {
+  const path = `src/${"long-optional-path/".repeat(30)}unknown.ts`;
+  const file = mutationUiFile(path, "final-state-unconfirmed", [
+    { status: "accepted", application: "prepared-only", operationLine: 1 },
+    { status: "held", application: "held", operationLine: 2, reason: "stale" },
+    { status: "rejected", application: "rejected", operationLine: 3, reason: "invalid" },
+  ]);
+  file.confirmation.snapshot = "unconfirmed";
+  const result = { content: [{ type: "text", text: "unconfirmed outcome" }], details: { schemaVersion: 1, status: "partial", files: [file] } };
+  const draw = mountedPreview(renderEditCall, renderEditResult, result, { input: `[${path}#12345678]\nREPLACE 1:\n+new` });
+  const narrow = draw("condensed", 56).at(-1);
+  assert.match(narrow, /1 file unconfirmed/);
+  assert.match(narrow, /rows unconfirmed/);
+  assert.doesNotMatch(narrow, /long-optional-path|\+\d+ -\d+/);
+  const wide = draw("extended", 220).at(-1);
+  for (const fact of [/1 file unconfirmed/, /rows unconfirmed/, /edit unconfirmed/, /1 change held/, /1 change rejected/, /1 change not applied/]) assert.match(wide, fact);
+  assert.doesNotMatch(wide, /long-optional-path|\+\d+ -\d+/);
+});
+
+test("mutation compact physical summary keeps larger file counts inside the published details bound", () => {
+  const files = Array.from({ length: 512 }, (_, index) => {
+    const file = mutationUiFile(`unknown-${index}.ts`, "final-state-unconfirmed", []);
+    file.confirmation.snapshot = "unconfirmed";
+    return file;
+  });
+  files.push(mutationUiFile("failed.ts", "not-landed", []));
+  const result = { content: [{ type: "text", text: "bounded many-file outcome" }], details: { schemaVersion: 1, status: "partial", files } };
+  assert.ok(Buffer.byteLength(JSON.stringify(result.details)) < 256 * 1024, "fixture stays within the producer details ceiling");
+  const draw = mountedPreview(renderEditCall, renderEditResult, result, { input: "" });
+  const narrow = draw("condensed", 56).at(-1);
+  assert.match(narrow, /512 files unconfirmed/);
+  assert.match(narrow, /rows unconfirmed/);
+  assert.doesNotMatch(narrow, /\+\d+ -\d+/);
+  const wide = draw("condensed", 120).at(-1);
+  assert.match(wide, /512 files unconfirmed/);
+  assert.match(wide, /1 file failed/);
+  assert.match(wide, /edit unconfirmed/);
+});
+
+test("ordinary typed failed and cancelled mutation footers retain clear outcome wording", () => {
+  for (const [tool, call, render] of [["edit", renderEditCall, renderEditResult], ["write", renderWriteCall, renderWriteResult]]) {
+    for (const state of ["failed", "cancelled"]) {
+      const file = mutationUiFile(`${state}.ts`, "not-landed", [{ status: "accepted", application: "prepared-only", operationLine: 1 }]);
+      file.status = state;
+      const result = { content: [{ type: "text", text: `${tool} ${state}` }], details: { schemaVersion: 1, status: "error", files: [file] } };
+      const draw = mountedPreview(call, render, result, tool === "edit" ? { input: "" } : { path: file.path, content: "new" });
+      for (const width of [56, 88, 120]) {
+        const footer = draw("condensed", width).at(-1);
+        assert.match(footer, new RegExp(`${tool} ${state}`));
+        assert.match(footer, new RegExp(`1 file ${state}`));
+        assert.doesNotMatch(footer, /\+\d+ -\d+/);
+      }
+    }
+  }
+});
+
+test("Matches retains complete Unicode line/paragraph separator context suffixes", () => {
+  for (const separator of ["\u2028", "\u2029"]) {
+    const suffix = `prefix${separator}UNICODE_TAIL`;
+    const result = matchesPageFixture([{ owner: { kind: "function", name: "unicode", start: 1, end: 40 }, delivered: [
+      { line: 20, text: "needle match", matched: true }, { line: 21, text: suffix }, { line: 22, text: "after" },
+    ] }], 2);
+    const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal", contextLines: 2 });
+    const extended = draw("extended").join("\n");
+    assert.ok(extended.includes(suffix), `complete U+${separator.codePointAt(0).toString(16)} context suffix survives`);
+    assert.match(extended, /21 ┆ prefix/);
+    assert.doesNotMatch(extended, /clipped; not source authority|oversized source line clipped/);
+    assert.match(extended, /\[src\/matches\.ts#ABCD1234\] lines 20-22/);
+  }
+});
+
+test("Matches clipped fragment notice stays visible before long payload at 56/88 columns", () => {
+  // Native bounded_line retains a 2,000-byte window around this match in a
+  // 4,006-byte ASCII source row; the complete row is absent from sourceRows.
+  const fragment = `…[1000 bytes omitted] ${"x".repeat(1000)}needle${"x".repeat(994)} …[1006 bytes omitted]`;
+  const result = matchesPageFixture([{ owner: { kind: "function", name: "long_fragment", start: 1, end: 40 }, delivered: [
+    { line: 20, text: "before" }, { line: 21, text: fragment, matched: true, clipped: true }, { line: 22, text: "after" },
+  ] }], 1);
+  result.details.native.data.groups[0].matches[0].spans = [{ startByte: 2000, endByte: 2006 }];
+  const draw = mountedPreview(renderGrepCall, renderGrepResult, result, { pattern: "needle", syntax: "literal", contextLines: 1 });
+  for (const width of [56, 88]) {
+    const lines = draw("extended", width);
+    const row = lines.find(line => /21 │/.test(line));
+    assert.ok(row, `clipped match is selected at width ${width}`);
+    assert.match(row, /21 │ \[clipped; not source authority\]/);
+    const authority = lines.find(line => /\[src\/matches\.ts#ABCD1234\]/.test(line));
+    assert.match(authority, /lines 20,22/);
+    assert.doesNotMatch(authority, /lines 20-22/);
+  }
+});
+
+test("real diagnostic text mentioning the density shortcut keeps its original body role", () => {
+  setDensityLevel("normal");
+  const theme = { fg: (role, text) => `«${role}»${text}«/${role}»`, bold: text => text };
+  const result = { content: [{ type: "text", text: "note Ctrl+U to show here\nplain second line" }] };
+  const lines = renderGrepResult(result, { expanded: false, width: 120 }, theme, { isError: true, width: 120 }).render(120);
+  const note = lines.find(line => line.includes("note Ctrl+U to show here"));
+  assert.ok(note);
+  assert.doesNotMatch(note, /«muted»note Ctrl/u, "source words are not a generated omission notice");
+  assert.ok(lines.some(line => line.includes("plain second line")));
+});

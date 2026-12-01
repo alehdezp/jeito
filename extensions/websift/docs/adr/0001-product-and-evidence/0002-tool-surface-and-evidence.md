@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Public tool contracts and evidence model"
 audience: mixed
 parent: docs/adr/0001-product-and-evidence/README.md
@@ -26,7 +26,7 @@ related: [docs/adr/0002-internal-architecture/README.md, docs/adr/0005-provider-
 
 This micro-decision inherits its objective and settled constraints from [ADR-001 — the folder master ADR](README.md). It is superseded by [ADR-001.003](0003-core-search-and-provider-specialists.md): the four evidence verbs remain the everyday core, but provider-specialist activation means they are no longer the complete registered inventory.
 
-`alehdezp` owns the decision. Historical metadata remains `decision_status: superseded`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated` for the four-tool core contract.
+`apadron` owns the decision. Historical metadata remains `decision_status: superseded`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated` for the four-tool core contract.
 
 ## Decision
 

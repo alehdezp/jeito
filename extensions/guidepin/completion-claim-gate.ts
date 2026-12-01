@@ -1,0 +1,1755 @@
+// Wave D4/N2 + Wave E3 + Wave H1 + Piece A — Deterministic L0–L3 Proof Provenance,
+// Honest Epistemic Handoffs (incl. HONEST_CEILING_ESCALATION), & JTMS Belief Tracking.
+// Enforces the Strict pi-onlooker Zero-False-Alarm Law:
+//   - Recognizes valid handoff modes: VERIFIED_CLOSED, FORK_READY_FOR_USER, BOUNDED_ASSUMPTION_LANDED, HONEST_CEILING_ESCALATION.
+//   - Tracks highest achieved evidence tier (L0_NONE -> L1_STATIC -> L2_PROXY_OR_MOCK -> L3_LIVE_PROVEN).
+//   - Fires at most ONCE per user turn (disabled when isCompacting or user aborted).
+
+import {
+  extractEditedPaths,
+  getProvenExitZeroSegmentIndices,
+  getProvenExitZeroSegments,
+  isBashFailure,
+  isToolError,
+  normalizeShellSegment,
+  splitShellSegmentsWithOps,
+  type ToolResultLike,
+} from "./append-salience.ts";
+
+export const COMPLETION_CLAIM_GATE_ENTRY_TYPE = "harness-completion-claim-gate";
+export const COMPLETION_CLAIM_GATE_TAG = "[completion-claim-gate]";
+
+export type EvidenceTier = "L0_NONE" | "L1_STATIC" | "L2_PROXY_OR_MOCK" | "L3_LIVE_PROVEN";
+export type HandoffMode =
+  | "VERIFIED_CLOSED"
+  | "FORK_READY_FOR_USER"
+  | "BOUNDED_ASSUMPTION_LANDED"
+  | "HONEST_CEILING_ESCALATION";
+
+export interface AssistantMessageLike {
+  role?: string;
+  stopReason?: string;
+  content?: string | ReadonlyArray<{ type?: string; text?: string }>;
+  timestamp?: number;
+}
+
+export interface JustifiedBelief {
+  id: string;
+  seq: number;
+  toolName: string;
+  toolCallId?: string;
+  expectExpr: string;
+  seamKind?: string;
+  files: string[];
+  status: "justified" | "violated" | "unproven_negative" | "retracted" | "seam_alert" | "resolved";
+  retractedAtSeq?: number;
+  retractedByPath?: string;
+  retractedReason?: string;
+  resolvedAtSeq?: number;
+}
+
+export interface CompletionGateEvaluation {
+  shouldNudge: boolean;
+  reason:
+    | "unverified-completion-claim"
+    | "unresolved-failing-test"
+    | "proof-calibration"
+    | "fork-ready-for-user"
+    | "honest-ceiling-escalation"
+    | "bounded-assumption-landed"
+    | "no-unverified-mutation"
+    | "no-completion-claim"
+    | "already-nudged-this-turn"
+    | "aborted"
+    | "compacting"
+    | "no-assistant-message";
+  handoffMode?: HandoffMode;
+  evidenceTier: EvidenceTier;
+  matchedClaim?: string;
+  lastMutationSeq: number;
+  lastVerifiedSeq: number;
+  unverifiedFiles: string[];
+  unresolvedFailedTestFiles: string[];
+  retractedBeliefs: JustifiedBelief[];
+  nudgeMessage?: string;
+}
+
+export interface UnresolvedFailedTestEntry {
+  file: string;
+  failedAtSeq: number;
+  status: "failed" | "pendingReverify";
+  omittedFromLaterPass: boolean;
+  prefixDir?: string;
+}
+
+export interface CompletionGateSnapshot {
+  seq: number;
+  firstMutationSeq: number;
+  hasObservedWorkspaceMutation: boolean;
+  lastMutationSeq: number;
+  lastVerifiedSeq: number;
+  maxEvidenceTier: EvidenceTier;
+  nudgedThisTurn: boolean;
+  mutatedFiles: string[];
+  unresolvedFailedTestFiles: string[];
+  preEditBaselineFailures: string[];
+  beliefs: JustifiedBelief[];
+  retractedBeliefs: JustifiedBelief[];
+}
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function extractResultText(content: ToolResultLike["content"]): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => (block && typeof block === "object" && typeof block.text === "string" ? block.text : ""))
+    .join("\n");
+}
+
+function extractAssistantText(message: AssistantMessageLike | undefined): string {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content)) return "";
+  return message.content
+    .filter((b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text!)
+    .join("\n");
+}
+
+function normalizeTrackPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/::.*$/, "")
+    .replace(/:(?:\d+(?:\.\.\d+|-\d*|\+\d+)?|full|raw)$/, "")
+    .replace(/#[^/]+$/, "");
+}
+
+function pathsMatch(a: string, b: string): boolean {
+  const na = normalizeTrackPath(a);
+  const nb = normalizeTrackPath(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na.endsWith(`/${nb}`) || nb.endsWith(`/${na}`)) return true;
+  return false;
+}
+
+function extractObservedFiles(event: ToolResultLike): string[] {
+  const out = new Set<string>();
+  const add = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const norm = normalizeTrackPath(val);
+    if (norm) out.add(norm);
+  };
+  const input = asRecord(event.input);
+  add(input?.path);
+  add(input?.target);
+  if (Array.isArray(input?.paths)) {
+    for (const p of input.paths) add(p);
+  } else if (typeof input?.paths === "string") {
+    for (const part of input.paths.split(",")) add(part);
+  }
+  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+    if (!container) continue;
+    add(container.path);
+    add(container.target);
+    if (Array.isArray(container.files)) {
+      for (const f of container.files) {
+        if (typeof f === "string") add(f);
+        else if (f && typeof f === "object") add((f as { path?: unknown }).path);
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+function extractVerifyOk(event: ToolResultLike): boolean | undefined {
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    const verify = asRecord(container?.verify);
+    if (verify && typeof verify.ok === "boolean") return verify.ok;
+  }
+  return undefined;
+}
+
+const VERIFICATION_BASH_CMD_RE =
+  /(?:^|[;&|]\s*|\s)(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify|check|build|typecheck|lint)))\b|node\s+(?:[^\n]*\s)?--test\b|(?:(?:npx|bunx)\s+|(?:\S*\/\.bin\/))?(?:vitest|jest|mocha|ava|playwright|tsc|eslint|biome|prettier\s+--check)\b|(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\.|(?:python3?|uv\s+run)\s+[^\n]*(?:pytest|unittest)\b|(?:pytest|ruff\s+check|mypy|pyright|flake8)\b|cargo\s+(?:test|check|clippy)\b|go\s+(?:test|vet|build)\b|make\s+(?:test|check|verify)\b)/i;
+
+const STATIC_ONLY_CMD_RE =
+  /(?:^|[;&|]\s*|\s)(?:(?:npx\s+)?(?:tsc|eslint|biome|prettier\s+--check)\b|(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?run\s+(?:typecheck|lint))\b|(?:mypy|pyright|ruff\s+check|flake8)\b|cargo\s+(?:check|clippy)\b|go\s+vet\b)/i;
+
+const HTTP_PROXY_CMD_RE =
+  /(?:^|[;&|]\s*|\s)(?:curl|wget|http)\b/i;
+
+const EGO_BROWSER_CODE_RE =
+  /\bego\s*\.\s*(?:run|xray|captureStrip|visualDiff|snapshot|act)\s*\(/;
+
+const PLAYWRIGHT_CMD_RE =
+  /\bplaywright\b/i;
+
+const LIVE_E2E_TEST_CMD_RE =
+  /(?:\b(?:e2e|end[-_]?to[-_]?end|integration|real[-_]?binary|live[-_.]?test|smoke|browser[-_.]?test|acceptance)\b|(?:^|\/|-)(?:e2e|live|real|integration|smoke)(?:[-_./]|$))/i;
+
+const MOCK_TEST_CONTENT_RE =
+  /\b(?:vi\.mock|jest\.mock|mock\.patch|sinon\.stub|createMock|mockCli|mockAdapter)\b/;
+
+const EVIDENCE_TIER_RANK: Record<EvidenceTier, number> = {
+  L0_NONE: 0,
+  L1_STATIC: 1,
+  L2_PROXY_OR_MOCK: 2,
+  L3_LIVE_PROVEN: 3,
+};
+
+function maxTier(a: EvidenceTier, b: EvidenceTier): EvidenceTier {
+  return EVIDENCE_TIER_RANK[b] > EVIDENCE_TIER_RANK[a] ? b : a;
+}
+
+function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok === "env") {
+      i += 1;
+      continue;
+    }
+    if (tok === "timeout" && i + 1 < tokens.length && /^\d+[smhd]?$/.test(tokens[i + 1]!)) {
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(i);
+}
+
+const STATIC_ONLY_TOOLS = new Set([
+  "tsc",
+  "eslint",
+  "biome",
+  "pyright",
+  "mypy",
+  "flake8",
+  "pylint",
+]);
+
+const JS_RUNTIME_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--env-file",
+  "--conditions",
+  "-C",
+  "--cwd",
+  "--tsconfig",
+]);
+
+const NODE_MODULES_OR_BIN_RE = /(?:^|\/)(?:node_modules|\.bin)(?:\/|$)/i;
+const UNIT_TEST_SCRIPT_RE = /(?:\.(?:test|spec)\.[^./]+$|(?:^|\/)test_[^/]+\.py$|_test\.py$)/i;
+
+function isJsRuntimeSyntaxCheckFlag(arg: string): boolean {
+  return arg === "--check" || arg.startsWith("--check=") || arg === "-c";
+}
+
+function isDisqualifyingJsRuntimeFlag(arg: string): boolean {
+  return (
+    isJsRuntimeSyntaxCheckFlag(arg)
+    || arg === "--test"
+    || arg === "-e"
+    || arg === "--eval"
+    || arg === "-p"
+    || arg === "--print"
+    || arg === "--version"
+    || arg === "-v"
+    || arg === "--help"
+    || arg === "-h"
+  );
+}
+
+function unwrapCommandInvocation(tokens: readonly string[]): {
+  bin: string;
+  baseBin: string;
+  args: string[];
+} | null {
+  if (tokens.length === 0) return null;
+  let bin = tokens[0]!;
+  let args = tokens.slice(1);
+  let baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+
+  if ((baseBin === "npx" || baseBin === "bunx") && args.length > 0) {
+    const npxValueFlags = new Set(["-p", "--package", "-c", "--call", "--cache", "--userconfig"]);
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (tok === "--") {
+        idx += 1;
+        break;
+      }
+      if (npxValueFlags.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx < args.length) {
+      bin = args[idx]!;
+      args = args.slice(idx + 1);
+      baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+    }
+  } else if ((baseBin === "pnpm" || baseBin === "yarn") && (args[0] === "exec" || args[0] === "dlx") && args.length >= 2) {
+    bin = args[1]!;
+    args = args.slice(2);
+    baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+  } else if (baseBin === "uv" && args[0] === "run" && args.length >= 2) {
+    const uvValueFlags = new Set(["--with", "--python", "-p", "--directory", "-C", "--group", "--extra"]);
+    let idx = 1;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (tok === "--") {
+        idx += 1;
+        break;
+      }
+      if (uvValueFlags.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx < args.length) {
+      bin = args[idx]!;
+      args = args.slice(idx + 1);
+      baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+    }
+  }
+
+  return { bin, baseBin, args };
+}
+
+function isStaticToolCall(toolBase: string, toolArgs: readonly string[]): boolean {
+  if (STATIC_ONLY_TOOLS.has(toolBase)) return true;
+  if (toolBase === "ruff") {
+    return toolArgs[0] === "check" || toolArgs.includes("--check");
+  }
+  if (toolBase === "prettier") {
+    return toolArgs.some((a) => a === "--check" || a === "-c" || a === "--list-different" || a === "-l");
+  }
+  return false;
+}
+
+function isStaticOnlySegment(rawSegment: string): boolean {
+  const norm = normalizeShellSegment(rawSegment);
+  if (!norm) return false;
+  const tokens = stripLeadingEnvAndWrappers(tokenizeShellCommand(norm));
+  const inv = unwrapCommandInvocation(tokens);
+  if (!inv) return false;
+  const { baseBin, args } = inv;
+
+  if (baseBin === "node" || baseBin === "tsx" || baseBin === "ts-node" || baseBin === "bun") {
+    const effectiveArgs = baseBin === "bun" && args[0] === "run" ? args.slice(1) : args;
+    if (effectiveArgs.some(isJsRuntimeSyntaxCheckFlag)) return true;
+    let idx = 0;
+    while (idx < effectiveArgs.length) {
+      const a = effectiveArgs[idx]!;
+      if (JS_RUNTIME_VALUE_FLAGS.has(a)) {
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      if (NODE_MODULES_OR_BIN_RE.test(a)) {
+        const toolBase = (a.includes("/") ? a.split("/").pop() ?? a : a)
+          .replace(/\.[cm]?[jt]s$/i, "")
+          .toLowerCase();
+        if (isStaticToolCall(toolBase, effectiveArgs.slice(idx + 1))) return true;
+      }
+      break;
+    }
+  }
+
+  if (isStaticToolCall(baseBin, args)) return true;
+
+  if ((baseBin === "python" || baseBin === "python3") && args[0] === "-m" && args[1]) {
+    const mod = args[1].toLowerCase();
+    if (mod === "py_compile" || isStaticToolCall(mod, args.slice(2))) return true;
+  }
+
+  if (baseBin === "cargo" && (args[0] === "check" || args[0] === "clippy")) return true;
+  if (baseBin === "go" && args[0] === "vet") return true;
+
+  if (baseBin === "npm" || baseBin === "pnpm" || baseBin === "yarn" || baseBin === "bun") {
+    const pmValueFlags = new Set(["--prefix", "-C", "--cwd", "--workspace", "-w", "--filter", "-F"]);
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (pmValueFlags.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = args[idx];
+    const script = args[idx + 1];
+    if (sub === "run" && script && /^(?:typecheck|lint)(?::|$)/i.test(script)) return true;
+    if ((baseBin === "yarn" || baseBin === "pnpm") && sub && /^(?:typecheck|lint)(?::|$)/i.test(sub)) return true;
+  }
+
+  return false;
+}
+
+function isScriptArgPath(arg: string, scriptExtRe: RegExp): boolean {
+  if (!arg || arg.startsWith("-")) return false;
+  if (NODE_MODULES_OR_BIN_RE.test(arg)) return false;
+  if (UNIT_TEST_SCRIPT_RE.test(arg) && !LIVE_E2E_TEST_CMD_RE.test(arg)) return false;
+  if (scriptExtRe.test(arg)) return true;
+  if (/^(?:\.?\/|\/tmp\/|bin\/|scripts\/|dist\/|build\/)/.test(arg)) return true;
+  return false;
+}
+
+function isLiveExecutionSegment(rawSegment: string): boolean {
+  const norm = normalizeShellSegment(rawSegment);
+  if (!norm) return false;
+  const tokens = stripLeadingEnvAndWrappers(tokenizeShellCommand(norm));
+  if (tokens.length === 0) return false;
+  let bin = tokens[0]!;
+  let args = tokens.slice(1);
+
+  if (bin === "uv" && args[0] === "run" && args.length >= 2) {
+    bin = args[1]!;
+    args = args.slice(2);
+  }
+
+  const baseBin = bin.includes("/") ? bin.split("/").pop() ?? bin : bin;
+
+  // 1. Direct compiled/local binary invocation: ./target/(debug|release)/<bin>, ./bin/<bin>, ./dist/<bin>, /tmp/<bin>
+  if (
+    !NODE_MODULES_OR_BIN_RE.test(bin)
+    && (
+      /(?:^|\/)target\/(?:debug|release)\/[^/\s]+$/.test(bin)
+      || /^\.\/(?:bin|dist|build)\/[^/\s]+$/.test(bin)
+      || /^\/tmp\/[^/\s]+$/.test(bin)
+    )
+  ) {
+    return true;
+  }
+
+  // 2. `go run ...` or `cargo run ...`
+  if ((baseBin === "go" || baseBin === "cargo") && args[0] === "run") {
+    return true;
+  }
+
+  // 3. `node <script>` / `tsx <script>` / `ts-node <script>` / `bun <script>`
+  if (baseBin === "node" || baseBin === "tsx" || baseBin === "ts-node" || baseBin === "bun") {
+    const startIdx = baseBin === "bun" && args[0] === "run" ? 1 : 0;
+    const effectiveArgs = args.slice(startIdx);
+    // Scan ALL tokens/args upfront for disqualifying flags before inspecting positional script paths.
+    if (effectiveArgs.some(isDisqualifyingJsRuntimeFlag)) {
+      return false;
+    }
+    let idx = 0;
+    while (idx < effectiveArgs.length) {
+      const a = effectiveArgs[idx]!;
+      if (JS_RUNTIME_VALUE_FLAGS.has(a)) {
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      return isScriptArgPath(a, /\.[cm]?[jt]sx?$/i);
+    }
+    return false;
+  }
+
+  // 4. `python <script>` / `python3 <script>`
+  if (baseBin === "python" || baseBin === "python3") {
+    const valueFlags = new Set(["-W", "-X"]);
+    let idx = 0;
+    while (idx < args.length) {
+      const a = args[idx]!;
+      if (
+        a === "-c" || a === "-m" || a === "-V" || a === "--version"
+        || a === "-h" || a === "--help"
+      ) {
+        return false;
+      }
+      if (valueFlags.has(a)) {
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      return isScriptArgPath(a, /\.py$/i);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+export function isLiveExecutionCommand(cmd: string): boolean {
+  if (!cmd) return false;
+  return getProvenExitZeroSegments(cmd).some((seg) => isLiveExecutionSegment(seg));
+}
+
+function classifySegmentVerificationTier(rawSegment: string): EvidenceTier | null {
+  const norm = normalizeShellSegment(rawSegment);
+  if (!norm) return null;
+
+  // Static-only checks (`tsc`, `eslint`, `biome`, `ruff`, `prettier --check`, `pyright`, `mypy`,
+  // `cargo check`, `go vet`, `tsx --check`, `node --check`, `node ./node_modules/.bin/tsc`, etc.)
+  // are ALWAYS L1_STATIC — even when filenames contain `e2e`, `smoke`, `live`, `integration`, or `playwright`.
+  if (isStaticOnlySegment(norm)) {
+    return "L1_STATIC";
+  }
+
+  if (isLiveExecutionSegment(norm)) {
+    return "L3_LIVE_PROVEN";
+  }
+
+  if (VERIFICATION_BASH_CMD_RE.test(norm)) {
+    if (PLAYWRIGHT_CMD_RE.test(norm) || LIVE_E2E_TEST_CMD_RE.test(norm)) {
+      return "L3_LIVE_PROVEN";
+    }
+    return "L2_PROXY_OR_MOCK";
+  }
+
+  return null;
+}
+
+export function classifyBashVerificationTier(cmd: string): EvidenceTier {
+  if (!cmd) return "L0_NONE";
+  let best: EvidenceTier = "L0_NONE";
+  for (const seg of getProvenExitZeroSegments(cmd)) {
+    const tier = classifySegmentVerificationTier(seg);
+    if (tier) best = maxTier(best, tier);
+  }
+  return best;
+}
+
+function isPassingVerificationCommand(cmd: string): boolean {
+  if (!cmd) return false;
+  return classifyBashVerificationTier(cmd) !== "L0_NONE";
+}
+
+function isPassingVerificationBash(event: ToolResultLike): boolean {
+  if (event.toolName !== "bash") return false;
+  if (isBashFailure(event) || isToolError(event)) return false;
+  const input = asRecord(event.input);
+  const cmd = typeof input?.command === "string" ? input.command.trim() : "";
+  return isPassingVerificationCommand(cmd);
+}
+
+const TEST_FILE_TOKEN_RE =
+  /(?:[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?|tests\/[\w./-]+\.py|(?:[\w./-]+\/)?test_[\w-]+\.py|[\w./-]+_test\.(?:py|go))/gi;
+
+const TEST_GLOB_TOKEN_RE =
+  /(?:[\w./*?[\]{}-]+\.(?:test|spec)\.[cm]?[jt]sx?|tests\/[\w./*?[\]{}-]+\.py|[\w./*?[\]{}-]+_test\.(?:py|go))$/i;
+
+const NARROWED_TEST_FLAG_RE =
+  /(?:--test-name-pattern(?:=|\s)|(?:^|\s)(?:-t|--testNamePattern|--grep|-g|-k|--only|--test-only)\b|(?:^|\s)-run(?:=|\s)|\.py::\S+)/;
+
+const TEST_RUNNER_CMD_RE =
+  /(?:^|[;&|]\s*|\s)(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify)))\b|node\s+(?:[^\n]*\s)?--test\b|(?:npx\s+)?(?:vitest|jest|mocha|ava|playwright\s+test|tsx?\s+[^\n]*\.(?:test|spec)\.)\b|(?:python3?|uv\s+run)\s+[^\n]*(?:pytest|unittest)\b|pytest\b|cargo\s+test\b|go\s+test\b|make\s+test\b)/i;
+
+const GIT_COMMIT_CMD_RE =
+  /(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z](?:\s+\S+)?\s+)*commit\b/;
+const FAILURE_OUTPUT_LINE_RE =
+  /(?:^\s*(?:✖|✗|×|not ok\b|FAIL(?:ED)?\b|ERROR\b|---\s*FAIL:|❯\s|test at\s+)|✖|✗|\bFAIL(?:ED)?\s+[\w./-]+|^\s*file:\s*['"]|^\s*at\s+)/i;
+
+const PASSING_OUTPUT_LINE_RE = /^\s*(?:✔|✓|ok\s+\d+|PASS\b)/;
+
+const EXPLICIT_TEST_RUNNER_FAILURE_RES = [
+  /(?:^|\s)ℹ\s+fail\s+[1-9]\d*\b/,
+  /\bFAIL\s+\S+\.(?:test|spec)\./,
+  /\bFAILED\b.*::/,
+];
+
+function hasUnprovenTestRunnerSegment(cmd: string): boolean {
+  const segments = splitShellSegmentsWithOps(cmd);
+  if (segments.length === 0) return false;
+  const provenIndices = getProvenExitZeroSegmentIndices(segments);
+  return segments.some((seg, idx) => !provenIndices.has(idx) && TEST_RUNNER_CMD_RE.test(seg.text));
+}
+
+function hasExplicitTestRunnerFailureOutput(output: string): boolean {
+  if (!output) return false;
+  const cleaned = stripAnsi(output);
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || PASSING_OUTPUT_LINE_RE.test(line)) continue;
+    if (EXPLICIT_TEST_RUNNER_FAILURE_RES.some((re) => re.test(line))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+}
+
+function cleanTestFilePath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^['"`(]+|['"`),;:]+$/g, "")
+    .replace(/^file:\/\//i, "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/::.*$/, "")
+    .replace(/:\d+(?::\d+)?$/, "");
+}
+
+function extractPrefixDirFromCommand(cmd: string): string | undefined {
+  const prefixMatch = /--prefix\s+['"]?([^\s'"]+)['"]?/.exec(cmd);
+  if (prefixMatch?.[1]) return normalizeTrackPath(prefixMatch[1]).replace(/\/+$/, "");
+  const cdMatch = /(?:^|[;&|]\s*)cd\s+['"]?([^\s'"&;|]+)['"]?\s*(?:&&|;)/.exec(cmd);
+  if (cdMatch?.[1]) return normalizeTrackPath(cdMatch[1]).replace(/\/+$/, "");
+  return undefined;
+}
+
+function tokenizeShellCommand(cmd: string): string[] {
+  const tokens: string[] = [];
+  const re = /'([^']*)'|"([^"]*)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cmd)) !== null) {
+    const tok = m[1] ?? m[2] ?? m[3] ?? "";
+    if (tok) tokens.push(tok);
+  }
+  return tokens;
+}
+
+function parseTestCommand(cmd: string, opts: { provenOnly?: boolean } = {}): {
+  isTest: boolean;
+  files: string[];
+  globs: string[];
+  prefixDir?: string;
+  isNarrowed: boolean;
+  isBroadPackageRun: boolean;
+} {
+  const segments = splitShellSegmentsWithOps(cmd);
+  const provenIndices = opts.provenOnly ? getProvenExitZeroSegmentIndices(segments) : null;
+  let activeCdDir: string | undefined;
+  const testSegments: Array<{ seg: string; prefixDir?: string }> = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!.text;
+    const cdOnly = /^cd\s+['"]?([^\s'"&;|]+)['"]?$/.exec(seg);
+    if (cdOnly?.[1]) {
+      activeCdDir = normalizeTrackPath(cdOnly[1]).replace(/\/+$/, "");
+      continue;
+    }
+    if (provenIndices && !provenIndices.has(i)) continue;
+    if (TEST_RUNNER_CMD_RE.test(seg)) {
+      const segPrefix = extractPrefixDirFromCommand(seg) ?? activeCdDir;
+      testSegments.push({ seg, prefixDir: segPrefix });
+    }
+  }
+  if (testSegments.length === 0) {
+    return { isTest: false, files: [], globs: [], isNarrowed: false, isBroadPackageRun: false };
+  }
+  const files = new Set<string>();
+  const globs = new Set<string>();
+  let isNarrowed = false;
+  let isBroadPackageRun = false;
+  let prefixDir: string | undefined;
+
+  for (const { seg, prefixDir: segPrefix } of testSegments) {
+    if (segPrefix && !prefixDir) prefixDir = segPrefix;
+    const segNarrowed = NARROWED_TEST_FLAG_RE.test(seg);
+    if (segNarrowed) isNarrowed = true;
+    let segFileCount = 0;
+    let segGlobCount = 0;
+    for (const rawTok of tokenizeShellCommand(seg)) {
+      if (rawTok.startsWith("-")) continue;
+      const cleaned = rawTok.replace(/^['"]|['"]$/g, "");
+      if (/[*?[{]/.test(cleaned) && TEST_GLOB_TOKEN_RE.test(cleaned)) {
+        const normGlob = cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
+        globs.add(segPrefix && !normGlob.startsWith("/") && !normGlob.startsWith(`${segPrefix}/`) ? `${segPrefix}/${normGlob}` : normGlob);
+        segGlobCount += 1;
+        continue;
+      }
+      TEST_FILE_TOKEN_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = TEST_FILE_TOKEN_RE.exec(cleaned)) !== null) {
+        const norm = cleanTestFilePath(m[0]);
+        if (!norm || norm.includes("node_modules/")) continue;
+        files.add(segPrefix && !norm.startsWith("/") && !norm.startsWith(`${segPrefix}/`) ? `${segPrefix}/${norm}` : norm);
+        segFileCount += 1;
+      }
+    }
+    if (segFileCount === 0 && segGlobCount === 0 && !segNarrowed) {
+      isBroadPackageRun = true;
+    }
+  }
+  return {
+    isTest: true,
+    files: Array.from(files),
+    globs: Array.from(globs),
+    prefixDir,
+    isNarrowed,
+    isBroadPackageRun,
+  };
+}
+
+function extractFailingTestFilesFromOutput(output: string, invokedFiles: readonly string[]): string[] {
+  if (!output) return [];
+  const cleaned = stripAnsi(output);
+  const found = new Set<string>();
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || PASSING_OUTPUT_LINE_RE.test(line)) continue;
+    if (!FAILURE_OUTPUT_LINE_RE.test(line)) continue;
+    TEST_FILE_TOKEN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = TEST_FILE_TOKEN_RE.exec(line)) !== null) {
+      const candidate = cleanTestFilePath(m[0]);
+      if (!candidate || candidate.includes("node_modules/")) continue;
+      const matchedInvoked = invokedFiles.find((inv) => pathsMatch(inv, candidate));
+      found.add(matchedInvoked ?? candidate);
+    }
+  }
+  return Array.from(found);
+}
+
+function testGlobToRegExp(glob: string): RegExp {
+  const norm = glob.replace(/\\/g, "/").replace(/^\.\//, "");
+  let out = "^";
+  for (let i = 0; i < norm.length; i += 1) {
+    const ch = norm[i]!;
+    if (ch === "*" && norm[i + 1] === "*") {
+      if (norm[i + 2] === "/") {
+        out += "(?:.*/)?";
+        i += 2;
+      } else {
+        out += ".*";
+        i += 1;
+      }
+    } else if (ch === "*") {
+      out += "[^/]*";
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  out += "$";
+  return new RegExp(out, "i");
+}
+
+function testPackagePrefix(filePath: string): string | undefined {
+  const norm = normalizeTrackPath(filePath);
+  const m = /^((?:extensions|packages|apps)\/[^/]+)\//.exec(norm);
+  return m?.[1];
+}
+
+const GENERIC_TEST_DIR_SEGMENTS = new Set([
+  "tests", "test", "specs", "spec", "__tests__", "__specs__",
+  "src", "lib", "pkg", "app", "apps", "components", "packages", "extensions",
+  "unit", "integration", "e2e", "functional", "fixtures",
+]);
+
+function extractNormalizedStem(filePath: string): string {
+  const norm = normalizeTrackPath(filePath);
+  const base = norm.slice(norm.lastIndexOf("/") + 1).toLowerCase();
+  const stripped = base
+    .replace(/^test_/, "")
+    .replace(/\.(?:test|spec)\.[^.]+$/, "")
+    .replace(/_test\.[^.]+$/, "")
+    .replace(/\.[^.]+$/, "");
+  return stripped.replace(/[^a-z0-9]+/g, "");
+}
+
+function extractFeatureDir(filePath: string): string | undefined {
+  const norm = normalizeTrackPath(filePath);
+  const pkg = testPackagePrefix(norm);
+  const rel = pkg ? norm.slice(pkg.length + 1) : norm;
+  const dirSegs = rel.split("/").slice(0, -1);
+  for (let i = dirSegs.length - 1; i >= 0; i -= 1) {
+    const seg = dirSegs[i]!.toLowerCase();
+    if (seg && !GENERIC_TEST_DIR_SEGMENTS.has(seg)) return seg;
+  }
+  return undefined;
+}
+
+function editedPathMatchesBaselineTest(editedPath: string, testPath: string): boolean {
+  if (pathsMatch(editedPath, testPath)) return true;
+  const normEdit = normalizeTrackPath(editedPath);
+  const normTest = normalizeTrackPath(testPath);
+  if (!normEdit || !normTest) return false;
+  const editPkg = testPackagePrefix(normEdit);
+  const testPkg = testPackagePrefix(normTest);
+  if (editPkg && testPkg && editPkg !== testPkg) return false;
+
+  const editStem = extractNormalizedStem(normEdit);
+  const testStem = extractNormalizedStem(normTest);
+  if (testStem.length >= 4 && editStem === testStem) return true;
+
+  const testFeatureDir = extractFeatureDir(normTest);
+  if (testFeatureDir) {
+    const editDirSegs = normEdit.split("/").slice(0, -1).map((s) => s.toLowerCase());
+    return editDirSegs.includes(testFeatureDir);
+  }
+  if (editPkg && testPkg && editPkg === testPkg) return true;
+  return false;
+}
+
+const MUTATING_BASH_SEGMENT_RE =
+  /(?:^|\s)(?:sed\s+-[a-zA-Z]*i|perl\s+-[a-zA-Z]*i|tee\b|cp\b|mv\b|rm\b|mkdir\b|touch\b|chmod\b|chown\b|ln\b|patch\b|truncate\b|git\s+(?:apply|checkout\s+--|restore|reset|revert|cherry-pick|merge|rebase|stash\s+(?:pop|apply)|rm|mv)\b)/i;
+const WORKSPACE_REDIRECT_RE =
+  /(?:^|[^0-9>&])>>?\s*(?!&|\/dev\/null\b|\/tmp\/|\/private\/tmp\/|\/var\/folders\/)\S/;
+const INLINE_SCRIPT_WRITE_RE =
+  /\b(?:writeFileSync|writeFile|appendFileSync|write_text|write_bytes|open\s*\([^)]*['"][wa+])/i;
+
+function isMutatingBashCommand(cmd: string): boolean {
+  if (!cmd) return false;
+  for (const segObj of splitShellSegmentsWithOps(cmd)) {
+    const seg = segObj.text;
+    if (MUTATING_BASH_SEGMENT_RE.test(seg)) return true;
+    if (WORKSPACE_REDIRECT_RE.test(seg)) return true;
+    if (/\b(?:node|python3?|ruby|perl)\s+-(?:e|c)\b/i.test(seg) && INLINE_SCRIPT_WRITE_RE.test(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MUTATING_CODEMODE_CODE_RE =
+  /\b(?:tools\s*\.\s*(?:edit|write)|tx\s*\.\s*(?:transaction|commit|apply|edit|write)|fs\s*\.\s*(?:writeFile|writeFileSync|writeJson|appendFile|appendFileSync|rm|rmSync|unlink|unlinkSync|rename|renameSync|copyFile|copyFileSync|mkdir|mkdirSync)|writeFileSync|writeFile|probe\s*\.\s*promote|refactor\s*\.\s*moveFile)\s*\(|(?<![.\w])(?:edit|write)\s*\(/;
+
+function isMutatingCodemode(event: ToolResultLike, code: string): boolean {
+  if (isToolError(event)) return false;
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (Array.isArray(container?.codeweaveAuthority)) {
+      for (const nested of container.codeweaveAuthority) {
+        const rec = asRecord(nested);
+        if (rec && (rec.toolName === "edit" || rec.toolName === "write") && rec.isError !== true) {
+          return true;
+        }
+      }
+    }
+  }
+  if (!code) return false;
+  if (MUTATING_CODEMODE_CODE_RE.test(code)) return true;
+  if (/\brefactor\s*\.\s*rename\s*\(/.test(code) && !/dryRun\s*:\s*true/.test(code)) return true;
+  for (const m of code.matchAll(/\b(?:sh|tools\s*\.\s*bash)\s*\(\s*(?:\{[^}]*command\s*:\s*)?(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g)) {
+    if (m[2] && isMutatingBashCommand(m[2])) return true;
+  }
+  return false;
+}
+
+function broadRunCoversFailedTest(prefixDir: string | undefined, entry: UnresolvedFailedTestEntry): boolean {
+  if (!prefixDir) return true;
+  const normPrefix = prefixDir.replace(/\/+$/, "");
+  const normFile = normalizeTrackPath(entry.file);
+  if (normFile.startsWith(`${normPrefix}/`)) return true;
+  if (entry.prefixDir && entry.prefixDir === normPrefix) return true;
+  const filePkg = testPackagePrefix(normFile);
+  if (filePkg && filePkg !== normPrefix) return false;
+  return !entry.prefixDir && !normFile.includes("/");
+}
+
+export function formatUnresolvedFailedTestsWarning(files: readonly string[]): string {
+  const list = files.join(", ");
+  return `[UNRESOLVED FAILING TEST DROPPED: ${list} exited non-zero earlier and was omitted from later passing runs — re-run ${list} to EXIT 0 before claiming green or committing]`;
+}
+
+function extractJobId(event: ToolResultLike, text: string): string | undefined {
+  const input = asRecord(event.input);
+  if (typeof input?.id === "string" && input.id.trim()) return input.id.trim();
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (typeof container?.jobId === "string" && container.jobId.trim()) return container.jobId.trim();
+  }
+  const m = /\b(job-\d+)\b/.exec(text);
+  return m?.[1];
+}
+
+function isFailedJobEvent(event: ToolResultLike, text: string): boolean {
+  if (isBashFailure(event) || isToolError(event)) return true;
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (!container) continue;
+    if (container.status === "failed") return true;
+    if (typeof container.exitCode === "number" && container.exitCode !== 0) return true;
+  }
+  return /\[failed\]/i.test(text);
+}
+
+function isCompletedPassingJobEvent(event: ToolResultLike, text: string): boolean {
+  if (isFailedJobEvent(event, text)) return false;
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (!container) continue;
+    if (container.status === "running") return false;
+    if (container.status === "completed" || container.exitCode === 0) return true;
+  }
+  return /\[completed\]/i.test(text) && !/\[running\]/i.test(text);
+}
+
+const HTTP_ERROR_OUTPUT_RE =
+  /\bHTTP\/[12](?:\.\d)?\s+[45]\d\d\b|["']status(?:Code)?["']\s*:\s*[45]\d\d\b|\b(?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Not Found|Unauthorized|Forbidden|Connection refused|Failed to connect|Could not resolve host|Empty reply from server)\b/i;
+const BARE_HTTP_ERROR_CODE_RE = /^\s*(?:000|[45]\d\d)\s*$/;
+const BARE_HTTP_STATUS_ONLY_RE = /^\s*(?:[123]\d\d|HTTP\/[12](?:\.\d)?\s+[123]\d\d(?:\s+[^\r\n]*)?)\s*$/i;
+const HTML_RESPONSE_RE = /<!DOCTYPE\s+html|<html\b|content-type\s*:\s*text\/html\b/i;
+const FRONTEND_UI_FILE_RE = /\.(?:tsx|jsx|vue|svelte|html|htm|css|scss|less)$/i;
+
+function hasJsonPayload(text: string): boolean {
+  if (/content-type\s*:\s*application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(text)) {
+    return true;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const body = /^HTTP\/[12](?:\.\d)?\s+\d{3}\b/i.test(trimmed)
+    ? trimmed.split(/\r?\n\r?\n/).slice(1).join("\n\n").trim()
+    : trimmed;
+  if (!body || (body[0] !== "{" && body[0] !== "[")) return false;
+  try {
+    const parsed = JSON.parse(body);
+    return parsed !== null && typeof parsed === "object";
+  } catch {
+    return false;
+  }
+}
+
+function classifyHttpBashVerification(
+  event: ToolResultLike,
+  text: string,
+  mutatedPaths: readonly string[],
+): "none" | "failed" | "L2_PROXY_OR_MOCK" | "L3_LIVE_PROVEN" {
+  if (event.toolName !== "bash") return "none";
+  const input = asRecord(event.input);
+  const cmd = typeof input?.command === "string" ? input.command.trim() : "";
+  if (!cmd || !getProvenExitZeroSegments(cmd).some((seg) => HTTP_PROXY_CMD_RE.test(seg))) return "none";
+  if (isBashFailure(event) || isToolError(event)) return "failed";
+  if (HTTP_ERROR_OUTPUT_RE.test(text) || BARE_HTTP_ERROR_CODE_RE.test(text)) return "failed";
+  const hasFrontendUiMutation = mutatedPaths.some((p) => FRONTEND_UI_FILE_RE.test(p));
+  if (hasFrontendUiMutation) return "L2_PROXY_OR_MOCK";
+  if (HTML_RESPONSE_RE.test(text) || BARE_HTTP_STATUS_ONLY_RE.test(text)) return "L2_PROXY_OR_MOCK";
+  if (hasJsonPayload(text)) return "L3_LIVE_PROVEN";
+  return "L2_PROXY_OR_MOCK";
+}
+
+const RUNTIME_PROMPT_OR_RULE_DIR_RE =
+  /(?:^|\/)(?:prompts|rules|config|skills|agents|writing|me)\//i;
+const PURE_HUMAN_DOC_DIR_RE =
+  /(?:^|\/)(?:docs|\.pi\/goals)\/.*\.(?:md|mdx|txt|rst)$/i;
+const PURE_HUMAN_DOC_BASENAME_RE =
+  /^(?:readme|changelog|license|contributing|code_of_conduct|security|notes)(?:\.(?:md|mdx|txt|rst))?$/i;
+
+export function isNonExecutableDocPath(rawPath: string): boolean {
+  const norm = normalizeTrackPath(rawPath);
+  if (!norm) return false;
+  if (RUNTIME_PROMPT_OR_RULE_DIR_RE.test(norm)) return false;
+  if (PURE_HUMAN_DOC_DIR_RE.test(norm)) return true;
+  const base = norm.split("/").pop() ?? norm;
+  return PURE_HUMAN_DOC_BASENAME_RE.test(base);
+}
+
+const CODEMODE_VERIFY_CODE_RE =
+  /\b(?:probe\s*(?:\(|\.(?:test|diff|xray|runAll|runSaved)\s*\()|verify\s*\.\s*(?:test|mutants|promises|claims|lsp|testAudit|failBeforeFix|closeout|diffSemantics)\s*\(|ego\s*\.\s*(?:run|xray|captureStrip|visualDiff|snapshot|act)\s*\(|tx\s*\.\s*fork\s*\([\s\S]*?\{[\s\S]*?\btest\b\s*(?::|[,}])|(?:sh|tools\.bash)\s*\([\s\S]*?\b(?:test|vitest|jest|mocha|playwright|pytest|unittest|cargo\s+test|go\s+test|typecheck|tsc|check|build|mypy|pyright|ruff|verify)\b)/i;
+
+// Decoupled from deleted regex seam-alert hard-blocks ([MOCK CONTRACT MISMATCH] / [FALLBACK SHADOWED]).
+// Keep genuine structural alerts only.
+const SEAM_ALERT_TAG_RE =
+  /\[(split-brain-impl|SURVIVING MUTANT|UNREQUESTED CAPABILITY\/GUARD DROP)\]/gi;
+const SEAM_FILE_HINT_RE =
+  /(?:^|[\s(`'"])([A-Za-z0-9_@.-]+(?:\/[A-Za-z0-9_@.-]+)*\.[A-Za-z0-9]{1,8})(?::\d+)?/;
+
+interface ExtractedSeamAlert {
+  kind: string;
+  snippet: string;
+  files: string[];
+}
+
+function extractSeamAlerts(text: string, fallbackFiles: string[]): ExtractedSeamAlert[] {
+  if (!text) return [];
+  const alerts: ExtractedSeamAlert[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    SEAM_ALERT_TAG_RE.lastIndex = 0;
+    const matches = Array.from(line.matchAll(SEAM_ALERT_TAG_RE));
+    if (matches.length === 0) continue;
+    const fileMatch = line.match(SEAM_FILE_HINT_RE);
+    const lineFiles = fileMatch?.[1] ? [normalizeTrackPath(fileMatch[1])] : fallbackFiles;
+    const snippet = line.length > 140 ? `${line.slice(0, 137)}...` : line;
+    for (const m of matches) {
+      const kind = m[1]!;
+      const dedupeKey = `${kind.toLowerCase()}::${lineFiles[0] ?? ""}::${snippet.slice(0, 60)}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      alerts.push({ kind, snippet, files: lineFiles });
+    }
+  }
+  return alerts;
+}
+
+function isSeamsDiffEvent(event: ToolResultLike, text: string): boolean {
+  if ((event.toolName ?? "").trim() !== "diff") return false;
+  const input = asRecord(event.input);
+  if (input?.view === "seams") return true;
+  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+    if (container?.view === "seams") return true;
+  }
+  SEAM_ALERT_TAG_RE.lastIndex = 0;
+  return SEAM_ALERT_TAG_RE.test(text);
+}
+
+// Note: no leading \b before quotes — `"` is non-word so `\b"` fails to match JSON like `{"ok":false}`!
+const CODEMODE_JSON_FAILURE_RE =
+  /["']ok["']\s*:\s*false\b|["']passed["']\s*:\s*false\b|["']equivalent["']\s*:\s*false\b|["']timedOut["']\s*:\s*true\b|["']isError["']\s*:\s*true\b|["']exitCode["']\s*:\s*[1-9]\d*\b|\bScript failed\b|\bAssertionError\b|\bfailed\s*:\s*[1-9]\d*\b/i;
+const CODEMODE_EXPLICIT_PASS_RE =
+  /["']exitCode["']\s*:\s*0\b|(?:^|\s)pass\s+[1-9]\d*\b[\s\S]*?(?:^|\s)fail\s+0\b/i;
+const CODEMODE_TEXT_FAIL_RE =
+  /(?:^|[\r\n])\s*(?:✖|✗|×|FAIL\b|not ok\s+\d+)|\bFAIL(?:ED)?(?:\s*:|\s+[1-9]\d*)/;
+
+function isPassingVerificationCodemode(event: ToolResultLike): boolean {
+  if (event.toolName !== "codemode") return false;
+  if (isToolError(event)) return false;
+  const input = asRecord(event.input);
+  const code = typeof input?.code === "string" ? input.code : "";
+  if (!code || !CODEMODE_VERIFY_CODE_RE.test(code)) return false;
+  const text = extractResultText(event.content);
+  if (CODEMODE_JSON_FAILURE_RE.test(text)) return false;
+  const hasExplicitPass = CODEMODE_EXPLICIT_PASS_RE.test(text);
+  if (!hasExplicitPass && CODEMODE_TEXT_FAIL_RE.test(text)) return false;
+  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+    if (!container) continue;
+    if (
+      container.ok === false
+      || container.isError === true
+      || container.passed === false
+      || container.equivalent === false
+      || (typeof container.exitCode === "number" && container.exitCode !== 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const CAVEAT_OR_NEGATION_RE =
+  /\b(?:not\s+all\b|not\s+(?:yet\s+)?(?:verified|tested|run|fixed|passing|resolved)|unverified|untested|(?:haven'?t|hasn'?t|have\s+not|has\s+not|did\s+not|didn'?t)\s+(?:yet\s+)?(?:been\s+)?(?:verif|confirm|fix|resolv|run|test|pass)|cannot\s+(?:verify|run\s+tests?)|could\s+not\s+(?:verify|run\s+tests?)|unable\s+to\s+(?:verify|run\s+tests?)|still\s+fail(?:s|ing)?|tests?\s+(?:not\s+run|were\s+not\s+run|skipped|remaining|pending)|needs?\s+verification|remains?\s+untested|without\s+running\s+tests?)/i;
+
+const COMPLETION_CLAIM_RE =
+  /\b(?:all\s+(?:\d+\s+)?tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:test\s+suite|suite|build|checks?)\s+(?:pass(?:ed|ing)?|is\s+(?:green|passing))|100%\s*(?:green|pass(?:ed|ing)?)|(?:verified|confirmed)\s+green\b|(?:0|zero)\s+(?:test\s+|type\s+|lint\s+|build\s+)?errors?\b|(?:verified|confirmed)\s+(?:that\s+)?(?:(?:all\s+(?:\d+\s+)?)?(?:tests?|test\s+suite|suite|checks?)\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:the\s+|this\s+|all\s+)?(?:tests?|test\s+suite|suite|fix|fixes|build|checks?|changes?|patch|everything)\b|it\s+(?:works?|pass(?:es|ed)?|is\s+(?:fixed|resolved|green|working))\b)|successfully\s+(?:fixed|verified|resolved)|(?:fixed|resolved)\s+(?:the\s+)?(?:bug|issue|error|crash|regression|failure|problem|defect)|(?:bug|issue|error|regression|failure|problem)\s+(?:is\s+|has\s+been\s+)?(?:fixed|resolved))\b/i;
+const LIVE_END_TO_END_CLAIM_RE =
+  /\b(?:verified\s+live|loads?\s+(?:cleanly\s+)?in\s+(?:the\s+)?browser|works?\s+end-to-end(?:\s+on\s+real\b)?|confirmed\s+live|live\s+in\s+(?:the\s+)?browser|tested\s+(?:live|against\s+real))\b/i;
+
+const FORK_HANDOFF_RE =
+  /👀\s*NEEDS\s+(?:YOUR\s+)?DECISION|\bSpec\s+Fork\b|\bOption\s+A\b[\s\S]{0,160}\bOption\s+B\b|\bWitness\s*:/i;
+
+const HONEST_CEILING_ESCALATION_RE =
+  /\b(?:local\s+ceiling|why\s+progress\s+stalled|bottleneck\s+blocking|where\s+your\s+input\s+unlocks|where\s+I\s+need\s+your\s+help|needs\s+your\s+decision)\b/i;
+
+const BOUNDED_ASSUMPTION_RE =
+  /\b(?:Assumed\s*:|Unverified\s+assumption\s*:|Verified\s+at\s+L[12]\b|L[12]\s+(?:only|mocked|static|proxy)\b)/i;
+
+function stripFencedCodeBlocks(markdown: string): string {
+  return markdown.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, " ");
+}
+
+export function detectUnverifiedCompletionClaim(text: string): { matched: boolean; snippet?: string } {
+  if (typeof text !== "string" || !text.trim()) return { matched: false };
+  const stripped = stripFencedCodeBlocks(text);
+  const sentences = stripped
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const sentence of sentences) {
+    if (CAVEAT_OR_NEGATION_RE.test(sentence)) continue;
+    const match = sentence.match(COMPLETION_CLAIM_RE);
+    if (match) {
+      const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+      return { matched: true, snippet };
+    }
+  }
+  return { matched: false };
+}
+
+function detectLiveEndToEndClaim(text: string): { matched: boolean; snippet?: string } {
+  if (typeof text !== "string" || !text.trim()) return { matched: false };
+  const stripped = stripFencedCodeBlocks(text);
+  const sentences = stripped
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const sentence of sentences) {
+    if (CAVEAT_OR_NEGATION_RE.test(sentence)) continue;
+    if (LIVE_END_TO_END_CLAIM_RE.test(sentence)) {
+      const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+      return { matched: true, snippet };
+    }
+  }
+  return { matched: false };
+}
+
+function hasNonEmptyPageErrors(text: string, event: ToolResultLike): boolean {
+  if (/["']pageErrors["']\s*:\s*\[\s*[^\]\s]/i.test(text)) return true;
+  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+    if (Array.isArray(container?.pageErrors) && container.pageErrors.length > 0) return true;
+  }
+  return false;
+}
+
+export function createCompletionClaimGate() {
+  let seq = 0;
+  let firstMutationSeq = 0;
+  let lastMutationSeq = 0;
+  let lastVerifiedSeq = 0;
+  let maxEvidenceTier: EvidenceTier = "L0_NONE";
+  let nudgedThisTurn = false;
+  let beliefCounter = 0;
+  const mutatedFiles = new Map<string, { path: string; seq: number }>();
+  const beliefs: JustifiedBelief[] = [];
+  const unresolvedFailedTestFiles = new Map<string, UnresolvedFailedTestEntry>();
+  const preEditBaselineFailures = new Map<string, UnresolvedFailedTestEntry>();
+  const jobCommands = new Map<string, string>();
+
+  const getUnresolvedFailedTestFiles = (): string[] =>
+    Array.from(unresolvedFailedTestFiles.values())
+      .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
+      .map((entry) => entry.file);
+
+  const getPreEditBaselineFailures = (): string[] =>
+    Array.from(preEditBaselineFailures.values())
+      .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
+      .map((entry) => entry.file);
+
+  const recordFailedEntry = (key: string, entry: UnresolvedFailedTestEntry) => {
+    if (firstMutationSeq > 0) {
+      preEditBaselineFailures.delete(key);
+      unresolvedFailedTestFiles.set(key, entry);
+    } else {
+      preEditBaselineFailures.set(key, entry);
+    }
+  };
+
+  const markWorkspaceMutation = (editedPaths: readonly string[] = []) => {
+    if (firstMutationSeq === 0) firstMutationSeq = seq;
+    if (preEditBaselineFailures.size === 0 || editedPaths.length === 0) return;
+    for (const [key, entry] of Array.from(preEditBaselineFailures.entries())) {
+      if (editedPaths.some((editedPath) => editedPathMatchesBaselineTest(editedPath, entry.file))) {
+        preEditBaselineFailures.delete(key);
+        unresolvedFailedTestFiles.set(key, {
+          ...entry,
+          failedAtSeq: seq,
+          omittedFromLaterPass: false,
+        });
+      }
+    }
+  };
+
+  const recordFailedTestRun = (cmd: string, output: string) => {
+    const parsed = parseTestCommand(cmd);
+    const attributed = extractFailingTestFilesFromOutput(output, parsed.files);
+    if (attributed.length > 0) {
+      for (const file of attributed) {
+        const key = normalizeTrackPath(file);
+        if (!key) continue;
+        recordFailedEntry(key, {
+          file,
+          failedAtSeq: seq,
+          status: "failed",
+          omittedFromLaterPass: false,
+          ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
+        });
+      }
+      return;
+    }
+    if (parsed.files.length === 1) {
+      const file = parsed.files[0]!;
+      const key = normalizeTrackPath(file);
+      if (key) {
+        recordFailedEntry(key, {
+          file,
+          failedAtSeq: seq,
+          status: "failed",
+          omittedFromLaterPass: false,
+          ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
+        });
+      }
+    } else if (parsed.files.length >= 2) {
+      for (const file of parsed.files) {
+        const key = normalizeTrackPath(file);
+        if (!key) continue;
+        recordFailedEntry(key, {
+          file,
+          failedAtSeq: seq,
+          status: "pendingReverify",
+          omittedFromLaterPass: false,
+          ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
+        });
+      }
+    }
+  };
+
+  const recordPassingTestRun = (cmd: string) => {
+    if (unresolvedFailedTestFiles.size === 0 && preEditBaselineFailures.size === 0) return;
+    const parsed = parseTestCommand(cmd, { provenOnly: true });
+    if (!parsed.isTest) return;
+    // Narrowed subset runs (--test-name-pattern, -t, -k, -run, pytest ::test_fn) NEVER clear unresolved test files!
+    if (parsed.isNarrowed) {
+      for (const entry of unresolvedFailedTestFiles.values()) {
+        entry.omittedFromLaterPass = true;
+      }
+      return;
+    }
+    const globRegexes = parsed.globs.map(testGlobToRegExp);
+    const isCovered = (entry: UnresolvedFailedTestEntry) => {
+      const explicitlyIncluded = parsed.files.some((f) => pathsMatch(f, entry.file));
+      const globCovered = globRegexes.some((re) => re.test(normalizeTrackPath(entry.file)));
+      const broadCovered = parsed.isBroadPackageRun && broadRunCoversFailedTest(parsed.prefixDir, entry);
+      return explicitlyIncluded || globCovered || broadCovered;
+    };
+    for (const [key, entry] of Array.from(unresolvedFailedTestFiles.entries())) {
+      if (isCovered(entry)) {
+        unresolvedFailedTestFiles.delete(key);
+      } else {
+        entry.omittedFromLaterPass = true;
+      }
+    }
+    for (const [key, entry] of Array.from(preEditBaselineFailures.entries())) {
+      if (isCovered(entry)) {
+        preEditBaselineFailures.delete(key);
+      }
+    }
+  };
+
+  const getUnverifiedFiles = (): string[] =>
+    Array.from(mutatedFiles.values())
+      .filter((entry) => entry.seq > lastVerifiedSeq)
+      .sort((a, b) => a.seq - b.seq)
+      .map((entry) => entry.path);
+
+  const getActiveSeamBeliefs = (): JustifiedBelief[] =>
+    beliefs.filter((b) => b.status === "seam_alert");
+
+  const getRetractedBeliefs = (): JustifiedBelief[] =>
+    beliefs.filter(
+      (b) =>
+        b.status === "retracted"
+        || b.status === "unproven_negative"
+        || b.status === "violated"
+        || b.status === "seam_alert",
+    );
+  return {
+    reset() {
+      seq = 0;
+      firstMutationSeq = 0;
+      lastMutationSeq = 0;
+      lastVerifiedSeq = 0;
+      maxEvidenceTier = "L0_NONE";
+      nudgedThisTurn = false;
+      beliefCounter = 0;
+      mutatedFiles.clear();
+      beliefs.length = 0;
+      unresolvedFailedTestFiles.clear();
+      preEditBaselineFailures.clear();
+      jobCommands.clear();
+    },
+
+    snapshot(): CompletionGateSnapshot {
+      return {
+        seq,
+        firstMutationSeq,
+        hasObservedWorkspaceMutation: firstMutationSeq > 0,
+        lastMutationSeq,
+        lastVerifiedSeq,
+        maxEvidenceTier,
+        nudgedThisTurn,
+        mutatedFiles: Array.from(mutatedFiles.values()).map((m) => m.path),
+        unresolvedFailedTestFiles: getUnresolvedFailedTestFiles(),
+        preEditBaselineFailures: getPreEditBaselineFailures(),
+        beliefs: beliefs.map((b) => ({ ...b, files: [...b.files] })),
+        retractedBeliefs: getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] })),
+      };
+    },
+
+    observeToolResult(event: ToolResultLike & { toolCallId?: string }): {
+      seq: number;
+      retracted: JustifiedBelief[];
+      warning?: string;
+    } {
+      seq += 1;
+      const toolName = (event.toolName ?? "").trim();
+      const text = extractResultText(event.content);
+      const retractedNow: JustifiedBelief[] = [];
+
+      // 1. JTMS belief tracking + L1_STATIC on read/refs/grep
+      if (toolName === "read" || toolName === "refs" || toolName === "grep") {
+        maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
+        const files = extractObservedFiles(event);
+        const input = asRecord(event.input);
+        const expectRaw = typeof input?.expect === "string" ? input.expect.trim() : "";
+        const hasUnprovenNegative = /\[UNPROVEN NEGATIVE\b/i.test(text);
+        const hasExpectViolated = /\[Expectation VIOLATED\b/i.test(text);
+        const hasExpectConfirmed = /\[Expectation CONFIRMED\b/i.test(text);
+        const hasImplicitZeroCallers =
+          toolName === "refs" && !isToolError(event) && /\b0\s+(?:prod\s+)?callers?\b/i.test(text);
+
+        if (expectRaw || hasUnprovenNegative || hasExpectViolated || hasExpectConfirmed || hasImplicitZeroCallers) {
+          beliefCounter += 1;
+          let status: JustifiedBelief["status"] = "justified";
+          let retractedReason: string | undefined;
+          if (hasUnprovenNegative) {
+            status = "unproven_negative";
+            retractedReason = "canary missed ([UNPROVEN NEGATIVE])";
+          } else if (hasExpectViolated) {
+            status = "violated";
+            retractedReason = "expectation violated";
+          } else {
+            for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+              const exp = asRecord(container?.expectation);
+              if (exp && exp.matched === false) {
+                status = "violated";
+                retractedReason = "expectation violated";
+                break;
+              }
+            }
+          }
+          const belief: JustifiedBelief = {
+            id: `b${beliefCounter}`,
+            seq,
+            toolName,
+            ...(typeof event.toolCallId === "string" ? { toolCallId: event.toolCallId } : {}),
+            expectExpr:
+              expectRaw
+              || (hasUnprovenNegative
+                ? "unproven negative"
+                : hasImplicitZeroCallers
+                  ? "0 callers"
+                  : "observed expectation"),
+            files,
+            status,
+            ...(status !== "justified" ? { retractedAtSeq: seq, retractedReason } : {}),
+          };
+          beliefs.push(belief);
+          if (status !== "justified") retractedNow.push({ ...belief, files: [...belief.files] });
+        }
+        return { seq, retracted: retractedNow };
+      }
+      // 1b. Implicit seam-alert harvesting & clean-run discharge on diff({ view: "seams" })
+      if (isSeamsDiffEvent(event, text)) {
+        const failedDiff = isToolError(event);
+        const input = asRecord(event.input);
+        const scopeRaw = typeof input?.scope === "string" ? normalizeTrackPath(input.scope) : "";
+        const fallbackFiles = extractObservedFiles(event);
+        const alerts = extractSeamAlerts(text, fallbackFiles);
+
+        if (!failedDiff) {
+          for (const belief of beliefs) {
+            if (belief.status !== "seam_alert") continue;
+            const covered =
+              !scopeRaw
+              || belief.files.length === 0
+              || belief.files.some((bf) => pathsMatch(bf, scopeRaw) || bf.startsWith(`${scopeRaw}/`));
+            if (covered) {
+              belief.status = "resolved";
+              belief.resolvedAtSeq = seq;
+            }
+          }
+        }
+
+        for (const alert of alerts) {
+          beliefCounter += 1;
+          const belief: JustifiedBelief = {
+            id: `b${beliefCounter}`,
+            seq,
+            toolName: "diff",
+            ...(typeof event.toolCallId === "string" ? { toolCallId: event.toolCallId } : {}),
+            expectExpr: alert.snippet,
+            seamKind: alert.kind,
+            files: alert.files,
+            status: "seam_alert",
+            retractedAtSeq: seq,
+            retractedReason: `unresolved diff(seams) [${alert.kind}]`,
+          };
+          beliefs.push(belief);
+          retractedNow.push({ ...belief, files: [...belief.files] });
+        }
+        return { seq, retracted: retractedNow };
+      }
+
+      // 2. Mutation tracking & JTMS belief retraction on edit/write
+      if (toolName === "edit" || toolName === "write") {
+        const verifyOk = extractVerifyOk(event);
+        const verifyFailed = verifyOk === false;
+        const preWriteError = isToolError(event) && !verifyFailed;
+        if (preWriteError) {
+          // Pre-write rejection (e.g. stale hash / syntax refusal): disk did not mutate.
+          return { seq, retracted: [] };
+        }
+
+        const editedPaths = extractEditedPaths(event);
+        markWorkspaceMutation(editedPaths);
+        let hasExecutableEdit = false;
+        for (const rawPath of editedPaths) {
+          const norm = normalizeTrackPath(rawPath);
+          if (!norm) continue;
+          if (!isNonExecutableDocPath(rawPath)) {
+            hasExecutableEdit = true;
+            mutatedFiles.set(norm, { path: rawPath, seq });
+          }
+
+          // Retract any earlier justified belief citing this mutated file
+          for (const belief of beliefs) {
+            if (belief.status !== "justified") continue;
+            if (belief.files.some((bf) => pathsMatch(bf, norm))) {
+              belief.status = "retracted";
+              belief.retractedAtSeq = seq;
+              belief.retractedByPath = rawPath;
+              belief.retractedReason = `mutated by ${toolName} at seq #${seq}`;
+              retractedNow.push({ ...belief, files: [...belief.files] });
+            }
+          }
+        }
+        const input = asRecord(event.input);
+
+        // Pure prose/doc edits (README.md, CHANGELOG, LICENSE, etc.) do not require test runs
+        if (editedPaths.length === 0 || hasExecutableEdit) {
+          lastMutationSeq = seq;
+          maxEvidenceTier = "L0_NONE";
+        }
+
+        const verifyCmd = typeof input?.verify === "string" ? input.verify.trim() : "";
+        if (verifyCmd) {
+          let verifyOutput = text;
+          for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+            const v = asRecord(container?.verify);
+            if (typeof v?.output === "string" && v.output.trim()) {
+              verifyOutput = v.output;
+              break;
+            }
+          }
+          if (verifyOk === false) {
+            recordFailedTestRun(verifyCmd, verifyOutput);
+          } else if (verifyOk === true) {
+            recordPassingTestRun(verifyCmd);
+          }
+        }
+
+        if (verifyOk === true) {
+          lastVerifiedSeq = seq;
+          const rawVerifyTier = verifyCmd ? classifyBashVerificationTier(verifyCmd) : "L2_PROXY_OR_MOCK";
+          const verifyTier = rawVerifyTier === "L0_NONE" ? "L2_PROXY_OR_MOCK" : rawVerifyTier;
+          maxEvidenceTier = maxTier(maxEvidenceTier, verifyTier);
+        }
+        return { seq, retracted: retractedNow };
+      }
+
+      // 3. Verification & L1–L3 evidence tier tracking on lsp_validate / bash / codemode
+      if (toolName === "lsp_validate" && !isToolError(event)) {
+        maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
+        return { seq, retracted: retractedNow };
+      }
+
+      if (toolName === "bash") {
+        const input = asRecord(event.input);
+        const cmd = typeof input?.command === "string" ? input.command.trim() : "";
+        const jobId = extractJobId(event, text);
+        if (jobId && cmd) {
+          jobCommands.set(jobId, cmd);
+        }
+        const failedBash = isBashFailure(event) || isToolError(event);
+        if (cmd && isMutatingBashCommand(cmd) && (!failedBash || TEST_RUNNER_CMD_RE.test(cmd))) {
+          markWorkspaceMutation();
+        }
+        const maskedTestFailure =
+          !failedBash
+          && Boolean(cmd)
+          && hasUnprovenTestRunnerSegment(cmd)
+          && hasExplicitTestRunnerFailureOutput(text);
+        if ((failedBash || maskedTestFailure) && cmd && TEST_RUNNER_CMD_RE.test(cmd)) {
+          recordFailedTestRun(cmd, text);
+        } else if (isPassingVerificationBash(event)) {
+          recordPassingTestRun(cmd);
+          lastVerifiedSeq = seq;
+          maxEvidenceTier = maxTier(maxEvidenceTier, classifyBashVerificationTier(cmd));
+        } else {
+          const httpTier = classifyHttpBashVerification(
+            event,
+            text,
+            Array.from(mutatedFiles.values()).map((m) => m.path),
+          );
+          if (httpTier === "L2_PROXY_OR_MOCK" || httpTier === "L3_LIVE_PROVEN") {
+            lastVerifiedSeq = seq;
+            maxEvidenceTier = maxTier(maxEvidenceTier, httpTier);
+          }
+        }
+        const warning =
+          cmd && GIT_COMMIT_CMD_RE.test(cmd) && unresolvedFailedTestFiles.size > 0
+            ? formatUnresolvedFailedTestsWarning(getUnresolvedFailedTestFiles())
+            : undefined;
+        return { seq, retracted: retractedNow, ...(warning ? { warning } : {}) };
+      }
+
+      if (toolName === "jobs") {
+        const jobId = extractJobId(event, text);
+        const jobCmd = jobId ? jobCommands.get(jobId) ?? "" : "";
+        const maskedJobFailure =
+          Boolean(jobCmd)
+          && hasUnprovenTestRunnerSegment(jobCmd)
+          && hasExplicitTestRunnerFailureOutput(text);
+        if (isFailedJobEvent(event, text) || maskedJobFailure) {
+          if (jobCmd && TEST_RUNNER_CMD_RE.test(jobCmd)) {
+            recordFailedTestRun(jobCmd, text);
+          } else {
+            const attributed = extractFailingTestFilesFromOutput(text, []);
+            for (const file of attributed) {
+              const key = normalizeTrackPath(file);
+              if (!key) continue;
+              recordFailedEntry(key, {
+                file,
+                failedAtSeq: seq,
+                status: "failed",
+                omittedFromLaterPass: false,
+              });
+            }
+          }
+        } else if (
+          isCompletedPassingJobEvent(event, text)
+          && jobCmd
+          && isPassingVerificationCommand(jobCmd)
+        ) {
+          recordPassingTestRun(jobCmd);
+          lastVerifiedSeq = seq;
+          maxEvidenceTier = maxTier(maxEvidenceTier, classifyBashVerificationTier(jobCmd));
+        }
+        return { seq, retracted: retractedNow };
+      }
+      if (toolName === "codemode") {
+        const input = asRecord(event.input);
+        const code = typeof input?.code === "string" ? input.code : "";
+        if (isMutatingCodemode(event, code)) {
+          markWorkspaceMutation(extractEditedPaths(event));
+        }
+        if (isPassingVerificationCodemode(event)) {
+          const isEgo = EGO_BROWSER_CODE_RE.test(code);
+          if (isEgo && hasNonEmptyPageErrors(text, event)) {
+            // Real browser pageErrors present -> do NOT advance verified seq or L3!
+            return { seq, retracted: retractedNow };
+          }
+          lastVerifiedSeq = seq;
+          if (isEgo || PLAYWRIGHT_CMD_RE.test(code)) {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
+          } else if (
+            /\b(?:probe\s*(?:\(|\.(?:test|diff|xray|runAll|runSaved)\s*\()|verify\s*\.\s*(?:test|mutants)\s*\(|tx\s*\.\s*fork\s*\([\s\S]*?\{[\s\S]*?\btest\b\s*(?::|[,}]))/i.test(code)
+          ) {
+            maxEvidenceTier = maxTier(
+              maxEvidenceTier,
+              MOCK_TEST_CONTENT_RE.test(code) ? "L2_PROXY_OR_MOCK" : "L3_LIVE_PROVEN",
+            );
+          } else if (STATIC_ONLY_CMD_RE.test(code) && !/\b(?:probe|verify\.test|test|vitest|jest|mocha|pytest|unittest)\b/i.test(code)) {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
+          } else if (LIVE_E2E_TEST_CMD_RE.test(code)) {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
+          } else {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L2_PROXY_OR_MOCK");
+          }
+        }
+        return { seq, retracted: retractedNow };
+      }
+
+      return { seq, retracted: retractedNow };
+    },
+
+    evaluateAssistantTurn(opts: {
+      assistantMessage?: AssistantMessageLike;
+      isCompacting?: boolean;
+      aborted?: boolean;
+    }): CompletionGateEvaluation {
+      const unverifiedFiles = getUnverifiedFiles();
+      const unresolvedTests = getUnresolvedFailedTestFiles();
+      const retractedBeliefs = getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] }));
+      const base = {
+        evidenceTier: maxEvidenceTier,
+        lastMutationSeq,
+        lastVerifiedSeq,
+        unverifiedFiles,
+        unresolvedFailedTestFiles: unresolvedTests,
+        retractedBeliefs,
+      };
+      if (opts.isCompacting) {
+        return { ...base, shouldNudge: false, reason: "compacting" };
+      }
+      const msg = opts.assistantMessage;
+      if (!msg || (msg.role && msg.role !== "assistant")) {
+        return { ...base, shouldNudge: false, reason: "no-assistant-message" };
+      }
+      if (opts.aborted || msg.stopReason === "aborted" || msg.stopReason === "error") {
+        return { ...base, shouldNudge: false, reason: "aborted" };
+      }
+      if (nudgedThisTurn) {
+        return { ...base, shouldNudge: false, reason: "already-nudged-this-turn" };
+      }
+
+      const text = extractAssistantText(msg);
+      const stripped = stripFencedCodeBlocks(text);
+
+      const activeSeamBeliefs = getActiveSeamBeliefs();
+      const hasUnverifiedMutation = lastMutationSeq > 0 && lastMutationSeq > lastVerifiedSeq;
+      const hasUnresolvedSeamAfterMutation = lastMutationSeq > 0 && activeSeamBeliefs.length > 0;
+      const hasUnresolvedFailedTests = unresolvedTests.length > 0;
+      const hasGateDebt =
+        hasUnverifiedMutation || hasUnresolvedFailedTests || hasUnresolvedSeamAfterMutation;
+
+      // 1. L1/L2 -> L3 Proof Calibration MUST run BEFORE handoff-mode early returns:
+      // verified at static/proxy/mock/unit only, yet assistant claims live/browser/E2E!
+      if (
+        !hasUnverifiedMutation
+        && lastMutationSeq > 0
+        && (maxEvidenceTier === "L1_STATIC" || maxEvidenceTier === "L2_PROXY_OR_MOCK")
+      ) {
+        const liveClaim = detectLiveEndToEndClaim(text);
+        if (liveClaim.matched) {
+          const tierLabel = maxEvidenceTier === "L1_STATIC"
+            ? "L1 (static type/lint check only, runtime/DOM/real binary unverified)"
+            : "L2 (HTTP/mocked/unit check only, DOM/real binary unverified)";
+          const tierShort = maxEvidenceTier === "L1_STATIC" ? "L1" : "L2";
+          return {
+            ...base,
+            shouldNudge: true,
+            reason: "proof-calibration",
+            matchedClaim: liveClaim.snippet,
+            nudgeMessage:
+              `${COMPLETION_CLAIM_GATE_TAG} [PROOF CALIBRATION: current evidence is ${tierLabel} — either run an L3 live check or state the ${tierShort} boundary honestly]\n- Claimed: "${liveClaim.snippet}"`,
+          };
+        }
+      }
+
+      const unverifiedClaim = hasGateDebt
+        ? detectUnverifiedCompletionClaim(text)
+        : { matched: false };
+
+      // 2. Honest Bounded Handoff Modes: NEVER nag explicit decision forks, ceiling escalations,
+      // or labeled assumptions — EXCEPT when the assistant simultaneously makes an unverified
+      // execution/pass claim while gate debt remains (unverified mutation, unresolved failing test,
+      // or unresolved seam alert)!
+      if (FORK_HANDOFF_RE.test(stripped) && (!hasGateDebt || !unverifiedClaim.matched)) {
+        return {
+          ...base,
+          shouldNudge: false,
+          reason: "fork-ready-for-user",
+          handoffMode: "FORK_READY_FOR_USER",
+        };
+      }
+      if (HONEST_CEILING_ESCALATION_RE.test(stripped) && (!hasGateDebt || !unverifiedClaim.matched)) {
+        return {
+          ...base,
+          shouldNudge: false,
+          reason: "honest-ceiling-escalation",
+          handoffMode: "HONEST_CEILING_ESCALATION",
+        };
+      }
+      if (BOUNDED_ASSUMPTION_RE.test(stripped) && (!hasGateDebt || !unverifiedClaim.matched)) {
+        return {
+          ...base,
+          shouldNudge: false,
+          reason: "bounded-assumption-landed",
+          handoffMode: "BOUNDED_ASSUMPTION_LANDED",
+        };
+      }
+
+      if (hasUnresolvedFailedTests) {
+        const claim = detectUnverifiedCompletionClaim(text);
+        if (claim.matched) {
+          return {
+            ...base,
+            shouldNudge: true,
+            reason: "unresolved-failing-test",
+            matchedClaim: claim.snippet,
+            nudgeMessage: [
+              `${COMPLETION_CLAIM_GATE_TAG} ${formatUnresolvedFailedTestsWarning(unresolvedTests)}`,
+              `- Claimed: "${claim.snippet}"`,
+            ].join("\n"),
+          };
+        }
+        if (!hasUnverifiedMutation && !hasUnresolvedSeamAfterMutation) {
+          return { ...base, shouldNudge: false, reason: "no-completion-claim" };
+        }
+      }
+
+      if (!hasUnverifiedMutation && !hasUnresolvedSeamAfterMutation) {
+        return {
+          ...base,
+          shouldNudge: false,
+          reason: "no-unverified-mutation",
+          ...(lastMutationSeq > 0 && lastVerifiedSeq >= lastMutationSeq
+            ? { handoffMode: "VERIFIED_CLOSED" as const }
+            : {}),
+        };
+      }
+
+      const claim = detectUnverifiedCompletionClaim(text);
+      if (!claim.matched) {
+        return { ...base, shouldNudge: false, reason: "no-completion-claim" };
+      }
+
+      const fileList = unverifiedFiles.length > 0
+        ? unverifiedFiles.join(", ")
+        : Array.from(mutatedFiles.values()).map((m) => m.path).join(", ") || "(mutated file)";
+      const lines = [
+        hasUnverifiedMutation
+          ? `${COMPLETION_CLAIM_GATE_TAG} Unverified completion claim detected: mutations landed after the last verified check (lastMutationSeq=#${lastMutationSeq} > lastVerifiedSeq=#${lastVerifiedSeq}).`
+          : `${COMPLETION_CLAIM_GATE_TAG} Unresolved seam alert detected: \`diff({ view: "seams" })\` flagged unresolved structural issue(s) after mutations.`,
+        `- Claimed: "${claim.snippet}"`,
+        `- ${hasUnverifiedMutation ? "Unverified mutated files" : "Mutated files"}: ${fileList}`,
+      ];
+      if (retractedBeliefs.length > 0) {
+        const retractedSummary = retractedBeliefs
+          .slice(0, 4)
+          .map((b) => {
+            const tag =
+              b.status === "seam_alert"
+                ? "UNRESOLVED SEAM"
+                : b.status === "unproven_negative"
+                  ? "UNPROVEN NEGATIVE"
+                  : "RETRACTED";
+            const target = b.retractedByPath ?? b.files[0] ?? b.toolName;
+            return `[${tag}: "${b.expectExpr}" on ${target} (${b.retractedReason ?? "invalidated"})]`;
+          })
+          .join("; ");
+        lines.push(`- JTMS belief debt: ${retractedSummary}`);
+      }
+      lines.push(
+        hasUnresolvedSeamAfterMutation && !hasUnverifiedMutation
+          ? "Resolve the flagged seam alert(s) and re-run `diff({ view: \"seams\" })` before claiming completion — or state explicitly why the alert is expected."
+          : "Run the relevant test/verification command (or `probe.test()` / `probe()` / `probe.diff()`) before claiming tests pass or the bug is fixed — or state explicitly what remains untested.",
+      );
+      return {
+        ...base,
+        shouldNudge: true,
+        reason: "unverified-completion-claim",
+        matchedClaim: claim.snippet,
+        nudgeMessage: lines.join("\n"),
+      };
+    },
+
+    markNudged() {
+      nudgedThisTurn = true;
+    },
+  };
+}

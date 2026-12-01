@@ -113,3 +113,13 @@ test("seeded randomized equal-length targets preserve compiler invariants", () =
     }
   }
 });
+
+test("island composition consumes a replacement before equal-position authored insertions", () => {
+  const source = ["A", "B", "C", "D"];
+  for (const order of [["replace", "insert"], ["insert", "replace"]]) {
+    const islands = order.flatMap((kind, inputOrder) => compileTarget(source,
+      kind === "replace" ? replace(3, 3, ["NEW"]) : { kind: "insert", position: "before", lineNumber: 3, body: ["INS"], line: 2 },
+      { ...origin, inputOrder }).islands);
+    assert.deepEqual(applyTargetIslands(source, islands), ["A", "B", "INS", "NEW", "D"]);
+  }
+});

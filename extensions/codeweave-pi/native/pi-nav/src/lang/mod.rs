@@ -8,7 +8,11 @@ use crate::types::{FileType, Lang};
 
 /// Detect file type by extension, then by name.
 pub fn detect_file_type(path: &Path) -> FileType {
-    match path.extension().and_then(|e| e.to_str()) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
         Some("ts" | "mts" | "cts") => FileType::Code(Lang::TypeScript),
         Some("tsx") => FileType::Code(Lang::Tsx),
         Some("js" | "jsx" | "mjs" | "cjs") => FileType::Code(Lang::JavaScript),
@@ -27,7 +31,7 @@ pub fn detect_file_type(path: &Path) -> FileType {
         Some("ex" | "exs") => FileType::Code(Lang::Elixir),
         Some("sh" | "bash" | "bats") => FileType::Code(Lang::Bash),
 
-        Some("md" | "mdx" | "rst") => FileType::Markdown,
+        Some("md" | "mdx" | "markdown" | "rst") => FileType::Markdown,
         Some("json" | "yaml" | "yml" | "toml" | "xml" | "ini") => FileType::StructuredData,
         Some("csv" | "tsv") => FileType::Tabular,
         Some("log") => FileType::Log,

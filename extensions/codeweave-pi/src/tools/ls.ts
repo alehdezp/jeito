@@ -1,26 +1,38 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { harnessEnvelope, nativeToolResult } from "../core/harness-result.ts";
+import { harnessEnvelope, nativeToolResult, referenceTokenCount } from "../core/harness-result.ts";
 import { callPiNav, type PiNavCaller } from "../core/pi-nav-native.ts";
-import { canonicalProjectPath, detectProjectRoot } from "../core/project-root.ts";
+import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resolveNavigationScope, resultText } from "../core/navigation-clean.ts";
 import { S } from "../core/schema.ts";
 import { renderLsCall, renderLsResult } from "../core/tui-render.ts";
-import { asToolCallValidationError, invalidToolCallResult, normalizedEnum, normalizedInteger, ToolCallValidationError, withToolCallNormalizations } from "../core/tool-call-contract.ts";
+import { asToolCallValidationError, boundedInvalidToolCallResult, normalizedEnum, normalizedInteger, ToolCallValidationError, withToolCallNormalizations } from "../core/tool-call-contract.ts";
 import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
-
+import { LS_OUTPUT_SCHEMA, recordLastStructuredResult, structuredLsError, structuredLsResult, validationIssue } from "../core/structured-output.ts";
+import { readFile, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve as resolvePathLocal } from "node:path";
+import { formatBytes } from "../core/scan-policy.ts";
+import { normalizeLsArgs } from "../core/intent-normalizer.ts";
+import { expandTilde } from "../core/path-resolve.ts";
+import { extractMarkdownOperationalPreview } from "../core/markdown-frontmatter.ts";
+import { canonicalNavigationPath, compileLaneCorpusPolicy } from "../core/navigation-corpus-policy.ts";
 export const lsParams = S.object({
   path: S.string("Directory to list; defaults to the working directory."),
+  cwd: S.string("Optional working directory (alias for path, or base for relative path)."),
   view: S.string("list (flat children) or tree (hierarchy with depth). Defaults to list."),
   depth: S.number("Tree only, 1-8, default 2."),
   glob: S.string("One naming slice to narrow the listing."),
   visibility: S.string("project (default, respects ignore rules) or all. A project-scoped zero can be filter-caused — confirm with all when absence matters."),
   sort: S.string("mtime (list default) or path (tree default)."),
-  budget: S.number("Cap on output; raise only after truncation."),
+  budget: S.number("Cap on output size (increase if truncated)."),
 }, []);
+
+const LS_CODEMODE_DEFAULT_BUDGET = 20_000;
+const LS_CODEMODE_MAX_ENTRIES = 2_000;
+const LS_CODEMODE_REPLY_TOKENS = 32_000;
 
 export function registerLsTool(
   pi: ExtensionAPI,
-  options: { callNative?: PiNavCaller } = {},
+  options: { callNative?: PiNavCaller; isCodemodeCall?: (toolCallId: string) => boolean } = {},
 ): void {
   const callNative = options.callNative ?? callPiNav;
   pi.registerTool({
@@ -31,27 +43,95 @@ export function registerLsTool(
     renderResult: renderLsResult,
     description: "See what's in a folder — ls, plus tree for the hierarchy. Use it to orient before searching, or to see a folder's shape. Returns names, types, and sizes, never contents. Large list views are condensed by default to the first 50 entries — narrow with glob or use find for the rest. A complete zero under project ignore rules triggers one automatic all-visibility probe, so an ignored folder is reported instead of silently emptied. Example: ls({path:'src/tools', view:'list'}).",
     parameters: lsParams,
-    async execute(_toolCallId, params: any, signal, _onUpdate, ctx) {
+    outputSchema: LS_OUTPUT_SCHEMA as any,
+    prepareArguments(args: unknown) { return normalizeLsArgs(args) as any; },
+    async execute(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
+      const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
+      const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
+      const params: any = normalizeLsArgs(rawParams);
       const normalizations: string[] = [];
       let request: any;
       try {
-        rejectObsoleteNavigationParams("ls", params, ["path", "view", "depth", "glob", "visibility", "sort", "budget"]);
+        rejectObsoleteNavigationParams("ls", params, ["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget"]);
         if (params.path !== undefined && typeof params.path !== "string") throw new ToolCallValidationError("ls path must be a single directory string.", { received: params.path, guidance: ["Use one directory path per ls call."] });
+        if (params.cwd !== undefined && typeof params.cwd !== "string") throw new ToolCallValidationError("ls cwd must be a directory string.", { received: params.cwd });
         const view = normalizedEnum(params.view ?? "list", "ls view", ["list", "tree"], normalizations);
-        if (params.depth !== undefined && view !== "tree") throw new ToolCallValidationError("ls depth applies only to view:'tree'.", { received: params.depth, guidance: ["Remove depth or set view:'tree'."] });
+        // DF-12: forgive depth when view is "list" (or omitted) instead of failing with INVALID CALL.
         const depth = view === "tree" ? normalizedInteger(params.depth, "ls depth", 2, 1, 8, normalizations) : undefined;
         const visibility = normalizedEnum(params.visibility ?? "project", "ls visibility", ["project", "all"], normalizations);
         const sort = normalizedEnum(params.sort ?? (view === "tree" ? "path" : "mtime"), "ls sort", ["mtime", "path"], normalizations);
         const budget = params.budget === undefined ? undefined : normalizedInteger(params.budget, "ls budget", 1, 1, 1_000_000, normalizations);
         request = { ...params, view, depth, visibility, sort, budget };
       } catch (error) {
-        return invalidToolCallResult("ls", asToolCallValidationError(error, { accepted: ["{path:'src', view:'list'}", "{path:'src', view:'tree', depth:3}"], received: params }));
+        const invalid = boundedInvalidToolCallResult("ls", asToolCallValidationError(error, { accepted: ["{path:'src', view:'list'}", "{path:'src', view:'tree', depth:3}"], received: params }));
+        return { ...invalid, structuredContent: structuredLsError(validationIssue(invalid)) };
       }
-      const resolved = await resolveNavigationScope(ctx.cwd, request.path);
-      if (!resolved.ok) return resultText(resolved.text, resolved.envelope);
-      if (resolved.isFile) return invalidToolCallResult("ls", new ToolCallValidationError("ls path must be a directory.", { received: params.path, guidance: ["Use read for a known file."] }));
-      const root = detectProjectRoot(resolved.scope).root;
+      const effectiveCwd = typeof request.cwd === "string" && request.cwd.trim()
+        ? resolvePathLocal(ctx.cwd, expandTilde(request.cwd.trim()))
+        : ctx.cwd;
+      const expandedLsPath = typeof request.path === "string" ? expandTilde(request.path) : undefined;
+      const resolved = await resolveNavigationScope(effectiveCwd, expandedLsPath);
+      if (!resolved.ok) return referenceTokenCount(resolved.text) <= 4_000 ? { ...resultText(resolved.text, resolved.envelope), structuredContent: structuredLsError(resolved.envelope?.summary ?? resolved.text) } : withheldListingReply("Scope resolution failed; its diagnostic is too large to display. Use a shorter explicit path.");
+      if (resolved.isFile) {
+        const name = basename(resolved.scope);
+        const rel = relative(effectiveCwd, resolved.scope).replace(/\\/g, "/") || name;
+        const fileRoot = detectProjectRoot(resolved.scope).root;
+        try {
+          const snapshot = compileLaneCorpusPolicy(fileRoot, undefined, "code", { allowDisabledCode: true });
+          const candidates = [
+            canonicalNavigationPath(resolved.scope),
+            resolvePathLocal(canonicalNavigationPath(dirname(resolved.scope)), name),
+          ];
+          const isExcluded = candidates.some(cand => {
+            const relFromRoot = relative(snapshot.root, cand).replace(/\\/g, "/");
+            if (!relFromRoot || relFromRoot === ".." || relFromRoot.startsWith("../") || isAbsolute(relFromRoot)) return false;
+            return snapshot.policy.excludedPrefixes.some(prefix => relFromRoot === prefix || relFromRoot.startsWith(`${prefix}/`));
+          });
+          if (isExcluded) {
+            const reason = `Path '${rel}' is excluded by .pi-navigation.json scope.exclude.`;
+            return {
+              ...withToolCallNormalizations(resultText(`Refused: ${reason}`, harnessEnvelope({ status: "error", summary: reason, next_actions: [], artifacts: [] })), normalizations),
+              structuredContent: structuredLsError(reason),
+              isError: true,
+            };
+          }
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          return {
+            ...withToolCallNormalizations(resultText(`ERROR: directory listing failed.\nReason: ${reason}`, harnessEnvelope({ status: "error", summary: reason, next_actions: [], artifacts: [] })), normalizations),
+            structuredContent: structuredLsError(reason),
+            isError: true,
+          };
+        }
+        const fileStat = await stat(resolved.scope);
+        let lineLabel = "";
+        if (fileStat.size <= 256 * 1024) {
+          try {
+            const buf = await readFile(resolved.scope);
+            const probeLen = Math.min(buf.length, 4096);
+            let binary = false;
+            for (let i = 0; i < probeLen; i++) if (buf[i] === 0) { binary = true; break; }
+            if (!binary) {
+              let lines = buf.length === 0 ? 0 : 1;
+              for (let i = 0; i < buf.length; i++) if (buf[i] === 10) lines++;
+              if (buf.length > 0 && buf[buf.length - 1] === 10) lines--;
+              lineLabel = `${lines}L · `;
+            }
+          } catch {}
+        }
+        const text = `${rel}  file · ${lineLabel}${formatBytes(fileStat.size)}`;
+        return {
+          ...withToolCallNormalizations(resultText(text, harnessEnvelope({ status: "success", summary: "Single file stat returned.", next_actions: [], artifacts: [] })), normalizations),
+          structuredContent: { ok: true, status: "success" as const, complete: true, entries: [rel], items: [{ path: rel, type: "file" as const, size: fileStat.size }] },
+        };
+      }
+      const detectedRoot = detectProjectRoot(resolved.scope).root;
+      const root = isUnsafePreparationRoot(detectedRoot) && !isUnsafePreparationRoot(resolved.scope)
+        ? resolved.scope
+        : detectedRoot;
       try {
+        const replyTokenCap = inCodemode ? LS_CODEMODE_REPLY_TOKENS : 4_000;
+        const retryBudget = inCodemode ? 8_000 : 875;
         const nativeArgs = compact({
           path: canonicalProjectPath(resolved.scope),
           view: request.view,
@@ -59,49 +139,90 @@ export function registerLsTool(
           glob: request.glob,
           visibility: request.visibility,
           sort: request.sort,
-          budget: request.budget,
+          budget: request.budget ?? (inCodemode ? LS_CODEMODE_DEFAULT_BUDGET : undefined),
         });
-        const output = await callNative({
-          root,
-          operation: "pi_nav_ls",
-          args: nativeArgs,
-          timeoutMs: 20_000,
-          signal,
-        });
-        const completeness = output.structured.completeness;
-        const complete = completeness.complete !== false;
-        const returned = Number(completeness.returned ?? 0);
-        let text = request.visibility === "project" ? output.text.replace("— live filesystem, complete", "— live filesystem, complete under project ignore rules") : output.text;
-        let condensedDiagnostic: string | undefined;
-        if (request.view === "list") {
-          const condensed = condenseListEntries(text, LS_INLINE_ENTRY_CAP);
-          if (condensed) {
-            text = condensed.text;
-            condensedDiagnostic = `ls_condensed=shown_${condensed.shown}_of_${condensed.total}`;
+        let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const output = await callNative({ root, operation: "pi_nav_ls", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
+          const completeness = output.structured.completeness;
+          const complete = completeness.complete !== false;
+          const returned = Number(completeness.returned ?? 0);
+          let text = request.visibility === "project" ? output.text.replace("— live filesystem, complete", "— live filesystem, complete under project ignore rules") : output.text;
+          let condensedDiagnostic: string | undefined;
+          let mdPreviews: Map<string, string> | undefined;
+          if (request.view === "list") {
+            const condensed = condenseListEntries(text, LS_INLINE_ENTRY_CAP);
+            if (condensed) { text = condensed.text; condensedDiagnostic = `ls_condensed=shown_${condensed.shown}_of_${condensed.total}`; }
+            mdPreviews = collectListMarkdownPreviews(resolved.scope, output.structured);
+            if (mdPreviews.size > 0) {
+              text = annotateListMarkdownPreviews(text, mdPreviews);
+            }
           }
+          let escalationText = "";
+          let escalationDiagnostic: string | undefined;
+          if (shouldProbeZero({ returned, complete, visibility: request.visibility })) {
+            // Output fitting must not multiply automatic all-visibility probes.
+            zeroProbe ??= await probeZeroVisibility({ callNative, root, operation: "pi_nav_ls", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
+            escalationText = zeroProbe.text;
+            escalationDiagnostic = zeroProbe.diagnostic;
+          }
+          const structuredForDetails = inCodemode && Array.isArray(output.structured?.data?.entries) && output.structured.data.entries.length > 200
+            ? {
+              ...output.structured,
+              data: {
+                ...output.structured.data,
+                entries: output.structured.data.entries.slice(0, LS_CODEMODE_MAX_ENTRIES).map((e: any) => (
+                  typeof e === "string" ? e : { path: e?.path, kind: e?.kind, ...(typeof e?.size === "number" ? { size: e.size } : {}) }
+                )),
+              },
+            }
+            : output.structured;
+          const response = withToolCallNormalizations(nativeToolResult(`${text}${escalationText}`, structuredForDetails, harnessEnvelope({
+            status: complete ? "success" : "warning",
+            summary: complete ? "Directory shape completed." : "Directory shape returned an honest partial result.",
+            next_actions: [], artifacts: [],
+            diagnostics: [...(output.structured.diagnostics ?? []), ...(condensedDiagnostic ? [condensedDiagnostic] : []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
+          })), normalizations);
+          if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
+            const structuredContent = response.details?.envelope?.status === "error"
+              ? structuredLsError(response.content[0].text)
+              : structuredLsResult(output.structured, complete, inCodemode ? LS_CODEMODE_MAX_ENTRIES : undefined);
+            if (mdPreviews && mdPreviews.size > 0 && Array.isArray(structuredContent.items)) {
+              for (const item of structuredContent.items) {
+                if (item.type !== "file") continue;
+                const hit = mdPreviews.get(item.path) ?? mdPreviews.get(basename(item.path));
+                if (hit) item.purpose = hit;
+              }
+            }
+            recordLastStructuredResult("ls", rawParams, structuredContent, params);
+            return { ...response, structuredContent };
+          }
+          if (Number(nativeArgs.budget ?? 24_000) <= retryBudget) break;
+          // Reuse native whole-subtree/entry fitting, never cut tree text.
+          // Its bytes/4 allowance leaves wrapper room; recount the final reply.
+          nativeArgs.budget = retryBudget;
         }
-        let escalationText = "";
-        let escalationDiagnostic: string | undefined;
-        if (shouldProbeZero({ returned, complete, visibility: request.visibility })) {
-          const probe = await probeZeroVisibility({ callNative, root, operation: "pi_nav_ls", args: nativeArgs, timeoutMs: 20_000, signal });
-          escalationText = probe.text;
-          escalationDiagnostic = probe.diagnostic;
-        }
-        return withToolCallNormalizations(nativeToolResult(`${text}${escalationText}`, output.structured, harnessEnvelope({
-          status: complete ? "success" : "warning",
-          summary: complete ? "Directory shape completed." : "Directory shape returned an honest partial result.",
-          next_actions: [],
-          artifacts: [],
-          diagnostics: [...(output.structured.diagnostics ?? []), ...(condensedDiagnostic ? [condensedDiagnostic] : []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
-        })), normalizations);
+        return withheldListingReply(`The complete reply cannot fit ${replyTokenCap.toLocaleString("en-US")} reference tokens, even after bounded native fitting. Narrow with a child directory or glob; no absence claim is made.`);
       } catch (error) {
-        return resultText(
-          `ERROR: directory listing failed.\nReason: ${error instanceof Error ? error.message : String(error)}\nNo command, PATH, build, or filesystem fallback was used.`,
-          harnessEnvelope({ status: "error", summary: "Directory listing failed; no fallback used.", next_actions: ["Use navigation-debug if this failure is unexpected."], artifacts: [] }),
-        );
+        return {
+          ...resultText(
+            referenceTokenCount(String(error instanceof Error ? error.message : error)) <= 3_800
+              ? `ERROR: directory listing failed.\nReason: ${error instanceof Error ? error.message : String(error)}\nNo command, PATH, build, or filesystem fallback was used.`
+              : "ERROR: directory listing failed. The backend diagnostic exceeds the reply budget and is withheld. No fallback or absence claim was made.",
+            harnessEnvelope({ status: "error", summary: "Directory listing failed; no fallback used.", next_actions: ["Use navigation-debug if this failure is unexpected."], artifacts: [] }),
+          ),
+          structuredContent: structuredLsError(error),
+        };
       }
     },
   });
+}
+
+function withheldListingReply(reason: string) {
+  return {
+    ...resultText(`Directory listing reply withheld. ${reason}`, harnessEnvelope({ status: "warning", summary: "Directory listing reply withheld; no candidate or absence claim.", next_actions: [], artifacts: [] })),
+    structuredContent: structuredLsError(reason),
+  };
 }
 
 function compact(value: Record<string, unknown>): Record<string, unknown> {
@@ -135,4 +256,49 @@ export function condenseListEntries(text: string, cap: number): { text: string; 
   return { text: condensedText, shown: cap, total: entryLines.length };
 }
 
+
+const LS_MD_PREVIEW_MAX_FILES = 30;
+
+function collectListMarkdownPreviews(scopeDir: string, nativeStructured: any): Map<string, string> {
+  const out = new Map<string, string>();
+  const rawEntries = Array.isArray(nativeStructured?.data?.entries) ? nativeStructured.data.entries : [];
+  const mdEntries: string[] = [];
+  for (const entry of rawEntries) {
+    const p = typeof entry === "string" ? entry : typeof entry?.path === "string" ? entry.path : "";
+    const isDir = typeof entry === "string"
+      ? entry.endsWith("/")
+      : entry?.kind === "directory" || entry?.kind === "dir" || entry?.type === "directory" || p.endsWith("/");
+    if (!p || isDir || !/\.mdx?$/i.test(p)) continue;
+    mdEntries.push(p);
+  }
+  if (mdEntries.length === 0 || mdEntries.length > LS_MD_PREVIEW_MAX_FILES) return out;
+  for (const rel of mdEntries) {
+    const absPath = resolvePathLocal(scopeDir, rel);
+    const preview = extractMarkdownOperationalPreview(absPath, 80);
+    if (preview) {
+      out.set(rel, preview);
+      const base = basename(rel);
+      if (!out.has(base)) out.set(base, preview);
+    }
+  }
+  return out;
+}
+
+function annotateListMarkdownPreviews(text: string, previews: Map<string, string>): string {
+  if (previews.size === 0) return text;
+  const lines = text.split("\n");
+  const countsIndex = lines.findIndex(line => /^# \d+ files,/.test(line));
+  if (countsIndex < 0) return text;
+  for (let i = countsIndex + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line || line.startsWith("… ") || line.startsWith("#")) continue;
+    const m = /^(\S+\.mdx?)(\s+.*)$/i.exec(line);
+    if (!m) continue;
+    const preview = previews.get(m[1]!) ?? previews.get(basename(m[1]!));
+    if (preview) {
+      lines[i] = `${line} — ${preview}`;
+    }
+  }
+  return lines.join("\n");
+}
 export const __lsInternals = { condenseListEntries, LS_INLINE_ENTRY_CAP };

@@ -6,7 +6,7 @@ import type { NavigationAutomationConfig } from "./navigation-automation-config.
 
 export const NAVIGATION_DESIRED_STATE_VERSION = 1 as const;
 
-export type PreparedLaneName = "docs" | "graph";
+export type PreparedLaneName = "docs";
 export type NavigationTriggerClass = "session_start" | "first_broad_request" | "manual_prepare" | "manual_freshen" | "stop_refresh" | "query";
 
 export interface DesiredQuality {
@@ -64,7 +64,6 @@ export function compileNavigationDesiredState(input: CompileNavigationDesiredSta
 
   const lanes = {
     docs: compileLane("docs", canonicalRoot, input, projectOverrides),
-    graph: compileLane("graph", canonicalRoot, input, projectOverrides),
   } satisfies Record<PreparedLaneName, DesiredLaneState>;
 
   const rootIdentity = digest(canonicalRoot);
@@ -131,39 +130,26 @@ function compileLane(name: PreparedLaneName, canonicalRoot: string, input: Compi
   };
 }
 
-function requestedQuality(name: PreparedLaneName, automation: NavigationAutomationConfig, globalLane: any, project: any): DesiredQuality {
-  if (name === "docs") {
-    const projectQuality = object(project.quality);
-    const embeddingValue = firstDefined(projectQuality.embeddings, project.embeddings, globalLane.embeddings);
-    return {
-      embeddings: normalizeEmbeddings(embeddingValue, automation.providers.allowEmbeddings),
-      aiSummaries: false,
-      mode: string(project.mode) ?? string(globalLane.mode),
-      provider: string(projectQuality.embeddingProvider) ?? string(project.embeddingProvider) ?? string(globalLane.embeddingProvider) ?? "auto",
-    };
-  }
-  const configuredMode = string(project.mode) ?? string(globalLane.mode) ?? "update";
-  const mode = configuredMode === "deep" || configuredMode === "deep-extract" ? "deepExtract" : configuredMode === "rich" || configuredMode === "rich-update" ? "richUpdate" : configuredMode;
+function requestedQuality(_name: PreparedLaneName, automation: NavigationAutomationConfig, globalLane: any, project: any): DesiredQuality {
+  const projectQuality = object(project.quality);
+  const embeddingValue = firstDefined(projectQuality.embeddings, project.embeddings, globalLane.embeddings);
   return {
-    embeddings: false,
-    aiSummaries: /deep|rich/i.test(mode),
-    mode,
-    provider: string(project.provider) ?? string(globalLane.provider),
-    model: string(project.model) ?? string(globalLane.model),
+    embeddings: normalizeEmbeddings(embeddingValue, automation.providers.allowEmbeddings),
+    aiSummaries: false,
+    mode: string(project.mode) ?? string(globalLane.mode),
+    provider: string(projectQuality.embeddingProvider) ?? string(project.embeddingProvider) ?? string(globalLane.embeddingProvider) ?? "auto",
   };
 }
 
 function normalizeBackend(lane: PreparedLaneName, value: string): string {
   const normalized = value.toLowerCase();
   if (lane === "docs" && normalized === "qmd") return "qmd";
-  if (lane === "graph" && normalized === "graphify") return "graphify";
   return normalized;
 }
 
 function explicitProjectOverrides(config: any): any {
   return {
     docs: object(config.docs),
-    graph: object(config.graph),
   };
 }
 
@@ -209,8 +195,8 @@ function canonicalPath(value: string): string {
   try { return realpathSync(absolute); } catch { return absolute; }
 }
 
-function defaultBackend(name: PreparedLaneName): string {
-  return name === "docs" ? "qmd" : "Graphify";
+function defaultBackend(_name: PreparedLaneName): string {
+  return "qmd";
 }
 
 function digest(value: string): string {

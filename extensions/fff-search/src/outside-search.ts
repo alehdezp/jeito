@@ -61,7 +61,8 @@ function buildCandidate(baseDir: string, isDirectory: boolean, name: string, mat
 	const item: FileItem = {
 		path: displayPath,
 		relativePath: displayPath,
-		fileName: name,
+		// Pi uses the label suffix to preserve directory descent on selection.
+		fileName: isDirectory ? `${name}/` : name,
 		size: 0,
 		modified: 0,
 		accessFrecencyScore: 0,

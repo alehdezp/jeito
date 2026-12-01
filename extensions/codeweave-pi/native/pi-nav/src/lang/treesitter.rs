@@ -18,6 +18,10 @@ pub(crate) const DEFINITION_KINDS: &[&str] = &[
     "trait_declaration",
     "type_alias_declaration",
     "type_item",
+    // Swift uses distinct nodes for these declarations already handled by the outline.
+    "protocol_declaration",
+    "typealias_declaration",
+    "init_declaration",
     // Enums
     "enum_item",
     "enum_declaration",
@@ -42,6 +46,82 @@ pub(crate) const DEFINITION_KINDS: &[&str] = &[
     "export_statement",
 ];
 
+/// C/C++ declarator spine kinds. A declared name hides inside nested
+/// `declarator` fields (`function_declarator`, `pointer_declarator`, ...),
+/// never as a direct `name` field on the definition node.
+const C_DECLARATOR_KINDS: &[&str] = &[
+    "function_declarator",
+    "pointer_declarator",
+    "array_declarator",
+    "parenthesized_declarator",
+    "reference_declarator",
+    "init_declarator",
+    "abstract_function_declarator",
+    "abstract_pointer_declarator",
+    "abstract_parenthesized_declarator",
+    "abstract_reference_declarator",
+    "abstract_array_declarator",
+];
+
+/// Name endpoints: node kinds whose own text is the declared name.
+const C_DECLARATOR_NAME_KINDS: &[&str] = &[
+    "identifier",
+    "field_identifier",
+    "type_identifier",
+    "namespace_identifier",
+    "qualified_identifier",
+    "template_function",
+    "template_method",
+    "destructor_name",
+    "operator_name",
+];
+
+/// Extract the name declared by a C/C++ declarator subtree.
+///
+/// Descends `declarator` fields (and the unnamed inner declarator of a
+/// parenthesized declarator) to the innermost identifier, preserving qualified
+/// names (`ns::Class::method`), destructors (`~Foo`) and ordinary operator names.
+/// Abstract declarators (prototypes without names, function-pointer types)
+/// yield `None`: a callsite or binding must never be invented for them.
+/// Parameters are never descended into, so named parameters cannot leak out.
+pub(crate) fn declarator_name(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
+    let mut current = node;
+    for _ in 0..32 {
+        let kind = current.kind();
+        // Abstract declarators describe a type, never a binding. Their size or
+        // parameter expressions can contain identifiers that are not names.
+        if kind.starts_with("abstract_") {
+            return None;
+        }
+        if C_DECLARATOR_NAME_KINDS.contains(&kind) {
+            let text = node_text_simple(current, lines);
+            return (!text.is_empty()).then_some(text);
+        }
+        if C_DECLARATOR_KINDS.contains(&kind) {
+            let next = current.child_by_field_name("declarator").or_else(|| {
+                if !matches!(kind, "parenthesized_declarator" | "reference_declarator") {
+                    return None;
+                }
+                let mut cursor = current.walk();
+                let found = current.children(&mut cursor).find(|child| {
+                    child.is_named()
+                        && (C_DECLARATOR_NAME_KINDS.contains(&child.kind())
+                            || C_DECLARATOR_KINDS.contains(&child.kind()))
+                });
+                drop(cursor);
+                found
+            });
+            match next {
+                Some(next) => current = next,
+                None => return None,
+            }
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
 /// Extract the name defined by a tree-sitter definition node.
 ///
 /// Walks standard field names (`name`, `identifier`, `declarator`) and handles
@@ -52,7 +132,11 @@ pub(crate) fn extract_definition_name(node: tree_sitter::Node, lines: &[&str]) -
         if let Some(child) = node.child_by_field_name(field) {
             let text = node_text_simple(child, lines);
             if !text.is_empty() {
-                // For variable_declarator, get the identifier inside
+                // C-family spines need structural descent; retain the existing
+                // name-field behavior for other languages' declarators.
+                if C_DECLARATOR_KINDS.contains(&child.kind()) {
+                    return declarator_name(child, lines);
+                }
                 if child.kind().contains("declarator") {
                     if let Some(id) = child.child_by_field_name("name") {
                         return Some(node_text_simple(id, lines));
@@ -69,6 +153,21 @@ pub(crate) fn extract_definition_name(node: tree_sitter::Node, lines: &[&str]) -
         for child in node.children(&mut cursor) {
             if DEFINITION_KINDS.contains(&child.kind()) {
                 return extract_definition_name(child, lines);
+            }
+        }
+    }
+
+    // Go `type_declaration` wraps `type_spec` / `type_alias` carrying the `name` field.
+    if node.kind() == "type_declaration" {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "type_spec" | "type_alias") {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let text = node_text_simple(name_node, lines);
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
             }
         }
     }
@@ -301,10 +400,13 @@ pub(crate) fn definition_weight(kind: &str) -> u16 {
         | "interface_declaration"
         | "trait_declaration"
         | "trait_item"
+        | "protocol_declaration"
         | "enum_item"
         | "enum_declaration"
         | "type_item"
         | "type_declaration"
+        | "typealias_declaration"
+        | "init_declaration"
         | "decorated_definition" => 100,
         "impl_item" | "object_declaration" => 90,
         "const_item" | "const_declaration" | "static_item" => 80,
@@ -437,5 +539,197 @@ mod tests {
         let lines: Vec<&str> = src.lines().collect();
         let node = find_by_kind(tree.root_node(), "impl_item");
         assert_eq!(extract_definition_name(node, &lines), None);
+    }
+
+    #[test]
+    fn extract_definition_name_c_pointer_return_function() {
+        // tree-sitter-c nests the name under declarator/function_declarator:
+        // the outline must see the identifier, not "<anonymous>" and not the
+        // whole declarator span ("*ts_malloc_default(size_t size)").
+        let src = "void *ts_malloc_default(size_t size) {\n    return 0;\n}\n";
+        let tree = parse(src, Lang::C);
+        let lines: Vec<&str> = src.lines().collect();
+        let node = find_by_kind(tree.root_node(), "function_definition");
+        assert_eq!(
+            extract_definition_name(node, &lines),
+            Some("ts_malloc_default".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_definition_name_c_prototype_keeps_name() {
+        // A declaration-level prototype carries its name the same way.
+        let src = "int add(int a, int b);\n";
+        let tree = parse(src, Lang::C);
+        let lines: Vec<&str> = src.lines().collect();
+        let node = find_by_kind(tree.root_node(), "declaration");
+        assert_eq!(
+            extract_definition_name(node, &lines),
+            Some("add".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_definition_name_c_function_pointer_variable() {
+        // Nested parenthesized/pointer declarators resolve to the inner
+        // identifier rather than the declarator text.
+        let src = "static void (*handler)(int);\n";
+        let tree = parse(src, Lang::C);
+        let lines: Vec<&str> = src.lines().collect();
+        let node = find_by_kind(tree.root_node(), "declaration");
+        assert_eq!(
+            extract_definition_name(node, &lines),
+            Some("handler".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_definition_name_c_abstract_declarator_refuses() {
+        // A nameless abstract declarator must yield None: no callsite or
+        // binding may be invented for it, and declarator text must not leak
+        // out as a name.
+        let src = "void register_cb(void (*)(int), int flags);\n";
+        let tree = parse(src, Lang::C);
+        let lines: Vec<&str> = src.lines().collect();
+        let node = find_by_kind(tree.root_node(), "abstract_function_declarator");
+        assert_eq!(declarator_name(node, &lines), None);
+    }
+
+    #[test]
+    fn abstract_array_size_is_not_a_declared_name() {
+        let src = "void consume(int count, int [count]);\n";
+        let tree = parse(src, Lang::C);
+        assert!(!tree.root_node().has_error());
+        let lines = src.lines().collect::<Vec<_>>();
+        let node = find_by_kind(tree.root_node(), "abstract_array_declarator");
+        assert_eq!(declarator_name(node, &lines), None);
+    }
+
+    #[test]
+    fn extract_definition_name_cpp_destructor_keeps_spelling() {
+        let src = "struct Foo {\n    ~Foo();\n};\n";
+        let tree = parse(src, Lang::Cpp);
+        let lines: Vec<&str> = src.lines().collect();
+        let node = find_by_kind(tree.root_node(), "destructor_name");
+        assert_eq!(
+            declarator_name(node, &lines),
+            Some("~Foo".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_definition_name_cpp_qualified_method() {
+        let src = "int Widget::count() {\n    return n;\n}\n";
+        let tree = parse(src, Lang::Cpp);
+        let lines: Vec<&str> = src.lines().collect();
+        let node = find_by_kind(tree.root_node(), "function_definition");
+        assert_eq!(
+            extract_definition_name(node, &lines),
+            Some("Widget::count".to_string())
+        );
+    }
+
+    /// Depth-first collection of every descendant node of the given kind.
+    fn find_all_by_kind<'a>(root: tree_sitter::Node<'a>, kind: &str) -> Vec<tree_sitter::Node<'a>> {
+        let mut cursor = root.walk();
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == kind {
+                out.push(node);
+            }
+            stack.extend(node.children(&mut cursor));
+        }
+        out
+    }
+
+    #[test]
+    fn swift_declaration_gate_names_protocol_typealias_init_and_function() {
+        // Symbol search must admit the same Swift declarations as the outline;
+        // extraction still uses their parser-owned name fields.
+        for (src, kind, expected) in [
+            ("protocol Greetable {\n}\n", "protocol_declaration", "Greetable"),
+            ("typealias Name = String\n", "typealias_declaration", "Name"),
+            (
+                "struct Greeter {\n    init(name: String) {\n        self.name = name\n    }\n    var name: String\n}\n",
+                "init_declaration",
+                "init",
+            ),
+            (
+                "func greet(name: String) -> String {\n    return name\n}\n",
+                "function_declaration",
+                "greet",
+            ),
+        ] {
+            let tree = parse(src, Lang::Swift);
+            assert!(!tree.root_node().has_error(), "clean parse for {kind}");
+            assert!(
+                DEFINITION_KINDS.contains(&kind),
+                "{kind} must pass the declaration gate"
+            );
+            let lines: Vec<&str> = src.lines().collect();
+            let node = find_by_kind(tree.root_node(), kind);
+            assert_eq!(extract_definition_name(node, &lines), Some(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn swift_overloads_keep_plain_names_without_invented_uniqueness() {
+        // Overloads share one spelling: extraction must return the plain name
+        // for each overload, never a synthetic suffix (`greet#2`) or a
+        // qualified invention (`Greeter.greet`).
+        let src = "func greet(name: String) -> String {\n    return name\n}\nfunc greet() -> String {\n    return \"hi\"\n}\n";
+        let tree = parse(src, Lang::Swift);
+        assert!(!tree.root_node().has_error());
+        let lines: Vec<&str> = src.lines().collect();
+        let nodes = find_all_by_kind(tree.root_node(), "function_declaration");
+        assert_eq!(nodes.len(), 2);
+        for node in nodes {
+            assert_eq!(
+                extract_definition_name(node, &lines),
+                Some("greet".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_gate_controls_rust_trait_type_and_ts_interface_type() {
+        // Controls: these neighboring-language kinds already pass the gate;
+        // the Swift additions must behave the same way, not better.
+        for (src, lang, kind, expected) in [
+            ("trait Greetable {}\n", Lang::Rust, "trait_item", "Greetable"),
+            ("type Name = String;\n", Lang::Rust, "type_item", "Name"),
+            (
+                "interface Greetable {}\n",
+                Lang::TypeScript,
+                "interface_declaration",
+                "Greetable",
+            ),
+            (
+                "type Name = string;\n",
+                Lang::TypeScript,
+                "type_alias_declaration",
+                "Name",
+            ),
+        ] {
+            let tree = parse(src, lang);
+            assert!(!tree.root_node().has_error(), "clean parse for {kind}");
+            assert!(
+                DEFINITION_KINDS.contains(&kind),
+                "{kind} must pass the declaration gate"
+            );
+            let lines: Vec<&str> = src.lines().collect();
+            let node = find_by_kind(tree.root_node(), kind);
+            assert_eq!(extract_definition_name(node, &lines), Some(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn definition_weight_covers_swift_declaration_gate() {
+        // Gate-admitted Swift kinds rank as primary declarations (100),
+        // matching the outline's Interface/TypeAlias/Function mapping.
+        assert_eq!(definition_weight("protocol_declaration"), 100);
+        assert_eq!(definition_weight("typealias_declaration"), 100);
+        assert_eq!(definition_weight("init_declaration"), 100);
     }
 }

@@ -17,7 +17,7 @@ const MAX_SOURCE_PROOF_FILES: usize = 32;
 const MAX_SOURCE_PROOF_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg_attr(not(feature = "napi-addon"), allow(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceSnapshot {
     pub(crate) canonical_path: String,
     pub(crate) text: String,

@@ -1,6 +1,8 @@
+<!--
 ---
 updated: "2026-09-23 12Z"
 ---
+-->
 # Research Skill Templates
 
 These package-owned templates are the portable starting point for new W3/W4 investigations under the root selected by [`../references/folder-system.md`](../references/folder-system.md#canonical-location-and-identity). No external template library or maintainer-local path is required. If a user explicitly selected a separate research root with its own templates and `AGENTS.md`, follow that root's conventions instead of overwriting them.

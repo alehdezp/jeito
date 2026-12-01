@@ -1,5 +1,5 @@
 // ADR-002.002: fallback stays bounded and visible because hidden retries can bill twice; see docs/adr/0002-internal-architecture/0002-routing-and-failover.md.
-import { mapFetchFailure, mayFallback, ProviderError } from "./failures.ts";
+import { mapFetchFailure, mayFallback, ProviderError, redactCredential } from "./failures.ts";
 import { providerEnabled, resolveCredential, type WebConfig } from "./config.ts";
 import { AdapterRegistry } from "./registry.ts";
 import type { Adapter, Attempt, Intent, OpContext, Operation } from "./types.ts";
@@ -76,6 +76,7 @@ function isEligible(adapter: Adapter, intent: Intent, config: WebConfig): boolea
 export function selectProviders(registry: AdapterRegistry, intent: Intent, config: WebConfig): Adapter[] {
   if ("provider" in intent && intent.provider) {
     const adapter = registry.get(intent.provider);
+    if (adapter && !providerEnabled(intent.provider, config)) throw new ProviderError("policy", `Provider ${intent.provider} is disabled in web.yaml`, undefined, `Enable providers.${intent.provider}.enabled deliberately through websift setup, or choose an enabled tool. Credentials do not override disabled provider policy.`);
     if (!adapter || !adapter.capability.operations.includes(intent.operation)) throw new ProviderError("invalid_input", `Provider ${intent.provider} does not support ${intent.operation}`);
     if (!capabilityMatches(adapter, intent)) throw new ProviderError("invalid_input", `Provider ${intent.provider} does not support the requested ${intent.operation} mode or filters`);
     return [adapter];
@@ -99,34 +100,41 @@ export async function runWithFallback<T>(
   const allowExplicitFallback = explicit && "fallbackOnExplicit" in intent && Boolean(intent.fallbackOnExplicit);
   let candidates = selectProviders(registry, intent, config);
   if (!candidates.length) {
-    const first = registry.forIntent(intent, config).find((adapter) => capabilityMatches(adapter, intent));
+    const matching = registry.forIntent(intent, config).filter((adapter) => capabilityMatches(adapter, intent));
+    if (matching.length && matching.every((adapter) => !providerEnabled(adapter.capability.id, config))) {
+      throw new ProviderError("policy", `All ${intent.operation} providers are disabled in web.yaml`, undefined, "Enable an appropriate provider deliberately through websift setup; adding a credential does not override enabled: false.");
+    }
+    const first = matching.find((adapter) => providerEnabled(adapter.capability.id, config));
     const provider = first?.capability.id ?? "none";
     throw Object.assign(new ProviderError("missing_credential", `No available ${intent.operation} provider`), { attempts: [{ provider, operation: intent.operation, status: "failed", durationMs: 0, failureClass: "missing_credential" }] });
   }
   if (allowExplicitFallback) candidates = [candidates[0]!, ...registry.forIntent(intent, config).filter((candidate) => candidate !== candidates[0] && isEligible(candidate, intent, config))];
 
   const attempts: Attempt[] = [];
+  let lastFailure: ProviderError | undefined;
   const maxAttempts = explicit && !allowExplicitFallback ? 1 : Math.max(1, config.defaults.maxAttempts);
   const allowEmpty = intent.operation === "fetch" || (intent.operation === "search" && (intent.depth === "deep" || intent.strategy === "compare"));
 
   for (const adapter of candidates.slice(0, maxAttempts)) {
     const started = Date.now();
+    let credential: string | undefined;
     try {
       const needsCredential = adapter.capability.credentials.length > 0;
-      const credential = resolveCredential(adapter.capability.id, config);
+      credential = resolveCredential(adapter.capability.id, config);
       if (needsCredential && !credential) throw new ProviderError("missing_credential", `Credential unavailable for ${adapter.capability.id}`);
       const value = await callAdapter(adapter, intent, { ...baseContext, credential });
       attempts.push({ provider: adapter.capability.id, operation: intent.operation, status: "ok", durationMs: Date.now() - started });
       return { value: value as T, provider: adapter.capability.id, attempts };
     } catch (error) {
-      const failure = mapFetchFailure(error, baseContext.signal);
+      const failure = redactCredential(mapFetchFailure(error, baseContext.signal), credential);
+      lastFailure = failure;
       attempts.push({ provider: adapter.capability.id, operation: intent.operation, status: "failed", durationMs: Date.now() - started, failureClass: failure.failureClass, fallbackReason: failure.message });
       if (failure.failureClass === "auth" && adapter.capability.credentials.length > 0) disabledProviders.add(adapter.capability.id);
       if (failure.failureClass === "rate_limited" || failure.failureClass === "quota") cooldownUntil.set(adapter.capability.id, Date.now() + (failure.retryAfterMs ?? (failure.failureClass === "quota" ? 5 * 60_000 : 60_000)));
       if (explicit && !allowExplicitFallback || !mayFallback(failure.failureClass, allowEmpty)) throw Object.assign(failure, { attempts });
     }
   }
-  throw Object.assign(new ProviderError(attempts.at(-1)?.failureClass ?? "unavailable", "All eligible providers failed"), { attempts });
+  throw Object.assign(lastFailure ?? new ProviderError("unavailable", "All eligible providers failed"), { attempts });
 }
 
 export function resetRoutingState(): void {

@@ -15,22 +15,30 @@ async function certify(cwd, path) {
   return HEADER_RE.exec(read)[0];
 }
 
-test("stale unremappable edits are HELDED with live lines, never silently applied", async () => {
+test("stale unremappable edits fail cleanly with [path#CURRENT_HASH] and live lines, never silently applied", async () => {
   const cwd = await fixture();
   const path = join(cwd, "doc.txt");
   await writeFile(path, "one\ntwo\nthree\n");
   const header = await certify(cwd, path);
   await writeFile(path, "one\nTWO-changed\nthree\n");
-  const result = await applyPatch({ cwd, patch: `${header}\nREPLACE 2:\n+REPLACED`, sessionId: "stale-hold" });
+  const result = await applyPatch({ cwd, patch: `${header}\nREPLACE 2:\n+REPLACED`, sessionId: "stale-fail" });
   const message = String(result.text);
-  console.log("STALE-MSG>>>", JSON.stringify(message));
-  assert.match(message, /could not be remapped safely/);
+  assert.equal(result.details.status, "error");
+  assert.equal(result.details.files[0].status, "failed");
+  assert.match(message, /stale_hash/);
   assert.match(message, /2:TWO-changed/);
+  assert.doesNotMatch(message, /HELD:|RETRY 1/);
   const after = await readFile(path, "utf8");
   assert.equal(after, "one\nTWO-changed\nthree\n", "stale edit must not apply");
+  // The returned [path#CURRENT_HASH] authorizes immediate retry in 1 turn.
+  const current = /^\[[^\]\n]+#[0-9A-F]{8}\](?=\n1:one\n2:TWO-changed)/m.exec(message);
+  assert.ok(current, message);
+  const retry = await applyPatch({ cwd, patch: `${current[0]}\nREPLACE 2:\n+REPLACED`, sessionId: "stale-fail" });
+  assert.equal(retry.details.status, "success", retry.text);
+  assert.equal(await readFile(path, "utf8"), "one\nREPLACED\nthree\n");
 });
 
-test("restart-style matching tags auto-re-authorize and apply", async () => {
+test("a matching [path#HASH] lands directly even after session restart with zero HELD: unseen", async () => {
   const cwd = await fixture();
   const path = join(cwd, "doc.txt");
   const content = "one\ntwo\nthree\n";
@@ -39,12 +47,13 @@ test("restart-style matching tags auto-re-authorize and apply", async () => {
   const { computeTag } = await import("../src/core/snapshot-store.ts");
   const { normalizeForSnapshot } = await import("../src/core/text-normalize.ts");
   const header = `[${path}#${computeTag(normalizeForSnapshot(content))}]`;
-  const result = await applyPatch({ cwd, patch: `${header}\nREPLACE 2:\n+TWO`, sessionId: "reject-restart" });
+  const result = await applyPatch({ cwd, patch: `${header}\nREPLACE 2:\n+TWO`, sessionId: "restart-direct" });
   assert.equal(result.details.status, "success");
-  assert.match(String(result.text), /Re-authorized .* after session reload/);
+  assert.equal(result.details.files[0].status, "landed");
   assert.equal(await readFile(path, "utf8"), "one\nTWO\nthree\n");
 });
-test("unknown hash rejection embeds live preview and remedy in the result text", async () => {
+
+test("unknown hash rejection embeds fresh [path#CURRENT_HASH] live preview and retry guidance", async () => {
   const cwd = await fixture();
   const path = join(cwd, "doc.txt");
   await writeFile(path, "one\ntwo\nthree\n");
@@ -52,8 +61,7 @@ test("unknown hash rejection embeds live preview and remedy in the result text",
   assert.equal(result.details.status, "error");
   const message = String(result.text);
   assert.match(message, /unknown_hash/);
-  assert.match(message, /was not created for this path in this session/);
-  assert.match(message, /Live content at the lines your patch targets:/);
+  assert.match(message, /hash #DEADBEEF does not match current file #[0-9A-F]{8}/);
   assert.match(message, /2:two/);
-  assert.match(message, /read\(\{path:".*doc\.txt:2"\}\) to re-certify these ranges/);
+  assert.match(message, /Retry using \[.*doc\.txt#[0-9A-F]{8}\] and the current line numbers above\./);
 });

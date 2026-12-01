@@ -134,3 +134,48 @@ test("forced fallback appends only eligible providers, not every registered one"
   );
   assert.equal(secondCalls, 0);
 });
+
+test("disabled providers are policy failures before explicit dispatch or fallback, including anonymous adapters", async () => {
+  for (const credentials of [[], ["TEST_KEY"]]) {
+    const blockedConfig = structuredClone(config);
+    blockedConfig.providers.first.enabled = false;
+    let calls = 0;
+    const first = fake("first", async () => { calls++; return []; });
+    first.capability.credentials = credentials;
+    const registry = new AdapterRegistry([first, fake("second", async () => { calls++; return []; })]);
+    for (const fallbackOnExplicit of [false, true]) {
+      resetRoutingState();
+      await assert.rejects(() => runWithFallback(registry, { ...intent, provider: "first", fallbackOnExplicit }, blockedConfig, context()), (error) => {
+        assert.equal(error.failureClass, "policy");
+        assert.match(error.advice, /enabled/);
+        assert.doesNotMatch(error.advice, /Set TEST_KEY|Replace.*credential/);
+        return true;
+      });
+      assert.equal(calls, 0);
+    }
+    blockedConfig.providers.second.enabled = false;
+    await assert.rejects(() => runWithFallback(registry, intent, blockedConfig, context()), { failureClass: "policy" });
+    assert.equal(calls, 0);
+  }
+});
+
+test("terminal fallback preserves the last provider failure and secret-safe retry advice without extra calls", async () => {
+  for (const forced of [false, true]) {
+    resetRoutingState();
+    const calls = [];
+    const registry = new AdapterRegistry([
+      fake("first", async () => { calls.push("first"); throw new ProviderError("network", "offline"); }),
+      fake("second", async () => { calls.push("second"); throw new ProviderError("rate_limited", "limited for present", 42_000, "Wait before using present again"); }),
+    ]);
+    await assert.rejects(() => runWithFallback(registry, { ...intent, ...(forced ? { provider: "first", fallbackOnExplicit: true } : {}) }, config, context()), (error) => {
+      assert.equal(error.failureClass, "rate_limited");
+      assert.equal(error.retryAfterMs, 42_000);
+      assert.equal(error.message, "limited for [redacted]");
+      assert.equal(error.advice, "Wait before using [redacted] again");
+      assert.deepEqual(error.attempts.map(({ provider, status }) => [provider, status]), [["first", "failed"], ["second", "failed"]]);
+      assert.ok(!JSON.stringify(error).includes("present"));
+      return true;
+    });
+    assert.deepEqual(calls, ["first", "second"]);
+  }
+});

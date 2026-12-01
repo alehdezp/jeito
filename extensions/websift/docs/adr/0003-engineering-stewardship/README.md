@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 3 — Engineering stewardship"
 description: "Master ADR for retrieval-first documentation and ADR/code links, public contract stability, maintainability, and claim-scoped verification."
@@ -11,13 +12,14 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Documentation/code relationship and maintainability/proof policy"
 audience: contributor
 parent: docs/adr/README.md
 children: [docs/adr/0003-engineering-stewardship/0001-documentation-and-code-links.md, docs/adr/0003-engineering-stewardship/0002-maintainability-and-testing.md]
 related: [AGENTS.md, docs/WORK-PLAN.md, docs/adr/0004-operations-and-evolution/0002-provenance-and-upkeep.md]
 ---
+-->
 
 # ADR 3 — Engineering stewardship
 

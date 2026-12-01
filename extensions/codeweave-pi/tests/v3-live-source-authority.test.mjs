@@ -2,10 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
-import { deriveAnalysisProject } from "../src/core/analysis-project.mjs";
-import { MAINTENANCE_REVISION, MAINTENANCE_STATUS_FILE } from "../native/analysis/identity.mjs";
 import { nativeToolResult, stripPrivateEvidence } from "../src/core/harness-result.ts";
 import { isCertifiableLiveSourceRow } from "../src/core/live-source-evidence.ts";
 import { renderNativeResult, selectAuthorityLeads } from "../src/core/navigation-clean.ts";
@@ -14,7 +12,6 @@ import { applyPatch as applyPatchResult } from "../src/core/patch-apply.ts";
 import { renderRead } from "../src/core/read-renderer.ts";
 import { snapshots } from "../src/core/snapshot-store.ts";
 import { registerGrepTool } from "../src/tools/grep.ts";
-import { registerTraceTool } from "../src/tools/trace.ts";
 const applyPatch = async params => (await applyPatchResult(params)).text;
 
 async function fixture() {
@@ -111,7 +108,7 @@ test("typed live-source evidence certifies only visible verbatim rows and preser
   assert.match(result.authorities[0].evidence.wholeFileDigest, /^[0-9A-F]{64}$/);
   assert.ok(result.authorities[0].evidence.canonicalPath.endsWith("/src/sample.ts"));
   const tag = result.authorities[0].tag;
-  assert.match(await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 2:\n+  return 'changed';` }), /Held remaining change/);
+  assert.match(await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 2:\n+  return 'changed';` }), /Held: rows?/);
 });
 test("source authority uses one native proof call per file set and reuses attached snapshots", async t => {
   const cwd = await fixture();
@@ -227,7 +224,7 @@ test("native proof expansion preserves native output and mints standalone read a
   });
   assert.equal(promoted.promoted, true, promoted.text);
   assert.ok(promoted.text.startsWith(`${nativeText}\n\nExpanded live source\n`));
-  assert.deepEqual(promoted.selectors, ["src/sample.ts:1-3,5-7"]);
+  assert.deepEqual(promoted.selectors, ["src/sample.ts:1..3,5..7"]);
 
   const standalone = await renderRead({ cwd, path: "src/sample.ts:1-3,5-7" });
   const tag = /#([0-9A-F]{8})\]/.exec(promoted.artifacts[0])?.[1];
@@ -249,7 +246,7 @@ test("native proof expansion groups duplicate ranges, enforces caps, and preserv
     ],
   });
   assert.equal(grouped.promoted, true);
-  assert.deepEqual(grouped.selectors, ["src/sample.ts:1-3"]);
+  assert.deepEqual(grouped.selectors, ["src/sample.ts:1..3"]);
   await writeFile(join(cwd, "src", "sample.ts"), Array.from({ length: 13 }, (_, index) => `line ${index + 1}`).join("\n") + "\n");
 
   const over = await certifyExactLeads({
@@ -335,11 +332,11 @@ test("promoted hashes retain unseen-line rejection and conservative stale recove
   const cwd = await fixture();
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const proof = await certifyExactLeads({ cwd, nativeText: "Native", leads: [{ path: "src/sample.ts", start: 1, end: 1, label: "first" }] });
-  assert.deepEqual(proof.selectors, ["src/sample.ts:1-1"]);
+  assert.deepEqual(proof.selectors, ["src/sample.ts:1..1"]);
   assert.doesNotMatch(proof.text, /2:  return 'one'/);
   const tag = /\[src\/sample\.ts#([0-9A-F]{8})\]/.exec(proof.text)?.[1];
   assert.ok(tag);
-  assert.match(await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 5:\n+export const unseen = true;` }), /Held remaining change/);
+  assert.match(await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 5:\n+export const unseen = true;` }), /Held: rows?/);
   const file = join(cwd, "src", "sample.ts");
   await writeFile(file, `// external header\n${await readFile(file, "utf8")}`);
   const recovered = await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 1:\n+export function renamed() {` });
@@ -356,11 +353,13 @@ test("promoted delivered rows remain editable after full-text snapshot eviction"
     await writeFile(join(cwd, path), `export const value${index} = ${index};\n`);
     const proof = await certifyExactLeads({ cwd, nativeText: "Native", leads: [{ path, start: 1, end: 1, label: `value${index}` }] });
     if (index === 0) firstTag = /#([0-9A-F]{8})\]/.exec(proof.artifacts[0] ?? "")?.[1];
+    // grep persists these rows as `details.seen` so cold recovery matches warm.
+    if (index === 0) assert.deepEqual(proof.seen?.map(item => [item.tag, item.lines]), [[firstTag, [1]]]);
   }
   assert.ok(firstTag);
   assert.equal(snapshots.byTag(await realpath(join(cwd, "src", "evict-0.ts")), firstTag), undefined);
   const result = await applyPatch({ cwd, patch: `[src/evict-0.ts#${firstTag}]\nREPLACE 1:\n+export const value0 = 99;` });
-  assert.match(result, /Re-authorized .*previously delivered unchanged source/i);
+  assert.match(result, /REPLACE 1 → 1/);
   assert.equal(await readFile(join(cwd, "src", "evict-0.ts"), "utf8"), "export const value0 = 99;\n");
 });
 
@@ -390,7 +389,7 @@ test("grep automatically certifies only complete typed pi-nav rows without dupli
   const tag = /\[src\/sample\.ts#([0-9A-F]{8})\]/.exec(normalText)?.[1];
   assert.ok(tag);
   await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 1:\n+export function primary() {` });
-  assert.match(await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 2:\n+  return 'changed';` }), /Held remaining change|stale source could not be remapped safely/);
+  assert.match(await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 2:\n+  return 'changed';` }), /Held: rows?|stale source could not be remapped safely/);
   assert.match((await execute({ pattern: "first", syntax: "symbol", paths: cwd, includeLiveSource: true })).content[0].text, /INVALID CALL: grep[\s\S]*(?:obsolete|includeLiveSource)/i);
 });
 
@@ -566,185 +565,4 @@ test("grep refuses hidden proof for heterogeneous match shapes instead of dumpin
   const result = await registered.execute("call", { pattern: "first", syntax: "auto", paths: cwd }, undefined, undefined, { cwd });
   assert.equal(calls, 1);
   assert.doesNotMatch(result.content[0].text, /Live source authority|Expanded live source/);
-});
-test("typed pi-nav trace rows receive zero-copy authority without a confirmation read", async t => {
-  const cwd = await fixture();
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const proof = await sourceSnapshot(cwd, "src/sample.ts");
-  const calls = [];
-  const callNative = async request => {
-    calls.push(request.operation);
-    return nativeOutput("pi_nav_search", "### src/sample.ts:1-1 [caller]\n   1 | export function first() {", {
-      sourceRows: [{ path: "src/sample.ts", line: 1, text: "export function first() {", visibility: "visible_complete", transformation: "verbatim" }],
-      locations: [{ path: "src/sample.ts", start: 1, end: 1, role: "caller" }],
-    }, undefined, [proof]);
-  };
-  let registered;
-  registerTraceTool({ registerTool(tool) { registered = tool; } }, { callNative });
-  const result = await registered.execute("call", { target: "first", relation: "callers", scope: cwd }, undefined, undefined, { cwd });
-  const text = result.content[0].text;
-  assert.match(text, /Live source authority\n\[src\/sample\.ts#([0-9A-F]{8})\] lines 1/);
-  assert.equal((text.match(/export function first/g) ?? []).length, 1);
-  assert.equal(result.details.envelope.status, "success");
-  // Zero-copy: the attached snapshot authorizes the tag, so exactly one native
-  // relationship call happens and no confirmation read or proof request follows.
-  assert.deepEqual(calls, ["pi_nav_search"]);
-  const tag = /\[src\/sample\.ts#([0-9A-F]{8})\]/.exec(text)?.[1];
-  assert.ok(tag);
-  await applyPatch({ cwd, patch: `[src/sample.ts#${tag}]\nREPLACE 1:\n+export function traced() {` });
-  assert.match(await readFile(join(cwd, "src/sample.ts"), "utf8"), /^export function traced/);
-});
-
-
-test("native trace preserves typed relationship evidence and bounded native-proven source across relations", async t => {
-  const cwd = await fixture();
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  await mkdir(join(cwd, "tests"), { recursive: true });
-  await writeFile(join(cwd, "src", "dep.ts"), "export const dep = 1;\n");
-  await writeFile(join(cwd, "src", "importer.ts"), "import { first } from './sample.js';\n");
-  await writeFile(join(cwd, "tests", "sample.test.ts"), "test('first', () => first());\n");
-
-  // Typed native evidence only: locations + verbatim sourceRows, plus the same
-  // attached snapshot packets the addon returns. No graph provider payload, no
-  // provider-supplied hash enters model-facing relationship text.
-  const calls = [];
-  // `pi_nav_deps` carries only the target path, so the fixture recalls which
-  // dependency direction the test asked for.
-  let depsDirection = "imports";
-  const callNative = async ({ root, operation, args }) => {
-    calls.push(operation);
-    if (operation === "pi_nav_source_proof") {
-      const sourceSnapshots = await Promise.all(args.paths.map(async path => {
-        const canonicalPath = isAbsolute(path) ? path : join(root, path);
-        const text = await readFile(canonicalPath, "utf8");
-        return { canonicalPath, text, rawDigest: createHash("sha256").update(text).digest("hex").toUpperCase(), lineEnding: "lf", bom: false };
-      }));
-      return { sourceSnapshots, structured: { data: {}, completeness: { complete: true }, diagnostics: [] } };
-    }
-    if (operation === "pi_nav_deps") {
-      const dependent = depsDirection === "importers";
-      const path = dependent ? "src/importer.ts" : "src/dep.ts";
-      const line = dependent ? "import { first } from './sample.js';" : "export const dep = 1;";
-      return { text: `### ${path}:1-1 [${dependent ? "dependent" : "dependency"}]\n   1 | ${line}`,
-        structured: { data: {
-          locations: [{ path: "src/sample.ts", start: 1, end: 6, role: "target" }, { path, start: 1, end: 1, role: dependent ? "dependent" : "dependency" }],
-          relationships: [{ from: { path: "src/sample.ts" }, to: { path: "src/dep.ts" }, kind: "IMPORTS_FROM" }],
-          sourceRows: [{ path, line: 1, text: line, visibility: "visible_complete", transformation: "verbatim" }],
-        }, completeness: { complete: true }, diagnostics: [] } };
-    }
-    assert.equal(operation, "pi_nav_search");
-    if (args.kind === "callers") {
-      return { text: "### src/importer.ts:1-1 [caller]\n   1 | import { first } from './sample.js';",
-        structured: { data: {
-          locations: [{ path: "src/importer.ts", start: 1, end: 1, role: "caller" }],
-          sourceRows: [{ path: "src/importer.ts", line: 1, text: "import { first } from './sample.js';", visibility: "visible_complete", transformation: "verbatim" }],
-        }, completeness: { complete: true }, diagnostics: [] } };
-    }
-    return { text: "### tests/sample.test.ts:1-1 [file]\n   1 | test('first', () => first());",
-      structured: { data: {
-        locations: [{ path: "tests/sample.test.ts", start: 1, end: 1, role: "usage" }],
-        sourceRows: [{ path: "tests/sample.test.ts", line: 1, text: "test('first', () => first());", visibility: "visible_complete", transformation: "verbatim" }],
-      }, completeness: { complete: true }, diagnostics: [] } };
-  };
-  let registered;
-  registerTraceTool({ registerTool(tool) { registered = tool; } }, { callNative });
-  const execute = params => registered.execute("call", { ...params, scope: cwd }, undefined, undefined, { cwd });
-
-  const callerText = (await execute({ target: "first", relation: "callers" })).content[0].text;
-  assert.match(callerText, /Live source authority\n\[src\/importer\.ts#[0-9A-F]{8}\]/);
-
-  depsDirection = "imports";
-  const importsText = (await execute({ target: "src/sample.ts", relation: "imports" })).content[0].text;
-  assert.match(importsText, /Selected native imports/);
-  assert.match(importsText, /typed_dependency_direction=imports/, "preserve the typed dependency direction, not a provider payload shape");
-  assert.match(importsText, /src\/dep\.ts:1/);
-  assert.match(importsText, /Live source authority\n\[src\/dep\.ts#[0-9A-F]{8}\]/);
-
-  depsDirection = "importers";
-  const importersText = (await execute({ target: "src/sample.ts", relation: "importers" })).content[0].text;
-  assert.match(importersText, /Selected native importers/);
-  assert.match(importersText, /typed_dependency_direction=importers/);
-  assert.match(importersText, /Live source authority\n\[src\/importer\.ts#[0-9A-F]{8}\]/);
-
-  const testsText = (await execute({ target: "first", relation: "tests" })).content[0].text;
-  assert.match(testsText, /Selected native tests/);
-  assert.match(testsText, /typed_test_candidates=test_like_paths_only/);
-  assert.match(testsText, /Live source authority\n\[tests\/sample\.test\.ts#[0-9A-F]{8}\]/);
-
-  for (const text of [callerText, importsText, importersText, testsText]) {
-    assert.doesNotMatch(text, /source_claims|raw_digest|[A-F0-9]{64}/, "provider hashes must not enter model-facing relationship text");
-  }
-
-  // Callees has no live structural owner: the honest answer is an explicit
-  // unavailable, and it must not touch any backend to produce a zero.
-  calls.length = 0;
-  const calleesText = (await execute({ target: "first", relation: "callees" })).content[0].text;
-  assert.match(calleesText, /UNAVAILABLE: native structural trace does not support relation "callees"/);
-  assert.deepEqual(calls, [], "an unsupported relation must not query a backend");
-
-  assert.match((await execute({ target: "first", relation: "callers", includeLiveSource: true })).content[0].text, /INVALID CALL: trace[\s\S]*(?:obsolete|includeLiveSource)/i);
-});
-
-test("indexed trace proves only the displayed page while hidden rows cannot exhaust authority", async t => {
-  const temporary = await realpath(await mkdtemp(join(tmpdir(), "pi-trace-paged-authority-")));
-  t.after(() => rm(temporary, { recursive: true, force: true }));
-  const root = join(temporary, "source");
-  await mkdir(join(root, "src"), { recursive: true });
-  await writeFile(join(root, "package.json"), "{}");
-  const runId = "99999999-9999-4999-8999-999999999999";
-  const statusDigest = "b".repeat(64);
-  const nodes = [], edges = [], claims = [], files = [];
-  for (let index = 1; index <= 15; index++) {
-    const path = `src/visible-${index}.ts`;
-    const text = `export const value${index} = ${index};\n`;
-    await writeFile(join(root, path), text);
-    files.push(path);
-    nodes.push({ id: `n${index}`, kind: "function", name: `value${index}`, qualifiedName: path, filePath: path, startLine: 1, endLine: 1, depth: 1, isTestFile: false });
-    edges.push({ id: index, source: `n${index}`, target: "n0", kind: "call", file_path: path, line: 1, column: 1, functionReference: false });
-    claims.push({ path, raw_digest: createHash("sha256").update(text).digest("hex") });
-  }
-  await writeFile(join(root, "src", "target.ts"), "export function target() {}\n");
-  files.push("src/target.ts");
-  nodes.unshift({ id: "n0", kind: "function", name: "target", qualifiedName: "src/target.ts::target", filePath: "src/target.ts", startLine: 1, endLine: 1, depth: 0, isTestFile: false });
-
-  const indexRoot = join(temporary, "indexes");
-  const project = deriveAnalysisProject(root, indexRoot);
-  await mkdir(project.directory, { recursive: true, mode: 0o700 });
-  await writeFile(join(project.directory, "graph.sqlite"), "fixture reader owns validation", { mode: 0o600 });
-  await writeFile(join(project.directory, MAINTENANCE_STATUS_FILE), "fixture reader owns validation", { mode: 0o600 });
-  const automation = join(temporary, "automation.json");
-  await writeFile(automation, JSON.stringify({ storage: { indexRoot } }));
-  const previous = process.env.PI_NAV_AUTOMATION_CONFIG;
-  process.env.PI_NAV_AUTOMATION_CONFIG = automation;
-  t.after(() => { if (previous === undefined) delete process.env.PI_NAV_AUTOMATION_CONFIG; else process.env.PI_NAV_AUTOMATION_CONFIG = previous; });
-
-  const callNative = async ({ root: nativeRoot, operation, args }) => {
-    if (operation === "pi_nav_source_proof") {
-      const sourceSnapshots = await Promise.all(args.paths.map(async rawPath => {
-        const canonicalPath = isAbsolute(rawPath) ? rawPath : join(nativeRoot, rawPath);
-        const text = await readFile(canonicalPath, "utf8");
-        return { canonicalPath, text, rawDigest: createHash("sha256").update(text).digest("hex").toUpperCase(), lineEnding: "lf", bom: false };
-      }));
-      return { sourceSnapshots, structured: { data: {}, completeness: { complete: true }, diagnostics: [] } };
-    }
-    if (operation === "pi_nav_files") {
-      return { text: "", structured: { schemaVersion: 1, operation: "pi_nav_files", data: { root: nativeRoot, corpusPolicyVersion: 1, files, directories: [""] }, completeness: { complete: true }, diagnostics: [] } };
-    }
-    assert.equal(operation, "pi_nav_search");
-    return { text: "bounded indexed projection", structured: { schemaVersion: 1, operation: "pi_nav_search", data: {
-      mode: "analysis_projection", operation: args.analysisProjection.operation, query: args.query, status: "ok",
-      nodes, edges, candidates: [], roots: ["n0"], source_claims: claims, coverage: { complete: true },
-      analysis: { indexedRunId: runId, indexedStatusDigest: statusDigest, interpretationRevision: MAINTENANCE_REVISION, policyDigest: args.analysisPolicyDigest, scope: "project", semanticStatus: "unavailable" },
-    }, completeness: { complete: true }, diagnostics: [] }, sourceSnapshots: [] };
-  };
-  let registered;
-  registerTraceTool({ registerTool(tool) { registered = tool; } }, { callNative });
-  const result = await registered.execute("call", { target: "src/target.ts::target", relation: "callers", scope: root, page: 1, limit: 5 }, undefined, undefined, { cwd: root });
-  const text = result.content[0].text;
-  const tagged = text.match(/\[src\/visible-\d+\.ts#[0-9A-F]{8}\]/g) ?? [];
-  assert.equal(tagged.length, 5, `only the displayed page may earn authority: ${text}`);
-  for (let index = 1; index <= 5; index++) assert.match(text, new RegExp(`\\[src/visible-${index}\\.ts#[0-9A-F]{8}\\]`));
-  assert.doesNotMatch(text, /\[src\/visible-(?:6|7|8|9|1[0-5])\.ts#[0-9A-F]{8}\]/);
-  assert.doesNotMatch(text, /proof has \d+ ranges|limit is \d+/, "internal proof/limit vocabulary must not leak");
-  assert.equal(result.details.envelope.artifacts.length, 5);
 });

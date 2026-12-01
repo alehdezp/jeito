@@ -19,7 +19,7 @@ import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent
  * input that did not come from an extension, resets the bound, so a session that
  * makes any progress keeps recovering instead of dying.
  */
-export const MAX_CONSECUTIVE_RESUMES = 3;
+export const MAX_CONSECUTIVE_RESUMES = 10;
 
 /**
  * The subset of a finalized assistant message this guard reads.
@@ -32,27 +32,120 @@ export const MAX_CONSECUTIVE_RESUMES = 3;
 export interface FinalAssistantMessage {
   stopReason?: string;
   errorMessage?: string;
+  content?: readonly { type?: string }[];
   timestamp: number;
 }
 
 /** Tag written by the stall watchdog when it aborts a silent provider stream. */
 const STALL_TAG_PATTERN = /\[stall-watchdog-retry\]/;
 
+/** Error emitted when an upstream provider terminates a turn at its CONTINUATION limit. */
+const CONTINUATION_STOP_PATTERN = /\bProvider stopped with:\s*CONTINUATION\b/i;
+
+export const MAX_CONSECUTIVE_LENGTH_SPIRALS = 2;
+export const MAX_CONSECUTIVE_CONTINUATIONS = 2;
+export const THINKING_SPIRAL_RUNAWAY_CHARS = 96_000;
+export const THINKING_SPIRAL_RUNAWAY_MS = 240_000;
+export const THINKING_SPIRAL_TAIL_WINDOW = 4_000;
+export const THINKING_DEGENERATE_CLAUSE_MIN_CHARS = 45;
+export const THINKING_DEGENERATE_CLAUSE_MIN_WORDS = 7;
+export const THINKING_DEGENERATE_CLAUSE_MIN_REPEATS = 5;
+
 export const STALL_CONTINUE_PROMPT =
   "Continue from where you left off. The previous attempt was cut off by a stalled provider stream; do not repeat work that is already complete.";
 
+export const LENGTH_SPIRAL_CONTINUE_PROMPT =
+  "[stall-guard: output-limit recovery] Your previous attempt exhausted maxTokens inside reasoning before emitting output. Conclude current reasoning step and proceed with your next concrete observation, decision fork, or verification.";
+
+export const THINKING_SPIRAL_CONTINUE_PROMPT =
+  "[stall-guard: thinking-spiral breaker] Conclude current reasoning step and proceed with your next concrete observation, decision fork, or verification.";
+
+export const CONTINUATION_CONTINUE_PROMPT =
+  "[stall-guard: continuation-limit recovery] Upstream stream hit CONTINUATION limit mid-thought — emit your concrete tool call or probe now rather than restarting derivation from scratch.";
+
+export interface StallGuardOptions {
+  now?: () => number;
+}
+
+/**
+ * Counts the maximum number of exact verbatim repeats of any normalized sentence/clause
+ * (>=45 chars and >=7 words) within the trailing window. Analytical self-correction phrases
+ * ("let me recalculate", "on second thought", "wait, no") are healthy deep thinking and
+ * are NEVER counted as degenerate loops.
+ */
+export function countDegenerateClauseRepeats(text: string): number {
+  if (!text) return 0;
+  const windowText =
+    text.length > THINKING_SPIRAL_TAIL_WINDOW ? text.slice(-THINKING_SPIRAL_TAIL_WINDOW) : text;
+  const clauseCounts = new Map<string, number>();
+  let maxRepeats = 0;
+  for (const rawClause of windowText.split(/[\r\n]+|[.!?]+(?:\s+|$)|[;—]+(?:\s+|$)/)) {
+    const norm = rawClause.replace(/\s+/g, " ").trim().toLowerCase();
+    if (norm.length < THINKING_DEGENERATE_CLAUSE_MIN_CHARS) continue;
+    if (norm.split(" ").length < THINKING_DEGENERATE_CLAUSE_MIN_WORDS) continue;
+    const count = (clauseCounts.get(norm) ?? 0) + 1;
+    clauseCounts.set(norm, count);
+    if (count > maxRepeats) maxRepeats = count;
+  }
+  return maxRepeats;
+}
+
+const MUTATING_OR_EXECUTING_TOOLS = new Set(["edit", "write", "bash"]);
+
+function extractToolNames(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const names: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      names.push(item.trim().toLowerCase());
+    } else if (item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string") {
+      const name = ((item as { name: string }).name).trim().toLowerCase();
+      if (name) names.push(name);
+    }
+  }
+  return names;
+}
+
+export function isReadOnlyToolProfile(toolNames: readonly string[] | undefined): boolean {
+  if (!toolNames || toolNames.length === 0) return false;
+  return !toolNames.some((name) => MUTATING_OR_EXECUTING_TOOLS.has(name.trim().toLowerCase()));
+}
 /**
  * Classifies the final assistant message of a run.
  *
  * - `stall` — the run was cut off by the stalled-stream watchdog.
+ * - `length_spiral` — the turn hit `stopReason === "length"` without emitting any `toolCall`
+ *   (e.g. a 65K-token runaway `<thinking>` spiral).
  * - `progress` — anything else, including a completed turn and a user-initiated
  *   abort. A user abort carries no watchdog tag, so it is never resumed.
  * - `none` — not an assistant message.
  */
-export function classifyStalledTurn(message: FinalAssistantMessage | undefined): "stall" | "progress" | "none" {
+export function classifyStalledTurn(
+  message: FinalAssistantMessage | undefined,
+): "stall" | "length_spiral" | "continuation" | "progress" | "none" {
   if (!message) return "none";
   const errorMessage = typeof message.errorMessage === "string" ? message.errorMessage : "";
   if (message.stopReason === "error" && STALL_TAG_PATTERN.test(errorMessage)) return "stall";
+  if (
+    (message.stopReason === "error" || message.stopReason === "stop")
+    && CONTINUATION_STOP_PATTERN.test(errorMessage)
+  ) {
+    if (message.stopReason === "error") return "continuation";
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    const hasToolCall = blocks.some((b) => b?.type === "toolCall");
+    const hasVisibleText = blocks.some(
+      (b) => b?.type === "text" && typeof (b as { text?: unknown }).text === "string" && /\S/.test((b as { text: string }).text),
+    );
+    if (!hasToolCall && !hasVisibleText) return "continuation";
+  }
+  if (message.stopReason === "length") {
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    const hasToolCall = blocks.some((b) => b?.type === "toolCall");
+    const hasVisibleText = blocks.some(
+      (b) => b?.type === "text" && typeof (b as { text?: unknown }).text === "string" && /\S/.test((b as { text: string }).text),
+    );
+    if (!hasToolCall && !hasVisibleText) return "length_spiral";
+  }
   return "progress";
 }
 
@@ -75,56 +168,350 @@ export function newestAssistantTimestamp(branch: readonly SessionEntry[]): numbe
   return undefined;
 }
 
-export default function stallGuard(pi: ExtensionAPI) {
+export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions = {}) {
+  const now = options.now ?? (() => Date.now());
   let runActive = false;
   let stalledAt: number | undefined;
+  let stalledKind: "stall" | "length_spiral" | "continuation" | "thinking_watchdog" | undefined;
+  let pendingLengthSpiralSteer = false;
   let consecutiveResumes = 0;
+  let consecutiveLengthSpirals = 0;
+  let consecutiveContinuations = 0;
   let warnedExhausted = false;
 
+  // Active mid-stream thinking-spiral watchdog state (O(1) per message_update).
+  // Clock anchors strictly to the FIRST `thinking_delta`, never turn_start/prefill latency.
+  let firstThinkingAt: number | undefined;
+  let thinkingChars = 0;
+  let thinkingTail = "";
+  let hasActionTokens = false;
+  let abortDispatchedThisTurn = false;
+  let lastLoopCheckChars = 0;
+  let watchdogAbortPending = false;
+  let lastSelectedToolNames: string[] | undefined;
+
+  const resetStreamWatchdog = () => {
+    firstThinkingAt = undefined;
+    thinkingChars = 0;
+    thinkingTail = "";
+    hasActionTokens = false;
+    abortDispatchedThisTurn = false;
+    lastLoopCheckChars = 0;
+  };
+
+  const resolveActiveToolNames = (ctx: any): string[] | undefined => {
+    if (typeof ctx?.getActiveTools === "function") {
+      const fromCtxFn = extractToolNames(ctx.getActiveTools());
+      if (fromCtxFn !== undefined) {
+        if (fromCtxFn.length === 0) lastSelectedToolNames = undefined;
+        return fromCtxFn;
+      }
+    }
+    const fromCtxProp = extractToolNames(ctx?.activeTools);
+    if (fromCtxProp !== undefined) {
+      if (fromCtxProp.length === 0) lastSelectedToolNames = undefined;
+      return fromCtxProp;
+    }
+    if (typeof (pi as { getActiveTools?: () => unknown }).getActiveTools === "function") {
+      const fromPi = extractToolNames((pi as { getActiveTools: () => unknown }).getActiveTools());
+      if (fromPi !== undefined) {
+        if (fromPi.length === 0) lastSelectedToolNames = undefined;
+        return fromPi;
+      }
+    }
+    return lastSelectedToolNames;
+  };
   const resetResumeBound = () => {
     consecutiveResumes = 0;
+    consecutiveLengthSpirals = 0;
+    consecutiveContinuations = 0;
+    pendingLengthSpiralSteer = false;
     warnedExhausted = false;
   };
 
   pi.on("session_start", () => {
     runActive = false;
     stalledAt = undefined;
+    stalledKind = undefined;
+    watchdogAbortPending = false;
+    lastSelectedToolNames = undefined;
+    resetStreamWatchdog();
     resetResumeBound();
+  });
+
+  pi.on("session_shutdown", () => {
+    watchdogAbortPending = false;
   });
 
   pi.on("agent_start", () => {
     runActive = true;
+    watchdogAbortPending = false;
+    resetStreamWatchdog();
+  });
+
+  pi.on("turn_start", () => {
+    watchdogAbortPending = false;
+    resetStreamWatchdog();
+  });
+
+  pi.on("message_start", (event: any) => {
+    if (event?.message?.role === "assistant") {
+      resetStreamWatchdog();
+    }
+  });
+
+  pi.on("message_update", (event: any, ctx: any) => {
+    const ame = event?.assistantMessageEvent;
+    if (!ame || typeof ame.type !== "string") return;
+
+    if (ame.type === "start" || ame.type === "thinking_start") {
+      // Do NOT start the thinking clock here — prefill TTFT wait is not thinking time.
+      return;
+    }
+    // Disarm immediately on any toolCall or visible non-empty text output.
+    if (
+      ame.type === "toolcall_start"
+      || ame.type === "toolcall_delta"
+      || ame.type === "toolcall_end"
+    ) {
+      hasActionTokens = true;
+      return;
+    }
+
+    if (ame.type === "text_start") {
+      const blk = Array.isArray(ame.partial?.content) ? ame.partial.content[ame.contentIndex] : undefined;
+      if (typeof blk?.text === "string" && /\S/.test(blk.text)) {
+        hasActionTokens = true;
+      }
+      return;
+    }
+
+    if (ame.type === "text_delta") {
+      if (typeof ame.delta === "string" && /\S/.test(ame.delta)) {
+        hasActionTokens = true;
+      }
+      return;
+    }
+
+    if (ame.type === "text_end") {
+      if (typeof ame.content === "string" && /\S/.test(ame.content)) {
+        hasActionTokens = true;
+      }
+      return;
+    }
+
+    if (ame.type !== "thinking_delta") return;
+    if (hasActionTokens || abortDispatchedThisTurn) return;
+
+    const delta = typeof ame.delta === "string" ? ame.delta : "";
+    if (!delta) return;
+
+    if (firstThinkingAt === undefined) firstThinkingAt = now();
+    thinkingChars += delta.length;
+    thinkingTail += delta;
+    if (thinkingTail.length > THINKING_SPIRAL_TAIL_WINDOW * 2) {
+      thinkingTail = thinkingTail.slice(-THINKING_SPIRAL_TAIL_WINDOW);
+    }
+
+    if (consecutiveLengthSpirals >= MAX_CONSECUTIVE_LENGTH_SPIRALS) return;
+
+    const thinkingElapsedMs = now() - firstThinkingAt;
+    const eligibleForRunaway =
+      thinkingChars >= THINKING_SPIRAL_RUNAWAY_CHARS && thinkingElapsedMs >= THINKING_SPIRAL_RUNAWAY_MS;
+
+    if (!eligibleForRunaway) return;
+
+    // Read-only / co-thinking sessions (no edit, write, or bash) are supposed to think deeply:
+    // disable mid-stream thinking aborts completely.
+    if (isReadOnlyToolProfile(resolveActiveToolNames(ctx))) return;
+
+    const shouldCheckDegenerateLoop =
+      lastLoopCheckChars < THINKING_SPIRAL_RUNAWAY_CHARS
+      || thinkingChars - lastLoopCheckChars >= 512;
+
+    if (!shouldCheckDegenerateLoop) return;
+
+    lastLoopCheckChars = thinkingChars;
+    const repeatCount = countDegenerateClauseRepeats(thinkingTail);
+    const hitRunawayValve = repeatCount >= THINKING_DEGENERATE_CLAUSE_MIN_REPEATS;
+
+    if (hitRunawayValve && typeof ctx?.abort === "function") {
+      abortDispatchedThisTurn = true;
+      watchdogAbortPending = true;
+      ctx.abort();
+    }
+  });
+  // When Pi's internal `isRecoverableLength` (`agent-session.js:2542`) omits a 65K
+  // thinking-spiral turn (`context_edit` replacement: null) and calls `agent.continue()`,
+  // Pi does NOT re-emit `before_agent_start` — it emits `context` (`runner.js:1020`).
+  // Handling BOTH `context` and `before_agent_start` guarantees the recovery steer lands.
+  pi.on("context", (event: any) => {
+    if (!pendingLengthSpiralSteer || !Array.isArray(event?.messages)) return undefined;
+    pendingLengthSpiralSteer = false;
+    const msgs = event.messages.slice();
+    const lastIdx = msgs.length - 1;
+    const last = lastIdx >= 0 ? msgs[lastIdx] : undefined;
+    if (last && last.role === "user") {
+      const cloned = structuredClone(last);
+      if (typeof cloned.content === "string") {
+        cloned.content = `${cloned.content}\n\n${LENGTH_SPIRAL_CONTINUE_PROMPT}`;
+      } else if (Array.isArray(cloned.content)) {
+        cloned.content.push({ type: "text", text: `\n\n${LENGTH_SPIRAL_CONTINUE_PROMPT}` });
+      }
+      msgs[lastIdx] = cloned;
+      return { messages: msgs };
+    }
+    msgs.push({
+      role: "user",
+      content: [{ type: "text", text: LENGTH_SPIRAL_CONTINUE_PROMPT }],
+      timestamp: Date.now(),
+    });
+    return { messages: msgs };
+  });
+
+  pi.on("before_agent_start", (event: any) => {
+    const selected = extractToolNames(event?.systemPromptOptions?.selectedTools);
+    if (selected !== undefined) lastSelectedToolNames = selected.length > 0 ? selected : undefined;
+    if (!pendingLengthSpiralSteer) return undefined;
+    pendingLengthSpiralSteer = false;
+    return {
+      message: {
+        customType: "stall-guard-length-recovery",
+        content: LENGTH_SPIRAL_CONTINUE_PROMPT,
+        display: false,
+      },
+    };
+  });
+
+  pi.on("turn_end", (event: any) => {
+    const msg = event?.message as FinalAssistantMessage | undefined;
+    const kind = classifyStalledTurn(msg);
+    if (kind === "length_spiral") {
+      pendingLengthSpiralSteer = true;
+    } else if (kind === "progress") {
+      pendingLengthSpiralSteer = false;
+      const blocks = Array.isArray(msg?.content) ? msg.content : [];
+      const hasProgress =
+        msg?.stopReason === "toolUse"
+        || blocks.some(
+          (b) =>
+            b?.type === "toolCall"
+            || (b?.type === "text" && typeof (b as { text?: unknown }).text === "string" && /\S/.test((b as { text: string }).text)),
+        );
+      if (hasProgress) {
+        consecutiveContinuations = 0;
+      }
+    }
   });
 
   // A human, or an RPC client, taking over gives the session a fresh bound. Our own
   // continuations arrive as `extension` input and must not extend it.
   pi.on("input", (event) => {
-    if (event.source !== "extension") resetResumeBound();
+    if (event.source !== "extension") {
+      watchdogAbortPending = false;
+      stalledAt = undefined;
+      stalledKind = undefined;
+      resetResumeBound();
+    }
   });
 
   pi.on("agent_end", (event) => {
     runActive = false;
-    const last = event.messages[event.messages.length - 1];
-    if (!last || last.role !== "assistant") {
+    const last = event.messages[event.messages.length - 1] as FinalAssistantMessage | undefined;
+    if (!last || (event.messages[event.messages.length - 1] as any)?.role !== "assistant") {
+      watchdogAbortPending = false;
       stalledAt = undefined;
+      stalledKind = undefined;
       return;
     }
-    if (classifyStalledTurn(last) === "stall") {
+    if (watchdogAbortPending && last.stopReason === "aborted") {
       stalledAt = last.timestamp;
+      stalledKind = "thinking_watchdog";
+      return;
+    }
+    watchdogAbortPending = false;
+    const kind = classifyStalledTurn(last);
+    if (kind === "stall" || kind === "length_spiral" || kind === "continuation") {
+      stalledAt = last.timestamp;
+      stalledKind = kind;
       return;
     }
     stalledAt = undefined;
+    stalledKind = undefined;
     resetResumeBound();
   });
 
-  pi.on("agent_settled", (_event, ctx) => {
-    if (runActive || stalledAt === undefined) return;
+  pi.on("agent_settled", async (_event, ctx) => {
+    if (runActive || stalledAt === undefined || !stalledKind) {
+      if (!runActive && watchdogAbortPending) {
+        watchdogAbortPending = false;
+      }
+      return;
+    }
     const expected = stalledAt;
+    const kind = stalledKind;
+    const wasWatchdogAbort = watchdogAbortPending;
     stalledAt = undefined;
+    stalledKind = undefined;
+    watchdogAbortPending = false;
 
     // Anything appended after the stall (a user message, a tool result, another turn)
     // means the session already moved on and this stall is no longer the live failure.
-    if (newestAssistantTimestamp(ctx.sessionManager.getBranch()) !== expected) return;
+    if (newestAssistantTimestamp(ctx.sessionManager.getBranch()) !== expected) {
+      return;
+    }
+
+    if (kind === "thinking_watchdog") {
+      if (!wasWatchdogAbort) return;
+      pendingLengthSpiralSteer = false;
+      if (consecutiveLengthSpirals >= MAX_CONSECUTIVE_LENGTH_SPIRALS) {
+        if (!warnedExhausted) {
+          warnedExhausted = true;
+          ctx.ui.notify(
+            `stall-guard: ${MAX_CONSECUTIVE_LENGTH_SPIRALS} thinking spirals in a row; waiting for your input`,
+            "warning",
+          );
+        }
+        return;
+      }
+      consecutiveLengthSpirals += 1;
+      await pi.sendUserMessage(THINKING_SPIRAL_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      return;
+    }
+
+    if (kind === "continuation") {
+      pendingLengthSpiralSteer = false;
+      if (consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS) {
+        if (!warnedExhausted) {
+          warnedExhausted = true;
+          ctx.ui.notify(
+            `stall-guard: ${MAX_CONSECUTIVE_CONTINUATIONS} provider CONTINUATION limits in a row; waiting for your input`,
+            "warning",
+          );
+        }
+        return;
+      }
+      consecutiveContinuations += 1;
+      pi.sendUserMessage(CONTINUATION_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      return;
+    }
+
+    if (kind === "length_spiral") {
+      pendingLengthSpiralSteer = false;
+      if (consecutiveLengthSpirals >= MAX_CONSECUTIVE_LENGTH_SPIRALS) {
+        if (!warnedExhausted) {
+          warnedExhausted = true;
+          ctx.ui.notify(
+            `stall-guard: ${MAX_CONSECUTIVE_LENGTH_SPIRALS} maxTokens thinking spirals in a row; waiting for your input`,
+            "warning",
+          );
+        }
+        return;
+      }
+      consecutiveLengthSpirals += 1;
+      pi.sendUserMessage(LENGTH_SPIRAL_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      return;
+    }
 
     if (consecutiveResumes >= MAX_CONSECUTIVE_RESUMES) {
       if (!warnedExhausted) {

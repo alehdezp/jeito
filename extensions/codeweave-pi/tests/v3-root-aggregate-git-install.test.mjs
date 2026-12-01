@@ -83,10 +83,11 @@ test("pinned root Git install loads the suite and provisions codeweave-pi withou
   assert.equal(installed.status, 0, installed.stderr || installed.stdout);
 
   const installedRoot = path.join(agentDir, "git", "localhost", "project", "jeito");
-  const codeweave-pi = path.join(installedRoot, "extensions", "codeweave-pi");
-  assert.equal(existsSync(path.join(codeweave-pi, ".runtime", ".ready")), true);
-  assert.equal(existsSync(path.join(installedRoot, "node_modules", "node-llama-cpp")), true);
-  const localRuntime = run(process.execPath, ["extensions/codeweave-pi/scripts/qmd-local-runtime-smoke.mjs"], { cwd: installedRoot, env });
+  const codeweavePi = path.join(installedRoot, "extensions", "codeweave-pi");
+  assert.equal(existsSync(path.join(codeweavePi, ".runtime", ".ready")), true);
+  assert.equal(existsSync(path.join(installedRoot, "node_modules", "node-llama-cpp")), false);
+  assert.equal(existsSync(path.join(codeweavePi, "src", "core", "docs-engine.ts")), true);
+  const localRuntime = run(process.execPath, ["--input-type=module", "-e", "import { openDocsDatabase } from './extensions/codeweave-pi/src/core/docs-engine.ts'; const db = openDocsDatabase(':memory:'); db.close();"], { cwd: installedRoot, env });
   assert.equal(localRuntime.status, 0, localRuntime.stderr || localRuntime.stdout);
   for (const backend of ["code-review-graph", "graphify", "qmd"]) assert.equal(existsSync(path.join(temp, `${backend}.used`)), false);
 
@@ -102,7 +103,7 @@ test("pinned root Git install loads the suite and provisions codeweave-pi withou
     const loadedSkills = session.resourceLoader.getSkills();
     assert.equal(loadedSkills.diagnostics.filter(diagnostic => diagnostic.path?.startsWith(installedRoot)).length, 0);
     assert.equal(loadedSkills.skills.find(skill => skill.name === "jeito-setup")?.filePath, path.join(installedRoot, ".agents", "skills", "jeito-setup", "SKILL.md"));
-    assert.equal(loadedSkills.skills.find(skill => skill.name === "deep-navigation-onboard")?.filePath, path.join(codeweave-pi, "skills", "deep-navigation-onboard", "SKILL.md"));
+    assert.equal(loadedSkills.skills.find(skill => skill.name === "deep-navigation-onboard")?.filePath, path.join(codeweavePi, "skills", "deep-navigation-onboard", "SKILL.md"));
     const promptSidequestCommand = session.extensionRunner.getRegisteredCommands().find(command => command.name === "draft-lift");
     assert.ok(promptSidequestCommand?.sourceInfo?.path.endsWith("extensions/draft-lift/index.ts"), "root aggregate did not load /prompt-sidequest from its packaged owner");
     await session.extensionRunner.emit({ type: "session_start", reason: "startup" });

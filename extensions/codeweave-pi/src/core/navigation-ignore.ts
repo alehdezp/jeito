@@ -1,4 +1,4 @@
-// Unified ignore sources for navigation corpora (Core, QMD, Graphify).
+// Unified ignore sources for current navigation corpora (Core and QMD).
 //
 // Resolution model (user-approved design):
 //   1. Global template file ~/.pi/agent/navigation-ignore - seeded once from
@@ -28,8 +28,8 @@ const TEMPLATE_VERSION = 1;
 function templateLines(): string[] {
   return [
     `# jeito global navigation ignore template v${TEMPLATE_VERSION} - applied to`,
-    "# every project's Core, QMD, and Graphify corpus. Edit freely; Git ignore",
-    "# syntax. Sections: [global] applies to every lane, [code] to Core only.",
+    "# every project's Core and QMD corpora. Retired graph stores stay excluded.",
+    "# Edit freely; Git ignore syntax. [global] applies to both; [code] to Core only.",
     "# Use !path to re-include a path (+path remains compatible).",
     "# Machine inclusions cannot undo a project's explicit exclusions.",
     "# Version upgrades merge: your edits are preserved, shipped defaults refresh.",
@@ -137,7 +137,7 @@ export function mergeVersionedTemplate(home = homedir()): { merged: boolean; pat
  * Legacy prefix-only projection, not the shared analysis admission policy.
  * Never use it to admit analysis files: it cannot preserve rule order or rescue.
  * Parse the simple subset of Git ignore syntax into root-relative prefixes
- * for the extension-side corpus filter (QMD discovery filter + Graphify).
+ * for the extension-side QMD discovery filter. Retired graph stores remain excluded.
  * Literal dirs/files, leading or trailing slash, and dir/star-star map
  * cleanly. Negation, star-star-anchored, and globbed patterns are NOT
  * representable as root-relative prefixes and are dropped here. They are

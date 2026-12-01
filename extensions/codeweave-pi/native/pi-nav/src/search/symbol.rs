@@ -254,15 +254,15 @@ fn find_definitions(
     // Early-quit checks are approximate by design — one extra iteration is harmless.
     let found_count = AtomicUsize::new(0);
     let needle = query.as_bytes();
+    let explicit_target = scope.is_file()
+        || operation_context.is_some_and(|ctx| {
+            let canon_scope = scope.canonicalize().unwrap_or_else(|_| scope.to_path_buf());
+            let canon_root = ctx.root.canonicalize().unwrap_or_else(|_| ctx.root.clone());
+            canon_scope != canon_root && canon_scope.starts_with(&canon_root)
+        });
+    let size_cap = if scope.is_file() { 2_000_000 } else { 500_000 };
 
-    let walker = sources.walker(scope, glob)?;
-
-    walker.run(|| {
-        let matches = &matches;
-        let found_count = &found_count;
-        let sources = sources.clone();
-
-        Box::new(move |entry| {
+    sources.for_each_file_with_state(scope, glob, || (), |_state, path| {
             if operation_context.is_some_and(|context| context.check().is_err()) {
                 return ignore::WalkState::Quit;
             }
@@ -270,22 +270,13 @@ fn find_definitions(
             if found_count.load(Ordering::Relaxed) >= early_quit_threshold {
                 return ignore::WalkState::Quit;
             }
-
-            let Ok(entry) = entry else {
-                return ignore::WalkState::Continue;
-            };
-
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-
-            let path = entry.path();
-
-            // Skip files that look minified by filename — `.min.js`, `app-min.css`.
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(crate::lang::detection::is_minified_by_name)
+            // Skip files that look minified by filename — `.min.js`, `app-min.css` —
+            // unless explicitly targeted by the caller.
+            if !explicit_target
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(crate::lang::detection::is_minified_by_name)
             {
                 return ignore::WalkState::Continue;
             }
@@ -293,7 +284,7 @@ fn find_definitions(
             // Skip oversized files — avoid tree-sitter parsing multi-MB minified bundles
             let file_size = match std::fs::metadata(path) {
                 Ok(meta) => {
-                    if meta.len() > 500_000 {
+                    if meta.len() > size_cap {
                         return ignore::WalkState::Continue;
                     }
                     meta.len()
@@ -304,7 +295,18 @@ fn find_definitions(
             if operation_context.is_some_and(|context| context.check().is_err()) {
                 return ignore::WalkState::Quit;
             }
-            // Single read: read file once, use buffer for both check and parse
+            if sources.corpus_root().is_some() && !sources.admits_file(path) {
+                return ignore::WalkState::Continue;
+            }
+            // Transient raw prefilter via SIMD memchr before `sources.read_text`:
+            // avoids re-hashing corpus policy & retaining thousands of non-matching
+            // files inside `OperationSources`.
+            let Ok(probe) = std::fs::read(path) else {
+                return ignore::WalkState::Continue;
+            };
+            if memchr::memmem::find(&probe, needle).is_none() {
+                return ignore::WalkState::Continue;
+            }
             let Ok(content) = sources.read_text(path) else {
                 return ignore::WalkState::Continue;
             };
@@ -312,19 +314,16 @@ fn find_definitions(
             if operation_context.is_some_and(|context| context.check().is_err()) {
                 return ignore::WalkState::Quit;
             }
-
-            // Fast byte check via memchr::memmem (SIMD) — skip files without the symbol
             if memchr::memmem::find(content.as_bytes(), needle).is_none() {
                 return ignore::WalkState::Continue;
             }
-
-            // Catch unmarked minified bundles that slipped past the filename check.
-            if file_size >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
+            // Catch unmarked minified bundles that slipped past the filename check unless explicitly targeted.
+            if !explicit_target
+                && file_size >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
                 && crate::lang::detection::is_minified_by_content(content.as_bytes())
             {
                 return ignore::WalkState::Continue;
             }
-
             // Get file metadata once per file
             let (file_lines, mtime) = file_metadata(path);
 
@@ -386,9 +385,7 @@ fn find_definitions(
             }
 
             ignore::WalkState::Continue
-        })
-    });
-
+    })?;
     Ok(matches
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -713,15 +710,15 @@ fn find_usages(
     let matches: Mutex<Vec<Match>> = Mutex::new(Vec::new());
     // Relaxed: same reasoning as find_definitions — approximate early-quit, joined before read
     let found_count = AtomicUsize::new(0);
+    let explicit_target = scope.is_file()
+        || operation_context.is_some_and(|ctx| {
+            let canon_scope = scope.canonicalize().unwrap_or_else(|_| scope.to_path_buf());
+            let canon_root = ctx.root.canonicalize().unwrap_or_else(|_| ctx.root.clone());
+            canon_scope != canon_root && canon_scope.starts_with(&canon_root)
+        });
+    let size_cap = if scope.is_file() { 2_000_000 } else { 500_000 };
 
-    let walker = sources.walker(scope, glob)?;
-
-    walker.run(|| {
-        let matches = &matches;
-        let found_count = &found_count;
-
-        let sources = sources.clone();
-        Box::new(move |entry| {
+    sources.for_each_file_with_state(scope, glob, || (), |_state, path| {
             if operation_context.is_some_and(|context| context.check().is_err()) {
                 return ignore::WalkState::Quit;
             }
@@ -729,22 +726,13 @@ fn find_usages(
             if found_count.load(Ordering::Relaxed) >= early_quit_threshold {
                 return ignore::WalkState::Quit;
             }
-
-            let Ok(entry) = entry else {
-                return ignore::WalkState::Continue;
-            };
-
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-
-            let path = entry.path();
-
-            // Skip files that look minified by filename — `.min.js`, `app-min.css`.
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(crate::lang::detection::is_minified_by_name)
+            // Skip files that look minified by filename — `.min.js`, `app-min.css` —
+            // unless explicitly targeted by the caller.
+            if !explicit_target
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(crate::lang::detection::is_minified_by_name)
             {
                 return ignore::WalkState::Continue;
             }
@@ -752,7 +740,7 @@ fn find_usages(
             // Skip oversized files
             let file_size = match std::fs::metadata(path) {
                 Ok(meta) => {
-                    if meta.len() > 500_000 {
+                    if meta.len() > size_cap {
                         return ignore::WalkState::Continue;
                     }
                     meta.len()
@@ -763,8 +751,18 @@ fn find_usages(
             if operation_context.is_some_and(|context| context.check().is_err()) {
                 return ignore::WalkState::Quit;
             }
-            // Read once and dispatch via `search_slice` so the minified
-            // heuristic and the search share a single kernel read.
+            if sources.corpus_root().is_some() && !sources.admits_file(path) {
+                return ignore::WalkState::Continue;
+            }
+            // Transient raw prefilter via matcher before `sources.read_text`:
+            // avoids re-hashing corpus policy & retaining thousands of non-matching
+            // files inside `OperationSources`.
+            let Ok(probe) = std::fs::read(path) else {
+                return ignore::WalkState::Continue;
+            };
+            if !grep_matcher::Matcher::is_match(matcher, &probe).unwrap_or(false) {
+                return ignore::WalkState::Continue;
+            }
             let Ok(content) = sources.read_text(path) else {
                 return ignore::WalkState::Continue;
             };
@@ -772,15 +770,13 @@ fn find_usages(
             if operation_context.is_some_and(|context| context.check().is_err()) {
                 return ignore::WalkState::Quit;
             }
-
-            // Catch unmarked minified bundles between 100KB and 500KB — they
-            // were not skipped by the filename check or the size cap above.
-            if file_size >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
+            // Catch unmarked minified bundles between 100KB and 500KB unless explicitly targeted.
+            if !explicit_target
+                && file_size >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
                 && crate::lang::detection::is_minified_by_content(content.as_bytes())
             {
                 return ignore::WalkState::Continue;
             }
-
             let (file_lines, mtime) = file_metadata(path);
 
             let mut file_matches = Vec::new();
@@ -825,9 +821,7 @@ fn find_usages(
             }
 
             ignore::WalkState::Continue
-        })
-    });
-
+    })?;
     Ok(matches
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -1083,6 +1077,27 @@ pub(crate) fn dispatch_tool(tool: &str) -> Result<String, String> {
             SystemTime::now(),
         );
         assert!(!defs.is_empty(), "should find 'dispatch_tool' definition");
+    }
+
+    #[test]
+    fn c_pointer_return_function_detected_as_definition() {
+        // End-to-end through the exact-symbol path: the C declarator spine
+        // must resolve to the identifier, or the definition is invisible
+        // (previously 0 definitions for present C functions).
+        let code = "void *ts_malloc_default(size_t size) {\n    return 0;\n}\n";
+        let ts_lang = crate::lang::outline::outline_language(crate::types::Lang::C).unwrap();
+
+        let defs = find_defs_treesitter(
+            std::path::Path::new("alloc.c"),
+            "ts_malloc_default",
+            &ts_lang,
+            Some(crate::types::Lang::C),
+            code,
+            15,
+            SystemTime::now(),
+        );
+        assert!(!defs.is_empty(), "should find 'ts_malloc_default' definition");
+        assert!(defs[0].is_definition);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+<!--
 ---
 title: "ADR 1 — Product and evidence surface"
 description: "Master ADR for jeito websift product scope, evidence semantics, public tools, tool-local agent guidance, and provider-specialist surfaces."
@@ -11,13 +12,14 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Product boundary, public web tools, and evidence semantics"
 audience: mixed
 parent: docs/adr/README.md
 children: [docs/adr/0001-product-and-evidence/0001-objective-and-scope.md, docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, docs/adr/0001-product-and-evidence/0003-core-search-and-provider-specialists.md, docs/adr/0001-product-and-evidence/0004-tool-call-ergonomics.md, docs/adr/0001-product-and-evidence/0005-tool-local-agent-guidance.md]
 related: [docs/DESIGN.md, docs/ROADMAP.md, docs/adr/0005-provider-evaluation-and-guidance/README.md]
 ---
+-->
 
 # ADR 1 — Product and evidence surface
 

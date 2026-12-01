@@ -3,8 +3,6 @@ import test from "node:test";
 import { getEncoding } from "js-tiktoken";
 import { referenceTokenCount } from "../src/core/harness-result.ts";
 import { registerGrepTool } from "../src/tools/grep.ts";
-import { registerTraceTool } from "../src/tools/trace.ts";
-import { registerExploreTool } from "../src/tools/explore.ts";
 
 import {
   asToolCallValidationError,
@@ -67,12 +65,29 @@ test("bounded validation preserves ordinary diagnostics and withholds oversized 
   assert.match(result.content[0].text, /nothing ran/);
 });
 
-test("registered Grep, Trace and Explore refuse oversized validation diagnostics before native execution", async () => {
+test("a short diagnostic cannot retain a large rejected input in structured details", () => {
+  const received = { glob: "PRIVATE_INPUT_" + "x".repeat(200_000) };
+  const result = boundedInvalidToolCallResult("grep", new ToolCallValidationError("glob cannot be verified", { received }));
+  assert.match(result.content[0].text, /glob cannot be verified/);
+  assert.ok(JSON.stringify(result.details).length < 2_000);
+  assert.ok(!JSON.stringify(result).includes(received.glob));
+  assert.equal(typeof result.details.validation.received, "string", "details use the same bounded preview as visible text");
+});
+
+test("metadata-only validation preserves the execution receipt even when its diagnostic is withheld", () => {
+  for (const issue of ["scope differs", "unknown_".repeat(12_000)]) {
+    const result = boundedInvalidToolCallResult("grep", new ToolCallValidationError(issue), "metadata-only");
+    assert.match(result.content[0].text, /retained cursor metadata inspected/);
+    assert.match(result.details.validation.execution, /no search page or source authority/);
+    assert.doesNotMatch(JSON.stringify(result), /nothing ran|rejected before execution/);
+    assert.ok(referenceTokenCount(result.content[0].text) <= 4_000);
+  }
+});
+
+test("registered Grep refuses oversized validation diagnostics before native execution", async () => {
   const counter = getEncoding("o200k_base");
   for (const [name, register, params] of [
     ["grep", registerGrepTool, { pattern: "Known" }],
-    ["trace", registerTraceTool, { target: "Known", relation: "callers" }],
-    ["explore", registerExploreTool, { view: "code", operation: "search", anchor: "Known" }],
   ]) {
     let tool, calls = 0;
     register({ registerTool: value => { tool = value; } }, { callNative: async () => { calls++; throw Error("native must not run"); } });

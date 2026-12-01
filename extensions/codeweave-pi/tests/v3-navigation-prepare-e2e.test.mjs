@@ -26,7 +26,7 @@ test("normal prompt plans clean-break local lanes only", async () => {
   const result = await prepareNavigation(["--path", root, "--dry-run", "--query", "Help me understand this repo"], { env });
   assert.equal(result.mode, "dry-run");
   const planned = result.plan.actions.map(action => action.backend);
-  for (const backend of ["qmd", "graphify"]) assert.ok(byBackend(result, backend), backend);
+  assert.deepEqual(planned, ["qmd"]);
   for (const retired of ["crg", "semble", "tilth", "codanna"]) assert.equal(planned.includes(retired), false, `${retired} must not be planned`);
   assert.equal(byBackend(result, "semble"), undefined);
   assert.equal(byBackend(result, "tilth"), undefined);
@@ -34,7 +34,7 @@ test("normal prompt plans clean-break local lanes only", async () => {
   assert.equal(existsSync(join(root, ".pi", "navigation-setup.log.jsonl")), false);
 });
 
-test("full-stack dry-run prefers Graphify deep and QMD hybrid when policy allows", async () => {
+test("full-stack alias dry-run plans QMD hybrid without resurrecting Graphify", async () => {
   const root = await fixture();
   await mkdir(join(root, ".git"));
   await touch(join(root, "src", "impl.ts"), "export const impl = true;\n");
@@ -42,16 +42,14 @@ test("full-stack dry-run prefers Graphify deep and QMD hybrid when policy allows
   const env = { ...(await fakeTools(root)), ZEROENTROPY_API_KEY: "set", DEEPSEEK_API_KEY: "set" };
   const result = await prepareNavigation(["--path", root, "--full-stack", "--dry-run", "--query", "How do docs connect to implementation?"], { env });
   assert.equal(byBackend(result, "qmd").modeName, "hybridDocs");
-  assert.equal(byBackend(result, "graphify").modeName, "deepExtract");
+  assert.equal(byBackend(result, "graphify"), undefined);
 });
 
-test("impact-like prompt does not add trace impact execution to prepare plan", async () => {
+test("impact-like Graphify lane request is refused without running PATH decoys or writing state", async () => {
   const root = await fixture();
   await mkdir(join(root, ".git"));
   await touch(join(root, "src", "worker.ts"), "export function applyPatch() { return true; }\n");
   const env = await fakeTools(root, ["graphify"]);
-  const result = await prepareNavigation(["--path", root, "--dry-run", "--backend", "graphify", "--query", "What changes if applyPatch changes?"], { env });
-  const graphify = byBackend(result, "graphify");
-  assert.ok(graphify);
-  assert.doesNotMatch(JSON.stringify(graphify), /trace\(relation:?['"]impact/);
+  await assert.rejects(prepareNavigation(["--path", root, "--dry-run", "--backend", "graphify", "--query", "What changes if applyPatch changes?"], { env }), /Graphify is retired/);
+  assert.equal(existsSync(join(root, ".pi", "navigation-setup.log.jsonl")), false);
 });

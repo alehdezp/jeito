@@ -81,8 +81,8 @@ export async function runSummaryProvider(
       controller.abort(new Error(`summary provider timed out after ${timeoutMs}ms`));
       resolve(null);
     }, timeoutMs);
+    timer.unref?.();
   });
-
   const work = provider.summarize(input, controller.signal).catch(() => null);
   try {
     return await Promise.race([work, timeout]);

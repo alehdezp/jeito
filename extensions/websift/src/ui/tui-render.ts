@@ -3,13 +3,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth as tuiTruncateToWidth, visibleWidth as tuiVisibleWidth } from "@earendil-works/pi-tui";
+import { JEITO_DENSITY_BUDGETS, nextDensityReveals, selectCardRows, splitPhysicalLines, footerOmissionTiers, fitOmissionFooter } from "./jeito-card-layout.ts";
 
 type ThemeLike = Pick<Theme, "fg" | "bold">;
 type DisplayDensity = "ultra" | "condensed" | "normal" | "extended";
 type FrameStatus = "pending" | "success" | "partial" | "warning" | "error";
-const MAX_RENDERED_UI_LINES = 30;
-const CONDENSED_RENDERED_UI_LINES = 8;
-const EXTENDED_RENDERED_UI_LINES = 120;
+const MAX_RENDERED_UI_LINES = JEITO_DENSITY_BUDGETS.normal;
+const CONDENSED_RENDERED_UI_LINES = JEITO_DENSITY_BUDGETS.condensed;
+const EXTENDED_RENDERED_UI_LINES = JEITO_DENSITY_BUDGETS.extended;
 const DENSITY_LEVELS: DisplayDensity[] = ["ultra", "condensed", "normal", "extended"];
 const JEITO_DENSITY_KEY = Symbol.for("pi.agent.jeitoDensity.v1");
 // Shared own density — cycled only by Ctrl+U, ignores Pi's ctx.expanded (Ctrl+O).
@@ -144,39 +145,73 @@ function frameBottom(label: string, _status: FrameStatus, theme: ThemeLike, widt
   const safe = clampLineToWidth(label, Math.max(1, width - 6));
   return `${toolBorder(tool, "╰──")} ${safe} ${toolBorder(tool, "─".repeat(Math.max(1, width - visibleWidth(safe) - 5)))}`;
 }
-class jeitoDensityBlock {
+// Kept package-local for standalone installation; the fleet lifecycle tests cover this contract.
+abstract class CachedBlock {
+  private frame: { width: number; density: string; childRevision: number; lines: string[] } | undefined;
+  revision = 0;
+  protected childRevision(): number { return 0; }
+  invalidate(): void { this.frame = undefined; this.revision++; }
+  render(width: number): string[] {
+    const density = currentDensity(), childRevision = this.childRevision();
+    if (this.frame && this.frame.width === width && this.frame.density === density && this.frame.childRevision === childRevision) return this.frame.lines;
+    const lines = this.renderLines(width);
+    this.frame = { width, density, childRevision, lines };
+    return lines;
+  }
+  protected abstract renderLines(width: number): string[];
+}
+
+class jeitoDensityBlock extends CachedBlock {
   private lines: string[]; private label: string; private status: FrameStatus; private theme: ThemeLike; private width: number; private tool: string; private maxLines: number;
+  /** True when a unified card prepends its header line; the fleet budget is
+   * exact and includes that header. */
+  embedded = false;
   constructor(lines: string[], label: string, status: FrameStatus, theme: ThemeLike, width: number, tool: string, maxLines: number) {
+    super();
     this.lines = lines; this.label = label; this.status = status; this.theme = theme; this.width = width; this.tool = tool; this.maxLines = maxLines;
   }
-  setText(text: string): void { this.lines = text.split("\n"); }
-  invalidate(): void { }
+  setText(text: string): void { this.lines = text.split("\n"); this.invalidate(); }
   wantsLeadingSpacer() { return currentDensity() !== "ultra"; }
   // Read accessors for the unified card (mirrors codeweave-pi's block getters).
   get labelText(): string { return this.label; }
   get blockStatus(): FrameStatus { return this.status; }
   get bodyLines(): string[] { return this.lines; }
-  render(width: number): string[] {
+  /** Width-ordered footer-only omission tiers: the expand hint appears only
+   * when the next density's own selection reveals retained rows; at extended
+   * Ctrl+U wraps to ultra, so the footer states the limit instead. */
+  private omissionLabel(base: string, selection: ReturnType<typeof selectCardRows>, rows: ReturnType<typeof selectCardRows>["visible"], density: DisplayDensity, total: number, header: number, w: number): string {
+    if (selection.hiddenCount === 0) return base;
+    const extended = density === "extended";
+    const nextTotal = density === "condensed" ? JEITO_DENSITY_BUDGETS.normal : JEITO_DENSITY_BUDGETS.extended;
+    const reveals = !extended && nextDensityReveals(rows, selection, nextTotal - header - 1);
+    const tiers = footerOmissionTiers(density, total, reveals);
+    const { head, suffix } = fitOmissionFooter(base, tiers, Math.max(1, w - 6), visibleWidth, clampLineToWidth);
+    return head + fg(this.theme, "muted", suffix);
+  }
+  protected renderLines(width: number): string[] {
     const w = typeof width === "number" && Number.isFinite(width) && width > 0 ? Math.floor(width) : 100;
     const density = currentDensity();
-    const effectiveMax = density === "extended" ? Math.max(this.maxLines, EXTENDED_RENDERED_UI_LINES) : density === "condensed" ? CONDENSED_RENDERED_UI_LINES : this.maxLines;
+    const total = density === "ultra" ? JEITO_DENSITY_BUDGETS.ultra
+      : density === "condensed" ? CONDENSED_RENDERED_UI_LINES
+      : density === "normal" ? MAX_RENDERED_UI_LINES
+      : Math.max(this.maxLines, EXTENDED_RENDERED_UI_LINES);
     const diagnostic = density === "ultra" && (this.status === "warning" || this.status === "error")
       ? this.lines.find(line => /(?:reason|failed|error|unavailable|weak anchor|requested callable|ambiguous|degraded|target:|exceptional:)/i.test(stripAnsi(line)))
       : undefined;
-    const effectiveLabel = diagnostic ? `${this.label} \u00b7 ${fg(this.theme, "muted", stripAnsi(diagnostic!).trim())}` : this.label;
-    const source = density === "ultra" ? [] : this.lines;
-    const visible = source.length > effectiveMax - 1
-      ? [...source.slice(0, effectiveMax - 2), fg(this.theme, "muted", `\u2026 ${source.length - (effectiveMax - 2)} more lines hidden · Ctrl+U to show`)]
-      : source;
-    const rail = toolBorder(this.tool, "\u2502");
-    const body = visible.length
-      ? [...visible.map(l => `${rail} ${clampLineToWidth(l, Math.max(1, w - 2))}`), frameBottom(effectiveLabel, this.status, this.theme, w, this.tool)]
-      : [frameBottom(effectiveLabel, this.status, this.theme, w, this.tool)];
-    const lines = body.join("\n").split("\n").map(l => clampLineToWidth(l, w));
-    if (lines.length <= effectiveMax) return lines;
-    const bottom = lines[lines.length - 1] ?? "";
-    const note = clampLineToWidth(`${toolBorder(this.tool, "│")} ${fg(this.theme, "muted", `… UI truncated to ${effectiveMax} lines · Ctrl+U to show`)}`, w);
-    return stripAnsi(bottom).startsWith("╰") ? [...lines.slice(0, effectiveMax - 2), note, bottom] : [...lines.slice(0, effectiveMax - 1), note];
+    const effectiveLabel = diagnostic ? `${this.label} · ${fg(this.theme, "muted", stripAnsi(diagnostic).trim())}` : this.label;
+    if (density === "ultra") return [frameBottom(effectiveLabel, this.status, this.theme, w, this.tool)];
+    // Exact fleet budget: canonical physical-line prefix selection keeps every
+    // retained row until render(width); truncation is announced only by the
+    // footer indicator — never a muted body row.
+    const header = this.embedded ? 1 : 0;
+    const rail = toolBorder(this.tool, "│");
+    const rows = this.lines.map((text, index) => ({ id: `l${index}`, order: index, priority: 0, text }));
+    const selection = selectCardRows(rows, Math.max(0, total - header - 1));
+    const visibleTexts = selection.visible.flatMap(row => splitPhysicalLines(row.text));
+    const body = visibleTexts.map(line => `${rail} ${clampLineToWidth(line, Math.max(1, w - 2))}`);
+    const label = this.omissionLabel(effectiveLabel, selection, rows, density, total, header, w);
+    const bottom = frameBottom(label, this.status, this.theme, w, this.tool);
+    return [...body, bottom].map(line => clampLineToWidth(line, w));
   }
 }
 let activeWebCard: WebUnifiedBlock | undefined;
@@ -210,15 +245,16 @@ function webTitleDetail(title: string, tool: string): string {
   const start = plain.indexOf(tool);
   return start < 0 ? "" : plain.slice(start + tool.length).trim();
 }
-class WebUnifiedBlock {
+class WebUnifiedBlock extends CachedBlock {
   tool: string; theme: any; width: number; title: string; block: jeitoDensityBlock | undefined;
-  constructor(tool: string, theme: any, width: number, title: string) { this.tool = tool; this.theme = theme; this.width = width; this.title = title; }
-  refreshCall(title: string, theme: any, width: number) { this.title = title; this.theme = theme; this.width = width; }
+  constructor(tool: string, theme: any, width: number, title: string) { super(); this.tool = tool; this.theme = theme; this.width = width; this.title = title; }
+  refreshCall(title: string, theme: any, width: number) { this.invalidate(); this.title = title; this.theme = theme; this.width = width; }
   wantsLeadingSpacer() { return currentDensity() !== "ultra"; }
-  receiveBlock(block: jeitoDensityBlock) { this.block = block; }
+  receiveBlock(block: jeitoDensityBlock) { this.block = block; this.invalidate(); }
   setText() { }
-  invalidate() { }
-  render(width: number): string[] {
+  protected childRevision(): number { return this.block?.revision ?? 0; }
+  invalidate(): void { super.invalidate(); this.block?.invalidate(); }
+  protected renderLines(width: number): string[] {
     const w = typeof width === "number" && Number.isFinite(width) && width > 0 ? Math.floor(width) : 100;
     const density = currentDensity();
     const block: any = this.block;
@@ -240,37 +276,47 @@ class WebUnifiedBlock {
     const top = frameTop(this.title, block.blockStatus, this.theme, w, this.tool);
     const body: string[] = block?.render?.(w) ?? [];
     const max = density === "condensed" ? CONDENSED_RENDERED_UI_LINES : density === "extended" ? EXTENDED_RENDERED_UI_LINES : MAX_RENDERED_UI_LINES;
-    const merged = [top, ...(Array.isArray(body) ? body : [])].join("\n").split("\n").map(line => clampLineToWidth(line, w));
+    // The child sizes itself to (budget − header − footer), so the merge is
+    // exact by construction; keep a footer-only safety append for overrides.
+    const merged = [top, ...(Array.isArray(body) ? body : [])].map(line => clampLineToWidth(line, w));
     if (merged.length <= max) return merged;
     const bottom = merged[merged.length - 1] ?? "";
-    const note = clampLineToWidth(`${toolBorder(this.tool, "│")} ${fg(this.theme, "muted", `… UI truncated to ${max} lines · Ctrl+U to show`)}`, w);
-    return stripAnsi(bottom).startsWith("╰") ? [...merged.slice(0, max - 2), note, bottom] : [...merged.slice(0, max - 1), note];
+    const notice = fg(this.theme, "muted", `… UI ${max}-line cap`);
+    if (stripAnsi(bottom).startsWith("╰")) return [...merged.slice(0, max - 1), clampLineToWidth(`${bottom} — ${notice}`, w)];
+    return [...merged.slice(0, max - 1), clampLineToWidth(`${toolBorder(this.tool, "│")} ${notice}`, w)];
   }
 }
 function framed(lines: string[], label: string, status: FrameStatus, theme: ThemeLike, width: number, tool = "default", maxLines = MAX_RENDERED_UI_LINES): jeitoDensityBlock {
   const block = new jeitoDensityBlock(lines, label, status, theme, width, tool, maxLines);
-  if (activeWebCard) { activeWebCard.receiveBlock(block); return { render: () => [], invalidate() { }, wantsLeadingSpacer() { return activeWebCard!.wantsLeadingSpacer(); } } as any; }
+  const card = activeWebCard;
+  activeWebCard = undefined;
+  if (card) { block.embedded = true; card.receiveBlock(block); return { render: () => [], invalidate() { }, wantsLeadingSpacer() { return card.wantsLeadingSpacer(); } } as any; }
   return block;
 }
 
-export class TextBlock {
+export class TextBlock extends CachedBlock {
   private text: string;
   private readonly maxLines: number;
   constructor(text = "", maxLines = MAX_RENDERED_UI_LINES) {
+    super();
     this.text = text;
     this.maxLines = maxLines;
   }
   setText(t: string): void {
-    this.text = t;
+    if (t !== this.text) { this.text = t; this.invalidate(); }
   }
   wantsLeadingSpacer() { return currentDensity() !== "ultra"; }
-  invalidate(): void { }
-  render(width: number): string[] {
-    const lines = this.text.split("\n").map((l) => clampLineToWidth(l, width));
-    if (lines.length <= this.maxLines) return lines;
-    const bottom = lines[lines.length - 1] ?? "";
-    const note = clampLineToWidth(`│ … UI truncated to ${this.maxLines} lines · Ctrl+U to show`, width);
-    return stripAnsi(bottom).startsWith("╰") ? [...lines.slice(0, this.maxLines - 2), note, bottom] : [...lines.slice(0, this.maxLines - 1), note];
+  protected renderLines(width: number): string[] {
+    const rows = this.text.split("\n").map((text, index) => ({ id: `t${index}`, order: index, priority: 0, text }));
+    // Pending call text is density-blind: a fixed cap whose indicator must not
+    // promise a reveal that cycling cannot deliver.
+    const selection = selectCardRows(rows, this.maxLines);
+    const visible = selection.visible.map(row => clampLineToWidth(row.text, width));
+    if (selection.hiddenCount === 0) return visible;
+    const note = clampLineToWidth(`│ … UI ${this.maxLines}-line cap`, width);
+    const bottom = visible[visible.length - 1] ?? "";
+    if (stripAnsi(bottom).startsWith("╰")) return [...visible.slice(0, -1), clampLineToWidth(`${bottom} — … UI ${this.maxLines}-line cap`, width)];
+    return [...visible.slice(0, Math.max(0, this.maxLines - 1)), note];
   }
 }
 
@@ -286,6 +332,8 @@ function frameStatus(result: any, options: any, context: any, text = textOf(resu
   if (context?.isPartial ?? options?.isPartial) return "pending";
   const crawlStatus = result?.details?.crawlStatus;
   if (crawlStatus === "running") return "pending";
+  if (crawlStatus === "failed") return "error";
+  if (crawlStatus === "cancelled") return "warning";
   if (result?.details?.status === "partial") return "partial";
   if (result?.details?.envelope?.status === "error") return "error";
   if (result?.details?.envelope?.status === "warning") return "warning";
@@ -367,18 +415,17 @@ function webFetchLabel(result: any, theme: ThemeLike): string {
   }
   // Map
   if (d.operation === "map" || (Array.isArray(d.cache) && d.cache[0]?.status === "fresh" && d.sources?.[0]?.url?.includes("Site map"))) {
-    const count = Array.isArray(d.sources) ? d.sources.length : 0;
-    const discovered = count || (typeof d.sources?.length === "number" ? d.sources.length : 0);
-    // Try to get bounded count from text fallback
+    const seeds = Array.isArray(d.cache) ? d.cache : [];
+    const failed = seeds.filter((entry: any) => entry.status === "error").length;
+    const leads = Array.isArray(d.sources) ? d.sources.length : 0;
     const provider = d.provider ?? "webclaw";
-    const urls = discovered ? `${countLabel(discovered, "URL", "URLs")} • ${provider} map` : `${provider} map`;
-    return labelWithStatus(status, urls, theme);
+    return labelWithStatus(status, `${seeds.length - failed}/${seeds.length} map seeds • ${leads} leads • ${provider}${failed ? ` • ${failed} failed` : ""}`, theme);
   }
   // Page/download multi or single
   const cache = Array.isArray(d.cache) ? d.cache : [];
   const sources = Array.isArray(d.sources) ? d.sources : [];
   const total = cache.length || sources.length;
-  const fetched = sources.filter((s: any) => s.fetched).length || cache.filter((c: any) => c.status !== "error").length;
+  const fetched = cache.length ? cache.filter((entry: any) => ["fresh", "refresh", "cache_hit", "fetched"].includes(entry.status)).length : sources.filter((source: any) => source.fetched).length;
   const failed = cache.filter((c: any) => c.status === "error").length;
   const provider = d.provider ?? (total > 0 ? "cache" : "webclaw");
   const cachedAll = d.cached ? " • cached" : "";
@@ -423,21 +470,33 @@ function webFetchBodyLines(result: any, theme: ThemeLike): string[] {
   if (cache.length === 0 && sources.length === 0) return buildBodyLines(result, theme);
   const lines: string[] = [];
   const entries = cache.length ? cache : sources;
-  for (const entry of entries.slice(0, 5)) {
+  for (const entry of entries) {
     const url = String(entry?.url ?? entry?.canonical ?? "");
-    const status = String(entry?.status ?? entry?.fetched ? "fetched" : "lead");
+    const status = String(entry?.status ?? (entry?.fetched ? "fetched" : entry?.evidenceStatus ?? "lead"));
     const path = String(entry?.path ?? "");
     const tokens = entry?.estimatedTokens !== undefined ? ` • ~${entry.estimatedTokens} tokens` : "";
-    const color: ThemeColor = status === "error" ? "error" : status === "fetched" || status === "fresh" || status === "cache_hit" ? "success" : "muted";
-    const icon = status === "error" ? "✗" : status === "fetched" || status === "fresh" ? "✓" : "•";
+    const color: ThemeColor = status === "error" ? "error" : status === "fetched" || status === "fresh" || status === "refresh" || status === "cache_hit" ? "success" : "muted";
+    const icon = status === "error" ? "✗" : status === "fetched" || status === "fresh" || status === "refresh" ? "✓" : "•";
     const line = `${fg(theme, color, icon)} ${fg(theme, "toolOutput", shorten(url, 60))} ${fg(theme, "muted", `• ${status}`)}${path ? ` ${fg(theme, "accent", path)}` : ""}${tokens}`;
     lines.push(line);
+    if (entry?.note) lines.push(fg(theme, "warning", `  ${entry.note}`));
+    if (entry?.failure) {
+      lines.push(fg(theme, "error", `  ${entry.failure.failureClass}: ${entry.failure.message}`));
+      if (entry.failure.recovery) lines.push(fg(theme, "muted", `  Next: ${entry.failure.recovery}`));
+    }
   }
-  if (entries.length > 5) lines.push(fg(theme, "muted", `… ${entries.length - 5} more sources hidden · Ctrl+U to show`));
+  for (const receipt of d.generations ?? []) {
+    const snap = receipt.input?.sameSnapshot ? "same cached snapshot" : "URL reread, snapshot unverified";
+    const usage = receipt.usage ? `${receipt.usage.totalTokens} tokens` : "usage/cost unknown";
+    lines.push(fg(theme, receipt.status === "ok" ? "warning" : "muted", `Rescue interpretation: ${receipt.model} · ${receipt.status} · ${snap} · ${usage}`));
+  }
   // Append any llm_answer sidecar paths if present (they are in cache with llm_ prefix)
   const sidecars = cache.filter((c: any) => String(c?.path ?? "").includes("llm_"));
   for (const sc of sidecars.slice(0, 2)) {
     lines.push(fg(theme, "accent", `↳ llm_answer sidecar: ${String(sc.path).slice(0, 60)}`));
+  }
+  for (const receipt of d.completions ?? []) {
+    for (const line of receipt.text.split("\n")) lines.push(fg(theme, receipt.status === "failed" ? "error" : "muted", line));
   }
   // Fall back to generic text preview if structured was empty but text exists (e.g., error message)
   if (lines.length === 0) return buildBodyLines(result, theme);

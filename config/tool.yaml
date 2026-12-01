@@ -5,8 +5,9 @@
 # This file controls startup tools, additional-tool discovery, exact-only tools,
 # complete exclusion, groups, and discovery-facing descriptions.
 #
-# Tools not named in policy are discoverable by default. A model group selects
-# native, direct, or proxy execution; unknown and conflicting models use proxy.
+# Tools not named in policy are discoverable by default. Model routing selects
+# native (Pi deferral) or gateway (`tools({ request, arguments })`); legacy
+# `direct` and `proxy` group keys both resolve to gateway, as do unknown models.
 
 policy:
   # Minimal foundation. Full schemas are sent from session start on every
@@ -17,31 +18,40 @@ policy:
     - edit
     - bash
     - ls
+    - subagent_done
+    - caller_ping
 
   # Additional first-class tools available from session start. Like core,
   # every entry adds its complete schema to the initial provider tool surface.
   # Use this for tools needed frequently enough to justify the permanent cost.
   startup:
     - grep
+    - refs
     - find
-    - explore
-    - trace
     - docs_search
+    - codemode
     - diff
-    - lsp_validate
     - web_search
     - web_fetch
-    - web_answer
-    - web_lookup
-    - todo
-    - recall
+    - context7
     - jobs
-    - goal_blocked
-    - goal_completed
+    - compress
+    - search_context
+    - decompress
+    - acp_status
+    - subagent
+    - subagent_send
+    - subagent_stop
+    - subagent_resume
 
   # Omit from the displayed catalog without denying exact/capability search.
   # Use explicitOnly when individual metadata must remain absent.
-  unlisted: []
+  unlisted:
+    - web_search_exa
+    - web_search_x
+    - web_search_tavily
+    - web_answer_exa
+    - web_answer_linkup
 
   # Expose zero individual metadata to the loader manifest and ordinary search.
   # Activate with exact names[], ##tool, a user /tool command, or configured #group.
@@ -70,24 +80,32 @@ policy:
   # Stable ordering for startup-visible tools. This does not activate tools;
   # names not present in core/startup are ignored here.
   order:
-    - explore
-    - trace
-    - docs_search
+    - codemode
     - read
-    - write
     - edit
+    - write
     - grep
+    - refs
+    - ls
     - find
+    - docs_search
     - diff
     - bash
-    - lsp_validate
+    - jobs
     - web_search
     - web_fetch
-    - web_answer
-    - web_lookup
+    - context7
+    - compress
+    - search_context
+    - decompress
+    - acp_status
+    - subagent
+    - subagent_send
+    - subagent_stop
+    - subagent_resume
+    - subagent_done
+    - caller_ping
     - tools
-    - todo
-    - recall
 
 # Operator-authored capability groups. Group descriptions are discoverable;
 # explicitOnly member names remain absent until explicitly activated.
@@ -118,42 +136,66 @@ groups:
   library-docs:
     description: Resolve libraries and retrieve or inspect cached library documentation.
     tools:
-      - context7_resolve_library_id
-      - context7_get_library_docs
-      - context7_get_cached_doc_raw
+      - context7
+  context-hygiene:
+    description: Inspect context economics, fold spent phases with compress, search/decompress folded blocks, or read full-resolution [bili] images.
+    tools:
+      - compress
+      - decompress
+      - search_context
+      - acp_status
+      - acp_cache
+      - acp_read_original_image
   orchestration:
-    description: Ask the user, spawn sessions, coordinate work, and complete goals.
+    description: Ask the user, delegate and steer Pi subagents, manage worktrees, and complete goals.
     tools:
       - ask_user_question
       - cmux_spawn_session
       - goal_complete
-      - herdr
+      - subagent
+      - subagent_send
+      - subagent_stop
+      - subagent_resume
+      - subagent_interrupt
+      - subagent_cancel
+      - subagents_list
+      - worktree_list
+      - worktree_remove
   packages:
     description: Search and install Pi packages.
     tools:
       - search_pi_packages
       - install_pi_package
 
-# One public control. Its name and route-derived schema are fixed by the
-# extension: native/direct expose { request }; gateway exposes
-# { request, arguments? } with strict two-step execution.
+# One public control. Its name and uniform `{ request, arguments? }` schema are
+# fixed by the extension across both `native` and `gateway` routes; gateway
+# enforces strict two-step enable-then-execute.
 label: Tools
 
 # Optional strict gateway normalization: declared primitive coercion, trimming,
 # and schema defaults only. It never guesses names, enums, or structure.
 proxyNormalize: false
 
-# Model routing is classification, not a provider predicate language. Exact
-# normalized names work on every provider; a trailing ^ selects a family;
-# provider/model entries express narrow exceptions. Unknowns fail to proxy.
+# Model routing selects between tooltap's two execution strategies: `native`
+# (Pi deferral) and `gateway` (`tools({ request, arguments })` without mutating
+# provider `tools[]`). Legacy `direct` and `proxy` YAML group keys both resolve
+# to `gateway`. Exact normalized names work on every provider; a trailing ^
+# selects a family; provider/model entries express narrow exceptions. Unknown
+# or conflicting models default to gateway.
 routing:
   native:
-    # Includes Astra/suffixed and future GPT ids; model AND runtime capability gates apply.
+    # Anthropic Claude (`claude-*` via `anthropic-messages`) auto-routes to `native`
+    # automatically via Pi compat flags when unlisted. GPT models match `gpt-^` below;
+    # model AND runtime capability gates apply.
     - gpt-^
   direct:
+    # Legacy group key — resolves to gateway execution.
     - deepseek-^
     - ox-alpha^
   proxy:
+    # Legacy group key — resolves to gateway execution, preserving byte-identical
+    # tools[] for Gemini 4's 95% ($3.00 -> $0.15/M) implicit prefix cache.
+    - gemini-4^
     - kimi-k3
     - muse-spark^
     - qwen3.8-max
@@ -169,24 +211,31 @@ notifyOnSessionStart: true
 hashToolActivation: true
 registerToolCommand: true
 
-# Route selection changes activation semantics without rewriting provider
-# payloads: native uses Pi deferral, direct uses Pi's dispatch set without
-# changing provider tools[], and proxy executes only explicitly enabled names.
+# Route selection chooses activation semantics without rewriting provider
+# payloads: `native` uses Pi deferral, while `gateway` (configured via legacy
+# `direct`/`proxy` keys or fallback) executes enabled tools through `tools`.
 
-# Passive local activation diagnostics. This sends no provider request.
-logPayloads: true
+# Passive local activation diagnostics. Disabled by default to avoid per-turn
+# full-payload cloning; set TOOLTAP_LOG_PAYLOADS=1 or logPayloads: true to opt in.
+logPayloads: false
 
-# No loader source is trusted by default in the source-only snapshot. After
-# installation, configure an exact owned source ID on the host if needed;
-# ranking from untrusted descriptions never grants fuzzy permission.
-trustedDescriptionSources: []
-
+# Registered descriptions from these exact Pi source IDs (or trailing-/ scope
+# prefixes like @alehdezp/) are jeito-owned discovery authority. This trusts
+# loader-assigned provenance, not a tool's self-assertion; other sources still
+# require host-authored manifestBlurb text before fuzzy intent may change permission.
+trustedDescriptionSources:
+  - "@alehdezp/"
+  - extensions/codeweave-pi
+  - extensions/websift
+  - extensions/shell
+  - extensions/guidepin
+  - extensions/draft-lift
 # Discovery and host-owned prompt overrides. tooltap passes this map through
 # Pi's tool-prompt override API; it never rewrites the provider payload itself.
 toolOverrides:
   bash:
-    description: Execute shell commands. Prefer read/grep/find tools for file inspection.
-    manifestBlurb: Run shell commands for tests/builds/git side effects
+    description: "Run shell commands for builds, tests, git, and processes (mode: auto/lean/raw; soft waits continue via jobs). Prefer read/grep/find/refs/edit for structured code and doc inspection or mutation."
+    manifestBlurb: "Run shell commands for builds, tests, git, and processes; prefer read/grep/find/refs/edit for structured code and doc inspection/mutation"
   powershell:
     manifestBlurb: Run a PowerShell command with optional timeout; enable for Windows- or PowerShell-specific commands and scripts
   pi_docs:
@@ -205,9 +254,19 @@ toolOverrides:
     manifestBlurb: Prepare, start with approval, or cancel an exact project-local multi-agent Herdr workflow
   subagent:
     manifestBlurb: Delegate substantial work to a Pi subagent in a terminal pane or isolated worktree; results return automatically
+  subagent_send:
+    manifestBlurb: Send a follow-up message or pushback to a live persistent Pi subagent without respawning it
+  subagent_stop:
+    manifestBlurb: Stop a running or idle persistent Pi subagent cleanly and release its pane
   subagent_interrupt:
     manifestBlurb: Interrupt only the active turn of a running Pi subagent while keeping its pane and session alive
+  subagent_cancel:
+    manifestBlurb: Cancel an in-flight Pi subagent run and discard pending work
   subagents_list:
     manifestBlurb: List available subagent definitions and their package, global, or project precedence before delegating
   subagent_resume:
     manifestBlurb: Resume a previous Pi subagent session in a new pane for follow-up; it does not reattach a retained worktree
+  worktree_list:
+    manifestBlurb: List active git worktrees created for isolated subagent runs
+  worktree_remove:
+    manifestBlurb: Remove a finished or abandoned subagent git worktree cleanly

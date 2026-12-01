@@ -1,22 +1,47 @@
+import { createHash } from "node:crypto";
 import { createReadStream, realpathSync, type Stats } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, relative, resolve } from "node:path";
+import { lstat, readFile, stat } from "node:fs/promises";
+import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { referenceTokenCount } from "./harness-result.ts";
 import { validateFrontmatterRelationships } from "./frontmatter-relationships.ts";
 import { canonicalExistingPath, displayPath, resolvePath } from "./path-resolve.ts";
-import { detectProjectRoot } from "./project-root.ts";
+import { callPiNav } from "./pi-nav-native.ts";
+import { canonicalProjectPath, detectProjectRoot } from "./project-root.ts";
 import { computeTag, snapshots, type SnapshotBlock } from "./snapshot-store.ts";
 import { DEFAULT_TAGGED_READ_BYTES, IMAGE_EXTENSIONS, formatBytes, readTextFileSafely, readTextSampleSafely } from "./scan-policy.ts";
 import { renderSmartSummaryWithMetadata } from "./summary-renderer.ts";
 import { isSectionSelectorChunk } from "./docs-section-ref.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
-import { resolveStructuralBlocks } from "./structural-block-resolver.ts";
+import { extractBlockSymbolInfo, resolveStructuralBlocks } from "./structural-block-resolver.ts";
 import { cloneMarkdownFrontmatterExposureState, commitMarkdownFrontmatterExposure, createMarkdownFrontmatterExposureState, selectMarkdownFrontmatter, type MarkdownFrontmatterExposureState, type MarkdownFrontmatterSelection } from "./markdown-frontmatter.ts";
-import { EXPLICIT_SELECTOR_OUTPUT_BUDGET, mergeSourceIntervals, parseLineRanges, resolveSourceSelector, splitSourceReference } from "./source-selector.ts";
+import { EXPLICIT_SELECTOR_OUTPUT_BUDGET, mergeSourceIntervals, parseLineRanges, PastEofLineSelectorError, resolveDoubleColonRawCandidate, resolveSourceSelector, selectSourceReference, splitSourceReference } from "./source-selector.ts";
+import { redactText } from "./redaction.ts";
 
-const DEFAULT_EXACT_LINES = 120;
-const DEFAULT_EXACT_BUDGET = 24_000;
+const DEFAULT_EXACT_LINES = 1_000;
+const DEFAULT_EXACT_BUDGET = 45_000;
+const SAFE_READ_PREFIX_BYTES = 44_000;
+const MAX_AVG_CHARS_PER_LINE_FOR_BARE = 250;
+const GENERATED_AUTO_OUTLINE_MIN_LINES = 250;
+const GENERATED_FILE_HEADER_RE = /(?:Code generated\b[^\n]*DO NOT EDIT|@generated\b)/i;
+const LOCKFILE_BASENAME_RE = /^(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|go\.sum|poetry\.lock|Gemfile\.lock|composer\.lock|bun\.lock|bun\.lockb|uv\.lock|Pipfile\.lock|flake\.lock)$/i;
 
-const DEFAULT_EXPLICIT_SELECTOR_BUDGET = EXPLICIT_SELECTOR_OUTPUT_BUDGET;
+function isGeneratedCodeFile(lines: readonly string[]): boolean {
+  return GENERATED_FILE_HEADER_RE.test(lines.slice(0, 10).join("\n"));
+}
+
+function isLockfilePath(filePath: string): boolean {
+  return LOCKFILE_BASENAME_RE.test(basename(filePath));
+}
+
+function isWebCacheFile(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  return /(?:^|\/)\.cache\/web(?:\/|$)/i.test(normalized)
+    || /(?:^|\/)\.pi\/navigation\/frames(?:\/|$)/i.test(normalized);
+}
+const DEFAULT_EXPLICIT_SELECTOR_BUDGET = Math.max(EXPLICIT_SELECTOR_OUTPUT_BUDGET, 65_536);
+export const READ_TEXT_TOKENS = 16_000;
+export const READ_EXPLICIT_FULL_TOKENS = 24_000;
+export const CODEMODE_READ_MAX_BYTES = 4 * 1024 * 1024;
 
 export interface Interval {
   start: number;
@@ -26,11 +51,27 @@ export interface Interval {
 
 export interface ReadExactResult {
   text: string;
+  rawText?: string;
   image?: { data: string; mimeType: string };
   tag?: string;
   canonicalPath?: string;
   displayPath?: string;
   intervals?: Interval[];
+  /** Full digest of the content `tag` names and the certified blocks among
+   * `intervals`; set only when the read granted edit authority. */
+  digest?: string;
+  blocks?: SnapshotBlock[];
+  raw?: boolean;
+  full?: boolean;
+  summarized?: boolean;
+  complete?: boolean;
+  lineCount?: number;
+  eofLines?: number;
+  conditionalUnchanged?: boolean;
+  isDirectory?: boolean;
+  refused?: boolean;
+  error?: string;
+  resolvedSelector?: string;
 }
 
 export interface ParsedReadPath {
@@ -38,6 +79,8 @@ export interface ParsedReadPath {
   selector?: string;
   raw: boolean;
   explicitSelector: boolean;
+  full?: boolean;
+  fuzzyMarkdown?: boolean;
 }
 
 export interface PreparedReadResult extends ReadExactResult {
@@ -53,9 +96,17 @@ export interface ReadPreflight {
   displayPath: string;
   info: Stats;
   extension: string;
+  isDirectory?: boolean;
+  expectedHash?: string;
 }
 
 export type BatchReadStatus = "shown" | "shown_no_authority" | "error" | "omitted";
+
+export interface ReadTextSpan {
+  start: number;
+  end: number;
+  digest: string;
+}
 
 export interface BatchReadFileDetail {
   requestIndexes: number[];
@@ -67,7 +118,17 @@ export interface BatchReadFileDetail {
   path?: string;
   tag?: string;
   intervals?: Interval[];
+  digest?: string;
+  lineCount?: number;
+  summarized?: boolean;
+  complete?: boolean;
+  blocks?: SnapshotBlock[];
   reason?: string;
+  raw?: boolean;
+  full?: boolean;
+  text?: string;
+  rawText?: string;
+  textSpan?: ReadTextSpan;
 }
 
 export interface BatchReadResult {
@@ -95,6 +156,13 @@ export function formatNumberedLines(lines: string[], startLine: number): string 
   return lines.map((line, index) => `${startLine + index}:${line}`).join("\n");
 }
 
+function rawTextFromIntervals(lines: string[], intervals: Interval[]): string {
+  if (!intervals.length) return "";
+  return intervals
+    .map(interval => lines.slice(Math.max(0, interval.start - 1), interval.end).join("\n"))
+    .join("\n");
+}
+
 function lineNumbersFromIntervals(intervals: Interval[]): number[] {
   const lines: number[] = [];
   for (const interval of intervals) for (let line = interval.start; line <= interval.end; line++) lines.push(line);
@@ -110,7 +178,7 @@ function seenLinesFromNumberedBody(body: string): number[] {
   return [...seen].sort((a, b) => a - b);
 }
 
-function intervalsFromLineNumbers(lineNumbers: number[]): Interval[] {
+export function intervalsFromLineNumbers(lineNumbers: number[]): Interval[] {
   if (lineNumbers.length === 0) return [];
   const intervals: Interval[] = [];
   let start = lineNumbers[0]!;
@@ -148,25 +216,63 @@ async function invalidSelectorSuffixHint(cwd: string, target: ParsedReadPath): P
   return undefined;
 }
 
+const CONDITIONAL_HASH_RE = /^(.+?)#([0-9a-f]{4,16})$/i;
+
+function extractConditionalHash(rawPath: string): { cleanPath: string; expectedHash: string } | undefined {
+  const match = CONDITIONAL_HASH_RE.exec(rawPath.trim());
+  if (!match) return undefined;
+  const cleanPath = match[1]!;
+  const expectedHash = match[2]!.toUpperCase();
+  // Never intercept Markdown section selectors (`doc.md::heading#2`) or explicit :selectors (ranges, :full, :raw, :Symbol).
+  if (!cleanPath || cleanPath.includes("::") || /:(?:\d|full$|raw$|[A-Za-z_$][A-Za-z0-9_$.]*$)/i.test(cleanPath) || cleanPath.endsWith(":")) {
+    return undefined;
+  }
+  return { cleanPath, expectedHash };
+}
+
 export async function preflightRead(params: { cwd: string; path: string; signal?: AbortSignal }): Promise<ReadPreflight> {
   if (params.signal?.aborted) throw new Error("Read aborted before completion.");
-  let target: ParsedReadPath = { filePath: params.path, raw: false, explicitSelector: false };
-  let absolutePath = resolvePath(params.cwd, params.path);
-  let info = await stat(absolutePath).catch((error: any) => {
-    if (error?.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (!info) {
-    target = splitPathSelector(params.path);
-    absolutePath = resolvePath(params.cwd, target.filePath);
-    try {
-      info = await stat(absolutePath);
-    } catch (error: any) {
-      if (error?.code === "ENOENT") throw new Error(await invalidSelectorSuffixHint(params.cwd, target) ?? `Read refused: file not found: ${target.filePath}`);
+  const probe = async (filePath: string) => {
+    if (params.signal?.aborted) throw new Error("Read aborted before completion.");
+    return lstat(resolvePath(params.cwd, filePath)).catch((error: any) => {
+      if (error?.code === "ENOENT") return undefined;
       throw error;
+    });
+  };
+  let expectedHash: string | undefined;
+  let selected = await selectSourceReference(params.path, probe);
+  if (!selected) {
+    const conditional = extractConditionalHash(params.path);
+    if (conditional) {
+      selected = await selectSourceReference(conditional.cleanPath, probe);
+      if (selected && !selected.reference.explicitSelector && !selected.reference.raw) {
+        expectedHash = conditional.expectedHash;
+      }
     }
   }
-  if (info.isDirectory()) throw new Error(`Read refused: ${target.filePath} is a directory. Use ls for directory listing.`);
+  if (!selected) {
+    const target = splitPathSelector(params.path);
+    throw new Error(await invalidSelectorSuffixHint(params.cwd, target) ?? `Read refused: file not found: ${target.filePath}`);
+  }
+  const { reference: target, evidence } = selected;
+  const absolutePath = resolvePath(params.cwd, target.filePath);
+  // An existing symlink fixes the boundary even when its destination is absent.
+  const info = evidence.isSymbolicLink() ? await stat(absolutePath) : evidence;
+  if (info.isDirectory()) {
+    if (target.explicitSelector) {
+      throw new Error(`Read refused: ${target.filePath} is a directory. Use ls for directory listing.`);
+    }
+    return {
+      requestedPath: params.path,
+      target,
+      absolutePath,
+      canonicalPath: canonicalExistingPath(absolutePath),
+      displayPath: displayPath(params.cwd, absolutePath, target.filePath),
+      info,
+      extension: "",
+      isDirectory: true,
+    };
+  }
   if (!info.isFile()) throw new Error(`Read refused: ${target.filePath} is not a regular file.`);
   return {
     requestedPath: params.path,
@@ -176,89 +282,330 @@ export async function preflightRead(params: { cwd: string; path: string; signal?
     displayPath: displayPath(params.cwd, absolutePath, target.filePath),
     info,
     extension: extname(absolutePath).toLowerCase(),
+    ...(expectedHash ? { expectedHash } : {}),
   };
 }
 
-export async function prepareRead(params: { cwd: string; path: string; signal?: AbortSignal; preflight?: ReadPreflight; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number }): Promise<PreparedReadResult> {
+const DIR_MAP_SKIP = new Set([".git", "node_modules", "target", "dist", "build", ".next", ".nuxt", ".venv", "venv", ".pi", ".cache"]);
+const DIR_MAP_ENTRYPOINT_RE = /^(?:README\.md|AGENTS\.md|CLAUDE\.md|package\.json|Cargo\.toml|pyproject\.toml|go\.mod|Makefile|index\.[^.]+|main\.[^.]+|mod\.[^.]+|lib\.[^.]+)$/i;
+
+async function countFileLinesQuick(filePath: string, sizeBytes: number): Promise<number | undefined> {
+  if (sizeBytes > 256 * 1024) return undefined;
+  try {
+    const buf = await readFile(filePath);
+    const probeLen = Math.min(buf.length, 4096);
+    for (let i = 0; i < probeLen; i++) if (buf[i] === 0) return undefined;
+    if (buf.length === 0) return 0;
+    let lines = 1;
+    for (let i = 0; i < buf.length; i++) if (buf[i] === 10) lines++;
+    if (buf[buf.length - 1] === 10) lines--;
+    return lines;
+  } catch {
+    return undefined;
+  }
+}
+
+async function renderDirectoryOrientationMap(
+  absolutePath: string,
+  display: string,
+  canonicalPath: string,
+  signal?: AbortSignal,
+): Promise<PreparedReadResult> {
+  signal?.throwIfAborted();
+  const root = detectProjectRoot(canonicalPath).root;
+  const output = await callPiNav({
+    root,
+    operation: "pi_nav_ls",
+    args: {
+      path: canonicalProjectPath(canonicalPath),
+      view: "list",
+      visibility: "project",
+      sort: "path",
+    },
+    timeoutMs: 20_000,
+    signal,
+  });
+  const rawEntries = Array.isArray((output.structured.data as { entries?: unknown[] } | undefined)?.entries)
+    ? (output.structured.data as { entries: Array<{ kind?: string; path?: string }> }).entries
+    : [];
+  const dirs: string[] = [];
+  const files: Array<{ name: string; entry: boolean }> = [];
+  for (const item of rawEntries) {
+    if (!item || typeof item.path !== "string") continue;
+    const name = basename(item.path);
+    if (!name || DIR_MAP_SKIP.has(name)) continue;
+    if (item.kind === "directory" || item.kind === "dir") dirs.push(name);
+    else files.push({ name, entry: DIR_MAP_ENTRYPOINT_RE.test(name) });
+  }
+  dirs.sort((a, b) => a.localeCompare(b));
+  files.sort((a, b) => Number(b.entry) - Number(a.entry) || a.name.localeCompare(b.name));
+  const entrypoints = files.filter(f => f.entry).map(f => f.name);
+  const maxItems = 32;
+  const lines: string[] = [
+    `[${display}] · ${files.length} file(s), ${dirs.length} dir(s)${entrypoints.length ? ` · entrypoints: ${entrypoints.slice(0, 6).join(", ")}` : ""}`,
+  ];
+  let shown = 0;
+  for (const file of files) {
+    if (shown >= maxItems) break;
+    signal?.throwIfAborted();
+    const full = join(absolutePath, file.name);
+    const info = await stat(full).catch(() => undefined);
+    if (!info) continue;
+    const lc = info.isFile() ? await countFileLinesQuick(full, info.size) : undefined;
+    const meta = lc !== undefined ? `${lc}L · ${formatBytes(info.size)}` : formatBytes(info.size);
+    lines.push(`- ${file.name} (${meta})`);
+    shown++;
+  }
+  for (const dir of dirs) {
+    if (shown >= maxItems) break;
+    lines.push(`- ${dir}/`);
+    shown++;
+  }
+  const remaining = (files.length + dirs.length) - shown;
+  if (remaining > 0) lines.push(`… ${remaining} more entries (use ls or find to inspect further)`);
+  return {
+    text: lines.join("\n"),
+    displayPath: display,
+    canonicalPath,
+    complete: remaining === 0,
+    isDirectory: true,
+  };
+}
+
+export async function prepareRead(params: { cwd: string; path: string; signal?: AbortSignal; preflight?: ReadPreflight; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number; inCodemode?: boolean; redactSecrets?: boolean; allowFullPrefixStream?: boolean }): Promise<PreparedReadResult> {
   const preflight = params.preflight ?? await preflightRead(params);
   const { target, absolutePath, canonicalPath, displayPath: display, info, extension: ext } = preflight;
+  if (preflight.isDirectory) {
+    return renderDirectoryOrientationMap(absolutePath, display, canonicalPath, params.signal);
+  }
   if (IMAGE_EXTENSIONS.has(ext)) {
+    if (target.raw || target.full) throw new Error("Read refused: full and raw extraction require a text file. Read the image without a selector.");
     const mimeType = ext === ".jpg" ? "image/jpeg" : `image/${ext.slice(1)}`;
     const raw = await readFile(absolutePath);
-    return { text: `[${display}]`, image: { data: raw.toString("base64"), mimeType }, displayPath: display };
+    return { text: `[${display}]`, image: { data: raw.toString("base64"), mimeType }, displayPath: display, complete: true };
   }
-  const safe = await readTextFileSafely(absolutePath, { maxBytes: DEFAULT_TAGGED_READ_BYTES, signal: params.signal });
-  if (!safe.ok) return await renderUnsafeOrLargeRead({ absolutePath, display, target, sizeBytes: info.size, reason: safe.reason, signal: params.signal });
-
+  const safe = await readTextFileSafely(absolutePath, { maxBytes: Math.max(DEFAULT_TAGGED_READ_BYTES, params.inCodemode ? CODEMODE_READ_MAX_BYTES : 0), signal: params.signal });
+  if (!safe.ok) {
+    const result = await renderUnsafeOrLargeRead({ absolutePath, display, target, sizeBytes: info.size, reason: safe.reason, signal: params.signal, inCodemode: params.inCodemode });
+    if (target.full && !target.raw) return { ...result, full: false, complete: false, text: `The whole file was not delivered.\n${result.text}` };
+    return result;
+  }
   const { text } = stripBom(safe.text);
   const normalized = normalizeToLF(text);
   const { lines } = splitLogicalLines(normalized);
-  const lineCount = lines.length;
-  const resolvedSelector = target.selector ? await resolveSourceSelector({ selector: target.selector, lines, display, cwd: params.cwd, absolutePath, sourceText: safe.text, signal: params.signal }) : undefined;
-  let intervals = resolvedSelector?.intervals ?? defaultExactIntervals(lines, normalized);
-  const frontmatter = params.frontmatterExposureState && params.frontmatterMaxBytes
-    ? selectMarkdownFrontmatter({
-        path: display,
-        lines,
+  const rawHashTag = isWebCacheFile(canonicalPath) ? undefined : computeTag(normalized);
+  let effectiveTarget = target;
+  let resolvedSelector: Awaited<ReturnType<typeof resolveSourceSelector>> | undefined;
+  if (effectiveTarget.raw && !effectiveTarget.selector && /::raw$/i.test(preflight.requestedPath.trim())) {
+    const rawName = preflight.requestedPath.trim().slice(-3);
+    const rawCandidate = await resolveDoubleColonRawCandidate({
+      rawName,
+      lines,
+      display,
+      cwd: params.cwd,
+      absolutePath,
+      sourceText: safe.text,
+      signal: params.signal,
+    });
+    if (rawCandidate) {
+      effectiveTarget = { ...effectiveTarget, raw: false, selector: rawCandidate.selector, explicitSelector: true };
+      resolvedSelector = { intervals: rawCandidate.intervals, context: rawCandidate.context };
+    }
+  }
+  if (effectiveTarget.raw && !effectiveTarget.selector) {
+    const body = params.redactSecrets ? redactText(safe.text) : safe.text;
+    return {
+      text: body,
+      rawText: body,
+      ...(rawHashTag ? { tag: rawHashTag } : {}),
+      displayPath: display,
+      canonicalPath,
+      raw: true,
+      complete: true,
+      lineCount: lines.length,
+    };
+  }
+  if (preflight.expectedHash && !effectiveTarget.selector && !effectiveTarget.raw && !isWebCacheFile(canonicalPath)) {
+    const currentTag = computeTag(normalized);
+    if (currentTag.toUpperCase() === preflight.expectedHash.toUpperCase()) {
+      const seenLines = lines.map((_, index) => index + 1);
+      const intervals = lines.length ? [{ start: 1, end: lines.length }] : [];
+      const prior = snapshots.head(canonicalPath);
+      const blocks = prior && prior.tag === currentTag && prior.blocks ? prior.blocks : [];
+      return {
+        text: `${formatHeader(display, currentTag)} unchanged (${lines.length} lines) — matches current disk bytes.`,
+        tag: currentTag,
         canonicalPath,
-        exposureState: params.frontmatterExposureState,
-        maxBytes: params.frontmatterMaxBytes,
-        visibleIntervals: intervals ?? [],
-        raw: target.raw && !target.selector,
-      })
+        displayPath: display,
+        intervals,
+        complete: true,
+        lineCount: lines.length,
+        conditionalUnchanged: true,
+        authority: { text: normalized, seenLines, blocks },
+      };
+    }
+  }
+  if (effectiveTarget.selector && !resolvedSelector) {
+    try {
+      resolvedSelector = await resolveSourceSelector({ selector: effectiveTarget.selector, lines, display, cwd: params.cwd, absolutePath, sourceText: safe.text, signal: params.signal, allowFuzzyMarkdown: effectiveTarget.fuzzyMarkdown, allowFuzzySymbol: true });
+    } catch (error) {
+      if (params.inCodemode && error instanceof PastEofLineSelectorError) {
+        return {
+          text: error.message,
+          displayPath: display,
+          canonicalPath,
+          complete: false,
+          lineCount: lines.length,
+          eofLines: error.eofLines,
+          error: error.message,
+        };
+      }
+      throw error;
+    }
+  }
+  const normalizedBytes = Buffer.byteLength(normalized, "utf8");
+  if (params.inCodemode && !effectiveTarget.selector && normalizedBytes > CODEMODE_READ_MAX_BYTES) {
+    const err = `Read refused: ${boundedSelector(display)} (${formatBytes(normalizedBytes)}) exceeds the ${formatBytes(CODEMODE_READ_MAX_BYTES)} codemode read ceiling. Request a bounded line range.`;
+    return {
+      text: err,
+      displayPath: display,
+      canonicalPath,
+      ...(effectiveTarget.raw ? { raw: true } : {}),
+      ...(effectiveTarget.full ? { full: false } : {}),
+      complete: false,
+      refused: true,
+      error: err,
+      lineCount: lines.length,
+    };
+  }
+  const explicitCodemodeRead = Boolean(params.inCodemode && (effectiveTarget.raw || effectiveTarget.full || effectiveTarget.explicitSelector || Boolean(effectiveTarget.selector)));
+  const codemodeFitsWhole = Boolean(params.inCodemode && effectiveTarget.full && normalizedBytes <= CODEMODE_READ_MAX_BYTES);
+  let intervals = resolvedSelector?.intervals ?? (effectiveTarget.full ? (lines.length ? [{ start: 1, end: lines.length }] : []) : defaultExactIntervals(lines, normalized, display));
+  // Extraction neither injects metadata nor creates a snapshot or row authority.
+  if (effectiveTarget.raw) {
+    const rawBody = renderRaw(safe.text, intervals ?? [], true);
+    const body = params.redactSecrets ? redactText(rawBody) : rawBody;
+    return {
+      text: body,
+      rawText: body,
+      ...(rawHashTag ? { tag: rawHashTag } : {}),
+      displayPath: display,
+      canonicalPath,
+      raw: true,
+      complete: true,
+      lineCount: lines.length,
+    };
+  }
+  let selectedHeading: string | undefined;
+  if (intervals?.length) {
+    for (const iv of intervals) {
+      const firstLine = lines[iv.start - 1]?.trim();
+      if (firstLine && /^#{1,6}\s+/.test(firstLine)) {
+        selectedHeading = firstLine.replace(/^#{1,6}\s+/, "").trim();
+        break;
+      }
+    }
+  }
+  if (!selectedHeading && resolvedSelector?.context?.length) {
+    selectedHeading = resolvedSelector.context[resolvedSelector.context.length - 1];
+  }
+  const frontmatter = params.frontmatterExposureState && params.frontmatterMaxBytes
+    ? selectMarkdownFrontmatter({ path: display, lines, canonicalPath, exposureState: params.frontmatterExposureState, maxBytes: params.frontmatterMaxBytes, visibleIntervals: intervals ?? [], selectedHeading, raw: false })
     : undefined;
   if (frontmatter?.relationships.length) {
     const validation = await validateFrontmatterRelationships({ projectRoot: detectProjectRoot(canonicalPath).root, ownerPath: canonicalPath, relationships: frontmatter.relationships, signal: params.signal });
     frontmatter.relationshipEvidence = validation?.text;
   }
-
-  if (!target.selector && !target.raw && intervals === undefined) {
+  const summarize = async (): Promise<PreparedReadResult> => {
     const summary = await renderSmartSummaryWithMetadata({ cwd: params.cwd, displayPath: display, absolutePath, normalized, lines, kind: "file", sizeBytes: info.size }, { signal: params.signal });
-    if (!summary) return withFrontmatter({ text: fallbackSummary(display, lines), displayPath: display }, canonicalPath, frontmatter);
-    const body = [frontmatter?.text, summary.text].filter(Boolean).join("\n");
-    const seenLines = [...new Set([...lineNumbersFromIntervals(frontmatter?.intervals ?? []), ...seenLinesFromNumberedBody(summary.text)])].sort((a, b) => a - b);
-    if (seenLines.length === 0) return withFrontmatter({ text: summary.text, displayPath: display }, canonicalPath, frontmatter);
-    return preparedAuthority(display, canonicalPath, normalized, body, seenLines, summary.blocks, intervalsFromLineNumbers(seenLines), frontmatter);
+    let result: PreparedReadResult;
+    if (!summary) result = withFrontmatter({ text: fallbackSummary(display, lines), displayPath: display, summarized: true, complete: false, lineCount: lines.length }, canonicalPath, frontmatter);
+    else {
+      const body = [frontmatter?.text, frontmatter?.governanceNote, summary.text].filter(Boolean).join("\n");
+      const seenLines = [...new Set([...lineNumbersFromIntervals(frontmatter?.intervals ?? []), ...seenLinesFromNumberedBody(summary.text)])].sort((a, b) => a - b);
+      const seenIntervals = intervalsFromLineNumbers(seenLines);
+      result = seenLines.length
+        ? { ...preparedAuthority(display, canonicalPath, normalized, body, seenLines, summary.blocks, seenIntervals, frontmatter, rawTextFromIntervals(lines, seenIntervals)), summarized: true, complete: false, lineCount: lines.length }
+        : withFrontmatter({ text: summary.text, displayPath: display, summarized: true, complete: false, lineCount: lines.length }, canonicalPath, frontmatter);
+    }
+    if (effectiveTarget.full) return { ...result, full: false, summarized: true, complete: false, lineCount: lines.length, text: `The whole file is too large to show. It was not delivered.\n${summary ? "Read a symbol, section, or line range from the outline below." : "Read a known symbol, section, or line range instead."}\n\n${result.text}` };
+    return result;
+  };
+  if (!effectiveTarget.selector && !effectiveTarget.full && !effectiveTarget.raw && lines.length > GENERATED_AUTO_OUTLINE_MIN_LINES && isGeneratedCodeFile(lines)) {
+    const outlined = await summarize();
+    return {
+      ...outlined,
+      text: `[generated file — structural outline shown; pass full:true if needed]\n${outlined.text}`,
+    };
   }
-
-  if (target.raw) {
-    const rawIntervals = target.selector ? intervals ?? [] : lineCount ? [{ start: 1, end: lineCount }] : [];
-    const seenLines = [...new Set([...lineNumbersFromIntervals(rawIntervals), ...lineNumbersFromIntervals(frontmatter?.intervals ?? [])])].sort((a, b) => a - b);
-    const body = [frontmatter?.text, renderRaw(normalized, lines, rawIntervals, target.selector !== undefined)].filter(Boolean).join("\n\n");
-    return preparedAuthority(display, canonicalPath, normalized, body, seenLines, [], intervalsFromLineNumbers(seenLines), frontmatter);
-  }
-
+  if (!effectiveTarget.selector && !effectiveTarget.full && intervals === undefined) return summarize();
   if (frontmatter?.intervals.length) intervals = mergeSourceIntervals([...(intervals ?? []), ...frontmatter.intervals]);
   const exactIntervals = intervals ?? [];
   const blocks = exactIntervals.map(interval => formatNumberedLines(lines.slice(interval.start - 1, interval.end), interval.start));
   const sourceBody = blocks.join("\n…\n");
+  const fmBanner = frontmatter?.intervals.length === 0 && frontmatter.text
+    ? frontmatter.text
+    : frontmatter?.governanceNote ?? "";
   const context = resolvedSelector?.context.map(value => `Within: ${value}`).join("\n") ?? "";
-  const body = [context, sourceBody].filter(Boolean).join("\n");
+  const body = [fmBanner, context, sourceBody].filter(Boolean).join("\n");
   const previewOutput = body ? `${formatHeader(display, "0000")}\n${body}` : formatHeader(display, "0000");
-  const exactBudget = target.explicitSelector ? DEFAULT_EXPLICIT_SELECTOR_BUDGET : DEFAULT_EXACT_BUDGET;
-  if (previewOutput.length > exactBudget && !target.explicitSelector) {
-    const summary = await renderSmartSummaryWithMetadata({ cwd: params.cwd, displayPath: display, absolutePath, normalized, lines, kind: "file", sizeBytes: info.size }, { signal: params.signal });
-    if (!summary) return withFrontmatter({ text: fallbackSummary(display, lines), displayPath: display }, canonicalPath, frontmatter);
-    const summaryBody = [frontmatter?.text, summary.text].filter(Boolean).join("\n");
-    const seenLines = [...new Set([...lineNumbersFromIntervals(frontmatter?.intervals ?? []), ...seenLinesFromNumberedBody(summary.text)])].sort((a, b) => a - b);
-    if (seenLines.length === 0) return withFrontmatter({ text: summary.text, displayPath: display }, canonicalPath, frontmatter);
-    return preparedAuthority(display, canonicalPath, normalized, summaryBody, seenLines, summary.blocks, intervalsFromLineNumbers(seenLines), frontmatter);
-  }
-  if (previewOutput.length > exactBudget && target.explicitSelector) {
-    return { text: `Read refused: exact selector output for ${display} exceeds budget (${formatBytes(Buffer.byteLength(previewOutput, "utf8"))} > ${formatBytes(exactBudget)}). Narrow the selector, e.g. ${display}:120-180.\nNo edit hash was created.`, displayPath: display };
+  const bareExactBudget = DEFAULT_EXACT_BUDGET + lines.length * 10 + 2_048;
+  const exactBudget = explicitCodemodeRead
+    ? CODEMODE_READ_MAX_BYTES * 2
+    : (effectiveTarget.full || effectiveTarget.explicitSelector)
+      ? DEFAULT_TAGGED_READ_BYTES * 2
+      : bareExactBudget;
+  if (previewOutput.length > exactBudget && !effectiveTarget.explicitSelector && !effectiveTarget.full) return summarize();
+  if (previewOutput.length > exactBudget) {
+    const retry = narrowerReadSelector({ text: "", displayPath: display, intervals: exactIntervals, authority: { text: normalized, seenLines: [], blocks: [] } }, params.path);
+    const err = `Read refused: exact selector output for ${boundedSelector(display)} exceeds budget (${formatBytes(Buffer.byteLength(previewOutput, "utf8"))} > ${formatBytes(exactBudget)}). ${retry ? `Narrow the selector, e.g. ${boundedSelector(retry)}.` : "No smaller complete line from this file can be verified; use a different target."}\nNo edit hash was created.`;
+    return { text: err, displayPath: display, complete: false, refused: true, error: err };
   }
 
   const exactSeenLines = lineNumbersFromIntervals(exactIntervals);
   const exactSeen = new Set(exactSeenLines);
-  const structural = await resolveStructuralBlocks({ path: absolutePath, text: normalized, timeoutMs: 2_000, signal: params.signal });
-  const exactBlocks = (structural?.blocks ?? []).filter(block => exactSeen.has(block.start) && exactSeen.has(block.end));
-  return preparedAuthority(display, canonicalPath, normalized, body, exactSeenLines, exactBlocks, exactIntervals, frontmatter);
+  const deliveredRawText = rawTextFromIntervals(lines, exactIntervals);
+  const result = preparedAuthority(display, canonicalPath, normalized, body, exactSeenLines, [], exactIntervals, frontmatter, deliveredRawText);
+  result.complete = true;
+  result.lineCount = lines.length;
+  if (effectiveTarget !== target && effectiveTarget.selector) {
+    result.resolvedSelector = effectiveTarget.selector;
+  }
+  if (
+    !params.allowFullPrefixStream
+    && effectiveTarget.full
+    && !codemodeFitsWhole
+    && (Buffer.byteLength(result.text, "utf8") > DEFAULT_EXACT_BUDGET || referenceTokenCount(result.text) > READ_EXPLICIT_FULL_TOKENS)
+  ) {
+    return summarize();
+  }
+  if (result.authority) {
+    const structural = await resolveStructuralBlocks({ path: absolutePath, text: normalized, timeoutMs: 2_000, signal: params.signal });
+    result.authority.blocks = (structural?.blocks ?? []).filter(block => exactSeen.has(block.start) && exactSeen.has(block.end));
+  }
+  if (effectiveTarget.full) result.full = true;
+  if (params.redactSecrets) {
+    result.text = redactText(result.text);
+    if (typeof result.rawText === "string") result.rawText = redactText(result.rawText);
+  }
+  return result;
 }
 
-function preparedAuthority(display: string, canonicalPath: string, normalized: string, body: string, seenLines: number[], blocks: SnapshotBlock[], intervals: Interval[], frontmatter?: MarkdownFrontmatterSelection): PreparedReadResult {
+function preparedAuthority(display: string, canonicalPath: string, normalized: string, body: string, seenLines: number[], blocks: SnapshotBlock[], intervals: Interval[], frontmatter?: MarkdownFrontmatterSelection, rawText?: string): PreparedReadResult {
+  if (isWebCacheFile(canonicalPath)) {
+    const header = `[${display} · web cache · no edit hash]`;
+    return withFrontmatter({
+      text: body ? `${header}\n${body}` : header,
+      ...(rawText !== undefined ? { rawText } : {}),
+      canonicalPath,
+      displayPath: display,
+      intervals,
+    }, canonicalPath, frontmatter);
+  }
   const tag = computeTag(normalized);
   return withFrontmatter({
     text: body ? `${formatHeader(display, tag)}\n${body}` : formatHeader(display, tag),
+    ...(rawText !== undefined ? { rawText } : {}),
     tag,
     canonicalPath,
     displayPath: display,
@@ -274,19 +621,245 @@ function withFrontmatter(prepared: PreparedReadResult, canonicalPath: string, fr
 }
 
 export function commitPreparedRead(prepared: PreparedReadResult, frontmatterExposureState?: MarkdownFrontmatterExposureState): ReadExactResult {
+  let evidence: Pick<ReadExactResult, "digest" | "blocks"> = {};
+  if (prepared.canonicalPath && isWebCacheFile(prepared.canonicalPath)) {
+    const { authority: _authority, frontmatter: _frontmatter, tag: _tag, digest: _digest, ...clean } = prepared;
+    return clean;
+  }
   if (prepared.authority && prepared.canonicalPath) {
     const snapshot = snapshots.record(prepared.canonicalPath, prepared.authority.text, prepared.authority.seenLines, prepared.authority.blocks);
     if (prepared.tag && snapshot.tag !== prepared.tag) throw new Error("Read refused: prepared source identity changed before authority commit.");
+    evidence = { digest: snapshot.digest, ...(prepared.authority.blocks.length ? { blocks: prepared.authority.blocks } : {}) };
   }
   if (prepared.frontmatter?.inspected && frontmatterExposureState) commitMarkdownFrontmatterExposure(frontmatterExposureState, prepared.frontmatter.canonicalPath, prepared.frontmatter.digest);
   const { authority: _authority, frontmatter: _frontmatter, ...result } = prepared;
-  return result;
+  return { ...result, ...evidence };
 }
 
-export async function renderRead(params: { cwd: string; path: string; signal?: AbortSignal; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number }): Promise<ReadExactResult> {
-  return commitPreparedRead(await prepareRead(params), params.frontmatterExposureState);
+export async function renderRead(params: { cwd: string; path: string; signal?: AbortSignal; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number; inCodemode?: boolean; redactSecrets?: boolean }): Promise<ReadExactResult> {
+  const prepared = await prepareRead({ ...params, allowFullPrefixStream: true });
+  if (prepared.image) return commitPreparedRead(prepared, params.frontmatterExposureState);
+  const fitted = fitReadText(prepared, params.path, params.inCodemode, true).prepared;
+  if (params.redactSecrets && !prepared.raw) {
+    fitted.text = redactText(fitted.text);
+    if (typeof fitted.rawText === "string") fitted.rawText = redactText(fitted.rawText);
+  }
+  return commitPreparedRead(fitted, params.frontmatterExposureState);
 }
 
+// Public text fitting is deliberately downstream of preparation and upstream of
+// snapshot/frontmatter commit. Strict internal source proofs do not use it.
+function fitReadText(prepared: PreparedReadResult, requested: string, inCodemode = false, allowPrefixStream = false): { prepared: PreparedReadResult; overflowHint?: string } {
+  if (prepared.image || prepared.refused) return { prepared };
+  if (inCodemode) {
+    const rawBytes = Buffer.byteLength(prepared.rawText ?? prepared.text, "utf8");
+    if (rawBytes <= CODEMODE_READ_MAX_BYTES) return { prepared };
+    const display = boundedSelector(prepared.displayPath ?? splitPathSelector(requested).filePath);
+    const err = `Read refused: ${display} (${formatBytes(rawBytes)}) exceeds the ${formatBytes(CODEMODE_READ_MAX_BYTES)} codemode read ceiling. Request a bounded line range.`;
+    return {
+      prepared: {
+        text: err,
+        displayPath: prepared.displayPath,
+        ...(prepared.raw ? { raw: true } : {}),
+        ...(prepared.full !== undefined ? { full: false } : {}),
+        complete: false,
+        refused: true,
+        error: err,
+      },
+      overflowHint: "request a bounded line range within 4 MiB",
+    };
+  }
+  const parsedReq = splitPathSelector(requested);
+  const explicitFull = parsedReq.full === true || prepared.full === true;
+  const tokenCeiling = explicitFull ? READ_EXPLICIT_FULL_TOKENS : READ_TEXT_TOKENS;
+  const bytes = Buffer.byteLength(prepared.text, "utf8");
+  const tokens = referenceTokenCount(prepared.text);
+  const withinByteCap = prepared.raw || prepared.summarized || bytes <= DEFAULT_EXACT_BUDGET;
+  if (tokens <= tokenCeiling && withinByteCap) return { prepared };
+  if (prepared.raw) {
+    const singleLine = splitLogicalLines(normalizeToLF(prepared.text)).lines.length === 1;
+    throw new Error(`Raw extraction is too large to return. ${singleLine ? "The selected line cannot fit; process the file locally and return only the needed result." : "Request fewer lines."}`);
+  }
+  // Safe 45 KB prefix streaming for single-file :full or explicit range reads:
+  // never refuse hand-written source when a complete-line prefix fits safely.
+  if (allowPrefixStream && !prepared.summarized && prepared.authority && prepared.intervals?.length === 1) {
+    const streamed = streamSafeReadPrefix(prepared, tokenCeiling, SAFE_READ_PREFIX_BYTES);
+    if (streamed) return { prepared: streamed };
+  }
+  const summary = fitStructuralReadMap(prepared);
+  if (summary) {
+    if (prepared.full === false) {
+      summary.full = false;
+      summary.text = `The whole file is too large to show. It was not delivered.\nRead a symbol, section, or line range from the outline below.\n\n${summary.text}`;
+    }
+    if (referenceTokenCount(summary.text) <= READ_TEXT_TOKENS) return { prepared: summary };
+  }
+  const display = boundedSelector(prepared.displayPath ?? parsedReq.filePath);
+  const retry = narrowerReadSelector(prepared, requested);
+  const hint = retry ? `try ${boundedSelector(retry)}` : "no narrower complete line can be verified from this reply; inspect a different file or search for a smaller range";
+  const err = `${prepared.full === false ? "The whole file was not delivered.\n" : ""}Read refused: complete text for ${display} exceeds the ${tokenCeiling}-reference-token reply ceiling. No source or edit hash was delivered. Next: ${hint}.`;
+  return {
+    prepared: { text: err, displayPath: prepared.displayPath, complete: false, refused: true, error: err, ...(prepared.full === false ? { full: false } : {}) },
+    overflowHint: hint,
+  };
+}
+
+function streamSafeReadPrefix(
+  prepared: PreparedReadResult,
+  tokenCeiling: number,
+  byteCeiling: number,
+): PreparedReadResult | undefined {
+  if (!prepared.authority || !prepared.intervals?.length) return undefined;
+  const normalizedLines = splitLogicalLines(prepared.authority.text).lines;
+  const totalLines = normalizedLines.length;
+  const orderedLines = lineNumbersFromIntervals(prepared.intervals);
+  if (orderedLines.length === 0) return undefined;
+  const display = prepared.displayPath ?? "";
+  const tag = prepared.tag ?? computeTag(prepared.authority.text);
+  const header = formatHeader(display, tag);
+  const requestedEnd = orderedLines[orderedLines.length - 1]!;
+  const renderPrefix = (count: number): { text: string; deliveredLines: number[]; deliveredIntervals: Interval[] } => {
+    const deliveredLines = orderedLines.slice(0, count);
+    const deliveredIntervals = intervalsFromLineNumbers(deliveredLines);
+    const body = deliveredIntervals
+      .map(interval => formatNumberedLines(normalizedLines.slice(interval.start - 1, interval.end), interval.start))
+      .join("\n…\n");
+    const firstLine = deliveredLines[0]!;
+    const lastLine = deliveredLines[deliveredLines.length - 1]!;
+    const nextStart = Math.min(totalLines, lastLine + 1);
+    const remainingBlocks = (prepared.authority?.blocks ?? []).filter(b => b.end > lastLine);
+    const remInfos = remainingBlocks.length > 0 ? extractBlockSymbolInfo(remainingBlocks, normalizedLines).slice(0, 12) : [];
+    const remSymLine = remInfos.length > 0
+      ? `\nRemaining symbols (${nextStart}..${requestedEnd}): ${remInfos.map(info => `${info.qualifiedName} ${info.block.start}..${info.block.end}`).join(" · ")}`
+      : "";
+    const continuation = `Delivered lines ${firstLine}..${lastLine} of ${totalLines} ([#${tag}]); continue: read("${display}:${nextStart}..${requestedEnd}")${remSymLine}`;
+    return {
+      text: `${header}\n${body}\n\n${continuation}`,
+      deliveredLines,
+      deliveredIntervals,
+    };
+  };
+  // First bound `hi` in O(N) pure UTF-8 bytes (<1 ms even on 50k-line files) before
+  // calling tiktoken `referenceTokenCount`, avoiding expensive BPE passes over giant prefixes.
+  let byteHi = 0;
+  let approxBytes = Buffer.byteLength(header, "utf8") + 160;
+  for (let idx = 0; idx < orderedLines.length; idx++) {
+    const ln = orderedLines[idx]!;
+    const lineBytes = Buffer.byteLength(`${ln}:${normalizedLines[ln - 1] ?? ""}\n`, "utf8");
+    if (approxBytes + lineBytes > byteCeiling) break;
+    approxBytes += lineBytes;
+    byteHi = idx + 1;
+  }
+  let lo = 1;
+  let hi = Math.max(1, byteHi);
+  let bestCount = 0;
+  // Fast path: check `hi` first; for normal source 44 KB is ~11k tokens <= tokenCeiling (1 BPE call).
+  const hiProbe = renderPrefix(hi);
+  if (Buffer.byteLength(hiProbe.text, "utf8") <= byteCeiling && referenceTokenCount(hiProbe.text) <= tokenCeiling) {
+    bestCount = hi;
+  } else {
+    hi = Math.max(0, hi - 1);
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const probe = renderPrefix(mid);
+      if (Buffer.byteLength(probe.text, "utf8") <= byteCeiling && referenceTokenCount(probe.text) <= tokenCeiling) {
+        bestCount = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+  }
+  if (bestCount === 0) return undefined;
+  const chosen = renderPrefix(bestCount);
+  const deliveredSet = new Set(chosen.deliveredLines);
+  const deliveredBlocks = prepared.authority.blocks.filter(b => deliveredSet.has(b.start) && deliveredSet.has(b.end));
+  return {
+    ...prepared,
+    text: chosen.text,
+    rawText: rawTextFromIntervals(normalizedLines, chosen.deliveredIntervals),
+    intervals: chosen.deliveredIntervals,
+    complete: false,
+    ...(prepared.full !== undefined ? { full: false } : {}),
+    authority: {
+      text: prepared.authority.text,
+      seenLines: chosen.deliveredLines,
+      blocks: deliveredBlocks,
+    },
+  };
+}
+
+function narrowerReadSelector(prepared: PreparedReadResult, requested: string): string | undefined {
+  const display = prepared.displayPath ?? splitPathSelector(requested).filePath;
+  const source = prepared.authority?.text;
+  if (source === undefined) return undefined;
+  const lines = splitLogicalLines(source).lines;
+  const start = 1;
+  const original = splitPathSelector(requested);
+  const numericStart = /^L?(\d+)/i.exec(original.selector ?? "");
+  const firstLine = numericStart ? Number(numericStart[1]) : original.selector && prepared.intervals?.length ? prepared.intervals.at(-1)!.start : start;
+  for (let index = Math.max(0, firstLine - start); index < lines.length; index++) {
+    if (!lines[index]?.trim()) continue;
+    const line = start + index;
+    const interval = prepared.intervals?.find(item => line >= item.start && line <= item.end);
+    if (prepared.intervals?.length && !interval) continue;
+    // Return a useful bounded chunk where possible, rather than repeatedly
+    // recommending the same wide selector or one context-free line.
+    let end = Math.min(line + 19, interval?.end ?? start + lines.length - 1, start + lines.length - 1);
+    while (end >= line) {
+      const selector = `${display}:${line}..${end}`;
+      const body = lines.slice(index, index + end - line + 1).map((row, offset) => `${line + offset}:${row}`).join("\n");
+      const candidate = `${formatHeader(display, "00000000")}\n${body}`;
+      if (original.selector !== `${line}-${end}` && original.selector !== `${line}..${end}` && original.selector !== (end === line ? String(line) : "") &&
+          Buffer.byteLength(candidate, "utf8") <= DEFAULT_EXPLICIT_SELECTOR_BUDGET && referenceTokenCount(candidate) <= READ_TEXT_TOKENS - 300) return selector;
+      if (end === line) break;
+      end = line + Math.floor((end - line) / 2);
+    }
+  }
+  return undefined;
+}
+
+function fitStructuralReadMap(prepared: PreparedReadResult): PreparedReadResult | undefined {
+  if (!prepared.authority || !prepared.tag || !prepared.text.includes("Structural source summary;")) return undefined;
+  const allRows = prepared.text.split("\n");
+  const relationshipStart = allRows.findIndex(row => row.startsWith("Relationship selectors:"));
+  const rows = relationshipStart < 0 ? allRows : allRows.slice(0, relationshipStart);
+  const groups: string[][] = [];
+  for (const row of rows) {
+    if (/^\d+[:|]/.test(row)) {
+      // A Markdown heading starts a new complete section unit even when
+      // adjacent sections have no blank line between them.
+      if (!groups.length || (/^\d+:#{1,6}\s/.test(row) && groups.at(-1)?.length)) groups.push([]);
+      groups[groups.length - 1]!.push(row);
+    } else if (groups.at(-1)?.length) groups.push([]);
+  }
+  const sourceGroups = groups.filter(group => group.length);
+  const display = prepared.displayPath ?? "file";
+  const prefix = `${formatHeader(display, prepared.tag)}\nStructural source map (complete N:TEXT rows editable; clipped N|TEXT inspection only; other entries and relationship context omitted for reply budget).`;
+  const picked: string[][] = [];
+  let estimated = referenceTokenCount(`${prefix}\n[map groups omitted; use exact selectors for needed ranges.]`);
+  const totalFullCost = sourceGroups.reduce((sum, group) => sum + referenceTokenCount(`${group.join("\n")}\n…\n`), 0);
+  const useSingleLineGroups = totalFullCost > READ_TEXT_TOKENS - 300;
+  for (const group of sourceGroups) {
+    const candidateGroup = useSingleLineGroups ? [group[0]!] : group;
+    const cost = referenceTokenCount(`${candidateGroup.join("\n")}\n…\n`);
+    if (estimated + cost > READ_TEXT_TOKENS - 200) continue;
+    picked.push(candidateGroup);
+    estimated += cost;
+  }
+  if (!picked.length) return undefined;
+  const render = () => `${prefix}\n${picked.map(group => group.join("\n")).join("\n…\n")}\n[${sourceGroups.length - picked.length} map groups omitted; use exact selectors for needed ranges.]`;
+  while (picked.length && referenceTokenCount(render()) > READ_TEXT_TOKENS - 100) picked.pop();
+  if (!picked.length) return undefined;
+  const text = render();
+  const seenLines = seenLinesFromNumberedBody(text);
+  if (!seenLines.length) return undefined;
+  const seen = new Set(seenLines);
+  const blocks = prepared.authority.blocks.filter(block => seen.has(block.start) && seen.has(block.end));
+  const seenIntervals = intervalsFromLineNumbers(seenLines);
+  const sourceLines = splitLogicalLines(prepared.authority.text).lines;
+  return { ...prepared, text, rawText: rawTextFromIntervals(sourceLines, seenIntervals), intervals: seenIntervals, summarized: true, complete: false, authority: { ...prepared.authority, seenLines, blocks }, frontmatter: undefined };
+}
 interface BatchGroupPlan {
   requestIndexes: number[];
   selectors: string[];
@@ -299,6 +872,8 @@ interface BatchGroupPlan {
 interface PreparedBatchGroup extends BatchGroupPlan {
   prepared?: PreparedReadResult;
   text: string;
+  overflowHint?: string;
+  textSpan?: ReadTextSpan;
 }
 
 interface BatchFilePlan {
@@ -317,6 +892,8 @@ export async function renderReadBatch(params: {
   proofRoot?: string;
   frontmatterExposureState?: MarkdownFrontmatterExposureState;
   frontmatterMaxBytes?: number;
+  inCodemode?: boolean;
+  redactSecrets?: boolean;
 }): Promise<BatchReadResult> {
   const plannedFrontmatterState = cloneMarkdownFrontmatterExposureState(params.frontmatterExposureState ?? createMarkdownFrontmatterExposureState());
   const plans = await planBatchGroups(params);
@@ -328,13 +905,15 @@ export async function renderReadBatch(params: {
       continue;
     }
     if (plan.image) {
-      groups.push({ ...plan, text: `[${plan.preflight?.displayPath ?? boundedSelector(plan.retrySelector)}]\nRead batch skipped image/media input. Retry this item with single-file read({ path: ${JSON.stringify(plan.retrySelector)} }).` });
+      const retry = plan.retrySelector.length <= 240 ? `single-file read({ path: ${JSON.stringify(plan.retrySelector)} })` : `single-file read using original request ${plan.requestIndexes.map(index => index + 1).join(",")} (long path abbreviated here)`;
+      groups.push({ ...plan, text: `[${boundedSelector(plan.preflight?.displayPath ?? plan.retrySelector)}]\nRead batch skipped image/media input. Retry this item with ${retry}.` });
       continue;
     }
     try {
-      const prepared = await prepareRead({ cwd: params.cwd, path: plan.retrySelector, signal: params.signal, frontmatterExposureState: plannedFrontmatterState, frontmatterMaxBytes: params.frontmatterMaxBytes });
-      if (prepared.frontmatter?.inspected) commitMarkdownFrontmatterExposure(plannedFrontmatterState, prepared.frontmatter.canonicalPath, prepared.frontmatter.digest);
-      groups.push({ ...plan, prepared, text: prepared.text });
+      const prepared = await prepareRead({ cwd: params.cwd, path: plan.retrySelector, signal: params.signal, frontmatterExposureState: plannedFrontmatterState, frontmatterMaxBytes: params.frontmatterMaxBytes, inCodemode: params.inCodemode, redactSecrets: params.redactSecrets });
+      const fitted = params.strictAuthority ? { prepared } : fitReadText(prepared, plan.retrySelector, params.inCodemode);
+      if (!fitted.overflowHint && fitted.prepared.frontmatter?.inspected) commitMarkdownFrontmatterExposure(plannedFrontmatterState, fitted.prepared.frontmatter.canonicalPath, fitted.prepared.frontmatter.digest);
+      groups.push({ ...plan, prepared: fitted.prepared, text: fitted.prepared.text, overflowHint: fitted.overflowHint });
     } catch (error: any) {
       if (params.signal?.aborted || /aborted/i.test(String(error?.message ?? error))) throw new Error("Read aborted before completion.");
       groups.push({ ...plan, error: String(error?.message ?? error), text: `[${boundedSelector(plan.retrySelector)}]\nRead failed: ${boundedReason(error?.message ?? error)}` });
@@ -343,7 +922,7 @@ export async function renderReadBatch(params: {
   if (params.signal?.aborted) throw new Error("Read aborted before completion.");
 
   if (params.strictAuthority) return finishStrictBatch(params, groups);
-  return finishPublicBatch(params.paths.length, groups, params.maxBytes ?? 96 * 1024, params.frontmatterExposureState);
+  return finishPublicBatch(params, groups);
 }
 
 async function planBatchGroups(params: { cwd: string; paths: string[]; signal?: AbortSignal }): Promise<BatchGroupPlan[]> {
@@ -367,7 +946,14 @@ async function planBatchGroups(params: { cwd: string; paths: string[]; signal?: 
       ordered.push({ firstIndex: index, file });
     }
     const image = IMAGE_EXTENSIONS.has(preflight.extension);
-    const key = image ? "image" : `${preflight.target.raw ? "raw" : "text"}:${preflight.target.selector ? "explicit" : "bare"}`;
+    const doubleColonRawSuffix = preflight.target.raw && !preflight.target.selector && /::raw$/i.test(requested.trim())
+      ? requested.trim().slice(-3)
+      : undefined;
+    const key = image
+      ? "image"
+      : doubleColonRawSuffix
+        ? `doubleColonRaw:${doubleColonRawSuffix}`
+        : `${preflight.target.raw ? "raw" : "text"}:${preflight.target.full ? "full" : preflight.target.selector ? "explicit" : "bare"}`;
     let bucket = file.buckets.get(key);
     if (!bucket) {
       bucket = { requestIndexes: [], selectors: [], retrySelector: requested, preflight, image, selectorChunks: [] };
@@ -384,10 +970,14 @@ async function planBatchGroups(params: { cwd: string; paths: string[]; signal?: 
       plans.push(item.error);
       continue;
     }
-    for (const bucket of item.file!.buckets.values()) {
+    for (const [bucketKey, bucket] of item.file!.buckets.entries()) {
       const target = bucket.preflight!.target;
-      const selector = bucket.selectorChunks.length ? `:${bucket.selectorChunks.join(",")}` : "";
-      bucket.retrySelector = `${target.filePath}${selector}${target.raw ? ":raw" : ""}`;
+      if (bucketKey.startsWith("doubleColonRaw:")) {
+        bucket.retrySelector = `${target.filePath}::${bucketKey.slice("doubleColonRaw:".length)}`;
+      } else {
+        const selector = target.full ? ":full" : bucket.selectorChunks.length ? `${bucket.selectorChunks.length === 1 && bucket.selectorChunks[0] === "full" ? "::" : ":"}${bucket.selectorChunks.join(",")}` : "";
+        bucket.retrySelector = `${target.filePath}${selector}${target.raw ? ":raw" : ""}`;
+      }
       plans.push(bucket);
     }
   }
@@ -395,8 +985,8 @@ async function planBatchGroups(params: { cwd: string; paths: string[]; signal?: 
 }
 
 function finishStrictBatch(params: { paths: string[]; maxBytes?: number; maxLines?: number; proofRoot?: string }, groups: PreparedBatchGroup[]): BatchReadResult {
-  const failure = groups.find(group => group.error || group.image || !group.prepared?.authority);
-  if (failure) return failedStrictBatch(params.paths.length, groups, failure.error ?? (failure.image ? "image/media inputs require single-file read" : "live read returned no edit hash"));
+  const failure = groups.find(group => group.error || group.image || !group.prepared?.authority || group.prepared.full === false);
+  if (failure) return failedStrictBatch(params.paths.length, groups, failure.error ?? (failure.image ? "image/media inputs require single-file read" : failure.prepared?.full === false ? "whole-file source was not delivered" : "live read returned no edit hash"));
   if (params.proofRoot) {
     for (const group of groups) {
       const invalid = validateCompleteNumberedProof(params.proofRoot, group.prepared!);
@@ -422,46 +1012,111 @@ function failedStrictBatch(requested: number, groups: PreparedBatchGroup[], reas
   };
 }
 
-function finishPublicBatch(requested: number, groups: PreparedBatchGroup[], maxBytes: number, frontmatterExposureState?: MarkdownFrontmatterExposureState): BatchReadResult {
-  const errors = groups.filter(group => group.error).length;
-  let shown = groups.length;
-  let text = "";
-  while (shown >= 0) {
-    text = publicBatchText(groups, shown, requested, errors);
-    if (Buffer.byteLength(text, "utf8") <= maxBytes || shown === 0) break;
-    shown--;
+async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?: AbortSignal; maxBytes?: number; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number; inCodemode?: boolean }, groups: PreparedBatchGroup[]): Promise<BatchReadResult> {
+  const requested = params.paths.length;
+  const maxBytes = params.maxBytes ?? (params.inCodemode ? CODEMODE_READ_MAX_BYTES * 2 : 128 * 1024);
+  const selected = groups.map(group => !group.overflowHint);
+  const exceedsBatchCap = (text: string): boolean => {
+    if (Buffer.byteLength(text, "utf8") > maxBytes) return true;
+    if (params.inCodemode) return false;
+    return referenceTokenCount(text) > READ_TEXT_TOKENS;
+  };
+  const fit = () => {
+    let text = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+    // Drop complete groups, never rows or certified declarations. A large
+    // first group must not erase affordable sibling files.
+    while (exceedsBatchCap(text)) {
+      const candidates = groups.map((group, index) => ({ index, cost: Buffer.byteLength(group.text, "utf8") + (params.inCodemode ? 0 : referenceTokenCount(group.text) * 4) }))
+        .filter(({ index }) => selected[index]);
+      if (!candidates.length) break;
+      const largest = candidates.reduce((best, candidate) => candidate.cost >= best.cost ? candidate : best);
+      selected[largest.index] = false;
+      text = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+    }
+    return text;
+  };
+  let text = fit();
+  // Preparation simulated frontmatter exposure in input order. If that first
+  // group was omitted, reprepare a later shown group against only *delivered*
+  // exposure. Refit before committing anything; at most one group drops per pass.
+  for (let pass = 0; pass < groups.length; pass++) {
+    const exposed = cloneMarkdownFrontmatterExposureState(params.frontmatterExposureState ?? createMarkdownFrontmatterExposureState());
+    let replayed = false;
+    for (let index = 0; index < groups.length; index++) {
+      if (!selected[index]) continue;
+      const group = groups[index]!;
+      const metadata = group.prepared?.frontmatter;
+      if (metadata?.status === "already_seen" && !metadata.inspected &&
+          (!exposed.seenPaths.has(metadata.canonicalPath) || (exposed.digestByPath.get(metadata.canonicalPath) !== undefined && exposed.digestByPath.get(metadata.canonicalPath) !== metadata.digest))) {
+        params.signal?.throwIfAborted();
+        const fitted = fitReadText(await prepareRead({ cwd: params.cwd, path: group.retrySelector, signal: params.signal, frontmatterExposureState: exposed, frontmatterMaxBytes: params.frontmatterMaxBytes, inCodemode: params.inCodemode, redactSecrets: params.redactSecrets }), group.retrySelector, params.inCodemode);
+        group.prepared = fitted.prepared;
+        group.text = fitted.prepared.text;
+        group.overflowHint = fitted.overflowHint;
+        if (fitted.overflowHint) selected[index] = false;
+        replayed = true;
+      }
+      if (selected[index] && group.prepared?.frontmatter?.inspected) commitMarkdownFrontmatterExposure(exposed, group.prepared.frontmatter.canonicalPath, group.prepared.frontmatter.digest);
+    }
+    if (!replayed) break;
+    text = fit();
   }
+  if (!params.inCodemode && referenceTokenCount(text) > READ_TEXT_TOKENS) {
+    text = [
+      `Read batch incomplete: requested=${requested} groups=${groups.length} shown=0 errors=${groups.filter(group => group.error).length} omitted=${groups.length}. Detailed path diagnostics withheld for reply budget.`,
+      ...groups.map(group => `- request ${group.requestIndexes.map(index => index + 1).join(",")}: ${group.error ? compactReadFailure(group.error) : group.overflowHint ? "source oversized; use a narrower original selector if a complete line fits" : "omitted; retry the original path separately"}.`),
+    ].join("\n");
+  }
+  const errors = groups.filter(group => group.error).length;
   const details: BatchReadFileDetail[] = [];
   for (let index = 0; index < groups.length; index++) {
     const group = groups[index]!;
-    if (index >= shown) {
-      details.push(detailForGroup(group, "omitted", undefined, `aggregate ${formatBytes(maxBytes)} batch budget`));
+    if (!selected[index]) {
+      details.push(detailForGroup(group, "omitted", undefined, group.error ?? group.overflowHint ?? `aggregate ${formatBytes(maxBytes)} / ${READ_TEXT_TOKENS}-token batch budget`));
     } else if (group.error) {
       details.push(detailForGroup(group, "error", undefined, group.error));
     } else if (group.prepared?.authority) {
-      details.push(detailForGroup(group, "shown", commitPreparedRead(group.prepared, frontmatterExposureState)));
+      details.push(detailForGroup(group, "shown", commitPreparedRead(group.prepared, params.frontmatterExposureState)));
     } else if (group.prepared) {
-      details.push(detailForGroup(group, "shown_no_authority", commitPreparedRead(group.prepared, frontmatterExposureState), group.image ? "image/media inputs require single-file read" : "displayed output does not grant edit authority"));
+      details.push(detailForGroup(group, "shown_no_authority", commitPreparedRead(group.prepared, params.frontmatterExposureState), group.image ? "image/media inputs require single-file read" : "displayed output does not grant edit authority"));
     } else {
       details.push(detailForGroup(group, "shown_no_authority", undefined, group.image ? "image/media inputs require single-file read" : "displayed output does not grant edit authority"));
     }
   }
+  const shown = selected.filter(Boolean).length;
   const omitted = groups.length - shown;
-  return { text, files: details, counts: { requested, groups: groups.length, shown, errors, omitted }, complete: errors === 0 && omitted === 0 };
+  return { text, files: details, counts: { requested, groups: groups.length, shown, errors, omitted }, complete: errors === 0 && omitted === 0 && !groups.some(group => group.prepared?.full === false || group.prepared?.summarized === true || group.prepared?.complete === false) };
 }
 
-function publicBatchText(groups: PreparedBatchGroup[], shown: number, requested: number, errors: number): string {
-  const visible = groups.slice(0, shown).map(group => group.text);
-  const omitted = groups.slice(shown);
+function publicBatchText(groups: PreparedBatchGroup[], selected: boolean[], requested: number, errors: number): string {
+  const visible: string[] = [];
+  let offset = 0;
+  for (let index = 0; index < groups.length; index++) {
+    const group = groups[index]!;
+    group.textSpan = undefined;
+    if (!selected[index]) continue;
+    if (group.prepared?.tag && !group.prepared.raw) group.textSpan = { start: offset, end: offset + group.text.length, digest: createHash("sha256").update(group.text).digest("hex") };
+    visible.push(group.text);
+    offset += group.text.length + 2;
+  }
+  const omitted = groups.filter((_, index) => !selected[index]);
   if (errors || omitted.length) {
-    const lines = [`Read batch incomplete: requested=${requested} groups=${groups.length} shown=${shown} errors=${errors} omitted=${omitted.length}.`];
+    const lines = [`Read batch incomplete: requested=${requested} groups=${groups.length} shown=${visible.length} errors=${errors} omitted=${omitted.length}.`];
     if (omitted.length) {
       lines.push("Omitted groups — retry separately:");
-      for (const group of omitted) lines.push(`- ${boundedSelector(group.retrySelector)}`);
+      for (const group of omitted) lines.push(`- ${boundedSelector(group.retrySelector)}${group.error ? ` — Read failed: ${boundedReason(group.error)}` : group.overflowHint ? ` — ${group.overflowHint}` : ""}`);
     }
     visible.push(lines.join("\n"));
   }
   return visible.join("\n\n");
+}
+
+function compactReadFailure(reason: string): string {
+  if (/ENAMETOOLONG|name too long/i.test(reason)) return "failed: path too long; use a shorter path";
+  if (/file not found|ENOENT/i.test(reason)) return "failed: file not found; check the path";
+  if (/directory/i.test(reason)) return "failed: directory; use ls";
+  if (/selector/i.test(reason)) return "failed: invalid selector; use a documented selector";
+  return "failed; retry the original path separately for its diagnostic";
 }
 
 function detailForGroup(group: PreparedBatchGroup, status: BatchReadStatus, result?: ReadExactResult, reason?: string): BatchReadFileDetail {
@@ -473,8 +1128,18 @@ function detailForGroup(group: PreparedBatchGroup, status: BatchReadStatus, resu
     mergedRequestCount: group.requestIndexes.length,
     canonicalPath: group.preflight?.canonicalPath,
     path: result?.displayPath ?? group.preflight?.displayPath,
-    tag: status === "shown" ? result?.tag : undefined,
+    tag: (status === "shown" || (status === "shown_no_authority" && result?.raw)) ? result?.tag : undefined,
     intervals: status === "shown" ? result?.intervals : undefined,
+    digest: status === "shown" ? result?.digest : undefined,
+    blocks: status === "shown" ? result?.blocks : undefined,
+    raw: result ? result.raw : group.preflight?.target.raw,
+    full: result?.full ?? (group.preflight?.target.full ? false : undefined),
+    lineCount: result?.lineCount,
+    summarized: result?.summarized,
+    complete: result?.complete,
+    text: (status === "shown" || status === "shown_no_authority") ? result?.text : undefined,
+    rawText: (status === "shown" || status === "shown_no_authority") ? result?.rawText : undefined,
+    textSpan: status === "shown" ? group.textSpan : undefined,
     reason: reason ? boundedReason(reason) : undefined,
   };
 }
@@ -512,54 +1177,89 @@ function boundedReason(reason: unknown): string {
 const LARGE_RANGE_MAX_LINES = 240;
 const LARGE_RANGE_SCAN_BYTES = 32 * 1024 * 1024;
 
-async function renderUnsafeOrLargeRead(params: { absolutePath: string; display: string; target: ParsedReadPath; sizeBytes: number; reason: string; signal?: AbortSignal }): Promise<ReadExactResult> {
+async function renderUnsafeOrLargeRead(params: { absolutePath: string; display: string; target: ParsedReadPath; sizeBytes: number; reason: string; signal?: AbortSignal; inCodemode?: boolean }): Promise<ReadExactResult> {
   if (params.reason === "aborted") throw new Error("Read aborted before completion.");
+  if (params.target.raw && params.reason !== "large" && !params.inCodemode) throw new Error(`Raw extraction failed: ${boundedSelector(params.display)} could not be read safely (${params.reason}).`);
   if (params.reason === "extension" || params.reason === "binary") {
+    const err = `Read refused: ${params.display} looks like binary/media or non-text data. No edit hash was created.\nNext: use a purpose-built media/database/archive tool, or inspect a text export instead.`;
     return {
-      text: `Read refused: ${params.display} looks like binary/media or non-text data. No edit hash was created.\nNext: use a purpose-built media/database/archive tool, or inspect a text export instead.`,
+      text: err,
       displayPath: params.display,
+      ...(params.target.raw ? { raw: true } : {}),
+      complete: false,
+      refused: true,
+      error: err,
     };
   }
   if (params.reason !== "large") {
+    const err = `Read refused: could not safely read ${params.display}. No edit hash was created.\nNext: check the path and permissions, or use a narrower known text file.`;
     return {
-      text: `Read refused: could not safely read ${params.display}. No edit hash was created.\nNext: check the path and permissions, or use a narrower known text file.`,
+      text: err,
       displayPath: params.display,
+      ...(params.target.raw ? { raw: true } : {}),
+      complete: false,
+      refused: true,
+      error: err,
     };
   }
 
   if (params.target.selector?.split(",").some(chunk => isSectionSelectorChunk(chunk.trim()))) {
+    if (params.target.raw && !params.inCodemode) throw new Error("Raw extraction from this large file requires a bounded numeric range, not a Markdown section.");
+    const err = `Read refused: markdown section selectors for ${params.display} require a safely snapshotable live file. ${formatBytes(params.sizeBytes)} exceeds the hash-snapshot cap. No edit hash was created.\nNext: use a bounded numeric range for inspection, or narrow the file before editing.`;
     return {
-      text: `Read refused: markdown section selectors for ${params.display} require a safely snapshotable live file. ${formatBytes(params.sizeBytes)} exceeds the hash-snapshot cap. No edit hash was created.\nNext: use a bounded numeric range for inspection, or narrow the file before editing.`,
+      text: err,
       displayPath: params.display,
+      ...(params.target.raw ? { raw: true } : {}),
+      complete: false,
+      refused: true,
+      error: err,
     };
   }
 
   const sniff = await readTextSampleSafely(params.absolutePath, { maxFileBytes: Number.MAX_SAFE_INTEGER, sampleBytes: 8192, signal: params.signal });
   if (!sniff.ok && sniff.reason !== "large") {
+    if (params.target.raw && !params.inCodemode) throw new Error(`Raw extraction failed: ${boundedSelector(params.display)} does not look safely text-readable (${sniff.reason}).`);
+    const err = `Read refused: ${params.display} is ${formatBytes(params.sizeBytes)} and does not look safely text-readable (${sniff.reason}). No edit hash was created.`;
     return {
-      text: `Read refused: ${params.display} is ${formatBytes(params.sizeBytes)} and does not look safely text-readable (${sniff.reason}). No edit hash was created.`,
+      text: err,
       displayPath: params.display,
+      ...(params.target.raw ? { raw: true } : {}),
+      complete: false,
+      refused: true,
+      error: err,
     };
   }
   if (!params.target.selector) {
+    if (params.inCodemode) {
+      const err = `Read refused: ${boundedSelector(params.display)} (${formatBytes(params.sizeBytes)}) exceeds the ${formatBytes(CODEMODE_READ_MAX_BYTES)} codemode read ceiling. Request a bounded line range.`;
+      return {
+        text: err,
+        displayPath: params.display,
+        ...(params.target.raw ? { raw: true } : {}),
+        complete: false,
+        refused: true,
+        error: err,
+      };
+    }
+    if (params.target.raw) throw new Error(`Raw extraction is too large to return. Request a bounded range, e.g. ${boundedSelector(params.display)}:1..40:raw.`);
     return {
-      text: largeFileSummary(params.display, params.sizeBytes, params.target.raw),
+      text: largeFileSummary(params.display, params.sizeBytes),
       displayPath: params.display,
+      summarized: true,
+      complete: false,
     };
   }
-  const text = await renderLargeRangeNoTag(params.absolutePath, params.display, params.target.selector, params.target.raw, params.sizeBytes, params.signal);
-  return { text, displayPath: params.display };
+  const text = await renderLargeRangeNoTag(params.absolutePath, params.display, params.target.selector, params.target.raw, params.sizeBytes, params.signal, params.inCodemode);
+  const refused = text.startsWith("Read refused:");
+  return { text, ...(params.target.raw && !refused ? { rawText: text } : {}), displayPath: params.display, ...(params.target.raw ? { raw: true } : {}), complete: !refused, ...(refused ? { refused: true, error: text } : {}) };
 }
 
-function largeFileSummary(display: string, sizeBytes: number, raw: boolean): string {
-  if (raw) {
-    return `Read refused: raw whole-file read for ${display} is ${formatBytes(sizeBytes)}, above the ${formatBytes(DEFAULT_TAGGED_READ_BYTES)} snapshot cap. No edit hash was created.\nNext: use a bounded selector (e.g. ${display}:1-80:raw) for no-hash inspection.`;
-  }
-  return `[${display} · large file · no edit hash]\n${formatBytes(sizeBytes)} exceeds the ${formatBytes(DEFAULT_TAGGED_READ_BYTES)} hash-snapshot cap; whole-file decode was skipped to protect CPU/RAM.\nNext: use a bounded selector (e.g. ${display}:1-80) for no-hash inspection. Hash edit authority is disabled above this cap.`;
+function largeFileSummary(display: string, sizeBytes: number): string {
+  return `[${display} · large file · no edit hash]\n${formatBytes(sizeBytes)} exceeds the ${formatBytes(DEFAULT_TAGGED_READ_BYTES)} hash-snapshot cap; whole-file decode was skipped to protect CPU/RAM.\nNext: use a bounded selector (e.g. ${display}:1..80) for no-hash inspection. Hash edit authority is disabled above this cap.`;
 }
 
-async function renderLargeRangeNoTag(absolutePath: string, display: string, selector: string, raw: boolean, sizeBytes: number, signal?: AbortSignal): Promise<string> {
-  const intervals = parseBoundedLargeLineRanges(selector);
+async function renderLargeRangeNoTag(absolutePath: string, display: string, selector: string, raw: boolean, sizeBytes: number, signal?: AbortSignal, inCodemode = false): Promise<string> {
+  const intervals = parseBoundedLargeLineRanges(selector, inCodemode);
   const maxEnd = Math.max(...intervals.map(interval => interval.end));
   const minStart = Math.min(...intervals.map(interval => interval.start));
   const rows: { line: number; text: string }[] = [];
@@ -578,39 +1278,48 @@ async function renderLargeRangeNoTag(absolutePath: string, display: string, sele
         scanCapped = true;
         break;
       }
-      const parts = `${carry}${text}`.split("\n");
-      carry = parts.pop() ?? "";
-      for (const part of parts) {
+      carry += text;
+      let offset = 0;
+      // Keep a final CR buffered so a CRLF split across chunks stays intact.
+      for (const match of carry.matchAll(/\r\n|\r(?!$)|\n/g)) {
         currentLine++;
-        maybeCollectLargeLine(rows, currentLine, part.replace(/\r$/, ""), intervals);
+        const end = match.index! + match[0].length;
+        maybeCollectLargeLine(rows, currentLine, raw ? carry.slice(offset, end) : carry.slice(offset, match.index), intervals);
+        offset = end;
         if (currentLine >= maxEnd) break;
       }
+      carry = carry.slice(offset);
       if (currentLine >= maxEnd || scanCapped) break;
     }
     if (!scanCapped && currentLine < maxEnd && carry.length > 0) {
       currentLine++;
-      maybeCollectLargeLine(rows, currentLine, carry.replace(/\r$/, ""), intervals);
+      maybeCollectLargeLine(rows, currentLine, raw ? carry : carry.replace(/\r$/, ""), intervals);
     }
   } finally {
     stream.destroy();
   }
 
   if (scanCapped && currentLine < maxEnd) {
+    if (raw && !inCodemode) throw new Error(`Raw extraction stopped at the large-file scan limit. Request an earlier bounded range of ${boundedSelector(display)}.`);
     return `Read refused: ${display}:${selector} would require scanning beyond the ${formatBytes(LARGE_RANGE_SCAN_BYTES)} large-file range cap (${formatBytes(sizeBytes)} file). No edit hash was created.\nNext: choose an earlier bounded range or use grep with a narrow glob/path.`;
   }
   if (currentLine < minStart) {
+    if (raw && !inCodemode) throw new Error(`Raw extraction failed: line ${minStart} is beyond the end of ${boundedSelector(display)} (${currentLine} lines).`);
     return `Read refused: line ${minStart} is beyond end of file (${currentLine} lines scanned). No edit hash was created.`;
   }
 
-  const body = raw ? rows.map(row => row.text).join("\n") : renderLargeRows(rows);
-  if (Buffer.byteLength(body, "utf8") > DEFAULT_EXACT_BUDGET) {
-    return `Read refused: exact selector output for ${display} exceeds budget. Narrow the selector, e.g. ${display}:${intervals[0]?.start}-${Math.min(intervals[0]?.start ?? 1, intervals[0]?.end ?? 1)}.\nNo edit hash was created.`;
+  const body = raw ? rows.map(row => row.text).join("") : renderLargeRows(rows);
+  const rangeByteCap = inCodemode ? CODEMODE_READ_MAX_BYTES : DEFAULT_EXACT_BUDGET;
+  if (Buffer.byteLength(body, "utf8") > rangeByteCap) {
+    if (raw && !inCodemode) throw new Error(`Raw extraction is too large to return. Request a smaller range of ${boundedSelector(display)}.`);
+    const next = rows.find(row => row.text.trim() && selector !== `${row.line}-${row.line}` && selector !== `${row.line}..${row.line}` && Buffer.byteLength(row.text, "utf8") < DEFAULT_EXACT_BUDGET && referenceTokenCount(`${display}:${row.line}..${row.line}\n${row.line}:${row.text}`) <= READ_TEXT_TOKENS - 300);
+    return `Read refused: exact selector output for ${boundedSelector(display)} exceeds budget (${formatBytes(Buffer.byteLength(body, "utf8"))} > ${formatBytes(rangeByteCap)}). ${next ? `Narrow the selector, e.g. ${boundedSelector(`${display}:${next.line}..${next.line}`)}.` : "No smaller complete line can be verified within this range; try a different file or search target."}\nNo edit hash was created.`;
   }
-  if (raw) return `[${display} · raw range · no edit hash]\nWarning: this large-file range has no snapshot hash or edit authority; the whole file exceeds the snapshot cap.\n${body}`;
+  if (raw) return body;
   return `[${display} · range · no edit hash]\nLarge file ${formatBytes(sizeBytes)}; bounded range shown without edit authority.\n${body}\nNo edit hash was created. Use this for inspection only; edits require a fresh [path#HASH] from a safely snapshotable file.`;
 }
 
-function parseBoundedLargeLineRanges(selector: string): Interval[] {
+function parseBoundedLargeLineRanges(selector: string, inCodemode = false): Interval[] {
   const chunks = selector.split(",").map(chunk => chunk.trim()).filter(Boolean);
   if (!chunks.length) throw new Error("Read refused: empty line selector.");
   const intervals = chunks.map(chunk => {
@@ -627,7 +1336,8 @@ function parseBoundedLargeLineRanges(selector: string): Interval[] {
     return { start, end };
   });
   const total = intervals.reduce((sum, interval) => sum + interval.end - interval.start + 1, 0);
-  if (total > LARGE_RANGE_MAX_LINES) throw new Error(`Read refused: selector spans ${total} lines in a large file. Limit large-file inspection to ${LARGE_RANGE_MAX_LINES} lines or fewer.`);
+  const maxRangeLines = inCodemode ? 100_000 : LARGE_RANGE_MAX_LINES;
+  if (total > maxRangeLines) throw new Error(`Read refused: selector spans ${total} lines in a large file. Limit large-file inspection to ${maxRangeLines} lines or fewer.`);
   intervals.sort((a, b) => a.start - b.start);
   const merged: Interval[] = [];
   for (const interval of intervals) {
@@ -653,19 +1363,23 @@ function renderLargeRows(rows: { line: number; text: string }[]): string {
   return out.join("\n");
 }
 
-function defaultExactIntervals(lines: string[], normalized: string): Interval[] | undefined {
+function defaultExactIntervals(lines: string[], normalized: string, filePath = ""): Interval[] | undefined {
   if (lines.length === 0) return [];
-  const wouldRender = normalized.length + lines.length * 8;
-  if (lines.length <= DEFAULT_EXACT_LINES && wouldRender <= DEFAULT_EXACT_BUDGET) return [{ start: 1, end: lines.length }];
+  if (filePath && isLockfilePath(filePath)) return undefined;
+  const rawBytes = Buffer.byteLength(normalized, "utf8");
+  if (rawBytes / lines.length > MAX_AVG_CHARS_PER_LINE_FOR_BARE) return undefined;
+  if (lines.length <= DEFAULT_EXACT_LINES && rawBytes <= DEFAULT_EXACT_BUDGET) return [{ start: 1, end: lines.length }];
   return undefined;
 }
 
 function fallbackSummary(path: string, lines: string[]): string {
-  return `[${path} · summary · no edit hash]\n${lines.length} lines. Use exact selectors before editing.`;
+  return `[${path} · summary · no edit hash]\n${lines.length} lines. To edit, read the relevant numbered source unless you already have it.`;
 }
 
-function renderRaw(normalized: string, lines: string[], intervals: Interval[], ranged: boolean): string {
-  const warning = "Warning: line numbers are not shown; count from the stated start for line edits. No re-read required.";
-  if (!ranged) return `Raw full file lines 1-${lines.length}; full-file edit authority. ${warning}\n${normalized}`;
-  return intervals.map(interval => `Raw range lines ${interval.start}-${interval.end}; shown-range edit authority. ${warning}\n${lines.slice(interval.start - 1, interval.end).join("\n")}`).join("\n\n");
+function renderRaw(text: string, intervals: Interval[], ranged: boolean): string {
+  if (!ranged) return text;
+  const starts = [0];
+  for (const match of text.matchAll(/\r\n|\r|\n/g)) starts.push(match.index! + match[0].length);
+  // Slice original text, including each selected row's original terminator.
+  return intervals.map(interval => text.slice(starts[interval.start - 1], starts[interval.end] ?? text.length)).join("");
 }

@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: alehdezp
+decision_owner: apadron
 owns: "Historical universal Pi-native activation attempt superseded by ADR-0010"
 audience: contributor
 ---

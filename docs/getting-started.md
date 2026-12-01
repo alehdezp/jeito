@@ -1,87 +1,133 @@
 ---
-title: "Install jeito from Git or a checkout"
-description: "Supported aggregate and selected-extension installation paths, preparation order, updates, overlap safety, and codeweave-pi's specialized installer."
-tags: [jeito, installation, git, pi, setup]
+title: "Install jeito"
+description: "Two-track setup (jeito Core vs. Full Cofounder Stack), checkout preparation order, registration, host-owned prompt sections, and remaining public delivery requirements."
+tags: [jeito, installation, git, pi, setup, two-track]
 created: 2026-08-28
-updated: "2026-09-23 13Z"
+updated: "2026-12-01"
 status: pre-release
 owns: "jeito installation, update, and registration entry paths"
 audience: user
-related: [README.md, .agents/skills/jeito-setup/SKILL.md, extensions/codeweave-pi/docs/setup.md]
+related: [README.md, docs/recommendations.md, skills/jeito-setup/SKILL.md, extensions/codeweave-pi/docs/setup.md]
 ---
 
-# Install jeito from Git or a checkout
+# Install jeito
 
-jeito is distributed as a Git repository, not through npm. npm prepares dependencies and extension-owned runtimes; Pi registers the prepared package. A failed preparation must never be followed by registration.
+`jeito` is developed as a Git repository. Packages remain `"private": true` on npm, and a public immutable-ref Git release has not yet been proved (see the [publication register](publication-readiness.md)). npm prepares dependencies and extension-owned runtimes; Pi registers the prepared package. A failed preparation must never be followed by registration.
 
 ## Requirements
 
-- Node.js 22.19 or newer
+- Node.js `22.19+` within `22.x`, or `24+` (Node 23 lacks SQLite APIs required by Codeweave)
 - npm
-- Pi compatible with the root peer dependency in [`package.json`](../package.json)
+- Pi `>=1.5.0` / `1.6+` recommended for full V5 `codemode` and native runtime support (minimum peer floor is declared in [`package.json`](../package.json))
 - Git
-- Additional platform or credential requirements named by the selected extension README
+- Additional platform or credential requirements named by any selected extension README
 
-codeweave-pi currently supports only Darwin ARM64 and Linux ARM64 and has a larger first-install runtime/model footprint; read its [package entrypoint](../extensions/codeweave-pi/README.md) before selecting it.
+`codeweave-pi` ships prebuilt, path-scrubbed native `pi-nav` binaries for **macOS Apple Silicon (`darwin-arm64`)**; read its [package entrypoint](../extensions/codeweave-pi/README.md) before selecting it. On Intel macOS (`darwin-x64`) or Linux (`linux-arm64` / `linux-x64`), `npm install --omit=dev` succeeds cleanly and prints the one-line local Rust build command (`cargo` prerequisite): `npm --prefix extensions/codeweave-pi run pi-nav:build`. Its runtime dependencies are minimal (`diff`, `js-tiktoken`, `yaml`) — local BM25F `docs_search` works out of the box with zero API keys and no mandatory local GGUF model downloads.
 
-## Install the complete suite from an immutable Git ref
+## One-Prompt Agent Setup on macOS
 
-Use this only after the repository identity and a release ref are published:
+If you already use Pi, Claude Code, or Codex, paste this prompt so your agent executes the full macOS install and verification flow safely:
 
-```bash
-pi install git:github.com/<owner>/<repository>@<immutable-tag-or-commit>
+```text
+Clone https://github.com/alehdezp/jeito into ~/src/jeito (or git pull if present), run `npm install --omit=dev`, back up `~/.pi/agent/settings.json` and ensure `"codemode": { "mode": "on" }` is set, register the checkout with `pi install "$PWD"` (checking `pi list` for duplicate extension owners first), run `node scripts/jeito-doctor.mjs`, and preview any optional `SYSTEM.md` / `APPEND_SYSTEM.md` / `tool.yaml` updates via `/skill:jeito-setup` before applying them.
 ```
 
-Pi owns the managed clone and npm preparation for a Git source. Restart Pi after installation, then run `/skill:jeito-setup` for optional host-owned defaults and extension-specific onboarding.
+## Choose your track
 
-## Install the complete suite from an editable checkout
+### Track 1 — `jeito` Core (zero third-party packages)
 
-**Not a first-run path today:** a bare clone lacks codeweave-pi's production Core payload, so root npm preparation can fail. To experiment without it, use the single-extension example below. Keep this full-suite command for a publisher-prepared checkout once the [Core delivery gap](publication-readiness.md#18-codeweave-pi-core-payload-delivery) is closed.
+Works on stock Pi (`>=1.5.0` / `1.6+`) with **any** configured provider and **zero** third-party packages required. Installing the suite registers the first-party harness (`codeweave-pi`, `shell` + `codemode`, `tooltap`, `websift`, `guidepin`, `draft-lift`, `stall-guard`, `blocklist`, and `fff-search`) with zero-key local BM25F `docs_search`, structural `refs`, hash-authorized `edit`, and cache-safe `tooltap`.
+
+From a prepared checkout:
 
 ```bash
-git clone git@github.com:alehdezp/jeito.git jeito
-cd jeito
-npm install --omit=dev
-pi install "$PWD"
+cd /absolute/path/to/jeito &&
+npm install --omit=dev &&
+  pi install "$PWD" &&
+  npm run doctor
 ```
 
-Keep the checkout at the registered path. After changing refs or pulling source, rerun npm preparation and restart Pi.
+Enable Pi's built-in `codemode` runtime in `~/.pi/agent/settings.json` (stock Pi ships with `codemode` disabled by default):
 
-### Try one extension without preparing codeweave-pi
+```json
+{
+  "codemode": { "mode": "on" }
+}
+```
 
-With access to `git@github.com:alehdezp/jeito.git`, you can clone the suite and prepare only websift. This is a local-path registration, not an npm publication or a proven public Git install; do not run the root aggregate installation just to try a web tool. The remote and release ref have not yet been verified from a clean machine.
+Do not also register a contained extension alongside the aggregate. After preparation and registration succeed, restart Pi and run `/skill:jeito-setup` to verify ownership and optionally seed host defaults (`~/.pi/agent/SYSTEM.md`, `~/.pi/agent/APPEND_SYSTEM.md`, and `~/.pi/agent/tool.yaml`). In Track 1 (`jeito` Core), `config/tool.yaml`'s optional `compress` and `subagent` entries are harmlessly ignored by `tooltap` when those Track 2 packages are not installed, and `codemode` dynamically hides `ego.*` browser cards when `ego-browser` is not installed.
+
+### Track 2 — Recommended Mac Power Kit (Full Cofounder Stack)
+
+Builds on Track 1 by layering independent companion packages and tools curated in [Third-party recommendations](recommendations.md) — `billion-context` for long-session context compression/hygiene, **`ego-browser`** for live Chromium `ego.run` / `page.audit()` / `visualDiff` / `captureStrip` QA (auto-detected with zero nerf when installed), `@monotykamary/pi-retry` for transient-error backoff, `pi-cache-optimizer` and `pi-context-view` for cache/context visibility, an orchestration host (T3 Code desktop or `npm:pi-herdr-agents`), optional `OPENROUTER_API_KEY` for fast `s1.{filter,rank,bool}` triage, and the zero-context `google/elephant-goldfish-model` (`egm`) review skill. `jeito` never auto-installs or vendors these; install only the companions you want.
+
+To preview or install the curated companion stack in one opt-in step (preview-only `--dry-run` by default; also configures `billion-context.json` with `pi.subagents.enabled = false` when `pi-herdr-agents` is included so overlapping subagent warnings never fire):
 
 ```bash
-git clone git@github.com:alehdezp/jeito.git jeito
-cd jeito
+node scripts/setup-companion-stack.mjs                 # preview only (--dry-run default)
+node scripts/setup-companion-stack.mjs --apply         # install companions, egm-* skills & starter model-routing
+node scripts/setup-companion-stack.mjs --apply --with-themes --no-herdr
+```
+
+#### Upgrade-safe `~/.pi/agent/SYSTEM.md`, `APPEND_SYSTEM.md`, and `tool.yaml` customization
+
+[`config/SYSTEM.md`](../config/SYSTEM.md), [`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md), and [`config/tool.yaml`](../config/tool.yaml) are versioned, opinionated suite defaults, while active files under `~/.pi/agent/` remain host-owned:
+
+- `config/APPEND_SYSTEM.md` structures upstream guidance with `<!-- section: <id> -->` markers so future `jeito` updates can be diffed cleanly against your host file.
+- Add your own provider/model preferences and companion overlays in `<!-- section: user:* -->` or `<!-- section: kit:* -->` blocks (modeled on [`config/user-sections.example.md`](../config/user-sections.example.md)) rather than editing maintainer defaults directly — both `user:*` and `kit:*` blocks stay intact across upstream `jeito` updates for **both** `SYSTEM.md` and `APPEND_SYSTEM.md`.
+- Inspect or edit active sections and drift against shipped defaults at any time with `/prompt status`, `/prompt diff`, and `/prompt edit`.
+- Long-term zero-loss update command from your checkout:
+  ```bash
+  git pull && npm install --omit=dev && node scripts/activate-live.mjs --apply --reconcile-append-system
+  ```
+  (`activate-live.mjs` runs `--dry-run` by default if `--apply` is omitted, creates SHA-256 timestamped backups before mutating host files, and preserves all `user:*` and `kit:*` blocks.)
+- Only `/skill:jeito-setup` (or explicit `activate-live.mjs --apply`) proposes seeding or updating `~/.pi/agent/SYSTEM.md`, `~/.pi/agent/APPEND_SYSTEM.md`, or `~/.pi/agent/tool.yaml`, always after preview, timestamped backup, and explicit confirmation. Standalone extensions never apply them.
+
+## Start with one extension
+
+With access to a `jeito` checkout, you can prepare a single workspace — for example, Websift alone:
+
+```bash
+cd /absolute/path/to/jeito &&
 npm install --omit=dev --workspace @alehdezp/websift --include-workspace-root=false &&
   pi install "$PWD/extensions/websift"
 ```
 
-Restart Pi and run `/web-doctor` to see which optional providers and extractors are available; do not paste credentials into chat. The [websift README](../extensions/websift/README.md#installation-and-first-use) explains the prerequisites, possible charges, and `/web-setup`. npm must succeed before Pi registration; installing only this workspace avoids codeweave-pi's model/Core preparation. To try a different extension, follow its own README with its exact workspace name. Do not also register the aggregate.
+Restart Pi and run `/web-doctor` to see which optional providers and extractors are available. The [Websift README](../extensions/websift/README.md#installation-and-first-use) explains prerequisites, possible charges, and `/web-setup`. Do not paste credentials into chat.
+
+Keep the checkout at the registered path. Remove this registration with `pi remove /absolute/path/to/jeito/extensions/websift`; the checkout remains yours.
 
 ## Install one extension from a checkout
 
-Pi Git sources cannot target a monorepo subdirectory, so a standalone extension must be installed from a local checkout. guidepin is the exception: its resources load only with the complete jeito suite.
+Pi Git sources cannot target a monorepo subdirectory, so a standalone extension must be installed from a local checkout. `guidepin` is the exception: its resources load only with the complete `jeito` suite.
 
 ```bash
-cd /absolute/path/to/jeito
+cd /absolute/path/to/jeito &&
 npm install --omit=dev \
   --workspace <exact-package-name> \
-  --include-workspace-root=false
-pi install "$PWD/extensions/<directory>"
+  --include-workspace-root=false &&
+  pi install "$PWD/extensions/<directory>"
 ```
 
 Use the extension README for its exact package name, requirements, and verification command. Do not register the aggregate and a contained extension together: duplicate tool or command names can prevent Pi from loading either copy.
 
-### codeweave-pi's prepared-checkout installer
+### `codeweave-pi`'s prepared-checkout installer
+
+Two entrypoints, one verifier. From the monorepo root (this alias exists only there):
 
 ```bash
-cd /absolute/path/to/jeito
+cd /absolute/path/to/jeito &&
 npm run install:codeweave-pi
 ```
 
-This command verifies the publisher-prepared Core assets, prepares QMD dependencies/models, and registers only after success. Only Graphify has optional Python provisioning; CRG is retired. The current development checkout lacks the production Core payload: a bare clone is not yet a proven turnkey installation, and the verifier does not download or build that payload. Continue with [`extensions/codeweave-pi/docs/setup.md`](../extensions/codeweave-pi/docs/setup.md); the unresolved delivery boundary is recorded in the [publication register](publication-readiness.md#18-codeweave-pi-core-payload-delivery).
+From a prepared standalone extension root:
+
+```bash
+cd /absolute/path/to/jeito-codeweave-pi &&
+node scripts/install-from-checkout.mjs
+```
+
+Both paths verify the Core payload before running `pi install`; do not run registration a second time. Continue with [`extensions/codeweave-pi/docs/setup.md`](../extensions/codeweave-pi/docs/setup.md); remaining native-artifact and release boundaries are tracked in the [publication register](publication-readiness.md#18-codeweave-pi-core-payload-delivery).
 
 ## Project-local registration
 
@@ -93,10 +139,10 @@ pi install /absolute/path/to/prepared/package -l --approve
 
 This writes the consumer project's `.pi/settings.json`; it does not replace npm preparation.
 
-## Shipped full-harness defaults
+## Future immutable-ref Git distribution
 
-[`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md) and [`config/tool.yaml`](../config/tool.yaml) are versioned, opinionated defaults. Active files under `~/.pi/agent/` remain host-owned. Only `/skill:jeito-setup` may propose applying them, and it must preview, back up, confirm, and report each change. Standalone extensions never apply them.
+The [publication register](publication-readiness.md) owns the remaining public acquisition and lifecycle proofs. Once an immutable ref is published and verified, Pi can own the managed clone and npm preparation. No placeholder release command is a working public installation path today.
 
 ## Update, remove, or recover
 
-Use an immutable ref for reproducible managed installs. For an editable checkout, fetch and check out the intended ref, rerun npm preparation, and restart Pi. Use `/skill:jeito-setup` for overlap checks, package removal, and recovery; extension-specific setup stays with the extension's own README or setup skill.
+Keep editable development source separate from immutable installed packages. For `codeweave-pi`, stage and verify the new immutable directory without touching the current owner, then switch the sole effective owner, restart affected consumers, and retain the old directory for rollback — the full procedure lives in [`extensions/codeweave-pi/docs/setup.md`](../extensions/codeweave-pi/docs/setup.md), and `/skill:jeito-setup` owns ownership discovery, approval, and the registration transaction. A pinned Git ref is not immutable on-disk isolation: Pi-managed Git updates reset, clean, and reinstall dependencies in one host/repository-keyed directory. Use `/skill:jeito-setup` for overlap checks, package removal, and recovery; extension-specific setup stays with the extension's own README or setup skill.

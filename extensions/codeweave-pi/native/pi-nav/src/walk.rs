@@ -42,6 +42,10 @@ impl Visibility {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EffectiveFilterPolicy {
@@ -50,6 +54,8 @@ pub(crate) struct EffectiveFilterPolicy {
     pub path: Option<PathBuf>,
     pub custom_override: bool,
     pub excluded: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub scope_excluded: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -261,7 +267,176 @@ pub(crate) fn walk_corpus(
         return Err("corpus walk requires canonical whole-root project scope".into());
     }
     let compiled = Arc::new(CompiledCorpus::compile(root, policy)?);
-    walk_inner(scope, options, Some((compiled, CorpusPass::Main)))
+    walk_inner(scope, options, Some((compiled, CorpusPass::Main)), None, None, &[])
+}
+
+/// Whole-root `Visibility::All` corpus walk: disables configurable ignores
+/// (`.gitignore`, `.pi/navigation/ignore`, `BUILTIN_IGNORED_DIRS`) while still
+/// strictly enforcing owning-project boundaries and `.pi-navigation.json`
+/// `scope.exclude` (`policy.excluded_prefixes`).
+pub(crate) fn walk_all_corpus(
+    scope: &Path,
+    options: &WalkOptions,
+    policy: &CorpusPolicy,
+) -> Result<WalkResult, String> {
+    let root = options
+        .policy_root
+        .as_deref()
+        .ok_or("corpus walk requires an admitted root")?;
+    if !root.is_absolute()
+        || root.canonicalize().map_err(|error| error.to_string())? != root
+        || scope != root
+        || !root.is_dir()
+        || options.visibility != Visibility::All
+    {
+        return Err("all-visibility corpus walk requires canonical whole-root scope".into());
+    }
+    let compiled = CompiledCorpus::compile(root, policy)?;
+    let hard = (!compiled.excluded.is_empty()).then_some(compiled.excluded.as_slice());
+    walk_inner(scope, options, None, hard, None, &[])
+}
+
+/// Keep the owner as traversal and policy root. Branch pruning is applied to
+/// every pass, so ancestor rules, nested Git rules and rescues retain their
+/// whole-root meaning without visiting unrelated subtrees.
+fn validate_scoped_dir(root: &Path, scope: &Path) -> Result<(), String> {
+    if !scope.is_absolute() || !scope.starts_with(root) || scope == root {
+        return Err("scoped census requires proper owner-relative directories".into());
+    }
+    let mut current = root.to_path_buf();
+    for component in scope.strip_prefix(root).map_err(|error| error.to_string())?.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err("invalid scoped census path".into());
+        }
+        current.push(component);
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| error.to_string())?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || current.file_name().is_some_and(|name| name == ".git")
+            || is_generated_navigation_path(&current, root)
+            || current.join(".git").exists()
+            || current.join(".pi-navigation.json").is_file()
+        {
+            return Err("scoped census directory is unsafe or belongs to another project".into());
+        }
+    }
+    if scope.canonicalize().map_err(|error| error.to_string())? != *scope {
+        return Err("scoped census rejects directory aliases".into());
+    }
+    Ok(())
+}
+
+/// Check whether an explicitly requested subdirectory under `root` (e.g.
+/// `frontend/dist/assets` or `.cache/web`) is itself suppressed by `.gitignore`
+/// or `BUILTIN_IGNORED_DIRS` while NOT hard-excluded by `scope.exclude` or
+/// unsafe/independent-project boundaries.
+pub(crate) fn is_explicit_ignored_dir_target(
+    root: &Path,
+    scope: &Path,
+    policy: &CorpusPolicy,
+) -> Result<bool, String> {
+    if root.canonicalize().map_err(|error| error.to_string())? != root {
+        return Err("scoped census requires a canonical admitted root".into());
+    }
+    if scope == root {
+        return Ok(false);
+    }
+    validate_scoped_dir(root, scope)?;
+    let compiled = CompiledCorpus::compile(root, policy)?;
+    if compiled.excluded.iter().any(|prefix| scope.starts_with(prefix)) {
+        return Ok(false);
+    }
+    // Check if any component along `root -> scope` hits BUILTIN_IGNORED_DIRS or `.gitignore`.
+    let mut gi_builder = GitignoreBuilder::new(root);
+    let mut current = root.to_path_buf();
+    let root_gi = root.join(".gitignore");
+    if root_gi.is_file() {
+        let _ = gi_builder.add(&root_gi);
+    }
+    let info_exclude = root.join(".git/info/exclude");
+    if info_exclude.is_file() {
+        let _ = gi_builder.add(&info_exclude);
+    }
+    let rel = scope.strip_prefix(root).map_err(|error| error.to_string())?;
+    let mut hit_builtin = false;
+    let mut ancestors = Vec::new();
+    for component in rel.components() {
+        if let std::path::Component::Normal(name) = component {
+            if name
+                .to_str()
+                .is_some_and(|s| BUILTIN_IGNORED_DIRS.contains(&s))
+            {
+                hit_builtin = true;
+            }
+            current.push(name);
+            ancestors.push(current.clone());
+            let nested_gi = current.join(".gitignore");
+            if nested_gi.is_file() && current != scope {
+                let _ = gi_builder.add(&nested_gi);
+            }
+        }
+    }
+    if hit_builtin {
+        return Ok(true);
+    }
+    if let Ok(gi) = gi_builder.build() {
+        for anc in &ancestors {
+            if gi.matched_path_or_any_parents(anc, true).is_ignore() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Walk an explicitly requested gitignored/built-in-ignored subdirectory
+/// (`frontend/dist/assets`, `.cache/web`) while preserving safety boundaries
+/// (no `.git`, no symlinks, no independent subprojects, respects `scope.exclude`).
+pub(crate) fn walk_explicit_ignored_dir(
+    root: &Path,
+    scope: &Path,
+    options: &WalkOptions,
+    policy: &CorpusPolicy,
+) -> Result<WalkResult, String> {
+    if options.policy_root.as_deref() != Some(root)
+        || root.canonicalize().map_err(|error| error.to_string())? != root
+    {
+        return Err("scoped census requires a canonical admitted root".into());
+    }
+    validate_scoped_dir(root, scope)?;
+    let compiled = CompiledCorpus::compile(root, policy)?;
+    let all_opts = WalkOptions {
+        visibility: Visibility::All,
+        policy_root: options.policy_root.clone(),
+        min_depth: options.min_depth,
+        max_depth: options.max_depth,
+        patterns: options.patterns.clone(),
+        deadline: options.deadline,
+        cancelled: options.cancelled.clone(),
+        candidate_cap: options.candidate_cap,
+    };
+    let scopes = [scope.to_path_buf()];
+    let hard = (!compiled.excluded.is_empty()).then_some(compiled.excluded.as_slice());
+    walk_inner(root, &all_opts, None, hard, Some(&scopes), &[])
+}
+
+/// Keep the owner as traversal and policy root. Branch pruning is applied to
+/// every pass, so ancestor rules, nested Git rules and rescues retain their
+/// whole-root meaning without visiting unrelated subtrees.
+pub(crate) fn walk_scoped_census(root: &Path, scopes: &[PathBuf], options: &WalkOptions, policy: &CorpusPolicy) -> Result<WalkResult, String> {
+    if options.policy_root.as_deref() != Some(root) || root.canonicalize().map_err(|error| error.to_string())? != root || scopes.is_empty() {
+        return Err("scoped census requires a canonical admitted root and nonempty scopes".into());
+    }
+    for scope in scopes {
+        validate_scoped_dir(root, scope)?;
+    }
+    let compiled = Arc::new(CompiledCorpus::compile(root, policy)?);
+    if options.visibility == Visibility::All {
+        let hard = (!compiled.excluded.is_empty()).then_some(compiled.excluded.as_slice());
+        walk_inner(root, options, None, hard, Some(scopes), &[])
+    } else {
+        walk_inner(root, options, Some((compiled, CorpusPass::Main)), None, Some(scopes), &[])
+    }
 }
 
 fn is_generated_navigation_path(path: &Path, root: &Path) -> bool {
@@ -279,8 +454,8 @@ fn is_generated_navigation_path(path: &Path, root: &Path) -> bool {
 }
 
 pub(crate) fn builder(scope: &Path, visibility: Visibility) -> WalkBuilder {
-    builder_with_policy(scope, visibility, None, None)
-        .map_or_else(|_| WalkBuilder::new(scope), |(builder, _, _)| builder)
+    builder_with_policy(scope, visibility, None, None, None, None, &[])
+        .map_or_else(|_| WalkBuilder::new(scope), |(builder, _, _, _)| builder)
 }
 
 fn project_root(scope: &Path) -> Option<PathBuf> {
@@ -357,7 +532,10 @@ fn builder_with_policy(
     visibility: Visibility,
     admitted_root: Option<&Path>,
     corpus: Option<&(Arc<CompiledCorpus>, CorpusPass)>,
-) -> Result<(WalkBuilder, EffectiveFilterPolicy, Arc<AtomicUsize>), String> {
+    hard_excluded: Option<&[PathBuf]>,
+    scopes: Option<&[PathBuf]>,
+    extra_ignored_dirs: &'static [&'static str],
+) -> Result<(WalkBuilder, EffectiveFilterPolicy, Arc<AtomicUsize>, Arc<AtomicUsize>), String> {
     let root = scope.canonicalize().unwrap_or_else(|_| scope.to_path_buf());
     if admitted_root.is_some_and(|boundary| !root.starts_with(boundary)) {
         return Err("walk scope is outside the admitted corpus".into());
@@ -405,30 +583,45 @@ fn builder_with_policy(
 
     let excluded = Arc::new(AtomicUsize::new(0));
     let excluded_for_filter = Arc::clone(&excluded);
+    let scope_excluded = Arc::new(AtomicUsize::new(0));
+    let scope_excluded_for_filter = Arc::clone(&scope_excluded);
     let custom_matcher = custom.as_ref().map(|custom| custom.matcher.clone());
     let project_visibility = visibility == Visibility::Project;
     let safety_root = root.clone();
     let bounded_corpus = admitted_root.is_some();
     let corpus = corpus.cloned();
+    let hard_excluded = hard_excluded.map(|values| values.to_vec());
+    let scopes = scopes.map(|values| values.to_vec());
+    let has_followed_symlink_dir = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_followed_symlink_dir_filter = Arc::clone(&has_followed_symlink_dir);
     builder.filter_entry(move |entry| {
-        if (corpus.is_some() && entry.path() == safety_root)
-            || (corpus.is_none()
-                && entry
-                    .path()
-                    .canonicalize()
-                    .is_ok_and(|path| path == safety_root))
-        {
+        // In scoped all-visibility walks even canonicalization must follow the
+        // lexical branch check; unrelated aliases/directories are not targets.
+        if scopes.as_ref().is_some_and(|scopes| {
+            !scopes.iter().any(|scope| {
+                scope.starts_with(entry.path()) || entry.path().starts_with(scope)
+            })
+        }) {
+            return false;
+        }
+        if entry.path() == safety_root {
             return true;
         }
-        if std::fs::symlink_metadata(entry.path())
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return corpus.is_none();
+        let is_symlink = entry.path_is_symlink();
+        if is_symlink {
+            if corpus.is_some() {
+                return false;
+            }
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                has_followed_symlink_dir_filter.store(true, Ordering::Relaxed);
+            }
+            return true;
         }
-        if entry
-            .path()
-            .canonicalize()
-            .is_ok_and(|path| !path.starts_with(&safety_root))
+        if has_followed_symlink_dir_filter.load(Ordering::Relaxed)
+            && entry
+                .path()
+                .canonicalize()
+                .is_ok_and(|path| !path.starts_with(&safety_root))
         {
             excluded_for_filter.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -450,6 +643,15 @@ fn builder_with_policy(
             excluded_for_filter.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        if hard_excluded.as_ref().is_some_and(|prefixes| {
+            prefixes
+                .iter()
+                .any(|prefix| entry.path().starts_with(prefix))
+        }) {
+            excluded_for_filter.fetch_add(1, Ordering::Relaxed);
+            scope_excluded_for_filter.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if let Some((policy, pass)) = &corpus {
             let hard = policy
                 .excluded
@@ -466,9 +668,11 @@ fn builder_with_policy(
         // Built-in blacklist floor: custom `!` allows re-include these
         // trees through the rescue pass, not here — pruning the directory
         // keeps the main walk cheap.
+        let entry_name = entry.file_name().to_string_lossy();
         if project_visibility
             && is_dir
-            && BUILTIN_IGNORED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+            && (BUILTIN_IGNORED_DIRS.contains(&entry_name.as_ref())
+                || extra_ignored_dirs.contains(&entry_name.as_ref()))
         {
             excluded_for_filter.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -490,6 +694,7 @@ fn builder_with_policy(
             path: None,
             custom_override: false,
             excluded: 0,
+            scope_excluded: 0,
         },
         (Visibility::Project, Some(custom), _) => EffectiveFilterPolicy {
             visibility: "project",
@@ -497,6 +702,7 @@ fn builder_with_policy(
             path: Some(custom.path),
             custom_override: true,
             excluded: 0,
+            scope_excluded: 0,
         },
         (Visibility::Project, None, Some(root)) => EffectiveFilterPolicy {
             visibility: "project",
@@ -504,6 +710,7 @@ fn builder_with_policy(
             path: Some(root),
             custom_override: false,
             excluded: 0,
+            scope_excluded: 0,
         },
         (Visibility::Project, None, None) => EffectiveFilterPolicy {
             visibility: "project",
@@ -511,19 +718,67 @@ fn builder_with_policy(
             path: None,
             custom_override: false,
             excluded: 0,
+            scope_excluded: 0,
         },
     };
-    Ok((builder, policy, excluded))
+    Ok((builder, policy, excluded, scope_excluded))
 }
 
 pub(crate) fn walk(scope: &Path, options: &WalkOptions) -> Result<WalkResult, String> {
-    walk_inner(scope, options, None)
+    walk_inner(scope, options, None, None, None, &[])
 }
 
+pub(crate) fn walk_with_hard_excludes(
+    scope: &Path,
+    options: &WalkOptions,
+    hard_excluded: &[PathBuf],
+) -> Result<WalkResult, String> {
+    if hard_excluded.is_empty() {
+        return walk_inner(scope, options, None, None, None, &[]);
+    }
+    let canonical_scope = scope
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve scope {}: {error}", scope.display()))?;
+    if hard_excluded
+        .iter()
+        .any(|prefix| canonical_scope.starts_with(prefix))
+    {
+        return Ok(WalkResult {
+            entries: Vec::new(),
+            diagnostics: Vec::new(),
+            complete: true,
+            reason: None,
+            visited: 0,
+            policy: EffectiveFilterPolicy {
+                visibility: match options.visibility {
+                    Visibility::Project => "project",
+                    Visibility::All => "all",
+                },
+                source: "none",
+                path: None,
+                custom_override: false,
+                excluded: 1,
+                scope_excluded: 1,
+            },
+        });
+    }
+    walk_inner(scope, options, None, Some(hard_excluded), None, &[])
+}
+
+pub(crate) fn walk_with_extra_ignored(
+    scope: &Path,
+    options: &WalkOptions,
+    extra_ignored_dirs: &'static [&'static str],
+) -> Result<WalkResult, String> {
+    walk_inner(scope, options, None, None, None, extra_ignored_dirs)
+}
 fn walk_inner(
     scope: &Path,
     options: &WalkOptions,
     corpus: Option<(Arc<CompiledCorpus>, CorpusPass)>,
+    hard_excluded: Option<&[PathBuf]>,
+    scopes: Option<&[PathBuf]>,
+    extra_ignored_dirs: &'static [&'static str],
 ) -> Result<WalkResult, String> {
     let canonical_scope = scope
         .canonicalize()
@@ -535,11 +790,14 @@ fn walk_inner(
         .transpose()
         .map_err(|error| format!("cannot resolve corpus root: {error}"))?;
     let (includes, excludes) = compile_patterns(&options.patterns)?;
-    let (mut walker, mut policy, policy_excluded) = builder_with_policy(
+    let (mut walker, mut policy, policy_excluded, policy_scope_excluded) = builder_with_policy(
         &canonical_scope,
         options.visibility,
         admitted_root.as_deref(),
         corpus.as_ref(),
+        hard_excluded,
+        scopes,
+        extra_ignored_dirs,
     )?;
     walker.max_depth(options.max_depth);
 
@@ -560,7 +818,7 @@ fn walk_inner(
         return Ok(result);
     }
 
-    for item in walker.build() {
+    let mut visit = |item: Result<ignore::DirEntry, ignore::Error>| {
         if options
             .cancelled
             .as_ref()
@@ -568,7 +826,7 @@ fn walk_inner(
         {
             result.complete = false;
             result.reason = Some(StopReason::Cancelled);
-            break;
+            return ignore::WalkState::Quit;
         }
         if options
             .deadline
@@ -576,7 +834,7 @@ fn walk_inner(
         {
             result.complete = false;
             result.reason = Some(StopReason::Deadline);
-            break;
+            return ignore::WalkState::Quit;
         }
         let entry = match item {
             Ok(entry) => entry,
@@ -584,7 +842,7 @@ fn walk_inner(
                 result.complete = false;
                 result.reason.get_or_insert(StopReason::Error);
                 result.diagnostics.push(error.to_string());
-                continue;
+                return ignore::WalkState::Continue;
             }
         };
         result.visited += 1;
@@ -598,19 +856,27 @@ fn walk_inner(
         {
             result.complete = false;
             result.reason = Some(StopReason::CandidateCap);
-            break;
+            return ignore::WalkState::Quit;
         }
         let depth = entry.depth();
         if depth < options.min_depth || depth == 0 {
-            continue;
+            return ignore::WalkState::Continue;
         }
         let path = entry.path();
         let relative = path.strip_prefix(&canonical_scope).unwrap_or(path);
         if !matches_patterns(relative, includes.as_ref(), excludes.as_ref()) {
-            continue;
+            return ignore::WalkState::Continue;
         }
 
-        let metadata = match std::fs::symlink_metadata(path) {
+        let metadata = if entry.path_is_symlink() {
+            std::fs::symlink_metadata(path)
+        } else {
+            entry
+                .metadata()
+                .map_err(|error| std::io::Error::other(error.to_string()))
+                .or_else(|_| std::fs::symlink_metadata(path))
+        };
+        let metadata = match metadata {
             Ok(metadata) => metadata,
             Err(error) => {
                 result.complete = false;
@@ -618,7 +884,7 @@ fn walk_inner(
                 result
                     .diagnostics
                     .push(format!("{}: {error}", relative.display()));
-                continue;
+                return ignore::WalkState::Continue;
             }
         };
         let kind = if metadata.file_type().is_symlink() {
@@ -636,14 +902,14 @@ fn walk_inner(
         } else if metadata.is_file() {
             EntryKind::File
         } else {
-            continue;
+            return ignore::WalkState::Continue;
         };
         // Rescue directories stay traversable but are not themselves re-admitted
         // unless the originating layer's final rule includes them.
         if corpus.as_ref().is_some_and(|(policy, pass)| {
             *pass != CorpusPass::Main && !policy.allows(path, kind == EntryKind::Directory, *pass)
         }) {
-            continue;
+            return ignore::WalkState::Continue;
         }
         let size = if kind == EntryKind::File {
             metadata.len()
@@ -667,7 +933,23 @@ fn walk_inner(
         {
             result.complete = false;
             result.reason = Some(StopReason::CandidateCap);
-            break;
+            return ignore::WalkState::Quit;
+        }
+        ignore::WalkState::Continue
+    };
+    if scopes.is_some() {
+        // The sequential iterator stats/opens directories before filter_entry.
+        // Reuse ignore's early-filtering worker path without adding parallelism
+        // or rebuilding owner-root Git inheritance and rescue semantics.
+        let visit = std::sync::Mutex::new(visit);
+        walker.threads(1).build_parallel().run(|| {
+            Box::new(|item| visit.lock().expect("scoped census visitor poisoned")(item))
+        });
+    } else {
+        for item in walker.build() {
+            if visit(item) == ignore::WalkState::Quit {
+                break;
+            }
         }
     }
 
@@ -706,6 +988,9 @@ fn walk_inner(
                         ..WalkOptions::default()
                     },
                     Some((Arc::clone(compiled), next)),
+                    hard_excluded,
+                    scopes,
+                    extra_ignored_dirs,
                 )?;
                 append_rescue(
                     &mut result,
@@ -744,6 +1029,7 @@ fn walk_inner(
         .entries
         .sort_by(|left, right| left.path.cmp(&right.path));
     policy.excluded = policy_excluded.load(Ordering::Relaxed);
+    policy.scope_excluded = policy_scope_excluded.load(Ordering::Relaxed);
     result.policy = policy;
     Ok(result)
 }
@@ -1061,6 +1347,53 @@ mod tests {
                     "global={global}, rules={rules:?}"
                 );
             }
+        }
+        // Scope below both a root Git rule and an ancestor Git rule. A
+        // project-level inclusion rescues only the named file in each case.
+        fs::create_dir(root.join("root-denied")).unwrap();
+        fs::create_dir_all(root.join("ancestor/deep")).unwrap();
+        fs::write(root.join(".gitignore"), "root-denied/*.ts\n").unwrap();
+        fs::write(root.join("ancestor/.gitignore"), "deep/*.ts\n").unwrap();
+        for path in ["root-denied/allow.ts", "root-denied/blocked.ts", "ancestor/deep/allow.ts", "ancestor/deep/blocked.ts"] {
+            fs::write(root.join(path), "x").unwrap();
+        }
+        policy.project_rules.extend(strings(&["!root-denied/allow.ts", "!ancestor/deep/allow.ts"]));
+        let scoped = |paths: &[&str], policy: &CorpusPolicy| {
+            let scopes = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
+            walk_scoped_census(&root, &scopes, &options, policy)
+        };
+        let nested = scoped(&["nested"], &policy).unwrap();
+        assert!(nested.complete);
+        assert!(names(&nested).contains(&"nested/local.ts".into()), "project rescue must retain root semantics");
+        assert!(!names(&nested).contains(&"nested/blocked.ts".into()), "nested Git denial must remain effective");
+        let target = scoped(&["target", "target"], &policy).unwrap();
+        assert!(target.complete);
+        assert_eq!(names(&target), vec!["target/global.ts", "target/local.ts"]);
+        assert!(names(&scoped(&["hard"], &policy).unwrap()).is_empty(), "hard exclusion is not a rescue rule");
+        for (rules, included) in [(["parent/", "!parent/child.ts"], true), (["!parent/child.ts", "parent/"], false)] {
+            let ordered = CorpusPolicy { version: 1, global_rules: strings(&rules), project_rules: vec![], excluded_prefixes: vec![] };
+            assert_eq!(names(&scoped(&["parent"], &ordered).unwrap()).contains(&"parent/child.ts".into()), included);
+        }
+        for (scope, prefix) in [("root-denied", "root-denied"), ("ancestor/deep", "ancestor/deep")] {
+            let admitted = names(&scoped(&[scope], &policy).unwrap());
+            assert!(admitted.contains(&format!("{prefix}/allow.ts")), "Git policy inclusion lost under {scope}: {admitted:?}");
+            assert!(!admitted.contains(&format!("{prefix}/blocked.ts")), "Git denial lost under {scope}: {admitted:?}");
+        }
+        for unsafe_root in ["sub", ".pi/navigation", ".git", "loop"] {
+            assert!(scoped(&[unsafe_root], &policy).is_err(), "unsafe selected root {unsafe_root}");
+        }
+        fs::create_dir(root.join("nested/child")).unwrap();
+        fs::write(root.join("nested/child/new.ts"), "x").unwrap();
+        assert!(scoped(&["nested/child"], &policy).is_ok());
+        fs::write(root.join("nested/child/.pi-navigation.json"), "{}").unwrap();
+        assert!(scoped(&["nested/child"], &policy).is_err(), "new child marker revokes selection");
+        fs::create_dir(root.join("replace")).unwrap();
+        fs::write(root.join("replace/live.ts"), "x").unwrap();
+        assert!(scoped(&["replace"], &policy).is_ok());
+        fs::rename(root.join("replace"), root.join("replace-old")).unwrap();
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(root.join("replace-old"), root.join("replace")).unwrap();
+            assert!(scoped(&["replace"], &policy).is_err(), "replacement alias revokes selection");
         }
         assert!(walk_corpus(&root.join("nested"), &options, &policy).is_err());
         assert!(walk_corpus(&root, &WalkOptions::default(), &policy).is_err());
@@ -1383,6 +1716,159 @@ mod tests {
         .unwrap();
         assert_eq!(result.reason, Some(StopReason::Cancelled));
         assert!(result.entries.is_empty());
+    }
+
+    // Permission bits do not prevent stat on a directory. Reproduce the
+    // actual Darwin failure in a child so its sandbox cannot affect other tests.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scoped_census_confines_filesystem_work() {
+        const CASE: &str = "PI_NAV_SCOPED_CENSUS_TEST_CASE";
+        const ROOT: &str = "PI_NAV_SCOPED_CENSUS_TEST_ROOT";
+        if let Ok(case) = std::env::var(CASE) {
+            let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+            let denied = root.join(if case == "outside" {
+                "unselected"
+            } else {
+                "selected/inside"
+            });
+            assert_eq!(
+                fs::metadata(&denied).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            let policy = CorpusPolicy {
+                version: 1,
+                global_rules: vec!["!selected/hit.ts".into()],
+                project_rules: vec!["!selected/inside/hidden.ts".into()],
+                excluded_prefixes: vec![],
+            };
+            for visibility in [Visibility::Project, Visibility::All] {
+                let result = walk_scoped_census(
+                    &root,
+                    &[root.join("selected")],
+                    &WalkOptions {
+                        visibility,
+                        policy_root: Some(root.clone()),
+                        ..WalkOptions::default()
+                    },
+                    &policy,
+                )
+                .unwrap();
+                let response = crate::ops::tool_files_output(
+                    &serde_json::json!({
+                        "root": root, "corpusPolicy": policy, "corpusScopes": ["selected"],
+                        "visibility": if visibility == Visibility::All { "all" } else { "project" },
+                    }),
+                    None,
+                );
+                if case == "outside" {
+                    assert!(
+                        result.complete,
+                        "unrelated directory broke scoped census: {:?}",
+                        result.diagnostics
+                    );
+                    let files: Vec<_> = result
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.kind == EntryKind::File)
+                        .map(|entry| entry.path.to_string_lossy().into_owned())
+                        .collect();
+                    assert_eq!(files, ["selected/hit.ts", "selected/inside/hidden.ts"]);
+                    assert!(result
+                        .entries
+                        .iter()
+                        .all(|entry| entry.path.starts_with("selected")));
+                    let output = response.unwrap();
+                    assert_eq!(output.structured["data"]["files"], serde_json::json!(files));
+                    assert_eq!(
+                        output.structured["data"]["corpusScopes"],
+                        serde_json::json!(["selected"])
+                    );
+                    assert_eq!(output.structured["completeness"]["complete"], true);
+                    for (mut options, expected) in [
+                        (
+                            WalkOptions {
+                                candidate_cap: Some(1),
+                                ..WalkOptions::default()
+                            },
+                            StopReason::CandidateCap,
+                        ),
+                        (
+                            WalkOptions {
+                                cancelled: Some(Arc::new(AtomicBool::new(true))),
+                                ..WalkOptions::default()
+                            },
+                            StopReason::Cancelled,
+                        ),
+                        (
+                            WalkOptions {
+                                deadline: Some(Instant::now()),
+                                ..WalkOptions::default()
+                            },
+                            StopReason::Deadline,
+                        ),
+                    ] {
+                        options.visibility = visibility;
+                        options.policy_root = Some(root.clone());
+                        let bounded =
+                            walk_scoped_census(&root, &[root.join("selected")], &options, &policy)
+                                .unwrap();
+                        assert!(!bounded.complete);
+                        assert_eq!(bounded.reason, Some(expected));
+                    }
+                } else {
+                    assert!(
+                        !result.complete,
+                        "selected-scope failure became false completeness"
+                    );
+                    assert_eq!(result.reason, Some(StopReason::Error));
+                    assert!(result
+                        .diagnostics
+                        .iter()
+                        .any(|error| error.contains("inside")));
+                    assert!(response
+                        .err()
+                        .expect("selected-scope error must refuse admission")
+                        .contains("corpus census incomplete"));
+                }
+            }
+            return;
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        for file in [
+            "selected/hit.ts",
+            "selected/inside/hidden.ts",
+            "unselected/hidden.ts",
+        ] {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "pub fn visible() {}\n").unwrap();
+        }
+        for (case, blocked) in [("outside", "unselected"), ("inside", "selected/inside")] {
+            let denied = serde_json::to_string(root.join(blocked).to_str().unwrap()).unwrap();
+            let profile = format!(
+                "(version 1)(allow default)(deny network*)(deny file-read* (subpath {denied}))"
+            );
+            let output = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "walk::tests::scoped_census_confines_filesystem_work",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .env(ROOT, &root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case} case failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[cfg(unix)]

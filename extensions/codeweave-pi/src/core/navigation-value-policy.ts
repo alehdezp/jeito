@@ -75,7 +75,10 @@ export const VALUE_EXCLUDE_PATHS = [
   ".gsd/journal",
 ];
 
+export const NAVIGATION_PREPARE_ERROR_LOG = ".pi/navigation-prepare-err.log";
+
 export const VALUE_EXCLUDE_FILE_PATHS = [
+  NAVIGATION_PREPARE_ERROR_LOG,
   ".pi/navigation-setup.log.jsonl",
   ".pi/navigation-audit.jsonl",
   ".pi/session.log",

@@ -8,19 +8,43 @@ import { createPiPackagesAdapter } from "../src/adapters/pi-packages.ts";
 import { createSerperAdapter } from "../src/adapters/serper.ts";
 import { createSkillsMpAdapter } from "../src/adapters/skillsmp.ts";
 import { createTavilyAdapter } from "../src/adapters/tavily.ts";
+import { createTinyFishAdapter } from "../src/adapters/tinyfish.ts";
 import { createXSearchAdapter } from "../src/adapters/xsearch.ts";
+import { ProviderError } from "../src/failures.ts";
 
 const secret = "shared-no-secret-gate-value";
 
 test("adapter errors do not expose resolved credentials", async () => {
-  const adapter = createSerperAdapter(async () => new Response("upstream body might contain diagnostics", { status: 500 }));
+  const adapter = createSerperAdapter(async () => new Response(`upstream diagnostics echo ${secret}`, { status: 500 }));
   let captured;
   try {
     await adapter.search({ operation: "search", query: "x", kind: "general", depth: "standard", strategy: "single", fallbackOnExplicit: false, count: 10 }, { credential: secret, timeoutMs: 1000, persist() {} });
   } catch (error) {
     captured = error;
   }
-  assert.doesNotMatch(JSON.stringify(captured), new RegExp(secret));
+  assert.ok(captured instanceof Error, "the gate must inspect an actual failure");
+  assert.doesNotMatch(`${captured.message} ${captured.advice ?? ""} ${JSON.stringify(captured)}`, new RegExp(secret));
+});
+
+test("TinyFish success, provider errors and thrown advice cannot expose a resolved credential", async () => {
+  const intent = { operation: "search", query: "q", kind: "general", depth: "standard", strategy: "single", fallbackOnExplicit: false, count: 10 };
+  const ctx = { credential: secret, timeoutMs: 1000, persist() {} };
+  for (const unicodeEscaped of [false, true]) {
+    let raw = JSON.stringify({ query: secret, results: [{ title: secret, url: "https://example.com", snippet: secret }], total_results: 1 });
+    if (unicodeEscaped) raw = raw.split(secret).join([...secret].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
+    const adapter = createTinyFishAdapter(async () => new Response(raw));
+    const output = await adapter.search(intent, ctx);
+    assert.ok(!JSON.stringify(output).includes(secret));
+    assert.equal(output[0].snippet, "[redacted]");
+  }
+  const failing = createTinyFishAdapter(async () => new Response(secret, { status: 500 }));
+  await assert.rejects(() => failing.search(intent, ctx), (error) => !JSON.stringify(error).includes(secret) && !error.message.includes(secret));
+  const echoedAdvice = createTinyFishAdapter(async () => { throw new ProviderError("network", "transport failed", undefined, `retry with ${secret}`); });
+  await assert.rejects(() => echoedAdvice.search(intent, ctx), (error) => {
+    assert.equal(error.advice, "retry with [redacted]");
+    assert.ok(!JSON.stringify(error).includes(secret));
+    return true;
+  });
 });
 
 test("Tavily adapter output excludes resolved credentials", async () => {
