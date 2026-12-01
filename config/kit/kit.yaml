@@ -1,9 +1,10 @@
-# Declarative Track-2 Companion Kit Blueprint (ready to extract to alehdezp/jeito-kit)
+# Declarative Companion Overlay Blueprint for `alehdezp/jeito`
 #
-# Core `alehdezp/jeito` ships 9 first-party extensions, provider-neutral defaults,
-# and `npm run doctor` with zero mandatory third-party packages.
-# This manifest defines the optional Track-2 "Full Cofounder Stack" overlay
-# that layers onto `alehdezp/jeito` without polluting core defaults.
+# Core `alehdezp/jeito` ships 10 MIT first-party extensions (including zero-cost
+# `idle-hibernate`), portable `bin/pi`, provider-neutral defaults, and `npm run doctor`
+# with zero mandatory third-party packages.
+# This manifest defines optional companion overlays layered via `/skill:jeito-setup`
+# and maintained via `scripts/upstream-sync.mjs`.
 
 kit_version: 1
 name: "@alehdezp/jeito-kit"
@@ -32,10 +33,14 @@ overlays:
 companions:
   context_compression:
     name: "billion-context"
-    source: "github:ranxianglei/billion-context"
+    source: "npm:billion-context@https://github.com/alehdezp/billion-context/releases/download/v0.1.218-jeito.1/billion-context-0.1.218-jeito.1.tgz"
+    upstream_fallback: "npm:billion-context"
     kind: "pi-package-and-proxy"
     optional: true
-    purpose: "ACP token tagging, phase-boundary compress/decompress, search_context, and image downscaling."
+    settings_recommended:
+      compaction:
+        enabled: false
+    purpose: "ACP token tagging, phase-boundary compress/decompress, search_context, and image downscaling (set compaction.enabled=false when active)."
   delegation:
     name: "pi-herdr-agents"
     source: "npm:pi-herdr-agents"
@@ -71,9 +76,12 @@ companions:
     purpose: "Codemode-discoverable CDP console/network runtime truth alongside ego-browser against a warm external browser target."
 
 skills:
-  # Core skills stay in alehdezp/jeito (./skills/); kit-specific workflow packs belong in alehdezp/jeito-kit.
+  # First-party skills ship directly inside alehdezp/jeito (./skills/).
   core_inherited:
     - jeito-setup
+    - jeito-upstream-sync
+    - port-session-to-t3
+    - continue-session-in-worktree
     - subagent-mastery
     - architecture-deepen
     - founder-gtm

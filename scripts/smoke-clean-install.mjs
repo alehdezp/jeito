@@ -226,6 +226,7 @@ export async function runCleanRoomHarnessSmoke() {
       { default: stallGuardExt },
       { default: blocklistExt },
       { default: fffSearchExt },
+      { default: idleHibernateExt },
       leanCtxMod,
       { captureNativeCodemode, createCodemodeAdapter },
     ] = await Promise.all([
@@ -239,6 +240,7 @@ export async function runCleanRoomHarnessSmoke() {
       import("../extensions/stall-guard/index.ts"),
       import("../extensions/blocklist/index.ts"),
       import("../extensions/fff-search/index.ts"),
+      import("../extensions/idle-hibernate/index.ts"),
       import("../extensions/shell/lean-ctx-runtime.mjs"),
       import("../extensions/shell/codemode-adapter.ts"),
     ]);
@@ -282,6 +284,7 @@ export async function runCleanRoomHarnessSmoke() {
     stallGuardExt(pi);
     blocklistExt(pi);
     fffSearchExt(pi);
+    idleHibernateExt(pi);
     const emit = async (ev, payload, ctx) => {
       let last;
       for (const fn of handlers.get(ev) ?? []) {
@@ -367,7 +370,7 @@ export async function runCleanRoomHarnessSmoke() {
     assert.ok(!cmRes?.isError, `codemode failed: ${textOf(cmRes)}`);
     assert.match(textOf(cmRes), /src\/math\.ts/);
 
-    return { extensionsLoaded: 9, toolsRegistered: registry.size, toolsVerified: ["read", "grep", "refs", "docs_search", "edit", "codemode"] };
+    return { extensionsLoaded: 10, toolsRegistered: registry.size, toolsVerified: ["read", "grep", "refs", "docs_search", "edit", "codemode"] };
   } finally {
     if (setLeanCtxRuntimeRootForTests) setLeanCtxRuntimeRootForTests(undefined);
     for (const k of Object.keys(process.env)) { if (!(k in prevEnv)) delete process.env[k]; }

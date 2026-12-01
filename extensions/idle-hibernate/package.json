@@ -1,0 +1,32 @@
+{
+  "name": "@alehdezp/idle-hibernate",
+  "version": "0.1.0",
+  "description": "Hibernate idle unfocused Pi TUI panes (~1 MB RAM) under pi-sup and wake seamlessly on focus or keystroke, with clean LSP shutdown.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "idle-hibernate",
+    "memory-management",
+    "herdr"
+  ],
+  "engines": {
+    "node": ">=22.19.0 <23 || >=24"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.5.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "postinstall": "node scripts/build-pi-sup.mjs",
+    "build:native": "node scripts/build-pi-sup.mjs",
+    "typecheck": "tsc --noEmit --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck index.ts",
+    "test": "node --experimental-strip-types --test index.test.ts"
+  }
+}

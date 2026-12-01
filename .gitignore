@@ -3,6 +3,7 @@ node_modules/
 .runtime/
 .pi-runtime/
 vendor/
+extensions/idle-hibernate/bin/pi-sup
 
 # Generated project navigation, graph, and retrieval state
 .pi-navigation.json

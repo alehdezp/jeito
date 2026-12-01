@@ -31,19 +31,19 @@ These independent third-party packages and skills pair with `jeito` Core for **T
 |---|---|---|
 | `billion-context` | Adds `compress`, `search_context`, `acp_status`, `decompress`, `acp_read_original_image`, and `[bili]` image downscaling for long-horizon context management. | Pairs directly with `config/APPEND_SYSTEM.md`'s `<!-- section: context-hygiene -->` section and `config/tool.yaml`'s `context-hygiene` group. Install upstream `pi install npm:billion-context` (`https://github.com/ranxianglei/billion-context`), or the prebuilt release `.tgz` from `alehdezp/billion-context` for multi-pane SQLite hardening and extended Gemini gateway compatibility. |
 | `ego-browser` | Live Chromium browser CLI for visual QA, responsive/mobile viewport checks, `page.audit()`, `page.styles()`, `visualDiff`, and `captureStrip` via `codemode`'s `ego.*` bridge. | Detected dynamically by `extensions/shell`: when installed on PATH (or via `JEITO_EGO_BIN`), `codemode` exposes the complete `ego.*` textbook cards and inline screenshot forwarding; when absent on standalone installs, `codemode` replaces those cards with a 2-line optional note (zero nerf when installed, zero noise when absent). |
-| `@monotykamary/pi-retry` | Resilient backoff on transient provider rate limits (`429`) and `5xx` failures without dropping session progress. | Keeps long sessions alive across upstream flakes; replaces older Pi `<1.0` `@narumitw/pi-retry`. |
 | `pi-cache-optimizer` | Improves provider-side KV/prompt cache hit rates, adds OpenAI-compatible `prompt_cache_key` support, warns on proxy cache-routing gaps, and surfaces footer cache stats. | Direct token-cost and latency visibility/savings on every session; low-risk and best-effort. |
 | `pi-context-view` | Inspects active context-window usage and token breakdown inside Pi. | Pairs with `pi-cache-optimizer` and `billion-context` so context pressure is visible before quality degrades. |
-| `OPENROUTER_API_KEY` *(optional env)* | Enables fast `s1.{filter,rank,bool}` System One semantic triage (override model/endpoint via `JEITO_S1_MODEL` / `JEITO_S1_ENDPOINT`). | Completely optional — when unset, `s1.*` falls back cleanly offline and all 9 first-party extensions operate with zero API keys. |
+| `OPENROUTER_API_KEY` *(optional env)* | Enables fast `s1.{filter,rank,bool}` System One semantic triage (override model/endpoint via `JEITO_S1_MODEL` / `JEITO_S1_ENDPOINT`). | Completely optional — when unset, `s1.*` falls back cleanly offline and all 10 first-party extensions operate with zero API keys. |
 
 Install independently as desired:
 
 ```bash
-pi install npm:billion-context
-pi install npm:@monotykamary/pi-retry
+pi install npm:billion-context@https://github.com/alehdezp/billion-context/releases/download/v0.1.218-jeito.1/billion-context-0.1.218-jeito.1.tgz
 pi install npm:pi-cache-optimizer
 pi install npm:pi-context-view
 ```
+
+> **Why `@monotykamary/pi-retry` is no longer recommended on Pi `1.7+`:** Pi `1.7+` includes native message-free transient retry (`retry` in `settings.json`) that emits native `auto_retry_start`/`auto_retry_end` events required by T3 Code, and `extensions/stall-guard` covers partial-output `length` continuations, empty thinking-only `stop` nudges, and `/retry` with zero prototype monkey-patching.
 
 > **Note on `billion-context`:** Install upstream via `pi install npm:billion-context` ([`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context)), or install the prebuilt release tarball (`pi install npm:billion-context@https://github.com/alehdezp/billion-context/releases/download/<tag>/billion-context-<ver>.tgz`) for multi-pane SQLite hardening and extended Gemini gateway compatibility rather than vendoring patches into `jeito`. Set `"compaction": { "enabled": false }` in `~/.pi/agent/settings.json` when `billion-context` is active. If you choose not to install `billion-context`, you may omit `<!-- section: context-hygiene -->` from `~/.pi/agent/APPEND_SYSTEM.md` during `/skill:jeito-setup`.
 

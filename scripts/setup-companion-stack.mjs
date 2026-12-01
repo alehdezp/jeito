@@ -29,8 +29,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 export const REPO_ROOT = resolve(dirname(SCRIPT_PATH), "..");
 
 export const CORE_COMPANION_PACKAGES = [
-  "npm:billion-context@0.1.216",
-  "npm:@monotykamary/pi-retry@0.11.4",
+  "npm:billion-context@https://github.com/alehdezp/billion-context/releases/download/v0.1.218-jeito.1/billion-context-0.1.218-jeito.1.tgz",
   "npm:pi-cache-optimizer@2.10.4",
   "npm:pi-context-view@0.8.1",
 ];

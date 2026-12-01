@@ -17,6 +17,35 @@ const COALESCED_SPIN_WAIT_SECONDS = 15;
 const SPIN_POLL_HINT = '[Hint: pass wait: 60, untilMatch: "PASS|FAIL|Listening" instead of polling wait: 0]';
 export const MAX_JOBS_WAIT_SECONDS = 600;
 export const CODEMODE_FOREGROUND_WAIT_SECONDS = 60;
+export const SHELL_ACTIVE_JOBS_KEY = Symbol.for("pi.jeito.shellActiveJobs.v1");
+const ACTIVE_SHELL_SESSIONS = new Set<ShellSession>();
+
+(globalThis as Record<symbol, unknown>)[SHELL_ACTIVE_JOBS_KEY] = () => {
+  let count = 0;
+  for (const session of ACTIVE_SHELL_SESSIONS) {
+    if (session.disposed) continue;
+    const countedIds = new Set<string>();
+    for (const job of session.jobs.values()) {
+      if (!job.settled || job.retainedDescendants) {
+        count += 1;
+        if (job.id) countedIds.add(job.id);
+      }
+    }
+    for (const job of session.codemodeJobs) {
+      if (!job.settled && (!job.id || !countedIds.has(job.id))) {
+        count += 1;
+        if (job.id) countedIds.add(job.id);
+      }
+    }
+    for (const rawJob of session.owned) {
+      const job = rawJob as any;
+      if (!job.settled && (!job.id || !countedIds.has(job.id))) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+};
 const TERM_GRACE_MS = 250;
 const REDACT_PENDING_MAX_CHARS = 64 * 1024;
 const ANCHOR = fileURLToPath(new URL("./process-anchor.mjs", import.meta.url));
@@ -573,6 +602,7 @@ export class ShellSession {
     this.pi = pi;
     this.leanCtx = leanCtx;
     this.writeCapture = writeCapture;
+    ACTIVE_SHELL_SESSIONS.add(this);
     this.root = mkdtempSync(join(tmpdir(), "jeito-shell-"));
     this.scripts = join(this.root, "scripts");
     mkdirSync(this.scripts, { mode: 0o700 });
@@ -1657,6 +1687,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
   dispose() {
     if (this.disposal) return this.disposal;
     this.disposed = true;
+    ACTIVE_SHELL_SESSIONS.delete(this);
     this.outputShutdown.abort();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();

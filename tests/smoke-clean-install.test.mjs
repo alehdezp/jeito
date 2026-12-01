@@ -23,5 +23,5 @@ test("clean-machine external-user smoke gate passes with zero leaks and zero too
     `smoke-clean-install.mjs exited ${res.status}\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
   );
   assert.match(res.stdout, /\[smoke:leak-audit\] scanned \d+ non-test repo files; findings=0/);
-  assert.match(res.stdout, /\[smoke:clean-room\] loaded 9 extensions .* verified=read,grep,refs,docs_search,edit,codemode/);
+  assert.match(res.stdout, /\[smoke:clean-room\] loaded 10 extensions .* verified=read,grep,refs,docs_search,edit,codemode/);
 });

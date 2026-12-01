@@ -1,36 +1,32 @@
 ---
 title: "Two-Repo Architecture: alehdezp/jeito vs. alehdezp/jeito-kit"
-description: "Boundary, ownership, and zero-second-engine overlay contract separating core jeito from the optional Track-2 companion kit."
-tags: [jeito, jeito-kit, architecture, distribution, two-track]
+description: "Clean 1-front-door MIT architecture for alehdezp/jeito plus isolated companion forks (billion-context, delta-pi) with zero node_modules patches."
+tags: [jeito, architecture, distribution, companion-forks]
 created: 2026-11-28
-updated: "2026-11-28"
+updated: "2026-12-01"
 status: active
-owns: "Clean repository split and overlay contract between alehdezp/jeito and alehdezp/jeito-kit"
+owns: "Repository boundary and overlay contract between alehdezp/jeito and optional companion forks"
 audience: contributor
 related: [README.md, docs/getting-started.md, docs/recommendations.md, config/kit/kit.yaml, config/kit/APPEND.kit-sections.md]
 ---
 
-# Two-Repo Architecture: `alehdezp/jeito` vs. `alehdezp/jeito-kit`
+# Ecosystem Architecture: One MIT Front Door (`alehdezp/jeito`) + Companion Forks
 
-`jeito` separates the **portable core coding harness** from the **opinionated companion stack** so external users can adopt the 9 first-party extensions cleanly on stock Pi with any provider and zero third-party packages, while power users can layer the full Track-2 stack declaratively.
+`alehdezp/jeito` is the **single public MIT front door** for all 10 first-party extensions (including zero-cost `idle-hibernate` + `pi-sup`), the portable [`bin/pi`](../bin/pi) launcher, first-party workflow skills (`jeito-setup`, `jeito-upstream-sync`, `port-session-to-t3`, `continue-session-in-worktree`, `subagent-mastery`, `founder-gtm`, `architecture-deepen`), and declarative companion overlays (`config/kit/kit.yaml`). Separate repositories exist ONLY where a hard upstream-rebase or license boundary demands one.
 
 ## Ownership Split
 
-| Surface | Repo 1: `alehdezp/jeito` (Core) | Repo 2: `alehdezp/jeito-kit` (Full Stack Overlay) |
+| Surface | `alehdezp/jeito` (Public MIT Front Door) | Isolated Companion Forks (Only When Hard Boundaries Require) |
 |---|---|---|
-| **Extensions** | 9 core first-party extensions (`shell`, `tooltap`, `draft-lift`, `guidepin`, `websift`, `codeweave-pi`, `fff-search`, `stall-guard`, `blocklist`) + standalone `context-diagnostics` | Zero duplicated extension code — declares dependency on `alehdezp/jeito` + optional third-party companions (`billion-context`, `pi-herdr-agents`, `opencode-go`) |
-| **Diagnostics CLI** | `scripts/jeito-doctor.mjs` (`npm run doctor`) checking Node `>=22.6`, `pi-nav` native binary, LeanCTX runtime, skill conflicts, and optional keys | Optional kit-level checks extending doctor output for companion availability |
-| **System prompt** | Provider-neutral [`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md) with 9 upstream section IDs (`role`..`handoff`) | [`config/kit/APPEND.kit-sections.md`](../config/kit/APPEND.kit-sections.md) using `<!-- section: kit:* -->` appended cleanly via `guidepin`'s existing parser |
-| **Tool policy** | Portable [`config/tool.yaml`](../config/tool.yaml) | Declarative overlay additions in [`config/kit/kit.yaml`](../config/kit/kit.yaml) (`compress`, `search_context`, `subagent`, companion groups) |
-| **Skills** | Top-level `./skills/` (`jeito-setup`, `subagent-mastery`, `founder-gtm`, `architecture-deepen`, `partner-core`, `jeito-compact-ui`) + `./extensions/*/skills` | Optional third-party skill packs (`google/elephant-goldfish-model` `egm-*` skills) and team/personal workflow packs |
-| **Personal/host prefs** | **Never committed** (enforced by `scripts/smoke-clean-install.mjs`) | Host-owned `<!-- section: user:model-routing -->` and `<!-- section: user:platform -->` under `~/.pi/agent/APPEND_SYSTEM.md` |
+| **Extensions** | All 10 MIT first-party extensions (`shell` + self-expiring `context-usage-guard`, `tooltap`, `draft-lift`, `guidepin`, `websift`, `codeweave-pi`, `fff-search`, `stall-guard`, `blocklist`, `idle-hibernate`) + standalone `context-diagnostics` | **`alehdezp/billion-context`** (MIT TypeScript fork of `ranxianglei/billion-context`, distributed via prebuilt `.tgz` release) & **`alehdezp/delta-pi`** (AGPL-3.0 copyleft quarantine until upstreamed) |
+| **Launcher & Sync** | Portable [`bin/pi`](../bin/pi) (non-TTY login-shell env hydration + V8 memory flags + `pi-sup`), `scripts/jeito-doctor.mjs`, and `scripts/upstream-sync.mjs` (status/fetch/rebase-check/test/APFS-canary/rollback) | Zero `node_modules/` binary or bundle patches across any repo |
+| **System prompt** | Provider-neutral [`config/SYSTEM.md`](../config/SYSTEM.md) + [`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md) + optional `<!-- section: kit:* -->` overlay in [`config/kit/APPEND.kit-sections.md`](../config/kit/APPEND.kit-sections.md) | Host-owned `<!-- section: user:model-routing -->` and `<!-- section: user:platform -->` under `~/.pi/agent/APPEND_SYSTEM.md` |
+| **Tool policy** | Portable [`config/tool.yaml`](../config/tool.yaml) + declarative [`config/kit/kit.yaml`](../config/kit/kit.yaml) | Optional stock npm companions (`pi-herdr-agents`, `pi-cache-optimizer`, `pi-context-view`, `pi-debugger`) installed independently |
+| **Skills** | Top-level `./skills/` (`jeito-setup`, `jeito-upstream-sync`, `port-session-to-t3`, `continue-session-in-worktree`, `subagent-mastery`, `founder-gtm`, `architecture-deepen`) + `./extensions/*/skills` | Optional third-party skill packs (`google/elephant-goldfish-model` `egm-*` skills) synced via `scripts/upstream-sync.mjs` |
+| **Personal/host prefs** | **Never committed** (enforced by `scripts/smoke-clean-install.mjs` + `gitleaks`) | Kept strictly in host-owned `~/.pi/agent/` |
 
 ## Zero Second Merge Engine
 
 `extensions/guidepin/prompt-sections.ts::parsePromptSections` and `diffPromptSections` already parse arbitrary `<!-- section: <id> -->` blocks and treat any non-upstream section ID (`user:*`, `kit:*`) as locally owned without triggering upstream drift alerts.
 
-When extracting `config/kit/` into `alehdezp/jeito-kit`:
-
-1. Keep `alehdezp/jeito` strictly free of companion lockfiles, provider-specific model IDs, or personal host paths.
-2. Move `config/kit/kit.yaml`, `config/kit/APPEND.kit-sections.md`, and `scripts/setup-companion-stack.mjs` into `alehdezp/jeito-kit`.
-3. Install core via `alehdezp/jeito` (`npm run doctor` green), then opt into Track-2 companions explicitly via `alehdezp/jeito-kit` — appending `kit:*` sections into `~/.pi/agent/APPEND_SYSTEM.md` and leaving `user:*` sections untouched.
+Keeping opt-in companion specs and `scripts/upstream-sync.mjs` under one MIT front door eliminates cross-repo drift while letting external users stay on **Core Standalone** with zero third-party installs, or opt into **T3 + Terminal Power** or **Full Cofounder Replica** via `/skill:jeito-setup`.

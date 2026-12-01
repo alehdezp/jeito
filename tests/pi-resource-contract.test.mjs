@@ -121,8 +121,11 @@ test("current aggregate and standalone manifests expose every owned skill", asyn
     const aggregate = await resolveResources(SUITE_ROOT, consumer);
     const expectedAggregateSkills = [
       join(SUITE_ROOT, "skills", "architecture-deepen", "SKILL.md"),
+      join(SUITE_ROOT, "skills", "continue-session-in-worktree", "SKILL.md"),
       join(SUITE_ROOT, "skills", "founder-gtm", "SKILL.md"),
       join(SUITE_ROOT, "skills", "jeito-setup", "SKILL.md"),
+      join(SUITE_ROOT, "skills", "jeito-upstream-sync", "SKILL.md"),
+      join(SUITE_ROOT, "skills", "port-session-to-t3", "SKILL.md"),
       join(SUITE_ROOT, "skills", "subagent-mastery", "SKILL.md"),
       ...collectSkillFiles(join(codeweavePiRoot, "skills")),
       ...collectSkillFiles(join(websiftRoot, "skills")),
@@ -140,10 +143,11 @@ test("current aggregate and standalone manifests expose every owned skill", asyn
       "fff-search/index.ts",
       "stall-guard/index.ts",
       "blocklist/index.ts",
+      "idle-hibernate/index.ts",
     ].map(path => join(SUITE_ROOT, "extensions", path)).sort();
     const manifest = JSON.parse(readFileSync(join(SUITE_ROOT, "package.json"), "utf8"));
     assert.deepEqual(manifest.pi.extensions.map(path => join(SUITE_ROOT, path)).sort(), expectedAggregateExtensions);
-    assert.deepEqual(fixturePaths(aggregate.extensions, SUITE_ROOT), expectedAggregateExtensions, "all nine suite extensions resolve, without retired or standalone packages");
+    assert.deepEqual(fixturePaths(aggregate.extensions, SUITE_ROOT), expectedAggregateExtensions, "all ten suite extensions resolve, without retired or standalone packages");
     const standaloneCodeweavePi = await resolveResources(codeweavePiRoot, consumer);
     assert.deepEqual(fixturePaths(standaloneCodeweavePi.skills, codeweavePiRoot), collectSkillFiles(join(codeweavePiRoot, "skills")));
 

@@ -39,10 +39,14 @@
       "./extensions/codeweave-pi/index.ts",
       "./extensions/fff-search/index.ts",
       "./extensions/stall-guard/index.ts",
-      "./extensions/blocklist/index.ts"
+      "./extensions/blocklist/index.ts",
+      "./extensions/idle-hibernate/index.ts"
     ],
     "skills": [
       "./skills/jeito-setup",
+      "./skills/jeito-upstream-sync",
+      "./skills/port-session-to-t3",
+      "./skills/continue-session-in-worktree",
       "./skills/subagent-mastery",
       "./skills/founder-gtm",
       "./skills/architecture-deepen",
@@ -59,6 +63,6 @@
     "test:v5": "node --experimental-strip-types --test tests/v5-wire-and-bridge.test.mjs",
     "test:prod-safety": "node --experimental-strip-types --test tests/production-process-and-resource-safety.test.mjs",
     "ui:gallery": "node --experimental-strip-types tests/jeito-ui-gallery.mjs",
-    "verify": "npm run test:ui && npm run test:cache-prefix && npm run test:v5 && npm run test:prod-safety && npm run verify --workspace @alehdezp/tooltap && npm run test --workspace @alehdezp/guidepin && npm run test --workspace @alehdezp/websift && npm run test --workspace @alehdezp/context-diagnostics && npm run check --workspace @alehdezp/draft-lift && npm run test --workspace @alehdezp/draft-lift && npm run validate:inner --workspace @alehdezp/codeweave-pi && npm run check --workspace @alehdezp/fff-search && npm run typecheck --workspace @alehdezp/stall-guard && npm run test --workspace @alehdezp/stall-guard && npm run typecheck --workspace @alehdezp/blocklist && npm run test --workspace @alehdezp/blocklist"
+    "verify": "npm run test:ui && npm run test:cache-prefix && npm run test:v5 && npm run test:prod-safety && npm run verify --workspace @alehdezp/tooltap && npm run test --workspace @alehdezp/guidepin && npm run test --workspace @alehdezp/websift && npm run test --workspace @alehdezp/context-diagnostics && npm run check --workspace @alehdezp/draft-lift && npm run test --workspace @alehdezp/draft-lift && npm run validate:inner --workspace @alehdezp/codeweave-pi && npm run check --workspace @alehdezp/fff-search && npm run typecheck --workspace @alehdezp/stall-guard && npm run test --workspace @alehdezp/stall-guard && npm run typecheck --workspace @alehdezp/blocklist && npm run test --workspace @alehdezp/blocklist && npm run typecheck --workspace @alehdezp/idle-hibernate && npm run test --workspace @alehdezp/idle-hibernate"
   }
 }

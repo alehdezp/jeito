@@ -782,13 +782,13 @@ test("scripts/activate-live.mjs --dry-run, --apply, and --rollback round-trip by
       "top-level extensions must preserve -builtin:codemode",
     );
 
-    // Verify Pi's REAL DefaultPackageManager admits all 9 staged extensions from applied.releaseDir with zero duplicates!
+    // Verify Pi's REAL DefaultPackageManager admits all 10 staged extensions from applied.releaseDir with zero duplicates!
     const pmSettings = piSdk.SettingsManager.inMemory({ packages: nextSettings.packages.filter(p => p !== "/Users/example/unrelated-plugin") }, { projectTrusted: false });
     const pm = new piSdk.DefaultPackageManager({ cwd: fakeAgentDir, agentDir: fakeAgentDir, settingsManager: pmSettings });
     const resolved = await pm.resolve();
     const enabledExts = resolved.extensions.filter(e => e.enabled).map(e => e.path);
     const enabledFromStaged = enabledExts.filter(p => p.startsWith(`${applied.releaseDir}/`));
-    assert.equal(enabledFromStaged.length, 9, `Pi DefaultPackageManager must admit all 9 staged extensions, got ${JSON.stringify(enabledFromStaged)}`);
+    assert.equal(enabledFromStaged.length, 10, `Pi DefaultPackageManager must admit all 10 staged extensions, got ${JSON.stringify(enabledFromStaged)}`);
     assert.ok(enabledExts.includes(join(stagedCwDir, "index.ts")), "staged codeweave-pi index.ts must be enabled");
 
     // Verify hoisted runtime deps (yaml, diff, js-tiktoken) are staged AND staged index.ts loads cleanly via Pi's loader!

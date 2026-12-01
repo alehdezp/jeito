@@ -23,7 +23,7 @@ related: [CONTRIBUTING.md, docs/README.md, docs/harness-evolution-protocol.md]
 ## Package and installation ownership
 
 - The root `package.json` is the full-harness aggregate. First-party extensions live under `extensions/<behavior>/` with their own workspace packages. All but suite-only guidepin have standalone Pi resources and an installation path from a cloned checkout.
-- The aggregate owns Shell, tooltap, draft-lift, guidepin, websift, codeweave-pi, Stall Guard, blocklist, and FFF Search; it requires Pi `>=1.5.0` (`1.6+` recommended). Context Diagnostics remains a standalone development package. Guidepin's reminder hook and goal-management skill are suite-only resources.
+- The aggregate owns 10 first-party extensions: Shell, tooltap, draft-lift, guidepin, websift, codeweave-pi, Stall Guard, blocklist, FFF Search, and idle-hibernate; it requires Pi `>=1.5.0` (`1.7+` recommended). Context Diagnostics remains a standalone development package. Guidepin's reminder hook and goal-management skill are suite-only resources.
 - npm prepares dependencies and extension-owned runtimes; Pi registers them. A failed npm step must not be followed by `pi install`.
 - Pi Git sources cannot target a monorepo subdirectory. Standalone remote delivery needs a separate repository; local-path installation uses the prepared extension checkout.
 - Never register the aggregate and one of its contained extensions together unless the aggregate explicitly excludes the duplicate resources.

@@ -1904,6 +1904,18 @@ export async function shutdownAllLspServices(): Promise<void> {
   }
   await Promise.all(tasks);
 }
+export const shutdownAllLspClients = shutdownAllLspServices;
+
+export const PRE_HIBERNATE_HOOKS_KEY = Symbol.for("pi.jeito.preHibernateHooks.v1");
+(() => {
+  const g = globalThis as Record<symbol, unknown>;
+  let hooks = g[PRE_HIBERNATE_HOOKS_KEY] as Set<() => void | Promise<void>> | undefined;
+  if (!(hooks instanceof Set)) {
+    hooks = new Set();
+    g[PRE_HIBERNATE_HOOKS_KEY] = hooks;
+  }
+  hooks.add(() => shutdownAllLspServices());
+})();
 export async function queryLspRename(
   filePath: string,
   line: number,

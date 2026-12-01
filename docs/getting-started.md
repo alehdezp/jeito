@@ -34,9 +34,11 @@ Clone https://github.com/alehdezp/jeito into ~/src/jeito (or git pull if present
 
 ## Choose your track
 
-### Track 1 — `jeito` Core (zero third-party packages)
+`/skill:jeito-setup` guides you through three additive profiles — never forcing companions onto minimal setups:
 
-Works on stock Pi (`>=1.5.0` / `1.6+`) with **any** configured provider and **zero** third-party packages required. Installing the suite registers the first-party harness (`codeweave-pi`, `shell` + `codemode`, `tooltap`, `websift`, `guidepin`, `draft-lift`, `stall-guard`, `blocklist`, and `fff-search`) with zero-key local BM25F `docs_search`, structural `refs`, hash-authorized `edit`, and cache-safe `tooltap`.
+### Profile 1 — `Core Standalone` (zero third-party packages)
+
+Works on stock Pi (`>=1.5.0` / `1.7+` recommended) with **any** configured provider and **zero** third-party packages required. Installing the suite registers all 10 first-party extensions (`codeweave-pi`, `shell` + `codemode` + self-expiring `context-usage-guard`, `tooltap`, `websift`, `guidepin`, `draft-lift`, `stall-guard`, `blocklist`, `fff-search`, and zero-overhead `idle-hibernate`) with zero-key local BM25F `docs_search`, structural `refs`, hash-authorized `edit`, and cache-safe `tooltap`.
 
 From a prepared checkout:
 
@@ -57,9 +59,11 @@ Enable Pi's built-in `codemode` runtime in `~/.pi/agent/settings.json` (stock Pi
 
 Do not also register a contained extension alongside the aggregate. After preparation and registration succeed, restart Pi and run `/skill:jeito-setup` to verify ownership and optionally seed host defaults (`~/.pi/agent/SYSTEM.md`, `~/.pi/agent/APPEND_SYSTEM.md`, and `~/.pi/agent/tool.yaml`). In Track 1 (`jeito` Core), `config/tool.yaml`'s optional `compress` and `subagent` entries are harmlessly ignored by `tooltap` when those Track 2 packages are not installed, and `codemode` dynamically hides `ego.*` browser cards when `ego-browser` is not installed.
 
-### Track 2 — Recommended Mac Power Kit (Full Cofounder Stack)
+### Profile 2 — `T3 + Terminal Power` & Profile 3 — `Full Cofounder Replica`
 
-Builds on Track 1 by layering independent companion packages and tools curated in [Third-party recommendations](recommendations.md) — `billion-context` for long-session context compression/hygiene, **`ego-browser`** for live Chromium `ego.run` / `page.audit()` / `visualDiff` / `captureStrip` QA (auto-detected with zero nerf when installed), `@monotykamary/pi-retry` for transient-error backoff, `pi-cache-optimizer` and `pi-context-view` for cache/context visibility, an orchestration host (T3 Code desktop or `npm:pi-herdr-agents`), optional `OPENROUTER_API_KEY` for fast `s1.{filter,rank,bool}` triage, and the zero-context `google/elephant-goldfish-model` (`egm`) review skill. `jeito` never auto-installs or vendors these; install only the companions you want.
+Builds on Profile 1 by layering independent companions curated in [Third-party recommendations](recommendations.md):
+- **Profile 2 (`T3 + Terminal Power`):** Portable [`bin/pi`](../bin/pi) launcher (non-TTY login-shell env hydration for T3 Code across `zsh`/`fish`/`bash` + V8 memory flags + `pi-sup` idle hibernation), Pi `1.7+` native `"retry"` settings (replacing `@monotykamary/pi-retry` cleanly), `billion-context` prebuilt release `.tgz` with `"compaction": { "enabled": false }`, and `/skill:port-session-to-t3` + `/skill:continue-session-in-worktree`.
+- **Profile 3 (`Full Cofounder Replica`):** Adds **`ego-browser`** (auto-detected with zero nerf when installed), `pi-cache-optimizer`, `pi-context-view`, `npm:pi-herdr-agents`, optional `OPENROUTER_API_KEY` for fast `s1.{filter,rank,bool}` semantic triage, `google/elephant-goldfish-model` (`egm-*`), and `scripts/upstream-sync.mjs` (`/skill:jeito-upstream-sync`). `jeito` never auto-installs or vendors these; install only the companions you want.
 
 To preview or install the curated companion stack in one opt-in step (preview-only `--dry-run` by default; also configures `billion-context.json` with `pi.subagents.enabled = false` when `pi-herdr-agents` is included so overlapping subagent warnings never fire):
 

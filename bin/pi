@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable jeito launcher for Pi:
+# - Applies V8 memory-saving flags that Node 24 rejects inside NODE_OPTIONS.
+# - Hydrates login-shell environment (PATH + optional search API keys) ONLY when
+#   launched from a non-TTY GUI host (e.g. T3 Code `--mode rpc`) with 0ms cost
+#   on interactive terminal launches. Supports zsh, fish, and bash.
+# - Wraps interactive Herdr TUI launches in `pi-sup` when compiled, skipping
+#   non-interactive/subcommand invocations (--mode, -p, --no-extensions, etc.).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# 1. Hydrate login-shell env ONLY on non-TTY GUI launches (e.g. T3 Code --mode rpc)
+#    so GUI-launched Pi inherits user PATH and API keys across zsh/fish/bash with
+#    0ms overhead on terminal launches. Never overwrites caller-set variables.
+if [ ! -t 0 ] && [ "${PI_SHELL_HYDRATED:-}" != "1" ] && [ "${PI_SHELL_HYDRATE:-1}" != "0" ]; then
+  USER_SHELL="${SHELL:-/bin/zsh}"
+  if [ -x "$USER_SHELL" ]; then
+    while IFS= read -r -d '' _env_entry; do
+      _env_key="${_env_entry%%=*}"
+      _env_val="${_env_entry#*=}"
+      case "$_env_key" in
+        ""|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|_|TMPDIR|MISE_SHELL|__MISE_*|PI_SHELL_HYDRATED|PI_HIBERNATE_SUPERVISOR_PID)
+          continue
+          ;;
+        PATH)
+          if [ -n "$_env_val" ]; then
+            if [ -n "${PATH:-}" ]; then
+              export PATH="${PATH}:${_env_val}"
+            else
+              export PATH="$_env_val"
+            fi
+          fi
+          continue
+          ;;
+      esac
+      if [[ "$_env_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ -z "${!_env_key+x}" ]]; then
+        export "$_env_key=$_env_val"
+      fi
+    done < <("$USER_SHELL" -ilc 'env -0' 2>/dev/null || true)
+    unset _env_entry _env_key _env_val
+  fi
+  export PI_SHELL_HYDRATED=1
+fi
+
+# 2. Discover Node 24+ and Pi CLI dynamically (zero hardcoded user paths)
+NODE_BIN="${PI_NODE_BIN:-}"
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+  for _cand in \
+    "${HOME}/.local/share/mise/installs/node/24/bin/node" \
+    "/opt/homebrew/bin/node" \
+    "/usr/local/bin/node"; do
+    if [[ -x "$_cand" ]]; then
+      NODE_BIN="$_cand"
+      break
+    fi
+  done
+fi
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+  NODE_BIN="$(command -v node || true)"
+fi
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+  echo "jeito bin/pi: could not locate node binary on PATH" >&2
+  exit 1
+fi
+
+NODE_PREFIX="$(cd "$(dirname "$NODE_BIN")/.." && pwd)"
+PI_CLI="${PI_CLI_PATH:-$NODE_PREFIX/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js}"
+if [[ ! -f "$PI_CLI" ]]; then
+  _npm_root="$(npm root -g 2>/dev/null || true)"
+  if [[ -n "$_npm_root" && -f "$_npm_root/@earendil-works/pi-coding-agent/dist/bundle/cli.js" ]]; then
+    PI_CLI="$_npm_root/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+  fi
+fi
+if [[ ! -f "$PI_CLI" ]]; then
+  for _pi_cand in "$NODE_PREFIX/bin/pi" "/opt/homebrew/bin/pi" "/usr/local/bin/pi"; do
+    if [[ -x "$_pi_cand" && "$_pi_cand" != "${BASH_SOURCE[0]}" ]]; then
+      exec "$_pi_cand" "$@"
+    fi
+  done
+  echo "jeito bin/pi: could not locate @earendil-works/pi-coding-agent cli.js (checked $PI_CLI)" >&2
+  exit 1
+fi
+
+# Bound codeweave-pi's per-pane tree-sitter worker subprocess and AST cache
+# without changing read/edit behavior.
+export PI_NAV_BLOCK_WORKER_IDLE_MS="${PI_NAV_BLOCK_WORKER_IDLE_MS:-10000}"
+export PI_NAV_BLOCK_CACHE_BYTES="${PI_NAV_BLOCK_CACHE_BYTES:-8388608}"
+
+# 3. Discover optional compiled pi-sup binary for interactive Herdr TUI panes
+PI_SUP_BIN="${PI_SUP_PATH:-}"
+if [[ -z "$PI_SUP_BIN" || ! -x "$PI_SUP_BIN" ]]; then
+  for _sup_cand in \
+    "$REPO_ROOT/extensions/idle-hibernate/bin/pi-sup" \
+    "${HOME}/.local/libexec/pi-sup"; do
+    if [[ -x "$_sup_cand" ]]; then
+      PI_SUP_BIN="$_sup_cand"
+      break
+    fi
+  done
+fi
+
+USE_SUP=0
+if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" == "1" && -n "${HERDR_SOCKET_PATH:-}" && -n "${HERDR_PANE_ID:-}" && "${PI_HIBERNATE:-1}" != "0" && -n "$PI_SUP_BIN" && -x "$PI_SUP_BIN" ]]; then
+  case "${1:-}" in
+    install|remove|update|list|config) USE_SUP=0 ;;
+    *)
+      USE_SUP=1
+      for arg in "$@"; do
+        case "$arg" in
+          --mode|--mode=*|-p|--print|--no-extensions|-ne|--help|-h|--version|-v)
+            USE_SUP=0
+            break
+            ;;
+        esac
+      done
+      ;;
+  esac
+fi
+
+if [[ "$USE_SUP" -eq 1 ]]; then
+  exec "$PI_SUP_BIN" "$NODE_BIN" \
+    --memory-saver-mode \
+    --max-semi-space-size=16 \
+    --max-old-space-size=1536 \
+    "$PI_CLI" -- "$@"
+fi
+
+exec "$NODE_BIN" \
+  --memory-saver-mode \
+  --max-semi-space-size=16 \
+  --max-old-space-size=1536 \
+  "$PI_CLI" "$@"

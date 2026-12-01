@@ -48,7 +48,7 @@ async function loadOptionalPiSdk() {
   }
 }
 
-test("activate-live --dry-run, --apply (preserves existing APPEND_SYSTEM.md, stages all 9 extensions), and --rollback", async () => {
+test("activate-live --dry-run, --apply (preserves existing APPEND_SYSTEM.md, stages all 10 extensions), and --rollback", async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), "jeito-activate-live-test-"));
   try {
     const fakeAgentDir = join(tempRoot, "agent");
@@ -150,11 +150,11 @@ test("activate-live --dry-run, --apply (preserves existing APPEND_SYSTEM.md, sta
       "SYSTEM.md must be staged cleanly into agentDir on --apply",
     );
 
-    // Verify all 9 extensions are staged
+    // Verify all 10 extensions are staged
     for (const ext of STAGED_EXTENSIONS) {
       assert.ok(existsSync(join(applied.releaseDir, "extensions", ext, "package.json")), `staged aggregate must include extensions/${ext}/package.json`);
     }
-    assert.equal(STAGED_EXTENSIONS.length, 9);
+    assert.equal(STAGED_EXTENSIONS.length, 10);
 
     // Verify codeweave-pi specifics (no Rust target/, self-contained native/analysis + pi-nav artifacts)
     assert.equal(
@@ -225,7 +225,7 @@ test("activate-live --dry-run, --apply (preserves existing APPEND_SYSTEM.md, sta
       });
       const resolved = await pm.resolve();
       const enabledExts = resolved.extensions.filter((e) => e.enabled).map((e) => e.path);
-      assert.equal(enabledExts.length, 9, `expected all 9 extensions from staged aggregate, got ${JSON.stringify(enabledExts)}`);
+      assert.equal(enabledExts.length, 10, `expected all 10 extensions from staged aggregate, got ${JSON.stringify(enabledExts)}`);
       for (const extPath of enabledExts) {
         assert.ok(extPath.startsWith(applied.releaseDir), `extension must load from staged aggregate, not worktree: ${extPath}`);
       }
@@ -236,12 +236,12 @@ test("activate-live --dry-run, --apply (preserves existing APPEND_SYSTEM.md, sta
         assert.equal(
           loaded.errors.length,
           0,
-          `all 9 staged extensions must load cleanly without errors, got: ${JSON.stringify(loaded.errors)}`,
+          `all 10 staged extensions must load cleanly without errors, got: ${JSON.stringify(loaded.errors)}`,
         );
         assert.equal(
           loaded.extensions.length,
-          9,
-          `expected 9 loaded extensions, got ${loaded.extensions.length}`,
+          10,
+          `expected 10 loaded extensions, got ${loaded.extensions.length}`,
         );
       }
     }
