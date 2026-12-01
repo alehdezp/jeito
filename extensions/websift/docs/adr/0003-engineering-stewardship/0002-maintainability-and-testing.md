@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Maintainability, contract stability, directory ownership, and proof strategy"
 audience: contributor
 parent: docs/adr/0003-engineering-stewardship/README.md
@@ -26,7 +26,7 @@ related: [AGENTS.md, tests/AGENTS.md, docs/WORK-PLAN.md, docs/adr/0004-operation
 
 This micro-decision inherits its objective and settled constraints from [ADR-003 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 The enforceable practices that keep the extension cheap to change as providers and
 handlers multiply. Added after independent review (findings A1, K1, and the

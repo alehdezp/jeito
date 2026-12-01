@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Tool-call composition and hard-failure boundary for all jeito websift tools"
 audience: mixed
 parent: docs/adr/0001-product-and-evidence/README.md

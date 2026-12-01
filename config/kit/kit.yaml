@@ -7,7 +7,7 @@
 # and maintained via `scripts/upstream-sync.mjs`.
 
 kit_version: 1
-name: "@alehdezp/jeito-kit"
+name: "@alehdezp/jeito-companions"
 requires:
   jeito_core: ">=0.1.0"
   pi: ">=1.6.0"
@@ -74,6 +74,19 @@ companions:
     exposure: "codemode"
     optional: true
     purpose: "Codemode-discoverable CDP console/network runtime truth alongside ego-browser against a warm external browser target."
+  antigravity_provider:
+    name: "pi-antigravity"
+    source: "git:github.com/alehdezp/pi-antigravity"
+    kind: "pi-package"
+    optional: true
+    purpose: "Optional zero-secret first-party Antigravity provider, multi-account OAuth pool, and quota dashboard."
+  diff_viewer:
+    name: "delta-pi"
+    source: "git:github.com/alehdezp/delta-pi"
+    kind: "pi-package"
+    license: "AGPL-3.0"
+    optional: true
+    purpose: "Optional isolated AGPL-3.0 side-by-side diff viewer companion fork."
 
 skills:
   # First-party skills ship directly inside alehdezp/jeito (./skills/).

@@ -5,7 +5,7 @@ kit_rev: "KIT-V1"
 
 <!-- section: kit:companion-stack -->
 
-## Companion Stack (`jeito-kit` Overlay)
+## Companion Stack (`alehdezp/jeito` Companion Overlay)
 
 This section is an optional Track-2 overlay designed to be appended onto `~/.pi/agent/APPEND_SYSTEM.md` alongside core `jeito` sections. `guidepin` parses `<!-- section: kit:* -->` natively via its existing section-ID parser without triggering upstream drift notices on core `jeito` sections (`role`, `why-gate`, `harness`, `context-hygiene`, `authority`, `delegation`, `verification`, `craft`, `handoff`).
 

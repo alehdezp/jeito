@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: settled
 evidence_grade: measured
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The cache-stability invariant that constrains every activation route"
 audience: contributor
 code: [extensions/index.ts::injectDeferredToolSchemas, extensions/index.ts::providerAudit]

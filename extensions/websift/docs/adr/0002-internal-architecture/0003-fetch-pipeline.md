@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: mixed
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Fetch dispatcher, content handlers, persistent cache, query-guided section retrieval, pi-nav smart-read source views, bounded crawl, and the async llm_answer synthesis lane"
 audience: contributor
 parent: docs/adr/0002-internal-architecture/README.md
@@ -26,7 +26,7 @@ related: [docs/upstreams/pi-web-access.md, docs/ROADMAP.md, docs/adr/0001-produc
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: mixed`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: mixed`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Redesign notice (2026-08-06) — CUT OVER
 
@@ -177,7 +177,7 @@ Historical write-path analysis (superseded 2026-08-07): `pi.appendEntry` and `ct
   pages, adjust the bounds (still not a security layer).
 - The YouTube backend question is resolved: yt-dlp captions, no model dependency.
 - Targeted raw retrieval and separate LLM context are accepted. Reopen their bounds only when real-page evidence falsifies recall or context isolation. The research-brief/grouped-corpus/4K-budget/15-second-deadline/cooldown machinery is retired (ADR-002.005); the current synthesis contract is `mode:"llm_answer"` (async, 30s per call, summary file persistence, query_terms as model focus, single-URL weak-match rescue below `WEAK_SCORE_FLOOR`). The answer remains lossy synthesis; validated exact quotes and raw cached lines remain the evidence boundary.
-- Generic video understanding remains an explicit capability gap until `apadron` decides whether captions/search are sufficient or a new reviewed provider is warranted; the accepted baseline does not imply the research outcome is closed.
+- Generic video understanding remains an explicit capability gap until `alehdezp` decides whether captions/search are sufficient or a new reviewed provider is warranted; the accepted baseline does not imply the research outcome is closed.
 
 ## Token-efficient retained-evidence pilot
 
@@ -221,8 +221,8 @@ The current implementation checkpoint passed `npm run typecheck`, 35/35 focused 
 - 2026-07-31: Stage A audit corrected the proof boundary: deterministic Native HTTP/dispatch and retention are execution-proven; GitHub/PDF/YouTube parsing, detection, rejection, and normalization are focused-proven; their external-runtime extraction paths remain integration-level. No production seam or duplicate test was added to manufacture unit proof.
 - 2026-07-31: focused provider preparation found that page-only Native could intercept `site`/`map` before Tavily; added public-tool mode-routing proof.
 - 2026-08-01: native apprenticeship exercised structured React docs, Linkup docs, GitHub root/blob, BrowseComp PDF, YouTube transcript, and the public retained-page path. The run exposed that extension-matched PDFs bypassed `http.ts` byte/timeout guards; PDF routing was centralized through `fetchHttp` and covered by one focused regression test. YouTube transcript output gained minute timestamp locators. Native extraction handled the sampled Linkup documentation without JavaScript rendering, so that URL no longer supports a rendered-fetch recommendation.
-- 2026-08-01: `apadron` deferred query-aware retained passage narrowing and the proposed public `web_fetch.focus` contract. Current bounded-inline plus full-body `responseId` behavior remains; no selector, index, cache, codeweave-pi dependency, or automatic paid fallback is authorized.
-- 2026-08-02: `apadron` accepted persistent exact-URL caching, 5,000-token full-page threshold, hierarchy-preserving smart views, download/refresh modes, cached regex retrieval with exact line locators, tolerant grouped inputs, bounded explicit crawl, per-URL partial results, and secret-safe YAML provenance. Added `src/fetch-cache.ts`, rewired `src/tools/web-fetch.ts`, and added five connected public trajectories without selecting a provider-quality role.
+- 2026-08-01: `alehdezp` deferred query-aware retained passage narrowing and the proposed public `web_fetch.focus` contract. Current bounded-inline plus full-body `responseId` behavior remains; no selector, index, cache, codeweave-pi dependency, or automatic paid fallback is authorized.
+- 2026-08-02: `alehdezp` accepted persistent exact-URL caching, 5,000-token full-page threshold, hierarchy-preserving smart views, download/refresh modes, cached regex retrieval with exact line locators, tolerant grouped inputs, bounded explicit crawl, per-URL partial results, and secret-safe YAML provenance. Added `src/fetch-cache.ts`, rewired `src/tools/web-fetch.ts`, and added five connected public trajectories without selecting a provider-quality role.
 - 2026-08-02: accepted Native as the general default and Tavily basic as first route for the evidence-backed host/path table; added calibrated thin-readable classification, one visible fetch-empty fallback, and origin-auth isolation while keeping Linkup and Tavily advanced explicit.
 - 2026-08-03: shipped `query` BM25 raw-section retrieval, compose-over-reject semantics, heading navigation, a contamination-controlled recall surface, and the optional quality-triggered `llm_rich` tier with exact expansion locators.
 - 2026-08-04: rejected summary-only multi-query reuse after a false-negative QMD probe; replaced it with cost-gated prior context plus newly ranked raw evidence. Added the fixed DeepSeek provider/model fallback hierarchy and visible provenance. Rejected destructive cache cleanup because current noise is not structurally separable from valid navigation.

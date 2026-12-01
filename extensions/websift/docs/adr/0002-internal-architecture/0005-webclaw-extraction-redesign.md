@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The webclaw+tavily extraction stack, escalation policy, crawl/map scope, llm_answer persistence, pi-nav source view, and webclaw security-minimum policy"
 audience: contributor
 parent: docs/adr/0002-internal-architecture/README.md
@@ -25,7 +25,7 @@ related: [docs/adr/0002-internal-architecture/0003-fetch-pipeline.md, docs/adr/0
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, `implementation_status: validated`. The extraction stack, bounded crawl, and async `llm_answer` generation are active.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: verified`, `implementation_status: validated`. The extraction stack, bounded crawl, and async `llm_answer` generation are active.
 
 **Crawl safety repair (2026-08-11).** `mode:"crawl"` is active again after local postconditions and lifecycle repair: bare-glob scopes seed webclaw at their literal path prefix; every reported URL must be present, same-origin, included, not excluded, destination-policy-approved, deduplicated, and inside the local 25-page cap before cache write. Identical running jobs share one subprocess and session shutdown aborts it. Deterministic regressions cover scope/cap/dedupe/abort, and a bounded live `https://tokio.rs/tokio/topics/*` call retained five scoped pages with no root leakage.
 

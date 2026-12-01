@@ -12,7 +12,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Product boundary, public web tools, and evidence semantics"
 audience: mixed
 parent: docs/adr/README.md

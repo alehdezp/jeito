@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: inferred
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Provider roles, grounding discipline, and configured non-ranking fallback order"
 audience: contributor
 parent: docs/adr/0005-provider-evaluation-and-guidance/README.md
@@ -26,7 +26,7 @@ related: [docs/upstreams/README.md, docs/adr/0002-internal-architecture/0002-rou
 
 This micro-decision inherits its objective and settled constraints from [ADR-005 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: inferred`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: inferred`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Grounding discipline (no inference)
 

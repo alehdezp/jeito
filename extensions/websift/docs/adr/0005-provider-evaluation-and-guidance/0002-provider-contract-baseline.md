@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Previous-tool to current-provider capability accounting"
 audience: contributor
 parent: docs/adr/0005-provider-evaluation-and-guidance/README.md
@@ -26,7 +26,7 @@ related: [docs/upstreams/README.md, docs/ROADMAP.md]
 
 This micro-decision inherits its objective and settled constraints from [ADR-005 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: evidence-backed`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 **Current runtime authority:** [ADR 1.3](../0001-product-and-evidence/0003-core-search-and-provider-specialists.md) supersedes every `web_search.requests[]`, generic provider selector, and cross-provider fallback description below. Those rows remain historical capability accounting, not executable call guidance. Current `web_search` is Serper-only; Exa/X/Tavily Search and Exa/Linkup Answer are separate one-provider tools.
 
@@ -163,7 +163,7 @@ Implementing only fields already exposed would make apprenticeship unable to cha
 
 ## Evidence and verification
 
-All reviewed provider families now have source-grounded public, internal, or excluded-with-reason dispositions, and the current Exa Contents request/response contract is mapped. Completion remains `in-progress` because focused provider apprenticeship and comparative roles/public selection remain owned by ADR 5.4 plus interactive `apadron` review.
+All reviewed provider families now have source-grounded public, internal, or excluded-with-reason dispositions, and the current Exa Contents request/response contract is mapped. Completion remains `in-progress` because focused provider apprenticeship and comparative roles/public selection remain owned by ADR 5.4 plus interactive `alehdezp` review.
 
 ## History
 

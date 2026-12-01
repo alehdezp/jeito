@@ -38,6 +38,7 @@ import {
   LEAN_CTX_COMPATIBLE_VERSIONS,
   leanCtxTarget,
 } from "../extensions/shell/lean-ctx-runtime.mjs";
+import { buildPiSup } from "../extensions/idle-hibernate/scripts/build-pi-sup.mjs";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 export const REPO_ROOT = resolve(dirname(SCRIPT_PATH), "..");
 const MANAGED_FILES = ["settings.json", "SYSTEM.md", "APPEND_SYSTEM.md", "tool.yaml", "AGENTS.md"];
@@ -417,6 +418,30 @@ export function ensureShellLeanCtxRuntime(repoRoot, options = {}) {
   return { status: "missing", reason: existing.reason };
 }
 
+export function ensureIdleHibernatePiSup(repoRoot, options = {}) {
+  const extDir = join(repoRoot, "extensions", "idle-hibernate");
+  const outPath = join(extDir, "bin", "pi-sup");
+  if (!existsSync(extDir)) {
+    return { status: "skipped", reason: "extension-missing", outPath };
+  }
+  if (existsSync(outPath)) {
+    return { status: "ready", outPath };
+  }
+  try {
+    const res = buildPiSup({ outPath, silent: Boolean(options.silent ?? true) });
+    if (res?.ok && existsSync(outPath)) {
+      return { status: "built", outPath };
+    }
+    return { status: "skipped", reason: res?.reason ?? "unavailable", outPath };
+  } catch (error) {
+    return {
+      status: "skipped",
+      reason: error instanceof Error ? error.message : String(error),
+      outPath,
+    };
+  }
+}
+
 export function stageAggregateRelease(repoRoot, stagedDir) {
   const parentDir = dirname(stagedDir);
   const canonicalRepoRoot = realpathSync(repoRoot);
@@ -731,6 +756,10 @@ export function applyActivation(options = {}) {
       `or pass --allow-missing-shell-runtime to override.`
     );
   }
+  const ensurePiSup = typeof options.ensurePiSup === "function"
+    ? options.ensurePiSup
+    : ensureIdleHibernatePiSup;
+  const piSup = ensurePiSup(plan.repoRoot, { silent: true });
 
   mkdirSync(plan.agentDir, { recursive: true });
   mkdirSync(plan.backupDir, { recursive: true });
@@ -804,6 +833,7 @@ export function applyActivation(options = {}) {
     ...plan,
     mode: "apply",
     shellRuntime,
+    piSup,
     manifestPath: join(plan.backupDir, "manifest.json"),
   };
 }

@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: verified
 implementation_status: partial
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The skeleton representation decision for schema-validating providers"
 audience: contributor
 code: [extensions/index.ts::injectDeferredToolSchemas, extensions/index.ts::compactSchemaShape]

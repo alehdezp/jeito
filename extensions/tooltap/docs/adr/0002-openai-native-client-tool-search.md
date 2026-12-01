@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The GPT/OpenAI native tool-search representation decision"
 audience: contributor
 code: [extensions/index.ts::shouldUseNativeClientToolSearch, extensions/index.ts::injectDeferredToolSchemas, patches/add-client-tool-search.mjs]

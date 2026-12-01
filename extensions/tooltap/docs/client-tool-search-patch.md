@@ -43,7 +43,7 @@ This patch fixes both gaps so Pi can participate in the client-executed tool_sea
 ## How to apply
 
 ```bash
-cd ~/.pi/agent/extensions/pi-tool-search-apadron
+cd ~/.pi/agent/extensions/pi-tool-search-alehdezp
 
 # Prerequisite: dynamic dispatch patch must be applied first
 node patches/apply-pi-dynamic-dispatch.mjs
@@ -61,7 +61,7 @@ The patches modify compiled `.js` files in `node_modules`. After `npm update` or
 To reapply:
 
 ```bash
-cd ~/.pi/agent/extensions/pi-tool-search-apadron
+cd ~/.pi/agent/extensions/pi-tool-search-alehdezp
 node patches/apply-pi-dynamic-dispatch.mjs
 node patches/add-client-tool-search.mjs
 # Then /reload in Pi

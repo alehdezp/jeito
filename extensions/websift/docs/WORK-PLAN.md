@@ -24,13 +24,13 @@ This August 2026 queue is retained for its decisions, experiment accounting and 
 3. Re-derive the budget from the ledger below; never trust an in-chat running total.
 4. Pick exactly one open subgoal. Update its status line here when starting,
    and record its outcome before moving to the next.
-5. Stop for `apadron` at: public contract changes, provider role/default selection,
+5. Stop for `alehdezp` at: public contract changes, provider role/default selection,
    skill-owner cutover, APPEND wording, commit boundaries that touch non-web paths,
    destructive actions, or budget exhaustion.
 
 ## Budget ledger (owner authority)
 
-- Cumulative ceiling: **$13.00** (raised by `apadron` 2026-08-04 from $10.00 with an additional $3.00 creative-provider mastery allowance).
+- Cumulative ceiling: **$13.00** (raised by `alehdezp` 2026-08-04 from $10.00 with an additional $3.00 creative-provider mastery allowance).
 - Conservative consumed through apprenticeship v2: **$6.815** = $3.732
   (through the harness-learning pre-master, goal checkpoint) + $3.083
   (apprenticeship v2 95-cell operation;
@@ -117,7 +117,7 @@ Status values: `open` | `in-progress` | `blocked-on-owner` | `done`.
 - **Resume:** `.tmp/apprenticeship-v2-adjudication-and-tool-decisions-20260803.md`
   §7 and `.tmp/w1-credential-free/source-adjudication.md`.
 - **Work:** two governance rounds and both primary-source adjudications completed.
-- **Done:** `apadron` accepted §7 and corrected the answer names to
+- **Done:** `alehdezp` accepted §7 and corrected the answer names to
   `web_answer_exa` and `web_answer_linkup`; reviewer objections remain recorded.
 - **Budget:** $0 planned; $0.016 route incident tracked in the ledger above.
 
@@ -154,7 +154,7 @@ Status values: `open` | `in-progress` | `blocked-on-owner` | `done`.
 
 - **Decision it unlocks:** agents construct advanced calls correctly on first contact.
 - **Resume:** `src/tools/web-search-specialists.ts`, `src/tools/web-answer-specialists.ts`, and `tests/web-specialists.test.mjs`.
-- **Work:** `apadron` accepted the council-reviewed W3-derived wording. At the W4 checkpoint, every then-dormant specialist owned one concise `promptSnippet` and exactly one coherent active-only `promptGuidelines` string; registration, APPEND, defaults, and activation remained untouched until the later owner gate.
+- **Work:** `alehdezp` accepted the council-reviewed W3-derived wording. At the W4 checkpoint, every then-dormant specialist owned one concise `promptSnippet` and exactly one coherent active-only `promptGuidelines` string; registration, APPEND, defaults, and activation remained untouched until the later owner gate.
 - **Done:** coordinator-run focused specialist tests pass 2/2 and package typecheck is clean. A fresh Qwen trajectory, given only the `web_search_x` and `web_answer_exa` cards plus two hard scenarios, produced first-attempt-valid calls under the current TypeBox schemas and correctly kept synthesis/structured output unfetched until primary-source verification. Independent Qwen and DeepSeek agents then received the same W4 source-verification task and both returned PASS; neither substituted for the coordinator checks.
 - **Budget:** $0.
 
@@ -188,7 +188,7 @@ Status values: `open` | `in-progress` | `blocked-on-owner` | `done`.
 
 ### W8 — Deferred and owner-gated items
 
-- Public specialist activation — **done 2026-08-04**. `apadron` accepted all four; `index.ts` registers them with no fallback/default change. The aggregate full-harness policy keeps the everyday four at startup and the specialists lazy-discoverable.
+- Public specialist activation — **done 2026-08-04**. `alehdezp` accepted all four; `index.ts` registers them with no fallback/default change. The aggregate full-harness policy keeps the everyday four at startup and the specialists lazy-discoverable.
 - Query-aware retained passage narrowing remains deferred (2026-08-01; reopen gate in ROADMAP Increment 7).
 - APPEND wording evolution remains owner-gated via `op-edit-system-prompt`; activation required no APPEND change because tool-local guidance and the research playbook already own specialist behavior.
 

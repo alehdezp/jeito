@@ -12,7 +12,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "tooltap ADR index, metadata contract, and decision-change procedure"
 audience: contributor
 code: [extensions/index.ts]

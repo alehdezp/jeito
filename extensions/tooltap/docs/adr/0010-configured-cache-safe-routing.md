@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "One-control model routing and cache-safe additional-tool execution"
 audience: contributor
 code: [extensions/index.ts]

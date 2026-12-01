@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Provider/research guidance lifecycle, W1/W2, W3/W4, first-use hooks, cross-tool APPEND routing, and recommendation evolution"
 audience: contributor
 parent: docs/adr/0005-provider-evaluation-and-guidance/README.md
@@ -25,7 +25,7 @@ related: [docs/WORK-PLAN.md, docs/adr/0005-provider-evaluation-and-guidance/0004
 
 This micro-decision inherits its objective and settled constraints from [ADR-005 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. Extension-owned skills, tool-local first-use guidance, scenario-bounded provider guidance, and package-resource proof are implemented; restarted-process identity after the 2026-08-04 collision repair remains open.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. Extension-owned skills, tool-local first-use guidance, scenario-bounded provider guidance, and package-resource proof are implemented; restarted-process identity after the 2026-08-04 collision repair remains open.
 
 ## Authority by layer
 
@@ -170,7 +170,7 @@ After an accepted contract or apprenticeship decision:
 6. preserve the replaced recommendation and reason in the apprenticeship ADR decision history;
 7. add multi-provider and repeated-query examples only after the live schema lands;
 8. keep rejection mutation, primary-source fetching, and closure independent of provider rankings.
-9. update first-use hooks and provider-expanded guidance only after the current contract, conformance, focused evidence, and interactive `apadron` selection agree; keep the universal APPEND route separate.
+9. update first-use hooks and provider-expanded guidance only after the current contract, conformance, focused evidence, and interactive `alehdezp` selection agree; keep the universal APPEND route separate.
 
 Every provider/tool exercise that can change guidance must leave durable evidence in
 this extension: contracts in `docs/upstreams/`, apprenticeship method/results/decisions in
@@ -225,6 +225,6 @@ The preserved migration backup and source manifests prove the historical method:
 - 2026-07-28: Verified the duplicate `research` name behavior against current Pi loading: the first path wins and the later owner is rejected with a collision diagnostic.
 - 2026-07-31: added first-use hooks and provider-expanded guidance as post-contract, post-conformance, post-apprenticeship, interactive-owner rollout surfaces; no trigger or provider recommendation was selected.
 - 2026-07-31: after explicit owner approval, completed the disk cutover to package-owned `research` and `mini-research`, moved the original global tree to the rollback path, and verified parser/resource identity.
-- 2026-07-31: `apadron` reloaded Pi and confirmed both package-owned skills are present and working, closing restarted-process identity verification.
+- 2026-07-31: `alehdezp` reloaded Pi and confirmed both package-owned skills are present and working, closing restarted-process identity verification.
 - 2026-08-04: narrowed APPEND to cross-tool evidence routing and delegated complete ordinary tool use to ADR-001.005 and each registered tool definition.
 - 2026-08-04: a later `~/.agents/skills/research` collision was observed after reload. Renamed that generic helper to manual-only `background-research`, restored the websift extension as the sole active `$research` owner, updated W3/W4 guidance for four startup tools plus four exact-name lazy specialists, and added standalone websift skill-resolution proof; restart verification remains pending.

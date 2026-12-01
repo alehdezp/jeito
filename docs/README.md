@@ -34,7 +34,7 @@ Use the document that owns the question. Historical ADRs explain prior decisions
 | How are optional third-party packages handled? | [`recommendations.md`](recommendations.md) |
 | How should tool guidance be owned? | [`tool-guidance-architecture.md`](tool-guidance-architecture.md) |
 | What full-harness defaults ship in Git? | [`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md) and [`config/tool.yaml`](../config/tool.yaml) |
-| How do `alehdezp/jeito` core and `alehdezp/jeito-kit` split? | [`two-repo-architecture.md`](two-repo-architecture.md) and [`config/kit/kit.yaml`](../config/kit/kit.yaml) |
+| How do `alehdezp/jeito` core and optional companion forks split? | [`two-repo-architecture.md`](two-repo-architecture.md) and [`config/kit/kit.yaml`](../config/kit/kit.yaml) |
 | How do agents scaffold and maintain evolving intent without a session log? | [`goal-management`](../extensions/guidepin/skills/goal-management/SKILL.md) and [`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md) |
 
 ## Extensions

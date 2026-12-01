@@ -542,6 +542,7 @@ test("4. Idle reaper (JEITO_LSP_IDLE_MS=800) shuts down idle TS server within 1.
   const trackedPids = new Set();
 
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "idle-reaper-test", type: "module" }), "utf8");
+  mkdirSync(join(dir, "node_modules"), { recursive: true });
   writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, target: "ES2022", module: "ESNext", noEmit: true } }), "utf8");
   const targetFile = join(dir, "index.ts");
   writeFileSync(targetFile, "export const count: number = 1;\n", "utf8");

@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: completed
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Provider/method tool decomposition, naming exceptions, one-attempt dispatch, answer-provider evidence gates, and diversity-preserving retention"
 audience: mixed
 parent: docs/adr/0001-product-and-evidence/README.md
@@ -23,7 +23,7 @@ related: [docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, 
 
 ## ADR parent and current state
 
-`apadron` selected a provider/method split rather than a common multi-provider search lane. On 2026-10-14 the owner selected TinyFish exclusively for `web_search`, using the existing credential and retaining one request with no provider fallback. This supersedes the earlier Serper route without asserting comparative search superiority. `web_answer` remains the simple provisional Exa orientation tool; library documentation owns the separate lazy `context7` tool and `web_lookup` owns skill/package catalogs. Every retained specialist has one provider/method owner and preserves provider-native semantics. GCF is the settled model-visible format for structured provider output; fetched content and answer prose remain text.
+`alehdezp` selected a provider/method split rather than a common multi-provider search lane. On 2026-10-14 the owner selected TinyFish exclusively for `web_search`, using the existing credential and retaining one request with no provider fallback. This supersedes the earlier Serper route without asserting comparative search superiority. `web_answer` remains the simple provisional Exa orientation tool; library documentation owns the separate lazy `context7` tool and `web_lookup` owns skill/package catalogs. Every retained specialist has one provider/method owner and preserves provider-native semantics. GCF is the settled model-visible format for structured provider output; fetched content and answer prose remain text.
 
 ## Decision
 
@@ -167,7 +167,7 @@ Revisit when an accepted specialist duplicates default search, when a proposed s
 - 2026-08-03: current Linkup `/search` authority isolated the packet's T04 HTTP 400: `fromDate` must be earlier than `toDate`. Equal/reversed Tavily and Linkup bounds now fail locally as `invalid_input`; this closes the observed request-recovery gap without another paid call and moves the frontier to public answer shape.
 - 2026-08-03: owner selected lazy provider-specific Exa and Linkup answer tools and rejected one cross-provider `web_answer`, while explicitly deferring implementation, activation, provider retention guidance, and advanced instructions until coordinator-led apprenticeship demonstrated scoped competence. The final `web_answer_exa` and `web_answer_linkup` names were accepted on 2026-08-04.
 - 2026-08-04: owner accepted the amended four-tool schema with answer names `web_answer_exa` and `web_answer_linkup`. W2 implemented all four as dormant registration functions; focused deterministic proof, package typecheck, the 291-test suite, and one cold-model call-construction trajectory pass. `index.ts` remains unchanged, so activation and W3 guidance are still open.
-- 2026-08-04: after W3 scenario evidence and W4 first-use guidance passed, `apadron` activated all four specialists. `index.ts` now registers eight unique tools; aggregate startup policy keeps the everyday four upfront and specialists lazy-discoverable.
+- 2026-08-04: after W3 scenario evidence and W4 first-use guidance passed, `alehdezp` activated all four specialists. `index.ts` now registers eight unique tools; aggregate startup policy keeps the everyday four upfront and specialists lazy-discoverable.
 - 2026-08-04: owner removed the duplicate common multi-provider search lane. `web_search` became Serper-only under an explicit naming exception; provisional `web_search_tavily` and `web_search_linkup` joined retained `web_search_exa` and `web_search_x` for W12 retention testing.
 - 2026-08-05: W12 ran 30 matched Serper/Tavily/Linkup Search cells plus direct primary adjudication. Serper retained only query/country with fixed 10 leads; Tavily was constrained to basic/general query/full-name-country; public Linkup Search was removed while Linkup Answer/fetch/internal operations stayed. Independent DeepSeek/Qwen reviews passed the evidence and decision boundary.
 - 2026-08-10: owner retained startup `web_answer` only as one provisional Exa orientation attempt and removed generic verify/research, fetched-evidence budgeting, and provider routing after a live verify result cited six identities while displaying one fetched source. `$mini-research`/`$research` now own verification/investigation; all answer tools reserve every source identity in model-visible `sourceIndex` before budgeting answer/passages.

@@ -12,7 +12,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Provider evaluation program, child boundaries, and evidence-to-guidance lifecycle"
 audience: contributor
 parent: docs/adr/README.md
@@ -97,4 +97,4 @@ Revisit this master when the reviewed provider set changes, Pi's schema/runtime 
 
 This family previously lived in an incorrectly named decision-record folder. On 2026-07-28 the user corrected the artifact type to ADR and requested master/child grouping, five-level confidence, and concrete code/non-ADR relationships. The provider decisions and execution objective were preserved while authority moved to `docs/adr/0005-provider-evaluation-and-guidance/`.
 
-On 2026-07-31 `apadron` replaced the benchmark-first 12/48 plan with provider apprenticeship and targeted comparisons after the scaffold grew without producing practical provider guidance.
+On 2026-07-31 `alehdezp` replaced the benchmark-first 12/48 plan with provider apprenticeship and targeted comparisons after the scaffold grew without producing practical provider guidance.

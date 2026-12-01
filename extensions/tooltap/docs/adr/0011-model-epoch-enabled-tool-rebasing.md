@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: tested
 implementation_status: partial
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Model-epoch baseline versus late-bound enabled-tool classification"
 audience: contributor
 code: [extensions/index.ts]

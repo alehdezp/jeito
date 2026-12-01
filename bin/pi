@@ -9,8 +9,16 @@ set -euo pipefail
 # - Wraps interactive Herdr TUI launches in `pi-sup` when compiled, skipping
 #   non-interactive/subcommand invocations (--mode, -p, --no-extensions, etc.).
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+_SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$_SOURCE" ]]; do
+  _SOURCE_DIR="$(cd -P "$(dirname "$_SOURCE")" && pwd)"
+  _SOURCE="$(readlink "$_SOURCE")"
+  [[ "$_SOURCE" != /* ]] && _SOURCE="${_SOURCE_DIR}/${_SOURCE}"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_SOURCE")" && pwd)"
+SCRIPT_REAL="${SCRIPT_DIR}/$(basename "$_SOURCE")"
+REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+unset _SOURCE _SOURCE_DIR
 
 # 1. Hydrate login-shell env ONLY on non-TTY GUI launches (e.g. T3 Code --mode rpc)
 #    so GUI-launched Pi inherits user PATH and API keys across zsh/fish/bash with
@@ -18,7 +26,14 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 if [ ! -t 0 ] && [ "${PI_SHELL_HYDRATED:-}" != "1" ] && [ "${PI_SHELL_HYDRATE:-1}" != "0" ]; then
   USER_SHELL="${SHELL:-/bin/zsh}"
   if [ -x "$USER_SHELL" ]; then
+    _env_started=0
     while IFS= read -r -d '' _env_entry; do
+      if [[ "$_env_started" -eq 0 ]]; then
+        if [[ "$_env_entry" == "__JEITO_ENV_START__" ]]; then
+          _env_started=1
+        fi
+        continue
+      fi
       _env_key="${_env_entry%%=*}"
       _env_val="${_env_entry#*=}"
       case "$_env_key" in
@@ -28,7 +43,17 @@ if [ ! -t 0 ] && [ "${PI_SHELL_HYDRATED:-}" != "1" ] && [ "${PI_SHELL_HYDRATE:-1
         PATH)
           if [ -n "$_env_val" ]; then
             if [ -n "${PATH:-}" ]; then
-              export PATH="${PATH}:${_env_val}"
+              _merged_path=""
+              IFS=':' read -r -a _path_parts <<< "${_env_val}:${PATH}"
+              for _p in ${_path_parts[@]+"${_path_parts[@]}"}; do
+                [ -z "$_p" ] && continue
+                case ":${_merged_path}:" in
+                  *":${_p}:"*) ;;
+                  *) _merged_path="${_merged_path:+${_merged_path}:}${_p}" ;;
+                esac
+              done
+              export PATH="${_merged_path:-$_env_val}"
+              unset _merged_path _path_parts _p
             else
               export PATH="$_env_val"
             fi
@@ -39,8 +64,8 @@ if [ ! -t 0 ] && [ "${PI_SHELL_HYDRATED:-}" != "1" ] && [ "${PI_SHELL_HYDRATE:-1
       if [[ "$_env_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ -z "${!_env_key+x}" ]]; then
         export "$_env_key=$_env_val"
       fi
-    done < <("$USER_SHELL" -ilc 'env -0' 2>/dev/null || true)
-    unset _env_entry _env_key _env_val
+    done < <("$USER_SHELL" -ilc 'printf "\\0__JEITO_ENV_START__\\0"; env -0' </dev/null 2>/dev/null || true)
+    unset _env_started _env_entry _env_key _env_val
   fi
   export PI_SHELL_HYDRATED=1
 fi
@@ -76,7 +101,7 @@ if [[ ! -f "$PI_CLI" ]]; then
 fi
 if [[ ! -f "$PI_CLI" ]]; then
   for _pi_cand in "$NODE_PREFIX/bin/pi" "/opt/homebrew/bin/pi" "/usr/local/bin/pi"; do
-    if [[ -x "$_pi_cand" && "$_pi_cand" != "${BASH_SOURCE[0]}" ]]; then
+    if [[ -x "$_pi_cand" && "$_pi_cand" != "${BASH_SOURCE[0]}" && "$_pi_cand" != "$SCRIPT_REAL" ]]; then
       exec "$_pi_cand" "$@"
     fi
   done

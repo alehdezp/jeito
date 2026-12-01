@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Provider selection, failure classification, and fallback policy"
 audience: contributor
 parent: docs/adr/0002-internal-architecture/README.md
@@ -26,7 +26,7 @@ related: [docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, 
 
 This micro-decision inherits its objective and settled constraints from [ADR-002 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Decision
 
@@ -46,7 +46,7 @@ Then run **first-fit**: try the top candidate; fall back only on an eligible fai
 
 ### Tavily-preferred known-URL research families
 
-`src/routing.ts` holds exact host/path rules for OpenAI News/Index, Anthropic News, Hugging Face Papers, TechCrunch, LinkedIn company posts, Juejin, 36Kr, YourStory, WSJ AI, Ars AI, GitHub Trending, Bloomberg Technology, Bilibili home/AI lists, Inc42 root, and Economic Times Technology. These routes came from the fixed 37-source comparison and explicit `apadron` acceptance. Path-specific rules keep the preference within those research pages. Tavily must still be enabled and credentialed; otherwise ordinary candidate selection continues without it.
+`src/routing.ts` holds exact host/path rules for OpenAI News/Index, Anthropic News, Hugging Face Papers, TechCrunch, LinkedIn company posts, Juejin, 36Kr, YourStory, WSJ AI, Ars AI, GitHub Trending, Bloomberg Technology, Bilibili home/AI lists, Inc42 root, and Economic Times Technology. These routes came from the fixed 37-source comparison and explicit `alehdezp` acceptance. Path-specific rules keep the preference within those research pages. Tavily must still be enabled and credentialed; otherwise ordinary candidate selection continues without it.
 
 ## Explicit provider
 

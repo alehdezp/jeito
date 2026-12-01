@@ -31,7 +31,7 @@ Minimalism applies to scaffolding, abstractions, and proof—not to dropping the
 agreed provider capability. Complete implementation does not imply complete public
 exposure.
 
-The product outcome is not merely consolidation. jeito must make difficult current, novel, strange, AI-heavy, social, video, and long-tail research more accurate and context-efficient. Source review establishes contracts; operation conformance establishes readiness; focused provider apprenticeship establishes practical behavior; targeted comparisons inform unresolved cost/quality trade-offs; `apadron` interactively selects provider roles, advanced schemas, fallbacks, and guidance. No lower stage may promote itself into the next authority.
+The product outcome is not merely consolidation. jeito must make difficult current, novel, strange, AI-heavy, social, video, and long-tail research more accurate and context-efficient. Source review establishes contracts; operation conformance establishes readiness; focused provider apprenticeship establishes practical behavior; targeted comparisons inform unresolved cost/quality trade-offs; `alehdezp` interactively selects provider roles, advanced schemas, fallbacks, and guidance. No lower stage may promote itself into the next authority.
 
 ## Current release state
 
@@ -182,7 +182,7 @@ The roadmap is complete when:
    treating `web_answer` as a replacement;
 7. a small set of integrated proofs establishes real Pi tool behavior and the
    important internal provider boundaries.
-8. hard current/novel/social/video/multi-hop scenarios can be narrowed to source-faithful evidence with measured context use, and final provider/schema/guidance selection is made interactively with `apadron`.
+8. hard current/novel/social/video/multi-hop scenarios can be narrowed to source-faithful evidence with measured context use, and final provider/schema/guidance selection is made interactively with `alehdezp`.
 
 ### Explicit non-goals
 
@@ -412,7 +412,7 @@ Each operation needs one representative request/response proof, not one test per
 3. **Deterministic operation inventory complete 2026-07-31; live integration exercised 2026-08-01:** representative proofs cover reviewed HTTP/API request mappings, response envelopes, evidence classes, and shared failure/cancellation boundaries. The Pi package lookup proof reaches its real bounded registry request. GitHub clone/`gh`, PDF `unpdf`, and YouTube `yt-dlp` remain environment-dependent integration paths rather than synthetic unit seams; focused live apprenticeship has now exercised each. Conformance selects no provider role or guidance.
 4. **Research-skill cutover and restarted-process proof complete 2026-07-31:** copied and compared the complete historical method under `.tmp/web-research-skill-migration/`, preserving 33/33 source files, 26 byte-identical files, all templates, six unchanged references, eligibility contracts, rejection mutation, source verification, compact state, and G0–G5 closure. After explicit owner approval, moved the global owner to `~/.pi/agent/.skill_backups/research-pre-jeito-20260731` and installed `skills/research/` plus `skills/mini-research/`. Pi parser and package-resource proof found both package skills model-invocable with no duplicate; after reload, both skills were confirmed present and working. Provider recommendations, first-use hooks, and expanded guidance now follow accepted apprenticeship recipes and targeted comparisons.
 
-Stop for `apadron` before prototyping the complementary retrieval architecture, deciding generic-video scope, exceeding the remaining cumulative live-provider budget, or changing APPEND/final provider roles.
+Stop for `alehdezp` before prototyping the complementary retrieval architecture, deciding generic-video scope, exceeding the remaining cumulative live-provider budget, or changing APPEND/final provider roles.
 
 ### Increment 7 — provider apprenticeship and targeted comparisons
 
@@ -445,7 +445,7 @@ Use a small reusable set of hard situations—unknown vocabulary, exact current 
 
 ### Increment 8 — public selection, guidance, and rollout
 
-Use accepted apprenticeship recipes and targeted comparison results as scoped decision evidence. `apadron` interactively selects common fields, provider-specific branches, internal/documented-only operations, fallback roles, and cost/quality trade-offs. One call or task never creates a global provider winner.
+Use accepted apprenticeship recipes and targeted comparison results as scoped decision evidence. `alehdezp` interactively selects common fields, provider-specific branches, internal/documented-only operations, fallback roles, and cost/quality trade-offs. One call or task never creates a global provider winner.
 
 Fetch-provider selection closed 2026-08-02 after 171 fixed-URL observations over 37 source cases and explicit owner review. Native remains the general default and owns GitHub/PDF/YouTube locator specialties. Tavily basic runs first for the accepted host/path families where it was materially richer for current AI/news/tool/regional research; otherwise it is one visible fallback after an eligible Native empty/thin extraction. Linkup static/rendered stays explicit because rendering rescued zero static failures across 16 candidates, and Tavily advanced stays explicit because it did not earn a general retry role. The same slice repairs origin 401/403 handling so a blocked website cannot disable credential-free Native session-wide.
 

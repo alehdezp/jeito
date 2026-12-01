@@ -28,6 +28,18 @@ When `PI_HIBERNATE_SUPERVISOR_PID` is absent, does not match `process.ppid`, or 
 - **Escape-aware wake draining:** Drains trailing terminal escape replies (`\033[O`, `\033[I`, DA, OSC) without blind `tcflush()` so fast keystrokes and `herdr agent prompt` payloads are never dropped.
 - **LSP-friendly active-job gating:** Checks `ShellSession` active background jobs (`Symbol.for("pi.jeito.shellActiveJobs.v1")`) and active subagents instead of blocking on idle `codeweave-pi` LSP children, and invokes `Symbol.for("pi.jeito.preHibernateHooks.v1")` (shutting down warm LSP servers cleanly) right before `ctx.shutdown()`.
 
+## Install from an editable checkout
+
+```bash
+cd /absolute/path/to/jeito
+npm install --omit=dev \
+  --workspace @alehdezp/idle-hibernate \
+  --include-workspace-root=false &&
+pi install "$PWD/extensions/idle-hibernate"
+```
+
+Register it through the aggregate manifest or standalone, never both.
+
 ## Build & Verification
 
 ```bash

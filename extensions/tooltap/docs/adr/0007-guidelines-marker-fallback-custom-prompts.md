@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: tested
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The guideline-delivery fallback for ordinary (non-native) routes under custom system prompts"
 audience: contributor
 code: [extensions/index.ts::rewriteGuidelinesSection, gauntlet.ts]

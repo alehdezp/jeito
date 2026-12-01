@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: measured
 implementation_status: partial
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The activation-state model and provider-route selection for hidden tools"
 audience: contributor
 code: [extensions/index.ts::requestEnable, extensions/index.ts::registerToolProxy, extensions/index.ts::hasProxiableTools, extensions/index.ts::injectDeferredToolSchemas]

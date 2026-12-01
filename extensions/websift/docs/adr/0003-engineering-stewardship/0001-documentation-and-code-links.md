@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Comment policy, ADR/code edges, and retrieval-first documentation conventions"
 audience: contributor
 parent: docs/adr/0003-engineering-stewardship/README.md
@@ -25,7 +25,7 @@ related: [AGENTS.md, docs/adr/README.md, docs/adr/0004-operations-and-evolution/
 
 This micro-decision inherits its objective and settled constraints from [ADR-003 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns the decision. Current metadata: `decision_status: accepted`, `confidence: confirmed`, `evidence_grade: verified`, and `implementation_status: validated`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 ## Comment policy
 

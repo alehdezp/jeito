@@ -12,7 +12,7 @@ decision_status: accepted
 confidence: evidence-backed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Internal architecture and shared runtime invariants"
 audience: contributor
 parent: docs/adr/README.md

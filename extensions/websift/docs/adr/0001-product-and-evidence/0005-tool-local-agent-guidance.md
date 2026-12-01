@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: implemented
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Runtime agent-guidance placement and non-duplication across every jeito websift tool"
 audience: mixed
 parent: docs/adr/0001-product-and-evidence/README.md
@@ -86,7 +86,7 @@ Revisit ADR-001.005 if Pi gains a richer structured guidance contract, a represe
 
 - 2026-09-30: owner reported systematic non-use of Context7/catalog lookup. Added concrete selection cues to already-visible web tools and both research depths; fixed catalog request construction/pagination and documented Context7 exact-ID dispatch. Source typecheck passed; agent selection and live runtime behavior remain unverified.
 
-- 2026-08-04: `apadron` rejected the proposed APPEND-level `web_fetch` usage paragraph, clarified that `query_terms` and `context` are normally supplied together on a new call for one-call adaptation, separated that rule from reuse of already-returned content, and extended tool-local guidance ownership to the whole jeito websift stack.
-- 2026-08-04: `apadron` kept `promptGuidelines` as the Pi-required `string[]` but selected one multiline Markdown string per tool. All eight cards now include a schema-valid advanced example and local recovery/stop behavior; `mini-research` relies on the startup cards, while `$research` owns cross-tool rejection memory, specialist selection, and complex coordination.
-- 2026-08-12: `apadron` reaffirmed that APPEND owns only evidence routing, active tools own ordinary construction/interpretation/recovery/stop guidance, and research skills own harder cross-source strategy. Serper zero-organic responses became successful scoped outcomes rather than `failureClass:"empty"`.
+- 2026-08-04: `alehdezp` rejected the proposed APPEND-level `web_fetch` usage paragraph, clarified that `query_terms` and `context` are normally supplied together on a new call for one-call adaptation, separated that rule from reuse of already-returned content, and extended tool-local guidance ownership to the whole jeito websift stack.
+- 2026-08-04: `alehdezp` kept `promptGuidelines` as the Pi-required `string[]` but selected one multiline Markdown string per tool. All eight cards now include a schema-valid advanced example and local recovery/stop behavior; `mini-research` relies on the startup cards, while `$research` owns cross-tool rejection memory, specialist selection, and complex coordination.
+- 2026-08-12: `alehdezp` reaffirmed that APPEND owns only evidence routing, active tools own ordinary construction/interpretation/recovery/stop guidance, and research skills own harder cross-source strategy. Serper zero-organic responses became successful scoped outcomes rather than `failureClass:"empty"`.
 - 2026-08-12: extended successful-zero semantics to all search specialists and catalog lookup branches, separated malformed provider contracts as `unavailable`, and made specialist recovery operation-aware without adding fallback or removing provider controls.

@@ -20,6 +20,7 @@ import {
   REPO_ROOT,
   STAGED_EXTENSIONS,
   applyActivation,
+  ensureIdleHibernatePiSup,
   planActivation,
   rollbackActivation,
 } from "../scripts/activate-live.mjs";
@@ -496,6 +497,25 @@ test("activate-live updates existing SYSTEM.md while preserving <!-- section: us
 
     rollbackActivation(applied.backupDir, { agentDir: fakeAgentDir });
     assert.equal(readFileSync(join(fakeAgentDir, "SYSTEM.md"), "utf8"), origSystem, "rollback must restore previous SYSTEM.md verbatim");
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ensureIdleHibernatePiSup compiles missing pi-sup during staging preflight (best-effort)", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "jeito-pi-sup-preflight-"));
+  try {
+    const extDir = join(tempRoot, "extensions", "idle-hibernate");
+    mkdirSync(extDir, { recursive: true });
+    const res = ensureIdleHibernatePiSup(tempRoot, { silent: true });
+    if (process.platform === "win32") {
+      assert.equal(res.status, "skipped");
+    } else {
+      assert.equal(res.status, "built", `expected pi-sup preflight to compile missing binary, got: ${JSON.stringify(res)}`);
+      assert.equal(existsSync(join(extDir, "bin", "pi-sup")), true);
+      const second = ensureIdleHibernatePiSup(tempRoot, { silent: true });
+      assert.equal(second.status, "ready");
+    }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

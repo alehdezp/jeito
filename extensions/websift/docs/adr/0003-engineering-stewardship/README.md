@@ -12,7 +12,7 @@ decision_status: accepted
 confidence: confirmed
 evidence_grade: verified
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Documentation/code relationship and maintainability/proof policy"
 audience: contributor
 parent: docs/adr/README.md

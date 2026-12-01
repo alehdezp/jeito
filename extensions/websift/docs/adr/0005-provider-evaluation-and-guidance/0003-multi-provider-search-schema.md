@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: evidence-backed
 evidence_grade: mixed
 implementation_status: superseded
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Historical multi-provider and repeated-provider web_search contract"
 audience: contributor
 parent: docs/adr/0005-provider-evaluation-and-guidance/README.md
@@ -24,7 +24,7 @@ related: [docs/adr/0001-product-and-evidence/0002-tool-surface-and-evidence.md, 
 
 ## ADR parent and current state
 
-This micro-decision is historical. On 2026-08-04 `apadron` removed the public `requests[]` provider union because it duplicated provider-specific search tools and concentrated unrelated schemas in one shallow interface. [ADR 1.3](../0001-product-and-evidence/0003-core-search-and-provider-specialists.md) now owns the current decision: `web_search` means Serper Search only, and other provider/method searches use explicit lazy tools.
+This micro-decision is historical. On 2026-08-04 `alehdezp` removed the public `requests[]` provider union because it duplicated provider-specific search tools and concentrated unrelated schemas in one shallow interface. [ADR 1.3](../0001-product-and-evidence/0003-core-search-and-provider-specialists.md) now owns the current decision: `web_search` means Serper Search only, and other provider/method searches use explicit lazy tools.
 
 The contract, trajectory evidence, and failure analysis below remain intact to explain why typed routing was once accepted and why it was later removed. None of the fields or execution semantics below describe current public `web_search` behavior.
 

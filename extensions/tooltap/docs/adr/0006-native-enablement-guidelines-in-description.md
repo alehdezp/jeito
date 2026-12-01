@@ -11,7 +11,7 @@ decision_status: superseded
 confidence: confirmed
 evidence_grade: tested
 implementation_status: validated
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "The guideline-delivery shape for the native OpenAI client tool_search enablement route"
 audience: contributor
 code: [extensions/index.ts::toolDefinitionForTool, gauntlet.ts]

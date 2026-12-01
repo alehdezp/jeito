@@ -11,7 +11,7 @@ decision_status: accepted
 confidence: user-stated
 evidence_grade: mixed
 implementation_status: in-progress
-decision_owner: apadron
+decision_owner: alehdezp
 owns: "Objective and scope for jeito websift"
 audience: mixed
 parent: docs/adr/0001-product-and-evidence/README.md
@@ -25,18 +25,18 @@ related: [docs/ROADMAP.md, docs/DESIGN.md]
 
 This micro-decision inherits its objective and settled constraints from [ADR-001 — the folder master ADR](README.md). It does not inherit confidence or evidence from sibling ADRs.
 
-`apadron` owns this decision. Current metadata: `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
+`alehdezp` owns this decision. Current metadata: `decision_status: accepted`, `confidence: user-stated`, `evidence_grade: mixed`, and `implementation_status: in-progress`. The metadata—not optimistic prose—governs whether dependent work may treat the decision as proved.
 
 > This ADR is also the persistent goal anchor for the effort. Re-read it at the
 > start of each session to resist drift; re-anchor every sub-task to it.
 
 ## Decision owner and commitment
 
-`apadron` owns this decision. The commitment: build one first-party jeito extension, `@alehdezp/websift` at `extensions/websift/`, with a minimal common search surface plus separately taught provider specialists over the existing grounded adapter layer.
+`alehdezp` owns this decision. The commitment: build one first-party jeito extension, `@alehdezp/websift` at `extensions/websift/`, with a minimal common search surface plus separately taught provider specialists over the existing grounded adapter layer.
 
 ## Objective (one sentence)
 
-Build one owned, coherent jeito websift extension that retains and improves the previous providers while making agents exceptionally accurate and context-efficient on hard current, novel, AI-heavy, social, video, and long-tail research; provider roles, advanced schemas, fallbacks, costs, and guidance are selected interactively by `apadron` from challengeable contract and focused apprenticeship evidence.
+Build one owned, coherent jeito websift extension that retains and improves the previous providers while making agents exceptionally accurate and context-efficient on hard current, novel, AI-heavy, social, video, and long-tail research; provider roles, advanced schemas, fallbacks, costs, and guidance are selected interactively by `alehdezp` from challengeable contract and focused apprenticeship evidence.
 
 ## Observable success
 
@@ -47,7 +47,7 @@ Build one owned, coherent jeito websift extension that retains and improves the 
 - Every result exposes selected provider, all attempts, sources, fallback/cache
   state, warnings, and a `responseId` for retained full content.
 - Agents can narrow difficult sources to the smallest source-faithful passages needed, widen to surrounding/full content when required, and retain rejection/evidence state instead of repeatedly dumping whole pages into context.
-- Operation conformance establishes eligibility; focused scenario evidence plus interactive `apadron` review selects specialist tools, advanced controls, fallbacks, and guidance.
+- Operation conformance establishes eligibility; focused scenario evidence plus interactive `alehdezp` review selects specialist tools, advanced controls, fallbacks, and guidance.
 - A fresh machine installs via Pi/npm lifecycle, runs `/skill:websift-setup`, and is
   operational; missing optional providers never break startup or warn at boot.
 - Every settled decision maps to a ADR; every ported behavior maps to a
@@ -96,7 +96,7 @@ retention, typed config, provenance ledger, setup, maintenance, and the evidence
 
 ## Constraints
 
-- Do not move/rename the live `~/.pi/agent/extensions/apadron-pi` checkout
+- Do not move/rename the live `~/.pi/agent/legacy-local-source` checkout
   (concurrent sessions depend on its path).
 - Do not uninstall/disable/mutate live packages during development; migration is
   a later, stopped-Pi transaction with rollback preserved.

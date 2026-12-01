@@ -1,6 +1,6 @@
 ---
-title: "Two-Repo Architecture: alehdezp/jeito vs. alehdezp/jeito-kit"
-description: "Clean 1-front-door MIT architecture for alehdezp/jeito plus isolated companion forks (billion-context, delta-pi) with zero node_modules patches."
+title: "Ecosystem Architecture: Single Front Door (alehdezp/jeito) + Companion Forks"
+description: "Clean 1-front-door MIT architecture for alehdezp/jeito plus isolated companion forks (billion-context, optional pi-antigravity and delta-pi) with zero node_modules patches."
 tags: [jeito, architecture, distribution, companion-forks]
 created: 2026-11-28
 updated: "2026-12-01"
@@ -18,7 +18,7 @@ related: [README.md, docs/getting-started.md, docs/recommendations.md, config/ki
 
 | Surface | `alehdezp/jeito` (Public MIT Front Door) | Isolated Companion Forks (Only When Hard Boundaries Require) |
 |---|---|---|
-| **Extensions** | All 10 MIT first-party extensions (`shell` + self-expiring `context-usage-guard`, `tooltap`, `draft-lift`, `guidepin`, `websift`, `codeweave-pi`, `fff-search`, `stall-guard`, `blocklist`, `idle-hibernate`) + standalone `context-diagnostics` | **`alehdezp/billion-context`** (MIT TypeScript fork of `ranxianglei/billion-context`, distributed via prebuilt `.tgz` release) & **`alehdezp/delta-pi`** (AGPL-3.0 copyleft quarantine until upstreamed) |
+| **Extensions** | All 10 MIT first-party extensions (`shell` + self-expiring `context-usage-guard`, `tooltap`, `draft-lift`, `guidepin`, `websift`, `codeweave-pi`, `fff-search`, `stall-guard`, `blocklist`, `idle-hibernate`) + standalone `context-diagnostics` | **`alehdezp/billion-context`** (MIT TypeScript fork of `ranxianglei/billion-context`, distributed via prebuilt `.tgz` release), optional **`alehdezp/pi-antigravity`** (zero-secret Antigravity provider & multi-account pool), & optional **`alehdezp/delta-pi`** (AGPL-3.0 copyleft quarantine until upstreamed) |
 | **Launcher & Sync** | Portable [`bin/pi`](../bin/pi) (non-TTY login-shell env hydration + V8 memory flags + `pi-sup`), `scripts/jeito-doctor.mjs`, and `scripts/upstream-sync.mjs` (status/fetch/rebase-check/test/APFS-canary/rollback) | Zero `node_modules/` binary or bundle patches across any repo |
 | **System prompt** | Provider-neutral [`config/SYSTEM.md`](../config/SYSTEM.md) + [`config/APPEND_SYSTEM.md`](../config/APPEND_SYSTEM.md) + optional `<!-- section: kit:* -->` overlay in [`config/kit/APPEND.kit-sections.md`](../config/kit/APPEND.kit-sections.md) | Host-owned `<!-- section: user:model-routing -->` and `<!-- section: user:platform -->` under `~/.pi/agent/APPEND_SYSTEM.md` |
 | **Tool policy** | Portable [`config/tool.yaml`](../config/tool.yaml) + declarative [`config/kit/kit.yaml`](../config/kit/kit.yaml) | Optional stock npm companions (`pi-herdr-agents`, `pi-cache-optimizer`, `pi-context-view`, `pi-debugger`) installed independently |
