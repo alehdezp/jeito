@@ -44,6 +44,8 @@ const CONTINUATION_STOP_PATTERN = /\bProvider stopped with:\s*CONTINUATION\b/i;
 
 export const MAX_CONSECUTIVE_LENGTH_SPIRALS = 2;
 export const MAX_CONSECUTIVE_CONTINUATIONS = 2;
+export const MAX_CONSECUTIVE_PARTIAL_LENGTH = 3;
+export const MAX_CONSECUTIVE_EMPTY_THINKING_STOPS = 1;
 export const THINKING_SPIRAL_RUNAWAY_CHARS = 96_000;
 export const THINKING_SPIRAL_RUNAWAY_MS = 240_000;
 export const THINKING_SPIRAL_TAIL_WINDOW = 4_000;
@@ -62,6 +64,15 @@ export const THINKING_SPIRAL_CONTINUE_PROMPT =
 
 export const CONTINUATION_CONTINUE_PROMPT =
   "[stall-guard: continuation-limit recovery] Upstream stream hit CONTINUATION limit mid-thought — emit your concrete tool call or probe now rather than restarting derivation from scratch.";
+
+export const PARTIAL_LENGTH_CONTINUE_PROMPT =
+  "Continue exactly from where your previous response was cut off at the output token limit. Do not repeat text that has already been emitted.";
+
+export const EMPTY_THINKING_CONTINUE_PROMPT =
+  "[stall-guard: empty-thinking recovery] Your previous turn ended with reasoning only and no visible response or tool call. Emit your concrete answer or next tool call now.";
+
+export const MANUAL_RETRY_CONTINUE_PROMPT =
+  "Continue from the last interrupted or failed step without repeating work that is already complete.";
 
 export interface StallGuardOptions {
   now?: () => number;
@@ -122,7 +133,7 @@ export function isReadOnlyToolProfile(toolNames: readonly string[] | undefined):
  */
 export function classifyStalledTurn(
   message: FinalAssistantMessage | undefined,
-): "stall" | "length_spiral" | "continuation" | "progress" | "none" {
+): "stall" | "length_spiral" | "length_partial" | "empty_thinking_stop" | "continuation" | "progress" | "none" {
   if (!message) return "none";
   const errorMessage = typeof message.errorMessage === "string" ? message.errorMessage : "";
   if (message.stopReason === "error" && STALL_TAG_PATTERN.test(errorMessage)) return "stall";
@@ -145,6 +156,16 @@ export function classifyStalledTurn(
       (b) => b?.type === "text" && typeof (b as { text?: unknown }).text === "string" && /\S/.test((b as { text: string }).text),
     );
     if (!hasToolCall && !hasVisibleText) return "length_spiral";
+    if (!hasToolCall && hasVisibleText) return "length_partial";
+  }
+  if (message.stopReason === "stop") {
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    const hasToolCall = blocks.some((b) => b?.type === "toolCall");
+    const hasVisibleText = blocks.some(
+      (b) => b?.type === "text" && typeof (b as { text?: unknown }).text === "string" && /\S/.test((b as { text: string }).text),
+    );
+    const hasThinking = blocks.some((b) => b?.type === "thinking");
+    if (!hasToolCall && !hasVisibleText && hasThinking) return "empty_thinking_stop";
   }
   return "progress";
 }
@@ -172,11 +193,20 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
   const now = options.now ?? (() => Date.now());
   let runActive = false;
   let stalledAt: number | undefined;
-  let stalledKind: "stall" | "length_spiral" | "continuation" | "thinking_watchdog" | undefined;
+  let stalledKind:
+    | "stall"
+    | "length_spiral"
+    | "length_partial"
+    | "empty_thinking_stop"
+    | "continuation"
+    | "thinking_watchdog"
+    | undefined;
   let pendingLengthSpiralSteer = false;
   let consecutiveResumes = 0;
   let consecutiveLengthSpirals = 0;
   let consecutiveContinuations = 0;
+  let consecutivePartialLength = 0;
+  let consecutiveEmptyThinkingStops = 0;
   let warnedExhausted = false;
 
   // Active mid-stream thinking-spiral watchdog state (O(1) per message_update).
@@ -225,6 +255,8 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
     consecutiveResumes = 0;
     consecutiveLengthSpirals = 0;
     consecutiveContinuations = 0;
+    consecutivePartialLength = 0;
+    consecutiveEmptyThinkingStops = 0;
     pendingLengthSpiralSteer = false;
     warnedExhausted = false;
   };
@@ -400,6 +432,8 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
         );
       if (hasProgress) {
         consecutiveContinuations = 0;
+        consecutivePartialLength = 0;
+        consecutiveEmptyThinkingStops = 0;
       }
     }
   });
@@ -431,7 +465,13 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
     }
     watchdogAbortPending = false;
     const kind = classifyStalledTurn(last);
-    if (kind === "stall" || kind === "length_spiral" || kind === "continuation") {
+    if (
+      kind === "stall"
+      || kind === "length_spiral"
+      || kind === "length_partial"
+      || kind === "empty_thinking_stop"
+      || kind === "continuation"
+    ) {
       stalledAt = last.timestamp;
       stalledKind = kind;
       return;
@@ -513,6 +553,40 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
       return;
     }
 
+    if (kind === "length_partial") {
+      pendingLengthSpiralSteer = false;
+      if (consecutivePartialLength >= MAX_CONSECUTIVE_PARTIAL_LENGTH) {
+        if (!warnedExhausted) {
+          warnedExhausted = true;
+          ctx.ui.notify(
+            `stall-guard: ${MAX_CONSECUTIVE_PARTIAL_LENGTH} output-length continuations in a row; waiting for your input`,
+            "warning",
+          );
+        }
+        return;
+      }
+      consecutivePartialLength += 1;
+      pi.sendUserMessage(PARTIAL_LENGTH_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      return;
+    }
+
+    if (kind === "empty_thinking_stop") {
+      pendingLengthSpiralSteer = false;
+      if (consecutiveEmptyThinkingStops >= MAX_CONSECUTIVE_EMPTY_THINKING_STOPS) {
+        if (!warnedExhausted) {
+          warnedExhausted = true;
+          ctx.ui.notify(
+            "stall-guard: empty thinking-only response persisted after recovery nudge; waiting for your input",
+            "warning",
+          );
+        }
+        return;
+      }
+      consecutiveEmptyThinkingStops += 1;
+      pi.sendUserMessage(EMPTY_THINKING_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      return;
+    }
+
     if (consecutiveResumes >= MAX_CONSECUTIVE_RESUMES) {
       if (!warnedExhausted) {
         warnedExhausted = true;
@@ -527,4 +601,58 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
     consecutiveResumes += 1;
     pi.sendUserMessage(STALL_CONTINUE_PROMPT, { deliverAs: "followUp" });
   });
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("retry", {
+      description: "Retry or continue the session when the last turn errored, stalled, or hit an output limit",
+      handler: async (args, ctx) => {
+        if (runActive || (typeof ctx?.isIdle === "function" && !ctx.isIdle())) {
+          ctx.ui.notify("stall-guard: session is currently active; wait for it to finish before /retry", "warning");
+          return;
+        }
+        const branch = ctx?.sessionManager?.getBranch?.() ?? [];
+        let newestMsg: { role?: string } & FinalAssistantMessage | undefined;
+        for (let i = branch.length - 1; i >= 0; i -= 1) {
+          const entry = branch[i];
+          if (entry?.type === "message" && entry.message) {
+            newestMsg = entry.message as { role?: string } & FinalAssistantMessage;
+            break;
+          }
+        }
+        const note = typeof args === "string" ? args.trim() : "";
+        const canRetry =
+          newestMsg?.role === "user"
+          || (newestMsg?.role === "assistant" && (
+            newestMsg.stopReason === "error"
+            || newestMsg.stopReason === "aborted"
+            || classifyStalledTurn(newestMsg) !== "progress"
+          ));
+        if (!canRetry && !note) {
+          ctx.ui.notify(
+            "stall-guard: last turn completed cleanly; nothing to retry (pass a note like '/retry <instruction>' to continue anyway)",
+            "info",
+          );
+          return;
+        }
+        stalledAt = undefined;
+        stalledKind = undefined;
+        watchdogAbortPending = false;
+        resetResumeBound();
+        const kind = newestMsg?.role === "assistant" ? classifyStalledTurn(newestMsg) : "none";
+        const prompt =
+          note
+          || (kind === "length_partial"
+            ? PARTIAL_LENGTH_CONTINUE_PROMPT
+            : kind === "empty_thinking_stop"
+              ? EMPTY_THINKING_CONTINUE_PROMPT
+              : kind === "length_spiral"
+                ? LENGTH_SPIRAL_CONTINUE_PROMPT
+                : kind === "continuation"
+                  ? CONTINUATION_CONTINUE_PROMPT
+                  : MANUAL_RETRY_CONTINUE_PROMPT);
+        ctx.ui.notify("stall-guard: retrying last turn", "info");
+        await pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+      },
+    });
+  }
 }

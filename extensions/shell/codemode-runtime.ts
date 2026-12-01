@@ -1,5 +1,12 @@
 // Patch the live classes supplied by Pi's TypeScript extension loader, not a
 // separately imported SDK copy. No files, launchers or native dispatchers change.
+import {
+  CONTEXT_USAGE_GUARD_KEY,
+  getContextUsageGuardStatus,
+  installProjectedContextUsageGuard,
+} from "./context-usage-guard.ts";
+export { CONTEXT_USAGE_GUARD_KEY, getContextUsageGuardStatus, installProjectedContextUsageGuard };
+
 const runtimeKey = Symbol.for("pi.agent.shell.codemodeRuntime.v1");
 type Native = any;
 type Lineage = {
@@ -14,6 +21,7 @@ type SessionState = {
 
 /** Install once per actual Pi class, including after extension reload. */
 export function installCodemodeRuntime(sdk: Native): void {
+  installProjectedContextUsageGuard(sdk);
   if (sdk.TOOL_CALL_SCOPE_RETENTION_API_VERSION === 1) return;
   const sessionPrototype = sdk.AgentSession?.prototype;
   const extensionPrototype = sdk.ExtensionRunner?.prototype;

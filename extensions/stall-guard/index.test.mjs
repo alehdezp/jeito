@@ -3,10 +3,15 @@ import test from "node:test";
 
 import stallGuard, {
   CONTINUATION_CONTINUE_PROMPT,
+  EMPTY_THINKING_CONTINUE_PROMPT,
   LENGTH_SPIRAL_CONTINUE_PROMPT,
+  MANUAL_RETRY_CONTINUE_PROMPT,
   MAX_CONSECUTIVE_CONTINUATIONS,
+  MAX_CONSECUTIVE_EMPTY_THINKING_STOPS,
   MAX_CONSECUTIVE_LENGTH_SPIRALS,
+  MAX_CONSECUTIVE_PARTIAL_LENGTH,
   MAX_CONSECUTIVE_RESUMES,
+  PARTIAL_LENGTH_CONTINUE_PROMPT,
   STALL_CONTINUE_PROMPT,
   THINKING_DEGENERATE_CLAUSE_MIN_CHARS,
   THINKING_DEGENERATE_CLAUSE_MIN_REPEATS,
@@ -70,11 +75,15 @@ function userMessage() {
 function makeApi({ initialThinkingLevel = "high", activeTools } = {}) {
   const sent = [];
   const handlers = {};
+  const commands = {};
   let thinkingLevel = initialThinkingLevel;
   const thinkingLevelChanges = [];
   const api = {
     on(event, handler) {
       handlers[event] = handler;
+    },
+    registerCommand(name, spec) {
+      commands[name] = spec;
     },
     sendUserMessage(content, options) {
       sent.push({ content, options });
@@ -93,6 +102,7 @@ function makeApi({ initialThinkingLevel = "high", activeTools } = {}) {
   return {
     sent,
     handlers,
+    commands,
     thinkingLevelChanges,
     getThinkingLevel: () => thinkingLevel,
     api,
@@ -787,4 +797,144 @@ test("Minor polish: countDegenerateClauseRepeats also splits semicolon and em-da
   const clause = "Wait let me double check the exact token offset calculation again";
   assert.equal(countDegenerateClauseRepeats(Array(5).fill(clause).join("; ")), 5);
   assert.equal(countDegenerateClauseRepeats(Array(5).fill(clause).join(" — ")), 5);
+});
+
+test("Phase A: bounded partial-output stopReason:length continuation (max 3, resets on normal stop/toolUse)", () => {
+  assert.equal(MAX_CONSECUTIVE_PARTIAL_LENGTH, 3);
+  const partialLengthMsg = (timestamp = 30_000) => ({
+    role: "assistant",
+    content: [{ type: "text", text: "Here is the first half of the analysis..." }],
+    stopReason: "length",
+    timestamp,
+  });
+  assert.equal(classifyStalledTurn(partialLengthMsg()), "length_partial");
+
+  const { sent, handlers, api } = makeApi();
+  stallGuard(api);
+  const msg = partialLengthMsg(30_010);
+  const notifications = [];
+  const ctx = makeCtx([msg], notifications);
+
+  for (let i = 0; i < MAX_CONSECUTIVE_PARTIAL_LENGTH + 2; i += 1) {
+    settleOn(handlers, ctx, msg);
+    handlers.input?.({ type: "input", text: PARTIAL_LENGTH_CONTINUE_PROMPT, source: "extension" }, ctx);
+  }
+  assert.equal(sent.length, 3, "must cap consecutive partial-length continuations at 3");
+  assert.equal(sent[0].content, PARTIAL_LENGTH_CONTINUE_PROMPT);
+  assert.equal(sent[0].options.deliverAs, "followUp");
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].kind, "warning");
+
+  // Normal toolUse progress resets the partial-length bound
+  handlers.turn_end?.({ message: progressMessage(30_020) }, ctx);
+  settleOn(handlers, ctx, msg);
+  assert.equal(sent.length, 4);
+
+  // Normal visible stop resets the partial-length bound
+  handlers.turn_end?.({
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "All done." }],
+      stopReason: "stop",
+      timestamp: 30_030,
+    },
+  }, ctx);
+  settleOn(handlers, ctx, msg);
+  assert.equal(sent.length, 5);
+});
+
+test("Phase A: 1-shot recovery nudge when assistant stops with thinking blocks only (0 text, 0 toolCalls)", () => {
+  assert.equal(MAX_CONSECUTIVE_EMPTY_THINKING_STOPS, 1);
+  const emptyThinkingMsg = (timestamp = 40_000) => ({
+    role: "assistant",
+    content: [{ type: "thinking", thinking: "Let me plan the answer carefully..." }],
+    stopReason: "stop",
+    timestamp,
+  });
+  assert.equal(classifyStalledTurn(emptyThinkingMsg()), "empty_thinking_stop");
+  // Visible text with thinking is normal progress, NEVER empty_thinking_stop
+  assert.equal(
+    classifyStalledTurn({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "plan" },
+        { type: "text", text: "Final answer." },
+      ],
+      stopReason: "stop",
+      timestamp: 40_001,
+    }),
+    "progress",
+  );
+
+  const { sent, handlers, api } = makeApi();
+  stallGuard(api);
+  const msg = emptyThinkingMsg(40_010);
+  const notifications = [];
+  const ctx = makeCtx([msg], notifications);
+
+  // 1st empty thinking stop -> 1-shot nudge
+  settleOn(handlers, ctx, msg);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].content, EMPTY_THINKING_CONTINUE_PROMPT);
+  assert.equal(sent[0].options.deliverAs, "followUp");
+
+  // 2nd consecutive empty thinking stop -> stops and warns once (strict 1-shot)
+  handlers.input?.({ type: "input", text: EMPTY_THINKING_CONTINUE_PROMPT, source: "extension" }, ctx);
+  settleOn(handlers, ctx, msg);
+  assert.equal(sent.length, 1);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].kind, "warning");
+});
+
+test("Phase A: /retry slash command retries errored/stalled turns safely and refuses clean completed turns without a note", async () => {
+  const { sent, commands, handlers, api } = makeApi();
+  stallGuard(api);
+  assert.ok(commands.retry, "/retry command must be registered");
+
+  // 1. Clean completed turn with no note -> refuses politely without sending message
+  const cleanMsg = {
+    role: "assistant",
+    content: [{ type: "text", text: "Done." }],
+    stopReason: "stop",
+    timestamp: 50_001,
+  };
+  const cleanNotes = [];
+  await commands.retry.handler("", { ...makeCtx([cleanMsg], cleanNotes), isIdle: () => true });
+  assert.equal(sent.length, 0);
+  assert.equal(cleanNotes.length, 1);
+  assert.equal(cleanNotes[0].kind, "info");
+
+  // 2. Active run -> refuses while busy
+  const busyNotes = [];
+  handlers.agent_start?.({}, makeCtx([]));
+  await commands.retry.handler("", { ...makeCtx([stallMessage(50_002)], busyNotes), isIdle: () => false });
+  assert.equal(sent.length, 0);
+  assert.equal(busyNotes.length, 1);
+  assert.equal(busyNotes[0].kind, "warning");
+  handlers.agent_end?.({ messages: [stallMessage(50_002)] }, makeCtx([stallMessage(50_002)]));
+
+  // 3. Errored assistant turn -> triggers follow-up retry
+  const errMsg = {
+    role: "assistant",
+    content: [],
+    stopReason: "error",
+    errorMessage: "HTTP 503 Service Unavailable",
+    timestamp: 50_003,
+  };
+  const retryNotes = [];
+  await commands.retry.handler("", { ...makeCtx([errMsg], retryNotes), isIdle: () => true });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].content, MANUAL_RETRY_CONTINUE_PROMPT);
+  assert.equal(sent[0].options.deliverAs, "followUp");
+
+  // 4. Partial-length turn -> uses PARTIAL_LENGTH_CONTINUE_PROMPT
+  const partialMsg = {
+    role: "assistant",
+    content: [{ type: "text", text: "halfway" }],
+    stopReason: "length",
+    timestamp: 50_004,
+  };
+  await commands.retry.handler("", { ...makeCtx([partialMsg], []), isIdle: () => true });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].content, PARTIAL_LENGTH_CONTINUE_PROMPT);
 });
