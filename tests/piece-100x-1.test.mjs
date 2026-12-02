@@ -1528,3 +1528,79 @@ test("100x-1.22 (R2-5): .cts compiles to CommonJS so default import, named impor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("100x-1.23 (R3-1): qualified same-file symbol callers reject same-leaf collisions (Option::None, Beta::None, Other.None) while reporting real Mode::None / Mode.None callers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-r3-1-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "Cargo.toml"), '[package]\nname = "r3-1"\nversion = "0.1.0"\n');
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "r3-1", type: "module" }));
+
+    // 1. Carbon's exact same_col.rs: Mode::None is unused, while Option::None and Beta::None share leaf `None`
+    const sameColPath = join(dir, "src/same_col.rs");
+    writeFileSync(sameColPath, [
+      "pub enum Mode { None, Fast }",
+      "pub enum Beta { None, Two }",
+      "pub fn check() -> (Option<u8>, Beta) {",
+      "    (Option::None, Beta::None)",
+      "}",
+      "",
+    ].join("\n"));
+
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const refsTool = makeToolHost(registerRefsTool);
+
+    const zeroRes = await refsTool.execute("t-r3-1-zero", { target: "src/same_col.rs::Mode::None", cwd: dir }, undefined, undefined, { cwd: dir });
+    const zeroSc = zeroRes.structuredContent;
+    assert.equal(zeroSc.callers?.items?.length ?? 0, 0, `expected 0 external callers, got: ${JSON.stringify(zeroSc.callers)}`);
+    assert.equal(zeroSc.callers?.sameFileCallers?.length ?? 0, 0, `expected 0 same-file callers for Mode::None, got: ${JSON.stringify(zeroSc.callers?.sameFileCallers)}`);
+    assert.match(zeroRes.content[0].text, /Callers: none.*\[verified: planted_canary\]/, `expected planted_canary zero-caller proof:\n${zeroRes.content[0].text}`);
+    assert.equal(zeroRes.content[0].text.includes("Same-file callers"), false, `must NOT emit false Same-file callers:\n${zeroRes.content[0].text}`);
+
+    // 2. Adding a real Mode::None usage in the same file MUST report Same-file callers (1)
+    writeFileSync(sameColPath, [
+      "pub enum Mode { None, Fast }",
+      "pub enum Beta { None, Two }",
+      "pub fn check() -> (Option<u8>, Beta) {",
+      "    (Option::None, Beta::None)",
+      "}",
+      "pub fn default_mode() -> Mode {",
+      "    Mode::None",
+      "}",
+      "",
+    ].join("\n"));
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const oneRes = await refsTool.execute("t-r3-1-one", { target: "src/same_col.rs::Mode::None", cwd: dir }, undefined, undefined, { cwd: dir });
+    const oneSc = oneRes.structuredContent;
+    assert.equal(oneSc.callers?.items?.length ?? 0, 0);
+    assert.deepEqual((oneSc.callers?.sameFileCallers ?? []).map(c => c.line), [7], `expected Mode::None caller only on L7, got: ${JSON.stringify(oneSc.callers?.sameFileCallers)}`);
+    assert.match(oneRes.content[0].text, /Same-file callers \(1\): L7/, `expected Same-file callers (1): L7:\n${oneRes.content[0].text}`);
+
+    // 3. Rust `use ...::Mode::None;` brings unqualified `None` into scope while still rejecting Beta::None
+    const importedPath = join(dir, "src/imported_mode.rs");
+    writeFileSync(importedPath, [
+      "pub enum Mode { None, Fast }",
+      "pub enum Beta { None, Two }",
+      "use self::Mode::None;",
+      "pub fn only_beta() -> Beta { Beta::None }",
+      "pub fn uses_unqualified() -> Mode { None }",
+      "",
+    ].join("\n"));
+    const importedHits = await findSameFileSymbolCallers(importedPath, "Mode::None", { projectRoot: dir });
+    assert.deepEqual(importedHits.map(h => h.line), [5], `expected unqualified Mode::None hit only on L5, got: ${JSON.stringify(importedHits)}`);
+
+    // 4. Dot-qualified parent (Mode.None): reject Other.None / Beta.None, accept Mode.None & this.None
+    const dotPath = join(dir, "src/dot_col.ts");
+    writeFileSync(dotPath, [
+      "export enum Mode { None = 0, Fast = 1 }",
+      "export enum Beta { None = 0, Two = 2 }",
+      "export function onlyOther() { return [Beta.None, Option.None]; }",
+      "export function realUse() { return Mode.None; }",
+      "",
+    ].join("\n"));
+    const dotHits = await findSameFileSymbolCallers(dotPath, "Mode.None", { projectRoot: dir });
+    assert.deepEqual(dotHits.map(h => h.line), [4], `expected Mode.None hit only on L4, got: ${JSON.stringify(dotHits)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

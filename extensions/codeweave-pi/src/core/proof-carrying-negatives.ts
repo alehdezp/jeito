@@ -296,12 +296,17 @@ function synthesizeCanaryCaller(params: {
       : join(dir, "__jeito_canary_caller__.rs");
     const canaryRelPath = normRel(relative(projectRoot, canaryAbsPath));
     const safeIdent = primarySym && /^[A-Za-z_][A-Za-z0-9_]*$/.test(primarySym) ? primarySym : undefined;
+    const safeQualPath = !safeIdent && primarySym && /^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+$/.test(primarySym)
+      ? primarySym
+      : undefined;
 
     if (isCrateRoot) {
-      const specifier = safeIdent ? `crate::${safeIdent}` : "crate";
+      const specifier = safeIdent ? `crate::${safeIdent}` : safeQualPath ? `crate::${safeQualPath.split("::")[0]}` : "crate";
       const source = safeIdent
         ? `use crate::${safeIdent};\nfn __jeito_canary_probe() {\n    let _ = ${safeIdent};\n}\n`
-        : `use crate::*;\nfn __jeito_canary_probe() {}\n`;
+        : safeQualPath
+          ? `use crate::*;\nfn __jeito_canary_probe() {\n    let _ = ${safeQualPath};\n}\n`
+          : `use crate::*;\nfn __jeito_canary_probe() {}\n`;
       return {
         canaryAbsPath,
         canaryRelPath,
@@ -324,7 +329,9 @@ function synthesizeCanaryCaller(params: {
     const specifier = modPath ? `crate::${modPath}` : `crate::${stem}`;
     const source = safeIdent
       ? `use ${specifier}::${safeIdent};\nfn __jeito_canary_probe() {\n    let _ = ${safeIdent};\n}\n`
-      : `use ${specifier}::*;\nfn __jeito_canary_probe() {}\n`;
+      : safeQualPath
+        ? `use ${specifier}::*;\nfn __jeito_canary_probe() {\n    let _ = ${safeQualPath};\n}\n`
+        : `use ${specifier}::*;\nfn __jeito_canary_probe() {}\n`;
     return {
       canaryAbsPath,
       canaryRelPath,

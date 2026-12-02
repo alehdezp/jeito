@@ -91,7 +91,14 @@ export async function findSameFileSymbolCallers(
     ? options.projectRoot
     : detectProjectRoot(canonicalPath).root;
   const signal = typeof options === "object" ? options?.signal : undefined;
-  const leafSym = symbol.trim().split(/::|\./).pop()?.trim() ?? "";
+  const trimmedSym = symbol.trim();
+  const rustParts = trimmedSym.includes("::") ? trimmedSym.split("::").map(p => p.trim()).filter(Boolean) : null;
+  const dotParts = !rustParts && trimmedSym.includes(".") ? trimmedSym.split(".").map(p => p.trim()).filter(Boolean) : null;
+  const leafSym = (rustParts ? rustParts[rustParts.length - 1] : dotParts ? dotParts[dotParts.length - 1] : trimmedSym) ?? "";
+  const rawRustParent = rustParts && rustParts.length >= 2 ? rustParts[rustParts.length - 2]! : "";
+  const rawDotParent = dotParts && dotParts.length >= 2 ? dotParts[dotParts.length - 2]! : "";
+  const rustParent = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawRustParent) ? rawRustParent : "";
+  const dotParent = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawDotParent) ? rawDotParent : "";
   if (!leafSym || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(leafSym)) return [];
   let raw = "";
   try {
@@ -248,13 +255,19 @@ export async function findSameFileSymbolCallers(
       ? /^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+[A-Za-z_][A-Za-z0-9_]*/
       : /^\s*(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+[A-Za-z_$][A-Za-z0-9_$]*/;
     const variantLineRe = new RegExp(`^\\s*(?:#\\[[^\\]]*\\]\\s*)*${esc}\\b\\s*(?:=|\\(|\\{|,|\\}|$)`);
+    const inlineVariantRe = new RegExp(`(?:^|,)\\s*(?:#\\[[^\\]]*\\]\\s*)*${esc}\\b\\s*(?:=|\\(|\\{|,|\\}|$)`);
     for (let i = 0; i < maskedLines.length; i++) {
       if (!enumHeaderRe.test(maskedLines[i]!)) continue;
       let depth = 0;
       let sawOpen = false;
       for (let j = i; j < maskedLines.length; j++) {
         const ln = maskedLines[j]!;
-        if (sawOpen && depth === 1 && variantLineRe.test(ln)) {
+        if (j === i && ln.includes("{")) {
+          const braceBody = ln.slice(ln.indexOf("{") + 1);
+          if (inlineVariantRe.test(braceBody)) {
+            defSpans.push([j + 1, j + 1]);
+          }
+        } else if (sawOpen && depth === 1 && variantLineRe.test(ln)) {
           let vDepth = 0;
           let vEnd = j;
           for (let k = j; k < maskedLines.length; k++) {
@@ -278,6 +291,17 @@ export async function findSameFileSymbolCallers(
   }
   const inDefSpan = (lineNo: number) => defSpans.some(([s, e]) => lineNo >= s && lineNo <= e);
   const identRe = new RegExp(`\\b${esc}\\b`);
+  const rustEscParent = rustParent ? escapeRegExp(rustParent) : "";
+  const rustQualifiedRe = rustParent ? new RegExp(`\\b(?:${rustEscParent}|Self)::${esc}\\b`) : null;
+  const rustUnqualifiedImportRe = rustParent
+    ? new RegExp(`\\buse\\b[^;]*(?:::|\\s)${rustEscParent}::(?:\\{[^}]*\\b${esc}\\b[^}]*\\}|${esc}\\b|\\*)`)
+    : null;
+  const rustUnqualifiedImported = rustUnqualifiedImportRe ? rustUnqualifiedImportRe.test(maskedLines.join("\n")) : false;
+  const rustOtherQualRe = rustParent && rustUnqualifiedImported
+    ? new RegExp(`(?:([A-Za-z_$][A-Za-z0-9_$]*)\\s*::\\s*)?\\b${esc}\\b`, "g")
+    : null;
+  const dotAllowedParents = dotParent ? new Set([dotParent, "this", "super", "self", "cls"]) : null;
+  const dotMatchRe = dotParent ? new RegExp(`(?:([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\??\\.\\s*)?\\b${esc}\\b`, "g") : null;
   const out: Array<{ line: number; preview: string }> = [];
   for (let i = 0; i < maskedLines.length; i++) {
     const lineNo = i + 1;
@@ -285,6 +309,16 @@ export async function findSameFileSymbolCallers(
     const masked = maskedLines[i]!;
     if (!masked.trim() || isImportOrExportFromLine(masked.trim(), ext)) continue;
     if (!identRe.test(masked)) continue;
+    if (rustQualifiedRe) {
+      if (!rustQualifiedRe.test(masked)) {
+        if (!rustUnqualifiedImported) continue;
+        const matches = [...masked.matchAll(rustOtherQualRe!)];
+        if (matches.length === 0 || matches.every(m => Boolean(m[1]) && m[1] !== rustParent && m[1] !== "Self")) continue;
+      }
+    } else if (dotMatchRe && dotAllowedParents) {
+      const matches = [...masked.matchAll(dotMatchRe)];
+      if (matches.length === 0 || matches.every(m => Boolean(m[1]) && !dotAllowedParents.has(m[1]!))) continue;
+    }
     // Exclude pure type-export / bare export list lines like `export { foo };`
     if (/^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*$/.test(masked)) continue;
     out.push({ line: lineNo, preview: (origLines[i] ?? "").trim().slice(0, 140) });
