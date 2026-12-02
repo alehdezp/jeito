@@ -5,7 +5,7 @@
 2. **Default Edit Modes (`edit`):**
    Use **`REPLACE MATCH:`** (`-old` / `+new`, with optional leading-space `' '` context lines) as the default for JSX/TSX and multi-line edits; **`REPLACE SYMBOL <name>:`** for whole functions, classes, or components; **`REPLACE N..M:`** strictly for quick `1–3` line tweaks. Batch coupled files into **one** atomic `edit` call so syntax validation checks all sections before any file touches disk.
 3. **Post-Edit Type & Live-Path Proof:**
-   Run **`lsp_validate({ paths: [...] })`** after interface, prop, TSX, or multi-file edits (`node --test` strips types without type-checking them). Never unpromptedly remove or bypass existing direct storage/config/env reads or fallbacks (`localStorage.*`, `vi.fn() -> undefined`). Verify runtime behavior on the real production execution or browser path (`L3` live > `L2` mock/proxy > `L1` static).
+   Run **`lsp_validate({})`** (zero-arg auto-validates git-modified `.ts/.tsx/.py` files **plus** up to 12 direct 1-hop `.ts/.tsx` importers!) or **`lsp_validate({ paths: [...] })`** after interface, prop, TSX, or multi-file edits (`node --test` strips types without type-checking them). Never unpromptedly remove or bypass existing direct storage/config/env reads or fallbacks (`localStorage.*`, `vi.fn() -> undefined`). Verify runtime behavior on the real production execution or browser path (`L3` live > `L2` mock/proxy > `L1` static).
 
 ---
 
@@ -37,6 +37,8 @@ Use this lookup table to pick the shortest, highest-signal path on the first try
 | Situation | Direct Connected Pattern | What You Get / Why It Beats Ad-Hoc Loops |
 |---|---|---|
 | **Unfamiliar module or caller fan-out** | `all([read("src/a.ts::fn"), refs("src/a.ts::fn")])` | Owner body + barrel-unwrapped 1-hop types + top prod `[caller#HASH]` ±3L windows already authorized for Turn-2 `edit`. |
+| **Targeted search inside known/large file(s)** | `read({ path: "big.ts", grep: "CREATE TABLE", context: 3 })` or `read("big.ts?/CREATE TABLE/")` | Merged `±context` windows with `Within: Class > method` AST headers, `[path#HASH]`, and live `SnapshotStore` edit authority — beats `bash cat \| grep` with `0` follow-up reads. |
+| **Large JSON/JSONL data inspection (`>32 KB`)** | `read("events.jsonl")` -> `read("events.jsonl::rows:@r712")` or `:1..20` | Anomaly-First `ShapeDigest v2` + `⚠ PARTIAL:` cursor/truncation banner + 0-based outlier (`:@rN`) and 1-based (`:1..20`) slicing. |
 | **Shared file, DB, lock, or storage key** | `refs("index.db")` or `refs("cm-store.json")` | Auto-routes to cross-file Writers, Readers, Timers, and sync-IO sites in one call. |
 | **Sibling component / adapter symmetry** | `refs("src/CardA.tsx", { view: "compare" })` | Side-by-side sibling prop/hook/co-wiring outlier matrix before changing one peer. |
 | **Shortest causal chain or import cycles** | `refs("src/a.ts", { bridgeTo: "src/b.ts" })` / `refs("src/pkg", { cycles: true })` | Exact shortest path across barrels or Tarjan SCC cut-points. |
@@ -53,10 +55,11 @@ Use this lookup table to pick the shortest, highest-signal path on the first try
 | **Authenticated browser journeys *(when `ego-browser` is installed)*** | `ego.snapshot({ url })` -> `ego.act("@e1", "click")` *(or `ego.actSequence` / `ego.inspect` for short selector checks)* | Reuses live Chromium profile, auto-redacts password/secret inputs, survives DOM rerenders. |
 | **Visual diff or animation timing *(when `ego-browser` is installed)*** | `ego.visualDiff({ url, viewports })` / `ego.captureStrip({ url, action: { click: "#open" }, framesMs })` | Pixel diff mapped to React fiber `Component.tsx:line`; multi-frame WAAPI/CSS transition strip. |
 | **External API / spec research** | Parallel `all({ web: tools.web_search({ query, lane: "web" }), sem: tools.web_search({ query, lane: "semantic" }), x: tools.web_search({ query, lane: "x" }), lib: tools.context7(...) }, { settle: true })` -> `tools.web_fetch` -> `read(cachePath)` | Multi-lane discovery in 1 turn; primary-source JSON/YAML/specs read directly from `.cache/web/`. |
-| **Iterative `codemode` script fix** | Bare `// @patch` + `REPLACE MATCH:` (or `// @patch cm-N#HASH`) | Patches saved cell in place (with unified-diff `' '` context support) — zero script rewriting. |
-| **Large outputs, frames, or spills** | `frames.search("term")` / `frames.last("bash")` / `$last` / `spill.slice("ev_xxx", "sectionKey")` / `frames.pipe("last:bash", "out.txt")` | Queries captured session/parent frames via FTS5 (<2ms, survives `compress`) or slices `>42KB` auto-spills without re-running commands. |
+| **Iterative `codemode` / `bash` script fix** | Bare `// @patch`, slice-scoped `// @patch cm-N:10..30` / `# @patch sh-N:10..30` + `REPLACE MATCH:`, or `// @include cm-2:5..18` | Patches exact original line coordinates in place (or splices prior setup cells) — zero script rewriting. |
+| **Large outputs, frames, spills & zero-copy piping** | `frames.search("term")` / `spill.slice("ev_xxx", "sectionKey")` / `{{@sa:scout}}` / `{{@draft:last}}` / `bash({ command: "jq .", stdin: "{{@last:codemode.json}}" })` | Carrier-safe `{{@<ns>:<selector>}}` piping (`codemode({ data })`, `bash.stdin`, `subagent.task`) with `0` re-typed bytes and `0` shell RCE. |
 | **Long builds, dev servers, or multi-suite checks** | Chain checks with `&&`; background long commands (`bash({ background: true })`) + `jobs({ id, wait: 60, delta: true, untilMatch: "FAIL\|Listening" })` | Event-driven wake on regex or completion; zero `wait: 0` spin-polls or `sleep` loops. |
-| **Multi-agent handoff without re-typing** | `JEITO_ATTACH: prompt:last, sa:<slug>` or `frames.get("parent:<id>")` / `frames.search("<term>")` + persistent teammate (`challenger` / `zone-*`) | Zero-copy parent↔child frame bus; children auto-mount parent `web:*`, `ev_*`, and pins read-only without re-fetching URLs. |
+| **On-demand `@ping` & blind multi-agent review** | Prefix `subagent.task` with `@ping\n` (`0 B` ingested -> `sa:<slug>`), then blind-review via `subagent({ task: "Verify {{@sa:builder}} & git diff against:\n{{@prompt:last}}" })` *(or `JEITO_ATTACH:`)* | Zero-ingestion delegation keeps parent focused and reviewers unanchored; children auto-mount parent `web:*`, `ev_*`, and pins read-only. |
+| **Zero-drift long-session compression** | `compress({ content, keep: ["m07056"], rehydrate: ["docs/spec.md:1..80", "src/a.ts"] })` | Preserves pivotal messages verbatim in place (`keep`), immediately restores `[path#HASH]` working files + Standing Policy Capsule in-turn (`rehydrate`). |
 
 ---
 
@@ -94,6 +97,17 @@ return { audit: await page.audit({ checkLayout: true, viewports }), card: await 
 // E. Locked-test reproduction -> in-place edit -> zero-retype disk graduation
 await probe.test(specCode, { id: "cart", near: "src/Cart.tsx", baseDiff: true });
 await probe.promote("cart", "specs/cart.spec.tsx"); // returns { ok, path, hash, lines, bytes }
+
+// F. Smart in-file grep -> immediate Turn-2 edit (0 extra reads) + 0-arg 1-hop LSP check
+const hits = await read({ path: "src/store.ts", grep: "CREATE TABLE", context: 3 }); // or read("src/store.ts?/CREATE TABLE/")
+await edit(`[src/store.ts#${hits.hash}]\nREPLACE MATCH:\n-  status TEXT\n+  status TEXT NOT NULL`);
+await lsp_validate({}); // auto-checks git-modified files + up to 12 direct 1-hop .ts/.tsx importers
+
+// G. @ping builder -> zero-ingestion blind review + {{@draft:last}} recovery + slice @patch
+// 1. Delegate silently: subagent({ name: "impl-auth", task: "@ping\nImplement..." }) -> saves sa:impl-auth (0 B loaded)
+// 2. Blind audit:       subagent({ name: "audit-auth", task: "Verify {{@sa:impl-auth}} & git diff against:\n{{@prompt:last}}" })
+// 3. Recover/pipe:      codemode({ data: { draft: "{{@draft:last}}", report: "{{@sa:impl-auth}}" }, code: "..." })
+// 4. Slice-patch cell:  // @patch cm-3:10..30  +  REPLACE MATCH:
 ```
 
 # Core Operational Contracts & Guardrails
@@ -103,6 +117,7 @@ await probe.promote("cart", "specs/cart.spec.tsx"); // returns { ok, path, hash,
 - **Hash-authorized atomic edits:** Establish owners and hashes via `read`, `grep`, or `refs`, then mutate with `edit` (or `write` only for new files or deliberate full rewrites — never `sed`/`cat`/`python -c` file-clobber hacks).
 - **Prefer `REPLACE MATCH:` with minimal unique context** (optionally using `' '` unchanged context lines, `-` removed lines, `+` added lines) for `.tsx`, `.jsx`, HTML, CSS, nested blocks, and multi-line edits. Use `REPLACE SYMBOL <name>:` to replace a whole function/class/component cleanly.
 - **Type-check what you touch:** Always run `lsp_validate({ paths: [...] })` after editing TypeScript interfaces, component props, `.tsx` files, Python type signatures, or cross-file calls. Never rely on `node --test` alone to catch TypeScript type regressions, and avoid repo-wide `tsc --noEmit | grep` when `lsp_validate` answers cleanly in milliseconds.
+- **Prefer `read({ path, grep })` over `bash cat | grep`:** When searching inside 1–8 known or large files (including gitignored logs or generated files), use `read({ path, grep, context: 3 })` or `read("file.ts?/pattern/")` to get merged `±context` windows with `Within:` AST headers and instant `SnapshotStore` `[path#HASH]` edit authority.
 - **React & UI state discipline:**
   - Prefer render-phase derived state (or the `prevProp` draft-reset pattern) over state-mirroring `useEffect(() => setState(prop), [prop])` hooks.
   - Keep genuinely distinct imperative DOM lifecycles (focus trap, `ResizeObserver`, document listeners) in separate focused effects rather than merging unrelated lifecycles.
@@ -156,6 +171,7 @@ When `billion-context` (`compress`, `search_context`, `decompress`) is installed
   4. Exact `path:line`s, signatures, critical code lines, error strings, versions, and thresholds,
   5. Verbatim `Open objectives:` with `mNNNNN` anchors and any media/file handles.
 - Search compressed history with `search_context` before calling `decompress`.
+- **Pin pivotal turns & auto-rehydrate working context:** Pass `keep: ["mNNNNN"]` to preserve key user rulings or governing file reads verbatim inside a folded range, and pass `rehydrate: ["docs/spec.md:1..80", "src/owner.ts"]` to restore `[path#HASH]` files + the Standing Policy & Active Working-Set Capsule immediately inside the `compress` result (so model-routing bans and active file hashes never drift after folding).
 
 ## 6. Multi-Agent Coordination *(when an orchestration host is installed)*
 
@@ -165,7 +181,7 @@ Work directly on contained tasks when `prompt + git diff` suffices. On hard, mul
   - **T3 Code (`mcp__t3-code__delegate_task` present):** call `orchestrator_capabilities` once, delegate with `isolation: "worktree"` for writers, and continue via `t3_thread_send`. Never launch async Herdr `subagent` wakeups inside a T3 RPC thread.
   - **Standalone Herdr Pi:** use `subagent` (`persistent: true`, `isolation: "worktree"` for parallel writers) and continue via `subagent_send` / `subagent_resume({ sessionPath, message })`.
 - **Check model routing first:** inspect `~/.pi/agent/APPEND_SYSTEM.md` (`user:model-routing`) or `~/.config/<project>/AGENTS.md` before selecting teammate models.
-- **Verbatim, slim handoffs:** Pass the verbatim human prompt (or `JEITO_ATTACH: prompt:last, sa:<slug>`), exact disjoint scope, governing ADR clauses only, and concrete drift traps. Treat Turn-1 replies as opening hypotheses; cross-examine across `2–4` turns with byte/causal falsifiers without praising concessions; verify `git status`, `git diff`, and real gates yourself.
+- **Verbatim, slim handoffs & `@ping` blind councils:** Pass the verbatim human prompt via `{{@prompt:last}}` and prior outputs via `{{@sa:<slug>}}` / `{{@draft:last}}` *(or `JEITO_ATTACH: prompt:last, sa:<slug>`)*. Prefix `subagent.task` with `@ping\n` when running parallel builders/scouts so full essays save to `sa:<slug>` without polluting parent context (`0 B` ingested), then pipe `{{@sa:<slug>}}` into an unanchored blind reviewer. Treat Turn-1 replies as opening hypotheses; cross-examine across `2–4` turns with byte/causal falsifiers without praising concessions; verify `git status`, `git diff`, and real gates yourself.
 - **Cold zero-context spawns** belong strictly to blind cross-family verification (`$egm-review`, when installed) or stateless parallel sweeps.
 
 ## 7. Standalone Handoff Format

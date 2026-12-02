@@ -15,7 +15,7 @@ import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts"
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "./structural-block-resolver.ts";
 import { cloneMarkdownFrontmatterExposureState, commitMarkdownFrontmatterExposure, createMarkdownFrontmatterExposureState, selectMarkdownFrontmatter, type MarkdownFrontmatterExposureState, type MarkdownFrontmatterSelection } from "./markdown-frontmatter.ts";
 import { EXPLICIT_SELECTOR_OUTPUT_BUDGET, mergeSourceIntervals, parseLineRanges, PastEofLineSelectorError, resolveDoubleColonRawCandidate, resolveSourceSelector, selectSourceReference, splitSourceReference } from "./source-selector.ts";
-import { redactText } from "./redaction.ts";
+import { isSecretWorkspacePath, redactText } from "./redaction.ts";
 
 const DEFAULT_EXACT_LINES = 1_000;
 const DEFAULT_EXACT_BUDGET = 45_000;
@@ -1382,4 +1382,331 @@ function renderRaw(text: string, intervals: Interval[], ranged: boolean): string
   for (const match of text.matchAll(/\r\n|\r|\n/g)) starts.push(match.index! + match[0].length);
   // Slice original text, including each selected row's original terminator.
   return intervals.map(interval => text.slice(starts[interval.start - 1], starts[interval.end] ?? text.length)).join("");
+}
+
+const INLINE_READ_GREP_RE = /^(.+?)\?\/(.+)\/([ims]*)$/;
+const READ_GREP_MAX_BYTES = 4 * 1024 * 1024;
+const READ_GREP_DEFAULT_CONTEXT = 3;
+const READ_GREP_MAX_CONTEXT = 20;
+
+export function parseInlineReadGrepShorthand(raw: string): { path: string; grep?: string } {
+  const trimmed = String(raw ?? "").trim();
+  const m = INLINE_READ_GREP_RE.exec(trimmed);
+  if (!m || !m[1] || !m[2]) return { path: trimmed };
+  const flags = m[3] ?? "";
+  return {
+    path: m[1].trim(),
+    grep: flags ? `/${m[2]}/${flags}` : m[2],
+  };
+}
+
+function escapeRegExpLiteral(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasUnescapedUppercase(pattern: string): boolean {
+  let escaped = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch >= "A" && ch <= "Z") return true;
+  }
+  return false;
+}
+
+function compileReadGrepMatcher(pattern: string): { test: (line: string) => boolean; mode: "regex" | "literal" } {
+  const trimmed = String(pattern ?? "");
+  const slashMatch = /^\/(.+)\/([ims]*)$/.exec(trimmed);
+  if (slashMatch && slashMatch[1]) {
+    const body = slashMatch[1];
+    const flags = slashMatch[2] ?? "";
+    try {
+      const re = new RegExp(body, flags);
+      return { test: (line) => re.test(line), mode: "regex" };
+    } catch {
+      const lit = new RegExp(escapeRegExpLiteral(body), flags.includes("i") ? "i" : "");
+      return { test: (line) => lit.test(line), mode: "literal" };
+    }
+  }
+  const smartFlags = hasUnescapedUppercase(trimmed) ? "" : "i";
+  try {
+    const re = new RegExp(trimmed, smartFlags);
+    return { test: (line) => re.test(line), mode: "regex" };
+  } catch {
+    const lit = new RegExp(escapeRegExpLiteral(trimmed), smartFlags);
+    return { test: (line) => lit.test(line), mode: "literal" };
+  }
+}
+
+function extractMarkdownHeadingBlocks(lines: readonly string[]): SnapshotBlock[] {
+  const headings: Array<{ line: number; level: number; label: string }> = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (FENCE_OPEN_RE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = ATX_HEADING_RE.exec(line);
+    if (m) {
+      headings.push({ line: i + 1, level: m[1]!.length, label: m[2]!.trim() });
+    }
+  }
+  const blocks: SnapshotBlock[] = [];
+  for (let i = 0; i < headings.length; i++) {
+    const cur = headings[i]!;
+    let end = lines.length;
+    for (let j = i + 1; j < headings.length; j++) {
+      if (headings[j]!.level <= cur.level) {
+        end = headings[j]!.line - 1;
+        break;
+      }
+    }
+    if (end >= cur.line) {
+      blocks.push({ start: cur.line, end, kind: "heading", label: cur.label });
+    }
+  }
+  return blocks;
+}
+
+function resolveEnclosingChainForLine(
+  lineNo: number,
+  blocks: readonly SnapshotBlock[],
+  symbolInfos: readonly { block: SnapshotBlock; name: string; parent?: string }[],
+): string | undefined {
+  const infoByBlock = new Map<SnapshotBlock, { name: string; parent?: string }>();
+  for (const info of symbolInfos) infoByBlock.set(info.block, info);
+  const enclosing = blocks
+    .filter(b => b.start <= lineNo && lineNo <= b.end)
+    .sort((a, b) => (b.end - b.start) - (a.end - a.start) || a.start - b.start);
+  if (enclosing.length === 0) return undefined;
+  const parts: string[] = [];
+  for (const b of enclosing) {
+    const info = infoByBlock.get(b);
+    const label = (info?.name || b.label || "").trim();
+    if (!label) continue;
+    if (parts[parts.length - 1] !== label) parts.push(label);
+  }
+  if (parts.length === 0) return undefined;
+  return parts.join(" > ");
+}
+
+export interface ReadGrepResult extends ReadExactResult {
+  matchedWindows?: number;
+  totalWindows?: number;
+  matchedLineCount?: number;
+  grepMode?: "regex" | "literal";
+}
+
+export async function renderReadGrep(params: {
+  cwd: string;
+  path: string;
+  grep: string;
+  context?: number;
+  signal?: AbortSignal;
+  inCodemode?: boolean;
+  redactSecrets?: boolean;
+}): Promise<ReadGrepResult> {
+  const inlineParsed = parseInlineReadGrepShorthand(params.path);
+  const cleanPathInput = inlineParsed.path;
+  const grepPattern = String(params.grep || inlineParsed.grep || "").trim();
+  if (!grepPattern) {
+    throw new Error("Read refused: grep pattern must be a non-empty string.");
+  }
+  const parsedRef = splitPathSelector(cleanPathInput);
+  if (isSecretWorkspacePath(cleanPathInput) || isSecretWorkspacePath(parsedRef.filePath)) {
+    const err = `Read refused: cannot grep secret/credential file: ${parsedRef.filePath}`;
+    return { text: err, displayPath: parsedRef.filePath, complete: false, refused: true, error: err };
+  }
+  const preflight = await preflightRead({ cwd: params.cwd, path: cleanPathInput, signal: params.signal });
+  const { target, absolutePath, canonicalPath, displayPath: display, info, extension: ext } = preflight;
+  if (isSecretWorkspacePath(absolutePath) || isSecretWorkspacePath(canonicalPath)) {
+    const err = `Read refused: cannot grep secret/credential file: ${display}`;
+    return { text: err, displayPath: display, canonicalPath, complete: false, refused: true, error: err };
+  }
+  if (preflight.isDirectory) {
+    const err = `Read refused: ${display} is a directory. Use grep({ pattern, paths: [${JSON.stringify(display)}] }) for directory search.`;
+    return { text: err, displayPath: display, canonicalPath, complete: false, refused: true, error: err };
+  }
+  if (IMAGE_EXTENSIONS.has(ext)) {
+    const err = `Read refused: ${display} is an image; grep requires a text file.`;
+    return { text: err, displayPath: display, canonicalPath, complete: false, refused: true, error: err };
+  }
+
+  const safe = await readTextFileSafely(absolutePath, {
+    maxBytes: Math.max(DEFAULT_TAGGED_READ_BYTES, READ_GREP_MAX_BYTES),
+    signal: params.signal,
+  });
+  if (!safe.ok) {
+    const err = `Read refused: ${display} (${formatBytes(info.size)}) could not be read safely for grep (${safe.reason}).`;
+    return { text: err, displayPath: display, canonicalPath, complete: false, refused: true, error: err };
+  }
+
+  const { text: stripped } = stripBom(safe.text);
+  const normalized = normalizeToLF(stripped);
+  const { lines } = splitLogicalLines(normalized);
+  const isWebCache = isWebCacheFile(canonicalPath);
+  const tag = isWebCache ? undefined : computeTag(normalized);
+
+  // Optional explicit line-range bounds (e.g. continuation `big.ts:500-` with grep)
+  let scanIntervals: Interval[] = lines.length > 0 ? [{ start: 1, end: lines.length }] : [];
+  if (target.selector) {
+    try {
+      const parsedRanges = parseLineRanges(target.selector, lines.length);
+      if (parsedRanges.length > 0) scanIntervals = parsedRanges;
+    } catch {
+      // Ignore non-numeric selectors when grepping; scan full file.
+    }
+  }
+
+  const matcher = compileReadGrepMatcher(grepPattern);
+  const matchLines: number[] = [];
+  for (const iv of scanIntervals) {
+    const start = Math.max(1, iv.start);
+    const end = Math.min(lines.length, iv.end);
+    for (let ln = start; ln <= end; ln++) {
+      if (matcher.test(lines[ln - 1] ?? "")) {
+        matchLines.push(ln);
+      }
+    }
+  }
+
+  const header = tag ? formatHeader(display, tag) : `[${display}]`;
+  if (matchLines.length === 0) {
+    const scopeLabel = target.selector ? `in ${display}:${target.selector}` : "in file";
+    const badge = `[MATCHED 0 windows (0/${lines.length} lines) · EXHAUSTIVE ${scopeLabel}]`;
+    const outText = `${badge}\n${header}\nNo matches for ${JSON.stringify(grepPattern)} in ${display} (${lines.length} lines).`;
+    return {
+      text: outText,
+      rawText: "",
+      ...(tag ? { tag } : {}),
+      canonicalPath,
+      displayPath: display,
+      intervals: [],
+      lineCount: lines.length,
+      complete: true,
+      matchedWindows: 0,
+      totalWindows: 0,
+      matchedLineCount: 0,
+      grepMode: matcher.mode,
+    };
+  }
+
+  const ctxRadius = Math.max(
+    0,
+    Math.min(
+      READ_GREP_MAX_CONTEXT,
+      Number.isFinite(params.context) ? Math.trunc(params.context!) : READ_GREP_DEFAULT_CONTEXT,
+    ),
+  );
+  const windows: Array<{ start: number; end: number; matchLines: number[] }> = [];
+  for (const ln of matchLines) {
+    const wStart = Math.max(1, ln - ctxRadius);
+    const wEnd = Math.min(lines.length, ln + ctxRadius);
+    const prev = windows[windows.length - 1];
+    if (prev && wStart <= prev.end + 1) {
+      prev.end = Math.max(prev.end, wEnd);
+      prev.matchLines.push(ln);
+    } else {
+      windows.push({ start: wStart, end: wEnd, matchLines: [ln] });
+    }
+  }
+
+  // Resolve enclosing AST symbols (or Markdown headings) for `Within: Class > method` headers.
+  let structuralBlocks: SnapshotBlock[] = [];
+  let symbolInfos: Array<{ block: SnapshotBlock; name: string; parent?: string }> = [];
+  if (ext === ".md" || ext === ".mdx" || ext === ".markdown") {
+    structuralBlocks = extractMarkdownHeadingBlocks(lines);
+  } else {
+    const resolvedBlocks = await resolveStructuralBlocks({
+      path: canonicalPath,
+      text: normalized,
+      timeoutMs: 2_500,
+      signal: params.signal,
+    }).catch(() => undefined);
+    if (resolvedBlocks?.blocks?.length) {
+      structuralBlocks = resolvedBlocks.blocks;
+      symbolInfos = extractBlockSymbolInfo(structuralBlocks, lines);
+    }
+  }
+
+  const tokenCeiling = params.inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS;
+  const renderedBlocks: string[] = [];
+  const deliveredIntervals: Interval[] = [];
+  let deliveredLineCount = 0;
+  let usedTokens = referenceTokenCount(`${header}\n[MATCHED 999/999 windows (99999/99999 lines) · EXHAUSTIVE in file]\n`) + 40;
+  let capped = false;
+  let nextWindowStart: number | undefined;
+
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i]!;
+    const within = resolveEnclosingChainForLine(w.matchLines[0]!, structuralBlocks, symbolInfos);
+    const rawSlice = formatNumberedLines(lines.slice(w.start - 1, w.end), w.start);
+    const safeSlice = params.redactSecrets ? redactText(rawSlice) : rawSlice;
+    const chunk = within ? `Within: ${within}\n${safeSlice}` : safeSlice;
+    const chunkTokens = referenceTokenCount(chunk) + 4;
+    if (i > 0 && usedTokens + chunkTokens > tokenCeiling) {
+      capped = true;
+      nextWindowStart = w.start;
+      break;
+    }
+    renderedBlocks.push(chunk);
+    deliveredIntervals.push({ start: w.start, end: w.end });
+    deliveredLineCount += (w.end - w.start + 1);
+    usedTokens += chunkTokens;
+  }
+
+  const shownWindows = renderedBlocks.length;
+  const totalWindows = windows.length;
+  const scopeNote = target.selector ? `in ${display}:${target.selector}` : "in file";
+  const badge = capped
+    ? `[MATCHED ${shownWindows}/${totalWindows} windows (${deliveredLineCount}/${lines.length} lines) · PARTIAL ${scopeNote} (capped)]`
+    : `[MATCHED ${totalWindows} windows (${deliveredLineCount}/${lines.length} lines) · EXHAUSTIVE ${scopeNote}]`;
+  const continuation = capped && nextWindowStart !== undefined
+    ? `\n… ${totalWindows - shownWindows} more window(s) omitted; continue with read({ path: ${JSON.stringify(`${display}:${nextWindowStart}-`)}, grep: ${JSON.stringify(grepPattern)} })`
+    : "";
+
+  const body = renderedBlocks.join("\n…\n");
+  const outText = `${badge}\n${header}\n${body}${continuation}`;
+  const rawOut = params.redactSecrets
+    ? redactText(rawTextFromIntervals(lines, deliveredIntervals))
+    : rawTextFromIntervals(lines, deliveredIntervals);
+
+  // Register exact delivered intervals + #HASH in SnapshotStore so Turn-2 edit lands with 0 extra reads!
+  let finalTag = tag;
+  let finalDigest: string | undefined;
+  if (!isWebCache && deliveredIntervals.length > 0) {
+    const deliveredSeenLines = lineNumbersFromIntervals(deliveredIntervals);
+    const deliveredBlocks = structuralBlocks.filter(b =>
+      deliveredIntervals.some(iv => iv.start <= b.start && iv.end >= b.end),
+    );
+    const snap = snapshots.record(canonicalPath, normalized, deliveredSeenLines, deliveredBlocks);
+    finalTag = snap.tag;
+    finalDigest = snap.digest;
+  }
+
+  return {
+    text: outText,
+    rawText: rawOut,
+    ...(finalTag ? { tag: finalTag } : {}),
+    ...(finalDigest ? { digest: finalDigest } : {}),
+    canonicalPath,
+    displayPath: display,
+    intervals: deliveredIntervals,
+    blocks: structuralBlocks.filter(b => deliveredIntervals.some(iv => iv.start <= b.start && iv.end >= b.end)),
+    lineCount: lines.length,
+    complete: !capped,
+    matchedWindows: shownWindows,
+    totalWindows,
+    matchedLineCount: deliveredLineCount,
+    grepMode: matcher.mode,
+  };
 }

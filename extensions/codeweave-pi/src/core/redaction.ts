@@ -95,3 +95,37 @@ function marker(name: string, secret: string): string {
 function digest(secret: string): string {
   return createHash("sha256").update(secret).digest("hex").slice(0, 12);
 }
+
+const SECRET_WORKSPACE_EXACT_NAMES = new Set([
+  "auth.json", "mcp.json", "models.json", "credentials.json",
+  "secrets.json", "secrets.yaml", "secrets.yml",
+  ".npmrc", ".netrc", ".pypirc",
+  "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+]);
+const SECRET_WORKSPACE_DIRS = new Set([".ssh", ".aws", ".gnupg"]);
+
+function stripReadSelectorForSecretCheck(filePath: string): string {
+  const trimmed = String(filePath ?? "").trim();
+  if (!trimmed) return "";
+  const withoutInlineGrep = trimmed.replace(/\?\/.+\/[ims]*$/, "");
+  const driveMatch = /^([A-Za-z]:[\\/])(.*)$/.exec(withoutInlineGrep);
+  if (driveMatch) {
+    return `${driveMatch[1]}${driveMatch[2]!.replace(/(?:::|:).*$/, "")}`;
+  }
+  return withoutInlineGrep.replace(/(?:::|:).*$/, "");
+}
+
+export function isSecretWorkspacePath(filePath: string): boolean {
+  if (typeof filePath !== "string" || !filePath) return false;
+  const cleanedPath = stripReadSelectorForSecretCheck(filePath);
+  if (!cleanedPath) return false;
+  const segments = cleanedPath.split(/[\\/]+/).filter(Boolean);
+  for (let idx = 0; idx < segments.length - 1; idx++) {
+    if (SECRET_WORKSPACE_DIRS.has(segments[idx]!.toLowerCase())) return true;
+  }
+  const base = (segments[segments.length - 1] ?? cleanedPath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (SECRET_WORKSPACE_EXACT_NAMES.has(base)) return true;
+  if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
+  return false;
+}

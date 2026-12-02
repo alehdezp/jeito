@@ -50,6 +50,7 @@
     "binaryName": "pi_nav"
   },
   "dependencies": {
+    "@blackwell-systems/gcf": "^2.4.0",
     "diff": "9.0.0",
     "js-tiktoken": "1.0.21",
     "yaml": "2.9.0"

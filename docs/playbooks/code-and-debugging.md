@@ -38,8 +38,28 @@ REPLACE MATCH:
 Validate types on the touched files immediately after interface, prop, TSX, or multi-file edits (`node --test` strips types without type-checking them):
 
 ```ts
+// Zero-arg auto-validates all git-modified/untracked .ts/.tsx/.mts/.cts/.py files
+// PLUS up to 12 direct 1-hop workspace .ts/.tsx importers!
+await lsp_validate({});
+// Or target explicit paths:
 await lsp_validate(["src/orders/pricing.ts", "src/orders/checkout.ts"]);
-// -> { ok: true, status: "success", clean: true, checked: 2, errors: 0, files: [{ path, status: "clean" }] }
+```
+
+### Targeted In-File Search & Large JSON/JSONL Slicing (`read({ grep })` & `ShapeDigest v2`)
+
+Never drop into `bash: cat big.ts | grep -n -C 3 pat` (which loses `[path#HASH]` authority and costs a follow-up `read`). Search inside 1–8 explicitly named files directly with `read`:
+
+```ts
+// Merged ±context windows + enclosing AST `Within: Class > method` + instant SnapshotStore edit authority!
+const hits = await read({ path: "src/store.ts", grep: "CREATE TABLE", context: 3 });
+// Or inline shorthand:
+const hits2 = await read("src/store.ts?/CREATE TABLE/");
+// Turn 2: edit immediately using hits.hash — 0 extra read calls!
+
+// Large JSON/JSONL (>32 KB, >=20 rows): auto-renders Anomaly-First ShapeDigest v2 + ⚠ PARTIAL: banner
+const digest = await read("artifacts/events.jsonl");
+const outlier = await read("artifacts/events.jsonl::rows:@r712"); // 0-based outlier row
+const page = await read("artifacts/events.jsonl::rows{id,status}:1..20"); // 1-based slice
 ```
 
 For cross-file symbol renames or module moves, delegate mechanical updates to the AST/LSP refactor helpers:

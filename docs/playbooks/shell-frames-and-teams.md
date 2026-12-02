@@ -34,6 +34,28 @@ REPLACE MATCH:
 
 Target an older cell explicitly with `// @patch cm-3#A1B2C3D4`, inspect a saved cell without running it via `codemode({ id: "cm-3", action: ["show"] })`, or replay with cached read-only tool calls via `codemode({ id: "cm-3", action: ["run"], resume: true })`.
 
+For long scripts, patch only a specific line slice while preserving original 1-based line numbers (zero off-by-N math!), or splice reusable setup from another cell:
+
+```js
+// codemode slice patch (exact original coordinates 10..30 of cm-3):
+// @patch cm-3:10..30
+REPLACE MATCH:
+-  const limit = 10;
++  const limit = 50;
+
+// Splice lines 5..18 from cm-2 verbatim before running new logic:
+// @include cm-2:5..18
+return runAudit(items);
+```
+
+```bash
+# bash slice patch over saved sh-3 lines 10..30:
+# @patch sh-3:10..30
+REPLACE MATCH:
+-  --timeout 5
++  --timeout 30
+```
+
 ---
 
 ## 3. Frames, Auto-Spills & Zero-Copy Piping
@@ -58,6 +80,11 @@ await frames.pipe("last:bash", "tmp/test-summary.txt");
 const sec  = await spill.slice("ev_xxx", "sectionKey");
 const item = await spill.get("ev_xxx", "hits[0..4].path");
 const hits = await spill.search("ev_xxx", "ERR_MODULE_NOT_FOUND");
+
+// Carrier-safe zero-copy {{@<ns>:<selector>}} piping (0 re-typed bytes, 0 JS syntax errors, 0 shell RCE):
+// - In codemode({ data }): { report: "{{@sa:scout}}", draft: "{{@draft:last}}", slice: "{{@file:src/a.ts:10..40:raw}}" }
+// - In bash({ command, stdin }): bash({ command: "jq '.items[]' | sort -u", stdin: "{{@last:codemode.json}}" })
+// - In bash inline path refs: diff -u {{@sh:1}} {{@sh:2}} (expands to read-only single-quoted snapshot files)
 ```
 
 ---
@@ -89,7 +116,13 @@ Work directly on contained tasks when `prompt + git diff` suffices. On hard, mul
 - **Match the active delegation host:**
   - **T3 Code** (`mcp__t3-code__delegate_task` present): call `orchestrator_capabilities` once, delegate with `isolation: "worktree"` for writers, and continue via `t3_thread_send`. Never launch async Herdr `subagent` wakeups inside a T3 RPC thread.
   - **Standalone Herdr Pi:** use `subagent` (`persistent: true`, `isolation: "worktree"` for parallel writers) and continue via `subagent_send` / `subagent_resume({ sessionPath, message })`.
-- **Zero-retype handoff attachments:** Reference prior prompts or teammate outputs with `JEITO_ATTACH: prompt:last, sa:<slug>` instead of re-typing 20KB of context.
+- **On-demand `@ping` delegation & blind review (`0 B` ingested into parent context):**
+  - Prefix `subagent.task` (or `mcp__t3-code__delegate_task.prompt`) with `@ping\n` to save the child's full report to `frames.sqlite` as `sa:<slug>` while returning only a compact `<=320`-byte Ping Receipt + Host Receipt (keeping `Ctrl+O` UI card 100% intact).
+  - Pipe the saved report straight into a cross-family blind reviewer without ingesting or summarizing it yourself:
+    ```text
+    subagent({ name: "audit-auth", task: "Verify {{@sa:impl-auth}} & git diff against:\n{{@prompt:last}}" })
+    ```
+  - Recover or forward draft text cleanly with `{{@draft:last}}` / `{{@draft:last:1..80}}` (and `JEITO_ATTACH: prompt:last, sa:<slug>` remains supported as a compat alias).
 - **Handoff hygiene:** Always pass the verbatim user prompt, exact disjoint file scope, governing ADR clauses only, and explicit drift traps. Treat Turn-1 replies as opening hypotheses; push back across 2–4 turns with concrete `path:line` falsifiers, never praise concessions, and verify `git status` / `git diff` / tests yourself.
 - **Check model routing first:** Read `~/.pi/agent/APPEND_SYSTEM.md` (`user:model-routing`) or `~/.config/<project>/AGENTS.md` before choosing subagent models.
 - **Merge conflicts:** Inspect or apply structured merge resolution via `git.resolveConflict({ path: "src/a.ts", apply: false })` (preview) -> `apply: true` once verified.
@@ -106,6 +139,9 @@ Work directly on contained tasks when `prompt + git diff` suffices. On hard, mul
   4. Exact `path:line`s, signatures, error strings, and magic values,
   5. Verbatim `Open objectives:` with `mNNNNN` anchors and any media refs.
 - Use `search_context` before `decompress`.
+- **Zero-drift `compress({ content, keep, rehydrate })`:**
+  - Pass `keep: ["m07056", "m07181"]` (or inline header `m07000–m07200 [keep: m07056]`) to preserve pivotal user rulings or governing file reads verbatim in place across folds.
+  - Pass `rehydrate: ["docs/spec.md:1..80", "src/owner.ts", "sa:scout"]` so `guidepin` immediately attaches those files/frames (`<=48 KB`, with live `[path#HASH]` `SnapshotStore` edit authority!) plus the compact `<=4 KB` Standing Policy (`user:model-routing` bans) & Active Working-Set Capsule inside the `compress` result itself.
 - **Session transcript forensics (zero manual JSONL parsers):**
   ```ts
   const recent = await sessions.list({ limit: 10 });

@@ -1,7 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { expandTilde } from "../core/path-resolve.ts";
+import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
+import { findDirectImportersFast } from "../core/edges-footer.ts";
+import { graphCallers } from "../core/graph-primitives.ts";
+import { detectProjectRoot } from "../core/project-root.ts";
 import { validateLspPaths, type LspFileResult, type LspProgress, type LspValidationResult } from "../core/lsp-validation.ts";
 import { S } from "../core/schema.ts";
 import { renderLspValidateCall, renderLspValidateResult } from "../core/tui-render.ts";
@@ -11,12 +15,12 @@ import { LSP_VALIDATE_OUTPUT_SCHEMA, structuredLspError, structuredLspResult, va
 import { normalizeLspValidateArgs } from "../core/intent-normalizer.ts";
 
 export const lspValidateParams = S.object({
-  paths: S.union([S.string(), S.array(S.string())], "The files or folders to check. Point it at the files you just changed and the files that use them. A folder checks every file inside it; '.' checks the whole project. Prefer naming the files — smaller and faster. A scalar is normalized to a one-item array; explicit external paths are accepted."),
+  paths: S.union([S.string(), S.array(S.string())], "Optional files or folders to check. When omitted or empty in a git repo, automatically discovers modified/untracked .ts/.tsx/.mts/.cts/.py files via git status --porcelain PLUS up to 12 direct 1-hop workspace .ts/.tsx importers. A folder checks every file inside it; '.' checks the whole project. A scalar is normalized to a one-item array; explicit external paths are accepted."),
   root: S.string("Where the project lives, so the right language server is used. Defaults to the working directory; it is not a subtree filter and explicit paths may be outside it."),
   cwd: S.string("Optional working directory (alias for root, and base for resolving relative paths)."),
   limit: S.number("Most files to check in one call (1-100, default 100). A folder bigger than this reports the overflow instead of silently checking only some."),
   includeWarnings: S.boolean("true to also report warnings; default reports errors only."),
-}, ["paths"]);
+}, []);
 
 export function registerLspValidateTool(pi: ExtensionAPI): void {
   pi.registerTool({
@@ -25,7 +29,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
     renderShell: "self",
     renderCall: renderLspValidateCall,
     renderResult: renderLspValidateResult,
-    description: "Run LSP diagnostics on the files you name and report what the language server finds — type errors, unresolved names, warnings — with each message and where it points. Use it right after a batch of edits, before you build or run, to catch mistakes cheaply without compiling. It checks files and never modifies or runs them. Example: lsp_validate({paths:['src/tools/write.ts']}).",
+    description: "Run LSP diagnostics on the files you name (or omit `paths` / pass `{}` to auto-validate modified/untracked .ts/.tsx/.mts/.cts/.py files via git status + direct 1-hop .ts/.tsx importers) and report what the language server finds — type errors, unresolved names, warnings — with each message and where it points. Use it right after edits, before you build or run, to catch mistakes cheaply without compiling. It checks files and never modifies or runs them. Example: lsp_validate({}) or lsp_validate({paths:['src/tools/write.ts']}).",
     promptGuidelines: ["Read the per-file verdict. Clean means the language server found nothing wrong in that file — and nothing more. Diagnostics means it found errors, and it lists each message and where it points. Unconfirmed, Unsupported, Skipped, or Unavailable all mean not verified: treat those files as unchecked, never as clean. A single-file check belongs inside edit (CHECK LSP); run lsp_validate after a batch of edits."],
     parameters: lspValidateParams,
     outputSchema: LSP_VALIDATE_OUTPUT_SCHEMA as any,
@@ -54,7 +58,35 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         const trimmed: string[] = authored.map((item: unknown) => String(item).trim()).filter((item: string) => item.length > 0);
         paths = [...new Set(trimmed)];
         if (paths.length !== trimmed.length) normalizations.push("removed duplicate paths");
-        if (!paths.length) throw new ToolCallValidationError("lsp_validate requires at least one non-empty file or directory path.", { received: params.paths });
+        if (!paths.length) {
+          const auto = discoverGitModifiedLspFiles(effectiveCwd);
+          if (auto.isGitRepo) {
+            if (auto.files.length > 0) {
+              const importers = await discoverDirectWorkspaceImporters(effectiveCwd, auto.files, signal);
+              paths = [...auto.files, ...importers];
+              normalizations.push(
+                importers.length > 0
+                  ? `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s) + ${importers.length} direct 1-hop importer(s)`
+                  : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s)`,
+              );
+            } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
+              const emptyText = "LSP validation: 0 modified or untracked .ts/.tsx/.mts/.cts/.py files found via git status.";
+              return {
+                content: [{ type: "text" as const, text: emptyText }],
+                details: {
+                  root: params.root ?? effectiveCwd,
+                  files: [],
+                  autoDiscovered: true,
+                  envelope: harnessEnvelope({ status: "success", summary: emptyText, next_actions: [], artifacts: [], diagnostics: [] }),
+                },
+                structuredContent: structuredLspResult([], "success"),
+              };
+            }
+          }
+          if (!paths.length) {
+            throw new ToolCallValidationError("lsp_validate requires at least one non-empty file or directory path.", { received: params.paths });
+          }
+        }
         limit = normalizedInteger(params.limit, "lsp_validate limit", 100, 1, 100, normalizations);
         if (params.includeWarnings !== undefined && typeof params.includeWarnings !== "boolean") throw new ToolCallValidationError("lsp_validate includeWarnings must be boolean.", { received: params.includeWarnings });
         includeWarnings = params.includeWarnings === true;
@@ -166,4 +198,121 @@ function diagnosticLocation(range: unknown): string | undefined {
   const start = (range as { start?: { line?: unknown; character?: unknown } }).start;
   if (!start || !Number.isSafeInteger(start.line) || !Number.isSafeInteger(start.character)) return undefined;
   return `${Number(start.line) + 1}:${Number(start.character) + 1}`;
+}
+
+const AUTO_LSP_EXT_RE = /\.(?:ts|tsx|mts|cts|py)$/i;
+const AUTO_LSP_TS_IMPORTER_EXT_RE = /\.(?:ts|tsx|mts|cts)$/i;
+const MAX_AUTO_LSP_DIRECT_IMPORTERS = 12;
+
+async function discoverDirectWorkspaceImporters(
+  cwd: string,
+  modifiedFiles: string[],
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const tsModified = modifiedFiles.filter((f) => AUTO_LSP_TS_IMPORTER_EXT_RE.test(f));
+  if (tsModified.length === 0) return [];
+  const seen = new Set<string>();
+  for (const f of modifiedFiles) {
+    try { seen.add(canonicalExistingPath(f)); } catch {}
+    seen.add(resolve(f));
+  }
+  const added: string[] = [];
+  const tryAddCandidate = (rawPath: string, baseDir: string): boolean => {
+    if (added.length >= MAX_AUTO_LSP_DIRECT_IMPORTERS) return true;
+    const abs = resolve(baseDir, rawPath);
+    if (!AUTO_LSP_TS_IMPORTER_EXT_RE.test(abs)) return false;
+    try {
+      if (!existsSync(abs) || !statSync(abs).isFile()) return false;
+    } catch {
+      return false;
+    }
+    let canon = abs;
+    try { canon = canonicalExistingPath(abs); } catch {}
+    if (seen.has(canon) || seen.has(abs)) return false;
+    seen.add(canon);
+    seen.add(abs);
+    added.push(abs);
+    return added.length >= MAX_AUTO_LSP_DIRECT_IMPORTERS;
+  };
+
+  for (const modFile of tsModified) {
+    if (added.length >= MAX_AUTO_LSP_DIRECT_IMPORTERS || signal?.aborted) break;
+    let canonMod = modFile;
+    try { canonMod = canonicalExistingPath(modFile); } catch {}
+    let projectRoot = cwd;
+    try { projectRoot = canonicalExistingPath(detectProjectRoot(canonMod).root || cwd); } catch {}
+    let foundForFile = 0;
+    try {
+      const fastImporters = findDirectImportersFast(cwd, canonMod, projectRoot, { deadlineMs: 60, maxFiles: 800 });
+      for (const rel of fastImporters) {
+        const before = added.length;
+        const full = tryAddCandidate(rel, cwd);
+        if (added.length > before) foundForFile++;
+        if (full) break;
+      }
+    } catch {}
+    if (foundForFile === 0 && added.length < MAX_AUTO_LSP_DIRECT_IMPORTERS && !signal?.aborted) {
+      try {
+        const callers = await graphCallers(canonMod, {
+          cwd,
+          limit: MAX_AUTO_LSP_DIRECT_IMPORTERS - added.length,
+          signal,
+        });
+        if (callers.ok && Array.isArray(callers.items)) {
+          for (const item of callers.items) {
+            if (tryAddCandidate(item.path, cwd)) break;
+          }
+        }
+      } catch {}
+    }
+  }
+  return added;
+}
+
+function discoverGitModifiedLspFiles(cwd: string): { isGitRepo: boolean; files: string[] } {
+  try {
+    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3000,
+    }).trim();
+    if (!top) return { isGitRepo: false, files: [] };
+    const raw = execFileSync("git", ["status", "--porcelain=v1", "-z", "-uall", "."], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    });
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const entries = raw.split("\0");
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry.length < 4) continue;
+      const x = entry[0]!;
+      const y = entry[1]!;
+      const rel = entry.slice(3);
+      // In `-z` mode, rename/copy entries emit a second NUL-terminated orig path token
+      if (x === "R" || x === "C" || y === "R" || y === "C") i++;
+      // Skip deleted files (working-tree deleted or staged deletion)
+      if (y === "D" || (x === "D" && y === " ")) continue;
+      if (!rel || !AUTO_LSP_EXT_RE.test(rel)) continue;
+      const absFromTop = resolve(top, rel);
+      const absFromCwd = resolve(cwd, rel);
+      const abs = existsSync(absFromTop) ? absFromTop : absFromCwd;
+      try {
+        if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+      } catch {
+        continue;
+      }
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
+    }
+    return { isGitRepo: true, files: out };
+  } catch {
+    return { isGitRepo: false, files: [] };
+  }
 }

@@ -1114,8 +1114,7 @@ function classifyHttpBashVerification(
 
 const RUNTIME_PROMPT_OR_RULE_DIR_RE =
   /(?:^|\/)(?:prompts|rules|config|skills|agents|writing|me)\//i;
-const PURE_HUMAN_DOC_DIR_RE =
-  /(?:^|\/)(?:docs|\.pi\/goals)\/.*\.(?:md|mdx|txt|rst)$/i;
+const PURE_HUMAN_DOC_EXT_RE = /\.(?:md|mdx|txt|rst)$/i;
 const PURE_HUMAN_DOC_BASENAME_RE =
   /^(?:readme|changelog|license|contributing|code_of_conduct|security|notes)(?:\.(?:md|mdx|txt|rst))?$/i;
 
@@ -1123,7 +1122,7 @@ export function isNonExecutableDocPath(rawPath: string): boolean {
   const norm = normalizeTrackPath(rawPath);
   if (!norm) return false;
   if (RUNTIME_PROMPT_OR_RULE_DIR_RE.test(norm)) return false;
-  if (PURE_HUMAN_DOC_DIR_RE.test(norm)) return true;
+  if (PURE_HUMAN_DOC_EXT_RE.test(norm)) return true;
   const base = norm.split("/").pop() ?? norm;
   return PURE_HUMAN_DOC_BASENAME_RE.test(base);
 }
@@ -1691,7 +1690,6 @@ export function createCompletionClaimGate() {
         }
 
         const editedPaths = extractEditedPaths(event);
-        markWorkspaceMutation(editedPaths);
         let hasExecutableEdit = false;
         for (const rawPath of editedPaths) {
           const norm = normalizeTrackPath(rawPath);
@@ -1715,8 +1713,9 @@ export function createCompletionClaimGate() {
         }
         const input = asRecord(event.input);
 
-        // Pure prose/doc edits (README.md, CHANGELOG, LICENSE, etc.) do not require test runs
+        // Pure prose/doc edits (.md/.mdx/.txt/.rst outside runtime prompt/rule dirs, or LICENSE/CHANGELOG) do not require test runs or invalidate prior code verification
         if (editedPaths.length === 0 || hasExecutableEdit) {
+          markWorkspaceMutation(editedPaths);
           lastMutationSeq = seq;
           maxEvidenceTier = "L0_NONE";
         }
@@ -2096,6 +2095,21 @@ export function createCompletionClaimGate() {
 
     markNudged() {
       nudgedThisTurn = true;
+    },
+
+    getStateSnapshot() {
+      const unverifiedFiles: string[] = [];
+      if (lastMutationSeq > 0 && lastVerifiedSeq < lastMutationSeq) {
+        for (const entry of mutatedFiles.values()) {
+          if (entry.seq > lastVerifiedSeq) unverifiedFiles.push(entry.path);
+        }
+      }
+      return {
+        lastMutationSeq,
+        lastVerifiedSeq,
+        unverifiedFiles,
+        unresolvedFailedTestFiles: getUnresolvedFailedTestFiles(),
+      };
     },
   };
 }
