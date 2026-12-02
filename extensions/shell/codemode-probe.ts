@@ -2338,6 +2338,7 @@ export interface ProbeDraftRecord {
   baseDiff?: boolean;
   runner?: ProbeTestRunner;
   cwd?: string;
+  graduateHint?: string;
   updatedAt: number;
 }
 
@@ -2443,11 +2444,12 @@ export function editProbeDraft(
   } else {
     throw new Error("probe.edit requires a patch string (REPLACE MATCH: / REPLACE N..M:) or { replaceAll: [[old, new], ...] }");
   }
-  return saveProbeDraft(sharedStore, evidenceStore, {
+  const saved = saveProbeDraft(sharedStore, evidenceStore, {
     ...existing,
     id: existing.id,
     code: nextCode,
   });
+  return { ...saved, graduateHint: formatProbeGraduateHint(saved.id) };
 }
 
 export function assertSafeWorkspaceWritePath(destPath: string, baseCwd: string): { absPath: string; relPath: string } {

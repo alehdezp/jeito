@@ -665,7 +665,7 @@ export function structuredDocsSearchResult(input: {
     ...(Array.isArray(input.conflicts) && input.conflicts.length > 0 ? { conflicts: input.conflicts } : {}),
     ...(typeof input.closureComplete === "boolean" ? { closureComplete: input.closureComplete } : {}),
     ...(input.corpus ? { corpus: input.corpus } : {}),
-    ...(Array.isArray(input.citedPathsMissing) && input.citedPathsMissing.length > 0 ? { citedPathsMissing: input.citedPathsMissing } : {}),
+    ...(Array.isArray(input.citedPathsMissing) ? { citedPathsMissing: input.citedPathsMissing } : {}),
     ...(Array.isArray(input.queries) && input.queries.length > 0 ? { queries: input.queries } : {}),
     ...(input.error ? { error: shortReason(input.error) } : {}),
   };

@@ -454,7 +454,7 @@ export function registerDocsSearchTool(
         return [
           `Docs search: ${queryLabel(query)} · ${modeLine}`,
           `Coverage: ${items.length}/${filtered.length} (candidates=${searched.candidate_window?.returned ?? searched.results?.length ?? 0}/${searched.candidate_window?.limit ?? 40}${searched.candidate_window?.saturated ? " lower-bound" : ""}) · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""} · privacy=${searched.privacy ?? "unknown"} · ${latency}`,
-          `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${vaultAnalysis.corpus.nonDocFilesInScope && vaultAnalysis.corpus.nonDocFilesInScope.total > 0 ? ` · nonDocFiles=${vaultAnalysis.corpus.nonDocFilesInScope.total}${vaultAnalysis.corpus.nonDocFilesInScope.examples.length > 0 ? ` (${vaultAnalysis.corpus.nonDocFilesInScope.examples.slice(0, 3).join(", ")})` : ""}` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}`,
+          `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${vaultAnalysis.corpus.nonDocFilesInScope.total > 0 ? ` · nonDocFiles=${vaultAnalysis.corpus.nonDocFilesInScope.total}${vaultAnalysis.corpus.nonDocFilesInScope.examples.length > 0 ? ` (${vaultAnalysis.corpus.nonDocFilesInScope.examples.slice(0, 3).join(", ")})` : ""}` : " · non-doc configs: 0"} · missing cited paths: ${vaultAnalysis.citedPathsMissing.length}/${vaultAnalysis.citedPathsChecked} checked${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count} (${vaultAnalysis.corpus.hiddenDocsSkipped.examples.slice(0, 3).join(", ")})` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}`,
           ...(vaultAnalysis.citedPathsMissing.length > 0 ? [`[CITED_PATHS_MISSING] ${vaultAnalysis.citedPathsMissing.slice(0, 5).join(", ")}${vaultAnalysis.citedPathsMissing.length > 5 ? ` (+${vaultAnalysis.citedPathsMissing.length - 5} more)` : ""}`] : []),
           ...(semantic.status === "ready" ? [`Answerability: ${searched.answerability?.answer_bearing_count ?? 0} answer-bearing · ${searched.answerability?.weak_lead_count ?? 0} weak lead(s)${searched.answerability?.status === "weak_leads_only" ? " · weak leads only" : ""}`] : []),
           ...(semantic.status === "ready" && page < totalPages ? [`Has more answer-bearing on next page: ${hasMoreAnswerable ? "yes" : "no"}`] : []),
@@ -519,7 +519,7 @@ export function registerDocsSearchTool(
         ...(ambientConflicts.length > 0 ? { conflicts: ambientConflicts } : {}),
         closureComplete: vaultAnalysis.closureComplete,
         corpus: vaultAnalysis.corpus as unknown as Record<string, unknown>,
-        ...(vaultAnalysis.citedPathsMissing.length > 0 ? { citedPathsMissing: vaultAnalysis.citedPathsMissing } : {}),
+        citedPathsMissing: vaultAnalysis.citedPathsMissing,
         ...(batchQueries.length > 1 ? { queries: batchQueries } : {}),
         ...(status === "unavailable" && reason ? { error: safeReason(reason) } : {}),
       });
@@ -806,9 +806,14 @@ interface DocsCorpusCoverage {
   excludedByGlob: number;
   byTopDir: Record<string, number>;
   exhaustiveLiteralZero: boolean;
-  nonDocFilesInScope?: {
+  nonDocFilesInScope: {
     total: number;
     byExt: Record<string, number>;
+    examples: string[];
+  };
+  citedPathsChecked: number;
+  hiddenDocsSkipped?: {
+    count: number;
     examples: string[];
   };
 }
@@ -822,16 +827,38 @@ interface DocsVaultNode {
   wikiAndRelLinks: string[];
 }
 
+const HIDDEN_DOC_SKIP_DIRS = new Set([".git", ".cache", ".pi", ".hg", ".svn", ".venv", ".next", ".nuxt", ".turbo", ".vite"]);
+
 function collectScopeDocPaths(
   docsRoot: string,
   scopePrefix: string | undefined,
   includeWebCache: boolean,
   maxFiles = 1_000,
-): { relPaths: string[]; nonDocRelPaths: string[]; capped: boolean } {
+): { relPaths: string[]; nonDocRelPaths: string[]; hiddenDocRelPaths: string[]; capped: boolean } {
   const out: string[] = [];
   const nonDocOut: string[] = [];
+  const hiddenDocOut: string[] = [];
   let capped = false;
   const startDir = scopePrefix ? resolve(docsRoot, scopePrefix) : docsRoot;
+  const walkHidden = (dir: string, depth: number) => {
+    if (depth > 6 || hiddenDocOut.length >= 200) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (hiddenDocOut.length >= 200) return;
+      const name = ent.name;
+      if (ent.isDirectory()) {
+        if (DOCS_NOISE_DIR_NAMES.has(name) || HIDDEN_DOC_SKIP_DIRS.has(name)) continue;
+        walkHidden(join(dir, name), depth + 1);
+      } else if (ent.isFile() && isIndexableDocPath(name)) {
+        const abs = join(dir, name);
+        const rel = relative(docsRoot, abs).replace(/\\/g, "/");
+        if (!includeWebCache && isWebCacheDocPath(rel)) continue;
+        hiddenDocOut.push(rel);
+      }
+    }
+  };
   const walk = (dir: string, depth: number) => {
     if (depth > 10) return;
     let entries;
@@ -845,7 +872,11 @@ function collectScopeDocPaths(
           if (includeWebCache) walk(join(dir, name), depth + 1);
           continue;
         }
-        if (DOCS_NOISE_DIR_NAMES.has(name) || name.startsWith(".")) continue;
+        if (DOCS_NOISE_DIR_NAMES.has(name)) continue;
+        if (name.startsWith(".")) {
+          if (!HIDDEN_DOC_SKIP_DIRS.has(name)) walkHidden(join(dir, name), depth + 1);
+          continue;
+        }
         walk(join(dir, name), depth + 1);
       } else if (ent.isFile()) {
         if (name.startsWith(".")) continue;
@@ -861,7 +892,7 @@ function collectScopeDocPaths(
     }
   };
   if (existsSync(startDir)) walk(startDir, 0);
-  return { relPaths: out, nonDocRelPaths: nonDocOut, capped };
+  return { relPaths: out, nonDocRelPaths: nonDocOut, hiddenDocRelPaths: hiddenDocOut, capped };
 }
 
 const NON_DOC_CONFIG_EXTS = new Set([".yaml", ".yml", ".json", ".toml", ".ini", ".conf", ".xml", ".cfg", ".properties"]);
@@ -964,10 +995,11 @@ function analyzeDocsCorpusAndClosure(params: {
   closureComplete: boolean;
   closureItems: any[];
   citedPathsMissing: string[];
+  citedPathsChecked: number;
   frontmatterByPath: Map<string, DocFrontmatterSummary>;
   supersededByMap: Map<string, string>;
 } {
-  const { relPaths, nonDocRelPaths, capped: walkCapped } = collectScopeDocPaths(params.canonicalDocsRoot, params.scopePrefix, params.includeWebCache);
+  const { relPaths, nonDocRelPaths, hiddenDocRelPaths, capped: walkCapped } = collectScopeDocPaths(params.canonicalDocsRoot, params.scopePrefix, params.includeWebCache);
   const matchExactOrGlob = pathFilter(params.exactPath, params.globPath);
   const inScopeRels: string[] = [];
   let excludedByGlob = 0;
@@ -975,6 +1007,10 @@ function analyzeDocsCorpusAndClosure(params: {
     if (matchExactOrGlob(rel)) inScopeRels.push(rel);
     else excludedByGlob++;
   }
+  const inScopeHiddenDocs = hiddenDocRelPaths.filter(rel => matchExactOrGlob(rel));
+  const hiddenDocExamples = inScopeHiddenDocs
+    .slice(0, 5)
+    .map(rel => toCwdRelativeDocPath(rel, params.canonicalDocsRoot, params.canonicalCwd));
   const inScopeNonDocs: string[] = [];
   const nonDocByExt: Record<string, number> = {};
   for (const rel of nonDocRelPaths) {
@@ -1255,12 +1291,17 @@ function analyzeDocsCorpusAndClosure(params: {
       excludedByGlob,
       byTopDir,
       exhaustiveLiteralZero,
-      ...(inScopeNonDocs.length > 0
+      nonDocFilesInScope: {
+        total: inScopeNonDocs.length,
+        byExt: nonDocByExt,
+        examples: nonDocExamples,
+      },
+      citedPathsChecked: checksPerformed,
+      ...(inScopeHiddenDocs.length > 0
         ? {
-            nonDocFilesInScope: {
-              total: inScopeNonDocs.length,
-              byExt: nonDocByExt,
-              examples: nonDocExamples,
+            hiddenDocsSkipped: {
+              count: inScopeHiddenDocs.length,
+              examples: hiddenDocExamples,
             },
           }
         : {}),
@@ -1268,6 +1309,7 @@ function analyzeDocsCorpusAndClosure(params: {
     closureComplete: !closureCapped && !walkCapped,
     closureItems,
     citedPathsMissing,
+    citedPathsChecked: checksPerformed,
     frontmatterByPath,
     supersededByMap,
   };

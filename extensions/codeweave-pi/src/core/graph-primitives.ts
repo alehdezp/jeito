@@ -75,6 +75,90 @@ export function graphCompletenessForPath(filePath: string): GraphCompleteness {
   return "unsupported";
 }
 
+/**
+ * Scan same-file call/usage sites of `symbol` outside its own definition span (strings/comments/imports masked).
+ * Used when external callers === 0 so `refs` never falsely reports `Callers: none` on a symbol with local callers.
+ */
+export function findSameFileSymbolCallers(
+  canonicalPath: string,
+  symbol: string,
+  limit = 20,
+): Array<{ line: number; preview: string }> {
+  const leafSym = symbol.trim().split(/::|\./).pop()?.trim() ?? "";
+  if (!leafSym || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(leafSym)) return [];
+  let raw = "";
+  try {
+    if (!existsSync(canonicalPath) || statSync(canonicalPath).size > 256 * 1024) return [];
+    raw = normalizeToLF(stripBom(readFileSync(canonicalPath, "utf8")).text);
+  } catch {
+    return [];
+  }
+  const ext = extname(canonicalPath).toLowerCase();
+  const origLines = raw.split("\n");
+  const maskedLines = blankOutStringsAndComments(raw, ext).split("\n");
+  const esc = escapeRegExp(leafSym);
+  const defRe = ext === ".py" || ext === ".pyi"
+    ? new RegExp(`^\\s*(?:async\\s+)?(?:def|class)\\s+${esc}\\b`)
+    : ext === ".rs"
+      ? new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:const\\s+)?(?:fn|struct|enum|trait|type)\\s+${esc}\\b`)
+      : ext === ".go"
+        ? new RegExp(`^\\s*(?:func\\s*(?:\\([^)]*\\)\\s*)?${esc}\\b|type\\s+${esc}\\b)`)
+        : new RegExp(
+            `^\\s*(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:async\\s+)?(?:`
+            + `(?:function\\s*\\*?|class|interface|type|enum)\\s+${esc}\\b`
+            + `|(?:const|let|var)\\s+${esc}\\b\\s*(?::[^=]+)?=`
+            + `|(?:public|private|protected|static|readonly|override|async|get|set|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?::[^{;]+)?\\{`
+            + `)`,
+          );
+  const defSpans: Array<[number, number]> = [];
+  for (let i = 0; i < maskedLines.length; i++) {
+    if (!defRe.test(maskedLines[i]!)) continue;
+    const startIdx = i;
+    let endIdx = i;
+    if (ext === ".py" || ext === ".pyi") {
+      const baseIndent = maskedLines[i]!.match(/^(\s*)/)?.[1]?.length ?? 0;
+      for (let j = i + 1; j < maskedLines.length; j++) {
+        const t = maskedLines[j]!.trim();
+        if (!t) continue;
+        const ind = maskedLines[j]!.match(/^(\s*)/)?.[1]?.length ?? 0;
+        if (ind <= baseIndent) break;
+        endIdx = j;
+      }
+    } else {
+      let depth = 0;
+      let sawOpen = false;
+      for (let j = i; j < maskedLines.length; j++) {
+        const line = maskedLines[j]!;
+        for (const ch of line) {
+          if (ch === "{") { depth++; sawOpen = true; }
+          else if (ch === "}") depth = Math.max(0, depth - 1);
+        }
+        endIdx = j;
+        if (sawOpen && depth === 0) break;
+        if (!sawOpen && j === i && line.includes(";")) break;
+        if (!sawOpen && j > i && line.trim() === "") { endIdx = j - 1; break; }
+      }
+    }
+    defSpans.push([startIdx + 1, endIdx + 1]);
+    i = Math.max(i, endIdx);
+  }
+  const inDefSpan = (lineNo: number) => defSpans.some(([s, e]) => lineNo >= s && lineNo <= e);
+  const identRe = new RegExp(`\\b${esc}\\b`);
+  const out: Array<{ line: number; preview: string }> = [];
+  for (let i = 0; i < maskedLines.length; i++) {
+    const lineNo = i + 1;
+    if (inDefSpan(lineNo)) continue;
+    const masked = maskedLines[i]!;
+    if (!masked.trim() || isImportOrExportFromLine(masked.trim(), ext)) continue;
+    if (!identRe.test(masked)) continue;
+    // Exclude pure type-export / bare export list lines like `export { foo };`
+    if (/^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*$/.test(masked)) continue;
+    out.push({ line: lineNo, preview: (origLines[i] ?? "").trim().slice(0, 140) });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export interface GraphImportsResult {
   ok: boolean;
   path?: string;
@@ -99,6 +183,7 @@ export interface GraphCallersResult {
   symbol?: string;
   items: GraphCallerItem[];
   total: number;
+  sameFileCallers?: Array<{ line: number; preview: string }>;
   scanned?: number;
   capped?: boolean;
   complete: boolean;

@@ -8,6 +8,7 @@ import {
   CODEMODE_PRELUDE,
   injectCodemodePrelude,
   prepareNodeSource,
+  registerShellBridgeOps,
   stripQuickJsTypeScript,
 } from "../extensions/shell/codemode-adapter.ts";
 import {
@@ -1114,5 +1115,180 @@ test("100x-1.14 (Blockers 5A/5B): docs_search rejects non-workspace citations & 
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.15 (Transcript Catch 1): cold >20-file repos get live [Graph] hub cues on Turn-1 find & grep without prior graphSync", async () => {
+  const coldFindDir = mkdtempSync(join(tmpdir(), "piece-100x1-cold-find-"));
+  const coldGrepDir = mkdtempSync(join(tmpdir(), "piece-100x1-cold-grep-"));
+  const seedColdRepo = (dir) => {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "cold-repo", type: "module" }));
+    writeFileSync(join(dir, "src/hub.ts"), "export function computeColdHub(n: number) { return n * 3; }\n");
+    for (let i = 1; i <= 4; i++) {
+      writeFileSync(join(dir, `src/caller${i}.ts`), `import { computeColdHub } from "./hub.ts";\nexport const c${i} = () => computeColdHub(${i});\n`);
+    }
+    writeFileSync(join(dir, "src/barrel.ts"), 'export { computeColdHub as runColdHub } from "./hub.ts";\n');
+    writeFileSync(join(dir, "src/via_barrel.ts"), 'import { runColdHub } from "./barrel.ts";\nexport const via = () => runColdHub(5);\n');
+    for (let i = 1; i <= 16; i++) {
+      writeFileSync(join(dir, `src/pad${i}.ts`), `export const pad${i} = ${i};\n`);
+    }
+  };
+  try {
+    seedColdRepo(coldFindDir);
+    seedColdRepo(coldGrepDir);
+
+    // Turn-1 find on a completely cold repo (NO prior graphSyncWithPiNav!)
+    const findTool = makeToolHost(registerFindTool);
+    const findRes = await findTool.execute("t-cold-find", { pattern: "hub.ts", cwd: coldFindDir }, undefined, undefined, { cwd: coldFindDir });
+    assert.match(findRes.content[0].text, /\[Graph: \d+ callers.*-> refs\("src\/hub\.ts"\)\]/, `cold Turn-1 find must emit live [Graph] cue:\n${findRes.content[0].text}`);
+
+    // Turn-1 grep on a completely cold repo (NO prior graphSyncWithPiNav!)
+    const grepTool = makeToolHost(registerGrepTool);
+    const grepRes = await grepTool.execute("t-cold-grep", { pattern: "computeColdHub", cwd: coldGrepDir }, undefined, undefined, { cwd: coldGrepDir });
+    assert.match(grepRes.content[0].text, /\[Graph: \d+ callers.*-> refs\("src\/hub\.ts::computeColdHub"\)\]/, `cold Turn-1 grep must emit live [Graph] cue:\n${grepRes.content[0].text}`);
+  } finally {
+    rmSync(coldFindDir, { recursive: true, force: true });
+    rmSync(coldGrepDir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.16 (Transcript Catch 2): docs_search emits proof-carrying zeroes and hiddenDocsSkipped for dot-directory docs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-docs-zeroes-"));
+  try {
+    mkdirSync(join(dir, "docs/guides"), { recursive: true });
+    mkdirSync(join(dir, "docs/.mintlify"), { recursive: true });
+    mkdirSync(join(dir, "docs/.pi"), { recursive: true });
+    mkdirSync(join(dir, "docs/.git"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/ok.ts"), "export const OK = 1;\n");
+    writeFileSync(join(dir, "docs/guides/auth.md"), [
+      "---",
+      "title: Auth Guide",
+      "status: active",
+      "---",
+      "# Auth Guide",
+      "Token validation lives in `src/ok.ts`.",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "docs/.mintlify/AGENTS.md"), "# Mintlify agent notes\n");
+    writeFileSync(join(dir, "docs/.pi/ignored.md"), "# Internal pi state\n");
+    writeFileSync(join(dir, "docs/.git/ignored.md"), "# Internal git state\n");
+
+    const docsTool = makeToolHost(registerDocsSearchTool);
+    const res = await docsTool.execute("t-docs-zeroes", { query: "Auth Guide", scope: "docs", cwd: dir }, undefined, undefined, { cwd: dir });
+    const sc = res.structuredContent;
+    assert.equal(sc.ok, true);
+    assert.deepEqual(sc.corpus?.nonDocFilesInScope, { total: 0, byExt: {}, examples: [] });
+    assert.deepEqual(sc.citedPathsMissing, []);
+    assert.equal(sc.corpus?.citedPathsChecked, 1);
+    assert.equal(sc.corpus?.hiddenDocsSkipped?.count, 1, `expected 1 hidden doc (.mintlify/AGENTS.md), got: ${JSON.stringify(sc.corpus?.hiddenDocsSkipped)}`);
+    assert.ok(sc.corpus.hiddenDocsSkipped.examples.some(p => p.endsWith(".mintlify/AGENTS.md")));
+    assert.equal(sc.corpus.hiddenDocsSkipped.examples.some(p => p.includes(".pi/") || p.includes(".git/")), false);
+    const txt = res.content[0].text;
+    assert.match(txt, /non-doc configs: 0/);
+    assert.match(txt, /missing cited paths: 0\/1 checked/);
+    assert.match(txt, /hiddenDocsSkipped=1 \(.*AGENTS\.md\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.17 (Transcript Catch 3): refs same-file callers truth, bare @@ REPLACE MATCH separator, and probe.edit graduateHint", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-catch3-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "catch3", type: "module" }));
+
+    // 3a. Same-file callers on refs when external callers === 0
+    writeFileSync(join(dir, "src/local.ts"), [
+      "function localHelper(x: number): number {",
+      "  return x + 1;",
+      "}",
+      "",
+      "export function entryA() {",
+      "  return localHelper(10);",
+      "}",
+      "",
+      "export function entryB() {",
+      "  return localHelper(20);",
+      "}",
+      "",
+    ].join("\n"));
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const refsTool = makeToolHost(registerRefsTool);
+    const refsRes = await refsTool.execute("t-refs-samefile", { target: "src/local.ts::localHelper", cwd: dir }, undefined, undefined, { cwd: dir });
+    const sc = refsRes.structuredContent;
+    assert.equal(sc.callers.items.length, 0);
+    assert.deepEqual((sc.callers.sameFileCallers ?? []).map(c => c.line), [6, 10]);
+    const refsText = refsRes.content[0].text;
+    assert.equal(refsText.includes("Callers: none [verified: planted_canary]"), false, `must NEVER print Callers: none [verified: planted_canary] when same-file callers exist:\n${refsText}`);
+    assert.match(refsText, /External callers: none.*Same-file callers \(2\): L6, L10/, `expected explicit same-file callers summary:\n${refsText}`);
+
+    // 3b. Bare `@@` and `@@ ... @@` separators inside REPLACE MATCH flush and start next hunk
+    const patchFile = join(dir, "src/multi.ts");
+    writeFileSync(patchFile, [
+      "export const a = 1;",
+      "export const keep1 = 'k1';",
+      "export const b = 2;",
+      "export const keep2 = 'k2';",
+      "export const c = 3;",
+      "",
+    ].join("\n"));
+    const readMulti = await renderRead({ cwd: dir, path: "src/multi.ts:full" });
+    const editTool = makeToolHost(registerEditTool);
+    const editRes = await editTool.execute("t-edit-at-sep", {
+      cwd: dir,
+      input: [
+        `[src/multi.ts#${readMulti.tag}]`,
+        "REPLACE MATCH:",
+        "-export const a = 1;",
+        "+export const a = 10;",
+        "@@",
+        "-export const b = 2;",
+        "+export const b = 20;",
+        "@@ -5,1 +5,1 @@",
+        "-export const c = 3;",
+        "+export const c = 30;",
+        "@@",
+      ].join("\n"),
+    }, undefined, undefined, { cwd: dir });
+    assert.equal(editRes.structuredContent.ok, true, `@@ hunk separator edit failed: ${JSON.stringify(editRes.structuredContent)}`);
+    const afterMulti = readFileSync(patchFile, "utf8");
+    assert.ok(afterMulti.includes("export const a = 10;"));
+    assert.ok(afterMulti.includes("export const b = 20;"));
+    assert.ok(afterMulti.includes("export const c = 30;"));
+
+    // 3c. probe.edit receipts include graduateHint + `-> probe.promote(...)` (both with and without run:true)
+    registerShellBridgeOps({ fallbackSessionKey: `catch3-${Date.now()}` });
+    const bridge = globalThis[Symbol.for("pi.agent.jeito.codemodeBridge.v1")];
+    const ctx = { cwd: dir };
+    const pTest = bridge.get("probe.test");
+    const pEdit = bridge.get("probe.edit");
+    const rTest = await pTest({
+      id: "cart-g2",
+      code: 'import assert from "node:assert/strict";\nimport { test } from "node:test";\ntest("init", () => assert.equal(1 + 1, 3));\n',
+      runner: "node",
+      cwd: dir,
+    }, ctx, new AbortController().signal);
+    assert.equal(rTest.ok, false);
+    const rEditRun = await pEdit({
+      id: "cart-g2",
+      patch: "REPLACE MATCH:\n-test(\"init\", () => assert.equal(1 + 1, 3));\n+test(\"init\", () => assert.equal(1 + 1, 2));",
+      runOpts: { run: true },
+    }, ctx, new AbortController().signal);
+    assert.equal(rEditRun.ok, true, `probe.edit run failed: ${JSON.stringify(rEditRun)}`);
+    assert.ok(String(rEditRun.graduateHint ?? "").includes('probe.promote("cart-g2"'));
+    assert.match(String(rEditRun.text ?? ""), /-> probe\.promote\("cart-g2", "<dest>"\)/);
+
+    const rEditNoRun = await pEdit({
+      id: "cart-g2",
+      patch: "REPLACE MATCH:\n-test(\"init\", () => assert.equal(1 + 1, 2));\n+test(\"fixed\", () => assert.equal(1 + 1, 2));",
+    }, ctx, new AbortController().signal);
+    assert.equal(rEditNoRun.ok, true);
+    assert.ok(String(rEditNoRun.graduateHint ?? "").includes('probe.promote("cart-g2"'));
+    assert.match(String(rEditNoRun.text ?? ""), /-> probe\.promote\("cart-g2", "<dest>"\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

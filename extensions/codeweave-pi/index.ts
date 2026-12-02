@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { envWithNavigationProviders, loadNavigationAutomationConfig } from "./src/core/navigation-automation-config.ts";
-import { hasInRepoNavigationState, projectNavigationSetupLogPath, projectNavigationStateDir, projectNavigationStatePath } from "./src/core/navigation-config.ts";
+import { hasInRepoNavigationState, isDangerousScanRoot, projectNavigationSetupLogPath, projectNavigationStateDir, projectNavigationStatePath } from "./src/core/navigation-config.ts";
 import { createMarkdownFrontmatterExposureState } from "./src/core/markdown-frontmatter.ts";
 import { compactNavigationLaneStatus } from "./src/core/navigation-lane-status.ts";
 import { recordPerfEvent } from "./src/core/perf-telemetry.ts";
@@ -40,7 +40,7 @@ import { enumerateNavigationCorpus, invalidateCorpusCache } from "./src/core/nav
 import { clearEdgesFooterShown, invalidateEdgesCache } from "./src/core/edges-footer.ts";
 import { preflightNavigationTarget } from "./src/core/navigation-preflight.ts";
 import { planNavigationScope } from "./src/core/scope-planner.ts";
-import { analysisSemanticModelDirectory, assertPiNavGrepAvailable, callPiNav, piNavArtifactPaths, resolvePiNavTarget, syncGraphPathsInBackground } from "./src/core/pi-nav-native.ts";
+import { analysisSemanticModelDirectory, assertPiNavGrepAvailable, callPiNav, piNavArtifactPaths, resolvePiNavTarget, scheduleBackgroundGraphWarmup, syncGraphPathsInBackground } from "./src/core/pi-nav-native.ts";
 import { buildConnectedSlice } from "./src/core/connected-slice.ts";
 import { evaluateArchitecturalPromises, runDiffMutants, runDocsMatrix, runVerifyClaims, runVerifyCloseout } from "./src/core/epistemic-verify.ts";
 import { auditTestFiles, verifyFailBeforeFix } from "./src/core/test-slop-audit.ts";
@@ -1643,6 +1643,27 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     catch (error) {
       grepRuntimeProblem = error instanceof Error ? error.message : String(error);
       notifyNavigation(ctx, grepRuntimeProblem, "warning");
+    }
+    // Non-blocking background graph warmup on code workspaces (>20 files, skipping home/`/`/dangerous roots)
+    // so Turn-1 `find`/`grep` `[Graph]` hub cues & `refs` hit warm `graph.sqlite` on cold repos.
+    if (!setupSuppressed(event, ctx) && !isUnsafePreparationRoot(root) && !isDangerousScanRoot(root) && process.env.PI_NAV_DISABLE_AUTO_GRAPH !== "1") {
+      let count = 0;
+      const skip = new Set([".git", "node_modules", "target", "dist", "build", ".next", ".venv", ".cache", ".pi", "vendor"]);
+      const countQuick = (dir: string, depth: number) => {
+        if (count > 20 || depth > 4) return;
+        let ents;
+        try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const e of ents) {
+          if (count > 20) return;
+          if (e.isDirectory()) {
+            if (!skip.has(e.name) && !e.name.startsWith(".")) countQuick(join(dir, e.name), depth + 1);
+          } else if (e.isFile()) {
+            count++;
+          }
+        }
+      };
+      countQuick(root, 0);
+      if (count > 20) scheduleBackgroundGraphWarmup(root);
     }
     if (setupSuppressed(event, ctx)) {
       const message = setupSuppressedSummary(root);

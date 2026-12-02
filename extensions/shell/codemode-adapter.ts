@@ -292,6 +292,7 @@ async function executeProbeTestEnhanced(
   const code = String(args?.code ?? "");
   const near = typeof args?.near === "string" ? args.near : undefined;
   const payload = {
+    id: typeof args?.id === "string" ? args.id : undefined,
     code,
     near,
     baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
@@ -2540,6 +2541,7 @@ export function registerShellBridgeOps(options: {
         graduateHint: formatProbeGraduateHint(updated.id),
         lines: updated.code.split(/\r?\n/).length,
         bytes: Buffer.byteLength(updated.code, "utf8"),
+        text: `-> probe.promote(${JSON.stringify(updated.id)}, "<dest>")`,
       };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -5032,6 +5034,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               graduateHint: formatProbeGraduateHint(updated.id),
               lines: updated.code.split(/\r?\n/).length,
               bytes: Buffer.byteLength(updated.code, "utf8"),
+              text: `-> probe.promote(${JSON.stringify(updated.id)}, "<dest>")`,
             };
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };

@@ -84,6 +84,7 @@ interface PendingMatch {
   lastUnifiedKind?: "-" | "+" | " ";
   deferredOldBlanks: number;
   deferredNewBlanks: number;
+  openedBySeparator?: boolean;
 }
 
 function parsePatchSection(input: string): ParsedPatch {
@@ -104,6 +105,12 @@ function parsePatchSection(input: string): ParsedPatch {
     if (!pendingMatch) return;
     if (pendingMatch.style === "replace_match") {
       if (pendingMatch.oldRows.length === 0) {
+        if (pendingMatch.openedBySeparator && pendingMatch.newRows.length === 0 && pendingMatch.newRawRows.length === 0) {
+          const idx = pendingMatch.section.hunks.lastIndexOf(pendingMatch.hunk);
+          if (idx >= 0) pendingMatch.section.hunks.splice(idx, 1);
+          pendingMatch = undefined;
+          return;
+        }
         throw new Error(`Line ${pendingMatch.hunk.line}: REPLACE MATCH requires at least one -OLD row to match.`);
       }
       const resolvedNew = pendingMatch.newRawRows.length > 0
@@ -233,6 +240,15 @@ function parsePatchSection(input: string): ParsedPatch {
         if (trimmed === "") {
           if (pendingMatch.oldRows.length > 0 || pendingMatch.newRows.length > 0) {
             pendingMatch.deferredUnifiedBlanks.push(raw.startsWith(" ") ? "space" : "bare");
+          }
+          continue;
+        }
+        if (/^@@(?:\s.*@@)?\s*$/.test(trimmed)) {
+          if (pendingMatch.oldRows.length > 0 || pendingMatch.newRows.length > 0) {
+            finishPendingMatch();
+            const nextHunk: Extract<Hunk, { kind: "match_replace" }> = { kind: "match_replace", oldLines: [], body: [], line: sourceLine };
+            current!.hunks.push(nextHunk);
+            pendingMatch = { section: current!, hunk: nextHunk, style: "replace_match", phase: "unified", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: [], deferredOldBlanks: 0, deferredNewBlanks: 0, openedBySeparator: true };
           }
           continue;
         }

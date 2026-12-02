@@ -1543,6 +1543,19 @@ export function registerGrepTool(
                 else if (!fallbackCandidates.includes(rel)) fallbackCandidates.push(rel);
               }
               const probeFiles = [...defCandidates, ...fallbackCandidates].slice(0, 6);
+              let cachedRepoFiles: number | undefined;
+              if (probeFiles.length > 0 && !isUnsafePreparationRoot(sourceRoot) && remainingBudget() > 60) {
+                const st0 = await graphSyncWithPiNav({ root: sourceRoot, statusOnly: true, timeoutMs: 40, signal }).catch(() => undefined);
+                cachedRepoFiles = st0 && "files" in st0 && typeof st0.files === "number" ? st0.files : 0;
+                if (cachedRepoFiles === 0 && remainingBudget() > 250 && !signal?.aborted) {
+                  const synced = await graphSyncWithPiNav({ root: sourceRoot, timeoutMs: Math.min(1_500, remainingBudget() - 80), signal }).catch(() => undefined);
+                  cachedRepoFiles = synced && "totalFiles" in synced && typeof synced.totalFiles === "number"
+                    ? synced.totalFiles
+                    : synced && "files" in synced && typeof synced.files === "number"
+                      ? synced.files
+                      : 0;
+                }
+              }
               const runtimeCallers: Array<{ path: string; line: number; edgeKind: string; missed: boolean }> = [];
               const seenCallerKeys = new Set<string>();
               const implList: Array<{ path: string; symbol: string; line: number }> = [];
@@ -1640,8 +1653,11 @@ export function registerGrepTool(
               const effectiveProdCallers = Math.max(runtimeCallers.length, totalGraphCallers);
               const hasUnshownFanOut = runtimeCallers.some(c => c.missed) || effectiveProdCallers > matchedRelPaths.size || implList.length >= 2;
               if (primaryHubRel && (effectiveProdCallers >= 3 || implList.length >= 2) && hasUnshownFanOut && remainingBudget() > 25) {
-                const st = await graphSyncWithPiNav({ root: sourceRoot, statusOnly: true, timeoutMs: 25, signal }).catch(() => undefined);
-                const repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+                let repoFiles = cachedRepoFiles;
+                if (repoFiles === undefined) {
+                  const st = await graphSyncWithPiNav({ root: sourceRoot, statusOnly: true, timeoutMs: 25, signal }).catch(() => undefined);
+                  repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+                }
                 if (repoFiles > 20) {
                   const cueParts: string[] = [];
                   if (effectiveProdCallers >= 3) cueParts.push(`${effectiveProdCallers} callers`);

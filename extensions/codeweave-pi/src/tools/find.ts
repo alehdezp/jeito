@@ -120,21 +120,32 @@ export function registerFindTool(
             try {
               const canonRoot = canonicalProjectPath(root);
               const canonScope = canonicalProjectPath(resolved.scope);
-              const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 80, signal, callNative }).catch(() => undefined);
-              const repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
-              if (repoFiles > 20) {
-                const rawEntries = Array.isArray(output.structured?.data?.entries) ? output.structured.data.entries : [];
-                const codeCandidates: string[] = [];
-                for (const ent of rawEntries) {
-                  const rawPath = typeof ent === "string" ? ent : String(ent?.path ?? "");
-                  if (!rawPath || (typeof ent === "object" && ent?.kind === "directory")) continue;
-                  if (!CODE_EDGE_EXTS.has(extname(rawPath).toLowerCase()) || isTestLikePath(rawPath)) continue;
-                  const relFromRoot = relative(canonRoot, resolve(canonScope, rawPath)).replace(/\\/g, "/");
-                  if (relFromRoot && !relFromRoot.startsWith("..") && !codeCandidates.includes(relFromRoot)) {
-                    codeCandidates.push(relFromRoot);
-                  }
-                  if (codeCandidates.length >= 2) break;
+              const rawEntries = Array.isArray(output.structured?.data?.entries) ? output.structured.data.entries : [];
+              const codeCandidates: string[] = [];
+              for (const ent of rawEntries) {
+                const rawPath = typeof ent === "string" ? ent : String(ent?.path ?? "");
+                if (!rawPath || (typeof ent === "object" && ent?.kind === "directory")) continue;
+                if (!CODE_EDGE_EXTS.has(extname(rawPath).toLowerCase()) || isTestLikePath(rawPath)) continue;
+                const relFromRoot = relative(canonRoot, resolve(canonScope, rawPath)).replace(/\\/g, "/");
+                if (relFromRoot && !relFromRoot.startsWith("..") && !codeCandidates.includes(relFromRoot)) {
+                  codeCandidates.push(relFromRoot);
                 }
+                if (codeCandidates.length >= 2) break;
+              }
+              let repoFiles = 0;
+              if (codeCandidates.length > 0 && !isUnsafePreparationRoot(canonRoot)) {
+                const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 80, signal, callNative }).catch(() => undefined);
+                repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+                if (repoFiles === 0 && !signal?.aborted) {
+                  const synced = await graphSyncWithPiNav({ root: canonRoot, timeoutMs: 1_500, signal, callNative }).catch(() => undefined);
+                  repoFiles = synced && "totalFiles" in synced && typeof synced.totalFiles === "number"
+                    ? synced.totalFiles
+                    : synced && "files" in synced && typeof synced.files === "number"
+                      ? synced.files
+                      : 0;
+                }
+              }
+              if (repoFiles > 20) {
                 const cueLines: string[] = [];
                 for (const relPath of codeCandidates) {
                   const [gRef, gSib] = await Promise.all([

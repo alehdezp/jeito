@@ -11,6 +11,7 @@ import { detectProjectRoot } from "../core/project-root.ts";
 import { S } from "../core/schema.ts";
 import {
   extractPeerContractSignature,
+  findSameFileSymbolCallers,
   graphBridge,
   graphCallers,
   graphCoupled,
@@ -650,6 +651,7 @@ export function registerRefsTool(
       }
       await Promise.all(tasks);
       let negativeProof: NegativeProofResult | undefined;
+      let sameFileCallers: Array<{ line: number; preview: string }> = [];
       if (callersRes && callersRes.ok && callersRes.items.length === 0 && !isVaultDocTarget && !targetIsDir) {
         const rawFilePart = target.split("::")[0]?.replace(/:[A-Za-z_$][A-Za-z0-9_$.]*$/, "").trim() ?? "";
         let targetCanon: string | undefined;
@@ -664,6 +666,12 @@ export function registerRefsTool(
           } catch {}
         }
         if (targetCanon) {
+          if (callersRes.symbol) {
+            sameFileCallers = findSameFileSymbolCallers(targetCanon, callersRes.symbol);
+            if (sameFileCallers.length > 0) {
+              callersRes = { ...callersRes, sameFileCallers };
+            }
+          }
           const proofRoot = resolveEffectiveProjectRoot(cwd, targetCanon);
           negativeProof = await verifyZeroCallersWithCanary({
             target,
@@ -752,7 +760,14 @@ export function registerRefsTool(
         if (!callersRes.ok) {
           sections.push(`Callers: unavailable (${callersRes.error ?? "error"})`);
         } else if (callersRes.items.length === 0) {
-          if (negativeProof && !negativeProof.verified) {
+          if (sameFileCallers.length > 0) {
+            const lineSummary = sameFileCallers.slice(0, 8).map(c => `L${c.line}`).join(", ");
+            const more = sameFileCallers.length > 8 ? ` (+${sameFileCallers.length - 8} more)` : "";
+            sections.push(`External callers: none${scanMeta} · Same-file callers (${sameFileCallers.length}): ${lineSummary}${more}`);
+            for (const c of sameFileCallers.slice(0, 5)) {
+              sections.push(`  - ${callersRes.path ?? parsedTarget.filePart}:${c.line} — ${c.preview}`);
+            }
+          } else if (negativeProof && !negativeProof.verified) {
             sections.push(`Callers: ${UNPROVEN_NEGATIVE_BADGE}${negativeProof.reason ? ` (${negativeProof.reason})` : ""}${scanMeta}`);
           } else if (negativeProof?.verified) {
             sections.push(`Callers: none${scanMeta} [verified: planted_canary]`);
