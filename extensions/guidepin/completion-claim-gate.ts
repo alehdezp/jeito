@@ -19,7 +19,7 @@ import {
 export const COMPLETION_CLAIM_GATE_ENTRY_TYPE = "harness-completion-claim-gate";
 export const COMPLETION_CLAIM_GATE_TAG = "[completion-claim-gate]";
 
-export type EvidenceTier = "L0_NONE" | "L1_STATIC" | "L2_PROXY_OR_MOCK" | "L3_LIVE_PROVEN";
+export type EvidenceTier = "L0_NONE" | "L1_STATIC" | "L2_PROXY_OR_MOCK" | "L2_IN_REPO_TEST" | "L3_LIVE_PROVEN";
 export type HandoffMode =
   | "VERIFIED_CLOSED"
   | "FORK_READY_FOR_USER"
@@ -53,6 +53,7 @@ export interface CompletionGateEvaluation {
   reason:
     | "unverified-completion-claim"
     | "unresolved-failing-test"
+    | "unresolved-flaky-suite"
     | "proof-calibration"
     | "fork-ready-for-user"
     | "honest-ceiling-escalation"
@@ -70,6 +71,7 @@ export interface CompletionGateEvaluation {
   lastVerifiedSeq: number;
   unverifiedFiles: string[];
   unresolvedFailedTestFiles: string[];
+  unresolvedFlakySuites?: UnresolvedBroadSuiteEntry[];
   retractedBeliefs: JustifiedBelief[];
   nudgeMessage?: string;
 }
@@ -79,7 +81,21 @@ export interface UnresolvedFailedTestEntry {
   failedAtSeq: number;
   status: "failed" | "pendingReverify";
   omittedFromLaterPass: boolean;
+  droppedByOmission?: boolean;
   prefixDir?: string;
+}
+
+export interface UnresolvedBroadSuiteEntry {
+  broadSuiteKey: string;
+  canonicalCwd: string;
+  broadCmd: string;
+  prefixDir?: string;
+  files: string[];
+  failingKeys: string[];
+  failCount: number;
+  failedAtSeq: number;
+  narrowedPasses: Array<{ cmd: string; seq: number }>;
+  lastNarrowedCmd?: string;
 }
 
 export interface CompletionGateSnapshot {
@@ -92,6 +108,7 @@ export interface CompletionGateSnapshot {
   nudgedThisTurn: boolean;
   mutatedFiles: string[];
   unresolvedFailedTestFiles: string[];
+  unresolvedFlakySuites: UnresolvedBroadSuiteEntry[];
   preEditBaselineFailures: string[];
   beliefs: JustifiedBelief[];
   retractedBeliefs: JustifiedBelief[];
@@ -191,7 +208,7 @@ const PLAYWRIGHT_CMD_RE =
   /\bplaywright\b/i;
 
 const LIVE_E2E_TEST_CMD_RE =
-  /(?:\b(?:e2e|end[-_]?to[-_]?end|integration|real[-_]?binary|live[-_.]?test|smoke|browser[-_.]?test|acceptance)\b|(?:^|\/|-)(?:e2e|live|real|integration|smoke)(?:[-_./]|$))/i;
+  /(?:\b(?:e2e|end[-_]?to[-_]?end|real[-_]?binary|live[-_.]?test|browser[-_.]?test|acceptance)\b|(?:^|\/|-)(?:e2e|e2e[-_]live)(?:[-_./]|$))/i;
 
 const MOCK_TEST_CONTENT_RE =
   /\b(?:vi\.mock|jest\.mock|mock\.patch|sinon\.stub|createMock|mockCli|mockAdapter)\b/;
@@ -200,7 +217,8 @@ const EVIDENCE_TIER_RANK: Record<EvidenceTier, number> = {
   L0_NONE: 0,
   L1_STATIC: 1,
   L2_PROXY_OR_MOCK: 2,
-  L3_LIVE_PROVEN: 3,
+  L2_IN_REPO_TEST: 3,
+  L3_LIVE_PROVEN: 4,
 };
 
 function maxTier(a: EvidenceTier, b: EvidenceTier): EvidenceTier {
@@ -533,6 +551,9 @@ function classifySegmentVerificationTier(rawSegment: string): EvidenceTier | nul
     if (PLAYWRIGHT_CMD_RE.test(norm) || LIVE_E2E_TEST_CMD_RE.test(norm)) {
       return "L3_LIVE_PROVEN";
     }
+    if (TEST_RUNNER_CMD_RE.test(norm) || /(?:^|[;&|]\s*|\s)(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\./i.test(norm)) {
+      return "L2_IN_REPO_TEST";
+    }
     return "L2_PROXY_OR_MOCK";
   }
 
@@ -569,7 +590,7 @@ const TEST_GLOB_TOKEN_RE =
   /(?:[\w./*?[\]{}-]+\.(?:test|spec)\.[cm]?[jt]sx?|tests\/[\w./*?[\]{}-]+\.py|[\w./*?[\]{}-]+_test\.(?:py|go))$/i;
 
 const NARROWED_TEST_FLAG_RE =
-  /(?:--test-name-pattern(?:=|\s)|(?:^|\s)(?:-t|--testNamePattern|--grep|-g|-k|--only|--test-only)\b|(?:^|\s)-run(?:=|\s)|\.py::\S+)/;
+  /(?:--test-name-pattern(?:=|\s)|(?<!\bpnpm\s)--filter(?:=|\s)|(?:^|\s)(?:-t|--testNamePattern|--grep|-g|-k|--only|--test-only)\b|(?:^|\s)-run(?:=|\s)|\.py::\S+)/;
 
 const TEST_RUNNER_CMD_RE =
   /(?:^|[;&|]\s*|\s)(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify)))\b|node\s+(?:[^\n]*\s)?--test\b|(?:npx\s+)?(?:vitest|jest|mocha|ava|playwright\s+test|tsx?\s+[^\n]*\.(?:test|spec)\.)\b|(?:python3?|uv\s+run)\s+[^\n]*(?:pytest|unittest)\b|pytest\b|cargo\s+test\b|go\s+test\b|make\s+test\b)/i;
@@ -875,6 +896,95 @@ export function formatUnresolvedFailedTestsWarning(files: readonly string[]): st
   return `[UNRESOLVED FAILING TEST DROPPED: ${list} exited non-zero earlier and was omitted from later passing runs — re-run ${list} to EXIT 0 before claiming green or committing]`;
 }
 
+export function formatUnresolvedFlakySuiteWarning(entry: UnresolvedBroadSuiteEntry): string {
+  const keys = entry.failingKeys.length > 0 ? entry.failingKeys.join(", ") : "exit non-zero";
+  const narrow = entry.lastNarrowedCmd || "(narrowed filter)";
+  return `[L2_FLAKY_UNRESOLVED: broad suite "${entry.broadCmd}" failed (${keys}) and was only re-verified with narrowed filter "${narrow}"; re-run "${entry.broadCmd}" cleanly before claiming completion]`;
+}
+
+function normalizeCanonicalCwd(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return ".";
+  const norm = normalizeTrackPath(raw.trim()).replace(/\/+$/, "");
+  return norm || ".";
+}
+
+function extractFailingKeysFromOutput(output: string, invokedFiles: readonly string[]): string[] {
+  const keys = new Set<string>();
+  if (output) {
+    const cleaned = stripAnsi(output);
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || PASSING_OUTPUT_LINE_RE.test(line)) continue;
+      const symMatch = /^(?:✖|✗|×)\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?$/.exec(line);
+      if (symMatch?.[1]) {
+        const cleanedName = symMatch[1].replace(/\s+\([^)]*:\d+:\d+\)$/, "").trim();
+        if (cleanedName && cleanedName.length <= 120) keys.add(cleanedName);
+      }
+      const goFail = /^---\s*FAIL:\s*(\S+)/.exec(line);
+      if (goFail?.[1]) keys.add(goFail[1]);
+      const pyFail = /^FAILED\s+(\S+::\S+)/.exec(line);
+      if (pyFail?.[1]) keys.add(pyFail[1]);
+    }
+  }
+  for (const file of extractFailingTestFilesFromOutput(output, invokedFiles)) {
+    keys.add(file);
+  }
+  if (keys.size === 0) {
+    for (const file of invokedFiles) keys.add(file);
+  }
+  if (keys.size === 0) keys.add("exit non-zero");
+  return Array.from(keys).slice(0, 4);
+}
+
+function computeBroadSuiteKey(parsed: ReturnType<typeof parseTestCommand>, cmd: string): string {
+  if (parsed.isBroadPackageRun) {
+    return parsed.prefixDir ? `pkg:${parsed.prefixDir}` : "pkg:root";
+  }
+  if (parsed.files.length > 0) {
+    return `files:${[...parsed.files].sort().join(",")}`;
+  }
+  if (parsed.globs.length > 0) {
+    return `globs:${[...parsed.globs].sort().join(",")}`;
+  }
+  return `cmd:${cmd.replace(/\s+/g, " ").trim()}`;
+}
+
+function broadPassCoversSuite(
+  parsed: ReturnType<typeof parseTestCommand>,
+  cmd: string,
+  entry: UnresolvedBroadSuiteEntry,
+): boolean {
+  if (parsed.isNarrowed) return false;
+  if (parsed.isBroadPackageRun) {
+    if (!parsed.prefixDir) return true;
+    const normPrefix = parsed.prefixDir.replace(/\/+$/, "");
+    if (entry.prefixDir && entry.prefixDir === normPrefix) return true;
+    if (entry.files.length > 0 && entry.files.every((f) => normalizeTrackPath(f).startsWith(`${normPrefix}/`))) {
+      return true;
+    }
+    return false;
+  }
+  if (entry.files.length > 0) {
+    const globRegexes = parsed.globs.map(testGlobToRegExp);
+    return entry.files.every(
+      (ef) =>
+        parsed.files.some((f) => pathsMatch(f, ef))
+        || globRegexes.some((re) => re.test(normalizeTrackPath(ef))),
+    );
+  }
+  return cmd.replace(/\s+/g, " ").trim() === entry.broadCmd.replace(/\s+/g, " ").trim();
+}
+
+function narrowedPassTargetsSuite(
+  parsed: ReturnType<typeof parseTestCommand>,
+  entry: UnresolvedBroadSuiteEntry,
+): boolean {
+  if (entry.prefixDir && parsed.prefixDir && entry.prefixDir !== parsed.prefixDir) {
+    return false;
+  }
+  if (entry.files.length === 0 || parsed.files.length === 0) return true;
+  return parsed.files.some((f) => entry.files.some((ef) => pathsMatch(f, ef)));
+}
 function extractJobId(event: ToolResultLike, text: string): string | undefined {
   const input = asRecord(event.input);
   if (typeof input?.id === "string" && input.id.trim()) return input.id.trim();
@@ -1126,12 +1236,25 @@ export function createCompletionClaimGate() {
   const beliefs: JustifiedBelief[] = [];
   const unresolvedFailedTestFiles = new Map<string, UnresolvedFailedTestEntry>();
   const preEditBaselineFailures = new Map<string, UnresolvedFailedTestEntry>();
+  const unresolvedBroadSuites = new Map<string, UnresolvedBroadSuiteEntry>();
   const jobCommands = new Map<string, string>();
+  const jobCwds = new Map<string, string>();
 
   const getUnresolvedFailedTestFiles = (): string[] =>
     Array.from(unresolvedFailedTestFiles.values())
       .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
       .map((entry) => entry.file);
+
+  const getUnresolvedFlakySuites = (): UnresolvedBroadSuiteEntry[] =>
+    Array.from(unresolvedBroadSuites.values())
+      .filter((entry) => entry.narrowedPasses.length > 0)
+      .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
+      .map((entry) => ({
+        ...entry,
+        files: [...entry.files],
+        failingKeys: [...entry.failingKeys],
+        narrowedPasses: entry.narrowedPasses.map((p) => ({ ...p })),
+      }));
 
   const getPreEditBaselineFailures = (): string[] =>
     Array.from(preEditBaselineFailures.values())
@@ -1162,8 +1285,27 @@ export function createCompletionClaimGate() {
     }
   };
 
-  const recordFailedTestRun = (cmd: string, output: string) => {
+  const recordFailedTestRun = (cmd: string, output: string, canonicalCwd = ".") => {
     const parsed = parseTestCommand(cmd);
+    if (parsed.isTest && !parsed.isNarrowed) {
+      const broadSuiteKey = computeBroadSuiteKey(parsed, cmd);
+      const mapKey = `${canonicalCwd}|${broadSuiteKey}`;
+      const existing = unresolvedBroadSuites.get(mapKey);
+      const newKeys = extractFailingKeysFromOutput(output, parsed.files);
+      const mergedKeys = Array.from(new Set([...(existing?.failingKeys ?? []), ...newKeys])).slice(0, 4);
+      unresolvedBroadSuites.set(mapKey, {
+        broadSuiteKey,
+        canonicalCwd,
+        broadCmd: cmd,
+        ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
+        files: [...parsed.files],
+        failingKeys: mergedKeys,
+        failCount: (existing?.failCount ?? 0) + 1,
+        failedAtSeq: seq,
+        narrowedPasses: existing ? [...existing.narrowedPasses] : [],
+        ...(existing?.lastNarrowedCmd ? { lastNarrowedCmd: existing.lastNarrowedCmd } : {}),
+      });
+    }
     const attributed = extractFailingTestFilesFromOutput(output, parsed.files);
     if (attributed.length > 0) {
       for (const file of attributed) {
@@ -1206,8 +1348,12 @@ export function createCompletionClaimGate() {
     }
   };
 
-  const recordPassingTestRun = (cmd: string) => {
-    if (unresolvedFailedTestFiles.size === 0 && preEditBaselineFailures.size === 0) return;
+  const recordPassingTestRun = (cmd: string, canonicalCwd = ".") => {
+    if (
+      unresolvedFailedTestFiles.size === 0
+      && preEditBaselineFailures.size === 0
+      && unresolvedBroadSuites.size === 0
+    ) return;
     const parsed = parseTestCommand(cmd, { provenOnly: true });
     if (!parsed.isTest) return;
     // Narrowed subset runs (--test-name-pattern, -t, -k, -run, pytest ::test_fn) NEVER clear unresolved test files!
@@ -1215,7 +1361,20 @@ export function createCompletionClaimGate() {
       for (const entry of unresolvedFailedTestFiles.values()) {
         entry.omittedFromLaterPass = true;
       }
+      for (const entry of unresolvedBroadSuites.values()) {
+        if (entry.canonicalCwd !== canonicalCwd) continue;
+        if (narrowedPassTargetsSuite(parsed, entry)) {
+          entry.narrowedPasses.push({ cmd, seq });
+          entry.lastNarrowedCmd = cmd;
+        }
+      }
       return;
+    }
+    for (const [mapKey, entry] of Array.from(unresolvedBroadSuites.entries())) {
+      if (entry.canonicalCwd !== canonicalCwd) continue;
+      if (broadPassCoversSuite(parsed, cmd, entry)) {
+        unresolvedBroadSuites.delete(mapKey);
+      }
     }
     const globRegexes = parsed.globs.map(testGlobToRegExp);
     const isCovered = (entry: UnresolvedFailedTestEntry) => {
@@ -1229,6 +1388,7 @@ export function createCompletionClaimGate() {
         unresolvedFailedTestFiles.delete(key);
       } else {
         entry.omittedFromLaterPass = true;
+        entry.droppedByOmission = true;
       }
     }
     for (const [key, entry] of Array.from(preEditBaselineFailures.entries())) {
@@ -1268,7 +1428,9 @@ export function createCompletionClaimGate() {
       beliefs.length = 0;
       unresolvedFailedTestFiles.clear();
       preEditBaselineFailures.clear();
+      unresolvedBroadSuites.clear();
       jobCommands.clear();
+      jobCwds.clear();
     },
 
     snapshot(): CompletionGateSnapshot {
@@ -1282,6 +1444,7 @@ export function createCompletionClaimGate() {
         nudgedThisTurn,
         mutatedFiles: Array.from(mutatedFiles.values()).map((m) => m.path),
         unresolvedFailedTestFiles: getUnresolvedFailedTestFiles(),
+        unresolvedFlakySuites: getUnresolvedFlakySuites(),
         preEditBaselineFailures: getPreEditBaselineFailures(),
         beliefs: beliefs.map((b) => ({ ...b, files: [...b.files] })),
         retractedBeliefs: getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] })),
@@ -1435,6 +1598,7 @@ export function createCompletionClaimGate() {
         }
 
         const verifyCmd = typeof input?.verify === "string" ? input.verify.trim() : "";
+        const editCwd = normalizeCanonicalCwd(input?.cwd);
         if (verifyCmd) {
           let verifyOutput = text;
           for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
@@ -1445,9 +1609,9 @@ export function createCompletionClaimGate() {
             }
           }
           if (verifyOk === false) {
-            recordFailedTestRun(verifyCmd, verifyOutput);
+            recordFailedTestRun(verifyCmd, verifyOutput, editCwd);
           } else if (verifyOk === true) {
-            recordPassingTestRun(verifyCmd);
+            recordPassingTestRun(verifyCmd, editCwd);
           }
         }
 
@@ -1469,9 +1633,11 @@ export function createCompletionClaimGate() {
       if (toolName === "bash") {
         const input = asRecord(event.input);
         const cmd = typeof input?.command === "string" ? input.command.trim() : "";
+        const bashCwd = normalizeCanonicalCwd(input?.cwd);
         const jobId = extractJobId(event, text);
         if (jobId && cmd) {
           jobCommands.set(jobId, cmd);
+          jobCwds.set(jobId, bashCwd);
         }
         const failedBash = isBashFailure(event) || isToolError(event);
         if (cmd && isMutatingBashCommand(cmd) && (!failedBash || TEST_RUNNER_CMD_RE.test(cmd))) {
@@ -1483,9 +1649,9 @@ export function createCompletionClaimGate() {
           && hasUnprovenTestRunnerSegment(cmd)
           && hasExplicitTestRunnerFailureOutput(text);
         if ((failedBash || maskedTestFailure) && cmd && TEST_RUNNER_CMD_RE.test(cmd)) {
-          recordFailedTestRun(cmd, text);
+          recordFailedTestRun(cmd, text, bashCwd);
         } else if (isPassingVerificationBash(event)) {
-          recordPassingTestRun(cmd);
+          recordPassingTestRun(cmd, bashCwd);
           lastVerifiedSeq = seq;
           maxEvidenceTier = maxTier(maxEvidenceTier, classifyBashVerificationTier(cmd));
         } else {
@@ -1499,23 +1665,35 @@ export function createCompletionClaimGate() {
             maxEvidenceTier = maxTier(maxEvidenceTier, httpTier);
           }
         }
-        const warning =
-          cmd && GIT_COMMIT_CMD_RE.test(cmd) && unresolvedFailedTestFiles.size > 0
-            ? formatUnresolvedFailedTestsWarning(getUnresolvedFailedTestFiles())
-            : undefined;
+        let warning: string | undefined;
+        if (cmd && GIT_COMMIT_CMD_RE.test(cmd)) {
+          const warningLines: string[] = [];
+          const flaky = getUnresolvedFlakySuites();
+          if (unresolvedFailedTestFiles.size > 0) {
+            const hasDropped = Array.from(unresolvedFailedTestFiles.values()).some((e) => e.droppedByOmission);
+            if (hasDropped || flaky.length === 0) {
+              warningLines.push(formatUnresolvedFailedTestsWarning(getUnresolvedFailedTestFiles()));
+            }
+          }
+          for (const f of flaky) {
+            warningLines.push(formatUnresolvedFlakySuiteWarning(f));
+          }
+          if (warningLines.length > 0) warning = warningLines.join("\n");
+        }
         return { seq, retracted: retractedNow, ...(warning ? { warning } : {}) };
       }
 
       if (toolName === "jobs") {
         const jobId = extractJobId(event, text);
         const jobCmd = jobId ? jobCommands.get(jobId) ?? "" : "";
+        const jobCwd = jobId ? jobCwds.get(jobId) ?? "." : ".";
         const maskedJobFailure =
           Boolean(jobCmd)
           && hasUnprovenTestRunnerSegment(jobCmd)
           && hasExplicitTestRunnerFailureOutput(text);
         if (isFailedJobEvent(event, text) || maskedJobFailure) {
           if (jobCmd && TEST_RUNNER_CMD_RE.test(jobCmd)) {
-            recordFailedTestRun(jobCmd, text);
+            recordFailedTestRun(jobCmd, text, jobCwd);
           } else {
             const attributed = extractFailingTestFilesFromOutput(text, []);
             for (const file of attributed) {
@@ -1534,7 +1712,7 @@ export function createCompletionClaimGate() {
           && jobCmd
           && isPassingVerificationCommand(jobCmd)
         ) {
-          recordPassingTestRun(jobCmd);
+          recordPassingTestRun(jobCmd, jobCwd);
           lastVerifiedSeq = seq;
           maxEvidenceTier = maxTier(maxEvidenceTier, classifyBashVerificationTier(jobCmd));
         }
@@ -1556,11 +1734,16 @@ export function createCompletionClaimGate() {
           if (isEgo || PLAYWRIGHT_CMD_RE.test(code)) {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
           } else if (
+            /\bprobe\s*\.\s*test\s*\([\s\S]*?\bbaseDiff\s*:\s*true\b/i.test(code)
+            && !MOCK_TEST_CONTENT_RE.test(code)
+          ) {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
+          } else if (
             /\b(?:probe\s*(?:\(|\.(?:test|diff|xray|runAll|runSaved)\s*\()|verify\s*\.\s*(?:test|mutants)\s*\(|tx\s*\.\s*fork\s*\([\s\S]*?\{[\s\S]*?\btest\b\s*(?::|[,}]))/i.test(code)
           ) {
             maxEvidenceTier = maxTier(
               maxEvidenceTier,
-              MOCK_TEST_CONTENT_RE.test(code) ? "L2_PROXY_OR_MOCK" : "L3_LIVE_PROVEN",
+              MOCK_TEST_CONTENT_RE.test(code) ? "L2_PROXY_OR_MOCK" : "L2_IN_REPO_TEST",
             );
           } else if (STATIC_ONLY_CMD_RE.test(code) && !/\b(?:probe|verify\.test|test|vitest|jest|mocha|pytest|unittest)\b/i.test(code)) {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
@@ -1583,6 +1766,7 @@ export function createCompletionClaimGate() {
     }): CompletionGateEvaluation {
       const unverifiedFiles = getUnverifiedFiles();
       const unresolvedTests = getUnresolvedFailedTestFiles();
+      const unresolvedFlakySuites = getUnresolvedFlakySuites();
       const retractedBeliefs = getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] }));
       const base = {
         evidenceTier: maxEvidenceTier,
@@ -1590,6 +1774,7 @@ export function createCompletionClaimGate() {
         lastVerifiedSeq,
         unverifiedFiles,
         unresolvedFailedTestFiles: unresolvedTests,
+        unresolvedFlakySuites,
         retractedBeliefs,
       };
       if (opts.isCompacting) {
@@ -1613,21 +1798,28 @@ export function createCompletionClaimGate() {
       const hasUnverifiedMutation = lastMutationSeq > 0 && lastMutationSeq > lastVerifiedSeq;
       const hasUnresolvedSeamAfterMutation = lastMutationSeq > 0 && activeSeamBeliefs.length > 0;
       const hasUnresolvedFailedTests = unresolvedTests.length > 0;
+      const hasUnresolvedFlakySuites = unresolvedFlakySuites.length > 0;
       const hasGateDebt =
-        hasUnverifiedMutation || hasUnresolvedFailedTests || hasUnresolvedSeamAfterMutation;
+        hasUnverifiedMutation || hasUnresolvedFailedTests || hasUnresolvedFlakySuites || hasUnresolvedSeamAfterMutation;
 
       // 1. L1/L2 -> L3 Proof Calibration MUST run BEFORE handoff-mode early returns:
       // verified at static/proxy/mock/unit only, yet assistant claims live/browser/E2E!
       if (
         !hasUnverifiedMutation
         && lastMutationSeq > 0
-        && (maxEvidenceTier === "L1_STATIC" || maxEvidenceTier === "L2_PROXY_OR_MOCK")
+        && (
+          maxEvidenceTier === "L1_STATIC"
+          || maxEvidenceTier === "L2_PROXY_OR_MOCK"
+          || maxEvidenceTier === "L2_IN_REPO_TEST"
+        )
       ) {
         const liveClaim = detectLiveEndToEndClaim(text);
         if (liveClaim.matched) {
           const tierLabel = maxEvidenceTier === "L1_STATIC"
             ? "L1 (static type/lint check only, runtime/DOM/real binary unverified)"
-            : "L2 (HTTP/mocked/unit check only, DOM/real binary unverified)";
+            : maxEvidenceTier === "L2_IN_REPO_TEST"
+              ? "L2 (in-repo test suite only, real /tmp binary / DOM / live execution unverified)"
+              : "L2 (HTTP/mocked/unit check only, DOM/real binary unverified)";
           const tierShort = maxEvidenceTier === "L1_STATIC" ? "L1" : "L2";
           return {
             ...base,
@@ -1673,16 +1865,26 @@ export function createCompletionClaimGate() {
         };
       }
 
-      if (hasUnresolvedFailedTests) {
+      if (hasUnresolvedFlakySuites || hasUnresolvedFailedTests) {
         const claim = detectUnverifiedCompletionClaim(text);
         if (claim.matched) {
+          const hasDroppedByOmission = Array.from(unresolvedFailedTestFiles.values()).some((e) => e.droppedByOmission);
+          const warningLines: string[] = [];
+          if (hasUnresolvedFailedTests && (hasDroppedByOmission || !hasUnresolvedFlakySuites)) {
+            warningLines.push(`${COMPLETION_CLAIM_GATE_TAG} ${formatUnresolvedFailedTestsWarning(unresolvedTests)}`);
+          }
+          for (const flaky of unresolvedFlakySuites) {
+            warningLines.push(`${COMPLETION_CLAIM_GATE_TAG} ${formatUnresolvedFlakySuiteWarning(flaky)}`);
+          }
           return {
             ...base,
             shouldNudge: true,
-            reason: "unresolved-failing-test",
+            reason: hasUnresolvedFailedTests && (hasDroppedByOmission || !hasUnresolvedFlakySuites)
+              ? "unresolved-failing-test"
+              : "unresolved-flaky-suite",
             matchedClaim: claim.snippet,
             nudgeMessage: [
-              `${COMPLETION_CLAIM_GATE_TAG} ${formatUnresolvedFailedTestsWarning(unresolvedTests)}`,
+              ...warningLines,
               `- Claimed: "${claim.snippet}"`,
             ].join("\n"),
           };

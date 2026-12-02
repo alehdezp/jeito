@@ -1,4 +1,5 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -19,7 +20,7 @@ import {
 } from "./graph-primitives.ts";
 import { graphQueryWithPiNav, graphSyncWithPiNav } from "./pi-nav-native.ts";
 import { canonicalExistingPath } from "./path-resolve.ts";
-import { detectNearestPackageRoot } from "./project-root.ts";
+import { detectNearestPackageRoot, detectProjectRoot } from "./project-root.ts";
 import { blankOutStringsAndComments, stripCommentsOnly } from "./source-mask.ts";
 import { normalizeToLF, stripBom } from "./text-normalize.ts";
 import {
@@ -3055,4 +3056,307 @@ export function formatSeamDigestText(input: {
   }
 
   return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Piece 100x-3: One-Time 3-Trigger Diff Attack-Surface Receipt
+// (<=3 lines total, 0 bytes on 99% of ordinary code edits, deduped by digest)
+// ---------------------------------------------------------------------------
+
+export type AttackSurfaceTriggerKind =
+  | "cli_launcher"
+  | "broad_catch_before_write"
+  | "manifest_deps_lockfile";
+
+export interface AttackSurfaceFileInput {
+  path: string;
+  content: string;
+  changedRanges?: Array<[number, number]>;
+  contentHash?: string;
+}
+
+export interface DiffAttackSurfaceReceipt {
+  triggers: AttackSurfaceTriggerKind[];
+  lines: string[];
+  text: string;
+  digest: string;
+}
+
+const ATTACK_SURFACE_LINES: Record<AttackSurfaceTriggerKind, string> = {
+  cli_launcher:
+    "[Attack surface — CLI/shell launcher: probe in /tmp with (1) piped non-TTY stdin (</dev/null guard), (2) noisy .zshrc stdout banner before env -0, (3) 2-hop symlinked $0, (4) GUI vs user PATH order]",
+  broad_catch_before_write:
+    "[Attack surface — broad catch before state write: verify non-ENOENT errors (EACCES/SyntaxError/EMFILE) rethrow rather than wiping existing file state with empty fallback]",
+  manifest_deps_lockfile:
+    "[Attack surface — manifest dependencies changed without root package-lock.json: sync lockfile & run npm run test:installation]",
+};
+
+const CLI_LAUNCHER_PATH_RE = /(?:^|\/)bin\/[^/]+$|\.(?:sh|bash|zsh|ksh|fish|command)$/i;
+const CLI_LAUNCHER_SHEBANG_RE = /^#!\s*\/(?:usr\/bin\/env\s+)?(?:ba|z|k|da)?sh\b/m;
+const CLI_LAUNCHER_HUNK_RE = /(?:(?:^|[\s"'`])-[a-zA-Z]*[il][a-zA-Z]*(?:\s|$|["'`])|\benv\s+-0\b|\bPATH=|\bBASH_SOURCE\b|\$0\b|\bexec\s+)/m;
+const STATE_WRITE_CALL_RE = /\b(?:writeFileSync|writeFile|renameSync|rename|appendFileSync|appendFile|createWriteStream|write_text|write_bytes)\b|\bopenSync\s*\([^)]*['"][wa+]|\bopen\s*\([^)]*['"][wa+]/;
+const CATCH_EMPTY_RETURN_RE = /\breturn\s*(?:\{[^;]*\}|\[\s*\]|""|''|(?:null|undefined|0|false)\b)/;
+const MANIFEST_DEP_KEY_RE = /"(dependencies|peerDependencies|workspaces)"\s*:/;
+const MANIFEST_PKG_PATH_RE = /^(?:package\.json|(?:extensions|packages)\/[^/]+\/package\.json)$/;
+
+const emittedAttackSurfaceDigests = new Set<string>();
+const MAX_EMITTED_ATTACK_SURFACE_DIGESTS = 256;
+
+export function clearAttackSurfaceReceiptCache(): void {
+  emittedAttackSurfaceDigests.clear();
+}
+
+function sliceChangedText(content: string, changedRanges?: Array<[number, number]>, contextPad = 2): string {
+  if (!changedRanges || changedRanges.length === 0) return content;
+  const lines = content.split("\n");
+  const picked = new Set<number>();
+  for (const [s, e] of changedRanges) {
+    const from = Math.max(1, s - contextPad);
+    const to = Math.min(lines.length, e + contextPad);
+    for (let ln = from; ln <= to; ln++) picked.add(ln);
+  }
+  return Array.from(picked).sort((a, b) => a - b).map(ln => lines[ln - 1] ?? "").join("\n");
+}
+
+function rangeOverlapsAny(startLine: number, endLine: number, changedRanges?: Array<[number, number]>): boolean {
+  if (!changedRanges || changedRanges.length === 0) return true;
+  return changedRanges.some(([s, e]) => startLine <= e && endLine >= s);
+}
+
+function countNewlinesBefore(text: string, index: number): number {
+  let count = 1;
+  for (let i = 0; i < index && i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function hasBroadCatchFallbackInWriteModule(content: string, ext: string, changedRanges?: Array<[number, number]>): boolean {
+  const stripped = stripCommentsOnly(content, ext);
+  if (!STATE_WRITE_CALL_RE.test(stripped)) return false;
+
+  if (ext === ".py") {
+    const lines = stripped.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^(\s*)except\b([^:]*):/.exec(lines[i]!);
+      if (!m) continue;
+      const baseIndent = m[1]!.length;
+      const header = m[2] ?? "";
+      let end = i;
+      const bodyLines: string[] = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const l = lines[j]!;
+        if (!l.trim()) { end = j; continue; }
+        const indent = l.length - l.trimStart().length;
+        if (indent <= baseIndent) break;
+        bodyLines.push(l);
+        end = j;
+      }
+      if (!rangeOverlapsAny(i + 1, end + 1, changedRanges)) continue;
+      const body = bodyLines.join("\n");
+      if (/\b(?:FileNotFoundError|ENOENT|raise)\b/.test(header + "\n" + body)) continue;
+      if (/\breturn\s*(?:\{\s*\}|\[\s*\]|None|""|''|0|False|\{[^\n]*\})\b/.test(body)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const catchRe = /\bcatch\s*(?:\([^)]*\))?\s*\{/g;
+  let match: RegExpExecArray | null;
+  while ((match = catchRe.exec(stripped)) !== null) {
+    const openBrace = match.index + match[0].length - 1;
+    let depth = 0;
+    let closeBrace = -1;
+    for (let i = openBrace; i < stripped.length; i++) {
+      const ch = stripped[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          closeBrace = i;
+          break;
+        }
+      }
+    }
+    if (closeBrace < 0) continue;
+    const startLine = countNewlinesBefore(stripped, match.index);
+    const endLine = countNewlinesBefore(stripped, closeBrace);
+    if (!rangeOverlapsAny(startLine, endLine, changedRanges)) continue;
+    const body = stripped.slice(openBrace + 1, closeBrace);
+    if (/\bENOENT\b/.test(body) || /\bthrow\b/.test(body)) continue;
+    if (CATCH_EMPTY_RETURN_RE.test(body)) return true;
+  }
+  return false;
+}
+
+function packageJsonChangedDepSections(
+  content: string,
+  relPath: string,
+  projectRoot: string,
+  changedRanges?: Array<[number, number]>,
+): boolean {
+  const lines = content.split("\n");
+  if (changedRanges && changedRanges.length > 0) {
+    const changedLineSet = new Set<number>();
+    for (const [s, e] of changedRanges) {
+      for (let ln = Math.max(1, s); ln <= Math.min(lines.length, e); ln++) changedLineSet.add(ln);
+    }
+    let depth = 0;
+    let activeTopKey: string | null = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const ln = i + 1;
+      if (depth === 1) {
+        const keyMatch = /^\s*"([^"]+)"\s*:/.exec(line);
+        if (keyMatch) activeTopKey = keyMatch[1]!;
+      }
+      if (changedLineSet.has(ln)) {
+        if (MANIFEST_DEP_KEY_RE.test(line)) return true;
+        if (activeTopKey === "dependencies" || activeTopKey === "peerDependencies" || activeTopKey === "workspaces") {
+          return true;
+        }
+      }
+      for (const ch of line) {
+        if (ch === "{" || ch === "[") depth++;
+        else if (ch === "}" || ch === "]") {
+          depth = Math.max(0, depth - 1);
+          if (depth <= 1) activeTopKey = null;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Full write: check parsed manifest sections (and compare against HEAD if tracked).
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(content) as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  const extractDeps = (obj: Record<string, unknown> | null) => JSON.stringify({
+    dependencies: obj?.dependencies ?? null,
+    peerDependencies: obj?.peerDependencies ?? null,
+    workspaces: obj?.workspaces ?? null,
+  });
+  const hasAny = Boolean(parsed?.dependencies || parsed?.peerDependencies || parsed?.workspaces);
+  if (!hasAny) return false;
+  try {
+    const headRaw = execFileSync("git", ["show", `HEAD:${relPath}`], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const headParsed = JSON.parse(headRaw) as Record<string, unknown>;
+    return extractDeps(parsed) !== extractDeps(headParsed);
+  } catch {
+    return true;
+  }
+}
+
+function isRootLockfileUnmodified(projectRoot: string, editedRelPaths: ReadonlySet<string>): boolean {
+  const lockPath = join(projectRoot, "package-lock.json");
+  if (!existsSync(lockPath)) return false;
+  if (editedRelPaths.has("package-lock.json")) return false;
+  try {
+    const status = execFileSync("git", ["status", "--porcelain", "--", "package-lock.json"], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return status.length === 0;
+  } catch {
+    return true;
+  }
+}
+
+export function evaluateDiffAttackSurfaceReceipt(params: {
+  cwd: string;
+  files: readonly AttackSurfaceFileInput[];
+  editedPaths?: readonly string[];
+}): DiffAttackSurfaceReceipt | undefined {
+  if (!Array.isArray(params.files) || params.files.length === 0) return undefined;
+  const projectRoot = (() => {
+    try { return canonicalExistingPath(detectProjectRoot(params.cwd).root); } catch { return resolve(params.cwd); }
+  })();
+  const editedRelSet = new Set<string>();
+  for (const p of params.editedPaths ?? params.files.map(f => f.path)) {
+    const abs = resolve(params.cwd, p);
+    const rel = toDisplayRel(projectRoot, abs).replace(/\\/g, "/").replace(/^\.\//, "");
+    if (rel) editedRelSet.add(rel);
+  }
+
+  const triggeredSet = new Set<AttackSurfaceTriggerKind>();
+  const matchedFileDigests: string[] = [];
+
+  for (const file of params.files) {
+    const abs = resolve(params.cwd, file.path);
+    const rel = toDisplayRel(projectRoot, abs).replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!rel || !file.content) continue;
+    const content = normalizeToLF(stripBom(file.content).text);
+    const ext = extname(rel).toLowerCase();
+    let fileTriggered = false;
+
+    // Pattern A: CLI/shell launcher hunk touching -i, -l, -ilc, env -0, PATH=, BASH_SOURCE, $0, or exec
+    if (
+      CLI_LAUNCHER_PATH_RE.test(rel)
+      || CLI_LAUNCHER_SHEBANG_RE.test(content.slice(0, 256))
+    ) {
+      const hunkText = sliceChangedText(content, file.changedRanges, 2);
+      if (CLI_LAUNCHER_HUNK_RE.test(hunkText)) {
+        triggeredSet.add("cli_launcher");
+        fileTriggered = true;
+      }
+    }
+
+    // Pattern B: broad catch returning empty/default state in module that writes/renames/overwrites a file
+    if (
+      CODE_EDGE_EXTS.has(ext)
+      && !isTestLikePath(rel)
+      && hasBroadCatchFallbackInWriteModule(content, ext, file.changedRanges)
+    ) {
+      triggeredSet.add("broad_catch_before_write");
+      fileTriggered = true;
+    }
+
+    // Pattern C: package.json dependencies/peerDependencies/workspaces changed while root package-lock.json is unmodified
+    if (
+      MANIFEST_PKG_PATH_RE.test(rel)
+      && packageJsonChangedDepSections(content, rel, projectRoot, file.changedRanges)
+      && isRootLockfileUnmodified(projectRoot, editedRelSet)
+    ) {
+      triggeredSet.add("manifest_deps_lockfile");
+      fileTriggered = true;
+    }
+
+    if (fileTriggered) {
+      const h = file.contentHash || createHash("sha256").update(content).digest("hex").slice(0, 12);
+      matchedFileDigests.push(`${rel}#${h}`);
+    }
+  }
+
+  if (triggeredSet.size === 0) return undefined;
+  const triggers = Array.from(triggeredSet).sort() as AttackSurfaceTriggerKind[];
+  const digest = createHash("sha256")
+    .update(`${projectRoot}|${triggers.join(",")}|${matchedFileDigests.sort().join(",")}`)
+    .digest("hex")
+    .slice(0, 16);
+
+  if (emittedAttackSurfaceDigests.has(digest)) return undefined;
+  if (emittedAttackSurfaceDigests.size >= MAX_EMITTED_ATTACK_SURFACE_DIGESTS) {
+    const oldest = emittedAttackSurfaceDigests.values().next().value;
+    if (oldest !== undefined) emittedAttackSurfaceDigests.delete(oldest);
+  }
+  emittedAttackSurfaceDigests.add(digest);
+
+  const lines = triggers.slice(0, 3).map(t => ATTACK_SURFACE_LINES[t]);
+  return {
+    triggers,
+    lines,
+    text: lines.join("\n"),
+    digest,
+  };
 }

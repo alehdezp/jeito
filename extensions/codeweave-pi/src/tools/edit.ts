@@ -24,6 +24,7 @@ import { normalizeEditArgs } from "../core/intent-normalizer.ts";
 import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { findAffectedTests, formatAffectedTestsHint, type AffectedTestTarget } from "../core/affected-tests.ts";
 import { commitShadowEdit, simulateShadowEdit } from "../core/shadow-workspace.ts";
+import { evaluateDiffAttackSurfaceReceipt, type AttackSurfaceFileInput } from "../core/seam-digest.ts";
 
 const EDIT_VERIFY_TIMEOUT_MS = 90_000;
 const EDIT_VERIFY_MAX_BYTES = 256 * 1024;
@@ -616,6 +617,46 @@ export function registerEditTool(
           }
         } catch {
           // Best-effort hint never blocks or fails edit.
+        }
+      }
+      if (allEditsSucceeded && landedFiles.length > 0 && !signal?.aborted) {
+        try {
+          const receiptInputs: AttackSurfaceFileInput[] = [];
+          const editedPathsForReceipt: string[] = [];
+          for (const file of landedFiles) {
+            const relOrPath = file.destination ?? file.path;
+            if (!relOrPath || file.operation === "delete") continue;
+            editedPathsForReceipt.push(relOrPath);
+            const absPath = resolve(appliedCwd, relOrPath);
+            if (!existsSync(absPath)) continue;
+            const st = statSync(absPath);
+            if (!st.isFile() || st.size > 512 * 1024) continue;
+            const changedRanges: Array<[number, number]> = [];
+            for (const ch of Array.isArray(file.changes) ? file.changes : []) {
+              if (ch?.application !== "applied" || !Array.isArray(ch.coordinates)) continue;
+              for (const c of ch.coordinates) {
+                if (typeof c?.start === "number" && typeof c?.end === "number" && c.start >= 1 && c.end >= c.start) {
+                  changedRanges.push([c.start, c.end]);
+                }
+              }
+            }
+            receiptInputs.push({
+              path: relOrPath,
+              content: readFileSync(absPath, "utf8"),
+              ...(changedRanges.length > 0 ? { changedRanges } : {}),
+              ...(file.hash ? { contentHash: file.hash } : {}),
+            });
+          }
+          const receipt = evaluateDiffAttackSurfaceReceipt({
+            cwd: appliedCwd,
+            files: receiptInputs,
+            editedPaths: editedPathsForReceipt,
+          });
+          if (receipt) {
+            replyText = `${replyText}\n${receipt.text}`;
+          }
+        } catch {
+          // Best-effort receipt never blocks or fails edit.
         }
       }
       const finalDetails = {

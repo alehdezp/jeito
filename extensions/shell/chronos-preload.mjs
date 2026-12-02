@@ -38,12 +38,18 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const origRealpathSync = fs.realpathSync.bind(fs);
   const origReadFileSync = fs.readFileSync.bind(fs);
   const origWriteFileSync = fs.writeFileSync.bind(fs);
+  const origAppendFileSync = fs.appendFileSync.bind(fs);
   const origRenameSync = fs.renameSync.bind(fs);
   const origUnlinkSync = fs.unlinkSync.bind(fs);
+  const origMkdirSync = fs.mkdirSync.bind(fs);
+  const origRmSync = typeof fs.rmSync === "function" ? fs.rmSync.bind(fs) : null;
   const origFspReadFile = fsp.readFile.bind(fsp);
   const origFspWriteFile = fsp.writeFile.bind(fsp);
+  const origFspAppendFile = fsp.appendFile.bind(fsp);
   const origFspRename = fsp.rename.bind(fsp);
   const origFspUnlink = fsp.unlink.bind(fsp);
+  const origFspMkdir = fsp.mkdir.bind(fsp);
+  const origFspRm = typeof fsp.rm === "function" ? fsp.rm.bind(fsp) : null;
   const origFspOpen = fsp.open.bind(fsp);
   const origSetTimeout = globalThis.setTimeout.bind(globalThis);
   const origClearTimeout = globalThis.clearTimeout.bind(globalThis);
@@ -138,6 +144,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
       const base = {
         pid: process.pid,
         actor: ACTOR_ID,
+        actorIndex: ACTOR_INDEX,
         tsNs: String(process.hrtime.bigint()),
         ...record,
       };
@@ -479,9 +486,37 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
 
   if (sqliteMod?.DatabaseSync?.prototype) {
     const dbProto = sqliteMod.DatabaseSync.prototype;
+    const recordedSqlitePaths = new Set();
+    const recordSqliteDbTouch = (dbInstance) => {
+      try {
+        if (!dbInstance || typeof dbInstance.location !== "function") return;
+        const loc = dbInstance.location();
+        if (typeof loc !== "string" || !loc || loc === ":memory:") return;
+        const canon = canonicalizePath(loc);
+        if (!canon || shouldIgnoreFsPath(canon) || recordedSqlitePaths.has(canon)) return;
+        recordedSqlitePaths.add(canon);
+        appendEvent({ plane: "B", op: "sqlite_touch", path: canon });
+      } catch {}
+    };
+    if (typeof dbProto.open === "function") {
+      const origOpen = dbProto.open;
+      dbProto.open = function chronosDbOpen(...args) {
+        const res = origOpen.apply(this, args);
+        recordSqliteDbTouch(this);
+        return res;
+      };
+    }
+    if (typeof dbProto.prepare === "function") {
+      const origPrepare = dbProto.prepare;
+      dbProto.prepare = function chronosDbPrepare(...args) {
+        recordSqliteDbTouch(this);
+        return origPrepare.apply(this, args);
+      };
+    }
     if (typeof dbProto.exec === "function") {
       const origExec = dbProto.exec;
       dbProto.exec = function chronosDbExec(sql, ...rest) {
+        recordSqliteDbTouch(this);
         const sqlStr = String(sql ?? "");
         const label = stampCurrentSyncOp(`DatabaseSync.exec("${sqlStr.slice(0, 96)}")`);
         const t0 = performance.now();
@@ -567,22 +602,35 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     try {
       return origRealpathSync(abs);
     } catch {
-      try {
-        const parent = origRealpathSync(dirname(abs));
-        return join(parent, abs.slice(dirname(abs).length + 1));
-      } catch {
-        return abs;
+      const parts = [];
+      let cur = abs;
+      for (let depth = 0; depth < 16; depth++) {
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        const seg = cur.slice(parent.length + (parent.endsWith("/") ? 0 : 1));
+        parts.unshift(seg);
+        cur = parent;
+        try {
+          return join(origRealpathSync(cur), ...parts);
+        } catch {}
       }
+      return abs;
     }
   }
 
   const CANON_LOG_PATH = LOG_PATH ? canonicalizePath(LOG_PATH) : "";
+  const CANON_COMPILE_CACHE = process.env.NODE_COMPILE_CACHE
+    ? canonicalizePath(process.env.NODE_COMPILE_CACHE)
+    : "";
 
   function shouldIgnoreFsPath(canonPath) {
     if (!canonPath) return true;
     if (CANON_LOG_PATH && canonPath === CANON_LOG_PATH) return true;
+    if (CANON_COMPILE_CACHE && (canonPath === CANON_COMPILE_CACHE || canonPath.startsWith(`${CANON_COMPILE_CACHE}/`))) return true;
     if (canonPath.startsWith("/dev/") || canonPath.startsWith("/proc/") || canonPath.startsWith("/sys/")) return true;
     if (canonPath.includes("/node_modules/") || canonPath.endsWith("chronos-preload.mjs")) return true;
+    if (canonPath.includes("/.cache/v8/") || canonPath.includes("/v8-compile-cache")) return true;
+    if (/\/\.chronos-(?:actor|setup|invariant|fn)-runner\.mjs$|\/\.chronos-probe-test-/.test(canonPath)) return true;
     return false;
   }
 
@@ -599,6 +647,31 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     return false;
   }
 
+  function isMutatingOpenFlags(flags) {
+    if (typeof flags === "string") return /[wax+]/.test(flags);
+    if (typeof flags === "number") {
+      const mask =
+        (fs.constants.O_WRONLY ?? 0)
+        | (fs.constants.O_RDWR ?? 0)
+        | (fs.constants.O_CREAT ?? 0)
+        | (fs.constants.O_APPEND ?? 0)
+        | (fs.constants.O_TRUNC ?? 0)
+        | (fs.constants.O_EXCL ?? 0);
+      return mask !== 0 && (flags & mask) !== 0;
+    }
+    return false;
+  }
+
+  function isAppendWriteOptions(options) {
+    if (!options || typeof options !== "object") return false;
+    const flag = options.flag;
+    if (typeof flag === "string") return flag.includes("a");
+    if (typeof flag === "number") {
+      const O_APPEND = fs.constants.O_APPEND ?? 0;
+      return O_APPEND !== 0 && (flag & O_APPEND) !== 0;
+    }
+    return false;
+  }
   function targetPathForLock(lockCanon) {
     if (lockCanon.endsWith(".lock")) return lockCanon.slice(0, -5);
     return lockCanon;
@@ -720,8 +793,12 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   fs.openSync = function chronosOpenSync(p, flags, mode) {
     const fd = origOpenSync(p, flags, mode);
     const canon = canonicalizePath(p);
-    if (!shouldIgnoreFsPath(canon) && isExclusiveOpenFlags(flags)) {
-      recordLockAcquire(canon, fd);
+    if (!shouldIgnoreFsPath(canon)) {
+      if (isExclusiveOpenFlags(flags)) {
+        recordLockAcquire(canon, fd);
+      } else if (isMutatingOpenFlags(flags)) {
+        appendEvent({ plane: "B", op: "open_write", path: canon, hasLock: isPathLocked(canon) });
+      }
     }
     return fd;
   };
@@ -769,7 +846,8 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   fs.writeFileSync = function chronosWriteFileSync(p, data, options) {
     const canon = canonicalizePath(p);
     const ignored = shouldIgnoreFsPath(canon);
-    if (!ignored) {
+    const isAppend = isAppendWriteOptions(options);
+    if (!ignored && !isAppend) {
       maybeInjectSyncToctouPause(canon);
     }
     const label = ignored ? "" : stampCurrentSyncOp(`fs.writeFileSync("${canon.slice(-64)}")`);
@@ -777,7 +855,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     try {
       const res = origWriteFileSync(p, data, options);
       if (!ignored) {
-        appendEvent({ plane: "B", op: "write", path: canon, hasLock: isPathLocked(canon) });
+        appendEvent({ plane: "B", op: isAppend ? "append" : "write", path: canon, hasLock: isPathLocked(canon) });
       }
       return res;
     } finally {
@@ -827,6 +905,34 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     return res;
   };
 
+  fs.appendFileSync = function chronosAppendFileSync(p, data, options) {
+    const canon = canonicalizePath(p);
+    const res = origAppendFileSync(p, data, options);
+    if (!shouldIgnoreFsPath(canon)) {
+      appendEvent({ plane: "B", op: "append", path: canon, hasLock: isPathLocked(canon) });
+    }
+    return res;
+  };
+
+  fs.mkdirSync = function chronosMkdirSync(p, options) {
+    const res = origMkdirSync(p, options);
+    const canon = canonicalizePath(p);
+    if (!shouldIgnoreFsPath(canon)) {
+      appendEvent({ plane: "B", op: "mkdir", path: canon });
+    }
+    return res;
+  };
+
+  if (origRmSync) {
+    fs.rmSync = function chronosRmSync(p, options) {
+      const canon = canonicalizePath(p);
+      const res = origRmSync(p, options);
+      if (!shouldIgnoreFsPath(canon)) {
+        appendEvent({ plane: "B", op: "rm", path: canon });
+      }
+      return res;
+    };
+  }
   // ---------------------------------------------------------------------------
   // Plane C — Seeded Burckhardt PCT (d=3) Async Callback Priority Scheduler
   // ---------------------------------------------------------------------------
@@ -1039,12 +1145,13 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const wrapFspWriteFile = async function chronosFspWriteFile(p, data, options) {
     const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
     const canon = canonicalizePath(p);
-    if (!shouldIgnoreFsPath(canon)) {
+    const isAppend = isAppendWriteOptions(options);
+    if (!shouldIgnoreFsPath(canon) && !isAppend) {
       await maybeInjectAsyncToctouPause(canon);
     }
     const res = await origFspWriteFile(p, data, options);
     if (!shouldIgnoreFsPath(canon)) {
-      appendEvent({ plane: "B", op: "write", path: canon, hasLock: isPathLocked(canon) });
+      appendEvent({ plane: "B", op: isAppend ? "append" : "write", path: canon, hasLock: isPathLocked(canon) });
     }
     if (!fromHarness) await pctYieldPromise("fs.promises.writeFile");
     return res;
@@ -1087,23 +1194,68 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const wrapFspOpen = async function chronosFspOpen(p, flags, mode) {
     const handle = await origFspOpen(p, flags, mode);
     const canon = canonicalizePath(p);
-    if (!shouldIgnoreFsPath(canon) && isExclusiveOpenFlags(flags)) {
-      recordLockAcquire(canon, handle?.fd ?? -1);
+    if (!shouldIgnoreFsPath(canon)) {
+      if (isExclusiveOpenFlags(flags)) {
+        recordLockAcquire(canon, handle?.fd ?? -1);
+      } else if (isMutatingOpenFlags(flags)) {
+        appendEvent({ plane: "B", op: "open_write", path: canon, hasLock: isPathLocked(canon) });
+      }
     }
     return handle;
   };
 
+  const wrapFspAppendFile = async function chronosFspAppendFile(p, data, options) {
+    const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
+    const canon = canonicalizePath(p);
+    const res = await origFspAppendFile(p, data, options);
+    if (!shouldIgnoreFsPath(canon)) {
+      appendEvent({ plane: "B", op: "append", path: canon, hasLock: isPathLocked(canon) });
+    }
+    if (!fromHarness) await pctYieldPromise("fs.promises.appendFile");
+    return res;
+  };
+
+  const wrapFspMkdir = async function chronosFspMkdir(p, options) {
+    const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
+    const res = await origFspMkdir(p, options);
+    const canon = canonicalizePath(p);
+    if (!shouldIgnoreFsPath(canon)) {
+      appendEvent({ plane: "B", op: "mkdir", path: canon });
+    }
+    if (!fromHarness) await pctYieldPromise("fs.promises.mkdir");
+    return res;
+  };
+
+  const wrapFspRm = origFspRm
+    ? async function chronosFspRm(p, options) {
+        const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
+        const canon = canonicalizePath(p);
+        const res = await origFspRm(p, options);
+        if (!shouldIgnoreFsPath(canon)) {
+          appendEvent({ plane: "B", op: "rm", path: canon });
+        }
+        if (!fromHarness) await pctYieldPromise("fs.promises.rm");
+        return res;
+      }
+    : null;
+
   fsp.readFile = wrapFspReadFile;
   fsp.writeFile = wrapFspWriteFile;
+  fsp.appendFile = wrapFspAppendFile;
   fsp.rename = wrapFspRename;
   fsp.unlink = wrapFspUnlink;
+  fsp.mkdir = wrapFspMkdir;
+  if (wrapFspRm) fsp.rm = wrapFspRm;
   fsp.open = wrapFspOpen;
 
   if (fs.promises) {
     fs.promises.readFile = wrapFspReadFile;
     fs.promises.writeFile = wrapFspWriteFile;
+    fs.promises.appendFile = wrapFspAppendFile;
     fs.promises.rename = wrapFspRename;
     fs.promises.unlink = wrapFspUnlink;
+    fs.promises.mkdir = wrapFspMkdir;
+    if (wrapFspRm) fs.promises.rm = wrapFspRm;
     fs.promises.open = wrapFspOpen;
   }
 

@@ -641,20 +641,25 @@ function createVerifyTestWrapper(delegate?: CodemodeBridgeHandler): CodemodeBrid
     }
 
     const failedOnlyDueToMutants = Boolean(
-      rawObj.mutants
-      && result?.mutants
-      && (
-        result.mutants.status === "survivors_found"
-        || Number(result.mutants.survivingCount ?? result.mutants.survived ?? 0) > 0
-        || (Array.isArray(result.mutants.survivingMutants) && result.mutants.survivingMutants.length > 0)
-        || (Array.isArray(result.mutants.survivors) && result.mutants.survivors.length > 0)
+      (
+        result?.status === "survivors_found"
+        || (
+          result?.mutants
+          && (
+            result.mutants.status === "survivors_found"
+            || Number(result.mutants.survivingCount ?? result.mutants.survived ?? 0) > 0
+            || (Array.isArray(result.mutants.survivingMutants) && result.mutants.survivingMutants.length > 0)
+            || (Array.isArray(result.mutants.survivors) && result.mutants.survivors.length > 0)
+          )
+        )
       )
       && baseRes?.affected?.ok !== false
       && baseRes?.testOk !== false
       && (baseRes?.exitCode === undefined || baseRes?.exitCode === 0),
     );
+    const passedWithZeroExit = result?.exitCode === 0 && result?.ok !== false;
     const failedDueToSchedule = Boolean(hasSchedule && result?.schedule && result.schedule.ok === false);
-    const suppressWhyline = failedOnlyDueToMutants || failedDueToSchedule;
+    const suppressWhyline = failedOnlyDueToMutants || failedDueToSchedule || passedWithZeroExit;
 
     if (effectiveCmd && !suppressWhyline) {
       const sKey = strikeSessionKey(ctx);

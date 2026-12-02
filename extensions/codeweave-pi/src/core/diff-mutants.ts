@@ -39,13 +39,23 @@ function loadTypeScript(): typeof TypeScriptModule | null {
   return cachedTs;
 }
 
-const MAX_MUTANTS_DEFAULT = 18;
+const MAX_MUTANTS_DEFAULT = 16;
 const MAX_TWIN_MUTANTS_DEFAULT = 3;
 const MAX_SURVIVING_MUTANTS = 3;
-const DEFAULT_MUTANTS_BUDGET_MS = 6_000;
+const DEFAULT_MUTANTS_BUDGET_MS = 2_000;
+const DEFAULT_PYTEST_MUTANTS_BUDGET_MS = 6_000;
 const MAX_SOURCE_FILE_BYTES = 512 * 1024;
 
-export type MutantKind = "boundary" | "equality" | "arithmetic" | "math_fn" | "logic" | "off_by_one" | "boolean" | "sibling_field";
+export type MutantKind =
+  | "boundary"
+  | "equality"
+  | "arithmetic"
+  | "math_fn"
+  | "logic"
+  | "off_by_one"
+  | "boolean"
+  | "sibling_field"
+  | "catch_fallback";
 
 export interface SynthesizedMutant {
   file: string;
@@ -311,6 +321,14 @@ function isConditionOrLogicBoolean(ts: typeof TypeScriptModule, node: TypeScript
   ) {
     return true;
   }
+  if (ts.isPropertyAssignment(parent)) {
+    let cur: TypeScriptModule.Node | undefined = parent.parent;
+    while (cur) {
+      if (ts.isCatchClause(cur) || ts.isReturnStatement(cur)) return true;
+      if (ts.isFunctionLike(cur)) break;
+      cur = cur.parent;
+    }
+  }
   return false;
 }
 
@@ -335,9 +353,16 @@ function synthesizeJsTsMutantsForFile(
   const candidates: SynthesizedMutant[] = [];
   const seenMutantKeys = new Set<string>();
 
-  const pushMutant = (start: number, end: number, replacement: string, kind: MutantKind, priority: number) => {
+  const pushMutant = (
+    start: number,
+    end: number,
+    replacement: string,
+    kind: MutantKind,
+    priority: number,
+    forceInclude = false,
+  ) => {
     const lineNo = sf.getLineAndCharacterOfPosition(start).line + 1;
-    if (!modifiedLines.has(lineNo)) return;
+    if (!forceInclude && !modifiedLines.has(lineNo)) return;
     const mutatedContent = sourceText.slice(0, start) + replacement + sourceText.slice(end);
     const mutatedLines = mutatedContent.split("\n");
     const origLine = (lines[lineNo - 1] ?? "").trim();
@@ -416,11 +441,99 @@ function synthesizeJsTsMutantsForFile(
           }
         }
       } else if (opKind === ts.SyntaxKind.AmpersandAmpersandToken) {
-        pushMutant(opStart, opEnd, "||", "logic", 85);
+        pushMutant(opStart, opEnd, "||", "logic", 94);
       } else if (opKind === ts.SyntaxKind.BarBarToken) {
-        pushMutant(opStart, opEnd, "&&", "logic", 85);
+        pushMutant(opStart, opEnd, "&&", "logic", 94);
       } else if (opKind === ts.SyntaxKind.QuestionQuestionToken) {
         pushMutant(opStart, opEnd, "||", "logic", 82);
+      }
+    } else if (ts.isCatchClause(node) && !isInsideTypeContext(ts, node)) {
+      const catchStartLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      const catchEndLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+      let overlapsModified = false;
+      for (let ln = catchStartLine; ln <= catchEndLine; ln++) {
+        if (modifiedLines.has(ln)) {
+          overlapsModified = true;
+          break;
+        }
+      }
+      if (overlapsModified) {
+        const fallbackReturns: TypeScriptModule.ReturnStatement[] = [];
+        const throwStmts: TypeScriptModule.ThrowStatement[] = [];
+        const scanCatch = (child: TypeScriptModule.Node) => {
+          if (ts.isFunctionLike(child)) return;
+          if (ts.isReturnStatement(child)) {
+            const expr = child.expression;
+            if (
+              !expr
+              || ts.isObjectLiteralExpression(expr)
+              || ts.isArrayLiteralExpression(expr)
+              || expr.kind === ts.SyntaxKind.NullKeyword
+              || expr.kind === ts.SyntaxKind.FalseKeyword
+              || expr.kind === ts.SyntaxKind.TrueKeyword
+              || ts.isNumericLiteral(expr)
+              || ts.isStringLiteral(expr)
+              || (ts.isIdentifier(expr) && expr.text === "undefined")
+            ) {
+              fallbackReturns.push(child);
+            }
+          } else if (ts.isThrowStatement(child)) {
+            throwStmts.push(child);
+          }
+          ts.forEachChild(child, scanCatch);
+        };
+        scanCatch(node.block);
+        const catchText = sourceText.slice(node.block.getStart(sf), node.block.getEnd());
+        const checksEnoent = /\bENOENT\b/.test(catchText);
+        if (fallbackReturns.length > 0 && !checksEnoent && throwStmts.length === 0) {
+          // Mutant 1 (A4 catch-swallow detector): inject non-ENOENT rethrow guard.
+          // Survives whenever tests only cover happy-path + ENOENT and never test non-ENOENT error preservation!
+          const blockOpenAfter = node.block.getStart(sf) + 1;
+          if (node.variableDeclaration && ts.isIdentifier(node.variableDeclaration.name)) {
+            const v = node.variableDeclaration.name.text;
+            pushMutant(
+              blockOpenAfter,
+              blockOpenAfter,
+              ` if (!(typeof ${v} === "object" && ${v} !== null && "code" in ${v} && ${v}.code === "ENOENT")) throw ${v};`,
+              "catch_fallback",
+              98,
+              true,
+            );
+          } else {
+            pushMutant(
+              node.getStart(sf),
+              blockOpenAfter,
+              `catch (__jeitoErr) { if (!(typeof __jeitoErr === "object" && __jeitoErr !== null && "code" in __jeitoErr && __jeitoErr.code === "ENOENT")) throw __jeitoErr;`,
+              "catch_fallback",
+              98,
+              true,
+            );
+          }
+          // Mutant 2: unconditionally throw instead of returning fallback (catches completely untested catch clauses).
+          const firstRet = fallbackReturns[0]!;
+          pushMutant(
+            firstRet.getStart(sf),
+            firstRet.getEnd(),
+            `throw new Error("__jeito_catch_fallback__");`,
+            "catch_fallback",
+            93,
+            true,
+          );
+        } else if (checksEnoent && throwStmts.length > 0) {
+          // Guarded catch that checks ENOENT and rethrows: swallow the throw with fallback to verify non-ENOENT tests!
+          const firstThrow = throwStmts[0]!;
+          const fallbackText = fallbackReturns[0]
+            ? sourceText.slice(fallbackReturns[0].getStart(sf), fallbackReturns[0].getEnd())
+            : "return undefined;";
+          pushMutant(
+            firstThrow.getStart(sf),
+            firstThrow.getEnd(),
+            fallbackText,
+            "catch_fallback",
+            96,
+            true,
+          );
+        }
       }
     } else if (
       ts.isCallExpression(node)
@@ -1271,8 +1384,6 @@ function finalizeMutantsResult(
 
 export async function runDiffMutants(options: RunDiffMutantsOptions): Promise<DiffMutantsResult> {
   const started = performance.now();
-  const budgetMs = Math.max(500, Math.min(15_000, Math.trunc(options.timeoutMs ?? DEFAULT_MUTANTS_BUDGET_MS)));
-  const deadline = started + budgetMs;
   const maxMutants = Math.max(1, Math.min(24, Math.trunc(options.maxMutants ?? MAX_MUTANTS_DEFAULT)));
   const maxSurvivors = Math.max(1, Math.min(6, Math.trunc(options.maxSurvivors ?? MAX_SURVIVING_MUTANTS)));
 
@@ -1283,6 +1394,9 @@ export async function runDiffMutants(options: RunDiffMutantsOptions): Promise<Di
   // so Python/pytest pre-import overlaps completely with git inspection & mutant synthesis!
   const explicitTestCmd = typeof options.testCmd === "string" && options.testCmd.trim() ? options.testCmd.trim() : undefined;
   let parsedPytest = explicitTestCmd ? parsePytestCommand(explicitTestCmd, canonCwd) : null;
+  const defaultBudget = parsedPytest ? DEFAULT_PYTEST_MUTANTS_BUDGET_MS : DEFAULT_MUTANTS_BUDGET_MS;
+  const budgetMs = Math.max(500, Math.min(15_000, Math.trunc(options.timeoutMs ?? defaultBudget)));
+  const deadline = started + budgetMs;
   let eagerZygotePromise: Promise<PytestZygote | null> | null = parsedPytest
     ? PytestZygote.start({
       pythonBin: parsedPytest.pythonBin,

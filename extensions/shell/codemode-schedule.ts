@@ -11,6 +11,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -59,6 +60,7 @@ export interface ChronosScheduleOptions {
 export interface ChronosLedgerEvent {
   pid: number;
   actor?: string;
+  actorIndex?: number;
   tsNs?: string;
   plane?: "A" | "B" | "C";
   op: string;
@@ -97,6 +99,11 @@ export interface ChronosViolation {
 
 export interface ChronosScheduleResult {
   ok: boolean;
+  status: "pass" | "violation" | "untested_contention";
+  contentionTested: boolean;
+  sharedPathsCount: number;
+  sharedPaths: string[];
+  actors: number;
   schedulesRun: number;
   failingSeed: string | null;
   reproducible: boolean;
@@ -121,6 +128,7 @@ interface SingleScheduleOutcome {
   violations: ChronosViolation[];
   actors: ActorRunOutcome[];
   events: ChronosLedgerEvent[];
+  sharedPaths: string[];
   elapsedMs: number;
 }
 
@@ -451,6 +459,98 @@ export function analyzeChronosLedger(
   return violations;
 }
 
+const FILE_MUTATING_OPS = new Set([
+  "write",
+  "rename",
+  "append",
+  "unlink",
+  "open_write",
+  "lock_acquire",
+  "sqlite_touch",
+]);
+const DIR_ONLY_MUTATING_OPS = new Set(["mkdir", "rm"]);
+
+function buildSystemTempRoots(): Set<string> {
+  const roots = new Set<string>(["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]);
+  const rawTmp = tmpdir().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (rawTmp) roots.add(rawTmp);
+  try {
+    const realTmp = realpathSync(tmpdir()).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (realTmp) roots.add(realTmp);
+  } catch {}
+  return roots;
+}
+
+const SYSTEM_TEMP_ROOTS = buildSystemTempRoots();
+
+function isSystemTempRoot(normDir: string): boolean {
+  if (!normDir) return true;
+  const clean = normDir.replace(/\/+$/, "") || "/";
+  if (SYSTEM_TEMP_ROOTS.has(clean)) return true;
+  if (/^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T$/.test(clean)) return true;
+  return false;
+}
+
+export function analyzeChronosSharedContention(
+  events: ChronosLedgerEvent[],
+  opts: { schedDir?: string } = {},
+): { sharedPaths: string[]; sharedPathsCount: number } {
+  const actorSetPerPath = new Map<string, Set<string>>();
+  const actorSetPerDir = new Map<string, Set<string>>();
+
+  const recordPath = (rawPath: string | undefined, actorKey: string, includeParentDir: boolean) => {
+    if (!rawPath) return;
+    const norm = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!norm) return;
+    let set = actorSetPerPath.get(norm);
+    if (!set) {
+      set = new Set<string>();
+      actorSetPerPath.set(norm, set);
+    }
+    set.add(actorKey);
+
+    if (includeParentDir) {
+      const parent = dirname(norm).replace(/\\/g, "/").replace(/\/+$/, "");
+      if (parent && !isSystemTempRoot(parent)) {
+        let dirSet = actorSetPerDir.get(parent);
+        if (!dirSet) {
+          dirSet = new Set<string>();
+          actorSetPerDir.set(parent, dirSet);
+        }
+        dirSet.add(actorKey);
+      }
+    }
+  };
+
+  for (const ev of events) {
+    if (ev.plane !== "B") continue;
+    const actorKey = typeof ev.actorIndex === "number"
+      ? `idx:${ev.actorIndex}`
+      : (ev.actor ? `actor:${ev.actor}` : `pid:${ev.pid}`);
+    if (FILE_MUTATING_OPS.has(ev.op)) {
+      recordPath(ev.path, actorKey, true);
+      if (ev.op === "lock_acquire" && ev.target && ev.target !== ev.path) {
+        recordPath(ev.target, actorKey, true);
+      }
+    } else if (DIR_ONLY_MUTATING_OPS.has(ev.op)) {
+      recordPath(ev.path, actorKey, false);
+    }
+  }
+
+  const shared = new Set<string>();
+  for (const [p, set] of actorSetPerPath.entries()) {
+    if (set.size >= 2) shared.add(stripEphemeralSchedPrefix(p, opts.schedDir));
+  }
+  if (shared.size === 0) {
+    // Include shared target directories when actors write temp/lock files in the same shared dir.
+    for (const [dir, set] of actorSetPerDir.entries()) {
+      if (set.size >= 2) shared.add(stripEphemeralSchedPrefix(dir, opts.schedDir));
+    }
+  }
+  const list = Array.from(shared).sort().slice(0, 20);
+  return { sharedPaths: list, sharedPathsCount: list.length };
+}
+
 // ---------------------------------------------------------------------------
 // Single Schedule Execution (1 or N Concurrent Actors)
 // ---------------------------------------------------------------------------
@@ -650,6 +750,7 @@ async function executeOneSchedule(params: {
           }],
           actors: [setupOutcome],
           events: [],
+          sharedPaths: [],
           elapsedMs: Math.round(performance.now() - t0),
         };
       }
@@ -676,6 +777,7 @@ async function executeOneSchedule(params: {
     const rawLog = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
     const events = parseChronosLedger(rawLog);
     const violations = analyzeChronosLedger(events, { stallThresholdMs: params.stallThresholdMs, schedDir });
+    const contention = analyzeChronosSharedContention(events, { schedDir });
 
     if (
       isInlineMode
@@ -746,6 +848,7 @@ async function executeOneSchedule(params: {
       violations,
       actors,
       events,
+      sharedPaths: contention.sharedPaths,
       elapsedMs: Math.round(performance.now() - t0),
     };
   } finally {
@@ -764,9 +867,11 @@ async function executeOneSchedule(params: {
 
 function formatChronosText(result: Omit<ChronosScheduleResult, "text">): string {
   const lines: string[] = [];
-  const header = result.ok
-    ? `[CHRONOS PASS] ${result.schedulesRun} schedules clean · planes=[${result.planesCovered.join(", ")}]`
-    : `[CHRONOS VIOLATION] seed=${result.failingSeed} reproducible=${result.reproducible ? "2/2" : "no"} (${result.schedulesRun} schedules)`;
+  const header = result.status === "untested_contention"
+    ? `[CHRONOS UNTESTED_CONTENTION: ${result.actors} actors touched 0 shared paths (disjoint per-actor tmpdirs?); point all actors at one shared directory/file to test real contention]`
+    : result.ok
+      ? `[CHRONOS PASS] ${result.schedulesRun} schedules clean · planes=[${result.planesCovered.join(", ")}]${result.actors >= 2 ? ` · sharedPaths=${result.sharedPathsCount}` : ""}`
+      : `[CHRONOS VIOLATION] seed=${result.failingSeed} reproducible=${result.reproducible ? "2/2" : "no"} (${result.schedulesRun} schedules)`;
   lines.push(header);
   for (const v of result.violations) {
     lines.push(`- ${v.kind}: ${v.summary}`);
@@ -821,6 +926,7 @@ export async function runChronosSchedule(options: ChronosScheduleOptions): Promi
   const startMs = performance.now();
   let schedulesRun = 0;
   let firstFailure: SingleScheduleOutcome | null = null;
+  const aggregatedSharedPaths = new Set<string>();
 
   try {
     createIsolatedWorkspace(sourceCwd, baseCloneDir);
@@ -849,6 +955,7 @@ export async function runChronosSchedule(options: ChronosScheduleOptions): Promi
 
       for (const outcome of batchResults) {
         schedulesRun++;
+        for (const sp of outcome.sharedPaths) aggregatedSharedPaths.add(sp);
         if (outcome.failed && !firstFailure) {
           firstFailure = outcome;
         }
@@ -887,8 +994,23 @@ export async function runChronosSchedule(options: ChronosScheduleOptions): Promi
       reproducible = matches(repro1) && matches(repro2);
     }
 
-    const core = {
-      ok: !firstFailure,
+    const sharedPaths = Array.from(aggregatedSharedPaths).sort().slice(0, 20);
+    const sharedPathsCount = sharedPaths.length;
+    const untestedContention = !firstFailure && actors >= 2 && sharedPathsCount === 0;
+    const status: ChronosScheduleResult["status"] = firstFailure
+      ? "violation"
+      : untestedContention
+        ? "untested_contention"
+        : "pass";
+    const contentionTested = actors >= 2 ? sharedPathsCount > 0 : false;
+
+    const core: Omit<ChronosScheduleResult, "text"> = {
+      ok: !firstFailure && !untestedContention,
+      status,
+      contentionTested,
+      sharedPathsCount,
+      sharedPaths,
+      actors,
       schedulesRun,
       failingSeed: firstFailure ? firstFailure.seed : null,
       reproducible,

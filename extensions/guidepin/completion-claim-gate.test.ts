@@ -761,7 +761,7 @@ test("Wave H1: L0-L3 proof provenance distinguishes curl HTTP 200 / mocked unit 
       content: [{ type: "text", text: "35 passed" }],
       details: { exitCode: 0 },
     });
-    assert.equal(gate.snapshot().maxEvidenceTier, "L2_PROXY_OR_MOCK");
+    assert.equal(gate.snapshot().maxEvidenceTier, "L2_IN_REPO_TEST");
     const overclaim = gate.evaluateAssistantTurn({
       assistantMessage: { role: "assistant", stopReason: "stop", content: "Verified — works end-to-end on real ego-browser!" },
     });
@@ -937,7 +937,7 @@ test("Piece A: Carbon discriminating traces — zero sawMockedTests taint, real 
       content: [{ type: "text", text: "12 passed" }],
       details: { exitCode: 0 },
     });
-    assert.equal(gate.snapshot().maxEvidenceTier, "L2_PROXY_OR_MOCK", "standard unit test runner without live binary/browser is L2, never blindly L3");
+    assert.equal(gate.snapshot().maxEvidenceTier, "L2_IN_REPO_TEST", "standard unit test runner without live binary/browser is L2_IN_REPO_TEST, never blindly L3");
 
     const normalClaim = gate.evaluateAssistantTurn({
       assistantMessage: { role: "assistant", stopReason: "stop", content: "Fixed the bug and all tests pass." },
@@ -1612,10 +1612,10 @@ test("Carbon Blocker 1: operator-aware shell verification rejects ||, unguarded 
 
   // Operator-proven exit-0 commands DO count cleanly
   for (const [provenCmd, expectedTier] of [
-    ["npm test && echo ok", "L2_PROXY_OR_MOCK"],
-    ["set -eo pipefail; npm test | tee out.log", "L2_PROXY_OR_MOCK"],
-    ["set -e; npm test; echo ok", "L2_PROXY_OR_MOCK"],
-    ["set -o errexit\nnpm test\necho ok", "L2_PROXY_OR_MOCK"],
+    ["npm test && echo ok", "L2_IN_REPO_TEST"],
+    ["set -eo pipefail; npm test | tee out.log", "L2_IN_REPO_TEST"],
+    ["set -e; npm test; echo ok", "L2_IN_REPO_TEST"],
+    ["set -o errexit\nnpm test\necho ok", "L2_IN_REPO_TEST"],
     ["set -eo pipefail; node ./dist/cli.js | tee out.log", "L3_LIVE_PROVEN"],
     ["node ./dist/cli.js && echo ok", "L3_LIVE_PROVEN"],
   ] as const) {
@@ -1682,7 +1682,7 @@ test("Carbon Blocker 2: static L1 tools, tsx --check, node_modules/.bin tools, a
     "node src/foo.test.mjs",
   ]) {
     assert.equal(isLiveExecutionCommand(unitCmd), false, `unit test script must not be live execution: ${unitCmd}`);
-    assert.equal(classifyBashVerificationTier(unitCmd), "L2_PROXY_OR_MOCK", `${unitCmd} must classify as L2_PROXY_OR_MOCK`);
+    assert.equal(classifyBashVerificationTier(unitCmd), "L2_IN_REPO_TEST", `${unitCmd} must classify as L2_IN_REPO_TEST`);
   }
 
   // Explicit live/e2e test files and real non-check tsx scripts DO classify as L3_LIVE_PROVEN
@@ -1697,7 +1697,7 @@ test("Carbon Blocker 2: static L1 tools, tsx --check, node_modules/.bin tools, a
   // Chained L1 static (with e2e filename) + L2 unit test -> max(L1, L2) = L2_PROXY_OR_MOCK (NOT L3!)
   assert.equal(
     classifyBashVerificationTier("npx tsc --noEmit -p tsconfig.e2e.json && vitest run"),
-    "L2_PROXY_OR_MOCK",
+    "L2_IN_REPO_TEST",
   );
 });
 
@@ -1711,7 +1711,7 @@ test("Carbon Blocker 3: HONEST_CEILING_ESCALATION_RE and handoff modes NEVER byp
     ],
     [
       "vitest run",
-      "L2_PROXY_OR_MOCK",
+      "L2_IN_REPO_TEST",
       "Verified live in the browser! Option A: keep cache vs Option B: drop cache.",
     ],
     [

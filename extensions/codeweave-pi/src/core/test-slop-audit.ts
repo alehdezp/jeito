@@ -1,10 +1,10 @@
 // Deterministic anti-slop test auditors exposed via __jeito_rt (`verify.testAudit` & `verify.failBeforeFix`).
 
-import { execFile, spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { cleanupWorld, forkWorld, runInWorld } from "./world-sandbox.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -887,49 +887,50 @@ export async function auditTestFiles(cwd: string, paths?: string | string[]): Pr
   return { ok: true, clean, filesChecked, findings, summary };
 }
 
-function runShellCommandBounded(
-  command: string,
-  cwd: string,
-  timeoutMs: number,
-): Promise<{ exitCode: number | null; output: string; timedOut: boolean }> {
-  return new Promise((resolvePromise) => {
-    const childEnv = { ...process.env };
-    delete childEnv.NODE_TEST_CONTEXT;
-    const child = spawn("/bin/sh", ["-c", command], {
-      cwd,
-      env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    });
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    const MAX_CAPTURE = 128 * 1024;
-    const onData = (buf: Buffer) => {
-      if (totalBytes >= MAX_CAPTURE) return;
-      const take = buf.subarray(0, MAX_CAPTURE - totalBytes);
-      chunks.push(take);
-      totalBytes += take.length;
-    };
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onData);
+async function collectHeadOverridesExcludingTests(
+  repoRoot: string,
+  excludedTestPaths: ReadonlySet<string>,
+): Promise<Record<string, string | null>> {
+  const overrides: Record<string, string | null> = {};
+  const [diffOut, untrackedOut] = await Promise.all([
+    execFileAsync("git", ["diff", "--name-only", "HEAD", "-z"], {
+      cwd: repoRoot,
+      timeout: 5_000,
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(r => String(r.stdout ?? "")).catch(() => ""),
+    execFileAsync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+      cwd: repoRoot,
+      timeout: 5_000,
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(r => String(r.stdout ?? "")).catch(() => ""),
+  ]);
 
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch {}
-      try { child.kill("SIGKILL"); } catch {}
-    }, timeoutMs);
-    timer.unref?.();
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      resolvePromise({ exitCode: 1, output: err.message, timedOut: false });
-    });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      const combined = Buffer.concat(chunks).toString("utf8").trim();
-      resolvePromise({ exitCode: timedOut ? null : code, output: combined, timedOut });
-    });
-  });
+  const dirtyTracked = diffOut.split("\0").map(p => p.replace(/\\/g, "/")).filter(Boolean);
+  const untracked = untrackedOut.split("\0").map(p => p.replace(/\\/g, "/")).filter(Boolean);
+
+  await Promise.all(
+    dirtyTracked
+      .filter(rel => !excludedTestPaths.has(rel))
+      .map(async (rel) => {
+        try {
+          const { stdout } = await execFileAsync("git", ["show", `HEAD:${rel}`], {
+            cwd: repoRoot,
+            timeout: 5_000,
+            maxBuffer: 8 * 1024 * 1024,
+          });
+          overrides[rel] = String(stdout ?? "");
+        } catch {
+          overrides[rel] = null;
+        }
+      }),
+  );
+
+  for (const rel of untracked) {
+    if (!excludedTestPaths.has(rel) && !(rel in overrides)) {
+      overrides[rel] = null;
+    }
+  }
+  return overrides;
 }
 
 export async function verifyFailBeforeFix(
@@ -991,44 +992,37 @@ export async function verifyFailBeforeFix(
   }
 
   const timeoutMs = Math.max(1_000, Math.min(60_000, Number(options.timeoutMs) || 15_000));
-  const tmpBase = mkdtempSync(join(tmpdir(), "jeito-fail-before-fix-"));
-  const tmpDir = join(tmpBase, "wt");
-  let worktreeAdded = false;
+  const relSubdir = relative(repoRoot, workCwd).replace(/\\/g, "/");
+  let worldId: string | undefined;
 
   try {
-    await execFileAsync("git", ["worktree", "add", "--detach", tmpDir, "HEAD"], {
+    // Unified APFS CoW world-engine sandbox: clone working tree (preserving candidate test files
+    // and node_modules/.venv) while restoring all non-test dirty files to unpatched HEAD!
+    const headOverrides = await collectHeadOverridesExcludingTests(repoRoot, new Set(relTestPaths));
+    const forked = await forkWorld({
       cwd: repoRoot,
-      timeout: 15_000,
-      maxBuffer: 2 * 1024 * 1024,
+      sessionId: "fail-before-fix",
+      files: headOverrides,
     });
-    worktreeAdded = true;
-    // Symlink node_modules (repo root + current package subdir if applicable) so tests run without reinstalling.
-    const relSubdir = relative(repoRoot, workCwd);
-    const linkDirs = ["", ...(relSubdir && !relSubdir.startsWith("..") ? [relSubdir] : [])];
-    for (const sub of linkDirs) {
-      for (const depDir of ["node_modules", ".venv"]) {
-        const srcDep = sub ? join(repoRoot, sub, depDir) : join(repoRoot, depDir);
-        const dstDep = sub ? join(tmpDir, sub, depDir) : join(tmpDir, depDir);
-        if (existsSync(srcDep) && !existsSync(dstDep)) {
-          try {
-            mkdirSync(dirname(dstDep), { recursive: true });
-            symlinkSync(srcDep, dstDep, "dir");
-          } catch {}
-        }
-      }
+    if (!forked.ok || !forked.world) {
+      return {
+        ok: false,
+        failedOnHead: false,
+        headExitCode: null,
+        headOutputSnippet: "",
+        verdict: "ERROR",
+        testPaths: relTestPaths,
+        error: forked.error ?? "Failed to fork CoW world for HEAD fail-before-fix check.",
+      };
     }
+    worldId = forked.world.id;
 
-    // Copy ONLY the candidate test files onto the clean HEAD worktree (leaving HEAD production code unpatched).
-    for (const rel of relTestPaths) {
-      const src = join(repoRoot, rel);
-      if (!existsSync(src)) continue;
-      const dst = join(tmpDir, rel);
-      mkdirSync(dirname(dst), { recursive: true });
-      copyFileSync(src, dst);
-    }
-
-    const runCwd = relSubdir && !relSubdir.startsWith("..") ? join(tmpDir, relSubdir) : tmpDir;
-    const run = await runShellCommandBounded(testCmd, runCwd, timeoutMs);
+    const run = await runInWorld({
+      worldId,
+      command: testCmd,
+      ...(relSubdir && !relSubdir.startsWith("..") ? { subCwd: relSubdir } : {}),
+      timeoutMs,
+    });
     const snippet = run.output.length > 1200
       ? `${run.output.slice(0, 600)}\n...[truncated]...\n${run.output.slice(-500)}`
       : run.output;
@@ -1065,13 +1059,8 @@ export async function verifyFailBeforeFix(
       error: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    if (worktreeAdded) {
-      try {
-        await execFileAsync("git", ["worktree", "remove", "--force", tmpDir], { cwd: repoRoot, timeout: 10_000 });
-      } catch {}
+    if (worldId) {
+      try { cleanupWorld(worldId); } catch {}
     }
-    try {
-      rmSync(tmpBase, { recursive: true, force: true });
-    } catch {}
   }
 }

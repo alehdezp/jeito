@@ -17,6 +17,7 @@ import { detectProjectRoot } from "../core/project-root.ts";
 import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { recordSessionMutationForTelemetry } from "../core/unread-dependents.ts";
+import { evaluateDiffAttackSurfaceReceipt } from "../core/seam-digest.ts";
 
 export const writeParams = S.object({
   path: S.string("Where to create; parent directories are made as needed. If the file exists, write refuses unless overwrite:true."),
@@ -85,6 +86,25 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       if (warning) {
         result.text = appendMutationWarning(result.text, warning, "qmd_refresh");
         for (const file of result.details.files) file.confirmation.refresh = "unconfirmed";
+      }
+      if (result.details.files.some(file => file.effect === "landed")) {
+        try {
+          const landed = result.details.files.find(file => file.effect === "landed");
+          const receipt = evaluateDiffAttackSurfaceReceipt({
+            cwd: effectiveCwd,
+            files: [{
+              path: params.path,
+              content: params.content,
+              ...(landed?.hash ? { contentHash: landed.hash } : {}),
+            }],
+            editedPaths: [params.path],
+          });
+          if (receipt) {
+            result.text = `${result.text}\n${receipt.text}`;
+          }
+        } catch {
+          // Best-effort receipt never blocks or fails write.
+        }
       }
       return { content: [{ type: "text", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === "error" };
     }

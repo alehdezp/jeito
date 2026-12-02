@@ -253,7 +253,6 @@ test("Zone 5: QuickJS, Node 24, & Python 3 parity for probe.why, tx.trim, tx.for
     "probe.test(",
     "probe.promote(",
     "probe.why(",
-    "tx.trim(",
     "verify.race(",
     "ego.run(",
     "spill.slice",
@@ -264,6 +263,9 @@ test("Zone 5: QuickJS, Node 24, & Python 3 parity for probe.why, tx.trim, tx.for
     "ego.lockBaseline",
     "verify.test({ schedule:",
     "AUTOMATIC TRANSMISSION",
+    "tx.trim(",
+    "verify.closeout(",
+    "?__jeito_probe=",
   ]) {
     assert.equal(CARDS_TEXTBOOK.includes(stripped), false, `CARDS_TEXTBOOK must omit alias/theater ${stripped}`);
   }
