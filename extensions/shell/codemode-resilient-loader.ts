@@ -353,7 +353,7 @@ export function transpileTsxSource(source: string, filePath: string): string {
 function fastTranspileSource(source: string, filePath: string): string {
   const ext = extname(filePath).toLowerCase();
   if (ext === ".js" || ext === ".mjs") return source;
-  if (ext === ".ts" || ext === ".mts") {
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") {
     const stripFn = (nodeModule as any).stripTypeScriptTypes;
     if (typeof stripFn === "function") {
       try {
@@ -574,14 +574,27 @@ export function resilientLoadHook(
     return { format: "module", shortCircuit: true, source: transpiled };
   }
 
-  // Handle .ts files with enums / namespaces / parameter properties or cache-busted ?__jeito_t= / ?__jeito_m=
-  if ((ext === ".ts" || ext === ".mts") && (parsed.searchParams.has("__jeito_t") || parsed.searchParams.has("__jeito_m") || context?.format === "module-typescript")) {
+  // Handle .ts/.mts/.cts files with enums / namespaces / parameter properties or cache-busted ?__jeito_t= / ?__jeito_m=
+  if (
+    (ext === ".ts" || ext === ".mts" || ext === ".cts")
+    && (
+      ext === ".cts"
+      || parsed.searchParams.has("__jeito_t")
+      || parsed.searchParams.has("__jeito_m")
+      || context?.format === "module-typescript"
+      || context?.format === "commonjs-typescript"
+    )
+  ) {
     const raw = readFileSync(filePath, "utf8");
-    const cacheKey = `${filePath}:ts`;
+    const isPureCjsCts = ext === ".cts"
+      && /\b(?:module\.exports|exports\.|require\s*\()\b/.test(raw)
+      && !/^\s*(?:export|import)\b/m.test(raw);
+    const outFormat = isPureCjsCts ? "commonjs" : "module";
+    const cacheKey = `${filePath}:ts:${outFormat}`;
     const hit = transpileCache.get(cacheKey);
-    if (hit && hit.raw === raw) return { format: "module", shortCircuit: true, source: hit.out };
+    if (hit && hit.raw === raw) return { format: outFormat, shortCircuit: true, source: hit.out };
     const transpiled = cacheTranspiled(cacheKey, raw, fastTranspileSource(raw, filePath));
-    return { format: "module", shortCircuit: true, source: transpiled };
+    return { format: outFormat, shortCircuit: true, source: transpiled };
   }
   return nextLoad(url, context);
 }

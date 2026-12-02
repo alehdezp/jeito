@@ -958,12 +958,15 @@ export async function graphCallers(
     let nativeRefs: {
       ready?: boolean;
       found?: boolean;
+      symbolFound?: boolean;
       callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string }>;
       totalCallers?: number;
     } | undefined;
+    const isRustQualifiedSymbol = Boolean(isRustTarget && symbol && symbol.includes("::"));
     for (const nativeTarget of nativeCandidates) {
       const candidateRefs = await queryPiNavGraphWithSync<{
         found?: boolean;
+        symbolFound?: boolean;
         callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string }>;
         totalCallers?: number;
       }>({
@@ -976,6 +979,19 @@ export async function graphCallers(
         signal: options.signal,
         timeoutMs: 2_000,
       }, [relTargetForGraph]);
+      // When the caller explicitly queried a qualified Rust symbol (`Alpha::None`) and that exact
+      // symbol exists in `nodes` (`symbolFound === true`), NEVER fall back to unqualified `None`
+      // even when it has 0 callers (preventing sibling `Beta::None` collisions in the same file).
+      if (
+        isRustQualifiedSymbol
+        && nativeTarget === `${relTargetForGraph}:${symbol}`
+        && candidateRefs?.ready === true
+        && candidateRefs.found
+        && candidateRefs.symbolFound === true
+      ) {
+        nativeRefs = candidateRefs;
+        break;
+      }
       if (!nativeRefs || (candidateRefs?.ready === true && candidateRefs.found && (candidateRefs.callers?.length ?? 0) > 0)) {
         nativeRefs = candidateRefs;
       } else if (!nativeRefs.found && candidateRefs?.ready === true && candidateRefs.found) {

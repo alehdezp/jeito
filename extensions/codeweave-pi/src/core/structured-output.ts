@@ -1,3 +1,4 @@
+import { isAbsolute, relative } from "node:path";
 import type { LspFileResult } from "./lsp-validation.ts";
 import type { MutationResult } from "./mutation-result.ts";
 import type { BatchReadResult, ReadExactResult } from "./read-renderer.ts";
@@ -309,11 +310,17 @@ export const GREP_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["target", "status", "matches"],
         properties: {
           target: { type: "string" },
           status: { type: "string" },
           matches: { type: "number" },
+          path: { type: "string" },
+          line: { type: "number" },
+          endLine: { type: "number" },
+          symbol: { type: "string" },
+          kind: { type: "string" },
+          score: { type: "number" },
+          preview: { type: "string" },
         },
       },
     },
@@ -1103,6 +1110,63 @@ export interface GrepConceptLead {
   preview: string;
 }
 
+export interface GrepRankedTarget {
+  path: string;
+  line: number;
+  endLine?: number;
+  symbol?: string;
+  kind?: string;
+  score?: number;
+  preview?: string;
+}
+
+export function extractGrepRankedTargets(nativeData: any, root?: string): GrepRankedTarget[] {
+  const rows = Array.isArray(nativeData?.matches) ? nativeData.matches : [];
+  const out: GrepRankedTarget[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const loc = row.location && typeof row.location === "object" ? row.location : undefined;
+    const rawPath = typeof loc?.path === "string" && loc.path
+      ? loc.path
+      : typeof row.path === "string" && row.path
+        ? row.path
+        : "";
+    if (!rawPath) continue;
+    let path = rawPath.replace(/\\/g, "/");
+    if (root && isAbsolute(rawPath)) {
+      const rel = relative(root, rawPath).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) path = rel;
+    }
+    path = path.replace(/^\.\//, "");
+    const rawLine = Number(row.line ?? loc?.start ?? row.start ?? 1);
+    const line = Number.isFinite(rawLine) && rawLine >= 1 ? Math.floor(rawLine) : 1;
+    const rawEnd = Number(row.endLine ?? loc?.end ?? row.end);
+    const endLine = Number.isFinite(rawEnd) && rawEnd >= line ? Math.floor(rawEnd) : undefined;
+    const rawSymbol = String(row.symbol ?? row.name ?? loc?.label ?? "").trim();
+    const symbol = rawSymbol || undefined;
+    const rawKind = String(row.kind ?? row.sourceIdentity?.syntaxKind ?? row.role ?? loc?.role ?? "").trim();
+    const kind = rawKind ? rawKind.replace(/_(?:definition|declaration|item|statement)$/i, "") : undefined;
+    const rawScore = row.score !== undefined && row.score !== null ? Number(row.score) : NaN;
+    const score = Number.isFinite(rawScore) ? rawScore : undefined;
+    const rawPreview = String(row.preview ?? row.snippet ?? row.excerpt ?? row.text ?? "").trim().replace(/\s+/g, " ");
+    const preview = rawPreview ? rawPreview.slice(0, 180) : undefined;
+    const key = `${path}:${line}:${symbol ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      path,
+      line,
+      ...(endLine !== undefined ? { endLine } : {}),
+      ...(symbol ? { symbol } : {}),
+      ...(kind ? { kind } : {}),
+      ...(score !== undefined ? { score } : {}),
+      ...(preview ? { preview } : {}),
+    });
+  }
+  return out;
+}
+
 export function structuredGrepMatches(input: {
   status: "success" | "warning" | "error";
   complete: boolean;
@@ -1233,15 +1297,31 @@ export function structuredGrepRanked(input: {
   status: "success" | "warning" | "error";
   complete: boolean;
   text: string;
+  nativeData?: any;
+  rankedTargets?: GrepRankedTarget[];
+  connections?: GrepConnections;
+  conceptLeads?: GrepConceptLead[];
+  root?: string;
   cursor?: string;
   error?: string;
 }) {
+  const targets = input.rankedTargets && input.rankedTargets.length > 0
+    ? input.rankedTargets
+    : extractGrepRankedTargets(input.nativeData, input.root);
+  const hasConnections = input.connections && (
+    (input.connections.definitions?.length ?? 0) > 0
+    || (input.connections.callers?.length ?? 0) > 0
+    || (input.connections.callees?.length ?? 0) > 0
+  );
   return {
     ok: input.status !== "error",
     status: input.status,
     mode: "ranked" as const,
     complete: input.complete,
     text: input.text,
+    targets,
+    ...(hasConnections ? { connections: input.connections } : {}),
+    ...(input.conceptLeads?.length ? { conceptLeads: input.conceptLeads } : {}),
     ...(input.cursor ? { cursor: input.cursor } : {}),
     ...(input.error ? { error: shortReason(input.error) } : {}),
   };

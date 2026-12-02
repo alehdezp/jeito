@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,9 +8,11 @@ import {
   CODEMODE_PRELUDE,
   injectCodemodePrelude,
   prepareNodeSource,
+  stripQuickJsTypeScript,
 } from "../extensions/shell/codemode-adapter.ts";
 import {
   runBridgedInterpreterProcess,
+  startCodemodeSocketBridge,
   writeNodeBridgeClient,
   writePythonBridgeDir,
 } from "../extensions/shell/codemode-node-bridge.ts";
@@ -23,6 +25,8 @@ import { registerRefsTool } from "../extensions/codeweave-pi/src/tools/refs.ts";
 import { registerGrepTool } from "../extensions/codeweave-pi/src/tools/grep.ts";
 import { registerFindTool } from "../extensions/codeweave-pi/src/tools/find.ts";
 import { registerDocsSearchTool } from "../extensions/codeweave-pi/src/tools/docs-search.ts";
+import { registerReadTool } from "../extensions/codeweave-pi/src/tools/read.ts";
+import { registerLsTool } from "../extensions/codeweave-pi/src/tools/ls.ts";
 
 function makeToolHost(registerFn) {
   let tool;
@@ -31,89 +35,224 @@ function makeToolHost(registerFn) {
   return tool;
 }
 
-test("100x-1.1: codemode globalThis.grep preserves ranked targets + connections instead of returning []", async () => {
+test("100x-1.1 (Blockers 2A/2B/2C): real executeGrep({ output: 'ranked' }) works end-to-end across QuickJS, Node 24, and Python 3", async () => {
   assert.equal(CODEMODE_PRELUDE.includes("\n"), false, "CODEMODE_PRELUDE must remain zero-newline");
-  const fakeRanked = {
-    ok: true,
-    status: "success",
-    mode: "ranked",
-    complete: true,
-    targets: [
-      { target: "src/orders/pricing.ts::applyDiscount", status: "exact", matches: 4 },
-      { target: "src/orders/checkout.ts::computeTotal", status: "exact", matches: 2 },
-    ],
-    connections: {
-      definitions: ["src/orders/pricing.ts:1..18 function applyDiscount"],
-      callers: ["src/orders/checkout.ts:42 (in computeTotal)"],
-      callees: ["clampBps (src/orders/math.ts)"],
-    },
-    conceptLeads: [
-      { path: "src/orders/pricing.ts", symbol: "applyDiscount", line: 1, preview: "export function applyDiscount" },
-    ],
-    text: "Ranked exact search",
-  };
-  const fakeMatches = {
-    ok: true,
-    status: "success",
-    mode: "matches",
-    complete: true,
-    textFilesComplete: true,
-    totalMatches: 2,
-    matches: [
-      { path: "src/a.ts", line: 10, text: "applyDiscount(100, 50)" },
-      { path: "src/b.ts", line: 22, text: "applyDiscount(200, 100)" },
-    ],
-    groups: [{ path: "src/a.ts", matches: [{ line: 10, text: "applyDiscount(100, 50)" }] }],
-    connections: fakeRanked.connections,
-  };
-
-  const fakeTools = {
-    async grep(args) {
-      return args?.output === "ranked" ? fakeRanked : fakeMatches;
-    },
-    async __jeito_rt() { return { ok: true }; },
-  };
-  const saved = globalThis.grep;
-  delete globalThis.grep;
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-ranked-"));
+  let bridge;
   try {
-    const script = injectCodemodePrelude([
-      'const ranked = await grep("how does discount clamping work", { output: "ranked" });',
-      'const pipedTop = await grep("how does discount clamping work", { output: "ranked" }).take(1);',
-      'const matched = await grep("applyDiscount");',
-      'return {',
-      '  rankedLen: ranked.length,',
-      '  rankedMode: ranked.mode,',
-      '  rankedTargets: ranked.targets,',
-      '  rankedConnections: ranked.connections,',
-      '  rankedConceptLeads: ranked.conceptLeads,',
-      '  rankedJson: JSON.parse(JSON.stringify(ranked)),',
-      '  pipedTop,',
-      '  matchedLen: matched.length,',
-      '  matchedConnections: matched.connections,',
-      '  matchedGroups: matched.groups,',
-      '};',
+    mkdirSync(join(dir, "src/orders"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "ranked-probe", type: "module" }));
+    writeFileSync(join(dir, "src/orders/math.ts"), [
+      "export function clampBps(bps: number): number {",
+      "  return Math.max(0, Math.min(10000, bps));",
+      "}",
+      "",
     ].join("\n"));
-    const fn = new AsyncFunction("tools", script);
-    const out = await fn(fakeTools);
-    assert.equal(out.rankedLen, 2);
-    assert.equal(out.rankedMode, "ranked");
-    assert.equal(out.rankedTargets.length, 2);
-    assert.deepEqual(out.rankedConnections, fakeRanked.connections);
-    assert.equal(out.rankedConceptLeads.length, 1);
-    // Direct JSON projection (as when `return await grep(..., { output: "ranked" })`) must preserve targets & connections!
-    assert.equal(Array.isArray(out.rankedJson), false, "ranked JSON projection must be an object, not []");
-    assert.equal(out.rankedJson.mode, "ranked");
-    assert.equal(out.rankedJson.targets.length, 2);
-    assert.deepEqual(out.rankedJson.connections, fakeRanked.connections);
-    assert.equal(out.pipedTop.length, 1);
-    assert.equal(out.pipedTop[0].target, "src/orders/pricing.ts::applyDiscount");
-    assert.equal(out.matchedLen, 2);
-    assert.deepEqual(out.matchedConnections, fakeRanked.connections);
-    assert.equal(out.matchedGroups.length, 1);
+    writeFileSync(join(dir, "src/orders/pricing.ts"), [
+      'import { clampBps } from "./math.ts";',
+      "export function applyDiscount(cents: number, bps: number): number {",
+      "  const clamped = clampBps(bps);",
+      "  return Math.round((cents * (10000 - clamped)) / 10000);",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/orders/checkout.ts"), [
+      'import { applyDiscount } from "./pricing.ts";',
+      "export function computeTotal(cents: number, bps: number): number {",
+      "  return applyDiscount(cents, bps);",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/orders/invoice.ts"), [
+      'import { applyDiscount } from "./pricing.ts";',
+      "export function renderInvoiceAmount(cents: number): number {",
+      "  return applyDiscount(cents, 500);",
+      "}",
+      "",
+    ].join("\n"));
+
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const toolMap = {
+      grep: makeToolHost(registerGrepTool),
+      read: makeToolHost(registerReadTool),
+      refs: makeToolHost(registerRefsTool),
+      find: makeToolHost(registerFindTool),
+      ls: makeToolHost(registerLsTool),
+    };
+    const runRealTool = async (name, args) => {
+      const t = toolMap[name];
+      assert.ok(t, `missing real tool ${name}`);
+      const res = await t.execute(`t-${name}`, { cwd: dir, ...(args ?? {}) }, undefined, undefined, { cwd: dir });
+      return res.structuredContent ?? { ok: true, text: res.content?.[0]?.text ?? "" };
+    };
+
+    // 1. Direct real executeGrep({ output: "ranked" }) (Blocker 2A)
+    const directRanked = await runRealTool("grep", { pattern: "applyDiscount", output: "ranked" });
+    assert.equal(directRanked.mode, "ranked");
+    assert.ok(Array.isArray(directRanked.targets) && directRanked.targets.length >= 1, `expected real ranked targets, got: ${JSON.stringify(directRanked)}`);
+    assert.ok(directRanked.targets.some(t => t.path.endsWith("src/orders/pricing.ts")), `expected pricing.ts in targets: ${JSON.stringify(directRanked.targets)}`);
+    assert.ok(directRanked.connections?.definitions?.length >= 1, `expected real connections.definitions, got: ${JSON.stringify(directRanked.connections)}`);
+    assert.ok(directRanked.connections?.callers?.length >= 1, `expected real connections.callers, got: ${JSON.stringify(directRanked.connections)}`);
+
+    const directNatural = await runRealTool("grep", { pattern: "how does discount clamping work", output: "ranked" });
+    assert.equal(directNatural.mode, "ranked");
+    assert.ok(Array.isArray(directNatural.targets) && directNatural.targets.length >= 1, `expected natural-language ranked targets, got: ${JSON.stringify(directNatural)}`);
+
+    // 2. QuickJS prelude path wired to REAL tools (Blockers 2A + 2B)
+    const realToolsProxy = {
+      grep: (a) => runRealTool("grep", a),
+      read: (a) => runRealTool("read", a),
+      refs: (a) => runRealTool("refs", a),
+      find: (a) => runRealTool("find", a),
+      ls: (a) => runRealTool("ls", a),
+      __jeito_rt: async () => ({ ok: true }),
+    };
+    const savedGrep = globalThis.grep;
+    const savedRead = globalThis.read;
+    delete globalThis.grep;
+    delete globalThis.read;
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    try {
+      const script = injectCodemodePrelude([
+        'const ranked = await grep("applyDiscount", { output: "ranked" });',
+        'const filtered = await grep("applyDiscount", { output: "ranked" }).filter(t => t.path.endsWith("pricing.ts"));',
+        'const top1 = await grep("applyDiscount", { output: "ranked" }).take(1);',
+        'const readBack = await grep("applyDiscount", { output: "ranked" }).filter(t => t.path.endsWith("pricing.ts")).take(1).read();',
+        'return {',
+        '  rankedLen: ranked.length,',
+        '  rankedMode: ranked.mode,',
+        '  rankedTargets: ranked.targets,',
+        '  rankedConnections: ranked.connections,',
+        '  rankedJson: JSON.parse(JSON.stringify(ranked)),',
+        '  filteredLen: filtered.length,',
+        '  filteredMode: filtered.mode,',
+        '  filteredConnections: filtered.connections,',
+        '  filteredTargets: filtered.targets,',
+        '  filteredJson: JSON.parse(JSON.stringify(filtered)),',
+        '  top1Len: top1.length,',
+        '  top1Mode: top1.mode,',
+        '  top1Connections: top1.connections,',
+        '  top1Json: JSON.parse(JSON.stringify(top1)),',
+        '  readBackPaths: readBack.map(f => f.path),',
+        '  readBackHasCode: readBack.some(f => String(f.text || "").includes("applyDiscount")),',
+        '};',
+      ].join("\n"));
+      const fn = new AsyncFunction("tools", script);
+      const out = await fn(realToolsProxy);
+      assert.ok(out.rankedLen >= 1);
+      assert.equal(out.rankedMode, "ranked");
+      assert.ok(out.rankedConnections?.definitions?.length >= 1);
+      assert.equal(Array.isArray(out.rankedJson), false);
+      assert.equal(out.rankedJson.mode, "ranked");
+      assert.ok(out.rankedJson.targets.length >= 1);
+      assert.equal(out.filteredLen, 1);
+      assert.equal(out.filteredMode, "ranked");
+      assert.ok(out.filteredConnections?.definitions?.length >= 1, "Pipe.filter must forward .connections");
+      assert.equal(out.filteredTargets.length, 1);
+      assert.equal(out.filteredJson.mode, "ranked");
+      assert.equal(out.filteredJson.targets.length, 1);
+      assert.equal(out.top1Len, 1);
+      assert.equal(out.top1Mode, "ranked");
+      assert.ok(out.top1Connections?.definitions?.length >= 1, "Pipe.take must forward .connections");
+      assert.equal(out.top1Json.mode, "ranked");
+      assert.equal(out.top1Json.targets.length, 1);
+      assert.equal(out.readBackHasCode, true, `Pipe.read() must resolve ranked target path: ${JSON.stringify(out.readBackPaths)}`);
+    } finally {
+      if (savedGrep === undefined) delete globalThis.grep; else globalThis.grep = savedGrep;
+      if (savedRead === undefined) delete globalThis.read; else globalThis.read = savedRead;
+    }
+
+    // 3. Real Node 24 & Python 3 Unix-socket bridge wired to REAL tools (Blockers 2A + 2B + 2C)
+    bridge = await startCodemodeSocketBridge({
+      cwd: dir,
+      storePath: join(dir, "store.json"),
+      signal: new AbortController().signal,
+      getBridge: () => new Map(),
+      ctx: {
+        cwd: dir,
+        executeTool: async (toolName, args) => {
+          const t = toolMap[toolName];
+          if (!t) throw new Error(`Unknown tool: ${toolName}`);
+          return await t.execute(`bridge-${toolName}`, { cwd: dir, ...(args ?? {}) }, undefined, undefined, { cwd: dir });
+        },
+      },
+    });
+
+    const nodeScript = join(dir, "cm-node-ranked.mjs");
+    writeFileSync(nodeScript, prepareNodeSource([
+      'const ranked = await grep("applyDiscount", { output: "ranked" });',
+      'const piped = await grep("applyDiscount", { output: "ranked" }).filter(t => t.path.endsWith("pricing.ts")).take(1);',
+      'const files = await grep("applyDiscount", { output: "ranked" }).filter(t => t.path.endsWith("pricing.ts")).take(1).read();',
+      'console.log(JSON.stringify({',
+      '  mode: ranked.mode,',
+      '  targets: ranked.targets.length,',
+      '  defs: ranked.connections?.definitions?.length ?? 0,',
+      '  pipedMode: piped.mode,',
+      '  pipedDefs: piped.connections?.definitions?.length ?? 0,',
+      '  pipedJsonMode: JSON.parse(JSON.stringify(piped)).mode,',
+      '  readOk: files.some(f => String(f.text || "").includes("clampBps")),',
+      '}));',
+    ].join("\n")));
+    const nodeClient = writeNodeBridgeClient(dir);
+    const nodeRes = await runBridgedInterpreterProcess({
+      interpreter: "node",
+      runtimeBin: process.execPath,
+      scriptPath: nodeScript,
+      clientPath: nodeClient,
+      cwd: dir,
+      signal: new AbortController().signal,
+      socketPath: bridge.socketPath,
+      token: bridge.token,
+      storePath: join(dir, "store.json"),
+    });
+    assert.equal(nodeRes.exitCode, 0, `Node 24 ranked bridge failed: ${nodeRes.output}`);
+    const nodeOut = JSON.parse(nodeRes.output.trim().split("\n").pop());
+    assert.equal(nodeOut.mode, "ranked");
+    assert.ok(nodeOut.targets >= 1);
+    assert.ok(nodeOut.defs >= 1);
+    assert.equal(nodeOut.pipedMode, "ranked");
+    assert.ok(nodeOut.pipedDefs >= 1);
+    assert.equal(nodeOut.pipedJsonMode, "ranked");
+    assert.equal(nodeOut.readOk, true);
+
+    const pyBridgeDir = writePythonBridgeDir(dir);
+    const pyScript = join(dir, "cm-py-ranked.py");
+    writeFileSync(pyScript, [
+      'r = jeito.grep("applyDiscount", {"output": "ranked"})',
+      'r_read = jeito.read("src/orders/pricing.ts", {"full": True})',
+      'r_find = jeito.find("*.ts", {"scope": "src/orders"})',
+      'r_refs = jeito.refs("src/orders/pricing.ts::applyDiscount", {"runtimeOnly": True})',
+      '{',
+      '  "mode": r.get("mode"),',
+      '  "targets": len(r.get("targets") or []),',
+      '  "defs": len((r.get("connections") or {}).get("definitions") or []),',
+      '  "read_ok": "applyDiscount" in (r_read.get("text") or ""),',
+      '  "find_count": len(r_find.get("entries") or []),',
+      '  "refs_callers": len(((r_refs.get("callers") or {}).get("items")) or []),',
+      '}',
+    ].join("\n"));
+    const pyRes = await runBridgedInterpreterProcess({
+      interpreter: "python3",
+      runtimeBin: "python3",
+      scriptPath: pyScript,
+      pythonBridgeDir: pyBridgeDir,
+      cwd: dir,
+      signal: new AbortController().signal,
+      socketPath: bridge.socketPath,
+      token: bridge.token,
+      storePath: join(dir, "store.json"),
+    });
+    assert.equal(pyRes.exitCode, 0, `Python 3 ranked bridge failed: ${pyRes.output}`);
+    const pyOut = JSON.parse(pyRes.output.trim().split("\n").pop());
+    assert.equal(pyOut.mode, "ranked");
+    assert.ok(pyOut.targets >= 1);
+    assert.ok(pyOut.defs >= 1);
+    assert.equal(pyOut.read_ok, true);
+    assert.ok(pyOut.find_count >= 3);
+    assert.ok(pyOut.refs_callers >= 2);
   } finally {
-    if (saved === undefined) delete globalThis.grep;
-    else globalThis.grep = saved;
+    await bridge?.close?.();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -549,5 +688,431 @@ test("100x-1.8: docs_search surfaces corpus.nonDocFilesInScope and citedPathsMis
     assert.match(res.content[0].text, /\[CITED_PATHS_MISSING\].*src\/legacy\/deleted-retry\.ts/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.9 (Blockers 1A-1/1A-2): Rust Option::None never collides with Mode::None, and qualified Alpha::None never falls back to Beta::None", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-rs-enum-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "Cargo.toml"), '[package]\nname = "enum-guard"\nversion = "0.1.0"\n');
+    writeFileSync(join(dir, "src/multi.rs"), [
+      "pub enum Mode { None, Fast }",
+      "pub enum Alpha { None, One }",
+      "pub enum Beta { None, Two }",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/std_only.rs"), [
+      "pub fn std_none() -> Option<i32> {",
+      "    let a: Option<i32> = Option::None;",
+      "    let b: Option<i32> = None;",
+      "    if a.is_none() { b } else { Option::None }",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/explicit_use.rs"), [
+      "use crate::multi::Mode;",
+      "use crate::multi::Mode::None;",
+      "pub fn explicit_mode() -> Mode {",
+      "    None",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/beta_caller.rs"), [
+      "use crate::multi::Beta;",
+      "pub fn use_beta() -> Beta {",
+      "    Beta::None",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/lib.rs"), "pub mod multi;\npub mod std_only;\npub mod explicit_use;\npub mod beta_caller;\n");
+
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const refsTool = makeToolHost(registerRefsTool);
+
+    // 1A-1: Option::None and unqualified bare None must NEVER collide with Mode::None
+    const modeRes = await refsTool.execute("t-mode-none", { target: "src/multi.rs::Mode::None", cwd: dir }, undefined, undefined, { cwd: dir });
+    const modeCallers = new Set((modeRes.structuredContent.callers?.items ?? []).map(c => c.path));
+    assert.equal(modeCallers.has("src/std_only.rs"), false, `Option::None / bare None polluted Mode::None: ${JSON.stringify([...modeCallers])}`);
+
+    // 1A-2: Alpha::None has 0 callers and must NEVER fall back to unqualified None (which would match Beta::None!)
+    const alphaRes = await refsTool.execute("t-alpha-none", { target: "src/multi.rs::Alpha::None", cwd: dir }, undefined, undefined, { cwd: dir });
+    const alphaCallers = (alphaRes.structuredContent.callers?.items ?? []).map(c => c.path);
+    assert.deepEqual(alphaCallers, [], `Alpha::None must have 0 callers and never collide with Beta::None, got: ${JSON.stringify(alphaCallers)}`);
+
+    // Positive control: Beta::None still finds beta_caller.rs
+    const betaRes = await refsTool.execute("t-beta-none", { target: "src/multi.rs::Beta::None", cwd: dir }, undefined, undefined, { cwd: dir });
+    const betaCallers = new Set((betaRes.structuredContent.callers?.items ?? []).map(c => c.path));
+    assert.ok(betaCallers.has("src/beta_caller.rs"), `Beta::None should find beta_caller.rs, got: ${JSON.stringify([...betaCallers])}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.10 (Blockers 1B-1/1B-2): aliased Props imports preserve local interface Props and never scan unimported sibling CompB.tsx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-props-alias-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "props-alias", type: "module" }));
+    writeFileSync(join(dir, "src/other.ts"), "export interface Props { otherOnly: boolean; }\n");
+    writeFileSync(join(dir, "src/shared.ts"), "export interface SharedProps { sharedLabel: string; }\n");
+    writeFileSync(join(dir, "src/CompC.tsx"), [
+      'import type { Props as OtherProps } from "./other";',
+      "",
+      "interface Props {",
+      "  localTitle: string;",
+      "}",
+      "",
+      "export function CompC(props: Props, _aux?: OtherProps) {",
+      "  return props.localTitle;",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/CompA.tsx"), [
+      'import type { SharedProps as Props } from "./shared";',
+      "",
+      "export function CompA(props: Props) {",
+      "  return props.sharedLabel;",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/CompB.tsx"), [
+      "export interface Props {",
+      "  siblingTrapField: number;",
+      "}",
+      "export function CompB(props: Props) {",
+      "  return props.siblingTrapField;",
+      "}",
+      "",
+    ].join("\n"));
+
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const refsTool = makeToolHost(registerRefsTool);
+    const readTool = makeToolHost(registerReadTool);
+
+    // 1B-1: CompC imports `Props as OtherProps` — local `interface Props` must still win!
+    const compCRefs = await refsTool.execute("t-compc-refs", { target: "src/CompC.tsx::CompC", cwd: dir }, undefined, undefined, { cwd: dir });
+    const compCTypes = compCRefs.structuredContent.neighborhood?.types ?? [];
+    assert.ok(
+      compCTypes.some(t => t.symbol === "Props" && t.path === "src/CompC.tsx"),
+      `CompC.tsx local interface Props must win over aliased import Props as OtherProps: ${JSON.stringify(compCTypes)}`,
+    );
+    assert.equal(
+      compCTypes.some(t => t.symbol === "Props" && t.path.endsWith("other.ts")),
+      false,
+      `other.ts::Props must not shadow CompC.tsx::Props: ${JSON.stringify(compCTypes)}`,
+    );
+
+    // 1B-2: CompA imports `SharedProps as Props` — neither read() footer nor refs() may include unimported sibling CompB.tsx!
+    const compARead = await readTool.execute("t-compa-read", { path: "src/CompA.tsx::CompA", cwd: dir }, undefined, undefined, { cwd: dir });
+    const compAReadText = compARead.content[0].text;
+    assert.equal(compAReadText.includes("CompB.tsx"), false, `read(CompA::CompA) must NEVER scan unimported sibling CompB.tsx:\n${compAReadText}`);
+    assert.ok(compAReadText.includes("shared.ts"), `read(CompA::CompA) should resolve SharedProps from shared.ts:\n${compAReadText}`);
+
+    const compARefs = await refsTool.execute("t-compa-refs", { target: "src/CompA.tsx::CompA", cwd: dir }, undefined, undefined, { cwd: dir });
+    const compATypes = compARefs.structuredContent.neighborhood?.types ?? [];
+    assert.equal(compATypes.some(t => t.path.includes("CompB.tsx")), false, `refs(CompA::CompA) must NEVER include CompB.tsx: ${JSON.stringify(compATypes)}`);
+    assert.ok(compATypes.some(t => t.path.endsWith("shared.ts") && t.symbol === "SharedProps"), `refs(CompA::CompA) should resolve shared.ts::SharedProps: ${JSON.stringify(compATypes)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.11 (Blocker 1C): package.json #imports enforces ./ prefix, rejects .. traversal, and enforces pkg_canon containment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-subpath-"));
+  try {
+    mkdirSync(join(dir, "packages/app/src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "root-mono", private: true, workspaces: ["packages/*"] }));
+    writeFileSync(join(dir, "secret.ts"), "export const SECRET = 'top-secret';\n");
+    writeFileSync(join(dir, "packages/app/src/ok.ts"), "export const OK = 'safe';\n");
+    symlinkSync(join(dir, "secret.ts"), join(dir, "packages/app/src/escaped-link.ts"));
+    writeFileSync(join(dir, "packages/app/package.json"), JSON.stringify({
+      name: "@mono/app",
+      imports: {
+        "#ok": "./src/ok.ts",
+        "#escape": "../../secret.ts",
+        "#bare": "src/ok.ts",
+        "#wild/*": "./src/*",
+        "#symlink": "./src/escaped-link.ts",
+      },
+    }));
+    writeFileSync(join(dir, "packages/app/src/consumer.ts"), [
+      'import { OK } from "#ok";',
+      'import { SECRET as S1 } from "#escape";',
+      'import { OK as BARE } from "#bare";',
+      'import { SECRET as S2 } from "#wild/../../secret";',
+      'import { SECRET as S3 } from "#symlink";',
+      "export const out = [OK, S1, BARE, S2, S3];",
+      "",
+    ].join("\n"));
+
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const refsTool = makeToolHost(registerRefsTool);
+    const res = await refsTool.execute("t-subpath-sec", { target: "packages/app/src/consumer.ts", cwd: dir }, undefined, undefined, { cwd: dir });
+    const impPaths = new Set((res.structuredContent.imports?.items ?? []).map(i => i.path));
+    assert.ok(impPaths.has("packages/app/src/ok.ts"), `valid #ok must resolve: ${JSON.stringify([...impPaths])}`);
+    assert.equal(impPaths.has("secret.ts"), false, `forbidden #escape / #wild/../../secret / #symlink must NEVER resolve outside pkg_canon: ${JSON.stringify([...impPaths])}`);
+    // Verify #bare did NOT resolve either by checking a consumer with ONLY #bare
+    writeFileSync(join(dir, "packages/app/src/bare_only.ts"), 'import { OK } from "#bare";\nexport const x = OK;\n');
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const bareRes = await refsTool.execute("t-subpath-bare", { target: "packages/app/src/bare_only.ts", cwd: dir }, undefined, undefined, { cwd: dir });
+    assert.deepEqual(bareRes.structuredContent.imports?.items ?? [], [], `non-./ target #bare must not resolve as local file`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.12 (Blockers 3A/3B/3C): REPLACE MATCH handles trailing space line, +NEW then blank then ' ' context, and +hdr then blank then -old", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-patch-3abc-"));
+  try {
+    const filePath = join(dir, "target.ts");
+    writeFileSync(filePath, [
+      "export function first() {",
+      "  return 1;",
+      "}",
+      "export function second() {",
+      "  return 2;",
+      "}",
+      "",
+    ].join("\n"));
+
+    // 3A: Trailing whitespace-only ' ' line before next REPLACE MATCH: or EOF is discarded
+    const p3a = parsePatch([
+      "[target.ts#12345678]",
+      "REPLACE MATCH:",
+      "-  return 1;",
+      "+  return 10;",
+      " ",
+      "REPLACE MATCH:",
+      "-  return 2;",
+      "+  return 20;",
+      "   ",
+    ].join("\n"));
+    assert.equal(p3a.failures.length, 0);
+    assert.deepEqual(p3a.sections[0].hunks[0].oldLines, ["  return 1;"]);
+    assert.deepEqual(p3a.sections[0].hunks[0].body, ["  return 10;"]);
+    assert.deepEqual(p3a.sections[0].hunks[1].oldLines, ["  return 2;"]);
+    assert.deepEqual(p3a.sections[0].hunks[1].body, ["  return 20;"]);
+
+    // 3B: prevKind === '+' && nextKind === ' ' pushes blank ONLY to newRows
+    const p3b = parsePatch([
+      "[target.ts#12345678]",
+      "REPLACE MATCH:",
+      " export function first() {",
+      "-  return 1;",
+      "+  const x = 1;",
+      "+  return x;",
+      "",
+      " }",
+    ].join("\n"));
+    assert.equal(p3b.failures.length, 0);
+    assert.deepEqual(p3b.sections[0].hunks[0].oldLines, ["export function first() {", "  return 1;", "}"]);
+    assert.deepEqual(p3b.sections[0].hunks[0].body, ["export function first() {", "  const x = 1;", "  return x;", "", "}"]);
+
+    // 3C: prevKind === '+' && nextKind === '-' (+hdr\n\n-old) pushes blank ONLY to newRows (no phantom leading "" in oldRows!)
+    const p3c = parsePatch([
+      "[target.ts#12345678]",
+      "REPLACE MATCH:",
+      '+import { tag } from "./tag";',
+      "",
+      "-export function first() {",
+      "+export function first() { // tagged",
+    ].join("\n"));
+    assert.equal(p3c.failures.length, 0);
+    assert.deepEqual(p3c.sections[0].hunks[0].oldLines, ["export function first() {"]);
+    assert.deepEqual(p3c.sections[0].hunks[0].body, ['import { tag } from "./tag";', "", "export function first() { // tagged"]);
+
+    // Real L3 disk execution of all 3 patterns in one atomic edit call!
+    const readRes = await renderRead({ cwd: dir, path: "target.ts:full" });
+    const editTool = makeToolHost(registerEditTool);
+    const editRes = await editTool.execute("t-edit-3abc", {
+      cwd: dir,
+      input: [
+        `[target.ts#${readRes.tag}]`,
+        "REPLACE MATCH:",
+        '+import { tag } from "./tag";',
+        "",
+        "-export function first() {",
+        "+export function first() {",
+        " ",
+        "REPLACE MATCH:",
+        " export function second() {",
+        "-  return 2;",
+        "+  const y = 20;",
+        "+  return y;",
+        "",
+        " }",
+        " ",
+      ].join("\n"),
+    }, undefined, undefined, { cwd: dir });
+    assert.equal(editRes.structuredContent.ok, true, `real L3 edit failed: ${JSON.stringify(editRes.structuredContent)}`);
+    const updated = readFileSync(filePath, "utf8");
+    assert.ok(updated.startsWith('import { tag } from "./tag";\n\nexport function first() {'));
+    assert.ok(updated.includes("  const y = 20;\n  return y;\n\n}"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.13 (Blockers 4A/4B/4C): Python compile SyntaxError & __future__ flags, Node .cts export enum loader, and QuickJS TS enum/param-props", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-runtimes-"));
+  try {
+    // 4A: Python compile-time SyntaxError (yield / await / misplaced __future__) never leaks _jeito_runner.py, and __future__ flags inherit into last expr
+    const pyBridgeDir = writePythonBridgeDir(dir);
+    for (const [name, src] of [
+      ["yield_err.py", "yield 1\n"],
+      ["await_err.py", "await foo()\n"],
+      ["future_err.py", "x = 1\nfrom __future__ import annotations\n"],
+    ]) {
+      const sp = join(dir, name);
+      writeFileSync(sp, src);
+      const r = await runBridgedInterpreterProcess({
+        interpreter: "python3",
+        runtimeBin: "python3",
+        scriptPath: sp,
+        pythonBridgeDir: pyBridgeDir,
+        cwd: dir,
+        signal: new AbortController().signal,
+        socketPath: join(dir, "unused.sock"),
+        token: "tok",
+        storePath: join(dir, "store.json"),
+      });
+      assert.notEqual(r.exitCode, 0, `${name} should fail`);
+      assert.match(r.output, /SyntaxError/, `${name} should report SyntaxError:\n${r.output}`);
+      assert.equal(r.output.includes("_jeito_runner.py"), false, `${name} must NOT leak _jeito_runner.py:\n${r.output}`);
+    }
+
+    const futureOk = join(dir, "future_ok.py");
+    writeFileSync(futureOk, [
+      "from __future__ import annotations",
+      "import __future__",
+      "bool((lambda: None).__code__.co_flags & __future__.annotations.compiler_flag)",
+      "",
+    ].join("\n"));
+    const futRes = await runBridgedInterpreterProcess({
+      interpreter: "python3",
+      runtimeBin: "python3",
+      scriptPath: futureOk,
+      pythonBridgeDir: pyBridgeDir,
+      cwd: dir,
+      signal: new AbortController().signal,
+      socketPath: join(dir, "unused.sock"),
+      token: "tok",
+      storePath: join(dir, "store.json"),
+    });
+    assert.equal(futRes.exitCode, 0, `future_ok failed: ${futRes.output}`);
+    assert.equal(futRes.output.trim(), "true", `expr_tree must inherit __future__ annotations flag, got: ${futRes.output}`);
+
+    // 4B: Node 24 resilient loader handles .cts with `export enum` cleanly
+    writeFileSync(join(dir, "status.cts"), [
+      "export enum Status { Active = 9, Idle = 2 }",
+      "export class Box {",
+      "  constructor(private readonly n: number, public readonly st: Status) {}",
+      "  score() { return this.n * this.st; }",
+      "}",
+      "",
+    ].join("\n"));
+    const ctsScript = join(dir, "use-cts.mjs");
+    writeFileSync(ctsScript, prepareNodeSource([
+      'import { Box, Status } from "./status.cts";',
+      "const b = new Box(4, Status.Active);",
+      'console.log(JSON.stringify({ score: b.score(), st: b.st }));',
+    ].join("\n")));
+    const nodeClient = writeNodeBridgeClient(dir);
+    const ctsRes = await runBridgedInterpreterProcess({
+      interpreter: "node",
+      runtimeBin: process.execPath,
+      scriptPath: ctsScript,
+      clientPath: nodeClient,
+      cwd: dir,
+      signal: new AbortController().signal,
+      socketPath: join(dir, "unused.sock"),
+      token: "tok",
+      storePath: join(dir, "store.json"),
+    });
+    assert.equal(ctsRes.exitCode, 0, `.cts export enum load failed: ${ctsRes.output}`);
+    assert.match(ctsRes.output, /\{"score":36,"st":9\}/);
+
+    // 4C: QuickJS TS transform fallback handles `enum` + constructor parameter properties
+    const tsCode = [
+      "enum Mode { Fast = 3, Safe = 5 }",
+      "class QuickBox {",
+      "  constructor(private readonly x: number, public readonly m: Mode) {}",
+      "  calc(): number { return this.x * this.m; }",
+      "}",
+      "return new QuickBox(5, Mode.Fast).calc();",
+    ].join("\n");
+    const transformed = stripQuickJsTypeScript(tsCode);
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const val = await new AsyncFunction(transformed)();
+    assert.equal(val, 15);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.14 (Blockers 5A/5B): docs_search rejects non-workspace citations & symlink escapes, and grep hub cue locks onto real def owner", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-5ab-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "piece-100x1-outside-"));
+  try {
+    // 5A: docs_search citedPathsMissing precision + realpath containment
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(outsideDir, "outside.ts"), "export const OUTSIDE = 1;\n");
+    writeFileSync(join(dir, "src/exists.ts"), "export const OK = true;\n");
+    symlinkSync(join(outsideDir, "outside.ts"), join(dir, "src/escaped-link.ts"));
+    writeFileSync(join(dir, "docs/guide.md"), [
+      "# Deployment Guide",
+      "Existing file: `src/exists.ts`",
+      "Real missing file: `src/missing-real.ts`",
+      "Symlink escape: `src/escaped-link.ts`",
+      "Flags: `--config=config/app.yaml`, `-f/tmp/out.json`",
+      "Traversal: `../outside/outside.ts`, `src/../../etc/hosts.conf`",
+      "Scoped pkg: `@acme/sdk/client.ts`",
+      "Node modules: `packages/web/node_modules/pkg/index.js`",
+      "Domains: `github.com/org/repo/README.md`, `docs.example.io/api/spec.yaml`",
+      "",
+    ].join("\n"));
+
+    const docsTool = makeToolHost(registerDocsSearchTool);
+    const docsRes = await docsTool.execute("t-docs-5a", { query: "Deployment Guide", scope: "docs", cwd: dir }, undefined, undefined, { cwd: dir });
+    const missing = docsRes.structuredContent.citedPathsMissing ?? [];
+    assert.ok(missing.includes("src/missing-real.ts"), `real missing path must be flagged: ${JSON.stringify(missing)}`);
+    assert.ok(missing.includes("src/escaped-link.ts"), `symlink escaping workspace must not pass containment: ${JSON.stringify(missing)}`);
+    assert.equal(missing.includes("src/exists.ts"), false, `existing file must not be flagged: ${JSON.stringify(missing)}`);
+    for (const bad of [
+      "--config=config/app.yaml",
+      "-f/tmp/out.json",
+      "../outside/outside.ts",
+      "src/../../etc/hosts.conf",
+      "@acme/sdk/client.ts",
+      "packages/web/node_modules/pkg/index.js",
+      "github.com/org/repo/README.md",
+      "docs.example.io/api/spec.yaml",
+    ]) {
+      assert.equal(missing.includes(bad), false, `false-positive citation '${bad}' must be rejected: ${JSON.stringify(missing)}`);
+    }
+
+    // 5B: grep hub cue locks onto real def owner `src/z_hub.ts` even when 5 earlier caller files have `export const v = () => computeHub(...)`!
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "hub-owner-test", type: "module" }));
+    writeFileSync(join(dir, "src/z_hub.ts"), "export function computeHub(n: number) { return n * 2; }\n");
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(join(dir, `src/a_caller${i}.ts`), `import { computeHub } from "./z_hub.ts";\nexport const call${i} = () => computeHub(${i});\n`);
+    }
+    // Add a barrel re-export caller missed by literal grep so `hasUnshownFanOut` triggers the hub cue!
+    writeFileSync(join(dir, "src/barrel.ts"), 'export { computeHub as runHub } from "./z_hub.ts";\n');
+    writeFileSync(join(dir, "src/via_barrel.ts"), 'import { runHub } from "./barrel.ts";\nexport const viaBarrel = () => runHub(9);\n');
+    for (let i = 1; i <= 16; i++) {
+      writeFileSync(join(dir, `src/pad${i}.ts`), `export const pad${i} = ${i};\n`);
+    }
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const grepTool = makeToolHost(registerGrepTool);
+    const grepRes = await grepTool.execute("t-grep-5b", { pattern: "computeHub", cwd: dir }, undefined, undefined, { cwd: dir });
+    const grepText = grepRes.content[0].text;
+    assert.match(grepText, /\[Graph: \d+ callers.*-> refs\("src\/z_hub\.ts::computeHub"\)\]/, `hub cue must lock onto src/z_hub.ts::computeHub, got:\n${grepText}`);
+    assert.equal(grepText.includes('refs("src/a_caller'), false, `hub cue must NEVER attribute to caller file:\n${grepText}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
   }
 });

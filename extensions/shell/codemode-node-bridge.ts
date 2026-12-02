@@ -2175,20 +2175,40 @@ if (SOCK && TOKEN) {
     return v === undefined || v === null ? [] : [v];
   };
   const _kf = (k) => typeof k === "function" ? k : (x => x && typeof x === "object" ? x[k] : undefined);
+  const _fwdMeta = (src, dst) => {
+    if (!src || typeof src !== "object" || !Array.isArray(dst)) return dst;
+    const ks = ["mode", "connections", "groups", "conceptLeads", "hubs", "complete", "textFilesComplete", "totalMatches", "ok", "status", "syntax", "cursor", "partialReason", "skipped", "text", "error"];
+    let copied = false;
+    for (const k of ks) {
+      if (k in src && !(k in dst)) {
+        try { Object.defineProperty(dst, k, { value: src[k], enumerable: false, configurable: true, writable: true }); copied = true; } catch {}
+      }
+    }
+    const isRanked = src.mode === "ranked";
+    if (copied || isRanked || ("targets" in src) || ("matches" in src)) {
+      try { Object.defineProperty(dst, "targets", { value: isRanked ? dst : src.targets, enumerable: false, configurable: true, writable: true }); } catch {}
+      try { Object.defineProperty(dst, "matches", { value: isRanked ? (src.matches ?? []) : dst, enumerable: false, configurable: true, writable: true }); } catch {}
+    }
+    if (isRanked && typeof src.toJSON === "function") {
+      const origJson = src.toJSON();
+      try { Object.defineProperty(dst, "toJSON", { value: () => ({ ...(origJson && typeof origJson === "object" ? origJson : {}), mode: "ranked", targets: Array.from(dst) }), enumerable: false, configurable: true, writable: true }); } catch {}
+    }
+    return dst;
+  };
   class _Pipe {
     constructor(p) { this._p = Promise.resolve(p); }
     then(f, r) { return this._p.then(f, r); }
     catch(r) { return this._p.catch(r); }
     finally(f) { return this._p.finally(f); }
-    filter(fn) { return new _Pipe(this._p.then(v => _asArr(v).filter(fn))); }
+    filter(fn) { return new _Pipe(this._p.then(v => _fwdMeta(v, _asArr(v).filter(fn)))); }
     map(fn) { return new _Pipe(this._p.then(v => _asArr(v).map(fn))); }
     flatMap(fn) { return new _Pipe(this._p.then(v => _asArr(v).flatMap(fn))); }
-    take(n) { const lim = Math.max(0, Math.floor(Number(n) || 0)); return new _Pipe(this._p.then(v => _asArr(v).slice(0, lim))); }
+    take(n) { const lim = Math.max(0, Math.floor(Number(n) || 0)); return new _Pipe(this._p.then(v => _fwdMeta(v, _asArr(v).slice(0, lim)))); }
     pick(...keys) { const ks = keys.flat(); return new _Pipe(this._p.then(v => _asArr(v).map(it => { if (!it || typeof it !== "object") return it; const o = {}; for (const k of ks) if (k in it) o[k] = it[k]; return o; }))); }
     count() { return new _Pipe(this._p.then(v => _asArr(v).length)); }
     groupBy(keyOrFn) { const fn = _kf(keyOrFn); return new _Pipe(this._p.then(v => { const map = new Map(); for (const it of _asArr(v)) { const k = fn(it); let g = map.get(k); if (!g) { g = { key: k, count: 0, items: [] }; map.set(k, g); } g.items.push(it); g.count = g.items.length; } return Array.from(map.values()); })); }
     sortBy(keyOrFn, dir = "asc") { const fn = _kf(keyOrFn); const desc = dir === "desc" || dir === -1; return new _Pipe(this._p.then(v => { const arr = [..._asArr(v)]; arr.sort((a, b) => { const av = fn(a), bv = fn(b); if (av === bv) return 0; if (av === undefined || av === null) return 1; if (bv === undefined || bv === null) return -1; const cmp = (typeof av === "number" && typeof bv === "number") ? av - bv : String(av) < String(bv) ? -1 : String(av) > String(bv) ? 1 : 0; return desc ? -cmp : cmp; }); return arr; })); }
-    read(opts) { return new _Pipe(this._p.then(async v => { const paths = [], seen = new Set(); for (const it of _asArr(v)) { const p = typeof it === "string" ? it : (typeof it?.path === "string" ? it.path : typeof it?.key === "string" ? it.key : ""); if (p && !seen.has(p)) { seen.add(p); paths.push(p); } } return _wrapReadArr(await _pMap(paths, p => tools.read({ path: p, ...(opts && typeof opts === "object" ? opts : {}) }), 8)); })); }
+    read(opts) { return new _Pipe(this._p.then(async v => { const paths = [], seen = new Set(); for (const it of _asArr(v)) { const p = typeof it === "string" ? it : (typeof it?.path === "string" ? it.path : typeof it?.target === "string" ? it.target.split("::")[0] : typeof it?.key === "string" ? it.key : ""); if (p && !seen.has(p)) { seen.add(p); paths.push(p); } } return _wrapReadArr(await _pMap(paths, p => tools.read({ path: p, ...(opts && typeof opts === "object" ? opts : {}) }), 8)); })); }
     s1Filter(criterion, opts) { return new _Pipe(this._p.then(v => globalThis.s1.filter(_asArr(v), criterion, opts))); }
     s1Rank(criterion, topK, opts) { const o = typeof topK === "number" ? { ...(opts && typeof opts === "object" ? opts : {}), topK } : (topK && typeof topK === "object" ? topK : opts); return new _Pipe(this._p.then(v => globalThis.s1.rank(_asArr(v), criterion, o))); }
   }
@@ -2657,28 +2677,64 @@ def load(key, default=None):
     return obj.get(str(key), default)
 
 
-def read(path, **kwargs):
+def _merge_opts(opts, kwargs):
+    merged = dict(opts) if isinstance(opts, dict) else {}
+    merged.update(kwargs)
+    return merged
+
+
+def read(path, opts=None, **kwargs):
+    extra = _merge_opts(opts, kwargs)
+    if isinstance(path, dict):
+        return _call_tool("read", {**path, **extra})
     if isinstance(path, (list, tuple)):
-        return _call_tool("read", {"paths": [str(p) for p in path], **kwargs})
-    return _call_tool("read", {"path": str(path), **kwargs})
+        return _call_tool("read", {"paths": [str(p) for p in path], **extra})
+    return _call_tool("read", {"path": str(path), **extra})
 
 
-def grep(pattern, **kwargs):
-    return _rpc("tool", "grep", {"pattern": str(pattern), **kwargs})
+def grep(pattern, opts=None, **kwargs):
+    extra = _merge_opts(opts if isinstance(opts, dict) else None, kwargs)
+    if isinstance(opts, str):
+        extra.setdefault("paths", [opts])
+    elif isinstance(opts, (list, tuple)):
+        extra.setdefault("paths", [str(p) for p in opts])
+    if isinstance(pattern, dict):
+        payload = {**pattern, **extra}
+    else:
+        payload = {"pattern": str(pattern), **extra}
+    return _rpc("tool", "grep", payload)
 
 
-def refs(target, **kwargs):
-    return _rpc("tool", "refs", {"target": str(target), **kwargs})
+def refs(target, opts=None, **kwargs):
+    extra = _merge_opts(opts, kwargs)
+    if isinstance(target, dict):
+        payload = {**target, **extra}
+    else:
+        payload = {"target": str(target), **extra}
+    return _rpc("tool", "refs", payload)
 
 
-def find(pattern, **kwargs):
-    return _rpc("tool", "find", {"pattern": str(pattern), **kwargs})
+def find(pattern, opts=None, **kwargs):
+    extra = _merge_opts(opts if isinstance(opts, dict) else None, kwargs)
+    if isinstance(opts, str):
+        extra.setdefault("scope", opts)
+    if isinstance(pattern, dict):
+        payload = {**pattern, **extra}
+    elif isinstance(pattern, (list, tuple)):
+        payload = {"patterns": [str(p) for p in pattern], **extra}
+    else:
+        payload = {"pattern": str(pattern), **extra}
+    return _rpc("tool", "find", payload)
 
 
-def ls(path=None, **kwargs):
-    args = dict(kwargs)
-    if path is not None:
-        args["path"] = str(path)
+def ls(path=None, opts=None, **kwargs):
+    extra = _merge_opts(opts, kwargs)
+    if isinstance(path, dict):
+        args = {**path, **extra}
+    else:
+        args = dict(extra)
+        if path is not None:
+            args["path"] = str(path)
     return _rpc("tool", "ls", args)
 
 
@@ -3680,9 +3736,16 @@ export function writePythonBridgeDir(dir: string): string {
     join(pyDir, "_jeito_runner.py"),
     [
       "import ast as _ast",
+      "import __future__ as _future",
       "import json as _json",
       "import sys as _sys",
       "import traceback as _tb",
+      "",
+      "_FUTURE_MASK = 0",
+      "for _fname in getattr(_future, 'all_feature_names', ()):",
+      "    _feat = getattr(_future, _fname, None)",
+      "    if _feat is not None and hasattr(_feat, 'compiler_flag'):",
+      "        _FUTURE_MASK |= _feat.compiler_flag",
       "",
       "def _jeito_is_void_call(node, _ast=_ast):",
       "    if not isinstance(node, _ast.Call):",
@@ -3694,7 +3757,7 @@ export function writePythonBridgeDir(dir: string): string {
       "        return True",
       "    return False",
       "",
-      "def _jeito_run_script(_ast=_ast, _json=_json, _sys=_sys, _tb=_tb, _is_void=_jeito_is_void_call):",
+      "def _jeito_run_script(_ast=_ast, _json=_json, _sys=_sys, _tb=_tb, _future_mask=_FUTURE_MASK, _is_void=_jeito_is_void_call):",
       "    if len(_sys.argv) < 2:",
       "        return",
       "    script_path = _sys.argv[1]",
@@ -3710,17 +3773,20 @@ export function writePythonBridgeDir(dir: string): string {
       "    ns['__name__'] = '__main__'",
       "    try:",
       "        tree = _ast.parse(src, filename=script_path, mode='exec')",
+      "        last_expr_tree = None",
+      "        if tree.body and isinstance(tree.body[-1], _ast.Expr) and not _is_void(tree.body[-1].value):",
+      "            last_stmt = tree.body.pop()",
+      "            last_expr_tree = _ast.Expression(body=last_stmt.value)",
+      "            _ast.copy_location(last_expr_tree, last_stmt)",
+      "            _ast.fix_missing_locations(last_expr_tree)",
+      "        prefix_code = compile(tree, script_path, 'exec', flags=0, dont_inherit=True)",
+      "        last_expr_code = None",
+      "        if last_expr_tree is not None:",
+      "            future_flags = prefix_code.co_flags & _future_mask",
+      "            last_expr_code = compile(last_expr_tree, script_path, 'eval', flags=future_flags, dont_inherit=True)",
       "    except SyntaxError as exc:",
       "        _tb.print_exception(type(exc), exc, None)",
       "        _sys.exit(1)",
-      "    last_expr_code = None",
-      "    if tree.body and isinstance(tree.body[-1], _ast.Expr) and not _is_void(tree.body[-1].value):",
-      "        last_stmt = tree.body.pop()",
-      "        expr_tree = _ast.Expression(body=last_stmt.value)",
-      "        _ast.copy_location(expr_tree, last_stmt)",
-      "        _ast.fix_missing_locations(expr_tree)",
-      "        last_expr_code = compile(expr_tree, script_path, 'eval')",
-      "    prefix_code = compile(tree, script_path, 'exec')",
       "    try:",
       "        exec(prefix_code, ns, ns)",
       "        if last_expr_code is not None:",

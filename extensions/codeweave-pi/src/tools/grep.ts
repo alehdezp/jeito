@@ -28,7 +28,7 @@ import { blendPositionAwareRrf, computePositionAwareRrf, ensureDocsSchema, forma
 import { projectNavigationCodeS1CacheDbPath, projectNavigationGraphDbPath } from "../core/navigation-config.ts";
 import { structuredMatchContext } from "../core/structured-match-context.ts";
 import { planSourceReference } from "../core/source-selector.ts";
-import { extractGrepMatches, GREP_OUTPUT_SCHEMA, recordLastStructuredResult, structuredGrepError, structuredGrepMatches, structuredGrepRanked, validationIssue, type GrepConceptLead, type GrepConnections, type GrepFileMeta } from "../core/structured-output.ts";
+import { extractGrepMatches, GREP_OUTPUT_SCHEMA, recordLastStructuredResult, structuredGrepError, structuredGrepMatches, structuredGrepRanked, validationIssue, type GrepConceptLead, type GrepConnections, type GrepFileMeta, type GrepRankedTarget } from "../core/structured-output.ts";
 import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
 import { normalizeGrepArgs } from "../core/intent-normalizer.ts";
 import { evaluateExpectation } from "../core/expect-check.ts";
@@ -862,6 +862,8 @@ export function registerGrepTool(
         let resolvedConnections: GrepConnections | undefined;
         let appliedConnections: GrepConnections | undefined;
         let latestFileMeta: Map<string, GrepFileMeta> | undefined;
+        let latestRankedTargets: GrepRankedTarget[] | undefined;
+        let latestSourceRoot = root;
         const finish = async (output: NativeOutput, preparedUnavailable = false) => {
           const admittedOutput = output;
           if (route === "matches" && !explicitWebCacheTarget) {
@@ -886,6 +888,7 @@ export function registerGrepTool(
           }
           // Preview proof/footer first: an oversized attempt earns no source authority.
           const sourceRoot = output.sourceRoot ?? root;
+          latestSourceRoot = sourceRoot;
           const evidence = nativeSourceEvidence(output.structured, { capability: "grep", backend: "pi-nav", route });
           const effectiveCwd = typeof params.cwd === "string" && params.cwd.trim()
             ? resolve(ctx.cwd, expandTilde(params.cwd.trim()))
@@ -975,6 +978,7 @@ export function registerGrepTool(
             if (compactRanked) {
               baseText = compactRanked.text;
               compactRankedCredits.push(...compactRanked.credits);
+              latestRankedTargets = compactRanked.targets;
               usedCompactRanked = true;
             }
           }
@@ -1138,7 +1142,7 @@ export function registerGrepTool(
             }
           }
           if (
-            route === "matches"
+            (route === "matches" || route === "ranked")
             && !explicitFilesOnly
             && !continuation
             && returned > 0
@@ -1518,7 +1522,13 @@ export function registerGrepTool(
               const defCandidates: string[] = [];
               const fallbackCandidates: string[] = [];
               const isTestFile = (p: string) => /(?:^|\/)(?:__tests__|tests?|spec)\/|(?:\.|_)(?:test|spec)\.[^.]+$|_test\.go$/i.test(p);
-              const defLineRe = new RegExp(`\\b(?:export|function|class|interface|type|struct|trait|enum|fn|def|func|const|let|var)\\b[^\\n]*\\b${authoredPattern}\\b`);
+              const escPat = authoredPattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const defLineRe = new RegExp(
+                `(?:^|[;{\\s])(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:async\\s+)?(?:pub(?:\\([^)]*\\))?\\s+)?(?:`
+                + `(?:function\\s*\\*?|class|interface|type|struct|trait|enum|fn|def|func)\\s+${escPat}\\b`
+                + `|(?:const|let|var)\\s+${escPat}\\b\\s*(?::[^=]+)?=\\s*(?:async\\s*)?(?:\\(|function\\b)`
+                + `)`,
+              );
               for (const g of groups) {
                 if (typeof g.path !== "string") continue;
                 const rel = compactGrepPath(g.path, sourceRoot);
@@ -1532,13 +1542,14 @@ export function registerGrepTool(
                 if (hasDefLine && !defCandidates.includes(rel)) defCandidates.push(rel);
                 else if (!fallbackCandidates.includes(rel)) fallbackCandidates.push(rel);
               }
-              const probeFiles = [...defCandidates, ...fallbackCandidates].slice(0, 2);
+              const probeFiles = [...defCandidates, ...fallbackCandidates].slice(0, 6);
               const runtimeCallers: Array<{ path: string; line: number; edgeKind: string; missed: boolean }> = [];
               const seenCallerKeys = new Set<string>();
               const implList: Array<{ path: string; symbol: string; line: number }> = [];
               const seenImplKeys = new Set<string>();
               let totalGraphCallers = 0;
               let primaryHubRel: string | undefined;
+              let bestCallers = 0;
               for (const probeRel of probeFiles) {
                 const budget = Math.min(120, remainingBudget());
                 if (budget <= 20) break;
@@ -1558,16 +1569,14 @@ export function registerGrepTool(
                   signal,
                 });
                 if (!gRes?.ready || !gRes.found) continue;
-                if (!primaryHubRel) primaryHubRel = probeRel;
-                if (typeof gRes.totalCallers === "number" && gRes.totalCallers > totalGraphCallers) {
-                  totalGraphCallers = gRes.totalCallers;
-                }
+                let fileProdCallers = 0;
                 for (const c of (gRes.callers ?? [])) {
                   if (!c.path || c.path === probeRel) continue;
                   const ek = String(c.edgeKind ?? "calls");
                   if (ek === "type_import" || ek === "type_reexport" || ek === "type_ref") continue;
                   if (c.role && c.role !== "prod") continue;
                   if (isTestFile(c.path)) continue;
+                  fileProdCallers++;
                   const cKey = `${c.path}:${c.line}`;
                   if (seenCallerKeys.has(cKey)) continue;
                   seenCallerKeys.add(cKey);
@@ -1578,13 +1587,28 @@ export function registerGrepTool(
                     missed: !matchedRelPaths.has(c.path),
                   });
                 }
+                const fileEffectiveCallers = fileProdCallers > 0
+                  ? Math.max(fileProdCallers, typeof gRes.totalCallers === "number" ? gRes.totalCallers : 0)
+                  : 0;
+                if (fileEffectiveCallers > bestCallers) {
+                  bestCallers = fileEffectiveCallers;
+                  primaryHubRel = probeRel;
+                }
+                if (fileEffectiveCallers > totalGraphCallers) {
+                  totalGraphCallers = fileEffectiveCallers;
+                }
+                let fileImpls = 0;
                 for (const imp of (gRes.implements ?? [])) {
                   if (!imp.path) continue;
+                  fileImpls++;
                   const sym = String(imp.symbol ?? "").trim();
                   const iKey = `${imp.path}:${sym}:${imp.line ?? 0}`;
                   if (seenImplKeys.has(iKey)) continue;
                   seenImplKeys.add(iKey);
                   implList.push({ path: imp.path, symbol: sym, line: Number(imp.line ?? 0) });
+                }
+                if (!primaryHubRel && fileImpls >= 2) {
+                  primaryHubRel = probeRel;
                 }
               }
               runtimeCallers.sort((a, b) =>
@@ -2040,7 +2064,17 @@ export function registerGrepTool(
               nativeTotal: total,
               effectiveSyntax: inferredMatchSyntax,
             })
-            : structuredGrepRanked({ status, complete, text: finalText, cursor });
+            : structuredGrepRanked({
+              status,
+              complete,
+              text: finalText,
+              nativeData,
+              rankedTargets: latestRankedTargets,
+              connections: appliedConnections,
+              conceptLeads: appliedConceptLeads,
+              root: latestSourceRoot,
+              cursor,
+            });
         }
         const expectExpr = typeof params?.expect === "string" && params.expect.trim() ? params.expect.trim() : undefined;
         let finalResultObj = fitted.result;
@@ -3852,6 +3886,7 @@ async function buildCompactRankedNeighborhood(args: {
 }): Promise<{
   text: string;
   credits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }>;
+  targets: GrepRankedTarget[];
 } | undefined> {
   const rawMatches = nativeRecords(args.structured?.data?.matches);
   if (rawMatches.length === 0) return undefined;
@@ -4268,6 +4303,14 @@ async function buildCompactRankedNeighborhood(args: {
   return {
     text: blocks.join("\n\n"),
     credits: [...creditMap.values()],
+    targets: selected.map((cand): GrepRankedTarget => ({
+      path: cand.relPath,
+      line: cand.start,
+      ...(cand.end >= cand.start ? { endLine: cand.end } : {}),
+      ...(cand.symbol ? { symbol: cand.symbol } : {}),
+      ...(cand.kind ? { kind: cand.kind } : {}),
+      ...(cand.excerpt ? { preview: cand.excerpt.split("\n")[0]!.slice(0, 180) } : {}),
+    })),
   };
 }
 

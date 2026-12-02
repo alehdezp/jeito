@@ -2944,16 +2944,17 @@ export const CODEMODE_PRELUDE =
   `const _pMap=async(xs,fn,lim=8)=>{const arr=Array.from(xs??[]);if(!arr.length)return[];const out=new Array(arr.length);let next=0;const n=Math.min(lim,arr.length);await Promise.all(Array.from({length:n},async()=>{while(next<arr.length){const i=next++;out[i]=await fn(arr[i],i);}}));return out;};` +
   `const _asArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==="object"){if(Array.isArray(v.matches))return v.matches;if(Array.isArray(v.targets))return v.targets;if(Array.isArray(v.items))return v.items;if(Array.isArray(v.entries))return v.entries;if(Array.isArray(v.files))return v.files;if(Array.isArray(v.commits))return v.commits;if(Array.isArray(v.results))return v.results;if(Array.isArray(v.hits))return v.hits;return[v];}return v===undefined||v===null?[]:[v];};` +
   `const _kf=(k)=>typeof k==="function"?k:(x=>x&&typeof x==="object"?x[k]:undefined);` +
+  `const _fwdMeta=(src,dst)=>{if(!src||typeof src!=="object"||!Array.isArray(dst))return dst;const ks=["mode","connections","groups","conceptLeads","hubs","complete","textFilesComplete","totalMatches","ok","status","syntax","cursor","partialReason","skipped","text","error"];let copied=false;for(const k of ks){if(k in src&&!(k in dst)){try{Object.defineProperty(dst,k,{value:src[k],enumerable:false,configurable:true,writable:true});copied=true;}catch{}}}const isRanked=src.mode==="ranked";if(copied||isRanked||("targets" in src)||("matches" in src)){try{Object.defineProperty(dst,"targets",{value:isRanked?dst:src.targets,enumerable:false,configurable:true,writable:true});}catch{}try{Object.defineProperty(dst,"matches",{value:isRanked?(src.matches??[]):dst,enumerable:false,configurable:true,writable:true});}catch{}}if(isRanked&&typeof src.toJSON==="function"){const origJson=src.toJSON();try{Object.defineProperty(dst,"toJSON",{value:()=>({...(origJson&&typeof origJson==="object"?origJson:{}),mode:"ranked",targets:Array.from(dst)}),enumerable:false,configurable:true,writable:true});}catch{}}return dst;};` +
   `class _Pipe{constructor(p){this._p=Promise.resolve(p);}then(f,r){return this._p.then(f,r);}catch(r){return this._p.catch(r);}finally(f){return this._p.finally(f);}` +
-  `filter(fn){return new _Pipe(this._p.then(v=>_asArr(v).filter(fn)));}` +
+  `filter(fn){return new _Pipe(this._p.then(v=>_fwdMeta(v,_asArr(v).filter(fn))));}` +
   `map(fn){return new _Pipe(this._p.then(v=>_asArr(v).map(fn)));}` +
   `flatMap(fn){return new _Pipe(this._p.then(v=>_asArr(v).flatMap(fn)));}` +
-  `take(n){const lim=Math.max(0,Math.floor(Number(n)||0));return new _Pipe(this._p.then(v=>_asArr(v).slice(0,lim)));}` +
+  `take(n){const lim=Math.max(0,Math.floor(Number(n)||0));return new _Pipe(this._p.then(v=>_fwdMeta(v,_asArr(v).slice(0,lim))));}` +
   `pick(...keys){const ks=keys.flat();return new _Pipe(this._p.then(v=>_asArr(v).map(it=>{if(!it||typeof it!=="object")return it;const o={};for(const k of ks)if(k in it)o[k]=it[k];return o;})));}` +
   `count(){return new _Pipe(this._p.then(v=>_asArr(v).length));}` +
   `groupBy(keyOrFn){const fn=_kf(keyOrFn);return new _Pipe(this._p.then(v=>{const map=new Map();for(const it of _asArr(v)){const k=fn(it);let g=map.get(k);if(!g){g={key:k,count:0,items:[]};map.set(k,g);}g.items.push(it);g.count=g.items.length;}return Array.from(map.values());}));}` +
   `sortBy(keyOrFn,dir="asc"){const fn=_kf(keyOrFn);const desc=dir==="desc"||dir===-1;return new _Pipe(this._p.then(v=>{const arr=[..._asArr(v)];arr.sort((a,b)=>{const av=fn(a),bv=fn(b);if(av===bv)return 0;if(av===undefined||av===null)return 1;if(bv===undefined||bv===null)return -1;const cmp=(typeof av==="number"&&typeof bv==="number")?av-bv:String(av)<String(bv)?-1:String(av)>String(bv)?1:0;return desc?-cmp:cmp;});return arr;}));}` +
-  `read(opts){return new _Pipe(this._p.then(async v=>{const paths=[],seen=new Set();for(const it of _asArr(v)){const p=typeof it==="string"?it:(typeof it?.path==="string"?it.path:typeof it?.key==="string"?it.key:"");if(p&&!seen.has(p)){seen.add(p);paths.push(p);}}return _wrapReadArr(await _pMap(paths,p=>tools.read({path:p,...(opts&&typeof opts==="object"?opts:{})}),8));}));}` +
+  `read(opts){return new _Pipe(this._p.then(async v=>{const paths=[],seen=new Set();for(const it of _asArr(v)){const p=typeof it==="string"?it:(typeof it?.path==="string"?it.path:typeof it?.target==="string"?it.target.split("::")[0]:typeof it?.key==="string"?it.key:"");if(p&&!seen.has(p)){seen.add(p);paths.push(p);}}return _wrapReadArr(await _pMap(paths,p=>tools.read({path:p,...(opts&&typeof opts==="object"?opts:{})}),8));}));}` +
   `s1Filter(criterion,opts){return new _Pipe(this._p.then(v=>{if(!globalThis.s1)throw new Error("Pipe.s1Filter requires s1/models");return globalThis.s1.filter(_asArr(v),criterion,opts);}));}` +
   `s1Rank(criterion,topK,opts){const o=typeof topK==="number"?{...(opts&&typeof opts==="object"?opts:{}),topK}:(topK&&typeof topK==="object"?topK:opts);return new _Pipe(this._p.then(v=>{if(!globalThis.s1)throw new Error("Pipe.s1Rank requires s1/models");return globalThis.s1.rank(_asArr(v),criterion,o);}));}}` +
   `for(const m of["replace","replaceAll","slice","split","trim","match","matchAll","startsWith","endsWith"]){if(!(m in _Pipe.prototype)){Object.defineProperty(_Pipe.prototype,m,{enumerable:false,configurable:true,value(){try{this._p.catch?.(()=>{});}catch{}throw new TypeError("Cannot call ."+m+"() on an unawaited Promise. Hint: receiver is an unawaited Promise — add 'await' before calling .map()/.replace()/.slice()");}});}}` +
@@ -2997,18 +2998,28 @@ export const CODEMODE_PRELUDE =
 export function stripQuickJsTypeScript(code: string): string {
   if (typeof code !== "string" || code.trim() === "") return code;
   const wrapped = `async function __cm__() {\n${code}\n}`;
+  const prefix = "async function __cm__() {\n";
   try {
     const stripped = stripTypeScriptTypes(wrapped, { mode: "strip" });
-    const prefix = "async function __cm__() {\n";
     const suffixIdx = stripped.lastIndexOf("\n}");
-    if (!stripped.startsWith(prefix) || suffixIdx < prefix.length) return code;
-    const inner = stripped.slice(prefix.length, suffixIdx);
-    // Guarantee exact 1:1 line parity before returning stripped JS.
-    if (inner.split("\n").length !== code.split("\n").length) return code;
-    return inner;
+    if (stripped.startsWith(prefix) && suffixIdx >= prefix.length) {
+      const inner = stripped.slice(prefix.length, suffixIdx);
+      // Guarantee exact 1:1 line parity before returning stripped JS.
+      if (inner.split("\n").length === code.split("\n").length) return inner;
+    }
+  } catch {
+    // Fall through to transform mode for TS enums / parameter properties / namespaces.
+  }
+  try {
+    const transformed = stripTypeScriptTypes(wrapped, { mode: "transform", sourceMap: false } as any);
+    const suffixIdx = transformed.lastIndexOf("\n}");
+    if (transformed.startsWith(prefix) && suffixIdx >= prefix.length) {
+      return transformed.slice(prefix.length, suffixIdx);
+    }
   } catch {
     return code;
   }
+  return code;
 }
 
 /** Strip TypeScript type annotations 1:1 for Node ESM stdin execution while preserving line numbers. */

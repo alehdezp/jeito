@@ -635,6 +635,10 @@ export async function buildCompactSymbolConnectedFooter(params: {
     }
 
     if ((!typeEntries.length || [...signatureTypeNames].some(n => !seenTypeNames.has(n))) && !signal.aborted && remainingMs() >= 15) {
+      let footerOutgoingItems: OutgoingImportItem[] = [];
+      if ((JS_TS_EXTS.has(ext) || ext === ".rs") && PI_NAV_RESOLVE_EXTS.has(ext) && remainingMs() >= 25) {
+        footerOutgoingItems = await resolveOutgoingWorkspaceImports({ cwd, canonicalPath, projectRoot, signal, timeoutMs: Math.min(remainingMs(), 100) });
+      }
       for (const d of resolveLocalTypeDefs({
         canonicalPath,
         projectRoot,
@@ -642,26 +646,28 @@ export async function buildCompactSymbolConnectedFooter(params: {
         paramTypes: sigRefs.paramTypes,
         memberAccesses: sigRefs.memberAccesses,
         idents: sigRefs.idents,
+        outgoingItems: footerOutgoingItems,
         includeGoSiblings: ext === ".go",
       })) {
         const prio = signatureTypeNames.has(d.typeName) ? 11 : d.priority;
         pushType(d.typeName, d.canonicalPath, d.startLine, d.endLine, summarize(d.lines, d.startLine, d.endLine), prio);
       }
       const stillMissingSig = [...signatureTypeNames].some(n => !seenTypeNames.has(n));
-      if ((!typeEntries.length || stillMissingSig) && (JS_TS_EXTS.has(ext) || ext === ".rs") && PI_NAV_RESOLVE_EXTS.has(ext) && remainingMs() >= 25) {
-        for (const item of await resolveOutgoingWorkspaceImports({ cwd, canonicalPath, projectRoot, signal, timeoutMs: Math.min(remainingMs(), 100) })) {
+      if ((!typeEntries.length || stillMissingSig) && footerOutgoingItems.length > 0) {
+        for (const item of footerOutgoingItems) {
           const meta = fileDigestAndMeta(item.canonicalPath);
           if (!meta) continue;
           const symSpans: OutgoingImportSymbolSpan[] = item.symbolSpans?.length ? item.symbolSpans : item.symbols.map(name => ({ name }));
           for (const sym of symSpans) {
             const symLocal = sym.localName ?? sym.name;
-            if (!sigRefs.idents.has(sym.name) && !sigRefs.idents.has(symLocal) && !signatureTypeNames.has(sym.name) && !signatureTypeNames.has(symLocal)) continue;
-            if (item.canonicalPath !== canonicalPath && sameFileDeclsFooter.has(sym.name)) continue;
+            if (!sigRefs.idents.has(symLocal) && !signatureTypeNames.has(symLocal)) continue;
+            if (item.canonicalPath !== canonicalPath && sameFileDeclsFooter.has(symLocal)) continue;
             const sl = sym.startLine ?? (meta.lines.findIndex(l => new RegExp(`\\b(?:interface|type|class|enum|struct|trait)\\s+${escapeRegExp(sym.name)}\\b`).test(l)) + 1);
             if (sl > 0) {
               const r = findBalancedTypeLines(meta.lines, sl - 1, 20);
-              const prio = signatureTypeNames.has(sym.name) ? 11 : 8;
+              const prio = signatureTypeNames.has(symLocal) ? 11 : 8;
               pushType(sym.name, item.canonicalPath, r.startLine, r.endLine, summarize(meta.lines, r.startLine, r.endLine), prio);
+              seenTypeNames.add(symLocal);
             }
           }
         }
@@ -1264,10 +1270,13 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
   ]);
   const explicitlyImportedTypeNames = new Set<string>();
   for (const item of outgoingItems) {
-    for (const s of item.symbols) explicitlyImportedTypeNames.add(s);
-    for (const sp of item.symbolSpans ?? []) {
-      explicitlyImportedTypeNames.add(sp.name);
-      if (sp.localName) explicitlyImportedTypeNames.add(sp.localName);
+    if (item.symbolSpans && item.symbolSpans.length > 0) {
+      for (const sp of item.symbolSpans) {
+        const localBinding = sp.localName ?? (sp as { alias?: string }).alias ?? sp.name;
+        if (localBinding && localBinding !== "*") explicitlyImportedTypeNames.add(localBinding);
+      }
+    } else {
+      for (const s of item.symbols) explicitlyImportedTypeNames.add(s);
     }
   }
   const sameFileTypes = ownerMeta
@@ -1324,7 +1333,7 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     const spans: OutgoingImportSymbolSpan[] = item.symbolSpans?.length ? item.symbolSpans : item.symbols.map(name => ({ name }));
     for (const s of spans) {
       const localId = s.localName ?? s.name;
-      if (symbolHint && !signatureTypeNames.has(s.name) && !signatureTypeNames.has(localId) && !primaryRefs.idents.has(s.name) && !primaryRefs.idents.has(localId)) continue;
+      if (symbolHint && !signatureTypeNames.has(localId) && !primaryRefs.idents.has(localId)) continue;
       const unwrapped = unwrapBarrelTypeDefinition(item.canonicalPath, s.name, isContained);
       if (unwrapped) {
         pushTypeCand({
@@ -1332,7 +1341,7 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
           symName: unwrapped.symName,
           startLine: unwrapped.startLine,
           endLine: unwrapped.endLine,
-          priority: signatureTypeNames.has(s.name) ? 12 : 7,
+          priority: signatureTypeNames.has(localId) ? 12 : 7,
         });
       } else if (s.startLine && s.endLine) {
         pushTypeCand({
@@ -1340,7 +1349,7 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
           symName: s.name,
           startLine: s.startLine,
           endLine: Math.min(s.endLine, s.startLine + 20),
-          priority: signatureTypeNames.has(s.name) ? 10 : 5,
+          priority: signatureTypeNames.has(localId) ? 10 : 5,
         });
       }
     }

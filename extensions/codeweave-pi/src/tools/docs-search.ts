@@ -882,6 +882,11 @@ function extractCitedWorkspacePaths(rawText: string): string[] {
       .replace(/\\/g, "/");
     if (!cleaned || cleaned.length < 4 || cleaned.length > 200) return;
     if (cleaned.startsWith("/") || /^(?:https?:|mailto:|tel:|data:|javascript:|ftp:)/i.test(cleaned)) return;
+    if (cleaned.startsWith("-") || cleaned.includes("=") || cleaned.startsWith("@")) return;
+    if (cleaned.split("/").includes("..")) return;
+    if (/(?:^|\/)node_modules\//i.test(cleaned)) return;
+    const firstSegment = cleaned.split("/")[0] ?? "";
+    if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|io|dev|net|ai|app|gov|edu|co)$/i.test(firstSegment)) return;
     if (!cleaned.includes("/") || /[*?<>{}$|\s]/.test(cleaned)) return;
     if (CITED_PLACEHOLDER_RE.test(cleaned)) return;
     if (!CITED_WORKSPACE_EXT_RE.test(cleaned)) return;
@@ -1206,6 +1211,17 @@ function analyzeDocsCorpusAndClosure(params: {
     }
     if (!docText) continue;
     const hitDir = dirname(hitAbs);
+    const allowedCitationRoots = [...new Set([
+      params.canonicalCwd,
+      params.canonicalDocsRoot,
+      projectRootForCitations,
+    ].map(r => {
+      try { return realpathSync(r); } catch { return resolve(r); }
+    }))];
+    const isWithinAllowedRoot = (targetAbs: string): boolean => allowedCitationRoots.some(root => {
+      const rel = relative(root, targetAbs);
+      return !rel.startsWith("..") && !isAbsolute(rel);
+    });
     for (const cited of extractCitedWorkspacePaths(docText)) {
       if (checksPerformed >= MAX_CITED_CHECKS) break;
       if (seenMissing.has(cited)) continue;
@@ -1216,7 +1232,16 @@ function analyzeDocsCorpusAndClosure(params: {
         resolve(projectRootForCitations, cited),
         resolve(hitDir, cited),
       ];
-      if (!candidates.some(p => { try { return existsSync(p); } catch { return false; } })) {
+      if (!candidates.some(p => {
+        try {
+          if (!isWithinAllowedRoot(p)) return false;
+          if (!existsSync(p)) return false;
+          const real = realpathSync(p);
+          return isWithinAllowedRoot(real);
+        } catch {
+          return false;
+        }
+      })) {
         seenMissing.add(cited);
         citedPathsMissing.push(cited);
       }

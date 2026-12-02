@@ -4628,6 +4628,7 @@ fn resolve_file_refs(
     let mut ts_imported_syms: HashMap<String, (String, String)> = HashMap::new();
     let mut go_pkg_aliases: HashMap<String, String> = HashMap::new();
     let mut imported_files: HashSet<String> = HashSet::new();
+    let mut rust_explicit_use_names: HashSet<String> = HashSet::new();
     let mut go_import_lines: HashMap<String, (u32, u32)> = HashMap::new();
     let source_pkg = catalog
         .file_pkg
@@ -4647,6 +4648,32 @@ fn resolve_file_refs(
                     .entry(go_dir.to_string())
                     .or_insert((r.line, r.col));
             } else if r.target_hint == "rust_use" || r.target_hint == "rust_mod" {
+                if r.target_hint == "rust_use" {
+                    if !r.alias.is_empty() && r.alias != "*" && r.alias != "_" {
+                        rust_explicit_use_names.insert(r.alias.clone());
+                    } else if let Some(brace_start) = r.target_name.find('{') {
+                        if let Some(brace_end) = r.target_name.rfind('}') {
+                            for raw_item in r.target_name[brace_start + 1..brace_end].split(',') {
+                                let item = raw_item.trim();
+                                let local = item
+                                    .split_once(" as ")
+                                    .map_or(item, |(_, a)| a.trim())
+                                    .rsplit("::")
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim();
+                                if !local.is_empty() && local != "*" && local != "self" && local != "_" {
+                                    rust_explicit_use_names.insert(local.to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(last) = r.target_name.rsplit("::").next() {
+                        let last = last.trim();
+                        if !last.is_empty() && last != "*" && last != "self" && last != "_" {
+                            rust_explicit_use_names.insert(last.to_string());
+                        }
+                    }
+                }
                 if let Some(target_file) = catalog.resolve_rust_use(source_file, &r.target_name) {
                     imported_files.insert(target_file.clone());
                     if !r.alias.is_empty() {
@@ -5149,7 +5176,9 @@ fn resolve_file_refs(
         // from another type/file, `std::...`) that missed `by_recv_member` must NEVER fall through
         // to untyped symbol-name or crate-wide `exact_receiver = false` matching!
         let is_rust_path_qualified =
-            source_file.ends_with(".rs") && r.ref_kind == "call" && r.alias == "::";
+            source_file.ends_with(".rs")
+                && matches!(r.ref_kind.as_str(), "call" | "value_ref" | "type_ref")
+                && r.alias == "::";
         if is_rust_path_qualified {
             let last_seg = r
                 .target_hint
@@ -5174,8 +5203,25 @@ fn resolve_file_refs(
             && !is_rust_path_qualified
             && !is_rust_ubiquitous_method_name(target_name);
         if let Some(candidates) = catalog.by_name.get(target_name) {
+            // Exclude `enum_variant` / `enum_member` from unqualified `catalog.by_name` fallback
+            // unless that variant name itself was explicitly imported via `use ...::<Variant>`.
+            let allow_unqualified_enum_variant =
+                rust_explicit_use_names.contains(target_name) || ts_imported_syms.contains_key(target_name);
+            let filtered_candidates: Vec<SymbolIndexEntry>;
+            let eff_candidates: &[SymbolIndexEntry] = if !allow_unqualified_enum_variant
+                && candidates.iter().any(|c| matches!(c.kind.as_str(), "enum_variant" | "enum_member"))
+            {
+                filtered_candidates = candidates
+                    .iter()
+                    .filter(|c| !matches!(c.kind.as_str(), "enum_variant" | "enum_member"))
+                    .cloned()
+                    .collect();
+                &filtered_candidates
+            } else {
+                candidates
+            };
             if let Some(target_entry) = pick_best_candidate(
-                candidates,
+                eff_candidates,
                 source_file,
                 source_pkg,
                 &imported_files,
@@ -5206,7 +5252,7 @@ fn resolve_file_refs(
                 if r.ref_kind == "value_ref"
                     && !in_imported
                     && !in_same_pkg
-                    && !(candidates.len() == 1 && target_entry.is_exported)
+                    && !(eff_candidates.len() == 1 && target_entry.is_exported)
                 {
                     continue;
                 }
@@ -8370,6 +8416,7 @@ fn query_refs(
     let mut target_symbol_names: Vec<(String, String)> = Vec::new(); // (file_path, symbol_name)
     let mut resolved_target_files: HashSet<String> = HashSet::new();
     resolved_target_files.insert(file_path.clone());
+    let mut symbol_found = symbol.is_none();
     if let Some(ref sym) = symbol {
         target_symbol_names.push((file_path.clone(), sym.clone()));
         let mut visited = HashSet::new();
@@ -8387,6 +8434,7 @@ fn query_refs(
                 }
             }
         };
+        symbol_found = !target_node_ids.is_empty();
         // When `includeTypeFamily` is requested (e.g. `refs(view: "compare")`), aggregate
         // constructors (`New<Type>`, `<Type>::new`, `make_<type>`, `create<Type>`),
         // methods on `<Type>` (`receiver_type = <Type>`), and direct/value references!
@@ -8836,6 +8884,7 @@ fn query_refs(
     Ok(json!({
         "ready": true,
         "found": true,
+        "symbolFound": symbol_found,
         "path": file_path,
         "symbol": symbol,
         "authority": authority,

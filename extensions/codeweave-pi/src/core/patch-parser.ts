@@ -80,7 +80,7 @@ interface PendingMatch {
   newRows: string[];
   oldRawRows: Array<{ text: string; explicit: boolean }>;
   newRawRows: Array<{ text: string; explicit: boolean }>;
-  deferredUnifiedBlanks: number;
+  deferredUnifiedBlanks: Array<"bare" | "space">;
   lastUnifiedKind?: "-" | "+" | " ";
   deferredOldBlanks: number;
   deferredNewBlanks: number;
@@ -199,34 +199,43 @@ function parsePatchSection(input: string): ParsedPatch {
           throw new Error(`Line ${sourceLine}: duplicate WITH: inside ${pendingMatch.style === "replace_match" ? "REPLACE MATCH" : "MATCH"}.`);
         }
         pendingMatch.phase = "with";
-        pendingMatch.deferredUnifiedBlanks = 0;
+        pendingMatch.deferredUnifiedBlanks = [];
         pendingMatch.lastUnifiedKind = undefined;
         pendingMatch.deferredOldBlanks = 0;
         continue;
       }
       if (pendingMatch.phase === "unified") {
         const flushUnifiedBlanks = (nextKind: "-" | "+" | " ") => {
-          if (pendingMatch!.deferredUnifiedBlanks === 0) return;
+          if (pendingMatch!.deferredUnifiedBlanks.length === 0) return;
           const prevKind = pendingMatch!.lastUnifiedKind;
-          let pushOld = true;
-          let pushNew = true;
-          if (prevKind === "-" && nextKind === "-") {
-            // Blank line inside a contiguous -OLD block belongs strictly to oldRows.
-            pushNew = false;
-          } else if (prevKind === "+" && nextKind === "+") {
-            // Blank line inside a contiguous +NEW block belongs strictly to newRows.
-            pushOld = false;
-          } else if (prevKind === "-" && nextKind === "+") {
-            // Bare empty separator line between -OLD and +NEW is visual spacing, not a literal blank line.
-            pushOld = false;
-            pushNew = false;
-          }
-          for (let count = 0; count < pendingMatch!.deferredUnifiedBlanks; count++) {
+          for (const blankKind of pendingMatch!.deferredUnifiedBlanks) {
+            let pushOld = true;
+            let pushNew = true;
+            if (blankKind === "bare") {
+              if (prevKind === "-" && nextKind === "-") {
+                // Blank line inside a contiguous -OLD block belongs strictly to oldRows.
+                pushNew = false;
+              } else if (prevKind === "+") {
+                // Bare blank line written after a +NEW row (before another +NEW, ' ' context, or next -OLD)
+                // belongs strictly to newRows — never inject a phantom blank into oldRows.
+                pushOld = false;
+              } else if (prevKind === "-" && nextKind === "+") {
+                // Bare empty separator line between -OLD and +NEW is visual spacing, not a literal blank line.
+                pushOld = false;
+                pushNew = false;
+              }
+            }
             if (pushOld) pendingMatch!.oldRows.push("");
             if (pushNew) pendingMatch!.newRows.push("");
           }
-          pendingMatch!.deferredUnifiedBlanks = 0;
+          pendingMatch!.deferredUnifiedBlanks = [];
         };
+        if (trimmed === "") {
+          if (pendingMatch.oldRows.length > 0 || pendingMatch.newRows.length > 0) {
+            pendingMatch.deferredUnifiedBlanks.push(raw.startsWith(" ") ? "space" : "bare");
+          }
+          continue;
+        }
         if (raw.startsWith("-")) {
           flushUnifiedBlanks("-");
           pendingMatch.oldRows.push(raw.slice(1));
@@ -245,12 +254,6 @@ function parsePatchSection(input: string): ParsedPatch {
           pendingMatch.oldRows.push(contextLine);
           pendingMatch.newRows.push(contextLine);
           pendingMatch.lastUnifiedKind = " ";
-          continue;
-        }
-        if (trimmed === "") {
-          if (pendingMatch.oldRows.length > 0 || pendingMatch.newRows.length > 0) {
-            pendingMatch.deferredUnifiedBlanks++;
-          }
           continue;
         }
         if (!isHeaderOrOperation(trimmed)) {
@@ -382,14 +385,14 @@ function parsePatchSection(input: string): ParsedPatch {
     if (REPLACE_MATCH_RE.test(trimmed)) {
       const hunk: Extract<Hunk, { kind: "match_replace" }> = { kind: "match_replace", oldLines: [], body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pendingMatch = { section: current, hunk, style: "replace_match", phase: "unified", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: 0, deferredOldBlanks: 0, deferredNewBlanks: 0 };
+      pendingMatch = { section: current, hunk, style: "replace_match", phase: "unified", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: [], deferredOldBlanks: 0, deferredNewBlanks: 0 };
       continue;
     }
 
     if (MATCH_RE.test(trimmed)) {
       const hunk: Extract<Hunk, { kind: "match_replace" }> = { kind: "match_replace", oldLines: [], body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pendingMatch = { section: current, hunk, style: "match_with", phase: "match", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: 0, deferredOldBlanks: 0, deferredNewBlanks: 0 };
+      pendingMatch = { section: current, hunk, style: "match_with", phase: "match", oldRows: [], newRows: [], oldRawRows: [], newRawRows: [], deferredUnifiedBlanks: [], deferredOldBlanks: 0, deferredNewBlanks: 0 };
       continue;
     }
 

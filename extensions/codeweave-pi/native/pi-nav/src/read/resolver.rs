@@ -393,10 +393,30 @@ fn resolve_specifier(
     if specifier.starts_with("node:") {
         return SpecifierResolution::Builtin;
     }
+    if specifier.starts_with('#') && specifier.replace('\\', "/").split('/').any(|seg| seg == "..") {
+        return SpecifierResolution::Unresolved;
+    }
     match resolver.resolve_file(from_file, specifier) {
         Ok(res) => {
             let raw_path = res.into_path_buf();
             let canonical = raw_path.canonicalize().unwrap_or_else(|_| normalize_path(&raw_path));
+            if specifier.starts_with('#') {
+                if let Some(pkg_dir) = find_nearest_pkg_dir_with_imports(from_file, canonical_root) {
+                    let pkg_canon = pkg_dir.canonicalize().unwrap_or_else(|_| normalize_path(&pkg_dir));
+                    if canonical.strip_prefix(&pkg_canon).is_err() {
+                        let norm_raw = normalize_path(&raw_path);
+                        let escaped_via_local_symlink = norm_raw.starts_with(&pkg_dir) || norm_raw.starts_with(&pkg_canon);
+                        let in_other_workspace_pkg = !escaped_via_local_symlink
+                            && collect_workspace_member_dirs(canonical_root).into_iter().any(|m| {
+                                let mc = m.canonicalize().unwrap_or_else(|_| normalize_path(&m));
+                                mc != pkg_canon && canonical.strip_prefix(&mc).is_ok()
+                            });
+                        if !in_other_workspace_pkg {
+                            return SpecifierResolution::Unresolved;
+                        }
+                    }
+                }
+            }
             if let Ok(rel) = canonical.strip_prefix(canonical_root) {
                 if !is_under_node_modules(rel) {
                     let final_path = probe_dist_to_src(&canonical, canonical_root).unwrap_or(canonical);
@@ -514,12 +534,50 @@ fn resolve_subpath_map_entry(
     pkg_dir: &Path,
     canonical_root: &Path,
 ) -> Option<PathBuf> {
+    let has_dotdot_segment = |s: &str| s.replace('\\', "/").split('/').any(|seg| seg == "..");
+    let pkg_canon = pkg_dir.canonicalize().unwrap_or_else(|_| normalize_path(pkg_dir));
+    let is_imports_key = key.starts_with('#');
+    let resolve_target = |t: &str, captured: Option<&str>| -> Option<PathBuf> {
+        if let Some(cap) = captured {
+            if has_dotdot_segment(cap) || cap.starts_with('/') || cap.starts_with('\\') {
+                return None;
+            }
+        }
+        if t.starts_with("./") {
+            if has_dotdot_segment(t) {
+                return None;
+            }
+            let expanded = match captured {
+                Some(cap) => t.replace('*', cap),
+                None => t.to_string(),
+            };
+            if has_dotdot_segment(&expanded) {
+                return None;
+            }
+            let hit = probe_workspace_ts_file(&pkg_dir.join(expanded.trim_start_matches("./")), canonical_root)?;
+            let hit_canon = hit.canonicalize().unwrap_or_else(|_| normalize_path(&hit));
+            if hit_canon.strip_prefix(&pkg_canon).is_err() {
+                return None;
+            }
+            return Some(hit);
+        }
+        if is_imports_key && !t.starts_with('.') && !t.starts_with('/') && !t.starts_with('\\') && !has_dotdot_segment(t) {
+            let expanded = match captured {
+                Some(cap) => t.replace('*', cap),
+                None => t.to_string(),
+            };
+            if !has_dotdot_segment(&expanded) {
+                return resolve_monorepo_workspace_package(&expanded, canonical_root);
+            }
+        }
+        None
+    };
     // 1. Exact key match first
     if let Some(val) = map.get(key) {
         let mut targets = Vec::new();
         extract_condition_targets(val, &mut targets);
         for t in targets {
-            if let Some(hit) = probe_workspace_ts_file(&pkg_dir.join(t.trim_start_matches("./")), canonical_root) {
+            if let Some(hit) = resolve_target(&t, None) {
                 return Some(hit);
             }
         }
@@ -540,10 +598,33 @@ fn resolve_subpath_map_entry(
         let mut targets = Vec::new();
         extract_condition_targets(val, &mut targets);
         for t in targets {
-            let expanded = t.replace('*', captured);
-            if let Some(hit) = probe_workspace_ts_file(&pkg_dir.join(expanded.trim_start_matches("./")), canonical_root) {
+            if let Some(hit) = resolve_target(&t, Some(captured)) {
                 return Some(hit);
             }
+        }
+    }
+    None
+}
+
+fn find_nearest_pkg_dir_with_imports(from_file: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    let mut cur = from_file.parent()?;
+    for _ in 0..16 {
+        let pkg_path = cur.join("package.json");
+        if pkg_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pkg_path) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if json.get("imports").and_then(|v| v.as_object()).is_some() {
+                        return Some(cur.to_path_buf());
+                    }
+                }
+            }
+        }
+        if cur == canonical_root {
+            break;
+        }
+        cur = cur.parent()?;
+        if !cur.starts_with(canonical_root) {
+            break;
         }
     }
     None
