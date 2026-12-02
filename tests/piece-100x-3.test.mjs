@@ -1598,6 +1598,8 @@ export function load(p: string) {
 
   // 4k. config/SYSTEM.md browser QA sync shows `page.audit({ checkLayout: true, viewports })` cleanly in-place
   const systemMdLines = readFileSync(join(REPO_ROOT, "config/SYSTEM.md"), "utf8").split(/\r?\n/);
-  assert.match(systemMdLines[51] ?? "", /page\.audit\(\{ checkLayout: true, viewports \}\)/);
-  assert.match(systemMdLines[90] ?? "", /page\.audit\(\{ checkLayout: true, viewports \}\)/);
+  const auditLines = systemMdLines.filter((line) => /page\.audit\(\{ checkLayout: true, viewports \}\)/.test(line));
+  assert.ok(auditLines.length >= 2, `expected >=2 page.audit({ checkLayout: true, viewports }) lines in config/SYSTEM.md, found ${auditLines.length}`);
+  assert.ok(auditLines.some((line) => line.startsWith("|")), "Direct Workflows table must include page.audit({ checkLayout: true, viewports })");
+  assert.ok(auditLines.some((line) => line.trim().startsWith("return { audit:")), "Compact Canonical Patterns must include page.audit({ checkLayout: true, viewports })");
 });

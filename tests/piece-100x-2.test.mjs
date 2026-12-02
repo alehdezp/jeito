@@ -802,29 +802,36 @@ test("100x-2.7: post-compress epistemic pin block in guidepin fires strictly onc
   const turn1 = await before({ prompt: "continue step 1" }, ctx);
   assert.equal(turn1, undefined, "ordinary uncompressed turn must emit 0 tokens");
 
-  // Compress tool_result occurs
-  handlers.get("tool_result")({
+  // Compress tool_result occurs -> v8 emits in-turn rehydration capsule immediately (and deduplicates before_agent_start!)
+  const compressRes = handlers.get("tool_result")({
     toolName: "compress",
     isError: false,
     content: [{ type: "text", text: "📦 [ACP] Compressed m00001–m00040" }],
   }, ctx);
+  const inTurnText = compressRes?.content?.[1]?.text ?? "";
+  assert.match(inTurnText, /\[Post-Compress Rehydration Capsule/, "compress tool_result must emit in-turn rehydration capsule");
+  assert.match(inTurnText, /ev_precomp1/, "in-turn rehydration capsule must recall pre-compress evidence frame");
+  assert.ok(appended.some((e) => e.type === POST_COMPRESS_RECALL_ENTRY_TYPE && e.data?.inTurn === true));
 
-  // Turn 2: immediately after compress -> emits <=1.2 KB pin block ONCE!
+  // Turn 2: immediately after in-turn hydrated compress -> deduplicated (0 duplicate tokens!)
   const turn2 = await before({ prompt: "continue step 2" }, ctx);
-  assert.ok(turn2?.message?.content, "post-compress turn must emit pin block");
-  assert.equal(turn2.message.customType, POST_COMPRESS_RECALL_ENTRY_TYPE);
-  assert.ok(Buffer.byteLength(turn2.message.content, "utf8") <= 1200);
-  assert.match(turn2.message.content, /\[Post-Compress Frame Recall/);
-  assert.match(turn2.message.content, /ev_precomp1/);
+  assert.equal(turn2, undefined, "in-turn rehydrated compress must not duplicate recall on next before_agent_start");
 
   // Turn 3: next turn without new compress -> 0 tokens emitted!
   const turn3 = await before({ prompt: "continue step 3" }, ctx);
   assert.equal(turn3, undefined, "turn after post-compress recall must emit 0 tokens");
 
-  // Marker-count trigger: billion-context injects [Compressed conversation section] into branch
-  branch.push({ type: "message", message: { role: "user", content: "[Compressed conversation section] m00041-m00080" } });
+  // Marker-count trigger: first marker accounts for the in-turn compress; a second external [Compressed conversation section] triggers one-shot before_agent_start recall!
+  branch.push(
+    { type: "message", message: { role: "user", content: "[Compressed conversation section] m00001-m00040" } },
+    { type: "message", message: { role: "user", content: "[Compressed conversation section] m00041-m00080" } },
+  );
   const turn4 = await before({ prompt: "continue step 4" }, ctx);
   assert.ok(turn4?.message?.content, "increased [Compressed conversation section] marker count must trigger one-shot recall");
+  assert.equal(turn4.message.customType, POST_COMPRESS_RECALL_ENTRY_TYPE);
+  assert.ok(Buffer.byteLength(turn4.message.content, "utf8") <= 1200);
+  assert.match(turn4.message.content, /\[Post-Compress Frame Recall/);
+  assert.match(turn4.message.content, /ev_precomp1/);
   const turn5 = await before({ prompt: "continue step 5" }, ctx);
   assert.equal(turn5, undefined, "must not re-fire when marker count is unchanged");
 
@@ -1315,11 +1322,11 @@ test("100x-2.11: BLOCKER-4A + G5 [Parent Frames Mounted] + G4 prompt:* + G6 mono
   );
   assert.equal(await before({ prompt: "after reading guidepin/index.ts" }, ctx), undefined, "reading guidepin/index.ts or mentioning marker mid-prompt must NOT trigger recall");
 
-  // tooltap-proxied compress tool_result DOES trigger once!
-  onToolResult({ toolName: "tools", input: { request: "compress" }, isError: false, content: [{ type: "text", text: "ok" }] }, ctx);
+  // tooltap-proxied compress tool_result DOES trigger in-turn rehydration once (and does not duplicate on before_agent_start)!
+  const tooltapCompressRes = onToolResult({ toolName: "tools", input: { request: "compress" }, isError: false, content: [{ type: "text", text: "ok" }] }, ctx);
+  assert.match(tooltapCompressRes?.content?.[1]?.text ?? "", /\[Post-Compress Rehydration Capsule/, "tooltap compress must trigger in-turn rehydration");
   const afterTooltapCompress = await before({ prompt: "continue after tooltap compress" }, ctx);
-  assert.ok(afterTooltapCompress?.message?.content, "tooltap compress must trigger one-shot recall");
-  assert.equal(afterTooltapCompress.message.customType, POST_COMPRESS_RECALL_ENTRY_TYPE);
+  assert.equal(afterTooltapCompress, undefined, "tooltap in-turn rehydrated compress must not duplicate on before_agent_start");
   assert.equal(await before({ prompt: "turn after recall" }, ctx), undefined, "must not re-fire");
 
   // G5: Turn-1 one-shot <=800 B [Parent Frames Mounted] notice for verified child (0 tokens on human peer & Turn 2)
@@ -1376,9 +1383,9 @@ test("100x-2.11: BLOCKER-4A + G5 [Parent Frames Mounted] + G4 prompt:* + G6 mono
   assert.match(childTurn1.message.content, /never re-fetch RFC-777/);
   // Turn 2 must NOT re-emit
   assert.equal(await childHandlers.get("before_agent_start")({ prompt: "continue step 2" }, childCtx), undefined);
-  // Verify config/SYSTEM.md:59 documents parent frame bus cleanly
-  const sysMdLine59 = readFileSync(join(process.cwd(), "config/SYSTEM.md"), "utf8").split(/\r?\n/)[58] ?? "";
-  assert.match(sysMdLine59, /frames\.get\("parent:<id>"\)/);
+  // Verify config/SYSTEM.md documents parent frame bus cleanly
+  const sysMd = readFileSync(join(process.cwd(), "config/SYSTEM.md"), "utf8");
+  assert.match(sysMd, /frames\.get\("parent:<id>"\)/);
 
   // G6: TwoStrikeTracker suppresses [2-strike-invert] on strict monotonic failure reduction (resolved > 0 && new === 0)
   assert.equal(hasMonotonicFailureReductionDelta('[Δ vs tool:1 (node --test a.test.mjs): ✅ 1 resolved · ⚠ 2 persistent ("b" failed 2/2 runs)]'), true);

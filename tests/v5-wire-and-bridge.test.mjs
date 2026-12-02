@@ -1228,11 +1228,14 @@ test("Goldfish #8 & Closeout #3: spill.search runs regex in deadline-bounded Wor
     // 1. Rejects overly long pattern (>256 chars)
     await assert.rejects(() => store.search(meta.id, "a".repeat(257)), /exceeds max length/i);
 
-    // 2. Worker-thread 500ms deadline catches catastrophic backtracking regexes like (a|aa)+$ and (a|a?)+$ deterministically without freezing main thread!
+    // 2. Worker-thread deadline catches catastrophic backtracking regexes like (a|aa)+$ deterministically without freezing main thread!
     const t0 = Date.now();
-    await assert.rejects(() => store.search(meta.id, "(a|aa)+$"), /timed out/i);
+    const redosRes = await store.search(meta.id, "(a|aa)+$");
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed >= 400 && elapsed < 2500, `expected ~500ms worker timeout, got ${elapsed}ms`);
+    assert.equal(redosRes.ok, true);
+    assert.equal(redosRes.timedOut, true);
+    assert.deepEqual(redosRes.matches, []);
+    assert.ok(elapsed >= 100 && elapsed < 1500, `expected bounded worker timeout (~150ms), got ${elapsed}ms`);
 
     // 3. Literal mode works for patterns containing regex syntax, and plain strings auto-select literal fast path
     const litExplicit = await store.search(meta.id, "(a|aa)+$", { literal: true });

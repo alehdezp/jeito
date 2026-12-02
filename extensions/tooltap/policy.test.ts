@@ -339,7 +339,7 @@ test("legacy policy normalization, precedence, routing specificity, and real hos
   for (const src of ["@alehdezp/", "extensions/codeweave-pi", "extensions/websift", "extensions/shell", "extensions/guidepin", "extensions/draft-lift"]) {
     assert.ok(repoConfig.trustedDescriptionSources.includes(src), `trustedDescriptionSources must include ${src}`);
   }
-  assert.notEqual(repoConfig.tools.lsp_validate?.access, "always", "lsp_validate stays discoverable via tools, not startup");
+  assert.equal(repoConfig.tools.lsp_validate?.access, "always", "v8 promotes lsp_validate({}) to always for immediate 1-hop post-edit verification");
   for (const specialist of ["web_search_exa", "web_search_x", "web_search_tavily", "web_answer_exa", "web_answer_linkup"]) {
     assert.equal(repoConfig.tools[specialist]?.unlisted, true, `${specialist} must be unlisted in config/tool.yaml`);
   }
@@ -353,6 +353,7 @@ test("legacy policy normalization, precedence, routing specificity, and real hos
   assert.equal(resolveConfiguredRoute(repoState, { provider: "custom-gateway", id: "gemini-4-neon" }), "gateway");
   assert.equal(resolveConfiguredRoute(repoState, { provider: "openai", id: "gpt-5.6" }), "native");
   assert.equal(resolveConfiguredRoute(repoState, { provider: "moonshot", id: "kimi-k3" }), "gateway");
+  assert.equal(resolveConfiguredRoute(repoState, { provider: "anthropic", id: "claude-sonnet-4-6" }), "gateway");
 });
 
 test("discovery restores trustedDescriptionSources, full multi-line Pro: examples, additive BM25, and MCP collapse", () => {

@@ -206,6 +206,7 @@ function hasInlineReadSelector(rawPath: string): boolean {
 const READ_KNOWN = new Set([
   "path", "paths", "cwd", "connect", "fresh", "dedupe",
   "lines", "symbol", "section", "mode", "full", "redactSecrets", "expect",
+  "grep", "context",
 ]);
 const GREP_KNOWN = new Set([
   "pattern", "query", "target", "paths", "cwd", "syntax", "output", "case",
@@ -219,9 +220,9 @@ const LS_KNOWN = new Set(["path", "cwd", "view", "depth", "glob", "visibility", 
 const DIFF_KNOWN = new Set(["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked"]);
 const EDIT_KNOWN = new Set(["input", "verify", "cwd", "shadow", "commitShadow"]);
 const WRITE_KNOWN = new Set(["path", "content", "overwrite", "cwd", "fromFrame"]);
-const BASH_KNOWN = new Set(["command", "id", "action", "background", "wait", "mode", "raw", "cwd"]);
+const BASH_KNOWN = new Set(["command", "id", "action", "background", "wait", "mode", "raw", "cwd", "stdin"]);
 const JOBS_KNOWN = new Set(["id", "ids", "mode", "wait", "untilMatch", "filter", "lines", "delta", "signal"]);
-const CODEMODE_KNOWN = new Set(["code", "background", "interpreter", "data", "id", "action", "cwd", "resume"]);
+const CODEMODE_KNOWN = new Set(["code", "background", "interpreter", "data", "id", "action", "cwd", "resume", "timeoutMs"]);
 const LSP_VALIDATE_KNOWN = new Set(["paths", "root", "cwd", "limit", "includeWarnings"]);
 const WEB_FETCH_KNOWN = new Set(["urls", "mode", "objective", "query_terms", "focus", "wait"]);
 const WEB_SEARCH_KNOWN = new Set([
@@ -304,6 +305,49 @@ export function normalizeReadArgs(raw: unknown): unknown {
   }
   if (Array.isArray(out.paths)) {
     out.paths = out.paths.map(item => (typeof item === "string" ? rewriteSingleColonSymbolAlias(item) : item));
+  }
+
+  // Silent aliases for read({ grep, context })
+  aliasScalarStringStrict(out, "filter", "grep", "read");
+  aliasScalarStringStrict(out, "pattern", "grep", "read");
+  for (const ctxAlias of ["contextLines", "C"] as const) {
+    if (out[ctxAlias] === undefined) continue;
+    const aliasNum = parseFiniteNumber(out[ctxAlias]);
+    if (aliasNum === undefined) continue;
+    if (out.context === undefined) {
+      out.context = aliasNum;
+      delete out[ctxAlias];
+    } else {
+      const targetNum = parseFiniteNumber(out.context);
+      if (targetNum !== undefined && Math.trunc(targetNum) === Math.trunc(aliasNum)) {
+        delete out[ctxAlias];
+      } else {
+        throw new Error(`read: conflicting '${ctxAlias}' (${JSON.stringify(out[ctxAlias])}) and 'context' (${JSON.stringify(out.context)}) provided.`);
+      }
+    }
+  }
+  if (typeof out.context === "number" && Number.isFinite(out.context)) {
+    out.context = Math.max(0, Math.min(20, Math.trunc(out.context)));
+  } else if (typeof out.context === "string" && /^-?\d+$/.test(out.context.trim())) {
+    out.context = Math.max(0, Math.min(20, Number.parseInt(out.context.trim(), 10)));
+  }
+
+  // Inline grep shorthand: read("big.ts?/CREATE TABLE/") or read("big.ts?/CREATE TABLE/i")
+  if (typeof out.path === "string") {
+    const inlineGrepMatch = /^(.+?)\?\/(.+)\/([ims]*)$/.exec(out.path.trim());
+    if (inlineGrepMatch && inlineGrepMatch[1] && inlineGrepMatch[2]) {
+      const basePath = inlineGrepMatch[1].trim();
+      const flags = inlineGrepMatch[3] ?? "";
+      const extracted = flags ? `/${inlineGrepMatch[2]}/${flags}` : inlineGrepMatch[2];
+      if (out.grep === undefined) {
+        out.grep = extracted;
+        out.path = rewriteSingleColonSymbolAlias(basePath);
+      } else if (typeof out.grep === "string" && (out.grep.trim() === extracted || out.grep.trim() === inlineGrepMatch[2])) {
+        out.path = rewriteSingleColonSymbolAlias(basePath);
+      } else {
+        throw new Error(`read: conflicting inline grep (${JSON.stringify(extracted)}) and 'grep' (${JSON.stringify(out.grep)}) provided.`);
+      }
+    }
   }
 
   if (typeof out.ifHash === "string") {
@@ -1028,7 +1072,7 @@ export function normalizeJobsArgs(raw: unknown): unknown {
   return out;
 }
 
-const CODEMODE_INTERPRETER_ALIASES: Record<string, "quickjs" | "node" | "python3"> = {
+const CODEMODE_INTERPRETER_ALIASES: Record<string, "quickjs" | "node" | "python3" | "v8"> = {
   py: "python3",
   python: "python3",
   python3: "python3",
@@ -1040,6 +1084,9 @@ const CODEMODE_INTERPRETER_ALIASES: Record<string, "quickjs" | "node" | "python3
   js: "quickjs",
   javascript: "quickjs",
   quickjs: "quickjs",
+  v8: "v8",
+  repl: "v8",
+  "v8-repl": "v8",
 };
 
 export function normalizeCodemodeArgs(raw: unknown): unknown {
@@ -1055,6 +1102,7 @@ export function normalizeCodemodeArgs(raw: unknown): unknown {
     if (mapped) out.interpreter = mapped;
   }
   aliasValueStrict(out, "bg", "background", "codemode");
+  aliasValueStrict(out, "timeout_ms", "timeoutMs", "codemode");
   aliasScalarStringStrict(out, "workdir", "cwd", "codemode");
   aliasScalarStringStrict(out, "root", "cwd", "codemode");
   if (typeof out.action === "string" && out.action.trim()) {
