@@ -3,7 +3,7 @@ title: "jeito Ideas, Experiments & Cross-Ecosystem Ledger"
 description: "Complete record of adopted breakthroughs, high-potential candidates under active refinement, under-the-radar external mechanisms to port, and discarded ideas with exact logical and empirical reasons."
 tags: [jeito, evolution, experiments, architecture, research]
 created: 2026-11-30
-updated: "2026-12-01 01Z"
+updated: "2026-12-02 02Z"
 status: active
 owns: "Permanent review ledger of harness proposals, experiments, refinement candidates, and reasoned rejections"
 audience: contributor
@@ -35,6 +35,10 @@ related: [docs/evolution/ATLAS.md, docs/harness-evolution-protocol.md]
 
 ### 5. Cross-Domain Markdown/ICM Vault & `.cache/web/` Provenance Graph
 - **What & Why:** Indexes `.md`/`.mdx`/`.txt` `[[wikilinks]]`, `[links](doc.md#sec)`, `owns:`/`related:`/`supersedes:`, incoming `referencedBy` backlinks, `[SUPERSEDED BY]` warnings, and `[historical code refs (superseded doc — do not rewrite history)]` vs active `[broken code refs]` (including `Parent.property` container members like `EnterpriseTier.includedSeats`), plus `.cache/web/` session QMD indexing with mandatory `[untrusted web · <url>]` badges.
+
+### 6. Piece 100x-1 — Unified Graph Transmission, Qualified Caller Truth, `REPLACE MATCH` Hardening, `docs_search` Proof Zeroes & Node/Python Probe Physics
+- **What & Why:** Unified `package.json` `#imports` / workspace-export / `tsconfig` `extends` / Rust `Enum::Variant` resolution in `pi-nav` + TS fallbacks, added precision cold-repo `[Graph]` hub cues on `find`/`grep` (with `isSafeGraphSyncRoot` safety gate), sealed qualified same-file caller + Rust qualified `planted_canary` truth (`R3-1`), hardened `REPLACE MATCH` blank-line and `@@` separator handling, surfaced `docs_search` proof-carrying zeroes (`nonDocFilesInScope`, `citedPathsMissing`, bounded `hiddenDocsSkipped`), and added native TS `enum`/parameter-property/CommonJS `.cts` + Python 3 auto-return/1:1 traceback parity plus `probe.edit` graduation hints (`tests/piece-100x-1.test.mjs`, 23/23 un-mocked L3 checks).
+- **Observed Agent Behavior (Verified):** `BDSR === 0`; `G2` cold `[Graph]` -> Turn-2 `refs` resolved `9/9` `#context/*` imports + `probe.promote`; `G9` achieved `ΔH = +2.00`.
 
 ---
 
