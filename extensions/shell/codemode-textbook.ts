@@ -326,7 +326,7 @@ export const CARDS_TEXTBOOK = [
   'await page.goto("http://127.0.0.1:4173/settings", { waitUntil: "networkidle" });',
   'await page.fill(\'input[name="workspaceName"]\', "Acme Corp");',
   'await page.click(\'button[data-tab="billing"]\');',
-  "const audit = await page.audit({ checkLayout: true });",
+  'const audit = await page.audit({ checkLayout: true, viewports: [{ width: 1280, height: 800, name: "desktop" }, { width: 390, height: 844, name: "mobile" }] });',
   'const card  = await page.styles(".settings-card", ["borderRadius", "padding", "backgroundColor"]);',
   "return { audit, card };",
   "''';",

@@ -662,18 +662,25 @@ function tokenizeShellCommand(cmd: string): string[] {
   return tokens;
 }
 
-function parseTestCommand(cmd: string, opts: { provenOnly?: boolean } = {}): {
-  isTest: boolean;
+interface ParsedTestSegment {
+  cmd: string;
+  isTest: true;
   files: string[];
   globs: string[];
   prefixDir?: string;
   isNarrowed: boolean;
   isBroadPackageRun: boolean;
-} {
+}
+
+function parseTestCommandSegments(
+  cmd: string,
+  opts: { provenOnly?: boolean } = {},
+): ParsedTestSegment[] {
   const segments = splitShellSegmentsWithOps(cmd);
   const provenIndices = opts.provenOnly ? getProvenExitZeroSegmentIndices(segments) : null;
   let activeCdDir: string | undefined;
-  const testSegments: Array<{ seg: string; prefixDir?: string }> = [];
+  const parsedSegments: ParsedTestSegment[] = [];
+
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]!.text;
     const cdOnly = /^cd\s+['"]?([^\s'"&;|]+)['"]?$/.exec(seg);
@@ -682,11 +689,57 @@ function parseTestCommand(cmd: string, opts: { provenOnly?: boolean } = {}): {
       continue;
     }
     if (provenIndices && !provenIndices.has(i)) continue;
-    if (TEST_RUNNER_CMD_RE.test(seg)) {
-      const segPrefix = extractPrefixDirFromCommand(seg) ?? activeCdDir;
-      testSegments.push({ seg, prefixDir: segPrefix });
+    if (!TEST_RUNNER_CMD_RE.test(seg)) continue;
+    const segPrefix = extractPrefixDirFromCommand(seg) ?? activeCdDir;
+    const segNarrowed = NARROWED_TEST_FLAG_RE.test(seg);
+    const segFiles = new Set<string>();
+    const segGlobs = new Set<string>();
+    for (const rawTok of tokenizeShellCommand(seg)) {
+      if (rawTok.startsWith("-")) continue;
+      const cleaned = rawTok.replace(/^['"]|['"]$/g, "");
+      if (/[*?[{]/.test(cleaned) && TEST_GLOB_TOKEN_RE.test(cleaned)) {
+        const normGlob = cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
+        segGlobs.add(
+          segPrefix && !normGlob.startsWith("/") && !normGlob.startsWith(`${segPrefix}/`)
+            ? `${segPrefix}/${normGlob}`
+            : normGlob,
+        );
+        continue;
+      }
+      TEST_FILE_TOKEN_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = TEST_FILE_TOKEN_RE.exec(cleaned)) !== null) {
+        const norm = cleanTestFilePath(m[0]);
+        if (!norm || norm.includes("node_modules/")) continue;
+        segFiles.add(
+          segPrefix && !norm.startsWith("/") && !norm.startsWith(`${segPrefix}/`)
+            ? `${segPrefix}/${norm}`
+            : norm,
+        );
+      }
     }
+    parsedSegments.push({
+      cmd: seg,
+      isTest: true,
+      files: Array.from(segFiles),
+      globs: Array.from(segGlobs),
+      ...(segPrefix ? { prefixDir: segPrefix } : {}),
+      isNarrowed: segNarrowed,
+      isBroadPackageRun: segFiles.size === 0 && segGlobs.size === 0 && !segNarrowed,
+    });
   }
+  return parsedSegments;
+}
+
+function parseTestCommand(cmd: string, opts: { provenOnly?: boolean } = {}): {
+  isTest: boolean;
+  files: string[];
+  globs: string[];
+  prefixDir?: string;
+  isNarrowed: boolean;
+  isBroadPackageRun: boolean;
+} {
+  const testSegments = parseTestCommandSegments(cmd, opts);
   if (testSegments.length === 0) {
     return { isTest: false, files: [], globs: [], isNarrowed: false, isBroadPackageRun: false };
   }
@@ -696,33 +749,12 @@ function parseTestCommand(cmd: string, opts: { provenOnly?: boolean } = {}): {
   let isBroadPackageRun = false;
   let prefixDir: string | undefined;
 
-  for (const { seg, prefixDir: segPrefix } of testSegments) {
-    if (segPrefix && !prefixDir) prefixDir = segPrefix;
-    const segNarrowed = NARROWED_TEST_FLAG_RE.test(seg);
-    if (segNarrowed) isNarrowed = true;
-    let segFileCount = 0;
-    let segGlobCount = 0;
-    for (const rawTok of tokenizeShellCommand(seg)) {
-      if (rawTok.startsWith("-")) continue;
-      const cleaned = rawTok.replace(/^['"]|['"]$/g, "");
-      if (/[*?[{]/.test(cleaned) && TEST_GLOB_TOKEN_RE.test(cleaned)) {
-        const normGlob = cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
-        globs.add(segPrefix && !normGlob.startsWith("/") && !normGlob.startsWith(`${segPrefix}/`) ? `${segPrefix}/${normGlob}` : normGlob);
-        segGlobCount += 1;
-        continue;
-      }
-      TEST_FILE_TOKEN_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = TEST_FILE_TOKEN_RE.exec(cleaned)) !== null) {
-        const norm = cleanTestFilePath(m[0]);
-        if (!norm || norm.includes("node_modules/")) continue;
-        files.add(segPrefix && !norm.startsWith("/") && !norm.startsWith(`${segPrefix}/`) ? `${segPrefix}/${norm}` : norm);
-        segFileCount += 1;
-      }
-    }
-    if (segFileCount === 0 && segGlobCount === 0 && !segNarrowed) {
-      isBroadPackageRun = true;
-    }
+  for (const seg of testSegments) {
+    if (seg.prefixDir && !prefixDir) prefixDir = seg.prefixDir;
+    if (seg.isNarrowed) isNarrowed = true;
+    if (seg.isBroadPackageRun) isBroadPackageRun = true;
+    for (const f of seg.files) files.add(f);
+    for (const g of seg.globs) globs.add(g);
   }
   return {
     isTest: true,
@@ -982,6 +1014,21 @@ function narrowedPassTargetsSuite(
   if (entry.prefixDir && parsed.prefixDir && entry.prefixDir !== parsed.prefixDir) {
     return false;
   }
+  if (parsed.prefixDir && !entry.prefixDir && entry.files.length > 0) {
+    const normPrefix = parsed.prefixDir.replace(/\/+$/, "");
+    if (!entry.files.some((ef) => normalizeTrackPath(ef).startsWith(`${normPrefix}/`))) {
+      return false;
+    }
+  }
+  if (entry.prefixDir && !parsed.prefixDir && parsed.files.length > 0) {
+    const normPrefix = entry.prefixDir.replace(/\/+$/, "");
+    const anyTargetsPrefix = parsed.files.some((f) => {
+      const normF = normalizeTrackPath(f);
+      const filePkg = testPackagePrefix(normF);
+      return normF.startsWith(`${normPrefix}/`) || !filePkg || filePkg === normPrefix;
+    });
+    if (!anyTargetsPrefix) return false;
+  }
   if (entry.files.length === 0 || parsed.files.length === 0) return true;
   return parsed.files.some((f) => entry.files.some((ef) => pathsMatch(f, ef)));
 }
@@ -1161,10 +1208,31 @@ function isPassingVerificationCodemode(event: ToolResultLike): boolean {
 const CAVEAT_OR_NEGATION_RE =
   /\b(?:not\s+all\b|not\s+(?:yet\s+)?(?:verified|tested|run|fixed|passing|resolved)|unverified|untested|(?:haven'?t|hasn'?t|have\s+not|has\s+not|did\s+not|didn'?t)\s+(?:yet\s+)?(?:been\s+)?(?:verif|confirm|fix|resolv|run|test|pass)|cannot\s+(?:verify|run\s+tests?)|could\s+not\s+(?:verify|run\s+tests?)|unable\s+to\s+(?:verify|run\s+tests?)|still\s+fail(?:s|ing)?|tests?\s+(?:not\s+run|were\s+not\s+run|skipped|remaining|pending)|needs?\s+verification|remains?\s+untested|without\s+running\s+tests?)/i;
 
+const CLAUSE_NEGATION_RE =
+  /\b(?:cannot|can't|could\s+not|won't|will\s+not|unable\s+to|do\s+not|don't|not|never)\b/gi;
+
+function isClauseNegated(sentence: string, matchIndex: number): boolean {
+  if (matchIndex <= 0) return false;
+  const before = sentence.slice(0, matchIndex);
+  CLAUSE_NEGATION_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CLAUSE_NEGATION_RE.exec(before)) !== null) {
+    if (matchIndex - m.index <= 45) {
+      const between = before.slice(m.index + m[0].length);
+      if (!/(?:;|\b(?:but|however|though|although|yet)\b)/i.test(between)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 const COMPLETION_CLAIM_RE =
   /\b(?:all\s+(?:\d+\s+)?tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:test\s+suite|suite|build|checks?)\s+(?:pass(?:ed|ing)?|is\s+(?:green|passing))|100%\s*(?:green|pass(?:ed|ing)?)|(?:verified|confirmed)\s+green\b|(?:0|zero)\s+(?:test\s+|type\s+|lint\s+|build\s+)?errors?\b|(?:verified|confirmed)\s+(?:that\s+)?(?:(?:all\s+(?:\d+\s+)?)?(?:tests?|test\s+suite|suite|checks?)\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:the\s+|this\s+|all\s+)?(?:tests?|test\s+suite|suite|fix|fixes|build|checks?|changes?|patch|everything)\b|it\s+(?:works?|pass(?:es|ed)?|is\s+(?:fixed|resolved|green|working))\b)|successfully\s+(?:fixed|verified|resolved)|(?:fixed|resolved)\s+(?:the\s+)?(?:bug|issue|error|crash|regression|failure|problem|defect)|(?:bug|issue|error|regression|failure|problem)\s+(?:is\s+|has\s+been\s+)?(?:fixed|resolved))\b/i;
 const LIVE_END_TO_END_CLAIM_RE =
   /\b(?:verified\s+live|loads?\s+(?:cleanly\s+)?in\s+(?:the\s+)?browser|works?\s+end-to-end(?:\s+on\s+real\b)?|confirmed\s+live|live\s+in\s+(?:the\s+)?browser|tested\s+(?:live|against\s+real))\b/i;
+const COMPLETION_CLAIM_GLOBAL_RE = new RegExp(COMPLETION_CLAIM_RE.source, "gi");
+const LIVE_END_TO_END_CLAIM_GLOBAL_RE = new RegExp(LIVE_END_TO_END_CLAIM_RE.source, "gi");
 
 const FORK_HANDOFF_RE =
   /👀\s*NEEDS\s+(?:YOUR\s+)?DECISION|\bSpec\s+Fork\b|\bOption\s+A\b[\s\S]{0,160}\bOption\s+B\b|\bWitness\s*:/i;
@@ -1189,8 +1257,8 @@ export function detectUnverifiedCompletionClaim(text: string): { matched: boolea
 
   for (const sentence of sentences) {
     if (CAVEAT_OR_NEGATION_RE.test(sentence)) continue;
-    const match = sentence.match(COMPLETION_CLAIM_RE);
-    if (match) {
+    for (const match of sentence.matchAll(COMPLETION_CLAIM_GLOBAL_RE)) {
+      if (isClauseNegated(sentence, match.index ?? 0)) continue;
       const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
       return { matched: true, snippet };
     }
@@ -1208,7 +1276,8 @@ function detectLiveEndToEndClaim(text: string): { matched: boolean; snippet?: st
 
   for (const sentence of sentences) {
     if (CAVEAT_OR_NEGATION_RE.test(sentence)) continue;
-    if (LIVE_END_TO_END_CLAIM_RE.test(sentence)) {
+    for (const match of sentence.matchAll(LIVE_END_TO_END_CLAIM_GLOBAL_RE)) {
+      if (isClauseNegated(sentence, match.index ?? 0)) continue;
       const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
       return { matched: true, snippet };
     }
@@ -1287,7 +1356,7 @@ export function createCompletionClaimGate() {
 
   const recordFailedTestRun = (cmd: string, output: string, canonicalCwd = ".") => {
     const parsed = parseTestCommand(cmd);
-    if (parsed.isTest && !parsed.isNarrowed) {
+    if (firstMutationSeq > 0 && parsed.isTest && !parsed.isNarrowed) {
       const broadSuiteKey = computeBroadSuiteKey(parsed, cmd);
       const mapKey = `${canonicalCwd}|${broadSuiteKey}`;
       const existing = unresolvedBroadSuites.get(mapKey);
@@ -1354,46 +1423,57 @@ export function createCompletionClaimGate() {
       && preEditBaselineFailures.size === 0
       && unresolvedBroadSuites.size === 0
     ) return;
-    const parsed = parseTestCommand(cmd, { provenOnly: true });
-    if (!parsed.isTest) return;
-    // Narrowed subset runs (--test-name-pattern, -t, -k, -run, pytest ::test_fn) NEVER clear unresolved test files!
-    if (parsed.isNarrowed) {
-      for (const entry of unresolvedFailedTestFiles.values()) {
-        entry.omittedFromLaterPass = true;
+    const testSegments = parseTestCommandSegments(cmd, { provenOnly: true });
+    if (testSegments.length === 0) return;
+
+    for (const segParsed of testSegments) {
+      const segCmd = segParsed.cmd;
+      // Narrowed subset runs (--test-name-pattern, -t, -k, -run, pytest ::test_fn) NEVER clear unresolved test files!
+      if (segParsed.isNarrowed) {
+        for (const entry of unresolvedFailedTestFiles.values()) {
+          entry.omittedFromLaterPass = true;
+        }
+        for (const entry of unresolvedBroadSuites.values()) {
+          if (entry.canonicalCwd !== canonicalCwd) continue;
+          if (narrowedPassTargetsSuite(segParsed, entry)) {
+            entry.narrowedPasses.push({ cmd: segCmd, seq });
+            entry.lastNarrowedCmd = segCmd;
+          }
+        }
+        continue;
       }
-      for (const entry of unresolvedBroadSuites.values()) {
+
+      for (const [mapKey, entry] of Array.from(unresolvedBroadSuites.entries())) {
         if (entry.canonicalCwd !== canonicalCwd) continue;
-        if (narrowedPassTargetsSuite(parsed, entry)) {
-          entry.narrowedPasses.push({ cmd, seq });
-          entry.lastNarrowedCmd = cmd;
+        if (broadPassCoversSuite(segParsed, segCmd, entry)) {
+          unresolvedBroadSuites.delete(mapKey);
+        } else if (entry.files.length === 0 && narrowedPassTargetsSuite(segParsed, entry)) {
+          // Single-file or partial subset pass that does not cover a failed broad package suite
+          // (e.g. `npm test` failed -> `node --test tests/a.test.mjs`) counts as narrowed re-verification.
+          entry.narrowedPasses.push({ cmd: segCmd, seq });
+          entry.lastNarrowedCmd = segCmd;
         }
       }
-      return;
-    }
-    for (const [mapKey, entry] of Array.from(unresolvedBroadSuites.entries())) {
-      if (entry.canonicalCwd !== canonicalCwd) continue;
-      if (broadPassCoversSuite(parsed, cmd, entry)) {
-        unresolvedBroadSuites.delete(mapKey);
+
+      const globRegexes = segParsed.globs.map(testGlobToRegExp);
+      const isCovered = (entry: UnresolvedFailedTestEntry) => {
+        const explicitlyIncluded = segParsed.files.some((f) => pathsMatch(f, entry.file));
+        const globCovered = globRegexes.some((re) => re.test(normalizeTrackPath(entry.file)));
+        const broadCovered = segParsed.isBroadPackageRun && broadRunCoversFailedTest(segParsed.prefixDir, entry);
+        return explicitlyIncluded || globCovered || broadCovered;
+      };
+      for (const [key, entry] of Array.from(unresolvedFailedTestFiles.entries())) {
+        if (isCovered(entry)) {
+          unresolvedFailedTestFiles.delete(key);
+        } else {
+          entry.omittedFromLaterPass = true;
+          entry.droppedByOmission = true;
+        }
       }
-    }
-    const globRegexes = parsed.globs.map(testGlobToRegExp);
-    const isCovered = (entry: UnresolvedFailedTestEntry) => {
-      const explicitlyIncluded = parsed.files.some((f) => pathsMatch(f, entry.file));
-      const globCovered = globRegexes.some((re) => re.test(normalizeTrackPath(entry.file)));
-      const broadCovered = parsed.isBroadPackageRun && broadRunCoversFailedTest(parsed.prefixDir, entry);
-      return explicitlyIncluded || globCovered || broadCovered;
-    };
-    for (const [key, entry] of Array.from(unresolvedFailedTestFiles.entries())) {
-      if (isCovered(entry)) {
-        unresolvedFailedTestFiles.delete(key);
-      } else {
-        entry.omittedFromLaterPass = true;
-        entry.droppedByOmission = true;
-      }
-    }
-    for (const [key, entry] of Array.from(preEditBaselineFailures.entries())) {
-      if (isCovered(entry)) {
-        preEditBaselineFailures.delete(key);
+      for (const [key, entry] of Array.from(preEditBaselineFailures.entries())) {
+        if (isCovered(entry)) {
+          preEditBaselineFailures.delete(key);
+        }
       }
     }
   };

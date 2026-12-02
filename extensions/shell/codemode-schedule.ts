@@ -359,7 +359,11 @@ export function analyzeChronosLedger(
   // --- Plane B: Cross-Process TOCTOU & Unserialized Config Clobber ---
   // Track per-path cross-PID read -> other-PID write -> original-PID unlocked write.
   const fsEvents = events.filter(
-    (e) => e.plane === "B" && (e.op === "read" || e.op === "write" || e.op === "rename") && e.path,
+    (e) =>
+      e.plane === "B"
+      && (e.op === "read" || e.op === "write" || e.op === "rename" || e.op === "append")
+      && e.path
+      && !isToolchainCacheOrLogPath(e.path),
   );
   // Per path: map of pid -> last unlocked read event & whether another pid wrote since that read.
   interface PendingReadState {
@@ -389,8 +393,9 @@ export function analyzeChronosLedger(
       continue;
     }
 
-    // ev.op === "write" || ev.op === "rename"
-    if (!ev.hasLock) {
+    // ev.op === "write" || ev.op === "rename" || ev.op === "append"
+    // Restrict UNSERIALIZED_CONFIG_CLOBBER to write/rename (blind O_APPEND without prior read is safe).
+    if (!ev.hasLock && (ev.op === "write" || ev.op === "rename")) {
       let writers = unlockedWritersByPath.get(targetPath);
       if (!writers) {
         writers = new Map();
@@ -491,6 +496,14 @@ function isSystemTempRoot(normDir: string): boolean {
   return false;
 }
 
+const TOOLCHAIN_CACHE_OR_LOG_RE =
+  /(?:^|\/)(?:\.npm|\.pnpm-store|\.yarn|\.cache|\.cargo|\.rustup)(?:\/|$)|\/Library\/Caches(?:\/|$)|\/node_modules\/\.cache(?:\/|$)/;
+
+function isToolchainCacheOrLogPath(rawPath: string): boolean {
+  const norm = rawPath.replace(/\\/g, "/");
+  return TOOLCHAIN_CACHE_OR_LOG_RE.test(norm);
+}
+
 export function analyzeChronosSharedContention(
   events: ChronosLedgerEvent[],
   opts: { schedDir?: string } = {},
@@ -501,7 +514,7 @@ export function analyzeChronosSharedContention(
   const recordPath = (rawPath: string | undefined, actorKey: string, includeParentDir: boolean) => {
     if (!rawPath) return;
     const norm = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (!norm) return;
+    if (!norm || isToolchainCacheOrLogPath(norm)) return;
     let set = actorSetPerPath.get(norm);
     if (!set) {
       set = new Set<string>();

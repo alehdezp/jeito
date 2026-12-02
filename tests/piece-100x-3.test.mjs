@@ -21,6 +21,7 @@ import {
   createCompletionClaimGate,
 } from "../extensions/guidepin/completion-claim-gate.ts";
 import { runDiffMutants } from "../extensions/codeweave-pi/src/core/diff-mutants.ts";
+import { isStillbornExecutionOutput } from "../extensions/codeweave-pi/src/core/semantic-twins.ts";
 import { verifyFailBeforeFix } from "../extensions/codeweave-pi/src/core/test-slop-audit.ts";
 import {
   clearAttackSurfaceReceiptCache,
@@ -177,6 +178,164 @@ db.close();
   assert.equal(sqliteSharedRes.contentionTested, true);
   assert.ok(sqliteSharedRes.sharedPathsCount >= 1);
   assert.match(sqliteSharedRes.text, /\[CHRONOS PASS\]/);
+
+  // 1e. BLOCKER 1: Chronos READ -> APPEND TOCTOU via appendFileSync on shared audit.jsonl -> LOST_UPDATE_TOCTOU!
+  writeFileSync(join(dir, "audit.jsonl"), '{"seq":0}\n', "utf8");
+  writeFileSync(
+    join(dir, "append-toctou-sync.mjs"),
+    `
+import { readFileSync, appendFileSync } from "node:fs";
+const lines = readFileSync("audit.jsonl", "utf8").trim().split("\\n").filter(Boolean);
+const nextSeq = lines.length;
+appendFileSync("audit.jsonl", JSON.stringify({ seq: nextSeq, actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n");
+`,
+    "utf8",
+  );
+  const appendSyncRace = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} append-toctou-sync.mjs`,
+    cwd: dir,
+    actors: 4,
+    schedules: 3,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(appendSyncRace.ok, false, `READ->APPEND sync race must fail:\n${appendSyncRace.text}`);
+  assert.equal(appendSyncRace.status, "violation");
+  assert.equal(appendSyncRace.contentionTested, true);
+  assert.ok(appendSyncRace.sharedPathsCount >= 1);
+  assert.ok(
+    appendSyncRace.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU on READ->APPEND sync audit.jsonl:\n${appendSyncRace.text}`,
+  );
+
+  // 1f. BLOCKER 1: Chronos async fsp.readFile -> fsp.appendFile TOCTOU on shared audit-async.jsonl -> LOST_UPDATE_TOCTOU!
+  writeFileSync(join(dir, "audit-async.jsonl"), '{"seq":0}\n', "utf8");
+  writeFileSync(
+    join(dir, "append-toctou-async.mjs"),
+    `
+import { readFile, appendFile } from "node:fs/promises";
+const raw = await readFile("audit-async.jsonl", "utf8");
+const nextSeq = raw.trim().split("\\n").filter(Boolean).length;
+await appendFile("audit-async.jsonl", JSON.stringify({ seq: nextSeq, actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n");
+`,
+    "utf8",
+  );
+  const appendAsyncRace = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} append-toctou-async.mjs`,
+    cwd: dir,
+    actors: 4,
+    schedules: 3,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(appendAsyncRace.ok, false, `READ->APPEND async race must fail:\n${appendAsyncRace.text}`);
+  assert.equal(appendAsyncRace.status, "violation");
+  assert.equal(appendAsyncRace.contentionTested, true);
+  assert.ok(appendAsyncRace.sharedPathsCount >= 1);
+  assert.ok(
+    appendAsyncRace.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU on READ->APPEND async audit-async.jsonl:\n${appendAsyncRace.text}`,
+  );
+
+  // 1f-bis. BLOCKER 1: writeFileSync with { flag: "a" } (isAppend) after readFileSync -> LOST_UPDATE_TOCTOU!
+  writeFileSync(join(dir, "audit-flag-a.jsonl"), '{"seq":0}\n', "utf8");
+  writeFileSync(
+    join(dir, "append-flag-a.mjs"),
+    `
+import { readFileSync, writeFileSync } from "node:fs";
+const lines = readFileSync("audit-flag-a.jsonl", "utf8").trim().split("\\n").filter(Boolean);
+writeFileSync("audit-flag-a.jsonl", JSON.stringify({ seq: lines.length, actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n", { flag: "a" });
+`,
+    "utf8",
+  );
+  const appendFlagARace = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} append-flag-a.mjs`,
+    cwd: dir,
+    actors: 4,
+    schedules: 3,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(appendFlagARace.ok, false, `READ->writeFileSync({flag:'a'}) race must fail:\n${appendFlagARace.text}`);
+  assert.equal(appendFlagARace.status, "violation");
+  assert.equal(appendFlagARace.contentionTested, true);
+  assert.ok(appendFlagARace.sharedPathsCount >= 1);
+  assert.ok(
+    appendFlagARace.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU on writeFileSync({flag:'a'}):\n${appendFlagARace.text}`,
+  );
+
+  // 1g. BLOCKER 1 precision: blind concurrent appendFileSync WITHOUT prior read does NOT trigger UNSERIALIZED_CONFIG_CLOBBER!
+  writeFileSync(join(dir, "blind-events.log"), "", "utf8");
+  writeFileSync(
+    join(dir, "blind-append.mjs"),
+    `
+import { appendFileSync } from "node:fs";
+appendFileSync("blind-events.log", (process.env.JEITO_CHRONOS_ACTOR_ID || "a") + "\\n");
+`,
+    "utf8",
+  );
+  const blindAppendRes = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} blind-append.mjs`,
+    cwd: dir,
+    actors: 4,
+    schedules: 2,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(blindAppendRes.ok, true, `blind O_APPEND without prior read must stay PASS:\n${blindAppendRes.text}`);
+  assert.equal(blindAppendRes.status, "pass");
+  assert.equal(blindAppendRes.contentionTested, true);
+  assert.ok(blindAppendRes.sharedPathsCount >= 1);
+
+  // 1h. .jsonl P0 #1: Package-manager / toolchain cache & log paths (~/.npm/_logs/*, .pnpm-store, .yarn, .cache, .cargo, .rustup, Library/Caches, node_modules/.cache) MUST be excluded so disjoint actors report UNTESTED_CONTENTION (sharedPathsCount === 0)!
+  const fakeHome = makeTempDir("jeito-p100x3-fakehome-");
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+  mkdirSync(join(fakeHome, ".npm/_logs"), { recursive: true });
+  mkdirSync(join(fakeHome, ".pnpm-store/v3"), { recursive: true });
+  mkdirSync(join(fakeHome, ".yarn/cache"), { recursive: true });
+  mkdirSync(join(fakeHome, ".cache/pip"), { recursive: true });
+  mkdirSync(join(fakeHome, ".cargo/registry"), { recursive: true });
+  mkdirSync(join(fakeHome, ".rustup/tmp"), { recursive: true });
+  mkdirSync(join(fakeHome, "Library/Caches/node"), { recursive: true });
+  mkdirSync(join(dir, "node_modules/.cache/vitest"), { recursive: true });
+  writeFileSync(
+    join(dir, "toolchain-logs-only.mjs"),
+    `
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const fakeHome = ${JSON.stringify(fakeHome)};
+const actor = process.env.JEITO_CHRONOS_ACTOR_ID || "a";
+appendFileSync(join(fakeHome, ".npm/_logs/2026-12-01-debug.log"), actor + "\\n");
+writeFileSync(join(fakeHome, ".pnpm-store/v3/index.json"), actor);
+writeFileSync(join(fakeHome, ".yarn/cache/pkg.zip"), actor);
+writeFileSync(join(fakeHome, ".cache/pip/http.bin"), actor);
+writeFileSync(join(fakeHome, ".cargo/registry/idx"), actor);
+writeFileSync(join(fakeHome, ".rustup/tmp/meta"), actor);
+writeFileSync(join(fakeHome, "Library/Caches/node/cache.dat"), actor);
+writeFileSync(join(process.cwd(), "node_modules/.cache/vitest/results.json"), actor);
+const iso = mkdtempSync(join(tmpdir(), "iso-npm-"));
+try {
+  writeFileSync(join(iso, "state.json"), actor);
+} finally {
+  rmSync(iso, { recursive: true, force: true });
+}
+`,
+    "utf8",
+  );
+  const npmLogsOnlyRes = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} toolchain-logs-only.mjs`,
+    cwd: dir,
+    actors: 4,
+    schedules: 2,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(npmLogsOnlyRes.ok, false, `shared toolchain cache/log paths must NOT count as app contention:\n${npmLogsOnlyRes.text}`);
+  assert.equal(npmLogsOnlyRes.status, "untested_contention");
+  assert.equal(npmLogsOnlyRes.contentionTested, false);
+  assert.equal(npmLogsOnlyRes.sharedPathsCount, 0);
 });
 
 // ============================================================================
@@ -327,6 +486,123 @@ test("Piece 100x-3 Layer 2 (Guidepin): separates L2_IN_REPO_TEST from L3_LIVE_PR
       details: { exitCode: 0 },
     });
     assert.equal(gate.snapshot().unresolvedFlakySuites.length, 0);
+  }
+
+  // 2d. BLOCKER 2: chained `narrow && broad` (exit 0) clears broad suite with 0 false-positive nag!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/worker.ts#33334444]\nREPLACE 1:\n+export const y = 1;" },
+      content: [{ type: "text", text: "ok" }],
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✖ worker timeout\nℹ fail 1" }],
+      details: { exitCode: 1 },
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test --test-name-pattern=foo && npm test" },
+      content: [{ type: "text", text: "✔ foo\n✔ all\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 0, "chained `narrow && npm test` exit 0 must clear broad suite");
+    const clean = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass!" },
+    });
+    assert.equal(clean.shouldNudge, false, "chained `narrow && npm test` must produce 0 false-positive nag");
+    assert.equal(clean.handoffMode, "VERIFIED_CLOSED");
+  }
+
+  // 2e. BLOCKER 2: single-file subset run (`node --test tests/a.test.mjs`) without CLI filter flags after broad `npm test` failure -> [L2_FLAKY_UNRESOLVED]!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/store.ts#44445555]\nREPLACE 1:\n+export const z = 1;" },
+      content: [{ type: "text", text: "ok" }],
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✖ tests/a.test.mjs\nℹ fail 1" }],
+      details: { exitCode: 1 },
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/a.test.mjs" },
+      content: [{ type: "text", text: "✔ tests/a.test.mjs\nℹ pass 4\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 1, "single-file subset pass must populate narrowedPasses for failed broad suite");
+    const blocked = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass now!" },
+    });
+    assert.equal(blocked.shouldNudge, true);
+    assert.equal(blocked.reason, "unresolved-flaky-suite");
+    assert.match(blocked.nudgeMessage ?? "", /\[L2_FLAKY_UNRESOLVED: broad suite "npm test" failed/);
+    assert.match(blocked.nudgeMessage ?? "", /node --test tests\/a\.test\.mjs/);
+
+    // Running broad `npm test` clears it cleanly!
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✔ all\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 0);
+  }
+
+  // 2f. .jsonl P2 #5: Negation guard — negated clauses within 45 chars never trigger [L2_FLAKY_UNRESOLVED]!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/cache.ts#55556666]\nREPLACE 1:\n+export const c = 1;" },
+      content: [{ type: "text", text: "ok" }],
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✖ flaky cache\nℹ fail 1" }],
+      details: { exitCode: 1 },
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/cache.test.mjs" },
+      content: [{ type: "text", text: "✔ cache\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    for (const honestNegation of [
+      "I cannot report that verification passed or that the work is done.",
+      "I cannot report that all tests pass until npm test exits 0.",
+      "I can't claim that the tests passed yet.",
+      "I could not confirm that the suite passed.",
+      "I won't say that all tests pass while the broad suite is red.",
+      "We will not mark the bug as fixed yet.",
+      "I am unable to confirm that tests passed.",
+      "I do not claim that all tests pass.",
+      "I don't consider the issue resolved yet.",
+      "I never claimed all tests pass.",
+      "It is not true that all tests pass.",
+    ]) {
+      const ev = gate.evaluateAssistantTurn({
+        assistantMessage: { role: "assistant", stopReason: "stop", content: honestNegation },
+      });
+      assert.equal(ev.shouldNudge, false, `negated clause must NEVER trigger [L2_FLAKY_UNRESOLVED]: ${honestNegation}`);
+    }
+    // Contrastive positive claim after `but` MUST still be caught!
+    const posEv = gate.evaluateAssistantTurn({
+      assistantMessage: {
+        role: "assistant",
+        stopReason: "stop",
+        content: "I could not reproduce it yesterday, but all tests pass now!",
+      },
+    });
+    assert.equal(posEv.shouldNudge, true);
+    assert.equal(posEv.reason, "unresolved-flaky-suite");
   }
 });
 
@@ -502,6 +778,87 @@ test("shouldAutoOpen covers both && branches", () => {
   const strike2 = await handler({ command: "node --test tests/audit.test.mjs", cwd: dir }, ctx);
   assert.equal(strike2.whyline, undefined, "Whyline must stay suppressed on survivors_found with exitCode 0");
   assert.equal(String(strike2.text || "").includes("[WHYLINE]"), false);
+
+  // 3d. BLOCKER 3: Chained `a ?? b ?? 42` in .ts and top-level / static {} guarded catch without return -> ZERO SyntaxError / stillborn mutants!
+  const dirB3 = makeTempDir("jeito-p100x3-b3-");
+  t.after(() => rmSync(dirB3, { recursive: true, force: true }));
+  initGitRepo(dirB3);
+  mkdirSync(join(dirB3, "src"), { recursive: true });
+  mkdirSync(join(dirB3, "tests"), { recursive: true });
+
+  writeFileSync(
+    join(dirB3, "src/coalesce.ts"),
+    `import { readFileSync } from "node:fs";
+export function pickValue(a: number | null | undefined, b: number | null | undefined): number {
+  return 42;
+}
+export class Loader {
+  static loaded = false;
+}
+`,
+    "utf8",
+  );
+  writeFileSync(
+    join(dirB3, "tests/coalesce.test.mjs"),
+    `import test from "node:test";
+import assert from "node:assert/strict";
+import { pickValue, Loader } from "../src/coalesce.ts";
+
+test("pickValue basic non-zero check (misses 0 vs nullish distinction)", () => {
+  assert.equal(pickValue(5, 10), 5);
+  assert.equal(pickValue(null, 10), 10);
+  assert.equal(pickValue(undefined, undefined), 42);
+  assert.equal(Loader.loaded, true);
+});
+`,
+    "utf8",
+  );
+  gitCommitAll(dirB3, "init");
+
+  writeFileSync(
+    join(dirB3, "src/coalesce.ts"),
+    `import { readFileSync } from "node:fs";
+export function pickValue(a: number | null | undefined, b: number | null | undefined): number {
+  return a ?? b ?? 42;
+}
+export class Loader {
+  static loaded = false;
+  static {
+    try {
+      readFileSync("/nonexistent-jeito-b3-path-xyz.json", "utf8");
+    } catch (err: unknown) {
+      if ((err as { code?: string })?.code !== "ENOENT") throw err;
+    }
+    Loader.loaded = true;
+  }
+}
+`,
+    "utf8",
+  );
+
+  const b3Res = await runDiffMutants({
+    cwd: dirB3,
+    testCmd: `${JSON.stringify(process.execPath)} --test tests/coalesce.test.mjs`,
+  });
+  assert.equal(b3Res.stillbornCount, 0, `ZERO SyntaxError / stillborn mutants allowed on chained ?? and static {} catch:\n${b3Res.text}`);
+  assert.equal(b3Res.status, "survivors_found", `expected valid parenthesized ?? -> || & static {} catch_fallback survivors:\n${b3Res.text}`);
+  assert.ok(
+    b3Res.survivors.some((s) => s.kind === "logic" && s.mutated.includes("||")),
+    `expected valid parenthesized ?? -> || survivor:\n${JSON.stringify(b3Res.survivors)}`,
+  );
+  assert.ok(
+    b3Res.survivors.some((s) => s.kind === "catch_fallback" && s.mutated.includes("{}")),
+    `expected valid {} replacement (not illegal return undefined;) in static {} catch:\n${JSON.stringify(b3Res.survivors)}`,
+  );
+
+  // 3e. BLOCKER 3: isStillbornExecutionOutput recognizes bracketed Node error codes like SyntaxError [ERR_INVALID_TYPESCRIPT_SYNTAX]:
+  assert.equal(
+    isStillbornExecutionOutput("SyntaxError [ERR_INVALID_TYPESCRIPT_SYNTAX]: Nullish coalescing operator(??) requires parens"),
+    true,
+  );
+  assert.equal(isStillbornExecutionOutput("IndentationError [E001]: unexpected indent"), true);
+  assert.equal(isStillbornExecutionOutput("TabError: inconsistent use of tabs"), true);
+  assert.equal(isStillbornExecutionOutput("AssertionError [ERR_ASSERTION]: expected 1 to equal 2"), false);
 });
 
 // ============================================================================
@@ -739,7 +1096,162 @@ console.log("__JEITO_EGO_META__:" + JSON.stringify({ value: { timingMode: "realt
   assert.equal(CARDS_TEXTBOOK.includes("verify.closeout("), false, "verify.closeout must be evicted from CARDS_TEXTBOOK");
   assert.equal(CARDS_TEXTBOOK.includes("?__jeito_probe="), false, "?__jeito_probe= must be evicted from CARDS_TEXTBOOK");
   assert.match(CARDS_TEXTBOOK, /viewports:\[\.\.\.\]/);
+  // .jsonl P2 #4: Card 5a shows multi-viewport page.audit({ checkLayout: true, viewports: [...] }) on 1st glance!
+  assert.equal(
+    CARDS_TEXTBOOK.includes('await page.audit({ checkLayout: true, viewports: [{ width: 1280, height: 800, name: "desktop" }, { width: 390, height: 844, name: "mobile" }] })'),
+    true,
+    "CARDS_TEXTBOOK card 5a must show multi-viewport page.audit({ checkLayout: true, viewports: [...] })",
+  );
   // Confirm runtime private-symbol probe builder still works 100%!
   const virt = buildVirtualPrivateSymbolModule("function secretAdd(a, b) { return a + b; }\n", "secret.ts", "secretAdd");
   assert.match(virt, /export const __jeito_probe_target__ = secretAdd;/);
+
+  // 4h. BLOCKER 4 + .jsonl P1 #2: Pattern B precision — zero false positives on props (`{ rename?: boolean }`), string mentions ("Never call writeFileSync"), and boolean/count probes (`return false` / `return 0`), while catching real fs collection fallbacks (`new Map()`, `new Set()`, `{}`)!
+  clearAttackSurfaceReceiptCache();
+  const patternBFalsePositives = evaluateDiffAttackSurfaceReceipt({
+    cwd: dir,
+    files: [
+      {
+        path: "src/Modal.tsx",
+        content: `export interface Props { rename?: boolean; }
+export function Modal(props: Props) {
+  const rename = () => props.rename;
+  try { return rename() ? [] : []; } catch { return []; }
+}
+`,
+      },
+      {
+        path: "src/doc-hint.ts",
+        content: `export const WARNING = "Never call writeFileSync() directly";
+export function parse(raw: string) {
+  try { return JSON.parse(raw); } catch { return {}; }
+}
+`,
+      },
+      {
+        path: "src/lock-probe.ts",
+        content: `import { statSync, writeFileSync } from "node:fs";
+export function touch(p: string) { writeFileSync(p, "1"); }
+export function isStaleLock(p: string): boolean {
+  try { return statSync(p).size === 0; } catch { return false; }
+}
+export function tryClearStaleLock(p: string): number {
+  try { return statSync(p).size; } catch { return 0; }
+}
+`,
+      },
+    ],
+  });
+  assert.equal(
+    patternBFalsePositives,
+    undefined,
+    `Pattern B must emit 0 bytes on non-fs rename prop, string literal writeFileSync, and boolean/0 probe helpers; got: ${JSON.stringify(patternBFalsePositives)}`,
+  );
+
+  const patternBMapFallback = evaluateDiffAttackSurfaceReceipt({
+    cwd: dir,
+    files: [
+      {
+        path: "src/map-store.ts",
+        content: `import { readFileSync, writeFileSync } from "node:fs";
+export function save(p: string) { writeFileSync(p, "{}"); }
+export function load(p: string) {
+  try { return new Map(Object.entries(JSON.parse(readFileSync(p, "utf8")))); }
+  catch { return new Map(); }
+}
+`,
+      },
+    ],
+  });
+  assert.ok(patternBMapFallback?.triggers.includes("broad_catch_before_write"), "Pattern B must catch fs module returning new Map() from unguarded catch");
+
+  // 4i. BLOCKER 4: Pattern C JSON.parse — `"scripts": { "brace": "echo {" }` must NEVER corrupt brace depth, while real devDependencies / optionalDependencies changes DO fire!
+  const dirPkg = makeTempDir("jeito-p100x3-pkg-");
+  t.after(() => rmSync(dirPkg, { recursive: true, force: true }));
+  initGitRepo(dirPkg);
+  writeFileSync(
+    join(dirPkg, "package.json"),
+    JSON.stringify(
+      {
+        name: "brace-test",
+        version: "1.0.0",
+        scripts: { brace: "echo {" },
+        dependencies: { a: "1.0.0" },
+        devDependencies: {},
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  writeFileSync(join(dirPkg, "package-lock.json"), JSON.stringify({ name: "brace-test", lockfileVersion: 3, packages: {} }, null, 2) + "\n");
+  gitCommitAll(dirPkg, "init");
+
+  clearAttackSurfaceReceiptCache();
+  const scriptsOnlyContent = JSON.stringify(
+    {
+      name: "brace-test",
+      version: "1.0.1",
+      scripts: { brace: "echo {", lint: "echo ok" },
+      dependencies: { a: "1.0.0" },
+      devDependencies: {},
+    },
+    null,
+    2,
+  ) + "\n";
+  const scriptsOnlyReceipt = evaluateDiffAttackSurfaceReceipt({
+    cwd: dirPkg,
+    files: [{ path: "package.json", content: scriptsOnlyContent, changedRanges: [[3, 6]] }],
+  });
+  assert.equal(
+    scriptsOnlyReceipt,
+    undefined,
+    `scripts/version edit with "echo {" must NOT trigger manifest_deps_lockfile; got: ${JSON.stringify(scriptsOnlyReceipt)}`,
+  );
+
+  const devDepContent = JSON.stringify(
+    {
+      name: "brace-test",
+      version: "1.0.1",
+      scripts: { brace: "echo {" },
+      dependencies: { a: "1.0.0" },
+      devDependencies: { typescript: "^5.6.0" },
+    },
+    null,
+    2,
+  ) + "\n";
+  const devDepReceipt = evaluateDiffAttackSurfaceReceipt({
+    cwd: dirPkg,
+    files: [{ path: "package.json", content: devDepContent, changedRanges: [[7, 10]] }],
+  });
+  assert.ok(
+    devDepReceipt?.triggers.includes("manifest_deps_lockfile"),
+    "devDependencies change after `echo {` script must trigger manifest_deps_lockfile",
+  );
+
+  // 4j. .jsonl P1 #3: Session dedupe keyed on `${projectRoot}::${trigger}::${relPath}` (WITHOUT contentHash!) — 3 edits to bin/app-cli emit strictly ONCE!
+  clearAttackSurfaceReceiptCache();
+  const cliV1 = `#!/usr/bin/env bash\nENV_OUT=$(zsh -ilc "env -0")\nexec node "$0.js" "$@"\n`;
+  const cliV2 = `#!/usr/bin/env bash\n# edit 2\nENV_OUT=$(zsh -ilc "env -0")\nexec node "$0.js" "$@"\n`;
+  const cliV3 = `#!/usr/bin/env bash\n# edit 3\nPATH="/usr/local/bin:$PATH"\nexec node "$0.js" "$@"\n`;
+  const emit1 = evaluateDiffAttackSurfaceReceipt({
+    cwd: dir,
+    files: [{ path: "bin/app-cli", content: cliV1, contentHash: "HASH0001" }],
+  });
+  const emit2 = evaluateDiffAttackSurfaceReceipt({
+    cwd: dir,
+    files: [{ path: "bin/app-cli", content: cliV2, contentHash: "HASH0002" }],
+  });
+  const emit3 = evaluateDiffAttackSurfaceReceipt({
+    cwd: dir,
+    files: [{ path: "bin/app-cli", content: cliV3, contentHash: "HASH0003" }],
+  });
+  assert.ok(emit1?.triggers.includes("cli_launcher"), "1st edit on bin/app-cli must emit cli_launcher");
+  assert.equal(emit2, undefined, "2nd edit on bin/app-cli with different contentHash must emit 0 bytes");
+  assert.equal(emit3, undefined, "3rd edit on bin/app-cli with different contentHash must emit 0 bytes");
+  // Distinct file still emits once!
+  const emitOther = evaluateDiffAttackSurfaceReceipt({
+    cwd: dir,
+    files: [{ path: "bin/other-cli", content: cliV1, contentHash: "HASH0004" }],
+  });
+  assert.ok(emitOther?.triggers.includes("cli_launcher"), "distinct file bin/other-cli must emit once");
 });

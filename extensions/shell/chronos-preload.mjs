@@ -623,6 +623,9 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     ? canonicalizePath(process.env.NODE_COMPILE_CACHE)
     : "";
 
+  const TOOLCHAIN_CACHE_OR_LOG_RE =
+    /(?:^|\/)(?:\.npm|\.pnpm-store|\.yarn|\.cache|\.cargo|\.rustup)(?:\/|$)|\/Library\/Caches(?:\/|$)|\/node_modules\/\.cache(?:\/|$)/;
+
   function shouldIgnoreFsPath(canonPath) {
     if (!canonPath) return true;
     if (CANON_LOG_PATH && canonPath === CANON_LOG_PATH) return true;
@@ -630,6 +633,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     if (canonPath.startsWith("/dev/") || canonPath.startsWith("/proc/") || canonPath.startsWith("/sys/")) return true;
     if (canonPath.includes("/node_modules/") || canonPath.endsWith("chronos-preload.mjs")) return true;
     if (canonPath.includes("/.cache/v8/") || canonPath.includes("/v8-compile-cache")) return true;
+    if (TOOLCHAIN_CACHE_OR_LOG_RE.test(canonPath.replace(/\\/g, "/"))) return true;
     if (/\/\.chronos-(?:actor|setup|invariant|fn)-runner\.mjs$|\/\.chronos-probe-test-/.test(canonPath)) return true;
     return false;
   }
@@ -755,7 +759,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
         }
         if (isSlowActor) {
           const writeWaitDeadline = performance.now() + Math.max(ms, 80);
-          while (performance.now() < writeWaitDeadline && !hasPeerOpInLedger(canonPath, ["write", "rename"])) {
+          while (performance.now() < writeWaitDeadline && !hasPeerOpInLedger(canonPath, ["write", "rename", "append"])) {
             Atomics.wait(toctouScratch, 0, 0, 4);
           }
           return;
@@ -780,7 +784,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
       }
       if (isSlowActor) {
         const writeWaitDeadline = performance.now() + Math.max(ms, 80);
-        while (performance.now() < writeWaitDeadline && !hasPeerOpInLedger(canonPath, ["write", "rename"])) {
+        while (performance.now() < writeWaitDeadline && !hasPeerOpInLedger(canonPath, ["write", "rename", "append"])) {
           await new Promise((res) => origSetTimeout(res, 4));
         }
         return;
@@ -847,7 +851,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     const canon = canonicalizePath(p);
     const ignored = shouldIgnoreFsPath(canon);
     const isAppend = isAppendWriteOptions(options);
-    if (!ignored && !isAppend) {
+    if (!ignored && (!isAppend || recentReadPaths.has(canon))) {
       maybeInjectSyncToctouPause(canon);
     }
     const label = ignored ? "" : stampCurrentSyncOp(`fs.writeFileSync("${canon.slice(-64)}")`);
@@ -907,8 +911,12 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
 
   fs.appendFileSync = function chronosAppendFileSync(p, data, options) {
     const canon = canonicalizePath(p);
+    const ignored = shouldIgnoreFsPath(canon);
+    if (!ignored && recentReadPaths.has(canon)) {
+      maybeInjectSyncToctouPause(canon);
+    }
     const res = origAppendFileSync(p, data, options);
-    if (!shouldIgnoreFsPath(canon)) {
+    if (!ignored) {
       appendEvent({ plane: "B", op: "append", path: canon, hasLock: isPathLocked(canon) });
     }
     return res;
@@ -1145,12 +1153,13 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const wrapFspWriteFile = async function chronosFspWriteFile(p, data, options) {
     const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
     const canon = canonicalizePath(p);
+    const ignored = shouldIgnoreFsPath(canon);
     const isAppend = isAppendWriteOptions(options);
-    if (!shouldIgnoreFsPath(canon) && !isAppend) {
+    if (!ignored && (!isAppend || recentReadPaths.has(canon))) {
       await maybeInjectAsyncToctouPause(canon);
     }
     const res = await origFspWriteFile(p, data, options);
-    if (!shouldIgnoreFsPath(canon)) {
+    if (!ignored) {
       appendEvent({ plane: "B", op: isAppend ? "append" : "write", path: canon, hasLock: isPathLocked(canon) });
     }
     if (!fromHarness) await pctYieldPromise("fs.promises.writeFile");
@@ -1207,8 +1216,12 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const wrapFspAppendFile = async function chronosFspAppendFile(p, data, options) {
     const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
     const canon = canonicalizePath(p);
+    const ignored = shouldIgnoreFsPath(canon);
+    if (!ignored && recentReadPaths.has(canon)) {
+      await maybeInjectAsyncToctouPause(canon);
+    }
     const res = await origFspAppendFile(p, data, options);
-    if (!shouldIgnoreFsPath(canon)) {
+    if (!ignored) {
       appendEvent({ plane: "B", op: "append", path: canon, hasLock: isPathLocked(canon) });
     }
     if (!fromHarness) await pctYieldPromise("fs.promises.appendFile");

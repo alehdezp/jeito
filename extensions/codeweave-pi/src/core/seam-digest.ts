@@ -3073,6 +3073,7 @@ export interface AttackSurfaceFileInput {
   content: string;
   changedRanges?: Array<[number, number]>;
   contentHash?: string;
+  beforeContent?: string;
 }
 
 export interface DiffAttackSurfaceReceipt {
@@ -3094,9 +3095,12 @@ const ATTACK_SURFACE_LINES: Record<AttackSurfaceTriggerKind, string> = {
 const CLI_LAUNCHER_PATH_RE = /(?:^|\/)bin\/[^/]+$|\.(?:sh|bash|zsh|ksh|fish|command)$/i;
 const CLI_LAUNCHER_SHEBANG_RE = /^#!\s*\/(?:usr\/bin\/env\s+)?(?:ba|z|k|da)?sh\b/m;
 const CLI_LAUNCHER_HUNK_RE = /(?:(?:^|[\s"'`])-[a-zA-Z]*[il][a-zA-Z]*(?:\s|$|["'`])|\benv\s+-0\b|\bPATH=|\bBASH_SOURCE\b|\$0\b|\bexec\s+)/m;
-const STATE_WRITE_CALL_RE = /\b(?:writeFileSync|writeFile|renameSync|rename|appendFileSync|appendFile|createWriteStream|write_text|write_bytes)\b|\bopenSync\s*\([^)]*['"][wa+]|\bopen\s*\([^)]*['"][wa+]/;
-const CATCH_EMPTY_RETURN_RE = /\breturn\s*(?:\{[^;]*\}|\[\s*\]|""|''|(?:null|undefined|0|false)\b)/;
-const MANIFEST_DEP_KEY_RE = /"(dependencies|peerDependencies|workspaces)"\s*:/;
+const STATE_WRITE_CALL_RE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|renameSync|rename|truncateSync|truncate|cpSync)\s*\(/;
+const JS_FS_IMPORT_RE = /(?:\bfrom\s*['"](?:node:)?fs(?:\/promises)?['"]|\brequire\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\)|\bimport\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\))/;
+const PY_STATE_WRITE_CALL_RE = /\b(?:write_text|write_bytes|replace|rename|truncate)\s*\(/;
+const PY_OPEN_WRITE_RE = /\bopen\s*\([^)]*['"][wa+]/;
+const CATCH_EMPTY_RETURN_RE = /\breturn\s*(?:\{[^;]*\}|\[\s*\]|new\s+(?:Map|Set)(?:<[^>()]*>)?\s*\()/;
+const MANIFEST_DEP_KEY_RE = /"(dependencies|devDependencies|peerDependencies|optionalDependencies|workspaces)"\s*:/;
 const MANIFEST_PKG_PATH_RE = /^(?:package\.json|(?:extensions|packages)\/[^/]+\/package\.json)$/;
 
 const emittedAttackSurfaceDigests = new Set<string>();
@@ -3133,9 +3137,10 @@ function countNewlinesBefore(text: string, index: number): number {
 
 function hasBroadCatchFallbackInWriteModule(content: string, ext: string, changedRanges?: Array<[number, number]>): boolean {
   const stripped = stripCommentsOnly(content, ext);
-  if (!STATE_WRITE_CALL_RE.test(stripped)) return false;
+  const masked = blankOutStringsAndComments(content, ext);
 
   if (ext === ".py") {
+    if (!PY_STATE_WRITE_CALL_RE.test(masked) && !PY_OPEN_WRITE_RE.test(stripped)) return false;
     const lines = stripped.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const m = /^(\s*)except\b([^:]*):/.exec(lines[i]!);
@@ -3155,21 +3160,24 @@ function hasBroadCatchFallbackInWriteModule(content: string, ext: string, change
       if (!rangeOverlapsAny(i + 1, end + 1, changedRanges)) continue;
       const body = bodyLines.join("\n");
       if (/\b(?:FileNotFoundError|ENOENT|raise)\b/.test(header + "\n" + body)) continue;
-      if (/\breturn\s*(?:\{\s*\}|\[\s*\]|None|""|''|0|False|\{[^\n]*\})\b/.test(body)) {
+      if (/\breturn\s*(?:\{\s*\}|\[\s*\]|set\(\s*\)|dict\(\s*\)|list\(\s*\)|\{[^\n]*\})/.test(body)) {
         return true;
       }
     }
     return false;
   }
 
+  if (!JS_FS_IMPORT_RE.test(stripped)) return false;
+  if (!STATE_WRITE_CALL_RE.test(masked)) return false;
+
   const catchRe = /\bcatch\s*(?:\([^)]*\))?\s*\{/g;
   let match: RegExpExecArray | null;
-  while ((match = catchRe.exec(stripped)) !== null) {
+  while ((match = catchRe.exec(masked)) !== null) {
     const openBrace = match.index + match[0].length - 1;
     let depth = 0;
     let closeBrace = -1;
-    for (let i = openBrace; i < stripped.length; i++) {
-      const ch = stripped[i];
+    for (let i = openBrace; i < masked.length; i++) {
+      const ch = masked[i];
       if (ch === "{") depth++;
       else if (ch === "}") {
         depth--;
@@ -3180,12 +3188,86 @@ function hasBroadCatchFallbackInWriteModule(content: string, ext: string, change
       }
     }
     if (closeBrace < 0) continue;
-    const startLine = countNewlinesBefore(stripped, match.index);
-    const endLine = countNewlinesBefore(stripped, closeBrace);
+    const startLine = countNewlinesBefore(masked, match.index);
+    const endLine = countNewlinesBefore(masked, closeBrace);
     if (!rangeOverlapsAny(startLine, endLine, changedRanges)) continue;
-    const body = stripped.slice(openBrace + 1, closeBrace);
-    if (/\bENOENT\b/.test(body) || /\bthrow\b/.test(body)) continue;
-    if (CATCH_EMPTY_RETURN_RE.test(body)) return true;
+    const strippedBody = stripped.slice(openBrace + 1, closeBrace);
+    const maskedBody = masked.slice(openBrace + 1, closeBrace);
+    if (/\bENOENT\b/.test(strippedBody) || /\bthrow\b/.test(maskedBody)) continue;
+    if (CATCH_EMPTY_RETURN_RE.test(maskedBody)) return true;
+  }
+  return false;
+}
+
+function extractManifestDepSections(obj: Record<string, unknown> | null): string {
+  return JSON.stringify({
+    dependencies: obj?.dependencies ?? null,
+    devDependencies: obj?.devDependencies ?? null,
+    peerDependencies: obj?.peerDependencies ?? null,
+    optionalDependencies: obj?.optionalDependencies ?? null,
+    workspaces: obj?.workspaces ?? null,
+  });
+}
+
+function hasAnyManifestDepSection(obj: Record<string, unknown> | null): boolean {
+  const isNonEmpty = (v: unknown): boolean => {
+    if (Array.isArray(v)) return v.length > 0;
+    if (v && typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+    return false;
+  };
+  return (
+    isNonEmpty(obj?.dependencies)
+    || isNonEmpty(obj?.devDependencies)
+    || isNonEmpty(obj?.peerDependencies)
+    || isNonEmpty(obj?.optionalDependencies)
+    || isNonEmpty(obj?.workspaces)
+  );
+}
+
+function packageJsonFallbackLineScan(content: string, changedRanges?: Array<[number, number]>): boolean {
+  if (!changedRanges || changedRanges.length === 0) return false;
+  const lines = content.split("\n");
+  const changedLineSet = new Set<number>();
+  for (const [s, e] of changedRanges) {
+    for (let ln = Math.max(1, s); ln <= Math.min(lines.length, e); ln++) changedLineSet.add(ln);
+  }
+  let depth = 0;
+  let activeTopKey: string | null = null;
+  const depKeys = new Set(["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "workspaces"]);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const ln = i + 1;
+    if (depth === 1) {
+      const keyMatch = /^\s*"([^"]+)"\s*:/.exec(line);
+      if (keyMatch) activeTopKey = keyMatch[1]!;
+    }
+    if (changedLineSet.has(ln)) {
+      if (MANIFEST_DEP_KEY_RE.test(line)) return true;
+      if (activeTopKey && depKeys.has(activeTopKey)) return true;
+    }
+    let inString = false;
+    let escaped = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j]!;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === "{" || ch === "[") depth++;
+      else if (ch === "}" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+        if (depth <= 1) activeTopKey = null;
+      }
+    }
   }
   return false;
 }
@@ -3195,65 +3277,49 @@ function packageJsonChangedDepSections(
   relPath: string,
   projectRoot: string,
   changedRanges?: Array<[number, number]>,
+  beforeContent?: string,
 ): boolean {
-  const lines = content.split("\n");
-  if (changedRanges && changedRanges.length > 0) {
-    const changedLineSet = new Set<number>();
-    for (const [s, e] of changedRanges) {
-      for (let ln = Math.max(1, s); ln <= Math.min(lines.length, e); ln++) changedLineSet.add(ln);
+  // Prefer JSON.parse on before/after manifest sections directly so string values
+  // like `"scripts": { "brace": "echo {" }` never corrupt brace-depth tracking.
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const raw = JSON.parse(content);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
     }
-    let depth = 0;
-    let activeTopKey: string | null = null;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const ln = i + 1;
-      if (depth === 1) {
-        const keyMatch = /^\s*"([^"]+)"\s*:/.exec(line);
-        if (keyMatch) activeTopKey = keyMatch[1]!;
-      }
-      if (changedLineSet.has(ln)) {
-        if (MANIFEST_DEP_KEY_RE.test(line)) return true;
-        if (activeTopKey === "dependencies" || activeTopKey === "peerDependencies" || activeTopKey === "workspaces") {
-          return true;
-        }
-      }
-      for (const ch of line) {
-        if (ch === "{" || ch === "[") depth++;
-        else if (ch === "}" || ch === "]") {
-          depth = Math.max(0, depth - 1);
-          if (depth <= 1) activeTopKey = null;
-        }
-      }
+  } catch {
+    return packageJsonFallbackLineScan(content, changedRanges);
+  }
+  if (!parsed) return false;
+
+  let beforeRaw: string | undefined = typeof beforeContent === "string" ? beforeContent : undefined;
+  if (beforeRaw === undefined) {
+    try {
+      beforeRaw = execFileSync("git", ["show", `HEAD:${relPath}`], {
+        cwd: projectRoot,
+        encoding: "utf8",
+        timeout: 1_500,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      beforeRaw = undefined;
     }
-    return false;
+  }
+  if (beforeRaw !== undefined) {
+    try {
+      const rawBefore = JSON.parse(beforeRaw);
+      if (rawBefore && typeof rawBefore === "object" && !Array.isArray(rawBefore)) {
+        return extractManifestDepSections(parsed) !== extractManifestDepSections(rawBefore as Record<string, unknown>);
+      }
+    } catch {
+      return packageJsonFallbackLineScan(content, changedRanges);
+    }
   }
 
-  // Full write: check parsed manifest sections (and compare against HEAD if tracked).
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(content) as Record<string, unknown>;
-  } catch {
-    return false;
+  if (changedRanges && changedRanges.length > 0) {
+    return packageJsonFallbackLineScan(content, changedRanges);
   }
-  const extractDeps = (obj: Record<string, unknown> | null) => JSON.stringify({
-    dependencies: obj?.dependencies ?? null,
-    peerDependencies: obj?.peerDependencies ?? null,
-    workspaces: obj?.workspaces ?? null,
-  });
-  const hasAny = Boolean(parsed?.dependencies || parsed?.peerDependencies || parsed?.workspaces);
-  if (!hasAny) return false;
-  try {
-    const headRaw = execFileSync("git", ["show", `HEAD:${relPath}`], {
-      cwd: projectRoot,
-      encoding: "utf8",
-      timeout: 1_500,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const headParsed = JSON.parse(headRaw) as Record<string, unknown>;
-    return extractDeps(parsed) !== extractDeps(headParsed);
-  } catch {
-    return true;
-  }
+  return hasAnyManifestDepSection(parsed);
 }
 
 function isRootLockfileUnmodified(projectRoot: string, editedRelPaths: ReadonlySet<string>): boolean {
@@ -3290,7 +3356,7 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
   }
 
   const triggeredSet = new Set<AttackSurfaceTriggerKind>();
-  const matchedFileDigests: string[] = [];
+  const newDedupeKeys: string[] = [];
 
   for (const file of params.files) {
     const abs = resolve(params.cwd, file.path);
@@ -3298,7 +3364,7 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
     if (!rel || !file.content) continue;
     const content = normalizeToLF(stripBom(file.content).text);
     const ext = extname(rel).toLowerCase();
-    let fileTriggered = false;
+    const fileTriggers: AttackSurfaceTriggerKind[] = [];
 
     // Pattern A: CLI/shell launcher hunk touching -i, -l, -ilc, env -0, PATH=, BASH_SOURCE, $0, or exec
     if (
@@ -3307,8 +3373,7 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
     ) {
       const hunkText = sliceChangedText(content, file.changedRanges, 2);
       if (CLI_LAUNCHER_HUNK_RE.test(hunkText)) {
-        triggeredSet.add("cli_launcher");
-        fileTriggered = true;
+        fileTriggers.push("cli_launcher");
       }
     }
 
@@ -3318,39 +3383,41 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
       && !isTestLikePath(rel)
       && hasBroadCatchFallbackInWriteModule(content, ext, file.changedRanges)
     ) {
-      triggeredSet.add("broad_catch_before_write");
-      fileTriggered = true;
+      fileTriggers.push("broad_catch_before_write");
     }
 
-    // Pattern C: package.json dependencies/peerDependencies/workspaces changed while root package-lock.json is unmodified
+    // Pattern C: package.json dependency/workspace sections changed while root package-lock.json is unmodified
     if (
       MANIFEST_PKG_PATH_RE.test(rel)
-      && packageJsonChangedDepSections(content, rel, projectRoot, file.changedRanges)
+      && packageJsonChangedDepSections(content, rel, projectRoot, file.changedRanges, file.beforeContent)
       && isRootLockfileUnmodified(projectRoot, editedRelSet)
     ) {
-      triggeredSet.add("manifest_deps_lockfile");
-      fileTriggered = true;
+      fileTriggers.push("manifest_deps_lockfile");
     }
 
-    if (fileTriggered) {
-      const h = file.contentHash || createHash("sha256").update(content).digest("hex").slice(0, 12);
-      matchedFileDigests.push(`${rel}#${h}`);
+    for (const trigger of fileTriggers) {
+      const dedupeKey = `${projectRoot}::${trigger}::${rel}`;
+      if (emittedAttackSurfaceDigests.has(dedupeKey)) continue;
+      newDedupeKeys.push(dedupeKey);
+      triggeredSet.add(trigger);
     }
   }
 
   if (triggeredSet.size === 0) return undefined;
   const triggers = Array.from(triggeredSet).sort() as AttackSurfaceTriggerKind[];
+  const uniqueNewKeys = Array.from(new Set(newDedupeKeys)).sort();
   const digest = createHash("sha256")
-    .update(`${projectRoot}|${triggers.join(",")}|${matchedFileDigests.sort().join(",")}`)
+    .update(uniqueNewKeys.join("|"))
     .digest("hex")
     .slice(0, 16);
 
-  if (emittedAttackSurfaceDigests.has(digest)) return undefined;
-  if (emittedAttackSurfaceDigests.size >= MAX_EMITTED_ATTACK_SURFACE_DIGESTS) {
-    const oldest = emittedAttackSurfaceDigests.values().next().value;
-    if (oldest !== undefined) emittedAttackSurfaceDigests.delete(oldest);
+  for (const key of uniqueNewKeys) {
+    if (emittedAttackSurfaceDigests.size >= MAX_EMITTED_ATTACK_SURFACE_DIGESTS) {
+      const oldest = emittedAttackSurfaceDigests.values().next().value;
+      if (oldest !== undefined) emittedAttackSurfaceDigests.delete(oldest);
+    }
+    emittedAttackSurfaceDigests.add(key);
   }
-  emittedAttackSurfaceDigests.add(digest);
 
   const lines = triggers.slice(0, 3).map(t => ATTACK_SURFACE_LINES[t]);
   return {

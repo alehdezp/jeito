@@ -7,6 +7,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import * as nodeModule from "node:module";
 import { createRequire } from "node:module";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -352,6 +353,42 @@ function synthesizeJsTsMutantsForFile(
   const lines = sourceText.split("\n");
   const candidates: SynthesizedMutant[] = [];
   const seenMutantKeys = new Set<string>();
+  const isJsx = ext === ".tsx" || ext === ".jsx";
+  const transpileOpts: TypeScriptModule.TranspileOptions = {
+    fileName: relPath,
+    reportDiagnostics: true,
+    compilerOptions: {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      ...(isJsx ? { jsx: ts.JsxEmit.React } : {}),
+      allowJs: true,
+    },
+  };
+  const stripTypeScriptTypesFn = (
+    nodeModule as {
+      stripTypeScriptTypes?: (code: string, options?: { mode?: "strip" | "transform" }) => string;
+    }
+  ).stripTypeScriptTypes;
+  const passesStripSyntaxCheck = (code: string): boolean => {
+    if (typeof stripTypeScriptTypesFn !== "function") return true;
+    try {
+      stripTypeScriptTypesFn(code, { mode: "transform" });
+      return true;
+    } catch (err) {
+      const errCode = (err as { code?: string } | null)?.code;
+      if (errCode === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") return true;
+      return false;
+    }
+  };
+  const baselineTranspile = ts.transpileModule(sourceText, transpileOpts);
+  const baselineHasTsDiags = (baselineTranspile.diagnostics?.length ?? 0) > 0;
+  const baselineStripOk = passesStripSyntaxCheck(isJsx ? baselineTranspile.outputText : sourceText);
+  const isMutantSyntaxValid = (mutatedContent: string): boolean => {
+    const tr = ts.transpileModule(mutatedContent, transpileOpts);
+    if (!baselineHasTsDiags && (tr.diagnostics?.length ?? 0) > 0) return false;
+    if (baselineStripOk && !passesStripSyntaxCheck(isJsx ? tr.outputText : mutatedContent)) return false;
+    return true;
+  };
 
   const pushMutant = (
     start: number,
@@ -370,6 +407,7 @@ function synthesizeJsTsMutantsForFile(
     if (!origLine || origLine === mutLine) return;
     const dedupeKey = `${lineNo}:${mutLine}`;
     if (seenMutantKeys.has(dedupeKey)) return;
+    if (!isMutantSyntaxValid(mutatedContent)) return;
     seenMutantKeys.add(dedupeKey);
     candidates.push({
       file: relPath,
@@ -381,6 +419,17 @@ function synthesizeJsTsMutantsForFile(
       mutatedContent,
     });
   };
+
+  const isNullishOrLogicalBin = (n: TypeScriptModule.Node | undefined): boolean =>
+    Boolean(
+      n
+      && ts.isBinaryExpression(n)
+      && (
+        n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+        || n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        || n.operatorToken.kind === ts.SyntaxKind.BarBarToken
+      ),
+    );
 
   const isStringLikeExpr = (expr: TypeScriptModule.Expression): boolean =>
     ts.isStringLiteral(expr)
@@ -445,7 +494,19 @@ function synthesizeJsTsMutantsForFile(
       } else if (opKind === ts.SyntaxKind.BarBarToken) {
         pushMutant(opStart, opEnd, "&&", "logic", 94);
       } else if (opKind === ts.SyntaxKind.QuestionQuestionToken) {
-        pushMutant(opStart, opEnd, "||", "logic", 82);
+        const needsParens =
+          isNullishOrLogicalBin(node.parent)
+          || isNullishOrLogicalBin(node.left)
+          || isNullishOrLogicalBin(node.right);
+        if (needsParens) {
+          const leftRaw = sourceText.slice(node.left.getStart(sf), node.left.getEnd());
+          const rightRaw = sourceText.slice(node.right.getStart(sf), node.right.getEnd());
+          const leftExpr = isNullishOrLogicalBin(node.left) ? `(${leftRaw})` : leftRaw;
+          const rightExpr = isNullishOrLogicalBin(node.right) ? `(${rightRaw})` : rightRaw;
+          pushMutant(node.getStart(sf), node.getEnd(), `(${leftExpr} || ${rightExpr})`, "logic", 82);
+        } else {
+          pushMutant(opStart, opEnd, "||", "logic", 82);
+        }
       }
     } else if (ts.isCatchClause(node) && !isInsideTypeContext(ts, node)) {
       const catchStartLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
@@ -524,7 +585,7 @@ function synthesizeJsTsMutantsForFile(
           const firstThrow = throwStmts[0]!;
           const fallbackText = fallbackReturns[0]
             ? sourceText.slice(fallbackReturns[0].getStart(sf), fallbackReturns[0].getEnd())
-            : "return undefined;";
+            : "{}";
           pushMutant(
             firstThrow.getStart(sf),
             firstThrow.getEnd(),

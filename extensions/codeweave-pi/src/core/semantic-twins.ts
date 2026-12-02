@@ -1025,7 +1025,7 @@ export function isStillbornExecutionOutput(output: string, mutatedField?: string
   // Go compiler / build errors
   if (/\[build failed\]/.test(output) || /\bcannot use .+ as .+ value\b/.test(output) || /\bundefined:\s+[A-Za-z_]/.test(output)) return true;
   // Syntax errors across JS/TS/Python/Ruby
-  if (/\b(?:SyntaxError|IndentationError|TabError):/.test(output)) return true;
+  if (/\b(?:SyntaxError|IndentationError|TabError)(?:\s*\[[^\]]+\])?:/.test(output)) return true;
   // Missing attribute on the exact mutated field in Python
   if (mutatedField) {
     const escaped = mutatedField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
