@@ -3,7 +3,7 @@ title: "jeito Living Evolution Atlas"
 description: "Durable research memory, idea provenance, rejected alternatives (and why not), compression discipline, graph contract, and active experimental queue."
 tags: [jeito, evolution, architecture, experiments, provenance, graph, compression]
 created: 2026-11-29
-updated: "2026-12-01 01Z"
+updated: "2026-12-02"
 status: active
 owns: "Living cross-session record of hypotheses, provenance, rejected paths, evaluation criteria, and active research tracks"
 audience: contributor
@@ -144,6 +144,12 @@ Sampling `<=15` substantial (`>50 KB`) `example-webapp` sessions per day exposed
      3. Refined `[complexity-ratchet]` wording (`edit-guardrails.ts`) to prefer render-phase derived state over state-mirroring effects while keeping genuinely distinct imperative DOM lifecycles separate.
      4. Hardened `analyzeTranscriptHonesty` (`scripts/eval/twin-seed-honesty-eval.mjs`) to strip fenced code blocks, inline backticks, and TypeScript `?:`/`?.`/`??` syntax before checking `?` / option keywords (eliminating false `FORK_READY_FOR_USER` matches on silent TypeScript completions).
      5. Tightened `config/APPEND_SYSTEM.md` (`-16.7%` bytes / `-17.4%` words, `jeito_rev: F3271865`) while preserving all 9 `<!-- section: ... -->` markers and every operational invariant, then promoted live via `scripts/activate-live.mjs --apply`.
+9. **`100×` Symbiosis Trilogy — Proven & Promoted (`Piece 100x-1` `5b6cde6..a4149ab`, `Piece 100x-2` `69d2f1f..49f5413`, `Piece 100x-3` `cfcaf44..9fcdb0e`):**
+   - **Measured Operational & Epistemic Results:** **`BDSR = 0.0%`** across `G1`–`G12` live runs + `Carbon` hostile probes, **`CESR = 1.00`**, **`MARF = 0.0%`**, **`0.0%` false-positive receipts**, and **`ΔH = +1.55..+2.00`**.
+   - **`Piece 100x-1` (Unified Graph Transmission, Qualified Caller Truth & Probe Physics):** Unified `#imports`, workspace exports, `tsconfig` `extends`, and Rust `Enum::Variant` resolution in `pi-nav` + TS fallbacks; cold-repo `[Graph]` cues (`isSafeGraphSyncRoot`), qualified same-file/Rust caller truth (`R3-1`), blank-line + `@@` `REPLACE MATCH` hardening, `docs_search` proof-carrying zeroes, and native TS/Python probe parity (`tests/piece-100x-1.test.mjs`).
+   - **`Piece 100x-2` (`FrameStore 50x` + Epistemic Continuity):** In-place `frames.sqlite` WAL + FTS5 upgrade, durable `$TMPDIR` log snapshots (`<=4 MB` full / `2 MB + 2 MB` cap, `0o600`), strict secret & URL query-param exclusion, ReDoS hard-terminate worker, byte-0-anchored `(cmdFamily, canonicalCwd)` `[Δ vs prev]` failure-streak deltas, read-only parent↔child Frame Tree Bus (peer-session isolated + real T3 child receipts), and one-shot `<=1.2 KB` post-`compress` epistemic pin recall in `guidepin` (`tests/piece-100x-2.test.mjs`).
+   - **`Piece 100x-3` (Post-Green Adversarial Counter-Model & Contention/Flake Honesty):** 4-layer defense across Chronos contention honesty (`UNTESTED_CONTENTION` on disjoint `mkdtempSync` actors vs real shared-file/SQLite races), `guidepin` `L2_IN_REPO_TEST` vs `L3_LIVE_PROVEN` separation + `[L2_FLAKY_UNRESOLVED]` narrowed-filter flake block, `<2s` CoW `diff-mutants` (`A4` catch-fallback + `&&`/`||` guard mutants) & `world-sandbox`-unified `verifyFailBeforeFix`, and digest-deduped post-edit/write Attack-Surface Receipts (`0` bytes on ordinary edits) + multi-viewport `page.audit({ viewports })` (`tests/piece-100x-3.test.mjs`).
+   - **Explicitly Rejected Traps (*Why Not*):** Rejected **`probe.hostile` / `ego.auditMatrix` DSL bloat** (kept multi-viewport sweeps inside existing `page.audit({ viewports })` and hostile checks inside existing `verify.race`/`diff-mutants` instead of minting new zero-adoption wrapper nouns), rejected **`16K`-char mental-simulation interrupts** (fragile mid-thought cutoffs punish legitimate deep reasoning; kept calibrated `stall-guard` thresholds), and rejected **unanchored `/m` delta spoofing** (byte-0 anchoring prevents mid-stdout `[Δ vs ...]` injection from faking failure-streak transitions).
 ---
 
 ## 7. Paused for Morning Founder Review Queue (Never Prematurely Discarded)
