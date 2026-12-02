@@ -26,7 +26,7 @@ import {
   latestRefreshBucket,
   tokenBucket,
 } from "./append-salience.ts";
-import promptRuntime, { LENS_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
+import promptRuntime, { LENS_ENTRY_TYPE, PARENT_FRAMES_MOUNTED_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
 import { COMPLETION_CLAIM_GATE_ENTRY_TYPE } from "./completion-claim-gate.ts";
 
 const appendFixture = "HOST APPEND MUST NOT BE COPIED INTO A REMINDER";
@@ -178,12 +178,14 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     COMPLETION_CLAIM_GATE_ENTRY_TYPE,
     LENS_ENTRY_TYPE,
     POST_COMPRESS_RECALL_ENTRY_TYPE,
+    PARENT_FRAMES_MOUNTED_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
   assert.equal(partnerMarkerLabel(INVERT_ENTRY_TYPE), "⟡ 2-strike invert");
   assert.equal(partnerMarkerLabel(COMPLETION_CLAIM_GATE_ENTRY_TYPE), "⟡ Completion-claim gate");
   assert.equal(partnerMarkerLabel(POST_COMPRESS_RECALL_ENTRY_TYPE), "⟡ Post-compress frame recall");
+  assert.equal(partnerMarkerLabel(PARENT_FRAMES_MOUNTED_ENTRY_TYPE), "⟡ Parent frames mounted");
   assert.equal(partnerMarkerLine(INVERT_ENTRY_TYPE), "\x1b[95m⟡ 2-strike invert\x1b[0m");
 });
 

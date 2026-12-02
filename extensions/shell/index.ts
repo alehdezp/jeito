@@ -20,6 +20,7 @@ import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works
 import { JEITO_DENSITY_BUDGETS, selectCardRows, splitPhysicalLines, nextDensityReveals, footerOmissionTiers, fitOmissionFooter, type JeitoCardRow } from "./jeito-card-layout.ts";
 import { normalizeBashArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import {
+  closeEvidenceStore,
   computeChildFramesHostReceipt,
   computeSubagentHostReceipt,
   expandByteZeroJeitoAttach,
@@ -28,7 +29,7 @@ import {
   getFrameStore,
   resolveAllowedSubagentSessionFile,
 } from "./codemode-evidence.ts";
-import { isSecretWorkspacePath } from "./secret-redactor.ts";
+import { isSecretWorkspacePath, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
 const UI_CONDENSED_LINES = JEITO_DENSITY_BUDGETS.condensed;
@@ -471,7 +472,17 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   const capabilityLedger = new CapabilityLedger();
   const codemodeRoots = new Map<string, string>();
   const retainedCodemodeRoots = new Set<string>();
-  const toolCallMeta = new Map<string, { command?: string; cwd?: string; startedAt: number }>();
+  const toolCallMeta = new Map<string, { command?: string; cwd?: string; paths?: string[]; startedAt: number }>();
+  const activeToolsCalls = new Map<string, { request?: string; innerRecorded: Set<string> }>();
+  let activeSessionKey: string | undefined;
+  const getRegisteredTools = () => {
+    try {
+      if (typeof pi?.getAllTools === "function") return pi.getAllTools();
+      if (typeof pi?.getActiveTools === "function") return pi.getActiveTools();
+    } catch {}
+    return undefined;
+  };
+  const frameStoreFor = (ctx?: any) => getFrameStore(ctx, undefined, undefined, { registeredTools: getRegisteredTools() });
   const releaseCodemodeRoot = (rootId: string) => {
     retainedCodemodeRoots.delete(rootId);
     for (const [id, root] of codemodeRoots) if (root === rootId) codemodeRoots.delete(id);
@@ -483,6 +494,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const adapted = createCodemodeAdapter(native, session, {
         retainRoot: id => { retainedCodemodeRoots.add(id); codemodeRoots.set(id, id); }, releaseRoot: releaseCodemodeRoot,
         capabilityLedger,
+        getRegisteredTools,
       });
       // Modern Pi admits native MCP calls through reachesTools, which the adapter
       // preserves. Older Pi needs the already-prepared native schema bridge.
@@ -507,7 +519,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
               .join("\n")
             : "");
       if (rawPrompt && rawPrompt.trim()) {
-        getFrameStore(ctx).record({ kind: "prompt", trust: "user", payload: rawPrompt });
+        frameStoreFor(ctx).record({ kind: "prompt", trust: "user", payload: rawPrompt });
       }
     } catch {}
   });
@@ -542,6 +554,22 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           cwd: typeof jobObj?.cwd === "string" ? jobObj.cwd : (ctx?.cwd ?? process.cwd()),
           startedAt: Date.now(),
         });
+      } else if (event.toolName === "read") {
+        const paths: string[] = [];
+        if (typeof input.path === "string" && input.path.trim()) paths.push(input.path.trim());
+        if (Array.isArray(input.paths)) {
+          for (const p of input.paths) {
+            if (typeof p === "string" && p.trim()) paths.push(p.trim());
+          }
+        }
+        if (paths.length > 0) {
+          toolCallMeta.set(event.toolCallId, { paths, startedAt: Date.now() });
+        }
+      } else if (event.toolName === "tools") {
+        activeToolsCalls.set(event.toolCallId, {
+          request: typeof input.request === "string" ? input.request : undefined,
+          innerRecorded: new Set<string>(),
+        });
       }
 
       let field: string | undefined;
@@ -550,11 +578,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       else if (event.toolName === "mcp__t3-code__delegate_task") field = typeof input.prompt === "string" ? "prompt" : "task";
       if (field) {
         toolCallMeta.set(event.toolCallId, { cwd: ctx?.cwd ?? process.cwd(), startedAt: Date.now() });
-        try { getFrameStore(ctx).registerAsActiveParent(ctx?.cwd); } catch {}
+        try { frameStoreFor(ctx).registerAsActiveParent(ctx?.cwd); } catch {}
       }
       if (field && typeof input[field] === "string" && input[field].startsWith("JEITO_ATTACH:")) {
         try {
-          const expanded = await expandByteZeroJeitoAttach(input[field], getFrameStore(ctx));
+          const expanded = await expandByteZeroJeitoAttach(input[field], frameStoreFor(ctx));
           if (expanded.expanded) input[field] = expanded.text;
         } catch {}
       }
@@ -570,8 +598,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     let bashFrameBadge: string | undefined;
     let bashDeltaHeader: string | undefined;
     try {
-      const frames = getFrameStore(ctx);
+      const frames = frameStoreFor(ctx);
       const toolName = String(event?.toolName ?? "");
+      const markInnerRecorded = (recordedTool: string) => {
+        if (!recordedTool || recordedTool === "tools" || activeToolsCalls.size === 0) return;
+        for (const state of activeToolsCalls.values()) {
+          state.innerRecorded.add(recordedTool);
+        }
+      };
       const joinedText = Array.isArray(event?.content)
         ? event.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n")
         : "";
@@ -600,6 +634,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           ? frames.record({ kind: "tool", tool: toolName, trust: "tool", externalPath: logPath, payload: joinedText, ...recordExtras })
           : (joinedText ? frames.record({ kind: "tool", tool: toolName, trust: "tool", payload: joinedText, ...recordExtras }) : undefined);
         if (recorded) {
+          markInnerRecorded(toolName);
           if (norm && failureKeys) {
             const delta = frames.computeCommandFamilyDelta(norm.cmdFamily, norm.canonicalCwd, recorded.canonicalId, failureKeys);
             if (delta?.header) bashDeltaHeader = delta.header;
@@ -655,7 +690,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             trust: "untrusted_web",
             payload: joinedText,
           });
+          recordedAny = true;
         }
+        if (recordedAny) markInnerRecorded("web_fetch");
       } else if (toolName === "read") {
         const candidatePaths: string[] = [];
         const singlePath = event?.details?.path ?? event?.structuredContent?.path;
@@ -666,11 +703,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             if (typeof f?.path === "string" && f.path) candidatePaths.push(f.path);
           }
         }
-        const secretPath = candidatePaths.find((p) => isSecretWorkspacePath(p));
+        if (Array.isArray(callMeta?.paths)) {
+          for (const p of callMeta.paths) candidatePaths.push(p);
+        }
+        const secretPath = candidatePaths
+          .map((p) => stripReadSelectorSuffix(p))
+          .find((p) => p && isSecretWorkspacePath(p));
         if (secretPath) {
           frames.record({ kind: "tool", tool: "read", trust: "tool", sourceWorkspacePath: secretPath });
+          markInnerRecorded("read");
         } else if (joinedText.trim()) {
           frames.record({ kind: "tool", tool: "read", trust: "tool", payload: joinedText });
+          markInnerRecorded("read");
         }
       } else if (toolName === "mcp__t3-code__delegate_task") {
         if (joinedText.trim()) {
@@ -714,10 +758,37 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             });
           }
         }
+        markInnerRecorded("codemode");
+      } else if (toolName === "tools") {
+        const toolsState = activeToolsCalls.get(event.toolCallId);
+        activeToolsCalls.delete(event.toolCallId);
+        const executedViaTools = event?.details?.executedVia === "tools"
+          && typeof event?.details?.executedTool === "string"
+          && event.details.executedTool.trim().length > 0;
+        const executedTool = executedViaTools ? String(event.details.executedTool).trim() : "";
+        const lacksExecuteTool = /Runtime context lacks ctx\.executeTool\(\)/.test(joinedText);
+        const innerAlreadyRecorded = Boolean(
+          executedViaTools
+          && !lacksExecuteTool
+          && (
+            (toolsState && toolsState.innerRecorded.has(executedTool))
+            || Boolean(frames.resolve(`last:${executedTool}`))
+          )
+        );
+        if (!innerAlreadyRecorded && (joinedText.trim() || event?.structuredContent !== undefined)) {
+          frames.record({
+            kind: "tool",
+            tool: "tools",
+            trust: "tool",
+            payload: joinedText.trim() ? joinedText : event.structuredContent,
+          });
+        }
       } else if (toolName && toolName !== "__jeito_rt") {
         const maybePath = event?.details?.path ?? event?.structuredContent?.path ?? event?.details?.file;
-        if (typeof maybePath === "string" && maybePath && isSecretWorkspacePath(maybePath)) {
-          frames.record({ kind: "tool", tool: toolName, trust: "tool", sourceWorkspacePath: maybePath });
+        const cleanMaybePath = typeof maybePath === "string" ? stripReadSelectorSuffix(maybePath) : "";
+        if (cleanMaybePath && isSecretWorkspacePath(cleanMaybePath)) {
+          frames.record({ kind: "tool", tool: toolName, trust: "tool", sourceWorkspacePath: cleanMaybePath });
+          markInnerRecorded(toolName);
         } else if (joinedText.trim() || event?.structuredContent !== undefined) {
           const trust = toolName === "web_search" ? "untrusted_web" : "tool";
           frames.record({
@@ -726,6 +797,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             trust,
             payload: joinedText.trim() ? joinedText : event.structuredContent,
           });
+          markInnerRecorded(toolName);
         }
       }
     } catch {}
@@ -810,7 +882,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         ctx?.cwd,
         options,
       );
-      const frames = getFrameStore(ctx);
+      const frames = frameStoreFor(ctx);
       const meta = frames.record({
         kind: "subagent",
         name: agentName,
@@ -852,13 +924,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // select raw output there, even if cancellation of old work fails.
     codemodeRoots.clear(); retainedCodemodeRoots.clear();
     toolCallMeta.clear();
+    activeToolsCalls.clear();
     capabilityLedger.reset();
     session.clearCodemodeCells();
-    session.setSessionId(ctx?.sessionManager?.getSessionId?.());
+    const nextSid = ctx?.sessionManager?.getSessionId?.();
+    if (activeSessionKey && activeSessionKey !== nextSid) {
+      try { closeEvidenceStore(activeSessionKey); } catch {}
+    }
+    activeSessionKey = typeof nextSid === "string" && nextSid.trim() ? nextSid : undefined;
+    session.setSessionId(nextSid);
     try { gcExpiredFrameSessions(); } catch {}
     try {
-      const sid = ctx?.sessionManager?.getSessionId?.();
-      if (sid) getFrameStore(ctx);
+      if (nextSid) frameStoreFor(ctx);
     } catch {}
     return session.cancelCodemodeJobs();
   });
@@ -954,7 +1031,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const effective = hasTarget && !p.signal && p.wait === undefined ? { ...p, wait: 30 } : p;
       return session.executeJobs(effective, signal);
     } });
-  registerShellBridgeOps({ appendEntry: (type, data) => pi.appendEntry?.(type, data), session });
+  registerShellBridgeOps({ appendEntry: (type, data) => pi.appendEntry?.(type, data), session, getRegisteredTools });
   pi.registerTool({
     name: "__jeito_rt",
     label: "__jeito_rt",
@@ -1017,6 +1094,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     },
   });
   pi.on("session_shutdown", async () => {
+    if (activeSessionKey) {
+      try { closeEvidenceStore(activeSessionKey); } catch {}
+      activeSessionKey = undefined;
+    }
+    activeToolsCalls.clear();
     await session.dispose(); codemodeRoots.clear(); retainedCodemodeRoots.clear();
   });
 }

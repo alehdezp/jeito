@@ -458,43 +458,271 @@ export function herdrWorktreeMissingNodeModulesHint(cwd, outputText) {
 const VERIFY_SEGMENT_ENV_PREFIX_RE = /^(?:(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+)/;
 const VERIFY_TIMEOUT_PREFIX_RE = /^timeout\s+(?:-\S+\s+)*\d+[smhd]?\s+/;
 
+function tokenizeVerificationArgs(raw) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        cur += raw[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { tokens.push(cur); cur = ""; }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  // Strip trailing shell redirections like `2>&1`, `>/dev/null`, `1>>out.log`
+  const clean = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (/^(?:[012]?>>?|&>|>&)\S*$/.test(tok)) {
+      if (/^(?:[012]?>>?|&>)$/.test(tok) && i + 1 < tokens.length) i++;
+      continue;
+    }
+    if (/^\d+>&\d+$/.test(tok)) continue;
+    clean.push(tok);
+  }
+  return clean;
+}
+
+function normalizeTargetToken(tok) {
+  let t = String(tok ?? "").trim();
+  if (!t) return "";
+  // Normalize redundant `./` on plain file paths while preserving Go `./pkg/...` semantics
+  if (t.startsWith("./") && !t.includes("...") && !/^--?/.test(t) && /\.[A-Za-z0-9]+(?:::|$)/.test(t)) {
+    t = t.slice(2);
+  }
+  t = t.replace(/\/{2,}/g, "/");
+  return t;
+}
+
+function formatCmdFamilyWithScope(base, filters, targets) {
+  const parts = [base];
+  if (filters.length > 0) parts.push(...filters);
+  if (targets.length > 0) parts.push(...targets);
+  const joined = parts.join(" ");
+  if (joined.length <= 140) return joined;
+  // Deterministic compact suffix for very long multi-file commands while preserving distinctness
+  let hash = 2166136261;
+  for (let i = 0; i < joined.length; i++) {
+    hash ^= joined.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return `${joined.slice(0, 126)}…#${hash.toString(16).padStart(8, "0")}`;
+}
+
+function extractScopedArgs(tokens, opts = {}) {
+  const {
+    valueFilters = new Set(),
+    boolFilters = new Set(),
+    skipValueFlags = new Set(),
+    skipSubcommands = new Set(),
+    keepDoubleDash = false,
+    sortPositionals = false,
+  } = opts;
+  const filters = [];
+  const positionals = [];
+  let sawDoubleDash = false;
+  const passthrough = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    if (tok === "--") {
+      sawDoubleDash = true;
+      continue;
+    }
+    if (sawDoubleDash) {
+      if (keepDoubleDash) {
+        // Inside `--` passthrough (npm test -- ..., cargo test -- ...), keep filters and targets, skip pure noise flags
+        if (/^--(?:nocapture|show-output|verbose|quiet|color(?:=\S+)?|no-warnings)$/.test(tok) || tok === "-v" || tok === "-q") {
+          continue;
+        }
+        const eqIdx = tok.indexOf("=");
+        if (tok.startsWith("-") && eqIdx > 0) {
+          const flag = tok.slice(0, eqIdx);
+          const val = tok.slice(eqIdx + 1);
+          if (valueFilters.has(flag)) { passthrough.push(`${flag}=${val}`); continue; }
+        }
+        if (tok.startsWith("-") && valueFilters.has(tok) && i + 1 < tokens.length) {
+          passthrough.push(`${tok}=${tokens[++i]}`);
+          continue;
+        }
+        if (tok.startsWith("-") && boolFilters.has(tok)) {
+          passthrough.push(tok);
+          continue;
+        }
+        if (!tok.startsWith("-")) {
+          passthrough.push(normalizeTargetToken(tok));
+        }
+      } else {
+        passthrough.push(normalizeTargetToken(tok));
+      }
+      continue;
+    }
+    if (positionals.length === 0 && filters.length === 0 && skipSubcommands.has(tok)) {
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx > 0) {
+        const flag = tok.slice(0, eqIdx);
+        const val = tok.slice(eqIdx + 1);
+        if (valueFilters.has(flag)) {
+          filters.push(`${flag}=${val}`);
+        }
+        continue;
+      }
+      if (valueFilters.has(tok)) {
+        const val = i + 1 < tokens.length ? tokens[++i] : "";
+        if (val) filters.push(`${tok}=${val}`);
+        continue;
+      }
+      if (boolFilters.has(tok)) {
+        filters.push(tok);
+        continue;
+      }
+      if (skipValueFlags.has(tok)) {
+        if (i + 1 < tokens.length) i++;
+        continue;
+      }
+      continue;
+    }
+    positionals.push(normalizeTargetToken(tok));
+  }
+
+  const orderedPos = sortPositionals ? [...positionals].sort() : positionals;
+  const outTargets = [...orderedPos];
+  if (passthrough.length > 0) {
+    if (keepDoubleDash) outTargets.push("--", ...passthrough);
+    else outTargets.push(...passthrough);
+  }
+  return { filters, targets: outTargets };
+}
+
 function normalizeSingleVerificationSegment(segment) {
   let s = String(segment ?? "").trim();
   if (!s) return null;
   s = s.replace(VERIFY_SEGMENT_ENV_PREFIX_RE, "").replace(VERIFY_TIMEOUT_PREFIX_RE, "").trim();
   if (!s) return null;
 
+  const tokens = tokenizeVerificationArgs(s);
+  if (tokens.length === 0) return null;
+
   // node ... --test ...
   if (/^node(?:\s|$)/.test(s) && /(?:^|\s)--test(?:\s|$)/.test(s)) {
-    return "node --test";
+    const rest = tokens.slice(1).filter((t) => t !== "--test");
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["--test-name-pattern", "--test-skip-pattern"]),
+      boolFilters: new Set(["--test-only"]),
+      skipValueFlags: new Set([
+        "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-timeout",
+        "--import", "--loader", "-r", "--require", "--conditions", "-C", "--env-file",
+        "--max-old-space-size", "--inspect", "--inspect-brk",
+      ]),
+      sortPositionals: true,
+    });
+    return formatCmdFamilyWithScope("node --test", filters, targets);
   }
   // npm / pnpm / yarn / bun [--prefix X | --filter X] [run|exec] (test[:sub] | typecheck | lint[:sub])
-  const pkgMatch = /^(npm|pnpm|yarn|bun)\s+(?:(--prefix|--filter|-C)\s+(\S+)\s+)?(?:(?:run|exec)\s+)?(test(?::[A-Za-z0-9_.:-]+)?|typecheck|lint(?::[A-Za-z0-9_.:-]+)?|vitest|jest|tsc|biome|eslint)(?:\s|$)/.exec(s);
+  const pkgMatch = /^(npm|pnpm|yarn|bun)\s+(?:(--prefix|--filter|-C)\s+(\S+)\s+)?(?:(?:run|exec)\s+)?(test(?::[A-Za-z0-9_.:-]+)?|typecheck|lint(?::[A-Za-z0-9_.:-]+)?|vitest|jest|tsc|biome|eslint)(?:\s+(.*))?$/.exec(s);
   if (pkgMatch) {
     const pm = pkgMatch[1];
     const scopeFlag = pkgMatch[2];
     const scopeVal = pkgMatch[3];
     const script = pkgMatch[4];
-    if (scopeFlag && scopeVal) return `${pm} ${scopeFlag} ${scopeVal} ${script}`;
-    return `${pm} ${script}`;
+    const base = scopeFlag && scopeVal ? `${pm} ${scopeFlag} ${scopeVal} ${script}` : `${pm} ${script}`;
+    const tailStr = pkgMatch[5]?.trim() ?? "";
+    if (!tailStr) return base;
+    const rest = tokenizeVerificationArgs(tailStr);
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["--test-name-pattern", "--test-skip-pattern", "-t", "--testNamePattern", "-k", "--grep", "-g", "--filter", "--project", "-p"]),
+      boolFilters: new Set(["--test-only"]),
+      skipValueFlags: new Set(["--reporter", "--reporters", "--concurrency", "--timeout"]),
+      keepDoubleDash: true,
+    });
+    return formatCmdFamilyWithScope(base, filters, targets);
   }
   // vitest / jest / tsc / biome / eslint (optionally via npx / pnpm exec / yarn / bunx)
-  const binMatch = /^(?:(?:npx|bunx|pnpm\s+exec|yarn)\s+)?(?:\S*\/)?(vitest|jest|tsc|biome|eslint)(?:\s|$)/.exec(s);
-  if (binMatch) return binMatch[1];
+  const binMatch = /^(?:(?:npx|bunx|pnpm\s+exec|yarn)\s+)?(?:\S*\/)?(vitest|jest|tsc|biome|eslint)(?:\s+(.*))?$/.exec(s);
+  if (binMatch) {
+    const bin = binMatch[1];
+    const tailStr = binMatch[2]?.trim() ?? "";
+    if (!tailStr) return bin;
+    const rest = tokenizeVerificationArgs(tailStr);
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["-t", "--testNamePattern", "--test-name-pattern", "--project", "-p", "-c", "--config", "--grep"]),
+      skipValueFlags: new Set(["--reporter", "--reporters", "--maxWorkers", "-w", "--pool"]),
+      skipSubcommands: new Set(bin === "vitest" ? ["run"] : []),
+      keepDoubleDash: true,
+      sortPositionals: bin === "vitest" || bin === "jest",
+    });
+    return formatCmdFamilyWithScope(bin, filters, targets);
+  }
   // pytest / python -m pytest / uv run pytest
-  if (/^(?:(?:uv\s+run|poetry\s+run)\s+)?(?:python3?\s+-m\s+)?(?:\S*\/)?pytest(?:\s|$)/.test(s)) {
-    return "pytest";
+  const pytestMatch = /^(?:(?:uv\s+run|poetry\s+run)\s+)?(?:python3?\s+-m\s+)?(?:\S*\/)?pytest(?:\s+(.*))?$/.exec(s);
+  if (pytestMatch) {
+    const tailStr = pytestMatch[1]?.trim() ?? "";
+    if (!tailStr) return "pytest";
+    const rest = tokenizeVerificationArgs(tailStr);
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["-k", "-m", "--deselect", "--ignore"]),
+      skipValueFlags: new Set(["--tb", "--maxfail", "--color", "-r", "--durations", "-o", "--rootdir", "-c", "--basetemp", "-n"]),
+      sortPositionals: true,
+    });
+    return formatCmdFamilyWithScope("pytest", filters, targets);
   }
   // ruff
-  if (/^(?:(?:uv\s+run|poetry\s+run)\s+)?(?:\S*\/)?ruff(?:\s|$)/.test(s)) {
-    return "ruff";
+  const ruffMatch = /^(?:(?:uv\s+run|poetry\s+run)\s+)?(?:\S*\/)?ruff(?:\s+(.*))?$/.exec(s);
+  if (ruffMatch) {
+    const tailStr = ruffMatch[1]?.trim() ?? "";
+    if (!tailStr) return "ruff";
+    const rest = tokenizeVerificationArgs(tailStr);
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["--select", "--ignore", "--config"]),
+      skipValueFlags: new Set(["--output-format", "--cache-dir"]),
+    });
+    return formatCmdFamilyWithScope("ruff", filters, targets);
   }
   // cargo test / check / clippy
-  const cargoMatch = /^cargo\s+(test|check|clippy)(?:\s|$)/.exec(s);
-  if (cargoMatch) return `cargo ${cargoMatch[1]}`;
+  const cargoMatch = /^cargo\s+(test|check|clippy)(?:\s+(.*))?$/.exec(s);
+  if (cargoMatch) {
+    const base = `cargo ${cargoMatch[1]}`;
+    const tailStr = cargoMatch[2]?.trim() ?? "";
+    if (!tailStr) return base;
+    const rest = tokenizeVerificationArgs(tailStr);
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["-p", "--package", "--bin", "--test", "--example", "--bench", "--features", "--target"]),
+      boolFilters: new Set(["--lib", "--bins", "--tests", "--workspace", "--all-targets", "--all-features", "--no-default-features"]),
+      skipValueFlags: new Set(["--color", "-j", "--jobs", "--message-format", "--manifest-path", "--target-dir"]),
+      keepDoubleDash: true,
+    });
+    return formatCmdFamilyWithScope(base, filters, targets);
+  }
   // go test / vet
-  const goMatch = /^go\s+(test|vet)(?:\s|$)/.exec(s);
-  if (goMatch) return `go ${goMatch[1]}`;
+  const goMatch = /^go\s+(test|vet)(?:\s+(.*))?$/.exec(s);
+  if (goMatch) {
+    const base = `go ${goMatch[1]}`;
+    const tailStr = goMatch[2]?.trim() ?? "";
+    if (!tailStr) return base;
+    const rest = tokenizeVerificationArgs(tailStr);
+    const { filters, targets } = extractScopedArgs(rest, {
+      valueFilters: new Set(["-run", "-skip", "-bench", "-tags"]),
+      skipValueFlags: new Set(["-count", "-timeout", "-p", "-parallel", "-coverprofile", "-covermode", "-cpu", "-benchtime", "-memprofile", "-cpuprofile"]),
+      sortPositionals: true,
+    });
+    return formatCmdFamilyWithScope(base, filters, targets);
+  }
 
   return null;
 }
@@ -540,6 +768,7 @@ function cleanFailureKey(raw) {
   const trimmed = String(raw ?? "")
     .replace(FAILURE_ANSI_SGR_RE, "")
     .replace(/\s+\(\d+(?:\.\d+)?\s*m?s\)\s*$/, "")
+    .replace(/\s+\d+(?:\.\d+)?(?:ms|s)\b\s*$/, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!trimmed || trimmed.length < 2) return "";

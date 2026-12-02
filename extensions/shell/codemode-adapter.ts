@@ -952,11 +952,12 @@ export function registerShellBridgeOps(options: {
   appendEntry?: (customType: string, data?: unknown) => void;
   fallbackSessionKey?: string;
   session?: any;
+  getRegisteredTools?: () => unknown;
 } = {}): { libStore: CodemodeLibStore } {
   const bridge = getCodemodeBridge();
   const libStore = options.appendEntry ? new CodemodeLibStore(options.appendEntry) : getSharedLibStore();
   (globalThis as any)[CODEMODE_LIB_STORE_KEY] = libStore;
-  const storeFor = (ctx: any) => getEvidenceStore(ctx, options.fallbackSessionKey);
+  const storeFor = (ctx: any) => getEvidenceStore(ctx, options.fallbackSessionKey, undefined, { registeredTools: options.getRegisteredTools?.() });
   const kvFor = (ctx: any) => getSharedCodemodeStore(options.session, ctx, options.fallbackSessionKey);
   bridge.set("store.get", async (args, ctx) => ({ ok: true, value: kvFor(ctx).get(String(args?.key ?? "")) }));
   bridge.set("store.set", async (args, ctx) => { kvFor(ctx).set(String(args?.key ?? ""), args?.value); return { ok: true }; });
@@ -4431,6 +4432,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   foregroundWaitSeconds?: number;
   sessionKey?: string;
   capabilityLedger?: CapabilityLedger;
+  getRegisteredTools?: () => unknown;
 } = {}): any {
   if (native?.name !== "codemode" || typeof native.execute !== "function" || native.parameters?.type !== "object" || native.parameters?.properties?.code?.type !== "string") {
     throw new Error("Installed native codemode definition is incompatible with the Shell adapter; keep the predecessor and verify the SDK contract");
@@ -4653,7 +4655,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       const resolvedEffectiveCwd = resolveEffectiveCwd(effectiveRawCwd, ctx?.cwd);
       const projectRoot = canonicalProjectRoot(resolvedEffectiveCwd);
       const cwdOverride = effectiveRawCwd !== undefined ? resolvedEffectiveCwd : undefined;
-      const evidenceStore = getEvidenceStore(ctx, fallbackSessionKey);
+      const evidenceStore = getEvidenceStore(ctx, fallbackSessionKey, undefined, { registeredTools: options.getRegisteredTools?.() });
       const sharedStore = resolveSharedStore(ctx);
       const replayJournal = resolveReplayJournal(ctx);
       const libStore = getSharedLibStore();

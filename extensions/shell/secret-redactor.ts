@@ -4,7 +4,8 @@ const CREDENTIAL_FILE_RE = /(?:^|[\s"'/=,:;(`{])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|(
 
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const KNOWN_TOKEN_PREFIX_RE = /\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g;
+const KNOWN_TOKEN_PREFIX_RE = /\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g;
+const CONTEXTUAL_SK_TOKEN_RE = /(\b(?:token|bearer|api[_-]?key|secret)\s*[:=]?\s*)sk-[A-Za-z0-9_-]{6,}\b/gi;
 const GOOGLE_OAUTH_TOKEN_RE = /(?<![A-Za-z0-9_])ya29\.[A-Za-z0-9._-]{16,}/g;
 const BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/-]{12,}=*)/gi;
 
@@ -60,14 +61,27 @@ const SECRET_EXACT_NAMES = new Set([
 ]);
 const SECRET_DIR_SEGMENTS = new Set([".ssh", ".aws", ".gnupg"]);
 
+export function stripReadSelectorSuffix(filePath: string): string {
+  if (typeof filePath !== "string") return "";
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  const driveMatch = /^([A-Za-z]:[\\/])(.*)$/.exec(trimmed);
+  if (driveMatch) {
+    return `${driveMatch[1]}${driveMatch[2]!.replace(/(?:::|:).*$/, "")}`;
+  }
+  return trimmed.replace(/(?:::|:).*$/, "");
+}
+
 export function isSecretWorkspacePath(filePath: string): boolean {
   if (typeof filePath !== "string" || !filePath) return false;
-  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  const cleanedPath = stripReadSelectorSuffix(filePath);
+  if (!cleanedPath) return false;
+  const segments = cleanedPath.split(/[\\/]+/).filter(Boolean);
   for (let idx = 0; idx < segments.length; idx++) {
     const lower = segments[idx]!.toLowerCase();
     if (idx < segments.length - 1 && SECRET_DIR_SEGMENTS.has(lower)) return true;
   }
-  const base = (segments[segments.length - 1] ?? filePath).toLowerCase();
+  const base = (segments[segments.length - 1] ?? cleanedPath).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return true;
   if (SECRET_EXACT_NAMES.has(base)) return true;
   if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
@@ -104,6 +118,7 @@ export function redactSecretsText(text: string, options: { credentialFile?: bool
   if (typeof text !== "string" || !text) return text;
   let out = text
     .replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PRIVATE_KEY]")
+    .replace(CONTEXTUAL_SK_TOKEN_RE, "$1[REDACTED]")
     .replace(KNOWN_TOKEN_PREFIX_RE, "[REDACTED]")
     .replace(GOOGLE_OAUTH_TOKEN_RE, "[REDACTED]")
     .replace(BEARER_RE, "$1[REDACTED]")

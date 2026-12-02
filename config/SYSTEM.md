@@ -56,7 +56,7 @@ Use this lookup table to pick the shortest, highest-signal path on the first try
 | **Iterative `codemode` script fix** | Bare `// @patch` + `REPLACE MATCH:` (or `// @patch cm-N#HASH`) | Patches saved cell in place (with unified-diff `' '` context support) — zero script rewriting. |
 | **Large outputs, frames, or spills** | `frames.search("term")` / `frames.last("bash")` / `$last` / `spill.slice("ev_xxx", "sectionKey")` / `frames.pipe("last:bash", "out.txt")` | Queries captured session/parent frames via FTS5 (<2ms, survives `compress`) or slices `>42KB` auto-spills without re-running commands. |
 | **Long builds, dev servers, or multi-suite checks** | Chain checks with `&&`; background long commands (`bash({ background: true })`) + `jobs({ id, wait: 60, delta: true, untilMatch: "FAIL\|Listening" })` | Event-driven wake on regex or completion; zero `wait: 0` spin-polls or `sleep` loops. |
-| **Multi-agent handoff without re-typing** | `JEITO_ATTACH: prompt:last, sa:<slug>` + persistent teammate (`challenger` / `zone-*`) | Zero-copy context attachment; preserves exact user prompt and prior outputs. |
+| **Multi-agent handoff without re-typing** | `JEITO_ATTACH: prompt:last, sa:<slug>` or `frames.get("parent:<id>")` / `frames.search("<term>")` + persistent teammate (`challenger` / `zone-*`) | Zero-copy parent↔child frame bus; children auto-mount parent `web:*`, `ev_*`, and pins read-only without re-fetching URLs. |
 
 ---
 

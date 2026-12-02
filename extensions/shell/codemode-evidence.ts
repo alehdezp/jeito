@@ -22,6 +22,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { formatCommandFamilyDeltaHeader } from "./shell-output.mjs";
 
@@ -936,6 +937,9 @@ export interface FrameMeta {
   format: "text" | "json";
   bytes: number;
   lines?: number;
+  totalLines?: number;
+  headEndLine?: number;
+  tailStartLine?: number;
   sha256: string;
   createdAt: string;
   tool?: string;
@@ -1002,6 +1006,7 @@ export interface CrossFrameSearchResult {
   totalMatches: number;
   hits: CrossFrameSearchHit[];
   matches: Array<{ id: string; source: "self" | "parent"; tool?: string; line: number; text: string }>;
+  timedOut?: boolean;
 }
 
 export interface ParsedFrameHandle {
@@ -1014,8 +1019,8 @@ export interface ParsedFrameHandle {
 
 const FRAME_HANDLE_RE = /^(?:parent:)?(?:prompt:(?:last|\d+)|sa:(?:last|[a-z0-9_-]{1,40}(?:#\d+)?)|last:[a-zA-Z0-9_:-]{1,64}|ev_[a-zA-Z0-9_-]{4,32}|tool:\d+|cm:(?:last|[A-Za-z0-9._-]{1,64})|web:(?:last|\d+)|probe:[A-Za-z0-9._-]{1,64})$/;
 const MAX_DIRECT_READ_BYTES = 4 * 1024 * 1024;       // stream line-by-line / snapshot cap at 4 MB
-const SNAPSHOT_HALF_BYTES = 2 * 1024 * 1024;         // 2 MB head + 2 MB tail when >4 MB
-const MAX_FTS_CONTENT_BYTES = 4 * 1024 * 1024;       // bound FTS5 indexed text to 4 MB
+const SNAPSHOT_HALF_BYTES = 2 * 1024 * 1024 - 2048;  // 2 MB head + 2 MB tail when >4 MB (with headroom)
+const MAX_FTS_CONTENT_BYTES = 4 * 1024 * 1024 + 65_536; // bound FTS5 indexed text without re-slicing 4 MB snapshots
 const MAX_BLOB_BYTES = 16 * 1024 * 1024;             // cap copied blobs at 16 MB
 const MAX_SPILL_GET_BYTES = 40_000;                  // prevent double-spills on spill.get
 const DEFAULT_SESSION_QUOTA_BYTES = 256 * 1024 * 1024; // 256 MB per session
@@ -1217,8 +1222,29 @@ function alignUtf8EndBuf(buf: Buffer): Buffer {
   return lead + need > buf.length ? buf.subarray(0, lead) : buf;
 }
 
-function isEphemeralTmpPath(filePath: string): boolean {
+function isPathInsideDir(filePath: string, dirPath: string): boolean {
+  if (!filePath || !dirPath) return false;
+  const fileCands: string[] = [];
+  const dirCands: string[] = [];
+  try { fileCands.push(resolve(filePath)); } catch {}
+  try { fileCands.push(realpathSync(filePath)); } catch {}
+  try { dirCands.push(resolve(dirPath)); } catch {}
+  try { dirCands.push(realpathSync(dirPath)); } catch {}
+  for (const f of fileCands) {
+    for (const d of dirCands) {
+      const prefix = d.endsWith(sep) ? d : `${d}${sep}`;
+      if (f === d || f.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+export function isEphemeralTmpPath(filePath: string, cwd?: string): boolean {
   if (!filePath) return false;
+  const effectiveCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : process.cwd();
+  if (effectiveCwd && isPathInsideDir(filePath, effectiveCwd)) {
+    return false;
+  }
   const normalized = filePath.replace(/\\/g, "/");
   if (normalized.includes("/jeito-shell-")) return true;
   const candidates: string[] = [];
@@ -1236,59 +1262,307 @@ function isEphemeralTmpPath(filePath: string): boolean {
   return false;
 }
 
+function countNewlinesInRange(fd: number, startOffset: number, endOffset: number): { newlines: number; lastByte: number } {
+  const chunkSize = 65_536;
+  const buf = Buffer.allocUnsafe(chunkSize);
+  let pos = Math.max(0, startOffset);
+  const limit = Math.max(pos, endOffset);
+  let newlines = 0;
+  let lastByte = -1;
+  while (pos < limit) {
+    const toRead = Math.min(chunkSize, limit - pos);
+    const n = readSync(fd, buf, 0, toRead, pos);
+    if (n <= 0) break;
+    for (let i = 0; i < n; i++) {
+      if (buf[i] === 0x0a) newlines++;
+    }
+    lastByte = buf[n - 1]!;
+    pos += n;
+  }
+  return { newlines, lastByte };
+}
+
 function readBoundedTextFromFile(
   srcPath: string,
   maxBytes = MAX_DIRECT_READ_BYTES,
-): { text: string; bytes: number; lines: number; truncated: boolean; secretRedacted: boolean } {
+): {
+  text: string;
+  bytes: number;
+  lines: number;
+  totalLines?: number;
+  headEndLine?: number;
+  tailStartLine?: number;
+  truncated: boolean;
+  secretRedacted: boolean;
+} {
   let fd: number | undefined;
   try {
-    fd = openSync(srcPath, "r");
-    const size = fstatSizeSafe(fd, srcPath);
+    const openFd = openSync(srcPath, "r");
+    fd = openFd;
+    const size = fstatSizeSafe(openFd, srcPath);
     let rawText = "";
     let truncated = false;
+    let totalLines: number | undefined;
+    let headEndLine: number | undefined;
+    let tailStartLine: number | undefined;
     if (size <= maxBytes) {
       const buf = Buffer.alloc(size);
       let off = 0;
       while (off < size) {
-        const n = readSync(fd, buf, off, size - off, off);
+        const n = readSync(openFd, buf, off, size - off, off);
         if (!n) break;
         off += n;
       }
       rawText = buf.subarray(0, off).toString("utf8");
+      const stripped = stripAcpTags(rawText);
+      const redacted = redactSecretsText(stripped);
+      const secretRedacted = redacted !== stripped;
+      const bytes = Buffer.byteLength(redacted, "utf8");
+      const lines = redacted ? redacted.split(/\r?\n/).length : 0;
+      return { text: redacted, bytes, lines, truncated: false, secretRedacted };
     } else {
       truncated = true;
-      const sepReserve = 128;
-      const half = Math.max(1024, Math.min(SNAPSHOT_HALF_BYTES - 64, Math.floor((maxBytes - sepReserve) / 2)));
+      const sepReserve = 256;
+      const half = Math.max(1024, Math.min(SNAPSHOT_HALF_BYTES, Math.floor((maxBytes - sepReserve) / 2)));
       const headBuf = Buffer.alloc(half);
       let hOff = 0;
       while (hOff < half) {
-        const n = readSync(fd, headBuf, hOff, half - hOff, hOff);
+        const n = readSync(openFd, headBuf, hOff, half - hOff, hOff);
         if (!n) break;
         hOff += n;
       }
-      const tailStart = Math.max(hOff, size - half);
+      const rawHeadStr = alignUtf8EndBuf(headBuf.subarray(0, hOff)).toString("utf8");
+      const lastHeadNl = rawHeadStr.lastIndexOf("\n");
+      let headClean: string;
+      let headByteEnd: number;
+      if (lastHeadNl >= 0) {
+        headClean = rawHeadStr.slice(0, lastHeadNl).replace(/\r$/, "");
+        headByteEnd = Buffer.byteLength(rawHeadStr.slice(0, lastHeadNl + 1), "utf8");
+      } else {
+        headClean = rawHeadStr.replace(/\r$/, "");
+        headByteEnd = Buffer.byteLength(rawHeadStr, "utf8");
+      }
+      const headLinesArr = headClean ? headClean.split(/\r?\n/) : [""];
+      headEndLine = headLinesArr.length;
+
+      const tailStart = Math.max(headByteEnd, size - half);
       const tailLen = size - tailStart;
       const tailBuf = Buffer.alloc(tailLen);
       let tOff = 0;
       while (tOff < tailLen) {
-        const n = readSync(fd, tailBuf, tOff, tailLen - tOff, tailStart + tOff);
+        const n = readSync(openFd, tailBuf, tOff, tailLen - tOff, tailStart + tOff);
         if (!n) break;
         tOff += n;
       }
-      const headStr = alignUtf8EndBuf(headBuf.subarray(0, hOff)).toString("utf8");
-      const tailStr = alignUtf8StartBuf(tailBuf.subarray(0, tOff)).toString("utf8");
-      const omitted = Math.max(0, tailStart - hOff);
-      rawText = `${headStr}\n...[middle omitted: ${omitted} bytes]...\n${tailStr}`;
+      const alignedTail = alignUtf8StartBuf(tailBuf.subarray(0, tOff));
+      const utf8Skip = tOff - alignedTail.length;
+      const tailAlignedOffset = tailStart + utf8Skip;
+      const rawTailStr = alignedTail.toString("utf8");
+      const firstTailNl = tailAlignedOffset > 0 ? rawTailStr.indexOf("\n") : -1;
+      let tailClean: string;
+      let tailByteStart: number;
+      if (tailAlignedOffset > 0 && firstTailNl >= 0) {
+        tailClean = rawTailStr.slice(firstTailNl + 1);
+        tailByteStart = tailAlignedOffset + Buffer.byteLength(rawTailStr.slice(0, firstTailNl + 1), "utf8");
+      } else {
+        tailClean = rawTailStr;
+        tailByteStart = tailAlignedOffset;
+      }
+      // Strip a single trailing newline so tail line splitting matches readline 1:1
+      if (tailClean.endsWith("\n")) {
+        tailClean = tailClean.slice(0, -1).replace(/\r$/, "");
+      }
+      const beforeTail = countNewlinesInRange(openFd, 0, tailByteStart);
+      const inTail = countNewlinesInRange(openFd, tailByteStart, size);
+      const totalNl = beforeTail.newlines + inTail.newlines;
+      const finalByte = inTail.lastByte >= 0 ? inTail.lastByte : beforeTail.lastByte;
+      totalLines = size === 0 ? 0 : totalNl + (finalByte === 0x0a ? 0 : 1);
+      tailStartLine = Math.min(totalLines, beforeTail.newlines + 1);
+      const omittedBytes = Math.max(0, tailByteStart - headByteEnd);
+      const omittedFrom = headEndLine + 1;
+      const omittedTo = Math.max(omittedFrom, tailStartLine - 1);
+
+      const headStripped = stripAcpTags(headClean);
+      const headRedacted = redactSecretsText(headStripped);
+      const tailStripped = stripAcpTags(tailClean);
+      const tailRedacted = redactSecretsText(tailStripped);
+      const secretRedacted = headRedacted !== headStripped || tailRedacted !== tailStripped;
+      const marker = `...[middle omitted: ${omittedBytes} bytes, lines ${omittedFrom}..${omittedTo}]...`;
+      rawText = tailRedacted
+        ? `${headRedacted}\n${marker}\n${tailRedacted}`
+        : `${headRedacted}\n${marker}`;
+      const bytes = Buffer.byteLength(rawText, "utf8");
+      return {
+        text: rawText,
+        bytes,
+        lines: totalLines,
+        totalLines,
+        headEndLine,
+        tailStartLine,
+        truncated,
+        secretRedacted,
+      };
     }
-    const stripped = stripAcpTags(rawText);
-    const redacted = redactSecretsText(stripped);
-    const secretRedacted = redacted !== stripped;
-    const bytes = Buffer.byteLength(redacted, "utf8");
-    const lines = redacted ? redacted.split(/\r?\n/).length : 0;
-    return { text: redacted, bytes, lines, truncated, secretRedacted };
   } finally {
     if (fd !== undefined) try { closeSync(fd); } catch {}
   }
+}
+
+function mapSnapshotIndexToOriginalLine(snapIdx: number, meta: FrameMeta): number | null {
+  if (
+    typeof meta.headEndLine === "number"
+    && typeof meta.tailStartLine === "number"
+    && meta.headEndLine > 0
+    && meta.tailStartLine > meta.headEndLine
+  ) {
+    if (snapIdx < meta.headEndLine) return snapIdx + 1;
+    if (snapIdx === meta.headEndLine) return null;
+    return meta.tailStartLine + (snapIdx - (meta.headEndLine + 1));
+  }
+  return snapIdx + 1;
+}
+
+export function isPotentiallyBacktrackingRegex(pattern: string): boolean {
+  if (!pattern) return false;
+  // Backreferences or lookarounds can cause exponential backtracking
+  if (/\\[1-9]/.test(pattern) || /\(\?[=!<]/.test(pattern)) return true;
+  // Walk pattern ignoring escaped chars and character classes [...] to detect nested quantifiers
+  let inClass = false;
+  const groupHasQuantOrAlt: boolean[] = [];
+  let topLevelQuantCount = 0;
+  let prevWasWildcardQuant = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupHasQuantOrAlt.push(false);
+      continue;
+    }
+    if (ch === ")") {
+      const hadInner = groupHasQuantOrAlt.pop() ?? false;
+      const next = pattern[i + 1];
+      const quantifiedGroup = next === "+" || next === "*" || next === "{";
+      if (quantifiedGroup && hadInner) return true;
+      if (quantifiedGroup && groupHasQuantOrAlt.length > 0) {
+        groupHasQuantOrAlt[groupHasQuantOrAlt.length - 1] = true;
+      }
+      continue;
+    }
+    if (ch === "|") {
+      if (groupHasQuantOrAlt.length > 0) {
+        groupHasQuantOrAlt[groupHasQuantOrAlt.length - 1] = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      if (groupHasQuantOrAlt.length > 0) {
+        groupHasQuantOrAlt[groupHasQuantOrAlt.length - 1] = true;
+      }
+      topLevelQuantCount++;
+      const prev = i > 0 ? pattern[i - 1] : "";
+      if (prev === "." && (ch === "*" || ch === "+")) {
+        if (prevWasWildcardQuant) return true;
+        prevWasWildcardQuant = true;
+      }
+      if (topLevelQuantCount >= 3) return true;
+    }
+  }
+  return false;
+}
+
+const REGEX_WORKER_SOURCE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const { lines, pattern, flags, limit, maxSnippetChars } = workerData;
+function snippet(line, idx, len, maxChars) {
+  if (line.length <= maxChars) return line;
+  const half = Math.floor((maxChars - Math.min(len, 60)) / 2);
+  const start = Math.max(0, idx - half);
+  const end = Math.min(line.length, start + maxChars);
+  return (start > 0 ? "…" : "") + line.slice(start, end) + (end < line.length ? "…" : "");
+}
+let re;
+try { re = new RegExp(pattern, flags); } catch { parentPort.postMessage({ matches: [], totalMatches: 0 }); process.exit(0); }
+const matches = [];
+let totalMatches = 0;
+for (let i = 0; i < lines.length; i++) {
+  const item = lines[i];
+  const m = re.exec(item.text);
+  if (!m) continue;
+  totalMatches++;
+  if (matches.length < limit) {
+    const len = Math.max(1, m[0].length);
+    matches.push({ line: item.line, idx: m.index, len, text: snippet(item.text, m.index, len, maxSnippetChars), snapIdx: item.snapIdx });
+  }
+}
+parentPort.postMessage({ matches, totalMatches });
+`;
+
+async function runBoundedRegexWorker(
+  lines: Array<{ line: number; text: string; snapIdx?: number }>,
+  pattern: string,
+  flags: string,
+  opts: { limit: number; maxSnippetChars: number; timeoutMs: number },
+): Promise<{
+  matches: Array<{ line: number; idx: number; len: number; text: string; snapIdx?: number }>;
+  totalMatches: number;
+  timedOut: boolean;
+}> {
+  const timeoutMs = Math.max(25, Math.min(2000, Math.floor(opts.timeoutMs)));
+  if (lines.length === 0) return { matches: [], totalMatches: 0, timedOut: false };
+  return await new Promise((resolvePromise) => {
+    let settled = false;
+    const worker = new Worker(REGEX_WORKER_SOURCE, {
+      eval: true,
+      workerData: {
+        lines,
+        pattern,
+        flags,
+        limit: opts.limit,
+        maxSnippetChars: opts.maxSnippetChars,
+      },
+    });
+    const finish = (res: {
+      matches: Array<{ line: number; idx: number; len: number; text: string; snapIdx?: number }>;
+      totalMatches: number;
+      timedOut: boolean;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(res);
+    };
+    const timer = setTimeout(() => {
+      finish({ matches: [], totalMatches: 0, timedOut: true });
+      worker.terminate().catch(() => {});
+    }, timeoutMs);
+    if (typeof (timer as any).unref === "function") (timer as any).unref();
+    worker.once("message", (msg: any) => {
+      finish({
+        matches: Array.isArray(msg?.matches) ? msg.matches : [],
+        totalMatches: typeof msg?.totalMatches === "number" ? msg.totalMatches : 0,
+        timedOut: false,
+      });
+      worker.terminate().catch(() => {});
+    });
+    worker.once("error", () => {
+      finish({ matches: [], totalMatches: 0, timedOut: false });
+      worker.terminate().catch(() => {});
+    });
+    worker.once("exit", () => {
+      finish({ matches: [], totalMatches: 0, timedOut: false });
+    });
+  });
 }
 
 function fstatSizeSafe(fd: number, fallbackPath: string): number {
@@ -1677,6 +1951,10 @@ export class EvidenceStore {
       try { this.db.close(); } catch {}
       this.db = null;
     }
+    const mapKey = `${this.stateHome}::${this.sessionKey}`;
+    if (storesByKey.get(mapKey) === this) {
+      storesByKey.delete(mapKey);
+    }
   }
 
   setParentSessionId(parentSessionId?: string): void {
@@ -2041,14 +2319,15 @@ export class EvidenceStore {
     if (!cmdFamily || !cwd) return undefined;
     try {
       const db = this.ensureDb();
-      const rows = db.prepare(`
+      const rowsDesc = db.prepare(`
         SELECT canonical_id, failure_keys, is_error
         FROM frames
         WHERE cmd_family = ? AND cwd = ? AND canonical_id != ?
-        ORDER BY created_ms ASC, rowid ASC
+        ORDER BY created_ms DESC, rowid DESC
         LIMIT 20
       `).all(cmdFamily, cwd, currentFrameId) as Array<{ canonical_id: string; failure_keys: string | null; is_error: number }>;
-      if (rows.length === 0) return undefined;
+      if (rowsDesc.length === 0) return undefined;
+      const rows = rowsDesc.reverse();
 
       const priorRuns = rows.map((r) => {
         let keys: string[] = [];
@@ -2251,7 +2530,7 @@ export class EvidenceStore {
     const extSize = input.externalPath && existsSync(input.externalPath) ? statSync(input.externalPath).size : -1;
     if (input.externalPath && extSize >= 0 && (extSize > 0 || !input.payload)) {
       const origBytes = extSize;
-      const ephemeral = isEphemeralTmpPath(input.externalPath);
+      const ephemeral = isEphemeralTmpPath(input.externalPath, input.cwd ?? this.initialCwd ?? process.cwd());
       const bounded = readBoundedTextFromFile(input.externalPath, MAX_DIRECT_READ_BYTES);
       const safeFileBase = canonicalId.replace(/[^A-Za-z0-9_-]/g, "_");
 
@@ -2311,7 +2590,11 @@ export class EvidenceStore {
         path: input.externalPath,
         format: "text",
         bytes: origBytes,
-        lines: bounded.lines,
+        lines: bounded.totalLines ?? bounded.lines,
+        ...(bounded.totalLines !== undefined ? { totalLines: bounded.totalLines } : {}),
+        ...(bounded.headEndLine !== undefined ? { headEndLine: bounded.headEndLine } : {}),
+        ...(bounded.tailStartLine !== undefined ? { tailStartLine: bounded.tailStartLine } : {}),
+        ...(bounded.truncated ? { truncated: true } : {}),
         tokens: Math.ceil(origBytes / 4),
         complete: true,
         sha256: "",
@@ -2529,8 +2812,8 @@ export class EvidenceStore {
       }
     }
 
-    // Parent tree fallback: always for `parent:*`, and transparently for `ev_xxx` or explicit handles not present in self
-    const allowTreeFallback = explicitParent || key.startsWith("ev_") || !key.startsWith("last:");
+    // Parent tree fallback: STRICTLY for explicit `parent:*` and globally unique `ev_*` IDs (never unprefixed `tool:1`/`prompt:1`/`cm:1`/`web:1`)
+    const allowTreeFallback = explicitParent || key.startsWith("ev_");
     if (allowTreeFallback) {
       for (const anc of this.getAncestors()) {
         const meta = this.resolveInAncestorDb(anc, key);
@@ -2834,8 +3117,8 @@ export class EvidenceStore {
         id: meta.canonicalId,
         ...(source === "parent" ? { source } : {}),
         startLine: effStart,
-        endLine: Math.min(effEnd, lineNo),
-        totalLines: lineNo,
+        endLine: out.length > 0 ? Math.min(effEnd, lineNo) : effStart,
+        totalLines: meta.totalLines ?? meta.lines ?? lineNo,
         text: out.join("\n"),
         streamed: true,
         meta,
@@ -2844,8 +3127,62 @@ export class EvidenceStore {
 
     const loaded = this.readSmallFrameData(meta);
     const lines = loaded.rawText.split(/\r?\n/);
+    if (
+      typeof meta.headEndLine === "number"
+      && typeof meta.tailStartLine === "number"
+      && typeof meta.totalLines === "number"
+      && meta.headEndLine > 0
+      && meta.tailStartLine > meta.headEndLine
+      && meta.totalLines >= meta.tailStartLine
+    ) {
+      const total = meta.totalLines;
+      const start = Math.max(1, Math.min(effStart, total));
+      const end = Math.max(start, Math.min(effEnd, total));
+      const H = meta.headEndLine;
+      const T = meta.tailStartLine;
+      const outRows: string[] = [];
+      const hFrom = start;
+      const hTo = Math.min(end, H);
+      for (let ln = hFrom; ln <= hTo; ln++) {
+        const rawL = lines[ln - 1];
+        if (rawL !== undefined) outRows.push(`${ln}: ${redactSecretsText(rawL)}`);
+      }
+      if (start <= T - 1 && end >= H + 1) {
+        const marker = lines[H] ?? `...[middle omitted: lines ${H + 1}..${T - 1}]...`;
+        outRows.push(marker);
+      }
+      const tFrom = Math.max(start, T);
+      const tTo = Math.min(end, total);
+      for (let ln = tFrom; ln <= tTo; ln++) {
+        const rawL = lines[H + 1 + (ln - T)];
+        if (rawL !== undefined) outRows.push(`${ln}: ${redactSecretsText(rawL)}`);
+      }
+      return {
+        ok: true,
+        id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
+        startLine: start,
+        endLine: end,
+        totalLines: total,
+        text: outRows.join("\n"),
+        meta,
+      };
+    }
+    if (lines.length === 0 || effStart > lines.length) {
+      const clampedStart = Math.max(1, effStart);
+      return {
+        ok: true,
+        id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
+        startLine: clampedStart,
+        endLine: clampedStart,
+        totalLines: lines.length,
+        text: "",
+        meta,
+      };
+    }
     const start = Math.max(1, effStart);
-    const end = Math.min(lines.length, Math.max(start, effEnd));
+    const end = Math.max(start, Math.min(lines.length, effEnd));
     const text = lines.slice(start - 1, end).map((l, i) => `${start + i}: ${redactSecretsText(l)}`).join("\n");
     return { ok: true, id: meta.canonicalId, ...(source === "parent" ? { source } : {}), startLine: start, endLine: end, totalLines: lines.length, text, meta };
   }
@@ -2856,7 +3193,7 @@ export class EvidenceStore {
    */
   async searchAll(
     pattern: string,
-    opts: { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean } = {},
+    opts: { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean; timeoutMs?: number } = {},
   ): Promise<CrossFrameSearchResult> {
     this.ensureHydrated();
     const MAX_SEARCH_PATTERN_LENGTH = 256;
@@ -2877,22 +3214,26 @@ export class EvidenceStore {
     const hasMeta = REGEX_META_RE.test(rawPattern);
 
     let useRegex = !forceLiteral && hasMeta;
+    const flags = caseSensitive ? "" : "i";
     let compiledRe: RegExp | undefined;
     if (useRegex) {
       try {
-        compiledRe = new RegExp(rawPattern, caseSensitive ? "" : "i");
+        compiledRe = new RegExp(rawPattern, flags);
       } catch {
         useRegex = false;
       }
     }
+    const useWorkerRegex = useRegex && isPotentiallyBacktrackingRegex(rawPattern);
+    const timeoutMs = Math.max(25, Math.min(2000, Math.floor(Number(opts.timeoutMs) || (useWorkerRegex ? 150 : 250))));
+    const deadline = Date.now() + timeoutMs;
     const needle = caseSensitive ? rawPattern : rawPattern.toLowerCase();
-    const ftsQuery = buildSafeFts5Query(rawPattern, useRegex);
+    const ftsQuery = useWorkerRegex ? null : buildSafeFts5Query(rawPattern, useRegex);
 
     const matchLine = (safeLine: string): { idx: number; len: number } | null => {
       const hay = caseSensitive ? safeLine : safeLine.toLowerCase();
       const litIdx = hay.indexOf(needle);
       if (litIdx >= 0) return { idx: litIdx, len: needle.length };
-      if (useRegex && compiledRe) {
+      if (useRegex && compiledRe && !useWorkerRegex) {
         const m = compiledRe.exec(safeLine);
         if (m) return { idx: m.index, len: Math.max(1, m[0].length) };
       }
@@ -2902,9 +3243,110 @@ export class EvidenceStore {
     const hits: CrossFrameSearchHit[] = [];
     const flatMatches: Array<{ id: string; source: "self" | "parent"; tool?: string; line: number; text: string }> = [];
     let totalMatches = 0;
+    let timedOut = false;
 
-    const searchOneDb = (db: DatabaseSync, source: "self" | "parent", depth: number) => {
-      if (hits.length >= limit) return;
+    const recordFrameHit = (
+      meta: FrameMeta,
+      source: "self" | "parent",
+      depth: number,
+      frameMatchCount: number,
+      matchedLines: Array<{ line: number; text: string }>,
+    ) => {
+      if (frameMatchCount === 0) return;
+      totalMatches += frameMatchCount;
+      const exposedId = source === "parent" && !meta.canonicalId.startsWith("ev_")
+        ? `parent:${meta.canonicalId}`
+        : meta.canonicalId;
+      hits.push({
+        id: exposedId,
+        canonicalId: meta.canonicalId,
+        source,
+        depth,
+        ...(meta.tool ? { tool: meta.tool } : {}),
+        aliases: meta.aliases,
+        createdAt: meta.createdAt,
+        matchCount: frameMatchCount,
+        matches: matchedLines,
+      });
+      for (const m of matchedLines) {
+        if (flatMatches.length < limit * 3) {
+          flatMatches.push({
+            id: exposedId,
+            source,
+            ...(meta.tool ? { tool: meta.tool } : {}),
+            line: m.line,
+            text: m.text,
+          });
+        }
+      }
+    };
+
+    const scanLiveLargeExternalFile = async (
+      meta: FrameMeta,
+      srcPath: string,
+      source: "self" | "parent",
+      depth: number,
+    ) => {
+      const matchedLines: Array<{ line: number; text: string }> = [];
+      let frameMatchCount = 0;
+      let lineNo = 0;
+      const stream = createReadStream(srcPath, { encoding: "utf8" });
+      const rl = createInterface({ input: stream, crlfDelay: Infinity });
+      const workerBatch: Array<{ line: number; text: string }> = [];
+      const flushWorkerBatch = async () => {
+        if (workerBatch.length === 0) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) { timedOut = true; workerBatch.length = 0; return; }
+        const batch = workerBatch.splice(0, workerBatch.length);
+        const wRes = await runBoundedRegexWorker(batch, rawPattern, flags, {
+          limit: Math.max(1, 5 - matchedLines.length),
+          maxSnippetChars: MAX_SNIPPET_CHARS,
+          timeoutMs: remaining,
+        });
+        if (wRes.timedOut) { timedOut = true; return; }
+        frameMatchCount += wRes.totalMatches;
+        for (const m of wRes.matches) {
+          if (matchedLines.length < 5) matchedLines.push({ line: m.line, text: m.text });
+        }
+      };
+      try {
+        for await (const rawLine of rl) {
+          lineNo++;
+          if ((lineNo & 255) === 0 && Date.now() > deadline) {
+            timedOut = true;
+            break;
+          }
+          const safeLine = redactSecretsText(rawLine);
+          if (useWorkerRegex) {
+            workerBatch.push({ line: lineNo, text: safeLine });
+            if (workerBatch.length >= 256 || safeLine.length >= 4096) {
+              await flushWorkerBatch();
+              if (timedOut) break;
+            }
+          } else {
+            const hit = matchLine(safeLine);
+            if (!hit) continue;
+            frameMatchCount++;
+            if (matchedLines.length < 5) {
+              matchedLines.push({
+                line: lineNo,
+                text: buildSnippetWindow(safeLine, hit.idx, hit.len, MAX_SNIPPET_CHARS),
+              });
+            }
+          }
+        }
+        if (!timedOut && useWorkerRegex) {
+          await flushWorkerBatch();
+        }
+      } finally {
+        try { rl.close(); } catch {}
+        try { stream.destroy(); } catch {}
+      }
+      recordFrameHit(meta, source, depth, frameMatchCount, matchedLines);
+    };
+
+    const searchOneDb = async (db: DatabaseSync, source: "self" | "parent", depth: number) => {
+      if (hits.length >= limit || timedOut) return;
       let candidateIds: string[] | null = null;
       if (ftsQuery) {
         try {
@@ -2917,13 +3359,24 @@ export class EvidenceStore {
         }
       }
 
-      const scanFrameRows = (rows: Array<{ canonical_id: string; meta_json: string; content?: string | null }>) => {
+      const scanFrameRows = async (rows: Array<{ canonical_id: string; meta_json: string; content?: string | null }>) => {
         for (const row of rows) {
-          if (hits.length >= limit) break;
+          if (hits.length >= limit || timedOut) break;
+          if (Date.now() > deadline) { timedOut = true; break; }
           let meta: FrameMeta;
           try { meta = JSON.parse(row.meta_json) as FrameMeta; } catch { continue; }
           if (meta.storage === "tombstone") continue;
           if (toolFilter && meta.tool !== toolFilter && meta.kind !== toolFilter) continue;
+
+          // Stream live >4 MB externalPath when still on disk so middle lines (e.g. MID_MARK_30000) are found at true line numbers!
+          if (meta.storage === "external_path" && meta.externalPath && existsSync(meta.externalPath)) {
+            let extBytes = 0;
+            try { extBytes = statSync(meta.externalPath).size; } catch { extBytes = 0; }
+            if (extBytes > MAX_DIRECT_READ_BYTES || meta.truncated) {
+              await scanLiveLargeExternalFile(meta, meta.externalPath, source, depth);
+              continue;
+            }
+          }
 
           let text = typeof row.content === "string" && row.content.length > 0 ? row.content : "";
           if (!text) {
@@ -2941,46 +3394,46 @@ export class EvidenceStore {
           if (!text) continue;
 
           const lines = text.split(/\r?\n/);
-          const matchedLines: Array<{ line: number; text: string }> = [];
-          let frameMatchCount = 0;
-          for (let i = 0; i < lines.length; i++) {
-            const safeLine = redactSecretsText(lines[i]!);
-            const hit = matchLine(safeLine);
-            if (!hit) continue;
-            frameMatchCount++;
-            if (matchedLines.length < 5) {
-              matchedLines.push({
-                line: i + 1,
-                text: buildSnippetWindow(safeLine, hit.idx, hit.len, MAX_SNIPPET_CHARS),
-              });
+          if (useWorkerRegex) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) { timedOut = true; break; }
+            const prepared: Array<{ line: number; text: string }> = [];
+            for (let i = 0; i < lines.length; i++) {
+              const origLine = mapSnapshotIndexToOriginalLine(i, meta);
+              if (origLine === null) continue;
+              prepared.push({ line: origLine, text: redactSecretsText(lines[i]!) });
             }
-          }
-          if (frameMatchCount === 0) continue;
-          totalMatches += frameMatchCount;
-          const exposedId = source === "parent" && !meta.canonicalId.startsWith("ev_")
-            ? `parent:${meta.canonicalId}`
-            : meta.canonicalId;
-          hits.push({
-            id: exposedId,
-            canonicalId: meta.canonicalId,
-            source,
-            depth,
-            ...(meta.tool ? { tool: meta.tool } : {}),
-            aliases: meta.aliases,
-            createdAt: meta.createdAt,
-            matchCount: frameMatchCount,
-            matches: matchedLines,
-          });
-          for (const m of matchedLines) {
-            if (flatMatches.length < limit * 3) {
-              flatMatches.push({
-                id: exposedId,
-                source,
-                ...(meta.tool ? { tool: meta.tool } : {}),
-                line: m.line,
-                text: m.text,
-              });
+            const wRes = await runBoundedRegexWorker(prepared, rawPattern, flags, {
+              limit: 5,
+              maxSnippetChars: MAX_SNIPPET_CHARS,
+              timeoutMs: remaining,
+            });
+            if (wRes.timedOut) { timedOut = true; break; }
+            recordFrameHit(
+              meta,
+              source,
+              depth,
+              wRes.totalMatches,
+              wRes.matches.map((m) => ({ line: m.line, text: m.text })),
+            );
+          } else {
+            const matchedLines: Array<{ line: number; text: string }> = [];
+            let frameMatchCount = 0;
+            for (let i = 0; i < lines.length; i++) {
+              const origLine = mapSnapshotIndexToOriginalLine(i, meta);
+              if (origLine === null) continue;
+              const safeLine = redactSecretsText(lines[i]!);
+              const hit = matchLine(safeLine);
+              if (!hit) continue;
+              frameMatchCount++;
+              if (matchedLines.length < 5) {
+                matchedLines.push({
+                  line: origLine,
+                  text: buildSnippetWindow(safeLine, hit.idx, hit.len, MAX_SNIPPET_CHARS),
+                });
+              }
             }
+            recordFrameHit(meta, source, depth, frameMatchCount, matchedLines);
           }
         }
       };
@@ -3003,11 +3456,36 @@ export class EvidenceStore {
             if (row) loadedRows.push(row);
           } catch {}
         }
-        scanFrameRows(loadedRows);
+        await scanFrameRows(loadedRows);
+      }
+
+      // Also stream live >4 MB truncated external frames whose omitted middle is absent from FTS5!
+      if (!timedOut && hits.length < limit) {
+        try {
+          const largeExtRows = toolFilter
+            ? db.prepare(`
+                SELECT f.canonical_id, f.meta_json, NULL AS content
+                FROM frames f
+                WHERE f.storage = 'external_path' AND (f.truncated = 1 OR f.bytes > ?) AND (f.tool = ? OR f.kind = ?)
+                ORDER BY f.created_ms DESC, f.rowid DESC
+                LIMIT 20
+              `).all(MAX_DIRECT_READ_BYTES, toolFilter, toolFilter)
+            : db.prepare(`
+                SELECT f.canonical_id, f.meta_json, NULL AS content
+                FROM frames f
+                WHERE f.storage = 'external_path' AND (f.truncated = 1 OR f.bytes > ?)
+                ORDER BY f.created_ms DESC, f.rowid DESC
+                LIMIT 20
+              `).all(MAX_DIRECT_READ_BYTES);
+          const unseenLarge = (largeExtRows as Array<{ canonical_id: string; meta_json: string; content?: string | null }>)
+            .filter((r) => !seenInFts.has(r.canonical_id));
+          for (const r of unseenLarge) seenInFts.add(r.canonical_id);
+          if (unseenLarge.length > 0) await scanFrameRows(unseenLarge);
+        } catch {}
       }
 
       // Seamless fallback scan if FTS5 yielded 0 verified hits (e.g., infix substring, 1-char tokens, punctuation-only, or regex quantifiers)
-      if (hits.length === 0 || (!ftsQuery && hits.length < limit)) {
+      if (!timedOut && (hits.length === 0 || (!ftsQuery && hits.length < limit))) {
         try {
           const fallbackRows = toolFilter
             ? db.prepare(`
@@ -3028,18 +3506,18 @@ export class EvidenceStore {
               `).all();
           const filtered = (fallbackRows as Array<{ canonical_id: string; meta_json: string; content?: string | null }>)
             .filter((r) => !seenInFts.has(r.canonical_id));
-          scanFrameRows(filtered);
+          await scanFrameRows(filtered);
         } catch {}
       }
     };
 
     if (existsSync(this.dbPath) || this.db) {
-      searchOneDb(this.ensureDb(), "self", 0);
+      await searchOneDb(this.ensureDb(), "self", 0);
     }
-    if (scope === "tree" && hits.length < limit) {
+    if (!timedOut && scope === "tree" && hits.length < limit) {
       for (const anc of this.getAncestors()) {
-        searchOneDb(anc.db, "parent", anc.depth);
-        if (hits.length >= limit) break;
+        await searchOneDb(anc.db, "parent", anc.depth);
+        if (hits.length >= limit || timedOut) break;
       }
     }
 
@@ -3051,12 +3529,13 @@ export class EvidenceStore {
       totalMatches,
       hits,
       matches: flatMatches,
+      ...(timedOut ? { timedOut: true } : {}),
     };
   }
 
   async search(
     idOrPattern: string,
-    patternOrOpts?: string | { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean },
+    patternOrOpts?: string | { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean; timeoutMs?: number },
     opts: { limit?: number; caseSensitive?: boolean; context?: number; literal?: boolean; timeoutMs?: number } = {},
   ): Promise<any> {
     // 1-arg handle-free cross-frame search overload: frames.search("pattern", opts?)
@@ -3095,7 +3574,6 @@ export class EvidenceStore {
     const hasMeta = REGEX_META_RE.test(rawPattern);
     const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 40)));
     const ctxLines = Math.max(0, Math.min(5, Math.floor(Number(opts.context) || 0)));
-    const timeoutMs = Math.max(50, Math.min(2000, Math.floor(Number(opts.timeoutMs) || 500)));
 
     let useRegex = !forceLiteral && hasMeta;
     const flags = caseSensitive ? "" : "i";
@@ -3107,6 +3585,8 @@ export class EvidenceStore {
         useRegex = false;
       }
     }
+    const useWorkerRegex = useRegex && isPotentiallyBacktrackingRegex(rawPattern);
+    const timeoutMs = Math.max(25, Math.min(2000, Math.floor(Number(opts.timeoutMs) || (useWorkerRegex ? 150 : 250))));
 
     const fileSize = statSync(src).size;
     if (fileSize > MAX_DIRECT_READ_BYTES) {
@@ -3118,6 +3598,23 @@ export class EvidenceStore {
       let timedOut = false;
       const stream = createReadStream(src, { encoding: "utf8" });
       const rl = createInterface({ input: stream, crlfDelay: Infinity });
+      const workerBatch: Array<{ line: number; text: string }> = [];
+      const flushWorkerBatch = async () => {
+        if (workerBatch.length === 0) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) { timedOut = true; workerBatch.length = 0; return; }
+        const batch = workerBatch.splice(0, workerBatch.length);
+        const wRes = await runBoundedRegexWorker(batch, rawPattern, flags, {
+          limit: Math.max(1, limit - matches.length),
+          maxSnippetChars: MAX_SNIPPET_CHARS,
+          timeoutMs: remaining,
+        });
+        if (wRes.timedOut) { timedOut = true; return; }
+        totalMatches += wRes.totalMatches;
+        for (const m of wRes.matches) {
+          if (matches.length < limit) matches.push({ line: m.line, text: m.text });
+        }
+      };
       try {
         for await (const rawLine of rl) {
           lineNo++;
@@ -3127,25 +3624,41 @@ export class EvidenceStore {
             stream.destroy();
             break;
           }
+          // ALWAYS redact secrets BEFORE testing regex/substring matches!
+          const safeLine = redactSecretsText(rawLine);
+          if (useWorkerRegex) {
+            workerBatch.push({ line: lineNo, text: safeLine });
+            if (workerBatch.length >= 256 || safeLine.length >= 4096) {
+              await flushWorkerBatch();
+              if (timedOut || matches.length >= limit) {
+                rl.close();
+                stream.destroy();
+                break;
+              }
+            }
+            continue;
+          }
           let matchIdx = -1;
           let matchLen = 1;
           if (useRegex && compiledRe) {
-            const m = compiledRe.exec(rawLine);
+            const m = compiledRe.exec(safeLine);
             if (m) { matchIdx = m.index; matchLen = Math.max(1, m[0].length); }
           } else {
-            const hay = caseSensitive ? rawLine : rawLine.toLowerCase();
+            const hay = caseSensitive ? safeLine : safeLine.toLowerCase();
             matchIdx = hay.indexOf(needle);
             matchLen = needle.length;
           }
           if (matchIdx < 0) continue;
           totalMatches++;
-          const safeLine = redactSecretsText(rawLine);
           matches.push({ line: lineNo, text: buildSnippetWindow(safeLine, Math.min(matchIdx, safeLine.length), matchLen, MAX_SNIPPET_CHARS) });
           if (matches.length >= limit) {
             rl.close();
             stream.destroy();
             break;
           }
+        }
+        if (!timedOut && useWorkerRegex && matches.length < limit) {
+          await flushWorkerBatch();
         }
       } finally {
         try { rl.close(); } catch {}
@@ -3170,35 +3683,72 @@ export class EvidenceStore {
     const deadline = Date.now() + timeoutMs;
     let totalMatches = 0;
     let timedOut = false;
-    for (let i = 0; i < lines.length; i++) {
-      if ((i & 127) === 0 && Date.now() > deadline) {
-        timedOut = true;
-        break;
+    if (useWorkerRegex) {
+      const prepared: Array<{ line: number; text: string; snapIdx: number }> = [];
+      for (let i = 0; i < lines.length; i++) {
+        const origLine = mapSnapshotIndexToOriginalLine(i, meta);
+        if (origLine === null) continue;
+        prepared.push({ line: origLine, text: redactSecretsText(lines[i]!), snapIdx: i });
       }
-      const fullLine = redactSecretsText(lines[i]!);
-      let idx = -1;
-      let matchLen = 1;
-      if (useRegex && compiledRe) {
-        const m = compiledRe.exec(fullLine);
-        if (m) { idx = m.index; matchLen = Math.max(1, m[0].length); }
-      } else {
-        const haystack = caseSensitive ? fullLine : fullLine.toLowerCase();
-        idx = haystack.indexOf(needle);
-        matchLen = needle.length;
-      }
-      if (idx < 0) continue;
-      totalMatches++;
-      if (matches.length < limit) {
+      const wRes = await runBoundedRegexWorker(prepared, rawPattern, flags, {
+        limit,
+        maxSnippetChars: MAX_SNIPPET_CHARS,
+        timeoutMs,
+      });
+      timedOut = wRes.timedOut;
+      totalMatches = wRes.totalMatches;
+      for (const m of wRes.matches) {
         const entry: { line: number; text: string; context?: string[] } = {
-          line: i + 1,
-          text: buildSnippetWindow(fullLine, idx, matchLen, MAX_SNIPPET_CHARS),
+          line: m.line,
+          text: m.text,
         };
-        if (ctxLines > 0) {
+        if (ctxLines > 0 && typeof m.snapIdx === "number") {
+          const i = m.snapIdx;
           const from = Math.max(0, i - ctxLines);
           const to = Math.min(lines.length, i + ctxLines + 1);
-          entry.context = lines.slice(from, to).map((l, k) => `${from + k + 1}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? idx : 0, k === i - from ? matchLen : 1, MAX_SNIPPET_CHARS)}`);
+          entry.context = lines.slice(from, to).map((l, k) => {
+            const ctxLineNo = mapSnapshotIndexToOriginalLine(from + k, meta) ?? (from + k + 1);
+            return `${ctxLineNo}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? m.idx : 0, k === i - from ? m.len : 1, MAX_SNIPPET_CHARS)}`;
+          });
         }
         matches.push(entry);
+      }
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        if ((i & 127) === 0 && Date.now() > deadline) {
+          timedOut = true;
+          break;
+        }
+        const origLine = mapSnapshotIndexToOriginalLine(i, meta);
+        if (origLine === null) continue;
+        const fullLine = redactSecretsText(lines[i]!);
+        let idx = -1;
+        let matchLen = 1;
+        if (useRegex && compiledRe) {
+          const m = compiledRe.exec(fullLine);
+          if (m) { idx = m.index; matchLen = Math.max(1, m[0].length); }
+        } else {
+          const haystack = caseSensitive ? fullLine : fullLine.toLowerCase();
+          idx = haystack.indexOf(needle);
+          matchLen = needle.length;
+        }
+        if (idx < 0) continue;
+        totalMatches++;
+        if (matches.length < limit) {
+          const entry: { line: number; text: string; context?: string[] } = {
+            line: origLine,
+            text: buildSnippetWindow(fullLine, idx, matchLen, MAX_SNIPPET_CHARS),
+          };
+          if (ctxLines > 0) {
+            const from = Math.max(0, i - ctxLines);
+            const to = Math.min(lines.length, i + ctxLines + 1);
+            entry.context = lines.slice(from, to).map((l, k) => {
+              const ctxLineNo = mapSnapshotIndexToOriginalLine(from + k, meta) ?? (from + k + 1);
+              return `${ctxLineNo}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? idx : 0, k === i - from ? matchLen : 1, MAX_SNIPPET_CHARS)}`;
+            });
+          }
+          matches.push(entry);
+        }
       }
     }
     return {
@@ -3365,10 +3915,52 @@ export class EvidenceStore {
 export const FrameStore = EvidenceStore;
 export type FrameStore = EvidenceStore;
 
+export function isVerifiedChildSession(
+  ctx?: any,
+  opts?: { registeredTools?: unknown },
+): boolean {
+  if (
+    Boolean(process.env.JEITO_PARENT_SESSION_ID?.trim())
+    || Boolean(process.env.HERDR_AGENT_ID?.trim())
+    || Boolean(process.env.PI_SUBAGENT_ID?.trim())
+  ) {
+    return true;
+  }
+  if (typeof ctx?.parentSessionId === "string" && ctx.parentSessionId.trim()) return true;
+  if (ctx?.isSubagent === true) return true;
+  const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+  if (typeof sessionFile === "string" && sessionFile.trim() && readParentSessionIdFromJsonl(sessionFile)) {
+    return true;
+  }
+  const toolSources: unknown[] = [
+    opts?.registeredTools,
+    ctx?.registeredTools,
+    ctx?.tools,
+    typeof ctx?.getAllTools === "function" ? (() => { try { return ctx.getAllTools(); } catch { return undefined; } })() : undefined,
+    typeof ctx?.getActiveTools === "function" ? (() => { try { return ctx.getActiveTools(); } catch { return undefined; } })() : undefined,
+    typeof ctx?.pi?.getAllTools === "function" ? (() => { try { return ctx.pi.getAllTools(); } catch { return undefined; } })() : undefined,
+  ];
+  for (const src of toolSources) {
+    if (!src) continue;
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        const name = typeof item === "string" ? item : (item && typeof item === "object" ? (item as any).name : undefined);
+        if (name === "caller_ping" || name === "subagent_done") return true;
+      }
+    } else if (src instanceof Set || src instanceof Map) {
+      if (src.has("caller_ping") || src.has("subagent_done")) return true;
+    } else if (typeof src === "object") {
+      if ("caller_ping" in (src as Record<string, unknown>) || "subagent_done" in (src as Record<string, unknown>)) return true;
+    }
+  }
+  return false;
+}
+
 export function discoverParentSessionId(
   selfSessionKey: string,
   stateHome: string,
   ctx?: any,
+  opts?: { registeredTools?: unknown },
 ): string | undefined {
   const selfClean = sanitizeSessionKey(selfSessionKey);
   const validateCandidate = (raw?: string): string | undefined => {
@@ -3393,7 +3985,11 @@ export function discoverParentSessionId(
     if (fromJsonl) return fromJsonl;
   }
 
-  // 4. Active-parent pointer matching cwd or git common dir (supports worktree children!)
+  // 4. Active-parent pointer matching cwd or git common dir — STRICTLY ONLY for verified child sessions!
+  // Top-level human sessions in the same repo/worktree MUST NEVER read active-parents/<hash>.json.
+  if (!isVerifiedChildSession(ctx, opts)) {
+    return undefined;
+  }
   const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : undefined;
   if (cwd) {
     const ptrDir = join(stateHome, "frames", "active-parents");
@@ -3411,7 +4007,7 @@ export function discoverParentSessionId(
           const dbPath = join(stateHome, "frames", cand, "frames.sqlite");
           if (!existsSync(dbPath)) continue;
           const recent = typeof parsed.updatedAt === "number" && (Date.now() - parsed.updatedAt) < ACTIVE_PARENT_MAX_AGE_MS;
-          if (!isPidAlive(parsed.pid) && !recent) continue;
+          if (!isPidAlive(parsed.pid) || !recent) continue;
           return cand;
         } catch {}
       }
@@ -3420,23 +4016,74 @@ export function discoverParentSessionId(
   return undefined;
 }
 
+const MAX_OPEN_EVIDENCE_STORES = 6;
 const storesByKey = new Map<string, EvidenceStore>();
 
-export function getEvidenceStore(ctx?: any, fallbackKey?: string, stateHome?: string): EvidenceStore {
+function evictOldEvidenceStores(): void {
+  while (storesByKey.size > MAX_OPEN_EVIDENCE_STORES) {
+    const oldestKey = storesByKey.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = storesByKey.get(oldestKey);
+    storesByKey.delete(oldestKey);
+    try { oldest?.close(); } catch {}
+  }
+}
+
+export function closeEvidenceStore(sessionKey?: string, stateHome?: string): void {
+  if (!sessionKey) return;
+  const key = sanitizeSessionKey(sessionKey);
+  const home = stateHome ?? defaultFramesStateHome();
+  const exactKey = `${home}::${key}`;
+  const exact = storesByKey.get(exactKey);
+  if (exact) {
+    storesByKey.delete(exactKey);
+    try { exact.close(); } catch {}
+    return;
+  }
+  if (!stateHome) {
+    for (const [mk, st] of [...storesByKey.entries()]) {
+      if (mk.endsWith(`::${key}`)) {
+        storesByKey.delete(mk);
+        try { st.close(); } catch {}
+      }
+    }
+  }
+}
+
+export function closeAllEvidenceStores(): void {
+  for (const st of [...storesByKey.values()]) {
+    try { st.close(); } catch {}
+  }
+  storesByKey.clear();
+}
+
+export function getOpenEvidenceStoreCount(): number {
+  return storesByKey.size;
+}
+
+export function getEvidenceStore(
+  ctx?: any,
+  fallbackKey?: string,
+  stateHome?: string,
+  opts?: { registeredTools?: unknown },
+): EvidenceStore {
   const rawKey = ctx?.sessionManager?.getSessionId?.() || fallbackKey || "default";
   const key = sanitizeSessionKey(rawKey);
   const home = stateHome ?? defaultFramesStateHome();
   const mapKey = `${home}::${key}`;
   let store = storesByKey.get(mapKey);
-  const discoveredParent = discoverParentSessionId(key, home, ctx);
   if (!store) {
+    const discoveredParent = discoverParentSessionId(key, home, ctx, opts);
     store = new EvidenceStore(key, home, {
       ...(discoveredParent ? { parentSessionId: discoveredParent } : {}),
       ...(typeof ctx?.cwd === "string" && ctx.cwd.trim() ? { cwd: ctx.cwd } : {}),
     });
     storesByKey.set(mapKey, store);
-  } else if (discoveredParent && !store.getParentSessionId()) {
-    store.setParentSessionId(discoveredParent);
+    evictOldEvidenceStores();
+  } else {
+    // Refresh LRU order; NEVER mutate an already-opened non-child store's parentSessionId mid-session!
+    storesByKey.delete(mapKey);
+    storesByKey.set(mapKey, store);
   }
   return store;
 }

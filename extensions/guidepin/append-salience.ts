@@ -489,6 +489,22 @@ export function isBashFailure(event: ToolResultLike): boolean {
   return false;
 }
 
+const MONOTONIC_DELTA_HEADER_RE = /^\[Δ vs tool:\d+ \([^)\n]+\): ([^\n\]]+)\]/m;
+
+/**
+ * Returns true when a bash verification output carries a `[Δ vs tool:K (...): ...]`
+ * header showing strict monotonic failure reduction (`resolved > 0 && new === 0`).
+ */
+export function hasMonotonicFailureReductionDelta(text: string): boolean {
+  if (!text) return false;
+  const m = MONOTONIC_DELTA_HEADER_RE.exec(text);
+  if (!m?.[1]) return false;
+  const body = m[1];
+  const hasResolved = /✅\s+(?:all\s+)?[1-9]\d*\b/.test(body);
+  const hasNew = /❌\s+[1-9]\d*\s+new\b/.test(body);
+  return hasResolved && !hasNew;
+}
+
 export function isToolError(event: ToolResultLike): boolean {
   if (event.isError === true) return true;
   for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
@@ -969,6 +985,10 @@ export function createTwoStrikeTracker(options: TwoStrikeTrackerOptions = {}) {
       if (toolName === "bash") {
         if (isReadOnlyExitOneProbe(event)) return null;
         if (isBashFailure(event)) {
+          if (hasMonotonicFailureReductionDelta(extractResultText(event.content))) {
+            mutatedSinceLastCheck = false;
+            return null;
+          }
           return recordFailure(extractFailureFingerprint(event), "bash");
         }
         if (isPassingVerificationBashCommand(event)) {

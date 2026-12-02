@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -42,7 +44,10 @@ import {
 
 export const LENS_ENTRY_TYPE = "harness-partner-lens";
 export const POST_COMPRESS_RECALL_ENTRY_TYPE = "harness-post-compress-recall";
+export const PARENT_FRAMES_MOUNTED_ENTRY_TYPE = "harness-parent-frames-mounted";
 const POST_COMPRESS_PIN_MAX_BYTES = 1200;
+const PARENT_FRAMES_MOUNT_MAX_BYTES = 800;
+const ACTIVE_PARENT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
 const TOTEM_MARKER = "⟡ Partner — not executor.";
 
@@ -52,6 +57,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === DUPLICATE_SPIN_ENTRY_TYPE) return "⟡ Duplicate-spin guard";
   if (customType === COMPLETION_CLAIM_GATE_ENTRY_TYPE) return "⟡ Completion-claim gate";
   if (customType === POST_COMPRESS_RECALL_ENTRY_TYPE) return "⟡ Post-compress frame recall";
+  if (customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE) return "⟡ Parent frames mounted";
   return "⟡ Partner lens";
 }
 
@@ -137,21 +143,305 @@ export function countCompressedMarkers(entries: any[]): number {
   let count = 0;
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
-    if (entry.type === "compaction") {
+    if (entry.type === "compaction" || entry.customType === "compaction") {
       count++;
       continue;
     }
     const msg = entry.message;
-    if (msg?.role === "toolResult" && msg?.toolName === "compress" && !msg?.isError) {
-      count++;
+    if (msg?.role === "toolResult") {
+      if (!msg?.isError) {
+        const isDirectCompress = msg?.toolName === "compress";
+        const isTooltapCompress = msg?.toolName === "tools" && (
+          msg?.input?.request === "compress"
+          || msg?.details?.executedTool === "compress"
+        );
+        if (isDirectCompress || isTooltapCompress) count++;
+      }
       continue;
     }
-    const text = extractEntryText(entry);
-    if (text && (text.includes("[Compressed conversation section]") || text.includes("📦 [ACP] Compressed"))) {
-      count++;
+    if (msg?.role === "user") {
+      const content = msg.content;
+      const blocks: string[] = typeof content === "string"
+        ? [content]
+        : Array.isArray(content)
+          ? content
+            .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+            .map((b: any) => b.text)
+          : [];
+      if (blocks.some((b) => b.trimStart().startsWith("[Compressed conversation section]"))) {
+        count++;
+      }
     }
   }
   return count;
+}
+
+function readParentSessionIdFromJsonlLocal(sessionFile?: string): string | undefined {
+  if (!sessionFile || !existsSync(sessionFile)) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(sessionFile, "r");
+    const buf = Buffer.alloc(4096);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n <= 0) return undefined;
+    const firstLine = buf.subarray(0, n).toString("utf8").split(/\r?\n/, 1)[0]?.trim();
+    if (!firstLine) return undefined;
+    const parsed = JSON.parse(firstLine);
+    const rawParent = parsed?.parentSessionId ?? parsed?.parentSession;
+    if (typeof rawParent === "string" && rawParent.trim()) {
+      const trimmed = rawParent.trim();
+      if (trimmed.endsWith(".jsonl") && existsSync(trimmed)) {
+        try {
+          const pLine = readFileSync(trimmed, "utf8").split(/\r?\n/, 1)[0]?.trim();
+          if (pLine) {
+            const pHeader = JSON.parse(pLine);
+            if (typeof pHeader?.id === "string" && pHeader.id.trim()) return sanitizeFrameSessionKey(pHeader.id.trim());
+          }
+        } catch {}
+        const base = trimmed.split(/[\\/]/).pop()?.replace(/\.jsonl$/i, "") ?? "";
+        const uuidMatch = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(base);
+        if (uuidMatch?.[1]) return sanitizeFrameSessionKey(uuidMatch[1]);
+        if (base) return sanitizeFrameSessionKey(base);
+      }
+      return sanitizeFrameSessionKey(trimmed);
+    }
+  } catch {} finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+  return undefined;
+}
+
+function isVerifiedChildForGuidepin(ctx?: any, registeredTools?: unknown): boolean {
+  if (
+    Boolean(process.env.JEITO_PARENT_SESSION_ID?.trim())
+    || Boolean(process.env.HERDR_AGENT_ID?.trim())
+    || Boolean(process.env.PI_SUBAGENT_ID?.trim())
+  ) {
+    return true;
+  }
+  if (typeof ctx?.parentSessionId === "string" && ctx.parentSessionId.trim()) return true;
+  if (ctx?.isSubagent === true) return true;
+  const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+  if (typeof sessionFile === "string" && sessionFile.trim() && readParentSessionIdFromJsonlLocal(sessionFile)) {
+    return true;
+  }
+  const sources: unknown[] = [
+    registeredTools,
+    ctx?.registeredTools,
+    ctx?.tools,
+    typeof ctx?.getAllTools === "function" ? (() => { try { return ctx.getAllTools(); } catch { return undefined; } })() : undefined,
+    typeof ctx?.getActiveTools === "function" ? (() => { try { return ctx.getActiveTools(); } catch { return undefined; } })() : undefined,
+    typeof ctx?.pi?.getAllTools === "function" ? (() => { try { return ctx.pi.getAllTools(); } catch { return undefined; } })() : undefined,
+  ];
+  for (const src of sources) {
+    if (!src) continue;
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        const name = typeof item === "string" ? item : (item && typeof item === "object" ? (item as any).name : undefined);
+        if (name === "caller_ping" || name === "subagent_done") return true;
+      }
+    } else if (src instanceof Set || src instanceof Map) {
+      if (src.has("caller_ping") || src.has("subagent_done")) return true;
+    } else if (typeof src === "object") {
+      if ("caller_ping" in (src as Record<string, unknown>) || "subagent_done" in (src as Record<string, unknown>)) return true;
+    }
+  }
+  return false;
+}
+
+function isPidAliveLocal(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+function hashPointerKeyLocal(val: string): string {
+  return createHash("sha256").update(val).digest("hex").slice(0, 16);
+}
+
+function resolveGitCommonDirLocal(cwd: string): string | undefined {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) return undefined;
+    const resolved = isAbsolute(out) ? out : resolve(cwd, out);
+    try { return realpathSync(resolved); } catch { return resolved; }
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveMountedParentSessionId(
+  ctx: any,
+  stateHome: string,
+  registeredTools?: unknown,
+): string | undefined {
+  if (!isVerifiedChildForGuidepin(ctx, registeredTools)) return undefined;
+  const rawSelf = ctx?.sessionManager?.getSessionId?.();
+  const selfClean = typeof rawSelf === "string" && rawSelf.trim() ? sanitizeFrameSessionKey(rawSelf) : "";
+  const validate = (raw?: string): string | undefined => {
+    if (!raw || !raw.trim()) return undefined;
+    const clean = sanitizeFrameSessionKey(raw.trim());
+    if (!clean || clean === selfClean) return undefined;
+    return clean;
+  };
+
+  const explicit = validate(ctx?.parentSessionId);
+  if (explicit) return explicit;
+  const fromEnv = validate(process.env.JEITO_PARENT_SESSION_ID);
+  if (fromEnv) return fromEnv;
+
+  // Check child's own frames.sqlite meta table if already recorded
+  if (selfClean) {
+    const selfDbPath = join(stateHome, "frames", selfClean, "frames.sqlite");
+    if (existsSync(selfDbPath)) {
+      let selfDb: DatabaseSync | undefined;
+      try {
+        selfDb = new DatabaseSync(selfDbPath, { readOnly: true });
+        try { selfDb.exec("PRAGMA busy_timeout = 5000;"); } catch {}
+        const row = selfDb.prepare("SELECT value FROM meta WHERE key = 'parentSessionId'").get() as { value?: string } | undefined;
+        const fromMeta = validate(row?.value);
+        if (fromMeta) return fromMeta;
+      } catch {} finally {
+        if (selfDb) try { selfDb.close(); } catch {}
+      }
+    }
+  }
+
+  const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+  if (typeof sessionFile === "string" && sessionFile.trim()) {
+    const fromJsonl = validate(readParentSessionIdFromJsonlLocal(sessionFile));
+    if (fromJsonl) return fromJsonl;
+  }
+
+  const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : undefined;
+  if (cwd) {
+    const ptrDir = join(stateHome, "frames", "active-parents");
+    if (existsSync(ptrDir)) {
+      let canonicalCwd = resolve(cwd);
+      try { canonicalCwd = realpathSync(cwd); } catch {}
+      const gitCommon = resolveGitCommonDirLocal(canonicalCwd);
+      const candidates = [join(ptrDir, `${hashPointerKeyLocal(canonicalCwd)}.json`)];
+      if (gitCommon) candidates.push(join(ptrDir, `${hashPointerKeyLocal(gitCommon)}.json`));
+      for (const f of candidates) {
+        if (!existsSync(f)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(f, "utf8")) as { sessionId?: string; pid?: number; updatedAt?: number };
+          const cand = validate(parsed?.sessionId);
+          if (!cand) continue;
+          const dbPath = join(stateHome, "frames", cand, "frames.sqlite");
+          if (!existsSync(dbPath)) continue;
+          const recent = typeof parsed.updatedAt === "number" && (Date.now() - parsed.updatedAt) < ACTIVE_PARENT_MAX_AGE_MS;
+          if (!isPidAliveLocal(parsed.pid) || !recent) continue;
+          return cand;
+        } catch {}
+      }
+    }
+  }
+  return undefined;
+}
+
+export function buildParentFramesMountedNotice(
+  ctx: any,
+  opts: { stateHome?: string; maxBytes?: number; registeredTools?: unknown } = {},
+): string {
+  const stateHome = opts.stateHome?.trim()
+    || process.env.JEITO_NAVIGATION_HOME?.trim()
+    || join(homedir(), ".pi", "navigation");
+  const parentId = resolveMountedParentSessionId(ctx, stateHome, opts.registeredTools);
+  if (!parentId) return "";
+
+  const parentDbPath = join(stateHome, "frames", parentId, "frames.sqlite");
+  if (!existsSync(parentDbPath)) return "";
+
+  const maxBytes = Math.max(256, Math.min(PARENT_FRAMES_MOUNT_MAX_BYTES, Math.floor(Number(opts.maxBytes) || PARENT_FRAMES_MOUNT_MAX_BYTES)));
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(parentDbPath, { readOnly: true });
+    try { db.exec("PRAGMA busy_timeout = 5000;"); } catch {}
+
+    const webAndEvRows = db.prepare(`
+      SELECT canonical_id, tool, preview, meta_json
+      FROM frames
+      WHERE storage != 'tombstone'
+        AND (canonical_id LIKE 'web:%' OR canonical_id LIKE 'ev_%')
+      ORDER BY created_ms DESC, rowid DESC
+      LIMIT 6
+    `).all() as Array<{ canonical_id: string; tool: string | null; preview: string; meta_json: string }>;
+
+    const pinRows = db.prepare(`
+      SELECT kind, frame_id, summary
+      FROM pins
+      ORDER BY CASE WHEN kind IN ('ruling', 'dead_end', 'invariant', 'note') THEN 0 ELSE 1 END, created_at DESC, id DESC
+      LIMIT 6
+    `).all() as Array<{ kind: string; frame_id: string | null; summary: string }>;
+
+    if (webAndEvRows.length === 0 && pinRows.length === 0) return "";
+
+    const header = '[Parent Frames Mounted — query in 0ms via frames.get("parent:<id>") or frames.search("<term>")]';
+    const lines: string[] = [header];
+    let usedBytes = Buffer.byteLength(header, "utf8");
+    const seenFrameIds = new Set<string>();
+    let itemCount = 0;
+
+    const pushLine = (row: string): boolean => {
+      if (itemCount >= 6) return false;
+      const rowBytes = Buffer.byteLength(row, "utf8") + 1;
+      if (usedBytes + rowBytes > maxBytes) return false;
+      lines.push(row);
+      usedBytes += rowBytes;
+      itemCount++;
+      return true;
+    };
+
+    // Prioritize parent web:* URLs and ev_* spills so children never re-fetch URLs the parent already fetched
+    for (const r of webAndEvRows) {
+      if (itemCount >= 6) break;
+      let label = "";
+      try {
+        const meta = JSON.parse(r.meta_json) as { label?: string };
+        if (typeof meta?.label === "string" && meta.label.trim()) label = meta.label.trim();
+      } catch {}
+      const rawDesc = (label || String(r.preview ?? "")).replace(/\s+/g, " ").trim();
+      const shortDesc = rawDesc.length > 80 ? `${rawDesc.slice(0, 77)}...` : rawDesc;
+      const handle = r.canonical_id.startsWith("ev_") ? r.canonical_id : `parent:${r.canonical_id}`;
+      const kindTag = r.canonical_id.startsWith("web:") ? "web_fetch" : "spill";
+      if (!pushLine(`- ${handle} (${kindTag}): ${shortDesc}`)) break;
+      seenFrameIds.add(r.canonical_id);
+    }
+
+    for (const p of pinRows) {
+      if (itemCount >= 6) break;
+      if (p.frame_id && seenFrameIds.has(p.frame_id)) continue;
+      const exposedId = p.frame_id
+        ? (p.frame_id.startsWith("ev_") ? p.frame_id : `parent:${p.frame_id}`)
+        : undefined;
+      const tag = exposedId ? `[${p.kind} ${exposedId}]` : `[${p.kind}]`;
+      const cleanSummary = String(p.summary ?? "").replace(/\s+/g, " ").trim();
+      const shortSummary = cleanSummary.length > 84 ? `${cleanSummary.slice(0, 81)}...` : cleanSummary;
+      if (!pushLine(`- ${tag} ${shortSummary}`)) break;
+      if (p.frame_id) seenFrameIds.add(p.frame_id);
+    }
+
+    if (lines.length <= 1) return "";
+    let block = lines.join("\n");
+    while (Buffer.byteLength(block, "utf8") > maxBytes && block.length > 0) {
+      block = block.slice(0, -1);
+    }
+    return block;
+  } catch {
+    return "";
+  } finally {
+    if (db) try { db.close(); } catch {}
+  }
 }
 
 export function buildPostCompressPinBlock(
@@ -188,7 +478,16 @@ export function buildPostCompressPinBlock(
       LIMIT 8
     `).all() as Array<{ canonical_id: string; tool: string | null }>;
 
-    if (pinRows.length === 0 && frameRows.length === 0) return "";
+    const promptRows = db.prepare(`
+      SELECT canonical_id, preview
+      FROM frames
+      WHERE storage != 'tombstone'
+        AND canonical_id LIKE 'prompt:%'
+      ORDER BY created_ms DESC, rowid DESC
+      LIMIT 2
+    `).all() as Array<{ canonical_id: string; preview: string }>;
+
+    if (pinRows.length === 0 && frameRows.length === 0 && promptRows.length === 0) return "";
 
     const header = '[Post-Compress Frame Recall — frames.search("<term>") queries all pre-compress outputs in <2ms]';
     const lines: string[] = [header];
@@ -203,6 +502,17 @@ export function buildPostCompressPinBlock(
       const cleanSummary = String(p.summary ?? "").replace(/\s+/g, " ").trim();
       const shortSummary = cleanSummary.length > 105 ? `${cleanSummary.slice(0, 102)}...` : cleanSummary;
       const row = `- ${tag} ${shortSummary}`;
+      const rowBytes = Buffer.byteLength(row, "utf8") + 1;
+      if (usedBytes + rowBytes + handlesReserve > maxBytes) break;
+      lines.push(row);
+      usedBytes += rowBytes;
+    }
+
+    for (const pr of promptRows) {
+      const cleanPrompt = String(pr.preview ?? "").replace(/\s+/g, " ").trim();
+      if (!cleanPrompt) continue;
+      const shortPrompt = cleanPrompt.length > 90 ? `${cleanPrompt.slice(0, 87)}...` : cleanPrompt;
+      const row = `- [prompt ${pr.canonical_id}] ${shortPrompt}`;
       const rowBytes = Buffer.byteLength(row, "utf8") + 1;
       if (usedBytes + rowBytes + handlesReserve > maxBytes) break;
       lines.push(row);
@@ -276,6 +586,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(DUPLICATE_SPIN_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(COMPLETION_CLAIM_GATE_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(POST_COMPRESS_RECALL_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
@@ -283,6 +594,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   let isCompacting = false;
   let pendingPostCompressRecall = false;
   let lastObservedCompressedMarkers = 0;
+  let emittedParentMountNotice = false;
   let nudgedForUserTurn = false;
   let pendingCompletionNudge: {
     evaluation: CompletionGateEvaluation;
@@ -302,7 +614,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     nudgedForUserTurn = false;
     isCompacting = false;
     pendingPostCompressRecall = false;
-    lastObservedCompressedMarkers = 0;
+    const initialEntries = branchEntries(ctx);
+    lastObservedCompressedMarkers = countCompressedMarkers(initialEntries);
+    emittedParentMountNotice = initialEntries.some((e) => e?.customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
     pendingCompletionNudge = null;
     try {
       const agentDir = resolveAgentDir();
@@ -465,6 +779,18 @@ export default function promptRuntime(pi: ExtensionAPI) {
     const addLens = isPerTurnTotemEnabled() && !isAutoOrSteer && !prompt.includes(TOTEM_MARKER);
     if (addLens) parts.push(INPUT_REMINDER);
 
+    let parentMountBlock = "";
+    if (!emittedParentMountNotice) {
+      emittedParentMountNotice = true;
+      try {
+        const registeredTools = typeof (pi as any).getAllTools === "function"
+          ? (pi as any).getAllTools()
+          : (typeof (pi as any).getActiveTools === "function" ? (pi as any).getActiveTools() : undefined);
+        parentMountBlock = buildParentFramesMountedNotice(ctx, { registeredTools });
+        if (parentMountBlock) parts.push(parentMountBlock);
+      } catch {}
+    }
+
     let postCompressBlock = "";
     try {
       const entriesForCompress = branchEntries(ctx);
@@ -511,6 +837,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (!parts.length) return undefined;
     const content = parts.join("\n\n");
     if (addLens) pi.appendEntry(LENS_ENTRY_TYPE, { at: Date.now() });
+    if (parentMountBlock) {
+      pi.appendEntry(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(parentMountBlock, "utf8") });
+    }
     if (postCompressBlock) {
       pi.appendEntry(POST_COMPRESS_RECALL_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(postCompressBlock, "utf8") });
     }
@@ -528,7 +857,13 @@ export default function promptRuntime(pi: ExtensionAPI) {
     }
     return {
       message: {
-        customType: refresh ? REFRESH_ENTRY_TYPE : (postCompressBlock ? POST_COMPRESS_RECALL_ENTRY_TYPE : LENS_ENTRY_TYPE),
+        customType: refresh
+          ? REFRESH_ENTRY_TYPE
+          : postCompressBlock
+            ? POST_COMPRESS_RECALL_ENTRY_TYPE
+            : parentMountBlock
+              ? PARENT_FRAMES_MOUNTED_ENTRY_TYPE
+              : LENS_ENTRY_TYPE,
         content,
         display: false,
       },
@@ -536,8 +871,12 @@ export default function promptRuntime(pi: ExtensionAPI) {
   });
   pi.on("tool_result", (event, _ctx) => {
     if (!event?.isError) {
-      const evText = extractEntryText(event);
-      if (event?.toolName === "compress" || evText.includes("📦 [ACP] Compressed")) {
+      const isDirectCompress = event?.toolName === "compress";
+      const isTooltapCompress = event?.toolName === "tools" && (
+        (event as any)?.input?.request === "compress"
+        || (event as any)?.details?.executedTool === "compress"
+      );
+      if (isDirectCompress || isTooltapCompress) {
         pendingPostCompressRecall = true;
       }
     }

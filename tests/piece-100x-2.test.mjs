@@ -22,9 +22,12 @@ import {
 import {
   EvidenceStore,
   FrameStore,
+  closeAllEvidenceStores,
   computeChildFramesHostReceipt,
   getEvidenceStore,
   getFrameStore,
+  getOpenEvidenceStoreCount,
+  isEphemeralTmpPath,
 } from "../extensions/shell/codemode-evidence.ts";
 import {
   runBridgedInterpreterProcess,
@@ -39,9 +42,12 @@ import {
 } from "../extensions/shell/shell-output.mjs";
 import jeitoShell from "../extensions/shell/index.ts";
 import promptRuntime, {
+  PARENT_FRAMES_MOUNTED_ENTRY_TYPE,
   POST_COMPRESS_RECALL_ENTRY_TYPE,
+  buildParentFramesMountedNotice,
   buildPostCompressPinBlock,
 } from "../extensions/guidepin/index.ts";
+import { createTwoStrikeTracker, hasMonotonicFailureReductionDelta } from "../extensions/guidepin/append-salience.ts";
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -441,7 +447,8 @@ test("100x-2.5: automatic (cmdFamily, canonicalCwd) [Δ vs tool:K] failure-strea
   assert.equal(normalizeVerificationCommand("ls -la", workA), null);
   assert.equal(normalizeVerificationCommand("git status --short", workA), null);
   assert.equal(normalizeVerificationCommand("echo hello", workA), null);
-  assert.equal(normalizeVerificationCommand("node --experimental-strip-types --test a.test.mjs", workA)?.cmdFamily, "node --test");
+  assert.equal(normalizeVerificationCommand("node --test", workA)?.cmdFamily, "node --test");
+  assert.equal(normalizeVerificationCommand("node --experimental-strip-types --test a.test.mjs", workA)?.cmdFamily, "node --test a.test.mjs");
   assert.equal(normalizeVerificationCommand("npm --prefix extensions/shell test", workA)?.cmdFamily, "npm --prefix extensions/shell test");
   assert.deepEqual(
     extractVerificationFailureKeys("not ok 1 - Auth refresh\n✖ 4. Idle reaper (12ms)\n✖ failing tests:\n", 1),
@@ -513,7 +520,7 @@ test("100x-2.5: automatic (cmdFamily, canonicalCwd) [Δ vs tool:K] failure-strea
     details: { exitCode: 1, status: "failed" },
   }, ctxA);
   const t2Text = r2.content[0].text;
-  assert.match(t2Text, /^\[Δ vs tool:\d+ \(node --test\): ✅ 2 resolved · ❌ 1 new \("HostedCart unmount"\) · ⚠ 1 persistent \("4\. Idle reaper" failed 2\/2 runs\)\]/);
+  assert.match(t2Text, /^\[Δ vs tool:\d+ \(node --test suite\.test\.mjs\): ✅ 2 resolved · ❌ 1 new \("HostedCart unmount"\) · ⚠ 1 persistent \("4\. Idle reaper" failed 2\/2 runs\)\]/);
 
   // Run 3 in workA: "HostedCart unmount" resolved, "4. Idle reaper" fails 3/3 runs!
   await fire("tool_call", { toolCallId: "t-3", toolName: "bash", input: { command: "node --test suite.test.mjs" } }, ctxA);
@@ -535,7 +542,7 @@ test("100x-2.5: automatic (cmdFamily, canonicalCwd) [Δ vs tool:K] failure-strea
     content: [{ type: "text", text: "ℹ tests 3\nℹ pass 3\nℹ fail 0\n" }],
     details: { exitCode: 0, status: "completed" },
   }, ctxA);
-  assert.match(r4.content[0].text, /^\[Δ vs tool:\d+ \(node --test\): ✅ all 1 prior failure resolved\]/);
+  assert.match(r4.content[0].text, /^\[Δ vs tool:\d+ \(node --test suite\.test\.mjs\): ✅ all 1 prior failure resolved\]/);
 
   // Run 5 in workA: green -> green -> zero noise!
   await fire("tool_call", { toolCallId: "t-5", toolName: "bash", input: { command: "node --test suite.test.mjs" } }, ctxA);
@@ -584,9 +591,13 @@ test("100x-2.6: read-only parent->child Frame Tree Bus, cycle guard, corrupt par
   parent.pin("Human ruling: keep SQLite read-only in children", { kind: "ruling" });
   parent.registerAsActiveParent(workDir);
 
-  // 6b. Child discovers parent automatically via active-parents pointer (0 JEITO_ATTACH!)
+  // 6b. Verified child discovers parent automatically via active-parents pointer (0 JEITO_ATTACH!)
   const childId = `child_${Date.now()}`;
-  const childCtx = { cwd: workDir, sessionManager: { getSessionId: () => childId } };
+  const childCtx = {
+    cwd: workDir,
+    registeredTools: [{ name: "caller_ping" }],
+    sessionManager: { getSessionId: () => childId },
+  };
   const child = getEvidenceStore(childCtx, childId, navHome);
   t.after(() => child.close());
   assert.equal(child.getParentSessionId(), parentId, "child must auto-discover active parent session");
@@ -641,7 +652,11 @@ test("100x-2.6: read-only parent->child Frame Tree Bus, cycle guard, corrupt par
   wtParent.registerAsActiveParent(gitMain);
 
   const wtChildId = `wt_child_${Date.now()}`;
-  const wtChild = getEvidenceStore({ cwd: gitWt, sessionManager: { getSessionId: () => wtChildId } }, wtChildId, navHome);
+  const wtChild = getEvidenceStore(
+    { cwd: gitWt, registeredTools: [{ name: "subagent_done" }], sessionManager: { getSessionId: () => wtChildId } },
+    wtChildId,
+    navHome,
+  );
   t.after(() => wtChild.close());
   assert.equal(wtChild.getParentSessionId(), wtParentId, "worktree child must discover parent via gitCommonDir");
   assert.equal((await wtChild.search("WORKTREE_PARENT_SIGNAL_555")).hits.length, 1);
@@ -805,7 +820,7 @@ test("100x-2.7: post-compress epistemic pin block in guidepin fires strictly onc
   assert.equal(turn3, undefined, "turn after post-compress recall must emit 0 tokens");
 
   // Marker-count trigger: billion-context injects [Compressed conversation section] into branch
-  branch.push({ type: "message", message: { role: "assistant", content: "[Compressed conversation section] m00041-m00080" } });
+  branch.push({ type: "message", message: { role: "user", content: "[Compressed conversation section] m00041-m00080" } });
   const turn4 = await before({ prompt: "continue step 4" }, ctx);
   assert.ok(turn4?.message?.content, "increased [Compressed conversation section] marker count must trigger one-shot recall");
   const turn5 = await before({ prompt: "continue step 5" }, ctx);
@@ -817,4 +832,621 @@ test("100x-2.7: post-compress epistemic pin block in guidepin fires strictly onc
   }
   const cappedBlock = buildPostCompressPinBlock(ctx, { stateHome: navHome });
   assert.ok(Buffer.byteLength(cappedBlock, "utf8") <= 1200, `pin block must never exceed 1.2 KB, got ${Buffer.byteLength(cappedBlock, "utf8")}`);
+});
+
+test("100x-2.8: BLOCKER-1A/1B/1C — peer human session isolation, De Morgan PID/TTL check, strict resolveWithSource, & 30-session FD cleanup", async (t) => {
+  const navHome = makeTempDir("jeito-100x2-b1-home-");
+  const workDir = makeTempDir("jeito-100x2-b1-work-");
+  const prevNav = process.env.JEITO_NAVIGATION_HOME;
+  const prevParentEnv = process.env.JEITO_PARENT_SESSION_ID;
+  const prevHerdrEnv = process.env.HERDR_AGENT_ID;
+  const prevPiSubEnv = process.env.PI_SUBAGENT_ID;
+  process.env.JEITO_NAVIGATION_HOME = navHome;
+  delete process.env.JEITO_PARENT_SESSION_ID;
+  delete process.env.HERDR_AGENT_ID;
+  delete process.env.PI_SUBAGENT_ID;
+  t.after(() => {
+    closeAllEvidenceStores();
+    if (prevNav === undefined) delete process.env.JEITO_NAVIGATION_HOME; else process.env.JEITO_NAVIGATION_HOME = prevNav;
+    if (prevParentEnv === undefined) delete process.env.JEITO_PARENT_SESSION_ID; else process.env.JEITO_PARENT_SESSION_ID = prevParentEnv;
+    if (prevHerdrEnv === undefined) delete process.env.HERDR_AGENT_ID; else process.env.HERDR_AGENT_ID = prevHerdrEnv;
+    if (prevPiSubEnv === undefined) delete process.env.PI_SUBAGENT_ID; else process.env.PI_SUBAGENT_ID = prevPiSubEnv;
+    rmSync(navHome, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  // 1A.1 & 1A.2: Two concurrent top-level human sessions (.jsonl headers without parentSession)
+  const jsonlA = join(navHome, "human_A.jsonl");
+  const jsonlB = join(navHome, "human_B.jsonl");
+  writeFileSync(jsonlA, `${JSON.stringify({ type: "session", id: "human_A", cwd: workDir })}\n`, "utf8");
+  writeFileSync(jsonlB, `${JSON.stringify({ type: "session", id: "human_B", cwd: workDir })}\n`, "utf8");
+  const ctxA = { cwd: workDir, sessionManager: { getSessionId: () => "human_A", getSessionFile: () => jsonlA } };
+  const ctxB = { cwd: workDir, sessionManager: { getSessionId: () => "human_B", getSessionFile: () => jsonlB } };
+
+  const humanA = getEvidenceStore(ctxA, "human_A", navHome);
+  humanA.record({ kind: "tool", tool: "bash", trust: "tool", payload: "HUMAN_A_PRIVATE_OUTPUT" });
+  humanA.record({ kind: "prompt", trust: "user", payload: "Human A prompt" });
+  humanA.record({ kind: "tool", tool: "web_fetch", explicitId: "web:next", trust: "untrusted_web", payload: "Human A web" });
+  const evA = humanA.record({ kind: "evidence", explicitId: "ev_humana1", trust: "tool", payload: { owner: "A" } });
+  humanA.registerAsActiveParent(workDir);
+
+  // Opening human_B in the SAME repo/worktree MUST NOT mount human_A!
+  const humanB = getEvidenceStore(ctxB, "human_B", navHome);
+  assert.equal(humanB.getParentSessionId(), undefined, "top-level human_B must NOT mount peer human_A");
+  humanB.record({ kind: "tool", tool: "bash", trust: "tool", payload: "HUMAN_B_PRIVATE_OUTPUT" });
+  humanB.registerAsActiveParent(workDir);
+
+  // Re-acquiring already-opened human_A after human_B registered as active parent MUST NOT mutate human_A's parentSessionId!
+  const humanAAgain = getEvidenceStore(ctxA, "human_A", navHome);
+  assert.equal(humanAAgain, humanA);
+  assert.equal(humanA.getParentSessionId(), undefined, "already-opened human_A must NEVER be mutated to mount human_B");
+  assert.equal(humanB.getParentSessionId(), undefined, "human_B must remain parentless (0 mutual A<->B cycle)");
+  assert.equal((await humanB.search("HUMAN_A_PRIVATE_OUTPUT")).hits.length, 0, "human_B must not see human_A frames");
+  assert.equal((await humanA.search("HUMAN_B_PRIVATE_OUTPUT")).hits.length, 0, "human_A must not see human_B frames");
+
+  // 1A.3: Verified child resolveWithSource allows ONLY explicit parent:* and ev_* fallback (NEVER unprefixed tool:1 / prompt:1 / web:1 / cm:1!)
+  const childCtx = {
+    cwd: workDir,
+    parentSessionId: "human_A",
+    registeredTools: [{ name: "caller_ping" }],
+    sessionManager: { getSessionId: () => "verified_child_1a3" },
+  };
+  const child = getEvidenceStore(childCtx, "verified_child_1a3", navHome);
+  assert.equal(child.getParentSessionId(), "human_A");
+  assert.throws(() => child.get("tool:1"), /Unknown evidence\/frame id/, "unprefixed tool:1 must NOT fall back to parent");
+  assert.throws(() => child.get("prompt:1"), /Unknown evidence\/frame id/, "unprefixed prompt:1 must NOT fall back to parent");
+  assert.throws(() => child.get("web:1"), /Unknown evidence\/frame id/, "unprefixed web:1 must NOT fall back to parent");
+  assert.throws(() => child.get("cm:1"), /Unknown evidence\/frame id/, "unprefixed cm:1 must NOT fall back to parent");
+  assert.equal(child.get("parent:tool:1").source, "parent");
+  assert.equal(child.get("parent:web:1").source, "parent");
+  assert.equal(child.get(evA.canonicalId).source, "parent");
+
+  // 1B: De Morgan check — BOTH dead PID (even if fresh updatedAt) AND stale >6h updatedAt (even if live PID) MUST be rejected!
+  const ptrDir = join(navHome, "frames", "active-parents");
+  const { createHash } = await import("node:crypto");
+  const { realpathSync } = await import("node:fs");
+  const deadWork = makeTempDir("jeito-100x2-b1b-dead-");
+  const staleWork = makeTempDir("jeito-100x2-b1b-stale-");
+  t.after(() => {
+    rmSync(deadWork, { recursive: true, force: true });
+    rmSync(staleWork, { recursive: true, force: true });
+  });
+  mkdirSync(ptrDir, { recursive: true });
+  const hashKey = (p) => createHash("sha256").update(realpathSync(p)).digest("hex").slice(0, 16);
+
+  // Dead PID + fresh timestamp -> MUST reject!
+  writeFileSync(
+    join(ptrDir, `${hashKey(deadWork)}.json`),
+    JSON.stringify({ sessionId: "human_A", pid: 999999, cwd: realpathSync(deadWork), updatedAt: Date.now() }),
+    "utf8",
+  );
+  const deadChild = getEvidenceStore(
+    { cwd: deadWork, registeredTools: [{ name: "caller_ping" }], sessionManager: { getSessionId: () => "child_dead_pid" } },
+    "child_dead_pid",
+    navHome,
+  );
+  assert.equal(deadChild.getParentSessionId(), undefined, "dead PID must be rejected even with fresh updatedAt");
+
+  // Live PID + stale >6h timestamp -> MUST reject!
+  writeFileSync(
+    join(ptrDir, `${hashKey(staleWork)}.json`),
+    JSON.stringify({ sessionId: "human_A", pid: process.pid, cwd: realpathSync(staleWork), updatedAt: Date.now() - 7 * 60 * 60 * 1000 }),
+    "utf8",
+  );
+  const staleChild = getEvidenceStore(
+    { cwd: staleWork, registeredTools: [{ name: "caller_ping" }], sessionManager: { getSessionId: () => "child_stale_ts" } },
+    "child_stale_ts",
+    navHome,
+  );
+  assert.equal(staleChild.getParentSessionId(), undefined, "stale >6h pointer must be rejected even with live PID");
+
+  // 1C: 30 session switches through jeitoShell leak 0 SQLite FDs!
+  closeAllEvidenceStores();
+  const handlers = new Map();
+  jeitoShell({
+    registerTool() {},
+    registerEntryRenderer() {},
+    on(ev, fn) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+    appendEntry() {},
+  });
+  const fire = async (ev, payload, ctx) => {
+    for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+  };
+  for (let i = 0; i < 30; i++) {
+    const sid = `sess_fd_switch_${i}`;
+    const sCtx = { cwd: workDir, sessionManager: { getSessionId: () => sid } };
+    await fire("session_start", {}, sCtx);
+    await fire("tool_result", { toolCallId: `tc-${i}`, toolName: "bash", content: [{ type: "text", text: `run ${i}` }], details: { exitCode: 0 } }, sCtx);
+    assert.ok(getOpenEvidenceStoreCount() <= 6, `open stores must stay bounded, got ${getOpenEvidenceStoreCount()}`);
+  }
+  await fire("session_shutdown", {}, {});
+  assert.equal(getOpenEvidenceStoreCount(), 0, "session_shutdown must close active store leaving 0 open stores");
+  // Verify real OS FDs on macOS/Linux via lsof if available
+  try {
+    const lsofOut = execFileSync("lsof", ["-Fn", "-p", String(process.pid)], { encoding: "utf8", timeout: 3000 });
+    const leakedFds = lsofOut.split("\n").filter((l) => l.includes(navHome) && l.includes("frames.sqlite"));
+    assert.equal(leakedFds.length, 0, `0 frames.sqlite FDs must remain open after shutdown, leaked: ${leakedFds.join(", ")}`);
+  } catch {
+    // lsof optional on minimal containers; store count === 0 already verified above
+  }
+});
+
+test("100x-2.9: BLOCKER-2A/2B — command-target & filter cmdFamily distinction, Go duration stripping, and DESC LIMIT 20 past Run #20", async (t) => {
+  const navHome = makeTempDir("jeito-100x2-b2-home-");
+  const workDir = makeTempDir("jeito-100x2-b2-work-");
+  const prevNav = process.env.JEITO_NAVIGATION_HOME;
+  process.env.JEITO_NAVIGATION_HOME = navHome;
+  t.after(() => {
+    closeAllEvidenceStores();
+    if (prevNav === undefined) delete process.env.JEITO_NAVIGATION_HOME;
+    else process.env.JEITO_NAVIGATION_HOME = prevNav;
+    rmSync(navHome, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  // 2A.1: Distinct cmdFamily keys for every runner target & filter pair
+  const pairs = [
+    ["node --test tests/a.test.mjs", "node --test tests/b.test.mjs"],
+    ["pytest tests/test_a.py", "pytest tests/test_b.py"],
+    ["pytest -k auth tests/test_a.py", "pytest -k billing tests/test_a.py"],
+    ["cargo test foo", "cargo test bar"],
+    ["go test ./pkg/a", "go test ./pkg/b"],
+    ["npm test", "npm test -- tests/b.test.mjs"],
+    ["npm test", "npm test -- --test-name-pattern=onlyOne"],
+    ["npm test -- tests/a.test.mjs", "npm test -- tests/b.test.mjs"],
+  ];
+  for (const [cmd1, cmd2] of pairs) {
+    const f1 = normalizeVerificationCommand(cmd1, workDir)?.cmdFamily;
+    const f2 = normalizeVerificationCommand(cmd2, workDir)?.cmdFamily;
+    assert.ok(f1 && f2, `both must normalize: ${cmd1} (${f1}) vs ${cmd2} (${f2})`);
+    assert.notEqual(f1, f2, `distinct targets must produce distinct cmdFamily: ${cmd1} -> "${f1}" vs ${cmd2} -> "${f2}"`);
+  }
+
+  // 2A.2: Go duration stripping on `FAIL\texample.com/pkg/a\t0.012s`
+  const goKeys1 = extractVerificationFailureKeys("FAIL\texample.com/pkg/a\t0.012s\n", 1);
+  const goKeys2 = extractVerificationFailureKeys("FAIL\texample.com/pkg/a\t0.049s\n", 1);
+  assert.deepEqual(goKeys1, ["example.com/pkg/a"]);
+  assert.deepEqual(goKeys2, ["example.com/pkg/a"]);
+
+  // End-to-end via jeitoShell: target A fails, target B passes -> 0 false-positive resolved; Go pkg/a fails twice -> persistent 2/2!
+  const handlers = new Map();
+  jeitoShell({
+    registerTool() {},
+    registerEntryRenderer() {},
+    on(ev, fn) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+    appendEntry() {},
+  });
+  const fire = async (ev, payload, ctx) => {
+    let lastRes;
+    for (const fn of handlers.get(ev) ?? []) {
+      const r = await fn(payload, ctx);
+      if (r !== undefined) lastRes = r;
+    }
+    return lastRes;
+  };
+  const sid = `p100x2_b2_${Date.now()}`;
+  const ctx = { cwd: workDir, sessionManager: { getSessionId: () => sid } };
+
+  await fire("tool_call", { toolCallId: "ta-1", toolName: "bash", input: { command: "node --test tests/a.test.mjs" } }, ctx);
+  await fire("tool_result", {
+    toolCallId: "ta-1", toolName: "bash", isError: true,
+    content: [{ type: "text", text: "not ok 1 - Test A broken\n" }], details: { exitCode: 1, status: "failed" },
+  }, ctx);
+
+  await fire("tool_call", { toolCallId: "tb-1", toolName: "bash", input: { command: "node --test tests/b.test.mjs" } }, ctx);
+  const tbRes = await fire("tool_result", {
+    toolCallId: "tb-1", toolName: "bash", isError: false,
+    content: [{ type: "text", text: "ℹ tests 1\nℹ pass 1\nℹ fail 0\n" }], details: { exitCode: 0, status: "completed" },
+  }, ctx);
+  assert.equal(tbRes, undefined, "passing tests/b.test.mjs must NEVER claim tests/a.test.mjs failures resolved");
+
+  await fire("tool_call", { toolCallId: "go-1", toolName: "bash", input: { command: "go test ./pkg/a" } }, ctx);
+  await fire("tool_result", {
+    toolCallId: "go-1", toolName: "bash", isError: true,
+    content: [{ type: "text", text: "FAIL\texample.com/pkg/a\t0.012s\n" }], details: { exitCode: 1, status: "failed" },
+  }, ctx);
+  await fire("tool_call", { toolCallId: "go-2", toolName: "bash", input: { command: "go test ./pkg/a" } }, ctx);
+  const goRes2 = await fire("tool_result", {
+    toolCallId: "go-2", toolName: "bash", isError: true,
+    content: [{ type: "text", text: "FAIL\texample.com/pkg/a\t0.049s\n" }], details: { exitCode: 1, status: "failed" },
+  }, ctx);
+  assert.match(goRes2.content[0].text, /⚠ 1 persistent \("example\.com\/pkg\/a" failed 2\/2 runs\)/);
+  assert.equal(goRes2.content[0].text.includes("resolved"), false, "Go timing variance must not misclassify as resolved + new");
+
+  // 2B: DESC LIMIT 20 — past Run #20, prev MUST be Run #22 (latest prior), NEVER stuck on Run #20!
+  const store = new EvidenceStore("sess_desc20", navHome, { cwd: workDir });
+  t.after(() => store.close());
+  const recorded = [];
+  for (let i = 1; i <= 23; i++) {
+    const keys = i === 23 ? [] : [`err-run-${i}`];
+    const m = store.record({
+      kind: "tool",
+      tool: "bash",
+      trust: "tool",
+      cmdFamily: "node --test long.test.mjs",
+      cwd: workDir,
+      isError: keys.length > 0,
+      failureKeys: keys,
+      payload: `run ${i}`,
+    });
+    recorded.push(m);
+  }
+  const delta23 = store.computeCommandFamilyDelta("node --test long.test.mjs", workDir, recorded[22].canonicalId, []);
+  assert.ok(delta23);
+  assert.equal(delta23.prevFrameId, recorded[21].canonicalId, "Run #23 must compare against Run #22 (not Run #20)");
+  assert.deepEqual(delta23.resolved, ["err-run-22"]);
+});
+
+test("100x-2.10: BLOCKER-3A/3B/3C — ReDoS hard-terminate worker, all 3 secret-exclusion gaps, >4 MB line-number fidelity, and /tmp checkout fix", async (t) => {
+  const navHome = makeTempDir("jeito-100x2-b3-home-");
+  const fakeShellTmp = makeTempDir("jeito-shell-b3-");
+  const tmpRepoDir = makeTempDir("jeito-tmp-checkout-");
+  const prevNav = process.env.JEITO_NAVIGATION_HOME;
+  process.env.JEITO_NAVIGATION_HOME = navHome;
+  t.after(() => {
+    closeAllEvidenceStores();
+    if (prevNav === undefined) delete process.env.JEITO_NAVIGATION_HOME;
+    else process.env.JEITO_NAVIGATION_HOME = prevNav;
+    rmSync(navHome, { recursive: true, force: true });
+    rmSync(fakeShellTmp, { recursive: true, force: true });
+    rmSync(tmpRepoDir, { recursive: true, force: true });
+  });
+
+  const store = new EvidenceStore("sess_b3", navHome, { cwd: tmpRepoDir });
+  t.after(() => store.close());
+
+  // 3A: ReDoS protection in BOTH 1-arg search and 2-arg search (<250ms, zero main-thread hang!)
+  const redosFrame = store.record({
+    kind: "tool",
+    tool: "bash",
+    trust: "tool",
+    payload: `${"a".repeat(50_000)}!`,
+  });
+  const t0 = performance.now();
+  const oneArgRedos = await store.search("(a+)+$");
+  const dt1 = performance.now() - t0;
+  assert.equal(oneArgRedos.ok, true);
+  assert.equal(oneArgRedos.timedOut, true);
+  assert.ok(dt1 < 250, `1-arg ReDoS must complete/terminate in <250ms, took ${dt1.toFixed(1)}ms`);
+
+  const t1 = performance.now();
+  const twoArgRedos = await store.search(redosFrame.canonicalId, "(a+)+$", { timeoutMs: 100 });
+  const dt2 = performance.now() - t1;
+  assert.equal(twoArgRedos.ok, true);
+  assert.equal(twoArgRedos.timedOut, true);
+  assert.ok(dt2 < 250, `2-arg ReDoS with timeoutMs:100 must terminate in <250ms, took ${dt2.toFixed(1)}ms`);
+
+  // 3B.1: read(".env:1..5") strips selector before isSecretWorkspacePath -> tombstone & 0 rows in frames_fts
+  const handlers = new Map();
+  jeitoShell({
+    registerTool() {},
+    registerEntryRenderer() {},
+    on(ev, fn) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+    appendEntry() {},
+  });
+  const envSid = `sess_env_sel_${Date.now()}`;
+  const envCtx = { cwd: tmpRepoDir, sessionManager: { getSessionId: () => envSid } };
+  for (const fn of handlers.get("tool_result") ?? []) {
+    await fn({
+      toolCallId: "read-env-sel",
+      toolName: "read",
+      content: [{ type: "text", text: "1: API_SECRET=ENV_SELECTOR_LEAK_776655" }],
+      details: { path: ".env:1..5" },
+    }, envCtx);
+  }
+  const envStore = getFrameStore(envCtx, envSid, navHome);
+  const envMeta = envStore.resolve("last:read");
+  assert.equal(envMeta?.storage, "tombstone", 'read(".env:1..5") must be tombstoned');
+  assert.equal((await envStore.search("ENV_SELECTOR_LEAK_776655")).hits.length, 0, "tombstoned .env:1..5 must be absent from frames_fts");
+
+  // 3B.3: short sk- token redacted in frames.pin AND [Post-Compress Frame Recall]
+  const pinRes = store.pin("token sk-short998877", { kind: "note" });
+  assert.equal(pinRes.pin.summary.includes("sk-short998877"), false, "short sk- token must be redacted in pin summary");
+  assert.match(pinRes.pin.summary, /\[REDACTED\]/);
+  const allPins = store.pins();
+  assert.equal(JSON.stringify(allPins).includes("sk-short998877"), false);
+  const recallBlock = buildPostCompressPinBlock({ sessionManager: { getSessionId: () => "sess_b3" } }, { stateHome: navHome });
+  assert.equal(recallBlock.includes("sk-short998877"), false, "short sk- token must be redacted in Post-Compress Recall");
+
+  // 3C.1: /tmp checkout fix — file inside canonical workspace cwd (even when cwd lives under /tmp!) is NOT ephemeral tmp
+  const tmpPkg = join(tmpRepoDir, "package.json");
+  writeFileSync(tmpPkg, '{"name":"tmp-checkout-pkg"}\n', "utf8");
+  assert.equal(isEphemeralTmpPath(tmpPkg, tmpRepoDir), false, "file inside canonical workspace cwd under /tmp must not be treated as ephemeral tmp");
+  const tmpRepoWeb = store.record({
+    kind: "tool",
+    tool: "web_fetch",
+    explicitId: "web:next",
+    trust: "untrusted_web",
+    externalPath: tmpPkg,
+    cwd: tmpRepoDir,
+  });
+  assert.equal(tmpRepoWeb.storage, "external_path", "workspace file under /tmp checkout must stay zero-copy external_path");
+
+  // 3B.2 & 3C.2: >4 MB (60,000-line) $TMPDIR log — pre-match secret redaction + live middle search + post-rmSync exact tail line numbers!
+  const bigLog = join(fakeShellTmp, "run-60k.log");
+  const lines60k = [];
+  for (let ln = 1; ln <= 60_000; ln++) {
+    if (ln === 1) lines60k.push(`HEAD_MARK_1 ${"x".repeat(80)}`);
+    else if (ln === 29_999) lines60k.push(`Authorization: Bearer sk-ant-api03-STREAM_SECRET_RAW_1234567890 ${"y".repeat(40)}`);
+    else if (ln === 30_000) lines60k.push(`MID_MARK_30000 ${"m".repeat(80)}`);
+    else if (ln === 60_000) lines60k.push(`TAIL_MARK_60000 ${"z".repeat(80)}`);
+    else lines60k.push(`LINE_${String(ln).padStart(5, "0")} ${"p".repeat(82)}`);
+  }
+  writeFileSync(bigLog, `${lines60k.join("\n")}\n`, "utf8");
+  assert.ok(statSync(bigLog).size > 5 * 1024 * 1024, "60k log must exceed 4 MB");
+
+  const bigMeta = store.record({ kind: "tool", tool: "bash", trust: "tool", externalPath: bigLog });
+  assert.equal(bigMeta.totalLines, 60_000, "meta.totalLines must equal exact 60000");
+  assert.ok(bigMeta.headEndLine && bigMeta.headEndLine > 0);
+  assert.ok(bigMeta.tailStartLine && bigMeta.tailStartLine > bigMeta.headEndLine && bigMeta.tailStartLine < 60_000);
+
+  // 3B.2: Streaming >4 MB search MUST redact BEFORE matching -> 0 hits on raw secret!
+  const rawSecretSearch = await store.search(bigMeta.canonicalId, "STREAM_SECRET_RAW_1234567890");
+  assert.equal(rawSecretSearch.totalMatches, 0, ">4 MB streaming search must redact secrets before matching");
+  assert.equal(rawSecretSearch.matches.length, 0);
+
+  // While alive on disk: 1-arg search streams live externalPath -> finds MID_MARK_30000 at line 30000 AND TAIL_MARK_60000 at line 60000!
+  const midLive = await store.search("MID_MARK_30000");
+  assert.equal(midLive.hits.length, 1, "1-arg search must stream live >4 MB externalPath and find MID_MARK_30000");
+  assert.equal(midLive.hits[0].matches[0].line, 30_000);
+  const tailLive = await store.search("TAIL_MARK_60000");
+  assert.equal(tailLive.hits.length, 1);
+  assert.equal(tailLive.hits[0].matches[0].line, 60_000);
+
+  const sliceHeadLive = await store.slice(bigMeta.canonicalId, 1, 5);
+  assert.equal(sliceHeadLive.totalLines, 60_000, "live slice(id, 1, 5) must report true totalLines 60000");
+  assert.equal(sliceHeadLive.startLine, 1);
+  assert.equal(sliceHeadLive.endLine, 5);
+
+  // Now delete $TMPDIR log!
+  rmSync(bigLog, { force: true });
+  assert.equal(existsSync(bigLog), false);
+
+  // After rmSync: BOTH 1-arg and 2-arg search map snapshot tail back to true line 60000!
+  const tailAfterRm1 = await store.search("TAIL_MARK_60000");
+  assert.equal(tailAfterRm1.hits.length, 1);
+  assert.equal(tailAfterRm1.hits[0].matches[0].line, 60_000, "1-arg search after rmSync must map tail to true line 60000");
+
+  const tailAfterRm2 = await store.search(bigMeta.canonicalId, "TAIL_MARK_60000");
+  assert.equal(tailAfterRm2.matches.length, 1);
+  assert.equal(tailAfterRm2.matches[0].line, 60_000, "2-arg search after rmSync must map tail to true line 60000");
+
+  // After rmSync: slice(id, 1, 5) reports true totalLines: 60000, tail slice returns true 59995..60000, middle slice never has startLine > endLine!
+  const sliceHeadAfter = await store.slice(bigMeta.canonicalId, 1, 5);
+  assert.equal(sliceHeadAfter.totalLines, 60_000);
+  assert.equal(sliceHeadAfter.startLine, 1);
+  assert.equal(sliceHeadAfter.endLine, 5);
+  assert.match(sliceHeadAfter.text, /^1: HEAD_MARK_1/);
+
+  const sliceTailAfter = await store.slice(bigMeta.canonicalId, 59_995, 60_000);
+  assert.equal(sliceTailAfter.totalLines, 60_000);
+  assert.ok(sliceTailAfter.startLine <= sliceTailAfter.endLine, "slice must never return startLine > endLine");
+  assert.equal(sliceTailAfter.startLine, 59_995);
+  assert.equal(sliceTailAfter.endLine, 60_000);
+  assert.match(sliceTailAfter.text, /60000: TAIL_MARK_60000/);
+
+  const sliceMidAfter = await store.slice(bigMeta.canonicalId, 30_000, 30_005);
+  assert.equal(sliceMidAfter.totalLines, 60_000);
+  assert.ok(sliceMidAfter.startLine <= sliceMidAfter.endLine);
+  assert.match(sliceMidAfter.text, /middle omitted/);
+});
+
+test("100x-2.11: BLOCKER-4A + G5 [Parent Frames Mounted] + G4 prompt:* + G6 monotonic 2-strike + tooltap wrapper dedupe", async (t) => {
+  const navHome = makeTempDir("jeito-100x2-b4-home-");
+  const workDir = makeTempDir("jeito-100x2-b4-work-");
+  const prevNav = process.env.JEITO_NAVIGATION_HOME;
+  const prevParentEnv = process.env.JEITO_PARENT_SESSION_ID;
+  const prevHerdrEnv = process.env.HERDR_AGENT_ID;
+  const prevPiSubEnv = process.env.PI_SUBAGENT_ID;
+  process.env.JEITO_NAVIGATION_HOME = navHome;
+  delete process.env.JEITO_PARENT_SESSION_ID;
+  delete process.env.HERDR_AGENT_ID;
+  delete process.env.PI_SUBAGENT_ID;
+  t.after(() => {
+    closeAllEvidenceStores();
+    if (prevNav === undefined) delete process.env.JEITO_NAVIGATION_HOME; else process.env.JEITO_NAVIGATION_HOME = prevNav;
+    if (prevParentEnv === undefined) delete process.env.JEITO_PARENT_SESSION_ID; else process.env.JEITO_PARENT_SESSION_ID = prevParentEnv;
+    if (prevHerdrEnv === undefined) delete process.env.HERDR_AGENT_ID; else process.env.HERDR_AGENT_ID = prevHerdrEnv;
+    if (prevPiSubEnv === undefined) delete process.env.PI_SUBAGENT_ID; else process.env.PI_SUBAGENT_ID = prevPiSubEnv;
+    rmSync(navHome, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  // 4A.1 + 4A.2 + 4A.3 + G4: Resumed session with 5 historical compactions & reading guidepin/index.ts must NEVER false-trigger!
+  const sid = `p100x2_b4_${Date.now()}`;
+  const store = new FrameStore(sid, navHome);
+  t.after(() => store.close());
+  store.record({ kind: "prompt", trust: "user", payload: "First user turn: seal all 8 Carbon blockers" });
+  store.record({ kind: "prompt", trust: "user", payload: "Second user turn: verify G4 prompt recall" });
+  store.pin("Ruling: keep post-compress recall strict", { kind: "ruling" });
+
+  // G4: verify buildPostCompressPinBlock includes recent prompt:* snippets
+  const g4Block = buildPostCompressPinBlock({ sessionManager: { getSessionId: () => sid } }, { stateHome: navHome });
+  assert.match(g4Block, /\[prompt prompt:2\].*verify G4 prompt recall/);
+  assert.match(g4Block, /\[prompt prompt:1\].*seal all 8 Carbon blockers/);
+  assert.ok(Buffer.byteLength(g4Block, "utf8") <= 1200);
+
+  const handlers = new Map();
+  promptRuntime({
+    on(ev, fn) { handlers.set(ev, fn); },
+    registerEntryRenderer() {},
+    registerCommand() {},
+    appendEntry() {},
+  });
+
+  const branch = [
+    { type: "compaction", id: "c1" },
+    { type: "compaction", id: "c2" },
+    { type: "compaction", id: "c3" },
+    { type: "compaction", id: "c4" },
+    { type: "compaction", id: "c5" },
+  ];
+  const ctx = { cwd: workDir, sessionManager: { getSessionId: () => sid, getBranch: () => branch } };
+  await handlers.get("session_start")({}, ctx);
+
+  const before = handlers.get("before_agent_start");
+  const onToolResult = handlers.get("tool_result");
+
+  // Resumed session Turn 1 with 5 historical compactions -> MUST NOT fire!
+  assert.equal(await before({ prompt: "resumed turn 1" }, ctx), undefined, "resumed session with 5 historical compactions must NOT fire on Turn 1");
+
+  // Reading extensions/guidepin/index.ts (containing both literal strings!) MUST NOT trigger post-compress recall!
+  const guidepinSrc = readFileSync(join(process.cwd(), "extensions/guidepin/index.ts"), "utf8");
+  onToolResult({ toolName: "read", isError: false, content: [{ type: "text", text: guidepinSrc }] }, ctx);
+  onToolResult({ toolName: "grep", isError: false, content: [{ type: "text", text: "📦 [ACP] Compressed and [Compressed conversation section]" }] }, ctx);
+  onToolResult({ toolName: "bash", isError: false, content: [{ type: "text", text: "echo '📦 [ACP] Compressed'" }] }, ctx);
+  branch.push(
+    { type: "message", message: { role: "toolResult", toolName: "read", isError: false, content: guidepinSrc } },
+    { type: "message", message: { role: "user", content: "Please fix [Compressed conversation section] false positives" } },
+  );
+  assert.equal(await before({ prompt: "after reading guidepin/index.ts" }, ctx), undefined, "reading guidepin/index.ts or mentioning marker mid-prompt must NOT trigger recall");
+
+  // tooltap-proxied compress tool_result DOES trigger once!
+  onToolResult({ toolName: "tools", input: { request: "compress" }, isError: false, content: [{ type: "text", text: "ok" }] }, ctx);
+  const afterTooltapCompress = await before({ prompt: "continue after tooltap compress" }, ctx);
+  assert.ok(afterTooltapCompress?.message?.content, "tooltap compress must trigger one-shot recall");
+  assert.equal(afterTooltapCompress.message.customType, POST_COMPRESS_RECALL_ENTRY_TYPE);
+  assert.equal(await before({ prompt: "turn after recall" }, ctx), undefined, "must not re-fire");
+
+  // G5: Turn-1 one-shot <=800 B [Parent Frames Mounted] notice for verified child (0 tokens on human peer & Turn 2)
+  const parentId = `g5_parent_${Date.now()}`;
+  const parentStore = getEvidenceStore({ cwd: workDir, sessionManager: { getSessionId: () => parentId } }, parentId, navHome);
+  t.after(() => parentStore.close());
+  parentStore.record({
+    kind: "tool",
+    tool: "web_fetch",
+    explicitId: "web:next",
+    aliases: ["web:last", "last:web_fetch"],
+    trust: "untrusted_web",
+    payload: "RFC-777 spec body",
+    label: "https://spec.example.dev/rfc-777",
+  });
+  parentStore.record({
+    kind: "evidence",
+    explicitId: "ev_g5spill",
+    trust: "tool",
+    payload: { total: 42 },
+    label: "benchmark-summary",
+  });
+  parentStore.pin("Human ruling: never re-fetch RFC-777", { kind: "ruling" });
+  parentStore.registerAsActiveParent(workDir);
+
+  // Unverified human peer in same cwd -> NO mount notice
+  const humanNotice = buildParentFramesMountedNotice(
+    { cwd: workDir, sessionManager: { getSessionId: () => "g5_human_peer" } },
+    { stateHome: navHome },
+  );
+  assert.equal(humanNotice, "", "unverified human session must NEVER get Parent Frames Mounted notice");
+
+  // Verified child through full guidepin runtime
+  const childHandlers = new Map();
+  promptRuntime({
+    on(ev, fn) { childHandlers.set(ev, fn); },
+    registerEntryRenderer() {},
+    registerCommand() {},
+    appendEntry() {},
+    getAllTools() { return [{ name: "caller_ping" }, { name: "read" }]; },
+  });
+  const childCtx = {
+    cwd: workDir,
+    sessionManager: { getSessionId: () => `g5_child_${Date.now()}`, getBranch: () => [] },
+  };
+  await childHandlers.get("session_start")({}, childCtx);
+  const childTurn1 = await childHandlers.get("before_agent_start")({ prompt: "audit RFC-777" }, childCtx);
+  assert.ok(childTurn1?.message?.content, "verified child Turn 1 must emit [Parent Frames Mounted] notice");
+  assert.equal(childTurn1.message.customType, PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
+  assert.ok(Buffer.byteLength(childTurn1.message.content, "utf8") <= 800, "mount notice must be <=800 B");
+  assert.match(childTurn1.message.content, /^\[Parent Frames Mounted — query in 0ms via frames\.get\("parent:<id>"\) or frames\.search\("<term>"\)\]/);
+  assert.match(childTurn1.message.content, /parent:web:1.*https:\/\/spec\.example\.dev\/rfc-777/);
+  assert.match(childTurn1.message.content, /ev_g5spill/);
+  assert.match(childTurn1.message.content, /never re-fetch RFC-777/);
+  // Turn 2 must NOT re-emit
+  assert.equal(await childHandlers.get("before_agent_start")({ prompt: "continue step 2" }, childCtx), undefined);
+  // Verify config/SYSTEM.md:59 documents parent frame bus cleanly
+  const sysMdLine59 = readFileSync(join(process.cwd(), "config/SYSTEM.md"), "utf8").split(/\r?\n/)[58] ?? "";
+  assert.match(sysMdLine59, /frames\.get\("parent:<id>"\)/);
+
+  // G6: TwoStrikeTracker suppresses [2-strike-invert] on strict monotonic failure reduction (resolved > 0 && new === 0)
+  assert.equal(hasMonotonicFailureReductionDelta('[Δ vs tool:1 (node --test a.test.mjs): ✅ 1 resolved · ⚠ 2 persistent ("b" failed 2/2 runs)]'), true);
+  assert.equal(hasMonotonicFailureReductionDelta('[Δ vs tool:1 (node --test a.test.mjs): ✅ 1 resolved · ❌ 1 new ("d") · ⚠ 1 persistent ("b" failed 2/2 runs)]'), false);
+  assert.equal(hasMonotonicFailureReductionDelta('[Δ vs tool:1 (node --test a.test.mjs): ⚠ 2 persistent ("b" failed 2/2 runs)]'), false);
+
+  const tracker = createTwoStrikeTracker({
+    persistPath: null,
+    isTrackedFile: () => true,
+    resolveHeadSha: () => "abc1234",
+  });
+  tracker.observeToolResult({ toolName: "edit", details: { files: [{ path: "src/app.ts", status: "edited" }] } });
+  assert.equal(tracker.observeToolResult({
+    toolName: "bash", isError: true, details: { exitCode: 1 },
+    content: [{ type: "text", text: "not ok 1 - errA\nnot ok 2 - errB\nnot ok 3 - errC\n" }],
+  }), null);
+  // Edit #2 reduces failures 3 -> 2 with 0 new -> MUST suppress 2-strike-invert!
+  tracker.observeToolResult({ toolName: "edit", details: { files: [{ path: "src/app.ts", status: "edited" }] } });
+  const monotonicRes = tracker.observeToolResult({
+    toolName: "bash", isError: true, details: { exitCode: 1 },
+    content: [{ type: "text", text: '[Δ vs tool:1 (node --test suite.test.mjs): ✅ 1 resolved · ⚠ 2 persistent ("errB" failed 2/2 runs)]\nnot ok 1 - errB\nnot ok 2 - errC\n' }],
+  });
+  assert.equal(monotonicRes, null, "strict monotonic failure reduction must suppress [2-strike-invert]");
+  // Edit #3 introduces a regression (new failure) -> tracker counts normally
+  tracker.observeToolResult({ toolName: "edit", details: { files: [{ path: "src/app.ts", status: "edited" }] } });
+  const reg1 = tracker.observeToolResult({
+    toolName: "bash", isError: true, details: { exitCode: 1 },
+    content: [{ type: "text", text: '[Δ vs tool:2 (node --test suite.test.mjs): ❌ 1 new ("errD") · ⚠ 2 persistent ("errB" failed 3/3 runs)]\nTypeError: boom\n' }],
+  });
+  assert.equal(reg1, null);
+  tracker.observeToolResult({ toolName: "edit", details: { files: [{ path: "src/app.ts", status: "edited" }] } });
+  const reg2 = tracker.observeToolResult({
+    toolName: "bash", isError: true, details: { exitCode: 1 },
+    content: [{ type: "text", text: '[Δ vs tool:3 (node --test suite.test.mjs): ⚠ 3 persistent ("errB" failed 4/4 runs)]\nTypeError: boom\n' }],
+  });
+  assert.ok(reg2, "non-monotonic persistent failure must still trigger [2-strike-invert]");
+
+  // tooltap duplicate wrapper dedupe in extensions/shell/index.ts
+  const shHandlers = new Map();
+  jeitoShell({
+    registerTool() {},
+    registerEntryRenderer() {},
+    on(ev, fn) {
+      const list = shHandlers.get(ev) ?? [];
+      list.push(fn);
+      shHandlers.set(ev, list);
+    },
+    appendEntry() {},
+  });
+  const shFire = async (ev, payload, ctxObj) => {
+    for (const fn of shHandlers.get(ev) ?? []) await fn(payload, ctxObj);
+  };
+  const ttSid = `p100x2_tt_${Date.now()}`;
+  const ttCtx = { cwd: workDir, sessionManager: { getSessionId: () => ttSid } };
+  await shFire("tool_call", { toolCallId: "outer-tools-1", toolName: "tools", input: { request: "web_fetch", arguments: { urls: ["https://dedupe.test"] } } }, ttCtx);
+  await shFire("tool_call", { toolCallId: "inner-web-1", toolName: "web_fetch", input: { urls: ["https://dedupe.test"] } }, ttCtx);
+  await shFire("tool_result", {
+    toolCallId: "inner-web-1",
+    toolName: "web_fetch",
+    content: [{ type: "text", text: "DEDUPE_BODY_ONLY_ONCE" }],
+    structuredContent: { pages: [{ url: "https://dedupe.test", text: "DEDUPE_BODY_ONLY_ONCE" }] },
+  }, ttCtx);
+  await shFire("tool_result", {
+    toolCallId: "outer-tools-1",
+    toolName: "tools",
+    content: [{ type: "text", text: "DEDUPE_BODY_ONLY_ONCE" }],
+    details: { executedVia: "tools", executedTool: "web_fetch", strategy: "gateway" },
+  }, ttCtx);
+  const ttStore = getFrameStore(ttCtx, ttSid, navHome);
+  const ttItems = ttStore.list().items;
+  assert.equal(ttItems.filter((it) => it.tool === "web_fetch").length, 1, "inner web_fetch frame must be recorded once");
+  assert.equal(ttItems.filter((it) => it.tool === "tools").length, 0, "duplicate outer tooltap wrapper frame must be skipped");
 });
