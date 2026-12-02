@@ -187,6 +187,15 @@ export function extractAndRecordFailureContext(
 function installSnapshotAuthorityBridge(): void {
   (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY] = {
     extractAndRecordFailureContext,
+    recordSnapshotAuthority(
+      canonicalPath: string,
+      text: string,
+      seenLines?: Iterable<number>,
+      blocks?: Iterable<SnapshotBlock>,
+    ): { tag: string; digest: string } {
+      const snap = snapshots.record(canonicalPath, text, seenLines, blocks);
+      return { tag: snap.tag, digest: snap.digest };
+    },
   };
 }
 installSnapshotAuthorityBridge();

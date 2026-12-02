@@ -28,6 +28,7 @@ import {
 } from "./append-salience.ts";
 import promptRuntime, { LENS_ENTRY_TYPE, PARENT_FRAMES_MOUNTED_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
 import { COMPLETION_CLAIM_GATE_ENTRY_TYPE } from "./completion-claim-gate.ts";
+import { PLAYBOOK_SURFACED_ENTRY_TYPE } from "./rehydrate-and-playbooks.ts";
 
 const appendFixture = "HOST APPEND MUST NOT BE COPIED INTO A REMINDER";
 
@@ -179,6 +180,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     LENS_ENTRY_TYPE,
     POST_COMPRESS_RECALL_ENTRY_TYPE,
     PARENT_FRAMES_MOUNTED_ENTRY_TYPE,
+    PLAYBOOK_SURFACED_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");

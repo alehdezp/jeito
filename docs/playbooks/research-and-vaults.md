@@ -71,6 +71,8 @@ const missingPaths = stats.filter((s) => !s.exists).map((s) => s.path);
 return { sections, missingPaths };
 ```
 
+When you already know 1–8 specific large spec/ADR files and need every occurrence of a clause or token with enclosing Markdown heading context and `#HASH` edit authority, use `read({ paths, grep, context: 3 })` (or `read("docs/ADR-042.md?/TTL|timeout/")`). On long multi-turn vault audits, preserve pivotal findings across `compress` with `compress({ content, keep: ["mNNNNN"], rehydrate: ["docs/ADR-042.md::decision#2"] })`.
+
 ---
 
 ## 2. Parallel Multi-Lane External Research (`web_search` + `context7`)

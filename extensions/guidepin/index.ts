@@ -37,6 +37,13 @@ import {
   type CompletionGateEvaluation,
 } from "./completion-claim-gate.ts";
 import { redactSecretsText } from "../shell/secret-redactor.ts";
+import {
+  PLAYBOOK_SURFACED_ENTRY_TYPE,
+  buildInTurnPostCompressRehydration,
+  createDomainPlaybookTracker,
+  createWorkingSetTracker,
+  extractRehydrateTargetsFromCompressEvent,
+} from "./rehydrate-and-playbooks.ts";
 
 // Reminders enter once at Pi's persistent conversation boundary. Rewriting
 // the latest user item in each provider request moves the reminder when a new
@@ -59,6 +66,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === COMPLETION_CLAIM_GATE_ENTRY_TYPE) return "⟡ Completion-claim gate";
   if (customType === POST_COMPRESS_RECALL_ENTRY_TYPE) return "⟡ Post-compress frame recall";
   if (customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE) return "⟡ Parent frames mounted";
+  if (customType === PLAYBOOK_SURFACED_ENTRY_TYPE) return "⟡ Domain tactical card";
   return "⟡ Partner lens";
 }
 
@@ -588,13 +596,17 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(COMPLETION_CLAIM_GATE_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(POST_COMPRESS_RECALL_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(PLAYBOOK_SURFACED_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
   const completionGate = createCompletionClaimGate();
+  const workingSetTracker = createWorkingSetTracker();
+  const playbookTracker = createDomainPlaybookTracker({ useExternalTwoStrike: true });
   let isCompacting = false;
   let pendingPostCompressRecall = false;
   let lastObservedCompressedMarkers = 0;
+  let inTurnRehydratedCompressCount = 0;
   let emittedParentMountNotice = false;
   let nudgedForUserTurn = false;
   let pendingCompletionNudge: {
@@ -604,6 +616,12 @@ export default function promptRuntime(pi: ExtensionAPI) {
   let startupPromptSnapshot: { path: string; exists: boolean; mtimeMs: number; size: number } | null = null;
   let hotReloadCache: { path: string; mtimeMs: number; size: number; text: string } | null = null;
 
+  (globalThis as any).__jeitoTaskPhase = () => {
+    const snap = completionGate.getStateSnapshot();
+    if (snap.unresolvedFailedTestFiles.length > 0) return "mid-debug";
+    if (snap.unverifiedFiles.length > 0) return "mid-edit";
+    return "boundary";
+  };
   pi.on("session_start", async (_event, ctx) => {
     const activePath = resolveActiveAppendPath(ctx?.cwd);
     startupPromptSnapshot = { path: activePath, ...statPromptFile(activePath) };
@@ -612,11 +630,14 @@ export default function promptRuntime(pi: ExtensionAPI) {
       tracker.configure({ cwd: ctx.cwd });
     }
     completionGate.reset();
+    workingSetTracker.reset();
     nudgedForUserTurn = false;
     isCompacting = false;
     pendingPostCompressRecall = false;
+    inTurnRehydratedCompressCount = 0;
     const initialEntries = branchEntries(ctx);
     lastObservedCompressedMarkers = countCompressedMarkers(initialEntries);
+    playbookTracker.restoreFromBranchEntries(initialEntries);
     emittedParentMountNotice = initialEntries.some((e) => e?.customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
     pendingCompletionNudge = null;
     try {
@@ -797,8 +818,14 @@ export default function promptRuntime(pi: ExtensionAPI) {
       const entriesForCompress = branchEntries(ctx);
       const markerCount = countCompressedMarkers(entriesForCompress);
       if (markerCount > lastObservedCompressedMarkers) {
-        pendingPostCompressRecall = true;
+        const delta = markerCount - lastObservedCompressedMarkers;
+        const unhydratedDelta = Math.max(0, delta - inTurnRehydratedCompressCount);
+        inTurnRehydratedCompressCount = Math.max(0, inTurnRehydratedCompressCount - delta);
         lastObservedCompressedMarkers = markerCount;
+        if (unhydratedDelta > 0) {
+          pendingPostCompressRecall = true;
+          playbookTracker.rearmAfterCompress();
+        }
       }
       if (pendingPostCompressRecall) {
         pendingPostCompressRecall = false;
@@ -870,7 +897,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
       },
     };
   });
-  pi.on("tool_result", (event, _ctx) => {
+  pi.on("tool_result", (event, ctx) => {
+    const reminders: string[] = [];
+    const effectiveCwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
+    workingSetTracker.observeToolResult(event, effectiveCwd);
+
     if (!event?.isError) {
       const isDirectCompress = event?.toolName === "compress";
       const isTooltapCompress = event?.toolName === "tools" && (
@@ -878,10 +909,42 @@ export default function promptRuntime(pi: ExtensionAPI) {
         || (event as any)?.details?.executedTool === "compress"
       );
       if (isDirectCompress || isTooltapCompress) {
-        pendingPostCompressRecall = true;
+        const blocksCreated = (event as any)?.details?.blocksCreated;
+        if (blocksCreated === undefined || (typeof blocksCreated === "number" && blocksCreated > 0)) {
+          playbookTracker.rearmAfterCompress();
+          try {
+            const rehydrateTargets = extractRehydrateTargetsFromCompressEvent(event);
+            const rehydrated = buildInTurnPostCompressRehydration({
+              cwd: effectiveCwd,
+              sessionId: ctx?.sessionManager?.getSessionId?.(),
+              activeAppendPath: resolveActiveAppendPath(effectiveCwd),
+              rehydrateTargets,
+              workingSet: workingSetTracker.topEntries(),
+              completionGateState: completionGate.getStateSnapshot(),
+            });
+            if (rehydrated.text) {
+              reminders.push(rehydrated.text);
+              pi.appendEntry(POST_COMPRESS_RECALL_ENTRY_TYPE, {
+                at: Date.now(),
+                inTurn: true,
+                capsuleBytes: rehydrated.capsuleBytes,
+                explicitBytes: rehydrated.explicitBytes,
+                hydratedFiles: rehydrated.hydratedFiles.map((f) => `${f.path}#${f.tag}`),
+              });
+            }
+            pendingPostCompressRecall = false;
+            const curMarkers = countCompressedMarkers(branchEntries(ctx));
+            if (curMarkers > lastObservedCompressedMarkers) {
+              lastObservedCompressedMarkers = curMarkers;
+            } else {
+              inTurnRehydratedCompressCount += 1;
+            }
+          } catch {
+            pendingPostCompressRecall = true;
+          }
+        }
       }
     }
-    const reminders: string[] = [];
     const gateObs = completionGate.observeToolResult(event as never);
     if (gateObs.warning) {
       reminders.push(gateObs.warning);
@@ -913,6 +976,15 @@ export default function promptRuntime(pi: ExtensionAPI) {
       });
       reminders.push(DUPLICATE_SPIN_REMINDER);
     }
+    try {
+      const surfacedCards = playbookTracker.observeToolResult(event, { twoStrikeTriggered: Boolean(trigger) });
+      for (const item of surfacedCards) {
+        pi.appendEntry(PLAYBOOK_SURFACED_ENTRY_TYPE, { domain: item.domain, at: Date.now() });
+        reminders.push(item.card);
+      }
+    } catch {
+      // Domain playbook triggers must never break tool_result flow.
+    }
     if (!reminders.length) return undefined;
     const baseContent = Array.isArray(event.content) ? event.content : [];
     return {
@@ -928,6 +1000,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.on("session_compact", () => {
     isCompacting = false;
     pendingPostCompressRecall = true;
+    playbookTracker.rearmAfterCompress();
   });
   pi.on("session_compact_failed", () => {
     isCompacting = false;

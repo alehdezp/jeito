@@ -18,7 +18,8 @@ Before refactoring any component or hook:
 3. **Preserve unmentioned direct storage, config, and callback fallbacks:**
    - Never silently replace direct `localStorage.getItem(...)` / `sessionStorage` / env/config reads with context or prop callbacks unless explicitly requested.
    - When a component accepts an optional or mockable callback (e.g., `getLocalOrder?.()`), guard against `vi.fn()` returning `undefined` by falling back cleanly to the existing direct storage read when the callback returns `undefined`.
-4. **Always edit `.tsx`/`.jsx` with `REPLACE MATCH:` or `REPLACE SYMBOL <name>:`**, followed immediately by `lsp_validate({ paths: [...] })`.
+4. **Always edit `.tsx`/`.jsx` with `REPLACE MATCH:` or `REPLACE SYMBOL <name>:`**, followed immediately by `lsp_validate({})` (zero-arg auto-checks your edited files **plus** up to 12 direct 1-hop `.ts/.tsx` consumers so broken JSX props fail on Turn 1) or `lsp_validate({ paths: [...] })`.
+5. **For large stylesheets or megacomponents (`>400L`), use `read({ path: "src/styles.css", grep: "--radius|sticky", context: 3 })`** (or `read("src/App.tsx?/useEffect/")`) to get merged `#HASH`-certified edit windows directly without `bash grep`.
 
 ---
 

@@ -696,19 +696,20 @@ function summarizeReadPath(path: unknown, context: any = {}): string {
 }
 
 export function renderReadCall(args: any, theme: ThemeLike, context: any = {}): any {
+  const grepSuffix = typeof args?.grep === "string" && args.grep.trim() ? ` ?/${args.grep.trim()}/` : "";
   if (Array.isArray(args?.paths) && args.paths.length >= 2) {
     const basenames = args.paths.map((s: unknown) => String(s).split("/").pop()?.split(":")[0] ?? String(s));
     const detail = basenames.slice(0, 3).join(" · ");
     const extra = args.paths.length > 3 ? ` · +${args.paths.length - 3}` : "";
     const icon = readFileIcon(theme, String(args.paths[0]));
-    return framedCall("read", `${args.paths.length} files · ${detail}${extra}`, theme, context, icon);
+    return framedCall("read", `${args.paths.length} files · ${detail}${extra}${grepSuffix}`, theme, context, icon);
   }
   if (Array.isArray(args?.paths)) {
     const first = args.paths.length ? shortenDisplayText(String(args.paths[0]), context) : "...";
     const icon = args.paths.length ? readFileIcon(theme, String(args.paths[0])) : toolIcon(theme, "read");
-    return framedCall("read", `${args.paths.length} files • ${first}`, theme, context, icon);
+    return framedCall("read", `${args.paths.length} files • ${first}${grepSuffix}`, theme, context, icon);
   }
-  return framedCall("read", summarizeReadPath(args?.path, context), theme, context, readFileIcon(theme, args?.path));
+  return framedCall("read", `${summarizeReadPath(args?.path, context)}${grepSuffix}`, theme, context, readFileIcon(theme, args?.path));
 }
 
 function readLanguage(filePath: string | undefined): string | undefined {

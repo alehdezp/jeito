@@ -29,6 +29,7 @@ policy:
     - refs
     - find
     - docs_search
+    - lsp_validate
     - codemode
     - diff
     - web_search
@@ -89,6 +90,7 @@ policy:
     - ls
     - find
     - docs_search
+    - lsp_validate
     - diff
     - bash
     - jobs
@@ -184,10 +186,13 @@ proxyNormalize: false
 # or conflicting models default to gateway.
 routing:
   native:
-    # Anthropic Claude (`claude-*` via `anthropic-messages`) auto-routes to `native`
-    # automatically via Pi compat flags when unlisted. GPT models match `gpt-^` below;
-    # model AND runtime capability gates apply.
+    # GPT models match `gpt-^` below; model AND runtime capability gates apply.
     - gpt-^
+  gateway:
+    # Anthropic Claude routes to `gateway` to avoid anthropic-messages.js laterTools
+    # invalidating the 200K+ system+messages KV cache when late tools are declared.
+    - claude-^
+    - anthropic/^
   direct:
     # Legacy group key — resolves to gateway execution.
     - deepseek-^

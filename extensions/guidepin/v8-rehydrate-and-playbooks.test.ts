@@ -1,0 +1,313 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import promptRuntime, { POST_COMPRESS_RECALL_ENTRY_TYPE } from "./index.ts";
+import { createCompletionClaimGate } from "./completion-claim-gate.ts";
+import {
+  PLAYBOOK_SURFACED_ENTRY_TYPE,
+  SNAPSHOT_AUTHORITY_BRIDGE_KEY,
+  STANDING_CAPSULE_MAX_BYTES,
+  MAX_PLAYBOOK_CARD_TOKENS,
+  buildDomainPlaybookCard,
+  buildInTurnPostCompressRehydration,
+  createDomainPlaybookTracker,
+} from "./rehydrate-and-playbooks.ts";
+import { estimateStringTokens } from "./append-salience.ts";
+
+function createFakePi() {
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const entries: Array<{ type: string; customType: string; data: any }> = [];
+  const pi = {
+    on(eventName: string, fn: (event: any, ctx: any) => any) {
+      const list = handlers.get(eventName) ?? [];
+      list.push(fn);
+      handlers.set(eventName, list);
+    },
+    registerEntryRenderer() {},
+    registerCommand() {},
+    appendEntry(customType: string, data: any) {
+      entries.push({ type: "custom", customType, data });
+    },
+    async emit(eventName: string, event: any, ctx: any) {
+      let last: any;
+      for (const fn of handlers.get(eventName) ?? []) {
+        const res = await fn(event, ctx);
+        if (res !== undefined) last = res;
+      }
+      return last;
+    },
+    entries,
+  };
+  return pi;
+}
+
+test("Pure-doc completion-gate fix: writing .md/.txt/.rst after code tests pass does NOT reset code verification or fire gate", () => {
+  const gate = createCompletionClaimGate();
+
+  // 1. Edit executable code
+  gate.observeToolResult({
+    toolName: "edit",
+    input: { input: "[src/math.ts#AABBCCDD]\nREPLACE 1:\n+export const x = 1;" },
+    content: [{ type: "text", text: "updated src/math.ts" }],
+    isError: false,
+  });
+  // 2. Run passing test
+  gate.observeToolResult({
+    toolName: "bash",
+    input: { command: "node --test src/math.test.ts" },
+    content: [{ type: "text", text: "pass 2\nfail 0" }],
+    isError: false,
+  });
+  // 3. Write pure markdown/text/rst docs outside runtime prompt/rule dirs
+  for (const docPath of ["NOTES.md", "reports/summary.txt", "guides/setup.rst", "changelog.mdx"]) {
+    gate.observeToolResult({
+      toolName: "write",
+      input: { path: docPath, content: "# Summary\nAll good." },
+      content: [{ type: "text", text: `wrote ${docPath}` }],
+      isError: false,
+    });
+  }
+
+  const evalRes = gate.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", content: "All tests pass and docs are updated!" },
+  });
+  assert.equal(evalRes.shouldNudge, false, `expected pure-doc writes not to trigger gate, got: ${evalRes.nudgeMessage}`);
+
+  // 4. Editing runtime config/SYSTEM.md MUST still require verification
+  gate.observeToolResult({
+    toolName: "edit",
+    input: { input: "[config/SYSTEM.md#11223344]\nREPLACE 1:\n+# Updated" },
+    content: [{ type: "text", text: "updated config/SYSTEM.md" }],
+    isError: false,
+  });
+  const evalAfterConfig = gate.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", content: "All tests pass!" },
+  });
+  assert.equal(evalAfterConfig.shouldNudge, true, "editing config/SYSTEM.md should require verification");
+});
+
+test("In-turn post-compress rehydration hydrates files via SnapshotStore hook, preserves user:model-routing & working set (<=4KB), blocks secrets, and deduplicates before_agent_start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jeito-v8-rehydrate-"));
+  const stateHome = join(dir, ".nav-state");
+  const prevNavHome = process.env.JEITO_NAVIGATION_HOME;
+  const prevBridge = (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY];
+  process.env.JEITO_NAVIGATION_HOME = stateHome;
+
+  const recordedSnapshots: Array<{ canonicalPath: string; tag: string; seenLines: number[] }> = [];
+  (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY] = {
+    recordSnapshotAuthority(canonicalPath: string, _text: string, seenLines?: Iterable<number>) {
+      const tag = "CAFEBABE";
+      recordedSnapshots.push({ canonicalPath, tag, seenLines: [...(seenLines ?? [])] });
+      return { tag, digest: "CAFEBABE00000000" };
+    },
+  };
+
+  try {
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+
+    writeFileSync(
+      join(dir, ".pi", "APPEND_SYSTEM.md"),
+      [
+        "<!-- section: user:model-routing -->",
+        "Default: antigravity/gemini-4-neon. Do NOT use gemini-4-argon or hungerg-free.",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "docs", "spec.md"),
+      ["# Architecture", "Line 2", "## Decision", "Always preserve key isolation.", "Line 5", "## Next", "Other"].join("\n"),
+      "utf8",
+    );
+    writeFileSync(join(dir, "src", "owner.ts"), "export const version = 8;\nexport function run() { return 8; }\n", "utf8");
+    const fakeSecret = ["FAKE", "TOKEN", "0000000000000000"].join("_");
+    writeFileSync(join(dir, ".env"), `DEMO_ENV_VAL=${fakeSecret}\n`, "utf8");
+
+    // Seed frames.sqlite with a pin containing causal *because* (>120 chars to prove 320-char allowance!)
+    const sessionId = "sess-rehydrate-01";
+    const frameDir = join(stateHome, "frames", sessionId);
+    mkdirSync(frameDir, { recursive: true });
+    const db = new DatabaseSync(join(frameDir, "frames.sqlite"));
+    db.exec(`
+      CREATE TABLE pins (id INTEGER PRIMARY KEY, kind TEXT, frame_id TEXT, summary TEXT, created_at INTEGER);
+      CREATE TABLE frames (canonical_id TEXT, tool TEXT, storage TEXT, body TEXT, blob_path TEXT, preview TEXT, created_ms INTEGER);
+    `);
+    const longPin = "Chose gateway routing for claude-^ because anthropic-messages.js laterTools invalidates the 200K+ system+messages KV cache on late declarations and costs 10x input tokens.";
+    db.prepare("INSERT INTO pins (kind, frame_id, summary, created_at) VALUES (?, ?, ?, ?)").run("ruling", "tool:7", longPin, Date.now());
+    db.close();
+
+    const pi = createFakePi();
+    promptRuntime(pi as any);
+
+    const branch: any[] = [];
+    const ctx = {
+      cwd: dir,
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getBranch: () => branch,
+      },
+    };
+    await pi.emit("session_start", {}, ctx);
+
+    // Touch src/owner.ts so it enters Active Working Set
+    await pi.emit(
+      "tool_result",
+      {
+        toolName: "edit",
+        input: { input: "[src/owner.ts#11111111]\nREPLACE 1:\n+export const version = 8;" },
+        content: [{ type: "text", text: "edited" }],
+        isError: false,
+      },
+      ctx,
+    );
+
+    // Fire compress tool_result with details.rehydrate including a valid selector, a secret file, and a path traversal!
+    const compressEvent = {
+      toolName: "compress",
+      input: { content: "m00001-m00020 phase 1" },
+      details: {
+        blocksCreated: 1,
+        rehydrate: ["docs/spec.md::architecture/decision#2", ".env", "../../../etc/passwd"],
+      },
+      content: [{ type: "text", text: "[Compressed 1 block]" }],
+      isError: false,
+    };
+    const res = await pi.emit("tool_result", compressEvent, ctx);
+    assert.ok(res?.content?.length >= 2, "expected rehydration capsule appended to compress tool_result");
+    const appended = res.content[1].text;
+
+    // Standing Policy preserved verbatim!
+    assert.match(appended, /Do NOT use gemini-4-argon/);
+    // Active working set with current disk #HASH!
+    assert.match(appended, /\[src\/owner\.ts#[0-9A-F]{8}\]/);
+    // Long causal pin preserved (>120 chars)!
+    assert.match(appended, /invalidates the 200K\+ system\+messages KV cache/);
+    // Explicit rehydrate section delivered + registered in SnapshotStore!
+    assert.match(appended, /Always preserve key isolation\./);
+    assert.ok(recordedSnapshots.some((r) => r.canonicalPath.endsWith("docs/spec.md") && r.seenLines.includes(3)));
+    // Secrets & traversal refused!
+    assert.equal(appended.includes(fakeSecret), false);
+    assert.match(appended, /Refused secret target: \.env/);
+    assert.match(appended, /Refused out-of-workspace target/);
+
+    // Verify capsule size bound directly via builder
+    const direct = buildInTurnPostCompressRehydration({
+      cwd: dir,
+      sessionId,
+      stateHome,
+      activeAppendPath: join(dir, ".pi", "APPEND_SYSTEM.md"),
+      rehydrateTargets: ["docs/spec.md:1..4"],
+    });
+    assert.ok(direct.capsuleBytes <= STANDING_CAPSULE_MAX_BYTES, `capsule exceeded 4KB: ${direct.capsuleBytes}`);
+
+    // Deduplication: push the compress toolResult onto branch and invoke before_agent_start -> MUST NOT duplicate!
+    branch.push({
+      type: "message",
+      message: { role: "toolResult", toolName: "compress", isError: false, content: res.content },
+    });
+    const nextStart = await pi.emit("before_agent_start", { prompt: "Continue phase 2" }, ctx);
+    const nextText = nextStart?.message?.content ?? "";
+    assert.equal(nextText.includes("Post-Compress"), false, `before_agent_start duplicated post-compress recall: ${nextText}`);
+
+    // Also test tools({ request: "compress" }) gateway path
+    const gatewayRes = await pi.emit(
+      "tool_result",
+      {
+        toolName: "tools",
+        input: { request: "compress", arguments: { rehydrate: ["src/owner.ts:1..2"] } },
+        details: { executedTool: "compress", blocksCreated: 1, rehydrate: ["src/owner.ts:1..2"] },
+        content: [{ type: "text", text: "[Compressed via gateway]" }],
+        isError: false,
+      },
+      ctx,
+    );
+    assert.ok(gatewayRes?.content?.[1]?.text?.includes("export const version = 8;"));
+    assert.ok(pi.entries.some((e) => e.customType === POST_COMPRESS_RECALL_ENTRY_TYPE && e.data?.inTurn === true));
+  } finally {
+    if (prevNavHome === undefined) delete process.env.JEITO_NAVIGATION_HOME;
+    else process.env.JEITO_NAVIGATION_HOME = prevNavHome;
+    if (prevBridge === undefined) delete (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY];
+    else (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY] = prevBridge;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Once-per-domain situational playbook auto-triggers respect <=380 token cap, fire once, and re-arm after compress", async () => {
+  // 1. Verify every pre-compiled tactical card is <= 380 tokens and points to read("<playbooks-dir>/<file>.md")
+  for (const domain of ["browser-and-ui", "research-and-vaults", "shell-frames-and-teams", "code-and-debugging"] as const) {
+    const card = buildDomainPlaybookCard(domain);
+    const tok = estimateStringTokens(card);
+    assert.ok(tok <= MAX_PLAYBOOK_CARD_TOKENS, `${domain} card exceeded 380 tokens (${tok})`);
+    assert.match(card, new RegExp(`${domain}\\.md`));
+  }
+
+  // 2. Verify exact first-contact triggers + once-per-domain deduplication + re-arm on compress
+  const tracker = createDomainPlaybookTracker({ isEgoInstalled: () => true });
+
+  // browser-and-ui on 1st .tsx read
+  const b1 = tracker.observeToolResult({ toolName: "read", input: { path: "src/App.tsx" }, content: [] });
+  assert.equal(b1.length, 1);
+  assert.equal(b1[0]!.domain, "browser-and-ui");
+  // 2nd .tsx edit does NOT re-trigger
+  const b2 = tracker.observeToolResult({ toolName: "edit", input: { input: "[src/App.tsx#AABBCCDD]" }, content: [] });
+  assert.equal(b2.length, 0);
+
+  // research-and-vaults on >=30 .md files from find
+  const thirtyMd = Array.from({ length: 32 }, (_, i) => `docs/doc-${i}.md`).join("\n");
+  const r1 = tracker.observeToolResult({ toolName: "find", content: [{ type: "text", text: thirtyMd }] });
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0]!.domain, "research-and-vaults");
+  assert.equal(tracker.observeToolResult({ toolName: "docs_search", content: [] }).length, 0);
+
+  // shell-frames-and-teams on >=25-line codemode script
+  const longCode = Array.from({ length: 26 }, (_, i) => `const x${i} = ${i};`).join("\n");
+  const s1 = tracker.observeToolResult({ toolName: "codemode", input: { code: longCode }, content: [] });
+  assert.equal(s1.length, 1);
+  assert.equal(s1[0]!.domain, "shell-frames-and-teams");
+  assert.equal(tracker.observeToolResult({ toolName: "subagent", input: { task: "hi" }, content: [] }).length, 0);
+
+  // code-and-debugging on 2nd consecutive same-family test failure
+  const fail1 = tracker.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "exit code 1" }], isError: true });
+  assert.equal(fail1.length, 0);
+  const fail2 = tracker.observeToolResult({ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "exit code 1" }], isError: true });
+  assert.equal(fail2.length, 1);
+  assert.equal(fail2[0]!.domain, "code-and-debugging");
+
+  // Re-arm after compress -> domains fire cleanly again!
+  tracker.rearmAfterCompress();
+  const afterCompress = tracker.observeToolResult({ toolName: "docs_search", content: [] });
+  assert.equal(afterCompress.length, 1);
+  assert.equal(afterCompress[0]!.domain, "research-and-vaults");
+
+  // 3. End-to-end hook wiring via promptRuntime records `jeito-playbook-surfaced` entry and re-arms on compress!
+  const dir = mkdtempSync(join(tmpdir(), "jeito-v8-playbook-hook-"));
+  const prevEgo = process.env.EGO_BROWSER_INSTALLED;
+  process.env.EGO_BROWSER_INSTALLED = "1";
+  try {
+    const pi = createFakePi();
+    promptRuntime(pi as any);
+    const ctx = { cwd: dir, sessionManager: { getSessionId: () => "pb-sess", getBranch: () => [] } };
+    await pi.emit("session_start", {}, ctx);
+
+    const out1 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit" }, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.match(out1.content[1].text, /\[Domain Tactical Card · shell-frames-and-teams\]/);
+    assert.ok(pi.entries.some((e) => e.customType === PLAYBOOK_SURFACED_ENTRY_TYPE && e.data?.domain === "shell-frames-and-teams"));
+
+    const out2 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit2" }, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.equal(out2, undefined, "same domain must not fire twice before compress");
+
+    // Compress re-arms domain triggers
+    await pi.emit("tool_result", { toolName: "compress", details: { blocksCreated: 1 }, content: [{ type: "text", text: "ok" }], isError: false }, ctx);
+    const out3 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit3" }, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.match(out3.content[1].text, /\[Domain Tactical Card · shell-frames-and-teams\]/);
+  } finally {
+    if (prevEgo === undefined) delete process.env.EGO_BROWSER_INSTALLED;
+    else process.env.EGO_BROWSER_INSTALLED = prevEgo;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

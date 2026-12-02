@@ -1,11 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { callPiNav } from "../core/pi-nav-native.ts";
 import { referenceTokenCount } from "../core/harness-result.ts";
 import { createMarkdownFrontmatterExposureState, MARKDOWN_FRONTMATTER_BUDGET, type MarkdownFrontmatterExposureState } from "../core/markdown-frontmatter.ts";
-import { READ_EXPLICIT_FULL_TOKENS, READ_TEXT_TOKENS, renderRead, renderReadBatch, splitPathSelector } from "../core/read-renderer.ts";
+import { parseInlineReadGrepShorthand, READ_EXPLICIT_FULL_TOKENS, READ_TEXT_TOKENS, renderRead, renderReadBatch, renderReadGrep, splitPathSelector } from "../core/read-renderer.ts";
 import { S } from "../core/schema.ts";
 import { renderReadCall, renderReadResult } from "../core/tui-render.ts";
 import { asToolCallValidationError, invalidToolCallResult, ToolCallValidationError } from "../core/tool-call-contract.ts";
@@ -17,9 +17,11 @@ import { normalizeReadArgs } from "../core/intent-normalizer.ts";
 import { buildCompactSymbolConnectedFooter, buildConnectedSlice } from "../core/connected-slice.ts";
 import { evaluateExpectation } from "../core/expect-check.ts";
 import { getSessionSeenLedger, resolveSeenSessionId } from "../core/session-seen-ledger.ts";
-import { redactText } from "../core/redaction.ts";
+import { isSecretWorkspacePath, redactText } from "../core/redaction.ts";
 import { prewarmLspForFile } from "../core/lsp-validation.ts";
 import { expandTilde } from "../core/path-resolve.ts";
+import { snapshots } from "../core/snapshot-store.ts";
+import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
 
 const MUTATION_TOOL_NAMES = new Set(["edit", "write", "multi_edit", "apply_patch", "patch", "notebook_edit"]);
 
@@ -228,6 +230,8 @@ export const readParams = {
       items: { type: "string", maxLength: 4096 },
       description: "Up to 8 files in one call, each keeping its own result and errors. The comma form is the shortcut: 'a.ts:1..10,b.ts:2..8' packs several into one string and is expanded for you.",
     },
+    grep: S.string("Optional regex/literal filter run strictly on the requested file(s) (1..8 files; also supports inline shorthand 'big.ts?/CREATE TABLE/'). Returns merged ±context windows with enclosing AST headers, [path#HASH], and SnapshotStore edit authority."),
+    context: S.number("Lines of surrounding context around each grep match (default 3, 0..20)."),
     full: S.boolean("When true, deliver the complete numbered file (equivalent to :full selector)."),
     cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
     redactSecrets: S.boolean("When true, redact secret env values, Bearer tokens, and API-key-like strings from returned text/rawText."),
@@ -236,6 +240,191 @@ export const readParams = {
 };
 const SINGLE_COLON_SYMBOL_SUFFIX_RE = /:[A-Za-z_$][A-Za-z0-9_$.]*$/;
 
+const DATA_FILE_EXT_RE = /\.(?:json|jsonl|ndjson)$/i;
+const EXPLICIT_LINE_SELECTOR_RE = /^:(?:L?\d+(?:\.\.L?\d+|[-+]L?\d*)?(?:,L?\d+(?:\.\.L?\d+|[-+]L?\d*)?)*)$/i;
+const ANTI_BLOB_MIN_BYTES = 32 * 1024;
+const ANTI_BLOB_MIN_ROWS = 20;
+const ANTI_BLOB_MAX_BYTES = 25 * 1024 * 1024;
+
+function formatBytesCompact(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+interface AntiBlobReadOutcome {
+  kind: "handled";
+  text: string;
+  displayPath: string;
+  canonicalPath: string;
+  tag?: string;
+  digest?: string;
+  details: Record<string, unknown>;
+  summarized: boolean;
+}
+
+interface AntiBlobPassthrough {
+  kind: "passthrough";
+  resolvedPath: string;
+}
+
+interface AntiBlobError {
+  kind: "error";
+  message: string;
+  path: string;
+  exists: boolean;
+}
+
+type AntiBlobResolution = AntiBlobReadOutcome | AntiBlobPassthrough | AntiBlobError;
+
+function resolveAntiBlobRead(
+  rawRequestPath: string,
+  effectiveCwd: string,
+  redactSecrets?: boolean,
+): AntiBlobResolution {
+  const trimmed = rawRequestPath.trim();
+  let work = trimmed;
+  let isRaw = false;
+  if (work.toLowerCase().endsWith("::raw")) {
+    isRaw = true;
+    work = work.slice(0, -5);
+  } else if (work.toLowerCase().endsWith(":raw")) {
+    isRaw = true;
+    work = work.slice(0, -4);
+  }
+  const isFull = !isRaw && work.endsWith(":full") && !work.endsWith("::full");
+  if (isRaw || isFull) return { kind: "passthrough", resolvedPath: rawRequestPath };
+
+  let filePart = work;
+  let selectorPart: string | undefined;
+  const dcIdx = work.indexOf("::");
+  if (dcIdx > 0) {
+    const head = work.slice(0, dcIdx);
+    if (!DATA_FILE_EXT_RE.test(head)) return { kind: "passthrough", resolvedPath: rawRequestPath };
+    filePart = head;
+    selectorPart = work.slice(dcIdx);
+  } else {
+    const scIdx = work.lastIndexOf(":");
+    if (scIdx > 1 && EXPLICIT_LINE_SELECTOR_RE.test(work.slice(scIdx))) {
+      return { kind: "passthrough", resolvedPath: rawRequestPath };
+    } else if (scIdx > 1 && DATA_FILE_EXT_RE.test(work.slice(0, scIdx)) && parseDataSelector(work.slice(scIdx))) {
+      filePart = work.slice(0, scIdx);
+      selectorPart = work.slice(scIdx);
+    } else if (!DATA_FILE_EXT_RE.test(work)) {
+      return { kind: "passthrough", resolvedPath: rawRequestPath };
+    }
+  }
+
+  if (isSecretWorkspacePath(filePart)) {
+    return {
+      kind: "error",
+      message: `Read refused: cannot read secret/credential data file: ${filePart}`,
+      path: filePart,
+      exists: false,
+    };
+  }
+
+  const absPath = isAbsolute(filePart) ? filePart : resolve(effectiveCwd, expandTilde(filePart));
+  if (isSecretWorkspacePath(absPath) || !existsSync(absPath)) {
+    return { kind: "passthrough", resolvedPath: rawRequestPath };
+  }
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(absPath);
+  } catch {
+    return { kind: "passthrough", resolvedPath: rawRequestPath };
+  }
+  if (!st.isFile() || st.size > ANTI_BLOB_MAX_BYTES) {
+    return { kind: "passthrough", resolvedPath: rawRequestPath };
+  }
+  const canonicalPath = (() => {
+    try { return realpathSync(absPath); } catch { return absPath; }
+  })();
+  if (isSecretWorkspacePath(canonicalPath)) {
+    return {
+      kind: "error",
+      message: `Read refused: cannot read secret/credential data file: ${filePart}`,
+      path: filePart,
+      exists: true,
+    };
+  }
+
+  const ext = extname(absPath).toLowerCase();
+  const hasDataSelector = Boolean(selectorPart && parseDataSelector(selectorPart));
+  if (!hasDataSelector && st.size < ANTI_BLOB_MIN_BYTES) {
+    return { kind: "passthrough", resolvedPath: rawRequestPath };
+  }
+
+  const rawText = readFileSync(absPath, "utf8");
+  const parsed = parseJsonOrJsonl(rawText, ext);
+  if (!parsed.ok) return { kind: "passthrough", resolvedPath: rawRequestPath };
+
+  const primary = detectPrimaryDataCollection(parsed.value);
+  if (!hasDataSelector && (!primary || primary.rows.length < ANTI_BLOB_MIN_ROWS)) {
+    return { kind: "passthrough", resolvedPath: rawRequestPath };
+  }
+
+  const projection = projectDataSlice(parsed.value, selectorPart, { defaultPreviewRows: 5 });
+  const snap = snapshots.record(canonicalPath, rawText);
+  const hash = snap.tag;
+  const fileDigest = snap.digest;
+  const kindLabel = parsed.isJsonl ? "JSONL" : "JSON";
+  const headerPath = hash ? `${filePart}#${hash}` : filePart;
+  const header = `[${headerPath} · ${formatBytesCompact(st.size)} ${kindLabel} · ${projection.shownRows}/${projection.matchedRows} rows (of ${projection.totalRows})]`;
+  const elidedNote = projection.elidedColumns.length > 0
+    ? `Elided >200B columns: ${projection.elidedColumns.join(", ")} (name explicitly in {col} to include)`
+    : "";
+  const anomalyNote = projection.anomalyPreview && projection.anomalyPreview.length > 0
+    ? (() => {
+      const headCount = Math.max(0, projection.shownRows - projection.anomalyPreview!.length);
+      const anomalyDesc = projection.anomalyPreview!
+        .map((a) => `@r${a.rowIndex}: ${a.reasons.slice(0, 3).join(", ")}`)
+        .join("; ");
+      return `Preview: ${headCount} head (@r0..${Math.max(0, headCount - 1)}) + ${projection.anomalyPreview!.length} anomaly row${projection.anomalyPreview!.length === 1 ? "" : "s"} (${anomalyDesc})`;
+    })()
+    : "";
+  const firstOutlierIdx = projection.anomalyPreview?.[0]?.rowIndex
+    ?? projection.digest.anomalyRows?.[0]?.rowIndex;
+  const sliceHint = firstOutlierIdx !== undefined
+    ? `${filePart}::${projection.tableName}{col1,col2}:1..20 (1-based) or ${filePart}::${projection.tableName}:@r${firstOutlierIdx} (0-based @rN)`
+    : `${filePart}::${projection.tableName}{col1,col2}:1..20 (1-based) or ${filePart}::${projection.tableName}:@r0..19 (0-based @rN)`;
+  const escapeNote = `Escape: ${filePart}:1..80 or ${filePart}:full · Slice: ${sliceHint}`;
+
+  const parts = [
+    ...(projection.partialBanner ? [projection.partialBanner] : []),
+    header,
+    `Shape: ${projection.digest.compact}`,
+    projection.gcf,
+    ...(anomalyNote ? [anomalyNote] : []),
+    ...(elidedNote ? [elidedNote] : []),
+    escapeNote,
+  ];
+  let outText = parts.join("\n");
+  if (redactSecrets) outText = redactText(outText);
+
+  return {
+    kind: "handled",
+    text: outText,
+    displayPath: filePart,
+    canonicalPath,
+    tag: hash,
+    digest: fileDigest,
+    details: {
+      path: filePart,
+      canonicalPath,
+      tag: hash,
+      fileDigest,
+      antiBlob: true,
+      digest: projection.digest,
+      tableName: projection.tableName,
+      totalRows: projection.totalRows,
+      matchedRows: projection.matchedRows,
+      shownRows: projection.shownRows,
+      elidedColumns: projection.elidedColumns,
+    },
+    summarized: !hasDataSelector,
+  };
+}
 function normalizeReadWithExtras(raw: unknown): unknown {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const src = raw as Record<string, unknown>;
@@ -248,7 +437,9 @@ function normalizeReadWithExtras(raw: unknown): unknown {
           : undefined;
     if (typeof rawPath === "string" && rawPath.trim()) {
       const base = rawPath.trim();
-      const hasSingleColonSym = !/:(?:full|raw)$/i.test(base) && SINGLE_COLON_SYMBOL_SUFFIX_RE.test(base);
+      const isDataSelector = base.includes("::") && (base.includes("{") || base.includes("["));
+      const isInlineGrep = /\?\/.+\/[ims]*$/.test(base);
+      const hasSingleColonSym = !isDataSelector && !isInlineGrep && !/:(?:full|raw)$/i.test(base) && SINGLE_COLON_SYMBOL_SUFFIX_RE.test(base);
       const hasStartEnd = typeof src.startLine === "number" || typeof src.endLine === "number";
       const hasOffsetLimit = typeof src.offset === "number" || typeof src.limit === "number";
       if (hasSingleColonSym && (hasStartEnd || hasOffsetLimit)) {
@@ -286,7 +477,7 @@ export function registerReadTool(
       const params = normalizeReadWithExtras(rawParams);
       const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
       const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
-      let request: { path?: string; paths?: string[]; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string };
+      let request: { path?: string; paths?: string[]; grep?: string; context?: number; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string };
       try {
         request = validateReadRequest(params);
       } catch (error) {
@@ -396,6 +587,156 @@ export function registerReadTool(
       }
 
       if (request.path !== undefined) {
+        const inlineSingle = parseInlineReadGrepShorthand(request.path);
+        const effectiveSingleGrep = request.grep ?? inlineSingle.grep;
+        if (effectiveSingleGrep !== undefined) {
+          let grepPath = inlineSingle.path;
+          let fuzzyPrefix = "";
+          let grepResult: Awaited<ReturnType<typeof renderReadGrep>>;
+          try {
+            grepResult = await renderReadGrep({
+              cwd: effectiveCwd,
+              path: grepPath,
+              grep: effectiveSingleGrep,
+              context: request.context,
+              signal,
+              inCodemode,
+              redactSecrets: request.redactSecrets,
+            });
+          } catch (error) {
+            if (signal?.aborted && error instanceof Error && error.name === "AbortError") throw error;
+            let msg = error instanceof Error ? error.message : String(error);
+            const missingPath = splitPathSelector(grepPath).filePath;
+            const isMissing = /file not found|ENOENT/i.test(msg);
+            let recovered: Awaited<ReturnType<typeof renderReadGrep>> | undefined;
+            if (isMissing) {
+              const recovery = await recoverMissingReadPathWithRepoFuzzy(effectiveCwd, grepPath, signal);
+              if (recovery.kind === "subproject") {
+                grepPath = recovery.fullRequestPath;
+                fuzzyPrefix = `[FUZZY-RESOLVED: ${recovery.relPath}]\n`;
+                recovered = await renderReadGrep({
+                  cwd: effectiveCwd,
+                  path: grepPath,
+                  grep: effectiveSingleGrep,
+                  context: request.context,
+                  signal,
+                  inCodemode,
+                  redactSecrets: request.redactSecrets,
+                });
+              } else if (recovery.kind === "sibling_worktree") {
+                const first = recovery.matches[0]!;
+                const extra = recovery.matches.length > 1 ? ` (+${recovery.matches.length - 1} more)` : "";
+                msg = `Not in current worktree; exists at ${first.absPath}${extra}\nPass cwd: ${JSON.stringify(first.worktree)} or full path to read it.`;
+              } else if (recovery.kind === "ambiguous_subproject") {
+                msg = `Not found at ${missingPath}; multiple subproject matches: ${recovery.candidates.join(", ")}. Pass the explicit path.`;
+              } else if (recovery.kind === "suggested") {
+                msg = `File not found: ${missingPath}. Closest repo match(es): ${recovery.candidates.join(", ")}.`;
+              }
+            }
+            if (!recovered) {
+              const isRefusal = /Read refused:|Refused:|binary|exceeds|too large|directory|not a regular file/i.test(msg);
+              const errReply = {
+                isError: true,
+                content: [{ type: "text" as const, text: msg }],
+                details: { exists: !isMissing, path: missingPath, refused: !isMissing && isRefusal },
+                structuredContent: structuredReadError(msg, {
+                  exists: !isMissing,
+                  path: missingPath,
+                  status: isMissing ? "error" : "refused",
+                }),
+              };
+              recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+              return errReply;
+            }
+            grepResult = recovered;
+          }
+          const isRefused = grepResult.refused === true;
+          const finalText = `${fuzzyPrefix}${grepResult.text}`;
+          const projectRoot = detectProjectRoot(grepResult.canonicalPath ?? effectiveCwd).root;
+          if (!isRefused && grepResult.canonicalPath && grepResult.digest && grepResult.tag && grepResult.intervals?.length) {
+            seenLedger.record({
+              canonicalPath: grepResult.canonicalPath,
+              displayPath: grepResult.displayPath ?? grepResult.canonicalPath,
+              digest: grepResult.digest,
+              tag: grepResult.tag,
+              intervals: grepResult.intervals,
+              fullDelivered: false,
+            });
+          }
+          if (!isRefused && grepResult.canonicalPath) {
+            prewarmLspForFile(grepResult.canonicalPath, projectRoot, { hasSession: Boolean(ctx?.sessionManager), canMutate: sessionCanMutate(pi, ctx) });
+          }
+          if (isRefused) {
+            const errReply = {
+              isError: true,
+              content: [{ type: "text" as const, text: finalText }],
+              details: { exists: true, path: grepResult.displayPath, refused: true },
+              structuredContent: structuredReadError(finalText, {
+                exists: true,
+                path: grepResult.displayPath,
+                status: "refused",
+              }),
+            };
+            recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+            return errReply;
+          }
+          const reply = {
+            content: [{ type: "text" as const, text: finalText }],
+            details: {
+              tag: grepResult.tag,
+              path: grepResult.displayPath,
+              canonicalPath: grepResult.canonicalPath,
+              intervals: grepResult.intervals,
+              digest: grepResult.digest,
+              blocks: grepResult.blocks,
+              grep: effectiveSingleGrep,
+              matchedWindows: grepResult.matchedWindows,
+              totalWindows: grepResult.totalWindows,
+              complete: grepResult.complete,
+            },
+            structuredContent: structuredReadSingle({
+              ...grepResult,
+              text: finalText,
+            }),
+          };
+          const finalReply = attachGitHeadShiftNotice(reply, projectRoot, inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS);
+          recordLastStructuredResult("read", rawParams, finalReply.structuredContent, request);
+          return finalReply;
+        }
+
+        const antiBlobRes = resolveAntiBlobRead(request.path, effectiveCwd, request.redactSecrets);
+        if (antiBlobRes.kind === "error") {
+          const errReply = {
+            isError: true,
+            content: [{ type: "text" as const, text: antiBlobRes.message }],
+            details: { exists: antiBlobRes.exists, path: antiBlobRes.path, refused: true },
+            structuredContent: structuredReadError(antiBlobRes.message, {
+              exists: antiBlobRes.exists,
+              path: antiBlobRes.path,
+              status: "refused",
+            }),
+          };
+          recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+          return errReply;
+        }
+        if (antiBlobRes.kind === "handled") {
+          const reply = {
+            content: [{ type: "text" as const, text: antiBlobRes.text }],
+            details: antiBlobRes.details,
+            structuredContent: structuredReadSingle({
+              text: antiBlobRes.text,
+              ...(antiBlobRes.tag ? { tag: antiBlobRes.tag } : {}),
+              ...(antiBlobRes.digest ? { digest: antiBlobRes.digest } : {}),
+              displayPath: antiBlobRes.displayPath,
+              canonicalPath: antiBlobRes.canonicalPath,
+              complete: true,
+              summarized: antiBlobRes.summarized,
+            }),
+          };
+          recordLastStructuredResult("read", rawParams, reply.structuredContent, request);
+          return reply;
+        }
+
         let effectivePath = request.path;
         let fuzzyPrefix = "";
         let result: Awaited<ReturnType<typeof renderRead>>;
@@ -662,6 +1003,122 @@ export function registerReadTool(
         recordLastStructuredResult("read", rawParams, finalReply.structuredContent, request);
         return finalReply;
       }
+      const hasBatchGrep = request.grep !== undefined || request.paths!.some(p => parseInlineReadGrepShorthand(p).grep !== undefined);
+      if (hasBatchGrep) {
+        const batchFiles: any[] = [];
+        const batchTexts: string[] = [];
+        let shownCount = 0;
+        let errorCount = 0;
+        let allComplete = true;
+        for (let idx = 0; idx < request.paths!.length; idx++) {
+          const rawEntry = request.paths![idx]!;
+          const inlineEntry = parseInlineReadGrepShorthand(rawEntry);
+          const entryGrep = inlineEntry.grep ?? request.grep;
+          if (!entryGrep) {
+            try {
+              const r = await renderRead({ cwd: effectiveCwd, path: rawEntry, signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets });
+              shownCount++;
+              batchTexts.push(r.text);
+              batchFiles.push({
+                requestIndexes: [idx],
+                selectors: [rawEntry],
+                retrySelector: rawEntry,
+                status: r.tag ? "shown" : "shown_no_authority",
+                mergedRequestCount: 1,
+                canonicalPath: r.canonicalPath,
+                path: r.displayPath,
+                tag: r.tag,
+                intervals: r.intervals,
+                digest: r.digest,
+                blocks: r.blocks,
+                lineCount: r.lineCount,
+                complete: r.complete,
+                text: r.text,
+                rawText: r.rawText,
+              });
+            } catch (error) {
+              errorCount++;
+              allComplete = false;
+              const msg = error instanceof Error ? error.message : String(error);
+              batchTexts.push(`[${rawEntry}]\n${msg}`);
+              batchFiles.push({ requestIndexes: [idx], selectors: [rawEntry], retrySelector: rawEntry, status: "error", mergedRequestCount: 1, path: rawEntry, reason: msg });
+            }
+            continue;
+          }
+          try {
+            const r = await renderReadGrep({
+              cwd: effectiveCwd,
+              path: inlineEntry.path,
+              grep: entryGrep,
+              context: request.context,
+              signal,
+              inCodemode,
+              redactSecrets: request.redactSecrets,
+            });
+            if (r.refused) {
+              errorCount++;
+              allComplete = false;
+              batchTexts.push(r.text);
+              batchFiles.push({ requestIndexes: [idx], selectors: [rawEntry], retrySelector: rawEntry, status: "error", mergedRequestCount: 1, path: r.displayPath ?? inlineEntry.path, reason: r.error ?? r.text });
+            } else {
+              shownCount++;
+              if (r.complete === false) allComplete = false;
+              batchTexts.push(r.text);
+              batchFiles.push({
+                requestIndexes: [idx],
+                selectors: [rawEntry],
+                retrySelector: rawEntry,
+                status: r.tag && r.intervals?.length ? "shown" : "shown_no_authority",
+                mergedRequestCount: 1,
+                canonicalPath: r.canonicalPath,
+                path: r.displayPath,
+                tag: r.tag,
+                intervals: r.intervals,
+                digest: r.digest,
+                blocks: r.blocks,
+                lineCount: r.lineCount,
+                complete: r.complete,
+                text: r.text,
+                rawText: r.rawText,
+              });
+              if (r.canonicalPath && r.digest && r.tag && r.intervals?.length) {
+                seenLedger.record({
+                  canonicalPath: r.canonicalPath,
+                  displayPath: r.displayPath ?? r.canonicalPath,
+                  digest: r.digest,
+                  tag: r.tag,
+                  intervals: r.intervals,
+                  fullDelivered: false,
+                });
+              }
+              if (r.canonicalPath) {
+                prewarmLspForFile(r.canonicalPath, detectProjectRoot(r.canonicalPath).root, { hasSession: Boolean(ctx?.sessionManager), canMutate: sessionCanMutate(pi, ctx) });
+              }
+            }
+          } catch (error) {
+            errorCount++;
+            allComplete = false;
+            const msg = error instanceof Error ? error.message : String(error);
+            batchTexts.push(`[${inlineEntry.path}]\n${msg}`);
+            batchFiles.push({ requestIndexes: [idx], selectors: [rawEntry], retrySelector: rawEntry, status: "error", mergedRequestCount: 1, path: inlineEntry.path, reason: msg });
+          }
+        }
+        const batchRes = {
+          text: batchTexts.join("\n\n"),
+          files: batchFiles,
+          counts: { requested: request.paths!.length, groups: batchFiles.length, shown: shownCount, errors: errorCount, omitted: 0 },
+          complete: allComplete && errorCount === 0,
+        };
+        const reply = {
+          content: [{ type: "text" as const, text: batchRes.text }],
+          details: { files: batchRes.files, counts: batchRes.counts, complete: batchRes.complete, ...(request.grep ? { grep: request.grep } : {}) },
+          structuredContent: structuredReadBatch(batchRes),
+        };
+        const finalReply = attachGitHeadShiftNotice(reply, detectProjectRoot(effectiveCwd).root, inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS);
+        recordLastStructuredResult("read", rawParams, finalReply.structuredContent, request);
+        return finalReply;
+      }
+
       const resolvedBatchPaths = await Promise.all(
         request.paths!.map(async rawEntry => {
           const parsed = splitPathSelector(rawEntry);
@@ -749,13 +1206,15 @@ export function registerReadTool(
     },
   });
 }
-const ALLOWED_READ_KEYS = new Set(["path", "paths", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
+const ALLOWED_READ_KEYS = new Set(["path", "paths", "grep", "context", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
 
-function validateReadRequest(params: unknown): { path?: string; paths?: string[]; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string } {
+function validateReadRequest(params: unknown): { path?: string; paths?: string[]; grep?: string; context?: number; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string } {
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Read refused: parameters must be an object with path and/or paths.");
   const value = params as Record<string, unknown>;
   const unknown = Object.keys(value).filter(key => !ALLOWED_READ_KEYS.has(key));
   if (unknown.length) throw new Error(`Read refused: unknown parameter${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}.`);
+  if (value.grep !== undefined && (typeof value.grep !== "string" || !value.grep.trim())) throw new Error("Read refused: grep must be a non-empty string.");
+  if (value.context !== undefined && (typeof value.context !== "number" || !Number.isFinite(value.context) || value.context < 0)) throw new Error("Read refused: context must be a non-negative integer (0..20).");
   if (value.connect !== undefined && typeof value.connect !== "boolean") throw new Error("Read refused: connect must be a boolean.");
   if (value.fresh !== undefined && typeof value.fresh !== "boolean") throw new Error("Read refused: fresh must be a boolean.");
   if (value.full !== undefined && typeof value.full !== "boolean") throw new Error("Read refused: full must be a boolean.");
@@ -795,7 +1254,13 @@ function validateReadRequest(params: unknown): { path?: string; paths?: string[]
   if (expanded.length > 8) throw new Error(`Read refused: ${expanded.length} paths exceed the 8-item batch limit. Split into multiple calls.`);
   const trimmedCwd = typeof value.cwd === "string" ? value.cwd.trim() : "";
   const trimmedExpect = typeof value.expect === "string" ? value.expect.trim() : "";
+  const trimmedGrep = typeof value.grep === "string" ? value.grep.trim() : "";
+  const parsedContext = typeof value.context === "number" && Number.isFinite(value.context)
+    ? Math.max(0, Math.min(20, Math.trunc(value.context)))
+    : undefined;
   const extras = {
+    ...(trimmedGrep ? { grep: trimmedGrep } : {}),
+    ...(parsedContext !== undefined ? { context: parsedContext } : {}),
     ...(value.connect === true ? { connect: true } : {}),
     ...(value.fresh === true ? { fresh: true } : {}),
     ...(value.dedupe === "none" ? { dedupe: "none" as const } : {}),
@@ -814,8 +1279,37 @@ function validateReadRequest(params: unknown): { path?: string; paths?: string[]
 // Applied to every collected item so merged path+paths inputs also expand correctly.
 const NUMERIC_RANGE_CHUNK = /^\d+(?:\.\.\d+|-\d*|\+\d+)?$/;
 
+function splitCommasOutsideDelimiters(raw: string): string[] {
+  const out: string[] = [];
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quote: '"' | "'" | null = null;
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (quote) {
+      if (c === "\\") { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "{") braceDepth++;
+    else if (c === "}" && braceDepth > 0) braceDepth--;
+    else if (c === "[") bracketDepth++;
+    else if (c === "]" && bracketDepth > 0) bracketDepth--;
+    else if (c === "," && braceDepth === 0 && bracketDepth === 0) {
+      const seg = raw.slice(start, i).trim();
+      if (seg) out.push(seg);
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
 function splitMultiFilePaths(raw: string): string[] | undefined {
-  const segments = raw.split(",").map(s => s.trim()).filter(s => s.length > 0);
+  const segments = splitCommasOutsideDelimiters(raw);
   if (segments.length < 2) return undefined;
   const isFileLike = (s: string): boolean => {
     const head = (s.split(":")[0] ?? "").replace(/#[0-9a-f]{4,16}$/i, "");
