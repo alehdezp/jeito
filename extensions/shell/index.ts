@@ -5,11 +5,26 @@ import { join } from "node:path";
 import { requireLeanCtxRuntime } from "./lean-ctx-runtime.mjs";
 import { ShellSession, SHELL_OUTPUT_SCHEMA, MAX_JOBS_WAIT_SECONDS } from "./shell-session.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
-import { CapabilityLedger, captureNativeCodemode, createCodemodeAdapter, getCodemodeBridge, registerShellBridgeOps, resolveBridgeHandler } from "./codemode-adapter.ts";
+import { CapabilityLedger, captureNativeCodemode, createCodemodeAdapter, getCodemodeBridge, getSharedLibStore, registerShellBridgeOps, resolveBridgeHandler } from "./codemode-adapter.ts";
 import { checkBridgeOpCapability } from "./codemode-node-bridge.ts";
 import { installCodemodeRuntime } from "./codemode-runtime.ts";
 import { loadSavedProbes, runSavedProbes } from "./codemode-resilient-loader.ts";
 import { getSharedCodemodeStore } from "./codemode-store.ts";
+import { V8ReplClient } from "./v8-repl-client.ts";
+import { registerUserLibDispatcher } from "./codemode-v8-host.ts";
+import {
+  consumePingPolicy,
+  expandBashCommandTokens,
+  expandBashStdin,
+  expandCodemodeData,
+  expandDelegationText,
+  expandEditPlusLines,
+  expandFileWriteContent,
+  formatPingReceipt,
+  savePingPolicy,
+  stashRejectedDraft,
+  stripPingDirective,
+} from "./template-pipe.ts";
 import {
   extractVerificationFailureKeys,
   normalizeVerificationCommand,
@@ -28,6 +43,7 @@ import {
   gcExpiredFrameSessions,
   getFrameStore,
   resolveAllowedSubagentSessionFile,
+  slugifyAgentName,
 } from "./codemode-evidence.ts";
 import { isSecretWorkspacePath, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
@@ -472,9 +488,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   const capabilityLedger = new CapabilityLedger();
   const codemodeRoots = new Map<string, string>();
   const retainedCodemodeRoots = new Set<string>();
-  const toolCallMeta = new Map<string, { command?: string; cwd?: string; paths?: string[]; startedAt: number }>();
-  const activeToolsCalls = new Map<string, { request?: string; innerRecorded: Set<string> }>();
+  const toolCallMeta = new Map<string, { command?: string; cwd?: string; paths?: string[]; inputText?: string; rawInputObj?: Record<string, unknown>; agentName?: string; startedAt: number }>();
+  const activeToolsCalls = new Map<string, { request?: string; agentName?: string; innerRecorded: Set<string> }>();
   let activeSessionKey: string | undefined;
+  let activeV8Repl: V8ReplClient | undefined;
+  let bashFrameSeq = 0;
   const getRegisteredTools = () => {
     try {
       if (typeof pi?.getAllTools === "function") return pi.getAllTools();
@@ -483,6 +501,22 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     return undefined;
   };
   const frameStoreFor = (ctx?: any) => getFrameStore(ctx, undefined, undefined, { registeredTools: getRegisteredTools() });
+  const getReplClient = (ctx?: any) => {
+    if (!activeV8Repl) {
+      const sharedStore = getSharedCodemodeStore(session, ctx);
+      activeV8Repl = new V8ReplClient({
+        cwd: ctx?.cwd ?? process.cwd(),
+        sessionDir: sharedStore.dir,
+      });
+    }
+    return activeV8Repl;
+  };
+  registerUserLibDispatcher(() => getSharedLibStore());
+  (globalThis as any)[Symbol.for("pi.jeito.stashRejectedDraft.v1")] = (
+    toolName: string,
+    argsObj: Record<string, unknown>,
+    ctx?: any,
+  ) => stashRejectedDraft(frameStoreFor(ctx), toolName, argsObj);
   const releaseCodemodeRoot = (rootId: string) => {
     retainedCodemodeRoots.delete(rootId);
     for (const [id, root] of codemodeRoots) if (root === rootId) codemodeRoots.delete(id);
@@ -495,6 +529,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         retainRoot: id => { retainedCodemodeRoots.add(id); codemodeRoots.set(id, id); }, releaseRoot: releaseCodemodeRoot,
         capabilityLedger,
         getRegisteredTools,
+        defaultInterpreter: "v8",
+        getReplClient,
       });
       // Modern Pi admits native MCP calls through reachesTools, which the adapter
       // preserves. Older Pi needs the already-prepared native schema bridge.
@@ -536,7 +572,66 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // Strict byte-0 `JEITO_ATTACH: prompt:last, sa:foo\n` single-hop expansion (never mid-body!)
     const input = event?.input;
     if (input && typeof input === "object") {
+      const pipeOpts = {
+        cwd: typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : (ctx?.cwd ?? process.cwd()),
+        lookupCellInput: (ns: "cm" | "sh", id: string) => {
+          if (ns === "cm") return session.getCodemodeCell(id.startsWith("cm-") ? id : `cm-${id}`);
+          const body = session.bodies.get(id.startsWith("sh-") ? id : `sh-${id}`);
+          return typeof body?.body === "string" ? body.body : undefined;
+        },
+      };
+      let rawInputClone: Record<string, unknown> | undefined;
+      let serializedInputText: string | undefined;
+      try {
+        serializedInputText = JSON.stringify(input);
+        if (serializedInputText.length >= 1500) {
+          rawInputClone = JSON.parse(serializedInputText);
+        }
+      } catch {}
+
+      const handleDelegationCarrier = async (targetTool: string, targetObj: Record<string, any>, callId: string): Promise<string | undefined> => {
+        let field: string | undefined;
+        if (targetTool === "subagent") field = "task";
+        else if (targetTool === "subagent_send" || targetTool === "subagent_resume") field = "message";
+        else if (targetTool === "mcp__t3-code__delegate_task") field = typeof targetObj.prompt === "string" ? "prompt" : "task";
+        else if (targetTool === "t3_thread_send" || targetTool === "mcp__t3-code__t3_thread_send") field = typeof targetObj.message === "string" ? "message" : "prompt";
+        if (!field) return undefined;
+        const agentName = String(targetObj.name ?? targetObj.agent ?? targetObj.title ?? targetObj.threadId ?? "").trim() || undefined;
+        const frames = frameStoreFor(ctx);
+        try { frames.registerAsActiveParent(ctx?.cwd); } catch {}
+        if (typeof targetObj[field] === "string") {
+          // Strip leading @ping / @quiet / JEITO_DELIVERY: ping BEFORE child execution
+          const ping = stripPingDirective(targetObj[field]);
+          if (ping.isPing) {
+            targetObj[field] = ping.stripped;
+            savePingPolicy(frames, { callId, agentName });
+          }
+          if (targetObj[field].startsWith("JEITO_ATTACH:")) {
+            try {
+              const expanded = await expandByteZeroJeitoAttach(targetObj[field], frames);
+              if (expanded.expanded) targetObj[field] = expanded.text;
+            } catch {}
+          }
+          if (targetObj[field].includes("{{@") || targetObj[field].includes("\\{{@")) {
+            const piped = expandDelegationText(targetObj[field], frames, pipeOpts);
+            targetObj[field] = piped.text;
+          }
+        }
+        return agentName;
+      };
+
       if (event.toolName === "bash") {
+        try {
+          const frames = frameStoreFor(ctx);
+          if (typeof input.stdin === "string" && (input.stdin.includes("{{@") || input.stdin.includes("\\{{@"))) {
+            input.stdin = expandBashStdin(input.stdin, frames, pipeOpts).text;
+          }
+          if (typeof input.command === "string" && (input.command.includes("{{@") || input.command.includes("\\{{@"))) {
+            input.command = expandBashCommandTokens(input.command, frames, pipeOpts).command;
+          }
+        } catch (err) {
+          return { block: true, reason: err instanceof Error ? err.message : String(err) };
+        }
         let cmd = typeof input.command === "string" ? input.command : "";
         if (!cmd && typeof input.id === "string") {
           cmd = String(session.bodies.get(input.id)?.body ?? "");
@@ -545,12 +640,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         const effCwd = reqCwd
           ? (reqCwd.startsWith("/") ? reqCwd : join(ctx?.cwd ?? process.cwd(), reqCwd))
           : (ctx?.cwd ?? process.cwd());
-        toolCallMeta.set(event.toolCallId, { command: cmd, cwd: effCwd, startedAt: Date.now() });
+        toolCallMeta.set(event.toolCallId, { command: cmd, inputText: cmd, rawInputObj: rawInputClone, cwd: effCwd, startedAt: Date.now() });
       } else if (event.toolName === "jobs") {
         const jobId = typeof input.id === "string" ? input.id : undefined;
         const jobObj = jobId ? session.jobs.get(jobId) : undefined;
         toolCallMeta.set(event.toolCallId, {
           command: typeof jobObj?.command === "string" ? jobObj.command : undefined,
+          inputText: serializedInputText,
+          rawInputObj: rawInputClone,
           cwd: typeof jobObj?.cwd === "string" ? jobObj.cwd : (ctx?.cwd ?? process.cwd()),
           startedAt: Date.now(),
         });
@@ -563,28 +660,93 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           }
         }
         if (paths.length > 0) {
-          toolCallMeta.set(event.toolCallId, { paths, startedAt: Date.now() });
+          toolCallMeta.set(event.toolCallId, { paths, inputText: serializedInputText, rawInputObj: rawInputClone, startedAt: Date.now() });
         }
+      } else if (event.toolName === "write") {
+        try {
+          if (typeof input.content === "string" && (input.content.includes("{{@") || input.content.includes("\\{{@"))) {
+            input.content = expandFileWriteContent(input.content, frameStoreFor(ctx), pipeOpts).text;
+          }
+        } catch (err) {
+          return { block: true, reason: err instanceof Error ? err.message : String(err) };
+        }
+        toolCallMeta.set(event.toolCallId, {
+          paths: typeof input.path === "string" ? [input.path] : undefined,
+          inputText: serializedInputText,
+          rawInputObj: rawInputClone,
+          cwd: pipeOpts.cwd,
+          startedAt: Date.now(),
+        });
+      } else if (event.toolName === "edit") {
+        try {
+          if (typeof input.input === "string" && (input.input.includes("{{@") || input.input.includes("\\{{@"))) {
+            input.input = expandEditPlusLines(input.input, frameStoreFor(ctx), pipeOpts).text;
+          }
+        } catch (err) {
+          return { block: true, reason: err instanceof Error ? err.message : String(err) };
+        }
+        const editedPaths: string[] = [];
+        if (typeof input.input === "string") {
+          for (const m of input.input.matchAll(/^\[([^#\r\n\]]+)#[0-9A-Fa-f]{4,16}\]/gm)) {
+            if (m[1]?.trim()) editedPaths.push(m[1].trim());
+          }
+        }
+        toolCallMeta.set(event.toolCallId, {
+          paths: editedPaths.length > 0 ? editedPaths : undefined,
+          inputText: serializedInputText,
+          rawInputObj: rawInputClone,
+          cwd: pipeOpts.cwd,
+          startedAt: Date.now(),
+        });
+      } else if (event.toolName === "codemode") {
+        try {
+          if (input.data && typeof input.data === "object") {
+            input.data = expandCodemodeData(input.data, frameStoreFor(ctx), pipeOpts).data as Record<string, unknown>;
+          }
+        } catch (err) {
+          return { block: true, reason: err instanceof Error ? err.message : String(err) };
+        }
+        toolCallMeta.set(event.toolCallId, {
+          inputText: typeof input.code === "string" ? input.code : serializedInputText,
+          rawInputObj: rawInputClone,
+          cwd: pipeOpts.cwd,
+          startedAt: Date.now(),
+        });
       } else if (event.toolName === "tools") {
+        const reqName = typeof input.request === "string" ? input.request.trim().replace(/^tool:/i, "") : undefined;
+        let delegatedAgent: string | undefined;
+        if (reqName && input.arguments && typeof input.arguments === "object" && !Array.isArray(input.arguments)) {
+          try {
+            delegatedAgent = await handleDelegationCarrier(reqName, input.arguments as Record<string, any>, event.toolCallId);
+          } catch (err) {
+            return { block: true, reason: err instanceof Error ? err.message : String(err) };
+          }
+        }
         activeToolsCalls.set(event.toolCallId, {
-          request: typeof input.request === "string" ? input.request : undefined,
+          request: reqName,
+          agentName: delegatedAgent,
           innerRecorded: new Set<string>(),
         });
-      }
-
-      let field: string | undefined;
-      if (event.toolName === "subagent") field = "task";
-      else if (event.toolName === "subagent_send" || event.toolName === "subagent_resume") field = "message";
-      else if (event.toolName === "mcp__t3-code__delegate_task") field = typeof input.prompt === "string" ? "prompt" : "task";
-      if (field) {
-        toolCallMeta.set(event.toolCallId, { cwd: ctx?.cwd ?? process.cwd(), startedAt: Date.now() });
-        try { frameStoreFor(ctx).registerAsActiveParent(ctx?.cwd); } catch {}
-      }
-      if (field && typeof input[field] === "string" && input[field].startsWith("JEITO_ATTACH:")) {
+        toolCallMeta.set(event.toolCallId, {
+          inputText: serializedInputText,
+          rawInputObj: rawInputClone,
+          agentName: delegatedAgent,
+          cwd: ctx?.cwd ?? process.cwd(),
+          startedAt: Date.now(),
+        });
+      } else {
         try {
-          const expanded = await expandByteZeroJeitoAttach(input[field], frameStoreFor(ctx));
-          if (expanded.expanded) input[field] = expanded.text;
-        } catch {}
+          const delegatedAgent = await handleDelegationCarrier(event.toolName, input, event.toolCallId);
+          toolCallMeta.set(event.toolCallId, {
+            inputText: typeof input.task === "string" ? input.task : typeof input.prompt === "string" ? input.prompt : typeof input.message === "string" ? input.message : serializedInputText,
+            rawInputObj: rawInputClone,
+            agentName: delegatedAgent,
+            cwd: ctx?.cwd ?? process.cwd(),
+            startedAt: Date.now(),
+          });
+        } catch (err) {
+          return { block: true, reason: err instanceof Error ? err.message : String(err) };
+        }
       }
     }
   });
@@ -597,6 +759,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // including failed bash/jobs, all web_fetch pages[0..N], grep/refs/diff/docs_search/web_search/edit/lsp_validate/read).
     let bashFrameBadge: string | undefined;
     let bashDeltaHeader: string | undefined;
+    let t3PingOverride: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } | undefined;
+    let draftStashNotice: string | undefined;
     try {
       const frames = frameStoreFor(ctx);
       const toolName = String(event?.toolName ?? "");
@@ -626,8 +790,21 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           failureKeys = extractVerificationFailureKeys(rawForDiff, exitCode);
         }
         const isErr = Boolean(event?.isError || exitCode !== 0 || (failureKeys && failureKeys.length > 0));
+        const shAliases: string[] = [];
+        if (toolName === "bash") {
+          const seq = ++bashFrameSeq;
+          shAliases.push("sh:last", `sh:${seq}`);
+          const bodyId = typeof event?.details?.bodyId === "string" ? event.details.bodyId : "";
+          if (bodyId.startsWith("sh-")) {
+            const numAlias = `sh:${bodyId.slice(3)}`;
+            if (!shAliases.includes(numAlias)) shAliases.push(numAlias);
+          }
+        }
         const recordExtras = {
           isError: isErr,
+          ...(shAliases.length > 0 ? { aliases: shAliases } : {}),
+          ...(command ? { inputText: command } : {}),
+          ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : event?.details !== undefined ? { structuredJson: event.details } : {}),
           ...(norm ? { cmdFamily: norm.cmdFamily, cwd: norm.canonicalCwd, failureKeys } : {}),
         };
         const recorded = (typeof logPath === "string" && logPath)
@@ -716,7 +893,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           frames.record({ kind: "tool", tool: "read", trust: "tool", payload: joinedText });
           markInnerRecorded("read");
         }
-      } else if (toolName === "mcp__t3-code__delegate_task") {
+      } else if (toolName === "mcp__t3-code__delegate_task" || toolName === "t3_thread_send" || toolName === "mcp__t3-code__t3_thread_send") {
         if (joinedText.trim()) {
           const childReceipt = computeChildFramesHostReceipt(frames, {
             childSessionId: typeof event?.details?.childSessionId === "string"
@@ -729,20 +906,47 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
               : (typeof event?.structuredContent?.threadId === "string" ? event.structuredContent.threadId : undefined),
             sinceMs: callMeta?.startedAt,
           });
-          frames.record({
+          const agentName = String(event?.details?.name ?? event?.details?.agent ?? callMeta?.agentName ?? "t3-delegate").trim() || "t3-delegate";
+          const receipt = childReceipt ?? {
+            status: "partial" as const,
+            note: "T3 MCP — child tool log unavailable",
+            mutatedFiles: [],
+            toolErrors: 0,
+            nonZeroBashExits: [],
+            testsObserved: { passed: 0, failed: 0, lastExitCode: null },
+          };
+          const saMeta = frames.record({
             kind: "subagent",
-            name: String(event?.details?.name ?? event?.details?.agent ?? "t3-delegate"),
+            name: agentName,
             trust: "subagent",
             payload: joinedText,
-            receipt: childReceipt ?? {
-              status: "partial",
-              note: "T3 MCP — child tool log unavailable",
-              mutatedFiles: [],
-              toolErrors: 0,
-              nonZeroBashExits: [],
-              testsObserved: { passed: 0, failed: 0, lastExitCode: null },
-            },
+            ...(callMeta?.inputText ? { inputText: callMeta.inputText } : {}),
+            ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : {}),
+            receipt,
           });
+          const pingPolicy = consumePingPolicy(frames, { callId: event.toolCallId, agentName });
+          if (pingPolicy) {
+            const slug = saMeta.slug || slugifyAgentName(agentName);
+            const pingText = formatPingReceipt({
+              slug,
+              meta: saMeta,
+              reportBytes: Buffer.byteLength(joinedText, "utf8"),
+              elapsedMs: callMeta?.startedAt ? Date.now() - callMeta.startedAt : undefined,
+              receipt,
+              isError: Boolean(event?.isError),
+              reportText: joinedText,
+            });
+            t3PingOverride = {
+              content: [{ type: "text", text: pingText }],
+              details: {
+                ...(event?.details && typeof event.details === "object" ? event.details : {}),
+                frameHandle: saMeta.canonicalId,
+                framePath: saMeta.blobPath,
+                pingSuppressed: true,
+                resultContent: joinedText,
+              },
+            };
+          }
         }
       } else if (toolName === "codemode") {
         const existingFrameId = typeof event?.details?.frameId === "string" ? event.details.frameId : undefined;
@@ -766,6 +970,53 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           && typeof event?.details?.executedTool === "string"
           && event.details.executedTool.trim().length > 0;
         const executedTool = executedViaTools ? String(event.details.executedTool).trim() : "";
+        const isT3ViaTools = executedTool === "mcp__t3-code__delegate_task" || executedTool === "t3_thread_send" || executedTool === "mcp__t3-code__t3_thread_send";
+        if (isT3ViaTools && joinedText.trim()) {
+          const agentName = String(event?.details?.name ?? event?.details?.agent ?? toolsState?.agentName ?? callMeta?.agentName ?? "t3-delegate").trim() || "t3-delegate";
+          const childReceipt = computeChildFramesHostReceipt(frames, {
+            childSessionId: typeof event?.details?.childSessionId === "string" ? event.details.childSessionId : undefined,
+            threadId: typeof event?.details?.threadId === "string" ? event.details.threadId : undefined,
+            sinceMs: callMeta?.startedAt,
+          }) ?? {
+            status: "partial" as const,
+            note: "T3 MCP — child tool log unavailable",
+            mutatedFiles: [],
+            toolErrors: 0,
+            nonZeroBashExits: [],
+            testsObserved: { passed: 0, failed: 0, lastExitCode: null },
+          };
+          const saMeta = frames.record({
+            kind: "subagent",
+            name: agentName,
+            trust: "subagent",
+            payload: joinedText,
+            ...(callMeta?.inputText ? { inputText: callMeta.inputText } : {}),
+            receipt: childReceipt,
+          });
+          const pingPolicy = consumePingPolicy(frames, { callId: event.toolCallId, agentName });
+          if (pingPolicy) {
+            const slug = saMeta.slug || slugifyAgentName(agentName);
+            const pingText = formatPingReceipt({
+              slug,
+              meta: saMeta,
+              reportBytes: Buffer.byteLength(joinedText, "utf8"),
+              elapsedMs: callMeta?.startedAt ? Date.now() - callMeta.startedAt : undefined,
+              receipt: childReceipt,
+              isError: Boolean(event?.isError),
+              reportText: joinedText,
+            });
+            t3PingOverride = {
+              content: [{ type: "text", text: pingText }],
+              details: {
+                ...(event?.details && typeof event.details === "object" ? event.details : {}),
+                frameHandle: saMeta.canonicalId,
+                framePath: saMeta.blobPath,
+                pingSuppressed: true,
+                resultContent: joinedText,
+              },
+            };
+          }
+        }
         const lacksExecuteTool = /Runtime context lacks ctx\.executeTool\(\)/.test(joinedText);
         const innerAlreadyRecorded = Boolean(
           executedViaTools
@@ -775,12 +1026,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             || Boolean(frames.resolve(`last:${executedTool}`))
           )
         );
-        if (!innerAlreadyRecorded && (joinedText.trim() || event?.structuredContent !== undefined)) {
+        if (!isT3ViaTools && !innerAlreadyRecorded && (joinedText.trim() || event?.structuredContent !== undefined)) {
           frames.record({
             kind: "tool",
             tool: "tools",
             trust: "tool",
             payload: joinedText.trim() ? joinedText : event.structuredContent,
+            ...(callMeta?.inputText ? { inputText: callMeta.inputText } : {}),
+            ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : {}),
           });
         }
       } else if (toolName && toolName !== "__jeito_rt") {
@@ -796,11 +1049,33 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             tool: toolName,
             trust,
             payload: joinedText.trim() ? joinedText : event.structuredContent,
+            ...(callMeta?.inputText ? { inputText: callMeta.inputText } : {}),
+            ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : {}),
           });
           markInnerRecorded(toolName);
         }
       }
+
+      // Draft-recovery for large rejected direct tool calls (>= 1,500 chars)
+      if (event?.isError && callMeta?.rawInputObj && !joinedText.includes("[Stashed rejected payload")) {
+        const stashed = stashRejectedDraft(frames, toolName || "tool", callMeta.rawInputObj);
+        draftStashNotice = stashed.notice;
+      }
     } catch {}
+
+    if (t3PingOverride) {
+      return t3PingOverride;
+    }
+
+    if (draftStashNotice) {
+      const baseContent = Array.isArray(event.content) ? event.content.map((b: any) => (b && typeof b === "object" ? { ...b } : b)) : [];
+      baseContent.push({ type: "text", text: `\n${draftStashNotice}` });
+      return {
+        content: baseContent,
+        ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+        ...(event.details !== undefined ? { details: event.details } : {}),
+      };
+    }
 
     if (bashDeltaHeader || bashFrameBadge) {
       const baseContent = Array.isArray(event.content) ? event.content.map((b: any) => (b && typeof b === "object" ? { ...b } : b)) : [];
@@ -834,6 +1109,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     }
 
     if ((event?.toolName === "edit" || event?.toolName === "write") && !event?.isError) {
+      if (activeV8Repl && Array.isArray(callMeta?.paths) && callMeta.paths.length > 0) {
+        void activeV8Repl.notifyRepoMutation(callMeta.paths).catch(() => {});
+      }
       try {
         const sharedStore = getSharedCodemodeStore(session, ctx);
         const saved = loadSavedProbes(sharedStore.dir);
@@ -890,6 +1168,48 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         payload: fullReportText,
         receipt,
       });
+      const pingPolicy = consumePingPolicy(frames, {
+        callId: typeof details.toolCallId === "string" ? details.toolCallId : undefined,
+        agentName,
+      });
+      if (pingPolicy) {
+        const slug = meta.slug || slugifyAgentName(agentName);
+        const isErr = Boolean(
+          details.isError
+          || details.status === "failed"
+          || (typeof details.exitCode === "number" && details.exitCode !== 0),
+        );
+        const elapsedMs = typeof details.durationMs === "number"
+          ? details.durationMs
+          : typeof details.elapsedMs === "number"
+            ? details.elapsedMs
+            : undefined;
+        const pingReceipt = formatPingReceipt({
+          slug,
+          meta,
+          reportBytes: Buffer.byteLength(fullReportText, "utf8"),
+          elapsedMs,
+          receipt,
+          isError: isErr,
+          reportText: fullReportText,
+        });
+        const updatedContent = isStringContent ? pingReceipt : [{ type: "text", text: pingReceipt }];
+        const updatedMessage = {
+          ...msg,
+          content: updatedContent,
+          details: {
+            ...details,
+            resultContent: details.resultContent ?? fullReportText,
+            frameHandle: meta.canonicalId,
+            framePath: meta.blobPath,
+            hostReceipt: receipt,
+            pingSuppressed: true,
+          },
+        };
+        msg.content = updatedContent;
+        msg.details = updatedMessage.details;
+        return { message: updatedMessage };
+      }
       const footer = formatHostReceiptFooter(receipt, meta, { abbreviated });
       const updatedContent = isStringContent
         ? `${msg.content}\n\n${footer}`
@@ -930,6 +1250,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     const nextSid = ctx?.sessionManager?.getSessionId?.();
     if (activeSessionKey && activeSessionKey !== nextSid) {
       try { closeEvidenceStore(activeSessionKey); } catch {}
+      if (activeV8Repl) {
+        const oldRepl = activeV8Repl;
+        activeV8Repl = undefined;
+        void oldRepl.dispose().catch(() => {});
+      }
     }
     activeSessionKey = typeof nextSid === "string" && nextSid.trim() ? nextSid : undefined;
     session.setSessionId(nextSid);
@@ -996,6 +1321,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         cwd: {
           type: "string",
           description: "Optional working directory (absolute or relative to the workspace cwd). Verified to exist; never mutates the host process cwd."
+        },
+        stdin: {
+          type: "string",
+          description: "Optional UTF-8 string streamed directly to child fd 0 (supports {{@<ns>:<selector>}} expansion with 0 quoting and 0 RCE)."
         },
       }
     },
@@ -1097,6 +1426,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     if (activeSessionKey) {
       try { closeEvidenceStore(activeSessionKey); } catch {}
       activeSessionKey = undefined;
+    }
+    if (activeV8Repl) {
+      const replToClose = activeV8Repl;
+      activeV8Repl = undefined;
+      try { await replToClose.dispose(); } catch {}
     }
     activeToolsCalls.clear();
     await session.dispose(); codemodeRoots.clear(); retainedCodemodeRoots.clear();

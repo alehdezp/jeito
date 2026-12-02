@@ -219,9 +219,9 @@ const LS_KNOWN = new Set(["path", "cwd", "view", "depth", "glob", "visibility", 
 const DIFF_KNOWN = new Set(["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked"]);
 const EDIT_KNOWN = new Set(["input", "verify", "cwd", "shadow", "commitShadow"]);
 const WRITE_KNOWN = new Set(["path", "content", "overwrite", "cwd", "fromFrame"]);
-const BASH_KNOWN = new Set(["command", "id", "action", "background", "wait", "mode", "raw", "cwd"]);
+const BASH_KNOWN = new Set(["command", "id", "action", "background", "wait", "mode", "raw", "cwd", "stdin"]);
 const JOBS_KNOWN = new Set(["id", "ids", "mode", "wait", "untilMatch", "filter", "lines", "delta", "signal"]);
-const CODEMODE_KNOWN = new Set(["code", "background", "interpreter", "data", "id", "action", "cwd", "resume"]);
+const CODEMODE_KNOWN = new Set(["code", "background", "interpreter", "data", "id", "action", "cwd", "resume", "timeoutMs"]);
 const LSP_VALIDATE_KNOWN = new Set(["paths", "root", "cwd", "limit", "includeWarnings"]);
 const WEB_FETCH_KNOWN = new Set(["urls", "mode", "objective", "query_terms", "focus", "wait"]);
 const WEB_SEARCH_KNOWN = new Set([
@@ -1028,7 +1028,7 @@ export function normalizeJobsArgs(raw: unknown): unknown {
   return out;
 }
 
-const CODEMODE_INTERPRETER_ALIASES: Record<string, "quickjs" | "node" | "python3"> = {
+const CODEMODE_INTERPRETER_ALIASES: Record<string, "quickjs" | "node" | "python3" | "v8"> = {
   py: "python3",
   python: "python3",
   python3: "python3",
@@ -1040,6 +1040,9 @@ const CODEMODE_INTERPRETER_ALIASES: Record<string, "quickjs" | "node" | "python3
   js: "quickjs",
   javascript: "quickjs",
   quickjs: "quickjs",
+  v8: "v8",
+  repl: "v8",
+  "v8-repl": "v8",
 };
 
 export function normalizeCodemodeArgs(raw: unknown): unknown {
@@ -1055,6 +1058,7 @@ export function normalizeCodemodeArgs(raw: unknown): unknown {
     if (mapped) out.interpreter = mapped;
   }
   aliasValueStrict(out, "bg", "background", "codemode");
+  aliasValueStrict(out, "timeout_ms", "timeoutMs", "codemode");
   aliasScalarStringStrict(out, "workdir", "cwd", "codemode");
   aliasScalarStringStrict(out, "root", "cwd", "codemode");
   if (typeof out.action === "string" && out.action.trim()) {

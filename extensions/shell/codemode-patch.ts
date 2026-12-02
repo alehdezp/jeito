@@ -2,8 +2,11 @@
 // whole-block fence stripping, // @patch cm-N[#HASH] expansion against saved cells, and
 // the numbered failure excerpt. No session or process state lives here.
 import { createHash } from "node:crypto";
+import ts from "typescript";
+import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 
-const PATCH_DIRECTIVE = /^[ \t]*\/\/[ \t]*@patch(?:[ \t]+(_last|last|cm-[A-Za-z0-9][A-Za-z0-9._-]*))?(?:[ \t]*#([0-9A-Fa-f]{6,16}))?[ \t]*(?:\r?\n|$)/;
+const PATCH_DIRECTIVE = /^[ \t]*\/\/[ \t]*@patch(?:[ \t]+(_last|last|cm-[A-Za-z0-9][A-Za-z0-9._-]*))?(?:[ \t]*:(\d+(?:(?:\.\.|-)\d+)?(?:,\d+(?:(?:\.\.|-)\d+)?)*))?(?:[ \t]*#([0-9A-Fa-f]{6,16}))?[ \t]*(?:\r?\n|$)/;
+const INCLUDE_DIRECTIVE_LINE = /^[ \t]*\/\/[ \t]*@include[ \t]+(_last|last|cm-[A-Za-z0-9][A-Za-z0-9._-]*)(?::(\d+(?:(?:\.\.|-)\d+)?(?:,\d+(?:(?:\.\.|-)\d+)?)*))?[ \t]*$/;
 const OPTIONS_LINE = /^[ \t]*\/\/ @options:/;
 const FENCED_BLOCK = /^```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n```$/;
 const REPLACE_LINE = /^[ \t]*REPLACE[ \t]+(\d+)(?:[ \t]*(?:\.\.|-)[ \t]*(\d+))?[ \t]*:[ \t]*$/;
@@ -43,7 +46,202 @@ export function codemodePatchCellId(code: string): string | null {
 /** Optional expected #HASH suffix on `// @patch cm-N#HASH` (or `// @patch cm-N #HASH`), else null. */
 export function codemodePatchExpectedHash(code: string): string | null {
   const match = typeof code === "string" ? PATCH_DIRECTIVE.exec(code) : null;
-  return match?.[2] ? match[2].toUpperCase() : null;
+  return match?.[3] ? match[3].toUpperCase() : null;
+}
+
+export interface LineRangeSpan {
+  start: number;
+  end: number;
+}
+
+/** Parse a 1-based range spec like `10..30` or `1..5,10..30` into sorted inclusive spans. */
+export function parseLineRangeSpec(spec: string, totalLines: number, label = "cell"): LineRangeSpan[] {
+  const parts = String(spec ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) throw new Error(`Invalid line range spec ${JSON.stringify(spec)} for ${label}`);
+  const spans: LineRangeSpan[] = [];
+  for (const part of parts) {
+    const m = /^(\d+)(?:(?:\.\.|-)(\d+))?$/.exec(part);
+    if (!m) throw new Error(`Invalid line range segment ${JSON.stringify(part)} for ${label}`);
+    const start = Number(m[1]);
+    const end = m[2] !== undefined ? Number(m[2]) : start;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > totalLines) {
+      throw new Error(`Range ${part} is out of bounds; ${label} has ${totalLines} line${totalLines === 1 ? "" : "s"}`);
+    }
+    spans.push({ start, end });
+  }
+  spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: LineRangeSpan[] = [spans[0]!];
+  for (let i = 1; i < spans.length; i++) {
+    const prev = merged[merged.length - 1]!;
+    const cur = spans[i]!;
+    if (cur.start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, cur.end);
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+/**
+ * SparseCellView preserves exact original 1-based line coordinates across selected line ranges
+ * (e.g. `cm-3:10..30` or `cm-3:1..5,10..30`) so REPLACE N:, INSERT AFTER N:, and REPLACE MATCH:
+ * all address original line numbers with zero mental offset math.
+ */
+export class SparseCellView {
+  readonly cellId: string;
+  readonly fullLines: readonly string[];
+  readonly spans: readonly LineRangeSpan[];
+  readonly rangeSpec: string;
+
+  constructor(cellId: string, fullLines: readonly string[], spans: readonly LineRangeSpan[]) {
+    this.cellId = cellId;
+    this.fullLines = fullLines;
+    this.spans = spans;
+    this.rangeSpec = spans.map((s) => (s.start === s.end ? `${s.start}` : `${s.start}..${s.end}`)).join(",");
+  }
+
+  containsLine(line: number): boolean {
+    return this.spans.some((s) => line >= s.start && line <= s.end);
+  }
+
+  containsRange(start: number, end: number): boolean {
+    return this.spans.some((s) => start >= s.start && end <= s.end);
+  }
+
+  findMatchLines(oldLines: readonly string[]): number[] {
+    const matches: number[] = [];
+    for (const span of this.spans) {
+      const sliceStartIdx = span.start - 1;
+      const sliceEndIdx = span.end - 1;
+      for (let i = sliceStartIdx; i <= sliceEndIdx - oldLines.length + 1; i++) {
+        let matched = true;
+        for (let j = 0; j < oldLines.length; j++) {
+          if (this.fullLines[i + j] !== oldLines[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) matches.push(i + 1);
+      }
+    }
+    return matches;
+  }
+
+  formatContext(actualHash: string, focusLine?: number): string {
+    const rows: string[] = [];
+    for (const span of this.spans) {
+      const from = focusLine !== undefined && focusLine >= span.start && focusLine <= span.end
+        ? Math.max(span.start, focusLine - 5)
+        : span.start;
+      const to = focusLine !== undefined && focusLine >= span.start && focusLine <= span.end
+        ? Math.min(span.end, focusLine + 5)
+        : Math.min(span.end, span.start + 15);
+      for (let i = from; i <= to; i++) {
+        rows.push(`${i}: ${clipExcerpt(this.fullLines[i - 1] ?? "")}`);
+      }
+    }
+    return `[${this.cellId}:${this.rangeSpec}#${actualHash}]\n${rows.join("\n")}`;
+  }
+}
+
+/** Extract parsed JSON from a leading `// @options: {...}` line, if present. */
+export function extractCodemodeOptions(code: string): { timeoutMs?: number; raw?: Record<string, unknown> } {
+  if (typeof code !== "string") return {};
+  const firstLine = code.split(/\r?\n/, 1)[0] ?? "";
+  const m = /^[ \t]*\/\/ @options:[ \t]*(\{[^\r\n]*\})[ \t]*$/.exec(firstLine);
+  if (!m) return {};
+  try {
+    const parsed = JSON.parse(m[1]!);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const rawMs = (parsed as any).timeout_ms ?? (parsed as any).timeoutMs;
+    const timeoutMs = typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0 ? Math.floor(rawMs) : undefined;
+    return { ...(timeoutMs !== undefined ? { timeoutMs } : {}), raw: parsed as Record<string, unknown> };
+  } catch {
+    return {};
+  }
+}
+
+/** Single-hop expansion of standalone `// @include cm-N[:A..B]` lines inside codemode source. */
+export function expandCodemodeIncludes(code: string, getCell: (id: string) => string | undefined): string {
+  if (typeof code !== "string" || !code.includes("@include")) return code;
+  const lines = code.split(/\r?\n/);
+  let changed = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    const m = INCLUDE_DIRECTIVE_LINE.exec(line);
+    if (!m) {
+      out.push(line);
+      continue;
+    }
+    const rawId = m[1]!;
+    const cellId = rawId === "last" ? "_last" : rawId;
+    const rangeSpec = m[2];
+    const target = getCell?.(cellId);
+    if (typeof target !== "string") {
+      throw new Error(`Unknown codemode cell ${cellId} in // @include directive`);
+    }
+    const targetLines = target.split(/\r?\n/);
+    if (rangeSpec) {
+      const spans = parseLineRangeSpec(rangeSpec, targetLines.length, cellId);
+      for (const span of spans) {
+        for (let i = span.start; i <= span.end; i++) {
+          out.push(targetLines[i - 1]!);
+        }
+      }
+    } else {
+      out.push(...targetLines);
+    }
+    changed = true;
+  }
+  return changed ? out.join("\n") : code;
+}
+
+/**
+ * Pre-exec JS/TS syntax gate for patched codemode cells (<1ms via TypeScript parser).
+ * Leaves the existing saved cell uncorrupted on syntax errors and returns an exact ±5L culprit window.
+ */
+export function validatePatchedJsTsSyntax(code: string, cellId: string): void {
+  const raw = String(code ?? "");
+  const rawLines = raw.split(/\r?\n/);
+  let transformed: string;
+  try {
+    transformed = transpileCodemodeRawLiterals(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Syntax error in patched ${cellId}: ${msg}`);
+  }
+  const checkLines = transformed.split(/\r?\n/).map((line) => {
+    if (/^[ \t]*\/\/ @options:/.test(line)) return "";
+    if (/^[ \t]*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+["'][^"']+["']|["'][^"']+["'])\s*;?[ \t]*$/.test(line)) {
+      return "";
+    }
+    if (/^[ \t]*export\s+default\b/.test(line)) {
+      return line.replace(/^([ \t]*)export\s+default\b/, "$1const __jeito_def__ =");
+    }
+    if (/^[ \t]*export\s+(?=(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\b)/.test(line)) {
+      return line.replace(/^([ \t]*)export\s+/, "$1");
+    }
+    return line;
+  });
+  const wrapped = `async function __jeito_syntax_check__() {\n${checkLines.join("\n")}\n}\n`;
+  const sf = ts.createSourceFile(`${cellId}.ts`, wrapped, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const parseDiagnostics: readonly ts.DiagnosticWithLocation[] = (sf as any).parseDiagnostics ?? [];
+  if (parseDiagnostics.length === 0) return;
+  const first = parseDiagnostics[0]!;
+  const pos = typeof first.start === "number" ? sf.getLineAndCharacterOfPosition(first.start) : { line: 1, character: 0 };
+  const errLine = Math.max(1, Math.min(rawLines.length, pos.line));
+  const diagMsg = ts.flattenDiagnosticMessageText(first.messageText, " ");
+  const from = Math.max(1, errLine - 5);
+  const to = Math.min(rawLines.length, errLine + 5);
+  const windowRows: string[] = [];
+  for (let i = from; i <= to; i++) {
+    windowRows.push(`${i === errLine ? ">" : " "} ${i}: ${clipExcerpt(rawLines[i - 1] ?? "")}`);
+  }
+  throw new Error(
+    `Pre-exec syntax check rejected patch to ${cellId} (line ${errLine}:${pos.character + 1}): ${diagMsg}\n`
+    + `Original ${cellId} was NOT modified. Culprit window (±5L):\n${windowRows.join("\n")}`,
+  );
 }
 
 function formatPatchErrorContext(cellId: string, cellLines: string[], actualHash: string, focusLine?: number): string {
@@ -113,7 +311,8 @@ export function expandCodemodePatch(code: string, getCell: (id: string) => strin
   if (!directive) return code;
   const rawId = directive[1];
   const cellId = !rawId || rawId === "last" ? "_last" : rawId;
-  const expectedHash = directive[2]?.toUpperCase();
+  const rangeSpec = directive[2];
+  const expectedHash = directive[3]?.toUpperCase();
   const cell = getCell?.(cellId);
   if (typeof cell !== "string") throw new Error(`Unknown codemode cell ${cellId}; write the full script instead.`);
   const body = code.slice(directive[0].length);
@@ -126,19 +325,33 @@ export function expandCodemodePatch(code: string, getCell: (id: string) => strin
       throw new Error(`Stale codemode cell hash for ${cellId}: expected #${expectedHash}, actual #${actualHash}.\n${ctx}`);
     }
   }
-  return mergePatchCell(cellId, cell, body);
+  const sparseView = rangeSpec
+    ? new SparseCellView(cellId, String(cell).split(/\r?\n/), parseLineRangeSpec(rangeSpec, String(cell).split(/\r?\n/).length, cellId))
+    : undefined;
+  return mergePatchCell(cellId, cell, body, sparseView);
 }
 /** Apply raw patch hunks (REPLACE MATCH: / REPLACE N..M: / INSERT / DELETE) directly to a named source string. */
-export function applyCodemodePatchBody(label: string, cell: string, body: string): string {
-  return mergePatchCell(label, cell, body);
+export function applyCodemodePatchBody(label: string, cell: string, body: string, rangeSpec?: string): string {
+  const sparseView = rangeSpec
+    ? new SparseCellView(label, String(cell).split(/\r?\n/), parseLineRangeSpec(rangeSpec, String(cell).split(/\r?\n/).length, label))
+    : undefined;
+  return mergePatchCell(label, cell, body, sparseView);
 }
 
-function mergePatchCell(cellId: string, cell: string, body: string): string {
+function mergePatchCell(cellId: string, cell: string, body: string, sparseView?: SparseCellView): string {
   const lines = String(cell).split(/\r?\n/);
   const bodyLines = String(body).split(/\r?\n/);
   const savedHasOptions = OPTIONS_LINE.test(lines[0] ?? "");
-  const hasOverride = bodyLines.length > 0 && OPTIONS_LINE.test(bodyLines[0]);
-  const hunks = parsePatchHunks(cellId, hasOverride ? bodyLines.slice(1) : bodyLines, lines);
+  let optLineIdx = -1;
+  for (let i = 0; i < bodyLines.length; i++) {
+    if (bodyLines[i]!.trim() === "") continue;
+    if (OPTIONS_LINE.test(bodyLines[i]!)) optLineIdx = i;
+    break;
+  }
+  const hasOverride = optLineIdx >= 0;
+  const overrideLine = hasOverride ? bodyLines[optLineIdx]! : "";
+  const hunkBodyLines = hasOverride ? bodyLines.slice(optLineIdx + 1) : bodyLines;
+  const hunks = parsePatchHunks(cellId, hunkBodyLines, lines, sparseView);
   if (savedHasOptions) {
     for (const hunk of hunks) {
       const touchesLine1 = hunk.op === "insert" ? hunk.at === 1 && hunk.side === "before" : hunk.start === 1;
@@ -152,12 +365,12 @@ function mergePatchCell(cellId: string, cell: string, body: string): string {
   }
   const merged = applyPatchHunks(lines, hunks);
   if (hasOverride) {
-    if (savedHasOptions) merged[0] = bodyLines[0];
+    if (savedHasOptions) merged[0] = overrideLine;
     else {
       if (OPTIONS_LINE.test(merged[0] ?? "")) {
         throw new Error(`Cannot combine // @options override with a patch hunk that inserts // @options: on line 1 of ${cellId}`);
       }
-      merged.unshift(bodyLines[0]);
+      merged.unshift(overrideLine);
     }
   }
   const jsLines = OPTIONS_LINE.test(merged[0] ?? "") ? merged.slice(1) : merged;
@@ -165,7 +378,7 @@ function mergePatchCell(cellId: string, cell: string, body: string): string {
   return merged.join("\n");
 }
 
-function parsePatchHunks(cellId: string, lines: string[], cellLines: string[]): PatchHunk[] {
+function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], sparseView?: SparseCellView): PatchHunk[] {
   const lineCount = cellLines.length;
   const hunks: PatchHunk[] = [];
   let index = 0;
@@ -278,25 +491,30 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[]): 
     if (oldLines.length === 0 || (!sawMinus && !sawPlus)) {
       throw new Error(`REPLACE MATCH: in ${cellId} requires at least one - line`);
     }
-    const matches: number[] = [];
-    for (let i = 0; i <= cellLines.length - oldLines.length; i++) {
-      let matched = true;
-      for (let j = 0; j < oldLines.length; j++) {
-        if (cellLines[i + j] !== oldLines[j]) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) matches.push(i + 1);
-    }
+    const matches: number[] = sparseView
+      ? sparseView.findMatchLines(oldLines)
+      : (() => {
+          const found: number[] = [];
+          for (let i = 0; i <= cellLines.length - oldLines.length; i++) {
+            let matched = true;
+            for (let j = 0; j < oldLines.length; j++) {
+              if (cellLines[i + j] !== oldLines[j]) {
+                matched = false;
+                break;
+              }
+            }
+            if (matched) found.push(i + 1);
+          }
+          return found;
+        })();
     const actualHash = computeCellHash(cellLines.join("\n"));
     if (matches.length === 0) {
       const focus = guessClosestLineForText(oldLines[0] ?? "", cellLines);
-      const ctx = formatPatchErrorContext(cellId, cellLines, actualHash, focus);
-      throw new Error(`REPLACE MATCH: block not found in ${cellId} (first line: ${JSON.stringify(oldLines[0])})\n${ctx}`);
+      const ctx = sparseView ? sparseView.formatContext(actualHash, focus) : formatPatchErrorContext(cellId, cellLines, actualHash, focus);
+      throw new Error(`REPLACE MATCH: block not found in ${cellId}${sparseView ? `:${sparseView.rangeSpec}` : ""} (first line: ${JSON.stringify(oldLines[0])})\n${ctx}`);
     }
     if (matches.length > 1) {
-      const ctx = formatPatchErrorContext(cellId, cellLines, actualHash, matches[0]);
+      const ctx = sparseView ? sparseView.formatContext(actualHash, matches[0]) : formatPatchErrorContext(cellId, cellLines, actualHash, matches[0]);
       throw new Error(`REPLACE MATCH: block matched ${matches.length} locations in ${cellId} (lines ${matches.join(", ")}); add more surrounding - lines or use REPLACE N..M:\n${ctx}`);
     }
     const start = matches[0]!;
@@ -307,6 +525,10 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[]): 
     if (end < start) throw new Error(`Invalid range ${start}..${end}: the end line must not precede the start`);
     checkBounds(cellId, start, cellLines);
     checkBounds(cellId, end, cellLines);
+    if (sparseView && !sparseView.containsRange(start, end)) {
+      const actualHash = computeCellHash(cellLines.join("\n"));
+      throw new Error(`Line range ${start}..${end} lies outside selected slice ${cellId}:${sparseView.rangeSpec}\n${sparseView.formatContext(actualHash)}`);
+    }
     return { start, end };
   };
   while (index < lines.length) {
@@ -323,6 +545,10 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[]): 
       index++;
       const at = Number(insert[2]);
       checkBounds(cellId, at, cellLines);
+      if (sparseView && !sparseView.containsLine(at)) {
+        const actualHash = computeCellHash(cellLines.join("\n"));
+        throw new Error(`Line ${at} lies outside selected slice ${cellId}:${sparseView.rangeSpec}\n${sparseView.formatContext(actualHash)}`);
+      }
       const rows = collectRows();
       if (!rows.length) throw new Error(`INSERT ${insert[1]} ${at}: requires at least one + row`);
       hunks.push({ op: "insert", side: insert[1].toLowerCase() as "before" | "after", at, rows });

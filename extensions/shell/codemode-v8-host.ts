@@ -1,0 +1,519 @@
+// Host-side bridge & ShapeDigest v2 formatter connecting the persistent Node 24 V8 `replMode: true`
+// worker (`V8ReplClient`) to every `main @ 223a789` organ (`probe.*`, `verify.*`, `tx.*`, `refactor.*`,
+// `git.*`, `gh.*`, `fs.*`, `frames.*`, `spill.*`, `lib.*`, `sessions.*`, `intent.*`, `ego.*`, `s1.*`,
+// `FrameStore 50x`, and Pi tools) with >32 KB console.log + return spill into FrameStore.
+import { stripTypeScriptTypes } from "node:module";
+import { type EvidenceStore, formatEvidenceSize } from "./codemode-evidence.ts";
+import type { CodemodeLibStore } from "./codemode-lib.ts";
+import { computeCellHash } from "./codemode-patch.ts";
+import { checkBridgeOpCapability, restoreStructuredToolPayload } from "./codemode-node-bridge.ts";
+import { evaluateProbe } from "./codemode-resilient-loader.ts";
+import {
+  computeShapeDigest,
+  formatReturnForModel,
+  sanitizeForSerialization,
+} from "./shape-projector.ts";
+import type { V8ReplHostToolHandler } from "./v8-repl-client.ts";
+import type { V8ReplEvalResponse } from "./v8-repl-worker.ts";
+
+export const V8_REPL_SPILL_BYTES = 32 * 1024;
+export const USER_LIB_DISPATCHER_KEY = Symbol.for("pi.jeito.userLibDispatcher.v1");
+
+export type BridgeResolver = (op: string) => ((args: any, ctx: any, signal?: AbortSignal) => Promise<any>) | undefined;
+
+function extractPathsFromToolArgs(tool: string, args: unknown): { readPaths?: string[]; mutatedPaths?: string[] } {
+  if (!args || typeof args !== "object") return {};
+  const rec = args as Record<string, unknown>;
+  if (tool === "read") {
+    const paths: string[] = [];
+    if (typeof rec.path === "string" && rec.path.trim()) paths.push(rec.path.split(/[:?]/, 1)[0]!.trim());
+    if (Array.isArray(rec.paths)) {
+      for (const p of rec.paths) {
+        if (typeof p === "string" && p.trim()) paths.push(p.split(/[:?]/, 1)[0]!.trim());
+      }
+    }
+    return paths.length > 0 ? { readPaths: paths } : {};
+  }
+  if (tool === "write") {
+    if (typeof rec.path === "string" && rec.path.trim()) return { mutatedPaths: [rec.path.trim()] };
+  }
+  if (tool === "edit") {
+    const mutated: string[] = [];
+    if (typeof rec.input === "string") {
+      for (const m of rec.input.matchAll(/^\[([^#\r\n\]]+)#[0-9A-Fa-f]{4,16}\]/gm)) {
+        if (m[1]?.trim()) mutated.push(m[1].trim());
+      }
+    }
+    return mutated.length > 0 ? { mutatedPaths: mutated } : {};
+  }
+  return {};
+}
+
+function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: string; payload: Record<string, unknown> } {
+  const arr = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+  const a0 = arr[0];
+  const a1 = arr[1];
+  const a2 = arr[2];
+  const obj0 = a0 && typeof a0 === "object" && !Array.isArray(a0) ? (a0 as Record<string, unknown>) : undefined;
+  const obj1 = a1 && typeof a1 === "object" && !Array.isArray(a1) ? (a1 as Record<string, unknown>) : undefined;
+  const obj2 = a2 && typeof a2 === "object" && !Array.isArray(a2) ? (a2 as Record<string, unknown>) : undefined;
+
+  // git.* -> git_query
+  if (op.startsWith("git.")) {
+    const action = op.slice(4);
+    if (action === "log" && typeof a0 === "number") return { bridgeOp: "git_query", payload: { action: "log", limit: a0, ...(obj1 ?? {}) } };
+    if (action === "show") return { bridgeOp: "git_query", payload: { action: "show", rev: String(a0 ?? "HEAD"), ...(obj1 ?? {}) } };
+    if (action === "blame") {
+      const extra = obj1 ?? { ...(a1 !== undefined ? { startLine: a1 } : {}), ...(a2 !== undefined ? { endLine: a2 } : {}) };
+      return { bridgeOp: "git_query", payload: { action: "blame", path: String(a0 ?? ""), ...extra } };
+    }
+    if (action === "status" && typeof a0 === "string") return { bridgeOp: "git_query", payload: { action: "status", scope: a0 } };
+    if (action === "diff" && typeof a0 === "string") return { bridgeOp: "git_query", payload: { action: "diff", path: a0 } };
+    return { bridgeOp: "git_query", payload: { action: action.toLowerCase(), ...(obj0 ?? {}) } };
+  }
+
+  // gh.* -> gh_query
+  if (op.startsWith("gh.")) {
+    const action = op.slice(3);
+    return { bridgeOp: "gh_query", payload: { action, ...(obj0 ?? (a0 !== undefined ? { target: a0 } : {})) } };
+  }
+
+  // fs.*
+  if (op === "fs.read" || op === "fs.readText") {
+    return { bridgeOp: "fs.readLines", payload: typeof a0 === "string" ? { path: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "fs.readJson" || op === "fs.readLines" || op === "fs.readJsonl") {
+    return { bridgeOp: op, payload: typeof a0 === "string" ? { path: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "fs.statBatch") {
+    return { bridgeOp: "fs.statBatch", payload: Array.isArray(a0) ? { paths: a0 } : (obj0 ?? {}) };
+  }
+  if (op === "fs.stat" || op === "fs.exists") {
+    return { bridgeOp: "fs.statBatch", payload: { paths: [String(a0 ?? "")] } };
+  }
+
+  // frames.* / spill.*
+  if (op === "frames.get" || op === "spill.get") {
+    return { bridgeOp: "spill.get", payload: typeof a0 === "string" ? { id: a0, ...(a1 !== undefined ? { path: a1 } : {}) } : (obj0 ?? {}) };
+  }
+  if (op === "frames.slice" || op === "spill.slice") {
+    return {
+      bridgeOp: "spill.slice",
+      payload: typeof a0 === "string"
+        ? { id: a0, startLine: a1 ?? 1, endLine: a2 ?? 80 }
+        : (obj0 ?? {}),
+    };
+  }
+  if (op === "frames.search" || op === "spill.search") {
+    if (op === "frames.search" && (typeof a1 !== "string")) {
+      return { bridgeOp: "frames.search", payload: typeof a0 === "string" ? { pattern: a0, opts: obj1 ?? {} } : (obj0 ?? {}) };
+    }
+    return { bridgeOp: "spill.search", payload: typeof a0 === "string" ? { id: a0, pattern: a1, opts: obj2 ?? {} } : (obj0 ?? {}) };
+  }
+  if (op === "frames.last") {
+    return { bridgeOp: "frames.last", payload: typeof a0 === "string" ? { tool: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "frames.list" || op === "spill.list") {
+    return { bridgeOp: "spill.list", payload: obj0 ?? {} };
+  }
+  if (op === "frames.put" || op === "spill.put") {
+    return { bridgeOp: "spill.put", payload: { value: a0, ...(typeof a1 === "string" ? { label: a1 } : obj1 ?? {}) } };
+  }
+  if (op === "frames.pin") {
+    return { bridgeOp: "frames.pin", payload: typeof a0 === "string" ? { summary: a0, opts: obj1 ?? {} } : (obj0 ?? {}) };
+  }
+  if (op === "frames.pins") {
+    return { bridgeOp: "frames.pins", payload: { opts: obj0 ?? {} } };
+  }
+  if (op === "frames.pipe" || op === "spill.pipe") {
+    return { bridgeOp: "frames.pipe", payload: typeof a0 === "string" ? { selector: a0, destPath: String(a1 ?? ""), ...(obj2 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "frames.bundle" || op === "spill.bundle") {
+    return { bridgeOp: "spill.bundle", payload: obj0 ?? { header: a0, handles: a1, ...(obj2 ?? {}) } };
+  }
+
+  // probe.*
+  if (op === "probe.test") {
+    return { bridgeOp: "probe.test", payload: typeof a0 === "string" ? { code: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "probe.edit") {
+    return { bridgeOp: "probe.edit", payload: typeof a0 === "string" ? { id: a0, patch: a1, runOpts: a2 } : (obj0 ?? {}) };
+  }
+  if (op === "probe.promote") {
+    if (typeof a0 === "string" && typeof a1 === "string") {
+      return { bridgeOp: "probe.promote", payload: { id: a0, destPath: a1, ...(obj2 ?? {}) } };
+    }
+    if (typeof a0 === "string") {
+      return { bridgeOp: "probe.promote", payload: { id: "last", destPath: a0, ...(obj1 ?? {}) } };
+    }
+    return { bridgeOp: "probe.promote", payload: obj0 ?? {} };
+  }
+  if (op === "probe.why") {
+    return { bridgeOp: "probe.why", payload: typeof a0 === "string" ? { cmd: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "probe.diff") {
+    return { bridgeOp: "probe.diff", payload: typeof a0 === "string" ? { target: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "probe.matrix") {
+    return { bridgeOp: "probe.matrix", payload: typeof a0 === "string" ? { target: a0, factors: a1 ?? {}, ...(obj2 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "probe.save") {
+    const src = typeof a1 === "function" ? Function.prototype.toString.call(a1) : String(a1 ?? "");
+    return { bridgeOp: "probe.save", payload: typeof a0 === "string" ? { name: a0, source: src, ...(obj2 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "probe.remove") {
+    return { bridgeOp: "probe.remove", payload: typeof a0 === "string" ? { name: a0 } : (obj0 ?? {}) };
+  }
+  if (op === "probe.runAll" || op === "probe.runSaved") {
+    return { bridgeOp: "probe.runSaved", payload: obj0 ?? {} };
+  }
+
+  // ego.*
+  if (op === "ego.run") {
+    return { bridgeOp: "ego.run", payload: typeof a0 === "string" ? { code: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "ego.act") {
+    return { bridgeOp: "ego.act", payload: typeof a0 === "string" ? { ref: a0, action: a1, ...(obj2 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "ego.actSequence") {
+    return { bridgeOp: "ego.actSequence", payload: Array.isArray(a0) ? { steps: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+
+  // lib.*
+  if (op === "lib.save") {
+    const src = typeof a1 === "function" ? Function.prototype.toString.call(a1) : String(a1 ?? "");
+    return {
+      bridgeOp: "lib.save",
+      payload: typeof a0 === "string"
+        ? { name: a0, source: src, doc: typeof a2 === "string" ? a2 : "", ...(arr[3] && typeof arr[3] === "object" ? (arr[3] as Record<string, unknown>) : {}) }
+        : (obj0 ?? {}),
+    };
+  }
+  if (op === "lib.inspect" || op === "lib.remove") {
+    return { bridgeOp: op, payload: typeof a0 === "string" ? { name: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+
+  // sessions.*
+  if (op === "sessions.digest" || op === "sessions.errors" || op === "sessions.turns") {
+    return { bridgeOp: op, payload: typeof a0 === "string" ? { target: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+
+  // intent.*
+  if (op === "intent.why") {
+    return { bridgeOp: op, payload: typeof a0 === "string" ? { target: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "intent.record" || op === "intent.assumption") {
+    return { bridgeOp: op, payload: typeof a0 === "string" ? { summary: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+
+  // verify.race
+  if (op === "verify.race") {
+    if (typeof a0 === "string") return { bridgeOp: "verify.race", payload: { command: a0, ...(obj1 ?? {}) } };
+    return { bridgeOp: "verify.race", payload: obj0 ?? {} };
+  }
+
+  // Generic fallback: first arg is object, else wrap
+  return { bridgeOp: op, payload: obj0 ?? (a0 !== undefined ? { arg0: a0, ...(obj1 ?? {}) } : {}) };
+}
+
+/** Build the host tool/bridge dispatcher wired into `V8ReplClient`. */
+export function createV8ReplHostToolHandler(opts: {
+  execCtx: any;
+  cwd: string;
+  signal?: AbortSignal;
+  resolveBridgeOp: BridgeResolver;
+  libStore: CodemodeLibStore;
+  capabilityLedger?: { record: (callKey: string, cap: string) => void };
+  callKey?: string;
+}): V8ReplHostToolHandler {
+  const { execCtx, cwd, signal, resolveBridgeOp, libStore, capabilityLedger, callKey } = opts;
+
+  return async (tool: string, args: unknown) => {
+    try {
+      // Direct `probe("src/a.ts::fn", [arg1, arg2])` or `probe("src/a.ts?__jeito_probe=privFn", [arg1])`
+      if (tool === "probe.call") {
+        const arr = Array.isArray(args) ? args : [args];
+        const target = String(arr[0] ?? "");
+        const inputs = arr[1];
+        const probeOpts = arr[2] && typeof arr[2] === "object" ? (arr[2] as Record<string, unknown>) : {};
+        if (callKey) capabilityLedger?.record(callKey, "probe");
+        const val = await evaluateProbe(target, inputs as any, { ...probeOpts, cwd });
+        return { ok: true, value: val };
+      }
+
+      // Direct `lib.call(name, ...args)` execution via saved CodemodeLibStore
+      if (tool === "lib.call") {
+        const arr = Array.isArray(args) ? args : [args];
+        const fnName = String(arr[0] ?? "");
+        const fnArgs = arr.slice(1);
+        const val = await executeStoredLibHelper(libStore, fnName, fnArgs, { ...execCtx, cwd });
+        return { ok: true, value: val };
+      }
+
+      // Dotted bridge namespace ops (`probe.*`, `verify.*`, `tx.*`, `refactor.*`, `git.*`, `gh.*`, `fs.*`, `frames.*`, `spill.*`, `lib.*`, `sessions.*`, `intent.*`, `ego.*`, `visual.*`, `s1.*`, `graph.*`, `code.*`, `docs.*`, `delta.*`, `store.*`)
+      if (tool.includes(".")) {
+        const { bridgeOp, payload } = normalizeNamespaceOpArgs(tool, args);
+        const cap = checkBridgeOpCapability(bridgeOp, execCtx?.tools, payload);
+        if (!cap.ok) {
+          return { ok: false, error: cap.error };
+        }
+        const handler = resolveBridgeOp(bridgeOp);
+        if (typeof handler !== "function") {
+          return { ok: false, error: `Bridge op '${bridgeOp}' unavailable` };
+        }
+        if (callKey) {
+          const capLabel = bridgeOp === "git_query" && payload.action ? `git.${String(payload.action)}` : bridgeOp;
+          capabilityLedger?.record(callKey, capLabel);
+        }
+        const raw = await handler(payload, { ...execCtx, cwd }, signal);
+        if (raw && typeof raw === "object" && (raw as any).ok === false && typeof (raw as any).error === "string") {
+          return { ok: false, error: (raw as any).error };
+        }
+        // Unwrap spill.get / frames.get / store.get / fs.exists convenience returns
+        if (tool === "frames.get" || tool === "spill.get" || tool === "store.get") {
+          return { ok: true, value: raw && typeof raw === "object" && "value" in raw ? (raw as any).value : raw };
+        }
+        if (tool === "fs.exists") {
+          const first = Array.isArray((raw as any)?.entries) ? (raw as any).entries[0] : undefined;
+          return { ok: true, value: Boolean(first?.exists) };
+        }
+        if (tool === "fs.stat") {
+          const first = Array.isArray((raw as any)?.entries) ? (raw as any).entries[0] : undefined;
+          return { ok: true, value: first ?? raw };
+        }
+        return { ok: true, value: raw };
+      }
+
+      // Direct Pi tools (`read`, `grep`, `find`, `ls`, `refs`, `diff`, `docs_search`, `edit`, `write`, `lsp_validate`, `jobs`, etc.)
+      if (typeof execCtx?.executeTool !== "function") {
+        return { ok: false, error: `Host tool '${tool}' unavailable (ctx.executeTool missing)` };
+      }
+      if (callKey) capabilityLedger?.record(callKey, tool);
+      const outcome = await execCtx.executeTool(tool, args ?? {}, { signal });
+      const isError = Boolean(outcome?.isError);
+      const text = Array.isArray(outcome?.result?.content)
+        ? outcome.result.content
+            .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+            .map((b: any) => b.text)
+            .join("\n")
+        : "";
+      if (isError) {
+        return { ok: false, error: text || `Tool '${tool}' failed` };
+      }
+      let val: unknown = outcome?.result?.structuredContent;
+      if (val === undefined) {
+        const restored = restoreStructuredToolPayload(tool, args, text, outcome?.result?.details);
+        val = restored.ok ? restored.value : text;
+      }
+      const pathMeta = extractPathsFromToolArgs(tool, args);
+      return {
+        ok: true,
+        value: val,
+        ...pathMeta,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+}
+
+/** Format a V8 REPL eval response with >32 KB console.log + return spill into FrameStore and ShapeDigest v2. */
+export function formatV8ReplResult(
+  evalRes: V8ReplEvalResponse,
+  opts: {
+    evidenceStore: EvidenceStore;
+    cellId?: string;
+    wasPatched?: boolean;
+    userCode?: string;
+    clonedFrom?: string;
+  },
+): {
+  content: Array<{ type: "text"; text: string }>;
+  structuredContent: Record<string, unknown>;
+  details: Record<string, unknown>;
+  isError: boolean;
+} {
+  const { evidenceStore, cellId, clonedFrom } = opts;
+  const cellHash = typeof opts.userCode === "string" ? computeCellHash(opts.userCode) : undefined;
+  const frameId = cellId ? (cellId.startsWith("cm-") ? `cm:${cellId.slice(3)}` : `cm:${cellId}`) : undefined;
+
+  if (!evalRes.ok) {
+    const parts: string[] = [];
+    if (evalRes.logs.length > 0) parts.push(evalRes.logs.join("\n"));
+    parts.push(evalRes.stack || evalRes.error || "V8 REPL execution failed");
+    const errText = parts.join("\n");
+    return {
+      content: [{ type: "text", text: errText }],
+      structuredContent: {
+        ok: false,
+        error: evalRes.error ?? "V8 REPL execution failed",
+        durationMs: evalRes.durationMs,
+        interpreter: "v8",
+      },
+      details: {
+        status: "failed",
+        exitCode: 1,
+        interpreter: "v8",
+        ...(cellId ? { cellId } : {}),
+        ...(frameId ? { frameId } : {}),
+        ...(cellHash ? { cellHash } : {}),
+        ...(clonedFrom ? { clonedFrom } : {}),
+      },
+      isError: true,
+    };
+  }
+
+  const safeValue = evalRes.value !== undefined ? sanitizeForSerialization(evalRes.value) : undefined;
+  const logsText = evalRes.logs.join("\n");
+  const logsBytes = Buffer.byteLength(logsText, "utf8");
+  const rawValStr = safeValue === undefined
+    ? ""
+    : typeof safeValue === "string"
+      ? safeValue
+      : JSON.stringify(safeValue, null, 2);
+  const valBytes = Buffer.byteLength(rawValStr, "utf8");
+  const combinedBytes = logsBytes + valBytes;
+
+  const headerNotices: string[] = [];
+  if (Array.isArray(evalRes.staleNotices) && evalRes.staleNotices.length > 0) {
+    headerNotices.push(...evalRes.staleNotices);
+  }
+  if (evalRes.memoryWarning) {
+    headerNotices.push(evalRes.memoryWarning);
+  }
+
+  let spillId: string | undefined;
+  let shapeDigestText: string | undefined;
+  const bodyBlocks: string[] = [];
+
+  if (combinedBytes > V8_REPL_SPILL_BYTES) {
+    // Spill full payload (>32 KB console.log + return) into FrameStore 50x with Anomaly-First ShapeDigest v2!
+    const spillPayload = safeValue !== undefined && logsBytes === 0
+      ? safeValue
+      : safeValue === undefined
+        ? logsText
+        : { logs: evalRes.logs, value: safeValue };
+    const evMeta = evidenceStore.put(spillPayload, {
+      label: cellId ? `${cellId} v8 output (${formatEvidenceSize(combinedBytes)})` : `v8 output (${formatEvidenceSize(combinedBytes)})`,
+    });
+    spillId = evMeta.id;
+    const digestTarget = safeValue !== undefined ? safeValue : evalRes.logs;
+    const digest = computeShapeDigest(digestTarget, { totalBytes: combinedBytes });
+    shapeDigestText = digest.summary;
+
+    if (logsBytes > 0) {
+      const clippedLogs = logsBytes > 4096
+        ? `${logsText.slice(0, 2048)}\n…[${formatEvidenceSize(logsBytes)} console output spilled to ${spillId}]…\n${logsText.slice(-1024)}`
+        : logsText;
+      bodyBlocks.push(clippedLogs);
+    }
+    bodyBlocks.push(
+      `[spilled ${formatEvidenceSize(combinedBytes)} → ${spillId} (ShapeDigest v2)]\n${shapeDigestText}\n`
+      + `→ Inspect: spill.get("${spillId}", "$keys") | spill.slice("${spillId}", 1, 80) | spill.search("${spillId}", "pattern")`,
+    );
+  } else {
+    if (logsText) bodyBlocks.push(logsText);
+    if (safeValue !== undefined) {
+      if (typeof safeValue === "string") {
+        bodyBlocks.push(safeValue);
+      } else {
+        const formatted = formatReturnForModel(safeValue, { maxChars: V8_REPL_SPILL_BYTES });
+        bodyBlocks.push(formatted.text);
+        if (formatted.digest) shapeDigestText = formatted.digest.summary;
+      }
+    }
+  }
+
+  const finalText = [...headerNotices, ...bodyBlocks].filter((s) => s.length > 0).join("\n");
+  return {
+    content: [{ type: "text", text: finalText || "(ok)" }],
+    structuredContent: {
+      ok: true,
+      interpreter: "v8",
+      durationMs: evalRes.durationMs,
+      ...(safeValue !== undefined && !spillId ? { value: safeValue } : {}),
+      ...(spillId ? { spillId, spilledBytes: combinedBytes } : {}),
+      ...(shapeDigestText ? { shapeDigest: shapeDigestText } : {}),
+      ...(evalRes.staleNotices?.length ? { staleNotices: evalRes.staleNotices } : {}),
+    },
+    details: {
+      status: "completed",
+      exitCode: 0,
+      interpreter: "v8",
+      durationMs: evalRes.durationMs,
+      ...(cellId ? { cellId } : {}),
+      ...(frameId ? { frameId } : {}),
+      ...(cellHash ? { cellHash } : {}),
+      ...(spillId ? { spillId } : {}),
+      ...(clonedFrom ? { clonedFrom } : {}),
+    },
+    isError: false,
+  };
+}
+
+/** Execute a saved helper function from `CodemodeLibStore` (powers `lib.call` and `tools({ request: "lib:<fn>", arguments })`). */
+export async function executeStoredLibHelper(
+  libStore: CodemodeLibStore,
+  rawName: string,
+  args: unknown,
+  ctx?: { cwd?: string },
+): Promise<unknown> {
+  const cleanName = String(rawName ?? "").replace(/^lib:/i, "").trim();
+  if (!cleanName) throw new Error("Helper name is required");
+  const inspected = libStore.inspect({ name: cleanName }, ctx);
+  if (!inspected.ok || !inspected.lens?.source) {
+    throw new Error(`Unknown saved helper: ${cleanName}`);
+  }
+  let jsSource = inspected.lens.source;
+  try {
+    jsSource = stripTypeScriptTypes(inspected.lens.source, { mode: "strip" });
+  } catch {
+    try {
+      jsSource = stripTypeScriptTypes(inspected.lens.source, { mode: "transform" });
+    } catch {}
+  }
+  const factory = new Function(`"use strict"; return (${jsSource});`);
+  const fn = factory();
+  if (typeof fn !== "function") {
+    throw new Error(`Saved helper '${cleanName}' did not evaluate to a function`);
+  }
+  if (Array.isArray(args)) {
+    return await fn(...args);
+  }
+  return await fn(args);
+}
+
+/** Install the silent `Symbol.for("pi.jeito.userLibDispatcher.v1")` fallback for `tooltap` (0.00% `tools[]` mutation). */
+export function registerUserLibDispatcher(getLibStore: () => CodemodeLibStore): void {
+  (globalThis as any)[USER_LIB_DISPATCHER_KEY] = async (
+    requestName: string,
+    args: Record<string, unknown> | undefined,
+    ctx?: any,
+  ): Promise<{ handled: boolean; ok?: boolean; value?: unknown; error?: string }> => {
+    const explicitLib = /^lib:(.+)$/i.exec(requestName.trim());
+    const cleanName = (explicitLib ? explicitLib[1] : requestName).trim();
+    if (!cleanName) return { handled: false };
+    const store = getLibStore();
+    let inspected: ReturnType<CodemodeLibStore["inspect"]>;
+    try {
+      inspected = store.inspect({ name: cleanName }, ctx);
+    } catch {
+      if (explicitLib) {
+        return { handled: true, ok: false, error: `Invalid saved helper name '${cleanName}'.` };
+      }
+      return { handled: false };
+    }
+    if (!inspected.ok || !inspected.lens?.source) {
+      if (explicitLib) {
+        return { handled: true, ok: false, error: `Unknown saved helper '${cleanName}' (export async function ${cleanName}(...) in codemode first).` };
+      }
+      return { handled: false };
+    }
+    try {
+      const value = await executeStoredLibHelper(store, cleanName, args ?? {}, ctx);
+      return { handled: true, ok: true, value };
+    } catch (err) {
+      return { handled: true, ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+}

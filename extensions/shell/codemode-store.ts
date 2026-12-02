@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isDenylistedNotebookName } from "./codemode-precompile.ts";
 
-export type CodemodeCellInterpreter = "quickjs" | "node" | "python3";
+export type CodemodeCellInterpreter = "quickjs" | "node" | "python3" | "v8";
 
 export interface CodemodeCellRecord {
   id: string;
@@ -678,7 +678,7 @@ export class CodemodeSharedStore {
 }
 
 function normalizeInterpreter(value: unknown): CodemodeCellInterpreter {
-  return value === "node" || value === "python3" ? value : "quickjs";
+  return value === "node" || value === "python3" || value === "v8" ? value : "quickjs";
 }
 
 function parseCellNumber(id: string): number {

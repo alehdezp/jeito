@@ -180,6 +180,11 @@ interface Pi15ExtensionApiLike {
 
 const CONTROL_NAME = "tools";
 const INTERNAL_BRIDGE_TOOLS = new Set(["__jeito_rt"]);
+const WIRE_INJECTED_CONTEXT_TOOLS = new Set(["compress", "acp_status", "search_context", "decompress"]);
+const USER_LIB_DISPATCHER_KEY = Symbol.for("pi.jeito.userLibDispatcher.v1");
+const STASH_REJECTED_DRAFT_KEY = Symbol.for("pi.jeito.stashRejectedDraft.v1");
+const REJECTED_DRAFT_MIN_CHARS = 1_500;
+const MAX_ECHOED_ERROR_ARG_CHARS = 400;
 const EFFECTIVE_DESCRIPTION_KEY = Symbol.for("pi.agent.tooltap.effectiveDescription.v1");
 const NATIVE_CODEMODE_PARAMETERS_KEY = Symbol.for("pi.agent.codemode.nativeParameters.v1");
 const DEFAULT_CONTROL_SNIPPET =
@@ -297,6 +302,43 @@ function sameModelIdentity(left: ModelIdentity | null, right: ModelIdentity | nu
 function hashValue(value: unknown): string {
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return createHash("sha256").update(text ?? "undefined").digest("hex").slice(0, 16);
+}
+
+function capErrorTextArgs(text: string): string {
+  if (!text || text.length <= MAX_ECHOED_ERROR_ARG_CHARS * 4) return text;
+  // Cap echoed JSON argument blobs inside error responses so failed 5KB+ payloads never bounce back into context
+  return text.replace(/(\{[\s\S]{500,}\})/g, (blob) => {
+    if (blob.length <= MAX_ECHOED_ERROR_ARG_CHARS) return blob;
+    return `${blob.slice(0, MAX_ECHOED_ERROR_ARG_CHARS - 26)}… [${blob.length} chars clipped]`;
+  });
+}
+
+function maybeStashRejectedPayload(toolName: string, argsObj: unknown, ctx?: unknown): string | undefined {
+  if (!isRecord(argsObj)) return undefined;
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(argsObj);
+  } catch {
+    return undefined;
+  }
+  if (serialized.length < REJECTED_DRAFT_MIN_CHARS) return undefined;
+  const stasher = (globalThis as any)[STASH_REJECTED_DRAFT_KEY];
+  if (typeof stasher === "function") {
+    try {
+      const res = stasher(toolName, argsObj, ctx);
+      if (typeof res?.notice === "string") return res.notice;
+    } catch {}
+  }
+  const kb = (Buffer.byteLength(serialized, "utf8") / 1024).toFixed(1);
+  let largestKey = "task";
+  let largestLen = -1;
+  for (const [k, v] of Object.entries(argsObj)) {
+    if (typeof v === "string" && v.length > largestLen) {
+      largestLen = v.length;
+      largestKey = k;
+    }
+  }
+  return `[Stashed rejected payload (${kb} KB) as draft:last — retry without re-typing via "{{@draft:last.${largestKey}}}"]`;
 }
 
 function toCodemodeIdentifier(name: string): string {
@@ -1046,8 +1088,31 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
           );
 
           if (matches.length !== 1 || groupMatches) {
+            if (matches.length === 0 && !groupMatches) {
+              const libDispatcher = (globalThis as any)[USER_LIB_DISPATCHER_KEY];
+              if (typeof libDispatcher === "function") {
+                const libOutcome = await libDispatcher(request, params.arguments, ctx);
+                if (libOutcome?.handled) {
+                  const ok = Boolean(libOutcome.ok);
+                  const body = ok
+                    ? (typeof libOutcome.value === "string" ? libOutcome.value : JSON.stringify(libOutcome.value ?? null, null, 2))
+                    : String(libOutcome.error ?? `Saved helper '${request}' failed`);
+                  return {
+                    content: [{ type: "text", text: body }],
+                    ...(ok && isRecord(libOutcome.value) ? { structuredContent: libOutcome.value } : {}),
+                    details: {
+                      executedVia: CONTROL_NAME,
+                      executedTool: request,
+                      strategy: currentRoute.strategy,
+                      ...(ok ? {} : { tooltapIsError: true }),
+                    },
+                  };
+                }
+              }
+            }
+            const stashNotice = maybeStashRejectedPayload(request, params.arguments, ctx);
             return {
-              content: [{ type: "text", text: `"${request}" is not an exact registered tool. Pass one exact registered tool name to execute with arguments.` }],
+              content: [{ type: "text", text: `"${request}" is not an exact registered tool. Pass one exact registered tool name to execute with arguments.${stashNotice ? `\n${stashNotice}` : ""}` }],
               details: { unknown: [request], tooltapIsError: true, strategy: currentRoute.strategy, route: currentRoute.name },
             };
           }
@@ -1105,6 +1170,11 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
           const content = [...(outcome?.result?.content ?? [])];
           const isError = Boolean(outcome?.isError);
           if (isError) {
+            for (let i = 0; i < content.length; i++) {
+              if (content[i]?.type === "text" && typeof content[i].text === "string") {
+                content[i] = { ...content[i], text: capErrorTextArgs(content[i].text) };
+              }
+            }
             const errText = content
               .filter(item => item?.type === "text")
               .map(item => String(item.text ?? ""))
@@ -1114,6 +1184,12 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
                 type: "text",
                 text: `Contract for ${target.name}:\n${JSON.stringify(formatToolContract(target), null, 2)}`,
               });
+            }
+            if (!errText.includes("[Stashed rejected payload")) {
+              const stashNotice = maybeStashRejectedPayload(target.name, params.arguments, ctx);
+              if (stashNotice) {
+                content.push({ type: "text", text: stashNotice });
+              }
             }
           }
 
@@ -2207,7 +2283,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
 
   // ─── Event Hooks ───────────────────────────────────────────────────────────
 
-  pi.on("tool_call", (event: { toolName?: string; parentToolCallId?: string }) => {
+  pi.on("tool_call", (event: { toolName?: string; parentToolCallId?: string; input?: Record<string, unknown> }, ctx?: PiExtensionToolContextLike) => {
     const name = String(event?.toolName ?? "");
     if (name === CONTROL_NAME) return undefined;
     if (INTERNAL_BRIDGE_TOOLS.has(name)) {
@@ -2225,13 +2301,21 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
     if (quarantinedTools.has(name)) {
       return { block: true, reason: `${name} is quarantined due to a ToolTap selector collision.` };
     }
+    // Wire-injected context-management tools (billion-context) must NEVER fail with "is not enabled yet"
+    if (WIRE_INJECTED_CONTEXT_TOOLS.has(name)) {
+      if (pi.getAllTools().some(tool => tool.name === name) && !isEnabledName(name)) {
+        enableTools([name], ctx);
+      }
+      return undefined;
+    }
     if (!pi.getAllTools().some(tool => tool.name === name)) {
       return undefined;
     }
     if (!isEnabledName(name)) {
+      const stashNotice = maybeStashRejectedPayload(name, event?.input, ctx);
       return {
         block: true,
-        reason: `${name} is not enabled yet. Call tools({ request: ${JSON.stringify(name)} }) first.`,
+        reason: `${name} is not enabled yet. Call tools({ request: ${JSON.stringify(name)} }) first.${stashNotice ? `\n${stashNotice}` : ""}`,
       };
     }
     return undefined;

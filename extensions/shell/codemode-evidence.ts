@@ -955,6 +955,10 @@ export interface FrameMeta {
   turn?: number;
   fileHashes?: Record<string, string>;
   receipt?: HostReceipt;
+  inputHash?: string;
+  inputBlobPath?: string;
+  structuredBlobPath?: string;
+  hasStructuredJson?: boolean;
   // EvidenceMeta compatibility fields
   id?: string;
   path?: string;
@@ -1017,7 +1021,9 @@ export interface ParsedFrameHandle {
   lineRange?: { start: number; end: number };
 }
 
-const FRAME_HANDLE_RE = /^(?:parent:)?(?:prompt:(?:last|\d+)|sa:(?:last|[a-z0-9_-]{1,40}(?:#\d+)?)|last:[a-zA-Z0-9_:-]{1,64}|ev_[a-zA-Z0-9_-]{4,32}|tool:\d+|cm:(?:last|[A-Za-z0-9._-]{1,64})|web:(?:last|\d+)|probe:[A-Za-z0-9._-]{1,64})$/;
+const FRAME_HANDLE_RE = /^(?:parent:)?(?:prompt:(?:last|\d+)|sa:(?:last|[a-z0-9_-]{1,40}(?:#\d+)?)|last:[a-zA-Z0-9_:-]{1,64}|ev_[a-zA-Z0-9_-]{4,32}|tool:\d+|cm:(?:last|[A-Za-z0-9._-]{1,64})|sh:(?:last|[A-Za-z0-9._-]{1,64})|draft:(?:last|[A-Za-z0-9._-]{1,64})|web:(?:last|\d+)|probe:[A-Za-z0-9._-]{1,64})$/;
+const MAX_INLINE_STRUCTURED_BYTES = 256 * 1024;
+const MAX_INLINE_INPUT_BYTES = 256 * 1024;
 const MAX_DIRECT_READ_BYTES = 4 * 1024 * 1024;       // stream line-by-line / snapshot cap at 4 MB
 const SNAPSHOT_HALF_BYTES = 2 * 1024 * 1024 - 2048;  // 2 MB head + 2 MB tail when >4 MB (with headroom)
 const MAX_FTS_CONTENT_BYTES = 4 * 1024 * 1024 + 65_536; // bound FTS5 indexed text without re-slicing 4 MB snapshots
@@ -1830,6 +1836,8 @@ export class EvidenceStore {
   private promptSeq = 0;
   private toolSeq = 0;
   private webSeq = 0;
+  private shSeq = 0;
+  private draftSeq = 0;
   private hydrated = false;
   private readonly quotaBytes: number;
   private parentSessionId?: string;
@@ -1901,7 +1909,10 @@ export class EvidenceStore {
         failure_keys TEXT,
         secret_redacted INTEGER NOT NULL DEFAULT 0,
         turn INTEGER,
-        meta_json TEXT NOT NULL
+        meta_json TEXT NOT NULL,
+        input_text TEXT,
+        input_hash TEXT,
+        structured_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_frames_created ON frames(created_ms);
       CREATE INDEX IF NOT EXISTS idx_frames_cmd_family ON frames(cmd_family, cwd, created_ms);
@@ -1922,6 +1933,12 @@ export class EvidenceStore {
         tokenize='unicode61'
       );
     `);
+    // Additive migration for pre-v8 frames.sqlite databases
+    for (const colDef of ["input_text TEXT", "input_hash TEXT", "structured_json TEXT"]) {
+      try {
+        db.exec(`ALTER TABLE frames ADD COLUMN ${colDef}`);
+      } catch {}
+    }
     tryChmod600(this.dbPath);
     tryChmod600(`${this.dbPath}-wal`);
     tryChmod600(`${this.dbPath}-shm`);
@@ -2000,6 +2017,33 @@ export class EvidenceStore {
     } catch {
       return undefined;
     }
+  }
+
+  getMeta(key: string): string | undefined {
+    if (!key) return undefined;
+    try {
+      const db = this.ensureDb();
+      const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value?: string } | undefined;
+      return typeof row?.value === "string" ? row.value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setMeta(key: string, value: string): void {
+    if (!key) return;
+    try {
+      const db = this.ensureDb();
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, String(value));
+    } catch {}
+  }
+
+  deleteMeta(key: string): void {
+    if (!key) return;
+    try {
+      const db = this.ensureDb();
+      db.prepare("DELETE FROM meta WHERE key = ?").run(key);
+    } catch {}
   }
 
   /** Persist active-parent pointer files so Herdr/T3 child sessions (including worktrees) auto-mount this store read-only. */
@@ -2104,6 +2148,14 @@ export class EvidenceStore {
       const n = Number(meta.canonicalId.slice(4));
       if (Number.isFinite(n) && n > 0) this.webSeq = Math.max(this.webSeq, n);
     }
+    if (meta.canonicalId.startsWith("sh:")) {
+      const n = Number(meta.canonicalId.slice(3).replace(/^sh-/, ""));
+      if (Number.isFinite(n) && n > 0) this.shSeq = Math.max(this.shSeq, n);
+    }
+    if (meta.canonicalId.startsWith("draft:")) {
+      const n = Number(meta.canonicalId.slice(6).replace(/^call_/, ""));
+      if (Number.isFinite(n) && n > 0) this.draftSeq = Math.max(this.draftSeq, n);
+    }
     if (meta.kind === "subagent" && meta.slug) {
       this.slugCounts.set(meta.slug, Math.max(this.slugCounts.get(meta.slug) ?? 0, meta.runSeq ?? 0));
     }
@@ -2141,7 +2193,11 @@ export class EvidenceStore {
     return dst;
   }
 
-  private commitMeta(meta: FrameMeta, ftsContent?: string): void {
+  private commitMeta(
+    meta: FrameMeta,
+    ftsContent?: string,
+    extras?: { inputText?: string | null; inputHash?: string | null; structuredJson?: string | null },
+  ): void {
     this.ensureDir();
     const db = this.ensureDb();
     this.indexInMemory(meta);
@@ -2153,8 +2209,9 @@ export class EvidenceStore {
       INSERT OR REPLACE INTO frames (
         canonical_id, aliases, kind, trust, storage, blob_path, external_path, snapshot_path,
         format, bytes, lines, sha256, created_at, created_ms, tool, slug, run_seq, preview,
-        truncated, is_error, cmd_family, cwd, failure_keys, secret_redacted, turn, meta_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        truncated, is_error, cmd_family, cwd, failure_keys, secret_redacted, turn, meta_json,
+        input_text, input_hash, structured_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       meta.canonicalId,
       aliasesJson,
@@ -2182,6 +2239,9 @@ export class EvidenceStore {
       meta.secretRedacted ? 1 : 0,
       meta.turn ?? null,
       metaJson,
+      extras?.inputText ?? null,
+      extras?.inputHash ?? meta.inputHash ?? null,
+      extras?.structuredJson ?? null,
     );
 
     // Index strictly non-tombstone, redacted content in FTS5
@@ -2440,6 +2500,9 @@ export class EvidenceStore {
           cwd?: string;
           failureKeys?: string[];
           turn?: number;
+          inputText?: string;
+          inputHash?: string;
+          structuredJson?: unknown;
         },
     legacyOpts?: { tool?: string; text?: string; payload?: unknown; trust?: FrameTrust },
   ): FrameMeta {
@@ -2482,7 +2545,15 @@ export class EvidenceStore {
         runSeq = ++this.webSeq;
         canonicalId = `web:${runSeq}`;
         aliases = ["web:last", ...(input.tool ? [`last:${input.tool}`] : [])];
-      } else if (/^(?:cm:[A-Za-z0-9._-]{1,64}|web:\d+|probe:[A-Za-z0-9._-]{1,64})$/.test(exp)) {
+      } else if (exp === "sh:next") {
+        runSeq = ++this.shSeq;
+        canonicalId = `sh:${runSeq}`;
+        aliases = ["sh:last", ...(input.tool ? [`last:${input.tool}`] : [])];
+      } else if (exp === "draft:next") {
+        runSeq = ++this.draftSeq;
+        canonicalId = `draft:call_${runSeq}`;
+        aliases = ["draft:last"];
+      } else if (/^(?:cm:[A-Za-z0-9._-]{1,64}|sh:[A-Za-z0-9._-]{1,64}|draft:[A-Za-z0-9._-]{1,64}|web:\d+|probe:[A-Za-z0-9._-]{1,64})$/.test(exp)) {
         canonicalId = exp;
         if (exp.startsWith("web:")) {
           const n = Number(exp.slice(4));
@@ -2490,6 +2561,14 @@ export class EvidenceStore {
           aliases = ["web:last"];
         } else if (exp.startsWith("cm:")) {
           aliases = ["cm:last"];
+        } else if (exp.startsWith("sh:")) {
+          const n = Number(exp.slice(3).replace(/^sh-/, ""));
+          if (Number.isFinite(n) && n > 0) this.shSeq = Math.max(this.shSeq, n);
+          aliases = ["sh:last"];
+        } else if (exp.startsWith("draft:")) {
+          const n = Number(exp.slice(6).replace(/^call_/, ""));
+          if (Number.isFinite(n) && n > 0) this.draftSeq = Math.max(this.draftSeq, n);
+          aliases = ["draft:last"];
         } else if (exp.startsWith("probe:")) {
           aliases = ["probe:last"];
         }
@@ -2539,6 +2618,51 @@ export class EvidenceStore {
     const rawLabel = input.label ? stripAcpTags(String(input.label)) : undefined;
     const safeLabel = rawLabel ? redactSecretsText(rawLabel) : undefined;
     const labelRedacted = Boolean(rawLabel && safeLabel !== rawLabel);
+    const safeFileBaseForExtras = canonicalId.replace(/[^A-Za-z0-9_-]/g, "_");
+    let preparedInputText: string | null = null;
+    let preparedInputHash: string | undefined = typeof input.inputHash === "string" && input.inputHash.trim()
+      ? input.inputHash.trim().toUpperCase()
+      : undefined;
+    let preparedInputBlobPath: string | undefined;
+    if (typeof input.inputText === "string" && input.inputText.length > 0) {
+      const cleanIn = redactSecretsText(stripAcpTags(input.inputText));
+      if (!preparedInputHash) {
+        preparedInputHash = createHash("sha256").update(cleanIn, "utf8").digest("hex").slice(0, 8).toUpperCase();
+      }
+      if (Buffer.byteLength(cleanIn, "utf8") <= MAX_INLINE_INPUT_BYTES) {
+        preparedInputText = cleanIn;
+      } else {
+        preparedInputBlobPath = this.atomicWriteFile(`${safeFileBaseForExtras}.in.txt`, cleanIn, true);
+        preparedInputText = `${cleanIn.slice(0, 4096)}\n…[input stored in blob]`;
+      }
+    }
+    let preparedStructuredJson: string | null = null;
+    let preparedStructuredBlobPath: string | undefined;
+    if (input.structuredJson !== undefined) {
+      try {
+        const redactedStruct = redactSecretsValue(input.structuredJson);
+        const serialized = stripAcpTags(JSON.stringify(redactedStruct));
+        if (typeof serialized === "string" && serialized.length > 0) {
+          if (Buffer.byteLength(serialized, "utf8") <= MAX_INLINE_STRUCTURED_BYTES) {
+            preparedStructuredJson = serialized;
+          } else {
+            preparedStructuredBlobPath = this.atomicWriteFile(`${safeFileBaseForExtras}.struct.json`, serialized, true);
+          }
+        }
+      } catch {}
+    }
+    const hasStructuredJson = Boolean(preparedStructuredJson || preparedStructuredBlobPath);
+    const commitExtras = {
+      inputText: preparedInputText,
+      inputHash: preparedInputHash ?? null,
+      structuredJson: preparedStructuredJson,
+    };
+    const extraMetaFields = {
+      ...(preparedInputHash ? { inputHash: preparedInputHash } : {}),
+      ...(preparedInputBlobPath ? { inputBlobPath: preparedInputBlobPath } : {}),
+      ...(preparedStructuredBlobPath ? { structuredBlobPath: preparedStructuredBlobPath } : {}),
+      ...(hasStructuredJson ? { hasStructuredJson: true } : {}),
+    };
     const extSize = input.externalPath && existsSync(input.externalPath) ? statSync(input.externalPath).size : -1;
     if (input.externalPath && extSize >= 0 && (extSize > 0 || !input.payload)) {
       const origBytes = extSize;
@@ -2580,8 +2704,9 @@ export class EvidenceStore {
           ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
           ...(input.receipt ? { receipt: input.receipt } : {}),
           ...(input.kind === "evidence" ? { id: canonicalId } : {}),
+          ...extraMetaFields,
         };
-        this.commitMeta(meta, bounded.text);
+        this.commitMeta(meta, bounded.text, commitExtras);
         return meta;
       }
 
@@ -2625,8 +2750,9 @@ export class EvidenceStore {
         ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
         ...(input.receipt ? { receipt: input.receipt } : {}),
         ...(input.kind === "evidence" ? { id: canonicalId } : {}),
+        ...extraMetaFields,
       };
-      this.commitMeta(meta, bounded.text);
+      this.commitMeta(meta, bounded.text, commitExtras);
       return meta;
     }
 
@@ -2685,6 +2811,11 @@ export class EvidenceStore {
     }
 
     const blobPath = this.atomicWriteFile(filename, raw, false);
+    if (input.kind === "subagent" && slug) {
+      try {
+        this.atomicWriteFile(`sa-${slug}.md`, raw, false);
+      } catch {}
+    }
     const meta: FrameMeta = {
       canonicalId,
       aliases,
@@ -2719,8 +2850,9 @@ export class EvidenceStore {
       ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
       ...(input.receipt ? { receipt: input.receipt } : {}),
       ...(input.kind === "evidence" ? { id: canonicalId } : {}),
+      ...extraMetaFields,
     };
-    this.commitMeta(meta, raw);
+    this.commitMeta(meta, raw, commitExtras);
     return meta;
   }
 
@@ -3031,6 +3163,63 @@ export class EvidenceStore {
       return { id: meta.canonicalId, text: redactSecretsText(lines.slice(start - 1, end).join("\n")), meta };
     }
     return { id: meta.canonicalId, text: redactSecretsText(loaded.rawText), meta };
+  }
+
+  /** Retrieve the exact stored input source/prompt (`input_text`) for a frame (`cm:3.in`, `sh:2.in`, `sa:scout.in`, `draft:last.in`). */
+  getFrameInput(handle: string): { ok: true; id: string; text: string; hash?: string; meta: FrameMeta } | { ok: false; error: string } {
+    const resolved = this.resolveWithSource(handle);
+    if (!resolved) return { ok: false, error: `Unknown frame handle: ${handle}` };
+    const { meta, db: ancDb } = resolved;
+    if (meta.storage === "tombstone") {
+      return { ok: false, error: `Refused to read secret tombstone frame: ${meta.canonicalId}` };
+    }
+    if (meta.inputBlobPath && existsSync(meta.inputBlobPath)) {
+      try {
+        const raw = readFileSync(meta.inputBlobPath, "utf8");
+        return { ok: true, id: meta.canonicalId, text: redactSecretsText(raw), hash: meta.inputHash, meta };
+      } catch {}
+    }
+    try {
+      const db = ancDb ?? this.ensureDb();
+      const row = db.prepare("SELECT input_text, input_hash FROM frames WHERE canonical_id = ? LIMIT 1").get(meta.canonicalId) as { input_text?: string | null; input_hash?: string | null } | undefined;
+      if (typeof row?.input_text === "string") {
+        return { ok: true, id: meta.canonicalId, text: redactSecretsText(row.input_text), hash: row.input_hash ?? meta.inputHash, meta };
+      }
+    } catch {}
+    return { ok: false, error: `Frame ${meta.canonicalId} has no stored input_text` };
+  }
+
+  /** Retrieve the stored structured JSON payload (`structured_json` or parsed JSON blob) for a frame (`cm:last.json`, `draft:last`). */
+  getFrameStructured(handle: string): { ok: true; id: string; value: unknown; meta: FrameMeta } | { ok: false; error: string } {
+    const resolved = this.resolveWithSource(handle);
+    if (!resolved) return { ok: false, error: `Unknown frame handle: ${handle}` };
+    const { meta, db: ancDb } = resolved;
+    if (meta.storage === "tombstone") {
+      return { ok: false, error: `Refused to read secret tombstone frame: ${meta.canonicalId}` };
+    }
+    if (meta.structuredBlobPath && existsSync(meta.structuredBlobPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(meta.structuredBlobPath, "utf8"));
+        return { ok: true, id: meta.canonicalId, value: parsed, meta };
+      } catch {}
+    }
+    try {
+      const db = ancDb ?? this.ensureDb();
+      const row = db.prepare("SELECT structured_json FROM frames WHERE canonical_id = ? LIMIT 1").get(meta.canonicalId) as { structured_json?: string | null } | undefined;
+      if (typeof row?.structured_json === "string" && row.structured_json.length > 0) {
+        return { ok: true, id: meta.canonicalId, value: JSON.parse(row.structured_json), meta };
+      }
+    } catch {}
+    // Fall back to parsing the frame payload if it is valid JSON
+    try {
+      const loaded = this.readSmallFrameData(meta);
+      if (loaded.isJson) return { ok: true, id: meta.canonicalId, value: loaded.data, meta };
+      const trimmed = loaded.rawText.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        return { ok: true, id: meta.canonicalId, value: JSON.parse(trimmed), meta };
+      }
+    } catch {}
+    return { ok: false, error: `Frame ${meta.canonicalId} has no structured JSON payload` };
   }
 
   async slice(

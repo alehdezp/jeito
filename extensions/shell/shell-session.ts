@@ -10,6 +10,7 @@ import { StringDecoder } from "node:string_decoder";
 import { leanCtxEnv } from "./lean-ctx-runtime.mjs";
 import { readLogSlice, readFilteredLogSlice, FILTER_READ_TIMEOUT_MS, logViewDetails, limitLogViewLines, formatLogView, createOutputLineCounter, countOutputChunk, finishOutputLineCount, LEAN_AUTO_COMPACT_MAX_BYTES, shouldBypassLeanCtxForAuto, isMangledLeanOutput, extractFailureSummaryLines, readBoundedLogForFailureSummary, shouldBuildFailureSummary, readLastNonEmptyLine, preserveNodeTapSummary, herdrWorktreeMissingNodeModulesHint } from "./shell-output.mjs";
 import { commandTargetsCredentialFile, redactSecretsText } from "./secret-redactor.ts";
+import { applyCodemodePatchBody, parseLineRangeSpec } from "./codemode-patch.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
 
 const DEF_WAIT = 10;
@@ -51,7 +52,7 @@ const REDACT_PENDING_MAX_CHARS = 64 * 1024;
 const ANCHOR = fileURLToPath(new URL("./process-anchor.mjs", import.meta.url));
 const BASH = existsSync("/bin/bash") ? "/bin/bash" : "/usr/bin/bash";
 
-export type BashCallerPolicy = { insideCodemode?: boolean; onUpdate?: (result: any) => void; previewMaxBytes?: number; requestedMode?: "auto" | "lean" | "raw"; ignoredWaitSeconds?: number };
+export type BashCallerPolicy = { insideCodemode?: boolean; onUpdate?: (result: any) => void; previewMaxBytes?: number; requestedMode?: "auto" | "lean" | "raw"; ignoredWaitSeconds?: number; stdin?: string };
 export type NativeToolResult = { content: Array<{ type: string; [key: string]: any }>; [key: string]: any };
 export type NativeCallCollection = { calls?: any; usage?: any };
 type CodemodeJob = {
@@ -832,7 +833,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
     return { shellConfig, env, cwd,
       command: settings?.shellCommandPrefix ? `${settings.shellCommandPrefix}\n${command}` : command };
   }
-  start(body, raw, ctx, { onUpdate, requestedMode }: BashCallerPolicy = {}) {
+  start(body, raw, ctx, { onUpdate, requestedMode, stdin }: BashCallerPolicy = {}) {
     this.assertOpen();
     const execution = this.executionContext(body.body, ctx);
     const run = ++this.runN, path = join(this.root, `run-${run}.sh`), logPath = join(this.root, `run-${run}.log`), groupsPath = join(this.root, `run-${run}.groups`);
@@ -934,8 +935,14 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
       void this.reapFinishedGroups().then(() => this.scheduleReap());
     };
     try {
-      const proc = spawn(raw ? this.launcher : this.leanCtx.binary, raw ? [...execution.shellConfig.args, execution.command] : ["-c", execution.command], { cwd: execution.cwd, detached: true, env, stdio: ["ignore", "pipe", "pipe"] });
+      const hasStdin = typeof stdin === "string";
+      const useLauncher = raw || hasStdin;
+      const proc = spawn(useLauncher ? this.launcher : this.leanCtx.binary, useLauncher ? [...execution.shellConfig.args, execution.command] : ["-c", execution.command], { cwd: execution.cwd, detached: true, env, stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"] });
       job.proc = proc;
+      if (hasStdin && proc.stdin) {
+        proc.stdin.on("error", () => {});
+        proc.stdin.end(Buffer.from(stdin!, "utf8"));
+      }
       const makeAppend = (decoder?: StringDecoder) => (chunk: Buffer) => {
         if (!fdOpen || !job.captureComplete) return;
         try {
@@ -1274,7 +1281,8 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
     // honor the soft-wait window: return completed output if it finishes in time, or job-N running at expiry.
     const honorSoftWait = p.background === true && typeof p.wait === "number" && p.wait > 0;
     const effectiveBackground = Boolean(p.background) && !honorSoftWait;
-    const effectivePolicy: BashCallerPolicy = { ...policy, requestedMode };
+    const stdinPayload = typeof p.stdin === "string" ? p.stdin : policy.stdin;
+    const effectivePolicy: BashCallerPolicy = { ...policy, requestedMode, ...(typeof stdinPayload === "string" ? { stdin: stdinPayload } : {}) };
     const wait = p.wait ?? (policy.insideCodemode ? undefined : DEF_WAIT);
     const hasCommand = typeof p.command === "string", hasId = typeof p.id === "string", actions = Array.isArray(p.action) ? [...new Set(p.action)] : [];
     const wantsList = actions.includes("list");
@@ -1292,16 +1300,20 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       if (actions.some(a => a !== "run")) throw new Error("with command, only action:['run'] is accepted and it is optional");
       let effectiveCommand = String(p.command);
       let patchedFrom: string | undefined;
+      const lookupBody = (id: string) => {
+        if (id === "_last") {
+          const all = [...this.bodies.values()];
+          return all.length > 0 ? all[all.length - 1] : undefined;
+        }
+        return this.bodies.get(id);
+      };
       if (isBashPatchCommand(effectiveCommand)) {
-        const expanded = expandBashPatch(effectiveCommand, (id) => {
-          if (id === "_last") {
-            const all = [...this.bodies.values()];
-            return all.length > 0 ? all[all.length - 1] : undefined;
-          }
-          return this.bodies.get(id);
-        });
+        const expanded = expandBashPatch(effectiveCommand, lookupBody);
         effectiveCommand = expanded.expanded;
         patchedFrom = expanded.patchedFrom;
+      }
+      if (effectiveCommand.includes("@include")) {
+        effectiveCommand = expandBashIncludes(effectiveCommand, lookupBody);
       }
       const save = Boolean(patchedFrom) || effectiveCommand.replace(/\r\n?/g, "\n").trim().includes("\n");
       const effectiveCwd = resolveEffectiveCwd(p.cwd, ctx?.cwd);
@@ -1315,7 +1327,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       }
       return result;
     }
-    for (const field of ["background", "wait", "raw", "mode", "cwd"]) if (p[field] !== undefined && p[field] !== false && !actions.includes("run")) throw new Error(`${field} requires action:['run']; retry with action:['run'] if you meant to execute ${p.id}.`);
+    for (const field of ["background", "wait", "raw", "mode", "cwd", "stdin"]) if (p[field] !== undefined && p[field] !== false && !actions.includes("run")) throw new Error(`${field} requires action:['run']; retry with action:['run'] if you meant to execute ${p.id}.`);
     const cloneSpec = String(p.id).split(":");
     if (actions.includes("clone") !== (cloneSpec.length === 2)) throw new Error("clone requires id:'old:new' and action:['clone']");
     if (cloneSpec.length > 2) throw new Error("Invalid id; clone form is old:new");
@@ -1763,9 +1775,43 @@ function formatSavedBodyReceipt(body: any, verb: string, result: any): string {
   }
   return header;
 }
-const BASH_PATCH_DIRECTIVE_RE = /^[ \t]*#[ \t]*@patch(?:[ \t]+(_last|last|sh-[A-Za-z0-9_.-]+))?[ \t]*(?:\r?\n|$)/;
+const BASH_PATCH_DIRECTIVE_RE = /^[ \t]*#[ \t]*@patch(?:[ \t]+(_last|last|sh-[A-Za-z0-9_.-]+))?(?:[ \t]*:(\d+(?:(?:\.\.|-)\d+)?(?:,\d+(?:(?:\.\.|-)\d+)?)*))?[ \t]*(?:\r?\n|$)/;
+const BASH_INCLUDE_LINE_RE = /^[ \t]*#[ \t]*@include[ \t]+(_last|last|sh-[A-Za-z0-9_.-]+)(?::(\d+(?:(?:\.\.|-)\d+)?(?:,\d+(?:(?:\.\.|-)\d+)?)*))?[ \t]*$/;
 function isBashPatchCommand(command: string): boolean {
   return BASH_PATCH_DIRECTIVE_RE.test(String(command ?? ""));
+}
+function expandBashIncludes(
+  command: string,
+  getBody: (id: string) => { id: string; body: string } | undefined,
+): string {
+  const lines = String(command ?? "").split(/\r?\n/);
+  let changed = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    const m = BASH_INCLUDE_LINE_RE.exec(line);
+    if (!m) {
+      out.push(line);
+      continue;
+    }
+    const rawRef = m[1]!;
+    const refId = rawRef === "last" ? "_last" : rawRef;
+    const rangeSpec = m[2];
+    const target = getBody(refId);
+    if (!target) throw new Error(`Unknown bash script ${refId} in # @include directive`);
+    const targetLines = splitBody(target.body);
+    if (rangeSpec) {
+      const spans = parseLineRangeSpec(rangeSpec, targetLines.length, target.id);
+      for (const span of spans) {
+        for (let i = span.start; i <= span.end; i++) {
+          out.push(targetLines[i - 1]!);
+        }
+      }
+    } else {
+      out.push(...targetLines);
+    }
+    changed = true;
+  }
+  return changed ? out.join("\n") : command;
 }
 function expandBashPatch(
   command: string,
@@ -1775,76 +1821,14 @@ function expandBashPatch(
   if (!match) throw new Error("Invalid bash patch directive");
   const rawRef = match[1];
   const refId = !rawRef || rawRef === "last" ? "_last" : rawRef;
+  const rangeSpec = match[2];
   const target = getBody(refId);
   if (!target) throw new Error(`Unknown bash script ${refId}; run bash({ action: ["list"] }) to inspect saved scripts.`);
-  const origLines = splitBody(target.body);
-  const patchLines = command.slice(match[0].length).split(/\r?\n/);
-
-  // Parse one or more -OLD / +NEW blocks (with optional REPLACE MATCH: header)
-  let resultLines = [...origLines];
-  let i = 0;
-  let applied = 0;
-  while (i < patchLines.length) {
-    const line = patchLines[i]!;
-    if (line.trim() === "" || /^[ \t]*REPLACE[ \t]+MATCH[ \t]*:[ \t]*$/i.test(line)) {
-      i++;
-      continue;
-    }
-    if (line.startsWith("-") || line.startsWith("+")) {
-      const oldRows: string[] = [];
-      const newRows: string[] = [];
-      while (i < patchLines.length && patchLines[i]!.startsWith("-")) {
-        oldRows.push(patchLines[i]!.slice(1));
-        i++;
-      }
-      while (i < patchLines.length) {
-        if (patchLines[i]!.startsWith("+")) {
-          newRows.push(patchLines[i]!.slice(1));
-          i++;
-          continue;
-        }
-        if (patchLines[i]!.trim() === "") {
-          let j = i;
-          while (j < patchLines.length && patchLines[j]!.trim() === "") j++;
-          if (j < patchLines.length && patchLines[j]!.startsWith("+")) {
-            while (i < j) {
-              newRows.push("");
-              i++;
-            }
-            continue;
-          }
-        }
-        break;
-      }
-      if (oldRows.length === 0) {
-        throw new Error(`Patch to ${target.id} requires at least one -OLD line before +NEW lines`);
-      }
-      const matches: number[] = [];
-      for (let start = 0; start <= resultLines.length - oldRows.length; start++) {
-        let ok = true;
-        for (let k = 0; k < oldRows.length; k++) {
-          if (resultLines[start + k] !== oldRows[k]) { ok = false; break; }
-        }
-        if (ok) matches.push(start);
-      }
-      if (matches.length === 0) {
-        const excerpt = resultLines.slice(0, 11).map((l, idx) => `${idx + 1}: ${l}`).join("\n");
-        throw new Error(`Patch to ${target.id} could not match -OLD block starting with: ${JSON.stringify(oldRows[0])}\n[${target.id}]\n${excerpt}`);
-      }
-      if (matches.length > 1) {
-        const from = Math.max(0, matches[0]! - 5);
-        const to = Math.min(resultLines.length, matches[0]! + 6);
-        const excerpt = resultLines.slice(from, to).map((l, idx) => `${from + idx + 1}: ${l}`).join("\n");
-        throw new Error(`Patch to ${target.id} matched ${matches.length} locations; add more surrounding -OLD context lines\n[${target.id}]\n${excerpt}`);
-      }
-      resultLines.splice(matches[0]!, oldRows.length, ...newRows);
-      applied++;
-      continue;
-    }
-    throw new Error(`Unexpected patch line for ${target.id}: ${JSON.stringify(line)}. Use -OLD and +NEW rows.`);
+  const patchBody = command.slice(match[0].length);
+  if (!patchBody.trim()) {
+    throw new Error(`Patch to ${target.id} contained no hunks`);
   }
-  if (applied === 0) throw new Error(`Patch to ${target.id} contained no -OLD/+NEW hunks`);
-  const expanded = resultLines.join("\n").trim();
+  const expanded = applyCodemodePatchBody(target.id, splitBody(target.body).join("\n"), patchBody, rangeSpec).trim();
   if (!expanded) throw new Error(`Patch to ${target.id} left an empty script`);
   return { expanded, patchedFrom: target.id };
 }

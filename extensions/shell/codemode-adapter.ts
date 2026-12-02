@@ -10,7 +10,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
-import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodePatch, stripOuterFence } from "./codemode-patch.ts";
+import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, extractCodemodeOptions, stripOuterFence, validatePatchedJsTsSyntax } from "./codemode-patch.ts";
+import { V8ReplClient } from "./v8-repl-client.ts";
+import { createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { normalizeCodemodeArgs, normalizeEditArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import { evaluateProbe, loadSavedProbes, removeContinuousProbe, runSavedProbes, saveContinuousProbe } from "./codemode-resilient-loader.ts";
@@ -2788,8 +2790,8 @@ export function registerShellBridgeOps(options: {
   return { libStore };
 }
 
-const INTERPRETERS = new Set(["quickjs", "node", "python3"]);
-type CodemodeInterpreter = "quickjs" | "node" | "python3";
+const INTERPRETERS = new Set(["quickjs", "node", "python3", "v8"]);
+type CodemodeInterpreter = "quickjs" | "node" | "python3" | "v8";
 
 const continuationInstructions = "Shell continuation: the foreground wait is 60 seconds. Unfinished scripts continue as session-local jobs; this wait never stops execution. " +
   "For an immediate job receipt, put // @background on the first line of raw JavaScript/TypeScript, or set background:true in JSON arguments. Shell removes only that directive; optional native // @options follows it (internal QuickJS max_output_tokens defaults to 64000; ACP-safe structural Evidence cap is <=10,500 tokens (~42,000 bytes)). " +
@@ -3709,12 +3711,16 @@ function splitShellOptions(params: any): {
   action?: CodemodeAction[];
   cwd?: string;
   resume?: boolean;
+  timeoutMs?: number;
   nativeParams: any;
 } {
   if (params.background !== undefined && typeof params.background !== "boolean") throw new Error("background must be a boolean");
   if (params.resume !== undefined && typeof params.resume !== "boolean") throw new Error("resume must be a boolean");
+  if (params.timeoutMs !== undefined && (typeof params.timeoutMs !== "number" || !Number.isFinite(params.timeoutMs) || params.timeoutMs <= 0)) {
+    throw new Error("timeoutMs must be a positive number");
+  }
   if (params.interpreter !== undefined && (typeof params.interpreter !== "string" || !INTERPRETERS.has(params.interpreter))) {
-    throw new Error(`interpreter must be one of "quickjs", "node", or "python3"`);
+    throw new Error(`interpreter must be one of "v8", "quickjs", "node", or "python3"`);
   }
   if (params.data !== undefined && (params.data === null || typeof params.data !== "object" || Array.isArray(params.data))) {
     throw new Error("data must be a plain object");
@@ -3739,11 +3745,11 @@ function splitShellOptions(params: any): {
   }
   const cleanId = typeof params.id === "string" ? params.id.trim() : undefined;
   const cleanCwd = typeof params.cwd === "string" ? params.cwd.trim() : undefined;
-  const { background, interpreter, data, id: _id, action: _action, cwd: _cwd, resume, ...nativeParams } = params;
+  const { background, interpreter, data, id: _id, action: _action, cwd: _cwd, resume, timeoutMs, ...nativeParams } = params;
   const directive = typeof nativeParams.code === "string" ? BACKGROUND_DIRECTIVE.exec(nativeParams.code) : null;
-  if (!directive) return { background, interpreter, data, id: cleanId, action, cwd: cleanCwd, resume, nativeParams };
+  if (!directive) return { background, interpreter, data, id: cleanId, action, cwd: cleanCwd, resume, timeoutMs, nativeParams };
   if (background === false) throw new Error("Contradictory background:false and // @background; select one background policy");
-  return { background: true, interpreter, data, id: cleanId, action, cwd: cleanCwd, resume, nativeParams: { ...nativeParams, code: nativeParams.code.slice(directive[0].length) } };
+  return { background: true, interpreter, data, id: cleanId, action, cwd: cleanCwd, resume, timeoutMs, nativeParams: { ...nativeParams, code: nativeParams.code.slice(directive[0].length) } };
 }
 
 function validateWorkbenchOptions(opts: {
@@ -3894,6 +3900,9 @@ function attachCellMetadata(
         aliases: ["cm:last", "last:codemode"],
         trust: "tool",
         payload: rawOut || "(no output)",
+        ...(typeof userCode === "string" ? { inputText: userCode } : {}),
+        ...(cellHash ? { inputHash: cellHash } : {}),
+        ...(result.structuredContent !== undefined ? { structuredJson: result.structuredContent } : {}),
       });
     } catch {}
   }
@@ -4202,19 +4211,23 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
   cwd?: string;
   inheritedCwd?: string;
   resume?: boolean;
+  timeoutMs?: number;
   nativeParams: any;
   wasPatched: boolean;
+  patchTargetId?: string;
 } {
   const normalized = normalizeCodemodeArgs(params) as any;
   const stripped = typeof normalized?.code === "string" ? { ...normalized, code: stripOuterFence(normalized.code) } : normalized;
-  const { background, interpreter, data, id, action, cwd, resume, nativeParams } = splitShellOptions(stripped);
+  const { background, interpreter, data, id, action, cwd, resume, timeoutMs, nativeParams } = splitShellOptions(stripped);
   if (typeof nativeParams.code !== "string") {
-    return { background, interpreter, data, id, action, cwd, resume, nativeParams, wasPatched: false };
+    return { background, interpreter, data, id, action, cwd, resume, timeoutMs, nativeParams, wasPatched: false };
   }
   const patchTargetId = codemodePatchCellId(nativeParams.code);
   const wasPatched = patchTargetId !== null;
   const targetRecord = patchTargetId ? lookupCellRecord(patchTargetId, cellStore, session) : undefined;
-  const merged = expandCodemodePatch(nativeParams.code, (cellId: string) => lookupCellRecord(cellId, cellStore, session)?.code);
+  const lookupCode = (cellId: string) => lookupCellRecord(cellId, cellStore, session)?.code;
+  const patched = expandCodemodePatch(nativeParams.code, lookupCode);
+  const merged = expandCodemodeIncludes(patched, lookupCode);
   return merged === nativeParams.code
     ? {
       background,
@@ -4226,8 +4239,10 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
       cwd,
       inheritedCwd: targetRecord?.cwd,
       resume,
+      timeoutMs,
       nativeParams,
       wasPatched,
+      ...(patchTargetId ? { patchTargetId } : {}),
     }
     : {
       background,
@@ -4239,8 +4254,10 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
       cwd,
       inheritedCwd: targetRecord?.cwd,
       resume,
+      timeoutMs,
       nativeParams: { ...nativeParams, code: merged },
       wasPatched,
+      ...(patchTargetId ? { patchTargetId } : {}),
     };
 }
 
@@ -4438,6 +4455,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   sessionKey?: string;
   capabilityLedger?: CapabilityLedger;
   getRegisteredTools?: () => unknown;
+  defaultInterpreter?: CodemodeInterpreter;
+  getReplClient?: (ctx?: any) => V8ReplClient;
 } = {}): any {
   if (native?.name !== "codemode" || typeof native.execute !== "function" || native.parameters?.type !== "object" || native.parameters?.properties?.code?.type !== "string") {
     throw new Error("Installed native codemode definition is incompatible with the Shell adapter; keep the predecessor and verify the SDK contract");
@@ -4447,6 +4466,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   const fallbackSessionKey = options.sessionKey || `cm_${randomUUID().slice(0, 10)}`;
   const capabilityLedger = options.capabilityLedger ?? new CapabilityLedger();
   let lastCellStore: CodemodeCellStore | undefined;
+  let ownReplClient: V8ReplClient | undefined;
+  registerUserLibDispatcher(() => getSharedLibStore());
   const activeQuickJsRuns = new Map<string, { cellId: string; sharedStore: CodemodeSharedStore; hasCaptured: boolean; flushedNbVars?: Record<string, unknown> }>();
   let latestQuickJsRun: { cellId: string; sharedStore: CodemodeSharedStore; hasCaptured: boolean; flushedNbVars?: Record<string, unknown> } | undefined;
 
@@ -4497,8 +4518,12 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       },
       interpreter: {
         type: "string",
-        enum: ["quickjs", "node", "python3"],
-        description: "Execution runtime: quickjs (default, sandboxed with 1:1 stripped TS, tools/fs/graph/git/s1/spill/lib/code/docs/verify/tx/models), node (native Node 24 with `--import` ambient globals tools/read/grep/refs/s1/spill/store/load over Unix socket in `ctx.cwd`), or python3 (`builtins.jeito` / `import jeito`). Output is bounded to <=10,500 tokens (~42,000 bytes) with structural Evidence packing.",
+        enum: ["v8", "quickjs", "node", "python3"],
+        description: "Execution runtime: v8 (persistent Node 24 V8 replMode:true worker with live heap, resilient .tsx/.css/tsconfig loader, probe.*/verify.*/tx.*/frames.*/spill.*/ego.*/s1.*/Pipe, ShapeDigest v2), node (Node 24), quickjs (sandboxed QuickJS), or python3 (`builtins.jeito` / `import jeito`). Output is bounded to <=10,500 tokens (~42,000 bytes) with structural Evidence packing.",
+      },
+      timeoutMs: {
+        type: "number",
+        description: "Optional execution timeout override in milliseconds (overrides // @options timeout_ms when running or re-running a saved cell).",
       },
       data: {
         type: "object",
@@ -4529,7 +4554,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     prepareArguments(args: any) {
       if (!args || typeof args !== "object") return native.prepareArguments ? native.prepareArguments(args) : args;
       const cellStore = resolveCellStore();
-      const { background, interpreter, data, id: cellIdArg, action, cwd, resume, nativeParams: nativeArgs } = prepareShellSource(args, session, cellStore);
+      const { background, interpreter, data, id: cellIdArg, action, cwd, resume, timeoutMs, nativeParams: nativeArgs } = prepareShellSource(args, session, cellStore);
       const hasCode = typeof nativeArgs.code === "string";
       if (!hasCode && (cellIdArg !== undefined || action !== undefined)) {
         validateWorkbenchOptions({ hasCode: false, id: cellIdArg, action, background });
@@ -4542,6 +4567,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           ...(data !== undefined ? { data } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
           ...(resume !== undefined ? { resume } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         };
       }
       const prepared = native.prepareArguments ? native.prepareArguments(nativeArgs) : nativeArgs;
@@ -4554,6 +4580,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         ...(data !== undefined ? { data } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
         ...(resume !== undefined ? { resume } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
     },
     prepareLoadout(loadout: any) {
@@ -4578,7 +4605,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     async execute(id: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
       const startedAt = Date.now();
       const cellStore = resolveCellStore(ctx);
-      const { background, interpreter, inheritedInterpreter, data, id: cellIdArg, action, cwd, inheritedCwd, resume, nativeParams, wasPatched } = prepareShellSource(params ?? {}, session, cellStore);
+      const { background, interpreter, inheritedInterpreter, data, id: cellIdArg, action, cwd, inheritedCwd, resume, timeoutMs, nativeParams, wasPatched, patchTargetId } = prepareShellSource(params ?? {}, session, cellStore);
       const hasCode = typeof nativeParams.code === "string";
       const { effectiveActions, cloneSpec } = validateWorkbenchOptions({ hasCode, id: cellIdArg, action, background });
       // Non-executing workbench actions: list, show, clone (without run)
@@ -4605,7 +4632,10 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       let existingCellId: string | undefined;
       let clonedFrom: string | undefined;
       let userCode: any = nativeParams.code;
-      let effectiveInterpreter: CodemodeInterpreter = interpreter ?? inheritedInterpreter ?? "quickjs";
+      let effectiveInterpreter: CodemodeInterpreter = interpreter ?? inheritedInterpreter ?? options.defaultInterpreter ?? "quickjs";
+      if (options.defaultInterpreter === "v8" && effectiveInterpreter === "node" && !background) {
+        effectiveInterpreter = "v8";
+      }
       let effectiveRawCwd: string | undefined = cwd ?? inheritedCwd;
       let execNativeParams = nativeParams;
 
@@ -4665,6 +4695,13 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       const replayJournal = resolveReplayJournal(ctx);
       const libStore = getSharedLibStore();
       const helperCtx = { ...(ctx && typeof ctx === "object" ? ctx : {}), cwd: resolvedEffectiveCwd, codemodeStateDir: sharedStore.dir };
+      const parsedOptions = typeof userCode === "string" ? extractCodemodeOptions(userCode) : {};
+      const effectiveTimeoutMs = timeoutMs ?? parsedOptions.timeoutMs ?? (options.foregroundWaitSeconds ?? CODEMODE_FOREGROUND_WAIT_SECONDS) * 1000;
+
+      // Pre-exec JS/TS syntax gate for patched cells: leaves original cm-N uncorrupted and returns ±5L culprit window!
+      if (wasPatched && typeof userCode === "string" && effectiveInterpreter !== "python3") {
+        validatePatchedJsTsSyntax(userCode, patchTargetId ?? "cm-cell");
+      }
 
       // Unified <1ms AST pre-compile for JS/TS cells (QuickJS & Node 24)
       let precompiledCode: string | undefined;
@@ -5158,6 +5195,74 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         return res;
       };
 
+      if (effectiveInterpreter === "v8" && !background) {
+        const rootId = typeof ctx?.toolCallId === "string" && ctx.toolCallId ? ctx.toolCallId : id;
+        const execCtx = buildCodemodeExecContext(ctx ?? {}, {
+          cwdOverride,
+          rootId,
+          capabilityLedger,
+          session,
+          replay: replayController,
+          codemodeStateDir: sharedStore.dir,
+        });
+        ensureStoreBridgeOps();
+        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "v8", cwdOverride) : undefined);
+        activeReplayCellId = cellId;
+        const repl = options.getReplClient
+          ? options.getReplClient(ctx)
+          : (ownReplClient ??= new V8ReplClient({
+              cwd: resolvedEffectiveCwd,
+              sessionDir: sharedStore.dir,
+              defaultTimeoutMs: (options.foregroundWaitSeconds ?? CODEMODE_FOREGROUND_WAIT_SECONDS) * 1000,
+            }));
+        repl.setToolHandler(createV8ReplHostToolHandler({
+          execCtx,
+          cwd: resolvedEffectiveCwd,
+          signal,
+          resolveBridgeOp: (op) => resolveBridgeHandler(getCodemodeBridge(), op),
+          libStore,
+          capabilityLedger,
+          callKey: rootId,
+        }));
+        const codeToRun = typeof userCode === "string"
+          ? userCode.replace(/^[ \t]*\/\/ @options:[^\r\n]*(?:\r?\n|$)/, "")
+          : "";
+        const evalRes = await repl.eval(codeToRun, {
+          filename: cellId ? `${cellId}.ts` : "cell.ts",
+          cwd: resolvedEffectiveCwd,
+          timeoutMs: effectiveTimeoutMs,
+          data,
+          runId: cellId,
+        });
+        const formatted = formatV8ReplResult(evalRes, {
+          evidenceStore,
+          cellId,
+          wasPatched,
+          userCode: typeof userCode === "string" ? userCode : undefined,
+          clonedFrom,
+        });
+        attachCapabilityMetadata(formatted, capabilityLedger, rootId);
+        if (formatted.isError) {
+          return enrichCodemodeFailure(session, userCode, formatted, 0, cellId, {
+            cellStore,
+            evidenceStore,
+            interpreter: "v8",
+            cwd: cwdOverride,
+          });
+        }
+        if (cellId) cellStore.markOutcome(cellId, true);
+        if (evalRes.value !== undefined) {
+          sharedStore.persistReturnValue(cellId, evalRes.value);
+        }
+        const savedHelpers = persistExportedHelpers();
+        applyPostRunMetadata(formatted, cellId, savedHelpers);
+        return attachCellMetadata(formatted, cellId, wasPatched, evidenceStore, userCode);
+      }
+
+      if (effectiveInterpreter === "v8" && background) {
+        effectiveInterpreter = "node";
+      }
+
       if (effectiveInterpreter === "node" || effectiveInterpreter === "python3") {
         const dir = typeof session?.root === "string" && session.root ? session.root : tmpdir();
         const ext = effectiveInterpreter === "node" ? "mjs" : "py";
@@ -5571,7 +5676,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           } catch { return "all"; }
         }
       }
-      if (effectiveInput?.interpreter === "node" || effectiveInput?.interpreter === "python3") {
+      if (effectiveInput?.interpreter === "v8" || effectiveInput?.interpreter === "node" || effectiveInput?.interpreter === "python3" || (!effectiveInput?.interpreter && options.defaultInterpreter === "v8")) {
         const code = typeof effectiveBody === "string" ? effectiveBody : (typeof effectiveInput?.code === "string" ? effectiveInput.code : "");
         if (/\b(?:tools|jeito|s1|spill|frames|graph|docs|code|verify|tx|web|probe|ego|sessions|delta|intent)\b|(?<![.$\w])(?:read|grep|find|ls|refs|diff|docs_search|edit|write|lsp_validate|jobs)\s*\(/.test(code)) {
           return "all";
