@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { extname, relative, resolve } from "node:path";
 import { harnessEnvelope, nativeToolResult, referenceTokenCount } from "../core/harness-result.ts";
-import { callPiNav, graphQueryWithPiNav, graphSyncWithPiNav, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { callPiNav, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, type PiNavCaller } from "../core/pi-nav-native.ts";
 import { CODE_EDGE_EXTS, isTestLikePath } from "../core/edges-footer.ts";
 import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resolveNavigationScope, resultText } from "../core/navigation-clean.ts";
@@ -133,7 +133,7 @@ export function registerFindTool(
                 if (codeCandidates.length >= 2) break;
               }
               let repoFiles = 0;
-              if (codeCandidates.length > 0 && !isUnsafePreparationRoot(canonRoot)) {
+              if (codeCandidates.length > 0 && isSafeGraphSyncRoot(canonRoot)) {
                 const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 80, signal, callNative }).catch(() => undefined);
                 repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
                 if (repoFiles === 0 && !signal?.aborted) {

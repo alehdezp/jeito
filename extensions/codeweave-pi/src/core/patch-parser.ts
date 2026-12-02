@@ -243,7 +243,7 @@ function parsePatchSection(input: string): ParsedPatch {
           }
           continue;
         }
-        if (/^@@(?:\s.*@@)?\s*$/.test(trimmed)) {
+        if (!raw.startsWith(" ") && !raw.startsWith("\t") && !raw.startsWith("-") && !raw.startsWith("+") && /^@@(?:\s.*@@)?\s*$/.test(trimmed)) {
           if (pendingMatch.oldRows.length > 0 || pendingMatch.newRows.length > 0) {
             finishPendingMatch();
             const nextHunk: Extract<Hunk, { kind: "match_replace" }> = { kind: "match_replace", oldLines: [], body: [], line: sourceLine };

@@ -666,13 +666,13 @@ export function registerRefsTool(
           } catch {}
         }
         if (targetCanon) {
+          const proofRoot = resolveEffectiveProjectRoot(cwd, targetCanon);
           if (callersRes.symbol) {
-            sameFileCallers = findSameFileSymbolCallers(targetCanon, callersRes.symbol);
+            sameFileCallers = await findSameFileSymbolCallers(targetCanon, callersRes.symbol, { projectRoot: proofRoot, signal });
             if (sameFileCallers.length > 0) {
               callersRes = { ...callersRes, sameFileCallers };
             }
           }
-          const proofRoot = resolveEffectiveProjectRoot(cwd, targetCanon);
           negativeProof = await verifyZeroCallersWithCanary({
             target,
             canonicalPath: targetCanon,

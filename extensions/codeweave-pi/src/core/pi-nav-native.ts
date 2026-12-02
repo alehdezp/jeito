@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectProjectRoot, isUnsafePreparationRoot } from "./project-root.ts";
-import { projectNavigationGraphDbPath } from "./navigation-config.ts";
+import { isDangerousScanRoot, projectNavigationGraphDbPath } from "./navigation-config.ts";
 const MAINTENANCE_REVISION = "codeweave-pi.maintenance.1";
 const SEMANTIC_MODEL_DIRECTORY = "semantic-model";
 
@@ -1491,6 +1491,20 @@ function canonicalGraphRoot(root: string): string {
 }
 
 /**
+ * Single centralized safety gate for automatic `graph.sqlite` creation/sync:
+ * refuses unsafe roots (`/`/`~`/temp), dangerous scan roots (`/usr`, `~/Downloads`),
+ * any `node_modules` directory, and unmarked scratch folders with 0 project markers.
+ */
+export function isSafeGraphSyncRoot(root: string): boolean {
+  const canon = canonicalGraphRoot(root);
+  if (isUnsafePreparationRoot(canon)) return false;
+  if (isDangerousScanRoot(canon)) return false;
+  if (/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(canon)) return false;
+  if (detectProjectRoot(canon).markers.length === 0) return false;
+  return true;
+}
+
+/**
  * Trigger one non-blocking background `pi_nav_graph_sync` for a cold workspace so subsequent
  * queries (`refs`, `bridge`, `read` `[Connected]`, `grep` HITS) hit warm `graph.sqlite`.
  * Never blocks Turn 1 and never throws.
@@ -1498,7 +1512,7 @@ function canonicalGraphRoot(root: string): string {
 export function scheduleBackgroundGraphWarmup(root: string): void {
   if (process.env.PI_NAV_DISABLE_AUTO_GRAPH === "1") return;
   const canon = canonicalGraphRoot(root);
-  if (isUnsafePreparationRoot(canon)) return;
+  if (!isSafeGraphSyncRoot(canon)) return;
   const state = globalState();
   state.graphWarmupInFlight ??= new Map();
   state.graphWarmupAttempted ??= new Map();
@@ -1528,7 +1542,7 @@ export function scheduleBackgroundGraphWarmup(root: string): void {
 export function syncGraphPathsInBackground(root: string, paths: string[]): void {
   if (process.env.PI_NAV_DISABLE_AUTO_GRAPH === "1" || paths.length === 0) return;
   const canon = canonicalGraphRoot(root);
-  if (isUnsafePreparationRoot(canon)) return;
+  if (!isSafeGraphSyncRoot(canon)) return;
   if (!existsSync(projectNavigationGraphDbPath(canon))) return;
   const uniquePaths = [...new Set(paths.filter(Boolean))];
   if (uniquePaths.length === 0) return;

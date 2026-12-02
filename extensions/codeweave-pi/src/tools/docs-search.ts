@@ -827,7 +827,11 @@ interface DocsVaultNode {
   wikiAndRelLinks: string[];
 }
 
-const HIDDEN_DOC_SKIP_DIRS = new Set([".git", ".cache", ".pi", ".hg", ".svn", ".venv", ".next", ".nuxt", ".turbo", ".vite"]);
+const HIDDEN_DOC_SKIP_DIRS = new Set([
+  ".git", ".cache", ".pi", ".hg", ".svn", ".venv", ".next", ".nuxt", ".turbo", ".vite",
+  ".rustup", ".cargo", ".npm", ".pnpm-store", ".yarn", ".gradle",
+  ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".parcel-cache",
+]);
 
 function collectScopeDocPaths(
   docsRoot: string,
@@ -838,15 +842,18 @@ function collectScopeDocPaths(
   const out: string[] = [];
   const nonDocOut: string[] = [];
   const hiddenDocOut: string[] = [];
+  let hiddenScannedEntries = 0;
+  const MAX_HIDDEN_SCAN_ENTRIES = 1_500;
   let capped = false;
   const startDir = scopePrefix ? resolve(docsRoot, scopePrefix) : docsRoot;
   const walkHidden = (dir: string, depth: number) => {
-    if (depth > 6 || hiddenDocOut.length >= 200) return;
+    if (depth > 6 || hiddenDocOut.length >= 200 || hiddenScannedEntries >= MAX_HIDDEN_SCAN_ENTRIES) return;
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (hiddenDocOut.length >= 200) return;
+      if (hiddenDocOut.length >= 200 || hiddenScannedEntries >= MAX_HIDDEN_SCAN_ENTRIES) return;
+      hiddenScannedEntries++;
       const name = ent.name;
       if (ent.isDirectory()) {
         if (DOCS_NOISE_DIR_NAMES.has(name) || HIDDEN_DOC_SKIP_DIRS.has(name)) continue;

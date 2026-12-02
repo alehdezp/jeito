@@ -5,7 +5,7 @@ import { formatHeader, formatNumberedLines, intervalsFromLineNumbers } from "../
 import { computeTag, snapshots } from "../core/snapshot-store.ts";
 import { resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
 import { nativeSourceEvidence, nativeRecords } from "../core/pi-nav-evidence.ts";
-import { callPiNav, callAnalysisNavigation, graphQueryWithPiNav, graphSyncWithPiNav, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { callPiNav, callAnalysisNavigation, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
 import { canonicalProjectPath, detectNearestPackageRoot, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resultText } from "../core/navigation-clean.ts";
 import { renderGrepCall, renderGrepResult } from "../core/tui-render.ts";
@@ -1544,7 +1544,7 @@ export function registerGrepTool(
               }
               const probeFiles = [...defCandidates, ...fallbackCandidates].slice(0, 6);
               let cachedRepoFiles: number | undefined;
-              if (probeFiles.length > 0 && !isUnsafePreparationRoot(sourceRoot) && remainingBudget() > 60) {
+              if (probeFiles.length > 0 && isSafeGraphSyncRoot(sourceRoot) && remainingBudget() > 60) {
                 const st0 = await graphSyncWithPiNav({ root: sourceRoot, statusOnly: true, timeoutMs: 40, signal }).catch(() => undefined);
                 cachedRepoFiles = st0 && "files" in st0 && typeof st0.files === "number" ? st0.files : 0;
                 if (cachedRepoFiles === 0 && remainingBudget() > 250 && !signal?.aborted) {

@@ -40,7 +40,7 @@ import { enumerateNavigationCorpus, invalidateCorpusCache } from "./src/core/nav
 import { clearEdgesFooterShown, invalidateEdgesCache } from "./src/core/edges-footer.ts";
 import { preflightNavigationTarget } from "./src/core/navigation-preflight.ts";
 import { planNavigationScope } from "./src/core/scope-planner.ts";
-import { analysisSemanticModelDirectory, assertPiNavGrepAvailable, callPiNav, piNavArtifactPaths, resolvePiNavTarget, scheduleBackgroundGraphWarmup, syncGraphPathsInBackground } from "./src/core/pi-nav-native.ts";
+import { analysisSemanticModelDirectory, assertPiNavGrepAvailable, callPiNav, isSafeGraphSyncRoot, piNavArtifactPaths, resolvePiNavTarget, scheduleBackgroundGraphWarmup, syncGraphPathsInBackground } from "./src/core/pi-nav-native.ts";
 import { buildConnectedSlice } from "./src/core/connected-slice.ts";
 import { evaluateArchitecturalPromises, runDiffMutants, runDocsMatrix, runVerifyClaims, runVerifyCloseout } from "./src/core/epistemic-verify.ts";
 import { auditTestFiles, verifyFailBeforeFix } from "./src/core/test-slop-audit.ts";
@@ -1646,7 +1646,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     }
     // Non-blocking background graph warmup on code workspaces (>20 files, skipping home/`/`/dangerous roots)
     // so Turn-1 `find`/`grep` `[Graph]` hub cues & `refs` hit warm `graph.sqlite` on cold repos.
-    if (!setupSuppressed(event, ctx) && !isUnsafePreparationRoot(root) && !isDangerousScanRoot(root) && process.env.PI_NAV_DISABLE_AUTO_GRAPH !== "1") {
+    if (!setupSuppressed(event, ctx) && isSafeGraphSyncRoot(root) && process.env.PI_NAV_DISABLE_AUTO_GRAPH !== "1") {
       let count = 0;
       const skip = new Set([".git", "node_modules", "target", "dist", "build", ".next", ".venv", ".cache", ".pi", "vendor"]);
       const countQuick = (dir: string, depth: number) => {

@@ -350,10 +350,26 @@ export function transpileTsxSource(source: string, filePath: string): string {
   return result.outputText;
 }
 
+function transpileCtsToCommonJs(source: string, filePath: string): string {
+  const result = ts.transpileModule(source, {
+    fileName: filePath,
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+      allowSyntheticDefaultImports: true,
+      sourceMap: false,
+      verbatimModuleSyntax: false,
+    },
+  });
+  return result.outputText;
+}
+
 function fastTranspileSource(source: string, filePath: string): string {
   const ext = extname(filePath).toLowerCase();
   if (ext === ".js" || ext === ".mjs") return source;
-  if (ext === ".ts" || ext === ".mts" || ext === ".cts") {
+  if (ext === ".cts") return transpileCtsToCommonJs(source, filePath);
+  if (ext === ".ts" || ext === ".mts") {
     const stripFn = (nodeModule as any).stripTypeScriptTypes;
     if (typeof stripFn === "function") {
       try {
@@ -586,10 +602,7 @@ export function resilientLoadHook(
     )
   ) {
     const raw = readFileSync(filePath, "utf8");
-    const isPureCjsCts = ext === ".cts"
-      && /\b(?:module\.exports|exports\.|require\s*\()\b/.test(raw)
-      && !/^\s*(?:export|import)\b/m.test(raw);
-    const outFormat = isPureCjsCts ? "commonjs" : "module";
+    const outFormat = ext === ".cts" ? "commonjs" : "module";
     const cacheKey = `${filePath}:ts:${outFormat}`;
     const hit = transpileCache.get(cacheKey);
     if (hit && hit.raw === raw) return { format: outFormat, shortCircuit: true, source: hit.out };

@@ -20,7 +20,11 @@ import {
 import { runProbeTest } from "../extensions/shell/codemode-probe.ts";
 import { parsePatch } from "../extensions/codeweave-pi/src/core/patch-parser.ts";
 import { renderRead } from "../extensions/codeweave-pi/src/core/read-renderer.ts";
-import { graphSyncWithPiNav } from "../extensions/codeweave-pi/src/core/pi-nav-native.ts";
+import { graphSyncWithPiNav, isSafeGraphSyncRoot } from "../extensions/codeweave-pi/src/core/pi-nav-native.ts";
+import { findSameFileSymbolCallers } from "../extensions/codeweave-pi/src/core/graph-primitives.ts";
+import { projectNavigationGraphDbPath } from "../extensions/codeweave-pi/src/core/navigation-config.ts";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { registerEditTool } from "../extensions/codeweave-pi/src/tools/edit.ts";
 import { registerRefsTool } from "../extensions/codeweave-pi/src/tools/refs.ts";
 import { registerGrepTool } from "../extensions/codeweave-pi/src/tools/grep.ts";
@@ -1288,6 +1292,238 @@ test("100x-1.17 (Transcript Catch 3): refs same-file callers truth, bare @@ REPL
     assert.equal(rEditNoRun.ok, true);
     assert.ok(String(rEditNoRun.graduateHint ?? "").includes('probe.promote("cart-g2"'));
     assert.match(String(rEditNoRun.text ?? ""), /-> probe\.promote\("cart-g2", "<dest>"\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.18 (R2-1): space-prefixed ' @@' unified context line stays literal context and never splits REPLACE MATCH", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-1-"));
+  try {
+    const filePath = join(dir, "sample.txt");
+    writeFileSync(filePath, ["header", "@@", "old-value", "footer", ""].join("\n"));
+    const parsed = parsePatch([
+      "[sample.txt#12345678]",
+      "REPLACE MATCH:",
+      " header",
+      " @@",
+      "-old-value",
+      "+new-value",
+      " footer",
+    ].join("\n"));
+    assert.equal(parsed.failures.length, 0);
+    assert.equal(parsed.sections[0].hunks.length, 1, "space-prefixed ' @@' must NOT split hunk");
+    assert.deepEqual(parsed.sections[0].hunks[0].oldLines, ["header", "@@", "old-value", "footer"]);
+    assert.deepEqual(parsed.sections[0].hunks[0].body, ["header", "@@", "new-value", "footer"]);
+
+    const readRes = await renderRead({ cwd: dir, path: "sample.txt:full" });
+    const editTool = makeToolHost(registerEditTool);
+    const editRes = await editTool.execute("t-r2-1", {
+      cwd: dir,
+      input: [
+        `[sample.txt#${readRes.tag}]`,
+        "REPLACE MATCH:",
+        " header",
+        " @@",
+        "-old-value",
+        "+new-value",
+        " footer",
+      ].join("\n"),
+    }, undefined, undefined, { cwd: dir });
+    assert.equal(editRes.structuredContent.ok, true, `edit with literal ' @@' failed: ${JSON.stringify(editRes.structuredContent)}`);
+    assert.equal(readFileSync(filePath, "utf8"), "header\n@@\nnew-value\nfooter\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.19 (R2-2): isSafeGraphSyncRoot blocks /usr, ~/Downloads, node_modules/*, and unmarked scratch folders from auto-creating graph.sqlite", async () => {
+  const scratchDir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-2-scratch-"));
+  const markedDir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-2-marked-"));
+  try {
+    mkdirSync(join(markedDir, "node_modules/some-pkg"), { recursive: true });
+    writeFileSync(join(markedDir, "package.json"), JSON.stringify({ name: "marked-ok" }));
+    writeFileSync(join(markedDir, "node_modules/some-pkg/package.json"), JSON.stringify({ name: "dep" }));
+
+    assert.equal(isSafeGraphSyncRoot("/usr"), false, "/usr must be refused");
+    assert.equal(isSafeGraphSyncRoot(join(homedir(), "Downloads")), false, "~/Downloads must be refused");
+    assert.equal(isSafeGraphSyncRoot(join(markedDir, "node_modules/some-pkg")), false, "node_modules/* must be refused");
+    assert.equal(isSafeGraphSyncRoot(scratchDir), false, "unmarked scratch dir must be refused");
+    assert.equal(isSafeGraphSyncRoot(markedDir), true, "marked workspace repo must be allowed");
+
+    // Unmarked >20-file scratch folder: Turn-1 find must NOT create graph.sqlite!
+    mkdirSync(join(scratchDir, "src"), { recursive: true });
+    writeFileSync(join(scratchDir, "src/hub.ts"), "export function scratchHub() { return 1; }\n");
+    for (let i = 1; i <= 24; i++) {
+      writeFileSync(join(scratchDir, `src/f${i}.ts`), `import { scratchHub } from "./hub.ts";\nexport const x${i} = scratchHub();\n`);
+    }
+    const dbPath = projectNavigationGraphDbPath(scratchDir);
+    const findTool = makeToolHost(registerFindTool);
+    await findTool.execute("t-r2-2-find", { pattern: "hub.ts", cwd: scratchDir }, undefined, undefined, { cwd: scratchDir });
+    assert.equal(existsSync(dbPath), false, `unmarked scratch dir must NOT auto-create graph.sqlite at ${dbPath}`);
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+    rmSync(markedDir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.20 (R2-3): docs_search skips toolchain/cache dot-dirs (.cargo/.npm/.pytest_cache/...) and bounds hidden Dirent scans", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-3-"));
+  try {
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    writeFileSync(join(dir, "docs/guide.md"), "# Guide\nMain handbook.\n");
+    for (const skipDir of [".rustup", ".cargo", ".npm", ".pnpm-store", ".yarn", ".gradle", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".parcel-cache"]) {
+      mkdirSync(join(dir, "docs", skipDir), { recursive: true });
+      writeFileSync(join(dir, "docs", skipDir, "README.md"), `# Ignored ${skipDir}\n`);
+    }
+    mkdirSync(join(dir, "docs/.mintlify"), { recursive: true });
+    writeFileSync(join(dir, "docs/.mintlify/AGENTS.md"), "# Real hidden doc\n");
+    // Large hidden noise directory (>1600 files) to verify hard Dirent scan cap stays bounded
+    mkdirSync(join(dir, "docs/.zzzz-bulk"), { recursive: true });
+    for (let i = 0; i < 1650; i++) {
+      writeFileSync(join(dir, "docs/.zzzz-bulk", `item_${String(i).padStart(4, "0")}.txt`), "x\n");
+    }
+
+    const docsTool = makeToolHost(registerDocsSearchTool);
+    const res = await docsTool.execute("t-r2-3", { query: "Guide", scope: "docs", cwd: dir }, undefined, undefined, { cwd: dir });
+    const hidden = res.structuredContent.corpus?.hiddenDocsSkipped;
+    assert.ok(hidden && hidden.count >= 1, `expected .mintlify/AGENTS.md in hiddenDocsSkipped, got: ${JSON.stringify(hidden)}`);
+    assert.ok(hidden.examples.some(p => p.endsWith(".mintlify/AGENTS.md")));
+    for (const skipDir of [".rustup", ".cargo", ".npm", ".pnpm-store", ".yarn", ".gradle", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".parcel-cache"]) {
+      assert.equal(hidden.examples.some(p => p.includes(`${skipDir}/`)), false, `${skipDir} must be excluded from hiddenDocsSkipped`);
+    }
+    assert.ok(hidden.count <= 200, `hiddenDocsSkipped must stay bounded, got ${hidden.count}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.21 (R2-4): unused multi-line TS methods, multi-line Python defs, Rust const/static/enum variants, and TS enum members report 0 same-file callers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-4-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "r2-4", type: "module" }));
+    writeFileSync(join(dir, "Cargo.toml"), '[package]\nname = "r2-4"\nversion = "0.1.0"\n');
+    writeFileSync(join(dir, "src/ts_unused.ts"), [
+      "export enum Color {",
+      "  UnusedCrimson = 1,",
+      "  ActiveBlue = 2,",
+      "}",
+      "export class Svc {",
+      "  public async unusedMultiLine(",
+      "    alpha: string,",
+      "    beta: number,",
+      "  ): Promise<string> {",
+      "    return `${alpha}:${beta}`;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/py_unused.py"), [
+      "def unused_py_fn(",
+      "    alpha: int,",
+      "    beta: int,",
+      ") -> int:",
+      "    # Recursive mention or inner reference inside own body must NOT count as external/same-file caller",
+      "    if alpha <= 0:",
+      "        return unused_py_fn(1, beta)",
+      "    return alpha + beta",
+      "",
+      "def other_fn() -> int:",
+      "    return 42",
+      "",
+    ].join("\n"));
+    writeFileSync(join(dir, "src/rs_unused.rs"), [
+      "pub const UNUSED_CONST: u32 = 99;",
+      "pub static UNUSED_STATIC: &str = \"idle\";",
+      "pub enum Kind {",
+      "    UnusedVariant,",
+      "    UsedVariant,",
+      "}",
+      "pub fn check() -> Kind { Kind::UsedVariant }",
+      "",
+    ].join("\n"));
+
+    await graphSyncWithPiNav({ root: dir, force: true });
+    const refsTool = makeToolHost(registerRefsTool);
+
+    for (const target of [
+      "src/ts_unused.ts::Svc.unusedMultiLine",
+      "src/ts_unused.ts::Color.UnusedCrimson",
+      "src/py_unused.py::unused_py_fn",
+      "src/rs_unused.rs::UNUSED_CONST",
+      "src/rs_unused.rs::UNUSED_STATIC",
+      "src/rs_unused.rs::Kind::UnusedVariant",
+    ]) {
+      const res = await refsTool.execute(`t-r2-4-${target}`, { target, cwd: dir }, undefined, undefined, { cwd: dir });
+      const sc = res.structuredContent;
+      assert.equal(sc.callers?.items?.length ?? 0, 0, `${target} should have 0 external callers`);
+      assert.equal(sc.callers?.sameFileCallers?.length ?? 0, 0, `${target} should have 0 same-file callers, got: ${JSON.stringify(sc.callers?.sameFileCallers)}`);
+      assert.equal(res.content[0].text.includes("Same-file callers"), false, `${target} must not emit false Same-file callers:\n${res.content[0].text}`);
+      if (!target.includes(".")) {
+        assert.match(res.content[0].text, /Callers: none.*\[verified: planted_canary\]/, `${target} should keep planted_canary zero-caller proof:\n${res.content[0].text}`);
+      }
+    }
+    // Also prove fallback scanner (no graph.sqlite on a cold unmarked dir) reports 0 for all 6 definitions!
+    const coldFallbackDir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-4-cold-"));
+    try {
+      writeFileSync(join(coldFallbackDir, "ts_unused.ts"), readFileSync(join(dir, "src/ts_unused.ts"), "utf8"));
+      writeFileSync(join(coldFallbackDir, "py_unused.py"), readFileSync(join(dir, "src/py_unused.py"), "utf8"));
+      writeFileSync(join(coldFallbackDir, "rs_unused.rs"), readFileSync(join(dir, "src/rs_unused.rs"), "utf8"));
+      for (const [file, sym] of [
+        ["ts_unused.ts", "Svc.unusedMultiLine"],
+        ["ts_unused.ts", "Color.UnusedCrimson"],
+        ["py_unused.py", "unused_py_fn"],
+        ["rs_unused.rs", "UNUSED_CONST"],
+        ["rs_unused.rs", "UNUSED_STATIC"],
+        ["rs_unused.rs", "Kind::UnusedVariant"],
+      ]) {
+        const hits = await findSameFileSymbolCallers(join(coldFallbackDir, file), sym, { projectRoot: coldFallbackDir });
+        assert.deepEqual(hits, [], `cold fallback findSameFileSymbolCallers(${file}::${sym}) must be [], got: ${JSON.stringify(hits)}`);
+      }
+    } finally {
+      rmSync(coldFallbackDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("100x-1.22 (R2-5): .cts compiles to CommonJS so default import, named import, require(), and __dirname all work in Node 24", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "piece-100x1-r2-5-cts-"));
+  try {
+    writeFileSync(join(dir, "mod.cts"), [
+      'const path = require("node:path");',
+      "export enum CtsKind { Alpha = 7, Beta = 11 }",
+      "export const baseDirName: string = path.basename(__dirname);",
+      "export function scale(n: number, k: CtsKind): number { return n * k; }",
+      "",
+    ].join("\n"));
+    const script = join(dir, "use-cts-cjs.mjs");
+    writeFileSync(script, prepareNodeSource([
+      'import pkg, { CtsKind, baseDirName, scale } from "./mod.cts";',
+      "console.log(JSON.stringify({",
+      "  namedKind: CtsKind.Alpha,",
+      "  defaultKind: pkg.CtsKind.Beta,",
+      "  scaled: scale(3, CtsKind.Alpha),",
+      "  hasBaseDir: typeof baseDirName === 'string' && baseDirName.includes('piece-100x1-r2-5-cts-'),",
+      "}));",
+    ].join("\n")));
+    const clientPath = writeNodeBridgeClient(dir);
+    const res = await runBridgedInterpreterProcess({
+      interpreter: "node",
+      runtimeBin: process.execPath,
+      scriptPath: script,
+      clientPath,
+      cwd: dir,
+      signal: new AbortController().signal,
+      socketPath: join(dir, "unused.sock"),
+      token: "tok",
+      storePath: join(dir, "store.json"),
+    });
+    assert.equal(res.exitCode, 0, `.cts CommonJS interop failed: ${res.output}`);
+    const parsed = JSON.parse(res.output.trim().split("\n").pop());
+    assert.deepEqual(parsed, { namedKind: 7, defaultKind: 11, scaled: 21, hasBaseDir: true });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

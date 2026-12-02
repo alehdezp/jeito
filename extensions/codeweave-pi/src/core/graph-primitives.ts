@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   areCompatibleCodeLanguages,
   CODE_EDGE_EXTS,
@@ -30,6 +31,7 @@ import {
   scheduleBackgroundGraphWarmup,
 } from "./pi-nav-native.ts";
 import { canonicalExistingPath, resolvePath } from "./path-resolve.ts";
+import { projectNavigationGraphDbPath } from "./navigation-config.ts";
 import { detectNearestPackageRoot, detectProjectRoot, isUnsafePreparationRoot } from "./project-root.ts";
 import { normalizeToLF, stripBom } from "./text-normalize.ts";
 import { blankOutStringsAndComments } from "./source-mask.ts";
@@ -79,11 +81,16 @@ export function graphCompletenessForPath(filePath: string): GraphCompleteness {
  * Scan same-file call/usage sites of `symbol` outside its own definition span (strings/comments/imports masked).
  * Used when external callers === 0 so `refs` never falsely reports `Callers: none` on a symbol with local callers.
  */
-export function findSameFileSymbolCallers(
+export async function findSameFileSymbolCallers(
   canonicalPath: string,
   symbol: string,
-  limit = 20,
-): Array<{ line: number; preview: string }> {
+  options?: { projectRoot?: string; signal?: AbortSignal; limit?: number } | number,
+): Promise<Array<{ line: number; preview: string }>> {
+  const limit = typeof options === "number" ? options : (options?.limit ?? 20);
+  const projectRoot = typeof options === "object" && options?.projectRoot
+    ? options.projectRoot
+    : detectProjectRoot(canonicalPath).root;
+  const signal = typeof options === "object" ? options?.signal : undefined;
   const leafSym = symbol.trim().split(/::|\./).pop()?.trim() ?? "";
   if (!leafSym || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(leafSym)) return [];
   let raw = "";
@@ -97,27 +104,98 @@ export function findSameFileSymbolCallers(
   const origLines = raw.split("\n");
   const maskedLines = blankOutStringsAndComments(raw, ext).split("\n");
   const esc = escapeRegExp(leafSym);
+  const defSpans: Array<[number, number]> = [];
+
+  // 1. Primary AST / graph.sqlite node spans (`start_line..end_line`) for exact definition & body masking
+  //    (covers functions, methods, classes, const/static, enum_variant, enum_member, etc.).
+  const relPath = relative(projectRoot, canonicalPath).replace(/\\/g, "/");
+  if (relPath && !relPath.startsWith("..") && !isAbsolute(relPath)) {
+    try {
+      const dbPath = projectNavigationGraphDbPath(projectRoot);
+      if (existsSync(dbPath)) {
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const stmt = db.prepare(
+            "SELECT start_line, end_line FROM nodes WHERE file_path = ? AND (qualified_name = ? OR name = ?)",
+          );
+          const rows = stmt.all(relPath, symbol.trim(), leafSym) as Array<{ start_line?: number; end_line?: number }>;
+          for (const row of rows) {
+            const s = Number(row.start_line ?? 0);
+            const e = Math.max(s, Number(row.end_line ?? s));
+            if (s >= 1) defSpans.push([s, e]);
+          }
+        } finally {
+          db.close();
+        }
+      }
+    } catch {}
+  }
+  if (defSpans.length === 0 && !signal?.aborted) {
+    try {
+      const outline = await callPiNav({
+        root: projectRoot,
+        operation: "pi_nav_outline",
+        args: { path: canonicalPath, mode: "blocks" },
+        timeoutMs: 300,
+        signal,
+      });
+      const blocks = (outline?.structured?.data as Record<string, unknown> | undefined)?.blocks;
+      if (Array.isArray(blocks)) {
+        const matchSym = (label: string): boolean => {
+          const norm = label.trim();
+          if (!norm) return false;
+          if (norm === symbol.trim() || norm === leafSym) return true;
+          return new RegExp(`(?:^|[\\s.:])${esc}(?:$|[\\s(<{:,=])`).test(norm);
+        };
+        for (const item of blocks) {
+          const rec = item as Record<string, unknown> | undefined;
+          if (typeof rec?.start === "number" && typeof rec?.end === "number" && typeof rec?.label === "string" && matchSym(rec.label)) {
+            defSpans.push([rec.start, Math.max(rec.start, rec.end)]);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Hardened fallback scanner for multi-line TS methods, multi-line Python def headers,
+  //    Rust const/static/enum variants, and TS enum members.
   const defRe = ext === ".py" || ext === ".pyi"
     ? new RegExp(`^\\s*(?:async\\s+)?(?:def|class)\\s+${esc}\\b`)
     : ext === ".rs"
-      ? new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:const\\s+)?(?:fn|struct|enum|trait|type)\\s+${esc}\\b`)
+      ? new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:(?:async\\s+)?(?:unsafe\\s+)?(?:const\\s+)?(?:fn|struct|enum|trait|type)|(?:const|static)(?:\\s+mut)?)\\s+${esc}\\b`)
       : ext === ".go"
         ? new RegExp(`^\\s*(?:func\\s*(?:\\([^)]*\\)\\s*)?${esc}\\b|type\\s+${esc}\\b)`)
         : new RegExp(
             `^\\s*(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:async\\s+)?(?:`
             + `(?:function\\s*\\*?|class|interface|type|enum)\\s+${esc}\\b`
             + `|(?:const|let|var)\\s+${esc}\\b\\s*(?::[^=]+)?=`
-            + `|(?:public|private|protected|static|readonly|override|async|get|set|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?::[^{;]+)?\\{`
+            + `|(?:(?:public|private|protected|static|readonly|override|async|get|set)\\s+)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`
             + `)`,
           );
-  const defSpans: Array<[number, number]> = [];
+  const tsMethodNonDefPrefixRe = /^\s*(?:return|await|yield|new|throw|if|while|for|switch|catch|case)\b/;
+  if (defSpans.length === 0) {
   for (let i = 0; i < maskedLines.length; i++) {
     if (!defRe.test(maskedLines[i]!)) continue;
+    if (JS_TS_EXTS.has(ext) && tsMethodNonDefPrefixRe.test(maskedLines[i]!)) continue;
     const startIdx = i;
     let endIdx = i;
     if (ext === ".py" || ext === ".pyi") {
       const baseIndent = maskedLines[i]!.match(/^(\s*)/)?.[1]?.length ?? 0;
-      for (let j = i + 1; j < maskedLines.length; j++) {
+      // Track paren/bracket depth across multi-line `def foo(\n  a: int,\n) -> int:` headers
+      // before applying indentation-based body termination.
+      let parenDepth = 0;
+      let headerEndIdx = i;
+      for (let j = i; j < maskedLines.length; j++) {
+        const line = maskedLines[j]!;
+        for (const ch of line) {
+          if (ch === "(" || ch === "[" || ch === "{") parenDepth++;
+          else if (ch === ")" || ch === "]" || ch === "}") parenDepth = Math.max(0, parenDepth - 1);
+        }
+        headerEndIdx = j;
+        if (parenDepth === 0 && line.trimEnd().endsWith(":")) break;
+      }
+      endIdx = headerEndIdx;
+      for (let j = headerEndIdx + 1; j < maskedLines.length; j++) {
         const t = maskedLines[j]!.trim();
         if (!t) continue;
         const ind = maskedLines[j]!.match(/^(\s*)/)?.[1]?.length ?? 0;
@@ -125,6 +203,28 @@ export function findSameFileSymbolCallers(
         endIdx = j;
       }
     } else {
+      // For JS/TS multi-line method signatures, confirm balanced `(...)` is followed by `{` (not a bare call statement).
+      if (
+        JS_TS_EXTS.has(ext)
+        && !/^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|enum|const|let|var)\b/.test(maskedLines[i]!)
+      ) {
+        let pDepth = 0;
+        let sawParen = false;
+        let looksLikeMethodDef = false;
+        for (let j = i; j < Math.min(maskedLines.length, i + 20); j++) {
+          const ln = maskedLines[j]!;
+          for (let k = 0; k < ln.length; k++) {
+            const ch = ln[k]!;
+            if (ch === "(") { pDepth++; sawParen = true; }
+            else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
+            else if (sawParen && pDepth === 0 && ch === "{") { looksLikeMethodDef = true; break; }
+            else if (sawParen && pDepth === 0 && ch === ";") { break; }
+          }
+          if (looksLikeMethodDef) break;
+          if (sawParen && pDepth === 0 && ln.includes(";")) break;
+        }
+        if (!looksLikeMethodDef) continue;
+      }
       let depth = 0;
       let sawOpen = false;
       for (let j = i; j < maskedLines.length; j++) {
@@ -141,6 +241,40 @@ export function findSameFileSymbolCallers(
     }
     defSpans.push([startIdx + 1, endIdx + 1]);
     i = Math.max(i, endIdx);
+  }
+  // Also mask enum variant / enum member declaration lines inside `enum { ... }` bodies (Rust & TS)
+  if (defSpans.length === 0 && (ext === ".rs" || JS_TS_EXTS.has(ext))) {
+    const enumHeaderRe = ext === ".rs"
+      ? /^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+[A-Za-z_][A-Za-z0-9_]*/
+      : /^\s*(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+[A-Za-z_$][A-Za-z0-9_$]*/;
+    const variantLineRe = new RegExp(`^\\s*(?:#\\[[^\\]]*\\]\\s*)*${esc}\\b\\s*(?:=|\\(|\\{|,|\\}|$)`);
+    for (let i = 0; i < maskedLines.length; i++) {
+      if (!enumHeaderRe.test(maskedLines[i]!)) continue;
+      let depth = 0;
+      let sawOpen = false;
+      for (let j = i; j < maskedLines.length; j++) {
+        const ln = maskedLines[j]!;
+        if (sawOpen && depth === 1 && variantLineRe.test(ln)) {
+          let vDepth = 0;
+          let vEnd = j;
+          for (let k = j; k < maskedLines.length; k++) {
+            for (const ch of maskedLines[k]!) {
+              if (ch === "{" || ch === "(") vDepth++;
+              else if (ch === "}" || ch === ")") vDepth = Math.max(0, vDepth - 1);
+            }
+            vEnd = k;
+            if (vDepth === 0) break;
+          }
+          defSpans.push([j + 1, vEnd + 1]);
+        }
+        for (const ch of ln) {
+          if (ch === "{") { depth++; sawOpen = true; }
+          else if (ch === "}") depth = Math.max(0, depth - 1);
+        }
+        if (sawOpen && depth === 0) { i = j; break; }
+      }
+    }
+  }
   }
   const inDefSpan = (lineNo: number) => defSpans.some(([s, e]) => lineNo >= s && lineNo <= e);
   const identRe = new RegExp(`\\b${esc}\\b`);
