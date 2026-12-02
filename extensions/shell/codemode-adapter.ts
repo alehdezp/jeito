@@ -357,7 +357,7 @@ async function executeProbeTestEnhanced(
       tmpPath = join(tmpdir(), `jeito-why-probe-${randomUUID().slice(0, 8)}.mjs`);
       writeFileSync(tmpPath, rewritten, { encoding: "utf8", mode: 0o600 });
       const usesNodeTest = /\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(rewritten);
-      cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-strip-types ${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
+      cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-transform-types ${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
     }
   }
   try {
@@ -2477,6 +2477,14 @@ export function registerShellBridgeOps(options: {
         });
         out.promoted = promoted;
       }
+      if (out.ok === true && !out.promoted) {
+        const promoteReminder = `-> probe.promote(${JSON.stringify(probeId)}, "<dest>")`;
+        if (typeof out.text === "string" && out.text.trim()) {
+          if (!out.text.includes("probe.promote(")) out.text = `${out.text}\n${promoteReminder}`;
+        } else {
+          out.text = [typeof out.output === "string" ? out.output.trim() : "", promoteReminder].filter(Boolean).join("\n");
+        }
+      }
       return out;
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -2507,7 +2515,7 @@ export function registerShellBridgeOps(options: {
           cwd: ro.cwd ?? updated.cwd,
         };
         const testRes = await executeProbeTestEnhanced(bridge, testArgs, ctx, signal);
-        return {
+        const editOut: any = {
           ...(testRes && typeof testRes === "object" ? testRes : { ok: Boolean(testRes) }),
           edited: true,
           probeId: updated.id,
@@ -2515,6 +2523,15 @@ export function registerShellBridgeOps(options: {
           lines: updated.code.split(/\r?\n/).length,
           bytes: Buffer.byteLength(updated.code, "utf8"),
         };
+        if (editOut.ok === true && !editOut.promoted) {
+          const promoteReminder = `-> probe.promote(${JSON.stringify(updated.id)}, "<dest>")`;
+          if (typeof editOut.text === "string" && editOut.text.trim()) {
+            if (!editOut.text.includes("probe.promote(")) editOut.text = `${editOut.text}\n${promoteReminder}`;
+          } else {
+            editOut.text = [typeof editOut.output === "string" ? editOut.output.trim() : "", promoteReminder].filter(Boolean).join("\n");
+          }
+        }
+        return editOut;
       }
       return {
         ok: true,
@@ -2925,7 +2942,7 @@ export const CODEMODE_PRELUDE =
   `if(!globalThis.web)globalThis.web={async search(query,opts={}){return await tools.web_search({query,...opts});},async fetch(urls,opts={}){return await tools.web_fetch({urls:Array.isArray(urls)?urls:[urls],...opts});}};` +
   // Fluent Thenable Pipe<T> & Zero-Ceremony Top-Level Verbs (read/grep/find/ls/refs/diff/sh/batch)
   `const _pMap=async(xs,fn,lim=8)=>{const arr=Array.from(xs??[]);if(!arr.length)return[];const out=new Array(arr.length);let next=0;const n=Math.min(lim,arr.length);await Promise.all(Array.from({length:n},async()=>{while(next<arr.length){const i=next++;out[i]=await fn(arr[i],i);}}));return out;};` +
-  `const _asArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==="object"){if(Array.isArray(v.matches))return v.matches;if(Array.isArray(v.items))return v.items;if(Array.isArray(v.entries))return v.entries;if(Array.isArray(v.files))return v.files;if(Array.isArray(v.commits))return v.commits;if(Array.isArray(v.results))return v.results;if(Array.isArray(v.hits))return v.hits;return[v];}return v===undefined||v===null?[]:[v];};` +
+  `const _asArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==="object"){if(Array.isArray(v.matches))return v.matches;if(Array.isArray(v.targets))return v.targets;if(Array.isArray(v.items))return v.items;if(Array.isArray(v.entries))return v.entries;if(Array.isArray(v.files))return v.files;if(Array.isArray(v.commits))return v.commits;if(Array.isArray(v.results))return v.results;if(Array.isArray(v.hits))return v.hits;return[v];}return v===undefined||v===null?[]:[v];};` +
   `const _kf=(k)=>typeof k==="function"?k:(x=>x&&typeof x==="object"?x[k]:undefined);` +
   `class _Pipe{constructor(p){this._p=Promise.resolve(p);}then(f,r){return this._p.then(f,r);}catch(r){return this._p.catch(r);}finally(f){return this._p.finally(f);}` +
   `filter(fn){return new _Pipe(this._p.then(v=>_asArr(v).filter(fn)));}` +
@@ -2943,7 +2960,7 @@ export const CODEMODE_PRELUDE =
   `const _pipe=(p)=>p instanceof _Pipe?p:new _Pipe(p);` +
   `const _wrapReadArr=(arr)=>{const a=(k,v)=>{try{Object.defineProperty(arr,k,{value:v,enumerable:false,configurable:true,writable:true});}catch{}};a("files",arr);a("ok",arr.every(f=>f?.ok!==false&&f?.status!=="error"));a("complete",arr.every(f=>f?.complete!==false));return arr;};` +
   `globalThis.read??=(target,opts)=>{if(Array.isArray(target))return _pipe(_pMap(target,p=>typeof p==="string"?tools.read({path:p,...(opts&&typeof opts==="object"?opts:{})}):tools.read({...p,...(opts&&typeof opts==="object"?opts:{})}),8).then(_wrapReadArr));if(target&&typeof target==="object")return _pipe(tools.read(opts&&typeof opts==="object"?{...target,...opts}:target));return _pipe(tools.read({path:String(target??""),...(opts&&typeof opts==="object"?opts:{})}));};` +
-  `globalThis.grep??=(pat,pathsOrOpts,extra)=>{let payload;if(pat instanceof RegExp){payload={pattern:pat.source,syntax:"regex",...(pat.flags.includes("i")?{case:"insensitive"}:{})};}else if(pat&&typeof pat==="object"){payload={...pat};}else{payload={pattern:String(pat??"")};}if(typeof pathsOrOpts==="string"||Array.isArray(pathsOrOpts))payload.paths=pathsOrOpts;else if(pathsOrOpts&&typeof pathsOrOpts==="object")Object.assign(payload,pathsOrOpts);if(extra&&typeof extra==="object")Object.assign(payload,extra);return _pipe(Promise.resolve().then(()=>tools.grep(payload)).then(r=>{const arr=Array.isArray(r?.matches)?[...r.matches]:[];const attach=(k,val)=>{try{Object.defineProperty(arr,k,{value:val,enumerable:false,configurable:true,writable:true});}catch{}};attach("matches",arr);attach("totalMatches",r?.totalMatches??arr.length);attach("complete",r?.complete??true);attach("textFilesComplete",r?.textFilesComplete??(r?.complete??true));if(r&&typeof r==="object"){for(const k of["ok","status","groups","cursor","partialReason","skipped","text","error"])if(k in r)attach(k,r[k]);}return arr;}));};` +
+  `globalThis.grep??=(pat,pathsOrOpts,extra)=>{let payload;if(pat instanceof RegExp){payload={pattern:pat.source,syntax:"regex",...(pat.flags.includes("i")?{case:"insensitive"}:{})};}else if(pat&&typeof pat==="object"){payload={...pat};}else{payload={pattern:String(pat??"")};}if(typeof pathsOrOpts==="string"||Array.isArray(pathsOrOpts))payload.paths=pathsOrOpts;else if(pathsOrOpts&&typeof pathsOrOpts==="object")Object.assign(payload,pathsOrOpts);if(extra&&typeof extra==="object")Object.assign(payload,extra);return _pipe(Promise.resolve().then(()=>tools.grep(payload)).then(r=>{const isRanked=r?.mode==="ranked"||((!Array.isArray(r?.matches)||r.matches.length===0)&&Array.isArray(r?.targets));const arr=isRanked?(Array.isArray(r?.targets)?[...r.targets]:[]):(Array.isArray(r?.matches)?[...r.matches]:[]);const attach=(k,val)=>{try{Object.defineProperty(arr,k,{value:val,enumerable:false,configurable:true,writable:true});}catch{}};attach("matches",isRanked?(Array.isArray(r?.matches)?[...r.matches]:[]):arr);attach("targets",isRanked?arr:(Array.isArray(r?.targets)?[...r.targets]:undefined));attach("mode",r?.mode??(isRanked?"ranked":"matches"));attach("totalMatches",r?.totalMatches??(Array.isArray(r?.matches)?r.matches.length:arr.length));attach("complete",r?.complete??true);attach("textFilesComplete",r?.textFilesComplete??(r?.complete??true));if(r&&typeof r==="object"){for(const k of["ok","status","syntax","connections","groups","conceptLeads","hubs","cursor","partialReason","skipped","text","error"])if(k in r)attach(k,r[k]);}if(isRanked){attach("toJSON",()=>{const out={...(r&&typeof r==="object"?r:{}),mode:r?.mode??"ranked",targets:Array.from(arr),complete:r?.complete??true};return out;});}return arr;}));};` +
   `globalThis.find??=(pat,scopeOrOpts)=>{const _fn=_getTool("find");const _call=(a)=>(_fn?_fn(a):_rt("nav.find",a)).then(_ae);if(pat&&typeof pat==="object"&&!Array.isArray(pat))return _pipe(_call(pat));const opt=typeof scopeOrOpts==="string"?{scope:scopeOrOpts}:(scopeOrOpts&&typeof scopeOrOpts==="object"?scopeOrOpts:{});return _pipe(_call(Array.isArray(pat)?{patterns:pat,...opt}:{pattern:String(pat??""),...opt}));};` +
   `globalThis.ls??=(p,opts)=>{const _fn=_getTool("ls");const _call=(a)=>(_fn?_fn(a):_rt("nav.ls",a)).then(_ae);return _pipe(p&&typeof p==="object"?_call(p):_call({...(p!==undefined?{path:String(p)}:{}),...(opts&&typeof opts==="object"?opts:{})}));};` +
   `globalThis.refs??=(t,opts)=>{const _fn=_getTool("refs");const _call=(a)=>_fn?_fn(a):_rt("nav.refs",a);return _pipe(t&&typeof t==="object"?_call(t):_call({target:String(t??""),...(opts&&typeof opts==="object"?opts:{})}));};` +
@@ -3000,7 +3017,11 @@ export function stripNodeTypeScript(code: string): string {
   try {
     return stripTypeScriptTypes(code, { mode: "strip" });
   } catch {
-    return code;
+    try {
+      return stripTypeScriptTypes(code, { mode: "transform" });
+    } catch {
+      return code;
+    }
   }
 }
 
@@ -4937,6 +4958,14 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               });
               out.promoted = promoted;
             }
+            if (out.ok === true && !out.promoted) {
+              const promoteReminder = `-> probe.promote(${JSON.stringify(probeId)}, "<dest>")`;
+              if (typeof out.text === "string" && out.text.trim()) {
+                if (!out.text.includes("probe.promote(")) out.text = `${out.text}\n${promoteReminder}`;
+              } else {
+                out.text = [typeof out.output === "string" ? out.output.trim() : "", promoteReminder].filter(Boolean).join("\n");
+              }
+            }
             return out;
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -4967,7 +4996,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 cwd: ro.cwd ?? updated.cwd,
               };
               const testRes = await executeProbeTestEnhanced(bridge, testArgs, callCtx, callSignal, resolvedEffectiveCwd);
-              return {
+              const editOut: any = {
                 ...(testRes && typeof testRes === "object" ? testRes : { ok: Boolean(testRes) }),
                 edited: true,
                 probeId: updated.id,
@@ -4975,6 +5004,15 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 lines: updated.code.split(/\r?\n/).length,
                 bytes: Buffer.byteLength(updated.code, "utf8"),
               };
+              if (editOut.ok === true && !editOut.promoted) {
+                const promoteReminder = `-> probe.promote(${JSON.stringify(updated.id)}, "<dest>")`;
+                if (typeof editOut.text === "string" && editOut.text.trim()) {
+                  if (!editOut.text.includes("probe.promote(")) editOut.text = `${editOut.text}\n${promoteReminder}`;
+                } else {
+                  editOut.text = [typeof editOut.output === "string" ? editOut.output.trim() : "", promoteReminder].filter(Boolean).join("\n");
+                }
+              }
+              return editOut;
             }
             return {
               ok: true,
@@ -5306,8 +5344,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         }
         const envPrefix = `${envParts.join(" ")} `;
         const command = effectiveInterpreter === "node"
-          ? `${envPrefix}${shellQuote(runtimeBin)} --no-warnings --experimental-strip-types --import ${shellQuote(clientPath!)} ${shellQuote(scriptPath)}`
-          : `${envPrefix}${shellQuote(runtimeBin)} ${shellQuote(scriptPath)}`;
+          ? `${envPrefix}${shellQuote(runtimeBin)} --no-warnings --experimental-transform-types --import ${shellQuote(clientPath!)} ${shellQuote(scriptPath)}`
+          : `${envPrefix}${shellQuote(runtimeBin)} ${pythonBridgeDir ? `${shellQuote(join(pythonBridgeDir, "_jeito_runner.py"))} ` : ""}${shellQuote(scriptPath)}`;
         let result: any;
         try {
           result = await session.executeBash(

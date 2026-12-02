@@ -255,18 +255,47 @@ fn compute_config_stamp(root: &Path) -> u64 {
         .collect();
     names.sort();
     for name in names {
-        let path = root.join(&name);
-        if let Ok(meta) = fs::metadata(&path) {
-            let secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos() as u64);
-            hash ^= secs ^ meta.len();
-            hash = hash.wrapping_mul(1_099_511_628_211);
+        hash_config_meta(&mut hash, &root.join(&name));
+    }
+    // Also hash direct workspace member manifests (bounded to 64 entries) so edits to sub-package
+    // `package.json` `"imports"`/`"exports"` or `tsconfig.json` invalidate the cached resolver.
+    let mut checked = 0usize;
+    for parent in ["packages", "apps", "extensions", "libs"] {
+        if checked >= 64 {
+            break;
+        }
+        let parent_dir = root.join(parent);
+        let Ok(sub_entries) = fs::read_dir(&parent_dir) else {
+            continue;
+        };
+        let mut sub_names: Vec<String> = sub_entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        sub_names.sort();
+        for sub in sub_names {
+            if checked >= 64 {
+                break;
+            }
+            checked += 1;
+            let sub_dir = parent_dir.join(&sub);
+            hash_config_meta(&mut hash, &sub_dir.join("package.json"));
+            hash_config_meta(&mut hash, &sub_dir.join("tsconfig.json"));
         }
     }
     hash
+}
+
+fn hash_config_meta(hash: &mut u64, path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        *hash ^= secs ^ meta.len();
+        *hash = hash.wrapping_mul(1_099_511_628_211);
+    }
 }
 
 fn rel_display(path: &Path, root: &Path) -> String {
@@ -377,8 +406,314 @@ fn resolve_specifier(
             SpecifierResolution::ExternalPackage(canonical)
         }
         Err(ResolveError::Builtin { .. }) => SpecifierResolution::Builtin,
-        Err(_) => SpecifierResolution::Unresolved,
+        Err(_) => {
+            if specifier.starts_with('#') {
+                if let Some(p) = resolve_package_subpath_import(from_file, specifier, canonical_root) {
+                    return SpecifierResolution::Workspace(p);
+                }
+            } else if !specifier.starts_with('.') && !specifier.starts_with('/') {
+                if let Some(p) = resolve_monorepo_workspace_package(specifier, canonical_root) {
+                    return SpecifierResolution::Workspace(p);
+                }
+            }
+            SpecifierResolution::Unresolved
+        }
     }
+}
+
+fn probe_workspace_ts_file(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    let check = |p: &Path| -> Option<PathBuf> {
+        if !p.is_file() {
+            return None;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| normalize_path(p));
+        let rel = canon.strip_prefix(canonical_root).ok()?;
+        if is_under_node_modules(rel) {
+            return None;
+        }
+        Some(probe_dist_to_src(&canon, canonical_root).unwrap_or(canon))
+    };
+    if let Some(hit) = check(candidate) {
+        return Some(hit);
+    }
+    let cand_str = candidate.to_string_lossy();
+    for (js_ext, ts_exts) in [
+        (".js", &[".ts", ".tsx", ".js", ".jsx"][..]),
+        (".mjs", &[".mts", ".mjs"][..]),
+        (".cjs", &[".cts", ".cjs"][..]),
+        (".jsx", &[".tsx", ".jsx"][..]),
+    ] {
+        if let Some(stem) = cand_str.strip_suffix(js_ext) {
+            for ext in ts_exts {
+                if let Some(hit) = check(&PathBuf::from(format!("{stem}{ext}"))) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    for ext in [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"] {
+        if let Some(hit) = check(&PathBuf::from(format!("{cand_str}{ext}"))) {
+            return Some(hit);
+        }
+    }
+    for idx in ["index.ts", "index.tsx", "index.mts", "index.cts", "index.js", "index.jsx", "index.mjs"] {
+        if let Some(hit) = check(&candidate.join(idx)) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn extract_condition_targets(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.clone());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                extract_condition_targets(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["typescript", "source", "development", "types", "import", "node", "default"] {
+                if let Some(v) = map.get(key) {
+                    extract_condition_targets(v, out);
+                }
+            }
+            for (k, v) in map {
+                if !matches!(
+                    k.as_str(),
+                    "typescript" | "source" | "development" | "types" | "import" | "node" | "default"
+                ) {
+                    extract_condition_targets(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_subpath_pattern<'a>(pattern: &'a str, key: &'a str) -> Option<Option<&'a str>> {
+    if pattern == key {
+        return Some(None);
+    }
+    let (prefix, suffix) = pattern.split_once('*')?;
+    if suffix.contains('*') {
+        return None;
+    }
+    let rest = key.strip_prefix(prefix)?;
+    let captured = rest.strip_suffix(suffix)?;
+    Some(Some(captured))
+}
+
+fn resolve_subpath_map_entry(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    pkg_dir: &Path,
+    canonical_root: &Path,
+) -> Option<PathBuf> {
+    // 1. Exact key match first
+    if let Some(val) = map.get(key) {
+        let mut targets = Vec::new();
+        extract_condition_targets(val, &mut targets);
+        for t in targets {
+            if let Some(hit) = probe_workspace_ts_file(&pkg_dir.join(t.trim_start_matches("./")), canonical_root) {
+                return Some(hit);
+            }
+        }
+    }
+    // 2. Wildcard patterns sorted by longest prefix specificity
+    let mut wildcards: Vec<(&str, &serde_json::Value, &str)> = Vec::new();
+    for (pat, val) in map {
+        if let Some(Some(captured)) = match_subpath_pattern(pat, key) {
+            wildcards.push((pat.as_str(), val, captured));
+        }
+    }
+    wildcards.sort_by(|a, b| {
+        let pa = a.0.split('*').next().map_or(0, str::len);
+        let pb = b.0.split('*').next().map_or(0, str::len);
+        pb.cmp(&pa).then_with(|| b.0.len().cmp(&a.0.len()))
+    });
+    for (_, val, captured) in wildcards {
+        let mut targets = Vec::new();
+        extract_condition_targets(val, &mut targets);
+        for t in targets {
+            let expanded = t.replace('*', captured);
+            if let Some(hit) = probe_workspace_ts_file(&pkg_dir.join(expanded.trim_start_matches("./")), canonical_root) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_package_subpath_import(
+    from_file: &Path,
+    specifier: &str,
+    canonical_root: &Path,
+) -> Option<PathBuf> {
+    let mut cur = from_file.parent()?;
+    for _ in 0..16 {
+        let pkg_path = cur.join("package.json");
+        if pkg_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pkg_path) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(imports_map) = json.get("imports").and_then(|v| v.as_object()) {
+                        if let Some(hit) = resolve_subpath_map_entry(imports_map, specifier, cur, canonical_root) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        if cur == canonical_root {
+            break;
+        }
+        cur = cur.parent()?;
+        if !cur.starts_with(canonical_root) {
+            break;
+        }
+    }
+    None
+}
+
+fn split_bare_package_specifier(specifier: &str) -> Option<(String, String)> {
+    if let Some(rest) = specifier.strip_prefix('@') {
+        let mut parts = rest.splitn(3, '/');
+        let scope = parts.next()?;
+        let pkg = parts.next()?;
+        if scope.is_empty() || pkg.is_empty() {
+            return None;
+        }
+        let name = format!("@{scope}/{pkg}");
+        let subpath = match parts.next() {
+            Some(sub) if !sub.is_empty() => format!("./{sub}"),
+            _ => ".".to_string(),
+        };
+        Some((name, subpath))
+    } else {
+        let mut parts = specifier.splitn(2, '/');
+        let pkg = parts.next()?;
+        if pkg.is_empty() {
+            return None;
+        }
+        let subpath = match parts.next() {
+            Some(sub) if !sub.is_empty() => format!("./{sub}"),
+            _ => ".".to_string(),
+        };
+        Some((pkg.to_string(), subpath))
+    }
+}
+
+fn collect_workspace_member_dirs(canonical_root: &Path) -> Vec<PathBuf> {
+    let mut parent_globs: Vec<String> = Vec::new();
+    if let Ok(raw) = fs::read_to_string(canonical_root.join("package.json")) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let arr = json
+                .get("workspaces")
+                .and_then(|w| w.as_array().or_else(|| w.get("packages").and_then(|p| p.as_array())));
+            if let Some(items) = arr {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        let clean = s.trim().trim_start_matches("./");
+                        if !clean.is_empty() && !clean.starts_with('!') {
+                            parent_globs.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parent_globs.is_empty() {
+        for fallback in ["packages/*", "apps/*", "extensions/*", "libs/*"] {
+            parent_globs.push(fallback.to_string());
+        }
+    }
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for pattern in parent_globs {
+        if let Some(prefix) = pattern.strip_suffix("/*").or_else(|| pattern.strip_suffix("/**")) {
+            let base = canonical_root.join(prefix);
+            if let Ok(entries) = fs::read_dir(&base) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() && p.join("package.json").is_file() && seen.insert(p.clone()) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        } else {
+            let p = canonical_root.join(&pattern);
+            if p.is_dir() && p.join("package.json").is_file() && seen.insert(p.clone()) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn resolve_monorepo_workspace_package(specifier: &str, canonical_root: &Path) -> Option<PathBuf> {
+    let (pkg_name, subpath) = split_bare_package_specifier(specifier)?;
+    for member_dir in collect_workspace_member_dirs(canonical_root) {
+        let Ok(raw) = fs::read_to_string(member_dir.join("package.json")) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if json.get("name").and_then(|v| v.as_str()) != Some(pkg_name.as_str()) {
+            continue;
+        }
+        if let Some(exports) = json.get("exports") {
+            match exports {
+                serde_json::Value::String(s) if subpath == "." => {
+                    if let Some(hit) = probe_workspace_ts_file(&member_dir.join(s.trim_start_matches("./")), canonical_root) {
+                        return Some(hit);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    let has_subpath_keys = map.keys().any(|k| k.starts_with('.'));
+                    if has_subpath_keys {
+                        if let Some(hit) = resolve_subpath_map_entry(map, &subpath, &member_dir, canonical_root) {
+                            return Some(hit);
+                        }
+                    } else if subpath == "." {
+                        let mut targets = Vec::new();
+                        extract_condition_targets(exports, &mut targets);
+                        for t in targets {
+                            if let Some(hit) = probe_workspace_ts_file(&member_dir.join(t.trim_start_matches("./")), canonical_root) {
+                                return Some(hit);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if subpath == "." {
+            for field in ["source", "types", "typings", "module", "main"] {
+                if let Some(entry) = json.get(field).and_then(|v| v.as_str()) {
+                    if let Some(hit) = probe_workspace_ts_file(&member_dir.join(entry.trim_start_matches("./")), canonical_root) {
+                        return Some(hit);
+                    }
+                }
+            }
+            if let Some(hit) = probe_workspace_ts_file(&member_dir.join("src/index"), canonical_root) {
+                return Some(hit);
+            }
+        } else {
+            let rel_sub = subpath.trim_start_matches("./");
+            if let Some(hit) = probe_workspace_ts_file(&member_dir.join(rel_sub), canonical_root) {
+                return Some(hit);
+            }
+            if let Some(hit) = probe_workspace_ts_file(&member_dir.join("src").join(rel_sub), canonical_root) {
+                return Some(hit);
+            }
+        }
+    }
+    None
 }
 
 fn parse_js_ts(content: &str, lang: Lang) -> Option<tree_sitter::Tree> {

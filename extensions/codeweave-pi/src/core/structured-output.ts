@@ -98,6 +98,7 @@ export const DOCS_SEARCH_OUTPUT_SCHEMA = {
     },
     closureComplete: { type: "boolean" },
     corpus: { type: "object" },
+    citedPathsMissing: { type: "array", items: { type: "string" } },
     queries: { type: "array", items: { type: "string" } },
     view: { type: "string", enum: ["default", "claims"] },
     claimsLedger: { type: "object" },
@@ -607,6 +608,7 @@ export function structuredDocsSearchResult(input: {
   conflicts?: any[];
   closureComplete?: boolean;
   corpus?: Record<string, unknown>;
+  citedPathsMissing?: string[];
   queries?: string[];
   error?: string;
 }) {
@@ -656,6 +658,7 @@ export function structuredDocsSearchResult(input: {
     ...(Array.isArray(input.conflicts) && input.conflicts.length > 0 ? { conflicts: input.conflicts } : {}),
     ...(typeof input.closureComplete === "boolean" ? { closureComplete: input.closureComplete } : {}),
     ...(input.corpus ? { corpus: input.corpus } : {}),
+    ...(Array.isArray(input.citedPathsMissing) && input.citedPathsMissing.length > 0 ? { citedPathsMissing: input.citedPathsMissing } : {}),
     ...(Array.isArray(input.queries) && input.queries.length > 0 ? { queries: input.queries } : {}),
     ...(input.error ? { error: shortReason(input.error) } : {}),
   };

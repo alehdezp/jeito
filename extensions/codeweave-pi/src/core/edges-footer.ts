@@ -37,7 +37,7 @@ export interface ReadEdgesData {
   isMarkdown?: boolean;
   outgoingDocs?: string[]; referencedBy?: string[]; supersededBy?: string[]; docStatus?: string; brokenCodeRefs?: string[]; historicalCodeRefs?: string[];
 }
-export interface OutgoingImportSymbolSpan { name: string; startLine?: number; endLine?: number; typeOnly?: boolean; }
+export interface OutgoingImportSymbolSpan { name: string; localName?: string; startLine?: number; endLine?: number; typeOnly?: boolean; }
 export interface OutgoingImportItem {
   canonicalPath: string; displayPath: string; specifier: string; line: number; symbols: string[];
   symbolSpans?: OutgoingImportSymbolSpan[];
@@ -621,7 +621,15 @@ export async function resolveOutgoingWorkspaceImports(params: {
         const key = `${canon}\0${specifier}`;
         let item = byTarget.get(key);
         if (!item) { item = { canonicalPath: canon, displayPath: toDisplayRel(cwd, canon), specifier, line: Math.max(1, line), symbols: [], symbolSpans: [] }; byTarget.set(key, item); }
-        if (span?.name && !item.symbols.includes(span.name)) { item.symbols.push(span.name); item.symbolSpans!.push(span); }
+        const displaySym = span?.name === "default" || span?.name === "*"
+          ? (span.localName || span.name)
+          : span?.name;
+        if (span?.name && displaySym) {
+          if (!item.symbols.includes(displaySym)) item.symbols.push(displaySym);
+          if (!item.symbolSpans!.some(s => s.name === span.name && s.localName === span.localName)) {
+            item.symbolSpans!.push(span);
+          }
+        }
       };
       const isInProj = (p: string | undefined) => Boolean(p && !p.replace(/\\/g, "/").includes("/node_modules/") && isInsideRoot(projectRoot, isAbsolute(p) ? p : resolve(projectRoot, p)));
       for (const entry of resolved.imports) {
@@ -630,14 +638,16 @@ export async function resolveOutgoingWorkspaceImports(params: {
         if (entry.kind !== "workspace" && !isInProj(entryTarget)) {
           for (const sym of entry.symbols ?? []) {
             const p = sym.canonicalPath ?? sym.definedIn ?? sym.resolvedPath;
-            if (isInProj(p)) push(p, entry.specifier, line, { name: sym.name, startLine: sym.startLine, endLine: sym.endLine, typeOnly: sym.typeOnly ?? entry.typeOnly });
+            const localName = sym.localName ?? (sym as any).local_name;
+            if (isInProj(p)) push(p, entry.specifier, line, { name: sym.name, ...(localName ? { localName } : {}), startLine: sym.startLine, endLine: sym.endLine, typeOnly: sym.typeOnly ?? entry.typeOnly });
           }
           continue;
         }
         let pushed = false;
         for (const sym of entry.symbols ?? []) {
           const tp = sym.canonicalPath ?? sym.definedIn ?? sym.resolvedPath ?? entryTarget;
-          if (tp) { push(tp, entry.specifier, line, { name: sym.name, startLine: sym.startLine, endLine: sym.endLine, typeOnly: sym.typeOnly ?? entry.typeOnly }); pushed = true; }
+          const localName = sym.localName ?? (sym as any).local_name;
+          if (tp) { push(tp, entry.specifier, line, { name: sym.name, ...(localName ? { localName } : {}), startLine: sym.startLine, endLine: sym.endLine, typeOnly: sym.typeOnly ?? entry.typeOnly }); pushed = true; }
         }
         if (!pushed) push(entryTarget, entry.specifier, line);
       }
@@ -772,9 +782,42 @@ export function resolveLocalTypeDefs(params: {
       }
     }
   } else {
+    const selfLines = splitLogicalLines(source).lines;
+    const selfDeclaresType = (typeName: string): boolean => {
+      const esc = escapeRegExp(typeName);
+      const re = ext === ".rs"
+        ? new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|trait|type)\\s+${esc}\\b`)
+        : new RegExp(`^\\s*(?:export\\s+)?(?:declare\\s+)?(?:interface|type|class|enum)\\s+${esc}\\b`);
+      return selfLines.some(l => re.test(l));
+    };
     for (const [pName, info] of paramTypes.entries()) {
       const fields = fieldsFor(pName);
-      const owner = outgoingItems.find(it => it.symbols.includes(info.typeName));
+      const owner = outgoingItems.find(it =>
+        it.symbols.includes(info.typeName)
+        || Boolean(it.symbolSpans?.some(s => s.name === info.typeName || s.localName === info.typeName)),
+      );
+      // Same-file type declaration precedence: if this file declares `interface Props` / `type Props`
+      // and did NOT explicitly import it from another file, never shadow it with an unrelated sibling file's `Props`!
+      if (!owner && selfDeclaresType(info.typeName)) {
+        const esc = escapeRegExp(info.typeName);
+        const re = ext === ".rs"
+          ? new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|trait|type)\\s+${esc}\\b`)
+          : new RegExp(`^\\s*(?:export\\s+)?(?:declare\\s+)?(?:interface|type|class|enum)\\s+${esc}\\b`);
+        const selfIdx = selfLines.findIndex(l => re.test(l));
+        if (selfIdx >= 0) {
+          const fullRange = findBalancedTypeLines(selfLines, selfIdx, 120);
+          for (const f of fields) {
+            const ft = resolveStructFieldTypeName(selfLines, fullRange.startLine, fullRange.endLine, f, ext);
+            if (ft && !selfDeclaresType(ft)) {
+              const ftOwner = outgoingItems.find(it => it.symbols.includes(ft) || Boolean(it.symbolSpans?.some(s => s.name === ft || s.localName === ft)));
+              const ftDir = ftOwner ? dirname(ftOwner.canonicalPath) : primaryDir;
+              const ftExt = ftOwner ? extname(ftOwner.canonicalPath).toLowerCase() : ext;
+              push(ft, locateTypeDefInDir(ftDir, ft, ftExt), 10);
+            }
+          }
+        }
+        continue;
+      }
       const ownerDir = owner ? dirname(owner.canonicalPath) : primaryDir;
       const targetExt = owner ? extname(owner.canonicalPath).toLowerCase() : ext;
       const parentDef = locateTypeDefInDir(ownerDir, info.typeName, targetExt);
@@ -783,7 +826,7 @@ export function resolveLocalTypeDefs(params: {
       const fullRange = findBalancedTypeLines(parentDef.lines, parentDef.startLine - 1, 120);
       for (const f of fields) {
         const ft = resolveStructFieldTypeName(parentDef.lines, fullRange.startLine, fullRange.endLine, f, ext);
-        if (ft) push(ft, locateTypeDefInDir(ownerDir, ft, targetExt), 10);
+        if (ft && !selfDeclaresType(ft)) push(ft, locateTypeDefInDir(ownerDir, ft, targetExt), 10);
       }
     }
   }

@@ -1112,7 +1112,7 @@ function resolveProbeRunnerCommand(params: {
   return {
     runner: "node:test",
     subCwd,
-    command: `node --no-warnings --experimental-strip-types${loaderArg} --test ${probeShellQuote(probeRelInPkg)}`,
+    command: `node --no-warnings --experimental-transform-types${loaderArg} --test ${probeShellQuote(probeRelInPkg)}`,
   };
 }
 

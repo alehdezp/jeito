@@ -1899,6 +1899,12 @@ fn extract_rust_items(
                     if let Some(body) = child.child_by_field_name("body") {
                         extract_rust_struct_fields(body, bytes, rel_path, &name, &id, nodes, raw_refs);
                     }
+                } else if child.kind() == "enum_item" {
+                    if let Some(body) = child.child_by_field_name("body") {
+                        extract_rust_enum_variants(body, bytes, rel_path, &name, rust_has_pub(child), nodes);
+                    }
+                    let empty = HashMap::new();
+                    walk_rust_refs(child, bytes, rel_path, &id, &empty, raw_refs);
                 } else {
                     let empty = HashMap::new();
                     walk_rust_refs(child, bytes, rel_path, &id, &empty, raw_refs);
@@ -2013,6 +2019,81 @@ fn is_rust_builtin_type(t: &str) -> bool {
     )
 }
 
+fn extract_rust_enum_variants(
+    body: tree_sitter::Node,
+    bytes: &[u8],
+    rel_path: &str,
+    enum_name: &str,
+    enum_exported: bool,
+    nodes: &mut Vec<NodeRecord>,
+) {
+    let mut c = body.walk();
+    for ch in body.children(&mut c) {
+        if ch.kind() == "enum_variant" {
+            if let Some(name_node) = ch.child_by_field_name("name") {
+                let vname = text_of(name_node, bytes).to_string();
+                if !vname.is_empty() {
+                    let line = ch.start_position().row as u32 + 1;
+                    let qname = format!("{enum_name}::{vname}");
+                    nodes.push(NodeRecord {
+                        id: format!("{rel_path}::{qname}@{line}"),
+                        file_path: rel_path.to_string(),
+                        kind: "enum_variant".into(),
+                        name: vname,
+                        qualified_name: qname,
+                        receiver_type: Some(enum_name.to_string()),
+                        signature: first_line_sig(ch, bytes),
+                        is_exported: enum_exported,
+                        start_line: line,
+                        end_line: ch.end_position().row as u32 + 1,
+                        start_column: ch.start_position().column as u32,
+                        end_column: ch.end_position().column as u32,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn extract_ts_enum_members(
+    body: tree_sitter::Node,
+    bytes: &[u8],
+    rel_path: &str,
+    enum_name: &str,
+    enum_exported: bool,
+    nodes: &mut Vec<NodeRecord>,
+) {
+    let mut c = body.walk();
+    for ch in body.children(&mut c) {
+        let name_node = match ch.kind() {
+            "enum_assignment" => ch.child_by_field_name("name"),
+            "property_identifier" => Some(ch),
+            _ => None,
+        };
+        if let Some(nn) = name_node {
+            let mname = text_of(nn, bytes).to_string();
+            if !mname.is_empty() {
+                let line = ch.start_position().row as u32 + 1;
+                let qname = format!("{enum_name}.{mname}");
+                nodes.push(NodeRecord {
+                    id: format!("{rel_path}::{qname}@{line}"),
+                    file_path: rel_path.to_string(),
+                    kind: "enum_member".into(),
+                    name: mname,
+                    qualified_name: qname,
+                    receiver_type: Some(enum_name.to_string()),
+                    signature: first_line_sig(ch, bytes),
+                    is_exported: enum_exported,
+                    start_line: line,
+                    end_line: ch.end_position().row as u32 + 1,
+                    start_column: ch.start_position().column as u32,
+                    end_column: ch.end_position().column as u32,
+                });
+            }
+        }
+    }
+}
+
 fn walk_rust_refs(
     node: tree_sitter::Node,
     bytes: &[u8],
@@ -2121,27 +2202,6 @@ fn walk_rust_refs(
                                     });
                                 }
                             }
-                            "scoped_identifier" => {
-                                if let Some(name_node) = arg.child_by_field_name("name") {
-                                    let name = text_of(name_node, bytes);
-                                    let path_hint = arg
-                                        .child_by_field_name("path")
-                                        .map(|p| text_of(p, bytes).to_string())
-                                        .unwrap_or_default();
-                                    if !name.is_empty() {
-                                        raw_refs.push(RawRefRecord {
-                                            source_file: rel_path.to_string(),
-                                            source_id: enclosing_id.to_string(),
-                                            ref_kind: "value_ref".into(),
-                                            target_name: name.to_string(),
-                                            target_hint: path_hint,
-                                            alias: String::new(),
-                                            line: arg.start_position().row as u32 + 1,
-                                            col: arg.start_position().column as u32,
-                                        });
-                                    }
-                                }
-                            }
                             "field_expression" => {
                                 if let (Some(val), Some(field)) = (
                                     arg.child_by_field_name("value"),
@@ -2198,6 +2258,32 @@ fn walk_rust_refs(
                         });
                     }
                     stack.push(val);
+                }
+                continue;
+            }
+            "scoped_identifier" | "scoped_type_identifier" => {
+                if let Some(name_node) = cur.child_by_field_name("name") {
+                    let name = text_of(name_node, bytes);
+                    let raw_path_hint = cur
+                        .child_by_field_name("path")
+                        .map(|p| text_of(p, bytes).to_string())
+                        .unwrap_or_default();
+                    let path_hint = param_types
+                        .get(&raw_path_hint)
+                        .cloned()
+                        .unwrap_or(raw_path_hint);
+                    if !name.is_empty() {
+                        raw_refs.push(RawRefRecord {
+                            source_file: rel_path.to_string(),
+                            source_id: enclosing_id.to_string(),
+                            ref_kind: "value_ref".into(),
+                            target_name: name.to_string(),
+                            target_hint: path_hint,
+                            alias: "::".into(),
+                            line: cur.start_position().row as u32 + 1,
+                            col: cur.start_position().column as u32,
+                        });
+                    }
                 }
                 continue;
             }
@@ -2896,6 +2982,10 @@ fn extract_ts_decl(
                             }
                         }
                     }
+                }
+            } else if decl.kind() == "enum_declaration" {
+                if let Some(body) = decl.child_by_field_name("body") {
+                    extract_ts_enum_members(body, bytes, rel_path, &name, is_exported, nodes);
                 }
             }
             let empty = HashMap::new();
@@ -4981,6 +5071,26 @@ fn resolve_file_refs(
                         confidence: 0.9,
                         target_symbol: target_entry.qualified_name_or_name(),
                     });
+                    // For enum variants/members (`State::SubmoduleShort`, `Mode.Fast`), also link the parent enum node.
+                    if matches!(target_entry.kind.as_str(), "enum_variant" | "enum_member") {
+                        if let Some(ref recv) = target_entry.receiver_type {
+                            if let Some(parent_enum) = catalog.by_file.get(&target_entry.file_path).and_then(|nodes| {
+                                nodes.iter().find(|n| n.kind == "enum" && n.name == *recv)
+                            }) {
+                                out_edges.push(EdgeRecord {
+                                    source_id: r.source_id.clone(),
+                                    target_id: parent_enum.id.clone(),
+                                    source_file: source_file.to_string(),
+                                    target_file: parent_enum.file_path.clone(),
+                                    kind: "value_ref".into(),
+                                    line: r.line,
+                                    col: r.col,
+                                    confidence: 0.9,
+                                    target_symbol: parent_enum.name.clone(),
+                                });
+                            }
+                        }
+                    }
                     // 1-hop field -> field type expansion for TS/JS & Rust (matching Go Case A2!):
                     // e.g. `cfg.cors` where `Config.cors: CorsConfig` emits direct `field_access` edge to `CorsConfig`!
                     if target_entry.kind == "field" && !target_entry.signature.is_empty() {
@@ -5327,14 +5437,22 @@ fn pick_best_candidate<'a>(
              "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
         )
     };
-    // 1. Explicitly imported file
+    // 1. Same file MUST take precedence over unimported symbols living in imported files
+    //    (explicitly imported symbols already resolved in Fast Path B `ts_imported_syms`).
+    if let Some(hit) = candidates
+        .iter()
+        .find(|c| type_ok(c) && c.file_path == source_file)
+    {
+        return Some(hit);
+    }
+    // 2. Explicitly imported file
     if let Some(hit) = candidates
         .iter()
         .find(|c| type_ok(c) && imported_files.contains(&c.file_path))
     {
         return Some(hit);
     }
-    // 2. Same-package implicit visibility (Go package-level)
+    // 3. Same-package implicit visibility (Go package-level)
     if source_file.ends_with(".go") && !source_pkg.is_empty() {
         if let Some(hit) = candidates.iter().find(|c| {
             type_ok(c)
@@ -5352,13 +5470,6 @@ fn pick_best_candidate<'a>(
             return Some(hit);
         }
     }
-    // 3. Same file
-    if let Some(hit) = candidates
-        .iter()
-        .find(|c| type_ok(c) && c.file_path == source_file)
-    {
-        return Some(hit);
-    }
     // 3b. Rust crate-wide inherent `impl` receiver-method visibility (`impl StateMachine` in another module)
     if source_file.ends_with(".rs") && is_receiver_member {
         let src_crate = rust_crate_key(source_file);
@@ -5369,7 +5480,7 @@ fn pick_best_candidate<'a>(
                     && c.file_path.ends_with(".rs")
                     && rust_crate_key(&c.file_path) == src_crate
                     && catalog.file_role.get(&c.file_path).map(String::as_str) == Some("prod")
-                    && c.kind == "method"
+                    && matches!(c.kind.as_str(), "method" | "enum_variant" | "enum_member")
             })
             .collect();
         if exact_receiver {
@@ -7036,23 +7147,48 @@ fn apply_extracts_and_resolve(
 
 fn parse_target_spec(raw: &str, canonical_root: &Path) -> (String, Option<String>) {
     let trimmed = raw.trim();
-    let (file_part, sym) = if let Some((f, s)) = trimmed.split_once("::") {
-        (f.trim(), (!s.trim().is_empty()).then(|| s.trim().to_string()))
-    } else if let Some((f, s)) = trimmed.rsplit_once(':') {
-        let valid_sym = !s.is_empty()
+    let is_valid_sym = |s: &str| -> bool {
+        !s.is_empty()
             && s.chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$' || c == '(')
             && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.'));
-        if valid_sym && !f.is_empty() {
-            (f.trim(), Some(s.to_string()))
-        } else {
-            (trimmed, None)
-        }
-    } else {
-        (trimmed, None)
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':' | '*' | '(' | ')'))
     };
+    let looks_like_file = |f: &str| -> bool {
+        !f.is_empty() && (f.contains('.') || f.contains('/') || f.contains('\\') || canonical_root.join(f).is_file())
+    };
+    let mut parsed: Option<(&str, Option<String>)> = None;
+    if let Some((f, s)) = trimmed.split_once("::") {
+        let f = f.trim();
+        let s = s.trim();
+        // Only split on `::` if `f` itself doesn't contain a single `:` file-symbol boundary (e.g. `src/delta.rs:State::SubmoduleShort`).
+        let single_colon_before = f
+            .char_indices()
+            .find(|(idx, ch)| *ch == ':' && !(*idx == 1 && f.as_bytes()[0].is_ascii_alphabetic()))
+            .map(|(idx, _)| idx);
+        if single_colon_before.is_none() && looks_like_file(f) {
+            parsed = Some((f, (!s.is_empty()).then(|| s.to_string())));
+        }
+    }
+    if parsed.is_none() {
+        for (idx, ch) in trimmed.char_indices() {
+            if ch != ':' {
+                continue;
+            }
+            if idx == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
+                continue;
+            }
+            let f = trimmed[..idx].trim();
+            let rest = trimmed[idx + 1..].trim();
+            let s = rest.strip_prefix(':').unwrap_or(rest).trim();
+            if looks_like_file(f) && is_valid_sym(s) {
+                parsed = Some((f, Some(s.to_string())));
+                break;
+            }
+        }
+    }
+    let (file_part, sym) = parsed.unwrap_or((trimmed, None));
 
     let rel = if Path::new(file_part).is_absolute() {
         let p = Path::new(file_part);

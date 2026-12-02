@@ -736,7 +736,7 @@ async function executeInWorld(
     const useLoader = shouldAttachResilientNodeLoader(code, near, probeRelPkg, pkgRoot, worldReal);
     args = [
       "--no-warnings",
-      "--experimental-strip-types",
+      "--experimental-transform-types",
       ...(useLoader ? ["--import", RESILIENT_REGISTER_URL] : []),
       "--test",
       probeRelPkg,
@@ -878,6 +878,14 @@ export async function runProbeTest(
       ...(warning ? { warning } : {}),
       graduateHint: formatProbeGraduateHint(opts?.id),
       output: wtRes.outcome.output,
+      ...(wtRes.outcome.ok
+        ? {
+            text: [
+              wtRes.outcome.output.trim(),
+              `-> probe.promote(${JSON.stringify(normalizeProbeDraftId(opts?.id))}, "<dest>")`,
+            ].filter(Boolean).join("\n"),
+          }
+        : {}),
       durationMs: Number((performance.now() - started).toFixed(2)),
     };
   } catch (err) {

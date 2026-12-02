@@ -81,6 +81,28 @@ function fileDigestAndMeta(canonicalPath: string): { normalized: string; lines: 
   } catch { return undefined; }
 }
 
+function findSameFileTypeDeclarations(
+  lines: readonly string[],
+  ext: string,
+  explicitlyImportedNames: ReadonlySet<string>,
+): Map<string, { startLine: number; endLine: number }> {
+  const out = new Map<string, { startLine: number; endLine: number }>();
+  const declRe = ext === ".go"
+    ? /^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\b/
+    : ext === ".rs"
+      ? /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b/
+      : /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:interface|type|class|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = declRe.exec(lines[i]!);
+    if (!m?.[1]) continue;
+    const name = m[1];
+    if (explicitlyImportedNames.has(name) || out.has(name)) continue;
+    const span = findBalancedTypeLines(lines as string[], i, 24);
+    out.set(name, span);
+  }
+  return out;
+}
+
 function makeContainmentGuard(projectRoot: string): { canonicalRoot: string; isContained: (cand: string) => boolean } {
   let canonicalRoot = projectRoot;
   try { canonicalRoot = canonicalExistingPath(projectRoot); } catch {}
@@ -322,7 +344,7 @@ export async function buildConnectedSlice(request: ConnectedSliceRequest): Promi
       for (const item of outgoingItems) {
         if (item.canonicalPath === primaryCanonical || !isContained(item.canonicalPath)) continue;
         const spans: OutgoingImportSymbolSpan[] = item.symbolSpans?.length ? item.symbolSpans : item.symbols.map(name => ({ name }));
-        const scoped = symbolHint ? spans.filter(s => primaryRefs.idents.has(s.name)) : spans;
+        const scoped = symbolHint ? spans.filter(s => primaryRefs.idents.has(s.name) || Boolean(s.localName && primaryRefs.idents.has(s.localName))) : spans;
         if (symbolHint && scoped.length === 0) continue;
         let cand = byCanon.get(item.canonicalPath);
         if (!cand) { cand = { canonicalPath: item.canonicalPath, display: displayPath(cwd, item.canonicalPath), symbols: [], priority: ext === ".go" ? 1 : 5 }; byCanon.set(item.canonicalPath, cand); }
@@ -536,6 +558,20 @@ export async function buildCompactSymbolConnectedFooter(params: {
       ...sigRefs.returnTypes,
       ...[...sigRefs.paramTypes.values()].map(p => p.typeName),
     ]);
+    const selfMetaForFooter = fileDigestAndMeta(canonicalPath);
+    const sameFileDeclsFooter = selfMetaForFooter
+      ? findSameFileTypeDeclarations(selfMetaForFooter.lines, ext, new Set<string>())
+      : new Map<string, { startLine: number; endLine: number }>();
+    // Same-file type declaration precedence: resolve local `interface Props` / `type Props` FIRST
+    // so an unrelated imported file's `Props` can never shadow this file's own declaration.
+    if (selfMetaForFooter) {
+      for (const typeName of signatureTypeNames) {
+        const localSpan = sameFileDeclsFooter.get(typeName);
+        if (localSpan) {
+          pushType(typeName, canonicalPath, localSpan.startLine, localSpan.endLine, summarize(selfMetaForFooter.lines, localSpan.startLine, localSpan.endLine), 12);
+        }
+      }
+    }
 
     let nativeConnected: (NativeConnectedResponse & { ready: boolean }) | undefined;
     const relTarget = relative(canonicalRoot, canonicalPath).replace(/\\/g, "/");
@@ -565,6 +601,7 @@ export async function buildCompactSymbolConnectedFooter(params: {
         for (const t of nativeConnected.types ?? []) {
           try {
             const canon = canonicalExistingPath(resolve(canonicalRoot, t.path));
+            if (canon !== canonicalPath && sameFileDeclsFooter.has(t.name)) continue;
             const meta = fileDigestAndMeta(canon);
             const isSigType = signatureTypeNames.has(t.name);
             const prio = isSigType ? 11 : (t.edgeKind === "field_access" ? 10 : 8);
@@ -615,8 +652,11 @@ export async function buildCompactSymbolConnectedFooter(params: {
         for (const item of await resolveOutgoingWorkspaceImports({ cwd, canonicalPath, projectRoot, signal, timeoutMs: Math.min(remainingMs(), 100) })) {
           const meta = fileDigestAndMeta(item.canonicalPath);
           if (!meta) continue;
-          for (const sym of item.symbolSpans ?? item.symbols.map(name => ({ name }))) {
-            if (!sigRefs.idents.has(sym.name) && !signatureTypeNames.has(sym.name)) continue;
+          const symSpans: OutgoingImportSymbolSpan[] = item.symbolSpans?.length ? item.symbolSpans : item.symbols.map(name => ({ name }));
+          for (const sym of symSpans) {
+            const symLocal = sym.localName ?? sym.name;
+            if (!sigRefs.idents.has(sym.name) && !sigRefs.idents.has(symLocal) && !signatureTypeNames.has(sym.name) && !signatureTypeNames.has(symLocal)) continue;
+            if (item.canonicalPath !== canonicalPath && sameFileDeclsFooter.has(sym.name)) continue;
             const sl = sym.startLine ?? (meta.lines.findIndex(l => new RegExp(`\\b(?:interface|type|class|enum|struct|trait)\\s+${escapeRegExp(sym.name)}\\b`).test(l)) + 1);
             if (sl > 0) {
               const r = findBalancedTypeLines(meta.lines, sl - 1, 20);
@@ -1222,16 +1262,42 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     ...primaryRefs.returnTypes,
     ...[...primaryRefs.paramTypes.values()].map(p => p.typeName),
   ]);
+  const explicitlyImportedTypeNames = new Set<string>();
+  for (const item of outgoingItems) {
+    for (const s of item.symbols) explicitlyImportedTypeNames.add(s);
+    for (const sp of item.symbolSpans ?? []) {
+      explicitlyImportedTypeNames.add(sp.name);
+      if (sp.localName) explicitlyImportedTypeNames.add(sp.localName);
+    }
+  }
+  const sameFileTypes = ownerMeta
+    ? findSameFileTypeDeclarations(ownerMeta.lines, ext, explicitlyImportedTypeNames)
+    : new Map<string, { startLine: number; endLine: number }>();
   const typeCandidates: Array<{ canonicalPath: string; display: string; symName: string; startLine: number; endLine: number; priority: number }> = [];
   const seenTypeKeys = new Set<string>();
   const pushTypeCand = (cand: { canonicalPath: string; symName: string; startLine: number; endLine: number; priority: number }) => {
     if (!isContained(cand.canonicalPath)) return;
+    if (cand.canonicalPath !== ownerCanonical && sameFileTypes.has(cand.symName)) return;
     if (cand.canonicalPath === ownerCanonical && ownerDeliveredIntervals.some(iv => cand.startLine >= iv.start && cand.endLine <= iv.end)) return;
     const key = `${cand.canonicalPath}::${cand.symName}`;
     if (seenTypeKeys.has(key)) return;
     seenTypeKeys.add(key);
     typeCandidates.push({ ...cand, display: displayPath(cwd, cand.canonicalPath) });
   };
+
+  // Same-file signature type declarations win over external same-named types (e.g. `HostedCart.tsx::Props`).
+  for (const sigType of signatureTypeNames) {
+    const localSpan = sameFileTypes.get(sigType);
+    if (localSpan) {
+      pushTypeCand({
+        canonicalPath: ownerCanonical,
+        symName: sigType,
+        startLine: localSpan.startLine,
+        endLine: localSpan.endLine,
+        priority: 13,
+      });
+    }
+  }
 
   if (nativeConnected?.ready === true && nativeConnected.found) {
     for (const t of nativeConnected.types ?? []) {
@@ -1257,7 +1323,8 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     if (item.canonicalPath === ownerCanonical || !isContained(item.canonicalPath)) continue;
     const spans: OutgoingImportSymbolSpan[] = item.symbolSpans?.length ? item.symbolSpans : item.symbols.map(name => ({ name }));
     for (const s of spans) {
-      if (symbolHint && !signatureTypeNames.has(s.name) && !primaryRefs.idents.has(s.name)) continue;
+      const localId = s.localName ?? s.name;
+      if (symbolHint && !signatureTypeNames.has(s.name) && !signatureTypeNames.has(localId) && !primaryRefs.idents.has(s.name) && !primaryRefs.idents.has(localId)) continue;
       const unwrapped = unwrapBarrelTypeDefinition(item.canonicalPath, s.name, isContained);
       if (unwrapped) {
         pushTypeCand({

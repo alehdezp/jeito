@@ -2163,6 +2163,7 @@ if (SOCK && TOKEN) {
     if (Array.isArray(v)) return v;
     if (v && typeof v === "object") {
       if (Array.isArray(v.matches)) return v.matches;
+      if (Array.isArray(v.targets)) return v.targets;
       if (Array.isArray(v.items)) return v.items;
       if (Array.isArray(v.entries)) return v.entries;
       if (Array.isArray(v.files)) return v.files;
@@ -2225,10 +2226,23 @@ if (SOCK && TOKEN) {
     else if (pathsOrOpts && typeof pathsOrOpts === "object") Object.assign(payload, pathsOrOpts);
     if (extra && typeof extra === "object") Object.assign(payload, extra);
     return _pipe(Promise.resolve().then(() => tools.grep(payload)).then(r => {
-      const arr = Array.isArray(r?.matches) ? [...r.matches] : [];
+      const isRanked = r?.mode === "ranked" || ((!Array.isArray(r?.matches) || r.matches.length === 0) && Array.isArray(r?.targets));
+      const arr = isRanked ? (Array.isArray(r?.targets) ? [...r.targets] : []) : (Array.isArray(r?.matches) ? [...r.matches] : []);
       const attach = (k, val) => { try { Object.defineProperty(arr, k, { value: val, enumerable: false, configurable: true, writable: true }); } catch {} };
-      attach("matches", arr); attach("totalMatches", r?.totalMatches ?? arr.length); attach("complete", r?.complete ?? true); attach("textFilesComplete", r?.textFilesComplete ?? (r?.complete ?? true));
-      if (r && typeof r === "object") { for (const k of ["ok", "status", "groups", "cursor", "partialReason", "skipped", "text", "error"]) if (k in r) attach(k, r[k]); }
+      attach("matches", isRanked ? (Array.isArray(r?.matches) ? [...r.matches] : []) : arr);
+      attach("targets", isRanked ? arr : (Array.isArray(r?.targets) ? [...r.targets] : undefined));
+      attach("mode", r?.mode ?? (isRanked ? "ranked" : "matches"));
+      attach("totalMatches", r?.totalMatches ?? (Array.isArray(r?.matches) ? r.matches.length : arr.length));
+      attach("complete", r?.complete ?? true);
+      attach("textFilesComplete", r?.textFilesComplete ?? (r?.complete ?? true));
+      if (r && typeof r === "object") {
+        for (const k of ["ok", "status", "syntax", "connections", "groups", "conceptLeads", "hubs", "cursor", "partialReason", "skipped", "text", "error"]) {
+          if (k in r) attach(k, r[k]);
+        }
+      }
+      if (isRanked) {
+        attach("toJSON", () => ({ ...(r && typeof r === "object" ? r : {}), mode: r?.mode ?? "ranked", targets: Array.from(arr), complete: r?.complete ?? true }));
+      }
       return arr;
     }));
   };
@@ -3662,6 +3676,86 @@ export function writePythonBridgeDir(dir: string): string {
     ].join("\n"),
     { encoding: "utf8", mode: 0o600 },
   );
+  writeFileSync(
+    join(pyDir, "_jeito_runner.py"),
+    [
+      "import ast as _ast",
+      "import json as _json",
+      "import sys as _sys",
+      "import traceback as _tb",
+      "",
+      "def _jeito_is_void_call(node, _ast=_ast):",
+      "    if not isinstance(node, _ast.Call):",
+      "        return False",
+      "    fn = node.func",
+      "    if isinstance(fn, _ast.Name) and fn.id in ('print', 'exit', 'quit'):",
+      "        return True",
+      "    if isinstance(fn, _ast.Attribute) and fn.attr in ('text', 'image', 'write', 'writelines'):",
+      "        return True",
+      "    return False",
+      "",
+      "def _jeito_run_script(_ast=_ast, _json=_json, _sys=_sys, _tb=_tb, _is_void=_jeito_is_void_call):",
+      "    if len(_sys.argv) < 2:",
+      "        return",
+      "    script_path = _sys.argv[1]",
+      "    _sys.argv = [script_path, *_sys.argv[2:]]",
+      "    with open(script_path, 'r', encoding='utf-8') as _f:",
+      "        src = _f.read()",
+      "    main_mod = _sys.modules.get('__main__')",
+      "    ns = main_mod.__dict__ if main_mod is not None else {}",
+      "    for _k in list(ns.keys()):",
+      "        if _k not in ('__name__', '__doc__', '__package__', '__loader__', '__spec__', '__builtins__', '__annotations__'):",
+      "            ns.pop(_k, None)",
+      "    ns['__file__'] = script_path",
+      "    ns['__name__'] = '__main__'",
+      "    try:",
+      "        tree = _ast.parse(src, filename=script_path, mode='exec')",
+      "    except SyntaxError as exc:",
+      "        _tb.print_exception(type(exc), exc, None)",
+      "        _sys.exit(1)",
+      "    last_expr_code = None",
+      "    if tree.body and isinstance(tree.body[-1], _ast.Expr) and not _is_void(tree.body[-1].value):",
+      "        last_stmt = tree.body.pop()",
+      "        expr_tree = _ast.Expression(body=last_stmt.value)",
+      "        _ast.copy_location(expr_tree, last_stmt)",
+      "        _ast.fix_missing_locations(expr_tree)",
+      "        last_expr_code = compile(expr_tree, script_path, 'eval')",
+      "    prefix_code = compile(tree, script_path, 'exec')",
+      "    try:",
+      "        exec(prefix_code, ns, ns)",
+      "        if last_expr_code is not None:",
+      "            val = eval(last_expr_code, ns, ns)",
+      "            if val is not None:",
+      "                try:",
+      "                    if isinstance(val, str):",
+      "                        _sys.stdout.write(val + ('' if val.endswith('\\n') else '\\n'))",
+      "                    else:",
+      "                        _sys.stdout.write(_json.dumps(val, ensure_ascii=False, default=repr) + '\\n')",
+      "                except Exception:",
+      "                    _sys.stdout.write(repr(val) + '\\n')",
+      "                _sys.stdout.flush()",
+      "                try:",
+      "                    import builtins as _b",
+      "                    _j = getattr(_b, 'jeito', None)",
+      "                    if _j is not None and hasattr(_j, 'store'):",
+      "                        _j.store('_last', _json.loads(_json.dumps(val, default=str)))",
+      "                except Exception:",
+      "                    pass",
+      "    except SystemExit:",
+      "        raise",
+      "    except BaseException as exc:",
+      "        tb = exc.__traceback__",
+      "        if tb is not None and tb.tb_next is not None:",
+      "            tb = tb.tb_next",
+      "        _tb.print_exception(type(exc), exc, tb)",
+      "        _sys.exit(1)",
+      "",
+      "if __name__ == '__main__':",
+      "    _jeito_run_script()",
+      "",
+    ].join("\n"),
+    { encoding: "utf8", mode: 0o600 },
+  );
   return pyDir;
 }
 
@@ -3727,11 +3821,11 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
   const argv = opts.interpreter === "node"
     ? [
         "--no-warnings",
-        "--experimental-strip-types",
+        "--experimental-transform-types",
         ...(opts.clientPath ? ["--import", opts.clientPath] : []),
         opts.scriptPath,
       ]
-    : [opts.scriptPath];
+    : (opts.pythonBridgeDir ? [join(opts.pythonBridgeDir, "_jeito_runner.py"), opts.scriptPath] : [opts.scriptPath]);
 
   return await new Promise((resolvePromise, rejectPromise) => {
     let settled = false;

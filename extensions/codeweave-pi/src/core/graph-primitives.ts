@@ -45,6 +45,7 @@ const MAX_SCAN_FILE_BYTES = 512 * 1024;
 export interface GraphImportItem {
   path: string;
   symbol?: string;
+  localName?: string;
   specifier: string;
   line: number;
 }
@@ -333,6 +334,23 @@ export function resolveEffectiveProjectRoot(cwd: string, anchorPath: string): st
   try { canonDetected = canonicalExistingPath(detected); } catch {}
   const rel = relative(canonCwd, canonDetected).replace(/\\/g, "/");
   const detectedIsInsideCwd = rel !== "" && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
+  if (detectedIsInsideCwd && !isUnsafePreparationRoot(canonCwd)) {
+    // In monorepos where `cwd` is the workspace root (has workspaces / pnpm-workspace.yaml / .git),
+    // keep `canonCwd` as the project root so cross-package imports stay contained inside the workspace.
+    const cwdHasWorkspaceRoot = existsSync(join(canonCwd, "pnpm-workspace.yaml"))
+      || existsSync(join(canonCwd, ".git"))
+      || (() => {
+        try {
+          const pkgPath = join(canonCwd, "package.json");
+          if (!existsSync(pkgPath)) return false;
+          const parsed = JSON.parse(readFileSync(pkgPath, "utf8"));
+          return Boolean(parsed?.workspaces);
+        } catch { return false; }
+      })();
+    if (cwdHasWorkspaceRoot && !existsSync(join(canonDetected, ".git"))) {
+      return canonCwd;
+    }
+  }
   if (
     detectedIsInsideCwd
     && !isUnsafePreparationRoot(canonCwd)
@@ -547,12 +565,18 @@ function filterImportsForSymbolSpan(
   fileLines: string[],
 ): GraphImportItem[] {
   return items.filter(item => {
+    if (item.localName && idents.has(item.localName)) return true;
     if (item.symbol) {
       if (idents.has(item.symbol)) return true;
       if (item.line >= 1 && item.line <= fileLines.length) {
         const impWindow = fileLines.slice(Math.max(0, item.line - 1), Math.min(fileLines.length, item.line + 4)).join(" ");
         const aliasM = new RegExp(`\\b${escapeRegExp(item.symbol)}\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\b`).exec(impWindow);
         if (aliasM?.[1] && idents.has(aliasM[1])) return true;
+        if (item.symbol === "default" || item.symbol === "*") {
+          const defM = /\bimport\s+(?:type\s+)?(?:([A-Za-z_$][A-Za-z0-9_$]*)|\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))\s*(?:,|from\b)/.exec(impWindow);
+          const localId = defM?.[1] ?? defM?.[2];
+          if (localId && idents.has(localId)) return true;
+        }
       }
       return false;
     }
@@ -633,14 +657,23 @@ export async function graphImports(
   const seen = new Set<string>();
   for (const entry of resolved) {
     const itemPath = toGraphDisplayRel(displayBase, projectRoot, entry.canonicalPath);
-    const filteredSyms = entry.symbols.filter(s => s && s !== "_");
-    if (entry.symbols.length > 0 && filteredSyms.length === 0) continue;
-    if (filteredSyms.length > 0) {
-      for (const sym of filteredSyms) {
+    const spanList = entry.symbolSpans?.length
+      ? entry.symbolSpans.filter(s => s.name && s.name !== "_")
+      : entry.symbols.filter(s => s && s !== "_").map(name => ({ name, localName: undefined }));
+    if ((entry.symbolSpans?.length || entry.symbols.length) > 0 && spanList.length === 0) continue;
+    if (spanList.length > 0) {
+      for (const sp of spanList) {
+        const sym = (sp.name === "default" || sp.name === "*") && sp.localName ? sp.localName : sp.name;
         const key = `${itemPath}\0${sym}\0${entry.specifier}\0${entry.line}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        expanded.push({ path: itemPath, symbol: sym, specifier: entry.specifier, line: entry.line });
+        expanded.push({
+          path: itemPath,
+          symbol: sym,
+          ...(sp.localName && sp.localName !== sym ? { localName: sp.localName } : {}),
+          specifier: entry.specifier,
+          line: entry.line,
+        });
       }
     } else {
       const key = `${itemPath}\0\0${entry.specifier}\0${entry.line}`;
@@ -911,10 +944,15 @@ export async function graphCallers(
     const nativeCandidates = symbol
       ? (goReceiverMethodMatch
           ? [
-              `${relTargetForGraph}:${symbol}`,
               `${relTargetForGraph}:${goReceiverMethodMatch[1]!}.${goReceiverMethodMatch[2]!}`,
+              `${relTargetForGraph}:${symbol}`,
               `${relTargetForGraph}:${goReceiverMethodMatch[2]!}`,
             ]
+          : isRustTarget && symbol.includes("::")
+            ? [
+                `${relTargetForGraph}:${symbol}`,
+                `${relTargetForGraph}:${symbol.split("::").pop()!}`,
+              ]
           : [`${relTargetForGraph}:${symbol}`])
       : [relTargetForGraph];
     let nativeRefs: {
@@ -924,7 +962,7 @@ export async function graphCallers(
       totalCallers?: number;
     } | undefined;
     for (const nativeTarget of nativeCandidates) {
-      nativeRefs = await queryPiNavGraphWithSync<{
+      const candidateRefs = await queryPiNavGraphWithSync<{
         found?: boolean;
         callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string }>;
         totalCallers?: number;
@@ -938,7 +976,12 @@ export async function graphCallers(
         signal: options.signal,
         timeoutMs: 2_000,
       }, [relTargetForGraph]);
-      if (nativeRefs?.ready === true && nativeRefs.found) break;
+      if (!nativeRefs || (candidateRefs?.ready === true && candidateRefs.found && (candidateRefs.callers?.length ?? 0) > 0)) {
+        nativeRefs = candidateRefs;
+      } else if (!nativeRefs.found && candidateRefs?.ready === true && candidateRefs.found) {
+        nativeRefs = candidateRefs;
+      }
+      if (candidateRefs?.ready === true && candidateRefs.found && (candidateRefs.callers?.length ?? 0) > 0) break;
     }
     if (nativeRefs?.ready === true && nativeRefs.found && Array.isArray(nativeRefs.callers)) {
       const seenFiles = new Set<string>();

@@ -5,7 +5,7 @@ import { formatHeader, formatNumberedLines, intervalsFromLineNumbers } from "../
 import { computeTag, snapshots } from "../core/snapshot-store.ts";
 import { resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
 import { nativeSourceEvidence, nativeRecords } from "../core/pi-nav-evidence.ts";
-import { callPiNav, callAnalysisNavigation, graphQueryWithPiNav, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { callPiNav, callAnalysisNavigation, graphQueryWithPiNav, graphSyncWithPiNav, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
 import { canonicalProjectPath, detectNearestPackageRoot, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resultText } from "../core/navigation-clean.ts";
 import { renderGrepCall, renderGrepResult } from "../core/tui-render.ts";
@@ -1291,6 +1291,38 @@ export function registerGrepTool(
                       }
                     }
                   }
+                  // Also enrich Connections callers from warm `graph.sqlite` (e.g. Rust `enum_variant` `State::SubmoduleShort`!).
+                  if (callers.length === 0 && testCallerCount === 0 && remainingBudget() > 35) {
+                    for (const defFile of defFiles.slice(0, 2)) {
+                      const gRes = await graphQueryWithPiNav<{
+                        found?: boolean;
+                        callers?: Array<{ path: string; line: number; symbol?: string | null; role?: string }>;
+                      }>({
+                        root: sourceRoot,
+                        op: "refs",
+                        target: `${defFile}:${authoredPattern}`,
+                        limit: 15,
+                        onePerFile: true,
+                        timeoutMs: Math.min(120, remainingBudget()),
+                        signal,
+                      }).catch(() => undefined);
+                      if (!gRes?.ready || !gRes.found) continue;
+                      for (const c of gRes.callers ?? []) {
+                        if (!c.path || defFiles.includes(c.path) || !globMatch(c.path)) continue;
+                        const line = Number(c.line ?? 0);
+                        const callerFn = typeof c.symbol === "string" && c.symbol.trim() ? c.symbol.trim() : "";
+                        const cKey = `${c.path}:${line}:${callerFn}`;
+                        if (seenCallers.has(cKey)) continue;
+                        seenCallers.add(cKey);
+                        if (c.role === "test" || c.role === "mock" || isTestPath(c.path)) {
+                          testCallerCount += 1;
+                        } else if (callers.length < 5) {
+                          const locStr = line >= 1 ? `${c.path}:${line}` : c.path;
+                          callers.push(callerFn ? `${locStr} (in ${callerFn})` : locStr);
+                        }
+                      }
+                    }
+                  }
                   if (callers.length > 0 || testCallerCount > 0 || callees.length > 0) {
                     const footerLines = [`Connections:`, `  @def ${definitions.join(", ")}`];
                     if (callers.length > 0 || testCallerCount > 0) {
@@ -1505,12 +1537,15 @@ export function registerGrepTool(
               const seenCallerKeys = new Set<string>();
               const implList: Array<{ path: string; symbol: string; line: number }> = [];
               const seenImplKeys = new Set<string>();
+              let totalGraphCallers = 0;
+              let primaryHubRel: string | undefined;
               for (const probeRel of probeFiles) {
                 const budget = Math.min(120, remainingBudget());
                 if (budget <= 20) break;
                 const gRes = await graphQueryWithPiNav<{
                   found?: boolean;
                   callers?: Array<{ path: string; line: number; role?: string; edgeKind?: string }>;
+                  totalCallers?: number;
                   implements?: Array<{ direction?: string; path: string; symbol?: string | null; line?: number }>;
                 }>({
                   root: sourceRoot,
@@ -1523,6 +1558,10 @@ export function registerGrepTool(
                   signal,
                 });
                 if (!gRes?.ready || !gRes.found) continue;
+                if (!primaryHubRel) primaryHubRel = probeRel;
+                if (typeof gRes.totalCallers === "number" && gRes.totalCallers > totalGraphCallers) {
+                  totalGraphCallers = gRes.totalCallers;
+                }
                 for (const c of (gRes.callers ?? [])) {
                   if (!c.path || c.path === probeRel) continue;
                   const ek = String(c.edgeKind ?? "calls");
@@ -1572,8 +1611,24 @@ export function registerGrepTool(
                 const moreImpls = implList.length > 4 ? ` (+${implList.length - 4} more)` : "";
                 graphLines.push(`[Graph] ${authoredPattern} implementations (${implList.length}): ${shownImpls.join(", ")}${moreImpls}`);
               }
+              // Precision Blast-Radius Hub Cue: strictly on multi-file repos (>20 files) with real non-trivial fan-out
+              // exceeding inline matches (`prodCallers >= 3 || siblingImpls >= 2`) — 0 cues on leaf helpers or <=20-file repos.
+              const effectiveProdCallers = Math.max(runtimeCallers.length, totalGraphCallers);
+              const hasUnshownFanOut = runtimeCallers.some(c => c.missed) || effectiveProdCallers > matchedRelPaths.size || implList.length >= 2;
+              if (primaryHubRel && (effectiveProdCallers >= 3 || implList.length >= 2) && hasUnshownFanOut && remainingBudget() > 25) {
+                const st = await graphSyncWithPiNav({ root: sourceRoot, statusOnly: true, timeoutMs: 25, signal }).catch(() => undefined);
+                const repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+                if (repoFiles > 20) {
+                  const cueParts: string[] = [];
+                  if (effectiveProdCallers >= 3) cueParts.push(`${effectiveProdCallers} callers`);
+                  if (implList.length >= 2) cueParts.push(`${implList.length} peers`);
+                  if (cueParts.length > 0) {
+                    graphLines.push(`[Graph: ${cueParts.join(", ")} -> refs(${JSON.stringify(`${primaryHubRel}::${authoredPattern}`)})]`);
+                  }
+                }
+              }
               if (graphLines.length > 0) {
-                const graphFooter = `\n\n${graphLines.slice(0, 2).join("\n")}`;
+                const graphFooter = `\n\n${graphLines.slice(0, 3).join("\n")}`;
                 if (count(`${text}${graphFooter}`) <= maxTokens) {
                   text = `${text}${graphFooter}`;
                 }

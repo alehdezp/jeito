@@ -1,7 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { resolve } from "node:path";
+import { extname, relative, resolve } from "node:path";
 import { harnessEnvelope, nativeToolResult, referenceTokenCount } from "../core/harness-result.ts";
-import { callPiNav, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { callPiNav, graphQueryWithPiNav, graphSyncWithPiNav, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { CODE_EDGE_EXTS, isTestLikePath } from "../core/edges-footer.ts";
 import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resolveNavigationScope, resultText } from "../core/navigation-clean.ts";
 import { renderFindCall, renderFindResult } from "../core/tui-render.ts";
@@ -112,6 +113,60 @@ export function registerFindTool(
           const interpretation = returned === 0 && complete
             ? (escalationText ? "" : `\n\n0 matches (visibility=${String(request.visibility)}; not an exact path-existence check).`)
             : !complete ? `\n\nPartial discovery (${String(completeness.reason ?? "unknown")}); absence not established.` : "";
+          // Precision Blast-Radius Hub Cue on focused file finds in multi-file repos (>20 files):
+          // 0 cues on leaf files, directories, broad sweeps (>15 hits), or <=20-file repos.
+          let hubCueText = "";
+          if (!options.callNative && complete && returned >= 1 && returned <= 15 && request.type !== "directory" && !signal?.aborted) {
+            try {
+              const canonRoot = canonicalProjectPath(root);
+              const canonScope = canonicalProjectPath(resolved.scope);
+              const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 80, signal, callNative }).catch(() => undefined);
+              const repoFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+              if (repoFiles > 20) {
+                const rawEntries = Array.isArray(output.structured?.data?.entries) ? output.structured.data.entries : [];
+                const codeCandidates: string[] = [];
+                for (const ent of rawEntries) {
+                  const rawPath = typeof ent === "string" ? ent : String(ent?.path ?? "");
+                  if (!rawPath || (typeof ent === "object" && ent?.kind === "directory")) continue;
+                  if (!CODE_EDGE_EXTS.has(extname(rawPath).toLowerCase()) || isTestLikePath(rawPath)) continue;
+                  const relFromRoot = relative(canonRoot, resolve(canonScope, rawPath)).replace(/\\/g, "/");
+                  if (relFromRoot && !relFromRoot.startsWith("..") && !codeCandidates.includes(relFromRoot)) {
+                    codeCandidates.push(relFromRoot);
+                  }
+                  if (codeCandidates.length >= 2) break;
+                }
+                const cueLines: string[] = [];
+                for (const relPath of codeCandidates) {
+                  const [gRef, gSib] = await Promise.all([
+                    graphQueryWithPiNav<{
+                      found?: boolean;
+                      callers?: Array<{ path: string; role?: string }>;
+                      totalCallers?: number;
+                      implements?: Array<{ path: string }>;
+                    }>({ root: canonRoot, op: "refs", target: relPath, runtimeOnly: true, onePerFile: true, limit: 15, timeoutMs: 80, signal, callNative }).catch(() => undefined),
+                    graphQueryWithPiNav<{
+                      ready?: boolean;
+                      siblings?: Array<{ path: string }>;
+                    }>({ root: canonRoot, op: "sibling_cowiring", target: relPath, limit: 10, timeoutMs: 60, signal, callNative }).catch(() => undefined),
+                  ]);
+                  const prodCallers = gRef?.ready && gRef.found
+                    ? Math.max((gRef.callers ?? []).filter(c => c.path && c.path !== relPath && !isTestLikePath(c.path)).length, typeof gRef.totalCallers === "number" ? gRef.totalCallers : 0)
+                    : 0;
+                  const peerCount = Math.max(
+                    gRef?.ready && gRef.found ? (gRef.implements ?? []).length : 0,
+                    gSib?.ready && Array.isArray(gSib.siblings) ? gSib.siblings.filter(s => s.path && s.path !== relPath).length : 0,
+                  );
+                  if (prodCallers >= 3 || peerCount >= 2) {
+                    const parts: string[] = [];
+                    if (prodCallers >= 3) parts.push(`${prodCallers} callers`);
+                    if (peerCount >= 2) parts.push(`${peerCount} peers`);
+                    cueLines.push(`[Graph: ${parts.join(", ")} -> refs(${JSON.stringify(relPath)})]`);
+                  }
+                }
+                if (cueLines.length > 0) hubCueText = `\n${cueLines.join("\n")}`;
+              }
+            } catch {}
+          }
           const structuredForDetails = inCodemode && Array.isArray(output.structured?.data?.entries) && output.structured.data.entries.length > 200
             ? {
               ...output.structured,
@@ -123,7 +178,7 @@ export function registerFindTool(
               },
             }
             : output.structured;
-          const response = withToolCallNormalizations(nativeToolResult(`${text}${renderPatternOutcomes(output.structured)}${interpretation}${escalationText}`, structuredForDetails, harnessEnvelope({
+          const response = withToolCallNormalizations(nativeToolResult(`${text}${renderPatternOutcomes(output.structured)}${interpretation}${escalationText}${hubCueText}`, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
             summary: complete ? "Path discovery completed." : "Path discovery returned an honest partial result.",
             next_actions: [], artifacts: [], diagnostics: [...(output.structured.diagnostics ?? []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],

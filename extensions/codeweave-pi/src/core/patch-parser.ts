@@ -81,6 +81,7 @@ interface PendingMatch {
   oldRawRows: Array<{ text: string; explicit: boolean }>;
   newRawRows: Array<{ text: string; explicit: boolean }>;
   deferredUnifiedBlanks: number;
+  lastUnifiedKind?: "-" | "+" | " ";
   deferredOldBlanks: number;
   deferredNewBlanks: number;
 }
@@ -199,32 +200,51 @@ function parsePatchSection(input: string): ParsedPatch {
         }
         pendingMatch.phase = "with";
         pendingMatch.deferredUnifiedBlanks = 0;
+        pendingMatch.lastUnifiedKind = undefined;
         pendingMatch.deferredOldBlanks = 0;
         continue;
       }
       if (pendingMatch.phase === "unified") {
-        const flushUnifiedBlanks = () => {
+        const flushUnifiedBlanks = (nextKind: "-" | "+" | " ") => {
+          if (pendingMatch!.deferredUnifiedBlanks === 0) return;
+          const prevKind = pendingMatch!.lastUnifiedKind;
+          let pushOld = true;
+          let pushNew = true;
+          if (prevKind === "-" && nextKind === "-") {
+            // Blank line inside a contiguous -OLD block belongs strictly to oldRows.
+            pushNew = false;
+          } else if (prevKind === "+" && nextKind === "+") {
+            // Blank line inside a contiguous +NEW block belongs strictly to newRows.
+            pushOld = false;
+          } else if (prevKind === "-" && nextKind === "+") {
+            // Bare empty separator line between -OLD and +NEW is visual spacing, not a literal blank line.
+            pushOld = false;
+            pushNew = false;
+          }
           for (let count = 0; count < pendingMatch!.deferredUnifiedBlanks; count++) {
-            pendingMatch!.oldRows.push("");
-            pendingMatch!.newRows.push("");
+            if (pushOld) pendingMatch!.oldRows.push("");
+            if (pushNew) pendingMatch!.newRows.push("");
           }
           pendingMatch!.deferredUnifiedBlanks = 0;
         };
         if (raw.startsWith("-")) {
-          flushUnifiedBlanks();
+          flushUnifiedBlanks("-");
           pendingMatch.oldRows.push(raw.slice(1));
+          pendingMatch.lastUnifiedKind = "-";
           continue;
         }
         if (raw.startsWith("+")) {
-          flushUnifiedBlanks();
+          flushUnifiedBlanks("+");
           pendingMatch.newRows.push(raw.slice(1));
+          pendingMatch.lastUnifiedKind = "+";
           continue;
         }
         if (raw.startsWith(" ") && !isHeaderOrOperation(trimmed)) {
-          flushUnifiedBlanks();
+          flushUnifiedBlanks(" ");
           const contextLine = raw.slice(1);
           pendingMatch.oldRows.push(contextLine);
           pendingMatch.newRows.push(contextLine);
+          pendingMatch.lastUnifiedKind = " ";
           continue;
         }
         if (trimmed === "") {

@@ -1099,6 +1099,7 @@ fn kind_label(node: tree_sitter::Node, lines: &[&str], lang: crate::types::Lang)
         "trait_declaration" | "trait_item" => "trait",
         "type_alias_declaration" | "type_item" | "type_declaration" => "type",
         "enum_item" | "enum_declaration" => "enum",
+        "enum_variant" => "enum_variant",
         "lexical_declaration" | "variable_declaration" => "variable",
         "const_item" | "const_declaration" => "const",
         "static_item" => "static",

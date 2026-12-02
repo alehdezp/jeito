@@ -24,6 +24,7 @@ pub(crate) const DEFINITION_KINDS: &[&str] = &[
     "init_declaration",
     // Enums
     "enum_item",
+    "enum_variant",
     "enum_declaration",
     // Variables, constants & properties (Kotlin, C#, Swift)
     "lexical_declaration",
@@ -409,7 +410,7 @@ pub(crate) fn definition_weight(kind: &str) -> u16 {
         | "init_declaration"
         | "decorated_definition" => 100,
         "impl_item" | "object_declaration" => 90,
-        "const_item" | "const_declaration" | "static_item" => 80,
+        "const_item" | "const_declaration" | "static_item" | "enum_variant" => 80,
         "mod_item" | "namespace_definition" | "property_declaration" => 70,
         "lexical_declaration" | "variable_declaration" => 40,
         "variable_assignment" => 60,
