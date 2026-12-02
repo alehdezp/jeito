@@ -1291,6 +1291,16 @@ test("Piece 1C: mechanical unresolved-failing-test gate catches dropped suiteB.t
       details: { exitCode: 0 },
     });
     assert.deepEqual(gate.snapshot().unresolvedFailedTestFiles, []);
+    // R2-BLOCKER-3: solo suiteB.test.mjs pass clears unresolvedFailedTestFiles, while the multi-file
+    // suiteA+suiteB invocation stays in unresolvedFlakySuites until the full multi-file suite passes cleanly!
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 1);
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/suiteA.test.mjs tests/suiteB.test.mjs" },
+      content: [{ type: "text", text: "✔ suiteA passes\n✔ suiteB passes" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 0);
 
     const commitObs = gate.observeToolResult({
       toolName: "bash",

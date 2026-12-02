@@ -16,13 +16,19 @@ import { isMainThread, Worker } from "node:worker_threads";
 const ACTIVE = process.env.JEITO_CHRONOS_ACTIVE === "1";
 const IS_INTERNAL_WORKER = process.env.JEITO_CHRONOS_INTERNAL_WORKER === "1";
 
-if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosInstalled) {
+const IS_PKG_MANAGER_CLI =
+  /(?:^|[\\/])(?:npm-cli\.js|npx-cli\.js|pnpm\.cjs|yarn(?:\.js)?|corepack(?:\.c?js)?)(?:$|\?)/.test(
+    String(process.argv[1] || ""),
+  );
+
+if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !IS_PKG_MANAGER_CLI && !globalThis.__jeitoChronosInstalled) {
   globalThis.__jeitoChronosInstalled = true;
 
   const require = createRequire(import.meta.url);
   const fs = require("node:fs");
   const fsp = require("node:fs/promises");
   const net = require("node:net");
+  const os = require("node:os");
 
   let sqliteMod = null;
   try {
@@ -37,6 +43,8 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const origCloseSync = fs.closeSync.bind(fs);
   const origRealpathSync = fs.realpathSync.bind(fs);
   const origReadFileSync = fs.readFileSync.bind(fs);
+  const origExistsSync = fs.existsSync.bind(fs);
+  const origLstatSync = fs.lstatSync.bind(fs);
   const origWriteFileSync = fs.writeFileSync.bind(fs);
   const origAppendFileSync = fs.appendFileSync.bind(fs);
   const origRenameSync = fs.renameSync.bind(fs);
@@ -642,6 +650,49 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
     return /\.(?:mjs|cjs|js|ts|tsx|jsx|d\.ts|map|node|wasm)$/i.test(canonPath);
   }
 
+  const CANON_CWD = canonicalizePath(process.cwd());
+  const CANON_TMP = canonicalizePath(os.tmpdir());
+  const SELF_PRELOAD_MARK = "chronos-preload.mjs";
+  const HARNESS_MODULE_RE = /(?:^node:|\/node_modules\/(?:@?vitest|tinypool|jest|@jest|mocha|chai|ava|tap|playwright|@playwright|undici)\/)/i;
+
+  function isPackageManifestPath(canonPath) {
+    const norm = canonPath.replace(/\\/g, "/");
+    const base = norm.slice(norm.lastIndexOf("/") + 1).toLowerCase();
+    return (
+      base === "package.json"
+      || base === "package-lock.json"
+      || base === "npm-shrinkwrap.json"
+      || /^tsconfig(?:\.[^/]+)?\.json$/.test(base)
+      || /^jsconfig(?:\.[^/]+)?\.json$/.test(base)
+    );
+  }
+
+  function isWorkspaceOrTempStatePath(canonPath) {
+    if (!canonPath) return false;
+    const norm = canonPath.replace(/\\/g, "/");
+    const curCwd = canonicalizePath(process.cwd()).replace(/\\/g, "/");
+    const initCwd = CANON_CWD.replace(/\\/g, "/");
+    const initTmp = CANON_TMP.replace(/\\/g, "/");
+    if (initCwd && norm.startsWith(`${initCwd}/`)) return true;
+    if (curCwd && curCwd !== initCwd && norm.startsWith(`${curCwd}/`)) return true;
+    if (initTmp && norm.startsWith(`${initTmp}/`)) return true;
+    if (
+      norm.startsWith("/tmp/")
+      || norm.startsWith("/private/tmp/")
+      || norm.startsWith("/var/tmp/")
+      || norm.startsWith("/private/var/tmp/")
+      || norm.startsWith("/var/folders/")
+      || norm.startsWith("/private/var/folders/")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isTrackedStateReadPath(canonPath) {
+    return !shouldIgnoreFsPath(canonPath) && !isCodeFilePath(canonPath) && !isPackageManifestPath(canonPath);
+  }
+
   function isExclusiveOpenFlags(flags) {
     if (typeof flags === "string") return flags.includes("x");
     if (typeof flags === "number") {
@@ -819,7 +870,7 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
 
   fs.readFileSync = function chronosReadFileSync(p, options) {
     const canon = canonicalizePath(p);
-    const ignored = shouldIgnoreFsPath(canon) || isCodeFilePath(canon);
+    const ignored = !isTrackedStateReadPath(canon);
     const label = ignored ? "" : stampCurrentSyncOp(`fs.readFileSync("${canon.slice(-64)}")`);
     const t0 = performance.now();
     try {
@@ -830,6 +881,13 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
         appendEvent({ plane: "B", op: "read", path: canon, hasLock: isPathLocked(canon) });
       }
       return res;
+    } catch (err) {
+      if (!ignored && err && err.code === "ENOENT") {
+        recentReadPaths.set(canon, Date.now());
+        recentReadDirs.set(dirname(canon), canon);
+        appendEvent({ plane: "B", op: "read", path: canon, hasLock: isPathLocked(canon) });
+      }
+      throw err;
     } finally {
       if (!ignored) {
         const durationMs = Math.round(performance.now() - t0);
@@ -845,6 +903,32 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
         }
       }
     }
+  };
+
+  fs.existsSync = function chronosExistsSync(p) {
+    const exists = origExistsSync(p);
+    const canon = canonicalizePath(p);
+    if (
+      isTrackedStateReadPath(canon)
+      && isWorkspaceOrTempStatePath(canon)
+      && !canon.endsWith(".lock")
+      && !canon.endsWith(".tmp")
+      && !isHarnessInternalCaller()
+    ) {
+      let isDir = false;
+      if (exists) {
+        try {
+          isDir = origLstatSync(p).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      if (!isDir) {
+        recentReadPaths.set(canon, Date.now());
+        appendEvent({ plane: "B", op: "read", path: canon, hasLock: isPathLocked(canon) });
+      }
+    }
+    return exists;
   };
 
   fs.writeFileSync = function chronosWriteFileSync(p, data, options) {
@@ -947,8 +1031,6 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const PCT_MAX_DELAY_MS = 5;
   const PCT_MAX_HOLD_MS = 50;
   const PCT_EST_STEPS = 24;
-  const SELF_PRELOAD_MARK = "chronos-preload.mjs";
-  const HARNESS_MODULE_RE = /(?:^node:|\/node_modules\/(?:@?vitest|tinypool|jest|@jest|mocha|chai|ava|tap|playwright|@playwright|undici)\/)/i;
 
   function isHarnessInternalCaller() {
     const prevPrepare = Error.prepareStackTrace;
@@ -1140,8 +1222,19 @@ if (ACTIVE && isMainThread && !IS_INTERNAL_WORKER && !globalThis.__jeitoChronosI
   const wrapFspReadFile = async function chronosFspReadFile(p, options) {
     const fromHarness = PCT_ENABLED && isHarnessInternalCaller();
     const canon = canonicalizePath(p);
-    const res = await origFspReadFile(p, options);
-    if (!shouldIgnoreFsPath(canon) && !isCodeFilePath(canon)) {
+    const tracked = isTrackedStateReadPath(canon);
+    let res;
+    try {
+      res = await origFspReadFile(p, options);
+    } catch (err) {
+      if (tracked && err && err.code === "ENOENT") {
+        recentReadPaths.set(canon, Date.now());
+        recentReadDirs.set(dirname(canon), canon);
+        appendEvent({ plane: "B", op: "read", path: canon, hasLock: isPathLocked(canon) });
+      }
+      throw err;
+    }
+    if (tracked) {
       recentReadPaths.set(canon, Date.now());
       recentReadDirs.set(dirname(canon), canon);
       appendEvent({ plane: "B", op: "read", path: canon, hasLock: isPathLocked(canon) });

@@ -49,7 +49,7 @@ Use this lookup table to pick the shortest, highest-signal path on the first try
 | **Behavioral diff or `1×` vs `10×` design shootout** | `diff({ view: "behavior" })` / `tx.fork({ planA, planB }, { test: "npm test" })` | Proves fail-on-`HEAD` / pass-on-worktree automatically, or benchmarks competing patches in isolated CoW clones. |
 | **Concurrency, TOCTOU, or stall bug** | `refs("state.db")` -> `verify.race("npm test", { actors: 4, schedules: 8 })` or `verify.race({ setup, actor, invariant, actors: 4, schedules: 8 })` | Deterministic multi-actor schedule + event-loop stall verification with replayable seed. |
 | **Knowledge vault / ADR supersession audit (50–500+ docs)** | `docs_search({ queries: [...], glob: "!catalog/**" })` or `docs_search("topic", { view: "claims" })` -> `read(hit.read_selector)` | Returns transitive supersession (`closureComplete`, `superseded`, `supersededBy`), `conflicts`, and `corpus.exhaustiveLiteralZero` in 1 call. **Never `.map()` away these metadata fields** into a 24-file raw read loop. |
-| **Live browser DOM, CSS, token, or responsive QA *(when `ego-browser` is installed)*** | `ego.run(r'''await page.setViewport({ width: 390, height: 844 }); await page.goto(url); await page.fill(...); return { audit: await page.audit({ checkLayout: true }), styles: await page.styles(".card") };''', { screenshot: true })` | Single-call CSS tokens, `@eN` refs, mobile/sticky-footer occlusion collisions, console/network errors, computed styles, rerender-safe `page.fill()`, and inline PNG pixels. |
+| **Live browser DOM, CSS, token, or responsive QA *(when `ego-browser` is installed)*** | `ego.run(r'''await page.setViewport({ width: 390, height: 844 }); await page.goto(url); await page.fill(...); return { audit: await page.audit({ checkLayout: true, viewports }), styles: await page.styles(".card") };''', { screenshot: true })` | Single-call CSS tokens, `@eN` refs, mobile/sticky-footer occlusion collisions, console/network errors, computed styles, rerender-safe `page.fill()`, and inline PNG pixels. |
 | **Authenticated browser journeys *(when `ego-browser` is installed)*** | `ego.snapshot({ url })` -> `ego.act("@e1", "click")` *(or `ego.actSequence` / `ego.inspect` for short selector checks)* | Reuses live Chromium profile, auto-redacts password/secret inputs, survives DOM rerenders. |
 | **Visual diff or animation timing *(when `ego-browser` is installed)*** | `ego.visualDiff({ url, viewports })` / `ego.captureStrip({ url, action: { click: "#open" }, framesMs })` | Pixel diff mapped to React fiber `Component.tsx:line`; multi-frame WAAPI/CSS transition strip. |
 | **External API / spec research** | Parallel `all({ web: tools.web_search({ query, lane: "web" }), sem: tools.web_search({ query, lane: "semantic" }), x: tools.web_search({ query, lane: "x" }), lib: tools.context7(...) }, { settle: true })` -> `tools.web_fetch` -> `read(cachePath)` | Multi-lane discovery in 1 turn; primary-source JSON/YAML/specs read directly from `.cache/web/`. |
@@ -88,7 +88,7 @@ const sections = await read(active);
 const ui = await ego.run(r'''
 await page.goto("http://127.0.0.1:4173", { waitUntil: "networkidle" });
 await page.fill('input[name="workspaceName"]', "Acme Corp");
-return { audit: await page.audit(), card: await page.styles(".card", ["borderRadius", "padding"]) };
+return { audit: await page.audit({ checkLayout: true, viewports }), card: await page.styles(".card", ["borderRadius", "padding"]) };
 ''', { screenshot: true });
 
 // E. Locked-test reproduction -> in-place edit -> zero-retype disk graduation

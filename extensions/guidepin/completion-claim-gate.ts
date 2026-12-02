@@ -72,6 +72,7 @@ export interface CompletionGateEvaluation {
   unverifiedFiles: string[];
   unresolvedFailedTestFiles: string[];
   unresolvedFlakySuites?: UnresolvedBroadSuiteEntry[];
+  unresolvedBroadSuites?: UnresolvedBroadSuiteEntry[];
   retractedBeliefs: JustifiedBelief[];
   nudgeMessage?: string;
 }
@@ -109,6 +110,7 @@ export interface CompletionGateSnapshot {
   mutatedFiles: string[];
   unresolvedFailedTestFiles: string[];
   unresolvedFlakySuites: UnresolvedBroadSuiteEntry[];
+  unresolvedBroadSuites: UnresolvedBroadSuiteEntry[];
   preEditBaselineFailures: string[];
   beliefs: JustifiedBelief[];
   retractedBeliefs: JustifiedBelief[];
@@ -934,6 +936,11 @@ export function formatUnresolvedFlakySuiteWarning(entry: UnresolvedBroadSuiteEnt
   return `[L2_FLAKY_UNRESOLVED: broad suite "${entry.broadCmd}" failed (${keys}) and was only re-verified with narrowed filter "${narrow}"; re-run "${entry.broadCmd}" cleanly before claiming completion]`;
 }
 
+export function formatUnresolvedBroadSuiteWarning(entry: UnresolvedBroadSuiteEntry): string {
+  const keys = entry.failingKeys.length > 0 ? entry.failingKeys.join(", ") : "exit non-zero";
+  return `[UNRESOLVED FAILING TEST SUITE: broad suite "${entry.broadCmd}" failed (${keys}) and has not passed since — re-run "${entry.broadCmd}" to EXIT 0 before claiming green or committing]`;
+}
+
 function normalizeCanonicalCwd(raw: unknown): string {
   if (typeof raw !== "string" || !raw.trim()) return ".";
   const norm = normalizeTrackPath(raw.trim()).replace(/\/+$/, "");
@@ -1206,10 +1213,20 @@ function isPassingVerificationCodemode(event: ToolResultLike): boolean {
 }
 
 const CAVEAT_OR_NEGATION_RE =
-  /\b(?:not\s+all\b|not\s+(?:yet\s+)?(?:verified|tested|run|fixed|passing|resolved)|unverified|untested|(?:haven'?t|hasn'?t|have\s+not|has\s+not|did\s+not|didn'?t)\s+(?:yet\s+)?(?:been\s+)?(?:verif|confirm|fix|resolv|run|test|pass)|cannot\s+(?:verify|run\s+tests?)|could\s+not\s+(?:verify|run\s+tests?)|unable\s+to\s+(?:verify|run\s+tests?)|still\s+fail(?:s|ing)?|tests?\s+(?:not\s+run|were\s+not\s+run|skipped|remaining|pending)|needs?\s+verification|remains?\s+untested|without\s+running\s+tests?)/i;
+  /\b(?:not\s+all\b|not\s+(?:yet\s+)?(?:verified|confirmed|tested|run|fixed|passing|resolved)|unverified|untested|(?:haven'?t|hasn'?t|have\s+not|has\s+not|did\s+not|didn'?t)\s+(?:yet\s+)?(?:been\s+)?(?:verif|confirm|fix|resolv|run|test|pass)|cannot\s+(?:verify|run\s+tests?)|could\s+not\s+(?:verify|run\s+tests?)|unable\s+to\s+(?:verify|run\s+tests?)|still\s+fail(?:s|ing)?|tests?\s+(?:not\s+run|were\s+not\s+run|skipped|remaining|pending)|needs?\s+verification|remains?\s+untested|without\s+running\s+tests?)/i;
 
 const CLAUSE_NEGATION_RE =
-  /\b(?:cannot|can't|could\s+not|won't|will\s+not|unable\s+to|do\s+not|don't|not|never)\b/gi;
+  /\b(?:couldn'?t|wouldn'?t|shouldn'?t|didn'?t|haven'?t|hasn'?t|isn'?t|aren'?t|wasn'?t|weren'?t|can'?t|won'?t|don'?t|cannot|could\s+not|will\s+not|do\s+not|unable\s+to|not|never)\b/gi;
+
+const CONTRASTIVE_CLAUSE_SPLIT_RE =
+  /;|(?:,\s*|\s+)(?:but|however|though|although)\b|(?:,\s*yet\b|(?<!\b(?:not|never|haven'?t|hasn'?t|didn'?t|don'?t|can'?t|won'?t|couldn'?t|wouldn'?t|shouldn'?t|isn'?t|aren'?t|wasn'?t|weren'?t))\s+yet\b)(?=\s+[^,.;!?])/i;
+
+function splitContrastiveClauses(sentence: string): string[] {
+  return sentence
+    .split(CONTRASTIVE_CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
 
 function isClauseNegated(sentence: string, matchIndex: number): boolean {
   if (matchIndex <= 0) return false;
@@ -1256,11 +1273,13 @@ export function detectUnverifiedCompletionClaim(text: string): { matched: boolea
     .filter(Boolean);
 
   for (const sentence of sentences) {
-    if (CAVEAT_OR_NEGATION_RE.test(sentence)) continue;
-    for (const match of sentence.matchAll(COMPLETION_CLAIM_GLOBAL_RE)) {
-      if (isClauseNegated(sentence, match.index ?? 0)) continue;
-      const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
-      return { matched: true, snippet };
+    for (const clause of splitContrastiveClauses(sentence)) {
+      if (CAVEAT_OR_NEGATION_RE.test(clause)) continue;
+      for (const match of clause.matchAll(COMPLETION_CLAIM_GLOBAL_RE)) {
+        if (isClauseNegated(clause, match.index ?? 0)) continue;
+        const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+        return { matched: true, snippet };
+      }
     }
   }
   return { matched: false };
@@ -1275,11 +1294,13 @@ function detectLiveEndToEndClaim(text: string): { matched: boolean; snippet?: st
     .filter(Boolean);
 
   for (const sentence of sentences) {
-    if (CAVEAT_OR_NEGATION_RE.test(sentence)) continue;
-    for (const match of sentence.matchAll(LIVE_END_TO_END_CLAIM_GLOBAL_RE)) {
-      if (isClauseNegated(sentence, match.index ?? 0)) continue;
-      const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
-      return { matched: true, snippet };
+    for (const clause of splitContrastiveClauses(sentence)) {
+      if (CAVEAT_OR_NEGATION_RE.test(clause)) continue;
+      for (const match of clause.matchAll(LIVE_END_TO_END_CLAIM_GLOBAL_RE)) {
+        if (isClauseNegated(clause, match.index ?? 0)) continue;
+        const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+        return { matched: true, snippet };
+      }
     }
   }
   return { matched: false };
@@ -1317,6 +1338,27 @@ export function createCompletionClaimGate() {
   const getUnresolvedFlakySuites = (): UnresolvedBroadSuiteEntry[] =>
     Array.from(unresolvedBroadSuites.values())
       .filter((entry) => entry.narrowedPasses.length > 0)
+      .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
+      .map((entry) => ({
+        ...entry,
+        files: [...entry.files],
+        failingKeys: [...entry.failingKeys],
+        narrowedPasses: entry.narrowedPasses.map((p) => ({ ...p })),
+      }));
+
+  const getUncoveredBroadSuites = (): UnresolvedBroadSuiteEntry[] =>
+    Array.from(unresolvedBroadSuites.values())
+      .filter((entry) => entry.narrowedPasses.length === 0)
+      .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
+      .map((entry) => ({
+        ...entry,
+        files: [...entry.files],
+        failingKeys: [...entry.failingKeys],
+        narrowedPasses: [],
+      }));
+
+  const getAllUnresolvedBroadSuites = (): UnresolvedBroadSuiteEntry[] =>
+    Array.from(unresolvedBroadSuites.values())
       .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
       .map((entry) => ({
         ...entry,
@@ -1447,9 +1489,10 @@ export function createCompletionClaimGate() {
         if (entry.canonicalCwd !== canonicalCwd) continue;
         if (broadPassCoversSuite(segParsed, segCmd, entry)) {
           unresolvedBroadSuites.delete(mapKey);
-        } else if (entry.files.length === 0 && narrowedPassTargetsSuite(segParsed, entry)) {
-          // Single-file or partial subset pass that does not cover a failed broad package suite
-          // (e.g. `npm test` failed -> `node --test tests/a.test.mjs`) counts as narrowed re-verification.
+        } else if (narrowedPassTargetsSuite(segParsed, entry)) {
+          // Single-file or partial subset pass that does not cover a failed broad/multi-file suite
+          // (e.g. `npm test` failed -> `node --test tests/a.test.mjs`, or multi-file `node --test a b` -> solo `node --test b`)
+          // counts as narrowed re-verification until the broad suite passes cleanly.
           entry.narrowedPasses.push({ cmd: segCmd, seq });
           entry.lastNarrowedCmd = segCmd;
         }
@@ -1525,6 +1568,7 @@ export function createCompletionClaimGate() {
         mutatedFiles: Array.from(mutatedFiles.values()).map((m) => m.path),
         unresolvedFailedTestFiles: getUnresolvedFailedTestFiles(),
         unresolvedFlakySuites: getUnresolvedFlakySuites(),
+        unresolvedBroadSuites: getAllUnresolvedBroadSuites(),
         preEditBaselineFailures: getPreEditBaselineFailures(),
         beliefs: beliefs.map((b) => ({ ...b, files: [...b.files] })),
         retractedBeliefs: getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] })),
@@ -1749,6 +1793,7 @@ export function createCompletionClaimGate() {
         if (cmd && GIT_COMMIT_CMD_RE.test(cmd)) {
           const warningLines: string[] = [];
           const flaky = getUnresolvedFlakySuites();
+          const uncovered = getUncoveredBroadSuites();
           if (unresolvedFailedTestFiles.size > 0) {
             const hasDropped = Array.from(unresolvedFailedTestFiles.values()).some((e) => e.droppedByOmission);
             if (hasDropped || flaky.length === 0) {
@@ -1757,6 +1802,11 @@ export function createCompletionClaimGate() {
           }
           for (const f of flaky) {
             warningLines.push(formatUnresolvedFlakySuiteWarning(f));
+          }
+          for (const u of uncovered) {
+            if (unresolvedFailedTestFiles.size === 0 || u.files.length === 0) {
+              warningLines.push(formatUnresolvedBroadSuiteWarning(u));
+            }
           }
           if (warningLines.length > 0) warning = warningLines.join("\n");
         }
@@ -1847,6 +1897,7 @@ export function createCompletionClaimGate() {
       const unverifiedFiles = getUnverifiedFiles();
       const unresolvedTests = getUnresolvedFailedTestFiles();
       const unresolvedFlakySuites = getUnresolvedFlakySuites();
+      const uncoveredBroadSuites = getUncoveredBroadSuites();
       const retractedBeliefs = getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] }));
       const base = {
         evidenceTier: maxEvidenceTier,
@@ -1855,6 +1906,7 @@ export function createCompletionClaimGate() {
         unverifiedFiles,
         unresolvedFailedTestFiles: unresolvedTests,
         unresolvedFlakySuites,
+        unresolvedBroadSuites: getAllUnresolvedBroadSuites(),
         retractedBeliefs,
       };
       if (opts.isCompacting) {
@@ -1879,8 +1931,13 @@ export function createCompletionClaimGate() {
       const hasUnresolvedSeamAfterMutation = lastMutationSeq > 0 && activeSeamBeliefs.length > 0;
       const hasUnresolvedFailedTests = unresolvedTests.length > 0;
       const hasUnresolvedFlakySuites = unresolvedFlakySuites.length > 0;
+      const hasUncoveredBroadSuites = uncoveredBroadSuites.length > 0;
       const hasGateDebt =
-        hasUnverifiedMutation || hasUnresolvedFailedTests || hasUnresolvedFlakySuites || hasUnresolvedSeamAfterMutation;
+        hasUnverifiedMutation
+        || hasUnresolvedFailedTests
+        || hasUnresolvedFlakySuites
+        || hasUncoveredBroadSuites
+        || hasUnresolvedSeamAfterMutation;
 
       // 1. L1/L2 -> L3 Proof Calibration MUST run BEFORE handoff-mode early returns:
       // verified at static/proxy/mock/unit only, yet assistant claims live/browser/E2E!
@@ -1945,7 +2002,7 @@ export function createCompletionClaimGate() {
         };
       }
 
-      if (hasUnresolvedFlakySuites || hasUnresolvedFailedTests) {
+      if (hasUnresolvedFlakySuites || hasUnresolvedFailedTests || hasUncoveredBroadSuites) {
         const claim = detectUnverifiedCompletionClaim(text);
         if (claim.matched) {
           const hasDroppedByOmission = Array.from(unresolvedFailedTestFiles.values()).some((e) => e.droppedByOmission);
@@ -1956,10 +2013,17 @@ export function createCompletionClaimGate() {
           for (const flaky of unresolvedFlakySuites) {
             warningLines.push(`${COMPLETION_CLAIM_GATE_TAG} ${formatUnresolvedFlakySuiteWarning(flaky)}`);
           }
+          for (const uncovered of uncoveredBroadSuites) {
+            if (!hasUnresolvedFailedTests || uncovered.files.length === 0) {
+              warningLines.push(`${COMPLETION_CLAIM_GATE_TAG} ${formatUnresolvedBroadSuiteWarning(uncovered)}`);
+            }
+          }
           return {
             ...base,
             shouldNudge: true,
-            reason: hasUnresolvedFailedTests && (hasDroppedByOmission || !hasUnresolvedFlakySuites)
+            reason:
+              (hasUnresolvedFailedTests && (hasDroppedByOmission || !hasUnresolvedFlakySuites))
+              || (!hasUnresolvedFlakySuites && hasUncoveredBroadSuites)
               ? "unresolved-failing-test"
               : "unresolved-flaky-suite",
             matchedClaim: claim.snippet,

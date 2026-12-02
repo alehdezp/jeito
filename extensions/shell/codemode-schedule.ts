@@ -726,8 +726,10 @@ async function executeOneSchedule(params: {
     mkdirSync(sharedDir, { recursive: true, mode: 0o700 });
   }
   const command = buildCommandForSchedule(params.options, schedDir, sharedDir);
+  const inheritedEnv: Record<string, string | undefined> = { ...process.env };
+  delete inheritedEnv.NODE_TEST_CONTEXT;
   const baseEnv: Record<string, string | undefined> = {
-    ...process.env,
+    ...inheritedEnv,
     ...(params.options.env || {}),
     NODE_OPTIONS: buildNodeOptionsWithPreload(params.options.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS),
     JEITO_CHRONOS_ACTIVE: "1",

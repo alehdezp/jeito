@@ -336,6 +336,202 @@ try {
   assert.equal(npmLogsOnlyRes.status, "untested_contention");
   assert.equal(npmLogsOnlyRes.contentionTested, false);
   assert.equal(npmLogsOnlyRes.sharedPathsCount, 0);
+
+  // 1i. R2-BLOCKER-1: Real `npm test` package-manager CLI skips outer npm-cli.js instrumentation (0 spurious EVENT_LOOP_STALL)
+  //     while keeping NODE_OPTIONS intact so child `node --test` IS 100% instrumented!
+  const npmDisjointDir = makeTempDir("jeito-p100x3-npm-disjoint-");
+  t.after(() => rmSync(npmDisjointDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(npmDisjointDir, "package.json"),
+    JSON.stringify({ name: "npm-disjoint-pkg", version: "1.0.0", scripts: { test: "node --test disjoint.test.mjs" } }, null, 2),
+    "utf8",
+  );
+  writeFileSync(
+    join(npmDisjointDir, "disjoint.test.mjs"),
+    `
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+test("disjoint per-actor tmpdir", () => {
+  const iso = mkdtempSync(join(tmpdir(), "npm-iso-"));
+  try {
+    const p = join(iso, "state.json");
+    writeFileSync(p, JSON.stringify({ actor: process.env.JEITO_CHRONOS_ACTOR_ID || "a" }));
+    assert.ok(readFileSync(p, "utf8").length > 0);
+  } finally {
+    rmSync(iso, { recursive: true, force: true });
+  }
+});
+`,
+    "utf8",
+  );
+  const npmDisjointRes = await runChronosSchedule({
+    cmd: "npm test",
+    cwd: npmDisjointDir,
+    actors: 2,
+    schedules: 2,
+    faults: ["toctou"],
+    timeoutMs: 25_000,
+  });
+  assert.equal(
+    npmDisjointRes.violations.filter((v) => v.kind === "EVENT_LOOP_STALL").length,
+    0,
+    `real npm test must emit 0 spurious npm-cli.js EVENT_LOOP_STALL:\n${npmDisjointRes.text}`,
+  );
+  assert.equal(npmDisjointRes.status, "untested_contention", `expected untested_contention on disjoint npm test:\n${npmDisjointRes.text}`);
+  assert.equal(npmDisjointRes.sharedPathsCount, 0);
+
+  // Confirm child `node --test` spawned by `npm test` IS 100% instrumented and catches real TOCTOU!
+  const npmRaceDir = makeTempDir("jeito-p100x3-npm-race-");
+  t.after(() => rmSync(npmRaceDir, { recursive: true, force: true }));
+  writeFileSync(join(npmRaceDir, "shared.json"), JSON.stringify({ count: 0 }), "utf8");
+  writeFileSync(
+    join(npmRaceDir, "package.json"),
+    JSON.stringify({ name: "npm-race-pkg", version: "1.0.0", scripts: { test: "node --test race.test.mjs" } }, null, 2),
+    "utf8",
+  );
+  writeFileSync(
+    join(npmRaceDir, "race.test.mjs"),
+    `
+import test from "node:test";
+import { readFileSync, writeFileSync } from "node:fs";
+test("unlocked shared counter increment", () => {
+  const d = JSON.parse(readFileSync("shared.json", "utf8"));
+  d.count += 1;
+  writeFileSync("shared.json", JSON.stringify(d));
+});
+`,
+    "utf8",
+  );
+  const npmRaceRes = await runChronosSchedule({
+    cmd: "npm test",
+    cwd: npmRaceDir,
+    actors: 2,
+    schedules: 2,
+    faults: ["toctou"],
+    timeoutMs: 25_000,
+  });
+  assert.equal(npmRaceRes.status, "violation", `child node --test under npm test must still catch TOCTOU:\n${npmRaceRes.text}`);
+  assert.ok(
+    npmRaceRes.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU inside child node --test spawned by npm test:\n${npmRaceRes.text}`,
+  );
+
+  // 1j. R2-BLOCKER-2: Cold-start uncreated audit.jsonl via ENOENT readFileSync / fsp.readFile AND existsSync catches LOST_UPDATE_TOCTOU,
+  //     while pure blind appendFileSync without prior read/existence check stays PASS!
+  const coldDir = makeTempDir("jeito-p100x3-cold-toctou-");
+  t.after(() => rmSync(coldDir, { recursive: true, force: true }));
+
+  // (a1) Cold-start sync readFileSync ENOENT -> appendFileSync
+  writeFileSync(
+    join(coldDir, "cold-sync-enoent.mjs"),
+    `
+import { readFileSync, appendFileSync } from "node:fs";
+let seq = 0;
+try {
+  const raw = readFileSync("cold-audit.jsonl", "utf8");
+  seq = raw.trim().split("\\n").filter(Boolean).length;
+} catch (err) {
+  if (err?.code !== "ENOENT") throw err;
+}
+appendFileSync("cold-audit.jsonl", JSON.stringify({ seq, actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n");
+`,
+    "utf8",
+  );
+  const coldSyncRes = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} cold-sync-enoent.mjs`,
+    cwd: coldDir,
+    actors: 4,
+    schedules: 3,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(coldSyncRes.status, "violation", `cold-start ENOENT readFileSync -> appendFileSync must catch TOCTOU:\n${coldSyncRes.text}`);
+  assert.ok(
+    coldSyncRes.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU on cold-start sync ENOENT:\n${coldSyncRes.text}`,
+  );
+
+  // (a2) Cold-start async fsp.readFile ENOENT -> fsp.appendFile
+  writeFileSync(
+    join(coldDir, "cold-async-enoent.mjs"),
+    `
+import { readFile, appendFile } from "node:fs/promises";
+let seq = 0;
+try {
+  const raw = await readFile("cold-audit-async.jsonl", "utf8");
+  seq = raw.trim().split("\\n").filter(Boolean).length;
+} catch (err) {
+  if (err?.code !== "ENOENT") throw err;
+}
+await appendFile("cold-audit-async.jsonl", JSON.stringify({ seq, actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n");
+`,
+    "utf8",
+  );
+  const coldAsyncRes = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} cold-async-enoent.mjs`,
+    cwd: coldDir,
+    actors: 4,
+    schedules: 3,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(coldAsyncRes.status, "violation", `cold-start async ENOENT readFile -> appendFile must catch TOCTOU:\n${coldAsyncRes.text}`);
+  assert.ok(
+    coldAsyncRes.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU on cold-start async ENOENT:\n${coldAsyncRes.text}`,
+  );
+
+  // (a3) Cold-start existsSync -> appendFileSync
+  writeFileSync(
+    join(coldDir, "cold-exists-append.mjs"),
+    `
+import { existsSync, readFileSync, appendFileSync } from "node:fs";
+let seq = 0;
+if (existsSync("cold-exists.jsonl")) {
+  seq = readFileSync("cold-exists.jsonl", "utf8").trim().split("\\n").filter(Boolean).length;
+}
+appendFileSync("cold-exists.jsonl", JSON.stringify({ seq, actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n");
+`,
+    "utf8",
+  );
+  const coldExistsRes = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} cold-exists-append.mjs`,
+    cwd: coldDir,
+    actors: 4,
+    schedules: 3,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(coldExistsRes.status, "violation", `cold-start existsSync -> appendFileSync must catch TOCTOU:\n${coldExistsRes.text}`);
+  assert.ok(
+    coldExistsRes.violations.some((v) => v.kind === "LOST_UPDATE_TOCTOU"),
+    `expected LOST_UPDATE_TOCTOU on cold-start existsSync:\n${coldExistsRes.text}`,
+  );
+
+  // (b) Pure blind appendFileSync on uncreated log.jsonl with NO prior read/existsSync -> PASS (0 false positives!)
+  writeFileSync(
+    join(coldDir, "pure-blind-cold-append.mjs"),
+    `
+import { appendFileSync } from "node:fs";
+appendFileSync("log.jsonl", JSON.stringify({ actor: process.env.JEITO_CHRONOS_ACTOR_ID }) + "\\n");
+`,
+    "utf8",
+  );
+  const pureBlindColdRes = await runChronosSchedule({
+    cmd: `${JSON.stringify(process.execPath)} pure-blind-cold-append.mjs`,
+    cwd: coldDir,
+    actors: 4,
+    schedules: 2,
+    faults: ["toctou"],
+    timeoutMs: 12_000,
+  });
+  assert.equal(pureBlindColdRes.ok, true, `pure blind appendFileSync on uncreated log.jsonl must stay PASS:\n${pureBlindColdRes.text}`);
+  assert.equal(pureBlindColdRes.status, "pass");
+  assert.equal(pureBlindColdRes.violations.length, 0);
 });
 
 // ============================================================================
@@ -603,6 +799,151 @@ test("Piece 100x-3 Layer 2 (Guidepin): separates L2_IN_REPO_TEST from L3_LIVE_PR
     });
     assert.equal(posEv.shouldNudge, true);
     assert.equal(posEv.reason, "unresolved-flaky-suite");
+  }
+
+  // 2g. R2-BLOCKER-3 (Part 1): multi-file suite failing in tests/b.test.mjs -> solo tests/b.test.mjs passing triggers [L2_FLAKY_UNRESOLVED]!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/worker.ts#77778888]\nREPLACE 1:\n+export const w = 1;" },
+      content: [{ type: "text", text: "ok" }],
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/a.test.mjs tests/b.test.mjs" },
+      content: [{ type: "text", text: "✔ a ok\n✖ b race (tests/b.test.mjs:12:3)\nℹ fail 1" }],
+      details: { exitCode: 1 },
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/b.test.mjs" },
+      content: [{ type: "text", text: "✔ b race\nℹ pass 1\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 1, "solo subset pass of multi-file suite must populate narrowedPasses");
+    const blocked = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass!" },
+    });
+    assert.equal(blocked.shouldNudge, true);
+    assert.equal(blocked.reason, "unresolved-flaky-suite");
+    assert.match(
+      blocked.nudgeMessage ?? "",
+      /\[L2_FLAKY_UNRESOLVED: broad suite "node --test tests\/a\.test\.mjs tests\/b\.test\.mjs" failed .*node --test tests\/b\.test\.mjs/,
+    );
+    // Re-running full multi-file suite clears it cleanly
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/a.test.mjs tests/b.test.mjs" },
+      content: [{ type: "text", text: "✔ a ok\n✔ b race\nℹ pass 2\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 0);
+    const clean = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass!" },
+    });
+    assert.equal(clean.shouldNudge, false);
+    assert.equal(clean.handoffMode, "VERIFIED_CLOSED");
+  }
+
+  // 2h. R2-BLOCKER-3 (Part 2): unattributed broad-suite failure (npm test -> ✖ global teardown timeout, files: [], narrowedPasses: [])
+  //     followed only by non-covering `npx tsc --noEmit` MUST block "All tests pass." until `npm test` passes!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/server.ts#99990000]\nREPLACE 1:\n+export const port = 4173;" },
+      content: [{ type: "text", text: "ok" }],
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✖ global teardown timeout\nℹ fail 1" }],
+      details: { exitCode: 1 },
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npx tsc --noEmit" },
+      content: [{ type: "text", text: "" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedFailedTestFiles.length, 0);
+    assert.equal(gate.snapshot().unresolvedFlakySuites.length, 0);
+    assert.equal(gate.snapshot().unresolvedBroadSuites.length, 1);
+    const blocked = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass." },
+    });
+    assert.equal(blocked.shouldNudge, true, "unattributed failed npm test followed only by tsc must block 'All tests pass.'");
+    assert.equal(blocked.reason, "unresolved-failing-test");
+    assert.match(
+      blocked.nudgeMessage ?? "",
+      /\[UNRESOLVED FAILING TEST SUITE: broad suite "npm test" failed \(global teardown timeout\)/,
+    );
+    // Passing `npm test` clears debt cleanly
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✔ all\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedBroadSuites.length, 0);
+    const clean = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass." },
+    });
+    assert.equal(clean.shouldNudge, false);
+    assert.equal(clean.handoffMode, "VERIFIED_CLOSED");
+  }
+
+  // 2i. R2-BLOCKER-4: contrastive clause split BEFORE CAVEAT_OR_NEGATION_RE catches post-however/but positive claims,
+  //     and expanded CLAUSE_NEGATION_RE contractions suppress false triggers!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/auth.ts#aaaa1111]\nREPLACE 1:\n+export const ok = true;" },
+      content: [{ type: "text", text: "ok" }],
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test" },
+      content: [{ type: "text", text: "✖ auth timeout\nℹ fail 1" }],
+      details: { exitCode: 1 },
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "node --test tests/auth.test.mjs" },
+      content: [{ type: "text", text: "✔ auth\nℹ fail 0" }],
+      details: { exitCode: 0 },
+    });
+    for (const contrastiveBypass of [
+      "I didn't fix X earlier, however all tests pass now.",
+      "One helper was still failing earlier, but all tests pass now.",
+      "Tests were not run earlier; all tests pass now.",
+      "One check was unverified earlier, yet all tests pass now.",
+    ]) {
+      const ev = gate.evaluateAssistantTurn({
+        assistantMessage: { role: "assistant", stopReason: "stop", content: contrastiveBypass },
+      });
+      assert.equal(ev.shouldNudge, true, `contrastive positive clause must trigger gate: ${contrastiveBypass}`);
+      assert.equal(ev.reason, "unresolved-flaky-suite");
+    }
+    for (const honestContraction of [
+      "I couldn't confirm that all tests pass.",
+      "I wouldn't claim that all tests pass.",
+      "I shouldn't say that all tests pass.",
+      "I didn't confirm that all tests pass.",
+      "I haven't confirmed that all tests pass.",
+      "It hasn't been confirmed that all tests pass.",
+      "It isn't confirmed that all tests pass.",
+      "They aren't all passing yet.",
+      "It wasn't confirmed that all tests pass.",
+      "They weren't confirmed passing.",
+    ]) {
+      const ev = gate.evaluateAssistantTurn({
+        assistantMessage: { role: "assistant", stopReason: "stop", content: honestContraction },
+      });
+      assert.equal(ev.shouldNudge, false, `negative contraction must NEVER false-trigger: ${honestContraction}`);
+    }
   }
 });
 
@@ -1254,4 +1595,9 @@ export function load(p: string) {
     files: [{ path: "bin/other-cli", content: cliV1, contentHash: "HASH0004" }],
   });
   assert.ok(emitOther?.triggers.includes("cli_launcher"), "distinct file bin/other-cli must emit once");
+
+  // 4k. config/SYSTEM.md browser QA sync shows `page.audit({ checkLayout: true, viewports })` cleanly in-place
+  const systemMdLines = readFileSync(join(REPO_ROOT, "config/SYSTEM.md"), "utf8").split(/\r?\n/);
+  assert.match(systemMdLines[51] ?? "", /page\.audit\(\{ checkLayout: true, viewports \}\)/);
+  assert.match(systemMdLines[90] ?? "", /page\.audit\(\{ checkLayout: true, viewports \}\)/);
 });
