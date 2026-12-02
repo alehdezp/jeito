@@ -489,7 +489,7 @@ export function isBashFailure(event: ToolResultLike): boolean {
   return false;
 }
 
-const MONOTONIC_DELTA_HEADER_RE = /^\[Δ vs tool:\d+ \([^)\n]+\): ([^\n\]]+)\]/m;
+const MONOTONIC_DELTA_HEADER_RE = /^\[Δ vs tool:\d+ \([^\r\n]+\): ([^\r\n]+)\](?:\r?\n|$)/;
 
 /**
  * Returns true when a bash verification output carries a `[Δ vs tool:K (...): ...]`
@@ -544,6 +544,8 @@ function extractFailureFingerprint(event: ToolResultLike): string {
   }
 
   const cleaned = raw
+    .replace(/^\[Δ vs [^\r\n]+\]\r?\n?/, "")
+    .replace(/\r?\n?\[frame: [^\r\n]+\]\s*$/, "")
     .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
     .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g, "<ts>")
     .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|µs|us|ns|s)\s*\)/gi, "(<dur>)")
@@ -985,8 +987,16 @@ export function createTwoStrikeTracker(options: TwoStrikeTrackerOptions = {}) {
       if (toolName === "bash") {
         if (isReadOnlyExitOneProbe(event)) return null;
         if (isBashFailure(event)) {
-          if (hasMonotonicFailureReductionDelta(extractResultText(event.content))) {
+          if (mutatedSinceLastCheck && hasMonotonicFailureReductionDelta(extractResultText(event.content))) {
             mutatedSinceLastCheck = false;
+            const nextFp = extractFailureFingerprint(event);
+            if (nextFp) {
+              state.activeFingerprint = nextFp;
+              state.fingerprintAttempts = 1;
+              state.resolved = false;
+              state.updatedAt = now();
+              savePersisted();
+            }
             return null;
           }
           return recordFailure(extractFailureFingerprint(event), "bash");

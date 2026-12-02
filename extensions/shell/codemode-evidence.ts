@@ -1454,7 +1454,7 @@ export function isPotentiallyBacktrackingRegex(pattern: string): boolean {
       const next = pattern[i + 1];
       const quantifiedGroup = next === "+" || next === "*" || next === "{";
       if (quantifiedGroup && hadInner) return true;
-      if (quantifiedGroup && groupHasQuantOrAlt.length > 0) {
+      if ((quantifiedGroup || hadInner) && groupHasQuantOrAlt.length > 0) {
         groupHasQuantOrAlt[groupHasQuantOrAlt.length - 1] = true;
       }
       continue;
@@ -1475,7 +1475,7 @@ export function isPotentiallyBacktrackingRegex(pattern: string): boolean {
         if (prevWasWildcardQuant) return true;
         prevWasWildcardQuant = true;
       }
-      if (topLevelQuantCount >= 3) return true;
+      if (topLevelQuantCount >= 2) return true;
     }
   }
   return false;
@@ -1522,6 +1522,7 @@ async function runBoundedRegexWorker(
   if (lines.length === 0) return { matches: [], totalMatches: 0, timedOut: false };
   return await new Promise((resolvePromise) => {
     let settled = false;
+    let terminating = false;
     const worker = new Worker(REGEX_WORKER_SOURCE, {
       eval: true,
       workerData: {
@@ -1542,24 +1543,32 @@ async function runBoundedRegexWorker(
       clearTimeout(timer);
       resolvePromise(res);
     };
+    const terminateAndFinish = (res: {
+      matches: Array<{ line: number; idx: number; len: number; text: string; snapIdx?: number }>;
+      totalMatches: number;
+      timedOut: boolean;
+    }) => {
+      if (terminating || settled) return;
+      terminating = true;
+      clearTimeout(timer);
+      worker.terminate().catch(() => {}).finally(() => finish(res));
+    };
     const timer = setTimeout(() => {
-      finish({ matches: [], totalMatches: 0, timedOut: true });
-      worker.terminate().catch(() => {});
+      terminateAndFinish({ matches: [], totalMatches: 0, timedOut: true });
     }, timeoutMs);
     if (typeof (timer as any).unref === "function") (timer as any).unref();
     worker.once("message", (msg: any) => {
-      finish({
+      terminateAndFinish({
         matches: Array.isArray(msg?.matches) ? msg.matches : [],
         totalMatches: typeof msg?.totalMatches === "number" ? msg.totalMatches : 0,
         timedOut: false,
       });
-      worker.terminate().catch(() => {});
     });
     worker.once("error", () => {
-      finish({ matches: [], totalMatches: 0, timedOut: false });
-      worker.terminate().catch(() => {});
+      terminateAndFinish({ matches: [], totalMatches: 0, timedOut: false });
     });
     worker.once("exit", () => {
+      if (terminating) return;
       finish({ matches: [], totalMatches: 0, timedOut: false });
     });
   });
@@ -2527,6 +2536,9 @@ export class EvidenceStore {
     }
 
     // External path (bash/jobs $TMPDIR logs snapshotted durably into blobs/, non-tmp paths like .cache/web kept zero-copy + indexed in FTS5)
+    const rawLabel = input.label ? stripAcpTags(String(input.label)) : undefined;
+    const safeLabel = rawLabel ? redactSecretsText(rawLabel) : undefined;
+    const labelRedacted = Boolean(rawLabel && safeLabel !== rawLabel);
     const extSize = input.externalPath && existsSync(input.externalPath) ? statSync(input.externalPath).size : -1;
     if (input.externalPath && extSize >= 0 && (extSize > 0 || !input.payload)) {
       const origBytes = extSize;
@@ -2558,13 +2570,13 @@ export class EvidenceStore {
           slug,
           runSeq,
           preview: bounded.text.replace(/\s+/g, " ").slice(0, 120) || `[snapshot ${formatEvidenceSize(bounded.bytes)}]`,
-          ...(bounded.secretRedacted ? { secretRedacted: true } : {}),
+          ...((bounded.secretRedacted || labelRedacted) ? { secretRedacted: true } : {}),
           ...(input.isError ? { isError: true } : {}),
           ...(input.cmdFamily ? { cmdFamily: input.cmdFamily } : {}),
           ...(input.cwd ? { cwd: input.cwd } : {}),
           ...(input.failureKeys ? { failureKeys: input.failureKeys } : {}),
           ...(input.turn !== undefined ? { turn: input.turn } : {}),
-          ...(input.label ? { label: input.label } : {}),
+          ...(safeLabel ? { label: safeLabel } : {}),
           ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
           ...(input.receipt ? { receipt: input.receipt } : {}),
           ...(input.kind === "evidence" ? { id: canonicalId } : {}),
@@ -2603,13 +2615,13 @@ export class EvidenceStore {
         slug,
         runSeq,
         preview: `[external ${formatEvidenceSize(origBytes)}: ${input.externalPath}]`,
-        ...(bounded.secretRedacted ? { secretRedacted: true } : {}),
+        ...((bounded.secretRedacted || labelRedacted) ? { secretRedacted: true } : {}),
         ...(input.isError ? { isError: true } : {}),
         ...(input.cmdFamily ? { cmdFamily: input.cmdFamily } : {}),
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(input.failureKeys ? { failureKeys: input.failureKeys } : {}),
         ...(input.turn !== undefined ? { turn: input.turn } : {}),
-        ...(input.label ? { label: input.label } : {}),
+        ...(safeLabel ? { label: safeLabel } : {}),
         ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
         ...(input.receipt ? { receipt: input.receipt } : {}),
         ...(input.kind === "evidence" ? { id: canonicalId } : {}),
@@ -2693,13 +2705,13 @@ export class EvidenceStore {
       runSeq,
       preview: raw.replace(/\s+/g, " ").slice(0, 120),
       ...(truncated ? { truncated: true } : {}),
-      ...(secretRedacted ? { secretRedacted: true } : {}),
+      ...((secretRedacted || labelRedacted) ? { secretRedacted: true } : {}),
       ...(input.isError ? { isError: true } : {}),
       ...(input.cmdFamily ? { cmdFamily: input.cmdFamily } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(input.failureKeys ? { failureKeys: input.failureKeys } : {}),
       ...(input.turn !== undefined ? { turn: input.turn } : {}),
-      ...(input.label ? { label: String(input.label) } : {}),
+      ...(safeLabel ? { label: safeLabel } : {}),
       ...(keys ? { keys } : {}),
       ...(_keyBytes ? { _keyBytes } : {}),
       ...(_keyCounts ? { _keyCounts } : {}),

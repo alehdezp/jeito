@@ -14,7 +14,7 @@ const EXACT_JSON_CREDENTIAL_KEY_NAMES =
 const UPPER_ENV_CREDENTIAL_KEY_NAMES =
   "(?:(?:[A-Z][A-Z0-9_]*_)?(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIAL|CREDENTIALS|COOKIE|AUTH)(?:_[A-Z0-9_]+)*|DATABASE_URL|CONNECTION_STRING)";
 const URL_QUERY_CREDENTIAL_KEY_NAMES =
-  "apiKey|api_key|api-key|apikey|x-api-key|accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|sessionToken|session_token|bearerToken|bearer_token|oauthToken|oauth_token|clientSecret|client_secret|appSecret|app_secret|signingSecret|signing_secret|webhookSecret|webhook_secret|privateKey|private_key|secretKey|secret_key|password|passwd|pwd|secret|token|authorization|credential|credentials";
+  "apiKey|api_key|api-key|apikey|x-api-key|accessToken|access_token|access-token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|sessionToken|session_token|bearerToken|bearer_token|oauthToken|oauth_token|clientSecret|client_secret|appSecret|app_secret|signingSecret|signing_secret|webhookSecret|webhook_secret|privateKey|private_key|secretKey|secret_key|password|passwd|pwd|secret|token|auth|key|sig|signature|authorization|credential|credentials";
 
 const JSON_CREDENTIAL_KEY_RE = new RegExp(
   `("(?:${EXACT_JSON_CREDENTIAL_KEY_NAMES})"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n])+)"`,
@@ -34,7 +34,7 @@ const JS_INSPECT_ENV_CREDENTIAL_KEY_RE = new RegExp(
   "g",
 );
 const URL_QUERY_CREDENTIAL_RE = new RegExp(
-  `([?&#](?:${URL_QUERY_CREDENTIAL_KEY_NAMES})=)([^&#\\s"'<>]+)`,
+  `([?&#](?:${URL_QUERY_CREDENTIAL_KEY_NAMES})=)([^&#\\s"'<>\`]+)`,
   "gi",
 );
 const JSON_GENERIC_KEY_RE = /("key"\s*:\s*)"((?:\\.|[^"\\\r\n])+)"/g;

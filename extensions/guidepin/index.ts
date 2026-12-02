@@ -36,6 +36,7 @@ import {
   type AssistantMessageLike,
   type CompletionGateEvaluation,
 } from "./completion-claim-gate.ts";
+import { redactSecretsText } from "../shell/secret-redactor.ts";
 
 // Reminders enter once at Pi's persistent conversation boundary. Rewriting
 // the latest user item in each provider request moves the reminder when a new
@@ -410,7 +411,7 @@ export function buildParentFramesMountedNotice(
         const meta = JSON.parse(r.meta_json) as { label?: string };
         if (typeof meta?.label === "string" && meta.label.trim()) label = meta.label.trim();
       } catch {}
-      const rawDesc = (label || String(r.preview ?? "")).replace(/\s+/g, " ").trim();
+      const rawDesc = redactSecretsText(label || String(r.preview ?? "")).replace(/\s+/g, " ").trim();
       const shortDesc = rawDesc.length > 80 ? `${rawDesc.slice(0, 77)}...` : rawDesc;
       const handle = r.canonical_id.startsWith("ev_") ? r.canonical_id : `parent:${r.canonical_id}`;
       const kindTag = r.canonical_id.startsWith("web:") ? "web_fetch" : "spill";
@@ -425,7 +426,7 @@ export function buildParentFramesMountedNotice(
         ? (p.frame_id.startsWith("ev_") ? p.frame_id : `parent:${p.frame_id}`)
         : undefined;
       const tag = exposedId ? `[${p.kind} ${exposedId}]` : `[${p.kind}]`;
-      const cleanSummary = String(p.summary ?? "").replace(/\s+/g, " ").trim();
+      const cleanSummary = redactSecretsText(String(p.summary ?? "")).replace(/\s+/g, " ").trim();
       const shortSummary = cleanSummary.length > 84 ? `${cleanSummary.slice(0, 81)}...` : cleanSummary;
       if (!pushLine(`- ${tag} ${shortSummary}`)) break;
       if (p.frame_id) seenFrameIds.add(p.frame_id);
@@ -499,7 +500,7 @@ export function buildPostCompressPinBlock(
 
     for (const p of pinRows) {
       const tag = p.frame_id ? `[${p.kind} ${p.frame_id}]` : `[${p.kind}]`;
-      const cleanSummary = String(p.summary ?? "").replace(/\s+/g, " ").trim();
+      const cleanSummary = redactSecretsText(String(p.summary ?? "")).replace(/\s+/g, " ").trim();
       const shortSummary = cleanSummary.length > 105 ? `${cleanSummary.slice(0, 102)}...` : cleanSummary;
       const row = `- ${tag} ${shortSummary}`;
       const rowBytes = Buffer.byteLength(row, "utf8") + 1;
@@ -509,7 +510,7 @@ export function buildPostCompressPinBlock(
     }
 
     for (const pr of promptRows) {
-      const cleanPrompt = String(pr.preview ?? "").replace(/\s+/g, " ").trim();
+      const cleanPrompt = redactSecretsText(String(pr.preview ?? "")).replace(/\s+/g, " ").trim();
       if (!cleanPrompt) continue;
       const shortPrompt = cleanPrompt.length > 90 ? `${cleanPrompt.slice(0, 87)}...` : cleanPrompt;
       const row = `- [prompt ${pr.canonical_id}] ${shortPrompt}`;
