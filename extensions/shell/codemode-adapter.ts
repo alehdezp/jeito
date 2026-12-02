@@ -986,7 +986,12 @@ export function registerShellBridgeOps(options: {
   bridge.set("spill.search", async (args, ctx) => {
     const store = storeFor(ctx);
     try {
-      return await store.search(String(args?.id ?? ""), String(args?.pattern ?? ""), args?.opts ?? {});
+      const hasId = typeof args?.id === "string" && args.id.trim().length > 0;
+      if (!hasId) {
+        const pat = String(args?.pattern ?? args?.query ?? "");
+        return await store.searchAll(pat, args?.opts && typeof args.opts === "object" ? args.opts : {});
+      }
+      return await store.search(String(args.id), String(args?.pattern ?? ""), args?.opts ?? {});
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -1105,6 +1110,31 @@ export function registerShellBridgeOps(options: {
   bridge.set("frames.bundle", bridge.get("spill.bundle")!);
   bridge.set("frames.diff", bridge.get("spill.diff")!);
   bridge.set("frames.list", bridge.get("spill.list")!);
+  bridge.set("frames.pin", async (args, ctx) => {
+    const store = storeFor(ctx);
+    try {
+      const summaryOrId = String(args?.summary ?? args?.id ?? args?.frameId ?? "");
+      const opts = args?.opts && typeof args.opts === "object" ? args.opts : {};
+      return store.pin(summaryOrId, {
+        ...(typeof args?.kind === "string" ? { kind: args.kind } : {}),
+        ...(typeof args?.frameId === "string" ? { frameId: args.frameId } : {}),
+        ...opts,
+      });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  bridge.set("frames.pins", async (args, ctx) => {
+    const store = storeFor(ctx);
+    try {
+      const opts = args?.opts && typeof args.opts === "object" ? args.opts : (args && typeof args === "object" ? args : {});
+      return store.pins(opts);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  bridge.set("spill.pin", bridge.get("frames.pin")!);
+  bridge.set("spill.pins", bridge.get("frames.pins")!);
   bridge.set("frames.last", async (args, ctx) => {
     const store = storeFor(ctx);
     try {
@@ -2883,14 +2913,14 @@ export const CODEMODE_PRELUDE =
   `put(value,label){return _hp(_rt("spill.put",{value,label}));},` +
   `get(id,path){return _hp(_rt("spill.get",{id,path}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.get failed");return r?.value;}));},` +
   `slice(id,startLine=1,endLine=80){return _hp(_rt("spill.slice",{id,startLine,endLine}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.slice failed");return r;}));},` +
-  `search(id,pattern,opts){return _hp(_rt("spill.search",{id,pattern,opts}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.search failed");return r;}));},` +
+  `search(a,b,c){if(typeof b!=="string"){return _hp(_rt("frames.search",{pattern:String(a??""),opts:b&&typeof b==="object"?b:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.search failed");return r;}));}return _hp(_rt("spill.search",{id:a,pattern:b,opts:c}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.search failed");return r;}));},` +
   `rank(id,rubric,opts){return _hp((async()=>{if(!globalThis.s1)throw new Error("spill.rank requires s1/models");const r=await _rt("spill.rank",{id,rubric,opts});if(r&&r.ok===false)throw new Error(r.error||"spill.rank failed");const items=Array.from(r?.items??[]);if(!items.length)return[];const ranked=await globalThis.s1.rank(items.map(it=>it.label+"\\n"+it.text),rubric,opts);return ranked.map(x=>({label:items[x.index].label,item:items[x.index].value??items[x.index].text,score:x.score,index:x.index}));})());},` +
   `bundle(a,b,c){return _hp((async()=>{const p=Array.isArray(a)?{handles:a,opts:b&&typeof b==="object"?b:{}}:{header:String(a??""),handles:Array.isArray(b)?b:[],opts:c&&typeof c==="object"?c:{}};const r=await _rt("spill.bundle",p);if(r&&r.ok===false)throw new Error(r.error||"spill.bundle failed");return typeof r?.text==="string"?r.text:r;})());},` +
   `diff(a,b,opts){return _hp(_rt("spill.diff",{idA:String(a??""),idB:String(b??""),opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.diff failed");return r;}));},` +
   `list(){return _hp(_rt("spill.list",{}));},` +
   `pipe(selector,destPath,opts={}){return _hp(_rt("frames.pipe",{selector,destPath:String(destPath??""),...(opts&&typeof opts==="object"?opts:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.pipe failed");return r;}));}` +
   `};}` +
-  `if(!globalThis.frames){globalThis.frames={get(id,path){return globalThis.spill.get(id,path);},slice(id,startLine=1,endLine=80){return globalThis.spill.slice(id,startLine,endLine);},search(id,pattern,opts){return globalThis.spill.search(id,pattern,opts);},rank(id,rubric,opts){return globalThis.spill.rank(id,rubric,opts);},bundle(a,b,c){return globalThis.spill.bundle(a,b,c);},diff(a,b,opts){return globalThis.spill.diff(a,b,opts);},list(){return globalThis.spill.list();},pipe(selector,destPath,opts={}){return globalThis.spill.pipe(selector,destPath,opts);},last(toolName,path){return _hp(_rt("frames.last",{...(toolName!==undefined&&toolName!==null&&String(toolName).trim()?{tool:String(toolName).trim()}:{}),...(path!==undefined?{path}:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.last failed");return r?.value;}));}};}` +
+  `if(!globalThis.frames){globalThis.frames={get(id,path){return globalThis.spill.get(id,path);},slice(id,startLine=1,endLine=80){return globalThis.spill.slice(id,startLine,endLine);},search(a,b,c){return globalThis.spill.search(a,b,c);},rank(id,rubric,opts){return globalThis.spill.rank(id,rubric,opts);},bundle(a,b,c){return globalThis.spill.bundle(a,b,c);},diff(a,b,opts){return globalThis.spill.diff(a,b,opts);},list(){return globalThis.spill.list();},pipe(selector,destPath,opts={}){return globalThis.spill.pipe(selector,destPath,opts);},pin(summary,opts={}){return _hp(_rt("frames.pin",{summary:String(summary??""),opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.pin failed");return r;}));},pins(opts={}){return _hp(_rt("frames.pins",{opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.pins failed");return r;}));},last(toolName,path){return _hp(_rt("frames.last",{...(toolName!==undefined&&toolName!==null&&String(toolName).trim()?{tool:String(toolName).trim()}:{}),...(path!==undefined?{path}:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.last failed");return r?.value;}));}};}` +
   `if(!globalThis.lib){` +
   `const _lc=new Map();` +
   `const _compile=(src)=>{if(typeof src!=="string"||!src.trim())throw new Error("Invalid lib lens source");const fn=new Function("tools","read","grep","find","ls","refs","diff","sh","batch","docs_search","graph","git","gh","docs","code","verify","s1","spill","fs","lib","tx","web","models","store","load","pack","all","data","return ("+src+")")(tools,globalThis.read,globalThis.grep,globalThis.find,globalThis.ls,globalThis.refs,globalThis.diff,globalThis.sh,globalThis.batch,globalThis.docs_search,globalThis.graph,globalThis.git,globalThis.gh,globalThis.docs,globalThis.code,globalThis.verify,globalThis.s1,globalThis.spill,globalThis.fs,globalThis.lib,globalThis.tx,globalThis.web,typeof models!=="undefined"?models:undefined,globalThis.store,globalThis.load,globalThis.pack,globalThis.all,globalThis.data);if(typeof fn!=="function")throw new Error("Invalid lib lens source: must evaluate to a function");return fn;};` +
@@ -3935,7 +3965,7 @@ const READ_ONLY_REPLAY_BRIDGE_OPS = new Set([
   "git_query", "gh_query", "fs.readLines", "fs.readJsonl", "fs.statBatch",
   "nav.find", "nav.ls", "nav.refs", "nav.docs_search", "tool.restoreStructured",
   "spill.get", "spill.slice", "spill.search", "spill.list",
-  "frames.get", "frames.slice", "frames.search", "frames.list", "frames.last",
+  "frames.get", "frames.slice", "frames.search", "frames.list", "frames.last", "frames.pins",
   "delta.status", "delta.blame", "delta.notes", "delta.why", "delta.search", "delta.show", "delta.tree",
   "intent.why",
 ]);

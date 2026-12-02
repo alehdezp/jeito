@@ -1611,7 +1611,12 @@ if (SOCK && TOKEN) {
     put(value, label) { return _hintPromise(_rt("spill.put", { value, label })); },
     get(id, path) { return _hintPromise(_rt("spill.get", { id, path }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.get failed"); return r?.value; })); },
     slice(id, startLine = 1, endLine = 80) { return _hintPromise(_rt("spill.slice", { id, startLine, endLine }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.slice failed"); return r; })); },
-    search(id, pattern, opts) { return _hintPromise(_rt("spill.search", { id, pattern, opts }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.search failed"); return r; })); },
+    search(a, b, c) {
+      if (typeof b !== "string") {
+        return _hintPromise(_rt("frames.search", { pattern: String(a ?? ""), opts: b && typeof b === "object" ? b : {} }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "frames.search failed"); return r; }));
+      }
+      return _hintPromise(_rt("spill.search", { id: a, pattern: b, opts: c }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.search failed"); return r; }));
+    },
     rank(id, rubric, opts) {
       return _hintPromise((async () => {
         const r = await _rt("spill.rank", { id, rubric, opts });
@@ -1649,7 +1654,7 @@ if (SOCK && TOKEN) {
   globalThis.frames = {
     get(id, path) { return globalThis.spill.get(id, path); },
     slice(id, startLine = 1, endLine = 80) { return globalThis.spill.slice(id, startLine, endLine); },
-    search(id, pattern, opts) { return globalThis.spill.search(id, pattern, opts); },
+    search(a, b, c) { return globalThis.spill.search(a, b, c); },
     rank(id, rubric, opts) { return globalThis.spill.rank(id, rubric, opts); },
     bundle(a, b, c) { return globalThis.spill.bundle(a, b, c); },
     diff(a, b, opts) { return globalThis.spill.diff(a, b, opts); },
@@ -1657,6 +1662,18 @@ if (SOCK && TOKEN) {
     pipe(selector, destPath, opts = {}) {
       return _hintPromise(_rt("frames.pipe", { selector, destPath: String(destPath ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }).then((r) => {
         if (r && r.ok === false) throw new Error(r.error || "frames.pipe failed");
+        return r;
+      }));
+    },
+    pin(summary, opts = {}) {
+      return _hintPromise(_rt("frames.pin", { summary: String(summary ?? ""), opts: opts && typeof opts === "object" ? opts : {} }).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "frames.pin failed");
+        return r;
+      }));
+    },
+    pins(opts = {}) {
+      return _hintPromise(_rt("frames.pins", { opts: opts && typeof opts === "object" ? opts : {} }).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "frames.pins failed");
         return r;
       }));
     },
@@ -2861,8 +2878,15 @@ def spill_slice(ev_id, start_line=1, end_line=80):
     return r
 
 
-def spill_search(ev_id, pattern, **opts):
-    r = _rpc("bridge", "spill.search", {"id": str(ev_id), "pattern": str(pattern), "opts": opts})
+def spill_search(ev_id_or_pattern, pattern=None, **opts):
+    if pattern is None or isinstance(pattern, dict):
+        merged = dict(pattern) if isinstance(pattern, dict) else {}
+        merged.update(opts)
+        r = _rpc("bridge", "frames.search", {"pattern": str(ev_id_or_pattern), "opts": merged})
+        if isinstance(r, dict) and r.get("ok") is False:
+            raise RuntimeError(r.get("error") or "frames.search failed")
+        return r
+    r = _rpc("bridge", "spill.search", {"id": str(ev_id_or_pattern), "pattern": str(pattern), "opts": opts})
     if isinstance(r, dict) and r.get("ok") is False:
         raise RuntimeError(r.get("error") or "spill.search failed")
     return r
@@ -2901,6 +2925,18 @@ def frames_pipe(selector, dest_path, **opts):
     r = _rpc("bridge", "frames.pipe", {"selector": selector, "destPath": str(dest_path), **opts})
     if isinstance(r, dict) and r.get("ok") is False:
         raise RuntimeError(r.get("error") or "frames.pipe failed")
+    return r
+
+def frames_pin(summary, **opts):
+    r = _rpc("bridge", "frames.pin", {"summary": str(summary), "opts": opts})
+    if isinstance(r, dict) and r.get("ok") is False:
+        raise RuntimeError(r.get("error") or "frames.pin failed")
+    return r
+
+def frames_pins(**opts):
+    r = _rpc("bridge", "frames.pins", {"opts": opts})
+    if isinstance(r, dict) and r.get("ok") is False:
+        raise RuntimeError(r.get("error") or "frames.pins failed")
     return r
 
 def _get_classifier_model(opts=None):
@@ -3298,7 +3334,7 @@ class _SpillNs:
         return spill_get(ev_id, path)
     def slice(self, ev_id, start_line=1, end_line=80):
         return spill_slice(ev_id, start_line, end_line)
-    def search(self, ev_id, pattern, **opts):
+    def search(self, ev_id, pattern=None, **opts):
         return spill_search(ev_id, pattern, **opts)
     def bundle(self, header_or_handles, handles=None, **opts):
         return spill_bundle(header_or_handles, handles, **opts)
@@ -3315,7 +3351,7 @@ class _FramesNs:
         return spill_get(frame_id, path)
     def slice(self, frame_id, start_line=1, end_line=80):
         return spill_slice(frame_id, start_line, end_line)
-    def search(self, frame_id, pattern, **opts):
+    def search(self, frame_id, pattern=None, **opts):
         return spill_search(frame_id, pattern, **opts)
     def bundle(self, header_or_handles, handles=None, **opts):
         return spill_bundle(header_or_handles, handles, **opts)
@@ -3325,6 +3361,10 @@ class _FramesNs:
         return spill_list()
     def pipe(self, selector, dest_path, **opts):
         return frames_pipe(selector, dest_path, **opts)
+    def pin(self, summary, **opts):
+        return frames_pin(summary, **opts)
+    def pins(self, **opts):
+        return frames_pins(**opts)
     def last(self, tool_name=None, path=None):
         payload = {}
         if tool_name is not None and str(tool_name).strip():

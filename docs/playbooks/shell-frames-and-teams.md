@@ -38,9 +38,14 @@ Target an older cell explicitly with `// @patch cm-3#A1B2C3D4`, inspect a saved 
 
 ## 3. Frames, Auto-Spills & Zero-Copy Piping
 
-Every non-secret tool result (including failed `bash`, `grep`, `refs`, `diff`, `docs_search`, `codemode`, and `web_fetch` pages) is captured in `FrameStore`. Any `codemode` return over `42KB` (`~10.5K` tokens) auto-spills to `ev_xxx` with named section keys:
+Every non-secret tool result (including failed `bash`, `grep`, `refs`, `diff`, `docs_search`, `codemode`, and `web_fetch` pages) is captured in `FrameStore` (`frames.sqlite` WAL + FTS5; `$TMPDIR` `bash`/`jobs` logs snapshotted durably under `blobs/` up to 4 MB so they survive cleanup and `compress` folds). Child subagents automatically mount their parent's `frames.sqlite` read-only (`parent:*` handles and `ev_xxx` resolve in `0ms`). Any `codemode` return over `42KB` (`~10.5K` tokens) auto-spills to `ev_xxx` with named section keys:
 
 ```ts
+// 1-arg handle-free FTS5 cross-frame search across self + read-only parent frames (<2ms, survives compress)
+const recall   = await frames.search("TS2322", { scope: "tree", limit: 10 });
+await frames.pin("Use strict key isolation for cache entries", { kind: "ruling" });
+const pinned   = await frames.pins();
+
 // Read or search the last bash/grep/codemode output without re-running the command
 const lastBash = await frames.last("bash");
 const slice    = await frames.slice("last:bash", 1, 80);

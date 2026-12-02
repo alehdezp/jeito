@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -40,6 +41,8 @@ import {
 // even earlier prefix. Neither mechanism belongs in a payload hook.
 
 export const LENS_ENTRY_TYPE = "harness-partner-lens";
+export const POST_COMPRESS_RECALL_ENTRY_TYPE = "harness-post-compress-recall";
+const POST_COMPRESS_PIN_MAX_BYTES = 1200;
 
 const TOTEM_MARKER = "⟡ Partner — not executor.";
 
@@ -48,6 +51,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === INVERT_ENTRY_TYPE) return "⟡ 2-strike invert";
   if (customType === DUPLICATE_SPIN_ENTRY_TYPE) return "⟡ Duplicate-spin guard";
   if (customType === COMPLETION_CLAIM_GATE_ENTRY_TYPE) return "⟡ Completion-claim gate";
+  if (customType === POST_COMPRESS_RECALL_ENTRY_TYPE) return "⟡ Post-compress frame recall";
   return "⟡ Partner lens";
 }
 
@@ -113,6 +117,113 @@ function branchEntries(ctx: any): any[] {
   return ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
 }
 
+function sanitizeFrameSessionKey(raw: string): string {
+  return String(raw || "default").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 64) || "default";
+}
+
+function extractEntryText(entry: any): string {
+  const content = entry?.message?.content ?? entry?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+      .map((b: any) => b.text)
+      .join("\n");
+  }
+  return "";
+}
+
+export function countCompressedMarkers(entries: any[]): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "compaction") {
+      count++;
+      continue;
+    }
+    const msg = entry.message;
+    if (msg?.role === "toolResult" && msg?.toolName === "compress" && !msg?.isError) {
+      count++;
+      continue;
+    }
+    const text = extractEntryText(entry);
+    if (text && (text.includes("[Compressed conversation section]") || text.includes("📦 [ACP] Compressed"))) {
+      count++;
+    }
+  }
+  return count;
+}
+
+export function buildPostCompressPinBlock(
+  ctx: any,
+  opts: { stateHome?: string; maxBytes?: number } = {},
+): string {
+  const sessionId = ctx?.sessionManager?.getSessionId?.();
+  if (typeof sessionId !== "string" || !sessionId.trim()) return "";
+  const stateHome = opts.stateHome?.trim()
+    || process.env.JEITO_NAVIGATION_HOME?.trim()
+    || join(homedir(), ".pi", "navigation");
+  const dbPath = join(stateHome, "frames", sanitizeFrameSessionKey(sessionId), "frames.sqlite");
+  if (!existsSync(dbPath)) return "";
+
+  const maxBytes = Math.max(256, Math.min(POST_COMPRESS_PIN_MAX_BYTES, Math.floor(Number(opts.maxBytes) || POST_COMPRESS_PIN_MAX_BYTES)));
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    try { db.exec("PRAGMA busy_timeout = 5000;"); } catch {}
+
+    const pinRows = db.prepare(`
+      SELECT kind, frame_id, summary
+      FROM pins
+      ORDER BY CASE WHEN kind IN ('ruling', 'dead_end', 'invariant', 'note') THEN 0 ELSE 1 END, created_at DESC, id DESC
+      LIMIT 8
+    `).all() as Array<{ kind: string; frame_id: string | null; summary: string }>;
+
+    const frameRows = db.prepare(`
+      SELECT canonical_id, tool
+      FROM frames
+      WHERE storage != 'tombstone'
+        AND (canonical_id LIKE 'ev_%' OR canonical_id LIKE 'web:%' OR canonical_id LIKE 'sa:%' OR canonical_id LIKE 'tool:%')
+      ORDER BY created_ms DESC, rowid DESC
+      LIMIT 8
+    `).all() as Array<{ canonical_id: string; tool: string | null }>;
+
+    if (pinRows.length === 0 && frameRows.length === 0) return "";
+
+    const header = '[Post-Compress Frame Recall — frames.search("<term>") queries all pre-compress outputs in <2ms]';
+    const lines: string[] = [header];
+    let usedBytes = Buffer.byteLength(header, "utf8");
+
+    const handles = frameRows.map((r) => (r.tool && r.canonical_id.startsWith("tool:") ? `${r.canonical_id}(${r.tool})` : r.canonical_id));
+    const handlesLine = handles.length > 0 ? `Frames: ${handles.join(" · ")}` : "";
+    const handlesReserve = handlesLine ? Buffer.byteLength(handlesLine, "utf8") + 1 : 0;
+
+    for (const p of pinRows) {
+      const tag = p.frame_id ? `[${p.kind} ${p.frame_id}]` : `[${p.kind}]`;
+      const cleanSummary = String(p.summary ?? "").replace(/\s+/g, " ").trim();
+      const shortSummary = cleanSummary.length > 105 ? `${cleanSummary.slice(0, 102)}...` : cleanSummary;
+      const row = `- ${tag} ${shortSummary}`;
+      const rowBytes = Buffer.byteLength(row, "utf8") + 1;
+      if (usedBytes + rowBytes + handlesReserve > maxBytes) break;
+      lines.push(row);
+      usedBytes += rowBytes;
+    }
+
+    if (handlesLine && usedBytes + handlesReserve <= maxBytes) {
+      lines.push(handlesLine);
+    }
+    let block = lines.join("\n");
+    while (Buffer.byteLength(block, "utf8") > maxBytes && block.length > 0) {
+      block = block.slice(0, -1);
+    }
+    return block;
+  } catch {
+    return "";
+  } finally {
+    if (db) try { db.close(); } catch {}
+  }
+}
+
 export function isPerTurnTotemEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.JEITO_PER_TURN_TOTEM === "1";
 }
@@ -164,11 +275,14 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(INVERT_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(DUPLICATE_SPIN_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(COMPLETION_CLAIM_GATE_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(POST_COMPRESS_RECALL_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
   const completionGate = createCompletionClaimGate();
   let isCompacting = false;
+  let pendingPostCompressRecall = false;
+  let lastObservedCompressedMarkers = 0;
   let nudgedForUserTurn = false;
   let pendingCompletionNudge: {
     evaluation: CompletionGateEvaluation;
@@ -187,6 +301,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
     completionGate.reset();
     nudgedForUserTurn = false;
     isCompacting = false;
+    pendingPostCompressRecall = false;
+    lastObservedCompressedMarkers = 0;
     pendingCompletionNudge = null;
     try {
       const agentDir = resolveAgentDir();
@@ -349,6 +465,23 @@ export default function promptRuntime(pi: ExtensionAPI) {
     const addLens = isPerTurnTotemEnabled() && !isAutoOrSteer && !prompt.includes(TOTEM_MARKER);
     if (addLens) parts.push(INPUT_REMINDER);
 
+    let postCompressBlock = "";
+    try {
+      const entriesForCompress = branchEntries(ctx);
+      const markerCount = countCompressedMarkers(entriesForCompress);
+      if (markerCount > lastObservedCompressedMarkers) {
+        pendingPostCompressRecall = true;
+        lastObservedCompressedMarkers = markerCount;
+      }
+      if (pendingPostCompressRecall) {
+        pendingPostCompressRecall = false;
+        postCompressBlock = buildPostCompressPinBlock(ctx);
+        if (postCompressBlock) parts.push(postCompressBlock);
+      }
+    } catch {
+      pendingPostCompressRecall = false;
+    }
+
     let refresh: Record<string, unknown> | undefined;
     if (isPeriodicRefreshEnabled()) {
       try {
@@ -378,6 +511,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (!parts.length) return undefined;
     const content = parts.join("\n\n");
     if (addLens) pi.appendEntry(LENS_ENTRY_TYPE, { at: Date.now() });
+    if (postCompressBlock) {
+      pi.appendEntry(POST_COMPRESS_RECALL_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(postCompressBlock, "utf8") });
+    }
     if (refresh) {
       pi.appendEntry(REFRESH_ENTRY_TYPE, refresh);
       ctx?.ui?.notify?.(
@@ -392,13 +528,19 @@ export default function promptRuntime(pi: ExtensionAPI) {
     }
     return {
       message: {
-        customType: refresh ? REFRESH_ENTRY_TYPE : LENS_ENTRY_TYPE,
+        customType: refresh ? REFRESH_ENTRY_TYPE : (postCompressBlock ? POST_COMPRESS_RECALL_ENTRY_TYPE : LENS_ENTRY_TYPE),
         content,
         display: false,
       },
     };
   });
   pi.on("tool_result", (event, _ctx) => {
+    if (!event?.isError) {
+      const evText = extractEntryText(event);
+      if (event?.toolName === "compress" || evText.includes("📦 [ACP] Compressed")) {
+        pendingPostCompressRecall = true;
+      }
+    }
     const reminders: string[] = [];
     const gateObs = completionGate.observeToolResult(event as never);
     if (gateObs.warning) {
@@ -445,6 +587,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   });
   pi.on("session_compact", () => {
     isCompacting = false;
+    pendingPostCompressRecall = true;
   });
   pi.on("session_compact_failed", () => {
     isCompacting = false;

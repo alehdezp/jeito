@@ -1,6 +1,6 @@
 // Reading a snapshot never changes or silently repairs the retained capture.
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 const MODEL_OUTPUT_PREVIEW_MAX_BYTES = 16_000;
 const LOG_READ_CHUNK_BYTES = 64 * 1024;
@@ -453,4 +453,222 @@ export function herdrWorktreeMissingNodeModulesHint(cwd, outputText) {
   if (existsSync(join(cwd, "node_modules"))) return "";
   if (match?.[1] && existsSync(join(match[1], "node_modules"))) return "";
   return "\n[Hint: Herdr worktree has no node_modules — symlink parent checkout's node_modules (and rm -f node_modules before git commit)]";
+}
+
+const VERIFY_SEGMENT_ENV_PREFIX_RE = /^(?:(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+)/;
+const VERIFY_TIMEOUT_PREFIX_RE = /^timeout\s+(?:-\S+\s+)*\d+[smhd]?\s+/;
+
+function normalizeSingleVerificationSegment(segment) {
+  let s = String(segment ?? "").trim();
+  if (!s) return null;
+  s = s.replace(VERIFY_SEGMENT_ENV_PREFIX_RE, "").replace(VERIFY_TIMEOUT_PREFIX_RE, "").trim();
+  if (!s) return null;
+
+  // node ... --test ...
+  if (/^node(?:\s|$)/.test(s) && /(?:^|\s)--test(?:\s|$)/.test(s)) {
+    return "node --test";
+  }
+  // npm / pnpm / yarn / bun [--prefix X | --filter X] [run|exec] (test[:sub] | typecheck | lint[:sub])
+  const pkgMatch = /^(npm|pnpm|yarn|bun)\s+(?:(--prefix|--filter|-C)\s+(\S+)\s+)?(?:(?:run|exec)\s+)?(test(?::[A-Za-z0-9_.:-]+)?|typecheck|lint(?::[A-Za-z0-9_.:-]+)?|vitest|jest|tsc|biome|eslint)(?:\s|$)/.exec(s);
+  if (pkgMatch) {
+    const pm = pkgMatch[1];
+    const scopeFlag = pkgMatch[2];
+    const scopeVal = pkgMatch[3];
+    const script = pkgMatch[4];
+    if (scopeFlag && scopeVal) return `${pm} ${scopeFlag} ${scopeVal} ${script}`;
+    return `${pm} ${script}`;
+  }
+  // vitest / jest / tsc / biome / eslint (optionally via npx / pnpm exec / yarn / bunx)
+  const binMatch = /^(?:(?:npx|bunx|pnpm\s+exec|yarn)\s+)?(?:\S*\/)?(vitest|jest|tsc|biome|eslint)(?:\s|$)/.exec(s);
+  if (binMatch) return binMatch[1];
+  // pytest / python -m pytest / uv run pytest
+  if (/^(?:(?:uv\s+run|poetry\s+run)\s+)?(?:python3?\s+-m\s+)?(?:\S*\/)?pytest(?:\s|$)/.test(s)) {
+    return "pytest";
+  }
+  // ruff
+  if (/^(?:(?:uv\s+run|poetry\s+run)\s+)?(?:\S*\/)?ruff(?:\s|$)/.test(s)) {
+    return "ruff";
+  }
+  // cargo test / check / clippy
+  const cargoMatch = /^cargo\s+(test|check|clippy)(?:\s|$)/.exec(s);
+  if (cargoMatch) return `cargo ${cargoMatch[1]}`;
+  // go test / vet
+  const goMatch = /^go\s+(test|vet)(?:\s|$)/.exec(s);
+  if (goMatch) return `go ${goMatch[1]}`;
+
+  return null;
+}
+
+export function canonicalizeCommandCwd(cwd) {
+  const raw = typeof cwd === "string" && cwd.trim() ? cwd.trim() : process.cwd();
+  try {
+    return realpathSync(raw);
+  } catch {
+    return resolve(raw);
+  }
+}
+
+/**
+ * Normalize verification commands (test, typecheck, lint, build checks) + canonical cwd
+ * into a stable (cmdFamily, canonicalCwd) key. Returns null for ordinary shell commands.
+ */
+export function normalizeVerificationCommand(command, cwd) {
+  const raw = String(command ?? "").trim();
+  if (!raw) return null;
+  const canonicalCwd = canonicalizeCommandCwd(cwd);
+  const single = normalizeSingleVerificationSegment(raw);
+  if (single) return { cmdFamily: single, canonicalCwd };
+
+  // Support chained verification commands like `npm --prefix a test && npm --prefix b test`
+  if (raw.includes("&&")) {
+    const segments = raw.split(/\s*&&\s*/).map(seg => seg.trim()).filter(Boolean);
+    const families = [];
+    for (const seg of segments) {
+      const fam = normalizeSingleVerificationSegment(seg);
+      if (fam) families.push(fam);
+    }
+    if (families.length > 0 && families.length === segments.length) {
+      return { cmdFamily: families.join(" && "), canonicalCwd };
+    }
+  }
+  return null;
+}
+
+const FAILURE_KEY_NOISE_RE = /^(?:failing tests:|tests?\s+failed|\d+\s+failed|\d+\s+tests?\s+failed|test\s+suites?:|summary:?)/i;
+
+function cleanFailureKey(raw) {
+  const trimmed = String(raw ?? "")
+    .replace(FAILURE_ANSI_SGR_RE, "")
+    .replace(/\s+\(\d+(?:\.\d+)?\s*m?s\)\s*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!trimmed || trimmed.length < 2) return "";
+  if (FAILURE_KEY_NOISE_RE.test(trimmed)) return "";
+  return trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+}
+
+/**
+ * Extract stable, deduplicated failure keys from test/typecheck/lint command output.
+ */
+export function extractVerificationFailureKeys(outputText, exitCode = 0) {
+  const text = String(outputText ?? "").replace(FAILURE_ANSI_SGR_RE, "");
+  const lines = text.split(/\r?\n/);
+  const keys = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const k = cleanFailureKey(candidate);
+    if (!k || seen.has(k) || keys.length >= 50) return;
+    seen.add(k);
+    keys.push(k);
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let m;
+    // Node TAP: `not ok 4 - Idle reaper`
+    if ((m = /^not ok\s+\d+\s*-\s*(.+)$/.exec(line))) {
+      add(m[1]);
+      continue;
+    }
+    // Node --test spec reporter: `✖ HostedCart unmount (12.3ms)`
+    if ((m = /^[✖×✕]\s+(.+)$/.exec(line))) {
+      add(m[1]);
+      continue;
+    }
+    // Go test: `--- FAIL: TestOrder (0.01s)`
+    if ((m = /^---\s*FAIL:\s*(\S+)/.exec(line))) {
+      add(m[1]);
+      continue;
+    }
+    // Pytest: `FAILED tests/test_a.py::test_x - AssertionError: ...`
+    if ((m = /^FAILED\s+([^\s]+)(?:\s+-\s+.*)?$/.exec(line))) {
+      add(m[1]);
+      continue;
+    }
+    // Vitest / Jest: `FAIL src/Cart.test.tsx` or `FAIL\tpkg/mod`
+    if ((m = /^FAIL(?:\t|\s+)([^\s(][^\n]*?)$/.exec(line))) {
+      add(m[1]);
+      continue;
+    }
+    // Cargo test: `test foo::bar ... FAILED`
+    if ((m = /^test\s+(\S+)\s+\.\.\.\s+FAILED$/.exec(line))) {
+      add(m[1]);
+      continue;
+    }
+    // TypeScript tsc: `src/a.ts(12,5): error TS2322: ...` or `src/a.ts:12:5 - error TS2322: ...`
+    if ((m = /^([^\s(]+\.[cm]?tsx?)\((\d+),\d+\):\s+error\s+(TS\d+):/.exec(line))) {
+      add(`${m[3]} @ ${m[1]}:${m[2]}`);
+      continue;
+    }
+    if ((m = /^([^\s:]+\.[cm]?tsx?):(\d+):\d+\s*-\s*error\s+(TS\d+):/.exec(line))) {
+      add(`${m[3]} @ ${m[1]}:${m[2]}`);
+      continue;
+    }
+    // Cargo check/rustc: `error[E0308]: mismatched types`
+    if ((m = /^error\[(E\d+)\]:\s*(.+)$/.exec(line))) {
+      add(`${m[1]}: ${m[2]}`);
+      continue;
+    }
+    // Ruff / ESLint / Biome: `src/a.py:12:5: F401 ...`
+    if ((m = /^([^\s:]+\.[A-Za-z0-9]+):(\d+):\d+[:\s]+(?:error\b|([A-Z]\d{3,4})\b)(.*)$/.exec(line))) {
+      const code = m[3] ? ` ${m[3]}` : "";
+      add(`${m[1]}:${m[2]}${code}`);
+      continue;
+    }
+  }
+
+  const nonZero = typeof exitCode === "number" && exitCode !== 0;
+  if (keys.length === 0 && nonZero) {
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (/^(?:AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|Error|ERR_[A-Z0-9_]+):/.test(line)) {
+        add(line);
+        if (keys.length >= 3) break;
+      }
+    }
+    if (keys.length === 0) add(`exit:${exitCode}`);
+  }
+  return keys;
+}
+
+function formatQuotedSample(names, maxCount = 2) {
+  const shown = names.slice(0, maxCount).map((n) => `"${n.length > 48 ? `${n.slice(0, 45)}...` : n}"`);
+  const more = names.length > maxCount ? ` +${names.length - maxCount}` : "";
+  return `${shown.join(", ")}${more}`;
+}
+
+function formatPersistentSample(entries, maxCount = 2) {
+  const shown = entries.slice(0, maxCount).map((e) => {
+    const shortName = e.key.length > 44 ? `${e.key.slice(0, 41)}...` : e.key;
+    return `"${shortName}" failed ${e.failCount}/${e.totalRuns} runs`;
+  });
+  const more = entries.length > maxCount ? ` +${entries.length - maxCount}` : "";
+  return `${shown.join(", ")}${more}`;
+}
+
+/**
+ * Format a crisp 1–2 line `[Δ vs tool:K (<cmdFamily>): ...]` state-transition header.
+ * Returns "" when green -> green with 0 failures (zero noise).
+ * @param {{ prevFrameId: string; cmdFamily: string; resolved?: string[]; newFailures?: string[]; persistent?: Array<{ key: string; failCount: number; totalRuns: number }> }} params
+ */
+export function formatCommandFamilyDeltaHeader({ prevFrameId, cmdFamily, resolved = [], newFailures = [], persistent = [] }) {
+  if (!prevFrameId || !cmdFamily) return "";
+  if (resolved.length === 0 && newFailures.length === 0 && persistent.length === 0) {
+    return "";
+  }
+  if (resolved.length > 0 && newFailures.length === 0 && persistent.length === 0) {
+    return `[Δ vs ${prevFrameId} (${cmdFamily}): ✅ all ${resolved.length} prior failure${resolved.length === 1 ? "" : "s"} resolved]`;
+  }
+  const parts = [];
+  if (resolved.length > 0) {
+    parts.push(`✅ ${resolved.length} resolved`);
+  }
+  if (newFailures.length > 0) {
+    parts.push(`❌ ${newFailures.length} new (${formatQuotedSample(newFailures, 2)})`);
+  }
+  if (persistent.length > 0) {
+    parts.push(`⚠ ${persistent.length} persistent (${formatPersistentSample(persistent, 2)})`);
+  }
+  return `[Δ vs ${prevFrameId} (${cmdFamily}): ${parts.join(" · ")}]`;
 }

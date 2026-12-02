@@ -846,7 +846,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
     const env = raw ? baseEnv : leanCtxEnv(this.leanCtx, baseEnv, { ...this.leanDirectories, state: stateDir });
     const redactCredentials = commandTargetsCredentialFile(execution.command);
     const job = {
-      id: "", kind: "bash", bodyId: body.id, cwd: execution.cwd, raw, requestedMode: requestedMode ?? (raw ? "raw" : "lean"), leanFallbackUsed: false, leanBypassedCompact: false, redactCredentials, stateDir, logPath, groupsPath, token, anchors: new Map(),
+      id: "", kind: "bash", bodyId: body.id, command: body.body, cwd: execution.cwd, raw, requestedMode: requestedMode ?? (raw ? "raw" : "lean"), leanFallbackUsed: false, leanBypassedCompact: false, redactCredentials, stateDir, logPath, groupsPath, token, anchors: new Map(),
       status: "running", startTime: Date.now(), waiting: 0, notified: false, exposed: false, lastUpdateTime: 0,
       settled: false, captureComplete: true, capturedBytes: 0, cursor: 0, fd, path, outputWaiters: new Set<() => void>(),
     };

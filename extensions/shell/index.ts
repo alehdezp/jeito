@@ -10,11 +10,17 @@ import { checkBridgeOpCapability } from "./codemode-node-bridge.ts";
 import { installCodemodeRuntime } from "./codemode-runtime.ts";
 import { loadSavedProbes, runSavedProbes } from "./codemode-resilient-loader.ts";
 import { getSharedCodemodeStore } from "./codemode-store.ts";
-import { readLogSlice } from "./shell-output.mjs";
+import {
+  extractVerificationFailureKeys,
+  normalizeVerificationCommand,
+  readBoundedLogForFailureSummary,
+  readLogSlice,
+} from "./shell-output.mjs";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { JEITO_DENSITY_BUDGETS, selectCardRows, splitPhysicalLines, nextDensityReveals, footerOmissionTiers, fitOmissionFooter, type JeitoCardRow } from "./jeito-card-layout.ts";
 import { normalizeBashArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import {
+  computeChildFramesHostReceipt,
   computeSubagentHostReceipt,
   expandByteZeroJeitoAttach,
   formatHostReceiptFooter,
@@ -465,6 +471,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   const capabilityLedger = new CapabilityLedger();
   const codemodeRoots = new Map<string, string>();
   const retainedCodemodeRoots = new Set<string>();
+  const toolCallMeta = new Map<string, { command?: string; cwd?: string; startedAt: number }>();
   const releaseCodemodeRoot = (rootId: string) => {
     retainedCodemodeRoots.delete(rootId);
     for (const [id, root] of codemodeRoots) if (root === rootId) codemodeRoots.delete(id);
@@ -517,10 +524,34 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // Strict byte-0 `JEITO_ATTACH: prompt:last, sa:foo\n` single-hop expansion (never mid-body!)
     const input = event?.input;
     if (input && typeof input === "object") {
+      if (event.toolName === "bash") {
+        let cmd = typeof input.command === "string" ? input.command : "";
+        if (!cmd && typeof input.id === "string") {
+          cmd = String(session.bodies.get(input.id)?.body ?? "");
+        }
+        const reqCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : undefined;
+        const effCwd = reqCwd
+          ? (reqCwd.startsWith("/") ? reqCwd : join(ctx?.cwd ?? process.cwd(), reqCwd))
+          : (ctx?.cwd ?? process.cwd());
+        toolCallMeta.set(event.toolCallId, { command: cmd, cwd: effCwd, startedAt: Date.now() });
+      } else if (event.toolName === "jobs") {
+        const jobId = typeof input.id === "string" ? input.id : undefined;
+        const jobObj = jobId ? session.jobs.get(jobId) : undefined;
+        toolCallMeta.set(event.toolCallId, {
+          command: typeof jobObj?.command === "string" ? jobObj.command : undefined,
+          cwd: typeof jobObj?.cwd === "string" ? jobObj.cwd : (ctx?.cwd ?? process.cwd()),
+          startedAt: Date.now(),
+        });
+      }
+
       let field: string | undefined;
       if (event.toolName === "subagent") field = "task";
       else if (event.toolName === "subagent_send" || event.toolName === "subagent_resume") field = "message";
       else if (event.toolName === "mcp__t3-code__delegate_task") field = typeof input.prompt === "string" ? "prompt" : "task";
+      if (field) {
+        toolCallMeta.set(event.toolCallId, { cwd: ctx?.cwd ?? process.cwd(), startedAt: Date.now() });
+        try { getFrameStore(ctx).registerAsActiveParent(ctx?.cwd); } catch {}
+      }
       if (field && typeof input[field] === "string" && input[field].startsWith("JEITO_ATTACH:")) {
         try {
           const expanded = await expandByteZeroJeitoAttach(input[field], getFrameStore(ctx));
@@ -531,10 +562,13 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   });
   pi.on("tool_result", async (event: { toolCallId: string; toolName?: string; isError?: boolean; content?: any[]; structuredContent?: any; details?: any }, ctx?: any) => {
     if (codemodeRoots.get(event.toolCallId) === event.toolCallId && !retainedCodemodeRoots.has(event.toolCallId)) releaseCodemodeRoot(event.toolCallId);
+    const callMeta = toolCallMeta.get(event.toolCallId);
+    toolCallMeta.delete(event.toolCallId);
 
     // Universal 100% FrameStore capture (zero-copy external_path for bash/web_fetch, tombstones for secret paths,
     // including failed bash/jobs, all web_fetch pages[0..N], grep/refs/diff/docs_search/web_search/edit/lsp_validate/read).
     let bashFrameBadge: string | undefined;
+    let bashDeltaHeader: string | undefined;
     try {
       const frames = getFrameStore(ctx);
       const toolName = String(event?.toolName ?? "");
@@ -543,10 +577,33 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         : "";
       if (toolName === "bash" || toolName === "jobs") {
         const logPath = event?.details?.logPath ?? event?.structuredContent?.logPath;
+        const status = String(event?.details?.status ?? event?.structuredContent?.status ?? "");
+        const rawExit = event?.details?.exitCode ?? event?.structuredContent?.exitCode;
+        const exitCode = typeof rawExit === "number" && Number.isInteger(rawExit) ? rawExit : (event?.isError ? 1 : 0);
+        const isSettled = status !== "running" && status !== "stopped" && (status === "completed" || status === "failed" || typeof rawExit === "number" || Boolean(event?.isError) || status === "");
+        const command = String(callMeta?.command ?? event?.details?.command ?? event?.structuredContent?.command ?? "");
+        const cwd = String(callMeta?.cwd ?? event?.details?.cwd ?? event?.structuredContent?.cwd ?? ctx?.cwd ?? process.cwd());
+        const norm = isSettled && command ? normalizeVerificationCommand(command, cwd) : null;
+        let failureKeys: string[] | undefined;
+        if (norm) {
+          const rawForDiff = (typeof logPath === "string" && logPath)
+            ? (readBoundedLogForFailureSummary(logPath) || joinedText)
+            : joinedText;
+          failureKeys = extractVerificationFailureKeys(rawForDiff, exitCode);
+        }
+        const isErr = Boolean(event?.isError || exitCode !== 0 || (failureKeys && failureKeys.length > 0));
+        const recordExtras = {
+          isError: isErr,
+          ...(norm ? { cmdFamily: norm.cmdFamily, cwd: norm.canonicalCwd, failureKeys } : {}),
+        };
         const recorded = (typeof logPath === "string" && logPath)
-          ? frames.record({ kind: "tool", tool: toolName, trust: "tool", externalPath: logPath, payload: joinedText })
-          : (joinedText ? frames.record({ kind: "tool", tool: toolName, trust: "tool", payload: joinedText }) : undefined);
+          ? frames.record({ kind: "tool", tool: toolName, trust: "tool", externalPath: logPath, payload: joinedText, ...recordExtras })
+          : (joinedText ? frames.record({ kind: "tool", tool: toolName, trust: "tool", payload: joinedText, ...recordExtras }) : undefined);
         if (recorded) {
+          if (norm && failureKeys) {
+            const delta = frames.computeCommandFamilyDelta(norm.cmdFamily, norm.canonicalCwd, recorded.canonicalId, failureKeys);
+            if (delta?.header) bashDeltaHeader = delta.header;
+          }
           const lineCount = joinedText ? joinedText.split(/\r?\n/).length : 0;
           if (event?.isError || event?.details?.compressed || event?.details?.truncated || lineCount >= 30) {
             bashFrameBadge = `[frame: ${recorded.canonicalId} · last:${toolName}]`;
@@ -617,12 +674,23 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         }
       } else if (toolName === "mcp__t3-code__delegate_task") {
         if (joinedText.trim()) {
+          const childReceipt = computeChildFramesHostReceipt(frames, {
+            childSessionId: typeof event?.details?.childSessionId === "string"
+              ? event.details.childSessionId
+              : (typeof event?.details?.sessionId === "string"
+                ? event.details.sessionId
+                : (typeof event?.structuredContent?.sessionId === "string" ? event.structuredContent.sessionId : undefined)),
+            threadId: typeof event?.details?.threadId === "string"
+              ? event.details.threadId
+              : (typeof event?.structuredContent?.threadId === "string" ? event.structuredContent.threadId : undefined),
+            sinceMs: callMeta?.startedAt,
+          });
           frames.record({
             kind: "subagent",
             name: String(event?.details?.name ?? event?.details?.agent ?? "t3-delegate"),
             trust: "subagent",
             payload: joinedText,
-            receipt: {
+            receipt: childReceipt ?? {
               status: "partial",
               note: "T3 MCP — child tool log unavailable",
               mutatedFiles: [],
@@ -662,12 +730,31 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       }
     } catch {}
 
-    if (bashFrameBadge) {
-      const baseContent = Array.isArray(event.content) ? event.content : [];
-      const alreadyHas = baseContent.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(bashFrameBadge!));
-      if (!alreadyHas) {
+    if (bashDeltaHeader || bashFrameBadge) {
+      const baseContent = Array.isArray(event.content) ? event.content.map((b: any) => (b && typeof b === "object" ? { ...b } : b)) : [];
+      let changed = false;
+      if (bashDeltaHeader) {
+        const alreadyHasDelta = baseContent.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(bashDeltaHeader!));
+        if (!alreadyHasDelta) {
+          const firstTextIdx = baseContent.findIndex((b: any) => b?.type === "text" && typeof b.text === "string");
+          if (firstTextIdx >= 0) {
+            baseContent[firstTextIdx] = { ...baseContent[firstTextIdx], text: `${bashDeltaHeader}\n${baseContent[firstTextIdx].text}` };
+          } else {
+            baseContent.unshift({ type: "text", text: bashDeltaHeader });
+          }
+          changed = true;
+        }
+      }
+      if (bashFrameBadge) {
+        const alreadyHasBadge = baseContent.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(bashFrameBadge!));
+        if (!alreadyHasBadge) {
+          baseContent.push({ type: "text", text: bashFrameBadge });
+          changed = true;
+        }
+      }
+      if (changed) {
         return {
-          content: [...baseContent, { type: "text", text: bashFrameBadge }],
+          content: baseContent,
           ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
           ...(event.details !== undefined ? { details: event.details } : {}),
         };
@@ -764,10 +851,15 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // This event already belongs to the new session. Old caller IDs must not
     // select raw output there, even if cancellation of old work fails.
     codemodeRoots.clear(); retainedCodemodeRoots.clear();
+    toolCallMeta.clear();
     capabilityLedger.reset();
     session.clearCodemodeCells();
     session.setSessionId(ctx?.sessionManager?.getSessionId?.());
     try { gcExpiredFrameSessions(); } catch {}
+    try {
+      const sid = ctx?.sessionManager?.getSessionId?.();
+      if (sid) getFrameStore(ctx);
+    } catch {}
     return session.cancelCodemodeJobs();
   });
   pi.registerEntryRenderer?.("job-done", renderJobDoneEntry);

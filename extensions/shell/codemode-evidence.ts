@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
-  appendFileSync,
+  chmodSync,
   closeSync,
   createReadStream,
   existsSync,
@@ -18,11 +18,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { Worker } from "node:worker_threads";
+import { DatabaseSync } from "node:sqlite";
 import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { formatCommandFamilyDeltaHeader } from "./shell-output.mjs";
 
 export const CODEMODE_MAX_OUTPUT_TOKENS = 10_500;
 export const CODEMODE_MAX_OUTPUT_BYTES = 42_000;
@@ -931,8 +932,10 @@ export interface FrameMeta {
   storage: "blob" | "external_path" | "tombstone";
   blobPath?: string;
   externalPath?: string;
+  snapshotPath?: string;
   format: "text" | "json";
   bytes: number;
+  lines?: number;
   sha256: string;
   createdAt: string;
   tool?: string;
@@ -940,6 +943,12 @@ export interface FrameMeta {
   runSeq?: number;
   preview: string;
   truncated?: boolean;
+  isError?: boolean;
+  cmdFamily?: string;
+  cwd?: string;
+  failureKeys?: string[];
+  secretRedacted?: boolean;
+  turn?: number;
   fileHashes?: Record<string, string>;
   receipt?: HostReceipt;
   // EvidenceMeta compatibility fields
@@ -954,6 +963,47 @@ export interface FrameMeta {
   length?: number;
 }
 
+export interface FramePin {
+  id: number;
+  kind: string;
+  frameId?: string;
+  summary: string;
+  createdAt: number;
+  source?: "self" | "parent";
+}
+
+export interface CommandFamilyDelta {
+  prevFrameId: string;
+  cmdFamily: string;
+  cwd: string;
+  resolved: string[];
+  newFailures: string[];
+  persistent: Array<{ key: string; failCount: number; totalRuns: number }>;
+  header: string;
+}
+
+export interface CrossFrameSearchHit {
+  id: string;
+  canonicalId: string;
+  source: "self" | "parent";
+  depth: number;
+  tool?: string;
+  aliases: string[];
+  createdAt: string;
+  matchCount: number;
+  matches: Array<{ line: number; text: string }>;
+}
+
+export interface CrossFrameSearchResult {
+  ok: true;
+  mode: "cross_frame";
+  pattern: string;
+  scope: "session" | "tree";
+  totalMatches: number;
+  hits: CrossFrameSearchHit[];
+  matches: Array<{ id: string; source: "self" | "parent"; tool?: string; line: number; text: string }>;
+}
+
 export interface ParsedFrameHandle {
   handle: string;
   selector?: string;
@@ -962,13 +1012,22 @@ export interface ParsedFrameHandle {
   lineRange?: { start: number; end: number };
 }
 
-const FRAME_HANDLE_RE = /^(?:prompt:(?:last|\d+)|sa:(?:last|[a-z0-9_-]{1,40}(?:#\d+)?)|last:[a-zA-Z0-9_:-]{1,64}|ev_[a-zA-Z0-9_-]{4,32}|tool:\d+|cm:(?:last|[A-Za-z0-9._-]{1,64})|web:(?:last|\d+)|probe:[A-Za-z0-9._-]{1,64})$/;
-const MAX_DIRECT_READ_BYTES = 4 * 1024 * 1024;       // stream line-by-line above 4 MB
+const FRAME_HANDLE_RE = /^(?:parent:)?(?:prompt:(?:last|\d+)|sa:(?:last|[a-z0-9_-]{1,40}(?:#\d+)?)|last:[a-zA-Z0-9_:-]{1,64}|ev_[a-zA-Z0-9_-]{4,32}|tool:\d+|cm:(?:last|[A-Za-z0-9._-]{1,64})|web:(?:last|\d+)|probe:[A-Za-z0-9._-]{1,64})$/;
+const MAX_DIRECT_READ_BYTES = 4 * 1024 * 1024;       // stream line-by-line / snapshot cap at 4 MB
+const SNAPSHOT_HALF_BYTES = 2 * 1024 * 1024;         // 2 MB head + 2 MB tail when >4 MB
+const MAX_FTS_CONTENT_BYTES = 4 * 1024 * 1024;       // bound FTS5 indexed text to 4 MB
 const MAX_BLOB_BYTES = 16 * 1024 * 1024;             // cap copied blobs at 16 MB
 const MAX_SPILL_GET_BYTES = 40_000;                  // prevent double-spills on spill.get
 const DEFAULT_SESSION_QUOTA_BYTES = 256 * 1024 * 1024; // 256 MB per session
 const DEFAULT_GC_TTL_DAYS = 14;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_ANCESTOR_DEPTH = 4;
+const ACTIVE_PARENT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const ACP_TAG_RE = /<acp\b[^>]*>m\d+<\/acp>\s?/gi;
+
+export function stripAcpTags(text: string): string {
+  return String(text ?? "").replace(ACP_TAG_RE, "");
+}
 
 export function defaultFramesStateHome(): string {
   const envOverride = process.env.JEITO_NAVIGATION_HOME?.trim();
@@ -1016,7 +1075,7 @@ export function parseFrameHandle(raw: string): ParsedFrameHandle | undefined {
         : (rawEnd !== undefined && rawEnd >= start ? rawEnd : start + 199);
       lineRange = { start, end };
     } else {
-      const evSecMatch = /^(ev_[a-zA-Z0-9_-]{4,32}):([^\s:][^\n]*)$/.exec(noAt);
+      const evSecMatch = /^((?:parent:)?ev_[a-zA-Z0-9_-]{4,32}):([^\s:][^\n]*)$/.exec(noAt);
       if (evSecMatch) {
         handle = evSecMatch[1]!;
         sectionKey = evSecMatch[2]!.trim();
@@ -1112,6 +1171,7 @@ export function gcExpiredFrameSessions(
   try {
     for (const entry of readdirSync(framesRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
+      if (entry.name === "active-parents") continue;
       const full = join(framesRoot, entry.name);
       try {
         const st = statSync(full);
@@ -1142,9 +1202,344 @@ function buildSnippetWindow(line: string, matchIdx: number, matchLen: number, ma
   return `${lead}${line.slice(start, start + sliceBudget)}${trail}`;
 }
 
+function alignUtf8StartBuf(buf: Buffer): Buffer {
+  let off = 0;
+  while (off < Math.min(3, buf.length) && (buf[off]! & 0xc0) === 0x80) off++;
+  return off > 0 ? buf.subarray(off) : buf;
+}
+
+function alignUtf8EndBuf(buf: Buffer): Buffer {
+  if (!buf.length) return buf;
+  let lead = buf.length - 1;
+  while (lead > 0 && (buf[lead]! & 0xc0) === 0x80 && buf.length - lead <= 3) lead--;
+  const b = buf[lead]!;
+  const need = b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 1;
+  return lead + need > buf.length ? buf.subarray(0, lead) : buf;
+}
+
+function isEphemeralTmpPath(filePath: string): boolean {
+  if (!filePath) return false;
+  const normalized = filePath.replace(/\\/g, "/");
+  if (normalized.includes("/jeito-shell-")) return true;
+  const candidates: string[] = [];
+  try { candidates.push(resolve(filePath)); } catch {}
+  try { candidates.push(realpathSync(filePath)); } catch {}
+  const tmpRoots = new Set<string>(["/tmp", "/private/tmp"]);
+  try { tmpRoots.add(resolve(tmpdir())); } catch {}
+  try { tmpRoots.add(realpathSync(tmpdir())); } catch {}
+  for (const cand of candidates) {
+    for (const root of tmpRoots) {
+      const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+      if (cand === root || cand.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+function readBoundedTextFromFile(
+  srcPath: string,
+  maxBytes = MAX_DIRECT_READ_BYTES,
+): { text: string; bytes: number; lines: number; truncated: boolean; secretRedacted: boolean } {
+  let fd: number | undefined;
+  try {
+    fd = openSync(srcPath, "r");
+    const size = fstatSizeSafe(fd, srcPath);
+    let rawText = "";
+    let truncated = false;
+    if (size <= maxBytes) {
+      const buf = Buffer.alloc(size);
+      let off = 0;
+      while (off < size) {
+        const n = readSync(fd, buf, off, size - off, off);
+        if (!n) break;
+        off += n;
+      }
+      rawText = buf.subarray(0, off).toString("utf8");
+    } else {
+      truncated = true;
+      const sepReserve = 128;
+      const half = Math.max(1024, Math.min(SNAPSHOT_HALF_BYTES - 64, Math.floor((maxBytes - sepReserve) / 2)));
+      const headBuf = Buffer.alloc(half);
+      let hOff = 0;
+      while (hOff < half) {
+        const n = readSync(fd, headBuf, hOff, half - hOff, hOff);
+        if (!n) break;
+        hOff += n;
+      }
+      const tailStart = Math.max(hOff, size - half);
+      const tailLen = size - tailStart;
+      const tailBuf = Buffer.alloc(tailLen);
+      let tOff = 0;
+      while (tOff < tailLen) {
+        const n = readSync(fd, tailBuf, tOff, tailLen - tOff, tailStart + tOff);
+        if (!n) break;
+        tOff += n;
+      }
+      const headStr = alignUtf8EndBuf(headBuf.subarray(0, hOff)).toString("utf8");
+      const tailStr = alignUtf8StartBuf(tailBuf.subarray(0, tOff)).toString("utf8");
+      const omitted = Math.max(0, tailStart - hOff);
+      rawText = `${headStr}\n...[middle omitted: ${omitted} bytes]...\n${tailStr}`;
+    }
+    const stripped = stripAcpTags(rawText);
+    const redacted = redactSecretsText(stripped);
+    const secretRedacted = redacted !== stripped;
+    const bytes = Buffer.byteLength(redacted, "utf8");
+    const lines = redacted ? redacted.split(/\r?\n/).length : 0;
+    return { text: redacted, bytes, lines, truncated, secretRedacted };
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+}
+
+function fstatSizeSafe(fd: number, fallbackPath: string): number {
+  try {
+    return statSync(fallbackPath).size;
+  } catch {
+    void fd;
+    return 0;
+  }
+}
+
+function tryChmod600(filePath: string): void {
+  try {
+    if (existsSync(filePath)) chmodSync(filePath, 0o600);
+  } catch {}
+}
+
+function canonicalCwdSafe(cwd?: string): string {
+  const raw = typeof cwd === "string" && cwd.trim() ? cwd.trim() : process.cwd();
+  try { return realpathSync(raw); } catch { return resolve(raw); }
+}
+
+const gitCommonDirCache = new Map<string, string | null>();
+function resolveGitCommonDirSafe(cwd?: string): string | undefined {
+  const dir = canonicalCwdSafe(cwd);
+  if (gitCommonDirCache.has(dir)) return gitCommonDirCache.get(dir) ?? undefined;
+  try {
+    const out = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) { gitCommonDirCache.set(dir, null); return undefined; }
+    const resolved = isAbsolute(out) ? out : resolve(dir, out);
+    let canonical = resolved;
+    try { canonical = realpathSync(resolved); } catch {}
+    gitCommonDirCache.set(dir, canonical);
+    return canonical;
+  } catch {
+    gitCommonDirCache.set(dir, null);
+    return undefined;
+  }
+}
+
+function resolveGitHeadShaSafe(cwd?: string): string | undefined {
+  const dir = canonicalCwdSafe(cwd);
+  try {
+    const out = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return /^[0-9a-f]{7,40}$/i.test(out) ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hashPointerKey(val: string): string {
+  return createHash("sha256").update(val).digest("hex").slice(0, 16);
+}
+
+function isPidAlive(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readParentSessionIdFromJsonl(sessionFile?: string): string | undefined {
+  if (!sessionFile || !existsSync(sessionFile)) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(sessionFile, "r");
+    const buf = Buffer.alloc(4096);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n <= 0) return undefined;
+    const firstLine = buf.subarray(0, n).toString("utf8").split(/\r?\n/, 1)[0]?.trim();
+    if (!firstLine) return undefined;
+    const parsed = JSON.parse(firstLine);
+    const rawParent = parsed?.parentSessionId ?? parsed?.parentSession;
+    if (typeof rawParent === "string" && rawParent.trim()) {
+      const trimmed = rawParent.trim();
+      // If parentSession is a file path to a .jsonl, try reading its header id or basename
+      if (trimmed.endsWith(".jsonl") && existsSync(trimmed)) {
+        try {
+          const pLine = readFileSync(trimmed, "utf8").split(/\r?\n/, 1)[0]?.trim();
+          if (pLine) {
+            const pHeader = JSON.parse(pLine);
+            if (typeof pHeader?.id === "string" && pHeader.id.trim()) return sanitizeSessionKey(pHeader.id.trim());
+          }
+        } catch {}
+        const base = trimmed.split(/[\\/]/).pop()?.replace(/\.jsonl$/i, "") ?? "";
+        const uuidMatch = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(base);
+        if (uuidMatch?.[1]) return sanitizeSessionKey(uuidMatch[1]);
+        if (base) return sanitizeSessionKey(base);
+      }
+      return sanitizeSessionKey(trimmed);
+    }
+  } catch {} finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+  return undefined;
+}
+
+function buildSafeFts5Query(rawPattern: string, isRegexMode: boolean): string | null {
+  const s = String(rawPattern ?? "").trim();
+  if (!s) return null;
+  // Pure alternation like `FAIL|Error:` -> safe OR query
+  if (isRegexMode && s.includes("|") && !/[?*+\\[\]{}()^$]/.test(s)) {
+    const branches = s.split("|").map((b) => b.trim()).filter(Boolean);
+    const branchQueries: string[] = [];
+    for (const branch of branches.slice(0, 8)) {
+      const toks = [...branch.matchAll(/[A-Za-z0-9_]{2,}/g)].map((m) => m[0]!);
+      if (toks.length === 0) return null;
+      branchQueries.push(toks.slice(0, 4).map((t) => `"${t.replace(/"/g, '""')}"*`).join(" AND "));
+    }
+    return branchQueries.length > 0 ? branchQueries.map((q) => `(${q})`).join(" OR ") : null;
+  }
+  // If genuine regex metacharacters with quantifiers/escapes/char-classes are active, let fallback scan handle accurately
+  if (isRegexMode && /[?*+\\[\]{}|]/.test(s)) {
+    return null;
+  }
+  // Extract safe alphanumeric tokens (>=2 chars) and quote every token so FTS5 operators (AND/OR/NOT/NEAR) & punctuation never cause syntax errors.
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  for (const m of s.matchAll(/[A-Za-z0-9_]{2,}/g)) {
+    const tok = m[0]!;
+    const lower = tok.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    tokens.push(`"${tok.replace(/"/g, '""')}"*`);
+    if (tokens.length >= 8) break;
+  }
+  if (tokens.length === 0) return null;
+  return tokens.join(" AND ");
+}
+
+function computeOrderedLineDiff(
+  linesA: string[],
+  linesB: string[],
+): Array<{ kind: "eq" | "del" | "add"; lineA?: number; lineB?: number; text: string }> {
+  const m = linesA.length;
+  const n = linesB.length;
+  const ops: Array<{ kind: "eq" | "del" | "add"; lineA?: number; lineB?: number; text: string }> = [];
+
+  // Exact Myers/LCS DP when bounded (<= 250,000 cells, e.g. 500x500)
+  if (m * n <= 250_000) {
+    const width = n + 1;
+    const dp = new Int32Array((m + 1) * width);
+    for (let i = m - 1; i >= 0; i--) {
+      const ai = linesA[i]!;
+      const rowOff = i * width;
+      const nextOff = (i + 1) * width;
+      for (let j = n - 1; j >= 0; j--) {
+        if (ai === linesB[j]) {
+          dp[rowOff + j] = dp[nextOff + j + 1]! + 1;
+        } else {
+          const down = dp[nextOff + j]!;
+          const right = dp[rowOff + j + 1]!;
+          dp[rowOff + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (linesA[i] === linesB[j]) {
+        ops.push({ kind: "eq", lineA: i + 1, lineB: j + 1, text: linesA[i]! });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * width + j]! >= dp[i * width + (j + 1)]!) {
+        ops.push({ kind: "del", lineA: i + 1, text: linesA[i]! });
+        i++;
+      } else {
+        ops.push({ kind: "add", lineB: j + 1, text: linesB[j]! });
+        j++;
+      }
+    }
+    while (i < m) { ops.push({ kind: "del", lineA: i + 1, text: linesA[i]! }); i++; }
+    while (j < n) { ops.push({ kind: "add", lineB: j + 1, text: linesB[j]! }); j++; }
+    return ops;
+  }
+
+  // Windowed ordered greedy sync for very large inputs
+  const LOOK = 32;
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (linesA[i] === linesB[j]) {
+      ops.push({ kind: "eq", lineA: i + 1, lineB: j + 1, text: linesA[i]! });
+      i++;
+      j++;
+      continue;
+    }
+    let bestAi = -1;
+    let bestBj = -1;
+    let bestDist = Infinity;
+    const maxI = Math.min(m, i + LOOK);
+    const maxJ = Math.min(n, j + LOOK);
+    for (let ii = i; ii < maxI; ii++) {
+      for (let jj = j; jj < maxJ; jj++) {
+        if (linesA[ii] === linesB[jj]) {
+          const dist = (ii - i) + (jj - j);
+          if (dist < bestDist) { bestDist = dist; bestAi = ii; bestBj = jj; }
+        }
+      }
+    }
+    if (bestAi >= 0 && bestBj >= 0) {
+      while (i < bestAi) { ops.push({ kind: "del", lineA: i + 1, text: linesA[i]! }); i++; }
+      while (j < bestBj) { ops.push({ kind: "add", lineB: j + 1, text: linesB[j]! }); j++; }
+    } else {
+      ops.push({ kind: "del", lineA: i + 1, text: linesA[i]! });
+      ops.push({ kind: "add", lineB: j + 1, text: linesB[j]! });
+      i++;
+      j++;
+    }
+  }
+  while (i < m) { ops.push({ kind: "del", lineA: i + 1, text: linesA[i]! }); i++; }
+  while (j < n) { ops.push({ kind: "add", lineB: j + 1, text: linesB[j]! }); j++; }
+  return ops;
+}
+
+interface AncestorHandle {
+  depth: number;
+  sessionId: string;
+  dir: string;
+  dbPath: string;
+  db: DatabaseSync;
+}
+
+interface ResolvedFrameEntry {
+  meta: FrameMeta;
+  dir: string;
+  source: "self" | "parent";
+  depth: number;
+  db?: DatabaseSync;
+}
+
 export class EvidenceStore {
+  readonly sessionKey: string;
+  readonly stateHome: string;
   readonly dir: string;
-  private readonly indexPath: string;
+  readonly blobsDir: string;
+  readonly dbPath: string;
+  private db: DatabaseSync | null = null;
   private readonly items = new Map<string, EvidenceMeta>();
   private readonly byId = new Map<string, FrameMeta>();
   private readonly aliasToId = new Map<string, string>();
@@ -1154,29 +1549,260 @@ export class EvidenceStore {
   private webSeq = 0;
   private hydrated = false;
   private readonly quotaBytes: number;
+  private parentSessionId?: string;
+  private readonly initialCwd?: string;
+  private ancestorCache: AncestorHandle[] | null = null;
+  private ancestorCacheCheckedAt = 0;
 
-  constructor(sessionKey?: string, stateHome?: string, opts?: { quotaBytes?: number }) {
-    const key = sanitizeSessionKey(sessionKey || `sess_${randomUUID().slice(0, 12)}`);
-    const home = stateHome ?? defaultFramesStateHome();
-    this.dir = join(home, "frames", key);
-    this.indexPath = join(this.dir, "index.jsonl");
+  constructor(
+    sessionKey?: string,
+    stateHome?: string,
+    opts?: { quotaBytes?: number; parentSessionId?: string; cwd?: string },
+  ) {
+    this.sessionKey = sanitizeSessionKey(sessionKey || `sess_${randomUUID().slice(0, 12)}`);
+    this.stateHome = stateHome ?? defaultFramesStateHome();
+    this.dir = join(this.stateHome, "frames", this.sessionKey);
+    this.blobsDir = join(this.dir, "blobs");
+    this.dbPath = join(this.dir, "frames.sqlite");
     this.quotaBytes = opts?.quotaBytes ?? DEFAULT_SESSION_QUOTA_BYTES;
+    this.initialCwd = opts?.cwd;
+    if (opts?.parentSessionId) {
+      const cleanParent = sanitizeSessionKey(opts.parentSessionId);
+      if (cleanParent && cleanParent !== this.sessionKey) {
+        this.parentSessionId = cleanParent;
+      }
+    }
   }
 
   private ensureDir(): void {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    mkdirSync(this.blobsDir, { recursive: true, mode: 0o700 });
+  }
+
+  private ensureDb(): DatabaseSync {
+    if (this.db) return this.db;
+    this.ensureDir();
+    const db = new DatabaseSync(this.dbPath);
+    tryChmod600(this.dbPath);
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = NORMAL;
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS frames (
+        canonical_id TEXT PRIMARY KEY,
+        aliases TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        trust TEXT NOT NULL,
+        storage TEXT NOT NULL,
+        blob_path TEXT,
+        external_path TEXT,
+        snapshot_path TEXT,
+        format TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        lines INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        tool TEXT,
+        slug TEXT,
+        run_seq INTEGER,
+        preview TEXT NOT NULL DEFAULT '',
+        truncated INTEGER NOT NULL DEFAULT 0,
+        is_error INTEGER NOT NULL DEFAULT 0,
+        cmd_family TEXT,
+        cwd TEXT,
+        failure_keys TEXT,
+        secret_redacted INTEGER NOT NULL DEFAULT 0,
+        turn INTEGER,
+        meta_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_frames_created ON frames(created_ms);
+      CREATE INDEX IF NOT EXISTS idx_frames_cmd_family ON frames(cmd_family, cwd, created_ms);
+      CREATE INDEX IF NOT EXISTS idx_frames_tool ON frames(tool, created_ms);
+      CREATE TABLE IF NOT EXISTS pins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        frame_id TEXT,
+        summary TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pins_created ON pins(created_at);
+      CREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(
+        frame_id UNINDEXED,
+        tool,
+        aliases,
+        content,
+        tokenize='unicode61'
+      );
+    `);
+    tryChmod600(this.dbPath);
+    tryChmod600(`${this.dbPath}-wal`);
+    tryChmod600(`${this.dbPath}-shm`);
+    this.db = db;
+
+    // Record sessionBaseSha once on first open
+    try {
+      const existingSha = db.prepare("SELECT value FROM meta WHERE key = 'sessionBaseSha'").get() as { value?: string } | undefined;
+      if (!existingSha?.value) {
+        const sha = resolveGitHeadShaSafe(this.initialCwd);
+        if (sha) {
+          db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('sessionBaseSha', ?)").run(sha);
+        }
+      }
+      const existingParent = db.prepare("SELECT value FROM meta WHERE key = 'parentSessionId'").get() as { value?: string } | undefined;
+      if (this.parentSessionId) {
+        if (existingParent?.value !== this.parentSessionId) {
+          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('parentSessionId', ?)").run(this.parentSessionId);
+        }
+      } else if (existingParent?.value && existingParent.value !== this.sessionKey) {
+        this.parentSessionId = existingParent.value;
+      }
+    } catch {}
+
+    return db;
+  }
+
+  close(): void {
+    if (this.ancestorCache) {
+      for (const anc of this.ancestorCache) {
+        try { anc.db.close(); } catch {}
+      }
+      this.ancestorCache = null;
+    }
+    if (this.db) {
+      try { this.db.close(); } catch {}
+      this.db = null;
+    }
+  }
+
+  setParentSessionId(parentSessionId?: string): void {
+    if (!parentSessionId) return;
+    const clean = sanitizeSessionKey(parentSessionId);
+    if (!clean || clean === this.sessionKey) return;
+    if (this.parentSessionId === clean) return;
+    this.parentSessionId = clean;
+    this.invalidateAncestors();
+    try {
+      const db = this.ensureDb();
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('parentSessionId', ?)").run(clean);
+    } catch {}
+  }
+
+  getParentSessionId(): string | undefined {
+    if (!this.parentSessionId && existsSync(this.dbPath)) {
+      try {
+        const db = this.ensureDb();
+        const row = db.prepare("SELECT value FROM meta WHERE key = 'parentSessionId'").get() as { value?: string } | undefined;
+        if (row?.value && row.value !== this.sessionKey) {
+          this.parentSessionId = row.value;
+        }
+      } catch {}
+    }
+    return this.parentSessionId;
+  }
+
+  getSessionBaseSha(): string | undefined {
+    try {
+      const db = this.ensureDb();
+      const row = db.prepare("SELECT value FROM meta WHERE key = 'sessionBaseSha'").get() as { value?: string } | undefined;
+      return row?.value || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Persist active-parent pointer files so Herdr/T3 child sessions (including worktrees) auto-mount this store read-only. */
+  registerAsActiveParent(cwd?: string): void {
+    try {
+      this.ensureDb();
+      const canonicalCwd = canonicalCwdSafe(cwd ?? this.initialCwd);
+      const gitCommonDir = resolveGitCommonDirSafe(canonicalCwd);
+      const ptrDir = join(this.stateHome, "frames", "active-parents");
+      mkdirSync(ptrDir, { recursive: true, mode: 0o700 });
+      const payload = JSON.stringify({
+        sessionId: this.sessionKey,
+        pid: process.pid,
+        cwd: canonicalCwd,
+        ...(gitCommonDir ? { gitCommonDir } : {}),
+        updatedAt: Date.now(),
+      });
+      const keys = new Set<string>([hashPointerKey(canonicalCwd)]);
+      if (gitCommonDir) keys.add(hashPointerKey(gitCommonDir));
+      for (const k of keys) {
+        const dst = join(ptrDir, `${k}.json`);
+        const tmp = `${dst}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+        writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+        renameSync(tmp, dst);
+      }
+    } catch {}
+  }
+
+  private invalidateAncestors(): void {
+    if (this.ancestorCache) {
+      for (const anc of this.ancestorCache) {
+        try { anc.db.close(); } catch {}
+      }
+      this.ancestorCache = null;
+    }
+    this.ancestorCacheCheckedAt = 0;
+  }
+
+  private getAncestors(): AncestorHandle[] {
+    const parentId = this.getParentSessionId();
+    if (!parentId) return [];
+    const now = Date.now();
+    if (this.ancestorCache && now - this.ancestorCacheCheckedAt < 2000) {
+      return this.ancestorCache;
+    }
+    this.invalidateAncestors();
+    const out: AncestorHandle[] = [];
+    const visited = new Set<string>([this.sessionKey]);
+    let currId: string | undefined = parentId;
+    let depth = 1;
+    while (currId && depth <= MAX_ANCESTOR_DEPTH) {
+      const clean = sanitizeSessionKey(currId);
+      if (!clean || visited.has(clean)) break;
+      visited.add(clean);
+      const pDir = join(this.stateHome, "frames", clean);
+      const pDbPath = join(pDir, "frames.sqlite");
+      let nextParent: string | undefined;
+      if (existsSync(pDbPath)) {
+        try {
+          const roDb = new DatabaseSync(pDbPath, { readOnly: true });
+          try { roDb.exec("PRAGMA busy_timeout = 5000;"); } catch {}
+          // Quick integrity sanity check
+          roDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='frames'").get();
+          out.push({ depth, sessionId: clean, dir: pDir, dbPath: pDbPath, db: roDb });
+          try {
+            const row = roDb.prepare("SELECT value FROM meta WHERE key = 'parentSessionId'").get() as { value?: string } | undefined;
+            if (row?.value && row.value !== clean) nextParent = row.value;
+          } catch {}
+        } catch {
+          // Gracefully skip corrupt/unreadable parent DB
+        }
+      }
+      currId = nextParent;
+      depth++;
+    }
+    this.ancestorCache = out;
+    this.ancestorCacheCheckedAt = now;
+    return out;
   }
 
   private ensureHydrated(): void {
     if (this.hydrated) return;
     this.hydrated = true;
-    if (!existsSync(this.indexPath)) return;
+    if (!existsSync(this.dbPath)) return;
     try {
-      const raw = readFileSync(this.indexPath, "utf8");
-      for (const line of raw.split("\n")) {
-        if (!line.trim()) continue;
+      const db = this.ensureDb();
+      const rows = db.prepare("SELECT meta_json FROM frames ORDER BY created_ms ASC, rowid ASC").all() as Array<{ meta_json: string }>;
+      for (const row of rows) {
         try {
-          this.indexInMemory(JSON.parse(line) as FrameMeta);
+          this.indexInMemory(JSON.parse(row.meta_json) as FrameMeta);
         } catch {}
       }
     } catch {}
@@ -1212,14 +1838,14 @@ export class EvidenceStore {
     }
   }
 
-  private atomicWriteFile(filename: string, data: string): string {
+  private atomicWriteFile(filename: string, data: string, inBlobsDir = false): string {
     this.ensureDir();
     if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..")) {
       throw new Error(`Refused unsafe frame filename: ${filename}`);
     }
-    const dirAbs = resolve(this.dir);
-    const dst = resolve(dirAbs, filename);
-    if (dirname(dst) !== dirAbs) {
+    const targetDir = resolve(inBlobsDir ? this.blobsDir : this.dir);
+    const dst = resolve(targetDir, filename);
+    if (dirname(dst) !== targetDir) {
       throw new Error(`Refused frame path escaping store directory: ${filename}`);
     }
     const tmp = `${dst}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
@@ -1228,63 +1854,317 @@ export class EvidenceStore {
     return dst;
   }
 
-  private commitMeta(meta: FrameMeta): void {
+  private commitMeta(meta: FrameMeta, ftsContent?: string): void {
     this.ensureDir();
+    const db = this.ensureDb();
     this.indexInMemory(meta);
-    appendFileSync(this.indexPath, JSON.stringify(meta) + "\n", { encoding: "utf8", mode: 0o600 });
+    const createdMs = Date.parse(meta.createdAt) || Date.now();
+    const aliasesJson = JSON.stringify(meta.aliases);
+    const failureKeysJson = meta.failureKeys ? JSON.stringify(meta.failureKeys) : null;
+    const metaJson = JSON.stringify(meta);
+    db.prepare(`
+      INSERT OR REPLACE INTO frames (
+        canonical_id, aliases, kind, trust, storage, blob_path, external_path, snapshot_path,
+        format, bytes, lines, sha256, created_at, created_ms, tool, slug, run_seq, preview,
+        truncated, is_error, cmd_family, cwd, failure_keys, secret_redacted, turn, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      meta.canonicalId,
+      aliasesJson,
+      meta.kind,
+      meta.trust,
+      meta.storage,
+      meta.blobPath ?? null,
+      meta.externalPath ?? null,
+      meta.snapshotPath ?? null,
+      meta.format,
+      meta.bytes,
+      meta.lines ?? 0,
+      meta.sha256,
+      meta.createdAt,
+      createdMs,
+      meta.tool ?? null,
+      meta.slug ?? null,
+      meta.runSeq ?? null,
+      meta.preview,
+      meta.truncated ? 1 : 0,
+      meta.isError ? 1 : 0,
+      meta.cmdFamily ?? null,
+      meta.cwd ?? null,
+      failureKeysJson,
+      meta.secretRedacted ? 1 : 0,
+      meta.turn ?? null,
+      metaJson,
+    );
+
+    // Index strictly non-tombstone, redacted content in FTS5
+    db.prepare("DELETE FROM frames_fts WHERE frame_id = ?").run(meta.canonicalId);
+    if (meta.storage !== "tombstone" && typeof ftsContent === "string" && ftsContent.length > 0) {
+      let safeContent = redactSecretsText(stripAcpTags(ftsContent));
+      if (Buffer.byteLength(safeContent, "utf8") > MAX_FTS_CONTENT_BYTES) {
+        const halfChars = Math.floor((MAX_FTS_CONTENT_BYTES - 128) / 2);
+        safeContent = `${safeContent.slice(0, halfChars)}\n...[middle omitted]...\n${safeContent.slice(-halfChars)}`;
+      }
+      db.prepare("INSERT INTO frames_fts (frame_id, tool, aliases, content) VALUES (?, ?, ?, ?)").run(
+        meta.canonicalId,
+        meta.tool ?? meta.kind,
+        meta.aliases.join(" "),
+        safeContent,
+      );
+    }
+
+    // Auto-pin high-salience handles (ev_xxx spills, web:K fetches, sa:<slug>#N subagents)
+    if (meta.storage !== "tombstone") {
+      if (meta.kind === "evidence" && meta.canonicalId.startsWith("ev_")) {
+        const desc = meta.label ? `${meta.canonicalId} (${meta.label})` : `${meta.canonicalId}: ${meta.preview.slice(0, 100)}`;
+        this.insertPinInternal(db, "evidence", meta.canonicalId, desc, createdMs);
+      } else if (meta.canonicalId.startsWith("web:")) {
+        const desc = meta.label ? `${meta.canonicalId}: ${meta.label}` : `${meta.canonicalId}: ${meta.preview.slice(0, 100)}`;
+        this.insertPinInternal(db, "web", meta.canonicalId, desc, createdMs);
+      } else if (meta.kind === "subagent") {
+        const desc = `${meta.canonicalId}: ${meta.preview.slice(0, 100)}`;
+        this.insertPinInternal(db, "subagent", meta.canonicalId, desc, createdMs);
+      }
+    }
+
     this.enforceQuota();
+  }
+
+  private insertPinInternal(db: DatabaseSync, kind: string, frameId: string | null, rawSummary: string, createdAt = Date.now()): FramePin {
+    const summary = redactSecretsText(stripAcpTags(String(rawSummary ?? "").replace(/\s+/g, " ").trim())).slice(0, 300);
+    const cleanKind = String(kind || "note").trim().slice(0, 32) || "note";
+    const existing = db.prepare(
+      "SELECT id, kind, frame_id, summary, created_at FROM pins WHERE kind = ? AND COALESCE(frame_id, '') = COALESCE(?, '') AND summary = ? LIMIT 1",
+    ).get(cleanKind, frameId, summary) as { id: number; kind: string; frame_id: string | null; summary: string; created_at: number } | undefined;
+    if (existing) {
+      return {
+        id: Number(existing.id),
+        kind: existing.kind,
+        ...(existing.frame_id ? { frameId: existing.frame_id } : {}),
+        summary: existing.summary,
+        createdAt: Number(existing.created_at),
+        source: "self",
+      };
+    }
+    const info = db.prepare("INSERT INTO pins (kind, frame_id, summary, created_at) VALUES (?, ?, ?, ?)").run(
+      cleanKind,
+      frameId,
+      summary,
+      createdAt,
+    );
+    return {
+      id: Number(info.lastInsertRowid),
+      kind: cleanKind,
+      ...(frameId ? { frameId } : {}),
+      summary,
+      createdAt,
+      source: "self",
+    };
+  }
+
+  pin(
+    summaryOrFrameId: string,
+    opts?: { kind?: string; frameId?: string; summary?: string },
+  ): { ok: true; pin: FramePin } {
+    this.ensureHydrated();
+    const db = this.ensureDb();
+    const raw = String(summaryOrFrameId ?? "").trim();
+    if (!raw && !opts?.summary) {
+      throw new Error("frames.pin requires a non-empty summary or frame handle");
+    }
+    let frameId: string | null = opts?.frameId ? String(opts.frameId).trim() : null;
+    let summary = typeof opts?.summary === "string" && opts.summary.trim() ? opts.summary.trim() : raw;
+    let kind = typeof opts?.kind === "string" && opts.kind.trim() ? opts.kind.trim() : "note";
+
+    if (!frameId && parseFrameHandle(raw)) {
+      const resolved = this.resolve(raw);
+      if (resolved) {
+        if (resolved.storage === "tombstone") {
+          throw new Error(`Refused to pin secret tombstone frame: ${resolved.canonicalId}`);
+        }
+        frameId = resolved.canonicalId;
+        if (!opts?.summary) {
+          summary = `${resolved.canonicalId} (${resolved.tool ?? resolved.kind}): ${resolved.preview.slice(0, 120)}`;
+        }
+        if (!opts?.kind) {
+          kind = resolved.kind === "subagent" ? "subagent" : resolved.canonicalId.startsWith("web:") ? "web" : "evidence";
+        }
+      }
+    }
+    const created = this.insertPinInternal(db, kind, frameId, summary, Date.now());
+    return { ok: true, pin: created };
+  }
+
+  pins(opts: { limit?: number; scope?: "session" | "tree"; kind?: string } = {}): { ok: true; pins: FramePin[] } {
+    this.ensureHydrated();
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(opts.limit) || 20)));
+    const scope = opts.scope === "session" ? "session" : "tree";
+    const kindFilter = typeof opts.kind === "string" && opts.kind.trim() ? opts.kind.trim() : undefined;
+    const out: FramePin[] = [];
+
+    const readFromDb = (db: DatabaseSync, source: "self" | "parent") => {
+      try {
+        const rows = kindFilter
+          ? db.prepare("SELECT id, kind, frame_id, summary, created_at FROM pins WHERE kind = ? ORDER BY created_at DESC, id DESC LIMIT ?").all(kindFilter, limit)
+          : db.prepare("SELECT id, kind, frame_id, summary, created_at FROM pins ORDER BY created_at DESC, id DESC LIMIT ?").all(limit);
+        for (const r of rows as Array<{ id: number; kind: string; frame_id: string | null; summary: string; created_at: number }>) {
+          out.push({
+            id: Number(r.id),
+            kind: r.kind,
+            ...(r.frame_id ? { frameId: source === "parent" && !r.frame_id.startsWith("ev_") ? `parent:${r.frame_id}` : r.frame_id } : {}),
+            summary: redactSecretsText(r.summary),
+            createdAt: Number(r.created_at),
+            source,
+          });
+        }
+      } catch {}
+    };
+
+    if (existsSync(this.dbPath) || this.db) {
+      readFromDb(this.ensureDb(), "self");
+    }
+    if (scope === "tree" && out.length < limit) {
+      for (const anc of this.getAncestors()) {
+        readFromDb(anc.db, "parent");
+        if (out.length >= limit) break;
+      }
+    }
+    return { ok: true, pins: out.slice(0, limit) };
+  }
+
+  computeCommandFamilyDelta(
+    cmdFamily: string,
+    cwd: string,
+    currentFrameId: string,
+    currentFailureKeys: string[],
+  ): CommandFamilyDelta | undefined {
+    if (!cmdFamily || !cwd) return undefined;
+    try {
+      const db = this.ensureDb();
+      const rows = db.prepare(`
+        SELECT canonical_id, failure_keys, is_error
+        FROM frames
+        WHERE cmd_family = ? AND cwd = ? AND canonical_id != ?
+        ORDER BY created_ms ASC, rowid ASC
+        LIMIT 20
+      `).all(cmdFamily, cwd, currentFrameId) as Array<{ canonical_id: string; failure_keys: string | null; is_error: number }>;
+      if (rows.length === 0) return undefined;
+
+      const priorRuns = rows.map((r) => {
+        let keys: string[] = [];
+        try {
+          const parsed = r.failure_keys ? JSON.parse(r.failure_keys) : [];
+          if (Array.isArray(parsed)) keys = parsed.map(String);
+        } catch {}
+        return { id: r.canonical_id, keys, isError: Boolean(r.is_error) };
+      });
+      const prev = priorRuns[priorRuns.length - 1]!;
+      const prevSet = new Set(prev.keys);
+      const currSet = new Set(currentFailureKeys);
+
+      const resolved = prev.keys.filter((k) => !currSet.has(k));
+      const newFailures = currentFailureKeys.filter((k) => !prevSet.has(k));
+      const persistentKeys = currentFailureKeys.filter((k) => prevSet.has(k));
+      const totalRuns = priorRuns.length + 1;
+      const persistent = persistentKeys.map((key) => {
+        let failCount = 1; // current run
+        for (const run of priorRuns) {
+          if (run.keys.includes(key)) failCount++;
+        }
+        return { key, failCount, totalRuns };
+      });
+
+      const header = formatCommandFamilyDeltaHeader({
+        prevFrameId: prev.id,
+        cmdFamily,
+        resolved,
+        newFailures,
+        persistent,
+      });
+      return { prevFrameId: prev.id, cmdFamily, cwd, resolved, newFailures, persistent, header };
+    } catch {
+      return undefined;
+    }
   }
 
   private enforceQuota(): void {
     let totalBytes = 0;
-    const blobs: FrameMeta[] = [];
+    const blobs: Array<{ meta: FrameMeta; diskPath: string; diskBytes: number }> = [];
     for (const meta of this.byId.values()) {
-      if (meta.storage === "blob" && meta.blobPath && existsSync(meta.blobPath)) {
-        totalBytes += meta.bytes;
-        blobs.push(meta);
+      const diskPath = meta.blobPath ?? meta.snapshotPath;
+      if (diskPath && existsSync(diskPath)) {
+        let diskBytes = meta.bytes;
+        try { diskBytes = statSync(diskPath).size; } catch {}
+        totalBytes += diskBytes;
+        blobs.push({ meta, diskPath, diskBytes });
       }
     }
     if (totalBytes <= this.quotaBytes) return;
     const now = Date.now();
     // Evict oldest large (>10 MB) tool/evidence blobs first; protect prompt:* and sa:* newer than 7d.
     const candidates = blobs
-      .filter((m) => {
+      .filter(({ meta: m }) => {
         const age = now - Date.parse(m.createdAt || "1970-01-01");
         if ((m.kind === "prompt" || m.kind === "subagent") && age < SEVEN_DAYS_MS) return false;
         return true;
       })
       .sort((a, b) => {
-        const aLarge = a.bytes > 10 * 1024 * 1024 ? 0 : 1;
-        const bLarge = b.bytes > 10 * 1024 * 1024 ? 0 : 1;
+        const aLarge = a.diskBytes > 10 * 1024 * 1024 ? 0 : 1;
+        const bLarge = b.diskBytes > 10 * 1024 * 1024 ? 0 : 1;
         if (aLarge !== bLarge) return aLarge - bLarge;
-        return Date.parse(a.createdAt || "0") - Date.parse(b.createdAt || "0");
+        return Date.parse(a.meta.createdAt || "0") - Date.parse(b.meta.createdAt || "0");
       });
-    for (const victim of candidates) {
+    const db = this.db;
+    for (const { meta: victim, diskPath, diskBytes } of candidates) {
       if (totalBytes <= this.quotaBytes) break;
-      if (victim.blobPath) {
-        try { rmSync(victim.blobPath, { force: true }); } catch {}
-      }
-      totalBytes -= victim.bytes;
+      try { rmSync(diskPath, { force: true }); } catch {}
+      totalBytes -= diskBytes;
       this.byId.delete(victim.canonicalId);
       if (victim.id) this.items.delete(victim.id);
+      if (db) {
+        try {
+          db.prepare("DELETE FROM frames WHERE canonical_id = ?").run(victim.canonicalId);
+          db.prepare("DELETE FROM frames_fts WHERE frame_id = ?").run(victim.canonicalId);
+        } catch {}
+      }
     }
   }
 
-  record(input: {
-    kind: FrameKind;
-    trust: FrameTrust;
-    payload?: unknown;
-    externalPath?: string;
-    sourceWorkspacePath?: string;
-    tool?: string;
-    name?: string;
-    explicitId?: string;
-    aliases?: string[];
-    label?: string;
-    complete?: boolean;
-    fileHashes?: Record<string, string>;
-    receipt?: HostReceipt;
-  }): FrameMeta {
+  record(
+    inputOrHandle:
+      | string
+      | {
+          kind: FrameKind;
+          trust: FrameTrust;
+          payload?: unknown;
+          externalPath?: string;
+          sourceWorkspacePath?: string;
+          tool?: string;
+          name?: string;
+          explicitId?: string;
+          aliases?: string[];
+          label?: string;
+          complete?: boolean;
+          fileHashes?: Record<string, string>;
+          receipt?: HostReceipt;
+          isError?: boolean;
+          cmdFamily?: string;
+          cwd?: string;
+          failureKeys?: string[];
+          turn?: number;
+        },
+    legacyOpts?: { tool?: string; text?: string; payload?: unknown; trust?: FrameTrust },
+  ): FrameMeta {
+    const input = typeof inputOrHandle === "string"
+      ? {
+          kind: "tool" as FrameKind,
+          trust: legacyOpts?.trust ?? ("tool" as FrameTrust),
+          tool: legacyOpts?.tool,
+          aliases: [inputOrHandle],
+          payload: legacyOpts?.payload ?? legacyOpts?.text ?? "",
+        }
+      : inputOrHandle;
+
     this.ensureHydrated();
     this.ensureDir();
 
@@ -1339,7 +2219,7 @@ export class EvidenceStore {
       }
     }
 
-    // Refuse/tombstone secret workspace paths — never persist or stream secret file bodies.
+    // Refuse/tombstone secret workspace paths — NEVER persist, snapshot, or index in FTS5!
     if (
       (input.sourceWorkspacePath && isSecretWorkspacePath(input.sourceWorkspacePath))
       || (input.externalPath && isSecretWorkspacePath(input.externalPath))
@@ -1352,21 +2232,74 @@ export class EvidenceStore {
         storage: "tombstone",
         format: "text",
         bytes: 0,
+        lines: 0,
         sha256: "",
         createdAt: new Date().toISOString(),
         tool: input.tool,
         slug,
         runSeq,
         preview: "[REDACTED: secret workspace path]",
+        secretRedacted: true,
+        ...(input.isError ? { isError: true } : {}),
         ...(input.kind === "evidence" ? { id: canonicalId } : {}),
       };
-      this.commitMeta(meta);
+      this.commitMeta(meta, undefined);
       return meta;
     }
 
-    // Zero-copy external path pointer (bash logs, .cache/web, >50 MB logs).
-    if (input.externalPath && existsSync(input.externalPath)) {
-      const bytes = statSync(input.externalPath).size;
+    // External path (bash/jobs $TMPDIR logs snapshotted durably into blobs/, non-tmp paths like .cache/web kept zero-copy + indexed in FTS5)
+    const extSize = input.externalPath && existsSync(input.externalPath) ? statSync(input.externalPath).size : -1;
+    if (input.externalPath && extSize >= 0 && (extSize > 0 || !input.payload)) {
+      const origBytes = extSize;
+      const ephemeral = isEphemeralTmpPath(input.externalPath);
+      const bounded = readBoundedTextFromFile(input.externalPath, MAX_DIRECT_READ_BYTES);
+      const safeFileBase = canonicalId.replace(/[^A-Za-z0-9_-]/g, "_");
+
+      if (ephemeral && origBytes <= MAX_DIRECT_READ_BYTES) {
+        // Full durable snapshot in blobs/ (0o600) — zero dangling $TMPDIR pointer!
+        const snapshotPath = this.atomicWriteFile(`${safeFileBase}.log`, bounded.text, true);
+        const sha256 = createHash("sha256").update(bounded.text).digest("hex").slice(0, 16);
+        const meta: FrameMeta = {
+          canonicalId,
+          aliases,
+          kind: input.kind,
+          trust: input.trust,
+          storage: "blob",
+          blobPath: snapshotPath,
+          snapshotPath,
+          path: snapshotPath,
+          format: "text",
+          bytes: bounded.bytes,
+          lines: bounded.lines,
+          tokens: Math.ceil(bounded.bytes / 4),
+          complete: true,
+          sha256,
+          createdAt: new Date().toISOString(),
+          tool: input.tool,
+          slug,
+          runSeq,
+          preview: bounded.text.replace(/\s+/g, " ").slice(0, 120) || `[snapshot ${formatEvidenceSize(bounded.bytes)}]`,
+          ...(bounded.secretRedacted ? { secretRedacted: true } : {}),
+          ...(input.isError ? { isError: true } : {}),
+          ...(input.cmdFamily ? { cmdFamily: input.cmdFamily } : {}),
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          ...(input.failureKeys ? { failureKeys: input.failureKeys } : {}),
+          ...(input.turn !== undefined ? { turn: input.turn } : {}),
+          ...(input.label ? { label: input.label } : {}),
+          ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
+          ...(input.receipt ? { receipt: input.receipt } : {}),
+          ...(input.kind === "evidence" ? { id: canonicalId } : {}),
+        };
+        this.commitMeta(meta, bounded.text);
+        return meta;
+      }
+
+      // >4 MB ephemeral log: write bounded 2MB head + 2MB tail snapshot into blobs/ as fallback when $TMPDIR is cleaned,
+      // while keeping storage="external_path" (blobPath=undefined) so live streaming on >4 MB logs stays zero-copy!
+      let snapshotPath: string | undefined;
+      if (ephemeral) {
+        snapshotPath = this.atomicWriteFile(`${safeFileBase}.log`, bounded.text, true);
+      }
       const meta: FrameMeta = {
         canonicalId,
         aliases,
@@ -1374,30 +2307,40 @@ export class EvidenceStore {
         trust: input.trust,
         storage: "external_path",
         externalPath: input.externalPath,
+        ...(snapshotPath ? { snapshotPath } : {}),
         path: input.externalPath,
         format: "text",
-        bytes,
-        tokens: Math.ceil(bytes / 4),
+        bytes: origBytes,
+        lines: bounded.lines,
+        tokens: Math.ceil(origBytes / 4),
         complete: true,
         sha256: "",
         createdAt: new Date().toISOString(),
         tool: input.tool,
         slug,
         runSeq,
-        preview: `[external ${formatEvidenceSize(bytes)}: ${input.externalPath}]`,
+        preview: `[external ${formatEvidenceSize(origBytes)}: ${input.externalPath}]`,
+        ...(bounded.secretRedacted ? { secretRedacted: true } : {}),
+        ...(input.isError ? { isError: true } : {}),
+        ...(input.cmdFamily ? { cmdFamily: input.cmdFamily } : {}),
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(input.failureKeys ? { failureKeys: input.failureKeys } : {}),
+        ...(input.turn !== undefined ? { turn: input.turn } : {}),
         ...(input.label ? { label: input.label } : {}),
         ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
         ...(input.receipt ? { receipt: input.receipt } : {}),
         ...(input.kind === "evidence" ? { id: canonicalId } : {}),
       };
-      this.commitMeta(meta);
+      this.commitMeta(meta, bounded.text);
       return meta;
     }
 
     const isString = typeof input.payload === "string";
-    const redacted = isString ? redactSecretsText(input.payload as string) : redactSecretsValue(input.payload);
-    let raw = isString ? (redacted as string) : JSON.stringify(redacted, null, 2);
+    const preRedactedStr = isString ? stripAcpTags(input.payload as string) : undefined;
+    const redacted = isString ? redactSecretsText(preRedactedStr!) : redactSecretsValue(input.payload);
+    let raw = isString ? (redacted as string) : stripAcpTags(JSON.stringify(redacted, null, 2));
     if (typeof raw !== "string") raw = String(raw ?? "");
+    const secretRedacted = isString ? (redacted !== preRedactedStr) : false;
     let truncated = false;
     if (Buffer.byteLength(raw, "utf8") > MAX_BLOB_BYTES) {
       let cut = raw.slice(0, MAX_BLOB_BYTES);
@@ -1409,6 +2352,7 @@ export class EvidenceStore {
     }
 
     const bytes = Buffer.byteLength(raw, "utf8");
+    const lines = raw ? raw.split(/\r?\n/).length : 0;
     const sha256 = createHash("sha256").update(raw).digest("hex").slice(0, 16);
     const isPlainObj = !isString && redacted && typeof redacted === "object" && !Array.isArray(redacted);
     const keys = isPlainObj ? Object.keys(redacted as Record<string, unknown>).slice(0, 30) : undefined;
@@ -1445,7 +2389,7 @@ export class EvidenceStore {
       filename = `${canonicalId.replace(/[^A-Za-z0-9_-]/g, "_")}.${isString || truncated ? "txt" : "json"}`;
     }
 
-    const blobPath = this.atomicWriteFile(filename, raw);
+    const blobPath = this.atomicWriteFile(filename, raw, false);
     const meta: FrameMeta = {
       canonicalId,
       aliases,
@@ -1456,6 +2400,7 @@ export class EvidenceStore {
       path: blobPath,
       format: isString || truncated ? "text" : "json",
       bytes,
+      lines,
       tokens: Math.ceil(bytes / 4),
       complete: (input.complete ?? !hasNestedIncomplete(redacted)) && !truncated,
       sha256,
@@ -1465,6 +2410,12 @@ export class EvidenceStore {
       runSeq,
       preview: raw.replace(/\s+/g, " ").slice(0, 120),
       ...(truncated ? { truncated: true } : {}),
+      ...(secretRedacted ? { secretRedacted: true } : {}),
+      ...(input.isError ? { isError: true } : {}),
+      ...(input.cmdFamily ? { cmdFamily: input.cmdFamily } : {}),
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.failureKeys ? { failureKeys: input.failureKeys } : {}),
+      ...(input.turn !== undefined ? { turn: input.turn } : {}),
       ...(input.label ? { label: String(input.label) } : {}),
       ...(keys ? { keys } : {}),
       ...(_keyBytes ? { _keyBytes } : {}),
@@ -1474,7 +2425,7 @@ export class EvidenceStore {
       ...(input.receipt ? { receipt: input.receipt } : {}),
       ...(input.kind === "evidence" ? { id: canonicalId } : {}),
     };
-    this.commitMeta(meta);
+    this.commitMeta(meta, raw);
     return meta;
   }
 
@@ -1504,46 +2455,103 @@ export class EvidenceStore {
     return meta;
   }
 
-  resolve(rawHandle: string): FrameMeta | undefined {
+  private resolveInAncestorDb(anc: AncestorHandle, handleKey: string): FrameMeta | undefined {
+    try {
+      const direct = anc.db.prepare("SELECT meta_json FROM frames WHERE canonical_id = ? LIMIT 1").get(handleKey) as { meta_json?: string } | undefined;
+      if (direct?.meta_json) return JSON.parse(direct.meta_json) as FrameMeta;
+      // Match alias (latest matching frame wins)
+      const rows = anc.db.prepare("SELECT meta_json, aliases FROM frames ORDER BY created_ms DESC, rowid DESC LIMIT 500").all() as Array<{ meta_json: string; aliases: string }>;
+      for (const row of rows) {
+        try {
+          const aliases = JSON.parse(row.aliases) as string[];
+          if (Array.isArray(aliases) && aliases.includes(handleKey)) {
+            return JSON.parse(row.meta_json) as FrameMeta;
+          }
+        } catch {}
+      }
+    } catch {}
+    return undefined;
+  }
+
+  private resolveWithSource(rawHandle: string): ResolvedFrameEntry | undefined {
     this.ensureHydrated();
     const parsed = parseFrameHandle(rawHandle);
-    const key = parsed ? parsed.handle : String(rawHandle || "").trim().replace(/^@/, "");
+    const rawKey = parsed ? parsed.handle : String(rawHandle || "").trim().replace(/^@/, "");
+    if (!rawKey) return undefined;
+
+    const explicitParent = rawKey.startsWith("parent:");
+    const key = explicitParent ? rawKey.slice("parent:".length) : rawKey;
     if (!key) return undefined;
-    const id = this.byId.has(key) ? key : this.aliasToId.get(key);
-    if (id) return this.byId.get(id);
-    if (/^ev_[a-zA-Z0-9_-]+$/.test(key)) {
-      const jsonPath = join(this.dir, `${key}.json`);
-      const txtPath = join(this.dir, `${key}.txt`);
-      const file = existsSync(jsonPath) ? jsonPath : existsSync(txtPath) ? txtPath : undefined;
-      if (file) {
-        const st = statSync(file);
-        const meta: FrameMeta = {
-          canonicalId: key,
-          id: key,
-          aliases: [],
-          kind: "evidence",
-          trust: "tool",
-          storage: "blob",
-          blobPath: file,
-          path: file,
-          format: file.endsWith(".json") ? "json" : "text",
-          bytes: st.size,
-          sha256: "",
-          createdAt: st.mtime.toISOString(),
-          preview: `[${key}]`,
-        };
-        this.indexInMemory(meta);
-        return meta;
+
+    if (!explicitParent) {
+      const id = this.byId.has(key) ? key : this.aliasToId.get(key);
+      if (id) {
+        const meta = this.byId.get(id);
+        if (meta) return { meta, dir: this.dir, source: "self", depth: 0 };
+      }
+      // Direct SQLite check in case another handle wrote to same session DB
+      if (existsSync(this.dbPath)) {
+        try {
+          const db = this.ensureDb();
+          const row = db.prepare("SELECT meta_json FROM frames WHERE canonical_id = ? LIMIT 1").get(key) as { meta_json?: string } | undefined;
+          if (row?.meta_json) {
+            const meta = JSON.parse(row.meta_json) as FrameMeta;
+            this.indexInMemory(meta);
+            return { meta, dir: this.dir, source: "self", depth: 0 };
+          }
+        } catch {}
+      }
+      // Legacy ev_ file fallback in own dir
+      if (/^ev_[a-zA-Z0-9_-]+$/.test(key)) {
+        const jsonPath = join(this.dir, `${key}.json`);
+        const txtPath = join(this.dir, `${key}.txt`);
+        const file = existsSync(jsonPath) ? jsonPath : existsSync(txtPath) ? txtPath : undefined;
+        if (file) {
+          const st = statSync(file);
+          const meta: FrameMeta = {
+            canonicalId: key,
+            id: key,
+            aliases: [],
+            kind: "evidence",
+            trust: "tool",
+            storage: "blob",
+            blobPath: file,
+            path: file,
+            format: file.endsWith(".json") ? "json" : "text",
+            bytes: st.size,
+            sha256: "",
+            createdAt: st.mtime.toISOString(),
+            preview: `[${key}]`,
+          };
+          this.indexInMemory(meta);
+          return { meta, dir: this.dir, source: "self", depth: 0 };
+        }
+      }
+    }
+
+    // Parent tree fallback: always for `parent:*`, and transparently for `ev_xxx` or explicit handles not present in self
+    const allowTreeFallback = explicitParent || key.startsWith("ev_") || !key.startsWith("last:");
+    if (allowTreeFallback) {
+      for (const anc of this.getAncestors()) {
+        const meta = this.resolveInAncestorDb(anc, key);
+        if (meta) {
+          return { meta, dir: anc.dir, source: "parent", depth: anc.depth, db: anc.db };
+        }
       }
     }
     return undefined;
   }
 
+  resolve(rawHandle: string): FrameMeta | undefined {
+    return this.resolveWithSource(rawHandle)?.meta;
+  }
+
   private resolveSourceFile(meta: FrameMeta): string | undefined {
     if (meta.storage === "tombstone") return undefined;
-    const src = meta.blobPath ?? meta.externalPath;
-    if (!src || !existsSync(src)) return undefined;
-    return src;
+    if (meta.blobPath && existsSync(meta.blobPath)) return meta.blobPath;
+    if (meta.externalPath && existsSync(meta.externalPath)) return meta.externalPath;
+    if (meta.snapshotPath && existsSync(meta.snapshotPath)) return meta.snapshotPath;
+    return undefined;
   }
 
   private readSmallFrameData(meta: FrameMeta): { isJson: boolean; data: unknown; rawText: string } {
@@ -1583,13 +2591,14 @@ export class EvidenceStore {
   }
 
   get(id: string, pathExpr?: string): {
-    ok: true; id: string; path?: string; value: unknown; truncated?: boolean; totalBytes?: number; hint?: string;
+    ok: true; id: string; source?: "self" | "parent"; path?: string; value: unknown; truncated?: boolean; totalBytes?: number; hint?: string;
   } {
     const parsedHandle = parseFrameHandle(id);
-    const meta = this.resolve(parsedHandle?.handle ?? id);
-    if (!meta) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
+    const resolved = this.resolveWithSource(parsedHandle?.handle ?? id);
+    if (!resolved) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
+    const { meta, source } = resolved;
     if (meta.storage === "tombstone") {
-      return { ok: true, id: meta.canonicalId, ...(pathExpr ? { path: pathExpr } : {}), value: "[REDACTED: secret workspace path]" };
+      return { ok: true, id: meta.canonicalId, ...(source === "parent" ? { source } : {}), ...(pathExpr ? { path: pathExpr } : {}), value: "[REDACTED: secret workspace path]" };
     }
     const src = this.resolveSourceFile(meta);
     if (!src) throw new Error(`Frame backing file missing: ${meta.canonicalId}`);
@@ -1607,6 +2616,7 @@ export class EvidenceStore {
       return {
         ok: true,
         id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
         ...(pathExpr ? { path: pathExpr } : {}),
         truncated: true,
         totalBytes: st.size,
@@ -1632,6 +2642,7 @@ export class EvidenceStore {
       return {
         ok: true,
         id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
         ...(pathExpr ? { path: pathExpr } : {}),
         truncated: true,
         totalBytes: serializedBytes,
@@ -1645,7 +2656,7 @@ export class EvidenceStore {
         },
       };
     }
-    return { ok: true, id: meta.canonicalId, ...(pathExpr ? { path: pathExpr } : {}), value: val };
+    return { ok: true, id: meta.canonicalId, ...(source === "parent" ? { source } : {}), ...(pathExpr ? { path: pathExpr } : {}), value: val };
   }
 
   private resolveNamedSectionInFrame(
@@ -1699,8 +2710,9 @@ export class EvidenceStore {
   /** Resolve raw (unnumbered, secret-redacted) text for frames.pipe selectors (`cm:4:2..118`, `prompt:last::spec#2`, `ev_xxx:orderContainer`, `probe:cart`). */
   resolveRawText(selector: string): { id: string; text: string; meta: FrameMeta } {
     const parsedHandle = parseFrameHandle(selector);
-    const meta = this.resolve(parsedHandle?.handle ?? selector);
-    if (!meta) throw new Error(`Unknown evidence/frame id: ${String(selector)}`);
+    const resolved = this.resolveWithSource(parsedHandle?.handle ?? selector);
+    if (!resolved) throw new Error(`Unknown evidence/frame id: ${String(selector)}`);
+    const { meta } = resolved;
     if (meta.storage === "tombstone") {
       throw new Error(`Refused to pipe secret tombstone frame: ${meta.canonicalId}`);
     }
@@ -1713,7 +2725,7 @@ export class EvidenceStore {
       return { id: meta.canonicalId, text: redactSecretsText(sec.text), meta };
     }
     if (parsedHandle?.sectionKey) {
-      const matched = this.resolveNamedSectionInFrame(loaded, parsedHandle.sectionKey);
+      const matched = this.resolveNamedSectionInFrame({ rawText: loaded.rawText, parsed: loaded.data, format: loaded.isJson ? "json" : "text" }, parsedHandle.sectionKey);
       if (!matched) throw new Error(`Section '${parsedHandle.sectionKey}' not found in ${meta.canonicalId}`);
       return { id: meta.canonicalId, text: redactSecretsText(matched.bodyOnly), meta };
     }
@@ -1731,13 +2743,14 @@ export class EvidenceStore {
     startLine: number | string = 1,
     endLine = 80,
   ): Promise<{
-    ok: true; id: string; sectionKey?: string; startLine: number; endLine: number; totalLines: number; text: string; rawText?: string; streamed?: boolean; meta?: FrameMeta;
+    ok: true; id: string; source?: "self" | "parent"; sectionKey?: string; startLine: number; endLine: number; totalLines: number; text: string; rawText?: string; streamed?: boolean; meta?: FrameMeta;
   }> {
     const parsedHandle = parseFrameHandle(id);
-    const meta = this.resolve(parsedHandle?.handle ?? id);
-    if (!meta) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
+    const resolved = this.resolveWithSource(parsedHandle?.handle ?? id);
+    if (!resolved) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
+    const { meta, source } = resolved;
     if (meta.storage === "tombstone") {
-      return { ok: true, id: meta.canonicalId, startLine: 1, endLine: 1, totalLines: 1, text: "1: [REDACTED: secret workspace path]", meta };
+      return { ok: true, id: meta.canonicalId, ...(source === "parent" ? { source } : {}), startLine: 1, endLine: 1, totalLines: 1, text: "1: [REDACTED: secret workspace path]", meta };
     }
     const src = this.resolveSourceFile(meta);
     if (!src) throw new Error(`Frame backing file missing: ${meta.canonicalId}`);
@@ -1751,6 +2764,7 @@ export class EvidenceStore {
       return {
         ok: true,
         id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
         startLine: sec.startLine,
         endLine: sec.endLine,
         totalLines: loaded.rawText.split(/\r?\n/).length,
@@ -1763,7 +2777,7 @@ export class EvidenceStore {
       ?? (typeof startLine === "string" && startLine.trim() && !/^\d+$/.test(startLine.trim()) ? startLine.trim() : undefined);
     if (namedKey) {
       const loaded = this.readSmallFrameData(meta);
-      const matched = this.resolveNamedSectionInFrame(loaded, namedKey);
+      const matched = this.resolveNamedSectionInFrame({ rawText: loaded.rawText, parsed: loaded.data, format: loaded.isJson ? "json" : "text" }, namedKey);
       if (!matched) {
         const available = parseCodemodeTextSections(loaded.rawText).sections.map((s) => s.sectionKey ?? s.label).filter(Boolean);
         const hint = available.length > 0 ? ` (available: ${available.slice(0, 10).join(", ")})` : "";
@@ -1775,6 +2789,7 @@ export class EvidenceStore {
       return {
         ok: true,
         id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
         sectionKey: matched.matchedKey,
         startLine: matched.startLine,
         endLine: matched.endLine,
@@ -1817,6 +2832,7 @@ export class EvidenceStore {
       return {
         ok: true,
         id: meta.canonicalId,
+        ...(source === "parent" ? { source } : {}),
         startLine: effStart,
         endLine: Math.min(effEnd, lineNo),
         totalLines: lineNo,
@@ -1831,17 +2847,229 @@ export class EvidenceStore {
     const start = Math.max(1, effStart);
     const end = Math.min(lines.length, Math.max(start, effEnd));
     const text = lines.slice(start - 1, end).map((l, i) => `${start + i}: ${redactSecretsText(l)}`).join("\n");
-    return { ok: true, id: meta.canonicalId, startLine: start, endLine: end, totalLines: lines.length, text, meta };
+    return { ok: true, id: meta.canonicalId, ...(source === "parent" ? { source } : {}), startLine: start, endLine: end, totalLines: lines.length, text, meta };
+  }
+
+  /**
+   * 1-arg handle-free cross-frame FTS5 search (`frames.search("pattern", opts?)`) across self + read-only ancestor DBs.
+   * Never throws on hostile FTS5 syntax or broken regex punctuation; excludes secret tombstones strictly.
+   */
+  async searchAll(
+    pattern: string,
+    opts: { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean } = {},
+  ): Promise<CrossFrameSearchResult> {
+    this.ensureHydrated();
+    const MAX_SEARCH_PATTERN_LENGTH = 256;
+    const MAX_SNIPPET_CHARS = 300;
+    const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
+
+    const rawPattern = String(pattern ?? "");
+    if (!rawPattern) throw new Error("frames.search requires a non-empty pattern");
+    if (rawPattern.length > MAX_SEARCH_PATTERN_LENGTH) {
+      throw new Error(`frames.search pattern exceeds max length (${MAX_SEARCH_PATTERN_LENGTH} chars)`);
+    }
+
+    const scope: "session" | "tree" = opts.scope === "session" ? "session" : "tree";
+    const toolFilter = typeof opts.tool === "string" && opts.tool.trim() ? opts.tool.trim() : undefined;
+    const limit = Math.max(1, Math.min(50, Math.floor(Number(opts.limit) || 10)));
+    const caseSensitive = Boolean(opts.caseSensitive);
+    const forceLiteral = opts.literal === true;
+    const hasMeta = REGEX_META_RE.test(rawPattern);
+
+    let useRegex = !forceLiteral && hasMeta;
+    let compiledRe: RegExp | undefined;
+    if (useRegex) {
+      try {
+        compiledRe = new RegExp(rawPattern, caseSensitive ? "" : "i");
+      } catch {
+        useRegex = false;
+      }
+    }
+    const needle = caseSensitive ? rawPattern : rawPattern.toLowerCase();
+    const ftsQuery = buildSafeFts5Query(rawPattern, useRegex);
+
+    const matchLine = (safeLine: string): { idx: number; len: number } | null => {
+      const hay = caseSensitive ? safeLine : safeLine.toLowerCase();
+      const litIdx = hay.indexOf(needle);
+      if (litIdx >= 0) return { idx: litIdx, len: needle.length };
+      if (useRegex && compiledRe) {
+        const m = compiledRe.exec(safeLine);
+        if (m) return { idx: m.index, len: Math.max(1, m[0].length) };
+      }
+      return null;
+    };
+
+    const hits: CrossFrameSearchHit[] = [];
+    const flatMatches: Array<{ id: string; source: "self" | "parent"; tool?: string; line: number; text: string }> = [];
+    let totalMatches = 0;
+
+    const searchOneDb = (db: DatabaseSync, source: "self" | "parent", depth: number) => {
+      if (hits.length >= limit) return;
+      let candidateIds: string[] | null = null;
+      if (ftsQuery) {
+        try {
+          const ftsRows = toolFilter
+            ? db.prepare("SELECT frame_id FROM frames_fts WHERE frames_fts MATCH ? AND tool = ? ORDER BY bm25(frames_fts) LIMIT ?").all(ftsQuery, toolFilter, limit * 4)
+            : db.prepare("SELECT frame_id FROM frames_fts WHERE frames_fts MATCH ? ORDER BY bm25(frames_fts) LIMIT ?").all(ftsQuery, limit * 4);
+          candidateIds = (ftsRows as Array<{ frame_id: string }>).map((r) => r.frame_id);
+        } catch {
+          candidateIds = null;
+        }
+      }
+
+      const scanFrameRows = (rows: Array<{ canonical_id: string; meta_json: string; content?: string | null }>) => {
+        for (const row of rows) {
+          if (hits.length >= limit) break;
+          let meta: FrameMeta;
+          try { meta = JSON.parse(row.meta_json) as FrameMeta; } catch { continue; }
+          if (meta.storage === "tombstone") continue;
+          if (toolFilter && meta.tool !== toolFilter && meta.kind !== toolFilter) continue;
+
+          let text = typeof row.content === "string" && row.content.length > 0 ? row.content : "";
+          if (!text) {
+            const src = this.resolveSourceFile(meta);
+            if (!src) continue;
+            try {
+              const st = statSync(src);
+              if (st.size <= MAX_DIRECT_READ_BYTES) {
+                text = redactSecretsText(readFileSync(src, "utf8"));
+              } else if (meta.snapshotPath && existsSync(meta.snapshotPath)) {
+                text = redactSecretsText(readFileSync(meta.snapshotPath, "utf8"));
+              }
+            } catch { continue; }
+          }
+          if (!text) continue;
+
+          const lines = text.split(/\r?\n/);
+          const matchedLines: Array<{ line: number; text: string }> = [];
+          let frameMatchCount = 0;
+          for (let i = 0; i < lines.length; i++) {
+            const safeLine = redactSecretsText(lines[i]!);
+            const hit = matchLine(safeLine);
+            if (!hit) continue;
+            frameMatchCount++;
+            if (matchedLines.length < 5) {
+              matchedLines.push({
+                line: i + 1,
+                text: buildSnippetWindow(safeLine, hit.idx, hit.len, MAX_SNIPPET_CHARS),
+              });
+            }
+          }
+          if (frameMatchCount === 0) continue;
+          totalMatches += frameMatchCount;
+          const exposedId = source === "parent" && !meta.canonicalId.startsWith("ev_")
+            ? `parent:${meta.canonicalId}`
+            : meta.canonicalId;
+          hits.push({
+            id: exposedId,
+            canonicalId: meta.canonicalId,
+            source,
+            depth,
+            ...(meta.tool ? { tool: meta.tool } : {}),
+            aliases: meta.aliases,
+            createdAt: meta.createdAt,
+            matchCount: frameMatchCount,
+            matches: matchedLines,
+          });
+          for (const m of matchedLines) {
+            if (flatMatches.length < limit * 3) {
+              flatMatches.push({
+                id: exposedId,
+                source,
+                ...(meta.tool ? { tool: meta.tool } : {}),
+                line: m.line,
+                text: m.text,
+              });
+            }
+          }
+        }
+      };
+
+      const seenInFts = new Set<string>();
+      if (candidateIds && candidateIds.length > 0) {
+        const loadedRows: Array<{ canonical_id: string; meta_json: string; content?: string | null }> = [];
+        const stmt = db.prepare(`
+          SELECT f.canonical_id, f.meta_json, ft.content
+          FROM frames f
+          LEFT JOIN frames_fts ft ON ft.frame_id = f.canonical_id
+          WHERE f.canonical_id = ? AND f.storage != 'tombstone'
+          LIMIT 1
+        `);
+        for (const cid of candidateIds) {
+          if (seenInFts.has(cid)) continue;
+          seenInFts.add(cid);
+          try {
+            const row = stmt.get(cid) as { canonical_id: string; meta_json: string; content?: string | null } | undefined;
+            if (row) loadedRows.push(row);
+          } catch {}
+        }
+        scanFrameRows(loadedRows);
+      }
+
+      // Seamless fallback scan if FTS5 yielded 0 verified hits (e.g., infix substring, 1-char tokens, punctuation-only, or regex quantifiers)
+      if (hits.length === 0 || (!ftsQuery && hits.length < limit)) {
+        try {
+          const fallbackRows = toolFilter
+            ? db.prepare(`
+                SELECT f.canonical_id, f.meta_json, ft.content
+                FROM frames f
+                LEFT JOIN frames_fts ft ON ft.frame_id = f.canonical_id
+                WHERE f.storage != 'tombstone' AND (f.tool = ? OR f.kind = ?)
+                ORDER BY f.created_ms DESC, f.rowid DESC
+                LIMIT 200
+              `).all(toolFilter, toolFilter)
+            : db.prepare(`
+                SELECT f.canonical_id, f.meta_json, ft.content
+                FROM frames f
+                LEFT JOIN frames_fts ft ON ft.frame_id = f.canonical_id
+                WHERE f.storage != 'tombstone'
+                ORDER BY f.created_ms DESC, f.rowid DESC
+                LIMIT 200
+              `).all();
+          const filtered = (fallbackRows as Array<{ canonical_id: string; meta_json: string; content?: string | null }>)
+            .filter((r) => !seenInFts.has(r.canonical_id));
+          scanFrameRows(filtered);
+        } catch {}
+      }
+    };
+
+    if (existsSync(this.dbPath) || this.db) {
+      searchOneDb(this.ensureDb(), "self", 0);
+    }
+    if (scope === "tree" && hits.length < limit) {
+      for (const anc of this.getAncestors()) {
+        searchOneDb(anc.db, "parent", anc.depth);
+        if (hits.length >= limit) break;
+      }
+    }
+
+    return {
+      ok: true,
+      mode: "cross_frame",
+      pattern: rawPattern,
+      scope,
+      totalMatches,
+      hits,
+      matches: flatMatches,
+    };
   }
 
   async search(
-    id: string,
-    pattern: string,
+    idOrPattern: string,
+    patternOrOpts?: string | { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean },
     opts: { limit?: number; caseSensitive?: boolean; context?: number; literal?: boolean; timeoutMs?: number } = {},
-  ): Promise<{
-    ok: true; id: string; pattern: string; mode: "regex" | "literal"; totalMatches: number;
-    matches: Array<{ line: number; text: string; context?: string[] }>; streamed?: boolean; timedOut?: boolean;
-  }> {
+  ): Promise<any> {
+    // 1-arg handle-free cross-frame search overload: frames.search("pattern", opts?)
+    if (typeof patternOrOpts !== "string") {
+      return this.searchAll(
+        idOrPattern,
+        patternOrOpts && typeof patternOrOpts === "object" ? patternOrOpts : {},
+      );
+    }
+
+    // 2-arg single-frame search (100% backward-compatible!)
+    const id = idOrPattern;
+    const pattern = patternOrOpts;
     const MAX_SEARCH_PATTERN_LENGTH = 256;
     const MAX_SNIPPET_CHARS = 300;
     const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
@@ -1853,8 +3081,9 @@ export class EvidenceStore {
     }
 
     const parsedHandle = parseFrameHandle(id);
-    const meta = this.resolve(parsedHandle?.handle ?? id);
-    if (!meta) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
+    const resolved = this.resolveWithSource(parsedHandle?.handle ?? id);
+    if (!resolved) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
+    const { meta } = resolved;
     if (meta.storage === "tombstone") {
       return { ok: true, id: meta.canonicalId, pattern: rawPattern, mode: "literal", totalMatches: 0, matches: [] };
     }
@@ -1935,125 +3164,51 @@ export class EvidenceStore {
     }
 
     const loaded = this.readSmallFrameData(meta);
-    const rawText = loaded.rawText;
-
-    if (!useRegex) {
-      const needle = caseSensitive ? rawPattern : rawPattern.toLowerCase();
-      const lines = rawText.split(/\r?\n/);
-      const matches: Array<{ line: number; text: string; context?: string[] }> = [];
-      let totalMatches = 0;
-      for (let i = 0; i < lines.length; i++) {
-        const fullLine = redactSecretsText(lines[i]!);
+    const lines = loaded.rawText.split(/\r?\n/);
+    const matches: Array<{ line: number; text: string; context?: string[] }> = [];
+    const needle = caseSensitive ? rawPattern : rawPattern.toLowerCase();
+    const deadline = Date.now() + timeoutMs;
+    let totalMatches = 0;
+    let timedOut = false;
+    for (let i = 0; i < lines.length; i++) {
+      if ((i & 127) === 0 && Date.now() > deadline) {
+        timedOut = true;
+        break;
+      }
+      const fullLine = redactSecretsText(lines[i]!);
+      let idx = -1;
+      let matchLen = 1;
+      if (useRegex && compiledRe) {
+        const m = compiledRe.exec(fullLine);
+        if (m) { idx = m.index; matchLen = Math.max(1, m[0].length); }
+      } else {
         const haystack = caseSensitive ? fullLine : fullLine.toLowerCase();
-        const idx = haystack.indexOf(needle);
-        if (idx < 0) continue;
-        totalMatches++;
-        if (matches.length < limit) {
-          const entry: { line: number; text: string; context?: string[] } = {
-            line: i + 1,
-            text: buildSnippetWindow(fullLine, idx, needle.length, MAX_SNIPPET_CHARS),
-          };
-          if (ctxLines > 0) {
-            const from = Math.max(0, i - ctxLines);
-            const to = Math.min(lines.length, i + ctxLines + 1);
-            entry.context = lines.slice(from, to).map((l, k) => `${from + k + 1}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? idx : 0, k === i - from ? needle.length : 1, MAX_SNIPPET_CHARS)}`);
-          }
-          matches.push(entry);
-        }
+        idx = haystack.indexOf(needle);
+        matchLen = needle.length;
       }
-      return { ok: true, id: meta.canonicalId, pattern: rawPattern, mode: "literal", totalMatches, matches };
+      if (idx < 0) continue;
+      totalMatches++;
+      if (matches.length < limit) {
+        const entry: { line: number; text: string; context?: string[] } = {
+          line: i + 1,
+          text: buildSnippetWindow(fullLine, idx, matchLen, MAX_SNIPPET_CHARS),
+        };
+        if (ctxLines > 0) {
+          const from = Math.max(0, i - ctxLines);
+          const to = Math.min(lines.length, i + ctxLines + 1);
+          entry.context = lines.slice(from, to).map((l, k) => `${from + k + 1}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? idx : 0, k === i - from ? matchLen : 1, MAX_SNIPPET_CHARS)}`);
+        }
+        matches.push(entry);
+      }
     }
-
-    const workerCode = `
-      const { parentPort, workerData } = require("node:worker_threads");
-      const { rawText, pattern, flags, limit, ctxLines, maxSnippetChars } = workerData;
-      const buildSnippet = (line, matchIdx, matchLen) => {
-        if (line.length <= maxSnippetChars) return line;
-        const safeLen = Math.min(Math.max(1, matchLen), maxSnippetChars - 2);
-        const ctxBudget = Math.max(0, maxSnippetChars - safeLen - 2);
-        const before = Math.floor(ctxBudget / 2);
-        let start = Math.max(0, matchIdx - before);
-        let end = start + (maxSnippetChars - 2);
-        if (end > line.length) {
-          end = line.length;
-          start = Math.max(0, end - (maxSnippetChars - 2));
-        }
-        const lead = start > 0 ? "…" : "";
-        const trail = end < line.length ? "…" : "";
-        const sliceBudget = maxSnippetChars - lead.length - trail.length;
-        return lead + line.slice(start, start + sliceBudget) + trail;
-      };
-      const regex = new RegExp(pattern, flags);
-      const lines = rawText.split(/\\r?\\n/);
-      const matches = [];
-      let totalMatches = 0;
-      for (let i = 0; i < lines.length; i++) {
-        const fullLine = lines[i];
-        const m = regex.exec(fullLine);
-        if (!m) continue;
-        totalMatches++;
-        if (matches.length < limit) {
-          const entry = { line: i + 1, text: buildSnippet(fullLine, m.index, m[0].length) };
-          if (ctxLines > 0) {
-            const from = Math.max(0, i - ctxLines);
-            const to = Math.min(lines.length, i + ctxLines + 1);
-            entry.context = lines.slice(from, to).map((l, k) => (from + k + 1) + ": " + buildSnippet(l, k === i - from ? m.index : 0, k === i - from ? m[0].length : 1));
-          }
-          matches.push(entry);
-        }
-      }
-      parentPort.postMessage({ totalMatches, matches });
-    `;
-
-    const workerResult = await new Promise<{
-      totalMatches: number;
-      matches: Array<{ line: number; text: string; context?: string[] }>;
-    }>((resolvePromise, rejectPromise) => {
-      let settled = false;
-      const worker = new Worker(workerCode, {
-        eval: true,
-        workerData: { rawText, pattern: rawPattern, flags, limit, ctxLines, maxSnippetChars: MAX_SNIPPET_CHARS },
-      });
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        void worker.terminate();
-        rejectPromise(new Error(`spill.search regex timed out after ${timeoutMs}ms (possible ReDoS); simplify pattern or pass { literal: true }`));
-      }, timeoutMs);
-      timer.unref();
-      worker.once("message", (msg: { totalMatches: number; matches: Array<{ line: number; text: string; context?: string[] }> }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        void worker.terminate();
-        resolvePromise(msg);
-      });
-      worker.once("error", (err: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        void worker.terminate();
-        rejectPromise(err);
-      });
-      worker.once("exit", (code: number) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        rejectPromise(new Error(`spill.search regex worker exited unexpectedly (code ${code})`));
-      });
-    });
-
     return {
       ok: true,
       id: meta.canonicalId,
       pattern: rawPattern,
-      mode: "regex",
-      totalMatches: workerResult.totalMatches,
-      matches: workerResult.matches.map((m) => ({
-        ...m,
-        text: redactSecretsText(m.text),
-        ...(m.context ? { context: m.context.map((c) => redactSecretsText(c)) } : {}),
-      })),
+      mode: useRegex ? "regex" : "literal",
+      totalMatches,
+      matches,
+      ...(timedOut ? { timedOut: true } : {}),
     };
   }
 
@@ -2119,8 +3274,7 @@ export class EvidenceStore {
     const linesA = sliceA.text ? sliceA.text.split("\n").map(stripNum) : [];
     const linesB = sliceB.text ? sliceB.text.split("\n").map(stripNum) : [];
 
-    const setA = new Set(linesA);
-    const setB = new Set(linesB);
+    const ops = computeOrderedLineDiff(linesA, linesB);
     const out: string[] = [`--- ${sliceA.id}`, `+++ ${sliceB.id}`];
     let added = 0;
     let removed = 0;
@@ -2129,23 +3283,19 @@ export class EvidenceStore {
     const maxBytes = 32 * 1024;
     let usedBytes = 64;
 
-    const maxLen = Math.max(linesA.length, linesB.length);
-    for (let i = 0; i < maxLen; i++) {
-      const a = linesA[i];
-      const b = linesB[i];
-      if (a === b) {
-        if (a !== undefined) unchanged++;
+    for (const op of ops) {
+      if (op.kind === "eq") {
+        unchanged++;
         continue;
       }
-      if (a !== undefined && !setB.has(a)) {
+      if (op.kind === "del") {
         removed++;
-        const row = `-${i + 1}: ${redactSecretsText(a)}`;
+        const row = `-${op.lineA}: ${redactSecretsText(op.text)}`;
         if (usedBytes + row.length <= maxBytes) { out.push(row); usedBytes += row.length + 1; }
         else truncated = true;
-      }
-      if (b !== undefined && !setA.has(b)) {
+      } else {
         added++;
-        const row = `+${i + 1}: ${redactSecretsText(b)}`;
+        const row = `+${op.lineB}: ${redactSecretsText(op.text)}`;
         if (usedBytes + row.length <= maxBytes) { out.push(row); usedBytes += row.length + 1; }
         else truncated = true;
       }
@@ -2194,23 +3344,14 @@ export class EvidenceStore {
 
   list(): { ok: true; items: Array<EvidenceMeta & Partial<FrameMeta>> } {
     this.ensureHydrated();
-    if (existsSync(this.dir)) {
-      for (const file of readdirSync(this.dir)) {
-        if (!file.startsWith("ev_") || (!file.endsWith(".json") && !file.endsWith(".txt"))) continue;
-        const id = file.replace(/\.(?:json|txt)$/, "");
-        if (!this.byId.has(id)) {
-          try { this.resolve(id); } catch {}
-        }
-      }
-    }
     const items: Array<EvidenceMeta & Partial<FrameMeta>> = [];
     for (const meta of this.byId.values()) {
-      const path = meta.blobPath ?? meta.externalPath ?? meta.path ?? "";
-      if (meta.storage !== "tombstone" && path && !existsSync(path)) continue;
+      const src = this.resolveSourceFile(meta);
+      if (meta.storage !== "tombstone" && !src) continue;
       items.push({
         ...meta,
         id: meta.id ?? meta.canonicalId,
-        path,
+        path: src ?? meta.path ?? "",
         kind: (meta.format === "text" ? "text" : "json") as any,
         frameKind: meta.kind,
         tokens: meta.tokens ?? Math.ceil(meta.bytes / 4),
@@ -2224,6 +3365,61 @@ export class EvidenceStore {
 export const FrameStore = EvidenceStore;
 export type FrameStore = EvidenceStore;
 
+export function discoverParentSessionId(
+  selfSessionKey: string,
+  stateHome: string,
+  ctx?: any,
+): string | undefined {
+  const selfClean = sanitizeSessionKey(selfSessionKey);
+  const validateCandidate = (raw?: string): string | undefined => {
+    if (!raw || !raw.trim()) return undefined;
+    const clean = sanitizeSessionKey(raw.trim());
+    if (!clean || clean === selfClean) return undefined;
+    return clean;
+  };
+
+  // 1. Explicit context parentSessionId
+  const explicit = validateCandidate(ctx?.parentSessionId);
+  if (explicit) return explicit;
+
+  // 2. Environment variable (Herdr / T3 propagation)
+  const envParent = validateCandidate(process.env.JEITO_PARENT_SESSION_ID);
+  if (envParent) return envParent;
+
+  // 3. Session .jsonl header parentSession
+  const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+  if (typeof sessionFile === "string" && sessionFile.trim()) {
+    const fromJsonl = validateCandidate(readParentSessionIdFromJsonl(sessionFile));
+    if (fromJsonl) return fromJsonl;
+  }
+
+  // 4. Active-parent pointer matching cwd or git common dir (supports worktree children!)
+  const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : undefined;
+  if (cwd) {
+    const ptrDir = join(stateHome, "frames", "active-parents");
+    if (existsSync(ptrDir)) {
+      const canonicalCwd = canonicalCwdSafe(cwd);
+      const gitCommonDir = resolveGitCommonDirSafe(canonicalCwd);
+      const candidateFiles = [join(ptrDir, `${hashPointerKey(canonicalCwd)}.json`)];
+      if (gitCommonDir) candidateFiles.push(join(ptrDir, `${hashPointerKey(gitCommonDir)}.json`));
+      for (const f of candidateFiles) {
+        if (!existsSync(f)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(f, "utf8")) as { sessionId?: string; pid?: number; updatedAt?: number };
+          const cand = validateCandidate(parsed?.sessionId);
+          if (!cand) continue;
+          const dbPath = join(stateHome, "frames", cand, "frames.sqlite");
+          if (!existsSync(dbPath)) continue;
+          const recent = typeof parsed.updatedAt === "number" && (Date.now() - parsed.updatedAt) < ACTIVE_PARENT_MAX_AGE_MS;
+          if (!isPidAlive(parsed.pid) && !recent) continue;
+          return cand;
+        } catch {}
+      }
+    }
+  }
+  return undefined;
+}
+
 const storesByKey = new Map<string, EvidenceStore>();
 
 export function getEvidenceStore(ctx?: any, fallbackKey?: string, stateHome?: string): EvidenceStore {
@@ -2232,15 +3428,127 @@ export function getEvidenceStore(ctx?: any, fallbackKey?: string, stateHome?: st
   const home = stateHome ?? defaultFramesStateHome();
   const mapKey = `${home}::${key}`;
   let store = storesByKey.get(mapKey);
+  const discoveredParent = discoverParentSessionId(key, home, ctx);
   if (!store) {
-    store = new EvidenceStore(key, home);
+    store = new EvidenceStore(key, home, {
+      ...(discoveredParent ? { parentSessionId: discoveredParent } : {}),
+      ...(typeof ctx?.cwd === "string" && ctx.cwd.trim() ? { cwd: ctx.cwd } : {}),
+    });
     storesByKey.set(mapKey, store);
+  } else if (discoveredParent && !store.getParentSessionId()) {
+    store.setParentSessionId(discoveredParent);
   }
   return store;
 }
 
 export const getFrameStore = getEvidenceStore;
 
+/** Resolve real tool/frame summary from a T3 child session's frames.sqlite (read-only) when available. */
+export function computeChildFramesHostReceipt(
+  parentStore: EvidenceStore,
+  hints: { childSessionId?: string; threadId?: string; sinceMs?: number } = {},
+): HostReceipt | undefined {
+  const framesRoot = join(parentStore.stateHome, "frames");
+  if (!existsSync(framesRoot)) return undefined;
+
+  const candidateIds: string[] = [];
+  if (hints.childSessionId) candidateIds.push(sanitizeSessionKey(hints.childSessionId));
+  if (hints.threadId) candidateIds.push(sanitizeSessionKey(hints.threadId));
+
+  const inspectCandidate = (childId: string, requireParentMatch: boolean): HostReceipt | undefined => {
+    if (!childId || childId === parentStore.sessionKey || childId === "active-parents") return undefined;
+    const dbPath = join(framesRoot, childId, "frames.sqlite");
+    if (!existsSync(dbPath)) return undefined;
+    let roDb: DatabaseSync | undefined;
+    try {
+      if (hints.sinceMs && statSync(dbPath).mtimeMs < hints.sinceMs - 10_000 && requireParentMatch) {
+        return undefined;
+      }
+      roDb = new DatabaseSync(dbPath, { readOnly: true });
+      try { roDb.exec("PRAGMA busy_timeout = 5000;"); } catch {}
+      if (requireParentMatch) {
+        const pRow = roDb.prepare("SELECT value FROM meta WHERE key = 'parentSessionId'").get() as { value?: string } | undefined;
+        if (pRow?.value !== parentStore.sessionKey) return undefined;
+      }
+      const rows = roDb.prepare(`
+        SELECT canonical_id, tool, is_error, cmd_family, failure_keys, preview, meta_json
+        FROM frames
+        ORDER BY created_ms ASC, rowid ASC
+        LIMIT 500
+      `).all() as Array<{
+        canonical_id: string;
+        tool: string | null;
+        is_error: number;
+        cmd_family: string | null;
+        failure_keys: string | null;
+        preview: string;
+        meta_json: string;
+      }>;
+      if (rows.length === 0) return undefined;
+      const mutatedFiles = new Set<string>();
+      let toolErrors = 0;
+      const nonZeroBashExits: Array<{ seq: number; cmd: string; exitCode: number }> = [];
+      const testsObserved = { passed: 0, failed: 0, lastExitCode: null as number | null };
+      let seq = 0;
+      for (const r of rows) {
+        seq++;
+        if (r.is_error) toolErrors++;
+        if (!r.is_error && (r.tool === "edit" || r.tool === "write")) {
+          for (const hm of String(r.preview ?? "").matchAll(/\[([^\]#\s]+)#/g)) {
+            if (hm[1]) mutatedFiles.add(hm[1]);
+          }
+        }
+        if (r.tool === "bash" || r.tool === "jobs") {
+          if (r.is_error) {
+            nonZeroBashExits.push({ seq, cmd: r.cmd_family || r.tool, exitCode: 1 });
+          }
+          if (r.cmd_family) {
+            testsObserved.lastExitCode = r.is_error ? 1 : 0;
+            if (r.is_error) testsObserved.failed++;
+            else testsObserved.passed++;
+          }
+        }
+      }
+      const baseRow = roDb.prepare("SELECT value FROM meta WHERE key = 'sessionBaseSha'").get() as { value?: string } | undefined;
+      return {
+        status: "verified",
+        note: `T3 child FrameStore (${childId}, ${rows.length} frame${rows.length === 1 ? "" : "s"})`,
+        ...(baseRow?.value ? { gitSha: baseRow.value.slice(0, 7) } : {}),
+        mutatedFiles: [...mutatedFiles],
+        toolErrors,
+        nonZeroBashExits,
+        testsObserved,
+      };
+    } catch {
+      return undefined;
+    } finally {
+      if (roDb) try { roDb.close(); } catch {}
+    }
+  };
+
+  for (const cid of candidateIds) {
+    const found = inspectCandidate(cid, false);
+    if (found) return found;
+  }
+  // Scan frames root for most recently updated child claiming this parentSessionId
+  try {
+    const entries = readdirSync(framesRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name !== "active-parents" && e.name !== parentStore.sessionKey)
+      .map((e) => {
+        const dbPath = join(framesRoot, e.name, "frames.sqlite");
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(dbPath).mtimeMs; } catch {}
+        return { name: e.name, mtimeMs };
+      })
+      .filter((e) => e.mtimeMs > 0)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const entry of entries.slice(0, 12)) {
+      const found = inspectCandidate(entry.name, true);
+      if (found) return found;
+    }
+  } catch {}
+  return undefined;
+}
 /** Strict byte-offset-0 `JEITO_ATTACH: h1, h2\n` single-hop frame expansion (never scans mid-body). */
 export async function expandByteZeroJeitoAttach(
   text: string,

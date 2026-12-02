@@ -400,7 +400,7 @@ export const CARDS_TEXTBOOK = [
   "// 6b. Universal FrameStore & >42KB (~10.5K-tok) auto-spill to ev_xxx (<48.8KB ACP cap)",
   'const lastBash  = await frames.last("bash");                        // retrieves last bash result (even failed!) without re-running',
   'const bashSlice = await frames.slice("last:bash", 1, 80);           // bounded line range from captured frame',
-  'const bashErrs  = await frames.search("last:bash", "FAIL|Error:");  // regex search inside captured frame',
+  'const foundAny  = await frames.search("FAIL|Error:");               // 1-arg FTS5 cross-frame search across session+parent (2-arg (id, pat) still works)',
   'await frames.pipe("last:bash", "tmp/last-test.log");                // zero-copy pipe frame to workspace file (secret-path guarded)',
   'const allFrames = await frames.list();                              // list all captured tool frames & ev_xxx spills in session',
   'const sec       = await spill.slice("ev_xxx", "sectionKey");        // slice named section from auto-spilled ev_xxx',
