@@ -4,11 +4,11 @@ Executed recipes for choosing `codemode` runtimes, zero-retype cell patching, `F
 
 ---
 
-## 1. Choosing the Right `codemode` Runtime (`quickjs` | `node` | `python3`)
+## 1. Choosing the Right `codemode` Runtime (`v8` | `node` | `python3`)
 
 | Runtime | Use When | Key Strengths |
 |---|---|---|
-| `quickjs` *(default)* | Parallel tool orchestration, file/graph/doc/web pipelines, quick transforms | Fastest startup; 1:1 stripped TS; verbatim `r'''...'''` raw strings; fluent `Pipe` verbs (`read`, `grep`, `find`, `refs`, `docs_search`, `all`, `batch`); auto-carry notebook bindings (`<=8MB`) + `export async function helper()`. |
+| `v8` persistent REPL *(default)* | Parallel tool orchestration, file/graph/doc/web pipelines, persistent heap fixtures & iterative probes | Persistent in-process V8 REPL with `[heap:]` live binding footer across turns (define large specs/helpers once, iterate `5L` follow-up cells); 1:1 stripped TS; verbatim `r'''...'''` raw strings; fluent `Pipe` verbs (`read`, `grep`, `find`, `refs`, `docs_search`, `all`, `batch`); carrier-safe `{{@...}}` piping & `@ping` zero-ingestion delegation. |
 | `node` | Importing project `.ts`/`.tsx`/`.mjs` modules directly, SQLite, crypto, AST/JSON transforms, live repro probes | Native Node 24 in `ctx.cwd` with `--import` ambient globals (`tools`, `read`, `grep`, `refs`, `fs`, `s1`, `spill`, `store`, `load`), resilient `.tsx`/CSS/alias loader, structured tool return parity, 1:1 error lines. |
 | `python3` | Python repos, `pytest`/hypothesis fuzzing, data/CSV/JSONL analysis, calling project Python packages directly | Native Python 3 (`builtins.jeito` / `import jeito`) over Unix-socket bridge with structured tool parity, notebook carry-forward, zero temporary files left in repo. |
 

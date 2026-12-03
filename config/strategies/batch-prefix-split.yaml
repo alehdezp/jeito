@@ -1,0 +1,18 @@
+id: batch-prefix-split
+version: 1
+mode: active
+phase: tool_result
+tier: 2
+confidence: 0.93
+priority: 25
+dedupe_key: batch-prefix-split
+when:
+  all:
+    - signal: codemode_cell_lines_gte
+      value: 80
+    - signal: early_line_failure_streak_gte
+      value: 2
+payload: "[probe-granularity] {{early_line_failure_streak}}x early failures (line {{last_error_line}} of {{cell_lines}}L cell) — isolate the 2-5L setup/import assumption in a small probe before re-running the full script."
+positive_signal: small_cell_probe_passes_within_2_turns
+degradation_signal: repeated_large_cell_failure_within_2_turns
+resolve_signal: codemode_success

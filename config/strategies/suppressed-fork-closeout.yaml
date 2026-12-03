@@ -1,0 +1,20 @@
+id: suppressed-fork-closeout
+version: 1
+mode: active
+phase: agent_before_settle
+tier: 2
+confidence: 0.93
+priority: 30
+dedupe_key: suppressed-fork-closeout
+when:
+  all:
+    - signal: has_mutated_files
+      value: true
+    - signal: unprobed_thinking_fork_before_closeout
+      value: true
+    - signal: probes_since_fork_eq
+      value: 0
+payload: "[closeout-fork] Recent reasoning flagged an unprobed edge-case fork on mutated code ({{mutated_summary}}) right before closeout — run a 10L probe to falsify or confirm it before finishing."
+positive_signal: probe_or_fix_executed_after_settle_continue
+degradation_signal: empty_restatement_without_verification
+resolve_signal: verification_run_after_fork

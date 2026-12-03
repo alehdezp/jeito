@@ -927,7 +927,7 @@ function broadRunCoversFailedTest(prefixDir: string | undefined, entry: Unresolv
 
 export function formatUnresolvedFailedTestsWarning(files: readonly string[]): string {
   const list = files.join(", ");
-  return `[UNRESOLVED FAILING TEST DROPPED: ${list} exited non-zero earlier and was omitted from later passing runs — re-run ${list} to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure via probe.test({ baseDiff: true }) / clean git worktree check against HEAD)`;
+  return `[UNRESOLVED FAILING TEST DROPPED: ${list} exited non-zero earlier and was omitted from later passing runs — re-run ${list} to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure in 1 call via world("HEAD") / probe.test({ baseDiff: true }))`;
 }
 
 export function formatUnresolvedFlakySuiteWarning(entry: UnresolvedBroadSuiteEntry): string {
@@ -938,7 +938,7 @@ export function formatUnresolvedFlakySuiteWarning(entry: UnresolvedBroadSuiteEnt
 
 export function formatUnresolvedBroadSuiteWarning(entry: UnresolvedBroadSuiteEntry): string {
   const keys = entry.failingKeys.length > 0 ? entry.failingKeys.join(", ") : "exit non-zero";
-  return `[UNRESOLVED FAILING TEST SUITE: broad suite "${entry.broadCmd}" failed (${keys}) and has not passed since — re-run "${entry.broadCmd}" to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure via probe.test({ baseDiff: true }) / clean git worktree check against HEAD)`;
+  return `[UNRESOLVED FAILING TEST SUITE: broad suite "${entry.broadCmd}" failed (${keys}) and has not passed since — re-run "${entry.broadCmd}" to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure in 1 call via world("HEAD") / probe.test({ baseDiff: true }))`;
 }
 
 function normalizeCanonicalCwd(raw: unknown): string {
@@ -1458,10 +1458,31 @@ export function createCompletionClaimGate() {
     }
   };
 
-  const clearUntouchedHeadEquivalentFailures = (evidenceText: string, explicitFiles: readonly string[] = []) => {
+  const extractTypedHeadEquivalence = (ev: unknown): {
+    matchesFailure: boolean;
+    verifiedFiles: string[];
+  } | null => {
+    const rec = asRecord(ev);
+    const sc = asRecord(rec?.structuredContent);
+    const det = asRecord(rec?.details);
+    const he = asRecord(sc?.headEquivalence) ?? asRecord(det?.headEquivalence);
+    if (!he || he.matchesFailure !== true) return null;
+    const rawFiles = Array.isArray(he.verifiedFiles)
+      ? he.verifiedFiles
+      : Array.isArray(he.failingFiles)
+        ? he.failingFiles
+        : [];
+    const verifiedFiles = rawFiles
+      .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+      .map((f) => normalizeTrackPath(f))
+      .filter(Boolean);
+    return { matchesFailure: true, verifiedFiles };
+  };
+
+  const clearUntouchedHeadEquivalentFailures = (headEq: { matchesFailure: boolean; verifiedFiles: readonly string[] }) => {
+    if (!headEq.matchesFailure) return;
     if (unresolvedFailedTestFiles.size === 0 && unresolvedBroadSuites.size === 0) return;
     const mutatedKeys = new Set(mutatedFiles.keys());
-    const hay = `${evidenceText}\n${explicitFiles.join("\n")}`;
     const isMutatedFile = (filePath: string): boolean => {
       const norm = normalizeTrackPath(filePath);
       if (!norm) return false;
@@ -1472,15 +1493,18 @@ export function createCompletionClaimGate() {
       }
       return false;
     };
-    const mentionsEntry = (filePath: string): boolean => {
+    const matchesTypedFile = (filePath: string): boolean => {
+      if (headEq.verifiedFiles.length === 0) return true;
       const norm = normalizeTrackPath(filePath);
-      const base = norm.split("/").pop() ?? norm;
-      return Boolean((norm && hay.includes(norm)) || (base && hay.includes(base)));
+      if (!norm) return false;
+      return headEq.verifiedFiles.some(
+        (vf) => vf === norm || norm.endsWith(`/${vf}`) || vf.endsWith(`/${norm}`),
+      );
     };
     const clearedKeys = new Set<string>();
     for (const [key, entry] of Array.from(unresolvedFailedTestFiles.entries())) {
       if (isMutatedFile(entry.file)) continue;
-      if (mentionsEntry(entry.file)) {
+      if (matchesTypedFile(entry.file)) {
         unresolvedFailedTestFiles.delete(key);
         clearedKeys.add(key);
       }
@@ -1490,6 +1514,11 @@ export function createCompletionClaimGate() {
         if (bEntry.files.length > 0 && bEntry.files.every((f) => !unresolvedFailedTestFiles.has(normalizeTrackPath(f)))) {
           unresolvedBroadSuites.delete(bKey);
         }
+      }
+    } else if (headEq.verifiedFiles.length === 0 && unresolvedFailedTestFiles.size === 0) {
+      // Broad suite failed with no per-file breakdown, and typed World(HEAD) confirmed failure matches HEAD
+      for (const [bKey, bEntry] of Array.from(unresolvedBroadSuites.entries())) {
+        if (bEntry.files.length === 0) unresolvedBroadSuites.delete(bKey);
       }
     }
   };
@@ -1808,12 +1837,9 @@ export function createCompletionClaimGate() {
           && hasUnprovenTestRunnerSegment(cmd)
           && hasExplicitTestRunnerFailureOutput(text);
         if ((failedBash || maskedTestFailure) && cmd && TEST_RUNNER_CMD_RE.test(cmd)) {
-          // Genuine clean-HEAD equivalence check (e.g. `git worktree add <tmp> HEAD && ...` or `git archive HEAD`)
-          // proves untouched failing tests already fail identically on HEAD (never a dirty-worktree re-run!).
-          const isCleanHeadWorktreeCheck = /\bgit\s+(?:worktree\s+add\b[^\n]*\bHEAD\b|archive\b[^\n]*\bHEAD\b)/i.test(cmd);
-          if (isCleanHeadWorktreeCheck) {
-            const attributed = extractFailingTestFilesFromOutput(text, []);
-            clearUntouchedHeadEquivalentFailures(`${cmd}\n${text}`, attributed);
+          const typedHeadEq = extractTypedHeadEquivalence(event);
+          if (typedHeadEq) {
+            clearUntouchedHeadEquivalentFailures(typedHeadEq);
           } else {
             recordFailedTestRun(cmd, text, bashCwd);
           }
@@ -1897,17 +1923,10 @@ export function createCompletionClaimGate() {
         if (isMutatingCodemode(event, code)) {
           markWorkspaceMutation(extractEditedPaths(event));
         }
-        // Clean HEAD-equivalence proof via `probe.test({ baseDiff: true })` proving HEAD also fails on untouched test(s)
-        if (/\bprobe\s*\.\s*test\s*\([\s\S]*?\bbaseDiff\s*:\s*true\b/i.test(code)) {
-          const sc = asRecord((event as any).structuredContent);
-          const headFailed = Boolean(
-            sc?.basePassed === false
-            || asRecord(sc?.head)?.passed === false
-            || /\bHEAD\s*:\s*FAIL\b|"basePassed"\s*:\s*false|"verdict"\s*:\s*"non_discriminating"/i.test(text),
-          );
-          if (headFailed) {
-            clearUntouchedHeadEquivalentFailures(`${code}\n${text}`);
-          }
+        // Typed HEAD-equivalence proof emitted by world-engine on genuine World.treeHash === HEAD runs
+        const typedHeadEq = extractTypedHeadEquivalence(event);
+        if (typedHeadEq) {
+          clearUntouchedHeadEquivalentFailures(typedHeadEq);
         }
         if (isPassingVerificationCodemode(event)) {
           const isEgo = EGO_BROWSER_CODE_RE.test(code);

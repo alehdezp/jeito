@@ -1,0 +1,20 @@
+id: greenfield-spine-fork
+version: 1
+mode: active
+phase: tool_result
+tier: 2
+confidence: 0.91
+priority: 22
+dedupe_key: greenfield-spine-fork
+when:
+  all:
+    - signal: large_mutation_sloc_gte
+      value: 180
+    - signal: saved_probes_eq
+      value: 0
+    - signal: thinking_chars_with_fork_gte
+      value: 8000
+payload: "[spine-fork] {{mutation_sloc}}L written after {{thinking_k}}K reasoning with fork/hedge markers and 0 saved probes — pin the core state-transition edge cases in a compact executable probe before expanding further."
+positive_signal: probe_or_test_run_within_2_turns
+degradation_signal: full_file_rewrite_or_revert_within_3_turns
+resolve_signal: probe_or_test_passed

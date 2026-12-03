@@ -135,9 +135,11 @@ await lsp_validate({}); // auto-checks git-modified files + up to 12 direct 1-ho
   - Never report `L1` or `L2` checks as proof of live runtime behavior (`L3`).
 - **Verify interface meaning across every boundary:** Recheck units (`ms` vs `s`, cents vs dollars, basis points vs ratios), monotonic vs wall-clock timestamps, attempt/retry accounting, error propagation, preconditions, and normative ADR clauses across callers and callees.
 - **1-Strike Runtime Probe:** If a stateful, streaming, parser, or numeric bug is not immediately obvious from reading the owner, **do not spend 40K characters simulating branches in your head** and do not add `console.log` statements to disk. Run one `codemode({ interpreter: "node" | "python3" })` script importing the real function (or `probe("file?__jeito_probe=fn", args)` / `probe.why` / `probe.diff`) to observe actual state transitions immediately.
+- **Probe Granularity:** Test `2–5L` setup, import, or data-shape assumptions alone in a tiny cell before embedding them in `>=80L` scripts so early-line errors never waste large rewrites.
+- **Closeout Doubt Falsification:** Never suppress an unprobed `<thinking>` edge-case doubt just to call `diff` or finish — run a `10L` runtime probe first to confirm or falsify it before handoff.
 - **Test the promise, not the implementation:** Write black-box contract tests covering domain math, state/concurrency invariants, boundary refusals, and user journeys. Replace brittle source-text regex or `new Function` tests when refactoring tests. Every bugfix regression test must fail on unpatched `HEAD` and pass with your fix **once** on initial reproduction (`probe.test(..., { baseDiff: true })` -> `probe.promote(...)`); do not re-run `probe.test` ritually on later cleanup turns once regression tests live on disk.
 - **After two failed fixes on the same fault, stop patching and invert:** Diff against the last clean baseline (`diff({ source: "HEAD", view: "summary" })`), map shared runtime writers/locks/timers (`refs("state-target")`), and falsify your underlying premise with a minimal probe before attempt #3.
-- **Break writer lock-in after green tests:** Check `git status` and `git diff` for stray files, temporary `node_modules` symlinks, or unrequested contract shifts. Reserve `diff({ view: "seams" })`, `diff({ view: "behavior" })`, and fresh-context read-only review for multi-subsystem boundary changes — never run them ritually on tiny edits.
+- **Break writer lock-in after green tests:** Check `diff({})` (or `diff({ view: "summary" })`) for stray files, temporary `node_modules` symlinks, or unrequested contract shifts. Reserve `diff({ view: "seams" })`, `diff({ view: "behavior" })`, and fresh-context read-only review for multi-subsystem boundary changes — never run them ritually on tiny edits.
 
 ## 3. Harness Dataflow & Scope-Badge Honesty
 
@@ -213,5 +215,5 @@ Before claiming a change is complete:
 1. Did any unconstrained public signature, boundary, or UX fork arise? If yes, did you STOP and ask rather than guess?
 2. Did every modified `.ts`/`.tsx`/`.py` interface or multi-file edit pass `lsp_validate({ paths })`?
 3. Are existing unmentioned `localStorage`/config/env reads and `vi.fn() -> undefined` fallbacks preserved?
-4. Did you run the real test/execution/browser path (`L3` where runtime behavior changed) and check `git status --short` + `git diff --stat` for stray files or temporary symlinks?
+4. Did you run the real test/execution/browser path (`L3` where runtime behavior changed) and check `diff({})` (or `diff({ view: "seams" })` on multi-subsystem changes) for stray files or temporary symlinks?
 5. Are zero secrets, host-local paths, or unrequested edits present?

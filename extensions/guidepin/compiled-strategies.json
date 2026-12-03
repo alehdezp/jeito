@@ -1,0 +1,190 @@
+{
+  "schemaVersion": 1,
+  "compiledAt": "2026-12-03T13:30:02.457Z",
+  "digest": "b934119654974a45",
+  "activeCount": 6,
+  "strategies": [
+    {
+      "id": "batch-prefix-split",
+      "version": 1,
+      "mode": "active",
+      "phase": "tool_result",
+      "tier": 2,
+      "confidence": 0.93,
+      "priority": 25,
+      "dedupe_key": "batch-prefix-split",
+      "when": {
+        "all": [
+          {
+            "signal": "codemode_cell_lines_gte",
+            "value": 80
+          },
+          {
+            "signal": "early_line_failure_streak_gte",
+            "value": 2
+          }
+        ]
+      },
+      "payload": "[probe-granularity] {{early_line_failure_streak}}x early failures (line {{last_error_line}} of {{cell_lines}}L cell) — isolate the 2-5L setup/import assumption in a small probe before re-running the full script.",
+      "positive_signal": "small_cell_probe_passes_within_2_turns",
+      "degradation_signal": "repeated_large_cell_failure_within_2_turns",
+      "resolve_signal": "codemode_success",
+      "sourceFile": "batch-prefix-split.yaml"
+    },
+    {
+      "id": "greenfield-spine-fork",
+      "version": 1,
+      "mode": "active",
+      "phase": "tool_result",
+      "tier": 2,
+      "confidence": 0.91,
+      "priority": 22,
+      "dedupe_key": "greenfield-spine-fork",
+      "when": {
+        "all": [
+          {
+            "signal": "large_mutation_sloc_gte",
+            "value": 180
+          },
+          {
+            "signal": "saved_probes_eq",
+            "value": 0
+          },
+          {
+            "signal": "thinking_chars_with_fork_gte",
+            "value": 8000
+          }
+        ]
+      },
+      "payload": "[spine-fork] {{mutation_sloc}}L written after {{thinking_k}}K reasoning with fork/hedge markers and 0 saved probes — pin the core state-transition edge cases in a compact executable probe before expanding further.",
+      "positive_signal": "probe_or_test_run_within_2_turns",
+      "degradation_signal": "full_file_rewrite_or_revert_within_3_turns",
+      "resolve_signal": "probe_or_test_passed",
+      "sourceFile": "greenfield-spine-fork.yaml"
+    },
+    {
+      "id": "keyhole-clone-erosion",
+      "version": 1,
+      "mode": "active",
+      "phase": "tool_result",
+      "tier": 2,
+      "confidence": 0.91,
+      "priority": 20,
+      "dedupe_key": "keyhole-clone-erosion",
+      "when": {
+        "all": [
+          {
+            "signal": "non_test_mutation",
+            "value": true
+          },
+          {
+            "signal": "keyhole_ratio_lt",
+            "value": 0.3
+          },
+          {
+            "signal": "rising_complexity_or_clone_edits_gte",
+            "value": 2
+          }
+        ]
+      },
+      "payload": "[keyhole-erosion] {{target_file}} edited {{file_edit_count}}x through a {{keyhole_pct}}% keyhole window (+{{complexity_delta}} CC / {{clone_blocks}} shared blocks) — inspect shared validators before stacking another branch.",
+      "positive_signal": "shared_helper_or_broad_read_within_2_turns",
+      "degradation_signal": "further_clone_growth_without_inspection",
+      "resolve_signal": "broad_read_or_refactor_executed",
+      "sourceFile": "keyhole-clone-erosion.yaml"
+    },
+    {
+      "id": "script-dup-patch",
+      "version": 1,
+      "mode": "active",
+      "phase": "tool_result",
+      "tier": 1,
+      "confidence": 0.94,
+      "priority": 15,
+      "dedupe_key": "script-dup-patch",
+      "when": {
+        "all": [
+          {
+            "signal": "script_lines_gte",
+            "value": 20
+          },
+          {
+            "signal": "script_jaccard_gte",
+            "value": 0.7
+          },
+          {
+            "signal": "used_patch_or_saved_id",
+            "value": false
+          }
+        ]
+      },
+      "payload": "[reuse] {{jaccard_pct}}% token overlap with {{matched_cell}} ({{script_lines}}L); slice-patching is available via // @patch {{matched_cell}}:A..B (codemode) or # @patch {{matched_cell}}:A..B (bash) + REPLACE MATCH:.",
+      "positive_signal": "used_patch_or_saved_id_next_script",
+      "degradation_signal": "script_failure_or_abandon_within_2_turns",
+      "resolve_signal": "used_patch_or_saved_id",
+      "sourceFile": "script-dup-patch.yaml"
+    },
+    {
+      "id": "suppressed-fork-closeout",
+      "version": 1,
+      "mode": "active",
+      "phase": "agent_before_settle",
+      "tier": 2,
+      "confidence": 0.93,
+      "priority": 30,
+      "dedupe_key": "suppressed-fork-closeout",
+      "when": {
+        "all": [
+          {
+            "signal": "has_mutated_files",
+            "value": true
+          },
+          {
+            "signal": "unprobed_thinking_fork_before_closeout",
+            "value": true
+          },
+          {
+            "signal": "probes_since_fork_eq",
+            "value": 0
+          }
+        ]
+      },
+      "payload": "[closeout-fork] Recent reasoning flagged an unprobed edge-case fork on mutated code ({{mutated_summary}}) right before closeout — run a 10L probe to falsify or confirm it before finishing.",
+      "positive_signal": "probe_or_fix_executed_after_settle_continue",
+      "degradation_signal": "empty_restatement_without_verification",
+      "resolve_signal": "verification_run_after_fork",
+      "sourceFile": "suppressed-fork-closeout.yaml"
+    },
+    {
+      "id": "think-wall-externalizer",
+      "version": 1,
+      "mode": "active",
+      "phase": "tool_result",
+      "tier": 1,
+      "confidence": 0.92,
+      "priority": 18,
+      "dedupe_key": "think-wall-externalizer",
+      "when": {
+        "all": [
+          {
+            "signal": "thinking_chars_gte",
+            "value": 10000
+          },
+          {
+            "signal": "runtime_probes_before_tool_eq",
+            "value": 0
+          },
+          {
+            "signal": "multi_section_spec_in_context",
+            "value": true
+          }
+        ]
+      },
+      "payload": "[1-strike-probe] {{thinking_k}}K reasoning chars with 0 prior runtime probes on a multi-section spec; executable 10-20L probes externalize state matrices outside volatile reasoning.",
+      "positive_signal": "runtime_probe_executed_within_2_turns",
+      "degradation_signal": "second_think_wall_without_probe",
+      "resolve_signal": "runtime_probe_executed",
+      "sourceFile": "think-wall-externalizer.yaml"
+    }
+  ]
+}

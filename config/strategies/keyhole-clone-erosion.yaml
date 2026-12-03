@@ -1,0 +1,20 @@
+id: keyhole-clone-erosion
+version: 1
+mode: active
+phase: tool_result
+tier: 2
+confidence: 0.91
+priority: 20
+dedupe_key: keyhole-clone-erosion
+when:
+  all:
+    - signal: non_test_mutation
+      value: true
+    - signal: keyhole_ratio_lt
+      value: 0.30
+    - signal: rising_complexity_or_clone_edits_gte
+      value: 2
+payload: "[keyhole-erosion] {{target_file}} edited {{file_edit_count}}x through a {{keyhole_pct}}% keyhole window (+{{complexity_delta}} CC / {{clone_blocks}} shared blocks) — inspect shared validators before stacking another branch."
+positive_signal: shared_helper_or_broad_read_within_2_turns
+degradation_signal: further_clone_growth_without_inspection
+resolve_signal: broad_read_or_refactor_executed
