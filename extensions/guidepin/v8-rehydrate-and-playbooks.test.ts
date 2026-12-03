@@ -12,6 +12,7 @@ import {
   SNAPSHOT_AUTHORITY_BRIDGE_KEY,
   STANDING_CAPSULE_MAX_BYTES,
   MAX_PLAYBOOK_CARD_TOKENS,
+  USED_PING_OR_PIPE_SYMBOL,
   buildDomainPlaybookCard,
   buildInTurnPostCompressRehydration,
   createDomainPlaybookTracker,
@@ -308,6 +309,17 @@ test("Once-per-domain situational playbook auto-triggers respect <=380 token cap
     // Subagent call that ALREADY uses @ping or {{@...}} must skip shell-frames-and-teams!
     const alreadyPing = await pi.emit("tool_result", { toolName: "subagent", input: { task: "@ping\nAudit {{@file:src/a.ts}}" }, content: [{ type: "text", text: "ok" }] }, ctx);
     assert.equal(alreadyPing, undefined, "shell-frames-and-teams must skip when triggering call already uses @ping or {{@...}}");
+
+    // Subagent call whose `@ping\n` was ALREADY stripped by shell tool_call (stamped with non-enumerable Symbol) must ALSO skip!
+    const strippedDirectInput: Record<string, unknown> = { name: "worker-1", task: "Audit cleanly after strip" };
+    Object.defineProperty(strippedDirectInput, USED_PING_OR_PIPE_SYMBOL, { value: true, enumerable: false, configurable: true, writable: true });
+    const strippedDirectRes = await pi.emit("tool_result", { toolName: "subagent", input: strippedDirectInput, content: [{ type: "text", text: "Subagent launched." }] }, ctx);
+    assert.equal(strippedDirectRes, undefined, "shell-frames-and-teams must skip on Turn 1 when non-enumerable ping/pipe symbol is stamped on event.input");
+
+    const nestedArgs: Record<string, unknown> = { name: "worker-2", prompt: "Audit via nested args after strip" };
+    Object.defineProperty(nestedArgs, USED_PING_OR_PIPE_SYMBOL, { value: true, enumerable: false, configurable: true, writable: true });
+    const strippedNestedRes = await pi.emit("tool_result", { toolName: "mcp__t3-code__delegate_task", input: { arguments: nestedArgs }, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.equal(strippedNestedRes, undefined, "shell-frames-and-teams must skip when non-enumerable ping/pipe symbol is stamped on nested event.input.arguments");
 
     const out1 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit" }, content: [{ type: "text", text: "ok" }] }, ctx);
     assert.match(out1.content[1].text, /\[Domain Tactical Card · shell-frames-and-teams\]/);

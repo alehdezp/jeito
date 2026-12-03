@@ -35,6 +35,7 @@ import {
 } from "./template-pipe.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import tooltapExtension from "../tooltap/extensions/index.ts";
+import { createDomainPlaybookTracker } from "../guidepin/rehydrate-and-playbooks.ts";
 
 const fakeLeanRoot = mkdtempSync(join(tmpdir(), "jeito-v8-lean-"));
 const fakeLeanPaths = leanCtxPaths(fakeLeanRoot);
@@ -636,6 +637,16 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   const herdrInput = { name: "impl-auth", task: "@ping\nImplement auth fix cleanly." };
   await pi.emit("tool_call", { toolCallId: "tc-herdr-1", toolName: "subagent", input: herdrInput }, ctx);
   assert.equal(herdrInput.task, "Implement auth fix cleanly.", "@ping directive must be stripped before child sees task");
+  const usedPingPipeSym = Symbol.for("pi.jeito.usedPingOrPipe.v1");
+  assert.equal(herdrInput[usedPingPipeSym], true, "tool_call must stamp non-enumerable ping/pipe symbol when stripping @ping");
+  assert.equal(Object.getOwnPropertyDescriptor(herdrInput, usedPingPipeSym)?.enumerable, false, "ping/pipe symbol marker must be non-enumerable");
+  assert.equal(JSON.stringify(herdrInput), JSON.stringify({ name: "impl-auth", task: "Implement auth fix cleanly." }));
+  const playbookTracker = createDomainPlaybookTracker();
+  assert.deepEqual(
+    playbookTracker.observeToolResult({ toolName: "subagent", input: herdrInput, content: [{ type: "text", text: "Subagent launched." }] }),
+    [],
+    "shell-frames-and-teams MUST NOT fire on Turn 1 after shell tool_call stripped @ping",
+  );
 
   const herdrMsg = {
     role: "custom",
@@ -647,6 +658,8 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   assert.ok(Buffer.byteLength(herdrMsg.content, "utf8") <= 350, `Herdr ping receipt must be <=350 B, got ${Buffer.byteLength(herdrMsg.content, "utf8")} B:\n${herdrMsg.content}`);
   assert.match(herdrMsg.content, /sa:impl-auth/);
   assert.match(herdrMsg.content, /\{\{@sa:impl-auth\}\}/);
+  assert.match(herdrMsg.content, /done \| telemetry=unavailable/, "clean @ping finish without sessionFile must format as done | telemetry=unavailable");
+  assert.equal(herdrMsg.content.includes("partial | telemetry=unavailable"), false, "clean @ping finish must NOT say partial | telemetry=unavailable");
   assert.equal(herdrMsg.details.resultContent, report16KB, "details.resultContent must stay 100% intact for Herdr Ctrl+O TUI");
   assert.equal(existsSync(join(frames.dir, "sa-impl-auth.md")), true, "sa-impl-auth.md must be written on disk");
 
@@ -677,6 +690,8 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   await pi.emit("tool_call", { toolCallId: "tc-review-1", toolName: "subagent", input: reviewerInput }, ctx);
   assert.ok(reviewerInput.task.includes("FINAL_SENTINEL_16KB_END"), "blind reviewer must receive full 16 KB report verbatim");
   assert.ok(reviewerInput.task.includes('<referenced_frame id="sa:impl-auth-v1#1"'));
+  assert.equal(reviewerInput[usedPingPipeSym], true, "tool_call must stamp non-enumerable ping/pipe symbol when expanding {{@...}}");
+  assert.equal(Object.getOwnPropertyDescriptor(reviewerInput, usedPingPipeSym)?.enumerable, false);
 
   // 5c. T3 Code `@ping\n` via `tools({ request: "mcp__t3-code__delegate_task", arguments })` suppresses 16 KB to <=350 B!
   const t3ToolsInput = {
@@ -685,6 +700,9 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   };
   await pi.emit("tool_call", { toolCallId: "tc-t3-1", toolName: "tools", input: t3ToolsInput }, ctx);
   assert.equal(t3ToolsInput.arguments.prompt, "Build API route.", "JEITO_DELIVERY: ping must be stripped via tools(...)");
+  assert.equal(t3ToolsInput[usedPingPipeSym], true, "tools() wrapper input must receive non-enumerable ping/pipe symbol");
+  assert.equal(t3ToolsInput.arguments[usedPingPipeSym], true, "nested tools() arguments must receive non-enumerable ping/pipe symbol");
+  assert.equal(Object.getOwnPropertyDescriptor(t3ToolsInput.arguments, usedPingPipeSym)?.enumerable, false);
   const t3Res = await pi.emit(
     "tool_result",
     {
@@ -834,12 +852,33 @@ test("6. Carbon Red-Team Blockers (1, 2, 4+S2+RangeError, 5, 6+S1) & Crucible P0
   // Next turn for same agent is NOT @ping -> must delete stale ping:agent:stale-agent!
   const normalTurn2 = { name: "stale-agent", task: "Normal non-ping turn 2." };
   await pi.emit("tool_call", { toolCallId: "tc-p2", toolName: "subagent", input: normalTurn2 }, ctx);
+  assert.equal(normalTurn2[Symbol.for("pi.jeito.usedPingOrPipe.v1")], undefined, "plain turn without @ping or {{@...}} must NOT be stamped");
   const normalResMsg = { role: "custom", customType: "subagent_result", content: "FULL_NORMAL_BODY_VISIBLE", details: { name: "stale-agent" } };
   await pi.emit("message_end", { message: normalResMsg }, ctx);
   assert.match(normalResMsg.content, /FULL_NORMAL_BODY_VISIBLE/, "non-@ping turn must clear stale ping:agent:<slug>");
-  // Also verify honest telemetry=unavailable when child sessionFile is unavailable (P1 #5)!
-  assert.match(normalResMsg.content, /telemetry=unavailable/);
+  // Also verify honest done | telemetry=unavailable (NOT partial | telemetry=unavailable) when child sessionFile is unavailable & output is not truncated!
+  assert.match(normalResMsg.content, /\[Host receipt: done \| telemetry=unavailable/);
+  assert.equal(normalResMsg.content.includes("partial | telemetry=unavailable"), false, "clean non-truncated finish must NOT emit partial | telemetry=unavailable");
+  assert.equal(normalResMsg.content.includes("| partial ("), false, "clean non-truncated finish must NOT emit partial status");
   assert.equal(normalResMsg.content.includes("tests=0pass/0fail"), false, "must NOT emit synthetic tests=0pass/0fail when sessionFile is unavailable");
+
+  // Verify formatHostReceiptFooter distinguishes clean finish (`done | telemetry=unavailable`) vs abbreviated output (`partial | telemetry=unavailable`)!
+  const noTelemetryReceipt = {
+    status: "partial",
+    note: "no child sessionFile available",
+    mutatedFiles: [],
+    toolErrors: 0,
+    nonZeroBashExits: [],
+    testsObserved: { passed: 0, failed: 0, lastExitCode: null },
+  };
+  const sampleMeta = { canonicalId: "sa:demo#1", slug: "demo", blobPath: "/tmp/demo.md" };
+  const cleanFooter = formatHostReceiptFooter(noTelemetryReceipt, sampleMeta, { abbreviated: false });
+  assert.match(cleanFooter, /\[Host receipt: done \| telemetry=unavailable \(no child sessionFile available\)\]/);
+  assert.match(cleanFooter, /\| ok\]/);
+  assert.equal(cleanFooter.includes("partial"), false);
+  const abbrFooter = formatHostReceiptFooter(noTelemetryReceipt, sampleMeta, { abbreviated: true });
+  assert.match(abbrFooter, /\[Host receipt: partial \| telemetry=unavailable \(no child sessionFile available\)\]/);
+  assert.match(abbrFooter, /\| abbreviated\]/);
 
   // subagent_ping (caller_ping) must ALSO clear stale ping:agent:<slug>
   const pingTurn3 = { name: "ping-clear-agent", task: "@ping\nRun check 3." };

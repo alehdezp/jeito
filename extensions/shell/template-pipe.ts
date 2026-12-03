@@ -11,6 +11,7 @@ import {
   type FrameMeta,
   type HostReceipt,
   formatEvidenceSize,
+  isTelemetryUnavailableReceipt,
   neutralizeFrameTags,
   slugifyAgentName,
 } from "./codemode-evidence.ts";
@@ -217,6 +218,7 @@ function resolveDiffToken(selector: string, cwd: string): { id: string; text: st
 
 function formatCompactReceipt(receipt: HostReceipt, meta: FrameMeta): string {
   const parts: string[] = [];
+  const telemetryUnavailable = isTelemetryUnavailableReceipt(receipt);
   if (receipt.headBefore && receipt.headAfter && receipt.headBefore !== receipt.headAfter) {
     parts.push(`${receipt.headBefore}→${receipt.headAfter}`);
   } else if (receipt.headAfter) {
@@ -229,7 +231,9 @@ function formatCompactReceipt(receipt: HostReceipt, meta: FrameMeta): string {
       : "";
     parts.push(`wt: ${receipt.worktreeBranch} (${ahead}${wtState})`);
   }
-  if (receipt.mutatedFiles.length > 0) {
+  if (telemetryUnavailable) {
+    parts.push(`done | telemetry=unavailable${receipt.note ? ` (${receipt.note})` : ""}`);
+  } else if (receipt.mutatedFiles.length > 0) {
     parts.push(`${receipt.mutatedFiles.length} file${receipt.mutatedFiles.length === 1 ? "" : "s"} mutated`);
   } else {
     parts.push("0 edits");
@@ -772,15 +776,9 @@ export function formatPingReceipt(params: {
   // Build compact Host Receipt line
   const receiptBits: string[] = [];
   if (receipt) {
-    const telemetryUnavailable = receipt.status === "partial"
-      && receipt.mutatedFiles.length === 0
-      && receipt.toolErrors === 0
-      && receipt.nonZeroBashExits.length === 0
-      && receipt.testsObserved.passed === 0
-      && receipt.testsObserved.failed === 0
-      && receipt.testsObserved.lastExitCode === null;
+    const telemetryUnavailable = isTelemetryUnavailableReceipt(receipt);
     if (telemetryUnavailable) {
-      receiptBits.push("telemetry=unavailable");
+      receiptBits.push(hasFailure ? "telemetry=unavailable" : "done | telemetry=unavailable");
     } else {
       if (receipt.headBefore && receipt.headAfter && receipt.headBefore !== receipt.headAfter) {
         receiptBits.push(`${receipt.headBefore.slice(0, 7)}→${receipt.headAfter.slice(0, 7)}`);

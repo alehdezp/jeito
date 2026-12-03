@@ -51,6 +51,21 @@ import { isSecretWorkspacePath, stripReadSelectorSuffix } from "./secret-redacto
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
 const UI_CONDENSED_LINES = JEITO_DENSITY_BUDGETS.condensed;
+const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
+
+function markUsedPingOrPipe(target: unknown): void {
+  if (!target || typeof target !== "object") return;
+  try {
+    Object.defineProperty(target, USED_PING_OR_PIPE_SYMBOL, {
+      value: true,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    try { (target as Record<PropertyKey, unknown>)[USED_PING_OR_PIPE_SYMBOL] = true; } catch {}
+  }
+}
 const UI_RST = "\x1b[0m";
 const UI_ANSI_RE = /\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
 const UI_ANSI_AT_RE = /\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/y;
@@ -604,6 +619,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             if (skipKeys?.has(k)) continue;
             targetObj[k] = v;
           }
+          markUsedPingOrPipe(targetObj);
+          markUsedPingOrPipe(input);
         }
       };
 
@@ -626,6 +643,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           const ping = stripPingDirective(targetObj[field]);
           if (ping.isPing) {
             targetObj[field] = ping.stripped;
+            markUsedPingOrPipe(targetObj);
+            markUsedPingOrPipe(input);
             savePingPolicy(frames, { callId, agentName });
           } else if (agentName) {
             // Delete any stale ping:agent:<slug> policy so non-@ping turns are never silenced
@@ -635,6 +654,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           if (targetObj[field].includes("{{@") || targetObj[field].includes("\\{{@")) {
             const piped = expandDelegationText(targetObj[field], frames, pipeOpts);
             targetObj[field] = piped.text;
+            if (piped.expanded) {
+              markUsedPingOrPipe(targetObj);
+              markUsedPingOrPipe(input);
+            }
           }
           if (targetObj[field].startsWith("JEITO_ATTACH:")) {
             try {
@@ -650,10 +673,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         try {
           const frames = frameStoreFor(ctx);
           if (typeof input.stdin === "string" && (input.stdin.includes("{{@") || input.stdin.includes("\\{{@"))) {
-            input.stdin = expandBashStdin(input.stdin, frames, pipeOpts).text;
+            const stdinRes = expandBashStdin(input.stdin, frames, pipeOpts);
+            input.stdin = stdinRes.text;
+            if (stdinRes.expanded) markUsedPingOrPipe(input);
           }
           if (typeof input.command === "string" && (input.command.includes("{{@") || input.command.includes("\\{{@"))) {
-            input.command = expandBashCommandTokens(input.command, frames, pipeOpts).command;
+            const cmdRes = expandBashCommandTokens(input.command, frames, pipeOpts);
+            input.command = cmdRes.command;
+            if (cmdRes.expanded) markUsedPingOrPipe(input);
           }
         } catch (err) {
           return { block: true, reason: err instanceof Error ? err.message : String(err) };
@@ -691,7 +718,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       } else if (event.toolName === "write") {
         try {
           if (typeof input.content === "string" && (input.content.includes("{{@") || input.content.includes("\\{{@"))) {
-            input.content = expandFileWriteContent(input.content, frameStoreFor(ctx), pipeOpts).text;
+            const writeRes = expandFileWriteContent(input.content, frameStoreFor(ctx), pipeOpts);
+            input.content = writeRes.text;
+            if (writeRes.expanded) markUsedPingOrPipe(input);
           }
         } catch (err) {
           return { block: true, reason: err instanceof Error ? err.message : String(err) };
@@ -706,7 +735,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       } else if (event.toolName === "edit") {
         try {
           if (typeof input.input === "string" && (input.input.includes("{{@") || input.input.includes("\\{{@"))) {
-            input.input = expandEditPlusLines(input.input, frameStoreFor(ctx), pipeOpts).text;
+            const editRes = expandEditPlusLines(input.input, frameStoreFor(ctx), pipeOpts);
+            input.input = editRes.text;
+            if (editRes.expanded) markUsedPingOrPipe(input);
           }
         } catch (err) {
           return { block: true, reason: err instanceof Error ? err.message : String(err) };
@@ -727,7 +758,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       } else if (event.toolName === "codemode") {
         try {
           if (input.data && typeof input.data === "object") {
-            input.data = expandCodemodeData(input.data, frameStoreFor(ctx), pipeOpts).data as Record<string, unknown>;
+            const dataRes = expandCodemodeData(input.data, frameStoreFor(ctx), pipeOpts);
+            input.data = dataRes.data as Record<string, unknown>;
+            if (dataRes.expanded) markUsedPingOrPipe(input);
           }
         } catch (err) {
           return { block: true, reason: err instanceof Error ? err.message : String(err) };
@@ -747,24 +780,49 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             const frames = frameStoreFor(ctx);
             if (reqName === "bash") {
               if (typeof innerArgs.stdin === "string" && (innerArgs.stdin.includes("{{@") || innerArgs.stdin.includes("\\{{@"))) {
-                innerArgs.stdin = expandBashStdin(innerArgs.stdin, frames, pipeOpts).text;
+                const stdinRes = expandBashStdin(innerArgs.stdin, frames, pipeOpts);
+                innerArgs.stdin = stdinRes.text;
+                if (stdinRes.expanded) {
+                  markUsedPingOrPipe(innerArgs);
+                  markUsedPingOrPipe(input);
+                }
               }
               if (typeof innerArgs.command === "string" && (innerArgs.command.includes("{{@") || innerArgs.command.includes("\\{{@"))) {
-                innerArgs.command = expandBashCommandTokens(innerArgs.command, frames, pipeOpts).command;
+                const cmdRes = expandBashCommandTokens(innerArgs.command, frames, pipeOpts);
+                innerArgs.command = cmdRes.command;
+                if (cmdRes.expanded) {
+                  markUsedPingOrPipe(innerArgs);
+                  markUsedPingOrPipe(input);
+                }
               }
             } else if (reqName === "write") {
               if (typeof innerArgs.content === "string" && (innerArgs.content.includes("{{@") || innerArgs.content.includes("\\{{@"))) {
-                innerArgs.content = expandFileWriteContent(innerArgs.content, frames, pipeOpts).text;
+                const writeRes = expandFileWriteContent(innerArgs.content, frames, pipeOpts);
+                innerArgs.content = writeRes.text;
+                if (writeRes.expanded) {
+                  markUsedPingOrPipe(innerArgs);
+                  markUsedPingOrPipe(input);
+                }
               }
               expandGeneralStringFieldsInPlace(innerArgs, frames, new Set(["content"]));
             } else if (reqName === "edit") {
               if (typeof innerArgs.input === "string" && (innerArgs.input.includes("{{@") || innerArgs.input.includes("\\{{@"))) {
-                innerArgs.input = expandEditPlusLines(innerArgs.input, frames, pipeOpts).text;
+                const editRes = expandEditPlusLines(innerArgs.input, frames, pipeOpts);
+                innerArgs.input = editRes.text;
+                if (editRes.expanded) {
+                  markUsedPingOrPipe(innerArgs);
+                  markUsedPingOrPipe(input);
+                }
               }
               expandGeneralStringFieldsInPlace(innerArgs, frames, new Set(["input"]));
             } else if (reqName === "codemode") {
               if (innerArgs.data && typeof innerArgs.data === "object") {
-                innerArgs.data = expandCodemodeData(innerArgs.data, frames, pipeOpts).data as Record<string, unknown>;
+                const dataRes = expandCodemodeData(innerArgs.data, frames, pipeOpts);
+                innerArgs.data = dataRes.data as Record<string, unknown>;
+                if (dataRes.expanded) {
+                  markUsedPingOrPipe(innerArgs);
+                  markUsedPingOrPipe(input);
+                }
               }
             } else {
               const del = await handleDelegationCarrier(reqName, innerArgs, event.toolCallId);

@@ -11,6 +11,7 @@ import { parsePromptSections } from "./prompt-sections.ts";
 
 export const PLAYBOOK_SURFACED_ENTRY_TYPE = "jeito-playbook-surfaced";
 export const SNAPSHOT_AUTHORITY_BRIDGE_KEY = Symbol.for("pi.agent.jeito.snapshotAuthority.v1");
+export const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
 
 export const REHYDRATE_MAX_TOTAL_BYTES = 48 * 1024;
 export const REHYDRATE_MAX_FILE_BYTES = 16 * 1024;
@@ -963,6 +964,7 @@ function callAlreadyUsesPingOrPipe(event: any, resultText: string): boolean {
   if (resultText.includes("🔔 [Subagent ping")) return true;
   const inspectObj = (obj: unknown): boolean => {
     if (!obj || typeof obj !== "object") return false;
+    if (Boolean((obj as Record<PropertyKey, unknown>)[USED_PING_OR_PIPE_SYMBOL])) return true;
     const rec = obj as Record<string, unknown>;
     for (const key of ["task", "message", "prompt", "code", "command", "stdin", "content", "input"]) {
       const val = rec[key];

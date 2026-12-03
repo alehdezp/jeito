@@ -4685,6 +4685,16 @@ export function computeSubagentHostReceipt(
   };
 }
 
+export function isTelemetryUnavailableReceipt(receipt: HostReceipt): boolean {
+  return receipt.status === "partial"
+    && receipt.mutatedFiles.length === 0
+    && receipt.toolErrors === 0
+    && receipt.nonZeroBashExits.length === 0
+    && receipt.testsObserved.passed === 0
+    && receipt.testsObserved.failed === 0
+    && receipt.testsObserved.lastExitCode === null;
+}
+
 export function formatHostReceiptFooter(
   receipt: HostReceipt,
   meta: FrameMeta,
@@ -4701,21 +4711,16 @@ export function formatHostReceiptFooter(
   const testPart = `${receipt.testsObserved.passed}pass/${receipt.testsObserved.failed}fail` +
     (receipt.testsObserved.lastExitCode !== null ? ` (lastExit=${receipt.testsObserved.lastExitCode})` : "");
   const aliasSlug = meta.slug ? `sa:${meta.slug}` : meta.canonicalId;
+  const telemetryUnavailable = isTelemetryUnavailableReceipt(receipt);
   const statusPart = receipt.claimMismatch
     ? `⚠ CLAIM MISMATCH: ${receipt.claimMismatch}`
-    : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
-
-  const telemetryUnavailable = receipt.status === "partial"
-    && receipt.mutatedFiles.length === 0
-    && receipt.toolErrors === 0
-    && receipt.nonZeroBashExits.length === 0
-    && receipt.testsObserved.passed === 0
-    && receipt.testsObserved.failed === 0
-    && receipt.testsObserved.lastExitCode === null;
+    : telemetryUnavailable
+      ? (opts.abbreviated ? "abbreviated" : "ok")
+      : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
 
   const lines = telemetryUnavailable
     ? [
-        `[Host receipt: partial | telemetry=unavailable${receipt.note ? ` (${receipt.note})` : ""}]`,
+        `[Host receipt: ${opts.abbreviated ? "partial" : "done"} | telemetry=unavailable${receipt.note ? ` (${receipt.note})` : ""}]`,
         `[Host receipt: handle=${meta.canonicalId} (alias ${aliasSlug}, sa:last) | ${statusPart}]`,
       ]
     : [
