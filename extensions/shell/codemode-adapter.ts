@@ -43,6 +43,7 @@ import {
   formatProbeGraduateHint,
   normalizeProbeDraftId,
   promoteProbeDraft,
+  resolvePackageTestRunner,
   runProbeMatrix,
   runProbeTest,
   saveProbeDraft,
@@ -356,21 +357,26 @@ async function executeProbeTestEnhanced(
   if (code.trim() && args?.whyline !== false) {
     const prevCount = faultStrikeMap.get(`${sKey}|${safeCwd}|${fp}`)?.count ?? 0;
     if (prevCount + 1 >= 2) {
+      // Run raw-Node Whyline ONLY when the resolved runner is plain "node" (no explicit command template)
       const baseDir = near ? resolve(safeCwd, dirname(near)) : safeCwd;
-      const rewritten = near ? rewriteRelativeSpecifiersForTemp(code, baseDir) : code;
-      const nearExt = near ? extname(near).toLowerCase() : "";
-      const hasJsx = /<[A-Z][A-Za-z0-9]*[\s/>]/.test(rewritten);
-      const whyExt = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mts"
-        ? nearExt
-        : hasJsx
-          ? ".tsx"
+      const resolvedPkgRunner = payload.command
+        ? "custom"
+        : (typeof res?.runner === "string" && res.runner
+          ? res.runner
+          : resolvePackageTestRunner(code, near, baseDir, safeCwd, payload.runner as any).runner);
+      if (resolvedPkgRunner === "node") {
+        const rewritten = near ? rewriteRelativeSpecifiersForTemp(code, baseDir) : code;
+        const nearExt = near ? extname(near).toLowerCase() : "";
+        const whyExt = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mts"
+          ? nearExt
           : ".mjs";
-      tmpPath = join(tmpdir(), `jeito-why-probe-${randomUUID().slice(0, 8)}${whyExt}`);
-      writeFileSync(tmpPath, rewritten, { encoding: "utf8", mode: 0o600 });
-      const usesNodeTest = /\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(rewritten);
-      const needsLoader = whyExt === ".tsx" || whyExt === ".jsx" || whyExt === ".ts" || whyExt === ".mts" || hasJsx || existsSync(join(safeCwd, "tsconfig.json"));
-      const loaderPart = needsLoader ? `--import ${JSON.stringify(RESILIENT_REGISTER_URL)} ` : "";
-      cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-transform-types ${loaderPart}${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
+        tmpPath = join(tmpdir(), `jeito-why-probe-${randomUUID().slice(0, 8)}${whyExt}`);
+        writeFileSync(tmpPath, rewritten, { encoding: "utf8", mode: 0o600 });
+        const usesNodeTest = /\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(rewritten);
+        const needsLoader = whyExt === ".tsx" || whyExt === ".jsx" || whyExt === ".ts" || whyExt === ".mts" || existsSync(join(safeCwd, "tsconfig.json"));
+        const loaderPart = needsLoader ? `--import ${JSON.stringify(RESILIENT_REGISTER_URL)} ` : "";
+        cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-transform-types ${loaderPart}${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
+      }
     }
   }
   try {
@@ -2820,11 +2826,11 @@ type CodemodeInterpreter = "quickjs" | "node" | "python3" | "v8";
 
 const continuationInstructions = "Shell continuation: the foreground wait is 60 seconds. Unfinished scripts continue as session-local jobs; this wait never stops execution. " +
   "For an immediate job receipt, put // @background on the first line of raw JavaScript/TypeScript, or set background:true in JSON arguments. Shell removes only that directive; optional native // @options follows it (internal QuickJS max_output_tokens defaults to 64000; ACP-safe structural Evidence cap is <=10,500 tokens (~42,000 bytes)). " +
-  "Pass structured payloads via `data` (frozen `globalThis.data` in QuickJS/Node, `jeito.data` in Python 3, or `JEITO_DATA_PATH` JSON). " +
-  "Set `interpreter: \"node\" | \"python3\"` to run native Node 24 (`--import` ambient globals `tools/read/grep/refs/s1/spill/store/load` in `ctx.cwd`, 1:1 line numbers) or Python 3 (`builtins.jeito` / `import jeito`) over the Unix-socket bridge (bounded to <=10,500 tokens (~42,000 bytes)). " +
+  "Pass structured payloads via `data` (frozen `globalThis.data` in V8/Node/QuickJS, `jeito.data` in Python 3, or `JEITO_DATA_PATH` JSON). " +
+  "Default runtime is persistent Node 24 V8 REPL (`interpreter: \"v8\"`, live `[heap:]` across turns, resilient `.tsx`/`.css`/tsconfig loader); set `interpreter: \"node\" | \"quickjs\" | \"python3\"` for isolated Node 24, sandboxed QuickJS, or Python 3 (`builtins.jeito` / `import jeito`, auto-uses `./.venv`) bounded to <=10,500 tokens (~42,000 bytes). " +
   "Foreground native progress stays live. Once backgrounded, jobs({id,wait,delta,filter,lines,signal}) returns the newest unread native progress snapshot without replaying it on every poll. " +
-  "Every executed script is saved as a monotonic cm-N cell; failed runs include a numbered error excerpt around the failing line (1:1 parity across QuickJS, Node 24, and Python 3). " +
-  "Patch any cell without rewriting: start the code with // @patch cm-N or // @patch _last (composing after // @background), then edit-tool hunks REPLACE MATCH:\\n-old\\n+new, REPLACE N..M:, INSERT BEFORE|AFTER N:, or DELETE N..M with + rows, numbered against that cell's original lines.";
+  "Every executed script is saved as a monotonic cm-N cell; failed runs include a numbered error excerpt around the failing line (1:1 parity across V8, QuickJS, Node 24, and Python 3). " +
+  "Patch any cell without rewriting: start the code with // @patch cm-N, // @patch cm-N:A..B, or // @patch _last (composing after // @background), then edit-tool hunks REPLACE MATCH:\\n-old\\n+new, REPLACE N..M:, INSERT BEFORE|AFTER N:, or DELETE N..M with + rows, numbered against that cell's original lines.";
 
 const BACKGROUND_DIRECTIVE = /^[ \t]*\/\/ @background[ \t]*(?:\r?\n|$)/;
 const OPTIONS_DIRECTIVE_LINE = /^([ \t]*\/\/ @options:[ \t]*)(\{[^\r\n]*\})([ \t]*)(\r?\n|$)/;
@@ -2844,12 +2850,12 @@ export const CODEMODE_PRELUDE =
   `const _hasT=(k)=>{try{return k in _t&&typeof _t[k]==="function";}catch{return false;}};` +
   `const _restore=async(name,a,r)=>{if(typeof r!=="string")return r;if(_hasT("__jeito_rt")){try{const res=await _t.__jeito_rt({op:"tool.restoreStructured",args:{tool:name,args:a?.[0],rawText:r}});if(res&&res.ok&&res.value&&typeof res.value==="object")return res.value;}catch{}}if(name==="read"){const m=/^\\[([^\\n#\\]]+)#([0-9A-F]{8})\\]\\n/.exec(r);if(m)return{ok:true,exists:true,status:"success",path:m[1],hash:m[2],text:r,raw:false,full:true,complete:!r.includes("[ACP guardrail:")};}return r;};` +
   `if(_hasT("grep")){const _og=_t.grep;_wg=(...a)=>_hp((async()=>{let r=await _og(...a);r=await _restore("grep",a,r);if(r&&typeof r==="object"){if(typeof r.text==="string"&&((Array.isArray(r.matches)&&r.matches.length>0)||(Array.isArray(r.groups)&&r.groups.length>0))){_hideText(r);}if(Array.isArray(r.matches)&&Array.isArray(r.groups)){r.groups=r.groups.map(g=>{if(!g||typeof g!=="object")return g;const gm=Array.isArray(g.matches)?g.matches:undefined;const{matches:_m,...rest}=g;const out={...rest,matchCount:gm?gm.length:(g.matchCount??0)};if(gm){try{Object.defineProperty(out,"matches",{value:gm,enumerable:false,configurable:true,writable:true});}catch{}}return out;});}}return r;})());}` +
-  `if(_hasT("read")){const _or=_t.read;const _isExpFull=(arg)=>Boolean(arg&&typeof arg==="object"&&(arg.full===true||arg.mode==="full"||(typeof arg.path==="string"&&/:full(?::raw)?$/i.test(arg.path))));const _deriveRaw=(obj)=>{if(!obj||typeof obj.text!=="string")return undefined;if(obj.raw===true)return obj.text;const lines=obj.text.split("\\n");const out=[];let saw=false;for(let i=0;i<lines.length;i++){const line=lines[i];if(i===0&&/^\\[[^\\]]+\\]$/.test(line))continue;const m=/^(\\d+):(.*)$/.exec(line);if(m){saw=true;out.push(m[2]);}}return saw?out.join("\\n"):undefined;};const _attachRaw=(obj)=>{if(!obj||typeof obj!=="object")return;if(obj.ok===false||obj.status==="error"){const errMsg=String(obj.error||obj.message||(typeof obj.text==="string"&&obj.text.trim())||"unknown error");const target=typeof obj.path==="string"&&obj.path?" ("+obj.path+")":"";const msg="Read failed"+target+": "+errMsg;try{Object.defineProperty(obj,"rawText",{enumerable:false,configurable:true,get(){throw new Error(msg);}});if(obj.text===undefined){Object.defineProperty(obj,"text",{enumerable:false,configurable:true,get(){throw new Error(msg);}});}}catch{}return;}if(Object.prototype.hasOwnProperty.call(obj,"rawText")){const v=obj.rawText;try{delete obj.rawText;Object.defineProperty(obj,"rawText",{enumerable:false,configurable:true,get(){return v;}});}catch{}return;}if(obj.status==="omitted"||obj.summarized)return;if(typeof obj.text==="string"&&_deriveRaw(obj)!==undefined){try{Object.defineProperty(obj,"rawText",{enumerable:false,configurable:true,get(){return _deriveRaw(this);}});}catch{}}};_wr=(...a)=>_hp((async()=>{let r=await _or(...a);r=await _restore("read",a,r);if(r&&typeof r==="object"){const req=a?.[0];if(!Array.isArray(r.files)){if(_isExpFull(req))r.explicitFull=true;_attachRaw(r);}else{if(typeof r.text==="string")_hideText(r);const reqPaths=Array.isArray(req?.paths)?req.paths:[];for(let i=0;i<r.files.length;i++){const f=r.files[i];if(f&&typeof f==="object"&&(_isExpFull(req)||(typeof reqPaths[i]==="string"&&/:full(?::raw)?$/i.test(reqPaths[i]))))f.explicitFull=true;_attachRaw(f);}}}return r;})());}` +
+  `if(_hasT("read")){const _or=_t.read;const _isExpFull=(arg)=>Boolean(arg&&typeof arg==="object"&&(arg.full===true||arg.mode==="full"||(typeof arg.path==="string"&&/:full(?::raw)?$/i.test(arg.path))));const _deriveRaw=(obj)=>{if(!obj||typeof obj.text!=="string")return undefined;if(obj.raw===true)return obj.text;const lines=obj.text.split("\\n");const out=[];let saw=false;for(let i=0;i<lines.length;i++){const line=lines[i];if(i===0&&/^\\[[^\\]]+\\]$/.test(line))continue;const m=/^(\\d+):(.*)$/.exec(line);if(m){saw=true;out.push(m[2]);}}return saw?out.join("\\n"):undefined;};const _attachRaw=(obj)=>{if(!obj||typeof obj!=="object")return;if(obj.ok===false||obj.status==="error"){const errMsg=String(obj.error||obj.message||(typeof obj.text==="string"&&obj.text.trim())||"unknown error");const target=typeof obj.path==="string"&&obj.path?" ("+obj.path+")":"";const msg="Read failed"+target+": "+errMsg;try{Object.defineProperty(obj,"rawText",{enumerable:false,configurable:true,get(){throw new Error(msg);}});if(obj.text===undefined){Object.defineProperty(obj,"text",{enumerable:false,configurable:true,get(){throw new Error(msg);}});}}catch{}return;}if(Object.prototype.hasOwnProperty.call(obj,"rawText")){const v=obj.rawText;if(obj.raw===true){obj.rawText=typeof v==="string"?v:String(v??"");}else{try{delete obj.rawText;Object.defineProperty(obj,"rawText",{enumerable:false,configurable:true,get(){return v;}});}catch{}}return;}if(obj.status==="omitted"||obj.summarized)return;const _dr=typeof obj.text==="string"?_deriveRaw(obj):undefined;if(_dr!==undefined){if(obj.raw===true){obj.rawText=_dr;}else{try{Object.defineProperty(obj,"rawText",{enumerable:false,configurable:true,get(){return _deriveRaw(this);}});}catch{}}}};_wr=(...a)=>_hp((async()=>{let r=await _or(...a);r=await _restore("read",a,r);if(r&&typeof r==="object"){const req=a?.[0];if(!Array.isArray(r.files)){if(_isExpFull(req))r.explicitFull=true;_attachRaw(r);}else{if(typeof r.text==="string")_hideText(r);const reqPaths=Array.isArray(req?.paths)?req.paths:[];for(let i=0;i<r.files.length;i++){const f=r.files[i];if(f&&typeof f==="object"&&(_isExpFull(req)||(typeof reqPaths[i]==="string"&&/:full(?::raw)?$/i.test(reqPaths[i]))))f.explicitFull=true;_attachRaw(f);}}}return r;})());}` +
   `if(_hasT("find")){const _of=_t.find;_wf=(...a)=>_hp((async()=>{const r=await _of(...a);if(r&&typeof r==="object"&&Array.isArray(r.entries)&&typeof r.text==="string")_hideText(r);return _ae(r);})());}` +
   `if(_hasT("ls")){const _ol=_t.ls;_wl=(...a)=>_hp((async()=>{let r=await _ol(...a);r=await _restore("ls",a,r);if(r&&typeof r==="object"&&Array.isArray(r.entries)&&typeof r.text==="string")_hideText(r);return _ae(r);})());}` +
   `if(_hasT("diff")){const _od=_t.diff;_wd=(...a)=>_hp((async()=>{const r=await _od(...a);return await _restore("diff",a,r);})());}` +
   `if(_hasT("refs")){const _oref=_t.refs;_wref=(...a)=>_hp((async()=>{const r=await _oref(...a);return await _restore("refs",a,r);})());}` +
-  `if(_hasT("bash")){const _ob=_t.bash;const _stripAnsi=(s)=>typeof s==="string"?s.replace(/\\x1b\\[[0-9;]*m/g,""):s;const _hideK=(o,k)=>{if(!o||typeof o!=="object"||!Object.prototype.hasOwnProperty.call(o,k))return;const v=o[k];try{Object.defineProperty(o,k,{value:v,enumerable:false,configurable:true,writable:true});}catch{}};_wb=(...a)=>_hp((async()=>{const r=await _ob(...a);if(typeof r==="string")return _stripAnsi(r);if(r&&typeof r==="object"){if(typeof r.output==="string")r.output=_stripAnsi(r.output);if(typeof r.text==="string")r.text=_stripAnsi(r.text);_hideK(r,"recovery");if(r.captureComplete===true)_hideK(r,"captureComplete");_hideK(r,"capturedBytes");_hideK(r,"outputBytes");_hideK(r,"shownBytes");if(!r.omittedBytes)_hideK(r,"omittedBytes");if(typeof r.output==="string"&&typeof r.text==="string")_hideK(r,"text");}return r;})());}` +
+  `if(_hasT("bash")){const _ob=_t.bash;const _stripAnsi=(s)=>typeof s==="string"?s.replace(/\\x1b\\[[0-9;]*m/g,""):s;const _hideK=(o,k)=>{if(!o||typeof o!=="object"||!Object.prototype.hasOwnProperty.call(o,k))return;const v=o[k];try{Object.defineProperty(o,k,{value:v,enumerable:false,configurable:true,writable:true});}catch{}};_wb=(...a)=>_hp((async()=>{let r=await _ob(...a);r=await _restore("bash",a,r);if(typeof r==="string")return _stripAnsi(r);if(r&&typeof r==="object"){if(typeof r.output==="string")r.output=_stripAnsi(r.output);if(typeof r.text==="string")r.text=_stripAnsi(r.text);_hideK(r,"recovery");if(r.captureComplete===true)_hideK(r,"captureComplete");_hideK(r,"capturedBytes");_hideK(r,"outputBytes");_hideK(r,"shownBytes");if(!r.omittedBytes)_hideK(r,"omittedBytes");if(typeof r.output==="string"&&typeof r.text==="string")_hideK(r,"text");}return r;})());}` +
   `if(!_wg&&!_wr&&!_wf&&!_wl&&!_wb&&!_wd&&!_wref&&!_hasT("__jeito_rt"))return _t;` +
   `const _wj=(opts={})=>_hp((async()=>{const _normJ=(v)=>{if(v&&typeof v==="object"){if(v.ok===undefined)v.ok=!v.isError;if(v.status===undefined)v.status=v.ok?"inspected":"failed";if(v.text===undefined&&typeof v.output==="string")v.text=v.output;return v;}return v;};if(_hasT("jobs")){let r=await _t.jobs(opts);r=await _restore("jobs",[opts],r);return _normJ(r);}if(_hasT("__jeito_rt"))return _normJ(await _t.__jeito_rt({op:"shell.jobs",args:opts&&typeof opts==="object"?opts:{}}));throw new Error("jobs tool unavailable");})());` +
   `return new Proxy(Object.create(null),{get(_o,p){if(p==="grep"&&_wg)return _wg;if(p==="read"&&_wr)return _wr;if(p==="find"&&_wf)return _wf;if(p==="ls"&&_wl)return _wl;if(p==="diff"&&_wd)return _wd;if(p==="refs"&&_wref)return _wref;if(p==="bash"&&_wb)return _wb;if(p==="jobs")return _wj;const v=_t[p];return typeof v==="function"?(...a)=>_hp(v.apply(_t,a)):v;},has(_o,p){return p==="jobs"||p in _t;},ownKeys(){const ks=Reflect.ownKeys(_t);return ks.includes("jobs")?ks:[...ks,"jobs"];},getOwnPropertyDescriptor(_o,p){if(p==="jobs"&&!(p in _t))return{value:_wj,writable:false,enumerable:true,configurable:true};const d=Object.getOwnPropertyDescriptor(_t,p);return d?{...d,configurable:true}:undefined;}});})();` +
@@ -3937,8 +3943,26 @@ function attachCellMetadata(
   // append as a separate content block so content[0].text remains pure stdout/JSON for strict parsers.
   const isPendingBgJob = Boolean(result.details?.status === "running" && result.details?.jobId);
   if (!isPendingBgJob && !result.isError && Array.isArray(result.content)) {
-    const lineCountPart = typeof userCode === "string" ? ` · ${userCode.split(/\r?\n/).length}L` : "";
-    const baseReceipt = cellHash ? `[${cellId}#${cellHash}${lineCountPart} · frame: ${frameId}]` : `[${cellId}${lineCountPart} · frame: ${frameId}]`;
+    const lineCount = typeof userCode === "string" ? userCode.split(/\r?\n/).length : 0;
+    const lineCountPart = lineCount > 0 ? ` · ${lineCount}L` : "";
+    const heapSummary = typeof result.details?.heapSummary === "string" ? result.details.heapSummary : undefined;
+    const heapUpdatedCount = Array.isArray(result.details?.heapUpdatedNames) ? result.details.heapUpdatedNames.length : 0;
+    const heapBindingsCount = typeof result.details?.heapBindingsCount === "number" ? result.details.heapBindingsCount : 0;
+    const heapStaleTags: string[] = Array.isArray(result.details?.heapStaleTags)
+      ? result.details.heapStaleTags.filter((s: unknown): s is string => typeof s === "string" && s.length > 0)
+      : [];
+    const showHeapFooter = result.details?.interpreter === "v8"
+      && Boolean(heapSummary)
+      && (heapUpdatedCount > 0 || (heapBindingsCount > 0 && lineCount >= 20) || heapStaleTags.length > 0);
+    const stalePart = heapStaleTags.length > 0
+      ? ` ${heapStaleTags.map((s) => `[STALE: ${s}]`).join(" ")}`
+      : "";
+    const heapAndIteratePart = showHeapFooter
+      ? ` · heap: ${heapSummary}${stalePart} · iterate: // @patch ${cellId}`
+      : "";
+    const baseReceipt = cellHash
+      ? `[${cellId}#${cellHash}${lineCountPart} · frame: ${frameId}${heapAndIteratePart}]`
+      : `[${cellId}${lineCountPart} · frame: ${frameId}${heapAndIteratePart}]`;
     const fullReceipt = wasPatched ? `${baseReceipt} [cell: ${cellId}]` : baseReceipt;
     const alreadyHas = result.content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(`frame: ${frameId}`));
     if (!alreadyHas) {
@@ -4040,12 +4064,12 @@ function prependReceipts(result: any, receipts: string[]): any {
 
 function buildCodemodeExecContext(
   ctx: any,
-  opts: { cwdOverride?: string; rootId: string; capabilityLedger: CapabilityLedger; session?: any; replay?: ReplayController; codemodeStateDir?: string; getSelfJobId?: () => string | undefined },
+  opts: { cwdOverride?: string; rootId: string; capabilityLedger: CapabilityLedger; session?: any; replay?: ReplayController; codemodeStateDir?: string; evidenceStore?: EvidenceStore; getSelfJobId?: () => string | undefined },
 ): any {
   if (!ctx || typeof ctx !== "object") return ctx;
   const hasToolsProp = "tools" in ctx;
   const hasExecTool = typeof ctx.executeTool === "function";
-  if (!opts.cwdOverride && !hasToolsProp && !(opts.replay && hasExecTool) && !(opts.getSelfJobId && hasExecTool)) {
+  if (!opts.cwdOverride && !hasToolsProp && !(opts.replay && hasExecTool) && !(opts.getSelfJobId && hasExecTool) && !(opts.evidenceStore && hasExecTool)) {
     return ctx;
   }
   const descriptors = Object.getOwnPropertyDescriptors(ctx);
@@ -4218,6 +4242,28 @@ function buildCodemodeExecContext(
         const res = await ctx.executeTool(name, forwardedArgs, forwardedOpts);
         if (res?.result?.structuredContent) {
           recordLastStructuredPayload(name, forwardedArgs, res.result.structuredContent);
+        }
+        if (name === "bash" && opts.evidenceStore) {
+          try {
+            const sc = res?.result?.structuredContent;
+            const textOut = Array.isArray(res?.result?.content)
+              ? res.result.content
+                  .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+                  .map((b: any) => b.text)
+                  .join("\n")
+              : "";
+            const output = typeof sc?.output === "string" ? sc.output : textOut;
+            const cmdStr = typeof forwardedArgs?.command === "string" ? forwardedArgs.command : undefined;
+            opts.evidenceStore.record({
+              kind: "tool",
+              tool: "bash",
+              aliases: ["last:bash"],
+              trust: "tool",
+              payload: output || "(no output)",
+              ...(cmdStr ? { inputText: cmdStr } : {}),
+              ...(sc !== undefined ? { structuredJson: sc } : {}),
+            });
+          } catch {}
         }
         return res;
       },
@@ -5293,6 +5339,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           session,
           replay: replayController,
           codemodeStateDir: sharedStore.dir,
+          evidenceStore,
         });
         ensureStoreBridgeOps();
         const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "v8", cwdOverride) : undefined);
@@ -5429,6 +5476,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             session,
             replay: replayController,
             codemodeStateDir: sharedStore.dir,
+            evidenceStore,
             getSelfJobId: () => (activeBridgedOwnedSignal ? findSelfJobId(session, activeBridgedOwnedSignal) : undefined),
           });
           ensureStoreBridgeOps();
@@ -5650,6 +5698,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         session,
         replay: replayController,
         codemodeStateDir: sharedStore.dir,
+        evidenceStore,
         getSelfJobId: () => (activeQuickJsOwnedSignal ? findSelfJobId(session, activeQuickJsOwnedSignal) : undefined),
       });
       ensureStoreBridgeOps();

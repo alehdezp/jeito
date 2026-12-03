@@ -13,8 +13,8 @@ import { createSh, ShResult } from "./sh-template.ts";
 import { runProbeTest } from "./codemode-probe.ts";
 import { resolvePythonRuntimeBin } from "./codemode-node-bridge.ts";
 import { CARDS_TEXTBOOK } from "./codemode-textbook.ts";
-import { isMangledLeanOutput, sanitizeLeanCtxText, shouldBypassLeanCtxForAuto } from "./shell-output.mjs";
-import { leanCtxPaths } from "./lean-ctx-runtime.mjs";
+import { isMangledLeanOutput, shouldBypassLeanCtxForAuto, shouldPreserveVerbatimOutput } from "./shell-output.mjs";
+import { leanCtxPaths, normalizeLeanCtxHints } from "./lean-ctx-runtime.mjs";
 import { registerReadTool } from "../codeweave-pi/src/tools/read.ts";
 import { executeWrite } from "../codeweave-pi/src/core/write-core.ts";
 import { probeTestInWorld } from "../codeweave-pi/src/core/world-engine.ts";
@@ -74,7 +74,7 @@ test("1 & 2. V8 host fs.read (plain string), fs.readJson (unwrapped object), rea
   assert.equal(typeof directFull.structuredContent?.rawText, "string");
 
   // Create a normal package.json and a large (>16 KB) JSON file that would trigger AntiBlob/ShapeDigest without full:true / :raw
-  const pkgData = { name: "bench-app", version: "1.2.3", scripts: { test: "vp test" } };
+  const pkgData = { name: "bench-app", version: "1.2.3", scripts: { test: "vitest run" } };
   writeFileSync(join(work, "package.json"), JSON.stringify(pkgData, null, 2), "utf8");
   const bigRows = Array.from({ length: 400 }, (_, i) => ({ id: i + 1, locale: "en", label: `entry-${i + 1}-padding-text-to-exceed-blob-threshold` }));
   const bigJsonStr = JSON.stringify({ en: { rows: bigRows } }, null, 2);
@@ -152,9 +152,9 @@ test("1 & 2. V8 host fs.read (plain string), fs.readJson (unwrapped object), rea
   assert.equal(v.batchRaw0, true, "batch read files[0].rawText must survive V8 IPC");
   assert.equal(v.batchRaw1, true, "batch read files[1].rawText must survive V8 IPC");
 
-  // Also verify line count `· NL · frame: cm:N` is emitted on the cm-N receipt!
+  // Also verify line count `· NL · frame: cm:N · heap: ... · iterate: // @patch cm-N` is emitted on the cm-N receipt!
   const allText = res.content.map((b) => b.text).join("\n");
-  assert.match(allText, /\[cm-1#[0-9A-F]{8} · \d+L · frame: cm:1\]/, `expected line count in receipt:\n${allText}`);
+  assert.match(allText, /\[cm-1#[0-9A-F]{8} · \d+L · frame: cm:1 · heap: [^\]]+ · iterate: \/\/ @patch cm-1\]/, `expected line count + live heap receipt:\n${allText}`);
 });
 
 test("3. V8 sh() .output (own key + toJSON) & FrameStore (last:bash) recording", async (t) => {
@@ -292,42 +292,36 @@ test("4. @patch cm-N.ts:L:C culprit window on >45L cells, parseLineRangeSpec end
   rmSync(resolveCodemodeStateDir({ sessionId: sid }), { recursive: true, force: true });
 });
 
-test("5. probe.test detects vite-plus (vp) and honors explicit command template in both world-engine & standalone codemode-probe", async (t) => {
-  const repo = mkdtempSync(join(tmpdir(), "jeito-v8-vp-"));
+test("5. probe.test resolves general package.json#scripts runner and honors explicit command template", async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "jeito-v8-pkg-runner-"));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
 
   mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
   mkdirSync(join(repo, "src"), { recursive: true });
   writeFileSync(join(repo, "package.json"), JSON.stringify({
-    name: "vp-repo",
-    scripts: { test: "vp test" },
-    devDependencies: { "vite-plus": "^0.1.0" },
+    name: "custom-runner-repo",
+    scripts: { "test:run": "acme-runner run --single" },
+    devDependencies: { "acme-runner": "^1.0.0" },
   }), "utf8");
   writeFileSync(join(repo, "vite.config.ts"), `export default { test: { environment: "jsdom" } };\n`, "utf8");
   writeFileSync(join(repo, "src", "widget.tsx"), `export const Widget = () => "ok";\n`, "utf8");
 
-  // Fake `vp` binary that asserts `vp test run <file>` was called and checks file content!
-  const fakeVp = join(repo, "node_modules", ".bin", "vp");
+  // Fake local `./node_modules/.bin/acme-runner` binary verifying resolved flags + probe file
+  const fakeBin = join(repo, "node_modules", ".bin", "acme-runner");
   writeFileSync(
-    fakeVp,
-    `#!/bin/sh\nif [ "$1" = "test" ] && [ "$2" = "run" ] && [ -f "$3" ]; then\n  echo "VP_RUNNER_OK:$3"\n  exit 0\nfi\necho "VP_BAD_ARGS:$*" >&2\nexit 1\n`,
+    fakeBin,
+    `#!/bin/sh\nif [ "$1" = "run" ] && [ "$2" = "--single" ] && [ -f "$3" ]; then\n  echo "SCRIPT_RUNNER_OK:$3"\n  exit 0\nfi\necho "SCRIPT_BAD_ARGS:$*" >&2\nexit 1\n`,
     { mode: 0o755 },
   );
-  chmodSync(fakeVp, 0o755);
+  chmodSync(fakeBin, 0o755);
 
-  const specCode = `import { expect, test } from "vitest";\ntest("vp smoke", () => { expect(1 + 1).toBe(2); });\n`;
+  const specCode = `import { expect, test } from "vitest";\ntest("runner smoke", () => { expect(1 + 1).toBe(2); });\n`;
 
-  // 5a. Standalone codemode-probe auto-detects `vp`
-  const standaloneVp = await runProbeTest({ cwd: repo, code: specCode, near: "src/widget.tsx", baseDiff: false });
-  assert.equal(standaloneVp.ok, true, `standalone vp probe failed: ${standaloneVp.output}`);
-  assert.equal(standaloneVp.runner, "vp");
-  assert.match(standaloneVp.output, /VP_RUNNER_OK:/);
-
-  // 5b. world-engine probeTestInWorld auto-detects `vp`
-  const worldVp = await probeTestInWorld({ cwd: repo, code: specCode, near: "src/widget.tsx", baseDiff: false });
-  assert.equal(worldVp.ok, true, `world vp probe failed: ${worldVp.text}`);
-  assert.equal(worldVp.runner, "vp");
-  assert.match(worldVp.worktree?.output ?? "", /VP_RUNNER_OK:/);
+  // 5a. Standalone codemode-probe resolves package.json#scripts["test:run"] -> ./node_modules/.bin/acme-runner
+  const standaloneScript = await runProbeTest({ cwd: repo, code: specCode, near: "src/widget.tsx", baseDiff: false });
+  assert.equal(standaloneScript.ok, true, `standalone script probe failed: ${standaloneScript.output}`);
+  assert.equal(standaloneScript.runner, "script");
+  assert.match(standaloneScript.output, /SCRIPT_RUNNER_OK:/);
 
   // 5c. Explicit `command` template with {file} honored in both standalone & world-engine!
   const customCmd = `sh -c 'echo CUSTOM_CMD_OK:"$1" && test -f "$1"' -- {file}`;
@@ -409,25 +403,28 @@ test("7. ShellSession persists sh-cells.json across --session restarts so # @pat
   assert.match(patchedRes.content.map((b) => b.text).join("\n"), /wave2_keep/);
 });
 
-test("8. lean-ctx bypasses git status & curl HTML/JSON, catches HTML/JSON mangling, & rewrites stale ctx_shell(raw=true)", () => {
-  assert.equal(shouldBypassLeanCtxForAuto("git status --short"), true);
-  assert.equal(shouldBypassLeanCtxForAuto("git -C /tmp/repo status -s"), true);
-  assert.equal(shouldBypassLeanCtxForAuto("curl -s http://127.0.0.1:4173/index.html"), true);
-  assert.equal(shouldBypassLeanCtxForAuto("npx vp test run src/a.test.ts"), true);
+test("8. lean-ctx uses universal size/structure gating, catches HTML/JSON/XML mangling, & normalizes ctx_shell(raw=true) at runtime boundary", () => {
+  assert.equal(shouldBypassLeanCtxForAuto("git status --short"), false, "no hardcoded git status command allowlist");
+  assert.equal(shouldBypassLeanCtxForAuto("curl -s http://127.0.0.1:4173/index.html"), false, "no hardcoded curl command allowlist");
+  assert.equal(shouldPreserveVerbatimOutput("On branch main\n M src/app.ts\n"), true);
+  assert.equal(shouldPreserveVerbatimOutput(Array.from({ length: 45 }, (_, i) => `row ${i}`).join("\n")), true);
+  assert.equal(shouldPreserveVerbatimOutput(Array.from({ length: 60 }, (_, i) => `row ${i}`).join("\n")), false);
 
   // CSS .pill-warn false-positive HTML mangling detection
   const rawHtml = `<!doctype html><html><head><style>.pill-warn{color:red}</style></head><body><main>App</main><script>fetch("/api/ok")</script></body></html>`;
   const mangledHtml = `<style>.pill-warn{color:red}</style>\n[lean-ctx: saved 80%]`;
+  assert.equal(shouldPreserveVerbatimOutput(rawHtml), true);
   assert.equal(isMangledLeanOutput(mangledHtml, rawHtml, 0), true);
 
   // Mangled JSON detection
   const rawJson = JSON.stringify({ status: "ok", items: [1, 2, 3] });
   const mangledJson = `{ status: "ok", ... [elided]`;
+  assert.equal(shouldPreserveVerbatimOutput(rawJson), true);
   assert.equal(isMangledLeanOutput(mangledJson, rawJson, 0), true);
 
-  // Stale ctx_shell(raw=true) rewrite
+  // Source runtime boundary ctx_shell(raw=true) rewrite in lean-ctx-runtime.mjs
   assert.equal(
-    sanitizeLeanCtxText("Output truncated. Use ctx_shell(raw=true) to inspect full diff."),
+    normalizeLeanCtxHints("Output truncated. Use ctx_shell(raw=true) to inspect full diff."),
     'Output truncated. Use bash({ mode: "raw" }) to inspect full diff.',
   );
 });
