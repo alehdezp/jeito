@@ -182,7 +182,7 @@ export function isSingleColonSymbolAlias(rawSpec: string): boolean {
   const base = trimmed.slice(0, colonIdx);
   const suffix = trimmed.slice(colonIdx + 1);
   if (!base || /[\\/]$/.test(base)) return false;
-  if (/^(?:https?|file|ftp|mailto|data|ssh)$/i.test(base)) return false;
+  if (/^(?:https?|file|ftp|mailto|data|ssh|jeito)$/i.test(base)) return false;
   if (!looksLikeFilePath(base)) return false;
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(suffix)) return false;
   if (/^(?:full|raw|L\d+)$/i.test(suffix)) return false;
@@ -199,6 +199,10 @@ function rewriteSingleColonSymbolAlias(rawSpec: string): string {
 
 function hasInlineReadSelector(rawPath: string): boolean {
   const trimmed = rawPath.trim();
+  if (/^jeito:playbooks\//i.test(trimmed)) {
+    const afterScheme = trimmed.slice("jeito:playbooks/".length);
+    return /(?::\d|::|:full(?::raw)?$|:raw$)/i.test(afterScheme);
+  }
   const minSplitIdx = minSplitIdxForPath(trimmed);
   return /(?::\d|::|:full(?::raw)?$|:raw$)/i.test(trimmed.slice(minSplitIdx));
 }
@@ -211,13 +215,14 @@ const READ_KNOWN = new Set([
 const GREP_KNOWN = new Set([
   "pattern", "query", "target", "paths", "cwd", "syntax", "output", "case",
   "glob", "visibility", "contextLines", "focus", "cursor", "expand", "expect",
+  "maxEntries",
 ]);
 const REFS_KNOWN = new Set([
   "target", "include", "bridgeTo", "to", "runtimeOnly", "cycles", "cwd", "view", "limit", "expect",
 ]);
-const FIND_KNOWN = new Set(["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget"]);
-const LS_KNOWN = new Set(["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget"]);
-const DIFF_KNOWN = new Set(["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked"]);
+const FIND_KNOWN = new Set(["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget", "maxEntries"]);
+const LS_KNOWN = new Set(["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget", "maxEntries"]);
+const DIFF_KNOWN = new Set(["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked", "maxEntries"]);
 const EDIT_KNOWN = new Set(["input", "verify", "cwd", "shadow", "commitShadow"]);
 const WRITE_KNOWN = new Set(["path", "content", "overwrite", "cwd", "fromFrame"]);
 const BASH_KNOWN = new Set(["command", "id", "action", "background", "wait", "mode", "raw", "cwd", "stdin"]);
@@ -226,7 +231,7 @@ const CODEMODE_KNOWN = new Set(["code", "background", "interpreter", "data", "id
 const LSP_VALIDATE_KNOWN = new Set(["paths", "root", "cwd", "limit", "includeWarnings"]);
 const WEB_FETCH_KNOWN = new Set(["urls", "mode", "objective", "query_terms", "focus", "wait"]);
 const WEB_SEARCH_KNOWN = new Set([
-  "query", "lane", "freshness", "country", "count",
+  "query", "queries", "lane", "freshness", "country", "count",
   "searchType", "category", "includeDomains", "excludeDomains",
   "fromDate", "toDate", "includeText",
   "handles", "excludeHandles", "parallelToolCalls",
@@ -453,9 +458,26 @@ function splitWildcardPath(rawPath: string): { basePath?: string; glob: string }
   return { basePath: basePath || undefined, glob };
 }
 
+function normalizeSoftLimitToMaxEntries(out: PlainObj, toolName: string): void {
+  if (out.limit === undefined) return;
+  const num = parseFiniteNumber(out.limit);
+  if (num === undefined || num < 1) {
+    throw new Error(`${toolName}: 'limit' must be a positive integer (received ${JSON.stringify(out.limit)}).`);
+  }
+  const capped = Math.max(1, Math.min(2_000, Math.trunc(num)));
+  if (out.maxEntries === undefined) {
+    out.maxEntries = capped;
+  } else {
+    const existing = parseFiniteNumber(out.maxEntries);
+    if (existing !== undefined) out.maxEntries = Math.min(Math.max(1, Math.trunc(existing)), capped);
+  }
+  delete out.limit;
+}
+
 export function normalizeGrepArgs(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const out = cloneDroppingUnknownNullish(raw, GREP_KNOWN);
+  normalizeSoftLimitToMaxEntries(out, "grep");
 
   aliasScalarStringStrict(out, "query", "pattern", "grep");
   aliasScalarStringStrict(out, "q", "pattern", "grep");
@@ -593,10 +615,7 @@ export function normalizeRefsArgs(raw: unknown): unknown {
   aliasScalarStringStrict(out, "bridge", "bridgeTo", "refs");
   aliasScalarStringStrict(out, "dest", "bridgeTo", "refs");
   aliasScalarStringStrict(out, "destination", "bridgeTo", "refs");
-
-  if (typeof out.bridgeTo === "string" && typeof out.to === "string" && out.bridgeTo.trim() !== out.to.trim()) {
-    throw new Error(`refs: conflicting 'bridgeTo' (${JSON.stringify(out.bridgeTo)}) and 'to' (${JSON.stringify(out.to)}) provided.`);
-  }
+  aliasScalarStringStrict(out, "to", "bridgeTo", "refs");
 
   aliasStringListStrict(out, "categories", "include", "refs");
   aliasStringListStrict(out, "kinds", "include", "refs");
@@ -638,9 +657,7 @@ export function normalizeRefsArgs(raw: unknown): unknown {
 export function normalizeFindArgs(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const out = cloneDroppingUnknownNullish(raw, FIND_KNOWN);
-  if (out.limit !== undefined) {
-    throw new Error("find does not accept 'limit' — use 'budget' (character/token output budget) to control output size, or narrow 'pattern'/'scope'.");
-  }
+  normalizeSoftLimitToMaxEntries(out, "find");
   aliasScalarStringStrict(out, "path", "scope", "find");
   aliasScalarStringStrict(out, "dir", "scope", "find");
   aliasScalarStringStrict(out, "root", "cwd", "find");
@@ -661,9 +678,7 @@ export function normalizeFindArgs(raw: unknown): unknown {
 export function normalizeLsArgs(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const out = cloneDroppingUnknownNullish(raw, LS_KNOWN);
-  if (out.limit !== undefined) {
-    throw new Error("ls does not accept 'limit' — use 'budget' (character/token output budget) to control output size, or narrow with 'glob'.");
-  }
+  normalizeSoftLimitToMaxEntries(out, "ls");
   aliasScalarStringStrict(out, "dir", "path", "ls");
   aliasScalarStringStrict(out, "scope", "path", "ls");
   aliasScalarStringStrict(out, "root", "cwd", "ls");
@@ -691,12 +706,10 @@ export function normalizeLsArgs(raw: unknown): unknown {
 export function normalizeDiffArgs(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const out = cloneDroppingUnknownNullish(raw, DIFF_KNOWN);
-  if (out.limit !== undefined) {
-    throw new Error("diff does not accept 'limit' — use 'budget' (character/token output budget) to control output size, or narrow with 'scope'.");
-  }
-  // cwd / workdir -> root (NEVER alias scope -> root!)
-  aliasScalarStringStrict(out, "cwd", "root", "diff");
-  aliasScalarStringStrict(out, "workdir", "root", "diff");
+  normalizeSoftLimitToMaxEntries(out, "diff");
+  // root / workdir -> cwd (NEVER alias scope -> cwd!)
+  aliasScalarStringStrict(out, "root", "cwd", "diff");
+  aliasScalarStringStrict(out, "workdir", "cwd", "diff");
 
   // path / file -> scope (only when direct a/b comparison is absent)
   if (out.a === undefined && out.b === undefined) {
@@ -1116,6 +1129,11 @@ export function normalizeLspValidateArgs(raw: unknown): unknown {
   const out = cloneDroppingNullish(raw);
 
   aliasScalarStringStrict(out, "workdir", "cwd", "lsp_validate");
+  if (out.cwd === undefined && out.root !== undefined) {
+    aliasScalarStringStrict(out, "root", "cwd", "lsp_validate");
+  } else if (typeof out.cwd === "string" && typeof out.root === "string" && out.cwd.trim() === out.root.trim()) {
+    delete out.root;
+  }
   for (const alias of ["path", "file", "files", "target"] as const) {
     aliasStringListStrict(out, alias, "paths", "lsp_validate");
   }
@@ -1209,28 +1227,40 @@ export function normalizeWebSearchArgs(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const out = cloneDroppingNullish(raw);
 
-  // queries: ["one"] -> query; queries.length >= 2 -> fail closed!
+  // queries: string -> query; ["one"] -> query; 2..4 items -> parallel queries[]!
   if (out.queries !== undefined) {
     if (typeof out.queries === "string") {
       aliasScalarStringStrict(out, "queries", "query", "web_search");
     } else if (Array.isArray(out.queries)) {
-      const items = out.queries
-        .filter((item): item is string => typeof item === "string")
-        .map(item => item.trim())
-        .filter(Boolean);
+      const items = [...new Set(
+        out.queries
+          .filter((item): item is string => typeof item === "string")
+          .map(item => item.trim())
+          .filter(Boolean),
+      )];
       if (items.length >= 2) {
-        throw new Error("web_search takes one query — use codemode batch([web.search(q1), web.search(q2)]) for parallel queries");
-      }
-      if (items.length === 1) {
+        const merged = [...items];
+        if (typeof out.query === "string" && out.query.trim() && !merged.includes(out.query.trim())) {
+          merged.unshift(out.query.trim());
+        }
+        delete out.query;
+        out.queries = merged.slice(0, 4);
+      } else if (items.length === 1) {
         if (out.query === undefined) {
           out.query = items[0];
         } else if (typeof out.query !== "string" || out.query.trim() !== items[0]) {
-          throw new Error(`web_search: conflicting 'queries' (${JSON.stringify(out.queries)}) and 'query' (${JSON.stringify(out.query)}) provided.`);
+          const merged = [String(out.query).trim(), items[0]!].filter(Boolean);
+          delete out.query;
+          out.queries = [...new Set(merged)].slice(0, 4);
         }
+        if (out.queries !== undefined && (!Array.isArray(out.queries) || out.queries.length < 2)) {
+          delete out.queries;
+        }
+      } else {
+        delete out.queries;
       }
-      delete out.queries;
     } else {
-      throw new Error("web_search: 'queries' must be a single-item string array (or pass 'query').");
+      throw new Error("web_search: 'queries' must be an array of 1–4 non-empty query strings (or pass 'query').");
     }
   }
 
@@ -1408,6 +1438,16 @@ export function normalizeContext7Args(raw: unknown): unknown {
   }
   for (const alias of ["id", "library_id", "repo"] as const) {
     aliasScalarStringStrict(out, alias, "libraryId", "context7");
+  }
+  if (typeof out.libraryId === "string") {
+    const trimmedId = out.libraryId.trim();
+    if (trimmedId.startsWith("/")) {
+      out.library = trimmedId;
+      delete out.libraryId;
+    } else if (trimmedId && out.library === undefined) {
+      out.library = trimmedId;
+      delete out.libraryId;
+    }
   }
   for (const alias of ["q", "question", "search"] as const) {
     aliasScalarStringStrict(out, alias, "query", "context7");

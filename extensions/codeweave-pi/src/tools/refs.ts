@@ -117,7 +117,6 @@ export const refsParams = S.object({
   target: S.string("File path, 'path:Symbol' / 'path::Symbol', data/DB/storage target, or directory prefix to inspect relationships for."),
   include: S.array(S.string(), "Optional relationship categories: any subset of ['imports','callers','docs','coupled']. Defaults to ['imports','callers','docs']."),
   bridgeTo: S.string("Optional second endpoint (path, 'path:Symbol' / 'path::Symbol', or directory prefix) to find shortest causal paths."),
-  to: S.string("Alias for bridgeTo; accepts a file, 'file:Symbol' / 'file::Symbol', or directory prefix for reachability and cycle analysis."),
   runtimeOnly: S.boolean("When true, exclude TypeScript 'import type'/'export type' edges, type-only references, and test files."),
   cycles: S.boolean("When true, run Tarjan SCC cycle detection across files/subtrees and pinpoint barrel cut-points."),
   cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
@@ -176,7 +175,7 @@ export function registerRefsTool(
     renderShell: "self",
     renderCall: renderRefsCall as any,
     renderResult: renderRefsResult as any,
-    description: "Inspect structural code & documentation relationships for a file, 'path:Symbol' / 'path::Symbol', or data/DB/storage target: symbol targets auto-enrich with an edit-ready causal neighborhood (owner + barrel-unwrapped 1-hop types + top prod caller ±3L windows with SnapshotStore edit authority) alongside imports/callers/docs; data/DB/lock/storage targets (e.g. 'cm-store.json', 'index.db', 'localStorage.auth') auto-route to the shared-state Writers/Readers/Timers map (or pass view: 'state'); also supports causal bridge paths (bridgeTo), sibling peer comparison (view: 'compare'), and flat edges (view: 'flat').",
+    description: "Structural graph & edit-ready causal context in 4 modes: (1) refs('a.ts::fn') -> imports/callers/docs + causal neighborhood (owner, 1-hop types, top prod caller ±3L windows with SnapshotStore #HASH edit authority); (2) refs('index.db') or view: 'state' -> shared-state Writers/Readers/Timers map; (3) refs('Card.tsx', { view: 'compare' }) -> sibling peer outlier matrix; (4) { bridgeTo } / { cycles: true } -> shortest causal bridge or Tarjan SCC cut-points. Example: refs({ target: 'src/a.ts::fn' }).",
     promptGuidelines: ["Use refs({ target: 'src/a.ts:Symbol' }) (or 'src/a.ts::Symbol') for graph edges + edit-ready causal neighborhood (owner + 1-hop types + top prod caller ±3L windows authorized for immediate Turn-2 edit), refs({ target: 'index.db' }) / refs({ target: 'cm-store.json' }) for automatic shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
     parameters: refsParams,
     outputSchema: REFS_OUTPUT_SCHEMA as any,
@@ -263,8 +262,16 @@ export function registerRefsTool(
           ...(nb.error ? { error: nb.error } : {}),
         };
         recordLastStructuredResult("refs", rawParams, structuredContent);
+        const seededNbCallers = new Set(
+          (nb.callers ?? [])
+            .filter(c => Boolean(c.hash))
+            .map(c => c.canonicalPath || c.path),
+        ).size;
+        const nbText = seededNbCallers > 0
+          ? `${nb.text}\n[SnapshotStore: ${seededNbCallers} caller #HASH${seededNbCallers === 1 ? "" : "es"} ready]`
+          : nb.text;
         return {
-          content: [{ type: "text" as const, text: nb.text }],
+          content: [{ type: "text" as const, text: nbText }],
           ...(nb.ok ? {} : { isError: true }),
           details: { target, view: "neighborhood", complete: nb.complete, seen: nb.seen },
           structuredContent,
@@ -939,6 +946,14 @@ export function registerRefsTool(
           .trim();
         if (strippedNb) {
           sections.push("", "=== Causal Neighborhood (edit-ready) ===", strippedNb);
+        }
+        const seededCallers = new Set(
+          (neighborhoodRes.callers ?? [])
+            .filter(c => Boolean(c.hash))
+            .map(c => c.canonicalPath || c.path),
+        ).size;
+        if (seededCallers > 0) {
+          sections.push(`[SnapshotStore: ${seededCallers} caller #HASH${seededCallers === 1 ? "" : "es"} ready]`);
         }
       }
 

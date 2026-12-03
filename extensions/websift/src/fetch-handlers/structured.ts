@@ -252,7 +252,12 @@ export function renderStructuredSummary(opts: {
     preview,
     "```",
     "",
-    `Full lossless ${opts.kind.toUpperCase()} retained at \`${opts.path}\` — inspect with \`read\`/\`grep\` or parse in \`codemode\`.`,
+    (() => {
+      const sampleKey = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (Object.keys(parsed as Record<string, unknown>)[0] ?? "key").replace(/\//g, "\\/")
+        : "key";
+      return `Full lossless ${opts.kind.toUpperCase()} retained at \`${opts.path}\` — slice with \`read(${JSON.stringify(`${opts.path}?/${sampleKey}/`)})\` or parse in \`codemode\`.`;
+    })(),
   );
   return out.join("\n");
 }

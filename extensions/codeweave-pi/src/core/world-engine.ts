@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type * as TypeScriptModule from "typescript";
@@ -19,6 +20,7 @@ import { canonicalExistingPath } from "./path-resolve.ts";
 import { graphQueryWithPiNav, graphSyncWithPiNav } from "./pi-nav-native.ts";
 import { stripCommentsOnly } from "./source-mask.ts";
 import { detectProjectRoot } from "./project-root.ts";
+import { resolveGitDirFast } from "./project-profile.ts";
 import type { ShadowBrokenCaller } from "./shadow-workspace.ts";
 import {
   cleanupWorld,
@@ -831,12 +833,20 @@ export interface WorldProbeTestOptions {
   code: string;
   near?: string;
   baseDiff?: boolean;
-  runner?: "vp" | "vitest" | "jest" | "node" | "pytest" | "go" | "cargo" | "auto" | "custom";
+  runner?: "vitest" | "jest" | "node" | "pytest" | "go" | "cargo" | "auto" | "custom" | (string & {});
   command?: string;
   timeoutMs?: number;
   nodeLoaderUrl?: string;
   sessionId?: string;
   signal?: AbortSignal;
+}
+
+export interface HeadEquivalenceReceipt {
+  headSha: string;
+  verifiedFiles: string[];
+  headExitCode: number | null;
+  worktreeExitCode: number | null;
+  matchesFailure: boolean;
 }
 
 export interface WorldProbeTestRun {
@@ -857,6 +867,7 @@ export interface WorldProbeTestResult {
   subCwd?: string;
   worktree?: WorldProbeTestRun;
   head?: WorldProbeTestRun;
+  headEquivalence?: HeadEquivalenceReceipt;
   discriminating?: boolean;
   verdict?: "fail_before_fix" | "non_discriminating" | "worktree_failed" | "worktree_passed";
   warning?: string;
@@ -1018,16 +1029,344 @@ function applyProbeCommandTemplate(rawTemplate: string, probeRelInPkg: string): 
   return `${trimmed} ${quoted}`;
 }
 
-function hasViteConfigWithTestBlock(pkgRoot: string): boolean {
-  for (const fname of ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"]) {
-    const p = join(pkgRoot, fname);
-    if (!existsSync(p)) continue;
-    try {
-      const src = readFileSync(p, "utf8");
-      if (/\btest\s*:\s*\{/.test(src) || /\bfrom\s+["']vite-plus/.test(src)) return true;
-    } catch {}
+export interface PackageTestRunnerInfo {
+  runner: string;
+  source: "command_override" | "package_script" | "local_bin" | "ecosystem_fallback";
+  scriptName?: "test:run" | "test:unit" | "test";
+  scriptText?: string;
+  binName?: string;
+  binPath?: string;
+  subcommandArgs: string[];
+  envPrefix: string[];
+  command: string;
+}
+
+export interface ResolvePackageTestRunnerOptions {
+  workspaceRoot?: string;
+  lang?: "js" | "py" | "go" | "rs";
+  runnerHint?: string;
+  command?: string;
+}
+
+const PACKAGE_TEST_SCRIPT_KEYS = ["test:run", "test:unit", "test"] as const;
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/;
+const SHELL_COMPOUND_RE = /(?:&&|\|\||[;|`<>])/;
+const WATCH_FLAG_RE = /^(?:-w|--watch(?:=.*)?|--watchAll(?:=.*)?)$/;
+const NPM_STUB_TEST_RE = /no test specified/i;
+
+function tokenizeScriptCommand(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        cur += raw[++i]!;
+      } else if (ch === quote) {
+        quote = undefined;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
   }
-  return false;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function findLocalNodeBin(pkgRoot: string, binName: string, workspaceRoot?: string): string | undefined {
+  const cleanBin = basename(binName.replace(/\\/g, "/"));
+  if (!cleanBin || cleanBin === "." || cleanBin === "..") return undefined;
+  const roots: string[] = [];
+  const pushRoot = (dir: string | undefined) => {
+    if (!dir) return;
+    const abs = resolve(dir);
+    if (!roots.includes(abs)) roots.push(abs);
+  };
+  pushRoot(pkgRoot);
+  let cur = resolve(pkgRoot);
+  const stop = workspaceRoot ? resolve(workspaceRoot) : undefined;
+  for (let i = 0; i < 6; i++) {
+    pushRoot(cur);
+    if (stop && cur === stop) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    if (stop && !parent.startsWith(stop)) break;
+    cur = parent;
+  }
+  if (stop) pushRoot(stop);
+  for (const dir of roots) {
+    const cand = join(dir, "node_modules", ".bin", cleanBin);
+    if (existsSync(cand)) return cand;
+  }
+  return undefined;
+}
+
+function findPythonVenvBin(pkgRoot: string, workspaceRoot?: string): string | undefined {
+  const roots = workspaceRoot && resolve(workspaceRoot) !== resolve(pkgRoot)
+    ? [resolve(pkgRoot), resolve(workspaceRoot)]
+    : [resolve(pkgRoot)];
+  for (const root of roots) {
+    for (const rel of [[".venv", "bin", "python"], [".venv", "bin", "python3"], ["venv", "bin", "python"], ["venv", "bin", "python3"]]) {
+      const cand = join(root, ...rel);
+      if (existsSync(cand)) return cand;
+    }
+  }
+  return undefined;
+}
+
+function parseScriptRunnerTokens(rawScript: string): { envPrefix: string[]; binToken: string; subcommandArgs: string[] } | undefined {
+  const trimmed = rawScript.trim();
+  if (!trimmed || NPM_STUB_TEST_RE.test(trimmed) || SHELL_COMPOUND_RE.test(trimmed)) return undefined;
+  const tokens = tokenizeScriptCommand(trimmed);
+  if (tokens.length === 0) return undefined;
+  const envPrefix: string[] = [];
+  let idx = 0;
+  while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx]!)) {
+    envPrefix.push(tokens[idx]!);
+    idx++;
+  }
+  if (idx >= tokens.length) return undefined;
+  // Unwrap transparent package-manager exec wrappers (`npx`, `bunx`, `pnpm exec`, `yarn exec`, `npm exec --`)
+  const first = tokens[idx]!;
+  if ((first === "npx" || first === "bunx") && idx + 1 < tokens.length) {
+    idx++;
+    if (tokens[idx] === "--no" || tokens[idx] === "--no-install" || tokens[idx] === "--") idx++;
+  } else if ((first === "pnpm" || first === "yarn" || first === "npm") && tokens[idx + 1] === "exec" && idx + 2 < tokens.length) {
+    idx += 2;
+    if (tokens[idx] === "--") idx++;
+  }
+  if (idx >= tokens.length) return undefined;
+  const binToken = tokens[idx]!;
+  const subcommandArgs = tokens.slice(idx + 1).filter(arg => !WATCH_FLAG_RE.test(arg));
+  return { envPrefix, binToken, subcommandArgs };
+}
+
+/**
+ * Universal package test-runner resolver.
+ * Reads `package.json#scripts["test:run" | "test:unit" | "test"]` and extracts the real
+ * local `./node_modules/.bin/<bin>` + subcommand flags for any JS/TS test runner, with
+ * standard fallbacks for `vitest`, `jest`, `node --test`, `pytest`, `cargo test`, `go test`,
+ * and explicit `command` override.
+ */
+export function resolvePackageTestRunner(
+  pkgRoot: string,
+  options: ResolvePackageTestRunnerOptions = {},
+): PackageTestRunnerInfo {
+  const absPkgRoot = resolve(pkgRoot);
+  const workspaceRoot = options.workspaceRoot ? resolve(options.workspaceRoot) : undefined;
+  const runnerHint = options.runnerHint && options.runnerHint !== "auto" ? options.runnerHint.trim() : undefined;
+
+  if (typeof options.command === "string" && options.command.trim()) {
+    return {
+      runner: runnerHint || "custom",
+      source: "command_override",
+      scriptText: options.command.trim(),
+      subcommandArgs: [],
+      envPrefix: [],
+      command: options.command.trim(),
+    };
+  }
+
+  // Explicit non-JS language or ecosystem marker checks when lang is explicitly non-JS
+  if (options.lang === "py" || runnerHint === "pytest") {
+    const foundPy = findPythonVenvBin(absPkgRoot, workspaceRoot);
+    const pyBin = foundPy ?? "python3";
+    return {
+      runner: "pytest",
+      source: foundPy ? "local_bin" : "ecosystem_fallback",
+      binName: "python3",
+      binPath: foundPy,
+      subcommandArgs: ["-m", "pytest"],
+      envPrefix: [],
+      command: `${foundPy ? probeShellQuote(foundPy) : pyBin} -m pytest`,
+    };
+  }
+  if (options.lang === "go" || runnerHint === "go") {
+    return {
+      runner: "go",
+      source: "ecosystem_fallback",
+      binName: "go",
+      subcommandArgs: ["test"],
+      envPrefix: [],
+      command: "go test",
+    };
+  }
+  if (options.lang === "rs" || runnerHint === "cargo") {
+    return {
+      runner: "cargo",
+      source: "ecosystem_fallback",
+      binName: "cargo",
+      subcommandArgs: ["test"],
+      envPrefix: [],
+      command: "cargo test",
+    };
+  }
+
+  let pkgJson: Record<string, any> | undefined;
+  try {
+    const p = join(absPkgRoot, "package.json");
+    if (existsSync(p)) pkgJson = JSON.parse(readFileSync(p, "utf8"));
+  } catch {}
+
+  const scripts = pkgJson?.scripts && typeof pkgJson.scripts === "object" ? pkgJson.scripts as Record<string, unknown> : {};
+  const allDeps = { ...(pkgJson?.dependencies ?? {}), ...(pkgJson?.devDependencies ?? {}) };
+
+  // 1. General package.json script extraction (`test:run` -> `test:unit` -> `test`)
+  if (!runnerHint) {
+    for (const scriptName of PACKAGE_TEST_SCRIPT_KEYS) {
+      const rawScript = typeof scripts[scriptName] === "string" ? String(scripts[scriptName]).trim() : "";
+      if (!rawScript) continue;
+      const parsed = parseScriptRunnerTokens(rawScript);
+      if (!parsed) continue;
+      const { envPrefix, binToken, subcommandArgs } = parsed;
+      const binBase = basename(binToken.replace(/\\/g, "/"));
+      if (binBase === "node") {
+        const envStr = envPrefix.length > 0 ? `${envPrefix.join(" ")} ` : "";
+        const cmdArgs = subcommandArgs.length > 0 ? subcommandArgs : ["--test"];
+        return {
+          runner: cmdArgs.includes("--test") ? "node:test" : "node",
+          source: "package_script",
+          scriptName,
+          scriptText: rawScript,
+          binName: "node",
+          subcommandArgs: cmdArgs,
+          envPrefix,
+          command: `${envStr}node ${cmdArgs.join(" ")}`.trim(),
+        };
+      }
+      const explicitRelBin = binToken.includes("/") && existsSync(resolve(absPkgRoot, binToken))
+        ? resolve(absPkgRoot, binToken)
+        : undefined;
+      const localBin = explicitRelBin ?? findLocalNodeBin(absPkgRoot, binBase, workspaceRoot);
+      if (localBin) {
+        const envStr = envPrefix.length > 0 ? `${envPrefix.join(" ")} ` : "";
+        const argsStr = subcommandArgs.length > 0 ? ` ${subcommandArgs.join(" ")}` : "";
+        return {
+          runner: binBase,
+          source: "package_script",
+          scriptName,
+          scriptText: rawScript,
+          binName: binBase,
+          binPath: localBin,
+          subcommandArgs,
+          envPrefix,
+          command: `${envStr}${probeShellQuote(localBin)}${argsStr}`,
+        };
+      }
+      // Even without local node_modules (e.g. cold worktree), preserve script metadata for known ecosystem binaries
+      if (["vitest", "jest", "pytest", "cargo", "go", "bun", "mocha", "ava", "uvu", "tsx"].includes(binBase)) {
+        const envStr = envPrefix.length > 0 ? `${envPrefix.join(" ")} ` : "";
+        const argsStr = subcommandArgs.length > 0 ? ` ${subcommandArgs.join(" ")}` : "";
+        return {
+          runner: binBase,
+          source: "package_script",
+          scriptName,
+          scriptText: rawScript,
+          binName: binBase,
+          subcommandArgs,
+          envPrefix,
+          command: `${envStr}${binBase}${argsStr}`,
+        };
+      }
+    }
+  }
+
+  // 2. Explicit runnerHint targeting a local `./node_modules/.bin/<runnerHint>`
+  if (runnerHint && runnerHint !== "node" && runnerHint !== "vitest" && runnerHint !== "jest") {
+    const hintedBin = findLocalNodeBin(absPkgRoot, runnerHint, workspaceRoot);
+    if (hintedBin) {
+      return {
+        runner: runnerHint,
+        source: "local_bin",
+        binName: runnerHint,
+        binPath: hintedBin,
+        subcommandArgs: [],
+        envPrefix: [],
+        command: probeShellQuote(hintedBin),
+      };
+    }
+  }
+
+  // 3. Standard JS/TS fallbacks: vitest -> jest -> node --test
+  const testScript = typeof scripts.test === "string" ? String(scripts.test) : "";
+  const hasVitestConfig = ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"]
+    .some(f => existsSync(join(absPkgRoot, f)));
+  const foundVitest = findLocalNodeBin(absPkgRoot, "vitest", workspaceRoot);
+  if (
+    runnerHint === "vitest"
+    || (runnerHint !== "node" && runnerHint !== "jest" && foundVitest && (hasVitestConfig || Boolean(allDeps.vitest) || /\bvitest\b/.test(testScript)))
+  ) {
+    return {
+      runner: "vitest",
+      source: foundVitest ? "local_bin" : "ecosystem_fallback",
+      binName: "vitest",
+      binPath: foundVitest,
+      subcommandArgs: ["run"],
+      envPrefix: [],
+      command: `${foundVitest ? probeShellQuote(foundVitest) : "vitest"} run`,
+    };
+  }
+
+  const foundJest = findLocalNodeBin(absPkgRoot, "jest", workspaceRoot);
+  if (
+    runnerHint === "jest"
+    || (runnerHint !== "node" && foundJest && (Boolean(allDeps.jest) || /\bjest\b/.test(testScript)))
+  ) {
+    return {
+      runner: "jest",
+      source: foundJest ? "local_bin" : "ecosystem_fallback",
+      binName: "jest",
+      binPath: foundJest,
+      subcommandArgs: ["--runInBand"],
+      envPrefix: [],
+      command: `${foundJest ? probeShellQuote(foundJest) : "jest"} --runInBand`,
+    };
+  }
+
+  // 4. Non-JS ecosystem detection when no package.json exists (e.g. Repo Pulse / polyglot repos)
+  if (!pkgJson && !options.lang && !runnerHint) {
+    if (existsSync(join(absPkgRoot, "pyproject.toml")) || existsSync(join(absPkgRoot, "pytest.ini")) || existsSync(join(absPkgRoot, "setup.cfg"))) {
+      const foundPy = findPythonVenvBin(absPkgRoot, workspaceRoot);
+      return {
+        runner: "pytest",
+        source: foundPy ? "local_bin" : "ecosystem_fallback",
+        binName: "python3",
+        binPath: foundPy,
+        subcommandArgs: ["-m", "pytest"],
+        envPrefix: [],
+        command: `${foundPy ? probeShellQuote(foundPy) : "python3"} -m pytest`,
+      };
+    }
+    if (existsSync(join(absPkgRoot, "Cargo.toml"))) {
+      return { runner: "cargo", source: "ecosystem_fallback", binName: "cargo", subcommandArgs: ["test"], envPrefix: [], command: "cargo test" };
+    }
+    if (existsSync(join(absPkgRoot, "go.mod"))) {
+      return { runner: "go", source: "ecosystem_fallback", binName: "go", subcommandArgs: ["test"], envPrefix: [], command: "go test" };
+    }
+  }
+
+  return {
+    runner: "node:test",
+    source: "ecosystem_fallback",
+    binName: "node",
+    subcommandArgs: ["--no-warnings", "--experimental-transform-types", "--test"],
+    envPrefix: [],
+    command: "node --no-warnings --experimental-transform-types --test",
+  };
 }
 
 function resolveProbeRunnerCommand(params: {
@@ -1055,14 +1394,7 @@ function resolveProbeRunnerCommand(params: {
   }
 
   if (lang === "py") {
-    const venvPyCandidates = [
-      join(pkgRoot, ".venv", "bin", "python"),
-      join(pkgRoot, ".venv", "bin", "python3"),
-      join(sourceCanon, ".venv", "bin", "python"),
-      join(sourceCanon, ".venv", "bin", "python3"),
-      join(sourceCanon, "venv", "bin", "python"),
-    ];
-    const foundPy = venvPyCandidates.find(p => existsSync(p));
+    const foundPy = findPythonVenvBin(pkgRoot, sourceCanon);
     const pyBin = foundPy
       ? probeShellQuote(join(worldReal, relative(sourceCanon, foundPy)))
       : "python3";
@@ -1098,70 +1430,70 @@ function resolveProbeRunnerCommand(params: {
     };
   }
 
-  // JS / TS / JSX / TSX
-  let pkgJson: Record<string, any> | undefined;
-  try {
-    const p = join(pkgRoot, "package.json");
-    if (existsSync(p)) pkgJson = JSON.parse(readFileSync(p, "utf8"));
-  } catch {}
-  const allDeps = { ...(pkgJson?.dependencies ?? {}), ...(pkgJson?.devDependencies ?? {}) };
-  const testScript = typeof pkgJson?.scripts?.test === "string" ? pkgJson.scripts.test : "";
-  const vpBinCandidates = [
-    join(pkgRoot, "node_modules", ".bin", "vp"),
-    join(sourceCanon, "node_modules", ".bin", "vp"),
-  ];
-  const foundVp = vpBinCandidates.find(p => existsSync(p));
-  const hasVpTestConfig = Boolean(allDeps["vite-plus"]) || /\bvp\s+test\b/.test(testScript) || hasViteConfigWithTestBlock(pkgRoot);
-  if (
-    runnerHint === "vp"
-    || (
-      runnerHint !== "node"
-      && runnerHint !== "jest"
-      && runnerHint !== "vitest"
-      && foundVp
-      && (hasVpTestConfig || /\.(?:tsx|jsx)$/.test(probeRelInPkg) || /\bfrom\s+["'](?:vitest|vite-plus\/test)["']|\bvi\.fn\b|\bexpect\s*\(/.test(params.code))
-    )
-  ) {
-    const binInWorld = foundVp
-      ? probeShellQuote(join(worldReal, relative(sourceCanon, foundVp)))
-      : "vp";
+  // JS / TS / JSX / TSX — universal package runner resolution
+  const resolved = resolvePackageTestRunner(pkgRoot, { workspaceRoot: sourceCanon, lang, runnerHint });
+  const mapBinToWorld = (absBin: string | undefined, fallbackName: string): string => {
+    if (!absBin) return fallbackName;
+    const relFromSource = relative(sourceCanon, absBin);
+    if (relFromSource && !relFromSource.startsWith("..")) {
+      return probeShellQuote(join(worldReal, relFromSource));
+    }
+    return probeShellQuote(absBin);
+  };
+  const envStr = resolved.envPrefix.length > 0 ? `${resolved.envPrefix.join(" ")} ` : "";
+
+  if (resolved.runner === "vitest") {
+    const binInWorld = mapBinToWorld(resolved.binPath, "vitest");
+    const extraFlags = resolved.subcommandArgs.filter(a => a !== "run");
+    const extraStr = extraFlags.length > 0 ? ` ${extraFlags.map(probeShellQuote).join(" ")}` : "";
     return {
-      runner: "vp",
+      runner: "vitest",
       subCwd,
-      command: `${binInWorld} test run ${probeShellQuote(probeRelInPkg)}`,
+      command: `${envStr}${binInWorld} run ${probeShellQuote(probeRelInPkg)} --no-file-parallelism --pool=forks --bail=1 --reporter=verbose${extraStr}`,
     };
   }
-  const hasVitestConfig = ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"]
-    .some(f => existsSync(join(pkgRoot, f)));
-  const vitestBinCandidates = [
-    join(pkgRoot, "node_modules", ".bin", "vitest"),
-    join(sourceCanon, "node_modules", ".bin", "vitest"),
-  ];
-  const foundVitest = vitestBinCandidates.find(p => existsSync(p));
-  if (runnerHint === "vitest" || (runnerHint !== "node" && runnerHint !== "jest" && foundVitest && (hasVitestConfig || Boolean(allDeps.vitest) || /\bvitest\b/.test(testScript) || /\.(?:tsx|jsx)$/.test(probeRelInPkg)))) {
-    const binInWorld = foundVitest
-      ? probeShellQuote(join(worldReal, relative(sourceCanon, foundVitest)))
-      : "vitest";
+
+  if (resolved.runner === "jest") {
+    const binInWorld = mapBinToWorld(resolved.binPath, "jest");
+    const extraFlags = resolved.subcommandArgs.filter(a => a !== "--runInBand" && a !== "--runTestsByPath");
+    const extraStr = extraFlags.length > 0 ? ` ${extraFlags.map(probeShellQuote).join(" ")}` : "";
+    return {
+      runner: "jest",
+      subCwd,
+      command: `${envStr}${binInWorld} --runInBand --cacheDirectory=${probeShellQuote(join(cacheRoot, "jest"))} --runTestsByPath ${probeShellQuote(probeRelInPkg)}${extraStr}`,
+    };
+  }
+
+  if (resolved.source === "package_script" && resolved.binPath && resolved.runner !== "node:test" && resolved.runner !== "node") {
+    const binInWorld = mapBinToWorld(resolved.binPath, resolved.binName ?? resolved.runner);
+    const subArgs = resolved.subcommandArgs.map(probeShellQuote).join(" ");
+    return {
+      runner: resolved.runner,
+      subCwd,
+      command: `${envStr}${binInWorld}${subArgs ? ` ${subArgs}` : ""} ${probeShellQuote(probeRelInPkg)}`,
+    };
+  }
+
+  if (resolved.source === "local_bin" && resolved.binPath) {
+    const binInWorld = mapBinToWorld(resolved.binPath, resolved.binName ?? resolved.runner);
+    const subArgs = resolved.subcommandArgs.map(probeShellQuote).join(" ");
+    return {
+      runner: resolved.runner,
+      subCwd,
+      command: `${envStr}${binInWorld}${subArgs ? ` ${subArgs}` : ""} ${probeShellQuote(probeRelInPkg)}`,
+    };
+  }
+
+  // Also fall back to local vitest on .tsx/.jsx probes when vitest binary is installed
+  const foundVitest = runnerHint !== "node" && runnerHint !== "jest" && /\.(?:tsx|jsx)$/.test(probeRelInPkg)
+    ? findLocalNodeBin(pkgRoot, "vitest", sourceCanon)
+    : undefined;
+  if (foundVitest) {
+    const binInWorld = mapBinToWorld(foundVitest, "vitest");
     return {
       runner: "vitest",
       subCwd,
       command: `${binInWorld} run ${probeShellQuote(probeRelInPkg)} --no-file-parallelism --pool=forks --bail=1 --reporter=verbose`,
-    };
-  }
-
-  const jestBinCandidates = [
-    join(pkgRoot, "node_modules", ".bin", "jest"),
-    join(sourceCanon, "node_modules", ".bin", "jest"),
-  ];
-  const foundJest = jestBinCandidates.find(p => existsSync(p));
-  if (runnerHint === "jest" || (runnerHint !== "node" && foundJest && (Boolean(allDeps.jest) || /\bjest\b/.test(testScript)))) {
-    const binInWorld = foundJest
-      ? probeShellQuote(join(worldReal, relative(sourceCanon, foundJest)))
-      : "jest";
-    return {
-      runner: "jest",
-      subCwd,
-      command: `${binInWorld} --runInBand --cacheDirectory=${probeShellQuote(join(cacheRoot, "jest"))} --runTestsByPath ${probeShellQuote(probeRelInPkg)}`,
     };
   }
 
@@ -1173,6 +1505,31 @@ function resolveProbeRunnerCommand(params: {
     subCwd,
     command: `node --no-warnings --experimental-transform-types${loaderArg} --test ${probeShellQuote(probeRelInPkg)}`,
   };
+}
+
+async function resolveGitHeadSha(canonRoot: string): Promise<string | undefined> {
+  const dirs = resolveGitDirFast(canonRoot);
+  if (dirs) {
+    try {
+      const headRaw = readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim();
+      if (headRaw && !headRaw.startsWith("ref:") && /^[0-9a-f]{7,40}$/i.test(headRaw)) return headRaw;
+      if (headRaw.startsWith("ref:")) {
+        const refName = headRaw.slice(4).trim();
+        const loose = join(dirs.commonDir, refName);
+        if (existsSync(loose)) {
+          const sha = readFileSync(loose, "utf8").trim();
+          if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha;
+        }
+      }
+    } catch {}
+  }
+  try {
+    const { stdout } = await execFileP("git", ["rev-parse", "HEAD"], { cwd: canonRoot, timeout: 1_500, maxBuffer: 64 * 1024 });
+    const sha = String(stdout ?? "").trim();
+    return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1230,14 +1587,20 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
 
   const wantBaseDiff = options.baseDiff === true && modifiedTracked.length > 0;
   const headFiles: Record<string, string | null> = { [probeRelInWorld]: code };
+  const restoredHeadFiles: string[] = [];
+  const headShaPromise = options.baseDiff === true ? resolveGitHeadSha(sourceCanon) : Promise.resolve(undefined);
   if (wantBaseDiff) {
     const headPairs = await Promise.all(
       modifiedTracked.slice(0, 24).map(async rel => [rel, await readGitHeadFileBytes(sourceCanon, rel)] as const),
     );
     for (const [rel, content] of headPairs) {
-      if (content !== undefined) headFiles[rel] = content;
+      if (content !== undefined) {
+        headFiles[rel] = content;
+        restoredHeadFiles.push(rel);
+      }
     }
   }
+  restoredHeadFiles.sort();
 
   let wtWorldId: string | undefined;
   let headWorldId: string | undefined;
@@ -1358,6 +1721,16 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
     }
 
     const elapsedMs = Number((performance.now() - started).toFixed(2));
+    const headSha = await headShaPromise;
+    const headEquivalence: HeadEquivalenceReceipt | undefined = head && headSha
+      ? {
+          headSha,
+          verifiedFiles: restoredHeadFiles,
+          headExitCode: head.exitCode,
+          worktreeExitCode: worktree.exitCode,
+          matchesFailure: Boolean(!head.passed && !worktree.passed && head.exitCode !== null && worktree.exitCode !== null),
+        }
+      : undefined;
     const summaryParts = [
       `[world.probeTest · ${wtPlan.runner} · ${elapsedMs.toFixed(0)}ms]`,
       head
@@ -1376,11 +1749,168 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
       subCwd: wtPlan.subCwd,
       worktree,
       ...(head ? { head } : {}),
+      ...(headEquivalence ? { headEquivalence } : {}),
       ...(discriminating !== undefined ? { discriminating } : {}),
       verdict,
       ...(warning ? { warning } : {}),
       elapsedMs,
       text: summaryParts.join("\n"),
+    };
+  } finally {
+    if (wtWorldId) cleanupWorld(wtWorldId);
+    if (headWorldId) cleanupWorld(headWorldId);
+  }
+}
+
+export interface BaselineComparisonOptions {
+  cwd: string;
+  command?: string;
+  near?: string;
+  runner?: string;
+  timeoutMs?: number;
+  sessionId?: string;
+  signal?: AbortSignal;
+}
+
+export interface BaselineComparisonResult {
+  ok: boolean;
+  status: "passed" | "failed" | "error";
+  command?: string;
+  runner?: string;
+  subCwd?: string;
+  worktree?: WorldProbeTestRun;
+  head?: WorldProbeTestRun;
+  headEquivalence?: HeadEquivalenceReceipt;
+  elapsedMs: number;
+  text: string;
+  error?: string;
+}
+
+/**
+ * Run a command or resolved package test runner against both current worktree and clean `HEAD`
+ * in parallel CoW worlds, returning a typed `headEquivalence` receipt (`headSha`, `verifiedFiles`,
+ * `headExitCode`, `worktreeExitCode`, `matchesFailure`).
+ */
+export async function runBaselineComparison(options: BaselineComparisonOptions): Promise<BaselineComparisonResult> {
+  const started = performance.now();
+  const rawCwd = resolve(options.cwd);
+  const sourceCanon = existsSync(rawCwd) ? canonicalExistingPath(rawCwd) : rawCwd;
+  const timeoutMs = Math.max(
+    1_000,
+    Math.min(MAX_WORLD_RUN_TIMEOUT_MS, typeof options.timeoutMs === "number" ? Math.trunc(options.timeoutMs) : 15_000),
+  );
+
+  const [headSha, modifiedTracked] = await Promise.all([
+    resolveGitHeadSha(sourceCanon),
+    collectGitModifiedTrackedFiles(sourceCanon),
+  ]);
+  if (!headSha) {
+    const elapsedMs = Number((performance.now() - started).toFixed(2));
+    const err = "runBaselineComparison requires a git repository with a valid HEAD commit.";
+    return { ok: false, status: "error", elapsedMs, text: `[world.baseline] ${err}`, error: err };
+  }
+
+  const nearAbs = options.near ? resolve(sourceCanon, options.near) : sourceCanon;
+  const nearDirAbs = resolveNearestExistingNearDir(nearAbs, sourceCanon);
+  const pkgRoot = detectProbePackageRoot(nearDirAbs, sourceCanon);
+  const subCwd = relative(sourceCanon, pkgRoot).replace(/\\/g, "/");
+  const resolvedRunner = resolvePackageTestRunner(pkgRoot, {
+    workspaceRoot: sourceCanon,
+    runnerHint: options.runner,
+    command: options.command,
+  });
+
+  const headFiles: Record<string, string | null> = {};
+  const verifiedFiles: string[] = [];
+  if (modifiedTracked.length > 0) {
+    const headPairs = await Promise.all(
+      modifiedTracked.slice(0, 64).map(async rel => [rel, await readGitHeadFileBytes(sourceCanon, rel)] as const),
+    );
+    for (const [rel, content] of headPairs) {
+      if (content !== undefined) {
+        headFiles[rel] = content;
+        verifiedFiles.push(rel);
+      }
+    }
+  }
+  verifiedFiles.sort();
+
+  let wtWorldId: string | undefined;
+  let headWorldId: string | undefined;
+  try {
+    const [wtFork, headFork] = await Promise.all([
+      forkWorld({ cwd: sourceCanon, sessionId: options.sessionId ?? "baseline-wt", signal: options.signal }),
+      forkWorld({ cwd: sourceCanon, sessionId: options.sessionId ?? "baseline-head", files: headFiles, signal: options.signal }),
+    ]);
+    if (!wtFork.ok || !wtFork.world || !headFork.ok || !headFork.world) {
+      const elapsedMs = Number((performance.now() - started).toFixed(2));
+      const err = wtFork.error ?? headFork.error ?? "Failed to fork baseline comparison worlds.";
+      return { ok: false, status: "error", elapsedMs, text: `[world.baseline] ${err}`, error: err };
+    }
+    wtWorldId = wtFork.world.id;
+    headWorldId = headFork.world.id;
+
+    const remapWorldCmd = (worldReal: string): string => {
+      if (options.command) return options.command.trim();
+      if (resolvedRunner.binPath) {
+        const rel = relative(sourceCanon, resolvedRunner.binPath);
+        if (rel && !rel.startsWith("..")) {
+          const worldBin = probeShellQuote(join(worldReal, rel));
+          const envStr = resolvedRunner.envPrefix.length > 0 ? `${resolvedRunner.envPrefix.join(" ")} ` : "";
+          const subStr = resolvedRunner.subcommandArgs.length > 0 ? ` ${resolvedRunner.subcommandArgs.map(probeShellQuote).join(" ")}` : "";
+          return `${envStr}${worldBin}${subStr}`;
+        }
+      }
+      return resolvedRunner.command;
+    };
+
+    const wtCmd = remapWorldCmd(wtFork.world.worldPath);
+    const headCmd = remapWorldCmd(headFork.world.worldPath);
+    const [wtRaw, headRaw] = await Promise.all([
+      runInWorld({ worldId: wtWorldId, command: wtCmd, ...(subCwd ? { subCwd } : {}), timeoutMs, signal: options.signal }),
+      runInWorld({ worldId: headWorldId, command: headCmd, ...(subCwd ? { subCwd } : {}), timeoutMs, signal: options.signal }),
+    ]);
+
+    const trimOut = (s: string) => (s.length > 2_500 ? `${s.slice(0, 2_500)}\n…[truncated]` : s);
+    const worktree: WorldProbeTestRun = {
+      ok: wtRaw.ok,
+      passed: wtRaw.exitCode === 0 && !wtRaw.timedOut,
+      exitCode: wtRaw.exitCode,
+      timedOut: wtRaw.timedOut,
+      elapsedMs: wtRaw.elapsedMs,
+      output: trimOut(wtRaw.output),
+    };
+    const head: WorldProbeTestRun = {
+      ok: headRaw.ok,
+      passed: headRaw.exitCode === 0 && !headRaw.timedOut,
+      exitCode: headRaw.exitCode,
+      timedOut: headRaw.timedOut,
+      elapsedMs: headRaw.elapsedMs,
+      output: trimOut(headRaw.output),
+    };
+    const headEquivalence: HeadEquivalenceReceipt = {
+      headSha,
+      verifiedFiles,
+      headExitCode: head.exitCode,
+      worktreeExitCode: worktree.exitCode,
+      matchesFailure: Boolean(!head.passed && !worktree.passed && head.exitCode !== null && worktree.exitCode !== null),
+    };
+    const elapsedMs = Number((performance.now() - started).toFixed(2));
+    const text = [
+      `[world.baseline · ${resolvedRunner.runner} · ${headSha.slice(0, 8)} · ${elapsedMs.toFixed(0)}ms]`,
+      `HEAD: ${head.passed ? "PASS" : "FAIL"} (${head.exitCode}) -> WORKTREE: ${worktree.passed ? "PASS" : "FAIL"} (${worktree.exitCode}) · matchesFailure=${headEquivalence.matchesFailure}`,
+    ].join("\n");
+    return {
+      ok: worktree.passed,
+      status: worktree.passed ? "passed" : "failed",
+      command: wtCmd,
+      runner: resolvedRunner.runner,
+      subCwd,
+      worktree,
+      head,
+      headEquivalence,
+      elapsedMs,
+      text,
     };
   } finally {
     if (wtWorldId) cleanupWorld(wtWorldId);

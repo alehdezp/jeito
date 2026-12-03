@@ -18,10 +18,12 @@ import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { recordSessionMutationForTelemetry } from "../core/unread-dependents.ts";
 import { evaluateDiffAttackSurfaceReceipt } from "../core/seam-digest.ts";
+import { tryClaimInlineBonusCue } from "../core/hook-arbiter-client.ts";
+import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 export const writeParams = S.object({
   path: S.string("Where to create; parent directories are made as needed. If the file exists, write refuses unless overwrite:true."),
-  content: S.string("The complete file, written exactly as given."),
+  content: S.string("The complete file, written exactly as given (also supports zero-copy `content: \"{{@sa:slug}}\"` or `fromFrame` frame transfer)."),
   overwrite: S.boolean("Required, exactly true, to replace an existing file. Omit to create."),
   cwd: S.string("Optional working directory (absolute or relative to session cwd) for resolving relative path."),
 }, ["path", "content"]);
@@ -31,13 +33,13 @@ export function registerWriteTool(pi: ExtensionAPI): void {
     name: "write",
     label: "write",
     renderShell: "self",
-    description: "Create a new file, or replace one whole file on purpose — the counterpart to edit, which changes files in place. Use write only for a new file or a deliberate full rewrite; use edit for targeted changes to already observed source. Example: write({path:'src/new.ts', content:'the whole file'}). Returned hashes describe the final bytes.",
+    description: "Create a new file, or replace one whole file on purpose — the counterpart to edit, which changes files in place. Use write only for a new file or a deliberate full rewrite; use edit for targeted changes to already observed source. Supports zero-copy `content: \"{{@sa:slug}}\"` and `fromFrame` transfer. Example: write({path:'src/new.ts', content:'the whole file'}). Returned hashes describe the final bytes.",
     parameters: writeParams,
     outputSchema: WRITE_OUTPUT_SCHEMA as any,
     renderCall: renderWriteCall,
     renderResult: renderWriteResult,
     prepareArguments(args: unknown) { return normalizeWriteArgs(args) as any; },
-    async execute(_toolCallId, rawParams: any, signal, _onUpdate, ctx) {
+    async execute(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
       const params: any = normalizeWriteArgs(rawParams);
       let effectiveCwd = ctx.cwd;
       try {
@@ -88,6 +90,20 @@ export function registerWriteTool(pi: ExtensionAPI): void {
         for (const file of result.details.files) file.confirmation.refresh = "unconfirmed";
       }
       if (result.details.files.some(file => file.effect === "landed")) {
+        const writeSessionId = resolveSeenSessionId(ctx);
+        const writeCallId = toolCallId || `write-${Date.now()}`;
+        try {
+          const primed = primeSubfolderConventions({
+            sessionId: writeSessionId,
+            cwd: effectiveCwd,
+            targetPath: resolve(effectiveCwd, params.path),
+          });
+          if (primed && tryClaimInlineBonusCue({ kind: "subfolder_conventions", sessionId: writeSessionId, toolCallId: writeCallId, priority: 80 })) {
+            result.text = `${result.text}\n\n${primed.text}`;
+          }
+        } catch {
+          // Best-effort subfolder convention auto-prime never blocks or fails write.
+        }
         try {
           const landed = result.details.files.find(file => file.effect === "landed");
           const receipt = evaluateDiffAttackSurfaceReceipt({
@@ -98,8 +114,9 @@ export function registerWriteTool(pi: ExtensionAPI): void {
               ...(landed?.hash ? { contentHash: landed.hash } : {}),
             }],
             editedPaths: [params.path],
+            mode: "inline_edit",
           });
-          if (receipt) {
+          if (receipt && tryClaimInlineBonusCue({ kind: "write_attack_surface", sessionId: writeSessionId, toolCallId: writeCallId, priority: 30 })) {
             result.text = `${result.text}\n${receipt.text}`;
           }
         } catch {

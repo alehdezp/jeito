@@ -64,6 +64,8 @@ import {
   runInWorld,
   shootoutWorlds,
   probeTestInWorld,
+  resolvePackageTestRunner,
+  runBaselineComparison,
   type WorldPlanInput,
 } from "./src/core/world-engine.ts";
 import { runTrimDiff } from "./src/core/trim-diff.ts";
@@ -1368,6 +1370,37 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
       nodeLoaderUrl: typeof rawObj.nodeLoaderUrl === "string" ? rawObj.nodeLoaderUrl : undefined,
       sessionId: typeof rawObj.sessionId === "string" ? rawObj.sessionId : resolveSeenSessionId(ctx),
       signal,
+    });
+  });
+  bridge.set("world.baseline", async (args: any, ctx: any, signal?: AbortSignal) => {
+    const rawObj = typeof args === "string"
+      ? { command: args }
+      : args && typeof args === "object" && !Array.isArray(args)
+        ? args
+        : {};
+    const cwd = typeof rawObj.cwd === "string" ? rawObj.cwd : (ctx?.cwd ?? process.cwd());
+    return runBaselineComparison({
+      cwd,
+      command: typeof rawObj.command === "string" ? rawObj.command : undefined,
+      near: typeof rawObj.near === "string" ? rawObj.near : undefined,
+      runner: typeof rawObj.runner === "string" ? rawObj.runner : undefined,
+      timeoutMs: typeof rawObj.timeoutMs === "number" ? rawObj.timeoutMs : undefined,
+      sessionId: typeof rawObj.sessionId === "string" ? rawObj.sessionId : resolveSeenSessionId(ctx),
+      signal,
+    });
+  });
+  bridge.set("world.resolveTestRunner", async (args: any, ctx: any) => {
+    const rawObj = typeof args === "string"
+      ? { pkgRoot: args }
+      : args && typeof args === "object" && !Array.isArray(args)
+        ? args
+        : {};
+    const pkgRoot = typeof rawObj.pkgRoot === "string" ? rawObj.pkgRoot : (typeof rawObj.cwd === "string" ? rawObj.cwd : (ctx?.cwd ?? process.cwd()));
+    return resolvePackageTestRunner(pkgRoot, {
+      workspaceRoot: typeof rawObj.workspaceRoot === "string" ? rawObj.workspaceRoot : undefined,
+      lang: typeof rawObj.lang === "string" ? rawObj.lang as any : undefined,
+      runnerHint: typeof rawObj.runner === "string" ? rawObj.runner : undefined,
+      command: typeof rawObj.command === "string" ? rawObj.command : undefined,
     });
   });
   bridge.set("world.trim", async (args: any, ctx: any, signal?: AbortSignal) => {

@@ -1029,7 +1029,7 @@ export function registerWebFetch(pi: ExtensionAPI, registry: AdapterRegistry): v
   const answers = createLlmAnswerJobManager(pi);
   pi.registerTool({
     name: "web_fetch", label: "websift Fetch",
-    description: "Read the URLs you already have — markdown with a greppable `Cache: .cache/web/...` path (GitHub repo URLs clone/reuse `~/.pi/github-repos/<owner>/<repo>` locally; JSON/YAML endpoints retain lossless cached files under `.cache/web/`). Use when you have URLs; for discovery use `web_search`, for library docs use `context7`. `page` is cache-first (cache hit — download to refresh), `download` refreshes (repo clone reused this session); `map` lists links, `crawl` copies a section, `llm_answer` generates a lossy page-bound answer. Example: `web_fetch({urls: 'https://example.com/docs', query_terms: 'auth refresh'})` → headings + read ranges; batch up to 10, one failure never blocks the rest.",
+    description: "Read the URLs you already have — markdown with a greppable `Cache: .cache/web/...` path (GitHub repo URLs clone/reuse `~/.pi/github-repos/<owner>/<repo>` locally; JSON/YAML endpoints retain lossless cached files under `.cache/web/`). Use when you have URLs; for discovery use `web_search`, for library docs use `context7`. `page` is cache-first (cache hit — download to refresh), `download` refreshes (repo clone reused this session); `map` lists links, `crawl` copies a section, `llm_answer` generates a lossy page-bound answer. Example: `web_fetch({urls: 'https://example.com/docs', focus: 'auth refresh'})` → ranked headings + exact read ranges; batch up to 10, one failure never blocks the rest.",
     parameters,
     outputSchema: FETCH_OUTPUT_SCHEMA,
     renderShell: "self" as const,

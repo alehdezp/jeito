@@ -75,7 +75,7 @@ export function registerDocsSearchTool(
     renderShell: "self",
     renderCall: renderDocsSearchCall as any,
     renderResult: renderDocsSearchResult as any,
-    description: "Search documentation, ADRs, notes, and transcripts by meaning or topic across Markdown (.md/.mdx), plain-text notes (.txt), and .cache/web/ — returning 3–4 line inline excerpts, exact L<start>..L<end> line ranges, and verbatim selector strings. Example: docs_search({query:'tool operating reference grep parameters', scope:'extensions/codeweave-pi'}). Next step is read({path:\"<read_selector>\"}) — use the hit's read_selector verbatim, e.g. read({path:\"docs/harness-doctrine.md::navigation-harness-doctrine/evidence-capabilities-not-routes#2\"}) or line range read({path:\"notes/call.txt:1..48\"}).",
+    description: "Search documentation, ADRs, notes, and transcripts by meaning or topic across Markdown (.md/.mdx), plain-text notes (.txt), and .cache/web/ — returning 3–4 line inline excerpts, exact L<start>..L<end> line ranges, and verbatim selector strings. Supports batch `queries[]`, `glob: \"!catalog/**\"`, and `view: 'claims'` (active vs superseded ledger); returns transitive supersession metadata (`closureComplete`, `supersededBy`, `corpus.exhaustiveLiteralZero`). Example: docs_search({queries:['RFC-204','SLA'], glob:'!catalog/**', view:'claims'}). Next step is read({path:\"<read_selector>\"}) — use the hit's read_selector verbatim, e.g. read({path:\"docs/harness-doctrine.md::navigation-harness-doctrine/evidence-capabilities-not-routes#2\"}) or line range read({path:\"notes/call.txt:1..48\"}).",
     promptGuidelines: ["Each hit's read_selector is verbatim read input — e.g. read({path:\"docs/harness-doctrine.md::navigation-harness-doctrine/evidence-capabilities-not-routes#2\"}) or line range read({path:\"notes/call.txt:1..48\"}) — copy it, don't rebuild the slug."],
     parameters: docsSearchParams,
     outputSchema: DOCS_SEARCH_OUTPUT_SCHEMA as any,
@@ -394,6 +394,28 @@ export function registerDocsSearchTool(
       const conflictAlertLines = ambientConflicts.map(
         c => `[CONFLICT] ${c.reason}: ${c.claimA.readSelector} vs ${c.claimB.readSelector}`,
       );
+      const seededWinnerReceipts: string[] = [];
+      const seededWinnerCanon = new Set<string>();
+      for (const supWinner of supersededByPath.values()) {
+        if (seededWinnerReceipts.length >= 4) break;
+        const absCandidates = [resolve(canonicalCwd, supWinner), resolve(canonicalDocsRoot, supWinner)];
+        const absWinner = absCandidates.find(c => existsSync(c));
+        if (!absWinner) continue;
+        try {
+          const st = statSync(absWinner);
+          if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+          const canonWinner = canonicalExistingPath(absWinner);
+          if (seededWinnerCanon.has(canonWinner)) continue;
+          seededWinnerCanon.add(canonWinner);
+          const rawWinner = readFileSync(canonWinner, "utf8");
+          const normWinner = normalizeToLF(stripBom(rawWinner).text);
+          const lineCount = splitLogicalLines(normWinner).lines.length;
+          const snap = snapshots.record(canonWinner, normWinner, lineCount > 0 ? Array.from({ length: Math.min(lineCount, 40) }, (_, i) => i + 1) : []);
+          const dispWinner = relative(canonicalCwd, canonWinner).replace(/\\/g, "/") || supWinner;
+          seededWinnerReceipts.push(`${dispWinner}#${snap.tag}`);
+        } catch {}
+      }
+      const closureHeaderLine = `[Closure: complete=${vaultAnalysis.closureComplete} · superseded=${supersededByStatusPaths.size}${seededWinnerReceipts.length > 0 ? ` · winners seeded: ${seededWinnerReceipts.join(", ")}` : ""}${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}]`;
       const formatFrontmatterHeaderBadge = (fm: DocFrontmatterSummary | undefined): string => {
         if (!fm) return "";
         const parts: string[] = [];
@@ -453,6 +475,7 @@ export function registerDocsSearchTool(
         const snippetsOmitted = initialSnippetCount - items.filter((item: any) => item.snippet).length;
         return [
           `Docs search: ${queryLabel(query)} · ${modeLine}`,
+          closureHeaderLine,
           `Coverage: ${items.length}/${filtered.length} (candidates=${searched.candidate_window?.returned ?? searched.results?.length ?? 0}/${searched.candidate_window?.limit ?? 40}${searched.candidate_window?.saturated ? " lower-bound" : ""}) · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""} · privacy=${searched.privacy ?? "unknown"} · ${latency}`,
           `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${vaultAnalysis.corpus.nonDocFilesInScope.total > 0 ? ` · nonDocFiles=${vaultAnalysis.corpus.nonDocFilesInScope.total}${vaultAnalysis.corpus.nonDocFilesInScope.examples.length > 0 ? ` (${vaultAnalysis.corpus.nonDocFilesInScope.examples.slice(0, 3).join(", ")})` : ""}` : " · non-doc configs: 0"} · missing cited paths: ${vaultAnalysis.citedPathsMissing.length}/${vaultAnalysis.citedPathsChecked} checked${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count} (${vaultAnalysis.corpus.hiddenDocsSkipped.examples.slice(0, 3).join(", ")})` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}`,
           ...(vaultAnalysis.citedPathsMissing.length > 0 ? [`[CITED_PATHS_MISSING] ${vaultAnalysis.citedPathsMissing.slice(0, 5).join(", ")}${vaultAnalysis.citedPathsMissing.length > 5 ? ` (+${vaultAnalysis.citedPathsMissing.length - 5} more)` : ""}`] : []),

@@ -2,6 +2,7 @@
 // Freshness defaults to "all" so canonical sources older than 30 days are never silently dropped.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import pLimit from "p-limit";
 import { renderWebSearchCall, renderWebSearchResult } from "../ui/tui-render.ts";
 import { isValidCalendarDate } from "../adapters/xsearch.ts";
 import { loadConfig } from "../config.ts";
@@ -46,6 +47,7 @@ export interface WebSearchAdapters {
 
 const parameters = Type.Object({
   query: Type.Optional(Type.String({ minLength: 1, maxLength: 2000, description: "Terms that discriminate the unresolved question: a mechanism, identity, error string, or version. On lane:'web', TinyFish supports site:<domain> and -site:<domain> in the query. No regex support." })),
+  queries: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { minItems: 1, maxItems: 4, description: "Optional batch of 2–4 independent queries executed concurrently (bounded concurrency) on the same lane with URL deduplication." })),
   lane: Type.Optional(Type.Union(LANES.map((value) => Type.Literal(value)), { description: "Search lane: web (default, TinyFish general web) · semantic (Exa neural/hybrid/keyword + category/domain/date filters; alias: exa) · x (first-hand X/Twitter posts via xAI x_search; aliases: social, twitter) · tavily (alternative general/regional web lane). Single explicit dispatch with no hidden cross-provider fallback." })),
   freshness: Type.Optional(Type.Union(FRESHNESS_VALUES.map((value) => Type.Literal(value)), { description: "Relative freshness window: hour · day · week · month (30 days) · year (365 days) · all (default, no relative filter). TinyFish receives recency_minutes; semantic maps relative freshness to publishedWithinDays when fromDate/toDate are omitted. Check source dates and versions." })),
   country: Type.Optional(Type.String({ minLength: 1, description: "Region hint: two-letter ISO country code (us, gb, in…) for lane:'web' (TinyFish location), or full country name (e.g. 'india') for lane:'tavily'." })),
@@ -64,6 +66,7 @@ const parameters = Type.Object({
 
 type Params = {
   query?: string;
+  queries?: string[];
   lane?: SearchLane;
   freshness?: (typeof FRESHNESS_VALUES)[number];
   country?: string;
@@ -108,13 +111,13 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
   pi.registerTool({
     name: "web_search",
     label: "websift Search",
-    description: "Discover public web, semantic (Exa), X/Twitter, or Tavily leads in one explicit dispatch with no hidden retry or provider fallback. Default lane:'web' (TinyFish) with freshness:'all' (no hidden 30-day cutoff). Use lane:'semantic' for category/domain/neural probes, lane:'x' for first-hand X posts/chronology, and lane:'tavily' for regional/alternative general leads. Read decisive sources with `web_fetch`; use `context7` for library docs, `web_lookup` for skill/package catalogs, and `web_answer` for provisional orientation. Search snippets are leads, not verified claims.",
+    description: "Discover public web, semantic (Exa), X/Twitter, or Tavily leads in one explicit dispatch with no hidden retry or provider fallback. Default lane:'web' (TinyFish) with freshness:'all' (no hidden 30-day cutoff). Supports native parallel `queries` (up to 4 concurrent queries with URL dedupe). Use lane:'semantic' for category/domain/neural probes, lane:'x' for first-hand X posts/chronology, and lane:'tavily' for regional/alternative general leads. Example: web_search({ query: 'tokio spawn_blocking', lane: 'web' }) or web_search({ queries: ['query A', 'query B'] }). Read decisive sources with `web_fetch`; use `context7` for library docs, `web_lookup` for skill/package catalogs, and `web_answer` for provisional orientation. Search snippets are leads, not verified claims.",
     parameters,
     outputSchema: SEARCH_OUTPUT_SCHEMA,
     renderShell: "self",
     renderCall: renderWebSearchCall as any,
     renderResult: renderWebSearchResult as any,
-    promptSnippet: "Discover web, semantic (Exa), X, or Tavily leads via web_search({query, lane?}). Prefer context7 for unresolved library APIs and web_lookup for Pi extensions or agent skills.",
+    promptSnippet: "Discover web, semantic (Exa), X, or Tavily leads via web_search({query, lane?}) or parallel web_search({queries:[...], lane?}). Prefer context7 for unresolved library APIs and web_lookup for Pi extensions or agent skills.",
     promptGuidelines: ["For unresolved third-party library APIs, prefer context7 with the project's version; if inactive, request it through the available tools control before broad searching. For a new Pi extension or agent-skill capability, check web_lookup for existing ecosystem candidates before designing a custom solution. Choose the lane that matches the evidence gap: web (default, freshness:'all'), semantic (Exa category/domain/neural), x (first-hand X posts with handles/dates), or tavily (regional/alternative general index). Inspect the applied filters and result quality, then read decisive sources with web_fetch. Zero results do not prove absence: diagnose vocabulary, source constraints, and time bounds before the next call."],
     prepareArguments(args: unknown) { return normalizeWebSearchArgs(args) as Params; },
     async execute(_toolCallId: string, rawParams: Params, signal: AbortSignal | undefined): Promise<{ content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown; isError?: boolean }> {
@@ -137,9 +140,21 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
           lane = params.lane;
         }
         provider = LANE_PROVIDER[lane];
-        query = params.query?.trim() ?? "";
-        if (!query || query.length > 2000) {
-          throw new ProviderError("invalid_input", "Query must contain 1–2000 characters — provide query e.g. {query: 'tokio spawn_blocking'}");
+        const batchQueries = Array.isArray(params.queries) && params.queries.length >= 2
+          ? params.queries.map(q => String(q ?? "").trim()).filter(Boolean).slice(0, 4)
+          : [];
+        if (batchQueries.length >= 2) {
+          for (const q of batchQueries) {
+            if (!q || q.length > 2000) {
+              throw new ProviderError("invalid_input", "Each query in queries[] must contain 1–2000 characters.");
+            }
+          }
+          query = batchQueries.join(" | ");
+        } else {
+          query = params.query?.trim() ?? "";
+          if (!query || query.length > 2000) {
+            throw new ProviderError("invalid_input", "Query must contain 1–2000 characters — provide query e.g. {query: 'tokio spawn_blocking'}");
+          }
         }
         if (params.freshness !== undefined && !FRESHNESS_VALUES.includes(params.freshness)) {
           throw new ProviderError("invalid_input", `freshness must be one of: ${FRESHNESS_VALUES.join(", ")}.`);
@@ -149,55 +164,117 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
         }
 
         const freshness = params.freshness ?? "all";
-        let intent: SearchIntent;
-        if (lane === "web") {
-          const recencyMinutes = FRESHNESS_MINUTES[freshness];
-          intent = {
-            operation: "search", query, kind: "general", depth: "standard", strategy: "single",
-            provider: "tinyfish", fallbackOnExplicit: false, count: 10,
-            tinyfish: { country: params.country, recencyMinutes },
-          };
-        } else if (lane === "semantic") {
-          validateDates(params.fromDate, params.toDate, "Exa");
-          const isEntityCategory = ["company", "people"].includes(params.category ?? "");
-          const publishedWithinDays = !params.fromDate && !params.toDate && params.freshness && params.freshness !== "all" && !isEntityCategory
-            ? FRESHNESS_DAYS[params.freshness]
-            : undefined;
-          if (isEntityCategory && (params.fromDate !== undefined || params.toDate !== undefined || Boolean(params.excludeDomains?.length))) {
-            throw new ProviderError("invalid_input", "Exa category company/people cannot combine with date bounds or excludeDomains; remove the incompatible filters or choose another category");
+        const buildIntentForQuery = (singleQuery: string): SearchIntent => {
+          if (lane === "web") {
+            const recencyMinutes = FRESHNESS_MINUTES[freshness];
+            return {
+              operation: "search", query: singleQuery, kind: "general", depth: "standard", strategy: "single",
+              provider: "tinyfish", fallbackOnExplicit: false, count: 10,
+              tinyfish: { country: params.country, recencyMinutes },
+            };
           }
-          intent = {
-            operation: "search", query, kind: "general", depth: "standard", strategy: "single",
-            provider: "exa", fallbackOnExplicit: false, count: params.count ?? 10,
-            ...(params.fromDate || params.toDate ? { recency: { from: params.fromDate, to: params.toDate } } : {}),
-            ...(params.includeDomains?.length || params.excludeDomains?.length ? { domains: { include: params.includeDomains, exclude: params.excludeDomains } } : {}),
-            exa: {
-              searchType: params.searchType ?? "auto",
-              category: params.category,
-              publishedWithinDays,
-              includeText: params.includeText,
-            },
-          };
-        } else if (lane === "x") {
-          validateDates(params.fromDate, params.toDate, "X");
-          intent = {
-            operation: "search", query, kind: "social", depth: "standard", strategy: "single",
-            provider: "xsearch", fallbackOnExplicit: false, count: params.count ?? 10,
-            ...(params.fromDate || params.toDate ? { recency: { from: params.fromDate, to: params.toDate } } : {}),
-            xsearch: {
-              allowedHandles: params.handles,
-              excludedHandles: params.excludeHandles,
-              parallelToolCalls: params.parallelToolCalls ?? false,
-            },
-          };
-        } else {
-          intent = {
-            operation: "search", query, kind: "general", depth: "standard", strategy: "single",
+          if (lane === "semantic") {
+            validateDates(params.fromDate, params.toDate, "Exa");
+            const isEntityCategory = ["company", "people"].includes(params.category ?? "");
+            const publishedWithinDays = !params.fromDate && !params.toDate && params.freshness && params.freshness !== "all" && !isEntityCategory
+              ? FRESHNESS_DAYS[params.freshness]
+              : undefined;
+            if (isEntityCategory && (params.fromDate !== undefined || params.toDate !== undefined || Boolean(params.excludeDomains?.length))) {
+              throw new ProviderError("invalid_input", "Exa category company/people cannot combine with date bounds or excludeDomains; remove the incompatible filters or choose another category");
+            }
+            return {
+              operation: "search", query: singleQuery, kind: "general", depth: "standard", strategy: "single",
+              provider: "exa", fallbackOnExplicit: false, count: params.count ?? 10,
+              ...(params.fromDate || params.toDate ? { recency: { from: params.fromDate, to: params.toDate } } : {}),
+              ...(params.includeDomains?.length || params.excludeDomains?.length ? { domains: { include: params.includeDomains, exclude: params.excludeDomains } } : {}),
+              exa: {
+                searchType: params.searchType ?? "auto",
+                category: params.category,
+                publishedWithinDays,
+                includeText: params.includeText,
+              },
+            };
+          }
+          if (lane === "x") {
+            validateDates(params.fromDate, params.toDate, "X");
+            return {
+              operation: "search", query: singleQuery, kind: "social", depth: "standard", strategy: "single",
+              provider: "xsearch", fallbackOnExplicit: false, count: params.count ?? 10,
+              ...(params.fromDate || params.toDate ? { recency: { from: params.fromDate, to: params.toDate } } : {}),
+              xsearch: {
+                allowedHandles: params.handles,
+                excludedHandles: params.excludeHandles,
+                parallelToolCalls: params.parallelToolCalls ?? false,
+              },
+            };
+          }
+          return {
+            operation: "search", query: singleQuery, kind: "general", depth: "standard", strategy: "single",
             provider: "tavily", fallbackOnExplicit: false, count: 10,
             tavily: { searchDepth: "basic", country: params.country },
           };
+        };
+
+        if (batchQueries.length >= 2) {
+          const intents = batchQueries.map(q => buildIntentForQuery(q));
+          const limiter = pLimit(Math.min(4, Math.max(1, config.limits.concurrency)));
+          const settled = await Promise.all(intents.map((intentItem, idx) =>
+            limiter(async () => {
+              try {
+                const routedOne = await runWithFallback<SearchResultList>(registry, intentItem, config, {
+                  signal, timeoutMs: config.limits.timeoutMs, persist() { },
+                });
+                return { ok: true as const, query: batchQueries[idx]!, routed: routedOne };
+              } catch (err) {
+                return { ok: false as const, query: batchQueries[idx]!, error: err };
+              }
+            }),
+          ));
+          const okRuns = settled.filter((r): r is Extract<(typeof settled)[number], { ok: true }> => r.ok);
+          const failedRuns = settled.filter((r): r is Extract<(typeof settled)[number], { ok: false }> => !r.ok);
+          if (okRuns.length === 0) {
+            throw failedRuns[0]!.error;
+          }
+          const allAttempts = okRuns.flatMap(r => r.routed.attempts);
+          attempts.push(...allAttempts);
+          const mergedList: SearchResultList = [] as SearchResultList;
+          const seenUrls = new Set<string>();
+          let duplicateCount = 0;
+          for (const run of okRuns) {
+            for (const item of run.routed.value) {
+              const normUrl = String(item.url ?? "").trim().toLowerCase().replace(/\/+$/, "");
+              if (normUrl && seenUrls.has(normUrl)) {
+                duplicateCount++;
+                continue;
+              }
+              if (normUrl) seenUrls.add(normUrl);
+              mergedList.push(item);
+            }
+          }
+          const warnings = [
+            ...config.warnings,
+            ...failedRuns.map(f => `Query ${JSON.stringify(f.query)} failed: ${f.error instanceof Error ? f.error.message : String(f.error)}`),
+          ];
+          const details = detailsForSearch(provider, allAttempts, mergedList, warnings);
+          details.query = query;
+          (details as any).queries = batchQueries;
+          if (lane === "web") details.freshness = freshness;
+          details.resultCount = mergedList.length;
+          const batchHeader = `Parallel web_search (${batchQueries.length} queries · ${mergedList.length} unique results${duplicateCount > 0 ? `, ${duplicateCount} duplicate(s) removed` : ""}): ${batchQueries.map(q => JSON.stringify(q)).join(" | ")}`;
+          if (!mergedList.length) {
+            const text = encodeGcfRecords([], {
+              maxChars: config.limits.inlineChars,
+              comments: [batchHeader, "Search completed: 0 results across all queries."],
+              metadata: { provider, queries: batchQueries, evidenceStatus: "lead", ...(lane === "web" ? { freshness } : { lane }) },
+            });
+            return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess([]) };
+          }
+          const bodyText = formatSearch(mergedList, config.limits.inlineChars, lane === "web" ? freshness : undefined);
+          const text = `${batchHeader}\n\n${bodyText}`;
+          return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess(mergedList) };
         }
 
+        const intent = buildIntentForQuery(query);
         const routed = await runWithFallback<SearchResultList>(registry, intent, config, {
           signal, timeoutMs: config.limits.timeoutMs, persist() { },
         });

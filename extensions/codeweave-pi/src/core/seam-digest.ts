@@ -3343,8 +3343,16 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
   cwd: string;
   files: readonly AttackSurfaceFileInput[];
   editedPaths?: readonly string[];
+  excludeTriggers?: readonly AttackSurfaceTriggerKind[];
+  mode?: "inline_edit" | "seams";
 }): DiffAttackSurfaceReceipt | undefined {
   if (!Array.isArray(params.files) || params.files.length === 0) return undefined;
+  const excluded = new Set<AttackSurfaceTriggerKind>(params.excludeTriggers ?? []);
+  if (params.mode === "inline_edit") {
+    // Demote regex-only `broad_catch_before_write` heuristics out of inline edit;
+    // keep them in explicit `diff({ view: "seams" })`.
+    excluded.add("broad_catch_before_write");
+  }
   const projectRoot = (() => {
     try { return canonicalExistingPath(detectProjectRoot(params.cwd).root); } catch { return resolve(params.cwd); }
   })();
@@ -3379,7 +3387,8 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
 
     // Pattern B: broad catch returning empty/default state in module that writes/renames/overwrites a file
     if (
-      CODE_EDGE_EXTS.has(ext)
+      !excluded.has("broad_catch_before_write")
+      && CODE_EDGE_EXTS.has(ext)
       && !isTestLikePath(rel)
       && hasBroadCatchFallbackInWriteModule(content, ext, file.changedRanges)
     ) {
@@ -3388,7 +3397,8 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
 
     // Pattern C: package.json dependency/workspace sections changed while root package-lock.json is unmodified
     if (
-      MANIFEST_PKG_PATH_RE.test(rel)
+      !excluded.has("manifest_deps_lockfile")
+      && MANIFEST_PKG_PATH_RE.test(rel)
       && packageJsonChangedDepSections(content, rel, projectRoot, file.changedRanges, file.beforeContent)
       && isRootLockfileUnmodified(projectRoot, editedRelSet)
     ) {
@@ -3396,6 +3406,7 @@ export function evaluateDiffAttackSurfaceReceipt(params: {
     }
 
     for (const trigger of fileTriggers) {
+      if (excluded.has(trigger)) continue;
       const dedupeKey = `${projectRoot}::${trigger}::${rel}`;
       if (emittedAttackSurfaceDigests.has(dedupeKey)) continue;
       newDedupeKeys.push(dedupeKey);

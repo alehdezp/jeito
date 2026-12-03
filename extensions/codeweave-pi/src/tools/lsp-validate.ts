@@ -1,8 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
+import { canonicalExistingPath, displayPath, expandTilde } from "../core/path-resolve.ts";
+import { isSecretWorkspacePath } from "../core/redaction.ts";
+import { computeDigest, snapshots } from "../core/snapshot-store.ts";
+import { normalizeToLF, splitLogicalLines, stripBom } from "../core/text-normalize.ts";
 import { findDirectImportersFast } from "../core/edges-footer.ts";
 import { graphCallers } from "../core/graph-primitives.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
@@ -14,10 +17,11 @@ import { asToolCallValidationError, boundedInvalidToolCallResult, normalizedInte
 import { LSP_VALIDATE_OUTPUT_SCHEMA, structuredLspError, structuredLspResult, validationIssue } from "../core/structured-output.ts";
 import { normalizeLspValidateArgs } from "../core/intent-normalizer.ts";
 
+const LSP_LEGACY_ROOT_SYM = Symbol.for("jeito.lsp.legacyRoot.v1");
+
 export const lspValidateParams = S.object({
   paths: S.union([S.string(), S.array(S.string())], "Optional files or folders to check. When omitted or empty in a git repo, automatically discovers modified/untracked .ts/.tsx/.mts/.cts/.py files via git status --porcelain PLUS up to 12 direct 1-hop workspace .ts/.tsx importers. A folder checks every file inside it; '.' checks the whole project. A scalar is normalized to a one-item array; explicit external paths are accepted."),
-  root: S.string("Where the project lives, so the right language server is used. Defaults to the working directory; it is not a subtree filter and explicit paths may be outside it."),
-  cwd: S.string("Optional working directory (alias for root, and base for resolving relative paths)."),
+  cwd: S.string("Optional working directory for resolving relative paths and selecting the language server root (defaults to session cwd)."),
   limit: S.number("Most files to check in one call (1-100, default 100). A folder bigger than this reports the overflow instead of silently checking only some."),
   includeWarnings: S.boolean("true to also report warnings; default reports errors only."),
 }, []);
@@ -33,17 +37,29 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
     promptGuidelines: ["Read the per-file verdict. Clean means the language server found nothing wrong in that file — and nothing more. Diagnostics means it found errors, and it lists each message and where it points. Unconfirmed, Unsupported, Skipped, or Unavailable all mean not verified: treat those files as unchecked, never as clean. A single-file check belongs inside edit (CHECK LSP); run lsp_validate after a batch of edits."],
     parameters: lspValidateParams,
     outputSchema: LSP_VALIDATE_OUTPUT_SCHEMA as any,
-    prepareArguments(args: unknown) { return normalizeLspValidateArgs(args) as any; },
+    prepareArguments(args: unknown) {
+      const norm = normalizeLspValidateArgs(args) as any;
+      if (norm && typeof norm === "object" && !Array.isArray(norm) && "root" in norm) {
+        const legacyRoot = norm.root;
+        delete norm.root;
+        Object.defineProperty(norm, LSP_LEGACY_ROOT_SYM, { value: legacyRoot, enumerable: false, configurable: true });
+      }
+      return norm;
+    },
     async execute(_toolCallId, rawParams: any, signal, onUpdate, ctx) {
       const normalizations: string[] = [];
-      let params: any = rawParams;
+      const stashedRoot = rawParams && typeof rawParams === "object" ? (rawParams as any)[LSP_LEGACY_ROOT_SYM] : undefined;
+      const mergedRaw = stashedRoot !== undefined && rawParams && typeof rawParams === "object" && !("root" in rawParams)
+        ? { ...rawParams, root: stashedRoot }
+        : rawParams;
+      let params: any = mergedRaw;
       let paths: string[];
       let limit: number;
       let includeWarnings: boolean;
       let effectiveCwd = ctx.cwd;
       try {
-        const hadScalarPaths = typeof rawParams?.paths === "string";
-        params = normalizeLspValidateArgs(rawParams);
+        const hadScalarPaths = typeof mergedRaw?.paths === "string";
+        params = normalizeLspValidateArgs(mergedRaw);
         if (params.cwd !== undefined) {
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("lsp_validate cwd must be a non-empty directory path string.", { received: params.cwd });
@@ -112,11 +128,119 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
           structuredContent: structuredLspError(shownReason),
         };
       }
-      const reply = withToolCallNormalizations({ content: [{ type: "text" as const, text: result.text }], details: { root: result.root, files: result.files, envelope: result.envelope } }, normalizations);
-      if (referenceTokenCount(reply.content[0].text) > 4_000) reply.content[0].text = fitLspReply(result.files, normalizations);
+      const hydrated = hydrateUnfreshLspErrorFiles(effectiveCwd, result.files, 2);
+      const combinedText = hydrated.blocks.length > 0
+        ? `${result.text}\n\n${hydrated.blocks.join("\n\n")}`
+        : result.text;
+      const reply = withToolCallNormalizations(
+        {
+          content: [{ type: "text" as const, text: combinedText }],
+          details: {
+            root: result.root,
+            files: result.files,
+            envelope: result.envelope,
+            ...(hydrated.seen.length > 0 ? { seen: hydrated.seen } : {}),
+          },
+        },
+        normalizations,
+      );
+      if (referenceTokenCount(reply.content[0].text) > 4_000) {
+        const fittedBase = fitLspReply(result.files, normalizations);
+        const withHydrated = hydrated.blocks.length > 0 ? `${fittedBase}\n\n${hydrated.blocks.join("\n\n")}` : fittedBase;
+        reply.content[0].text = referenceTokenCount(withHydrated) <= 4_000 ? withHydrated : fittedBase;
+      }
       return { ...reply, structuredContent: structuredLspResult(result.files, result.envelope?.status) };
     },
   });
+}
+
+const LSP_HYDRATE_MAX_BYTES = 512 * 1024;
+const LSP_HYDRATE_RADIUS = 3;
+
+function extractFirstLspErrorLine(file: LspFileResult): number {
+  const sorted = [...file.diagnostics].sort((a, b) => (a.severity ?? 9) - (b.severity ?? 9));
+  for (const d of sorted) {
+    const startLine = (d.range as { start?: { line?: unknown } } | undefined)?.start?.line;
+    if (typeof startLine === "number" && Number.isFinite(startLine) && startLine >= 0) {
+      return Math.trunc(startLine) + 1;
+    }
+    if (typeof (d as any).line === "number" && Number.isFinite((d as any).line) && (d as any).line >= 1) {
+      return Math.trunc((d as any).line);
+    }
+  }
+  return 1;
+}
+
+/**
+ * Seed `[path#HASH]` in `SnapshotStore` + build `±3L` numbered excerpts for up to `maxFiles`
+ * failing LSP files that are not currently fresh in `SnapshotStore`, so Turn+1 `edit` lands
+ * without an extra `read`.
+ */
+export function hydrateUnfreshLspErrorFiles(
+  cwd: string,
+  files: readonly LspFileResult[],
+  maxFiles = 2,
+): {
+  blocks: string[];
+  seen: Array<{ path: string; canonicalPath: string; tag: string; digest: string; intervals: Array<{ start: number; end: number }> }>;
+} {
+  const blocks: string[] = [];
+  const seen: Array<{ path: string; canonicalPath: string; tag: string; digest: string; intervals: Array<{ start: number; end: number }> }> = [];
+  for (const file of files) {
+    if (blocks.length >= maxFiles) break;
+    if (file.status !== "diagnostics" || file.diagnostics.length === 0) continue;
+    const hasError = file.diagnostics.some(d => d.severity === 1 || d.severity === undefined);
+    if (!hasError) continue;
+    const absPath = resolve(cwd, file.path);
+    if (isSecretWorkspacePath(absPath) || !existsSync(absPath)) continue;
+    let canonPath = absPath;
+    try {
+      const st = statSync(absPath);
+      if (!st.isFile() || st.size === 0 || st.size > LSP_HYDRATE_MAX_BYTES) continue;
+      canonPath = canonicalExistingPath(absPath);
+      if (isSecretWorkspacePath(canonPath)) continue;
+    } catch {
+      continue;
+    }
+    try {
+      const rawBuf = readFileSync(canonPath);
+      let binary = false;
+      const probe = Math.min(rawBuf.length, 4096);
+      for (let i = 0; i < probe; i++) {
+        if (rawBuf[i] === 0) { binary = true; break; }
+      }
+      if (binary) continue;
+      const normalized = normalizeToLF(stripBom(rawBuf.toString("utf8")).text);
+      const digest = computeDigest(normalized);
+      const head = snapshots.head(canonPath);
+      if (head && head.digest === digest) continue;
+
+      const lines = splitLogicalLines(normalized).lines;
+      if (lines.length === 0) continue;
+      const errLine = Math.max(1, Math.min(lines.length, extractFirstLspErrorLine(file)));
+      const start = Math.max(1, errLine - LSP_HYDRATE_RADIUS);
+      const end = Math.min(lines.length, errLine + LSP_HYDRATE_RADIUS);
+      const seenLines: number[] = [];
+      const excerptLines: string[] = [];
+      for (let ln = start; ln <= end; ln++) {
+        seenLines.push(ln);
+        excerptLines.push(`${ln}:${lines[ln - 1] ?? ""}`);
+      }
+      const snap = snapshots.record(canonPath, normalized, seenLines);
+      const disp = displayPath(cwd, canonPath);
+      blocks.push(`[Hydrated · ${disp}:${errLine}#${snap.tag}]\n${excerptLines.join("\n")}`);
+      seen.push({
+        path: disp,
+        canonicalPath: canonPath,
+        tag: snap.tag,
+        digest: snap.digest,
+        intervals: [{ start, end }],
+      });
+    } catch {
+      // Best-effort hydration never breaks LSP diagnostics.
+    }
+  }
+  return { blocks, seen };
 }
 
 function renderProgress(progress: LspProgress): string {

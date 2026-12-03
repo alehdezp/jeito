@@ -3,11 +3,13 @@
 // Mid-session git HEAD movement emits only a 1-line tail notice without mutating the frozen map.
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { resolveGitDirFast, resolveProjectProfile, type ProjectProfile } from "./project-profile.ts";
 import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot, PACKAGE_ROOT_MARKERS } from "./project-root.ts";
+import { resolvePackageTestRunner } from "./world-engine.ts";
 
 export const FROZEN_MAP_DEFAULT_BUDGET_MS = 75;
 /** Fast conservative token estimator (~0.01ms, avoids 250ms cold Tiktoken BPE load on Turn-1). */
@@ -617,3 +619,180 @@ export class FrozenProjectMapManager {
 }
 
 export const frozenProjectMapManager = new FrozenProjectMapManager();
+
+// ============================================================================
+// Phase-0 `[Repo Pulse]` Card (`<15ms` pure FS, once per session+cwd, neutral facts)
+// ============================================================================
+
+export interface RepoPulseInfo {
+  root: string;
+  branch: string;
+  dirtyCount?: number;
+  pm: string;
+  testScript: string;
+  py: string;
+  hasAgentsMd: boolean;
+  worktreeNodeModulesMissing: boolean;
+  text: string;
+}
+
+const MAX_PULSE_SESSIONS = 256;
+const shownRepoPulseKeys = new Set<string>();
+
+function readGitBranchFast(projectRoot: string): { branch: string; isWorktree: boolean } | undefined {
+  const dirs = resolveGitDirFast(projectRoot);
+  if (!dirs) return undefined;
+  const isWorktree = resolve(dirs.gitDir) !== resolve(dirs.commonDir);
+  try {
+    const headRaw = readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim();
+    if (!headRaw) return { branch: "HEAD", isWorktree };
+    if (headRaw.startsWith("ref:")) {
+      const refName = headRaw.slice(4).trim();
+      const branch = refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : refName;
+      return { branch: branch || "HEAD", isWorktree };
+    }
+    return { branch: `detached@${headRaw.slice(0, 8)}`, isWorktree };
+  } catch {
+    return { branch: "HEAD", isWorktree };
+  }
+}
+
+function countGitDirtyFast(projectRoot: string): number | undefined {
+  try {
+    const stdout = execFileSync("git", ["status", "--porcelain", "-uall"], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 40,
+      maxBuffer: 256 * 1024,
+    });
+    if (!stdout.trim()) return 0;
+    return stdout.split(/\r?\n/).filter(line => line.length >= 3).length;
+  } catch {
+    return undefined;
+  }
+}
+
+function detectPackageManagerFast(root: string): string {
+  if (existsSync(join(root, "pnpm-lock.yaml"))) return "pnpm";
+  if (existsSync(join(root, "bun.lock")) || existsSync(join(root, "bun.lockb"))) return "bun";
+  if (existsSync(join(root, "yarn.lock"))) return "yarn";
+  if (existsSync(join(root, "package-lock.json"))) return "npm";
+  if (existsSync(join(root, "uv.lock"))) return "uv";
+  if (existsSync(join(root, "poetry.lock"))) return "poetry";
+  if (existsSync(join(root, "Cargo.toml"))) return "cargo";
+  if (existsSync(join(root, "go.mod"))) return "go";
+  if (existsSync(join(root, "package.json"))) return "npm";
+  if (existsSync(join(root, "pyproject.toml"))) return "python";
+  return "none";
+}
+
+function detectPythonEnvFast(root: string): string {
+  if (existsSync(join(root, ".venv", "bin", "python")) || existsSync(join(root, ".venv", "bin", "python3"))) return ".venv";
+  if (existsSync(join(root, "venv", "bin", "python")) || existsSync(join(root, "venv", "bin", "python3"))) return "venv";
+  return "system";
+}
+
+function compactTestScriptDisplay(root: string, scopeDir: string): string {
+  const pkgRoot = existsSync(join(scopeDir, "package.json")) ? scopeDir : root;
+  const resolved = resolvePackageTestRunner(pkgRoot, { workspaceRoot: root });
+  const raw = resolved.scriptText
+    ? resolved.scriptText
+    : resolved.source === "ecosystem_fallback" && !existsSync(join(pkgRoot, "package.json")) && resolved.runner === "node:test"
+      ? "none"
+      : resolved.command;
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return "none";
+  return clean.length > 48 ? `${clean.slice(0, 45)}...` : clean;
+}
+
+/** Build a compact <=2-line neutral factual `[Repo Pulse]` header (`<15ms` pure FS). */
+export function buildRepoPulseCard(
+  cwd: string,
+  options: { scopeDir?: string; homeDir?: string; skipGitDirty?: boolean } = {},
+): RepoPulseInfo | undefined {
+  if (!cwd || !existsSync(cwd)) return undefined;
+  const homeDir = options.homeDir ?? homedir();
+  const rootInfo = detectProjectRoot(cwd, homeDir);
+  if (isUnsafePreparationRoot(rootInfo.root, homeDir)) return undefined;
+  if (rootInfo.confidence === "low") return undefined;
+
+  const root = (() => {
+    try { return realpathSync(rootInfo.root); } catch { return resolve(rootInfo.root); }
+  })();
+  const scopeDir = options.scopeDir && existsSync(options.scopeDir) ? options.scopeDir : root;
+  const gitInfo = readGitBranchFast(root);
+  const dirtyCount = gitInfo && !options.skipGitDirty ? countGitDirtyFast(root) : undefined;
+  const branch = gitInfo ? gitInfo.branch : "no-git";
+  const branchPart = gitInfo && dirtyCount !== undefined ? `${branch} (${dirtyCount} dirty)` : branch;
+  const pm = detectPackageManagerFast(root);
+  const testScript = compactTestScriptDisplay(root, scopeDir);
+  const py = detectPythonEnvFast(root);
+  const hasAgentsMd = existsSync(join(root, "AGENTS.md")) || existsSync(join(root, "AGENTS.override.md"));
+  const worktreeNodeModulesMissing = Boolean(
+    gitInfo?.isWorktree
+    && existsSync(join(root, "package.json"))
+    && !existsSync(join(root, "node_modules")),
+  );
+
+  const parts = [
+    `Repo Pulse`,
+    branchPart,
+    pm,
+    `test: ${JSON.stringify(testScript)}`,
+    `py: ${py}`,
+    `AGENTS.md: ${hasAgentsMd ? "yes" : "no"}`,
+    ...(worktreeNodeModulesMissing ? ["worktree node_modules: missing"] : []),
+  ];
+  const text = `[${parts.join(" · ")}]`;
+  return {
+    root,
+    branch,
+    ...(dirtyCount !== undefined ? { dirtyCount } : {}),
+    pm,
+    testScript,
+    py,
+    hasAgentsMd,
+    worktreeNodeModulesMissing,
+    text,
+  };
+}
+
+/** Return the `[Repo Pulse]` card at most once per `(sessionId, canonicalRoot)`. */
+export function peekRepoPulseForSession(
+  sessionId: string,
+  cwd: string,
+  options: { scopeDir?: string; homeDir?: string } = {},
+): { key: string; info: RepoPulseInfo } | undefined {
+  if (!cwd || !existsSync(cwd)) return undefined;
+  const homeDir = options.homeDir ?? homedir();
+  const rootInfo = detectProjectRoot(cwd, homeDir);
+  if (isUnsafePreparationRoot(rootInfo.root, homeDir) || rootInfo.confidence === "low") return undefined;
+  const canonRoot = (() => {
+    try { return realpathSync(rootInfo.root); } catch { return resolve(rootInfo.root); }
+  })();
+  const key = `${String(sessionId || "default")}\0${canonRoot}`;
+  if (shownRepoPulseKeys.has(key)) return undefined;
+  const info = buildRepoPulseCard(cwd, options);
+  if (!info) return undefined;
+  return { key, info };
+}
+
+export function markRepoPulseShown(key: string): void {
+  if (shownRepoPulseKeys.size >= MAX_PULSE_SESSIONS && !shownRepoPulseKeys.has(key)) {
+    const oldest = shownRepoPulseKeys.values().next().value;
+    if (oldest !== undefined) shownRepoPulseKeys.delete(oldest);
+  }
+  shownRepoPulseKeys.add(key);
+}
+
+export function resetRepoPulseState(sessionId?: string): void {
+  if (!sessionId) {
+    shownRepoPulseKeys.clear();
+    return;
+  }
+  const prefix = `${String(sessionId)}\0`;
+  for (const key of [...shownRepoPulseKeys]) {
+    if (key.startsWith(prefix)) shownRepoPulseKeys.delete(key);
+  }
+}

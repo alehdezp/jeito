@@ -15,6 +15,10 @@ import { normalizeLsArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
 import { extractMarkdownOperationalPreview } from "../core/markdown-frontmatter.ts";
 import { canonicalNavigationPath, compileLaneCorpusPolicy } from "../core/navigation-corpus-policy.ts";
+import { markRepoPulseShown, peekRepoPulseForSession } from "../core/frozen-project-map.ts";
+import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+
+const LS_SOFT_LIMIT_SYM = Symbol.for("jeito.ls.softLimit.v1");
 export const lsParams = S.object({
   path: S.string("Directory to list; defaults to the working directory."),
   cwd: S.string("Optional working directory (alias for path, or base for relative path)."),
@@ -44,15 +48,28 @@ export function registerLsTool(
     description: "See what's in a folder — ls, plus tree for the hierarchy. Use it to orient before searching, or to see a folder's shape. Returns names, types, and sizes, never contents. Large list views are condensed by default to the first 50 entries — narrow with glob or use find for the rest. A complete zero under project ignore rules triggers one automatic all-visibility probe, so an ignored folder is reported instead of silently emptied. Example: ls({path:'src/tools', view:'list'}).",
     parameters: lsParams,
     outputSchema: LS_OUTPUT_SCHEMA as any,
-    prepareArguments(args: unknown) { return normalizeLsArgs(args) as any; },
+    prepareArguments(args: unknown) {
+      const norm = normalizeLsArgs(args) as any;
+      if (norm && typeof norm === "object" && !Array.isArray(norm) && "maxEntries" in norm) {
+        const softLimit = norm.maxEntries;
+        delete norm.maxEntries;
+        Object.defineProperty(norm, LS_SOFT_LIMIT_SYM, { value: softLimit, enumerable: false, configurable: true });
+      }
+      return norm;
+    },
     async execute(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
       const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
       const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
-      const params: any = normalizeLsArgs(rawParams);
+      const stashedLimit = rawParams && typeof rawParams === "object" ? (rawParams as any)[LS_SOFT_LIMIT_SYM] : undefined;
+      const mergedRaw = stashedLimit !== undefined && rawParams && typeof rawParams === "object" && !("maxEntries" in rawParams) && !("limit" in rawParams)
+        ? { ...rawParams, maxEntries: stashedLimit }
+        : rawParams;
+      let params: any;
       const normalizations: string[] = [];
       let request: any;
       try {
-        rejectObsoleteNavigationParams("ls", params, ["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget"]);
+        params = normalizeLsArgs(mergedRaw);
+        rejectObsoleteNavigationParams("ls", params, ["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget", "maxEntries"]);
         if (params.path !== undefined && typeof params.path !== "string") throw new ToolCallValidationError("ls path must be a single directory string.", { received: params.path, guidance: ["Use one directory path per ls call."] });
         if (params.cwd !== undefined && typeof params.cwd !== "string") throw new ToolCallValidationError("ls cwd must be a directory string.", { received: params.cwd });
         const view = normalizedEnum(params.view ?? "list", "ls view", ["list", "tree"], normalizations);
@@ -61,7 +78,8 @@ export function registerLsTool(
         const visibility = normalizedEnum(params.visibility ?? "project", "ls visibility", ["project", "all"], normalizations);
         const sort = normalizedEnum(params.sort ?? (view === "tree" ? "path" : "mtime"), "ls sort", ["mtime", "path"], normalizations);
         const budget = params.budget === undefined ? undefined : normalizedInteger(params.budget, "ls budget", 1, 1, 1_000_000, normalizations);
-        request = { ...params, view, depth, visibility, sort, budget };
+        const maxEntries = params.maxEntries === undefined ? undefined : normalizedInteger(params.maxEntries, "ls limit", 50, 1, 2_000, normalizations);
+        request = { ...params, view, depth, visibility, sort, budget, maxEntries };
       } catch (error) {
         const invalid = boundedInvalidToolCallResult("ls", asToolCallValidationError(error, { accepted: ["{path:'src', view:'list'}", "{path:'src', view:'tree', depth:3}"], received: params }));
         return { ...invalid, structuredContent: structuredLsError(validationIssue(invalid)) };
@@ -142,20 +160,39 @@ export function registerLsTool(
           budget: request.budget ?? (inCodemode ? LS_CODEMODE_DEFAULT_BUDGET : undefined),
         });
         let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
+        const pulseCandidate = !options.callNative && !inCodemode
+          ? peekRepoPulseForSession(resolveSeenSessionId(ctx), effectiveCwd, { scopeDir: resolved.scope })
+          : undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
           const output = await callNative({ root, operation: "pi_nav_ls", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
           const completeness = output.structured.completeness;
-          const complete = completeness.complete !== false;
+          let complete = completeness.complete !== false;
           const returned = Number(completeness.returned ?? 0);
           let text = request.visibility === "project" ? output.text.replace("— live filesystem, complete", "— live filesystem, complete under project ignore rules") : output.text;
           let condensedDiagnostic: string | undefined;
           let mdPreviews: Map<string, string> | undefined;
+          let softLimitApplied = false;
+          const effectiveCap = request.maxEntries !== undefined ? Math.min(LS_INLINE_ENTRY_CAP, request.maxEntries) : LS_INLINE_ENTRY_CAP;
           if (request.view === "list") {
-            const condensed = condenseListEntries(text, LS_INLINE_ENTRY_CAP);
-            if (condensed) { text = condensed.text; condensedDiagnostic = `ls_condensed=shown_${condensed.shown}_of_${condensed.total}`; }
+            const condensed = condenseListEntries(text, effectiveCap);
+            if (condensed) {
+              text = condensed.text;
+              condensedDiagnostic = `ls_condensed=shown_${condensed.shown}_of_${condensed.total}`;
+              if (request.maxEntries !== undefined && condensed.total > request.maxEntries) {
+                complete = false;
+                softLimitApplied = true;
+              }
+            }
             mdPreviews = collectListMarkdownPreviews(resolved.scope, output.structured);
             if (mdPreviews.size > 0) {
               text = annotateListMarkdownPreviews(text, mdPreviews);
+            }
+          } else if (request.maxEntries !== undefined) {
+            const rawEntries = Array.isArray(output.structured?.data?.entries) ? output.structured.data.entries : [];
+            if (rawEntries.length > request.maxEntries) {
+              complete = false;
+              softLimitApplied = true;
+              text = `${text}\n\n… capped to limit=${request.maxEntries} of ${rawEntries.length} entries (partial; absence not established).`;
             }
           }
           let escalationText = "";
@@ -177,16 +214,22 @@ export function registerLsTool(
               },
             }
             : output.structured;
-          const response = withToolCallNormalizations(nativeToolResult(`${text}${escalationText}`, structuredForDetails, harnessEnvelope({
+          const pulsePrefix = pulseCandidate ? `${pulseCandidate.info.text}\n` : "";
+          const renderedBody = `${pulsePrefix}${text}${escalationText}`;
+          const response = withToolCallNormalizations(nativeToolResult(renderedBody, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
-            summary: complete ? "Directory shape completed." : "Directory shape returned an honest partial result.",
+            summary: complete ? "Directory shape completed." : (softLimitApplied ? `Directory shape capped to limit=${request.maxEntries} (honest partial result).` : "Directory shape returned an honest partial result."),
             next_actions: [], artifacts: [],
             diagnostics: [...(output.structured.diagnostics ?? []), ...(condensedDiagnostic ? [condensedDiagnostic] : []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
           })), normalizations);
           if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
+            if (pulseCandidate) markRepoPulseShown(pulseCandidate.key);
+            const structuredCap = request.maxEntries !== undefined
+              ? request.maxEntries
+              : (inCodemode ? LS_CODEMODE_MAX_ENTRIES : undefined);
             const structuredContent = response.details?.envelope?.status === "error"
               ? structuredLsError(response.content[0].text)
-              : structuredLsResult(output.structured, complete, inCodemode ? LS_CODEMODE_MAX_ENTRIES : undefined);
+              : structuredLsResult(output.structured, complete, structuredCap);
             if (mdPreviews && mdPreviews.size > 0 && Array.isArray(structuredContent.items)) {
               for (const item of structuredContent.items) {
                 if (item.type !== "file") continue;

@@ -47,7 +47,7 @@ const CASES = new Set(["smart", "sensitive", "insensitive"]);
 const VISIBILITIES = new Set(["project", "all"]);
 const FOCUS_EVIDENCE = ["callers", "callees", "uses", "implementations", "documentation"];
 const CONNECTIONS_STOP_IDENTIFIERS = new Set(["get", "set", "run", "map", "log", "err", "res", "req", "ctx", "val", "key", "str", "num", "obj", "arr", "fn", "cb", "id"]);
-const INITIAL_FIELDS = ["pattern", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expect"];
+const INITIAL_FIELDS = ["pattern", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expect", "maxEntries"];
 const CONTINUATION_FIELDS = ["cursor", "contextLines", "expand", "expect"];
 // DeepSeek/Kimi-class upstreams (including opencode Zen Go gateways) require
 // function parameters to have a top-level object schema. A root-level anyOf
@@ -113,7 +113,7 @@ export function registerGrepTool(
     renderCall: renderGrepCall as any,
     renderResult: renderGrepResult as any,
     description: splitRefsMode
-      ? "Search code and docs by exact text/regex ([EXHAUSTIVE] occurrence counts, AST scopes, definitions-first ordering) OR by natural-language mechanism question (e.g. grep({ pattern: 'how does generated .pb.go filtering interact with scoring' }) -> [SELECTED] ranked structural code+doc neighborhood). Pass output:'ranked' anytime you want ranked structural owners directly. Use `refs` for structural imports, callers, docs, causal bridge paths, and implicit couplings."
+      ? "Search code and docs by exact text/regex ([EXHAUSTIVE] occurrence counts, AST scopes, definitions-first ordering) OR by natural-language mechanism question -> [SELECTED] ranked structural code+doc neighborhood. Pass `expand: true` for inline `#HASH` enclosing blocks ready to edit, or `output: 'ranked'` for ranked structural owners. Use `refs` for structural imports, callers, docs, causal bridge paths, and implicit couplings. Example: grep({ pattern: 'applyDiscount', expand: true }) or grep({ pattern: 'retry backoff flow', output: 'ranked' })."
       : "Search code or inspect symbol blast radius. Two core uses: (1) grep({ pattern }) — default output:'ranked' discovers behavior/declarations; output:'matches' audits exhaustive text/regex lines with AST scopes and Connections: (definitions, callers, callees); (2) grep({ target: 'file.ts:Symbol', focus: ['callers','callees','documentation'] }) for targeted blast-radius inspection (a bare file path inspects that file). Paths are optional, explicit literal/regex wins, and cursor alone continues paged results.",
     promptGuidelines: splitRefsMode
       ? ["Use grep({ pattern, paths, glob, syntax, case, visibility, contextLines, expand }) for fast occurrence auditing, output:'ranked' for conceptual discovery across unfamiliar repos, and cursor alone for continuation. Use refs({ target }) for imports, callers, docs, bridge paths, and implicit couplings."]
@@ -135,7 +135,7 @@ export function registerGrepTool(
         // while preserving runtime tolerance in executeGrep.
         const legacy: Record<string, unknown> = {};
         let hasLegacy = false;
-        const legacyKeys = splitRefsMode ? (["target", "focus", "expect"] as const) : (["expect"] as const);
+        const legacyKeys = splitRefsMode ? (["target", "focus", "expect", "maxEntries"] as const) : (["expect", "maxEntries"] as const);
         for (const key of legacyKeys) {
           if (key in out) {
             legacy[key] = out[key];
@@ -1374,7 +1374,32 @@ export function registerGrepTool(
             && String(nativeArgs.visibility ?? output.structured.data.visibility ?? (output.structured.data.resolved as any)?.visibility ?? "project") === "project"
             ? `\n\nIgnored scope excluded. Retry explicitly with visibility:'all' only if ignored content is relevant.`
             : "";
-          let text = `${exactProof.text}${nearSymbolsHint}${interpretation}${visibilityGuidance}`.replace(/\n{3,}/g, "\n\n");
+          let largeFileReadHandoff = "";
+          if (route === "matches" && !continuation && authoredPattern.trim()) {
+            const matchGroups = nativeRecords(output.structured.data.groups);
+            const countsByPath = new Map<string, number>();
+            for (const g of matchGroups) {
+              const gPath = typeof g.path === "string" ? g.path : "";
+              if (!gPath) continue;
+              const gMatches = nativeRecords(g.matches);
+              const gCount = typeof g.matchCount === "number" ? g.matchCount : gMatches.length;
+              countsByPath.set(gPath, (countsByPath.get(gPath) ?? 0) + Math.max(1, gCount));
+            }
+            const handoffs: string[] = [];
+            for (const [gPath, totalInFile] of countsByPath.entries()) {
+              if (totalInFile < 5) continue;
+              const meta = fileMeta.get(gPath) ?? fileMeta.get(compactGrepPath(resolve(sourceRoot, gPath), sourceRoot));
+              if (meta?.fileLines && meta.fileLines > 400) {
+                const cleanPat = authoredPattern.replace(/\//g, "\\/").slice(0, 80);
+                handoffs.push(`-> read(${JSON.stringify(`${gPath}?/${cleanPat}/`)})`);
+                if (handoffs.length >= 2) break;
+              }
+            }
+            if (handoffs.length > 0) {
+              largeFileReadHandoff = `\n${handoffs.join("\n")}`;
+            }
+          }
+          let text = `${exactProof.text}${nearSymbolsHint}${largeFileReadHandoff}${interpretation}${visibilityGuidance}`.replace(/\n{3,}/g, "\n\n");
           const expandedCredits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }> = [...compactRankedCredits];
           if (route === "matches" && returned > 0 && requestedExpand !== false) {
             const groups = nativeRecords(output.structured.data.groups);
@@ -2066,6 +2091,12 @@ export function registerGrepTool(
             if (hdrMatch?.[1] === "regex" || hdrMatch?.[1] === "literal") return hdrMatch[1];
             return resolvedSyntax === "regex" ? "regex" : "literal";
           })();
+          const softMaxMatches = typeof params?.maxEntries === "number" && Number.isFinite(params.maxEntries) && params.maxEntries >= 1
+            ? Math.trunc(params.maxEntries)
+            : undefined;
+          const effectiveMaxMatches = softMaxMatches !== undefined
+            ? (inCodemode ? Math.min(400, softMaxMatches) : softMaxMatches)
+            : (inCodemode ? 400 : undefined);
           structuredContent = mode === "matches"
             ? structuredGrepMatches({
               status,
@@ -2075,7 +2106,7 @@ export function registerGrepTool(
               fileMeta: latestFileMeta,
               connections: appliedConnections,
               conceptLeads: appliedConceptLeads,
-              maxMatches: inCodemode ? 400 : undefined,
+              maxMatches: effectiveMaxMatches,
               maxTextChars: inCodemode ? 8_000 : undefined,
               nativeTotal: total,
               effectiveSyntax: inferredMatchSyntax,
@@ -2091,6 +2122,17 @@ export function registerGrepTool(
               root: latestSourceRoot,
               cursor,
             });
+          if (
+            softMaxMatches !== undefined
+            && mode === "matches"
+            && structuredContent
+            && "matches" in structuredContent
+            && Array.isArray((structuredContent as any).matches)
+            && typeof (structuredContent as any).totalMatches === "number"
+            && (structuredContent as any).totalMatches > softMaxMatches
+          ) {
+            (structuredContent as any).complete = false;
+          }
         }
         const expectExpr = typeof params?.expect === "string" && params.expect.trim() ? params.expect.trim() : undefined;
         let finalResultObj = fitted.result;

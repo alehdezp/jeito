@@ -14,13 +14,12 @@ import { encodeGcfRecords } from "../gcf.ts";
 import { CONTEXT7_OUTPUT_SCHEMA, structuredContext7Error, structuredContext7Success } from "../structured-output.ts";
 import { normalizeContext7Args } from "../core/intent-normalizer.ts";
 
-const CONTEXT7_DESCRIPTION = "Retrieve library documentation for an unresolved API question. Supply a library name, a specific question, and the installed version when known; unadvertised versions return candidates without fetching docs. Exact /owner/repo[@version] IDs bypass name resolution and override a separate version argument. Ambiguous names return candidates to select explicitly. Results identify the fetched library and retain the complete provider response at the printed Cache path. Use web_search for general web discovery and web_lookup for Pi extensions or agent skills.";
+const CONTEXT7_DESCRIPTION = "Retrieve version-pinned library documentation for an unresolved API question. Supply `library` (name like 'zod' or exact '/owner/repo[@version]' ID from a prior candidate menu), `query`, and `version` when known; exact IDs bypass resolution and override `version`. Example: context7({ library: 'zod', query: 'string email validation', version: '3.24.0' }). Results retain the full body at the printed Cache path. Use web_search for general web discovery and web_lookup for Pi extensions or agent skills.";
 
 const parameters = Type.Object({
   library: Type.Optional(Type.String({ minLength: 1, description: "Library name — \"zod\", \"react\" — or exact \"/vercel/next.js@14\" id. Unambiguous names go straight to docs; ambiguous names reply with a candidate menu — put your chosen /owner/repo back here and re-call." })),
   query: Type.Optional(Type.String({ minLength: 1, description: "What you need from the docs — \"string email validation\", \"rules of hooks\". Required unless library is already an exact /owner/repo id." })),
   version: Type.Optional(Type.String({ description: "With a library name, pin docs to an advertised version (\"14.3.0\"); unadvertised versions return candidates without docs. Exact IDs override this argument: include the version in the ID." })),
-  libraryId: Type.Optional(Type.String({ minLength: 1, description: "Re-call only: the /owner/repo[@version] id from a previous candidate menu — overrides library/version." })),
   mode: Type.Optional(Type.Union([Type.Literal("docs"), Type.Literal("resolve")], { description: "docs (default) retrieves documentation · resolve lists candidates only. You rarely need resolve — ambiguous names are handled automatically." })),
   topic: Type.Optional(Type.String({ description: "Optional: focus on one subtopic of large doc trees (\"cancellation\")." })),
 }, { description: CONTEXT7_DESCRIPTION, additionalProperties: false });

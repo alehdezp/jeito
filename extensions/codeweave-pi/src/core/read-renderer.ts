@@ -539,6 +539,7 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
     };
   }
   if (!effectiveTarget.selector && !effectiveTarget.full && intervals === undefined) return summarize();
+  const requestedStartLine = resolvedSelector?.intervals?.[0]?.start;
   if (frontmatter?.intervals.length) intervals = mergeSourceIntervals([...(intervals ?? []), ...frontmatter.intervals]);
   const exactIntervals = intervals ?? [];
   const blocks = exactIntervals.map(interval => formatNumberedLines(lines.slice(interval.start - 1, interval.end), interval.start));
@@ -546,8 +547,11 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
   const fmBanner = frontmatter?.intervals.length === 0 && frontmatter.text
     ? frontmatter.text
     : frontmatter?.governanceNote ?? "";
-  const context = resolvedSelector?.context.map(value => `Within: ${value}`).join("\n") ?? "";
-  const body = [fmBanner, context, sourceBody].filter(Boolean).join("\n");
+  const markdownScopePin = !effectiveTarget.full && !effectiveTarget.raw && /\.mdx?$/i.test(canonicalPath) && requestedStartLine !== undefined && requestedStartLine > 1
+    ? buildMarkdownScopePin(lines, requestedStartLine)
+    : undefined;
+  const context = markdownScopePin ? "" : (resolvedSelector?.context.map(value => `Within: ${value}`).join("\n") ?? "");
+  const body = [fmBanner, markdownScopePin ?? "", context, sourceBody].filter(Boolean).join("\n");
   const previewOutput = body ? `${formatHeader(display, "0000")}\n${body}` : formatHeader(display, "0000");
   const bareExactBudget = DEFAULT_EXACT_BUDGET + lines.length * 10 + 2_048;
   const exactBudget = explicitCodemodeRead
@@ -1370,6 +1374,51 @@ function defaultExactIntervals(lines: string[], normalized: string, filePath = "
   if (rawBytes / lines.length > MAX_AVG_CHARS_PER_LINE_FOR_BARE) return undefined;
   if (lines.length <= DEFAULT_EXACT_LINES && rawBytes <= DEFAULT_EXACT_BUDGET) return [{ start: 1, end: lines.length }];
   return undefined;
+}
+
+/**
+ * Compute a compact 1-line parent-heading breadcrumb `[Scope: # H1 > ## H2 > ### H3 (L<line>)]`
+ * for a `.md`/`.mdx` line-range read starting at `startLine > 1`, ignoring headings inside code fences.
+ */
+export function buildMarkdownScopePin(lines: readonly string[], startLine: number): string | undefined {
+  if (!Number.isInteger(startLine) || startLine <= 1 || lines.length === 0) return undefined;
+  const limit = Math.min(startLine - 1, lines.length);
+  const stack: Array<{ level: number; hashes: string; title: string; line: number }> = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (let idx = 0; idx < limit; idx++) {
+    const line = lines[idx] ?? "";
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (inFence) continue;
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
+    if (!headingMatch) continue;
+    const hashes = headingMatch[1]!;
+    const title = headingMatch[2]!.trim();
+    if (!title) continue;
+    const level = hashes.length;
+    while (stack.length > 0 && stack[stack.length - 1]!.level >= level) {
+      stack.pop();
+    }
+    stack.push({ level, hashes, title, line: idx + 1 });
+  }
+  if (stack.length === 0) return undefined;
+  const deepest = stack[stack.length - 1]!;
+  const trail = stack.map(h => `${h.hashes} ${h.title}`).join(" > ");
+  return `[Scope: ${trail} (L${deepest.line})]`;
 }
 
 function fallbackSummary(path: string, lines: string[]): string {

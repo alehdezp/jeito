@@ -12,6 +12,10 @@ import { FIND_OUTPUT_SCHEMA, structuredFindError, structuredFindResult, validati
 import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
 import { normalizeFindArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
+import { markRepoPulseShown, peekRepoPulseForSession } from "../core/frozen-project-map.ts";
+import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+
+const FIND_SOFT_LIMIT_SYM = Symbol.for("jeito.find.softLimit.v1");
 
 export const findParams = S.object({
   pattern: S.string("A name fragment or glob — README.md, *.ts, src/**/*.ts, or **/*.{ts,tsx}. A plain word is a name prefix; a dotted name is an exact basename; a slash shapes an exact path; glob characters become a pattern."),
@@ -42,15 +46,28 @@ export function registerFindTool(
     description: "Find files and folders by name or glob — find(1) for the project. Use it when you know part of a path but not where it lives. Returns paths with size hints, never contents. A complete zero under project ignore rules triggers one automatic all-visibility probe, so ignored matches are reported instead of silently emptied. Example: find({pattern:'src/tools/*.ts', scope:'extensions/codeweave-pi', type:'file'}).",
     parameters: findParams,
     outputSchema: FIND_OUTPUT_SCHEMA as any,
-    prepareArguments(args: unknown) { return normalizeFindArgs(args) as any; },
+    prepareArguments(args: unknown) {
+      const norm = normalizeFindArgs(args) as any;
+      if (norm && typeof norm === "object" && !Array.isArray(norm) && "maxEntries" in norm) {
+        const softLimit = norm.maxEntries;
+        delete norm.maxEntries;
+        Object.defineProperty(norm, FIND_SOFT_LIMIT_SYM, { value: softLimit, enumerable: false, configurable: true });
+      }
+      return norm;
+    },
     async execute(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
       const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
       const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
-      const params: any = normalizeFindArgs(rawParams);
+      const stashedLimit = rawParams && typeof rawParams === "object" ? (rawParams as any)[FIND_SOFT_LIMIT_SYM] : undefined;
+      const mergedRaw = stashedLimit !== undefined && rawParams && typeof rawParams === "object" && !("maxEntries" in rawParams) && !("limit" in rawParams)
+        ? { ...rawParams, maxEntries: stashedLimit }
+        : rawParams;
+      let params: any;
       const normalizations: string[] = [];
       let request: any;
       try {
-        rejectObsoleteNavigationParams("find", params, ["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget"]);
+        params = normalizeFindArgs(mergedRaw);
+        rejectObsoleteNavigationParams("find", params, ["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget", "maxEntries"]);
         const pattern = typeof params.pattern === "string" ? params.pattern.trim() : "";
         const patterns = Array.isArray(params.patterns) ? params.patterns.map((item: unknown) => typeof item === "string" ? item.trim() : "") : undefined;
         if (Boolean(pattern) === Boolean(patterns?.length)) throw new ToolCallValidationError("find requires exactly one of pattern or non-empty patterns.", { received: { pattern: params.pattern, patterns: params.patterns } });
@@ -59,7 +76,8 @@ export function registerFindTool(
         const visibility = normalizedEnum(params.visibility ?? "project", "find visibility", ["project", "all"], normalizations);
         const sort = normalizedEnum(params.sort ?? "mtime", "find sort", ["mtime", "path"], normalizations);
         const budget = params.budget === undefined ? undefined : normalizedInteger(params.budget, "find budget", 1, 1, 1_000_000, normalizations);
-        request = { ...params, pattern: pattern || undefined, patterns, type, visibility, sort, budget };
+        const maxEntries = params.maxEntries === undefined ? undefined : normalizedInteger(params.maxEntries, "find limit", 50, 1, 2_000, normalizations);
+        request = { ...params, pattern: pattern || undefined, patterns, type, visibility, sort, budget, maxEntries };
       } catch (error) {
         const invalid = boundedInvalidToolCallResult("find", asToolCallValidationError(error, { accepted: ["{pattern:'README.md', scope:'.'}", "{patterns:['*.test.mjs','docs/**/*.md'], scope:'.'}"], guidance: ["Supply pattern or patterns, never both."], received: params }));
         return { ...invalid, structuredContent: structuredFindError(validationIssue(invalid)) };
@@ -95,14 +113,35 @@ export function registerFindTool(
           budget: request.budget ?? (inCodemode ? FIND_CODEMODE_DEFAULT_BUDGET : 3_000),
         });
         let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
+        const pulseCandidate = !options.callNative && !inCodemode
+          ? peekRepoPulseForSession(resolveSeenSessionId(ctx), effectiveCwd, { scopeDir: resolved.scope })
+          : undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
           const output = await callNative({ root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
           // The backend owns complete entry units. A single bounded rescan
           // reuses its fitter rather than parsing or clipping a rendered list.
-          const text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
+          let text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
           const completeness = output.structured.completeness;
-          const complete = completeness.complete !== false;
+          let complete = completeness.complete !== false;
           const returned = Number(completeness.returned ?? 0);
+          const rawEntriesAll = Array.isArray(output.structured?.data?.entries) ? output.structured.data.entries : [];
+          let softLimitNote = "";
+          if (request.maxEntries !== undefined && rawEntriesAll.length > request.maxEntries) {
+            complete = false;
+            const lines = text.split("\n");
+            const keptLines: string[] = [];
+            let entryCount = 0;
+            for (const line of lines) {
+              if (!line || line.startsWith("#") || line.startsWith("Filter:") || line.startsWith("…")) {
+                keptLines.push(line);
+              } else if (entryCount < request.maxEntries) {
+                keptLines.push(line);
+                entryCount++;
+              }
+            }
+            text = keptLines.join("\n").replace(/— complete(?: under project ignore rules)?/, `— partial (capped to limit=${request.maxEntries} of ${rawEntriesAll.length})`);
+            softLimitNote = `\n\n… ${rawEntriesAll.length - request.maxEntries} more entries omitted by limit=${request.maxEntries} (partial; absence not established).`;
+          }
           let escalationText = "";
           let escalationDiagnostic: string | undefined;
           if (shouldProbeZero({ returned, complete, visibility: request.visibility })) {
@@ -112,7 +151,7 @@ export function registerFindTool(
           }
           const interpretation = returned === 0 && complete
             ? (escalationText ? "" : `\n\n0 matches (visibility=${String(request.visibility)}; not an exact path-existence check).`)
-            : !complete ? `\n\nPartial discovery (${String(completeness.reason ?? "unknown")}); absence not established.` : "";
+            : !complete && !softLimitNote ? `\n\nPartial discovery (${String(completeness.reason ?? "unknown")}); absence not established.` : "";
           // Precision Blast-Radius Hub Cue on focused file finds in multi-file repos (>20 files):
           // 0 cues on leaf files, directories, broad sweeps (>15 hits), or <=20-file repos.
           let hubCueText = "";
@@ -189,15 +228,20 @@ export function registerFindTool(
               },
             }
             : output.structured;
-          const response = withToolCallNormalizations(nativeToolResult(`${text}${renderPatternOutcomes(output.structured)}${interpretation}${escalationText}${hubCueText}`, structuredForDetails, harnessEnvelope({
+          const pulsePrefix = pulseCandidate ? `${pulseCandidate.info.text}\n` : "";
+          const response = withToolCallNormalizations(nativeToolResult(`${pulsePrefix}${text}${renderPatternOutcomes(output.structured)}${softLimitNote}${interpretation}${escalationText}${hubCueText}`, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
             summary: complete ? "Path discovery completed." : "Path discovery returned an honest partial result.",
             next_actions: [], artifacts: [], diagnostics: [...(output.structured.diagnostics ?? []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
           })), normalizations);
           if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
+            if (pulseCandidate) markRepoPulseShown(pulseCandidate.key);
+            const structuredCap = request.maxEntries !== undefined
+              ? request.maxEntries
+              : (inCodemode ? FIND_CODEMODE_MAX_ENTRIES : undefined);
             const structuredContent = response.details?.envelope?.status === "error"
               ? structuredFindError(response.content[0].text)
-              : structuredFindResult(output.structured, complete, inCodemode ? FIND_CODEMODE_MAX_ENTRIES : undefined);
+              : structuredFindResult(output.structured, complete, structuredCap);
             return { ...response, structuredContent };
           }
           if (Number(nativeArgs.budget ?? 24_000) <= retryBudget) break;

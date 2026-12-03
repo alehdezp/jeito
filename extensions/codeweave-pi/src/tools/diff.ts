@@ -123,9 +123,9 @@ interface FilePair { aPath: string; bPath: string; aText?: string; bText?: strin
 interface GitRun { stdout: string; stderr: string; ok: boolean; unknownSource: boolean }
 
 interface PreparedComponent { ok: boolean; incomplete?: boolean; text: string; native?: any; diagnostics: string[]; renderImpact?: (limit: number) => PreparedComponent }
+const DIFF_SOFT_LIMIT_SYM = Symbol.for("jeito.diff.softLimit.v1");
 export const diffParams = S.object({
-  root: S.string("Where the repo (or relative a/b files) live. Defaults to the working directory; never changes it."),
-  cwd: S.string("Optional working directory (alias for root). Defaults to the working directory; never changes it."),
+  cwd: S.string("Where the repo (or relative a/b files) live. Defaults to the working directory; never changes it."),
   source: S.string("What to compare against: omit/'uncommitted' = unstaged working-tree changes (including untracked files unless includeUntracked:false), 'staged' = index-only, anything else = a git ref/range."),
   scope: S.string("Narrow to one repo-relative file or folder; deleted paths accepted."),
   a: S.string("First existing file for direct comparison, resolved relative to root. Requires b; direct impact/review is unsupported."),
@@ -146,27 +146,47 @@ export function registerDiffTool(
     name: "diff",
     label: "diff",
     renderShell: "self",
-    description: "See what changed — git diff without leaving the session, plus a side-by-side file compare. It never changes files. Use view:'seams' for deterministic production-reachability, shared-state & boundary audits, or view:'behavior' for HEAD vs worktree execution deltas. Example: diff({view:'summary', source:'uncommitted'}).",
+    description: "See what changed — git diff without leaving the session, plus a side-by-side file compare. It never changes files. Use view:'seams' for deterministic production-reachability, shared-state & boundary audits, or view:'behavior' for HEAD vs worktree execution deltas. Example: diff({}) (review) · diff({view:'seams'}) · diff({view:'behavior'}).",
     promptGuidelines: ["Repository default/review shows paired changes before available explanatory context. Use explicit summary for a file inventory, patch for exact Git text, structure for symbols, impact for planning, seams for deterministic production-reachability/seam facts, or behavior for HEAD vs Worktree behavioral delta + Tier-1 test verification. Missing graph evidence must not erase the change. Direct a/b retains its summary default."],
     parameters: diffParams,
     outputSchema: DIFF_OUTPUT_SCHEMA as any,
     renderCall: renderDiffCall,
     renderResult: renderDiffResult,
-    prepareArguments(args: unknown) { return normalizeDiffArgs(args) as any; },
+    prepareArguments(args: unknown) {
+      const norm = normalizeDiffArgs(args) as any;
+      if (norm && typeof norm === "object" && !Array.isArray(norm) && "maxEntries" in norm) {
+        const softLimit = norm.maxEntries;
+        delete norm.maxEntries;
+        Object.defineProperty(norm, DIFF_SOFT_LIMIT_SYM, { value: softLimit, enumerable: false, configurable: true });
+      }
+      return norm;
+    },
     async execute(toolCallId, rawParams: any, signal, _onUpdate, ctx) {
       const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
       const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
-      const params: any = normalizeDiffArgs(rawParams);
+      const stashedLimit = rawParams && typeof rawParams === "object" ? (rawParams as any)[DIFF_SOFT_LIMIT_SYM] : undefined;
+      const mergedRaw = stashedLimit !== undefined && rawParams && typeof rawParams === "object" && !("maxEntries" in rawParams) && !("limit" in rawParams)
+        ? { ...rawParams, maxEntries: stashedLimit }
+        : rawParams;
+      let params: any;
       let view: DiffView;
       let root: string;
       let scope: string | undefined;
       let budget: number;
       let includeUntracked: boolean;
+      let maxEntries: number | undefined;
       try {
-        rejectObsoleteNavigationParams("diff", params, ["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked"]);
+        params = normalizeDiffArgs(mergedRaw);
+        rejectObsoleteNavigationParams("diff", params, ["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked", "maxEntries"]);
         view = normalizeView(params.view ?? (params.a || params.b ? "summary" : "review"));
         root = resolvePath(ctx.cwd, params.root ?? params.cwd ?? ".");
         scope = params.scope;
+        if (params.maxEntries !== undefined) {
+          if (typeof params.maxEntries !== "number" || !Number.isFinite(params.maxEntries) || params.maxEntries < 1) {
+            throw new ToolCallValidationError("diff limit must be a positive integer.", { received: params.maxEntries });
+          }
+          maxEntries = Math.max(1, Math.min(2_000, Math.trunc(params.maxEntries)));
+        }
         budget = params.budget ?? (inCodemode ? CODEMODE_DIFF_BUDGET_CHARS : DEFAULT_BUDGET);
         requirePositive("diff budget", budget);
         requireNonNegative("diff expand", params.expand ?? 0);
@@ -231,6 +251,17 @@ export function registerDiffTool(
       else if (view === "behavior") reply = attachDiffStructured(await runBehaviorDiff({ root, source: params.source, scope, budget, includeUntracked, signal, inCodemode }), view);
       else if (view === "impact" || view === "review") reply = attachDiffStructured(await runPlanningDiff({ view, root, source: params.source, scope, search: params.search, budget, includeUntracked, signal, callNative, inCodemode }), view);
       else reply = attachDiffStructured(await runSummaryDiff({ root, source: params.source, scope, budget, includeUntracked, signal, callNative, inCodemode }), view);
+      if (maxEntries !== undefined && reply?.structuredContent && Array.isArray(reply.structuredContent.files) && reply.structuredContent.files.length > maxEntries) {
+        const totalFiles = reply.structuredContent.files.length;
+        reply.structuredContent = {
+          ...reply.structuredContent,
+          files: reply.structuredContent.files.slice(0, maxEntries),
+          complete: false,
+        };
+        if (Array.isArray(reply.content) && reply.content[0]?.type === "text") {
+          reply.content[0].text = `${reply.content[0].text}\n\n… capped to limit=${maxEntries} of ${totalFiles} changed files (partial; narrow with scope).`;
+        }
+      }
       const finalReply = attachGitHeadShiftNotice(reply, repo.topLevel);
       recordLastStructuredResult("diff", rawParams, finalReply.structuredContent, params);
       return finalReply;

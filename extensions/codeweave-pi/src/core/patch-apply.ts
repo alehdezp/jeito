@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, join, relative } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { diffArrays } from "diff";
@@ -681,28 +681,66 @@ export async function applyPatch(params: {
           validationParts,
         });
       }
-      // Surface strictly newly introduced severity === 1 (Error) diagnostics in 1-hop importers (capped to <=3 lines)
-      const importerErrorLines: string[] = [];
+      // Surface strictly newly introduced severity === 1 (Error) diagnostics in 1-hop importers,
+      // seeding `[consumerPath#HASH]` in `SnapshotStore` + attaching `±2L` context for up to 2 broken consumers!
+      const oneHopBreakBlocks: string[] = [];
       for (const impPath of importerPaths) {
-        const file = lsp.files.find(result => result.path === impPath);
-        if (!file || file.status !== "ok") continue;
+        const impCanon = canonicalMutationPath(impPath);
+        const file = lsp.files.find(result => result.path === impPath || result.path === impCanon || canonicalMutationPath(result.path) === impCanon);
+        if (!file || (file.status !== "diagnostics" && file.status !== ("ok" as unknown))) continue;
+        const diagLine = (d: any): number => {
+          const rLine = (d?.range as { start?: { line?: number } } | undefined)?.start?.line;
+          if (typeof rLine === "number" && Number.isFinite(rLine)) return rLine + 1;
+          if (typeof d?.line === "number" && Number.isFinite(d.line)) return d.line;
+          return 1;
+        };
+        const diagCol = (d: any): number => {
+          const rChar = (d?.range as { start?: { character?: number } } | undefined)?.start?.character;
+          if (typeof rChar === "number" && Number.isFinite(rChar)) return rChar + 1;
+          if (typeof d?.column === "number" && Number.isFinite(d.column)) return d.column;
+          return 1;
+        };
         const beforeKeys = new Set(
-          (beforeDiagsByPath.get(impPath) ?? [])
+          (beforeDiagsByPath.get(impPath) ?? beforeDiagsByPath.get(impCanon) ?? [])
             .filter(d => d.severity === 1)
-            .map(d => `${d.line}:${d.code ?? ""}:${d.message}`),
+            .map(d => `${diagLine(d)}:${d.code ?? ""}:${d.message ?? ""}`),
         );
         const newErrors = file.diagnostics.filter(d =>
-          d.severity === 1 && !beforeKeys.has(`${d.line}:${d.code ?? ""}:${d.message}`),
+          (d.severity === 1 || d.severity === undefined) && !beforeKeys.has(`${diagLine(d)}:${d.code ?? ""}:${d.message ?? ""}`),
         );
+        if (newErrors.length === 0) continue;
         const impDisp = displayPath(params.cwd, impPath);
-        for (const d of newErrors) {
-          importerErrorLines.push(`  ${impDisp}:${d.line}:${d.column} error${d.code ? ` [${d.code}]` : ""}: ${d.message}`);
-          if (importerErrorLines.length >= 3) break;
-        }
-        if (importerErrorLines.length >= 3) break;
+        const firstErr = newErrors[0]!;
+        const firstLine = diagLine(firstErr);
+        let snapTag = "";
+        let snippetLines: string[] = [];
+        try {
+          const rawContent = await readFile(impCanon, "utf8");
+          if (Buffer.byteLength(rawContent, "utf8") <= 512 * 1024) {
+            const normalized = normalizeToLF(stripBom(rawContent).text);
+            const lines = splitLogicalLines(normalized).lines;
+            const start = Math.max(1, firstLine - 2);
+            const end = Math.min(lines.length, firstLine + 2);
+            const seenLines: number[] = [];
+            for (let ln = start; ln <= end; ln++) {
+              seenLines.push(ln);
+              snippetLines.push(`  ${ln}:${lines[ln - 1] ?? ""}`);
+            }
+            const snap = snapshots.record(impCanon, normalized, seenLines);
+            snapTag = snap.tag;
+          }
+        } catch {}
+        const header = snapTag
+          ? `[1-Hop Break · ${impDisp}:${firstLine}#${snapTag}]`
+          : `[1-Hop Break · ${impDisp}:${firstLine}]`;
+        const errLines = newErrors.slice(0, 2).map(d =>
+          `  ${impDisp}:${diagLine(d)}:${diagCol(d)} error${d.code ? ` [${d.code}]` : ""}: ${d.message ?? "diagnostic"}`,
+        );
+        oneHopBreakBlocks.push([header, ...errLines, ...snippetLines].join("\n"));
+        if (oneHopBreakBlocks.length >= 2) break;
       }
-      if (importerErrorLines.length > 0) {
-        validationParts.push(`1-hop importer LSP errors (newly introduced):\n${importerErrorLines.join("\n")}`);
+      if (oneHopBreakBlocks.length > 0) {
+        validationParts.push(oneHopBreakBlocks.join("\n"));
       }
     } catch {
       for (const item of warmAutoItems) item.confirmation!.lsp = "unconfirmed";

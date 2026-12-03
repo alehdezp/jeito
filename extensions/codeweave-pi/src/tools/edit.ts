@@ -25,6 +25,8 @@ import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { findAffectedTests, formatAffectedTestsHint, type AffectedTestTarget } from "../core/affected-tests.ts";
 import { commitShadowEdit, simulateShadowEdit } from "../core/shadow-workspace.ts";
 import { evaluateDiffAttackSurfaceReceipt, type AttackSurfaceFileInput } from "../core/seam-digest.ts";
+import { tryClaimInlineBonusCue } from "../core/hook-arbiter-client.ts";
+import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 const EDIT_VERIFY_TIMEOUT_MS = 90_000;
 const EDIT_VERIFY_MAX_BYTES = 256 * 1024;
@@ -365,7 +367,7 @@ export function registerEditTool(
     name: "edit",
     label: "edit",
     renderShell: "self",
-    description: "Make precise changes to files using a small program: one or more [path#hash] file sections (each [path#HASH] section lands atomically — all its operations apply together or none touch disk) with intent-matched operations: structural REPLACE BLOCK AT N: / REPLACE SYMBOL <name>: for whole functions/components, REPLACE MATCH: (-OLD / +NEW) as co-primary for nested JSX/TSX/HTML/markup, and line-range REPLACE N..M: / DELETE N..M / INSERT BEFORE|AFTER N: for concise unambiguous edits. Optional verify runs a <=90s shell check in cwd (or verify:'auto' to run reverse-graph affected tests) ONLY when all file edits succeed. Optional cwd resolves relative [path#HASH] sections against resolve(ctx.cwd, cwd). Matching [path#hash] against current disk bytes authorizes edits directly; stale hashes fail cleanly with the fresh [path#CURRENT_HASH] and target lines for immediate retry. Newly introduced Tree-sitter syntax regressions refuse atomically before writing disk with culprit hunk isolation (pass ALLOW SYNTAX to bypass). Example: edit({input:'[src/a.ts#HASH]\\nREPLACE 10..12:\\n+new text'}).",
+    description: "Make precise changes to files using a small program: one or more [path#hash] file sections (each [path#HASH] section lands atomically — all its operations apply together or none touch disk) with intent-matched operations: structural REPLACE BLOCK AT N: / REPLACE SYMBOL <name>: for whole functions/components, REPLACE MATCH: (-OLD / +NEW) as co-primary for nested JSX/TSX/HTML/markup, and line-range REPLACE N..M: / DELETE N..M / INSERT BEFORE|AFTER N: for concise unambiguous edits. Optional verify runs a <=90s shell check in cwd (or verify:'auto' to run reverse-graph affected tests) ONLY when all file edits succeed. Optional cwd resolves relative [path#HASH] sections against resolve(ctx.cwd, cwd). Matching [path#hash] against current disk bytes authorizes edits directly; stale hashes fail cleanly with the fresh [path#CURRENT_HASH] and target lines for immediate retry. Newly introduced Tree-sitter syntax regressions refuse atomically before writing disk with culprit hunk isolation (pass ALLOW SYNTAX to bypass). Example: edit({input:'[src/a.ts#HASH]\\nREPLACE MATCH:\\n-  return old();\\n+  return next();', verify:'auto'}) or REPLACE SYMBOL fnName:.",
     promptGuidelines: ["Use the current [path#HASH] from read, grep, write, or a prior edit result. Match the edit mode to the target: use REPLACE BLOCK AT N: / REPLACE SYMBOL <name>: for whole functions or components, REPLACE MATCH: (-OLD / +NEW) as co-primary for nested JSX/TSX/HTML/markup where repeated closing tags make line counting error-prone, and REPLACE N..M: / DELETE N..M / INSERT BEFORE|AFTER N: for concise unambiguous line-range edits. Pass verify:'auto' (or a fast test command) to combine edit + verification in one turn."],
     parameters: editParams,
     outputSchema: EDIT_TOOL_OUTPUT_SCHEMA as any,
@@ -515,6 +517,10 @@ export function registerEditTool(
       let verifyResult: EditVerifyResult | undefined;
       let verifyFailureBridge: ReturnType<typeof extractAndRecordFailureContext>;
       let affectedTestsSummary: Record<string, unknown> | undefined;
+      const arbiterCallId = toolCallId || `edit-${Date.now()}`;
+      if (replyText.includes("[1-Hop Break ·")) {
+        tryClaimInlineBonusCue({ kind: "edit_one_hop_break", sessionId, toolCallId: arbiterCallId, priority: 100 });
+      }
       const verifyCmd = typeof params.verify === "string" ? params.verify.trim() : "";
       const allEditsSucceeded = result.details.status === "success"
         && result.details.files.length > 0
@@ -615,7 +621,9 @@ export function registerEditTool(
           });
           const hint = formatAffectedTestsHint(affected, appliedCwd, landedTargets);
           if (hint) {
-            replyText = `${replyText}\n${hint}`;
+            if (tryClaimInlineBonusCue({ kind: "edit_affected_tests", sessionId, toolCallId: arbiterCallId, priority: 40 })) {
+              replyText = `${replyText}\n${hint}`;
+            }
             affectedTestsSummary = {
               status: affected.status,
               tier1: affected.tier1.map(t => t.path),
@@ -629,6 +637,23 @@ export function registerEditTool(
         }
       }
       if (allEditsSucceeded && landedFiles.length > 0 && !signal?.aborted) {
+        try {
+          for (const file of landedFiles) {
+            const relOrPath = file.destination ?? file.path;
+            if (!relOrPath || file.operation === "delete") continue;
+            const primed = primeSubfolderConventions({
+              sessionId,
+              cwd: appliedCwd,
+              targetPath: resolve(appliedCwd, relOrPath),
+            });
+            if (primed && tryClaimInlineBonusCue({ kind: "subfolder_conventions", sessionId, toolCallId: arbiterCallId, priority: 80 })) {
+              replyText = `${replyText}\n\n${primed.text}`;
+              break;
+            }
+          }
+        } catch {
+          // Best-effort subfolder convention auto-prime never blocks or fails edit.
+        }
         try {
           const receiptInputs: AttackSurfaceFileInput[] = [];
           const editedPathsForReceipt: string[] = [];
@@ -660,8 +685,9 @@ export function registerEditTool(
             cwd: appliedCwd,
             files: receiptInputs,
             editedPaths: editedPathsForReceipt,
+            mode: "inline_edit",
           });
-          if (receipt) {
+          if (receipt && tryClaimInlineBonusCue({ kind: "edit_attack_surface", sessionId, toolCallId: arbiterCallId, priority: 30 })) {
             replyText = `${replyText}\n${receipt.text}`;
           }
         } catch {

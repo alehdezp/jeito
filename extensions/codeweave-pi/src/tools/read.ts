@@ -1,7 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { callPiNav } from "../core/pi-nav-native.ts";
 import { referenceTokenCount } from "../core/harness-result.ts";
 import { createMarkdownFrontmatterExposureState, MARKDOWN_FRONTMATTER_BUDGET, type MarkdownFrontmatterExposureState } from "../core/markdown-frontmatter.ts";
@@ -22,6 +23,138 @@ import { prewarmLspForFile } from "../core/lsp-validation.ts";
 import { expandTilde } from "../core/path-resolve.ts";
 import { snapshots } from "../core/snapshot-store.ts";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
+import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
+
+const SUITE_PLAYBOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../docs/playbooks");
+
+type PlaybookUriResolution =
+  | { kind: "none" }
+  | { kind: "error"; message: string; logicalPath: string; refused: boolean }
+  | { kind: "resolved"; logicalPath: string; resolvedRequestPath: string; realTarget: string; realPlaybooksDir: string };
+
+export function resolveJeitoPlaybookUri(rawPath: string): PlaybookUriResolution {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!/^jeito:/i.test(trimmed)) return { kind: "none" };
+  const m = /^jeito:playbooks\/(.+)$/i.exec(trimmed);
+  if (!m) {
+    return {
+      kind: "error",
+      logicalPath: trimmed,
+      refused: true,
+      message: `Read refused: unsupported jeito URI ${JSON.stringify(trimmed)} (expected jeito:playbooks/<name>.md).`,
+    };
+  }
+  let rest = m[1]!;
+  let grepSuffix = "";
+  const grepIdx = rest.indexOf("?/");
+  if (grepIdx > 0) {
+    grepSuffix = rest.slice(grepIdx);
+    rest = rest.slice(0, grepIdx);
+  }
+  let selectorSuffix = "";
+  const dcIdx = rest.indexOf("::");
+  if (dcIdx > 0) {
+    selectorSuffix = rest.slice(dcIdx);
+    rest = rest.slice(0, dcIdx);
+  } else {
+    const scMatch = /^([^:]+)(:(?:L?\d.*|full(?::raw)?|raw))$/i.exec(rest);
+    if (scMatch) {
+      rest = scMatch[1]!;
+      selectorSuffix = scMatch[2]!;
+    }
+  }
+  const rawName = rest.trim();
+  const decodedCheck = (() => {
+    try { return decodeURIComponent(rawName); } catch { return rawName; }
+  })();
+  if (
+    !rawName
+    || rawName.includes("\0")
+    || rawName.includes("\\")
+    || rawName.startsWith("/")
+    || rawName.includes("..")
+    || decodedCheck.includes("..")
+    || decodedCheck.includes("\\")
+    || decodedCheck.startsWith("/")
+    || rawName.includes("/")
+  ) {
+    return {
+      kind: "error",
+      logicalPath: `jeito:playbooks/${rawName}`,
+      refused: true,
+      message: `Read refused: playbook URI escapes docs/playbooks boundary (${JSON.stringify(trimmed)}).`,
+    };
+  }
+  const fileName = extname(rawName) ? rawName : `${rawName}.md`;
+  const logicalPath = `jeito:playbooks/${fileName}`;
+  let realPlaybooksDir: string;
+  try {
+    realPlaybooksDir = realpathSync(SUITE_PLAYBOOKS_DIR);
+  } catch {
+    return {
+      kind: "error",
+      logicalPath,
+      refused: false,
+      message: `Playbook not found: ${logicalPath}`,
+    };
+  }
+  const candidate = resolve(realPlaybooksDir, fileName);
+  if (!candidate.startsWith(`${realPlaybooksDir}${sep}`)) {
+    return {
+      kind: "error",
+      logicalPath,
+      refused: true,
+      message: `Read refused: playbook URI escapes docs/playbooks boundary (${logicalPath}).`,
+    };
+  }
+  if (!existsSync(candidate)) {
+    return {
+      kind: "error",
+      logicalPath,
+      refused: false,
+      message: `Playbook not found: ${logicalPath}`,
+    };
+  }
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(candidate);
+    const st = statSync(realTarget);
+    if (!st.isFile()) {
+      return { kind: "error", logicalPath, refused: true, message: `Read refused: playbook target is not a file (${logicalPath}).` };
+    }
+  } catch {
+    return { kind: "error", logicalPath, refused: false, message: `Playbook not found: ${logicalPath}` };
+  }
+  if (realTarget !== realPlaybooksDir && !realTarget.startsWith(`${realPlaybooksDir}${sep}`)) {
+    return {
+      kind: "error",
+      logicalPath,
+      refused: true,
+      message: `Read refused: playbook URI escapes docs/playbooks boundary (${logicalPath}).`,
+    };
+  }
+  return {
+    kind: "resolved",
+    logicalPath,
+    resolvedRequestPath: `${realTarget}${selectorSuffix}${grepSuffix}`,
+    realTarget,
+    realPlaybooksDir,
+  };
+}
+
+function scrubPlaybookHostPath(text: string, resolved: Extract<PlaybookUriResolution, { kind: "resolved" }>): string {
+  let out = text;
+  if (out.includes(resolved.realTarget)) {
+    out = out.split(resolved.realTarget).join(resolved.logicalPath);
+  }
+  if (out.includes(resolved.realPlaybooksDir)) {
+    out = out.split(resolved.realPlaybooksDir).join("jeito:playbooks");
+  }
+  if (out.includes(SUITE_PLAYBOOKS_DIR)) {
+    out = out.split(SUITE_PLAYBOOKS_DIR).join("jeito:playbooks");
+  }
+  return out;
+}
 
 const MUTATION_TOOL_NAMES = new Set(["edit", "write", "multi_edit", "apply_patch", "patch", "notebook_edit"]);
 
@@ -214,7 +347,7 @@ async function recoverMissingReadPathWithRepoFuzzy(
     return { kind: "none" };
   }
 }
-const PATH_DESCRIPTION = "One file, with selectors after it:\n- :20..40 a line range (- also accepted) · :20+10 ten lines · :20- to the end;\n- ::name or :name a function or class (single : and :: work identically for code symbols) · ::parent/heading#LEVEL a Markdown section (format below; a repeated heading resolves to its first occurrence, so use its line range for later ones);\n- comma-separated chunks combine distant regions of the same file in one call;\n- bare path returns the complete numbered file (<=400 lines / <=32 KB) or a symbol outline with exact :start..end ranges (all numbered reads return [path#HASH] ready for edit; use :full whenever you want the complete numbered file);\n- :raw plain text (includes hash on workspace files, omitted on .cache/web/); alone for the whole file, or appended to selectors for selected text.\n\nTo read a Markdown section, the selector is the heading lowercased with words joined by '-', punctuation dropped, prefixed by its parent headings joined by '/', ending in #LEVEL where LEVEL is the heading depth (# = 1, ## = 2, ### = 3). So '## The plan proposed, not yet executed' under '# The plan' is ::the-plan/the-plan-proposed-not-yet-executed#2.\n\nImages come back as the picture. Large files return a map of the file with block anchors — follow the named range instead of re-reading.";
+const PATH_DESCRIPTION = "One file, with selectors after it:\n- :20..40 a line range (- also accepted) · :20+10 ten lines · :20- to the end;\n- ::name or :name a function or class (single : and :: work identically for code symbols) · ::parent/heading#LEVEL a Markdown section (format below; a repeated heading resolves to its first occurrence, so use its line range for later ones);\n- ?/regex/ multi-hunk #HASH pre-edit slicer (e.g. 'big.ts?/CREATE TABLE/') returning merged ±context windows;\n- .json/.jsonl ShapeDigest v2 selectors like 'data.jsonl::rows:@r0..19' or 'data.json::items{id,status}:1..20';\n- logical suite playbooks via 'jeito:playbooks/<name>.md';\n- comma-separated chunks combine distant regions of the same file in one call;\n- bare path returns the complete numbered file (<=1,000 lines / <=45 KB) or a symbol outline with exact :start..end ranges (all numbered reads return [path#HASH] ready for edit; use :full whenever you want the complete numbered file);\n- :raw plain text (includes hash on workspace files, omitted on .cache/web/); alone for the whole file, or appended to selectors for selected text.\n\nTo read a Markdown section, the selector is the heading lowercased with words joined by '-', punctuation dropped, prefixed by its parent headings joined by '/', ending in #LEVEL where LEVEL is the heading depth (# = 1, ## = 2, ### = 3). So '## The plan proposed, not yet executed' under '# The plan' is ::the-plan/the-plan-proposed-not-yet-executed#2.\n\nImages come back as the picture. Large files return a map of the file with block anchors — follow the named range instead of re-reading.";
 
 // DeepSeek requires function parameters to have a top-level object schema.
 // Keep the path/paths exclusivity check in validateReadRequest() so providers
@@ -468,7 +601,7 @@ export function registerReadTool(
     name: "read",
     label: "read",
     renderShell: "self",
-    description: "Read files, named code symbols, Markdown sections, and images. Use selectors for the parts you need. For text files, a bare path returns numbered source when small enough (<=400 lines / <=64 KB), or a navigable summary. Numbered source with an edit hash is ready to edit. Single-symbol reads like read('src/a.ts::Symbol') or read('src/a.ts:Symbol') automatically attach a compact [Connected] footer with 1-hop parameter/return types and top production callers. One call can carry several selectors at once: read({paths:['docs/harness-doctrine.md::navigation-harness-doctrine/evidence-capabilities-not-routes#2','src/tools/read.ts::splitMultiFilePaths,96..106']}).",
+    description: "Read files in 4 modes: line range (`path:1..40`), named symbol/section (`path::Symbol` or `path:Symbol`), multi-hunk regex `#HASH` pre-edit slicer (`path?/regex/`), or `.json`/`.jsonl` ShapeDigest v2 (`data.jsonl::rows:@r0..19`). Also resolves `jeito:playbooks/<name>.md` and images. For text files, a bare path returns numbered source when small enough (<=1,000 lines / <=45 KB), or a navigable summary. Numbered source with an edit hash is ready to edit. Single-symbol reads like read('src/a.ts::Symbol') automatically attach a compact [Connected] footer with 1-hop parameter/return types and top production callers. Example: read({paths:['src/a.ts::Symbol','docs/spec.md:1..40']}).",
     promptGuidelines: ["Combine several selectors of one file in a single call when the parts answer one question, and batch several files in one call when none of them changes what to read next — read one at a time when each read decides the next. docs_search returns the exact section selector; copy it instead of hand-building the slug. Use a returned selector correction or candidate when it matches the intended target."],
     parameters: readParams,
     outputSchema: READ_OUTPUT_SCHEMA as any,
@@ -589,7 +722,23 @@ export function registerReadTool(
       }
 
       if (request.path !== undefined) {
-        const inlineSingle = parseInlineReadGrepShorthand(request.path);
+        const playbookRes = resolveJeitoPlaybookUri(request.path);
+        if (playbookRes.kind === "error") {
+          const errReply = {
+            isError: true,
+            content: [{ type: "text" as const, text: playbookRes.message }],
+            details: { exists: false, path: playbookRes.logicalPath, refused: playbookRes.refused },
+            structuredContent: structuredReadError(playbookRes.message, {
+              exists: false,
+              path: playbookRes.logicalPath,
+              status: playbookRes.refused ? "refused" : "error",
+            }),
+          };
+          recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+          return errReply;
+        }
+        const effectiveRequestPath = playbookRes.kind === "resolved" ? playbookRes.resolvedRequestPath : request.path;
+        const inlineSingle = parseInlineReadGrepShorthand(effectiveRequestPath);
         const effectiveSingleGrep = request.grep ?? inlineSingle.grep;
         if (effectiveSingleGrep !== undefined) {
           let grepPath = inlineSingle.path;
@@ -653,7 +802,9 @@ export function registerReadTool(
             grepResult = recovered;
           }
           const isRefused = grepResult.refused === true;
-          const finalText = `${fuzzyPrefix}${grepResult.text}`;
+          const rawFinalText = `${fuzzyPrefix}${grepResult.text}`;
+          const finalText = playbookRes.kind === "resolved" ? scrubPlaybookHostPath(rawFinalText, playbookRes) : rawFinalText;
+          if (playbookRes.kind === "resolved") grepResult.displayPath = playbookRes.logicalPath;
           const projectRoot = detectProjectRoot(grepResult.canonicalPath ?? effectiveCwd).root;
           if (!isRefused && grepResult.canonicalPath && grepResult.digest && grepResult.tag && grepResult.intervals?.length) {
             seenLedger.record({
@@ -710,7 +861,7 @@ export function registerReadTool(
           rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
           && ((rawParams as any).full === true || String((rawParams as any).mode ?? "").trim().toLowerCase() === "full"),
         );
-        const antiBlobRes = resolveAntiBlobRead(request.path, effectiveCwd, request.redactSecrets, rawFullRequested);
+        const antiBlobRes = resolveAntiBlobRead(effectiveRequestPath, effectiveCwd, request.redactSecrets, rawFullRequested);
         if (antiBlobRes.kind === "error") {
           const errReply = {
             isError: true,
@@ -743,7 +894,7 @@ export function registerReadTool(
           return reply;
         }
 
-        let effectivePath = request.path;
+        let effectivePath = effectiveRequestPath;
         let fuzzyPrefix = "";
         let result: Awaited<ReturnType<typeof renderRead>>;
         try {
@@ -753,10 +904,10 @@ export function registerReadTool(
             throw error;
           }
           let msg = error instanceof Error ? error.message : String(error);
-          const missingPath = splitPathSelector(request.path).filePath;
+          const missingPath = playbookRes.kind === "resolved" ? playbookRes.logicalPath : splitPathSelector(request.path).filePath;
           const isMissing = /file not found|ENOENT/i.test(msg);
           let recoveredResult: Awaited<ReturnType<typeof renderRead>> | undefined;
-          if (isMissing) {
+          if (isMissing && playbookRes.kind !== "resolved") {
             const recovery = await recoverMissingReadPathWithRepoFuzzy(effectiveCwd, request.path, signal);
             if (recovery.kind === "subproject") {
               effectivePath = recovery.fullRequestPath;
@@ -798,6 +949,10 @@ export function registerReadTool(
           || (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams) && typeof (rawParams as any).ifHash === "string"),
         );
         const isRefused = result.refused === true || typeof result.eofLines === "number" || /^\s*(?:The whole file was not delivered\.\n)?Read refused:/i.test(result.text);
+        if (playbookRes.kind === "resolved") {
+          result.displayPath = playbookRes.logicalPath;
+          result.text = scrubPlaybookHostPath(result.text, playbookRes);
+        }
         let text = `${fuzzyPrefix}${result.text}`;
         const extractSymbolHint = (selector: string | undefined): string | undefined => {
           if (!selector) return undefined;
@@ -817,6 +972,7 @@ export function registerReadTool(
         }
         const needsEdgesForExpect = Boolean(request.expect && /\bcallers?\b/i.test(request.expect));
         const shouldShowEdges = isAmbientEdgesEnabled()
+          && playbookRes.kind !== "resolved"
           && !isRefused
           && !result.image
           && !result.isDirectory
@@ -881,6 +1037,7 @@ export function registerReadTool(
         let connectedFooterText: string | undefined;
         if (
           isAmbientEdgesEnabled()
+          && playbookRes.kind !== "resolved"
           && Boolean(symbolHint)
           && !isRefused
           && !result.raw
@@ -910,6 +1067,33 @@ export function registerReadTool(
             }
           } catch {
             // Best-effort compact connected footer never blocks or fails read.
+          }
+        }
+        if (
+          playbookRes.kind !== "resolved"
+          && !inCodemode
+          && !isRefused
+          && !result.raw
+          && !result.image
+          && !result.isDirectory
+          && !isConditionalHash
+          && result.canonicalPath
+        ) {
+          try {
+            const primed = primeSubfolderConventions({
+              sessionId: seenSessionId,
+              cwd: effectiveCwd,
+              targetPath: result.canonicalPath,
+              projectRoot,
+            });
+            if (primed) {
+              const candidate = `${text}\n\n${primed.text}`;
+              if (referenceTokenCount(candidate) <= tokenCeiling) {
+                text = candidate;
+              }
+            }
+          } catch {
+            // Best-effort subfolder convention auto-prime never blocks or fails read.
           }
         }
         const skipSeenFull = inCodemode
@@ -1009,6 +1193,16 @@ export function registerReadTool(
         recordLastStructuredResult("read", rawParams, finalReply.structuredContent, request);
         return finalReply;
       }
+      const playbookBatchMap = new Map<string, Extract<PlaybookUriResolution, { kind: "resolved" }>>();
+      const normalizedBatchPaths = request.paths!.map(p => {
+        const pb = resolveJeitoPlaybookUri(p);
+        if (pb.kind === "resolved") {
+          playbookBatchMap.set(pb.resolvedRequestPath, pb);
+          return pb.resolvedRequestPath;
+        }
+        return p;
+      });
+      request.paths = normalizedBatchPaths;
       const hasBatchGrep = request.grep !== undefined || request.paths!.some(p => parseInlineReadGrepShorthand(p).grep !== undefined);
       if (hasBatchGrep) {
         const batchFiles: any[] = [];
@@ -1156,6 +1350,18 @@ export function registerReadTool(
         }
       }
       let batchText = batchHints.length > 0 ? `${batchHints.join("\n")}\n${result.text}` : result.text;
+      if (playbookBatchMap.size > 0) {
+        for (const pb of playbookBatchMap.values()) {
+          batchText = scrubPlaybookHostPath(batchText, pb);
+        }
+        for (const file of result.files) {
+          for (const pb of playbookBatchMap.values()) {
+            if (file.canonicalPath === pb.realTarget || file.path === pb.realTarget) {
+              file.path = pb.logicalPath;
+            }
+          }
+        }
+      }
       for (const file of result.files) {
         if (file.status === "shown" && !file.raw && file.canonicalPath && file.digest && file.tag && file.intervals?.length) {
           const hasExplicitSel = file.selectors.some(sel => splitPathSelector(sel).explicitSelector);

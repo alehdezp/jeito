@@ -59,7 +59,9 @@ export async function renderSmartSummaryWithMetadata(params: SummaryParams, opti
     if (!text) return undefined;
     const structural = await resolveStructuralBlocks({ path: input.absolutePath, text: input.text ?? "", timeoutMs: options.timeoutMs ?? 2_000, signal: options.signal });
     const blocks = structural ? visibleStructuralBlocks(structural.blocks, text, input.lines) : editableBlocks(result?.entries ?? [], text, input.lines);
-    return { text: blocks.length ? `${text}\n\n${formatBlockHint(blocks)}` : text, blocks };
+    const narrowHint = `Narrow: read(${JSON.stringify(`${input.displayPath}::Symbol`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`;
+    const suffix = blocks.length ? `${formatBlockHint(blocks)}\n${narrowHint}` : narrowHint;
+    return { text: `${text}\n\n${suffix}`, blocks };
   };
 
   const providers = [...(options.providers ?? DEFAULT_SUMMARY_PROVIDERS)].sort((a, b) => a.priority - b.priority);
