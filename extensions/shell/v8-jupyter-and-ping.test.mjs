@@ -737,9 +737,15 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   assert.match(t3FailRes.content[0].text, /✗ FAILED/);
   assert.match(t3FailRes.content[0].text, /ECONNREFUSED/);
 
-  // 5e. Verify CARDS_TEXTBOOK preserved all original sections AND includes the 4 new executed v8 cards
+  // 5e. Verify CARDS_TEXTBOOK preserved all original sections AND promoted the 4 executed v8 cards to Section 1
   assert.ok(CARDS_TEXTBOOK.includes("Recipe D: Cross-worktree dev server"), "original 570-line CARDS_TEXTBOOK must stay 100% intact");
-  assert.ok(CARDS_TEXTBOOK.includes("Card 8a:") && CARDS_TEXTBOOK.includes("Card 8d:"), "4 new executed v8 cards must be present");
+  assert.ok(
+    CARDS_TEXTBOOK.includes("@patch cm-3:10..30")
+    && CARDS_TEXTBOOK.includes("{{@<ns>:<selector>}}")
+    && CARDS_TEXTBOOK.includes("@ping")
+    && CARDS_TEXTBOOK.includes("lib:auditRoutes"),
+    "4 promoted executed v8 cards must be present in Section 1",
+  );
 });
 
 test("6. Carbon Red-Team Blockers (1, 2, 4+S2+RangeError, 5, 6+S1) & Crucible P0/P1 Self-Autopsy L3 Regressions", async (t) => {

@@ -79,3 +79,19 @@ export function setLeanCtxRuntimeRootForTests(root) {
   if (!process.env.NODE_TEST_CONTEXT) throw new Error("LeanCTX runtime override is test-only");
   rootOverride = root;
 }
+
+/**
+ * Rewrite upstream lean-ctx binary hint strings referencing `ctx_shell(raw=true)`
+ * at the runtime adapter boundary to jeito's `bash({ mode: "raw" })`.
+ */
+export function normalizeLeanCtxHints(text) {
+  if (typeof text !== "string" || !text.includes("ctx_shell")) return text;
+  return text.replace(/\bctx_shell\s*\(\s*raw\s*(?:=|:)\s*true\s*\)/gi, 'bash({ mode: "raw" })');
+}
+
+/** Format the deterministic recovery stamp appended whenever lean-ctx elides lines on large logs. */
+export function formatLeanCtxElisionNotice(elidedLines, frameRef = "sh:last") {
+  const count = Math.max(1, Math.floor(Number(elidedLines) || 0));
+  const ref = typeof frameRef === "string" && frameRef.trim() ? frameRef.trim() : "sh:last";
+  return `[elided ${count}L · full: frame:${ref} or bash({ mode: "raw" })]`;
+}

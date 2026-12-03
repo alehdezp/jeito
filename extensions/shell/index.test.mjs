@@ -1133,13 +1133,10 @@ test("polyglot auto-bypass and failure signals cover Go, Rust, Python, and JS/TS
     "pnpm lint",
     "yarn run lint:ci",
     "bun lint",
-    "git status",
-    "git status --short",
-    "curl -s http://127.0.0.1:4173",
   ]) {
     assert.equal(shouldBypassLeanCtxForAuto(cmd), true, `expected auto-bypass for: ${cmd}`);
   }
-  for (const cmd of ["ls -la", "git log -n 5", "cat README.md"]) {
+  for (const cmd of ["ls -la", "git log -n 5", "cat README.md", "git status", "curl -s http://127.0.0.1:4173"]) {
     assert.equal(shouldBypassLeanCtxForAuto(cmd), false, `unexpected auto-bypass for: ${cmd}`);
   }
 

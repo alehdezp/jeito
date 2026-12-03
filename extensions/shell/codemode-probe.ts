@@ -37,7 +37,15 @@ import type { EvidenceStore } from "./codemode-evidence.ts";
 import { applyCodemodePatchBody, computeCellHash } from "./codemode-patch.ts";
 import type { CodemodeSharedStore } from "./codemode-store.ts";
 import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue, stripAnsiSgr } from "./secret-redactor.ts";
-export type ProbeTestRunner = "auto" | "vp" | "vitest" | "jest" | "node" | "pytest" | "custom";
+export type ProbeTestRunner = "auto" | "vitest" | "jest" | "node" | "pytest" | "script" | "custom";
+
+export interface ResolvedPackageTestRunner {
+  runner: Exclude<ProbeTestRunner, "auto">;
+  binName?: string;
+  binPath?: string;
+  baseArgs?: string[];
+  scriptName?: string;
+}
 
 export interface ProbeTestOptions {
   id?: string;
@@ -427,94 +435,195 @@ function detectNearestPackageRoot(startDir: string, worldRoot: string): string {
   return root;
 }
 
-function detectRunner(
-  requested: ProbeTestRunner | undefined,
+function tokenizeScriptCommand(script: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < script.length) {
+        cur += script[++i]!;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    if (ch === "&" || ch === "|" || ch === ";") {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      break;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function resolveLocalNodeBin(binName: string, pkgRoot: string, worldRoot: string): string | undefined {
+  if (!binName || binName.includes("/") || binName.includes("\\") || binName === "." || binName === "..") {
+    return undefined;
+  }
+  const localBin = join(pkgRoot, "node_modules", ".bin", binName);
+  if (existsSync(localBin)) return localBin;
+  const rootBin = join(worldRoot, "node_modules", ".bin", binName);
+  if (existsSync(rootBin)) return rootBin;
+  return undefined;
+}
+
+function parseScriptRunnerInvocation(
+  scriptValue: string,
+  pkgRoot: string,
+  worldRoot: string,
+): { binName: string; binPath?: string; baseArgs: string[] } | undefined {
+  const tokens = tokenizeScriptCommand(scriptValue);
+  let idx = 0;
+  // Skip leading ENV=VAL assignments and cross-env wrapper
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx++;
+      continue;
+    }
+    if (tok === "cross-env" || tok === "env") {
+      idx++;
+      continue;
+    }
+    break;
+  }
+  // Unwrap package-manager exec prefixes (npx, pnpm exec, yarn, bunx)
+  if (idx < tokens.length) {
+    const head = tokens[idx]!;
+    if (head === "npx" || head === "bunx") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-")) idx++;
+    } else if (head === "pnpm" && tokens[idx + 1] === "exec") {
+      idx += 2;
+    } else if (head === "yarn" && tokens[idx + 1] === "exec") {
+      idx += 2;
+    }
+  }
+  const rawBin = tokens[idx];
+  if (!rawBin) return undefined;
+  const binName = rawBin.replace(/^\.\/node_modules\/\.bin\//, "");
+  const rest = tokens.slice(idx + 1);
+  const filteredArgs: string[] = [];
+  for (const arg of rest) {
+    // Strip watch flags and explicit glob/test-file paths so the single probe file runs cleanly
+    if (arg === "--watch" || arg === "-w" || arg === "--watchAll" || arg === "--") continue;
+    if (/[*?]/.test(arg) || /\.(?:test|spec)\.[A-Za-z0-9]+$/i.test(arg)) continue;
+    filteredArgs.push(arg);
+  }
+  const binPath = resolveLocalNodeBin(binName, pkgRoot, worldRoot);
+  return { binName, binPath, baseArgs: filteredArgs };
+}
+
+export function resolvePackageTestRunner(
   code: string,
   near: string | undefined,
   pkgRoot: string,
   worldRoot: string,
-): Exclude<ProbeTestRunner, "auto"> {
-  if (requested && requested !== "auto") return requested;
+  requested?: ProbeTestRunner,
+): ResolvedPackageTestRunner {
+  if (requested && requested !== "auto") {
+    return { runner: requested };
+  }
   const nearExt = near ? extname(near).toLowerCase() : "";
+  const hasPackageJson = existsSync(join(pkgRoot, "package.json"));
+  const hasPyproject = existsSync(join(pkgRoot, "pyproject.toml"));
   if (
     nearExt === ".py"
     || /^\s*(?:import\s+pytest|from\s+pytest\b|def\s+test_)/m.test(code)
-    || (existsSync(join(pkgRoot, "pyproject.toml")) && !existsSync(join(pkgRoot, "package.json")))
+    || (hasPyproject && !hasPackageJson)
   ) {
-    return "pytest";
+    return { runner: "pytest" };
   }
-  const hasVpBin =
-    existsSync(join(pkgRoot, "node_modules", ".bin", "vp"))
-    || existsSync(join(worldRoot, "node_modules", ".bin", "vp"));
+  if (/\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(code)) {
+    return { runner: "node" };
+  }
+
   let pkgJson: Record<string, any> | undefined;
-  try {
-    const pjPath = join(pkgRoot, "package.json");
-    if (existsSync(pjPath)) pkgJson = JSON.parse(readFileSync(pjPath, "utf8"));
-  } catch {}
-  const allDeps = { ...(pkgJson?.dependencies ?? {}), ...(pkgJson?.devDependencies ?? {}) };
-  const testScript = typeof pkgJson?.scripts?.test === "string" ? pkgJson.scripts.test : "";
-  const hasViteConfigTest = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"].some((f) => {
-    const p = join(pkgRoot, f);
-    if (!existsSync(p)) return false;
+  if (hasPackageJson) {
     try {
-      const src = readFileSync(p, "utf8");
-      return /\btest\s*:\s*\{/.test(src) || /\bfrom\s+["']vite-plus/.test(src);
-    } catch {
-      return false;
-    }
-  });
-  if (
-    hasVpBin
-    && (
-      Boolean(allDeps["vite-plus"])
-      || /\bvp\s+test\b/.test(testScript)
-      || hasViteConfigTest
-      || /\bfrom\s+["'](?:vitest|vite-plus\/test)["']|\bvi\.fn\b|\bexpect\s*\(/.test(code)
-      || nearExt === ".tsx"
-      || nearExt === ".jsx"
-    )
-  ) {
-    return "vp";
+      pkgJson = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
+    } catch {}
   }
-  const hasVitestBin =
-    existsSync(join(pkgRoot, "node_modules", ".bin", "vitest"))
-    || existsSync(join(worldRoot, "node_modules", ".bin", "vitest"));
+  const scripts = pkgJson?.scripts && typeof pkgJson.scripts === "object" ? pkgJson.scripts : undefined;
+  if (scripts) {
+    for (const scriptName of ["test:run", "test:unit", "test"] as const) {
+      const rawScript = scripts[scriptName];
+      if (typeof rawScript !== "string" || !rawScript.trim()) continue;
+      const parsed = parseScriptRunnerInvocation(rawScript, pkgRoot, worldRoot);
+      if (!parsed) continue;
+      if (parsed.binName === "node" && parsed.baseArgs.includes("--test")) {
+        return { runner: "node", scriptName };
+      }
+      if (parsed.binName === "vitest" && parsed.binPath) {
+        return { runner: "vitest", binName: "vitest", binPath: parsed.binPath, scriptName };
+      }
+      if (parsed.binName === "jest" && parsed.binPath) {
+        return { runner: "jest", binName: "jest", binPath: parsed.binPath, scriptName };
+      }
+      if (parsed.binName === "pytest" || ((parsed.binName === "python" || parsed.binName === "python3" || parsed.binName === "uv") && parsed.baseArgs.includes("pytest"))) {
+        return { runner: "pytest", scriptName };
+      }
+      if (parsed.binPath) {
+        return {
+          runner: "script",
+          binName: parsed.binName,
+          binPath: parsed.binPath,
+          baseArgs: parsed.baseArgs,
+          scriptName,
+        };
+      }
+    }
+  }
+
+  const vitestBin = resolveLocalNodeBin("vitest", pkgRoot, worldRoot);
   const hasVitestConfig =
     existsSync(join(pkgRoot, "vitest.config.ts"))
     || existsSync(join(pkgRoot, "vitest.config.mts"))
     || existsSync(join(pkgRoot, "vitest.config.js"))
     || existsSync(join(pkgRoot, "vitest.config.mjs"));
   if (
-    hasVitestBin
+    vitestBin
     && (hasVitestConfig || /\bfrom\s+["']vitest["']|\bvi\.fn\b|\bexpect\s*\(/.test(code) || nearExt === ".tsx" || nearExt === ".jsx")
   ) {
-    return "vitest";
+    return { runner: "vitest", binName: "vitest", binPath: vitestBin };
   }
-  const hasJestBin =
-    existsSync(join(pkgRoot, "node_modules", ".bin", "jest"))
-    || existsSync(join(worldRoot, "node_modules", ".bin", "jest"));
-  if (hasJestBin && /\bjest\.fn\b|\bdescribe\s*\(/.test(code)) {
-    return "jest";
+  const jestBin = resolveLocalNodeBin("jest", pkgRoot, worldRoot);
+  if (jestBin && /\bjest\.fn\b|\bdescribe\s*\(/.test(code)) {
+    return { runner: "jest", binName: "jest", binPath: jestBin };
   }
-  return "node";
+  return { runner: "node" };
 }
 
-function chooseProbeFilename(runner: Exclude<ProbeTestRunner, "auto">, near?: string, code = ""): string {
+function chooseProbeFilename(runner: Exclude<ProbeTestRunner, "auto">, near?: string): string {
   const tag = randomBytes(3).toString("hex");
   if (runner === "pytest") return `test__jeito_probe_${tag}.py`;
   const nearExt = near ? extname(near).toLowerCase() : "";
-  if (runner === "vp" || runner === "vitest" || runner === "jest" || runner === "custom") {
+  if (runner === "vitest" || runner === "jest" || runner === "script" || runner === "custom") {
     const ext = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mjs" ? nearExt : ".mjs";
     return `__jeito_probe_${tag}.spec${ext}`;
   }
-  const hasJsx = /<[A-Z][A-Za-z0-9]*[\s/>]/.test(code);
-  const ext = nearExt === ".tsx" || nearExt === ".jsx"
+  const ext = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mts"
     ? nearExt
-    : hasJsx
-      ? ".tsx"
-      : nearExt === ".ts" || nearExt === ".mts"
-        ? ".ts"
-        : ".mjs";
+    : ".mjs";
   return `__jeito_probe_${tag}.test${ext}`;
 }
 
@@ -712,10 +821,11 @@ async function executeInWorld(
     }
   }
   const hasExplicitCommand = typeof explicitCommand === "string" && explicitCommand.trim().length > 0;
-  const runner: Exclude<ProbeTestRunner, "auto"> = hasExplicitCommand
-    ? (requestedRunner && requestedRunner !== "auto" ? requestedRunner : "custom")
-    : detectRunner(requestedRunner, code, near, pkgRoot, worldReal);
-  const probeName = chooseProbeFilename(runner, near, code);
+  const resolvedRunner: ResolvedPackageTestRunner = hasExplicitCommand
+    ? { runner: requestedRunner && requestedRunner !== "auto" ? requestedRunner : "custom" }
+    : resolvePackageTestRunner(code, near, pkgRoot, worldReal, requestedRunner);
+  const runner = resolvedRunner.runner;
+  const probeName = chooseProbeFilename(runner, near);
   const probeAbs = join(nearDir, probeName);
   const probeRelPkg = relative(pkgRoot, probeAbs);
   const probeRelWorld = relative(worldReal, probeAbs);
@@ -772,11 +882,13 @@ async function executeInWorld(
       `cache_dir=${join(cacheRoot, "pytest")}`,
       probeRelPkg,
     ];
-  } else if (runner === "vp") {
-    const localBin = join(pkgRoot, "node_modules", ".bin", "vp");
-    const rootBin = join(worldDir, "node_modules", ".bin", "vp");
-    cmd = existsSync(localBin) ? localBin : existsSync(rootBin) ? rootBin : "vp";
-    args = ["test", "run", probeRelPkg];
+  } else if (runner === "script" && resolvedRunner.binPath) {
+    const pathPrefix = [join(pkgRoot, "node_modules", ".bin"), join(worldDir, "node_modules", ".bin")]
+      .filter((p) => existsSync(p))
+      .join(delimiter);
+    if (pathPrefix) env.PATH = `${pathPrefix}${env.PATH ? `${delimiter}${env.PATH}` : ""}`;
+    cmd = resolvedRunner.binPath;
+    args = [...(resolvedRunner.baseArgs ?? []), probeRelPkg];
   } else if (runner === "vitest") {
     const localBin = join(pkgRoot, "node_modules", ".bin", "vitest");
     const rootBin = join(worldDir, "node_modules", ".bin", "vitest");

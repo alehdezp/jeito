@@ -7,8 +7,8 @@ import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { leanCtxEnv } from "./lean-ctx-runtime.mjs";
-import { readLogSlice, readFilteredLogSlice, FILTER_READ_TIMEOUT_MS, logViewDetails, limitLogViewLines, formatLogView, createOutputLineCounter, countOutputChunk, finishOutputLineCount, LEAN_AUTO_COMPACT_MAX_BYTES, shouldBypassLeanCtxForAuto, isMangledLeanOutput, sanitizeLeanCtxText, extractFailureSummaryLines, readBoundedLogForFailureSummary, shouldBuildFailureSummary, readLastNonEmptyLine, preserveNodeTapSummary, herdrWorktreeMissingNodeModulesHint } from "./shell-output.mjs";
+import { leanCtxEnv, normalizeLeanCtxHints, formatLeanCtxElisionNotice } from "./lean-ctx-runtime.mjs";
+import { readLogSlice, readFilteredLogSlice, FILTER_READ_TIMEOUT_MS, logViewDetails, limitLogViewLines, formatLogView, createOutputLineCounter, countOutputChunk, finishOutputLineCount, LEAN_AUTO_COMPACT_MAX_BYTES, shouldBypassLeanCtxForAuto, shouldPreserveVerbatimOutput, countLeanElidedLines, isMangledLeanOutput, extractFailureSummaryLines, readBoundedLogForFailureSummary, shouldBuildFailureSummary, readLastNonEmptyLine, preserveNodeTapSummary, herdrWorktreeMissingNodeModulesHint } from "./shell-output.mjs";
 import { commandTargetsCredentialFile, redactSecretsText } from "./secret-redactor.ts";
 import { applyCodemodePatchBody, parseLineRangeSpec } from "./codemode-patch.ts";
 import { resolveCodemodeStateDir } from "./codemode-store.ts";
@@ -585,6 +585,7 @@ export class ShellSession {
     return join(resolveCodemodeStateDir(this), "sh-cells.json");
   }
   private loadPersistedBodies(): void {
+    this.ensureSessionWorkspace();
     const fp = this.shCellsFilePath();
     if (!fp || !existsSync(fp)) return;
     try {
@@ -679,15 +680,26 @@ export class ShellSession {
     ACTIVE_SHELL_SESSIONS.add(this);
     this.root = mkdtempSync(join(tmpdir(), "jeito-shell-"));
     this.scripts = join(this.root, "scripts");
-    mkdirSync(this.scripts, { mode: 0o700 });
     // Keep upstream configuration, including configured redaction, intact.
     // Always-tee configuration belongs to prepared runtime setup, not startup.
     this.leanDirectories = { config: join(leanCtx.root, "data"), data: join(this.root, "leanctx-data"), cache: join(this.root, "leanctx-cache") };
-    for (const directory of [this.leanDirectories.data, this.leanDirectories.cache]) mkdirSync(directory, { mode: 0o700 });
     this.launcher = join(this.root, "shell");
-    // The launcher uses an existing Node runtime as a private group anchor.
-    // It inherits no captured descriptors and never holds command completion open.
-    writeFileSync(this.launcher, `#!/bin/bash
+    this.ensureSessionWorkspace();
+  }
+  /**
+   * Self-heal session temp dirs and wrapper launcher script if OS periodic cleanup
+   * (e.g. macOS 3-day /var/folders/.../T eviction) deleted them mid-session.
+   */
+  ensureSessionWorkspace(): void {
+    if (!existsSync(this.root)) mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    if (!existsSync(this.scripts)) mkdirSync(this.scripts, { recursive: true, mode: 0o700 });
+    for (const directory of [this.leanDirectories.data, this.leanDirectories.cache]) {
+      if (!existsSync(directory)) mkdirSync(directory, { recursive: true, mode: 0o700 });
+    }
+    if (!existsSync(this.launcher)) {
+      // The launcher uses an existing Node runtime as a private group anchor.
+      // It inherits no captured descriptors and never holds command completion open.
+      writeFileSync(this.launcher, `#!/bin/bash
 "$JEITO_SHELL_NODE" "$JEITO_SHELL_ANCHOR" "$JEITO_SHELL_GROUPS" "$$" "$JEITO_SHELL_TOKEN" </dev/null >/dev/null 2>&1 &
 anchor=$!
 while [ ! -f "$JEITO_SHELL_GROUPS.$$.sock.ready" ]; do
@@ -696,6 +708,8 @@ while [ ! -f "$JEITO_SHELL_GROUPS.$$.sock.ready" ]; do
 done
 exec "$JEITO_SHELL_EXECUTABLE" "$@"
 `, { mode: 0o700 });
+      try { chmodSync(this.launcher, 0o700); } catch {}
+    }
   }
   assertOpen() { if (this.disposed) throw new Error("Shell session has shut down"); }
   timer(fn, ms) {
@@ -705,6 +719,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
   nextBodyId() { let id; do { id = `sh-${++this.bodyN}`; } while (this.bodies.has(id)); return id; }
   getBody(id) { if (!isBodyId(id) || !this.bodies.has(id)) throw new Error(`Unknown bash script ${id}`); return this.bodies.get(id); }
   makeBody(command, { save = false, id, clonedFrom } = {}) {
+    this.ensureSessionWorkspace();
     const text = String(command || "").trim();
     if (!text) throw new Error("command required");
     const body = `${text}\n`;
@@ -909,6 +924,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
   }
   start(body, raw, ctx, { onUpdate, requestedMode, stdin }: BashCallerPolicy = {}) {
     this.assertOpen();
+    this.ensureSessionWorkspace();
     const execution = this.executionContext(body.body, ctx);
     const run = ++this.runN, path = join(this.root, `run-${run}.sh`), logPath = join(this.root, `run-${run}.log`), groupsPath = join(this.root, `run-${run}.groups`);
     writeFileSync(path, execution.command, { mode: 0o700 });
@@ -1011,6 +1027,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
     try {
       const hasStdin = typeof stdin === "string";
       const useLauncher = raw || hasStdin;
+      if (!existsSync(this.launcher)) this.ensureSessionWorkspace();
       const proc = spawn(useLauncher ? this.launcher : this.leanCtx.binary, useLauncher ? [...execution.shellConfig.args, execution.command] : ["-c", execution.command], { cwd: execution.cwd, detached: true, env, stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"] });
       job.proc = proc;
       if (hasStdin && proc.stdin) {
@@ -1062,7 +1079,14 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
           const teePath = tees[tees.length - 1];
           let teeSize = 0;
           try { teeSize = statSync(teePath).size; } catch {}
-          if (job.requestedMode === "auto" && teeSize > 0 && teeSize <= LEAN_AUTO_COMPACT_MAX_BYTES) {
+          const rawSample = readLogSlice(teePath, 0, 262_144);
+          if (
+            job.requestedMode === "auto"
+            && (
+              (teeSize > 0 && teeSize <= LEAN_AUTO_COMPACT_MAX_BYTES)
+              || shouldPreserveVerbatimOutput(rawSample.text)
+            )
+          ) {
             const rawView = readLogSlice(teePath, 0, maxBytes);
             const output = job.redactCredentials ? redactSecretsText(rawView.text, { credentialFile: true }) : rawView.text;
             const safeView = job.redactCredentials ? { ...rawView, text: output } : rawView;
@@ -1070,7 +1094,6 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
             return { text: formatLogView(safeView, teePath), output, details: logViewDetails(safeView) };
           }
           const leanView = readLogSlice(job.logPath, 0, maxBytes);
-          const rawSample = readLogSlice(teePath, 0, 262_144);
           if (isMangledLeanOutput(leanView.text, rawSample.text, job.exitCode)) {
             const rawView = readLogSlice(teePath, 0, maxBytes);
             const output = job.redactCredentials ? redactSecretsText(rawView.text, { credentialFile: true }) : rawView.text;
@@ -1078,14 +1101,25 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
             job.leanFallbackUsed = true;
             return { text: formatLogView(safeView, teePath), output, details: logViewDetails(safeView) };
           }
-          const mergedOutput = sanitizeLeanCtxText(preserveNodeTapSummary(leanView.text, rawSample.text, 8));
+          let mergedOutput = normalizeLeanCtxHints(preserveNodeTapSummary(leanView.text, rawSample.text, 8));
+          const elidedLines = countLeanElidedLines(mergedOutput, rawSample.text);
+          if (elidedLines > 0) {
+            job.leanElidedLines = elidedLines;
+            const shRef = typeof job.bodyId === "string" && job.bodyId.startsWith("sh-")
+              ? `sh:${job.bodyId.slice(3)}`
+              : "sh:last";
+            const elisionNotice = formatLeanCtxElisionNotice(elidedLines, shRef);
+            if (!mergedOutput.includes(elisionNotice)) {
+              mergedOutput = mergedOutput.endsWith("\n") ? `${mergedOutput}${elisionNotice}\n` : `${mergedOutput}\n${elisionNotice}`;
+            }
+          }
           const output = job.redactCredentials ? redactSecretsText(mergedOutput, { credentialFile: true }) : mergedOutput;
           const safeView = output === leanView.text ? leanView : { ...leanView, text: output };
           return { text: formatLogView(safeView, job.logPath), output, details: logViewDetails(safeView) };
         }
       }
       const view = readLogSlice(job.logPath, 0, maxBytes);
-      const rawOrSanitized = job.raw ? view.text : sanitizeLeanCtxText(view.text);
+      const rawOrSanitized = job.raw ? view.text : normalizeLeanCtxHints(view.text);
       const output = job.redactCredentials ? redactSecretsText(rawOrSanitized, { credentialFile: true }) : rawOrSanitized;
       const safeView = job.redactCredentials || output !== view.text ? { ...view, text: output } : view;
       return { text: formatLogView(safeView, job.logPath), output, details: logViewDetails(safeView) };
@@ -1118,6 +1152,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
       ...(job.spawnError ? { spawnError: job.spawnError } : {}),
       ...(job.completionError ? { completionError: job.completionError } : {}),
       ...(job.retainedDescendants ? { retainedDescendants: true } : {}),
+      ...(job.leanElidedLines ? { leanElidedLines: job.leanElidedLines } : {}),
       ...(job.signalErrors?.length ? { signalErrors: job.signalErrors } : {}) };
   }
   async runBody(body, waitSecs, background, raw, ctx, signal, policy: BashCallerPolicy = {}) {
@@ -1222,6 +1257,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
 
   startCodemode(executor: (signal: AbortSignal, onUpdate: (result: NativeToolResult) => void) => Promise<NativeToolResult>, onUpdate?: (result: NativeToolResult) => void): CodemodeJob {
     this.assertOpen();
+    this.ensureSessionWorkspace();
     const logPath = join(this.root, `codemode-${++this.runN}.log`), fd = openSync(logPath, "w", 0o600);
     const controller = new AbortController();
     let complete!: () => void;

@@ -1305,12 +1305,21 @@ if (SOCK && TOKEN) {
     }
     if (Object.prototype.hasOwnProperty.call(obj, "rawText")) {
       const v = obj.rawText;
-      try { delete obj.rawText; Object.defineProperty(obj, "rawText", { enumerable: false, configurable: true, get() { return v; } }); } catch {}
+      if (obj.raw === true) {
+        obj.rawText = typeof v === "string" ? v : String(v ?? "");
+      } else {
+        try { delete obj.rawText; Object.defineProperty(obj, "rawText", { enumerable: false, configurable: true, get() { return v; } }); } catch {}
+      }
       return;
     }
     if (obj.status === "omitted" || obj.summarized) return;
-    if (typeof obj.text === "string" && _deriveRaw(obj) !== undefined) {
-      try { Object.defineProperty(obj, "rawText", { enumerable: false, configurable: true, get() { return _deriveRaw(this); } }); } catch {}
+    const derived = typeof obj.text === "string" ? _deriveRaw(obj) : undefined;
+    if (derived !== undefined) {
+      if (obj.raw === true) {
+        obj.rawText = derived;
+      } else {
+        try { Object.defineProperty(obj, "rawText", { enumerable: false, configurable: true, get() { return _deriveRaw(this); } }); } catch {}
+      }
     }
   };
   const _hideProp = (obj, k) => {

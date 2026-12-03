@@ -2353,6 +2353,7 @@ export interface HeapBindingRecord {
   definingCwd: string;
   upstreamBindings: string[];
   readPaths: string[];
+  readPathMtimes?: Record<string, number>;
   runIds: string[];
   epoch: number;
   volatile: boolean;
@@ -2412,6 +2413,10 @@ export interface V8ReplEvalResponse {
   memoryWarning?: string;
   staleNotices?: string[];
   heapManifest?: string;
+  heapSummary?: string;
+  heapUpdatedNames?: string[];
+  heapBindingsCount?: number;
+  heapStaleTags?: string[];
   promotedFunctions?: Array<{ name: string; path: string }>;
   readPaths?: string[];
   promptsRead?: boolean;
@@ -3019,6 +3024,7 @@ export class V8ReplEngine {
   }
 
   getHeapBindings(): HeapBindingRecord[] {
+    this.refreshHeapStalenessFromDisk();
     return [...this.heapBindings.values()].map((b) => ({
       ...b,
       upstreamBindings: [...(b.upstreamBindings ?? [])],
@@ -3027,7 +3033,66 @@ export class V8ReplEngine {
     }));
   }
 
+  private snapshotPathMtimes(paths: string[]): Record<string, number> {
+    const mtimes: Record<string, number> = {};
+    for (const rp of paths) {
+      try {
+        const abs = isAbsolute(rp) ? rp : resolve(this.defaultCwd, rp);
+        const st = REAL_FS.statSync(abs);
+        if (st.isFile()) mtimes[rp] = st.mtimeMs;
+      } catch {}
+    }
+    return mtimes;
+  }
+
+  refreshHeapStalenessFromDisk(): void {
+    const cwdCanon = canonicalizeWorkspacePath(this.defaultCwd);
+    for (const binding of this.heapBindings.values()) {
+      if (binding.staleReason || !binding.readPathMtimes) continue;
+      for (const [rp, recordedMtime] of Object.entries(binding.readPathMtimes)) {
+        try {
+          const abs = isAbsolute(rp) ? rp : resolve(this.defaultCwd, rp);
+          const st = REAL_FS.statSync(abs);
+          if (st.isFile() && st.mtimeMs > recordedMtime) {
+            const absCanon = canonicalizeWorkspacePath(abs);
+            const rel = relative(cwdCanon, absCanon).replace(/\\/g, "/");
+            const label = rel && !rel.startsWith("..") ? rel : rp;
+            binding.staleReason = `${label} edited`;
+            break;
+          }
+        } catch {}
+      }
+    }
+  }
+
+  formatCompactHeapSummary(maxItems = 6): { summary?: string; staleTags: string[]; totalCount: number } {
+    this.refreshHeapStalenessFromDisk();
+    const totalCount = this.heapBindings.size;
+    if (totalCount === 0) return { staleTags: [], totalCount: 0 };
+    const items: string[] = [];
+    const staleSet = new Set<string>();
+    for (const b of this.heapBindings.values()) {
+      if (b.staleReason) staleSet.add(b.staleReason);
+      if (items.length < maxItems) {
+        if (b.kind === "fn") {
+          items.push(`${b.name}()`);
+        } else if (b.kind === "class") {
+          items.push(`${b.name}(class)`);
+        } else {
+          items.push(`${b.name}(${b.summary})`);
+        }
+      }
+    }
+    const extra = totalCount > maxItems ? `, +${totalCount - maxItems}` : "";
+    return {
+      summary: `${items.join(", ")}${extra}`,
+      staleTags: [...staleSet].slice(0, 3),
+      totalCount,
+    };
+  }
+
   formatHeapManifest(): string | undefined {
+    this.refreshHeapStalenessFromDisk();
     if (this.heapBindings.size === 0) return undefined;
     const fns: string[] = [];
     const dataItems: string[] = [];
@@ -3379,6 +3444,7 @@ export class V8ReplEngine {
     }
     if (mergedReadPaths.size > 0) {
       rec.readPaths = [...mergedReadPaths];
+      rec.readPathMtimes = this.snapshotPathMtimes(rec.readPaths);
     }
     return { ok: true, value: newVal };
   }
@@ -3623,6 +3689,7 @@ export class V8ReplEngine {
     const staleNotices: string[] = [];
     const upstreamBindingSet = new Set<string>();
     if (!isolated) {
+      this.refreshHeapStalenessFromDisk();
       for (const ident of referencedIdents) {
         if (freshlyDeclared.has(ident)) continue;
         const rec = this.heapBindings.get(ident);
@@ -3717,6 +3784,7 @@ export class V8ReplEngine {
       const rawValue = await this.extractRemoteObject(res.result);
       const safeValue = toIpcSafeValue(rawValue);
       const promotedFunctions: Array<{ name: string; path: string }> = [];
+      const heapUpdatedNames: string[] = [];
       if (!isolated) {
         if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
           await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);
@@ -3725,6 +3793,7 @@ export class V8ReplEngine {
         const afterBindings = await this.snapshotMainBindings();
         const runId = req.runId || `cm-${this.evalCount}`;
         const readPathsArr = [...alsCtx.readPaths];
+        const readPathMtimes = this.snapshotPathMtimes(readPathsArr);
         const runIdsArr = [...alsCtx.readRuns];
         const exportedFns = extractPortableExportedFunctions(req.code, new Set(afterBindings.keys()), this.internalKeys);
         const exportedMap = new Map(exportedFns.map((f) => [f.name, f]));
@@ -3747,6 +3816,7 @@ export class V8ReplEngine {
                 promotedFunctions.push({ name, path: promotedPath });
               } catch {}
             }
+            heapUpdatedNames.push(name);
             this.heapBindings.set(name, {
               name,
               kind: classified.kind,
@@ -3756,6 +3826,7 @@ export class V8ReplEngine {
               definingCwd: callCwd,
               upstreamBindings: [...upstreamBindingSet].filter((u) => u !== name),
               readPaths: readPathsArr,
+              readPathMtimes,
               runIds: runIdsArr,
               epoch: this.currentEpoch,
               volatile: alsCtx.volatile,
@@ -3764,6 +3835,7 @@ export class V8ReplEngine {
           }
         }
       }
+      const compactHeap = this.formatCompactHeapSummary();
       const heapManifest = req.emitHeapManifest ? this.formatHeapManifest() : undefined;
       const memory = this.getMemoryStats();
       return {
@@ -3776,6 +3848,10 @@ export class V8ReplEngine {
         ...(memory.softLimitExceeded ? { memoryWarning: `REPL worker RSS (${memory.rssMB} MB) exceeded soft limit (${memory.softLimitMB} MB); consider reset().` } : {}),
         ...(staleNotices.length > 0 ? { staleNotices } : {}),
         ...(heapManifest ? { heapManifest } : {}),
+        ...(compactHeap.summary ? { heapSummary: compactHeap.summary } : {}),
+        ...(heapUpdatedNames.length > 0 ? { heapUpdatedNames } : {}),
+        ...(compactHeap.totalCount > 0 ? { heapBindingsCount: compactHeap.totalCount } : {}),
+        ...(compactHeap.staleTags.length > 0 ? { heapStaleTags: compactHeap.staleTags } : {}),
         ...(promotedFunctions.length > 0 ? { promotedFunctions } : {}),
         ...(alsCtx.readPaths.size > 0 ? { readPaths: [...alsCtx.readPaths] } : {}),
         ...(alsCtx.promptsRead ? { promptsRead: true } : {}),
@@ -4090,7 +4166,8 @@ function classifyHeapValue(val: unknown): { kind: HeapBindingRecord["kind"]; sum
     return { kind: "data", summary: `Object{${Object.keys(val as Record<string, unknown>).length}}` };
   }
   if (typeof val === "string") {
-    return { kind: "data", summary: `str(${val.length}B)` };
+    const bytes = Buffer.byteLength(val, "utf8");
+    return { kind: "data", summary: bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B` };
   }
   return { kind: "data", summary: typeof val };
 }

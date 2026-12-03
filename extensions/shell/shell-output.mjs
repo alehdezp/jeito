@@ -270,7 +270,10 @@ export function finishOutputLineCount(counter) {
 }
 export const LEAN_AUTO_COMPACT_MAX_BYTES = 12_288;
 
-const AUTO_BYPASS_LEAN_RE = /(?:^|[\s;|&`(])(?:git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+status\b|curl\b|node\b[^\n;|&]*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:--filter\s+\S+\s+)?(?:exec\s+|run\s+)?(?:test(?::[A-Za-z0-9_.-]+)?|typecheck|lint(?::[A-Za-z0-9_.-]+)?|biome|eslint|oxlint|stylelint)\b|(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?(?:vp\s+test|tsc|vitest|jest|ruff|mypy|pyright|golangci-lint|biome|eslint|oxlint|stylelint)\b|typecheck\b|go\s+(?:test|build|vet)\b|cargo\s+(?:test|check|build|clippy)\b|(?:uv\s+run\s+|python3?\s+-m\s+)?pytest\b)/;
+export const LEAN_VERBATIM_MAX_LINES = 45;
+export const LEAN_SHORT_GIT_MAX_LINES = 120;
+
+const AUTO_BYPASS_LEAN_RE = /(?:^|[\s;|&`(])(?:node\b[^\n;|&]*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:--filter\s+\S+\s+)?(?:exec\s+|run\s+)?(?:test(?::[A-Za-z0-9_.-]+)?|typecheck|lint(?::[A-Za-z0-9_.-]+)?|biome|eslint|oxlint|stylelint)\b|(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?(?:tsc|vitest|jest|ruff|mypy|pyright|golangci-lint|biome|eslint|oxlint|stylelint)\b|typecheck\b|go\s+(?:test|build|vet)\b|cargo\s+(?:test|check|build|clippy)\b|(?:uv\s+run\s+|python3?\s+-m\s+)?pytest\b)/;
 const RAW_FAILURE_SIGNAL_RE = /\bnot ok\b|✖|\bFAIL(?:ED)?\b|^FAIL\t|\[build failed\]|---\s*FAIL:|WARNING:\s*DATA RACE|\berror\[E\d+\]|Traceback \(most recent call last\)|\.go:\d+:\d+:|ERR_ASSERTION|error TS\d+|AssertionError|\bError:|\bpanic:|\bfatal:/m;
 const LEAN_FAILURE_SURVIVED_RE = /\bnot ok\b|✖|\bFAIL(?:ED)?\b|^FAIL\t|\[build failed\]|---\s*FAIL:|WARNING:\s*DATA RACE|\berror\[E\d+\]|Traceback \(most recent call last\)|\.go:\d+:\d+:|ERR_ASSERTION|error TS\d+|AssertionError|\bfailed\b|\bfailing\b|\berror:|\bpanic:|\bfatal:/im;
 const LEAN_META_LINE_RE = /^\s*(?:\[lean-ctx:[^\]]*\]|───.*───)\s*$/;
@@ -385,22 +388,19 @@ export function isMangledLeanOutput(leanText, rawText, exitCode = 0) {
     .filter(line => !LEAN_META_LINE_RE.test(line))
     .join("\n")
     .trim();
-  // HTML / JSON curl-like payloads must never have <body>/<script>/<main> or JSON structure stripped by lean-ctx
-  if (/<(?:!doctype\s+html|html\b|body\b|script\b|main\b)/i.test(raw)) {
-    const rawHasBody = /<(?:body|main|script)\b/i.test(raw);
-    const leanHasBody = /<(?:body|main|script)\b/i.test(leanContent);
-    if (rawHasBody && !leanHasBody) return true;
+  // Structured HTML/XML/SVG and JSON payloads must never have their structure mangled by lean-ctx
+  if (isHtmlOrXmlOutput(raw)) {
+    const rawHasStructuralBody = /<(?:body|main|script|svg|path|g|rect|circle)\b/i.test(raw);
+    const leanHasStructuralBody = /<(?:body|main|script|svg|path|g|rect|circle)\b/i.test(leanContent);
+    if (rawHasStructuralBody && !leanHasStructuralBody) return true;
+    if (!/<[!?]?[a-z]/i.test(leanContent)) return true;
   }
-  const trimmedRaw = raw.trim();
-  if ((trimmedRaw.startsWith("{") && trimmedRaw.endsWith("}")) || (trimmedRaw.startsWith("[") && trimmedRaw.endsWith("]"))) {
+  if (isValidJsonOutput(raw)) {
     try {
-      JSON.parse(trimmedRaw);
-      try {
-        JSON.parse(leanContent);
-      } catch {
-        return true;
-      }
-    } catch {}
+      JSON.parse(leanContent);
+    } catch {
+      return true;
+    }
   }
   const rawFailed = hasRawFailureSignals(raw);
   const leanPreservedFailure = LEAN_FAILURE_SURVIVED_RE.test(leanContent);
@@ -412,10 +412,83 @@ export function isMangledLeanOutput(leanText, rawText, exitCode = 0) {
   return false;
 }
 
-/** Replace stale upstream `ctx_shell(raw=true)` tool references with `bash({ mode: "raw" })`. */
-export function sanitizeLeanCtxText(text) {
-  if (typeof text !== "string" || !text.includes("ctx_shell")) return text;
-  return text.replace(/\bctx_shell\s*\(\s*raw\s*(?:=|:)\s*true\s*\)/gi, 'bash({ mode: "raw" })');
+export function countTextLines(text) {
+  const s = String(text ?? "");
+  if (!s) return 0;
+  const stripped = s.endsWith("\n") ? s.slice(0, -1) : s;
+  if (!stripped) return 0;
+  return stripped.split(/\r?\n/).length;
+}
+
+export function isValidJsonOutput(rawText) {
+  const trimmed = String(rawText ?? "").trim();
+  if (trimmed.length < 2) return false;
+  const isObj = trimmed.startsWith("{") && trimmed.endsWith("}");
+  const isArr = trimmed.startsWith("[") && trimmed.endsWith("]");
+  if (!isObj && !isArr) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isHtmlOrXmlOutput(rawText) {
+  const trimmed = String(rawText ?? "").trim();
+  if (!trimmed) return false;
+  if (/^(?:<!doctype\s+html\b|<html\b|<svg\b|<\?xml\b)/i.test(trimmed)) return true;
+  // Also catch HTTP response headers followed by an HTML/XML/SVG body
+  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(trimmed) && /\r?\n\r?\n\s*(?:<!doctype\s+html\b|<html\b|<svg\b|<\?xml\b)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+export function isShortGitStatusOrDiff(rawText, lineCount = countTextLines(rawText)) {
+  if (lineCount <= 0 || lineCount > LEAN_SHORT_GIT_MAX_LINES) return false;
+  const clean = String(rawText ?? "").replace(FAILURE_ANSI_SGR_RE, "");
+  const trimmed = clean.trim();
+  if (!trimmed) return false;
+  // git status (long or short/porcelain/branch)
+  if (/^(?:On branch |HEAD detached at |HEAD detached from |Not currently on any branch|## \S)/m.test(trimmed)) {
+    return true;
+  }
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length > 0 && lines.every(l => /^(?:[ MADRCU?!]{2}\s+\S|##\s+\S)/.test(l))) {
+    return true;
+  }
+  // git diff (unified diff or stat)
+  if (/^diff --git /m.test(trimmed) || (/^--- [ab]\//m.test(trimmed) && /^\+\+\+ [ab]\//m.test(trimmed) && /^@@ /m.test(trimmed))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Universal size & structure gate for lean-ctx: never apply lossy filtering to
+ * outputs <= 45 lines, valid JSON, HTML/XML/SVG documents, or short git status/diff outputs.
+ */
+export function shouldPreserveVerbatimOutput(rawText) {
+  const text = String(rawText ?? "");
+  if (!text.trim()) return false;
+  const lines = countTextLines(text);
+  if (lines <= LEAN_VERBATIM_MAX_LINES) return true;
+  if (isValidJsonOutput(text)) return true;
+  if (isHtmlOrXmlOutput(text)) return true;
+  if (isShortGitStatusOrDiff(text, lines)) return true;
+  return false;
+}
+
+/** Count lines elided by lean-ctx relative to raw output (excluding lean-ctx metadata lines). */
+export function countLeanElidedLines(leanText, rawText) {
+  const rawLines = countTextLines(rawText);
+  if (rawLines <= 0) return 0;
+  const leanContentLines = String(leanText ?? "")
+    .split(/\r?\n/)
+    .filter(line => line.length > 0 && !LEAN_META_LINE_RE.test(line))
+    .length;
+  return Math.max(0, rawLines - leanContentLines);
 }
 
 export function readLastNonEmptyLine(path, maxChars = 100) {

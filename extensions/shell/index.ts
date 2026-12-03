@@ -1,7 +1,9 @@
 // jeito Shell: compressed bash commands, reusable scripts, and background jobs. Soft waits never kill.
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { requireLeanCtxRuntime } from "./lean-ctx-runtime.mjs";
 import { ShellSession, SHELL_OUTPUT_SCHEMA, MAX_JOBS_WAIT_SECONDS } from "./shell-session.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
@@ -47,11 +49,243 @@ import {
   resolveAllowedSubagentSessionFile,
   slugifyAgentName,
 } from "./codemode-evidence.ts";
-import { isSecretWorkspacePath, stripReadSelectorSuffix } from "./secret-redactor.ts";
+import { isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
 const UI_CONDENSED_LINES = JEITO_DENSITY_BUDGETS.condensed;
 const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
+const HOOK_ARBITER_KEY = Symbol.for("pi.jeito.hookArbiter.v1");
+const SNAPSHOT_AUTHORITY_BRIDGE_KEY = Symbol.for("pi.agent.jeito.snapshotAuthority.v1");
+const BASH_FAILURE_HYDRATE_MAX_FILES = 2;
+const BASH_FAILURE_HYDRATE_RADIUS = 3;
+const BASH_FAILURE_HYDRATE_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const BASH_FAILURE_EXCLUDED_DIRS = new Set(["node_modules", "dist", ".git"]);
+
+function normalizeForSnapshotDigest(text: string): string {
+  const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  return withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[ \t\r]+(?=\n|$)/g, "");
+}
+
+/** Matches codeweave-pi's SnapshotStore SHA-256 digest byte-for-byte. */
+export function computeSnapshotDigest(text: string): string {
+  return createHash("sha256").update(normalizeForSnapshotDigest(text)).digest("hex").toUpperCase();
+}
+
+/** Matches codeweave-pi's SnapshotStore 8-hex uppercase #HASH tag. */
+export function computeSnapshotTag(text: string): string {
+  return computeSnapshotDigest(text).slice(0, 8);
+}
+
+function isHiddenOrSecretFailurePath(relOrRawPath: string): boolean {
+  if (!relOrRawPath) return true;
+  if (isSecretWorkspacePath(relOrRawPath)) return true;
+  const segments = relOrRawPath.split(/[\\/]+/).filter(Boolean);
+  for (const seg of segments) {
+    const low = seg.toLowerCase();
+    if (BASH_FAILURE_EXCLUDED_DIRS.has(seg)) return true;
+    if (low === ".env" || low.startsWith(".env.")) return true;
+    if (low === ".ssh" || low === ".aws" || low === ".gnupg") return true;
+  }
+  const base = basename(relOrRawPath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  return false;
+}
+
+function isBinaryFileBuffer(buf: Buffer): boolean {
+  const limit = Math.min(buf.length, 8192);
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function extractBashFailureLocations(output: string): Array<{ rawPath: string; line: number }> {
+  const candidates: Array<{ rawPath: string; line: number }> = [];
+  const clean = stripAnsiSgr(output);
+  for (const rawLine of clean.split(/\r?\n/)) {
+    // Python / pytest traceback: File "/path/to/foo.py", line 42
+    const pyRe = /File\s+"([^"\r\n]+)",\s+line\s+(\d+)/g;
+    for (const m of rawLine.matchAll(pyRe)) {
+      const lineNum = Number(m[2]);
+      if (m[1] && Number.isInteger(lineNum) && lineNum >= 1) candidates.push({ rawPath: m[1], line: lineNum });
+    }
+    // tsc format: path/to/file.ts(42,10)
+    const tscRe = /(?:^|[\s"'(\[])([^\s"'<>()[\]]+\.[A-Za-z0-9_-]+)\((\d+)(?:,\d+)?\)/g;
+    for (const m of rawLine.matchAll(tscRe)) {
+      const lineNum = Number(m[2]);
+      if (m[1] && Number.isInteger(lineNum) && lineNum >= 1) candidates.push({ rawPath: m[1], line: lineNum });
+    }
+    // file:// URLs or path:line(:col) from node, vitest, cargo, pytest, eslint, go
+    const colonRe = /(file:\/\/(?:\/[A-Za-z]:)?[^\s"'<>()[\]:]+|[^\s"'<>()[\]:]+\.[A-Za-z0-9_-]+):(\d+)(?::\d+)?/g;
+    for (const m of rawLine.matchAll(colonRe)) {
+      let rawPath = m[1] ?? "";
+      const lineNum = Number(m[2]);
+      if (!rawPath || !Number.isInteger(lineNum) || lineNum < 1) continue;
+      if (/^https?:\/\//i.test(rawPath) || rawPath.startsWith("node:")) continue;
+      if (rawPath.startsWith("file://")) {
+        try { rawPath = fileURLToPath(rawPath); } catch { continue; }
+      }
+      candidates.push({ rawPath, line: lineNum });
+    }
+  }
+  return candidates;
+}
+
+function canClaimHookArbiter(toolCallId: string, category: string): boolean {
+  const arbiter = (globalThis as any)[HOOK_ARBITER_KEY];
+  if (!arbiter || typeof arbiter !== "object") return true;
+  if (arbiter.disabled === true || arbiter.suppressFailureHydration === true) return false;
+  try {
+    if (typeof arbiter.claim === "function") {
+      const r = arbiter.claim.length >= 2
+        ? arbiter.claim(toolCallId, category)
+        : arbiter.claim({ toolCallId, category, owner: "shell" });
+      if (r === false || (r && typeof r === "object" && (r.allowed === false || r.ok === false))) return false;
+      return true;
+    }
+    if (typeof arbiter.tryClaim === "function") {
+      const r = arbiter.tryClaim(toolCallId, category);
+      return r !== false && !(r && typeof r === "object" && (r.allowed === false || r.ok === false));
+    }
+    if (typeof arbiter.allow === "function") {
+      return arbiter.allow(toolCallId, category) !== false;
+    }
+    if (typeof arbiter.shouldEmit === "function") {
+      return arbiter.shouldEmit(toolCallId, category) !== false;
+    }
+    if (typeof arbiter.isBlocked === "function") {
+      return !arbiter.isBlocked(toolCallId, category);
+    }
+  } catch {}
+  return true;
+}
+
+export interface BashFailureHydrationResult {
+  text: string;
+  seen: Array<{ path: string; canonicalPath: string; tag: string; digest: string; intervals: Array<{ start: number; end: number }> }>;
+  failureContext: Array<{ path: string; hash: string; line: number; excerpt: string }>;
+}
+
+/**
+ * Zero-round-trip bash failure stack `#HASH` hydrator:
+ * seeds up to 2 distinct workspace files not already fresh in SnapshotStore,
+ * returning ±3L numbered excerpts + `[path#HASH]` matching codeweave-pi's SnapshotStore digest.
+ */
+export function hydrateBashFailureStackContext(
+  output: string,
+  cwd: string,
+  opts: {
+    maxFiles?: number;
+    radius?: number;
+    freshTagsByPath?: Map<string, string>;
+  } = {},
+): BashFailureHydrationResult | undefined {
+  if (typeof output !== "string" || !output.trim()) return undefined;
+  let realCwd: string;
+  try { realCwd = realpathSync(resolve(cwd)); } catch { return undefined; }
+  const candidates = extractBashFailureLocations(output);
+  if (candidates.length === 0) return undefined;
+
+  const maxFiles = Math.max(1, opts.maxFiles ?? BASH_FAILURE_HYDRATE_MAX_FILES);
+  const radius = Math.max(1, opts.radius ?? BASH_FAILURE_HYDRATE_RADIUS);
+  const authorityBridge = (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY];
+  const seenCanonical = new Set<string>();
+  const seenRecords: BashFailureHydrationResult["seen"] = [];
+  const failureContext: BashFailureHydrationResult["failureContext"] = [];
+  const blocks: string[] = [];
+
+  for (const cand of candidates) {
+    if (failureContext.length >= maxFiles) break;
+    const rawPath = cand.rawPath.replace(/^[(\['"]+/, "").replace(/[)\]'"]+$/, "");
+    if (!rawPath || isHiddenOrSecretFailurePath(rawPath)) continue;
+    const resolvedPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realCwd, rawPath);
+    if (!existsSync(resolvedPath)) continue;
+    let realFile: string;
+    try { realFile = realpathSync(resolvedPath); } catch { continue; }
+    if (realFile === realCwd || !realFile.startsWith(realCwd + sep)) continue;
+    const relPath = relative(realCwd, realFile).split(sep).join("/");
+    if (!relPath || isHiddenOrSecretFailurePath(relPath)) continue;
+    if (seenCanonical.has(realFile)) continue;
+
+    let st;
+    try { st = statSync(realFile); } catch { continue; }
+    if (!st.isFile() || st.size <= 0 || st.size > BASH_FAILURE_HYDRATE_MAX_FILE_BYTES) continue;
+    let buf: Buffer;
+    try { buf = readFileSync(realFile); } catch { continue; }
+    if (isBinaryFileBuffer(buf)) continue;
+
+    const rawText = buf.toString("utf8");
+    const normalizedLf = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const splitRaw = normalizedLf.endsWith("\n") ? normalizedLf.slice(0, -1).split("\n") : normalizedLf.split("\n");
+    if (splitRaw.length === 0) continue;
+
+    const digest = computeSnapshotDigest(rawText);
+    const tag = digest.slice(0, 8);
+
+    // Skip files already fresh in SnapshotStore or our session fresh-tag cache
+    let alreadyFresh = opts.freshTagsByPath?.get(realFile) === tag || opts.freshTagsByPath?.get(realFile) === digest;
+    if (!alreadyFresh && authorityBridge && typeof authorityBridge === "object") {
+      try {
+        if (typeof authorityBridge.isFresh === "function" && authorityBridge.isFresh(realFile, digest)) {
+          alreadyFresh = true;
+        } else if (typeof authorityBridge.hasFresh === "function" && authorityBridge.hasFresh(realFile, digest)) {
+          alreadyFresh = true;
+        } else if (typeof authorityBridge.getSnapshot === "function") {
+          const snap = authorityBridge.getSnapshot(realFile);
+          if (snap && (snap.digest === digest || snap.tag === tag)) alreadyFresh = true;
+        }
+      } catch {}
+    }
+    if (alreadyFresh) {
+      seenCanonical.add(realFile);
+      continue;
+    }
+
+    const targetLine = Math.max(1, Math.min(splitRaw.length, cand.line));
+    const from = Math.max(1, targetLine - radius);
+    const to = Math.min(splitRaw.length, targetLine + radius);
+    const lineNumbers: number[] = [];
+    const excerptRows: string[] = [];
+    for (let n = from; n <= to; n++) {
+      lineNumbers.push(n);
+      excerptRows.push(`${n}:${splitRaw[n - 1] ?? ""}`);
+    }
+
+    let finalTag = tag;
+    let finalDigest = digest;
+    if (typeof authorityBridge?.recordSnapshotAuthority === "function") {
+      try {
+        const rec = authorityBridge.recordSnapshotAuthority(realFile, rawText, lineNumbers);
+        if (rec && typeof rec.tag === "string" && rec.tag) finalTag = rec.tag;
+        if (rec && typeof rec.digest === "string" && rec.digest) finalDigest = rec.digest;
+      } catch {}
+    }
+    opts.freshTagsByPath?.set(realFile, finalTag);
+    seenCanonical.add(realFile);
+    const excerpt = excerptRows.join("\n");
+    seenRecords.push({
+      path: relPath,
+      canonicalPath: realFile,
+      tag: finalTag,
+      digest: finalDigest,
+      intervals: [{ start: from, end: to }],
+    });
+    failureContext.push({
+      path: relPath,
+      hash: finalTag,
+      line: targetLine,
+      excerpt,
+    });
+    blocks.push(`[${relPath}#${finalTag}]\n${excerpt}`);
+  }
+
+  if (failureContext.length === 0) return undefined;
+  return {
+    text: `[failure-context]\n${blocks.join("\n\n")}`,
+    seen: seenRecords,
+    failureContext,
+  };
+}
 
 function markUsedPingOrPipe(target: unknown): void {
   if (!target || typeof target !== "object") return;
@@ -510,6 +744,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   let activeSessionKey: string | undefined;
   let activeV8Repl: V8ReplClient | undefined;
   let bashFrameSeq = 0;
+  const sessionFreshTags = new Map<string, string>();
+  const recordSessionFreshFile = (rawPath: unknown, hashOrTag: unknown, baseCwd?: string) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return;
+    if (typeof hashOrTag !== "string" || !/^[0-9A-Fa-f]{8,64}$/.test(hashOrTag)) return;
+    const cleanPath = stripReadSelectorSuffix(rawPath.trim());
+    if (!cleanPath) return;
+    try {
+      const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : resolve(baseCwd ?? process.cwd(), cleanPath);
+      const real = realpathSync(abs);
+      sessionFreshTags.set(real, hashOrTag.toUpperCase());
+    } catch {}
+  };
   const getRegisteredTools = () => {
     try {
       if (typeof pi?.getAllTools === "function") return pi.getAllTools();
@@ -874,6 +1120,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // including failed bash/jobs, all web_fetch pages[0..N], grep/refs/diff/docs_search/web_search/edit/lsp_validate/read).
     let bashFrameBadge: string | undefined;
     let bashDeltaHeader: string | undefined;
+    let bashElisionFrameUpgrade: string | undefined;
+    let bashFailureHydration: BashFailureHydrationResult | undefined;
     let t3PingOverride: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } | undefined;
     let draftStashNotice: string | undefined;
     let subagentYieldNotice: string | undefined;
@@ -937,6 +1185,21 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             bashFrameBadge = `[frame: ${recorded.canonicalId} · last:${toolName}]`;
           }
         }
+        if (toolName === "bash") {
+          if (event?.details?.leanElidedLines > 0 && shAliases.length >= 2 && joinedText.includes("full: frame:sh:last")) {
+            bashElisionFrameUpgrade = shAliases[1];
+          }
+          const isCancelled = Boolean(event?.details?.cancelled || event?.structuredContent?.cancelled);
+          const alreadyHydrated = joinedText.includes("[failure-context]") || joinedText.includes("Stack trace hydrated");
+          if (isErr && !isCancelled && !alreadyHydrated && canClaimHookArbiter(event.toolCallId, "failure-hydration")) {
+            const sourceText = joinedText || (typeof logPath === "string" && logPath ? readBoundedLogForFailureSummary(logPath) : "");
+            bashFailureHydration = hydrateBashFailureStackContext(sourceText, cwd, {
+              maxFiles: BASH_FAILURE_HYDRATE_MAX_FILES,
+              radius: BASH_FAILURE_HYDRATE_RADIUS,
+              freshTagsByPath: sessionFreshTags,
+            });
+          }
+        }
       } else if (toolName === "web_fetch") {
         const pages = event?.structuredContent?.pages ?? event?.details?.pages;
         let recordedAny = false;
@@ -987,6 +1250,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         }
         if (recordedAny) markInnerRecorded("web_fetch");
       } else if (toolName === "read") {
+        const readBaseCwd = callMeta?.cwd ?? ctx?.cwd ?? process.cwd();
+        recordSessionFreshFile(
+          event?.structuredContent?.path ?? event?.details?.path,
+          event?.structuredContent?.hash ?? event?.details?.hash,
+          readBaseCwd,
+        );
+        const readFiles = event?.structuredContent?.files ?? event?.details?.files;
+        if (Array.isArray(readFiles)) {
+          for (const f of readFiles) {
+            recordSessionFreshFile(f?.path, f?.hash, readBaseCwd);
+          }
+        }
         const candidatePaths: string[] = [];
         const singlePath = event?.details?.path ?? event?.structuredContent?.path;
         if (typeof singlePath === "string" && singlePath) candidatePaths.push(singlePath);
@@ -1205,9 +1480,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       };
     }
 
-    if (bashDeltaHeader || bashFrameBadge) {
+    if (bashDeltaHeader || bashFrameBadge || bashElisionFrameUpgrade || bashFailureHydration) {
       const baseContent = Array.isArray(event.content) ? event.content.map((b: any) => (b && typeof b === "object" ? { ...b } : b)) : [];
       let changed = false;
+      if (bashElisionFrameUpgrade) {
+        for (let i = 0; i < baseContent.length; i++) {
+          const b = baseContent[i];
+          if (b?.type === "text" && typeof b.text === "string" && b.text.includes("full: frame:sh:last")) {
+            baseContent[i] = { ...b, text: b.text.replace(/full: frame:sh:last\b/g, `full: frame:${bashElisionFrameUpgrade}`) };
+            changed = true;
+          }
+        }
+      }
       if (bashDeltaHeader) {
         const alreadyHasDelta = baseContent.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(bashDeltaHeader!));
         if (!alreadyHasDelta) {
@@ -1220,6 +1504,13 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           changed = true;
         }
       }
+      if (bashFailureHydration) {
+        const alreadyHasFc = baseContent.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes("[failure-context]"));
+        if (!alreadyHasFc) {
+          baseContent.push({ type: "text", text: `\n\n${bashFailureHydration.text}` });
+          changed = true;
+        }
+      }
       if (bashFrameBadge) {
         const alreadyHasBadge = baseContent.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(bashFrameBadge!));
         if (!alreadyHasBadge) {
@@ -1228,15 +1519,27 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         }
       }
       if (changed) {
+        const nextDetails = bashFailureHydration
+          ? { ...(event.details && typeof event.details === "object" ? event.details : {}), seen: bashFailureHydration.seen }
+          : event.details;
+        const nextStructured = bashFailureHydration && event.structuredContent && typeof event.structuredContent === "object"
+          ? { ...event.structuredContent, failureContext: bashFailureHydration.failureContext }
+          : event.structuredContent;
         return {
           content: baseContent,
-          ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
-          ...(event.details !== undefined ? { details: event.details } : {}),
+          ...(nextStructured !== undefined ? { structuredContent: nextStructured } : {}),
+          ...(nextDetails !== undefined ? { details: nextDetails } : {}),
         };
       }
     }
 
     if ((event?.toolName === "edit" || event?.toolName === "write") && !event?.isError) {
+      const mutCwd = callMeta?.cwd ?? ctx?.cwd ?? process.cwd();
+      recordSessionFreshFile(event?.structuredContent?.path ?? event?.details?.path, event?.structuredContent?.hash ?? event?.details?.hash, mutCwd);
+      const mutFiles = event?.structuredContent?.files ?? event?.details?.files;
+      if (Array.isArray(mutFiles)) {
+        for (const f of mutFiles) recordSessionFreshFile(f?.path, f?.hash, mutCwd);
+      }
       if (activeV8Repl && Array.isArray(callMeta?.paths) && callMeta.paths.length > 0) {
         void activeV8Repl.notifyRepoMutation(callMeta.paths).catch(() => {});
       }
@@ -1383,6 +1686,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     codemodeRoots.clear(); retainedCodemodeRoots.clear();
     toolCallMeta.clear();
     activeToolsCalls.clear();
+    sessionFreshTags.clear();
     capabilityLedger.reset();
     session.clearCodemodeCells();
     const nextSid = ctx?.sessionManager?.getSessionId?.();
@@ -1411,8 +1715,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     renderCall: renderBashCall,
     renderResult: renderBashResult,
     outputSchema: SHELL_OUTPUT_SCHEMA,
-    description: "Run shell commands with mode:auto (default), lean, or raw. mode: \"auto\" preserves short outputs (<=12 KB) and compiler/test failures verbatim, uses actual raw capture inside native codemode, and keeps full session logs recoverable on large streams; explicit lean/raw overrides auto (raw:true remains a compatibility alias). Soft waits never kill; unfinished direct work continues through jobs.",
-    promptSnippet: "default: bash({command}); exact capture: bash({command,mode:'raw'}); non-gating: bash({command,background:true}) then jobs({id,wait:30,delta:true}); rerun: bash({id:'sh-1',action:['run']})",
+    description: "Run shell commands with zero-copy `stdin: \"{{@<ns>:<selector>}}\"` piping (0 shell quoting / 0 RCE), `# @patch sh-N:A..B` in-place cell patching, and `background: true` -> `jobs({ untilMatch })` event-driven waits. `mode: \"auto\"` (default) preserves short outputs (<=45 lines / <=12 KB), valid JSON/HTML/XML, short git status/diff, and compiler/test failures verbatim, uses actual raw capture inside native codemode, and stamps `[elided NL · full: frame:sh:K or bash({ mode: \"raw\" })]` on large compressed logs; explicit `lean`/`raw` overrides `auto` (`raw: true` remains a compatibility alias). Soft waits never kill.",
+    promptSnippet: "default: bash({command}); pipe: bash({command,stdin:'{{@cm:last.json}}'}); patch: bash({command:'# @patch sh-1:1..10\\n...'}); bg: bash({command,background:true}) -> jobs({id,untilMatch:'Listening|FAIL'})",
     promptGuidelines: [
       "mode:auto preserves short outputs (<=12 KB) and compiler/test failures verbatim, uses actual raw capture inside native codemode, and compresses large streams while keeping the full session log recoverable on disk. Explicit lean/raw overrides auto.",
       "A fresh multiline command becomes a reusable sh-N cell; a first comment near the top becomes its scanning subtitle.",
@@ -1473,8 +1777,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   } });
 
   pi.registerTool({ name: "jobs", label: "jobs", outputSchema: SHELL_OUTPUT_SCHEMA, renderShell: "self", renderCall: renderJobsCall, renderResult: renderJobsResult,
-    description: "Inspect or control session-local command and native-script jobs. Supports single-job inspection (`id`), multi-job event barriers (`ids`, `mode: 'all' | 'any'`), and live output-stream wake regex (`untilMatch`). Soft waits (up to 600s) never stop jobs. Delta/filter/lines return bounded log views and name the exact session log. Script logs contain native-delivered text, not an invented live stdout stream. Each successful script inspection returns its newest unread nativeUpdate once, with a bounded call/status summary; nativeResult retains completed data/images and media is delivered once. term/kill cancel either kind; stop/cont apply only to command process groups. Completion cards are TUI-only and never trigger an agent turn.",
-    promptSnippet: "jobs({id?, ids?, mode?, wait?, untilMatch?, delta?, filter?, lines?, signal?})",
+    description: "Wait on, inspect, or signal background command and script jobs without sleep/poll loops. Supports live output-stream wake regex (`untilMatch`), multi-job event barriers (`ids` + `mode: 'all' | 'any'`), bounded `delta`/`filter`/`lines` log views naming the exact session log, and whole process-group control (`signal: 'term' | 'kill' | 'stop' | 'cont'`). Soft waits (up to 600s) never kill jobs; omit `id`/`ids` to list active jobs.",
+    promptSnippet: "jobs({id,wait:60,delta:true,untilMatch:'Listening|FAIL'}) · barrier: jobs({ids:['job-1','job-2'],mode:'all',wait:180}) · stop: jobs({id,signal:'term'})",
     promptGuidelines: [
       "Call jobs({}) to list active command and script jobs. Inspect a gating job before claiming completion; a completion card is human status, not model evidence.",
       "Use jobs({id:'job-1',wait:30,delta:true}) or multi-job barriers jobs({ids:['job-1','job-2'],mode:'all',wait:120,untilMatch:'FAIL|ERROR|Listening on'}) instead of repeated sleep/poll loops.",
