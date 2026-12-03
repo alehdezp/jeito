@@ -448,7 +448,7 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
         continue;
       }
       if (l.startsWith("+")) {
-        if (!sawMinus && !sawSpaceContext) break;
+        if (!explicitHeader && !sawMinus && !sawSpaceContext) break;
         for (let b = 0; b < deferredBlanks; b++) {
           if (deferredBlanksAreContext) oldLines.push("");
           newLines.push("");
@@ -472,7 +472,7 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
             && !(DIRECTIVE_HEADER.test(nextLine) && !sawSpaceContext && (sawMinus || sawPlus));
           const nextIsSameHunkMinus = nextLine.startsWith("-")
             && (explicitHeader || sawSpaceContext || !sawPlus);
-          const nextIsSameHunkPlus = nextLine.startsWith("+") && (sawMinus || sawSpaceContext);
+          const nextIsSameHunkPlus = nextLine.startsWith("+") && (explicitHeader || sawMinus || sawSpaceContext);
           if (nextIsSpaceCtx || nextIsSameHunkMinus || nextIsSameHunkPlus) {
             if (oldLines.length > 0 || newLines.length > 0) {
               deferredBlanks++;
@@ -489,7 +489,7 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
       break;
     }
     if (oldLines.length === 0 || (!sawMinus && !sawPlus)) {
-      throw new Error(`REPLACE MATCH: in ${cellId} requires at least one - line`);
+      throw new Error(`REPLACE MATCH: in ${cellId} requires at least one - or leading-space context line and at least one - or + change line`);
     }
     const matches: number[] = sparseView
       ? sparseView.findMatchLines(oldLines)
@@ -538,6 +538,18 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
     if (replace) { index++; const { start, end } = range(replace); hunks.push({ op: "replace", start, end, rows: collectRows() }); continue; }
     if (REPLACE_MATCH_LINE.test(line)) { index++; hunks.push(parseMatchHunk(true)); continue; }
     if (line.startsWith("-")) { hunks.push(parseMatchHunk(false)); continue; }
+    if (line.startsWith(" ") && !DIRECTIVE_HEADER.test(line)) {
+      let look = index + 1;
+      let hasChange = false;
+      while (look < lines.length) {
+        const probe = lines[look]!;
+        if (probe.startsWith("+") || probe.startsWith("-")) { hasChange = true; break; }
+        if (probe.startsWith(" ") && !DIRECTIVE_HEADER.test(probe)) { look++; continue; }
+        if (probe === "") { look++; continue; }
+        break;
+      }
+      if (hasChange) { hunks.push(parseMatchHunk(true)); continue; }
+    }
     const remove = DELETE_LINE.exec(line);
     if (remove) { index++; const { start, end } = range(remove); hunks.push({ op: "delete", start, end }); continue; }
     const insert = INSERT_LINE.exec(line);

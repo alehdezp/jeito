@@ -901,6 +901,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     const reminders: string[] = [];
     const effectiveCwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
     workingSetTracker.observeToolResult(event, effectiveCwd);
+    let attachedInTurnRehydration = false;
 
     if (!event?.isError) {
       const isDirectCompress = event?.toolName === "compress";
@@ -911,7 +912,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
       if (isDirectCompress || isTooltapCompress) {
         const blocksCreated = (event as any)?.details?.blocksCreated;
         if (blocksCreated === undefined || (typeof blocksCreated === "number" && blocksCreated > 0)) {
-          playbookTracker.rearmAfterCompress();
           try {
             const rehydrateTargets = extractRehydrateTargetsFromCompressEvent(event);
             const rehydrated = buildInTurnPostCompressRehydration({
@@ -924,6 +924,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
             });
             if (rehydrated.text) {
               reminders.push(rehydrated.text);
+              if (rehydrated.text.includes("[Rehydrated Files & Frames")) {
+                attachedInTurnRehydration = true;
+              }
               pi.appendEntry(POST_COMPRESS_RECALL_ENTRY_TYPE, {
                 at: Date.now(),
                 inTurn: true,
@@ -977,7 +980,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
       reminders.push(DUPLICATE_SPIN_REMINDER);
     }
     try {
-      const surfacedCards = playbookTracker.observeToolResult(event, { twoStrikeTriggered: Boolean(trigger) });
+      const surfacedCards = playbookTracker.observeToolResult(event, { twoStrikeTriggered: Boolean(trigger), cwd: effectiveCwd });
       for (const item of surfacedCards) {
         pi.appendEntry(PLAYBOOK_SURFACED_ENTRY_TYPE, { domain: item.domain, at: Date.now() });
         reminders.push(item.card);
@@ -986,10 +989,20 @@ export default function promptRuntime(pi: ExtensionAPI) {
       // Domain playbook triggers must never break tool_result flow.
     }
     if (!reminders.length) return undefined;
-    const baseContent = Array.isArray(event.content) ? event.content : [];
+    const rawBaseContent = Array.isArray(event.content) ? event.content : [];
+    const baseContent = attachedInTurnRehydration
+      ? rawBaseContent.map((block: any) => (
+          block && block.type === "text" && typeof block.text === "string"
+            ? {
+                ...block,
+                text: block.text.replace(/\s*[—–-]+\s*read these immediately if not auto-attached by your host\.?/gi, ""),
+              }
+            : block
+        ))
+      : rawBaseContent;
     return {
       content: [...baseContent, { type: "text", text: `\n\n${reminders.join("\n\n")}` }],
-      ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+      ...((event as any).structuredContent !== undefined ? { structuredContent: (event as any).structuredContent } : {}),
     };
   });
 

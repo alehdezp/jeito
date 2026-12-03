@@ -4228,6 +4228,10 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
   const lookupCode = (cellId: string) => lookupCellRecord(cellId, cellStore, session)?.code;
   const patched = expandCodemodePatch(nativeParams.code, lookupCode);
   const merged = expandCodemodeIncludes(patched, lookupCode);
+  const isPythonPatched = (interpreter ?? targetRecord?.interpreter) === "python3";
+  if (wasPatched && !isPythonPatched) {
+    validatePatchedJsTsSyntax(merged, patchTargetId ?? "cm-cell");
+  }
   return merged === nativeParams.code
     ? {
       background,
@@ -4547,6 +4551,40 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   // Native MCP distinguishes its evaluator by schema identity. Preserve provenance
   // without mutating the shared native schema or serializing a private reference.
   Object.defineProperty(parameters, Symbol.for("pi.agent.codemode.nativeParameters.v1"), { value: native.parameters });
+  const PATCH_META_SYM = Symbol.for("pi.agent.codemode.patchMeta.v1");
+  type CarriedPatchMeta = {
+    patchTargetId?: string;
+    inheritedInterpreter?: CodemodeInterpreter;
+    inheritedCwd?: string;
+    at: number;
+  };
+  const pendingPatchMetaByHash = new Map<string, CarriedPatchMeta>();
+  const recordCarriedPatchMeta = (targetObj: Record<string, unknown>, meta: CarriedPatchMeta) => {
+    Object.defineProperty(targetObj, PATCH_META_SYM, {
+      value: meta,
+      enumerable: false,
+      configurable: true,
+    });
+    if (typeof targetObj.code === "string") {
+      const hash = computeCellHash(targetObj.code);
+      pendingPatchMetaByHash.set(hash, meta);
+      if (pendingPatchMetaByHash.size > 32) {
+        const oldestKey = pendingPatchMetaByHash.keys().next().value;
+        if (oldestKey !== undefined) pendingPatchMetaByHash.delete(oldestKey);
+      }
+    }
+  };
+  const consumeCarriedPatchMeta = (paramsObj: any, codeText: unknown): CarriedPatchMeta | undefined => {
+    const direct = paramsObj && typeof paramsObj === "object" ? (paramsObj as any)[PATCH_META_SYM] as CarriedPatchMeta | undefined : undefined;
+    if (typeof codeText === "string") {
+      const hash = computeCellHash(codeText);
+      const fromMap = pendingPatchMetaByHash.get(hash);
+      if (fromMap) pendingPatchMetaByHash.delete(hash);
+      if (direct) return direct;
+      if (fromMap && Date.now() - fromMap.at < 60_000) return fromMap;
+    }
+    return direct;
+  };
   return {
     ...native,
     description: formatCodemodeDescription(native.description),
@@ -4554,7 +4592,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     prepareArguments(args: any) {
       if (!args || typeof args !== "object") return native.prepareArguments ? native.prepareArguments(args) : args;
       const cellStore = resolveCellStore();
-      const { background, interpreter, data, id: cellIdArg, action, cwd, resume, timeoutMs, nativeParams: nativeArgs } = prepareShellSource(args, session, cellStore);
+      const { background, interpreter, inheritedInterpreter, data, id: cellIdArg, action, cwd, inheritedCwd, resume, timeoutMs, nativeParams: nativeArgs, wasPatched, patchTargetId } = prepareShellSource(args, session, cellStore);
       const hasCode = typeof nativeArgs.code === "string";
       if (!hasCode && (cellIdArg !== undefined || action !== undefined)) {
         validateWorkbenchOptions({ hasCode: false, id: cellIdArg, action, background });
@@ -4571,7 +4609,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         };
       }
       const prepared = native.prepareArguments ? native.prepareArguments(nativeArgs) : nativeArgs;
-      return {
+      const out = {
         ...prepared,
         ...(cellIdArg !== undefined ? { id: cellIdArg } : {}),
         ...(action !== undefined ? { action } : {}),
@@ -4582,6 +4620,15 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         ...(resume !== undefined ? { resume } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
+      if (wasPatched) {
+        recordCarriedPatchMeta(out, {
+          patchTargetId,
+          inheritedInterpreter,
+          inheritedCwd,
+          at: Date.now(),
+        });
+      }
+      return out;
     },
     prepareLoadout(loadout: any) {
       const changes = native.prepareLoadout?.(loadout);
@@ -4605,7 +4652,18 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     async execute(id: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
       const startedAt = Date.now();
       const cellStore = resolveCellStore(ctx);
-      const { background, interpreter, inheritedInterpreter, data, id: cellIdArg, action, cwd, inheritedCwd, resume, timeoutMs, nativeParams, wasPatched, patchTargetId } = prepareShellSource(params ?? {}, session, cellStore);
+      const preparedSource = prepareShellSource(params ?? {}, session, cellStore);
+      const { background, interpreter, data, id: cellIdArg, action, cwd, resume, timeoutMs, nativeParams } = preparedSource;
+      let { inheritedInterpreter, inheritedCwd, wasPatched, patchTargetId } = preparedSource;
+      if (!wasPatched) {
+        const carried = consumeCarriedPatchMeta(params, nativeParams?.code);
+        if (carried) {
+          wasPatched = true;
+          patchTargetId = carried.patchTargetId;
+          if (!inheritedInterpreter) inheritedInterpreter = carried.inheritedInterpreter;
+          if (!inheritedCwd) inheritedCwd = carried.inheritedCwd;
+        }
+      }
       const hasCode = typeof nativeParams.code === "string";
       const { effectiveActions, cloneSpec } = validateWorkbenchOptions({ hasCode, id: cellIdArg, action, background });
       // Non-executing workbench actions: list, show, clone (without run)
@@ -4633,9 +4691,6 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       let clonedFrom: string | undefined;
       let userCode: any = nativeParams.code;
       let effectiveInterpreter: CodemodeInterpreter = interpreter ?? inheritedInterpreter ?? options.defaultInterpreter ?? "quickjs";
-      if (options.defaultInterpreter === "v8" && effectiveInterpreter === "node" && !background) {
-        effectiveInterpreter = "v8";
-      }
       let effectiveRawCwd: string | undefined = cwd ?? inheritedCwd;
       let execNativeParams = nativeParams;
 

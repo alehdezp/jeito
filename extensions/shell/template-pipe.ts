@@ -560,6 +560,49 @@ export function expandCodemodeData(
   return { expanded: expandedAny, data: next, tokens: allTokens };
 }
 
+/**
+ * Universal single-hop raw expansion of `{{@<ns>:<selector>}}` across structured string fields
+ * of any tool call (excluding top-level keys already handled by specialized carriers).
+ */
+export function expandToolArgsTokens(
+  argsObj: unknown,
+  store: EvidenceStore,
+  opts: PipeExpandOptions = {},
+  skipTopKeys?: ReadonlySet<string>,
+): { expanded: boolean; data: unknown; tokens: ResolvedPipeToken[] } {
+  const allTokens: ResolvedPipeToken[] = [];
+  let expandedAny = false;
+  const walk = (val: unknown, depth: number): unknown => {
+    if (depth > 16 || val === null || val === undefined) return val;
+    if (typeof val === "string") {
+      if (!val.includes("{{@")) return val;
+      const res = expandSingleHop(val, store, opts, (tok) => tok.text);
+      if (res.expanded) {
+        expandedAny = true;
+        allTokens.push(...res.tokens);
+      }
+      return res.text;
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => walk(item, depth + 1));
+    }
+    if (typeof val === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (depth === 0 && skipTopKeys?.has(k)) {
+          out[k] = v;
+          continue;
+        }
+        out[k] = walk(v, depth + 1);
+      }
+      return out;
+    }
+    return val;
+  };
+  const next = walk(argsObj, 0);
+  return { expanded: expandedAny, data: next, tokens: allTokens };
+}
+
 /** Expand `{{@<ns>:<selector>}}` raw for `bash.stdin` (direct fd-0 streaming: 0 quoting, 0 RCE). */
 export function expandBashStdin(
   stdin: string,
@@ -638,6 +681,24 @@ export function savePingPolicy(store: EvidenceStore, opts: { callId?: string; ag
   if (opts.agentName) store.setMeta(pingMetaKeyForAgent(opts.agentName), encoded);
 }
 
+/** Clear any stale ping policy for an agent/call (e.g. non-@ping turn or caller_ping). */
+export function clearPingPolicy(store: EvidenceStore, opts: { callId?: string; agentName?: string }): void {
+  const keys: string[] = [];
+  if (opts.callId) keys.push(pingMetaKeyForCall(opts.callId));
+  if (opts.agentName) keys.push(pingMetaKeyForAgent(opts.agentName));
+  for (const key of keys) {
+    const raw = store.getMeta(key);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as PingPolicyRecord;
+        if (parsed?.callId) store.deleteMeta(pingMetaKeyForCall(parsed.callId));
+        if (parsed?.agentName) store.deleteMeta(pingMetaKeyForAgent(parsed.agentName));
+      } catch {}
+    }
+    store.deleteMeta(key);
+  }
+}
+
 /** Check and consume a one-shot ping policy (consumeOnce: true ensures later normal turns are never silenced). */
 export function consumePingPolicy(
   store: EvidenceStore,
@@ -711,21 +772,32 @@ export function formatPingReceipt(params: {
   // Build compact Host Receipt line
   const receiptBits: string[] = [];
   if (receipt) {
-    if (receipt.headBefore && receipt.headAfter && receipt.headBefore !== receipt.headAfter) {
-      receiptBits.push(`${receipt.headBefore.slice(0, 7)}→${receipt.headAfter.slice(0, 7)}`);
-    } else if (receipt.headAfter) {
-      receiptBits.push(receipt.headAfter.slice(0, 7));
-    }
-    if (receipt.worktreeBranch) {
-      const ahead = typeof receipt.worktreeCommitsAhead === "number" && receipt.worktreeCommitsAhead > 0
-        ? `+${receipt.worktreeCommitsAhead}, `
-        : "";
-      receiptBits.push(`wt:${receipt.worktreeBranch}(${ahead}${receipt.worktreeDirty ? "dirty" : "clean"})`);
-    }
-    receiptBits.push(`${receipt.mutatedFiles.length}f`);
-    const t = receipt.testsObserved;
-    if (t.passed > 0 || t.failed > 0) {
-      receiptBits.push(`tests:${t.passed}p/${t.failed}f`);
+    const telemetryUnavailable = receipt.status === "partial"
+      && receipt.mutatedFiles.length === 0
+      && receipt.toolErrors === 0
+      && receipt.nonZeroBashExits.length === 0
+      && receipt.testsObserved.passed === 0
+      && receipt.testsObserved.failed === 0
+      && receipt.testsObserved.lastExitCode === null;
+    if (telemetryUnavailable) {
+      receiptBits.push("telemetry=unavailable");
+    } else {
+      if (receipt.headBefore && receipt.headAfter && receipt.headBefore !== receipt.headAfter) {
+        receiptBits.push(`${receipt.headBefore.slice(0, 7)}→${receipt.headAfter.slice(0, 7)}`);
+      } else if (receipt.headAfter) {
+        receiptBits.push(receipt.headAfter.slice(0, 7));
+      }
+      if (receipt.worktreeBranch) {
+        const ahead = typeof receipt.worktreeCommitsAhead === "number" && receipt.worktreeCommitsAhead > 0
+          ? `+${receipt.worktreeCommitsAhead}, `
+          : "";
+        receiptBits.push(`wt:${receipt.worktreeBranch}(${ahead}${receipt.worktreeDirty ? "dirty" : "clean"})`);
+      }
+      receiptBits.push(`${receipt.mutatedFiles.length}f`);
+      const t = receipt.testsObserved;
+      if (t.passed > 0 || t.failed > 0) {
+        receiptBits.push(`tests:${t.passed}p/${t.failed}f`);
+      }
     }
   }
   const receiptLine = receiptBits.length > 0
@@ -762,6 +834,20 @@ export function stashRejectedDraft(
   const serialized = JSON.stringify(argsObj);
   const bytes = Buffer.byteLength(serialized, "utf8");
   const kb = (bytes / 1024).toFixed(1);
+  const existingDraft = store.resolve("draft:last");
+  const containsDraftToken = /\{\{@draft:[^}\r\n]+\}\}/.test(serialized);
+  // Never overwrite draft:last with a rejected payload containing a literal {{@draft:...}} token!
+  if (containsDraftToken) {
+    if (existingDraft) {
+      return {
+        handle: existingDraft.canonicalId,
+        bytes: existingDraft.bytes,
+        fieldHint: '"{{@draft:last}}"',
+        notice: `[Preserved existing draft:last (${existingDraft.canonicalId}) — rejected payload contained a literal {{@draft:...}} token]`,
+      };
+    }
+    return { handle: "", bytes, fieldHint: "", notice: "" };
+  }
   // Pick the largest string field name for the copy-ready recovery hint
   let largestKey = "task";
   let largestLen = -1;
@@ -771,11 +857,14 @@ export function stashRejectedDraft(
       largestKey = k;
     }
   }
+  const skipOverwriteLast = Boolean(
+    existingDraft && existingDraft.tool === toolName && bytes < existingDraft.bytes,
+  );
   const meta = store.record({
     kind: "tool",
     tool: toolName,
     explicitId: "draft:next",
-    aliases: ["draft:last"],
+    aliases: skipOverwriteLast ? [] : ["draft:last"],
     trust: "user",
     payload: argsObj,
     inputText: serialized,
@@ -783,18 +872,22 @@ export function stashRejectedDraft(
     isError: true,
     label: `rejected ${toolName} (${kb} KB)`,
   });
+  const targetAlias = skipOverwriteLast ? meta.canonicalId : "draft:last";
   const fieldHint = largestKey === "task"
-    ? `"{{@draft:last.task}}"`
-    : `"{{@draft:last.${largestKey}}}"`;
-  const notice = `[Stashed rejected payload (${kb} KB) as draft:last (${meta.canonicalId}) — retry without re-typing via ${fieldHint}]`;
+    ? `"{{@${targetAlias}.task}}"`
+    : `"{{@${targetAlias}.${largestKey}}}"`;
+  const notice = skipOverwriteLast
+    ? `[Stashed rejected payload (${kb} KB) as ${meta.canonicalId} (existing draft:last preserved) — retry without re-typing via ${fieldHint}]`
+    : `[Stashed rejected payload (${kb} KB) as draft:last (${meta.canonicalId}) — retry without re-typing via ${fieldHint}]`;
   return { handle: meta.canonicalId, bytes, fieldHint, notice };
 }
 
 /** Cap echoed failed JSON arguments to <= 400 chars so tooltap/errors never dump 5,000+ chars back into context. */
 export function capEchoedErrorArgs(args: unknown, maxChars = 400): string {
   try {
-    const raw = typeof args === "string" ? args : JSON.stringify(args);
-    if (!raw) return "";
+    const serialized = typeof args === "string" ? args : JSON.stringify(args);
+    if (!serialized) return "";
+    const raw = redactSecretsText(serialized);
     if (raw.length <= maxChars) return raw;
     return `${raw.slice(0, maxChars - 24)}… [${raw.length} chars clipped]`;
   } catch {

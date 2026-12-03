@@ -1,5 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
 import { readFile, stat, realpath } from "node:fs/promises";
-import { extname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { walkFiles } from "./walk.ts";
 import { type HarnessEnvelope } from "./harness-result.ts";
 import { isUnconfiguredTypeScriptProject, isWarm, onLspIdleShutdown, peekWarmFileDiagnostics, primaryServerId, queryWarmCodeActions as queryWarmCodeActionsClient, resolveLspProjectRoot, type LspDiagnostic } from "./lsp-client.ts";
@@ -60,10 +61,21 @@ export async function validateLspPaths(input: {
 
   const byPath = new Map<string, LspFileResult>();
   const supported: string[] = [];
+  const keptRequested: Array<{ path: string; note?: string; fromDirectory?: boolean }> = [];
   for (const item of requested) {
-    if (item.note) byPath.set(item.path, { path: item.path, status: "skipped", diagnostics: [], note: item.note });
-    else if (!service.supportsLSP(item.path)) byPath.set(item.path, { path: item.path, status: "unsupported", diagnostics: [], note: "No primary language server candidate." });
-    else supported.push(item.path);
+    if (item.note) {
+      byPath.set(item.path, { path: item.path, status: "skipped", diagnostics: [], note: item.note });
+      keptRequested.push(item);
+    } else if (!service.supportsLSP(item.path)) {
+      // Silently skip non-LSP files (e.g. .json configs) discovered during directory expansion;
+      // only report Unsupported on explicitly named file paths!
+      if (item.fromDirectory) continue;
+      byPath.set(item.path, { path: item.path, status: "unsupported", diagnostics: [], note: "No primary language server candidate." });
+      keptRequested.push(item);
+    } else {
+      supported.push(item.path);
+      keptRequested.push(item);
+    }
   }
 
   const groups = dependencies.groupFiles(supported);
@@ -113,8 +125,9 @@ export async function validateLspPaths(input: {
     }
   }, input.signal);
 
-  const files = requested.map(item => byPath.get(item.path) ?? { path: item.path, status: "unconfirmed" as const, diagnostics: [], note: "Validation did not complete." });
-  return { root, files, text: renderLspResults(files), envelope: lspEnvelope(files) };
+  const files = keptRequested.map(item => byPath.get(item.path) ?? { path: item.path, status: "unconfirmed" as const, diagnostics: [], note: "Validation did not complete." });
+  const provenanceFooter = formatLspProvenanceFooter(root, files, groups);
+  return { root, files, text: renderLspResults(files, provenanceFooter), envelope: lspEnvelope(files) };
 }
 
 export async function shutdownLspValidation(): Promise<void> {
@@ -271,8 +284,8 @@ async function loadDefaultDependencies(): Promise<LspDependencies> {
   };
 }
 
-async function collectRequestedFiles(root: string, paths: string[], limit: number, signal?: AbortSignal): Promise<Array<{ path: string; note?: string }>> {
-  const ordered: Array<{ path: string; note?: string }> = [];
+async function collectRequestedFiles(root: string, paths: string[], limit: number, signal?: AbortSignal): Promise<Array<{ path: string; note?: string; fromDirectory?: boolean }>> {
+  const ordered: Array<{ path: string; note?: string; fromDirectory?: boolean }> = [];
   const seen = new Set<string>();
   for (const authored of paths) {
     if (signal?.aborted) break;
@@ -281,15 +294,19 @@ async function collectRequestedFiles(root: string, paths: string[], limit: numbe
     if (!canonical) { ordered.push({ path: candidate, note: "Path does not exist." }); continue; }
     const info = await stat(canonical);
     const found: string[] = [];
+    let fromDirectory = false;
     if (info.isFile()) found.push(canonical);
-    else if (info.isDirectory()) for await (const file of walkFiles(canonical, limit + 1, { signal })) found.push(await realpath(file));
+    else if (info.isDirectory()) {
+      fromDirectory = true;
+      for await (const file of walkFiles(canonical, limit + 1, { signal })) found.push(await realpath(file));
+    }
     else { ordered.push({ path: canonical, note: "Path is not a regular file or directory." }); continue; }
     found.sort((a, b) => a.localeCompare(b));
     for (const file of found) {
       if (seen.has(file)) continue;
       if (seen.size >= limit) throw new Error(`lsp_validate resolved more than ${limit} files; narrow paths or raise limit up to 100.`);
       seen.add(file);
-      ordered.push({ path: file });
+      ordered.push({ path: file, fromDirectory });
     }
   }
   return ordered;
@@ -318,7 +335,81 @@ async function runBounded<T>(operation: (signal: AbortSignal) => Promise<T>, par
   finally { if (timer) clearTimeout(timer); if (parentAbort) parent?.removeEventListener("abort", parentAbort); }
 }
 
-function renderLspResults(files: LspFileResult[]): string {
+function stripJsonCommentsForTsconfig(raw: string): string {
+  return raw
+    .replace(/"(?:\\.|[^"\\\r\n])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, (m) => (m[0] === "/" ? " " : m))
+    .replace(/,\s*([}\]])/g, "$1");
+}
+
+function inspectTsLspProvenance(root: string, tsFiles: LspFileResult[]): { configMode: string; hasLocalNodeTypes: boolean } {
+  const startDirs = [tsFiles[0] ? dirname(tsFiles[0].path) : root, root];
+  let configMode = "default-config";
+  let foundConfig = false;
+  let hasLocalNodeTypes = false;
+
+  for (const startDir of startDirs) {
+    let cur = resolve(startDir);
+    for (let depth = 0; depth < 6; depth++) {
+      if (!hasLocalNodeTypes && existsSync(join(cur, "node_modules", "@types", "node"))) {
+        hasLocalNodeTypes = true;
+      }
+      if (!foundConfig) {
+        const tsconfigPath = join(cur, "tsconfig.json");
+        if (existsSync(tsconfigPath)) {
+          foundConfig = true;
+          try {
+            const parsed = JSON.parse(stripJsonCommentsForTsconfig(readFileSync(tsconfigPath, "utf8")));
+            const strictVal = parsed?.compilerOptions?.strict;
+            if (strictVal === true) configMode = "strict";
+            else if (strictVal === false) configMode = "non-strict";
+            else configMode = "tsconfig";
+          } catch {
+            configMode = "tsconfig";
+          }
+        }
+      }
+      if (existsSync(join(cur, ".git"))) break;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return { configMode, hasLocalNodeTypes };
+}
+
+function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups: ServerGroup[]): string | undefined {
+  const checkedFiles = files.filter((f) => f.status === "clean" || f.status === "diagnostics");
+  if (checkedFiles.length === 0) return undefined;
+
+  const serverLabels = new Set<string>();
+  for (const g of groups) {
+    if (!g.id) continue;
+    serverLabels.add(g.id === "typescript" ? "tsserver" : g.id);
+  }
+  if (serverLabels.size === 0) {
+    for (const f of checkedFiles) {
+      const ext = extname(f.path).toLowerCase();
+      if ([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) serverLabels.add("tsserver");
+      else if (ext === ".py" || ext === ".pyi") serverLabels.add("python");
+      else if (ext === ".go") serverLabels.add("go");
+      else if (ext === ".rs") serverLabels.add("rust");
+    }
+  }
+  const serverStr = serverLabels.size > 0 ? [...serverLabels].join("+") : "lsp";
+  const bits: string[] = [serverStr];
+  if (serverLabels.has("tsserver")) {
+    const tsFiles = checkedFiles.filter((f) => /\.(?:[cm]?[jt]sx?)$/i.test(f.path));
+    const prov = inspectTsLspProvenance(root, tsFiles);
+    bits.push(prov.configMode);
+    if (!prov.hasLocalNodeTypes) {
+      bits.push("bundled @types/node fallback");
+    }
+  }
+  bits.push(`${checkedFiles.length} file(s) checked`);
+  return `[LSP: ${bits.join(" · ")}]`;
+}
+
+function renderLspResults(files: LspFileResult[], provenanceFooter?: string): string {
   if (files.length === 0) return "LSP validation: no files resolved.";
   const rows = ["LSP validation:"];
   for (const file of files) {
@@ -326,6 +417,7 @@ function renderLspResults(files: LspFileResult[]): string {
     for (const diagnostic of file.diagnostics) rows.push(`  severity ${diagnostic.severity ?? "?"}: ${diagnostic.message ?? "diagnostic"}`);
   }
   if (files.some(file => file.status === "unconfirmed")) rows.push("Retry guidance: do not rerun the unchanged validation. Change the diagnostic hypothesis, server/setup state, scope, or input; otherwise retain the result as unconfirmed and use a distinct owning check.");
+  if (provenanceFooter) rows.push(provenanceFooter);
   return rows.join("\n");
 }
 

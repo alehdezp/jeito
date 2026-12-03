@@ -315,3 +315,32 @@ test("CHECK LSP collapses repeated same-file requests to one final landed canoni
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].map(file => basename(file)), ["checked.ts"]);
 });
+
+test("directory expansion silently skips non-LSP .json files, explicit .json still reports Unsupported, and 1-line provenance footer reports tsserver config + bundled @types/node fallback", async () => {
+  const cwd = await fixture();
+  await writeFile(join(cwd, "package.json"), '{"name":"demo"}\n');
+  await writeFile(join(cwd, "tsconfig.json"), '{\n  // strict mode\n  "compilerOptions": { "strict": true }\n}\n');
+  await mkdir(join(cwd, "src"), { recursive: true });
+  await writeFile(join(cwd, "src", "clean.ts"), "export const x: number = 1;\n");
+  const { dependencies } = fakeDependencies();
+
+  // Directory expansion MUST silently skip package.json / tsconfig.json (zero Unsupported noise)
+  const dirRes = await validateLspPaths({ cwd, paths: ["."], dependencies });
+  assert.equal(dirRes.files.length, 1);
+  assert.equal(basename(dirRes.files[0].path), "clean.ts");
+  assert.equal(dirRes.files[0].status, "clean");
+  assert.doesNotMatch(dirRes.text, /Unsupported:/);
+  assert.match(dirRes.text, /\[LSP: tsserver · strict · bundled @types\/node fallback · 1 file\(s\) checked\]/);
+
+  // Explicit package.json MUST still report Unsupported
+  const explicitRes = await validateLspPaths({ cwd, paths: ["package.json"], dependencies });
+  assert.equal(explicitRes.files.length, 1);
+  assert.equal(explicitRes.files[0].status, "unsupported");
+  assert.match(explicitRes.text, /Unsupported: .*package\.json/);
+
+  // When local node_modules/@types/node exists, omit bundled fallback note
+  await mkdir(join(cwd, "node_modules", "@types", "node"), { recursive: true });
+  const localTypesRes = await validateLspPaths({ cwd, paths: ["src/clean.ts"], dependencies });
+  assert.match(localTypesRes.text, /\[LSP: tsserver · strict · 1 file\(s\) checked\]/);
+  assert.doesNotMatch(localTypesRes.text, /bundled @types\/node fallback/);
+});

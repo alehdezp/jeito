@@ -305,12 +305,44 @@ function hashValue(value: unknown): string {
 }
 
 function capErrorTextArgs(text: string): string {
-  if (!text || text.length <= MAX_ECHOED_ERROR_ARG_CHARS * 4) return text;
-  // Cap echoed JSON argument blobs inside error responses so failed 5KB+ payloads never bounce back into context
-  return text.replace(/(\{[\s\S]{500,}\})/g, (blob) => {
+  if (!text) return text;
+  const safe = redactSecretsText(text);
+  if (safe.length <= MAX_ECHOED_ERROR_ARG_CHARS) return safe;
+  // Cap echoed JSON argument blobs inside error responses so failed payloads never bounce back into context
+  return safe.replace(/(\{[\s\S]{399,}\})/g, (blob) => {
     if (blob.length <= MAX_ECHOED_ERROR_ARG_CHARS) return blob;
     return `${blob.slice(0, MAX_ECHOED_ERROR_ARG_CHARS - 26)}… [${blob.length} chars clipped]`;
   });
+}
+
+const TOOLTAP_PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const TOOLTAP_KNOWN_TOKEN_RE = /\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g;
+const TOOLTAP_CONTEXTUAL_SK_RE = /(\b(?:token|bearer|api[_-]?key|secret)\s*[:=]?\s*)sk-[A-Za-z0-9_-]{6,}\b/gi;
+const TOOLTAP_GOOGLE_OAUTH_RE = /(?<![A-Za-z0-9_])ya29\.[A-Za-z0-9._-]{16,}/g;
+const TOOLTAP_BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/-]{12,}=*)/gi;
+const TOOLTAP_EXACT_CRED_KEYS =
+  "apiKey|api_key|api-key|apikey|x-api-key|access|refresh|accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|sessionToken|session_token|bearerToken|bearer_token|oauthToken|oauth_token|clientSecret|client_secret|appSecret|app_secret|signingSecret|signing_secret|webhookSecret|webhook_secret|privateKey|private_key|secretKey|secret_key|password|passwd|pwd|secret|token|cookie|credential|credentials|authorization|Authorization|databaseUrl|database_url|connectionString|connection_string";
+const TOOLTAP_UPPER_ENV_KEYS =
+  "(?:(?:[A-Z][A-Z0-9_]*_)?(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIAL|CREDENTIALS|COOKIE|AUTH)(?:_[A-Z0-9_]+)*|DATABASE_URL|CONNECTION_STRING)";
+const TOOLTAP_JSON_CRED_RE = new RegExp(`("(?:${TOOLTAP_EXACT_CRED_KEYS})"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n])+)"`, "g");
+const TOOLTAP_JSON_ENV_RE = new RegExp(`("${TOOLTAP_UPPER_ENV_KEYS}"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n])+)"`, "g");
+const TOOLTAP_URL_CRED_RE = new RegExp(`([?&#](?:${TOOLTAP_EXACT_CRED_KEYS}|auth|key|sig|signature)=)([^&#\\s"'<>\`]+)`, "gi");
+const TOOLTAP_ENV_QUOTED_RE = new RegExp(`((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?${TOOLTAP_UPPER_ENV_KEYS}[ \\t]*=[ \\t]*)(["'])((?:\\\\.|[^"'\\\\\\r\\n])+)\\2`, "gm");
+const TOOLTAP_ENV_BARE_RE = new RegExp(`((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?${TOOLTAP_UPPER_ENV_KEYS}[ \\t]*=[ \\t]*)([^\\s"'#;,]+)`, "gm");
+
+function redactSecretsText(text: string): string {
+  if (typeof text !== "string" || !text) return text;
+  return text
+    .replace(TOOLTAP_PEM_KEY_RE, "[REDACTED_PRIVATE_KEY]")
+    .replace(TOOLTAP_CONTEXTUAL_SK_RE, "$1[REDACTED]")
+    .replace(TOOLTAP_KNOWN_TOKEN_RE, "[REDACTED]")
+    .replace(TOOLTAP_GOOGLE_OAUTH_RE, "[REDACTED]")
+    .replace(TOOLTAP_BEARER_RE, "$1[REDACTED]")
+    .replace(TOOLTAP_JSON_CRED_RE, (full, prefix, val) => (val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`))
+    .replace(TOOLTAP_JSON_ENV_RE, (full, prefix, val) => (val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`))
+    .replace(TOOLTAP_URL_CRED_RE, (full, prefix, val) => (val === "[REDACTED]" ? full : `${prefix}[REDACTED]`))
+    .replace(TOOLTAP_ENV_QUOTED_RE, (full, prefix, quote, val) => (val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`))
+    .replace(TOOLTAP_ENV_BARE_RE, (full, prefix, val) => (val === "[REDACTED]" ? full : `${prefix}[REDACTED]`));
 }
 
 function maybeStashRejectedPayload(toolName: string, argsObj: unknown, ctx?: unknown): string | undefined {
@@ -322,11 +354,12 @@ function maybeStashRejectedPayload(toolName: string, argsObj: unknown, ctx?: unk
     return undefined;
   }
   if (serialized.length < REJECTED_DRAFT_MIN_CHARS) return undefined;
+  if (/\{\{@draft:[^}\r\n]+\}\}/.test(serialized)) return undefined;
   const stasher = (globalThis as any)[STASH_REJECTED_DRAFT_KEY];
   if (typeof stasher === "function") {
     try {
       const res = stasher(toolName, argsObj, ctx);
-      if (typeof res?.notice === "string") return res.notice;
+      if (res && typeof res.notice === "string") return res.notice || undefined;
     } catch {}
   }
   const kb = (Buffer.byteLength(serialized, "utf8") / 1024).toFixed(1);
@@ -1171,8 +1204,9 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
           const isError = Boolean(outcome?.isError);
           if (isError) {
             for (let i = 0; i < content.length; i++) {
-              if (content[i]?.type === "text" && typeof content[i].text === "string") {
-                content[i] = { ...content[i], text: capErrorTextArgs(content[i].text) };
+              const block = content[i];
+              if (block?.type === "text" && typeof block.text === "string") {
+                content[i] = { ...block, text: capErrorTextArgs(redactSecretsText(block.text)) };
               }
             }
             const errText = content

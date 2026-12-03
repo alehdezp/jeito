@@ -237,7 +237,7 @@ test("In-turn post-compress rehydration hydrates files via SnapshotStore hook, p
   }
 });
 
-test("Once-per-domain situational playbook auto-triggers respect <=380 token cap, fire once, and re-arm after compress", async () => {
+test("Once-per-domain situational playbook auto-triggers respect <=380 token cap, fire strictly once per session (never re-arm after compress), context-gate browser-and-ui, and skip shell-frames-and-teams when @ping/{{@...}} already used", async () => {
   // 1. Verify every pre-compiled tactical card is <= 380 tokens and points to read("<playbooks-dir>/<file>.md")
   for (const domain of ["browser-and-ui", "research-and-vaults", "shell-frames-and-teams", "code-and-debugging"] as const) {
     const card = buildDomainPlaybookCard(domain);
@@ -246,7 +246,7 @@ test("Once-per-domain situational playbook auto-triggers respect <=380 token cap
     assert.match(card, new RegExp(`${domain}\\.md`));
   }
 
-  // 2. Verify exact first-contact triggers + once-per-domain deduplication + re-arm on compress
+  // 2. Verify exact first-contact triggers + strictly once-per-session deduplication (never re-arm on compress)
   const tracker = createDomainPlaybookTracker({ isEgoInstalled: () => true });
 
   // browser-and-ui on 1st .tsx read
@@ -278,21 +278,36 @@ test("Once-per-domain situational playbook auto-triggers respect <=380 token cap
   assert.equal(fail2.length, 1);
   assert.equal(fail2[0]!.domain, "code-and-debugging");
 
-  // Re-arm after compress -> domains fire cleanly again!
+  // Strictly once per session: rearmAfterCompress MUST NOT re-fire surfaced domains!
   tracker.rearmAfterCompress();
   const afterCompress = tracker.observeToolResult({ toolName: "docs_search", content: [] });
-  assert.equal(afterCompress.length, 1);
-  assert.equal(afterCompress[0]!.domain, "research-and-vaults");
+  assert.equal(afterCompress.length, 0);
 
-  // 3. End-to-end hook wiring via promptRuntime records `jeito-playbook-surfaced` entry and re-arms on compress!
+  // 3. End-to-end hook wiring via promptRuntime: strictly once per session, context-gated browser-and-ui, @ping/{{@...}} skip!
   const dir = mkdtempSync(join(tmpdir(), "jeito-v8-playbook-hook-"));
+  const uiDir = mkdtempSync(join(tmpdir(), "jeito-v8-playbook-ui-"));
   const prevEgo = process.env.EGO_BROWSER_INSTALLED;
   process.env.EGO_BROWSER_INSTALLED = "1";
   try {
+    // Headless repo (no frontend deps or dev/preview scripts) -> browser-and-ui MUST NOT fire on .tsx read!
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "headless-lib", scripts: { test: "node --test" } }), "utf8");
+    writeFileSync(join(uiDir, "package.json"), JSON.stringify({ name: "web-app", dependencies: { react: "^19.0.0" } }), "utf8");
+
     const pi = createFakePi();
     promptRuntime(pi as any);
     const ctx = { cwd: dir, sessionManager: { getSessionId: () => "pb-sess", getBranch: () => [] } };
     await pi.emit("session_start", {}, ctx);
+
+    const headlessTsx = await pi.emit("tool_result", { toolName: "read", input: { path: "src/Widget.tsx" }, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.equal(headlessTsx, undefined, "browser-and-ui must be suppressed in headless repos without UI deps/dev script");
+
+    const uiCtx = { cwd: uiDir, sessionManager: { getSessionId: () => "pb-sess", getBranch: () => [] } };
+    const reactTsx = await pi.emit("tool_result", { toolName: "read", input: { path: "src/Widget.tsx" }, content: [{ type: "text", text: "ok" }] }, uiCtx);
+    assert.match(reactTsx.content[1].text, /\[Domain Tactical Card · browser-and-ui\]/);
+
+    // Subagent call that ALREADY uses @ping or {{@...}} must skip shell-frames-and-teams!
+    const alreadyPing = await pi.emit("tool_result", { toolName: "subagent", input: { task: "@ping\nAudit {{@file:src/a.ts}}" }, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.equal(alreadyPing, undefined, "shell-frames-and-teams must skip when triggering call already uses @ping or {{@...}}");
 
     const out1 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit" }, content: [{ type: "text", text: "ok" }] }, ctx);
     assert.match(out1.content[1].text, /\[Domain Tactical Card · shell-frames-and-teams\]/);
@@ -301,13 +316,54 @@ test("Once-per-domain situational playbook auto-triggers respect <=380 token cap
     const out2 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit2" }, content: [{ type: "text", text: "ok" }] }, ctx);
     assert.equal(out2, undefined, "same domain must not fire twice before compress");
 
-    // Compress re-arms domain triggers
+    // Compress MUST NOT re-arm domain triggers!
     await pi.emit("tool_result", { toolName: "compress", details: { blocksCreated: 1 }, content: [{ type: "text", text: "ok" }], isError: false }, ctx);
     const out3 = await pi.emit("tool_result", { toolName: "subagent", input: { task: "audit3" }, content: [{ type: "text", text: "ok" }] }, ctx);
-    assert.match(out3.content[1].text, /\[Domain Tactical Card · shell-frames-and-teams\]/);
+    assert.equal(out3, undefined, "domain tactical cards must remain strictly once per session across compress");
   } finally {
     if (prevEgo === undefined) delete process.env.EGO_BROWSER_INSTALLED;
     else process.env.EGO_BROWSER_INSTALLED = prevEgo;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uiDir, { recursive: true, force: true });
+  }
+});
+
+test("Post-compress in-turn rehydration strips stale read-immediately warning and auto-includes small (<=60L) active working-set .d.ts files", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jeito-v8-dts-rehydrate-"));
+  const stateHome = join(dir, ".nav-state");
+  const prevNavHome = process.env.JEITO_NAVIGATION_HOME;
+  process.env.JEITO_NAVIGATION_HOME = stateHome;
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "ambient.d.ts"), "declare module 'virtual:env' {\n  export const FLAG: boolean;\n}\n", "utf8");
+    writeFileSync(join(dir, "src", "huge.d.ts"), Array.from({ length: 85 }, (_, i) => `declare const X_${i}: number;`).join("\n") + "\n", "utf8");
+
+    const pi = createFakePi();
+    promptRuntime(pi as any);
+    const ctx = { cwd: dir, sessionManager: { getSessionId: () => "dts-sess", getBranch: () => [] } };
+    await pi.emit("session_start", {}, ctx);
+
+    // Read both small and large .d.ts files so both enter active working set
+    await pi.emit("tool_result", { toolName: "read", input: { path: "src/ambient.d.ts" }, content: [{ type: "text", text: "ok" }], isError: false }, ctx);
+    await pi.emit("tool_result", { toolName: "read", input: { path: "src/huge.d.ts" }, content: [{ type: "text", text: "ok" }], isError: false }, ctx);
+
+    const compressRes = await pi.emit(
+      "tool_result",
+      {
+        toolName: "compress",
+        details: { blocksCreated: 1 },
+        content: [{ type: "text", text: "Compressed 1 block — read these immediately if not auto-attached by your host." }],
+        isError: false,
+      },
+      ctx,
+    );
+    assert.ok(compressRes?.content?.length >= 2, "expected rehydration attached");
+    assert.equal(compressRes.content[0].text.includes("read these immediately if not auto-attached by your host"), false, "stale warning must be stripped when in-turn rehydration attaches");
+    assert.match(compressRes.content[1].text, /declare module 'virtual:env'/, "small <=60L .d.ts working-set file must be auto-rehydrated");
+    assert.equal(compressRes.content[1].text.includes("declare const X_80"), false, ">60L .d.ts file must NOT be auto-rehydrated");
+  } finally {
+    if (prevNavHome === undefined) delete process.env.JEITO_NAVIGATION_HOME;
+    else process.env.JEITO_NAVIGATION_HOME = prevNavHome;
     rmSync(dir, { recursive: true, force: true });
   }
 });

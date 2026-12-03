@@ -606,6 +606,46 @@ export function buildInTurnPostCompressRehydration(input: BuildInTurnRehydration
     if (dedupedTargets.length >= MAX_REHYDRATE_TARGETS) break;
   }
 
+  // Auto-include small (<=60L) active working-set `.d.ts` ambient declaration files during post-compress rehydration
+  if (dedupedTargets.length < MAX_REHYDRATE_TARGETS) {
+    const dtsCandidates: Array<{ rel: string; canon: string }> = [];
+    const seenDtsCanon = new Set<string>();
+    for (const w of input.workingSet ?? []) {
+      if (!/\.d\.ts$/i.test(w.path) || seenDtsCanon.has(w.canonicalPath) || isSensitiveRehydratePath(w.canonicalPath)) continue;
+      seenDtsCanon.add(w.canonicalPath);
+      dtsCandidates.push({ rel: w.path, canon: w.canonicalPath });
+    }
+    for (const dirtyRel of listGitDirtyWorkspaceFiles(realCwd, MAX_WORKING_SET_FILES)) {
+      if (!/\.d\.ts$/i.test(dirtyRel)) continue;
+      const abs = resolve(realCwd, dirtyRel);
+      let canon = abs;
+      try {
+        if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+        canon = realpathSync(abs);
+      } catch {
+        continue;
+      }
+      if (seenDtsCanon.has(canon) || isSensitiveRehydratePath(canon)) continue;
+      seenDtsCanon.add(canon);
+      dtsCandidates.push({ rel: dirtyRel, canon });
+    }
+    for (const cand of dtsCandidates) {
+      if (dedupedTargets.length >= MAX_REHYDRATE_TARGETS) break;
+      const normRel = cand.rel.replace(/\\/g, "/");
+      if (seenTargets.has(normRel) || seenTargets.has(cand.canon)) continue;
+      try {
+        if (!isWithinDir(realCwd, cand.canon)) continue;
+        const st = statSync(cand.canon);
+        if (!st.isFile() || st.size > REHYDRATE_MAX_FILE_BYTES) continue;
+        const normalized = normalizeToLF(readFileSync(cand.canon, "utf8"));
+        const lineCount = normalized.length === 0 ? 0 : normalized.split("\n").length;
+        if (lineCount > 60) continue;
+        seenTargets.add(normRel);
+        dedupedTargets.push(normRel);
+      } catch {}
+    }
+  }
+
   // 1. Explicit rehydrate files & frames (budget up to 48 KB, 16 KB per file)
   const explicitBudget = Math.min(
     REHYDRATE_MAX_TOTAL_BYTES,
@@ -882,6 +922,59 @@ const UI_FILE_EXT_RE = /\.(?:tsx|jsx|css|scss)$/i;
 const EGO_CALL_RE = /\bego\s*\.\s*(?:run|snapshot|act|actSequence|inspect|visualDiff|captureStrip|baselineLock)\b/;
 const PROBE_OR_VERIFY_CALL_RE = /\b(?:probe|verify)\s*(?:\(|\.\s*(?:test|edit|promote|why|diff|xray|save|race|closeout|claims)\s*\()/;
 const TEST_CMD_RE = /\b(?:vitest|jest|mocha|pytest|unittest|cargo\s+test|go\s+test|node\s+(?:--experimental-strip-types\s+)?--test|npm\s+(?:run\s+)?test|pnpm\s+test|bun\s+test)\b/i;
+const FRONTEND_UI_DEPS = ["react", "vue", "svelte", "next", "vite", "astro", "solid-js"] as const;
+const PING_OR_PIPE_RE = /(?:^[ \t]*(?:@ping|@quiet|JEITO_DELIVERY:[ \t]*ping)\b|\{\{@[a-z]+:[^}\r\n]+\}\})/im;
+
+export function hasFrontendUiProject(cwd?: string): boolean {
+  if (!cwd || !cwd.trim()) return false;
+  let cur = resolve(cwd);
+  for (let depth = 0; depth < 6; depth++) {
+    const pkgPath = join(cur, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, any>;
+        const depMaps = [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies];
+        for (const map of depMaps) {
+          if (!map || typeof map !== "object") continue;
+          for (const dep of FRONTEND_UI_DEPS) {
+            if (dep in map) return true;
+          }
+        }
+        const scripts = pkg.scripts;
+        if (scripts && typeof scripts === "object") {
+          if (typeof scripts.dev === "string" && scripts.dev.trim()) return true;
+          if (typeof scripts.preview === "string" && scripts.preview.trim()) return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    if (existsSync(join(cur, ".git"))) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function callAlreadyUsesPingOrPipe(event: any, resultText: string): boolean {
+  if (event?.details?.pingSuppressed === true) return true;
+  if (resultText.includes("🔔 [Subagent ping")) return true;
+  const inspectObj = (obj: unknown): boolean => {
+    if (!obj || typeof obj !== "object") return false;
+    const rec = obj as Record<string, unknown>;
+    for (const key of ["task", "message", "prompt", "code", "command", "stdin", "content", "input"]) {
+      const val = rec[key];
+      if (typeof val === "string" && PING_OR_PIPE_RE.test(val)) return true;
+    }
+    if (rec.arguments && typeof rec.arguments === "object" && !Array.isArray(rec.arguments)) {
+      return inspectObj(rec.arguments);
+    }
+    return false;
+  };
+  return inspectObj(event?.input);
+}
 
 function extractMentionedPathsFromEvent(event: any): string[] {
   const out: string[] = [];
@@ -908,6 +1001,7 @@ export interface DomainPlaybookTriggerDetectorOptions {
   isEgoInstalled?: () => boolean;
   /** When true (wired inside guidepin promptRuntime), rely on append-salience's two-strike tracker for 2nd same-family failure instead of counting unedited re-runs. */
   useExternalTwoStrike?: boolean;
+  cwd?: string;
 }
 
 export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetectorOptions = {}) {
@@ -929,23 +1023,8 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
       surfaced.clear();
       consecutiveTestFailures = 0;
       lastFailedTestFamily = "";
-      // Only honor surfaced markers AFTER the most recent compress/compaction entry (compress re-arms!)
-      let lastCompressIdx = -1;
+      // Strictly once per session: preserve all surfaced domain cards across compress/compaction.
       for (let i = 0; i < entries.length; i++) {
-        const e = entries[i];
-        if (!e || typeof e !== "object") continue;
-        if (e.type === "compaction" || e.customType === "compaction") {
-          lastCompressIdx = i;
-          continue;
-        }
-        const msg = e.message;
-        if (msg?.role === "toolResult" && !msg.isError) {
-          const isComp = msg.toolName === "compress"
-            || (msg.toolName === "tools" && (msg.input?.request === "compress" || msg.details?.executedTool === "compress"));
-          if (isComp) lastCompressIdx = i;
-        }
-      }
-      for (let i = lastCompressIdx + 1; i < entries.length; i++) {
         const e = entries[i];
         if (e?.customType === PLAYBOOK_SURFACED_ENTRY_TYPE && typeof e?.data?.domain === "string") {
           surfaced.add(e.data.domain as PlaybookDomain);
@@ -954,7 +1033,7 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
     },
 
     rearmAfterCompress(): void {
-      surfaced.clear();
+      // Strictly once per session — do NOT re-arm domain tactical cards after compress!
     },
 
     reset(): void {
@@ -969,13 +1048,14 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
 
     observeToolResult(
       event: any,
-      extra: { twoStrikeTriggered?: boolean } = {},
+      extra: { twoStrikeTriggered?: boolean; cwd?: string } = {},
     ): Array<{ domain: PlaybookDomain; card: string }> {
       if (!event || typeof event !== "object") return [];
       const toolName = String(event.toolName ?? "");
       const input = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
       const resultText = extractResultText(event.content);
       const triggered: Array<{ domain: PlaybookDomain; card: string }> = [];
+      const effectiveCwd = extra.cwd ?? options.cwd;
 
       const emitOnce = (domain: PlaybookDomain) => {
         if (surfaced.has(domain)) return;
@@ -983,16 +1063,19 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
         triggered.push({ domain, card: buildDomainPlaybookCard(domain, playbooksDir) });
       };
 
-      // 1. browser-and-ui: 1st .tsx/.jsx/.css read/edit/write (when ego-browser installed) OR 1st ego.* call
+      // 1. browser-and-ui: 1st ego.* call OR 1st .tsx/.jsx/.css read/edit/write (when ego-browser installed AND package.json has frontend/UI deps or dev/preview script)
       if (!surfaced.has("browser-and-ui")) {
         const isEgoTool = toolName.startsWith("ego")
           || (toolName === "codemode" && typeof input.code === "string" && EGO_CALL_RE.test(input.code));
         if (isEgoTool) {
           emitOnce("browser-and-ui");
         } else if ((toolName === "read" || toolName === "edit" || toolName === "write") && checkEgoInstalled()) {
-          const paths = extractMentionedPathsFromEvent(event);
-          if (paths.some((p) => UI_FILE_EXT_RE.test(p.replace(/\?\/.+\/[ims]*$/, "").replace(/(?:::|:).*$/, "")))) {
-            emitOnce("browser-and-ui");
+          const hasUiProject = effectiveCwd ? hasFrontendUiProject(effectiveCwd) : true;
+          if (hasUiProject) {
+            const paths = extractMentionedPathsFromEvent(event);
+            if (paths.some((p) => UI_FILE_EXT_RE.test(p.replace(/\?\/.+\/[ims]*$/, "").replace(/(?:::|:).*$/, "")))) {
+              emitOnce("browser-and-ui");
+            }
           }
         }
       }
@@ -1010,7 +1093,8 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
       }
 
       // 3. shell-frames-and-teams: 1st subagent/delegate_task OR 1st >=25L codemode/bash script
-      if (!surfaced.has("shell-frames-and-teams")) {
+      // Skip when the triggering call ALREADY uses `@ping` or `{{@...}}`!
+      if (!surfaced.has("shell-frames-and-teams") && !callAlreadyUsesPingOrPipe(event, resultText)) {
         if (
           toolName === "subagent"
           || toolName === "subagent_send"

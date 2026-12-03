@@ -4705,11 +4705,24 @@ export function formatHostReceiptFooter(
     ? `⚠ CLAIM MISMATCH: ${receipt.claimMismatch}`
     : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
 
-  const lines = [
-    `[Host receipt: ${receipt.status} | ${shaPart} | ${diffPart} | mutated=${mutList}]`,
-    `[Host receipt: toolErrors=${receipt.toolErrors} | nonZeroBashExits=${exitList} | tests=${testPart}]`,
-    `[Host receipt: handle=${meta.canonicalId} (alias ${aliasSlug}, sa:last) | ${statusPart}]`,
-  ];
+  const telemetryUnavailable = receipt.status === "partial"
+    && receipt.mutatedFiles.length === 0
+    && receipt.toolErrors === 0
+    && receipt.nonZeroBashExits.length === 0
+    && receipt.testsObserved.passed === 0
+    && receipt.testsObserved.failed === 0
+    && receipt.testsObserved.lastExitCode === null;
+
+  const lines = telemetryUnavailable
+    ? [
+        `[Host receipt: partial | telemetry=unavailable${receipt.note ? ` (${receipt.note})` : ""}]`,
+        `[Host receipt: handle=${meta.canonicalId} (alias ${aliasSlug}, sa:last) | ${statusPart}]`,
+      ]
+    : [
+        `[Host receipt: ${receipt.status} | ${shaPart} | ${diffPart} | mutated=${mutList}]`,
+        `[Host receipt: toolErrors=${receipt.toolErrors} | nonZeroBashExits=${exitList} | tests=${testPart}]`,
+        `[Host receipt: handle=${meta.canonicalId} (alias ${aliasSlug}, sa:last) | ${statusPart}]`,
+      ];
   if (opts.abbreviated && meta.blobPath) {
     lines.push(`(Full un-abbreviated report: ${meta.blobPath} | spill.slice("${aliasSlug}", 1, 120))`);
   }

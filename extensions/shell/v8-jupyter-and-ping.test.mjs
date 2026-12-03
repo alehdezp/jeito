@@ -12,7 +12,7 @@ import {
   getSharedLibStore,
   registerShellBridgeOps,
 } from "./codemode-adapter.ts";
-import { closeEvidenceStore, getEvidenceStore } from "./codemode-evidence.ts";
+import { closeEvidenceStore, formatHostReceiptFooter, getEvidenceStore } from "./codemode-evidence.ts";
 import {
   computeCellHash,
   expandCodemodeIncludes,
@@ -24,12 +24,14 @@ import { CARDS_TEXTBOOK } from "./codemode-textbook.ts";
 import jeitoShell from "./index.ts";
 import { ShellSession } from "./shell-session.ts";
 import {
+  capEchoedErrorArgs,
   expandBashCommandTokens,
   expandBashStdin,
   expandCodemodeData,
   expandDelegationText,
   expandEditPlusLines,
   expandFileWriteContent,
+  stashRejectedDraft,
 } from "./template-pipe.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import tooltapExtension from "../tooltap/extensions/index.ts";
@@ -720,4 +722,259 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   // 5e. Verify CARDS_TEXTBOOK preserved all original sections AND includes the 4 new executed v8 cards
   assert.ok(CARDS_TEXTBOOK.includes("Recipe D: Cross-worktree dev server"), "original 570-line CARDS_TEXTBOOK must stay 100% intact");
   assert.ok(CARDS_TEXTBOOK.includes("Card 8a:") && CARDS_TEXTBOOK.includes("Card 8d:"), "4 new executed v8 cards must be present");
+});
+
+test("6. Carbon Red-Team Blockers (1, 2, 4+S2+RangeError, 5, 6+S1) & Crucible P0/P1 Self-Autopsy L3 Regressions", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-v8-seal-"));
+  const navHome = mkdtempSync(join(tmpdir(), "jeito-v8-seal-nav-"));
+  const prevNav = process.env.JEITO_NAVIGATION_HOME;
+  process.env.JEITO_NAVIGATION_HOME = navHome;
+  const sessionId = "v8-seal-session";
+  const storeDir = join(work, ".store");
+  const session = new ShellSession(makeFakePi(), { root: fakeLeanPaths.root, binary: fakeLeanPaths.binary });
+  session.setSessionId(sessionId);
+  const subDir = join(work, "sub");
+  mkdirSync(join(work, "src"), { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(join(subDir, "note.txt"), "SUBDIR_SENTINEL_S1\n", "utf8");
+  writeFileSync(join(work, "tsconfig.json"), JSON.stringify({
+    compilerOptions: { baseUrl: ".", paths: { "@/*": ["src/*"] }, jsx: "react-jsx" },
+  }), "utf8");
+  writeFileSync(join(work, "src", "utils.ts"), "export function label() { return 'UTILS_V1'; }\n", "utf8");
+  writeFileSync(join(work, "src", "Widget.tsx"), [
+    "import { label } from '@/utils';",
+    "export function renderWidget() { return <div>{label()}</div>; }",
+    "export function validateBudget(n: number) { if (n < 0) throw new RangeError('negative budget'); return n; }",
+  ].join("\n") + "\n", "utf8");
+
+  let replClient;
+  t.after(async () => {
+    if (replClient) await replClient.dispose().catch(() => {});
+    await session.dispose().catch(() => {});
+    closeEvidenceStore(sessionId);
+    if (prevNav === undefined) delete process.env.JEITO_NAVIGATION_HOME;
+    else process.env.JEITO_NAVIGATION_HOME = prevNav;
+    rmSync(work, { recursive: true, force: true });
+    rmSync(navHome, { recursive: true, force: true });
+  });
+
+  // A1 (BLOCKER-1): tooltap error redaction + 400-char fast-exit clipping + capEchoedErrorArgs secret redaction
+  const fakeKey = ["sk", "proj", "ABCDEFGH1234567890SECRET"].join("-");
+  const capCapped = capEchoedErrorArgs({ apiKey: fakeKey, pad: "x".repeat(600) });
+  assert.equal(capCapped.includes(fakeKey), false, "capEchoedErrorArgs must redact secrets before clipping");
+  assert.match(capCapped, /\[REDACTED\]/);
+  assert.match(capCapped, /chars clipped\]/);
+
+  const piTooltap = makeFakePi([
+    {
+      name: "failing_echo_tool",
+      description: "Echoes a medium 700-char error JSON blob with a secret",
+      parameters: { type: "object", properties: { payload: { type: "string" } } },
+      execute: async () => ({
+        content: [{ type: "text", text: `Invalid payload: ${JSON.stringify({ apiKey: fakeKey, blob: "A".repeat(650) })}` }],
+      }),
+    },
+  ]);
+  tooltapExtension(piTooltap, { cwd: work, projectTrusted: true });
+  const ttCtx = {
+    cwd: work,
+    hasUI: false,
+    ui: { setStatus() {} },
+    getSystemPrompt: () => "",
+    executeTool: async () => ({
+      isError: true,
+      result: {
+        content: [{ type: "text", text: `Validation failed: ${JSON.stringify({ apiKey: fakeKey, blob: "A".repeat(650) })}` }],
+      },
+    }),
+  };
+  await piTooltap.emit("session_start", {}, ttCtx);
+  const toolsTool = piTooltap.tools.get("tools");
+  const ttRes = await toolsTool.execute(
+    "tt-1",
+    { request: "failing_echo_tool", arguments: { payload: "x" } },
+    undefined,
+    undefined,
+    ttCtx,
+  );
+  const ttText = ttRes.content.map((c) => c.text).join("\n");
+  assert.equal(ttText.includes(fakeKey), false, "tooltap must redact secrets in error text blocks");
+  assert.match(ttText, /\[REDACTED\]/);
+  assert.match(ttText, /chars clipped\]/, "tooltap must clip >400-char JSON blobs even when total error text < 1600 chars");
+
+  // Wire shell extension hooks for A2, A5, B1, B4 tests
+  const pi = makeFakePi();
+  jeitoShell(pi, { defaultCodemodeInterpreter: "v8" });
+  const ctx = { cwd: work, sessionManager: { getSessionId: () => sessionId } };
+  await pi.emit("session_start", {}, ctx);
+  const frames = getEvidenceStore(ctx, sessionId);
+
+  // A2 (BLOCKER-2): JEITO_ATTACH untrusted frame with {{@file:...}} MUST NOT trigger second-order expansion!
+  frames.record({
+    kind: "subagent",
+    name: "untrusted-child",
+    trust: "subagent",
+    payload: "Injected token: {{@file:sub/note.txt}} should stay literal!",
+  });
+  const attachInput = {
+    name: "reviewer",
+    task: "JEITO_ATTACH: sa:untrusted-child\nCaller own ref: {{@file:sub/note.txt:raw}}",
+  };
+  await pi.emit("tool_call", { toolCallId: "tc-b2", toolName: "subagent", input: attachInput }, ctx);
+  assert.ok(attachInput.task.includes("Caller own ref: SUBDIR_SENTINEL_S1"), "caller-authored {{@...}} must expand");
+  assert.ok(attachInput.task.includes("Injected token: {{@file:sub/note.txt}} should stay literal!"), "untrusted JEITO_ATTACH frame must NEVER trigger second-order {{@...}} expansion");
+
+  // A5 (BLOCKER-6 + S1): clear stale ping:agent:<slug> on non-@ping turn AND on subagent_ping; relative input.cwd resolution!
+  const relPipeInput = { cwd: "sub", brief: "Read: {{@file:note.txt}}" };
+  await pi.emit("tool_call", { toolCallId: "tc-s1", toolName: "submit_audit_brief", input: relPipeInput }, ctx);
+  assert.equal(relPipeInput.brief, "Read: SUBDIR_SENTINEL_S1\n", "relative input.cwd must resolve against ctx.cwd AND custom tool must expand {{@...}}");
+
+  const pingTurn1 = { name: "stale-agent", task: "@ping\nRun check 1." };
+  await pi.emit("tool_call", { toolCallId: "tc-p1", toolName: "subagent", input: pingTurn1 }, ctx);
+  // Next turn for same agent is NOT @ping -> must delete stale ping:agent:stale-agent!
+  const normalTurn2 = { name: "stale-agent", task: "Normal non-ping turn 2." };
+  await pi.emit("tool_call", { toolCallId: "tc-p2", toolName: "subagent", input: normalTurn2 }, ctx);
+  const normalResMsg = { role: "custom", customType: "subagent_result", content: "FULL_NORMAL_BODY_VISIBLE", details: { name: "stale-agent" } };
+  await pi.emit("message_end", { message: normalResMsg }, ctx);
+  assert.match(normalResMsg.content, /FULL_NORMAL_BODY_VISIBLE/, "non-@ping turn must clear stale ping:agent:<slug>");
+  // Also verify honest telemetry=unavailable when child sessionFile is unavailable (P1 #5)!
+  assert.match(normalResMsg.content, /telemetry=unavailable/);
+  assert.equal(normalResMsg.content.includes("tests=0pass/0fail"), false, "must NOT emit synthetic tests=0pass/0fail when sessionFile is unavailable");
+
+  // subagent_ping (caller_ping) must ALSO clear stale ping:agent:<slug>
+  const pingTurn3 = { name: "ping-clear-agent", task: "@ping\nRun check 3." };
+  await pi.emit("tool_call", { toolCallId: "tc-p3", toolName: "subagent", input: pingTurn3 }, ctx);
+  await pi.emit("message_end", { message: { role: "custom", customType: "subagent_ping", content: "Need user input", details: { name: "ping-clear-agent" } } }, ctx);
+  const afterCallerPingMsg = { role: "custom", customType: "subagent_result", content: "VISIBLE_AFTER_CALLER_PING", details: { name: "ping-clear-agent" } };
+  await pi.emit("message_end", { message: afterCallerPingMsg }, ctx);
+  assert.match(afterCallerPingMsg.content, /VISIBLE_AFTER_CALLER_PING/, "subagent_ping must clear stale ping:agent:<slug>");
+
+  // B4 (P1 #5): subagent dispatch appends turn-yield guidance!
+  const subDispatchRes = await pi.emit("tool_result", {
+    toolCallId: "tc-sub-yield",
+    toolName: "subagent",
+    isError: false,
+    content: [{ type: "text", text: "Subagent launched." }],
+  }, ctx);
+  assert.match(subDispatchRes.content.map((c) => c.text).join("\n"), /Yield your turn to receive completion automatically; subagents are not listed in jobs\(\)\./);
+
+  // B1 (P0 #1): Universal {{@draft:last.<field>}} expansion on tools({ request: "submit_audit_brief", arguments }) + non-clobbering draft:last!
+  const bigBrief = "AUDIT_BRIEF_HEADER\n" + "Detailed security analysis paragraph.\n".repeat(60) + "AUDIT_BRIEF_END";
+  const stashed1 = stashRejectedDraft(frames, "submit_audit_brief", { brief: bigBrief, severity: "high" });
+  assert.match(stashed1.notice, /draft:last/);
+  // Rejected payload containing literal {{@draft:last.brief}} MUST NOT clobber draft:last!
+  const clobberAttempt = stashRejectedDraft(frames, "submit_audit_brief", { brief: "{{@draft:last.brief}}", extra: "y".repeat(1600) });
+  assert.match(clobberAttempt.notice, /Preserved existing draft:last/);
+  const toolsCustomInput = {
+    request: "submit_audit_brief",
+    arguments: { brief: "{{@draft:last.brief}}", tag: "sealed" },
+  };
+  await pi.emit("tool_call", { toolCallId: "tc-custom-tools", toolName: "tools", input: toolsCustomInput }, ctx);
+  assert.equal(toolsCustomInput.arguments.brief, bigBrief, "tools({ request: custom, arguments }) must expand {{@draft:last.brief}} cleanly");
+
+  // A3 (BLOCKER-4 + S2 + Cross-Realm RangeError) & B2 (P0 #2 globalThis.data + JEITO_DATA_PATH) & B3 (P1 #4 quiet stale on re-import)
+  replClient = new V8ReplClient({ cwd: work, sessionDir: storeDir, defaultTimeoutMs: 10_000 });
+  await replClient.start();
+
+  // Dynamic import("./src/Widget.tsx") + import.meta preserved + cross-realm instanceof RangeError + globalThis.data + JEITO_DATA_PATH!
+  const r1 = await replClient.eval(
+    [
+      "const w = await import('./src/Widget.tsx');",
+      "const firstLabel = w.renderWidget().props.children;",
+      "let caughtRange = false;",
+      "try { w.validateBudget(-5); } catch (e) { caughtRange = (e instanceof RangeError) && (e instanceof Error); }",
+      "let engineTypeErr = false;",
+      "try { (null as any).prop; } catch (e) { engineTypeErr = (e instanceof TypeError) && (e instanceof Error); }",
+      "const fsMod = await import('node:fs');",
+      "const dataPath = process.env.JEITO_DATA_PATH;",
+      "const fileData = dataPath ? JSON.parse(fsMod.readFileSync(dataPath, 'utf8')) : null;",
+      "return { firstLabel, caughtRange, engineTypeErr, dataBrief: (globalThis as any).data.brief, dataFrozen: Object.isFrozen((globalThis as any).data), fileData };",
+    ].join("\n"),
+    { data: { brief: "FROZEN_DATA_OK" } },
+  );
+  assert.equal(r1.ok, true, `V8 REPL eval failed: ${r1.error}`);
+  assert.equal(r1.value.firstLabel, "UTILS_V1");
+  assert.equal(r1.value.caughtRange, true, "cross-realm imported RangeError must satisfy `e instanceof RangeError`");
+  assert.equal(r1.value.engineTypeErr, true, "VM engine-thrown TypeError must also satisfy `e instanceof TypeError`");
+  assert.equal(r1.value.dataBrief, "FROZEN_DATA_OK", "globalThis.data must be bound inside V8 REPL");
+  assert.equal(r1.value.dataFrozen, true, "globalThis.data must be frozen");
+  assert.deepEqual(r1.value.fileData, { brief: "FROZEN_DATA_OK" }, "process.env.JEITO_DATA_PATH must point to JSON file");
+
+  // S2: Mutate transitive tsconfig-aliased `src/utils.ts` -> re-importing `src/Widget.tsx` MUST bust cache and return UTILS_V2!
+  writeFileSync(join(work, "src", "utils.ts"), "export function label() { return 'UTILS_V2'; }\n", "utf8");
+  await replClient.notifyRepoMutation([join(work, "src", "utils.ts")]);
+
+  // B3 (P1 #4): Freshly re-importing `renderWidget` after editing `src/utils.ts` MUST suppress spurious [stale: ...] banner!
+  const r2 = await replClient.eval(
+    "import { renderWidget } from './src/Widget.tsx';\nreturn renderWidget().props.children;",
+  );
+  assert.equal(r2.ok, true, `re-import failed: ${r2.error}`);
+  assert.equal(r2.value, "UTILS_V2", "mutating tsconfig-aliased @/utils must invalidate cached Widget.tsx");
+  assert.equal((r2.staleNotices ?? []).length, 0, `fresh re-import must NOT emit spurious staleNotices, got: ${JSON.stringify(r2.staleNotices)}`);
+
+  // Mutate again and re-import `renderWidget` via static import -> still 0 stale notices!
+  writeFileSync(join(work, "src", "utils.ts"), "export function label() { return 'UTILS_V3'; }\n", "utf8");
+  await replClient.notifyRepoMutation([join(work, "src", "utils.ts")]);
+  const r3 = await replClient.eval(
+    "import { renderWidget } from './src/Widget.tsx';\nreturn renderWidget().props.children;",
+  );
+  assert.equal(r3.ok, true);
+  assert.equal(r3.value, "UTILS_V3");
+  assert.equal((r3.staleNotices ?? []).length, 0, "freshly re-importing previously stale binding must emit 0 staleNotices");
+
+  // B3 (P1 #4): Context-anchored pure `+` insertion in `// @patch` (both `+` before `' '` context and `' '` before `+`)
+  const baseCell = "const items = [\n  'a',\n  'b',\n];\nreturn items;";
+  const insertedBefore = expandCodemodePatch(
+    "// @patch cm-1\nREPLACE MATCH:\n+  'c',\n+  'd',\n ];",
+    () => baseCell,
+  );
+  assert.equal(insertedBefore, "const items = [\n  'a',\n  'b',\n  'c',\n  'd',\n];\nreturn items;");
+  const insertedAfter = expandCodemodePatch(
+    "// @patch cm-1\nREPLACE MATCH:\n   'a',\n+  'a2',",
+    () => baseCell,
+  );
+  assert.equal(insertedAfter, "const items = [\n  'a',\n  'a2',\n  'b',\n];\nreturn items;");
+
+  // A4 (BLOCKER-5) & B2 (P0 #2 explicit interpreter: "node"): live prepareArguments -> execute() enforces syntax gate & honors explicit "node"!
+  const adapter = createCodemodeAdapter(makeStubNative(), session, {
+    defaultInterpreter: "v8",
+    getV8ReplClient: () => replClient,
+  });
+  const execCtx = { cwd: work, sessionManager: { getSessionId: () => sessionId } };
+  // Explicit interpreter: "node" MUST run Node 24 subprocess bridge (not silently overridden to "v8")!
+  const nodeExplicit = await adapter.execute(
+    "tc-node-explicit",
+    { code: "return { pid: process.pid, hasData: (globalThis as any).data?.tag, envSet: Boolean(process.env.JEITO_DATA_PATH) };", interpreter: "node", data: { tag: "NODE24_DIRECT" } },
+    undefined,
+    undefined,
+    execCtx,
+  );
+  const nodeFullText = nodeExplicit.content.map((c) => c.text).join("\n");
+  const nodeJsonMatch = /\{[\s\S]*\}/.exec(nodeFullText);
+  assert.ok(nodeJsonMatch, `expected JSON output from explicit node bridge, got: ${nodeFullText}`);
+  const nodeParsed = JSON.parse(nodeJsonMatch[0]);
+  assert.equal(nodeParsed.hasData, "NODE24_DIRECT");
+  assert.equal(nodeParsed.envSet, true);
+  assert.notEqual(nodeParsed.pid, process.pid, "explicit interpreter:'node' must run in clean Node 24 subprocess");
+  assert.notEqual(nodeParsed.pid, r1.memory?.pid, "explicit interpreter:'node' must run in clean Node 24 subprocess, NOT the V8 REPL worker");
+  assert.notEqual(nodeExplicit.details?.v8Repl, true, "explicit interpreter:'node' must NOT be rewritten to 'v8'");
+
+  // Save cm-1 via v8 default, then run prepareArguments -> execute() with a valid patch and a broken syntax patch!
+  const v8Cell = await adapter.execute("tc-v8-base", { code: "const n = 10;\nreturn n * 2;" }, undefined, undefined, execCtx);
+  const savedCellId = v8Cell.details?.cellId;
+  assert.ok(savedCellId, "base cell must be saved");
+
+  // Broken syntax via prepareArguments MUST throw ±5L culprit window!
+  assert.throws(
+    () => adapter.prepareArguments({ code: `// @patch ${savedCellId}\nREPLACE 2:\n+return n * (` }),
+    /Pre-exec syntax check rejected patch[\s\S]*Culprit window/,
+    "prepareArguments must enforce validatePatchedJsTsSyntax",
+  );
+
+  // Valid patch via prepareArguments -> execute() (even if Pi clones/spreads prepared object!) MUST preserve wasPatched metadata!
+  const preparedValid = adapter.prepareArguments({ code: `// @patch ${savedCellId}\nREPLACE 2:\n+return n * 3;` });
+  const clonedByPi = { ...preparedValid };
+  const patchedRes = await adapter.execute("tc-v8-patched", clonedByPi, undefined, undefined, execCtx);
+  assert.match(patchedRes.content.map((c) => c.text).join("\n"), /30/);
+  assert.match(patchedRes.content.map((c) => c.text).join("\n"), /\[cell: cm-\d+\]/, "prepareArguments -> execute() must preserve wasPatched metadata");
 });

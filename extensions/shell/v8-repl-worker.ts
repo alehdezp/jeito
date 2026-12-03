@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as inspector from "node:inspector/promises";
 import { createRequire, isBuiltin, registerHooks, SourceMap, stripTypeScriptTypes } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,7 +19,7 @@ import { inspect } from "node:util";
 import { isDate, isMap, isNativeError, isRegExp, isSet } from "node:util/types";
 import * as vm from "node:vm";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
-import { installResilientLoader, resilientLoadHook, resilientResolveHook } from "./codemode-resilient-loader.ts";
+import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
 import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
 
@@ -655,7 +655,7 @@ function rewriteImportsAndExports(code: string): string {
 
   for (let t = 0; t < tokens.length; t++) {
     const tok = tokens[t]!;
-    if (tok.depth !== 0 || tok.kind !== "ident") continue;
+    if (tok.kind !== "ident") continue;
 
     // Ensure token is at statement start (not property access like `obj.import` or `obj.export`)
     const prev = t > 0 ? tokens[t - 1] : undefined;
@@ -664,8 +664,28 @@ function rewriteImportsAndExports(code: string): string {
     if (tok.text === "import") {
       const next = tokens[t + 1];
       if (!next) continue;
-      // Ignore dynamic `import(...)` and `import.meta`
-      if (next.text === "(" || next.text === ".") continue;
+      // Never rewrite `import.meta`
+      if (next.text === ".") continue;
+      // Rewrite dynamic `import(...)` 1:1 to `__import(...)` at any depth (skipping method definitions `import(...) {`)
+      if (next.text === "(") {
+        if (prev?.text === "function") continue;
+        let pDepth = 0;
+        let closeIdx = -1;
+        for (let k = t + 1; k < tokens.length; k++) {
+          if (tokens[k]!.text === "(") pDepth++;
+          else if (tokens[k]!.text === ")") {
+            pDepth--;
+            if (pDepth === 0) {
+              closeIdx = k;
+              break;
+            }
+          }
+        }
+        if (closeIdx !== -1 && tokens[closeIdx + 1]?.text === "{") continue;
+        edits.push({ start: tok.start, end: tok.end, replacement: "__import" });
+        continue;
+      }
+      if (tok.depth !== 0) continue;
 
       // Side-effect import: `import "pkg";`
       if (next.kind === "string") {
@@ -727,7 +747,7 @@ function rewriteImportsAndExports(code: string): string {
       continue;
     }
 
-    if (tok.text === "export") {
+    if (tok.text === "export" && tok.depth === 0) {
       const next = tokens[t + 1];
       if (!next) continue;
 
@@ -1245,6 +1265,8 @@ interface EvalCallContext {
   sessionDir?: string;
   benchDir?: string;
   readOnly: boolean;
+  data?: unknown;
+  dataPath?: string;
   logs: string[];
   readPaths: Set<string>;
   readRuns: Set<string>;
@@ -1531,7 +1553,12 @@ class BlockedWebSocket {
 function createSafeProcessProjection(defaultCwd: string): Record<string, unknown> {
   return Object.freeze({
     cwd: () => evalAls.getStore()?.cwd || defaultCwd,
-    env: Object.freeze({ ...process.env }),
+    get env() {
+      const store = evalAls.getStore();
+      const envObj: Record<string, string | undefined> = { ...process.env };
+      if (store?.dataPath) envObj.JEITO_DATA_PATH = store.dataPath;
+      return Object.freeze(envObj);
+    },
     platform: process.platform,
     arch: process.arch,
     version: process.version,
@@ -1701,7 +1728,7 @@ function isNodeModulesPath(filePath: string): boolean {
 }
 
 const LOCAL_IMPORT_RE =
-  /(?:(?:import|export)\s+(?:[^"'`;]*?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']((?:\.\.?\/|#)[^"'`\r\n]+)["']/g;
+  /(?:(?:import|export)\s+(?:[^"'`;]*?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']([^"'`\r\n]+)["']/g;
 const MAX_DEP_DIGEST_FILES = 512;
 const localImportsCache = new Map<string, { statSig: string; specs: string[] }>();
 
@@ -1779,6 +1806,14 @@ function collectTransitiveWorkspaceDeps(entryFilePath: string, readOnly: boolean
         resolved = resolveWithExtensions(resolve(curDir, cleanRel));
       } else if (spec.startsWith("#")) {
         resolved = resolveHashSubpath(spec, curDir);
+      } else if (
+        !spec.startsWith("node:")
+        && !spec.startsWith("data:")
+        && !spec.startsWith("file:")
+        && !spec.startsWith("http:")
+        && !spec.startsWith("https:")
+      ) {
+        resolved = resolveAliasOrExtensionless(spec, curDir);
       }
       if (resolved) {
         const canon = canonicalizeWorkspacePath(resolved);
@@ -1965,10 +2000,13 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
           throw err;
         }
       }
-      if (res.url.startsWith("file:") && !res.url.includes("?m=")) {
+      if (res.url.startsWith("file:")) {
         const fp = fileURLToPath(res.url.split("?")[0]!);
         if (!isNodeModulesPath(fp)) {
-          return { ...res, url: withWorkspaceMtimeUrl(fp, readOnly) };
+          const canonicalUrl = withWorkspaceMtimeUrl(fp, readOnly);
+          if (canonicalUrl !== res.url) {
+            return { ...res, url: canonicalUrl };
+          }
         }
       }
       return res;
@@ -2135,13 +2173,19 @@ async function resolveAndImport(specifier: string, defaultCwd: string, defaultSe
   } else if (specifier.startsWith("file://")) {
     targetPath = fileURLToPath(specifier);
   } else {
-    // Package specifier resolved relative to per-call `cwd`
-    const req = createRequire(join(cwd, "__repl__.mjs"));
-    try {
-      targetPath = req.resolve(specifier);
-    } catch {
-      // Last resort: direct ESM import
-      return await import(specifier);
+    // Check tsconfig.json paths alias (e.g. `@/utils`) before node_modules resolution
+    const aliasTarget = resolveAliasOrExtensionless(specifier, cwd);
+    if (aliasTarget) {
+      targetPath = aliasTarget;
+    } else {
+      // Package specifier resolved relative to per-call `cwd`
+      const req = createRequire(join(cwd, "__repl__.mjs"));
+      try {
+        targetPath = req.resolve(specifier);
+      } catch {
+        // Last resort: direct ESM import
+        return await import(specifier);
+      }
     }
   }
 
@@ -2855,15 +2899,53 @@ export class V8ReplEngine {
     });
   }
 
+  private static readonly SHARED_ERROR_CTORS: ReadonlyArray<readonly [string, Function]> = [
+    ["Error", Error],
+    ["RangeError", RangeError],
+    ["TypeError", TypeError],
+    ["SyntaxError", SyntaxError],
+    ["ReferenceError", ReferenceError],
+    ["URIError", URIError],
+    ["EvalError", EvalError],
+    ["AggregateError", AggregateError],
+  ];
+
+  /**
+   * Share main-realm Error constructors into VM contexts and link VM-realm intrinsic
+   * error prototypes so `err instanceof RangeError` works for BOTH imported ESM throws
+   * and V8 VM-engine throws.
+   */
+  private syncErrorConstructors(ctxObj: Record<string, unknown>): void {
+    for (const [name, HostCtor] of V8ReplEngine.SHARED_ERROR_CTORS) {
+      try {
+        const vmCtor = vm.runInContext(name, ctxObj) as { prototype?: object } | undefined;
+        if (vmCtor && vmCtor.prototype && vmCtor !== HostCtor) {
+          Object.setPrototypeOf(vmCtor.prototype, HostCtor.prototype);
+        }
+      } catch {}
+      ctxObj[name] = HostCtor;
+    }
+  }
+
   private createFreshMainContext(): void {
     this.lexicalMirror = Object.create(null);
     this.baseGlobals = this.buildBaseGlobals();
     this.internalKeys = new Set(Object.keys(this.baseGlobals));
+    for (const [errName] of V8ReplEngine.SHARED_ERROR_CTORS) {
+      this.internalKeys.add(errName);
+    }
     this.mainGlobals = { ...this.baseGlobals };
+    // Preserve live getter for `data` (object spread above evaluates getters once to undefined)
+    Object.defineProperty(this.mainGlobals, "data", {
+      get: () => evalAls.getStore()?.data ?? this.currentCallData ?? Object.freeze({}),
+      enumerable: true,
+      configurable: true,
+    });
     this.attachInternalHelpers(this.mainGlobals);
 
     const name = `jeito-repl-main-${++this.ctxSeq}`;
     vm.createContext(this.mainGlobals, { name });
+    this.syncErrorConstructors(this.mainGlobals);
     const cid = this.contextIdByName.get(name);
     if (typeof cid !== "number") {
       throw new Error(`Failed to obtain V8 executionContextId for ${name}`);
@@ -3384,13 +3466,19 @@ export class V8ReplEngine {
     });
     childSandbox.__import = (spec: string) =>
       evalAls.run(alsCtx, () => resolveAndImport(spec, alsCtx.cwd, alsCtx.sessionDir, alsCtx.readOnly));
+    childSandbox.data = alsCtx.data ?? Object.freeze({});
     childSandbox.process = Object.freeze({
       ...(this.baseGlobals.process as Record<string, unknown>),
       cwd: () => alsCtx.cwd,
+      env: Object.freeze({
+        ...process.env,
+        ...(alsCtx.dataPath ? { JEITO_DATA_PATH: alsCtx.dataPath } : {}),
+      }),
     });
     this.attachInternalHelpers(childSandbox);
     const name = `jeito-repl-child-${++this.ctxSeq}`;
     vm.createContext(childSandbox, { name });
+    this.syncErrorConstructors(childSandbox);
     const cid = this.contextIdByName.get(name);
     if (typeof cid !== "number") {
       throw new Error(`Failed to obtain V8 child executionContextId for ${name}`);
@@ -3454,11 +3542,25 @@ export class V8ReplEngine {
       };
     }
 
+    const frozenData = Object.freeze(req.data !== undefined && req.data !== null ? req.data : {});
+    let tempDataPath: string | undefined;
+    const prevDataPathEnv = process.env.JEITO_DATA_PATH;
+    if (!this.readOnly && req.data !== undefined) {
+      try {
+        const dataDir = this.sessionDir || tmpdir();
+        REAL_FS.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+        const candidatePath = join(dataDir, `jeito-v8-data-${process.pid}-${this.evalCount}-${randomBytes(4).toString("hex")}.json`);
+        REAL_FS.writeFileSync(candidatePath, JSON.stringify(req.data), { encoding: "utf8", mode: 0o600 });
+        tempDataPath = candidatePath;
+      } catch {}
+    }
     const alsCtx: EvalCallContext = {
       cwd: callCwd,
       sessionDir: this.sessionDir,
       benchDir: this.benchDir,
       readOnly: this.readOnly,
+      data: frozenData,
+      ...(tempDataPath ? { dataPath: tempDataPath } : {}),
       logs,
       readPaths: new Set<string>(),
       readRuns: new Set<string>(),
@@ -3476,15 +3578,22 @@ export class V8ReplEngine {
     if (typeof req.epoch === "number" && req.epoch > this.currentEpoch) {
       this.currentEpoch = req.epoch;
     }
-    this.currentCallData = req.data;
+    this.currentCallData = frozenData;
+    if (tempDataPath) {
+      process.env.JEITO_DATA_PATH = tempDataPath;
+    } else if (req.data === undefined) {
+      delete process.env.JEITO_DATA_PATH;
+    }
 
     const isolated = this.activeMainEvals > 0;
     const beforeBindings = !isolated ? await this.snapshotMainBindings() : null;
     const referencedIdents = !isolated ? extractCodeIdentifiers(req.code) : new Set<string>();
+    const freshlyDeclared = !isolated ? extractFreshlyDeclaredOrImportedNames(req.code) : new Set<string>();
     const staleNotices: string[] = [];
     const upstreamBindingSet = new Set<string>();
     if (!isolated) {
       for (const ident of referencedIdents) {
+        if (freshlyDeclared.has(ident)) continue;
         const rec = this.heapBindings.get(ident);
         if (!rec) continue;
         upstreamBindingSet.add(ident);
@@ -3592,7 +3701,7 @@ export class V8ReplEngine {
         for (const [name, val] of afterBindings.entries()) {
           const existed = beforeBindings?.has(name) ?? false;
           const prevVal = beforeBindings?.get(name);
-          const isDeclared = exportedMap.has(name) || isBindingDeclaredInCode(req.code, name);
+          const isDeclared = exportedMap.has(name) || freshlyDeclared.has(name) || isBindingDeclaredInCode(req.code, name);
           if (!isDeclared && alsCtx.reranNames.has(name)) continue;
           if (!existed || prevVal !== val || isDeclared) {
             const classified = classifyHeapValue(val);
@@ -3661,6 +3770,14 @@ export class V8ReplEngine {
         ...(memory.softLimitExceeded ? { memoryWarning: `REPL worker RSS (${memory.rssMB} MB) exceeded soft limit (${memory.softLimitMB} MB); consider reset().` } : {}),
       };
     } finally {
+      if (prevDataPathEnv === undefined) {
+        delete process.env.JEITO_DATA_PATH;
+      } else {
+        process.env.JEITO_DATA_PATH = prevDataPathEnv;
+      }
+      if (tempDataPath) {
+        try { REAL_FS.unlinkSync(tempDataPath); } catch {}
+      }
       if (!isolated) {
         if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
           await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);
@@ -3857,6 +3974,60 @@ function isBindingDeclaredInCode(code: string, name: string): boolean {
   return assignRe.test(code);
 }
 
+/**
+ * Extract identifier names freshly imported or declared at top level in `code` so
+ * re-importing/re-declaring a symbol after a repo edit suppresses spurious `[stale: ...]` warnings.
+ */
+function extractFreshlyDeclaredOrImportedNames(code: string): Set<string> {
+  const out = new Set<string>();
+  const cleaned = stripJsCommentsForDepScan(code);
+  // 1. Static imports: `import def, { a, b as c } from "..."` / `import * as ns from "..."`
+  const importRe = /(?:^|[;\n])\s*import\s+([^;\n"']+?)\s+from\s+["'][^"']+["']/g;
+  let m: RegExpExecArray | null;
+  while ((m = importRe.exec(cleaned)) !== null) {
+    const clause = m[1]!.trim();
+    if (/^type(?:\s+\{|\s+\*|\s+[A-Za-z_$])/.test(clause)) continue;
+    const nsMatch = /\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(clause);
+    if (nsMatch?.[1]) out.add(nsMatch[1]);
+    const braceIdx = clause.indexOf("{");
+    const head = (braceIdx >= 0 ? clause.slice(0, braceIdx) : clause).replace(/,\s*$/, "").trim();
+    if (head && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(head)) out.add(head);
+    if (braceIdx >= 0) {
+      const closeBrace = clause.indexOf("}", braceIdx);
+      const inner = closeBrace >= 0 ? clause.slice(braceIdx + 1, closeBrace) : clause.slice(braceIdx + 1);
+      for (const part of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (/^type\s+(?!as\b)/.test(part)) continue;
+        const asM = /^(?:[A-Za-z_$][\w$]*|default)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
+        if (asM?.[1]) out.add(asM[1]);
+        else if (/^[A-Za-z_$][\w$]*$/.test(part)) out.add(part);
+      }
+    }
+  }
+  // 2. Direct top-level declarations: const/let/var/class/function
+  const directDeclRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let|var|class|(?:async[ \t]+)?function\*?)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+  while ((m = directDeclRe.exec(cleaned)) !== null) {
+    if (m[1]) out.add(m[1]);
+  }
+  // 3. Object destructuring declarations: `const { a, b: c = 1 } = ...`
+  const objDestrRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]*\{([^}\r\n]+)\}[ \t]*=/g;
+  while ((m = objDestrRe.exec(cleaned)) !== null) {
+    for (const part of m[1]!.split(",").map((s) => s.trim()).filter(Boolean)) {
+      const noDefault = part.split("=")[0]!.trim().replace(/^\.\.\./, "");
+      const colonParts = noDefault.split(":").map((s) => s.trim());
+      const localName = colonParts.length >= 2 ? colonParts[1]! : colonParts[0]!;
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(localName)) out.add(localName);
+    }
+  }
+  // 4. Array destructuring declarations: `const [a, b] = ...`
+  const arrDestrRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]*\[([^\]\r\n]+)\][ \t]*=/g;
+  while ((m = arrDestrRe.exec(cleaned)) !== null) {
+    for (const part of m[1]!.split(",").map((s) => s.trim()).filter(Boolean)) {
+      const localName = part.split("=")[0]!.trim().replace(/^\.\.\./, "");
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(localName)) out.add(localName);
+    }
+  }
+  return out;
+}
 function classifyHeapValue(val: unknown): { kind: HeapBindingRecord["kind"]; summary: string } {
   if (typeof val === "function") {
     const dualArr = (val as any)[DUAL_ARRAY_TARGET_SYM];

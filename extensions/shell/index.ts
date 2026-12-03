@@ -1,7 +1,7 @@
 // jeito Shell: compressed bash commands, reusable scripts, and background jobs. Soft waits never kill.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { requireLeanCtxRuntime } from "./lean-ctx-runtime.mjs";
 import { ShellSession, SHELL_OUTPUT_SCHEMA, MAX_JOBS_WAIT_SECONDS } from "./shell-session.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
@@ -13,6 +13,7 @@ import { getSharedCodemodeStore } from "./codemode-store.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import { registerUserLibDispatcher } from "./codemode-v8-host.ts";
 import {
+  clearPingPolicy,
   consumePingPolicy,
   expandBashCommandTokens,
   expandBashStdin,
@@ -20,6 +21,7 @@ import {
   expandDelegationText,
   expandEditPlusLines,
   expandFileWriteContent,
+  expandToolArgsTokens,
   formatPingReceipt,
   savePingPolicy,
   stashRejectedDraft,
@@ -572,8 +574,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     // Strict byte-0 `JEITO_ATTACH: prompt:last, sa:foo\n` single-hop expansion (never mid-body!)
     const input = event?.input;
     if (input && typeof input === "object") {
+      const baseCwd = ctx?.cwd ?? process.cwd();
+      const rawInputCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : undefined;
       const pipeOpts = {
-        cwd: typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : (ctx?.cwd ?? process.cwd()),
+        cwd: rawInputCwd ? resolve(baseCwd, rawInputCwd) : baseCwd,
         lookupCellInput: (ns: "cm" | "sh", id: string) => {
           if (ns === "cm") return session.getCodemodeCell(id.startsWith("cm-") ? id : `cm-${id}`);
           const body = session.bodies.get(id.startsWith("sh-") ? id : `sh-${id}`);
@@ -589,13 +593,31 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         }
       } catch {}
 
-      const handleDelegationCarrier = async (targetTool: string, targetObj: Record<string, any>, callId: string): Promise<string | undefined> => {
+      const expandGeneralStringFieldsInPlace = (
+        targetObj: Record<string, any>,
+        frames: ReturnType<typeof frameStoreFor>,
+        skipKeys?: ReadonlySet<string>,
+      ) => {
+        const expanded = expandToolArgsTokens(targetObj, frames, pipeOpts, skipKeys);
+        if (expanded.expanded && expanded.data && typeof expanded.data === "object" && !Array.isArray(expanded.data)) {
+          for (const [k, v] of Object.entries(expanded.data as Record<string, unknown>)) {
+            if (skipKeys?.has(k)) continue;
+            targetObj[k] = v;
+          }
+        }
+      };
+
+      const handleDelegationCarrier = async (
+        targetTool: string,
+        targetObj: Record<string, any>,
+        callId: string,
+      ): Promise<{ agentName?: string; handledField?: string }> => {
         let field: string | undefined;
         if (targetTool === "subagent") field = "task";
         else if (targetTool === "subagent_send" || targetTool === "subagent_resume") field = "message";
         else if (targetTool === "mcp__t3-code__delegate_task") field = typeof targetObj.prompt === "string" ? "prompt" : "task";
         else if (targetTool === "t3_thread_send" || targetTool === "mcp__t3-code__t3_thread_send") field = typeof targetObj.message === "string" ? "message" : "prompt";
-        if (!field) return undefined;
+        if (!field) return {};
         const agentName = String(targetObj.name ?? targetObj.agent ?? targetObj.title ?? targetObj.threadId ?? "").trim() || undefined;
         const frames = frameStoreFor(ctx);
         try { frames.registerAsActiveParent(ctx?.cwd); } catch {}
@@ -605,6 +627,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           if (ping.isPing) {
             targetObj[field] = ping.stripped;
             savePingPolicy(frames, { callId, agentName });
+          } else if (agentName) {
+            // Delete any stale ping:agent:<slug> policy so non-@ping turns are never silenced
+            clearPingPolicy(frames, { agentName });
+          }
+          // Expand {{@...}} strictly on caller-authored text BEFORE JEITO_ATTACH: splices untrusted frames!
+          if (targetObj[field].includes("{{@") || targetObj[field].includes("\\{{@")) {
+            const piped = expandDelegationText(targetObj[field], frames, pipeOpts);
+            targetObj[field] = piped.text;
           }
           if (targetObj[field].startsWith("JEITO_ATTACH:")) {
             try {
@@ -612,12 +642,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
               if (expanded.expanded) targetObj[field] = expanded.text;
             } catch {}
           }
-          if (targetObj[field].includes("{{@") || targetObj[field].includes("\\{{@")) {
-            const piped = expandDelegationText(targetObj[field], frames, pipeOpts);
-            targetObj[field] = piped.text;
-          }
         }
-        return agentName;
+        return { agentName, handledField: field };
       };
 
       if (event.toolName === "bash") {
@@ -717,7 +743,34 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         let delegatedAgent: string | undefined;
         if (reqName && input.arguments && typeof input.arguments === "object" && !Array.isArray(input.arguments)) {
           try {
-            delegatedAgent = await handleDelegationCarrier(reqName, input.arguments as Record<string, any>, event.toolCallId);
+            const innerArgs = input.arguments as Record<string, any>;
+            const frames = frameStoreFor(ctx);
+            if (reqName === "bash") {
+              if (typeof innerArgs.stdin === "string" && (innerArgs.stdin.includes("{{@") || innerArgs.stdin.includes("\\{{@"))) {
+                innerArgs.stdin = expandBashStdin(innerArgs.stdin, frames, pipeOpts).text;
+              }
+              if (typeof innerArgs.command === "string" && (innerArgs.command.includes("{{@") || innerArgs.command.includes("\\{{@"))) {
+                innerArgs.command = expandBashCommandTokens(innerArgs.command, frames, pipeOpts).command;
+              }
+            } else if (reqName === "write") {
+              if (typeof innerArgs.content === "string" && (innerArgs.content.includes("{{@") || innerArgs.content.includes("\\{{@"))) {
+                innerArgs.content = expandFileWriteContent(innerArgs.content, frames, pipeOpts).text;
+              }
+              expandGeneralStringFieldsInPlace(innerArgs, frames, new Set(["content"]));
+            } else if (reqName === "edit") {
+              if (typeof innerArgs.input === "string" && (innerArgs.input.includes("{{@") || innerArgs.input.includes("\\{{@"))) {
+                innerArgs.input = expandEditPlusLines(innerArgs.input, frames, pipeOpts).text;
+              }
+              expandGeneralStringFieldsInPlace(innerArgs, frames, new Set(["input"]));
+            } else if (reqName === "codemode") {
+              if (innerArgs.data && typeof innerArgs.data === "object") {
+                innerArgs.data = expandCodemodeData(innerArgs.data, frames, pipeOpts).data as Record<string, unknown>;
+              }
+            } else {
+              const del = await handleDelegationCarrier(reqName, innerArgs, event.toolCallId);
+              delegatedAgent = del.agentName;
+              expandGeneralStringFieldsInPlace(innerArgs, frames, del.handledField ? new Set([del.handledField]) : undefined);
+            }
           } catch (err) {
             return { block: true, reason: err instanceof Error ? err.message : String(err) };
           }
@@ -736,7 +789,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         });
       } else {
         try {
-          const delegatedAgent = await handleDelegationCarrier(event.toolName, input, event.toolCallId);
+          const del = await handleDelegationCarrier(event.toolName, input, event.toolCallId);
+          const delegatedAgent = del.agentName;
+          if (event.toolName !== "__jeito_rt") {
+            expandGeneralStringFieldsInPlace(input, frameStoreFor(ctx), del.handledField ? new Set([del.handledField]) : undefined);
+          }
           toolCallMeta.set(event.toolCallId, {
             inputText: typeof input.task === "string" ? input.task : typeof input.prompt === "string" ? input.prompt : typeof input.message === "string" ? input.message : serializedInputText,
             rawInputObj: rawInputClone,
@@ -761,6 +818,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     let bashDeltaHeader: string | undefined;
     let t3PingOverride: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } | undefined;
     let draftStashNotice: string | undefined;
+    let subagentYieldNotice: string | undefined;
     try {
       const frames = frameStoreFor(ctx);
       const toolName = String(event?.toolName ?? "");
@@ -1059,7 +1117,16 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       // Draft-recovery for large rejected direct tool calls (>= 1,500 chars)
       if (event?.isError && callMeta?.rawInputObj && !joinedText.includes("[Stashed rejected payload")) {
         const stashed = stashRejectedDraft(frames, toolName || "tool", callMeta.rawInputObj);
-        draftStashNotice = stashed.notice;
+        if (stashed.notice) draftStashNotice = stashed.notice;
+      }
+
+      // Async subagent turn-yield guidance so agents never waste turns polling jobs()
+      const isSubagentDispatch = !event?.isError && (
+        toolName === "subagent"
+        || (toolName === "tools" && event?.details?.executedTool === "subagent")
+      );
+      if (isSubagentDispatch && !joinedText.includes("subagents are not listed in jobs()")) {
+        subagentYieldNotice = "Yield your turn to receive completion automatically; subagents are not listed in jobs().";
       }
     } catch {}
 
@@ -1067,9 +1134,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       return t3PingOverride;
     }
 
-    if (draftStashNotice) {
+    if (draftStashNotice || subagentYieldNotice) {
       const baseContent = Array.isArray(event.content) ? event.content.map((b: any) => (b && typeof b === "object" ? { ...b } : b)) : [];
-      baseContent.push({ type: "text", text: `\n${draftStashNotice}` });
+      if (draftStashNotice) baseContent.push({ type: "text", text: `\n${draftStashNotice}` });
+      if (subagentYieldNotice) baseContent.push({ type: "text", text: `\n${subagentYieldNotice}` });
       return {
         content: baseContent,
         ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
@@ -1134,6 +1202,16 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const msg = event?.message;
       if (!msg || typeof msg !== "object") return undefined;
       // Trigger strictly on host-emitted subagent_result custom messages (never on toolResult/user/assistant text).
+      if (msg.customType === "subagent_ping") {
+        if (msg.role !== undefined && msg.role !== "custom") return undefined;
+        const details = msg.details && typeof msg.details === "object" ? msg.details : {};
+        const agentName = String(details.name ?? details.agent ?? "").trim() || undefined;
+        const callId = typeof details.toolCallId === "string" ? details.toolCallId : undefined;
+        if (agentName || callId) {
+          clearPingPolicy(frameStoreFor(ctx), { callId, agentName });
+        }
+        return undefined;
+      }
       if (msg.customType !== "subagent_result") return undefined;
       if (msg.role !== undefined && msg.role !== "custom") return undefined;
 
