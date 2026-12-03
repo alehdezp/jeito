@@ -913,8 +913,9 @@ export type FrameTrust = "user" | "tool" | "subagent" | "untrusted_web";
 export type FrameKind = "prompt" | "tool" | "subagent" | "evidence";
 
 export interface HostReceipt {
-  status: "verified" | "partial";
+  status: "verified" | "partial" | "aborted" | "failed";
   note?: string;
+  exitCode?: number;
   model?: string;
   gitSha?: string;
   diffStat?: string;
@@ -4494,21 +4495,66 @@ export function computeSubagentHostReceipt(
   reportedText: string,
   fallbackCwd?: string,
   options: SubagentReceiptOptions = {},
+  metaHints?: { exitCode?: number; status?: string; isError?: boolean; timedOut?: boolean },
 ): { fullReportText: string; receipt: HostReceipt; abbreviated: boolean } {
   const safeReported = redactSecretsText(String(reportedText ?? ""));
+  // Detect aborted/timed-out/non-zero subagent termination from host details or subagent exit banner
+  const exitBannerMatch = /\bexited\s+(\d+)\s*\(([^)]+)\)/i.exec(safeReported);
+  const inferredExitCode = typeof metaHints?.exitCode === "number" && Number.isInteger(metaHints.exitCode)
+    ? metaHints.exitCode
+    : (exitBannerMatch ? Number(exitBannerMatch[1]) : undefined);
+  const inferredReason = exitBannerMatch?.[2]?.trim().toLowerCase() ?? "";
+  const isAbortedOrTimedOut = Boolean(
+    metaHints?.timedOut
+    || metaHints?.status === "aborted"
+    || metaHints?.status === "timeout"
+    || metaHints?.status === "cancelled"
+    || inferredExitCode === 143
+    || inferredExitCode === 137
+    || inferredExitCode === 130
+    || /\b(?:timeout|aborted|killed|cancelled)\b/i.test(inferredReason)
+    || /Request was aborted/i.test(safeReported),
+  );
+  const isFailedExit = !isAbortedOrTimedOut && Boolean(
+    metaHints?.isError
+    || metaHints?.status === "failed"
+    || metaHints?.status === "error"
+    || (typeof inferredExitCode === "number" && inferredExitCode !== 0),
+  );
+  const applyExitStatus = (rec: HostReceipt): HostReceipt => {
+    if (isAbortedOrTimedOut) {
+      const exitNote = typeof inferredExitCode === "number" ? `exit ${inferredExitCode}` : "aborted";
+      return {
+        ...rec,
+        status: "aborted",
+        ...(typeof inferredExitCode === "number" ? { exitCode: inferredExitCode } : {}),
+        note: rec.note ? `${exitNote}; ${rec.note}` : exitNote,
+      };
+    }
+    if (isFailedExit) {
+      const exitNote = typeof inferredExitCode === "number" ? `exit ${inferredExitCode}` : "failed";
+      return {
+        ...rec,
+        status: "failed",
+        ...(typeof inferredExitCode === "number" ? { exitCode: inferredExitCode } : {}),
+        note: rec.note ? `${exitNote}; ${rec.note}` : exitNote,
+      };
+    }
+    return rec;
+  };
   const checked = resolveAllowedSubagentSessionFile(sessionFile, options);
   if (!checked.ok) {
     return {
       fullReportText: safeReported,
       abbreviated: Buffer.byteLength(safeReported, "utf8") > 16_000,
-      receipt: {
+      receipt: applyExitStatus({
         status: "partial",
         note: checked.reason,
         mutatedFiles: [],
         toolErrors: 0,
         nonZeroBashExits: [],
         testsObserved: { passed: 0, failed: 0, lastExitCode: null },
-      },
+      }),
     };
   }
   const safeSessionFile = checked.realPath;
@@ -4536,14 +4582,14 @@ export function computeSubagentHostReceipt(
     return {
       fullReportText: safeReported,
       abbreviated: Buffer.byteLength(safeReported, "utf8") > 16_000,
-      receipt: {
+      receipt: applyExitStatus({
         status: "partial",
         note: "failed reading child sessionFile",
         mutatedFiles: [],
         toolErrors: 0,
         nonZeroBashExits: [],
         testsObserved: { passed: 0, failed: 0, lastExitCode: null },
-      },
+      }),
     };
   }
 
@@ -4671,7 +4717,7 @@ export function computeSubagentHostReceipt(
   return {
     fullReportText,
     abbreviated,
-    receipt: {
+    receipt: applyExitStatus({
       status: "verified",
       ...(model ? { model } : {}),
       ...(gitSha ? { gitSha } : {}),
@@ -4681,7 +4727,7 @@ export function computeSubagentHostReceipt(
       nonZeroBashExits,
       testsObserved,
       ...(claimMismatch ? { claimMismatch } : {}),
-    },
+    }),
   };
 }
 
@@ -4714,9 +4760,13 @@ export function formatHostReceiptFooter(
   const telemetryUnavailable = isTelemetryUnavailableReceipt(receipt);
   const statusPart = receipt.claimMismatch
     ? `⚠ CLAIM MISMATCH: ${receipt.claimMismatch}`
-    : telemetryUnavailable
-      ? (opts.abbreviated ? "abbreviated" : "ok")
-      : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
+    : receipt.status === "aborted"
+      ? `status=aborted${typeof receipt.exitCode === "number" ? ` (exit ${receipt.exitCode})` : ""}`
+      : receipt.status === "failed"
+        ? `status=failed${typeof receipt.exitCode === "number" ? ` (exit ${receipt.exitCode})` : ""}`
+        : telemetryUnavailable
+          ? (opts.abbreviated ? "abbreviated" : "ok")
+          : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
 
   const lines = telemetryUnavailable
     ? [

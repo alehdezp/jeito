@@ -24,6 +24,7 @@ import { expandTilde } from "../core/path-resolve.ts";
 import { snapshots } from "../core/snapshot-store.ts";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
+import { extractBlockSymbolInfo, resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
 
 const SUITE_PLAYBOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../docs/playbooks");
 
@@ -318,7 +319,7 @@ async function recoverMissingReadPathWithRepoFuzzy(
       root: projectRoot,
       operation: "pi_nav_files",
       args: { pattern: base, scope: projectRoot, type: "file", visibility: "project", budget: 2_000 },
-      timeoutMs: 500,
+      timeoutMs: 1_500,
       signal,
     });
     const rawEntries = Array.isArray(found?.structured?.data?.entries)
@@ -625,6 +626,7 @@ export function registerReadTool(
       const seenSessionId = resolveSeenSessionId(ctx);
       const seenLedger = getSessionSeenLedger(seenSessionId);
       if (branchEntries) seenLedger.syncBranchCompressMarker(branchEntries);
+      const activeTurn = seenLedger.advanceTurn(branchEntries);
 
       if (request.path !== undefined && request.connect) {
         let effectivePath = request.path;
@@ -953,7 +955,83 @@ export function registerReadTool(
           result.displayPath = playbookRes.logicalPath;
           result.text = scrubPlaybookHostPath(result.text, playbookRes);
         }
-        let text = `${fuzzyPrefix}${result.text}`;
+        // Surface explicit [CHANGED: #OLD → #NEW] notice when caller passed a stale #HASH on read
+        const requestedHashMatch = /#([0-9A-Fa-f]{6,16})(?:$|:)/.exec(request.path);
+        let staleHashNotice = "";
+        if (
+          requestedHashMatch?.[1]
+          && result.tag
+          && !isConditionalHash
+          && requestedHashMatch[1].toUpperCase() !== result.tag.toUpperCase()
+        ) {
+          staleHashNotice = `[CHANGED: #${requestedHashMatch[1].toUpperCase()} → #${result.tag.toUpperCase()}]\n`;
+        }
+        // Recency-bounded repeat full-file dedupe (<=8 turns, same digest, no selector, fresh !== true)
+        const isPlainFullRead = Boolean(
+          !inCodemode
+          && !isRefused
+          && !result.raw
+          && !result.image
+          && !result.isDirectory
+          && !isConditionalHash
+          && !parsedTarget.explicitSelector
+          && !parsedTarget.selector
+          && !parsedTarget.raw
+          && !result.summarized
+          && result.complete === true
+          && result.canonicalPath
+          && result.digest
+          && result.tag
+          && (result.lineCount ?? 0) >= 20,
+        );
+        if (isPlainFullRead && result.canonicalPath && result.digest && result.tag) {
+          const recentDup = seenLedger.checkRecentFullRead({
+            canonicalPath: result.canonicalPath,
+            digest: result.digest,
+            fresh: request.fresh,
+            dedupe: request.dedupe,
+            maxTurnsAgo: 8,
+            currentTurn: activeTurn,
+          });
+          if (recentDup.elide) {
+            const disp = result.displayPath ?? result.canonicalPath;
+            const totalLines = result.lineCount ?? recentDup.lineCount ?? 0;
+            let outlineLines: string[] = [];
+            try {
+              const rawSource = result.rawText ?? readFileSync(result.canonicalPath, "utf8");
+              const linesArr = rawSource.split(/\r?\n/);
+              const structural = await resolveStructuralBlocks({
+                path: result.canonicalPath,
+                text: rawSource,
+                timeoutMs: 400,
+                signal,
+              }).catch(() => undefined);
+              const infos = extractBlockSymbolInfo(structural?.blocks ?? [], linesArr);
+              outlineLines = infos.slice(0, 20).map(i => `  ${i.qualifiedName}  :${i.block.start}..${i.block.end}`);
+              const seenLineNums = Array.from({ length: linesArr.length }, (_, idx) => idx + 1);
+              snapshots.record(result.canonicalPath, rawSource, seenLineNums, structural?.blocks);
+            } catch {}
+            const dedupeBody = [
+              `${staleHashNotice}[${disp}#${result.tag} — unchanged in active context since Turn ${recentDup.sinceTurn} (${totalLines}L)]`,
+              ...(outlineLines.length > 0 ? ["Symbols:", ...outlineLines] : []),
+              "(pass :start..end or fresh:true for raw lines)",
+            ].join("\n");
+            const structured = structuredReadSingle({ ...result, text: dedupeBody, summarized: true });
+            const dupReply = {
+              content: [{ type: "text" as const, text: dedupeBody }],
+              details: {
+                path: disp,
+                hash: result.tag,
+                complete: true,
+                dedupedSinceTurn: recentDup.sinceTurn,
+              },
+              structuredContent: structured,
+            };
+            recordLastStructuredResult("read", rawParams, structured, request);
+            return dupReply;
+          }
+        }
+        let text = `${fuzzyPrefix}${staleHashNotice}${result.text}`;
         const extractSymbolHint = (selector: string | undefined): string | undefined => {
           if (!selector) return undefined;
           const trimmed = selector.trim();
@@ -1122,6 +1200,8 @@ export function registerReadTool(
             tag: result.tag,
             intervals: result.intervals,
             fullDelivered,
+            lineCount: result.lineCount,
+            turn: activeTurn,
           });
         }
         if (!isRefused && !result.image && !result.isDirectory && result.canonicalPath) {

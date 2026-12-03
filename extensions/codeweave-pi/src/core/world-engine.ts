@@ -1341,6 +1341,11 @@ export function resolvePackageTestRunner(
   if (!pkgJson && !options.lang && !runnerHint) {
     if (existsSync(join(absPkgRoot, "pyproject.toml")) || existsSync(join(absPkgRoot, "pytest.ini")) || existsSync(join(absPkgRoot, "setup.cfg"))) {
       const foundPy = findPythonVenvBin(absPkgRoot, workspaceRoot);
+      let displayPy = "python3";
+      if (foundPy) {
+        const relPy = relative(absPkgRoot, foundPy).replace(/\\/g, "/");
+        displayPy = relPy && !relPy.startsWith("..") ? relPy : probeShellQuote(foundPy);
+      }
       return {
         runner: "pytest",
         source: foundPy ? "local_bin" : "ecosystem_fallback",
@@ -1348,7 +1353,7 @@ export function resolvePackageTestRunner(
         binPath: foundPy,
         subcommandArgs: ["-m", "pytest"],
         envPrefix: [],
-        command: `${foundPy ? probeShellQuote(foundPy) : "python3"} -m pytest`,
+        command: `${displayPy} -m pytest`,
       };
     }
     if (existsSync(join(absPkgRoot, "Cargo.toml"))) {
@@ -1500,10 +1505,25 @@ function resolveProbeRunnerCommand(params: {
   const loaderUrl = resolveWorldProbeNodeLoaderUrl(params.nodeLoaderUrl);
   const useLoader = Boolean(loaderUrl) && shouldAttachWorldNodeLoader(params.code, probeRelInPkg, pkgRoot, sourceCanon);
   const loaderArg = useLoader && loaderUrl ? ` --import ${probeShellQuote(loaderUrl)}` : "";
+  let tsTypeFlag = "--experimental-transform-types";
+  if (resolved.subcommandArgs.includes("--experimental-strip-types")) {
+    tsTypeFlag = "--experimental-strip-types";
+  } else {
+    try {
+      const pjPath = join(pkgRoot, "package.json");
+      if (existsSync(pjPath)) {
+        const pj = JSON.parse(readFileSync(pjPath, "utf8"));
+        const testScriptStr = String(pj?.scripts?.["test:run"] ?? pj?.scripts?.["test:unit"] ?? pj?.scripts?.test ?? "");
+        if (testScriptStr.includes("--experimental-strip-types") && !testScriptStr.includes("--experimental-transform-types")) {
+          tsTypeFlag = "--experimental-strip-types";
+        }
+      }
+    } catch {}
+  }
   return {
     runner: "node:test",
     subCwd,
-    command: `node --no-warnings --experimental-transform-types${loaderArg} --test ${probeShellQuote(probeRelInPkg)}`,
+    command: `node --no-warnings ${tsTypeFlag}${loaderArg} --test ${probeShellQuote(probeRelInPkg)}`,
   };
 }
 
@@ -1681,7 +1701,11 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
         : Promise.resolve(undefined),
     ]);
 
-    const trimOut = (s: string) => (s.length > 2_500 ? `${s.slice(0, 2_500)}\n…[truncated]` : s);
+    const stripProbeAnsi = (s: string) => s.replace(/\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, "");
+    const trimOut = (s: string) => {
+      const clean = stripProbeAnsi(s).trim();
+      return clean.length > 2_500 ? `${clean.slice(0, 2_500)}\n…[truncated]` : clean;
+    };
     const worktree: WorldProbeTestRun = {
       ok: wtRunRaw.ok,
       passed: wtRunRaw.exitCode === 0 && !wtRunRaw.timedOut,
@@ -1737,7 +1761,7 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
         ? `HEAD: ${head.passed ? "PASS" : "FAIL"} (${head.exitCode}) -> WORKTREE: ${worktree.passed ? "PASS" : "FAIL"} (${worktree.exitCode})`
         : `WORKTREE: ${worktree.passed ? "PASS" : "FAIL"} (${worktree.exitCode})`,
       ...(warning ? [warning] : []),
-      worktree.output ? worktree.output : "",
+      !worktree.passed && worktree.output ? worktree.output : "",
     ].filter(Boolean);
 
     return {

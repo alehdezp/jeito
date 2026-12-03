@@ -233,18 +233,19 @@ test("EXP-01.3: read gracefully recovers approximate ::Symbol and ::section sele
   registerReadTool(pi);
   const readTool = pi.tools.get("read");
 
-  // 1. Substring fuzzy match (`Truncate` -> `SalienceTruncate`)
-  const r1 = await readTool.execute("r1", { path: "pkg/salience.go::Truncate" }, undefined, undefined, { cwd: root });
+  // 1. Trivial <=2-char typo Go symbol (`SalienceTruncat` -> `SalienceTruncate`) recovers under [FUZZY-RESOLVED]
+  const r1 = await readTool.execute("r1", { path: "pkg/salience.go::SalienceTruncat" }, undefined, undefined, { cwd: root });
   const t1 = textOf(r1);
   assert.notEqual(r1.isError, true);
-  assert.match(t1, /\[FUZZY-RESOLVED: symbol "Truncate" not exact -> closest symbols in pkg\/salience\.go:/);
+  assert.match(t1, /\[FUZZY-RESOLVED: symbol "SalienceTruncat" not exact -> closest symbols in pkg\/salience\.go:/);
   assert.match(t1, /func SalienceTruncate/);
 
-  // 2. Zero-similarity fallback (`Evaluate` -> exported methods `Boolean`, `Variant`, `Batch`)
+  // 2. Zero-similarity miss (`Evaluate`) refuses honestly with available symbols instead of hallucinating ok:true
   const r2 = await readTool.execute("r2", { path: "pkg/eval.go::Evaluate" }, undefined, undefined, { cwd: root });
   const t2 = textOf(r2);
-  assert.notEqual(r2.isError, true);
-  assert.match(t2, /\[FUZZY-RESOLVED: symbol "Evaluate" not exact -> closest symbols in pkg\/eval\.go:/);
+  assert.equal(r2.isError, true);
+  assert.match(t2, /not found in pkg\/eval\.go/i);
+  assert.match(t2, /Available symbols:/);
   assert.match(t2, /Boolean/);
   assert.match(t2, /Variant/);
   assert.match(t2, /Batch/);

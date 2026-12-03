@@ -554,6 +554,23 @@ export function resolvePackageTestRunner(
     return { runner: "pytest" };
   }
   if (/\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(code)) {
+    if (hasPackageJson) {
+      try {
+        const pj = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
+        const sc = pj?.scripts && typeof pj.scripts === "object" ? pj.scripts : undefined;
+        if (sc) {
+          for (const sn of ["test:run", "test:unit", "test"] as const) {
+            const raw = sc[sn];
+            if (typeof raw === "string" && raw.trim()) {
+              const p = parseScriptRunnerInvocation(raw, pkgRoot, worldRoot);
+              if (p && p.binName === "node") {
+                return { runner: "node", baseArgs: p.baseArgs, scriptName: sn };
+              }
+            }
+          }
+        }
+      } catch {}
+    }
     return { runner: "node" };
   }
 
@@ -571,7 +588,7 @@ export function resolvePackageTestRunner(
       const parsed = parseScriptRunnerInvocation(rawScript, pkgRoot, worldRoot);
       if (!parsed) continue;
       if (parsed.binName === "node" && parsed.baseArgs.includes("--test")) {
-        return { runner: "node", scriptName };
+        return { runner: "node", baseArgs: parsed.baseArgs, scriptName };
       }
       if (parsed.binName === "vitest" && parsed.binPath) {
         return { runner: "vitest", binName: "vitest", binPath: parsed.binPath, scriptName };
@@ -902,9 +919,13 @@ async function executeInWorld(
   } else {
     cmd = process.execPath;
     const useLoader = shouldAttachResilientNodeLoader(code, near, probeRelPkg, pkgRoot, worldReal);
+    const pkgBaseArgs = resolvedRunner.baseArgs ?? [];
+    const tsFlag = pkgBaseArgs.includes("--experimental-strip-types")
+      ? "--experimental-strip-types"
+      : "--experimental-transform-types";
     args = [
       "--no-warnings",
-      "--experimental-transform-types",
+      tsFlag,
       ...(useLoader ? ["--import", RESILIENT_REGISTER_URL] : []),
       "--test",
       probeRelPkg,
@@ -1049,7 +1070,7 @@ export async function runProbeTest(
       ...(wtRes.outcome.ok
         ? {
             text: [
-              wtRes.outcome.output.trim(),
+              `[probe.test PASS · ${wtRes.runner}${transition ? ` · ${transition}` : ""}]`,
               `-> probe.promote(${JSON.stringify(normalizeProbeDraftId(opts?.id))}, "<dest>")`,
             ].filter(Boolean).join("\n"),
           }

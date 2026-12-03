@@ -14,7 +14,7 @@ const SECRET_NAME = /(?:api[_-]?key|token|secret|password|passwd|pwd|credential|
 const NON_SECRET_ENV_NAMES = new Set(["PWD", "OLDPWD"]);
 
 const BEARER = /\bBearer\s+([A-Za-z0-9._~+\/-]{12,}={0,2})/g;
-const ASSIGNMENT = /\b([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|pwd|credential|auth)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(["']?)([^"'\s,;}\[]{8,})(\3)/gi;
+const ASSIGNMENT = /\b([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|pwd|credential|auth)[A-Za-z0-9_.-]*)(?<!\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|md|mdx|json|yaml|yml|toml|txt|html|css|scss))(\s*=\s*|\s*:(?!:)\s*)(["']?)([^"'\s,;}\[]{8,})(\3)/gi;
 const API_KEY_LIKE = /\b(?:sk|pk|ghp|gho|github_pat|xox[baprs]|AIza)[A-Za-z0-9_=-]{16,}\b/g;
 
 export function redactText(value: unknown, options: RedactionOptions = {}): string {

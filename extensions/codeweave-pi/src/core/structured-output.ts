@@ -712,10 +712,11 @@ export function structuredLspResult(files: LspFileResult[], envelopeStatus?: str
     };
   });
   const clean = files.length > 0 && files.every((file) => file.status === "clean");
+  const hasErrors = errors > 0;
   const status: "success" | "warning" | "error" =
-    envelopeStatus === "error" ? "error" : clean ? "success" : "warning";
+    envelopeStatus === "error" || hasErrors ? "error" : clean ? "success" : "warning";
   return {
-    ok: status !== "error",
+    ok: !hasErrors && status !== "error",
     status,
     clean,
     checked,

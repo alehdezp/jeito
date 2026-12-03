@@ -1149,11 +1149,11 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
   const ownerIntervals = ownerRead.intervals?.length ? ownerRead.intervals : [{ start: 1, end: Math.min(ownerMeta?.lines.length ?? 1, 80) }];
   const deliveredSpanLines = ownerIntervals.reduce((acc, iv) => acc + Math.max(0, iv.end - iv.start + 1), 0);
 
-  // 1. Owner signature + <=80L body OR AST sub-block :start..end outline on >80L components
+  // 1. Owner signature + <=150L separate owner body budget OR AST sub-block :start..end outline on >150L components
   let ownerText = ownerRead.text;
   let ownerOutlined = false;
   let ownerDeliveredIntervals = ownerIntervals;
-  if (deliveredSpanLines > 80 && ownerMeta) {
+  if (deliveredSpanLines > 150 && ownerMeta) {
     ownerOutlined = true;
     const spanStart = ownerIntervals[0]!.start;
     const spanEnd = ownerIntervals[ownerIntervals.length - 1]!.end;
@@ -1164,8 +1164,8 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
       .filter(info => info.block.start >= spanStart && info.block.end <= spanEnd);
     const subOutline = infos.slice(0, 14).map(info => `  ${info.qualifiedName}  :${info.block.start}..${info.block.end}`);
     const outlineBlock = subOutline.length > 0
-      ? `\n[Sub-blocks (${deliveredSpanLines}L > 80L; read exact ranges for full body)]\n${subOutline.join("\n")}`
-      : `\n[Truncated (${deliveredSpanLines}L > 80L); continue with read("${ownerDisplay}:${sigEnd + 1}..${spanEnd}")]`;
+      ? `\n[Sub-blocks (${deliveredSpanLines}L > 150L; read exact ranges for full body)]\n${subOutline.join("\n")}`
+      : `\n[Truncated (${deliveredSpanLines}L > 150L); continue with read("${ownerDisplay}:${sigEnd + 1}..${spanEnd}")]`;
     ownerDeliveredIntervals = [{ start: spanStart, end: sigEnd }];
     ownerText = `${formatHeader(ownerDisplay, ownerMeta.tag)}\n${headerLines}${outlineBlock}`;
     recordSeenAuthority(ownerCanonical, ownerDisplay, ownerMeta.normalized, ownerDeliveredIntervals, structural?.blocks, ledger, seen, false);
@@ -1214,12 +1214,30 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
   if (nativeConnected?.ready === false) scheduleBackgroundGraphWarmup(canonicalRoot);
 
   const boundaryLines = boundaryInv?.lines ?? [];
+  // Compact outgoing workspace callees (`Flow Out`) derived from workspace imports referenced in owner slice
+  const flowOutEntries: string[] = [];
+  const seenFlowOut = new Set<string>();
+  for (const item of outgoingItems) {
+    if (item.canonicalPath === ownerCanonical || !isContained(item.canonicalPath)) continue;
+    const disp = displayPath(cwd, item.canonicalPath);
+    const syms = (item.symbolSpans?.length ? item.symbolSpans.map(s => s.name) : item.symbols)
+      .filter(s => s && s !== "*" && (!symbolHint || primaryRefs.idents.has(s)));
+    const pickedSyms = syms.slice(0, 4);
+    const entry = pickedSyms.length > 0 ? `${disp}::${pickedSyms.join(",")}` : disp;
+    if (!seenFlowOut.has(entry)) {
+      seenFlowOut.add(entry);
+      flowOutEntries.push(entry);
+    }
+    if (flowOutEntries.length >= 8) break;
+  }
   const sectionBlocks: string[] = [
     `[refs: ${rawTarget} | view: neighborhood]`,
     ownerText,
+    ...(flowOutEntries.length > 0 ? [`Flow Out (${flowOutEntries.length}): ${flowOutEntries.join(" · ")}`] : []),
     ...(boundaryLines.length > 0 ? [boundaryLines.join("\n")] : []),
   ];
-  let usedTokens = referenceTokenCount(sectionBlocks.join("\n\n"));
+  // Separate neighbor budget so a <=150L owner body never starves 1-hop types or production callers
+  let usedTokens = 0;
 
   const deliverWindow = async (opts: {
     kind: SliceNeighborItem["kind"];
@@ -1236,6 +1254,30 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     if (!meta || meta.lines.length === 0) return undefined;
     const clampedStart = Math.max(1, Math.min(meta.lines.length, opts.startLine));
     const clampedEnd = Math.max(clampedStart, Math.min(meta.lines.length, opts.endLine));
+    // Hop-2 SessionSeenLedger deduplication: elide already-seen unchanged neighbor ranges to a 1-line pointer
+    const seenCheck = ledger.checkNeighbor({
+      canonicalPath: opts.canonicalPath,
+      digest: meta.digest,
+      start: clampedStart,
+      end: clampedEnd,
+      fresh: false,
+      dedupe: "session",
+    });
+    if (seenCheck.elide && seenCheck.pointer) {
+      const elidedBlock = `--- ${opts.heading} ---\n${seenCheck.pointer}`;
+      usedTokens += referenceTokenCount(elidedBlock);
+      sectionBlocks.push(elidedBlock);
+      return {
+        kind: opts.kind,
+        path: opts.display,
+        canonicalPath: opts.canonicalPath,
+        hash: meta.tag,
+        intervals: [{ start: clampedStart, end: clampedEnd }],
+        symbol: opts.symbol,
+        text: seenCheck.pointer,
+        elided: true,
+      };
+    }
     const body = formatNumberedLines(meta.lines.slice(clampedStart - 1, clampedEnd), clampedStart);
     const rendered = `${formatHeader(opts.display, meta.tag)}\n${body}`;
     const blockText = `--- ${opts.heading} ---\n${rendered}`;
@@ -1493,8 +1535,10 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     seenPerFile.add(hit.canon);
     perFileCallers.push(hit);
   }
-  const prodCallers = perFileCallers.filter(c => !c.isTest);
-  const callerPool = prodCallers.length > 0 ? prodCallers : perFileCallers;
+  const isScriptOrBench = (relPath: string) => /(?:^|\/)(?:scripts?|bench(?:marks?)?|evals?|fixtures?|examples?)(?:\/|$)/i.test(relPath.replace(/\\/g, "/"));
+  const prodCallers = perFileCallers.filter(c => !c.isTest && !isScriptOrBench(c.rel));
+  const scriptCallers = perFileCallers.filter(c => !c.isTest && isScriptOrBench(c.rel));
+  const callerPool = prodCallers.length > 0 ? prodCallers : (scriptCallers.length > 0 ? scriptCallers : perFileCallers);
   const totalCallers = callerPool.length;
   const pickedCallers = callerPool.slice(0, maxCallers);
   const callersHeaderInsertIdx = sectionBlocks.length;
@@ -1524,12 +1568,13 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
       });
     }
   }
-  if (callers.length > 0 && callers.length < totalCallers) {
-    sectionBlocks.splice(
-      callersHeaderInsertIdx,
-      0,
-      `Callers (showing ${callers.length} of ${totalCallers}):`,
-    );
+  if (callers.length > 0) {
+    const isProdPool = prodCallers.length > 0;
+    const kindLabel = isProdPool ? "prod callers" : (scriptCallers.length > 0 ? "script/bench callers" : "callers");
+    const headerLine = callers.length < totalCallers
+      ? `Callers (showing ${callers.length} of ${totalCallers}): [TRUNCATED · ${callers.length}/${totalCallers} ${kindLabel}]`
+      : `Callers (${callers.length}/${totalCallers}): [EXHAUSTIVE · ${callers.length}/${totalCallers} ${kindLabel}]`;
+    sectionBlocks.splice(callersHeaderInsertIdx, 0, headerLine);
   }
 
   // 4a. Non-empty shared-state writers/readers (`state-map.ts`)

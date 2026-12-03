@@ -83,7 +83,7 @@ function getCodemodeBridge(): Map<string, CodemodeBridgeHandler> {
   return ((globalThis as any)[CODEMODE_BRIDGE_KEY] ??= new Map());
 }
 
-const PUBLIC_TOOLS = ["docs_search", "grep", "find", "ls", "read", "edit", "write", "diff", "lsp_validate"];
+const PUBLIC_TOOLS = ["docs_search", "grep", "find", "ls", "read", "edit", "write", "diff", "lsp_validate", "refs"];
 
 const READ_NUDGE =
   "Shell output is reduced, not the file: lines are dropped and repeats collapsed before you see them. Read the bytes with `read({path: \"FILE\"})` — whole file, numbered, hash-certified — or `read({path: \"FILE:120..180\"})` for a range.";
@@ -1959,8 +1959,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     }
     // Pi marks resolved tool calls successful unless this event overrides it.
     // Keep our structured diagnostic; partial/warning results remain usable.
-    const effectivePublicTools = splitRefsEnabled ? [...PUBLIC_TOOLS, "refs"] : PUBLIC_TOOLS;
-    if (effectivePublicTools.includes(toolName) && _event?.details?.envelope?.status === "error") {
+    if (PUBLIC_TOOLS.includes(toolName) && _event?.details?.envelope?.status === "error") {
       return { ...navigationResult, ...catResult, ...editTelemetryResult, ...authorityResult, isError: true };
     }
 

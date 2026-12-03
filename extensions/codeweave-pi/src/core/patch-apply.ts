@@ -1134,32 +1134,10 @@ export async function computePostEditImpactHint(
   const depsPromise = (async (): Promise<string[]> => {
     const callers = new Set<string>();
     try {
-      const depsOut = await callAnalysisNavigation({
-        root: cwd,
-        operation: "pi_nav_deps",
-        args: { path: absolutePath, scope: cwd },
-        timeoutMs: 90,
-        signal,
-      });
-      const rels = Array.isArray(depsOut.structured?.data?.relationships) ? depsOut.structured.data.relationships : [];
-      for (const rel of rels as Array<Record<string, any>>) {
-        const fromRaw = typeof rel?.from?.path === "string" ? rel.from.path : "";
-        const toRaw = typeof rel?.to?.path === "string" ? rel.to.path : "";
-        if (!fromRaw || !toRaw) continue;
-        const fromRel = norm(relative(cwd, fromRaw.startsWith("/") ? fromRaw : join(cwd, fromRaw)));
-        const toRel = norm(relative(cwd, toRaw.startsWith("/") ? toRaw : join(cwd, toRaw)));
-        if (toRel === editedNorm && fromRel && fromRel !== editedNorm && areCompatibleCodeLanguages(absolutePath, fromRel)) callers.add(basename(fromRel));
-      }
+      const fast = findDirectImportersFast(cwd, absolutePath, detectProjectRoot(absolutePath).root, { deadlineMs: 40 });
+      for (const importer of fast) callers.add(basename(importer));
     } catch {
-      // Fall through to bounded header scan below.
-    }
-    if (callers.size === 0 && !signal?.aborted) {
-      try {
-        const fast = findDirectImportersFast(cwd, absolutePath, detectProjectRoot(absolutePath).root, { deadlineMs: 25 });
-        for (const importer of fast) callers.add(basename(importer));
-      } catch {
-        // Best-effort fallback never fails edit.
-      }
+      // Best-effort fallback never fails edit.
     }
     return [...callers];
   })();

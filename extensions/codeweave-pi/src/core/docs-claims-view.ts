@@ -19,6 +19,7 @@ export interface DocsClaimItem {
   category: "active_normative" | "superseded_historical" | "untrusted_web";
   claim: string;
   score: number;
+  supersededBy?: string;
   sourceUrl?: string;
   fetchedAt?: string;
   untrustedBadge?: string;
@@ -53,8 +54,21 @@ const HISTORICAL_ROLES = new Set([
 const SUPERSEDED_TEXT_RE = /\b(?:superseded(?:\s+by)?|deprecated|historical\s+only|retired|obsolete|status:\s*(?:superseded|deprecated|historical|archived))\b/i;
 const POSITIVE_RULE_RE = /\b(?:must(?:\s+always)?|always|required|shall|mandatory|enabled\s+by\s+default|allow(?:ed|s)?|use\s+by\s+default)\b/i;
 const NEGATIVE_RULE_RE = /\b(?:must\s+not|never|forbidden|prohibited|shall\s+not|disallowed|disabled\s+by\s+default|do\s+not|cannot|refuse(?:d|s)?)\b/i;
-const NUMERIC_RULE_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{1,40})\s*(?:=|:|is|are|cap(?:ped)?\s+at|limit(?:ed)?\s+to|default(?:s)?\s+to|set\s+to|max(?:imum)?|min(?:imum)?)\s*`?(\d[\d_,]*(?:\.\d+)?(?:\s*(?:ms|s|sec|seconds?|m|min|minutes?|h|hours?|kb|mb|gb|k|tokens?|lines?|bytes?|%|x))?)`?/gi;
-const UNIT_NUMBER_RE = /\b(\d[\d_,]*(?:\.\d+)?)\s*(ms|s|sec|seconds?|min|minutes?|kb|mb|gb|tokens?|lines?|bytes?|%|retries?|attempts?|hops?)\b/gi;
+const NUMERIC_RULE_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{1,40})\s*(?:=|:|is|are|cap(?:ped)?\s+at|limit(?:ed)?\s+to|default(?:s)?\s+to|set\s+to|max(?:imum)?|min(?:imum)?)\s*`?(\$?\d[\d_,]*(?:\.\d+)?(?:\s*(?:ms|s|sec|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|k|tokens?|bytes?|%|percent|usd|credits?|x))?)`?/gi;
+const UNIT_NUMBER_RE = /(?:\$(\d[\d_,]*(?:\.\d+)?)\b|\b(\d[\d_,]*(?:\.\d+)?)\s*(%|(?:ms|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|tokens?|bytes?|percent|usd|credits?|retries?|attempts?|hops?)\b))/gi;
+
+function canonicalizeUnit(rawUnit: string): string {
+  const u = rawUnit.toLowerCase();
+  if (u === "ms") return "ms";
+  if (u === "sec" || u === "second" || u === "seconds" || u === "s") return "sec";
+  if (u === "m" || u === "min" || u === "mins" || u === "minute" || u === "minutes") return "min";
+  if (u === "h" || u === "hr" || u === "hrs" || u === "hour" || u === "hours") return "h";
+  if (u === "d" || u === "day" || u === "days") return "d";
+  if (u === "%" || u === "percent") return "%";
+  if (u === "$" || u === "usd") return "$";
+  if (u === "credit" || u === "credits") return "credit";
+  return u.replace(/s$/, "");
+}
 
 function isContainedWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
@@ -175,6 +189,7 @@ export function buildDocsClaimsLedger(
       category,
       claim: claimText,
       score: Number.isFinite(item?.finalScore) ? Number(Number(item.finalScore).toFixed(4)) : 0,
+      ...(item?.supersededBy ? { supersededBy: String(item.supersededBy) } : {}),
       ...(item?.sourceUrl ? { sourceUrl: String(item.sourceUrl) } : {}),
       ...(item?.fetchedAt ? { fetchedAt: String(item.fetchedAt) } : {}),
       ...(item?.untrustedBadge ? { untrustedBadge: String(item.untrustedBadge) } : {}),
@@ -229,36 +244,57 @@ export function buildDocsClaimsLedger(
         }
       }
 
-      // 1b. Same-unit quantitative conflict on shared topic (e.g. "30s" vs "90s" for retry/timeout)
-      if (!foundKeyConflict) {
-        const unitsA = new Map<string, string>();
+      // 1b. Multi-unit quantitative conflicts on shared topic (d, %, h, min, $, ms, sec, credits, retries)
+      {
+        const unitsA = new Map<string, Set<string>>();
         UNIT_NUMBER_RE.lastIndex = 0;
         for (const m of textA.matchAll(UNIT_NUMBER_RE)) {
-          const unit = m[2]!.toLowerCase().replace(/s$/, "");
-          unitsA.set(unit, normalizeUnitVal(m[1]!));
+          const isDollar = m[1] !== undefined;
+          const numStr = normalizeUnitVal(isDollar ? m[1]! : m[2]!);
+          const unit = isDollar ? "$" : canonicalizeUnit(m[3]!);
+          if (!unitsA.has(unit)) unitsA.set(unit, new Set());
+          unitsA.get(unit)!.add(numStr);
         }
         UNIT_NUMBER_RE.lastIndex = 0;
         const termsA = new Set(queryTerms(textA));
         const termsB = new Set(queryTerms(textB));
         const sharedTopic = [...termsA].filter(t => termsB.has(t) && (qTerms.has(t) || t.length >= 4));
         if (sharedTopic.length >= 1) {
+          const unitsB = new Map<string, Set<string>>();
           for (const m of textB.matchAll(UNIT_NUMBER_RE)) {
-            const unit = m[2]!.toLowerCase().replace(/s$/, "");
-            const valB = normalizeUnitVal(m[1]!);
-            const valA = unitsA.get(unit);
-            if (valA && valA !== valB) {
+            const isDollar = m[1] !== undefined;
+            const numStr = normalizeUnitVal(isDollar ? m[1]! : m[2]!);
+            const unit = isDollar ? "$" : canonicalizeUnit(m[3]!);
+            if (!unitsB.has(unit)) unitsB.set(unit, new Set());
+            unitsB.get(unit)!.add(numStr);
+          }
+          for (const [unit, setB] of unitsB) {
+            const setA = unitsA.get(unit);
+            if (!setA) continue;
+            // Require distinct values (not already shared across both docs)
+            const onlyA = [...setA].filter(v => !setB.has(v));
+            const onlyB = [...setB].filter(v => !setA.has(v));
+            if (onlyA.length > 0 && onlyB.length > 0) {
+              const valA = onlyA[0]!;
+              const valB = onlyB[0]!;
               const key = `${sharedTopic[0]}:${unit}`;
               const dedupeKey = [a.readSelector, b.readSelector, `unit:${unit}`].sort().join("\0");
-              if (!seenConflictKeys.has(dedupeKey)) {
+              const alreadyReportedSamePair = conflicts.some(
+                c => c.kind === "numerical_conflict"
+                  && ((c.claimA.readSelector === a.readSelector && c.claimB.readSelector === b.readSelector)
+                    || (c.claimA.readSelector === b.readSelector && c.claimB.readSelector === a.readSelector))
+                  && c.reason.includes(valA) && c.reason.includes(valB),
+              );
+              if (!seenConflictKeys.has(dedupeKey) && !alreadyReportedSamePair) {
                 seenConflictKeys.add(dedupeKey);
+                const fmtVal = (v: string) => (unit === "$" ? `$${v}` : `${v}${unit}`);
                 conflicts.push({
                   kind: "numerical_conflict",
                   key,
-                  reason: `Conflicting ${unit} values on '${sharedTopic[0]}': ${valA}${unit} vs ${valB}${unit}`,
+                  reason: `Conflicting ${unit} values on '${sharedTopic[0]}': ${fmtVal(valA)} vs ${fmtVal(valB)}`,
                   claimA: { path: a.path, readSelector: a.readSelector, lines: a.lines, claim: a.claim },
                   claimB: { path: b.path, readSelector: b.readSelector, lines: b.lines, claim: b.claim },
                 });
-                break;
               }
             }
           }
@@ -271,10 +307,11 @@ export function buildDocsClaimsLedger(
       const bNeg = NEGATIVE_RULE_RE.test(b.claim);
       const bPos = !bNeg && POSITIVE_RULE_RE.test(b.claim);
       if ((aPos && bNeg) || (aNeg && bPos)) {
+        const GENERIC_RULE_WORDS = new Set(["must", "never", "always", "required", "work", "file", "files", "tool", "tools", "code", "path", "paths", "test", "tests", "mode", "default", "check", "checks", "only", "when", "that", "this", "with", "from", "into", "should", "will"]);
         const termsA = new Set(queryTerms(a.claim));
         const termsB = new Set(queryTerms(b.claim));
-        const shared = [...termsA].filter(t => termsB.has(t) && (qTerms.has(t) || t.length >= 4));
-        if (shared.length >= 1) {
+        const shared = [...termsA].filter(t => termsB.has(t) && !GENERIC_RULE_WORDS.has(t) && (qTerms.has(t) || t.length >= 5));
+        if (shared.length >= 2) {
           const key = shared.slice(0, 3).join("+");
           const dedupeKey = [a.readSelector, b.readSelector, "rule"].sort().join("\0");
           if (!seenConflictKeys.has(dedupeKey)) {
@@ -307,6 +344,43 @@ export interface FormatDocsClaimsOptions {
   maxSuperseded?: number;
   maxWeb?: number;
   maxClaimChars?: number;
+  closureHeader?: string;
+}
+
+function collapseArchivalCatalogClusters(items: readonly DocsClaimItem[]): Array<{ kind: "item"; item: DocsClaimItem } | { kind: "cluster"; label: string; count: number; sample: DocsClaimItem }> {
+  // Group repetitive archival/catalog clusters (e.g. `catalog/legacy-sku-001.md..010.md`) so real ADRs never truncate!
+  const clusterKey = (p: string): string | null => {
+    const norm = p.replace(/\\/g, "/");
+    const m = /^((?:[^/]+\/)*(?:catalog|archive|archived|legacy|skus?)\/[^/]*?)(?:[-_]?\d+)\.[^.]+$/i.exec(norm);
+    if (m) return `${m[1]}*`;
+    const m2 = /^((?:[^/]+\/)*catalog\/)[^/]+$/i.exec(norm);
+    if (m2) return `${m2[1]}*`;
+    return null;
+  };
+  const buckets = new Map<string, DocsClaimItem[]>();
+  for (const item of items) {
+    const ck = clusterKey(item.path);
+    if (ck) {
+      const arr = buckets.get(ck) ?? [];
+      arr.push(item);
+      buckets.set(ck, arr);
+    }
+  }
+  const emittedClusters = new Set<string>();
+  const out: Array<{ kind: "item"; item: DocsClaimItem } | { kind: "cluster"; label: string; count: number; sample: DocsClaimItem }> = [];
+  for (const item of items) {
+    const ck = clusterKey(item.path);
+    if (ck && (buckets.get(ck)?.length ?? 0) >= 3) {
+      if (!emittedClusters.has(ck)) {
+        emittedClusters.add(ck);
+        const group = buckets.get(ck)!;
+        out.push({ kind: "cluster", label: ck, count: group.length, sample: group[0]! });
+      }
+      continue;
+    }
+    out.push({ kind: "item", item });
+  }
+  return out;
 }
 
 export function formatDocsClaimsLedger(ledger: DocsClaimsLedger, options: FormatDocsClaimsOptions = {}): string {
@@ -319,6 +393,7 @@ export function formatDocsClaimsLedger(ledger: DocsClaimsLedger, options: Format
 
   const out: string[] = [
     `Claims Ledger: "${ledger.query}" · active=${ledger.activeNormative.length} · superseded=${ledger.supersededHistorical.length} · web=${ledger.untrustedWeb.length} · conflicts=${ledger.conflicts.length}`,
+    ...(options.closureHeader ? [options.closureHeader] : []),
   ];
 
   if (ledger.conflicts.length > 0 && maxConflicts > 0) {
@@ -349,11 +424,23 @@ export function formatDocsClaimsLedger(ledger: DocsClaimsLedger, options: Format
 
   if (ledger.supersededHistorical.length > 0 && maxSuperseded > 0) {
     out.push("", "### Superseded / Historical Claims");
-    for (const item of ledger.supersededHistorical.slice(0, maxSuperseded)) {
-      out.push(`- ${item.readSelector}${item.lines ? ` (${item.lines})` : ""} [${item.authorityRole}]: ${trimClaim(item.claim)}`);
+    const collapsedSup = collapseArchivalCatalogClusters(ledger.supersededHistorical);
+    // Put non-cluster real ADRs/docs ahead of collapsed archival catalog clusters so ADRs never get truncated!
+    const orderedSup = [
+      ...collapsedSup.filter(e => e.kind === "item"),
+      ...collapsedSup.filter(e => e.kind === "cluster"),
+    ];
+    for (const entry of orderedSup.slice(0, maxSuperseded)) {
+      if (entry.kind === "cluster") {
+        out.push(`- ${entry.label} (${entry.count} collapsed archival/catalog items — pass glob:"!catalog/**" to exclude)`);
+      } else {
+        const item = entry.item;
+        const supTag = item.supersededBy ? ` → superseded by ${item.supersededBy}` : "";
+        out.push(`- ${item.readSelector}${item.lines ? ` (${item.lines})` : ""} [${item.authorityRole}${supTag}]: ${trimClaim(item.claim)}`);
+      }
     }
-    if (ledger.supersededHistorical.length > maxSuperseded) {
-      out.push(`… ${ledger.supersededHistorical.length - maxSuperseded} more superseded claim(s) omitted for reply budget`);
+    if (orderedSup.length > maxSuperseded) {
+      out.push(`… ${orderedSup.length - maxSuperseded} more superseded claim(s) omitted for reply budget`);
     }
   }
 

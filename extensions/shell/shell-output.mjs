@@ -880,6 +880,7 @@ export function extractVerificationFailureKeys(outputText, exitCode = 0) {
   const lines = text.split(/\r?\n/);
   const keys = [];
   const seen = new Set();
+  const openSuites = [];
   const add = (candidate) => {
     const k = cleanFailureKey(candidate);
     if (!k || seen.has(k) || keys.length >= 50) return;
@@ -891,13 +892,49 @@ export function extractVerificationFailureKeys(outputText, exitCode = 0) {
     const line = rawLine.trim();
     if (!line) continue;
     let m;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    // Track node:test spec reporter `▶ Suite` & TAP `# Subtest: Suite` so enclosing failing describe suites are not double-counted alongside leaf `it` failures.
+    if ((m = /^▶\s+(.+)$/.exec(line))) {
+      const suiteName = cleanFailureKey(m[1]);
+      if (suiteName) {
+        while (openSuites.length > 0 && openSuites[openSuites.length - 1].indent >= indent) openSuites.pop();
+        openSuites.push({ name: suiteName, indent, hasChildFailure: false });
+      }
+      continue;
+    }
+    if ((m = /^#\s*Subtest:\s*(.+)$/.exec(line))) {
+      const suiteName = cleanFailureKey(m[1]);
+      if (suiteName) {
+        while (openSuites.length > 0 && openSuites[openSuites.length - 1].indent >= indent) openSuites.pop();
+        openSuites.push({ name: suiteName, indent, hasChildFailure: false });
+      }
+      continue;
+    }
     // Node TAP: `not ok 4 - Idle reaper`
     if ((m = /^not ok\s+\d+\s*-\s*(.+)$/.exec(line))) {
+      const key = cleanFailureKey(m[1]);
+      const matchingSuiteIdx = openSuites.findLastIndex((s) => s.name === key && s.indent <= indent);
+      if (matchingSuiteIdx >= 0 && openSuites[matchingSuiteIdx].hasChildFailure) {
+        openSuites.splice(matchingSuiteIdx);
+        continue;
+      }
+      for (const s of openSuites) {
+        if (s.indent < indent) s.hasChildFailure = true;
+      }
       add(m[1]);
       continue;
     }
     // Node --test spec reporter: `✖ HostedCart unmount (12.3ms)`
     if ((m = /^[✖×✕]\s+(.+)$/.exec(line))) {
+      const key = cleanFailureKey(m[1]);
+      const matchingSuiteIdx = openSuites.findLastIndex((s) => s.name === key && s.indent <= indent);
+      if (matchingSuiteIdx >= 0 && openSuites[matchingSuiteIdx].hasChildFailure) {
+        openSuites.splice(matchingSuiteIdx);
+        continue;
+      }
+      for (const s of openSuites) {
+        if (s.indent < indent) s.hasChildFailure = true;
+      }
       add(m[1]);
       continue;
     }

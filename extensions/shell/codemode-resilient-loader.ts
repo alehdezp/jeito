@@ -4,7 +4,7 @@
 // 3) .css / .scss / .svg / .png non-code asset stubbing (Proxy returning class-name strings)
 // 4) Virtual private-symbol extraction (?__jeito_probe=<sym>) without editing disk
 // 5) Saved Continuous Probes (`cm-probes.json`) with <=250ms auto-re-run after edit/write
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import * as nodeModule from "node:module";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -477,12 +477,27 @@ function decorateWorkspaceFileUrl(urlStr: string, parentBust: string | null): st
     if (filePath.includes("/node_modules/") || filePath.includes("\\node_modules\\")) {
       return urlStr;
     }
+    // Canonicalize symlinked workspace paths (e.g. /tmp vs /private/tmp) so direct & transitive imports share one module instance.
+    let canonicalPath = filePath;
+    try {
+      canonicalPath = realpathSync(filePath);
+    } catch {}
+    if (canonicalPath !== filePath) {
+      const canonUrl = pathToFileURL(canonicalPath);
+      canonUrl.search = u.search;
+      canonUrl.hash = u.hash;
+      u.href = canonUrl.href;
+    }
+    // Respect V8 REPL worker's canonical transitive-dep `?m=<digest>` cache-buster without splitting module identity via `__jeito_m`.
+    if (u.searchParams.has("m") && !parentBust) {
+      return u.href;
+    }
     if (parentBust && !u.searchParams.has("__jeito_t")) {
       u.searchParams.set("__jeito_t", parentBust);
     }
     if (!u.searchParams.has("__jeito_m")) {
       try {
-        const st = statSync(filePath);
+        const st = statSync(canonicalPath);
         if (st.isFile()) {
           u.searchParams.set("__jeito_m", `${st.mtimeMs}:${st.size}`);
         }
@@ -655,12 +670,26 @@ export interface ProbeResult {
 
 function parseProbeTarget(spec: string, cwd: string): { absPath: string; relPath: string; symbol: string } {
   const raw = String(spec ?? "").trim();
+  let rawPath = "";
+  let symbol = "";
   const sepIdx = raw.lastIndexOf("::");
-  if (sepIdx <= 0 || sepIdx === raw.length - 2) {
-    throw new Error(`probe() target must have format "path.ts::symbol", got: ${raw}`);
+  if (sepIdx > 0 && sepIdx < raw.length - 2) {
+    rawPath = raw.slice(0, sepIdx).trim();
+    symbol = raw.slice(sepIdx + 2).trim();
+  } else {
+    const qIdx = raw.indexOf("?");
+    if (qIdx > 0) {
+      const params = new URLSearchParams(raw.slice(qIdx + 1));
+      const querySym = (params.get("__jeito_probe") ?? "").trim();
+      if (querySym) {
+        rawPath = raw.slice(0, qIdx).trim();
+        symbol = querySym;
+      }
+    }
   }
-  const rawPath = raw.slice(0, sepIdx).trim();
-  const symbol = raw.slice(sepIdx + 2).trim();
+  if (!rawPath || !symbol) {
+    throw new Error(`probe() target must have format "path.ts::symbol" or "path.ts?__jeito_probe=symbol", got: ${raw}`);
+  }
   if (!VALID_IDENT_RE.test(symbol)) {
     throw new Error(`Invalid probe symbol name: ${symbol}`);
   }
@@ -694,13 +723,18 @@ function invokeProbeTarget(fn: (...args: any[]) => any, input: unknown, spreadOp
 export async function evaluateProbe(
   spec: string,
   inputsOrInvariant: unknown[] | ProbeInvariantSpec,
-  opts: { cwd?: string; spread?: boolean } = {},
+  opts: { cwd?: string; spread?: boolean; resolveBareSymbol?: (symbol: string, cwd: string) => Promise<string | null> } = {},
 ): Promise<ProbeResult> {
   const start = performance.now();
   const cwd = resolve(opts.cwd || process.cwd());
   installResilientLoader(cwd);
 
-  const { absPath, relPath, symbol } = parseProbeTarget(spec, cwd);
+  let resolvedSpec = String(spec ?? "").trim();
+  if (VALID_IDENT_RE.test(resolvedSpec) && typeof opts.resolveBareSymbol === "function") {
+    const mapped = await opts.resolveBareSymbol(resolvedSpec, cwd);
+    if (mapped) resolvedSpec = mapped;
+  }
+  const { absPath, relPath, symbol } = parseProbeTarget(resolvedSpec, cwd);
   const bust = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const url = `${pathToFileURL(absPath).href}?__jeito_probe=${encodeURIComponent(symbol)}&__jeito_t=${bust}`;
   const mod: any = await import(url);
@@ -803,7 +837,17 @@ export async function evaluateProbe(
   }
 
   // Mode A: Array of input rows
-  const rows = Array.isArray(inputsOrInvariant) ? inputsOrInvariant : [inputsOrInvariant];
+  const isFlatMultiArgTuple =
+    Array.isArray(inputsOrInvariant)
+    && inputsOrInvariant.length > 1
+    && opts.spread !== false
+    && (opts.spread === true || targetVal.length > 1)
+    && inputsOrInvariant.every(
+      (el) => !Array.isArray(el) && !(el !== null && typeof el === "object" && "args" in (el as Record<string, unknown>)),
+    );
+  const rows = Array.isArray(inputsOrInvariant)
+    ? (isFlatMultiArgTuple ? [inputsOrInvariant] : inputsOrInvariant)
+    : [inputsOrInvariant];
   const results: Array<{ index: number; input: unknown; output?: unknown; ok: boolean; error?: string }> = [];
   let passed = 0;
   let failed = 0;

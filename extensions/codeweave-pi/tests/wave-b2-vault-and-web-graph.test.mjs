@@ -439,10 +439,24 @@ test(".cache/web/ is searchable via docs_search & runDocsMatrix with mandatory [
   const tools = makeToolHost();
   const ctx = { cwd: root, sessionId: "wave-b2-s5" };
 
-  // 1. Default workspace docs_search finds .cache/web/ page WITH mandatory [untrusted web · docs.example.com] badge
+  // 1. Default workspace docs_search excludes .cache/web/ unless includeWebCache:true or scope:'.cache/web' is requested
+  const dsDefaultNoWeb = await tools.get("docs_search").execute(
+    "call-ds-0",
+    { query: "QUASAR_STREAM_TOKEN_9942" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(
+    dsDefaultNoWeb.structuredContent.hits.filter(h => h.path.includes(".cache/web")).length,
+    0,
+    `default workspace docs_search must exclude .cache/web/: ${JSON.stringify(dsDefaultNoWeb.structuredContent.hits)}`,
+  );
+
+  // 1b. Explicit includeWebCache:true finds .cache/web/ page WITH mandatory [untrusted web · docs.example.com] badge
   const dsRes = await tools.get("docs_search").execute(
     "call-ds-1",
-    { query: "QUASAR_STREAM_TOKEN_9942" },
+    { query: "QUASAR_STREAM_TOKEN_9942", includeWebCache: true },
     undefined,
     undefined,
     ctx,
@@ -469,7 +483,7 @@ test(".cache/web/ is searchable via docs_search & runDocsMatrix with mandatory [
   // 3. Escaping symlink inside .cache/web/ MUST NEVER leak
   const dsSymlink = await tools.get("docs_search").execute(
     "call-ds-3",
-    { query: "ESCAPED_SYMLINK_SECRET_8877" },
+    { query: "ESCAPED_SYMLINK_SECRET_8877", includeWebCache: true },
     undefined,
     undefined,
     ctx,

@@ -149,7 +149,12 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         const withHydrated = hydrated.blocks.length > 0 ? `${fittedBase}\n\n${hydrated.blocks.join("\n\n")}` : fittedBase;
         reply.content[0].text = referenceTokenCount(withHydrated) <= 4_000 ? withHydrated : fittedBase;
       }
-      return { ...reply, structuredContent: structuredLspResult(result.files, result.envelope?.status) };
+      const structuredContent = structuredLspResult(result.files, result.envelope?.status);
+      return {
+        ...reply,
+        structuredContent,
+        ...(structuredContent.errors > 0 || structuredContent.status === "error" ? { isError: true } : {}),
+      };
     },
   });
 }

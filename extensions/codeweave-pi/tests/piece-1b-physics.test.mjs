@@ -1060,7 +1060,7 @@ test("11. [Blocker 2] Go pointer-receiver methods pkg/s.go:(*Server).ServeHTTP &
   }
 });
 
-test("12. [Blocker 3] Static manifests never auto-route to state-map while non-file storage keys (persistKey, __jeito_ego_state__) auto-route to view:'state'", async (t) => {
+test("12. [Blocker 3] Static manifests and bare code symbols never auto-route to state-map while explicit storage/env/data targets or view:'state' route to state-map", async (t) => {
   const root = makeTempDir("piece1b-b3-state-");
   t.after(() => { snapshots.clear(); rmSync(root, { recursive: true, force: true }); });
 
@@ -1097,17 +1097,28 @@ test("12. [Blocker 3] Static manifests never auto-route to state-map while non-f
     assert.doesNotMatch(res.content[0].text, /^\[STATE MAP:/m);
   }
 
-  // Non-file identifier storage keys auto-route to buildStateMap
-  for (const key of ["persistKey", "__jeito_ego_state__"]) {
-    const res = await refsTool.execute(`b3-key-${key}`, { target: key }, undefined, undefined, ctx);
-    assert.equal(res.structuredContent.ok, true, `refs(${key}) failed: ${res.content[0].text}`);
-    assert.ok(res.structuredContent.state, `refs(${key}) must auto-route to state-map`);
-    assert.match(res.content[0].text, /\[STATE MAP:/);
-    assert.ok(
-      (res.structuredContent.state.writers.length + res.structuredContent.state.readers.length) >= 1,
-      `expected readers/writers for ${key}:\n${res.content[0].text}`,
-    );
-  }
+  // Explicit storage syntax (localStorage.*) and explicit view: "state" route to buildStateMap
+  const lsRes = await refsTool.execute("b3-ls-key", { target: "localStorage.persistKey" }, undefined, undefined, ctx);
+  assert.equal(lsRes.structuredContent.ok, true, `refs(localStorage.persistKey) failed: ${lsRes.content[0].text}`);
+  assert.ok(lsRes.structuredContent.state, "localStorage.persistKey must auto-route to state-map");
+  assert.match(lsRes.content[0].text, /\[STATE MAP:/);
+
+  const explicitState = await refsTool.execute("b3-explicit-state", { target: "__jeito_ego_state__", view: "state" }, undefined, undefined, ctx);
+  assert.equal(explicitState.structuredContent.ok, true, `refs(__jeito_ego_state__, view:state) failed: ${explicitState.content[0].text}`);
+  assert.ok(explicitState.structuredContent.state, "view:'state' must route to state-map");
+  assert.ok((explicitState.structuredContent.state.writers.length + explicitState.structuredContent.state.readers.length) >= 1);
+
+  // Bare code symbol resolves to symbol definition (NOT hijacked into [STATE MAP]!)
+  const bareSym = await refsTool.execute("b3-bare-sym", { target: "saveSession" }, undefined, undefined, ctx);
+  assert.equal(bareSym.structuredContent.ok, true, `refs(saveSession) failed: ${bareSym.content[0].text}`);
+  assert.equal(bareSym.structuredContent.state, undefined, "bare code symbol must NEVER auto-route to state-map");
+  assert.match(bareSym.structuredContent.target, /src\/storage\.ts:saveSession/);
+
+  // Nonexistent bare identifier fails honestly with ok: false instead of [STATE MAP] writers=0
+  const missingSym = await refsTool.execute("b3-missing-sym", { target: "NonExistentSymbolXyz123" }, undefined, undefined, ctx);
+  assert.equal(missingSym.structuredContent.ok, false);
+  assert.equal(missingSym.isError, true);
+  assert.equal(missingSym.structuredContent.state, undefined);
 
   // Generic names (in GENERIC_STATE_TARGETS) do NOT auto-route to state-map
   const generic = await refsTool.execute("b3-generic", { target: "id" }, undefined, undefined, ctx);

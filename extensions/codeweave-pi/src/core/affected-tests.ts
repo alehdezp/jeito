@@ -430,7 +430,7 @@ export function detectScopedCheckCommand(
     || existsSync(join(canonRoot, "pnpm-workspace.yaml"))
     || existsSync(join(canonRoot, "tsconfig.json"));
   if (!hasConfigBoundary) return undefined;
-  return `lsp_validate({ paths: ${JSON.stringify(checkablePaths)} })`;
+  return "lsp_validate({})";
 }
 
 export function formatAffectedTestsHint(

@@ -251,7 +251,7 @@ test("3. Pre-disk Python IndentationError atomic refusal (0 __pycache__) + Bound
   assert.equal(aff.tier1.length, 0);
   const hint = formatAffectedTestsHint(aff, mono, [{ path: "packages/react-components/src/Widget.tsx" }]);
   assert.ok(hint, "expected scoped check hint even when tier1.length === 0");
-  assert.match(hint, /\[Scoped check: lsp_validate\(\{ paths: \["packages\/react-components\/src\/Widget\.tsx"\] \}\)\]/);
+  assert.match(hint, /\[Scoped check: lsp_validate\(\{\}\)\]/);
 });
 
 test("4. Shallow-CoW world.probeTest runs TS test + Python editable .pth baseDiff:true in <3s with 0 git status dirt", async (t) => {

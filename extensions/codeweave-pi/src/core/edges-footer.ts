@@ -1020,8 +1020,11 @@ export async function resolveReadEdges(params: {
         .map(t => `${t.typeName} (${toDisplayRel(cwd, t.canonicalPath)}:${t.startLine})`);
     } catch {}
   }
-  // Ambient interface/trait implementers + 1-line co-wired sibling prop outlier alert (<5ms fast path)
-  if (!isTestLikePath(canonicalPath) && !params.signal?.aborted) {
+  // Ambient interface/trait implementers + 1-line co-wired sibling prop outlier alert (UI components ONLY for prop-outlier!)
+  const UI_COMPONENT_EXTS = new Set([".tsx", ".jsx", ".vue", ".svelte"]);
+  const isUiComponentFile = UI_COMPONENT_EXTS.has(ext);
+  const needsInterfaceImplementers = implementers.length === 0 && (ext === ".go" || ext === ".rs");
+  if (!isTestLikePath(canonicalPath) && !params.signal?.aborted && (isUiComponentFile || needsInterfaceImplementers)) {
     try {
       const { extractPeerContractSignature, graphSiblingCowiring } = await import("./graph-primitives.ts");
       let peerPaths: string[] = [];
@@ -1038,8 +1041,8 @@ export async function resolveReadEdges(params: {
           peerPaths = cowiring.siblings.slice(0, 8).map(s => resolve(canonRoot, s.path));
         }
       }
-      // Fast <2ms same-directory peer fallback (e.g. sibling TSX/TS components sharing common props)
-      if (peerPaths.length < 3 && JS_TS_EXTS.has(ext)) {
+      // Fast <2ms same-directory peer fallback strictly on UI component files (.tsx/.jsx/.vue/.svelte)
+      if (isUiComponentFile && peerPaths.length < 3) {
         try {
           const dirAbs = dirname(canonicalPath);
           const dirPeers = readdirSync(dirAbs, { withFileTypes: true })
@@ -1049,7 +1052,7 @@ export async function resolveReadEdges(params: {
           if (dirPeers.length >= 3) peerPaths = dirPeers;
         } catch {}
       }
-      if (peerPaths.length >= 3) {
+      if (isUiComponentFile && peerPaths.length >= 3) {
         const peerContracts = peerPaths.map(absP => ({
           absPath: absP,
           props: new Set(extractPeerContractSignature(absP).contractProps),

@@ -2,7 +2,7 @@
 
 const CREDENTIAL_FILE_RE = /(?:^|[\s"'/=,:;(`{])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|(?:auth|mcp|models)\.json)(?:$|[\s"'/;:,|&>)}\]]|$)/i;
 
-const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+const ANSI_SGR_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const KNOWN_TOKEN_PREFIX_RE = /\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g;
 const CONTEXTUAL_SK_TOKEN_RE = /(\b(?:token|bearer|api[_-]?key|secret)\s*[:=]?\s*)sk-[A-Za-z0-9_-]{6,}\b/gi;

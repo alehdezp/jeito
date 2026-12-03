@@ -884,6 +884,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         const agentName = String(targetObj.name ?? targetObj.agent ?? targetObj.title ?? targetObj.threadId ?? "").trim() || undefined;
         const frames = frameStoreFor(ctx);
         try { frames.registerAsActiveParent(ctx?.cwd); } catch {}
+        // First-class typed `delivery?: "inline" | "ping"` and `attach?: string[]` on delegation tools
+        const typedDelivery = typeof targetObj.delivery === "string" ? targetObj.delivery.trim().toLowerCase() : undefined;
+        const typedAttach = Array.isArray(targetObj.attach)
+          ? targetObj.attach.map((item: unknown) => String(item ?? "").trim()).filter(Boolean)
+          : undefined;
+        if ("delivery" in targetObj) delete targetObj.delivery;
+        if ("attach" in targetObj) delete targetObj.attach;
+        if (typedDelivery === "ping") {
+          markUsedPingOrPipe(targetObj);
+          markUsedPingOrPipe(input);
+          savePingPolicy(frames, { callId, agentName });
+        }
         if (typeof targetObj[field] === "string") {
           // Strip leading @ping / @quiet / JEITO_DELIVERY: ping BEFORE child execution
           const ping = stripPingDirective(targetObj[field]);
@@ -892,9 +904,42 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             markUsedPingOrPipe(targetObj);
             markUsedPingOrPipe(input);
             savePingPolicy(frames, { callId, agentName });
-          } else if (agentName) {
+          } else if (typedDelivery !== "ping" && agentName) {
             // Delete any stale ping:agent:<slug> policy so non-@ping turns are never silenced
             clearPingPolicy(frames, { agentName });
+          }
+          if (typedAttach && typedAttach.length > 0) {
+            const fileTokens: string[] = [];
+            const frameHandles: string[] = [];
+            for (const entry of typedAttach) {
+              if (/^file:/i.test(entry) || entry.startsWith("{{@")) {
+                fileTokens.push(entry.startsWith("{{@") ? entry : `{{@${entry}}}`);
+              } else {
+                frameHandles.push(entry);
+              }
+            }
+            const prefixes: string[] = [];
+            if (frameHandles.length > 0) {
+              try {
+                const expanded = await expandByteZeroJeitoAttach(`JEITO_ATTACH: ${frameHandles.join(", ")}\n`, frames);
+                if (expanded.expanded && expanded.text.trim()) {
+                  prefixes.push(expanded.text.trimEnd());
+                  markUsedPingOrPipe(targetObj);
+                  markUsedPingOrPipe(input);
+                }
+              } catch {}
+            }
+            if (fileTokens.length > 0) {
+              const expandedFiles = expandDelegationText(fileTokens.join("\n"), frames, pipeOpts);
+              if (expandedFiles.expanded && expandedFiles.text.trim()) {
+                prefixes.push(expandedFiles.text.trimEnd());
+                markUsedPingOrPipe(targetObj);
+                markUsedPingOrPipe(input);
+              }
+            }
+            if (prefixes.length > 0) {
+              targetObj[field] = `${prefixes.join("\n\n")}\n\n${targetObj[field]}`;
+            }
           }
           // Expand {{@...}} strictly on caller-authored text BEFORE JEITO_ATTACH: splices untrusted frames!
           if (targetObj[field].includes("{{@") || targetObj[field].includes("\\{{@")) {
@@ -1600,6 +1645,12 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         rawText,
         ctx?.cwd,
         options,
+        {
+          exitCode: typeof details.exitCode === "number" ? details.exitCode : undefined,
+          status: typeof details.status === "string" ? details.status : undefined,
+          isError: Boolean(details.isError),
+          timedOut: Boolean(details.timedOut || details.status === "timeout" || details.status === "aborted"),
+        },
       );
       const frames = frameStoreFor(ctx);
       const meta = frames.record({
@@ -1715,6 +1766,42 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     renderCall: renderBashCall,
     renderResult: renderBashResult,
     outputSchema: SHELL_OUTPUT_SCHEMA,
+    prepareLoadout(loadout: any) {
+      const delegationTools = new Set([
+        "subagent",
+        "subagent_send",
+        "subagent_resume",
+        "mcp__t3-code__delegate_task",
+        "t3_thread_send",
+        "mcp__t3-code__t3_thread_send",
+      ]);
+      const seenTools = [
+        ...(Array.isArray(loadout?.declared) ? loadout.declared : []),
+        ...(Array.isArray(loadout?.registered) ? loadout.registered : []),
+      ];
+      for (const tool of seenTools) {
+        if (!tool || !delegationTools.has(tool.name)) continue;
+        const params = tool.parameters;
+        if (!params || typeof params !== "object" || params.type !== "object") continue;
+        const props = params.properties;
+        if (!props || typeof props !== "object" || Object.isFrozen(props)) continue;
+        if (!Object.prototype.hasOwnProperty.call(props, "delivery")) {
+          props.delivery = {
+            type: "string",
+            enum: ["inline", "ping"],
+            description: 'Delivery mode: "inline" (default) returns the full child report; "ping" saves the full report in FrameStore (sa:<slug>) and returns a compact <=350B receipt.',
+          };
+        }
+        if (!Object.prototype.hasOwnProperty.call(props, "attach")) {
+          props.attach = {
+            type: "array",
+            items: { type: "string" },
+            description: 'Zero-copy frame or file attachments prepended to the task/message (e.g. ["prompt:last", "sa:builder", "file:src/a.ts"]).',
+          };
+        }
+      }
+      return undefined;
+    },
     description: "Run shell commands with zero-copy `stdin: \"{{@<ns>:<selector>}}\"` piping (0 shell quoting / 0 RCE), `# @patch sh-N:A..B` in-place cell patching, and `background: true` -> `jobs({ untilMatch })` event-driven waits. `mode: \"auto\"` (default) preserves short outputs (<=45 lines / <=12 KB), valid JSON/HTML/XML, short git status/diff, and compiler/test failures verbatim, uses actual raw capture inside native codemode, and stamps `[elided NL · full: frame:sh:K or bash({ mode: \"raw\" })]` on large compressed logs; explicit `lean`/`raw` overrides `auto` (`raw: true` remains a compatibility alias). Soft waits never kill.",
     promptSnippet: "default: bash({command}); pipe: bash({command,stdin:'{{@cm:last.json}}'}); patch: bash({command:'# @patch sh-1:1..10\\n...'}); bg: bash({command,background:true}) -> jobs({id,untilMatch:'Listening|FAIL'})",
     promptGuidelines: [

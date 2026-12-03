@@ -89,10 +89,25 @@ function classRecoveryAdvice(error: ProviderError, provider: string, config: Web
       if (msg.includes("source") && (msg.includes("required") || msg.includes("must have"))) {
         return { retryable: false, action: "source is required: use source:\"context7\" for versioned docs (with library), \"pi-packages\" for npm, or \"skillsmp\" for skills — e.g. {source:\"context7\", query:\"spawn\", library:\"tokio\"}." };
       }
+      if (msg.includes("lane")) {
+        return { retryable: false, action: "Use lane: \"web\" | \"semantic\" | \"x\" (or omit lane for automatic routing)." };
+      }
       if (msg.includes("urls") || (msg.includes("url") && msg.includes("required"))) {
         return { retryable: false, action: "Provide urls — one URL string or array. Aliases url/link/sources are normalized to urls; schemeless hosts like example.com/docs/* are accepted." };
       }
-      return { retryable: false, action: "Correct the parameters shown in the tool schema, then retry. Tip: pass one URL string, a comma-separated group, or an array — and country codes are lowercased (USA → usa)." };
+      if (operation === "fetch") {
+        return { retryable: false, action: "Correct the web_fetch parameters shown in the tool schema, then retry. Tip: pass one URL string, a comma-separated group, or an array." };
+      }
+      if (operation === "search") {
+        return { retryable: false, action: "Correct the web_search parameters shown in the tool schema, then retry. Required: query; optional: lane ('web'|'semantic'|'x'), freshness ('hour'|'day'|'week'|'month'|'year'|'all'), country (two-letter code, e.g. 'us')." };
+      }
+      if (operation === "lookup" || provider === "context7") {
+        return { retryable: false, action: "Correct the lookup parameters shown in the tool schema, then retry. Required: query (and library for context7, or source: 'context7'|'pi-packages'|'skillsmp')." };
+      }
+      if (operation === "answer") {
+        return { retryable: false, action: "Correct the web_answer parameters shown in the tool schema, then retry. Required: query." };
+      }
+      return { retryable: false, action: "Correct the parameters shown in the tool schema, then retry." };
     }
     case "policy":
       return { retryable: false, action: "Change the requested input or mode, or deliberately choose another explicit tool; retrying unchanged will not help." };
