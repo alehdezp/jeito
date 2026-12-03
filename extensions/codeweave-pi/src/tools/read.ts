@@ -281,7 +281,9 @@ function resolveAntiBlobRead(
   rawRequestPath: string,
   effectiveCwd: string,
   redactSecrets?: boolean,
+  explicitFull?: boolean,
 ): AntiBlobResolution {
+  if (explicitFull === true) return { kind: "passthrough", resolvedPath: rawRequestPath };
   const trimmed = rawRequestPath.trim();
   let work = trimmed;
   let isRaw = false;
@@ -292,7 +294,7 @@ function resolveAntiBlobRead(
     isRaw = true;
     work = work.slice(0, -4);
   }
-  const isFull = !isRaw && work.endsWith(":full") && !work.endsWith("::full");
+  const isFull = !isRaw && work.toLowerCase().endsWith(":full") && !work.toLowerCase().endsWith("::full");
   if (isRaw || isFull) return { kind: "passthrough", resolvedPath: rawRequestPath };
 
   let filePart = work;
@@ -704,7 +706,11 @@ export function registerReadTool(
           return finalReply;
         }
 
-        const antiBlobRes = resolveAntiBlobRead(request.path, effectiveCwd, request.redactSecrets);
+        const rawFullRequested = Boolean(
+          rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
+          && ((rawParams as any).full === true || String((rawParams as any).mode ?? "").trim().toLowerCase() === "full"),
+        );
+        const antiBlobRes = resolveAntiBlobRead(request.path, effectiveCwd, request.redactSecrets, rawFullRequested);
         if (antiBlobRes.kind === "error") {
           const errReply = {
             isError: true,

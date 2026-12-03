@@ -400,7 +400,7 @@ test("Piece 1A #3: Polymorphic all(), batch({ settle: true }), tools.jobs across
 
   // Verify [cm-1#HASH · frame: cm:1] receipt + cm:1 recorded in FrameStore
   const nodeAllText = nodeRes.content.map((b) => b.text).join("\n");
-  assert.match(nodeAllText, /\[cm-1#[0-9A-F]{8} · frame: cm:1\]/);
+  assert.match(nodeAllText, /\[cm-1#[0-9A-F]{8} · \d+L · frame: cm:1\]/);
   const frames = getEvidenceStore(undefined, sessionId);
   assert.ok(frames.resolve("cm:1"), "cm:1 must be recorded in FrameStore");
 
@@ -410,7 +410,7 @@ test("Piece 1A #3: Polymorphic all(), batch({ settle: true }), tools.jobs across
     assert.notEqual(qjsRes.isError, true, qjsRes.content.map((b) => b.text).join("\n"));
     const qjsText = qjsRes.content.map((b) => b.text).join("\n");
     const firstLine = qjsText.split("\n")[0];
-    assert.match(firstLine, /^\[cm-2#[0-9A-F]{8} · frame: cm:2\]$/);
+    assert.match(firstLine, /^\[cm-2#[0-9A-F]{8} · \d+L · frame: cm:2\]$/);
     const qjsOut = JSON.parse(qjsText.slice(qjsText.indexOf("{")));
     assert.deepEqual(qjsOut.arr, [1, 2]);
     assert.deepEqual(qjsOut.obj, { a: 10, b: 20 });

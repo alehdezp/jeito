@@ -6,11 +6,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
-import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, extractCodemodeOptions, stripOuterFence, validatePatchedJsTsSyntax } from "./codemode-patch.ts";
+import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import { createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
@@ -48,7 +48,7 @@ import {
   saveProbeDraft,
 } from "./codemode-probe.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, readSessionTurns } from "./codemode-sessions.ts";
-import { isSecretWorkspacePath, redactSecretsValue } from "./secret-redactor.ts";
+import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 
 let _lazyDeltaModPromise: Promise<typeof import("./codemode-delta.ts")> | null = null;
 function loadDeltaMod(): Promise<typeof import("./codemode-delta.ts")> {
@@ -299,6 +299,7 @@ async function executeProbeTestEnhanced(
     near,
     baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
     runner: typeof args?.runner === "string" ? args.runner : undefined,
+    command: typeof args?.command === "string" ? args.command : undefined,
     timeoutMs: typeof args?.timeoutMs === "number" ? args.timeoutMs : undefined,
     nodeLoaderUrl: RESILIENT_REGISTER_URL,
     cwd: safeCwd,
@@ -357,10 +358,19 @@ async function executeProbeTestEnhanced(
     if (prevCount + 1 >= 2) {
       const baseDir = near ? resolve(safeCwd, dirname(near)) : safeCwd;
       const rewritten = near ? rewriteRelativeSpecifiersForTemp(code, baseDir) : code;
-      tmpPath = join(tmpdir(), `jeito-why-probe-${randomUUID().slice(0, 8)}.mjs`);
+      const nearExt = near ? extname(near).toLowerCase() : "";
+      const hasJsx = /<[A-Z][A-Za-z0-9]*[\s/>]/.test(rewritten);
+      const whyExt = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mts"
+        ? nearExt
+        : hasJsx
+          ? ".tsx"
+          : ".mjs";
+      tmpPath = join(tmpdir(), `jeito-why-probe-${randomUUID().slice(0, 8)}${whyExt}`);
       writeFileSync(tmpPath, rewritten, { encoding: "utf8", mode: 0o600 });
       const usesNodeTest = /\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(rewritten);
-      cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-transform-types ${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
+      const needsLoader = whyExt === ".tsx" || whyExt === ".jsx" || whyExt === ".ts" || whyExt === ".mts" || hasJsx || existsSync(join(safeCwd, "tsconfig.json"));
+      const loaderPart = needsLoader ? `--import ${JSON.stringify(RESILIENT_REGISTER_URL)} ` : "";
+      cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-transform-types ${loaderPart}${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
     }
   }
   try {
@@ -758,6 +768,7 @@ import {
   stripAnsiSgr,
   writeNodeBridgeClient,
   writePythonBridgeDir,
+  resolvePythonRuntimeBin,
 } from "./codemode-node-bridge.ts";
 import {
   CODEMODE_CELLS_MAX_BYTES,
@@ -1672,6 +1683,20 @@ export function registerShellBridgeOps(options: {
     }
   });
   const FS_READ_JSON_MAX_BYTES = 16 * 1024 * 1024;
+  bridge.set("fs.read", async (args, ctx) => {
+    const resolved = resolveReadableWorkspaceFile(ctx, args?.path);
+    if ("error" in resolved) return { ok: false, error: resolved.error };
+    try {
+      const st = statSync(resolved.target);
+      if (st.size > FS_READ_JSON_MAX_BYTES) {
+        return { ok: false, error: `File exceeds ${FS_READ_JSON_MAX_BYTES} byte limit (${st.size} bytes): ${args?.path}` };
+      }
+      const raw = readFileSync(resolved.target, "utf8");
+      return { ok: true, text: redactSecretsText(raw) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
   bridge.set("fs.readJson", async (args, ctx) => {
     const resolved = resolveReadableWorkspaceFile(ctx, args?.path);
     if ("error" in resolved) return { ok: false, error: resolved.error };
@@ -3912,7 +3937,8 @@ function attachCellMetadata(
   // append as a separate content block so content[0].text remains pure stdout/JSON for strict parsers.
   const isPendingBgJob = Boolean(result.details?.status === "running" && result.details?.jobId);
   if (!isPendingBgJob && !result.isError && Array.isArray(result.content)) {
-    const baseReceipt = cellHash ? `[${cellId}#${cellHash} · frame: ${frameId}]` : `[${cellId} · frame: ${frameId}]`;
+    const lineCountPart = typeof userCode === "string" ? ` · ${userCode.split(/\r?\n/).length}L` : "";
+    const baseReceipt = cellHash ? `[${cellId}#${cellHash}${lineCountPart} · frame: ${frameId}]` : `[${cellId}${lineCountPart} · frame: ${frameId}]`;
     const fullReceipt = wasPatched ? `${baseReceipt} [cell: ${cellId}]` : baseReceipt;
     const alreadyHas = result.content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(`frame: ${frameId}`));
     if (!alreadyHas) {
@@ -3977,7 +4003,7 @@ const READ_ONLY_REPLAY_TOOLS = new Set([
   "docs_search", "web_search", "web_fetch", "context7_resolve", "context7_docs",
 ]);
 const READ_ONLY_REPLAY_BRIDGE_OPS = new Set([
-  "git_query", "gh_query", "fs.readLines", "fs.readJsonl", "fs.statBatch",
+  "git_query", "gh_query", "fs.read", "fs.readLines", "fs.readJsonl", "fs.statBatch",
   "nav.find", "nav.ls", "nav.refs", "nav.docs_search", "tool.restoreStructured",
   "spill.get", "spill.slice", "spill.search", "spill.list",
   "frames.get", "frames.slice", "frames.search", "frames.list", "frames.last", "frames.pins",
@@ -4215,6 +4241,7 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
   nativeParams: any;
   wasPatched: boolean;
   patchTargetId?: string;
+  touchedHunks?: TouchedPatchHunk[];
 } {
   const normalized = normalizeCodemodeArgs(params) as any;
   const stripped = typeof normalized?.code === "string" ? { ...normalized, code: stripOuterFence(normalized.code) } : normalized;
@@ -4226,11 +4253,13 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
   const wasPatched = patchTargetId !== null;
   const targetRecord = patchTargetId ? lookupCellRecord(patchTargetId, cellStore, session) : undefined;
   const lookupCode = (cellId: string) => lookupCellRecord(cellId, cellStore, session)?.code;
-  const patched = expandCodemodePatch(nativeParams.code, lookupCode);
+  const patchExpanded = expandCodemodePatchWithMeta(nativeParams.code, lookupCode);
+  const patched = patchExpanded.code;
+  const touchedHunks = patchExpanded.touchedHunks;
   const merged = expandCodemodeIncludes(patched, lookupCode);
   const isPythonPatched = (interpreter ?? targetRecord?.interpreter) === "python3";
   if (wasPatched && !isPythonPatched) {
-    validatePatchedJsTsSyntax(merged, patchTargetId ?? "cm-cell");
+    validatePatchedJsTsSyntax(merged, patchTargetId ?? "cm-cell", touchedHunks);
   }
   return merged === nativeParams.code
     ? {
@@ -4247,6 +4276,7 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
       nativeParams,
       wasPatched,
       ...(patchTargetId ? { patchTargetId } : {}),
+      ...(touchedHunks.length > 0 ? { touchedHunks } : {}),
     }
     : {
       background,
@@ -4262,6 +4292,7 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
       nativeParams: { ...nativeParams, code: merged },
       wasPatched,
       ...(patchTargetId ? { patchTargetId } : {}),
+      ...(touchedHunks.length > 0 ? { touchedHunks } : {}),
     };
 }
 
@@ -4363,7 +4394,8 @@ function enrichCodemodeFailure(
   if (rawLiteralHint) hints.push(rawLiteralHint);
   if (wantsPlaywrightHint) hints.push(PLAYWRIGHT_TIMEOUT_HINT);
   const hintPrefix = hints.length > 0 ? `\n\n${hints.join("\n")}` : "";
-  const footer = `${hintPrefix}\n\n${buildFailureFooter(cellId, executedCode, errorText)}\n[${cellId}#${cellHash} · frame: ${frameId}]`;
+  const lineCountPart = `${String(executedCode).split(/\r?\n/).length}L`;
+  const footer = `${hintPrefix}\n\n${buildFailureFooter(cellId, executedCode, errorText)}\n[${cellId}#${cellHash} · ${lineCountPart} · frame: ${frameId}]`;
   result.content = [...adjustedContent, { type: "text", text: footer }];
   if (options.evidenceStore) {
     try {
@@ -4654,7 +4686,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       const cellStore = resolveCellStore(ctx);
       const preparedSource = prepareShellSource(params ?? {}, session, cellStore);
       const { background, interpreter, data, id: cellIdArg, action, cwd, resume, timeoutMs, nativeParams } = preparedSource;
-      let { inheritedInterpreter, inheritedCwd, wasPatched, patchTargetId } = preparedSource;
+      let { inheritedInterpreter, inheritedCwd, wasPatched, patchTargetId, touchedHunks } = preparedSource;
       if (!wasPatched) {
         const carried = consumeCarriedPatchMeta(params, nativeParams?.code);
         if (carried) {
@@ -4755,7 +4787,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
 
       // Pre-exec JS/TS syntax gate for patched cells: leaves original cm-N uncorrupted and returns ±5L culprit window!
       if (wasPatched && typeof userCode === "string" && effectiveInterpreter !== "python3") {
-        validatePatchedJsTsSyntax(userCode, patchTargetId ?? "cm-cell");
+        validatePatchedJsTsSyntax(userCode, patchTargetId ?? "cm-cell", touchedHunks);
       }
 
       // Unified <1ms AST pre-compile for JS/TS cells (QuickJS & Node 24)
@@ -5084,6 +5116,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               near: typeof args?.near === "string" ? args.near : undefined,
               baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
               runner: typeof args?.runner === "string" ? (args.runner as any) : undefined,
+              command: typeof args?.command === "string" ? args.command : undefined,
               cwd: safeCwd,
             });
             const res = await executeProbeTestEnhanced(bridge, args, callCtx, callSignal, resolvedEffectiveCwd);
@@ -5133,6 +5166,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 near: ro.near ?? updated.near,
                 baseDiff: ro.baseDiff ?? updated.baseDiff,
                 runner: ro.runner ?? updated.runner,
+                command: ro.command ?? updated.command,
                 timeoutMs: ro.timeoutMs,
                 schedule: ro.schedule,
                 cwd: ro.cwd ?? updated.cwd,
@@ -5276,6 +5310,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           signal,
           resolveBridgeOp: (op) => resolveBridgeHandler(getCodemodeBridge(), op),
           libStore,
+          evidenceStore,
           capabilityLedger,
           callKey: rootId,
         }));
@@ -5340,9 +5375,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         const effectiveCwd = resolvedEffectiveCwd;
         const runtimeBin = effectiveInterpreter === "node"
           ? process.execPath
-          : existsSync(join(effectiveCwd, ".venv", "bin", "python3"))
-            ? join(effectiveCwd, ".venv", "bin", "python3")
-            : "python3";
+          : resolvePythonRuntimeBin(effectiveCwd);
 
         const prepareNodeNbFiles = (): { nbInPath?: string; nbOutPath?: string } => {
           if (effectiveInterpreter !== "node" && effectiveInterpreter !== "python3") return {};

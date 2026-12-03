@@ -52,7 +52,7 @@ export interface ShOptions {
   outPath?: string;
   redactSecrets?: boolean;
   throwOnError?: boolean;
-  onComplete?: (result: ShResult) => void;
+  onComplete?: (result: ShResult) => void | Promise<void>;
 }
 
 export interface ShResultData {
@@ -326,6 +326,7 @@ export class ShResult {
   readonly signal: NodeJS.Signals | null;
   readonly stdout: string;
   readonly stderr: string;
+  readonly output: string;
   readonly durationMs: number;
   readonly command: string;
   readonly outPath?: string;
@@ -337,6 +338,7 @@ export class ShResult {
     this.signal = data.signal;
     this.stdout = data.stdout;
     this.stderr = data.stderr;
+    this.output = this.stdout && this.stderr ? `${this.stdout}\n${this.stderr}` : (this.stdout || this.stderr);
     this.durationMs = data.durationMs;
     this.command = data.command;
     this.outPath = data.outPath;
@@ -408,6 +410,10 @@ export class ShResult {
           ? `${this.stderr.slice(0, MAX_TOJSON_STDOUT_CHARS)}\n... [truncated ${this.stderr.length - MAX_TOJSON_STDOUT_CHARS} chars]`
           : this.stderr;
     }
+    out.output =
+      this.output.length > MAX_TOJSON_STDOUT_CHARS
+        ? `${this.output.slice(0, MAX_TOJSON_STDOUT_CHARS)}\n... [truncated ${this.output.length - MAX_TOJSON_STDOUT_CHARS} chars]`
+        : this.output;
     return out;
   }
 }
@@ -616,7 +622,11 @@ async function executeRenderedCommand(
       outPath: opts.outPath,
     });
 
-    opts.onComplete?.(result);
+    if (opts.onComplete) {
+      try {
+        await opts.onComplete(result);
+      } catch {}
+    }
 
     if (opts.throwOnError && !result.ok) {
       throw new ShCommandError(result);

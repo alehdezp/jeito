@@ -602,7 +602,23 @@ export default function promptRuntime(pi: ExtensionAPI) {
   const spinTracker = createDuplicateSpinTracker();
   const completionGate = createCompletionClaimGate();
   const workingSetTracker = createWorkingSetTracker();
-  const playbookTracker = createDomainPlaybookTracker({ useExternalTwoStrike: true });
+  const getRegisteredToolNames = (): string[] => {
+    const getAll = (pi as unknown as { getAllTools?: () => unknown[] })?.getAllTools;
+    if (typeof getAll !== "function") return [];
+    try {
+      const list = getAll.call(pi);
+      if (!Array.isArray(list)) return [];
+      return list
+        .map((t: any) => (typeof t === "string" ? t : typeof t?.name === "string" ? t.name : ""))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+  const playbookTracker = createDomainPlaybookTracker({
+    useExternalTwoStrike: true,
+    getRegisteredTools: getRegisteredToolNames,
+  });
   let isCompacting = false;
   let pendingPostCompressRecall = false;
   let lastObservedCompressedMarkers = 0;

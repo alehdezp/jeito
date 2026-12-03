@@ -49,7 +49,12 @@ export interface CompletionGateSnapshotLike {
 }
 
 export function resolvePlaybooksDir(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/playbooks");
+  const resolved = resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/playbooks");
+  const norm = resolved.replace(/\\/g, "/");
+  if (/^(?:\/private)?\/tmp\/|\/stage-v\d+\//i.test(norm)) {
+    return "docs/playbooks";
+  }
+  return resolved;
 }
 
 function sanitizeFrameSessionKey(raw: string): string {
@@ -857,14 +862,25 @@ export function isEgoBrowserInstalled(env: NodeJS.ProcessEnv = process.env): boo
   return existsSync(join(homedir(), ".agents", "skills", "ego-browser", "SKILL.md"));
 }
 
-export function buildDomainPlaybookCard(domain: PlaybookDomain, playbooksDir = resolvePlaybooksDir()): string {
+export interface BuildDomainPlaybookCardOptions {
+  hasSubagentTools?: boolean;
+}
+
+export function buildDomainPlaybookCard(
+  domain: PlaybookDomain,
+  playbooksDir = resolvePlaybooksDir(),
+  opts: BuildDomainPlaybookCardOptions = {},
+): string {
   const fileMap: Record<PlaybookDomain, string> = {
     "browser-and-ui": "browser-and-ui.md",
     "research-and-vaults": "research-and-vaults.md",
     "shell-frames-and-teams": "shell-frames-and-teams.md",
     "code-and-debugging": "code-and-debugging.md",
   };
-  const filePath = join(playbooksDir, fileMap[domain]);
+  const normDir = String(playbooksDir ?? "").replace(/\\/g, "/");
+  const filePath = /^(?:\/private)?\/tmp\/|\/stage-v\d+\//i.test(normDir)
+    ? `docs/playbooks/${fileMap[domain]}`
+    : join(playbooksDir, fileMap[domain]);
 
   let card: string;
   switch (domain) {
@@ -893,9 +909,13 @@ export function buildDomainPlaybookCard(domain: PlaybookDomain, playbooksDir = r
       card = [
         `[Domain Tactical Card · shell-frames-and-teams]`,
         `- Never rewrite a long script: patch slices in place with // @patch cm-N:A..B (codemode) or # @patch sh-N:A..B (bash) + REPLACE MATCH:, or splice setup with // @include cm-2:5..18.`,
-        `- Check user:model-routing in ~/.pi/agent/APPEND_SYSTEM.md before choosing subagent models.`,
-        `- Zero-ingestion delegation: prefix subagent.task with @ping\\n to save sa:<slug> (0 B ingested), then blind-review via subagent({ task: "Verify {{@sa:builder}} & git diff against:\\n{{@prompt:last}}" }).`,
-        `- Zero-copy piping: pass {{@sa:scout}}, {{@file:src/a.ts:10..40:raw}}, {{@draft:last}} in codemode({ data: { ... } }) or bash({ command, stdin: "{{@last:codemode.json}}" }).`,
+        ...(opts.hasSubagentTools !== false
+          ? [
+              `- Check user:model-routing in ~/.pi/agent/APPEND_SYSTEM.md before choosing subagent models.`,
+              `- Zero-ingestion delegation: prefix subagent.task with @ping\\n to save sa:<slug> (0 B ingested), then blind-review via subagent({ task: "Verify {{@sa:builder}} & git diff against:\\n{{@prompt:last}}" }).`,
+            ]
+          : []),
+        `- Zero-copy piping: pass ${opts.hasSubagentTools !== false ? "{{@sa:scout}}, " : ""}{{@file:src/a.ts:10..40:raw}}, {{@draft:last}} in codemode({ data: { ... } }) or bash({ command, stdin: "{{@last:codemode.json}}" }).`,
         `- Zero-drift compress: compress({ content, keep: ["mNNNNN"], rehydrate: ["docs/spec.md:1..80"] }).`,
         `Full recipes: read(${JSON.stringify(filePath)})`,
       ].join("\n");
@@ -1004,6 +1024,7 @@ export interface DomainPlaybookTriggerDetectorOptions {
   /** When true (wired inside guidepin promptRuntime), rely on append-salience's two-strike tracker for 2nd same-family failure instead of counting unedited re-runs. */
   useExternalTwoStrike?: boolean;
   cwd?: string;
+  getRegisteredTools?: () => readonly string[];
 }
 
 export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetectorOptions = {}) {
@@ -1050,7 +1071,7 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
 
     observeToolResult(
       event: any,
-      extra: { twoStrikeTriggered?: boolean; cwd?: string } = {},
+      extra: { twoStrikeTriggered?: boolean; cwd?: string; registeredTools?: readonly string[] } = {},
     ): Array<{ domain: PlaybookDomain; card: string }> {
       if (!event || typeof event !== "object") return [];
       const toolName = String(event.toolName ?? "");
@@ -1058,11 +1079,15 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
       const resultText = extractResultText(event.content);
       const triggered: Array<{ domain: PlaybookDomain; card: string }> = [];
       const effectiveCwd = extra.cwd ?? options.cwd;
+      const regTools = extra.registeredTools ?? options.getRegisteredTools?.();
+      const hasSubagentTools = Array.isArray(regTools) && regTools.length > 0
+        ? regTools.some((t) => t === "subagent" || t === "mcp__t3-code__delegate_task")
+        : undefined;
 
-      const emitOnce = (domain: PlaybookDomain) => {
+      const emitOnce = (domain: PlaybookDomain, cardOpts?: BuildDomainPlaybookCardOptions) => {
         if (surfaced.has(domain)) return;
         surfaced.add(domain);
-        triggered.push({ domain, card: buildDomainPlaybookCard(domain, playbooksDir) });
+        triggered.push({ domain, card: buildDomainPlaybookCard(domain, playbooksDir, cardOpts) });
       };
 
       // 1. browser-and-ui: 1st ego.* call OR 1st .tsx/.jsx/.css read/edit/write (when ego-browser installed AND package.json has frontend/UI deps or dev/preview script)
@@ -1104,11 +1129,18 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
           || toolName === "mcp__t3-code__delegate_task"
           || toolName === "t3_thread_send"
         ) {
-          emitOnce("shell-frames-and-teams");
+          emitOnce("shell-frames-and-teams", { hasSubagentTools: true });
         } else if (toolName === "codemode" && typeof input.code === "string") {
-          if (input.code.split(/\r?\n/).length >= 25) emitOnce("shell-frames-and-teams");
+          if (input.code.split(/\r?\n/).length >= 25) {
+            emitOnce("shell-frames-and-teams", { hasSubagentTools });
+          }
         } else if (toolName === "bash" && typeof input.command === "string") {
-          if (input.command.split(/\r?\n/).length >= 25) emitOnce("shell-frames-and-teams");
+          const cmdText = input.command;
+          const isPlainPythonOrHeredocScript = /^\s*(?:(?:\S*\/)?(?:\.?venv\/bin\/)?python3?\b|cat\s+<<)/im.test(cmdText)
+            || /<<\s*['"]?(?:PY|PYTHON|EOF|END)['"]?/i.test(cmdText);
+          if (cmdText.split(/\r?\n/).length >= 25 && hasSubagentTools === true && !isPlainPythonOrHeredocScript) {
+            emitOnce("shell-frames-and-teams", { hasSubagentTools: true });
+          }
         }
       }
 

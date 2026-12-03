@@ -60,6 +60,7 @@ const APPROVED_BRIDGE_OPS = new Set([
   "git_query",
   "git.resolveConflict",
   "gh_query",
+  "fs.read",
   "fs.readLines",
   "fs.readJson",
   "fs.readJsonl",
@@ -90,7 +91,7 @@ const APPROVED_BRIDGE_OPS = new Set([
 
 const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent)[._][A-Za-z0-9_]+$/;
 const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote)$/;
-const READ_ONLY_FS_BRIDGE_OPS = new Set(["fs.readLines", "fs.readJson", "fs.readJsonl", "fs.statBatch"]);
+const READ_ONLY_FS_BRIDGE_OPS = new Set(["fs.read", "fs.readLines", "fs.readJson", "fs.readJsonl", "fs.statBatch"]);
 export function isApprovedBridgeOp(op: string): boolean {
   return APPROVED_BRIDGE_OPS.has(op) || APPROVED_BRIDGE_PREFIX_RE.test(op);
 }
@@ -3886,14 +3887,32 @@ export interface RunBridgedInterpreterOptions {
   publish?: (update: any) => void;
 }
 
+export function resolvePythonRuntimeBin(cwd: string): string {
+  const candidates = [
+    join(cwd, ".venv", "bin", "python3"),
+    join(cwd, ".venv", "bin", "python"),
+    join(cwd, "venv", "bin", "python3"),
+    join(cwd, "venv", "bin", "python"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "python3";
+}
+
 export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOptions): Promise<{
   exitCode: number | null;
   output: string;
   cancelled: boolean;
 }> {
   const pathPrefixes: string[] = [];
+  const effectiveRuntimeBin = opts.interpreter === "python3" && (!opts.runtimeBin || opts.runtimeBin === "python3")
+    ? resolvePythonRuntimeBin(opts.cwd)
+    : opts.runtimeBin;
   const venvBin = join(opts.cwd, ".venv", "bin");
   if (existsSync(venvBin)) pathPrefixes.push(venvBin);
+  const altVenvBin = join(opts.cwd, "venv", "bin");
+  if (existsSync(altVenvBin)) pathPrefixes.push(altVenvBin);
   const nmBin = join(opts.cwd, "node_modules", ".bin");
   if (existsSync(nmBin)) pathPrefixes.push(nmBin);
   const existingPath = process.env.PATH ?? "";
@@ -3942,7 +3961,7 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(opts.runtimeBin, argv, {
+      child = spawn(effectiveRuntimeBin, argv, {
         cwd: opts.cwd,
         env: env as NodeJS.ProcessEnv,
         detached: process.platform !== "win32",

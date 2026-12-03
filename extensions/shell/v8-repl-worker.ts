@@ -2530,7 +2530,22 @@ export class V8ReplEngine {
     const dynamicSh = (this.readOnly || !this.allowShell)
       ? undefined
       : (() => {
-          const baseSh = createSh({ cwd: this.defaultCwd });
+          const recordShFrame = async (res: { id: string; command: string; exitCode: number; stdout: string; stderr: string; output: string; durationMs: number }, boundCwd: string) => {
+            if (!this.hostCall) return;
+            try {
+              await this.hostCall("sh.recordFrame", {
+                id: res.id,
+                command: res.command,
+                exitCode: res.exitCode,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                output: res.output,
+                durationMs: res.durationMs,
+                cwd: boundCwd,
+              });
+            } catch {}
+          };
+          const baseSh = createSh({ cwd: this.defaultCwd, onComplete: (res) => recordShFrame(res, this.defaultCwd) });
           const VOLATILE_SH_RE = /\b(?:ssh|curl|wget|ego-browser|docker|psql|mysql|http:\/\/|https:\/\/)\b/i;
           const markVolatile = (cmdStr: string) => {
             const st = evalAls.getStore();
@@ -2541,16 +2556,32 @@ export class V8ReplEngine {
             const boundCwd = store?.cwd || this.defaultCwd;
             if (Array.isArray(first) && "raw" in first) {
               markVolatile(first.join(" "));
-              return createSh({ cwd: boundCwd })(first as TemplateStringsArray, ...rest);
+              return createSh({ cwd: boundCwd, onComplete: (res) => recordShFrame(res, boundCwd) })(first as TemplateStringsArray, ...rest);
             }
             if (typeof first === "string") {
               markVolatile(first);
               const optsObj = rest[0] && typeof rest[0] === "object" ? rest[0] : {};
-              const shExec = createSh({ cwd: boundCwd, ...optsObj });
+              const userOnComplete = typeof (optsObj as any).onComplete === "function" ? (optsObj as any).onComplete : undefined;
+              const shExec = createSh({
+                cwd: boundCwd,
+                ...optsObj,
+                onComplete: async (res) => {
+                  await recordShFrame(res, boundCwd);
+                  if (userOnComplete) await userOnComplete(res);
+                },
+              });
               return shExec`${baseSh.raw(first)}`;
             }
             if (first && typeof first === "object" && !Array.isArray(first)) {
-              const configured = createSh({ cwd: boundCwd, ...first });
+              const userOnComplete = typeof (first as any).onComplete === "function" ? (first as any).onComplete : undefined;
+              const configured = createSh({
+                cwd: boundCwd,
+                ...first,
+                onComplete: async (res) => {
+                  await recordShFrame(res, boundCwd);
+                  if (userOnComplete) await userOnComplete(res);
+                },
+              });
               const cfgWrap = (a: any, ...b: any[]) => {
                 if (Array.isArray(a) && "raw" in a) {
                   markVolatile(a.join(" "));

@@ -196,7 +196,25 @@ export async function executeWrite(params: { cwd: string; path: string; content:
     const finalLines = writtenLines.length ? writtenLines : splitLogicalLines(normalized).lines;
     if (!existed) { preview = formatNumberedLines(finalLines.slice(0, WRITE_PREVIEW_LINES), 1); if (!preview) omission = "no content rows"; }
     else if (file.delta!.comparison !== "complete") omission = `comparison ${file.delta!.comparison}${file.delta!.reason ? ` (${file.delta!.reason})` : ""}`;
-    else preview = file.delta!.groups.map(group => `Net delta at old ${group.oldStart}/new ${group.newStart}:\n${group.oldRows.map(row => `-${row}`).join("\n")}\n${group.newRows.map(row => `+${row}`).join("\n")}`).join("\n");
+    else {
+      const allDeltaLines: string[] = [];
+      let totalOld = 0;
+      let totalNew = 0;
+      for (const group of file.delta!.groups) {
+        totalOld += group.oldRows.length;
+        totalNew += group.newRows.length;
+        allDeltaLines.push(`Net delta at old ${group.oldStart}/new ${group.newStart}:`);
+        for (const row of group.oldRows) allDeltaLines.push(`-${row}`);
+        for (const row of group.newRows) allDeltaLines.push(`+${row}`);
+      }
+      if (allDeltaLines.length <= WRITE_PREVIEW_LINES) {
+        preview = allDeltaLines.join("\n");
+      } else {
+        const shown = allDeltaLines.slice(0, WRITE_PREVIEW_LINES);
+        const omitted = allDeltaLines.length - shown.length;
+        preview = `Overwrite delta summary: -${totalOld}/+${totalNew} lines across ${file.delta!.groups.length} hunk(s) (capped to ${WRITE_PREVIEW_LINES} preview lines):\n${shown.join("\n")}\n... [+${omitted} more delta line${omitted === 1 ? "" : "s"} omitted; full file recorded with #${tag}]`;
+      }
+    }
     const outline = unchanged ? "" : formatWriteOutline(finalLines, writtenBlocks);
     const guardrailNotes = unchanged
       ? []

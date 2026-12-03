@@ -831,7 +831,8 @@ export interface WorldProbeTestOptions {
   code: string;
   near?: string;
   baseDiff?: boolean;
-  runner?: "vitest" | "jest" | "node" | "pytest" | "go" | "cargo" | "auto";
+  runner?: "vp" | "vitest" | "jest" | "node" | "pytest" | "go" | "cargo" | "auto" | "custom";
+  command?: string;
   timeoutMs?: number;
   nodeLoaderUrl?: string;
   sessionId?: string;
@@ -1005,9 +1006,34 @@ function detectProbeLanguageAndFilename(nearRel: string, code: string, runnerHin
   return { lang: "js", fileName: `__jeito_probe_${hex}.spec${targetExt}` };
 }
 
+function applyProbeCommandTemplate(rawTemplate: string, probeRelInPkg: string): string {
+  const trimmed = String(rawTemplate ?? "").trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) {
+    throw new Error("probe.test command template must be a non-empty single-line string");
+  }
+  const quoted = probeShellQuote(probeRelInPkg);
+  if (trimmed.includes("{file}")) {
+    return trimmed.replace(/\{file\}/g, quoted);
+  }
+  return `${trimmed} ${quoted}`;
+}
+
+function hasViteConfigWithTestBlock(pkgRoot: string): boolean {
+  for (const fname of ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"]) {
+    const p = join(pkgRoot, fname);
+    if (!existsSync(p)) continue;
+    try {
+      const src = readFileSync(p, "utf8");
+      if (/\btest\s*:\s*\{/.test(src) || /\bfrom\s+["']vite-plus/.test(src)) return true;
+    } catch {}
+  }
+  return false;
+}
+
 function resolveProbeRunnerCommand(params: {
   lang: "js" | "py" | "go" | "rs";
   runnerHint?: string;
+  command?: string;
   code: string;
   nodeLoaderUrl?: string;
   sourceCanon: string;
@@ -1016,9 +1042,17 @@ function resolveProbeRunnerCommand(params: {
   probeRelInWorld: string;
   worldReal: string;
 }): { runner: string; command: string; subCwd: string; skipReason?: string } {
-  const { lang, runnerHint, sourceCanon, pkgRoot, probeRelInPkg, worldReal } = params;
+  const { lang, runnerHint, command: explicitCommand, sourceCanon, pkgRoot, probeRelInPkg, worldReal } = params;
   const subCwd = relative(sourceCanon, pkgRoot).replace(/\\/g, "/");
   const cacheRoot = join(worldReal, ".jeito-cache");
+
+  if (typeof explicitCommand === "string" && explicitCommand.trim()) {
+    return {
+      runner: runnerHint && runnerHint !== "auto" ? runnerHint : "custom",
+      subCwd,
+      command: applyProbeCommandTemplate(explicitCommand, probeRelInPkg),
+    };
+  }
 
   if (lang === "py") {
     const venvPyCandidates = [
@@ -1072,6 +1106,31 @@ function resolveProbeRunnerCommand(params: {
   } catch {}
   const allDeps = { ...(pkgJson?.dependencies ?? {}), ...(pkgJson?.devDependencies ?? {}) };
   const testScript = typeof pkgJson?.scripts?.test === "string" ? pkgJson.scripts.test : "";
+  const vpBinCandidates = [
+    join(pkgRoot, "node_modules", ".bin", "vp"),
+    join(sourceCanon, "node_modules", ".bin", "vp"),
+  ];
+  const foundVp = vpBinCandidates.find(p => existsSync(p));
+  const hasVpTestConfig = Boolean(allDeps["vite-plus"]) || /\bvp\s+test\b/.test(testScript) || hasViteConfigWithTestBlock(pkgRoot);
+  if (
+    runnerHint === "vp"
+    || (
+      runnerHint !== "node"
+      && runnerHint !== "jest"
+      && runnerHint !== "vitest"
+      && foundVp
+      && (hasVpTestConfig || /\.(?:tsx|jsx)$/.test(probeRelInPkg) || /\bfrom\s+["'](?:vitest|vite-plus\/test)["']|\bvi\.fn\b|\bexpect\s*\(/.test(params.code))
+    )
+  ) {
+    const binInWorld = foundVp
+      ? probeShellQuote(join(worldReal, relative(sourceCanon, foundVp)))
+      : "vp";
+    return {
+      runner: "vp",
+      subCwd,
+      command: `${binInWorld} test run ${probeShellQuote(probeRelInPkg)}`,
+    };
+  }
   const hasVitestConfig = ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"]
     .some(f => existsSync(join(pkgRoot, f)));
   const vitestBinCandidates = [
@@ -1216,6 +1275,7 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
     const wtPlan = resolveProbeRunnerCommand({
       lang,
       runnerHint: options.runner,
+      command: options.command,
       code,
       nodeLoaderUrl: options.nodeLoaderUrl,
       sourceCanon,
@@ -1228,6 +1288,7 @@ export async function probeTestInWorld(options: WorldProbeTestOptions): Promise<
       ? resolveProbeRunnerCommand({
           lang,
           runnerHint: options.runner,
+          command: options.command,
           code,
           nodeLoaderUrl: options.nodeLoaderUrl,
           sourceCanon,

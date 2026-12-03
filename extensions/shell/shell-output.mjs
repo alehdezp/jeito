@@ -270,7 +270,7 @@ export function finishOutputLineCount(counter) {
 }
 export const LEAN_AUTO_COMPACT_MAX_BYTES = 12_288;
 
-const AUTO_BYPASS_LEAN_RE = /(?:^|[\s;|&`(])(?:node\b[^\n;|&]*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:--filter\s+\S+\s+)?(?:exec\s+|run\s+)?(?:test(?::[A-Za-z0-9_.-]+)?|typecheck|lint(?::[A-Za-z0-9_.-]+)?|biome|eslint|oxlint|stylelint)\b|(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?(?:tsc|vitest|jest|ruff|mypy|pyright|golangci-lint|biome|eslint|oxlint|stylelint)\b|typecheck\b|go\s+(?:test|build|vet)\b|cargo\s+(?:test|check|build|clippy)\b|(?:uv\s+run\s+|python3?\s+-m\s+)?pytest\b)/;
+const AUTO_BYPASS_LEAN_RE = /(?:^|[\s;|&`(])(?:git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+status\b|curl\b|node\b[^\n;|&]*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:--filter\s+\S+\s+)?(?:exec\s+|run\s+)?(?:test(?::[A-Za-z0-9_.-]+)?|typecheck|lint(?::[A-Za-z0-9_.-]+)?|biome|eslint|oxlint|stylelint)\b|(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?(?:vp\s+test|tsc|vitest|jest|ruff|mypy|pyright|golangci-lint|biome|eslint|oxlint|stylelint)\b|typecheck\b|go\s+(?:test|build|vet)\b|cargo\s+(?:test|check|build|clippy)\b|(?:uv\s+run\s+|python3?\s+-m\s+)?pytest\b)/;
 const RAW_FAILURE_SIGNAL_RE = /\bnot ok\b|✖|\bFAIL(?:ED)?\b|^FAIL\t|\[build failed\]|---\s*FAIL:|WARNING:\s*DATA RACE|\berror\[E\d+\]|Traceback \(most recent call last\)|\.go:\d+:\d+:|ERR_ASSERTION|error TS\d+|AssertionError|\bError:|\bpanic:|\bfatal:/m;
 const LEAN_FAILURE_SURVIVED_RE = /\bnot ok\b|✖|\bFAIL(?:ED)?\b|^FAIL\t|\[build failed\]|---\s*FAIL:|WARNING:\s*DATA RACE|\berror\[E\d+\]|Traceback \(most recent call last\)|\.go:\d+:\d+:|ERR_ASSERTION|error TS\d+|AssertionError|\bfailed\b|\bfailing\b|\berror:|\bpanic:|\bfatal:/im;
 const LEAN_META_LINE_RE = /^\s*(?:\[lean-ctx:[^\]]*\]|───.*───)\s*$/;
@@ -385,6 +385,23 @@ export function isMangledLeanOutput(leanText, rawText, exitCode = 0) {
     .filter(line => !LEAN_META_LINE_RE.test(line))
     .join("\n")
     .trim();
+  // HTML / JSON curl-like payloads must never have <body>/<script>/<main> or JSON structure stripped by lean-ctx
+  if (/<(?:!doctype\s+html|html\b|body\b|script\b|main\b)/i.test(raw)) {
+    const rawHasBody = /<(?:body|main|script)\b/i.test(raw);
+    const leanHasBody = /<(?:body|main|script)\b/i.test(leanContent);
+    if (rawHasBody && !leanHasBody) return true;
+  }
+  const trimmedRaw = raw.trim();
+  if ((trimmedRaw.startsWith("{") && trimmedRaw.endsWith("}")) || (trimmedRaw.startsWith("[") && trimmedRaw.endsWith("]"))) {
+    try {
+      JSON.parse(trimmedRaw);
+      try {
+        JSON.parse(leanContent);
+      } catch {
+        return true;
+      }
+    } catch {}
+  }
   const rawFailed = hasRawFailureSignals(raw);
   const leanPreservedFailure = LEAN_FAILURE_SURVIVED_RE.test(leanContent);
   if (rawFailed && !leanPreservedFailure) return true;
@@ -393,6 +410,12 @@ export function isMangledLeanOutput(leanText, rawText, exitCode = 0) {
   if (exitCode === 0 && LEAN_SYNTHETIC_ERRORS_RE.test(leanContent) && !LEAN_SYNTHETIC_ERRORS_RE.test(raw)) return true;
   if (BOGUS_ZERO_PASSED_RE.test(leanContent) && RAW_TEST_SIGNAL_RE.test(raw)) return true;
   return false;
+}
+
+/** Replace stale upstream `ctx_shell(raw=true)` tool references with `bash({ mode: "raw" })`. */
+export function sanitizeLeanCtxText(text) {
+  if (typeof text !== "string" || !text.includes("ctx_shell")) return text;
+  return text.replace(/\bctx_shell\s*\(\s*raw\s*(?:=|:)\s*true\s*\)/gi, 'bash({ mode: "raw" })');
 }
 
 export function readLastNonEmptyLine(path, maxChars = 100) {

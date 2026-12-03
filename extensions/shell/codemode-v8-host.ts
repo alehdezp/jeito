@@ -80,7 +80,7 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
 
   // fs.*
   if (op === "fs.read" || op === "fs.readText") {
-    return { bridgeOp: "fs.readLines", payload: typeof a0 === "string" ? { path: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+    return { bridgeOp: "fs.read", payload: typeof a0 === "string" ? { path: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
   }
   if (op === "fs.readJson" || op === "fs.readLines" || op === "fs.readJsonl") {
     return { bridgeOp: op, payload: typeof a0 === "string" ? { path: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
@@ -223,13 +223,46 @@ export function createV8ReplHostToolHandler(opts: {
   signal?: AbortSignal;
   resolveBridgeOp: BridgeResolver;
   libStore: CodemodeLibStore;
+  evidenceStore?: EvidenceStore;
   capabilityLedger?: { record: (callKey: string, cap: string) => void };
   callKey?: string;
 }): V8ReplHostToolHandler {
-  const { execCtx, cwd, signal, resolveBridgeOp, libStore, capabilityLedger, callKey } = opts;
+  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, callKey } = opts;
 
   return async (tool: string, args: unknown) => {
     try {
+      // Record V8 `sh()` command executions into FrameStore (`last:bash`)
+      if (tool === "sh.recordFrame") {
+        const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+        if (callKey) capabilityLedger?.record(callKey, "bash");
+        if (evidenceStore) {
+          try {
+            const output = typeof rec.output === "string"
+              ? rec.output
+              : [typeof rec.stdout === "string" ? rec.stdout : "", typeof rec.stderr === "string" ? rec.stderr : ""]
+                  .filter(Boolean)
+                  .join("\n");
+            evidenceStore.record({
+              kind: "tool",
+              tool: "bash",
+              aliases: ["last:bash"],
+              trust: "tool",
+              payload: output || "(no output)",
+              ...(typeof rec.command === "string" && rec.command ? { inputText: rec.command } : {}),
+              structuredJson: {
+                id: rec.id,
+                command: rec.command,
+                exitCode: rec.exitCode,
+                stdout: rec.stdout,
+                stderr: rec.stderr,
+                output,
+                durationMs: rec.durationMs,
+              },
+            });
+          } catch {}
+        }
+        return { ok: true, value: { recorded: true } };
+      }
       // Direct `probe("src/a.ts::fn", [arg1, arg2])` or `probe("src/a.ts?__jeito_probe=privFn", [arg1])`
       if (tool === "probe.call") {
         const arr = Array.isArray(args) ? args : [args];
@@ -253,21 +286,43 @@ export function createV8ReplHostToolHandler(opts: {
       // Dotted bridge namespace ops (`probe.*`, `verify.*`, `tx.*`, `refactor.*`, `git.*`, `gh.*`, `fs.*`, `frames.*`, `spill.*`, `lib.*`, `sessions.*`, `intent.*`, `ego.*`, `visual.*`, `s1.*`, `graph.*`, `code.*`, `docs.*`, `delta.*`, `store.*`)
       if (tool.includes(".")) {
         const { bridgeOp, payload } = normalizeNamespaceOpArgs(tool, args);
-        const cap = checkBridgeOpCapability(bridgeOp, execCtx?.tools, payload);
+        let effectiveBridgeOp = bridgeOp;
+        let handler = resolveBridgeOp(effectiveBridgeOp);
+        if ((tool === "fs.read" || tool === "fs.readText") && typeof handler !== "function") {
+          effectiveBridgeOp = "fs.readLines";
+          handler = resolveBridgeOp(effectiveBridgeOp);
+        }
+        const cap = checkBridgeOpCapability(effectiveBridgeOp, execCtx?.tools, payload);
         if (!cap.ok) {
           return { ok: false, error: cap.error };
         }
-        const handler = resolveBridgeOp(bridgeOp);
         if (typeof handler !== "function") {
           return { ok: false, error: `Bridge op '${bridgeOp}' unavailable` };
         }
         if (callKey) {
-          const capLabel = bridgeOp === "git_query" && payload.action ? `git.${String(payload.action)}` : bridgeOp;
+          const capLabel = effectiveBridgeOp === "git_query" && payload.action ? `git.${String(payload.action)}` : effectiveBridgeOp;
           capabilityLedger?.record(callKey, capLabel);
         }
         const raw = await handler(payload, { ...execCtx, cwd }, signal);
         if (raw && typeof raw === "object" && (raw as any).ok === false && typeof (raw as any).error === "string") {
           return { ok: false, error: (raw as any).error };
+        }
+        if (tool === "fs.read" || tool === "fs.readText") {
+          if (typeof raw === "string") return { ok: true, value: raw };
+          if (raw && typeof raw === "object") {
+            if (typeof (raw as any).text === "string") return { ok: true, value: (raw as any).text };
+            if (typeof (raw as any).value === "string") return { ok: true, value: (raw as any).value };
+            if (Array.isArray((raw as any).lines)) {
+              const joined = ((raw as any).lines as Array<unknown>)
+                .map((l) => (typeof l === "string" ? l : String((l as any)?.text ?? "")))
+                .join("\n");
+              return { ok: true, value: joined };
+            }
+          }
+          return { ok: true, value: String(raw ?? "") };
+        }
+        if (tool === "fs.readJson") {
+          return { ok: true, value: raw && typeof raw === "object" && "value" in raw ? (raw as any).value : raw };
         }
         // Unwrap spill.get / frames.get / store.get / fs.exists convenience returns
         if (tool === "frames.get" || tool === "spill.get" || tool === "store.get") {
@@ -304,6 +359,21 @@ export function createV8ReplHostToolHandler(opts: {
       if (val === undefined) {
         const restored = restoreStructuredToolPayload(tool, args, text, outcome?.result?.details);
         val = restored.ok ? restored.value : text;
+      }
+      if (tool === "read" && val && typeof val === "object" && !Array.isArray(val)) {
+        const rec = val as Record<string, unknown>;
+        const cloned: Record<string, unknown> = { ...rec };
+        if (typeof rec.rawText === "string") {
+          cloned.rawText = rec.rawText;
+        }
+        if (Array.isArray(rec.files)) {
+          cloned.files = rec.files.map((item: unknown) => {
+            if (!item || typeof item !== "object") return item;
+            const fileRec = item as Record<string, unknown>;
+            return typeof fileRec.rawText === "string" ? { ...fileRec, rawText: fileRec.rawText } : fileRec;
+          });
+        }
+        val = cloned;
       }
       const pathMeta = extractPathsFromToolArgs(tool, args);
       return {

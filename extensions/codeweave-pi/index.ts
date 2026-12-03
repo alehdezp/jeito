@@ -1363,6 +1363,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
       near: typeof rawObj.near === "string" ? rawObj.near : undefined,
       baseDiff: rawObj.baseDiff === true,
       runner: typeof rawObj.runner === "string" ? rawObj.runner as any : undefined,
+      command: typeof rawObj.command === "string" ? rawObj.command : undefined,
       timeoutMs: typeof rawObj.timeoutMs === "number" ? rawObj.timeoutMs : undefined,
       nodeLoaderUrl: typeof rawObj.nodeLoaderUrl === "string" ? rawObj.nodeLoaderUrl : undefined,
       sessionId: typeof rawObj.sessionId === "string" ? rawObj.sessionId : resolveSeenSessionId(ctx),
@@ -1765,7 +1766,11 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
           || (typeof _event?.details?.exitCode === "number" && _event.details.exitCode !== 0)
           || (typeof _event?.structuredContent?.exitCode === "number" && _event.structuredContent.exitCode !== 0),
         );
-        if (bashFailed && content.length > 0 && !content.some((c: any) => typeof c?.text === "string" && c.text.includes("Stack trace hydrated (edit-ready):"))) {
+        if (
+          bashFailed
+          && content.length > 0
+          && !content.some((c: any) => typeof c?.text === "string" && (c.text.includes("Stack trace hydrated (edit-ready):") || c.text.includes("[failure-context]")))
+        ) {
           const outputText = content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).filter(Boolean).join("\n");
           const profile = resolveProjectProfile(cwd);
           const hydrated = hydrateBashStackTrace(outputText, cwd, root, profile);

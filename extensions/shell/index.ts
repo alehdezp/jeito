@@ -1173,7 +1173,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       }
 
       // Draft-recovery for large rejected direct tool calls (>= 1,500 chars)
-      if (event?.isError && callMeta?.rawInputObj && !joinedText.includes("[Stashed rejected payload")) {
+      const alreadySavedAsCodemodeCell = toolName === "codemode"
+        && (Boolean(event?.details?.cellId) || joinedText.includes("Saved failed script as cm-"));
+      if (event?.isError && callMeta?.rawInputObj && !alreadySavedAsCodemodeCell && !joinedText.includes("[Stashed rejected payload")) {
         const stashed = stashRejectedDraft(frames, toolName || "tool", callMeta.rawInputObj);
         if (stashed.notice) draftStashNotice = stashed.notice;
       }

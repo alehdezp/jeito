@@ -3,14 +3,15 @@ import { connect } from "node:net";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { leanCtxEnv } from "./lean-ctx-runtime.mjs";
-import { readLogSlice, readFilteredLogSlice, FILTER_READ_TIMEOUT_MS, logViewDetails, limitLogViewLines, formatLogView, createOutputLineCounter, countOutputChunk, finishOutputLineCount, LEAN_AUTO_COMPACT_MAX_BYTES, shouldBypassLeanCtxForAuto, isMangledLeanOutput, extractFailureSummaryLines, readBoundedLogForFailureSummary, shouldBuildFailureSummary, readLastNonEmptyLine, preserveNodeTapSummary, herdrWorktreeMissingNodeModulesHint } from "./shell-output.mjs";
+import { readLogSlice, readFilteredLogSlice, FILTER_READ_TIMEOUT_MS, logViewDetails, limitLogViewLines, formatLogView, createOutputLineCounter, countOutputChunk, finishOutputLineCount, LEAN_AUTO_COMPACT_MAX_BYTES, shouldBypassLeanCtxForAuto, isMangledLeanOutput, sanitizeLeanCtxText, extractFailureSummaryLines, readBoundedLogForFailureSummary, shouldBuildFailureSummary, readLastNonEmptyLine, preserveNodeTapSummary, herdrWorktreeMissingNodeModulesHint } from "./shell-output.mjs";
 import { commandTargetsCredentialFile, redactSecretsText } from "./secret-redactor.ts";
 import { applyCodemodePatchBody, parseLineRangeSpec } from "./codemode-patch.ts";
+import { resolveCodemodeStateDir } from "./codemode-store.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
 
 const DEF_WAIT = 10;
@@ -571,7 +572,79 @@ export class ShellSession {
   lastPolledJobId?: string; lastPolledSnapshotLen?: number; lowWaitSpinStreak = 0;
   pendingFinishedReceipts = new Map<string, string>();
   bodyN = 0; jobN = 0; runN = 0; codemodeCellN = 0; disposed = false; disposal; reapTimer; reaping; sessionId?: string;
-  setSessionId(id?: string) { this.sessionId = typeof id === "string" && id.trim() ? id.trim() : undefined; }
+  setSessionId(id?: string) {
+    const next = typeof id === "string" && id.trim() ? id.trim() : undefined;
+    const changed = next !== this.sessionId;
+    this.sessionId = next;
+    if (next && (changed || this.bodies.size === 0)) {
+      this.loadPersistedBodies();
+    }
+  }
+  private shCellsFilePath(): string | undefined {
+    if (!this.sessionId) return undefined;
+    return join(resolveCodemodeStateDir(this), "sh-cells.json");
+  }
+  private loadPersistedBodies(): void {
+    const fp = this.shCellsFilePath();
+    if (!fp || !existsSync(fp)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(fp, "utf8"));
+      if (!parsed || typeof parsed !== "object") return;
+      if (typeof parsed.bodyN === "number" && Number.isFinite(parsed.bodyN) && parsed.bodyN > this.bodyN) {
+        this.bodyN = Math.floor(parsed.bodyN);
+      }
+      const list = Array.isArray(parsed.bodies) ? parsed.bodies : [];
+      for (const item of list) {
+        if (!item || typeof item !== "object" || typeof item.id !== "string" || typeof item.body !== "string") continue;
+        if (!isBodyId(item.id) || this.bodies.has(item.id)) continue;
+        const numMatch = /^sh-(\d+)$/.exec(item.id);
+        if (numMatch) {
+          const n = Number(numMatch[1]);
+          if (Number.isFinite(n) && n > this.bodyN) this.bodyN = n;
+        }
+        const path = join(this.scripts, `${item.id}.sh`);
+        try { writeFileSync(path, item.body, { mode: 0o700 }); } catch {}
+        this.bodies.set(item.id, {
+          id: item.id,
+          path,
+          body: item.body,
+          created: typeof item.created === "number" ? item.created : Date.now(),
+          saved: true,
+          subtitle: typeof item.subtitle === "string" ? item.subtitle : undefined,
+          clonedFrom: typeof item.clonedFrom === "string" ? item.clonedFrom : undefined,
+          ...(typeof item.lastStatus === "string" ? { lastStatus: item.lastStatus } : {}),
+          ...(typeof item.lastExitCode === "number" ? { lastExitCode: item.lastExitCode } : {}),
+          ...(typeof item.lastRun === "number" ? { lastRun: item.lastRun } : {}),
+        });
+      }
+    } catch {}
+  }
+  private persistBodies(): void {
+    const fp = this.shCellsFilePath();
+    if (!fp) return;
+    try {
+      const dir = resolveCodemodeStateDir(this);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const payload = {
+        version: 1,
+        bodyN: this.bodyN,
+        bodies: [...this.bodies.values()].map((b) => ({
+          id: b.id,
+          body: b.body,
+          created: b.created,
+          subtitle: b.subtitle,
+          clonedFrom: b.clonedFrom,
+          lastStatus: b.lastStatus,
+          lastExitCode: b.lastExitCode,
+          lastRun: b.lastRun,
+        })),
+      };
+      const tmp = `${fp}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+      try { chmodSync(tmp, 0o600); } catch {}
+      renameSync(tmp, fp);
+    } catch {}
+  }
   clearCodemodeCells() { this.codemodeCells.clear(); this.codemodeCellN = 0; }
   private recordFinishedReceipt(job: any): void {
     if (!job?.exposed || !job?.settled || !job?.id) return;
@@ -650,6 +723,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
         // remove the script from a concurrently running Bash invocation.
         try { unlinkSync(old.path); } catch {}
       }
+      this.persistBodies();
     }
     return record;
   }
@@ -927,7 +1001,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
       job.commandStatus = job.status;
       job.outputLines = finishOutputLineCount(lineCounter);
       const saved = this.bodies.get(body.id);
-      if (saved) { saved.lastStatus = job.status; saved.lastExitCode = job.exitCode; saved.lastRun = Date.now(); }
+      if (saved) { saved.lastStatus = job.status; saved.lastExitCode = job.exitCode; saved.lastRun = Date.now(); this.persistBodies(); }
       try { unlinkSync(path); } catch {}
       if (!body.saved) try { unlinkSync(body.path); } catch {}
       this.recordFinishedReceipt(job);
@@ -1004,15 +1078,16 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
             job.leanFallbackUsed = true;
             return { text: formatLogView(safeView, teePath), output, details: logViewDetails(safeView) };
           }
-          const mergedOutput = preserveNodeTapSummary(leanView.text, rawSample.text, 8);
+          const mergedOutput = sanitizeLeanCtxText(preserveNodeTapSummary(leanView.text, rawSample.text, 8));
           const output = job.redactCredentials ? redactSecretsText(mergedOutput, { credentialFile: true }) : mergedOutput;
           const safeView = output === leanView.text ? leanView : { ...leanView, text: output };
           return { text: formatLogView(safeView, job.logPath), output, details: logViewDetails(safeView) };
         }
       }
       const view = readLogSlice(job.logPath, 0, maxBytes);
-      const output = job.redactCredentials ? redactSecretsText(view.text, { credentialFile: true }) : view.text;
-      const safeView = job.redactCredentials ? { ...view, text: output } : view;
+      const rawOrSanitized = job.raw ? view.text : sanitizeLeanCtxText(view.text);
+      const output = job.redactCredentials ? redactSecretsText(rawOrSanitized, { credentialFile: true }) : rawOrSanitized;
+      const safeView = job.redactCredentials || output !== view.text ? { ...view, text: output } : view;
       return { text: formatLogView(safeView, job.logPath), output, details: logViewDetails(safeView) };
     } catch (error) {
       return { text: `[Output preview unavailable: ${error.message}]`, output: "", details: { retrievalError: true } };
@@ -1275,6 +1350,10 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
   }
   async executeBashAction(p, signal, ctx, policy: BashCallerPolicy) {
     this.assertOpen(); checkSignal(signal); checkWait(p.wait);
+    const ctxSid = ctx?.sessionManager?.getSessionId?.();
+    if (!this.sessionId && typeof ctxSid === "string" && ctxSid.trim()) {
+      this.setSessionId(ctxSid);
+    }
     const raw = outputMode(p, !!policy.insideCodemode) === "raw";
     const requestedMode: "auto" | "lean" | "raw" = p.raw !== undefined ? (p.raw ? "raw" : "lean") : (p.mode ?? "auto");
     // When caller supplies both background:true and a positive soft-wait (e.g. remote builds with wait:60),

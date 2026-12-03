@@ -37,7 +37,7 @@ import type { EvidenceStore } from "./codemode-evidence.ts";
 import { applyCodemodePatchBody, computeCellHash } from "./codemode-patch.ts";
 import type { CodemodeSharedStore } from "./codemode-store.ts";
 import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue, stripAnsiSgr } from "./secret-redactor.ts";
-export type ProbeTestRunner = "auto" | "vitest" | "jest" | "node" | "pytest";
+export type ProbeTestRunner = "auto" | "vp" | "vitest" | "jest" | "node" | "pytest" | "custom";
 
 export interface ProbeTestOptions {
   id?: string;
@@ -45,6 +45,7 @@ export interface ProbeTestOptions {
   near?: string;
   baseDiff?: boolean;
   runner?: ProbeTestRunner;
+  command?: string;
   timeoutMs?: number;
   cwd?: string;
 }
@@ -442,6 +443,39 @@ function detectRunner(
   ) {
     return "pytest";
   }
+  const hasVpBin =
+    existsSync(join(pkgRoot, "node_modules", ".bin", "vp"))
+    || existsSync(join(worldRoot, "node_modules", ".bin", "vp"));
+  let pkgJson: Record<string, any> | undefined;
+  try {
+    const pjPath = join(pkgRoot, "package.json");
+    if (existsSync(pjPath)) pkgJson = JSON.parse(readFileSync(pjPath, "utf8"));
+  } catch {}
+  const allDeps = { ...(pkgJson?.dependencies ?? {}), ...(pkgJson?.devDependencies ?? {}) };
+  const testScript = typeof pkgJson?.scripts?.test === "string" ? pkgJson.scripts.test : "";
+  const hasViteConfigTest = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"].some((f) => {
+    const p = join(pkgRoot, f);
+    if (!existsSync(p)) return false;
+    try {
+      const src = readFileSync(p, "utf8");
+      return /\btest\s*:\s*\{/.test(src) || /\bfrom\s+["']vite-plus/.test(src);
+    } catch {
+      return false;
+    }
+  });
+  if (
+    hasVpBin
+    && (
+      Boolean(allDeps["vite-plus"])
+      || /\bvp\s+test\b/.test(testScript)
+      || hasViteConfigTest
+      || /\bfrom\s+["'](?:vitest|vite-plus\/test)["']|\bvi\.fn\b|\bexpect\s*\(/.test(code)
+      || nearExt === ".tsx"
+      || nearExt === ".jsx"
+    )
+  ) {
+    return "vp";
+  }
   const hasVitestBin =
     existsSync(join(pkgRoot, "node_modules", ".bin", "vitest"))
     || existsSync(join(worldRoot, "node_modules", ".bin", "vitest"));
@@ -469,7 +503,7 @@ function chooseProbeFilename(runner: Exclude<ProbeTestRunner, "auto">, near?: st
   const tag = randomBytes(3).toString("hex");
   if (runner === "pytest") return `test__jeito_probe_${tag}.py`;
   const nearExt = near ? extname(near).toLowerCase() : "";
-  if (runner === "vitest" || runner === "jest") {
+  if (runner === "vp" || runner === "vitest" || runner === "jest" || runner === "custom") {
     const ext = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mjs" ? nearExt : ".mjs";
     return `__jeito_probe_${tag}.spec${ext}`;
   }
@@ -656,6 +690,7 @@ async function executeInWorld(
   timeoutMs: number,
   signal?: AbortSignal,
   symlinkTargets: ReadonlySet<string> = new Set(),
+  explicitCommand?: string,
 ): Promise<{ runner: Exclude<ProbeTestRunner, "auto">; probeRel: string; outcome: ProbeTestRunOutcome }> {
   const worldReal = canonicalDir(worldDir);
   const nearAbs = near ? resolve(worldReal, near) : worldReal;
@@ -676,7 +711,10 @@ async function executeInWorld(
       cur = parent;
     }
   }
-  const runner = detectRunner(requestedRunner, code, near, pkgRoot, worldReal);
+  const hasExplicitCommand = typeof explicitCommand === "string" && explicitCommand.trim().length > 0;
+  const runner: Exclude<ProbeTestRunner, "auto"> = hasExplicitCommand
+    ? (requestedRunner && requestedRunner !== "auto" ? requestedRunner : "custom")
+    : detectRunner(requestedRunner, code, near, pkgRoot, worldReal);
   const probeName = chooseProbeFilename(runner, near, code);
   const probeAbs = join(nearDir, probeName);
   const probeRelPkg = relative(pkgRoot, probeAbs);
@@ -706,7 +744,20 @@ async function executeInWorld(
   let cmd: string;
   let args: string[];
 
-  if (runner === "pytest") {
+  if (hasExplicitCommand) {
+    const rawTpl = explicitCommand!.trim();
+    if (/[\r\n\0]/.test(rawTpl)) {
+      throw new Error("probe.test command template must be a single-line string");
+    }
+    const quoted = `'${probeRelPkg.replace(/'/g, `'\\''`)}'`;
+    const rendered = rawTpl.includes("{file}") ? rawTpl.replace(/\{file\}/g, quoted) : `${rawTpl} ${quoted}`;
+    const pathPrefix = [join(pkgRoot, "node_modules", ".bin"), join(worldDir, "node_modules", ".bin")]
+      .filter((p) => existsSync(p))
+      .join(delimiter);
+    if (pathPrefix) env.PATH = `${pathPrefix}${env.PATH ? `${delimiter}${env.PATH}` : ""}`;
+    cmd = "/bin/sh";
+    args = ["-c", rendered];
+  } else if (runner === "pytest") {
     const pyboot = writePythonSiteCustomize(worldDir, sourceCanon);
     const pyParts = [pyboot, worldDir, join(worldDir, "src")];
     if (env.PYTHONPATH) pyParts.push(env.PYTHONPATH);
@@ -721,6 +772,11 @@ async function executeInWorld(
       `cache_dir=${join(cacheRoot, "pytest")}`,
       probeRelPkg,
     ];
+  } else if (runner === "vp") {
+    const localBin = join(pkgRoot, "node_modules", ".bin", "vp");
+    const rootBin = join(worldDir, "node_modules", ".bin", "vp");
+    cmd = existsSync(localBin) ? localBin : existsSync(rootBin) ? rootBin : "vp";
+    args = ["test", "run", probeRelPkg];
   } else if (runner === "vitest") {
     const localBin = join(pkgRoot, "node_modules", ".bin", "vitest");
     const rootBin = join(worldDir, "node_modules", ".bin", "vitest");
@@ -834,11 +890,11 @@ export async function runProbeTest(
       copyTreeShallow(sourceCanon, headWorld, 0, headSymlinks);
       const overlaid = applyHeadOverlay(headWorld, sourceCanon, modifiedFiles);
       if (overlaid) {
-        headPromise = executeInWorld(headWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, headSymlinks);
+        headPromise = executeInWorld(headWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, headSymlinks, opts.command);
       }
     }
 
-    const worktreePromise = executeInWorld(worktreeWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, wtSymlinks);
+    const worktreePromise = executeInWorld(worktreeWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, wtSymlinks, opts.command);
     const [wtRes, headRes] = await Promise.all([worktreePromise, headPromise ?? Promise.resolve(undefined)]);
 
     let discriminating: boolean | undefined;
@@ -2337,6 +2393,7 @@ export interface ProbeDraftRecord {
   near?: string;
   baseDiff?: boolean;
   runner?: ProbeTestRunner;
+  command?: string;
   cwd?: string;
   graduateHint?: string;
   updatedAt: number;
@@ -2375,6 +2432,7 @@ export function saveProbeDraft(
     ...(draft.near ? { near: draft.near } : {}),
     ...(draft.baseDiff !== undefined ? { baseDiff: draft.baseDiff } : {}),
     ...(draft.runner ? { runner: draft.runner } : {}),
+    ...(draft.command ? { command: draft.command } : {}),
     ...(draft.cwd ? { cwd: draft.cwd } : {}),
     updatedAt: Date.now(),
   };

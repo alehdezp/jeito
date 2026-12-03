@@ -103,7 +103,7 @@ export const CARDS_TEXTBOOK = [
   "//   const out = mergeWindows([{ ts: 2000, id: 'b' }, { ts: 500, id: 'a' }]);",
   "//   return { hash: r.hash, windows: out.length, sample: out[0] };",
   "//",
-  '// interpreter: "python3" -> Python 3 (`import jeito` or ambient `jeito.*`); run live repro / randomized fuzz suites with 0 stray repo files:',
+  '// interpreter: "python3" -> Python 3 (auto-uses ./.venv; `import jeito` or ambient `jeito.*`); run live repro / randomized fuzz suites with 0 stray repo files:',
   "//   import random",
   "//   from app.merger import merge_windows",
   "//   from app.events import Event",
