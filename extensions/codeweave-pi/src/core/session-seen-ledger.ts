@@ -14,6 +14,8 @@ export interface SeenLedgerEntry {
   tag: string;
   intervals: Interval[];
   fullDelivered: boolean;
+  lastFullTurn?: number;
+  lastFullLineCount?: number;
   recordedAt: number;
 }
 
@@ -28,6 +30,25 @@ export class SessionSeenLedger {
   #entries = new Map<string, SeenLedgerEntry>();
   #gitHead: string | undefined;
   #lastCompressMarker = "none";
+  #turnCounter = 0;
+
+  currentTurn(): number {
+    return this.#turnCounter;
+  }
+
+  advanceTurn(branchEntries?: readonly any[]): number {
+    if (Array.isArray(branchEntries) && branchEntries.length > 0) {
+      const branchTurn = branchEntries.filter(
+        e => e && e.type === "message" && e.message?.role === "assistant",
+      ).length + 1;
+      if (branchTurn > this.#turnCounter) {
+        this.#turnCounter = branchTurn;
+        return this.#turnCounter;
+      }
+    }
+    this.#turnCounter += 1;
+    return this.#turnCounter;
+  }
 
   record(input: {
     canonicalPath: string;
@@ -36,16 +57,26 @@ export class SessionSeenLedger {
     tag: string;
     intervals: readonly Interval[];
     fullDelivered?: boolean;
+    lineCount?: number;
+    turn?: number;
   }): void {
     if (!input.canonicalPath || !input.digest || !input.tag) return;
     const validIntervals = (input.intervals ?? []).filter(
       iv => Number.isInteger(iv.start) && Number.isInteger(iv.end) && iv.start >= 1 && iv.end >= iv.start,
     );
     if (!validIntervals.length && !input.fullDelivered) return;
+    const turn = typeof input.turn === "number" && Number.isFinite(input.turn)
+      ? Math.max(1, Math.trunc(input.turn))
+      : Math.max(1, this.#turnCounter || 1);
+    if (turn > this.#turnCounter) this.#turnCounter = turn;
     const existing = this.#entries.get(input.canonicalPath);
     if (existing && existing.digest === input.digest) {
       existing.intervals = mergeSourceIntervals([...existing.intervals, ...validIntervals]);
-      existing.fullDelivered = existing.fullDelivered || Boolean(input.fullDelivered);
+      if (input.fullDelivered) {
+        existing.fullDelivered = true;
+        existing.lastFullTurn = turn;
+        if (typeof input.lineCount === "number") existing.lastFullLineCount = input.lineCount;
+      }
       existing.displayPath = input.displayPath || existing.displayPath;
       existing.recordedAt = Date.now();
       return;
@@ -57,8 +88,42 @@ export class SessionSeenLedger {
       tag: input.tag,
       intervals: mergeSourceIntervals(validIntervals),
       fullDelivered: Boolean(input.fullDelivered),
+      ...(input.fullDelivered ? { lastFullTurn: turn } : {}),
+      ...(typeof input.lineCount === "number" ? { lastFullLineCount: input.lineCount } : {}),
       recordedAt: Date.now(),
     });
+  }
+
+  /**
+   * Recency-bounded repeat full-file dedupe: returns elide=true when the exact unchanged file
+   * was already delivered in full within the last `maxTurnsAgo` turns (default 8) in the current
+   * uncompressed branch, unless bypassed by `fresh: true` or `dedupe: "none"`.
+   */
+  checkRecentFullRead(input: {
+    canonicalPath: string;
+    digest: string;
+    fresh?: boolean;
+    dedupe?: "session" | "none";
+    maxTurnsAgo?: number;
+    currentTurn?: number;
+  }): { elide: boolean; sinceTurn?: number; tag?: string; displayPath?: string; lineCount?: number } {
+    if (input.fresh === true || input.dedupe === "none") return { elide: false };
+    const entry = this.#entries.get(input.canonicalPath);
+    if (!entry || entry.digest !== input.digest || !entry.fullDelivered || entry.lastFullTurn === undefined) {
+      return { elide: false };
+    }
+    const nowTurn = typeof input.currentTurn === "number" ? input.currentTurn : this.#turnCounter;
+    const maxAgo = input.maxTurnsAgo ?? 8;
+    if (nowTurn - entry.lastFullTurn > maxAgo) {
+      return { elide: false };
+    }
+    return {
+      elide: true,
+      sinceTurn: entry.lastFullTurn,
+      tag: entry.tag,
+      displayPath: entry.displayPath,
+      lineCount: entry.lastFullLineCount,
+    };
   }
 
   /**

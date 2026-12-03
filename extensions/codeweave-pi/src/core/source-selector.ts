@@ -826,24 +826,36 @@ async function recoverFuzzyCodeSymbol(params: {
     const score = scoreFuzzySymbolMatch(params.chunk, cleanName, b.kind);
     const exported = isExportedSymbolEntry(cleanName, b.start, params.lines, params.display);
     const kindRank = /^(?:function|method)$/i.test(b.kind) ? 2 : SYMBOL_KIND_PRIORITY.has(b.kind.toLowerCase()) ? 1 : 0;
-    return { ...b, cleanName, score, exported, kindRank };
+    const qLeaf = params.chunk.split("::").at(-1)!.trim().toLowerCase();
+    const nLower = cleanName.toLowerCase();
+    const editDist = levenshteinDistance(qLeaf, nLower);
+    const isTrivialTypo = qLeaf === nLower || (editDist <= 2 && Math.min(qLeaf.length, nLower.length) >= 3);
+    return { ...b, cleanName, score, exported, kindRank, editDist, isTrivialTypo };
   });
-  const maxSim = scored.reduce((best, s) => Math.max(best, s.score), 0);
-
-  const ranked = maxSim > 0
-    ? [...scored].filter(s => s.score > 0).sort((a, b) => b.score - a.score || a.start - b.start)
-    : [...scored].sort((a, b) => {
-        const aSkipCtor = /^New[A-Z]?$/.test(a.cleanName) || a.cleanName === "init" ? 1 : 0;
-        const bSkipCtor = /^New[A-Z]?$/.test(b.cleanName) || b.cleanName === "init" ? 1 : 0;
-        return Number(b.exported) - Number(a.exported)
-          || b.kindRank - a.kindRank
-          || aSkipCtor - bSkipCtor
-          || a.start - b.start;
-      });
+  // Strictly refuse unrelated symbols: only auto-resolve trivial case/typo matches (edit distance <= 2)!
+  const typoMatches = scored
+    .filter(s => s.isTrivialTypo)
+    .sort((a, b) => a.editDist - b.editDist || b.score - a.score || a.start - b.start);
+  if (typoMatches.length === 0) {
+    const candidates = [...scored]
+      .sort((a, b) => b.score - a.score || Number(b.exported) - Number(a.exported) || b.kindRank - a.kindRank || a.start - b.start);
+    const seenNames = new Set<string>();
+    const listed: string[] = [];
+    for (const c of candidates) {
+      if (listed.length >= 12) break;
+      if (seenNames.has(c.cleanName)) continue;
+      seenNames.add(c.cleanName);
+      listed.push(`${c.cleanName} (:${c.start}..${c.end})`);
+    }
+    throw new Error(
+      `Read refused: symbol ${JSON.stringify(params.chunk)} was not found in ${params.display}.` +
+      (listed.length > 0 ? ` Available symbols: ${listed.join(", ")}.` : ""),
+    );
+  }
 
   const picked: typeof scored = [];
   const seenNames = new Set<string>();
-  for (const cand of ranked) {
+  for (const cand of typoMatches) {
     if (picked.length >= 3) break;
     if (seenNames.has(cand.cleanName)) continue;
     if (picked.some(p => cand.start >= p.start && cand.end <= p.end)) continue;

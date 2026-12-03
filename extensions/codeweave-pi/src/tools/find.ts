@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, relative, resolve } from "node:path";
 import { harnessEnvelope, nativeToolResult, referenceTokenCount } from "../core/harness-result.ts";
 import { callPiNav, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, type PiNavCaller } from "../core/pi-nav-native.ts";
@@ -14,6 +15,8 @@ import { normalizeFindArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
 import { markRepoPulseShown, peekRepoPulseForSession } from "../core/frozen-project-map.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+import { formatBytes } from "../core/scan-policy.ts";
+import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 const FIND_SOFT_LIMIT_SYM = Symbol.for("jeito.find.softLimit.v1");
 
@@ -125,6 +128,59 @@ export function registerFindTool(
           let complete = completeness.complete !== false;
           const returned = Number(completeness.returned ?? 0);
           const rawEntriesAll = Array.isArray(output.structured?.data?.entries) ? output.structured.data.entries : [];
+          // Annotate file rows with concrete `(NL · XKB)` size hints (bounded to <=100 visible file entries so latency stays <5ms)
+          if (rawEntriesAll.length > 0 && rawEntriesAll.length <= 200) {
+            const hintByPath = new Map<string, string>();
+            let counted = 0;
+            for (const ent of rawEntriesAll) {
+              if (counted >= 100) break;
+              const rawP = typeof ent === "string" ? ent : String(ent?.path ?? "");
+              const kind = typeof ent === "object" && ent ? String(ent.kind ?? "") : "";
+              if (!rawP || kind === "directory") continue;
+              try {
+                const absFromRoot = resolve(root, rawP);
+                const absFromScope = resolve(resolved.scope, rawP);
+                const absP = existsSync(absFromRoot) ? absFromRoot : absFromScope;
+                const st = statSync(absP);
+                if (!st.isFile()) continue;
+                counted++;
+                const sizeLabel = formatBytes(st.size);
+                const relFromScope = relative(resolved.scope, absP).replace(/\\/g, "/");
+                const setHint = (hint: string) => {
+                  hintByPath.set(rawP, hint);
+                  if (relFromScope && !relFromScope.startsWith("..")) hintByPath.set(relFromScope, hint);
+                };
+                if (st.size <= 512 * 1024) {
+                  const buf = readFileSync(absP);
+                  let isBin = false;
+                  const probeLen = Math.min(buf.length, 1024);
+                  for (let i = 0; i < probeLen; i++) {
+                    if (buf[i] === 0) { isBin = true; break; }
+                  }
+                  if (!isBin) {
+                    let nl = 0;
+                    for (let i = 0; i < buf.length; i++) if (buf[i] === 10) nl++;
+                    const lineCount = buf.length === 0 ? 0 : (buf[buf.length - 1] === 10 ? nl : nl + 1);
+                    setHint(`(${lineCount}L · ${sizeLabel})`);
+                    continue;
+                  }
+                }
+                setHint(`(${sizeLabel})`);
+              } catch {}
+            }
+            if (hintByPath.size > 0) {
+              text = text
+                .split("\n")
+                .map(line => {
+                  const trimmed = line.trim();
+                  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("Filter:") || trimmed.startsWith("…")) return line;
+                  const pathToken = line.split(/\s{2,}/, 1)[0]?.trim() ?? "";
+                  const hint = hintByPath.get(pathToken);
+                  return hint && !line.includes(hint) ? `${line}  ${hint}` : line;
+                })
+                .join("\n");
+            }
+          }
           let softLimitNote = "";
           if (request.maxEntries !== undefined && rawEntriesAll.length > request.maxEntries) {
             complete = false;
@@ -229,7 +285,27 @@ export function registerFindTool(
             }
             : output.structured;
           const pulsePrefix = pulseCandidate ? `${pulseCandidate.info.text}\n` : "";
-          const response = withToolCallNormalizations(nativeToolResult(`${pulsePrefix}${text}${renderPatternOutcomes(output.structured)}${softLimitNote}${interpretation}${escalationText}${hubCueText}`, structuredForDetails, harnessEnvelope({
+          let conventionSuffix = "";
+          if (!inCodemode && !options.callNative && rawEntriesAll.length > 0 && rawEntriesAll.length <= 40) {
+            try {
+              const sid = resolveSeenSessionId(ctx);
+              const touchedDirs = new Set<string>();
+              const blocks: string[] = [];
+              for (const ent of rawEntriesAll) {
+                const rawP = typeof ent === "string" ? ent : String(ent?.path ?? "");
+                if (!rawP) continue;
+                const absP = resolve(resolved.scope, rawP);
+                const dirKey = existsSync(absP) ? absP : resolved.scope;
+                if (touchedDirs.has(dirKey)) continue;
+                touchedDirs.add(dirKey);
+                const primed = primeSubfolderConventions({ sessionId: sid, cwd: effectiveCwd, targetPath: absP, projectRoot: root });
+                if (primed?.text) blocks.push(primed.text);
+                if (blocks.length >= 2) break;
+              }
+              if (blocks.length > 0) conventionSuffix = `\n\n${blocks.join("\n\n")}`;
+            } catch {}
+          }
+          const response = withToolCallNormalizations(nativeToolResult(`${pulsePrefix}${text}${renderPatternOutcomes(output.structured)}${softLimitNote}${interpretation}${escalationText}${hubCueText}${conventionSuffix}`, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
             summary: complete ? "Path discovery completed." : "Path discovery returned an honest partial result.",
             next_actions: [], artifacts: [], diagnostics: [...(output.structured.diagnostics ?? []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],

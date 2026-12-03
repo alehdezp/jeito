@@ -236,8 +236,14 @@ export function registerGrepTool(
           const firstPath = Array.isArray(resolvedPaths) ? resolvedPaths[0] : resolvedPaths;
           const rootSeed = firstPath ?? normalizedRequest.targetFile ?? effectiveCwd;
           const detectedRoot = detectProjectRoot(rootSeed).root;
-          root = isUnsafePreparationRoot(detectedRoot) && !isUnsafePreparationRoot(rootSeed)
-            ? rootSeed
+          const rootSeedDir = (() => {
+            try {
+              if (existsSync(rootSeed) && statSync(rootSeed).isFile()) return dirname(rootSeed);
+            } catch {}
+            return rootSeed;
+          })();
+          root = isUnsafePreparationRoot(detectedRoot) && !isUnsafePreparationRoot(rootSeedDir)
+            ? rootSeedDir
             : detectedRoot;
           const canonicalRoot = canonicalProjectPath(root);
           const canonicalEffectiveCwd = canonicalProjectPath(effectiveCwd);
@@ -734,6 +740,34 @@ export function registerGrepTool(
             timeoutMs: 25_000,
             signal,
           });
+          // When syntax:"auto" ran as regex with 0 matches and pi-nav ALREADY proved literalHintCount > 0 (e.g. "res.content[0]"),
+          // return the literal matches directly in this same call instead of throwing them away!
+          if (
+            route === "matches"
+            && !continuation
+            && !explicitLiteralOrRegexParam
+            && Number(output.structured.completeness?.returned ?? 0) === 0
+            && Number(output.structured.data?.literalHintCount ?? 0) > 0
+          ) {
+            const autoLitArgs = { ...nativeArgs, syntax: "literal" };
+            try {
+              const litOut = await callWithinDeadline({
+                root,
+                operation: "pi_nav_search",
+                args: autoLitArgs,
+                timeoutMs: Math.min(12_000, remainingBudget()),
+                signal,
+              });
+              if (litOut && Number(litOut.structured.completeness?.returned ?? 0) > 0) {
+                output = {
+                  ...litOut,
+                  text: litOut.text.replace(/^Resolved:\s*literal\b/m, "Resolved: auto→literal (0 regex matches)"),
+                };
+                nativeArgs = autoLitArgs;
+                resolvedSyntax = "literal";
+              }
+            } catch {}
+          }
           if (
             route === "matches"
             && !continuation
@@ -939,6 +973,23 @@ export function registerGrepTool(
             && (completeness.complete !== false || binaryOnlySkipped)
             && !Boolean(coverage?.more)
             && !output.structured.data?.cursor;
+          if (binaryOnlySkipped) {
+            authorityText = authorityText
+              .split("\n")
+              .filter(line => {
+                if (/^Exceptional:\s+/.test(line) && COMPILED_BINARY_ARTIFACT_RE.test(line)) return false;
+                if (/^Partial coverage; scoped absence not established\.$/.test(line.trim())) return false;
+                return true;
+              })
+              .map(line => {
+                if (/^Coverage:\s+partial\b/.test(line)) return line.replace(/^Coverage:\s+partial\b/, "Coverage: complete");
+                if (/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?)\s+·\s+(.*)$/.test(line) && COMPILED_BINARY_ARTIFACT_RE.test(line)) {
+                  return line.replace(/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?).*$/, "Target: $1 · Searched · $2");
+                }
+                return line;
+              })
+              .join("\n");
+          }
           let baseText = "";
           if (
             route === "ranked"
@@ -3179,7 +3230,7 @@ function stripWebCacheFromMatchesOutput(output: NativeOutput, sourceRoot: string
   };
 }
 
-const COMPILED_BINARY_ARTIFACT_RE = /(?:^|\/)native\/pi-nav\/bin\/|\.(?:node|dylib|so|wasm|dll|exe|o|a|rlib|pyc|pyo|class|jar)$/i;
+const COMPILED_BINARY_ARTIFACT_RE = /(?:^|\/)(?:native\/pi-nav\/bin\/|\.runtime\/|bin\/(?:aarch64|x86_64|arm64|darwin|linux|win32)[^/]*\/)|\.(?:node|dylib|so|wasm|dll|exe|o|a|rlib|pyc|pyo|class|jar)$/i;
 
 function onlyCompiledBinaryArtifactsSkipped(nativeData: Record<string, unknown> | undefined): boolean {
   if (!nativeData) return false;
@@ -3187,20 +3238,23 @@ function onlyCompiledBinaryArtifactsSkipped(nativeData: Record<string, unknown> 
   if (coverage?.more || nativeData.cursor) return false;
   if (Number(coverage?.omittedExceptions ?? 0) > 0) return false;
   const exceptional = Array.isArray(nativeData.exceptional) ? nativeData.exceptional : [];
-  if (exceptional.length === 0) return false;
-  const allBinaries = exceptional.every((item: any) => {
-    const p = String(item?.path ?? "").replace(/\\/g, "/");
-    return Boolean(p && COMPILED_BINARY_ARTIFACT_RE.test(p));
-  });
-  if (!allBinaries) return false;
   const targets = Array.isArray(nativeData.targets) ? nativeData.targets : [];
+  const reasonItems: Array<{ path: string; reason: string }> = [];
+  for (const item of exceptional as any[]) {
+    const p = String(item?.path ?? "").replace(/\\/g, "/");
+    const r = String(item?.reason ?? "oversized");
+    if (p) reasonItems.push({ path: p, reason: r });
+  }
   for (const row of targets) {
     const reasons = Array.isArray((row as any)?.reasons) ? (row as any).reasons.map(String) : [];
-    if (reasons.some((r: string) => !/(?:^|:\s*)(?:oversized|binary(?:_nul)?|invalid_utf8)\b/i.test(r))) {
-      return false;
+    for (const rawReason of reasons) {
+      const m = /^(.+?):\s*(oversized|binary(?:_nul)?|invalid_utf8)\b/i.exec(rawReason.trim());
+      if (!m) return false;
+      reasonItems.push({ path: m[1]!.replace(/\\/g, "/"), reason: m[2]! });
     }
   }
-  return true;
+  if (reasonItems.length === 0) return false;
+  return reasonItems.every(item => COMPILED_BINARY_ARTIFACT_RE.test(item.path));
 }
 
 const AST_SCOPE_HEADER_RE = /^(\s*)\[(\d+)\.\.(\d+)\]:\s*(function|class|interface|type|enum|const|let|var|variable|method)\s+(.+)$/;

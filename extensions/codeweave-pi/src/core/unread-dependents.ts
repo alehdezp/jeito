@@ -12,6 +12,7 @@ import {
 import { canonicalExistingPath, canonicalMutationPath } from "./path-resolve.ts";
 import { detectProjectRoot } from "./project-root.ts";
 import { getSessionSeenLedger, resolveSeenSessionId } from "./session-seen-ledger.ts";
+import { snapshots } from "./snapshot-store.ts";
 import { normalizeToLF, stripBom } from "./text-normalize.ts";
 
 const MAX_TRACKED_SESSIONS = 32;
@@ -317,6 +318,7 @@ export function buildPostEditTelemetry(event: any, ctx: any): PostEditTelemetryR
     if (mutatedSet.has(candidateCanonical)) return;
     if (isTestLikePath(displayRel) || isTestLikePath(candidateCanonical)) return;
     if (seenLedger.has(candidateCanonical)) return;
+    if (snapshots.head(candidateCanonical)) return;
     if (state.touchedFiles.has(candidateCanonical)) return;
     if (unreadSet.has(displayRel)) return;
     unreadSet.add(displayRel);

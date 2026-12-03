@@ -474,10 +474,21 @@ export function registerEditTool(
         committedShadowCwd = committed.entry.cwd;
         result = committed.result;
       } else {
-        result = await applyPatch({
-          cwd: effectiveCwd, patch: params.input, signal, sessionId,
-          recoverAuthority,
-        });
+        try {
+          result = await applyPatch({
+            cwd: effectiveCwd, patch: params.input, signal, sessionId,
+            recoverAuthority,
+          });
+        } catch (error) {
+          if (signal?.aborted && error instanceof Error && error.name === "AbortError") throw error;
+          const msg = error instanceof Error ? error.message : String(error);
+          return {
+            content: [{ type: "text" as const, text: msg }],
+            details: { status: "error", files: [], refreshPaths: [] },
+            structuredContent: structuredEditError(msg, msg),
+            isError: true,
+          };
+        }
       }
       const appliedCwd = params.cwd !== undefined ? effectiveCwd : (committedShadowCwd ?? effectiveCwd);
       const landedFiles = result.details.files.filter(file => file.effect === "landed");

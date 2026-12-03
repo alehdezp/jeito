@@ -10,6 +10,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { detectProjectRoot } from "./project-root.ts";
 import { isSecretWorkspacePath } from "./redaction.ts";
 import { snapshots } from "./snapshot-store.ts";
+import { getSessionSeenLedger } from "./session-seen-ledger.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 
 const CONVENTION_FILENAMES = [
@@ -206,6 +207,12 @@ export function primeSubfolderConventions(params: {
 
   for (const canonDoc of candidatePaths.slice(0, MAX_DOCS_PER_TOUCH)) {
     try {
+      // Dedupe against this session's seen ledger (populated on every single/batch read + SnapshotStore authority)
+      // so a convention file (e.g. VOICE.md) already read in this session is NEVER re-emitted, while keeping sessions isolated!
+      if (getSessionSeenLedger(sessionId).has(canonDoc)) {
+        sessionSeen.add(canonDoc);
+        continue;
+      }
       const rawBuf = readFileSync(canonDoc);
       if (rawBuf.length === 0 || rawBuf.length > MAX_CONVENTION_FILE_BYTES || isBinaryBuffer(rawBuf)) {
         sessionSeen.add(canonDoc);

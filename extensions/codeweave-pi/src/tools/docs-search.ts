@@ -23,6 +23,8 @@ import { DOCS_SEARCH_OUTPUT_SCHEMA, structuredDocsSearchError, structuredDocsSea
 import { normalizeDocsSearchArgs } from "../core/intent-normalizer.ts";
 import { buildDocsClaimsLedger, formatDocsClaimsLedger } from "../core/docs-claims-view.ts";
 import { DOCS_NOISE_DIR_NAMES, extractDocFrontmatterSummary, extractDocStatusMetadata, isIndexableDocPath, type DocFrontmatterSummary } from "../core/docs-primitives.ts";
+import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 
 function normalizeDocsSearchWithExtras(raw: unknown): unknown {
@@ -57,7 +59,7 @@ export const docsSearchParams = S.object({
   glob: S.string("Optional file pattern like docs/**/*.{md,mdx,txt} or negative exclusion like !catalog/** — a post-filter."),
   scope: S.string("Which project's docs to search. Defaults to the project you're in; in a monorepo each extension owns its own docs."),
   cwd: S.string("Optional working directory (alias for scope, or base for relative scope/path)."),
-  includeWebCache: S.boolean("Include session-cached .cache/web/ research pages (default true when .cache/web exists and scope does not restrict to another subfolder)."),
+  includeWebCache: S.boolean("Include session-cached .cache/web/ research pages (default false for local workspace queries; set true or scope: '.cache/web' to search cached web pages)."),
   page: S.number("Which page, 1-based; the result says when a next page exists."),
   limit: S.number("Results per page, 1-50, default 20."),
   view: S.string("Optional view mode: 'default' (ranked section hits) or 'claims' (structured Claims Ledger grouping active normative claims, superseded/historical claims, untrusted web claims, and cross-doc conflicts)."),
@@ -220,7 +222,7 @@ export function registerDocsSearchTool(
         ? params.includeWebCache
         : explicitWebCache
           || (Boolean(exactPath) && isWebCacheDocPath(exactPath))
-          || (!scopePrefix && !exactPath);
+          || (Boolean(globPath) && globPath.includes(".cache/web"));
       let searched: any;
       try {
         const baseSearchOpts = {
@@ -312,6 +314,18 @@ export function registerDocsSearchTool(
         matchedItems: items,
         queries: batchQueries,
       });
+      // When literal absence is proved across all in-scope docs AND every returned hit is a weak semantic lead (0 answer-bearing),
+      // clear weak-lead noise so negative proofs return clean 0 hits instead of 15 irrelevant docs + bogus conflicts!
+      const answerBearingCount = Number(searched.answerability?.answer_bearing_count ?? 0);
+      const allWeakLeads = items.length > 0 && answerBearingCount === 0 && items.every((it: any) => it.answerability?.status === "weak_lead");
+      if (vaultAnalysis.corpus.exhaustiveLiteralZero && allWeakLeads) {
+        items.length = 0;
+        rows.length = 0;
+        vaultAnalysis.closureItems.length = 0;
+        vaultAnalysis.corpus.matchedDocs = 0;
+        vaultAnalysis.citedPathsMissing.length = 0;
+        vaultAnalysis.citedPathsChecked = 0;
+      }
       for (const closureItem of vaultAnalysis.closureItems) {
         items.push(closureItem);
       }
@@ -473,11 +487,16 @@ export function registerDocsSearchTool(
         const deferred = items.filter((item: any) => item.frontmatter?.status === "deferred").length;
         const budgetOmitted = items.filter((item: any) => item.frontmatter?.status === "omitted").length;
         const snippetsOmitted = initialSnippetCount - items.filter((item: any) => item.snippet).length;
+        const totalCoverageDenom = Math.max(filtered.length, items.length);
+        const closureCount = vaultAnalysis.closureItems.length;
+        const nonDocSummary = vaultAnalysis.corpus.nonDocFilesInScope.total > 0
+          ? ` · nonDocFiles=${vaultAnalysis.corpus.nonDocFilesInScope.total}`
+          : "";
         return [
           `Docs search: ${queryLabel(query)} · ${modeLine}`,
+          `Coverage: ${items.length}/${totalCoverageDenom}${closureCount > 0 ? ` (+${closureCount} closure)` : ""} · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""} · privacy=${searched.privacy ?? "unknown"} · ${latency}`,
+          `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${nonDocSummary}${vaultAnalysis.citedPathsMissing.length > 0 ? ` · missing cited paths: ${vaultAnalysis.citedPathsMissing.length}/${vaultAnalysis.citedPathsChecked}` : ""}${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count}` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}`,
           closureHeaderLine,
-          `Coverage: ${items.length}/${filtered.length} (candidates=${searched.candidate_window?.returned ?? searched.results?.length ?? 0}/${searched.candidate_window?.limit ?? 40}${searched.candidate_window?.saturated ? " lower-bound" : ""}) · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""} · privacy=${searched.privacy ?? "unknown"} · ${latency}`,
-          `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${vaultAnalysis.corpus.nonDocFilesInScope.total > 0 ? ` · nonDocFiles=${vaultAnalysis.corpus.nonDocFilesInScope.total}${vaultAnalysis.corpus.nonDocFilesInScope.examples.length > 0 ? ` (${vaultAnalysis.corpus.nonDocFilesInScope.examples.slice(0, 3).join(", ")})` : ""}` : " · non-doc configs: 0"} · missing cited paths: ${vaultAnalysis.citedPathsMissing.length}/${vaultAnalysis.citedPathsChecked} checked${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count} (${vaultAnalysis.corpus.hiddenDocsSkipped.examples.slice(0, 3).join(", ")})` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}`,
           ...(vaultAnalysis.citedPathsMissing.length > 0 ? [`[CITED_PATHS_MISSING] ${vaultAnalysis.citedPathsMissing.slice(0, 5).join(", ")}${vaultAnalysis.citedPathsMissing.length > 5 ? ` (+${vaultAnalysis.citedPathsMissing.length - 5} more)` : ""}`] : []),
           ...(semantic.status === "ready" ? [`Answerability: ${searched.answerability?.answer_bearing_count ?? 0} answer-bearing · ${searched.answerability?.weak_lead_count ?? 0} weak lead(s)${searched.answerability?.status === "weak_leads_only" ? " · weak leads only" : ""}`] : []),
           ...(semantic.status === "ready" && page < totalPages ? [`Has more answer-bearing on next page: ${hasMoreAnswerable ? "yes" : "no"}`] : []),
@@ -511,11 +530,11 @@ export function registerDocsSearchTool(
       if (claimsLedger) {
         const footer = `\n\n${modeLine} · returned=${rows.length} · page ${page}/${totalPages}`;
         const tiers = [
-          { maxConflicts: claimsLedger.conflicts.length, maxActive: 12, maxSuperseded: 8, maxWeb: 8, maxClaimChars: 260 },
-          { maxConflicts: 8, maxActive: 8, maxSuperseded: 4, maxWeb: 4, maxClaimChars: 180 },
-          { maxConflicts: 4, maxActive: 5, maxSuperseded: 2, maxWeb: 2, maxClaimChars: 120 },
-          { maxConflicts: 2, maxActive: 3, maxSuperseded: 0, maxWeb: 0, maxClaimChars: 90 },
-          { maxConflicts: 1, maxActive: 1, maxSuperseded: 0, maxWeb: 0, maxClaimChars: 60 },
+          { maxConflicts: claimsLedger.conflicts.length, maxActive: 12, maxSuperseded: 8, maxWeb: 8, maxClaimChars: 260, closureHeader: closureHeaderLine },
+          { maxConflicts: 8, maxActive: 8, maxSuperseded: 4, maxWeb: 4, maxClaimChars: 180, closureHeader: closureHeaderLine },
+          { maxConflicts: 4, maxActive: 5, maxSuperseded: 2, maxWeb: 2, maxClaimChars: 120, closureHeader: closureHeaderLine },
+          { maxConflicts: 2, maxActive: 3, maxSuperseded: 0, maxWeb: 0, maxClaimChars: 90, closureHeader: closureHeaderLine },
+          { maxConflicts: 1, maxActive: 1, maxSuperseded: 0, maxWeb: 0, maxClaimChars: 60, closureHeader: closureHeaderLine },
         ];
         let fittedClaims = `${formatDocsClaimsLedger(claimsLedger, tiers[0])}${footer}`;
         for (const tier of tiers) {
@@ -527,6 +546,23 @@ export function registerDocsSearchTool(
           fittedClaims = `${fittedClaims.slice(0, maxChars)}\n…[claims ledger truncated for reply budget]`;
         }
         text = fittedClaims;
+      }
+      if (!inCodemode && items.length > 0) {
+        try {
+          const sid = resolveSeenSessionId(ctx);
+          const blocks: string[] = [];
+          for (const it of items.slice(0, 6)) {
+            const p = String(it?.path ?? "");
+            if (!p) continue;
+            const primed = primeSubfolderConventions({ sessionId: sid, cwd: canonicalCwd, targetPath: p, projectRoot: root });
+            if (primed?.text) blocks.push(primed.text);
+            if (blocks.length >= 2) break;
+          }
+          if (blocks.length > 0) {
+            const candidate = `${text}\n\n${blocks.join("\n\n")}`;
+            if (replyFits(candidate, replyMaxTokens)) text = candidate;
+          }
+        } catch {}
       }
       const weakPageOnly = items.length > 0 && items.every((item: any) => item.answerability?.status === "weak_lead");
       const envelopeStatus = status === "unavailable" || weakPageOnly || Number(omissions.count ?? 0) > 0 ? "warning" : "success";
@@ -550,7 +586,7 @@ export function registerDocsSearchTool(
         status: envelopeStatus,
         summary: rows.length ? weakPageOnly ? `Returned ${rows.length} current weak document section lead(s); no answer-bearing match is claimed.` : `Returned ${rows.length} current document section lead(s).` : "No current document section leads matched.",
         details: {
-          search: { ...searched, results: rows.map((row: any, index: number) => items[index].snippet ? row : { ...row, project_navigation: { ...row.project_navigation, qmd: { ...row.project_navigation?.qmd, snippet: "" } } }) },
+          search: { ...searched, results: rows.map((row: any, index: number) => items[index]?.snippet ? row : { ...row, project_navigation: { ...row.project_navigation, qmd: { ...row.project_navigation?.qmd, snippet: "" } } }) },
           presentation: {
             ...request,
             phase: "complete",
@@ -1223,19 +1259,21 @@ function analyzeDocsCorpusAndClosure(params: {
     }
   }
 
-  // Exhaustive literal zero proof when 0 hits matched
+  // Exhaustive literal zero proof computed on literal presence across ALL in-scope docs BEFORE weak semantic leads mask absence!
   let exhaustiveLiteralZero = false;
-  if (params.matchedItems.length === 0 && closureItems.length === 0 && !walkCapped) {
+  if (!walkCapped) {
     const needles = params.queries.map(q => q.trim().toLowerCase()).filter(Boolean);
-    let anyLiteralMatch = false;
-    for (const node of nodes.values()) {
-      const hay = node.text.toLowerCase();
-      if (needles.some(n => hay.includes(n))) {
-        anyLiteralMatch = true;
-        break;
+    if (needles.length > 0) {
+      let anyLiteralMatch = false;
+      for (const node of nodes.values()) {
+        const hay = node.text.toLowerCase();
+        if (needles.some(n => hay.includes(n))) {
+          anyLiteralMatch = true;
+          break;
+        }
       }
+      exhaustiveLiteralZero = !anyLiteralMatch;
     }
-    exhaustiveLiteralZero = !anyLiteralMatch;
   }
 
   const matchedDocs = new Set([
@@ -1277,10 +1315,33 @@ function analyzeDocsCorpusAndClosure(params: {
     }
     if (!docText) continue;
     const hitDir = dirname(hitAbs);
+    // Resolve nearest package root (package.json / Cargo.toml / pyproject.toml / go.mod) AND parent of docs/ for monorepo relative citations
+    const packageAncestors: string[] = [];
+    let walkDir = hitDir;
+    for (let hop = 0; hop < 8; hop++) {
+      const relToRoot = relative(projectRootForCitations, walkDir);
+      if (relToRoot.startsWith("..") || isAbsolute(relToRoot)) break;
+      if (
+        existsSync(join(walkDir, "package.json"))
+        || existsSync(join(walkDir, "Cargo.toml"))
+        || existsSync(join(walkDir, "pyproject.toml"))
+        || existsSync(join(walkDir, "go.mod"))
+      ) {
+        packageAncestors.push(walkDir);
+        break;
+      }
+      if (basename(walkDir).toLowerCase() === "docs" && dirname(walkDir) !== walkDir) {
+        packageAncestors.push(dirname(walkDir));
+      }
+      const parent = dirname(walkDir);
+      if (parent === walkDir) break;
+      walkDir = parent;
+    }
     const allowedCitationRoots = [...new Set([
       params.canonicalCwd,
       params.canonicalDocsRoot,
       projectRootForCitations,
+      ...packageAncestors,
     ].map(r => {
       try { return realpathSync(r); } catch { return resolve(r); }
     }))];
@@ -1290,13 +1351,15 @@ function analyzeDocsCorpusAndClosure(params: {
     });
     for (const cited of extractCitedWorkspacePaths(docText)) {
       if (checksPerformed >= MAX_CITED_CHECKS) break;
+      if (cited.startsWith("~/") || cited.startsWith(".pi/")) continue;
       if (seenMissing.has(cited)) continue;
       checksPerformed++;
       const candidates = [
+        resolve(hitDir, cited),
+        ...packageAncestors.map(anc => resolve(anc, cited)),
         resolve(params.canonicalCwd, cited),
         resolve(params.canonicalDocsRoot, cited),
         resolve(projectRootForCitations, cited),
-        resolve(hitDir, cited),
       ];
       if (!candidates.some(p => {
         try {

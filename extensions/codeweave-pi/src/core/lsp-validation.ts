@@ -414,7 +414,13 @@ function renderLspResults(files: LspFileResult[], provenanceFooter?: string): st
   const rows = ["LSP validation:"];
   for (const file of files) {
     rows.push(`${file.status === "diagnostics" ? "Diagnostics" : file.status[0]!.toUpperCase() + file.status.slice(1)}: ${file.path}${file.note ? ` — ${file.note}` : ""}`);
-    for (const diagnostic of file.diagnostics) rows.push(`  severity ${diagnostic.severity ?? "?"}: ${diagnostic.message ?? "diagnostic"}`);
+    for (const diagnostic of file.diagnostics) {
+      const start = (diagnostic.range as { start?: { line?: unknown; character?: unknown } } | undefined)?.start;
+      const loc = start && Number.isSafeInteger(start.line)
+        ? ` at ${Number(start.line) + 1}:${Number.isSafeInteger(start.character) ? Number(start.character) + 1 : 1}`
+        : "";
+      rows.push(`  severity ${diagnostic.severity ?? "?"}${loc}: ${diagnostic.message ?? "diagnostic"}`);
+    }
   }
   if (files.some(file => file.status === "unconfirmed")) rows.push("Retry guidance: do not rerun the unchanged validation. Change the diagnostic hypothesis, server/setup state, scope, or input; otherwise retain the result as unconfirmed and use a distinct owning check.");
   if (provenanceFooter) rows.push(provenanceFooter);

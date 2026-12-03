@@ -1920,7 +1920,12 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
           return { shortCircuit: true, url: canonicalUrl, format: ext === ".cts" ? "commonjs" : "module" };
         }
         if (canonicalUrl !== specifier) {
-          return nextResolve(canonicalUrl, context);
+          const nextRes = nextResolve(canonicalUrl, context);
+          return nextRes && typeof nextRes === "object" ? { ...nextRes, url: canonicalUrl } : nextRes;
+        }
+        if (!isNodeModulesPath(fp)) {
+          const nextRes = nextResolve(specifier, context);
+          return nextRes && typeof nextRes === "object" ? { ...nextRes, url: canonicalUrl } : nextRes;
         }
       }
 
@@ -2849,6 +2854,116 @@ export class V8ReplEngine {
         return async (...args: unknown[]) => {
           let payloadArgs: unknown[] = args;
           if (prop === "race") {
+            // Native V8 async closures mode: verify.race([() => fnA(), () => fnB()], opts?)
+            // or verify.race({ actors: [() => fnA(), () => fnB()], setup?, invariant?, schedules?, seed?, stallThresholdMs? })
+            const a0 = args[0];
+            const a1 = args[1];
+            const closureActors: Array<(...fnArgs: unknown[]) => unknown> | null =
+              Array.isArray(a0) && a0.length > 0 && a0.every((f) => typeof f === "function")
+                ? (a0 as Array<(...fnArgs: unknown[]) => unknown>)
+                : (a0 && typeof a0 === "object" && !Array.isArray(a0)
+                  && Array.isArray((a0 as Record<string, unknown>).actors)
+                  && ((a0 as Record<string, unknown>).actors as unknown[]).length > 0
+                  && ((a0 as Record<string, unknown>).actors as unknown[]).every((f) => typeof f === "function"))
+                  ? ((a0 as Record<string, unknown>).actors as Array<(...fnArgs: unknown[]) => unknown>)
+                  : null;
+            if (closureActors) {
+              const raceOpts = (Array.isArray(a0) ? (a1 && typeof a1 === "object" ? a1 : {}) : a0) as Record<string, unknown>;
+              const schedules = Math.max(1, Math.min(64, Math.floor(Number(raceOpts.schedules ?? 8) || 8)));
+              const baseSeed = Number.isFinite(Number(raceOpts.seed)) ? (Number(raceOpts.seed) >>> 0) : 0x517cc1b7;
+              const stallThresholdMs = Math.max(10, Number(raceOpts.stallThresholdMs ?? 100) || 100);
+              const setupFn = typeof raceOpts.setup === "function" ? (raceOpts.setup as (ctx: any) => any) : undefined;
+              const invariantFn = typeof raceOpts.invariant === "function" ? (raceOpts.invariant as (ctx: any, results: any[]) => any) : undefined;
+              const makeRng = (seedVal: number) => {
+                let s = seedVal >>> 0;
+                return () => {
+                  s = (s + 0x6d2b79f5) >>> 0;
+                  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+                  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+                };
+              };
+              const violations: Array<{ scheduleIndex: number; seed: string; kind: string; error: string }> = [];
+              let failingSeed: string | undefined;
+              let maxStallMs = 0;
+              let lastResults: Array<{ actorIndex: number; ok: boolean; value?: unknown; error?: string }> = [];
+              for (let sIdx = 0; sIdx < schedules; sIdx++) {
+                const seedNum = (baseSeed + Math.imul(sIdx + 1, 2654435761)) >>> 0;
+                const seedHex = `0x${seedNum.toString(16).padStart(8, "0")}`;
+                const rng = makeRng(seedNum);
+                const order = closureActors.map((_, idx) => idx);
+                for (let i = order.length - 1; i > 0; i--) {
+                  const j = Math.floor(rng() * (i + 1));
+                  const tmp = order[i]!;
+                  order[i] = order[j]!;
+                  order[j] = tmp;
+                }
+                let state: unknown;
+                try {
+                  if (setupFn) state = await setupFn({ scheduleIndex: sIdx, seed: seedHex });
+                } catch (err) {
+                  if (!failingSeed) failingSeed = seedHex;
+                  violations.push({ scheduleIndex: sIdx, seed: seedHex, kind: "setup_error", error: err instanceof Error ? err.message : String(err) });
+                  continue;
+                }
+                const tStart = performance.now();
+                const settled = await Promise.all(order.map(async (actorIndex) => {
+                  const yieldMode = Math.floor(rng() * 4);
+                  if (yieldMode === 1) await Promise.resolve();
+                  else if (yieldMode === 2) await new Promise<void>((r) => setImmediate(r));
+                  else if (yieldMode === 3) await new Promise<void>((r) => setTimeout(r, Math.floor(rng() * 4)));
+                  const fn = closureActors[actorIndex]!;
+                  const aStart = performance.now();
+                  try {
+                    const val = await fn({ actorIndex, scheduleIndex: sIdx, seed: seedHex, state });
+                    const elapsed = performance.now() - aStart;
+                    if (elapsed > maxStallMs) maxStallMs = elapsed;
+                    return { actorIndex, ok: true, value: val };
+                  } catch (err) {
+                    const elapsed = performance.now() - aStart;
+                    if (elapsed > maxStallMs) maxStallMs = elapsed;
+                    return { actorIndex, ok: false, error: err instanceof Error ? err.message : String(err) };
+                  }
+                }));
+                const schedElapsed = performance.now() - tStart;
+                if (schedElapsed > maxStallMs) maxStallMs = schedElapsed;
+                settled.sort((x, y) => x.actorIndex - y.actorIndex);
+                lastResults = settled;
+                const actorErr = settled.find((r) => !r.ok);
+                if (actorErr && !invariantFn) {
+                  if (!failingSeed) failingSeed = seedHex;
+                  violations.push({ scheduleIndex: sIdx, seed: seedHex, kind: "actor_error", error: actorErr.error || "actor threw" });
+                }
+                if (invariantFn) {
+                  try {
+                    const verdict = await invariantFn(state, settled);
+                    if (verdict === false) {
+                      if (!failingSeed) failingSeed = seedHex;
+                      violations.push({ scheduleIndex: sIdx, seed: seedHex, kind: "invariant_failed", error: "invariant() returned false" });
+                    }
+                  } catch (err) {
+                    if (!failingSeed) failingSeed = seedHex;
+                    violations.push({ scheduleIndex: sIdx, seed: seedHex, kind: "invariant_threw", error: err instanceof Error ? err.message : String(err) });
+                  }
+                }
+              }
+              const ok = violations.length === 0;
+              return {
+                ok,
+                mode: "v8-closures",
+                schedule: {
+                  ok,
+                  actors: closureActors.length,
+                  schedulesRun: schedules,
+                  stallThresholdMs,
+                  maxStallMs: Number(maxStallMs.toFixed(2)),
+                  ...(failingSeed ? { failingSeed } : {}),
+                  reproducible: !ok,
+                  violations,
+                },
+                results: lastResults,
+              };
+            }
             payloadArgs = args.map((arg, idx) => {
               if (idx === 0 && typeof arg === "function") {
                 return { fn: Function.prototype.toString.call(arg) };
@@ -2867,9 +2982,91 @@ export class V8ReplEngine {
         };
       },
     });
-    globals.tx = new Proxy({}, {
+    const collectTxPlan = async (spec: unknown, extraOpts: Record<string, unknown> = {}) => {
+      if (typeof spec === "function") {
+        const ops: Array<Record<string, unknown>> = [];
+        const recorder = {
+          async read(p: string) { return await invokeHostTool("read", { path: p }); },
+          async edit(arg: unknown) { ops.push({ kind: "edit", arg }); return { ok: true, virtual: true }; },
+          async write(path: string, content: string, overwrite = true) { ops.push({ kind: "write", path, content, overwrite }); return { ok: true, virtual: true }; },
+        };
+        await (spec as (s: typeof recorder) => unknown)(recorder);
+        return { ops, ...extraOpts };
+      }
+      if (typeof spec === "string") return { input: spec, patch: spec, ...extraOpts };
+      return spec && typeof spec === "object" ? { ...(spec as Record<string, unknown>), ...extraOpts } : { ...extraOpts };
+    };
+    const txTransaction = async (fn: (t: any) => unknown) => {
+      const b = (await invokeHostTool("tx.begin", [{}])) as any;
+      if (!b || b.ok === false || !b.txId) throw new Error(b?.error || "tx.begin failed");
+      const txId = b.txId;
+      const cap = async (p: string) => {
+        const c = (await invokeHostTool("tx.capture", [{ txId, path: p }])) as any;
+        if (c && c.ok === false) throw new Error(c.error || "tx.capture failed");
+      };
+      const rec = async (p: string) => {
+        const r = (await invokeHostTool("tx.capture", [{ txId, path: p, phase: "after" }])) as any;
+        if (r && r.ok === false) throw new Error(r.error || "tx.capture(after) failed");
+      };
+      const t = {
+        async read(p: string) { return await invokeHostTool("read", { path: p }); },
+        async edit(arg: unknown) {
+          let payload: any;
+          if (typeof arg === "string") payload = { input: arg };
+          else if (arg && typeof arg === "object") {
+            const n = (await invokeHostTool("tx.normalizeEdit", [arg])) as any;
+            if (!n || n.ok === false || !n.normalized || typeof n.normalized.input !== "string") {
+              throw new Error(n?.error || "tx.edit failed to normalize edit");
+            }
+            payload = n.normalized;
+          } else throw new Error("tx.edit expects a patch string or structured edit object");
+          const paths: string[] = [];
+          const seen = new Set<string>();
+          for (const m of String(payload.input).matchAll(/^\[([^\]#\r\n]+)#[^\]]+\]/gm)) {
+            if (m[1]) {
+              const p = m[1].trim();
+              if (!seen.has(p)) { seen.add(p); paths.push(p); await cap(p); }
+            }
+          }
+          const res = await invokeHostTool("edit", payload);
+          for (const p of paths) await rec(p);
+          return res;
+        },
+        async write(path: string, content: string, overwrite = true) {
+          await cap(path);
+          const res = await invokeHostTool("write", { path, content, overwrite });
+          await rec(path);
+          return res;
+        },
+      };
+      try {
+        const res = await fn(t);
+        const cm = (await invokeHostTool("tx.commit", [{ txId }])) as any;
+        if (cm && cm.ok === false) throw new Error(cm.error || "tx.commit failed");
+        return res;
+      } catch (err) {
+        try { await invokeHostTool("tx.rollback", [{ txId }]); } catch {}
+        throw err;
+      }
+    };
+    const txBaseFn = (fn: (t: any) => unknown) => txTransaction(fn);
+    globals.tx = new Proxy(txBaseFn, {
       get(_t, prop) {
         if (typeof prop !== "string") return undefined;
+        if (prop === "transaction") return txTransaction;
+        if (prop === "fork") {
+          return async (plansObj: Record<string, unknown>, opts: Record<string, unknown> = {}) => {
+            const plans: Record<string, unknown> = {};
+            for (const [name, spec] of Object.entries(plansObj ?? {})) {
+              plans[name] = await collectTxPlan(spec);
+            }
+            return invokeHostTool("tx.fork", [plans, opts]);
+          };
+        }
+        if (prop === "shadow") {
+          return async (fnOrPatch: unknown, opts: Record<string, unknown> = {}) =>
+            invokeHostTool("tx.shadow", [await collectTxPlan(fnOrPatch, opts)]);
+        }
         return async (...args: unknown[]) => invokeHostTool(`tx.${prop}`, args);
       },
     });

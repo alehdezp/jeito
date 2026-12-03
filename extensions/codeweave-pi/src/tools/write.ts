@@ -59,7 +59,19 @@ export function registerWriteTool(pi: ExtensionAPI): void {
         const invalid = boundedInvalidToolCallResult("write", asToolCallValidationError(error, { accepted: ["create: {path:'new/file.ts', content:'complete content'}", "replace: {path:'existing.ts', content:'complete content', overwrite:true}"], received: params }));
         return { ...invalid, structuredContent: structuredWriteError(invalid.content[0].text, validationIssue(invalid)) };
       }
-      const result = await executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal });
+      let result: Awaited<ReturnType<typeof executeWrite>>;
+      try {
+        result = await executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal });
+      } catch (error) {
+        if (signal?.aborted && error instanceof Error && error.name === "AbortError") throw error;
+        const msg = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text" as const, text: msg }],
+          details: { status: "error", files: [], refreshPaths: [] },
+          structuredContent: structuredWriteError(msg, msg),
+          isError: true,
+        };
+      }
       if (result.details.files.some(file => file.effect === "landed")) {
         invalidateCorpusCache(effectiveCwd);
         invalidateEdgesCache(effectiveCwd);

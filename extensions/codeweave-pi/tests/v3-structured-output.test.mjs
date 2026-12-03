@@ -443,7 +443,8 @@ test("lsp_validate and docs_search return valid structuredContent on execution, 
   ]);
   assertMatchesSchema(lspDiag, LSP_VALIDATE_OUTPUT_SCHEMA);
   assertNoPrivateKeys(lspDiag);
-  assert.equal(lspDiag.status, "warning");
+  assert.equal(lspDiag.ok, false);
+  assert.equal(lspDiag.status, "error");
   assert.equal(lspDiag.clean, false);
   assert.equal(lspDiag.checked, 1);
   assert.equal(lspDiag.errors, 1);

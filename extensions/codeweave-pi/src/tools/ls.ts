@@ -17,6 +17,7 @@ import { extractMarkdownOperationalPreview } from "../core/markdown-frontmatter.
 import { canonicalNavigationPath, compileLaneCorpusPolicy } from "../core/navigation-corpus-policy.ts";
 import { markRepoPulseShown, peekRepoPulseForSession } from "../core/frozen-project-map.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
+import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 const LS_SOFT_LIMIT_SYM = Symbol.for("jeito.ls.softLimit.v1");
 export const lsParams = S.object({
@@ -215,7 +216,19 @@ export function registerLsTool(
             }
             : output.structured;
           const pulsePrefix = pulseCandidate ? `${pulseCandidate.info.text}\n` : "";
-          const renderedBody = `${pulsePrefix}${text}${escalationText}`;
+          let conventionSuffix = "";
+          if (!inCodemode && !options.callNative) {
+            try {
+              const primed = primeSubfolderConventions({
+                sessionId: resolveSeenSessionId(ctx),
+                cwd: effectiveCwd,
+                targetPath: resolved.scope,
+                projectRoot: root,
+              });
+              if (primed?.text) conventionSuffix = `\n\n${primed.text}`;
+            } catch {}
+          }
+          const renderedBody = `${pulsePrefix}${text}${escalationText}${conventionSuffix}`;
           const response = withToolCallNormalizations(nativeToolResult(renderedBody, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
             summary: complete ? "Directory shape completed." : (softLimitApplied ? `Directory shape capped to limit=${request.maxEntries} (honest partial result).` : "Directory shape returned an honest partial result."),

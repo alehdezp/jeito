@@ -1,12 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { buildFactualBoundaryInventory } from "../core/boundary-inventory.ts";
 import { queryHumanWhyArcs } from "../core/human-why-arcs.ts";
 import { isTestLikePath } from "../core/edges-footer.ts";
 import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext } from "../core/doc-code-index.ts";
 import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
+import { callPiNav } from "../core/pi-nav-native.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { S } from "../core/schema.ts";
 import {
@@ -100,16 +101,218 @@ function isAutoStateTarget(target: string, cwd: string): boolean {
   if (AUTO_STATE_ENV_VAR_RE.test(trimmed)) {
     return !pathExistsInWorkspace(trimmed, cwd);
   }
-  // Non-file storage/identifier keys (e.g. `persistKey`, `__jeito_ego_state__`) without path separators or extensions
-  if (
-    !/[/\\]/.test(trimmed)
-    && !FILE_EXTENSION_SUFFIX_RE.test(trimmed)
-    && !isGenericStateTarget(trimmed)
-    && !pathExistsInWorkspace(trimmed, cwd)
-  ) {
-    return true;
-  }
   return false;
+}
+
+const SCRIPT_OR_BENCH_PATH_RE = /(?:^|\/)(?:scripts?|bench(?:marks?)?|evals?|fixtures?|examples?)(?:\/|$)/i;
+function isScriptOrBenchPath(p: string): boolean {
+  return SCRIPT_OR_BENCH_PATH_RE.test(p.replace(/\\/g, "/"));
+}
+
+const BARE_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const QUALIFIED_MEMBER_RE = /^([A-Za-z_$][A-Za-z0-9_$]*)\.([A-Za-z_$][A-Za-z0-9_$]*)$/;
+const CODE_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|rs|go|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|vue|svelte)$/i;
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+interface ResolvedRefsTarget {
+  resolved: string;
+  note?: string;
+  ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string }>;
+  notFound?: boolean;
+}
+
+async function resolveFuzzyFilePath(filePart: string, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+  const cleanRel = filePart.replace(/^\.\//, "").replace(/\\/g, "/");
+  if (!cleanRel || cleanRel.startsWith("..") || isAbsolute(cleanRel) || cleanRel.startsWith("~")) return undefined;
+  const base = basename(cleanRel);
+  if (!base || base.length < 2) return undefined;
+  const projectRoot = detectProjectRoot(cwd).root;
+  try {
+    const found = await callPiNav({
+      root: projectRoot,
+      operation: "pi_nav_files",
+      args: { pattern: base, scope: projectRoot, type: "file", visibility: "project", budget: 2_000 },
+      timeoutMs: 1_500,
+      signal,
+    });
+    const rawEntries = Array.isArray(found?.structured?.data?.entries)
+      ? (found.structured.data.entries as Array<string | { path?: string }>)
+      : [];
+    const paths = [...new Set(
+      rawEntries
+        .map(e => (typeof e === "string" ? e : String(e?.path ?? "")))
+        .map(p => p.trim())
+        .filter(Boolean)
+        .map(p => {
+          const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
+          const rel = relative(cwd, abs).replace(/\\/g, "/");
+          return rel && !rel.startsWith("..") ? rel : p.replace(/\\/g, "/");
+        }),
+    )];
+    const suffixMatches = paths.filter(p => p === cleanRel || p.endsWith(`/${cleanRel}`));
+    if (suffixMatches.length === 1) return suffixMatches[0];
+    const nonTestSuffix = suffixMatches.filter(p => !isTestLikePath(p));
+    if (nonTestSuffix.length === 1) return nonTestSuffix[0];
+    if (paths.length === 1) return paths[0];
+  } catch {}
+  return undefined;
+}
+
+async function resolveBareOrFuzzyRefsTarget(
+  rawTarget: string,
+  cwd: string,
+  rawView: string,
+  signal?: AbortSignal,
+): Promise<ResolvedRefsTarget> {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || rawView === "state" || isAutoStateTarget(trimmed, cwd)) {
+    return { resolved: trimmed };
+  }
+  if (pathExistsInWorkspace(trimmed, cwd)) {
+    return { resolved: trimmed };
+  }
+  const parsed = parseTargetSpec(trimmed);
+  // Case 1: file::symbol or file:symbol where file is a short/fuzzy relative name like "patch-apply.ts::applyPatch"
+  if (parsed.symbol && parsed.filePart) {
+    if (pathExistsInWorkspace(parsed.filePart, cwd)) {
+      return { resolved: trimmed };
+    }
+    const fuzzyFile = await resolveFuzzyFilePath(parsed.filePart, cwd, signal);
+    if (fuzzyFile) {
+      const resolved = normalizeGraphTargetSpec(`${fuzzyFile}::${parsed.symbol}`);
+      return { resolved, note: `[FUZZY-RESOLVED: "${trimmed}" → ${fuzzyFile}::${parsed.symbol}]` };
+    }
+    return { resolved: trimmed };
+  }
+
+  // Case 2: Bare filename with extension (e.g. "patch-apply.ts") not at cwd root
+  if (!/[/\\]/.test(trimmed) && FILE_EXTENSION_SUFFIX_RE.test(trimmed)) {
+    const qm = QUALIFIED_MEMBER_RE.exec(trimmed);
+    const fuzzyFile = await resolveFuzzyFilePath(trimmed, cwd, signal);
+    if (fuzzyFile) {
+      return { resolved: fuzzyFile, note: `[FUZZY-RESOLVED: "${trimmed}" → ${fuzzyFile}]` };
+    }
+    if (!qm) return { resolved: trimmed };
+  }
+
+  // Case 3: Bare code symbol ("applyPatch", "PatchSection", "NonExistentXyz") or Class.method ("SnapshotStore.record")
+  if (/[/\\]/.test(trimmed)) return { resolved: trimmed };
+  const projectRoot = detectProjectRoot(cwd).root;
+  const qm = QUALIFIED_MEMBER_RE.exec(trimmed);
+  if (qm) {
+    const ownerName = qm[1]!;
+    const memberName = qm[2]!;
+    try {
+      const res = await callPiNav({
+        root: projectRoot,
+        operation: "pi_nav_search",
+        args: {
+          pattern: `(?:export\\s+)?(?:abstract\\s+)?(?:class|interface|struct|trait|type)\\s+${escapeRe(ownerName)}\\b`,
+          syntax: "regex",
+          output: "matches",
+          visibility: "project",
+        },
+        timeoutMs: 1_800,
+        signal,
+      });
+      const rawGroups = Array.isArray(res?.structured?.data?.groups) ? res.structured.data.groups : [];
+      const rawMatches = Array.isArray(res?.structured?.data?.matches)
+        ? res.structured.data.matches
+        : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
+      const byFile = new Map<string, { path: string; line: number; preview: string }>();
+      for (const m of rawMatches as any[]) {
+        const p = String(m?.path ?? "").trim();
+        if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
+        const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
+        const rel = relative(cwd, abs).replace(/\\/g, "/");
+        const display = rel && !rel.startsWith("..") ? rel : p;
+        if (!byFile.has(display)) {
+          byFile.set(display, { path: display, line: Number(m?.line ?? 1), preview: String(m?.text ?? "").trim() });
+        }
+      }
+      const candidates = [...byFile.values()];
+      const prodCands = candidates.filter(c => !isTestLikePath(c.path) && !isScriptOrBenchPath(c.path));
+      const pool = prodCands.length > 0 ? prodCands : candidates;
+      if (pool.length === 1) {
+        const resolved = normalizeGraphTargetSpec(`${pool[0]!.path}::${ownerName}.${memberName}`);
+        return { resolved, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${pool[0]!.path}::${ownerName}.${memberName}]` };
+      }
+      if (pool.length > 1) {
+        return {
+          resolved: trimmed,
+          ambiguous: pool.slice(0, 10).map(c => ({ ...c, symbol: `${ownerName}.${memberName}` })),
+        };
+      }
+    } catch {}
+    return { resolved: trimmed, notFound: true };
+  }
+
+  if (BARE_IDENT_RE.test(trimmed)) {
+    try {
+      const escaped = escapeRe(trimmed);
+      const defPattern = `(?:^|\\s)(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|const|let|var|def|fn|pub\\s+(?:async\\s+)?fn|struct|trait|func(?:\\s*\\([^)]*\\))?)\\s+${escaped}\\b`;
+      const res = await callPiNav({
+        root: projectRoot,
+        operation: "pi_nav_search",
+        args: {
+          pattern: defPattern,
+          syntax: "regex",
+          output: "matches",
+          visibility: "project",
+        },
+        timeoutMs: 1_800,
+        signal,
+      });
+      const rawGroups = Array.isArray(res?.structured?.data?.groups) ? res.structured.data.groups : [];
+      const rawMatches = Array.isArray(res?.structured?.data?.matches)
+        ? res.structured.data.matches
+        : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
+      const strongDeclRe = new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|def|fn|struct|trait|func)\\s+${escaped}\\b`);
+      const exportedDeclRe = new RegExp(`\\bexport\\s+(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|const|let|var)\\s+${escaped}\\b`);
+      const byFile = new Map<string, { path: string; line: number; symbol: string; preview: string; score: number }>();
+      for (const m of rawMatches as any[]) {
+        const p = String(m?.path ?? "").trim();
+        if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
+        const txt = String(m?.text ?? "").trim();
+        const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
+        const rel = relative(cwd, abs).replace(/\\/g, "/");
+        const display = rel && !rel.startsWith("..") ? rel : p;
+        let score = 1;
+        if (strongDeclRe.test(txt)) score += 4;
+        if (exportedDeclRe.test(txt)) score += 3;
+        if (!isTestLikePath(display) && !isScriptOrBenchPath(display)) score += 5;
+        const prev = byFile.get(display);
+        if (!prev || score > prev.score) {
+          byFile.set(display, { path: display, line: Number(m?.line ?? 1), symbol: trimmed, preview: txt, score });
+        }
+      }
+      const all = [...byFile.values()].sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+      const prod = all.filter(c => !isTestLikePath(c.path) && !isScriptOrBenchPath(c.path));
+      const pool = prod.length > 0 ? prod : all;
+      if (pool.length === 1) {
+        const resolved = normalizeGraphTargetSpec(`${pool[0]!.path}::${trimmed}`);
+        return { resolved, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${pool[0]!.path}::${trimmed}]` };
+      }
+      if (pool.length > 1) {
+        const topScore = pool[0]!.score;
+        const topTier = pool.filter(c => c.score === topScore);
+        if (topTier.length === 1 && topScore >= 13) {
+          const resolved = normalizeGraphTargetSpec(`${topTier[0]!.path}::${trimmed}`);
+          return { resolved, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${topTier[0]!.path}::${trimmed}]` };
+        }
+        return {
+          resolved: trimmed,
+          ambiguous: pool.slice(0, 10).map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview })),
+        };
+      }
+    } catch {}
+    return { resolved: trimmed, notFound: true };
+  }
+
+  return { resolved: trimmed };
 }
 const LEGACY_REFS_ARGS = Symbol.for("jeito.refs.legacyArgs.v1");
 
@@ -210,8 +413,8 @@ export function registerRefsTool(
         };
       }
       const rawTarget = typeof rawParams?.target === "string" ? rawParams.target.trim() : "";
-      const target = normalizeGraphTargetSpec(rawTarget);
-      if (!target) {
+      const initialTarget = normalizeGraphTargetSpec(rawTarget);
+      if (!initialTarget) {
         const error = "refs requires a non-empty target (file path or 'path:Symbol').";
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
@@ -227,7 +430,7 @@ export function registerRefsTool(
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
           isError: true,
-          structuredContent: { ok: false, status: "error" as const, target, complete: false, error },
+          structuredContent: { ok: false, status: "error" as const, target: initialTarget, complete: false, error },
         };
       }
 
@@ -238,6 +441,42 @@ export function registerRefsTool(
       const limit = typeof rawParams?.limit === "number" && Number.isFinite(rawParams.limit)
         ? Math.max(1, Math.min(100, Math.trunc(rawParams.limit)))
         : 15;
+
+      // Resolve bare symbols ("applyPatch", "SnapshotStore.record", "PatchSection") and fuzzy file::symbol targets BEFORE view dispatch!
+      const resolvedTargetInfo = await resolveBareOrFuzzyRefsTarget(initialTarget, cwd, rawView, signal);
+      if (resolvedTargetInfo.notFound) {
+        const error = `Symbol or file not found: '${rawTarget}'. Pass an existing file path, 'path::Symbol', or view: 'state' for shared-state keys.`;
+        const structuredContent = { ok: false, status: "error" as const, target: rawTarget, complete: true, error };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: `[refs: ${rawTarget}]\n${error}` }],
+          isError: true,
+          details: { target: rawTarget, complete: true },
+          structuredContent,
+        };
+      }
+      if (resolvedTargetInfo.ambiguous && resolvedTargetInfo.ambiguous.length > 0) {
+        const lines = [
+          `[refs: ${rawTarget} · ${resolvedTargetInfo.ambiguous.length} matching definitions]`,
+          ...resolvedTargetInfo.ambiguous.map(c => `  - ${c.path}:${c.line} (${c.symbol}) — ${c.preview.slice(0, 100)}`),
+          `Pass an explicit target like refs({ target: "${resolvedTargetInfo.ambiguous[0]!.path}::${resolvedTargetInfo.ambiguous[0]!.symbol}" }) to inspect callers and neighborhood.`,
+        ];
+        const structuredContent = {
+          ok: true,
+          status: "warning" as const,
+          target: rawTarget,
+          complete: true,
+          candidates: resolvedTargetInfo.ambiguous,
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: lines.join("\n") }],
+          details: { target: rawTarget, ambiguous: true, complete: true },
+          structuredContent,
+        };
+      }
+      const target = resolvedTargetInfo.resolved;
+      const targetResolveNote = resolvedTargetInfo.note;
 
       if (rawView === "neighborhood") {
         const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
@@ -496,7 +735,13 @@ export function registerRefsTool(
       const rawBridgeTo = typeof rawParams?.bridgeTo === "string" && rawParams.bridgeTo.trim()
         ? rawParams.bridgeTo.trim()
         : (typeof rawParams?.to === "string" ? rawParams.to.trim() : "");
-      const bridgeTo = normalizeGraphTargetSpec(rawBridgeTo);
+      let bridgeTo = normalizeGraphTargetSpec(rawBridgeTo);
+      if (bridgeTo && !pathExistsInWorkspace(bridgeTo, cwd)) {
+        const resolvedBridge = await resolveBareOrFuzzyRefsTarget(bridgeTo, cwd, "default", signal);
+        if (!resolvedBridge.notFound && !resolvedBridge.ambiguous && resolvedBridge.resolved) {
+          bridgeTo = resolvedBridge.resolved;
+        }
+      }
       const expectExpr = typeof rawParams?.expect === "string" && rawParams.expect.trim() ? rawParams.expect.trim() : undefined;
       const runtimeOnly = rawParams?.runtimeOnly === true;
       const cycles = rawParams?.cycles === true || Boolean(expectExpr && /\bcycles?\b/i.test(expectExpr));
@@ -699,7 +944,10 @@ export function registerRefsTool(
         ...(cycles ? ["cycles"] : []),
       ];
       const flagSuffix = headerFlags.length > 0 ? ` | ${headerFlags.join(", ")}` : "";
-      const sections: string[] = [`[refs: ${target}${bridgeTo ? ` → ${bridgeTo}` : ""}${flagSuffix}]`];
+      const sections: string[] = [
+        ...(targetResolveNote ? [targetResolveNote] : []),
+        `[refs: ${target}${bridgeTo ? ` → ${bridgeTo}` : ""}${flagSuffix}]`,
+      ];
       if (vaultRes) {
         if (vaultRes.supersededBy.length > 0) {
           sections.push(`[SUPERSEDED BY ${vaultRes.supersededBy.join(", ")}]`);
@@ -782,11 +1030,16 @@ export function registerRefsTool(
             sections.push(`Callers: none${scanMeta}`);
           }
         } else {
-          const prodItems = callersRes.items.filter(c => !isTestLikePath(c.path));
+          const prodItems = callersRes.items.filter(c => !isTestLikePath(c.path) && !isScriptOrBenchPath(c.path));
+          const scriptItems = callersRes.items.filter(c => !isTestLikePath(c.path) && isScriptOrBenchPath(c.path));
           const testItems = callersRes.items.filter(c => isTestLikePath(c.path));
-          const orderedItems = [...prodItems, ...testItems];
+          const orderedItems = [...prodItems, ...scriptItems, ...testItems];
           callersRes = { ...callersRes, items: orderedItems };
-          sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod, ${testItems.length} test${scanMeta}):`);
+          const exhaustiveBadge = callersRes.complete && !callersRes.capped && orderedItems.length >= callersRes.total
+            ? ` [EXHAUSTIVE · ${prodItems.length}/${prodItems.length} prod callers]`
+            : ` [TRUNCATED · showing ${orderedItems.length}/${callersRes.total}]`;
+          const scriptTag = scriptItems.length > 0 ? `, ${scriptItems.length} scripts/bench` : "";
+          sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod${scriptTag}, ${testItems.length} test${scanMeta}):${exhaustiveBadge}`);
           for (const item of orderedItems) {
             sections.push(`  - ${item.path}:${item.line}${item.symbol ? ` (${item.symbol})` : ""} — ${item.preview}`);
           }
@@ -1031,6 +1284,7 @@ export function registerRefsTool(
       recordLastStructuredResult("refs", rawParams, structuredContent);
       return {
         content: [{ type: "text" as const, text }],
+        ...(!anyOk ? { isError: true } : {}),
         details: {
           target,
           ...(bridgeTo ? { bridgeTo } : {}),

@@ -85,6 +85,9 @@ interface PendingMatch {
   deferredOldBlanks: number;
   deferredNewBlanks: number;
   openedBySeparator?: boolean;
+  hasMinusRow?: boolean;
+  contextRows?: string[];
+  plusOnlyRows?: string[];
 }
 
 function parsePatchSection(input: string): ParsedPatch {
@@ -116,6 +119,37 @@ function parsePatchSection(input: string): ParsedPatch {
       const resolvedNew = pendingMatch.newRawRows.length > 0
         ? (isAllPrefixed(pendingMatch.newRawRows, "+") ? stripPrefix(pendingMatch.newRawRows, "+") : pendingMatch.newRawRows.map(row => row.text))
         : [];
+      if (pendingMatch.phase === "unified" && !pendingMatch.hasMinusRow) {
+        const plusRows = (pendingMatch.plusOnlyRows ?? []).filter(r => r.trim().length > 0);
+        const ctxRows = (pendingMatch.contextRows ?? []).filter(r => r.trim().length > 0);
+        if (plusRows.length === 0 && resolvedNew.length === 0) {
+          throw new Error(`Line ${pendingMatch.hunk.line}: REPLACE MATCH has no -OLD or +NEW changes.`);
+        }
+        // Reject omitted `-` footgun: context has a return/throw/raise statement immediately followed by `+` executable lines
+        // OR `+` duplicates a non-trivial anchored context line (which would silently append duplicate/unreachable code!).
+        const ctxSet = new Set(ctxRows.map(r => r.trim()).filter(t => t.length >= 12));
+        const duplicatedAnchor = plusRows.find(r => ctxSet.has(r.trim()));
+        if (duplicatedAnchor) {
+          throw new Error(
+            `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(duplicatedAnchor.trim().slice(0, 60))}, which would duplicate it instead of replacing. Prefix removed lines with '-'.`,
+          );
+        }
+        const lastCtxLine = ctxRows[ctxRows.length - 1] ?? "";
+        if (
+          /^\s*(?:return\b|throw\b|raise\b)/.test(lastCtxLine)
+          && plusRows.length > 0
+          && pendingMatch.lastUnifiedKind === "+"
+        ) {
+          const ctxIndent = lastCtxLine.length - lastCtxLine.trimStart().length;
+          const firstPlus = plusRows[0]!;
+          const plusIndent = firstPlus.length - firstPlus.trimStart().length;
+          if (plusIndent >= ctxIndent && !/^\s*(?:[}\])]|#|\/\/|\/\*|else\b|elif\b|except\b|finally\b|catch\b|case\b|default\b)/.test(firstPlus)) {
+            throw new Error(
+              `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing '${lastCtxLine.trim().slice(0, 50)}' before '+' lines, which would append unreachable code after return/throw/raise. Prefix the replaced line with '-'.`,
+            );
+          }
+        }
+      }
       pendingMatch.hunk.oldLines.push(...pendingMatch.oldRows);
       pendingMatch.hunk.body.push(...pendingMatch.newRows, ...resolvedNew);
       pendingMatch = undefined;
@@ -255,12 +289,14 @@ function parsePatchSection(input: string): ParsedPatch {
         if (raw.startsWith("-")) {
           flushUnifiedBlanks("-");
           pendingMatch.oldRows.push(raw.slice(1));
+          pendingMatch.hasMinusRow = true;
           pendingMatch.lastUnifiedKind = "-";
           continue;
         }
         if (raw.startsWith("+")) {
           flushUnifiedBlanks("+");
           pendingMatch.newRows.push(raw.slice(1));
+          (pendingMatch.plusOnlyRows ??= []).push(raw.slice(1));
           pendingMatch.lastUnifiedKind = "+";
           continue;
         }
@@ -269,6 +305,7 @@ function parsePatchSection(input: string): ParsedPatch {
           const contextLine = raw.slice(1);
           pendingMatch.oldRows.push(contextLine);
           pendingMatch.newRows.push(contextLine);
+          (pendingMatch.contextRows ??= []).push(contextLine);
           pendingMatch.lastUnifiedKind = " ";
           continue;
         }

@@ -208,8 +208,117 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
 
   // verify.race
   if (op === "verify.race") {
-    if (typeof a0 === "string") return { bridgeOp: "verify.race", payload: { command: a0, ...(obj1 ?? {}) } };
-    return { bridgeOp: "verify.race", payload: obj0 ?? {} };
+    const o = obj1 ?? {};
+    const base: Record<string, unknown> =
+      typeof a0 === "string"
+        ? { cmd: a0, command: a0 }
+        : (obj0 ?? {});
+    const rawSched = (o.schedule && typeof o.schedule === "object" ? (o.schedule as Record<string, unknown>) : {});
+    const sched: Record<string, unknown> = {
+      actors: o.actors ?? base.actors ?? 4,
+      schedules: o.schedules ?? base.schedules ?? 8,
+      stallThresholdMs: o.stallThresholdMs ?? base.stallThresholdMs ?? 100,
+      ...(o.actorTimeoutMs !== undefined || base.actorTimeoutMs !== undefined
+        ? { actorTimeoutMs: o.actorTimeoutMs ?? base.actorTimeoutMs }
+        : {}),
+      ...rawSched,
+    };
+    return { bridgeOp: "verify.test", payload: { ...base, ...o, schedule: sched } };
+  }
+
+  // refactor.rename / refactor.renameSymbol / refactor.moveFile
+  if (op === "refactor.rename" || op === "refactor.renameSymbol") {
+    if (obj0) return { bridgeOp: "refactor.renameSymbol", payload: { ...obj0 } };
+    const raw = String(a0 ?? "");
+    const lineMatch = /^(.+):(\d+)$/.exec(raw);
+    if (lineMatch) {
+      return {
+        bridgeOp: "refactor.renameSymbol",
+        payload: { path: lineMatch[1], line: Number(lineMatch[2]), newName: String(a1 ?? ""), ...(obj2 ?? {}) },
+      };
+    }
+    const symMatch = /^(.+)::([A-Za-z_$][\w$]*)$/.exec(raw);
+    if (symMatch) {
+      return {
+        bridgeOp: "refactor.renameSymbol",
+        payload: { path: symMatch[1], symbol: symMatch[2], newName: String(a1 ?? ""), ...(obj2 ?? {}) },
+      };
+    }
+    return {
+      bridgeOp: "refactor.renameSymbol",
+      payload: {
+        path: raw,
+        line: Number(a1 ?? 0),
+        newName: String(a2 ?? ""),
+        ...(arr[3] && typeof arr[3] === "object" ? (arr[3] as Record<string, unknown>) : {}),
+      },
+    };
+  }
+  if (op === "refactor.moveFile") {
+    if (obj0) return { bridgeOp: "refactor.moveFile", payload: { ...obj0 } };
+    return {
+      bridgeOp: "refactor.moveFile",
+      payload: { from: String(a0 ?? ""), to: String(a1 ?? ""), ...(obj2 ?? {}) },
+    };
+  }
+
+  // tx.fork / tx.shadow / tx.trim / tx.commitShadow
+  if (op === "tx.fork") {
+    const rawPlans = obj0 ?? {};
+    const o = obj1 ?? {};
+    const plans: Record<string, unknown> = {};
+    for (const [name, spec] of Object.entries(rawPlans)) {
+      if (typeof spec === "string") plans[name] = { input: spec, patch: spec };
+      else if (spec && typeof spec === "object") plans[name] = { ...(spec as Record<string, unknown>) };
+      else plans[name] = {};
+    }
+    if (o.preview) {
+      return {
+        bridgeOp: "world.forkPreview",
+        payload: { plans, preview: o.preview, ...(o.cwd ? { cwd: o.cwd } : {}) },
+      };
+    }
+    const testCmd = typeof o.test === "string" && o.test.trim()
+      ? o.test.trim()
+      : (typeof o.testCmd === "string" && o.testCmd.trim() ? o.testCmd.trim() : "");
+    if (testCmd) {
+      return {
+        bridgeOp: "world.shootout",
+        payload: {
+          plans,
+          testCmd,
+          ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}),
+          ...(o.runMutants !== undefined ? { runMutants: o.runMutants } : {}),
+          ...(o.keepWorlds !== undefined ? { keepWorlds: o.keepWorlds } : {}),
+          ...(o.cwd ? { cwd: o.cwd } : {}),
+        },
+      };
+    }
+    if (o.discriminate) {
+      return {
+        bridgeOp: "world.discriminate",
+        payload: {
+          plans,
+          discriminate: o.discriminate,
+          ...(o.scenarios ? { scenarios: o.scenarios } : {}),
+          ...(o.cwd ? { cwd: o.cwd } : {}),
+        },
+      };
+    }
+    return { bridgeOp: "shadow.fork", payload: { plans, ...o } };
+  }
+  if (op === "tx.shadow") {
+    const spec = typeof a0 === "string" ? { input: a0, patch: a0, ...(obj1 ?? {}) } : { ...(obj0 ?? {}), ...(obj1 ?? {}) };
+    return { bridgeOp: "shadow.simulate", payload: spec };
+  }
+  if (op === "tx.trim") {
+    const p = typeof a0 === "string"
+      ? { testCmd: a0, ...(obj1 ?? {}) }
+      : { ...(obj0 ?? {}), ...(typeof obj0?.test === "string" && !obj0?.testCmd ? { testCmd: obj0.test } : {}) };
+    return { bridgeOp: "world.trim", payload: p };
+  }
+  if (op === "tx.commitShadow") {
+    return { bridgeOp: "shadow.commit", payload: obj0 ?? { shadowId: String(a0 ?? ""), ...(obj1 ?? {}) } };
   }
 
   // Generic fallback: first arg is object, else wrap
@@ -270,7 +379,30 @@ export function createV8ReplHostToolHandler(opts: {
         const inputs = arr[1];
         const probeOpts = arr[2] && typeof arr[2] === "object" ? (arr[2] as Record<string, unknown>) : {};
         if (callKey) capabilityLedger?.record(callKey, "probe");
-        const val = await evaluateProbe(target, inputs as any, { ...probeOpts, cwd });
+        const resolveBareSymbol = async (symName: string, searchCwd: string): Promise<string | null> => {
+          if (typeof execCtx?.executeTool !== "function") return null;
+          try {
+            const res = await execCtx.executeTool("refs", { target: symName, cwd: searchCwd, view: "flat" }, { signal });
+            const sc = res?.result?.structuredContent;
+            if (!res?.isError && sc && typeof sc.target === "string" && sc.target.includes("::")) {
+              return sc.target;
+            }
+          } catch {}
+          try {
+            const gRes = await execCtx.executeTool("grep", {
+              pattern: `(?:export\\s+)?(?:async\\s+)?function\\s+${symName}\\b|(?:export\\s+)?(?:const|let|var)\\s+${symName}\\s*=`,
+              syntax: "regex",
+              cwd: searchCwd,
+            }, { signal });
+            const matches = gRes?.result?.structuredContent?.matches;
+            if (Array.isArray(matches)) {
+              const uniquePaths = [...new Set(matches.map((m: any) => String(m?.path ?? "")).filter(Boolean))];
+              if (uniquePaths.length === 1) return `${uniquePaths[0]}::${symName}`;
+            }
+          } catch {}
+          return null;
+        };
+        const val = await evaluateProbe(target, inputs as any, { ...probeOpts, cwd, resolveBareSymbol });
         return { ok: true, value: val };
       }
 
@@ -286,6 +418,18 @@ export function createV8ReplHostToolHandler(opts: {
       // Dotted bridge namespace ops (`probe.*`, `verify.*`, `tx.*`, `refactor.*`, `git.*`, `gh.*`, `fs.*`, `frames.*`, `spill.*`, `lib.*`, `sessions.*`, `intent.*`, `ego.*`, `visual.*`, `s1.*`, `graph.*`, `code.*`, `docs.*`, `delta.*`, `store.*`)
       if (tool.includes(".")) {
         const { bridgeOp, payload } = normalizeNamespaceOpArgs(tool, args);
+        if ((tool === "probe.diff" || tool === "probe.matrix") && typeof payload.target === "string" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(payload.target.trim())) {
+          const symName = payload.target.trim();
+          if (typeof execCtx?.executeTool === "function") {
+            try {
+              const refRes = await execCtx.executeTool("refs", { target: symName, cwd, view: "flat" }, { signal });
+              const sc = refRes?.result?.structuredContent;
+              if (!refRes?.isError && sc && typeof sc.target === "string" && sc.target.includes("::")) {
+                payload.target = sc.target;
+              }
+            } catch {}
+          }
+        }
         let effectiveBridgeOp = bridgeOp;
         let handler = resolveBridgeOp(effectiveBridgeOp);
         if ((tool === "fs.read" || tool === "fs.readText") && typeof handler !== "function") {
@@ -304,6 +448,22 @@ export function createV8ReplHostToolHandler(opts: {
           capabilityLedger?.record(callKey, capLabel);
         }
         const raw = await handler(payload, { ...execCtx, cwd }, signal);
+        if (tool === "tx.fork" && effectiveBridgeOp === "world.shootout") {
+          const arrArgs = Array.isArray(args) ? args : [args];
+          const forkOpts = arrArgs[1] && typeof arrArgs[1] === "object" ? (arrArgs[1] as Record<string, unknown>) : undefined;
+          if (forkOpts?.discriminate) {
+            const discHandler = resolveBridgeOp("world.discriminate");
+            if (typeof discHandler === "function") {
+              const disc = await discHandler({
+                plans: payload.plans,
+                discriminate: forkOpts.discriminate,
+                ...(forkOpts.scenarios ? { scenarios: forkOpts.scenarios } : {}),
+                ...(forkOpts.cwd ? { cwd: forkOpts.cwd } : {}),
+              }, { ...execCtx, cwd }, signal);
+              return { ok: true, value: { ...(raw && typeof raw === "object" ? raw : {}), discrimination: disc } };
+            }
+          }
+        }
         if (raw && typeof raw === "object" && (raw as any).ok === false && typeof (raw as any).error === "string") {
           return { ok: false, error: (raw as any).error };
         }
@@ -469,7 +629,7 @@ export function formatV8ReplResult(
     spillId = evMeta.id;
     const digestTarget = safeValue !== undefined ? safeValue : evalRes.logs;
     const digest = computeShapeDigest(digestTarget, { totalBytes: combinedBytes });
-    shapeDigestText = digest.summary;
+    shapeDigestText = digest.compact;
 
     if (logsBytes > 0) {
       const clippedLogs = logsBytes > 4096
@@ -489,7 +649,7 @@ export function formatV8ReplResult(
       } else {
         const formatted = formatReturnForModel(safeValue, { maxChars: V8_REPL_SPILL_BYTES });
         bodyBlocks.push(formatted.text);
-        if (formatted.digest) shapeDigestText = formatted.digest.summary;
+        if (formatted.digest) shapeDigestText = formatted.digest.compact;
       }
     }
   }
