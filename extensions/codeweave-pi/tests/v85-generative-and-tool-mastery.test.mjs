@@ -485,7 +485,7 @@ test("7. lsp_validate hydrates up to 2 unfresh failing files, applyPatch prefetc
     });
     assert.ok(seamsReceipt && seamsReceipt.triggers.includes("broad_catch_before_write"), "explicit seams mode must retain broad_catch_before_write");
 
-    // 7d. Anti-stacking hook arbiter client honors globalThis[Symbol.for("pi.jeito.hookArbiter.v1")]
+    // 7d. Anti-stacking hook arbiter client: Tier-1 factual cues pass through without consuming the Tier-2 behavioral nudge slot
     resetLocalHookArbiterClaims();
     const seenClaims = [];
     globalThis[HOOK_ARBITER_SYMBOL] = {
@@ -495,8 +495,14 @@ test("7. lsp_validate hydrates up to 2 unfresh failing files, applyPatch prefetc
       },
     };
     try {
-      assert.equal(tryClaimInlineBonusCue({ kind: "cue_a", sessionId: "s1", toolCallId: "tc1" }), true);
-      assert.equal(tryClaimInlineBonusCue({ kind: "cue_b", sessionId: "s1", toolCallId: "tc1" }), false);
+      // Tier-1 deterministic workspace facts MUST never suppress each other or consume the Tier-2 slot
+      assert.equal(tryClaimInlineBonusCue({ kind: "fact_a", tier: 1, sessionId: "s1", toolCallId: "tc1" }), true);
+      assert.equal(tryClaimInlineBonusCue({ kind: "fact_b", tier: 1, sessionId: "s1", toolCallId: "tc1" }), true);
+      assert.deepEqual(seenClaims, [], "Tier-1 facts must not consume external Tier-2 behavioral slot");
+      // Tier-2 behavioral nudges still honor single-slot cap and external arbiter
+      assert.equal(tryClaimInlineBonusCue({ kind: "cue_a", tier: 2, sessionId: "s1", toolCallId: "tc1" }), true);
+      assert.equal(tryClaimInlineBonusCue({ kind: "cue_b", tier: 2, sessionId: "s1", toolCallId: "tc1" }), false);
+      assert.equal(tryClaimInlineBonusCue({ kind: "fact_c", tier: 1, sessionId: "s1", toolCallId: "tc1" }), true);
       assert.deepEqual(seenClaims, ["cue_a"]);
     } finally {
       delete globalThis[HOOK_ARBITER_SYMBOL];

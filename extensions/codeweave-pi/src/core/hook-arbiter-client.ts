@@ -1,6 +1,7 @@
 // Anti-Stacking Arbiter Client for inline bonus cues across tools (`edit`, `read`, `write`, `ls`, `find`).
 // Consults `globalThis[Symbol.for("pi.jeito.hookArbiter.v1")]` when installed by the suite
-// and enforces a local per-toolCallId ceiling so inline footers never stack >1 bonus cue.
+// and enforces a local per-toolCallId ceiling strictly for Tier-2 behavioral/strategy nudges
+// so Tier-1 deterministic workspace facts never suppress each other or consume the Tier-2 slot.
 
 export const HOOK_ARBITER_SYMBOL = Symbol.for("pi.jeito.hookArbiter.v1");
 
@@ -9,6 +10,8 @@ export interface HookArbiterClaimRequest {
   sessionId?: string;
   toolCallId?: string;
   priority?: number;
+  /** Tier 1 = deterministic workspace fact (passes through without consuming the Tier-2 nudge slot). Tier 2 (default) = behavioral/strategy nudge subject to single-slot cap. */
+  tier?: 1 | 2;
 }
 
 interface ExternalHookArbiter {
@@ -30,14 +33,18 @@ function recordLocalClaim(callKey: string): void {
 }
 
 /**
- * Attempt to claim an inline bonus-cue slot for the current tool invocation.
- * Returns `true` if allowed, `false` if suppressed by the suite hook arbiter or
- * because this tool call already emitted a bonus cue (`maxPerCall`, default 1).
+ * Attempt to claim an inline behavioral-nudge slot for the current tool invocation.
+ * Tier-1 deterministic workspace facts (`tier === 1`) always pass through (`true`) without
+ * consuming the Tier-2 behavioral nudge slot. Tier-2 nudges (`tier === 2` or omitted) are
+ * gated by the suite hook arbiter and local per-toolCallId ceiling (`maxPerCall`, default 1).
  */
 export function tryClaimInlineBonusCue(
   req: HookArbiterClaimRequest,
   maxPerCall = 1,
 ): boolean {
+  if (req.tier === 1) {
+    return true;
+  }
   const callKey = req.toolCallId ? `${req.sessionId ?? "default"}\0${req.toolCallId}` : undefined;
   if (callKey && (localClaimedByCall.get(callKey) ?? 0) >= maxPerCall) {
     return false;

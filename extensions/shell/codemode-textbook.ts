@@ -506,12 +506,12 @@ export const CARDS_TEXTBOOK = [
   "}",
   "",
   "// =============================================================================",
-  "// 7. DEEP DOMAIN PLAYBOOKS (resolved for this installation — read from any cwd)",
+  "// 7. DEEP DOMAIN PLAYBOOKS (logical jeito:playbooks URIs — read from any cwd)",
   "// =============================================================================",
-  `// read(${JSON.stringify(join(PLAYBOOKS_DIR, "code-and-debugging.md"))})`,
-  `// read(${JSON.stringify(join(PLAYBOOKS_DIR, "browser-and-ui.md"))})`,
-  `// read(${JSON.stringify(join(PLAYBOOKS_DIR, "research-and-vaults.md"))})`,
-  `// read(${JSON.stringify(join(PLAYBOOKS_DIR, "shell-frames-and-teams.md"))})`,
+  '// read("jeito:playbooks/code-and-debugging.md")',
+  '// read("jeito:playbooks/browser-and-ui.md")',
+  '// read("jeito:playbooks/research-and-vaults.md")',
+  '// read("jeito:playbooks/shell-frames-and-teams.md")',
   "```",
 ].join("\n");
 

@@ -451,11 +451,11 @@ test("9. write(overwrite: true) caps large overwrite delta echo to summary + <=4
   assert.equal(readFileSync(target, "utf8"), newContent);
 });
 
-test("10. Playbook tool-mount gating, clean docs/playbooks path (no /private/tmp/stage-v8 leak), & completion-claim-gate HEAD-equivalence proof", () => {
+test("10. Playbook tool-mount gating, logical jeito:playbooks URI (no host path leak), & typed completion-claim-gate HEAD-equivalence proof", () => {
   // 10a. Playbook card path hygiene + subagent line gating
   const noSubCard = buildDomainPlaybookCard("shell-frames-and-teams", "/private/tmp/bench/stage-v8/repo/docs/playbooks", { hasSubagentTools: false });
   assert.doesNotMatch(noSubCard, /\/private\/tmp|stage-v8/, `staging temp path leaked:\n${noSubCard}`);
-  assert.match(noSubCard, /read\("docs\/playbooks\/shell-frames-and-teams\.md"\)/);
+  assert.match(noSubCard, /read\("jeito:playbooks\/shell-frames-and-teams\.md"\)/);
   assert.doesNotMatch(noSubCard, /@ping|user:model-routing|subagent\.task/, `subagent lines must be omitted when unmounted:\n${noSubCard}`);
 
   // 10b. Tracker suppresses shell-frames-and-teams on plain 35-line Python bash heredoc
@@ -502,7 +502,7 @@ test("10. Playbook tool-mount gating, clean docs/playbooks path (no /private/tmp
   });
   assert.deepEqual(gate.snapshot().unresolvedFailedTestFiles, ["src/unrelated.test.ts"]);
 
-  // Genuine clean-HEAD `git worktree add` check failing on untouched `src/unrelated.test.ts` DOES clear it!
+  // Legacy prose scraping `git worktree add HEAD` MUST NOT clear untouched `src/unrelated.test.ts`!
   gate.observeToolResult({
     toolName: "bash",
     input: { command: "git worktree add /tmp/head-check HEAD && (cd /tmp/head-check && npx vitest run src/unrelated.test.ts)" },
@@ -510,9 +510,25 @@ test("10. Playbook tool-mount gating, clean docs/playbooks path (no /private/tmp
     details: { exitCode: 1 },
     isError: true,
   });
+  assert.deepEqual(gate.snapshot().unresolvedFailedTestFiles, ["src/unrelated.test.ts"]);
+
+  // Typed `structuredContent.headEquivalence.matchesFailure === true` clears untouched `src/unrelated.test.ts`!
+  gate.observeToolResult({
+    toolName: "codemode",
+    input: { code: 'return await world("HEAD").run("npx vitest run src/unrelated.test.ts");' },
+    content: [{ type: "text", text: "HEAD: FAIL (unrelated.test.ts)" }],
+    structuredContent: {
+      headEquivalence: {
+        matchesFailure: true,
+        treeHash: "HEAD",
+        verifiedFiles: ["src/unrelated.test.ts"],
+      },
+    },
+    isError: false,
+  });
   assert.deepEqual(gate.snapshot().unresolvedFailedTestFiles, []);
 
-  // Also test `probe.test({ baseDiff: true })` HEAD: FAIL clearing untouched failing test
+  // Also test `probe.test({ baseDiff: true })` emitting typed `headEquivalence` clearing untouched failing test
   const gate2 = createCompletionClaimGate();
   gate2.observeToolResult({ toolName: "edit", input: { input: "[src/feature.ts#AABBCCDD]\nREPLACE 1:\n+export const x = 2;" }, content: [{ type: "text", text: "ok" }], isError: false });
   gate2.observeToolResult({
@@ -527,7 +543,15 @@ test("10. Playbook tool-mount gating, clean docs/playbooks path (no /private/tmp
     toolName: "codemode",
     input: { code: `return await probe.test('test("unrelated2", () => {})', { near: "src/unrelated2.test.ts", baseDiff: true });` },
     content: [{ type: "text", text: "HEAD: FAIL (unrelated2.test.ts)" }],
-    structuredContent: { basePassed: false, head: { passed: false } },
+    structuredContent: {
+      basePassed: false,
+      head: { passed: false },
+      headEquivalence: {
+        matchesFailure: true,
+        treeHash: "HEAD",
+        verifiedFiles: ["src/unrelated2.test.ts"],
+      },
+    },
     isError: false,
   });
   assert.deepEqual(gate2.snapshot().unresolvedFailedTestFiles, []);

@@ -98,13 +98,9 @@ export interface SignalSnapshot {
 }
 
 const FORK_AND_HEDGE_PATTERNS: readonly RegExp[] = [
-  /\b(?:investigating|checking|tracing|evaluating|determining)\s+whether\b/i,
   /\bwhether\b[^.\n]{4,140}\bor\s+(?:if|whether)\b/i,
-  /\bmultiple\s+plausible\s+(?:behaviors?|options?|interpretations?|contracts?)\b/i,
-  /\b(?:needs?|requires?)\s+(?:verification|clarification)\s+to\s+(?:ensure|confirm|check)\b/i,
-  /\b(?:not\s+sure\s+if|uncertain\s+(?:if|whether)|probably\s+works?|should\s+pass|assuming\s+that)\b/i,
-  /\b(?:ambiguity|ambiguous|unverified\s+assumption|edge[- ]case\s+fork|could\s+fail\s+if|unexpected\s+constraint\s+violations?)\b/i,
-  /\bto\s+determine\s+whether\b/i,
+  /\b(?:not\s+sure\s+(?:if|whether)|uncertain\s+(?:if|whether)|probably\s+works?|should\s+pass|assuming\s+that)\b/i,
+  /\b(?:ambiguity|ambiguous|unverified\s+assumption|could\s+fail\s+if)\b/i,
 ];
 
 const TEST_PATH_RE = /(?:^|\/)(?:__tests__|tests?|specs?)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.[a-z0-9]+$|^test_[^/]+\.py$/i;

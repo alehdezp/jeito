@@ -33,7 +33,7 @@ import {
   createHookArbiter,
   getGlobalHookArbiter,
 } from "./hook-arbiter.ts";
-import { SIGNAL_RING_CAPACITY, SignalRingBuffer } from "./signal-bus.ts";
+import { SIGNAL_RING_CAPACITY, SignalRingBuffer, analyzeThinkingForForks } from "./signal-bus.ts";
 import {
   computeNetCausalLift,
   createStrategyRuntime,
@@ -369,23 +369,66 @@ test("Single-Slot Hook Arbiter enforces all 6 anti-degradation breakers & global
     "golden_turn_immune",
   );
 
-  // 4. Single-slot cap: strictly <=1 winner per tool_result
+  // 4. Single-slot cap reserved strictly for Tier-2 behavioral nudges; Tier-1 factual data passes through without consuming Tier-2 slot
   arbiter.beginToolResult("t3");
+  const t1a = arbiter.evaluateToolCandidate(
+    { id: "factA", tier: 1, phase: "tool_result", confidence: 1, priority: 10, dedupeKey: "fa", targetHash: "hfa", text: "fact A" },
+    calm,
+  );
+  const t1b = arbiter.evaluateToolCandidate(
+    { id: "factB", tier: 1, phase: "tool_result", confidence: 1, priority: 10, dedupeKey: "fb", targetHash: "hfb", text: "fact B" },
+    calm,
+  );
+  assert.equal(t1a.accepted, true, "Tier-1 fact A must pass through");
+  assert.equal(t1b.accepted, true, "Tier-1 fact B must never be suppressed by Tier-1 fact A");
+  assert.equal(arbiter.hasToolSlotUsed(), false, "Tier-1 facts must NOT consume the Tier-2 behavioral nudge slot");
+
   const sel = arbiter.selectToolResultWinner(
     [
       { id: "a", tier: 1, phase: "tool_result", confidence: 0.92, priority: 10, dedupeKey: "ka", targetHash: "ha", text: "cue A" },
-      { id: "b", tier: 2, phase: "tool_result", confidence: 0.95, priority: 20, dedupeKey: "kb", targetHash: "hb", text: "cue B" },
+      { id: "b", tier: 2, phase: "tool_result", confidence: 0.95, priority: 30, dedupeKey: "kb", targetHash: "hb", text: "cue B" },
+      { id: "c", tier: 2, phase: "tool_result", confidence: 0.94, priority: 20, dedupeKey: "kc2", targetHash: "hc2", text: "cue C" },
     ],
     calm,
   );
   assert.equal(sel.winner?.id, "b");
-  assert.equal(sel.decisions.find((d) => d.id === "a")?.decision.reason, "slot_occupied");
+  assert.equal(sel.decisions.find((d) => d.id === "c")?.decision.reason, "slot_occupied", "second Tier-2 behavioral nudge must be suppressed by single-slot cap");
+  assert.equal(sel.decisions.find((d) => d.id === "a")?.decision.accepted, true, "Tier-1 factual cue must still pass through even when Tier-2 slot is occupied");
+  assert.equal(arbiter.hasToolSlotUsed(), true);
 
   // 5. 1-Shot (dedupeKey, targetHash) Latch
   arbiter.beginToolResult("t4");
   assert.equal(
     arbiter.evaluateToolCandidate({ id: "b", tier: 2, phase: "tool_result", confidence: 0.95, dedupeKey: "kb", targetHash: "hb", text: "cue B" }, calm).reason,
     "latched_dedupe",
+  );
+
+  // 5b. Per-wave (strategyId, canonicalFilePath) latch resets on onUserTurn()
+  arbiter.beginToolResult("t4b");
+  assert.equal(
+    arbiter.evaluateToolCandidate(
+      { id: "file-strat", tier: 2, phase: "tool_result", confidence: 0.95, dedupeKey: "file-strat", targetHash: "src/compress.ts", latchScope: "wave", text: "wave cue" },
+      calm,
+    ).accepted,
+    true,
+  );
+  arbiter.beginToolResult("t4c");
+  assert.equal(
+    arbiter.evaluateToolCandidate(
+      { id: "file-strat", tier: 2, phase: "tool_result", confidence: 0.95, dedupeKey: "file-strat", targetHash: "src/compress.ts", latchScope: "wave", text: "wave cue" },
+      calm,
+    ).reason,
+    "latched_dedupe",
+  );
+  arbiter.onUserTurn();
+  arbiter.beginToolResult("t4d");
+  assert.equal(
+    arbiter.evaluateToolCandidate(
+      { id: "file-strat", tier: 2, phase: "tool_result", confidence: 0.95, dedupeKey: "file-strat", targetHash: "src/compress.ts", latchScope: "wave", text: "wave cue" },
+      calm,
+    ).accepted,
+    true,
+    "wave-scoped latch must reset on new user turn",
   );
 
   // 6. Lineage isolation: child events (JEITO_LINEAGE_PARENT_SESSION) never fire parent hooks
@@ -413,8 +456,25 @@ test("SignalRingBuffer O(1) 64-event cap & Live Circuit-Breaker demotes high-deg
   try {
     const strategies = loadStrategyYamlDir(join(REPO_ROOT, "config", "strategies"));
     assert.equal(strategies.length, 6);
+    const activeIds = strategies.filter((s) => s.mode === "active").map((s) => s.id);
+    const shadowIds = strategies.filter((s) => s.mode === "shadow_log").map((s) => s.id).sort();
+    assert.deepEqual(activeIds, ["script-dup-patch"], "only verified script-dup-patch.yaml may be active");
+    assert.deepEqual(shadowIds, [
+      "batch-prefix-split",
+      "greenfield-spine-fork",
+      "keyhole-clone-erosion",
+      "suppressed-fork-closeout",
+      "think-wall-externalizer",
+    ]);
+    assert.equal(
+      parseStrategyYaml(`id: status-test\nstatus: shadow_log\nphase: tool_result\ntier: 1\n`).mode,
+      "shadow_log",
+      "parseStrategyYaml must accept status: shadow_log as well as mode: shadow_log",
+    );
 
-    const runtime = createStrategyRuntime({ strategies, telemetryDir: dir });
+    // Active clones for testing live circuit-breaker demotion (active -> shadow_log)
+    const activeTestStrategies = strategies.map((s) => ({ ...s, mode: "active" as const }));
+    const runtime = createStrategyRuntime({ strategies: activeTestStrategies, telemetryDir: dir });
     assert.equal(runtime.getEffectiveMode("script-dup-patch"), "active");
     assert.equal(computeNetCausalLift(0.8, 0.02), 0.74);
 
@@ -440,7 +500,7 @@ test("SignalRingBuffer O(1) 64-event cap & Live Circuit-Breaker demotes high-deg
 
     // 3. Hard cap <=8 active behavioral hooks
     const tenStrategies = Array.from({ length: 10 }, (_, i) => ({
-      ...strategies[0]!,
+      ...activeTestStrategies[0]!,
       id: `strat-${i}`,
       dedupe_key: `strat-${i}`,
     }));
@@ -457,7 +517,8 @@ test("4-Stage Strategy Compiler Stage 1 Linter rejects bad rules & Stage 2 Repla
   const goodStrategies = loadCompiledStrategies();
   const goodLint = lintStrategies(goodStrategies);
   assert.equal(goodLint.ok, true, `expected repo strategies to pass linter, got: ${goodLint.errors.join("; ")}`);
-  assert.equal(goodLint.activeCount, 6);
+  assert.equal(goodLint.activeCount, 1);
+  assert.deepEqual(goodStrategies.filter((s) => s.mode === "active").map((s) => s.id), ["script-dup-patch"]);
 
   const badSingle = parseStrategyYaml(
     `id: bad-single\nmode: active\nphase: tool_result\ntier: 1\nconfidence: 0.9\ndedupe_key: bad\nwhen:\n  all:\n    - signal: script_lines_gte\n      value: 20\npayload: "Too few signals"\n`,
@@ -477,7 +538,7 @@ test("4-Stage Strategy Compiler Stage 1 Linter rejects bad rules & Stage 2 Repla
   assert.equal(leakLint.ok, false);
   assert.ok(leakLint.errors.some((e: string) => e.includes("forbidden scenario/runner literal")));
 
-  const nineActive = Array.from({ length: 9 }, (_, i) => ({ ...goodStrategies[0]!, id: `s-${i}`, dedupe_key: `s-${i}` }));
+  const nineActive = Array.from({ length: 9 }, (_, i) => ({ ...goodStrategies[0]!, mode: "active" as const, id: `s-${i}`, dedupe_key: `s-${i}` }));
   assert.equal(lintStrategies(nineActive).ok, false, ">8 active hooks must fail Stage 1 lint");
 
   // 2. Stage 2 deterministic replay across clean golden turns -> 0.0% false fires, <=1 hook/turn
@@ -487,7 +548,18 @@ test("4-Stage Strategy Compiler Stage 1 Linter rejects bad rules & Stage 2 Repla
   assert.equal(compileRes.replay.goldenFalseFires, 0, "clean golden turns MUST have 0.0% false fires");
   assert.ok(compileRes.replay.fleetMaxHooksPerTurn <= 1, "fleet max hooks per turn must be <= 1");
 
-  // 3. Verify synthetic failure replay triggers suppressed-fork-closeout cleanly
+  // 3. Verify Slop-copied phrases are stripped from FORK_AND_HEDGE_PATTERNS, shadow_log stays silent, and file-level wave latch prevents spam
+  assert.equal(
+    analyzeThinkingForForks("Investigating whether this triggers unexpected constraint violations across multiple plausible behaviors.").hasFork,
+    false,
+    "Slop-copied phrases must be stripped from FORK_AND_HEDGE_PATTERNS",
+  );
+  assert.equal(
+    analyzeThinkingForForks("Not sure whether empty input returns null or if it throws.").hasFork,
+    true,
+    "general binary uncertainty/fork pattern remains intact",
+  );
+
   const forkSession = [
     { role: "user", content: "Implement checkpoint 3" },
     {
@@ -502,7 +574,7 @@ test("4-Stage Strategy Compiler Stage 1 Linter rejects bad rules & Stage 2 Repla
       role: "assistant",
       stopReason: "toolUse",
       content: [
-        { type: "thinking", thinking: "Investigating whether stopped parent states block updates or if stability flags override validation." },
+        { type: "thinking", thinking: "Not sure whether empty headers should throw or if they fall back to defaults." },
         { type: "toolCall", id: "b1", name: "bash", arguments: { command: "git status --short" } },
       ],
     },
@@ -513,8 +585,35 @@ test("4-Stage Strategy Compiler Stage 1 Linter rejects bad rules & Stage 2 Repla
       content: [{ type: "text", text: "Done!" }],
     },
   ];
-  const forkReplay = replaySessionEvents(forkSession, goodStrategies, "synthetic-fork");
-  assert.ok(forkReplay.fires.some((f: any) => f.strategyId === "suppressed-fork-closeout" && f.phase === "agent_before_settle"));
+  // In compiled repo strategies, suppressed-fork-closeout is shadow_log -> 0 active fires!
+  const shadowForkReplay = replaySessionEvents(forkSession, goodStrategies, "synthetic-fork-shadow");
+  assert.equal(shadowForkReplay.fires.length, 0, "shadow_log strategies must emit 0 active fires");
+
+  // When activated in an explicit test clone, suppressed-fork-closeout still fires cleanly on genuine general forks
+  const activeForkStrategies = goodStrategies.map((s) => (s.id === "suppressed-fork-closeout" ? { ...s, mode: "active" as const } : s));
+  const activeForkReplay = replaySessionEvents(forkSession, activeForkStrategies, "synthetic-fork-active");
+  assert.ok(activeForkReplay.fires.some((f: any) => f.strategyId === "suppressed-fork-closeout" && f.phase === "agent_before_settle"));
+
+  // File-level strategies latch on (strategyId, canonicalFilePath) per wave instead of resetting on each edit hash
+  const activeKeyholeStrategies = goodStrategies.map((s) => (s.id === "keyhole-clone-erosion" ? { ...s, mode: "active" as const } : s));
+  const bigBranchHunk = (n: number) =>
+    `[src/compress.ts#AABB000${n}]\nREPLACE ${10 + n}..${12 + n}:\n+if (a && b || c) { if (d && e) { for (const x of xs) { if (x > ${n}) return x; } } }`;
+  const brownfieldSession = [
+    { role: "user", content: "Patch compress.ts cleanly" },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/compress.ts:1..20" } }] },
+    { role: "toolResult", toolCallId: "r1", toolName: "read", content: [{ type: "text", text: "[src/compress.ts#AABB0000] (2600L)\n1:const a = 1;\n20:const b = 2;" }], isError: false },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "ed1", name: "edit", arguments: { input: bigBranchHunk(1) } }] },
+    { role: "toolResult", toolCallId: "ed1", toolName: "edit", content: [{ type: "text", text: "edited" }], isError: false },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "ed2", name: "edit", arguments: { input: bigBranchHunk(2) } }] },
+    { role: "toolResult", toolCallId: "ed2", toolName: "edit", content: [{ type: "text", text: "edited" }], isError: false },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "ed3", name: "edit", arguments: { input: bigBranchHunk(3) } }] },
+    { role: "toolResult", toolCallId: "ed3", toolName: "edit", content: [{ type: "text", text: "edited" }], isError: false },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "ed4", name: "edit", arguments: { input: bigBranchHunk(4) } }] },
+    { role: "toolResult", toolCallId: "ed4", toolName: "edit", content: [{ type: "text", text: "edited" }], isError: false },
+  ];
+  const brownfieldReplay = replaySessionEvents(brownfieldSession, activeKeyholeStrategies, "brownfield-wave-latch");
+  const keyholeFires = brownfieldReplay.fires.filter((f: any) => f.strategyId === "keyhole-clone-erosion");
+  assert.equal(keyholeFires.length, 1, `file-level strategy must latch per (strategyId, canonicalFilePath) per wave, got ${keyholeFires.length} fires`);
 
   // 4. Stage 3: 3-Arm Sham-Controlled Frozen-Prefix Gate (--strategy dry-run)
   const sham = buildEqualTokenShamCue(goodStrategies[0]!.payload);

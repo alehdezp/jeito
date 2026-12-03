@@ -1,6 +1,6 @@
 id: batch-prefix-split
 version: 1
-mode: active
+mode: shadow_log
 phase: tool_result
 tier: 2
 confidence: 0.93

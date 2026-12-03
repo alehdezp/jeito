@@ -1,6 +1,6 @@
 id: suppressed-fork-closeout
 version: 1
-mode: active
+mode: shadow_log
 phase: agent_before_settle
 tier: 2
 confidence: 0.93

@@ -82,11 +82,8 @@ test("normalizeWebSearchArgs: unambiguous aliases, nullish stripping, scalar->ar
     lane: "x",
   });
 
-  // Fail closed on multi-item queries[]
-  assert.throws(
-    () => normalizeWebSearchArgs({ queries: ["q1", "q2"] }),
-    /web_search takes one query — use codemode batch\(\[web\.search\(q1\), web\.search\(q2\)\]\) for parallel queries/,
-  );
+  // Multi-item queries[] is supported natively for concurrent batched web_search (v8.5)
+  assert.deepEqual(normalizeWebSearchArgs({ queries: ["q1", "q2"] }), { queries: ["q1", "q2"] });
 
   // NEVER silently drop unknown non-nullish keys!
   assert.throws(
@@ -323,16 +320,16 @@ test("normalizeRefsArgs, normalizeLspValidateArgs, normalizeContext7Args, normal
   );
 });
 
-test("find, ls, diff, edit, write, bash normalizers enforce budget/limit, scope-vs-root, and overwrite safety", () => {
-  // find/ls/diff fail closed on limit explaining budget
-  assert.throws(() => normalizeFindArgs({ pattern: "*.ts", limit: 10 }), /budget/i);
-  assert.throws(() => normalizeLsArgs({ path: "src", limit: 10 }), /budget/i);
-  assert.throws(() => normalizeDiffArgs({ view: "summary", limit: 10 }), /budget/i);
+test("find, ls, diff, edit, write, bash normalizers enforce limit->maxEntries, scope-vs-cwd, and overwrite safety", () => {
+  // find/ls/diff forgive limit softly into maxEntries (marking output partial downstream)
+  assert.deepEqual(normalizeFindArgs({ pattern: "*.ts", limit: 10 }), { pattern: "*.ts", maxEntries: 10 });
+  assert.deepEqual(normalizeLsArgs({ path: "src", limit: 10 }), { path: "src", maxEntries: 10 });
+  assert.deepEqual(normalizeDiffArgs({ view: "summary", limit: 10 }), { view: "summary", maxEntries: 10 });
 
-  // diff: cwd/workdir -> root, NEVER scope -> root; path/file -> scope when a/b absent
+  // diff: cwd/workdir/root -> cwd, NEVER scope -> cwd; path/file -> scope when a/b absent
   assert.deepEqual(
     normalizeDiffArgs({ cwd: "/repo", path: "src/a.ts", ref: "HEAD~1", view: "seam", untracked: false }),
-    { root: "/repo", scope: "src/a.ts", source: "HEAD~1", view: "seams", includeUntracked: false },
+    { cwd: "/repo", scope: "src/a.ts", source: "HEAD~1", view: "seams", includeUntracked: false },
   );
   assert.deepEqual(normalizeDiffArgs({ scope: "src/a.ts", view: "behavioral" }), {
     scope: "src/a.ts",
@@ -514,9 +511,9 @@ test("refs & lsp_validate wire normalizeRefsArgs / normalizeLspValidateArgs in p
   );
   assert.deepEqual(
     refsTool.prepareArguments({ from: "src/a.ts", to: "src/b.ts", workdir: dir }),
-    { target: "src/a.ts", to: "src/b.ts", cwd: dir },
+    { target: "src/a.ts", bridgeTo: "src/b.ts", cwd: dir },
   );
-  assert.throws(() => refsTool.prepareArguments({ target: "src/a.ts", bridgeTo: "src/b.ts", to: "src/c.ts" }), /conflicting 'bridgeTo'/);
+  assert.throws(() => refsTool.prepareArguments({ target: "src/a.ts", bridgeTo: "src/b.ts", to: "src/c.ts" }), /conflicting 'to'/);
 
   assert.deepEqual(
     lspTool.prepareArguments({ target: "notes.txt", warnings: true, workdir: dir, count: 5 }),

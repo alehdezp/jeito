@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "compiledAt": "2026-12-03T13:30:02.457Z",
-  "digest": "b934119654974a45",
-  "activeCount": 6,
+  "compiledAt": "2026-12-03T13:46:23.354Z",
+  "digest": "266de264e8f560d0",
+  "activeCount": 1,
   "strategies": [
     {
       "id": "batch-prefix-split",
       "version": 1,
-      "mode": "active",
+      "mode": "shadow_log",
       "phase": "tool_result",
       "tier": 2,
       "confidence": 0.93,
@@ -34,7 +34,7 @@
     {
       "id": "greenfield-spine-fork",
       "version": 1,
-      "mode": "active",
+      "mode": "shadow_log",
       "phase": "tool_result",
       "tier": 2,
       "confidence": 0.91,
@@ -65,7 +65,7 @@
     {
       "id": "keyhole-clone-erosion",
       "version": 1,
-      "mode": "active",
+      "mode": "shadow_log",
       "phase": "tool_result",
       "tier": 2,
       "confidence": 0.91,
@@ -127,7 +127,7 @@
     {
       "id": "suppressed-fork-closeout",
       "version": 1,
-      "mode": "active",
+      "mode": "shadow_log",
       "phase": "agent_before_settle",
       "tier": 2,
       "confidence": 0.93,
@@ -158,7 +158,7 @@
     {
       "id": "think-wall-externalizer",
       "version": 1,
-      "mode": "active",
+      "mode": "shadow_log",
       "phase": "tool_result",
       "tier": 1,
       "confidence": 0.92,

@@ -25,7 +25,6 @@ import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { findAffectedTests, formatAffectedTestsHint, type AffectedTestTarget } from "../core/affected-tests.ts";
 import { commitShadowEdit, simulateShadowEdit } from "../core/shadow-workspace.ts";
 import { evaluateDiffAttackSurfaceReceipt, type AttackSurfaceFileInput } from "../core/seam-digest.ts";
-import { tryClaimInlineBonusCue } from "../core/hook-arbiter-client.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 const EDIT_VERIFY_TIMEOUT_MS = 90_000;
@@ -517,10 +516,6 @@ export function registerEditTool(
       let verifyResult: EditVerifyResult | undefined;
       let verifyFailureBridge: ReturnType<typeof extractAndRecordFailureContext>;
       let affectedTestsSummary: Record<string, unknown> | undefined;
-      const arbiterCallId = toolCallId || `edit-${Date.now()}`;
-      if (replyText.includes("[1-Hop Break ·")) {
-        tryClaimInlineBonusCue({ kind: "edit_one_hop_break", sessionId, toolCallId: arbiterCallId, priority: 100 });
-      }
       const verifyCmd = typeof params.verify === "string" ? params.verify.trim() : "";
       const allEditsSucceeded = result.details.status === "success"
         && result.details.files.length > 0
@@ -621,9 +616,8 @@ export function registerEditTool(
           });
           const hint = formatAffectedTestsHint(affected, appliedCwd, landedTargets);
           if (hint) {
-            if (tryClaimInlineBonusCue({ kind: "edit_affected_tests", sessionId, toolCallId: arbiterCallId, priority: 40 })) {
-              replyText = `${replyText}\n${hint}`;
-            }
+            // Tier-1 deterministic workspace fact: never suppressed by single-slot Tier-2 arbitration.
+            replyText = `${replyText}\n${hint}`;
             affectedTestsSummary = {
               status: affected.status,
               tier1: affected.tier1.map(t => t.path),
@@ -646,7 +640,7 @@ export function registerEditTool(
               cwd: appliedCwd,
               targetPath: resolve(appliedCwd, relOrPath),
             });
-            if (primed && tryClaimInlineBonusCue({ kind: "subfolder_conventions", sessionId, toolCallId: arbiterCallId, priority: 80 })) {
+            if (primed) {
               replyText = `${replyText}\n\n${primed.text}`;
               break;
             }
@@ -687,7 +681,7 @@ export function registerEditTool(
             editedPaths: editedPathsForReceipt,
             mode: "inline_edit",
           });
-          if (receipt && tryClaimInlineBonusCue({ kind: "edit_attack_surface", sessionId, toolCallId: arbiterCallId, priority: 30 })) {
+          if (receipt) {
             replyText = `${replyText}\n${receipt.text}`;
           }
         } catch {

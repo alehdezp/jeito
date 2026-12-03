@@ -3,7 +3,7 @@ title: "jeito harness evolution, council, and evaluation protocol"
 description: "Mandatory contributor operating mindset, firsthand dogfooding law, multi-turn council protocol, definition of better agent thinking/work, and the 3-arm Oracle Ceiling experimental lifecycle."
 tags: [jeito, harness-evolution, evaluation, council, doctrine, experiments]
 created: 2026-11-29
-updated: "2026-11-30"
+updated: "2026-12-03"
 status: active
 owns: "Contributor operating mentality, multi-turn council sparring, definition of improvement vs regression, and experimental lifecycle across jeito"
 audience: contributor
@@ -46,6 +46,17 @@ Read and obey this section before running, interpreting, or reporting any harnes
 4. **Multi-Agent `gemini-4-neon` Ergonomics + "1–2 Canonical Shapes Upfront, Silent Forgiveness Underneath":**
    - **Convergent Multi-Agent Evidence Over Gut Feel or Enterprise Ceremony:** Optimize specifically for `gemini-4-neon` muscle memory (never "logical enterprise-on-paper" option bags or single-agent whims). Query multiple `gemini-4-neon` instances alongside peer Council models neutrally on what feels effortless vs. skipped under task pressure, and cross-check against real `.jsonl` failure transcripts and independent critical reasoning — never letting cold-opinion blind spots strip away needed capabilities, and **always pairing ergonomics with full `100×` transcript evaluation** (never replacing it).
    - **1–2 Canonical Call Shapes Advertised; Predictable Variations Handled Silently:** Document and teach **only the 1 (at most 2) clearest canonical call shape per action** — advertising aliases creates cognitive clutter. Underneath, parsers and handlers must silently accept unambiguous variations, mistypings, and shorthands (`:` vs `::` symbol selectors, `cwd` vs `root`/`scope`, `query` vs `queries`/`pattern`, `path` vs `paths`/`file`/`target`, string vs object shorthands, bare `// @patch` vs `// @patch cm-N`, unique `±2`-line `-OLD` slips on hash-verified files). Reserve hard refusals strictly for **ambiguous intent** (`match_ambiguous`, non-unique paths) or **data-corruption / security boundaries** (stale `#HASH`, syntax regression, symlinks, `.env`, read-only profiles).
+
+---
+
+## 0.5 How Agents Silently Downgrade This Harness (Hard Stops)
+
+Every contributor and subagent touching `jeito` MUST treat these four regression patterns as **hard stops** — if a proposed patch does any of them, stop and reject it before shipping:
+
+1. **Prompt/Textbook Trimming Disguised as Cleanup:** Never shave capability cards, working input->return examples, or edge-case nuance out of `config/SYSTEM.md`, `codemode-textbook.ts`, or `docs/playbooks/*.md` to hit token or line-count targets. Shrinking guidance quietly blinds future sessions to tools that already exist.
+2. **Checklist-Builder Corner-Cutting:** Never let an implementation checklist invent unvalidated regex heuristics or drop Tier-1 deterministic workspace facts (`[1-Hop Break · ...]`, affected-test hints, subfolder conventions, deterministic attack-surface checks) just to satisfy a slot cap or tick off a bullet. Single-slot arbitration belongs strictly to Tier-2 behavioral nudges; Tier-1 facts must never suppress one another.
+3. **Single-Scenario Overfitting:** Every behavioral rule, strategy YAML, or inline recommendation must be validated across held-out real founder sessions and diverse domains — never tuned to phrases, file layouts, or failure strings lifted from one benchmark transcript. Unvalidated rules stay in `shadow_log`, never `active`.
+4. **Proxy Metrics Over Honest Mid- & Post-Execution Agent Self-Evaluation:** Unit tests prove plumbing, never intuitiveness, recall, or reasoning quality. Any ergonomic, prompt, or progressive-disclosure change requires cold-agent mid-flight and post-run interviews across multiple options and real scenarios — not green unit tests or token-count deltas standing in for comprehension.
 
 ---
 

@@ -1850,4 +1850,8 @@ test("Piece-2 Seal: fs.readLines/readJsonl pattern+grep parity, probe.test baseP
   for (const txt of textsToCheck) {
     assert.doesNotMatch(txt, /selectDayFilter|MAX_TRIP_DAYS|CATS-protocol-v2|ADR-052/);
   }
+  for (const name of ["code-and-debugging.md", "browser-and-ui.md", "research-and-vaults.md", "shell-frames-and-teams.md"]) {
+    assert.ok(CARDS_TEXTBOOK.includes(`read("jeito:playbooks/${name}")`), `CARDS_TEXTBOOK must emit logical jeito:playbooks/${name} URI`);
+  }
+  assert.equal(CARDS_TEXTBOOK.includes(PLAYBOOKS_DIR), false, "CARDS_TEXTBOOK must not embed host-local PLAYBOOKS_DIR path");
 });

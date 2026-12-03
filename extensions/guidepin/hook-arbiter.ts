@@ -1,12 +1,14 @@
 // Central Single-Slot Hook Arbiter (`Symbol.for("pi.jeito.hookArbiter.v1")`)
 // Enforces the 6 Hard Anti-Degradation Breakers fleet-wide across guidepin hooks & strategies:
-//   1. Single-slot cap: <=1 visible cue per tool_result (<=4 lines, <=320 chars) and
-//      <=1 agent_before_settle continuation per user turn.
-//   2. Leverage Ladder: Tier 0 (silent) > Tier 1 (neutral factual handoffs, zero imperative verbs)
+//   1. Single-slot cap (Tier-2 behavioral/strategy nudges ONLY): <=1 Tier-2 behavioral nudge per
+//      tool_result (<=4 lines, <=320 chars) and <=1 agent_before_settle continuation per user turn.
+//      Tier-1 deterministic factual data passes through without consuming the Tier-2 slot.
+//   2. Leverage Ladder: Tier 0 (silent) > Tier 1 (deterministic factual data, pass-through)
 //      > Tier 2 (high-confidence mechanical witness >=0.90 required).
 //   3. Golden-Turn & Mid-Batch Immunity: suppress Tier-2 cues when >=2 parallel tool calls are
 //      in flight, mid-edit batch, or within 2 turns of refs/lsp_validate/verify.
-//   4. 1-Shot (dedupeKey, targetHash) Latch per session.
+//   4. 1-Shot Latch: (dedupeKey, targetHash) per session, or per wave (`latchScope: "wave"`) for
+//      file-level strategies latched on (strategyId, canonicalFilePath).
 //   5. Lineage Isolation: child events (JEITO_LINEAGE_PARENT_SESSION / dispatchedBy) never fire parent hooks.
 //   6. Hard Active-Hook Cap & Clean Turn/Session Lifecycle Resets.
 
@@ -32,6 +34,8 @@ export interface HookCandidate {
   dedupeKey: string;
   /** Target hash / fingerprint (e.g. file hash, cell id, error fingerprint). */
   targetHash: string;
+  /** Latch lifetime: "session" (default) or "wave" (resets on onUserTurn, used for file-level (strategyId, canonicalFilePath) latches). */
+  latchScope?: "session" | "wave";
   /** Compact cue text (automatically normalized to <=4 lines, <=320 chars for tool_result). */
   text: string;
   /** True for hard mechanical gates (e.g. completion-claim-gate) that bypass golden-turn immunity on settle. */
@@ -170,6 +174,7 @@ export interface HookArbiter {
 export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookArbiter {
   const env = opts.env ?? process.env;
   const latched = new Set<string>();
+  const waveLatched = new Set<string>();
   let settleUsedForUserTurn = false;
   let toolSlotUsed = false;
   let currentToolCallKey = "";
@@ -232,7 +237,7 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       return { accepted: false, reason: "golden_turn_immune" };
     }
     const lk = latchKey(candidate.dedupeKey, candidate.targetHash);
-    if (latched.has(lk)) {
+    if (latched.has(lk) || waveLatched.has(lk)) {
       stats.suppressedByLatch += 1;
       return { accepted: false, reason: "latched_dedupe" };
     }
@@ -244,6 +249,7 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
 
     reset(): void {
       latched.clear();
+      waveLatched.clear();
       settleUsedForUserTurn = false;
       toolSlotUsed = false;
       currentToolCallKey = "";
@@ -259,6 +265,8 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
     },
 
     onUserTurn(): void {
+      waveLatched.clear();
+      stats.latchedCount = latched.size + waveLatched.size;
       settleUsedForUserTurn = false;
       toolSlotUsed = false;
       currentToolCallKey = "";
@@ -276,7 +284,9 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       rawEvent?: Record<string, unknown> | null,
       rawCtx?: Record<string, unknown> | null,
     ): HookDecision {
-      if (toolSlotUsed) {
+      // Reserve single-slot arbitration strictly for Tier-2 behavioral/strategy nudges.
+      // Tier-1 deterministic factual data passes through without consuming the Tier-2 slot.
+      if (candidate.tier === 2 && toolSlotUsed) {
         stats.suppressedBySlotCap += 1;
         return { accepted: false, reason: "slot_occupied" };
       }
@@ -285,10 +295,16 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       const renderedText = clampCueText(candidate.text);
       if (!renderedText) return { accepted: false, reason: "empty_text" };
 
-      toolSlotUsed = true;
+      if (candidate.tier === 2) {
+        toolSlotUsed = true;
+      }
       const lk = latchKey(candidate.dedupeKey, candidate.targetHash);
-      latched.add(lk);
-      stats.latchedCount = latched.size;
+      if (candidate.latchScope === "wave") {
+        waveLatched.add(lk);
+      } else {
+        latched.add(lk);
+      }
+      stats.latchedCount = latched.size + waveLatched.size;
       stats.acceptedToolCues += 1;
       void currentToolCallKey;
       return { accepted: true, reason: "accepted", renderedText };
@@ -349,8 +365,12 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
 
       settleUsedForUserTurn = true;
       const lk = latchKey(candidate.dedupeKey, candidate.targetHash);
-      latched.add(lk);
-      stats.latchedCount = latched.size;
+      if (candidate.latchScope === "wave") {
+        waveLatched.add(lk);
+      } else {
+        latched.add(lk);
+      }
+      stats.latchedCount = latched.size + waveLatched.size;
       stats.acceptedSettleContinuations += 1;
       return { accepted: true, reason: "accepted", renderedText };
     },
@@ -364,19 +384,25 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
     },
 
     isLatched(dedupeKey: string, targetHash: string): boolean {
-      return latched.has(latchKey(dedupeKey, targetHash));
+      const lk = latchKey(dedupeKey, targetHash);
+      return latched.has(lk) || waveLatched.has(lk);
     },
 
     clearLatch(dedupeKey: string, targetHash?: string): void {
       if (targetHash !== undefined) {
-        latched.delete(latchKey(dedupeKey, targetHash));
+        const lk = latchKey(dedupeKey, targetHash);
+        latched.delete(lk);
+        waveLatched.delete(lk);
       } else {
         const prefix = `${String(dedupeKey).trim()}::`;
         for (const k of Array.from(latched)) {
           if (k.startsWith(prefix)) latched.delete(k);
         }
+        for (const k of Array.from(waveLatched)) {
+          if (k.startsWith(prefix)) waveLatched.delete(k);
+        }
       }
-      stats.latchedCount = latched.size;
+      stats.latchedCount = latched.size + waveLatched.size;
     },
 
     getStats(): HookArbiterStats {

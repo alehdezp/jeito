@@ -18,7 +18,6 @@ import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { recordSessionMutationForTelemetry } from "../core/unread-dependents.ts";
 import { evaluateDiffAttackSurfaceReceipt } from "../core/seam-digest.ts";
-import { tryClaimInlineBonusCue } from "../core/hook-arbiter-client.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
 export const writeParams = S.object({
@@ -91,14 +90,13 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       }
       if (result.details.files.some(file => file.effect === "landed")) {
         const writeSessionId = resolveSeenSessionId(ctx);
-        const writeCallId = toolCallId || `write-${Date.now()}`;
         try {
           const primed = primeSubfolderConventions({
             sessionId: writeSessionId,
             cwd: effectiveCwd,
             targetPath: resolve(effectiveCwd, params.path),
           });
-          if (primed && tryClaimInlineBonusCue({ kind: "subfolder_conventions", sessionId: writeSessionId, toolCallId: writeCallId, priority: 80 })) {
+          if (primed) {
             result.text = `${result.text}\n\n${primed.text}`;
           }
         } catch {
@@ -116,7 +114,7 @@ export function registerWriteTool(pi: ExtensionAPI): void {
             editedPaths: [params.path],
             mode: "inline_edit",
           });
-          if (receipt && tryClaimInlineBonusCue({ kind: "write_attack_surface", sessionId: writeSessionId, toolCallId: writeCallId, priority: 30 })) {
+          if (receipt) {
             result.text = `${result.text}\n${receipt.text}`;
           }
         } catch {

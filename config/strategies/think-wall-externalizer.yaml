@@ -1,6 +1,6 @@
 id: think-wall-externalizer
 version: 1
-mode: active
+mode: shadow_log
 phase: tool_result
 tier: 1
 confidence: 0.92

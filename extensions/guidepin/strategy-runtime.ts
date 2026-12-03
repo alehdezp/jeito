@@ -207,7 +207,7 @@ export function parseStrategyYaml(yamlText: string, sourceFile?: string): Strate
   const tierNum = Number(root.tier ?? 1);
   const tier: HookTier = tierNum === 0 ? 0 : tierNum === 2 ? 2 : 1;
   const phase: HookPhase = root.phase === "agent_before_settle" ? "agent_before_settle" : "tool_result";
-  const rawMode = String(root.mode ?? "active");
+  const rawMode = String(root.mode ?? root.status ?? "active");
   const mode: StrategyMode =
     rawMode === "shadow_log" ? "shadow_log" : rawMode === "disabled" ? "disabled" : "active";
 
@@ -524,6 +524,29 @@ export interface StrategyRuntime {
   resetSession(): void;
 }
 
+const FILE_LEVEL_STRATEGY_SIGNALS = new Set([
+  "non_test_mutation",
+  "keyhole_ratio_lt",
+  "rising_complexity_or_clone_edits_gte",
+  "large_mutation_sloc_gte",
+]);
+
+function canonicalLatchFilePath(rawPath: string): string {
+  return String(rawPath ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+/g, "/");
+}
+
+function isFileLevelStrategy(def: StrategyDefinition, snap: SignalSnapshot): boolean {
+  if (def.when.all.some((c) => FILE_LEVEL_STRATEGY_SIGNALS.has(c.signal))) return true;
+  if (def.phase === "tool_result" && (snap.lastToolName === "edit" || snap.lastToolName === "write") && Boolean(snap.lastToolTargetPath)) {
+    return true;
+  }
+  return false;
+}
+
 export function createStrategyRuntime(opts: {
   strategies?: readonly StrategyDefinition[];
   compiledPath?: string;
@@ -585,12 +608,18 @@ export function createStrategyRuntime(opts: {
 
       const text = renderStrategyPayload(def.payload, snap);
       if (!text) continue;
+      const fileLevel = isFileLevelStrategy(def, snap);
+      const canonicalFile = fileLevel ? canonicalLatchFilePath(snap.lastToolTargetPath) : "";
       const targetHash =
         phase === "agent_before_settle" && snap.lastThinkingForkExcerpt
           ? `${def.id}:${snap.lastThinkingForkExcerpt.slice(0, 96)}`
           : def.id === "batch-prefix-split"
             ? `${snap.lastCodemodeCellLines}:L${snap.lastCodemodeErrorLine}`
+            : fileLevel && canonicalFile
+              ? canonicalFile
             : snap.lastToolTargetHash || `${def.id}:${snap.turn}`;
+      const dedupeKey = fileLevel ? def.id : (def.dedupe_key || def.id);
+      const latchScope: "session" | "wave" = fileLevel ? "wave" : "session";
 
       if (mode === "shadow_log") {
         shadowFired.push(def.id);
@@ -614,8 +643,9 @@ export function createStrategyRuntime(opts: {
           phase: def.phase,
           confidence: def.confidence,
           priority: def.priority,
-          dedupeKey: def.dedupe_key || def.id,
+          dedupeKey,
           targetHash,
+          latchScope,
           text,
           customType: STRATEGY_CUSTOM_TYPE,
         },
