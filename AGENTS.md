@@ -3,7 +3,7 @@ title: "jeito monorepo contributor instructions"
 description: "Package, installation, documentation, runtime, tool-routing, UI, verification, and dependency boundaries for jeito contributors."
 tags: [jeito, monorepo, contributor-guide, package-ownership]
 created: 2026-07-25
-updated: "2026-11-29"
+updated: "2026-12-03"
 status: active
 owns: "Repository-wide contributor invariants and owner routing"
 audience: contributor
@@ -16,7 +16,8 @@ related: [CONTRIBUTING.md, docs/README.md, docs/harness-evolution-protocol.md]
 
 ## Operating mindset and evolution gates
 
-- **Enable better thinking and work, never churn proxies:** Do not optimize for or justify changes by lines of code shipped, wall-clock seconds, raw token counts, turn counts, or single-run pass rates. Judge changes by causal mental-model accuracy, non-repetitive intelligence density, cross-tool harmony (`grep ↔ read ↔ find ↔ docs_search ↔ diff ↔ edit ↔ codemode`), native host-architecture reuse, and unforced voluntary adoption.
+- **Integrated Engine & Anti-RL-Target-Gaming Law:** Treat `jeito` as **one high-compression engine (`300%` raw potential running at `1%` when parts are out of phase)**, never a bag of isolated features. Actively resist the LLM RL reflex to chase numeric targets, tool-call counts, token `%` cuts, invented scoreboard acronyms, or test-pass badges. Quality is **mechanical and cognitive coherence across the whole trajectory** (*zero knowledge -> clean flow understanding -> right-shape tool/notebook composition -> verified edge-case-complete work with zero manual hand-cranking*). Distinguish **`0.1× Baseline Mechanical Repair`** (`0` evolution credit: fixing dead bridges, broken routing, false-green gates, noisy output) from **`20×–50× Competing-Prototype R&D`** (`>=2–3` competing semantic/output designs with raw-stdout mockups on messy inputs, including subtraction/unification).
+- **Whole-Engine Reference Map & R&D Roles:** Judge every change against phase alignment across all connected organs (`refs` flow+read ↔ `read` spatial+repeat-dedupe ↔ `grep` exhaustive+ranked ↔ `docs_search` authoritative claims ↔ `edit`+`lsp_validate` honest static gates ↔ `codemode` V8 `[heap:]`+`probe`/`tx.fork`/`verify.race` ↔ `subagent` `@ping`/`attach` ↔ `billion-context` in-turn re-anchoring & unthrottled `stall-guard` thinking — full map in `docs/harness-evolution-protocol.md` §0.2). Repo-resident R&D specialist roles live in `.pi/agents/jeito-{inventor,taste-breaker,journey-forensics,builder}.md`.
 - **Eat `jeito`'s own cooking (Gate 1):** Use `jeito`'s own tools (`grep`, `read`, `find`, `refs`, `docs_search`, `diff`, `edit`, `codemode` tool verbs) while working in this repo. Any temptation to bypass a `jeito` tool via `node:fs` (`readFileSync`/`readdirSync`) or `bash` `rg`/`cat`/`sed` is a P0 product defect — log it in `.pi/experiments/dogfood-friction-log.md` rather than routing around it silently.
 - **Advance agent-native harmony; never regress to 1990s shell clones (Gate 2):** Never strip structural, fuzzy, range, or graph intelligence out of primary tools (`grep`, `read`) to hide v0.1 ranking/formatting defects, and never add duplicate TypeScript regex shadow parsers instead of fixing the shared AST/graph owner.
 - **Multi-turn council & Oracle Ceiling before `src/` mutations (Gates 3–4):** Primary reasoning stays with the orchestrator. Interrogate subagent Turn-1 reports across `>=2` turns (`subagent_resume`/`subagent_send`) instead of accepting Turn-1 priors, forbid single-repo heuristics without held-out validation, and write a concise Experiment Card (`.pi/experiments/<slug>.md`) + 3-Arm Oracle Ceiling check (`Baseline / Prototype v0.1 / Oracle Ceiling`) before mutating core capabilities so solvable v0.1 rough edges are diagnosed rather than used to kill high-ceiling ideas.
@@ -64,7 +65,7 @@ related: [CONTRIBUTING.md, docs/README.md, docs/harness-evolution-protocol.md]
 ## Harness evolution & anti-fake-progress law
 
 - [`docs/harness-evolution-protocol.md`](docs/harness-evolution-protocol.md) Section 0 is binding on every contributor and subagent touching tool behavior, prompts, `codemode`, graph/retrieval, or evaluations:
-  - **Never claim progress** from task pass/fail badges, isolated task wins, raw time/token reductions, `codemode` raw-JS whole-file crutches, or hiding unused "nitro buttons".
+  - **Never claim progress** from task pass/fail badges, invented scoreboard acronyms, isolated task wins, raw time/token/call-count reductions, `codemode` raw-JS whole-file crutches, hiding unused "nitro buttons", or `0.1×` baseline mechanical repairs.
   - **Evolve one piece at a time** across **~10 diverse conversations/domains** (reusing captured `agy`/baseline runs without re-running them), reading **every `.jsonl` transcript end-to-end (`<thinking>`, tool calls, tool outputs, edits)** proactively before reporting.
   - Attribute every observed transcript flaw to **(a) missing tool capability**, **(b) weak/missing cross-tool instructions**, **(c) poor tool output quality**, or **(d) broken cross-tool connectivity**, and fix that owner directly.
 

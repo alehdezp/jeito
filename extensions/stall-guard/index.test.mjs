@@ -938,3 +938,32 @@ test("Phase A: /retry slash command retries errored/stalled turns safely and ref
   assert.equal(sent.length, 2);
   assert.equal(sent[1].content, PARTIAL_LENGTH_CONTINUE_PROMPT);
 });
+
+test("Step 0A invariant: NO stall-guard recovery path (stall, length_spiral, length_partial, empty_thinking_stop, continuation, thinking_watchdog, /retry) ever downgrades thinkingLevel", async () => {
+  const scenarios = [
+    ["stall", stallMessage(60_001)],
+    ["length_spiral", { role: "assistant", content: [{ type: "thinking", thinking: "deep..." }], stopReason: "length", timestamp: 60_002 }],
+    ["length_partial", { role: "assistant", content: [{ type: "text", text: "halfway" }], stopReason: "length", timestamp: 60_003 }],
+    ["empty_thinking_stop", { role: "assistant", content: [{ type: "thinking", thinking: "hmm" }], stopReason: "stop", timestamp: 60_004 }],
+    ["continuation", { role: "assistant", content: [], stopReason: "error", errorMessage: "Provider stopped with: CONTINUATION", timestamp: 60_005 }],
+  ];
+
+  for (const [label, msg] of scenarios) {
+    const { sent, handlers, thinkingLevelChanges, getThinkingLevel, api } = makeApi({ initialThinkingLevel: "high" });
+    stallGuard(api);
+    const ctx = makeCtx([msg]);
+    handlers.turn_end?.({ message: msg }, ctx);
+    handlers.agent_end?.({ messages: [msg] }, ctx);
+    await handlers.agent_settled?.({}, ctx);
+    assert.equal(sent.length, 1, `${label} should recover with 1 followUp`);
+    assert.equal(getThinkingLevel(), "high", `${label} must preserve thinkingLevel="high"`);
+    assert.deepEqual(thinkingLevelChanges, [], `${label} must NEVER call setThinkingLevel`);
+  }
+
+  // /retry command also never touches thinkingLevel
+  const { commands, thinkingLevelChanges, getThinkingLevel, api } = makeApi({ initialThinkingLevel: "xhigh" });
+  stallGuard(api);
+  await commands.retry.handler("", { ...makeCtx([stallMessage(60_006)]), isIdle: () => true });
+  assert.equal(getThinkingLevel(), "xhigh");
+  assert.deepEqual(thinkingLevelChanges, []);
+});

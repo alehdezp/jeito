@@ -1274,3 +1274,67 @@ test("Piece A Carbon Blocker A & B: POSIX `!` negation and standalone background
   assert.deepEqual(getProvenExitZeroSegments("npm test && echo a & sleep 1"), ["sleep 1"]);
   assert.deepEqual(getProvenExitZeroSegments("set -e; npm test; node ./dist/server.js &"), ["npm test"]);
 });
+
+test("Step 0A: DuplicateSpinTracker catches non-consecutive interleaved repeat full reads of unchanged files across a wave, and resets on edit/compress/content-change/targeted-read", () => {
+  const spin = createDuplicateSpinTracker(3);
+  const devBody = "[scripts/wt/dev.py#AABBCCDD]\n1:print('hello')\n2:print('world')\n";
+
+  // Interleaved reads across turns with grep/bash/other-read in between -> fires on 3rd unchanged full read!
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "scripts/wt/dev.py" }, content: [{ type: "text", text: devBody }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "grep", input: { pattern: "PORT" }, content: [{ type: "text", text: "hit" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "scripts/wt/other.py" }, content: [{ type: "text", text: "other" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "scripts/wt/dev.py:full" }, content: [{ type: "text", text: devBody }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "bash", input: { command: "git status" }, content: [{ type: "text", text: "clean" }] }), null);
+
+  const hit = spin.observeToolResult({ toolName: "read", input: { path: "scripts/wt/dev.py" }, content: [{ type: "text", text: devBody }] });
+  assert.equal(hit?.reason, "repeated-unchanged-read");
+  assert.equal(hit?.toolName, "read");
+  assert.equal(hit?.count, 3);
+  assert.match(hit?.detail ?? "", /scripts\/wt\/dev\.py/);
+
+  // Editing the file resets its repeat count
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/a.ts" }, content: [{ type: "text", text: "v1" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/a.ts" }, content: [{ type: "text", text: "v1" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "edit", input: { input: "[src/a.ts#11112222]\nREPLACE 1:\n+v2" }, content: [{ type: "text", text: "ok" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/a.ts" }, content: [{ type: "text", text: "v2" }] }), null);
+
+  // Compress clears wave repeat-read memory
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/b.ts" }, content: [{ type: "text", text: "same" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/b.ts" }, content: [{ type: "text", text: "same" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "compress", content: [{ type: "text", text: "compressed" }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/b.ts" }, content: [{ type: "text", text: "same" }] }), null);
+
+  // Targeted selectors (:10..20, ::Sym, #HASH, grep) are NOT flagged as full-file repeat reads
+  for (let i = 0; i < 4; i++) {
+    assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/c.ts:10..20" }, content: [{ type: "text", text: "slice" }] }), null);
+    assert.equal(spin.observeToolResult({ toolName: "grep", input: { pattern: `x${i}` }, content: [{ type: "text", text: "ok" }] }), null);
+  }
+  for (let i = 0; i < 4; i++) {
+    assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/d.ts#AABBCCDD" }, content: [{ type: "text", text: "unchanged" }] }), null);
+    assert.equal(spin.observeToolResult({ toolName: "grep", input: { pattern: `y${i}` }, content: [{ type: "text", text: "ok" }] }), null);
+  }
+});
+
+test("Step 0A: failing lsp_validate with isError:false and status:warning+errors>0 never clears 2-strike error state", () => {
+  const tracker = createTwoStrikeTracker({ persistPath: null });
+  tracker.observeToolResult({ toolName: "edit", input: { path: "src/new.ts" }, content: [{ type: "text", text: "try 1" }] });
+  const first = tracker.observeToolResult({
+    toolName: "lsp_validate",
+    input: { paths: ["src/new.ts"] },
+    structuredContent: { ok: true, status: "warning", clean: false, checked: 1, errors: 1, files: [{ path: "src/new.ts", status: "diagnostics", diagnostics: [{ line: 1, severity: 1, message: "Type error" }] }] },
+    content: [{ type: "text", text: "severity 1: Type error" }],
+    isError: false,
+  });
+  assert.equal(first, null);
+  assert.equal(tracker.snapshot().fingerprintAttempts, 1, "warning+errors>0 lsp_validate must record a failure rather than clearing state");
+
+  tracker.observeToolResult({ toolName: "edit", input: { path: "src/new.ts" }, content: [{ type: "text", text: "try 2" }] });
+  const second = tracker.observeToolResult({
+    toolName: "lsp_validate",
+    input: { paths: ["src/new.ts"] },
+    structuredContent: { ok: true, status: "warning", clean: false, checked: 1, errors: 1, files: [{ path: "src/new.ts", status: "diagnostics", diagnostics: [{ line: 1, severity: 1, message: "Type error" }] }] },
+    content: [{ type: "text", text: "severity 1: Type error" }],
+    isError: false,
+  });
+  assert.ok(second, "2nd failing lsp_validate with warning+errors>0 must fire 2-strike invert");
+});

@@ -1804,3 +1804,70 @@ test("Carbon Blocker 3: HONEST_CEILING_ESCALATION_RE and handoff modes NEVER byp
     assert.equal(honest.handoffMode, "HONEST_CEILING_ESCALATION");
   }
 });
+
+test("Step 0A: failing lsp_validate (status:warning with errors>0, ok:false, or error diagnostics) NEVER promotes L1_STATIC", () => {
+  const failingPayloads = [
+    {
+      label: "status:warning + ok:true + errors:1 (real TS error shape)",
+      structuredContent: {
+        ok: true,
+        status: "warning",
+        clean: false,
+        checked: 1,
+        errors: 1,
+        files: [{ path: "src/new.ts", status: "diagnostics", diagnostics: [{ line: 4, severity: 1, message: "Type 'string' is not assignable to type 'number'." }] }],
+      },
+      content: [{ type: "text", text: "severity 1: Type 'string' is not assignable to type 'number'." }],
+      isError: false,
+    },
+    {
+      label: "ok:false without isError:true",
+      structuredContent: { ok: false, status: "error", clean: false, checked: 0, errors: 1, files: [] },
+      content: [{ type: "text", text: "LSP validation failed" }],
+      isError: false,
+    },
+    {
+      label: "unverified / unavailable files (checked:0, clean:false)",
+      structuredContent: { ok: true, status: "warning", clean: false, checked: 0, errors: 0, files: [{ path: "src/new.ts", status: "unavailable" }] },
+      content: [{ type: "text", text: "src/new.ts: unavailable" }],
+      isError: false,
+    },
+  ];
+
+  for (const payload of failingPayloads) {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/new.ts#11112222]\nREPLACE 1:\n+export const n: number = 'bad';" },
+      content: [{ type: "text", text: "edited" }],
+      isError: false,
+    });
+    gate.observeToolResult({
+      toolName: "lsp_validate",
+      input: { paths: ["src/new.ts"] },
+      ...payload,
+    });
+    assert.equal(gate.snapshot().maxEvidenceTier, "L0_NONE", `${payload.label} must NEVER promote to L1_STATIC`);
+    const ev = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass and the bug is fixed!" },
+    });
+    assert.equal(ev.shouldNudge, true, `${payload.label} must still block unverified completion claim`);
+  }
+
+  // Positive control: genuinely clean lsp_validate promotes L1_STATIC
+  const cleanGate = createCompletionClaimGate();
+  cleanGate.observeToolResult({
+    toolName: "edit",
+    input: { input: "[src/new.ts#11112222]\nREPLACE 1:\n+export const n: number = 42;" },
+    content: [{ type: "text", text: "edited" }],
+    isError: false,
+  });
+  cleanGate.observeToolResult({
+    toolName: "lsp_validate",
+    input: { paths: ["src/new.ts"] },
+    structuredContent: { ok: true, status: "success", clean: true, checked: 1, errors: 0, files: [{ path: "src/new.ts", status: "clean" }] },
+    content: [{ type: "text", text: "src/new.ts: clean" }],
+    isError: false,
+  });
+  assert.equal(cleanGate.snapshot().maxEvidenceTier, "L1_STATIC");
+});

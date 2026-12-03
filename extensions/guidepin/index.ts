@@ -25,6 +25,7 @@ import {
   createDuplicateSpinTracker,
   createTwoStrikeTracker,
   formatCount,
+  isToolError,
   latestRefreshBucket,
   reminderSourceHash,
   tokenBucket,
@@ -1083,10 +1084,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
     workingSetTracker.observeToolResult(event, effectiveCwd);
     const signalSnap = signalBus.observeToolResult(event);
     strategyRuntime.observeResolution(signalSnap);
+    let attachedInTurnCompressCapsule = false;
     let attachedInTurnRehydration = false;
     let emittedAdvisorySlot = false;
 
-    if (!event?.isError) {
+    if (!event?.isError && !isToolError(event as never)) {
       const isDirectCompress = event?.toolName === "compress";
       const isTooltapCompress = event?.toolName === "tools" && (
         (event as any)?.input?.request === "compress"
@@ -1094,7 +1096,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
       );
       if (isDirectCompress || isTooltapCompress) {
         const blocksCreated = (event as any)?.details?.blocksCreated;
-        if (blocksCreated === undefined || (typeof blocksCreated === "number" && blocksCreated > 0)) {
+        const compressText = extractEntryText(event);
+        const failedCompressMarker = /❌\s*\[ACP\][^\n]*FAILED/i.test(compressText);
+        if (!failedCompressMarker && (blocksCreated === undefined || (typeof blocksCreated === "number" && blocksCreated > 0))) {
           try {
             const rehydrateTargets = extractRehydrateTargetsFromCompressEvent(event);
             const rehydrated = buildInTurnPostCompressRehydration({
@@ -1107,6 +1111,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
             });
             if (rehydrated.text) {
               reminders.push(rehydrated.text);
+              attachedInTurnCompressCapsule = true;
               if (rehydrated.text.includes("[Rehydrated Files & Frames")) {
                 attachedInTurnRehydration = true;
               }
@@ -1132,7 +1137,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
         }
       }
     }
-    if (!attachedInTurnRehydration && signalBus.consumeSubagentReanchorThreshold(BOUNDARY_REANCHOR_SUBAGENT_THRESHOLD)) {
+    if (!attachedInTurnCompressCapsule && signalBus.consumeSubagentReanchorThreshold(BOUNDARY_REANCHOR_SUBAGENT_THRESHOLD)) {
       try {
         const reanchored = buildBoundaryReanchorCapsule({
           cwd: effectiveCwd,
@@ -1184,7 +1189,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
         count: spin.count,
         detail: spin.detail,
       });
-      reminders.push(DUPLICATE_SPIN_REMINDER);
+      reminders.push(
+        spin.reason === "repeated-unchanged-read"
+          ? `[duplicate-spin-guard] ${spin.detail} — reuse the content/#HASH already in context or narrow with ::Symbol, :start..end, or grep instead of re-reading the full unchanged file.`
+          : DUPLICATE_SPIN_REMINDER,
+      );
       emittedAdvisorySlot = true;
     }
     try {

@@ -10,6 +10,7 @@ import {
   getProvenExitZeroSegmentIndices,
   getProvenExitZeroSegments,
   isBashFailure,
+  isLspValidateFailure,
   isToolError,
   normalizeShellSegment,
   splitShellSegmentsWithOps,
@@ -1813,7 +1814,7 @@ export function createCompletionClaimGate() {
       }
 
       // 3. Verification & L1–L3 evidence tier tracking on lsp_validate / bash / codemode
-      if (toolName === "lsp_validate" && !isToolError(event)) {
+      if (toolName === "lsp_validate" && !isLspValidateFailure(event)) {
         maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
         return { seq, retracted: retractedNow };
       }

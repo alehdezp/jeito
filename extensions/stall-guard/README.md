@@ -42,6 +42,7 @@ Bounds and resets:
 ## What it deliberately does not do
 
 - It never resumes a user-initiated abort. A user abort carries no watchdog tag, and resuming one would fight the escape key.
+- It never downgrades `thinkingLevel`. Recovering a stalled provider stream, continuation limit, length limit, or degenerate thinking loop always preserves the model's active thinking level so deep reasoning is never throttled.
 - It does not implement retries and reads no retry settings. Pi's retry scheduling cannot act on a watchdog abort, so this guard — not Pi's retry — is what recovers a stalled turn; the `pi-retry` watchdog is the piece that stays silent when `retry.enabled` is false.
 - It does not detect stalls. The watchdog tag is the classification input; without a stall watchdog installed, no tag is produced and this guard stays silent.
 

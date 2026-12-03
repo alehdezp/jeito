@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isSecretWorkspacePath, redactSecretsText } from "../shell/secret-redactor.ts";
-import { estimateStringTokens, extractEditedPaths, isBashFailure, isToolError } from "./append-salience.ts";
+import { estimateStringTokens, extractEditedPaths } from "./append-salience.ts";
 import { parsePromptSections } from "./prompt-sections.ts";
 
 export const PLAYBOOK_SURFACED_ENTRY_TYPE = "jeito-playbook-surfaced";
@@ -770,6 +770,14 @@ export function buildInTurnPostCompressRehydration(input: BuildInTurnRehydration
           ORDER BY created_ms DESC, rowid DESC
           LIMIT 8
         `).all() as Array<{ canonical_id: string; tool: string | null }>;
+        const promptRows = db.prepare(`
+          SELECT canonical_id, preview
+          FROM frames
+          WHERE storage != 'tombstone'
+            AND canonical_id LIKE 'prompt:%'
+          ORDER BY created_ms DESC, rowid DESC
+          LIMIT 2
+        `).all() as Array<{ canonical_id: string; preview: string }>;
         if (pinRows.length > 0) {
           const pinLines = pinRows.map((p) => {
             const tag = p.frame_id ? `[${p.kind} ${p.frame_id}]` : `[${p.kind}]`;
@@ -778,6 +786,19 @@ export function buildInTurnPostCompressRehydration(input: BuildInTurnRehydration
             return `- ${tag} ${short}`;
           });
           pushCapsuleSection(`Epistemic Pins (frames.search("<term>") queries pre-compress outputs in <2ms):\n${pinLines.join("\n")}`);
+        }
+        if (promptRows.length > 0) {
+          const promptLines = promptRows
+            .map((pr) => {
+              const clean = redactSecretsText(String(pr.preview ?? "")).replace(/\s+/g, " ").trim();
+              if (!clean) return "";
+              const short = clean.length > 140 ? `${clean.slice(0, 137)}...` : clean;
+              return `- [prompt ${pr.canonical_id}] ${short}`;
+            })
+            .filter(Boolean);
+          if (promptLines.length > 0) {
+            pushCapsuleSection(`Recent Prompt Anchors:\n${promptLines.join("\n")}`);
+          }
         }
         if (frameRows.length > 0) {
           const handles = frameRows.map((r) => (r.tool && r.canonical_id.startsWith("tool:") ? `${r.canonical_id}(${r.tool})` : r.canonical_id));
@@ -1010,7 +1031,7 @@ export function buildDomainPlaybookCard(
     case "code-and-debugging":
       card = [
         `[Domain Tactical Card · code-and-debugging]`,
-        `- 1-Strike Runtime Probe: stop mental simulation — run codemode({ interpreter: "node" | "python3" }) importing the real module, or probe("src/a.ts?__jeito_probe=privFn", args) / probe.why / probe.diff.`,
+        `- 1-Strike Runtime Probe: stop mental simulation — run codemode({ interpreter: "node" | "python3" }) importing the real module, or probe("src/a.ts::fn", [arg]) / probe.why / probe.diff.`,
         `- Targeted in-file search with instant edit authority: read({ path: "big.ts", grep: "pattern", context: 3 }) (or read("big.ts?/pattern/")) instead of bash cat | grep.`,
         `- Locked-test bugfix graduation: probe.test(spec, { id: "x", near: "src/X.ts", baseDiff: true }) -> probe.edit("x", patch, { run: true }) -> probe.promote("x", "specs/x.spec.ts").`,
         `- Concurrency & competing fixes: refs("state.db") -> verify.race("npm test", { actors: 4, schedules: 8 }); compare designs in isolated CoW clones with tx.fork({ planA, planB }, { test: "npm test" }).`,
@@ -1027,9 +1048,14 @@ export function buildDomainPlaybookCard(
 }
 
 const UI_FILE_EXT_RE = /\.(?:tsx|jsx|css|scss)$/i;
+const UI_FILE_ENTRY_RE = /(?:^|[\s/'"`])[^\s/'"`]+\.(?:tsx|jsx|css|scss)\b/i;
+const TEST_FILE_PATH_RE = /(?:\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)test_[^/]+\.py$|_test\.go$)/i;
+const TEST_FILE_LIST_RE = /(?:^|[\s/'"`])(?:[^\s/'"`]+\.(?:test|spec)\.[a-z0-9]+|test_[^\s/'"`]+\.py|[^\s/'"`]+_test\.go)\b/gi;
+const TEAM_OR_AGENT_PATH_RE = /(?:^|\/)(?:\.pi\/agents(?:\/|$)|LEDGER\.md$|skills\/subagent-mastery(?:\/|$))/i;
+const MULTI_WORKSPACE_ENTRY_RE = /(?:^|[\s/'"`])(?:extensions|packages)\/([A-Za-z0-9_.-]+)/g;
 const EGO_CALL_RE = /\bego\s*\.\s*(?:run|snapshot|act|actSequence|inspect|visualDiff|captureStrip|baselineLock)\b/;
-const PROBE_OR_VERIFY_CALL_RE = /\b(?:probe|verify)\s*(?:\(|\.\s*(?:test|edit|promote|why|diff|xray|save|race|closeout|claims)\s*\()/;
-const TEST_CMD_RE = /\b(?:vitest|jest|mocha|pytest|unittest|cargo\s+test|go\s+test|node\s+(?:--experimental-strip-types\s+)?--test|npm\s+(?:run\s+)?test|pnpm\s+test|bun\s+test)\b/i;
+const RESEARCH_CODEMODE_RE = /\b(?:docs_search|web_search|web_fetch|context7)\s*\(/;
+const PROBE_OR_VERIFY_CALL_RE = /\b(?:probe|verify)\s*(?:\(|\.\s*(?:test|edit|promote|why|diff|xray|save|race|closeout|claims)\s*\()|\btx\s*\.\s*fork\s*\(/;
 const FRONTEND_UI_DEPS = ["react", "vue", "svelte", "next", "vite", "astro", "solid-js"] as const;
 const PING_OR_PIPE_RE = /(?:^[ \t]*(?:@ping|@quiet|JEITO_DELIVERY:[ \t]*ping)\b|\{\{@[a-z]+:[^}\r\n]+\}\})/im;
 
@@ -1116,23 +1142,12 @@ export interface DomainPlaybookTriggerDetectorOptions {
 
 export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetectorOptions = {}) {
   const surfaced = new Set<PlaybookDomain>();
-  let consecutiveTestFailures = 0;
-  let lastFailedTestFamily = "";
   const playbooksDir = options.playbooksDir ?? resolvePlaybooksDir();
   const checkEgoInstalled = options.isEgoInstalled ?? (() => isEgoBrowserInstalled());
-  const useExternalTwoStrike = options.useExternalTwoStrike === true;
-
-  const extractTestFamily = (cmd: string): string => {
-    const clean = cmd.trim().toLowerCase();
-    const m = TEST_CMD_RE.exec(clean);
-    return m ? m[0].replace(/\s+/g, " ") : "test";
-  };
 
   return {
     restoreFromBranchEntries(entries: readonly any[]): void {
       surfaced.clear();
-      consecutiveTestFailures = 0;
-      lastFailedTestFamily = "";
       // Strictly once per session: preserve all surfaced domain cards across compress/compaction.
       for (let i = 0; i < entries.length; i++) {
         const e = entries[i];
@@ -1148,8 +1163,6 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
 
     reset(): void {
       surfaced.clear();
-      consecutiveTestFailures = 0;
-      lastFailedTestFamily = "";
     },
 
     hasSurfaced(domain: PlaybookDomain): boolean {
@@ -1170,6 +1183,7 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
       const hasSubagentTools = Array.isArray(regTools) && regTools.length > 0
         ? regTools.some((t) => t === "subagent" || t === "mcp__t3-code__delegate_task")
         : undefined;
+      const codeStr = toolName === "codemode" && typeof input.code === "string" ? input.code : "";
 
       const emitOnce = (domain: PlaybookDomain, cardOpts?: BuildDomainPlaybookCardOptions) => {
         if (surfaced.has(domain)) return;
@@ -1177,75 +1191,92 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
         triggered.push({ domain, card: buildDomainPlaybookCard(domain, playbooksDir, cardOpts) });
       };
 
-      // 1. browser-and-ui: 1st ego.* call OR 1st .tsx/.jsx/.css read/edit/write (when ego-browser installed AND package.json has frontend/UI deps or dev/preview script)
-      if (!surfaced.has("browser-and-ui")) {
-        const isEgoTool = toolName.startsWith("ego")
-          || (toolName === "codemode" && typeof input.code === "string" && EGO_CALL_RE.test(input.code));
-        if (isEgoTool) {
-          emitOnce("browser-and-ui");
-        } else if ((toolName === "read" || toolName === "edit" || toolName === "write") && checkEgoInstalled()) {
-          const hasUiProject = effectiveCwd ? hasFrontendUiProject(effectiveCwd) : true;
-          if (hasUiProject) {
-            const paths = extractMentionedPathsFromEvent(event);
-            if (paths.some((p) => UI_FILE_EXT_RE.test(p.replace(/\?\/.+\/[ims]*$/, "").replace(/(?:::|:).*$/, "")))) {
-              emitOnce("browser-and-ui");
-            }
+      // Phase 1 — Target-tool suppression: once the agent already invoked a domain's target
+      // tool(s), permanently suppress that domain's tactical card so it NEVER fires post-hoc.
+      if (toolName.startsWith("ego") || (codeStr && EGO_CALL_RE.test(codeStr))) {
+        surfaced.add("browser-and-ui");
+      }
+      if (
+        toolName === "docs_search"
+        || toolName === "web_search"
+        || toolName === "web_fetch"
+        || toolName === "context7"
+        || (codeStr && RESEARCH_CODEMODE_RE.test(codeStr))
+      ) {
+        surfaced.add("research-and-vaults");
+      }
+      if (
+        toolName === "subagent"
+        || toolName === "subagent_send"
+        || toolName === "subagent_resume"
+        || toolName === "mcp__t3-code__delegate_task"
+        || toolName === "t3_thread_send"
+        || callAlreadyUsesPingOrPipe(event, resultText)
+      ) {
+        surfaced.add("shell-frames-and-teams");
+      }
+      if (codeStr && PROBE_OR_VERIFY_CALL_RE.test(codeStr)) {
+        surfaced.add("code-and-debugging");
+      }
+
+      // Phase 2 — Upstream discovery ONLY (`ls`, `find`, `read`) BEFORE the target tool is used.
+      if (toolName !== "ls" && toolName !== "find" && toolName !== "read") {
+        return triggered;
+      }
+
+      const cleanPaths = extractMentionedPathsFromEvent(event).map((p) =>
+        p.replace(/\?\/.+\/[ims]*$/, "").replace(/(?:::|:).*$/, "").replace(/\\/g, "/"),
+      );
+
+      // 1. browser-and-ui: upstream discovery of .tsx/.jsx/.css/.scss via read/ls/find
+      //    (when ego-browser is installed AND project has frontend/UI deps or dev/preview script)
+      if (!surfaced.has("browser-and-ui") && checkEgoInstalled()) {
+        const hasUiProject = effectiveCwd ? hasFrontendUiProject(effectiveCwd) : true;
+        if (hasUiProject) {
+          const foundUi = toolName === "read"
+            ? cleanPaths.some((p) => UI_FILE_EXT_RE.test(p))
+            : UI_FILE_ENTRY_RE.test(resultText);
+          if (foundUi) {
+            emitOnce("browser-and-ui");
           }
         }
       }
 
-      // 2. research-and-vaults: >=30 .md files from find/ls OR 1st docs_search/web_search
+      // 2. research-and-vaults: upstream discovery of >=30 .md/.mdx files via find/ls/read
       if (!surfaced.has("research-and-vaults")) {
-        if (toolName === "docs_search" || toolName === "web_search") {
+        const mdMatches = resultText.match(/\.mdx?\b/gi);
+        if (mdMatches && mdMatches.length >= 30) {
           emitOnce("research-and-vaults");
-        } else if (toolName === "find" || toolName === "ls") {
-          const mdMatches = resultText.match(/\.mdx?\b/gi);
-          if (mdMatches && mdMatches.length >= 30) {
-            emitOnce("research-and-vaults");
-          }
         }
       }
 
-      // 3. shell-frames-and-teams: 1st un-pinged delegation call only (script duplication is
-      //    owned by the compiled conjunctive strategy `script-dup-patch.yaml`, never a raw >=25L line-count trigger).
-      // Skip when the triggering call ALREADY uses `@ping` or `{{@...}}`!
-      if (!surfaced.has("shell-frames-and-teams") && !callAlreadyUsesPingOrPipe(event, resultText)) {
-        if (
-          toolName === "subagent"
-          || toolName === "subagent_send"
-          || toolName === "subagent_resume"
-          || toolName === "mcp__t3-code__delegate_task"
-          || toolName === "t3_thread_send"
-        ) {
+      // 3. shell-frames-and-teams: upstream discovery of .pi/agents, LEDGER.md, or >=4 workspace
+      //    packages/extensions via ls/find/read BEFORE subagent delegation has occurred
+      if (!surfaced.has("shell-frames-and-teams") && hasSubagentTools !== false) {
+        let foundTeamSurface = cleanPaths.some((p) => TEAM_OR_AGENT_PATH_RE.test(p));
+        if (!foundTeamSurface && (toolName === "ls" || toolName === "find")) {
+          if (TEAM_OR_AGENT_PATH_RE.test(resultText)) {
+            foundTeamSurface = true;
+          } else {
+            const pkgs = new Set<string>();
+            for (const m of resultText.matchAll(MULTI_WORKSPACE_ENTRY_RE)) {
+              if (m[1]) pkgs.add(m[1]);
+            }
+            if (pkgs.size >= 4) foundTeamSurface = true;
+          }
+        }
+        if (foundTeamSurface) {
           emitOnce("shell-frames-and-teams", { hasSubagentTools: true });
         }
       }
 
-      // 4. code-and-debugging: 2nd consecutive same-family test failure OR 1st probe.*/verify.* call
-      if (!useExternalTwoStrike && toolName === "bash") {
-        const cmd = typeof input.command === "string" ? input.command : "";
-        if (TEST_CMD_RE.test(cmd)) {
-          if (isBashFailure(event) || isToolError(event)) {
-            const fam = extractTestFamily(cmd);
-            if (fam === lastFailedTestFamily) {
-              consecutiveTestFailures += 1;
-            } else {
-              lastFailedTestFamily = fam;
-              consecutiveTestFailures = 1;
-            }
-            if (consecutiveTestFailures >= 2) {
-              emitOnce("code-and-debugging");
-            }
-          } else {
-            consecutiveTestFailures = 0;
-            lastFailedTestFamily = "";
-          }
-        }
-      }
+      // 4. code-and-debugging: upstream discovery of test/spec files via read or >=3 test files via ls/find
+      //    BEFORE probe.*/verify.*/tx.fork has been used
       if (!surfaced.has("code-and-debugging")) {
-        if (extra.twoStrikeTriggered) {
-          emitOnce("code-and-debugging");
-        } else if (toolName === "codemode" && typeof input.code === "string" && PROBE_OR_VERIFY_CALL_RE.test(input.code)) {
+        const foundTests = toolName === "read"
+          ? cleanPaths.some((p) => TEST_FILE_PATH_RE.test(p))
+          : (resultText.match(TEST_FILE_LIST_RE)?.length ?? 0) >= 3;
+        if (foundTests) {
           emitOnce("code-and-debugging");
         }
       }

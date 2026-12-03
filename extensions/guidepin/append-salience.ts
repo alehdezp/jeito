@@ -522,6 +522,54 @@ export function isToolError(event: ToolResultLike): boolean {
   return false;
 }
 
+function lspFilesHaveErrors(files: unknown, explicitErrorsZero: boolean): boolean {
+  if (!Array.isArray(files)) return false;
+  for (const item of files) {
+    const f = asRecord(item);
+    if (!f) continue;
+    if (f.status === "error") return true;
+    if (f.status === "diagnostics" && !explicitErrorsZero) return true;
+    if (Array.isArray(f.diagnostics)) {
+      for (const diag of f.diagnostics) {
+        const d = asRecord(diag);
+        if (!d) continue;
+        if (d.severity === 1 || d.severity === "error" || d.severity === undefined) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Returns true when `lsp_validate` reported errors, failed, or verified nothing clean.
+ *  Prevents `ok: true, status: "warning", errors: 1` from falsely promoting `L1_STATIC`
+ *  or clearing 2-strike error state. */
+export function isLspValidateFailure(event: ToolResultLike): boolean {
+  if (isToolError(event)) return true;
+  let sawExplicitClean = false;
+  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+    if (!container) continue;
+    if (container.ok === false || container.status === "error" || container.failure) return true;
+    const env = asRecord(container.envelope);
+    if (env?.status === "error") return true;
+    const errors = typeof container.errors === "number" && Number.isFinite(container.errors) ? container.errors : undefined;
+    if (errors !== undefined && errors > 0) return true;
+    if (lspFilesHaveErrors(container.files, errors === 0)) return true;
+    if (container.status === "warning") {
+      if (errors === undefined || errors > 0 || container.clean === false) return true;
+    }
+    if (container.clean === false && (container.checked === 0 || errors === undefined)) return true;
+    if (container.clean === true && (errors === undefined || errors === 0)) {
+      sawExplicitClean = true;
+    }
+  }
+  if (sawExplicitClean) return false;
+  const text = extractResultText(event.content);
+  if (/\bseverity\s+1\s*:/i.test(text) || /\b[1-9]\d*\s+error(?:s)?\b/i.test(text) || /LSP validation could not start/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 function extractFailureFingerprint(event: ToolResultLike): string {
   const verify = extractVerifyResult(event);
   let raw = "";
@@ -1012,7 +1060,7 @@ export function createTwoStrikeTracker(options: TwoStrikeTrackerOptions = {}) {
       }
 
       if (toolName === "lsp_validate") {
-        if (isToolError(event)) {
+        if (isLspValidateFailure(event)) {
           return recordFailure(extractFailureFingerprint(event), "lsp_validate");
         }
         if (mutatedSinceLastCheck) {
@@ -1046,7 +1094,7 @@ export function createTwoStrikeTracker(options: TwoStrikeTrackerOptions = {}) {
 }
 
 export interface DuplicateSpinTrigger {
-  reason: "identical-no-evidence-loop";
+  reason: "identical-no-evidence-loop" | "repeated-unchanged-read";
   toolName: string;
   count: number;
   detail: string;
@@ -1085,35 +1133,111 @@ function isRunningJobPoll(event: ToolResultLike): boolean {
   return false;
 }
 
-function duplicateCallSignature(event: ToolResultLike): string | null {
-  const toolName = (event.toolName ?? "").trim();
-  if (!toolName) return null;
-  const canonicalArgs = JSON.stringify(canonicalizeJson(event.input ?? {}));
+function computeResultDigest(event: ToolResultLike): string {
   const text = extractResultText(event.content).trim();
   const structured = event.structuredContent !== undefined
     ? JSON.stringify(canonicalizeJson(event.structuredContent))
     : "";
-  const resultDigest = createHash("sha256")
+  return createHash("sha256")
     .update(`${Boolean(event.isError)}\0${text}\0${structured}`)
     .digest("hex");
+}
+
+function duplicateCallSignature(event: ToolResultLike): string | null {
+  const toolName = (event.toolName ?? "").trim();
+  if (!toolName) return null;
+  const canonicalArgs = JSON.stringify(canonicalizeJson(event.input ?? {}));
+  const resultDigest = computeResultDigest(event);
   return createHash("sha256")
     .update(`${toolName}\0${canonicalArgs}\0${resultDigest}`)
     .digest("hex");
 }
 
-/** Zero-false-positive 3-turn identical no-evidence duplicate-call detector.
- *  Fires ONLY when 3 consecutive tool calls invoke the exact same normalized
- *  toolName + canonicalArgs + resultDigest with zero new evidence and no running job. */
+function normalizeSpinPath(raw: string): string {
+  return raw.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/:full$/i, "");
+}
+
+/** Extracts full-file read target(s) suitable for wave-wide unchanged repeat tracking.
+ *  Excludes filtered (`grep`/`?/pattern/`), ranged (`:10..20`), symbol (`::Sym`), and `#HASH` check reads. */
+function extractFullReadTargets(input: unknown): string[] {
+  const rec = asRecord(input);
+  if (!rec) return [];
+  if (typeof rec.grep === "string" && rec.grep.trim()) return [];
+  const rawList: string[] = [];
+  if (typeof rec.path === "string" && rec.path.trim()) rawList.push(rec.path.trim());
+  if (Array.isArray(rec.paths)) {
+    for (const p of rec.paths) {
+      if (typeof p === "string" && p.trim()) rawList.push(p.trim());
+    }
+  }
+  const cwdPrefix = typeof rec.cwd === "string" && rec.cwd.trim() ? `${rec.cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "")}::` : "";
+  const out: string[] = [];
+  for (const raw of rawList) {
+    if (raw.includes("::") || raw.includes("?/") || /#[0-9a-f]{6,16}$/i.test(raw)) continue;
+    // Reject line-range selectors like `src/a.ts:10..40`, `src/a.ts:10+20`, `src/a.ts:10-`, `src/a.ts:10`, or `:raw`
+    const withoutDrive = /^[A-Za-z]:/.test(raw) ? raw.slice(2) : raw;
+    const colonIdx = withoutDrive.indexOf(":");
+    if (colonIdx >= 0) {
+      const suffix = withoutDrive.slice(colonIdx + 1).trim();
+      if (suffix.toLowerCase() !== "full") continue;
+    }
+    const norm = normalizeSpinPath(raw);
+    if (norm) out.push(`${cwdPrefix}${norm}`);
+  }
+  return [...new Set(out)];
+}
+
+function isCompressToolEvent(event: ToolResultLike): boolean {
+  const toolName = (event.toolName ?? "").trim();
+  if (toolName === "compress") return true;
+  if (toolName === "tools") {
+    const input = asRecord(event.input);
+    const details = asRecord(event.details);
+    return input?.request === "compress" || details?.executedTool === "compress";
+  }
+  return false;
+}
+
+/** Identical no-evidence duplicate-call & wave-wide unchanged repeat-read detector.
+ *  1) Fires `identical-no-evidence-loop` when `threshold` consecutive calls invoke the exact
+ *     same normalized toolName + canonicalArgs + resultDigest (skipping running job polls).
+ *  2) Tracks non-consecutive repeat full reads of unchanged files across the current wave
+ *     (NOT resetting on intervening tool calls; invalidating on edit/write of that path,
+ *     content digest change, compress, or new user turn reset). */
 export function createDuplicateSpinTracker(threshold = 3) {
   let lastSignature: string | null = null;
   let streak = 0;
+  const repeatReadCounts = new Map<string, { count: number; digest: string; target: string }>();
+
+  const invalidatePaths = (paths: readonly string[]) => {
+    if (paths.length === 0 || repeatReadCounts.size === 0) return;
+    const normMutated = paths.map(normalizeSpinPath).filter(Boolean);
+    for (const key of Array.from(repeatReadCounts.keys())) {
+      const keyPath = key.includes("::") ? key.slice(key.indexOf("::") + 2) : key;
+      if (
+        normMutated.some(
+          (m) => keyPath === m || keyPath.endsWith(`/${m}`) || m.endsWith(`/${keyPath}`),
+        )
+      ) {
+        repeatReadCounts.delete(key);
+      }
+    }
+  };
 
   return {
     reset() {
       lastSignature = null;
       streak = 0;
+      repeatReadCounts.clear();
     },
     observeToolResult(event: ToolResultLike): DuplicateSpinTrigger | null {
+      const toolName = (event.toolName ?? "").trim();
+      if (isCompressToolEvent(event) && !isToolError(event)) {
+        repeatReadCounts.clear();
+      } else if ((toolName === "edit" || toolName === "write") && !isToolError(event)) {
+        invalidatePaths(extractEditedPaths(event));
+      }
+
       if (isRunningJobPoll(event)) {
         lastSignature = null;
         streak = 0;
@@ -1131,19 +1255,49 @@ export function createDuplicateSpinTracker(threshold = 3) {
         lastSignature = sig;
         streak = 1;
       }
+
+      // Update wave-wide non-consecutive repeat full-read tracker for non-error reads
+      let repeatReadHit: DuplicateSpinTrigger | null = null;
+      const fullTargets = toolName === "read" && !isToolError(event) ? extractFullReadTargets(event.input) : [];
+      if (fullTargets.length > 0) {
+        const digest = computeResultDigest(event);
+        for (const key of fullTargets) {
+          const displayTarget = key.includes("::") ? key.slice(key.indexOf("::") + 2) : key;
+          const prev = repeatReadCounts.get(key);
+          if (prev && prev.digest === digest) {
+            const nextCount = prev.count + 1;
+            if (nextCount >= threshold) {
+              repeatReadCounts.delete(key);
+              if (!repeatReadHit) {
+                repeatReadHit = {
+                  reason: "repeated-unchanged-read",
+                  toolName: "read",
+                  count: nextCount,
+                  detail: `read("${displayTarget}") repeated ${nextCount} times across this wave with unchanged output`,
+                };
+              }
+            } else {
+              repeatReadCounts.set(key, { count: nextCount, digest, target: displayTarget });
+            }
+          } else {
+            repeatReadCounts.set(key, { count: 1, digest, target: displayTarget });
+          }
+        }
+      }
+
       if (streak >= threshold) {
         const count = streak;
-        const toolName = (event.toolName ?? "unknown").trim();
         lastSignature = null;
         streak = 0;
+        for (const key of fullTargets) repeatReadCounts.delete(key);
         return {
           reason: "identical-no-evidence-loop",
-          toolName,
+          toolName: toolName || "unknown",
           count,
-          detail: `${toolName} repeated ${count} consecutive times with identical args and identical output`,
+          detail: `${toolName || "unknown"} repeated ${count} consecutive times with identical args and identical output`,
         };
       }
-      return null;
+      return repeatReadHit;
     },
   };
 }

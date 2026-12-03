@@ -3,7 +3,7 @@
 // any LLM calls, disk churn, or unbounded memory growth.
 
 import { createHash } from "node:crypto";
-import { extractEditedPaths, isBashFailure, isToolError } from "./append-salience.ts";
+import { extractEditedPaths, isBashFailure, isLspValidateFailure, isToolError } from "./append-salience.ts";
 import type { HookImmunityContext } from "./hook-arbiter.ts";
 
 export const SIGNAL_RING_CAPACITY = 64;
@@ -562,7 +562,7 @@ export class SignalRingBuffer {
     }
 
     // 2. Track refs / lsp_validate / verify for Golden-Turn Immunity
-    if (toolName === "refs" || toolName === "lsp_validate") {
+    if (toolName === "refs" || (toolName === "lsp_validate" && !isLspValidateFailure(event))) {
       this.lastVerifyOrGraphTurn = this.turn;
       this.consecutiveEditTurns = 0;
     }
