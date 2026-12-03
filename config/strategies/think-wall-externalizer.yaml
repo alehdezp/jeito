@@ -1,0 +1,20 @@
+id: think-wall-externalizer
+version: 1
+mode: active
+phase: tool_result
+tier: 1
+confidence: 0.92
+priority: 18
+dedupe_key: think-wall-externalizer
+when:
+  all:
+    - signal: thinking_chars_gte
+      value: 10000
+    - signal: runtime_probes_before_tool_eq
+      value: 0
+    - signal: multi_section_spec_in_context
+      value: true
+payload: "[1-strike-probe] {{thinking_k}}K reasoning chars with 0 prior runtime probes on a multi-section spec; executable 10-20L probes externalize state matrices outside volatile reasoning."
+positive_signal: runtime_probe_executed_within_2_turns
+degradation_signal: second_think_wall_without_probe
+resolve_signal: runtime_probe_executed

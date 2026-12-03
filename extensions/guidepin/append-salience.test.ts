@@ -26,7 +26,7 @@ import {
   latestRefreshBucket,
   tokenBucket,
 } from "./append-salience.ts";
-import promptRuntime, { LENS_ENTRY_TYPE, PARENT_FRAMES_MOUNTED_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
+import promptRuntime, { LENS_ENTRY_TYPE, PARENT_FRAMES_MOUNTED_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, STRATEGY_CUSTOM_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
 import { COMPLETION_CLAIM_GATE_ENTRY_TYPE } from "./completion-claim-gate.ts";
 import { PLAYBOOK_SURFACED_ENTRY_TYPE } from "./rehydrate-and-playbooks.ts";
 
@@ -160,13 +160,18 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
   assert.deepEqual(
     [...handlers.keys()].sort(),
     [
+      "agent_before_settle",
       "agent_end",
       "agent_settled",
       "before_agent_start",
+      "context",
+      "message_end",
+      "message_update",
       "session_before_compact",
       "session_compact",
       "session_compact_failed",
       "session_start",
+      "tool_call",
       "tool_result",
     ],
   );
@@ -181,6 +186,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     POST_COMPRESS_RECALL_ENTRY_TYPE,
     PARENT_FRAMES_MOUNTED_ENTRY_TYPE,
     PLAYBOOK_SURFACED_ENTRY_TYPE,
+    STRATEGY_CUSTOM_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");

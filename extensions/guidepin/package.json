@@ -23,6 +23,6 @@
     "skills": []
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test append-salience.test.ts prompt-sections.test.ts completion-claim-gate.test.ts v8-rehydrate-and-playbooks.test.ts && python3 -B -m unittest discover -s tests -p 'test_*.py'"
+    "test": "node --experimental-strip-types --test append-salience.test.ts prompt-sections.test.ts completion-claim-gate.test.ts v8-rehydrate-and-playbooks.test.ts strategy-compiler-and-arbiter.test.ts && python3 -B -m unittest discover -s tests -p 'test_*.py'"
   }
 }

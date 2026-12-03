@@ -4,7 +4,6 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { isSecretWorkspacePath, redactSecretsText } from "../shell/secret-redactor.ts";
 import { estimateStringTokens, extractEditedPaths, isBashFailure, isToolError } from "./append-salience.ts";
 import { parsePromptSections } from "./prompt-sections.ts";
@@ -19,6 +18,8 @@ export const STANDING_CAPSULE_MAX_BYTES = 4 * 1024;
 export const MAX_REHYDRATE_TARGETS = 12;
 export const MAX_WORKING_SET_FILES = 8;
 export const MAX_PLAYBOOK_CARD_TOKENS = 380;
+export const MAX_BOUNDARY_CONTRACT_LINES = 80;
+export const BOUNDARY_REANCHOR_SUBAGENT_THRESHOLD = 2;
 
 export type PlaybookDomain =
   | "browser-and-ui"
@@ -49,12 +50,7 @@ export interface CompletionGateSnapshotLike {
 }
 
 export function resolvePlaybooksDir(): string {
-  const resolved = resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/playbooks");
-  const norm = resolved.replace(/\\/g, "/");
-  if (/^(?:\/private)?\/tmp\/|\/stage-v\d+\//i.test(norm)) {
-    return "docs/playbooks";
-  }
-  return resolved;
+  return "jeito:playbooks";
 }
 
 function sanitizeFrameSessionKey(raw: string): string {
@@ -612,43 +608,19 @@ export function buildInTurnPostCompressRehydration(input: BuildInTurnRehydration
     if (dedupedTargets.length >= MAX_REHYDRATE_TARGETS) break;
   }
 
-  // Auto-include small (<=60L) active working-set `.d.ts` ambient declaration files during post-compress rehydration
+  // Generalized boundary-reanchor contract selection: salience-rank active working-set <=80L
+  // contracts, configs, types, and doctrines (VOICE.md, LENS.md, AGENTS.md, types.ts, .d.ts, schema.*).
   if (dedupedTargets.length < MAX_REHYDRATE_TARGETS) {
-    const dtsCandidates: Array<{ rel: string; canon: string }> = [];
-    const seenDtsCanon = new Set<string>();
-    for (const w of input.workingSet ?? []) {
-      if (!/\.d\.ts$/i.test(w.path) || seenDtsCanon.has(w.canonicalPath) || isSensitiveRehydratePath(w.canonicalPath)) continue;
-      seenDtsCanon.add(w.canonicalPath);
-      dtsCandidates.push({ rel: w.path, canon: w.canonicalPath });
-    }
-    for (const dirtyRel of listGitDirtyWorkspaceFiles(realCwd, MAX_WORKING_SET_FILES)) {
-      if (!/\.d\.ts$/i.test(dirtyRel)) continue;
-      const abs = resolve(realCwd, dirtyRel);
-      let canon = abs;
-      try {
-        if (!existsSync(abs) || !statSync(abs).isFile()) continue;
-        canon = realpathSync(abs);
-      } catch {
-        continue;
-      }
-      if (seenDtsCanon.has(canon) || isSensitiveRehydratePath(canon)) continue;
-      seenDtsCanon.add(canon);
-      dtsCandidates.push({ rel: dirtyRel, canon });
-    }
-    for (const cand of dtsCandidates) {
+    const salientContracts = selectSalientSmallContracts(realCwd, input.workingSet ?? [], {
+      maxLines: MAX_BOUNDARY_CONTRACT_LINES,
+      limit: MAX_REHYDRATE_TARGETS - dedupedTargets.length,
+    });
+    for (const cand of salientContracts) {
       if (dedupedTargets.length >= MAX_REHYDRATE_TARGETS) break;
       const normRel = cand.rel.replace(/\\/g, "/");
       if (seenTargets.has(normRel) || seenTargets.has(cand.canon)) continue;
-      try {
-        if (!isWithinDir(realCwd, cand.canon)) continue;
-        const st = statSync(cand.canon);
-        if (!st.isFile() || st.size > REHYDRATE_MAX_FILE_BYTES) continue;
-        const normalized = normalizeToLF(readFileSync(cand.canon, "utf8"));
-        const lineCount = normalized.length === 0 ? 0 : normalized.split("\n").length;
-        if (lineCount > 60) continue;
-        seenTargets.add(normRel);
-        dedupedTargets.push(normRel);
-      } catch {}
+      seenTargets.add(normRel);
+      dedupedTargets.push(normRel);
     }
   }
 
@@ -853,6 +825,123 @@ export function extractRehydrateTargetsFromCompressEvent(event: any): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Generalized Boundary-Reanchor Capsule (Post-Compress OR >=2 Subagent Receipts)
+// ---------------------------------------------------------------------------
+
+const SALIENT_CONTRACT_BASENAME_RE =
+  /^(?:VOICE|LENS|AGENTS|AGENTS\.override|CLAUDE|CONVENTIONS)\.md$|^types\.(?:d\.)?ts$|^schema\.[a-z0-9]+$|^tsconfig(?:\.[^.]+)?\.json$/i;
+const SALIENT_CONTRACT_EXT_RE = /\.(?:d\.ts|proto|graphql|gql)$/i;
+const SALIENT_CONTRACT_DIR_RE = /(?:^|\/)(?:contracts?|schemas?|config)\/[^/]+\.(?:ya?ml|json|ts|d\.ts|sql|md)$/i;
+
+export function isSalientSmallContractPath(rawPath: string): boolean {
+  const norm = String(rawPath ?? "").replace(/\\/g, "/").trim();
+  if (!norm || isSensitiveRehydratePath(norm)) return false;
+  const base = basename(norm);
+  if (SALIENT_CONTRACT_BASENAME_RE.test(base)) return true;
+  if (SALIENT_CONTRACT_EXT_RE.test(norm)) return true;
+  if (SALIENT_CONTRACT_DIR_RE.test(norm)) return true;
+  return false;
+}
+
+export function scoreSmallContractSalience(relPath: string, op: string, at: number): number {
+  const norm = String(relPath ?? "").replace(/\\/g, "/").trim();
+  const base = basename(norm);
+  let score = 0;
+  if (/^(?:VOICE|LENS|AGENTS|AGENTS\.override)\.md$/i.test(base)) score += 40;
+  else if (/^(?:types\.(?:d\.)?ts|schema\.[a-z0-9]+)$/i.test(base) || /\.d\.ts$/i.test(norm)) score += 35;
+  else if (/^(?:CLAUDE|CONVENTIONS)\.md$/i.test(base) || /^tsconfig/i.test(base)) score += 28;
+  else score += 20;
+
+  if (op === "edit" || op === "write") score += 20;
+  else if (op === "read") score += 12;
+  else if (op === "dirty") score += 8;
+
+  if (Number.isFinite(at) && at > 0) {
+    score += Math.min(10, Math.floor(at / 1_000_000_000_000));
+  }
+  return score;
+}
+
+export function selectSalientSmallContracts(
+  realCwd: string,
+  workingSet: readonly WorkingSetEntry[],
+  opts: { maxLines?: number; limit?: number } = {},
+): Array<{ rel: string; canon: string; lineCount: number; salience: number }> {
+  let canonCwd = resolve(realCwd);
+  try { canonCwd = realpathSync(canonCwd); } catch {}
+  const maxLines = opts.maxLines ?? MAX_BOUNDARY_CONTRACT_LINES;
+  const limit = opts.limit ?? 6;
+  const rawCandidates: Array<{ rel: string; canon: string; op: string; at: number }> = [];
+  const seenCanon = new Set<string>();
+
+  for (const w of workingSet) {
+    if (!isSalientSmallContractPath(w.path) || seenCanon.has(w.canonicalPath) || isSensitiveRehydratePath(w.canonicalPath)) {
+      continue;
+    }
+    seenCanon.add(w.canonicalPath);
+    rawCandidates.push({ rel: w.path, canon: w.canonicalPath, op: w.op, at: w.at });
+  }
+  for (const dirtyRel of listGitDirtyWorkspaceFiles(canonCwd, MAX_WORKING_SET_FILES * 2)) {
+    if (!isSalientSmallContractPath(dirtyRel)) continue;
+    const abs = resolve(canonCwd, dirtyRel);
+    let canon = abs;
+    try {
+      if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+      canon = realpathSync(abs);
+    } catch {
+      continue;
+    }
+    if (seenCanon.has(canon) || isSensitiveRehydratePath(canon)) continue;
+    seenCanon.add(canon);
+    rawCandidates.push({ rel: dirtyRel, canon, op: "dirty", at: 0 });
+  }
+
+  const scored: Array<{ rel: string; canon: string; lineCount: number; salience: number; at: number }> = [];
+  for (const cand of rawCandidates) {
+    try {
+      let resolvedCanon = cand.canon;
+      try {
+        resolvedCanon = realpathSync(cand.canon);
+      } catch {
+        resolvedCanon = realpathSync(resolve(canonCwd, cand.rel));
+      }
+      if (!isWithinDir(canonCwd, resolvedCanon)) continue;
+      const st = statSync(resolvedCanon);
+      if (!st.isFile() || st.size > REHYDRATE_MAX_FILE_BYTES) continue;
+      const normalized = normalizeToLF(readFileSync(resolvedCanon, "utf8"));
+      const lineCount = normalized.length === 0 ? 0 : normalized.split("\n").length;
+      if (lineCount > maxLines) continue;
+      scored.push({
+        rel: cand.rel.replace(/\\/g, "/"),
+        canon: resolvedCanon,
+        lineCount,
+        salience: scoreSmallContractSalience(cand.rel, cand.op, cand.at),
+        at: cand.at,
+      });
+    } catch {}
+  }
+
+  scored.sort((a, b) => (b.salience - a.salience) || (b.at - a.at) || a.rel.localeCompare(b.rel));
+  return scored.slice(0, limit).map(({ rel, canon, lineCount, salience }) => ({ rel, canon, lineCount, salience }));
+}
+
+export function buildBoundaryReanchorCapsule(
+  input: BuildInTurnRehydrationInput & { triggerReason?: "compress" | "session_compact" | "subagent_receipts" },
+): InTurnRehydrationOutput {
+  const base = buildInTurnPostCompressRehydration(input);
+  if (input.triggerReason === "subagent_receipts" && base.text) {
+    return {
+      ...base,
+      text: base.text.replace(
+        "[Post-Compress Rehydration Capsule — Standing Policy & Active Working Set]",
+        "[Boundary-Reanchor Capsule — Standing Policy & Salient Active Contracts]",
+      ),
+    };
+  }
+  return base;
+}
+
+// ---------------------------------------------------------------------------
 // Once-Per-Domain Situational Playbook Auto-Triggers (<= 380 tokens per card)
 // ---------------------------------------------------------------------------
 
@@ -877,10 +966,8 @@ export function buildDomainPlaybookCard(
     "shell-frames-and-teams": "shell-frames-and-teams.md",
     "code-and-debugging": "code-and-debugging.md",
   };
-  const normDir = String(playbooksDir ?? "").replace(/\\/g, "/");
-  const filePath = /^(?:\/private)?\/tmp\/|\/stage-v\d+\//i.test(normDir)
-    ? `docs/playbooks/${fileMap[domain]}`
-    : join(playbooksDir, fileMap[domain]);
+  void playbooksDir;
+  const filePath = `jeito:playbooks/${fileMap[domain]}`;
 
   let card: string;
   switch (domain) {
@@ -1119,7 +1206,8 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
         }
       }
 
-      // 3. shell-frames-and-teams: 1st subagent/delegate_task OR 1st >=25L codemode/bash script
+      // 3. shell-frames-and-teams: 1st un-pinged delegation call only (script duplication is
+      //    owned by the compiled conjunctive strategy `script-dup-patch.yaml`, never a raw >=25L line-count trigger).
       // Skip when the triggering call ALREADY uses `@ping` or `{{@...}}`!
       if (!surfaced.has("shell-frames-and-teams") && !callAlreadyUsesPingOrPipe(event, resultText)) {
         if (
@@ -1130,17 +1218,6 @@ export function createDomainPlaybookTracker(options: DomainPlaybookTriggerDetect
           || toolName === "t3_thread_send"
         ) {
           emitOnce("shell-frames-and-teams", { hasSubagentTools: true });
-        } else if (toolName === "codemode" && typeof input.code === "string") {
-          if (input.code.split(/\r?\n/).length >= 25) {
-            emitOnce("shell-frames-and-teams", { hasSubagentTools });
-          }
-        } else if (toolName === "bash" && typeof input.command === "string") {
-          const cmdText = input.command;
-          const isPlainPythonOrHeredocScript = /^\s*(?:(?:\S*\/)?(?:\.?venv\/bin\/)?python3?\b|cat\s+<<)/im.test(cmdText)
-            || /<<\s*['"]?(?:PY|PYTHON|EOF|END)['"]?/i.test(cmdText);
-          if (cmdText.split(/\r?\n/).length >= 25 && hasSubagentTools === true && !isPlainPythonOrHeredocScript) {
-            emitOnce("shell-frames-and-teams", { hasSubagentTools: true });
-          }
         }
       }
 

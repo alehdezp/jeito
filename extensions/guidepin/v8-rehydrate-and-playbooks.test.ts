@@ -244,7 +244,7 @@ test("Once-per-domain situational playbook auto-triggers respect <=380 token cap
     const card = buildDomainPlaybookCard(domain);
     const tok = estimateStringTokens(card);
     assert.ok(tok <= MAX_PLAYBOOK_CARD_TOKENS, `${domain} card exceeded 380 tokens (${tok})`);
-    assert.match(card, new RegExp(`${domain}\\.md`));
+    assert.match(card, new RegExp(`read\\("jeito:playbooks/${domain}\\.md"\\)`));
   }
 
   // 2. Verify exact first-contact triggers + strictly once-per-session deduplication (never re-arm on compress)
@@ -265,9 +265,11 @@ test("Once-per-domain situational playbook auto-triggers respect <=380 token cap
   assert.equal(r1[0]!.domain, "research-and-vaults");
   assert.equal(tracker.observeToolResult({ toolName: "docs_search", content: [] }).length, 0);
 
-  // shell-frames-and-teams on >=25-line codemode script
+  // shell-frames-and-teams MUST NOT fire on a 1-shot >=25-line codemode script (owned by script-dup-patch.yaml);
+  // it fires on 1st un-pinged delegation instead!
   const longCode = Array.from({ length: 26 }, (_, i) => `const x${i} = ${i};`).join("\n");
-  const s1 = tracker.observeToolResult({ toolName: "codemode", input: { code: longCode }, content: [] });
+  assert.equal(tracker.observeToolResult({ toolName: "codemode", input: { code: longCode }, content: [] }).length, 0);
+  const s1 = tracker.observeToolResult({ toolName: "subagent", input: { task: "hi" }, content: [] });
   assert.equal(s1.length, 1);
   assert.equal(s1[0]!.domain, "shell-frames-and-teams");
   assert.equal(tracker.observeToolResult({ toolName: "subagent", input: { task: "hi" }, content: [] }).length, 0);

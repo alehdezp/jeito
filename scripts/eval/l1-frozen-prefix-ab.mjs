@@ -26,6 +26,8 @@ import {
 } from "./lens4-true-ablation.mjs";
 import { parseSessionJsonl } from "./prefix-replay-oracle.mjs";
 import { extractJeitoRev } from "./jeito-pulse.mjs";
+import { parseStrategyYaml } from "../../extensions/guidepin/strategy-runtime.ts";
+import { estimateStringTokens } from "../../extensions/guidepin/append-salience.ts";
 
 const __dirname = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -255,6 +257,11 @@ export function slicePrefixBeforeTurn(entries, turn, options = {}) {
       ? swapAddendumInChain(trimmedChain, options.addendumContent)
       : { swappedCount: 0, targetRev: originalJeitoRev };
 
+  const cueInjection =
+    typeof options.cueText === "string" && options.cueText.trim().length > 0
+      ? injectCueIntoPrefixChain(trimmedChain, options.cueText)
+      : { injected: false, targetRole: null, cueTokens: 0 };
+
   const headerClone = structuredClone(headerEntry.obj);
   if (options.newCwd) headerClone.cwd = options.newCwd;
 
@@ -271,8 +278,53 @@ export function slicePrefixBeforeTurn(entries, turn, options = {}) {
     originalJeitoRev,
     swappedAddendumRev: swapResult.targetRev,
     systemEntriesSwapped: swapResult.swappedCount,
+    cueInjection,
     historicalAction,
   };
+}
+
+/**
+ * Build a neutral equal-token sham cue matching the exact line count and token budget of treatmentCue.
+ */
+export function buildEqualTokenShamCue(treatmentCue) {
+  const clean = String(treatmentCue ?? "").trim();
+  if (!clean) return "";
+  const targetTokens = estimateStringTokens(clean);
+  const neutralWords = [
+    "[telemetry]", "session", "state", "snapshot", "recorded", "at", "checkpoint", "boundary",
+    "for", "diagnostic", "parity", "control", "baseline", "observation", "context", "metadata",
+    "preserved", "without", "altering", "active", "workspace", "files", "or", "pending", "checks",
+  ];
+  const out = [];
+  let idx = 0;
+  while (estimateStringTokens(out.join(" ")) < targetTokens && idx < 200) {
+    out.push(neutralWords[idx % neutralWords.length]);
+    idx += 1;
+  }
+  return out.join(" ");
+}
+
+/**
+ * Inject a strategy/sham cue into the last toolResult of the frozen prefix chain (0 lineage breaks).
+ */
+export function injectCueIntoPrefixChain(chain, cueText) {
+  const cue = String(cueText ?? "").trim();
+  if (!cue) return { injected: false, targetRole: null, cueTokens: 0 };
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const msg = chain[i]?.message;
+    if (!msg) continue;
+    if (msg.role === "toolResult" || msg.role === "tool") {
+      if (Array.isArray(msg.content)) {
+        msg.content.push({ type: "text", text: `\n\n${cue}` });
+      } else if (typeof msg.content === "string") {
+        msg.content = `${msg.content}\n\n${cue}`;
+      } else {
+        msg.content = [{ type: "text", text: cue }];
+      }
+      return { injected: true, targetRole: msg.role, cueTokens: estimateStringTokens(cue) };
+    }
+  }
+  return { injected: false, targetRole: null, cueTokens: estimateStringTokens(cue) };
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +420,7 @@ export async function runSingleNextActionSample(options) {
 
   const prefix = slicePrefixBeforeTurn(entries, turn, {
     addendumContent: resolvedAddendum,
+    cueText: options.cueText ?? null,
     continuePrompt,
     newCwd: workCwd,
   });
@@ -386,6 +439,7 @@ export async function runSingleNextActionSample(options) {
       originalJeitoRev: prefix.originalJeitoRev,
       swappedAddendumRev: prefix.swappedAddendumRev,
       systemEntriesSwapped: prefix.systemEntriesSwapped,
+      cueInjection: prefix.cueInjection,
       historicalAction: prefix.historicalAction,
       historicalScore: classifyActionOutcome(prefix.historicalAction.toolCalls, rubric),
       sampledAction: null,
@@ -600,19 +654,39 @@ export async function runFrozenPrefixAB(options) {
 
   // Build arms: either paired A/B (`armA` + `armB`), single swapped (`appendSystem`), or historical baseline
   const arms = [];
-  if (options.armA || options.armB) {
+  let strategyMeta = null;
+  if (options.strategyPath) {
+    const absStrat = resolve(options.strategyPath);
+    if (!existsSync(absStrat)) throw new Error(`Strategy YAML not found: ${absStrat}`);
+    const strat = parseStrategyYaml(readFileSync(absStrat, "utf8"), basename(absStrat));
+    const treatmentCue = strat.payload.replace(/\{\{[a-zA-Z0-9_]+\}\}/g, "witness");
+    const shamCue = buildEqualTokenShamCue(treatmentCue);
+    strategyMeta = {
+      id: strat.id,
+      phase: strat.phase,
+      tier: strat.tier,
+      treatmentTokens: estimateStringTokens(treatmentCue),
+      shamTokens: estimateStringTokens(shamCue),
+    };
+    arms.push({ label: "arm_baseline", addendumPath: options.appendSystem ?? null, cueText: null });
+    arms.push({ label: "arm_sham", addendumPath: options.appendSystem ?? null, cueText: shamCue });
+    arms.push({ label: `arm_treatment_${strat.id}`, addendumPath: options.appendSystem ?? null, cueText: treatmentCue });
+  } else if (options.armA || options.armB) {
     arms.push({
       label: options.armALabel ?? "arm_a_baseline",
       addendumPath: options.armA ?? null,
+      cueText: null,
     });
     arms.push({
       label: options.armBLabel ?? "arm_b_candidate",
       addendumPath: options.armB ?? null,
+      cueText: null,
     });
   } else {
     arms.push({
       label: options.appendSystem ? "swapped_addendum" : "historical_addendum",
       addendumPath: options.appendSystem ?? null,
+      cueText: null,
     });
   }
 
@@ -626,6 +700,7 @@ export async function runFrozenPrefixAB(options) {
           sessionPath: c.session,
           turn: c.turn,
           addendumPath: arm.addendumPath,
+          cueText: arm.cueText ?? null,
           armLabel: arm.label,
           sampleIndex: s,
           model: options.model,
@@ -663,6 +738,7 @@ export async function runFrozenPrefixAB(options) {
     dryRun,
     model: options.model ?? process.env.JEITO_EVAL_MODEL ?? "",
     samplesPerArm,
+    ...(strategyMeta ? { strategy: strategyMeta } : {}),
     caseCount: caseResults.length,
     cases: caseResults,
   };
@@ -688,8 +764,11 @@ export function formatABReport(report) {
       const s0 = arm.samples[0];
       const revInfo = s0?.swappedAddendumRev ? `rev=${s0.swappedAddendumRev}` : `rev=${s0?.originalJeitoRev ?? "none"}`;
       if (report.dryRun) {
+        const cueInfo = s0?.cueInjection?.injected
+          ? `, cueInjected=${s0.cueInjection.targetRole}(${s0.cueInjection.cueTokens}tok)`
+          : "";
         lines.push(
-          `  - ${arm.armLabel} (${revInfo}): prefix=${s0.prefixEntryCount} entries, lineage=${s0.lineageVerified ? "OK" : "BROKEN"}, swappedSys=${s0.systemEntriesSwapped}, prompt=${s0.promptSource}`,
+          `  - ${arm.armLabel} (${revInfo}): prefix=${s0.prefixEntryCount} entries, lineage=${s0.lineageVerified ? "OK" : "BROKEN"}, swappedSys=${s0.systemEntriesSwapped}, prompt=${s0.promptSource}${cueInfo}`,
         );
       } else {
         const dist = Object.entries(arm.summary.firstToolDist)
@@ -714,6 +793,7 @@ function parseCliArgs(argv) {
     sessionPath: null,
     turn: null,
     appendSystem: null,
+    strategyPath: null,
     armA: null,
     armB: null,
     armALabel: null,
@@ -735,6 +815,7 @@ function parseCliArgs(argv) {
     else if (a === "--session" && i + 1 < argv.length) opts.sessionPath = argv[++i];
     else if (a === "--turn" && i + 1 < argv.length) opts.turn = Number(argv[++i]);
     else if (a === "--append-system" && i + 1 < argv.length) opts.appendSystem = argv[++i];
+    else if (a === "--strategy" && i + 1 < argv.length) opts.strategyPath = argv[++i];
     else if ((a === "--arm-a" || a === "--baseline-append-system") && i + 1 < argv.length) opts.armA = argv[++i];
     else if ((a === "--arm-b" || a === "--candidate-append-system") && i + 1 < argv.length) opts.armB = argv[++i];
     else if (a === "--arm-a-label" && i + 1 < argv.length) opts.armALabel = argv[++i];
@@ -756,6 +837,7 @@ function parseCliArgs(argv) {
           "  --session <path.jsonl>           Single historical session JSONL",
           "  --turn <T>                       1-based inflection assistant turn (forks 1..(T-1) right before T)",
           "  --append-system <file>           Swap <addendum> with <file> for single-arm evaluation",
+          "  --strategy <file.yaml>           3-Arm counterfactual prefix eval (Baseline vs equal-token Sham vs Treatment)",
           "  --arm-a <file> / --arm-b <file>  Paired A/B <addendum> comparison files",
           "  --samples <N>                    Single-turn completions per arm (default 1; e.g. 3)",
           "  --model <provider/id>            Model ID (default $JEITO_EVAL_MODEL or Pi default)",

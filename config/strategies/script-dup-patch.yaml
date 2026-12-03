@@ -1,0 +1,20 @@
+id: script-dup-patch
+version: 1
+mode: active
+phase: tool_result
+tier: 1
+confidence: 0.94
+priority: 15
+dedupe_key: script-dup-patch
+when:
+  all:
+    - signal: script_lines_gte
+      value: 20
+    - signal: script_jaccard_gte
+      value: 0.70
+    - signal: used_patch_or_saved_id
+      value: false
+payload: "[reuse] {{jaccard_pct}}% token overlap with {{matched_cell}} ({{script_lines}}L); slice-patching is available via // @patch {{matched_cell}}:A..B (codemode) or # @patch {{matched_cell}}:A..B (bash) + REPLACE MATCH:."
+positive_signal: used_patch_or_saved_id_next_script
+degradation_signal: script_failure_or_abandon_within_2_turns
+resolve_signal: used_patch_or_saved_id

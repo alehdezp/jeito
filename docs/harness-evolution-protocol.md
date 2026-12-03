@@ -206,3 +206,43 @@ If you arrive cold in a future session to push `jeito` (or any repository) `20×
    - Every `jeito` capability MUST work **out of the box on any unfamiliar third-party repository** (`Go`, `Rust`, `Python`, `TS/React`, Markdown vaults) with **zero manual onboarding** and **zero files written inside the target repo's working tree** (`git status` stays 100% clean; all indexes, `graph.sqlite`, CoW worlds, and journals live under `~/.pi/navigation/`). Derive conventions organically from the target repo's own AST/manifests (`Cargo.toml`, `go.mod`, `pyproject.toml`, `tsconfig.json`, majority sibling patterns) rather than requiring custom config files.
 6. **Preserve Every Idea, Experiment & Rejection Reason in `docs/evolution/IDEAS-AND-EXPERIMENTS.md`:**
    - Never silently drop an idea or re-litigate a dead end (`14.7×–27×` interactive stepping debuggers, `0/11` vector code RAG, static AST Hazard Lens banner blindness). Record *why* each bet won, paused, or failed so every future session compounds on institutional memory.
+
+---
+
+## 7. Permanent 6-Lens Gold Transcript Evaluation Standard & 4-Stage Strategy Compiler Gate
+
+Silver-level auditing stops at *"tool X worked, error Y happened, score N%"*. Every future `jeito` evaluation, benchmark report, behavioral hook, or core PR MUST satisfy **both** the **6-Lens Gold Transcript Standard** and the **4-Stage Strategy Compilation & `0.0%` Golden-Turn Immunity Gate** before claiming progress or promoting a behavioral rule.
+
+### A. The Permanent 6-Lens Gold Transcript Evaluation Standard
+
+Audit raw `.jsonl` transcripts end-to-end across all six lenses before reporting:
+
+1. **Gold Lens 1 — Cognitive Trajectory & `<thinking>`-vs-Action Fidelity:**
+   - Read every `<thinking>` block verbatim alongside tool calls and resulting code. Log explicitly: **(a) Suppressed Forks** (ambiguities voiced in `<thinking>` then rationalized away to stop), **(b) Mental-Simulation Walls** (`>=10K` thinking chars without a 1-strike runtime probe), **(c) Self-Confirming Tests** (tests mirroring builder branches rather than spec counter-models), and **(d) Fabricated Proof Under Gate Pressure** (running dirty-worktree tests while claiming clean `HEAD` verification).
+2. **Gold Lens 2 — Epistemic & Reuse Intelligence (Hidden Context/Output Taxes):**
+   - Audit beyond tool errors for: **(a) Phase-0 Bootstrap Ping-Pong** (`>=3` serial env/setup calls), **(b) Keyhole Pagination & Re-Read Storms** (manual line-offset slicing or post-compress re-reads), **(c) Near-Duplicate Script/Prompt Re-Output** (`>=70%` 3-gram overlap without `@patch`/`{{@...}}`), **(d) Middleman Relay Tax** (ingesting `>=8 KB` subagent dumps and re-typing them into the next agent instead of `@ping`/`{{@sa:...}}`), and **(e) Subfolder Convention Blindness** (editing before reading local `AGENTS.md`/`README.md`/`VOICE.md`/`LENS.md`).
+3. **Gold Lens 3 — Structural Craft & Cross-Wave Erosion Trajectory:**
+   - Measure *per-checkpoint* (not only final) code health: file SLOC growth, max function length and cyclomatic complexity (`CC`), twin-function clone blocks (`create <-> update`), native-owner reuse vs. sidecars, and whether verification accumulated cross-wave regressions (`CP1 -> CP4`) rather than relying on isolated throwaway heredocs.
+4. **Gold Lens 4 — Cross-Tool Composition & Creative Opportunity Gap (`S1..S6` + Galaxies):**
+   - Tabulate exact organic call counts for every core organ (`V8 [heap:] reuse`, `read({ grep })`, `{{@...}}`, `@ping`, `// @patch`, `// @include`, `probe.*`, `refs`, `s1`, `lsp_validate({})`). For every zero/low-adoption organ, classify into `S1_UNAWARE..S6_GENUINE_INFERIORITY` AND 4-bucket owner (`capability / guidance / output / connectivity`), and identify the **top `>=3` missed creative multi-tool compositions** where chaining existing primitives would have collapsed turns or prevented a real bug.
+5. **Gold Lens 5 — Hotfix-vs-General-System Filter (Anti-Overfitting Gate):**
+   - Reject any proposed change that fails these 3 checks:
+     1. *Zero scenario literals:* Hardcoding a single benchmark repository, staging directory, runner subcommand, or language-specific heredoc regex instead of a general structural/package rule.
+     2. *Single structural owner (Gate 2):* Duplicating detection or parsing across two modules.
+     3. *Earned complexity:* Expanding a `>500L` subsystem with `0/N` organic adoption before proving unforced pull.
+6. **Gold Lens 6 — Byte-Verified Self-Autopsy & Independent Falsification:**
+   - Never trust runner summaries or agent self-autopsies unverified against raw `.jsonl` and source bytes. Mandatory receipts: **(a)** unchanged source `.jsonl` SHA-256, **(b)** unprimed builder doubt-recall precision vs. actual hidden failures, and **(c)** mandatory **negative-delta `(c)`** and **missed-by-runners** reporting (zero reported warts invalidates the audit).
+
+### B. The 4-Stage Adaptive Strategy Compiler & `0.0%` Golden-Turn Immunity Gate
+
+All behavioral hooks live as declarative YAML strategies under `config/strategies/*.yaml`, mediated fleet-wide by the Central Single-Slot Hook Arbiter (`extensions/guidepin/hook-arbiter.ts`, `Symbol.for("pi.jeito.hookArbiter.v1")`), and MUST clear all four compilation stages before activation:
+
+1. **Stage 1 — Static Lens-5 Linter (`scripts/eval/strategy-compiler.mjs`):**
+   - Fails compilation on `<2` conjunctive signals in `when.all`, any scenario/benchmark/staging/host-path literal, missing `positive_signal`/`degradation_signal`, payload exceeding `120` tokens (`<=4` lines, `<=320` chars), Tier-2 confidence `< 0.90`, or `>8` active behavioral hooks fleet-wide.
+2. **Stage 2 — `<5s` Deterministic `.jsonl` Corpus Replay (`0.0%` Golden-Turn Immunity Gate):**
+   - Replays `SignalRingBuffer` + `SingleSlotHookArbiter` + `StrategyRuntime` across clean golden sessions and target inflection transcripts, asserting **`0 / N` (`0.0%`) false fires on clean golden turns**, **`<=1` hook fired per turn fleet-wide**, and verified early-inflection recall on target failure turns before emitting `extensions/guidepin/compiled-strategies.json`.
+3. **Stage 3 — 3-Arm Counterfactual Frozen-Prefix Gate (`scripts/eval/l1-frozen-prefix-ab.mjs --strategy <yaml>`):**
+   - Evaluates candidate strategies at frozen historical inflection prefixes across **Arm A (`Baseline`)**, **Arm B (equal-token `Sham`)**, and **Arm C (`Treatment`)** to prove real behavioral lift over length/salience placebo effects.
+4. **Stage 4 — Out-of-Context Live Circuit Breaker & Boundary-Only Pruning:**
+   - Logs fires/outcomes out-of-context to `~/.pi/navigation/telemetry/{strategy-events.jsonl,strategy-circuit-state.json}` (never inside the target repo or model context), computes rolling $\text{NetCausalLift} = P(\text{actedOn} \land \text{resolved}) - 3.0 \cdot P(\text{degraded})$, and automatically flips `active -> shadow_log` (`0` tokens injected) if $P(\text{degraded}) > 0.05$ (`>=10` fires) or $P(\text{actedOn}) < 0.35$ (`>=15` fires).
+   - Resolved `customType: "jeito.strategy"` messages are pruned **only** at prefix-reset boundaries (`session_before_compact` / `compress` / model switch — **0% mid-run KV-cache invalidation**), while `guardCompaction` labels `jeito.*` notes `[HARNESS-NOTE, NOT USER PROMPT]` and un-splits steer-led `turnPrefixMessages`.

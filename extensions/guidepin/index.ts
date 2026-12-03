@@ -39,11 +39,23 @@ import {
 import { redactSecretsText } from "../shell/secret-redactor.ts";
 import {
   PLAYBOOK_SURFACED_ENTRY_TYPE,
+  BOUNDARY_REANCHOR_SUBAGENT_THRESHOLD,
+  buildBoundaryReanchorCapsule,
   buildInTurnPostCompressRehydration,
   createDomainPlaybookTracker,
   createWorkingSetTracker,
   extractRehydrateTargetsFromCompressEvent,
 } from "./rehydrate-and-playbooks.ts";
+import {
+  HOOK_ARBITER_SYMBOL,
+  createHookArbiter,
+  installGlobalHookArbiter,
+} from "./hook-arbiter.ts";
+import { SignalRingBuffer } from "./signal-bus.ts";
+import {
+  STRATEGY_CUSTOM_TYPE,
+  createStrategyRuntime,
+} from "./strategy-runtime.ts";
 
 // Reminders enter once at Pi's persistent conversation boundary. Rewriting
 // the latest user item in each provider request moves the reminder when a new
@@ -53,6 +65,8 @@ import {
 export const LENS_ENTRY_TYPE = "harness-partner-lens";
 export const POST_COMPRESS_RECALL_ENTRY_TYPE = "harness-post-compress-recall";
 export const PARENT_FRAMES_MOUNTED_ENTRY_TYPE = "harness-parent-frames-mounted";
+export const HARNESS_NOTE_PREFIX = "[HARNESS-NOTE, NOT USER PROMPT]";
+export { HOOK_ARBITER_SYMBOL, STRATEGY_CUSTOM_TYPE };
 const POST_COMPRESS_PIN_MAX_BYTES = 1200;
 const PARENT_FRAMES_MOUNT_MAX_BYTES = 800;
 const ACTIVE_PARENT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -67,6 +81,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === POST_COMPRESS_RECALL_ENTRY_TYPE) return "⟡ Post-compress frame recall";
   if (customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE) return "⟡ Parent frames mounted";
   if (customType === PLAYBOOK_SURFACED_ENTRY_TYPE) return "⟡ Domain tactical card";
+  if (customType === STRATEGY_CUSTOM_TYPE) return "⟡ Strategy cue";
   return "⟡ Partner lens";
 }
 
@@ -86,8 +101,134 @@ export function isSteerOrAutomatedWakeText(text: string): boolean {
     /^\s*Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)\b/.test(text) ||
     /^\s*Continue from where you left off\.\s+The previous attempt was cut off by a stalled provider stream\b/.test(text) ||
     text.includes("<subagent_report ") ||
-    text.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG)
+    text.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG) ||
+    text.trimStart().startsWith(HARNESS_NOTE_PREFIX)
   );
+}
+
+function isHarnessCustomType(customType: unknown): boolean {
+  if (typeof customType !== "string" || !customType.trim()) return false;
+  const ct = customType.trim();
+  return (
+    ct.startsWith("jeito.")
+    || ct.startsWith("jeito-")
+    || ct.startsWith("harness-")
+    || ct === COMPLETION_CLAIM_GATE_ENTRY_TYPE
+    || ct === PLAYBOOK_SURFACED_ENTRY_TYPE
+    || ct === STRATEGY_CUSTOM_TYPE
+  );
+}
+
+function labelHarnessNoteMessage(entry: any): void {
+  if (!entry || typeof entry !== "object") return;
+  const target = entry.message && typeof entry.message === "object" ? entry.message : entry;
+  const customType = entry.customType ?? target.customType;
+  if (!isHarnessCustomType(customType)) return;
+  if (typeof target.content === "string") {
+    if (!target.content.trimStart().startsWith(HARNESS_NOTE_PREFIX)) {
+      target.content = `${HARNESS_NOTE_PREFIX}\n${target.content}`;
+    }
+    return;
+  }
+  if (Array.isArray(target.content)) {
+    const firstText = target.content.find((b: any) => b?.type === "text" && typeof b.text === "string");
+    if (firstText && !firstText.text.trimStart().startsWith(HARNESS_NOTE_PREFIX)) {
+      firstText.text = `${HARNESS_NOTE_PREFIX}\n${firstText.text}`;
+    }
+  }
+}
+
+function isSteerOrHarnessTurnLead(entry: any): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const customType = entry.customType ?? entry.message?.customType;
+  if (isHarnessCustomType(customType)) return true;
+  const role = entry.role ?? entry.message?.role;
+  if (role === "custom" || entry.type === "custom_message" || entry.type === "custom") return true;
+  const text = extractEntryText(entry);
+  return Boolean(text && isSteerOrAutomatedWakeText(text));
+}
+
+/**
+ * Boundary-only compaction guard (`session_before_compact`):
+ * 1. Labels `customType: "jeito.*"` / harness notes `[HARNESS-NOTE, NOT USER PROMPT]`.
+ * 2. Strips resolved `customType: "jeito.strategy"` notes right at the compaction boundary.
+ * 3. Un-splits steer-led `turnPrefixMessages` so compaction never mis-summarizes a harness steer as the user prompt.
+ */
+export function guardCompaction(
+  preparation: any,
+  opts: { isResolvedStrategyMessage?: (msg: any) => boolean } = {},
+): { labeled: number; pruned: number; unsplitted: boolean } {
+  if (!preparation || typeof preparation !== "object") {
+    return { labeled: 0, pruned: 0, unsplitted: false };
+  }
+  const isResolved = opts.isResolvedStrategyMessage ?? ((m: any) => Boolean(m?.resolved === true || m?.message?.resolved === true));
+  let labeled = 0;
+  let pruned = 0;
+
+  const cleanList = (arr: any[]): any[] => {
+    const kept: any[] = [];
+    for (const item of arr) {
+      const ct = item?.customType ?? item?.message?.customType;
+      if (ct === STRATEGY_CUSTOM_TYPE && isResolved(item)) {
+        pruned += 1;
+        continue;
+      }
+      if (isHarnessCustomType(ct)) {
+        const before = extractEntryText(item);
+        labelHarnessNoteMessage(item);
+        const after = extractEntryText(item);
+        if (after !== before) labeled += 1;
+      }
+      kept.push(item);
+    }
+    return kept;
+  };
+
+  if (Array.isArray(preparation.messagesToSummarize)) {
+    preparation.messagesToSummarize = cleanList(preparation.messagesToSummarize);
+  }
+  if (Array.isArray(preparation.turnPrefixMessages)) {
+    preparation.turnPrefixMessages = cleanList(preparation.turnPrefixMessages);
+  }
+
+  let unsplitted = false;
+  if (
+    Array.isArray(preparation.turnPrefixMessages)
+    && preparation.turnPrefixMessages.length > 0
+    && isSteerOrHarnessTurnLead(preparation.turnPrefixMessages[0])
+  ) {
+    if (!Array.isArray(preparation.messagesToSummarize)) {
+      preparation.messagesToSummarize = [];
+    }
+    preparation.messagesToSummarize.push(...preparation.turnPrefixMessages);
+    preparation.turnPrefixMessages = [];
+    if ("isSplitTurn" in preparation) {
+      preparation.isSplitTurn = false;
+    }
+    unsplitted = true;
+  }
+
+  return { labeled, pruned, unsplitted };
+}
+
+export function pruneResolvedStrategyMessages(
+  messages: readonly any[],
+  isResolved: (msg: any) => boolean,
+): { messages: any[]; pruned: number } {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { messages: [], pruned: 0 };
+  }
+  let pruned = 0;
+  const out: any[] = [];
+  for (const m of messages) {
+    const ct = m?.customType ?? m?.message?.customType;
+    if (ct === STRATEGY_CUSTOM_TYPE && isResolved(m)) {
+      pruned += 1;
+      continue;
+    }
+    out.push(m);
+  }
+  return { messages: out, pruned };
 }
 function isAutomatedBeforeAgentStart(event: any, ctx: any, awaitingGateCorrection: boolean): boolean {
   const ev = event && typeof event === "object" ? event : {};
@@ -597,11 +738,15 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(POST_COMPRESS_RECALL_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(PLAYBOOK_SURFACED_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(STRATEGY_CUSTOM_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
   const completionGate = createCompletionClaimGate();
   const workingSetTracker = createWorkingSetTracker();
+  const hookArbiter = installGlobalHookArbiter(createHookArbiter());
+  const signalBus = new SignalRingBuffer();
+  const strategyRuntime = createStrategyRuntime();
   const getRegisteredToolNames = (): string[] => {
     const getAll = (pi as unknown as { getAllTools?: () => unknown[] })?.getAllTools;
     if (typeof getAll !== "function") return [];
@@ -625,6 +770,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
   let inTurnRehydratedCompressCount = 0;
   let emittedParentMountNotice = false;
   let nudgedForUserTurn = false;
+  let beforeSettleHandledForRun = false;
+  let pendingPrefixResetPrune = false;
+  let lastObservedModelId: string | undefined;
   let pendingCompletionNudge: {
     evaluation: CompletionGateEvaluation;
     assistantTimestamp?: number;
@@ -647,7 +795,13 @@ export default function promptRuntime(pi: ExtensionAPI) {
     }
     completionGate.reset();
     workingSetTracker.reset();
+    hookArbiter.reset();
+    signalBus.reset();
+    strategyRuntime.resetSession();
     nudgedForUserTurn = false;
+    beforeSettleHandledForRun = false;
+    pendingPrefixResetPrune = false;
+    lastObservedModelId = typeof ctx?.model?.id === "string" ? ctx.model.id : undefined;
     isCompacting = false;
     pendingPostCompressRecall = false;
     inTurnRehydratedCompressCount = 0;
@@ -811,9 +965,17 @@ export default function promptRuntime(pi: ExtensionAPI) {
       tracker.observeUserTurn(prompt);
       spinTracker.reset();
       completionGate.reset();
+      hookArbiter.onUserTurn();
+      signalBus.observeUserTurn(prompt);
       nudgedForUserTurn = false;
+      beforeSettleHandledForRun = false;
       pendingCompletionNudge = null;
     }
+    const curModelId = typeof (ctx as any)?.model?.id === "string" ? String((ctx as any).model.id) : undefined;
+    if (curModelId && lastObservedModelId && curModelId !== lastObservedModelId) {
+      pendingPrefixResetPrune = true;
+    }
+    if (curModelId) lastObservedModelId = curModelId;
     const addLens = isPerTurnTotemEnabled() && !isAutoOrSteer && !prompt.includes(TOTEM_MARKER);
     if (addLens) parts.push(INPUT_REMINDER);
 
@@ -916,8 +1078,13 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.on("tool_result", (event, ctx) => {
     const reminders: string[] = [];
     const effectiveCwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    hookArbiter.beginToolResult((event as any)?.toolCallId);
     workingSetTracker.observeToolResult(event, effectiveCwd);
+    const signalSnap = signalBus.observeToolResult(event);
+    strategyRuntime.observeResolution(signalSnap);
     let attachedInTurnRehydration = false;
+    let emittedAdvisorySlot = false;
 
     if (!event?.isError) {
       const isDirectCompress = event?.toolName === "compress";
@@ -952,6 +1119,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
               });
             }
             pendingPostCompressRecall = false;
+            pendingPrefixResetPrune = true;
             const curMarkers = countCompressedMarkers(branchEntries(ctx));
             if (curMarkers > lastObservedCompressedMarkers) {
               lastObservedCompressedMarkers = curMarkers;
@@ -963,6 +1131,28 @@ export default function promptRuntime(pi: ExtensionAPI) {
           }
         }
       }
+    }
+    if (!attachedInTurnRehydration && signalBus.consumeSubagentReanchorThreshold(BOUNDARY_REANCHOR_SUBAGENT_THRESHOLD)) {
+      try {
+        const reanchored = buildBoundaryReanchorCapsule({
+          cwd: effectiveCwd,
+          sessionId,
+          activeAppendPath: resolveActiveAppendPath(effectiveCwd),
+          workingSet: workingSetTracker.topEntries(),
+          completionGateState: completionGate.getStateSnapshot(),
+          triggerReason: "subagent_receipts",
+        });
+        if (reanchored.text) {
+          reminders.push(reanchored.text);
+          pi.appendEntry(POST_COMPRESS_RECALL_ENTRY_TYPE, {
+            at: Date.now(),
+            inTurn: true,
+            triggerReason: "subagent_receipts",
+            capsuleBytes: reanchored.capsuleBytes,
+            explicitBytes: reanchored.explicitBytes,
+          });
+        }
+      } catch {}
     }
     const gateObs = completionGate.observeToolResult(event as never);
     if (gateObs.warning) {
@@ -983,6 +1173,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
           ? `${TWO_STRIKE_INVERT_REMINDER}\n${trigger.message}`
           : trigger.message,
       );
+      emittedAdvisorySlot = true;
     }
     const spin = spinTracker.observeToolResult(event as never);
     if (spin) {
@@ -994,15 +1185,38 @@ export default function promptRuntime(pi: ExtensionAPI) {
         detail: spin.detail,
       });
       reminders.push(DUPLICATE_SPIN_REMINDER);
+      emittedAdvisorySlot = true;
     }
     try {
       const surfacedCards = playbookTracker.observeToolResult(event, { twoStrikeTriggered: Boolean(trigger), cwd: effectiveCwd });
       for (const item of surfacedCards) {
         pi.appendEntry(PLAYBOOK_SURFACED_ENTRY_TYPE, { domain: item.domain, at: Date.now() });
         reminders.push(item.card);
+        emittedAdvisorySlot = true;
       }
     } catch {
       // Domain playbook triggers must never break tool_result flow.
+    }
+    if (!emittedAdvisorySlot) {
+      try {
+        const stratRes = strategyRuntime.evaluateToolResult(signalSnap, hookArbiter, {
+          sessionId,
+          rawEvent: event as unknown as Record<string, unknown>,
+          rawCtx: ctx as unknown as Record<string, unknown>,
+        });
+        if (stratRes.fired.length > 0) {
+          const win = stratRes.fired[0]!;
+          pi.appendEntry(STRATEGY_CUSTOM_TYPE, {
+            at: Date.now(),
+            strategyId: win.strategyId,
+            tier: win.tier,
+            targetHash: win.targetHash,
+          });
+          reminders.push(win.text);
+        }
+      } catch {
+        // Compiled strategy evaluation must never break tool_result flow.
+      }
     }
     if (!reminders.length) return undefined;
     const rawBaseContent = Array.isArray(event.content) ? event.content : [];
@@ -1022,21 +1236,173 @@ export default function promptRuntime(pi: ExtensionAPI) {
     };
   });
 
-  pi.on("session_before_compact", () => {
+  pi.on("message_update", (event: any) => {
+    const delta = event?.assistantMessageEvent?.type === "thinking_delta"
+      ? event?.assistantMessageEvent?.delta
+      : (typeof event?.thinkingDelta === "string" ? event.thinkingDelta : "");
+    if (delta) signalBus.observeThinkingDelta(delta);
+  });
+
+  pi.on("message_end", (event: any) => {
+    const msg = event?.message;
+    if (msg && msg.role === "assistant") {
+      signalBus.observeAssistantMessage(msg);
+    }
+  });
+
+  pi.on("tool_call", (event: any) => {
+    signalBus.observeToolCall(event);
+  });
+
+  pi.on("context", (event: any, ctx: any) => {
+    const curModelId = typeof ctx?.model?.id === "string" ? ctx.model.id : undefined;
+    if (curModelId && lastObservedModelId && curModelId !== lastObservedModelId) {
+      pendingPrefixResetPrune = true;
+    }
+    if (curModelId) lastObservedModelId = curModelId;
+    // 0% mid-run KV-cache invalidation: prune resolved strategy notes ONLY at prefix-reset boundaries!
+    if (!pendingPrefixResetPrune) return undefined;
+    pendingPrefixResetPrune = false;
+    if (!Array.isArray(event?.messages)) return undefined;
+    const { messages, pruned } = pruneResolvedStrategyMessages(
+      event.messages,
+      (m) => strategyRuntime.isResolvedStrategyMessage(m),
+    );
+    return pruned > 0 ? { messages } : undefined;
+  });
+
+  pi.on("session_before_compact", (event: any) => {
     isCompacting = true;
     pendingCompletionNudge = null;
+    pendingPrefixResetPrune = true;
+    if (event?.preparation) {
+      guardCompaction(event.preparation, {
+        isResolvedStrategyMessage: (m) => strategyRuntime.isResolvedStrategyMessage(m),
+      });
+    }
   });
   pi.on("session_compact", () => {
     isCompacting = false;
     pendingPostCompressRecall = true;
+    pendingPrefixResetPrune = true;
     playbookTracker.rearmAfterCompress();
   });
   pi.on("session_compact_failed", () => {
     isCompacting = false;
   });
 
+  pi.on("agent_before_settle", (event: any, ctx: any) => {
+    beforeSettleHandledForRun = true;
+    pendingCompletionNudge = null;
+    if (nudgedForUserTurn || hookArbiter.hasSettledThisTurn()) return undefined;
+    if (isCompacting || Boolean(ctx?.isCompacting) || Boolean(event?.isCompacting)) return undefined;
+    if (event?.outcome !== undefined && event.outcome !== "completed") return undefined;
+    if (Boolean(ctx?.signal?.aborted) || Boolean(event?.aborted)) return undefined;
+
+    const messages = Array.isArray(event?.messages) ? event.messages : [];
+    let last = messages[messages.length - 1] as AssistantMessageLike | undefined;
+    if (!last) {
+      const entries = branchEntries(ctx);
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i]?.type === "message" && entries[i]?.message?.role === "assistant") {
+          last = entries[i].message as AssistantMessageLike;
+          break;
+        }
+      }
+    }
+
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    const snap = signalBus.snapshot();
+
+    // Priority 1: Mechanical completion-claim gate
+    const evaluation = completionGate.evaluateAssistantTurn({
+      assistantMessage: last,
+      isCompacting: false,
+      aborted: false,
+    });
+    if (evaluation.shouldNudge && evaluation.nudgeMessage) {
+      const dec = hookArbiter.claimSettleSlot(
+        {
+          id: "completion-claim-gate",
+          tier: 2,
+          phase: "agent_before_settle",
+          confidence: 1.0,
+          priority: 100,
+          dedupeKey: "completion-claim-gate",
+          targetHash: `${evaluation.lastMutationSeq}:${evaluation.lastVerifiedSeq}`,
+          text: evaluation.nudgeMessage,
+          isMechanicalGate: true,
+          customType: COMPLETION_CLAIM_GATE_ENTRY_TYPE,
+        },
+        snap.immunity,
+        sessionId,
+        event,
+        ctx,
+      );
+      if (dec.accepted && dec.renderedText) {
+        nudgedForUserTurn = true;
+        completionGate.markNudged();
+        pi.appendEntry(COMPLETION_CLAIM_GATE_ENTRY_TYPE, {
+          at: Date.now(),
+          via: "agent_before_settle",
+          matchedClaim: evaluation.matchedClaim,
+          lastMutationSeq: evaluation.lastMutationSeq,
+          lastVerifiedSeq: evaluation.lastVerifiedSeq,
+          unverifiedFiles: evaluation.unverifiedFiles,
+          unresolvedFailedTestFiles: evaluation.unresolvedFailedTestFiles,
+          retractedCount: evaluation.retractedBeliefs.length,
+        });
+        return {
+          entries: [
+            {
+              type: "custom_message",
+              customType: COMPLETION_CLAIM_GATE_ENTRY_TYPE,
+              content: dec.renderedText,
+              display: false,
+            },
+          ],
+          continue: true,
+        };
+      }
+    }
+
+    // Priority 2: Compiled conjunctive closeout strategies (e.g. suppressed-fork-closeout.yaml)
+    try {
+      const stratRes = strategyRuntime.evaluateBeforeSettle(snap, hookArbiter, {
+        sessionId,
+        rawEvent: event,
+        rawCtx: ctx,
+      });
+      if (stratRes.fired.length > 0) {
+        const win = stratRes.fired[0]!;
+        nudgedForUserTurn = true;
+        pi.appendEntry(STRATEGY_CUSTOM_TYPE, {
+          at: Date.now(),
+          via: "agent_before_settle",
+          strategyId: win.strategyId,
+          tier: win.tier,
+          targetHash: win.targetHash,
+        });
+        return {
+          entries: [
+            {
+              type: "custom_message",
+              customType: STRATEGY_CUSTOM_TYPE,
+              strategyId: win.strategyId,
+              content: win.text,
+              display: false,
+            },
+          ],
+          continue: true,
+        };
+      }
+    } catch {}
+
+    return undefined;
+  });
+
   pi.on("agent_end", (event: any, ctx: any) => {
-    if (nudgedForUserTurn) {
+    if (beforeSettleHandledForRun || nudgedForUserTurn) {
       pendingCompletionNudge = null;
       return;
     }
@@ -1058,6 +1424,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
   });
 
   pi.on("agent_settled", (event: any, ctx: any) => {
+    if (beforeSettleHandledForRun) {
+      beforeSettleHandledForRun = false;
+      pendingCompletionNudge = null;
+      return;
+    }
     if (!pendingCompletionNudge || nudgedForUserTurn) {
       pendingCompletionNudge = null;
       return;
