@@ -1097,6 +1097,7 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
         return;
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(1_000));
+    let _ = conn.execute_batch("PRAGMA mmap_size = 0;");
     let _ = conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS node_vectors (
             node_id TEXT PRIMARY KEY,
@@ -1171,6 +1172,7 @@ fn cache_node_vectors(db_path: &Path, entries: &[(String, String, Vec<f32>)], re
         return;
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(800));
+    let _ = conn.execute_batch("PRAGMA mmap_size = 0;");
     let _ = conn.execute(
         "CREATE TABLE IF NOT EXISTS node_vectors (
             node_id TEXT PRIMARY KEY,
@@ -1821,6 +1823,7 @@ pub(crate) fn query_concept_cluster(
 
     // Pick top-1 cluster, plus distinct top-2 cluster if margin < 0.15
     let mut selected_clusters: Vec<&Cluster> = Vec::new();
+    let mut best_margin: f64 = 1.0;
     if let Some(first) = candidate_clusters.first() {
         selected_clusters.push(first);
         let first_nodes: HashSet<usize> = first.members.iter().copied().collect();
@@ -1834,6 +1837,7 @@ pub(crate) fn query_concept_cluster(
             } else {
                 1.0
             };
+            best_margin = margin;
             if margin < 0.15 {
                 selected_clusters.push(other);
             }
@@ -1882,6 +1886,7 @@ pub(crate) fn query_concept_cluster(
         "query": query,
         "usedSemantic": used_semantic,
         "lowConfidence": low_confidence,
+        "margin": (best_margin * 1000.0).round() / 1000.0,
         "maxCosine": (max_cosine * 1000.0).round() / 1000.0,
         "candidateCount": candidate_ids.len(),
         "poolCounts": { "a": pool_a_count, "b": pool_b_added, "c": pool_c_added },

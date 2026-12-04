@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
 import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
-import { createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher } from "./codemode-v8-host.ts";
+import { createSubCallLspCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { normalizeCodemodeArgs, normalizeEditArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import { evaluateProbe, loadSavedProbes, normalizeProbeCallArgs, removeContinuousProbe, runSavedProbes, saveContinuousProbe } from "./codemode-resilient-loader.ts";
@@ -4090,7 +4090,7 @@ function prependReceipts(result: any, receipts: string[]): any {
 
 function buildCodemodeExecContext(
   ctx: any,
-  opts: { cwdOverride?: string; rootId: string; capabilityLedger: CapabilityLedger; session?: any; replay?: ReplayController; codemodeStateDir?: string; evidenceStore?: EvidenceStore; getSelfJobId?: () => string | undefined },
+  opts: { cwdOverride?: string; rootId: string; capabilityLedger: CapabilityLedger; session?: any; replay?: ReplayController; codemodeStateDir?: string; evidenceStore?: EvidenceStore; getSelfJobId?: () => string | undefined; lspCollector?: SubCallLspCollector },
 ): any {
   if (!ctx || typeof ctx !== "object") return ctx;
   const hasToolsProp = "tools" in ctx;
@@ -4179,6 +4179,10 @@ function buildCodemodeExecContext(
               };
             }
             const raw = await handler(args?.args ?? {}, execCtx, callOpts?.signal);
+            if (opts.lspCollector && op === "verify.lsp") {
+              const rawErr = Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as any).ok === false);
+              opts.lspCollector.record(args?.args, raw, rawErr);
+            }
             if (raw && typeof raw === "object" && !Array.isArray(raw) && "__seen" in raw) {
               const { __seen, ...clean } = raw;
               return {
@@ -4268,6 +4272,14 @@ function buildCodemodeExecContext(
         const res = await ctx.executeTool(name, forwardedArgs, forwardedOpts);
         if (res?.result?.structuredContent) {
           recordLastStructuredPayload(name, forwardedArgs, res.result.structuredContent);
+        }
+        if (opts.lspCollector && name === "lsp_validate") {
+          opts.lspCollector.record(
+            forwardedArgs,
+            res?.result?.structuredContent,
+            Boolean(res?.isError || res?.result?.isError),
+            res?.result?.details,
+          );
         }
         if (name === "bash" && opts.evidenceStore) {
           try {
@@ -5365,6 +5377,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
 
       if (effectiveInterpreter === "v8" && !background) {
         const rootId = typeof ctx?.toolCallId === "string" && ctx.toolCallId ? ctx.toolCallId : id;
+        const subCallLspCollector = createSubCallLspCollector();
         const execCtx = buildCodemodeExecContext(ctx ?? {}, {
           cwdOverride,
           rootId,
@@ -5392,6 +5405,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           libStore,
           evidenceStore,
           capabilityLedger,
+          lspCollector: subCallLspCollector,
           callKey: rootId,
         }));
         const codeToRun = typeof userCode === "string"
@@ -5404,12 +5418,14 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           data,
           runId: cellId,
         });
+        const subCallLsp = subCallLspCollector.snapshot();
         const formatted = formatV8ReplResult(evalRes, {
           evidenceStore,
           cellId,
           wasPatched,
           userCode: typeof userCode === "string" ? userCode : undefined,
           clonedFrom,
+          ...(subCallLsp ? { subCallLsp } : {}),
         });
         attachCapabilityMetadata(formatted, capabilityLedger, rootId);
         if (formatted.isError) {
@@ -5737,6 +5753,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       if (typeof ctx.toolCallId !== "string" || !ctx.toolCallId) throw new Error("Codemode continuation requires the SDK context's actual toolCallId; a gateway execution label is not caller identity");
       const rootId = ctx.toolCallId;
       let activeQuickJsOwnedSignal: AbortSignal | undefined;
+      const quickJsLspCollector = createSubCallLspCollector();
       const execCtx = buildCodemodeExecContext(ctx, {
         cwdOverride,
         rootId,
@@ -5745,6 +5762,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         replay: replayController,
         codemodeStateDir: sharedStore.dir,
         evidenceStore,
+        lspCollector: quickJsLspCollector,
         getSelfJobId: () => (activeQuickJsOwnedSignal ? findSelfJobId(session, activeQuickJsOwnedSignal) : undefined),
       });
       ensureStoreBridgeOps();
@@ -5790,6 +5808,11 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           }
           const capped = enforceCodemodeOutputCap(result, evidenceStore, { hasBridge: true });
           attachCapabilityMetadata(capped, capabilityLedger, rootId);
+          const qjsSubCallLsp = quickJsLspCollector.snapshot();
+          if (qjsSubCallLsp && capped && typeof capped === "object") {
+            if (!capped.details || typeof capped.details !== "object") capped.details = {};
+            capped.details.subCallLsp = qjsSubCallLsp;
+          }
           if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, preparedQuickJs.lineOffset, cellId, { isQuickJs: true, cellStore, evidenceStore, interpreter: "quickjs", cwd: cwdOverride });
           if (cellId) cellStore.markOutcome(cellId, true);
           if (runState && !runState.hasCaptured) {

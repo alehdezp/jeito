@@ -1917,3 +1917,43 @@ test("Wave 3B: unresolvedLspErrors blocks static/type-clean claims after failing
   });
   assert.equal(cleared.shouldNudge, false);
 });
+
+test("Wave 3 Integration: cross-organ codemode details.subCallLsp tracks unresolvedLspErrors identically to top-level lsp_validate", () => {
+  const gate = createCompletionClaimGate();
+  // Failing lsp_validate invoked inside V8 codemode (even if the cell returns ok:true summary!)
+  gate.observeToolResult({
+    toolName: "codemode",
+    isError: false,
+    input: { code: 'const r = await lsp_validate(["src/broken.ts"]); return { checked: r.checked };' },
+    content: [{ type: "text", text: '{"checked":1}' }],
+    details: {
+      interpreter: "v8",
+      subCallLsp: { failedFiles: ["src/broken.ts"], checkedFiles: ["src/broken.ts"], clean: false, hadExplicitPaths: true },
+    },
+  });
+  assert.deepEqual(gate.snapshot().unresolvedLspErrorFiles, ["src/broken.ts"]);
+
+  const blocked = gate.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", stopReason: "stop", content: "Done, types are clean." },
+  });
+  assert.equal(blocked.shouldNudge, true);
+  assert.equal(blocked.reason, "unresolved-lsp-errors");
+  assert.match(blocked.nudgeMessage ?? "", /src\/broken\.ts/);
+
+  // Clean follow-up lsp_validate inside codemode clears unresolvedLspErrors
+  gate.observeToolResult({
+    toolName: "codemode",
+    isError: false,
+    input: { code: 'return await lsp_validate(["src/broken.ts"]);' },
+    content: [{ type: "text", text: '{"ok":true,"clean":true}' }],
+    details: {
+      interpreter: "v8",
+      subCallLsp: { failedFiles: [], checkedFiles: ["src/broken.ts"], clean: true, hadExplicitPaths: true },
+    },
+  });
+  assert.deepEqual(gate.snapshot().unresolvedLspErrorFiles, []);
+  const cleared = gate.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", stopReason: "stop", content: "Types are clean now." },
+  });
+  assert.equal(cleared.shouldNudge, false);
+});

@@ -218,7 +218,7 @@ const GREP_KNOWN = new Set([
   "maxEntries",
 ]);
 const REFS_KNOWN = new Set([
-  "target", "include", "bridgeTo", "to", "runtimeOnly", "cycles", "cwd", "view", "limit", "expect",
+  "target", "queries", "include", "bridgeTo", "to", "runtimeOnly", "cycles", "cwd", "view", "limit", "expect",
 ]);
 const FIND_KNOWN = new Set(["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget", "maxEntries"]);
 const LS_KNOWN = new Set(["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget", "maxEntries"]);
@@ -591,6 +591,7 @@ export function normalizeRefsArgs(raw: unknown): unknown {
 
   aliasScalarStringStrict(out, "root", "cwd", "refs");
   aliasScalarStringStrict(out, "workdir", "cwd", "refs");
+  aliasStringListStrict(out, "targets", "queries", "refs");
 
   // Support ergonomic { path/file, symbol } -> target: "path:symbol" when target is omitted
   const pathLike = typeof out.path === "string" ? out.path.trim()

@@ -1394,7 +1394,7 @@ export async function graphCallers(
       ready?: boolean;
       found?: boolean;
       symbolFound?: boolean;
-      callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string }>;
+      callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string; edgeKind?: string }>;
       totalCallers?: number;
     } | undefined;
     const isRustQualifiedSymbol = Boolean(isRustTarget && symbol && symbol.includes("::"));
@@ -1402,7 +1402,7 @@ export async function graphCallers(
       const candidateRefs = await queryPiNavGraphWithSync<{
         found?: boolean;
         symbolFound?: boolean;
-        callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string }>;
+        callers?: Array<{ path: string; line: number; symbol?: string | null; preview?: string; edgeKind?: string }>;
         totalCallers?: number;
       }>({
         root: projectRoot,
@@ -1439,12 +1439,24 @@ export async function graphCallers(
       const filtered: GraphCallerItem[] = [];
       let droppedGoAliasMismatch = 0;
       const goAliasByCand = new Map<string, ReturnType<typeof extractGoPackageAlias> | null>();
+      const classMemberName = symbol && symbol.includes(".")
+        ? symbol.slice(symbol.lastIndexOf(".") + 1)
+        : undefined;
+      const classMemberAccessRe = classMemberName
+        ? new RegExp(`(?:\\.|\\?\\.|::|->)\\s*${escapeRegExp(classMemberName)}(?![A-Za-z0-9_$])`)
+        : undefined;
       for (const hit of nativeRefs.callers) {
         const hitRel = String(hit.path ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
         if (!hitRel || hitRel === relTargetForGraph) continue;
         const absHit = resolve(projectRoot, hitRel);
         if (!areCompatibleCodeLanguages(canonicalPath, absHit)) continue;
         const preview = String(hit.preview ?? "").trim().slice(0, 160);
+        // For `Class.method` queries (e.g. `SnapshotStore.record`), drop bare local-variable `value_ref`
+        // edges lacking member access (`.record` / `?.record` / `::record` / `->record`).
+        if (classMemberAccessRe && hit.edgeKind === "value_ref" && preview && !classMemberAccessRe.test(preview)) {
+          droppedGoAliasMismatch++;
+          continue;
+        }
         // Guard Go package-level symbol callers against cross-package stdlib collisions (e.g. `errors.New` vs `evaluation.New`)
         if (isGoTarget && symbol && !targetIsGoMethod && goInfo && dirname(absHit) !== dirname(canonicalPath)) {
           let imp = goAliasByCand.get(absHit);

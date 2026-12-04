@@ -307,3 +307,74 @@ test("Wave 3A Part 2 seals: refactor-rename keyword/cwd/path::Symbol, Class.meth
   const sgRes = await tools.get("refs").execute("r-sg", { target: "SavedGuides" }, undefined, undefined, ctx);
   assert.match(sgRes.content[0].text, /\[SYMBOL-RESOLVED: "SavedGuides" → src\/SavedGuides\.tsx::SavedGuides\]/, sgRes.content[0].text);
 });
+
+test("Wave 3 Integration: bare file-stem seed resolution, Class.method bare value_ref filtering, and concept-to-spine Edit-Ready Islands", async t => {
+  const root = await makeFixtureRepo(t, "w3-int-");
+  await mkdir(join(root, "src/workbench"), { recursive: true });
+  await mkdir(join(root, "src/core"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/workbench/studioUrl.ts"),
+    "export const STUDIO_PREFIX = 'c.';\nexport function parseStudioParam(q: string) { return q.startsWith(STUDIO_PREFIX); }\n",
+  );
+  await writeFile(
+    join(root, "src/workbench/useStudioChoice.ts"),
+    "import { parseStudioParam } from './studioUrl.ts';\nexport function useStudioChoice(q: string) { return parseStudioParam(q); }\n",
+  );
+  await writeFile(
+    join(root, "src/workbench/OptionSwitcher.tsx"),
+    "export function OptionSwitcher(props: { q: string }) { return props.q; }\n",
+  );
+  await writeFile(
+    join(root, "src/workbench/Panel.tsx"),
+    "import { OptionSwitcher } from './OptionSwitcher.tsx';\nimport { useStudioChoice } from './useStudioChoice.ts';\nexport function Panel(q: string) { return useStudioChoice(q) ? OptionSwitcher({ q }) : ''; }\n",
+  );
+  // Class.method target + caller file with BOTH real `store.record(...)` and unrelated bare local `record`
+  await writeFile(
+    join(root, "src/core/store.ts"),
+    "export class SnapshotStore {\n  record(k: string, v: string) { return `${k}:${v}`; }\n}\n",
+  );
+  await writeFile(
+    join(root, "src/core/consumer.ts"),
+    "import { SnapshotStore } from './store.ts';\nfunction logIt(x: unknown) { return x; }\nexport function run(store: SnapshotStore) {\n  const record = { id: 1 };\n  logIt(record);\n  return store.record('a', 'b');\n}\n",
+  );
+
+  await graphSyncWithPiNav({ root, force: true });
+  const tools = makeTools();
+  const ctx = makeCtx(root);
+
+  // 1. Bare extensionless stem `"studioUrl"` resolves in single refs() AND 3/3 seeds in refs({ queries })
+  const stemSingle = await tools.get("refs").execute("stem-1", { target: "studioUrl" }, undefined, undefined, ctx);
+  assert.match(stemSingle.content[0].text, /\[STEM-RESOLVED: "studioUrl" → src\/workbench\/studioUrl\.ts\]/, stemSingle.content[0].text);
+
+  const fuse3 = await tools.get("refs").execute(
+    "fuse-3",
+    { queries: ["OptionSwitcher", "useStudioChoice", "studioUrl"] },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const fuseText = fuse3.content[0].text;
+  assert.equal(fuse3.structuredContent.fusion.seeds.filter(s => s.resolved).length, 3, fuseText);
+  assert.match(fuseText, /S3 "studioUrl" → src\/workbench\/studioUrl\.ts/, fuseText);
+  assert.match(fuseText, /★ src\/workbench\/Panel\.tsx:/, fuseText);
+
+  // 2. Class.method caller filtering drops bare local variable `logIt(record)` and retains `store.record('a', 'b')`
+  const recRefs = await tools.get("refs").execute("rec-1", { target: "src/core/store.ts::SnapshotStore.record" }, undefined, undefined, ctx);
+  const callerLines = (recRefs.structuredContent.callers?.items ?? []).map(c => c.line);
+  assert.ok(callerLines.includes(6), `expected store.record call at line 6, got ${JSON.stringify(recRefs.structuredContent.callers?.items)}`);
+  assert.equal(callerLines.includes(5), false, `bare local value_ref logIt(record) at line 5 must not pollute SnapshotStore.record callers`);
+
+  // 3. High-confidence concept_cluster (`margin >= 0.15`) attaches Edit-Ready Islands seeded in SnapshotStore
+  const ccRes = await tools.get("refs").execute(
+    "cc-1",
+    { target: "how studio option choices sync into URL query params" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(ccRes.structuredContent.conceptCluster.pinnedHighConfidence, true);
+  assert.ok(ccRes.structuredContent.conceptCluster.margin >= 0.15);
+  assert.match(ccRes.content[0].text, /Edit-Ready Islands:/, ccRes.content[0].text);
+  assert.ok((ccRes.structuredContent.conceptCluster.seen ?? []).length >= 1);
+});

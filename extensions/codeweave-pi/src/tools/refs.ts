@@ -303,6 +303,62 @@ async function resolveFuzzyFilePath(filePart: string, cwd: string, signal?: Abor
   return undefined;
 }
 
+const DTS_FILE_RE = /\.d\.[cm]?ts$/i;
+
+async function resolveBareFileStem(
+  stem: string,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<{ path?: string; ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string }> }> {
+  const clean = stem.trim();
+  if (!clean || clean.length < 2 || /[/\\.]/.test(clean) || !BARE_IDENT_RE.test(clean)) return {};
+  const projectRoot = detectProjectRoot(cwd).root;
+  const canonicalCwd = (() => { try { return canonicalExistingPath(cwd); } catch { return cwd; } })();
+  try {
+    const found = await callPiNav({
+      root: projectRoot,
+      operation: "pi_nav_files",
+      args: { pattern: `${clean}.*`, scope: projectRoot, type: "file", visibility: "project", budget: 2_000 },
+      timeoutMs: 1_500,
+      signal,
+    });
+    const rawEntries = Array.isArray(found?.structured?.data?.entries)
+      ? (found.structured.data.entries as Array<string | { path?: string }>)
+      : [];
+    const paths = [...new Set(
+      rawEntries
+        .map(e => (typeof e === "string" ? e : String(e?.path ?? "")))
+        .map(p => p.trim())
+        .filter(p => Boolean(p) && CODE_SOURCE_EXT_RE.test(p))
+        .map(p => {
+          const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
+          const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
+          return rel && !rel.startsWith("..") ? rel : p.replace(/\\/g, "/");
+        }),
+    )];
+    const stemOf = (p: string): string => {
+      const base = basename(p);
+      const dot = base.indexOf(".");
+      return dot > 0 ? base.slice(0, dot) : base;
+    };
+    const exact = paths.filter(p => stemOf(p) === clean);
+    const matched = exact.length > 0 ? exact : paths.filter(p => stemOf(p).toLowerCase() === clean.toLowerCase());
+    if (matched.length === 0) return {};
+    const nonDts = matched.filter(p => !DTS_FILE_RE.test(p));
+    const sourcePool = nonDts.length > 0 ? nonDts : matched;
+    const prodPool = sourcePool.filter(p => !isTestLikePath(p) && !isScriptOrBenchPath(p));
+    const pool = (prodPool.length > 0 ? prodPool : sourcePool).sort((a, b) => a.localeCompare(b));
+    if (pool.length === 1) {
+      return { path: pool[0]! };
+    }
+    return {
+      ambiguous: pool.slice(0, 10).map(p => ({ path: p, line: 1, symbol: clean, preview: `module file (${p})` })),
+    };
+  } catch {
+    return {};
+  }
+}
+
 async function resolveBareOrFuzzyRefsTarget(
   rawTarget: string,
   cwd: string,
@@ -547,6 +603,17 @@ async function resolveBareOrFuzzyRefsTarget(
           return { resolved: trimmed, ambiguous: localOwner.ambiguous };
         }
       }
+      // Fallback for extensionless module file stems (e.g. "studioUrl" -> "frontend/src/workbench/studioUrl.ts")
+      const stemMatch = await resolveBareFileStem(trimmed, cwd, signal);
+      if (stemMatch.path) {
+        return {
+          resolved: stemMatch.path,
+          note: `[STEM-RESOLVED: "${trimmed}" → ${stemMatch.path}]`,
+        };
+      }
+      if (stemMatch.ambiguous && stemMatch.ambiguous.length > 0) {
+        return { resolved: trimmed, ambiguous: stemMatch.ambiguous };
+      }
     } catch {}
     const didYouMean = findFuzzySymbolDidYouMean(trimmed, projectRoot, canonicalCwd);
     return { resolved: trimmed, notFound: true, ...(didYouMean.length > 0 ? { didYouMean } : {}) };
@@ -715,6 +782,7 @@ export function registerRefsTool(
                   path: spec.filePart,
                   canonicalPath: canonicalExistingPath(abs),
                   ...(spec.symbol ? { symbol: spec.symbol } : {}),
+                  ...(resInfo.note ? { note: resInfo.note } : {}),
                 };
               }
             }

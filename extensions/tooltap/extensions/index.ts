@@ -405,7 +405,7 @@ function describeCodemodeOutput(name: string, outputSchema: unknown): string {
   if (!outputSchema || !isRecord(outputSchema)) return "a string";
   if (outputSchema.type === "string") return "a string";
   const fields = describeObjectFields(outputSchema, 1);
-  if (fields && fields.length <= 200) return `\`${fields}\``;
+  if (fields && fields.length <= 280) return `\`${fields}\``;
   if (outputSchema.type === "number" || outputSchema.type === "integer") return "`number`";
   if (outputSchema.type === "boolean") return "`boolean`";
   return `a value; \`await describeTool(${JSON.stringify(name)})\` shows its type`;

@@ -442,7 +442,7 @@ fn open_graph_writer(db_path: &Path) -> Result<Connection, String> {
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 268435456;
+         PRAGMA mmap_size = 0;
          PRAGMA foreign_keys = OFF;
          PRAGMA application_id = {GRAPH_APP_ID};
          PRAGMA user_version = {GRAPH_SCHEMA_VERSION};"
@@ -464,7 +464,7 @@ fn open_graph_reader(db_path: &Path) -> Result<Option<Connection>, String> {
     .map_err(|e| format!("failed to open graph.sqlite read-only: {e}"))?;
     conn.busy_timeout(std::time::Duration::from_millis(2_000))
         .map_err(|e| format!("failed to set read busy_timeout: {e}"))?;
-    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;");
+    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;");
     let ready: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='files'",
@@ -5275,6 +5275,11 @@ fn resolve_file_refs(
                 {
                     continue;
                 }
+                // Bare local variable `value_ref` (no receiver/member access) must not bind to class methods
+                // (e.g. `const record = ...; foo(record)` must never pollute `SnapshotStore.record`).
+                if r.ref_kind == "value_ref" && r.alias.is_empty() && target_entry.kind == "method" {
+                    continue;
+                }
                 // For Rust `impl Trait for Type`, resolve source_id to actual struct/enum node if present
                 let source_id = if r.ref_kind == "implements" && !r.target_hint.is_empty() {
                     catalog
@@ -8600,6 +8605,32 @@ fn query_refs(
     }
     let mut caller_rows: Vec<CallerRow> = Vec::new();
     let mut seen_callers: HashSet<(String, u32)> = HashSet::new();
+    let class_member_filter: Option<String> = symbol
+        .as_deref()
+        .and_then(|s| s.rsplit_once('.'))
+        .and_then(|(owner, member)| (!owner.is_empty() && !member.is_empty()).then(|| member.to_string()));
+    let line_has_member_access = |line_text: &str, member: &str| -> bool {
+        let bytes = line_text.as_bytes();
+        let mlen = member.len();
+        if mlen == 0 || bytes.len() < mlen + 1 {
+            return false;
+        }
+        let mut start = 0;
+        while let Some(rel) = line_text[start..].find(member) {
+            let pos = start + rel;
+            let end = pos + mlen;
+            let next_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'$');
+            if next_ok {
+                let before = line_text[..pos].trim_end();
+                if before.ends_with('.') || before.ends_with("::") || before.ends_with("->") {
+                    return true;
+                }
+            }
+            start = pos + 1;
+        }
+        false
+    };
     let allow_caller_edge = |ekind: &str, role: &str| -> bool {
         if runtime_only {
             if role != "prod" {
@@ -8870,6 +8901,15 @@ fn query_refs(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
     });
+    if let Some(ref member) = class_member_filter {
+        caller_rows.retain(|c| {
+            if c.edge_kind != "value_ref" {
+                return true;
+            }
+            let preview = read_line_preview(canonical_root, &c.path, c.line);
+            line_has_member_access(&preview, member)
+        });
+    }
     if one_per_file {
         let mut per_file = HashSet::new();
         caller_rows.retain(|c| per_file.insert(c.path.clone()));

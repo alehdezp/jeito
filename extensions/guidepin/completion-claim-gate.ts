@@ -2010,12 +2010,55 @@ export function createCompletionClaimGate() {
         if (isMutatingCodemode(event, code)) {
           markWorkspaceMutation(extractEditedPaths(event));
         }
+        // Cross-organ `codemode -> guidepin` LSP outcome bus: track inner `lsp_validate` / `verify.lsp`
+        // calls identically to top-level `lsp_validate` so failing checks inside V8/QuickJS codemode
+        // populate `unresolvedLspErrors` and passing checks clear them.
+        const subCallLsp = asRecord(asRecord(event.details)?.subCallLsp)
+          ?? asRecord(asRecord(event.structuredContent)?.subCallLsp);
+        let subCallLspFailed = false;
+        if (subCallLsp) {
+          const rawFailed = Array.isArray(subCallLsp.failedFiles)
+            ? subCallLsp.failedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+            : [];
+          const rawChecked = Array.isArray(subCallLsp.checkedFiles)
+            ? subCallLsp.checkedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+            : [];
+          const isClean = subCallLsp.clean === true && rawFailed.length === 0;
+          const hadExplicitPaths = subCallLsp.hadExplicitPaths === true || rawChecked.length > 0 || rawFailed.length > 0;
+          if (!isClean) {
+            subCallLspFailed = true;
+            const targets = rawFailed.length > 0
+              ? rawFailed
+              : rawChecked.length > 0
+                ? rawChecked
+                : ["(lsp_validate)"];
+            for (const file of targets) {
+              const key = normalizeTrackPath(file) || file;
+              unresolvedLspErrors.set(key, { file, failedAtSeq: seq });
+            }
+          } else {
+            if (!hadExplicitPaths || rawChecked.length === 0) {
+              unresolvedLspErrors.clear();
+            } else {
+              unresolvedLspErrors.delete("(lsp_validate)");
+              for (const checkedFile of rawChecked) {
+                const normChecked = normalizeTrackPath(checkedFile) || checkedFile;
+                for (const [key, entry] of Array.from(unresolvedLspErrors.entries())) {
+                  if (pathsMatch(entry.file, normChecked) || pathsMatch(key, normChecked)) {
+                    unresolvedLspErrors.delete(key);
+                  }
+                }
+              }
+            }
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
+          }
+        }
         // Typed HEAD-equivalence proof emitted by world-engine on genuine World.treeHash === HEAD runs
         const typedHeadEq = extractTypedHeadEquivalence(event);
         if (typedHeadEq) {
           clearUntouchedHeadEquivalentFailures(typedHeadEq);
         }
-        if (isPassingVerificationCodemode(event)) {
+        if (!subCallLspFailed && isPassingVerificationCodemode(event)) {
           const isEgo = EGO_BROWSER_CODE_RE.test(code);
           if (isEgo && hasNonEmptyPageErrors(text, event)) {
             // Real browser pageErrors present -> do NOT advance verified seq or L3!

@@ -429,6 +429,7 @@ struct CandidateScan {
     occurrences: usize,
     byte_count: u64,
     binary: bool,
+    known_binary_artifact: bool,
     error: Option<String>,
 }
 
@@ -507,6 +508,43 @@ fn is_known_binary_asset(path: &Path) -> bool {
             | "arrow"
             | "bin"
     )
+}
+
+/// Sniff the first 64 bytes of an extensionless file for binary markers
+/// (NUL byte, Mach-O 32/64/fat magic, or ELF `\x7fELF`) so compiled extensionless
+/// executables (`bin/aarch64-apple-darwin/pi-nav`) never trigger false `[PARTIAL] · oversized` warnings.
+fn sniff_extensionless_binary_header(path: &Path) -> bool {
+    if path.extension().is_some() {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let head = &buf[..n];
+    if head.contains(&0) {
+        return true;
+    }
+    if n >= 4 {
+        let magic = &head[..4];
+        if magic == b"\x7fELF"
+            || magic == [0xfe, 0xed, 0xfa, 0xcf]
+            || magic == [0xcf, 0xfa, 0xed, 0xfe]
+            || magic == [0xca, 0xfe, 0xba, 0xbe]
+            || magic == [0xbe, 0xba, 0xfe, 0xca]
+            || magic == [0xfe, 0xed, 0xfa, 0xce]
+            || magic == [0xce, 0xfa, 0xed, 0xfe]
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl<'a> ValidatingReader<'a> {
@@ -714,6 +752,7 @@ fn scan_candidate_streaming(
             occurrences: 0,
             byte_count: 0,
             binary: false,
+            known_binary_artifact: false,
             error: Some(error.to_string()),
         };
     }
@@ -731,6 +770,7 @@ fn scan_candidate_streaming(
                 occurrences: 0,
                 byte_count: 0,
                 binary: false,
+                known_binary_artifact: false,
                 error: Some(format!("read metadata: {error}")),
             };
         }
@@ -739,6 +779,19 @@ fn scan_candidate_streaming(
     // Surfaces as Skipped → coverage partial (compact grep.ts line), not a per-file dump.
     const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
     if metadata.len() > MAX_FILE_BYTES {
+        if sniff_extensionless_binary_header(&candidate.path) {
+            return CandidateScan {
+                candidate,
+                path_label,
+                signature: None,
+                raw_path: None,
+                occurrences: 0,
+                byte_count: 0,
+                binary: true,
+                known_binary_artifact: true,
+                error: None,
+            };
+        }
         return CandidateScan {
             candidate,
             path_label,
@@ -747,6 +800,7 @@ fn scan_candidate_streaming(
             occurrences: 0,
             byte_count: 0,
             binary: false,
+            known_binary_artifact: false,
             error: Some("oversized".to_string()),
         };
     }
@@ -761,6 +815,7 @@ fn scan_candidate_streaming(
                 occurrences: 0,
                 byte_count: 0,
                 binary: false,
+                known_binary_artifact: false,
                 error: Some(format!("read: {error}")),
             };
         }
@@ -781,6 +836,7 @@ fn scan_candidate_streaming(
                 occurrences: 0,
                 byte_count: 0,
                 binary: false,
+                known_binary_artifact: false,
                 error: Some(format!("create match spool: {error}")),
             };
         }
@@ -813,6 +869,7 @@ fn scan_candidate_streaming(
         },
         byte_count: sink.byte_count,
         binary: sink.binary,
+        known_binary_artifact: false,
         error,
     }
 }
@@ -1312,7 +1369,7 @@ fn scan_request(
             .iter()
             .any(|&selector| ledger[selector].explicit_file);
         if scan.binary {
-            if !is_explicit_file && is_known_binary_asset(&candidate.path) {
+            if !is_explicit_file && (scan.known_binary_artifact || is_known_binary_asset(&candidate.path)) {
                 continue;
             }
             coverage_complete = false;
@@ -5383,5 +5440,47 @@ mod tests {
             explicit_output.text
         );
         assert!(!explicit_output.text.contains("invalid_utf8"));
+    }
+
+    #[test]
+    fn directory_walk_skips_oversized_extensionless_macho_and_elf_binaries_without_partial() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.ts"), "export const onlyCompiledBinaryArtifactsSkipped = 1;\n").unwrap();
+        // >4 MiB extensionless Mach-O binary
+        let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+        macho.resize(4 * 1024 * 1024 + 128, 0x90);
+        std::fs::write(root.join("pi-nav"), &macho).unwrap();
+        // >4 MiB extensionless ELF binary
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.resize(4 * 1024 * 1024 + 128, 0x41);
+        std::fs::write(root.join("linux-tool"), &elf).unwrap();
+        let (native, context) = context(&root);
+        let dir_output = execute(
+            &json!({ "pattern": "onlyCompiledBinaryArtifactsSkipped", "syntax": "literal", "paths": [&root], "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(dir_output.structured["data"]["coverage"]["complete"], true);
+        assert!(
+            dir_output.text.contains("Coverage: complete"),
+            "expected complete coverage when skipping >4MiB extensionless Mach-O/ELF binaries: {}",
+            dir_output.text
+        );
+        assert!(!dir_output.text.contains("oversized"));
+        // >4 MiB extensionless pure text file MUST still surface as oversized partial!
+        let big_text = vec![b'a'; 4 * 1024 * 1024 + 128];
+        std::fs::write(root.join("HUGE_LOG"), &big_text).unwrap();
+        let with_text = execute(
+            &json!({ "pattern": "onlyCompiledBinaryArtifactsSkipped", "syntax": "literal", "paths": [&root], "contextLines": 0 }),
+            &native.cache,
+            &native.session,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(with_text.structured["data"]["coverage"]["complete"], false);
+        assert!(with_text.text.contains("oversized"));
     }
 }

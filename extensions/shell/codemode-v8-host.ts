@@ -338,6 +338,136 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
 }
 
 /** Build the host tool/bridge dispatcher wired into `V8ReplClient`. */
+export interface SubCallLspOutcome {
+  failedFiles: string[];
+  checkedFiles: string[];
+  clean: boolean;
+  hadExplicitPaths: boolean;
+}
+
+export interface SubCallLspCollector {
+  record: (args: unknown, val: unknown, isError: boolean, details?: unknown) => void;
+  snapshot: () => SubCallLspOutcome | undefined;
+}
+
+export function createSubCallLspCollector(): SubCallLspCollector {
+  const failedSet = new Set<string>();
+  const checkedSet = new Set<string>();
+  let hadAny = false;
+  let hadExplicitPaths = false;
+
+  const normalizePath = (raw: string): string =>
+    raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+
+  const pathsMatchLoose = (a: string, b: string): boolean => {
+    const na = normalizePath(a);
+    const nb = normalizePath(b);
+    if (!na || !nb) return false;
+    return na === nb || na.endsWith(`/${nb}`) || nb.endsWith(`/${na}`);
+  };
+
+  return {
+    record(args: unknown, val: unknown, isError: boolean, details?: unknown) {
+      hadAny = true;
+      const callChecked = new Set<string>();
+      const callFailed = new Set<string>();
+      let callExplicit = false;
+
+      const argRec = args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : undefined;
+      if (Array.isArray(args)) {
+        for (const p of args) {
+          if (typeof p === "string" && p.trim()) {
+            callExplicit = true;
+            callChecked.add(normalizePath(p));
+          }
+        }
+      } else if (typeof args === "string" && args.trim()) {
+        callExplicit = true;
+        callChecked.add(normalizePath(args));
+      } else if (argRec) {
+        if (Array.isArray(argRec.paths) && argRec.paths.length > 0) {
+          callExplicit = true;
+          for (const p of argRec.paths) {
+            if (typeof p === "string" && p.trim()) callChecked.add(normalizePath(p));
+          }
+        } else if (typeof argRec.path === "string" && argRec.path.trim()) {
+          callExplicit = true;
+          callChecked.add(normalizePath(argRec.path));
+        }
+      }
+      if (callExplicit) hadExplicitPaths = true;
+
+      const containers = [
+        val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : undefined,
+        details && typeof details === "object" && !Array.isArray(details) ? (details as Record<string, unknown>) : undefined,
+      ].filter((c): c is Record<string, unknown> => Boolean(c));
+
+      let explicitFail = isError;
+      for (const container of containers) {
+        if (
+          container.ok === false
+          || container.clean === false
+          || container.status === "error"
+          || (typeof container.errors === "number" && container.errors > 0)
+        ) {
+          explicitFail = true;
+        }
+        if (Array.isArray(container.files)) {
+          for (const item of container.files) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.path !== "string" || !rec.path.trim()) continue;
+            const norm = normalizePath(rec.path);
+            callChecked.add(norm);
+            const status = typeof rec.status === "string" ? rec.status.toLowerCase() : "";
+            const diags = Array.isArray(rec.diagnostics) ? rec.diagnostics : [];
+            const hasErrDiag = diags.some((d) => {
+              if (!d || typeof d !== "object") return false;
+              const sev = (d as Record<string, unknown>).severity;
+              return sev === 1 || sev === "error" || sev === undefined;
+            });
+            if (status === "error" || (status === "diagnostics" && hasErrDiag) || hasErrDiag) {
+              callFailed.add(norm);
+              explicitFail = true;
+            }
+          }
+        }
+      }
+
+      for (const f of callChecked) checkedSet.add(f);
+
+      if (explicitFail) {
+        const targets = callFailed.size > 0
+          ? [...callFailed]
+          : callChecked.size > 0
+            ? [...callChecked]
+            : ["(lsp_validate)"];
+        for (const f of targets) failedSet.add(f);
+      } else if (!callExplicit || callChecked.size === 0) {
+        failedSet.clear();
+      } else {
+        failedSet.delete("(lsp_validate)");
+        for (const cf of callChecked) {
+          for (const existing of [...failedSet]) {
+            if (pathsMatchLoose(existing, cf)) failedSet.delete(existing);
+          }
+        }
+      }
+    },
+    snapshot() {
+      if (!hadAny) return undefined;
+      return {
+        failedFiles: [...failedSet],
+        checkedFiles: [...checkedSet],
+        clean: failedSet.size === 0,
+        hadExplicitPaths,
+      };
+    },
+  };
+}
+
 export function createV8ReplHostToolHandler(opts: {
   execCtx: any;
   cwd: string;
@@ -346,9 +476,10 @@ export function createV8ReplHostToolHandler(opts: {
   libStore: CodemodeLibStore;
   evidenceStore?: EvidenceStore;
   capabilityLedger?: { record: (callKey: string, cap: string) => void };
+  lspCollector?: SubCallLspCollector;
   callKey?: string;
 }): V8ReplHostToolHandler {
-  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, callKey } = opts;
+  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, lspCollector, callKey } = opts;
 
   return async (tool: string, args: unknown) => {
     try {
@@ -459,6 +590,10 @@ export function createV8ReplHostToolHandler(opts: {
           capabilityLedger?.record(callKey, capLabel);
         }
         const raw = await handler(payload, { ...execCtx, cwd }, signal);
+        if (lspCollector && (tool === "verify.lsp" || effectiveBridgeOp === "verify.lsp")) {
+          const rawErr = Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as any).ok === false);
+          lspCollector.record(payload, raw, rawErr);
+        }
         if (tool === "tx.fork" && effectiveBridgeOp === "world.shootout") {
           const arrArgs = Array.isArray(args) ? args : [args];
           const forkOpts = arrArgs[1] && typeof arrArgs[1] === "object" ? (arrArgs[1] as Record<string, unknown>) : undefined;
@@ -537,6 +672,9 @@ export function createV8ReplHostToolHandler(opts: {
       if (val === undefined) {
         const restored = restoreStructuredToolPayload(tool, args, text, outcome?.result?.details);
         val = restored.ok ? restored.value : text;
+      }
+      if (lspCollector && tool === "lsp_validate") {
+        lspCollector.record(args, val, isError, outcome?.result?.details);
       }
       if (isError) {
         const isHardRefusal = (s: string): boolean =>
@@ -655,6 +793,7 @@ export function formatV8ReplResult(
     wasPatched?: boolean;
     userCode?: string;
     clonedFrom?: string;
+    subCallLsp?: SubCallLspOutcome;
   },
 ): {
   content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
@@ -662,7 +801,7 @@ export function formatV8ReplResult(
   details: Record<string, unknown>;
   isError: boolean;
 } {
-  const { evidenceStore, cellId, clonedFrom } = opts;
+  const { evidenceStore, cellId, clonedFrom, subCallLsp } = opts;
   const cellHash = typeof opts.userCode === "string" ? computeCellHash(opts.userCode) : undefined;
   const frameId = cellId ? (cellId.startsWith("cm-") ? `cm:${cellId.slice(3)}` : `cm:${cellId}`) : undefined;
 
@@ -687,6 +826,7 @@ export function formatV8ReplResult(
         ...(frameId ? { frameId } : {}),
         ...(cellHash ? { cellHash } : {}),
         ...(clonedFrom ? { clonedFrom } : {}),
+        ...(subCallLsp ? { subCallLsp } : {}),
       },
       isError: true,
     };
@@ -785,6 +925,7 @@ export function formatV8ReplResult(
       ...(evalRes.heapBindingsCount ? { heapBindingsCount: evalRes.heapBindingsCount } : {}),
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
       ...(clonedFrom ? { clonedFrom } : {}),
+      ...(subCallLsp ? { subCallLsp } : {}),
     },
     isError: false,
   };

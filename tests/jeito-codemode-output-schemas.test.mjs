@@ -9,7 +9,7 @@ function describeObjectFieldsDepth1(schema) {
   return `{ ${Object.keys(schema.properties).map(key => `${key}${required.has(key) ? "" : "?"}`).join(", ")} }`;
 }
 
-test("all codeweave-pi and websift tools declare flat outputSchema within tooltap's 200-char inline cap", () => {
+test("all codeweave-pi and websift tools declare flat outputSchema within tooltap's 280-char inline cap", () => {
   const tools = [];
   const mockPi = {
     registerTool(tool) { tools.push(tool); },
@@ -29,6 +29,6 @@ test("all codeweave-pi and websift tools declare flat outputSchema within toolta
     assert.equal(tool.outputSchema.additionalProperties, false, `${tool.name} outputSchema must set additionalProperties:false`);
     assert.equal(tool.outputSchema.anyOf, undefined, `${tool.name} must not use root anyOf`);
     const blurb = describeObjectFieldsDepth1(tool.outputSchema);
-    assert.ok(blurb && blurb.length <= 200, `${tool.name} depth-1 blurb exceeds 200 chars (${blurb?.length}): ${blurb}`);
+    assert.ok(blurb && blurb.length <= 280, `${tool.name} depth-1 blurb exceeds 280 chars (${blurb?.length}): ${blurb}`);
   }
 });

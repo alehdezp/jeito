@@ -23,7 +23,7 @@ import { createCodemodeAdapter, registerShellBridgeOps } from "./codemode-adapte
 import { CodemodeSharedStore, resolveCodemodeStateDir } from "./codemode-store.ts";
 import { runChronosSchedule } from "./codemode-schedule.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
-import { createV8ReplHostToolHandler } from "./codemode-v8-host.ts";
+import { createSubCallLspCollector, createV8ReplHostToolHandler, formatV8ReplResult } from "./codemode-v8-host.ts";
 import { CodemodeLibStore } from "./codemode-lib.ts";
 import { ShellSession } from "./shell-session.ts";
 import { LEAN_CTX_VERSION, leanCtxPaths, leanCtxTarget, setLeanCtxRuntimeRootForTests } from "./lean-ctx-runtime.mjs";
@@ -810,4 +810,105 @@ test("6. Wave 3B: ws.* fair round-robin scan cap, pure helper/IIFE safety, typed
   assert.match(raceSetupErr.text, /\[CHRONOS SETUP_ERROR\]/);
   assert.match(raceSetupErr.text, /TypeError: Cannot read properties of null/);
   assert.equal(raceSetupErr.text.includes("[CHRONOS VIOLATION]"), false);
+});
+
+test("Wave 3 Integration: ws.* allows pure String.prototype, existsSync/statSync, Object.assign(fresh), and static non-secret JSON assets while blocking secrets/writes; V8 records details.subCallLsp", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-w3-ws-lsp-"));
+  mkdirSync(join(work, "apply"), { recursive: true });
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  // Safe Career-style modules: policy.mjs (static sibling JSON + local Set loop), models.mjs (.filter(Boolean)), db.mjs (Object.assign(Object.create(null), ...)), browser.mjs (existsSync path selection)
+  writeFileSync(join(work, "apply", "agencies.json"), JSON.stringify(["Acme Recruiting", { company: "Beta-Co" }]));
+  writeFileSync(
+    join(work, "apply", "models.mjs"),
+    [
+      `function parseList(raw, defs) { const xs = String(raw ?? "").split(",").map((s) => s.trim().replace(/^@/, "")).filter(Boolean); return Object.freeze(xs.length ? xs : [...defs]); }`,
+      `export const WRITER_MODELS = parseList(process.env.WRITER_MODELS, ["m1"]);`,
+    ].join("\n") + "\n",
+  );
+  writeFileSync(
+    join(work, "apply", "policy.mjs"),
+    [
+      `import { readFileSync } from "node:fs";`,
+      `import { WRITER_MODELS } from "./models.mjs";`,
+      `const AGENCIES = JSON.parse(readFileSync(new URL("./agencies.json", import.meta.url), "utf8"));`,
+      `const AGENCY_ORGS = new Set();`,
+      `for (const entry of AGENCIES) { if (typeof entry === "string") AGENCY_ORGS.add(entry.toLowerCase()); }`,
+      `export function isAgency(name) { return AGENCY_ORGS.has(String(name).toLowerCase()) && WRITER_MODELS.length > 0; }`,
+    ].join("\n") + "\n",
+  );
+  writeFileSync(
+    join(work, "apply", "db.mjs"),
+    [
+      `import { existsSync, statSync } from "node:fs";`,
+      `import { isAgency } from "./policy.mjs";`,
+      `const BIN = process.env.MY_BIN || (existsSync("/usr/bin/env") ? "/usr/bin/env" : "env");`,
+      `const HAS_STAT = typeof statSync === "function";`,
+      `export const POLICY = Object.freeze({ aliases: Object.freeze(Object.assign(Object.create(null), { foo: "bar" })) });`,
+      `export function queryInfo() { return { bin: BIN, hasStat: HAS_STAT, agency: isAgency("acme recruiting") }; }`,
+    ].join("\n") + "\n",
+  );
+  // Unsafe: readFileSync on sensitive file (.env / credentials.json) or dynamic path MUST stay blocked!
+  writeFileSync(
+    join(work, "apply", "badSecretRead.mjs"),
+    `import { readFileSync } from "node:fs";\nexport const SEC = readFileSync(new URL("./credentials.json", import.meta.url), "utf8");\n`,
+  );
+  writeFileSync(
+    join(work, "apply", "badEnvRead.mjs"),
+    `import { readFileSync } from "node:fs";\nexport const ENV = readFileSync(process.env.SECRET_PATH || ".env", "utf8");\n`,
+  );
+
+  const disc = discoverWorkspaceLibs(work);
+  const byStem = Object.fromEntries(disc.candidates.map((c) => [c.stem, c]));
+  assert.equal(byStem.models?.importSafe, true, byStem.models?.reason);
+  assert.equal(byStem.policy?.importSafe, true, byStem.policy?.reason);
+  assert.equal(byStem.db?.importSafe, true, byStem.db?.reason);
+  assert.equal(byStem.badSecretRead?.importSafe, false, "credentials.json readFileSync must remain blocked");
+  assert.equal(byStem.badEnvRead?.importSafe, false, "dynamic/.env readFileSync must remain blocked");
+
+  // Cross-organ V8 subCallLsp collector -> details.subCallLsp
+  const { EvidenceStore } = await import("./codemode-evidence.ts");
+  const stateDir = join(work, ".state");
+  const repl = new V8ReplClient({ cwd: work, sessionDir: stateDir });
+  t.after(() => repl.dispose().catch(() => {}));
+  const lspCollector = createSubCallLspCollector();
+  const evidenceStore = new EvidenceStore("w3-lsp-test", stateDir);
+  repl.setToolHandler(createV8ReplHostToolHandler({
+    execCtx: {
+      cwd: work,
+      async executeTool(name) {
+        if (name === "lsp_validate") {
+          return {
+            isError: true,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: "broken.ts:1:1 TS2322" }],
+              structuredContent: {
+                ok: false,
+                status: "error",
+                clean: false,
+                checked: 1,
+                errors: 1,
+                files: [{ path: "broken.ts", status: "error", diagnostics: [{ line: 1, severity: 1, message: "TS2322" }] }],
+              },
+            },
+          };
+        }
+        return { isError: false, result: { content: [{ type: "text", text: "ok" }] } };
+      },
+    },
+    cwd: work,
+    resolveBridgeOp: () => undefined,
+    libStore: new CodemodeLibStore(),
+    evidenceStore,
+    lspCollector,
+  }));
+  const evalRes = await repl.eval(`const r = await lsp_validate(["broken.ts"]); return { ok: r.ok };`);
+  const formatted = formatV8ReplResult(evalRes, { evidenceStore, cellId: "cm-lsp", subCallLsp: lspCollector.snapshot() });
+  assert.deepEqual(formatted.details.subCallLsp, {
+    failedFiles: ["broken.ts"],
+    checkedFiles: ["broken.ts"],
+    clean: false,
+    hadExplicitPaths: true,
+  });
 });

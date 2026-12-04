@@ -56,6 +56,10 @@ const PURE_PATH_FNS = new Set([
 ]);
 const PURE_URL_FNS = new Set(["fileURLToPath", "pathToFileURL"]);
 const PURE_OS_FNS = new Set(["homedir", "tmpdir", "platform", "arch", "type", "release", "endianness"]);
+const PURE_FS_PROBE_FNS = new Set(["existsSync", "statSync", "lstatSync"]);
+const PURE_FS_READ_FNS = new Set(["readFileSync"]);
+const SAFE_STATIC_ASSET_EXT_RE = /\.(?:json|txt|yaml|yml|toml|csv|md)$/i;
+const SENSITIVE_ASSET_PATH_RE = /(?:^|\/)(?:\.env(?:\.|$)|[^/]*(?:secret|credential|token|passwd|password|cookie|private[_.-]?key|id_rsa|id_ed25519)[^/]*)/i;
 
 const PURE_GLOBAL_CONSTRUCTORS = new Set([
   "Set",
@@ -122,6 +126,9 @@ const PURE_VALUE_METHODS = new Set([
   "trimEnd",
   "toLowerCase",
   "toUpperCase",
+  "replace",
+  "replaceAll",
+  "normalize",
   "split",
   "join",
   "slice",
@@ -175,9 +182,13 @@ interface PureImportAliases {
   pathFns: Map<string, string>; // localName -> canonical path fn
   urlFns: Map<string, string>;  // localName -> canonical url fn
   osFns: Map<string, string>;   // localName -> canonical os fn
+  fsProbeFns: Map<string, string>; // localName -> canonical read-only fs probe (existsSync/statSync/lstatSync)
+  fsReadFns: Map<string, string>;  // localName -> readFileSync (only allowed on static relative non-secret assets)
   pathNamespaces: Set<string>;
   urlNamespaces: Set<string>;
   osNamespaces: Set<string>;
+  fsNamespaces: Set<string>;
+  fileDirAbs: string;
 }
 
 interface SingleFileAnalysis {
@@ -263,10 +274,73 @@ function isProcessArgv1(expr: ts.Expression): boolean {
   );
 }
 
+function isDirAnchorExpr(expr: ts.Expression, aliases: PureImportAliases): boolean {
+  const e = unwrapParensAndTypes(expr);
+  if (ts.isIdentifier(e) && (e.text === "__dirname" || e.text === "DIR" || e.text === "__dir")) return true;
+  if (isImportMetaProp(e, "dirname")) return true;
+  if (ts.isCallExpression(e) && e.arguments.length === 1) {
+    const pureCall = isPureImportCall(e, aliases);
+    if (pureCall && pureCall.family === "path" && pureCall.fn === "dirname") {
+      return isMetaFilePathExpr(e.arguments[0]!, aliases);
+    }
+  }
+  return false;
+}
+
+function isSafeRelativeAssetLiteral(raw: string, fileDirAbs: string): boolean {
+  const clean = raw.trim();
+  if (!clean || clean.startsWith("/") || clean.startsWith("~") || clean.includes("..")) return false;
+  if (!SAFE_STATIC_ASSET_EXT_RE.test(clean)) return false;
+  if (SENSITIVE_ASSET_PATH_RE.test(clean)) return false;
+  const abs = resolve(fileDirAbs, clean);
+  if (isSecretWorkspacePath(clean) || isSecretWorkspacePath(abs)) return false;
+  return true;
+}
+
+function isSafeStaticAssetPathExpr(expr: ts.Expression, aliases: PureImportAliases): boolean {
+  const e = unwrapParensAndTypes(expr);
+  // Pattern 1: `new URL('./agencies.json', import.meta.url)`
+  if (ts.isNewExpression(e)) {
+    const callee = unwrapParensAndTypes(e.expression);
+    if (
+      ts.isIdentifier(callee)
+      && callee.text === "URL"
+      && (e.arguments?.length ?? 0) === 2
+    ) {
+      const relArg = unwrapParensAndTypes(e.arguments![0]!);
+      const baseArg = unwrapParensAndTypes(e.arguments![1]!);
+      if (
+        (ts.isStringLiteral(relArg) || ts.isNoSubstitutionTemplateLiteral(relArg))
+        && isImportMetaProp(baseArg, "url")
+        && isSafeRelativeAssetLiteral(relArg.text, aliases.fileDirAbs)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Pattern 2: `join(__dirname, 'agencies.json')` or `resolve(dirname(fileURLToPath(import.meta.url)), './agencies.json')`
+  if (ts.isCallExpression(e) && e.arguments.length === 2) {
+    const pureCall = isPureImportCall(e, aliases);
+    if (pureCall && pureCall.family === "path" && (pureCall.fn === "join" || pureCall.fn === "resolve")) {
+      const anchor = e.arguments[0]!;
+      const relArg = unwrapParensAndTypes(e.arguments[1]!);
+      if (
+        isDirAnchorExpr(anchor, aliases)
+        && (ts.isStringLiteral(relArg) || ts.isNoSubstitutionTemplateLiteral(relArg))
+        && isSafeRelativeAssetLiteral(relArg.text, aliases.fileDirAbs)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isPureImportCall(
   expr: ts.CallExpression,
   aliases: PureImportAliases,
-): { family: "path" | "url" | "os"; fn: string } | null {
+): { family: "path" | "url" | "os" | "fs_probe" | "fs_read"; fn: string } | null {
   const callee = unwrapParensAndTypes(expr.expression);
   if (ts.isIdentifier(callee)) {
     const p = aliases.pathFns.get(callee.text);
@@ -275,6 +349,12 @@ function isPureImportCall(
     if (u) return { family: "url", fn: u };
     const o = aliases.osFns.get(callee.text);
     if (o) return { family: "os", fn: o };
+    const fp = aliases.fsProbeFns.get(callee.text);
+    if (fp) return { family: "fs_probe", fn: fp };
+    const fr = aliases.fsReadFns.get(callee.text);
+    if (fr && expr.arguments.length >= 1 && isSafeStaticAssetPathExpr(expr.arguments[0]!, aliases)) {
+      return { family: "fs_read", fn: fr };
+    }
     return null;
   }
   if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
@@ -283,6 +363,15 @@ function isPureImportCall(
     if (aliases.pathNamespaces.has(ns) && PURE_PATH_FNS.has(fn)) return { family: "path", fn };
     if (aliases.urlNamespaces.has(ns) && PURE_URL_FNS.has(fn)) return { family: "url", fn };
     if (aliases.osNamespaces.has(ns) && PURE_OS_FNS.has(fn)) return { family: "os", fn };
+    if (aliases.fsNamespaces.has(ns) && PURE_FS_PROBE_FNS.has(fn)) return { family: "fs_probe", fn };
+    if (
+      aliases.fsNamespaces.has(ns)
+      && PURE_FS_READ_FNS.has(fn)
+      && expr.arguments.length >= 1
+      && isSafeStaticAssetPathExpr(expr.arguments[0]!, aliases)
+    ) {
+      return { family: "fs_read", fn };
+    }
   }
   return null;
 }
@@ -702,12 +791,26 @@ function isPureExpr(
       if (ts.isIdentifier(recv)) {
         const staticSet = PURE_STATIC_CALLS[recv.text];
         if (staticSet?.has(method)) return true;
+        // Allow `Object.assign(freshObj, ...pureSources)` ONLY when target is a freshly created object
+        // (`{}` or `Object.create(...)`), never mutating an existing global/module object.
+        if (recv.text === "Object" && method === "assign" && e.arguments.length >= 1) {
+          const target = unwrapParensAndTypes(e.arguments[0]!);
+          const isFreshTarget = ts.isObjectLiteralExpression(target)
+            || (
+              ts.isCallExpression(target)
+              && ts.isPropertyAccessExpression(unwrapParensAndTypes(target.expression))
+              && ts.isIdentifier((unwrapParensAndTypes(target.expression) as ts.PropertyAccessExpression).expression)
+              && ((unwrapParensAndTypes(target.expression) as ts.PropertyAccessExpression).expression as ts.Identifier).text === "Object"
+              && (unwrapParensAndTypes(target.expression) as ts.PropertyAccessExpression).name.text === "create"
+            );
+          if (isFreshTarget) return true;
+        }
       }
       // 4. Whitelisted pure value methods on pure receivers (e.g. "a,b".split(","), lines.join("\n"))
       if (PURE_VALUE_METHODS.has(method) && isPureExpr(recv, aliases, pureLocalFns, depth)) {
         return true;
       }
-      // 5. Whitelisted pure array transforms with a single pure concise-body arrow callback (e.g. arr.map(([k]) => k))
+      // 5. Whitelisted pure array transforms with a single pure concise-body arrow or pure fn callback (e.g. arr.map(([k]) => k), arr.filter(Boolean))
       if (
         PURE_CALLBACK_METHODS.has(method)
         && e.arguments.length === 1
@@ -715,6 +818,9 @@ function isPureExpr(
       ) {
         const cb = unwrapParensAndTypes(e.arguments[0]!);
         if (ts.isArrowFunction(cb) && !ts.isBlock(cb.body) && isPureExpr(cb.body, aliases, pureLocalFns, depth + 1)) {
+          return true;
+        }
+        if (ts.isIdentifier(cb) && (PURE_GLOBAL_FNS.has(cb.text) || pureLocalFns.has(cb.text))) {
           return true;
         }
       }
@@ -887,11 +993,16 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
     pathFns: new Map(),
     urlFns: new Map(),
     osFns: new Map(),
+    fsProbeFns: new Map(),
+    fsReadFns: new Map(),
     pathNamespaces: new Set(),
     urlNamespaces: new Set(),
     osNamespaces: new Set(),
+    fsNamespaces: new Set(),
+    fileDirAbs: dirname(absPath),
   };
   const cliGuardBindings = new Set<string>();
+  const moduleLocalCollections = new Set<string>();
   const exportsList: string[] = [];
   const localSignatures = new Map<string, string>();
   const exportSignatures: Record<string, string> = {};
@@ -941,6 +1052,22 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
       if (canonicalMod === "path" || canonicalMod === "path/posix" || canonicalMod === "path/win32") reg("path", PURE_PATH_FNS);
       else if (canonicalMod === "url") reg("url", PURE_URL_FNS);
       else if (canonicalMod === "os") reg("os", PURE_OS_FNS);
+      else if (canonicalMod === "fs") {
+        const clause = stmt.importClause!;
+        if (clause.name) aliases.fsNamespaces.add(clause.name.text);
+        const nb = clause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) {
+          aliases.fsNamespaces.add(nb.name.text);
+        } else if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (el.isTypeOnly) continue;
+            const orig = (el.propertyName ?? el.name).text;
+            const local = el.name.text;
+            if (PURE_FS_PROBE_FNS.has(orig)) aliases.fsProbeFns.set(local, orig);
+            else if (PURE_FS_READ_FNS.has(orig)) aliases.fsReadFns.set(local, orig);
+          }
+        }
+      }
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       localSignatures.set(stmt.name.text, formatFunctionSignature(stmt.name.text, stmt));
       if (stmt.body && !hasModifier(stmt, ts.SyntaxKind.AsyncKeyword) && !stmt.asteriskToken) {
@@ -1013,6 +1140,21 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
         registerBuiltin("url", PURE_URL_FNS);
       } else if (canonicalMod === "os") {
         registerBuiltin("os", PURE_OS_FNS);
+      } else if (canonicalMod === "fs") {
+        const clause = stmt.importClause!;
+        if (clause.name) aliases.fsNamespaces.add(clause.name.text);
+        const nb = clause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) {
+          aliases.fsNamespaces.add(nb.name.text);
+        } else if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (el.isTypeOnly) continue;
+            const orig = (el.propertyName ?? el.name).text;
+            const local = el.name.text;
+            if (PURE_FS_PROBE_FNS.has(orig)) aliases.fsProbeFns.set(local, orig);
+            else if (PURE_FS_READ_FNS.has(orig)) aliases.fsReadFns.set(local, orig);
+          }
+        }
       } else if (spec.startsWith("./") || spec.startsWith("../")) {
         const { line, snippet } = getLineAndSnippet(sf, stmt);
         relativeImports.push({ specifier: spec, line, snippet });
@@ -1132,6 +1274,18 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
           if (isConst && ts.isIdentifier(decl.name) && isCliGuardExpr(decl.initializer, aliases, cliGuardBindings)) {
             cliGuardBindings.add(decl.name.text);
           }
+          if (ts.isIdentifier(decl.name)) {
+            const init = unwrapParensAndTypes(decl.initializer);
+            const isFreshLocalCollection = ts.isArrayLiteralExpression(init)
+              || ts.isObjectLiteralExpression(init)
+              || (
+                ts.isNewExpression(init)
+                && ts.isIdentifier(unwrapParensAndTypes(init.expression))
+                && ((unwrapParensAndTypes(init.expression) as ts.Identifier).text === "Set"
+                  || (unwrapParensAndTypes(init.expression) as ts.Identifier).text === "Map")
+              );
+            if (isFreshLocalCollection) moduleLocalCollections.add(decl.name.text);
+          }
         }
         if (isExported) {
           collectBindingNames(decl.name, exportsList);
@@ -1161,6 +1315,13 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
           : "Unguarded top-level `if` statement (only `import.meta.main` or `process.argv[1] === fileURLToPath(import.meta.url)` CLI guards are import-safe)",
       );
       break;
+    }
+
+    // 9b. Pure top-level `for (const x of pureIter)` populating strictly module-local `Set`/`Map`/`[]`/`{}` constants
+    if (ts.isForOfStatement(stmt) && !stmt.awaitModifier && moduleLocalCollections.size > 0) {
+      if (isPureLocalStmt(stmt, aliases, pureLocalFns, new Set(moduleLocalCollections), 1)) {
+        continue;
+      }
     }
 
     // 10. Fail closed on ANY other top-level executable statement

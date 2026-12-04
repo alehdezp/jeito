@@ -737,6 +737,8 @@ export interface ConceptClusterResult {
   query: string;
   usedSemantic: boolean;
   lowConfidence: boolean;
+  margin: number;
+  pinnedHighConfidence: boolean;
   maxCosine: number;
   candidateCount: number;
   clusters: ConceptClusterGroup[];
@@ -793,6 +795,8 @@ export async function buildConceptClusterReport(params: {
       query: params.query,
       usedSemantic: false,
       lowConfidence: true,
+      margin: 0,
+      pinnedHighConfidence: false,
       maxCosine: 0,
       candidateCount: 0,
       clusters: [],
@@ -813,6 +817,9 @@ export async function buildConceptClusterReport(params: {
   const maxCosine = Number(native.maxCosine ?? 0);
   const candidateCount = Number(native.candidateCount ?? 0);
   const rawClusters: any[] = Array.isArray(native.clusters) ? native.clusters : [];
+  const margin = typeof native.margin === "number" && Number.isFinite(native.margin)
+    ? Number(native.margin)
+    : (rawClusters.length === 1 ? 1.0 : 0.0);
 
   const clusters: ConceptClusterGroup[] = rawClusters.map(cl => ({
     score: Number(cl.score ?? 0),
@@ -840,23 +847,62 @@ export async function buildConceptClusterReport(params: {
     }),
   }));
 
-  // Render edit-ready `#HASH` islands for pinned cluster nodes (top cluster + secondary if margin < 0.15)
+  const pinnedHighConfidence = !lowConfidence
+    && clusters.length === 1
+    && margin >= 0.15
+    && clusters[0]!.nodes.length > 0;
+
+  // Render contiguous edit-ready `[path#HASH]` islands (seeded in SnapshotStore with exact seenLines):
+  // When pinned with high confidence (`margin >= 0.15`), prioritize top 2-3 connected symbols with rich spans
+  // so a single plain-English `refs(NL)` lands edit-ready in 1 call!
   const hitsByFile = new Map<string, { display: string; hits: TraceHit[] }>();
-  for (let ci = 0; ci < clusters.length; ci++) {
-    for (const node of clusters[ci]!.nodes) {
+  if (pinnedHighConfidence) {
+    const primary = clusters[0]!;
+    const linkedNames = new Set<string>();
+    for (const l of primary.links) {
+      if (l.from) linkedNames.add(String(l.from));
+      if (l.to) linkedNames.add(String(l.to));
+    }
+    const rankedNodes = [...primary.nodes].sort((a, b) => {
+      const aLinked = (linkedNames.has(a.qualifiedName) || linkedNames.has(a.name)) ? 1 : 0;
+      const bLinked = (linkedNames.has(b.qualifiedName) || linkedNames.has(b.name)) ? 1 : 0;
+      return bLinked - aLinked || b.score - a.score;
+    });
+    const topNodes = rankedNodes.slice(0, 3);
+    for (let idx = 0; idx < topNodes.length; idx++) {
+      const node = topNodes[idx]!;
       if (!node.canonicalPath) continue;
       let entry = hitsByFile.get(node.canonicalPath);
       if (!entry) {
         entry = { display: node.path, hits: [] };
         hitsByFile.set(node.canonicalPath, entry);
       }
+      const span = Math.max(0, node.endLine - node.startLine);
       entry.hits.push({
         line: node.startLine,
-        tags: [ci === 0 ? "ENTRY" : "CLUE"],
+        tags: [idx === 0 ? "ENTRY" : "CALLER"],
         contextBefore: 1,
-        contextAfter: Math.min(8, Math.max(3, node.endLine - node.startLine)),
-        priority: ci === 0 ? 5 : 3,
+        contextAfter: Math.min(24, Math.max(6, span)),
+        priority: idx === 0 ? 5 : 4,
       });
+    }
+  } else if (!lowConfidence) {
+    for (let ci = 0; ci < clusters.length; ci++) {
+      for (const node of clusters[ci]!.nodes.slice(0, 3)) {
+        if (!node.canonicalPath) continue;
+        let entry = hitsByFile.get(node.canonicalPath);
+        if (!entry) {
+          entry = { display: node.path, hits: [] };
+          hitsByFile.set(node.canonicalPath, entry);
+        }
+        entry.hits.push({
+          line: node.startLine,
+          tags: [ci === 0 ? "ENTRY" : "CLUE"],
+          contextBefore: 1,
+          contextAfter: Math.min(10, Math.max(3, node.endLine - node.startLine)),
+          priority: ci === 0 ? 5 : 3,
+        });
+      }
     }
   }
 
@@ -878,7 +924,7 @@ export async function buildConceptClusterReport(params: {
       ledger,
       seen,
       maxIslands: 4,
-      maxTotalLines: 40,
+      maxTotalLines: pinnedHighConfidence ? 48 : 36,
       signal: params.signal,
     });
     if (rendered.text) islandBlocks.push(rendered.text);
@@ -920,7 +966,7 @@ export async function buildConceptClusterReport(params: {
   }
 
   if (islandBlocks.length > 0) {
-    lines.push("", ...islandBlocks);
+    lines.push("", "Edit-Ready Islands:", ...islandBlocks);
   }
 
   return {
@@ -929,6 +975,8 @@ export async function buildConceptClusterReport(params: {
     query: params.query,
     usedSemantic,
     lowConfidence,
+    margin,
+    pinnedHighConfidence,
     maxCosine,
     candidateCount,
     clusters,
