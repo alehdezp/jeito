@@ -707,3 +707,45 @@ test("Wave 3B: SignalRingBuffer gates <subagent_report> strictly to subagent too
   assert.equal(arbiter.hasSettledThisTurn("sess-A"), false);
   assert.equal(arbiter.hasSettledThisTurn("sess-B"), true, "onUserTurn(sess-A) must not clear sess-B");
 });
+
+test("Wave 5B: SignalRingBuffer never false-fires [reuse] when // @patch expands input.code (USED_PATCH_DIRECTIVE_SYM & details.patched)", () => {
+  const bus = new SignalRingBuffer();
+  const longScript = Array.from({ length: 45 }, (_, i) => `const line_${i} = computeValue(${i}, "career-slot");`).join("\n");
+
+  // Turn 1: initial 45-line cell cm-7
+  bus.observeToolResult({
+    toolName: "codemode",
+    input: { code: longScript },
+    content: [{ type: "text", text: "[cm-7#AABBCCDD]\nReferenceError: calEvents is not defined" }],
+    isError: true,
+  });
+  assert.equal(bus.snapshot().lastScriptUsedPatchOrId, false);
+
+  // Turn 2a: expanded 46-line code stamped with USED_PATCH_DIRECTIVE_SYM (as shell prepareArguments does!)
+  const expandedCode = `const calEvents = [];\n${longScript}`;
+  const symInput: Record<string, unknown> = { code: expandedCode };
+  Object.defineProperty(symInput, Symbol.for("pi.agent.codemode.usedPatchDirective.v1"), {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  bus.observeToolResult({
+    toolName: "codemode",
+    input: symInput,
+    content: [{ type: "text", text: "[cm-8#11223344 · patched]\nok" }],
+    isError: false,
+  });
+  assert.equal(bus.snapshot().lastScriptUsedPatchOrId, true, "USED_PATCH_DIRECTIVE_SYM must mark used_patch_or_saved_id = true");
+  assert.equal(bus.snapshot().lastScriptMaxJaccard, 0, "patched cell must not report 98% overlap Jaccard");
+
+  // Turn 2b: cloned input without symbol, carrying details.patched === true
+  bus.observeToolResult({
+    toolName: "codemode",
+    input: { code: expandedCode },
+    content: [{ type: "text", text: "[cm-9#55667788 · patched]\nok" }],
+    details: { patched: true, usedPatchDirective: true },
+    isError: false,
+  });
+  assert.equal(bus.snapshot().lastScriptUsedPatchOrId, true, "details.patched must also prevent [reuse] false-fire");
+  assert.equal(bus.snapshot().lastScriptMaxJaccard, 0);
+});

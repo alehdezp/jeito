@@ -3018,9 +3018,43 @@ export class EvidenceStore {
     return { isJson: false, data: redacted, rawText: redacted };
   }
 
-  get(id: string, pathExpr?: string): {
+  private attachTruncatedSpillPrimitiveGuard(envelope: Record<string, unknown>): Record<string, unknown> {
+    Object.defineProperty(envelope, Symbol.toPrimitive, {
+      value() {
+        const fieldPart = typeof envelope.field === "string" && envelope.field
+          ? `'${envelope.field}'`
+          : `'${String(envelope.id ?? "ev")}'`;
+        const kindWord = envelope.isString ? "string" : "value";
+        const sizeLabel = formatEvidenceSize(Number(envelope.totalBytes ?? 0));
+        const sliceArg = typeof envelope.field === "string" && envelope.field && envelope.isString
+          ? `, '${envelope.field}'`
+          : "";
+        throw new Error(
+          `Spilled ${kindWord} ${fieldPart} is ${sizeLabel} — use spill.slice('${String(envelope.id ?? "")}'${sliceArg}, 1, 80) or spill.search('${String(envelope.id ?? "")}', pat) instead of String(spill.get(...))`,
+        );
+      },
+      enumerable: false,
+      configurable: true,
+    });
+    return envelope;
+  }
+
+  get(
+    id: string,
+    pathExprOrOpts?: string | { raw?: boolean; maxBytes?: number },
+    maybeOpts?: { raw?: boolean; maxBytes?: number },
+  ): {
     ok: true; id: string; source?: "self" | "parent"; path?: string; value: unknown; truncated?: boolean; totalBytes?: number; hint?: string;
   } {
+    const pathExpr = typeof pathExprOrOpts === "string" ? pathExprOrOpts : undefined;
+    const opts = typeof pathExprOrOpts === "object" && pathExprOrOpts !== null
+      ? pathExprOrOpts
+      : (maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {});
+    const effectiveMaxBytes = opts.raw === true
+      ? MAX_DIRECT_READ_BYTES
+      : (typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+        ? Math.min(MAX_DIRECT_READ_BYTES, Math.floor(opts.maxBytes))
+        : MAX_SPILL_GET_BYTES);
     const parsedHandle = parseFrameHandle(id);
     const resolved = this.resolveWithSource(parsedHandle?.handle ?? id);
     if (!resolved) throw new Error(`Unknown evidence/frame id: ${String(id)}`);
@@ -3041,6 +3075,16 @@ export class EvidenceStore {
       } finally {
         closeSync(fd);
       }
+      const largeEnvelope = this.attachTruncatedSpillPrimitiveGuard({
+        __jeitoSpillTruncated: true,
+        truncated: true,
+        id: meta.canonicalId,
+        ...(pathExpr ? { field: pathExpr } : {}),
+        isString: true,
+        totalBytes: st.size,
+        preview: headText.slice(0, 12_000),
+        hint: `Use spill.slice("${meta.canonicalId}", 1, 120) or spill.search("${meta.canonicalId}", pattern)`,
+      });
       return {
         ok: true,
         id: meta.canonicalId,
@@ -3049,13 +3093,7 @@ export class EvidenceStore {
         truncated: true,
         totalBytes: st.size,
         hint: `Frame is ${formatEvidenceSize(st.size)}; use spill.slice("${meta.canonicalId}", start, end) or spill.search("${meta.canonicalId}", pattern)`,
-        value: {
-          truncated: true,
-          id: meta.canonicalId,
-          totalBytes: st.size,
-          preview: headText.slice(0, 12_000),
-          hint: `Use spill.slice("${meta.canonicalId}", 1, 120) or spill.search("${meta.canonicalId}", pattern)`,
-        },
+        value: largeEnvelope,
       };
     }
 
@@ -3063,10 +3101,25 @@ export class EvidenceStore {
     const rawVal = queryEvidencePath(loaded.data, pathExpr);
     const val = typeof rawVal === "string" ? redactSecretsText(rawVal) : redactSecretsValue(rawVal);
     const serializedBytes = typeof val === "string" ? Buffer.byteLength(val, "utf8") : safeJsonLength(val);
-    if (serializedBytes > MAX_SPILL_GET_BYTES) {
-      const previewText = typeof val === "string"
+    if (serializedBytes > effectiveMaxBytes) {
+      const isStr = typeof val === "string";
+      const previewText = isStr
         ? val.slice(0, 12_000)
         : JSON.stringify(packValue(val, Math.floor(MAX_SPILL_GET_BYTES / 8)), null, 2);
+      const sliceCall = isStr && pathExpr
+        ? `spill.slice("${meta.canonicalId}", ${JSON.stringify(pathExpr)}, 1, 80) or spill.search("${meta.canonicalId}", pattern, { field: ${JSON.stringify(pathExpr)} })`
+        : `spill.slice("${meta.canonicalId}", 1, 120) or spill.search("${meta.canonicalId}", pattern)`;
+      const truncEnvelope = this.attachTruncatedSpillPrimitiveGuard({
+        __jeitoSpillTruncated: true,
+        truncated: true,
+        id: meta.canonicalId,
+        ...(pathExpr ? { field: pathExpr } : {}),
+        isString: isStr,
+        totalBytes: serializedBytes,
+        ...(isStr ? { totalLines: val.split(/\r?\n/).length } : {}),
+        preview: previewText,
+        hint: `Use ${sliceCall} (or pass { raw: true } / { maxBytes })`,
+      });
       return {
         ok: true,
         id: meta.canonicalId,
@@ -3074,14 +3127,8 @@ export class EvidenceStore {
         ...(pathExpr ? { path: pathExpr } : {}),
         truncated: true,
         totalBytes: serializedBytes,
-        hint: `Bounded to prevent double-spill (${formatEvidenceSize(serializedBytes)} total); use spill.slice("${meta.canonicalId}", start, end) or spill.search("${meta.canonicalId}", pattern)`,
-        value: {
-          truncated: true,
-          id: meta.canonicalId,
-          totalBytes: serializedBytes,
-          preview: previewText,
-          hint: `Use spill.slice("${meta.canonicalId}", 1, 120) or spill.search("${meta.canonicalId}", pattern)`,
-        },
+        hint: `Bounded to prevent double-spill (${formatEvidenceSize(serializedBytes)} total); use ${sliceCall}`,
+        value: truncEnvelope,
       };
     }
     return { ok: true, id: meta.canonicalId, ...(source === "parent" ? { source } : {}), ...(pathExpr ? { path: pathExpr } : {}), value: val };
@@ -3226,9 +3273,10 @@ export class EvidenceStore {
   async slice(
     id: string,
     startLine: number | string = 1,
-    endLine = 80,
+    endLine?: number,
+    fieldEndLine?: number,
   ): Promise<{
-    ok: true; id: string; source?: "self" | "parent"; sectionKey?: string; startLine: number; endLine: number; totalLines: number; text: string; rawText?: string; streamed?: boolean; meta?: FrameMeta;
+    ok: true; id: string; source?: "self" | "parent"; sectionKey?: string; field?: string; startLine: number; endLine: number; totalLines: number; text: string; rawText?: string; truncated?: boolean; streamed?: boolean; meta?: FrameMeta;
   }> {
     const parsedHandle = parseFrameHandle(id);
     const resolved = this.resolveWithSource(parsedHandle?.handle ?? id);
@@ -3262,20 +3310,93 @@ export class EvidenceStore {
       ?? (typeof startLine === "string" && startLine.trim() && !/^\d+$/.test(startLine.trim()) ? startLine.trim() : undefined);
     if (namedKey) {
       const loaded = this.readSmallFrameData(meta);
-      const matched = this.resolveNamedSectionInFrame({ rawText: loaded.rawText, parsed: loaded.data, format: loaded.isJson ? "json" : "text" }, namedKey);
+      let matched = this.resolveNamedSectionInFrame({ rawText: loaded.rawText, parsed: loaded.data, format: loaded.isJson ? "json" : "text" }, namedKey);
+      if (!matched && loaded.isJson) {
+        const qVal = queryEvidencePath(loaded.data, namedKey);
+        if (qVal !== undefined) {
+          const body = typeof qVal === "string" ? qVal : JSON.stringify(qVal, null, 2);
+          const lineCount = body.split(/\r?\n/).length;
+          matched = { matchedKey: namedKey, startLine: 1, endLine: lineCount, rawBody: body, bodyOnly: body };
+        }
+      }
       if (!matched) {
         const available = parseCodemodeTextSections(loaded.rawText).sections.map((s) => s.sectionKey ?? s.label).filter(Boolean);
         const hint = available.length > 0 ? ` (available: ${available.slice(0, 10).join(", ")})` : "";
         throw new Error(`Section '${namedKey}' not found in ${meta.canonicalId}${hint}`);
       }
-      const totalLines = loaded.rawText.split(/\r?\n/).length;
       const secLines = matched.rawBody.split(/\r?\n/);
+      const explicitFieldRange =
+        typeof startLine === "string"
+        && (endLine !== undefined || fieldEndLine !== undefined);
+      if (explicitFieldRange) {
+        const fStart = Math.max(1, Math.floor(Number(endLine) || 1));
+        const fEnd = Math.max(fStart, Math.min(secLines.length, Math.floor(Number(fieldEndLine) || (fStart + 79))));
+        if (secLines.length === 0 || fStart > secLines.length) {
+          return {
+            ok: true,
+            id: meta.canonicalId,
+            ...(source === "parent" ? { source } : {}),
+            sectionKey: matched.matchedKey,
+            field: matched.matchedKey,
+            startLine: fStart,
+            endLine: fStart,
+            totalLines: secLines.length,
+            text: "",
+            rawText: "",
+            meta,
+          };
+        }
+        const sliceArr = secLines.slice(fStart - 1, fEnd);
+        const numbered = sliceArr.map((l, i) => `${fStart + i}: ${redactSecretsText(l)}`).join("\n");
+        return {
+          ok: true,
+          id: meta.canonicalId,
+          ...(source === "parent" ? { source } : {}),
+          sectionKey: matched.matchedKey,
+          field: matched.matchedKey,
+          startLine: fStart,
+          endLine: fEnd,
+          totalLines: secLines.length,
+          text: numbered,
+          rawText: redactSecretsText(sliceArr.join("\n")),
+          meta,
+        };
+      }
+      const totalLines = loaded.isJson && matched.startLine === 1 ? secLines.length : loaded.rawText.split(/\r?\n/).length;
+      if (Buffer.byteLength(matched.rawBody, "utf8") > MAX_SPILL_GET_BYTES) {
+        const outRows: string[] = [];
+        const rawRows: string[] = [];
+        let bytesOut = 0;
+        for (let i = 0; i < secLines.length; i++) {
+          const safeL = redactSecretsText(secLines[i]!);
+          const row = `${matched.startLine + i}: ${safeL}`;
+          bytesOut += Buffer.byteLength(row, "utf8") + 1;
+          if (bytesOut > MAX_SPILL_GET_BYTES && outRows.length > 0) break;
+          outRows.push(row);
+          rawRows.push(safeL);
+        }
+        return {
+          ok: true,
+          id: meta.canonicalId,
+          ...(source === "parent" ? { source } : {}),
+          sectionKey: matched.matchedKey,
+          field: matched.matchedKey,
+          startLine: matched.startLine,
+          endLine: matched.startLine + Math.max(0, outRows.length - 1),
+          totalLines: secLines.length,
+          text: outRows.join("\n"),
+          rawText: rawRows.join("\n"),
+          truncated: outRows.length < secLines.length,
+          meta,
+        };
+      }
       const numbered = secLines.map((l, i) => `${matched.startLine + i}: ${redactSecretsText(l)}`).join("\n");
       return {
         ok: true,
         id: meta.canonicalId,
         ...(source === "parent" ? { source } : {}),
         sectionKey: matched.matchedKey,
+        field: matched.matchedKey,
         startLine: matched.startLine,
         endLine: matched.endLine,
         totalLines,
@@ -3738,7 +3859,7 @@ export class EvidenceStore {
   async search(
     idOrPattern: string,
     patternOrOpts?: string | { scope?: "session" | "tree"; tool?: string; limit?: number; caseSensitive?: boolean; literal?: boolean; timeoutMs?: number },
-    opts: { limit?: number; caseSensitive?: boolean; context?: number; literal?: boolean; timeoutMs?: number } = {},
+    opts: { limit?: number; caseSensitive?: boolean; context?: number; literal?: boolean; timeoutMs?: number; field?: string } = {},
   ): Promise<any> {
     // 1-arg handle-free cross-frame search overload: frames.search("pattern", opts?)
     if (typeof patternOrOpts !== "string") {
@@ -3879,88 +4000,166 @@ export class EvidenceStore {
     }
 
     const loaded = this.readSmallFrameData(meta);
-    const lines = loaded.rawText.split(/\r?\n/);
-    const matches: Array<{ line: number; text: string; context?: string[] }> = [];
     const needle = caseSensitive ? rawPattern : rawPattern.toLowerCase();
     const deadline = Date.now() + timeoutMs;
-    let totalMatches = 0;
-    let timedOut = false;
-    if (useWorkerRegex) {
-      const prepared: Array<{ line: number; text: string; snapIdx: number }> = [];
-      for (let i = 0; i < lines.length; i++) {
-        const origLine = mapSnapshotIndexToOriginalLine(i, meta);
-        if (origLine === null) continue;
-        prepared.push({ line: origLine, text: redactSecretsText(lines[i]!), snapIdx: i });
-      }
-      const wRes = await runBoundedRegexWorker(prepared, rawPattern, flags, {
-        limit,
-        maxSnippetChars: MAX_SNIPPET_CHARS,
-        timeoutMs,
-      });
-      timedOut = wRes.timedOut;
-      totalMatches = wRes.totalMatches;
-      for (const m of wRes.matches) {
-        const entry: { line: number; text: string; context?: string[] } = {
-          line: m.line,
-          text: m.text,
-        };
-        if (ctxLines > 0 && typeof m.snapIdx === "number") {
-          const i = m.snapIdx;
-          const from = Math.max(0, i - ctxLines);
-          const to = Math.min(lines.length, i + ctxLines + 1);
-          entry.context = lines.slice(from, to).map((l, k) => {
-            const ctxLineNo = mapSnapshotIndexToOriginalLine(from + k, meta) ?? (from + k + 1);
-            return `${ctxLineNo}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? m.idx : 0, k === i - from ? m.len : 1, MAX_SNIPPET_CHARS)}`;
-          });
+    const runLineScan = async (
+      lines: string[],
+      directField: boolean,
+    ): Promise<{ totalMatches: number; matches: Array<{ line: number; text: string; context?: string[] }>; timedOut: boolean }> => {
+      const matches: Array<{ line: number; text: string; context?: string[] }> = [];
+      let totalMatches = 0;
+      let timedOut = false;
+      const lineNumFor = (idx: number): number | null => (directField ? idx + 1 : mapSnapshotIndexToOriginalLine(idx, meta));
+      if (useWorkerRegex) {
+        const prepared: Array<{ line: number; text: string; snapIdx: number }> = [];
+        for (let i = 0; i < lines.length; i++) {
+          const origLine = lineNumFor(i);
+          if (origLine === null) continue;
+          prepared.push({ line: origLine, text: redactSecretsText(lines[i]!), snapIdx: i });
         }
-        matches.push(entry);
-      }
-    } else {
-      for (let i = 0; i < lines.length; i++) {
-        if ((i & 127) === 0 && Date.now() > deadline) {
-          timedOut = true;
-          break;
-        }
-        const origLine = mapSnapshotIndexToOriginalLine(i, meta);
-        if (origLine === null) continue;
-        const fullLine = redactSecretsText(lines[i]!);
-        let idx = -1;
-        let matchLen = 1;
-        if (useRegex && compiledRe) {
-          const m = compiledRe.exec(fullLine);
-          if (m) { idx = m.index; matchLen = Math.max(1, m[0].length); }
-        } else {
-          const haystack = caseSensitive ? fullLine : fullLine.toLowerCase();
-          idx = haystack.indexOf(needle);
-          matchLen = needle.length;
-        }
-        if (idx < 0) continue;
-        totalMatches++;
-        if (matches.length < limit) {
+        const wRes = await runBoundedRegexWorker(prepared, rawPattern, flags, {
+          limit,
+          maxSnippetChars: MAX_SNIPPET_CHARS,
+          timeoutMs,
+        });
+        timedOut = wRes.timedOut;
+        totalMatches = wRes.totalMatches;
+        for (const m of wRes.matches) {
           const entry: { line: number; text: string; context?: string[] } = {
-            line: origLine,
-            text: buildSnippetWindow(fullLine, idx, matchLen, MAX_SNIPPET_CHARS),
+            line: m.line,
+            text: m.text,
           };
-          if (ctxLines > 0) {
+          if (ctxLines > 0 && typeof m.snapIdx === "number") {
+            const i = m.snapIdx;
             const from = Math.max(0, i - ctxLines);
             const to = Math.min(lines.length, i + ctxLines + 1);
             entry.context = lines.slice(from, to).map((l, k) => {
-              const ctxLineNo = mapSnapshotIndexToOriginalLine(from + k, meta) ?? (from + k + 1);
-              return `${ctxLineNo}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? idx : 0, k === i - from ? matchLen : 1, MAX_SNIPPET_CHARS)}`;
+              const ctxLineNo = lineNumFor(from + k) ?? (from + k + 1);
+              return `${ctxLineNo}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? m.idx : 0, k === i - from ? m.len : 1, MAX_SNIPPET_CHARS)}`;
             });
           }
           matches.push(entry);
         }
+      } else {
+        for (let i = 0; i < lines.length; i++) {
+          if ((i & 127) === 0 && Date.now() > deadline) {
+            timedOut = true;
+            break;
+          }
+          const origLine = lineNumFor(i);
+          if (origLine === null) continue;
+          const fullLine = redactSecretsText(lines[i]!);
+          let idx = -1;
+          let matchLen = 1;
+          if (useRegex && compiledRe) {
+            const m = compiledRe.exec(fullLine);
+            if (m) { idx = m.index; matchLen = Math.max(1, m[0].length); }
+          } else {
+            const haystack = caseSensitive ? fullLine : fullLine.toLowerCase();
+            idx = haystack.indexOf(needle);
+            matchLen = needle.length;
+          }
+          if (idx < 0) continue;
+          totalMatches++;
+          if (matches.length < limit) {
+            const entry: { line: number; text: string; context?: string[] } = {
+              line: origLine,
+              text: buildSnippetWindow(fullLine, idx, matchLen, MAX_SNIPPET_CHARS),
+            };
+            if (ctxLines > 0) {
+              const from = Math.max(0, i - ctxLines);
+              const to = Math.min(lines.length, i + ctxLines + 1);
+              entry.context = lines.slice(from, to).map((l, k) => {
+                const ctxLineNo = lineNumFor(from + k) ?? (from + k + 1);
+                return `${ctxLineNo}: ${buildSnippetWindow(redactSecretsText(l), k === i - from ? idx : 0, k === i - from ? matchLen : 1, MAX_SNIPPET_CHARS)}`;
+              });
+            }
+            matches.push(entry);
+          }
+        }
+      }
+      return { totalMatches, matches, timedOut };
+    };
+
+    const requestedField = typeof opts.field === "string" && opts.field.trim() ? opts.field.trim() : undefined;
+    if (requestedField) {
+      const fieldVal = loaded.isJson ? queryEvidencePath(loaded.data, requestedField) : undefined;
+      if (fieldVal === undefined) {
+        return {
+          ok: true,
+          id: meta.canonicalId,
+          field: requestedField,
+          pattern: rawPattern,
+          mode: useRegex ? "regex" : "literal",
+          totalLines: 0,
+          totalMatches: 0,
+          matches: [],
+        };
+      }
+      const fieldText = typeof fieldVal === "string" ? fieldVal : JSON.stringify(fieldVal, null, 2);
+      const fieldLines = fieldText.split(/\r?\n/);
+      const scanned = await runLineScan(fieldLines, true);
+      return {
+        ok: true,
+        id: meta.canonicalId,
+        field: requestedField,
+        pattern: rawPattern,
+        mode: useRegex ? "regex" : "literal",
+        totalLines: fieldLines.length,
+        totalMatches: scanned.totalMatches,
+        matches: scanned.matches,
+        ...(scanned.timedOut ? { timedOut: true } : {}),
+      };
+    }
+
+    // Auto-detect primary multi-line string leaf on JSON command/tool frames (`{ exitCode, output }` etc.)
+    if (loaded.isJson && loaded.data && typeof loaded.data === "object" && !Array.isArray(loaded.data)) {
+      const detectPrimaryTextLeaf = (obj: Record<string, unknown>, prefix: string): { field: string; text: string } | undefined => {
+        if (typeof obj.output === "string" && obj.output.includes("\n")) {
+          return { field: `${prefix}output`, text: obj.output };
+        }
+        if (typeof obj.stdout === "string" && obj.stdout.includes("\n") && obj.stdout.length > 128) {
+          return { field: `${prefix}stdout`, text: obj.stdout };
+        }
+        if (typeof obj.text === "string" && obj.text.includes("\n") && obj.text.length > 512 && Object.keys(obj).length <= 8) {
+          return { field: `${prefix}text`, text: obj.text };
+        }
+        return undefined;
+      };
+      const topRec = loaded.data as Record<string, unknown>;
+      let leaf = detectPrimaryTextLeaf(topRec, "");
+      if (!leaf && topRec.value && typeof topRec.value === "object" && !Array.isArray(topRec.value)) {
+        leaf = detectPrimaryTextLeaf(topRec.value as Record<string, unknown>, "value.");
+      }
+      if (leaf) {
+        const leafLines = leaf.text.split(/\r?\n/);
+        const leafScan = await runLineScan(leafLines, true);
+        if (leafScan.totalMatches > 0) {
+          return {
+            ok: true,
+            id: meta.canonicalId,
+            field: leaf.field,
+            pattern: rawPattern,
+            mode: useRegex ? "regex" : "literal",
+            totalLines: leafLines.length,
+            totalMatches: leafScan.totalMatches,
+            matches: leafScan.matches,
+            ...(leafScan.timedOut ? { timedOut: true } : {}),
+          };
+        }
       }
     }
+
+    const lines = loaded.rawText.split(/\r?\n/);
+    const scanned = await runLineScan(lines, false);
     return {
       ok: true,
       id: meta.canonicalId,
       pattern: rawPattern,
       mode: useRegex ? "regex" : "literal",
-      totalMatches,
-      matches,
-      ...(timedOut ? { timedOut: true } : {}),
+      totalMatches: scanned.totalMatches,
+      matches: scanned.matches,
+      ...(scanned.timedOut ? { timedOut: true } : {}),
     };
   }
 
@@ -4094,9 +4293,9 @@ export class EvidenceStore {
     return { ok: true, id: meta.canonicalId, items };
   }
 
-  list(): { ok: true; items: Array<EvidenceMeta & Partial<FrameMeta>> } {
+  list(): { ok: true; items: Array<EvidenceMeta & Partial<Omit<FrameMeta, "kind">> & { frameKind?: FrameKind }> } {
     this.ensureHydrated();
-    const items: Array<EvidenceMeta & Partial<FrameMeta>> = [];
+    const items: Array<EvidenceMeta & Partial<Omit<FrameMeta, "kind">> & { frameKind?: FrameKind }> = [];
     for (const meta of this.byId.values()) {
       const src = this.resolveSourceFile(meta);
       if (meta.storage !== "tombstone" && !src) continue;

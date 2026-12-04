@@ -3,6 +3,7 @@
 // `git.*`, `gh.*`, `fs.*`, `frames.*`, `spill.*`, `lib.*`, `sessions.*`, `intent.*`, `ego.*`, `s1.*`,
 // `FrameStore 50x`, and Pi tools) with >32 KB console.log + return spill into FrameStore.
 import { stripTypeScriptTypes } from "node:module";
+import { resolve } from "node:path";
 import { type EvidenceStore, formatEvidenceSize } from "./codemode-evidence.ts";
 import type { CodemodeLibStore } from "./codemode-lib.ts";
 import { computeCellHash } from "./codemode-patch.ts";
@@ -91,16 +92,29 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   if (op === "fs.stat" || op === "fs.exists") {
     return { bridgeOp: "fs.statBatch", payload: { paths: [String(a0 ?? "")] } };
   }
+  if (op === "fs.writeJsonAtomic") {
+    return { bridgeOp: "fs.writeJsonAtomic", payload: obj0 ?? {} };
+  }
 
   // frames.* / spill.*
   if (op === "frames.get" || op === "spill.get") {
-    return { bridgeOp: "spill.get", payload: typeof a0 === "string" ? { id: a0, ...(a1 !== undefined ? { path: a1 } : {}) } : (obj0 ?? {}) };
+    if (typeof a0 === "string") {
+      if (obj1) return { bridgeOp: "spill.get", payload: { id: a0, opts: obj1 } };
+      return { bridgeOp: "spill.get", payload: { id: a0, ...(a1 !== undefined ? { path: a1 } : {}), ...(obj2 ? { opts: obj2 } : {}) } };
+    }
+    return { bridgeOp: "spill.get", payload: obj0 ?? {} };
   }
   if (op === "frames.slice" || op === "spill.slice") {
+    const a3 = arr[3];
     return {
       bridgeOp: "spill.slice",
       payload: typeof a0 === "string"
-        ? { id: a0, startLine: a1 ?? 1, endLine: a2 ?? 80 }
+        ? {
+            id: a0,
+            startLine: a1 ?? 1,
+            ...(a2 !== undefined ? { endLine: a2 } : {}),
+            ...(a3 !== undefined ? { fieldEndLine: a3 } : {}),
+          }
         : (obj0 ?? {}),
     };
   }
@@ -182,6 +196,12 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
     return {
       bridgeOp: "ego.tabAudit",
       payload: typeof a0 === "string" ? { tab: a0, ...(obj1 ?? {}) } : (obj0 ?? {}),
+    };
+  }
+  if (op === "ego.tabEval") {
+    return {
+      bridgeOp: "ego.tabEval",
+      payload: typeof a0 === "string" ? { tab: a0, code: String(a1 ?? ""), ...(obj2 ?? {}) } : (obj0 ?? {}),
     };
   }
   if (op === "ego.act") {
@@ -645,12 +665,33 @@ export function createV8ReplHostToolHandler(opts: {
           return { ok: true, value: raw && typeof raw === "object" && "value" in raw ? (raw as any).value : raw };
         }
         if (tool === "fs.exists") {
-          const first = Array.isArray((raw as any)?.entries) ? (raw as any).entries[0] : undefined;
-          return { ok: true, value: Boolean(first?.exists) };
+          const arr = Array.isArray((raw as any)?.results)
+            ? (raw as any).results
+            : (Array.isArray((raw as any)?.entries) ? (raw as any).entries : []);
+          const first = arr[0];
+          return { ok: true, value: Boolean(first?.exists && !first?.refused) };
         }
         if (tool === "fs.stat") {
-          const first = Array.isArray((raw as any)?.entries) ? (raw as any).entries[0] : undefined;
+          const arr = Array.isArray((raw as any)?.results)
+            ? (raw as any).results
+            : (Array.isArray((raw as any)?.entries) ? (raw as any).entries : []);
+          const first = arr[0];
+          if (first?.refused || first?.error) {
+            return { ok: false, error: String(first.error || "fs.stat refused") };
+          }
           return { ok: true, value: first ?? raw };
+        }
+        if (tool === "fs.statBatch") {
+          const arr = Array.isArray((raw as any)?.results)
+            ? (raw as any).results
+            : (Array.isArray((raw as any)?.entries) ? (raw as any).entries : undefined);
+          return { ok: true, value: arr ?? raw };
+        }
+        if (tool === "fs.writeJsonAtomic") {
+          const mutatedPath = raw && typeof raw === "object" && typeof (raw as any).path === "string"
+            ? [resolve(cwd, String((raw as any).path))]
+            : undefined;
+          return { ok: true, value: raw, ...(mutatedPath ? { mutatedPaths: mutatedPath } : {}) };
         }
         return { ok: true, value: raw };
       }
@@ -846,6 +887,9 @@ export function formatV8ReplResult(
   const combinedBytes = logsBytes + valBytes;
 
   const headerNotices: string[] = [];
+  if (Array.isArray(evalRes.heapHydratedNames) && evalRes.heapHydratedNames.length > 0) {
+    headerNotices.push(`[heap hydrated: ${evalRes.heapHydratedNames.join(", ")}]`);
+  }
   if (Array.isArray(evalRes.staleNotices) && evalRes.staleNotices.length > 0) {
     headerNotices.push(...evalRes.staleNotices);
   }
@@ -908,6 +952,7 @@ export function formatV8ReplResult(
       ...(evalRes.staleNotices?.length ? { staleNotices: evalRes.staleNotices } : {}),
       ...(evalRes.heapSummary ? { heapSummary: evalRes.heapSummary } : {}),
       ...(evalRes.heapUpdatedNames?.length ? { heapUpdatedNames: evalRes.heapUpdatedNames } : {}),
+      ...(evalRes.heapHydratedNames?.length ? { heapHydratedNames: evalRes.heapHydratedNames } : {}),
       ...(evalRes.heapBindingsCount ? { heapBindingsCount: evalRes.heapBindingsCount } : {}),
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
     },
@@ -922,6 +967,7 @@ export function formatV8ReplResult(
       ...(spillId ? { spillId } : {}),
       ...(evalRes.heapSummary ? { heapSummary: evalRes.heapSummary } : {}),
       ...(evalRes.heapUpdatedNames?.length ? { heapUpdatedNames: evalRes.heapUpdatedNames } : {}),
+      ...(evalRes.heapHydratedNames?.length ? { heapHydratedNames: evalRes.heapHydratedNames } : {}),
       ...(evalRes.heapBindingsCount ? { heapBindingsCount: evalRes.heapBindingsCount } : {}),
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
       ...(clonedFrom ? { clonedFrom } : {}),

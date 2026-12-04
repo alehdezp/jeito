@@ -650,7 +650,7 @@ function cleanTestFilePath(raw: string): string {
 }
 
 function extractPrefixDirFromCommand(cmd: string): string | undefined {
-  const prefixMatch = /--prefix\s+['"]?([^\s'"]+)['"]?/.exec(cmd);
+  const prefixMatch = /(?:--prefix|--dir)(?:=|\s+)['"]?([^\s'"]+)['"]?/.exec(cmd);
   if (prefixMatch?.[1]) return normalizeTrackPath(prefixMatch[1]).replace(/\/+$/, "");
   const cdMatch = /(?:^|[;&|]\s*)cd\s+['"]?([^\s'"&;|]+)['"]?\s*(?:&&|;)/.exec(cmd);
   if (cdMatch?.[1]) return normalizeTrackPath(cdMatch[1]).replace(/\/+$/, "");
@@ -680,12 +680,21 @@ interface ParsedTestSegment {
 
 function parseTestCommandSegments(
   cmd: string,
-  opts: { provenOnly?: boolean } = {},
+  opts: { provenOnly?: boolean; baseCwd?: string } = {},
 ): ParsedTestSegment[] {
   const segments = splitShellSegmentsWithOps(cmd);
   const provenIndices = opts.provenOnly ? getProvenExitZeroSegmentIndices(segments) : null;
   let activeCdDir: string | undefined;
   const parsedSegments: ParsedTestSegment[] = [];
+  const baseDir = opts.baseCwd && opts.baseCwd !== "." ? normalizeTrackPath(opts.baseCwd).replace(/\/+$/, "") : undefined;
+  const combineDirs = (sub?: string): string | undefined => {
+    const cleanSub = sub ? normalizeTrackPath(sub).replace(/\/+$/, "") : "";
+    if (!cleanSub || cleanSub === ".") return baseDir;
+    if (cleanSub.startsWith("/")) return cleanSub;
+    if (!baseDir) return cleanSub;
+    if (cleanSub === baseDir || cleanSub.startsWith(`${baseDir}/`)) return cleanSub;
+    return `${baseDir}/${cleanSub}`;
+  };
 
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]!.text;
@@ -696,7 +705,7 @@ function parseTestCommandSegments(
     }
     if (provenIndices && !provenIndices.has(i)) continue;
     if (!TEST_RUNNER_CMD_RE.test(seg)) continue;
-    const segPrefix = extractPrefixDirFromCommand(seg) ?? activeCdDir;
+    const segPrefix = combineDirs(extractPrefixDirFromCommand(seg) ?? activeCdDir);
     const segNarrowed = NARROWED_TEST_FLAG_RE.test(seg);
     const segFiles = new Set<string>();
     const segGlobs = new Set<string>();
@@ -737,7 +746,7 @@ function parseTestCommandSegments(
   return parsedSegments;
 }
 
-function parseTestCommand(cmd: string, opts: { provenOnly?: boolean } = {}): {
+function parseTestCommand(cmd: string, opts: { provenOnly?: boolean; baseCwd?: string } = {}): {
   isTest: boolean;
   files: string[];
   globs: string[];
@@ -1453,16 +1462,17 @@ export function createCompletionClaimGate() {
   };
 
   const recordFailedTestRun = (cmd: string, output: string, canonicalCwd = ".") => {
-    const parsed = parseTestCommand(cmd);
+    const parsed = parseTestCommand(cmd, { baseCwd: canonicalCwd });
+    const effectiveCwd = parsed.prefixDir || canonicalCwd;
     if (firstMutationSeq > 0 && parsed.isTest && !parsed.isNarrowed) {
       const broadSuiteKey = computeBroadSuiteKey(parsed, cmd);
-      const mapKey = `${canonicalCwd}|${broadSuiteKey}`;
+      const mapKey = `${effectiveCwd}|${broadSuiteKey}`;
       const existing = unresolvedBroadSuites.get(mapKey);
       const newKeys = extractFailingKeysFromOutput(output, parsed.files);
       const mergedKeys = Array.from(new Set([...(existing?.failingKeys ?? []), ...newKeys])).slice(0, 4);
       unresolvedBroadSuites.set(mapKey, {
         broadSuiteKey,
-        canonicalCwd,
+        canonicalCwd: effectiveCwd,
         broadCmd: cmd,
         ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
         files: [...parsed.files],
@@ -1476,14 +1486,19 @@ export function createCompletionClaimGate() {
     const attributed = extractFailingTestFilesFromOutput(output, parsed.files);
     if (attributed.length > 0) {
       for (const file of attributed) {
-        const key = normalizeTrackPath(file);
+        const normFile = normalizeTrackPath(file);
+        const resolvedFile =
+          effectiveCwd !== "." && !normFile.startsWith("/") && !normFile.startsWith(`${effectiveCwd}/`)
+            ? `${effectiveCwd}/${normFile}`
+            : normFile;
+        const key = normalizeTrackPath(resolvedFile);
         if (!key) continue;
         recordFailedEntry(key, {
-          file,
+          file: resolvedFile,
           failedAtSeq: seq,
           status: "failed",
           omittedFromLaterPass: false,
-          ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
+          ...(effectiveCwd !== "." ? { prefixDir: effectiveCwd } : {}),
         });
       }
       return;
@@ -1586,18 +1601,33 @@ export function createCompletionClaimGate() {
       && preEditBaselineFailures.size === 0
       && unresolvedBroadSuites.size === 0
     ) return;
-    const testSegments = parseTestCommandSegments(cmd, { provenOnly: true });
+    const testSegments = parseTestCommandSegments(cmd, { provenOnly: true, baseCwd: canonicalCwd });
     if (testSegments.length === 0) return;
 
     for (const segParsed of testSegments) {
       const segCmd = segParsed.cmd;
+      const segEffectiveCwd = segParsed.prefixDir || canonicalCwd;
+      const cwdsCompatible = (entry: UnresolvedBroadSuiteEntry): boolean => {
+        if (entry.canonicalCwd === segEffectiveCwd) return true;
+        // When both runs name explicit normalized test files (e.g. `frontend/x.test.tsx`), compare files directly across `--prefix` / `cwd` / root invocations.
+        if (entry.files.length > 0 && (segParsed.files.length > 0 || segParsed.globs.length > 0)) return true;
+        // Broad package run in a subdirectory (`npm --prefix extensions/websift test` or `cwd: "extensions/websift"`) covers failed files under that directory.
+        if (segParsed.isBroadPackageRun && segParsed.prefixDir && entry.files.length > 0) {
+          const normPrefix = segParsed.prefixDir.replace(/\/+$/, "");
+          if (entry.files.every((f) => normalizeTrackPath(f).startsWith(`${normPrefix}/`))) return true;
+        }
+        // Root broad package run covers any subdirectory suite; subdirectory broad run matches same prefixDir.
+        if (segParsed.isBroadPackageRun && !segParsed.prefixDir && canonicalCwd === ".") return true;
+        if (entry.prefixDir && segParsed.prefixDir && entry.prefixDir === segParsed.prefixDir) return true;
+        return false;
+      };
       // Narrowed subset runs (--test-name-pattern, -t, -k, -run, pytest ::test_fn) NEVER clear unresolved test files!
       if (segParsed.isNarrowed) {
         for (const entry of unresolvedFailedTestFiles.values()) {
           entry.omittedFromLaterPass = true;
         }
         for (const entry of unresolvedBroadSuites.values()) {
-          if (entry.canonicalCwd !== canonicalCwd) continue;
+          if (!cwdsCompatible(entry)) continue;
           if (narrowedPassTargetsSuite(segParsed, entry)) {
             entry.narrowedPasses.push({ cmd: segCmd, seq });
             entry.lastNarrowedCmd = segCmd;
@@ -1607,7 +1637,7 @@ export function createCompletionClaimGate() {
       }
 
       for (const [mapKey, entry] of Array.from(unresolvedBroadSuites.entries())) {
-        if (entry.canonicalCwd !== canonicalCwd) continue;
+        if (!cwdsCompatible(entry)) continue;
         if (broadPassCoversSuite(segParsed, segCmd, entry)) {
           unresolvedBroadSuites.delete(mapKey);
         } else if (narrowedPassTargetsSuite(segParsed, entry)) {

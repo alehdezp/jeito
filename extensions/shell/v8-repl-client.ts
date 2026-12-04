@@ -423,6 +423,7 @@ export class V8ReplClient {
       epoch?: number;
       emitHeapManifest?: boolean;
       sessionSnapshot?: SessionSnapshotPayload;
+      excludedTools?: string[];
     },
   ): Promise<V8ReplEvalResponse> {
     // Strict FIFO serialization per session eliminates silent dropped bindings in parallel child contexts (Opus B4).
@@ -440,6 +441,7 @@ export class V8ReplClient {
           epoch: opts?.epoch,
           emitHeapManifest: opts?.emitHeapManifest,
           sessionSnapshot: opts?.sessionSnapshot,
+          excludedTools: opts?.excludedTools,
         },
         timeoutMs + 5_000,
       );

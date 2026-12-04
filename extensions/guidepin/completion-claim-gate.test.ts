@@ -1957,3 +1957,73 @@ test("Wave 3 Integration: cross-organ codemode details.subCallLsp tracks unresol
   });
   assert.equal(cleared.shouldNudge, false);
 });
+
+test("Wave 5B: --prefix dir vs cwd: dir vs cd dir && test path normalization clears exact same failing test file", () => {
+  // Case 1: Fail `npx --prefix frontend vitest run src/workbench/x.test.tsx` (cwd: "."),
+  // then pass `npx vitest run src/workbench/x.test.tsx` (cwd: "frontend").
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[frontend/src/workbench/OptionSwitcher.tsx#11112222]\nREPLACE 1:\n+export const ok = true;" },
+      content: [{ type: "text", text: "edited" }],
+      isError: false,
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npx --prefix frontend vitest run src/workbench/x.test.tsx" },
+      content: [{ type: "text", text: "FAIL src/workbench/x.test.tsx\n✖ OptionSwitcher keeps state" }],
+      details: { exitCode: 1 },
+    });
+    assert.deepEqual(gate.snapshot().unresolvedFailedTestFiles, ["frontend/src/workbench/x.test.tsx"]);
+    assert.equal(gate.snapshot().unresolvedBroadSuites.length, 1);
+
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npx vitest run src/workbench/x.test.tsx", cwd: "frontend" },
+      content: [{ type: "text", text: "✓ src/workbench/x.test.tsx (1 test)" }],
+      details: { exitCode: 0 },
+    });
+    assert.deepEqual(gate.snapshot().unresolvedFailedTestFiles, []);
+    assert.deepEqual(gate.snapshot().unresolvedBroadSuites, []);
+    const ev = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass now." },
+    });
+    assert.equal(ev.shouldNudge, false, "passing exact same file with cwd: frontend must clear earlier --prefix frontend failure");
+  }
+
+  // Case 2: Fail `cd frontend && npm test` (cwd: "."), then pass `npm test` (cwd: "frontend"),
+  // while `npm test` in unrelated `cwd: "backend"` must NOT clear it!
+  {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[frontend/src/app.ts#11112222]\nREPLACE 1:\n+export const x = 1;" },
+      content: [{ type: "text", text: "edited" }],
+      isError: false,
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "cd frontend && npm test" },
+      content: [{ type: "text", text: "✖ app failed" }],
+      details: { exitCode: 1 },
+    });
+    assert.equal(gate.snapshot().unresolvedBroadSuites.length, 1);
+
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test", cwd: "backend" },
+      content: [{ type: "text", text: "pass 10" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedBroadSuites.length, 1, "unrelated backend pass must not clear frontend suite");
+
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: "npm test", cwd: "frontend" },
+      content: [{ type: "text", text: "pass 25" }],
+      details: { exitCode: 0 },
+    });
+    assert.equal(gate.snapshot().unresolvedBroadSuites.length, 0, "matching cwd: frontend pass must clear cd frontend && npm test");
+  }
+});

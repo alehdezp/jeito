@@ -22,10 +22,15 @@ import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
 import { createEgoTabClient } from "./codemode-ego.ts";
 import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
-import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
+import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
 
 const DEFAULT_SOFT_MEMORY_LIMIT_MB = 512;
+const V8_HEAP_SNAPSHOT_FILENAME = "v8-heap-snapshot.json";
+const V8_HEAP_SNAPSHOT_MAX_ITEM_BYTES = 256 * 1024;
+const V8_HEAP_SNAPSHOT_MAX_TOTAL_BYTES = 1024 * 1024;
+const V8_HEAP_SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SENSITIVE_HEAP_BINDING_NAME_RE = /(?:secret|token|password|passwd|api_?key|private_?key|credential|cookie|bearer|auth_?key)/i;
 const RESOLVE_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
 const REGEX_AFTER_KEYWORDS = new Set([
   "return", "throw", "case", "delete", "void", "typeof", "yield", "await",
@@ -2405,6 +2410,7 @@ export interface V8ReplEvalRequest {
   epoch?: number;
   emitHeapManifest?: boolean;
   sessionSnapshot?: SessionSnapshotPayload;
+  excludedTools?: string[];
 }
 
 export interface V8ReplEvalResponse {
@@ -2423,6 +2429,7 @@ export interface V8ReplEvalResponse {
   heapManifest?: string;
   heapSummary?: string;
   heapUpdatedNames?: string[];
+  heapHydratedNames?: string[];
   heapBindingsCount?: number;
   heapStaleTags?: string[];
   promotedFunctions?: Array<{ name: string; path: string }>;
@@ -2450,6 +2457,8 @@ export class V8ReplEngine {
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
+  private pendingHydratedHeapNames: string[] = [];
+  private excludedTools = new Set<string>();
   private readonly wsLoadedModules = new Map<string, { absPath: string; mtimeMs: number; size: number; mod: Record<string, unknown> }>();
   private wsReloadSeq = 0;
   private currentEpoch = 0;
@@ -2595,6 +2604,7 @@ export class V8ReplEngine {
     if (this.readOnly) {
       scrubReadOnlyWorkerRealm();
     }
+    this.hydrateHeapSnapshotFromDisk();
     this.initialized = true;
   }
 
@@ -2951,11 +2961,16 @@ export class V8ReplEngine {
       return { handled: true, value: undefined };
     };
     globals.tools = new Proxy({}, {
-      get(t, prop) {
+      get: (t, prop) => {
         const reserved = resolveReservedProxyProp(t, prop, "jeito.tools");
         if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
+        if (this.excludedTools.has(prop)) return undefined;
         return makeToolFn(prop);
+      },
+      has: (_t, prop) => {
+        if (typeof prop !== "string") return false;
+        return !this.excludedTools.has(prop);
       },
     });
     globals.ego = new Proxy({}, {
@@ -3237,9 +3252,95 @@ export class V8ReplEngine {
     globals.refactor = makeNamespaceProxy("refactor");
     globals.git = makeNamespaceProxy("git");
     globals.gh = makeNamespaceProxy("gh");
-    globals.fs = makeNamespaceProxy("fs");
-    globals.frames = makeNamespaceProxy("frames");
-    globals.spill = makeNamespaceProxy("spill");
+    const fsBaseProxy = makeNamespaceProxy("fs");
+    const fsUpdateJson = async (filePath: string, mutatorFn: (doc: any) => unknown) => {
+      if (this.readOnly) {
+        throw new Error("fs.updateJson is refused in read-only mode (--permission)");
+      }
+      if (typeof mutatorFn !== "function") {
+        throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");
+      }
+      const rawPath = String(filePath ?? "").trim();
+      if (!rawPath) throw new Error("fs.updateJson requires a non-empty file path");
+      const rawText = String(await invokeHostTool("fs.read", [rawPath]));
+      const doc = JSON.parse(rawText);
+      const beforeSnap = JSON.stringify(doc);
+      const beforeKeys = doc && typeof doc === "object" && !Array.isArray(doc)
+        ? Object.fromEntries(Object.keys(doc).map((k) => [k, JSON.stringify((doc as Record<string, unknown>)[k])]))
+        : null;
+      const returned = await mutatorFn(doc);
+      const nextDoc = returned === undefined ? doc : returned;
+      const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
+      const hasTrailingNl = rawText.endsWith("\n");
+      let indent: number | string | undefined = undefined;
+      if (rawText.includes("\n")) {
+        indent = 2;
+        for (const line of rawText.split(/\r?\n/).slice(1, 40)) {
+          const m = /^([ \t]+)\S/.exec(line);
+          if (m?.[1]) {
+            indent = m[1].startsWith("\t") ? "\t" : Math.min(8, m[1].length);
+            break;
+          }
+        }
+      }
+      let serialized = JSON.stringify(nextDoc, null, indent);
+      if (serialized === undefined) {
+        throw new Error("fs.updateJson mutator produced a non-JSON value (undefined)");
+      }
+      if (eol === "\r\n") serialized = serialized.replace(/\n/g, "\r\n");
+      if (hasTrailingNl) serialized += eol;
+      const updatedKeys: string[] = [];
+      if (beforeKeys && nextDoc && typeof nextDoc === "object" && !Array.isArray(nextDoc)) {
+        const rec = nextDoc as Record<string, unknown>;
+        for (const k of new Set([...Object.keys(beforeKeys), ...Object.keys(rec)])) {
+          if (beforeKeys[k] !== JSON.stringify(rec[k])) updatedKeys.push(k);
+        }
+      } else if (JSON.stringify(nextDoc) !== beforeSnap) {
+        updatedKeys.push("$root");
+      }
+      return await invokeHostTool("fs.writeJsonAtomic", [{ path: rawPath, text: serialized, updatedKeys }]);
+    };
+    globals.fs = new Proxy(fsBaseProxy, {
+      get(t, prop, recv) {
+        if (prop === "updateJson") return fsUpdateJson;
+        return Reflect.get(t, prop, recv);
+      },
+    });
+    const armSpillTruncated = (val: unknown): unknown => {
+      if (val && typeof val === "object" && (val as Record<string, unknown>).__jeitoSpillTruncated === true) {
+        const rec = val as Record<string, unknown>;
+        try {
+          Object.defineProperty(rec, Symbol.toPrimitive, {
+            value() {
+              const fieldPart = typeof rec.field === "string" && rec.field ? `'${rec.field}'` : `'${String(rec.id ?? "ev")}'`;
+              const kindWord = rec.isString ? "string" : "value";
+              const bytes = Number(rec.totalBytes ?? 0);
+              const sizeLabel = bytes >= 1024 ? `${Math.round(bytes / 1024)}KB` : `${bytes}B`;
+              const sliceArg = typeof rec.field === "string" && rec.field && rec.isString ? `, '${rec.field}'` : "";
+              throw new Error(
+                `Spilled ${kindWord} ${fieldPart} is ${sizeLabel} — use spill.slice('${String(rec.id ?? "")}'${sliceArg}, 1, 80) or spill.search('${String(rec.id ?? "")}', pat) instead of String(spill.get(...))`,
+              );
+            },
+            enumerable: false,
+            configurable: true,
+          });
+        } catch {}
+      }
+      return val;
+    };
+    const makeSpillAwareProxy = (ns: "frames" | "spill") => {
+      const base = makeNamespaceProxy(ns);
+      return new Proxy(base, {
+        get(t, prop, recv) {
+          if (prop === "get") {
+            return async (...args: unknown[]) => armSpillTruncated(await invokeHostTool(`${ns}.get`, args));
+          }
+          return Reflect.get(t, prop, recv);
+        },
+      });
+    };
+    globals.frames = makeSpillAwareProxy("frames");
+    globals.spill = makeSpillAwareProxy("spill");
     globals.lib = makeNamespaceProxy("lib");
     globals.sessions = makeNamespaceProxy("sessions");
     globals.intent = makeNamespaceProxy("intent");
@@ -3368,11 +3469,150 @@ export class V8ReplEngine {
   reset(): V8ReplMemoryStats {
     this.resetCount++;
     this.heapBindings.clear();
+    this.pendingHydratedHeapNames = [];
     this.wsLoadedModules.clear();
     this.lastEvalValue = undefined;
+    if (this.sessionDir && !this.readOnly) {
+      try { REAL_FS.rmSync(join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME), { force: true }); } catch {}
+    }
     this.restoreHostWebGlobals();
     this.createFreshMainContext();
     return this.getMemoryStats();
+  }
+
+  private isJsonSafeForHeapSnapshot(val: unknown, seen = new WeakSet<object>(), depth = 0): boolean {
+    if (depth > 32) return false;
+    if (val === null) return true;
+    const t = typeof val;
+    if (t === "string" || t === "boolean") return true;
+    if (t === "number") return Number.isFinite(val);
+    if (t !== "object") return false;
+    const obj = val as object;
+    if (seen.has(obj)) return false;
+    if (typeof (obj as any).then === "function") return false;
+    if (Array.isArray(obj)) {
+      seen.add(obj);
+      for (let i = 0; i < obj.length; i++) {
+        if (!this.isJsonSafeForHeapSnapshot(obj[i], seen, depth + 1)) return false;
+      }
+      seen.delete(obj);
+      return true;
+    }
+    if (isDate(obj) || isRegExp(obj) || isMap(obj) || isSet(obj) || isNativeError(obj)) return false;
+    if (Buffer.isBuffer(obj) || ArrayBuffer.isView(obj) || obj instanceof ArrayBuffer) return false;
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== null) {
+      if (Object.getPrototypeOf(proto) !== null) return false;
+      if (Object.prototype.toString.call(obj) !== "[object Object]") return false;
+    }
+    seen.add(obj);
+    for (const key of Object.keys(obj as Record<string, unknown>)) {
+      const child = (obj as Record<string, unknown>)[key];
+      if (child === undefined) continue;
+      if (!this.isJsonSafeForHeapSnapshot(child, seen, depth + 1)) return false;
+    }
+    seen.delete(obj);
+    return true;
+  }
+
+  private persistHeapSnapshotToDisk(bindings: Map<string, unknown>): void {
+    if (!this.sessionDir || this.readOnly) return;
+    try {
+      const entries: Array<{
+        name: string;
+        value: unknown;
+        readPaths: string[];
+        readPathMtimes: Record<string, number>;
+        definingRunId: string;
+        definingCwd: string;
+      }> = [];
+      let totalBytes = 0;
+      for (const [name, val] of bindings.entries()) {
+        if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
+        if (this.internalKeys.has(name)) continue;
+        if (isSensitiveKeyName(name) || SENSITIVE_HEAP_BINDING_NAME_RE.test(name)) continue;
+        const rec = this.heapBindings.get(name);
+        if (rec && rec.kind !== "data") continue;
+        if (classifyHeapValue(val).kind !== "data") continue;
+        if (!this.isJsonSafeForHeapSnapshot(val)) continue;
+        const redacted = redactSecretsValue(val);
+        let serialized: string;
+        try {
+          serialized = JSON.stringify(redacted);
+        } catch {
+          continue;
+        }
+        if (!serialized) continue;
+        const itemBytes = Buffer.byteLength(serialized, "utf8");
+        if (itemBytes > V8_HEAP_SNAPSHOT_MAX_ITEM_BYTES) continue;
+        if (totalBytes + itemBytes > V8_HEAP_SNAPSHOT_MAX_TOTAL_BYTES) continue;
+        totalBytes += itemBytes;
+        entries.push({
+          name,
+          value: JSON.parse(serialized),
+          readPaths: rec?.readPaths ?? [],
+          readPathMtimes: rec?.readPathMtimes ?? {},
+          definingRunId: rec?.definingRunId ?? `cm-${this.evalCount}`,
+          definingCwd: rec?.definingCwd ?? this.defaultCwd,
+        });
+      }
+      REAL_FS.mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
+      const dest = join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME);
+      const tmp = `${dest}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      const payload = JSON.stringify({ version: 1, savedAt: Date.now(), entries });
+      REAL_FS.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      REAL_FS.renameSync(tmp, dest);
+    } catch {}
+  }
+
+  private hydrateHeapSnapshotFromDisk(): void {
+    if (!this.sessionDir) return;
+    const src = join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME);
+    try {
+      if (!REAL_FS.existsSync(src)) return;
+      const st = REAL_FS.statSync(src);
+      if (!st.isFile() || st.size === 0 || st.size > V8_HEAP_SNAPSHOT_MAX_FILE_BYTES) return;
+      const parsed = JSON.parse(REAL_FS.readFileSync(src, "utf8")) as {
+        version?: number;
+        entries?: Array<{
+          name?: string;
+          value?: unknown;
+          readPaths?: string[];
+          readPathMtimes?: Record<string, number>;
+          definingRunId?: string;
+          definingCwd?: string;
+        }>;
+      };
+      if (!parsed || !Array.isArray(parsed.entries) || parsed.entries.length === 0) return;
+      const hydratedNames: string[] = [];
+      for (const item of parsed.entries) {
+        const name = typeof item?.name === "string" ? item.name : "";
+        if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
+        if (this.internalKeys.has(name) || isSensitiveKeyName(name) || SENSITIVE_HEAP_BINDING_NAME_RE.test(name)) continue;
+        const safeVal = redactSecretsValue(item.value);
+        this.mainGlobals[name] = safeVal;
+        this.lexicalMirror[name] = safeVal;
+        const classified = classifyHeapValue(safeVal);
+        this.heapBindings.set(name, {
+          name,
+          kind: classified.kind,
+          summary: classified.summary,
+          definingRunId: typeof item.definingRunId === "string" ? item.definingRunId : "hydrated",
+          definingCode: "",
+          definingCwd: typeof item.definingCwd === "string" ? item.definingCwd : this.defaultCwd,
+          upstreamBindings: [],
+          readPaths: Array.isArray(item.readPaths) ? item.readPaths.map(String) : [],
+          readPathMtimes: item.readPathMtimes && typeof item.readPathMtimes === "object" ? item.readPathMtimes : {},
+          runIds: [],
+          epoch: this.currentEpoch,
+          volatile: false,
+        });
+        hydratedNames.push(name);
+      }
+      if (hydratedNames.length > 0) {
+        this.pendingHydratedHeapNames = hydratedNames;
+      }
+    } catch {}
   }
 
   notifyRepoMutation(paths: string[], epoch?: number): void {
@@ -3498,49 +3738,86 @@ export class V8ReplEngine {
     return this.buildSessionGlobalProxyImpl();
   }
 
-  private buildWorkspaceLibsProxy(): Record<string, unknown> {
-    const loadSafeModule = async (
-      info: ReturnType<typeof discoverWorkspaceLibs>["candidates"][number],
-      callCwd: string,
-      alsStore: EvalCallContext | undefined,
-    ): Promise<Record<string, unknown>> => {
-      const cacheKey = `${callCwd}::${info.stem}`;
-      let curMtime = 0;
-      let curSize = 0;
-      try {
-        const st = REAL_FS.statSync(info.absPath);
-        curMtime = st.mtimeMs;
-        curSize = st.size;
-      } catch {}
-      const cached = this.wsLoadedModules.get(cacheKey);
-      if (cached && cached.absPath === info.absPath && cached.mtimeMs === curMtime && cached.size === curSize) {
-        return cached.mod;
-      }
-      const rawUrl = pathToFileURL(info.absPath).href;
-      const importUrl = cached ? `${rawUrl}?jeito_mtime=${curMtime}&jeito_r=${++this.wsReloadSeq}` : rawUrl;
-      const imported = (await import(importUrl)) as Record<string, unknown>;
-      const modObj: Record<string, unknown> = { ...imported };
-      this.wsLoadedModules.set(cacheKey, { absPath: info.absPath, mtimeMs: curMtime, size: curSize, mod: modObj });
-      const heapName = `ws.${info.stem}`;
-      this.heapBindings.set(heapName, {
-        name: heapName,
-        kind: "data",
-        summary: `${info.exports.length} exports`,
-        definingRunId: `cm-${this.evalCount}`,
-        definingCode: `ws.${info.stem}`,
-        definingCwd: callCwd,
-        upstreamBindings: [],
-        readPaths: [info.absPath],
-        readPathMtimes: curMtime ? { [info.absPath]: curMtime } : {},
-        runIds: [],
-        epoch: this.currentEpoch,
-        volatile: false,
-      });
+  private async loadSafeWsModule(
+    info: ReturnType<typeof discoverWorkspaceLibs>["candidates"][number],
+    callCwd: string,
+    alsStore: EvalCallContext | undefined,
+  ): Promise<Record<string, unknown>> {
+    const cacheKey = `${callCwd}::${info.stem}`;
+    let curMtime = 0;
+    let curSize = 0;
+    try {
+      const st = REAL_FS.statSync(info.absPath);
+      curMtime = st.mtimeMs;
+      curSize = st.size;
+    } catch {}
+    const cached = this.wsLoadedModules.get(cacheKey);
+    if (cached && cached.absPath === info.absPath && cached.mtimeMs === curMtime && cached.size === curSize) {
       alsStore?.readPaths.add(info.absPath);
-      alsStore?.wsLoadedNames?.add(heapName);
-      return modObj;
-    };
+      return cached.mod;
+    }
+    const rawUrl = pathToFileURL(info.absPath).href;
+    const importUrl = cached ? `${rawUrl}?jeito_mtime=${curMtime}&jeito_r=${++this.wsReloadSeq}` : rawUrl;
+    const imported = (await import(importUrl)) as Record<string, unknown>;
+    const modObj: Record<string, unknown> = { ...imported };
+    this.wsLoadedModules.set(cacheKey, { absPath: info.absPath, mtimeMs: curMtime, size: curSize, mod: modObj });
+    const heapName = `ws.${info.stem}`;
+    this.heapBindings.set(heapName, {
+      name: heapName,
+      kind: "data",
+      summary: `${info.exports.length} exports`,
+      definingRunId: `cm-${this.evalCount}`,
+      definingCode: `ws.${info.stem}`,
+      definingCwd: callCwd,
+      upstreamBindings: [],
+      readPaths: [info.absPath],
+      readPathMtimes: curMtime ? { [info.absPath]: curMtime } : {},
+      runIds: [],
+      epoch: this.currentEpoch,
+      volatile: false,
+    });
+    alsStore?.readPaths.add(info.absPath);
+    alsStore?.wsLoadedNames?.add(heapName);
+    return modObj;
+  }
 
+  private async preloadReferencedWorkspaceLibs(
+    code: string,
+    callCwd: string,
+    alsStore: EvalCallContext,
+  ): Promise<void> {
+    if (!/\bws\b/.test(code)) return;
+    const stems = new Set<string>();
+    for (const m of code.matchAll(/\bws\.([A-Za-z_$][\w$]*)\b/g)) {
+      const stem = m[1];
+      if (stem && stem !== "$signatures" && stem !== "__list") stems.add(stem);
+    }
+    for (const m of code.matchAll(/\bws\[\s*(['"])([A-Za-z_$][\w$]*)\1\s*\]/g)) {
+      const stem = m[2];
+      if (stem && stem !== "$signatures" && stem !== "__list") stems.add(stem);
+    }
+    for (const m of code.matchAll(/\{([^}]+)\}\s*=\s*ws\b/g)) {
+      for (const part of m[1]!.split(",")) {
+        const clean = part.trim().split(/[:=]/)[0]?.trim();
+        if (clean && /^[A-Za-z_$][\w$]*$/.test(clean) && clean !== "$signatures" && clean !== "__list") {
+          stems.add(clean);
+        }
+      }
+    }
+    if (stems.size === 0) return;
+    const discovered = discoverWorkspaceLibs(callCwd);
+    const toLoad = discovered.safeLibs.filter((lib) => stems.has(lib.stem));
+    if (toLoad.length === 0) return;
+    await Promise.all(
+      toLoad.map((lib) =>
+        this.loadSafeWsModule(lib, callCwd, alsStore).catch(() => {
+          // Swallow preload errors so evaluation hits the normal access error at the exact cell line.
+        }),
+      ),
+    );
+  }
+
+  private buildWorkspaceLibsProxy(): Record<string, unknown> {
     return new Proxy({} as Record<string, unknown>, {
       get: (t, prop) => {
         if (prop === Symbol.toStringTag) return "jeito.ws";
@@ -3597,7 +3874,7 @@ export class V8ReplEngine {
           return cached.mod;
         }
         let loadPromise: Promise<Record<string, unknown>> | null = null;
-        const ensureLoaded = () => (loadPromise ??= loadSafeModule(match, callCwd, alsStore));
+        const ensureLoaded = () => (loadPromise ??= this.loadSafeWsModule(match, callCwd, alsStore));
         return new Proxy({} as Record<string, unknown>, {
           get(mt, mProp) {
             if (mProp === "then") { const p = ensureLoaded(); return p.then.bind(p); }
@@ -4053,6 +4330,9 @@ export class V8ReplEngine {
 
   private createIsolatedChildContext(alsCtx: EvalCallContext): number {
     const childProto = Object.create(this.baseGlobals);
+    for (const exName of this.excludedTools) {
+      Object.defineProperty(childProto, exName, { value: undefined, configurable: true, enumerable: false, writable: true });
+    }
     // Copy user-defined var / function globals from mainGlobals
     for (const key of Object.keys(this.mainGlobals)) {
       if (!this.internalKeys.has(key)) {
@@ -4196,6 +4476,17 @@ export class V8ReplEngine {
     if (typeof req.epoch === "number" && req.epoch > this.currentEpoch) {
       this.currentEpoch = req.epoch;
     }
+    if (Array.isArray(req.excludedTools)) {
+      const nextExcluded = new Set(req.excludedTools.map(String).filter(Boolean));
+      this.excludedTools = nextExcluded;
+      for (const toolName of ["read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate", "jobs"]) {
+        if (nextExcluded.has(toolName)) {
+          delete this.mainGlobals[toolName];
+        } else if (!(toolName in this.mainGlobals) && toolName in this.baseGlobals) {
+          this.mainGlobals[toolName] = this.baseGlobals[toolName];
+        }
+      }
+    }
     this.currentCallData = frozenData;
     if (tempDataPath) {
       process.env.JEITO_DATA_PATH = tempDataPath;
@@ -4231,6 +4522,7 @@ export class V8ReplEngine {
     }
 
     try {
+      await this.preloadReferencedWorkspaceLibs(req.code, callCwd, alsCtx);
       const evalPromise = evalAls.run(alsCtx, () =>
         this.session.post("Runtime.evaluate", {
           contextId: targetContextId,
@@ -4361,7 +4653,11 @@ export class V8ReplEngine {
             });
           }
         }
+        this.persistHeapSnapshotToDisk(afterBindings);
       }
+      const heapHydratedNames = this.pendingHydratedHeapNames.length > 0
+        ? this.pendingHydratedHeapNames.splice(0, this.pendingHydratedHeapNames.length)
+        : [];
       const compactHeap = this.formatCompactHeapSummary();
       const heapManifest = req.emitHeapManifest ? this.formatHeapManifest() : undefined;
       const memory = this.getMemoryStats();
@@ -4377,6 +4673,7 @@ export class V8ReplEngine {
         ...(heapManifest ? { heapManifest } : {}),
         ...(compactHeap.summary ? { heapSummary: compactHeap.summary } : {}),
         ...(heapUpdatedNames.length > 0 ? { heapUpdatedNames } : {}),
+        ...(heapHydratedNames.length > 0 ? { heapHydratedNames } : {}),
         ...(compactHeap.totalCount > 0 ? { heapBindingsCount: compactHeap.totalCount } : {}),
         ...(compactHeap.staleTags.length > 0 ? { heapStaleTags: compactHeap.staleTags } : {}),
         ...(promotedFunctions.length > 0 ? { promotedFunctions } : {}),
@@ -4505,6 +4802,7 @@ async function runWorkerMain(): Promise<void> {
         epoch: typeof msg.epoch === "number" ? msg.epoch : undefined,
         emitHeapManifest: Boolean(msg.emitHeapManifest),
         sessionSnapshot: msg.sessionSnapshot,
+        excludedTools: Array.isArray(msg.excludedTools) ? msg.excludedTools.map(String) : undefined,
       }).then((res) => {
         send({ type: "eval_result", id: msg.id, ...res });
       });

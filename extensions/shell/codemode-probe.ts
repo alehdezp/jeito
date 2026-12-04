@@ -37,7 +37,7 @@ import type { EvidenceStore } from "./codemode-evidence.ts";
 import { applyCodemodePatchBody, computeCellHash } from "./codemode-patch.ts";
 import type { CodemodeSharedStore } from "./codemode-store.ts";
 import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue, stripAnsiSgr } from "./secret-redactor.ts";
-export type ProbeTestRunner = "auto" | "vitest" | "jest" | "node" | "pytest" | "script" | "custom";
+export type ProbeTestRunner = "auto" | "vitest" | "jest" | "node" | "pytest" | "unittest" | "script" | "custom";
 
 export interface ResolvedPackageTestRunner {
   runner: Exclude<ProbeTestRunner, "auto">;
@@ -49,10 +49,12 @@ export interface ResolvedPackageTestRunner {
 
 export interface ProbeTestOptions {
   id?: string;
-  code: string;
+  code?: string;
+  path?: string;
   near?: string;
   baseDiff?: boolean;
   runner?: ProbeTestRunner;
+  project?: string;
   command?: string;
   timeoutMs?: number;
   cwd?: string;
@@ -63,6 +65,7 @@ export interface ProbeTestRunOutcome {
   passed: boolean;
   exitCode: number | null;
   timedOut: boolean;
+  stdout: string;
   output: string;
   stderr?: string;
   durationMs: number;
@@ -85,6 +88,8 @@ export interface ProbeTestResult {
     | "HEAD_PASS -> WORKTREE_FAIL";
   warning?: string;
   graduateHint?: string;
+  stdout?: string;
+  stderr?: string;
   output: string;
   durationMs: number;
   error?: string;
@@ -548,10 +553,25 @@ export function resolvePackageTestRunner(
   const hasPyproject = existsSync(join(pkgRoot, "pyproject.toml"));
   if (
     nearExt === ".py"
-    || /^\s*(?:import\s+pytest|from\s+pytest\b|def\s+test_)/m.test(code)
+    || /^\s*(?:import\s+(?:pytest|unittest)|from\s+(?:pytest|unittest)\b|def\s+test_|class\s+Test\w*\s*\()/m.test(code)
     || (hasPyproject && !hasPackageJson)
   ) {
-    return { runner: "pytest" };
+    const pyBin = resolvePythonBin(worldRoot);
+    const explicitUnittest = /\b(?:import\s+unittest|from\s+unittest\b|unittest\.TestCase)\b/.test(code);
+    const explicitPytestCode = /^\s*(?:import\s+pytest|from\s+pytest\b)/m.test(code);
+    let pyprojectDeclaresPytest = false;
+    if (hasPyproject) {
+      try {
+        pyprojectDeclaresPytest = /\[tool\.pytest\b/i.test(readFileSync(join(pkgRoot, "pyproject.toml"), "utf8"));
+      } catch {}
+    }
+    if (explicitUnittest && !isPytestInstalled(pyBin)) {
+      return { runner: "unittest" };
+    }
+    if (explicitPytestCode || pyprojectDeclaresPytest) {
+      return { runner: "pytest" };
+    }
+    return { runner: isPytestInstalled(pyBin) ? "pytest" : "unittest" };
   }
   if (/\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(code)) {
     if (hasPackageJson) {
@@ -630,9 +650,18 @@ export function resolvePackageTestRunner(
   return { runner: "node" };
 }
 
-function chooseProbeFilename(runner: Exclude<ProbeTestRunner, "auto">, near?: string): string {
+const COMPOUND_TEST_SUFFIX_RE =
+  /(\.(?:browser|integration|e2e|unit|component|node|dom|ssr|api|contract|smoke|perf)\.(?:test|spec)\.[cm]?[jt]sx?|\.(?:test|spec)\.[cm]?[jt]sx?)$/i;
+
+export function chooseProbeFilename(runner: Exclude<ProbeTestRunner, "auto">, near?: string): string {
   const tag = randomBytes(3).toString("hex");
-  if (runner === "pytest") return `test__jeito_probe_${tag}.py`;
+  if (runner === "pytest" || runner === "unittest") return `test__jeito_probe_${tag}.py`;
+  if (near) {
+    const compoundMatch = COMPOUND_TEST_SUFFIX_RE.exec(near);
+    if (compoundMatch?.[1]) {
+      return `__jeito_probe_${tag}${compoundMatch[1]}`;
+    }
+  }
   const nearExt = near ? extname(near).toLowerCase() : "";
   if (runner === "vitest" || runner === "jest" || runner === "script" || runner === "custom") {
     const ext = nearExt === ".tsx" || nearExt === ".jsx" || nearExt === ".ts" || nearExt === ".mjs" ? nearExt : ".mjs";
@@ -650,6 +679,63 @@ function resolvePythonBin(worldRoot: string): string {
   const venvPy3 = join(worldRoot, ".venv", "bin", "python3");
   if (existsSync(venvPy3)) return venvPy3;
   return "python3";
+}
+
+const pytestAvailableCache = new Map<string, boolean>();
+export function isPytestInstalled(pythonBin: string): boolean {
+  const cached = pytestAvailableCache.get(pythonBin);
+  if (cached !== undefined) return cached;
+  let available = false;
+  try {
+    execFileSync(pythonBin, ["-c", "import pytest"], {
+      timeout: 2500,
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    available = true;
+  } catch {
+    available = false;
+  }
+  pytestAvailableCache.set(pythonBin, available);
+  return available;
+}
+
+const REACT_ACT_WARNING_RE = /not wrapped in act\(/i;
+const STACK_TRACE_LINE_RE = /^\s+(?:at\s+|in\s+)/;
+const MAX_PROBE_STDERR_CHARS = 8192;
+
+export function compactProbeStderr(rawStderr: string): string {
+  if (!rawStderr) return "";
+  const lines = rawStderr.split(/\r?\n/);
+  const out: string[] = [];
+  let actSeen = 0;
+  let actSuppressed = 0;
+  let skippingActStack = false;
+  for (const line of lines) {
+    if (REACT_ACT_WARNING_RE.test(line)) {
+      actSeen++;
+      if (actSeen === 1) {
+        skippingActStack = false;
+        out.push(line);
+      } else {
+        actSuppressed++;
+        skippingActStack = true;
+      }
+      continue;
+    }
+    if (skippingActStack) {
+      if (STACK_TRACE_LINE_RE.test(line) || line.trim() === "" || /^\s*When testing, code that causes React state updates/i.test(line)) {
+        continue;
+      }
+      skippingActStack = false;
+    }
+    out.push(line);
+  }
+  if (actSuppressed > 0) {
+    out.push(`...[${actSuppressed} repeated React act() warning(s) suppressed]...`);
+  }
+  const joined = out.join("\n").trim();
+  if (joined.length <= MAX_PROBE_STDERR_CHARS) return joined;
+  return `${joined.slice(0, 4096)}\n...[stderr truncated: ${joined.length} chars total]...\n${joined.slice(-3500)}`;
 }
 
 function runCommandInDir(
@@ -686,6 +772,7 @@ function runCommandInDir(
         passed: false,
         exitCode: null,
         timedOut: false,
+        stdout: "",
         output: "",
         stderr: redactSecretsText(err instanceof Error ? err.message : String(err)),
         durationMs: Number((performance.now() - started).toFixed(2)),
@@ -715,12 +802,13 @@ function runCommandInDir(
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       const cleanOut = redactSecretsText(stripAnsiSgr(stdout).trim());
-      const cleanErr = redactSecretsText(stripAnsiSgr(stderr).trim());
+      const cleanErr = compactProbeStderr(redactSecretsText(stripAnsiSgr(stderr).trim()));
       resolvePromise({
         ok: !timedOut && code === 0,
         passed: !timedOut && code === 0,
         exitCode: code,
         timedOut,
+        stdout: cleanOut,
         output: cleanOut || cleanErr,
         ...(cleanErr ? { stderr: cleanErr } : {}),
         durationMs: Number((performance.now() - started).toFixed(2)),
@@ -817,9 +905,12 @@ async function executeInWorld(
   signal?: AbortSignal,
   symlinkTargets: ReadonlySet<string> = new Set(),
   explicitCommand?: string,
+  existingRelPath?: string,
+  vitestProject?: string,
 ): Promise<{ runner: Exclude<ProbeTestRunner, "auto">; probeRel: string; outcome: ProbeTestRunOutcome }> {
   const worldReal = canonicalDir(worldDir);
-  const nearAbs = near ? resolve(worldReal, near) : worldReal;
+  const effectiveNear = existingRelPath ?? near;
+  const nearAbs = effectiveNear ? resolve(worldReal, effectiveNear) : worldReal;
   const nearDir = resolveNearestExistingNearDir(nearAbs, worldReal);
   const pkgRoot = detectNearestPackageRoot(nearDir, worldReal);
   const materializedNodeModulesDirs = new Set<string>();
@@ -840,13 +931,20 @@ async function executeInWorld(
   const hasExplicitCommand = typeof explicitCommand === "string" && explicitCommand.trim().length > 0;
   const resolvedRunner: ResolvedPackageTestRunner = hasExplicitCommand
     ? { runner: requestedRunner && requestedRunner !== "auto" ? requestedRunner : "custom" }
-    : resolvePackageTestRunner(code, near, pkgRoot, worldReal, requestedRunner);
+    : resolvePackageTestRunner(code, effectiveNear, pkgRoot, worldReal, requestedRunner);
   const runner = resolvedRunner.runner;
-  const probeName = chooseProbeFilename(runner, near);
-  const probeAbs = join(nearDir, probeName);
+  let probeAbs: string;
+  if (existingRelPath) {
+    probeAbs = resolve(worldReal, existingRelPath);
+    mkdirSync(dirname(probeAbs), { recursive: true });
+    writeFileSync(probeAbs, code, { encoding: "utf8", mode: 0o600 });
+  } else {
+    const probeName = chooseProbeFilename(runner, near);
+    probeAbs = join(nearDir, probeName);
+    writeFileSync(probeAbs, code, { encoding: "utf8", mode: 0o600 });
+  }
   const probeRelPkg = relative(pkgRoot, probeAbs);
   const probeRelWorld = relative(worldReal, probeAbs);
-  writeFileSync(probeAbs, code, { encoding: "utf8", mode: 0o600 });
 
   const cacheRoot = join(worldDir, ".jeito-cache");
   mkdirSync(join(cacheRoot, "vite"), { recursive: true });
@@ -899,6 +997,13 @@ async function executeInWorld(
       `cache_dir=${join(cacheRoot, "pytest")}`,
       probeRelPkg,
     ];
+  } else if (runner === "unittest") {
+    const pyboot = writePythonSiteCustomize(worldDir, sourceCanon);
+    const pyParts = [pyboot, worldDir, join(worldDir, "src")];
+    if (env.PYTHONPATH) pyParts.push(env.PYTHONPATH);
+    env.PYTHONPATH = pyParts.join(delimiter);
+    cmd = resolvePythonBin(worldDir);
+    args = ["-B", "-m", "unittest", "-v", probeRelPkg];
   } else if (runner === "script" && resolvedRunner.binPath) {
     const pathPrefix = [join(pkgRoot, "node_modules", ".bin"), join(worldDir, "node_modules", ".bin")]
       .filter((p) => existsSync(p))
@@ -910,7 +1015,15 @@ async function executeInWorld(
     const localBin = join(pkgRoot, "node_modules", ".bin", "vitest");
     const rootBin = join(worldDir, "node_modules", ".bin", "vitest");
     cmd = existsSync(localBin) ? localBin : rootBin;
-    args = ["run", probeRelPkg, "--no-file-parallelism", "--pool=forks", "--bail=1", "--reporter=verbose"];
+    args = [
+      "run",
+      probeRelPkg,
+      "--no-file-parallelism",
+      "--pool=forks",
+      "--bail=1",
+      "--reporter=verbose",
+      ...(vitestProject ? [`--project=${vitestProject}`] : []),
+    ];
   } else if (runner === "jest") {
     const localBin = join(pkgRoot, "node_modules", ".bin", "jest");
     const rootBin = join(worldDir, "node_modules", ".bin", "jest");
@@ -950,14 +1063,63 @@ export async function runProbeTest(
   signal?: AbortSignal,
 ): Promise<ProbeTestResult> {
   const started = performance.now();
-  const code = String(opts?.code ?? "");
+  const sourceCanon = canonicalDir(opts.cwd || process.cwd());
+  let existingRelPath: string | undefined;
+  let code = String(opts?.code ?? "");
+  if (typeof opts?.path === "string" && opts.path.trim()) {
+    const rawTestPath = opts.path.trim();
+    if (isSecretWorkspacePath(rawTestPath)) {
+      return {
+        ok: false,
+        status: "ERROR",
+        runner: "node",
+        probeFile: "",
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
+        worktreePassed: false,
+        output: "",
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        error: `Refused secret/credential path for probe.test path: ${rawTestPath}`,
+      };
+    }
+    const testAbs = isAbsolute(rawTestPath) ? resolve(rawTestPath) : resolve(sourceCanon, rawTestPath);
+    if (!isPathInside(testAbs, sourceCanon)) {
+      return {
+        ok: false,
+        status: "ERROR",
+        runner: "node",
+        probeFile: "",
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
+        worktreePassed: false,
+        output: "",
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        error: `probe.test() path escapes workspace root: ${rawTestPath}`,
+      };
+    }
+    if (!existsSync(testAbs) || !statSync(testAbs).isFile()) {
+      return {
+        ok: false,
+        status: "ERROR",
+        runner: "node",
+        probeFile: "",
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
+        worktreePassed: false,
+        output: "",
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        error: `probe.test() path not found: ${rawTestPath}`,
+      };
+    }
+    existingRelPath = relative(sourceCanon, testAbs);
+    if (!code.trim()) {
+      code = readFileSync(testAbs, "utf8");
+    }
+  }
   if (!code.trim()) {
     return {
       ok: false,
       status: "ERROR",
       runner: "node",
       probeFile: "",
-      worktree: { ok: false, passed: false, exitCode: null, timedOut: false, output: "", durationMs: 0 },
+      worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
       worktreePassed: false,
       output: "",
       durationMs: 0,
@@ -965,8 +1127,7 @@ export async function runProbeTest(
     };
   }
 
-  const sourceCanon = canonicalDir(opts.cwd || process.cwd());
-  let normalizedNear: string | undefined;
+  let normalizedNear: string | undefined = existingRelPath;
   if (typeof opts.near === "string" && opts.near.trim()) {
     const rawNear = opts.near.trim();
     if (isSecretWorkspacePath(rawNear)) {
@@ -975,7 +1136,7 @@ export async function runProbeTest(
         status: "ERROR",
         runner: "node",
         probeFile: "",
-        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, output: "", durationMs: 0 },
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
         worktreePassed: false,
         output: "",
         durationMs: Number((performance.now() - started).toFixed(2)),
@@ -989,7 +1150,7 @@ export async function runProbeTest(
         status: "ERROR",
         runner: "node",
         probeFile: "",
-        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, output: "", durationMs: 0 },
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
         worktreePassed: false,
         output: "",
         durationMs: Number((performance.now() - started).toFixed(2)),
@@ -1023,11 +1184,11 @@ export async function runProbeTest(
       copyTreeShallow(sourceCanon, headWorld, 0, headSymlinks);
       const overlaid = applyHeadOverlay(headWorld, sourceCanon, modifiedFiles);
       if (overlaid) {
-        headPromise = executeInWorld(headWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, headSymlinks, opts.command);
+        headPromise = executeInWorld(headWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, headSymlinks, opts.command, existingRelPath, opts.project);
       }
     }
 
-    const worktreePromise = executeInWorld(worktreeWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, wtSymlinks, opts.command);
+    const worktreePromise = executeInWorld(worktreeWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, wtSymlinks, opts.command, existingRelPath, opts.project);
     const [wtRes, headRes] = await Promise.all([worktreePromise, headPromise ?? Promise.resolve(undefined)]);
 
     let discriminating: boolean | undefined;
@@ -1066,12 +1227,14 @@ export async function runProbeTest(
       ...(transition ? { transition } : {}),
       ...(warning ? { warning } : {}),
       graduateHint: formatProbeGraduateHint(opts?.id),
+      stdout: wtRes.outcome.stdout,
+      ...(wtRes.outcome.stderr ? { stderr: wtRes.outcome.stderr } : {}),
       output: wtRes.outcome.output,
       ...(wtRes.outcome.ok
         ? {
             text: [
               `[probe.test PASS · ${wtRes.runner}${transition ? ` · ${transition}` : ""}]`,
-              `-> probe.promote(${JSON.stringify(normalizeProbeDraftId(opts?.id))}, "<dest>")`,
+              ...(!existingRelPath ? [`-> probe.promote(${JSON.stringify(normalizeProbeDraftId(opts?.id))}, "<dest>")`] : []),
             ].filter(Boolean).join("\n"),
           }
         : {}),
@@ -1083,7 +1246,7 @@ export async function runProbeTest(
       status: "ERROR",
       runner: "node",
       probeFile: "",
-      worktree: { ok: false, passed: false, exitCode: null, timedOut: false, output: "", durationMs: 0 },
+      worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
       worktreePassed: false,
       output: "",
       durationMs: Number((performance.now() - started).toFixed(2)),
