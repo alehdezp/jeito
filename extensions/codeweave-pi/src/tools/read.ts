@@ -486,6 +486,26 @@ function resolveAntiBlobRead(
   }
 
   const ext = extname(absPath).toLowerCase();
+  // Cross-Schema Heterogeneous JSON/JSONL Search (`read("hub-data.json::?X-Team")` or `::?/pattern/i`)
+  if (selectorPart && selectorPart.startsWith("::?")) {
+    const queryExpr = selectorPart.slice(3).trim();
+    if (queryExpr.length > 0) {
+      const rawText = readFileSync(absPath, "utf8");
+      const parsed = parseJsonOrJsonl(rawText, ext);
+      if (parsed.ok) {
+        return buildHeterogeneousJsonSearchResult({
+          filePart,
+          canonicalPath,
+          rawText,
+          fileBytes: st.size,
+          isJsonl: parsed.isJsonl,
+          value: parsed.value,
+          queryExpr,
+          redactSecrets,
+        });
+      }
+    }
+  }
   const hasDataSelector = Boolean(selectorPart && parseDataSelector(selectorPart));
   const isJsonlExt = ext === ".jsonl" || ext === ".ndjson";
   if (!hasDataSelector && st.size < ANTI_BLOB_MIN_BYTES && !isJsonlExt) {
@@ -585,7 +605,7 @@ function normalizeReadWithExtras(raw: unknown): unknown {
           : undefined;
     if (typeof rawPath === "string" && rawPath.trim()) {
       const base = rawPath.trim();
-      const isDataSelector = base.includes("::") && (base.includes("{") || base.includes("["));
+      const isDataSelector = base.includes("::") && (base.includes("{") || base.includes("[") || base.includes("::?"));
       const isInlineGrep = /\?\/.+\/[ims]*$/.test(base);
       const hasSingleColonSym = !isDataSelector && !isInlineGrep && !/:(?:full|raw)$/i.test(base) && SINGLE_COLON_SYMBOL_SUFFIX_RE.test(base);
       const hasStartEnd = typeof src.startLine === "number" || typeof src.endLine === "number";
@@ -603,6 +623,329 @@ function normalizeReadWithExtras(raw: unknown): unknown {
     }
   }
   return normalizeReadArgs(raw);
+}
+
+interface JsonSpanInfo {
+  startLine: number;
+  endLine: number;
+}
+
+/** O(N) line-tracking JSON span indexer mapping `jsonPath` (e.g. `scheduleDays[4].slots[2]`) -> 1-based `startLine..endLine`. */
+function indexJsonValueLineSpans(rawText: string): Map<string, JsonSpanInfo> {
+  const spans = new Map<string, JsonSpanInfo>();
+  const len = rawText.length;
+  let pos = 0;
+  let line = 1;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const c = rawText.charCodeAt(pos);
+      if (c === 10) { line++; pos++; }
+      else if (c === 32 || c === 9 || c === 13) pos++;
+      else break;
+    }
+  };
+
+  const readString = (): string => {
+    let out = "";
+    pos++; // skip opening "
+    while (pos < len) {
+      const ch = rawText[pos]!;
+      if (ch === "\\") {
+        if (pos + 1 < len) {
+          const nxt = rawText[pos + 1]!;
+          if (nxt === "\n") line++;
+          out += nxt === "n" ? "\n" : nxt === "t" ? "\t" : nxt === "r" ? "\r" : nxt;
+          pos += 2;
+          continue;
+        }
+        pos++;
+        break;
+      }
+      if (ch === "\"") {
+        pos++;
+        break;
+      }
+      if (ch === "\n") line++;
+      out += ch;
+      pos++;
+    }
+    return out;
+  };
+
+  const formatKeyPath = (base: string, key: string): string => {
+    const simple = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key);
+    if (!base) return simple ? key : `[${JSON.stringify(key)}]`;
+    return simple ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
+  };
+
+  const parseValue = (path: string, depth: number): void => {
+    if (depth > 32) return;
+    skipWs();
+    if (pos >= len) return;
+    const startLine = line;
+    const ch = rawText[pos]!;
+    if (ch === "{") {
+      pos++;
+      skipWs();
+      if (pos < len && rawText[pos] === "}") {
+        pos++;
+        if (path) spans.set(path, { startLine, endLine: line });
+        return;
+      }
+      while (pos < len) {
+        skipWs();
+        if (pos >= len || rawText[pos] !== "\"") break;
+        const key = readString();
+        skipWs();
+        if (pos < len && rawText[pos] === ":") pos++;
+        const childPath = formatKeyPath(path, key);
+        parseValue(childPath, depth + 1);
+        skipWs();
+        if (pos < len && rawText[pos] === ",") { pos++; continue; }
+        if (pos < len && rawText[pos] === "}") { pos++; break; }
+        break;
+      }
+      if (path) spans.set(path, { startLine, endLine: line });
+    } else if (ch === "[") {
+      pos++;
+      skipWs();
+      if (pos < len && rawText[pos] === "]") {
+        pos++;
+        if (path) spans.set(path, { startLine, endLine: line });
+        return;
+      }
+      let idx = 0;
+      while (pos < len) {
+        skipWs();
+        const childPath = `${path}[${idx}]`;
+        parseValue(childPath, depth + 1);
+        idx++;
+        skipWs();
+        if (pos < len && rawText[pos] === ",") { pos++; continue; }
+        if (pos < len && rawText[pos] === "]") { pos++; break; }
+        break;
+      }
+      if (path) spans.set(path, { startLine, endLine: line });
+    } else if (ch === "\"") {
+      readString();
+      if (path) spans.set(path, { startLine, endLine: line });
+    } else {
+      while (pos < len) {
+        const c = rawText.charCodeAt(pos);
+        if (c === 44 || c === 93 || c === 125 || c === 32 || c === 9 || c === 10 || c === 13) break;
+        pos++;
+      }
+      if (path) spans.set(path, { startLine, endLine: line });
+    }
+  };
+
+  try {
+    parseValue("", 0);
+  } catch {}
+  return spans;
+}
+
+function compactJsonRecordPreview(record: unknown, maxChars = 280): string {
+  try {
+    const raw = JSON.stringify(record);
+    if (!raw) return "";
+    if (raw.length <= maxChars) return raw;
+    if (record && typeof record === "object" && !Array.isArray(record)) {
+      const entries = Object.entries(record as Record<string, unknown>);
+      const parts: string[] = [];
+      let budget = maxChars - 12;
+      for (const [k, v] of entries) {
+        let vStr = JSON.stringify(v);
+        if (vStr && vStr.length > 70) vStr = `${vStr.slice(0, 67)}…`;
+        const piece = `${JSON.stringify(k)}:${vStr}`;
+        if (parts.length > 0 && budget - piece.length - 1 < 0) {
+          parts.push(`…(+${entries.length - parts.length} keys)`);
+          break;
+        }
+        parts.push(piece);
+        budget -= piece.length + 1;
+      }
+      return `{${parts.join(",")}}`;
+    }
+    return `${raw.slice(0, maxChars - 1)}…`;
+  } catch {
+    return String(record).slice(0, maxChars);
+  }
+}
+
+function buildHeterogeneousJsonSearchResult(params: {
+  filePart: string;
+  canonicalPath: string;
+  rawText: string;
+  fileBytes: number;
+  isJsonl: boolean;
+  value: unknown;
+  queryExpr: string;
+  redactSecrets?: boolean;
+}): AntiBlobResolution {
+  const { filePart, canonicalPath, rawText, fileBytes, isJsonl, value, queryExpr, redactSecrets } = params;
+  const snap = snapshots.record(canonicalPath, rawText);
+  const hash = snap.tag;
+  const fileDigest = snap.digest;
+
+  let matcher: (text: string) => boolean;
+  const regexLiteral = /^\/(.+)\/([dgimsuvy]*)$/.exec(queryExpr);
+  if (regexLiteral?.[1]) {
+    try {
+      const flags = regexLiteral[2] ? regexLiteral[2].replace(/[gy]/g, "") : "i";
+      const re = new RegExp(regexLiteral[1], flags);
+      matcher = (text: string) => re.test(text);
+    } catch {
+      const low = queryExpr.toLowerCase();
+      matcher = (text: string) => text.toLowerCase().includes(low);
+    }
+  } else {
+    const low = queryExpr.toLowerCase();
+    matcher = (text: string) => text.toLowerCase().includes(low);
+  }
+
+  const spans = isJsonl ? new Map<string, JsonSpanInfo>() : indexJsonValueLineSpans(rawText);
+  const formatKeyPath = (base: string, key: string): string => {
+    const simple = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key);
+    if (!base) return simple ? key : `[${JSON.stringify(key)}]`;
+    return simple ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
+  };
+
+  interface JsonSearchHit {
+    jsonPath: string;
+    startLine: number;
+    endLine: number;
+    matchedFields: string[];
+    record: unknown;
+  }
+  const hitsByRecordPath = new Map<string, JsonSearchHit>();
+  const MAX_HITS = 25;
+
+  const recordHit = (recordPath: string, recordVal: unknown, fieldPath: string, jsonlRowIdx?: number) => {
+    const existing = hitsByRecordPath.get(recordPath);
+    if (existing) {
+      if (fieldPath && !existing.matchedFields.includes(fieldPath) && existing.matchedFields.length < 6) {
+        existing.matchedFields.push(fieldPath);
+      }
+      return;
+    }
+    if (hitsByRecordPath.size >= MAX_HITS) return;
+    const span = isJsonl && typeof jsonlRowIdx === "number"
+      ? { startLine: jsonlRowIdx + 1, endLine: jsonlRowIdx + 1 }
+      : (spans.get(recordPath) ?? spans.get(fieldPath) ?? { startLine: 1, endLine: 1 });
+    hitsByRecordPath.set(recordPath, {
+      jsonPath: recordPath || "$",
+      startLine: span.startLine,
+      endLine: span.endLine,
+      matchedFields: fieldPath ? [fieldPath] : [],
+      record: recordVal,
+    });
+  };
+
+  const walk = (
+    node: unknown,
+    path: string,
+    enclosingObjPath: string,
+    enclosingObj: unknown,
+    depth: number,
+    jsonlRowIdx?: number,
+  ) => {
+    if (depth > 24 || hitsByRecordPath.size >= MAX_HITS * 2) return;
+    if (node === null || node === undefined) return;
+    if (typeof node === "string" || typeof node === "number" || typeof node === "boolean") {
+      if (matcher(String(node))) {
+        const recPath = enclosingObjPath || path;
+        const recVal = enclosingObj !== undefined ? enclosingObj : node;
+        const relField = enclosingObjPath && path.startsWith(`${enclosingObjPath}.`)
+          ? path.slice(enclosingObjPath.length + 1)
+          : path;
+        recordHit(recPath, recVal, relField, jsonlRowIdx);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        const item = node[i];
+        const childPath = `${path}[${i}]`;
+        const rowIdx = isJsonl && depth === 0 ? i : jsonlRowIdx;
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          walk(item, childPath, childPath, item, depth + 1, rowIdx);
+        } else {
+          walk(item, childPath, enclosingObjPath, enclosingObj, depth + 1, rowIdx);
+        }
+      }
+      return;
+    }
+    if (typeof node === "object") {
+      const entries = Object.entries(node as Record<string, unknown>);
+      const nextEncPath = path || enclosingObjPath;
+      const nextEncObj = path ? node : enclosingObj;
+      for (const [k, v] of entries) {
+        const childPath = formatKeyPath(path, k);
+        if (matcher(k)) {
+          recordHit(nextEncPath || childPath, nextEncObj ?? node, k, jsonlRowIdx);
+        }
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          walk(v, childPath, childPath, v, depth + 1, jsonlRowIdx);
+        } else {
+          walk(v, childPath, nextEncPath, nextEncObj, depth + 1, jsonlRowIdx);
+        }
+      }
+    }
+  };
+
+  walk(value, isJsonl ? "rows" : "", "", undefined, 0);
+  const matches = [...hitsByRecordPath.values()];
+  const kindLabel = isJsonl ? "JSONL" : "JSON";
+  const headerPath = hash ? `${filePart}#${hash}` : filePart;
+  const lines: string[] = [
+    `[${headerPath} · ${formatBytesCompact(fileBytes)} ${kindLabel} · ::?${queryExpr} · ${matches.length} match${matches.length === 1 ? "" : "es"}]`,
+  ];
+  if (matches.length === 0) {
+    lines.push(`No JSON keys or values matched ${JSON.stringify(queryExpr)}.`);
+  } else {
+    const shown = matches.slice(0, 15);
+    for (let i = 0; i < shown.length; i++) {
+      const m = shown[i]!;
+      const lineTag = m.endLine > m.startLine ? `L${m.startLine}..L${m.endLine}` : `L${m.startLine}`;
+      const fieldsTag = m.matchedFields.length > 0 ? ` [matched: ${m.matchedFields.slice(0, 3).join(", ")}]` : "";
+      lines.push(`${i + 1}. ${m.jsonPath} (${lineTag})${fieldsTag}`);
+      lines.push(`   ${compactJsonRecordPreview(m.record, 280)}`);
+    }
+    if (matches.length > shown.length) {
+      lines.push(`(+${matches.length - shown.length} more matches; narrow ::?term)`);
+    }
+    lines.push(`Edit/Inspect: read("${filePart}:${shown[0]!.startLine}..${shown[0]!.endLine}") · [${headerPath}] ready for edit`);
+  }
+  let outText = lines.join("\n");
+  if (redactSecrets) outText = redactText(outText);
+  return {
+    kind: "handled",
+    text: outText,
+    displayPath: filePart,
+    canonicalPath,
+    tag: hash,
+    digest: fileDigest,
+    summarized: false,
+    details: {
+      path: filePart,
+      canonicalPath,
+      tag: hash,
+      fileDigest,
+      jsonSearch: {
+        query: queryExpr,
+        totalMatches: matches.length,
+        matches: matches.slice(0, 15).map(m => ({
+          jsonPath: m.jsonPath,
+          startLine: m.startLine,
+          endLine: m.endLine,
+          matchedFields: m.matchedFields,
+          record: m.record,
+        })),
+      },
+    },
+  };
 }
 
 export function registerReadTool(

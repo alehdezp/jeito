@@ -1,7 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 const execFileP = promisify(execFile);
@@ -121,21 +120,19 @@ export async function findSameFileSymbolCallers(
   const relPath = relative(projectRoot, canonicalPath).replace(/\\/g, "/");
   if (relPath && !relPath.startsWith("..") && !isAbsolute(relPath)) {
     try {
-      const dbPath = projectNavigationGraphDbPath(projectRoot);
-      if (existsSync(dbPath)) {
-        const db = new DatabaseSync(dbPath, { readOnly: true });
-        try {
-          const stmt = db.prepare(
-            "SELECT start_line, end_line FROM nodes WHERE file_path = ? AND (qualified_name = ? OR name = ?)",
-          );
-          const rows = stmt.all(relPath, symbol.trim(), leafSym) as Array<{ start_line?: number; end_line?: number }>;
-          for (const row of rows) {
-            const s = Number(row.start_line ?? 0);
-            const e = Math.max(s, Number(row.end_line ?? s));
-            if (s >= 1) defSpans.push([s, e]);
-          }
-        } finally {
-          db.close();
+      const res = await graphQueryWithPiNav<{ spans?: Array<[number, number]> }>({
+        root: projectRoot,
+        op: "file_symbol_spans",
+        extraArgs: { path: relPath, symbol: symbol.trim(), leafSymbol: leafSym },
+        timeoutMs: 300,
+        signal,
+      });
+      if (res?.ready && Array.isArray(res.spans)) {
+        for (const row of res.spans) {
+          if (!Array.isArray(row) || row.length < 2) continue;
+          const s = Number(row[0] ?? 0);
+          const e = Math.max(s, Number(row[1] ?? s));
+          if (s >= 1) defSpans.push([s, e]);
         }
       }
     } catch {}

@@ -40,5 +40,20 @@ export function canonicalMutationPath(path: string): string {
 export function displayPath(cwd: string, absolutePath: string, requested?: string): string {
   if (requested && cleanPath(requested).startsWith("/")) return cleanPath(requested);
   const rel = relative(cwd, absolutePath);
-  return rel && !rel.startsWith("..") && !rel.includes(`..${"/"}`) ? rel || "." : absolutePath;
+  if (rel === "") return ".";
+  if (!rel.startsWith("..") && !rel.includes(`..${"/"}`)) {
+    return rel || ".";
+  }
+  // Canonicalize symlinked macOS/Unix cwd (e.g. `/tmp` -> `/private/tmp`) against canonicalized `absolutePath`
+  try {
+    const canonCwd = realpathSync(cwd);
+    if (canonCwd !== cwd) {
+      const canonRel = relative(canonCwd, absolutePath);
+      if (canonRel === "") return ".";
+      if (!canonRel.startsWith("..") && !canonRel.includes(`..${"/"}`)) {
+        return canonRel || ".";
+      }
+    }
+  } catch {}
+  return absolutePath;
 }

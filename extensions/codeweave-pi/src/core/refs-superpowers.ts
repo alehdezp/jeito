@@ -527,7 +527,8 @@ export async function buildDirTopologyReport(params: {
 
   const toDisp = (repoRel: string): string => {
     const abs = resolve(canonRoot, repoRel);
-    return displayPath(params.cwd, abs) || repoRel;
+    const canonCwd = (() => { try { return canonicalExistingPath(params.cwd); } catch { return resolve(params.cwd); } })();
+    return displayPath(canonCwd, abs) || repoRel;
   };
   const shortInDir = (repoRel: string): string => {
     const prefix = relDir === "." ? "" : `${relDir}/`;
@@ -634,8 +635,16 @@ export async function buildDirTopologyReport(params: {
   const extOutSummary = externalOut.length > 0
     ? `${externalOut.slice(0, 4).map(e => `${e.path}(${e.edges})`).join(", ")}${externalOutTotal > 4 ? ` (+${externalOutTotal - 4} more)` : ""}`
     : "none";
+  const compactCycleNode = (p: string): string => {
+    const parts = p.split("/");
+    return parts.length > 3 ? `…/${parts.slice(-2).join("/")}` : p;
+  };
+  const formatCycle = (c: string[]): string => {
+    const shown = c.slice(0, 5).map(compactCycleNode).join(" ↔ ");
+    return c.length > 5 ? `${shown} (+${c.length - 5} more)` : shown;
+  };
   const cycleSummary = cycles.length > 0
-    ? cycles.slice(0, 3).map(c => c.join(" ↔ ")).join("; ")
+    ? `${cycles.slice(0, 2).map(formatCycle).join("; ")}${cycles.length > 2 ? ` (+${cycles.length - 2} more cycles)` : ""}`
     : "none";
   lines.push("External Boundary & Cycles:");
   lines.push(`  - External importers (${externalInTotal}): ${extInSummary}`);
@@ -692,12 +701,14 @@ export interface FusionSeedResolved {
   endLine?: number;
   colocalized?: boolean;
   disjoint?: boolean;
+  unindexed?: boolean;
   note?: string;
 }
 
 export interface FusionBridgeJunction {
   path: string;
   canonicalPath?: string;
+  repoRel?: string;
   hash?: string;
   line: number;
   coverage: number;
@@ -705,7 +716,7 @@ export interface FusionBridgeJunction {
   inDegree: number;
   idfScore: number;
   wires: string[];
-  details: Array<{ seed: string; seedLabel: string; hops: number; via: string; line?: number; kind?: string; symbol?: string }>;
+  details: Array<{ seed: string; seedLabel: string; hops: number; via: string; sourceFile?: string; targetFile?: string; line?: number; kind?: string; symbol?: string }>;
 }
 
 export interface SubgraphFusionResult {
@@ -715,6 +726,7 @@ export interface SubgraphFusionResult {
   directLinks: Array<Record<string, unknown>>;
   bridges: FusionBridgeJunction[];
   disjointSeeds: string[];
+  unindexedSeeds?: string[];
   seen: SeenAuthorityRecord[];
   text: string;
   complete: boolean;
@@ -739,7 +751,8 @@ export async function buildMultiQuerySubgraphFusion(params: {
 }): Promise<SubgraphFusionResult> {
   const started = performance.now();
   const cleanQueries = params.queries.map(q => q.trim()).filter(Boolean).slice(0, 5);
-  const projectRoot = detectProjectRoot(params.cwd).root;
+  const canonCwd = (() => { try { return canonicalExistingPath(params.cwd); } catch { return resolve(params.cwd); } })();
+  const projectRoot = detectProjectRoot(canonCwd).root;
   const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
   const ledger: SessionSeenLedger = getSessionSeenLedger(params.sessionId);
   if (params.branchEntries) ledger.syncBranchCompressMarker(params.branchEntries);
@@ -759,7 +772,7 @@ export async function buildMultiQuerySubgraphFusion(params: {
             id,
             query: q,
             resolved: true,
-            path: res.path ?? displayPath(params.cwd, res.canonicalPath),
+            path: res.path ?? displayPath(canonCwd, res.canonicalPath),
             canonicalPath: res.canonicalPath,
             repoRelPath: repoRel,
             ...(res.symbol ? { symbol: res.symbol } : {}),
@@ -924,17 +937,85 @@ export async function buildMultiQuerySubgraphFusion(params: {
 
   const toDisp = (repoRel: string): string => {
     const abs = resolve(canonRoot, repoRel);
-    return displayPath(params.cwd, abs) || repoRel;
+    return displayPath(canonCwd, abs) || repoRel;
   };
 
-  const directLinks: Array<Record<string, unknown>> = Array.isArray(native?.directLinks) ? native.directLinks : [];
+  const directLinks: Array<Record<string, unknown>> = Array.isArray(native?.directLinks) ? [...native.directLinks] : [];
   const rawBridges: any[] = Array.isArray(native?.bridges) ? native.bridges : [];
+  const unindexedSet = new Set<string>(
+    Array.isArray(native?.unindexedSeeds)
+      ? native.unindexedSeeds.map(String)
+      : (!native || native.ready === false ? validSeeds.map(s => s.id) : []),
+  );
   const disjointSet = new Set<string>(
     Array.isArray(native?.disjointSeeds)
       ? native.disjointSeeds.map(String)
-      : resolvedList.filter(s => !s.resolved || validSeeds.length < 2).map(s => s.id),
+      : resolvedList.filter(s => !s.resolved).map(s => s.id),
   );
+
+  // Live 1-hop AST import fallback if graph.sqlite was unavailable or reported unindexed seeds
+  if (validSeeds.length >= 2 && (!native || native.ready === false || unindexedSet.size > 0)) {
+    const seedByRel = new Map<string, FusionSeedResolved[]>();
+    for (const s of validSeeds) {
+      if (!s.repoRelPath) continue;
+      const list = seedByRel.get(s.repoRelPath) ?? [];
+      list.push(s);
+      seedByRel.set(s.repoRelPath, list);
+    }
+    await Promise.all(
+      validSeeds.map(async s => {
+        if (!s.canonicalPath || !s.repoRelPath) return;
+        try {
+          const impRes = await callPiNav({
+            root: canonRoot,
+            operation: "pi_nav_resolve_imports",
+            args: { path: s.canonicalPath },
+            timeoutMs: 800,
+            signal: params.signal,
+          });
+          const imports = Array.isArray(impRes?.structured?.data?.imports)
+            ? (impRes!.structured!.data!.imports as Array<Record<string, any>>)
+            : [];
+          for (const imp of imports) {
+            if (imp?.kind !== "workspace" || !imp?.resolvedPath) continue;
+            const targetAbs = isAbsolute(String(imp.resolvedPath)) ? String(imp.resolvedPath) : resolve(canonRoot, String(imp.resolvedPath));
+            let targetCanon = targetAbs;
+            try { targetCanon = canonicalExistingPath(targetAbs); } catch {}
+            const targetRel = relative(canonRoot, targetCanon).replace(/\\/g, "/");
+            const matchedTargets = seedByRel.get(targetRel);
+            if (!matchedTargets) continue;
+            for (const other of matchedTargets) {
+              if (other.id === s.id) continue;
+              const dup = directLinks.some(dl =>
+                (dl.from === s.id && dl.to === other.id) || (dl.from === other.id && dl.to === s.id),
+              );
+              if (!dup) {
+                directLinks.push({
+                  from: s.id,
+                  to: other.id,
+                  sourceFile: s.repoRelPath,
+                  targetFile: targetRel,
+                  line: Math.max(1, Number(imp.startLine ?? 1)),
+                  kind: "imports",
+                  symbol: String(imp.specifier ?? ""),
+                });
+              }
+              disjointSet.delete(s.id);
+              disjointSet.delete(other.id);
+              unindexedSet.delete(s.id);
+              unindexedSet.delete(other.id);
+            }
+          }
+        } catch {}
+      }),
+    );
+  }
+
   for (const s of resolvedList) {
+    if (unindexedSet.has(s.id)) {
+      s.unindexed = true;
+      disjointSet.delete(s.id);
+    }
     if (!s.resolved || disjointSet.has(s.id)) s.disjoint = true;
   }
 
@@ -994,6 +1075,7 @@ export async function buildMultiQuerySubgraphFusion(params: {
     return {
       path: toDisp(repoRel),
       ...(canon ? { canonicalPath: canon } : {}),
+      repoRel,
       line: Math.max(1, Number(b.line ?? 1)),
       coverage: Number(b.coverage ?? 0),
       sumHops: Number(b.sumHops ?? 1),
@@ -1038,7 +1120,8 @@ export async function buildMultiQuerySubgraphFusion(params: {
     if (b.canonicalPath) {
       addIslandHit(b.canonicalPath, b.path, b.line, ["CALLER"], 5);
       for (const d of b.details) {
-        if (typeof d.line === "number" && d.line >= 1) {
+        // Only slice `d.line` onto `b.canonicalPath` when the edge actually lives in `b.repoRel`!
+        if (typeof d.line === "number" && d.line >= 1 && d.sourceFile && b.repoRel && d.sourceFile === b.repoRel) {
           addIslandHit(b.canonicalPath, b.path, d.line, ["CALLER"], 4);
         }
       }
@@ -1082,7 +1165,7 @@ export async function buildMultiQuerySubgraphFusion(params: {
     "Seeds:",
   ];
   for (const s of resolvedList) {
-    const dj = s.disjoint ? " [DISJOINT]" : "";
+    const dj = s.unindexed ? " [UNINDEXED]" : s.disjoint ? " [DISJOINT]" : "";
     const coloc = s.colocalized ? " [co-localized]" : "";
     if (s.resolved && s.path) {
       const lineTag = s.symbol && s.line && s.line > 1
@@ -1115,11 +1198,18 @@ export async function buildMultiQuerySubgraphFusion(params: {
       lines.push(`  ★ ${b.path}:${b.line}${hashTag} wires ${b.wires.join("↔")} (idf=${b.idfScore.toFixed(2)}, hops=${b.sumHops}, inDeg=${b.inDegree})`);
     }
   } else if (directLinks.length === 0) {
-    lines.push("Bridge / Intersection Junctions: none within 3 hops (all seeds [DISJOINT])");
+    lines.push(
+      unindexedSet.size > 0
+        ? "Bridge / Intersection Junctions: none resolved yet (some seeds [UNINDEXED] — not proven disjoint)"
+        : "Bridge / Intersection Junctions: none within 3 hops (all seeds [DISJOINT])",
+    );
   }
 
   if (disjointSet.size > 0) {
     lines.push(`[DISJOINT] No static graph link within 3 hops for: ${[...disjointSet].join(", ")}`);
+  }
+  if (unindexedSet.size > 0) {
+    lines.push(`[UNINDEXED] Graph edges not yet indexed for: ${[...unindexedSet].join(", ")} (not claiming disjoint)`);
   }
 
   if (islandBlocks.length > 0) {
@@ -1133,6 +1223,7 @@ export async function buildMultiQuerySubgraphFusion(params: {
     directLinks,
     bridges,
     disjointSeeds: [...disjointSet],
+    ...(unindexedSet.size > 0 ? { unindexedSeeds: [...unindexedSet] } : {}),
     seen,
     text: lines.join("\n"),
     complete: true,
@@ -1195,7 +1286,8 @@ export async function buildConceptClusterReport(params: {
   signal?: AbortSignal;
 }): Promise<ConceptClusterResult> {
   const started = performance.now();
-  const projectRoot = detectProjectRoot(params.cwd).root;
+  const canonCwd = (() => { try { return canonicalExistingPath(params.cwd); } catch { return resolve(params.cwd); } })();
+  const projectRoot = detectProjectRoot(canonCwd).root;
   const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
   const ledger = getSessionSeenLedger(params.sessionId);
   if (params.branchEntries) ledger.syncBranchCompressMarker(params.branchEntries);
@@ -1253,12 +1345,13 @@ export async function buildConceptClusterReport(params: {
 
   const toDisp = (repoRel: string): string => {
     const abs = resolve(canonRoot, repoRel);
-    return displayPath(params.cwd, abs) || repoRel;
+    return displayPath(canonCwd, abs) || repoRel;
   };
 
   const usedSemantic = Boolean(native.usedSemantic);
   const lowConfidence = Boolean(native.lowConfidence);
   const maxCosine = Number(native.maxCosine ?? 0);
+  const maxLexicalHits = Number(native.maxLexicalHits ?? 0);
   const candidateCount = Number(native.candidateCount ?? 0);
   const rawClusters: any[] = Array.isArray(native.clusters) ? native.clusters : [];
   const margin = typeof native.margin === "number" && Number.isFinite(native.margin)
@@ -1291,7 +1384,11 @@ export async function buildConceptClusterReport(params: {
     }),
   }));
 
-  const pinnedHighConfidence = !lowConfidence
+  const queryTokCount = params.query.trim().split(/[^A-Za-z0-9]+/).filter(t => t.length >= 2).length;
+  const minLexReq = queryTokCount >= 2 ? 2 : 1;
+  const hasConfidentSignal = (usedSemantic && maxCosine >= 0.42) || maxLexicalHits >= minLexReq;
+  const effectiveLowConfidence = lowConfidence || !hasConfidentSignal;
+  const pinnedHighConfidence = !effectiveLowConfidence
     && clusters.length === 1
     && margin >= 0.15
     && clusters[0]!.nodes.length > 0;
@@ -1330,7 +1427,7 @@ export async function buildConceptClusterReport(params: {
         priority: idx === 0 ? 5 : 4,
       });
     }
-  } else if (!lowConfidence) {
+  } else if (!effectiveLowConfidence) {
     for (let ci = 0; ci < clusters.length; ci++) {
       for (const node of clusters[ci]!.nodes.slice(0, 3)) {
         if (!node.canonicalPath) continue;
@@ -1382,13 +1479,17 @@ export async function buildConceptClusterReport(params: {
   }
 
   const modeLabel = usedSemantic ? "potion-code-16M-v2 + BM25F + graph" : "BM25F + graph";
-  const confBadge = lowConfidence ? " [low-confidence]" : "";
+  const confBadge = effectiveLowConfidence ? " [low-confidence]" : "";
   const lines: string[] = [
     `[refs: "${params.query}" | concept-cluster · ${modeLabel} · ${candidateCount} candidates${confBadge}]`,
   ];
 
-  if (clusters.length === 0) {
-    lines.push("No connected concept cluster matched this query.");
+  if (clusters.length === 0 || effectiveLowConfidence) {
+    lines.push(
+      effectiveLowConfidence && clusters.length > 0
+        ? `Abstained (low confidence: maxCosine=${maxCosine.toFixed(2)}, lexicalHits=${maxLexicalHits}). Try narrower code identifiers or paths.`
+        : "No connected concept cluster matched this query.",
+    );
   } else {
     clusters.forEach((cl, idx) => {
       const title = clusters.length > 1
@@ -1414,11 +1515,11 @@ export async function buildConceptClusterReport(params: {
   }
 
   return {
-    ok: clusters.length > 0,
+    ok: clusters.length > 0 && !effectiveLowConfidence,
     ready: true,
     query: params.query,
     usedSemantic,
-    lowConfidence,
+    lowConfidence: effectiveLowConfidence,
     margin,
     pinnedHighConfidence,
     maxCosine,

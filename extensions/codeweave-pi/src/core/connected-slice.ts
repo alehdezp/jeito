@@ -764,6 +764,13 @@ export async function buildCompactSymbolConnectedFooter(params: {
     for (const row of [...topTypes, ...topCallers]) {
       if (referenceTokenCount(`[Connected]\n${[...kept, row].join("\n")}`) <= maxTokens) kept.push(row);
     }
+    if ((prodCallerCount ?? 0) >= 3 && symbolHint) {
+      const canonCwd = (() => { try { return canonicalExistingPath(cwd); } catch { return resolve(cwd); } })();
+      const flowHint = `-> Flow: refs("${displayPath(canonCwd, canonicalPath)}::${symbolHint}")`;
+      if (referenceTokenCount(`[Connected]\n${[...kept, flowHint].join("\n")}`) <= maxTokens) {
+        kept.push(flowHint);
+      }
+    }
     const blocks: string[] = [];
     if (kept.length) blocks.push(`[Connected]\n${kept.join("\n")}`);
     if (boundary?.lines.length) blocks.push(boundary.lines.join("\n"));
@@ -1705,6 +1712,37 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
         ...(enclosing ? { enclosingSymbol: enclosing } : {}),
         ...(caller.via ? { via: caller.via } : {}),
       });
+    }
+    // Surface same-file JSX render callsites (`<LocalName ... />`) when a caller binds the target via `React.lazy(...)` / `lazyWithChunkRetry(...)`
+    const lazyWindow = meta.lines
+      .slice(Math.max(0, caller.line - 2), Math.min(meta.lines.length, caller.line + 2))
+      .join("\n");
+    const lazyBindMatch = /\b(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*=\s*(?:React\.)?(?:lazy|lazyWithChunkRetry|dynamic|loadable)\s*\(/.exec(lazyWindow);
+    if (lazyBindMatch?.[1]) {
+      const lazyCompName = lazyBindMatch[1];
+      const jsxRe = new RegExp(`<${escapeRegExp(lazyCompName)}(?=[\\s/>])`);
+      const jsxLines: number[] = [];
+      for (let li = 0; li < meta.lines.length; li++) {
+        const ln = li + 1;
+        if (Math.abs(ln - caller.line) <= 3) continue;
+        if (jsxRe.test(meta.lines[li]!)) {
+          jsxLines.push(ln);
+          if (jsxLines.length >= 2) break;
+        }
+      }
+      for (const jsxLine of jsxLines) {
+        const jsxEnclosing = await resolveEnclosingSymbolAtLine(caller.canon, meta.normalized, meta.lines, jsxLine, request.signal);
+        const jsxSymTag = jsxEnclosing ? ` · in ${jsxEnclosing}` : "";
+        await deliverWindow({
+          kind: "callers",
+          canonicalPath: caller.canon,
+          display: caller.rel,
+          startLine: Math.max(1, jsxLine - 2),
+          endLine: Math.min(meta.lines.length, jsxLine + 3),
+          symbol: jsxEnclosing ?? lazyCompName,
+          heading: `Caller JSX render (${caller.rel}:${jsxLine}${jsxSymTag} · lazy ${lazyCompName})`,
+        });
+      }
     }
   }
   if (callers.length > 0) {

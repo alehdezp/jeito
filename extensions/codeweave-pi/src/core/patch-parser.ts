@@ -88,6 +88,7 @@ interface PendingMatch {
   hasMinusRow?: boolean;
   contextRows?: string[];
   plusOnlyRows?: string[];
+  unifiedEntries?: Array<{ kind: "-" | "+" | " "; text: string }>;
 }
 
 function parsePatchSection(input: string): ParsedPatch {
@@ -125,14 +126,43 @@ function parsePatchSection(input: string): ParsedPatch {
         if (plusRows.length === 0 && resolvedNew.length === 0) {
           throw new Error(`Line ${pendingMatch.hunk.line}: REPLACE MATCH has no -OLD or +NEW changes.`);
         }
-        // Reject omitted `-` footgun: context has a return/throw/raise statement immediately followed by `+` executable lines
-        // OR `+` duplicates a non-trivial anchored context line (which would silently append duplicate/unreachable code!).
-        const ctxSet = new Set(ctxRows.map(r => r.trim()).filter(t => t.length >= 12));
-        const duplicatedAnchor = plusRows.find(r => ctxSet.has(r.trim()));
-        if (duplicatedAnchor) {
-          throw new Error(
-            `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(duplicatedAnchor.trim().slice(0, 60))}, which would duplicate it instead of replacing. Prefix removed lines with '-'.`,
-          );
+        // Reject omitted `-` footgun ONLY when a `+` block verbatim re-emits the immediately adjacent
+        // contiguous context anchor line as a replacement (e.g. sole `' ' return _plan_internal(...)`
+        // immediately followed by `+return _plan_internal(...)`), NEVER when appending a new sibling
+        // block/statement that merely reuses boilerplate lines (`useLayoutEffect`, `userEvent.setup()`, `type="button"`, `expect(...)`).
+        const entries = pendingMatch.unifiedEntries ?? [];
+        for (let ei = 0; ei < entries.length; ei++) {
+          if (entries[ei]!.kind !== "+") continue;
+          let runEnd = ei;
+          while (runEnd + 1 < entries.length && entries[runEnd + 1]!.kind === "+") runEnd++;
+          const nonBlankPlus = entries.slice(ei, runEnd + 1).filter(e => e.text.trim().length > 0);
+          const prevEntry = ei > 0 ? entries[ei - 1] : undefined;
+          const nextEntry = runEnd + 1 < entries.length ? entries[runEnd + 1] : undefined;
+          const firstPlus = entries[ei]!;
+          const lastPlus = entries[runEnd]!;
+          // Immediate verbatim replacement after a contiguous context anchor line (no intervening blank line)
+          if (
+            prevEntry?.kind === " "
+            && prevEntry.text.trim().length >= 12
+            && firstPlus.text.trim() === prevEntry.text.trim()
+            && (ctxRows.length === 1 || nonBlankPlus.length === 1)
+          ) {
+            throw new Error(
+              `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(prevEntry.text.trim().slice(0, 60))}, which would duplicate it instead of replacing. Prefix removed lines with '-'.`,
+            );
+          }
+          // Immediate verbatim replacement before a contiguous context anchor line (single-line insertion)
+          if (
+            nextEntry?.kind === " "
+            && nextEntry.text.trim().length >= 12
+            && lastPlus.text.trim() === nextEntry.text.trim()
+            && nonBlankPlus.length === 1
+          ) {
+            throw new Error(
+              `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(nextEntry.text.trim().slice(0, 60))}, which would duplicate it instead of replacing. Prefix removed lines with '-'.`,
+            );
+          }
+          ei = runEnd;
         }
         const lastCtxLine = ctxRows[ctxRows.length - 1] ?? "";
         if (
@@ -268,6 +298,12 @@ function parsePatchSection(input: string): ParsedPatch {
             }
             if (pushOld) pendingMatch!.oldRows.push("");
             if (pushNew) pendingMatch!.newRows.push("");
+            if (pushOld || pushNew) {
+              (pendingMatch!.unifiedEntries ??= []).push({
+                kind: pushOld && pushNew ? " " : pushNew ? "+" : "-",
+                text: "",
+              });
+            }
           }
           pendingMatch!.deferredUnifiedBlanks = [];
         };
@@ -288,15 +324,19 @@ function parsePatchSection(input: string): ParsedPatch {
         }
         if (raw.startsWith("-")) {
           flushUnifiedBlanks("-");
-          pendingMatch.oldRows.push(raw.slice(1));
+          const bodyText = raw.slice(1);
+          pendingMatch.oldRows.push(bodyText);
+          (pendingMatch.unifiedEntries ??= []).push({ kind: "-", text: bodyText });
           pendingMatch.hasMinusRow = true;
           pendingMatch.lastUnifiedKind = "-";
           continue;
         }
         if (raw.startsWith("+")) {
           flushUnifiedBlanks("+");
-          pendingMatch.newRows.push(raw.slice(1));
-          (pendingMatch.plusOnlyRows ??= []).push(raw.slice(1));
+          const bodyText = raw.slice(1);
+          pendingMatch.newRows.push(bodyText);
+          (pendingMatch.plusOnlyRows ??= []).push(bodyText);
+          (pendingMatch.unifiedEntries ??= []).push({ kind: "+", text: bodyText });
           pendingMatch.lastUnifiedKind = "+";
           continue;
         }
@@ -306,6 +346,7 @@ function parsePatchSection(input: string): ParsedPatch {
           pendingMatch.oldRows.push(contextLine);
           pendingMatch.newRows.push(contextLine);
           (pendingMatch.contextRows ??= []).push(contextLine);
+          (pendingMatch.unifiedEntries ??= []).push({ kind: " ", text: contextLine });
           pendingMatch.lastUnifiedKind = " ";
           continue;
         }

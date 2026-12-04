@@ -3,7 +3,6 @@ import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 const execFileP = promisify(execFile);
@@ -13,7 +12,7 @@ import { queryHumanWhyArcs } from "../core/human-why-arcs.ts";
 import { isTestLikePath } from "../core/edges-footer.ts";
 import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext } from "../core/doc-code-index.ts";
 import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
-import { callPiNav } from "../core/pi-nav-native.ts";
+import { callPiNav, graphQueryWithPiNav } from "../core/pi-nav-native.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { S } from "../core/schema.ts";
 import {
@@ -49,9 +48,12 @@ import { buildCausalNeighborhood, type CausalNeighborhoodResult } from "../core/
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import {
   buildClueSpineTrace,
+  buildImplicitContractTrace,
   buildValueTrace,
   findLocalBindingOwnerFile,
   isTopLevelStructuralSymbol,
+  parseImplicitContractQuery,
+  type ImplicitContractSpec,
   type SpineTraceResult,
 } from "../core/spine-trace.ts";
 import {
@@ -151,57 +153,39 @@ function levenshteinSmall(a: string, b: string): number {
   return prev[n]!;
 }
 
-function findFuzzySymbolDidYouMean(
+async function findFuzzySymbolDidYouMean(
   query: string,
   projectRoot: string,
   canonicalCwd: string,
-): Array<{ path: string; line: number; symbol: string; preview: string }> {
+  signal?: AbortSignal,
+): Promise<Array<{ path: string; line: number; symbol: string; preview: string }>> {
   const clean = query.trim();
   if (!clean || clean.length < 3 || /\s/.test(clean)) return [];
-  const qLow = clean.toLowerCase();
   const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
-  const dbPath = projectNavigationGraphDbPath(canonRoot);
-  if (!existsSync(dbPath)) return [];
-  let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    const prefix = clean.slice(0, Math.min(4, clean.length));
-    const rows = db.prepare(
-      "SELECT file_path, name, qualified_name, signature, start_line, is_exported FROM nodes WHERE kind != 'file' AND (name LIKE ? OR qualified_name LIKE ? OR LOWER(name) LIKE ?) LIMIT 400",
-    ).all(`${prefix}%`, `%${prefix}%`, `%${qLow.slice(0, 4)}%`) as Array<{
-      file_path: string; name: string; qualified_name: string; signature: string; start_line: number; is_exported: number;
-    }>;
-    const scored: Array<{ path: string; line: number; symbol: string; preview: string; dist: number; exp: number }> = [];
-    const seen = new Set<string>();
-    for (const r of rows) {
-      const name = String(r.name ?? "");
-      const qname = String(r.qualified_name ?? name);
-      const d1 = levenshteinSmall(qLow, name.toLowerCase());
-      const d2 = levenshteinSmall(qLow, qname.toLowerCase());
-      const dist = Math.min(d1, d2);
-      const isPrefix = name.toLowerCase().startsWith(qLow) || qLow.startsWith(name.toLowerCase());
-      if (dist > 2 && !isPrefix) continue;
-      const abs = resolve(canonRoot, String(r.file_path ?? ""));
+    const res = await graphQueryWithPiNav<{ items?: Array<{ path?: string; line?: number; symbol?: string; preview?: string }> }>({
+      root: canonRoot,
+      op: "did_you_mean",
+      query: clean,
+      limit: 5,
+      timeoutMs: 800,
+      signal,
+    });
+    if (!res?.ready || !Array.isArray(res.items)) return [];
+    return res.items.slice(0, 5).map(item => {
+      const rawPath = String(item.path ?? "");
+      const abs = resolve(canonRoot, rawPath);
       const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
-      const disp = rel && !rel.startsWith("..") ? rel : String(r.file_path ?? "");
-      const key = `${disp}::${qname}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      scored.push({
+      const disp = rel && !rel.startsWith("..") ? rel : rawPath;
+      return {
         path: disp,
-        line: Math.max(1, Number(r.start_line ?? 1)),
-        symbol: qname,
-        preview: String(r.signature ?? "").trim(),
-        dist: isPrefix ? Math.min(dist, 1) : dist,
-        exp: Number(r.is_exported ?? 0),
-      });
-    }
-    scored.sort((a, b) => a.dist - b.dist || b.exp - a.exp || a.path.localeCompare(b.path));
-    return scored.slice(0, 5).map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview }));
+        line: Math.max(1, Number(item.line ?? 1)),
+        symbol: String(item.symbol ?? ""),
+        preview: String(item.preview ?? "").trim(),
+      };
+    }).filter(item => item.path && item.symbol);
   } catch {
     return [];
-  } finally {
-    try { db?.close(); } catch {}
   }
 }
 
@@ -257,6 +241,7 @@ interface ResolvedRefsTarget {
   didYouMean?: Array<{ path: string; line: number; symbol: string; preview: string }>;
   notFound?: boolean;
   clueSpineQuery?: string;
+  implicitContract?: ImplicitContractSpec;
   valueTrace?: {
     canonicalPath: string;
     displayPath: string;
@@ -372,6 +357,11 @@ async function resolveBareOrFuzzyRefsTarget(
   }
   if (pathExistsInWorkspace(trimmed, cwd)) {
     return { resolved: trimmed };
+  }
+  // Case 0a: Implicit query-param / browser-global / storage contract (`?option=`, `useQueryState('option')`, `history.replaceState`)
+  const implicitContract = parseImplicitContractQuery(trimmed);
+  if (implicitContract && rawView === "default") {
+    return { resolved: trimmed, implicitContract };
   }
   // Case 0: Multi-word clue / error message / feature phrase -> Clue -> Execution Spine
   if (/\s/.test(trimmed) && !trimmed.includes("::")) {
@@ -536,7 +526,9 @@ async function resolveBareOrFuzzyRefsTarget(
           ? res.structured.data.matches
           : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
       }
-      const strongDeclRe = new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|def|fn|struct|trait|func)\\s+${escaped}\\b`);
+      const strongDeclRe = new RegExp(
+        `\\b(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|def|fn|struct|trait|func)\\s+${escaped}\\b|\\bexport\\s+(?:default\\s+)?const\\s+${escaped}\\b[^=]*=\\s*(?:(?:async\\s*)?(?:<[^>]*>\\s*)?\\(|(?:async\\s+)?[A-Za-z_$][A-Za-z0-9_$]*\\s*=>|(?:async\\s+)?function\\b|(?:React\\.)?(?:memo|forwardRef)\\b)`,
+      );
       const exportedDeclRe = new RegExp(`\\bexport\\s+(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|const|let|var)\\s+${escaped}\\b`);
       const byFile = new Map<string, { path: string; line: number; symbol: string; preview: string; score: number }>();
       for (const m of rawMatches as any[]) {
@@ -671,7 +663,7 @@ async function resolveBareOrFuzzyRefsTarget(
         return { resolved: trimmed, ambiguous: stemMatch.ambiguous };
       }
     } catch {}
-    const didYouMean = findFuzzySymbolDidYouMean(trimmed, projectRoot, canonicalCwd);
+    const didYouMean = await findFuzzySymbolDidYouMean(trimmed, projectRoot, canonicalCwd, signal);
     return { resolved: trimmed, notFound: true, ...(didYouMean.length > 0 ? { didYouMean } : {}) };
   }
 
@@ -948,6 +940,33 @@ export function registerRefsTool(
       const target = resolvedTargetInfo.resolved;
       const targetResolveNote = resolvedTargetInfo.note;
 
+      // Implicit Query-Param / Browser-Global Contract Trace (`?option=`, `useQueryState('option')`, `history.replaceState`)
+      if (resolvedTargetInfo.implicitContract && rawView === "default" && !rawParams?.bridgeTo && !rawParams?.to && !rawParams?.cycles) {
+        const sessionId = resolveSeenSessionId(ctx);
+        const branchEntries = ctx?.sessionManager?.getBranch?.();
+        const contractRes = await buildImplicitContractTrace({
+          contract: resolvedTargetInfo.implicitContract,
+          cwd,
+          limit,
+          sessionId,
+          branchEntries,
+          signal,
+        });
+        const structuredContent = {
+          ok: contractRes.ok,
+          status: contractRes.ok ? ("success" as const) : ("warning" as const),
+          target: rawTarget,
+          implicitContract: contractRes,
+          complete: contractRes.complete,
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: contractRes.text }],
+          details: { target: rawTarget, mode: "implicit_contract", complete: contractRes.complete, ...(contractRes.seen.length > 0 ? { seen: contractRes.seen } : {}) },
+          structuredContent,
+        };
+      }
+
       // Clue -> Execution Spine for multi-word clues / error messages / feature phrases
       // Wave 3A Superpower #3: Plain-English Concept -> Connected Cluster Pinning (`potion-code-16M-v2` + BM25F + graph)
       if (resolvedTargetInfo.clueSpineQuery && rawView === "default" && !rawParams?.bridgeTo && !rawParams?.to && !rawParams?.cycles) {
@@ -976,7 +995,15 @@ export function registerRefsTool(
           }).catch(() => undefined),
         ]);
         const spineHasExactPhrase = spine.ok && /exact phrase/i.test(spine.flowHeader);
-        if (conceptRes && conceptRes.ready && conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase))) {
+        const useConcept = Boolean(
+          conceptRes
+          && conceptRes.ready
+          && (
+            (conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase)))
+            || (!spine.ok && conceptRes.lowConfidence)
+          ),
+        );
+        if (useConcept && conceptRes) {
           const structuredContent = {
             ok: conceptRes.ok,
             status: conceptRes.lowConfidence ? ("warning" as const) : ("success" as const),

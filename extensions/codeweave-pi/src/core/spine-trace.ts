@@ -659,8 +659,15 @@ export async function buildClueSpineTrace(request: {
   }
   const byFile = new Map<string, FileCandidate>();
 
+  const isImportOrReexportLine = (lineText: string): boolean => {
+    const t = lineText.trim();
+    if (!t) return false;
+    return /^(?:import\b|export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from\b|from\s+\S+\s+import\b|use\s+[A-Za-z0-9_:]+\s*;)/.test(t);
+  };
+
   const addCandidateHit = (absPath: string, line: number, text: string, weight: number, symbolHint?: string) => {
     if (!CODE_SOURCE_EXT_RE.test(absPath)) return;
+    const effectiveWeight = isImportOrReexportLine(text) ? Math.max(0.5, weight * 0.15) : weight;
     let canon = absPath;
     try { canon = canonicalExistingPath(absPath); } catch {}
     const rel = displayPath(cwd, canon);
@@ -677,13 +684,13 @@ export async function buildClueSpineTrace(request: {
       byFile.set(canon, cand);
     }
     if (!cand.hitLines.some(h => h.line === line)) {
-      cand.hitLines.push({ line, text, weight });
+      cand.hitLines.push({ line, text, weight: effectiveWeight });
       // Diminishing returns for additional hits in the same file so 5 test assertions never beat 1 prod owner!
-      if (weight > cand.peakWeight) {
-        cand.score += (weight - cand.peakWeight) + (cand.hitLines.length > 1 ? 3 : 0);
-        cand.peakWeight = weight;
+      if (effectiveWeight > cand.peakWeight) {
+        cand.score += (effectiveWeight - cand.peakWeight) + (cand.hitLines.length > 1 ? 3 : 0);
+        cand.peakWeight = effectiveWeight;
       } else if (cand.hitLines.length <= 4) {
-        cand.score += 3;
+        cand.score += isImportOrReexportLine(text) ? 0.45 : 3;
       }
     }
     if (symbolHint && !cand.symbolHint) cand.symbolHint = symbolHint;
@@ -755,14 +762,19 @@ export async function buildClueSpineTrace(request: {
       if (tset.size < Math.min(2, probeTokens.length)) continue;
       const buf = fileHitBuffer.get(canon) ?? [];
       // Pick lines that match the most tokens or sit closest to other matched tokens
+      // Penalize import/reexport lines (0.15x) so logic bodies always beat top-of-file imports.
       const scoredLines = buf
         .map(b => {
           const low = b.text.toLowerCase();
           const lineTokCount = tokens.filter(t => low.includes(t)).length;
-          return { ...b, weight: tset.size * 5 + lineTokCount * 4 + pathBonus };
+          const base = tset.size * 5 + lineTokCount * 4 + pathBonus;
+          const weight = isImportOrReexportLine(b.text) ? Math.max(0.5, base * 0.15) : base;
+          return { ...b, weight };
         })
         .sort((a, b) => b.weight - a.weight || a.line - b.line);
-      for (const sl of scoredLines.slice(0, 4)) {
+      const nonImportLines = scoredLines.filter(sl => !isImportOrReexportLine(sl.text));
+      const pickedLines = nonImportLines.length > 0 ? nonImportLines.slice(0, 5) : scoredLines.slice(0, 4);
+      for (const sl of pickedLines) {
         addCandidateHit(canon, sl.line, sl.text, sl.weight);
       }
     }
@@ -810,7 +822,49 @@ export async function buildClueSpineTrace(request: {
     signal: request.signal,
   }).catch(() => undefined);
 
-  const primaryHitLine = primary.hitLines.sort((a, b) => b.weight - a.weight || a.line - b.line)[0]!.line;
+  // Scan `meta.lines` for logic-body lines matching query tokens whenever ripgrep only captured imports
+  // or to enrich multi-point state/handler logic islands (e.g. `showEliminated`, `eliminatedSlots`, `onEliminateOption`).
+  const stemTokens = tokens.map(t => t.replace(/(?:ed|ing|es|s)$/, "")).filter(t => t.length >= 3);
+  const bodyLogicHits: Array<{ line: number; text: string; score: number }> = [];
+  for (let li = 0; li < meta.lines.length; li++) {
+    const lineText = meta.lines[li]!;
+    const trimmedLine = lineText.trim();
+    if (!trimmedLine || isImportOrReexportLine(lineText)) continue;
+    if (/^(?:\/\/|\/\*|\*|#)/.test(trimmedLine)) continue;
+    const low = trimmedLine.toLowerCase();
+    let score = 0;
+    let distinct = 0;
+    for (let ti = 0; ti < tokens.length; ti++) {
+      const tok = tokens[ti]!;
+      const stem = stemTokens[ti];
+      if (low.includes(tok)) {
+        score += tok.length >= 6 ? 6 : 4;
+        distinct++;
+      } else if (stem && stem.length >= 4 && low.includes(stem)) {
+        score += 3;
+        distinct++;
+      }
+    }
+    if (distinct === 0) continue;
+    if (/\b(?:useState|useMemo|useCallback|useEffect|useLayoutEffect|const\s+\[|function\s+|=>|on[A-Z]\w*)\b/.test(trimmedLine)) {
+      score += 4;
+    }
+    if (distinct >= 2) score += 6;
+    bodyLogicHits.push({ line: li + 1, text: trimmedLine, score });
+  }
+  bodyLogicHits.sort((a, b) => b.score - a.score || a.line - b.line);
+  for (const bh of bodyLogicHits.slice(0, 6)) {
+    if (!primary.hitLines.some(h => h.line === bh.line)) {
+      primary.hitLines.push({ line: bh.line, text: bh.text, weight: bh.score + 10 });
+    }
+  }
+
+  primary.hitLines.sort((a, b) => {
+    const aImp = isImportOrReexportLine(a.text) ? 1 : 0;
+    const bImp = isImportOrReexportLine(b.text) ? 1 : 0;
+    return aImp - bImp || b.weight - a.weight || a.line - b.line;
+  });
+  const primaryHitLine = primary.hitLines[0]!.line;
   const anchorBlock = findEnclosingBlock(structural?.blocks ?? [], meta.lines, primaryHitLine);
   const symName = anchorBlock?.name ?? primary.symbolHint;
   const symStart = anchorBlock?.start ?? Math.max(1, primaryHitLine - 15);
@@ -841,7 +895,11 @@ export async function buildClueSpineTrace(request: {
     }
   });
 
-  const clueLineSet = new Set(primary.hitLines.filter(h => h.line >= symStart && h.line <= symEnd).map(h => h.line));
+  const nonImpClues = primary.hitLines.filter(h => !isImportOrReexportLine(h.text) && h.line >= symStart && h.line <= symEnd);
+  const cluePool = nonImpClues.length > 0
+    ? nonImpClues
+    : primary.hitLines.filter(h => h.line >= symStart && h.line <= symEnd);
+  const clueLineSet = new Set(cluePool.slice(0, 5).map(h => h.line));
   if (clueLineSet.size === 0) clueLineSet.add(primaryHitLine);
 
   const milestones = extractIntraFunctionMilestones({
@@ -938,7 +996,17 @@ export async function buildClueSpineTrace(request: {
   if (otherMatches.length > 0) {
     outLines.push(
       "",
-      `Related clue hits: ${otherMatches.map(f => `${f.relPath}:${f.hitLines[0]?.line ?? 1}`).join(" · ")}`,
+      "Related clue hits:",
+      ...otherMatches.map(f => {
+        const bestHit = [...f.hitLines].sort((a, b) => {
+          const aImp = isImportOrReexportLine(a.text) ? 1 : 0;
+          const bImp = isImportOrReexportLine(b.text) ? 1 : 0;
+          return aImp - bImp || b.weight - a.weight || a.line - b.line;
+        })[0];
+        const ln = bestHit?.line ?? 1;
+        const snip = (bestHit?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
+        return `  - ${f.relPath}:${ln}${snip ? ` — ${snip}` : ""}`;
+      }),
     );
   }
   outLines.push(
@@ -1322,6 +1390,23 @@ export function analyzeJsTsValueAst(params: {
     const early = inspectOwnerByName(params.ownerName);
     if (early) return early;
   } else {
+    // Module-level exported arrow / React.memo / forwardRef components are callable symbols, NOT local value-trace variables!
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        const hasExport = Boolean(stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword));
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === params.varName && decl.initializer) {
+            const u = unwrapExpr(ts, decl.initializer);
+            const isHocComponent = ts.isCallExpression(u)
+              && /(?:^|\.)(?:memo|forwardRef)$/.test(u.expression.getText(sf).trim());
+            if (hasExport && (ts.isArrowFunction(u) || ts.isFunctionExpression(u) || isHocComponent)) {
+              const sp = spanOfNode(sf, stmt);
+              return { found: true, isCallableMethod: true, ownerName: params.varName, ownerStart: sp.start, ownerEnd: sp.end, declLine: sp.start, hits: [] };
+            }
+          }
+        }
+      }
+    }
     // Search all top-level functions / components first
     for (const stmt of sf.statements) {
       if (ts.isFunctionDeclaration(stmt) && stmt.name) {
@@ -1841,6 +1926,16 @@ export async function isTopLevelStructuralSymbol(canonicalPath: string, symbolNa
   const esc = escapeRe(symbolName);
   const fnDeclRe = new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:def|fn|func(?:\\s*\\([^)]*\\))?|function\\*?|class|struct|trait|enum|interface|type)\\s+${esc}\\b`, "m");
   if (fnDeclRe.test(meta.normalized)) return true;
+  // Recognize top-level exported arrow components, `React.memo(...)`, and `forwardRef(...)` `const` declarations
+  // (e.g. `export const SavedGuides = ({ active }) => ...`, `export const SavedGuides = React.memo(...)`).
+  const constDeclRe = new RegExp(`^export\\s+(?:default\\s+)?(?:const|let|var)\\s+${esc}\\b[^=]*=\\s*([\\s\\S]{0,220})`, "m");
+  const constMatch = constDeclRe.exec(meta.normalized);
+  if (constMatch?.[1]) {
+    const rhs = constMatch[1];
+    if (/(?:=>|\bfunction\b|(?:React\.)?(?:memo|forwardRef)\s*(?:<[^>]*>)?\s*\()/.test(rhs)) {
+      return true;
+    }
+  }
   const structural = await resolveStructuralBlocks({
     path: canonicalPath,
     text: meta.normalized,
@@ -1854,4 +1949,216 @@ export async function isTopLevelStructuralSymbol(canonicalPath: string, symbolNa
       || i.qualifiedName.endsWith(`.${symbolName}`)
       || i.qualifiedName.endsWith(`::${symbolName}`),
   );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Implicit Query-Param / Storage / Browser-Global Contract Trace
+//    (`refs("?option=")`, `refs("useQueryState('option')")`, `refs("history.replaceState")`)
+// ---------------------------------------------------------------------------
+
+export interface ImplicitContractSpec {
+  kind: "query_param" | "browser_global";
+  raw: string;
+  key: string;
+  label: string;
+}
+
+export interface ImplicitContractTraceResult {
+  ok: boolean;
+  kind: "implicit_contract";
+  contract: ImplicitContractSpec;
+  writers: Array<{ path: string; line: number; preview: string }>;
+  readers: Array<{ path: string; line: number; preview: string }>;
+  seen: SeenAuthorityRecord[];
+  text: string;
+  complete: boolean;
+}
+
+const IMPLICIT_BROWSER_GLOBAL_RE = /^(?:window\.)?(?:history\.(?:replaceState|pushState|back|forward|go)|location\.(?:search|hash|href|pathname|assign|replace)|(?:localStorage|sessionStorage)(?:\.[A-Za-z0-9_$-]+)?|document\.cookie|URLSearchParams|BroadcastChannel)$/i;
+
+export function parseImplicitContractQuery(rawTarget: string): ImplicitContractSpec | undefined {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return undefined;
+  // `?option=` or `?option` or `&option=`
+  const qpShort = /^[?&]([A-Za-z_][A-Za-z0-9_.-]*)=?$/.exec(trimmed);
+  if (qpShort?.[1]) {
+    return {
+      kind: "query_param",
+      raw: trimmed,
+      key: qpShort[1],
+      label: `query-param "${qpShort[1]}"`,
+    };
+  }
+  // `useQueryState('option')`, `useQueryStates('option')`, `searchParams.get('option')`, `URLSearchParams('option')`
+  const qpHook = /^(?:useQueryStates?|searchParams\.(?:get|set|delete|has)|URLSearchParams)\s*\(\s*['"`]([A-Za-z_][A-Za-z0-9_.-]*)['"`]/.exec(trimmed);
+  if (qpHook?.[1]) {
+    return {
+      kind: "query_param",
+      raw: trimmed,
+      key: qpHook[1],
+      label: `query-param "${qpHook[1]}"`,
+    };
+  }
+  if (IMPLICIT_BROWSER_GLOBAL_RE.test(trimmed)) {
+    const cleanKey = trimmed.replace(/^window\./i, "");
+    return {
+      kind: "browser_global",
+      raw: trimmed,
+      key: cleanKey,
+      label: `browser-global "${cleanKey}"`,
+    };
+  }
+  return undefined;
+}
+
+export async function buildImplicitContractTrace(request: {
+  contract: ImplicitContractSpec;
+  cwd: string;
+  limit?: number;
+  sessionId?: string;
+  branchEntries?: readonly any[];
+  signal?: AbortSignal;
+}): Promise<ImplicitContractTraceResult> {
+  const cwd = (() => { try { return canonicalExistingPath(request.cwd); } catch { return resolve(request.cwd); } })();
+  const projectRoot = detectProjectRoot(cwd).root;
+  const ledger: SessionSeenLedger = getSessionSeenLedger(request.sessionId);
+  if (request.branchEntries) ledger.syncBranchCompressMarker(request.branchEntries);
+
+  const { contract } = request;
+  const escKey = escapeRe(contract.key);
+  const searchPattern = contract.kind === "query_param"
+    ? `(?:useQueryStates?|searchParams\\.(?:get|set|delete|has|append)|params\\.(?:get|set|delete|has)|query\\.(?:get|set)|[?&]${escKey}=|['"\`]${escKey}['"\`])`
+    : escapeRe(contract.key);
+
+  const rawHits = await runRgCodeSearch({
+    projectRoot,
+    pattern: contract.kind === "query_param" ? `['"\`]${escKey}['"\`]|[?&]${escKey}=` : searchPattern,
+    fixed: false,
+    ignoreCase: false,
+    maxCountPerFile: 12,
+    signal: request.signal,
+    timeoutMs: 2_000,
+  });
+
+  const qpContextRe = new RegExp(
+    `(?:useQueryStates?|searchParams|URLSearchParams|query|param|href|location|history|replaceState|pushState|router|navigate|link|to=|\\?${escKey}=|&${escKey}=)`,
+    "i",
+  );
+  const writeRe = contract.kind === "query_param"
+    ? /(?:replaceState|pushState|\.set\s*\(|\.delete\s*\(|\.append\s*\(|setSearchParams|navigate\s*\(|href\s*=|[?&][^=]+=)/i
+    : /(?:replaceState|pushState|setItem|removeItem|clear\s*\(|dispatchEvent|postMessage|assign\s*\(|replace\s*\(|document\.cookie\s*=)/i;
+  const readRe = contract.kind === "query_param"
+    ? /(?:useQueryStates?|\.get\s*\(|\.has\s*\(|searchParams|URLSearchParams)/i
+    : /(?:getItem|location\.search|location\.hash|location\.pathname|URLSearchParams|addEventListener|document\.cookie(?!\s*=))/i;
+
+  type ContractHit = { canon: string; rel: string; line: number; text: string; role: "WRITE" | "READ" | "SYNC"; isTest: boolean };
+  const hitsByFile = new Map<string, { rel: string; isTest: boolean; items: ContractHit[] }>();
+
+  for (const h of rawHits) {
+    if (!CODE_SOURCE_EXT_RE.test(h.path)) continue;
+    if (contract.kind === "query_param" && !qpContextRe.test(h.text)) continue;
+    const abs = isAbsolute(h.path) ? h.path : resolve(projectRoot, h.path);
+    let canon = abs;
+    try { canon = canonicalExistingPath(abs); } catch {}
+    const rel = displayPath(cwd, canon);
+    const isTest = isTestLikePath(rel);
+    const isWrite = writeRe.test(h.text);
+    const isRead = readRe.test(h.text);
+    const role: "WRITE" | "READ" | "SYNC" = (isWrite && isRead) || /useQueryStates?\s*\(/.test(h.text)
+      ? "SYNC"
+      : isWrite ? "WRITE" : "READ";
+    let entry = hitsByFile.get(canon);
+    if (!entry) {
+      entry = { rel, isTest, items: [] };
+      hitsByFile.set(canon, entry);
+    }
+    if (!entry.items.some(i => i.line === h.line)) {
+      entry.items.push({ canon, rel, line: h.line, text: h.text.trim(), role, isTest });
+    }
+  }
+
+  const allFiles = [...hitsByFile.entries()].sort((a, b) => {
+    const aTest = a[1].isTest ? 1 : 0;
+    const bTest = b[1].isTest ? 1 : 0;
+    return aTest - bTest || b[1].items.length - a[1].items.length || a[1].rel.localeCompare(b[1].rel);
+  });
+  const prodFiles = allFiles.filter(([, f]) => !f.isTest);
+  const chosenFiles = (prodFiles.length > 0 ? prodFiles : allFiles).slice(0, Math.min(request.limit ?? 8, 8));
+
+  const writers: Array<{ path: string; line: number; preview: string }> = [];
+  const readers: Array<{ path: string; line: number; preview: string }> = [];
+  for (const [, f] of allFiles) {
+    if (prodFiles.length > 0 && f.isTest) continue;
+    for (const item of f.items) {
+      if (item.role === "WRITE" || item.role === "SYNC") {
+        writers.push({ path: item.rel, line: item.line, preview: item.text.slice(0, 100) });
+      }
+      if (item.role === "READ" || item.role === "SYNC") {
+        readers.push({ path: item.rel, line: item.line, preview: item.text.slice(0, 100) });
+      }
+    }
+  }
+
+  const seen: SeenAuthorityRecord[] = [];
+  const islandBlocks: string[] = [];
+  for (const [canon, info] of chosenFiles) {
+    const meta = readNormalizedFile(canon);
+    if (!meta) continue;
+    const traceHits: TraceHit[] = info.items.slice(0, 6).map(item => ({
+      line: item.line,
+      tags: [item.role === "WRITE" ? "WRITE" : item.role === "SYNC" ? "DERIVE" : "CLUE"],
+      contextBefore: 2,
+      contextAfter: 2,
+      priority: item.role === "WRITE" ? 5 : 4,
+    }));
+    const rendered = await renderContiguousIslands({
+      canonicalPath: canon,
+      display: info.rel,
+      normalized: meta.normalized,
+      lines: meta.lines,
+      digest: meta.digest,
+      tag: meta.tag,
+      hits: traceHits,
+      ledger,
+      seen,
+      mergeGap: 3,
+      defaultContext: 2,
+      maxIslands: 4,
+      maxTotalLines: 32,
+      signal: request.signal,
+    });
+    if (rendered.text) islandBlocks.push(rendered.text);
+  }
+
+  const outLines: string[] = [
+    `[refs: ${JSON.stringify(contract.raw)} | implicit-contract (${contract.label}) · ${prodFiles.length} prod file(s) (${writers.length} write/sync, ${readers.length} read/sync)]`,
+  ];
+  if (writers.length > 0) {
+    outLines.push(
+      `Producers / Writers (${writers.length}):`,
+      ...writers.slice(0, 6).map(w => `  - ${w.path}:${w.line} — ${w.preview}`),
+    );
+  }
+  if (readers.length > 0) {
+    outLines.push(
+      `Readers / Consumers (${readers.length}):`,
+      ...readers.slice(0, 6).map(r => `  - ${r.path}:${r.line} — ${r.preview}`),
+    );
+  }
+  if (islandBlocks.length > 0) {
+    outLines.push("", "Edit-Ready Islands:", ...islandBlocks);
+  } else {
+    outLines.push(`No cross-file producers or readers found for ${contract.label}.`);
+  }
+
+  return {
+    ok: allFiles.length > 0,
+    kind: "implicit_contract",
+    contract,
+    writers: writers.slice(0, 20),
+    readers: readers.slice(0, 20),
+    seen,
+    text: outLines.join("\n"),
+    complete: true,
+  };
 }

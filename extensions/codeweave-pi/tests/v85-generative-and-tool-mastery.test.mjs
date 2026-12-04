@@ -280,7 +280,7 @@ test("4. [Repo Pulse] emits once per session+cwd on cold ls/find and reports mis
 
     const pulse = buildRepoPulseCard(wtDir);
     assert.ok(pulse, "buildRepoPulseCard should succeed in git worktree");
-    assert.match(pulse.text, /^\[Repo Pulse · feat\/pulse \(1 dirty\) · pnpm · test: "vitest run" · py: system · AGENTS\.md: yes · worktree node_modules: missing\]$/);
+    assert.match(pulse.text, /^\[Repo Pulse · feat\/pulse \(1 dirty\) · 2 ts · 2L · pnpm · test: "vitest run" · py: system · AGENTS\.md: yes · worktree node_modules: missing\]$/);
 
     // First cold ls emits [Repo Pulse]; subsequent find in same session+cwd does NOT repeat it
     const sessId = "v85-pulse-sess-1";

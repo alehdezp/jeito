@@ -16,7 +16,6 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
 import { HIGH_PRIORITY_CODE_DIRS, LOW_PRIORITY_DIRS, isTestLikePath } from "../core/edges-footer.ts";
 import { enumerateNavigationCorpus } from "../core/navigation-corpus-policy.ts";
 import { createMarkdownFrontmatterExposureState, extractMarkdownFrontmatterRelationships, MARKDOWN_FRONTMATTER_BUDGET, selectMarkdownFrontmatter } from "../core/markdown-frontmatter.ts";
@@ -455,85 +454,56 @@ export function registerGrepTool(
             score: number;
           };
           const scored: ScoredHit[] = [];
-          const dbPath = projectNavigationGraphDbPath(canonicalRoot);
           let usedGraphSqlite = false;
 
-          if (existsSync(dbPath) && (!hasExplicitScope || coversWholeRepo || scopePrefixes.length > 0)) {
-            let db: DatabaseSync | undefined;
+          if (!hasExplicitScope || coversWholeRepo || scopePrefixes.length > 0) {
             try {
-              db = new DatabaseSync(dbPath, { readOnly: true });
-              const rows = (!hasExplicitScope || coversWholeRepo)
-                ? db.prepare("SELECT file_path, kind, name, qualified_name, receiver_type, signature, is_exported, start_line, end_line, authority FROM nodes")
-                    .all()
-                : db.prepare(
-                    `SELECT file_path, kind, name, qualified_name, receiver_type, signature, is_exported, start_line, end_line, authority FROM nodes WHERE ${scopePrefixes.map(() => "(file_path = ? OR file_path LIKE ?)").join(" OR ")}`,
-                  ).all(...scopePrefixes.flatMap(p => [p, `${p}/%`])) as Array<{
-                    file_path: string; kind: string; name: string; qualified_name: string;
-                    receiver_type: string | null; signature: string; is_exported: number;
-                    start_line: number; end_line: number; authority: number;
-                  }>;
-              usedGraphSqlite = true;
-              for (const row of rows as Array<{
-                file_path: string; kind: string; name: string; qualified_name: string;
-                receiver_type: string | null; signature: string; is_exported: number;
-                start_line: number; end_line: number; authority: number;
-              }>) {
-                const fp = String(row.file_path ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
-                const name = String(row.name ?? "");
-                if (!fp || !name || name.startsWith("import ")) continue;
-                if (!matchesScope(fp)) continue;
-                if (globFilter && !globFilter(fp)) continue;
-                const kind = String(row.kind ?? "symbol");
-                const sig = String(row.signature ?? "");
-                const qual = String(row.qualified_name ?? "");
-                const nameLow = name.toLowerCase();
-                const fpLow = fp.toLowerCase();
-                const sigLow = sig.toLowerCase();
-                const qualLow = qual.toLowerCase();
-                const nameToks = new Set(splitIdent(name));
-                const fpToks = new Set(splitIdent(fp));
-
-                let rawScore = 0;
-                let matchedTerms = 0;
-                if (exactIdentifiers.has(nameLow)) rawScore += 28;
-                for (const t of terms) {
-                  let hitTerm = false;
-                  if (nameLow === t) { rawScore += 16; hitTerm = true; }
-                  else if (nameToks.has(t)) { rawScore += 9; hitTerm = true; }
-                  else if (nameLow.includes(t) && t.length >= 4) { rawScore += 4.5; hitTerm = true; }
-                  if (fpToks.has(t)) { rawScore += 5.5; hitTerm = true; }
-                  else if (fpLow.includes(t) && t.length >= 4) { rawScore += 2.5; hitTerm = true; }
-                  if (qualLow.includes(t) && t.length >= 4) { rawScore += 2.0; hitTerm = true; }
-                  if (sigLow.includes(t) && t.length >= 4) { rawScore += 2.0; hitTerm = true; }
-                  if (hitTerm) matchedTerms++;
+              const nativeRanked = await graphQueryWithPiNav<{
+                items?: Array<{
+                  filePath?: string;
+                  kind?: string;
+                  name?: string;
+                  signature?: string;
+                  startLine?: number;
+                  endLine?: number;
+                  score?: number;
+                }>;
+              }>({
+                root: canonicalRoot,
+                op: "ranked_nodes",
+                limit: 120,
+                extraArgs: {
+                  scopePrefixes: (!hasExplicitScope || coversWholeRepo) ? [] : scopePrefixes,
+                  terms,
+                  exactIdentifiers: [...exactIdentifiers],
+                  wantsTestsOrScripts,
+                },
+                timeoutMs: 1_200,
+                signal,
+              });
+              if (nativeRanked?.ready && Array.isArray(nativeRanked.items)) {
+                usedGraphSqlite = true;
+                for (const row of nativeRanked.items) {
+                  const fp = String(row.filePath ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+                  const name = String(row.name ?? "");
+                  if (!fp || !name) continue;
+                  if (!matchesScope(fp)) continue;
+                  if (globFilter && !globFilter(fp)) continue;
+                  scored.push({
+                    filePath: fp,
+                    kind: String(row.kind ?? "symbol"),
+                    name,
+                    signature: String(row.signature ?? ""),
+                    startLine: Math.max(1, Number(row.startLine ?? 1)),
+                    endLine: Math.max(1, Number(row.endLine ?? row.startLine ?? 1)),
+                    score: Number(row.score ?? 0),
+                  });
                 }
-                if (matchedTerms === 0 || rawScore < 4) continue;
-                const coverage = matchedTerms / terms.length;
-                let score = rawScore * (0.45 + 1.55 * Math.pow(coverage, 1.25));
-                if (row.is_exported) score *= 1.18;
-                if (kind === "var" || kind === "symbol") score *= 0.55;
-                else if (kind === "function" || kind === "method" || kind === "class" || kind === "interface" || kind === "struct" || kind === "trait") score *= 1.15;
-                score += Math.min(3, Number(row.authority ?? 0) * 0.5);
-                const segs = fpLow.split("/").slice(0, -1);
-                if (!wantsTestsOrScripts) {
-                  if (isTestLikePath(fp)) score *= 0.35;
-                  else if (segs.some(s => lowPriDirs.has(s))) score *= 0.5;
-                  else if (segs.some(s => HIGH_PRIORITY_CODE_DIRS.has(s))) score *= 1.2;
-                }
-                scored.push({
-                  filePath: fp,
-                  kind,
-                  name,
-                  signature: sig,
-                  startLine: Math.max(1, Number(row.start_line ?? 1)),
-                  endLine: Math.max(1, Number(row.end_line ?? row.start_line ?? 1)),
-                  score,
-                });
+              } else {
+                scheduleBackgroundGraphWarmup(canonicalRoot);
               }
             } catch {
               // Fall through to definitions-first matches fallback below.
-            } finally {
-              try { db?.close(); } catch {}
             }
           } else {
             scheduleBackgroundGraphWarmup(canonicalRoot);
@@ -1465,6 +1435,23 @@ export function registerGrepTool(
                 if (handoffs.length >= 2) break;
               }
             }
+            // Surface a compact 1-line `-> Flow: refs("<symbolOrState>")` pull hint when grep lands on
+            // React/module state hooks or exported hooks/functions/components so agents pull `refs` directly!
+            let flowPullTarget: string | undefined;
+            for (const g of matchGroups) {
+              if (flowPullTarget) break;
+              const gMatches = nativeRecords(g.matches);
+              for (const m of gMatches) {
+                const lineTxt = typeof m.text === "string" ? m.text : "";
+                const stateM = /\b(?:const|let)\s+\[\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*,\s*set[A-Z][a-zA-Z0-9_$]*\s*\]\s*=\s*use(?:State|QueryState)\b/.exec(lineTxt);
+                if (stateM?.[1]) { flowPullTarget = stateM[1]; break; }
+                const expHookM = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function\s+|const\s+)(use[A-Z][A-Za-z0-9_$]*)\b/.exec(lineTxt);
+                if (expHookM?.[1]) { flowPullTarget = expHookM[1]; break; }
+              }
+            }
+            if (flowPullTarget) {
+              handoffs.push(`-> Flow: refs(${JSON.stringify(flowPullTarget)})`);
+            }
             if (handoffs.length > 0) {
               largeFileReadHandoff = `\n${handoffs.join("\n")}`;
             }
@@ -1758,7 +1745,7 @@ export function registerGrepTool(
                   if (effectiveProdCallers >= 3) cueParts.push(`${effectiveProdCallers} callers`);
                   if (implList.length >= 2) cueParts.push(`${implList.length} peers`);
                   if (cueParts.length > 0) {
-                    graphLines.push(`[Graph: ${cueParts.join(", ")} -> refs(${JSON.stringify(`${primaryHubRel}::${authoredPattern}`)})]`);
+                    graphLines.push(`[Graph: ${cueParts.join(", ")} -> Flow: refs(${JSON.stringify(`${primaryHubRel}::${authoredPattern}`)})]`);
                   }
                 }
               }

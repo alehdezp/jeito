@@ -78,11 +78,14 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
           const auto = discoverGitModifiedLspFiles(effectiveCwd);
           if (auto.isGitRepo) {
             if (auto.files.length > 0) {
-              const importers = await discoverDirectWorkspaceImporters(effectiveCwd, auto.files, signal);
+              const { importers, totalImporters } = await discoverDirectWorkspaceImporters(effectiveCwd, auto.files, signal);
               paths = [...auto.files, ...importers];
+              const omittedImporters = Math.max(0, totalImporters - importers.length);
               normalizations.push(
                 importers.length > 0
-                  ? `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s) + ${importers.length} direct 1-hop importer(s)`
+                  ? (omittedImporters > 0
+                      ? `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s) + ${importers.length}/${totalImporters} direct 1-hop importers checked; ${omittedImporters} omitted`
+                      : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s) + ${importers.length} direct 1-hop importer(s)`)
                   : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s)`,
               );
             } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
@@ -337,17 +340,16 @@ async function discoverDirectWorkspaceImporters(
   cwd: string,
   modifiedFiles: string[],
   signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<{ importers: string[]; totalImporters: number }> {
   const tsModified = modifiedFiles.filter((f) => AUTO_LSP_TS_IMPORTER_EXT_RE.test(f));
-  if (tsModified.length === 0) return [];
+  if (tsModified.length === 0) return { importers: [], totalImporters: 0 };
   const seen = new Set<string>();
   for (const f of modifiedFiles) {
     try { seen.add(canonicalExistingPath(f)); } catch {}
     seen.add(resolve(f));
   }
-  const added: string[] = [];
+  const allFound: string[] = [];
   const tryAddCandidate = (rawPath: string, baseDir: string): boolean => {
-    if (added.length >= MAX_AUTO_LSP_DIRECT_IMPORTERS) return true;
     const abs = resolve(baseDir, rawPath);
     if (!AUTO_LSP_TS_IMPORTER_EXT_RE.test(abs)) return false;
     try {
@@ -360,12 +362,12 @@ async function discoverDirectWorkspaceImporters(
     if (seen.has(canon) || seen.has(abs)) return false;
     seen.add(canon);
     seen.add(abs);
-    added.push(abs);
-    return added.length >= MAX_AUTO_LSP_DIRECT_IMPORTERS;
+    allFound.push(abs);
+    return true;
   };
 
   for (const modFile of tsModified) {
-    if (added.length >= MAX_AUTO_LSP_DIRECT_IMPORTERS || signal?.aborted) break;
+    if (signal?.aborted) break;
     let canonMod = modFile;
     try { canonMod = canonicalExistingPath(modFile); } catch {}
     let projectRoot = cwd;
@@ -374,28 +376,28 @@ async function discoverDirectWorkspaceImporters(
     try {
       const fastImporters = findDirectImportersFast(cwd, canonMod, projectRoot, { deadlineMs: 60, maxFiles: 800 });
       for (const rel of fastImporters) {
-        const before = added.length;
-        const full = tryAddCandidate(rel, cwd);
-        if (added.length > before) foundForFile++;
-        if (full) break;
+        if (tryAddCandidate(rel, cwd)) foundForFile++;
       }
     } catch {}
-    if (foundForFile === 0 && added.length < MAX_AUTO_LSP_DIRECT_IMPORTERS && !signal?.aborted) {
+    if (foundForFile === 0 && !signal?.aborted) {
       try {
         const callers = await graphCallers(canonMod, {
           cwd,
-          limit: MAX_AUTO_LSP_DIRECT_IMPORTERS - added.length,
+          limit: 100,
           signal,
         });
         if (callers.ok && Array.isArray(callers.items)) {
           for (const item of callers.items) {
-            if (tryAddCandidate(item.path, cwd)) break;
+            tryAddCandidate(item.path, cwd);
           }
         }
       } catch {}
     }
   }
-  return added;
+  return {
+    importers: allFound.slice(0, MAX_AUTO_LSP_DIRECT_IMPORTERS),
+    totalImporters: allFound.length,
+  };
 }
 
 function discoverGitModifiedLspFiles(cwd: string): { isGitRepo: boolean; files: string[] } {

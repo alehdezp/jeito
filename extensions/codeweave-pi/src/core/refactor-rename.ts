@@ -6,7 +6,8 @@ import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isInsideRoot } from "./doc-code-index.ts";
-import { clearEdgesFooterShown, invalidateEdgesCache } from "./edges-footer.ts";
+import { clearEdgesFooterShown, findDirectImportersFast, invalidateEdgesCache } from "./edges-footer.ts";
+import { graphCallers } from "./graph-primitives.ts";
 import { queryLspRename } from "./lsp-client.ts";
 import { invalidateCorpusCache } from "./navigation-corpus-policy.ts";
 import { canonicalExistingPath } from "./path-resolve.ts";
@@ -149,7 +150,16 @@ const RENAME_SKIP_KEYWORDS = new Set([
 
 function resolveCharacterOnLine(lineText: string, character?: number, symbolName?: string): number {
   if (typeof character === "number" && Number.isFinite(character) && character >= 0) {
-    return Math.trunc(character);
+    const explicit = Math.trunc(character);
+    if (explicit > 0) {
+      return explicit;
+    }
+    // Explicit `character: 0`: if col 0 lands on leading whitespace or a declaration/export keyword
+    // (`export`, `async`, `default`, `function`, `class`, `const`, `let`, etc.), advance cleanly to the real identifier!
+    const tokenAt0 = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(lineText)?.[0];
+    if (tokenAt0 && !RENAME_SKIP_KEYWORDS.has(tokenAt0)) {
+      return 0;
+    }
   }
   if (symbolName && symbolName.trim()) {
     const clean = symbolName.trim();
@@ -264,6 +274,54 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
   if (editsByFile.size === 0) {
     const error = `refactor.renameSymbol: LSP returned an empty WorkspaceEdit for ${params.path}:${params.line}:${character0}.`;
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
+  }
+
+  // Cold tsserver project-load race recovery: when LSP only edited <=1 file while pi-nav / direct
+  // importers show external caller files, preload up to 8 direct importers via didOpen, wait ~250ms
+  // for tsserver project graph readiness, and re-query textDocument/rename once!
+  if (!params.renameProvider && editsByFile.size <= 1) {
+    const identAtCursor = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(targetLines[line0]!.slice(character0))?.[0] || effectiveSymbolName;
+    const relTarget = relative(canonRoot, canonicalTarget).replace(/\\/g, "/");
+    const externalCandidates = new Set<string>();
+    try {
+      const callersRes = identAtCursor && relTarget && !relTarget.startsWith("..")
+        ? await graphCallers(`${relTarget}::${identAtCursor}`, { cwd: canonRoot, limit: 12, signal: params.signal }).catch(() => undefined)
+        : undefined;
+      for (const item of callersRes?.ok ? callersRes.items : []) {
+        const abs = resolve(canonRoot, item.path);
+        let canon = abs;
+        try { if (existsSync(abs)) canon = canonicalExistingPath(abs); } catch {}
+        if (canon !== canonicalTarget && existsSync(canon)) externalCandidates.add(canon);
+        if (externalCandidates.size >= 8) break;
+      }
+      const directImporters = findDirectImportersFast(canonRoot, canonicalTarget, canonRoot, { maxFiles: 12, excludeCanonical: canonicalTarget });
+      for (const raw of directImporters) {
+        if (externalCandidates.size >= 8) break;
+        if (!raw) continue;
+        const abs = resolve(canonRoot, raw);
+        let canon = abs;
+        try { if (existsSync(abs)) canon = canonicalExistingPath(abs); } catch {}
+        if (canon !== canonicalTarget && existsSync(canon)) externalCandidates.add(canon);
+      }
+    } catch {}
+    if (externalCandidates.size > 0) {
+      try {
+        const retryEdit = await queryLspRename(canonicalTarget, line0, character0, newName, {
+          root: canonRoot,
+          timeoutMs: params.timeoutMs ?? 8_000,
+          signal: params.signal,
+          preloadFiles: [...externalCandidates].slice(0, 8),
+          settleMs: 250,
+        });
+        if (retryEdit && typeof retryEdit === "object") {
+          const retryByFile = collectWorkspaceEdits(retryEdit);
+          if (retryByFile.size > editsByFile.size) {
+            editsByFile.clear();
+            for (const [k, v] of retryByFile.entries()) editsByFile.set(k, v);
+          }
+        }
+      } catch {}
+    }
   }
 
   type PreparedRenameFile = {

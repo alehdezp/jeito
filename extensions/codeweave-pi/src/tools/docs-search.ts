@@ -1217,6 +1217,26 @@ function analyzeDocsCorpusAndClosure(params: {
   }
 
   // Bidirectional BFS closure expansion starting from matched items
+  // Require >=2 non-numeric query tokens before single-number matches (e.g. `999`) trigger backlink expansion;
+  // always follow explicit normative supersession/amendment edges (`supersedes`, `superseded_by`, `amends`, `amended_by`).
+  const nonNumericQueryTokens = [...new Set(
+    params.queries
+      .flatMap(q => q.toLowerCase().split(/[^a-z0-9]+/))
+      .filter(tok => tok.length >= 2 && /[a-z]/.test(tok) && !/^\d+$/.test(tok)),
+  )];
+  const nodeSupportsBacklinkExpansion = (node: DocsVaultNode | undefined): boolean => {
+    if (!node || nonNumericQueryTokens.length < 2) return false;
+    const hay = node.text.toLowerCase();
+    let matchedNonNumeric = 0;
+    for (const tok of nonNumericQueryTokens) {
+      if (hay.includes(tok)) {
+        matchedNonNumeric++;
+        if (matchedNonNumeric >= 2) return true;
+      }
+    }
+    return false;
+  };
+
   const existingCwdPaths = new Set<string>(params.matchedItems.map(item => String(item.path ?? "")));
   const startRels: string[] = [];
   for (const item of params.matchedItems) {
@@ -1241,6 +1261,9 @@ function analyzeDocsCorpusAndClosure(params: {
     const parentNode = nodes.get(cur.rel);
     for (const edge of adj.get(cur.rel) ?? []) {
       if (visited.has(edge.targetRel)) continue;
+      if ((edge.edgeKind === "backlink" || edge.edgeKind === "link") && !nodeSupportsBacklinkExpansion(parentNode)) {
+        continue;
+      }
       if (closureItems.length >= MAX_CLOSURE_DOCS) {
         closureCapped = true;
         break;

@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { resolveGitDirFast, resolveProjectProfile, type ProjectProfile } from "./project-profile.ts";
@@ -720,8 +720,120 @@ function compactTestScriptDisplay(root: string, scopeDir: string): string {
       ? "none"
       : resolved.command;
   const clean = raw.replace(/\s+/g, " ").trim();
-  if (!clean) return "none";
+  if (!clean || clean === "none") {
+    // Detect stdlib Python `unittest` (`tests/test_*.py` or root `test_*.py`) when `pytest` is absent
+    const hasPytestConfig = existsSync(join(root, "pytest.ini"))
+      || existsSync(join(root, "conftest.py"))
+      || existsSync(join(root, "tests", "conftest.py"))
+      || (() => {
+        try {
+          const p = join(root, "pyproject.toml");
+          return existsSync(p) && /\[tool\.pytest\b|pytest/i.test(readFileSync(p, "utf8"));
+        } catch {
+          return false;
+        }
+      })();
+    if (!hasPytestConfig) {
+      try {
+        const testsDir = join(root, "tests");
+        if (existsSync(testsDir) && statSync(testsDir).isDirectory()) {
+          const ents = readdirSync(testsDir);
+          if (ents.some(name => /^test_.*\.py$/i.test(name))) {
+            return "python3 -m unittest discover -s tests";
+          }
+        }
+        const rootEnts = readdirSync(root);
+        if (rootEnts.some(name => /^test_.*\.py$/i.test(name))) {
+          return "python3 -m unittest discover";
+        }
+      } catch {}
+    }
+    return "none";
+  }
   return clean.length > 48 ? `${clean.slice(0, 45)}...` : clean;
+}
+
+const PULSE_SKIP_DIRS = new Set([
+  ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".next", ".nuxt", "coverage", ".cache", "vendor",
+]);
+const PULSE_CODE_EXT_LANG: Record<string, string> = {
+  ".py": "py", ".ts": "ts", ".tsx": "tsx", ".js": "js", ".jsx": "jsx", ".mjs": "js", ".cjs": "js",
+  ".rs": "rs", ".go": "go", ".rb": "rb", ".java": "java", ".kt": "kt", ".swift": "swift", ".c": "c", ".cpp": "cpp",
+};
+
+function findNestedAgentsMdFast(root: string): string[] {
+  const found: string[] = [];
+  const scan = (dir: string, relPrefix: string, depth: number) => {
+    if (depth > 2 || found.length >= 3) return;
+    let ents: Dirent[];
+    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    ents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of ents) {
+      if (found.length >= 3) break;
+      if (ent.isDirectory()) {
+        if (PULSE_SKIP_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+        const sub = join(dir, ent.name);
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        if (existsSync(join(sub, "AGENTS.md"))) {
+          found.push(`${rel}/AGENTS.md`);
+        } else if (existsSync(join(sub, "AGENTS.override.md"))) {
+          found.push(`${rel}/AGENTS.override.md`);
+        } else if (depth < 2) {
+          scan(sub, rel, depth + 1);
+        }
+      }
+    }
+  };
+  scan(root, "", 0);
+  return found;
+}
+
+function computeSmallRepoScaleFast(root: string): string | undefined {
+  const MAX_SMALL_FILES = 30;
+  const files: Array<{ abs: string; lang: string }> = [];
+  let exceeded = false;
+  const walk = (dir: string, depth: number) => {
+    if (exceeded || depth > 5) return;
+    let ents: Dirent[];
+    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      if (exceeded) return;
+      if (ent.isDirectory()) {
+        if (PULSE_SKIP_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+        walk(join(dir, ent.name), depth + 1);
+      } else if (ent.isFile()) {
+        const dot = ent.name.lastIndexOf(".");
+        if (dot <= 0) continue;
+        const ext = ent.name.slice(dot).toLowerCase();
+        const lang = PULSE_CODE_EXT_LANG[ext];
+        if (!lang) continue;
+        files.push({ abs: join(dir, ent.name), lang });
+        if (files.length > MAX_SMALL_FILES) { exceeded = true; return; }
+      }
+    }
+  };
+  walk(root, 0);
+  if (exceeded || files.length === 0) return undefined;
+  const byLang = new Map<string, number>();
+  let totalLines = 0;
+  for (const f of files) {
+    byLang.set(f.lang, (byLang.get(f.lang) ?? 0) + 1);
+    try {
+      const st = statSync(f.abs);
+      if (st.size > 200_000) continue;
+      const txt = readFileSync(f.abs, "utf8");
+      if (txt.length === 0) continue;
+      let nl = 0;
+      for (let i = 0; i < txt.length; i++) if (txt.charCodeAt(i) === 10) nl++;
+      totalLines += txt.charCodeAt(txt.length - 1) === 10 ? nl : nl + 1;
+    } catch {}
+  }
+  const langSummary = [...byLang.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 2)
+    .map(([lang, cnt]) => `${cnt} ${lang}`)
+    .join(", ");
+  return `${langSummary} · ${totalLines}L`;
 }
 
 /** Build a compact <=2-line neutral factual `[Repo Pulse]` header (`<15ms` pure FS). */
@@ -746,7 +858,13 @@ export function buildRepoPulseCard(
   const pm = detectPackageManagerFast(root);
   const testScript = compactTestScriptDisplay(root, scopeDir);
   const py = detectPythonEnvFast(root);
-  const hasAgentsMd = existsSync(join(root, "AGENTS.md")) || existsSync(join(root, "AGENTS.override.md"));
+  const hasRootAgentsMd = existsSync(join(root, "AGENTS.md")) || existsSync(join(root, "AGENTS.override.md"));
+  const nestedAgentsMd = hasRootAgentsMd ? [] : findNestedAgentsMdFast(root);
+  const hasAgentsMd = hasRootAgentsMd || nestedAgentsMd.length > 0;
+  const agentsMdDisplay = hasRootAgentsMd
+    ? "yes"
+    : (nestedAgentsMd.length > 0 ? nestedAgentsMd.slice(0, 2).join(", ") : "no");
+  const smallRepoScale = computeSmallRepoScaleFast(root);
   const worktreeNodeModulesMissing = Boolean(
     gitInfo?.isWorktree
     && existsSync(join(root, "package.json"))
@@ -756,10 +874,11 @@ export function buildRepoPulseCard(
   const parts = [
     `Repo Pulse`,
     branchPart,
+    ...(smallRepoScale ? [smallRepoScale] : []),
     pm,
     `test: ${JSON.stringify(testScript)}`,
     `py: ${py}`,
-    `AGENTS.md: ${hasAgentsMd ? "yes" : "no"}`,
+    `AGENTS.md: ${agentsMdDisplay}`,
     ...(worktreeNodeModulesMissing ? ["worktree node_modules: missing"] : []),
   ];
   const text = `[${parts.join(" · ")}]`;

@@ -410,6 +410,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
 );
 ";
 
+pub(crate) fn graph_writer_mutex(db_path: &Path) -> Arc<std::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(db_path.to_path_buf())
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Prevent SQLite from unlinking/truncating `-wal`/`-shm` on connection close while concurrent
+/// same-PID readers may be opening or reading the WAL index (eliminates macOS APFS `SIGBUS`).
+pub(crate) fn enable_persist_wal(conn: &Connection) {
+    let mut persist: std::os::raw::c_int = 1;
+    unsafe {
+        let _ = rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            std::ptr::null(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&mut persist as *mut std::os::raw::c_int).cast::<std::ffi::c_void>(),
+        );
+    }
+}
+
 fn open_graph_writer(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)
@@ -442,6 +467,7 @@ fn open_graph_writer(db_path: &Path) -> Result<Connection, String> {
         "PRAGMA page_size = 8192;
          PRAGMA cache_size = -64000;
          PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 1000;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 0;
@@ -450,12 +476,13 @@ fn open_graph_writer(db_path: &Path) -> Result<Connection, String> {
          PRAGMA user_version = {GRAPH_SCHEMA_VERSION};"
     ))
     .map_err(|e| format!("failed to configure pragmas: {e}"))?;
+    enable_persist_wal(&conn);
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|e| format!("failed to initialize graph schema: {e}"))?;
     Ok(conn)
 }
 
-fn open_graph_reader(db_path: &Path) -> Result<Option<Connection>, String> {
+pub(crate) fn open_graph_reader(db_path: &Path) -> Result<Option<Connection>, String> {
     if !db_path.is_file() {
         return Ok(None);
     }
@@ -466,6 +493,7 @@ fn open_graph_reader(db_path: &Path) -> Result<Option<Connection>, String> {
     .map_err(|e| format!("failed to open graph.sqlite read-only: {e}"))?;
     conn.busy_timeout(std::time::Duration::from_millis(2_000))
         .map_err(|e| format!("failed to set read busy_timeout: {e}"))?;
+    enable_persist_wal(&conn);
     let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;");
     let ready: i64 = conn
         .query_row(
@@ -3029,9 +3057,7 @@ fn extract_ts_decl(
                     continue;
                 }
                 let val = sub.child_by_field_name("value");
-                let is_fn = val.is_some_and(|v| {
-                    matches!(v.kind(), "arrow_function" | "function_expression")
-                });
+                let is_fn = val.is_some_and(|v| is_ts_callable_component_expr(v, bytes));
                 let start_line = sub.start_position().row as u32 + 1;
                 let end_line = sub.end_position().row as u32 + 1;
                 let id = format!("{rel_path}::{name}@{start_line}");
@@ -3058,6 +3084,40 @@ fn extract_ts_decl(
         }
         _ => {}
     }
+}
+
+fn is_ts_callable_component_expr(node: tree_sitter::Node, bytes: &[u8]) -> bool {
+    let mut cur = node;
+    for _ in 0..6 {
+        match cur.kind() {
+            "arrow_function" | "function_expression" => return true,
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" | "type_assertion" => {
+                let mut next = None;
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    if !matches!(ch.kind(), "type_identifier" | "generic_type" | "predefined_type" | "object_type" | "union_type" | "intersection_type") {
+                        next = Some(ch);
+                        break;
+                    }
+                }
+                let Some(n) = next else { return false };
+                cur = n;
+            }
+            "call_expression" => {
+                let Some(callee) = cur.child_by_field_name("function") else {
+                    return false;
+                };
+                let callee_text = text_of(callee, bytes).trim();
+                let leaf = callee_text.rsplit('.').next().unwrap_or(callee_text);
+                if matches!(leaf, "memo" | "forwardRef") {
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn extract_ts_heritage(
@@ -6373,6 +6433,8 @@ fn graph_sync_internal(
                             }
                             drop(reader);
                             if stale.len() <= 32 {
+                                let writer_lock = graph_writer_mutex(&db_path);
+                                let _writer_guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
                                 let mut conn = open_graph_writer(&db_path)?;
                                 let js_resolver = resolver.get(&canonical_root);
                                 return sync_targeted_paths(
@@ -6391,6 +6453,8 @@ fn graph_sync_internal(
             }
         }
 
+        let writer_lock = graph_writer_mutex(&db_path);
+        let _writer_guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let seeded_from_worktree = try_seed_from_sibling_worktree(&canonical_root, &db_path);
         let mut conn = open_graph_writer(&db_path)?;
         let js_resolver = resolver.get(&canonical_root);
@@ -6981,12 +7045,8 @@ fn apply_extracts_and_resolve(
             [],
         );
         tx.commit().map_err(|e| format!("commit cold graph tx: {e}"))?;
-        let freelist: i64 = conn
-            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-            .unwrap_or(0);
-        if freelist > 512 {
-            let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-        }
+        // Never run VACUUM or TRUNCATE checkpoints while concurrent readers may be active in-process.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         return Ok(GraphSyncResult {
             ok: true,
             status: "ok",
@@ -7773,9 +7833,12 @@ pub(crate) fn query_graph_with_resolver(
         "seam_audit" => query_seam_audit(&conn, &canonical_root, resolver, args),
         "affected_tests" => query_affected_tests(&conn, &canonical_root, resolver, args),
         "dir_topology" => crate::index::graph_wave3a::query_dir_topology(&conn, &canonical_root, args),
-        "subgraph_fusion" => crate::index::graph_wave3a::query_subgraph_fusion(&conn, &canonical_root, args),
+        "subgraph_fusion" => crate::index::graph_wave3a::query_subgraph_fusion(&conn, &canonical_root, resolver, args),
         "concept_cluster" => crate::index::graph_wave3a::query_concept_cluster(&conn, &db_path, &canonical_root, args, context),
         "file_neighbors" => crate::index::graph_wave3a::query_file_neighbors(&conn, &canonical_root, args),
+        "did_you_mean" => crate::index::graph_wave3a::query_did_you_mean(&conn, &canonical_root, args),
+        "file_symbol_spans" => crate::index::graph_wave3a::query_file_symbol_spans(&conn, &canonical_root, args),
+        "ranked_nodes" => crate::index::graph_wave3a::query_ranked_nodes(&conn, &canonical_root, args),
         other => Err(format!("unknown graphQuery op: {other}")),
     }
 }

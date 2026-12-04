@@ -1366,7 +1366,7 @@ export class LspConnection {
     line: number,
     character: number,
     newName: string,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { timeoutMs?: number; signal?: AbortSignal; preloadFiles?: string[]; settleMs?: number } = {},
   ): Promise<any | undefined> {
     await this.ensureInitialized(options.timeoutMs ?? DEFAULT_INIT_TIMEOUT_MS, options.signal);
     if (!this.initialized || this.closed) return undefined;
@@ -1378,6 +1378,33 @@ export class LspConnection {
       try { text = await readFile(filePath, "utf8"); } catch { return undefined; }
       if (!this.initialized || this.closed) return undefined;
       this.syncDocument(filePath, text);
+      const preloadList = Array.isArray(options.preloadFiles) ? options.preloadFiles.slice(0, 8) : [];
+      let preloadedAny = false;
+      for (const extraPath of preloadList) {
+        if (!extraPath || extraPath === filePath) continue;
+        try {
+          const extraText = await readFile(extraPath, "utf8");
+          if (!this.initialized || this.closed) return undefined;
+          this.syncDocument(extraPath, extraText);
+          preloadedAny = true;
+        } catch {}
+      }
+      const settleMs = Math.max(0, Math.min(800, options.settleMs ?? (preloadedAny ? 250 : 0)));
+      if (settleMs > 0 && !options.signal?.aborted) {
+        await new Promise<void>(resolveWait => {
+          const onAbortWait = () => {
+            clearTimeout(waitTimer);
+            resolveWait();
+          };
+          const waitTimer = setTimeout(() => {
+            options.signal?.removeEventListener("abort", onAbortWait);
+            resolveWait();
+          }, settleMs);
+          waitTimer.unref?.();
+          options.signal?.addEventListener("abort", onAbortWait, { once: true });
+        });
+        if (!this.initialized || this.closed || options.signal?.aborted) return undefined;
+      }
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? 8_000);
       timer.unref?.();
@@ -1825,7 +1852,7 @@ class LspServicePool {
     line: number,
     character: number,
     newName: string,
-    options: { root?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { root?: string; timeoutMs?: number; signal?: AbortSignal; preloadFiles?: string[]; settleMs?: number } = {},
   ): Promise<any | undefined> {
     const warm = this.findWarmConnection(filePath, options.root);
     if (warm) return warm.queryRename(filePath, line, character, newName, options);
@@ -1921,7 +1948,7 @@ export async function queryLspRename(
   line: number,
   character: number,
   newName: string,
-  options?: { root?: string; timeoutMs?: number; signal?: AbortSignal },
+  options?: { root?: string; timeoutMs?: number; signal?: AbortSignal; preloadFiles?: string[]; settleMs?: number },
 ): Promise<any | undefined> {
   return pool().queryRename(filePath, line, character, newName, options);
 }

@@ -1426,7 +1426,7 @@ export type PiNavSeamAuditOverride = { path: string; content: string | null };
 /** Query `pi-nav`'s read-only `graph.sqlite` (`refs`, `bridge`, `reach`, `connected`, `sibling_cowiring`, `hits_scores`, `seam_audit`, `affected_tests`). */
 export async function graphQueryWithPiNav<T extends Record<string, unknown> = Record<string, unknown>>(request: {
   root: string;
-  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests" | "dir_topology" | "subgraph_fusion" | "concept_cluster" | "file_neighbors";
+  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests" | "dir_topology" | "subgraph_fusion" | "concept_cluster" | "file_neighbors" | "did_you_mean" | "file_symbol_spans" | "ranked_nodes";
   target?: string;
   targets?: Array<{ path: string; ranges?: Array<[number, number]> } | string>;
   seeds?: Array<Record<string, unknown>>;

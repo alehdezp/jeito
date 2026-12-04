@@ -1601,10 +1601,124 @@ interface ReviewChangeUnit { path: string; name?: string; afterDigest?: string; 
 
 function reviewChangeUnits(data: any, patch: string): ReviewChangeUnit[] {
   if (!Array.isArray(data?.changes)) return [{ path: "", text: patch ? `Exact before/after patch\n${patch}` : "No tracked changes." }];
-  return data.changes.flatMap((change: any) => {
+  const validated: any[] = [];
+  for (const change of data.changes) {
     if (typeof change?.path !== "string" || !Array.isArray(change.lines)) throw new Error("Malformed paired Diff change");
     if (change.lines.some((row: any) => typeof row.content !== "string" || !["context", "added", "removed"].includes(row.kind)
       || [row.oldLine, row.newLine].some(line => line != null && (!Number.isSafeInteger(line) || line < 1)))) throw new Error("Malformed paired Diff source rows");
+    validated.push(change);
+  }
+
+  // Deduplicate overlapping parent `class` vs child `method`/`def` (and file-level wrapper) CHANGE units
+  // so `diff({})` never prints identical Python/TS class hunks twice or evicts sibling changed files!
+  const spanOf = (c: any): { start: number; end: number } | undefined => {
+    const side = c.new ?? c.old;
+    if (side && Number.isSafeInteger(side.start) && Number.isSafeInteger(side.end) && side.end >= side.start) {
+      return { start: side.start, end: side.end };
+    }
+    return undefined;
+  };
+  const changedRowKey = (r: any): string => `${r.kind}:${r.oldLine ?? ""}:${r.newLine ?? ""}`;
+  const changedKeysOf = (c: any): Set<string> => new Set(
+    (c.lines as any[]).filter(r => r.kind === "added" || r.kind === "removed").map(changedRowKey),
+  );
+  const isContainedStrictly = (inner: any, outer: any): boolean => {
+    const is = spanOf(inner);
+    const os = spanOf(outer);
+    if (!is || !os) {
+      // Unnamed file-level unit is strictly outer to any named symbol unit in the same file
+      return Boolean(inner.name) && !outer.name;
+    }
+    const innerLen = is.end - is.start;
+    const outerLen = os.end - os.start;
+    if (is.start >= os.start && is.end <= os.end && innerLen < outerLen) return true;
+    if (inner.new?.parent && outer.new?.name && inner.new.parent === outer.new.name && is.start >= os.start && is.end <= os.end) return true;
+    return false;
+  };
+
+  const byPath = new Map<string, number[]>();
+  validated.forEach((c, idx) => {
+    const list = byPath.get(c.path) ?? [];
+    list.push(idx);
+    byPath.set(c.path, list);
+  });
+  const dropped = new Set<number>();
+  const filteredLinesByIdx = new Map<number, any[]>();
+  const keySets = validated.map(changedKeysOf);
+
+  for (const indices of byPath.values()) {
+    if (indices.length < 2) continue;
+    // 1. Exact duplicate changed-line sets: drop the broader/unnamed unit
+    for (let a = 0; a < indices.length; a++) {
+      const ia = indices[a]!;
+      if (dropped.has(ia)) continue;
+      const ka = keySets[ia]!;
+      if (ka.size === 0) continue;
+      for (let b = a + 1; b < indices.length; b++) {
+        const ib = indices[b]!;
+        if (dropped.has(ib)) continue;
+        const kb = keySets[ib]!;
+        if (ka.size !== kb.size) continue;
+        let same = true;
+        for (const k of ka) { if (!kb.has(k)) { same = false; break; } }
+        if (!same) continue;
+        const ca = validated[ia]!;
+        const cb = validated[ib]!;
+        if (isContainedStrictly(cb, ca)) {
+          dropped.add(ia);
+          break;
+        } else if (isContainedStrictly(ca, cb)) {
+          dropped.add(ib);
+        } else if (!ca.name && cb.name) {
+          dropped.add(ia);
+          break;
+        } else if (ca.name && !cb.name) {
+          dropped.add(ib);
+        }
+      }
+    }
+    // 2. Parent class / outer container whose changed lines are covered by strictly contained child method(s)
+    for (const iOuter of indices) {
+      if (dropped.has(iOuter)) continue;
+      const outer = validated[iOuter]!;
+      const outerKeys = keySets[iOuter]!;
+      if (outerKeys.size === 0) continue;
+      const children = indices.filter(iInner => iInner !== iOuter && !dropped.has(iInner) && isContainedStrictly(validated[iInner]!, outer));
+      if (children.length === 0) continue;
+      const coveredByChildren = new Set<string>();
+      const childSpans: Array<{ start: number; end: number }> = [];
+      for (const iChild of children) {
+        for (const k of keySets[iChild]!) coveredByChildren.add(k);
+        const sp = spanOf(validated[iChild]!);
+        if (sp) childSpans.push(sp);
+      }
+      let uncoveredCount = 0;
+      for (const k of outerKeys) {
+        if (!coveredByChildren.has(k)) uncoveredCount++;
+      }
+      if (uncoveredCount === 0) {
+        dropped.add(iOuter);
+      } else if (coveredByChildren.size > 0 && childSpans.length > 0) {
+        // Keep ONLY lines outside child method spans so class-level edits survive with zero duplicated method lines
+        const pruned = (outer.lines as any[]).filter(row => {
+          const ln = row.newLine ?? row.oldLine;
+          if (typeof ln !== "number") return !coveredByChildren.has(changedRowKey(row));
+          return !childSpans.some(sp => ln >= sp.start && ln <= sp.end);
+        });
+        if (pruned.some(r => r.kind === "added" || r.kind === "removed")) {
+          filteredLinesByIdx.set(iOuter, pruned);
+        } else {
+          dropped.add(iOuter);
+        }
+      }
+    }
+  }
+
+  const deduped = validated
+    .map((c, idx) => (dropped.has(idx) ? undefined : filteredLinesByIdx.has(idx) ? { ...c, lines: filteredLinesByIdx.get(idx)! } : c))
+    .filter((c): c is any => Boolean(c));
+
+  return deduped.flatMap((change: any) => {
     const lines = [`CHANGE ${change.oldPath && change.oldPath !== change.path ? `${change.oldPath} → ` : ""}${change.path}${change.name ? `::${change.name}` : ""}`];
     for (const [label, side] of [["BEFORE", change.old], ["AFTER", change.new]] as const) {
       if (!side) continue;

@@ -15,7 +15,9 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde_json::{json, Value};
 
 use crate::dispatch::OperationContext;
+use crate::index::graph::{enable_persist_wal, graph_writer_mutex, open_graph_reader};
 use crate::read::imports::normalize_path;
+use crate::read::resolver::ModuleResolver;
 use crate::semantic;
 
 const STOP_WORDS: &[&str] = &[
@@ -429,12 +431,14 @@ pub(crate) fn query_dir_topology(
         syms_by_file
             .get(fp)
             .map(|list| {
-                let exported: Vec<&SymInfo> = list.iter().filter(|s| s.is_exported).collect();
-                let pool = if exported.is_empty() {
-                    list.iter().collect::<Vec<_>>()
+                let non_fields: Vec<&SymInfo> = list.iter().filter(|s| s.kind != "field").collect();
+                let base: Vec<&SymInfo> = if non_fields.is_empty() {
+                    list.iter().collect()
                 } else {
-                    exported
+                    non_fields
                 };
+                let exported: Vec<&SymInfo> = base.iter().copied().filter(|s| s.is_exported).collect();
+                let pool = if exported.is_empty() { base } else { exported };
                 let mut seen = HashSet::new();
                 pool.into_iter()
                     .filter(|s| seen.insert(s.name.as_str()))
@@ -704,9 +708,20 @@ fn find_internal_cycles(
 // 2. Multi-Query Co-Connected Subgraph Fusion (`op: "subgraph_fusion"`)
 // ===========================================================================
 
+fn is_script_eval_bench_path(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| {
+        let s = seg.to_ascii_lowercase();
+        matches!(
+            s.as_str(),
+            "script" | "scripts" | "eval" | "evals" | "bench" | "benches" | "benchmark" | "benchmarks" | "fixture" | "fixtures" | "example" | "examples"
+        )
+    })
+}
+
 pub(crate) fn query_subgraph_fusion(
     conn: &Connection,
     canonical_root: &Path,
+    resolver: Option<&ModuleResolver>,
     args: &Value,
 ) -> Result<Value, String> {
     let started = Instant::now();
@@ -790,6 +805,7 @@ pub(crate) fn query_subgraph_fusion(
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     let mut in_degree: HashMap<String, usize> = HashMap::new();
     let mut pair_edges: HashMap<(String, String), Vec<EdgeDetail>> = HashMap::new();
+    let mut total_db_edges: usize = 0;
     {
         let mut stmt = conn
             .prepare(
@@ -811,6 +827,7 @@ pub(crate) fn query_subgraph_fusion(
             .map_err(|e| format!("fusion edges map: {e}"))?;
         let mut seen_undir: HashSet<(String, String)> = HashSet::new();
         for (sf, tf, kind, line, tsym) in rows.flatten() {
+            total_db_edges += 1;
             let s_role = file_roles.get(&sf).map_or("prod", String::as_str);
             let t_role = file_roles.get(&tf).map_or("prod", String::as_str);
             if !allow_tests
@@ -839,6 +856,61 @@ pub(crate) fn query_subgraph_fusion(
                     target_symbol: tsym,
                 });
             }
+        }
+    }
+
+    // Live 1-hop AST import hydration for seeds that are missing from `files` or have 0 indexed edges
+    // so we NEVER stamp dishonest `[DISJOINT]` when direct relative imports exist on disk!
+    let mut unindexed_seed_files: HashSet<String> = HashSet::new();
+    for s in &seeds {
+        let in_files = file_roles.contains_key(&s.file_path);
+        if !in_files {
+            unindexed_seed_files.insert(s.file_path.clone());
+        }
+        if let Some(res) = resolver {
+                let abs = canonical_root.join(&s.file_path);
+                if abs.is_file() {
+                    if let Ok(resolved_imports) = res.resolve_file_imports(&abs, canonical_root, false) {
+                        for imp in resolved_imports {
+                            if imp.kind != "workspace" {
+                                continue;
+                            }
+                            let Some(ref target_raw) = imp.resolved_path else {
+                                continue;
+                            };
+                            let tf = normalize_rel_prefix(target_raw, canonical_root);
+                            if tf.is_empty() || tf == s.file_path {
+                                continue;
+                            }
+                            let sf = s.file_path.clone();
+                            let key = if sf <= tf {
+                                (sf.clone(), tf.clone())
+                            } else {
+                                (tf.clone(), sf.clone())
+                            };
+                            let entry_adj_s = adj.entry(sf.clone()).or_default();
+                            let newly_added = !entry_adj_s.contains(&tf);
+                            if newly_added {
+                                *in_degree.entry(tf.clone()).or_insert(0) += 1;
+                                entry_adj_s.push(tf.clone());
+                            }
+                            let entry_adj_t = adj.entry(tf.clone()).or_default();
+                            if !entry_adj_t.contains(&sf) {
+                                entry_adj_t.push(sf.clone());
+                            }
+                            let list = pair_edges.entry(key).or_default();
+                            if list.len() < 4 && !list.iter().any(|e| e.source_file == sf && e.target_file == tf) {
+                                list.push(EdgeDetail {
+                                    source_file: sf,
+                                    target_file: tf,
+                                    line: imp.start_line.max(1),
+                                    kind: "imports".to_string(),
+                                    target_symbol: imp.specifier.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
         }
     }
 
@@ -963,8 +1035,11 @@ pub(crate) fn query_subgraph_fusion(
         let coverage = wired_seeds.len();
         let sum_hops: usize = by_seed.values().map(|(h, _)| *h).sum();
         let in_deg = in_degree.get(file_path).copied().unwrap_or(0);
-        let idf_score = ((coverage * coverage) as f64)
+        let mut idf_score = ((coverage * coverage) as f64)
             / ((sum_hops.max(1) as f64) * (2.0 + in_deg as f64).log2());
+        if !is_seed_file && is_script_eval_bench_path(file_path) {
+            idf_score *= 0.4;
+        }
 
         // Find concrete wiring lines inside `file_path`
         let mut wire_line: u32 = 1;
@@ -990,6 +1065,8 @@ pub(crate) fn query_subgraph_fusion(
                     "seedLabel": seeds[si].label,
                     "hops": hops,
                     "via": via,
+                    "sourceFile": edge.source_file,
+                    "targetFile": edge.target_file,
                     "line": edge.line,
                     "kind": edge.kind,
                     "symbol": edge.target_symbol,
@@ -1046,10 +1123,21 @@ pub(crate) fn query_subgraph_fusion(
         })
         .collect();
 
+    let unindexed_seeds: Vec<&str> = seeds
+        .iter()
+        .enumerate()
+        .filter(|(idx, s)| {
+            !connected_seed_indices.contains(idx)
+                && (unindexed_seed_files.contains(&s.file_path)
+                    || total_db_edges == 0)
+        })
+        .map(|(_, s)| s.id.as_str())
+        .collect();
+    let unindexed_set: HashSet<&str> = unindexed_seeds.iter().copied().collect();
     let disjoint_seeds: Vec<&str> = seeds
         .iter()
         .enumerate()
-        .filter(|(idx, _)| !connected_seed_indices.contains(idx))
+        .filter(|(idx, s)| !connected_seed_indices.contains(idx) && !unindexed_set.contains(s.id.as_str()))
         .map(|(_, s)| s.id.as_str())
         .collect();
 
@@ -1096,6 +1184,7 @@ pub(crate) fn query_subgraph_fusion(
         "bridges": top_bridges,
         "directLinks": direct_links,
         "disjointSeeds": disjoint_seeds,
+        "unindexedSeeds": unindexed_seeds,
         "seedLocations": seed_locations,
         "elapsedMs": started.elapsed().as_millis() as u64,
     }))
@@ -1165,6 +1254,7 @@ struct ConceptCandidate {
     content_hash: String,
     bm25_score: f64,
     bm25_rank: Option<usize>,
+    matched_terms: usize,
     cosine: Option<f64>,
     cosine_rank: Option<usize>,
     pool: &'static str,
@@ -1172,6 +1262,8 @@ struct ConceptCandidate {
 }
 
 fn ensure_fts_populated_if_needed(db_path: &Path) {
+    let writer_lock = graph_writer_mutex(db_path);
+    let _writer_guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut conn) = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1179,7 +1271,8 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
         return;
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(1_000));
-    let _ = conn.execute_batch("PRAGMA mmap_size = 0;");
+    let _ = conn.execute_batch("PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 1000;");
+    enable_persist_wal(&conn);
     let _ = conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS node_vectors (
             node_id TEXT PRIMARY KEY,
@@ -1286,6 +1379,8 @@ fn cache_node_vectors(db_path: &Path, entries: &[(String, String, Vec<f32>)], re
     if entries.is_empty() {
         return;
     }
+    let writer_lock = graph_writer_mutex(db_path);
+    let _writer_guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut conn) = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1293,7 +1388,8 @@ fn cache_node_vectors(db_path: &Path, entries: &[(String, String, Vec<f32>)], re
         return;
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(800));
-    let _ = conn.execute_batch("PRAGMA mmap_size = 0;");
+    let _ = conn.execute_batch("PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 1000;");
+    enable_persist_wal(&conn);
     let _ = conn.execute(
         "CREATE TABLE IF NOT EXISTS node_vectors (
             node_id TEXT PRIMARY KEY,
@@ -1393,11 +1489,7 @@ pub(crate) fn query_concept_cluster(
 
     // Re-open reader after lazy backfill if needed so we see newly created tables cleanly
     let owned_conn = if !fts_in_sync {
-        Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()
+        open_graph_reader(db_path).ok().flatten()
     } else {
         None
     };
@@ -1412,12 +1504,21 @@ pub(crate) fn query_concept_cluster(
 
     // ---- Pool A (<= 70): FTS5 BM25F over `nodes_fts` ----
     if !query_tokens.is_empty() {
-        let fts_expr = query_tokens
-            .iter()
-            .take(12)
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
+        let mut fts_terms: Vec<String> = Vec::new();
+        let mut seen_fts: HashSet<String> = HashSet::new();
+        for t in query_tokens.iter().take(12) {
+            let clean = t.replace('"', "");
+            if seen_fts.insert(clean.clone()) {
+                fts_terms.push(format!("\"{clean}\"*"));
+            }
+            if clean.len() >= 5 && clean.ends_with('s') && !clean.ends_with("ss") {
+                let stem = clean.trim_end_matches('s');
+                if stem.len() >= 4 && seen_fts.insert(stem.to_string()) {
+                    fts_terms.push(format!("\"{stem}\"*"));
+                }
+            }
+        }
+        let fts_expr = fts_terms.join(" OR ");
         let fts_sql = "SELECT n.id, n.file_path, n.kind, n.name, n.qualified_name, n.signature,
                               n.is_exported, n.start_line, n.end_line, n.authority,
                               COALESCE(f.role, 'prod'), COALESCE(f.content_hash, ''),
@@ -1473,9 +1574,15 @@ pub(crate) fn query_concept_cluster(
                     let mut idf_sum = 0.0_f64;
                     let mut matched_terms = 0usize;
                     for qt in &query_tokens {
+                        let qt_stem = if qt.len() >= 5 && qt.ends_with('s') && !qt.ends_with("ss") {
+                            Some(qt.trim_end_matches('s'))
+                        } else {
+                            None
+                        };
                         let in_name_path = name_path_toks.contains(qt)
+                            || qt_stem.is_some_and(|st| name_path_toks.contains(st))
                             || name_path_toks.iter().any(|st| st.len() >= 4 && qt.len() >= 4 && (st.starts_with(qt.as_str()) || qt.starts_with(st.as_str())));
-                        let in_sig = !in_name_path && all_toks.contains(qt);
+                        let in_sig = !in_name_path && (all_toks.contains(qt) || qt_stem.is_some_and(|st| all_toks.contains(st)));
                         if in_name_path || in_sig {
                             let df = token_df.get(qt.as_str()).copied().unwrap_or(1) as f64;
                             let idf = ((pool_n + 1.0) / (df + 1.0)).ln() + 1.0;
@@ -1486,10 +1593,14 @@ pub(crate) fn query_concept_cluster(
                     let coverage = (matched_terms as f64) / (query_tokens.len().max(1) as f64);
                     // SQLite bm25 is negative (more negative = better)
                     let mut lex_score = (-bm).max(0.01) * 0.35 + idf_sum * (0.7 + 1.8 * coverage);
-                    if matches!(kind.as_str(), "function" | "method" | "class") {
-                        lex_score *= 1.18;
+                    if matches!(kind.as_str(), "function" | "method") {
+                        lex_score *= 1.35;
+                    } else if kind == "class" {
+                        lex_score *= 1.15;
+                    } else if matches!(kind.as_str(), "interface" | "type") {
+                        lex_score *= 0.80;
                     } else if kind == "field" {
-                        lex_score *= 0.72;
+                        lex_score *= 0.70;
                     }
                     if is_test_role_or_path(&role, &fp) {
                         lex_score *= 0.45;
@@ -1513,6 +1624,7 @@ pub(crate) fn query_concept_cluster(
                         content_hash: chash,
                         bm25_score: lex_score,
                         bm25_rank: None,
+                        matched_terms,
                         cosine: None,
                         cosine_rank: None,
                         pool: "A",
@@ -1607,6 +1719,7 @@ pub(crate) fn query_concept_cluster(
                             content_hash: chash,
                             bm25_score: 0.0,
                             bm25_rank: None,
+                            matched_terms: 0,
                             cosine: None,
                             cosine_rank: None,
                             pool: "B",
@@ -1670,6 +1783,7 @@ pub(crate) fn query_concept_cluster(
                             content_hash: chash,
                             bm25_score: 0.0,
                             bm25_rank: None,
+                            matched_terms: 0,
                             cosine: None,
                             cosine_rank: None,
                             pool: "C",
@@ -1801,10 +1915,14 @@ pub(crate) fn query_concept_cluster(
         });
         let auth_bonus = (c.authority.min(2.0)) * 0.002;
         let mut score = bm_part + sem_part + auth_bonus;
-        if matches!(c.kind.as_str(), "function" | "method" | "class") {
-            score *= 1.12;
+        if matches!(c.kind.as_str(), "function" | "method") {
+            score *= 1.35;
+        } else if c.kind == "class" {
+            score *= 1.15;
+        } else if matches!(c.kind.as_str(), "interface" | "type") {
+            score *= 0.80;
         } else if c.kind == "field" {
-            score *= 0.75;
+            score *= 0.70;
         }
         if is_test_role_or_path(&c.role, &c.file_path) {
             score *= 0.45;
@@ -1830,7 +1948,8 @@ pub(crate) fn query_concept_cluster(
     // ---- Pairwise mutual-edge graph between top-24 candidates ----
     let mut file_adj: HashMap<String, HashSet<String>> = HashMap::new();
     let mut node_adj: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut edge_labels: HashMap<(String, String), String> = HashMap::new();
+    let mut node_edge_labels: HashMap<(String, String), String> = HashMap::new();
+    let mut file_edge_labels: HashMap<(String, String), String> = HashMap::new();
     if let Ok(mut stmt) = rconn.prepare(
         "SELECT source_id, target_id, source_file, target_file, kind, line FROM edges WHERE source_file = ?1",
     ) {
@@ -1850,11 +1969,12 @@ pub(crate) fn query_concept_cluster(
                         file_adj.entry(sf.clone()).or_default().insert(tf.clone());
                         file_adj.entry(tf.clone()).or_default().insert(sf.clone());
                         let key = if sf <= tf { (sf.clone(), tf.clone()) } else { (tf.clone(), sf.clone()) };
-                        edge_labels.entry(key).or_insert_with(|| format!("{kind}@L{line}"));
+                        file_edge_labels.entry(key).or_insert_with(|| format!("{kind}@L{line}"));
                     }
                     if top_node_ids.contains(sid.as_str()) && top_node_ids.contains(tid.as_str()) && sid != tid {
                         node_adj.entry(sid.clone()).or_default().insert(tid.clone());
                         node_adj.entry(tid.clone()).or_default().insert(sid.clone());
+                        node_edge_labels.entry((sid.clone(), tid.clone())).or_insert_with(|| format!("{kind}@L{line}"));
                     }
                 }
             }
@@ -1873,8 +1993,9 @@ pub(crate) fn query_concept_cluster(
 
     for seed_idx in 0..top_pool.len().min(8) {
         let mut members: Vec<usize> = vec![seed_idx];
-        let mut files_used: HashMap<&str, usize> = HashMap::new();
-        files_used.insert(top_pool[seed_idx].file_path.as_str(), 1);
+        let mut files_used: HashMap<&str, (usize, bool, bool)> = HashMap::new();
+        let seed_is_fn = matches!(top_pool[seed_idx].kind.as_str(), "function" | "method");
+        files_used.insert(top_pool[seed_idx].file_path.as_str(), (1, seed_is_fn, !seed_is_fn));
 
         // First pull directly connected peers (node-level or file-level edge)
         let mut connected_cands: Vec<(usize, f64)> = Vec::new();
@@ -1900,11 +2021,15 @@ pub(crate) fn query_concept_cluster(
                 break;
             }
             let fp = top_pool[j].file_path.as_str();
-            let count = files_used.get(fp).copied().unwrap_or(0);
-            if count >= 2 {
+            let cand_is_fn = matches!(top_pool[j].kind.as_str(), "function" | "method");
+            let (count, has_fn, has_non_fn) = files_used.get(fp).copied().unwrap_or((0, false, false));
+            // Allow up to 3 nodes per file when a function/method and types coexist; cap homogeneous kinds at 2.
+            let will_mix = (has_fn || cand_is_fn) && (has_non_fn || !cand_is_fn);
+            let max_for_file = if will_mix { 3 } else { 2 };
+            if count >= max_for_file {
                 continue;
             }
-            files_used.insert(fp, count + 1);
+            files_used.insert(fp, (count + 1, has_fn || cand_is_fn, has_non_fn || !cand_is_fn));
             members.push(j);
         }
 
@@ -1919,12 +2044,19 @@ pub(crate) fn query_concept_cluster(
                 let f_edge = file_adj.get(&a.file_path).is_some_and(|s| s.contains(&b.file_path));
                 if n_edge || f_edge {
                     internal_edges += 1;
-                    let key = if a.file_path <= b.file_path {
-                        (a.file_path.clone(), b.file_path.clone())
+                    let lbl = if let Some(l) = node_edge_labels
+                        .get(&(a.node_id.clone(), b.node_id.clone()))
+                        .or_else(|| node_edge_labels.get(&(b.node_id.clone(), a.node_id.clone())))
+                    {
+                        l.clone()
                     } else {
-                        (b.file_path.clone(), a.file_path.clone())
+                        let key = if a.file_path <= b.file_path {
+                            (a.file_path.clone(), b.file_path.clone())
+                        } else {
+                            (b.file_path.clone(), a.file_path.clone())
+                        };
+                        file_edge_labels.get(&key).cloned().unwrap_or_else(|| "edge".into())
                     };
-                    let lbl = edge_labels.get(&key).cloned().unwrap_or_else(|| "edge".into());
                     links.push(json!({
                         "from": a.qualified_name,
                         "to": b.qualified_name,
@@ -1983,8 +2115,20 @@ pub(crate) fn query_concept_cluster(
         }
     }
 
-    let low_confidence = (pool_a_count == 0 && (!used_semantic || max_cosine < 0.32))
-        || selected_clusters.is_empty();
+    let max_lexical_hits: usize = selected_clusters
+        .first()
+        .map(|cl| {
+            cl.members
+                .iter()
+                .map(|&idx| top_pool[idx].matched_terms)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let min_lexical_required = if query_tokens.len() >= 2 { 2 } else { 1 };
+    let has_confident_signal =
+        (used_semantic && max_cosine >= 0.42) || max_lexical_hits >= min_lexical_required;
+    let low_confidence = selected_clusters.is_empty() || !has_confident_signal;
 
     let clusters_json: Vec<Value> = selected_clusters
         .into_iter()
@@ -2026,11 +2170,395 @@ pub(crate) fn query_concept_cluster(
         "lowConfidence": low_confidence,
         "margin": (best_margin * 1000.0).round() / 1000.0,
         "maxCosine": (max_cosine * 1000.0).round() / 1000.0,
+        "maxLexicalHits": max_lexical_hits,
         "candidateCount": candidate_ids.len(),
         "poolCounts": { "a": pool_a_count, "b": pool_b_added, "c": pool_c_added },
         "vectorCacheHits": vec_cache_hits,
         "vectorNewlyEncoded": vec_newly_encoded,
         "clusters": clusters_json,
         "elapsedMs": started.elapsed().as_millis() as u64,
+    }))
+}
+
+// ===========================================================================
+// 4. Native Fuzzy Symbol Suggestions (`op: "did_you_mean"`),
+//    File Symbol Spans (`op: "file_symbol_spans"`), and
+//    Indexed Ranked Nodes (`op: "ranked_nodes"`) — eliminating ALL `node:sqlite`
+//    readers of `graph.sqlite` from TypeScript!
+// ===========================================================================
+
+pub(crate) fn query_did_you_mean(
+    conn: &Connection,
+    _canonical_root: &Path,
+    args: &Value,
+) -> Result<Value, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    if query.len() < 3 || query.chars().any(char::is_whitespace) {
+        return Ok(json!({ "ready": true, "items": [] }));
+    }
+    let q_low = query.to_ascii_lowercase();
+    let p4: String = q_low.chars().take(4).collect();
+    let p3: String = q_low.chars().take(3).collect();
+    let pat_p4_start = format!("{p4}%");
+    let pat_p4_any = format!("%{p4}%");
+    let pat_p3_start = format!("{p3}%");
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_path, name, qualified_name, signature, start_line, is_exported
+             FROM nodes
+             WHERE kind != 'file'
+               AND (LOWER(name) LIKE ?1 OR LOWER(qualified_name) LIKE ?2 OR LOWER(name) LIKE ?3)
+             LIMIT 600",
+        )
+        .map_err(|e| format!("did_you_mean prepare: {e}"))?;
+    let rows = stmt
+        .query_map(params![pat_p4_start, pat_p4_any, pat_p3_start], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|e| format!("did_you_mean query: {e}"))?;
+
+    struct ScoredSym {
+        path: String,
+        line: u32,
+        symbol: String,
+        preview: String,
+        rank_score: usize,
+        len_diff: usize,
+        exported: bool,
+    }
+    let mut scored: Vec<ScoredSym> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for (fp, name, qname, sig, sl, is_exp) in rows.flatten() {
+        let name_low = name.to_ascii_lowercase();
+        let qname_low = qname.to_ascii_lowercase();
+        if name_low.is_empty() {
+            continue;
+        }
+        let d1 = strsim::levenshtein(&q_low, &name_low);
+        let d2 = strsim::levenshtein(&q_low, &qname_low);
+        let dist = d1.min(d2);
+        let matched_len = if d1 <= d2 { name_low.len() } else { qname_low.len() };
+        let min_len = q_low.len().min(matched_len);
+        let max_len = q_low.len().max(matched_len).max(1);
+        let len_diff = max_len - min_len;
+        // Enforce candidate length ratio (>=0.60) so short unrelated names (`compute` in `Blocking::compute`)
+        // never outrank close full-length typo matches (`computeSnapshotTag` for `computeSnapshotTagg`).
+        let ratio_ok = min_len * 10 >= max_len * 6;
+        let is_prefix = (name_low.starts_with(&q_low) || (ratio_ok && q_low.starts_with(&name_low)))
+            && (name_low.len() >= 3);
+        let max_allowed_dist = if q_low.len() >= 8 { 3 } else { 2 };
+        if dist > max_allowed_dist && !is_prefix {
+            continue;
+        }
+        if dist > 2 && !ratio_ok && !name_low.starts_with(&q_low) {
+            continue;
+        }
+        if !seen.insert((fp.clone(), qname.clone())) {
+            continue;
+        }
+        let rank_score = if dist <= max_allowed_dist && ratio_ok {
+            dist * 10 + len_diff
+        } else if name_low.starts_with(&q_low) {
+            35 + len_diff
+        } else {
+            45 + len_diff
+        };
+        scored.push(ScoredSym {
+            path: fp,
+            line: sl.max(1) as u32,
+            symbol: qname,
+            preview: sig.trim().to_string(),
+            rank_score,
+            len_diff,
+            exported: is_exp != 0,
+        });
+    }
+    scored.sort_by(|a, b| {
+        a.rank_score
+            .cmp(&b.rank_score)
+            .then_with(|| a.len_diff.cmp(&b.len_diff))
+            .then_with(|| b.exported.cmp(&a.exported))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    let items: Vec<Value> = scored
+        .into_iter()
+        .take(limit)
+        .map(|s| {
+            json!({
+                "path": s.path,
+                "line": s.line,
+                "symbol": s.symbol,
+                "preview": s.preview,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ready": true,
+        "items": items,
+    }))
+}
+
+pub(crate) fn query_file_symbol_spans(
+    conn: &Connection,
+    canonical_root: &Path,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let rel = normalize_rel_prefix(raw_path, canonical_root);
+    let symbol = args.get("symbol").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let leaf = args
+        .get("leafSymbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(symbol);
+    if rel.is_empty() || (symbol.is_empty() && leaf.is_empty()) {
+        return Ok(json!({ "ready": true, "spans": [] }));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT start_line, end_line
+             FROM nodes
+             WHERE file_path = ?1 AND (qualified_name = ?2 OR name = ?3)",
+        )
+        .map_err(|e| format!("file_symbol_spans prepare: {e}"))?;
+    let rows = stmt
+        .query_map(params![rel, symbol, leaf], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("file_symbol_spans query: {e}"))?;
+    let mut spans: Vec<Value> = Vec::new();
+    for (s, e) in rows.flatten() {
+        if s >= 1 {
+            spans.push(json!([s, e.max(s)]));
+        }
+    }
+    Ok(json!({
+        "ready": true,
+        "spans": spans,
+    }))
+}
+
+pub(crate) fn query_ranked_nodes(
+    conn: &Connection,
+    _canonical_root: &Path,
+    args: &Value,
+) -> Result<Value, String> {
+    let terms: Vec<String> = args
+        .get("terms")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let exact_identifiers: HashSet<String> = args
+        .get("exactIdentifiers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let scope_prefixes: Vec<String> = args
+        .get("scopePrefixes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let wants_tests_or_scripts = args
+        .get("wantsTestsOrScripts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(80)
+        .clamp(1, 300) as usize;
+    if terms.is_empty() && exact_identifiers.is_empty() {
+        return Ok(json!({ "ready": true, "items": [] }));
+    }
+
+    let low_pri_dirs = [
+        "scripts", "script", "evals", "eval", "bench", "benchmarks", "fixtures", "examples", "docs", "test", "tests", "__tests__",
+    ];
+    let high_pri_dirs = ["src", "lib", "core", "pkg", "internal", "app", "server", "client", "frontend", "backend"];
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_path, kind, name, qualified_name, signature, is_exported, start_line, end_line, authority
+             FROM nodes
+             WHERE kind != 'file'",
+        )
+        .map_err(|e| format!("ranked_nodes prepare: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, f64>(8)?,
+            ))
+        })
+        .map_err(|e| format!("ranked_nodes query: {e}"))?;
+
+    struct ScoredNode {
+        file_path: String,
+        kind: String,
+        name: String,
+        signature: String,
+        start_line: u32,
+        end_line: u32,
+        score: f64,
+    }
+    let mut scored: Vec<ScoredNode> = Vec::new();
+    for (fp_raw, kind, name, qual, sig, is_exp, sl, el, auth) in rows.flatten() {
+        let fp = fp_raw.replace('\\', "/").trim_start_matches("./").to_string();
+        if fp.is_empty() || name.is_empty() || name.starts_with("import ") {
+            continue;
+        }
+        if !scope_prefixes.is_empty()
+            && !scope_prefixes
+                .iter()
+                .any(|p| fp == *p || fp.starts_with(&format!("{p}/")))
+        {
+            continue;
+        }
+        let name_low = name.to_ascii_lowercase();
+        let fp_low = fp.to_ascii_lowercase();
+        let sig_low = sig.to_ascii_lowercase();
+        let qual_low = qual.to_ascii_lowercase();
+        let name_toks: HashSet<String> = split_identifier_tokens(&name).into_iter().collect();
+        let fp_toks: HashSet<String> = split_identifier_tokens(&fp).into_iter().collect();
+
+        let mut raw_score = 0.0_f64;
+        let mut matched_terms = 0usize;
+        if exact_identifiers.contains(&name_low) {
+            raw_score += 28.0;
+        }
+        for t in &terms {
+            let mut hit = false;
+            if name_low == *t {
+                raw_score += 16.0;
+                hit = true;
+            } else if name_toks.contains(t) {
+                raw_score += 9.0;
+                hit = true;
+            } else if t.len() >= 4 && name_low.contains(t.as_str()) {
+                raw_score += 4.5;
+                hit = true;
+            }
+            if fp_toks.contains(t) {
+                raw_score += 5.5;
+                hit = true;
+            } else if t.len() >= 4 && fp_low.contains(t.as_str()) {
+                raw_score += 2.5;
+                hit = true;
+            }
+            if t.len() >= 4 && qual_low.contains(t.as_str()) {
+                raw_score += 2.0;
+                hit = true;
+            }
+            if t.len() >= 4 && sig_low.contains(t.as_str()) {
+                raw_score += 2.0;
+                hit = true;
+            }
+            if hit {
+                matched_terms += 1;
+            }
+        }
+        if (matched_terms == 0 && !exact_identifiers.contains(&name_low)) || raw_score < 4.0 {
+            continue;
+        }
+        let coverage = (matched_terms as f64) / (terms.len().max(1) as f64);
+        let mut score = raw_score * (0.45 + 1.55 * coverage.powf(1.25));
+        if is_exp != 0 {
+            score *= 1.18;
+        }
+        if matches!(kind.as_str(), "var" | "symbol") {
+            score *= 0.55;
+        } else if matches!(kind.as_str(), "function" | "method" | "class" | "interface" | "struct" | "trait") {
+            score *= 1.15;
+        }
+        score += (auth * 0.5).min(3.0);
+        if !wants_tests_or_scripts {
+            let segs: Vec<&str> = fp_low.split('/').collect();
+            let dir_segs = if segs.len() > 1 { &segs[..segs.len() - 1] } else { &[][..] };
+            if is_test_role_or_path("prod", &fp) {
+                score *= 0.35;
+            } else if dir_segs.iter().any(|s| low_pri_dirs.contains(s)) {
+                score *= 0.5;
+            } else if dir_segs.iter().any(|s| high_pri_dirs.contains(s)) {
+                score *= 1.2;
+            }
+        }
+        scored.push(ScoredNode {
+            file_path: fp,
+            kind,
+            name,
+            signature: sig,
+            start_line: sl.max(1) as u32,
+            end_line: el.max(sl).max(1) as u32,
+            score,
+        });
+    }
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
+    let items: Vec<Value> = scored
+        .into_iter()
+        .take(limit)
+        .map(|s| {
+            json!({
+                "filePath": s.file_path,
+                "kind": s.kind,
+                "name": s.name,
+                "signature": s.signature,
+                "startLine": s.start_line,
+                "endLine": s.end_line,
+                "score": ((s.score * 1000.0).round() / 1000.0),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ready": true,
+        "items": items,
     }))
 }
