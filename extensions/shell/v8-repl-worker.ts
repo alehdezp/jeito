@@ -20,6 +20,7 @@ import { isDate, isMap, isNativeError, isRegExp, isSet } from "node:util/types";
 import * as vm from "node:vm";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
+import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
 import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
 
@@ -1273,6 +1274,7 @@ interface EvalCallContext {
   volatile: boolean;
   promptsRead: boolean;
   reranNames: Set<string>;
+  wsLoadedNames?: Set<string>;
 }
 
 const evalAls = new AsyncLocalStorage<EvalCallContext>();
@@ -2447,6 +2449,7 @@ export class V8ReplEngine {
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
+  private readonly wsLoadedModules = new Map<string, { absPath: string; mtimeMs: number; mod: Record<string, unknown> }>();
   private currentEpoch = 0;
   private currentSessionSnapshot: SessionSnapshotPayload = {};
   private currentCallData: unknown = undefined;
@@ -2839,9 +2842,37 @@ export class V8ReplEngine {
     globals.ego = new Proxy({}, {
       get(_t, prop) {
         if (typeof prop !== "string") return undefined;
+        if (prop === "tab") {
+          return (tabName: string) => {
+            const name = String(tabName ?? "").trim() || "main";
+            return {
+              name,
+              goto: async (url: string, opts: Record<string, unknown> = {}) =>
+                invokeHostTool("ego.tabGoto", [name, url, opts && typeof opts === "object" ? opts : {}]),
+              snapshot: async (opts: Record<string, unknown> = {}) => {
+                const res = await invokeHostTool("ego.snapshot", [{ ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }]);
+                return res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res;
+              },
+              act: async (ref: unknown, action?: unknown, opts: Record<string, unknown> = {}) => {
+                const payload = ref && typeof ref === "object" && !Array.isArray(ref)
+                  ? { ...(ref as Record<string, unknown>), page: name, preserveDefaultPage: true }
+                  : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true };
+                const res = await invokeHostTool("ego.act", [payload]);
+                return res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res;
+              },
+              eval: async (jsBody: string, opts: Record<string, unknown> = {}) => {
+                const res = await invokeHostTool("ego.run", [String(jsBody ?? ""), { ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }]);
+                return res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res;
+              },
+              audit: async (opts: Record<string, unknown> = {}) =>
+                invokeHostTool("ego.tabAudit", [name, opts && typeof opts === "object" ? opts : {}]),
+            };
+          };
+        }
         return async (...args: unknown[]) => invokeHostTool(`ego.${prop}`, args);
       },
     });
+    globals.ws = this.buildWorkspaceLibsProxy();
     globals.s1 = new Proxy({}, {
       get(_t, prop) {
         if (typeof prop !== "string") return undefined;
@@ -3189,6 +3220,7 @@ export class V8ReplEngine {
   reset(): V8ReplMemoryStats {
     this.resetCount++;
     this.heapBindings.clear();
+    this.wsLoadedModules.clear();
     this.createFreshMainContext();
     return this.getMemoryStats();
   }
@@ -3313,6 +3345,120 @@ export class V8ReplEngine {
   }
 
   private buildSessionGlobalProxy(): Record<string, unknown> {
+    return this.buildSessionGlobalProxyImpl();
+  }
+
+  private buildWorkspaceLibsProxy(): Record<string, unknown> {
+    const loadSafeModule = async (
+      info: ReturnType<typeof discoverWorkspaceLibs>["candidates"][number],
+      callCwd: string,
+      alsStore: EvalCallContext | undefined,
+    ): Promise<Record<string, unknown>> => {
+      const cacheKey = `${callCwd}::${info.stem}`;
+      let curMtime = 0;
+      try {
+        curMtime = REAL_FS.statSync(info.absPath).mtimeMs;
+      } catch {}
+      const cached = this.wsLoadedModules.get(cacheKey);
+      if (cached && cached.absPath === info.absPath && cached.mtimeMs === curMtime) {
+        return cached.mod;
+      }
+      const rawUrl = pathToFileURL(info.absPath).href;
+      const importUrl = cached ? `${rawUrl}?jeito_mtime=${Math.floor(curMtime)}` : rawUrl;
+      const imported = (await import(importUrl)) as Record<string, unknown>;
+      const modObj: Record<string, unknown> = { ...imported };
+      this.wsLoadedModules.set(cacheKey, { absPath: info.absPath, mtimeMs: curMtime, mod: modObj });
+      const heapName = `ws.${info.stem}`;
+      this.heapBindings.set(heapName, {
+        name: heapName,
+        kind: "data",
+        summary: `${info.exports.length} exports`,
+        definingRunId: `cm-${this.evalCount}`,
+        definingCode: `ws.${info.stem}`,
+        definingCwd: callCwd,
+        upstreamBindings: [],
+        readPaths: [info.absPath],
+        readPathMtimes: curMtime ? { [info.absPath]: curMtime } : {},
+        runIds: [],
+        epoch: this.currentEpoch,
+        volatile: false,
+      });
+      alsStore?.readPaths.add(info.absPath);
+      alsStore?.wsLoadedNames?.add(heapName);
+      return modObj;
+    };
+
+    return new Proxy({} as Record<string, unknown>, {
+      get: (_t, prop) => {
+        if (typeof prop !== "string") return undefined;
+        if (prop === "then" || prop === "toJSON" || prop === "valueOf" || prop === "toString") return undefined;
+        const alsStore = evalAls.getStore();
+        const callCwd = alsStore?.cwd ?? this.defaultCwd;
+        const discovered = discoverWorkspaceLibs(callCwd);
+        if (prop === "__list") {
+          return () => discovered.safeLibs.map((l) => ({ stem: l.stem, path: l.relPath, exports: l.exports }));
+        }
+        const match = discovered.candidates.find((c) => c.stem === prop);
+        if (!match) {
+          const avail = discovered.safeLibs.map((l) => `ws.${l.stem}`).join(", ");
+          throw new Error(
+            avail
+              ? `Workspace module 'ws.${prop}' not found in ${callCwd} (available import-safe libs: ${avail})`
+              : `Workspace module 'ws.${prop}' not found in ${callCwd}`,
+          );
+        }
+        if (!match.importSafe) {
+          const v = match.violation;
+          const loc = v ? `${v.file}:${v.line}` : match.relPath;
+          const snip = v?.snippet ? `\n  ${v.line}: ${v.snippet}` : "";
+          throw new Error(
+            `Refused to auto-import ws.${prop} (${match.relPath}): module is not importSafe — ${v?.reason ?? match.reason ?? "unguarded top-level side effect"} at ${loc}${snip}`,
+          );
+        }
+        const cacheKey = `${callCwd}::${match.stem}`;
+        let curMtime = 0;
+        try {
+          curMtime = REAL_FS.statSync(match.absPath).mtimeMs;
+        } catch {}
+        const cached = this.wsLoadedModules.get(cacheKey);
+        if (cached && cached.absPath === match.absPath && cached.mtimeMs === curMtime) {
+          alsStore?.readPaths.add(match.absPath);
+          return cached.mod;
+        }
+        const loadPromise = loadSafeModule(match, callCwd, alsStore);
+        return new Proxy({} as Record<string, unknown>, {
+          get(_mt, mProp) {
+            if (mProp === "then") return loadPromise.then.bind(loadPromise);
+            if (mProp === "catch") return loadPromise.catch.bind(loadPromise);
+            if (mProp === "finally") return loadPromise.finally.bind(loadPromise);
+            if (typeof mProp !== "string") return undefined;
+            const fresh = cached?.mod ?? undefined;
+            if (fresh && mProp in fresh) return fresh[mProp];
+            return async (...callArgs: unknown[]) => {
+              const loaded = await loadPromise;
+              const target = loaded[mProp];
+              if (typeof target !== "function") {
+                throw new TypeError(`ws.${prop}.${mProp} is not a function (use \`const mod = await ws.${prop}\` to read non-function exports)`);
+              }
+              return await (target as (...a: unknown[]) => unknown)(...callArgs);
+            };
+          },
+        });
+      },
+      ownKeys: () => {
+        const callCwd = evalAls.getStore()?.cwd ?? this.defaultCwd;
+        return discoverWorkspaceLibs(callCwd).safeLibs.map((l) => l.stem);
+      },
+      getOwnPropertyDescriptor: (_t, prop) => {
+        if (typeof prop !== "string") return undefined;
+        const callCwd = evalAls.getStore()?.cwd ?? this.defaultCwd;
+        const found = discoverWorkspaceLibs(callCwd).safeLibs.some((l) => l.stem === prop);
+        return found ? { configurable: true, enumerable: true } : undefined;
+      },
+    });
+  }
+
+  private buildSessionGlobalProxyImpl(): Record<string, unknown> {
     const hydrateRun = (rawRun: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
       if (!rawRun) return undefined;
       const id = String(rawRun.id || "");
@@ -3861,6 +4007,7 @@ export class V8ReplEngine {
       volatile: false,
       promptsRead: false,
       reranNames: new Set<string>(),
+      wsLoadedNames: new Set<string>(),
     };
 
     if (req.sessionSnapshot) {
@@ -3982,6 +4129,9 @@ export class V8ReplEngine {
       const safeValue = toIpcSafeValue(rawValue);
       const promotedFunctions: Array<{ name: string; path: string }> = [];
       const heapUpdatedNames: string[] = [];
+      if (alsCtx.wsLoadedNames && alsCtx.wsLoadedNames.size > 0) {
+        for (const wsName of alsCtx.wsLoadedNames) heapUpdatedNames.push(wsName);
+      }
       if (!isolated) {
         if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
           await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);

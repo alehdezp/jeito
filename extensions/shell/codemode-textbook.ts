@@ -14,7 +14,7 @@ export const BASELINE_HEADER =
 
 export const CARDS_HEADER =
   "Run TypeScript or JavaScript calling tools. Input is raw TS/JS (no fence), executed by default in a persistent Node 24 V8 REPL (`interpreter: \"v8\"`, live `[heap:]` across turns, resilient `.tsx`/`.css`/tsconfig loader, ShapeDigest v2 auto-spill, 1:1 stripped TS, verbatim `r'''...'''` / `r\"\"\"...\"\"\"` raw string literals with zero backtick/`${}` escaping, top-level `await` and `return` where 1-line verb expressions auto-return) — OR `interpreter: \"node\" | \"quickjs\" | \"python3\"` for isolated Node 24, sandboxed QuickJS, or Python 3 (auto-uses `./.venv`, `builtins.jeito` / `import jeito`). " +
-  "Globals: `read`, `grep`, `find`, `ls`, `refs`, `diff`, `docs_search`, `edit`, `write`, `lsp_validate`, `sh`, `jobs`, `batch`, `all`, `fs`, `git`, `gh`, `s1`, `frames`, `spill`, `refactor`, `probe`, `verify`, `tx`, `ego`, `visual`, `web`, `sessions`, `intent`, `store`, `load`, `$last`, `pack()`, `data`.";
+  "Globals: `read`, `grep`, `find`, `ls`, `refs`, `diff`, `docs_search`, `edit`, `write`, `lsp_validate`, `sh`, `jobs`, `batch`, `all`, `fs`, `git`, `gh`, `s1`, `frames`, `spill`, `refactor`, `probe`, `verify`, `tx`, `ego`, `ws`, `visual`, `web`, `sessions`, `intent`, `store`, `load`, `$last`, `pack()`, `data`.";
 
 export const BASELINE_TEXTBOOK = [
   "## Injected Globals (.d.ts)",
@@ -65,14 +65,16 @@ export const CARDS_TEXTBOOK = [
   "// >32KB returns auto-spill with Anomaly-First ShapeDigest v2 (`ev_xxx`).",
   "export const spec = await fs.read(\"src/app.ts\");                     // survives in [heap: spec(10.2KB)] across turns",
   'export async function auditRoutes(g: string) { return await grep(g).take(5); } // live in [heap:] + callable via tools({ request: "lib:auditRoutes", arguments })',
+  "// Fail-closed <5ms AST import-safe workspace libs (`ws.<stem>`): auto-imports on first access, caches in [heap: ws.<stem>], refuses unsafe CLI scripts before import()!",
+  'const mailEvents = await ws.gmail.listCalendarEvents({ maxResults: 5 }); // first receipt lists `[Workspace libs: ws.gmail (...), ...]`',
   "// Range-scoped @patch (SparseCellView) + @options timeout override (syntax slips leave cm-3 uncorrupted w/ ±5L window):",
   "// codemode({ code: '// @patch cm-3:10..30\\n// @options: {\"timeout_ms\": 180000}\\nREPLACE MATCH:\\n-const limit = 10;\\n+const limit = 250;' })",
   "// -> [cm-4#A1B2C3D4 · 22L · frame: cm:4 · heap: spec(10.2KB), auditRoutes() · iterate: // @patch cm-4]",
   "// Carrier-safe {{@<ns>:<selector>}} zero-copy piping (0 JSX collision, 0 /bin/bash RCE, single-hop):",
   "// codemode({ data: { report: '{{@sa:scout}}', slice: '{{@file:src/a.ts:1..20:raw}}' }, code: 'return data.slice.length;' })",
   "// bash({ command: 'jq \".items | length\"', stdin: '{{@cm:last.json}}' })  // streams to fd 0; inline {{@sh:1}} -> 0o400 path",
-  "// On-demand @ping quiet delegation (0 B ingested until pulled) & draft:last recovery on rejected >=1.5 KB calls:",
-  "// subagent({ name: 'impl-auth', task: '@ping\\nImplement auth fix' }) -> 🔔 [Subagent ping · sa:impl-auth] -> Verify {{@sa:impl-auth}}",
+  "// Quiet @ping delegation (0 B ingested until pulled) & draft:last recovery on rejected >=1.5 KB calls:",
+  "// subagent({ name: 'impl-auth', delivery: 'ping', attach: ['prompt:last', 'diff:HEAD'], task: 'Implement auth fix' }) -> 🔔 [Subagent ping · sa:impl-auth] -> Verify {{@sa:impl-auth}}",
   "// Baseline HEAD comparison in ephemeral CoW world: await world(\"HEAD\") / probe.test(spec, { baseDiff: true })",
   "",
   "// Batch independent lookups & multi-step transforms here (1-2 canonical shapes per action).",
@@ -173,6 +175,8 @@ export const CARDS_TEXTBOOK = [
   "",
   "// 2c. Structural graph, 1-call causal neighborhood, shared-state & sibling symmetry (tools.refs / refs)",
   'const nb = await tools.refs({ target: "src/orders/pricing.ts::applyDiscount" }); // shorthand: refs("src/orders/pricing.ts::applyDiscount")',
+  'const clue = await refs("publish tunnel");                     // natural-language clue -> ranked symbol spine + [caller#HASH] islands',
+  'const trace = await refs("OptionSwitcher.config");             // prop/value-trace across producers & consumers',
   "// -> {",
   '//   ok: true, status: "success", target: "src/orders/pricing.ts::applyDiscount", complete: true,',
   "//   imports: { ok: true, items: [{ path, symbol, specifier, line }], total: 2, complete: true },",
@@ -322,7 +326,8 @@ export const CARDS_TEXTBOOK = [
   "// 4c. Deterministic concurrency, race & event-loop stall verification + mutation checks",
   'const race = await verify.race("npm test", { actors: 4, schedules: 8, stallThresholdMs: 100 });',
   '// -> { ok: false, schedule: { ok: false, schedulesRun: 8, failingSeed: "0x4a91f0c2", reproducible: true, violations: [...] } }',
-  'const inlineRace = await verify.race({ setup: "({ dir }) => initStore(dir)", actor: "async ({ dir, actorIndex }) => appendEntry(dir, actorIndex)", invariant: "({ dir }) => assertNoLostUpdates(dir)", actors: 4, schedules: 8 });',
+  'const closureRace = await verify.race([() => debit("a", 50), () => debit("a", 50)], { setup: () => reset("a", 60), invariant: () => balance("a") >= 0, schedules: 8 });',
+  'const inlineRace = await verify.race({ setup: "async ({ dir, fs, path }) => initStore(dir, fs, path)", actor: "async ({ dir, fsp, path, actorIndex }) => appendEntry(dir, actorIndex)", invariant: "async ({ dir, fs, assert }) => assertNoLostUpdates(dir, fs, assert)", actors: 4, schedules: 8 });',
   "// -> { ok: boolean, schedule: { ok, schedulesRun, failingSeed?, reproducible?, violations: [...] } } (inline multi-actor mode)",
   'const muts = await verify.test({ command: "npm test", mutants: true });',
   "// -> { ok: true, affected: {...}, mutants: { killed: 14, survived: 1, survivors: [{ path, line, mutation }] } }",
@@ -368,6 +373,11 @@ export const CARDS_TEXTBOOK = [
   "// }",
   "",
   "// 5b. Stateful @eN interaction, rerender-safe sequences & visual regression",
+  "// Isolated named tabs (never clobbers __managed[0]; skips reload when already on URL; scopes @eN refs to state.tabs[name].refs):",
+  'const appTab = ego.tab("app");',
+  'const nav = await appTab.goto("http://127.0.0.1:4173/settings"); // -> { ok, tab: "app", url, title, reused } (pass { force: true } to force reload)',
+  'const tabSnap = await appTab.snapshot(); await appTab.act("@e1", "click");',
+  'const tabEval = await appTab.eval("return document.title;"); const tabAud = await appTab.audit({ checkLayout: true, screenshot: true });',
   'const snap = await ego.snapshot({ url: "http://127.0.0.1:4173" }); // redacts password & sensitive inputs as "[REDACTED]"',
   '// -> { ok: true, url, title, count: 12, elements: [{ ref: "@e1", tag: "input", name: "workspaceName", value: "..." }], refs: { "@e1": { ... } }, snapshot: "..." }',
   'await ego.act("@e1", "click");',

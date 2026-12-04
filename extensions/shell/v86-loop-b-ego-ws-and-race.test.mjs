@@ -1,0 +1,605 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import {
+  getEgoState,
+  runEgoAct,
+  runEgoBrowser,
+  runEgoSnapshot,
+  runEgoTabAudit,
+  runEgoTabGoto,
+} from "./codemode-ego.ts";
+import {
+  classifyModuleImportSafety,
+  discoverWorkspaceLibs,
+  formatWorkspaceLibsHint,
+} from "./codemode-ws-libs.ts";
+import { createCodemodeAdapter, registerShellBridgeOps } from "./codemode-adapter.ts";
+import { CodemodeSharedStore, resolveCodemodeStateDir } from "./codemode-store.ts";
+import { runChronosSchedule } from "./codemode-schedule.ts";
+import { ShellSession } from "./shell-session.ts";
+import { LEAN_CTX_VERSION, leanCtxPaths, leanCtxTarget, setLeanCtxRuntimeRootForTests } from "./lean-ctx-runtime.mjs";
+
+const fakeExtRoot = mkdtempSync(join(tmpdir(), "jeito-loop-b-runtime-"));
+const fakeRuntime = leanCtxPaths(fakeExtRoot);
+mkdirSync(fakeRuntime.root, { recursive: true });
+writeFileSync(
+  fakeRuntime.binary,
+  `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "lean-ctx ${LEAN_CTX_VERSION}"; exit 0; fi\nif [ "$1" = "-c" ]; then exec /bin/bash -c "$2"; fi\nexit 2\n`,
+);
+chmodSync(fakeRuntime.binary, 0o755);
+const fakeBinHash = createHash("sha256").update(readFileSync(fakeRuntime.binary)).digest("hex");
+writeFileSync(
+  fakeRuntime.ready,
+  `${JSON.stringify({ version: LEAN_CTX_VERSION, target: leanCtxTarget(), binarySha256: fakeBinHash })}\n`,
+);
+setLeanCtxRuntimeRootForTests(fakeExtRoot);
+test.after(() => rmSync(fakeExtRoot, { recursive: true, force: true }));
+
+function makeFakeEgoMultiTabBin(dir) {
+  const statePath = join(dir, "ego-multitab-state.json");
+  const binPath = join(dir, "fake-ego-multitab.mjs");
+  const script = `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+
+const STATE_PATH = ${JSON.stringify(statePath)};
+function loadState() {
+  if (existsSync(STATE_PATH)) {
+    try { return JSON.parse(readFileSync(STATE_PATH, "utf8")); } catch {}
+  }
+  return {
+    spaceId: 707,
+    nextIdx: 2,
+    pages: {
+      p1: { label: "p1", url: "https://default.local/", title: "Default Tab", navCount: 0, clicks: [] },
+    },
+  };
+}
+function saveState(st) {
+  writeFileSync(STATE_PATH, JSON.stringify(st, null, 2));
+}
+
+const st = loadState();
+const makePageHandle = (pageRec) => {
+  const domForUrl = (url) => {
+    if (url.includes("mail.example")) {
+      return {
+        title: "Inbox — Mail",
+        buttons: [{ id: "mail-compose", text: "Compose Mail", tag: "button" }],
+      };
+    }
+    if (url.includes("calendly.example")) {
+      return {
+        title: "Schedule — Calendly",
+        buttons: [{ id: "cal-confirm", text: "Confirm Slot", tag: "button" }],
+      };
+    }
+    return {
+      title: pageRec.title || "Default Tab",
+      buttons: [{ id: "def-btn", text: "Default Action", tag: "button" }],
+    };
+  };
+
+  const makeMockDom = () => {
+    const spec = domForUrl(pageRec.url);
+    const elements = spec.buttons.map((b, idx) => {
+      const attrs = new Map([["id", b.id], ["type", "button"]]);
+      if (pageRec.assignedRefs && pageRec.assignedRefs[b.id]) {
+        attrs.set("data-jeito-ref", pageRec.assignedRefs[b.id]);
+      }
+      const el = {
+        tagName: b.tag.toUpperCase(),
+        id: b.id,
+        innerText: b.text,
+        textContent: b.text,
+        isConnected: true,
+        offsetParent: {},
+        getAttribute: (k) => attrs.get(k) ?? null,
+        setAttribute: (k, v) => {
+          attrs.set(k, String(v));
+          if (k === "data-jeito-ref") {
+            pageRec.assignedRefs = { ...(pageRec.assignedRefs || {}), [b.id]: String(v) };
+            saveState(st);
+          }
+        },
+        getBoundingClientRect: () => ({ x: 20, y: 40 + idx * 50, top: 40 + idx * 50, left: 20, right: 180, bottom: 80 + idx * 50, width: 160, height: 40 }),
+        click: () => {
+          pageRec.clicks.push({ id: b.id, text: b.text, url: pageRec.url });
+          saveState(st);
+        },
+        scrollIntoView: () => {},
+      };
+      return el;
+    });
+    const document = {
+      title: spec.title,
+      body: { innerText: spec.buttons.map((b) => b.text).join("\\n"), textContent: spec.buttons.map((b) => b.text).join("\\n"), style: [] },
+      documentElement: { style: [], clientWidth: 1280, clientHeight: 800, scrollWidth: 1280, scrollHeight: 800 },
+      styleSheets: [],
+      activeElement: null,
+      querySelectorAll: (sel) => {
+        if (sel.includes("button") || sel === "*") return elements;
+        return [];
+      },
+      querySelector: (sel) => {
+        const m = /data-jeito-ref="([^"]+)"/.exec(sel);
+        if (m) return elements.find((e) => e.getAttribute("data-jeito-ref") === m[1]) || null;
+        return elements[0] || null;
+      },
+    };
+    const window = {
+      location: { href: pageRec.url },
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({
+        display: "block",
+        visibility: "visible",
+        opacity: "1",
+        position: "static",
+        width: "160px",
+        height: "40px",
+        color: "rgb(0, 0, 0)",
+        backgroundColor: "rgb(255, 255, 255)",
+        borderColor: "rgb(0, 0, 0)",
+        borderRadius: "8px",
+        padding: "8px",
+        gap: "0px",
+        fontSize: "14px",
+        zIndex: "auto",
+        getPropertyValue: () => "",
+      }),
+    };
+    return { document, window, spec };
+  };
+
+  return {
+    label: pageRec.label,
+    url: async () => pageRec.url,
+    title: async () => domForUrl(pageRec.url).title,
+    goto: async (u) => {
+      pageRec.url = String(u);
+      pageRec.navCount = (pageRec.navCount || 0) + 1;
+      pageRec.title = domForUrl(pageRec.url).title;
+      pageRec.assignedRefs = {};
+      saveState(st);
+    },
+    evaluate: async (fn, arg) => {
+      const { document, window } = makeMockDom();
+      const prevDoc = globalThis.document;
+      const prevWin = globalThis.window;
+      globalThis.document = document;
+      globalThis.window = window;
+      try {
+        return await fn(arg);
+      } finally {
+        globalThis.document = prevDoc;
+        globalThis.window = prevWin;
+      }
+    },
+  };
+};
+
+const taskObj = {
+  spaceId: st.spaceId,
+  pages: async () => Object.values(st.pages).map((p) => ({ label: p.label })),
+  page: (label) => {
+    const rec = st.pages[label];
+    if (!rec) throw new Error("Unknown page label: " + label);
+    return makePageHandle(rec);
+  },
+  newPage: async (opts) => {
+    // Deliberately simulate real ego-browser assigning p2, p3 OR respecting { as } when provided:
+    // Here we simulate real ego-browser assigning permanent native labels p2, p3!
+    const nativeLabel = "p" + st.nextIdx++;
+    st.pages[nativeLabel] = {
+      label: nativeLabel,
+      requestedAs: typeof opts === "string" ? opts : opts?.as,
+      url: "about:blank",
+      title: "",
+      navCount: 0,
+      clicks: [],
+    };
+    saveState(st);
+    return makePageHandle(st.pages[nativeLabel]);
+  },
+};
+
+let stdinCode = "";
+process.stdin.setEncoding("utf8");
+for await (const chunk of process.stdin) stdinCode += chunk;
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const runner = new AsyncFunction(
+  "listTaskSpaces",
+  "taskSpace",
+  "claimTaskSpace",
+  "takeOverTaskSpace",
+  stdinCode,
+);
+await runner(
+  async () => [{ id: st.spaceId, spaceId: st.spaceId, name: "jeito-codemode-task", ownership: "agent" }],
+  async () => taskObj,
+  async () => taskObj,
+  async () => taskObj,
+);
+`;
+  writeFileSync(binPath, script, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+  return { binPath, statePath };
+}
+
+async function loadRealQuickJsNative() {
+  try {
+    const globalPiIndex = join(
+      dirname(dirname(process.execPath)),
+      "lib",
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "index.js",
+    );
+    const piSdk = existsSync(globalPiIndex)
+      ? await import(pathToFileURL(globalPiIndex).href)
+      : await import("@earendil-works/pi-coding-agent");
+    if (typeof piSdk?.createCodemodeExtension !== "function") return null;
+    let captured;
+    piSdk.createCodemodeExtension()({
+      registerTool(def) { captured = def; },
+      on() {},
+      registerCommand() {},
+      getThinkingLevel() { return "medium"; },
+      getAllTools() { return []; },
+    });
+    return captured ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function makeFakeRetainCtx(cwd, sid = "test-session") {
+  return {
+    cwd,
+    toolCallId: `tc-${Math.random().toString(36).slice(2, 8)}`,
+    sessionManager: { getSessionId: () => sid, getBranch: () => [] },
+    modelRegistry: { getModelsOfType: () => [], getAvailableOfType: async () => [], getModelOfType: () => undefined },
+    tools: [{ name: "read" }, { name: "edit" }, { name: "write" }, { name: "bash" }],
+    retainToolCalls() {
+      const controller = new AbortController();
+      return {
+        signal: controller.signal,
+        async release() {},
+        collectUnreported(baseUsage) { return { usage: baseUsage }; },
+      };
+    },
+    async executeTool() {
+      return { result: { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } }, isError: false };
+    },
+  };
+}
+
+test("1. Named ego.tab(name) creates isolated tabs without clobbering __managed[0], skips reload when already on URL, and isolates @eN refs", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-ego-tabs-"));
+  const storeDir = join(work, "store");
+  mkdirSync(storeDir, { recursive: true });
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const { binPath, statePath } = makeFakeEgoMultiTabBin(work);
+  const store = new CodemodeSharedStore(storeDir);
+
+  // 1a. Navigate named tab "gmail" -> must NOT clobber default "p1"!
+  const g1 = await runEgoTabGoto("gmail", "https://mail.example/inbox", { bin: binPath, cwd: work }, store);
+  assert.equal(g1.ok, true, g1.error);
+  assert.equal(g1.tab, "gmail");
+  assert.equal(g1.reused, false);
+  assert.equal(g1.url, "https://mail.example/inbox");
+  assert.equal(g1.title, "Inbox — Mail");
+  assert.notEqual(g1.pageLabel, "p1", "explicit named tab 'gmail' must create a new page instead of clobbering __managed[0] (p1)");
+
+  // 1b. Navigate named tab "calendly" -> must create a THIRD distinct page, leaving both p1 and gmail untouched!
+  const c1 = await runEgoTabGoto("calendly", "https://calendly.example/slots", { bin: binPath, cwd: work }, store);
+  assert.equal(c1.ok, true, c1.error);
+  assert.equal(c1.tab, "calendly");
+  assert.equal(c1.reused, false);
+  assert.notEqual(c1.pageLabel, "p1");
+  assert.notEqual(c1.pageLabel, g1.pageLabel);
+
+  // 1c. Re-calling goto on "gmail" with same URL skips reload (reused: true)
+  const g2 = await runEgoTabGoto("gmail", "https://mail.example/inbox", { bin: binPath, cwd: work }, store);
+  assert.equal(g2.ok, true);
+  assert.equal(g2.reused, true);
+  assert.equal(g2.pageLabel, g1.pageLabel);
+
+  // Verify mock browser recorded navCount === 1 (not reloaded!) and p1 is still untouched at default.local
+  let rawBrowserState = JSON.parse(readFileSync(statePath, "utf8"));
+  assert.equal(rawBrowserState.pages.p1.url, "https://default.local/");
+  assert.equal(rawBrowserState.pages[g1.pageLabel].navCount, 1);
+  assert.equal(rawBrowserState.pages[c1.pageLabel].navCount, 1);
+
+  // 1d. Re-calling goto with { force: true } forces reload (reused: false, navCount === 2)
+  const g3 = await runEgoTabGoto("gmail", "https://mail.example/inbox", { bin: binPath, cwd: work, force: true }, store);
+  assert.equal(g3.ok, true);
+  assert.equal(g3.reused, false);
+  rawBrowserState = JSON.parse(readFileSync(statePath, "utf8"));
+  assert.equal(rawBrowserState.pages[g1.pageLabel].navCount, 2);
+
+  // 1e. Snapshot both tabs -> each gets its own @e1 scoped in state.tabs[name].refs!
+  const snapG = await runEgoSnapshot({ page: "gmail", preserveDefaultPage: true, bin: binPath, cwd: work }, store);
+  const snapC = await runEgoSnapshot({ page: "calendly", preserveDefaultPage: true, bin: binPath, cwd: work }, store);
+  assert.equal(snapG.ok, true);
+  assert.equal(snapC.ok, true);
+  assert.equal(snapG.refs["@e1"]?.text, "Compose Mail");
+  assert.equal(snapC.refs["@e1"]?.text, "Confirm Slot");
+
+  const persisted = getEgoState(store);
+  assert.equal(persisted.tabs?.gmail?.refs?.["@e1"]?.text, "Compose Mail");
+  assert.equal(persisted.tabs?.calendly?.refs?.["@e1"]?.text, "Confirm Slot");
+
+  // 1f. Act on @e1 in "gmail" vs "calendly" -> strictly clicks each tab's own button!
+  const actG = await runEgoAct("@e1", "click", { page: "gmail", preserveDefaultPage: true, bin: binPath, cwd: work }, store);
+  const actC = await runEgoAct("@e1", "click", { page: "calendly", preserveDefaultPage: true, bin: binPath, cwd: work }, store);
+  assert.equal(actG.ok, true, actG.error);
+  assert.equal(actC.ok, true, actC.error);
+
+  rawBrowserState = JSON.parse(readFileSync(statePath, "utf8"));
+  assert.deepEqual(rawBrowserState.pages[g1.pageLabel].clicks.map((x) => x.id), ["mail-compose"]);
+  assert.deepEqual(rawBrowserState.pages[c1.pageLabel].clicks.map((x) => x.id), ["cal-confirm"]);
+
+  // 1g. runEgoTabAudit runs page.audit() on the named tab
+  const audC = await runEgoTabAudit("calendly", { checkLayout: true, bin: binPath, cwd: work }, store);
+  assert.equal(audC.ok, true, audC.error);
+  assert.equal(audC.tab, "calendly");
+  assert.equal(audC.value?.title, "Schedule — Calendly");
+});
+
+test("2. Fluent ego.tab(name) works end-to-end across V8 REPL, Node-bridge, and QuickJS", async (t) => {
+  const realNative = await loadRealQuickJsNative();
+  assert.ok(realNative, "real Pi QuickJS native codemode required");
+
+  const work = mkdtempSync(join(tmpdir(), "jeito-ego-tab-parity-"));
+  const { binPath } = makeFakeEgoMultiTabBin(work);
+  const prevEgoBin = process.env.JEITO_EGO_BIN;
+  process.env.JEITO_EGO_BIN = binPath;
+  const sessions = [];
+  t.after(async () => {
+    if (prevEgoBin === undefined) delete process.env.JEITO_EGO_BIN;
+    else process.env.JEITO_EGO_BIN = prevEgoBin;
+    for (const s of sessions) {
+      await s.session.dispose().catch(() => {});
+      rmSync(resolveCodemodeStateDir({ sessionId: s.id }), { recursive: true, force: true });
+    }
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  const script = [
+    `const t1 = ego.tab("gmail");`,
+    `const g1 = await t1.goto("https://mail.example/inbox");`,
+    `const g2 = await t1.goto("https://mail.example/inbox");`,
+    `const snap = await t1.snapshot();`,
+    `const acted = await t1.act("@e1", "click");`,
+    `const ev = await t1.eval("return { title: await page.title() };");`,
+    `const aud = await t1.audit({ checkLayout: true });`,
+    `return {`,
+    `  g1Reused: g1.reused,`,
+    `  g2Reused: g2.reused,`,
+    `  g1Tab: g1.tab,`,
+    `  snapCount: snap.count,`,
+    `  snapTab: snap.tab,`,
+    `  actedOk: acted.ok,`,
+    `  evalTitle: ev.value?.title,`,
+    `  auditTitle: aud.value?.title,`,
+    `};`,
+  ].join("\n");
+
+  for (const interp of ["v8", "node", "quickjs"]) {
+    const sid = `tab-parity-${interp}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const session = new ShellSession({ appendEntry() {} }, { root: fakeRuntime.root, binary: fakeRuntime.binary });
+    session.setSessionId(sid);
+    sessions.push({ session, id: sid });
+    registerShellBridgeOps({ session, fallbackSessionKey: sid });
+    const adapter = createCodemodeAdapter(realNative, session, {
+      sessionKey: sid,
+      defaultInterpreter: "v8",
+      foregroundWaitSeconds: 30,
+    });
+    const res = await adapter.execute(`call-${interp}`, { code: script, interpreter: interp }, undefined, undefined, makeFakeRetainCtx(work, sid));
+    assert.notEqual(res.isError, true, `${interp} failed:\n${res.content.map((b) => b.text).join("\n")}`);
+    const parsed = res.structuredContent?.value ?? (() => {
+      const txt = res.content.map((b) => b.text).join("\n");
+      const s = txt.indexOf("{");
+      const e = txt.lastIndexOf("}");
+      return JSON.parse(txt.slice(s, e + 1));
+    })();
+    assert.equal(parsed.g1Reused, false, `${interp}: first goto should not be reused`);
+    assert.equal(parsed.g2Reused, true, `${interp}: second goto to same URL must be reused`);
+    assert.equal(parsed.g1Tab, "gmail", `${interp}: tab name`);
+    assert.ok(parsed.snapCount >= 1, `${interp}: snapshot count`);
+    assert.equal(parsed.snapTab, "gmail", `${interp}: snapshot tab`);
+    assert.equal(parsed.actedOk, true, `${interp}: act ok`);
+    assert.equal(parsed.evalTitle, "Inbox — Mail", `${interp}: eval title`);
+    assert.equal(parsed.auditTitle, "Inbox — Mail", `${interp}: audit title`);
+  }
+});
+
+test("3. Fail-closed <5ms AST ws.* classifier, lazy auto-import + [heap: ws.*], unsafe refusal before import(), and 1-time receipt hint", async (t) => {
+  const realNative = await loadRealQuickJsNative();
+  assert.ok(realNative, "real Pi QuickJS native codemode required");
+
+  const work = mkdtempSync(join(tmpdir(), "jeito-ws-libs-"));
+  mkdirSync(join(work, "apply"), { recursive: true });
+  mkdirSync(join(work, "scripts"), { recursive: true });
+  const canaryPath = join(work, "CANARY_SHOULD_NOT_EXIST.txt");
+
+  // Safe library with pure constants, path/os helpers, exported fns, and import.meta.main CLI guard
+  writeFileSync(
+    join(work, "apply", "mailHelper.mjs"),
+    [
+      `import { join } from "node:path";`,
+      `import { homedir } from "node:os";`,
+      `const BASE_DIR = join(homedir(), ".config", "demo-app");`,
+      `export const DEFAULT_LIMIT = 25;`,
+      `export function sumScores(xs) { return xs.reduce((a, b) => a + b, 0); }`,
+      `export async function listItems(prefix = "item") { return [prefix + "-1", prefix + "-2"]; }`,
+      `if (import.meta.main) {`,
+      `  console.log("CLI entry only", BASE_DIR);`,
+      `  process.exit(0);`,
+      `}`,
+    ].join("\n"),
+  );
+
+  // Safe library using process.argv[1] === fileURLToPath(import.meta.url) guard
+  writeFileSync(
+    join(work, "scripts", "argvGuarded.mjs"),
+    [
+      `import { resolve } from "node:path";`,
+      `import { fileURLToPath } from "node:url";`,
+      `export function greet(name) { return "hello " + name; }`,
+      `if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {`,
+      `  console.log(greet("cli"));`,
+      `}`,
+    ].join("\n"),
+  );
+
+  // Unsafe CLI script with unguarded top-level side effect (writes canary file if ever imported!)
+  writeFileSync(
+    join(work, "scripts", "unsafeCli.mjs"),
+    [
+      `import { writeFileSync } from "node:fs";`,
+      `export function noop() { return 1; }`,
+      `writeFileSync(${JSON.stringify(canaryPath)}, "BOOM");`,
+    ].join("\n"),
+  );
+
+  // Unsafe module with `if (import.meta.main) {} else { sideEffect() }`
+  writeFileSync(
+    join(work, "scripts", "unsafeElse.mjs"),
+    [
+      `import { writeFileSync } from "node:fs";`,
+      `export const X = 1;`,
+      `if (import.meta.main) {`,
+      `  console.log("main");`,
+      `} else {`,
+      `  writeFileSync(${JSON.stringify(canaryPath)}, "ELSE_BOOM");`,
+      `}`,
+    ].join("\n"),
+  );
+
+  // Unsafe module importing an unsafe local relative module (transitive check!)
+  writeFileSync(
+    join(work, "scripts", "transitiveBad.mjs"),
+    [
+      `import { noop } from "./unsafeCli.mjs";`,
+      `export function wrap() { return noop() + 1; }`,
+    ].join("\n"),
+  );
+
+  // Test file that must be skipped by discovery
+  writeFileSync(join(work, "apply", "test_mailHelper.mjs"), `export function ignoreMe() { return 1; }\n`);
+
+  const sid = `ws-libs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const session = new ShellSession({ appendEntry() {} }, { root: fakeRuntime.root, binary: fakeRuntime.binary });
+  session.setSessionId(sid);
+  t.after(async () => {
+    await session.dispose().catch(() => {});
+    rmSync(resolveCodemodeStateDir({ sessionId: sid }), { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  // 3a. Direct classifier checks
+  const disc = discoverWorkspaceLibs(work);
+  const byStem = Object.fromEntries(disc.candidates.map((c) => [c.stem, c]));
+  assert.equal(byStem.mailHelper?.importSafe, true);
+  assert.equal(byStem.argvGuarded?.importSafe, true);
+  assert.equal(byStem.unsafeCli?.importSafe, false);
+  assert.equal(byStem.unsafeCli?.violation?.line, 3);
+  assert.equal(byStem.unsafeElse?.importSafe, false);
+  assert.equal(byStem.unsafeElse?.violation?.line, 3);
+  assert.equal(byStem.transitiveBad?.importSafe, false);
+  assert.match(byStem.transitiveBad?.reason ?? "", /unsafeCli\.mjs:3/);
+  assert.equal("test_mailHelper" in byStem, false, "test_*.mjs files must be skipped by discovery");
+  const hint = formatWorkspaceLibsHint(work);
+  assert.ok(hint?.includes("ws.mailHelper ("), `unexpected hint: ${hint}`);
+  assert.ok(hint?.includes("ws.argvGuarded ("), `unexpected hint: ${hint}`);
+  assert.equal(hint?.includes("unsafeCli"), false);
+
+  // 3b. Live V8 codemode execution: first receipt surfaces [Workspace libs: ...], second omits it,
+  //     ws.mailHelper lazy-imports and caches in [heap: ws.mailHelper(...)], unsafeCli refused BEFORE import()!
+  registerShellBridgeOps({ session, fallbackSessionKey: sid });
+  const adapter = createCodemodeAdapter(realNative, session, {
+    sessionKey: sid,
+    defaultInterpreter: "v8",
+    foregroundWaitSeconds: 30,
+  });
+
+  // Turn 1: call ws.mailHelper.listItems() directly -> auto-imports, caches in [heap: ws.mailHelper(...)], emits 1-line hint!
+  const turn1 = await adapter.execute(
+    "ws-1",
+    {
+      code: `const items = await ws.mailHelper.listItems("job"); const total = await ws.mailHelper.sumScores([10, 20, 12]); return { items, total };`,
+      interpreter: "v8",
+    },
+    undefined,
+    undefined,
+    makeFakeRetainCtx(work),
+  );
+  assert.notEqual(turn1.isError, true, turn1.content.map((b) => b.text).join("\n"));
+  assert.deepEqual(turn1.structuredContent?.value, { items: ["job-1", "job-2"], total: 42 });
+  const t1AllText = turn1.content.map((b) => b.text).join("\n");
+  assert.match(t1AllText, /\[Workspace libs:.*ws\.mailHelper/, `first receipt must surface [Workspace libs: ...] hint:\n${t1AllText}`);
+  assert.match(t1AllText, /heap:.*ws\.mailHelper/, `first receipt must show ws.mailHelper in live [heap:]:\n${t1AllText}`);
+
+  // Turn 2: await ws.argvGuarded & synchronous property read on cached ws.mailHelper -> no duplicate [Workspace libs:] hint
+  const turn2 = await adapter.execute(
+    "ws-2",
+    {
+      code: `const mod = await ws.argvGuarded; return { g: mod.greet("world"), cachedLimit: ws.mailHelper.DEFAULT_LIMIT };`,
+      interpreter: "v8",
+    },
+    undefined,
+    undefined,
+    makeFakeRetainCtx(work),
+  );
+  assert.notEqual(turn2.isError, true, turn2.content.map((b) => b.text).join("\n"));
+  assert.deepEqual(turn2.structuredContent?.value, { g: "hello world", cachedLimit: 25 });
+  const t2AllText = turn2.content.map((b) => b.text).join("\n");
+  assert.equal(t2AllText.includes("[Workspace libs:"), false, "second codemode receipt must not repeat [Workspace libs:] hint");
+
+  // Turn 3: accessing ws.unsafeCli MUST refuse BEFORE import() with offending line number & ZERO canary file created!
+  const turn3 = await adapter.execute(
+    "ws-3",
+    {
+      code: `return await ws.unsafeCli.noop();`,
+      interpreter: "v8",
+    },
+    undefined,
+    undefined,
+    makeFakeRetainCtx(work),
+  );
+  assert.equal(turn3.isError, true);
+  const t3Text = turn3.content.map((b) => b.text).join("\n");
+  assert.match(t3Text, /not importSafe/i);
+  assert.match(t3Text, /unsafeCli\.mjs:3/);
+  assert.equal(existsSync(canaryPath), false, "unsafeCli.mjs MUST NEVER be imported or executed!");
+});
+
+test("4. verify.race __ctx provides { dir, fs, fsp, path, assert } so async ({ dir, fs }) closures never shadow fs with undefined", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-chronos-ctx-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const res = await runChronosSchedule({
+    cwd: work,
+    actors: 2,
+    schedules: 2,
+    setup: `async ({ dir, fs, path }) => { fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ count: 0 })); }`,
+    actor: `async ({ dir, fsp, path, actorIndex }) => { await fsp.writeFile(path.join(dir, "actor-" + actorIndex + ".txt"), "ok"); }`,
+    invariant: `async ({ dir, fs, path, assert }) => { assert.equal(fs.existsSync(path.join(dir, "state.json")), true); assert.equal(fs.existsSync(path.join(dir, "actor-0.txt")), true); assert.equal(fs.existsSync(path.join(dir, "actor-1.txt")), true); }`,
+  });
+  assert.equal(res.ok, true, `runChronosSchedule failed: ${JSON.stringify(res.violations)}`);
+  assert.equal(res.schedulesRun, 2);
+});

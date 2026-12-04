@@ -59,6 +59,29 @@ Use `{ screenshot: true }` whenever layout, spacing, contrast, or visual alignme
 
 ## 3. Stateful Navigation & Multi-Step Flows (`ego.snapshot`, `ego.act`, `ego.actSequence`, `ego.inspect`)
 
+### Named Tab Isolation (`ego.tab(name)`)
+
+When operating multiple pages in parallel (for example `"app"` + `"docs"`, or `"gmail"` + `"calendly"`), use `ego.tab(name)` so each tab owns an isolated Chromium page and scoped `@eN` refs in `state.tabs[name].refs` (never clobbering `__managed[0]`):
+
+```ts
+const mail = ego.tab("gmail");
+const cal  = ego.tab("calendly");
+
+// 1. Navigate cleanly (skips network reload if tab is already on URL -> { ok, tab, url, title, reused: true })
+await mail.goto("https://mail.example/inbox");
+await cal.goto("https://calendly.example/slots");
+// Force a fresh reload when needed:
+await cal.goto("https://calendly.example/slots", { force: true });
+
+// 2. Snapshot & act with strictly per-tab @eN refs (zero cross-tab ref bleed)
+const snap = await cal.snapshot();
+await cal.act("@e1", "click");
+
+// 3. Custom DOM evaluation or full multi-viewport layout/token audit on that tab
+const slots = await cal.eval("return Array.from(document.querySelectorAll('.slot')).map(e => e.textContent.trim());");
+const audit = await cal.audit({ checkLayout: true, viewports: [{ width: 1280, height: 800 }, { width: 390, height: 844 }], screenshot: true });
+```
+
 For interactive journeys across pages or forms without writing custom page scripts:
 
 ```ts
