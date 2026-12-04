@@ -204,6 +204,12 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
       payload: typeof a0 === "string" ? { tab: a0, code: String(a1 ?? ""), ...(obj2 ?? {}) } : (obj0 ?? {}),
     };
   }
+  if (op === "ego.tabClickText") {
+    return {
+      bridgeOp: "ego.tabClickText",
+      payload: typeof a0 === "string" ? { tab: a0, text: String(a1 ?? ""), ...(obj2 ?? {}) } : (obj0 ?? {}),
+    };
+  }
   if (op === "ego.act") {
     return { bridgeOp: "ego.act", payload: typeof a0 === "string" ? { ref: a0, action: a1, ...(obj2 ?? {}) } : (obj0 ?? {}) };
   }

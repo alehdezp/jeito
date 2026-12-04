@@ -2458,6 +2458,7 @@ export class V8ReplEngine {
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
   private pendingHydratedHeapNames: string[] = [];
+  private hydrationNoticeEmitted = false;
   private excludedTools = new Set<string>();
   private readonly wsLoadedModules = new Map<string, { absPath: string; mtimeMs: number; size: number; mod: Record<string, unknown> }>();
   private wsReloadSeq = 0;
@@ -3253,7 +3254,11 @@ export class V8ReplEngine {
     globals.git = makeNamespaceProxy("git");
     globals.gh = makeNamespaceProxy("gh");
     const fsBaseProxy = makeNamespaceProxy("fs");
-    const fsUpdateJson = async (filePath: string, mutatorFn: (doc: any) => unknown) => {
+    const fsUpdateJson = async (
+      filePath: string,
+      mutatorFn: (doc: any) => unknown,
+      opts?: { allowRedactedWrite?: boolean },
+    ) => {
       if (this.readOnly) {
         throw new Error("fs.updateJson is refused in read-only mode (--permission)");
       }
@@ -3262,43 +3267,18 @@ export class V8ReplEngine {
       }
       const rawPath = String(filePath ?? "").trim();
       if (!rawPath) throw new Error("fs.updateJson requires a non-empty file path");
-      const rawText = String(await invokeHostTool("fs.read", [rawPath]));
-      const doc = JSON.parse(rawText);
-      const beforeSnap = JSON.stringify(doc);
-      const beforeKeys = doc && typeof doc === "object" && !Array.isArray(doc)
-        ? Object.fromEntries(Object.keys(doc).map((k) => [k, JSON.stringify((doc as Record<string, unknown>)[k])]))
-        : null;
+      const doc = await invokeHostTool("fs.readJson", [rawPath]);
       const returned = await mutatorFn(doc);
       const nextDoc = returned === undefined ? doc : returned;
-      const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
-      const hasTrailingNl = rawText.endsWith("\n");
-      let indent: number | string | undefined = undefined;
-      if (rawText.includes("\n")) {
-        indent = 2;
-        for (const line of rawText.split(/\r?\n/).slice(1, 40)) {
-          const m = /^([ \t]+)\S/.exec(line);
-          if (m?.[1]) {
-            indent = m[1].startsWith("\t") ? "\t" : Math.min(8, m[1].length);
-            break;
-          }
-        }
-      }
-      let serialized = JSON.stringify(nextDoc, null, indent);
-      if (serialized === undefined) {
+      const nextJson = JSON.stringify(nextDoc);
+      if (nextJson === undefined) {
         throw new Error("fs.updateJson mutator produced a non-JSON value (undefined)");
       }
-      if (eol === "\r\n") serialized = serialized.replace(/\n/g, "\r\n");
-      if (hasTrailingNl) serialized += eol;
-      const updatedKeys: string[] = [];
-      if (beforeKeys && nextDoc && typeof nextDoc === "object" && !Array.isArray(nextDoc)) {
-        const rec = nextDoc as Record<string, unknown>;
-        for (const k of new Set([...Object.keys(beforeKeys), ...Object.keys(rec)])) {
-          if (beforeKeys[k] !== JSON.stringify(rec[k])) updatedKeys.push(k);
-        }
-      } else if (JSON.stringify(nextDoc) !== beforeSnap) {
-        updatedKeys.push("$root");
-      }
-      return await invokeHostTool("fs.writeJsonAtomic", [{ path: rawPath, text: serialized, updatedKeys }]);
+      return await invokeHostTool("fs.writeJsonAtomic", [{
+        path: rawPath,
+        nextJson,
+        ...(opts?.allowRedactedWrite === true ? { allowRedactedWrite: true } : {}),
+      }]);
     };
     globals.fs = new Proxy(fsBaseProxy, {
       get(t, prop, recv) {
@@ -3470,6 +3450,7 @@ export class V8ReplEngine {
     this.resetCount++;
     this.heapBindings.clear();
     this.pendingHydratedHeapNames = [];
+    this.hydrationNoticeEmitted = false;
     this.wsLoadedModules.clear();
     this.lastEvalValue = undefined;
     if (this.sessionDir && !this.readOnly) {
@@ -3684,7 +3665,10 @@ export class V8ReplEngine {
     }
   }
 
-  formatCompactHeapSummary(maxItems = 6): { summary?: string; staleTags: string[]; totalCount: number } {
+  formatCompactHeapSummary(
+    maxItems = 6,
+    updatedNames: readonly string[] = [],
+  ): { summary?: string; staleTags: string[]; totalCount: number } {
     this.refreshHeapStalenessFromDisk();
     const totalCount = this.heapBindings.size;
     if (totalCount === 0) return { staleTags: [], totalCount: 0 };
@@ -3701,6 +3685,24 @@ export class V8ReplEngine {
           items.push(`${b.name}(${b.summary})`);
         }
       }
+    }
+    const updatedList = [...new Set(updatedNames.filter((n) => this.heapBindings.has(n)))];
+    const unchangedCount = totalCount - updatedList.length;
+    if (unchangedCount > 5) {
+      if (updatedList.length > 0) {
+        const shown = updatedList.slice(0, 4).map((n) => `+${n}`);
+        const more = updatedList.length > 4 ? `, +${updatedList.length - 4} more` : "";
+        return {
+          summary: `${shown.join(", ")}${more} (${totalCount} total)`,
+          staleTags: [...staleSet].slice(0, 3),
+          totalCount,
+        };
+      }
+      return {
+        summary: `unchanged (${totalCount} total)`,
+        staleTags: [...staleSet].slice(0, 3),
+        totalCount,
+      };
     }
     const extra = totalCount > maxItems ? `, +${totalCount - maxItems}` : "";
     return {
@@ -4655,10 +4657,11 @@ export class V8ReplEngine {
         }
         this.persistHeapSnapshotToDisk(afterBindings);
       }
-      const heapHydratedNames = this.pendingHydratedHeapNames.length > 0
+      const heapHydratedNames = !this.hydrationNoticeEmitted && this.pendingHydratedHeapNames.length > 0
         ? this.pendingHydratedHeapNames.splice(0, this.pendingHydratedHeapNames.length)
         : [];
-      const compactHeap = this.formatCompactHeapSummary();
+      this.hydrationNoticeEmitted = true;
+      const compactHeap = this.formatCompactHeapSummary(6, heapUpdatedNames);
       const heapManifest = req.emitHeapManifest ? this.formatHeapManifest() : undefined;
       const memory = this.getMemoryStats();
       return {
@@ -4681,6 +4684,10 @@ export class V8ReplEngine {
         ...(alsCtx.promptsRead ? { promptsRead: true } : {}),
       };
     } catch (err: any) {
+      if (!this.hydrationNoticeEmitted) {
+        this.pendingHydratedHeapNames = [];
+        this.hydrationNoticeEmitted = true;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const isTimeout =
         Boolean(err?.__jeitoTimeout) ||

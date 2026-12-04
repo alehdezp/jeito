@@ -644,6 +644,14 @@ function formatParamPreview(param: ts.ParameterDeclaration): string {
 }
 
 function formatFunctionSignature(name: string, fn: ts.SignatureDeclarationBase): string {
+  const isAsync =
+    hasModifier(fn, ts.SyntaxKind.AsyncKeyword)
+    || Boolean(
+      fn.type
+      && ts.isTypeReferenceNode(fn.type)
+      && ts.isIdentifier(fn.type.typeName)
+      && fn.type.typeName.text === "Promise",
+    );
   const params = fn.parameters.slice(0, 4).map((p) => formatParamPreview(p));
   if (fn.parameters.length > 4) params.push("...");
   let inner = params.join(", ");
@@ -654,13 +662,15 @@ function formatFunctionSignature(name: string, fn: ts.SignatureDeclarationBase):
     const openBraces = (prefix.match(/\{/g)?.length ?? 0) - (prefix.match(/\}/g)?.length ?? 0);
     inner = openBraces > 0 ? `${prefix}, ... ${"}".repeat(openBraces)}` : `${prefix}, ...`;
   }
-  return `${name}(${inner})`;
+  return `${isAsync ? "async " : ""}${name}(${inner})`;
 }
 
 function renameSignaturePrefix(sig: string, newName: string): string {
-  const paren = sig.indexOf("(");
-  if (paren < 0) return newName;
-  return `${newName}${sig.slice(paren)}`;
+  const asyncPrefix = sig.startsWith("async ") ? "async " : "";
+  const rest = asyncPrefix ? sig.slice(6) : sig;
+  const paren = rest.indexOf("(");
+  if (paren < 0) return `${asyncPrefix}${newName}`;
+  return `${asyncPrefix}${newName}${rest.slice(paren)}`;
 }
 
 function isPureExpr(
