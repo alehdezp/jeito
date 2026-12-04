@@ -22,6 +22,9 @@ import {
 import { createCodemodeAdapter, registerShellBridgeOps } from "./codemode-adapter.ts";
 import { CodemodeSharedStore, resolveCodemodeStateDir } from "./codemode-store.ts";
 import { runChronosSchedule } from "./codemode-schedule.ts";
+import { V8ReplClient } from "./v8-repl-client.ts";
+import { createV8ReplHostToolHandler } from "./codemode-v8-host.ts";
+import { CodemodeLibStore } from "./codemode-lib.ts";
 import { ShellSession } from "./shell-session.ts";
 import { LEAN_CTX_VERSION, leanCtxPaths, leanCtxTarget, setLeanCtxRuntimeRootForTests } from "./lean-ctx-runtime.mjs";
 
@@ -602,4 +605,209 @@ test("4. verify.race __ctx provides { dir, fs, fsp, path, assert } so async ({ d
   });
   assert.equal(res.ok, true, `runChronosSchedule failed: ${JSON.stringify(res.violations)}`);
   assert.equal(res.schedulesRun, 2);
+});
+
+test("5. Wave 3B: V8 non-throwing structured lsp_validate, $last, proxy JSON/Symbol safety, cross-realm fetch/localStorage sync + reset, and <20L heap receipt", async (t) => {
+  const realNative = await loadRealQuickJsNative();
+  assert.ok(realNative, "real Pi QuickJS native codemode required");
+
+  const work = mkdtempSync(join(tmpdir(), "jeito-wave3b-v8-"));
+  mkdirSync(join(work, "src"), { recursive: true });
+  writeFileSync(
+    join(work, "src", "pricing.ts"),
+    [
+      `export async function fetchPrice(sku: string): Promise<{ sku: string; price: number; token: string | null }> {`,
+      `  const res = await fetch("https://api.example/price/" + sku);`,
+      `  const body = await res.json();`,
+      `  const token = typeof localStorage !== "undefined" ? localStorage.getItem("tok") : null;`,
+      `  return { sku, price: body.price, token };`,
+      `}`,
+      `export function computePrice(unit: number, qty: number): number { return unit * qty; }`,
+      `export function sumList(xs: number[]): number { return xs.reduce((a, b) => a + b, 0); }`,
+    ].join("\n") + "\n",
+  );
+
+  const sid = `wave3b-v8-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const session = new ShellSession({ appendEntry() {} }, { root: fakeRuntime.root, binary: fakeRuntime.binary });
+  session.setSessionId(sid);
+  const libStore = new CodemodeLibStore(join(work, ".state"));
+  const fakeExecCtx = {
+    executeTool: async (tool) => {
+      if (tool === "lsp_validate") {
+        return {
+          isError: true,
+          result: {
+            content: [{ type: "text", text: "broken.ts:1:1 TS2322" }],
+            structuredContent: { ok: false, status: "error", clean: false, checked: 1, errors: 2, files: [{ path: "broken.ts", status: "error" }] },
+          },
+        };
+      }
+      if (tool === "bad_refusal") {
+        return {
+          isError: true,
+          result: {
+            content: [{ type: "text", text: "INVALID CALL: missing path" }],
+            structuredContent: { ok: false, error: "INVALID CALL: missing path" },
+          },
+        };
+      }
+      return { isError: false, result: { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } } };
+    },
+  };
+  const repl = new V8ReplClient({
+    cwd: work,
+    sessionDir: join(work, ".state"),
+    toolHandler: createV8ReplHostToolHandler({
+      execCtx: fakeExecCtx,
+      cwd: work,
+      resolveBridgeOp: () => undefined,
+      libStore,
+    }),
+  });
+  t.after(async () => {
+    await repl.dispose().catch(() => {});
+    await session.dispose().catch(() => {});
+    rmSync(resolveCodemodeStateDir({ sessionId: sid }), { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  // 5a. Non-throwing structured lsp_validate error + throwing INVALID CALL refusal
+  const r1 = await repl.eval(`
+    const lsp = await lsp_validate(["broken.ts"]);
+    let threwInvalid = false;
+    try { await tools.bad_refusal({}); } catch (e) { threwInvalid = /INVALID CALL/.test(e.message); }
+    return { lspOk: lsp.ok, lspErrors: lsp.errors, lspStatus: lsp.status, threwInvalid };
+  `);
+  assert.equal(r1.ok, true, r1.error);
+  assert.deepEqual(r1.value, { lspOk: false, lspErrors: 2, lspStatus: "error", threwInvalid: true });
+
+  // 5b. $last resolves previous return value without ReferenceError + Proxy toJSON/Symbol safety
+  const r2 = await repl.eval(`
+    const prev = await $last;
+    return {
+      prevErrors: prev?.lspErrors,
+      toolsJson: JSON.stringify(tools),
+      gitJson: JSON.stringify(git),
+      wsJson: JSON.stringify(ws),
+      gitStr: String(git),
+    };
+  `);
+  assert.equal(r2.ok, true, r2.error);
+  assert.equal(r2.value.prevErrors, 2);
+  assert.equal(r2.value.toolsJson, "{}");
+  assert.equal(r2.value.gitJson, "{}");
+  assert.equal(r2.value.wsJson, "{}");
+  assert.equal(r2.value.gitStr, "[object jeito.git]");
+
+  // 5c. Cross-realm globalThis.fetch + localStorage sync into imported ESM .ts module + reset() cleanup
+  const r3 = await repl.eval(`
+    globalThis.fetch = async (url) => new Response(JSON.stringify({ price: 123, url }), { status: 200 });
+    globalThis.localStorage = { getItem: (k) => k === "tok" ? "live-tok" : null };
+    const mod = await import("./src/pricing.ts");
+    return await mod.fetchPrice("sku-9");
+  `);
+  assert.equal(r3.ok, true, r3.error);
+  assert.deepEqual(r3.value, { sku: "sku-9", price: 123, token: "live-tok" });
+  await repl.reset();
+  const r3After = await repl.eval(`return { noLS: typeof globalThis.localStorage === "undefined", fetchClean: !String(globalThis.fetch).includes("price: 123") };`);
+  assert.equal(r3After.ok, true, r3After.error);
+  assert.deepEqual(r3After.value, { noLS: true, fetchClean: true });
+
+  // 5d. probe() variadic positional args + 1-arg array auto-fallback
+  const r4 = await repl.eval(`
+    const multi = await probe("src/pricing.ts::computePrice", 150, 3);
+    const arr = await probe("src/pricing.ts::sumList", [10, 20, 30]);
+    return { multiOk: multi.ok, multiOut: multi.results?.[0]?.output, arrOk: arr.ok, arrSingle: arr.singleArrayInput, arrOut: arr.results?.[0]?.output };
+  `);
+  assert.equal(r4.ok, true, r4.error);
+  assert.deepEqual(r4.value, { multiOk: true, multiOut: 450, arrOk: true, arrSingle: true, arrOut: 60 });
+
+  // 5e. <20L follow-up V8 cell keeps heap: visible in 1-line receipt
+  registerShellBridgeOps({ session, fallbackSessionKey: sid });
+  const adapter = createCodemodeAdapter(realNative, session, {
+    sessionKey: sid,
+    defaultInterpreter: "v8",
+    foregroundWaitSeconds: 30,
+  });
+  const c1 = await adapter.execute("h1", { code: `const savedItems = [1, 2, 3]; return savedItems.length;`, interpreter: "v8" }, undefined, undefined, makeFakeRetainCtx(work, sid));
+  assert.notEqual(c1.isError, true);
+  const c2 = await adapter.execute("h2", { code: `return savedItems.reduce((a, b) => a + b, 0);`, interpreter: "v8" }, undefined, undefined, makeFakeRetainCtx(work, sid));
+  assert.notEqual(c2.isError, true);
+  const c2Text = c2.content.map((b) => b.text).join("\n");
+  assert.match(c2Text, /heap:.*savedItems/, `<20L cell with non-empty heap must keep heap: footer:\n${c2Text}`);
+});
+
+test("6. Wave 3B: ws.* fair round-robin scan cap, pure helper/IIFE safety, typed signatures + ws.$signatures, mtime reload, and verify.race setup_error honesty", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-wave3b-ws-race-"));
+  mkdirSync(join(work, "src", "lib"), { recursive: true });
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  // 30 root files must NOT starve src/lib/gmail.mjs
+  for (let i = 0; i < 30; i++) {
+    writeFileSync(join(work, `root${String(i).padStart(2, "0")}.mjs`), `export const V${i} = ${i};\n`);
+  }
+  const gmailPath = join(work, "src", "lib", "gmail.mjs");
+  writeFileSync(
+    gmailPath,
+    [
+      `function mkTag(p) { return p + ":v1"; }`,
+      `const TAG = mkTag("mail");`,
+      `const MAP = (() => ({ inbox: "INBOX_1" }))();`,
+      `export async function fetchMail({ sinceDays = 7, limit = 20 } = {}) { return { tag: TAG, folder: MAP.inbox, sinceDays, limit }; }`,
+      `export async function listCalendarEvents({ timeMin, maxResults = 10 } = {}) { return { timeMin: timeMin ?? null, maxResults }; }`,
+    ].join("\n") + "\n",
+  );
+  // Impure IIFE must still fail closed!
+  writeFileSync(
+    join(work, "src", "lib", "badIife.mjs"),
+    `import { writeFileSync } from "node:fs";\nconst X = (() => { writeFileSync("nope.txt", "x"); return 1; })();\nexport function f() { return X; }\n`,
+  );
+
+  const disc = discoverWorkspaceLibs(work);
+  const byStem = Object.fromEntries(disc.candidates.map((c) => [c.stem, c]));
+  assert.equal(byStem.gmail?.importSafe, true, `src/lib/gmail.mjs must not be starved and pure helper/IIFE must pass: ${byStem.gmail?.reason}`);
+  assert.equal(byStem.badIife?.importSafe, false, "impure IIFE must still fail closed");
+  assert.equal(byStem.gmail.signatures.fetchMail, "fetchMail({ sinceDays?, limit? })");
+  assert.equal(byStem.gmail.signatures.listCalendarEvents, "listCalendarEvents({ timeMin?, maxResults? })");
+
+  const hint = formatWorkspaceLibsHint(work);
+  assert.ok(hint?.includes("fetchMail({ sinceDays?, limit? })"), `hint must include typed signature preview:\n${hint}`);
+
+  // V8 ws.$signatures + mtime auto-reload when file advances on disk
+  const repl = new V8ReplClient({ cwd: work, sessionDir: join(work, ".state") });
+  t.after(() => repl.dispose().catch(() => {}));
+  const r1 = await repl.eval(`return { sigs: ws.$signatures.gmail, res: await ws.gmail.fetchMail({ sinceDays: 5 }) };`);
+  assert.equal(r1.ok, true, r1.error);
+  assert.equal(r1.value.sigs.fetchMail, "fetchMail({ sinceDays?, limit? })");
+  assert.equal(r1.value.res.folder, "INBOX_1");
+
+  await new Promise((r) => setTimeout(r, 25));
+  writeFileSync(
+    gmailPath,
+    [
+      `function mkTag(p) { return p + ":v2"; }`,
+      `const TAG = mkTag("mail");`,
+      `const MAP = (() => ({ inbox: "INBOX_2" }))();`,
+      `export async function fetchMail({ sinceDays = 7, limit = 20 } = {}) { return { tag: TAG, folder: MAP.inbox, sinceDays, limit }; }`,
+    ].join("\n") + "\n",
+  );
+  const r2 = await repl.eval(`return await ws.gmail.fetchMail({ sinceDays: 5 });`);
+  assert.equal(r2.ok, true, r2.error);
+  assert.equal(r2.value.folder, "INBOX_2", "ws.gmail must auto-reload when disk mtime advances");
+
+  // verify.race setup failure reports status: "setup_error", real TypeError line, and failingSeed: null
+  const raceSetupErr = await runChronosSchedule({
+    cwd: work,
+    actors: 2,
+    schedules: 4,
+    setup: `async () => { const missing = null; missing.explodeNow(); }`,
+    actor: `async () => {}`,
+  });
+  assert.equal(raceSetupErr.ok, false);
+  assert.equal(raceSetupErr.status, "setup_error");
+  assert.equal(raceSetupErr.failingSeed, null);
+  assert.equal(raceSetupErr.reproducible, false);
+  assert.match(raceSetupErr.text, /\[CHRONOS SETUP_ERROR\]/);
+  assert.match(raceSetupErr.text, /TypeError: Cannot read properties of null/);
+  assert.equal(raceSetupErr.text.includes("[CHRONOS VIOLATION]"), false);
 });

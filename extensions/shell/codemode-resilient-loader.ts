@@ -663,9 +663,62 @@ export interface ProbeResult {
   passed: number;
   failed: number;
   runs?: number;
+  singleArrayInput?: boolean;
   results?: Array<{ index: number; input: unknown; output?: unknown; ok: boolean; error?: string }>;
   counterexample?: { runIndex: number; input: unknown; output?: unknown; error?: string };
   error?: string;
+}
+
+const KNOWN_PROBE_OPTION_KEYS = new Set([
+  "cwd",
+  "spread",
+  "timeoutMs",
+  "exportName",
+  "resolveBareSymbol",
+  "singleInvocation",
+]);
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+export function isProbeOptionsObject(val: unknown, allowEmpty = false): val is Record<string, unknown> {
+  if (!isPlainObject(val)) return false;
+  const keys = Object.keys(val);
+  if (keys.length === 0) return allowEmpty;
+  return keys.every((k) => KNOWN_PROBE_OPTION_KEYS.has(k));
+}
+
+/**
+ * Normalize variadic `probe(target, ...rest)` arguments:
+ * - `probe("calc.ts::computePrice", 150, 3)` -> single positional invocation with args `[150, 3]`
+ * - `probe("calc.ts::computePrice", [[150, 3]], { cwd })` -> rows + options
+ * - `probe("calc.ts::computePrice", { gen, expect }, { cwd })` -> invariant + options
+ */
+export function normalizeProbeCallArgs(rest: unknown[]): { inputs: unknown; opts: Record<string, unknown> } {
+  if (rest.length === 0) return { inputs: [], opts: {} };
+  if (rest.length === 1) return { inputs: rest[0], opts: {} };
+  if (rest.length === 2) {
+    const [first, second] = rest;
+    if (second === undefined) return { inputs: first, opts: {} };
+    const firstIsCollectionOrInvariant =
+      Array.isArray(first)
+      || (isPlainObject(first) && ("gen" in first || "expect" in first));
+    if (isProbeOptionsObject(second, firstIsCollectionOrInvariant)) {
+      return { inputs: first, opts: second };
+    }
+    return { inputs: [first, second], opts: { spread: true, singleInvocation: true } };
+  }
+  const last = rest[rest.length - 1];
+  if (isProbeOptionsObject(last, false)) {
+    return {
+      inputs: rest.slice(0, -1),
+      opts: { ...last, spread: true, singleInvocation: true },
+    };
+  }
+  return { inputs: rest, opts: { spread: true, singleInvocation: true } };
 }
 
 function parseProbeTarget(spec: string, cwd: string): { absPath: string; relPath: string; symbol: string } {
@@ -723,7 +776,14 @@ function invokeProbeTarget(fn: (...args: any[]) => any, input: unknown, spreadOp
 export async function evaluateProbe(
   spec: string,
   inputsOrInvariant: unknown[] | ProbeInvariantSpec,
-  opts: { cwd?: string; spread?: boolean; resolveBareSymbol?: (symbol: string, cwd: string) => Promise<string | null> } = {},
+  opts: {
+    cwd?: string;
+    spread?: boolean;
+    singleInvocation?: boolean;
+    timeoutMs?: number;
+    exportName?: string;
+    resolveBareSymbol?: (symbol: string, cwd: string) => Promise<string | null>;
+  } = {},
 ): Promise<ProbeResult> {
   const start = performance.now();
   const cwd = resolve(opts.cwd || process.cwd());
@@ -767,7 +827,7 @@ export async function evaluateProbe(
   }
 
   // Mode B: { gen, runs, expect } invariant check
-  if (inputsOrInvariant && typeof inputsOrInvariant === "object" && !Array.isArray(inputsOrInvariant)) {
+  if (!opts.singleInvocation && inputsOrInvariant && typeof inputsOrInvariant === "object" && !Array.isArray(inputsOrInvariant)) {
     const inv = inputsOrInvariant as ProbeInvariantSpec;
     const genFn = compileProbeHelperFn(inv.gen, "gen");
     const expectFn = compileProbeHelperFn(inv.expect, "expect");
@@ -838,6 +898,8 @@ export async function evaluateProbe(
 
   // Mode A: Array of input rows
   const isFlatMultiArgTuple =
+    !opts.singleInvocation
+    &&
     Array.isArray(inputsOrInvariant)
     && inputsOrInvariant.length > 1
     && opts.spread !== false
@@ -845,9 +907,21 @@ export async function evaluateProbe(
     && inputsOrInvariant.every(
       (el) => !Array.isArray(el) && !(el !== null && typeof el === "object" && "args" in (el as Record<string, unknown>)),
     );
-  const rows = Array.isArray(inputsOrInvariant)
-    ? (isFlatMultiArgTuple ? [inputsOrInvariant] : inputsOrInvariant)
-    : [inputsOrInvariant];
+  const rows = opts.singleInvocation
+    ? [inputsOrInvariant]
+    : Array.isArray(inputsOrInvariant)
+      ? (isFlatMultiArgTuple ? [inputsOrInvariant] : inputsOrInvariant)
+      : [inputsOrInvariant];
+  const canTrySingleArrayFallback =
+    !opts.singleInvocation
+    && !isFlatMultiArgTuple
+    && opts.spread !== true
+    && Array.isArray(inputsOrInvariant)
+    && inputsOrInvariant.length > 0
+    && targetVal.length === 1
+    && inputsOrInvariant.every(
+      (el) => !Array.isArray(el) && !(el !== null && typeof el === "object" && "args" in (el as Record<string, unknown>) && "expect" in (el as Record<string, unknown>)),
+    );
   const results: Array<{ index: number; input: unknown; output?: unknown; ok: boolean; error?: string }> = [];
   let passed = 0;
   let failed = 0;
@@ -876,12 +950,39 @@ export async function evaluateProbe(
       else failed++;
       results.push({ index: i, input: row, output, ok: rowOk, ...(rowErr ? { error: rowErr } : {}) });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (
+        i === 0
+        && canTrySingleArrayFallback
+        && (err instanceof TypeError || /\bTypeError\b/.test(errMsg))
+        && /is not a function/i.test(errMsg)
+      ) {
+        try {
+          const singleOutput = await targetVal(inputsOrInvariant);
+          const durationMs = Number((performance.now() - start).toFixed(2));
+          return {
+            ok: true,
+            mode: "rows",
+            singleArrayInput: true,
+            target: spec,
+            path: relPath,
+            symbol,
+            exported,
+            durationMs,
+            passed: 1,
+            failed: 0,
+            results: [{ index: 0, input: inputsOrInvariant, output: singleOutput, ok: true }],
+          };
+        } catch {
+          // Fall through and report original scalar-row errors if single-array retry also fails.
+        }
+      }
       failed++;
       results.push({
         index: i,
         input: row,
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: errMsg,
       });
     }
   }

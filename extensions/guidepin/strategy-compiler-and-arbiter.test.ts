@@ -661,3 +661,49 @@ test("4-Stage Strategy Compiler Stage 1 Linter rejects bad rules & Stage 2 Repla
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Wave 3B: SignalRingBuffer gates <subagent_report> strictly to subagent tools & HookArbiter isolates settle state per sessionId", () => {
+  // 1. Reading guidepin source files containing `<subagent_report` must NEVER increment subagentReceiptsSinceReanchor
+  const bus = new SignalRingBuffer();
+  bus.observeToolResult({
+    toolName: "read",
+    input: { path: "extensions/guidepin/index.ts" },
+    content: [{ type: "text", text: 'text.includes("<subagent_report ")\nSub-agent "worker" completed' }],
+  });
+  bus.observeToolResult({
+    toolName: "read",
+    input: { path: "extensions/guidepin/signal-bus.ts" },
+    content: [{ type: "text", text: 'if (/<subagent_report\\b/i.test(text)) return true;' }],
+  });
+  assert.equal(bus.snapshot().subagentReceiptsSinceReanchor, 0, "read() must NEVER fire bogus subagent receipts");
+
+  // Genuine subagent tool results DO increment subagentReceiptsSinceReanchor
+  bus.observeToolResult({
+    toolName: "subagent",
+    input: { name: "scout" },
+    content: [{ type: "text", text: '<subagent_report from="scout">done</subagent_report>' }],
+  });
+  assert.equal(bus.snapshot().subagentReceiptsSinceReanchor, 1);
+
+  // 2. Global HookArbiter scopes settle-continuation state strictly by sessionId
+  const arbiter = createHookArbiter();
+  const calm = { inFlightParallelCalls: 1, midEditBatch: false, turnsSinceVerifyOrGraph: 5 };
+  const cand = {
+    id: "completion-claim-gate",
+    tier: 2 as const,
+    phase: "agent_before_settle" as const,
+    confidence: 1.0,
+    dedupeKey: "completion-claim-gate",
+    targetHash: "1:0",
+    text: "Run tests before claiming green.",
+    isMechanicalGate: true,
+  };
+  assert.equal(arbiter.claimSettleSlot(cand, calm, "sess-A").accepted, true);
+  assert.equal(arbiter.hasSettledThisTurn("sess-A"), true);
+  assert.equal(arbiter.hasSettledThisTurn("sess-B"), false, "sess-A settle must NEVER bleed into sess-B");
+  assert.equal(arbiter.claimSettleSlot(cand, calm, "sess-B").accepted, true, "sess-B must claim its own settle slot independently");
+  assert.equal(arbiter.hasSettledThisTurn("sess-B"), true);
+  arbiter.onUserTurn("sess-A");
+  assert.equal(arbiter.hasSettledThisTurn("sess-A"), false);
+  assert.equal(arbiter.hasSettledThisTurn("sess-B"), true, "onUserTurn(sess-A) must not clear sess-B");
+});

@@ -20,6 +20,7 @@ import { isDate, isMap, isNativeError, isRegExp, isSet } from "node:util/types";
 import * as vm from "node:vm";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
+import { createEgoTabClient } from "./codemode-ego.ts";
 import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
 import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
@@ -2449,10 +2450,14 @@ export class V8ReplEngine {
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
-  private readonly wsLoadedModules = new Map<string, { absPath: string; mtimeMs: number; mod: Record<string, unknown> }>();
+  private readonly wsLoadedModules = new Map<string, { absPath: string; mtimeMs: number; size: number; mod: Record<string, unknown> }>();
+  private wsReloadSeq = 0;
   private currentEpoch = 0;
   private currentSessionSnapshot: SessionSnapshotPayload = {};
   private currentCallData: unknown = undefined;
+  private lastEvalValue: unknown = undefined;
+  private readonly originalHostWebGlobals = new Map<string, PropertyDescriptor | undefined>();
+  private hostWebGlobalsSnapshotted = false;
 
   private readonly session = new inspector.Session();
   private readonly contextIdByName = new Map<string, number>();
@@ -2482,6 +2487,81 @@ export class V8ReplEngine {
     this.softMemoryLimitMB = opts.softMemoryLimitMB ?? DEFAULT_SOFT_MEMORY_LIMIT_MB;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30_000;
     this.hostCall = opts.hostCall;
+    this.snapshotOriginalHostWebGlobals();
+  }
+
+  private static readonly SYNCED_WEB_GLOBALS = [
+    "fetch",
+    "localStorage",
+    "sessionStorage",
+    "Response",
+    "Request",
+    "Headers",
+    "crypto",
+  ] as const;
+
+  private snapshotOriginalHostWebGlobals(): void {
+    if (this.hostWebGlobalsSnapshotted) return;
+    this.hostWebGlobalsSnapshotted = true;
+    for (const key of V8ReplEngine.SYNCED_WEB_GLOBALS) {
+      this.originalHostWebGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    }
+  }
+
+  private setHostWebGlobal(key: string, value: unknown): void {
+    if (this.readOnly && key === "fetch") return;
+    if (value === undefined && !this.originalHostWebGlobals.get(key)) {
+      try { delete (globalThis as Record<string, unknown>)[key]; } catch {}
+      return;
+    }
+    try {
+      Object.defineProperty(globalThis, key, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: key === "fetch" || key === "crypto" || key === "localStorage" || key === "sessionStorage",
+      });
+    } catch {
+      try { (globalThis as Record<string, unknown>)[key] = value; } catch {}
+    }
+  }
+
+  private restoreHostWebGlobals(): void {
+    for (const key of V8ReplEngine.SYNCED_WEB_GLOBALS) {
+      const orig = this.originalHostWebGlobals.get(key);
+      try {
+        if (orig) {
+          Object.defineProperty(globalThis, key, orig);
+        } else {
+          delete (globalThis as Record<string, unknown>)[key];
+        }
+      } catch {}
+    }
+  }
+
+  private installSyncedWebGlobals(target: Record<string, unknown>): void {
+    for (const key of V8ReplEngine.SYNCED_WEB_GLOBALS) {
+      if (this.readOnly && key === "fetch") continue;
+      Object.defineProperty(target, key, {
+        enumerable: key === "fetch" || key === "crypto",
+        configurable: true,
+        get: () => (globalThis as Record<string, unknown>)[key],
+        set: (val: unknown) => {
+          this.setHostWebGlobal(key, val);
+        },
+      });
+    }
+  }
+
+  private syncRedefinedWebGlobalsFromMain(): void {
+    for (const key of V8ReplEngine.SYNCED_WEB_GLOBALS) {
+      if (this.readOnly && key === "fetch") continue;
+      const desc = Object.getOwnPropertyDescriptor(this.mainGlobals, key);
+      if (desc && !desc.get && !desc.set && "value" in desc) {
+        this.setHostWebGlobal(key, desc.value);
+        this.installSyncedWebGlobals(this.mainGlobals);
+      }
+    }
   }
 
   async init(): Promise<void> {
@@ -2719,6 +2799,21 @@ export class V8ReplEngine {
         this.notifyRepoMutation(res.mutatedPaths, this.currentEpoch + 1);
       }
       if (!res.ok) {
+        const hasStructuredObj =
+          res.value !== undefined
+          && res.value !== null
+          && typeof res.value === "object"
+          && !Array.isArray(res.value);
+        const errText = typeof res.error === "string" ? res.error : "";
+        const valErr = hasStructuredObj && typeof (res.value as Record<string, unknown>).error === "string"
+          ? String((res.value as Record<string, unknown>).error)
+          : "";
+        const isHardRefusal = (s: string): boolean =>
+          /^\s*INVALID CALL:/i.test(s)
+          || /\b(?:Host tool .* not connected|Host tool .* unavailable|Bridge op .* unavailable|capability denied|Security refusal|Secret workspace path refused|Caller-supplied .* disallowed|Unknown tool)\b/i.test(s);
+        if (hasStructuredObj && !isHardRefusal(errText) && !isHardRefusal(valErr)) {
+          return res.value;
+        }
         throw new Error(res.error || `Tool '${tool}' failed`);
       }
       return res.value;
@@ -2833,54 +2928,61 @@ export class V8ReplEngine {
     };
     globals.lsp_validate = makeToolFn("lsp_validate", "paths");
     globals.jobs = makeToolFn("jobs", "id");
+    const PROXY_RESERVED_PROPS = new Set([
+      "then",
+      "catch",
+      "finally",
+      "toJSON",
+      "valueOf",
+      "toString",
+      "inspect",
+      "constructor",
+      "prototype",
+      "__esModule",
+      "$$typeof",
+    ]);
+    const resolveReservedProxyProp = (target: object, prop: string | symbol, tag: string): { handled: boolean; value?: unknown } => {
+      if (prop === Symbol.toStringTag) return { handled: true, value: tag };
+      if (typeof prop === "symbol") return { handled: true, value: undefined };
+      if (!PROXY_RESERVED_PROPS.has(prop)) return { handled: false };
+      if (prop === "toString") return { handled: true, value: () => `[object ${tag}]` };
+      if (prop === "valueOf") return { handled: true, value: () => target };
+      if (prop === "constructor") return { handled: true, value: Object };
+      return { handled: true, value: undefined };
+    };
     globals.tools = new Proxy({}, {
-      get(_t, prop) {
+      get(t, prop) {
+        const reserved = resolveReservedProxyProp(t, prop, "jeito.tools");
+        if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         return makeToolFn(prop);
       },
     });
     globals.ego = new Proxy({}, {
-      get(_t, prop) {
+      get(t, prop) {
+        const reserved = resolveReservedProxyProp(t, prop, "jeito.ego");
+        if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         if (prop === "tab") {
-          return (tabName: string) => {
-            const name = String(tabName ?? "").trim() || "main";
-            return {
-              name,
-              goto: async (url: string, opts: Record<string, unknown> = {}) =>
-                invokeHostTool("ego.tabGoto", [name, url, opts && typeof opts === "object" ? opts : {}]),
-              snapshot: async (opts: Record<string, unknown> = {}) => {
-                const res = await invokeHostTool("ego.snapshot", [{ ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }]);
-                return res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res;
-              },
-              act: async (ref: unknown, action?: unknown, opts: Record<string, unknown> = {}) => {
-                const payload = ref && typeof ref === "object" && !Array.isArray(ref)
-                  ? { ...(ref as Record<string, unknown>), page: name, preserveDefaultPage: true }
-                  : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true };
-                const res = await invokeHostTool("ego.act", [payload]);
-                return res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res;
-              },
-              eval: async (jsBody: string, opts: Record<string, unknown> = {}) => {
-                const res = await invokeHostTool("ego.run", [String(jsBody ?? ""), { ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }]);
-                return res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res;
-              },
-              audit: async (opts: Record<string, unknown> = {}) =>
-                invokeHostTool("ego.tabAudit", [name, opts && typeof opts === "object" ? opts : {}]),
-            };
-          };
+          return (tabName: string) =>
+            createEgoTabClient(tabName, (op, payload) => invokeHostTool(op, [payload]));
         }
         return async (...args: unknown[]) => invokeHostTool(`ego.${prop}`, args);
       },
     });
     globals.ws = this.buildWorkspaceLibsProxy();
     globals.s1 = new Proxy({}, {
-      get(_t, prop) {
+      get(t, prop) {
+        const reserved = resolveReservedProxyProp(t, prop, "jeito.s1");
+        if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         return async (...args: unknown[]) => invokeHostTool(`s1.${prop}`, args);
       },
     });
     globals.verify = new Proxy({}, {
-      get(_t, prop) {
+      get(t, prop) {
+        const reserved = resolveReservedProxyProp(t, prop, "jeito.verify");
+        if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         return async (...args: unknown[]) => {
           let payloadArgs: unknown[] = args;
@@ -3082,7 +3184,14 @@ export class V8ReplEngine {
     };
     const txBaseFn = (fn: (t: any) => unknown) => txTransaction(fn);
     globals.tx = new Proxy(txBaseFn, {
-      get(_t, prop) {
+      get(t, prop) {
+        if (prop === Symbol.toStringTag) return "jeito.tx";
+        if (typeof prop === "symbol") return undefined;
+        if (PROXY_RESERVED_PROPS.has(prop)) {
+          return prop === "toJSON" || prop === "inspect" || prop === "then" || prop === "catch" || prop === "finally"
+            ? undefined
+            : Reflect.get(t, prop);
+        }
         if (typeof prop !== "string") return undefined;
         if (prop === "transaction") return txTransaction;
         if (prop === "fork") {
@@ -3104,14 +3213,23 @@ export class V8ReplEngine {
 
     // Full main @ 223a789 organ surface inside the live V8 REPL
     const makeNamespaceProxy = (ns: string) => new Proxy({}, {
-      get(_t, prop) {
+      get(t, prop) {
+        const reserved = resolveReservedProxyProp(t, prop, `jeito.${ns}`);
+        if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         return async (...args: unknown[]) => invokeHostTool(`${ns}.${prop}`, args);
       },
     });
     const probeBaseFn = async (...args: unknown[]) => invokeHostTool("probe.call", args);
     globals.probe = new Proxy(probeBaseFn, {
-      get(_t, prop) {
+      get(t, prop) {
+        if (prop === Symbol.toStringTag) return "jeito.probe";
+        if (typeof prop === "symbol") return undefined;
+        if (PROXY_RESERVED_PROPS.has(prop)) {
+          return prop === "toJSON" || prop === "inspect" || prop === "then" || prop === "catch" || prop === "finally"
+            ? undefined
+            : Reflect.get(t, prop);
+        }
         if (typeof prop !== "string") return undefined;
         return async (...args: unknown[]) => invokeHostTool(`probe.${prop}`, args);
       },
@@ -3132,8 +3250,31 @@ export class V8ReplEngine {
     globals.delta = makeNamespaceProxy("delta");
     globals.web = makeNamespaceProxy("web");
     globals.survey = makeNamespaceProxy("survey");
-    globals.store = async (key: string, value: unknown) => invokeHostTool("store.set", [{ key, value }]);
+    globals.store = async (key: string, value: unknown) => {
+      if (key === "_last") this.lastEvalValue = value;
+      return invokeHostTool("store.set", [{ key, value }]);
+    };
     globals.load = async (key: string) => invokeHostTool("store.get", [{ key }]);
+    Object.defineProperty(globals, "$last", {
+      get: () => {
+        if (this.lastEvalValue !== undefined) return this.lastEvalValue;
+        if (this.hostCall) {
+          return invokeHostTool("store.get", [{ key: "_last" }])
+            .then(async (val) => {
+              if (val !== undefined) return val;
+              try {
+                return await invokeHostTool("frames.last", [{}]);
+              } catch {
+                return undefined;
+              }
+            })
+            .catch(() => undefined);
+        }
+        return undefined;
+      },
+      enumerable: false,
+      configurable: true,
+    });
 
     // Unified session surface `s` (aliased as `session`) with provenance-tracked `s.heap()` & `await s.rerun(name)`
     const sessionProxy = this.buildSessionGlobalProxy();
@@ -3198,6 +3339,10 @@ export class V8ReplEngine {
     for (const [errName] of V8ReplEngine.SHARED_ERROR_CTORS) {
       this.internalKeys.add(errName);
     }
+    for (const webKey of V8ReplEngine.SYNCED_WEB_GLOBALS) {
+      this.internalKeys.add(webKey);
+    }
+    this.internalKeys.add("$last");
     this.mainGlobals = { ...this.baseGlobals };
     // Preserve live getter for `data` (object spread above evaluates getters once to undefined)
     Object.defineProperty(this.mainGlobals, "data", {
@@ -3205,6 +3350,9 @@ export class V8ReplEngine {
       enumerable: true,
       configurable: true,
     });
+    const lastDesc = Object.getOwnPropertyDescriptor(this.baseGlobals, "$last");
+    if (lastDesc) Object.defineProperty(this.mainGlobals, "$last", lastDesc);
+    this.installSyncedWebGlobals(this.mainGlobals);
     this.attachInternalHelpers(this.mainGlobals);
 
     const name = `jeito-repl-main-${++this.ctxSeq}`;
@@ -3221,6 +3369,8 @@ export class V8ReplEngine {
     this.resetCount++;
     this.heapBindings.clear();
     this.wsLoadedModules.clear();
+    this.lastEvalValue = undefined;
+    this.restoreHostWebGlobals();
     this.createFreshMainContext();
     return this.getMemoryStats();
   }
@@ -3356,18 +3506,21 @@ export class V8ReplEngine {
     ): Promise<Record<string, unknown>> => {
       const cacheKey = `${callCwd}::${info.stem}`;
       let curMtime = 0;
+      let curSize = 0;
       try {
-        curMtime = REAL_FS.statSync(info.absPath).mtimeMs;
+        const st = REAL_FS.statSync(info.absPath);
+        curMtime = st.mtimeMs;
+        curSize = st.size;
       } catch {}
       const cached = this.wsLoadedModules.get(cacheKey);
-      if (cached && cached.absPath === info.absPath && cached.mtimeMs === curMtime) {
+      if (cached && cached.absPath === info.absPath && cached.mtimeMs === curMtime && cached.size === curSize) {
         return cached.mod;
       }
       const rawUrl = pathToFileURL(info.absPath).href;
-      const importUrl = cached ? `${rawUrl}?jeito_mtime=${Math.floor(curMtime)}` : rawUrl;
+      const importUrl = cached ? `${rawUrl}?jeito_mtime=${curMtime}&jeito_r=${++this.wsReloadSeq}` : rawUrl;
       const imported = (await import(importUrl)) as Record<string, unknown>;
       const modObj: Record<string, unknown> = { ...imported };
-      this.wsLoadedModules.set(cacheKey, { absPath: info.absPath, mtimeMs: curMtime, mod: modObj });
+      this.wsLoadedModules.set(cacheKey, { absPath: info.absPath, mtimeMs: curMtime, size: curSize, mod: modObj });
       const heapName = `ws.${info.stem}`;
       this.heapBindings.set(heapName, {
         name: heapName,
@@ -3389,14 +3542,29 @@ export class V8ReplEngine {
     };
 
     return new Proxy({} as Record<string, unknown>, {
-      get: (_t, prop) => {
+      get: (t, prop) => {
+        if (prop === Symbol.toStringTag) return "jeito.ws";
         if (typeof prop !== "string") return undefined;
-        if (prop === "then" || prop === "toJSON" || prop === "valueOf" || prop === "toString") return undefined;
+        if (prop === "toString") return () => "[object jeito.ws]";
+        if (prop === "valueOf") return () => t;
+        if (prop === "constructor") return Object;
+        if (prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON" || prop === "inspect") return undefined;
         const alsStore = evalAls.getStore();
         const callCwd = alsStore?.cwd ?? this.defaultCwd;
         const discovered = discoverWorkspaceLibs(callCwd);
         if (prop === "__list") {
-          return () => discovered.safeLibs.map((l) => ({ stem: l.stem, path: l.relPath, exports: l.exports }));
+          return () => discovered.safeLibs.map((l) => ({ stem: l.stem, path: l.relPath, exports: l.exports, signatures: l.signatures }));
+        }
+        if (prop === "$signatures") {
+          const out: Record<string, Record<string, string>> = {};
+          for (const l of discovered.safeLibs) {
+            const sigs: Record<string, string> = {};
+            for (const exp of l.exports) {
+              sigs[exp] = l.signatures[exp] ?? exp;
+            }
+            out[l.stem] = sigs;
+          }
+          return out;
         }
         const match = discovered.candidates.find((c) => c.stem === prop);
         if (!match) {
@@ -3417,25 +3585,32 @@ export class V8ReplEngine {
         }
         const cacheKey = `${callCwd}::${match.stem}`;
         let curMtime = 0;
+        let curSize = 0;
         try {
-          curMtime = REAL_FS.statSync(match.absPath).mtimeMs;
+          const st = REAL_FS.statSync(match.absPath);
+          curMtime = st.mtimeMs;
+          curSize = st.size;
         } catch {}
         const cached = this.wsLoadedModules.get(cacheKey);
-        if (cached && cached.absPath === match.absPath && cached.mtimeMs === curMtime) {
+        if (cached && cached.absPath === match.absPath && cached.mtimeMs === curMtime && cached.size === curSize) {
           alsStore?.readPaths.add(match.absPath);
           return cached.mod;
         }
-        const loadPromise = loadSafeModule(match, callCwd, alsStore);
+        let loadPromise: Promise<Record<string, unknown>> | null = null;
+        const ensureLoaded = () => (loadPromise ??= loadSafeModule(match, callCwd, alsStore));
         return new Proxy({} as Record<string, unknown>, {
-          get(_mt, mProp) {
-            if (mProp === "then") return loadPromise.then.bind(loadPromise);
-            if (mProp === "catch") return loadPromise.catch.bind(loadPromise);
-            if (mProp === "finally") return loadPromise.finally.bind(loadPromise);
+          get(mt, mProp) {
+            if (mProp === "then") { const p = ensureLoaded(); return p.then.bind(p); }
+            if (mProp === "catch") { const p = ensureLoaded(); return p.catch.bind(p); }
+            if (mProp === "finally") { const p = ensureLoaded(); return p.finally.bind(p); }
+            if (mProp === Symbol.toStringTag) return `jeito.ws.${prop}`;
             if (typeof mProp !== "string") return undefined;
-            const fresh = cached?.mod ?? undefined;
-            if (fresh && mProp in fresh) return fresh[mProp];
+            if (mProp === "toString") return () => `[object jeito.ws.${prop}]`;
+            if (mProp === "valueOf") return () => mt;
+            if (mProp === "constructor") return Object;
+            if (mProp === "toJSON" || mProp === "inspect") return undefined;
             return async (...callArgs: unknown[]) => {
-              const loaded = await loadPromise;
+              const loaded = await ensureLoaded();
               const target = loaded[mProp];
               if (typeof target !== "function") {
                 throw new TypeError(`ws.${prop}.${mProp} is not a function (use \`const mod = await ws.${prop}\` to read non-function exports)`);
@@ -3907,6 +4082,8 @@ export class V8ReplEngine {
     childSandbox.__import = (spec: string) =>
       evalAls.run(alsCtx, () => resolveAndImport(spec, alsCtx.cwd, alsCtx.sessionDir, alsCtx.readOnly));
     childSandbox.data = alsCtx.data ?? Object.freeze({});
+    const childLastDesc = Object.getOwnPropertyDescriptor(this.baseGlobals, "$last");
+    if (childLastDesc) Object.defineProperty(childSandbox, "$last", childLastDesc);
     childSandbox.process = Object.freeze({
       ...(this.baseGlobals.process as Record<string, unknown>),
       cwd: () => alsCtx.cwd,
@@ -4127,6 +4304,9 @@ export class V8ReplEngine {
 
       const rawValue = await this.extractRemoteObject(res.result);
       const safeValue = toIpcSafeValue(rawValue);
+      if (!isolated && rawValue !== undefined) {
+        this.lastEvalValue = rawValue;
+      }
       const promotedFunctions: Array<{ name: string; path: string }> = [];
       const heapUpdatedNames: string[] = [];
       if (alsCtx.wsLoadedNames && alsCtx.wsLoadedNames.size > 0) {
@@ -4233,6 +4413,7 @@ export class V8ReplEngine {
         try { REAL_FS.unlinkSync(tempDataPath); } catch {}
       }
       if (!isolated) {
+        this.syncRedefinedWebGlobalsFromMain();
         if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
           await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);
         }
@@ -4243,6 +4424,7 @@ export class V8ReplEngine {
   }
 
   close(): void {
+    this.restoreHostWebGlobals();
     try {
       this.session.disconnect();
     } catch {}

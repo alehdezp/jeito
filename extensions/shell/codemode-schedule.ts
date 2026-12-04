@@ -88,6 +88,7 @@ export type ChronosViolationKind =
   | "LOST_UPDATE_TOCTOU"
   | "UNSERIALIZED_CONFIG_CLOBBER"
   | "ASSERTION_OR_EXIT_FAIL"
+  | "SETUP_ERROR"
   | "TIMEOUT";
 
 export interface ChronosViolation {
@@ -99,7 +100,7 @@ export interface ChronosViolation {
 
 export interface ChronosScheduleResult {
   ok: boolean;
-  status: "pass" | "violation" | "untested_contention";
+  status: "pass" | "violation" | "untested_contention" | "setup_error";
   contentionTested: boolean;
   sharedPathsCount: number;
   sharedPaths: string[];
@@ -125,11 +126,27 @@ interface ActorRunOutcome {
 interface SingleScheduleOutcome {
   seed: string;
   failed: boolean;
+  setupFailed?: boolean;
   violations: ChronosViolation[];
   actors: ActorRunOutcome[];
   events: ChronosLedgerEvent[];
   sharedPaths: string[];
   elapsedMs: number;
+}
+
+function extractConciseErrorLine(stderr: string, stdout: string, fallback: string): string {
+  const combined = [stderr, stdout].filter(Boolean).join("\n");
+  const lines = combined
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const errLine =
+    lines.find((l) => /^(?:[A-Za-z0-9_]*Error|AssertionError|Uncaught(?:\s+[A-Za-z0-9_]*Error)?)\s*:/i.test(l))
+    || lines.find((l) => /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|AssertionError|Error)\s*:/i.test(l))
+    || lines.find((l) => !l.startsWith("file://") && !l.startsWith("at ") && !l.startsWith("Node.js ") && !/^\^+$/.test(l))
+    || lines[0]
+    || fallback;
+  return errLine.slice(0, 240);
 }
 
 // ---------------------------------------------------------------------------
@@ -758,14 +775,18 @@ async function executeOneSchedule(params: {
         timeoutMs: params.perScheduleTimeoutMs,
       });
       if (setupOutcome.timedOut || setupOutcome.exitCode !== 0) {
-        const msg = (setupOutcome.stderr || setupOutcome.stdout || `exit code ${setupOutcome.exitCode}`).trim().slice(0, 200);
+        const msg = setupOutcome.timedOut
+          ? `setup timed out after ${params.perScheduleTimeoutMs}ms`
+          : extractConciseErrorLine(setupOutcome.stderr, setupOutcome.stdout, `exit code ${setupOutcome.exitCode}`);
         return {
           seed: params.seed,
           failed: true,
+          setupFailed: true,
           violations: [{
-            kind: setupOutcome.timedOut ? "TIMEOUT" : "ASSERTION_OR_EXIT_FAIL",
+            kind: setupOutcome.timedOut ? "TIMEOUT" : "SETUP_ERROR",
             summary: `setup failed: ${msg}`,
             swimlane: [`[setup] ${msg}`],
+            details: { actorId: "setup", exitCode: setupOutcome.exitCode, stderr: setupOutcome.stderr.slice(0, 800) },
           }],
           actors: [setupOutcome],
           events: [],
@@ -886,11 +907,13 @@ async function executeOneSchedule(params: {
 
 function formatChronosText(result: Omit<ChronosScheduleResult, "text">): string {
   const lines: string[] = [];
-  const header = result.status === "untested_contention"
-    ? `[CHRONOS UNTESTED_CONTENTION: ${result.actors} actors touched 0 shared paths (disjoint per-actor tmpdirs?); point all actors at one shared directory/file to test real contention]`
-    : result.ok
-      ? `[CHRONOS PASS] ${result.schedulesRun} schedules clean · planes=[${result.planesCovered.join(", ")}]${result.actors >= 2 ? ` · sharedPaths=${result.sharedPathsCount}` : ""}`
-      : `[CHRONOS VIOLATION] seed=${result.failingSeed} reproducible=${result.reproducible ? "2/2" : "no"} (${result.schedulesRun} schedules)`;
+  const header = result.status === "setup_error"
+    ? `[CHRONOS SETUP_ERROR] setup failed before actors ran (not a race violation)`
+    : result.status === "untested_contention"
+      ? `[CHRONOS UNTESTED_CONTENTION: ${result.actors} actors touched 0 shared paths (disjoint per-actor tmpdirs?); point all actors at one shared directory/file to test real contention]`
+      : result.ok
+        ? `[CHRONOS PASS] ${result.schedulesRun} schedules clean · planes=[${result.planesCovered.join(", ")}]${result.actors >= 2 ? ` · sharedPaths=${result.sharedPathsCount}` : ""}`
+        : `[CHRONOS VIOLATION] seed=${result.failingSeed} reproducible=${result.reproducible ? "2/2" : "no"} (${result.schedulesRun} schedules)`;
   lines.push(header);
   for (const v of result.violations) {
     lines.push(`- ${v.kind}: ${v.summary}`);
@@ -982,7 +1005,8 @@ export async function runChronosSchedule(options: ChronosScheduleOptions): Promi
     }
 
     let reproducible = false;
-    if (firstFailure) {
+    const isSetupError = Boolean(firstFailure?.setupFailed);
+    if (firstFailure && !isSetupError) {
       const primaryKind = firstFailure.violations[0]?.kind;
       const [repro1, repro2] = await Promise.all([
         executeOneSchedule({
@@ -1016,11 +1040,13 @@ export async function runChronosSchedule(options: ChronosScheduleOptions): Promi
     const sharedPaths = Array.from(aggregatedSharedPaths).sort().slice(0, 20);
     const sharedPathsCount = sharedPaths.length;
     const untestedContention = !firstFailure && actors >= 2 && sharedPathsCount === 0;
-    const status: ChronosScheduleResult["status"] = firstFailure
-      ? "violation"
-      : untestedContention
-        ? "untested_contention"
-        : "pass";
+    const status: ChronosScheduleResult["status"] = isSetupError
+      ? "setup_error"
+      : firstFailure
+        ? "violation"
+        : untestedContention
+          ? "untested_contention"
+          : "pass";
     const contentionTested = actors >= 2 ? sharedPathsCount > 0 : false;
 
     const core: Omit<ChronosScheduleResult, "text"> = {
@@ -1031,7 +1057,7 @@ export async function runChronosSchedule(options: ChronosScheduleOptions): Promi
       sharedPaths,
       actors,
       schedulesRun,
-      failingSeed: firstFailure ? firstFailure.seed : null,
+      failingSeed: firstFailure && !isSetupError ? firstFailure.seed : null,
       reproducible,
       violations: firstFailure ? firstFailure.violations : [],
       planesCovered,

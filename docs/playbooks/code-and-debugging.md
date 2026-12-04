@@ -16,8 +16,10 @@ const [owner, callers] = await all([
 ]);
 // -> callers includes [callerPath#HASH] ±3L windows ready for immediate Turn-2 edit
 // Starting from an unknown clue or prop name? Trace directly without blind greps:
-// const spine = await refs("publish tunnel");
-// const propFlow = await refs("OptionSwitcher.config");
+// const topo = await refs("src/orders/");                                      // subsystem topology map
+// const fused = await refs({ queries: ["applyDiscount", "checkout", "tax"] }); // bridge/subgraph fusion
+// const spine = await refs("how pricing syncs to checkout");                   // plain-English cluster pinning
+// const propFlow = await refs("OptionSwitcher.config");                        // prop/value-trace
 ```
 
 Apply all coupled files in **one** atomic `edit` call so preflight and Tree-sitter syntax validation check every file before any byte hits disk:

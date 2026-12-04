@@ -6,6 +6,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { CodemodeBridgeHandler } from "./codemode-adapter.ts";
+import { buildEgoTabMethodSource } from "./codemode-ego.ts";
 import { CodemodeSharedStore, getSharedCodemodeStore } from "./codemode-store.ts";
 
 export { CodemodeSharedStore, getSharedCodemodeStore };
@@ -669,7 +670,7 @@ import { registerHooks } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
-import { installResilientLoader, evaluateProbe, saveContinuousProbe, loadSavedProbes, removeContinuousProbe, runSavedProbes } from ${JSON.stringify(RESILIENT_LOADER_URL)};
+import { installResilientLoader, evaluateProbe, normalizeProbeCallArgs, saveContinuousProbe, loadSavedProbes, removeContinuousProbe, runSavedProbes } from ${JSON.stringify(RESILIENT_LOADER_URL)};
 
 const SOCK = process.env.JEITO_RT_SOCK || "";
 const TOKEN = process.env.JEITO_RT_TOKEN || "";
@@ -1117,7 +1118,10 @@ globalThis.all = async (x, o) => {
 // 4b. In-process <20ms probe() + saved continuous probes (upgraded to bridge ops below when SOCK is active)
 {
   const _probeStateDir = () => STORE_PATH ? dirname(STORE_PATH) : process.cwd();
-  const _probeFn = (spec, inputs, opts) => evaluateProbe(String(spec ?? ""), inputs, { cwd: process.cwd(), ...(opts && typeof opts === "object" ? opts : {}) });
+  const _probeFn = (spec, ...rest) => {
+    const norm = normalizeProbeCallArgs(rest);
+    return evaluateProbe(String(spec ?? ""), norm.inputs, { cwd: process.cwd(), ...norm.opts });
+  };
   _probeFn.save = async (name, fnOrSource, opts = {}) => saveContinuousProbe(_probeStateDir(), name, fnOrSource, { cwd: process.cwd(), ...(opts && typeof opts === "object" ? opts : {}) });
   _probeFn.list = async () => ({ ok: true, probes: loadSavedProbes(_probeStateDir()) });
   _probeFn.remove = async (name) => removeContinuousProbe(_probeStateDir(), name);
@@ -2102,33 +2106,7 @@ if (SOCK && TOKEN) {
     async state() { return await _rt("ego.state", {}); },
     async reset() { return await _rt("ego.reset", {}); },
     async available() { return await _rt("ego.available", {}); },
-    tab(tabName) {
-      const name = String(tabName ?? "").trim() || "main";
-      return {
-        name,
-        async goto(url, opts = {}) {
-          return await _egoFwdImage(await _rt("ego.tabGoto", { tab: name, url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
-        },
-        async snapshot(opts = {}) {
-          const res = await _rt("ego.snapshot", { ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true });
-          return res && typeof res === "object" ? { ...res, tab: name } : res;
-        },
-        async act(ref, action, opts = {}) {
-          const p = ref && typeof ref === "object" && !Array.isArray(ref)
-            ? { ...ref, page: name, preserveDefaultPage: true }
-            : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true };
-          const res = await _egoFwdImage(await _rt("ego.act", p));
-          return res && typeof res === "object" ? { ...res, tab: name } : res;
-        },
-        async eval(jsBody, opts = {}) {
-          const res = await _egoFwdImage(await _rt("ego.run", { code: String(jsBody ?? ""), ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }));
-          return res && typeof res === "object" ? { ...res, tab: name } : res;
-        },
-        async audit(opts = {}) {
-          return await _egoFwdImage(await _rt("ego.tabAudit", { tab: name, ...(opts && typeof opts === "object" ? opts : {}) }));
-        },
-      };
-    },
+    ${buildEgoTabMethodSource("_rt", "_egoFwdImage")},
   };
   globalThis.visual = {
     async compare(spec = {}) {

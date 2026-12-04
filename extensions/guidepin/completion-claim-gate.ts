@@ -55,6 +55,7 @@ export interface CompletionGateEvaluation {
     | "unverified-completion-claim"
     | "unresolved-failing-test"
     | "unresolved-flaky-suite"
+    | "unresolved-lsp-errors"
     | "proof-calibration"
     | "fork-ready-for-user"
     | "honest-ceiling-escalation"
@@ -72,6 +73,7 @@ export interface CompletionGateEvaluation {
   lastVerifiedSeq: number;
   unverifiedFiles: string[];
   unresolvedFailedTestFiles: string[];
+  unresolvedLspErrorFiles?: string[];
   unresolvedFlakySuites?: UnresolvedBroadSuiteEntry[];
   unresolvedBroadSuites?: UnresolvedBroadSuiteEntry[];
   retractedBeliefs: JustifiedBelief[];
@@ -110,6 +112,7 @@ export interface CompletionGateSnapshot {
   nudgedThisTurn: boolean;
   mutatedFiles: string[];
   unresolvedFailedTestFiles: string[];
+  unresolvedLspErrorFiles: string[];
   unresolvedFlakySuites: UnresolvedBroadSuiteEntry[];
   unresolvedBroadSuites: UnresolvedBroadSuiteEntry[];
   preEditBaselineFailures: string[];
@@ -1245,7 +1248,7 @@ function isClauseNegated(sentence: string, matchIndex: number): boolean {
 }
 
 const COMPLETION_CLAIM_RE =
-  /\b(?:all\s+(?:\d+\s+)?tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:test\s+suite|suite|build|checks?)\s+(?:pass(?:ed|ing)?|is\s+(?:green|passing))|100%\s*(?:green|pass(?:ed|ing)?)|(?:verified|confirmed)\s+green\b|(?:0|zero)\s+(?:test\s+|type\s+|lint\s+|build\s+)?errors?\b|(?:verified|confirmed)\s+(?:that\s+)?(?:(?:all\s+(?:\d+\s+)?)?(?:tests?|test\s+suite|suite|checks?)\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:the\s+|this\s+|all\s+)?(?:tests?|test\s+suite|suite|fix|fixes|build|checks?|changes?|patch|everything)\b|it\s+(?:works?|pass(?:es|ed)?|is\s+(?:fixed|resolved|green|working))\b)|successfully\s+(?:fixed|verified|resolved)|(?:fixed|resolved)\s+(?:the\s+)?(?:bug|issue|error|crash|regression|failure|problem|defect)|(?:bug|issue|error|regression|failure|problem)\s+(?:is\s+|has\s+been\s+)?(?:fixed|resolved))\b/i;
+  /\b(?:all\s+(?:\d+\s+)?tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|tests?\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:test\s+suite|suite|build|checks?)\s+(?:pass(?:ed|ing)?|is\s+(?:green|passing))|100%\s*(?:green|pass(?:ed|ing)?)|(?:verified|confirmed)\s+green\b|(?:0|zero|no)\s+(?:test\s+|type\s+|typescript\s+|lsp\s+|lint\s+|build\s+)?errors?\b|(?:typescript\s+)?types?\s+(?:are|is)\s+(?:clean|valid|passing|green)\b|(?:type\s*-?\s*check(?:ing)?|tsc|lsp_validate|lsp\s+validation)\s+(?:pass(?:ed|ing)?|is\s+(?:clean|green|passing)|(?:returned|reported)\s+clean|clean)\b|(?:verified|confirmed)\s+(?:that\s+)?(?:(?:all\s+(?:\d+\s+)?)?(?:tests?|test\s+suite|suite|checks?)\s+(?:pass(?:ed|ing)?|are\s+(?:green|passing))|(?:typescript\s+)?types?\s+(?:are\s+)?(?:clean|valid|passing|green)\b|(?:the\s+|this\s+|all\s+)?(?:tests?|test\s+suite|suite|fix|fixes|build|checks?|changes?|patch|everything)\b|it\s+(?:works?|pass(?:es|ed)?|is\s+(?:fixed|resolved|green|working))\b)|successfully\s+(?:fixed|verified|resolved)|(?:fixed|resolved)\s+(?:the\s+)?(?:bug|issue|error|crash|regression|failure|problem|defect)|(?:bug|issue|error|regression|failure|problem)\s+(?:is\s+|has\s+been\s+)?(?:fixed|resolved))\b/i;
 const LIVE_END_TO_END_CLAIM_RE =
   /\b(?:verified\s+live|loads?\s+(?:cleanly\s+)?in\s+(?:the\s+)?browser|works?\s+end-to-end(?:\s+on\s+real\b)?|confirmed\s+live|live\s+in\s+(?:the\s+)?browser|tested\s+(?:live|against\s+real))\b/i;
 const COMPLETION_CLAIM_GLOBAL_RE = new RegExp(COMPLETION_CLAIM_RE.source, "gi");
@@ -1325,6 +1328,7 @@ export function createCompletionClaimGate() {
   const mutatedFiles = new Map<string, { path: string; seq: number }>();
   const beliefs: JustifiedBelief[] = [];
   const unresolvedFailedTestFiles = new Map<string, UnresolvedFailedTestEntry>();
+  const unresolvedLspErrors = new Map<string, { file: string; failedAtSeq: number }>();
   const preEditBaselineFailures = new Map<string, UnresolvedFailedTestEntry>();
   const unresolvedBroadSuites = new Map<string, UnresolvedBroadSuiteEntry>();
   const jobCommands = new Map<string, string>();
@@ -1334,6 +1338,58 @@ export function createCompletionClaimGate() {
     Array.from(unresolvedFailedTestFiles.values())
       .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
       .map((entry) => entry.file);
+
+  const getUnresolvedLspErrorFiles = (): string[] =>
+    Array.from(unresolvedLspErrors.values())
+      .sort((a, b) => a.failedAtSeq - b.failedAtSeq)
+      .map((entry) => entry.file);
+
+  const extractLspEventFiles = (event: ToolResultLike): { failing: string[]; checked: string[]; hadExplicitPaths: boolean } => {
+    const failingSet = new Set<string>();
+    const checkedSet = new Set<string>();
+    const input = asRecord(event.input);
+    let hadExplicitPaths = false;
+    if (Array.isArray(input?.paths) && input.paths.length > 0) {
+      hadExplicitPaths = true;
+      for (const p of input.paths) {
+        if (typeof p === "string" && p.trim()) checkedSet.add(normalizeTrackPath(p) || p.trim());
+      }
+    } else if (typeof input?.path === "string" && input.path.trim()) {
+      hadExplicitPaths = true;
+      checkedSet.add(normalizeTrackPath(input.path) || input.path.trim());
+    }
+    for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+      const files = container?.files;
+      if (!Array.isArray(files)) continue;
+      for (const item of files) {
+        const rec = asRecord(item);
+        if (!rec || typeof rec.path !== "string" || !rec.path.trim()) continue;
+        const norm = normalizeTrackPath(rec.path) || rec.path.trim();
+        checkedSet.add(norm);
+        const status = typeof rec.status === "string" ? rec.status.toLowerCase() : "";
+        const diags = Array.isArray(rec.diagnostics) ? rec.diagnostics : [];
+        const hasErrDiag = diags.some((d) => {
+          const dr = asRecord(d);
+          if (!dr) return false;
+          if (dr.severity === 1 || dr.severity === "error" || dr.severity === undefined) return true;
+          return false;
+        });
+        if (status === "error" || (status === "diagnostics" && hasErrDiag) || hasErrDiag) {
+          failingSet.add(norm);
+        }
+      }
+    }
+    if (failingSet.size === 0 && checkedSet.size === 0) {
+      for (const f of extractObservedFiles(event)) {
+        if (f) checkedSet.add(f);
+      }
+    }
+    return {
+      failing: Array.from(failingSet),
+      checked: Array.from(checkedSet),
+      hadExplicitPaths,
+    };
+  };
 
   const getUnresolvedFlakySuites = (): UnresolvedBroadSuiteEntry[] =>
     Array.from(unresolvedBroadSuites.values())
@@ -1615,6 +1671,7 @@ export function createCompletionClaimGate() {
       mutatedFiles.clear();
       beliefs.length = 0;
       unresolvedFailedTestFiles.clear();
+      unresolvedLspErrors.clear();
       preEditBaselineFailures.clear();
       unresolvedBroadSuites.clear();
       jobCommands.clear();
@@ -1632,6 +1689,7 @@ export function createCompletionClaimGate() {
         nudgedThisTurn,
         mutatedFiles: Array.from(mutatedFiles.values()).map((m) => m.path),
         unresolvedFailedTestFiles: getUnresolvedFailedTestFiles(),
+        unresolvedLspErrorFiles: getUnresolvedLspErrorFiles(),
         unresolvedFlakySuites: getUnresolvedFlakySuites(),
         unresolvedBroadSuites: getAllUnresolvedBroadSuites(),
         preEditBaselineFailures: getPreEditBaselineFailures(),
@@ -1814,7 +1872,32 @@ export function createCompletionClaimGate() {
       }
 
       // 3. Verification & L1–L3 evidence tier tracking on lsp_validate / bash / codemode
-      if (toolName === "lsp_validate" && !isLspValidateFailure(event)) {
+      if (toolName === "lsp_validate") {
+        const lspFiles = extractLspEventFiles(event);
+        if (isLspValidateFailure(event)) {
+          const targets = lspFiles.failing.length > 0
+            ? lspFiles.failing
+            : lspFiles.checked.length > 0
+              ? lspFiles.checked
+              : ["(lsp_validate)"];
+          for (const file of targets) {
+            const key = normalizeTrackPath(file) || file;
+            unresolvedLspErrors.set(key, { file, failedAtSeq: seq });
+          }
+          return { seq, retracted: retractedNow };
+        }
+        if (!lspFiles.hadExplicitPaths || lspFiles.checked.length === 0) {
+          unresolvedLspErrors.clear();
+        } else {
+          unresolvedLspErrors.delete("(lsp_validate)");
+          for (const checkedFile of lspFiles.checked) {
+            for (const [key, entry] of Array.from(unresolvedLspErrors.entries())) {
+              if (pathsMatch(entry.file, checkedFile) || pathsMatch(key, checkedFile)) {
+                unresolvedLspErrors.delete(key);
+              }
+            }
+          }
+        }
         maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
         return { seq, retracted: retractedNow };
       }
@@ -1846,6 +1929,9 @@ export function createCompletionClaimGate() {
           }
         } else if (isPassingVerificationBash(event)) {
           recordPassingTestRun(cmd, bashCwd);
+          if (/\b(?:tsc|typecheck|type-check)\b/i.test(cmd)) {
+            unresolvedLspErrors.clear();
+          }
           lastVerifiedSeq = seq;
           maxEvidenceTier = maxTier(maxEvidenceTier, classifyBashVerificationTier(cmd));
         } else {
@@ -1971,6 +2057,7 @@ export function createCompletionClaimGate() {
     }): CompletionGateEvaluation {
       const unverifiedFiles = getUnverifiedFiles();
       const unresolvedTests = getUnresolvedFailedTestFiles();
+      const unresolvedLsp = getUnresolvedLspErrorFiles();
       const unresolvedFlakySuites = getUnresolvedFlakySuites();
       const uncoveredBroadSuites = getUncoveredBroadSuites();
       const retractedBeliefs = getRetractedBeliefs().map((b) => ({ ...b, files: [...b.files] }));
@@ -1980,6 +2067,7 @@ export function createCompletionClaimGate() {
         lastVerifiedSeq,
         unverifiedFiles,
         unresolvedFailedTestFiles: unresolvedTests,
+        unresolvedLspErrorFiles: unresolvedLsp,
         unresolvedFlakySuites,
         unresolvedBroadSuites: getAllUnresolvedBroadSuites(),
         retractedBeliefs,
@@ -2005,11 +2093,13 @@ export function createCompletionClaimGate() {
       const hasUnverifiedMutation = lastMutationSeq > 0 && lastMutationSeq > lastVerifiedSeq;
       const hasUnresolvedSeamAfterMutation = lastMutationSeq > 0 && activeSeamBeliefs.length > 0;
       const hasUnresolvedFailedTests = unresolvedTests.length > 0;
+      const hasUnresolvedLspErrors = unresolvedLsp.length > 0;
       const hasUnresolvedFlakySuites = unresolvedFlakySuites.length > 0;
       const hasUncoveredBroadSuites = uncoveredBroadSuites.length > 0;
       const hasGateDebt =
         hasUnverifiedMutation
         || hasUnresolvedFailedTests
+        || hasUnresolvedLspErrors
         || hasUnresolvedFlakySuites
         || hasUncoveredBroadSuites
         || hasUnresolvedSeamAfterMutation;
@@ -2075,6 +2165,25 @@ export function createCompletionClaimGate() {
           reason: "bounded-assumption-landed",
           handoffMode: "BOUNDED_ASSUMPTION_LANDED",
         };
+      }
+
+      if (hasUnresolvedLspErrors) {
+        const claim = detectUnverifiedCompletionClaim(text);
+        if (claim.matched) {
+          return {
+            ...base,
+            shouldNudge: true,
+            reason: "unresolved-lsp-errors",
+            matchedClaim: claim.snippet,
+            nudgeMessage: [
+              `${COMPLETION_CLAIM_GATE_TAG} Unresolved LSP/type error(s) remain open from the last \`lsp_validate\` failure (files: ${unresolvedLsp.join(", ")}). Re-run \`lsp_validate\` cleanly before claiming types are clean.`,
+              `- Claimed: "${claim.snippet}"`,
+            ].join("\n"),
+          };
+        }
+        if (!hasUnverifiedMutation && !hasUnresolvedFailedTests && !hasUnresolvedFlakySuites && !hasUncoveredBroadSuites && !hasUnresolvedSeamAfterMutation) {
+          return { ...base, shouldNudge: false, reason: "no-completion-claim" };
+        }
       }
 
       if (hasUnresolvedFlakySuites || hasUnresolvedFailedTests || hasUncoveredBroadSuites) {
@@ -2185,6 +2294,7 @@ export function createCompletionClaimGate() {
         lastVerifiedSeq,
         unverifiedFiles,
         unresolvedFailedTestFiles: getUnresolvedFailedTestFiles(),
+        unresolvedLspErrorFiles: getUnresolvedLspErrorFiles(),
       };
     },
   };

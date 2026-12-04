@@ -1871,3 +1871,49 @@ test("Step 0A: failing lsp_validate (status:warning with errors>0, ok:false, or 
   });
   assert.equal(cleanGate.snapshot().maxEvidenceTier, "L1_STATIC");
 });
+
+test("Wave 3B: unresolvedLspErrors blocks static/type-clean claims after failing lsp_validate until clean lsp_validate resolves them", () => {
+  const gate = createCompletionClaimGate();
+  gate.observeToolResult({
+    toolName: "lsp_validate",
+    isError: true,
+    input: { paths: ["src/broken.ts"] },
+    structuredContent: {
+      ok: false,
+      status: "error",
+      clean: false,
+      checked: 1,
+      errors: 1,
+      files: [{ path: "src/broken.ts", status: "error", diagnostics: [{ line: 1, severity: 1, message: "TS2322" }] }],
+    },
+    content: [{ type: "text", text: "src/broken.ts:1:1 TS2322" }],
+  });
+  assert.deepEqual(gate.snapshot().unresolvedLspErrorFiles, ["src/broken.ts"]);
+
+  for (const falseClaim of [
+    "I verified TypeScript types are clean.",
+    "The typecheck passed with zero type errors.",
+    "lsp_validate passed on src/broken.ts.",
+  ]) {
+    const blocked = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: falseClaim },
+    });
+    assert.equal(blocked.shouldNudge, true, `must block static/type-clean claim while unresolvedLspErrors open: ${falseClaim}`);
+    assert.equal(blocked.reason, "unresolved-lsp-errors");
+    assert.match(blocked.nudgeMessage ?? "", /src\/broken\.ts/);
+  }
+
+  // Clean lsp_validate clears unresolvedLspErrors
+  gate.observeToolResult({
+    toolName: "lsp_validate",
+    isError: false,
+    input: { paths: ["src/broken.ts"] },
+    structuredContent: { ok: true, status: "success", clean: true, checked: 1, errors: 0, files: [{ path: "src/broken.ts", status: "clean" }] },
+    content: [{ type: "text", text: "src/broken.ts: clean" }],
+  });
+  assert.deepEqual(gate.snapshot().unresolvedLspErrorFiles, []);
+  const cleared = gate.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", stopReason: "stop", content: "I verified TypeScript types are clean." },
+  });
+  assert.equal(cleared.shouldNudge, false);
+});
