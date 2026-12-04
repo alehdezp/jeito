@@ -54,6 +54,7 @@ import { queryDocsFrontmatter, queryDocsLinks } from "./src/core/doc-code-index.
 import { refactorRenameSymbol } from "./src/core/refactor-rename.ts";
 import { clearWhyArcCaches, projectIntentTiers, queryAgentAssumptions, queryHumanWhyArcs, recordAgentAssumption, recordHumanWhyArc } from "./src/core/human-why-arcs.ts";
 import { refactorMoveFile } from "./src/core/lsp-move-file.ts";
+import { refactorExtractModule } from "./src/core/refactor-extract.ts";
 import { resolveGitConflictsCommutative } from "./src/core/ast-commutative-merge.ts";
 import {
   cleanupAllWorlds,
@@ -931,6 +932,21 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
       to: String(rawObj.to ?? rawObj.destination ?? rawObj.dest ?? ""),
       dryRun: rawObj.dryRun === true,
       overwrite: rawObj.overwrite === true,
+      timeoutMs: typeof rawObj.timeoutMs === "number" ? rawObj.timeoutMs : undefined,
+      signal,
+    });
+  });
+  bridge.set("refactor.extract", async (args: any, ctx: any, signal?: AbortSignal) => {
+    const rawObj = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+    const cwd = typeof rawObj.cwd === "string" ? rawObj.cwd : (ctx?.cwd ?? process.cwd());
+    return refactorExtractModule({
+      cwd,
+      from: String(rawObj.from ?? rawObj.source ?? ""),
+      to: String(rawObj.to ?? rawObj.destination ?? rawObj.dest ?? ""),
+      reexport: rawObj.reexport === false ? false : true,
+      verify: typeof rawObj.verify === "string" ? rawObj.verify : undefined,
+      symbols: Array.isArray(rawObj.symbols) ? rawObj.symbols.map((s: unknown) => String(s)) : undefined,
+      skipLsp: rawObj.skipLsp === true,
       timeoutMs: typeof rawObj.timeoutMs === "number" ? rawObj.timeoutMs : undefined,
       signal,
     });

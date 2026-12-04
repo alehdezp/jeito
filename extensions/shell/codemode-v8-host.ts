@@ -299,6 +299,13 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
       payload: { from: String(a0 ?? ""), to: String(a1 ?? ""), ...(obj2 ?? {}) },
     };
   }
+  if (op === "refactor.extract") {
+    if (obj0) return { bridgeOp: "refactor.extract", payload: { ...obj0 } };
+    return {
+      bridgeOp: "refactor.extract",
+      payload: { from: String(a0 ?? ""), to: String(a1 ?? ""), ...(obj2 ?? {}) },
+    };
+  }
 
   // tx.fork / tx.shadow / tx.trim / tx.commitShadow
   if (op === "tx.fork") {

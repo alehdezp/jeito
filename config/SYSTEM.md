@@ -275,7 +275,7 @@ const shootout = await tx.fork({ planA: patchA, planB: patchB }, { test: "npm te
 ```
 
 **Cross-cutting mechanical tools (accept uniform `cwd`, including `~/...` and sibling worktrees — never prefix `cd ../worktree &&`):**
-- AST/LSP symbol rename & module move: `refactor.rename({ path, line, newName, dryRun: true })` / `refactor.moveFile({ from, to })`.
+- AST/LSP symbol rename, module move & behavior-locked extract: `refactor.rename({ path, line, newName, dryRun: true })` / `refactor.moveFile({ from, to })` / `refactor.extract({ from: "file::[fn1,fn2]", to: "new_mod.ts", verify: "npm test" })`.
 - Rollback-safe multi-step mutations & hunk trimming: `tx.transaction(async (t) => ...)` / `tx.trim("npm test")`.
 - Semantic boundary & behavioral deltas (multi-subsystem changes): `diff({ view: "seams" })` / `diff({ view: "behavior" })`.
 

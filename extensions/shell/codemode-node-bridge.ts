@@ -93,7 +93,7 @@ const APPROVED_BRIDGE_OPS = new Set([
 ]);
 
 const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent)[._][A-Za-z0-9_]+$/;
-const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote)$/;
+const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile|extract)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote)$/;
 const READ_ONLY_FS_BRIDGE_OPS = new Set(["fs.read", "fs.readLines", "fs.readJson", "fs.readJsonl", "fs.statBatch"]);
 export function isApprovedBridgeOp(op: string): boolean {
   return APPROVED_BRIDGE_OPS.has(op) || APPROVED_BRIDGE_PREFIX_RE.test(op);
@@ -1891,7 +1891,13 @@ if (SOCK && TOKEN) {
       : { from: String(a ?? ""), to: String(b ?? ""), ...(c && typeof c === "object" ? c : {}) };
     return await _rt("refactor.moveFile", p);
   };
-  globalThis.refactor = { rename: _refactorRename, renameSymbol: _refactorRename, moveFile: _refactorMoveFile };
+  const _refactorExtract = async (a, b, c) => {
+    const p = a && typeof a === "object" && !Array.isArray(a)
+      ? { ...a }
+      : { from: String(a ?? ""), to: String(b ?? ""), ...(c && typeof c === "object" ? c : {}) };
+    return await _rt("refactor.extract", p);
+  };
+  globalThis.refactor = { rename: _refactorRename, renameSymbol: _refactorRename, moveFile: _refactorMoveFile, extract: _refactorExtract };
   globalThis.world = _mkBridgeNs("world", ["fork", "run", "cleanup", "shootout", "probeTest", "trim"]);
   globalThis.git = {
     async status(scope) { const r = await _rt("git_query", { action: "status", ...(typeof scope === "string" ? { scope } : scope && typeof scope === "object" ? scope : {}) }); if (r && r.ok === false) throw new Error(r.error || "git.status failed"); return r; },
@@ -3476,6 +3482,12 @@ class _RefactorNs:
         return _rpc("bridge", "refactor.moveFile", payload)
     def move_file(self, from_or_opts, to=None, **opts):
         return self.moveFile(from_or_opts, to, **opts)
+    def extract(self, from_or_opts, to=None, **opts):
+        if isinstance(from_or_opts, dict):
+            payload = dict(from_or_opts, **opts)
+        else:
+            payload = {"from": str(from_or_opts), "to": str(to or ""), **opts}
+        return _rpc("bridge", "refactor.extract", payload)
 
 
 class _GitNs:

@@ -76,6 +76,14 @@ export async function renderSmartSummaryWithMetadata(params: SummaryParams, opti
     return { text: `${text}\n\n${suffix}`, blocks };
   };
 
+  // Wave 8: Structural JSON Key-Map Outline on bare `read("big.json")` instead of generic line-outline noise.
+  if (input.extension === ".json" && input.text) {
+    const jsonOutline = renderStructuralJsonOutline(input.displayPath, input.text, input.lines, input.sizeBytes);
+    if (jsonOutline) {
+      return { text: jsonOutline, blocks: [] };
+    }
+  }
+
   const providers = [...(options.providers ?? DEFAULT_SUMMARY_PROVIDERS)].sort((a, b) => a.priority - b.priority);
   const native = providers.find(provider => provider.name === "native-smart-read" && provider.canHandle(input));
   if (native) {
@@ -170,6 +178,237 @@ function summarizeJsonTopLevel(displayPath: string, rawText: string | undefined)
     return undefined;
   }
   return undefined;
+}
+
+interface JsonValueSpan {
+  startLine: number;
+  endLine: number;
+  items?: Array<{ startLine: number; endLine: number }>;
+}
+
+/** Fast single-pass JSON line-span scanner for top-level object keys and array element line ranges. */
+function scanJsonStructureSpans(rawText: string): {
+  rootKind: "object" | "array" | "other";
+  objectKeys: Map<string, JsonValueSpan>;
+  rootArrayItems: Array<{ startLine: number; endLine: number }>;
+} {
+  const objectKeys = new Map<string, JsonValueSpan>();
+  const rootArrayItems: Array<{ startLine: number; endLine: number }> = [];
+  const n = rawText.length;
+  let i = 0;
+  let line = 1;
+
+  const skipWs = () => {
+    while (i < n) {
+      const c = rawText.charCodeAt(i);
+      if (c === 10) { line++; i++; }
+      else if (c === 32 || c === 9 || c === 13) i++;
+      else break;
+    }
+  };
+
+  const readString = (): string => {
+    const start = i;
+    i++;
+    while (i < n) {
+      const ch = rawText.charCodeAt(i);
+      if (ch === 92) {
+        i++;
+        if (i < n && rawText.charCodeAt(i) === 10) line++;
+        i++;
+        continue;
+      }
+      if (ch === 10) line++;
+      if (ch === 34) {
+        i++;
+        try { return JSON.parse(rawText.slice(start, i)); }
+        catch { return rawText.slice(start + 1, i - 1); }
+      }
+      i++;
+    }
+    return rawText.slice(start + 1);
+  };
+
+  const skipValue = (captureArrayItemsLimit = 0): JsonValueSpan => {
+    skipWs();
+    const startLine = line;
+    const items: Array<{ startLine: number; endLine: number }> | undefined = captureArrayItemsLimit > 0 ? [] : undefined;
+    const ch = rawText[i];
+    if (ch === '"') {
+      readString();
+      return { startLine, endLine: line };
+    }
+    if (ch === "{") {
+      i++;
+      skipWs();
+      if (rawText[i] === "}") { i++; return { startLine, endLine: line }; }
+      while (i < n) {
+        skipWs();
+        if (rawText[i] === '"') readString();
+        skipWs();
+        if (rawText[i] === ":") i++;
+        skipValue(0);
+        skipWs();
+        if (rawText[i] === ",") { i++; continue; }
+        if (rawText[i] === "}") { i++; break; }
+        break;
+      }
+      return { startLine, endLine: line };
+    }
+    if (ch === "[") {
+      i++;
+      skipWs();
+      if (rawText[i] === "]") { i++; return { startLine, endLine: line, ...(items ? { items } : {}) }; }
+      while (i < n) {
+        const elSpan = skipValue(0);
+        if (items && items.length < captureArrayItemsLimit) {
+          items.push({ startLine: elSpan.startLine, endLine: elSpan.endLine });
+        }
+        skipWs();
+        if (rawText[i] === ",") { i++; continue; }
+        if (rawText[i] === "]") { i++; break; }
+        break;
+      }
+      return { startLine, endLine: line, ...(items ? { items } : {}) };
+    }
+    while (i < n) {
+      const c = rawText.charCodeAt(i);
+      if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) break;
+      i++;
+    }
+    return { startLine, endLine: line };
+  };
+
+  skipWs();
+  if (rawText[i] === "{") {
+    i++;
+    skipWs();
+    if (rawText[i] === "}") return { rootKind: "object", objectKeys, rootArrayItems };
+    while (i < n) {
+      skipWs();
+      const keyStartLine = line;
+      if (rawText[i] !== '"') break;
+      const key = readString();
+      skipWs();
+      if (rawText[i] === ":") i++;
+      const valSpan = skipValue(4);
+      objectKeys.set(key, {
+        startLine: keyStartLine,
+        endLine: valSpan.endLine,
+        ...(valSpan.items ? { items: valSpan.items } : {}),
+      });
+      skipWs();
+      if (rawText[i] === ",") { i++; continue; }
+      if (rawText[i] === "}") { i++; break; }
+      break;
+    }
+    return { rootKind: "object", objectKeys, rootArrayItems };
+  }
+  if (rawText[i] === "[") {
+    const span = skipValue(6);
+    return { rootKind: "array", objectKeys, rootArrayItems: span.items ?? [] };
+  }
+  return { rootKind: "other", objectKeys, rootArrayItems };
+}
+
+const JSON_ITEM_LABEL_KEYS = ["id", "slug", "key", "code", "name", "title", "label", "type", "route", "path"] as const;
+
+function formatJsonItemLabel(item: unknown): string {
+  if (item === null || item === undefined) return String(item);
+  if (typeof item === "string") return JSON.stringify(item.length > 44 ? `${item.slice(0, 41)}…` : item);
+  if (typeof item !== "object") return String(item);
+  if (Array.isArray(item)) return `array[${item.length}]`;
+  const rec = item as Record<string, unknown>;
+  const picked: string[] = [];
+  for (const k of JSON_ITEM_LABEL_KEYS) {
+    const v = rec[k];
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      const rendered = typeof v === "string"
+        ? JSON.stringify(v.length > 32 ? `${v.slice(0, 29)}…` : v)
+        : String(v);
+      picked.push(`${k}=${rendered}`);
+      if (picked.length >= 2) break;
+    }
+  }
+  if (picked.length > 0) return picked.join(", ");
+  const keys = Object.keys(rec);
+  return keys.length > 0 ? `{${keys.slice(0, 4).join(", ")}${keys.length > 4 ? ", …" : ""}}` : "{}";
+}
+
+function formatLineSpan(startLine: number, endLine: number): string {
+  return startLine === endLine ? `L${startLine}` : `L${startLine}..L${endLine}`;
+}
+
+function renderStructuralJsonOutline(
+  displayPath: string,
+  rawText: string,
+  lines: string[] | undefined,
+  sizeBytes: number | undefined,
+): string | undefined {
+  if (rawText.length > 4 * 1024 * 1024) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return undefined;
+  }
+  const lineCount = lines?.length ?? rawText.split(/\r?\n/).length;
+  const bytes = sizeBytes ?? Buffer.byteLength(rawText, "utf8");
+  const sizeLabel = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+  const spans = scanJsonStructureSpans(rawText);
+  const topSummary = summarizeJsonTopLevel(displayPath, rawText);
+  const narrowHint = `Narrow: read(${JSON.stringify(`${displayPath}::key`)}) or read(${JSON.stringify(`${displayPath}::?term`)})`;
+
+  const out: string[] = [
+    `[${displayPath} · Structural JSON Key-Map (${sizeLabel} · ${lineCount.toLocaleString("en-US")} lines)]`,
+  ];
+  if (topSummary) out.push(topSummary);
+
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const entries = Object.entries(parsed as Record<string, unknown>);
+    const MAX_KEYS = 28;
+    for (const [k, v] of entries.slice(0, MAX_KEYS)) {
+      const sp = spans.objectKeys.get(k);
+      const loc = sp ? `${formatLineSpan(sp.startLine, sp.endLine)} · ` : "";
+      if (Array.isArray(v)) {
+        out.push(`  ${k} (${loc}array[${v.length}]):`);
+        const previewCount = Math.min(3, v.length);
+        for (let idx = 0; idx < previewCount; idx++) {
+          const itemSp = sp?.items?.[idx];
+          const itemLoc = itemSp ? `${formatLineSpan(itemSp.startLine, itemSp.endLine)} · ` : "";
+          out.push(`    [${idx}] ${itemLoc}${formatJsonItemLabel(v[idx])}`);
+        }
+        if (v.length > previewCount) {
+          out.push(`    … (+${v.length - previewCount} more items)`);
+        }
+      } else if (v && typeof v === "object") {
+        const subKeys = Object.keys(v as Record<string, unknown>);
+        const previewKeys = subKeys.slice(0, 6).join(", ");
+        const extraSub = subKeys.length > 6 ? `, +${subKeys.length - 6}` : "";
+        out.push(`  ${k} (${loc}object {${subKeys.length}}${previewKeys ? `: ${previewKeys}${extraSub}` : ""})`);
+      } else {
+        out.push(`  ${k} (${loc}${formatJsonItemLabel(v)})`);
+      }
+    }
+    if (entries.length > MAX_KEYS) {
+      out.push(`  … (+${entries.length - MAX_KEYS} more top-level keys)`);
+    }
+  } else if (Array.isArray(parsed)) {
+    const previewCount = Math.min(5, parsed.length);
+    for (let idx = 0; idx < previewCount; idx++) {
+      const itemSp = spans.rootArrayItems[idx];
+      const itemLoc = itemSp ? `${formatLineSpan(itemSp.startLine, itemSp.endLine)} · ` : "";
+      out.push(`  [${idx}] ${itemLoc}${formatJsonItemLabel(parsed[idx])}`);
+    }
+    if (parsed.length > previewCount) {
+      out.push(`  … (+${parsed.length - previewCount} more items)`);
+    }
+  } else {
+    return undefined;
+  }
+
+  out.push("", narrowHint);
+  return out.join("\n");
 }
 function blockBoundaryLooksSafe(kind: SnapshotBlock["kind"], start: number, end: number, lines?: string[]): boolean {
   if (!lines) return false;

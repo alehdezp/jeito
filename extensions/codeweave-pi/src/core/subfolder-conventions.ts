@@ -8,6 +8,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { detectProjectRoot } from "./project-root.ts";
+import { projectNavigationGraphDbPath } from "./navigation-config.ts";
 import { isSecretWorkspacePath } from "./redaction.ts";
 import { snapshots } from "./snapshot-store.ts";
 import { getSessionSeenLedger } from "./session-seen-ledger.ts";
@@ -49,6 +50,8 @@ const SKIP_DIR_NAMES = new Set([
 ]);
 
 const seenBySession = new Map<string, Set<string>>();
+const seenHubDirsBySession = new Map<string, Set<string>>();
+const LOCAL_HUB_FAN_IN_THRESHOLD = 20;
 
 function getSessionSet(sessionId: string): Set<string> {
   const key = String(sessionId || "default");
@@ -64,6 +67,44 @@ function getSessionSet(sessionId: string): Set<string> {
   return set;
 }
 
+function getSessionHubDirSet(sessionId: string): Set<string> {
+  const key = String(sessionId || "default");
+  let set = seenHubDirsBySession.get(key);
+  if (!set) {
+    if (seenHubDirsBySession.size >= MAX_SESSIONS) {
+      const oldest = seenHubDirsBySession.keys().next().value;
+      if (oldest !== undefined) seenHubDirsBySession.delete(oldest);
+    }
+    set = new Set<string>();
+    seenHubDirsBySession.set(key, set);
+  }
+  return set;
+}
+
+function queryLocalSubfolderHighFanInHubs(dirAbs: string, canonRoot: string): Array<{ path: string; fanIn: number }> {
+  try {
+    const dbPath = projectNavigationGraphDbPath(canonRoot);
+    if (!dbPath || !existsSync(dbPath)) return [];
+    const sqliteMod = (process as unknown as { getBuiltinModule?: (id: string) => any }).getBuiltinModule?.("node:sqlite");
+    if (!sqliteMod?.DatabaseSync) return [];
+    const relDir = relative(canonRoot, dirAbs).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!relDir || relDir.startsWith("..")) return [];
+    const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const stmt = db.prepare(
+        `SELECT target_file, COUNT(DISTINCT source_file) AS fan_in FROM edges WHERE target_file LIKE ? AND source_file != target_file GROUP BY target_file HAVING fan_in > ? ORDER BY fan_in DESC LIMIT 4`,
+      );
+      const rows = stmt.all(`${relDir}/%`, LOCAL_HUB_FAN_IN_THRESHOLD) as Array<{ target_file: string; fan_in: number }>;
+      return rows
+        .filter(r => typeof r.target_file === "string" && typeof r.fan_in === "number" && r.fan_in > LOCAL_HUB_FAN_IN_THRESHOLD)
+        .map(r => ({ path: r.target_file, fanIn: r.fan_in }));
+    } finally {
+      db.close();
+    }
+  } catch {
+    return [];
+  }
+}
 export function markSubfolderConventionSeen(sessionId: string, targetPath: string): void {
   try {
     const canon = existsSync(targetPath) ? realpathSync(targetPath) : resolve(targetPath);
@@ -76,9 +117,11 @@ export function markSubfolderConventionSeen(sessionId: string, targetPath: strin
 export function resetSubfolderConventionState(sessionId?: string): void {
   if (!sessionId) {
     seenBySession.clear();
+    seenHubDirsBySession.clear();
     return;
   }
   seenBySession.delete(String(sessionId));
+  seenHubDirsBySession.delete(String(sessionId));
 }
 
 export interface SubfolderConventionHit {
@@ -200,7 +243,21 @@ export function primeSubfolderConventions(params: {
     cur = parent;
   }
 
-  if (candidatePaths.length === 0) return undefined;
+  const hubDirSet = getSessionHubDirSet(sessionId);
+  const localHubs = !hubDirSet.has(startDir) ? queryLocalSubfolderHighFanInHubs(startDir, canonRoot) : [];
+  const localHubWarningLine = localHubs.length > 0
+    ? `⚠ Local hub fan-in (>${LOCAL_HUB_FAN_IN_THRESHOLD} importers): ${localHubs.map(h => `${h.path} (${h.fanIn})`).join(", ")}`
+    : undefined;
+
+  if (candidatePaths.length === 0) {
+    if (!localHubWarningLine) return undefined;
+    hubDirSet.add(startDir);
+    const relDir = relative(canonRoot, startDir).replace(/\\/g, "/");
+    return {
+      hits: [],
+      text: `[Local Hub Warning · ${relDir}]\n${localHubWarningLine}`,
+    };
+  }
 
   const lineCap = Math.max(1, Math.min(MAX_INLINE_LINES, params.maxLines ?? MAX_INLINE_LINES));
   const hits: SubfolderConventionHit[] = [];
@@ -251,8 +308,13 @@ export function primeSubfolderConventions(params: {
   }
 
   if (hits.length === 0) return undefined;
+  let combinedText = hits.map(h => h.text).join("\n\n");
+  if (localHubWarningLine) {
+    hubDirSet.add(startDir);
+    combinedText = `${combinedText}\n${localHubWarningLine}`;
+  }
   return {
     hits,
-    text: hits.map(h => h.text).join("\n\n"),
+    text: combinedText,
   };
 }

@@ -266,6 +266,7 @@ export const CARDS_TEXTBOOK = [
   "// -> { ok: true, status: 'success', dryRun: true, files: [{ path, edits: 3, beforeHash, hash }], totalEdits: 5 } (set dryRun: false to apply)",
   'const moved    = await refactor.moveFile({ from: "src/old.ts", to: "src/new.ts" });',
   "// -> { ok: true, from: 'src/old.ts', to: 'src/new.ts', updatedImporters: ['src/index.ts'] }",
+  'const split    = await refactor.extract({ from: "src/big.ts::[fnA,fnB]", to: "src/part.ts", verify: "npm test" });',
   "",
   "// 3d. Git & GitHub queries (all accept cwd; never shell out to git/gh for read-only inspection)",
   'const st   = await git.status();                                           // { branch, head, clean, staged, modified, untracked }',

@@ -36,6 +36,7 @@ import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
 import { normalizeDiffArgs } from "../core/intent-normalizer.ts";
 import { computeSeamDigest, type SeamDigestData } from "../core/seam-digest.ts";
 import { computeBehavioralDiff, validateBehavioralDiffSource, type BehavioralDiffData } from "../core/behavioral-diff.ts";
+import { summarizeChangedFilesShapeHealth } from "../core/shape-proprioception.ts";
 
 const GIT_SUBPROCESS_TIMEOUT_MS = 5_000;
 const VIEWS = new Set(["summary", "patch", "structure", "impact", "review", "seams", "behavior"]);
@@ -895,6 +896,10 @@ async function runSummaryDiff(input: { root: string; source?: string; scope?: st
   const showLayerGrouping = presentLayers.length > 1 || (layerCounts.get("generated_or_lock") ?? 0) > 0;
   // Filter out generated_or_lock and keep bounded AST structural analysis alive on up to 40 contracts/core/wiring files.
   const structural = await runBoundedSummaryStructuralDiff(input, changed, Math.min(input.budget, 8000));
+  const shapeHealthLine = summarizeChangedFilesShapeHealth(
+    input.root,
+    [...changed.map(c => c.path), ...(includeUntracked ? untrackedPaths : [])],
+  );
   let showStructure = !!structural;
   let shown = Math.min(changed.length, input.inCodemode ? changed.length : 80);
   let shownUntracked = untrackedRows.length;
@@ -927,6 +932,9 @@ async function runSummaryDiff(input: { root: string; source?: string; scope?: st
       lines.push(...untrackedRows.slice(0, shownUntracked));
       const omittedUntracked = untrackedPaths.length - shownUntracked;
       if (omittedUntracked > 0) lines.push(`... ${omittedUntracked} more untracked file(s) omitted; narrow scope.`);
+    }
+    if (shapeHealthLine) {
+      lines.push("", shapeHealthLine);
     }
     if (showStructure && structural) {
       const structHeader = structural.ok && structural.boundedNote

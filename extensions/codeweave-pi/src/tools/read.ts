@@ -534,6 +534,15 @@ function resolveAntiBlobRead(
   if (!hasDataSelector && (!primary || primary.rows.length < ANTI_BLOB_MIN_ROWS)) {
     return { kind: "passthrough", resolvedPath: rawRequestPath };
   }
+  // Multi-section structured JSON objects (e.g. `{ meta, hubs, routes }` or OpenAPI / locale files with >=2 non-meta keys)
+  // belong to the Structural JSON Key-Map Outline rather than hiding sibling keys behind one primary array preview.
+  if (!hasDataSelector && !parsed.isJsonl && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
+    const nonMetaKeys = Object.keys(parsed.value as Record<string, unknown>)
+      .filter(k => !/^(?:meta|pagination|page|cursor|has_more|next_cursor|total|total_count|count|ok|status|version)$/i.test(k));
+    if (nonMetaKeys.length >= 2) {
+      return { kind: "passthrough", resolvedPath: rawRequestPath };
+    }
+  }
 
   const projection = projectDataSlice(parsed.value, selectorPart, { defaultPreviewRows: 5 });
   const snap = snapshots.record(canonicalPath, rawText);
@@ -1911,6 +1920,24 @@ export function registerReadTool(
               break;
             }
           }
+          // Wave 8: First-entry local AGENTS.md + local hub fan-in card on batch `read({ paths })` too
+          const primedBlocks: string[] = [];
+          for (const f of result.files) {
+            if (f.status !== "shown" || !f.canonicalPath) continue;
+            const primed = primeSubfolderConventions({
+              sessionId: seenSessionId,
+              cwd: effectiveCwd,
+              targetPath: f.canonicalPath,
+              projectRoot: batchRoot,
+            });
+            if (primed) {
+              primedBlocks.push(primed.text);
+              if (primedBlocks.length >= 2) break;
+            }
+          }
+          if (primedBlocks.length > 0) {
+            batchText = `${batchText}\n\n${primedBlocks.join("\n\n")}`;
+          }
         } catch {}
       }
       if (playbookBatchMap.size > 0) {
@@ -2474,6 +2501,23 @@ export function buildBatchSharedStateHeader(
           const isWrite = /^\s*(?:[+\-*/]?=(?!=)|\+\+|--|\.(?:set|delete|clear|add|push|pop|splice)\s*\()/.test(after);
           addSite(`mod:${modName}`, modName, modName, fileLabel, lineNum, isWrite);
         }
+      }
+
+      // 4. React Context providers & `useContext(Ctx)` consumers across batched `.tsx`/`.ts` files
+      const useCtxRe = /\buseContext\s*\(\s*([A-Z][A-Za-z0-9_$]*)\s*\)/g;
+      while ((m = useCtxRe.exec(ln)) !== null) {
+        const ctxName = m[1]!;
+        addSite(`ctx:${ctxName}`, `useContext(${ctxName})`, ctxName, fileLabel, lineNum, false);
+      }
+      const provRe = /<([A-Z][A-Za-z0-9_$]*)\.Provider\b/g;
+      while ((m = provRe.exec(ln)) !== null) {
+        const ctxName = m[1]!;
+        addSite(`ctx:${ctxName}`, `useContext(${ctxName})`, ctxName, fileLabel, lineNum, true);
+      }
+      const createCtxRe = /\b(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*=\s*(?:React\.)?createContext\b/g;
+      while ((m = createCtxRe.exec(ln)) !== null) {
+        const ctxName = m[1]!;
+        addSite(`ctx:${ctxName}`, `useContext(${ctxName})`, ctxName, fileLabel, lineNum, true);
       }
     }
   }

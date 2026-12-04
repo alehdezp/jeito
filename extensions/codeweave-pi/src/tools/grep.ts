@@ -32,6 +32,12 @@ import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
 import { normalizeGrepArgs } from "../core/intent-normalizer.ts";
 import { evaluateExpectation } from "../core/expect-check.ts";
 import { getSessionSeenLedger, resolveSeenSessionId, type SessionSeenLedger } from "../core/session-seen-ledger.ts";
+import {
+  consumeBucketCursorPage,
+  formatRoleBucketedMatches,
+  isBucketCursor,
+  type GrepRoleFileMeta,
+} from "../core/grep-role-buckets.ts";
 const GREP_MAX_TOKENS = 4_000;
 const CODEMODE_GREP_MAX_TOKENS = 64_000;
 const NATIVE_RANKED_ALLOWANCE_MAX = 4_000;
@@ -217,6 +223,46 @@ export function registerGrepTool(
             : ctx.cwd;
           const hasExplicitCwd = typeof params.cwd === "string" && params.cwd.trim().length > 0;
           if (continuation) {
+            const rawCursorStr = typeof params.cursor === "string" ? params.cursor.trim() : "";
+            if (isBucketCursor(rawCursorStr)) {
+              const page = consumeBucketCursorPage(rawCursorStr);
+              if (!page.ok) {
+                const errMsg = page.error ?? "[pi-nav:domain] cursor is unknown, expired, or evicted; restart the search";
+                return {
+                  ...resultText(errMsg, harnessEnvelope({ status: "error", summary: errMsg, next_actions: ["Restart grep without cursor."], artifacts: [] })),
+                  structuredContent: structuredGrepError("matches", errMsg),
+                };
+              }
+              const parsedMatches = extractGrepMatches(page.text);
+              const structured = structuredGrepMatches({
+                status: "success",
+                complete: page.complete,
+                text: page.text,
+                nativeData: {
+                  query: page.query,
+                  ...(page.nextCursor ? { cursor: page.nextCursor } : {}),
+                  groups: page.returnedPaths.map(p => ({ path: p })),
+                  matches: parsedMatches,
+                },
+                nativeTotal: page.totalMatches,
+                effectiveSyntax: "literal",
+              });
+              const reply = {
+                content: [{ type: "text" as const, text: page.text }],
+                details: {
+                  status: "success",
+                  envelope: harnessEnvelope({
+                    status: "success",
+                    summary: page.complete ? "Expanded final collapsed grep page." : "Expanded collapsed grep page.",
+                    next_actions: page.nextCursor ? [`Continue with grep({ cursor: ${JSON.stringify(page.nextCursor)} })`] : [],
+                    artifacts: [],
+                  }),
+                },
+                structuredContent: structured,
+              };
+              recordLastStructuredResult("grep", rawParams, reply.structuredContent, params);
+              return reply;
+            }
             const selected = await normalizeGrepContinuation(params, effectiveCwd, normalizations, async request => {
               cursorMetadataInspected = true;
               return callWithinDeadline(request);
@@ -785,6 +831,122 @@ export function registerGrepTool(
               // Fail open to original project-scoped output if fallback fails.
             }
           }
+          // Wave 8 Pre-Truncation Collection: when matches paginated early due to alphabetical order
+          // or giant locale/test files, drain up to 10 pages (<350ms, <=160 files) from the already-spooled
+          // native dataset BEFORE role-bucketing so definitions & core callers never get stranded behind page 1!
+          if (
+            route === "matches"
+            && !continuation
+            && !options.callNative
+            && requestedExpand !== true
+            && nativeArgs.contextLines === undefined
+            && typeof output.structured.data?.cursor === "string"
+            && output.structured.data.cursor.length > 0
+            && !(await hasExplicitFileTargetsOnly(nativeArgs.paths))
+          ) {
+            const drainStart = performance.now();
+            const MAX_DRAIN_PAGES = 10;
+            const MAX_DRAIN_MS = 350;
+            const MAX_DRAIN_FILES = 160;
+            const MAX_DRAIN_BYTES = 320_000;
+            const splitPage = (txt: string) => {
+              const rows = txt.split("\n");
+              const firstSec = rows.findIndex(r => r.startsWith("### "));
+              if (firstSec < 0) return { preamble: rows, body: [] as string[], footer: [] as string[] };
+              let footerIdx = rows.length;
+              for (let i = firstSec + 1; i < rows.length; i++) {
+                if (MATCHES_FOOTER_START_RE.test(rows[i]!)) { footerIdx = i; break; }
+              }
+              return {
+                preamble: rows.slice(0, firstSec),
+                body: rows.slice(firstSec, footerIdx),
+                footer: rows.slice(footerIdx),
+              };
+            };
+            const firstParts = splitPage(output.text);
+            const mergedBodyParts: string[] = [firstParts.body.join("\n").trimEnd()];
+            let finalFooter = firstParts.footer;
+            const mergedGroups = [...nativeRecords(output.structured.data.groups)];
+            const mergedMatches = [...nativeRecords(output.structured.data.matches)];
+            const mergedSourceRows = [...nativeRecords(output.structured.data.sourceRows)];
+            const snapByCanon = new Map<string, NativeSourceSnapshot>();
+            for (const snap of output.sourceSnapshots ?? []) snapByCanon.set(snap.canonicalPath, snap);
+            const seenFiles = new Set<string>(mergedGroups.map(g => String(g.path ?? "")).filter(Boolean));
+            let mergedReturned = Number(output.structured.completeness?.returned ?? 0);
+            let nextCursor: string | undefined = String(output.structured.data.cursor);
+            let mergedBytes = Buffer.byteLength(output.text, "utf8");
+            let drainedAny = false;
+
+            for (let pageIdx = 0; pageIdx < MAX_DRAIN_PAGES && nextCursor; pageIdx++) {
+              if (performance.now() - drainStart > MAX_DRAIN_MS) break;
+              if (seenFiles.size >= MAX_DRAIN_FILES || mergedBytes >= MAX_DRAIN_BYTES) break;
+              try {
+                const nextOut = await callWithinDeadline({
+                  root: output.sourceRoot ?? root,
+                  operation: "pi_nav_search",
+                  args: { cursor: nextCursor },
+                  timeoutMs: Math.min(200, remainingBudget()),
+                  signal,
+                });
+                const parts = splitPage(nextOut.text);
+                const bodyText = parts.body.join("\n").trim();
+                if (bodyText) {
+                  mergedBodyParts.push(bodyText);
+                  mergedBytes += Buffer.byteLength(bodyText, "utf8");
+                }
+                finalFooter = parts.footer;
+                for (const g of nativeRecords(nextOut.structured.data.groups)) {
+                  mergedGroups.push(g);
+                  if (typeof g.path === "string" && g.path) seenFiles.add(g.path);
+                }
+                for (const m of nativeRecords(nextOut.structured.data.matches)) mergedMatches.push(m);
+                for (const r of nativeRecords(nextOut.structured.data.sourceRows)) mergedSourceRows.push(r);
+                for (const snap of nextOut.sourceSnapshots ?? []) {
+                  if (!snapByCanon.has(snap.canonicalPath)) snapByCanon.set(snap.canonicalPath, snap);
+                }
+                mergedReturned += Number(nextOut.structured.completeness?.returned ?? 0);
+                const nc = nextOut.structured.data?.cursor;
+                nextCursor = typeof nc === "string" && nc.length > 0 ? nc : undefined;
+                drainedAny = true;
+              } catch {
+                break;
+              }
+            }
+
+            if (drainedAny) {
+              const nextCoverage = output.structured.data?.coverage && typeof output.structured.data.coverage === "object"
+                ? { ...(output.structured.data.coverage as Record<string, unknown>), more: Boolean(nextCursor) }
+                : undefined;
+              const mergedData: Record<string, unknown> = {
+                ...output.structured.data,
+                groups: mergedGroups,
+                matches: mergedMatches,
+                sourceRows: mergedSourceRows,
+                ...(nextCoverage ? { coverage: nextCoverage } : {}),
+              };
+              if (nextCursor) mergedData.cursor = nextCursor;
+              else delete mergedData.cursor;
+              output = {
+                ...output,
+                matchesRenderCursor: undefined,
+                text: [
+                  firstParts.preamble.join("\n").trimEnd(),
+                  ...mergedBodyParts.filter(Boolean),
+                  finalFooter.join("\n").trimStart(),
+                ].filter(Boolean).join("\n\n"),
+                sourceSnapshots: [...snapByCanon.values()],
+                structured: {
+                  ...output.structured,
+                  data: mergedData,
+                  completeness: {
+                    ...output.structured.completeness,
+                    returned: mergedReturned,
+                    complete: !nextCursor && (output.structured.completeness?.complete !== false || nextCoverage?.complete !== false),
+                  },
+                },
+              };
+            }
+          }
           if (
             fallbackSymbol
             && Number(output.structured.completeness?.returned ?? 0) === 0
@@ -887,6 +1049,7 @@ export function registerGrepTool(
         let latestFileMeta: Map<string, GrepFileMeta> | undefined;
         let latestRankedTargets: GrepRankedTarget[] | undefined;
         let latestSourceRoot = root;
+        let appliedBucketCursor: string | undefined;
         const finish = async (output: NativeOutput, preparedUnavailable = false) => {
           const admittedOutput = output;
           if (route === "matches" && !explicitWebCacheTarget) {
@@ -940,16 +1103,25 @@ export function registerGrepTool(
           const returned = Number(completeness.returned ?? 0);
           const coverage = output.structured.data?.coverage as Record<string, unknown> | undefined;
           const fileMeta = new Map<string, GrepFileMeta>();
+          const roleFileMeta = new Map<string, GrepRoleFileMeta>();
           for (const auth of authority.authorities) {
             const snap = authority.sourceSnapshots.find(item => item.canonicalPath === auth.evidence.canonicalPath);
             const snapLines = snap ? splitLogicalLines(normalizeToLF(stripBom(snap.text).text)).lines : undefined;
             const fileLines = snapLines?.length;
             const meta: GrepFileMeta = { hash: auth.tag, ...(fileLines !== undefined ? { fileLines } : {}), ...(snapLines ? { lines: snapLines } : {}) };
+            const roleMeta: GrepRoleFileMeta = {
+              ...meta,
+              canonicalPath: auth.evidence.canonicalPath,
+              ...(snap?.text !== undefined ? { rawText: snap.text } : {}),
+            };
             fileMeta.set(auth.path, meta);
             fileMeta.set(compactGrepPath(auth.evidence.canonicalPath, sourceRoot), meta);
+            roleFileMeta.set(auth.path, roleMeta);
+            roleFileMeta.set(compactGrepPath(auth.evidence.canonicalPath, sourceRoot), roleMeta);
             for (const group of nativeRecords(output.structured.data.groups)) {
               if (typeof group.path === "string" && [auth.evidence.path, auth.evidence.canonicalPath].includes(resolve(sourceRoot, group.path))) {
                 fileMeta.set(group.path, meta);
+                roleFileMeta.set(group.path, roleMeta);
               }
             }
           }
@@ -1028,12 +1200,32 @@ export function registerGrepTool(
               : condenseMatchesWireText(clarifyMatchesCoverage(authorityText, coverage), sourceRoot, fileMeta, isMatchesComplete);
           }
           let collapsedTailPaths = new Set<string>();
+          appliedBucketCursor = undefined;
           if (!usedCompactRanked && route === "matches" && !continuation && !explicitFilesOnly && returned > 0) {
-            const reordered = reorderMatchesFileSections(baseText, authoredPattern, {
-              collapseTestTail: !isMatchesComplete,
-            });
-            baseText = reordered.text;
-            collapsedTailPaths = reordered.collapsedPaths;
+            const nativeTailCursor = typeof output.structured.data?.cursor === "string" && output.structured.data.cursor
+              ? output.structured.data.cursor
+              : undefined;
+            const bucketed = requestedExpand !== true && nativeArgs.contextLines === undefined
+              ? formatRoleBucketedMatches({
+                text: baseText,
+                query: authoredPattern,
+                sourceRoot,
+                fileMeta: roleFileMeta,
+                nativeTailCursor,
+                isNativeComplete: isMatchesComplete,
+              })
+              : undefined;
+            if (bucketed) {
+              baseText = bucketed.text;
+              collapsedTailPaths = bucketed.collapsedPaths;
+              appliedBucketCursor = bucketed.bucketCursor;
+            } else {
+              const reordered = reorderMatchesFileSections(baseText, authoredPattern, {
+                collapseTestTail: !isMatchesComplete,
+              });
+              baseText = reordered.text;
+              collapsedTailPaths = reordered.collapsedPaths;
+            }
           }
           const isCollapsedTailAuth = (authPath: string, canonPath: string): boolean => {
             if (collapsedTailPaths.size === 0) return false;
@@ -2130,7 +2322,8 @@ export function registerGrepTool(
           const coverage = nativeData?.coverage as Record<string, unknown> | undefined;
           const binaryOnlySkippedFinal = mode === "matches" && onlyCompiledBinaryArtifactsSkipped(nativeData);
           const coverageComplete = (coverage?.complete !== false && completeness.complete !== false) || binaryOnlySkippedFinal;
-          const cursor = typeof nativeData?.cursor === "string" && nativeData.cursor ? nativeData.cursor : undefined;
+          const cursor = appliedBucketCursor ?? (typeof nativeData?.cursor === "string" && nativeData.cursor ? nativeData.cursor : undefined);
+          const effectiveNativeData = appliedBucketCursor ? { ...nativeData, cursor: appliedBucketCursor } : nativeData;
           const total = Number.isFinite(Number(completeness.total)) ? Number(completeness.total) : undefined;
           const returned = Number(completeness.returned ?? 0);
           const complete = mode === "matches"
@@ -2159,7 +2352,7 @@ export function registerGrepTool(
               status,
               complete,
               text: finalText,
-              nativeData,
+              nativeData: effectiveNativeData,
               fileMeta: latestFileMeta,
               connections: appliedConnections,
               conceptLeads: appliedConceptLeads,

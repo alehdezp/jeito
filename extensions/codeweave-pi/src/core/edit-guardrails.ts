@@ -10,6 +10,7 @@ import { isTestLikePath, JS_TS_EXTS } from "./edges-footer.ts";
 import { detectProjectRoot } from "./project-root.ts";
 import { blankOutStringsAndComments } from "./source-mask.ts";
 import { stripCommentsPreserveLines } from "./state-map.ts";
+import { checkShapeProprioceptionNote } from "./shape-proprioception.ts";
 
 const LOCAL_STORAGE_CALL_RE = /\blocalStorage\.(?:getItem|setItem|removeItem)\s*\(/g;
 const SESSION_STORAGE_CALL_RE = /\bsessionStorage\.(?:getItem|setItem|removeItem)\s*\(/g;
@@ -282,6 +283,14 @@ export function computeInlineEditGuardrailNotes(params: {
   if (contractNote) notes.push(contractNote);
   const ratchetNote = checkComplexityRatchetNote(params.absolutePath, params.beforeText, params.afterText);
   if (ratchetNote) notes.push(ratchetNote);
+  const shapeNote = checkShapeProprioceptionNote({
+    filePath: params.absolutePath,
+    display: params.display,
+    beforeText: params.beforeText,
+    afterText: params.afterText,
+    mode: "edit",
+  });
+  if (shapeNote) notes.push(shapeNote);
   const docNote = checkBrokenDocRepoPaths({
     cwd: params.cwd,
     absolutePath: params.absolutePath,
@@ -309,6 +318,14 @@ export function computeInlineWriteGuardrailNotes(params: {
     const ratchetNote = checkComplexityRatchetNote(params.absolutePath, params.beforeText, params.afterText);
     if (ratchetNote) notes.push(ratchetNote);
   }
+  const shapeNote = checkShapeProprioceptionNote({
+    filePath: params.absolutePath,
+    display: params.display,
+    beforeText: params.beforeText,
+    afterText: params.afterText,
+    mode: "write",
+  });
+  if (shapeNote) notes.push(shapeNote);
   const docNote = checkBrokenDocRepoPaths({
     cwd: params.cwd,
     absolutePath: params.absolutePath,

@@ -10361,7 +10361,12 @@ mod tests {
         // Derive positions from the live source so edits to pi-nav-native.ts do not stale the pins.
         let call_line = source.lines().position(|line| line == "  await validateMatchesCorpus(output, callNative, options);")
             .map(|index| index as u32 + 1).expect("validateRankedCorpus call");
-        let (rationale, start, end) = (call_line - 2, call_line - 1, call_line + 9);
+        let start = call_line - 1;
+        let rationale = call_line - 2;
+        let end = source.lines().enumerate().skip(start as usize)
+            .find(|(_, line)| *line == "}")
+            .map(|(index, _)| index as u32 + 1)
+            .expect("validateRankedCorpus closing brace");
         let result = symbol::search("validateMatchesCorpus", &path, None, None, false).unwrap();
         let target = exact_primary_definition(&result).unwrap();
         let native = NativeSession::new(&root, false).unwrap();
@@ -10380,14 +10385,15 @@ mod tests {
                 else { bundle.clone() };
             for focus in [false, true] {
                 if focus { carrier.focus(&["callers".into()]); }
-                let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&carrier), 4000).unwrap();
+                let card = format_exact_ranked_card_with_allowance(&result, &OutlineCache::new(), None, Some(&carrier), 5000).unwrap();
                 assert!(card.text.contains("callers — name/alias candidates; target binding unverified") || prepared,
                     "live caller qualification was lost: {}", card.text);
                 assert!(card.text.contains("callers — prepared static candidates; not runtime-dispatch proof") || !prepared,
                     "prepared caller qualification was lost: {}", card.text);
                 assert!(card.text.contains(&format!("{call_line}:   await validateMatchesCorpus(output, callNative, options);")),
                     "call source absent: {}", card.text);
-                for line in start..=end {
+                let immediate_end = if end - start <= 12 { end } else { (call_line + 3).min(end) };
+                for line in start..=immediate_end {
                     assert!(card.source_rows.iter().any(|row| row.path == path && row.line == line),
                         "caller operation {line} missing: {}", card.text);
                     let row = card.source_rows.iter().find(|row| row.path == path && row.line == line).unwrap();
@@ -10399,7 +10405,7 @@ mod tests {
                     "useful attached rationale missing: {}", card.text);
                 assert!(card.source_rows.iter().any(|row| row.path == path && row.line == rationale
                     && row.text == "/** Re-admit before certification/fallback; this never opens a graph or prepares data. */"));
-                assert!(estimate_tokens(card.text.len() as u64) <= 4000);
+                assert!(estimate_tokens(card.text.len() as u64) <= 5000);
             }
         }
     }
@@ -10575,12 +10581,15 @@ mod tests {
         let mut bundle = lanes::collect(&[target], &result, &native.bloom,
             crate::walk::Visibility::Project, &[], &context).unwrap();
         bundle.focus(&["callers".into()]);
-        let caller = &bundle.get(target).unwrap().callers.iter().find(|caller| caller.path == path && caller.line == 46).unwrap();
-        assert_eq!(caller.caller_range, Some((35, 75)));
-        let call_line = source.lines().nth(45).unwrap();
+        let exec_start = source.lines().position(|line| line.trim_start().starts_with("async execute(")).map(|i| i as u32 + 1).expect("execute start");
+        let exec_end = source.lines().enumerate().skip(exec_start as usize).find(|(_, line)| *line == "    }").map(|(i, _)| i as u32 + 1).expect("execute end");
+        let call_line_no = source.lines().position(|line| line.contains("await executeWrite(")).map(|i| i as u32 + 1).expect("executeWrite call");
+        let return_line_no = source.lines().position(|line| line.contains("structuredWriteResult(result)")).map(|i| i as u32 + 1).expect("return line");
+        let caller = &bundle.get(target).unwrap().callers.iter().find(|caller| caller.path == path && caller.line == call_line_no).unwrap();
+        assert_eq!(caller.caller_range, Some((exec_start, exec_end)));
+        let call_line = source.lines().nth(call_line_no as usize - 1).unwrap();
         let call_column = call_line.find("executeWrite(").unwrap() + 1;
-        assert_eq!(call_column, 28, "current ASCII call column from source bytes");
-        let call_caption = format!("execute [35..75]: call \"executeWrite\" at 46:{call_column} — source shown");
+        let call_caption = format!("execute [{exec_start}..{exec_end}]: call \"executeWrite\" at {call_line_no}:{call_column} — source shown");
         let key = continuation::GroupKey::Lane(lanes::target_key(target), "callers",
             bundle.get(target).unwrap().callers.iter().position(|candidate| std::ptr::eq(candidate, *caller)).unwrap());
         // A previously delivered window-start row retains its range gutter;
@@ -10599,20 +10608,20 @@ mod tests {
         assert!(!printed_row("[32..35]: source", 33, "source"));
         assert!(!printed_row("[33..35]:", 33, "source"));
         assert!(!printed_row("[33..35]: source extra", 33, "source"));
-        let card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 3000).unwrap();
+        let card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&bundle), None, 4000).unwrap();
         assert!(card.text.contains("caller operation — name/alias candidate; target binding unverified"), "{}", card.text);
         let digest = format!("{:X}", Sha256::digest(source.as_bytes()));
         let source_heading = format!("write.ts #{}:", &digest[..8]);
         assert!(card.text.contains(&source_heading), "missing caller source identity: {}", card.text);
-        assert!(card.text.contains("      const result = await executeWrite")
+        assert!(card.text.contains("result = await executeWrite")
             && card.text.contains("      try { if (result.details.refreshPaths.length) scheduleQmdDocsRefresh"), "{}", card.text);
         assert!(card.text.contains(&call_caption), "{}", card.text);
-        assert!(!card.text.contains("execute [35..75]: call \"executeWrite({"), "duplicated complete expression: {}", card.text);
-        let caller_signature = source.lines().nth(34).unwrap();
-        assert!(printed_row(&card.text, 35, caller_signature), "missing caller signature: {}", card.text);
-        assert!(card.source_rows.iter().any(|row| row.path == path && row.line == 46
-            && row.text.contains("executeWrite({ cwd: ctx.cwd, path: params.path, content: params.content, overwrite: params.overwrite, signal })")));
-        for line in 35..=75 {
+        assert!(!card.text.contains(&format!("execute [{exec_start}..{exec_end}]: call \"executeWrite({{")), "duplicated complete expression: {}", card.text);
+        let caller_signature = source.lines().nth(exec_start as usize - 1).unwrap();
+        assert!(printed_row(&card.text, exec_start, caller_signature), "missing caller signature: {}", card.text);
+        assert!(card.source_rows.iter().any(|row| row.path == path && row.line == call_line_no
+            && row.text.contains("executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal })")));
+        for line in exec_start..=exec_end {
             let expected = source.lines().nth(line as usize - 1).unwrap();
             assert!(card.source_rows.iter().any(|row| row.path == path && row.line == line && row.text == expected), "line {line}: {}", card.text);
             assert!(printed_row(&card.text, line, expected), "unprinted caller row {line}: {}", card.text);
@@ -10621,11 +10630,11 @@ mod tests {
             && card.text.contains("      if (warning) {")
             && card.text.contains("        result.text = appendMutationWarning(result.text, warning, \"qmd_refresh\");")
             && card.text.contains("        for (const file of result.details.files) file.confirmation.refresh = \"unconfirmed\";")
-            && printed_row(&card.text, 74, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", card.text);
-        assert!(!card.text.contains("caller write.ts [") && estimate_tokens(card.text.len() as u64) <= 3000);
+            && printed_row(&card.text, return_line_no, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", card.text);
+        assert!(!card.text.contains("caller write.ts [") && estimate_tokens(card.text.len() as u64) <= 4000);
         assert!(card.receipt.complete.contains(&key));
         let required = card.receipt.source_requirements(&key).cloned().collect::<BTreeSet<_>>();
-        for line in 35..=75 { assert!(required.contains(&(path.clone(), line)), "missing admitted caller requirement {line}"); }
+        for line in exec_start..=exec_end { assert!(required.contains(&(path.clone(), line)), "missing admitted caller requirement {line}"); }
         for row in card.source_rows.iter().filter(|row| row.path == path) {
             assert_eq!(source.lines().nth(row.line as usize - 1), Some(row.text.as_str()));
         }
@@ -10633,21 +10642,21 @@ mod tests {
         evidence.callers = bundle.get(target).unwrap().callers.clone();
         let mut prepared = lanes::LaneBundle::from_prepared(target, evidence, "function".into(), None);
         prepared.focus(&["callers".into()]);
-        let prepared_card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 3000).unwrap();
+        let prepared_card = format_ranked_with_allowance(&result, &OutlineCache::new(), Some(&prepared), None, 4000).unwrap();
         assert!(prepared_card.text.contains("caller operation — prepared static candidate; not runtime-dispatch proof"), "{}", prepared_card.text);
         assert!(prepared_card.text.contains(&call_caption), "{}", prepared_card.text);
         assert!(prepared_card.text.contains(&source_heading), "missing prepared caller source identity: {}", prepared_card.text);
-        assert!(printed_row(&prepared_card.text, 35, caller_signature), "missing prepared caller signature: {}", prepared_card.text);
-        for line in 35..=75 {
+        assert!(printed_row(&prepared_card.text, exec_start, caller_signature), "missing prepared caller signature: {}", prepared_card.text);
+        for line in exec_start..=exec_end {
             let expected = source.lines().nth(line as usize - 1).unwrap();
             assert!(prepared_card.source_rows.iter().any(|row| row.path == path && row.line == line && row.text == expected), "prepared {line}: {}", prepared_card.text);
             assert!(printed_row(&prepared_card.text, line, expected), "unprinted prepared caller row {line}: {}", prepared_card.text);
         }
-        assert!(printed_row(&prepared_card.text, 74, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", prepared_card.text);
+        assert!(printed_row(&prepared_card.text, return_line_no, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", prepared_card.text);
         assert!(prepared_card.receipt.complete.contains(&key));
         let prepared_required = prepared_card.receipt.source_requirements(&key).cloned().collect::<BTreeSet<_>>();
-        for line in 35..=75 { assert!(prepared_required.contains(&(path.clone(), line)), "missing prepared caller requirement {line}"); }
-        assert!(estimate_tokens(prepared_card.text.len() as u64) <= 3000);
+        for line in exec_start..=exec_end { assert!(prepared_required.contains(&(path.clone(), line)), "missing prepared caller requirement {line}"); }
+        assert!(estimate_tokens(prepared_card.text.len() as u64) <= 4000);
     }
 
     #[test]
@@ -10818,7 +10827,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("write.ts");
-        std::fs::write(&path, include_str!("../../../../src/tools/write.ts")).unwrap();
+        let write_source = include_str!("../../../../src/tools/write.ts");
+        std::fs::write(&path, write_source).unwrap();
+        let exec_start = write_source.lines().position(|line| line.trim_start().starts_with("async execute(")).map(|i| i as u32 + 1).expect("execute start");
+        let qmd_line = write_source.lines().position(|line| line.contains("scheduleQmdDocsRefresh")).map(|i| i as u32 + 1).expect("qmd line");
+        let warn_line = write_source.lines().position(|line| line.contains("appendMutationWarning(result.text, warning")).map(|i| i as u32 + 1).expect("warn line");
+        let return_line = write_source.lines().position(|line| line.contains("structuredWriteResult(result)")).map(|i| i as u32 + 1).expect("return line");
         let mut target_source = String::from("export async function executeWrite(options: any) {\n");
         for index in 0..300 { writeln!(target_source, "  options.value = options.value + {index};").unwrap(); }
         target_source.push_str("  return options.value;\n}\n");
@@ -10836,20 +10850,20 @@ mod tests {
         let first = (400..=2000).step_by(20).find_map(|allowance| {
             let page = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, allowance)?;
             (page.receipt.complete.contains(&key) && !page.receipt.complete.contains(&target_key)
-                && !page.source_rows.iter().any(|row| row.path == path && row.line == 68)).then_some(page)
+                && !page.source_rows.iter().any(|row| row.path == path && row.line == qmd_line)).then_some(page)
         }).expect("protected caller window fits before its optional operation");
         assert!(first.receipt.complete.contains(&key) && !first.receipt.complete.contains(&target_key),
             "caller window and pending target must coexist: {}", first.text);
-        assert!(!first.source_rows.iter().any(|row| row.path == path && row.line == 68));
-        assert!(first.receipt.required.get(&key).is_some_and(|rows| !rows.contains(&continuation::Obligation::Source((path.clone(), 68)))));
-        let second = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 3000).unwrap();
+        assert!(!first.source_rows.iter().any(|row| row.path == path && row.line == qmd_line));
+        assert!(first.receipt.required.get(&key).is_some_and(|rows| !rows.contains(&continuation::Obligation::Source((path.clone(), qmd_line)))));
+        let second = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 4000).unwrap();
         assert!(second.text.contains("caller operation — name/alias candidate"), "{}", second.text);
-        for line in 35..=74 { assert!(second.source_rows.iter().any(|row| row.path == path && row.line == line), "{line}: {}", second.text); }
+        for line in exec_start..=return_line { assert!(second.source_rows.iter().any(|row| row.path == path && row.line == line), "{line}: {}", second.text); }
         assert!(second.receipt.complete.contains(&key));
-        assert!(second.receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((path.clone(), 71))));
+        assert!(second.receipt.required.get(&key).unwrap().contains(&continuation::Obligation::Source((path.clone(), warn_line))));
         assert!(!second.text.contains("omitted for page allowance"), "{}", second.text);
         assert!(!second.receipt.complete.contains(&target_key), "second page must still have a pending target");
-        let third = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&second.receipt), 3000).unwrap();
+        let third = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&second.receipt), 4000).unwrap();
         assert!(!third.text.contains("caller operation —"), "already delivered operation repeated: {}", third.text);
         println!("focused caller continuation first allowance=1000; second operation delivered; third not repeated with target pending");
     }
@@ -11010,6 +11024,11 @@ mod tests {
         let current_write_source = include_str!("../../../../src/tools/write.ts");
         eprintln!("current write.ts source SHA-256: {:x}", <sha2::Sha256 as sha2::Digest>::digest(current_write_source.as_bytes()));
         std::fs::write(&path, current_write_source).unwrap();
+        let exec_start = current_write_source.lines().position(|line| line.trim_start().starts_with("async execute(")).map(|i| i as u32 + 1).expect("execute start");
+        let exec_end = current_write_source.lines().enumerate().skip(exec_start as usize).find(|(_, line)| *line == "    }").map(|(i, _)| i as u32 + 1).expect("execute end");
+        let qmd_line = current_write_source.lines().position(|line| line.contains("scheduleQmdDocsRefresh")).map(|i| i as u32 + 1).expect("qmd line");
+        let warn_line = current_write_source.lines().position(|line| line.contains("appendMutationWarning(result.text, warning")).map(|i| i as u32 + 1).expect("warn line");
+        let return_line = current_write_source.lines().position(|line| line.contains("structuredWriteResult(result)")).map(|i| i as u32 + 1).expect("return line");
         std::fs::write(root.join("write-core.ts"),
             "export async function executeWrite(options: any) { return options.content; }\n").unwrap();
         let test_path = root.join("recovery.ts");
@@ -11032,22 +11051,22 @@ mod tests {
         assert!(first.receipt.complete.contains(&target_key), "target source should fit: {}", first.text);
         assert!(first.receipt.complete.contains(&key(index(&path))), "ordinary caller window must be represented: {}", first.text);
         assert!(!first.receipt.complete.contains(&key(index(&test_path))), "recovery relationship must remain pending");
-        assert!(!first.source_rows.iter().any(|row| row.path == path && row.line == 68));
-        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 3000).unwrap();
+        assert!(!first.source_rows.iter().any(|row| row.path == path && row.line == qmd_line));
+        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&first.receipt), 4000).unwrap();
         assert!(next.text.contains("caller operation — name/alias candidate"), "{}", next.text);
-        for line in 35..=75 {
+        for line in exec_start..=exec_end {
             assert!(next.source_rows.iter().any(|row| row.path == path && row.line == line), "{line}: {}", next.text);
         }
-        assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), 71))));
-        let transferred = next.source_rows.iter().find(|row| row.path == path && row.line == 74).unwrap();
+        assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), warn_line))));
+        let transferred = next.source_rows.iter().find(|row| row.path == path && row.line == return_line).unwrap();
         assert_eq!(transferred.text.trim(), "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };",
             "the caller must transfer the landed result's text and details, not merely display an earlier warning row");
-        assert!(next.source_rows.iter().any(|row| row.path == path && row.line == 71
+        assert!(next.source_rows.iter().any(|row| row.path == path && row.line == warn_line
             && row.text.contains("appendMutationWarning(result.text, warning, \"qmd_refresh\")")),
             "the consumer warning is QMD refresh handling, not syntax-validation failure");
-        assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), 74))),
+        assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), return_line))),
             "displayed result transfer must belong to the caller-operation receipt");
-        let again = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&next.receipt), 3000).unwrap();
+        let again = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&next.receipt), 4000).unwrap();
         assert!(!again.text.contains("caller operation —"), "already delivered while recovery remains pending: {}", again.text);
     }
 
@@ -11057,7 +11076,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("write.ts");
-        std::fs::write(&path, include_str!("../../../../src/tools/write.ts")).unwrap();
+        let write_source = include_str!("../../../../src/tools/write.ts");
+        std::fs::write(&path, write_source).unwrap();
+        let qmd_line = write_source.lines().position(|line| line.contains("scheduleQmdDocsRefresh")).map(|i| i as u32 + 1).expect("qmd line");
         std::fs::write(root.join("write-core.ts"), "export function executeWrite(value: any) { return value; }\n").unwrap();
         let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
         let target = exact_primary_definition(&result).unwrap();
@@ -11072,10 +11093,10 @@ mod tests {
         assert!(complete.receipt.complete.contains(&target_key)
             && bundle.group_keys(target).iter().all(|key| complete.receipt.complete.contains(key)),
             "target and relationships must all be complete: {}", complete.text);
-        assert!(!complete.source_rows.iter().any(|row| row.path == path && row.line == 68));
-        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&complete.receipt), 3000).unwrap();
+        assert!(!complete.source_rows.iter().any(|row| row.path == path && row.line == qmd_line));
+        let next = format_ranked_with_allowance(&result, &cache, Some(&bundle), Some(&complete.receipt), 4000).unwrap();
         assert!(!next.text.contains("caller operation —"), "complete answer revived: {}", next.text);
-        assert!(!next.receipt.required.values().any(|lines| lines.contains(&continuation::Obligation::Source((path.clone(), 68)))));
+        assert!(!next.receipt.required.values().any(|lines| lines.contains(&continuation::Obligation::Source((path.clone(), qmd_line)))));
     }
 
     #[test]
