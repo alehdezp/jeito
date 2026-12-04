@@ -767,18 +767,18 @@ test("6. Wave 3B: ws.* fair round-robin scan cap, pure helper/IIFE safety, typed
   const byStem = Object.fromEntries(disc.candidates.map((c) => [c.stem, c]));
   assert.equal(byStem.gmail?.importSafe, true, `src/lib/gmail.mjs must not be starved and pure helper/IIFE must pass: ${byStem.gmail?.reason}`);
   assert.equal(byStem.badIife?.importSafe, false, "impure IIFE must still fail closed");
-  assert.equal(byStem.gmail.signatures.fetchMail, "fetchMail({ sinceDays?, limit? })");
-  assert.equal(byStem.gmail.signatures.listCalendarEvents, "listCalendarEvents({ timeMin?, maxResults? })");
+  assert.equal(byStem.gmail.signatures.fetchMail, "async fetchMail({ sinceDays?, limit? })");
+  assert.equal(byStem.gmail.signatures.listCalendarEvents, "async listCalendarEvents({ timeMin?, maxResults? })");
 
   const hint = formatWorkspaceLibsHint(work);
-  assert.ok(hint?.includes("fetchMail({ sinceDays?, limit? })"), `hint must include typed signature preview:\n${hint}`);
+  assert.ok(hint?.includes("async fetchMail({ sinceDays?, limit? })"), `hint must include typed signature preview:\n${hint}`);
 
   // V8 ws.$signatures + mtime auto-reload when file advances on disk
   const repl = new V8ReplClient({ cwd: work, sessionDir: join(work, ".state") });
   t.after(() => repl.dispose().catch(() => {}));
   const r1 = await repl.eval(`return { sigs: ws.$signatures.gmail, res: await ws.gmail.fetchMail({ sinceDays: 5 }) };`);
   assert.equal(r1.ok, true, r1.error);
-  assert.equal(r1.value.sigs.fetchMail, "fetchMail({ sinceDays?, limit? })");
+  assert.equal(r1.value.sigs.fetchMail, "async fetchMail({ sinceDays?, limit? })");
   assert.equal(r1.value.res.folder, "INBOX_1");
 
   await new Promise((r) => setTimeout(r, 25));

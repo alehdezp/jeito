@@ -34,6 +34,7 @@ import {
   runEgoTabAudit,
   runEgoTabGoto,
   runEgoTabEval,
+  runEgoTabClickText,
   runEgoVisualDiff,
   runEgoXray,
 } from "./codemode-ego.ts";
@@ -54,7 +55,7 @@ import {
   saveProbeDraft,
 } from "./codemode-probe.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, readSessionTurns } from "./codemode-sessions.ts";
-import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 
 let _lazyDeltaModPromise: Promise<typeof import("./codemode-delta.ts")> | null = null;
 function loadDeltaMod(): Promise<typeof import("./codemode-delta.ts")> {
@@ -992,6 +993,235 @@ function registerDeltaBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fall
 }
 
 /** Register Shell-owned spill.* and lib.* bridge ops onto the shared __jeito_rt bridge map. */
+export interface JsonLeafChange {
+  path: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+const MAX_UPDATE_JSON_LEAF_CHANGES = 20;
+
+function isPlainJsonObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+
+function jsonDeepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!jsonDeepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (isPlainJsonObject(a) && isPlainJsonObject(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!jsonDeepEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function formatJsonChildPath(base: string, key: string): string {
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)) {
+    return base ? `${base}.${key}` : key;
+  }
+  return `${base}[${JSON.stringify(key)}]`;
+}
+
+function redactValueForKey(val: unknown, key?: string): unknown {
+  if (key && typeof val === "string" && val.length > 0 && isSensitiveKeyName(key)) {
+    return "[REDACTED]";
+  }
+  return redactSecretsValue(val);
+}
+
+function detectJsonFormatting(rawText: string): { eol: string; hasTrailingNl: boolean; indent: number | string | undefined } {
+  const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
+  const hasTrailingNl = rawText.endsWith("\n");
+  let indent: number | string | undefined = undefined;
+  if (rawText.includes("\n")) {
+    indent = 2;
+    for (const line of rawText.split(/\r?\n/).slice(1, 40)) {
+      const m = /^([ \t]+)\S/.exec(line);
+      if (m?.[1]) {
+        indent = m[1].startsWith("\t") ? "\t" : Math.min(8, m[1].length);
+        break;
+      }
+    }
+  }
+  return { eol, hasTrailingNl, indent };
+}
+
+function findUniqueIdentityKey(arr: unknown[]): string | undefined {
+  const CANDIDATES = ["id", "key", "slug", "company", "name", "email", "url"];
+  for (const k of CANDIDATES) {
+    const seen = new Set<string>();
+    let valid = arr.length > 0;
+    for (const item of arr) {
+      if (!isPlainJsonObject(item)) { valid = false; break; }
+      const v = item[k];
+      if ((typeof v !== "string" && typeof v !== "number") || String(v).trim() === "") { valid = false; break; }
+      const sv = String(v);
+      if (seen.has(sv)) { valid = false; break; }
+      seen.add(sv);
+    }
+    if (valid) return k;
+  }
+  return undefined;
+}
+
+export function mergeSecretPreservingJson(
+  rawBefore: unknown,
+  redactedBefore: unknown,
+  mutatedAfter: unknown,
+  opts: { allowRedactedWrite?: boolean } = {},
+): { merged: unknown; changes: JsonLeafChange[]; totalLeafChanges: number; updatedKeys: string[] } {
+  const allowRedactedWrite = opts.allowRedactedWrite === true;
+  const allChanges: JsonLeafChange[] = [];
+
+  const pushChange = (path: string, hasBefore: boolean, beforeVal: unknown, hasAfter: boolean, afterVal: unknown) => {
+    const entry: JsonLeafChange = { path: path || "$root" };
+    if (hasBefore) entry.before = beforeVal;
+    if (hasAfter) entry.after = afterVal;
+    allChanges.push(entry);
+  };
+
+  const walk = (rawVal: unknown, redVal: unknown, nextVal: unknown, currentPath: string, propKey?: string): unknown => {
+    // 1. Untouched subtree (including untouched "[REDACTED]" or "?pwd=[REDACTED]" values): preserve raw disk bytes 100%!
+    if (jsonDeepEqual(redVal, nextVal)) {
+      return rawVal;
+    }
+
+    // 2. Both plain objects -> recurse key-by-key
+    if (isPlainJsonObject(rawVal) && isPlainJsonObject(redVal) && isPlainJsonObject(nextVal)) {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(nextVal)) {
+        const childPath = formatJsonChildPath(currentPath, k);
+        if (Object.prototype.hasOwnProperty.call(rawVal, k)) {
+          out[k] = walk(rawVal[k], redVal[k], nextVal[k], childPath, k);
+        } else {
+          out[k] = nextVal[k];
+          pushChange(childPath, false, undefined, true, redactValueForKey(nextVal[k], k));
+        }
+      }
+      for (const k of Object.keys(rawVal)) {
+        if (!Object.prototype.hasOwnProperty.call(nextVal, k)) {
+          const childPath = formatJsonChildPath(currentPath, k);
+          pushChange(childPath, true, redVal[k], false, undefined);
+        }
+      }
+      return out;
+    }
+
+    // 3. Both arrays -> preserve untouched/shifted elements and merge mutated items recursively
+    if (Array.isArray(rawVal) && Array.isArray(redVal) && Array.isArray(nextVal)) {
+      const out: unknown[] = new Array(nextVal.length);
+      const usedRawIndices = new Set<number>();
+      const sameLength = rawVal.length === nextVal.length;
+      const idKey = !sameLength ? findUniqueIdentityKey(redVal) : undefined;
+      const rawById = new Map<string, number>();
+      if (idKey) {
+        for (let j = 0; j < redVal.length; j++) {
+          const el = redVal[j];
+          if (isPlainJsonObject(el)) rawById.set(String(el[idKey]), j);
+        }
+      }
+
+      for (let i = 0; i < nextVal.length; i++) {
+        const nextEl = nextVal[i];
+        const elPath = `${currentPath}[${i}]`;
+        if (i < rawVal.length && !usedRawIndices.has(i) && jsonDeepEqual(redVal[i], nextEl)) {
+          out[i] = rawVal[i];
+          usedRawIndices.add(i);
+          continue;
+        }
+        if (!sameLength) {
+          let exactMatchIdx = -1;
+          for (let j = 0; j < redVal.length; j++) {
+            if (!usedRawIndices.has(j) && jsonDeepEqual(redVal[j], nextEl)) {
+              exactMatchIdx = j;
+              break;
+            }
+          }
+          if (exactMatchIdx >= 0) {
+            out[i] = rawVal[exactMatchIdx];
+            usedRawIndices.add(exactMatchIdx);
+            continue;
+          }
+          if (idKey && isPlainJsonObject(nextEl) && (typeof nextEl[idKey] === "string" || typeof nextEl[idKey] === "number")) {
+            const matchIdx = rawById.get(String(nextEl[idKey]));
+            if (matchIdx !== undefined && !usedRawIndices.has(matchIdx)) {
+              usedRawIndices.add(matchIdx);
+              out[i] = walk(rawVal[matchIdx], redVal[matchIdx], nextEl, elPath);
+              continue;
+            }
+          }
+        }
+        if (i < rawVal.length && !usedRawIndices.has(i)) {
+          usedRawIndices.add(i);
+          out[i] = walk(rawVal[i], redVal[i], nextEl, elPath);
+        } else {
+          out[i] = nextEl;
+          pushChange(elPath, false, undefined, true, redactSecretsValue(nextEl));
+        }
+      }
+      for (let j = 0; j < rawVal.length; j++) {
+        if (!usedRawIndices.has(j)) {
+          pushChange(`${currentPath}[${j}]`, true, redVal[j], false, undefined);
+        }
+      }
+      return out;
+    }
+
+    // 4. Modified leaf: refuse atomically if newly modified string introduces literal `[REDACTED]` over a previously unredacted secret!
+    if (
+      !allowRedactedWrite
+      && typeof nextVal === "string"
+      && nextVal.includes("[REDACTED]")
+      && typeof rawVal === "string"
+      && typeof redVal === "string"
+      && rawVal !== redVal
+      && nextVal !== redVal
+    ) {
+      const label = currentPath || "$root";
+      throw new Error(
+        `Refused fs.updateJson: modified field '${label}' introduces literal '[REDACTED]' over a previously unredacted secret (pass { allowRedactedWrite: true } if intentional)`,
+      );
+    }
+
+    pushChange(currentPath || "$root", true, redVal, true, redactValueForKey(nextVal, propKey));
+    return nextVal;
+  };
+
+  const merged = walk(rawBefore, redactedBefore, mutatedAfter, "");
+  const updatedKeys: string[] = [];
+  if (isPlainJsonObject(rawBefore) && isPlainJsonObject(merged)) {
+    for (const k of new Set([...Object.keys(rawBefore), ...Object.keys(merged)])) {
+      const hadBefore = Object.prototype.hasOwnProperty.call(rawBefore, k);
+      const hasAfter = Object.prototype.hasOwnProperty.call(merged, k);
+      if (!hadBefore || !hasAfter || !jsonDeepEqual(rawBefore[k], merged[k])) {
+        updatedKeys.push(k);
+      }
+    }
+  } else if (!jsonDeepEqual(rawBefore, merged)) {
+    updatedKeys.push("$root");
+  }
+
+  return {
+    merged,
+    changes: allChanges.slice(0, MAX_UPDATE_JSON_LEAF_CHANGES),
+    totalLeafChanges: allChanges.length,
+    updatedKeys,
+  };
+}
+
 export function registerShellBridgeOps(options: {
   appendEntry?: (customType: string, data?: unknown) => void;
   fallbackSessionKey?: string;
@@ -1855,12 +2085,43 @@ export function registerShellBridgeOps(options: {
       const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd);
       const destAbs = checked.absPath;
       const relPath = checked.relPath;
-      if (typeof args?.text !== "string") {
-        return { ok: false, error: "fs.writeJsonAtomic requires serialized JSON text" };
+      let finalText: string;
+      let updatedKeys: string[] = [];
+      let changes: JsonLeafChange[] | undefined;
+      let totalLeafChanges: number | undefined;
+
+      if (typeof args?.nextJson === "string" || args?.nextDoc !== undefined) {
+        if (!existsSync(destAbs)) {
+          return { ok: false, error: `ENOENT: no such file or directory, open '${rawPath}'` };
+        }
+        const rawDiskText = readFileSync(destAbs, "utf8");
+        const rawBefore = JSON.parse(rawDiskText);
+        const redactedBefore = redactSecretsValue(rawBefore);
+        const mutatedAfter = typeof args?.nextJson === "string" ? JSON.parse(args.nextJson) : args.nextDoc;
+        const mergedRes = mergeSecretPreservingJson(rawBefore, redactedBefore, mutatedAfter, {
+          allowRedactedWrite: args?.allowRedactedWrite === true,
+        });
+        const fmt = detectJsonFormatting(rawDiskText);
+        let serialized = JSON.stringify(mergedRes.merged, null, fmt.indent);
+        if (serialized === undefined) {
+          return { ok: false, error: "fs.updateJson mutator produced a non-JSON value (undefined)" };
+        }
+        if (fmt.eol === "\r\n") serialized = serialized.replace(/\n/g, "\r\n");
+        if (fmt.hasTrailingNl) serialized += fmt.eol;
+        finalText = serialized;
+        updatedKeys = mergedRes.updatedKeys;
+        changes = mergedRes.changes;
+        totalLeafChanges = mergedRes.totalLeafChanges;
+      } else if (typeof args?.text === "string") {
+        finalText = args.text;
+        // Verify output is valid JSON before touching disk
+        JSON.parse(finalText);
+        updatedKeys = Array.isArray(args?.updatedKeys)
+          ? args.updatedKeys.map((k: unknown) => String(k))
+          : [];
+      } else {
+        return { ok: false, error: "fs.writeJsonAtomic requires nextJson or serialized JSON text" };
       }
-      const finalText = args.text;
-      // Verify output is valid JSON before touching disk
-      JSON.parse(finalText);
       mkdirSync(dirname(destAbs), { recursive: true });
       const tmpPath = `${destAbs}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
       try {
@@ -1888,15 +2149,13 @@ export function registerShellBridgeOps(options: {
           }
         } catch {}
       }
-      const updatedKeys = Array.isArray(args?.updatedKeys)
-        ? args.updatedKeys.map((k: unknown) => String(k))
-        : [];
       return {
         ok: true,
         path: relPath,
         hash,
         bytes: Buffer.byteLength(finalText, "utf8"),
         updatedKeys,
+        ...(changes !== undefined ? { changes, totalLeafChanges } : {}),
       };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -2785,6 +3044,9 @@ export function registerShellBridgeOps(options: {
   bridge.set("ego.tabEval", async (args, ctx, signal) =>
     runEgoTabEval(String(args?.tab ?? args?.page ?? "main"), String(args?.code ?? ""), { ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
   );
+  bridge.set("ego.tabClickText", async (args, ctx, signal) =>
+    runEgoTabClickText(String(args?.tab ?? args?.page ?? "main"), String(args?.text ?? ""), { ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
+  );
   bridge.set("ego.xray", async (args, ctx, signal) =>
     runEgoXray({ ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
   );
@@ -3014,7 +3276,7 @@ export const CODEMODE_PRELUDE =
   `list(p="."){return _hp((async()=>{const _ls=_getTool("ls");const r=_ls?await _ls({path:p}):await _fsRt("nav.ls",{path:p});return r?.entries??[];})());},` +
   `readLines(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readLines",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readLines failed");return r;}));},` +
   `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));},` +
-  `updateJson(p,mutatorFn){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.read",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const rawText=typeof rr==="string"?rr:String(rr?.text??"");const doc=JSON.parse(rawText);const beforeSnap=JSON.stringify(doc);const beforeKeys=doc&&typeof doc==="object"&&!Array.isArray(doc)?Object.fromEntries(Object.keys(doc).map(k=>[k,JSON.stringify(doc[k])])):null;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const eol=rawText.includes("\\r\\n")?"\\r\\n":"\\n";const hasNl=rawText.endsWith("\\n");let indent=undefined;if(rawText.includes("\\n")){indent=2;for(const line of rawText.split(/\\r?\\n/).slice(1,40)){const m=/^([ \\t]+)\\S/.exec(line);if(m){indent=m[1].startsWith("\\t")?"\\t":Math.min(8,m[1].length);break;}}}let ser=JSON.stringify(nextDoc,null,indent);if(ser===undefined)throw new Error("fs.updateJson mutator produced undefined");if(eol==="\\r\\n")ser=ser.replace(/\\n/g,"\\r\\n");if(hasNl)ser+=eol;const updatedKeys=[];if(beforeKeys&&nextDoc&&typeof nextDoc==="object"&&!Array.isArray(nextDoc)){for(const k of new Set([...Object.keys(beforeKeys),...Object.keys(nextDoc)])){if(beforeKeys[k]!==JSON.stringify(nextDoc[k]))updatedKeys.push(k);}}else if(JSON.stringify(nextDoc)!==beforeSnap){updatedKeys.push("$root");}const wr=await _fsRt("fs.writeJsonAtomic",{path:s,text:ser,updatedKeys});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());}` +
+  `updateJson(p,mutatorFn,opts){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.readJson",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const doc=rr&&typeof rr==="object"&&"value" in rr?rr.value:rr;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const nextJson=JSON.stringify(nextDoc);if(nextJson===undefined)throw new Error("fs.updateJson mutator produced undefined");const wr=await _fsRt("fs.writeJsonAtomic",{path:s,nextJson,...(opts&&opts.allowRedactedWrite===true?{allowRedactedWrite:true}:{})});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());}` +
   `};globalThis.fs=_fs;}` +
   // s1.* (resilient: catches 402 / Insufficient credits / missing classifier and falls back to __jeito_rt("s1.localFallback") / local BM25)
   `if(!globalThis.s1){` +
@@ -5256,6 +5518,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         );
         bridge.set("ego.tabEval", async (args, callCtx, callSignal) =>
           runEgoTabEval(String(args?.tab ?? args?.page ?? "main"), String(args?.code ?? ""), { ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),
+        );
+        bridge.set("ego.tabClickText", async (args, callCtx, callSignal) =>
+          runEgoTabClickText(String(args?.tab ?? args?.page ?? "main"), String(args?.text ?? ""), { ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),
         );
         bridge.set("ego.xray", async (args, callCtx, callSignal) =>
           runEgoXray({ ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),

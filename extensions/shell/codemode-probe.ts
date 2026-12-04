@@ -21,7 +21,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
@@ -68,12 +68,13 @@ export interface ProbeTestRunOutcome {
   stdout: string;
   output: string;
   stderr?: string;
+  infraFault?: string;
   durationMs: number;
 }
 
 export interface ProbeTestResult {
   ok: boolean;
-  status: "PASS" | "FAIL" | "ERROR";
+  status: "PASS" | "FAIL" | "ERROR" | "infra_fault";
   runner: Exclude<ProbeTestRunner, "auto">;
   probeFile: string;
   worktree: ProbeTestRunOutcome;
@@ -803,16 +804,26 @@ function runCommandInDir(
       signal?.removeEventListener("abort", onAbort);
       const cleanOut = redactSecretsText(stripAnsiSgr(stdout).trim());
       const cleanErr = compactProbeStderr(redactSecretsText(stripAnsiSgr(stderr).trim()));
-      resolvePromise({
+      const combinedOutput = cleanOut || cleanErr;
+      const distinctStderr = cleanErr && cleanErr !== combinedOutput ? cleanErr : undefined;
+      const outcome: ProbeTestRunOutcome = {
         ok: !timedOut && code === 0,
         passed: !timedOut && code === 0,
         exitCode: code,
         timedOut,
-        stdout: cleanOut,
-        output: cleanOut || cleanErr,
-        ...(cleanErr ? { stderr: cleanErr } : {}),
+        stdout: "",
+        output: combinedOutput,
+        ...(distinctStderr ? { stderr: distinctStderr } : {}),
         durationMs: Number((performance.now() - started).toFixed(2)),
+      };
+      // Keep `outcome.stdout` readable in-process without duplicating `output` in JSON serialization.
+      Object.defineProperty(outcome, "stdout", {
+        value: cleanOut,
+        enumerable: false,
+        configurable: true,
+        writable: true,
       });
+      resolvePromise(outcome);
     };
 
     const onAbort = () => { timedOut = true; killTree(); finish(null); };
@@ -952,10 +963,35 @@ async function executeInWorld(
   mkdirSync(join(cacheRoot, "pytest"), { recursive: true });
   mkdirSync(join(cacheRoot, "tmp"), { recursive: true });
   mkdirSync(join(cacheRoot, "xdg"), { recursive: true });
+  mkdirSync(join(cacheRoot, "xdg-state"), { recursive: true });
+  mkdirSync(join(cacheRoot, "home"), { recursive: true });
+  mkdirSync(join(cacheRoot, "uv"), { recursive: true });
+
+  const realHome = process.env.HOME || homedir();
+  const sandboxHome = join(cacheRoot, "home");
+  let preservedPlaywrightPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  if (!preservedPlaywrightPath && realHome) {
+    const darwinPw = join(realHome, "Library", "Caches", "ms-playwright");
+    const linuxPw = join(realHome, ".cache", "ms-playwright");
+    if (process.platform === "darwin" && existsSync(darwinPw)) {
+      preservedPlaywrightPath = darwinPw;
+      try {
+        const pwParent = join(sandboxHome, "Library", "Caches");
+        mkdirSync(pwParent, { recursive: true });
+        symlinkSync(darwinPw, join(pwParent, "ms-playwright"));
+      } catch {}
+    } else if (existsSync(linuxPw)) {
+      preservedPlaywrightPath = linuxPw;
+    }
+  }
 
   const env: Record<string, string | undefined> = {
     ...process.env,
     NO_COLOR: "1",
+    HOME: sandboxHome,
+    XDG_STATE_HOME: join(cacheRoot, "xdg-state"),
+    PYTHONDONTWRITEBYTECODE: "1",
+    ...(preservedPlaywrightPath ? { PLAYWRIGHT_BROWSERS_PATH: preservedPlaywrightPath } : {}),
     VITE_CACHE_DIR: join(cacheRoot, "vite"),
     XDG_CACHE_HOME: join(cacheRoot, "xdg"),
     TMPDIR: join(cacheRoot, "tmp"),
@@ -1191,14 +1227,29 @@ export async function runProbeTest(
     const worktreePromise = executeInWorld(worktreeWorld, sourceCanon, code, normalizedNear, opts.runner, timeoutMs, signal, wtSymlinks, opts.command, existingRelPath, opts.project);
     const [wtRes, headRes] = await Promise.all([worktreePromise, headPromise ?? Promise.resolve(undefined)]);
 
+    const detectSandboxInfraFault = (outcome: ProbeTestRunOutcome): string | undefined => {
+      if (outcome.ok) return undefined;
+      const combined = `${outcome.stdout}\n${outcome.stderr ?? ""}\n${outcome.output}`;
+      const m = /(?:Error:\s*EPERM:\s*operation not permitted[^\n]*|EPERM:\s*operation not permitted[^\n]*|PermissionError:\s*\[Errno\s+1\]\s*Operation not permitted[^\n]*|\[Errno\s+1\]\s*Operation not permitted[^\n]*|sandbox-exec:[^\n]*|[^\n]*:\s*Operation not permitted)/i.exec(combined);
+      return m ? m[0].trim() : undefined;
+    };
+    const wtInfraFault = detectSandboxInfraFault(wtRes.outcome);
+    const headInfraFault = headRes ? detectSandboxInfraFault(headRes.outcome) : undefined;
+    if (wtInfraFault) wtRes.outcome.infraFault = wtInfraFault;
+    if (headRes && headInfraFault) headRes.outcome.infraFault = headInfraFault;
+
     let discriminating: boolean | undefined;
     let transition: ProbeTestResult["transition"];
     let warning: string | undefined;
 
-    if (headRes) {
+    if (wtInfraFault) {
+      warning = `[INFRA_FAULT] Sandbox EPERM hit during probe execution (${wtInfraFault}) — not a test failure`;
+    } else if (headRes) {
       const hPass = headRes.outcome.ok;
       const wPass = wtRes.outcome.ok;
-      if (!hPass && wPass) {
+      if (headInfraFault && wPass) {
+        warning = `[INFRA_FAULT ON HEAD] Sandbox EPERM hit on HEAD (${headInfraFault}) — discrimination unverified`;
+      } else if (!hPass && wPass) {
         discriminating = true;
         transition = "HEAD_FAIL -> WORKTREE_PASS";
       } else if (hPass && wPass) {
@@ -1214,9 +1265,9 @@ export async function runProbeTest(
       }
     }
 
-    return {
+    const resultObj: ProbeTestResult = {
       ok: wtRes.outcome.ok,
-      status: wtRes.outcome.ok ? "PASS" : "FAIL",
+      status: wtRes.outcome.ok ? "PASS" : (wtInfraFault ? "infra_fault" : "FAIL"),
       runner: wtRes.runner,
       probeFile: wtRes.probeRel,
       worktree: wtRes.outcome,
@@ -1226,10 +1277,8 @@ export async function runProbeTest(
       ...(discriminating !== undefined ? { discriminating } : {}),
       ...(transition ? { transition } : {}),
       ...(warning ? { warning } : {}),
-      graduateHint: formatProbeGraduateHint(opts?.id),
-      stdout: wtRes.outcome.stdout,
-      ...(wtRes.outcome.stderr ? { stderr: wtRes.outcome.stderr } : {}),
-      output: wtRes.outcome.output,
+      ...(!existingRelPath ? { graduateHint: formatProbeGraduateHint(opts?.id) } : {}),
+      output: "",
       ...(wtRes.outcome.ok
         ? {
             text: [
@@ -1238,8 +1287,17 @@ export async function runProbeTest(
             ].filter(Boolean).join("\n"),
           }
         : {}),
+      ...(wtInfraFault ? { error: wtInfraFault } : {}),
       durationMs: Number((performance.now() - started).toFixed(2)),
     };
+    // Avoid duplicating worktree.output at top-level JSON while keeping in-process `res.output` accessible.
+    Object.defineProperty(resultObj, "output", {
+      value: wtRes.outcome.output,
+      enumerable: !wtRes.outcome.output,
+      configurable: true,
+      writable: true,
+    });
+    return resultObj;
   } catch (err) {
     return {
       ok: false,

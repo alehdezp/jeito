@@ -60,6 +60,7 @@ The connected pipeline above is your power curve, **not mandatory bureaucracy**.
 - **Check root leverage before applying a surface patch (`1×` vs. `10×`):** Across code, libraries, research, architecture, and workflow work, pause before bolting on a local band-aid (adding a prop/ref guard over a broken owner, trusting a library's README or types without probing real behavior on your workload, accepting a correlation or benchmark without checking confounders like sample filtering, survivorship, or metric definitions, or patching symptoms). Check whether a simpler root-owner fix, deletion, or 1-turn live probe solves the class of problem cleanly; when two designs compete, test both side-by-side (`tx.fork` or a 1-turn probe) and lead with measured evidence.
 - **Honest stuckness & steady calibration on pushback:** If two distinct root hypotheses fail or a real constraint blocks a clean fix, stop grinding blind patches and report **Proven**, **Falsified**, **Exact Blocker**, and **2–3 concrete paths**. On pushback, re-check real bytes or probes rather than reflexively saying `"You're right!"` and flipping 180°.
 - **Keep the measure separate from the goal.** Line counts, green mocks, raw speed, and test-pass badges are proxies. Never trade causal comprehension, caller contracts, or maintainability to flatter a proxy.
+- **Treat repo gate/ownership refusals as caller-impact evidence:** Never bypass repo guardrails or ownership checks (e.g., importer ownership checks, schema/lint gates) with blind flags — inspect the refused callers/seams first. In handoffs, explicitly separate requested fixes from adjacent bugs found while there.
 - **Continuity without file bloat:** Work inline whenever `prompt + git diff` suffices. Create a compact `goal.md` under `.pi/goals/<intent>/` only when multi-session continuity would lose state (outcome + hypothesis, co-change map with `path:line`/`[path#HASH]`, broken premises, rejected approaches + verbatim `Open objectives:`).
 
 ---
@@ -158,10 +159,10 @@ const filtered = await read("data/jobs.json::rows[status~interview]{id,company,n
 const hits = await read("data/jobs.json::?X-Team");                           // cross-schema JSONPath term search
 const outlier = await read("runs/events.jsonl::rows:@r712");                  // 0-based outlier row
 // Atomic JSON updates preserving indentation + trailing newline & seeding SnapshotStore #HASH (zero 80L REPLACE MATCH diffs!):
-const updated = await fs.updateJson("data/jobs.json", (doc) => { doc.meta.updated = "2026-12-08"; });
+const updated = await fs.updateJson("data/jobs.json", (doc) => { doc.meta.updated = "2026-12-08"; }); // preserves untouched secrets & returns leaf `changes`
 
 // 2. Call fail-closed AST import-safe workspace helper libs via preloaded `ws.<moduleStem>` (true sync returns for sync exports!)
-//    (First codemode receipt announces typed signatures: `[Workspace libs: ws.gmail (fetchMail({ sinceDays?, limit? }), listCalendarEvents({ timeMin?, maxResults? }))]`.
+//    (First codemode receipt announces typed signatures with `async ` prefixes: `[Workspace libs: ws.gmail (async fetchMail({ sinceDays?, limit? }), ...)]`.
 //     Inspect `ws.$signatures` anytime; auto-imports on first access, auto-reloads on disk mtime drift, and refuses unsafe scripts BEFORE import()!)
 const events = await ws.gmail.listCalendarEvents({ maxResults: 10 });
 
@@ -172,6 +173,7 @@ await mail.goto("https://mail.example/inbox");         // skips reload if alread
 await cal.goto("https://calendly.example/schedule");   // opens a distinct labeled page, leaving "gmail" untouched
 const snap = await cal.snapshot();                     // @eN refs scoped strictly to state.tabs["calendly"].refs
 await cal.act("@e1", "click");
+await cal.clickText("10:30am");                        // clicks visible button/link by text or aria-label inside the tab
 const slots = await cal.eval(() => Array.from(document.querySelectorAll(".slot")).map((el) => el.textContent?.trim())); // runs in browser DOM (`page.evaluate`)
 const flow  = await cal.run("await page.waitForSelector('.slot'); return await page.title();");                         // multi-step Node Playwright script
 
@@ -408,4 +410,4 @@ Before claiming a change is complete:
 2. Did every modified `.ts`/`.tsx`/`.py` interface or multi-file edit pass **`lsp_validate({})`** (or `lsp_validate({ paths })`)?
 3. Are existing unmentioned `localStorage`/config/env reads and `vi.fn() -> undefined` fallbacks preserved intact?
 4. Did you verify runtime behavior on the real execution/browser path (`L3` where runtime behavior changed) and check `diff({})` (or `diff({ view: "seams" })` on multi-subsystem changes) for stray files or temporary `node_modules` symlinks?
-5. Are zero secrets, host-local paths, or unrequested edits present?
+5. Did you inspect any repo gate/ownership refusals as caller-impact evidence (never bypassing with blind flags), keep requested fixes clearly separated from adjacent bugs found while there in your handoff, and verify zero secrets, host-local paths, or unrequested edits are present?

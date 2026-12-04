@@ -59,6 +59,24 @@ export interface EgoPersistedState {
   refs?: Record<string, EgoSavedRef>;
   tabs?: Record<string, EgoTabState>;
   baselinesByUrl?: Record<string, string>;
+  updateNoticeShown?: boolean;
+}
+
+const EGO_UPDATE_NOTICE_LINE_RE = /^\s*\[ego-browser:notice\][^\r\n]*(?:ego lite update is available|update is available)[^\r\n]*$/i;
+
+export function stripEgoUpdateNotices(text: string): { cleaned: string; hadNotice: boolean } {
+  if (typeof text !== "string" || !text) return { cleaned: text, hadNotice: false };
+  const lines = text.split(/\r?\n/);
+  let hadNotice = false;
+  const kept: string[] = [];
+  for (const line of lines) {
+    if (EGO_UPDATE_NOTICE_LINE_RE.test(line)) {
+      hadNotice = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return { cleaned: hadNotice ? kept.join("\n").trim() : text, hadNotice };
 }
 
 export interface EgoRunOptions {
@@ -229,6 +247,7 @@ export function getEgoState(sharedStore: CodemodeSharedStore): EgoPersistedState
     ...(refs ? { refs } : {}),
     ...(tabs ? { tabs } : {}),
     ...(baselinesByUrl ? { baselinesByUrl } : {}),
+    ...(rec.updateNoticeShown === true ? { updateNoticeShown: true } : {}),
   };
 }
 
@@ -1114,11 +1133,18 @@ export async function runEgoBrowser(
   const stderrParsed = extractMetaFromStream(procRes.stderr);
   const metaFromStderr = !stdoutParsed.meta && Boolean(stderrParsed.meta);
   const meta = stdoutParsed.meta ?? stderrParsed.meta;
-  const cleanOutput = stdoutParsed.clean || (metaFromStderr ? stderrParsed.clean : "");
-  const cleanStderr = metaFromStderr ? "" : stderrParsed.clean;
+  const rawCleanOutput = stdoutParsed.clean || (metaFromStderr ? stderrParsed.clean : "");
+  const rawCleanStderr = metaFromStderr ? "" : stderrParsed.clean;
+  const outNoticeCheck = stripEgoUpdateNotices(rawCleanOutput);
+  const errNoticeCheck = stripEgoUpdateNotices(rawCleanStderr);
+  const sawUpdateNotice = outNoticeCheck.hadNotice || errNoticeCheck.hadNotice;
+  const alreadyShownNotice = saved.updateNoticeShown === true;
+  const cleanOutput = alreadyShownNotice ? outNoticeCheck.cleaned : rawCleanOutput;
+  const cleanStderr = alreadyShownNotice ? errNoticeCheck.cleaned : rawCleanStderr;
+  const stderrCleanForError = alreadyShownNotice ? stripEgoUpdateNotices(stderrParsed.clean).cleaned : stderrParsed.clean;
   const parsedValue = meta && meta.value !== null && meta.value !== undefined
     ? meta.value
-    : (tryParseTrailingJson(cleanOutput) ?? tryParseTrailingJson(stderrParsed.clean));
+    : (tryParseTrailingJson(cleanOutput) ?? tryParseTrailingJson(stderrCleanForError));
   const resolvedSpaceId = meta?.spaceId ?? effectiveSpace ?? null;
   const resolvedNativeLabel = (typeof meta?.pageLabel === "string" && meta.pageLabel) ? meta.pageLabel : targetNativeLabel;
   const resolvedPageLabel = resolvedNativeLabel;
@@ -1151,7 +1177,14 @@ export async function runEgoBrowser(
       ...(saved.refs ? { refs: saved.refs } : {}),
       tabs: nextTabs,
       ...(saved.baselinesByUrl ? { baselinesByUrl: saved.baselinesByUrl } : {}),
+      ...(alreadyShownNotice || sawUpdateNotice ? { updateNoticeShown: true } : {}),
       updatedAt: nowTs,
+    });
+  } else if (sawUpdateNotice && !alreadyShownNotice) {
+    sharedStore.set(EGO_STORE_KEY, {
+      ...saved,
+      updateNoticeShown: true,
+      updatedAt: Date.now(),
     });
   }
 
@@ -1246,10 +1279,10 @@ export async function runEgoBrowser(
 
   const redactedValue = parsedValue !== undefined ? redactSecretsValue(parsedValue) : undefined;
   const redactedOutput = redactSecretsText(cleanOutput);
-  const rawStderr = cleanStderr || (!ok && stderrParsed.clean ? stderrParsed.clean : "");
+  const rawStderr = cleanStderr || (!ok && stderrCleanForError ? stderrCleanForError : "");
   const redactedStderr = rawStderr ? redactSecretsText(rawStderr) : undefined;
   const redactedError = !ok
-    ? redactSecretsText(screenshotError || stderrParsed.clean || `ego-browser exited with code ${procRes.exitCode}`)
+    ? redactSecretsText(screenshotError || stderrCleanForError || `ego-browser exited with code ${procRes.exitCode}`)
     : undefined;
 
   return {
@@ -3058,9 +3091,14 @@ export interface EgoSnapshotElement {
   type?: string;
   text?: string;
   label?: string;
+  ariaLabel?: string;
   name?: string;
   placeholder?: string;
   value?: string;
+  dataDate?: string;
+  dataTime?: string;
+  dataTestId?: string;
+  dataValue?: string;
   sensitive?: boolean;
   cursorPointer?: boolean;
   disabled?: boolean;
@@ -3184,6 +3222,10 @@ export function buildEgoSnapshotScript(options: {
     `    const ariaLabel = String(el.getAttribute?.("aria-label") || "").replace(/\\s+/g, " ").trim();`,
     `    const placeholder = String(el.getAttribute?.("placeholder") || "").replace(/\\s+/g, " ").trim();`,
     `    const nameAttr = String(el.getAttribute?.("name") || "").trim();`,
+    `    const dataDate = String(el.getAttribute?.("data-date") || "").trim().slice(0, 64);`,
+    `    const dataTime = String(el.getAttribute?.("data-time") || "").trim().slice(0, 64);`,
+    `    const dataTestId = String(el.getAttribute?.("data-testid") || "").trim().slice(0, 64);`,
+    `    const dataValue = sensitive ? "" : String(el.getAttribute?.("data-value") || "").trim().slice(0, 64);`,
     `    const rawText = sensitive ? "" : String(el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 80);`,
     `    const label = sensitive`,
     `      ? (ariaLabel || placeholder || nameAttr || "[REDACTED]").slice(0, 80)`,
@@ -3205,6 +3247,11 @@ export function buildEgoSnapshotScript(options: {
     `    const parts = [ref, "[" + kindBadge + "]"];`,
     `    if (label) parts.push(JSON.stringify(label));`,
     `    if (value !== undefined) parts.push("value=" + JSON.stringify(value));`,
+    `    if (ariaLabel) parts.push("aria-label=" + JSON.stringify(ariaLabel.slice(0, 80)));`,
+    `    if (dataDate) parts.push("data-date=" + JSON.stringify(dataDate));`,
+    `    if (dataTime) parts.push("data-time=" + JSON.stringify(dataTime));`,
+    `    if (dataTestId) parts.push("data-testid=" + JSON.stringify(dataTestId));`,
+    `    if (dataValue) parts.push("data-value=" + JSON.stringify(dataValue));`,
     `    if (el.disabled) parts.push("disabled");`,
     `    if (typeof el.checked === "boolean" && (inputType === "checkbox" || inputType === "radio" || role === "checkbox" || role === "switch")) parts.push(el.checked ? "checked" : "unchecked");`,
     `    if (fw && fw.source) parts.push("(" + fw.source + ")");`,
@@ -3223,9 +3270,14 @@ export function buildEgoSnapshotScript(options: {
     `      ...(inputType ? { type: inputType } : {}),`,
     `      ...(rawText && !sensitive ? { text: rawText } : {}),`,
     `      ...(label ? { label } : {}),`,
+    `      ...(ariaLabel ? { ariaLabel: ariaLabel.slice(0, 80) } : {}),`,
     `      ...(nameAttr ? { name: nameAttr } : {}),`,
     `      ...(placeholder ? { placeholder } : {}),`,
     `      ...(value !== undefined ? { value } : {}),`,
+    `      ...(dataDate ? { dataDate } : {}),`,
+    `      ...(dataTime ? { dataTime } : {}),`,
+    `      ...(dataTestId ? { dataTestId } : {}),`,
+    `      ...(dataValue ? { dataValue } : {}),`,
     `      ...(sensitive ? { sensitive: true } : {}),`,
     `      ...(cand.isPointer ? { cursorPointer: true } : {}),`,
     `      ...(el.disabled ? { disabled: true } : {}),`,
@@ -6213,9 +6265,123 @@ export interface EgoTabClient {
   goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
   snapshot(opts?: Record<string, unknown>): Promise<unknown>;
   act(ref: unknown, action?: unknown, opts?: Record<string, unknown>): Promise<unknown>;
+  clickText(text: string, opts?: Record<string, unknown>): Promise<unknown>;
   eval(fnOrExpr: string | ((...args: any[]) => unknown), opts?: Record<string, unknown>): Promise<unknown>;
   run(nodeScript: string, opts?: Record<string, unknown>): Promise<unknown>;
   audit(opts?: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface EgoTabClickTextOptions extends EgoRunOptions {
+  exact?: boolean;
+  selector?: string;
+  index?: number;
+  waitAfterMs?: number;
+}
+
+export async function runEgoTabClickText(
+  tabNameInput: string,
+  textInput: string,
+  opts: EgoTabClickTextOptions,
+  sharedStore: CodemodeSharedStore,
+  signal?: AbortSignal,
+): Promise<EgoRunResult & { tab: string; clicked: boolean; matchedText?: string; tag?: string; matchedCount?: number }> {
+  const tab = String(tabNameInput ?? "").trim() || "main";
+  const needle = String(textInput ?? "").trim();
+  if (!needle) {
+    return {
+      ok: false,
+      tab,
+      clicked: false,
+      spaceId: null,
+      pageLabel: tab,
+      output: "",
+      exitCode: null,
+      consoleErrors: [],
+      failedRequests: [],
+      error: "ego.tab(name).clickText(text) requires non-empty text",
+    };
+  }
+  const cfg = JSON.stringify({
+    needle,
+    exact: opts.exact === true,
+    selector: typeof opts.selector === "string" && opts.selector.trim() ? opts.selector.trim() : "",
+    index: typeof opts.index === "number" && Number.isFinite(opts.index) && opts.index >= 0 ? Math.floor(opts.index) : 0,
+    waitAfterMs: typeof opts.waitAfterMs === "number" && Number.isFinite(opts.waitAfterMs) ? Math.max(0, Math.min(5000, Math.floor(opts.waitAfterMs))) : 150,
+    interactiveSel: EGO_SNAPSHOT_INTERACTIVE_SELECTOR,
+  });
+  const jsBody = [
+    `const __CT_CFG__ = ${cfg};`,
+    `if (!page || typeof page.evaluate !== "function") throw new Error("ego.tab.clickText requires an active browser page");`,
+    `const __found = await page.evaluate((c) => {`,
+    `  const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim().toLowerCase();`,
+    `  const want = norm(c.needle);`,
+    `  const isVis = (el) => {`,
+    `    if (!el || typeof el.getBoundingClientRect !== "function") return false;`,
+    `    const r = el.getBoundingClientRect();`,
+    `    if ((r.width || 0) <= 0 && (r.height || 0) <= 0) return false;`,
+    `    try {`,
+    `      const cs = window.getComputedStyle(el);`,
+    `      if (cs && (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0)) return false;`,
+    `    } catch {}`,
+    `    return true;`,
+    `  };`,
+    `  const labelOf = (el) => {`,
+    `    const t = String(el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();`,
+    `    const a = String(el.getAttribute?.("aria-label") || "").replace(/\\s+/g, " ").trim();`,
+    `    const ti = String(el.getAttribute?.("title") || "").replace(/\\s+/g, " ").trim();`,
+    `    return { text: t, aria: a, title: ti, best: t || a || ti };`,
+    `  };`,
+    `  const pickFrom = (nodes) => {`,
+    `    const exactHits = [];`,
+    `    const subHits = [];`,
+    `    for (const el of nodes) {`,
+    `      if (!isVis(el) || el.disabled) continue;`,
+    `      const info = labelOf(el);`,
+    `      const cands = [norm(info.text), norm(info.aria), norm(info.title)].filter(Boolean);`,
+    `      if (cands.some((v) => v === want)) exactHits.push({ el, info, len: info.best.length });`,
+    `      else if (!c.exact && cands.some((v) => v.includes(want))) subHits.push({ el, info, len: info.best.length });`,
+    `    }`,
+    `    if (exactHits.length > 0) return exactHits.sort((a, b) => a.len - b.len);`,
+    `    if (subHits.length > 0) return subHits.sort((a, b) => a.len - b.len);`,
+    `    return [];`,
+    `  };`,
+    `  const scopeRoot = c.selector ? document.querySelector(c.selector) : document;`,
+    `  if (!scopeRoot) return { found: false, reason: "Selector not found: " + c.selector };`,
+    `  let hits = pickFrom(Array.from(scopeRoot.querySelectorAll(c.interactiveSel + ',[onclick],[data-testid],[data-date],[data-time]')));`,
+    `  if (hits.length === 0) {`,
+    `    hits = pickFrom(Array.from(scopeRoot.querySelectorAll("div,span,li,td,label,p,h1,h2,h3,h4,h5,h6")));`,
+    `  }`,
+    `  if (hits.length === 0) return { found: false, reason: "No visible element matched text: " + c.needle };`,
+    `  const picked = hits[Math.min(c.index, hits.length - 1)];`,
+    `  const el = picked.el;`,
+    `  for (const prev of Array.from(document.querySelectorAll("[data-jeito-click-text]"))) prev.removeAttribute("data-jeito-click-text");`,
+    `  el.setAttribute("data-jeito-click-text", "1");`,
+    `  try { el.scrollIntoView({ block: "center", inline: "center" }); } catch {}`,
+    `  return { found: true, matchedText: picked.info.best.slice(0, 120), tag: String(el.tagName || "").toLowerCase(), matchedCount: hits.length };`,
+    `}, __CT_CFG__);`,
+    `if (!__found?.found) throw new Error("clickText: " + (__found?.reason || "element not found"));`,
+    `let __clicked = false;`,
+    `if (typeof page.click === "function") { try { await page.click('[data-jeito-click-text="1"]'); __clicked = true; } catch {} }`,
+    `if (!__clicked) {`,
+    `  await page.evaluate(() => { const el = document.querySelector('[data-jeito-click-text="1"]'); if (el && typeof el.click === "function") el.click(); });`,
+    `}`,
+    `await page.evaluate(() => { for (const el of Array.from(document.querySelectorAll("[data-jeito-click-text]"))) el.removeAttribute("data-jeito-click-text"); });`,
+    `if (__CT_CFG__.waitAfterMs > 0) await new Promise((r) => setTimeout(r, __CT_CFG__.waitAfterMs));`,
+    `const __after = await page.evaluate(() => ({ url: typeof window.location?.href === "string" ? window.location.href : "", title: typeof document.title === "string" ? document.title : "" }));`,
+    `return { clicked: true, matchedText: __found.matchedText, tag: __found.tag, matchedCount: __found.matchedCount, url: __after.url, title: __after.title };`,
+  ].join("\n");
+  const base = await runEgoBrowser(jsBody, { ...opts, page: tab }, sharedStore, signal);
+  const val = base.value && typeof base.value === "object" && !Array.isArray(base.value)
+    ? (base.value as Record<string, unknown>)
+    : {};
+  return {
+    ...base,
+    tab,
+    clicked: Boolean(base.ok && val.clicked),
+    ...(typeof val.matchedText === "string" ? { matchedText: val.matchedText } : {}),
+    ...(typeof val.tag === "string" ? { tag: val.tag } : {}),
+    ...(typeof val.matchedCount === "number" ? { matchedCount: val.matchedCount } : {}),
+  };
 }
 
 /** Shared client wrapper for `ego.tab(name)` used by V8 REPL and mirrored into QuickJS / Node bridge preludes. */
@@ -6240,6 +6406,9 @@ export function createEgoTabClient(
         ? { ...(ref as Record<string, unknown>), page: name }
         : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name };
       return tagTab(fwd(await callOp("ego.act", payload)));
+    },
+    async clickText(text: string, opts: Record<string, unknown> = {}) {
+      return tagTab(fwd(await callOp("ego.tabClickText", { tab: name, text: String(text ?? ""), ...(opts && typeof opts === "object" ? opts : {}) })));
     },
     async eval(fnOrExpr: string | ((...args: any[]) => unknown), opts: Record<string, unknown> = {}) {
       const isFn = typeof fnOrExpr === "function";
@@ -6267,6 +6436,7 @@ export function buildEgoTabMethodSource(callExpr: string, forwardExpr?: string):
     `async goto(url,opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabGoto",{tab:name,url:String(url??""),...(opts&&typeof opts==="object"?opts:{})}));},` +
     `async snapshot(opts={}){return _tag(await ${callExpr}("ego.snapshot",{...(opts&&typeof opts==="object"?opts:{}),page:name}));},` +
     `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref,page:name}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{}),page:name};return _tag(await ${fwdOpen}await ${callExpr}("ego.act",p)));},` +
+    `async clickText(text,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.tabClickText",{tab:name,text:String(text??""),...(opts&&typeof opts==="object"?opts:{})})));},` +
     `async eval(fnOrExpr,opts={}){const isFn=typeof fnOrExpr==="function";const code=isFn?Function.prototype.toString.call(fnOrExpr):String(fnOrExpr??"");return await ${fwdOpen}await ${callExpr}("ego.tabEval",{tab:name,code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{})}));},` +
     `async run(nodeScript,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.run",{code:String(nodeScript??""),...(opts&&typeof opts==="object"?opts:{}),page:name})));},` +
     `async audit(opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabAudit",{tab:name,...(opts&&typeof opts==="object"?opts:{})}));}` +

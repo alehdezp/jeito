@@ -3450,6 +3450,95 @@ export class EvidenceStore {
 
     const loaded = this.readSmallFrameData(meta);
     const lines = loaded.rawText.split(/\r?\n/);
+    // Wave 7B: 2-arg numeric spill.slice(evId, start, end) on a JSON envelope wrapping a dominant
+    // multi-line string leaf (`output`, `stdout`, `stderr`, `text`, etc.) auto-unwraps that leaf
+    // so line numbers match the unescaped string instead of the 4-line JSON wrapper!
+    if (loaded.isJson && !parsedHandle?.lineRange) {
+      let dominantLeaf: { key: string; lines: string[] } | undefined;
+      if (typeof loaded.data === "string" && loaded.data.includes("\n")) {
+        const leafLines = loaded.data.split(/\r?\n/);
+        if (leafLines.length > lines.length) {
+          dominantLeaf = { key: "$root", lines: leafLines };
+        }
+      } else if (loaded.data && typeof loaded.data === "object" && !Array.isArray(loaded.data)) {
+        const PRIORITY_KEYS = new Set(["output", "stdout", "stderr", "text", "rawText", "content", "body", "diff", "patch"]);
+        let totalStrBytes = 0;
+        let best: { key: string; value: string; bytes: number; priority: boolean } | undefined;
+        const consider = (k: string, v: unknown, priority: boolean) => {
+          if (typeof v !== "string" || !v.includes("\n")) return;
+          const b = Buffer.byteLength(v, "utf8");
+          totalStrBytes += b;
+          if (!best || b > best.bytes || (b === best.bytes && priority && !best.priority)) {
+            best = { key: k, value: v, bytes: b, priority };
+          }
+        };
+        for (const [k, v] of Object.entries(loaded.data as Record<string, unknown>)) {
+          if (typeof v === "string") {
+            consider(k, v, PRIORITY_KEYS.has(k));
+          } else if (k === "value" && v && typeof v === "object" && !Array.isArray(v)) {
+            for (const [vk, vv] of Object.entries(v as Record<string, unknown>)) {
+              if (typeof vv === "string") consider(`value.${vk}`, vv, PRIORITY_KEYS.has(vk));
+            }
+          }
+        }
+        if (best && totalStrBytes > 0) {
+          const ratio = best.bytes / totalStrBytes;
+          if ((best.priority && ratio >= 0.5) || (ratio >= 0.7 && best.bytes >= 256)) {
+            const leafLines = best.value.split(/\r?\n/);
+            if (leafLines.length > lines.length) {
+              dominantLeaf = { key: best.key, lines: leafLines };
+            }
+          }
+        }
+      }
+      if (dominantLeaf) {
+        const leafLines = dominantLeaf.lines;
+        if (leafLines.length === 0 || effStart > leafLines.length) {
+          const clampedStart = Math.max(1, effStart);
+          return {
+            ok: true,
+            id: meta.canonicalId,
+            ...(source === "parent" ? { source } : {}),
+            sectionKey: dominantLeaf.key,
+            field: dominantLeaf.key,
+            startLine: clampedStart,
+            endLine: clampedStart,
+            totalLines: leafLines.length,
+            text: "",
+            rawText: "",
+            meta,
+          };
+        }
+        const start = Math.max(1, effStart);
+        const requestedEnd = Math.max(start, Math.min(leafLines.length, effEnd));
+        const outRows: string[] = [];
+        const rawRows: string[] = [];
+        let bytesOut = 0;
+        for (let ln = start; ln <= requestedEnd; ln++) {
+          const safeL = redactSecretsText(leafLines[ln - 1]!);
+          const row = `${ln}: ${safeL}`;
+          bytesOut += Buffer.byteLength(row, "utf8") + 1;
+          if (bytesOut > MAX_SPILL_GET_BYTES && outRows.length > 0) break;
+          outRows.push(row);
+          rawRows.push(safeL);
+        }
+        const actualEnd = start + Math.max(0, outRows.length - 1);
+        return {
+          ok: true,
+          id: meta.canonicalId,
+          ...(source === "parent" ? { source } : {}),
+          sectionKey: dominantLeaf.key,
+          field: dominantLeaf.key,
+          startLine: start,
+          endLine: actualEnd,
+          totalLines: leafLines.length,
+          text: outRows.join("\n"),
+          rawText: rawRows.join("\n"),
+          ...(actualEnd < requestedEnd ? { truncated: true } : {}),
+          meta,
+        };
+      }
+    }
     if (
       typeof meta.headEndLine === "number"
       && typeof meta.tailStartLine === "number"

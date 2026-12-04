@@ -1644,45 +1644,23 @@ if (SOCK && TOKEN) {
         return r;
       }));
     },
-    updateJson(p, mutatorFn) {
+    updateJson(p, mutatorFn, opts) {
       return _hintPromise((async () => {
         if (typeof mutatorFn !== "function") throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");
         const s = String(p ?? "").trim();
         if (!s) throw new Error("fs.updateJson requires a non-empty path");
-        const readRes = await _rt("fs.read", { path: s });
+        const readRes = await _rt("fs.readJson", { path: s });
         if (readRes && readRes.ok === false) throw new Error(readRes.error || "fs.updateJson read failed");
-        const rawText = typeof readRes === "string" ? readRes : String(readRes?.text ?? "");
-        const doc = JSON.parse(rawText);
-        const beforeSnapshot = JSON.stringify(doc);
-        const beforeKeys = doc && typeof doc === "object" && !Array.isArray(doc)
-          ? Object.fromEntries(Object.keys(doc).map((k) => [k, JSON.stringify(doc[k])]))
-          : null;
+        const doc = readRes && typeof readRes === "object" && "value" in readRes ? readRes.value : readRes;
         const returned = await mutatorFn(doc);
         const nextDoc = returned === undefined ? doc : returned;
-        const eol = rawText.includes("\\r\\n") ? "\\r\\n" : "\\n";
-        const hasTrailingNl = rawText.endsWith("\\n");
-        let indent = undefined;
-        if (rawText.includes("\\n")) {
-          indent = 2;
-          for (const line of rawText.split(/\\r?\\n/).slice(1, 40)) {
-            const m = /^([ \\t]+)\\S/.exec(line);
-            if (m) { indent = m[1].startsWith("\\t") ? "\\t" : Math.min(8, m[1].length); break; }
-          }
-        }
-        let serialized = JSON.stringify(nextDoc, null, indent);
-        if (serialized === undefined) throw new Error("fs.updateJson mutator produced undefined");
-        if (eol === "\\r\\n") serialized = serialized.replace(/\\n/g, "\\r\\n");
-        if (hasTrailingNl) serialized += eol;
-        const updatedKeys = [];
-        if (beforeKeys && nextDoc && typeof nextDoc === "object" && !Array.isArray(nextDoc)) {
-          const allKeys = new Set([...Object.keys(beforeKeys), ...Object.keys(nextDoc)]);
-          for (const k of allKeys) {
-            if (beforeKeys[k] !== JSON.stringify(nextDoc[k])) updatedKeys.push(k);
-          }
-        } else if (JSON.stringify(nextDoc) !== beforeSnapshot) {
-          updatedKeys.push("$root");
-        }
-        const wr = await _rt("fs.writeJsonAtomic", { path: s, text: serialized, updatedKeys });
+        const nextJson = JSON.stringify(nextDoc);
+        if (nextJson === undefined) throw new Error("fs.updateJson mutator produced undefined");
+        const wr = await _rt("fs.writeJsonAtomic", {
+          path: s,
+          nextJson,
+          ...(opts && opts.allowRedactedWrite === true ? { allowRedactedWrite: true } : {}),
+        });
         if (wr && wr.ok === false) throw new Error(wr.error || "fs.updateJson write failed");
         return wr;
       })());
@@ -3751,6 +3729,10 @@ class _EgoTab:
             payload = {"ref": str(ref_or_opts), "action": action, **opts, "page": self.name}
         res = _ego_fwd_image(_rpc("bridge", "ego.act", payload))
         return {**res, "tab": self.name} if isinstance(res, dict) else res
+    def click_text(self, text, **opts):
+        res = _ego_fwd_image(_rpc("bridge", "ego.tabClickText", {"tab": self.name, "text": str(text), **opts}))
+        return {**res, "tab": self.name} if isinstance(res, dict) else res
+    clickText = click_text
     def eval(self, code, **opts):
         res = _ego_fwd_image(_rpc("bridge", "ego.tabEval", {"tab": self.name, "code": str(code), **opts}))
         return {**res, "tab": self.name} if isinstance(res, dict) else res
@@ -4072,6 +4054,9 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
       env.PYTHONSAFEPATH = "1";
       env.JEITO_CLEAR_SAFEPATH = "1";
     }
+  }
+  if (opts.interpreter === "python3" && env.PYTHONDONTWRITEBYTECODE === undefined) {
+    env.PYTHONDONTWRITEBYTECODE = "1";
   }
 
   const argv = opts.interpreter === "node"
