@@ -1388,6 +1388,8 @@ export interface PiNavGraphStatusOutput {
 export async function graphSyncWithPiNav(request: {
   root: string;
   paths?: string[];
+  dir?: string;
+  skipUnchanged?: boolean;
   force?: boolean;
   statusOnly?: boolean;
   maxFiles?: number;
@@ -1399,6 +1401,8 @@ export async function graphSyncWithPiNav(request: {
   const callNative = request.callNative ?? callPiNav;
   const args: Record<string, unknown> = {};
   if (request.paths && request.paths.length > 0) args.paths = request.paths;
+  if (request.dir) args.dir = request.dir;
+  if (request.skipUnchanged) args.skipUnchanged = true;
   if (request.force) args.force = true;
   if (request.statusOnly) args.statusOnly = true;
   if (request.maxFiles !== undefined) args.maxFiles = request.maxFiles;
@@ -1422,7 +1426,7 @@ export type PiNavSeamAuditOverride = { path: string; content: string | null };
 /** Query `pi-nav`'s read-only `graph.sqlite` (`refs`, `bridge`, `reach`, `connected`, `sibling_cowiring`, `hits_scores`, `seam_audit`, `affected_tests`). */
 export async function graphQueryWithPiNav<T extends Record<string, unknown> = Record<string, unknown>>(request: {
   root: string;
-  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests" | "dir_topology" | "subgraph_fusion" | "concept_cluster";
+  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests" | "dir_topology" | "subgraph_fusion" | "concept_cluster" | "file_neighbors";
   target?: string;
   targets?: Array<{ path: string; ranges?: Array<[number, number]> } | string>;
   seeds?: Array<Record<string, unknown>>;

@@ -1053,13 +1053,95 @@ pub(crate) fn query_subgraph_fusion(
         .map(|(_, s)| s.id.as_str())
         .collect();
 
+    // Resolve exact symbol startLine..endLine from `nodes` so seed islands jump straight
+    // to the symbol declaration instead of file L1..4 imports.
+    let mut seed_locations = serde_json::Map::new();
+    if let Ok(mut sym_stmt) = conn.prepare(
+        "SELECT start_line, end_line
+         FROM nodes
+         WHERE file_path = ?1
+           AND kind != 'file'
+           AND (name = ?2 OR qualified_name = ?2 OR name = ?3)
+         ORDER BY
+           CASE WHEN qualified_name = ?2 THEN 0 WHEN name = ?2 THEN 1 ELSE 2 END,
+           is_exported DESC,
+           start_line ASC
+         LIMIT 1",
+    ) {
+        for s in &seeds {
+            let Some(ref sym) = s.symbol else {
+                continue;
+            };
+            let leaf = sym.rsplit_once('.').map_or(sym.as_str(), |(_, m)| m);
+            if let Ok((sl, el)) = sym_stmt.query_row(
+                params![s.file_path, sym, leaf],
+                |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)),
+            ) {
+                if sl >= 1 {
+                    seed_locations.insert(
+                        s.id.clone(),
+                        json!({
+                            "startLine": sl,
+                            "endLine": el.max(sl),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
     Ok(json!({
         "ready": true,
         "seedCount": seeds.len(),
         "bridges": top_bridges,
         "directLinks": direct_links,
         "disjointSeeds": disjoint_seeds,
+        "seedLocations": seed_locations,
         "elapsedMs": started.elapsed().as_millis() as u64,
+    }))
+}
+
+pub(crate) fn query_file_neighbors(
+    conn: &Connection,
+    canonical_root: &Path,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw_paths: Vec<String> = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|p| normalize_rel_prefix(p, canonical_root))
+                .filter(|p| !p.is_empty())
+                .take(80)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut neighbors = serde_json::Map::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT source_file, target_file FROM edges WHERE source_file = ?1 OR target_file = ?1 LIMIT 400",
+    ) {
+        for rel in raw_paths {
+            let mut set: HashSet<String> = HashSet::new();
+            if let Ok(rows) = stmt.query_map(params![&rel], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (sf, tf) in rows.flatten() {
+                    let other = if sf == rel { tf } else { sf };
+                    if !other.is_empty() && other != rel {
+                        set.insert(other);
+                    }
+                }
+            }
+            let mut list: Vec<String> = set.into_iter().collect();
+            list.sort();
+            neighbors.insert(rel, json!(list));
+        }
+    }
+    Ok(json!({
+        "ready": true,
+        "neighbors": neighbors,
     }))
 }
 
@@ -1117,18 +1199,53 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
     let fts_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM nodes_fts", [], |r| r.get(0))
         .unwrap_or(0);
-    if fts_count > 0 {
-        return;
-    }
     let node_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM nodes WHERE kind != 'file'", [], |r| r.get(0))
         .unwrap_or(0);
+    let fts_complete: bool = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'nodes_fts_complete'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+        == Some("1");
+    if fts_complete && fts_count == node_count {
+        return;
+    }
     if node_count == 0 {
+        if fts_count > 0 {
+            let _ = conn.execute("DELETE FROM nodes_fts", []);
+        }
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', '1')",
+            [],
+        );
         return;
     }
     let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
         return;
     };
+    let tx_fts_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM nodes_fts", [], |r| r.get(0))
+        .unwrap_or(0);
+    let tx_node_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM nodes WHERE kind != 'file'", [], |r| r.get(0))
+        .unwrap_or(0);
+    let tx_fts_complete: bool = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'nodes_fts_complete'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+        == Some("1");
+    if tx_fts_complete && tx_fts_count == tx_node_count {
+        return;
+    }
+    let _ = tx.execute("DELETE FROM nodes_fts", []);
     let mut rows_to_insert: Vec<(String, String, String, String, String, String)> = Vec::new();
     {
         if let Ok(mut stmt) = tx.prepare(
@@ -1158,6 +1275,10 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
             let _ = ins.execute(params![id, fp, name, qname, sig, toks]);
         }
     }
+    let _ = tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', '1')",
+        [],
+    );
     let _ = tx.commit();
 }
 
@@ -1242,19 +1363,36 @@ pub(crate) fn query_concept_cluster(
         )
         .unwrap_or(0)
         > 0;
-    let fts_populated: bool = if has_fts_table {
-        conn.query_row("SELECT COUNT(*) FROM nodes_fts", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            > 0
+    let fts_in_sync: bool = if has_fts_table {
+        let fts_complete = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'nodes_fts_complete'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+            == Some("1");
+        if !fts_complete {
+            false
+        } else {
+            let fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nodes_fts", [], |r| r.get(0))
+                .unwrap_or(0);
+            let node_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nodes WHERE kind != 'file'", [], |r| r.get(0))
+                .unwrap_or(0);
+            fts_count == node_count
+        }
     } else {
         false
     };
-    if !fts_populated {
+    if !fts_in_sync {
         ensure_fts_populated_if_needed(db_path);
     }
 
     // Re-open reader after lazy backfill if needed so we see newly created tables cleanly
-    let owned_conn = if !fts_populated {
+    let owned_conn = if !fts_in_sync {
         Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

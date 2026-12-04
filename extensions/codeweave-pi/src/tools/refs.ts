@@ -251,8 +251,9 @@ async function searchCodeDefsWithRg(params: {
 
 interface ResolvedRefsTarget {
   resolved: string;
+  line?: number;
   note?: string;
-  ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string }>;
+  ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string; isModuleStem?: boolean }>;
   didYouMean?: Array<{ path: string; line: number; symbol: string; preview: string }>;
   notFound?: boolean;
   clueSpineQuery?: string;
@@ -309,7 +310,7 @@ async function resolveBareFileStem(
   stem: string,
   cwd: string,
   signal?: AbortSignal,
-): Promise<{ path?: string; ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string }> }> {
+): Promise<{ path?: string; ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string; isModuleStem?: boolean }> }> {
   const clean = stem.trim();
   if (!clean || clean.length < 2 || /[/\\.]/.test(clean) || !BARE_IDENT_RE.test(clean)) return {};
   const projectRoot = detectProjectRoot(cwd).root;
@@ -352,7 +353,7 @@ async function resolveBareFileStem(
       return { path: pool[0]! };
     }
     return {
-      ambiguous: pool.slice(0, 10).map(p => ({ path: p, line: 1, symbol: clean, preview: `module file (${p})` })),
+      ambiguous: pool.slice(0, 25).map(p => ({ path: p, line: 1, symbol: clean, preview: `module file (${p})`, isModuleStem: true })),
     };
   } catch {
     return {};
@@ -560,8 +561,33 @@ async function resolveBareOrFuzzyRefsTarget(
       const prod = all.filter(c => !isTestLikePath(c.path) && !isScriptOrBenchPath(c.path));
       const pool = prod.length > 0 ? prod : all;
       if (pool.length === 1) {
+        if (pool[0]!.score < 10) {
+          // Weak local binding (`const copy = ...` inside a function) must not shadow real module stems (`copy.ts`).
+          const stemMatch = await resolveBareFileStem(trimmed, cwd, signal);
+          const stemCands: Array<{ path: string; line: number; symbol: string; preview: string; isModuleStem?: boolean }> =
+            stemMatch.path
+              ? [{ path: stemMatch.path, line: 1, symbol: trimmed, preview: `module file (${stemMatch.path})`, isModuleStem: true }]
+              : (stemMatch.ambiguous ?? []);
+          if (stemCands.length === 1) {
+            return {
+              resolved: stemCands[0]!.path,
+              line: 1,
+              note: `[STEM-RESOLVED: "${trimmed}" → ${stemCands[0]!.path}]`,
+            };
+          }
+          if (stemCands.length > 1) {
+            const merged = [...stemCands];
+            if (!merged.some(c => c.path === pool[0]!.path)) {
+              merged.push({ path: pool[0]!.path, line: pool[0]!.line, symbol: pool[0]!.symbol, preview: pool[0]!.preview });
+            }
+            return {
+              resolved: trimmed,
+              ambiguous: merged.slice(0, 25),
+            };
+          }
+        }
         const resolved = normalizeGraphTargetSpec(`${pool[0]!.path}::${trimmed}`);
-        return { resolved, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${pool[0]!.path}::${trimmed}]` };
+        return { resolved, line: pool[0]!.line, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${pool[0]!.path}::${trimmed}]` };
       }
       if (pool.length > 1) {
         const topScore = pool[0]!.score;
@@ -577,12 +603,42 @@ async function resolveBareOrFuzzyRefsTarget(
             : "";
           return {
             resolved,
+            line: topTier[0]!.line,
             note: `[SYMBOL-RESOLVED: "${trimmed}" → ${topTier[0]!.path}::${trimmed}]${otherNote}`,
           };
         }
+        // Also include matching module file stems (e.g. `copy.ts` when `const copy = ...` exists in many files)
+        // so both single-target `refs("copy")` and co-localized `refs({ queries: [...] })` see real module stems!
+        const stemMatch = await resolveBareFileStem(trimmed, cwd, signal);
+        const stemCands: Array<{ path: string; line: number; symbol: string; preview: string; isModuleStem?: boolean }> =
+          stemMatch.path
+            ? [{ path: stemMatch.path, line: 1, symbol: trimmed, preview: `module file (${stemMatch.path})`, isModuleStem: true }]
+            : (stemMatch.ambiguous ?? []);
+        const hasStrongOrExportedDef = pool.some(c => c.score >= 10);
+        if (stemCands.length === 1 && !hasStrongOrExportedDef) {
+          return {
+            resolved: stemCands[0]!.path,
+            line: 1,
+            note: `[STEM-RESOLVED: "${trimmed}" → ${stemCands[0]!.path}]`,
+          };
+        }
+        const strongDefs = pool
+          .filter(c => c.score >= 10)
+          .map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview }));
+        const weakDefs = pool
+          .filter(c => c.score < 10)
+          .map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview }));
+        const seenPaths = new Set<string>();
+        const mergedCands: Array<{ path: string; line: number; symbol: string; preview: string; isModuleStem?: boolean }> = [];
+        for (const c of [...strongDefs, ...stemCands, ...weakDefs]) {
+          if (seenPaths.has(c.path)) continue;
+          seenPaths.add(c.path);
+          mergedCands.push(c);
+          if (mergedCands.length >= 25) break;
+        }
         return {
           resolved: trimmed,
-          ambiguous: pool.slice(0, 10).map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview })),
+          ambiguous: mergedCands,
         };
       }
       // Fallback for bare local state/variable bindings (`const [showEliminated, setShowEliminated] = useState(false)`)
@@ -758,13 +814,29 @@ export function registerRefsTool(
             const resInfo = await resolveBareOrFuzzyRefsTarget(normalizeGraphTargetSpec(seedQuery), cwdEarly, "default", signal);
             if (resInfo.notFound) return {};
             if (resInfo.ambiguous && resInfo.ambiguous.length > 0) {
-              const top = resInfo.ambiguous[0]!;
-              const abs = resolve(cwdEarly, expandTilde(top.path));
+              const candidates = resInfo.ambiguous
+                .map(c => {
+                  const abs = resolve(cwdEarly, expandTilde(c.path));
+                  if (!existsSync(abs)) return undefined;
+                  const isStem = Boolean(c.isModuleStem || c.preview?.startsWith("module file ("));
+                  return {
+                    path: c.path,
+                    canonicalPath: canonicalExistingPath(abs),
+                    ...(isStem ? {} : { symbol: c.symbol }),
+                    line: c.line,
+                    preview: c.preview,
+                    ...(isStem ? { isModuleStem: true } : {}),
+                  };
+                })
+                .filter((c): c is NonNullable<typeof c> => Boolean(c));
+              const top = candidates[0];
+              if (!top) return {};
               return {
                 path: top.path,
-                canonicalPath: existsSync(abs) ? canonicalExistingPath(abs) : undefined,
-                symbol: top.symbol,
+                canonicalPath: top.canonicalPath,
+                ...(top.symbol ? { symbol: top.symbol } : {}),
                 line: top.line,
+                ...(candidates.length > 1 ? { candidates } : {}),
               };
             }
             if (resInfo.valueTrace) {
@@ -772,6 +844,7 @@ export function registerRefsTool(
                 path: resInfo.valueTrace.displayPath,
                 canonicalPath: resInfo.valueTrace.canonicalPath,
                 symbol: resInfo.valueTrace.ownerName ? `${resInfo.valueTrace.ownerName}.${resInfo.valueTrace.varName}` : resInfo.valueTrace.varName,
+                ...(resInfo.line ? { line: resInfo.line } : {}),
               };
             }
             const spec = parseTargetSpec(resInfo.resolved);
@@ -782,6 +855,7 @@ export function registerRefsTool(
                   path: spec.filePart,
                   canonicalPath: canonicalExistingPath(abs),
                   ...(spec.symbol ? { symbol: spec.symbol } : {}),
+                  ...(resInfo.line ? { line: resInfo.line } : {}),
                   ...(resInfo.note ? { note: resInfo.note } : {}),
                 };
               }

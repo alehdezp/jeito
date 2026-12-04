@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use crate::dispatch::OperationContext;
-use crate::index::graph::{graph_status, graph_sync_with_limits, query_graph_with_resolver};
+use crate::index::graph::{graph_status, graph_sync_if_stale, graph_sync_with_limits, query_graph_with_resolver};
 use crate::output::ToolOutput;
 use crate::read::resolver::ModuleResolver;
 
@@ -41,6 +41,15 @@ pub(crate) fn tool_graph_sync_output(
         .get("force")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let skip_unchanged = args
+        .get("skipUnchanged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let check_dir = args
+        .get("dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let max_files = args
         .get("maxFiles")
         .and_then(Value::as_u64)
@@ -55,15 +64,27 @@ pub(crate) fn tool_graph_sync_output(
             .collect()
     });
 
-    let result = graph_sync_with_limits(
-        &context.root,
-        resolver,
-        paths.as_deref(),
-        force,
-        max_files,
-        max_bytes,
-        Some(context),
-    )?;
+    let result = if skip_unchanged && !force {
+        graph_sync_if_stale(
+            &context.root,
+            resolver,
+            paths.as_deref(),
+            check_dir,
+            max_files,
+            max_bytes,
+            Some(context),
+        )?
+    } else {
+        graph_sync_with_limits(
+            &context.root,
+            resolver,
+            paths.as_deref(),
+            force,
+            max_files,
+            max_bytes,
+            Some(context),
+        )?
+    };
     let text = if result.status == "skipped_unsafe_root" {
         format!(
             "Graph sync skipped (unsafe root): {}",

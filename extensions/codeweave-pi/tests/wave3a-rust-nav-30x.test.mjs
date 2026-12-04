@@ -27,6 +27,7 @@ import { buildRepoPulseCard } from "../src/core/frozen-project-map.ts";
 import { isTestLikePath } from "../src/core/doc-code-index.ts";
 import { buildDocsClaimsLedger } from "../src/core/docs-claims-view.ts";
 import { graphSyncWithPiNav } from "../src/core/pi-nav-native.ts";
+import { truncateBoundarySummary, readBoundaryDocOneLineSummary } from "../src/core/refs-superpowers.ts";
 
 function makeTools() {
   const map = new Map();
@@ -377,4 +378,134 @@ test("Wave 3 Integration: bare file-stem seed resolution, Class.method bare valu
   assert.ok(ccRes.structuredContent.conceptCluster.margin >= 0.15);
   assert.match(ccRes.content[0].text, /Edit-Ready Islands:/, ccRes.content[0].text);
   assert.ok((ccRes.structuredContent.conceptCluster.seen ?? []).length >= 1);
+});
+
+test("Wave 3C Precision Polish: exact symbol startLine islands, co-localized ambiguous seed disambiguation, dirty/new-file incremental sync + nodes_fts refresh, and clean boundary-doc truncation", async t => {
+  const root = await makeFixtureRepo(t, "w3c-polish-");
+  await mkdir(join(root, "src/workbench"), { recursive: true });
+  await mkdir(join(root, "src/workbench/sub/deep"), { recursive: true });
+  await mkdir(join(root, "src/other"), { recursive: true });
+
+  // Boundary doc with >140 chars and inline backticks near the truncation edge
+  await writeFile(
+    join(root, "src/workbench/AGENTS.md"),
+    [
+      "---",
+      "description: Dev-only two-tab Studio mounted behind `import.meta.env.DEV` in `frontend/src/App.tsx` with `useStudioChoice` and `OptionSwitcher` URL query synchronization rules.",
+      "---",
+      "# Workbench",
+    ].join("\n"),
+  );
+  const summary = readBoundaryDocOneLineSummary(join(root, "src/workbench/AGENTS.md"));
+  assert.ok(summary.length <= 141, `expected <=141 chars, got ${summary.length}: ${summary}`);
+  assert.equal((summary.match(/`/g) ?? []).length % 2, 0, `must never leave unclosed backtick: ${summary}`);
+  assert.ok(!summary.endsWith("`useStudio"), `must not slice mid-word: ${summary}`);
+
+  const multiWordBacktick = truncateBoundarySummary(
+    "Verify every workspace check by running `npm --prefix extensions/codeweave-pi run test:nav-behavior -- --filter studioUrl-roundtrip-contract` before committing changes.",
+    100,
+  );
+  assert.equal((multiWordBacktick.match(/`/g) ?? []).length % 2, 0, `unclosed backtick in: ${multiWordBacktick}`);
+  assert.ok(multiWordBacktick.endsWith("…"), multiWordBacktick);
+
+  // Competing `copy.ts` files + local `const copy = ...` noise in unrelated dir
+  await writeFile(join(root, "src/other/copy.ts"), "export const OTHER_COPY = { title: 'Other' };\n");
+  await writeFile(join(root, "src/other/unrelated.ts"), "export function noise() { const copy = 'local'; return copy; }\n");
+  await writeFile(join(root, "src/workbench/sub/deep/copy.ts"), "export const DEEP_COPY = { title: 'Deep' };\n");
+  await writeFile(join(root, "src/workbench/copy.ts"), "export type Lang = 'en' | 'es';\nexport const COPY = { en: { ok: 'OK' } };\n");
+
+  await writeFile(
+    join(root, "src/workbench/studioUrl.ts"),
+    "export const STUDIO_PREFIX = 'c.';\nexport function studioChoiceKey(scope: string, name: string) { return `${STUDIO_PREFIX}${scope}.${name}`; }\n",
+  );
+  // Put OptionSwitcher at ~L26 after imports/types so L1..4 would only show imports!
+  const fillerLines = Array.from({ length: 22 }, (_, i) => `// workbench header comment line ${i + 1}`).join("\n");
+  await writeFile(
+    join(root, "src/workbench/OptionSwitcher.tsx"),
+    [
+      "import { COPY } from './copy.ts';",
+      fillerLines,
+      "export function OptionSwitcher(props: { label: string }) {",
+      "  return `${COPY.en.ok}:${props.label}`;",
+      "}",
+    ].join("\n") + "\n",
+  );
+  await writeFile(
+    join(root, "src/workbench/WorkbenchPage.tsx"),
+    [
+      "import { OptionSwitcher } from './OptionSwitcher.tsx';",
+      "import { COPY } from './copy.ts';",
+      "import { studioChoiceKey } from './studioUrl.ts';",
+      "export function WorkbenchPage() {",
+      "  return OptionSwitcher({ label: studioChoiceKey('s', COPY.en.ok) });",
+      "}",
+    ].join("\n") + "\n",
+  );
+
+  // Warm initial graph BEFORE creating `useStudioChoice.ts` (simulating stale worktree DB!)
+  await graphSyncWithPiNav({ root, force: true });
+
+  // Now create a brand-new branch file `useStudioChoice.ts` + edit `WorkbenchPage.tsx` WITHOUT manual graphSync!
+  const hookFiller = Array.from({ length: 16 }, (_, i) => `// hook helper doc line ${i + 1}`).join("\n");
+  await writeFile(
+    join(root, "src/workbench/useStudioChoice.ts"),
+    [
+      "import { studioChoiceKey } from './studioUrl.ts';",
+      hookFiller,
+      "export function useStudioChoice(scope: string, name: string) {",
+      "  return studioChoiceKey(scope, name);",
+      "}",
+      "export function coordinateBeaconTelemetryChannel(channel: string) {",
+      "  return `beacon:${channel}:${studioChoiceKey('b', channel)}`;",
+      "}",
+    ].join("\n") + "\n",
+  );
+  await writeFile(
+    join(root, "src/workbench/WorkbenchPage.tsx"),
+    [
+      "import { OptionSwitcher } from './OptionSwitcher.tsx';",
+      "import { COPY } from './copy.ts';",
+      "import { useStudioChoice } from './useStudioChoice.ts';",
+      "export function WorkbenchPage() {",
+      "  return OptionSwitcher({ label: useStudioChoice('s', COPY.en.ok) });",
+      "}",
+    ].join("\n") + "\n",
+  );
+
+  const tools = makeTools();
+  const ctx = makeCtx(root);
+
+  // 1. Subgraph fusion auto-syncs dirty/new `useStudioChoice.ts`, co-localizes `copy` -> `src/workbench/copy.ts`,
+  //    and renders exact symbol startLine islands (`export function OptionSwitcher` & `export function useStudioChoice`)!
+  const fuseRes = await tools.get("refs").execute(
+    "w3c-fuse",
+    { queries: ["OptionSwitcher", "copy", "useStudioChoice", "studioUrl"] },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const fuseText = fuseRes.content[0].text;
+  const seeds = fuseRes.structuredContent.fusion.seeds;
+  assert.equal(seeds[1].path, "src/workbench/copy.ts", `expected co-localized src/workbench/copy.ts, got:\n${fuseText}`);
+  assert.equal(seeds[1].colocalized, true, fuseText);
+  assert.equal(fuseRes.structuredContent.fusion.disjointSeeds.length, 0, `new branch file must NOT be [DISJOINT]:\n${fuseText}`);
+  assert.ok(seeds[0].line >= 24, `OptionSwitcher startLine should be >=24, got ${seeds[0].line}`);
+  assert.ok(seeds[2].line >= 18, `useStudioChoice startLine should be >=18, got ${seeds[2].line}`);
+  assert.match(fuseText, /export function OptionSwitcher/, `Edit-Ready Islands must show OptionSwitcher header, not L1..4 imports:\n${fuseText}`);
+  assert.match(fuseText, /export function useStudioChoice/, `Edit-Ready Islands must show useStudioChoice header, not L1..4 imports:\n${fuseText}`);
+
+  // 2. dir_topology reflects the newly created file automatically
+  const topoRes = await tools.get("refs").execute("w3c-topo", { target: "src/workbench" }, undefined, undefined, ctx);
+  assert.match(topoRes.content[0].text, /useStudioChoice\.ts/, topoRes.content[0].text);
+  assert.equal((topoRes.content[0].text.match(/`/g) ?? []).length % 2, 0, `boundary summary backticks must stay balanced:\n${topoRes.content[0].text}`);
+
+  // 3. Incremental `nodes_fts` refresh: concept_cluster immediately finds the newly added symbol!
+  const ccRes = await tools.get("refs").execute(
+    "w3c-cc",
+    { target: "coordinate beacon telemetry channel studio choice" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(ccRes.content[0].text, /coordinateBeaconTelemetryChannel|useStudioChoice/, `expected incrementally refreshed nodes_fts hit:\n${ccRes.content[0].text}`);
 });

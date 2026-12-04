@@ -8,6 +8,7 @@ import { delimiter, join } from "node:path";
 import type { CodemodeBridgeHandler } from "./codemode-adapter.ts";
 import { buildEgoTabMethodSource } from "./codemode-ego.ts";
 import { CodemodeSharedStore, getSharedCodemodeStore } from "./codemode-store.ts";
+import type { SubCallLspCollector } from "./codemode-v8-host.ts";
 
 export { CodemodeSharedStore, getSharedCodemodeStore };
 
@@ -348,6 +349,7 @@ export interface StartSocketBridgeOptions {
   resolveBridgeOp?: (op: string) => CodemodeBridgeHandler | undefined;
   sharedStore: CodemodeSharedStore;
   capabilityLedger?: CapabilityLedger;
+  lspCollector?: SubCallLspCollector;
   callKey?: string;
   getSelfJobId?: () => string | undefined;
   onEmitImage?: (block: { type: "image"; data: string; mimeType: string }) => void;
@@ -436,8 +438,24 @@ export async function startCodemodeSocketBridge(opts: StartSocketBridgeOptions):
       recordCap(op);
       try {
         const raw = await opts.ctx.executeTool(op, args ?? {}, { signal: opts.signal, insideCodemode: true });
-        return unpackToolResult(raw, op, args);
+        const unpacked = unpackToolResult(raw, op, args);
+        if (opts.lspCollector && op === "lsp_validate") {
+          const outcome = raw && typeof raw === "object" && "result" in raw && raw.result && typeof raw.result === "object"
+            ? raw
+            : { result: raw, isError: raw?.isError };
+          const isErr = Boolean(!unpacked.ok || outcome.isError || outcome.result?.isError);
+          opts.lspCollector.record(
+            args,
+            unpacked.ok ? unpacked.value : outcome.result?.structuredContent,
+            isErr,
+            outcome.result?.details,
+          );
+        }
+        return unpacked;
       } catch (err) {
+        if (opts.lspCollector && op === "lsp_validate") {
+          opts.lspCollector.record(args, undefined, true);
+        }
         if (op === "jobs") {
           const fallback = typeof opts.resolveBridgeOp === "function"
             ? opts.resolveBridgeOp("shell.jobs")
@@ -479,8 +497,15 @@ export async function startCodemodeSocketBridge(opts: StartSocketBridgeOptions):
       try {
         const run = () => handler(args ?? {}, opts.ctx, opts.signal);
         const value = opts.replayBridgeCall ? await opts.replayBridgeCall(op, args ?? {}, run) : await run();
+        if (opts.lspCollector && op === "verify.lsp") {
+          const rawErr = Boolean(value && typeof value === "object" && !Array.isArray(value) && (value as any).ok === false);
+          opts.lspCollector.record(args, value, rawErr);
+        }
         return { ok: true, value };
       } catch (err) {
+        if (opts.lspCollector && op === "verify.lsp") {
+          opts.lspCollector.record(args, undefined, true);
+        }
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     }

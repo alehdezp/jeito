@@ -912,3 +912,128 @@ test("Wave 3 Integration: ws.* allows pure String.prototype, existsSync/statSync
     hadExplicitPaths: true,
   });
 });
+
+test("Wave 3C: Unix-socket bridge forwards details.subCallLsp for interpreter: 'node' and 'python3' identically to V8 & QuickJS", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-w3c-bridge-lsp-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const { createCompletionClaimGate } = await import("../guidepin/completion-claim-gate.ts");
+  const sid = `w3c-bridge-lsp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const session = new ShellSession({ appendEntry() {} }, { root: fakeRuntime.root, binary: fakeRuntime.binary });
+  session.setSessionId(sid);
+  t.after(async () => {
+    await session.dispose?.();
+    rmSync(resolveCodemodeStateDir(sid), { recursive: true, force: true });
+  });
+  const adapter = createCodemodeAdapter(
+    {
+      name: "codemode",
+      parameters: { type: "object", properties: { code: { type: "string" } } },
+      execute: async () => ({ content: [{ type: "text", text: "unused" }] }),
+    },
+    session,
+    { sessionKey: sid },
+  );
+
+  let failMode = true;
+  const makeCtx = () => ({
+    cwd: work,
+    toolCallId: `tc-${Math.random().toString(36).slice(2)}`,
+    retainToolCalls() {
+      const ac = new AbortController();
+      return {
+        signal: ac.signal,
+        release: async () => {},
+        collectUnreported: (u) => ({ usage: u }),
+      };
+    },
+    async executeTool(name, args) {
+      if (name === "lsp_validate") {
+        const target = Array.isArray(args?.paths) ? args.paths[0] : "src/broken.ts";
+        if (failMode) {
+          return {
+            isError: true,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: `${target}:4:2 TS2322` }],
+              structuredContent: {
+                ok: false,
+                status: "error",
+                clean: false,
+                checked: 1,
+                errors: 1,
+                files: [{ path: target, status: "error", diagnostics: [{ line: 4, severity: 1, message: "TS2322" }] }],
+              },
+            },
+          };
+        }
+        return {
+          isError: false,
+          result: {
+            isError: false,
+            content: [{ type: "text", text: `${target}: clean` }],
+            structuredContent: {
+              ok: true,
+              status: "success",
+              clean: true,
+              checked: 1,
+              errors: 0,
+              files: [{ path: target, status: "clean" }],
+            },
+          },
+        };
+      }
+      return { isError: false, result: { content: [{ type: "text", text: "ok" }] } };
+    },
+  });
+
+  const gate = createCompletionClaimGate();
+
+  // 1. Node interpreter: failing lsp_validate populates details.subCallLsp and blocks guidepin completion claim
+  failMode = true;
+  const nodeFail = await adapter.execute(
+    "cm-node-fail",
+    { interpreter: "node", code: `const r = await tools.lsp_validate({ paths: ["src/broken.ts"] }); return { ok: r.ok };` },
+    undefined,
+    undefined,
+    makeCtx(),
+  );
+  assert.deepEqual(nodeFail.details?.subCallLsp, {
+    failedFiles: ["src/broken.ts"],
+    checkedFiles: ["src/broken.ts"],
+    clean: false,
+    hadExplicitPaths: true,
+  });
+  gate.observeToolResult({
+    toolName: "codemode",
+    args: { interpreter: "node", code: "lsp_validate" },
+    resultText: nodeFail.content[0].text,
+    isError: false,
+    details: nodeFail.details,
+  });
+  assert.deepEqual(gate.snapshot().unresolvedLspErrorFiles, ["src/broken.ts"]);
+
+  // 2. Python3 interpreter: passing lsp_validate clears unresolvedLspErrorFiles in guidepin!
+  failMode = false;
+  const pyPass = await adapter.execute(
+    "cm-py-pass",
+    { interpreter: "python3", code: `r = jeito.lsp_validate(["src/broken.ts"])\nprint(r.get("clean"))` },
+    undefined,
+    undefined,
+    makeCtx(),
+  );
+  assert.deepEqual(pyPass.details?.subCallLsp, {
+    failedFiles: [],
+    checkedFiles: ["src/broken.ts"],
+    clean: true,
+    hadExplicitPaths: true,
+  });
+  gate.observeToolResult({
+    toolName: "codemode",
+    args: { interpreter: "python3", code: "lsp_validate" },
+    resultText: pyPass.content[0].text,
+    isError: false,
+    details: pyPass.details,
+  });
+  assert.deepEqual(gate.snapshot().unresolvedLspErrorFiles, []);
+});

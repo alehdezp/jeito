@@ -433,7 +433,9 @@ fn open_graph_writer(db_path: &Path) -> Result<Connection, String> {
              DROP TABLE IF EXISTS raw_refs;
              DROP TABLE IF EXISTS nodes;
              DROP TABLE IF EXISTS files;
-             DROP TABLE IF EXISTS meta;",
+             DROP TABLE IF EXISTS meta;
+             DROP TABLE IF EXISTS nodes_fts;
+             DROP TABLE IF EXISTS node_vectors;",
         );
     }
     conn.execute_batch(&format!(
@@ -6170,6 +6172,52 @@ pub(crate) fn graph_sync_with_limits(
     max_bytes_override: Option<u64>,
     context: Option<&OperationContext>,
 ) -> Result<GraphSyncResult, String> {
+    graph_sync_internal(
+        root,
+        resolver,
+        targeted_paths,
+        None,
+        false,
+        force,
+        max_files_override,
+        max_bytes_override,
+        context,
+    )
+}
+
+pub(crate) fn graph_sync_if_stale(
+    root: &Path,
+    resolver: &ModuleResolver,
+    targeted_paths: Option<&[PathBuf]>,
+    check_dir: Option<&str>,
+    max_files_override: Option<usize>,
+    max_bytes_override: Option<u64>,
+    context: Option<&OperationContext>,
+) -> Result<GraphSyncResult, String> {
+    graph_sync_internal(
+        root,
+        resolver,
+        targeted_paths,
+        check_dir,
+        true,
+        false,
+        max_files_override,
+        max_bytes_override,
+        context,
+    )
+}
+
+fn graph_sync_internal(
+    root: &Path,
+    resolver: &ModuleResolver,
+    targeted_paths: Option<&[PathBuf]>,
+    check_dir: Option<&str>,
+    skip_unchanged: bool,
+    force: bool,
+    max_files_override: Option<usize>,
+    max_bytes_override: Option<u64>,
+    context: Option<&OperationContext>,
+) -> Result<GraphSyncResult, String> {
     let started = Instant::now();
     let canonical_root = root
         .canonicalize()
@@ -6201,11 +6249,154 @@ pub(crate) fn graph_sync_with_limits(
     // Execute graph sync on the dedicated 2-thread background QoS pool so foreground
     // `read`/`grep`/`refs` calls are never starved!
     graph_bg_pool().install(|| {
+        if skip_unchanged {
+            if let Some(paths) = targeted_paths {
+                if !paths.is_empty() || check_dir.is_some() {
+                    // Fast read-only staleness check BEFORE opening any write connection!
+                    if let Some(reader) = open_graph_reader(&db_path)? {
+                        let existing_total: usize = reader
+                            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))
+                            .unwrap_or(0) as usize;
+                        if existing_total > 0 {
+                            let mut stale: Vec<PathBuf> = Vec::new();
+                            let mut seen_rel: HashSet<String> = HashSet::new();
+                            if let Ok(mut stmt) = reader
+                                .prepare("SELECT mtime_ns, byte_len FROM files WHERE path = ?1")
+                            {
+                                for raw in paths {
+                                    let abs = if raw.is_absolute() {
+                                        raw.canonicalize().unwrap_or_else(|_| normalize_path(raw))
+                                    } else {
+                                        let joined = canonical_root.join(raw);
+                                        joined.canonicalize().unwrap_or_else(|_| normalize_path(&joined))
+                                    };
+                                    if !abs.starts_with(&canonical_root) {
+                                        continue;
+                                    }
+                                    let rel = rel_posix(&abs, &canonical_root);
+                                    if !seen_rel.insert(rel.clone()) {
+                                        continue;
+                                    }
+                                    let db_row: Option<(i64, i64)> = stmt
+                                        .query_row(params![&rel], |r| {
+                                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                                        })
+                                        .ok();
+                                    match fs::metadata(&abs) {
+                                        Ok(meta) if meta.is_file() => {
+                                            let FileType::Code(lang) = detect_file_type(&abs) else {
+                                                continue;
+                                            };
+                                            if !is_graph_indexable_lang(lang) || meta.len() > MAX_GRAPH_FILE_BYTES {
+                                                continue;
+                                            }
+                                            let cur_mtime = mtime_ns_of(&meta);
+                                            let cur_len = meta.len() as i64;
+                                            if db_row != Some((cur_mtime, cur_len)) {
+                                                stale.push(abs);
+                                            }
+                                        }
+                                        _ => {
+                                            if db_row.is_some() {
+                                                stale.push(abs);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(raw_dir) = check_dir {
+                                let clean_dir = raw_dir
+                                    .trim()
+                                    .trim_start_matches("./")
+                                    .trim_matches('/')
+                                    .replace('\\', "/");
+                                let db_dir_paths: Vec<String> = if clean_dir.is_empty() || clean_dir == "." {
+                                    reader
+                                        .prepare("SELECT path FROM files LIMIT 600")
+                                        .ok()
+                                        .and_then(|mut s| {
+                                            s.query_map([], |r| r.get::<_, String>(0))
+                                                .ok()
+                                                .map(|rows| rows.flatten().collect())
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    let prefix_like = format!("{clean_dir}/%");
+                                    reader
+                                        .prepare("SELECT path FROM files WHERE path = ?1 OR path LIKE ?2 LIMIT 600")
+                                        .ok()
+                                        .and_then(|mut s| {
+                                            s.query_map(params![&clean_dir, &prefix_like], |r| r.get::<_, String>(0))
+                                                .ok()
+                                                .map(|rows| rows.flatten().collect())
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                for rel in db_dir_paths {
+                                    if seen_rel.contains(&rel) {
+                                        continue;
+                                    }
+                                    let abs = canonical_root.join(&rel);
+                                    if !abs.is_file() {
+                                        seen_rel.insert(rel);
+                                        stale.push(abs);
+                                    }
+                                }
+                            }
+                            if stale.is_empty() {
+                                let partial_files: usize = reader
+                                    .query_row("SELECT COUNT(*) FROM files WHERE parse_state = 'partial'", [], |r| r.get::<_, i64>(0))
+                                    .unwrap_or(0) as usize;
+                                let nodes: usize = reader
+                                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get::<_, i64>(0))
+                                    .unwrap_or(0) as usize;
+                                let edges: usize = reader
+                                    .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get::<_, i64>(0))
+                                    .unwrap_or(0) as usize;
+                                return Ok(GraphSyncResult {
+                                    ok: true,
+                                    status: "ok",
+                                    reason: None,
+                                    capped: false,
+                                    seeded_from_worktree: false,
+                                    db_path: db_path.to_string_lossy().into_owned(),
+                                    total_files: existing_total,
+                                    files_parsed: 0,
+                                    files_deleted: 0,
+                                    partial_files,
+                                    nodes,
+                                    edges,
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    hits_iterations: 0,
+                                    targeted: true,
+                                });
+                            }
+                            drop(reader);
+                            if stale.len() <= 32 {
+                                let mut conn = open_graph_writer(&db_path)?;
+                                let js_resolver = resolver.get(&canonical_root);
+                                return sync_targeted_paths(
+                                    &mut conn,
+                                    &db_path,
+                                    &canonical_root,
+                                    &js_resolver,
+                                    &stale,
+                                    started,
+                                );
+                            }
+                            // >32 stale files: fall through to full parallel incremental sync!
+                        }
+                    }
+                }
+            }
+        }
+
         let seeded_from_worktree = try_seed_from_sibling_worktree(&canonical_root, &db_path);
         let mut conn = open_graph_writer(&db_path)?;
         let js_resolver = resolver.get(&canonical_root);
 
-        if let Some(paths) = targeted_paths {
+        if !skip_unchanged {
+          if let Some(paths) = targeted_paths {
             if !paths.is_empty() {
                 let mut res = sync_targeted_paths(
                     &mut conn,
@@ -6218,6 +6409,7 @@ pub(crate) fn graph_sync_with_limits(
                 res.seeded_from_worktree = seeded_from_worktree;
                 return Ok(res);
             }
+          }
         }
 
         // Full incremental sync via `walk::walk_with_extra_ignored` (pruning `.venv`, `Pods`, etc. at dir entry!)
@@ -6783,6 +6975,10 @@ fn apply_extracts_and_resolve(
         let _ = tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_epoch_ms', ?1)",
             params![now_ms.to_string()],
+        );
+        let _ = tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', '1')",
+            [],
         );
         tx.commit().map_err(|e| format!("commit cold graph tx: {e}"))?;
         let freelist: i64 = conn
@@ -7579,6 +7775,7 @@ pub(crate) fn query_graph_with_resolver(
         "dir_topology" => crate::index::graph_wave3a::query_dir_topology(&conn, &canonical_root, args),
         "subgraph_fusion" => crate::index::graph_wave3a::query_subgraph_fusion(&conn, &canonical_root, args),
         "concept_cluster" => crate::index::graph_wave3a::query_concept_cluster(&conn, &db_path, &canonical_root, args, context),
+        "file_neighbors" => crate::index::graph_wave3a::query_file_neighbors(&conn, &canonical_root, args),
         other => Err(format!("unknown graphQuery op: {other}")),
     }
 }

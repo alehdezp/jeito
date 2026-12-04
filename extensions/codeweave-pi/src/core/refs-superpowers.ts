@@ -3,22 +3,86 @@
 // 2. Multi-Query Co-Connected Subgraph Fusion (`refs({ queries: ["OptionSwitcher", "useStudioChoice", "studioUrl"] })`)
 // 3. Plain-English Concept -> Connected Cluster Pinning (`refs("how studio option choices sync into URL query params")`)
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
 import { callPiNav, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot } from "./pi-nav-native.ts";
 import { canonicalExistingPath, displayPath, expandTilde } from "./path-resolve.ts";
 import { detectProjectRoot } from "./project-root.ts";
+import { isTestLikePath } from "./edges-footer.ts";
 import { getSessionSeenLedger, type SessionSeenLedger } from "./session-seen-ledger.ts";
 import { computeDigest, computeTag } from "./snapshot-store.ts";
+import { matchSymbolInBlocks, resolveStructuralBlocks } from "./structural-block-resolver.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 import { renderContiguousIslands, type TraceHit } from "./spine-trace.ts";
 import type { SeenAuthorityRecord } from "./connected-slice.ts";
+
+const execFileP = promisify(execFile);
+const GRAPH_DIRTY_SKIP_DIRS = new Set([
+  "node_modules", ".git", ".hg", ".svn", "dist", "build", "target",
+  ".venv", "venv", "__pycache__", ".next", ".nuxt", "coverage",
+  ".turbo", ".cache", "out", "vendor", "Pods", ".pi",
+]);
+const GRAPH_INDEXABLE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|pyi|rs|go|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|vue|svelte)$/i;
+const SCRIPT_OR_BENCH_PATH_RE = /(?:^|\/)(?:scripts?|bench(?:marks?)?|evals?|fixtures?|examples?)(?:\/|$)/i;
 
 // ---------------------------------------------------------------------------
 // Shared Helpers
 // ---------------------------------------------------------------------------
 
-function readBoundaryDocOneLineSummary(absPath: string): string {
+export function truncateBoundarySummary(raw: string, maxLen = 140): string {
+  const compact = raw.replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  const hasUnbalancedBackticks = (s: string): boolean => {
+    let count = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "`" && (i === 0 || s[i - 1] !== "\\")) count++;
+    }
+    return count % 2 === 1;
+  };
+  if (compact.length <= maxLen) {
+    return hasUnbalancedBackticks(compact) ? `${compact}\`` : compact;
+  }
+  const cutLimit = Math.max(16, maxLen - 1);
+  const slice = compact.slice(0, cutLimit);
+  let cut = slice.length;
+  const minAcceptable = Math.floor(cutLimit * 0.55);
+  let punctIdx = -1;
+  for (let i = slice.length - 1; i >= minAcceptable; i--) {
+    const ch = slice[i]!;
+    if ((ch === "." || ch === ";" || ch === ":" || ch === "—" || ch === "–") && (i + 1 === slice.length || /\s/.test(slice[i + 1]!))) {
+      punctIdx = i + 1;
+      break;
+    }
+  }
+  if (punctIdx >= minAcceptable) {
+    cut = punctIdx;
+  } else {
+    const lastSpace = slice.lastIndexOf(" ");
+    if (lastSpace >= minAcceptable) {
+      cut = lastSpace;
+    }
+  }
+  let trimmed = slice.slice(0, cut).trimEnd();
+  trimmed = trimmed.replace(/[,;:\-–—(\[/]+$/, "").trimEnd();
+  if (hasUnbalancedBackticks(trimmed)) {
+    if (trimmed.endsWith("`")) {
+      trimmed = trimmed.slice(0, -1).trimEnd();
+    } else {
+      while (trimmed.length > maxLen - 2 && trimmed.includes(" ")) {
+        trimmed = trimmed.slice(0, trimmed.lastIndexOf(" ")).trimEnd();
+      }
+      if (hasUnbalancedBackticks(trimmed)) {
+        trimmed = trimmed.endsWith("`") ? trimmed.slice(0, -1).trimEnd() : `${trimmed}\``;
+      }
+    }
+  }
+  if (!trimmed) return `${compact.slice(0, maxLen - 1).trimEnd()}…`;
+  return /[.!?…]$/.test(trimmed) ? trimmed : `${trimmed}…`;
+}
+
+export function readBoundaryDocOneLineSummary(absPath: string): string {
   try {
     const raw = readFileSync(absPath, "utf8");
     const text = normalizeToLF(stripBom(raw).text);
@@ -40,14 +104,14 @@ function readBoundaryDocOneLineSummary(absPath: string): string {
         i++;
       }
       const chosen = desc || owns || title;
-      if (chosen) return chosen.slice(0, 140);
+      if (chosen) return truncateBoundarySummary(chosen, 140);
       i++;
     }
     for (; i < Math.min(lines.length, 40); i++) {
       const l = lines[i]!.trim();
       if (!l || l.startsWith("#") || l.startsWith("```") || l.startsWith("<!--") || l.startsWith("|")) continue;
       const clean = l.replace(/^[-*]\s+/, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").trim();
-      if (clean.length >= 12) return clean.slice(0, 140);
+      if (clean.length >= 12) return truncateBoundarySummary(clean, 140);
     }
   } catch {}
   return "";
@@ -107,6 +171,178 @@ async function ensureGraphWarmForQuery(root: string, signal?: AbortSignal): Prom
     return Boolean(synced && "ok" in synced && synced.ok);
   } catch {
     return false;
+  }
+}
+
+function resolveGitDirForRoot(canonRoot: string): string | undefined {
+  const dotGit = join(canonRoot, ".git");
+  if (!existsSync(dotGit)) return undefined;
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (st.isFile()) {
+      const txt = readFileSync(dotGit, "utf8").trim();
+      const m = /^gitdir:\s*(.+)$/i.exec(txt);
+      if (m?.[1]) return resolve(canonRoot, m[1].trim());
+    }
+  } catch {}
+  return undefined;
+}
+
+function walkCodeFilesBounded(dirAbs: string, maxFiles: number, maxDepth = 8): string[] {
+  const found: string[] = [];
+  const visit = (cur: string, depth: number) => {
+    if (found.length >= maxFiles || depth > maxDepth) return;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (found.length >= maxFiles) break;
+      if (ent.name.startsWith(".") && ent.name !== ".well-known") continue;
+      const full = join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (GRAPH_DIRTY_SKIP_DIRS.has(ent.name)) continue;
+        visit(full, depth + 1);
+      } else if (ent.isFile() && GRAPH_INDEXABLE_EXT_RE.test(ent.name)) {
+        found.push(full);
+      }
+    }
+  };
+  visit(dirAbs, 0);
+  return found;
+}
+
+/**
+ * Fast targeted dirty/new-file incremental sync before `dir_topology`, `subgraph_fusion`,
+ * or `concept_cluster`: compares disk `(mtimeNs, size)` against `graph.sqlite` in <2ms when
+ * clean (0ms sync overhead) and runs targeted `graphSyncWithPiNav({ paths })` for any new,
+ * modified, or deleted branch files so they are never missed or marked `[DISJOINT]`.
+ */
+async function syncDirtyGraphTargetsIfNeeded(params: {
+  canonRoot: string;
+  seedCanonicalPaths?: readonly string[];
+  targetDirAbs?: string;
+  checkGitDirty?: boolean;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { canonRoot, signal } = params;
+  if (!isSafeGraphSyncRoot(canonRoot)) return;
+
+  const candidateRelPaths = new Set<string>();
+  let checkDirRel: string | undefined;
+  let needsFullIncremental = false;
+
+  const addCandidateAbs = (absPath: string) => {
+    const rel = relative(canonRoot, absPath).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return;
+    if (!GRAPH_INDEXABLE_EXT_RE.test(rel)) return;
+    candidateRelPaths.add(rel);
+  };
+
+  if (params.targetDirAbs && existsSync(params.targetDirAbs)) {
+    const relDir = relative(canonRoot, params.targetDirAbs).replace(/\\/g, "/") || ".";
+    if (!relDir.startsWith("..") && !isAbsolute(relDir)) {
+      checkDirRel = relDir;
+      for (const abs of walkCodeFilesBounded(params.targetDirAbs, 400, 8)) {
+        addCandidateAbs(abs);
+      }
+    }
+  }
+
+  if (params.seedCanonicalPaths && params.seedCanonicalPaths.length > 0) {
+    const siblingDirs = new Set<string>();
+    for (const seedCanon of params.seedCanonicalPaths) {
+      addCandidateAbs(seedCanon);
+      const dir = dirname(seedCanon);
+      const relDir = relative(canonRoot, dir).replace(/\\/g, "/");
+      if (!relDir.startsWith("..") && !isAbsolute(relDir)) {
+        siblingDirs.add(dir);
+      }
+    }
+    let siblingChecked = 0;
+    for (const dir of siblingDirs) {
+      if (siblingChecked >= 250) break;
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      let inDir = 0;
+      for (const ent of entries) {
+        if (inDir >= 120 || siblingChecked >= 250) break;
+        if (!ent.isFile() || !GRAPH_INDEXABLE_EXT_RE.test(ent.name)) continue;
+        inDir++;
+        siblingChecked++;
+        addCandidateAbs(join(dir, ent.name));
+      }
+    }
+  }
+
+  if (params.checkGitDirty) {
+    const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 800, signal }).catch(() => undefined);
+    if (!st || !("ready" in st) || !st.ready) {
+      await graphSyncWithPiNav({ root: canonRoot, timeoutMs: 6_000, signal }).catch(() => undefined);
+      return;
+    }
+    const lastSyncEpochMs = typeof st.lastSyncEpochMs === "number" ? st.lastSyncEpochMs : 0;
+    const gitDir = resolveGitDirForRoot(canonRoot);
+    if (gitDir && lastSyncEpochMs > 0) {
+      for (const marker of ["HEAD", "index", join("logs", "HEAD")]) {
+        const p = join(gitDir, marker);
+        try {
+          if (existsSync(p) && statSync(p).mtimeMs > lastSyncEpochMs + 1_000) {
+            needsFullIncremental = true;
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (!needsFullIncremental && gitDir) {
+      try {
+        const { stdout } = await execFileP(
+          "git",
+          ["status", "--porcelain", "--untracked-files=normal"],
+          { cwd: canonRoot, timeout: 400, maxBuffer: 512 * 1024, signal },
+        );
+        for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+          if (rawLine.length < 4) continue;
+          let relPath = rawLine.slice(3).trim();
+          const arrow = relPath.indexOf(" -> ");
+          if (arrow >= 0) {
+            const oldPath = relPath.slice(0, arrow).replace(/^"|"$/g, "");
+            if (GRAPH_INDEXABLE_EXT_RE.test(oldPath)) addCandidateAbs(resolve(canonRoot, oldPath));
+            relPath = relPath.slice(arrow + 4);
+          }
+          relPath = relPath.replace(/^"|"$/g, "");
+          if (!relPath) continue;
+          const abs = resolve(canonRoot, relPath);
+          if (relPath.endsWith("/") && existsSync(abs)) {
+            for (const f of walkCodeFilesBounded(abs, 40, 4)) addCandidateAbs(f);
+          } else if (GRAPH_INDEXABLE_EXT_RE.test(relPath)) {
+            addCandidateAbs(abs);
+          }
+        }
+      } catch {}
+    }
+  }
+
+  if (needsFullIncremental) {
+    await graphSyncWithPiNav({ root: canonRoot, timeoutMs: 6_000, signal }).catch(() => undefined);
+    return;
+  }
+  if (candidateRelPaths.size > 0 || checkDirRel) {
+    await graphSyncWithPiNav({
+      root: canonRoot,
+      paths: [...candidateRelPaths],
+      ...(checkDirRel ? { dir: checkDirRel } : {}),
+      skipUnchanged: true,
+      timeoutMs: 3_500,
+      signal,
+    }).catch(() => undefined);
   }
 }
 
@@ -185,6 +421,8 @@ export async function buildDirTopologyReport(params: {
   const limit = Math.max(4, Math.min(30, params.limit ?? 15));
 
   const boundaryDocs = discoverBoundaryDocsForDir(canonDir, canonRoot, params.cwd);
+
+  await syncDirtyGraphTargetsIfNeeded({ canonRoot, targetDirAbs: canonDir, signal: params.signal });
 
   let native = await graphQueryWithPiNav<Record<string, any>>({
     root: canonRoot,
@@ -433,6 +671,15 @@ export async function buildDirTopologyReport(params: {
 // 2. Multi-Query Co-Connected Subgraph Fusion (`refs({ queries: [...] })`)
 // ---------------------------------------------------------------------------
 
+export interface FusionSeedCandidate {
+  path: string;
+  canonicalPath: string;
+  symbol?: string;
+  line?: number;
+  preview?: string;
+  isModuleStem?: boolean;
+}
+
 export interface FusionSeedResolved {
   id: string;
   query: string;
@@ -442,6 +689,8 @@ export interface FusionSeedResolved {
   repoRelPath?: string;
   symbol?: string;
   line?: number;
+  endLine?: number;
+  colocalized?: boolean;
   disjoint?: boolean;
   note?: string;
 }
@@ -480,7 +729,9 @@ export async function buildMultiQuerySubgraphFusion(params: {
     canonicalPath?: string;
     symbol?: string;
     line?: number;
+    endLine?: number;
     note?: string;
+    candidates?: FusionSeedCandidate[];
   }>;
   sessionId?: string;
   branchEntries?: readonly any[];
@@ -494,8 +745,11 @@ export async function buildMultiQuerySubgraphFusion(params: {
   if (params.branchEntries) ledger.syncBranchCompressMarker(params.branchEntries);
 
   // Batch-resolve all 2..5 seeds in parallel
-  const resolvedList = await Promise.all(
-    cleanQueries.map(async (q, idx): Promise<FusionSeedResolved> => {
+  interface PendingSeed extends FusionSeedResolved {
+    candidates?: FusionSeedCandidate[];
+  }
+  const pendingList: PendingSeed[] = await Promise.all(
+    cleanQueries.map(async (q, idx): Promise<PendingSeed> => {
       const id = `S${idx + 1}`;
       try {
         const res = await params.resolveSingleSeed(q);
@@ -510,7 +764,9 @@ export async function buildMultiQuerySubgraphFusion(params: {
             repoRelPath: repoRel,
             ...(res.symbol ? { symbol: res.symbol } : {}),
             ...(res.line ? { line: res.line } : {}),
+            ...(res.endLine ? { endLine: res.endLine } : {}),
             ...(res.note ? { note: res.note } : {}),
+            ...(res.candidates && res.candidates.length > 1 ? { candidates: res.candidates } : {}),
           };
         }
       } catch {}
@@ -518,7 +774,121 @@ export async function buildMultiQuerySubgraphFusion(params: {
     }),
   );
 
+  // Co-localized seed disambiguation: score ambiguous candidates by directory & import
+  // proximity to unambiguous sibling seeds in the same `queries[]` batch.
+  const anchorSeeds = pendingList.filter(
+    s => s.resolved && s.repoRelPath && !s.repoRelPath.startsWith("..") && (!s.candidates || s.candidates.length <= 1),
+  );
+  const ambiguousSeeds = pendingList.filter(s => s.candidates && s.candidates.length > 1);
+  if (anchorSeeds.length > 0 && ambiguousSeeds.length > 0) {
+    const anchorRels = anchorSeeds.map(a => a.repoRelPath!);
+    const directNeighborsByAnchor = new Map<string, Set<string>>();
+    const anchorOneHopUnion = new Set<string>();
+    const candNeighborMap = new Map<string, Set<string>>();
+    const candRelSet = new Set<string>();
+    for (const s of ambiguousSeeds) {
+      for (const c of s.candidates ?? []) {
+        const rel = relative(canonRoot, c.canonicalPath).replace(/\\/g, "/");
+        if (rel && !rel.startsWith("..")) candRelSet.add(rel);
+      }
+    }
+    const allQueryPaths = [...new Set([...anchorRels, ...candRelSet])];
+    const nbRes = await graphQueryWithPiNav<{ neighbors?: Record<string, string[]> }>({
+      root: canonRoot,
+      op: "file_neighbors",
+      paths: allQueryPaths,
+      timeoutMs: 1_500,
+      signal: params.signal,
+    }).catch(() => undefined);
+    const nbMap = nbRes?.ready && nbRes.neighbors && typeof nbRes.neighbors === "object" ? nbRes.neighbors : {};
+    for (const aRel of anchorRels) {
+      const list = Array.isArray(nbMap[aRel]) ? nbMap[aRel]! : [];
+      const set = new Set<string>(list);
+      for (const other of list) anchorOneHopUnion.add(other);
+      directNeighborsByAnchor.set(aRel, set);
+    }
+    for (const cRel of candRelSet) {
+      const list = Array.isArray(nbMap[cRel]) ? nbMap[cRel]! : [];
+      candNeighborMap.set(cRel, new Set<string>(list));
+    }
+
+    for (const s of ambiguousSeeds) {
+      const cands = s.candidates ?? [];
+      let bestCand: FusionSeedCandidate | undefined;
+      let bestScore = -Infinity;
+      let bestRel = "";
+      for (const cand of cands) {
+        const candRel = relative(canonRoot, cand.canonicalPath).replace(/\\/g, "/");
+        if (!candRel || candRel.startsWith("..")) continue;
+        const candDir = dirname(candRel) === "." ? "" : dirname(candRel);
+        const candSegs = candDir ? candDir.split("/") : [];
+        let score = 0;
+        for (const aRel of anchorRels) {
+          if (directNeighborsByAnchor.get(aRel)?.has(candRel)) score += 60;
+          const aDir = dirname(aRel) === "." ? "" : dirname(aRel);
+          const aSegs = aDir ? aDir.split("/") : [];
+          if (candDir === aDir) {
+            score += 45;
+          } else {
+            let lcp = 0;
+            const minLen = Math.min(candSegs.length, aSegs.length);
+            while (lcp < minLen && candSegs[lcp] === aSegs[lcp]) lcp++;
+            const extraDepth = (candSegs.length - lcp) + (aSegs.length - lcp);
+            score += lcp * 8 - extraDepth * 4;
+          }
+        }
+        const cNeighbors = candNeighborMap.get(candRel);
+        if (cNeighbors && cNeighbors.size > 0) {
+          let shared = 0;
+          for (const n of cNeighbors) {
+            if (anchorOneHopUnion.has(n)) shared++;
+          }
+          score += Math.min(50, shared * 20);
+        }
+        if (cand.isModuleStem) score += 18;
+        else if (/\b(?:export|function|class|interface|type|enum|def|fn|struct|trait|func)\b/.test(cand.preview ?? "")) score += 14;
+        if (!isTestLikePath(candRel) && !SCRIPT_OR_BENCH_PATH_RE.test(candRel)) score += 10;
+
+        const candDepth = candSegs.length;
+        const bestDepth = bestRel ? (dirname(bestRel) === "." ? 0 : dirname(bestRel).split("/").length) : Infinity;
+        if (
+          !bestCand
+          || score > bestScore
+          || (score === bestScore && candDepth < bestDepth)
+          || (score === bestScore && candDepth === bestDepth && candRel.localeCompare(bestRel) < 0)
+        ) {
+          bestCand = cand;
+          bestScore = score;
+          bestRel = candRel;
+        }
+      }
+      if (bestCand && bestRel) {
+        s.path = bestCand.path ?? displayPath(params.cwd, bestCand.canonicalPath);
+        s.canonicalPath = bestCand.canonicalPath;
+        s.repoRelPath = bestRel;
+        if (bestCand.isModuleStem || !bestCand.symbol) {
+          delete s.symbol;
+        } else {
+          s.symbol = bestCand.symbol;
+        }
+        s.line = bestCand.line ?? 1;
+        delete s.endLine;
+        s.colocalized = true;
+        s.note = `[CO-LOCALIZED: selected ${s.path} from ${cands.length} candidates]`;
+      }
+    }
+  }
+
+  const resolvedList: FusionSeedResolved[] = pendingList.map(({ candidates: _cands, ...rest }) => rest);
+
   const validSeeds = resolvedList.filter(s => s.resolved && s.repoRelPath && !s.repoRelPath.startsWith(".."));
+  if (validSeeds.length > 0) {
+    await syncDirtyGraphTargetsIfNeeded({
+      canonRoot,
+      seedCanonicalPaths: validSeeds.map(s => s.canonicalPath!).filter(Boolean),
+      signal: params.signal,
+    });
+  }
   let native: Record<string, any> | undefined;
   if (validSeeds.length >= 2) {
     const payload = validSeeds.map(s => ({
@@ -568,6 +938,55 @@ export async function buildMultiQuerySubgraphFusion(params: {
     if (!s.resolved || disjointSet.has(s.id)) s.disjoint = true;
   }
 
+  // Hydrate exact symbol `startLine..endLine` from native graph `seedLocations` + AST
+  // `resolveStructuralBlocks` so seed islands land on the actual symbol header instead of L1..4 imports!
+  const seedLocations: Record<string, { startLine?: number; endLine?: number }> =
+    native?.seedLocations && typeof native.seedLocations === "object" ? native.seedLocations : {};
+  for (const s of resolvedList) {
+    const loc = seedLocations[s.id];
+    if (loc && typeof loc.startLine === "number" && loc.startLine >= 1) {
+      s.line = loc.startLine;
+      if (typeof loc.endLine === "number" && loc.endLine >= loc.startLine) {
+        s.endLine = loc.endLine;
+      }
+    }
+  }
+  await Promise.all(
+    resolvedList.map(async s => {
+      if (!s.resolved || !s.canonicalPath || !s.symbol) return;
+      if (s.line && s.line > 1 && s.endLine && s.endLine >= s.line) return;
+      const meta = readNormalizedSmallFile(s.canonicalPath);
+      if (!meta) return;
+      const structural = await resolveStructuralBlocks({
+        path: meta.canonicalPath,
+        text: meta.normalized,
+        timeoutMs: 400,
+        signal: params.signal,
+      }).catch(() => undefined);
+      if (structural && structural.blocks.length > 0) {
+        const matched = matchSymbolInBlocks(s.symbol, structural.blocks, meta.lines, meta.canonicalPath);
+        if (matched.matches.length > 0) {
+          const chosen = matched.matches[0]!;
+          s.line = chosen.block.start;
+          s.endLine = chosen.block.end;
+          return;
+        }
+      }
+      // Fallback for non-block symbols (e.g. local const/let state bindings) when line is still missing/1
+      if (!s.line || s.line <= 1) {
+        const leaf = s.symbol.includes(".") ? s.symbol.slice(s.symbol.lastIndexOf(".") + 1) : s.symbol;
+        const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const declRe = new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|const|let|var|def|fn|struct|trait|func)\\s+(?:\\[\\s*)?${escaped}\\b`);
+        for (let idx = 0; idx < meta.lines.length; idx++) {
+          if (declRe.test(meta.lines[idx]!)) {
+            s.line = idx + 1;
+            s.endLine = idx + 1;
+            break;
+          }
+        }
+      }
+    }),
+  );
   const bridges: FusionBridgeJunction[] = rawBridges.slice(0, 5).map(b => {
     const repoRel = String(b.path ?? "");
     const abs = resolve(canonRoot, repoRel);
@@ -587,18 +1006,32 @@ export async function buildMultiQuerySubgraphFusion(params: {
 
   // Collect deduplicated edit-ready `#HASH` islands (seeds + top 3 bridge junctions)
   const hitsByFile = new Map<string, { display: string; hits: TraceHit[] }>();
-  const addIslandHit = (canon: string, disp: string, line: number, tags: TraceHit["tags"], priority: number) => {
+  const addIslandHit = (
+    canon: string,
+    disp: string,
+    line: number,
+    tags: TraceHit["tags"],
+    priority: number,
+    contextBefore = 2,
+    contextAfter = 3,
+  ) => {
     let entry = hitsByFile.get(canon);
     if (!entry) {
       entry = { display: disp, hits: [] };
       hitsByFile.set(canon, entry);
     }
-    entry.hits.push({ line, tags, contextBefore: 2, contextAfter: 3, priority });
+    entry.hits.push({ line, tags, contextBefore, contextAfter, priority });
   };
 
   for (const s of resolvedList) {
     if (s.canonicalPath && s.path) {
-      addIslandHit(s.canonicalPath, s.path, s.line ?? 1, ["ENTRY"], 4);
+      const startLine = s.line ?? 1;
+      if (s.symbol) {
+        const span = s.endLine && s.endLine > startLine ? s.endLine - startLine : 6;
+        addIslandHit(s.canonicalPath, s.path, startLine, ["ENTRY"], 5, 1, Math.min(8, Math.max(4, span)));
+      } else {
+        addIslandHit(s.canonicalPath, s.path, startLine, ["ENTRY"], 4, 2, 4);
+      }
     }
   }
   for (const b of bridges.slice(0, 3)) {
@@ -650,10 +1083,14 @@ export async function buildMultiQuerySubgraphFusion(params: {
   ];
   for (const s of resolvedList) {
     const dj = s.disjoint ? " [DISJOINT]" : "";
+    const coloc = s.colocalized ? " [co-localized]" : "";
     if (s.resolved && s.path) {
-      const loc = s.symbol ? `${s.path}::${s.symbol}` : `${s.path}:${s.line ?? 1}`;
+      const lineTag = s.symbol && s.line && s.line > 1
+        ? ` (L${s.line}${s.endLine && s.endLine > s.line ? `..${s.endLine}` : ""})`
+        : "";
+      const loc = s.symbol ? `${s.path}::${s.symbol}${lineTag}` : `${s.path}:${s.line ?? 1}`;
       const h = s.canonicalPath && hashByCanon.get(s.canonicalPath) ? ` [#${hashByCanon.get(s.canonicalPath)}]` : "";
-      lines.push(`  - ${s.id} "${s.query}" → ${loc}${h}${dj}`);
+      lines.push(`  - ${s.id} "${s.query}" → ${loc}${h}${coloc}${dj}`);
     } else {
       lines.push(`  - ${s.id} "${s.query}" → unresolved [DISJOINT]`);
     }
@@ -762,6 +1199,13 @@ export async function buildConceptClusterReport(params: {
   const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
   const ledger = getSessionSeenLedger(params.sessionId);
   if (params.branchEntries) ledger.syncBranchCompressMarker(params.branchEntries);
+
+  const scopeDirAbs = params.scope ? resolve(params.cwd, expandTilde(params.scope)) : undefined;
+  await syncDirtyGraphTargetsIfNeeded({
+    canonRoot,
+    ...(scopeDirAbs && existsSync(scopeDirAbs) ? { targetDirAbs: scopeDirAbs } : { checkGitDirty: true }),
+    signal: params.signal,
+  });
 
   let native = await graphQueryWithPiNav<Record<string, any>>({
     root: canonRoot,

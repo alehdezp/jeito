@@ -5531,6 +5531,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         if (canUseBridge) {
           const rootId = typeof ctx.toolCallId === "string" && ctx.toolCallId ? ctx.toolCallId : id;
           let activeBridgedOwnedSignal: AbortSignal | undefined;
+          const bridgedLspCollector = createSubCallLspCollector();
           const execCtx = buildCodemodeExecContext(ctx, {
             cwdOverride,
             rootId,
@@ -5582,6 +5583,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 resolveBridgeOp: (op) => resolveBridgeHandler(getCodemodeBridge(), op),
                 sharedStore,
                 capabilityLedger,
+                lspCollector: bridgedLspCollector,
                 callKey: rootId,
                 getSelfJobId: () => findSelfJobId(session, ownedSignal),
                 onEmitImage: (blk) => { emittedImages.push(blk); },
@@ -5624,12 +5626,19 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               await bridgeHandle.close();
               bridgeHandle = undefined;
               flushNodeNbOut(cellId, nbOutPath);
+              const bridgedSubCallLsp = bridgedLspCollector.snapshot();
               const status = proc.cancelled ? "cancelled" : proc.exitCode === 0 ? "completed" : "failed";
               const cleanOutput = stripAnsiSgr(proc.output);
               const rawResult: any = {
                 content: [{ type: "text", text: cleanOutput }, ...emittedImages],
                 structuredContent: { output: cleanOutput, exitCode: proc.exitCode, status, interpreter: effectiveInterpreter },
-                details: { status, exitCode: proc.exitCode, interpreter: effectiveInterpreter, ...(clonedFrom ? { clonedFrom } : {}) },
+                details: {
+                  status,
+                  exitCode: proc.exitCode,
+                  interpreter: effectiveInterpreter,
+                  ...(clonedFrom ? { clonedFrom } : {}),
+                  ...(bridgedSubCallLsp ? { subCallLsp: bridgedSubCallLsp } : {}),
+                },
                 isError: proc.cancelled || proc.exitCode !== 0,
               };
               const capped = enforceCodemodeOutputCap(rawResult, evidenceStore);
