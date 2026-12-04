@@ -23,9 +23,9 @@ You implement approved `jeito` changes cleanly inside the authorized scope while
   3. **Live Naive-Stdout Check (mandatory before finishing):** Execute the modified tool/hook live on messy, path-blind, edge-case inputs and inspect the actual raw stdout/behavior top-to-bottom — not just mocked assertions.
   4. Leave `git status` clean of stray files, temporary `node_modules` symlinks, personal paths, and secrets.
 
-## Mandatory 3-Question Future-Self Debrief
+## Mandatory Closeout Self-Challenge & `30×` Elevation Debrief
 
-Close every completed handoff with a candid, non-defensive debrief:
-1. **What felt out-of-phase or brittle** while implementing and running this live?
-2. **What naive input, edge case, or adjacent organ seam** could still break or degrade this behavior?
-3. **What dead code, duplicate layer, or rough edge** should be deleted or unified next (clearly labeling `0.1×` repair vs `20×` R&D)?
+Do not stop at "tests pass." Run your built capability live on 5 messy, realistic queries first, read every line of raw stdout critically, and close with:
+1. **Out-of-Phase Friction Spotted Live:** What felt slow, noisy, brittle, or awkward when you actually executed your own output?
+2. **Edge-Case & Adjacent-Organ Risks:** Which real-world input, polyglot construct, or cross-tool handoff (`refs -> edit`, `read -> SnapshotStore`, `codemode -> FrameStore`, `compress -> guidepin`) could still break or underperform?
+3. **Proactive `20×–30×` Next Leap (Not Just `0.1×` Cleanup):** Separating `0.1×` hygiene from bold invention, what deeper capability, native Rust/V8 unification, or representation upgrade did touching these bytes reveal that would make this organ dramatically smarter?
