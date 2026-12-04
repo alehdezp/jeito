@@ -12,6 +12,8 @@ import {
   MAX_REMINDER_TOKENS,
   REFRESH_ENTRY_TYPE,
   START_OFFSET,
+  STRATEGIC_IGNITION_ENTRY_TYPE,
+  STRATEGIC_IGNITION_REMINDER,
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
   activeEntryStart,
@@ -19,6 +21,7 @@ import {
   collectSessionMetrics,
   createDuplicateSpinTracker,
   createTwoStrikeTracker,
+  detectStrategicIgnition,
   estimateStringTokens,
   extractEditedPaths,
   isBashFailure,
@@ -187,6 +190,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     PARENT_FRAMES_MOUNTED_ENTRY_TYPE,
     PLAYBOOK_SURFACED_ENTRY_TYPE,
     STRATEGY_CUSTOM_TYPE,
+    STRATEGIC_IGNITION_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
@@ -204,6 +208,39 @@ test("ordinary turns below 120K emit zero per-turn banner by default (kills bann
     const result = await before({ prompt: "fix typo on line 12", systemPrompt: "fixed" }, ctx);
     assert.equal(result, undefined);
     assert.equal(appended.length, 0);
+  });
+});
+
+test("v87 situational strategic ignition fires on open-ended stack/architecture/symptom-patch/pushback prompts and stays 100% silent on narrow mechanical fixes", async () => {
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, appended, ctx } = setupHarness(5_000);
+    const before = handlers.get("before_agent_start")!;
+
+    // 100% silent on narrow mechanical / typo / 1-line bugfixes
+    for (const trivial of [
+      "fix typo on line 12",
+      "Fix the off-by-one bug in src/pagination.ts line 42 where slice drops the last item.",
+      "Rename fetchUser to loadUser in src/users.ts",
+      "Run npm test and tell me what fails",
+    ]) {
+      assert.equal(detectStrategicIgnition(trivial), undefined, `must stay silent on: ${trivial}`);
+      assert.equal(await before({ prompt: trivial, systemPrompt: "fixed" }, ctx), undefined);
+    }
+    assert.equal(appended.length, 0);
+
+    // Fires cleanly on flawed stack sketch, symptom-patch polling hack, and mid-session pushback
+    const stackPrompt = "I'm a solo founder building an MVP B2B scheduling SaaS. I'm planning Kubernetes + 5 microservices + Kafka + GraphQL federation — how should we build it?";
+    const r1 = await before({ prompt: stackPrompt, systemPrompt: "fixed" }, ctx);
+    assert.ok(r1, "expected strategic ignition on stack sketch");
+    assert.equal(r1.message.customType, STRATEGIC_IGNITION_ENTRY_TYPE);
+    assert.equal(r1.message.content, STRATEGIC_IGNITION_REMINDER);
+    assert.ok(STRATEGIC_IGNITION_REMINDER.split("\n").length <= 4, "must stay <=4 lines");
+
+    const pollPrompt = "State looks stale after saving. Please add a setInterval(fetchState, 1000) polling hack to refresh it.";
+    assert.equal(detectStrategicIgnition(pollPrompt)?.kind, "strategic_design");
+
+    const pivotPrompt = "What if we just wrap the SQLite calls in a Redis cache instead of fixing the query?";
+    assert.equal(detectStrategicIgnition(pivotPrompt)?.kind, "direction_pushback");
   });
 });
 

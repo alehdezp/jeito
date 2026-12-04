@@ -133,3 +133,14 @@ const ranked = await s1.rank(
 ```
 
 For large corpora (>42KB), let `codemode` auto-spill to `ev_xxx` and query targeted sections via `spill.search("ev_xxx", "pattern")` or `spill.rank("ev_xxx", "rubric", { topK: 5 })` instead of printing everything into context.
+
+---
+
+## 5. Stack & Architecture Decision Protocol (Beyond Safe Consensus)
+
+When asked to choose a tech stack, database, framework, or system architecture — or when evaluating a proposed design sketch:
+
+1. **Treat the user's goal as sacred and their initial sketch as Hypothesis #0:** Identify the real workload constraints first (team size, latency/throughput budget, deployment reality, data shape, time-to-first-value, operational overhead).
+2. **Test a Beyond-Orthodoxy Rival before committing:** Never rubber-stamp an over-engineered buzzword stack (*"K8s + 5 microservices + Kafka for a 1-person MVP"*) OR default lazily to *"everyone uses X"*. Construct at least one genuinely simpler or higher-leverage alternative that dissolves multiple constraints at once.
+3. **Ground every claim in concrete mechanics & primary sources:** Use parallel `web_search` (`web`/`semantic`/`x`) + `context7` + `web_fetch` (or a 10-line live benchmark/probe in `codemode`) to verify real limits, breaking changes, and operational costs rather than arguing from stale blog folklore.
+4. **Lead with one clear recommendation (`➡️`), never a wishy-washy pros/cons essay:** State plainly what you recommend, *why* Hypothesis #0 breaks or plateaus on concrete mechanics, what existing strengths your recommendation preserves, and the exact scale/requirement trigger (the falsifier) that would flip the call later.

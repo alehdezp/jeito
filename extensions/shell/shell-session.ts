@@ -1205,7 +1205,11 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
         const authorityBridge = (globalThis as any)[Symbol.for("pi.agent.jeito.snapshotAuthority.v1")];
         if (typeof authorityBridge?.extractAndRecordFailureContext === "function") {
           try {
-            const extracted = authorityBridge.extractAndRecordFailureContext(preview.output, ctx?.cwd ?? process.cwd());
+            const extracted = authorityBridge.extractAndRecordFailureContext(
+              preview.output,
+              job.cwd || ctx?.cwd || process.cwd(),
+              { sessionId: typeof ctx?.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : undefined },
+            );
             if (extracted && Array.isArray(extracted.failureContext) && extracted.failureContext.length > 0) {
               failureContextSuffix = `\n\n${extracted.text}`;
               failureSeen = extracted.seen;

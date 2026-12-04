@@ -155,3 +155,37 @@ Work directly on contained tasks when `prompt + git diff` suffices. On hard, mul
   const turns  = await sessions.turns(recent.sessions[0].path, { includeThinking: true, limit: 20 });
   const why    = await intent.why("src/tools/edit.ts::execute");
   ```
+
+---
+
+## 7. Turning Repeated V8 Logic Into 1-Line Session Functions
+
+Whenever you run a `>=15`-line inspection, query, or check in `codemode` and realize you will run it again with a different file, query, or ID — bind a parameterized function on the live V8 heap once instead of rewriting 30 lines every turn:
+
+```ts
+// Cell 1: define a clear, reusable helper on the live V8 heap
+const inspectRoute = async (routePath: string) => {
+  const [sym, nb] = await all([read(routePath), refs(routePath)]);
+  return { hash: sym.hash, callers: nb.callers?.items?.length ?? 0, docs: nb.docs?.items?.length ?? 0 };
+};
+// Or `export async function inspectRoute(...)` to also expose it via tools({ request: "lib:inspectRoute" })
+return await inspectRoute("src/routes/billing.ts");
+```
+
+```ts
+// Cell 2+: 1-line follow-ups with zero boilerplate
+return await all(["src/routes/auth.ts", "src/routes/webhooks.ts"].map(inspectRoute));
+```
+
+**Quality rule:** Prioritize clarity and correctness first — bind a helper when it makes your reasoning cleaner and eliminates real duplication, and never compress code into cryptic one-liners if readability or safety drops.
+
+---
+
+## 8. Logical Sparring Pair Pattern (Major Architecture, Stack & Research Calls)
+
+On high-stakes design, stack-selection, or deep research decisions where conventional consensus could silently trap you at a `1×` ceiling, pair two persistent teammates around the user's sacred goal:
+
+1. **Advocate / Builder:** Protects working constraints, checks concrete implementation feasibility, and designs the maintainable production build.
+2. **Zoom-Out First-Principles Challenger:** Treats the initial sketch as **Hypothesis #0**, proves from concrete mechanics where it breaks or plateaus, and tests at least one non-obvious rival that dissolves multiple constraints at once (never random contrarianism for novelty's sake).
+
+Run 2–4 short turns of direct byte-backed cross-examination, reject polite concessions, and report one clear `➡️` recommendation with the exact falsifier that would flip it.

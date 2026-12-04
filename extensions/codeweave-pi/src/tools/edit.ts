@@ -26,6 +26,7 @@ import { findAffectedTests, formatAffectedTestsHint, type AffectedTestTarget } f
 import { commitShadowEdit, simulateShadowEdit } from "../core/shadow-workspace.ts";
 import { evaluateDiffAttackSurfaceReceipt, type AttackSurfaceFileInput } from "../core/seam-digest.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
+import { getSessionSeenLedger } from "../core/session-seen-ledger.ts";
 
 const EDIT_VERIFY_TIMEOUT_MS = 90_000;
 const EDIT_VERIFY_MAX_BYTES = 256 * 1024;
@@ -114,6 +115,7 @@ function extractFailureCandidates(output: string): Array<{ rawPath: string; line
 export function extractAndRecordFailureContext(
   output: string,
   cwd: string,
+  options?: { sessionId?: string },
 ): { text: string; seen: FailureContextSeenRecord[]; failureContext: FailureContextEntry[] } | undefined {
   if (typeof output !== "string" || !output.trim()) return undefined;
   let realCwd: string;
@@ -121,6 +123,7 @@ export function extractAndRecordFailureContext(
   const candidates = extractFailureCandidates(output);
   if (candidates.length === 0) return undefined;
 
+  const seenLedger = options?.sessionId ? getSessionSeenLedger(options.sessionId) : undefined;
   const seenCanonical = new Set<string>();
   const seenRecords: FailureContextSeenRecord[] = [];
   const failureContext: FailureContextEntry[] = [];
@@ -147,11 +150,24 @@ export function extractAndRecordFailureContext(
     try { buf = readFileSync(realFile); } catch { continue; }
     if (isBinaryBuffer(buf)) continue;
     const rawText = buf.toString("utf8");
-    const { lines } = splitLogicalLines(normalizeToLF(rawText));
+    const normalized = normalizeToLF(rawText);
+    const { lines } = splitLogicalLines(normalized);
     if (lines.length === 0) continue;
     const targetLine = Math.max(1, Math.min(lines.length, cand.line));
     const from = Math.max(1, targetLine - FAILURE_CONTEXT_RADIUS);
     const to = Math.min(lines.length, targetLine + FAILURE_CONTEXT_RADIUS);
+    if (seenLedger) {
+      const seenCheck = seenLedger.checkNeighbor({
+        canonicalPath,
+        digest: computeDigest(normalized),
+        start: from,
+        end: to,
+      });
+      if (seenCheck.elide) {
+        seenCanonical.add(canonicalPath);
+        continue;
+      }
+    }
     const lineNumbers: number[] = [];
     const excerptRows: string[] = [];
     for (let n = from; n <= to; n++) {
@@ -592,7 +608,7 @@ export function registerEditTool(
             const boundedOut = boundVerifyOutput(verifyResult.output, verifyResult.ok);
             replyText = `${replyText}\n\nVerify (auto → \`${affected.command}\`): ${statusTag}${boundedOut ? `\n${boundedOut}` : ""}`;
             if (!verifyResult.ok && verifyResult.output) {
-              verifyFailureBridge = extractAndRecordFailureContext(verifyResult.output, appliedCwd);
+              verifyFailureBridge = extractAndRecordFailureContext(verifyResult.output, appliedCwd, { sessionId });
               if (verifyFailureBridge) {
                 replyText = `${replyText}\n\n${verifyFailureBridge.text}`;
               }
@@ -609,7 +625,7 @@ export function registerEditTool(
           // Committed [path#NEW_HASH] + ±6L window + exported caller ripple ALWAYS appear first!
           replyText = `${replyText}\n\nVerify (\`${verifyCmd}\`): ${statusTag}${boundedOut ? `\n${boundedOut}` : ""}`;
           if (!verifyResult.ok && verifyResult.output) {
-            verifyFailureBridge = extractAndRecordFailureContext(verifyResult.output, appliedCwd);
+            verifyFailureBridge = extractAndRecordFailureContext(verifyResult.output, appliedCwd, { sessionId });
             if (verifyFailureBridge) {
               replyText = `${replyText}\n\n${verifyFailureBridge.text}`;
             }

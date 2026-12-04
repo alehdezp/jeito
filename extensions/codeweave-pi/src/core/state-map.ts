@@ -132,6 +132,23 @@ function hasRealIoOrPathOp(combined: string, outsideStrings: string): boolean {
   return false;
 }
 
+/**
+ * Single structural owner for detecting whether a code line performs a shared
+ * DB, file, or browser-storage write (used by `unread-dependents.ts` Net 1).
+ */
+export function hasStateWriteSignal(rawLine: string, ext = ".ts"): boolean {
+  const stripped = stripCommentsPreserveLines(String(rawLine ?? ""), ext);
+  if (!stripped.trim() || PURE_IMPORT_OR_TYPE_RE.test(stripped)) return false;
+  const outside = blankQuotedStrings(stripped);
+  if (FILE_WRITE_RE.test(outside) || STORAGE_WRITE_RE.test(outside) || OPEN_WRITE_MODE_RE.test(stripped)) {
+    return true;
+  }
+  if (SQL_WRITE_RE.test(stripped) && (SQL_CALLER_RE.test(outside) || DB_OP_RE.test(outside))) {
+    return true;
+  }
+  return false;
+}
+
 function hasRealReadOp(combined: string, outsideStrings: string, isPathOrLiteral = false): boolean {
   if (
     FILE_READ_OR_LOCK_RE.test(outsideStrings)

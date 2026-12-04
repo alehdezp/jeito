@@ -708,14 +708,14 @@ export class SignalRingBuffer {
         }
       }
 
-      // Compute 3-gram Jaccard vs recent script history for >=20L scripts
+      // Compute 3-gram Jaccard vs recent script history for >=15L codemode cells
       this.lastScriptTool = "codemode";
       this.lastScriptLines = codeLines;
       this.lastScriptUsedPatchOrId = usedPatchOrId;
       this.lastToolTargetPath = cellId;
       this.lastToolTargetHash = shortHash(code.slice(0, 512));
 
-      if (codeLines >= 20) {
+      if (codeLines >= 15) {
         if (usedPatchOrId) {
           this.lastScriptMaxJaccard = 0;
           this.lastScriptMatchedCell = "";

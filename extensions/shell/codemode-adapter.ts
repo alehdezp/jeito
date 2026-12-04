@@ -4781,7 +4781,7 @@ function enrichCodemodeFailure(
   result: any,
   lineOffset = 0,
   existingCellId?: string,
-  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string } = {},
+  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string; sessionId?: string } = {},
 ): any {
   if (typeof executedCode !== "string" || !Array.isArray(result?.content)) return result;
   let cellId = existingCellId;
@@ -4833,7 +4833,25 @@ function enrichCodemodeFailure(
   if (wantsPlaywrightHint) hints.push(PLAYWRIGHT_TIMEOUT_HINT);
   const hintPrefix = hints.length > 0 ? `\n\n${hints.join("\n")}` : "";
   const lineCountPart = `${String(executedCode).split(/\r?\n/).length}L`;
-  const footer = `${hintPrefix}\n\n${buildFailureFooter(cellId, executedCode, errorText)}\n[${cellId}#${cellHash} · ${lineCountPart} · frame: ${frameId}]`;
+  let failureContextBlock = "";
+  const authorityBridge = (globalThis as any)[Symbol.for("pi.agent.jeito.snapshotAuthority.v1")];
+  if (typeof authorityBridge?.extractAndRecordFailureContext === "function" && !errorText.includes("[failure-context]")) {
+    try {
+      const extracted = authorityBridge.extractAndRecordFailureContext(
+        errorText,
+        options.cwd ?? process.cwd(),
+        { sessionId: options.sessionId },
+      );
+      if (extracted && Array.isArray(extracted.failureContext) && extracted.failureContext.length > 0) {
+        failureContextBlock = `\n\n${extracted.text}`;
+        result.details.failureContext = extracted.failureContext;
+        if (Array.isArray(extracted.seen) && extracted.seen.length > 0) {
+          result.details.seen = extracted.seen;
+        }
+      }
+    } catch {}
+  }
+  const footer = `${hintPrefix}${failureContextBlock}\n\n${buildFailureFooter(cellId, executedCode, errorText)}\n[${cellId}#${cellHash} · ${lineCountPart} · frame: ${frameId}]`;
   result.content = [...adjustedContent, { type: "text", text: footer }];
   if (options.evidenceStore) {
     try {
@@ -4957,6 +4975,74 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   let lastCellStore: CodemodeCellStore | undefined;
   let ownReplClient: V8ReplClient | undefined;
   const announcedWsLibsCwds = new Set<string>();
+  const safeSessionId = (c: any): string | undefined => {
+    try {
+      return typeof c?.sessionManager?.getSessionId === "function" ? c.sessionManager.getSessionId() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const recentCellGramsBySession = new Map<string, Array<{ id: string; grams: Set<string> }>>();
+  const extractCode3Grams = (code: string): Set<string> => {
+    const cleaned = String(code ?? "")
+      .replace(/\/\/.*$/gm, "")
+      .replace(/^\s*#.*$/gm, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const tokens = cleaned.split(/[^A-Za-z0-9_]+/).filter(Boolean);
+    const grams = new Set<string>();
+    for (let i = 0; i + 2 < tokens.length; i += 1) {
+      grams.add(`${tokens[i]} ${tokens[i + 1]} ${tokens[i + 2]}`);
+    }
+    return grams;
+  };
+  const jaccard3Grams = (a: ReadonlySet<string>, b: ReadonlySet<string>): number => {
+    if (a.size === 0 || b.size === 0) return 0;
+    let inter = 0;
+    const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+    for (const g of small) if (large.has(g)) inter += 1;
+    const union = a.size + b.size - inter;
+    return union > 0 ? inter / union : 0;
+  };
+  const maybeReusableHelperHint = (
+    sessKey: string,
+    code: unknown,
+    cellId: string | undefined,
+    wasPatchedCell: boolean,
+    isReplayId: boolean,
+  ): string | undefined => {
+    if (wasPatchedCell || isReplayId || typeof code !== "string" || !cellId) return undefined;
+    const lines = code.split(/\r?\n/).length;
+    if (lines < 15) return undefined;
+    const grams = extractCode3Grams(code);
+    if (grams.size < 6) return undefined;
+    let list = recentCellGramsBySession.get(sessKey);
+    if (!list) {
+      list = [];
+      if (recentCellGramsBySession.size >= 32) {
+        const oldest = recentCellGramsBySession.keys().next().value;
+        if (oldest !== undefined) recentCellGramsBySession.delete(oldest);
+      }
+      recentCellGramsBySession.set(sessKey, list);
+    }
+    let bestSim = 0;
+    let bestId = "";
+    for (const prev of list) {
+      if (prev.id === cellId) continue;
+      const sim = jaccard3Grams(grams, prev.grams);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestId = prev.id;
+      }
+    }
+    list.push({ id: cellId, grams });
+    if (list.length > 8) list.shift();
+    if (bestSim >= 0.75 && bestId) {
+      const pct = Math.round(bestSim * 100);
+      return `[Helper tip: ${pct}% similar to ${bestId} — bind a parameterized function like \`const runCheck = async (x) => ...\` on the live V8 heap so follow-ups take 1 line (prioritize clarity & quality first; never shrink code if quality drops).]`;
+    }
+    return undefined;
+  };
   let lastExcludedFromLoadout: string[] = [];
   const extractToolNameList = (raw: unknown): string[] => {
     if (!Array.isArray(raw)) return [];
@@ -5856,7 +5942,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             cellStore,
             evidenceStore,
             interpreter: "v8",
-            cwd: cwdOverride,
+            cwd: resolvedEffectiveCwd,
+            sessionId: safeSessionId(ctx),
           });
         }
         if (cellId) cellStore.markOutcome(cellId, true);
@@ -5877,6 +5964,14 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               }
             }
           } catch {}
+        }
+        const helperSessKey = safeSessionId(ctx) || fallbackSessionKey;
+        const helperHint = maybeReusableHelperHint(helperSessKey, userCode, cellId, wasPatched, Boolean(existingCellId));
+        if (helperHint) {
+          wsExtra.push(helperHint);
+          if (formatted.details && typeof formatted.details === "object") {
+            formatted.details.reusableHelperHint = helperHint;
+          }
         }
         return attachCellMetadata(formatted, cellId, wasPatched, evidenceStore, userCode, wsExtra);
       }
@@ -6066,7 +6161,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               };
               const capped = enforceCodemodeOutputCap(rawResult, evidenceStore);
               attachCapabilityMetadata(capped, capabilityLedger, rootId);
-              if (capped.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: cwdOverride });
+              if (capped.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: effectiveCwd, sessionId: safeSessionId(ctx) });
               if (cellId) cellStore.markOutcome(cellId, true);
               if (effectiveInterpreter === "python3" || !scriptContent.includes("__jeitoTopReturn")) {
                 const parsedOut = tryParseJsonReturnValue(cleanOutput);
@@ -6074,7 +6169,12 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               }
               const savedHelpers = persistExportedHelpers();
               applyPostRunMetadata(capped, cellId, savedHelpers);
-              return attachCellMetadata(capped, cellId, wasPatched, evidenceStore, userCode);
+              const helperSessKey = safeSessionId(ctx) || fallbackSessionKey;
+              const helperHint = maybeReusableHelperHint(helperSessKey, userCode, cellId, wasPatched, Boolean(existingCellId));
+              if (helperHint && capped?.details && typeof capped.details === "object") {
+                capped.details.reusableHelperHint = helperHint;
+              }
+              return attachCellMetadata(capped, cellId, wasPatched, evidenceStore, userCode, helperHint ? [helperHint] : undefined);
             } catch (error) {
               flushNodeNbOut(cellId, nbOutPath);
               capabilityLedger.clearCall(rootId);
@@ -6165,7 +6265,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           return attachCellMetadata(result, cellId, false);
         }
         const capped = enforceCodemodeOutputCap(result, evidenceStore);
-        if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: cwdOverride });
+        if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: effectiveCwd, sessionId: safeSessionId(ctx) });
         if (cellId) cellStore.markOutcome(cellId, true);
         if (effectiveInterpreter === "python3" || !scriptContent.includes("__jeitoTopReturn")) {
           const textOut = Array.isArray(capped?.content)
@@ -6179,7 +6279,12 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         }
         const savedHelpers = persistExportedHelpers();
         applyPostRunMetadata(capped, cellId, savedHelpers);
-        return attachCellMetadata(capped, cellId, wasPatched, evidenceStore, userCode);
+        const helperSessKey = safeSessionId(ctx) || fallbackSessionKey;
+        const helperHint = maybeReusableHelperHint(helperSessKey, userCode, cellId, wasPatched, Boolean(existingCellId));
+        if (helperHint && capped?.details && typeof capped.details === "object") {
+          capped.details.reusableHelperHint = helperHint;
+        }
+        return attachCellMetadata(capped, cellId, wasPatched, evidenceStore, userCode, helperHint ? [helperHint] : undefined);
       }
       if (typeof ctx?.retainToolCalls !== "function") throw new Error("Codemode continuation requires the public retained-tool-call context API; the installed SDK must not activate this adapter");
       if (typeof ctx.toolCallId !== "string" || !ctx.toolCallId) throw new Error("Codemode continuation requires the SDK context's actual toolCallId; a gateway execution label is not caller identity");
@@ -6245,7 +6350,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             if (!capped.details || typeof capped.details !== "object") capped.details = {};
             capped.details.subCallLsp = qjsSubCallLsp;
           }
-          if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, preparedQuickJs.lineOffset, cellId, { isQuickJs: true, cellStore, evidenceStore, interpreter: "quickjs", cwd: cwdOverride });
+          if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, preparedQuickJs.lineOffset, cellId, { isQuickJs: true, cellStore, evidenceStore, interpreter: "quickjs", cwd: resolvedEffectiveCwd, sessionId: safeSessionId(ctx) });
           if (cellId) cellStore.markOutcome(cellId, true);
           if (runState && !runState.hasCaptured) {
             const fallbackVal = extractQuickJsFallbackJsonReturn(capped);
@@ -6256,7 +6361,12 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           }
           const savedHelpers = persistExportedHelpers();
           applyPostRunMetadata(capped, cellId, savedHelpers);
-          return attachCellMetadata(capped, cellId, wasPatched, evidenceStore, userCode);
+          const helperSessKey = safeSessionId(ctx) || fallbackSessionKey;
+          const helperHint = maybeReusableHelperHint(helperSessKey, userCode, cellId, wasPatched, Boolean(existingCellId));
+          if (helperHint && capped?.details && typeof capped.details === "object") {
+            capped.details.reusableHelperHint = helperHint;
+          }
+          return attachCellMetadata(capped, cellId, wasPatched, evidenceStore, userCode, helperHint ? [helperHint] : undefined);
         } finally {
           if (runState?.flushedNbVars && Object.keys(runState.flushedNbVars).length > 0) {
             sharedStore.recordNotebookCell({

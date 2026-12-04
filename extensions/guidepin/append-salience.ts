@@ -6,6 +6,8 @@ import { basename, dirname, join, resolve } from "node:path";
 export const REFRESH_ENTRY_TYPE = "append-salience-refresh";
 export const INVERT_ENTRY_TYPE = "harness-2-strike-invert";
 export const DUPLICATE_SPIN_ENTRY_TYPE = "harness-duplicate-spin";
+export const STRATEGIC_IGNITION_ENTRY_TYPE = "harness-strategic-ignition";
+export const STRATEGIC_IGNITION_MARKER = "[Zoom-Out Check]";
 export const TOKEN_INTERVAL = 120_000;
 export const START_OFFSET = 120_000;
 export const MAX_REMINDER_TOKENS = 1200;
@@ -21,6 +23,49 @@ export const TWO_STRIKE_INVERT_REMINDER =
 
 export const DUPLICATE_SPIN_REMINDER =
   "[duplicate-spin-guard] Three consecutive identical tool calls returned identical output with zero new evidence. Stop repeating the same call — inspect what already returned, change arguments or strategy, or switch approaches.";
+
+export const STRATEGIC_IGNITION_REMINDER = [
+  "[Zoom-Out Check] Goal is sacred; the initial sketch is Hypothesis #0, not a ceiling.",
+  "Don't default to safe textbook consensus or passive pros/cons tables — preserve what works, challenge real flaws from concrete mechanics, and test a genuinely simpler, stronger path before committing.",
+  "Lead with your clearest recommendation and why; put quality and maintainability first.",
+].join("\n");
+
+const NARROW_MECHANICAL_PROMPT_RE =
+  /\b(?:fix\s+(?:the\s+|a\s+|this\s+)?(?:typo|off-by-one|syntax\s+error|import|lint|indent(?:ation)?|spacing|spelling|1-line|one-line|bug\s+in\s+\S+)|rename\s+\S+\s+to\s+\S+|remove\s+unused\s+\S+|add\s+(?:missing\s+)?import|bump\s+version|update\s+line\s+\d+|change\s+\S+\s+to\s+\S+\s+in\s+\S+)\b/i;
+
+const STRATEGIC_DESIGN_PROMPT_RE =
+  /\b(?:tech\s+stack|stack\s+(?:choice|selection|proposal|for)|microservices?|kubernetes|k8s|kafka|graphql\s+federation|system\s+architecture|architect(?:ure|ing)?\s+(?:a|an|the|our|for)|design\s+(?:a|an|the|our)\s+(?:new\s+)?(?:system|service|platform|pipeline|architecture|schema|api|mvp|saas|app)|build(?:ing)?\s+(?:a|an|our)\s+(?:mvp|saas|platform|new\s+(?:service|system|app|product))|from\s+scratch|greenfield|migrate\s+(?:to|from)|rewrite\s+(?:in|with|to)|choose\s+(?:between|a\s+(?:stack|database|framework|queue|broker|architecture))|which\s+(?:stack|database|framework|architecture|approach)\s+should|how\s+should\s+(?:i|we)\s+(?:architect|design|structure|build|approach|choose|scale)|what(?:'s|\s+is)\s+the\s+best\s+(?:architecture|stack|way\s+to\s+(?:design|build|architect|structure))|deep\s+research|compare\s+(?:options|approaches|architectures|stacks|frameworks)|trade-?offs?\s+between|roadmap|rfc|proposal\s+for|setInterval|polling\s+(?:loop|hack|every)|add\s+(?:a\s+)?(?:polling|cron|workaround|hack|band-?aid|retry\s+loop)\s+(?:to|for)|poll\s+(?:every|the\s+state|for\s+changes))\b/i;
+
+const DIRECTION_PUSHBACK_PROMPT_RE =
+  /\b(?:what\s+if\s+we\s+(?:just|instead|switch|add\s+a)|let'?s\s+(?:rethink|pivot|switch\s+to|instead\s+(?:use|build|add)|just\s+(?:poll|wrap|bolt|add\s+a|use))|should\s+we\s+(?:switch\s+to|rewrite|abandon|split\s+into|move\s+to)|instead\s+of\s+[^\n.]{3,60}\s+let'?s)\b/i;
+
+export interface StrategicIgnitionMatch {
+  kind: "strategic_design" | "direction_pushback";
+  cue: string;
+}
+
+export function isStrategicIgnitionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.JEITO_STRATEGIC_IGNITION !== "0";
+}
+
+/**
+ * Detect open-ended strategic / stack-selection / architecture / research / multi-step design
+ * prompts and mid-session direction/sketch pushback, while staying 100% silent on narrow
+ * mechanical, typo, or 1-line surgical fixes.
+ */
+export function detectStrategicIgnition(prompt: string): StrategicIgnitionMatch | undefined {
+  const text = String(prompt ?? "").trim();
+  if (text.length < 24 || text.includes(STRATEGIC_IGNITION_MARKER)) return undefined;
+  const hasStrategic = STRATEGIC_DESIGN_PROMPT_RE.test(text);
+  const hasPushback = DIRECTION_PUSHBACK_PROMPT_RE.test(text);
+  if (!hasStrategic && !hasPushback) return undefined;
+  // If it's strictly a narrow typo/1-line mechanical edit without strategic/workaround cues, stay silent.
+  if (NARROW_MECHANICAL_PROMPT_RE.test(text) && !hasStrategic) return undefined;
+  return {
+    kind: hasStrategic ? "strategic_design" : "direction_pushback",
+    cue: STRATEGIC_IGNITION_REMINDER,
+  };
+}
 
 // Periodic 120K checkpoint is strictly opt-in via JEITO_PERIODIC_REFRESH=1.
 const PERIODIC_REMINDER = `<append-salience-refresh>

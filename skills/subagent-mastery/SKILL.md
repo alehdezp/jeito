@@ -24,6 +24,15 @@ Establish only the roles the undertaking genuinely requires (typically 1–2):
 2. **`zone-<area>`** — Cohesive subsystem owner (e.g., `zone-shell`, `zone-storage`, `zone-websift-release`). Owns one strict, disjoint file/directory boundary across iterations and checkpoints so context compounds instead of resetting.
 3. **`research-lead`** — Owns external specifications, versioned library docs, live web/X retrieval, and URL-provenance verification across turns.
 
+### The Logical Sparring Pair (Major Architecture, Stack & Research Calls)
+
+On high-stakes architecture, tech-stack selection, deep research, or product-direction calls where safe textbook consensus can silently lock in a `1×` ceiling, pair two persistent teammates around the user's sacred goal (treating the initial sketch as **Hypothesis #0**):
+
+1. **Advocate / Builder (`zone-<area>` or lead implementer):** Owns concrete feasibility, preserving what already works, and turning the winning path into maintainable production craft.
+2. **Zoom-Out First-Principles Challenger (`challenger`):** Tests Hypothesis #0 from concrete mechanics and pitches at least one non-obvious rival that dissolves multiple constraints at once — **never** contrarian for novelty's sake: every pushback must preserve working invariants, prove where Hypothesis #0 breaks or plateaus, and show why the alternative achieves a stronger result for the user's real goal.
+
+Run 2–4 short direct turns between them (zero flattery, zero passive pros/cons essays), then lead your recommendation with `➡️`, the concrete *why*, and the falsifier that would flip the decision.
+
 ## 2. Host Adapters (Match the Loaded Runtime)
 
 Inspect the active session's registered tools before calling any delegation API. Never assume tool names from another host or spawn raw nested `pi` CLI processes to fake missing delegation tools.

@@ -1822,7 +1822,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
         ) {
           const outputText = content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).filter(Boolean).join("\n");
           const profile = resolveProjectProfile(cwd);
-          const hydrated = hydrateBashStackTrace(outputText, cwd, root, profile);
+          const hydrated = hydrateBashStackTrace(outputText, cwd, root, profile, resolveSeenSessionId(ctx));
           if (hydrated.annotations.length > 0) {
             hints.push(`Stack trace hydrated (edit-ready):\n${hydrated.annotations.join("\n\n")}`);
             seenRecords.push(...hydrated.seen);

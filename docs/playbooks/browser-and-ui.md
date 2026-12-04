@@ -146,3 +146,35 @@ const cmp = await visual.compare({
 - **Never dump 90KB of raw `document.body.innerHTML`** — use `page.audit()`, `ego.snapshot()`, or targeted `page.styles()` / `querySelector` excerpts.
 - **Never leak auth cookies, bearer tokens, session URLs, or verification links** into tool output, console logs, or committed files.
 - **When raw Node Playwright / Vitest Browser IS appropriate:** strictly inside isolated automated test suites (`*.spec.ts`) that must run headless in CI without a local browser profile. Never spin up ad-hoc stateless Node Playwright scripts from `bash` to inspect a running local dev server or logged-in app when `ego.*` is available.
+
+---
+
+## 6. Multi-Tab Browser + JSON Leaf-Diff Ops (Zero Boilerplate)
+
+When a workflow spans two live web apps (for example inbox + calendar, or app + admin dashboard) while reading and updating local structured JSON state:
+
+```ts
+// 1. Open isolated named tabs (each owns its own page & @eN refs; no reload if already on URL)
+const inbox = ego.tab("inbox");
+const app   = ego.tab("app");
+await all([
+  inbox.goto("https://mail.example/inbox"),
+  app.goto("http://127.0.0.1:4173/dashboard"),
+]);
+
+// 2. Query only the matching rows from a large JSON/JSONL ledger (zero full-file slurp)
+const pending = await read("data/tasks.json::rows[status~pending]{id,title,owner}");
+
+// 3. Act inside each tab cleanly without cross-tab ref bleed
+const snap = await app.snapshot();
+await app.clickText("Sync");
+const visibleCount = await app.eval(() => document.querySelectorAll(".task-row").length);
+
+// 4. Mutate local JSON atomically with leaf-diff summary + SnapshotStore #HASH (zero 80L REPLACE MATCH diffs!)
+const updated = await fs.updateJson("data/tasks.json", (doc) => {
+  doc.meta.lastSyncedAt = new Date().toISOString();
+  doc.meta.visibleCount = visibleCount;
+});
+// -> preserves formatting & untouched secrets; returns exact leaf `changes`
+return { pendingCount: pending.rows?.length ?? 0, visibleCount, changes: updated.changes };
+```

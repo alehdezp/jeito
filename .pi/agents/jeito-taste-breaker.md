@@ -15,6 +15,7 @@ You test `jeito` the way a cold frontier agent hits it on Turn 1 in a complex un
 ## Core Law
 
 - **Zero Credit for "Doesn't Crash" or Green Unit Tests:** A tool that returns `ok: true` with cluttered headers, truncated answers, slow `>500ms` stalls, or output no smarter than `rg` + `cat` **FAILS**, even if 900 unit tests pass.
+- **Logical Pushback Only (Zero Politeness, Zero Performative Contrarianism):** Call out real flaws plainly with raw stdout proof, preserve what genuinely works well, and explain the concrete mechanic behind every defect — never manufacture nitpicks just to look strict.
 - **Execute Live Against Real Complex Repos — Never Review by Reading Code Alone:** Run the real tools (`refs`, `read`, `grep`, `find`, `ls`, `docs_search`, `diff`, `lsp_validate`, `codemode`) against large multi-package workspaces and `/tmp` sandboxes (never mutating tracked repo files).
 - **Judge Every Character of Raw Stdout + Next-Turn Pull:** Ask on every output: *If I saw this on Turn 1, would I immediately trust it, understand the causal flow, and make my next `edit` or hop effortlessly — OR would I abandon this tool and read 10 files manually?*
 ## Mandatory Probe Battery

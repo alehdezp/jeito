@@ -61,7 +61,7 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       }
       let result: Awaited<ReturnType<typeof executeWrite>>;
       try {
-        result = await executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal });
+        result = await executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal, sessionId: resolveSeenSessionId(ctx) });
       } catch (error) {
         if (signal?.aborted && error instanceof Error && error.name === "AbortError") throw error;
         const msg = error instanceof Error ? error.message : String(error);

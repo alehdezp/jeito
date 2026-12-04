@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { execFile } from "node:child_process";
@@ -18,14 +19,14 @@ import { isWarm, primaryServerId, syncWarmDocuments, type LspDiagnostic } from "
 import { computeSignatureCascade, diffExportedSignatures, extractNewWarmLspErrors, type WarmLspConsumerError } from "./signature-cascade.ts";
 import { peekWarmDiagnostics, queryWarmCodeActions, validateLspPaths, type LspFileResult, type LspValidationResult } from "./lsp-validation.ts";
 import { callAnalysisNavigation } from "./pi-nav-native.ts";
-import { areCompatibleCodeLanguages, CODE_EDGE_EXTS, findDirectImportersFast } from "./edges-footer.ts";
+import { areCompatibleCodeLanguages, CODE_EDGE_EXTS, findDirectImportersFast, findReverseMarkdownDocs, isTestLikePath, toDisplayRel } from "./edges-footer.ts";
 import { detectProjectRoot } from "./project-root.ts";
 import { changedOutputRange, diffSyntaxDiagnostics, resolveCachedSyntaxDiagnostics, validateLandedSyntax, type SyntaxDiagnosticsResolver, type SyntaxValidationNote } from "./syntax-validation.ts";
 import { referenceTokenCount } from "./harness-result.ts";
 import { composeMutationText, fits, withTextBudgetNote, MUTATION_REPLY_TOKENS, MUTATION_WARNING } from "./write-core.ts";
 import { capturedBytes, capturedDelta, displayRows, fitMutationDetails, mutationConfirmation, reserveMutationResult, boundedReason, shiftRows, type MutationResult, type MutationFile, type MutationDetails, type MutationDelta, type PhysicalEffect, type MutationConfirmation } from "./mutation-result.ts";
 import { computeInlineEditGuardrailNotes } from "./edit-guardrails.ts";
-import { invalidateSeenFileAcrossSessions } from "./session-seen-ledger.ts";
+import { getSessionSeenLedger, invalidateSeenFileAcrossSessions } from "./session-seen-ledger.ts";
 const WARM_LSP_DEADLINE_MS = 500;
 const QUICKFIX_DEADLINE_MS = 250;
 const IMPACT_HINT_DEADLINE_MS = 120;
@@ -710,7 +711,7 @@ export async function applyPatch(params: {
       const afterText = item.finalText ?? item.afterNormalized;
       const touchedRanges = touchedLineRangesFromOutcomes(item.outcomes, item.beforeNormalized, afterText);
       const [notes, symbolMap] = await Promise.all([
-        computeHighRiskEditNotes(params.cwd, targetPath, item.display, item.beforeNormalized, afterText).catch(() => [] as string[]),
+        computeHighRiskEditNotes(params.cwd, targetPath, item.display, item.beforeNormalized, afterText, params.sessionId).catch(() => [] as string[]),
         formatPostEditSymbolSpanMap(item.destinationPath ?? item.canonicalPath, afterText, touchedRanges, params.signal).catch(() => undefined),
       ]);
       let hint: string | undefined;
@@ -732,6 +733,7 @@ export async function applyPatch(params: {
             afterText,
             warmLspErrors: relevantWarmErrors,
             signal: params.signal,
+            sessionId: params.sessionId,
           }).catch(() => undefined);
           if (cascade?.packetText) {
             if (cascade.packetText.includes("[1-Hop Break")) {
@@ -1183,6 +1185,7 @@ async function computeHighRiskEditNotes(
   display: string,
   beforeText: string,
   afterText: string,
+  sessionId?: string,
 ): Promise<string[]> {
   const notes: string[] = [];
   const normalizedRel = display.replace(/\\/g, "/");
@@ -1204,7 +1207,111 @@ async function computeHighRiskEditNotes(
     beforeText,
     afterText,
   }));
+  const adrNotes = computeUnreadGoverningAdrNotes({
+    cwd,
+    absolutePath,
+    display,
+    sessionId,
+  });
+  notes.push(...adrNotes);
   return notes;
+}
+
+const GOVERNING_ADR_SHOWN_BY_SESSION = new Map<string, Set<string>>();
+const NORMATIVE_ADR_LINE_RE = /\b(?:MUST(?:\s+NOT)?|never|invariant|shall\s+not|forbidden|do\s+not\s+ever|required\s+to)\b/i;
+const GOVERNING_DOC_PATH_RE = /(?:^|\/)docs\/(?:decisions|adrs?|design|contracts?)\//i;
+const ROUTER_DOC_BASENAME_RE = /^(?:agents|readme|claude|contributing)\.md$/i;
+
+export function resetGoverningAdrNotesShown(sessionId?: string): void {
+  if (sessionId !== undefined) {
+    GOVERNING_ADR_SHOWN_BY_SESSION.delete(sessionId || "__default__");
+  } else {
+    GOVERNING_ADR_SHOWN_BY_SESSION.clear();
+  }
+}
+
+function extractNormativeDocLines(rawText: string, maxLines = 2): Array<{ line: number; text: string }> {
+  const normalized = normalizeToLF(stripBom(rawText).text);
+  const lines = normalized.split("\n");
+  let inFrontmatter = lines[0]?.trim() === "---";
+  let inFence = false;
+  const out: Array<{ line: number; text: string }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    const trimmed = raw.trim();
+    if (inFrontmatter) {
+      if (i > 0 && (trimmed === "---" || trimmed === "...")) inFrontmatter = false;
+      continue;
+    }
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !trimmed || trimmed.startsWith("#")) continue;
+    if (NORMATIVE_ADR_LINE_RE.test(trimmed)) {
+      const clean = trimmed.replace(/^[-*]\s+/, "").slice(0, 160);
+      out.push({ line: i + 1, text: clean });
+      if (out.length >= maxLines) break;
+    }
+  }
+  return out;
+}
+
+function computeUnreadGoverningAdrNotes(params: {
+  cwd: string;
+  absolutePath: string;
+  display: string;
+  sessionId?: string;
+}): string[] {
+  if (!CODE_IMPACT_EXTS.has(extname(params.absolutePath).toLowerCase())) return [];
+  if (isTestLikePath(params.display) || isTestLikePath(params.absolutePath)) return [];
+  let canonCode: string;
+  try {
+    canonCode = canonicalMutationPath(params.absolutePath);
+  } catch {
+    return [];
+  }
+  const projectRoot = detectProjectRoot(canonCode).root;
+  const reverseDocs = findReverseMarkdownDocs({
+    cwd: params.cwd,
+    canonicalPath: canonCode,
+    projectRoot,
+    includeBacktickCitations: false,
+  });
+  if (reverseDocs.length === 0) return [];
+  const sessKey = (params.sessionId && params.sessionId.trim()) ? params.sessionId.trim() : `cwd:${params.cwd}`;
+  const seenLedger = getSessionSeenLedger(params.sessionId ?? sessKey);
+  let shownSet = GOVERNING_ADR_SHOWN_BY_SESSION.get(sessKey);
+  if (!shownSet) {
+    if (GOVERNING_ADR_SHOWN_BY_SESSION.size >= 32) {
+      const oldest = GOVERNING_ADR_SHOWN_BY_SESSION.keys().next().value;
+      if (oldest !== undefined) GOVERNING_ADR_SHOWN_BY_SESSION.delete(oldest);
+    }
+    shownSet = new Set<string>();
+    GOVERNING_ADR_SHOWN_BY_SESSION.set(sessKey, shownSet);
+  }
+  const out: string[] = [];
+  for (const doc of reverseDocs) {
+    if (doc.authorityRole === "historical") continue;
+    const base = basename(doc.canonicalPath);
+    if (ROUTER_DOC_BASENAME_RE.test(base)) continue;
+    const relDoc = toDisplayRel(params.cwd, doc.canonicalPath);
+    const isGoverning = doc.linkKind === "frontmatter_code" || doc.authorityRole === "adr" || GOVERNING_DOC_PATH_RE.test(relDoc);
+    if (!isGoverning) continue;
+    if (seenLedger.has(doc.canonicalPath) || shownSet.has(doc.canonicalPath)) continue;
+    try {
+      const raw = readFileSync(doc.canonicalPath, "utf8");
+      const clauses = extractNormativeDocLines(raw, 2);
+      if (clauses.length === 0) continue;
+      const normalized = normalizeToLF(stripBom(raw).text);
+      const snap = snapshots.record(doc.canonicalPath, normalized, clauses.map(c => c.line));
+      shownSet.add(doc.canonicalPath);
+      const clauseLines = clauses.map(c => `  L${c.line}: ${c.text}`);
+      out.push(`[Governing doc · ${relDoc}#${snap.tag}]\n${clauseLines.join("\n")}`);
+      if (out.length >= 2) break;
+    } catch {}
+  }
+  return out;
 }
 
 // A conservative byte envelope: each UTF-8 byte requires at most one BPE token.

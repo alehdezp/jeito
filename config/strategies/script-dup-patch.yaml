@@ -9,12 +9,12 @@ dedupe_key: script-dup-patch
 when:
   all:
     - signal: script_lines_gte
-      value: 20
+      value: 15
     - signal: script_jaccard_gte
-      value: 0.70
+      value: 0.75
     - signal: used_patch_or_saved_id
       value: false
-payload: "[reuse] {{jaccard_pct}}% token overlap with {{matched_cell}} ({{script_lines}}L); slice-patching is available via // @patch {{matched_cell}}:A..B (codemode) or # @patch {{matched_cell}}:A..B (bash) + REPLACE MATCH:."
+payload: "[reuse] {{jaccard_pct}}% overlap with {{matched_cell}} ({{script_lines}}L) — consider binding a parameterized helper (`const runCheck = async (x) => ...`) on the live V8 heap or using // @patch {{matched_cell}}:A..B. Prioritize clarity & quality first; never shrink code if quality drops."
 positive_signal: used_patch_or_saved_id_next_script
 degradation_signal: script_failure_or_abandon_within_2_turns
 resolve_signal: used_patch_or_saved_id

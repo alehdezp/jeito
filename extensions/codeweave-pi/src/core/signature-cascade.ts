@@ -21,7 +21,8 @@ import type { LspDiagnostic } from "./lsp-client.ts";
 import { canonicalExistingPath, displayPath } from "./path-resolve.ts";
 import { graphQueryWithPiNav } from "./pi-nav-native.ts";
 import { detectProjectRoot } from "./project-root.ts";
-import { snapshots } from "./snapshot-store.ts";
+import { getSessionSeenLedger } from "./session-seen-ledger.ts";
+import { computeDigest, snapshots } from "./snapshot-store.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 
 const requireTs = createRequire(import.meta.url);
@@ -452,6 +453,7 @@ export async function computeSignatureCascade(params: {
   warmLspErrors?: readonly WarmLspConsumerError[];
   signal?: AbortSignal;
   deadlineMs?: number;
+  sessionId?: string;
 }): Promise<SignatureCascadeResult> {
   const started = performance.now();
   const delta = diffExportedSignatures(params.absolutePath, params.beforeText, params.afterText);
@@ -477,7 +479,7 @@ export async function computeSignatureCascade(params: {
   const projectRoot = detectProjectRoot(params.canonicalPath).root;
   const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
   const relEdited = relative(canonRoot, params.canonicalPath).replace(/\\/g, "/");
-  const deadlineMs = Math.max(25, Math.min(250, params.deadlineMs ?? 90));
+  const deadlineMs = Math.max(25, Math.min(2000, params.deadlineMs ?? 90));
 
   type MergedBreak = {
     canonicalPath: string;
@@ -620,6 +622,7 @@ export async function computeSignatureCascade(params: {
 
   const blocks: string[] = [];
   let seededCallers = 0;
+  const seenLedger = params.sessionId ? getSessionSeenLedger(params.sessionId) : undefined;
 
   for (const [canon, items] of byFile.entries()) {
     const first = items[0]!;
@@ -638,12 +641,27 @@ export async function computeSignatureCascade(params: {
           for (let ln = s; ln <= e; ln++) seenLineSet.add(ln);
         }
         const seenLines = [...seenLineSet].sort((a, b) => a - b);
-        for (const ln of seenLines) {
-          snippetLines.push(`  ${ln}:${lines[ln - 1] ?? ""}`);
-        }
+        const minLine = seenLines[0];
+        const maxLine = seenLines[seenLines.length - 1];
+        const alreadySeen =
+          seenLedger && minLine !== undefined && maxLine !== undefined
+            ? seenLedger.checkNeighbor({
+                canonicalPath: canon,
+                digest: computeDigest(normalized),
+                start: minLine,
+                end: maxLine,
+              })
+            : undefined;
         const snap = snapshots.record(canon, normalized, seenLines);
         snapTag = snap.tag;
         seededCallers++;
+        if (alreadySeen?.elide && alreadySeen.pointer) {
+          snippetLines.push(`  ↳ ${alreadySeen.pointer}`);
+        } else {
+          for (const ln of seenLines) {
+            snippetLines.push(`  ${ln}:${lines[ln - 1] ?? ""}`);
+          }
+        }
       }
     } catch {}
 

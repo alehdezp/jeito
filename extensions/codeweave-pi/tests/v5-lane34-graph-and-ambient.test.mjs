@@ -315,7 +315,7 @@ test("3. post-edit tool_result hook emits [unread dependents: ...] ONLY for unre
 
   assert.ok(hooked1, "expected tool_result hook to enrich edit output");
   const hookedText1 = hooked1.content.map(c => c.text).join("\n");
-  assert.match(hookedText1, /\[unread dependents: .*src\/consumer\.ts/);
+  assert.match(hookedText1, /\[Behavioral-shift unseen caller · src\/consumer\.ts:\d+#[0-9A-Fa-f]{8}\]/);
   assert.match(hookedText1, /docs\/decisions\/tax-policy\.md/);
   assert.ok(hooked1.structuredContent.unreadDependents.includes("src/consumer.ts"));
   assert.ok(hooked1.structuredContent.unreadDependents.includes("docs/decisions/tax-policy.md"));
@@ -339,7 +339,7 @@ test("3. post-edit tool_result hook emits [unread dependents: ...] ONLY for unre
     isError: e2.isError,
   }, ctx);
   const hookedText2 = hooked2?.content?.map(c => c.text).join("\n") ?? "";
-  assert.doesNotMatch(hookedText2, /\[unread dependents:/, "unread dependents must clear once read in session");
+  assert.doesNotMatch(hookedText2, /\[Behavioral-shift unseen caller/, "unseen caller notice must clear once read in session");
 
   // Mutate 2 more distinct code files (total 3 distinct code files with 0 verification runs) -> emits [unverified changes: 3 ...]
   const rExtra1 = await readTool.execute("r-ex1", { path: "src/extra1.ts" }, undefined, undefined, ctx);

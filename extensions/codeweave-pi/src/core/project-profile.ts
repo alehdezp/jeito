@@ -8,7 +8,8 @@ import YAML from "yaml";
 import type { SeenAuthorityRecord } from "./connected-slice.ts";
 import { canonicalExistingPath } from "./path-resolve.ts";
 import { canonicalProjectPath, detectProjectRoot } from "./project-root.ts";
-import { snapshots } from "./snapshot-store.ts";
+import { getSessionSeenLedger } from "./session-seen-ledger.ts";
+import { computeDigest, snapshots } from "./snapshot-store.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 
 export interface PathRewriteRule {
@@ -353,6 +354,7 @@ export function hydrateBashStackTrace(
   cwd: string,
   root: string,
   profile?: ProjectProfile,
+  sessionId?: string,
 ): { annotations: string[]; seen: SeenAuthorityRecord[] } {
   if (!outputText || typeof outputText !== "string") return { annotations: [], seen: [] };
   const refs = extractStackRefs(outputText);
@@ -360,10 +362,11 @@ export function hydrateBashStackTrace(
 
   const canonicalRoot = canonicalProjectPath(root);
   const canonicalCwd = existsSync(cwd) ? canonicalExistingPath(cwd) : canonicalRoot;
+  const seenLedger = sessionId ? getSessionSeenLedger(sessionId) : undefined;
   const hydratedByFile = new Map<string, { relPath: string; canonicalPath: string; rawRef: string; line: number }>();
 
   for (const ref of refs) {
-    if (hydratedByFile.size >= MAX_STACK_HYDRATE_FILES) break;
+    if (hydratedByFile.size >= MAX_STACK_HYDRATE_FILES * 3) break;
     const rewritten = rewriteContainerPath(ref.rawPath, canonicalRoot, profile);
     const candidates: string[] = [];
     if (rewritten !== ref.rawPath) {
@@ -403,6 +406,7 @@ export function hydrateBashStackTrace(
   const annotations: string[] = [];
   const seen: SeenAuthorityRecord[] = [];
   for (const item of hydratedByFile.values()) {
+    if (annotations.length >= MAX_STACK_HYDRATE_FILES) break;
     try {
       const buf = readFileSync(item.canonicalPath);
       const probeLen = Math.min(buf.length, 4096);
@@ -420,6 +424,15 @@ export function hydrateBashStackTrace(
       const center = Math.max(1, Math.min(lines.length, item.line));
       const start = Math.max(1, center - STACK_WINDOW_RADIUS);
       const end = Math.min(lines.length, center + STACK_WINDOW_RADIUS);
+      if (seenLedger) {
+        const seenCheck = seenLedger.checkNeighbor({
+          canonicalPath: item.canonicalPath,
+          digest: computeDigest(normalized),
+          start,
+          end,
+        });
+        if (seenCheck.elide) continue;
+      }
       const seenLines: number[] = [];
       const renderedRows: string[] = [];
       for (let l = start; l <= end; l++) {

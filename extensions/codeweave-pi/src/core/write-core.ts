@@ -1,16 +1,21 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, extname, resolve } from "node:path";
 import { withLocalFileMutationQueue } from "./mutation-queue.ts";
-import { canonicalMutationPath, displayPath, resolvePath } from "./path-resolve.ts";
+import { canonicalExistingPath, canonicalMutationPath, displayPath, resolvePath } from "./path-resolve.ts";
 import { formatHeader, formatNumberedLines } from "./read-renderer.ts";
 import { computeDigest, computeTag, snapshots, type SnapshotBlock } from "./snapshot-store.ts";
-import { assertTextLike, normalizeForSnapshot, splitLogicalLines } from "./text-normalize.ts";
+import { assertTextLike, normalizeForSnapshot, normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 import { validateLandedSyntax, type SyntaxDiagnosticsResolver } from "./syntax-validation.ts";
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "./structural-block-resolver.ts";
 import { referenceTokenCount } from "./harness-result.ts";
 import { invalidateCorpusCache } from "./navigation-corpus-policy.ts";
 import { capturedBytes, capturedDelta, displayRows, fitMutationDetails, mutationConfirmation, reserveMutationResult, boundedReason, MUTATION_TEXT_BYTES, MUTATION_TEXT_TOKENS, type MutationResult, type MutationDetails, type MutationDelta, type MutationFile } from "./mutation-result.ts";
 import { computeInlineWriteGuardrailNotes } from "./edit-guardrails.ts";
+import { CODE_EDGE_EXTS, isTestLikePath, toDisplayRel } from "./edges-footer.ts";
+import { graphQueryWithPiNav } from "./pi-nav-native.ts";
+import { detectProjectRoot } from "./project-root.ts";
+import { getSessionSeenLedger } from "./session-seen-ledger.ts";
 
 export const MUTATION_REPLY_TOKENS = MUTATION_TEXT_TOKENS;
 export const MUTATION_WARNING = "WARNING: phase=post-land category=qmd_refresh; navigation refresh failed or pending. Diagnostic explanation omitted; inspect navigation setup if it persists.";
@@ -96,7 +101,147 @@ function formatWriteOutline(lines: readonly string[], blocks: readonly SnapshotB
   return rows.join("\n");
 }
 
-export async function executeWrite(params: { cwd: string; path: string; content: string; overwrite?: boolean; signal?: AbortSignal; syntaxResolver?: SyntaxDiagnosticsResolver }): Promise<MutationResult> {
+const GENERIC_HELPER_NAMES = new Set(["index", "main", "types", "config", "utils", "parse", "run", "handler"]);
+
+function extractSpecificMultiWordExports(sourceText: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const declRe = /^\s*(?:export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const|let|var)|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)|(?:async\s+)?def|class|func\s+(?:\([^)]+\)\s*)?)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(sourceText)) !== null) {
+    const name = m[1] ?? "";
+    if (name.length < 10 || seen.has(name)) continue;
+    const lower = name.toLowerCase();
+    if (GENERIC_HELPER_NAMES.has(lower)) continue;
+    const isMultiWord = /[a-z][A-Z]/.test(name) || /[A-Za-z0-9]_[A-Za-z0-9]/.test(name);
+    if (!isMultiWord) continue;
+    seen.add(name);
+    found.push(name);
+    if (found.length >= 3) break;
+  }
+  return found;
+}
+
+function isNearIdenticalSymbol(a: string, b: string): boolean {
+  const na = a.toLowerCase().replace(/_/g, "");
+  const nb = b.toLowerCase().replace(/_/g, "");
+  if (na === nb) return true;
+  const maxLen = Math.max(na.length, nb.length);
+  const minLen = Math.min(na.length, nb.length);
+  if (maxLen === 0 || minLen / maxLen < 0.8) return false;
+  if (na.includes(nb) || nb.includes(na)) return true;
+  const prev = Array.from({ length: nb.length + 1 }, (_, i) => i);
+  const curr = new Array<number>(nb.length + 1);
+  for (let i = 1; i <= na.length; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    for (let j = 1; j <= nb.length; j++) {
+      const cost = na[i - 1] === nb[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+      if (curr[j]! < rowMin) rowMin = curr[j]!;
+    }
+    if (rowMin > 2) return false;
+    for (let j = 0; j <= nb.length; j++) prev[j] = curr[j]!;
+  }
+  return prev[nb.length]! <= 2;
+}
+
+export async function checkDuplicateUnreadExportNote(params: {
+  cwd: string;
+  canonicalPath: string;
+  display: string;
+  content: string;
+  sessionId?: string;
+  signal?: AbortSignal;
+}): Promise<string | undefined> {
+  if (params.signal?.aborted) return undefined;
+  const ext = extname(params.canonicalPath).toLowerCase();
+  if (!CODE_EDGE_EXTS.has(ext) || isTestLikePath(params.display) || isTestLikePath(params.canonicalPath)) {
+    return undefined;
+  }
+  const symbols = extractSpecificMultiWordExports(params.content);
+  if (symbols.length === 0) return undefined;
+
+  const projectRoot = detectProjectRoot(params.canonicalPath).root;
+  const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
+  const seenLedger = getSessionSeenLedger(params.sessionId ?? `cwd:${params.cwd}`);
+
+  for (const sym of symbols) {
+    if (params.signal?.aborted) break;
+    type CandidateHit = { path: string; line: number; symbol: string };
+    const candidates: CandidateHit[] = [];
+    try {
+      const dym = await graphQueryWithPiNav<{ items?: Array<{ path?: string; line?: number; symbol?: string }> }>({
+        root: canonRoot,
+        op: "did_you_mean",
+        query: sym,
+        limit: 5,
+        timeoutMs: 30,
+        signal: params.signal,
+      });
+      if (dym?.ready && Array.isArray(dym.items)) {
+        for (const it of dym.items) {
+          if (it.path && it.symbol) {
+            candidates.push({ path: String(it.path), line: Math.max(1, Number(it.line ?? 1)), symbol: String(it.symbol) });
+          }
+        }
+      }
+    } catch {}
+
+    if (candidates.length === 0) {
+      try {
+        const ranked = await graphQueryWithPiNav<{ items?: Array<{ filePath?: string; name?: string; startLine?: number }> }>({
+          root: canonRoot,
+          op: "ranked_nodes",
+          limit: 5,
+          extraArgs: { terms: [sym.toLowerCase()], exactIdentifiers: [sym], wantsTestsOrScripts: false },
+          timeoutMs: 30,
+          signal: params.signal,
+        });
+        if (ranked?.ready && Array.isArray(ranked.items)) {
+          for (const it of ranked.items) {
+            if (it.filePath && it.name) {
+              candidates.push({ path: String(it.filePath), line: Math.max(1, Number(it.startLine ?? 1)), symbol: String(it.name) });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    for (const hit of candidates) {
+      if (!isNearIdenticalSymbol(sym, hit.symbol)) continue;
+      const abs = resolve(canonRoot, hit.path);
+      if (!existsSync(abs)) continue;
+      let canonHit: string;
+      try { canonHit = canonicalExistingPath(abs); } catch { continue; }
+      if (canonHit === params.canonicalPath) continue;
+      const relHit = toDisplayRel(params.cwd, canonHit);
+      if (isTestLikePath(relHit) || isTestLikePath(canonHit)) continue;
+      if (seenLedger.has(canonHit) || snapshots.head(canonHit)) continue;
+      try {
+        const st = statSync(canonHit);
+        if (!st.isFile() || st.size > 512 * 1024) continue;
+        const raw = readFileSync(canonHit, "utf8");
+        const normalized = normalizeToLF(stripBom(raw).text);
+        const lines = normalized.split("\n");
+        const targetLine = Math.max(1, Math.min(lines.length, hit.line));
+        const checkWindow = lines.slice(Math.max(0, targetLine - 2), Math.min(lines.length, targetLine + 2)).join("\n");
+        if (!/\b(?:export|pub\b|def\s+[A-Za-z]|func\s+(?:\([^)]+\)\s*)?[A-Z]|module\.exports|exports\.)/.test(checkWindow)) {
+          continue;
+        }
+        const from = Math.max(1, targetLine - 1);
+        const to = Math.min(lines.length, targetLine + 1);
+        const seenLines: number[] = [];
+        for (let ln = from; ln <= to; ln++) seenLines.push(ln);
+        const snap = snapshots.record(canonHit, normalized, seenLines);
+        return `[Existing helper in unread file — check before duplicating]\n  ${relHit}:${targetLine}#${snap.tag} :: ${hit.symbol} (matches new export ${sym})`;
+      } catch {}
+    }
+  }
+  return undefined;
+}
+
+export async function executeWrite(params: { cwd: string; path: string; content: string; overwrite?: boolean; signal?: AbortSignal; syntaxResolver?: SyntaxDiagnosticsResolver; sessionId?: string }): Promise<MutationResult> {
   const absolutePath = resolvePath(params.cwd, params.path);
   const display = displayPath(params.cwd, absolutePath, params.path);
   if (referenceTokenCount(display) > MUTATION_REPLY_TOKENS - 100 || Buffer.byteLength(display, "utf8") > MUTATION_TEXT_BYTES - 512) throw receiptCannotFit();
@@ -225,6 +370,17 @@ export async function executeWrite(params: { cwd: string; path: string; content:
           beforeText: beforeNormalized,
           afterText: normalized,
         });
+    if (!existed && !unchanged) {
+      const dupNote = await checkDuplicateUnreadExportNote({
+        cwd: params.cwd,
+        canonicalPath,
+        display,
+        content: normalized,
+        sessionId: params.sessionId,
+        signal: params.signal,
+      }).catch(() => undefined);
+      if (dupNote) guardrailNotes.push(dupNote);
+    }
     const guardrailText = guardrailNotes.join("\n");
     const landedBase = `${minimum}${syntaxStatus ? `\n${syntaxStatus}` : ""}${file.message ? `\n${file.message}` : ""}${omission ? `\nPreview omitted: ${omission}.` : ""}`;
     const landed = guardrailText && fits(landedBase, guardrailText) ? `${landedBase}\n${guardrailText}` : landedBase;

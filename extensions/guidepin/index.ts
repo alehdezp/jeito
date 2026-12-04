@@ -18,13 +18,16 @@ import {
   INPUT_REMINDER,
   INVERT_ENTRY_TYPE,
   REFRESH_ENTRY_TYPE,
+  STRATEGIC_IGNITION_ENTRY_TYPE,
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
   buildReminderCapsule,
   collectSessionMetrics,
   createDuplicateSpinTracker,
   createTwoStrikeTracker,
+  detectStrategicIgnition,
   formatCount,
+  isStrategicIgnitionEnabled,
   isToolError,
   latestRefreshBucket,
   reminderSourceHash,
@@ -84,6 +87,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE) return "⟡ Parent frames mounted";
   if (customType === PLAYBOOK_SURFACED_ENTRY_TYPE) return "⟡ Domain tactical card";
   if (customType === STRATEGY_CUSTOM_TYPE) return "⟡ Strategy cue";
+  if (customType === STRATEGIC_IGNITION_ENTRY_TYPE) return "⟡ Zoom-out check";
   return "⟡ Partner lens";
 }
 
@@ -741,6 +745,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(PLAYBOOK_SURFACED_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGY_CUSTOM_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(STRATEGIC_IGNITION_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
@@ -980,6 +985,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (curModelId) lastObservedModelId = curModelId;
     const addLens = isPerTurnTotemEnabled() && !isAutoOrSteer && !prompt.includes(TOTEM_MARKER);
     if (addLens) parts.push(INPUT_REMINDER);
+    const strategicIgnition =
+      isGenuineUserTurn && !isAutoOrSteer && isStrategicIgnitionEnabled()
+        ? detectStrategicIgnition(prompt)
+        : undefined;
+    if (strategicIgnition) parts.push(strategicIgnition.cue);
 
     let parentMountBlock = "";
     if (!emittedParentMountNotice) {
@@ -1045,6 +1055,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (!parts.length) return undefined;
     const content = parts.join("\n\n");
     if (addLens) pi.appendEntry(LENS_ENTRY_TYPE, { at: Date.now() });
+    if (strategicIgnition) {
+      pi.appendEntry(STRATEGIC_IGNITION_ENTRY_TYPE, { at: Date.now(), kind: strategicIgnition.kind });
+    }
     if (parentMountBlock) {
       pi.appendEntry(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(parentMountBlock, "utf8") });
     }
@@ -1071,6 +1084,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
             ? POST_COMPRESS_RECALL_ENTRY_TYPE
             : parentMountBlock
               ? PARENT_FRAMES_MOUNTED_ENTRY_TYPE
+              : strategicIgnition
+                ? STRATEGIC_IGNITION_ENTRY_TYPE
               : LENS_ENTRY_TYPE,
         content,
         display: false,

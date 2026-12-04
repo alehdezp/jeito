@@ -260,3 +260,24 @@ Mocked unit tests (`L2`) prove wiring, not production survival. Before claiming 
 1. Create an isolated temp directory under `/tmp` (or `mkdtempSync(join(tmpdir(), "..."))`) and clean it up in `finally`.
 2. Execute the real production entry point or binary against hostile inputs: missing parent dirs, corrupted JSON, symlinks escaping root, concurrent writes, stale hashes, empty files, and Unicode/CRLF payloads.
 3. Verify the exact on-disk result, exit code, and clean `git status` after the run.
+
+---
+
+## 8. Unfamiliar Repo Attack (`Turn 1 -> Safe Edit` Without Slurping)
+
+When landing cold in a repo with `>15` files and a fuzzy problem description:
+
+1. **Orient from frozen structure + clue spine in parallel (Turn 1):** Read only the nearest `AGENTS.md`/`README.md` if relevant, and fire `refs("plain English clue")` or `refs("src/subsystem/")` alongside `refs("SuspectSymbol")` — never 8 blind `grep` calls followed by `:full` file dumps.
+2. **Trace the real value/state boundary before designing (Turn 2):** If data flows across props, config, or storage, run `refs("Component.prop")` or `refs("state.db")` so you see every producer, consumer, and writer before touching line 1.
+3. **Verify Hypothesis #0 against root leverage:** Before patching a symptom, check whether a single root-owner change (or deletion of duplicate plumbing) eliminates the whole failure class cleanly.
+4. **Batch coupled edits atomically -> `lsp_validate({})` -> live `L3` check:** Land all dependent files in one `edit` call using the `#HASH` islands already returned by `refs`/`read`, run zero-arg `lsp_validate({})` (which also checks up to 12 direct 1-hop importers), and prove the fix on the real execution path.
+
+---
+
+## 9. Zero-Erosion Multi-Step Feature Evolution
+
+Multi-wave feature work rots when each step bolts another branch onto a keyhole slice without checking existing helpers or cumulative health:
+
+1. **Extend native owners, never sidecar clones:** Before writing a brand-new helper file or duplicating a `create`/`update` validation branch, check existing module exports and sibling files (`refs("src/Peer.tsx", { view: "compare" })`).
+2. **Guard against keyhole complexity ratchets:** If you have edited the same non-test file twice in one wave, pause to read the full enclosing function/module so shared validators stay unified instead of growing twin `if/else` blocks.
+3. **Keep every wave's regressions cumulative:** Run the previous checkpoints' tests alongside the new feature's tests (`&&` chained) so Wave 3 never silently breaks Wave 1, and prefer clean black-box contract tests over brittle implementation-detail mocks.

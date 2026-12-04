@@ -672,8 +672,8 @@ test("9. web_search({ queries }) runs concurrently with URL dedupe + sharp descr
   assert.match(cwPi.tools.get("write").description, /\{\{@sa:slug\}\}/);
   assert.match(cwPi.tools.get("write").description, /fromFrame/);
 
-  // refs.ts: crisp 4-card description
-  assert.match(cwPi.tools.get("refs").description, /4 modes/);
+  // refs.ts: crisp 5-mode description
+  assert.match(cwPi.tools.get("refs").description, /5 modes/);
   assert.match(cwPi.tools.get("refs").description, /view:\s*'compare'/);
   assert.match(cwPi.tools.get("refs").description, /view:\s*'state'/);
 

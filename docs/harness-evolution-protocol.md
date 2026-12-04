@@ -283,3 +283,23 @@ All behavioral hooks live as declarative YAML strategies under `config/strategie
 4. **Stage 4 — Out-of-Context Live Circuit Breaker & Boundary-Only Pruning:**
    - Logs fires/outcomes out-of-context to `~/.pi/navigation/telemetry/{strategy-events.jsonl,strategy-circuit-state.json}` (never inside the target repo or model context), computes rolling $\text{NetCausalLift} = P(\text{actedOn} \land \text{resolved}) - 3.0 \cdot P(\text{degraded})$, and automatically flips `active -> shadow_log` (`0` tokens injected) if $P(\text{degraded}) > 0.05$ (`>=10` fires) or $P(\text{actedOn}) < 0.35$ (`>=15` fires).
    - Resolved `customType: "jeito.strategy"` messages are pruned **only** at prefix-reset boundaries (`session_before_compact` / `compress` / model switch — **0% mid-run KV-cache invalidation**), while `guardCompaction` labels `jeito.*` notes `[HARNESS-NOTE, NOT USER PROMPT]` and un-splits steer-led `turnPrefixMessages`.
+
+---
+
+## 8. The 6 Discovery-Science Laws & Pushing Already-Working Organs (`3× -> 30×`)
+
+All existing `L1/L2/L3` proof bars, Two-Stage Honest Self-Autopsy, Blind Breaker, 6-Lens Gold Standard, 4-Stage Strategy Compiler, and Maintainability/Erosion gates above remain 100% binding. On top of them, every research and evolution cycle obeys six discovery-science laws so we invent genuine breakthroughs instead of polishing mediocre local optima:
+
+1. **Question Root Phenomena & Pit Risky Rival Hypotheses Against Idea #1 Before Pouring Concrete:**
+   - Treat the first plausible explanation or design sketch as **Hypothesis #0**, never as the build plan. Before writing production code, articulate the deeper underlying cognitive or mechanical bottleneck and design at least one risky, non-obvious rival hypothesis that dissolves multiple constraints at once. Compare them honestly on real traces or probes before committing.
+2. **Isolate Causal Variables (Zero Blind Multi-Feature Bundles):**
+   - Never ship five coupled behavioral tweaks at once and guess which one moved the needle. Isolate one causal lever per experiment (capability vs. output representation vs. cross-organ connection vs. guidance) so every gain or regression has a crisp, attributable cause.
+3. **Reject "Good Result for the Wrong Reason" & Protect Unpolished Early Prototypes With Real Causal Lift:**
+   - A green run that succeeded by luck, brute-force retries, or a workaround is a false positive — reject it. Conversely, never prematurely kill a rough v0.1 prototype just because it has a minor edge-case bug when the raw `<thinking>` trace proves the core representation unlocked real comprehension lift. Separate *concept ceiling* from *v0.1 rough edges*.
+4. **Exhaust a Lane Across Easy -> Hard -> Adversarial Boundary Cases Before Keeping or Killing It:**
+   - One toy pass proves nothing; one weird edge-case failure shouldn't bury a strong mechanism. Push every candidate lane systematically from clean canonical inputs -> messy real-repo ambiguity -> hostile adversarial boundaries (huge files, stale hashes, dirty trees, missing tools, skipped steps) before making the final keep/kill call.
+5. **Mine Surprising Transcript Anomalies & Failures to Birth New Unimagined Lanes:**
+   - Treat unexpected agent detours, awkward workarounds, repeated boilerplate cells, and weird error recoveries in raw `.jsonl` transcripts as primary scientific data. The highest-leverage organs rarely come from feature checklists — they come from noticing a recurring surprise in real sessions and asking what missing primitive would make that entire class of struggle disappear.
+6. **Stress Every Organ Across Skipped-Step / Off-Happy-Path Entries — & Run Blunt Multi-Agent Logical Debates on *Already-Working* Organs (`3× -> 30×`):**
+   - Real users and cold agents rarely walk the textbook happy path. Test what happens when someone enters mid-workflow (editing before reading a governing ADR, creating a new file without checking unread helpers, calling a tool bare without a path, hitting a stack trace after already reading half the files).
+   - Never declare an organ "done" just because it passes tests and feels `3×` better than a shell command. Periodically put **already-working** organs through blunt multi-agent logical sparring (pairing an Advocate/Owner with a Zoom-Out First-Principles Challenger) to ask: *What assumptions are holding this working organ at `3×` when a cleaner representation or tighter cross-organ handoff could push it to `30×`?*
