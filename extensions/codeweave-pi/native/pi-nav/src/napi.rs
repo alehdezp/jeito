@@ -223,8 +223,12 @@ impl BlockingWork for NativeCall {
                 0,
             )
             .into())
-        } else if self.operation == "pi_nav_graph_sync" {
-            // Dedicated 2-thread background QoS pool (isolated from foreground read/grep/refs).
+        } else if self.operation == "pi_nav_graph_sync"
+            && self.args.get("statusOnly").and_then(Value::as_bool) != Some(true)
+        {
+            // Dedicated 2-thread background QoS pool for mutating syncs only — read-only
+            // `statusOnly` and `pi_nav_graph_query` stay on foreground workers so background
+            // syncs never starve interactive `refs` queries!
             crate::index::graph::graph_bg_pool().install(|| {
                 dispatch_read_only(&self.operation, &self.args, &self.session, &self.context)
                     .map(NativeOutput::from)

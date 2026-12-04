@@ -59,11 +59,20 @@ export async function renderSmartSummaryWithMetadata(params: SummaryParams, opti
     if (!text) return undefined;
     const structural = await resolveStructuralBlocks({ path: input.absolutePath, text: input.text ?? "", timeoutMs: options.timeoutMs ?? 2_000, signal: options.signal });
     const blocks = structural ? visibleStructuralBlocks(structural.blocks, text, input.lines) : editableBlocks(result?.entries ?? [], text, input.lines);
-    const isNonSymbolConfig = /\.(?:json|jsonc|jsonl|ndjson|yaml|yml|toml|lock|sum|ini|cfg|csv|tsv|xml|txt|log)$/i.test(input.displayPath);
-    const narrowHint = isNonSymbolConfig
-      ? `Narrow: read(${JSON.stringify(`${input.displayPath}:1..80`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`
-      : `Narrow: read(${JSON.stringify(`${input.displayPath}::Symbol`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`;
-    const suffix = blocks.length ? `${formatBlockHint(blocks)}\n${narrowHint}` : narrowHint;
+    const isJsonLike = /\.(?:json|jsonl|ndjson)$/i.test(input.displayPath);
+    const isNonSymbolConfig = /\.(?:jsonc|yaml|yml|toml|lock|sum|ini|cfg|csv|tsv|xml|txt|log)$/i.test(input.displayPath);
+    const jsonOverview = isJsonLike ? summarizeJsonTopLevel(input.displayPath, input.text) : undefined;
+    const narrowHint = isJsonLike
+      ? `Narrow: read(${JSON.stringify(`${input.displayPath}::key`)}) or read(${JSON.stringify(`${input.displayPath}::?term`)})`
+      : isNonSymbolConfig
+        ? `Narrow: read(${JSON.stringify(`${input.displayPath}:1..80`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`
+        : `Narrow: read(${JSON.stringify(`${input.displayPath}::Symbol`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`;
+    const suffixParts = [
+      ...(jsonOverview ? [jsonOverview] : []),
+      ...(blocks.length ? [formatBlockHint(blocks)] : []),
+      narrowHint,
+    ];
+    const suffix = suffixParts.join("\n");
     return { text: `${text}\n\n${suffix}`, blocks };
   };
 
@@ -117,6 +126,51 @@ function formatBlockHint(blocks: SnapshotBlock[]): string {
   return `[Certified whole-block anchors: ${shown}${extra}. Use REPLACE/DELETE BLOCK AT N or INSERT AFTER BLOCK AT N only for these opening lines.]`;
 }
 
+function summarizeJsonTopLevel(displayPath: string, rawText: string | undefined): string | undefined {
+  if (!rawText || rawText.length > 2 * 1024 * 1024) return undefined;
+  const isJsonl = /\.(?:jsonl|ndjson)$/i.test(displayPath);
+  try {
+    if (isJsonl) {
+      const nonEmpty = rawText.split(/\r?\n/).filter(l => l.trim().length > 0);
+      if (nonEmpty.length === 0) return undefined;
+      let sampleKeys: string[] = [];
+      try {
+        const first = JSON.parse(nonEmpty[0]!);
+        if (first && typeof first === "object" && !Array.isArray(first)) {
+          sampleKeys = Object.keys(first as Record<string, unknown>);
+        }
+      } catch {}
+      const keysTag = sampleKeys.length > 0
+        ? ` · keys (${sampleKeys.length}): ${sampleKeys.slice(0, 10).join(", ")}${sampleKeys.length > 10 ? ` (+${sampleKeys.length - 10} more)` : ""}`
+        : "";
+      return `[JSONL summary: ${nonEmpty.length} rows${keysTag}]`;
+    }
+    const parsed = JSON.parse(rawText);
+    if (Array.isArray(parsed)) {
+      let itemKeysTag = "";
+      const firstObj = parsed.find(x => x && typeof x === "object" && !Array.isArray(x));
+      if (firstObj) {
+        const keys = Object.keys(firstObj as Record<string, unknown>);
+        itemKeysTag = ` · item keys (${keys.length}): ${keys.slice(0, 10).join(", ")}${keys.length > 10 ? ` (+${keys.length - 10} more)` : ""}`;
+      }
+      return `[JSON summary: top-level array (${parsed.length} items)${itemKeysTag}]`;
+    }
+    if (parsed && typeof parsed === "object") {
+      const entries = Object.entries(parsed as Record<string, unknown>);
+      const fmtEntry = ([k, v]: [string, unknown]): string => {
+        if (Array.isArray(v)) return `${k} [${v.length}]`;
+        if (v && typeof v === "object") return `${k} {${Object.keys(v as Record<string, unknown>).length}}`;
+        return k;
+      };
+      const shown = entries.slice(0, 12).map(fmtEntry).join(", ");
+      const extra = entries.length > 12 ? ` (+${entries.length - 12} more)` : "";
+      return `[JSON top-level keys (${entries.length}): ${shown}${extra}]`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 function blockBoundaryLooksSafe(kind: SnapshotBlock["kind"], start: number, end: number, lines?: string[]): boolean {
   if (!lines) return false;
   const opening = (lines[start - 1] ?? "").trim();

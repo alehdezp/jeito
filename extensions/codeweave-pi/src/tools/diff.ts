@@ -1625,6 +1625,16 @@ function reviewChangeUnits(data: any, patch: string): ReviewChangeUnit[] {
   const isContainedStrictly = (inner: any, outer: any): boolean => {
     const is = spanOf(inner);
     const os = spanOf(outer);
+    const innerParent = inner.new?.parent ?? inner.old?.parent;
+    const outerName = outer.new?.name ?? outer.old?.name ?? outer.name;
+    const innerQual = typeof inner.name === "string" ? inner.name : "";
+    const outerQual = typeof outer.name === "string" ? outer.name : "";
+    if (
+      (innerParent && outerName && innerParent === outerName)
+      || (outerQual && innerQual && (innerQual.startsWith(`${outerQual}::`) || innerQual.startsWith(`${outerQual}.`)))
+    ) {
+      return true;
+    }
     if (!is || !os) {
       // Unnamed file-level unit is strictly outer to any named symbol unit in the same file
       return Boolean(inner.name) && !outer.name;
@@ -1632,7 +1642,6 @@ function reviewChangeUnits(data: any, patch: string): ReviewChangeUnit[] {
     const innerLen = is.end - is.start;
     const outerLen = os.end - os.start;
     if (is.start >= os.start && is.end <= os.end && innerLen < outerLen) return true;
-    if (inner.new?.parent && outer.new?.name && inner.new.parent === outer.new.name && is.start >= os.start && is.end <= os.end) return true;
     return false;
   };
 
@@ -1701,11 +1710,14 @@ function reviewChangeUnits(data: any, patch: string): ReviewChangeUnit[] {
       } else if (coveredByChildren.size > 0 && childSpans.length > 0) {
         // Keep ONLY lines outside child method spans so class-level edits survive with zero duplicated method lines
         const pruned = (outer.lines as any[]).filter(row => {
+          if (coveredByChildren.has(changedRowKey(row))) return false;
           const ln = row.newLine ?? row.oldLine;
           if (typeof ln !== "number") return !coveredByChildren.has(changedRowKey(row));
           return !childSpans.some(sp => ln >= sp.start && ln <= sp.end);
         });
-        if (pruned.some(r => r.kind === "added" || r.kind === "removed")) {
+        // Drop parent `class` container if remaining uncovered changed lines are only blank/whitespace or decorators adjacent to covered methods
+        const meaningfulUncovered = pruned.some(r => (r.kind === "added" || r.kind === "removed") && String(r.content ?? "").trim().length > 0);
+        if (meaningfulUncovered) {
           filteredLinesByIdx.set(iOuter, pruned);
         } else {
           dropped.add(iOuter);
@@ -1718,7 +1730,14 @@ function reviewChangeUnits(data: any, patch: string): ReviewChangeUnit[] {
     .map((c, idx) => (dropped.has(idx) ? undefined : filteredLinesByIdx.has(idx) ? { ...c, lines: filteredLinesByIdx.get(idx)! } : c))
     .filter((c): c is any => Boolean(c));
 
-  return deduped.flatMap((change: any) => {
+  // Sort production files strictly ahead of test files (`tests/`, `*.test.*`, `*.spec.*`)
+  // while preserving original relative order within each bucket so prod changes (e.g. `workers/poller.py`)
+  // are NEVER evicted behind verbose test diffs (`tests/test_delivery.py`)!
+  const prodDeduped = deduped.filter((c: any) => !isTestLikePath(String(c.path ?? "")));
+  const testDeduped = deduped.filter((c: any) => isTestLikePath(String(c.path ?? "")));
+  const orderedDeduped = [...prodDeduped, ...testDeduped];
+
+  return orderedDeduped.flatMap((change: any) => {
     const lines = [`CHANGE ${change.oldPath && change.oldPath !== change.path ? `${change.oldPath} → ` : ""}${change.path}${change.name ? `::${change.name}` : ""}`];
     for (const [label, side] of [["BEFORE", change.old], ["AFTER", change.new]] as const) {
       if (!side) continue;

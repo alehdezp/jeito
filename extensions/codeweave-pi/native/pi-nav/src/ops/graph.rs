@@ -96,6 +96,12 @@ pub(crate) fn tool_graph_sync_output(
             result.total_files,
             result.reason.as_deref().unwrap_or("background cap exceeded")
         )
+    } else if result.status == "partial_deadline" {
+        format!(
+            "Graph sync partial ({} existing files preserved): {}",
+            result.total_files,
+            result.reason.as_deref().unwrap_or("walk/extract hit deadline before completing")
+        )
     } else {
         format!(
             "Graph synced: {} files ({} parsed, {} deleted, {} partial), {} nodes, {} edges in {}ms",

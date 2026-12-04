@@ -171,19 +171,55 @@ async function findFuzzySymbolDidYouMean(
       timeoutMs: 800,
       signal,
     });
-    if (!res?.ready || !Array.isArray(res.items)) return [];
-    return res.items.slice(0, 5).map(item => {
-      const rawPath = String(item.path ?? "");
-      const abs = resolve(canonRoot, rawPath);
+    if (res?.ready && Array.isArray(res.items) && res.items.length > 0) {
+      return res.items.slice(0, 5).map(item => {
+        const rawPath = String(item.path ?? "");
+        const abs = resolve(canonRoot, rawPath);
+        const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
+        const disp = rel && !rel.startsWith("..") ? rel : rawPath;
+        return {
+          path: disp,
+          line: Math.max(1, Number(item.line ?? 1)),
+          symbol: String(item.symbol ?? ""),
+          preview: String(item.preview ?? "").trim(),
+        };
+      }).filter(item => item.path && item.symbol);
+    }
+    if (res?.ready && Array.isArray(res.items)) return [];
+  } catch {
+    // Fall through to fast rg symbol scan when graph.sqlite is completely cold or unavailable.
+  }
+  try {
+    const p3 = clean.slice(0, 3);
+    const pat = `(?:function\\*?|class|interface|type|enum|const|let|def|fn|struct|trait|func)\\s+(?:${escapeRe(p3)}[A-Za-z0-9_$]*)|\\b${escapeRe(clean)}\\s*[?:(]`;
+    const rgHits = await searchCodeDefsWithRg({ projectRoot: canonRoot, pattern: pat, signal, timeoutMs: 800 });
+    if (!rgHits || rgHits.length === 0) return [];
+    const qLow = clean.toLowerCase();
+    const maxDist = qLow.length >= 8 ? 3 : 2;
+    const scored: Array<{ path: string; line: number; symbol: string; preview: string; rank: number }> = [];
+    const seen = new Set<string>();
+    for (const h of rgHits) {
+      const txt = h.text.trim();
+      const m = /(?:(?:function\*?|class|interface|type|enum|const|let|def|fn|struct|trait|func)\s+|^\s*(?:readonly\s+|public\s+|private\s+|protected\s+)?)([A-Za-z_$][A-Za-z0-9_$]{2,})/.exec(txt);
+      const sym = m?.[1];
+      if (!sym) continue;
+      const sLow = sym.toLowerCase();
+      const dist = levenshteinSmall(qLow, sLow);
+      const minLen = Math.min(qLow.length, sLow.length);
+      const maxLen = Math.max(qLow.length, sLow.length, 1);
+      const ratioOk = minLen * 10 >= maxLen * 6;
+      if (dist > maxDist && !sLow.startsWith(qLow)) continue;
+      if (dist > 2 && !ratioOk && !sLow.startsWith(qLow)) continue;
+      const abs = isAbsolute(h.path) ? h.path : resolve(canonRoot, h.path);
       const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
-      const disp = rel && !rel.startsWith("..") ? rel : rawPath;
-      return {
-        path: disp,
-        line: Math.max(1, Number(item.line ?? 1)),
-        symbol: String(item.symbol ?? ""),
-        preview: String(item.preview ?? "").trim(),
-      };
-    }).filter(item => item.path && item.symbol);
+      const disp = rel && !rel.startsWith("..") ? rel : h.path;
+      const k = `${disp}:${sym}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      scored.push({ path: disp, line: Math.max(1, h.line), symbol: sym, preview: txt.slice(0, 120), rank: dist * 10 + (maxLen - minLen) });
+    }
+    scored.sort((a, b) => a.rank - b.rank || a.path.localeCompare(b.path));
+    return scored.slice(0, 5).map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview }));
   } catch {
     return [];
   }
@@ -361,6 +397,12 @@ async function resolveBareOrFuzzyRefsTarget(
   // Case 0a: Implicit query-param / browser-global / storage contract (`?option=`, `useQueryState('option')`, `history.replaceState`)
   const implicitContract = parseImplicitContractQuery(trimmed);
   if (implicitContract && rawView === "default") {
+    if (implicitContract.kind === "testid_literal") {
+      const stemMatch = await resolveBareFileStem(trimmed, cwd, signal).catch(() => ({} as { path?: string; ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string; isModuleStem?: boolean }> }));
+      if (stemMatch.path) {
+        return { resolved: stemMatch.path, note: `[STEM-RESOLVED: "${trimmed}" → ${stemMatch.path}]` };
+      }
+    }
     return { resolved: trimmed, implicitContract };
   }
   // Case 0: Multi-word clue / error message / feature phrase -> Clue -> Execution Spine
@@ -664,6 +706,29 @@ async function resolveBareOrFuzzyRefsTarget(
       }
     } catch {}
     const didYouMean = await findFuzzySymbolDidYouMean(trimmed, projectRoot, canonicalCwd, signal);
+    // Auto-follow unique exact interface/class member match (e.g. bare `refs("onEliminateOption")`
+    // matching single `StudioOptionDecisionContextValue.onEliminateOption` in `didYouMean`)!
+    if (didYouMean.length > 0) {
+      const exactMemberMatches = didYouMean.filter(item =>
+        item.symbol === trimmed
+        || item.symbol.endsWith(`.${trimmed}`)
+        || item.symbol.endsWith(`::${trimmed}`),
+      );
+      const prodMemberMatches = exactMemberMatches.filter(item => !isTestLikePath(item.path) && !isScriptOrBenchPath(item.path));
+      const memberPool = prodMemberMatches.length > 0 ? prodMemberMatches : exactMemberMatches;
+      if (memberPool.length === 1) {
+        const hit = memberPool[0]!;
+        const resolved = normalizeGraphTargetSpec(`${hit.path}::${hit.symbol}`);
+        return {
+          resolved,
+          line: hit.line,
+          note: `[SYMBOL-RESOLVED: "${trimmed}" → ${hit.path}::${hit.symbol} (L${hit.line})]`,
+        };
+      }
+      if (memberPool.length > 1) {
+        return { resolved: trimmed, ambiguous: memberPool };
+      }
+    }
     return { resolved: trimmed, notFound: true, ...(didYouMean.length > 0 ? { didYouMean } : {}) };
   }
 
@@ -995,12 +1060,32 @@ export function registerRefsTool(
           }).catch(() => undefined),
         ]);
         const spineHasExactPhrase = spine.ok && /exact phrase/i.test(spine.flowHeader);
+        const conceptQueryTerms = [...new Set(
+          clueQ
+            .toLowerCase()
+            .split(/[^a-z0-9_]+/)
+            .filter(t => t.length >= 3 && !/^(?:how|where|what|why|when|which|does|with|from|into|that|this|they|them|have|been|will|were|your|about|there|their|would|could|should)$/.test(t)),
+        )];
+        const spineTextCorpus = spine.ok
+          ? `${spine.anchor?.path ?? ""} ${spine.anchor?.symbol ?? ""} ${String(spine.text ?? "").split("\n").slice(1).join("\n")}`.toLowerCase()
+          : "";
+        const spineMatchedTermCount = spine.ok
+          ? conceptQueryTerms.filter(t => spineTextCorpus.includes(t)).length
+          : 0;
+        const spineMeetsConceptBar = spine.ok
+          && (
+            spineHasExactPhrase
+            || !looksLikeConceptQuestion
+            || !conceptRes?.lowConfidence
+            || conceptQueryTerms.length < 2
+            || spineMatchedTermCount >= 2
+          );
         const useConcept = Boolean(
           conceptRes
           && conceptRes.ready
           && (
             (conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase)))
-            || (!spine.ok && conceptRes.lowConfidence)
+            || (!spineMeetsConceptBar && conceptRes.lowConfidence)
           ),
         );
         if (useConcept && conceptRes) {
@@ -1705,6 +1790,15 @@ export function registerRefsTool(
             for (const item of nonProdItems) {
               sections.push(`  - ${item.path}:${item.line}${item.symbol ? ` (${item.symbol})` : ""} — ${item.preview}`);
             }
+          }
+          if (callersRes.total > orderedItems.length && callersRes.overflowItems && callersRes.overflowItems.length > 0) {
+            const remainingCount = callersRes.total - orderedItems.length;
+            const overflowShown = callersRes.overflowItems.slice(0, 30);
+            const compactTail = overflowShown.map(c => `${c.path}:${c.line}`).join(", ");
+            const extraAfterOverflow = remainingCount > overflowShown.length
+              ? ` (+${remainingCount - overflowShown.length} more)`
+              : "";
+            sections.push(`  Overflow callers (${remainingCount}): ${compactTail}${extraAfterOverflow}`);
           }
         }
       }

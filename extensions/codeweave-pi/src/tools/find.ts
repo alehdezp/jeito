@@ -13,7 +13,7 @@ import { FIND_OUTPUT_SCHEMA, structuredFindError, structuredFindResult, validati
 import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
 import { normalizeFindArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
-import { markRepoPulseShown, peekRepoPulseForSession } from "../core/frozen-project-map.ts";
+import { markRepoPulseShown, markSubtreePulseShown, peekRepoPulseForSession, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { formatBytes } from "../core/scan-policy.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
@@ -121,11 +121,15 @@ export function registerFindTool(
         const pulseCandidate = !options.callNative && !inCodemode
           ? peekRepoPulseForSession(resolveSeenSessionId(ctx), effectiveCwd, { scopeDir: resolved.scope })
           : undefined;
+        const subtreePulseCandidate = !options.callNative && !inCodemode
+          ? peekSubtreePulseForSession(resolveSeenSessionId(ctx), resolved.scope, root)
+          : undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
           const output = await callNative({ root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
           // The backend owns complete entry units. A single bounded rescan
           // reuses its fitter rather than parsing or clipping a rendered list.
           let text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
+          let relScopePrefix = "";
           if (typeof request.scope === "string" && request.scope.trim() && request.scope.trim() !== ".") {
             const relScope = relative(effectiveCwd, resolved.scope).replace(/\\/g, "/").replace(/\/+$/, "") || request.scope.trim().replace(/\/+$/, "");
             if (relScope && relScope !== "." && !text.includes(`Scope: ${relScope}/`)) {
@@ -134,6 +138,31 @@ export function registerFindTool(
                 ? `${text.slice(0, nlIdx)}\nScope: ${relScope}/${text.slice(nlIdx)}`
                 : `${text}\nScope: ${relScope}/`;
             }
+            if (relScope && relScope !== "." && !relScope.startsWith("..")) {
+              relScopePrefix = relScope;
+            }
+          }
+          // Opus M4: Rewrite scope-stripped entry paths in `find({ scope })` to repo/cwd-relative paths
+          // (e.g. `frontend/src/workbench/OptionSwitcher.tsx`, NOT bare `OptionSwitcher.tsx`) so any path
+          // returned by `find` can be passed verbatim to `read`/`refs`/`edit` without doubling the scope!
+          if (relScopePrefix) {
+            text = text
+              .split("\n")
+              .map(line => {
+                const trimmed = line.trim();
+                if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("Filter:") || trimmed.startsWith("Scope:") || trimmed.startsWith("…")) {
+                  return line;
+                }
+                const m = /^(\S+)(\s{2,}.*)$/.exec(line);
+                if (!m) return line;
+                const entryTok = m[1]!;
+                const rest = m[2]!;
+                if (entryTok === relScopePrefix || entryTok.startsWith(`${relScopePrefix}/`) || entryTok.startsWith("/")) {
+                  return line;
+                }
+                return `${relScopePrefix}/${entryTok}${rest}`;
+              })
+              .join("\n");
           }
           const completeness = output.structured.completeness;
           let complete = completeness.complete !== false;
@@ -157,9 +186,11 @@ export function registerFindTool(
                 counted++;
                 const sizeLabel = formatBytes(st.size);
                 const relFromScope = relative(resolved.scope, absP).replace(/\\/g, "/");
+                const relFromCwd = relative(effectiveCwd, absP).replace(/\\/g, "/");
                 const setHint = (hint: string) => {
                   hintByPath.set(rawP, hint);
                   if (relFromScope && !relFromScope.startsWith("..")) hintByPath.set(relFromScope, hint);
+                  if (relFromCwd && !relFromCwd.startsWith("..")) hintByPath.set(relFromCwd, hint);
                 };
                 if (st.size <= 512 * 1024) {
                   const buf = readFileSync(absP);
@@ -184,7 +215,7 @@ export function registerFindTool(
                 .split("\n")
                 .map(line => {
                   const trimmed = line.trim();
-                  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("Filter:") || trimmed.startsWith("…")) return line;
+                  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("Filter:") || trimmed.startsWith("Scope:") || trimmed.startsWith("…")) return line;
                   const pathToken = line.split(/\s{2,}/, 1)[0]?.trim() ?? "";
                   const hint = hintByPath.get(pathToken);
                   return hint && !line.includes(hint) ? `${line}  ${hint}` : line;
@@ -199,7 +230,7 @@ export function registerFindTool(
             const keptLines: string[] = [];
             let entryCount = 0;
             for (const line of lines) {
-              if (!line || line.startsWith("#") || line.startsWith("Filter:") || line.startsWith("…")) {
+              if (!line || line.startsWith("#") || line.startsWith("Filter:") || line.startsWith("Scope:") || line.startsWith("…")) {
                 keptLines.push(line);
               } else if (entryCount < request.maxEntries) {
                 keptLines.push(line);
@@ -295,7 +326,11 @@ export function registerFindTool(
               },
             }
             : output.structured;
-          const pulsePrefix = pulseCandidate ? `${pulseCandidate.info.text}\n` : "";
+          const pulseLines = [
+            ...(pulseCandidate ? [pulseCandidate.info.text] : []),
+            ...(subtreePulseCandidate ? [subtreePulseCandidate.text] : []),
+          ];
+          const pulsePrefix = pulseLines.length > 0 ? `${pulseLines.join("\n")}\n` : "";
           let conventionSuffix = "";
           if (!inCodemode && !options.callNative && rawEntriesAll.length > 0 && rawEntriesAll.length <= 40) {
             try {
@@ -323,6 +358,7 @@ export function registerFindTool(
           })), normalizations);
           if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
             if (pulseCandidate) markRepoPulseShown(pulseCandidate.key);
+            if (subtreePulseCandidate) markSubtreePulseShown(subtreePulseCandidate.key);
             const structuredCap = request.maxEntries !== undefined
               ? request.maxEntries
               : (inCodemode ? FIND_CODEMODE_MAX_ENTRIES : undefined);

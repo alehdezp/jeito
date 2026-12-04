@@ -1390,19 +1390,24 @@ export function analyzeJsTsValueAst(params: {
     const early = inspectOwnerByName(params.ownerName);
     if (early) return early;
   } else {
-    // Module-level exported arrow / React.memo / forwardRef components are callable symbols, NOT local value-trace variables!
+    // ALL module-level exported `export const/let/var` bindings (and top-level bindings re-exported
+    // via `export { Name }`) — including React contexts (`export const FooContext = createContext(...)`),
+    // arrow components, stores, and constants — are cross-file exported symbols, NOT local-only value-trace variables!
+    const namedReexports = new Set<string>();
+    for (const stmt of sf.statements) {
+      if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          namedReexports.add((el.propertyName ?? el.name).text);
+        }
+      }
+    }
     for (const stmt of sf.statements) {
       if (ts.isVariableStatement(stmt)) {
         const hasExport = Boolean(stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword));
         for (const decl of stmt.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name) && decl.name.text === params.varName && decl.initializer) {
-            const u = unwrapExpr(ts, decl.initializer);
-            const isHocComponent = ts.isCallExpression(u)
-              && /(?:^|\.)(?:memo|forwardRef)$/.test(u.expression.getText(sf).trim());
-            if (hasExport && (ts.isArrowFunction(u) || ts.isFunctionExpression(u) || isHocComponent)) {
-              const sp = spanOfNode(sf, stmt);
-              return { found: true, isCallableMethod: true, ownerName: params.varName, ownerStart: sp.start, ownerEnd: sp.end, declLine: sp.start, hits: [] };
-            }
+          if (ts.isIdentifier(decl.name) && decl.name.text === params.varName && (hasExport || namedReexports.has(params.varName))) {
+            const sp = spanOfNode(sf, stmt);
+            return { found: true, isCallableMethod: true, ownerName: params.varName, ownerStart: sp.start, ownerEnd: sp.end, declLine: sp.start, hits: [] };
           }
         }
       }
@@ -1957,7 +1962,7 @@ export async function isTopLevelStructuralSymbol(canonicalPath: string, symbolNa
 // ---------------------------------------------------------------------------
 
 export interface ImplicitContractSpec {
-  kind: "query_param" | "browser_global";
+  kind: "query_param" | "browser_global" | "testid_literal";
   raw: string;
   key: string;
   label: string;
@@ -2008,6 +2013,15 @@ export function parseImplicitContractQuery(rawTarget: string): ImplicitContractS
       label: `browser-global "${cleanKey}"`,
     };
   }
+  // Kebab-case DOM/testid/event literals (e.g. `option-eliminate`, `data-testid="option-eliminate"`)
+  if (/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/i.test(trimmed) && trimmed.length >= 4 && trimmed.length <= 80) {
+    return {
+      kind: "testid_literal",
+      raw: trimmed,
+      key: trimmed,
+      label: `testid/literal "${trimmed}"`,
+    };
+  }
   return undefined;
 }
 
@@ -2028,11 +2042,17 @@ export async function buildImplicitContractTrace(request: {
   const escKey = escapeRe(contract.key);
   const searchPattern = contract.kind === "query_param"
     ? `(?:useQueryStates?|searchParams\\.(?:get|set|delete|has|append)|params\\.(?:get|set|delete|has)|query\\.(?:get|set)|[?&]${escKey}=|['"\`]${escKey}['"\`])`
-    : escapeRe(contract.key);
+    : contract.kind === "testid_literal"
+      ? `['"\`]${escKey}['"\`]|\\bdata-testid\\s*=\\s*['"\`]?${escKey}\\b`
+      : escapeRe(contract.key);
 
   const rawHits = await runRgCodeSearch({
     projectRoot,
-    pattern: contract.kind === "query_param" ? `['"\`]${escKey}['"\`]|[?&]${escKey}=` : searchPattern,
+    pattern: contract.kind === "query_param"
+      ? `['"\`]${escKey}['"\`]|[?&]${escKey}=`
+      : contract.kind === "testid_literal"
+        ? `['"\`][^'"\`\\n]*${escKey}[^'"\`\\n]*['"\`]|${escKey}`
+        : searchPattern,
     fixed: false,
     ignoreCase: false,
     maxCountPerFile: 12,
@@ -2046,10 +2066,14 @@ export async function buildImplicitContractTrace(request: {
   );
   const writeRe = contract.kind === "query_param"
     ? /(?:replaceState|pushState|\.set\s*\(|\.delete\s*\(|\.append\s*\(|setSearchParams|navigate\s*\(|href\s*=|[?&][^=]+=)/i
-    : /(?:replaceState|pushState|setItem|removeItem|clear\s*\(|dispatchEvent|postMessage|assign\s*\(|replace\s*\(|document\.cookie\s*=)/i;
+    : contract.kind === "testid_literal"
+      ? /(?:data-testid\s*=|data-test\s*=|data-cy\s*=|id\s*=|className\s*=|aria-label\s*=|dispatchEvent|emit\s*\()/i
+      : /(?:replaceState|pushState|setItem|removeItem|clear\s*\(|dispatchEvent|postMessage|assign\s*\(|replace\s*\(|document\.cookie\s*=)/i;
   const readRe = contract.kind === "query_param"
     ? /(?:useQueryStates?|\.get\s*\(|\.has\s*\(|searchParams|URLSearchParams)/i
-    : /(?:getItem|location\.search|location\.hash|location\.pathname|URLSearchParams|addEventListener|document\.cookie(?!\s*=))/i;
+    : contract.kind === "testid_literal"
+      ? /(?:getByTestId|findByTestId|queryByTestId|getAllByTestId|locator\s*\(|querySelector|\[data-testid|addEventListener|on\s*\()/i
+      : /(?:getItem|location\.search|location\.hash|location\.pathname|URLSearchParams|addEventListener|document\.cookie(?!\s*=))/i;
 
   type ContractHit = { canon: string; rel: string; line: number; text: string; role: "WRITE" | "READ" | "SYNC"; isTest: boolean };
   const hitsByFile = new Map<string, { rel: string; isTest: boolean; items: ContractHit[] }>();
@@ -2083,12 +2107,15 @@ export async function buildImplicitContractTrace(request: {
     return aTest - bTest || b[1].items.length - a[1].items.length || a[1].rel.localeCompare(b[1].rel);
   });
   const prodFiles = allFiles.filter(([, f]) => !f.isTest);
-  const chosenFiles = (prodFiles.length > 0 ? prodFiles : allFiles).slice(0, Math.min(request.limit ?? 8, 8));
+  // For testid/literal contracts, surface both prod definitions (data-testid=...) AND test consumers (getByTestId(...))!
+  const chosenFiles = contract.kind === "testid_literal"
+    ? allFiles.slice(0, Math.min(request.limit ?? 8, 8))
+    : (prodFiles.length > 0 ? prodFiles : allFiles).slice(0, Math.min(request.limit ?? 8, 8));
 
   const writers: Array<{ path: string; line: number; preview: string }> = [];
   const readers: Array<{ path: string; line: number; preview: string }> = [];
   for (const [, f] of allFiles) {
-    if (prodFiles.length > 0 && f.isTest) continue;
+    if (contract.kind !== "testid_literal" && prodFiles.length > 0 && f.isTest) continue;
     for (const item of f.items) {
       if (item.role === "WRITE" || item.role === "SYNC") {
         writers.push({ path: item.rel, line: item.line, preview: item.text.slice(0, 100) });

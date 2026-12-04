@@ -131,6 +131,7 @@ function parsePatchSection(input: string): ParsedPatch {
         // immediately followed by `+return _plan_internal(...)`), NEVER when appending a new sibling
         // block/statement that merely reuses boilerplate lines (`useLayoutEffect`, `userEvent.setup()`, `type="button"`, `expect(...)`).
         const entries = pendingMatch.unifiedEntries ?? [];
+        const SAME_CONST_LET_RE = /^(\s*)(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/;
         for (let ei = 0; ei < entries.length; ei++) {
           if (entries[ei]!.kind !== "+") continue;
           let runEnd = ei;
@@ -151,6 +152,17 @@ function parsePatchSection(input: string): ParsedPatch {
               `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(prevEntry.text.trim().slice(0, 60))}, which would duplicate it instead of replacing. Prefix removed lines with '-'.`,
             );
           }
+          // Adjacent omitted-'-' same-name `const`/`let` redeclaration at the same indentation
+          // (e.g. `' ' const x = old()` immediately followed by `+const x = new()`)
+          if (prevEntry?.kind === " ") {
+            const mPrev = SAME_CONST_LET_RE.exec(prevEntry.text);
+            const mPlus = SAME_CONST_LET_RE.exec(firstPlus.text);
+            if (mPrev && mPlus && mPrev[1] === mPlus[1] && mPrev[3] === mPlus[3]) {
+              throw new Error(
+                `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(prevEntry.text.trim().slice(0, 60))}, which would redeclare '${mPrev[3]}' instead of replacing it. Prefix removed lines with '-'.`,
+              );
+            }
+          }
           // Immediate verbatim replacement before a contiguous context anchor line (single-line insertion)
           if (
             nextEntry?.kind === " "
@@ -161,6 +173,15 @@ function parsePatchSection(input: string): ParsedPatch {
             throw new Error(
               `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(nextEntry.text.trim().slice(0, 60))}, which would duplicate it instead of replacing. Prefix removed lines with '-'.`,
             );
+          }
+          if (nextEntry?.kind === " " && nonBlankPlus.length === 1) {
+            const mNext = SAME_CONST_LET_RE.exec(nextEntry.text);
+            const mPlus = SAME_CONST_LET_RE.exec(lastPlus.text);
+            if (mNext && mPlus && mNext[1] === mPlus[1] && mNext[3] === mPlus[3]) {
+              throw new Error(
+                `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on existing line ${JSON.stringify(nextEntry.text.trim().slice(0, 60))}, which would redeclare '${mNext[3]}' instead of replacing it. Prefix removed lines with '-'.`,
+              );
+            }
           }
           ei = runEnd;
         }
@@ -286,9 +307,10 @@ function parsePatchSection(input: string): ParsedPatch {
               if (prevKind === "-" && nextKind === "-") {
                 // Blank line inside a contiguous -OLD block belongs strictly to oldRows.
                 pushNew = false;
-              } else if (prevKind === "+") {
-                // Bare blank line written after a +NEW row (before another +NEW, ' ' context, or next -OLD)
-                // belongs strictly to newRows — never inject a phantom blank into oldRows.
+              } else if (prevKind === "+" && nextKind === "+") {
+                // Bare blank line inside a contiguous +NEW block belongs strictly to newRows.
+                // Bare blank lines before `' '` context or `-` old rows act as `" "` blank context
+                // so Python/TS edits with unprefixed empty lines between `+NEW` and `' ' context` match cleanly!
                 pushOld = false;
               } else if (prevKind === "-" && nextKind === "+") {
                 // Bare empty separator line between -OLD and +NEW is visual spacing, not a literal blank line.

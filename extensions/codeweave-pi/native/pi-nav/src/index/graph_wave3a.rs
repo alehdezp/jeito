@@ -1301,7 +1301,10 @@ struct ConceptCandidate {
 
 fn ensure_fts_populated_if_needed(db_path: &Path) {
     let writer_lock = graph_writer_mutex(db_path);
-    let _writer_guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Never block an interactive read query behind an in-flight background `graph_sync` write lock!
+    let Ok(_writer_guard) = writer_lock.try_lock() else {
+        return;
+    };
     let Ok(mut conn) = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1463,7 +1466,10 @@ fn cache_node_vectors(db_path: &Path, entries: &[(String, String, Vec<f32>)], re
         return;
     }
     let writer_lock = graph_writer_mutex(db_path);
-    let _writer_guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Vector caching is best-effort; never stall an interactive read query on an active writer lock.
+    let Ok(_writer_guard) = writer_lock.try_lock() else {
+        return;
+    };
     let Ok(mut conn) = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2311,9 +2317,15 @@ pub(crate) fn query_concept_cluster(
 
 pub(crate) fn query_did_you_mean(
     conn: &Connection,
-    _canonical_root: &Path,
+    canonical_root: &Path,
     args: &Value,
 ) -> Result<Value, String> {
+    let existing_files: i64 = conn
+        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+        .unwrap_or(0);
+    if existing_files == 0 {
+        return query_did_you_mean_cold(canonical_root, args, None);
+    }
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -2437,6 +2449,205 @@ pub(crate) fn query_did_you_mean(
     }))
 }
 
+pub(crate) fn query_did_you_mean_cold(
+    canonical_root: &Path,
+    args: &Value,
+    context: Option<&OperationContext>,
+) -> Result<Value, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    if query.len() < 3 || query.chars().any(char::is_whitespace) {
+        return Ok(json!({ "ready": true, "coldFallback": true, "items": [] }));
+    }
+    let q_low = query.to_ascii_lowercase();
+    let p3: String = q_low.chars().take(3).collect();
+    let deadline = Instant::now() + std::time::Duration::from_millis(350);
+    let effective_deadline = context
+        .and_then(|c| c.deadline)
+        .map(|d| d.min(deadline))
+        .unwrap_or(deadline);
+    let walk_report = crate::walk::walk_with_extra_ignored(
+        canonical_root,
+        &crate::walk::WalkOptions {
+            visibility: crate::walk::Visibility::Project,
+            policy_root: Some(canonical_root.to_path_buf()),
+            min_depth: 1,
+            max_depth: None,
+            patterns: Vec::new(),
+            deadline: Some(effective_deadline),
+            cancelled: context.map(|c| std::sync::Arc::clone(&c.cancelled)),
+            candidate_cap: Some(2_500),
+        },
+        &[".venv", "venv", "__pycache__", ".next", ".nuxt", "coverage", "vendor", "Pods", "target", "dist", "build"],
+    )?;
+
+    struct ColdScoredSym {
+        path: String,
+        line: u32,
+        symbol: String,
+        preview: String,
+        rank_score: usize,
+        len_diff: usize,
+        exported: bool,
+    }
+    let mut scored: Vec<ColdScoredSym> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let max_allowed_dist = if q_low.len() >= 8 { 3 } else { 2 };
+
+    let extract_decl_ident = |trimmed: &str| -> Option<(String, bool)> {
+        let exported = trimmed.starts_with("export ") || trimmed.starts_with("pub ");
+        let mut rest = trimmed;
+        for prefix in [
+            "export default ", "export ", "pub(crate) ", "pub(super) ", "pub ",
+            "async ", "abstract ", "declare ", "readonly ", "static ", "private ", "protected ", "public ",
+        ] {
+            while let Some(r) = rest.strip_prefix(prefix) {
+                rest = r.trim_start();
+            }
+        }
+        let after_kw = if let Some(r) = rest.strip_prefix("function* ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("function ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("class ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("interface ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("type ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("enum ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("const ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("let ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("def ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("fn ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("struct ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("trait ") {
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("func ") {
+            Some(r)
+        } else {
+            None
+        }?;
+        let ident: String = after_kw
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+            .collect();
+        if ident.len() >= 3 {
+            Some((ident, exported))
+        } else {
+            None
+        }
+    };
+
+    for entry in &walk_report.entries {
+        if Instant::now() >= effective_deadline {
+            break;
+        }
+        if entry.kind != crate::walk::EntryKind::File || entry.size > 512 * 1024 {
+            continue;
+        }
+        let abs_path = if entry.path.is_absolute() {
+            entry.path.clone()
+        } else {
+            canonical_root.join(&entry.path)
+        };
+        if !matches!(crate::lang::detect_file_type(&abs_path), crate::types::FileType::Code(_)) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&abs_path) else {
+            continue;
+        };
+        if !content.to_ascii_lowercase().contains(&p3) {
+            continue;
+        }
+        let rel = abs_path
+            .strip_prefix(canonical_root)
+            .unwrap_or(&abs_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+                continue;
+            }
+            let Some((ident, exported)) = extract_decl_ident(trimmed) else {
+                continue;
+            };
+            let name_low = ident.to_ascii_lowercase();
+            let dist = strsim::levenshtein(&q_low, &name_low);
+            let min_len = q_low.len().min(name_low.len());
+            let max_len = q_low.len().max(name_low.len()).max(1);
+            let len_diff = max_len - min_len;
+            let ratio_ok = min_len * 10 >= max_len * 6;
+            let is_prefix = (name_low.starts_with(&q_low) || (ratio_ok && q_low.starts_with(&name_low))) && name_low.len() >= 3;
+            if dist > max_allowed_dist && !is_prefix {
+                continue;
+            }
+            if dist > 2 && !ratio_ok && !name_low.starts_with(&q_low) {
+                continue;
+            }
+            if !seen.insert((rel.clone(), ident.clone())) {
+                continue;
+            }
+            let rank_score = if dist <= max_allowed_dist && ratio_ok {
+                dist * 10 + len_diff
+            } else if name_low.starts_with(&q_low) {
+                35 + len_diff
+            } else {
+                45 + len_diff
+            };
+            scored.push(ColdScoredSym {
+                path: rel.clone(),
+                line: (idx + 1) as u32,
+                symbol: ident,
+                preview: trimmed.chars().take(120).collect(),
+                rank_score,
+                len_diff,
+                exported,
+            });
+        }
+    }
+    scored.sort_by(|a, b| {
+        a.rank_score
+            .cmp(&b.rank_score)
+            .then_with(|| a.len_diff.cmp(&b.len_diff))
+            .then_with(|| b.exported.cmp(&a.exported))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    let items: Vec<Value> = scored
+        .into_iter()
+        .take(limit)
+        .map(|s| {
+            json!({
+                "path": s.path,
+                "line": s.line,
+                "symbol": s.symbol,
+                "preview": s.preview,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ready": true,
+        "coldFallback": true,
+        "items": items,
+    }))
+}
 pub(crate) fn query_file_symbol_spans(
     conn: &Connection,
     canonical_root: &Path,

@@ -2,7 +2,7 @@
 // `textDocument/rename` (`WorkspaceEdit`), syntax-gated and applied atomically with full rollback.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { basename, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isInsideRoot } from "./doc-code-index.ts";
@@ -276,13 +276,28 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
 
-  // Cold tsserver project-load race recovery: when LSP only edited <=1 file while pi-nav / direct
-  // importers show external caller files, preload up to 8 direct importers via didOpen, wait ~250ms
-  // for tsserver project graph readiness, and re-query textDocument/rename once!
-  if (!params.renameProvider && editsByFile.size <= 1) {
+  // Cold tsserver project-load race & barrel re-export recovery:
+  // When LSP edited <=1 file OR touched/is imported by a barrel file (`index.ts`/`index.tsx`/etc.),
+  // transitively collect direct importers + 1-hop importers of barrel files via `didOpen`, wait ~250ms
+  // for tsserver project graph readiness, and re-query `textDocument/rename` once so barrel consumers
+  // (`import { foo } from "./index"`) are updated cleanly without leaving an `export { bar as foo }` alias!
+  const isBarrelPath = (filePath: string): boolean => /^index\.(?:[cm]?[jt]sx?|d\.ts)$/i.test(basename(filePath));
+  const touchedBarrel = [...editsByFile.keys()].some(isBarrelPath);
+  const touchedHasAliasReexport = [...editsByFile.entries()].some(([filePath, fileEdits]) =>
+    isBarrelPath(filePath) && fileEdits.some(e => /\bas\b/.test(e.newText)),
+  );
+  if (!params.renameProvider && (editsByFile.size <= 1 || touchedBarrel || touchedHasAliasReexport)) {
     const identAtCursor = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(targetLines[line0]!.slice(character0))?.[0] || effectiveSymbolName;
     const relTarget = relative(canonRoot, canonicalTarget).replace(/\\/g, "/");
     const externalCandidates = new Set<string>();
+    const barrelFiles = new Set<string>();
+    for (const editedPath of editsByFile.keys()) {
+      if (isBarrelPath(editedPath)) {
+        let canon = editedPath;
+        try { if (existsSync(editedPath)) canon = canonicalExistingPath(editedPath); } catch {}
+        barrelFiles.add(canon);
+      }
+    }
     try {
       const callersRes = identAtCursor && relTarget && !relTarget.startsWith("..")
         ? await graphCallers(`${relTarget}::${identAtCursor}`, { cwd: canonRoot, limit: 12, signal: params.signal }).catch(() => undefined)
@@ -292,30 +307,70 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
         let canon = abs;
         try { if (existsSync(abs)) canon = canonicalExistingPath(abs); } catch {}
         if (canon !== canonicalTarget && existsSync(canon)) externalCandidates.add(canon);
-        if (externalCandidates.size >= 8) break;
+        if (isBarrelPath(canon) && existsSync(canon)) barrelFiles.add(canon);
+        if (externalCandidates.size >= 12) break;
       }
       const directImporters = findDirectImportersFast(canonRoot, canonicalTarget, canonRoot, { maxFiles: 12, excludeCanonical: canonicalTarget });
       for (const raw of directImporters) {
-        if (externalCandidates.size >= 8) break;
+        if (externalCandidates.size >= 12) break;
         if (!raw) continue;
         const abs = resolve(canonRoot, raw);
         let canon = abs;
         try { if (existsSync(abs)) canon = canonicalExistingPath(abs); } catch {}
         if (canon !== canonicalTarget && existsSync(canon)) externalCandidates.add(canon);
+        if (isBarrelPath(canon) && existsSync(canon)) barrelFiles.add(canon);
+      }
+      // Transitively collect 1-hop importers of every barrel file re-exporting this symbol!
+      for (const barrelCanon of barrelFiles) {
+        if (externalCandidates.size >= 12) break;
+        const barrelDirect = findDirectImportersFast(canonRoot, barrelCanon, canonRoot, { maxFiles: 12, excludeCanonical: barrelCanon });
+        for (const raw of barrelDirect) {
+          if (externalCandidates.size >= 12) break;
+          if (!raw) continue;
+          const abs = resolve(canonRoot, raw);
+          let canon = abs;
+          try { if (existsSync(abs)) canon = canonicalExistingPath(abs); } catch {}
+          if (canon !== canonicalTarget && canon !== barrelCanon && existsSync(canon)) {
+            externalCandidates.add(canon);
+          }
+        }
+        const relBarrel = relative(canonRoot, barrelCanon).replace(/\\/g, "/");
+        if (relBarrel && !relBarrel.startsWith("..") && externalCandidates.size < 12) {
+          const barrelCallers = await graphCallers(relBarrel, { cwd: canonRoot, limit: 12, signal: params.signal }).catch(() => undefined);
+          for (const item of barrelCallers?.ok ? barrelCallers.items : []) {
+            if (externalCandidates.size >= 12) break;
+            const abs = resolve(canonRoot, item.path);
+            let canon = abs;
+            try { if (existsSync(abs)) canon = canonicalExistingPath(abs); } catch {}
+            if (canon !== canonicalTarget && canon !== barrelCanon && existsSync(canon)) {
+              externalCandidates.add(canon);
+            }
+          }
+        }
       }
     } catch {}
-    if (externalCandidates.size > 0) {
+    const existingEditedCanon = new Set<string>(
+      [...editsByFile.keys()].map(p => {
+        try { return existsSync(p) ? canonicalExistingPath(p) : p; } catch { return p; }
+      }),
+    );
+    const hasUnloadedCandidate = [...externalCandidates].some(c => !existingEditedCanon.has(c));
+    if (externalCandidates.size > 0 && (editsByFile.size <= 1 || hasUnloadedCandidate || touchedHasAliasReexport)) {
       try {
         const retryEdit = await queryLspRename(canonicalTarget, line0, character0, newName, {
           root: canonRoot,
           timeoutMs: params.timeoutMs ?? 8_000,
           signal: params.signal,
-          preloadFiles: [...externalCandidates].slice(0, 8),
+          preloadFiles: [...externalCandidates].slice(0, 12),
           settleMs: 250,
         });
         if (retryEdit && typeof retryEdit === "object") {
           const retryByFile = collectWorkspaceEdits(retryEdit);
-          if (retryByFile.size > editsByFile.size) {
+          const retryRemovesAlias = touchedHasAliasReexport
+            && ![...retryByFile.entries()].some(([filePath, fileEdits]) =>
+              isBarrelPath(filePath) && fileEdits.some(e => /\bas\b/.test(e.newText)),
+            );
+          if (retryByFile.size > editsByFile.size || (retryByFile.size >= editsByFile.size && retryRemovesAlias)) {
             editsByFile.clear();
             for (const [k, v] of retryByFile.entries()) editsByFile.set(k, v);
           }

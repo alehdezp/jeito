@@ -638,6 +638,7 @@ export interface RepoPulseInfo {
 
 const MAX_PULSE_SESSIONS = 256;
 const shownRepoPulseKeys = new Set<string>();
+const shownSubtreePulseKeys = new Set<string>();
 
 function readGitBranchFast(projectRoot: string): { branch: string; isWorktree: boolean } | undefined {
   const dirs = resolveGitDirFast(projectRoot);
@@ -926,10 +927,205 @@ export function markRepoPulseShown(key: string): void {
 export function resetRepoPulseState(sessionId?: string): void {
   if (!sessionId) {
     shownRepoPulseKeys.clear();
+    shownSubtreePulseKeys.clear();
     return;
   }
   const prefix = `${String(sessionId)}\0`;
   for (const key of [...shownRepoPulseKeys]) {
     if (key.startsWith(prefix)) shownRepoPulseKeys.delete(key);
   }
+  for (const key of [...shownSubtreePulseKeys]) {
+    if (key.startsWith(prefix)) shownSubtreePulseKeys.delete(key);
+  }
+}
+
+// ============================================================================
+// Opus M3: Subtree-Aware Verify Recipes (`[Subtree Pulse · frontend · vitest projects: ...]`)
+// ============================================================================
+
+const VITEST_CONFIG_NAMES = [
+  "vitest.config.ts",
+  "vitest.config.mts",
+  "vitest.config.js",
+  "vitest.config.mjs",
+  "vitest.config.cjs",
+  "vitest.workspace.ts",
+  "vitest.workspace.mts",
+  "vitest.workspace.js",
+  "vitest.workspace.mjs",
+  "vitest.workspace.json",
+];
+
+export function extractVitestProjectNames(configText: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const addName = (raw: string) => {
+    const clean = raw.trim();
+    if (clean && clean.length <= 48 && !seen.has(clean)) {
+      seen.add(clean);
+      names.push(clean);
+    }
+  };
+  // Match `projects: [ ... ]` or `workspace` array in Vitest config (skipping line comments)
+  const stripped = configText
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+  const projIdx = stripped.search(/\bprojects\s*:\s*\[/);
+  const slice = projIdx >= 0 ? stripped.slice(projIdx) : stripped;
+  if (projIdx >= 0) {
+    // Walk bracket depth from the opening `[` of `projects: [`
+    const openBracket = slice.indexOf("[");
+    let depth = 0;
+    let endIdx = slice.length;
+    for (let i = openBracket; i < slice.length; i++) {
+      const ch = slice[i];
+      if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) { endIdx = i + 1; break; }
+      }
+    }
+    const projBlock = slice.slice(openBracket, endIdx);
+    const nameRe = /\bname\s*:\s*['"`]([^'"`\n]+)['"`]/g;
+    let m: RegExpExecArray | null;
+    while ((m = nameRe.exec(projBlock)) !== null) {
+      addName(m[1]!);
+      if (names.length >= 12) break;
+    }
+    if (names.length === 0) {
+      // String workspace paths like `projects: ['packages/*', 'apps/web']`
+      const strRe = /['"`]([A-Za-z0-9_./*-]+)['"`]/g;
+      while ((m = strRe.exec(projBlock)) !== null) {
+        if (!m[1]!.startsWith("./src/") && !m[1]!.includes(".test.")) addName(m[1]!);
+        if (names.length >= 8) break;
+      }
+    }
+  } else if (/^\s*\[/.test(stripped.trim())) {
+    // vitest.workspace.json or default-exported array
+    const nameRe = /["']name["']\s*:\s*["']([^"'\n]+)["']|\bname\s*:\s*['"`]([^'"`\n]+)['"`]/g;
+    let m: RegExpExecArray | null;
+    while ((m = nameRe.exec(stripped)) !== null) {
+      addName((m[1] ?? m[2])!);
+      if (names.length >= 12) break;
+    }
+  }
+  return names;
+}
+
+function findNearestSubpackageDir(targetPath: string, canonicalRoot: string): string | undefined {
+  let cur: string;
+  try {
+    const abs = resolve(targetPath);
+    const canon = existsSync(abs) ? realpathSync(abs) : abs;
+    cur = existsSync(canon) && statSync(canon).isFile() ? dirname(canon) : canon;
+  } catch {
+    return undefined;
+  }
+  if (!cur.startsWith(`${canonicalRoot}/`) && cur !== canonicalRoot) return undefined;
+  let depth = 0;
+  while (cur !== canonicalRoot && cur.startsWith(`${canonicalRoot}/`) && depth < 12) {
+    depth++;
+    const base = basename(cur);
+    if (base === "node_modules" || base === ".git") return undefined;
+    const hasVitest = VITEST_CONFIG_NAMES.some(n => existsSync(join(cur, n)));
+    const hasSubPkg = existsSync(join(cur, "package.json"))
+      || existsSync(join(cur, "pyproject.toml"))
+      || existsSync(join(cur, "Cargo.toml"))
+      || existsSync(join(cur, "go.mod"));
+    if (hasVitest || hasSubPkg) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+export function buildSubtreePulseNote(
+  targetPath: string,
+  projectRoot: string,
+): { subtreeRoot: string; relDir: string; vitestProjects: string[]; testScript?: string; text: string } | undefined {
+  if (!targetPath || !projectRoot) return undefined;
+  let canonRoot: string;
+  try {
+    canonRoot = realpathSync(projectRoot);
+  } catch {
+    canonRoot = resolve(projectRoot);
+  }
+  const subDir = findNearestSubpackageDir(targetPath, canonRoot);
+  if (!subDir) return undefined;
+  const relDir = relative(canonRoot, subDir).replace(/\\/g, "/");
+  if (!relDir || relDir.startsWith("..") || relDir.includes("node_modules")) return undefined;
+
+  let vitestProjects: string[] = [];
+  for (const cfgName of VITEST_CONFIG_NAMES) {
+    const cfgPath = join(subDir, cfgName);
+    if (!existsSync(cfgPath)) continue;
+    try {
+      const st = statSync(cfgPath);
+      if (!st.isFile() || st.size > 128 * 1024) continue;
+      const raw = readFileSync(cfgPath, "utf8");
+      const found = extractVitestProjectNames(raw);
+      if (found.length > 0) {
+        vitestProjects = found;
+        break;
+      }
+    } catch {}
+  }
+
+  let testScript: string | undefined;
+  const pkgPath = join(subDir, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const st = statSync(pkgPath);
+      if (st.isFile() && st.size <= MAX_PKG_JSON_BYTES) {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+        const s = pkg?.scripts ?? {};
+        const raw = typeof s["test:unit"] === "string"
+          ? s["test:unit"]
+          : typeof s["test:run"] === "string"
+            ? s["test:run"]
+            : typeof s.test === "string"
+              ? s.test
+              : undefined;
+        if (raw && raw.trim()) {
+          const clean = raw.replace(/\s+/g, " ").trim();
+          testScript = clean.length > 48 ? `${clean.slice(0, 45)}...` : clean;
+        }
+      }
+    } catch {}
+  }
+
+  // Emit only when there is concrete subtree verify signal (Vitest project names or distinct subpackage test script).
+  if (vitestProjects.length === 0 && !testScript) return undefined;
+  const parts = [`Subtree Pulse`, relDir];
+  if (vitestProjects.length > 0) parts.push(`vitest projects: ${vitestProjects.join(", ")}`);
+  if (testScript) parts.push(`test: ${JSON.stringify(testScript)}`);
+  return {
+    subtreeRoot: subDir,
+    relDir,
+    vitestProjects,
+    ...(testScript ? { testScript } : {}),
+    text: `[${parts.join(" · ")}]`,
+  };
+}
+
+/** Return a 1-time `[Subtree Pulse · <subDir> · ...]` note per `(sessionId, subtreeRoot)`. */
+export function peekSubtreePulseForSession(
+  sessionId: string,
+  targetPath: string,
+  projectRoot: string,
+): { key: string; text: string } | undefined {
+  const note = buildSubtreePulseNote(targetPath, projectRoot);
+  if (!note) return undefined;
+  const key = `${String(sessionId || "default")}\0subtree\0${note.subtreeRoot}`;
+  if (shownSubtreePulseKeys.has(key)) return undefined;
+  return { key, text: note.text };
+}
+
+export function markSubtreePulseShown(key: string): void {
+  if (shownSubtreePulseKeys.size >= MAX_PULSE_SESSIONS * 2 && !shownSubtreePulseKeys.has(key)) {
+    const oldest = shownSubtreePulseKeys.values().next().value;
+    if (oldest !== undefined) shownSubtreePulseKeys.delete(oldest);
+  }
+  shownSubtreePulseKeys.add(key);
 }

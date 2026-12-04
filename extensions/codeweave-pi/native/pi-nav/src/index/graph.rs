@@ -571,6 +571,8 @@ struct FileExtract {
 pub(crate) struct GraphSyncResult {
     pub(crate) ok: bool,
     pub(crate) status: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) partial: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
     pub(crate) capped: bool,
@@ -974,6 +976,10 @@ fn extract_bytes_graph(
     }
 
     // Deduplicate & drop ultra-generic stdlib noise refs per file before persistence (5-8x smaller DB & faster sync)
+    // Also deduplicate extracted `nodes` by `n.id` so `nodes` (PRIMARY KEY) and `nodes_fts` (no PK)
+    // can never drift on duplicate-line definitions (e.g. bash/sh scripts emitting the same `name@line` twice).
+    let mut seen_node_id: HashSet<String> = HashSet::with_capacity(nodes.len());
+    nodes.retain(|n| seen_node_id.insert(n.id.clone()));
     let mut seen_ref: HashSet<(String, String, String, String)> = HashSet::with_capacity(raw_refs.len());
     let mut compact_refs: Vec<RawRefRecord> = Vec::with_capacity(raw_refs.len() / 2 + 8);
     for r in raw_refs {
@@ -6290,6 +6296,7 @@ fn graph_sync_internal(
         return Ok(GraphSyncResult {
             ok: false,
             status: "skipped_unsafe_root",
+            partial: false,
             reason: Some(reason),
             capped: false,
             seeded_from_worktree: false,
@@ -6416,6 +6423,7 @@ fn graph_sync_internal(
                                 return Ok(GraphSyncResult {
                                     ok: true,
                                     status: "ok",
+                                    partial: false,
                                     reason: None,
                                     capped: false,
                                     seeded_from_worktree: false,
@@ -6492,6 +6500,37 @@ fn graph_sync_internal(
             GRAPH_SKIP_DIRS,
         )?;
 
+        if !walk_report.complete {
+            // Bounded sync hit its deadline or was cancelled mid-walk: NEVER compute `deleted` or
+            // prune unwalked files from `graph.sqlite`! Preserve all existing graph rows intact.
+            let st = graph_status(&canonical_root)?;
+            return Ok(GraphSyncResult {
+                ok: false,
+                status: "partial_deadline",
+                partial: true,
+                reason: Some(format!(
+                    "Walk stopped before completing ({}); preserved existing graph ({} files) without pruning.",
+                    walk_report
+                        .reason
+                        .map(|r| format!("{r:?}"))
+                        .unwrap_or_else(|| "deadline_or_cancelled".to_string()),
+                    st.files
+                )),
+                capped: false,
+                seeded_from_worktree,
+                db_path: db_path.to_string_lossy().into_owned(),
+                total_files: st.files,
+                files_parsed: 0,
+                files_deleted: 0,
+                partial_files: st.partial_files,
+                nodes: st.nodes,
+                edges: st.edges,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                hits_iterations: 0,
+                targeted: false,
+            });
+        }
+
         let max_files = max_files_override.unwrap_or(MAX_AUTO_SYNC_FILES);
         let max_bytes = max_bytes_override.unwrap_or(MAX_AUTO_SYNC_BYTES);
         let enforce_cap = !force;
@@ -6527,6 +6566,7 @@ fn graph_sync_internal(
                 return Ok(GraphSyncResult {
                     ok: false,
                     status: "capped_background_limit",
+                    partial: false,
                     reason: Some(format!(
                         "Workspace exceeds background auto-sync cap ({max_files} files / {} MiB); falling back to scoped on-demand indexing",
                         max_bytes / (1024 * 1024)
@@ -6639,6 +6679,7 @@ fn graph_sync_internal(
             return Ok(GraphSyncResult {
                 ok: true,
                 status: "ok",
+                partial: false,
                 reason: None,
                 capped: false,
                 seeded_from_worktree,
@@ -6682,9 +6723,40 @@ fn graph_sync_internal(
 
         let files_parsed = extracts.len();
         let files_deleted = deleted.len();
-        let is_small_incremental = !force
-            && !existing.is_empty()
-            && (files_parsed + files_deleted) <= 32;
+        if cancelled
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            && extracts.len() < changed.len()
+        {
+            let st = graph_status(&canonical_root)?;
+            return Ok(GraphSyncResult {
+                ok: false,
+                status: "partial_deadline",
+                partial: true,
+                reason: Some(format!(
+                    "Graph extraction cancelled mid-sync ({}/{} files); preserved existing graph ({} files) without pruning.",
+                    extracts.len(),
+                    changed.len(),
+                    st.files
+                )),
+                capped: false,
+                seeded_from_worktree,
+                db_path: db_path.to_string_lossy().into_owned(),
+                total_files: st.files,
+                files_parsed: 0,
+                files_deleted: 0,
+                partial_files: st.partial_files,
+                nodes: st.nodes,
+                edges: st.edges,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                hits_iterations: 0,
+                targeted: false,
+            });
+        }
+        // Any non-force sync on a non-empty DB holds only changed/new files in `extracts`;
+        // it MUST use the incremental path and NEVER wipe unchanged rows via the cold path.
+        let is_incremental = !force && !existing.is_empty();
+        let _ = files_parsed + files_deleted;
 
         let mut res = apply_extracts_and_resolve(
             &mut conn,
@@ -6692,7 +6764,7 @@ fn graph_sync_internal(
             &canonical_root,
             &extracts,
             &deleted,
-            is_small_incremental,
+            is_incremental,
             false,
             started,
         )?;
@@ -6751,6 +6823,7 @@ fn sync_targeted_paths(
         return Ok(GraphSyncResult {
             ok: true,
             status: "ok",
+            partial: false,
             reason: None,
             capped: false,
             seeded_from_worktree: false,
@@ -6950,7 +7023,11 @@ fn apply_extracts_and_resolve(
                         ext.package_key,
                     ])
                     .map_err(|e| format!("insert file {}: {e}", ext.rel_path))?;
+                let mut seen_node_ids: HashSet<&str> = HashSet::with_capacity(ext.nodes.len());
                 for n in &ext.nodes {
+                    if !seen_node_ids.insert(n.id.as_str()) {
+                        continue;
+                    }
                     total_nodes += 1;
                     let (a, h) = hits_map.get(&n.id).copied().unwrap_or((0.0, 0.0));
                     ins_node
@@ -7078,6 +7155,7 @@ fn apply_extracts_and_resolve(
         return Ok(GraphSyncResult {
             ok: true,
             status: "ok",
+            partial: false,
             reason: None,
             capped: false,
             seeded_from_worktree: false,
@@ -7424,8 +7502,12 @@ fn apply_extracts_and_resolve(
                     .map(|e| (e.line, e.target_symbol.as_str()))
                     .collect();
                 sorted_file_edges.sort_unstable_by_key(|(line, _)| *line);
+                let mut seen_fts_ids: HashSet<&str> = HashSet::with_capacity(ext.nodes.len());
                 for n in &ext.nodes {
                     if n.kind != "file" {
+                        if !seen_fts_ids.insert(n.id.as_str()) {
+                            continue;
+                        }
                         let callees: Vec<&str> = if matches!(n.kind.as_str(), "function" | "method") {
                             crate::index::graph_wave3a::collect_callee_symbols_in_range(
                                 &sorted_file_edges,
@@ -7556,6 +7638,7 @@ fn apply_extracts_and_resolve(
     Ok(GraphSyncResult {
         ok: true,
         status: "ok",
+        partial: false,
         reason: None,
         capped: false,
         seeded_from_worktree: false,
@@ -7775,14 +7858,16 @@ pub(crate) fn query_graph_with_resolver(
         .canonicalize()
         .unwrap_or_else(|_| normalize_path(root));
     let db_path = graph_db_path(&canonical_root);
-    let Some(conn) = open_graph_reader(&db_path)? else {
-        return Ok(json!({ "ready": false, "dbPath": db_path.to_string_lossy() }));
-    };
-
     let op = args
         .get("op")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required 'op' parameter".to_string())?;
+    let Some(conn) = open_graph_reader(&db_path)? else {
+        if op == "did_you_mean" {
+            return crate::index::graph_wave3a::query_did_you_mean_cold(&canonical_root, args, context);
+        }
+        return Ok(json!({ "ready": false, "dbPath": db_path.to_string_lossy() }));
+    };
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -7884,6 +7969,7 @@ pub(crate) fn query_graph_with_resolver(
         "concept_cluster" => crate::index::graph_wave3a::query_concept_cluster(&conn, &db_path, &canonical_root, args, context),
         "file_neighbors" => crate::index::graph_wave3a::query_file_neighbors(&conn, &canonical_root, args),
         "did_you_mean" => crate::index::graph_wave3a::query_did_you_mean(&conn, &canonical_root, args),
+        "did_you_mean_cold" => crate::index::graph_wave3a::query_did_you_mean_cold(&canonical_root, args, context),
         "file_symbol_spans" => crate::index::graph_wave3a::query_file_symbol_spans(&conn, &canonical_root, args),
         "ranked_nodes" => crate::index::graph_wave3a::query_ranked_nodes(&conn, &canonical_root, args),
         other => Err(format!("unknown graphQuery op: {other}")),
@@ -14062,6 +14148,78 @@ pub fn check_dir_prop() {
                 dir_prop_only["testCallers"].as_u64().unwrap() >= 1,
                 "src/prop_dir/mod.rs must count as test: {dir_prop_only}"
             );
+        });
+    }
+
+    #[test]
+    fn wave7a_partial_deadline_never_wipes_existing_graph_and_fts_dedupes_and_cold_did_you_mean_works() {
+        with_isolated_state_home(|_| {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(root.path().join("src")).unwrap();
+            for i in 0..12 {
+                fs::write(
+                    root.path().join(format!("src/mod_{i}.ts")),
+                    format!("export function computeBudgetMetric_{i}(x: number) {{ return x + {i}; }}\n"),
+                )
+                .unwrap();
+            }
+            // Bash script that defines the same function name on the same line (or twice) to test FTS dedupe
+            fs::write(
+                root.path().join("src/pull.sh"),
+                "#!/usr/bin/env bash\nnewest_stamp() { echo 1; }; newest_stamp() { echo 2; }\n",
+            )
+            .unwrap();
+
+            // 1. Cold `did_you_mean` works BEFORE any graph.sqlite exists!
+            let cold_dym = query_graph(
+                root.path(),
+                &json!({ "op": "did_you_mean", "query": "computeBudgetMetrc_1", "limit": 5 }),
+                None,
+            )
+            .unwrap();
+            assert_eq!(cold_dym["ready"], true, "cold did_you_mean must be ready: {cold_dym}");
+            let cold_items = cold_dym["items"].as_array().unwrap();
+            assert!(
+                cold_items.iter().any(|it| it["symbol"] == "computeBudgetMetric_1"),
+                "cold did_you_mean must suggest computeBudgetMetric_1: {cold_dym}"
+            );
+
+            // 2. Full sync populates all 13 files and keeps nodes_fts count strictly equal to nodes (kind != 'file')!
+            let resolver = ModuleResolver::new(root.path());
+            let sync1 = graph_sync(root.path(), &resolver, None, false, None).unwrap();
+            assert!(sync1.ok);
+            assert_eq!(sync1.total_files, 13);
+            let canon_root = root.path().canonicalize().unwrap();
+            let db_path = graph_db_path(&canon_root);
+            let conn = open_graph_reader(&db_path).unwrap().unwrap();
+            let node_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nodes WHERE kind != 'file'", [], |r| r.get(0))
+                .unwrap();
+            let fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nodes_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                fts_count, node_count,
+                "nodes_fts count ({fts_count}) must equal non-file nodes count ({node_count}) with zero duplicates!"
+            );
+            drop(conn);
+
+            // 3. Partial-deadline walk (already-expired deadline) MUST NEVER prune/delete existing graph files!
+            let expired_ctx = OperationContext {
+                root: root.path().to_path_buf(),
+                deadline: Some(Instant::now() - std::time::Duration::from_millis(5)),
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                confine_to_root: false,
+                read_format: crate::dispatch::ReadFormat::Plain,
+            };
+            let partial_sync = graph_sync(root.path(), &resolver, None, false, Some(&expired_ctx)).unwrap();
+            assert_eq!(partial_sync.status, "partial_deadline");
+            assert!(partial_sync.partial, "partial flag must be true on partial_deadline");
+            assert_eq!(partial_sync.files_deleted, 0, "MUST NEVER delete files on partial deadline walk");
+            assert_eq!(partial_sync.total_files, 13, "all 13 existing files must stay intact");
+
+            let st_after = graph_status(&canon_root).unwrap();
+            assert_eq!(st_after.files, 13, "graph.sqlite must still hold all 13 files after partial deadline sync");
         });
     }
 }

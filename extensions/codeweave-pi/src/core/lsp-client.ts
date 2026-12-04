@@ -742,6 +742,15 @@ export class LspConnection {
         rootPath: this.root,
         rootUri,
         workspaceFolders: [{ uri: rootUri, name: basename(this.root) || this.root }],
+        ...(this.spec.id === "typescript"
+          ? {
+            initializationOptions: {
+              preferences: {
+                providePrefixAndSuffixTextForRename: false,
+              },
+            },
+          }
+          : {}),
         capabilities: {
           general: { positionEncodings: ["utf-16"] },
           textDocument: {

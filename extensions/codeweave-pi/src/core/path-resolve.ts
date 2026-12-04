@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
@@ -16,9 +16,40 @@ export function expandTilde(input: string, home = homedir()): string {
   return cleaned;
 }
 
+export function dedupeDoubledScopePath(cwd: string, input: string): string | undefined {
+  const expanded = expandTilde(input);
+  if (!expanded || isAbsolute(expanded)) return undefined;
+  const direct = resolve(cwd, expanded);
+  if (existsSync(direct)) return undefined;
+  const norm = expanded.replace(/\\/g, "/").replace(/^\.\//, "");
+  const segs = norm.split("/").filter(Boolean);
+  if (segs.length < 3) return undefined;
+  const maxPrefix = Math.floor((segs.length - 1) / 2);
+  for (let k = maxPrefix; k >= 1; k--) {
+    let repeated = true;
+    for (let i = 0; i < k; i++) {
+      if (segs[i] !== segs[k + i]) {
+        repeated = false;
+        break;
+      }
+    }
+    if (!repeated) continue;
+    const dedupedRel = [...segs.slice(0, k), ...segs.slice(2 * k)].join("/");
+    const candidate = resolve(cwd, dedupedRel);
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export function resolvePath(cwd: string, input: string): string {
   const expanded = expandTilde(input);
-  return isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
+  if (isAbsolute(expanded)) return expanded;
+  const direct = resolve(cwd, expanded);
+  if (!existsSync(direct)) {
+    const deduped = dedupeDoubledScopePath(cwd, expanded);
+    if (deduped) return deduped;
+  }
+  return direct;
 }
 
 export function canonicalExistingPath(path: string): string {

@@ -25,6 +25,9 @@ import { snapshots } from "../core/snapshot-store.ts";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
+import { markSubtreePulseShown, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
+import { computeTag } from "../core/snapshot-store.ts";
+import { displayPath } from "../core/path-resolve.ts";
 
 const SUITE_PLAYBOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../docs/playbooks");
 
@@ -1438,6 +1441,34 @@ export function registerReadTool(
           }
         }
         let text = `${fuzzyPrefix}${staleHashNotice}${result.text}`;
+        // Opus M2: Auto-unwrap pure JS/TS/MJS/DTS re-export stubs (especially in `node_modules/` or barrel `index.*`)
+        if (
+          playbookRes.kind !== "resolved"
+          && !isRefused
+          && !result.raw
+          && !result.image
+          && !result.isDirectory
+          && !isConditionalHash
+          && !parsedTarget.explicitSelector
+          && !parsedTarget.selector
+          && result.canonicalPath
+        ) {
+          try {
+            const unwrapped = autoUnwrapPureReexportStub({
+              canonicalPath: result.canonicalPath,
+              rawText: result.rawText,
+              cwd: effectiveCwd,
+              maxInlinedLines: 200,
+              redactSecrets: request.redactSecrets,
+            });
+            if (unwrapped) {
+              const candidate = `${text}\n\n${unwrapped}`;
+              if (referenceTokenCount(candidate) <= tokenCeiling) {
+                text = candidate;
+              }
+            }
+          } catch {}
+        }
         const extractSymbolHint = (selector: string | undefined): string | undefined => {
           if (!selector) return undefined;
           const trimmed = selector.trim();
@@ -1568,6 +1599,16 @@ export function registerReadTool(
           && !isConditionalHash
           && result.canonicalPath
         ) {
+          try {
+            const subtreePulse = peekSubtreePulseForSession(seenSessionId, result.canonicalPath, projectRoot);
+            if (subtreePulse) {
+              const candidate = `${subtreePulse.text}\n${text}`;
+              if (referenceTokenCount(candidate) <= tokenCeiling) {
+                text = candidate;
+                markSubtreePulseShown(subtreePulse.key);
+              }
+            }
+          } catch {}
           try {
             const primed = primeSubfolderConventions({
               sessionId: seenSessionId,
@@ -1850,6 +1891,28 @@ export function registerReadTool(
         }
       }
       let batchText = batchHints.length > 0 ? `${batchHints.join("\n")}\n${result.text}` : result.text;
+      // Opus M1: Cross-file shared-state header on batch `read({ paths })` with >=3 workspace code files
+      try {
+        const sharedHeader = buildBatchSharedStateHeader(result.files);
+        if (sharedHeader) {
+          batchText = `${sharedHeader}\n\n${batchText}`;
+        }
+      } catch {}
+      // Opus M3: 1-time Subtree Pulse when batch read touches a subpackage (e.g. `frontend/` with Vitest projects)
+      if (!inCodemode) {
+        try {
+          const batchRoot = detectProjectRoot(effectiveCwd).root;
+          for (const f of result.files) {
+            if (f.status !== "shown" || !f.canonicalPath) continue;
+            const sp = peekSubtreePulseForSession(seenSessionId, f.canonicalPath, batchRoot);
+            if (sp) {
+              batchText = `${sp.text}\n${batchText}`;
+              markSubtreePulseShown(sp.key);
+              break;
+            }
+          }
+        } catch {}
+      }
       if (playbookBatchMap.size > 0) {
         for (const pb of playbookBatchMap.values()) {
           batchText = scrubPlaybookHostPath(batchText, pb);
@@ -2034,4 +2097,422 @@ function splitMultiFilePaths(raw: string): string[] | undefined {
     else grouped[grouped.length - 1] += `,${segment}`;
   }
   return grouped.length >= 2 && grouped.length <= 8 ? grouped : undefined;
+}
+
+// ============================================================================
+// Opus M2: Auto-Unwrap Pure JS/TS/MJS/DTS Re-Export Stubs (`<=30` non-empty lines)
+// ============================================================================
+
+const REEXPORT_STUB_EXT_RE = /\.(?:[cm]?[jt]sx?|d\.[cm]?ts)$/i;
+
+function stripCommentsAndDirectivesForStub(source: string): string {
+  let s = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "");
+  // Remove pure directives & CJS __esModule boilerplate
+  s = s.replace(/^\s*['"]use (?:client|strict|server)['"]\s*;?\s*$/gm, "");
+  s = s.replace(/^\s*Object\.defineProperty\s*\(\s*exports\s*,\s*['"]__esModule['"][^)]*\)\s*;?\s*$/gm, "");
+  return s;
+}
+
+function extractPureReexportTargets(source: string): string[] | undefined {
+  const cleaned = stripCommentsAndDirectivesForStub(source);
+  const nonEmptyLines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > 30) return undefined;
+
+  const collapsed = nonEmptyLines.join("\n");
+  let rem = collapsed;
+  const targets: string[] = [];
+  const addTarget = (spec: string) => {
+    if ((spec.startsWith("./") || spec.startsWith("../")) && !targets.includes(spec)) {
+      targets.push(spec);
+    }
+  };
+
+  const stmtPatterns: Array<{ re: RegExp; captureGroup?: number }> = [
+    { re: /^\s*export\s+(?:type\s+)?\*\s*(?:as\s+[A-Za-z_$][A-Za-z0-9_$]*\s+)?from\s+['"]([^'"]+)['"]\s*;?\s*/, captureGroup: 1 },
+    { re: /^\s*export\s+(?:type\s+)?\{[^}]*\}\s*from\s+['"]([^'"]+)['"]\s*;?\s*/, captureGroup: 1 },
+    { re: /^\s*import\s+(?:type\s+)?(?:\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*|\{[^}]*\}|[A-Za-z_$][A-Za-z0-9_$]*(?:\s*,\s*\{[^}]*\})?)\s+from\s+['"]([^'"]+)['"]\s*;?\s*/, captureGroup: 1 },
+    { re: /^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*/ },
+    { re: /^\s*export\s+default\s+[A-Za-z_$][A-Za-z0-9_$]*\s*;?\s*/ },
+    { re: /^\s*(?:module\.exports|exports(?:\.[A-Za-z_$][A-Za-z0-9_$]*)?)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)\s*;?\s*/, captureGroup: 1 },
+    { re: /^\s*(?:tslib_1\.)?__exportStar\s*\(\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)\s*,\s*exports\s*\)\s*;?\s*/, captureGroup: 1 },
+    { re: /^\s*(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)\s*;?\s*/, captureGroup: 1 },
+    { re: /^\s*module\.exports\s*=\s*(?:[A-Za-z_$][A-Za-z0-9_$]*|\{[^}]*\})\s*;?\s*/ },
+  ];
+
+  let guard = 0;
+  while (rem.trim().length > 0 && guard < 40) {
+    guard++;
+    let matched = false;
+    for (const pat of stmtPatterns) {
+      const m = pat.re.exec(rem);
+      if (m && m[0].length > 0) {
+        if (pat.captureGroup && m[pat.captureGroup]) addTarget(m[pat.captureGroup]!);
+        rem = rem.slice(m[0].length);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return undefined;
+  }
+
+  if (rem.trim().length > 0) return undefined;
+  if (targets.length === 0 || targets.length > 3) return undefined;
+  return targets;
+}
+
+function isTrivialEmptyDts(absPath: string): boolean {
+  try {
+    const txt = stripCommentsAndDirectivesForStub(readFileSync(absPath, "utf8")).trim();
+    return txt === "" || txt === "export {}" || txt === "export {};";
+  } catch {
+    return true;
+  }
+}
+
+function resolveReexportTargetFile(fromCanonical: string, specifier: string): string | undefined {
+  const baseDir = dirname(fromCanonical);
+  const rawAbs = resolve(baseDir, specifier);
+  const stripped = rawAbs.replace(/\.(?:[cm]?js|jsx|[cm]?ts|tsx|d\.[cm]?ts)$/i, "");
+  const candidates: string[] = [];
+
+  // 1. Prefer `../src/` source when inside a compiled `dist/` / `build/` / `lib/` directory
+  const normFrom = fromCanonical.replace(/\\/g, "/");
+  const distMatch = /^(.*)\/(?:dist|build|lib|esm|cjs)(\/.*)?$/.exec(normFrom);
+  if (distMatch?.[1]) {
+    const distSeg = normFrom.slice(distMatch[1].length + 1).split("/")[0]!;
+    const relInsideDist = relative(resolve(distMatch[1], distSeg), stripped);
+    if (relInsideDist && !relInsideDist.startsWith("..")) {
+      for (const ext of [".ts", ".tsx", ".mts", "/index.ts", "/index.tsx"]) {
+        candidates.push(resolve(distMatch[1], "src", `${relInsideDist}${ext}`));
+      }
+    }
+  }
+
+  // 2. Prefer non-empty `.d.ts` / `.d.mts` when target is compiled JS (especially in `node_modules/`)
+  const isJsTarget = /\.(?:[cm]?js|jsx)$/i.test(rawAbs) || !extname(rawAbs);
+  if (isJsTarget) {
+    const dtsCandidates = [
+      `${stripped}.d.ts`,
+      `${stripped}.d.mts`,
+      `${stripped}.d.cts`,
+      join(rawAbs, "index.d.ts"),
+      join(rawAbs, "index.d.mts"),
+    ];
+    for (const dts of dtsCandidates) {
+      if (existsSync(dts)) {
+        try {
+          if (statSync(dts).isFile() && !isTrivialEmptyDts(dts)) {
+            candidates.push(dts);
+          }
+        } catch {}
+      }
+    }
+  }
+
+  // 3. Direct & standard TS/JS extensions
+  candidates.push(
+    rawAbs,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mts`,
+    `${stripped}.js`,
+    `${stripped}.mjs`,
+    `${stripped}.cjs`,
+    join(rawAbs, "index.ts"),
+    join(rawAbs, "index.tsx"),
+    join(rawAbs, "index.d.ts"),
+    join(rawAbs, "index.js"),
+    join(rawAbs, "index.mjs"),
+  );
+
+  for (const cand of candidates) {
+    if (!existsSync(cand)) continue;
+    try {
+      const st = statSync(cand);
+      if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) continue;
+      const canon = realpathSync(cand);
+      if (canon === fromCanonical) continue;
+      if (isSecretWorkspacePath(canon)) continue;
+      return canon;
+    } catch {}
+  }
+  return undefined;
+}
+
+export function autoUnwrapPureReexportStub(params: {
+  canonicalPath: string;
+  rawText?: string;
+  cwd: string;
+  maxInlinedLines?: number;
+  redactSecrets?: boolean;
+}): string | undefined {
+  const { canonicalPath, cwd } = params;
+  if (!REEXPORT_STUB_EXT_RE.test(canonicalPath)) return undefined;
+  const maxLines = params.maxInlinedLines ?? 200;
+  let rootText = params.rawText;
+  if (rootText === undefined) {
+    try {
+      const st = statSync(canonicalPath);
+      if (!st.isFile() || st.size > 32 * 1024) return undefined;
+      rootText = readFileSync(canonicalPath, "utf8");
+    } catch {
+      return undefined;
+    }
+  }
+  const hop1Specs = extractPureReexportTargets(rootText);
+  if (!hop1Specs || hop1Specs.length === 0) return undefined;
+
+  const visited = new Set<string>([canonicalPath]);
+  const resolvedTargets: Array<{ canon: string; text: string }> = [];
+
+  const visitHop = (fromCanon: string, specs: string[], hop: number) => {
+    for (const spec of specs) {
+      if (resolvedTargets.length >= 3) break;
+      const targetCanon = resolveReexportTargetFile(fromCanon, spec);
+      if (!targetCanon || visited.has(targetCanon)) continue;
+      visited.add(targetCanon);
+      let tRaw: string;
+      try {
+        tRaw = readFileSync(targetCanon, "utf8");
+      } catch {
+        continue;
+      }
+      if (hop < 2) {
+        const hop2Specs = extractPureReexportTargets(tRaw);
+        if (hop2Specs && hop2Specs.length > 0) {
+          const before = resolvedTargets.length;
+          visitHop(targetCanon, hop2Specs, hop + 1);
+          if (resolvedTargets.length > before) continue;
+        }
+      }
+      resolvedTargets.push({ canon: targetCanon, text: tRaw });
+    }
+  };
+
+  visitHop(canonicalPath, hop1Specs, 1);
+  if (resolvedTargets.length === 0) return undefined;
+
+  let remainingLines = maxLines;
+  const blocks: string[] = [];
+  for (const target of resolvedTargets) {
+    if (remainingLines <= 0) break;
+    const disp = displayPath(cwd, target.canon);
+    const normalized = target.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = normalized.split("\n");
+    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const perTargetCap = Math.min(remainingLines, Math.ceil(maxLines / resolvedTargets.length) + 40);
+    const shownCount = Math.min(lines.length, perTargetCap, remainingLines);
+    const shownLines = lines.slice(0, shownCount);
+    remainingLines -= shownCount;
+    const tag = computeTag(normalized);
+    const isNodeModules = /(?:^|\/)node_modules\//.test(target.canon.replace(/\\/g, "/"));
+    if (!isNodeModules) {
+      const seenLineNums = Array.from({ length: shownCount }, (_, i) => i + 1);
+      try { snapshots.record(target.canon, normalized, seenLineNums); } catch {}
+    }
+    const body = shownLines.map((l, idx) => `${idx + 1}:${l}`).join("\n");
+    const truncNote = lines.length > shownCount
+      ? `\n… (${lines.length - shownCount} more line(s); read("${disp}:${shownCount + 1}..${Math.min(lines.length, shownCount + 120)}") for more)`
+      : "";
+    blocks.push(`[Auto-unwrapped re-export stub -> ${disp}]\n[${disp}#${tag}]\n${body}${truncNote}`);
+  }
+  if (blocks.length === 0) return undefined;
+  const joined = blocks.join("\n\n");
+  return params.redactSecrets ? redactText(joined) : joined;
+}
+
+// ============================================================================
+// Opus M1: Cross-File Shared-State Header on Batch `read({ paths })` (>=3 files)
+// ============================================================================
+
+const BATCH_STATE_CODE_EXTS = new Set([
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".pyi", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".swift",
+]);
+
+const IGNORED_STATE_NAMES = new Set([
+  "length", "size", "name", "type", "value", "values", "keys", "entries", "items",
+  "data", "props", "children", "className", "style", "constructor", "prototype",
+  "toString", "valueOf", "push", "pop", "map", "filter", "forEach", "slice", "join",
+  "logger", "log", "debug", "info", "warn", "error", "config", "options", "client",
+  "assertEqual", "assertTrue", "assertFalse", "assertRaises", "assertIn", "assertIsNone",
+]);
+
+export function buildBatchSharedStateHeader(
+  files: ReadonlyArray<{ status?: string; path?: string; canonicalPath?: string; rawText?: string }>,
+): string | undefined {
+  const codeFiles = files.filter(f => {
+    if (f.status !== "shown" || !f.canonicalPath) return false;
+    return BATCH_STATE_CODE_EXTS.has(extname(f.canonicalPath).toLowerCase());
+  });
+  if (codeFiles.length < 3) return undefined;
+
+  interface StateSite { file: string; line: number }
+  interface StateEntry {
+    label: string;
+    baseNorm: string;
+    rawIdent: string;
+    files: Set<string>;
+    writers: StateSite[];
+    readers: StateSite[];
+  }
+  const byKey = new Map<string, StateEntry>();
+  const addSite = (key: string, label: string, rawIdent: string, fileLabel: string, line: number, isWrite: boolean, isBoth = false) => {
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = {
+        label,
+        baseNorm: rawIdent.replace(/^_+/, "").toLowerCase(),
+        rawIdent,
+        files: new Set(),
+        writers: [],
+        readers: [],
+      };
+      byKey.set(key, entry);
+    }
+    entry.files.add(fileLabel);
+    if (isWrite || isBoth) {
+      if (!entry.writers.some(s => s.file === fileLabel)) entry.writers.push({ file: fileLabel, line });
+    }
+    if (!isWrite || isBoth) {
+      if (!entry.readers.some(s => s.file === fileLabel)) entry.readers.push({ file: fileLabel, line });
+    }
+  };
+
+  const loaded: Array<{ fileLabel: string; lines: string[]; ext: string }> = [];
+  const moduleMutables = new Map<string, { fileLabel: string; line: number }>();
+  for (const f of codeFiles.slice(0, 12)) {
+    let raw = f.rawText;
+    if (raw === undefined) {
+      try {
+        const st = statSync(f.canonicalPath!);
+        if (!st.isFile() || st.size > 200 * 1024) continue;
+        raw = readFileSync(f.canonicalPath!, "utf8");
+      } catch {
+        continue;
+      }
+    }
+    const fileLabel = basename(f.path ?? f.canonicalPath!);
+    const lines = raw.split(/\r?\n/);
+    const ext = extname(f.canonicalPath!).toLowerCase();
+    loaded.push({ fileLabel, lines, ext });
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i]!;
+      const modLet = /^(?:export\s+)?let\s+([A-Za-z_$][A-Za-z0-9_$]{3,})\b/.exec(ln);
+      if (modLet?.[1] && !IGNORED_STATE_NAMES.has(modLet[1])) {
+        moduleMutables.set(modLet[1], { fileLabel, line: i + 1 });
+      }
+      const modCol = /^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]{3,})\s*(?::[^=]+)?=\s*new\s+(?:Map|Set|WeakMap)\b/.exec(ln);
+      if (modCol?.[1] && !IGNORED_STATE_NAMES.has(modCol[1])) {
+        moduleMutables.set(modCol[1], { fileLabel, line: i + 1 });
+      }
+    }
+  }
+
+  const attrByNorm = new Map<string, Map<string, { file: string; line: number }>>();
+  const recordAttrVariant = (rawIdent: string, file: string, line: number) => {
+    const norm = rawIdent.replace(/^_+/, "").toLowerCase();
+    if (norm.length < 4 || IGNORED_STATE_NAMES.has(norm)) return;
+    let variants = attrByNorm.get(norm);
+    if (!variants) { variants = new Map(); attrByNorm.set(norm, variants); }
+    if (!variants.has(rawIdent)) variants.set(rawIdent, { file, line });
+  };
+
+  for (const { fileLabel, lines } of loaded) {
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i]!;
+      const trimmed = ln.trim();
+      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) continue;
+      const lineNum = i + 1;
+
+      // 1. Python `self.<attr>` and JS/TS `this.<prop>`
+      const memberRe = /\b(self|this)\.([A-Za-z_$][A-Za-z0-9_$]{2,})(?!\s*\()/g;
+      let m: RegExpExecArray | null;
+      while ((m = memberRe.exec(ln)) !== null) {
+        const owner = m[1]!;
+        const attr = m[2]!;
+        if (IGNORED_STATE_NAMES.has(attr) || IGNORED_STATE_NAMES.has(attr.replace(/^_+/, ""))) continue;
+        const after = ln.slice(m.index + m[0].length);
+        const isWrite = /^\s*(?:[+\-*/]?=(?!=)|\+\+|--|\.(?:append|extend|update|add|pop|clear|remove|setdefault|set|push|splice|delete)\s*\(|\[[^\]]+\]\s*=(?!=))/.test(after);
+        addSite(`member:${owner}.${attr}`, `${owner}.${attr}`, attr, fileLabel, lineNum, isWrite);
+        recordAttrVariant(attr, fileLabel, lineNum);
+      }
+
+      // 1b. Non-self dot-property counter accesses (e.g. `job.attempts`, `record._attempts`) for duplicate-counter detection
+      const dotCounterRe = /\b[A-Za-z_][A-Za-z0-9_]*\.(_?(?:[A-Za-z0-9_]*_)?(?:attempts?|count|retries|retry|state|status|cursor|offset|index|budget|token|seq|version))\b/gi;
+      while ((m = dotCounterRe.exec(ln)) !== null) {
+        if (m[1]) recordAttrVariant(m[1], fileLabel, lineNum);
+      }
+
+      // 2. Query-param & browser storage keys (`useQueryState('key')`, `localStorage.*('key')`, `searchParams.*('key')`)
+      const storeRe = /\b(useQueryStates?|localStorage\.(?:getItem|setItem|removeItem)|sessionStorage\.(?:getItem|setItem|removeItem)|searchParams\.(?:get|set|delete|has))\s*\(\s*['"]([^'"]{1,60})['"]/g;
+      while ((m = storeRe.exec(ln)) !== null) {
+        const fn = m[1]!;
+        const storeKey = m[2]!;
+        const isHook = fn.startsWith("useQueryState");
+        const isWrite = /(?:setItem|removeItem|\.set$|\.delete$)/.test(fn);
+        const kindTag = isHook || fn.startsWith("searchParams")
+          ? `query:${storeKey}`
+          : `storage:${storeKey}`;
+        const label = isHook
+          ? `useQueryState('${storeKey}')`
+          : fn.startsWith("searchParams")
+            ? `searchParams('${storeKey}')`
+            : `storage('${storeKey}')`;
+        addSite(kindTag, label, storeKey, fileLabel, lineNum, isWrite, isHook);
+      }
+
+      // 3. Module-level `let` / `Map` / `Set` references across batch
+      for (const [modName] of moduleMutables) {
+        if (!ln.includes(modName)) continue;
+        const modRe = new RegExp(`\\b${modName}\\b`, "g");
+        let mm: RegExpExecArray | null;
+        while ((mm = modRe.exec(ln)) !== null) {
+          const after = ln.slice(mm.index + mm[0].length);
+          const isWrite = /^\s*(?:[+\-*/]?=(?!=)|\+\+|--|\.(?:set|delete|clear|add|push|pop|splice)\s*\()/.test(after);
+          addSite(`mod:${modName}`, modName, modName, fileLabel, lineNum, isWrite);
+        }
+      }
+    }
+  }
+
+  const outLines: string[] = [];
+
+  // First surface near-duplicate counter/attribute names (e.g. `_attempts` vs `attempts`)!
+  for (const [, variants] of attrByNorm) {
+    if (variants.size >= 2) {
+      const entries = [...variants.entries()].slice(0, 2);
+      const [n1, s1] = entries[0]!;
+      const [n2, s2] = entries[1]!;
+      if (n1.startsWith("_") !== n2.startsWith("_")) {
+        outLines.push(`  ⚠ near-duplicate state names: ${n1} (${s1.file}:${s1.line}) vs ${n2} (${s2.file}:${s2.line})`);
+        if (outLines.length >= 2) break;
+      }
+    }
+  }
+
+  const shared = [...byKey.values()]
+    .filter(e => e.files.size >= 2 && (e.writers.length > 0 || e.readers.length > 0))
+    .sort((a, b) => {
+      const aBoth = a.writers.length > 0 && a.readers.length > 0 ? 1 : 0;
+      const bBoth = b.writers.length > 0 && b.readers.length > 0 ? 1 : 0;
+      return bBoth - aBoth || b.files.size - a.files.size || a.label.localeCompare(b.label);
+    });
+
+  for (const item of shared) {
+    if (outLines.length >= 3) break;
+    const wText = item.writers.length > 0
+      ? `writers: ${item.writers.slice(0, 3).map(s => `${s.file}:${s.line}`).join(", ")}`
+      : "";
+    const rText = item.readers.length > 0
+      ? `readers: ${item.readers.slice(0, 3).map(s => `${s.file}:${s.line}`).join(", ")}`
+      : "";
+    const detail = [wText, rText].filter(Boolean).join("; ");
+    outLines.push(`  ${item.label} (${detail})`);
+  }
+
+  if (outLines.length === 0) return undefined;
+  return `[Shared State Across Batch]\n${outLines.slice(0, 3).join("\n")}`;
 }

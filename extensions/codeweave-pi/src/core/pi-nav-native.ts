@@ -974,7 +974,7 @@ export async function callPiNav({
     args = ordinaryArgs;
   }
 
-  const isBackgroundGraphSync = operation === "pi_nav_graph_sync";
+  const isBackgroundGraphSync = operation === "pi_nav_graph_sync" && args.statusOnly !== true;
   const semaphore = isBackgroundGraphSync
     ? (state.backgroundGraphSemaphore ??= new NativeSemaphore(1))
     : (state.semaphore ??= new NativeSemaphore(NATIVE_CONCURRENCY_LIMIT));
@@ -1046,6 +1046,7 @@ export async function callPiNav({
   // `read`/`outline`/`files`/`ls`/`graph_query` calls!). Cursor-mutating and
   // session-mutating operations stay serialized through `rootState.tail`.
   const isStatelessReadOnlyOp = isBackgroundGraphSync
+    || operation === "pi_nav_graph_sync"
     || operation === "pi_nav_read"
     || operation === "pi_nav_outline"
     || operation === "pi_nav_files"
@@ -1358,7 +1359,8 @@ export async function resolveImportsWithPiNav(request: {
 
 export interface PiNavGraphSyncOutput {
   ok: boolean;
-  status?: "ok" | "skipped_unsafe_root" | "capped_background_limit" | string;
+  status?: "ok" | "skipped_unsafe_root" | "capped_background_limit" | "partial_deadline" | string;
+  partial?: boolean;
   reason?: string;
   capped?: boolean;
   seededFromWorktree?: boolean;

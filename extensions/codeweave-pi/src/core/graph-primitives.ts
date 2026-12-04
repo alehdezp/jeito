@@ -350,6 +350,7 @@ export interface GraphCallersResult {
   path?: string;
   symbol?: string;
   items: GraphCallerItem[];
+  overflowItems?: GraphCallerItem[];
   total: number;
   sameFileCallers?: Array<{ line: number; preview: string }>;
   scanned?: number;
@@ -1385,7 +1386,12 @@ export async function graphCallers(
                 `${relTargetForGraph}:${symbol}`,
                 `${relTargetForGraph}:${symbol.split("::").pop()!}`,
               ]
-          : [`${relTargetForGraph}:${symbol}`])
+          : symbol.includes(".")
+            ? [
+                `${relTargetForGraph}:${symbol}`,
+                `${relTargetForGraph}:${symbol.slice(symbol.lastIndexOf(".") + 1)}`,
+              ]
+            : [`${relTargetForGraph}:${symbol}`])
       : [relTargetForGraph];
     let nativeRefs: {
       ready?: boolean;
@@ -1499,6 +1505,7 @@ export async function graphCallers(
           : filtered.length;
         const total = Math.max(filtered.length, symbol ? rawTotal : filtered.length);
         const items = filtered.slice(0, limit);
+        const overflowItems = filtered.length > limit ? filtered.slice(limit, limit + 40) : undefined;
         let scannedCount = graphFileCountByRoot.get(projectRoot);
         if (scannedCount === undefined) {
           const st = await graphSyncWithPiNav({ root: projectRoot, statusOnly: true, timeoutMs: 500, signal: options.signal }).catch(() => undefined);
@@ -1513,6 +1520,7 @@ export async function graphCallers(
           path: displayTarget,
           ...(symbol ? { symbol } : {}),
           items,
+          ...(overflowItems && overflowItems.length > 0 ? { overflowItems } : {}),
           total,
           ...(scannedCount !== undefined ? { scanned: scannedCount, capped: false } : {}),
           complete: items.length >= total,
@@ -1659,6 +1667,7 @@ export async function graphCallers(
   sortCallersProdFirst(hits);
   const total = hits.length;
   const items = hits.slice(0, limit);
+  const overflowItems = hits.length > limit ? hits.slice(limit, limit + 40) : undefined;
   const effectiveCapped = directScan.capped && !nativePrefilterComplete;
   const effectiveScanned = nativePrefilterScanned !== undefined
     ? Math.max(directScan.scanned, nativePrefilterScanned)
@@ -1669,6 +1678,7 @@ export async function graphCallers(
     path: displayTarget,
     ...(symbol ? { symbol } : {}),
     items,
+    ...(overflowItems && overflowItems.length > 0 ? { overflowItems } : {}),
     total,
     ...(effectiveScanned !== undefined ? { scanned: effectiveScanned } : {}),
     capped: effectiveCapped,
