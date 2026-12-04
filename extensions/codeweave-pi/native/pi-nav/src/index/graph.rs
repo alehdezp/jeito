@@ -6875,6 +6875,18 @@ fn apply_extracts_and_resolve(
             }
         }
         let (hits_map, hits_iterations) = compute_hits_in_memory(extracts, &deduped_edges);
+        let mut cold_edges_by_file: HashMap<&str, Vec<(u32, &str)>> = HashMap::new();
+        for e in &deduped_edges {
+            if !e.target_symbol.is_empty() {
+                cold_edges_by_file
+                    .entry(e.source_file.as_str())
+                    .or_default()
+                    .push((e.line, e.target_symbol.as_str()));
+            }
+        }
+        for list in cold_edges_by_file.values_mut() {
+            list.sort_unstable_by_key(|(line, _)| *line);
+        }
 
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -6960,11 +6972,27 @@ fn apply_extracts_and_resolve(
                         ])
                         .map_err(|e| format!("insert node {}: {e}", n.id))?;
                     if n.kind != "file" {
-                        let toks = crate::index::graph_wave3a::build_node_fts_tokens(
+                        let callees: Vec<&str> = if matches!(n.kind.as_str(), "function" | "method") {
+                            cold_edges_by_file
+                                .get(n.file_path.as_str())
+                                .map(|list| {
+                                    crate::index::graph_wave3a::collect_callee_symbols_in_range(
+                                        list,
+                                        n.start_line,
+                                        n.end_line,
+                                        &n.name,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let toks = crate::index::graph_wave3a::build_node_fts_tokens_with_callees(
                             &n.file_path,
                             &n.name,
                             &n.qualified_name,
                             &n.signature,
+                            &callees,
                         );
                         let _ = ins_fts.execute(params![
                             n.id,
@@ -7041,8 +7069,8 @@ fn apply_extracts_and_resolve(
             params![now_ms.to_string()],
         );
         let _ = tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', '1')",
-            [],
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', ?1)",
+            params![crate::index::graph_wave3a::NODES_FTS_VERSION],
         );
         tx.commit().map_err(|e| format!("commit cold graph tx: {e}"))?;
         // Never run VACUUM or TRUNCATE checkpoints while concurrent readers may be active in-process.
@@ -7190,12 +7218,6 @@ fn apply_extracts_and_resolve(
                    COALESCE((SELECT hub FROM nodes WHERE id = ?1), 0.0))",
             )
             .map_err(|e| format!("ins_node: {e}"))?;
-        let mut ins_fts = tx
-            .prepare(
-                "INSERT INTO nodes_fts (node_id, file_path, name, qualified_name, signature, tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .ok();
         for ext in extracts {
             ins_file
                 .execute(params![
@@ -7225,24 +7247,6 @@ fn apply_extracts_and_resolve(
                         i64::from(n.end_column),
                     ])
                     .map_err(|e| format!("insert node {}: {e}", n.id))?;
-                if n.kind != "file" {
-                    if let Some(ref mut s) = ins_fts {
-                        let toks = crate::index::graph_wave3a::build_node_fts_tokens(
-                            &n.file_path,
-                            &n.name,
-                            &n.qualified_name,
-                            &n.signature,
-                        );
-                        let _ = s.execute(params![
-                            n.id,
-                            n.file_path,
-                            n.name,
-                            n.qualified_name,
-                            n.signature,
-                            toks,
-                        ]);
-                    }
-                }
             }
         }
     }
@@ -7401,12 +7405,55 @@ fn apply_extracts_and_resolve(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .map_err(|e| format!("ins_ref inc: {e}"))?;
+        let mut ins_fts = tx
+            .prepare(
+                "INSERT INTO nodes_fts (node_id, file_path, name, qualified_name, signature, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .ok();
         let edges_by_sf: HashMap<&str, &[EdgeRecord]> = resolved_pairs
             .iter()
             .map(|(sf, edges)| (sf.as_str(), edges.as_slice()))
             .collect();
         for ext in extracts {
             let file_edges = edges_by_sf.get(ext.rel_path.as_str()).copied().unwrap_or(&[]);
+            if let Some(ref mut s) = ins_fts {
+                let mut sorted_file_edges: Vec<(u32, &str)> = file_edges
+                    .iter()
+                    .filter(|e| !e.target_symbol.is_empty())
+                    .map(|e| (e.line, e.target_symbol.as_str()))
+                    .collect();
+                sorted_file_edges.sort_unstable_by_key(|(line, _)| *line);
+                for n in &ext.nodes {
+                    if n.kind != "file" {
+                        let callees: Vec<&str> = if matches!(n.kind.as_str(), "function" | "method") {
+                            crate::index::graph_wave3a::collect_callee_symbols_in_range(
+                                &sorted_file_edges,
+                                n.start_line,
+                                n.end_line,
+                                &n.name,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        let toks = crate::index::graph_wave3a::build_node_fts_tokens_with_callees(
+                            &n.file_path,
+                            &n.name,
+                            &n.qualified_name,
+                            &n.signature,
+                            &callees,
+                        );
+                        let _ = s.execute(params![
+                            n.id,
+                            n.file_path,
+                            n.name,
+                            n.qualified_name,
+                            n.signature,
+                            toks,
+                        ]);
+                    }
+                }
+            }
             for r in collect_persistable_raw_refs(&ext.rel_path, &ext.raw_refs, file_edges) {
                 ins_ref
                     .execute(params![

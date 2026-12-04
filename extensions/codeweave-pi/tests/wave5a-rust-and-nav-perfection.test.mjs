@@ -533,3 +533,93 @@ test("5. diff({}) Python dedupe, read('hub-data.json::?X-Team'), lsp_validate de
     `expected denominator with omitted count:\n${lspRes.content[0].text}`,
   );
 });
+
+// ============================================================================
+// 6. Outgoing-callee concept_cluster enrichment: multi-line function calling
+//    URL/choice helpers ranks in Pinned Cluster above shallow options interfaces
+// ============================================================================
+test("6. concept_cluster enriches function/method FTS + embeddings with outgoing edges.target_symbol (cold + incremental)", async (t) => {
+  const root = makeTempDir("w5a-callee-enrich-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initGitRepo(root);
+  mkdirSync(join(root, "src/workbench"), { recursive: true });
+  writeFileSync(
+    join(root, "src/workbench/studioUrl.ts"),
+    [
+      "export const STUDIO_CHOICE_PREFIX = 'c.';",
+      "export function studioChoiceKey(scope: string, name: string): string {",
+      "  return `${STUDIO_CHOICE_PREFIX}${scope}.${name}`;",
+      "}",
+      "export function isStudioChoiceParam(key: string): boolean {",
+      "  return key.startsWith(STUDIO_CHOICE_PREFIX);",
+      "}",
+    ].join("\n") + "\n",
+  );
+  writeFileSync(
+    join(root, "src/workbench/useStudioChoice.ts"),
+    [
+      "import { studioChoiceKey } from './studioUrl';",
+      "export interface StudioChoiceOptions {",
+      "  readonly history?: 'push' | 'replace';",
+      "}",
+      "export interface StudioIntChoiceOptions extends StudioChoiceOptions {",
+      "  readonly min?: number;",
+      "  readonly max?: number;",
+      "}",
+      "export function useStudioChoice<T extends string>(",
+      "  scope: string,",
+      "  name: string,",
+      "  defaultValue: T,",
+      "  options?: StudioChoiceOptions,",
+      "): readonly [T, (next: T) => void] {",
+      "  const key = studioChoiceKey(scope, name);",
+      "  const history = options?.history ?? 'push';",
+      "  return [defaultValue, () => void `${key}:${history}`] as const;",
+      "}",
+    ].join("\n") + "\n",
+  );
+  commitAll(root, "init");
+
+  const syncRes = await graphSyncWithPiNav({ root, force: true });
+  assert.equal(syncRes?.ok, true);
+
+  const coldRes = await graphQueryWithPiNav({
+    root,
+    op: "concept_cluster",
+    query: "how studio option choices sync into URL query params",
+    limit: 4,
+  });
+  assert.equal(coldRes?.ready, true);
+  const coldNodes = coldRes?.clusters?.[0]?.nodes ?? [];
+  assert.ok(
+    coldNodes.some((n) => n.name === "useStudioChoice" && n.kind === "function"),
+    `expected useStudioChoice function in cold Pinned Cluster, got: ${JSON.stringify(coldNodes)}`,
+  );
+  const fnIdx = coldNodes.findIndex((n) => n.name === "useStudioChoice");
+  const ifaceIdx = coldNodes.findIndex((n) => n.name === "StudioChoiceOptions");
+  if (ifaceIdx !== -1) {
+    assert.ok(fnIdx < ifaceIdx, `useStudioChoice (idx=${fnIdx}) must rank above StudioChoiceOptions (idx=${ifaceIdx})`);
+  }
+
+  // Incremental targeted sync must preserve callee-enriched FTS tokens!
+  writeFileSync(
+    join(root, "src/workbench/useStudioChoice.ts"),
+    readFileSync(join(root, "src/workbench/useStudioChoice.ts"), "utf8").replace(
+      "const history = options?.history ?? 'push';",
+      "const history = options?.history ?? 'replace';",
+    ),
+  );
+  const incRes = await graphSyncWithPiNav({ root, paths: ["src/workbench/useStudioChoice.ts"], force: true });
+  assert.equal(incRes?.ok, true);
+  const warmRes = await graphQueryWithPiNav({
+    root,
+    op: "concept_cluster",
+    query: "how studio option choices sync into URL query params",
+    limit: 4,
+  });
+  const warmNodes = warmRes?.clusters?.[0]?.nodes ?? [];
+  assert.ok(
+    warmNodes.some((n) => n.name === "useStudioChoice" && n.kind === "function"),
+    `expected useStudioChoice function in incremental Pinned Cluster, got: ${JSON.stringify(warmNodes)}`,
+  );
+});

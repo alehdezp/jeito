@@ -55,10 +55,48 @@ pub(crate) fn split_identifier_tokens(input: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn build_node_fts_tokens(file_path: &str, name: &str, qualified_name: &str, signature: &str) -> String {
+pub(crate) const NODES_FTS_VERSION: &str = "2";
+const MAX_CALLEE_IDENTIFIERS: usize = 10;
+
+pub(crate) fn collect_callee_symbols_in_range<'a>(
+    sorted_file_edges: &[(u32, &'a str)],
+    start_line: u32,
+    end_line: u32,
+    self_name: &str,
+) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    let idx = sorted_file_edges.partition_point(|(line, _)| *line < start_line);
+    for &(line, sym) in &sorted_file_edges[idx..] {
+        if line > end_line {
+            break;
+        }
+        if sym.is_empty() || sym == self_name {
+            continue;
+        }
+        if seen.insert(sym) {
+            out.push(sym);
+            if out.len() >= MAX_CALLEE_IDENTIFIERS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn build_node_fts_tokens_with_callees(
+    file_path: &str,
+    name: &str,
+    qualified_name: &str,
+    signature: &str,
+    callees: &[&str],
+) -> String {
     let mut seen: HashSet<String> = HashSet::new();
     let mut toks: Vec<String> = Vec::new();
-    for part in [name, qualified_name, file_path, signature] {
+    for part in [name, qualified_name, file_path, signature]
+        .into_iter()
+        .chain(callees.iter().copied())
+    {
         for tok in split_identifier_tokens(part) {
             if tok.len() >= 2 && seen.insert(tok.clone()) {
                 toks.push(tok);
@@ -1303,7 +1341,7 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
         )
         .ok()
         .as_deref()
-        == Some("1");
+        == Some(NODES_FTS_VERSION);
     if fts_complete && fts_count == node_count {
         return;
     }
@@ -1312,8 +1350,8 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
             let _ = conn.execute("DELETE FROM nodes_fts", []);
         }
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', '1')",
-            [],
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', ?1)",
+            params![NODES_FTS_VERSION],
         );
         return;
     }
@@ -1334,15 +1372,42 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
         )
         .ok()
         .as_deref()
-        == Some("1");
+        == Some(NODES_FTS_VERSION);
     if tx_fts_complete && tx_fts_count == tx_node_count {
         return;
     }
     let _ = tx.execute("DELETE FROM nodes_fts", []);
+    let mut edges_by_file: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+    {
+        if let Ok(mut estmt) = tx.prepare(
+            "SELECT source_file, line, target_symbol FROM edges
+             WHERE target_symbol != ''
+             ORDER BY source_file, line ASC",
+        ) {
+            if let Ok(rows) = estmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (sf, line, sym) in rows.flatten() {
+                    edges_by_file
+                        .entry(sf)
+                        .or_default()
+                        .push((line.max(0) as u32, sym));
+                }
+            }
+        }
+    }
+    let edges_by_file_ref: HashMap<&str, Vec<(u32, &str)>> = edges_by_file
+        .iter()
+        .map(|(fp, list)| (fp.as_str(), list.iter().map(|(l, s)| (*l, s.as_str())).collect()))
+        .collect();
     let mut rows_to_insert: Vec<(String, String, String, String, String, String)> = Vec::new();
     {
         if let Ok(mut stmt) = tx.prepare(
-            "SELECT id, file_path, name, qualified_name, signature FROM nodes WHERE kind != 'file'",
+            "SELECT id, file_path, kind, name, qualified_name, signature, start_line, end_line FROM nodes WHERE kind != 'file'",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
@@ -1351,10 +1416,28 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             }) {
-                for (id, fp, name, qname, sig) in rows.flatten() {
-                    let toks = build_node_fts_tokens(&fp, &name, &qname, &sig);
+                for (id, fp, kind, name, qname, sig, sl, el) in rows.flatten() {
+                    let callees: Vec<&str> = if matches!(kind.as_str(), "function" | "method") {
+                        edges_by_file_ref
+                            .get(fp.as_str())
+                            .map(|list| {
+                                collect_callee_symbols_in_range(
+                                    list,
+                                    sl.max(1) as u32,
+                                    el.max(sl).max(1) as u32,
+                                    &name,
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let toks = build_node_fts_tokens_with_callees(&fp, &name, &qname, &sig, &callees);
                     rows_to_insert.push((id, fp, name, qname, sig, toks));
                 }
             }
@@ -1369,8 +1452,8 @@ fn ensure_fts_populated_if_needed(db_path: &Path) {
         }
     }
     let _ = tx.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', '1')",
-        [],
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('nodes_fts_complete', ?1)",
+        params![NODES_FTS_VERSION],
     );
     let _ = tx.commit();
 }
@@ -1468,7 +1551,7 @@ pub(crate) fn query_concept_cluster(
             )
             .ok()
             .as_deref()
-            == Some("1");
+            == Some(NODES_FTS_VERSION);
         if !fts_complete {
             false
         } else {
@@ -1522,7 +1605,8 @@ pub(crate) fn query_concept_cluster(
         let fts_sql = "SELECT n.id, n.file_path, n.kind, n.name, n.qualified_name, n.signature,
                               n.is_exported, n.start_line, n.end_line, n.authority,
                               COALESCE(f.role, 'prod'), COALESCE(f.content_hash, ''),
-                              bm25(nodes_fts, 1.5, 4.0, 3.5, 1.5, 2.5) AS bm
+                              bm25(nodes_fts, 0.0, 1.5, 4.0, 3.5, 1.5, 2.5) AS bm,
+                              nodes_fts.tokens
                        FROM nodes_fts
                        JOIN nodes n ON n.id = nodes_fts.node_id
                        LEFT JOIN files f ON f.path = n.file_path
@@ -1545,6 +1629,7 @@ pub(crate) fn query_concept_cluster(
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
                     r.get::<_, f64>(12)?,
+                    r.get::<_, String>(13)?,
                 ))
             }) {
                 let raw_rows: Vec<_> = rows
@@ -1556,8 +1641,8 @@ pub(crate) fn query_concept_cluster(
                 let mut token_df: HashMap<&str, usize> = HashMap::new();
                 let row_toks: Vec<HashSet<String>> = raw_rows
                     .iter()
-                    .map(|(_, fp, _, name, qname, sig, ..)| {
-                        let set: HashSet<String> = split_identifier_tokens(&format!("{name} {qname} {fp} {sig}"))
+                    .map(|(_, fp, _, name, qname, sig, _, _, _, _, _, _, _, fts_tokens)| {
+                        let set: HashSet<String> = split_identifier_tokens(&format!("{name} {qname} {fp} {sig} {fts_tokens}"))
                             .into_iter()
                             .collect();
                         for qt in &query_tokens {
@@ -1569,7 +1654,7 @@ pub(crate) fn query_concept_cluster(
                     })
                     .collect();
                 let pool_n = (raw_rows.len().max(1)) as f64;
-                for ((id, fp, kind, name, qname, sig, is_exp, sl, el, auth, role, chash, bm), all_toks) in raw_rows.into_iter().zip(row_toks.into_iter()) {
+                for ((id, fp, kind, name, qname, sig, is_exp, sl, el, auth, role, chash, bm, _fts_tokens), all_toks) in raw_rows.into_iter().zip(row_toks.into_iter()) {
                     let name_path_toks: HashSet<String> = split_identifier_tokens(&format!("{name} {qname} {fp}")).into_iter().collect();
                     let mut idf_sum = 0.0_f64;
                     let mut matched_terms = 0usize;
@@ -1582,7 +1667,10 @@ pub(crate) fn query_concept_cluster(
                         let in_name_path = name_path_toks.contains(qt)
                             || qt_stem.is_some_and(|st| name_path_toks.contains(st))
                             || name_path_toks.iter().any(|st| st.len() >= 4 && qt.len() >= 4 && (st.starts_with(qt.as_str()) || qt.starts_with(st.as_str())));
-                        let in_sig = !in_name_path && (all_toks.contains(qt) || qt_stem.is_some_and(|st| all_toks.contains(st)));
+                        let in_sig = !in_name_path
+                            && (all_toks.contains(qt)
+                                || qt_stem.is_some_and(|st| all_toks.contains(st))
+                                || all_toks.iter().any(|st| st.len() >= 4 && qt.len() >= 4 && (st.starts_with(qt.as_str()) || qt.starts_with(st.as_str()))));
                         if in_name_path || in_sig {
                             let df = token_df.get(qt.as_str()).copied().unwrap_or(1) as f64;
                             let idf = ((pool_n + 1.0) / (df + 1.0)).ln() + 1.0;
@@ -1817,7 +1905,8 @@ pub(crate) fn query_concept_cluster(
     let candidate_ids: Vec<String> = candidates.keys().take(127).cloned().collect();
 
     if let (Some(model_dir), Some(op_ctx)) = (semantic::discover_local_model_dir(), context) {
-        let recipe = semantic::recipe();
+        let vec_recipe = format!("{}:callees-v1", semantic::recipe());
+        let recipe = vec_recipe.as_str();
         let mut cached_vecs: HashMap<String, Vec<f32>> = HashMap::new();
         if let Ok(mut stmt) = rconn.prepare(
             "SELECT content_hash, recipe, vec FROM node_vectors WHERE node_id = ?1",
@@ -1850,6 +1939,13 @@ pub(crate) fn query_concept_cluster(
         // Single batch: [query, ...uncached_candidates] (<= 128 total!)
         let mut batch_texts: Vec<String> = Vec::with_capacity(1 + uncached_ids.len());
         batch_texts.push(query.to_string());
+        let mut callee_stmt = rconn
+            .prepare(
+                "SELECT target_symbol FROM edges
+                 WHERE source_file = ?1 AND line BETWEEN ?2 AND ?3 AND target_symbol != ''
+                 ORDER BY line ASC",
+            )
+            .ok();
         for nid in &uncached_ids {
             let c = &candidates[nid];
             let mut repr = format!(
@@ -1859,8 +1955,34 @@ pub(crate) fn query_concept_cluster(
                 c.qualified_name,
                 c.signature.trim()
             );
+            if matches!(c.kind.as_str(), "function" | "method") {
+                if let Some(ref mut cstmt) = callee_stmt {
+                    if let Ok(rows) = cstmt.query_map(
+                        params![c.file_path, i64::from(c.start_line), i64::from(c.end_line)],
+                        |r| r.get::<_, String>(0),
+                    ) {
+                        let mut seen_callees: HashSet<String> = HashSet::new();
+                        let mut added = 0usize;
+                        for sym in rows.flatten() {
+                            if sym.is_empty() || sym == c.name || !seen_callees.insert(sym.clone()) {
+                                continue;
+                            }
+                            repr.push(' ');
+                            repr.push_str(&sym);
+                            added += 1;
+                            if added >= MAX_CALLEE_IDENTIFIERS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if repr.len() > 512 {
-                repr.truncate(512);
+                let mut end = 512;
+                while end > 0 && !repr.is_char_boundary(end) {
+                    end -= 1;
+                }
+                repr.truncate(end);
             }
             batch_texts.push(repr);
         }
