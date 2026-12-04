@@ -609,7 +609,7 @@ export function registerReadTool(
     renderCall: renderReadCall,
     renderResult: renderReadResult,
     prepareArguments(args: unknown) { return normalizeReadWithExtras(args) as any; },
-    async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
+    async execute(toolCallId: string, rawParams: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any) {
       const params = normalizeReadWithExtras(rawParams);
       const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
       const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
@@ -1556,7 +1556,7 @@ export function registerReadTool(
       recordLastStructuredResult("read", rawParams, finalReply.structuredContent, request);
       return finalReply;
     },
-  });
+  } as any);
 }
 const ALLOWED_READ_KEYS = new Set(["path", "paths", "grep", "context", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
 

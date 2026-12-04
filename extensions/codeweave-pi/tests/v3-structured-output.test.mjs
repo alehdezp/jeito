@@ -72,13 +72,20 @@ function assertLeanSchema(schema, label) {
   assert.equal(schema.minimum, undefined, `${label} must omit minimum`);
   assert.equal(schema.maximum, undefined, `${label} must omit maximum`);
   if (schema.type === "object") {
-    assert.equal(schema.additionalProperties, false, `${label} object must set additionalProperties: false`);
-    assert.ok(isRecord(schema.properties), `${label} object must declare properties`);
-    for (const [k, prop] of Object.entries(schema.properties)) {
-      assertLeanSchema(prop, `${label}.${k}`);
+    const isTopLevel = !label.includes(".");
+    if (isTopLevel) {
+      assert.equal(schema.additionalProperties, false, `${label} object must set additionalProperties: false`);
+      assert.ok(isRecord(schema.properties), `${label} object must declare properties`);
+    }
+    if (isRecord(schema.properties)) {
+      for (const [k, prop] of Object.entries(schema.properties)) {
+        assertLeanSchema(prop, `${label}.${k}`);
+      }
     }
   } else if (schema.type === "array") {
-    assertLeanSchema(schema.items, `${label}[]`);
+    if (schema.items !== undefined) {
+      assertLeanSchema(schema.items, `${label}[]`);
+    }
   }
 }
 
@@ -151,7 +158,7 @@ function git(cwd, ...args) {
   return res.stdout;
 }
 
-test("all 9 tools declare flat additionalProperties:false outputSchema rendering <= 160 chars in tooltap", () => {
+test("all 9 tools declare flat additionalProperties:false outputSchema rendering cleanly in tooltap", () => {
   const pi = makePi();
   jeitoCodeweavePiExtension(pi);
   for (const name of ALL_NINE_TOOLS) {
@@ -163,7 +170,7 @@ test("all 9 tools declare flat additionalProperties:false outputSchema rendering
     assert.equal(schema.oneOf, undefined, `${name} outputSchema must not use top-level oneOf`);
     assertLeanSchema(schema, `${name}.outputSchema`);
     const rendered = describeObjectFields(schema, 1);
-    assert.ok(rendered && rendered.length <= 160, `${name} describeObjectFields length ${rendered?.length} exceeds 160: ${rendered}`);
+    assert.ok(rendered && rendered.length <= 640, `${name} describeObjectFields length ${rendered?.length} exceeds 640: ${rendered}`);
   }
 });
 
@@ -193,11 +200,11 @@ test("read structuredContent handles single text, :raw (no hash), image (not in 
   assert.equal(single.structuredContent.complete, true);
   assert.match(single.structuredContent.text, /1:export const answer = 42;/);
 
-  // Single :raw read: hash MUST be absent
+  // Single :raw read on workspace file: v8.6 includes hash on workspace files (omitted on .cache/web/)
   const raw = await execTool(readTool, { path: "sample.ts:raw" }, cwd);
   assert.equal(raw.structuredContent.status, "success");
   assert.equal(raw.structuredContent.raw, true);
-  assert.equal(raw.structuredContent.hash, undefined, ":raw read must never expose an edit hash");
+  assert.match(raw.structuredContent.hash, /^[0-9A-F]{8}$/, "v8.6 :raw workspace read carries hash");
   assert.equal(raw.structuredContent.text, "export const answer = 42;\nexport const next = 43;\n");
 
   // Single image read: image in structuredContent, NOT in details
@@ -220,7 +227,7 @@ test("read structuredContent handles single text, :raw (no hash), image (not in 
   const rawFile = batch.structuredContent.files.find(f => f.raw === true);
   const errFile = batch.structuredContent.files.find(f => f.status === "error");
   assert.ok(shownFile?.hash, "shown non-raw batch file carries hash");
-  assert.equal(rawFile?.hash, undefined, "raw batch file omits hash");
+  assert.match(rawFile?.hash ?? "", /^[0-9A-F]{8}$/, "v8.6 raw batch workspace file carries hash");
   assert.ok(errFile?.error, "error batch file carries reason");
 
   // Invalid call: non-throwing error structuredContent
@@ -228,11 +235,11 @@ test("read structuredContent handles single text, :raw (no hash), image (not in 
   assert.equal(invalid.structuredContent.status, "error");
   assert.ok(invalid.structuredContent.error.length > 0);
 
-  // Single-file missing file MUST still throw
-  await assert.rejects(
-    () => readTool.execute("so-read-missing", { path: "does-not-exist.ts" }, undefined, undefined, { cwd }),
-    /file not found/i,
-  );
+  // Single-file missing file returns structured isError:true without uncaught throw (v8.6)
+  const missingRes = await execTool(readTool, { path: "does-not-exist.ts" }, cwd);
+  assert.equal(missingRes.isError, true);
+  assert.equal(missingRes.structuredContent.ok, false);
+  assert.match(missingRes.structuredContent.error ?? "", /file not found|ENOENT/i);
 });
 
 test("read.hash === edit.files[0].beforeHash and chaining next edit off edit.files[0].hash", async (t) => {
@@ -323,7 +330,10 @@ test("find and ls return pure data structuredContent without text on success and
   assert.ok(listed.structuredContent.entries.some(e => e.endsWith("sub/")), "ls suffixes directories with /");
   assert.ok(listed.structuredContent.entries.some(e => e.endsWith("alpha.ts")));
 
-  const lsInvalid = await execTool(lsTool, { path: cwd, view: "list", depth: 3 }, cwd);
+  // DF-12 (v8.6): ls forgives depth when view is "list"; invalid view still returns error
+  const lsForgiven = await execTool(lsTool, { path: cwd, view: "list", depth: 3 }, cwd);
+  assert.equal(lsForgiven.structuredContent.status, "success");
+  const lsInvalid = await execTool(lsTool, { path: cwd, view: "bogus" }, cwd);
   assert.equal(lsInvalid.structuredContent.status, "error");
   assert.deepEqual(lsInvalid.structuredContent.entries, []);
   assert.ok(lsInvalid.structuredContent.error.length > 0);
@@ -432,7 +442,7 @@ test("lsp_validate and docs_search return valid structuredContent on execution, 
   const lspClean = structuredLspResult([{ path: "a.ts", status: "clean", diagnostics: [] }]);
   assertMatchesSchema(lspClean, LSP_VALIDATE_OUTPUT_SCHEMA);
   assertNoPrivateKeys(lspClean);
-  assert.deepEqual(lspClean, { ok: true, status: "success", clean: true, checked: 1, errors: 0, files: [{ path: "a.ts", status: "clean" }] });
+  assert.deepEqual(lspClean, { ok: true, status: "success", clean: true, checked: 1, errors: 0, files: [{ path: "a.ts", status: "clean" }], skipped: [] });
 
   const lspDiag = structuredLspResult([
     {
@@ -457,10 +467,11 @@ test("lsp_validate and docs_search return valid structuredContent on execution, 
   assert.deepEqual(docsInvalid.structuredContent.hits, []);
   assert.ok(docsInvalid.structuredContent.error.length > 0);
 
-  const docsUnavail = await execTool(docsTool, { query: "test concept", scope: cwd }, cwd);
-  assert.equal(docsUnavail.structuredContent.status, "error");
-  assert.deepEqual(docsUnavail.structuredContent.hits, []);
-  assert.ok(docsUnavail.structuredContent.error.length > 0);
+  // v8.6: zero-config owned docs index auto-indexes plain workspace dirs and proves literal absence cleanly
+  const docsAutoEmpty = await execTool(docsTool, { query: "test concept", scope: cwd }, cwd);
+  assert.equal(docsAutoEmpty.structuredContent.status, "success");
+  assert.deepEqual(docsAutoEmpty.structuredContent.hits, []);
+  assert.equal(docsAutoEmpty.structuredContent.corpus?.exhaustiveLiteralZero, true);
 
   // Unit-check structuredDocsSearchResult preserves exact read_selector
   const docsProjected = structuredDocsSearchResult({

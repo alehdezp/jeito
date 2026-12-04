@@ -47,6 +47,13 @@ import { normalizeRefsArgs } from "../core/intent-normalizer.ts";
 import { buildCausalNeighborhood, type CausalNeighborhoodResult } from "../core/connected-slice.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import {
+  buildClueSpineTrace,
+  buildValueTrace,
+  findLocalBindingOwnerFile,
+  isTopLevelStructuralSymbol,
+  type SpineTraceResult,
+} from "../core/spine-trace.ts";
+import {
   UNPROVEN_NEGATIVE_BADGE,
   verifyZeroCallersWithCanary,
   type NegativeProofResult,
@@ -167,6 +174,15 @@ interface ResolvedRefsTarget {
   note?: string;
   ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string }>;
   notFound?: boolean;
+  clueSpineQuery?: string;
+  valueTrace?: {
+    canonicalPath: string;
+    displayPath: string;
+    varName: string;
+    ownerName?: string;
+    fallbackResolved?: string;
+    fallbackNote?: string;
+  };
 }
 
 async function resolveFuzzyFilePath(filePart: string, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -219,16 +235,49 @@ async function resolveBareOrFuzzyRefsTarget(
   if (pathExistsInWorkspace(trimmed, cwd)) {
     return { resolved: trimmed };
   }
+  // Case 0: Multi-word clue / error message / feature phrase -> Clue -> Execution Spine
+  if (/\s/.test(trimmed) && !trimmed.includes("::")) {
+    return { resolved: trimmed, clueSpineQuery: trimmed };
+  }
   const parsed = parseTargetSpec(trimmed);
   // Case 1: file::symbol or file:symbol where file is a short/fuzzy relative name like "patch-apply.ts::applyPatch"
   if (parsed.symbol && parsed.filePart) {
+    let resolvedFile: string | undefined;
+    let note: string | undefined;
     if (pathExistsInWorkspace(parsed.filePart, cwd)) {
-      return { resolved: trimmed };
+      resolvedFile = parsed.filePart;
+    } else {
+      const fuzzyFile = await resolveFuzzyFilePath(parsed.filePart, cwd, signal);
+      if (fuzzyFile) {
+        resolvedFile = fuzzyFile;
+        note = `[FUZZY-RESOLVED: "${trimmed}" → ${fuzzyFile}::${parsed.symbol}]`;
+      }
     }
-    const fuzzyFile = await resolveFuzzyFilePath(parsed.filePart, cwd, signal);
-    if (fuzzyFile) {
-      const resolved = normalizeGraphTargetSpec(`${fuzzyFile}::${parsed.symbol}`);
-      return { resolved, note: `[FUZZY-RESOLVED: "${trimmed}" → ${fuzzyFile}::${parsed.symbol}]` };
+    if (resolvedFile) {
+      const resolved = normalizeGraphTargetSpec(`${resolvedFile}::${parsed.symbol}`);
+      if (rawView === "default" && BARE_IDENT_RE.test(parsed.symbol)) {
+        try {
+          const abs = resolve(cwd, expandTilde(resolvedFile));
+          if (existsSync(abs) && statSync(abs).isFile()) {
+            const canon = canonicalExistingPath(abs);
+            const isTopSym = await isTopLevelStructuralSymbol(canon, parsed.symbol, signal);
+            if (!isTopSym) {
+              return {
+                resolved,
+                ...(note ? { note } : {}),
+                valueTrace: {
+                  canonicalPath: canon,
+                  displayPath: resolvedFile,
+                  varName: parsed.symbol,
+                  fallbackResolved: resolved,
+                  ...(note ? { fallbackNote: note } : {}),
+                },
+              };
+            }
+          }
+        } catch {}
+      }
+      return { resolved, ...(note ? { note } : {}) };
     }
     return { resolved: trimmed };
   }
@@ -252,7 +301,7 @@ async function resolveBareOrFuzzyRefsTarget(
     const ownerName = qm[1]!;
     const memberName = qm[2]!;
     try {
-      const ownerPattern = `(?:export\\s+)?(?:abstract\\s+)?(?:class|interface|struct|trait|type)\\s+${escapeRe(ownerName)}\\b`;
+      const ownerPattern = `(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:class|interface|struct|trait|type|function\\*?)\\s+${escapeRe(ownerName)}\\b|(?:export\\s+)?(?:const|let)\\s+${escapeRe(ownerName)}\\s*(?::[^=]+)?=\\s*(?:async\\s*)?(?:\\(|function)`;
       const rgMatches = await searchCodeDefsWithRg({ projectRoot, pattern: ownerPattern, signal, timeoutMs: 1_500 });
       let rawMatches: any[] = rgMatches ?? [];
       if (rgMatches === undefined) {
@@ -290,7 +339,27 @@ async function resolveBareOrFuzzyRefsTarget(
       const pool = prodCands.length > 0 ? prodCands : candidates;
       if (pool.length === 1) {
         const resolved = normalizeGraphTargetSpec(`${pool[0]!.path}::${ownerName}.${memberName}`);
-        return { resolved, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${pool[0]!.path}::${ownerName}.${memberName}]` };
+        const note = `[SYMBOL-RESOLVED: "${trimmed}" → ${pool[0]!.path}::${ownerName}.${memberName}]`;
+        if (rawView === "default") {
+          try {
+            const abs = resolve(cwd, expandTilde(pool[0]!.path));
+            if (existsSync(abs) && statSync(abs).isFile()) {
+              return {
+                resolved,
+                note,
+                valueTrace: {
+                  canonicalPath: canonicalExistingPath(abs),
+                  displayPath: pool[0]!.path,
+                  varName: memberName,
+                  ownerName,
+                  fallbackResolved: resolved,
+                  fallbackNote: note,
+                },
+              };
+            }
+          } catch {}
+        }
+        return { resolved, note };
       }
       if (pool.length > 1) {
         return {
@@ -365,6 +434,24 @@ async function resolveBareOrFuzzyRefsTarget(
           ambiguous: pool.slice(0, 10).map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview })),
         };
       }
+      // Fallback for bare local state/variable bindings (`const [showEliminated, setShowEliminated] = useState(false)`)
+      if (rawView === "default") {
+        const localOwner = await findLocalBindingOwnerFile({ varName: trimmed, cwd, signal });
+        if (localOwner && "canonicalPath" in localOwner) {
+          const resolved = normalizeGraphTargetSpec(`${localOwner.displayPath}::${trimmed}`);
+          return {
+            resolved,
+            valueTrace: {
+              canonicalPath: localOwner.canonicalPath,
+              displayPath: localOwner.displayPath,
+              varName: trimmed,
+            },
+          };
+        }
+        if (localOwner && "ambiguous" in localOwner) {
+          return { resolved: trimmed, ambiguous: localOwner.ambiguous };
+        }
+      }
     } catch {}
     return { resolved: trimmed, notFound: true };
   }
@@ -409,6 +496,8 @@ export const REFS_OUTPUT_SCHEMA = {
     vault: { type: "object" },
     expectation: { type: "object" },
     negativeProof: { type: "object" },
+    trace: { type: "object" },
+    candidates: { type: "array" },
     complete: { type: "boolean" },
     error: { type: "string" },
   },
@@ -435,7 +524,7 @@ export function registerRefsTool(
     renderShell: "self",
     renderCall: renderRefsCall as any,
     renderResult: renderRefsResult as any,
-    description: "Structural graph & edit-ready causal context in 4 modes: (1) refs('a.ts::fn') -> imports/callers/docs + causal neighborhood (owner, 1-hop types, top prod caller ±3L windows with SnapshotStore #HASH edit authority); (2) refs('index.db') or view: 'state' -> shared-state Writers/Readers/Timers map; (3) refs('Card.tsx', { view: 'compare' }) -> sibling peer outlier matrix; (4) { bridgeTo } / { cycles: true } -> shortest causal bridge or Tarjan SCC cut-points. Example: refs({ target: 'src/a.ts::fn' }).",
+    description: "Structural graph, execution spine & AST value-trace in 5 modes: (1) refs('a.ts::fn') -> imports/callers/docs + causal neighborhood; (2) refs('publish tunnel') / error phrase -> Clue->Spine execution flow + contiguous [path#HASH] islands; (3) refs('showEliminated') / refs('OptionSwitcher.config') -> AST def-use value-trace (DECL->WRITE->DERIVE->GUARD->SINK) + prop feeders; (4) refs('index.db') or view:'state' -> shared-state Writers/Readers/Timers; (5) view:'compare' / bridgeTo / cycles. Example: refs({ target: 'src/a.ts::fn' }).",
     promptGuidelines: ["Use refs({ target: 'src/a.ts:Symbol' }) (or 'src/a.ts::Symbol') for graph edges + edit-ready causal neighborhood (owner + 1-hop types + top prod caller ±3L windows authorized for immediate Turn-2 edit), refs({ target: 'index.db' }) / refs({ target: 'cm-store.json' }) for automatic shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
     parameters: refsParams,
     outputSchema: REFS_OUTPUT_SCHEMA as any,
@@ -453,7 +542,7 @@ export function registerRefsTool(
       });
       return out;
     },
-    async execute(toolCallId, rawParamsInput: any, signal, _onUpdate, ctx) {
+    async execute(toolCallId: string, rawParamsInput: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any) {
       const stashedLegacy = rawParamsInput && typeof rawParamsInput === "object" ? (rawParamsInput as any)[LEGACY_REFS_ARGS] : undefined;
       const mergedParams = stashedLegacy && typeof stashedLegacy === "object"
         ? { ...stashedLegacy, ...rawParamsInput }
@@ -538,6 +627,85 @@ export function registerRefsTool(
       const target = resolvedTargetInfo.resolved;
       const targetResolveNote = resolvedTargetInfo.note;
 
+      // Clue -> Execution Spine for multi-word clues / error messages / feature phrases
+      if (resolvedTargetInfo.clueSpineQuery && rawView === "default" && !rawParams?.bridgeTo && !rawParams?.to && !rawParams?.cycles) {
+        const sessionId = resolveSeenSessionId(ctx);
+        const branchEntries = ctx?.sessionManager?.getBranch?.();
+        const spine: SpineTraceResult = await buildClueSpineTrace({
+          query: resolvedTargetInfo.clueSpineQuery,
+          cwd,
+          limit,
+          sessionId,
+          branchEntries,
+          signal,
+        });
+        const structuredContent = {
+          ok: spine.ok,
+          status: spine.ok ? ("success" as const) : ("error" as const),
+          target: rawTarget,
+          trace: spine,
+          complete: spine.complete,
+          ...(spine.error ? { error: spine.error } : {}),
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: spine.text }],
+          ...(spine.ok ? {} : { isError: true }),
+          details: { target: rawTarget, mode: "clue_spine", complete: spine.complete, ...(spine.seen.length > 0 ? { seen: spine.seen } : {}) },
+          structuredContent,
+        };
+      }
+
+      // AST Variable / State / Prop Value-Trace (`showEliminated`, `OptionSwitcher.config`, `OptionSwitcher.tsx::showEliminated`)
+      if (resolvedTargetInfo.valueTrace && rawView === "default" && !rawParams?.bridgeTo && !rawParams?.to && !rawParams?.cycles) {
+        const vtSpec = resolvedTargetInfo.valueTrace;
+        const sessionId = resolveSeenSessionId(ctx);
+        const branchEntries = ctx?.sessionManager?.getBranch?.();
+        const vtRes = await buildValueTrace({
+          rawTarget,
+          canonicalPath: vtSpec.canonicalPath,
+          displayPath: vtSpec.displayPath,
+          varName: vtSpec.varName,
+          ownerName: vtSpec.ownerName,
+          cwd,
+          limit,
+          sessionId,
+          branchEntries,
+          signal,
+        });
+        if (!("isCallableMethod" in vtRes) && vtRes.ok) {
+          const structuredContent = {
+            ok: true,
+            status: "success" as const,
+            target: rawTarget,
+            trace: vtRes,
+            complete: vtRes.complete,
+          };
+          recordLastStructuredResult("refs", rawParams, structuredContent);
+          return {
+            content: [{ type: "text" as const, text: vtRes.text }],
+            details: { target: rawTarget, mode: "value_trace", complete: vtRes.complete, ...(vtRes.seen.length > 0 ? { seen: vtRes.seen } : {}) },
+            structuredContent,
+          };
+        }
+        // If callable class method (e.g. SnapshotStore.record) or fallback available, continue seamlessly to symbol graph!
+        if (!("isCallableMethod" in vtRes) && !vtRes.ok && !vtSpec.fallbackResolved) {
+          const structuredContent = {
+            ok: false,
+            status: "error" as const,
+            target: rawTarget,
+            complete: true,
+            error: vtRes.error ?? `Variable/prop not found: '${rawTarget}'`,
+          };
+          recordLastStructuredResult("refs", rawParams, structuredContent);
+          return {
+            content: [{ type: "text" as const, text: vtRes.text }],
+            isError: true,
+            details: { target: rawTarget, mode: "value_trace", complete: true },
+            structuredContent,
+          };
+        }
+      }
       if (rawView === "neighborhood") {
         const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
         const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
@@ -1396,5 +1564,5 @@ export function registerRefsTool(
         structuredContent,
       };
     },
-  });
+  } as any);
 }

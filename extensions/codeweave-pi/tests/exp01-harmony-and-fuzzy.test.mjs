@@ -649,8 +649,9 @@ test("Stage-5 #1: read never throws uncaught exceptions on non-AST ::Symbol (pla
   const jsonRes = await readTool.execute("s5-r2", { path: "data.json::retryLimit" }, undefined, undefined, { cwd: root });
   assert.equal(jsonRes.isError, undefined);
   const jsonOut = textOf(jsonRes);
-  assert.match(jsonOut, /\[FUZZY-RESOLVED: structural symbols unavailable for data\.json; showing matching\/head lines\]/);
-  assert.match(jsonOut, /"retryLimit": 3/);
+  // v8.6: structured JSON files resolve cleanly via ShapeDigest/GCF projection without throwing
+  assert.match(jsonOut, /\[data\.json#[A-F0-9]{8}/);
+  assert.match(jsonOut, /retryLimit/);
 
   const missingRes = await readTool.execute("s5-r3", { path: "does-not-exist.ts" }, undefined, undefined, { cwd: root });
   assert.equal(missingRes.isError, true, "ordinary direct read must return isError:true instead of throwing");

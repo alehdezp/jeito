@@ -554,9 +554,14 @@ export function registerGrepTool(
             if (topHits.length >= 8) break;
           }
 
-          // If graph.sqlite was cold or yielded <3 hits, blend fast definitions-first matches!
-          if (topHits.length < 3) {
-            const probeTerms = [...exactIdentifiers, ...terms.sort((a, b) => b.length - a.length)].slice(0, 3);
+          // If graph.sqlite was cold, yielded <3 hits, or missed an explicit exact identifier (e.g. unindexed large file), blend fast definitions-first matches!
+          const missedExactIdents = [...exactIdentifiers].filter(
+            id => !topHits.some(h => h.name.toLowerCase() === id),
+          );
+          if (topHits.length < 3 || missedExactIdents.length > 0) {
+            const probeTerms = missedExactIdents.length > 0 && topHits.length >= 3
+              ? missedExactIdents.slice(0, 3)
+              : [...exactIdentifiers, ...terms.sort((a, b) => b.length - a.length)].slice(0, 3);
             if (probeTerms.length > 0) {
               try {
                 const escapedPat = probeTerms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
@@ -577,34 +582,48 @@ export function registerGrepTool(
                     glob: effectiveGlob,
                     visibility: effectiveArgs.visibility ?? nativeArgs.visibility,
                   }),
-                  timeoutMs: Math.min(400, remainingBudget()),
+                  timeoutMs: Math.min(1_200, remainingBudget()),
                   signal,
                 });
-                const rows = Array.isArray(mOut?.structured?.data?.matches) ? (mOut.structured.data.matches as any[]) : [];
+                const rawGroups = Array.isArray(mOut?.structured?.data?.groups) ? (mOut.structured.data.groups as any[]) : [];
+                const rows = Array.isArray(mOut?.structured?.data?.matches)
+                  ? (mOut.structured.data.matches as any[])
+                  : rawGroups.flatMap(g => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
                 const defRe = /^\s*(?:export\s+)?(?:async\s+)?(?:function\*?|class|interface|type|const|fn|def|func|struct|trait)\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
+                const exactBoostHits: ScoredHit[] = [];
                 for (const m of rows) {
                   const fp = String(m?.path ?? "");
                   const ln = Number(m?.line ?? 0);
                   const txt = String(m?.text ?? "").trim();
                   if (!fp || ln < 1) continue;
                   const dm = defRe.exec(txt);
-                  if (!dm?.[1] && topHits.length >= 5) continue;
+                  const isExactIdentDef = Boolean(dm?.[1] && exactIdentifiers.has(dm[1].toLowerCase()));
+                  if (!dm?.[1] && !isExactIdentDef && topHits.length >= 5) continue;
                   const name = dm?.[1] ?? String(m?.symbol ?? probeTerms[0]);
                   const relFp = (isAbsolute(fp) ? relative(canonicalRoot, fp) : fp).replace(/\\/g, "/").replace(/^\.\//, "");
                   if (!matchesScope(relFp)) continue;
                   if (globFilter && !globFilter(relFp)) continue;
                   if ((perFile.get(relFp) ?? 0) >= 2) continue;
                   perFile.set(relFp, (perFile.get(relFp) ?? 0) + 1);
-                  topHits.push({
+                  const hitItem: ScoredHit = {
                     filePath: relFp,
                     kind: dm ? "declaration" : "match",
                     name,
                     signature: txt.slice(0, 120),
                     startLine: ln,
                     endLine: ln,
-                    score: dm ? 12 : 6,
-                  });
-                  if (topHits.length >= 8) break;
+                    score: isExactIdentDef ? 60 : (dm ? 12 : 6),
+                  };
+                  if (isExactIdentDef) {
+                    exactBoostHits.push(hitItem);
+                  } else if (topHits.length < 8) {
+                    topHits.push(hitItem);
+                  }
+                  if (topHits.length + exactBoostHits.length >= 10) break;
+                }
+                if (exactBoostHits.length > 0) {
+                  topHits.unshift(...exactBoostHits);
+                  if (topHits.length > 8) topHits.length = 8;
                 }
               } catch {}
             }

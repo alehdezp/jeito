@@ -117,13 +117,16 @@ function classifyClaimCategory(item: any, fullText: string, docHead = ""): DocsC
     return "untrusted_web";
   }
   const headMeta = extractDocStatusMetadata(docHead || String(item?.frontmatter?.text ?? ""));
+  const normalizedPath = String(item?.path ?? "").replace(/\\/g, "/");
   if (
     HISTORICAL_ROLES.has(role)
     || item?.current === false
     || item?.superseded === true
+    || Boolean(item?.supersededBy)
     || headMeta.superseded
     || headMeta.nonCurrentRole !== undefined
-    || /(?:^|\/)(?:archive|archived|deprecated|historical|plans?)\//i.test(String(item?.path ?? ""))
+    || /(?:^|\/)(?:archive|archived|assessments?|deprecated|historical|plans?|superseded|snapshots?)\//i.test(normalizedPath)
+    || /(?:^|\/)docs\/assessments\//i.test(normalizedPath)
     || SUPERSEDED_TEXT_RE.test(fullText.slice(0, 600))
   ) {
     return "superseded_historical";

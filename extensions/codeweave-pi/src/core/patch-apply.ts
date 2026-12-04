@@ -2224,9 +2224,58 @@ async function prepareSection(
     }
   };
 
+  const assertNoUnseenRangeMutation = (
+    seenLines: ReadonlySet<number> | undefined,
+    totalLines: number,
+    hunks: ConcreteHunk[],
+  ) => {
+    if (seenLines === undefined || totalLines <= 0) return;
+    let fullFileSeen = seenLines.size >= totalLines;
+    if (fullFileSeen) {
+      for (let ln = 1; ln <= totalLines; ln++) {
+        if (!seenLines.has(ln)) {
+          fullFileSeen = false;
+          break;
+        }
+      }
+    }
+    if (fullFileSeen) return;
+
+    for (const h of hunks) {
+      if (h.kind === "replace" || h.kind === "delete") {
+        const spanStart = Math.max(1, h.start);
+        const spanEnd = Math.min(totalLines, h.end);
+        let firstUnseen: number | undefined;
+        let lastUnseen: number | undefined;
+        for (let ln = spanStart; ln <= spanEnd; ln++) {
+          if (!seenLines.has(ln)) {
+            if (firstUnseen === undefined) firstUnseen = ln;
+            lastUnseen = ln;
+          }
+        }
+        if (firstUnseen !== undefined && lastUnseen !== undefined) {
+          const unseenRange = firstUnseen === lastUnseen ? `${firstUnseen}` : `${firstUnseen}..${lastUnseen}`;
+          const readStart = Math.max(1, Math.min(spanStart, firstUnseen) - 2);
+          const readEnd = Math.min(totalLines, Math.max(spanEnd, lastUnseen) + 2);
+          throw new Error(
+            `Refused mutation across unseen lines ${unseenRange} in ${display} — call read("${display}:${readStart}..${readEnd}") or target a visible island.`,
+          );
+        }
+      } else if (h.kind === "insert" && (h.position === "before" || h.position === "after")) {
+        if (h.lineNumber >= 1 && h.lineNumber <= totalLines && !seenLines.has(h.lineNumber)) {
+          const readStart = Math.max(1, h.lineNumber - 2);
+          const readEnd = Math.min(totalLines, h.lineNumber + 2);
+          throw new Error(
+            `Refused mutation across unseen lines ${h.lineNumber} in ${display} — call read("${display}:${readStart}..${readEnd}") or target a visible island.`,
+          );
+        }
+      }
+    }
+  };
+
   if (liveTag === section.tag) {
-    // V3 Contract: exact [path#HASH] match = full current-file coordinate authority,
-    // except lines explicitly ellipsis-clipped in compact search output until read verbatim.
+    // Safe partial-island contract: matching [path#HASH] authorizes edits wholly inside
+    // seen lines/islands (or full-file snapshots), refusing mutations across clipped or unseen gaps.
     const existing = reearned(
       snapshots.byContent(canonicalPath, beforeNormalized) ?? snapshots.restore(canonicalPath, beforeNormalized),
       canonicalPath,
@@ -2237,6 +2286,8 @@ async function prepareSection(
       existing?.clippedLines ?? snapshots.clippedLinesFor(canonicalPath, beforeDigest, true),
       resolved.hunks,
     );
+    const beforeLineList = splitLogicalLines(beforeNormalized).lines;
+    assertNoUnseenRangeMutation(existing?.seenLines, beforeLineList.length, resolved.hunks);
     beforeBlocks = resolved.blocks;
     const repaired = await filterRepairsBySyntaxMonotonicity({
       path: canonicalPath,
@@ -2249,7 +2300,7 @@ async function prepareSection(
     const preparedTargets = compileCurrentTargetOutcomes(
       section,
       beforeNormalized,
-      splitLogicalLines(beforeNormalized).lines,
+      beforeLineList,
       resolved.hunks,
       repaired.hunks,
       repaired.warningsByOperation,
@@ -2267,6 +2318,7 @@ async function prepareSection(
       stored.clippedLines ?? snapshots.clippedLinesFor(canonicalPath, stored.digest, true),
       resolved.hunks,
     );
+    assertNoUnseenRangeMutation(stored.seenLines, splitLogicalLines(stored.text).lines.length, resolved.hunks);
     const repaired = await filterRepairsBySyntaxMonotonicity({
       path: canonicalPath,
       baseText: stored.text,

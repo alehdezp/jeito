@@ -492,17 +492,22 @@ export function registerDocsSearchTool(
         const nonDocSummary = vaultAnalysis.corpus.nonDocFilesInScope.total > 0
           ? ` · nonDocFiles=${vaultAnalysis.corpus.nonDocFilesInScope.total}`
           : "";
+        const answerabilityTag = semantic.status === "ready"
+          ? ` · ${searched.answerability?.answer_bearing_count ?? 0} answer-bearing${(searched.answerability?.weak_lead_count ?? 0) > 0 ? `/${searched.answerability.weak_lead_count} weak` : ""}${searched.answerability?.status === "weak_leads_only" ? " (weak only)" : ""}${page < totalPages && hasMoreAnswerable ? " · more on next page" : ""}`
+          : "";
+        const fmTag = (shown || summaries || deferred || budgetOmitted)
+          ? ` · fm=${shown}f/${summaries}s${deferred ? `/${deferred}d` : ""}${budgetOmitted ? `/${budgetOmitted}o` : ""}`
+          : "";
+        const headerLine1 = status === "unavailable"
+          ? `Docs search: ${queryLabel(query)} · unavailable${reason ? ` (${safeReason(reason)})` : ""} · ${items.length}/${totalCoverageDenom} · page ${page}/${totalPages}`
+          : `Docs search: ${queryLabel(query)} · ${mode} · ${items.length}/${totalCoverageDenom}${closureCount > 0 ? ` (+${closureCount} closure)` : ""} · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""}${answerabilityTag} · ${latency}`;
+        const headerLine2 = `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${nonDocSummary}${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count}` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${supersededByStatusPaths.size > 0 ? ` · superseded=${supersededByStatusPaths.size}` : ""}${seededWinnerReceipts.length > 0 ? ` · winners=${seededWinnerReceipts.join(", ")}` : ""}${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}${fmTag}`;
         return [
-          `Docs search: ${queryLabel(query)} · ${modeLine}`,
-          `Coverage: ${items.length}/${totalCoverageDenom}${closureCount > 0 ? ` (+${closureCount} closure)` : ""} · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""} · privacy=${searched.privacy ?? "unknown"} · ${latency}`,
-          `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${nonDocSummary}${vaultAnalysis.citedPathsMissing.length > 0 ? ` · missing cited paths: ${vaultAnalysis.citedPathsMissing.length}/${vaultAnalysis.citedPathsChecked}` : ""}${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count}` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}`,
-          closureHeaderLine,
+          headerLine1,
+          headerLine2,
           ...(vaultAnalysis.citedPathsMissing.length > 0 ? [`[CITED_PATHS_MISSING] ${vaultAnalysis.citedPathsMissing.slice(0, 5).join(", ")}${vaultAnalysis.citedPathsMissing.length > 5 ? ` (+${vaultAnalysis.citedPathsMissing.length - 5} more)` : ""}`] : []),
-          ...(semantic.status === "ready" ? [`Answerability: ${searched.answerability?.answer_bearing_count ?? 0} answer-bearing · ${searched.answerability?.weak_lead_count ?? 0} weak lead(s)${searched.answerability?.status === "weak_leads_only" ? " · weak leads only" : ""}`] : []),
-          ...(semantic.status === "ready" && page < totalPages ? [`Has more answer-bearing on next page: ${hasMoreAnswerable ? "yes" : "no"}`] : []),
           ...(typeof searched.auto_narrowed_note === "string" && searched.auto_narrowed_note ? [`Scope note: ${searched.auto_narrowed_note}`] : []),
           ...(Number(omissions.count ?? 0) ? [`Selector omissions: ${omissions.count} · ${omissions.paths.map((item: any) => `${item.path} (${item.reason})`).join(", ")}`] : []),
-          ...(shown || summaries || deferred || budgetOmitted ? [`Frontmatter: full=${shown} · summary=${summaries} · deferred=${deferred}${budgetOmitted ? ` · omitted for reply budget=${budgetOmitted}` : ""}`] : []),
           ...(snippetsOmitted ? [`Snippets: omitted for reply budget=${snippetsOmitted} (read selectors retained)`] : []),
           ...(conflictAlertLines.length > 0 ? conflictAlertLines : []),
           "",
