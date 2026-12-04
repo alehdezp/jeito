@@ -9,6 +9,7 @@ Executed recipes for choosing `codemode` runtimes, zero-retype cell patching, `F
 | Runtime | Use When | Key Strengths |
 |---|---|---|
 | `v8` persistent REPL *(default)* | Parallel tool orchestration, file/graph/doc/web pipelines, persistent heap fixtures & iterative probes | Persistent in-process V8 REPL with `[heap:]` live binding footer across turns (define large specs/helpers once, iterate `5L` follow-up cells); 1:1 stripped TS; verbatim `r'''...'''` raw strings; fluent `Pipe` verbs (`read`, `grep`, `find`, `refs`, `docs_search`, `all`, `batch`); carrier-safe `{{@...}}` piping & `@ping` zero-ingestion delegation. |
+| Workspace helper libs (`ws.*`) | Calling pure project `.mjs`/`.ts`/`.js` helpers in `./`, `./apply/`, `./scripts/`, `./lib/`, `./src/lib/` | Fail-closed `<5ms` AST import-safety check (zero unguarded top-level side effects, transitive across local relative imports); lazy auto-import on `await ws.<stem>.<fn>(...)` cached in `[heap: ws.<stem>]`; refuses unsafe CLI scripts before `import()` with offending `file:line`; first receipt prints `[Workspace libs: ws.<stem> (...)]`. |
 | `node` | Importing project `.ts`/`.tsx`/`.mjs` modules directly, SQLite, crypto, AST/JSON transforms, live repro probes | Native Node 24 in `ctx.cwd` with `--import` ambient globals (`tools`, `read`, `grep`, `refs`, `fs`, `s1`, `spill`, `store`, `load`), resilient `.tsx`/CSS/alias loader, structured tool return parity, 1:1 error lines. |
 | `python3` | Python repos, `pytest`/hypothesis fuzzing, data/CSV/JSONL analysis, calling project Python packages directly | Native Python 3 (`builtins.jeito` / `import jeito`) over Unix-socket bridge with structured tool parity, notebook carry-forward, zero temporary files left in repo. |
 
@@ -117,9 +118,10 @@ Work directly on contained tasks when `prompt + git diff` suffices. On hard, mul
   - **T3 Code** (`mcp__t3-code__delegate_task` present): call `orchestrator_capabilities` once, delegate with `isolation: "worktree"` for writers, and continue via `t3_thread_send`. Never launch async Herdr `subagent` wakeups inside a T3 RPC thread.
   - **Standalone Herdr Pi:** use `subagent` (`persistent: true`, `isolation: "worktree"` for parallel writers) and continue via `subagent_send` / `subagent_resume({ sessionPath, message })`.
 - **On-demand `@ping` delegation & blind review (`0 B` ingested into parent context):**
-  - Prefix `subagent.task` (or `mcp__t3-code__delegate_task.prompt`) with `@ping\n` to save the child's full report to `frames.sqlite` as `sa:<slug>` while returning only a compact `<=320`-byte Ping Receipt + Host Receipt (keeping `Ctrl+O` UI card 100% intact).
+  - Pass typed `delivery: "ping"` and `attach: ["prompt:last", "diff:HEAD"]` on `subagent(...)` (or prefix `subagent.task` / `mcp__t3-code__delegate_task.prompt` with `@ping\n`) to save the child's full report to `frames.sqlite` as `sa:<slug>` while returning only a compact `<=320`-byte Ping Receipt + Host Receipt (keeping `Ctrl+O` UI card 100% intact).
   - Pipe the saved report straight into a cross-family blind reviewer without ingesting or summarizing it yourself:
     ```text
+    subagent({ name: "impl-auth", delivery: "ping", attach: ["prompt:last", "diff:HEAD"], isolation: "worktree", task: "Implement auth fix" })
     subagent({ name: "audit-auth", task: "Verify {{@sa:impl-auth}} & git diff against:\n{{@prompt:last}}" })
     ```
   - Recover or forward draft text cleanly with `{{@draft:last}}` / `{{@draft:last:1..80}}` (and `JEITO_ATTACH: prompt:last, sa:<slug>` remains supported as a compat alias).

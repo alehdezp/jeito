@@ -2102,6 +2102,33 @@ if (SOCK && TOKEN) {
     async state() { return await _rt("ego.state", {}); },
     async reset() { return await _rt("ego.reset", {}); },
     async available() { return await _rt("ego.available", {}); },
+    tab(tabName) {
+      const name = String(tabName ?? "").trim() || "main";
+      return {
+        name,
+        async goto(url, opts = {}) {
+          return await _egoFwdImage(await _rt("ego.tabGoto", { tab: name, url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
+        },
+        async snapshot(opts = {}) {
+          const res = await _rt("ego.snapshot", { ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true });
+          return res && typeof res === "object" ? { ...res, tab: name } : res;
+        },
+        async act(ref, action, opts = {}) {
+          const p = ref && typeof ref === "object" && !Array.isArray(ref)
+            ? { ...ref, page: name, preserveDefaultPage: true }
+            : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true };
+          const res = await _egoFwdImage(await _rt("ego.act", p));
+          return res && typeof res === "object" ? { ...res, tab: name } : res;
+        },
+        async eval(jsBody, opts = {}) {
+          const res = await _egoFwdImage(await _rt("ego.run", { code: String(jsBody ?? ""), ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }));
+          return res && typeof res === "object" ? { ...res, tab: name } : res;
+        },
+        async audit(opts = {}) {
+          return await _egoFwdImage(await _rt("ego.tabAudit", { tab: name, ...(opts && typeof opts === "object" ? opts : {}) }));
+        },
+      };
+    },
   };
   globalThis.visual = {
     async compare(spec = {}) {
@@ -3638,6 +3665,30 @@ class _EgoNs:
         return _rpc("bridge", "ego.reset", {})
     def available(self):
         return _rpc("bridge", "ego.available", {})
+    def tab(self, name="main"):
+        return _EgoTab(str(name or "main").strip() or "main")
+class _EgoTab:
+    def __init__(self, name):
+        self.name = name
+    def goto(self, url, **opts):
+        return _ego_fwd_image(_rpc("bridge", "ego.tabGoto", {"tab": self.name, "url": str(url), **opts}))
+    def snapshot(self, opts=None, **kwargs):
+        payload = {**(opts if isinstance(opts, dict) else {}), **kwargs, "page": self.name, "preserveDefaultPage": True}
+        res = _rpc("bridge", "ego.snapshot", payload)
+        return {**res, "tab": self.name} if isinstance(res, dict) else res
+    def act(self, ref_or_opts, action=None, **opts):
+        if isinstance(ref_or_opts, dict):
+            payload = {**ref_or_opts, "page": self.name, "preserveDefaultPage": True}
+        else:
+            payload = {"ref": str(ref_or_opts), "action": action, **opts, "page": self.name, "preserveDefaultPage": True}
+        res = _ego_fwd_image(_rpc("bridge", "ego.act", payload))
+        return {**res, "tab": self.name} if isinstance(res, dict) else res
+    def eval(self, code, **opts):
+        res = _ego_fwd_image(_rpc("bridge", "ego.run", {"code": str(code), **opts, "page": self.name, "preserveDefaultPage": True}))
+        return {**res, "tab": self.name} if isinstance(res, dict) else res
+    def audit(self, opts=None, **kwargs):
+        payload = {**(opts if isinstance(opts, dict) else {}), **kwargs, "tab": self.name}
+        return _ego_fwd_image(_rpc("bridge", "ego.tabAudit", payload))
 class _VisualNs:
     def compare(self, spec=None, **kwargs):
         return visual_compare(spec, **kwargs)

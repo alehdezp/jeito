@@ -172,6 +172,18 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   if (op === "ego.run") {
     return { bridgeOp: "ego.run", payload: typeof a0 === "string" ? { code: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
   }
+  if (op === "ego.tabGoto") {
+    return {
+      bridgeOp: "ego.tabGoto",
+      payload: typeof a0 === "string" ? { tab: a0, url: String(a1 ?? ""), ...(obj2 ?? {}) } : (obj0 ?? {}),
+    };
+  }
+  if (op === "ego.tabAudit") {
+    return {
+      bridgeOp: "ego.tabAudit",
+      payload: typeof a0 === "string" ? { tab: a0, ...(obj1 ?? {}) } : (obj0 ?? {}),
+    };
+  }
   if (op === "ego.act") {
     return { bridgeOp: "ego.act", payload: typeof a0 === "string" ? { ref: a0, action: a1, ...(obj2 ?? {}) } : (obj0 ?? {}) };
   }
@@ -548,6 +560,62 @@ export function createV8ReplHostToolHandler(opts: {
 }
 
 /** Format a V8 REPL eval response with >32 KB console.log + return spill into FrameStore and ShapeDigest v2. */
+function extractForwardedImagesFromValue(
+  val: unknown,
+  out: Array<{ type: "image"; data: string; mimeType: string }>,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (depth > 4 || !val || typeof val !== "object") return val;
+  if (seen.has(val as object)) return val;
+  seen.add(val as object);
+  const isImg = (x: unknown): x is { type: "image"; data: string; mimeType: string } =>
+    Boolean(
+      x
+      && typeof x === "object"
+      && (x as any).type === "image"
+      && typeof (x as any).data === "string"
+      && (x as any).data.length > 0
+      && typeof (x as any).mimeType === "string",
+    );
+  if (isImg(val)) {
+    out.push({ type: "image", data: val.data, mimeType: val.mimeType });
+    return { forwarded: true, mimeType: val.mimeType };
+  }
+  if (Array.isArray(val)) {
+    let changed = false;
+    const mapped = val.map((el) => {
+      const next = extractForwardedImagesFromValue(el, out, depth + 1, seen);
+      if (next !== el) changed = true;
+      return next;
+    });
+    return changed ? mapped : val;
+  }
+  const rec = val as Record<string, unknown>;
+  if (isImg(rec.image)) {
+    out.push({ type: "image", data: rec.image.data, mimeType: rec.image.mimeType });
+    const imgPath =
+      typeof rec.pngPath === "string" ? rec.pngPath
+        : typeof rec.stripPath === "string" ? rec.stripPath
+          : typeof rec.compositePath === "string" ? rec.compositePath
+            : typeof rec.screenshotPath === "string" ? rec.screenshotPath
+              : undefined;
+    return {
+      ...rec,
+      image: { forwarded: true, mimeType: rec.image.mimeType, ...(imgPath ? { path: imgPath } : {}) },
+    };
+  }
+  let changed = false;
+  const clone: Record<string, unknown> = {};
+  for (const k of Object.keys(rec)) {
+    const cur = rec[k];
+    const next = extractForwardedImagesFromValue(cur, out, depth + 1, seen);
+    clone[k] = next;
+    if (next !== cur) changed = true;
+  }
+  return changed ? clone : val;
+}
+
 export function formatV8ReplResult(
   evalRes: V8ReplEvalResponse,
   opts: {
@@ -558,7 +626,7 @@ export function formatV8ReplResult(
     clonedFrom?: string;
   },
 ): {
-  content: Array<{ type: "text"; text: string }>;
+  content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
   structuredContent: Record<string, unknown>;
   details: Record<string, unknown>;
   isError: boolean;
@@ -593,7 +661,9 @@ export function formatV8ReplResult(
     };
   }
 
-  const safeValue = evalRes.value !== undefined ? sanitizeForSerialization(evalRes.value) : undefined;
+  const forwardedImages: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  const rawSafeValue = evalRes.value !== undefined ? sanitizeForSerialization(evalRes.value) : undefined;
+  const safeValue = rawSafeValue !== undefined ? extractForwardedImagesFromValue(rawSafeValue, forwardedImages) : undefined;
   const logsText = evalRes.logs.join("\n");
   const logsBytes = Buffer.byteLength(logsText, "utf8");
   const rawValStr = safeValue === undefined
@@ -656,7 +726,7 @@ export function formatV8ReplResult(
 
   const finalText = [...headerNotices, ...bodyBlocks].filter((s) => s.length > 0).join("\n");
   return {
-    content: [{ type: "text", text: finalText || "(ok)" }],
+    content: [{ type: "text", text: finalText || "(ok)" }, ...forwardedImages],
     structuredContent: {
       ok: true,
       interpreter: "v8",

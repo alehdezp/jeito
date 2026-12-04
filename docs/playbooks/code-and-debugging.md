@@ -15,6 +15,9 @@ const [owner, callers] = await all([
   refs("src/orders/pricing.ts::applyDiscount"),
 ]);
 // -> callers includes [callerPath#HASH] ±3L windows ready for immediate Turn-2 edit
+// Starting from an unknown clue or prop name? Trace directly without blind greps:
+// const spine = await refs("publish tunnel");
+// const propFlow = await refs("OptionSwitcher.config");
 ```
 
 Apply all coupled files in **one** atomic `edit` call so preflight and Tree-sitter syntax validation check every file before any byte hits disk:
@@ -58,6 +61,7 @@ const hits2 = await read("src/store.ts?/CREATE TABLE/");
 
 // Large JSON/JSONL (>32 KB, >=20 rows): auto-renders Anomaly-First ShapeDigest v2 + ⚠ PARTIAL: banner
 const digest = await read("artifacts/events.jsonl");
+const filtered = await read("artifacts/jobs.json::rows[status~interview]{id,company}");
 const outlier = await read("artifacts/events.jsonl::rows:@r712"); // 0-based outlier row
 const page = await read("artifacts/events.jsonl::rows{id,status}:1..20"); // 1-based slice
 ```
@@ -197,11 +201,17 @@ const writers = await refs("data/index.db"); // or refs("cm-store.json") / refs(
 
 // 2. Deterministic multi-actor schedule & event-loop stall verification
 const race = await verify.race("npm test", { actors: 4, schedules: 8, stallThresholdMs: 100 });
-// Or inline actor mode without creating a temporary test file:
+// Native V8 async closure actors directly in memory:
+const memRace = await verify.race([() => debit("a", 50), () => debit("a", 50)], {
+  setup: () => reset("a", 60),
+  invariant: () => getBalance("a") >= 0,
+  schedules: 8,
+});
+// Or inline multi-process actor mode ({ dir, fs, fsp, path, assert } injected on __ctx):
 const inlineRace = await verify.race({
-  setup: "({ dir }) => initStore(dir)",
-  actor: "async ({ dir, actorIndex }) => appendEntry(dir, actorIndex)",
-  invariant: "({ dir }) => assertNoLostUpdates(dir)",
+  setup: "async ({ dir, fs, path }) => fs.writeFileSync(path.join(dir, 'store.json'), '{}')",
+  actor: "async ({ dir, fsp, path, actorIndex }) => appendEntry(dir, actorIndex)",
+  invariant: "async ({ dir, fs, path, assert }) => assertNoLostUpdates(dir, fs, path, assert)",
   actors: 4,
   schedules: 8,
 });

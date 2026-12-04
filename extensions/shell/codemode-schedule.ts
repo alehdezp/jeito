@@ -658,6 +658,10 @@ function writeInlineChronosScript(schedDir: string, filename: string, rawCode: s
     `  actorIndex: Number.parseInt(process.env.JEITO_CHRONOS_ACTOR_INDEX || "0", 10) || 0,`,
     `  actorId: process.env.JEITO_CHRONOS_ACTOR_ID || "actor-1",`,
     `  actors: Number.parseInt(process.env.JEITO_CHRONOS_ACTORS || "1", 10) || 1,`,
+    `  fs,`,
+    `  fsp,`,
+    `  path,`,
+    `  assert,`,
     `};`,
     isFnLike
       ? isBareIndexParam

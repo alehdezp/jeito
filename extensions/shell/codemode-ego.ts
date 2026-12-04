@@ -44,18 +44,27 @@ export interface EgoSavedRef {
   sensitive?: boolean;
 }
 
+export interface EgoTabState {
+  pageLabel?: string;
+  url?: string;
+  refs?: Record<string, EgoSavedRef>;
+  updatedAt: number;
+}
+
 export interface EgoPersistedState {
   spaceId?: number | string;
   pageLabel?: string;
   serverName?: string;
   updatedAt?: number;
   refs?: Record<string, EgoSavedRef>;
+  tabs?: Record<string, EgoTabState>;
   baselinesByUrl?: Record<string, string>;
 }
 
 export interface EgoRunOptions {
   space?: number | string;
   page?: string;
+  preserveDefaultPage?: boolean;
   screenshot?: boolean | string;
   timeoutMs?: number;
   serverName?: string;
@@ -192,6 +201,23 @@ export function getEgoState(sharedStore: CodemodeSharedStore): EgoPersistedState
   const refs = rec.refs && typeof rec.refs === "object" && !Array.isArray(rec.refs)
     ? (rec.refs as Record<string, EgoSavedRef>)
     : undefined;
+  let tabs: Record<string, EgoTabState> | undefined;
+  if (rec.tabs && typeof rec.tabs === "object" && !Array.isArray(rec.tabs)) {
+    const cleanTabs: Record<string, EgoTabState> = {};
+    for (const [k, v] of Object.entries(rec.tabs as Record<string, unknown>)) {
+      if (!k || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const tv = v as Record<string, unknown>;
+      cleanTabs[k] = {
+        ...(typeof tv.pageLabel === "string" && tv.pageLabel ? { pageLabel: tv.pageLabel } : {}),
+        ...(typeof tv.url === "string" && tv.url ? { url: tv.url } : {}),
+        ...(tv.refs && typeof tv.refs === "object" && !Array.isArray(tv.refs)
+          ? { refs: tv.refs as Record<string, EgoSavedRef> }
+          : {}),
+        updatedAt: typeof tv.updatedAt === "number" && Number.isFinite(tv.updatedAt) ? tv.updatedAt : Date.now(),
+      };
+    }
+    if (Object.keys(cleanTabs).length > 0) tabs = cleanTabs;
+  }
   const baselinesByUrl = rec.baselinesByUrl && typeof rec.baselinesByUrl === "object" && !Array.isArray(rec.baselinesByUrl)
     ? (rec.baselinesByUrl as Record<string, string>)
     : undefined;
@@ -201,8 +227,21 @@ export function getEgoState(sharedStore: CodemodeSharedStore): EgoPersistedState
     ...(typeof rec.serverName === "string" && rec.serverName ? { serverName: rec.serverName } : {}),
     ...(typeof rec.updatedAt === "number" ? { updatedAt: rec.updatedAt } : {}),
     ...(refs ? { refs } : {}),
+    ...(tabs ? { tabs } : {}),
     ...(baselinesByUrl ? { baselinesByUrl } : {}),
   };
+}
+
+function getSavedTabRefs(saved: EgoPersistedState, pageOpt?: string): Record<string, EgoSavedRef> | undefined {
+  const explicit = typeof pageOpt === "string" && pageOpt.trim() ? pageOpt.trim() : "";
+  if (explicit) {
+    const tabRefs = saved.tabs?.[explicit]?.refs;
+    if (tabRefs) return tabRefs;
+    if (saved.pageLabel === explicit) return saved.refs;
+    return undefined;
+  }
+  const activeKey = saved.pageLabel || "p1";
+  return saved.tabs?.[activeKey]?.refs ?? saved.tabs?.main?.refs ?? saved.refs;
 }
 
 export function resetEgoState(sharedStore: CodemodeSharedStore): { ok: true } {
@@ -451,11 +490,20 @@ const EGO_DIAG_RING_COLLECT_SNIPPET = [
 
 export function buildEgoWrapperScript(
   jsBody: string,
-  state: { space: number | string | null; pageLabel: string; screenshot: boolean | string },
+  state: {
+    space: number | string | null;
+    pageLabel: string;
+    targetNativeLabel?: string;
+    explicitPage?: boolean;
+    screenshot: boolean | string;
+  },
 ): string {
+  const targetNativeLabel = state.targetNativeLabel || state.pageLabel;
   return [
     `const __EGO_SAVED_SPACE__ = ${JSON.stringify(state.space)};`,
     `const __EGO_SAVED_PAGE__ = ${JSON.stringify(state.pageLabel)};`,
+    `const __EGO_TARGET_LABEL__ = ${JSON.stringify(targetNativeLabel)};`,
+    `const __EGO_EXPLICIT_PAGE__ = ${JSON.stringify(Boolean(state.explicitPage))};`,
     `const __EGO_SCREENSHOT__ = ${JSON.stringify(state.screenshot)};`,
     `const __EGO_SENTINEL__ = ${JSON.stringify(EGO_META_SENTINEL)};`,
     `const __egoInstallDiagRing = ${EGO_DIAG_RING_INSTALL_SNIPPET};`,
@@ -481,9 +529,22 @@ export function buildEgoWrapperScript(
     `    task = await taskSpace(__entry.id ?? __entry.spaceId);`,
     `  }`,
     `  const __managed = typeof task?.pages === "function" ? await task.pages() : [];`,
-    `  const __hasLabel = Array.isArray(__managed) && __managed.some((p) => p && (p.label === __EGO_SAVED_PAGE__ || p === __EGO_SAVED_PAGE__));`,
-    `  if (__hasLabel && typeof task?.page === "function") {`,
-    `    page = task.page(__EGO_SAVED_PAGE__);`,
+    `  const __matchManaged = (lbl) => Array.isArray(__managed) && Boolean(lbl) && __managed.some((p) => p && (p.label === lbl || p === lbl));`,
+    `  const __resolvedMatch = __matchManaged(__EGO_TARGET_LABEL__) ? __EGO_TARGET_LABEL__ : (__matchManaged(__EGO_SAVED_PAGE__) ? __EGO_SAVED_PAGE__ : null);`,
+    `  if (__resolvedMatch && typeof task?.page === "function") {`,
+    `    page = task.page(__resolvedMatch);`,
+    `  } else if (__EGO_EXPLICIT_PAGE__) {`,
+    `    if (typeof task?.newPage === "function") {`,
+    `      try {`,
+    `        page = await task.newPage({ as: __EGO_SAVED_PAGE__ });`,
+    `      } catch {`,
+    `        try {`,
+    `          page = await task.newPage(__EGO_SAVED_PAGE__);`,
+    `        } catch {`,
+    `          page = await task.newPage();`,
+    `        }`,
+    `      }`,
+    `    }`,
     `  } else if (Array.isArray(__managed) && __managed.length > 0) {`,
     `    const __first = __managed[0];`,
     `    page = typeof __first === "string" && typeof task?.page === "function" ? task.page(__first) : __first;`,
@@ -836,9 +897,14 @@ export function buildEgoWrapperScript(
     `        : (__shotRes && typeof __shotRes === "object" && typeof __shotRes.path === "string" ? __shotRes.path : undefined));`,
     `}`,
     `const __egoPageErrors = await __egoCollectPageErrors(__egoTrackedPages.length > 0 ? __egoTrackedPages : (page ? [page] : []));`,
+    `let __egoLiveUrl = null;`,
+    `if (page && typeof page.url === "function") {`,
+    `  try { const __u = await Promise.resolve(page.url()); if (typeof __u === "string" && __u) __egoLiveUrl = __u; } catch {}`,
+    `}`,
     `const __egoMeta = {`,
     `  spaceId: task?.spaceId ?? (__egoReturn && typeof __egoReturn === "object" ? (__egoReturn.spaceId ?? __egoReturn.taskSpaceId ?? null) : null) ?? __EGO_SAVED_SPACE__ ?? null,`,
     `  pageLabel: page?.label ?? (__egoReturn && typeof __egoReturn === "object" ? (__egoReturn.pageLabel ?? __egoReturn.page ?? null) : null) ?? __EGO_SAVED_PAGE__ ?? null,`,
+    `  url: __egoLiveUrl ?? (__egoReturn && typeof __egoReturn === "object" && typeof __egoReturn.url === "string" ? __egoReturn.url : null),`,
     `  screenshotPath: __egoShot ?? null,`,
     `  value: __egoReturn === undefined ? null : __egoReturn,`,
     `  pageErrors: __egoPageErrors,`,
@@ -886,7 +952,10 @@ export async function runEgoBrowser(
 
   const saved = getEgoState(sharedStore);
   const effectiveSpace = opts.space !== undefined ? opts.space : (saved.spaceId ?? null);
-  const effectivePage = typeof opts.page === "string" && opts.page.trim() ? opts.page.trim() : (saved.pageLabel ?? "p1");
+  const explicitPageName = typeof opts.page === "string" && opts.page.trim() ? opts.page.trim() : undefined;
+  const effectivePage = explicitPageName ?? (saved.pageLabel ?? "p1");
+  const priorTabState = saved.tabs?.[effectivePage];
+  const targetNativeLabel = priorTabState?.pageLabel ?? effectivePage;
   const serverName = typeof opts.serverName === "string" && opts.serverName.trim()
     ? opts.serverName.trim()
     : saved.serverName;
@@ -912,6 +981,8 @@ export async function runEgoBrowser(
   const script = buildEgoWrapperScript(jsBody, {
     space: effectiveSpace,
     pageLabel: effectivePage,
+    targetNativeLabel,
+    explicitPage: Boolean(explicitPageName),
     screenshot: screenshotOpt,
   });
   const cliArgs: string[] = [];
@@ -1014,6 +1085,7 @@ export async function runEgoBrowser(
   type EgoParsedMeta = {
     spaceId?: number | string | null;
     pageLabel?: string | null;
+    url?: string | null;
     screenshotPath?: string | null;
     value?: unknown;
     pageErrors?: unknown[];
@@ -1048,17 +1120,38 @@ export async function runEgoBrowser(
     ? meta.value
     : (tryParseTrailingJson(cleanOutput) ?? tryParseTrailingJson(stderrParsed.clean));
   const resolvedSpaceId = meta?.spaceId ?? effectiveSpace ?? null;
-  const resolvedPageLabel = (typeof meta?.pageLabel === "string" && meta.pageLabel) ? meta.pageLabel : effectivePage;
+  const resolvedNativeLabel = (typeof meta?.pageLabel === "string" && meta.pageLabel) ? meta.pageLabel : targetNativeLabel;
+  const resolvedPageLabel = resolvedNativeLabel;
+  const resolvedUrl = typeof meta?.url === "string" && meta.url.trim()
+    ? redactSecretsText(meta.url.trim())
+    : (parsedValue && typeof parsedValue === "object" && !Array.isArray(parsedValue) && typeof (parsedValue as Record<string, unknown>).url === "string"
+        ? redactSecretsText(String((parsedValue as Record<string, unknown>).url))
+        : priorTabState?.url);
 
-  // Persist spaceId, pageLabel, and any saved @eN ref map into cm-store.json automatically across calls
+  // Persist spaceId, pageLabel, per-tab state, and any saved @eN ref map into cm-store.json automatically across calls
   if (resolvedSpaceId !== null || resolvedPageLabel) {
+    const nowTs = Date.now();
+    const tabKey = explicitPageName ?? (saved.pageLabel || resolvedPageLabel || "main");
+    const nextTabs: Record<string, EgoTabState> = {
+      ...(saved.tabs ?? {}),
+      [tabKey]: {
+        ...(saved.tabs?.[tabKey] ?? {}),
+        pageLabel: resolvedNativeLabel,
+        ...(resolvedUrl ? { url: resolvedUrl } : {}),
+        updatedAt: nowTs,
+      },
+    };
+    const persistedDefaultPageLabel = opts.preserveDefaultPage && saved.pageLabel
+      ? saved.pageLabel
+      : resolvedPageLabel;
     sharedStore.set(EGO_STORE_KEY, {
       ...(resolvedSpaceId !== null ? { spaceId: resolvedSpaceId } : {}),
-      ...(resolvedPageLabel ? { pageLabel: resolvedPageLabel } : {}),
+      ...(persistedDefaultPageLabel ? { pageLabel: persistedDefaultPageLabel } : {}),
       ...(serverName ? { serverName } : {}),
       ...(saved.refs ? { refs: saved.refs } : {}),
+      tabs: nextTabs,
       ...(saved.baselinesByUrl ? { baselinesByUrl: saved.baselinesByUrl } : {}),
-      updatedAt: Date.now(),
+      updatedAt: nowTs,
     });
   }
 
@@ -2197,7 +2290,7 @@ export async function runEgoCaptureStrip(
       viewportHeight: effectiveStripHeight,
       viewportMobile: vpExtracted.viewportMobile,
       scrub: opts.scrub,
-      savedRefs: saved.refs,
+      savedRefs: getSavedTabRefs(saved, opts.page),
     });
     const base = await runEgoBrowser(jsBody, { ...opts, screenshot: false }, sharedStore, signal);
     if (!base.ok) {
@@ -2711,7 +2804,7 @@ export async function runEgoVisualDiff(
       selector: opts.selector,
       skipBeforeCapture: useBaselineBefore,
       captures,
-      savedRefs: saved.refs,
+      savedRefs: getSavedTabRefs(saved, opts.page),
     });
     const base = await runEgoBrowser(jsBody, { ...opts, screenshot: false }, sharedStore, signal);
     if (!base.ok) {
@@ -3195,10 +3288,26 @@ export async function runEgoSnapshot(
 
   if (base.ok) {
     const cur = getEgoState(sharedStore);
+    const tabKey = typeof opts.page === "string" && opts.page.trim()
+      ? opts.page.trim()
+      : (base.pageLabel || cur.pageLabel || "main");
+    const nowTs = Date.now();
+    const nextTabs: Record<string, EgoTabState> = {
+      ...(cur.tabs ?? {}),
+      [tabKey]: {
+        ...(cur.tabs?.[tabKey] ?? {}),
+        ...(base.pageLabel ? { pageLabel: base.pageLabel } : {}),
+        ...(url ? { url } : {}),
+        refs,
+        updatedAt: nowTs,
+      },
+    };
+    const updateTopRefs = !opts.page || tabKey === cur.pageLabel;
     sharedStore.set(EGO_STORE_KEY, {
       ...cur,
-      refs,
-      updatedAt: Date.now(),
+      ...(updateTopRefs ? { refs } : {}),
+      tabs: nextTabs,
+      updatedAt: nowTs,
     });
   }
 
@@ -3523,7 +3632,7 @@ export async function runEgoAct(
     };
   }
 
-  const savedRef = saved.refs?.[normRef.ref];
+  const savedRef = getSavedTabRefs(saved, opts.page)?.[normRef.ref];
   const jsBody = buildEgoActScript({
     ref: normRef.ref,
     attrId: normRef.attrId,
@@ -4914,7 +5023,7 @@ export async function runEgoCompare(
       viewportHeight: vpExtracted.viewportHeight,
       viewportMobile: vpExtracted.viewportMobile,
       dark: opts.dark,
-      savedRefs: saved.refs,
+      savedRefs: getSavedTabRefs(saved, opts.page),
     });
     const base = await runEgoBrowser(jsBody, { ...opts, screenshot: false }, sharedStore, signal);
     if (!base.ok) {
@@ -5807,7 +5916,7 @@ export async function runEgoActSequence(
     if (!rawStep || typeof rawStep !== "object") continue;
     const action = String(rawStep.action || "").trim().toLowerCase() as EgoActStep["action"];
     const normRef = typeof rawStep.ref === "string" && rawStep.ref.trim() ? normalizeEgoRef(rawStep.ref) : undefined;
-    const savedRef = normRef ? saved.refs?.[normRef.ref] : undefined;
+    const savedRef = normRef ? getSavedTabRefs(saved, opts.page)?.[normRef.ref] : undefined;
     if (action === "fill" && typeof rawStep.value === "string" && rawStep.value.length > 0 && savedRef?.sensitive) {
       sensitiveSecrets.push(rawStep.value);
     }
@@ -5862,5 +5971,154 @@ export async function runEgoActSequence(
     layoutCollisions,
     collisionCount: layoutCollisions.length,
     diagErrors,
+  };
+}
+
+// ============================================================================
+// 7. Named Browser Tab Helpers (`ego.tab(name).goto(...)` & `.audit(...)`)
+// ============================================================================
+
+export interface EgoTabGotoOptions extends EgoRunOptions {
+  force?: boolean;
+  waitUntil?: string;
+}
+
+export interface EgoTabGotoResult extends EgoRunResult {
+  tab: string;
+  url: string;
+  title: string;
+  reused: boolean;
+}
+
+export async function runEgoTabGoto(
+  tabNameInput: string,
+  urlInput: string,
+  opts: EgoTabGotoOptions,
+  sharedStore: CodemodeSharedStore,
+  signal?: AbortSignal,
+): Promise<EgoTabGotoResult> {
+  const tab = String(tabNameInput ?? "").trim() || "main";
+  const targetUrl = String(urlInput ?? "").trim();
+  if (!targetUrl) {
+    const saved = getEgoState(sharedStore);
+    return {
+      ok: false,
+      tab,
+      url: "",
+      title: "",
+      reused: false,
+      spaceId: saved.spaceId ?? null,
+      pageLabel: saved.tabs?.[tab]?.pageLabel ?? tab,
+      output: "",
+      exitCode: null,
+      consoleErrors: [],
+      failedRequests: [],
+      error: "ego.tab(name).goto(url) requires a non-empty URL",
+    };
+  }
+  const force = Boolean(opts.force);
+  const waitUntil = typeof opts.waitUntil === "string" && opts.waitUntil.trim() ? opts.waitUntil.trim() : undefined;
+  const jsBody = [
+    `const __TARGET_URL__ = ${JSON.stringify(targetUrl)};`,
+    `const __FORCE__ = ${JSON.stringify(force)};`,
+    `const __WAIT_UNTIL__ = ${JSON.stringify(waitUntil ?? null)};`,
+    `const __normUrl = (u) => { try { return new URL(String(u || "")).href; } catch { return String(u || "").trim(); } };`,
+    `let __curUrl = "";`,
+    `if (page && typeof page.url === "function") {`,
+    `  try { __curUrl = String((await Promise.resolve(page.url())) || ""); } catch {}`,
+    `}`,
+    `const __reused = !__FORCE__ && Boolean(__curUrl) && __normUrl(__curUrl) === __normUrl(__TARGET_URL__);`,
+    `if (!__reused) {`,
+    `  if (page && typeof page.goto === "function") {`,
+    `    await (__WAIT_UNTIL__ ? page.goto(__TARGET_URL__, { waitUntil: __WAIT_UNTIL__ }) : page.goto(__TARGET_URL__));`,
+    `  } else {`,
+    `    throw new Error("ego.tab.goto requires an active page with goto()");`,
+    `  }`,
+    `}`,
+    `let __finalUrl = __curUrl || __TARGET_URL__;`,
+    `if (page && typeof page.url === "function") {`,
+    `  try { const u = await Promise.resolve(page.url()); if (typeof u === "string" && u) __finalUrl = u; } catch {}`,
+    `}`,
+    `let __title = "";`,
+    `if (page && typeof page.title === "function") {`,
+    `  try { __title = String((await Promise.resolve(page.title())) || ""); } catch {}`,
+    `} else if (page && typeof page.evaluate === "function") {`,
+    `  try { __title = String((await page.evaluate(() => document.title || "")) || ""); } catch {}`,
+    `}`,
+    `return { url: __finalUrl, title: __title, reused: __reused };`,
+  ].join("\n");
+
+  const base = await runEgoBrowser(
+    jsBody,
+    { ...opts, page: tab, preserveDefaultPage: true },
+    sharedStore,
+    signal,
+  );
+  const rawVal = base.value && typeof base.value === "object" && !Array.isArray(base.value)
+    ? (base.value as Record<string, unknown>)
+    : {};
+  const finalUrl = typeof rawVal.url === "string" && rawVal.url ? redactSecretsText(rawVal.url) : redactSecretsText(targetUrl);
+  const title = typeof rawVal.title === "string" ? redactSecretsText(rawVal.title) : "";
+  const reused = Boolean(rawVal.reused);
+  return {
+    ...base,
+    tab,
+    url: finalUrl,
+    title,
+    reused,
+  };
+}
+
+export interface EgoTabAuditOptions extends EgoRunOptions {
+  url?: string;
+  force?: boolean;
+  checkLayout?: boolean;
+  viewports?: Array<{ width: number; height: number; name?: string }>;
+  selector?: string;
+  maxElements?: number;
+}
+
+export async function runEgoTabAudit(
+  tabNameInput: string,
+  opts: EgoTabAuditOptions,
+  sharedStore: CodemodeSharedStore,
+  signal?: AbortSignal,
+): Promise<EgoRunResult & { tab: string }> {
+  const tab = String(tabNameInput ?? "").trim() || "main";
+  const auditCfg = {
+    ...(opts.checkLayout !== undefined ? { checkLayout: opts.checkLayout } : {}),
+    ...(Array.isArray(opts.viewports) ? { viewports: opts.viewports } : {}),
+    ...(typeof opts.selector === "string" ? { selector: opts.selector } : {}),
+    ...(typeof opts.maxElements === "number" ? { maxElements: opts.maxElements } : {}),
+  };
+  const jsBody = [
+    `const __OPT_URL__ = ${JSON.stringify(typeof opts.url === "string" && opts.url.trim() ? opts.url.trim() : null)};`,
+    `const __FORCE__ = ${JSON.stringify(Boolean(opts.force))};`,
+    `const __AUDIT_CFG__ = ${JSON.stringify(auditCfg)};`,
+    `const __normUrl = (u) => { try { return new URL(String(u || "")).href; } catch { return String(u || "").trim(); } };`,
+    `if (__OPT_URL__ && page && typeof page.goto === "function") {`,
+    `  let __cur = "";`,
+    `  if (typeof page.url === "function") { try { __cur = String((await Promise.resolve(page.url())) || ""); } catch {} }`,
+    `  if (__FORCE__ || !__cur || __normUrl(__cur) !== __normUrl(__OPT_URL__)) {`,
+    `    await page.goto(__OPT_URL__);`,
+    `  }`,
+    `}`,
+    `if (!page || typeof page.audit !== "function") throw new Error("ego.tab.audit requires an active wrapped page");`,
+    `return await page.audit(__AUDIT_CFG__);`,
+  ].join("\n");
+
+  const base = await runEgoBrowser(
+    jsBody,
+    { ...opts, page: tab, preserveDefaultPage: true },
+    sharedStore,
+    signal,
+  );
+  const rawVal = base.value && typeof base.value === "object" && !Array.isArray(base.value)
+    ? (base.value as Record<string, unknown>)
+    : undefined;
+  return {
+    ...(rawVal ?? {}),
+    ...base,
+    tab,
   };
 }
