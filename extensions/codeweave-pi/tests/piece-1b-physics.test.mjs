@@ -901,7 +901,7 @@ test("9. High-SNR output tweaks: match_ambiguous neighbor context, refs prod/tes
   assert.match(anchored, /FIRST_FAILURE_ANCHOR/, "must keep first failing error instead of burying it in omitted middle");
   assert.match(anchored, /TAIL_SENTINEL/, "must retain final 1.5 KB summary tail");
 
-  // 9d. docs_search emits compact 3-line header preserving required contract tokens
+  // 9d. docs_search emits compact 2-line header preserving required contract tokens
   const navHome = makeTempDir("piece1b-highsnr-nav-");
   const prevNavHome = process.env.PI_NAV_HOME;
   const prevNoS1 = process.env.PI_NAV_DISABLE_S1;
@@ -920,10 +920,10 @@ test("9. High-SNR output tweaks: match_ambiguous neighbor context, refs prod/tes
   const dsText = dsRes.content[0].text;
   const headerBlock = dsText.split("\n\n")[0] ?? "";
   const headerLines = headerBlock.split("\n");
-  assert.doesNotMatch(headerBlock, /^Ranking:|^Generation:/m, `redundant Ranking/Generation telemetry lines must be trimmed:\n${headerBlock}`);
-  assert.match(headerLines[0] ?? "", /^Docs search: .* · Search mode: (?:lexical|hybrid) · current document-section evidence active/);
-  assert.match(headerLines[1] ?? "", /^Coverage: .*page 1\/1.*privacy=/);
-  assert.match(headerLines[2] ?? "", /^Corpus: .*\[closure_complete: true\]/);
+  assert.doesNotMatch(headerBlock, /^Ranking:|^Generation:|^Coverage:|^\[Closure:|^Answerability:|^Frontmatter:/m, `redundant telemetry lines must be condensed:\n${headerBlock}`);
+  assert.equal(headerLines.length, 2, `expected crisp 2-line docs_search header:\n${headerBlock}`);
+  assert.match(headerLines[0] ?? "", /^Docs search: .* · (?:lexical|hybrid) · .* · page 1\/1/);
+  assert.match(headerLines[1] ?? "", /^Corpus: .*\[closure_complete: true\]/);
 });
 
 test("10. [Blocker 1] ::raw / ::RaW selects actual AST symbol or Markdown heading when present and falls back to raw:true when absent; single :raw is always raw:true", async (t) => {

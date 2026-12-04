@@ -104,6 +104,7 @@ export class SnapshotStore {
     snapshot.byteLength = byteLength;
     const clipKey = `${canonicalPath}\0${digest}`;
     if (!isRestore && seenLines === undefined && clippedLines === undefined) {
+      snapshot.seenLines = undefined;
       snapshot.clippedLines?.clear();
       this.#clipped.delete(clipKey);
     }

@@ -342,7 +342,7 @@ test("4. Shallow-CoW world.probeTest runs TS test + Python editable .pth baseDif
 
 test("5. Schema-Slim Parser-Tolerant + Neutral Boundary Inventory (never 'safe to delete') + non-hashed frames + docs_search ambient [CONFLICT]/[SUPERSEDED BY]", async (t) => {
   // 5a. Schema-slim assertions
-  assert.deepEqual(Object.keys(readParams.properties).sort(), ["cwd", "full", "path", "paths", "redactSecrets"]);
+  assert.deepEqual(Object.keys(readParams.properties).sort(), ["context", "cwd", "full", "grep", "path", "paths", "redactSecrets"]);
   assert.deepEqual(Object.keys(editParams.properties).sort(), ["cwd", "input", "verify"]);
 
   const root = makeTempDir("wave-e1-boundary-docs-");

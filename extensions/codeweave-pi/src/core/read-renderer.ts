@@ -1017,7 +1017,7 @@ function failedStrictBatch(requested: number, groups: PreparedBatchGroup[], reas
   };
 }
 
-async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?: AbortSignal; maxBytes?: number; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number; inCodemode?: boolean }, groups: PreparedBatchGroup[]): Promise<BatchReadResult> {
+async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?: AbortSignal; maxBytes?: number; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number; inCodemode?: boolean; redactSecrets?: boolean }, groups: PreparedBatchGroup[]): Promise<BatchReadResult> {
   const requested = params.paths.length;
   const maxBytes = params.maxBytes ?? (params.inCodemode ? CODEMODE_READ_MAX_BYTES * 2 : 128 * 1024);
   const selected = groups.map(group => !group.overflowHint);
