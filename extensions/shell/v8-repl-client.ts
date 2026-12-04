@@ -196,7 +196,7 @@ export class V8ReplClient {
   }
 
   private buildNodeArgs(): string[] {
-    const args: string[] = ["--experimental-transform-types"];
+    const args: string[] = ["--no-warnings", "--experimental-transform-types"];
     if (this.readOnly) {
       args.push("--permission", "--allow-inspector");
       const baseReadRoots = [

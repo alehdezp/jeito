@@ -7,7 +7,7 @@ import { type EvidenceStore, formatEvidenceSize } from "./codemode-evidence.ts";
 import type { CodemodeLibStore } from "./codemode-lib.ts";
 import { computeCellHash } from "./codemode-patch.ts";
 import { checkBridgeOpCapability, restoreStructuredToolPayload } from "./codemode-node-bridge.ts";
-import { evaluateProbe } from "./codemode-resilient-loader.ts";
+import { evaluateProbe, normalizeProbeCallArgs } from "./codemode-resilient-loader.ts";
 import {
   computeShapeDigest,
   formatReturnForModel,
@@ -388,8 +388,7 @@ export function createV8ReplHostToolHandler(opts: {
       if (tool === "probe.call") {
         const arr = Array.isArray(args) ? args : [args];
         const target = String(arr[0] ?? "");
-        const inputs = arr[1];
-        const probeOpts = arr[2] && typeof arr[2] === "object" ? (arr[2] as Record<string, unknown>) : {};
+        const { inputs, opts: probeOpts } = normalizeProbeCallArgs(arr.slice(1));
         if (callKey) capabilityLedger?.record(callKey, "probe");
         const resolveBareSymbol = async (symName: string, searchCwd: string): Promise<string | null> => {
           if (typeof execCtx?.executeTool !== "function") return null;
@@ -476,8 +475,18 @@ export function createV8ReplHostToolHandler(opts: {
             }
           }
         }
-        if (raw && typeof raw === "object" && (raw as any).ok === false && typeof (raw as any).error === "string") {
-          return { ok: false, error: (raw as any).error };
+        const isHardRefusalText = (s: string): boolean =>
+          /^\s*INVALID CALL:/i.test(s)
+          || /\b(?:capability denied|Security refusal|Secret workspace path refused|Caller-supplied .* disallowed|Unknown tool|Bridge op .* unavailable|Host tool .* unavailable)\b/i.test(s);
+        if (raw && typeof raw === "object" && !Array.isArray(raw) && (raw as any).ok === false) {
+          const errStr = typeof (raw as any).error === "string" ? (raw as any).error : "";
+          const hasRichFields = Object.keys(raw as Record<string, unknown>).some((k) => k !== "ok" && k !== "error");
+          if (hasRichFields && !isHardRefusalText(errStr)) {
+            return { ok: false, value: raw, ...(errStr ? { error: errStr } : {}) };
+          }
+          if (errStr) {
+            return { ok: false, error: errStr };
+          }
         }
         if (tool === "fs.read" || tool === "fs.readText") {
           if (typeof raw === "string") return { ok: true, value: raw };
@@ -517,20 +526,42 @@ export function createV8ReplHostToolHandler(opts: {
       }
       if (callKey) capabilityLedger?.record(callKey, tool);
       const outcome = await execCtx.executeTool(tool, args ?? {}, { signal });
-      const isError = Boolean(outcome?.isError);
+      const isError = Boolean(outcome?.isError || outcome?.result?.isError);
       const text = Array.isArray(outcome?.result?.content)
         ? outcome.result.content
             .filter((b: any) => b?.type === "text" && typeof b.text === "string")
             .map((b: any) => b.text)
             .join("\n")
         : "";
-      if (isError) {
-        return { ok: false, error: text || `Tool '${tool}' failed` };
-      }
       let val: unknown = outcome?.result?.structuredContent;
       if (val === undefined) {
         const restored = restoreStructuredToolPayload(tool, args, text, outcome?.result?.details);
         val = restored.ok ? restored.value : text;
+      }
+      if (isError) {
+        const isHardRefusal = (s: string): boolean =>
+          /^\s*INVALID CALL:/i.test(s)
+          || /\b(?:capability denied|Security refusal|Secret workspace path refused|Caller-supplied .* disallowed|Unknown tool|Host tool .* unavailable)\b/i.test(s);
+        const valErr = val && typeof val === "object" && !Array.isArray(val) && typeof (val as any).error === "string"
+          ? (val as any).error
+          : "";
+        const hasStructuredObj =
+          val !== undefined
+          && val !== null
+          && typeof val === "object"
+          && !Array.isArray(val)
+          && !isHardRefusal(text)
+          && !isHardRefusal(valErr);
+        if (hasStructuredObj) {
+          const pathMeta = extractPathsFromToolArgs(tool, args);
+          return {
+            ok: false,
+            value: val,
+            error: text || valErr || `Tool '${tool}' returned structured error`,
+            ...pathMeta,
+          };
+        }
+        return { ok: false, error: text || `Tool '${tool}' failed` };
       }
       if (tool === "read" && val && typeof val === "object" && !Array.isArray(val)) {
         const rec = val as Record<string, unknown>;

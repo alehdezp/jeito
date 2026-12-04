@@ -50,6 +50,7 @@ import {
 import {
   HOOK_ARBITER_SYMBOL,
   createHookArbiter,
+  getGlobalHookArbiter,
   installGlobalHookArbiter,
 } from "./hook-arbiter.ts";
 import { SignalRingBuffer } from "./signal-bus.ts";
@@ -745,7 +746,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   const spinTracker = createDuplicateSpinTracker();
   const completionGate = createCompletionClaimGate();
   const workingSetTracker = createWorkingSetTracker();
-  const hookArbiter = installGlobalHookArbiter(createHookArbiter());
+  const hookArbiter = getGlobalHookArbiter() ?? installGlobalHookArbiter(createHookArbiter());
   const signalBus = new SignalRingBuffer();
   const strategyRuntime = createStrategyRuntime();
   const getRegisteredToolNames = (): string[] => {
@@ -796,7 +797,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     }
     completionGate.reset();
     workingSetTracker.reset();
-    hookArbiter.reset();
+    hookArbiter.reset(ctx?.sessionManager?.getSessionId?.());
     signalBus.reset();
     strategyRuntime.resetSession();
     nudgedForUserTurn = false;
@@ -966,7 +967,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
       tracker.observeUserTurn(prompt);
       spinTracker.reset();
       completionGate.reset();
-      hookArbiter.onUserTurn();
+      hookArbiter.onUserTurn(ctx?.sessionManager?.getSessionId?.());
       signalBus.observeUserTurn(prompt);
       nudgedForUserTurn = false;
       beforeSettleHandledForRun = false;
@@ -1080,7 +1081,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     const reminders: string[] = [];
     const effectiveCwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
     const sessionId = ctx?.sessionManager?.getSessionId?.();
-    hookArbiter.beginToolResult((event as any)?.toolCallId);
+    hookArbiter.beginToolResult((event as any)?.toolCallId, sessionId);
     workingSetTracker.observeToolResult(event, effectiveCwd);
     const signalSnap = signalBus.observeToolResult(event);
     strategyRuntime.observeResolution(signalSnap);
@@ -1303,7 +1304,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.on("agent_before_settle", (event: any, ctx: any) => {
     beforeSettleHandledForRun = true;
     pendingCompletionNudge = null;
-    if (nudgedForUserTurn || hookArbiter.hasSettledThisTurn()) return undefined;
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    if (nudgedForUserTurn || hookArbiter.hasSettledThisTurn(sessionId)) return undefined;
     if (isCompacting || Boolean(ctx?.isCompacting) || Boolean(event?.isCompacting)) return undefined;
     if (event?.outcome !== undefined && event.outcome !== "completed") return undefined;
     if (Boolean(ctx?.signal?.aborted) || Boolean(event?.aborted)) return undefined;
@@ -1320,7 +1322,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
       }
     }
 
-    const sessionId = ctx?.sessionManager?.getSessionId?.();
     const snap = signalBus.snapshot();
 
     // Priority 1: Mechanical completion-claim gate
@@ -1338,7 +1339,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
           confidence: 1.0,
           priority: 100,
           dedupeKey: "completion-claim-gate",
-          targetHash: `${evaluation.lastMutationSeq}:${evaluation.lastVerifiedSeq}`,
+          targetHash: `${evaluation.lastMutationSeq}:${evaluation.lastVerifiedSeq}:${evaluation.reason}:${(evaluation.unresolvedLspErrorFiles ?? []).join(",")}`,
           text: evaluation.nudgeMessage,
           isMechanicalGate: true,
           customType: COMPLETION_CLAIM_GATE_ENTRY_TYPE,

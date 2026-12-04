@@ -18,6 +18,7 @@ export interface WorkspaceLibInfo {
   relPath: string;
   absPath: string;
   exports: string[];
+  signatures: Record<string, string>;
   importSafe: boolean;
   reason?: string;
   violation?: WorkspaceLibViolation;
@@ -32,7 +33,7 @@ export interface WorkspaceLibDiscoveryResult {
   elapsedMs: number;
 }
 
-const SCAN_DIRS = [".", "apply", "scripts", "lib", "src/lib"] as const;
+const SCAN_DIRS = ["lib", "src/lib", "apply", "scripts", "."] as const;
 const ALLOWED_EXTS = new Set([".mjs", ".ts", ".js"]);
 const DEFAULT_MAX_CANDIDATES = 25;
 const MAX_FILE_BYTES = 512 * 1024;
@@ -184,6 +185,7 @@ interface SingleFileAnalysis {
   mtimeMs: number;
   size: number;
   exports: string[];
+  signatures: Record<string, string>;
   hasStarExport: boolean;
   starExportSpecs: string[];
   relativeImports: Array<{ specifier: string; line: number; snippet: string }>;
@@ -365,7 +367,220 @@ function isPureClassLike(node: ts.ClassLikeDeclaration, aliases: PureImportAlias
   return true;
 }
 
-function isPureExpr(node: ts.Expression, aliases: PureImportAliases): boolean {
+const PURE_LOCAL_MUTATION_METHODS = new Set(["set", "add", "push", "unshift", "sort"]);
+const MAX_PURE_CALL_DEPTH = 4;
+
+function collectParamNames(fn: ts.FunctionLikeDeclarationBase): Set<string> {
+  const names = new Set<string>();
+  for (const p of fn.parameters) {
+    const list: string[] = [];
+    collectBindingNames(p.name, list);
+    for (const n of list) names.add(n);
+  }
+  return names;
+}
+
+function isPureLocalStmt(
+  stmt: ts.Statement,
+  aliases: PureImportAliases,
+  pureLocalFns: ReadonlySet<string>,
+  localNames: Set<string>,
+  depth: number,
+): boolean {
+  if (depth > MAX_PURE_CALL_DEPTH) return false;
+  if (ts.isEmptyStatement(stmt)) return true;
+  if (ts.isReturnStatement(stmt)) {
+    return !stmt.expression || isPureExpr(stmt.expression, aliases, pureLocalFns, depth);
+  }
+  if (ts.isVariableStatement(stmt)) {
+    for (const decl of stmt.declarationList.declarations) {
+      if (decl.initializer && !isPureExpr(decl.initializer, aliases, pureLocalFns, depth)) {
+        return false;
+      }
+      const names: string[] = [];
+      collectBindingNames(decl.name, names);
+      for (const n of names) localNames.add(n);
+    }
+    return true;
+  }
+  if (ts.isBlock(stmt)) {
+    const innerLocals = new Set(localNames);
+    return stmt.statements.every((s) => isPureLocalStmt(s, aliases, pureLocalFns, innerLocals, depth));
+  }
+  if (ts.isIfStatement(stmt)) {
+    if (!isPureExpr(stmt.expression, aliases, pureLocalFns, depth)) return false;
+    if (!isPureLocalStmt(stmt.thenStatement, aliases, pureLocalFns, new Set(localNames), depth)) return false;
+    if (stmt.elseStatement && !isPureLocalStmt(stmt.elseStatement, aliases, pureLocalFns, new Set(localNames), depth)) {
+      return false;
+    }
+    return true;
+  }
+  if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
+    if (ts.isForOfStatement(stmt) && stmt.awaitModifier) return false;
+    if (!isPureExpr(stmt.expression, aliases, pureLocalFns, depth)) return false;
+    const loopLocals = new Set(localNames);
+    if (ts.isVariableDeclarationList(stmt.initializer)) {
+      for (const decl of stmt.initializer.declarations) {
+        const names: string[] = [];
+        collectBindingNames(decl.name, names);
+        for (const n of names) loopLocals.add(n);
+      }
+    } else if (!ts.isIdentifier(stmt.initializer) || !localNames.has(stmt.initializer.text)) {
+      return false;
+    }
+    return isPureLocalStmt(stmt.statement, aliases, pureLocalFns, loopLocals, depth);
+  }
+  if (ts.isExpressionStatement(stmt)) {
+    const ex = unwrapParensAndTypes(stmt.expression);
+    // Allow strictly local assignments: `localObj[k] = expr` or `localVar = expr`
+    if (ts.isBinaryExpression(ex) && ex.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const lhs = unwrapParensAndTypes(ex.left);
+      if (ts.isIdentifier(lhs) && localNames.has(lhs.text)) {
+        return isPureExpr(ex.right, aliases, pureLocalFns, depth);
+      }
+      if (
+        (ts.isElementAccessExpression(lhs) || ts.isPropertyAccessExpression(lhs))
+        && ts.isIdentifier(unwrapParensAndTypes(lhs.expression))
+        && localNames.has((unwrapParensAndTypes(lhs.expression) as ts.Identifier).text)
+      ) {
+        const keyOk = ts.isElementAccessExpression(lhs)
+          ? isPureExpr(lhs.argumentExpression, aliases, pureLocalFns, depth)
+          : true;
+        return keyOk && isPureExpr(ex.right, aliases, pureLocalFns, depth);
+      }
+      return false;
+    }
+    // Allow strictly local collection builder calls: `localMap.set(k, v)`, `localArr.push(v)`, `localSet.add(v)`
+    if (ts.isCallExpression(ex)) {
+      const callee = unwrapParensAndTypes(ex.expression);
+      if (
+        ts.isPropertyAccessExpression(callee)
+        && PURE_LOCAL_MUTATION_METHODS.has(callee.name.text)
+        && ts.isIdentifier(unwrapParensAndTypes(callee.expression))
+        && localNames.has((unwrapParensAndTypes(callee.expression) as ts.Identifier).text)
+      ) {
+        return ex.arguments.every((a) =>
+          ts.isSpreadElement(a)
+            ? isPureExpr(a.expression, aliases, pureLocalFns, depth)
+            : isPureExpr(a, aliases, pureLocalFns, depth),
+        );
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+function isPureFunctionBody(
+  body: ts.ConciseBody,
+  aliases: PureImportAliases,
+  pureLocalFns: ReadonlySet<string>,
+  paramNames: Set<string>,
+  depth: number,
+): boolean {
+  if (depth > MAX_PURE_CALL_DEPTH) return false;
+  if (!ts.isBlock(body)) {
+    return isPureExpr(body, aliases, pureLocalFns, depth);
+  }
+  const locals = new Set<string>();
+  for (const s of body.statements) {
+    if (!isPureLocalStmt(s, aliases, pureLocalFns, locals, depth)) return false;
+  }
+  void paramNames;
+  return true;
+}
+
+function formatTypeLiteralKeys(typeNode: ts.TypeLiteralNode, allOptional: boolean): string {
+  const keys: string[] = [];
+  for (const m of typeNode.members) {
+    if ((ts.isPropertySignature(m) || ts.isMethodSignature(m)) && m.name) {
+      let keyText = "";
+      if (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) || ts.isNumericLiteral(m.name)) {
+        keyText = m.name.text;
+      }
+      if (!keyText) continue;
+      const opt = allOptional || Boolean(m.questionToken) ? "?" : "";
+      keys.push(`${keyText}${opt}`);
+      if (keys.length >= 5) break;
+    }
+  }
+  if (keys.length === 0) return "";
+  const more = typeNode.members.length > keys.length ? ", ..." : "";
+  return `{ ${keys.join(", ")}${more} }`;
+}
+
+function formatParamPreview(param: ts.ParameterDeclaration): string {
+  const isRest = Boolean(param.dotDotDotToken);
+  const isParamOpt = Boolean(param.questionToken || param.initializer);
+  if (ts.isObjectBindingPattern(param.name)) {
+    const keys: string[] = [];
+    for (const el of param.name.elements) {
+      if (!ts.isBindingElement(el)) continue;
+      if (el.dotDotDotToken && ts.isIdentifier(el.name)) {
+        keys.push(`...${el.name.text}`);
+      } else {
+        const keyNode = el.propertyName ?? el.name;
+        let k = "";
+        if (ts.isIdentifier(keyNode) || ts.isStringLiteral(keyNode) || ts.isNumericLiteral(keyNode)) {
+          k = keyNode.text;
+        }
+        if (!k) continue;
+        const elOpt = Boolean(el.initializer) || isParamOpt;
+        keys.push(`${k}${elOpt ? "?" : ""}`);
+      }
+      if (keys.length >= 5) break;
+    }
+    if (keys.length === 0) return isParamOpt ? "{}?" : "{}";
+    const more = param.name.elements.length > keys.length ? ", ..." : "";
+    return `{ ${keys.join(", ")}${more} }`;
+  }
+  if (ts.isArrayBindingPattern(param.name)) {
+    const items: string[] = [];
+    for (const el of param.name.elements) {
+      if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+        items.push(`${el.dotDotDotToken ? "..." : ""}${el.name.text}`);
+      }
+      if (items.length >= 3) break;
+    }
+    return `[${items.join(", ")}]${isParamOpt ? "?" : ""}`;
+  }
+  if (ts.isIdentifier(param.name)) {
+    if (param.type && ts.isTypeLiteralNode(param.type)) {
+      const lit = formatTypeLiteralKeys(param.type, isParamOpt);
+      if (lit) return lit;
+    }
+    return `${isRest ? "..." : ""}${param.name.text}${isParamOpt && !isRest ? "?" : ""}`;
+  }
+  return isParamOpt ? "arg?" : "arg";
+}
+
+function formatFunctionSignature(name: string, fn: ts.SignatureDeclarationBase): string {
+  const params = fn.parameters.slice(0, 4).map((p) => formatParamPreview(p));
+  if (fn.parameters.length > 4) params.push("...");
+  let inner = params.join(", ");
+  if (inner.length > 68) {
+    const cut = inner.slice(0, 62);
+    const lastComma = cut.lastIndexOf(",");
+    let prefix = lastComma >= 16 ? cut.slice(0, lastComma).trimEnd() : cut.trimEnd();
+    const openBraces = (prefix.match(/\{/g)?.length ?? 0) - (prefix.match(/\}/g)?.length ?? 0);
+    inner = openBraces > 0 ? `${prefix}, ... ${"}".repeat(openBraces)}` : `${prefix}, ...`;
+  }
+  return `${name}(${inner})`;
+}
+
+function renameSignaturePrefix(sig: string, newName: string): string {
+  const paren = sig.indexOf("(");
+  if (paren < 0) return newName;
+  return `${newName}${sig.slice(paren)}`;
+}
+
+function isPureExpr(
+  node: ts.Expression,
+  aliases: PureImportAliases,
+  pureLocalFns: ReadonlySet<string> = new Set(),
+  depth = 0,
+): boolean {
+  if (depth > MAX_PURE_CALL_DEPTH) return false;
   const e = unwrapParensAndTypes(node);
 
   // Literals & primitives
@@ -397,15 +612,15 @@ function isPureExpr(node: ts.Expression, aliases: PureImportAliases): boolean {
 
   // Template literals
   if (ts.isTemplateExpression(e)) {
-    return e.templateSpans.every((span) => isPureExpr(span.expression, aliases));
+    return e.templateSpans.every((span) => isPureExpr(span.expression, aliases, pureLocalFns, depth));
   }
 
   // Array literals
   if (ts.isArrayLiteralExpression(e)) {
     return e.elements.every((el) => {
       if (ts.isOmittedExpression(el)) return true;
-      if (ts.isSpreadElement(el)) return isPureExpr(el.expression, aliases);
-      return isPureExpr(el, aliases);
+      if (ts.isSpreadElement(el)) return isPureExpr(el.expression, aliases, pureLocalFns, depth);
+      return isPureExpr(el, aliases, pureLocalFns, depth);
     });
   }
 
@@ -413,13 +628,13 @@ function isPureExpr(node: ts.Expression, aliases: PureImportAliases): boolean {
   if (ts.isObjectLiteralExpression(e)) {
     return e.properties.every((prop) => {
       if (ts.isShorthandPropertyAssignment(prop)) return true;
-      if (ts.isSpreadAssignment(prop)) return isPureExpr(prop.expression, aliases);
+      if (ts.isSpreadAssignment(prop)) return isPureExpr(prop.expression, aliases, pureLocalFns, depth);
       if (ts.isPropertyAssignment(prop)) {
-        if (ts.isComputedPropertyName(prop.name) && !isPureExpr(prop.name.expression, aliases)) return false;
-        return isPureExpr(prop.initializer, aliases);
+        if (ts.isComputedPropertyName(prop.name) && !isPureExpr(prop.name.expression, aliases, pureLocalFns, depth)) return false;
+        return isPureExpr(prop.initializer, aliases, pureLocalFns, depth);
       }
       if (ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
-        if (ts.isComputedPropertyName(prop.name) && !isPureExpr(prop.name.expression, aliases)) return false;
+        if (ts.isComputedPropertyName(prop.name) && !isPureExpr(prop.name.expression, aliases, pureLocalFns, depth)) return false;
         return true;
       }
       return false;
@@ -429,29 +644,32 @@ function isPureExpr(node: ts.Expression, aliases: PureImportAliases): boolean {
   // Prefix unary (reject ++ / -- mutation)
   if (ts.isPrefixUnaryExpression(e)) {
     if (e.operator === ts.SyntaxKind.PlusPlusToken || e.operator === ts.SyntaxKind.MinusMinusToken) return false;
-    return isPureExpr(e.operand, aliases);
+    return isPureExpr(e.operand, aliases, pureLocalFns, depth);
   }
   if (ts.isTypeOfExpression(e) || ts.isVoidExpression(e)) {
-    return isPureExpr(e.expression, aliases);
+    return isPureExpr(e.expression, aliases, pureLocalFns, depth);
   }
 
   // Binary expressions (strictly non-mutating ops)
   if (ts.isBinaryExpression(e)) {
     if (!PURE_BINARY_OPS.has(e.operatorToken.kind)) return false;
-    return isPureExpr(e.left, aliases) && isPureExpr(e.right, aliases);
+    return isPureExpr(e.left, aliases, pureLocalFns, depth) && isPureExpr(e.right, aliases, pureLocalFns, depth);
   }
 
   // Ternary
   if (ts.isConditionalExpression(e)) {
-    return isPureExpr(e.condition, aliases) && isPureExpr(e.whenTrue, aliases) && isPureExpr(e.whenFalse, aliases);
+    return isPureExpr(e.condition, aliases, pureLocalFns, depth)
+      && isPureExpr(e.whenTrue, aliases, pureLocalFns, depth)
+      && isPureExpr(e.whenFalse, aliases, pureLocalFns, depth);
   }
 
   // Property / Element read (e.g., process.env.FOO, import.meta.url, obj.prop, arr[0])
   if (ts.isPropertyAccessExpression(e)) {
-    return isPureExpr(e.expression, aliases);
+    return isPureExpr(e.expression, aliases, pureLocalFns, depth);
   }
   if (ts.isElementAccessExpression(e)) {
-    return isPureExpr(e.expression, aliases) && isPureExpr(e.argumentExpression, aliases);
+    return isPureExpr(e.expression, aliases, pureLocalFns, depth)
+      && isPureExpr(e.argumentExpression, aliases, pureLocalFns, depth);
   }
 
   // `new` expressions: strictly whitelisted pure built-in constructors
@@ -459,14 +677,14 @@ function isPureExpr(node: ts.Expression, aliases: PureImportAliases): boolean {
     const callee = unwrapParensAndTypes(e.expression);
     if (!ts.isIdentifier(callee) || !PURE_GLOBAL_CONSTRUCTORS.has(callee.text)) return false;
     return (e.arguments ?? []).every((a) =>
-      ts.isSpreadElement(a) ? isPureExpr(a.expression, aliases) : isPureExpr(a, aliases),
+      ts.isSpreadElement(a) ? isPureExpr(a.expression, aliases, pureLocalFns, depth) : isPureExpr(a, aliases, pureLocalFns, depth),
     );
   }
 
   // Call expressions: strictly fail-closed whitelist
   if (ts.isCallExpression(e)) {
     const argsOk = e.arguments.every((a) =>
-      ts.isSpreadElement(a) ? isPureExpr(a.expression, aliases) : isPureExpr(a, aliases),
+      ts.isSpreadElement(a) ? isPureExpr(a.expression, aliases, pureLocalFns, depth) : isPureExpr(a, aliases, pureLocalFns, depth),
     );
     if (!argsOk) return false;
 
@@ -486,20 +704,34 @@ function isPureExpr(node: ts.Expression, aliases: PureImportAliases): boolean {
         if (staticSet?.has(method)) return true;
       }
       // 4. Whitelisted pure value methods on pure receivers (e.g. "a,b".split(","), lines.join("\n"))
-      if (PURE_VALUE_METHODS.has(method) && isPureExpr(recv, aliases)) {
+      if (PURE_VALUE_METHODS.has(method) && isPureExpr(recv, aliases, pureLocalFns, depth)) {
         return true;
       }
       // 5. Whitelisted pure array transforms with a single pure concise-body arrow callback (e.g. arr.map(([k]) => k))
       if (
         PURE_CALLBACK_METHODS.has(method)
         && e.arguments.length === 1
-        && isPureExpr(recv, aliases)
+        && isPureExpr(recv, aliases, pureLocalFns, depth)
       ) {
         const cb = unwrapParensAndTypes(e.arguments[0]!);
-        if (ts.isArrowFunction(cb) && !ts.isBlock(cb.body) && isPureExpr(cb.body, aliases)) {
+        if (ts.isArrowFunction(cb) && !ts.isBlock(cb.body) && isPureExpr(cb.body, aliases, pureLocalFns, depth + 1)) {
           return true;
         }
       }
+    }
+    // 6. Pure same-file helper function calls (body proven free of side effects)
+    if (depth < MAX_PURE_CALL_DEPTH && ts.isIdentifier(callee) && pureLocalFns.has(callee.text)) {
+      return true;
+    }
+    // 7. Pure synchronous IIFEs: e.g. `const MAP = (() => ({ ... }))()`
+    if (
+      depth < MAX_PURE_CALL_DEPTH
+      && (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee))
+      && !hasModifier(callee, ts.SyntaxKind.AsyncKeyword)
+      && !callee.asteriskToken
+      && isPureFunctionBody(callee.body, aliases, pureLocalFns, collectParamNames(callee), depth + 1)
+    ) {
+      return true;
     }
     return false;
   }
@@ -587,6 +819,7 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
       mtimeMs: 0,
       size: 0,
       exports: [],
+      signatures: {},
       hasStarExport: false,
       starExportSpecs: [],
       relativeImports: [],
@@ -608,6 +841,7 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
       mtimeMs: st.mtimeMs,
       size: st.size,
       exports: [],
+      signatures: {},
       hasStarExport: false,
       starExportSpecs: [],
       relativeImports: [],
@@ -634,6 +868,7 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
       mtimeMs: st.mtimeMs,
       size: st.size,
       exports: [],
+      signatures: {},
       hasStarExport: false,
       starExportSpecs: [],
       relativeImports: [],
@@ -658,6 +893,9 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
   };
   const cliGuardBindings = new Set<string>();
   const exportsList: string[] = [];
+  const localSignatures = new Map<string, string>();
+  const exportSignatures: Record<string, string> = {};
+  const pureLocalFns = new Set<string>();
   const relativeImports: Array<{ specifier: string; line: number; snippet: string }> = [];
   const starExportSpecs: string[] = [];
   let hasStarExport = false;
@@ -668,6 +906,70 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
     const { line, snippet } = getLineAndSnippet(sf, node);
     ownViolation = { file: relForReport, line, reason, snippet };
   };
+
+  // Pre-register pure import aliases & detect pure top-level local helper functions (hoisted `function` & pure `const fn = ...`)
+  // so pure top-level initializers calling same-file pure helpers pass fail-closed AST verification.
+  const localFnCandidates: Array<{ name: string; fn: ts.FunctionLikeDeclarationBase; body: ts.ConciseBody }> = [];
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+      const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
+      const canonicalMod = spec.startsWith("node:") ? spec.slice(5) : spec;
+      const reg = (family: "path" | "url" | "os", pureSet: Set<string>) => {
+        const clause = stmt.importClause!;
+        if (clause.name) {
+          if (family === "path") aliases.pathNamespaces.add(clause.name.text);
+          else if (family === "url") aliases.urlNamespaces.add(clause.name.text);
+          else aliases.osNamespaces.add(clause.name.text);
+        }
+        const nb = clause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) {
+          if (family === "path") aliases.pathNamespaces.add(nb.name.text);
+          else if (family === "url") aliases.urlNamespaces.add(nb.name.text);
+          else aliases.osNamespaces.add(nb.name.text);
+        } else if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (el.isTypeOnly) continue;
+            const orig = (el.propertyName ?? el.name).text;
+            const local = el.name.text;
+            if (!pureSet.has(orig)) continue;
+            if (family === "path") aliases.pathFns.set(local, orig);
+            else if (family === "url") aliases.urlFns.set(local, orig);
+            else aliases.osFns.set(local, orig);
+          }
+        }
+      };
+      if (canonicalMod === "path" || canonicalMod === "path/posix" || canonicalMod === "path/win32") reg("path", PURE_PATH_FNS);
+      else if (canonicalMod === "url") reg("url", PURE_URL_FNS);
+      else if (canonicalMod === "os") reg("os", PURE_OS_FNS);
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      localSignatures.set(stmt.name.text, formatFunctionSignature(stmt.name.text, stmt));
+      if (stmt.body && !hasModifier(stmt, ts.SyntaxKind.AsyncKeyword) && !stmt.asteriskToken) {
+        localFnCandidates.push({ name: stmt.name.text, fn: stmt, body: stmt.body });
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const init = unwrapParensAndTypes(decl.initializer);
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          localSignatures.set(decl.name.text, formatFunctionSignature(decl.name.text, init));
+          if (!hasModifier(init, ts.SyntaxKind.AsyncKeyword) && !init.asteriskToken) {
+            localFnCandidates.push({ name: decl.name.text, fn: init, body: init.body });
+          }
+        }
+      }
+    }
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    let added = false;
+    for (const cand of localFnCandidates) {
+      if (pureLocalFns.has(cand.name)) continue;
+      if (isPureFunctionBody(cand.body, aliases, pureLocalFns, collectParamNames(cand.fn), 1)) {
+        pureLocalFns.add(cand.name);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
 
   for (const stmt of sf.statements) {
     // 1. Imports
@@ -733,7 +1035,13 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
         exportsList.push(stmt.exportClause.name.text);
       } else if (ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
-          if (!el.isTypeOnly) exportsList.push(el.name.text);
+          if (!el.isTypeOnly) {
+            const exportedName = el.name.text;
+            const localName = (el.propertyName ?? el.name).text;
+            exportsList.push(exportedName);
+            const sig = localSignatures.get(localName);
+            if (sig) exportSignatures[exportedName] = renameSignaturePrefix(sig, exportedName);
+          }
         }
       }
       continue;
@@ -752,9 +1060,12 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
     if (ts.isFunctionDeclaration(stmt)) {
       if (hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) {
         if (hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)) {
-          exportsList.push(stmt.name?.text ?? "default");
+          const expName = stmt.name?.text ?? "default";
+          exportsList.push(expName);
+          exportSignatures[expName] = formatFunctionSignature(expName, stmt);
         } else if (stmt.name) {
           exportsList.push(stmt.name.text);
+          exportSignatures[stmt.name.text] = formatFunctionSignature(stmt.name.text, stmt);
         }
       }
       continue;
@@ -778,7 +1089,7 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
 
     // 6. Enum declarations
     if (ts.isEnumDeclaration(stmt)) {
-      const ok = stmt.members.every((m) => !m.initializer || isPureExpr(m.initializer, aliases));
+      const ok = stmt.members.every((m) => !m.initializer || isPureExpr(m.initializer, aliases, pureLocalFns));
       if (!ok) {
         failAt(stmt, `Enum "${stmt.name.text}" has non-pure member initializer`);
         break;
@@ -791,11 +1102,17 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
 
     // 7. Default export assignment
     if (ts.isExportAssignment(stmt)) {
-      if (!isPureExpr(stmt.expression, aliases)) {
+      if (!isPureExpr(stmt.expression, aliases, pureLocalFns)) {
         failAt(stmt, "Top-level default export has non-pure expression");
         break;
       }
       exportsList.push("default");
+      const expInit = unwrapParensAndTypes(stmt.expression);
+      if (ts.isArrowFunction(expInit) || ts.isFunctionExpression(expInit)) {
+        exportSignatures.default = formatFunctionSignature("default", expInit);
+      } else if (ts.isIdentifier(expInit) && localSignatures.has(expInit.text)) {
+        exportSignatures.default = renameSignaturePrefix(localSignatures.get(expInit.text)!, "default");
+      }
       continue;
     }
 
@@ -806,7 +1123,7 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
       let failed = false;
       for (const decl of stmt.declarationList.declarations) {
         if (decl.initializer) {
-          if (!isPureExpr(decl.initializer, aliases)) {
+          if (!isPureExpr(decl.initializer, aliases, pureLocalFns)) {
             const nameText = ts.isIdentifier(decl.name) ? decl.name.text : "binding";
             failAt(decl, `Top-level initializer for "${nameText}" is not statically import-safe`);
             failed = true;
@@ -818,6 +1135,14 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
         }
         if (isExported) {
           collectBindingNames(decl.name, exportsList);
+          if (ts.isIdentifier(decl.name) && decl.initializer) {
+            const init = unwrapParensAndTypes(decl.initializer);
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+              exportSignatures[decl.name.text] = formatFunctionSignature(decl.name.text, init);
+            } else if (ts.isIdentifier(init) && localSignatures.has(init.text)) {
+              exportSignatures[decl.name.text] = renameSignaturePrefix(localSignatures.get(init.text)!, decl.name.text);
+            }
+          }
         }
       }
       if (failed) break;
@@ -849,6 +1174,7 @@ function analyzeSingleFile(absPath: string, relForReport: string): SingleFileAna
     mtimeMs: st.mtimeMs,
     size: st.size,
     exports: uniqueExports,
+    signatures: exportSignatures,
     hasStarExport,
     starExportSpecs,
     relativeImports,
@@ -900,6 +1226,7 @@ export function classifyModuleImportSafety(
       relPath,
       absPath,
       exports: [],
+      signatures: {},
       importSafe: false,
       reason: "Secret workspace path refused",
       violation: { file: relPath, line: 1, reason: "Secret workspace path refused", snippet: "" },
@@ -916,6 +1243,7 @@ export function classifyModuleImportSafety(
       relPath,
       absPath,
       exports: analysis.exports,
+      signatures: { ...analysis.signatures },
       importSafe: false,
       reason: `${analysis.ownViolation.reason} at ${analysis.ownViolation.file}:${analysis.ownViolation.line}`,
       violation: analysis.ownViolation,
@@ -926,6 +1254,7 @@ export function classifyModuleImportSafety(
   // Transitive check across local relative imports
   visiting.add(absPath);
   const mergedExports = new Set<string>(analysis.exports);
+  const mergedSignatures: Record<string, string> = { ...analysis.signatures };
   for (const imp of analysis.relativeImports) {
     const depAbs = resolveRelativeImportPath(absPath, imp.specifier);
     if (!depAbs) {
@@ -942,6 +1271,7 @@ export function classifyModuleImportSafety(
         relPath,
         absPath,
         exports: [...mergedExports],
+        signatures: mergedSignatures,
         importSafe: false,
         reason: `${violation.reason} at ${violation.file}:${violation.line}`,
         violation,
@@ -968,6 +1298,7 @@ export function classifyModuleImportSafety(
         relPath,
         absPath,
         exports: [...mergedExports],
+        signatures: mergedSignatures,
         importSafe: false,
         reason: `Transitive import "${imp.specifier}" is not import-safe: ${v.reason} at ${v.file}:${v.line}`,
         violation: v,
@@ -976,6 +1307,9 @@ export function classifyModuleImportSafety(
     }
     if (analysis.starExportSpecs.includes(imp.specifier)) {
       for (const expName of depRes.exports) mergedExports.add(expName);
+      for (const [k, sig] of Object.entries(depRes.signatures)) {
+        if (!(k in mergedSignatures)) mergedSignatures[k] = sig;
+      }
     }
   }
 
@@ -986,6 +1320,7 @@ export function classifyModuleImportSafety(
       relPath,
       absPath,
       exports: finalExports,
+      signatures: mergedSignatures,
       importSafe: false,
       reason: `Module ${relPath} has no runtime exports`,
       violation: { file: relPath, line: 1, reason: "Module has no runtime exports", snippet: "" },
@@ -998,6 +1333,7 @@ export function classifyModuleImportSafety(
     relPath,
     absPath,
     exports: finalExports,
+    signatures: mergedSignatures,
     importSafe: true,
     elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
   };
@@ -1013,8 +1349,10 @@ export function discoverWorkspaceLibs(
   const candidateFiles: Array<{ absPath: string; relPath: string; stem: string }> = [];
   const seenStems = new Set<string>();
 
+  // Collect per-directory candidate buckets first, then distribute fairly via round-robin
+  // so a crowded root directory never starves `./lib/`, `./src/lib/`, `./apply/`, or `./scripts/`.
+  const buckets: Array<Array<{ absPath: string; relPath: string; stem: string }>> = [];
   for (const relDir of SCAN_DIRS) {
-    if (candidateFiles.length >= maxCandidates) break;
     const dirAbs = relDir === "." ? root : join(root, relDir);
     if (!existsSync(dirAbs)) continue;
     let entries: Dirent[];
@@ -1027,19 +1365,37 @@ export function discoverWorkspaceLibs(
       .filter((e) => e.isFile() && !e.name.startsWith("."))
       .sort((a, b) => a.name.localeCompare(b.name));
 
+    const bucket: Array<{ absPath: string; relPath: string; stem: string }> = [];
     for (const ent of sorted) {
-      if (candidateFiles.length >= maxCandidates) break;
       const name = ent.name;
       if (name.endsWith(".d.ts")) continue;
       const ext = extname(name).toLowerCase();
       if (!ALLOWED_EXTS.has(ext)) continue;
       if (TEST_FILE_RE.test(name) || CONFIG_FILE_RE.test(name)) continue;
       const stem = basename(name, ext);
-      if (!stem || seenStems.has(stem)) continue;
+      if (!stem) continue;
       const relPath = relDir === "." ? name : `${relDir}/${name}`;
       if (isSecretWorkspacePath(relPath)) continue;
-      seenStems.add(stem);
-      candidateFiles.push({ absPath: join(dirAbs, name), relPath, stem });
+      bucket.push({ absPath: join(dirAbs, name), relPath, stem });
+    }
+    if (bucket.length > 0) buckets.push(bucket);
+  }
+
+  const cursors = buckets.map(() => 0);
+  let progressed = true;
+  while (candidateFiles.length < maxCandidates && progressed) {
+    progressed = false;
+    for (let b = 0; b < buckets.length && candidateFiles.length < maxCandidates; b++) {
+      const bucket = buckets[b]!;
+      while (cursors[b]! < bucket.length) {
+        const item = bucket[cursors[b]!]!;
+        cursors[b] = cursors[b]! + 1;
+        if (seenStems.has(item.stem)) continue;
+        seenStems.add(item.stem);
+        candidateFiles.push(item);
+        progressed = true;
+        break;
+      }
     }
   }
 
@@ -1073,7 +1429,9 @@ export function formatWorkspaceLibsHint(
   if (validSafe.length === 0) return undefined;
 
   const shown = validSafe.slice(0, maxModules).map((lib) => {
-    const expShown = lib.exports.slice(0, maxExportsPerModule);
+    const expShown = lib.exports
+      .slice(0, maxExportsPerModule)
+      .map((name) => lib.signatures[name] ?? name);
     const expTail = lib.exports.length > maxExportsPerModule ? ", ..." : "";
     return `ws.${lib.stem} (${expShown.join(", ")}${expTail})`;
   });

@@ -1021,5 +1021,7 @@ test("6. Carbon Red-Team Blockers (1, 2, 4+S2+RangeError, 5, 6+S1) & Crucible P0
   const clonedByPi = { ...preparedValid };
   const patchedRes = await adapter.execute("tc-v8-patched", clonedByPi, undefined, undefined, execCtx);
   assert.match(patchedRes.content.map((c) => c.text).join("\n"), /30/);
-  assert.match(patchedRes.content.map((c) => c.text).join("\n"), /\[cell: cm-\d+\]/, "prepareArguments -> execute() must preserve wasPatched metadata");
+  const patchedOut = patchedRes.content.map((c) => c.text).join("\n");
+  assert.match(patchedOut, /\[cm-\d+(?:#[0-9A-Fa-f]+)?[^\]]*patched[^\]]*\]/, "prepareArguments -> execute() must preserve wasPatched metadata");
+  assert.equal(/\[cell: cm-\d+\]/.test(patchedOut), false, "must not emit duplicate [cell: cm-N] tag");
 });

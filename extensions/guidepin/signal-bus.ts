@@ -288,21 +288,21 @@ function parseEditDeltaMetrics(editInput: string): {
 
 function isSubagentHostReceipt(toolName: string, text: string, event: any): boolean {
   const tn = String(toolName ?? "");
-  if (event?.details?.hostReceipt || event?.structuredContent?.hostReceipt) return true;
   const isSubagentTool =
     tn === "subagent"
     || tn === "subagent_send"
     || tn === "subagent_resume"
     || tn === "mcp__t3-code__delegate_task"
     || tn === "t3_thread_send";
+  if (!isSubagentTool) {
+    return Boolean(event?.details?.hostReceipt || event?.structuredContent?.hostReceipt);
+  }
+  if (event?.details?.hostReceipt || event?.structuredContent?.hostReceipt) return true;
   if (/<subagent_report\b/i.test(text)) return true;
   if (/\bSub-agent\s+"[^"]+"\s+(?:completed|pinged)\b/i.test(text)) return true;
   if (
-    isSubagentTool
-    && (
       /\bsa:[a-z0-9_.-]+\b/i.test(text)
       || /\b(?:HostReceipt|done\s*\||status["']?\s*[:=]\s*["']?completed)\b/i.test(text)
-    )
   ) {
     return true;
   }

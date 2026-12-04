@@ -457,7 +457,8 @@ test("P1 #5: chained cm-1 (fail) -> // @patch cm-1 (succeeds, cm-2) -> // @patch
   assert.equal(r2.details.cellId, "cm-2");
   const r2Text = r2.content.map(b => b.text).join("\n");
   assert.match(r2Text, /\b42\b/);
-  assert.match(r2Text, /\[cell: cm-2\]/);
+  assert.match(r2Text, /\[cm-2(?:#[0-9A-Fa-f]+)?[^\]]*patched[^\]]*\]/);
+  assert.equal(r2Text.includes("[cell: cm-2]"), false, "must not emit duplicate [cell: cm-2] tag");
 
   // 3. Patch cm-2 (chained against updated lines!) -> succeeds and mints cm-3 with [cell: cm-3]
   const r3 = await adapter.execute(
@@ -471,7 +472,8 @@ test("P1 #5: chained cm-1 (fail) -> // @patch cm-1 (succeeds, cm-2) -> // @patch
   assert.equal(r3.details.cellId, "cm-3");
   const r3Text = r3.content.map(b => b.text).join("\n");
   assert.match(r3Text, /\b100\b/);
-  assert.match(r3Text, /\[cell: cm-3\]/);
+  assert.match(r3Text, /\[cm-3(?:#[0-9A-Fa-f]+)?[^\]]*patched[^\]]*\]/);
+  assert.equal(r3Text.includes("[cell: cm-3]"), false, "must not emit duplicate [cell: cm-3] tag");
 
   // 4. Python 3 runtime error on line 4 highlights > 4: and strips ANSI SGR codes
   const pyFailScript = [

@@ -6122,3 +6122,62 @@ export async function runEgoTabAudit(
     tab,
   };
 }
+
+export interface EgoTabClient {
+  readonly name: string;
+  goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
+  snapshot(opts?: Record<string, unknown>): Promise<unknown>;
+  act(ref: unknown, action?: unknown, opts?: Record<string, unknown>): Promise<unknown>;
+  eval(jsBody: string, opts?: Record<string, unknown>): Promise<unknown>;
+  audit(opts?: Record<string, unknown>): Promise<unknown>;
+}
+
+/** Shared client wrapper for `ego.tab(name)` used by V8 REPL and mirrored into QuickJS / Node bridge preludes. */
+export function createEgoTabClient(
+  tabName: unknown,
+  callOp: (op: string, payload: Record<string, unknown>) => Promise<unknown>,
+  forwardImage?: (res: unknown) => unknown,
+): EgoTabClient {
+  const name = String(tabName ?? "").trim() || "main";
+  const fwd = (res: unknown) => (typeof forwardImage === "function" ? forwardImage(res) : res);
+  const tagTab = (res: unknown) => (res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res);
+  return {
+    name,
+    async goto(url: string, opts: Record<string, unknown> = {}) {
+      return fwd(await callOp("ego.tabGoto", { tab: name, url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
+    },
+    async snapshot(opts: Record<string, unknown> = {}) {
+      return tagTab(await callOp("ego.snapshot", { ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }));
+    },
+    async act(ref: unknown, action?: unknown, opts: Record<string, unknown> = {}) {
+      const payload = ref && typeof ref === "object" && !Array.isArray(ref)
+        ? { ...(ref as Record<string, unknown>), page: name, preserveDefaultPage: true }
+        : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true };
+      return tagTab(fwd(await callOp("ego.act", payload)));
+    },
+    async eval(jsBody: string, opts: Record<string, unknown> = {}) {
+      return tagTab(fwd(await callOp("ego.run", { code: String(jsBody ?? ""), ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true })));
+    },
+    async audit(opts: Record<string, unknown> = {}) {
+      return fwd(await callOp("ego.tabAudit", { tab: name, ...(opts && typeof opts === "object" ? opts : {}) }));
+    },
+  };
+}
+
+/** Build the serialized JS `tab(tabName) { ... }` method snippet for QuickJS and Node bridge preludes. */
+export function buildEgoTabMethodSource(callExpr: string, forwardExpr?: string): string {
+  const fwdOpen = forwardExpr ? `${forwardExpr}(` : "(";
+  return (
+    `tab(tabName){` +
+    `const name=String(tabName??"").trim()||"main";` +
+    `const _tag=(r)=>r&&typeof r==="object"?{...r,tab:name}:r;` +
+    `return{` +
+    `name,` +
+    `async goto(url,opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabGoto",{tab:name,url:String(url??""),...(opts&&typeof opts==="object"?opts:{})}));},` +
+    `async snapshot(opts={}){return _tag(await ${callExpr}("ego.snapshot",{...(opts&&typeof opts==="object"?opts:{}),page:name,preserveDefaultPage:true}));},` +
+    `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref,page:name,preserveDefaultPage:true}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{}),page:name,preserveDefaultPage:true};return _tag(await ${fwdOpen}await ${callExpr}("ego.act",p)));},` +
+    `async eval(jsBody,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.run",{code:String(jsBody??""),...(opts&&typeof opts==="object"?opts:{}),page:name,preserveDefaultPage:true})));},` +
+    `async audit(opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabAudit",{tab:name,...(opts&&typeof opts==="object"?opts:{})}));}` +
+    `};}`
+  );
+}

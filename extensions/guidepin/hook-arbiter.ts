@@ -140,9 +140,9 @@ export function isChildLineageEvent(
 
 export interface HookArbiter {
   readonly symbol: typeof HOOK_ARBITER_SYMBOL;
-  reset(): void;
-  onUserTurn(): void;
-  beginToolResult(toolCallId?: string): void;
+  reset(sessionId?: string): void;
+  onUserTurn(sessionId?: string): void;
+  beginToolResult(toolCallId?: string, sessionId?: string): void;
   evaluateToolCandidate(
     candidate: HookCandidate,
     immunity: HookImmunityContext,
@@ -164,19 +164,25 @@ export interface HookArbiter {
     rawEvent?: Record<string, unknown> | null,
     rawCtx?: Record<string, unknown> | null,
   ): HookDecision;
-  hasSettledThisTurn(): boolean;
-  hasToolSlotUsed(): boolean;
-  isLatched(dedupeKey: string, targetHash: string): boolean;
-  clearLatch(dedupeKey: string, targetHash?: string): void;
+  hasSettledThisTurn(sessionId?: string): boolean;
+  hasToolSlotUsed(sessionId?: string): boolean;
+  isLatched(dedupeKey: string, targetHash: string, sessionId?: string): boolean;
+  clearLatch(dedupeKey: string, targetHash?: string, sessionId?: string): void;
   getStats(): HookArbiterStats;
+}
+
+const DEFAULT_ARBITER_SESSION = "__default__";
+
+function normalizeArbiterSessionId(sessionId?: string): string {
+  return typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : DEFAULT_ARBITER_SESSION;
 }
 
 export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookArbiter {
   const env = opts.env ?? process.env;
   const latched = new Set<string>();
   const waveLatched = new Set<string>();
-  let settleUsedForUserTurn = false;
-  let toolSlotUsed = false;
+  const settleUsedBySession = new Set<string>();
+  const toolSlotUsedBySession = new Set<string>();
   let currentToolCallKey = "";
 
   const stats: HookArbiterStats = {
@@ -191,8 +197,8 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
     latchedCount: 0,
   };
 
-  const latchKey = (dedupeKey: string, targetHash: string) =>
-    `${String(dedupeKey).trim()}::${String(targetHash || "_").trim()}`;
+  const latchKey = (dedupeKey: string, targetHash: string, sessionId?: string) =>
+    `${normalizeArbiterSessionId(sessionId)}::${String(dedupeKey).trim()}::${String(targetHash || "_").trim()}`;
 
   const isGoldenTurnImmune = (candidate: HookCandidate, immunity: HookImmunityContext): boolean => {
     if (candidate.tier !== 2) return false;
@@ -236,7 +242,7 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       stats.suppressedByImmunity += 1;
       return { accepted: false, reason: "golden_turn_immune" };
     }
-    const lk = latchKey(candidate.dedupeKey, candidate.targetHash);
+    const lk = latchKey(candidate.dedupeKey, candidate.targetHash, currentSessionId);
     if (latched.has(lk) || waveLatched.has(lk)) {
       stats.suppressedByLatch += 1;
       return { accepted: false, reason: "latched_dedupe" };
@@ -247,11 +253,25 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
   return {
     symbol: HOOK_ARBITER_SYMBOL,
 
-    reset(): void {
+    reset(sessionId?: string): void {
+      if (typeof sessionId === "string" && sessionId.trim()) {
+        const sk = normalizeArbiterSessionId(sessionId);
+        const prefix = `${sk}::`;
+        for (const k of Array.from(latched)) {
+          if (k.startsWith(prefix)) latched.delete(k);
+        }
+        for (const k of Array.from(waveLatched)) {
+          if (k.startsWith(prefix)) waveLatched.delete(k);
+        }
+        settleUsedBySession.delete(sk);
+        toolSlotUsedBySession.delete(sk);
+        stats.latchedCount = latched.size + waveLatched.size;
+        return;
+      }
       latched.clear();
       waveLatched.clear();
-      settleUsedForUserTurn = false;
-      toolSlotUsed = false;
+      settleUsedBySession.clear();
+      toolSlotUsedBySession.clear();
       currentToolCallKey = "";
       stats.acceptedToolCues = 0;
       stats.acceptedSettleContinuations = 0;
@@ -264,16 +284,28 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       stats.latchedCount = 0;
     },
 
-    onUserTurn(): void {
+    onUserTurn(sessionId?: string): void {
+      if (typeof sessionId === "string" && sessionId.trim()) {
+        const sk = normalizeArbiterSessionId(sessionId);
+        const prefix = `${sk}::`;
+        for (const k of Array.from(waveLatched)) {
+          if (k.startsWith(prefix)) waveLatched.delete(k);
+        }
+        settleUsedBySession.delete(sk);
+        toolSlotUsedBySession.delete(sk);
+        stats.latchedCount = latched.size + waveLatched.size;
+        return;
+      }
       waveLatched.clear();
       stats.latchedCount = latched.size + waveLatched.size;
-      settleUsedForUserTurn = false;
-      toolSlotUsed = false;
+      settleUsedBySession.clear();
+      toolSlotUsedBySession.clear();
       currentToolCallKey = "";
     },
 
-    beginToolResult(toolCallId?: string): void {
-      toolSlotUsed = false;
+    beginToolResult(toolCallId?: string, sessionId?: string): void {
+      const sk = normalizeArbiterSessionId(sessionId);
+      toolSlotUsedBySession.delete(sk);
       currentToolCallKey = String(toolCallId ?? "");
     },
 
@@ -284,9 +316,10 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       rawEvent?: Record<string, unknown> | null,
       rawCtx?: Record<string, unknown> | null,
     ): HookDecision {
+      const sk = normalizeArbiterSessionId(currentSessionId);
       // Reserve single-slot arbitration strictly for Tier-2 behavioral/strategy nudges.
       // Tier-1 deterministic factual data passes through without consuming the Tier-2 slot.
-      if (candidate.tier === 2 && toolSlotUsed) {
+      if (candidate.tier === 2 && toolSlotUsedBySession.has(sk)) {
         stats.suppressedBySlotCap += 1;
         return { accepted: false, reason: "slot_occupied" };
       }
@@ -296,9 +329,9 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       if (!renderedText) return { accepted: false, reason: "empty_text" };
 
       if (candidate.tier === 2) {
-        toolSlotUsed = true;
+        toolSlotUsedBySession.add(sk);
       }
-      const lk = latchKey(candidate.dedupeKey, candidate.targetHash);
+      const lk = latchKey(candidate.dedupeKey, candidate.targetHash, currentSessionId);
       if (candidate.latchScope === "wave") {
         waveLatched.add(lk);
       } else {
@@ -352,7 +385,8 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       rawEvent?: Record<string, unknown> | null,
       rawCtx?: Record<string, unknown> | null,
     ): HookDecision {
-      if (settleUsedForUserTurn) {
+      const sk = normalizeArbiterSessionId(currentSessionId);
+      if (settleUsedBySession.has(sk)) {
         stats.suppressedBySlotCap += 1;
         return { accepted: false, reason: "settle_budget_exhausted" };
       }
@@ -363,8 +397,8 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
         : clampCueText(candidate.text);
       if (!renderedText) return { accepted: false, reason: "empty_text" };
 
-      settleUsedForUserTurn = true;
-      const lk = latchKey(candidate.dedupeKey, candidate.targetHash);
+      settleUsedBySession.add(sk);
+      const lk = latchKey(candidate.dedupeKey, candidate.targetHash, currentSessionId);
       if (candidate.latchScope === "wave") {
         waveLatched.add(lk);
       } else {
@@ -375,26 +409,26 @@ export function createHookArbiter(opts: { env?: NodeJS.ProcessEnv } = {}): HookA
       return { accepted: true, reason: "accepted", renderedText };
     },
 
-    hasSettledThisTurn(): boolean {
-      return settleUsedForUserTurn;
+    hasSettledThisTurn(sessionId?: string): boolean {
+      return settleUsedBySession.has(normalizeArbiterSessionId(sessionId));
     },
 
-    hasToolSlotUsed(): boolean {
-      return toolSlotUsed;
+    hasToolSlotUsed(sessionId?: string): boolean {
+      return toolSlotUsedBySession.has(normalizeArbiterSessionId(sessionId));
     },
 
-    isLatched(dedupeKey: string, targetHash: string): boolean {
-      const lk = latchKey(dedupeKey, targetHash);
+    isLatched(dedupeKey: string, targetHash: string, sessionId?: string): boolean {
+      const lk = latchKey(dedupeKey, targetHash, sessionId);
       return latched.has(lk) || waveLatched.has(lk);
     },
 
-    clearLatch(dedupeKey: string, targetHash?: string): void {
+    clearLatch(dedupeKey: string, targetHash?: string, sessionId?: string): void {
       if (targetHash !== undefined) {
-        const lk = latchKey(dedupeKey, targetHash);
+        const lk = latchKey(dedupeKey, targetHash, sessionId);
         latched.delete(lk);
         waveLatched.delete(lk);
       } else {
-        const prefix = `${String(dedupeKey).trim()}::`;
+        const prefix = `${normalizeArbiterSessionId(sessionId)}::${String(dedupeKey).trim()}::`;
         for (const k of Array.from(latched)) {
           if (k.startsWith(prefix)) latched.delete(k);
         }

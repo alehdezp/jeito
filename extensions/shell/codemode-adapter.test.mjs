@@ -693,7 +693,8 @@ test("Stage 8F / V5: QuickJS defaults to 64,000 internal / 10,500 (42KB) Evidenc
     const fixedText = repaired.content.map(b => b.text ?? "").join("\n");
     assert.match(fixedText, /\b42\b/);
     assert.match(fixedText, /\b3\b/);
-    assert.match(fixedText, /\[cell: cm-3\]/);
+    assert.match(fixedText, /\[cm-3(?:#[0-9A-Fa-f]+)?[^\]]*patched[^\]]*\]/);
+    assert.equal(fixedText.includes("[cell: cm-3]"), false, "must not emit duplicate [cell: cm-3] tag");
   }
   assert.equal(CODEMODE_MAX_OUTPUT_TOKENS, 10_500);
   assert.equal(CODEMODE_MAX_OUTPUT_BYTES, 42_000);
