@@ -1031,6 +1031,57 @@ export function registerReadTool(
             return dupReply;
           }
         }
+        // Recency-bounded repeat structural-outline dedupe for >400L files (<=8 turns, same digest, bare read)
+        const isBareOutlineRead = Boolean(
+          !inCodemode
+          && !isRefused
+          && !result.raw
+          && !result.image
+          && !result.isDirectory
+          && !isConditionalHash
+          && !parsedTarget.explicitSelector
+          && !parsedTarget.selector
+          && !parsedTarget.raw
+          && !explicitFull
+          && !rawFullRequested
+          && result.summarized === true
+          && result.canonicalPath
+          && result.digest
+          && result.tag,
+        );
+        if (isBareOutlineRead && result.canonicalPath && result.digest && result.tag) {
+          const recentOutline = seenLedger.checkRecentOutlineRead({
+            canonicalPath: result.canonicalPath,
+            digest: result.digest,
+            fresh: request.fresh,
+            dedupe: request.dedupe,
+            maxTurnsAgo: 8,
+            currentTurn: activeTurn,
+          });
+          if (recentOutline.elide) {
+            const disp = result.displayPath ?? result.canonicalPath;
+            const totalLines = result.lineCount ?? recentOutline.lineCount ?? 0;
+            const lineLabel = totalLines > 0 ? `${totalLines.toLocaleString("en-US")}L ` : "";
+            const dedupeBody = [
+              `${staleHashNotice}[${disp}#${result.tag} — ${lineLabel}structural outline already in active context; pass :start..end, ::symbol, ?/pattern/, or fresh:true]`,
+              `(unchanged since Turn ${recentOutline.sinceTurn}; SnapshotStore #${result.tag} refreshed)`,
+            ].join("\n");
+            const structured = structuredReadSingle({ ...result, text: dedupeBody, summarized: true });
+            const dupReply = {
+              content: [{ type: "text" as const, text: dedupeBody }],
+              details: {
+                path: disp,
+                hash: result.tag,
+                complete: false,
+                summarized: true,
+                dedupedSinceTurn: recentOutline.sinceTurn,
+              },
+              structuredContent: structured,
+            };
+            recordLastStructuredResult("read", rawParams, structured, request);
+            return dupReply;
+          }
+        }
         let text = `${fuzzyPrefix}${staleHashNotice}${result.text}`;
         const extractSymbolHint = (selector: string | undefined): string | undefined => {
           if (!selector) return undefined;
@@ -1192,14 +1243,23 @@ export function registerReadTool(
             )
           ),
         );
-        if (!isRefused && !result.raw && result.canonicalPath && result.digest && result.tag && result.intervals?.length) {
+        const outlineDelivered = Boolean(
+          !skipSeenFull
+          && result.summarized === true
+          && !parsedTarget.explicitSelector
+          && !parsedTarget.selector
+          && !explicitFull
+          && !rawFullRequested,
+        );
+        if (!isRefused && !result.raw && result.canonicalPath && result.digest && result.tag && (result.intervals?.length || fullDelivered || outlineDelivered)) {
           seenLedger.record({
             canonicalPath: result.canonicalPath,
             displayPath: result.displayPath ?? result.canonicalPath,
             digest: result.digest,
             tag: result.tag,
-            intervals: result.intervals,
+            intervals: result.intervals ?? [],
             fullDelivered,
+            outlineDelivered,
             lineCount: result.lineCount,
             turn: activeTurn,
           });
@@ -1483,7 +1543,7 @@ export function registerReadTool(
         }
         : baseBatchStructured;
       const reply = {
-        content: [{ type: "text", text: batchText }],
+        content: [{ type: "text" as const, text: batchText }],
         details: {
           files: result.files,
           counts: result.counts,

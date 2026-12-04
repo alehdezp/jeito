@@ -124,6 +124,7 @@ export interface BatchReadFileDetail {
   complete?: boolean;
   blocks?: SnapshotBlock[];
   reason?: string;
+  error?: string;
   raw?: boolean;
   full?: boolean;
   text?: string;

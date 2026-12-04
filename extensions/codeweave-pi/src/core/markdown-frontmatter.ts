@@ -83,12 +83,18 @@ export function createMarkdownFrontmatterExposureState(): MarkdownFrontmatterExp
 }
 
 export function commitMarkdownFrontmatterExposure(state: MarkdownFrontmatterExposureState, canonicalPath: string, digest?: string): void {
+  if (!state) return;
+  if (!state.seenPaths) state.seenPaths = new Set();
+  if (!state.digestByPath) state.digestByPath = new Map();
   state.seenPaths.add(canonicalPath);
   if (digest) state.digestByPath.set(canonicalPath, digest);
 }
 
 export function cloneMarkdownFrontmatterExposureState(state: MarkdownFrontmatterExposureState): MarkdownFrontmatterExposureState {
-  return { seenPaths: new Set(state.seenPaths), digestByPath: new Map(state.digestByPath) };
+  return {
+    seenPaths: new Set(state?.seenPaths ?? []),
+    digestByPath: new Map(state?.digestByPath ?? []),
+  };
 }
 
 export function selectMarkdownFrontmatter(params: {
@@ -147,8 +153,8 @@ export function selectMarkdownFrontmatter(params: {
   return empty("omitted", true, [], digest);
 }
 function markdownFrontmatterExposureSeen(state: MarkdownFrontmatterExposureState, canonicalPath: string, digest: string): boolean {
-  if (!state.seenPaths.has(canonicalPath)) return false;
-  const previous = state.digestByPath.get(canonicalPath);
+  if (!state?.seenPaths?.has(canonicalPath)) return false;
+  const previous = state.digestByPath?.get(canonicalPath);
   return previous === undefined || previous === digest;
 }
 

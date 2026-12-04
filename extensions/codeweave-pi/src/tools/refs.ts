@@ -1,7 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
+import { promisify } from "node:util";
+
+const execFileP = promisify(execFile);
+const RG_CODE_GLOB = "*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,py,pyi,rs,go,rb,java,kt,swift,c,cc,cpp,h,hpp,cs,php,vue,svelte}";
 import { buildFactualBoundaryInventory } from "../core/boundary-inventory.ts";
 import { queryHumanWhyArcs } from "../core/human-why-arcs.ts";
 import { isTestLikePath } from "../core/edges-footer.ts";
@@ -117,6 +122,46 @@ function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+async function searchCodeDefsWithRg(params: {
+  projectRoot: string;
+  pattern: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<Array<{ path: string; line: number; text: string }> | undefined> {
+  const args = [
+    "-n",
+    "--no-heading",
+    "--color=never",
+    "--no-messages",
+    "--glob",
+    RG_CODE_GLOB,
+    "--glob",
+    "!**/{node_modules,.git,dist,build,.next,.nuxt,out,coverage,target,.venv,venv,__pycache__,.turbo,.cache}/**",
+    "-e",
+    params.pattern,
+    "--",
+    params.projectRoot,
+  ];
+  try {
+    const { stdout } = await execFileP("rg", args, {
+      timeout: params.timeoutMs ?? 1_500,
+      maxBuffer: 2 * 1024 * 1024,
+      signal: params.signal,
+    });
+    const rows: Array<{ path: string; line: number; text: string }> = [];
+    for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+      if (!rawLine) continue;
+      const m = /^(.+?):(\d+):(.*)$/.exec(rawLine);
+      if (!m) continue;
+      rows.push({ path: m[1]!, line: Number(m[2]!), text: m[3]! });
+    }
+    return rows;
+  } catch (err: any) {
+    if (err?.code === 1 && !err?.killed && !err?.signal) return [];
+    return undefined;
+  }
+}
+
 interface ResolvedRefsTarget {
   resolved: string;
   note?: string;
@@ -201,33 +246,40 @@ async function resolveBareOrFuzzyRefsTarget(
   // Case 3: Bare code symbol ("applyPatch", "PatchSection", "NonExistentXyz") or Class.method ("SnapshotStore.record")
   if (/[/\\]/.test(trimmed)) return { resolved: trimmed };
   const projectRoot = detectProjectRoot(cwd).root;
+  const canonicalCwd = (() => { try { return canonicalExistingPath(cwd); } catch { return cwd; } })();
   const qm = QUALIFIED_MEMBER_RE.exec(trimmed);
   if (qm) {
     const ownerName = qm[1]!;
     const memberName = qm[2]!;
     try {
-      const res = await callPiNav({
-        root: projectRoot,
-        operation: "pi_nav_search",
-        args: {
-          pattern: `(?:export\\s+)?(?:abstract\\s+)?(?:class|interface|struct|trait|type)\\s+${escapeRe(ownerName)}\\b`,
-          syntax: "regex",
-          output: "matches",
-          visibility: "project",
-        },
-        timeoutMs: 1_800,
-        signal,
-      });
-      const rawGroups = Array.isArray(res?.structured?.data?.groups) ? res.structured.data.groups : [];
-      const rawMatches = Array.isArray(res?.structured?.data?.matches)
-        ? res.structured.data.matches
-        : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
+      const ownerPattern = `(?:export\\s+)?(?:abstract\\s+)?(?:class|interface|struct|trait|type)\\s+${escapeRe(ownerName)}\\b`;
+      const rgMatches = await searchCodeDefsWithRg({ projectRoot, pattern: ownerPattern, signal, timeoutMs: 1_500 });
+      let rawMatches: any[] = rgMatches ?? [];
+      if (rgMatches === undefined) {
+        const res = await callPiNav({
+          root: projectRoot,
+          operation: "pi_nav_search",
+          args: {
+            pattern: ownerPattern,
+            glob: `**/${RG_CODE_GLOB}`,
+            syntax: "regex",
+            output: "matches",
+            visibility: "project",
+          },
+          timeoutMs: 1_800,
+          signal,
+        });
+        const rawGroups = Array.isArray(res?.structured?.data?.groups) ? res.structured.data.groups : [];
+        rawMatches = Array.isArray(res?.structured?.data?.matches)
+          ? res.structured.data.matches
+          : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
+      }
       const byFile = new Map<string, { path: string; line: number; preview: string }>();
       for (const m of rawMatches as any[]) {
         const p = String(m?.path ?? "").trim();
         if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
         const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
-        const rel = relative(cwd, abs).replace(/\\/g, "/");
+        const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
         const display = rel && !rel.startsWith("..") ? rel : p;
         if (!byFile.has(display)) {
           byFile.set(display, { path: display, line: Number(m?.line ?? 1), preview: String(m?.text ?? "").trim() });
@@ -254,22 +306,27 @@ async function resolveBareOrFuzzyRefsTarget(
     try {
       const escaped = escapeRe(trimmed);
       const defPattern = `(?:^|\\s)(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|const|let|var|def|fn|pub\\s+(?:async\\s+)?fn|struct|trait|func(?:\\s*\\([^)]*\\))?)\\s+${escaped}\\b`;
-      const res = await callPiNav({
-        root: projectRoot,
-        operation: "pi_nav_search",
-        args: {
-          pattern: defPattern,
-          syntax: "regex",
-          output: "matches",
-          visibility: "project",
-        },
-        timeoutMs: 1_800,
-        signal,
-      });
-      const rawGroups = Array.isArray(res?.structured?.data?.groups) ? res.structured.data.groups : [];
-      const rawMatches = Array.isArray(res?.structured?.data?.matches)
-        ? res.structured.data.matches
-        : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
+      const rgMatches = await searchCodeDefsWithRg({ projectRoot, pattern: defPattern, signal, timeoutMs: 1_500 });
+      let rawMatches: any[] = rgMatches ?? [];
+      if (rgMatches === undefined) {
+        const res = await callPiNav({
+          root: projectRoot,
+          operation: "pi_nav_search",
+          args: {
+            pattern: defPattern,
+            glob: `**/${RG_CODE_GLOB}`,
+            syntax: "regex",
+            output: "matches",
+            visibility: "project",
+          },
+          timeoutMs: 1_800,
+          signal,
+        });
+        const rawGroups = Array.isArray(res?.structured?.data?.groups) ? res.structured.data.groups : [];
+        rawMatches = Array.isArray(res?.structured?.data?.matches)
+          ? res.structured.data.matches
+          : rawGroups.flatMap((g: any) => (Array.isArray(g?.matches) ? g.matches.map((m: any) => ({ ...m, path: m?.path ?? g?.path })) : []));
+      }
       const strongDeclRe = new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|def|fn|struct|trait|func)\\s+${escaped}\\b`);
       const exportedDeclRe = new RegExp(`\\bexport\\s+(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|const|let|var)\\s+${escaped}\\b`);
       const byFile = new Map<string, { path: string; line: number; symbol: string; preview: string; score: number }>();
@@ -278,7 +335,7 @@ async function resolveBareOrFuzzyRefsTarget(
         if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
         const txt = String(m?.text ?? "").trim();
         const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
-        const rel = relative(cwd, abs).replace(/\\/g, "/");
+        const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
         const display = rel && !rel.startsWith("..") ? rel : p;
         let score = 1;
         if (strongDeclRe.test(txt)) score += 4;
@@ -409,6 +466,7 @@ export function registerRefsTool(
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${message}` }],
           isError: true,
+          details: { target: "", complete: false },
           structuredContent: { ok: false, status: "error" as const, target: "", complete: false, error: message },
         };
       }
@@ -419,6 +477,7 @@ export function registerRefsTool(
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
           isError: true,
+          details: { target: "", complete: false },
           structuredContent: { ok: false, status: "error" as const, target: "", complete: false, error },
         };
       }
@@ -430,6 +489,7 @@ export function registerRefsTool(
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
           isError: true,
+          details: { target: initialTarget, complete: false },
           structuredContent: { ok: false, status: "error" as const, target: initialTarget, complete: false, error },
         };
       }
@@ -828,6 +888,13 @@ export function registerRefsTool(
       let vaultRes: MarkdownVaultContext | undefined;
       let neighborhoodRes: CausalNeighborhoodResult | undefined;
 
+      const callersPromise = include.includes("callers")
+        ? graphCallers(target, { cwd, limit, runtimeOnly, signal }).then(r => { callersRes = r; return r; })
+        : undefined;
+      if (callersPromise) {
+        tasks.push(callersPromise.then(() => undefined));
+      }
+
       if (shouldAutoEnrichNeighborhood) {
         const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
         const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
@@ -842,6 +909,7 @@ export function registerRefsTool(
             branchEntries,
             signal,
             inCodemode,
+            ...(callersPromise ? { callersPromise } : {}),
           }).then(nb => { neighborhoodRes = nb; }).catch(() => undefined),
         );
       }
@@ -859,9 +927,6 @@ export function registerRefsTool(
       }
       if (include.includes("imports")) {
         tasks.push(graphImports(target, { cwd, limit, runtimeOnly, signal }).then(r => { importsRes = r; }));
-      }
-      if (include.includes("callers")) {
-        tasks.push(graphCallers(target, { cwd, limit, runtimeOnly, signal }).then(r => { callersRes = r; }));
       }
       if (include.includes("docs")) {
         tasks.push(graphDocs(target, { cwd, limit, signal }).then(r => { docsRes = r; }));
@@ -1038,10 +1103,38 @@ export function registerRefsTool(
           const exhaustiveBadge = callersRes.complete && !callersRes.capped && orderedItems.length >= callersRes.total
             ? ` [EXHAUSTIVE · ${prodItems.length}/${prodItems.length} prod callers]`
             : ` [TRUNCATED · showing ${orderedItems.length}/${callersRes.total}]`;
-          const scriptTag = scriptItems.length > 0 ? `, ${scriptItems.length} scripts/bench` : "";
+          const scriptTag = scriptItems.length > 0 ? `, ${scriptItems.length} script/bench` : "";
           sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod${scriptTag}, ${testItems.length} test${scanMeta}):${exhaustiveBadge}`);
-          for (const item of orderedItems) {
-            sections.push(`  - ${item.path}:${item.line}${item.symbol ? ` (${item.symbol})` : ""} — ${item.preview}`);
+          const nbCallerPaths = new Set(
+            (neighborhoodRes?.ok ? (neighborhoodRes.callers ?? []) : []).map(c => c.path),
+          );
+          const nonProdCount = scriptItems.length + testItems.length;
+          const collapseNonProd = rawView !== "flat" && prodItems.length > 0 && nonProdCount > 3;
+          if (prodItems.length > 0) {
+            const unshownProd = nbCallerPaths.size > 0
+              ? prodItems.filter(c => !nbCallerPaths.has(c.path))
+              : prodItems;
+            const shownInNbProd = prodItems.length - unshownProd.length;
+            for (const item of unshownProd) {
+              sections.push(`  - ${item.path}:${item.line}${item.symbol ? ` (${item.symbol})` : ""} — ${item.preview}`);
+            }
+            if (shownInNbProd > 0) {
+              sections.push(`  (${shownInNbProd} prod caller${shownInNbProd === 1 ? "" : "s"} shown edit-ready in Causal Neighborhood below)`);
+            }
+          }
+          if (collapseNonProd) {
+            const parts: string[] = [];
+            if (scriptItems.length > 0) parts.push(`${scriptItems.length} script/bench`);
+            if (testItems.length > 0) parts.push(`${testItems.length} test`);
+            const moreNote = callersRes.total > orderedItems.length
+              ? ` (+${callersRes.total - orderedItems.length} more beyond limit)`
+              : "";
+            sections.push(`  + ${parts.join(", ")} callers${moreNote}`);
+          } else {
+            const nonProdItems = [...scriptItems, ...testItems];
+            for (const item of nonProdItems) {
+              sections.push(`  - ${item.path}:${item.line}${item.symbol ? ` (${item.symbol})` : ""} — ${item.preview}`);
+            }
           }
         }
       }
@@ -1190,10 +1283,17 @@ export function registerRefsTool(
       }
 
       if (neighborhoodRes?.ok && neighborhoodRes.text) {
+        const hasTopBoundary = [...emittedBoundaryLines].some(l => l.startsWith("[Boundary:"));
+        const hasTopCallers = Boolean(callersRes && callersRes.ok && callersRes.items.length > 0);
         const strippedNb = neighborhoodRes.text
           .replace(/^\[refs:[^\n]*\]\n+/, "")
           .split("\n")
-          .filter(line => !emittedBoundaryLines.has(line))
+          .filter(line => {
+            if (emittedBoundaryLines.has(line)) return false;
+            if (hasTopBoundary && line.startsWith("[Boundary:")) return false;
+            if (hasTopCallers && /^Callers \((?:\d+\/\d+|showing \d+ of \d+)\):/.test(line)) return false;
+            return true;
+          })
           .join("\n")
           .replace(/\n{3,}/g, "\n\n")
           .trim();

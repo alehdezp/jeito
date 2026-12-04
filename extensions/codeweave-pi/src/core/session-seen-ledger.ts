@@ -16,6 +16,9 @@ export interface SeenLedgerEntry {
   fullDelivered: boolean;
   lastFullTurn?: number;
   lastFullLineCount?: number;
+  outlineDelivered?: boolean;
+  lastOutlineTurn?: number;
+  lastOutlineLineCount?: number;
   recordedAt: number;
 }
 
@@ -57,6 +60,7 @@ export class SessionSeenLedger {
     tag: string;
     intervals: readonly Interval[];
     fullDelivered?: boolean;
+    outlineDelivered?: boolean;
     lineCount?: number;
     turn?: number;
   }): void {
@@ -64,7 +68,7 @@ export class SessionSeenLedger {
     const validIntervals = (input.intervals ?? []).filter(
       iv => Number.isInteger(iv.start) && Number.isInteger(iv.end) && iv.start >= 1 && iv.end >= iv.start,
     );
-    if (!validIntervals.length && !input.fullDelivered) return;
+    if (!validIntervals.length && !input.fullDelivered && !input.outlineDelivered) return;
     const turn = typeof input.turn === "number" && Number.isFinite(input.turn)
       ? Math.max(1, Math.trunc(input.turn))
       : Math.max(1, this.#turnCounter || 1);
@@ -76,6 +80,11 @@ export class SessionSeenLedger {
         existing.fullDelivered = true;
         existing.lastFullTurn = turn;
         if (typeof input.lineCount === "number") existing.lastFullLineCount = input.lineCount;
+      }
+      if (input.outlineDelivered) {
+        existing.outlineDelivered = true;
+        existing.lastOutlineTurn = turn;
+        if (typeof input.lineCount === "number") existing.lastOutlineLineCount = input.lineCount;
       }
       existing.displayPath = input.displayPath || existing.displayPath;
       existing.recordedAt = Date.now();
@@ -90,6 +99,11 @@ export class SessionSeenLedger {
       fullDelivered: Boolean(input.fullDelivered),
       ...(input.fullDelivered ? { lastFullTurn: turn } : {}),
       ...(typeof input.lineCount === "number" ? { lastFullLineCount: input.lineCount } : {}),
+      ...(input.outlineDelivered ? {
+        outlineDelivered: true,
+        lastOutlineTurn: turn,
+        ...(typeof input.lineCount === "number" ? { lastOutlineLineCount: input.lineCount } : {}),
+      } : {}),
       recordedAt: Date.now(),
     });
   }
@@ -123,6 +137,38 @@ export class SessionSeenLedger {
       tag: entry.tag,
       displayPath: entry.displayPath,
       lineCount: entry.lastFullLineCount,
+    };
+  }
+
+  /**
+   * Recency-bounded repeat structural-outline dedupe for >400L files: returns elide=true
+   * when a bare read already delivered the structural outline for this exact file digest
+   * within the last `maxTurnsAgo` turns (default 8) in the current uncompressed branch.
+   */
+  checkRecentOutlineRead(input: {
+    canonicalPath: string;
+    digest: string;
+    fresh?: boolean;
+    dedupe?: "session" | "none";
+    maxTurnsAgo?: number;
+    currentTurn?: number;
+  }): { elide: boolean; sinceTurn?: number; tag?: string; displayPath?: string; lineCount?: number } {
+    if (input.fresh === true || input.dedupe === "none") return { elide: false };
+    const entry = this.#entries.get(input.canonicalPath);
+    if (!entry || entry.digest !== input.digest || !entry.outlineDelivered || entry.lastOutlineTurn === undefined) {
+      return { elide: false };
+    }
+    const nowTurn = typeof input.currentTurn === "number" ? input.currentTurn : this.#turnCounter;
+    const maxAgo = input.maxTurnsAgo ?? 8;
+    if (nowTurn - entry.lastOutlineTurn > maxAgo) {
+      return { elide: false };
+    }
+    return {
+      elide: true,
+      sinceTurn: entry.lastOutlineTurn,
+      tag: entry.tag,
+      displayPath: entry.displayPath,
+      lineCount: entry.lastOutlineLineCount,
     };
   }
 

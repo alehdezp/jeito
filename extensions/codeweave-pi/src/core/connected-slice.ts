@@ -18,7 +18,7 @@ import {
   PRIMITIVE_TYPES, resolveLocalTypeDefs, resolveOutgoingWorkspaceImports,
   type OutgoingImportItem, type OutgoingImportSymbolSpan,
 } from "./edges-footer.ts";
-import { graphCallers, parseTargetSpec } from "./graph-primitives.ts";
+import { graphCallers, parseTargetSpec, type GraphCallersResult } from "./graph-primitives.ts";
 import { referenceTokenCount } from "./harness-result.ts";
 import { createMarkdownFrontmatterExposureState, MARKDOWN_FRONTMATTER_BUDGET, type MarkdownFrontmatterExposureState } from "./markdown-frontmatter.ts";
 import { canonicalExistingPath, displayPath, resolvePath } from "./path-resolve.ts";
@@ -795,6 +795,7 @@ export interface CausalNeighborhoodRequest {
   frontmatterExposureState?: MarkdownFrontmatterExposureState;
   inCodemode?: boolean;
   ledger?: SessionSeenLedger;
+  callersPromise?: Promise<GraphCallersResult>;
 }
 
 export interface CausalNeighborhoodCallerItem extends SliceNeighborItem {
@@ -820,6 +821,7 @@ export interface CausalNeighborhoodResult {
     text: string;
   };
   boundaryLines: string[];
+  sameFileRefs?: SliceNeighborItem[];
   types: SliceNeighborItem[];
   callers: CausalNeighborhoodCallerItem[];
   totalCallers?: number;
@@ -1093,6 +1095,89 @@ function findImportersOfBarrelFast(projectRoot: string, barrelCanonical: string,
   return out;
 }
 
+interface SameFileReferencedDecl {
+  name: string;
+  startLine: number;
+  endLine: number;
+  priority: number;
+}
+
+const THIN_WRAPPER_SAME_FILE_RE_BY_LANG = {
+  js: /^(?:export\s+(?:default\s+)?)?(?:const|let|var|(?:async\s+)?function\*?|class|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/,
+  py: /^(?:(?:async\s+)?def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b|^([A-Z][A-Z0-9_]{1,})\s*(?::[^=]+)?=/,
+  go: /^(?:func|var|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
+  rs: /^(?:pub(?:\([^)]*\))?\s+)?(?:const|static|(?:async\s+)?fn)\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
+};
+
+function computeBalancedDeclEndLine(lines: readonly string[], startIdx: number, ext: string, maxScan = 160): number {
+  const sliceEnd = Math.min(lines.length, startIdx + maxScan);
+  const sliceText = lines.slice(startIdx, sliceEnd).join("\n");
+  const masked = blankOutStringsAndComments(sliceText, ext).split("\n");
+  let depth = 0;
+  let sawOpen = false;
+  for (let offset = 0; offset < masked.length; offset++) {
+    const line = masked[offset] ?? "";
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      if (ch === "{" || ch === "(" || ch === "[") {
+        depth++;
+        sawOpen = true;
+      } else if (ch === "}" || ch === ")" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+      }
+    }
+    if (sawOpen && depth === 0) return startIdx + offset + 1;
+    if (!sawOpen && offset === 0 && /;\s*$/.test(line)) return startIdx + 1;
+    if (!sawOpen && offset > 0 && line.trim().length > 0 && !/^\s/.test(lines[startIdx + offset] ?? "")) {
+      return startIdx + offset;
+    }
+  }
+  return Math.min(lines.length, startIdx + 35);
+}
+
+function findSameFileReferencedDecls(params: {
+  lines: readonly string[];
+  ext: string;
+  ownerText: string;
+  ownerIntervals: readonly Interval[];
+  ownerSymbol: string;
+  referencedIdents: ReadonlySet<string>;
+  excludedNames: ReadonlySet<string>;
+}): SameFileReferencedDecl[] {
+  const { lines, ext, ownerText, ownerIntervals, ownerSymbol, referencedIdents, excludedNames } = params;
+  const declRe = JS_TS_EXTS.has(ext)
+    ? THIN_WRAPPER_SAME_FILE_RE_BY_LANG.js
+    : (ext === ".py" || ext === ".pyi")
+      ? THIN_WRAPPER_SAME_FILE_RE_BY_LANG.py
+      : ext === ".go"
+        ? THIN_WRAPPER_SAME_FILE_RE_BY_LANG.go
+        : ext === ".rs"
+          ? THIN_WRAPPER_SAME_FILE_RE_BY_LANG.rs
+          : undefined;
+  if (!declRe) return [];
+  const ownerStart = ownerIntervals[0]?.start ?? 1;
+  const seen = new Set<string>();
+  const found: SameFileReferencedDecl[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (!line || /^\s/.test(line)) continue;
+    const m = declRe.exec(line);
+    const name = m?.[1] || m?.[2];
+    if (!name || name === ownerSymbol || seen.has(name)) continue;
+    if (!referencedIdents.has(name) || excludedNames.has(name)) continue;
+    const lineNum = i + 1;
+    if (ownerIntervals.some(iv => lineNum >= iv.start && lineNum <= iv.end)) continue;
+    seen.add(name);
+    const endLine = computeBalancedDeclEndLine(lines, i, ext);
+    let priority = 5;
+    if (/^[A-Z][A-Z0-9_]+$/.test(name)) priority += 4;
+    if (new RegExp(`(?:=\\{\\s*|\\(\\s*|,\\s*)${escapeRegExp(name)}\\b`).test(ownerText)) priority += 3;
+    if (lineNum < ownerStart && ownerStart - endLine <= 40) priority += 2;
+    found.push({ name, startLine: lineNum, endLine, priority });
+  }
+  return found.sort((a, b) => b.priority - a.priority || Math.abs(ownerStart - a.startLine) - Math.abs(ownerStart - b.startLine));
+}
+
 export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest): Promise<CausalNeighborhoodResult> {
   const cwd = (() => { try { return canonicalExistingPath(request.cwd); } catch { return request.cwd; } })();
   const rawTarget = (request.target ?? "").trim();
@@ -1324,6 +1409,37 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
   const sameFileTypes = ownerMeta
     ? findSameFileTypeDeclarations(ownerMeta.lines, ext, explicitlyImportedTypeNames)
     : new Map<string, { startLine: number; endLine: number }>();
+  // 1b. Thin (<20L) wrapper same-file referenced top-level constants/helpers (e.g. `return <OptionSwitcher config={CONFIG} />`)
+  const sameFileRefs: SliceNeighborItem[] = [];
+  if (symbolHint && ownerMeta && deliveredSpanLines < 20 && !ownerOutlined) {
+    const excluded = new Set<string>([...explicitlyImportedTypeNames, ...sameFileTypes.keys()]);
+    const sameFileDecls = findSameFileReferencedDecls({
+      lines: ownerMeta.lines,
+      ext,
+      ownerText: ownerRead.text,
+      ownerIntervals: ownerDeliveredIntervals,
+      ownerSymbol: symbolHint,
+      referencedIdents: primaryRefs.idents,
+      excludedNames: excluded,
+    });
+    for (const decl of sameFileDecls.slice(0, 2)) {
+      const previewEnd = Math.min(decl.endLine, decl.startLine + 34);
+      const rangeNote = previewEnd < decl.endLine
+        ? `L${decl.startLine}..${decl.endLine}, showing L${decl.startLine}..${previewEnd}`
+        : `L${decl.startLine}..${decl.endLine}`;
+      const item = await deliverWindow({
+        kind: "types",
+        canonicalPath: ownerCanonical,
+        display: ownerDisplay,
+        startLine: decl.startLine,
+        endLine: previewEnd,
+        symbol: decl.name,
+        heading: `Same-file referenced symbol (${decl.name} · ${rangeNote})`,
+        reserveTokens: 500,
+      });
+      if (item) sameFileRefs.push(item);
+    }
+  }
   const typeCandidates: Array<{ canonicalPath: string; display: string; symName: string; startLine: number; endLine: number; priority: number }> = [];
   const seenTypeKeys = new Set<string>();
   const pushTypeCand = (cand: { canonicalPath: string; symName: string; startLine: number; endLine: number; priority: number }) => {
@@ -1461,7 +1577,29 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     }
   }
 
+  // Consume shared callersPromise from `refs` when provided (avoids redundant repo-wide scans)
+  let sharedCallersExhaustive = false;
+  if (request.callersPromise && !request.signal?.aborted) {
+    try {
+      const sharedCallers = await request.callersPromise;
+      if (sharedCallers?.ok) {
+        if (sharedCallers.complete && !sharedCallers.capped && sharedCallers.items.length > 0) {
+          sharedCallersExhaustive = true;
+        }
+        for (const hit of sharedCallers.items) {
+          try {
+            const canon = canonicalExistingPath(resolvePath(cwd, hit.path));
+            const meta = fileDigestAndMeta(canon);
+            if (meta && isPureBarrelReexporterFor(canon, meta.normalized, ownerCanonical, symbolHint).isPureBarrel) continue;
+            addCallerHit(canon, hit.path, hit.line, undefined, undefined, hit.symbol);
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
   // Direct importers + barrel re-export unwrapping (up to 2 barrel hops, works even cold!)
+  if (!sharedCallersExhaustive) {
   const barrelQueue: Array<{ targetCanon: string; symbols: string[]; via?: string; depth: number }> = [
     { targetCanon: ownerCanonical, symbols: symbolHint ? [symbolHint] : [], depth: 0 },
   ];
@@ -1511,8 +1649,9 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
       }
     }
   }
+  }
 
-  if (rawCallers.length === 0 && symbolHint && !request.signal?.aborted) {
+  if (!request.callersPromise && rawCallers.length === 0 && symbolHint && !request.signal?.aborted) {
     try {
       const gCallers = await graphCallers(`${ownerCanonical}:${symbolHint}`, { cwd, limit: maxCallers * 3, signal: request.signal });
       if (gCallers.ok) {
@@ -1616,6 +1755,7 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
       text: ownerText,
     },
     boundaryLines,
+    ...(sameFileRefs.length > 0 ? { sameFileRefs } : {}),
     types,
     callers,
     totalCallers,

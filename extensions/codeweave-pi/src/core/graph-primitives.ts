@@ -1,7 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
+
+const execFileP = promisify(execFile);
 import {
   areCompatibleCodeLanguages,
   CODE_EDGE_EXTS,
@@ -1025,6 +1028,11 @@ function buildFallbackSymbolMatcher(params: {
     const nsRe = new RegExp(`import\\s+\\*\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s+from\\s+['"][^'"]*${escStem}(?:\\.[a-z0-9]+)?['"]`);
     const ns = nsRe.exec(candContent);
     if (ns?.[1] && !named) return new RegExp(`\\b${escapeRegExp(ns[1])}\\.${escSym}\\b`);
+    if (!named && isTargetDefaultExportSymbol(targetPath, symbol)) {
+      const defRe = new RegExp(`import\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s+from\\s+['"][^'"]*${escStem}(?:\\.[a-z0-9]+)?['"]`);
+      const defM = defRe.exec(candContent);
+      if (defM?.[1] && defM[1] !== "type") return new RegExp(`(?<![.\\w$])${escapeRegExp(defM[1])}\\b`);
+    }
   }
 
   if (candExt === ".rs") {
@@ -1054,6 +1062,136 @@ function buildFallbackSymbolMatcher(params: {
 }
 
 /** Pure caller line matcher shared between `graphCallers` and `proof-carrying-negatives` canary probe. */
+const defaultExportCache = new Map<string, boolean>();
+
+function isTargetDefaultExportSymbol(targetPath: string, symbol: string): boolean {
+  const key = `${targetPath}::${symbol}`;
+  const cached = defaultExportCache.get(key);
+  if (cached !== undefined) return cached;
+  const src = readSmallText(targetPath);
+  let matched = false;
+  if (src) {
+    const esc = escapeRegExp(symbol);
+    matched = new RegExp(
+      `(?:^|\\n)\\s*export\\s+default\\s+(?:(?:async\\s+)?(?:function\\*?|class)\\s+${esc}\\b|${esc}\\b\\s*(?:;|\\n|$))`
+      + `|(?:^|\\n)\\s*export\\s*\\{[^}]*\\b${esc}\\s+as\\s+default\\b`,
+    ).test(src);
+  }
+  if (defaultExportCache.size > 256) defaultExportCache.clear();
+  defaultExportCache.set(key, matched);
+  return matched;
+}
+
+const DYNAMIC_IMPORT_RE = /\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+function dynamicImportTargetsFile(candPath: string, targetPath: string, specifier: string): boolean {
+  const spec = specifier.trim();
+  if (!spec) return false;
+  const targetNorm = targetPath.replace(/\\/g, "/");
+  const targetExt = extname(targetNorm);
+  const targetNoExt = targetExt ? targetNorm.slice(0, -targetExt.length) : targetNorm;
+  const targetStem = basename(targetNoExt);
+  if (spec.startsWith(".")) {
+    const rawAbs = resolve(dirname(candPath), spec).replace(/\\/g, "/");
+    const rawExt = extname(rawAbs);
+    const rawNoExt = rawExt && JS_TS_EXTS.has(rawExt.toLowerCase()) ? rawAbs.slice(0, -rawExt.length) : rawAbs;
+    if (rawAbs === targetNorm || rawNoExt === targetNoExt) return true;
+    if (targetStem.toLowerCase() === "index" && rawNoExt === dirname(targetNorm).replace(/\\/g, "/")) return true;
+    return false;
+  }
+  const cleanSpec = spec.replace(/^(?:@\/|~\/|#)/, "").replace(/\.[a-z0-9]+$/i, "");
+  if (!cleanSpec || basename(cleanSpec) !== targetStem) return false;
+  return targetNoExt.endsWith(`/${cleanSpec}`) || targetNoExt === cleanSpec;
+}
+
+function matchDynamicImportCallers(params: {
+  candPath: string;
+  dispPath: string;
+  targetPath: string;
+  rawLines: readonly string[];
+  maskedLines: readonly string[];
+  maskedFull: string;
+  symbol?: string;
+  seenLines: Set<number>;
+}): GraphCallerItem[] {
+  const { candPath, dispPath, targetPath, rawLines, maskedLines, maskedFull, symbol, seenLines } = params;
+  if (candPath === targetPath || !JS_TS_EXTS.has(extname(candPath).toLowerCase())) return [];
+  const allowSymbolMatch = !symbol
+    || isTargetDefaultExportSymbol(targetPath, symbol)
+    || new RegExp(`\\b${escapeRegExp(symbol)}\\b`).test(maskedFull);
+  if (!allowSymbolMatch) return [];
+  const out: GraphCallerItem[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    if (seenLines.has(i + 1)) continue;
+    const ml = maskedLines[i] ?? "";
+    if (!/\b(?:import|require)\s*\(/.test(ml)) continue;
+    const raw = rawLines[i] ?? "";
+    DYNAMIC_IMPORT_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = DYNAMIC_IMPORT_RE.exec(raw)) !== null) {
+      const spec = m[1];
+      if (spec && dynamicImportTargetsFile(candPath, targetPath, spec)) {
+        seenLines.add(i + 1);
+        const enc = findEnclosingSymbolName(rawLines, i);
+        out.push({
+          path: dispPath,
+          line: i + 1,
+          ...(enc ? { symbol: enc } : {}),
+          preview: raw.trim().slice(0, 160),
+        });
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function languageCodeGlobForPath(filePath: string): string | undefined {
+  const ext = extname(filePath).toLowerCase();
+  if (JS_TS_EXTS.has(ext)) return "*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
+  if (ext === ".py" || ext === ".pyi") return "*.{py,pyi}";
+  if (ext === ".go") return "*.go";
+  if (ext === ".rs") return "*.rs";
+  if (CODE_EDGE_EXTS.has(ext)) return `*${ext}`;
+  return undefined;
+}
+
+async function prefilterCallerCandidatesWithRg(params: {
+  projectRoot: string;
+  needles: readonly string[];
+  langGlob?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; files: string[] }> {
+  const needles = [...new Set(params.needles.filter(n => n && n.length >= 2))];
+  if (needles.length === 0) return { ok: false, files: [] };
+  const args = [
+    "--files-with-matches",
+    "--fixed-strings",
+    "--color=never",
+    "--no-messages",
+    "--glob",
+    "!**/{node_modules,.git,dist,build,.next,.nuxt,out,coverage,target,.venv,venv,__pycache__,.turbo,.cache}/**",
+  ];
+  if (params.langGlob) args.push("--glob", params.langGlob);
+  for (const n of needles) args.push("-e", n);
+  args.push("--", params.projectRoot);
+  try {
+    const { stdout } = await execFileP("rg", args, {
+      timeout: params.timeoutMs ?? 1_500,
+      maxBuffer: 4 * 1024 * 1024,
+      signal: params.signal,
+    });
+    const files = String(stdout ?? "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    return { ok: true, files };
+  } catch (err: any) {
+    if (err?.code === 1 && !err?.killed && !err?.signal) {
+      return { ok: true, files: [] };
+    }
+    return { ok: false, files: [] };
+  }
+}
+
 export function matchCallerInContent(params: {
   candPath: string;
   candContent: string;
@@ -1081,20 +1219,33 @@ export function matchCallerInContent(params: {
       goInfo,
       targetIsGoMethod,
     });
-    if (!matcher) return hits;
-    for (let i = 0; i < maskedLines.length; i++) {
-      const ml = maskedLines[i]!;
-      if (!matcher.test(ml)) continue;
-      const trimmed = (rawLines[i] ?? "").trim();
-      if (isImportOrExportFromLine(trimmed, candExt)) continue;
-      const enc = findEnclosingSymbolName(rawLines, i);
-      hits.push({
-        path: dispPath,
-        line: i + 1,
-        ...(enc ? { symbol: enc } : {}),
-        preview: trimmed.slice(0, 160),
-      });
+    const seenLines = new Set<number>();
+    if (matcher) {
+      for (let i = 0; i < maskedLines.length; i++) {
+        const ml = maskedLines[i]!;
+        if (!matcher.test(ml)) continue;
+        const trimmed = (rawLines[i] ?? "").trim();
+        if (isImportOrExportFromLine(trimmed, candExt)) continue;
+        seenLines.add(i + 1);
+        const enc = findEnclosingSymbolName(rawLines, i);
+        hits.push({
+          path: dispPath,
+          line: i + 1,
+          ...(enc ? { symbol: enc } : {}),
+          preview: trimmed.slice(0, 160),
+        });
+      }
     }
+    hits.push(...matchDynamicImportCallers({
+      candPath,
+      dispPath,
+      targetPath,
+      rawLines,
+      maskedLines,
+      maskedFull: masked,
+      symbol,
+      seenLines,
+    }));
     return hits;
   }
 
@@ -1123,6 +1274,16 @@ export function matchCallerInContent(params: {
       ...(enc ? { symbol: enc } : {}),
       preview: (rawLines[bestLine - 1] ?? "").trim().slice(0, 160),
     });
+  } else {
+    hits.push(...matchDynamicImportCallers({
+      candPath,
+      dispPath,
+      targetPath,
+      rawLines,
+      maskedLines,
+      maskedFull: masked,
+      seenLines: new Set<number>(),
+    }));
   }
   return hits;
 }
@@ -1333,17 +1494,61 @@ export async function graphCallers(
 
   // Bounded fallback for non-exact langs, value/callback refs, or cold/barrel gaps.
   const envMaxFiles = Number(process.env.PI_NAV_REFS_MAX_FILES);
-  const directMaxFiles = Number.isFinite(envMaxFiles) && envMaxFiles > 0 ? Math.min(2500, Math.trunc(envMaxFiles)) : 2500;
-  const directScan = findDirectImportersWithStats(displayBase, canonicalPath, projectRoot, {
-    deadlineMs: 150,
-    maxFiles: directMaxFiles,
-  });
+  const hasExplicitMaxFiles = Number.isFinite(envMaxFiles) && envMaxFiles > 0;
+  const directMaxFiles = hasExplicitMaxFiles ? Math.min(2500, Math.trunc(envMaxFiles)) : 2500;
   const candidateCanonicals = new Set<string>();
   const addRel = (rel: string) => {
     const resolved = tryResolveExistingFile(displayBase, rel) ?? tryResolveExistingFile(projectRoot, rel);
     if (resolved && resolved !== canonicalPath) candidateCanonicals.add(resolved);
   };
-  for (const rel of directScan.importers) addRel(rel);
+  const targetStem = basename(canonicalPath, extname(canonicalPath));
+  const isGenericStem = ["index", "mod", "__init__", "main"].includes(targetStem.toLowerCase());
+  const exportedForNeedles = lookupSymbol ? [] : extractPrimaryExportedSymbols(canonicalPath).filter(s => s.length >= 3);
+  const prefilterNeedles: string[] = [];
+  if (lookupSymbol) {
+    prefilterNeedles.push(lookupSymbol);
+    if (!isGenericStem && targetStem !== lookupSymbol) prefilterNeedles.push(targetStem);
+  } else {
+    if (!isGenericStem) prefilterNeedles.push(targetStem);
+    for (const s of exportedForNeedles.slice(0, 3)) {
+      if (!prefilterNeedles.includes(s)) prefilterNeedles.push(s);
+    }
+  }
+  const langGlob = languageCodeGlobForPath(canonicalPath);
+
+  // Fast native ripgrep literal pre-filter: narrows 10,000+ repo files to exact literal
+  // candidates in <70ms before AST/line caller verification, eliminating scan_capped on large repos.
+  // Respects explicit PI_NAV_REFS_MAX_FILES overrides so cap-soundness tests remain deterministic.
+  let nativePrefilterComplete = false;
+  let nativePrefilterScanned: number | undefined;
+  let directScan: { importers: string[]; scanned: number; capped: boolean } = {
+    importers: [],
+    scanned: 0,
+    capped: false,
+  };
+  if (!hasExplicitMaxFiles && prefilterNeedles.length > 0 && !options.signal?.aborted) {
+    const rgRes = await prefilterCallerCandidatesWithRg({
+      projectRoot,
+      needles: prefilterNeedles,
+      langGlob,
+      signal: options.signal,
+      timeoutMs: 1_500,
+    });
+    if (rgRes.ok) {
+      nativePrefilterComplete = true;
+      for (const f of rgRes.files) addRel(f);
+      const cachedCount = graphFileCountByRoot.get(projectRoot);
+      if (cachedCount !== undefined) nativePrefilterScanned = cachedCount;
+    }
+  }
+
+  if (!nativePrefilterComplete) {
+    directScan = findDirectImportersWithStats(displayBase, canonicalPath, projectRoot, {
+      deadlineMs: 150,
+      maxFiles: directMaxFiles,
+    });
+    for (const rel of directScan.importers) addRel(rel);
+  }
   if (isGoTarget) {
     const targetDir = dirname(canonicalPath);
     try {
@@ -1356,24 +1561,16 @@ export async function graphCallers(
     } catch {}
   }
 
-  // Pre-filter candidate files across the entire repo with fast native `pi_nav_search`
-  // when the bounded directory walk capped or when a symbol target may have barrel/indirect callers!
-  const prefilterNeedle = lookupSymbol
-    ? lookupSymbol
-    : (() => {
-      const stem = basename(canonicalPath, extname(canonicalPath));
-      return stem && !["index", "mod", "__init__", "main"].includes(stem.toLowerCase()) ? stem : undefined;
-    })();
-  let nativePrefilterComplete = false;
-  let nativePrefilterScanned: number | undefined;
-  if (prefilterNeedle && (symbol || directScan.capped) && !options.signal?.aborted) {
+  // Fallback to language-globbed native `pi_nav_search` when `rg` was unavailable
+  if (!nativePrefilterComplete && !hasExplicitMaxFiles && prefilterNeedles.length > 0 && (symbol || directScan.capped) && !options.signal?.aborted) {
     try {
       const nav = await callPiNav({
         root: projectRoot,
         operation: "pi_nav_search",
         args: {
-          pattern: prefilterNeedle,
+          pattern: prefilterNeedles[0]!,
           paths: [projectRoot],
+          ...(langGlob ? { glob: `**/${langGlob}` } : {}),
           syntax: "literal",
           output: "matches",
           case: "sensitive",
@@ -1435,7 +1632,7 @@ export async function graphCallers(
   const effectiveCapped = directScan.capped && !nativePrefilterComplete;
   const effectiveScanned = nativePrefilterScanned !== undefined
     ? Math.max(directScan.scanned, nativePrefilterScanned)
-    : directScan.scanned;
+    : (directScan.scanned > 0 ? directScan.scanned : undefined);
   return {
     ok: true,
     target,
@@ -1443,7 +1640,7 @@ export async function graphCallers(
     ...(symbol ? { symbol } : {}),
     items,
     total,
-    scanned: effectiveScanned,
+    ...(effectiveScanned !== undefined ? { scanned: effectiveScanned } : {}),
     capped: effectiveCapped,
     complete: !effectiveCapped && items.length >= total,
     completeness,
