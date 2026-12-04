@@ -141,6 +141,8 @@ describe("mergeWindows", () => {
 const check = await probe.test(spec, { id: "merger", near: "src/session/merger.ts", baseDiff: true });
 // check.head?.passed === false && check.worktree.passed === true (aliases: basePassed / worktreePassed)
 await probe.promote("merger", "specs/session/merger.spec.ts"); // writes disk + registers #HASH
+// Or test an existing modified/new workspace test file directly on HEAD vs worktree (auto-falls back to stdlib python3 -m unittest when pytest is absent):
+const pyCheck = await probe.test({ path: "tests/test_delivery.py", baseDiff: true });
 ```
 
 *For causal localization across commits or line-level counterfactuals:* use `probe.why({ cmd: "npm test", baseRef: "HEAD~1", targetRef: "HEAD" })`, `probe.xray({ at: "src/merger.ts:42", cmd: "npm test", capture: ["skew"], do: { skew: 0 } })`, `probe.diff("src/merger.ts::mergeWindows")`, or continuous `<250ms` post-edit guards via `probe.save("ledger-inv", ...)`.
@@ -153,9 +155,12 @@ In operational workspaces (data pipelines, JSON/JSONL logs, local helper librari
 // 1. Query huge JSON / JSONL directly with ShapeDigest v2 & filtered row projection (zero full-file slurp)
 const digest = await read("data/jobs.json");                                  // Anomaly-First ShapeDigest v2
 const filtered = await read("data/jobs.json::rows[status~interview]{id,company,next_step}");
+const hits = await read("data/jobs.json::?X-Team");                           // cross-schema JSONPath term search
 const outlier = await read("runs/events.jsonl::rows:@r712");                  // 0-based outlier row
+// Atomic JSON updates preserving indentation + trailing newline & seeding SnapshotStore #HASH (zero 80L REPLACE MATCH diffs!):
+const updated = await fs.updateJson("data/jobs.json", (doc) => { doc.meta.updated = "2026-12-08"; });
 
-// 2. Call fail-closed AST import-safe workspace helper libs via lazy `ws.<moduleStem>`
+// 2. Call fail-closed AST import-safe workspace helper libs via preloaded `ws.<moduleStem>` (true sync returns for sync exports!)
 //    (First codemode receipt announces typed signatures: `[Workspace libs: ws.gmail (fetchMail({ sinceDays?, limit? }), listCalendarEvents({ timeMin?, maxResults? }))]`.
 //     Inspect `ws.$signatures` anytime; auto-imports on first access, auto-reloads on disk mtime drift, and refuses unsafe scripts BEFORE import()!)
 const events = await ws.gmail.listCalendarEvents({ maxResults: 10 });
@@ -167,7 +172,8 @@ await mail.goto("https://mail.example/inbox");         // skips reload if alread
 await cal.goto("https://calendly.example/schedule");   // opens a distinct labeled page, leaving "gmail" untouched
 const snap = await cal.snapshot();                     // @eN refs scoped strictly to state.tabs["calendly"].refs
 await cal.act("@e1", "click");
-const slots = await cal.eval("return Array.from(document.querySelectorAll('.slot')).map(el => el.textContent.trim());");
+const slots = await cal.eval(() => Array.from(document.querySelectorAll(".slot")).map((el) => el.textContent?.trim())); // runs in browser DOM (`page.evaluate`)
+const flow  = await cal.run("await page.waitForSelector('.slot'); return await page.title();");                         // multi-step Node Playwright script
 
 // 4. Rule-of-Two live V8 [heap:] helper: if you'll run a workflow twice, `export` it once!
 export async function syncSlotSummary(tag: string) {

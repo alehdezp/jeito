@@ -33,7 +33,7 @@ export interface WorkspaceLibDiscoveryResult {
   elapsedMs: number;
 }
 
-const SCAN_DIRS = ["lib", "src/lib", "apply", "scripts", "."] as const;
+const SCAN_DIRS = ["lib", "src/lib", "apply", "scripts"] as const;
 const ALLOWED_EXTS = new Set([".mjs", ".ts", ".js"]);
 const DEFAULT_MAX_CANDIDATES = 25;
 const MAX_FILE_BYTES = 512 * 1024;
@@ -1514,7 +1514,7 @@ export function discoverWorkspaceLibs(
   // so a crowded root directory never starves `./lib/`, `./src/lib/`, `./apply/`, or `./scripts/`.
   const buckets: Array<Array<{ absPath: string; relPath: string; stem: string }>> = [];
   for (const relDir of SCAN_DIRS) {
-    const dirAbs = relDir === "." ? root : join(root, relDir);
+    const dirAbs = join(root, relDir);
     if (!existsSync(dirAbs)) continue;
     let entries: Dirent[];
     try {
@@ -1535,7 +1535,7 @@ export function discoverWorkspaceLibs(
       if (TEST_FILE_RE.test(name) || CONFIG_FILE_RE.test(name)) continue;
       const stem = basename(name, ext);
       if (!stem) continue;
-      const relPath = relDir === "." ? name : `${relDir}/${name}`;
+      const relPath = `${relDir}/${name}`;
       if (isSecretWorkspacePath(relPath)) continue;
       bucket.push({ absPath: join(dirAbs, name), relPath, stem });
     }

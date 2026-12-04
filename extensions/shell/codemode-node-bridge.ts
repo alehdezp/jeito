@@ -67,6 +67,7 @@ const APPROVED_BRIDGE_OPS = new Set([
   "fs.readJson",
   "fs.readJsonl",
   "fs.statBatch",
+  "fs.writeJsonAtomic",
   "tx.begin",
   "tx.capture",
   "tx.commit",
@@ -1643,13 +1644,77 @@ if (SOCK && TOKEN) {
         return r;
       }));
     },
+    updateJson(p, mutatorFn) {
+      return _hintPromise((async () => {
+        if (typeof mutatorFn !== "function") throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");
+        const s = String(p ?? "").trim();
+        if (!s) throw new Error("fs.updateJson requires a non-empty path");
+        const readRes = await _rt("fs.read", { path: s });
+        if (readRes && readRes.ok === false) throw new Error(readRes.error || "fs.updateJson read failed");
+        const rawText = typeof readRes === "string" ? readRes : String(readRes?.text ?? "");
+        const doc = JSON.parse(rawText);
+        const beforeSnapshot = JSON.stringify(doc);
+        const beforeKeys = doc && typeof doc === "object" && !Array.isArray(doc)
+          ? Object.fromEntries(Object.keys(doc).map((k) => [k, JSON.stringify(doc[k])]))
+          : null;
+        const returned = await mutatorFn(doc);
+        const nextDoc = returned === undefined ? doc : returned;
+        const eol = rawText.includes("\\r\\n") ? "\\r\\n" : "\\n";
+        const hasTrailingNl = rawText.endsWith("\\n");
+        let indent = undefined;
+        if (rawText.includes("\\n")) {
+          indent = 2;
+          for (const line of rawText.split(/\\r?\\n/).slice(1, 40)) {
+            const m = /^([ \\t]+)\\S/.exec(line);
+            if (m) { indent = m[1].startsWith("\\t") ? "\\t" : Math.min(8, m[1].length); break; }
+          }
+        }
+        let serialized = JSON.stringify(nextDoc, null, indent);
+        if (serialized === undefined) throw new Error("fs.updateJson mutator produced undefined");
+        if (eol === "\\r\\n") serialized = serialized.replace(/\\n/g, "\\r\\n");
+        if (hasTrailingNl) serialized += eol;
+        const updatedKeys = [];
+        if (beforeKeys && nextDoc && typeof nextDoc === "object" && !Array.isArray(nextDoc)) {
+          const allKeys = new Set([...Object.keys(beforeKeys), ...Object.keys(nextDoc)]);
+          for (const k of allKeys) {
+            if (beforeKeys[k] !== JSON.stringify(nextDoc[k])) updatedKeys.push(k);
+          }
+        } else if (JSON.stringify(nextDoc) !== beforeSnapshot) {
+          updatedKeys.push("$root");
+        }
+        const wr = await _rt("fs.writeJsonAtomic", { path: s, text: serialized, updatedKeys });
+        if (wr && wr.ok === false) throw new Error(wr.error || "fs.updateJson write failed");
+        return wr;
+      })());
+    },
   };
 
   // spill.*
+  const _armSpillTrunc = (v) => {
+    if (v && typeof v === "object" && v.__jeitoSpillTruncated === true) {
+      try {
+        Object.defineProperty(v, Symbol.toPrimitive, {
+          value() {
+            const fp = v.field ? "'" + v.field + "'" : "'" + String(v.id || "ev") + "'";
+            const kw = v.isString ? "string" : "value";
+            const sz = Math.round(Number(v.totalBytes || 0) / 1024) + "KB";
+            const sa = v.field && v.isString ? ", '" + v.field + "'" : "";
+            throw new Error("Spilled " + kw + " " + fp + " is " + sz + " — use spill.slice('" + String(v.id || "") + "'" + sa + ", 1, 80) or spill.search('" + String(v.id || "") + "', pat) instead of String(spill.get(...))");
+          },
+          enumerable: false,
+          configurable: true,
+        });
+      } catch {}
+    }
+    return v;
+  };
   globalThis.spill = {
     put(value, label) { return _hintPromise(_rt("spill.put", { value, label })); },
-    get(id, path) { return _hintPromise(_rt("spill.get", { id, path }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.get failed"); return r?.value; })); },
-    slice(id, startLine = 1, endLine = 80) { return _hintPromise(_rt("spill.slice", { id, startLine, endLine }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.slice failed"); return r; })); },
+    get(id, path, opts) {
+      const payload = typeof path === "object" && path !== null ? { id, opts: path } : { id, path, ...(opts && typeof opts === "object" ? { opts } : {}) };
+      return _hintPromise(_rt("spill.get", payload).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.get failed"); return _armSpillTrunc(r?.value); }));
+    },
+    slice(id, startLine = 1, endLine, fieldEndLine) { return _hintPromise(_rt("spill.slice", { id, startLine, ...(endLine !== undefined ? { endLine } : {}), ...(fieldEndLine !== undefined ? { fieldEndLine } : {}) }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "spill.slice failed"); return r; })); },
     search(a, b, c) {
       if (typeof b !== "string") {
         return _hintPromise(_rt("frames.search", { pattern: String(a ?? ""), opts: b && typeof b === "object" ? b : {} }).then((r) => { if (r && r.ok === false) throw new Error(r.error || "frames.search failed"); return r; }));
@@ -1691,8 +1756,8 @@ if (SOCK && TOKEN) {
     },
   };
   globalThis.frames = {
-    get(id, path) { return globalThis.spill.get(id, path); },
-    slice(id, startLine = 1, endLine = 80) { return globalThis.spill.slice(id, startLine, endLine); },
+    get(id, path, opts) { return globalThis.spill.get(id, path, opts); },
+    slice(id, startLine = 1, endLine, fieldEndLine) { return globalThis.spill.slice(id, startLine, endLine, fieldEndLine); },
     search(a, b, c) { return globalThis.spill.search(a, b, c); },
     rank(id, rubric, opts) { return globalThis.spill.rank(id, rubric, opts); },
     bundle(a, b, c) { return globalThis.spill.bundle(a, b, c); },
@@ -3676,18 +3741,21 @@ class _EgoTab:
     def goto(self, url, **opts):
         return _ego_fwd_image(_rpc("bridge", "ego.tabGoto", {"tab": self.name, "url": str(url), **opts}))
     def snapshot(self, opts=None, **kwargs):
-        payload = {**(opts if isinstance(opts, dict) else {}), **kwargs, "page": self.name, "preserveDefaultPage": True}
+        payload = {**(opts if isinstance(opts, dict) else {}), **kwargs, "page": self.name}
         res = _rpc("bridge", "ego.snapshot", payload)
         return {**res, "tab": self.name} if isinstance(res, dict) else res
     def act(self, ref_or_opts, action=None, **opts):
         if isinstance(ref_or_opts, dict):
-            payload = {**ref_or_opts, "page": self.name, "preserveDefaultPage": True}
+            payload = {**ref_or_opts, "page": self.name}
         else:
-            payload = {"ref": str(ref_or_opts), "action": action, **opts, "page": self.name, "preserveDefaultPage": True}
+            payload = {"ref": str(ref_or_opts), "action": action, **opts, "page": self.name}
         res = _ego_fwd_image(_rpc("bridge", "ego.act", payload))
         return {**res, "tab": self.name} if isinstance(res, dict) else res
     def eval(self, code, **opts):
-        res = _ego_fwd_image(_rpc("bridge", "ego.run", {"code": str(code), **opts, "page": self.name, "preserveDefaultPage": True}))
+        res = _ego_fwd_image(_rpc("bridge", "ego.tabEval", {"tab": self.name, "code": str(code), **opts}))
+        return {**res, "tab": self.name} if isinstance(res, dict) else res
+    def run(self, code, **opts):
+        res = _ego_fwd_image(_rpc("bridge", "ego.run", {"code": str(code), **opts, "page": self.name}))
         return {**res, "tab": self.name} if isinstance(res, dict) else res
     def audit(self, opts=None, **kwargs):
         payload = {**(opts if isinstance(opts, dict) else {}), **kwargs, "tab": self.name}
@@ -4009,6 +4077,7 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
   const argv = opts.interpreter === "node"
     ? [
         "--no-warnings",
+        "--disable-warning=ExperimentalWarning",
         "--experimental-transform-types",
         ...(opts.clientPath ? ["--import", opts.clientPath] : []),
         opts.scriptPath,

@@ -675,7 +675,16 @@ export class SignalRingBuffer {
     // 6. Track codemode scripts, probes, early-line failures, and 3-gram Jaccard
     if (toolName === "codemode") {
       const code = typeof input.code === "string" ? input.code : "";
-      const usedPatchOrId = Boolean(input.id) || CODEMODE_PATCH_RE.test(code);
+      const det = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
+      const usedPatchSym = Symbol.for("pi.agent.codemode.usedPatchDirective.v1");
+      const patchMetaSym = Symbol.for("pi.agent.codemode.patchMeta.v1");
+      const usedPatchOrId =
+        Boolean(input.id)
+        || Boolean((input as any)[usedPatchSym])
+        || Boolean((input as any)[patchMetaSym])
+        || det?.patched === true
+        || det?.usedPatchDirective === true
+        || CODEMODE_PATCH_RE.test(code);
       const codeLines = code ? code.split(/\r?\n/).length : 0;
       const cellMatch = /\b(cm-\d+)\b/.exec(text);
       if (!usedPatchOrId && codeLines > 0) {
@@ -707,19 +716,22 @@ export class SignalRingBuffer {
       this.lastToolTargetHash = shortHash(code.slice(0, 512));
 
       if (codeLines >= 20) {
-        const grams = extractNormalized3Grams(code);
-        let bestJ = 0;
-        let bestId = "";
-        for (const prev of this.recentScripts) {
-          const j = compute3GramJaccard(grams, prev.grams);
-          if (j > bestJ) {
-            bestJ = j;
-            bestId = prev.cellId;
+        if (usedPatchOrId) {
+          this.lastScriptMaxJaccard = 0;
+          this.lastScriptMatchedCell = "";
+        } else {
+          const grams = extractNormalized3Grams(code);
+          let bestJ = 0;
+          let bestId = "";
+          for (const prev of this.recentScripts) {
+            const j = compute3GramJaccard(grams, prev.grams);
+            if (j > bestJ) {
+              bestJ = j;
+              bestId = prev.cellId;
+            }
           }
-        }
-        this.lastScriptMaxJaccard = Number(bestJ.toFixed(4));
-        this.lastScriptMatchedCell = bestId;
-        if (!usedPatchOrId) {
+          this.lastScriptMaxJaccard = Number(bestJ.toFixed(4));
+          this.lastScriptMatchedCell = bestId;
           this.recentScripts.push({
             cellId,
             toolName: "codemode",
@@ -759,7 +771,14 @@ export class SignalRingBuffer {
     // 7. Track bash scripts, 3-gram Jaccard, and runtime probes
     if (toolName === "bash") {
       const cmd = typeof input.command === "string" ? input.command : "";
-      const usedPatchOrId = Boolean(input.id) || BASH_PATCH_RE.test(cmd);
+      const det = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
+      const usedPatchSym = Symbol.for("pi.agent.codemode.usedPatchDirective.v1");
+      const usedPatchOrId =
+        Boolean(input.id)
+        || Boolean((input as any)[usedPatchSym])
+        || det?.patched === true
+        || det?.usedPatchDirective === true
+        || BASH_PATCH_RE.test(cmd);
       const cmdLines = cmd ? cmd.split(/\r?\n/).length : 0;
       const shMatch = /\b(sh-\d+)\b/.exec(text);
       if (!usedPatchOrId && cmdLines >= 5) {
@@ -786,19 +805,22 @@ export class SignalRingBuffer {
       this.lastToolTargetHash = shortHash(cmd.slice(0, 512));
 
       if (cmdLines >= 20) {
-        const grams = extractNormalized3Grams(cmd);
-        let bestJ = 0;
-        let bestId = "";
-        for (const prev of this.recentScripts) {
-          const j = compute3GramJaccard(grams, prev.grams);
-          if (j > bestJ) {
-            bestJ = j;
-            bestId = prev.cellId;
+        if (usedPatchOrId) {
+          this.lastScriptMaxJaccard = 0;
+          this.lastScriptMatchedCell = "";
+        } else {
+          const grams = extractNormalized3Grams(cmd);
+          let bestJ = 0;
+          let bestId = "";
+          for (const prev of this.recentScripts) {
+            const j = compute3GramJaccard(grams, prev.grams);
+            if (j > bestJ) {
+              bestJ = j;
+              bestId = prev.cellId;
+            }
           }
-        }
-        this.lastScriptMaxJaccard = Number(bestJ.toFixed(4));
-        this.lastScriptMatchedCell = bestId;
-        if (!usedPatchOrId) {
+          this.lastScriptMaxJaccard = Number(bestJ.toFixed(4));
+          this.lastScriptMatchedCell = bestId;
           this.recentScripts.push({
             cellId,
             toolName: "bash",

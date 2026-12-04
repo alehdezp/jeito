@@ -33,6 +33,7 @@ import {
   runEgoSnapshot,
   runEgoTabAudit,
   runEgoTabGoto,
+  runEgoTabEval,
   runEgoVisualDiff,
   runEgoXray,
 } from "./codemode-ego.ts";
@@ -297,20 +298,33 @@ async function executeProbeTestEnhanced(
 ): Promise<any> {
   const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd);
   const code = String(args?.code ?? "");
+  const testPath = typeof args?.path === "string" && args.path.trim() ? args.path.trim() : undefined;
   const near = typeof args?.near === "string" ? args.near : undefined;
+  const project = typeof args?.project === "string" && args.project.trim() ? args.project.trim() : undefined;
   const payload = {
     id: typeof args?.id === "string" ? args.id : undefined,
     code,
+    ...(testPath ? { path: testPath } : {}),
     near,
     baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
     runner: typeof args?.runner === "string" ? args.runner : undefined,
+    ...(project ? { project } : {}),
     command: typeof args?.command === "string" ? args.command : undefined,
     timeoutMs: typeof args?.timeoutMs === "number" ? args.timeoutMs : undefined,
     nodeLoaderUrl: RESILIENT_REGISTER_URL,
     cwd: safeCwd,
   };
   const worldHandler = bridge.get("world.probeTest");
-  let res: any = typeof worldHandler === "function"
+  const hasCompoundNear = Boolean(near && /\.(?:browser|integration|e2e|unit|component|node|dom|ssr|api|contract|smoke|perf)\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(near));
+  const isPythonProbe = Boolean(
+    (testPath && testPath.endsWith(".py"))
+    || (near && near.endsWith(".py"))
+    || args?.runner === "unittest"
+    || args?.runner === "pytest"
+    || /^\s*(?:import\s+(?:pytest|unittest)|from\s+(?:pytest|unittest)\b|def\s+test_|class\s+Test\w*\s*\()/m.test(code),
+  );
+  const preferLocalProbeRunner = Boolean(testPath || hasCompoundNear || project || isPythonProbe);
+  let res: any = (!preferLocalProbeRunner && typeof worldHandler === "function")
     ? await worldHandler(payload, ctx, signal)
     : await runProbeTest(payload as any, signal);
 
@@ -830,6 +844,7 @@ export {
 export const CODEMODE_BRIDGE_KEY = Symbol.for("pi.agent.jeito.codemodeBridge.v1");
 export const CODEMODE_LIB_STORE_KEY = Symbol.for("pi.agent.jeito.codemodeLibStore.v1");
 export const EFFECTIVE_DESCRIPTION_KEY = Symbol.for("pi.agent.tooltap.effectiveDescription.v1");
+export const USED_PATCH_DIRECTIVE_SYM = Symbol.for("pi.agent.codemode.usedPatchDirective.v1");
 export const GIT_QUERY_TIMEOUT_MS = 20_000;
 export type CodemodeBridgeHandler = (args: any, ctx: any, signal?: AbortSignal) => Promise<any>;
 
@@ -1000,7 +1015,13 @@ export function registerShellBridgeOps(options: {
   bridge.set("spill.get", async (args, ctx) => {
     const store = storeFor(ctx);
     try {
-      return store.get(String(args?.id ?? ""), args?.path);
+      const opts = args?.opts && typeof args.opts === "object"
+        ? args.opts
+        : {
+            ...(args?.raw === true ? { raw: true } : {}),
+            ...(typeof args?.maxBytes === "number" ? { maxBytes: args.maxBytes } : {}),
+          };
+      return store.get(String(args?.id ?? ""), args?.path, opts);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -1008,7 +1029,7 @@ export function registerShellBridgeOps(options: {
   bridge.set("spill.slice", async (args, ctx) => {
     const store = storeFor(ctx);
     try {
-      return await store.slice(String(args?.id ?? ""), args?.startLine, args?.endLine);
+      return await store.slice(String(args?.id ?? ""), args?.startLine, args?.endLine, args?.fieldEndLine);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -1803,7 +1824,10 @@ export function registerShellBridgeOps(options: {
       if (isSecretWorkspacePath(target) || isForbiddenSecretDir(target)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
       }
-      if (!isWithinAllowedStatRoot(target, allowedRoots)) {
+      const isWorkspaceNodeModules =
+        isWithinAllowedStatRoot(candidate, [cwdRoot])
+        && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
+      if (!isWithinAllowedStatRoot(target, allowedRoots) && !isWorkspaceNodeModules) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat symlink target outside allowed roots: ${origPath}` };
       }
       try {
@@ -1821,6 +1845,62 @@ export function registerShellBridgeOps(options: {
       }
     });
     return { ok: true, results };
+  });
+
+  bridge.set("fs.writeJsonAtomic", async (args, ctx, signal) => {
+    try {
+      const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
+      if (!rawPath) return { ok: false, error: "fs.updateJson requires a non-empty file path" };
+      const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
+      const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd);
+      const destAbs = checked.absPath;
+      const relPath = checked.relPath;
+      if (typeof args?.text !== "string") {
+        return { ok: false, error: "fs.writeJsonAtomic requires serialized JSON text" };
+      }
+      const finalText = args.text;
+      // Verify output is valid JSON before touching disk
+      JSON.parse(finalText);
+      mkdirSync(dirname(destAbs), { recursive: true });
+      const tmpPath = `${destAbs}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        writeFileSync(tmpPath, finalText, { encoding: "utf8" });
+        renameSync(tmpPath, destAbs);
+      } catch (err) {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+        throw err;
+      }
+      // Compute SnapshotStore-compatible normalized SHA-256 8-hex hash & seed SnapshotStore
+      const withoutBom = finalText.charCodeAt(0) === 0xfeff ? finalText.slice(1) : finalText;
+      const normalizedForHash = withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[ \t\r]+(?=\n|$)/g, "");
+      let hash = createHash("sha256").update(normalizedForHash).digest("hex").slice(0, 8).toUpperCase();
+      if (typeof ctx?.executeTool === "function") {
+        try {
+          const readRes = await ctx.executeTool("read", { path: `${relPath}:1..5` }, { signal, insideCodemode: true });
+          const inner = readRes && typeof readRes === "object" && "result" in readRes ? readRes.result : readRes;
+          const scHash = inner?.structuredContent?.hash ?? inner?.details?.hash;
+          if (typeof scHash === "string" && /^[0-9A-Fa-f]{6,16}$/.test(scHash)) {
+            hash = scHash.toUpperCase();
+          } else if (Array.isArray(inner?.content)) {
+            const txt = inner.content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("\n");
+            const m = /^\[[^\n#\]]+#([0-9A-Fa-f]{6,16})\]/m.exec(txt);
+            if (m?.[1]) hash = m[1].toUpperCase();
+          }
+        } catch {}
+      }
+      const updatedKeys = Array.isArray(args?.updatedKeys)
+        ? args.updatedKeys.map((k: unknown) => String(k))
+        : [];
+      return {
+        ok: true,
+        path: relPath,
+        hash,
+        bytes: Buffer.byteLength(finalText, "utf8"),
+        updatedKeys,
+      };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   });
 
   // Restore last structuredContent for tools.<name> if an external tool_result hook (e.g. billion-context guardrail) stripped structuredContent.
@@ -2538,19 +2618,22 @@ export function registerShellBridgeOps(options: {
       const probeId = normalizeProbeDraftId(args?.id);
       const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
       const code = String(args?.code ?? "");
-      saveProbeDraft(kvFor(ctx), storeFor(ctx), {
-        id: probeId,
-        code,
-        near: typeof args?.near === "string" ? args.near : undefined,
-        baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
-        runner: typeof args?.runner === "string" ? (args.runner as any) : undefined,
-        cwd: safeCwd,
-      });
+      const hasExistingPath = typeof args?.path === "string" && args.path.trim().length > 0;
+      if (code.trim() || !hasExistingPath) {
+        saveProbeDraft(kvFor(ctx), storeFor(ctx), {
+          id: probeId,
+          code,
+          near: typeof args?.near === "string" ? args.near : undefined,
+          baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
+          runner: typeof args?.runner === "string" ? (args.runner as any) : undefined,
+          cwd: safeCwd,
+        });
+      }
       const res = await executeProbeTestEnhanced(bridge, args, ctx, signal);
       const graduateHint = formatProbeGraduateHint(probeId);
       const out: any = res && typeof res === "object"
-        ? { ...res, probeId, graduateHint }
-        : { ok: Boolean(res), probeId, graduateHint };
+        ? { ...res, probeId, ...(hasExistingPath ? {} : { graduateHint }) }
+        : { ok: Boolean(res), probeId, ...(hasExistingPath ? {} : { graduateHint }) };
       if (typeof args?.promoteTo === "string" && args.promoteTo.trim() && out.ok === true) {
         const promoted = await promoteProbeDraft(kvFor(ctx), storeFor(ctx), probeId, args.promoteTo.trim(), {
           overwrite: args?.overwrite !== false,
@@ -2560,7 +2643,7 @@ export function registerShellBridgeOps(options: {
         });
         out.promoted = promoted;
       }
-      if (out.ok === true && !out.promoted) {
+      if (out.ok === true && !out.promoted && !hasExistingPath) {
         const promoteReminder = `-> probe.promote(${JSON.stringify(probeId)}, "<dest>")`;
         if (typeof out.text === "string" && out.text.trim()) {
           if (!out.text.includes("probe.promote(")) out.text = `${out.text}\n${promoteReminder}`;
@@ -2698,6 +2781,9 @@ export function registerShellBridgeOps(options: {
   );
   bridge.set("ego.tabAudit", async (args, ctx, signal) =>
     runEgoTabAudit(String(args?.tab ?? args?.page ?? "main"), { ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
+  );
+  bridge.set("ego.tabEval", async (args, ctx, signal) =>
+    runEgoTabEval(String(args?.tab ?? args?.page ?? "main"), String(args?.code ?? ""), { ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
   );
   bridge.set("ego.xray", async (args, ctx, signal) =>
     runEgoXray({ ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
@@ -2927,7 +3013,8 @@ export const CODEMODE_PRELUDE =
   `statBatch(paths){return _hp((async()=>{const list=(Array.isArray(paths)?paths:[paths]).map(String);if(_getTool("__jeito_rt")){try{const br=await _fsRt("fs.statBatch",{paths:list});if(br&&br.ok!==false&&Array.isArray(br.results))return br.results;}catch{}}return await Promise.all(list.map(async p=>{try{return{path:p,...(await _fs.stat(p))};}catch(e){return{path:p,exists:false,isFile:false,isDir:false,size:0,mtimeMs:0,refused:true,error:e?.message||String(e)};}}));})());},` +
   `list(p="."){return _hp((async()=>{const _ls=_getTool("ls");const r=_ls?await _ls({path:p}):await _fsRt("nav.ls",{path:p});return r?.entries??[];})());},` +
   `readLines(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readLines",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readLines failed");return r;}));},` +
-  `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));}` +
+  `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));},` +
+  `updateJson(p,mutatorFn){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.read",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const rawText=typeof rr==="string"?rr:String(rr?.text??"");const doc=JSON.parse(rawText);const beforeSnap=JSON.stringify(doc);const beforeKeys=doc&&typeof doc==="object"&&!Array.isArray(doc)?Object.fromEntries(Object.keys(doc).map(k=>[k,JSON.stringify(doc[k])])):null;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const eol=rawText.includes("\\r\\n")?"\\r\\n":"\\n";const hasNl=rawText.endsWith("\\n");let indent=undefined;if(rawText.includes("\\n")){indent=2;for(const line of rawText.split(/\\r?\\n/).slice(1,40)){const m=/^([ \\t]+)\\S/.exec(line);if(m){indent=m[1].startsWith("\\t")?"\\t":Math.min(8,m[1].length);break;}}}let ser=JSON.stringify(nextDoc,null,indent);if(ser===undefined)throw new Error("fs.updateJson mutator produced undefined");if(eol==="\\r\\n")ser=ser.replace(/\\n/g,"\\r\\n");if(hasNl)ser+=eol;const updatedKeys=[];if(beforeKeys&&nextDoc&&typeof nextDoc==="object"&&!Array.isArray(nextDoc)){for(const k of new Set([...Object.keys(beforeKeys),...Object.keys(nextDoc)])){if(beforeKeys[k]!==JSON.stringify(nextDoc[k]))updatedKeys.push(k);}}else if(JSON.stringify(nextDoc)!==beforeSnap){updatedKeys.push("$root");}const wr=await _fsRt("fs.writeJsonAtomic",{path:s,text:ser,updatedKeys});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());}` +
   `};globalThis.fs=_fs;}` +
   // s1.* (resilient: catches 402 / Insufficient credits / missing classifier and falls back to __jeito_rt("s1.localFallback") / local BM25)
   `if(!globalThis.s1){` +
@@ -2967,10 +3054,11 @@ export const CODEMODE_PRELUDE =
   `const _hp=globalThis.__jeito_hp||(x=>x);` +
   `const _ae=globalThis.__jeito_ae||(x=>x);` +
   `if(!globalThis.spill){` +
+  `const _armSpillTrunc=(v)=>{if(v&&typeof v==="object"&&v.__jeitoSpillTruncated===true){try{Object.defineProperty(v,Symbol.toPrimitive,{value(){const fp=v.field?"'"+v.field+"'":"'"+String(v.id||"ev")+"'";const kw=v.isString?"string":"value";const sz=Math.round(Number(v.totalBytes||0)/1024)+"KB";const sa=v.field&&v.isString?", '"+v.field+"'":"";throw new Error("Spilled "+kw+" "+fp+" is "+sz+" — use spill.slice('"+String(v.id||"")+"'"+sa+", 1, 80) or spill.search('"+String(v.id||"")+"', pat) instead of String(spill.get(...))");},enumerable:false,configurable:true});}catch{}}return v;};` +
   `globalThis.spill={` +
   `put(value,label){return _hp(_rt("spill.put",{value,label}));},` +
-  `get(id,path){return _hp(_rt("spill.get",{id,path}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.get failed");return r?.value;}));},` +
-  `slice(id,startLine=1,endLine=80){return _hp(_rt("spill.slice",{id,startLine,endLine}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.slice failed");return r;}));},` +
+  `get(id,path,opts){const p=typeof path==="object"&&path!==null?{id,opts:path}:{id,path,...(opts&&typeof opts==="object"?{opts}:{})};return _hp(_rt("spill.get",p).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.get failed");return _armSpillTrunc(r?.value);}));},` +
+  `slice(id,startLine=1,endLine,fieldEndLine){return _hp(_rt("spill.slice",{id,startLine,...(endLine!==undefined?{endLine}:{}),...(fieldEndLine!==undefined?{fieldEndLine}:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.slice failed");return r;}));},` +
   `search(a,b,c){if(typeof b!=="string"){return _hp(_rt("frames.search",{pattern:String(a??""),opts:b&&typeof b==="object"?b:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.search failed");return r;}));}return _hp(_rt("spill.search",{id:a,pattern:b,opts:c}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.search failed");return r;}));},` +
   `rank(id,rubric,opts){return _hp((async()=>{if(!globalThis.s1)throw new Error("spill.rank requires s1/models");const r=await _rt("spill.rank",{id,rubric,opts});if(r&&r.ok===false)throw new Error(r.error||"spill.rank failed");const items=Array.from(r?.items??[]);if(!items.length)return[];const ranked=await globalThis.s1.rank(items.map(it=>it.label+"\\n"+it.text),rubric,opts);return ranked.map(x=>({label:items[x.index].label,item:items[x.index].value??items[x.index].text,score:x.score,index:x.index}));})());},` +
   `bundle(a,b,c){return _hp((async()=>{const p=Array.isArray(a)?{handles:a,opts:b&&typeof b==="object"?b:{}}:{header:String(a??""),handles:Array.isArray(b)?b:[],opts:c&&typeof c==="object"?c:{}};const r=await _rt("spill.bundle",p);if(r&&r.ok===false)throw new Error(r.error||"spill.bundle failed");return typeof r?.text==="string"?r.text:r;})());},` +
@@ -2978,7 +3066,7 @@ export const CODEMODE_PRELUDE =
   `list(){return _hp(_rt("spill.list",{}));},` +
   `pipe(selector,destPath,opts={}){return _hp(_rt("frames.pipe",{selector,destPath:String(destPath??""),...(opts&&typeof opts==="object"?opts:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"spill.pipe failed");return r;}));}` +
   `};}` +
-  `if(!globalThis.frames){globalThis.frames={get(id,path){return globalThis.spill.get(id,path);},slice(id,startLine=1,endLine=80){return globalThis.spill.slice(id,startLine,endLine);},search(a,b,c){return globalThis.spill.search(a,b,c);},rank(id,rubric,opts){return globalThis.spill.rank(id,rubric,opts);},bundle(a,b,c){return globalThis.spill.bundle(a,b,c);},diff(a,b,opts){return globalThis.spill.diff(a,b,opts);},list(){return globalThis.spill.list();},pipe(selector,destPath,opts={}){return globalThis.spill.pipe(selector,destPath,opts);},pin(summary,opts={}){return _hp(_rt("frames.pin",{summary:String(summary??""),opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.pin failed");return r;}));},pins(opts={}){return _hp(_rt("frames.pins",{opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.pins failed");return r;}));},last(toolName,path){return _hp(_rt("frames.last",{...(toolName!==undefined&&toolName!==null&&String(toolName).trim()?{tool:String(toolName).trim()}:{}),...(path!==undefined?{path}:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.last failed");return r?.value;}));}};}` +
+  `if(!globalThis.frames){globalThis.frames={get(id,path,opts){return globalThis.spill.get(id,path,opts);},slice(id,startLine=1,endLine,fieldEndLine){return globalThis.spill.slice(id,startLine,endLine,fieldEndLine);},search(a,b,c){return globalThis.spill.search(a,b,c);},rank(id,rubric,opts){return globalThis.spill.rank(id,rubric,opts);},bundle(a,b,c){return globalThis.spill.bundle(a,b,c);},diff(a,b,opts){return globalThis.spill.diff(a,b,opts);},list(){return globalThis.spill.list();},pipe(selector,destPath,opts={}){return globalThis.spill.pipe(selector,destPath,opts);},pin(summary,opts={}){return _hp(_rt("frames.pin",{summary:String(summary??""),opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.pin failed");return r;}));},pins(opts={}){return _hp(_rt("frames.pins",{opts:opts&&typeof opts==="object"?opts:{}}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.pins failed");return r;}));},last(toolName,path){return _hp(_rt("frames.last",{...(toolName!==undefined&&toolName!==null&&String(toolName).trim()?{tool:String(toolName).trim()}:{}),...(path!==undefined?{path}:{})}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"frames.last failed");return r?.value;}));}};}` +
   `if(!globalThis.lib){` +
   `const _lc=new Map();` +
   `const _compile=(src)=>{if(typeof src!=="string"||!src.trim())throw new Error("Invalid lib lens source");const fn=new Function("tools","read","grep","find","ls","refs","diff","sh","batch","docs_search","graph","git","gh","docs","code","verify","s1","spill","fs","lib","tx","web","models","store","load","pack","all","data","return ("+src+")")(tools,globalThis.read,globalThis.grep,globalThis.find,globalThis.ls,globalThis.refs,globalThis.diff,globalThis.sh,globalThis.batch,globalThis.docs_search,globalThis.graph,globalThis.git,globalThis.gh,globalThis.docs,globalThis.code,globalThis.verify,globalThis.s1,globalThis.spill,globalThis.fs,globalThis.lib,globalThis.tx,globalThis.web,typeof models!=="undefined"?models:undefined,globalThis.store,globalThis.load,globalThis.pack,globalThis.all,globalThis.data);if(typeof fn!=="function")throw new Error("Invalid lib lens source: must evaluate to a function");return fn;};` +
@@ -3051,7 +3139,7 @@ export const CODEMODE_PRELUDE =
   `const _pipe=(p)=>p instanceof _Pipe?p:new _Pipe(p);` +
   `const _wrapReadArr=(arr)=>{const a=(k,v)=>{try{Object.defineProperty(arr,k,{value:v,enumerable:false,configurable:true,writable:true});}catch{}};a("files",arr);a("ok",arr.every(f=>f?.ok!==false&&f?.status!=="error"));a("complete",arr.every(f=>f?.complete!==false));return arr;};` +
   `globalThis.read??=(target,opts)=>{if(Array.isArray(target))return _pipe(_pMap(target,p=>typeof p==="string"?tools.read({path:p,...(opts&&typeof opts==="object"?opts:{})}):tools.read({...p,...(opts&&typeof opts==="object"?opts:{})}),8).then(_wrapReadArr));if(target&&typeof target==="object")return _pipe(tools.read(opts&&typeof opts==="object"?{...target,...opts}:target));return _pipe(tools.read({path:String(target??""),...(opts&&typeof opts==="object"?opts:{})}));};` +
-  `globalThis.grep??=(pat,pathsOrOpts,extra)=>{let payload;if(pat instanceof RegExp){payload={pattern:pat.source,syntax:"regex",...(pat.flags.includes("i")?{case:"insensitive"}:{})};}else if(pat&&typeof pat==="object"){payload={...pat};}else{payload={pattern:String(pat??"")};}if(typeof pathsOrOpts==="string"||Array.isArray(pathsOrOpts))payload.paths=pathsOrOpts;else if(pathsOrOpts&&typeof pathsOrOpts==="object")Object.assign(payload,pathsOrOpts);if(extra&&typeof extra==="object")Object.assign(payload,extra);return _pipe(Promise.resolve().then(()=>tools.grep(payload)).then(r=>{const isRanked=r?.mode==="ranked"||((!Array.isArray(r?.matches)||r.matches.length===0)&&Array.isArray(r?.targets));const arr=isRanked?(Array.isArray(r?.targets)?[...r.targets]:[]):(Array.isArray(r?.matches)?[...r.matches]:[]);const attach=(k,val)=>{try{Object.defineProperty(arr,k,{value:val,enumerable:false,configurable:true,writable:true});}catch{}};attach("matches",isRanked?(Array.isArray(r?.matches)?[...r.matches]:[]):arr);attach("targets",isRanked?arr:(Array.isArray(r?.targets)?[...r.targets]:undefined));attach("mode",r?.mode??(isRanked?"ranked":"matches"));attach("totalMatches",r?.totalMatches??(Array.isArray(r?.matches)?r.matches.length:arr.length));attach("complete",r?.complete??true);attach("textFilesComplete",r?.textFilesComplete??(r?.complete??true));if(r&&typeof r==="object"){for(const k of["ok","status","syntax","connections","groups","conceptLeads","hubs","cursor","partialReason","skipped","text","error"])if(k in r)attach(k,r[k]);}if(isRanked){attach("toJSON",()=>{const out={...(r&&typeof r==="object"?r:{}),mode:r?.mode??"ranked",targets:Array.from(arr),complete:r?.complete??true};return out;});}return arr;}));};` +
+  `if(_getTool("grep")){globalThis.grep??=(pat,pathsOrOpts,extra)=>{let payload;if(pat instanceof RegExp){payload={pattern:pat.source,syntax:"regex",...(pat.flags.includes("i")?{case:"insensitive"}:{})};}else if(pat&&typeof pat==="object"){payload={...pat};}else{payload={pattern:String(pat??"")};}if(typeof pathsOrOpts==="string"||Array.isArray(pathsOrOpts))payload.paths=pathsOrOpts;else if(pathsOrOpts&&typeof pathsOrOpts==="object")Object.assign(payload,pathsOrOpts);if(extra&&typeof extra==="object")Object.assign(payload,extra);return _pipe(Promise.resolve().then(()=>tools.grep(payload)).then(r=>{const isRanked=r?.mode==="ranked"||((!Array.isArray(r?.matches)||r.matches.length===0)&&Array.isArray(r?.targets));const arr=isRanked?(Array.isArray(r?.targets)?[...r.targets]:[]):(Array.isArray(r?.matches)?[...r.matches]:[]);const attach=(k,val)=>{try{Object.defineProperty(arr,k,{value:val,enumerable:false,configurable:true,writable:true});}catch{}};attach("matches",isRanked?(Array.isArray(r?.matches)?[...r.matches]:[]):arr);attach("targets",isRanked?arr:(Array.isArray(r?.targets)?[...r.targets]:undefined));attach("mode",r?.mode??(isRanked?"ranked":"matches"));attach("totalMatches",r?.totalMatches??(Array.isArray(r?.matches)?r.matches.length:arr.length));attach("complete",r?.complete??true);attach("textFilesComplete",r?.textFilesComplete??(r?.complete??true));if(r&&typeof r==="object"){for(const k of["ok","status","syntax","connections","groups","conceptLeads","hubs","cursor","partialReason","skipped","text","error"])if(k in r)attach(k,r[k]);}if(isRanked){attach("toJSON",()=>{const out={...(r&&typeof r==="object"?r:{}),mode:r?.mode??"ranked",targets:Array.from(arr),complete:r?.complete??true};return out;});}return arr;}));};}` +
   `globalThis.find??=(pat,scopeOrOpts)=>{const _fn=_getTool("find");const _call=(a)=>(_fn?_fn(a):_rt("nav.find",a)).then(_ae);if(pat&&typeof pat==="object"&&!Array.isArray(pat))return _pipe(_call(pat));const opt=typeof scopeOrOpts==="string"?{scope:scopeOrOpts}:(scopeOrOpts&&typeof scopeOrOpts==="object"?scopeOrOpts:{});return _pipe(_call(Array.isArray(pat)?{patterns:pat,...opt}:{pattern:String(pat??""),...opt}));};` +
   `globalThis.ls??=(p,opts)=>{const _fn=_getTool("ls");const _call=(a)=>(_fn?_fn(a):_rt("nav.ls",a)).then(_ae);return _pipe(p&&typeof p==="object"?_call(p):_call({...(p!==undefined?{path:String(p)}:{}),...(opts&&typeof opts==="object"?opts:{})}));};` +
   `globalThis.refs??=(t,opts)=>{const _fn=_getTool("refs");const _call=(a)=>_fn?_fn(a):_rt("nav.refs",a);return _pipe(t&&typeof t==="object"?_call(t):_call({target:String(t??""),...(opts&&typeof opts==="object"?opts:{})}));};` +
@@ -3935,8 +4023,12 @@ function attachCellMetadata(
     result.details.cellId = cellId;
     result.details.frameId = frameId;
     if (cellHash) result.details.cellHash = cellHash;
+    if (wasPatched) {
+      result.details.patched = true;
+      result.details.usedPatchDirective = true;
+    }
   } else {
-    result.details = { cellId, frameId, ...(cellHash ? { cellHash } : {}) };
+    result.details = { cellId, frameId, ...(cellHash ? { cellHash } : {}), ...(wasPatched ? { patched: true, usedPatchDirective: true } : {}) };
   }
   if (evidenceStore && Array.isArray(result.content)) {
     try {
@@ -4537,8 +4629,22 @@ function enrichThrownCodemodeFailure(
   return new Error(`${adjustedMessage}${hintPrefix}\n\n${buildFailureFooter(cellId, executedCode, adjustedMessage)}`, { cause: error });
 }
 
-function formatCodemodeDescription(nativeDescription: string): string {
-  const header = buildCodemodeHeader();
+const CODEMODE_TOP_LEVEL_TOOL_GLOBALS = [
+  "read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate", "jobs",
+] as const;
+
+function formatCodemodeDescription(nativeDescription: string, excludedTools?: readonly string[]): string {
+  let header = buildCodemodeHeader();
+  const excludedList = Array.isArray(excludedTools) ? [...new Set(excludedTools.map(String).filter(Boolean))] : [];
+  if (excludedList.length > 0) {
+    for (const ex of excludedList) {
+      const escaped = ex.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      header = header
+        .replace(new RegExp("`" + escaped + "`,\\s*", "g"), "")
+        .replace(new RegExp(",\\s*`" + escaped + "`", "g"), "");
+    }
+    header = `${header} (Excluded by policy in this session: ${excludedList.join(", ")}.)`;
+  }
   const textbook = buildCodemodeTextbook();
   const base = PI_MISLEADING_HEADER_RE.test(nativeDescription)
     ? nativeDescription.replace(PI_MISLEADING_HEADER_RE, header)
@@ -4546,9 +4652,9 @@ function formatCodemodeDescription(nativeDescription: string): string {
   return `${base}\n\n${textbook}\n\n${continuationInstructions}`;
 }
 
-const PRELUDE_TOOL_RE = /\b(?:fs\.(?:read|readText|readJson|readLines|readJsonl|exists|stat|statBatch|list)|survey\.(?:code|corpus)|spill\.|frames\.|lib\.|code\.|docs\.|verify\.|graph\.|git\.|gh\.|tx\.|web\.|sh\.|ego\.|visual\.|sessions\.|s1\.|delta\.|intent\.)\b|(?<![.$\w])(?:read|grep|find|ls|refs|diff|sh|batch|probe|docs_search|edit|write|lsp_validate|jobs)\s*(?:\(|\.)|(?<![.$\w])\$last\b/;
+const PRELUDE_TOOL_RE = /\b(?:fs\.(?:read|readText|readJson|readLines|readJsonl|exists|stat|statBatch|list|updateJson)|survey\.(?:code|corpus)|spill\.|frames\.|lib\.|code\.|docs\.|verify\.|graph\.|git\.|gh\.|tx\.|web\.|sh\.|ego\.|visual\.|sessions\.|s1\.|delta\.|intent\.)\b|(?<![.$\w])(?:read|grep|find|ls|refs|diff|sh|batch|probe|docs_search|edit|write|lsp_validate|jobs)\s*(?:\(|\.)|(?<![.$\w])\$last\b/;
 const BRIDGE_NS_RE = /\b(?:spill|frames|lib|code|docs|verify|graph|git|gh|ego|visual|sessions|s1|delta|intent)\s*\.|(?<![.$\w])probe\s*(?:\(|\.)/;
-const FS_BRIDGE_RE = /\bfs\.(?:readLines|readJsonl|list|exists|stat|statBatch)\b/;
+const FS_BRIDGE_RE = /\bfs\.(?:readLines|readJsonl|list|exists|stat|statBatch|updateJson)\b/;
 const NAV_FALLBACK_VERB_RE = /(?<![.$\w])(?:find|ls|refs|docs_search|lsp_validate|jobs)\s*\(/;
 const TX_NS_RE = /\btx\s*\./;
 const STORE_GLOBAL_RE = /(?<![.$\w])(?:store|load)\s*\(|(?<![.$\w])\$last\b/;
@@ -4575,6 +4681,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   sessionKey?: string;
   capabilityLedger?: CapabilityLedger;
   getRegisteredTools?: () => unknown;
+  getActiveTools?: () => unknown;
   defaultInterpreter?: CodemodeInterpreter;
   getReplClient?: (ctx?: any) => V8ReplClient;
 } = {}): any {
@@ -4588,6 +4695,39 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   let lastCellStore: CodemodeCellStore | undefined;
   let ownReplClient: V8ReplClient | undefined;
   const announcedWsLibsCwds = new Set<string>();
+  let lastExcludedFromLoadout: string[] = [];
+  const extractToolNameList = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      const name = typeof item === "string" ? item.trim() : (item && typeof item === "object" && typeof (item as any).name === "string" ? String((item as any).name).trim() : "");
+      if (name) out.push(name);
+    }
+    return out;
+  };
+  const resolveExcludedTools = (ctx?: any, loadoutCallable?: unknown): string[] => {
+    const explicit = extractToolNameList(ctx?.excludedTools);
+    const registered = extractToolNameList(options.getRegisteredTools?.());
+    const active = extractToolNameList(options.getActiveTools?.());
+    const callable = extractToolNameList(loadoutCallable);
+    const excluded = new Set<string>(explicit);
+    const topSet = new Set<string>(CODEMODE_TOP_LEVEL_TOOL_GLOBALS);
+    if (callable.length > 0) {
+      const callSet = new Set(callable);
+      const universe = registered.length > 0 ? registered : [...CODEMODE_TOP_LEVEL_TOOL_GLOBALS];
+      for (const name of universe) {
+        if (topSet.has(name) && !callSet.has(name)) excluded.add(name);
+      }
+    } else if (active.length > 0 && registered.length > 0) {
+      const activeSet = new Set(active);
+      for (const name of registered) {
+        if (topSet.has(name) && !activeSet.has(name)) excluded.add(name);
+      }
+    } else if (lastExcludedFromLoadout.length > 0) {
+      for (const name of lastExcludedFromLoadout) excluded.add(name);
+    }
+    return [...excluded];
+  };
   registerUserLibDispatcher(() => getSharedLibStore());
   const activeQuickJsRuns = new Map<string, { cellId: string; sharedStore: CodemodeSharedStore; hasCaptured: boolean; flushedNbVars?: Record<string, unknown> }>();
   let latestQuickJsRun: { cellId: string; sharedStore: CodemodeSharedStore; hasCaptured: boolean; flushedNbVars?: Record<string, unknown> } | undefined;
@@ -4708,6 +4848,11 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     parameters,
     prepareArguments(args: any) {
       if (!args || typeof args !== "object") return native.prepareArguments ? native.prepareArguments(args) : args;
+      if (typeof args.code === "string" && codemodePatchCellId(args.code) !== null) {
+        try {
+          Object.defineProperty(args, USED_PATCH_DIRECTIVE_SYM, { value: true, enumerable: false, configurable: true });
+        } catch {}
+      }
       const cellStore = resolveCellStore();
       const { background, interpreter, inheritedInterpreter, data, id: cellIdArg, action, cwd, inheritedCwd, resume, timeoutMs, nativeParams: nativeArgs, wasPatched, patchTargetId } = prepareShellSource(args, session, cellStore);
       const hasCode = typeof nativeArgs.code === "string";
@@ -4738,6 +4883,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
       if (wasPatched) {
+        try {
+          Object.defineProperty(out, USED_PATCH_DIRECTIVE_SYM, { value: true, enumerable: false, configurable: true });
+        } catch {}
         recordCarriedPatchMeta(out, {
           patchTargetId,
           inheritedInterpreter,
@@ -4763,7 +4911,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             : override;
         }
       }
-      descriptions[native.name] = formatCodemodeDescription(descriptions[native.name] ?? native.description);
+      const excludedNow = resolveExcludedTools(undefined, loadout?.callable);
+      lastExcludedFromLoadout = excludedNow;
+      descriptions[native.name] = formatCodemodeDescription(descriptions[native.name] ?? native.description, excludedNow);
       return { ...changes, descriptions };
     },
     async execute(id: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
@@ -5104,6 +5254,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         bridge.set("ego.tabAudit", async (args, callCtx, callSignal) =>
           runEgoTabAudit(String(args?.tab ?? args?.page ?? "main"), { ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),
         );
+        bridge.set("ego.tabEval", async (args, callCtx, callSignal) =>
+          runEgoTabEval(String(args?.tab ?? args?.page ?? "main"), String(args?.code ?? ""), { ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),
+        );
         bridge.set("ego.xray", async (args, callCtx, callSignal) =>
           runEgoXray({ ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),
         );
@@ -5201,20 +5354,23 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             const probeId = normalizeProbeDraftId(args?.id);
             const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
             const code = String(args?.code ?? "");
-            saveProbeDraft(sharedStore, evidenceStore, {
-              id: probeId,
-              code,
-              near: typeof args?.near === "string" ? args.near : undefined,
-              baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
-              runner: typeof args?.runner === "string" ? (args.runner as any) : undefined,
-              command: typeof args?.command === "string" ? args.command : undefined,
-              cwd: safeCwd,
-            });
+            const hasExistingPath = typeof args?.path === "string" && args.path.trim().length > 0;
+            if (code.trim() || !hasExistingPath) {
+              saveProbeDraft(sharedStore, evidenceStore, {
+                id: probeId,
+                code,
+                near: typeof args?.near === "string" ? args.near : undefined,
+                baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
+                runner: typeof args?.runner === "string" ? (args.runner as any) : undefined,
+                command: typeof args?.command === "string" ? args.command : undefined,
+                cwd: safeCwd,
+              });
+            }
             const res = await executeProbeTestEnhanced(bridge, args, callCtx, callSignal, resolvedEffectiveCwd);
             const graduateHint = formatProbeGraduateHint(probeId);
             const out: any = res && typeof res === "object"
-              ? { ...res, probeId, graduateHint }
-              : { ok: Boolean(res), probeId, graduateHint };
+              ? { ...res, probeId, ...(hasExistingPath ? {} : { graduateHint }) }
+              : { ok: Boolean(res), probeId, ...(hasExistingPath ? {} : { graduateHint }) };
             if (typeof args?.promoteTo === "string" && args.promoteTo.trim() && out.ok === true) {
               const promoted = await promoteProbeDraft(sharedStore, evidenceStore, probeId, args.promoteTo.trim(), {
                 overwrite: args?.overwrite !== false,
@@ -5224,7 +5380,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               });
               out.promoted = promoted;
             }
-            if (out.ok === true && !out.promoted) {
+            if (out.ok === true && !out.promoted && !hasExistingPath) {
               const promoteReminder = `-> probe.promote(${JSON.stringify(probeId)}, "<dest>")`;
               if (typeof out.text === "string" && out.text.trim()) {
                 if (!out.text.includes("probe.promote(")) out.text = `${out.text}\n${promoteReminder}`;
@@ -5411,12 +5567,14 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         const codeToRun = typeof userCode === "string"
           ? userCode.replace(/^[ \t]*\/\/ @options:[^\r\n]*(?:\r?\n|$)/, "")
           : "";
+        const excludedToolsNow = resolveExcludedTools(ctx);
         const evalRes = await repl.eval(codeToRun, {
           filename: cellId ? `${cellId}.ts` : "cell.ts",
           cwd: resolvedEffectiveCwd,
           timeoutMs: effectiveTimeoutMs,
           data,
           runId: cellId,
+          ...(excludedToolsNow.length > 0 ? { excludedTools: excludedToolsNow } : {}),
         });
         const subCallLsp = subCallLspCollector.snapshot();
         const formatted = formatV8ReplResult(evalRes, {

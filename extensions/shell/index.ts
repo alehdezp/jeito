@@ -792,6 +792,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         retainRoot: id => { retainedCodemodeRoots.add(id); codemodeRoots.set(id, id); }, releaseRoot: releaseCodemodeRoot,
         capabilityLedger,
         getRegisteredTools,
+        getActiveTools: () => (typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined),
         defaultInterpreter: "v8",
         getReplClient,
       });
@@ -1857,7 +1858,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         },
       }
     },
-    prepareArguments(args: unknown) { return normalizeBashArgs(args) as any; },
+    prepareArguments(args: unknown) {
+      const norm = normalizeBashArgs(args) as any;
+      const rawCmd = args && typeof args === "object" && typeof (args as any).command === "string"
+        ? (args as any).command
+        : (norm && typeof norm === "object" && typeof norm.command === "string" ? norm.command : "");
+      if (/^[ \t]*#[ \t]*@patch\b/m.test(rawCmd)) {
+        const sym = Symbol.for("pi.agent.codemode.usedPatchDirective.v1");
+        try { if (args && typeof args === "object") Object.defineProperty(args, sym, { value: true, enumerable: false, configurable: true }); } catch {}
+        try { if (norm && typeof norm === "object") Object.defineProperty(norm, sym, { value: true, enumerable: false, configurable: true }); } catch {}
+      }
+      return norm;
+    },
     async execute(_tid, rawParams, signal, onUpdate, ctx) {
       const p = normalizeBashArgs(rawParams);
       return session.executeBash(p, signal, ctx, { onUpdate, insideCodemode: codemodeRoots.has(ctx?.toolCallId ?? _tid) || Boolean(ctx?.insideCodemode) });

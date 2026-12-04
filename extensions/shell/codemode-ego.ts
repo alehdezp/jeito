@@ -568,8 +568,8 @@ export function buildEgoWrapperScript(
     `  if (typeof raw.on === "function") {`,
     `    try {`,
     `      raw.on("pageerror", (err) => __egoPushHostDiag({ kind: "error", message: err && (err.stack || err.message) ? String(err.stack || err.message) : String(err) }));`,
-    `      raw.on("console", (msg) => { if (msg && typeof msg.type === "function" && msg.type() === "error") __egoPushHostDiag({ kind: "console.error", message: typeof msg.text === "function" ? String(msg.text()) : String(msg) }); });`,
-    `      raw.on("response", (res) => { if (res && typeof res.status === "function" && res.status() >= 400) { const u = typeof res.url === "function" ? String(res.url()) : ""; let method; try { const rq = typeof res.request === "function" ? res.request() : res.request; method = typeof rq?.method === "function" ? String(rq.method()) : (rq?.method ? String(rq.method) : undefined); } catch {} __egoPushHostDiag({ kind: "network", status: res.status(), url: u, ...(method ? { method } : {}), message: "HTTP " + res.status() + " " + u }); } });`,
+    `      raw.on("console", (msg) => { if (msg && typeof msg.type === "function" && msg.type() === "error") { let locUrl = ""; try { const loc = typeof msg.location === "function" ? msg.location() : undefined; if (loc && typeof loc.url === "string") locUrl = loc.url; } catch {} const txt = typeof msg.text === "function" ? String(msg.text()) : String(msg); if (/(?:^|\\/)favicon\\.ico(?:[?#].*)?$/i.test(locUrl) || (/favicon\\.ico/i.test(txt) && /\\b404\\b/i.test(txt))) return; __egoPushHostDiag({ kind: "console.error", ...(locUrl ? { source: locUrl } : {}), message: txt }); } });`,
+    `      raw.on("response", (res) => { if (res && typeof res.status === "function" && res.status() >= 400) { const u = typeof res.url === "function" ? String(res.url()) : ""; if (res.status() === 404 && /(?:^|\\/)favicon\\.ico(?:[?#].*)?$/i.test(u)) return; let method; try { const rq = typeof res.request === "function" ? res.request() : res.request; method = typeof rq?.method === "function" ? String(rq.method()) : (rq?.method ? String(rq.method) : undefined); } catch {} __egoPushHostDiag({ kind: "network", status: res.status(), url: u, ...(method ? { method } : {}), message: "HTTP " + res.status() + " " + u }); } });`,
     `      raw.on("requestfailed", (req) => { try { const u = typeof req?.url === "function" ? String(req.url()) : String(req?.url || ""); const failObj = typeof req?.failure === "function" ? req.failure() : req?.failure; const reason = (failObj && failObj.errorText) ? String(failObj.errorText) : "request failed"; const method = typeof req?.method === "function" ? String(req.method()) : (req?.method ? String(req.method) : undefined); __egoPushHostDiag({ kind: "network", url: u, ...(method ? { method } : {}), failure: reason, message: "Request failed (" + reason + ") " + u }); } catch {} });`,
     `    } catch {}`,
     `  }`,
@@ -1143,7 +1143,7 @@ export async function runEgoBrowser(
     };
     const persistedDefaultPageLabel = opts.preserveDefaultPage && saved.pageLabel
       ? saved.pageLabel
-      : resolvedPageLabel;
+      : (explicitPageName ?? (saved.pageLabel && saved.tabs?.[saved.pageLabel] ? saved.pageLabel : resolvedPageLabel));
     sharedStore.set(EGO_STORE_KEY, {
       ...(resolvedSpaceId !== null ? { spaceId: resolvedSpaceId } : {}),
       ...(persistedDefaultPageLabel ? { pageLabel: persistedDefaultPageLabel } : {}),
@@ -1203,6 +1203,12 @@ export async function runEgoBrowser(
       : undefined;
     const status = typeof rec.status === "number" && Number.isFinite(rec.status) ? rec.status : undefined;
     const timestamp = typeof rec.timestamp === "number" && Number.isFinite(rec.timestamp) ? rec.timestamp : undefined;
+    if (
+      (kind === "network" && status === 404 && /(?:^|\/)favicon\.ico(?:[?#].*)?$/i.test(url ?? rawMsg))
+      || (kind === "console.error" && ((source && /(?:^|\/)favicon\.ico(?:[?#].*)?$/i.test(source)) || (/favicon\.ico/i.test(rawMsg) && /\b404\b/i.test(rawMsg))))
+    ) {
+      continue;
+    }
     pageErrors.push({
       kind,
       message,
@@ -3312,12 +3318,12 @@ export async function runEgoSnapshot(
   }
 
   const estimatedTokens = Math.ceil(Buffer.byteLength(snapshot, "utf8") / 4);
-  return {
-    ...base,
-    output: redactSecretsText(base.output),
+  const { value: _dropSnapVal, ...baseRest } = base;
+  const snapResult: EgoSnapshotResult = {
+    ...baseRest,
+    output: redactSecretsText(baseRest.output),
     ...(base.stderr ? { stderr: redactSecretsText(base.stderr) } : {}),
     ...(base.error ? { error: redactSecretsText(base.error) } : {}),
-    ...(base.value !== undefined ? { value: redactSecretsValue(base.value) } : {}),
     count: elements.length,
     elements,
     refs,
@@ -3328,6 +3334,13 @@ export async function runEgoSnapshot(
     ...(url ? { url } : {}),
     ...(title ? { title } : {}),
   };
+  // Keep `refs` accessible programmatically in-process while omitting the duplicate map from serialized receipts.
+  Object.defineProperty(snapResult, "refs", {
+    value: refs,
+    enumerable: false,
+    configurable: true,
+  });
+  return snapResult;
 }
 
 export type EgoActAction =
@@ -6050,7 +6063,7 @@ export async function runEgoTabGoto(
 
   const base = await runEgoBrowser(
     jsBody,
-    { ...opts, page: tab, preserveDefaultPage: true },
+    { ...opts, page: tab },
     sharedStore,
     signal,
   );
@@ -6060,8 +6073,9 @@ export async function runEgoTabGoto(
   const finalUrl = typeof rawVal.url === "string" && rawVal.url ? redactSecretsText(rawVal.url) : redactSecretsText(targetUrl);
   const title = typeof rawVal.title === "string" ? redactSecretsText(rawVal.title) : "";
   const reused = Boolean(rawVal.reused);
+  const { value: _dropGotoVal, ...baseRest } = base;
   return {
-    ...base,
+    ...baseRest,
     tab,
     url: finalUrl,
     title,
@@ -6109,7 +6123,7 @@ export async function runEgoTabAudit(
 
   const base = await runEgoBrowser(
     jsBody,
-    { ...opts, page: tab, preserveDefaultPage: true },
+    { ...opts, page: tab },
     sharedStore,
     signal,
   );
@@ -6123,12 +6137,84 @@ export async function runEgoTabAudit(
   };
 }
 
+export interface EgoTabEvalOptions extends EgoRunOptions {
+  isFn?: boolean;
+  arg?: unknown;
+}
+
+const EGO_NODE_PLAYWRIGHT_RE =
+  /\b(?:await\s+page\b|page\.(?:goto|click|fill|locator|evaluate|title|url|waitFor\w*|screenshot|audit|styles|setViewport\w*|keyboard|mouse|frame\w*|content|reload|goBack|goForward|press|type|check|uncheck|selectOption|hover|focus|getBy\w*|setContent|addStyleTag|addScriptTag)\b|task\.(?:page|pages|newPage)\b)/;
+
+function buildBrowserPageEvaluateBody(rawCode: string, isFn?: boolean, arg?: unknown): string {
+  const trimmed = rawCode.trim();
+  if (!trimmed) return "return undefined;";
+  const AsyncFn = Object.getPrototypeOf(async function () {}).constructor as new (...a: string[]) => (...args: unknown[]) => Promise<unknown>;
+  const looksLikeFn = Boolean(isFn) || /^(?:async\s+)?(?:\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\b)/.test(trimmed);
+  if (looksLikeFn) {
+    let fnExpr = trimmed;
+    try {
+      new Function(`return (${fnExpr});`);
+    } catch {
+      const normalized = fnExpr.startsWith("async ") ? `async function ${fnExpr.slice(6)}` : `function ${fnExpr}`;
+      try {
+        new Function(`return (${normalized});`);
+        fnExpr = normalized;
+      } catch {}
+    }
+    if (arg !== undefined) {
+      return `const __evalArg = ${JSON.stringify(arg)};\nreturn await page.evaluate((${fnExpr}), __evalArg);`;
+    }
+    return `return await page.evaluate((${fnExpr}));`;
+  }
+  const noTrailingSemi = trimmed.replace(/;\s*$/, "").trim();
+  let isExpr = false;
+  if (
+    noTrailingSemi
+    && !/\breturn\b/.test(noTrailingSemi)
+    && !/^(?:const|let|var|if|for|while|do|switch|try|throw|class|function)\b/.test(noTrailingSemi)
+  ) {
+    try {
+      new AsyncFn(`return (${noTrailingSemi});`);
+      isExpr = true;
+    } catch {}
+  }
+  if (isExpr) {
+    return `return await page.evaluate(async () => (${noTrailingSemi}));`;
+  }
+  return `return await page.evaluate(async () => {\n${rawCode}\n});`;
+}
+
+export async function runEgoTabEval(
+  tabNameInput: string,
+  codeOrFn: string,
+  opts: EgoTabEvalOptions,
+  sharedStore: CodemodeSharedStore,
+  signal?: AbortSignal,
+): Promise<EgoRunResult & { tab: string }> {
+  const tab = String(tabNameInput ?? "").trim() || "main";
+  const rawCode = String(codeOrFn ?? "");
+  const jsBody = !opts.isFn && EGO_NODE_PLAYWRIGHT_RE.test(rawCode)
+    ? rawCode
+    : buildBrowserPageEvaluateBody(rawCode, opts.isFn, opts.arg);
+  const base = await runEgoBrowser(
+    jsBody,
+    { ...opts, page: tab },
+    sharedStore,
+    signal,
+  );
+  return {
+    ...base,
+    tab,
+  };
+}
+
 export interface EgoTabClient {
   readonly name: string;
   goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
   snapshot(opts?: Record<string, unknown>): Promise<unknown>;
   act(ref: unknown, action?: unknown, opts?: Record<string, unknown>): Promise<unknown>;
-  eval(jsBody: string, opts?: Record<string, unknown>): Promise<unknown>;
+  eval(fnOrExpr: string | ((...args: any[]) => unknown), opts?: Record<string, unknown>): Promise<unknown>;
+  run(nodeScript: string, opts?: Record<string, unknown>): Promise<unknown>;
   audit(opts?: Record<string, unknown>): Promise<unknown>;
 }
 
@@ -6147,16 +6233,21 @@ export function createEgoTabClient(
       return fwd(await callOp("ego.tabGoto", { tab: name, url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
     },
     async snapshot(opts: Record<string, unknown> = {}) {
-      return tagTab(await callOp("ego.snapshot", { ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true }));
+      return tagTab(await callOp("ego.snapshot", { ...(opts && typeof opts === "object" ? opts : {}), page: name }));
     },
     async act(ref: unknown, action?: unknown, opts: Record<string, unknown> = {}) {
       const payload = ref && typeof ref === "object" && !Array.isArray(ref)
-        ? { ...(ref as Record<string, unknown>), page: name, preserveDefaultPage: true }
-        : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true };
+        ? { ...(ref as Record<string, unknown>), page: name }
+        : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name };
       return tagTab(fwd(await callOp("ego.act", payload)));
     },
-    async eval(jsBody: string, opts: Record<string, unknown> = {}) {
-      return tagTab(fwd(await callOp("ego.run", { code: String(jsBody ?? ""), ...(opts && typeof opts === "object" ? opts : {}), page: name, preserveDefaultPage: true })));
+    async eval(fnOrExpr: string | ((...args: any[]) => unknown), opts: Record<string, unknown> = {}) {
+      const isFn = typeof fnOrExpr === "function";
+      const code = isFn ? Function.prototype.toString.call(fnOrExpr) : String(fnOrExpr ?? "");
+      return fwd(await callOp("ego.tabEval", { tab: name, code, ...(isFn ? { isFn: true } : {}), ...(opts && typeof opts === "object" ? opts : {}) }));
+    },
+    async run(nodeScript: string, opts: Record<string, unknown> = {}) {
+      return tagTab(fwd(await callOp("ego.run", { code: String(nodeScript ?? ""), ...(opts && typeof opts === "object" ? opts : {}), page: name })));
     },
     async audit(opts: Record<string, unknown> = {}) {
       return fwd(await callOp("ego.tabAudit", { tab: name, ...(opts && typeof opts === "object" ? opts : {}) }));
@@ -6174,9 +6265,10 @@ export function buildEgoTabMethodSource(callExpr: string, forwardExpr?: string):
     `return{` +
     `name,` +
     `async goto(url,opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabGoto",{tab:name,url:String(url??""),...(opts&&typeof opts==="object"?opts:{})}));},` +
-    `async snapshot(opts={}){return _tag(await ${callExpr}("ego.snapshot",{...(opts&&typeof opts==="object"?opts:{}),page:name,preserveDefaultPage:true}));},` +
-    `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref,page:name,preserveDefaultPage:true}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{}),page:name,preserveDefaultPage:true};return _tag(await ${fwdOpen}await ${callExpr}("ego.act",p)));},` +
-    `async eval(jsBody,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.run",{code:String(jsBody??""),...(opts&&typeof opts==="object"?opts:{}),page:name,preserveDefaultPage:true})));},` +
+    `async snapshot(opts={}){return _tag(await ${callExpr}("ego.snapshot",{...(opts&&typeof opts==="object"?opts:{}),page:name}));},` +
+    `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref,page:name}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{}),page:name};return _tag(await ${fwdOpen}await ${callExpr}("ego.act",p)));},` +
+    `async eval(fnOrExpr,opts={}){const isFn=typeof fnOrExpr==="function";const code=isFn?Function.prototype.toString.call(fnOrExpr):String(fnOrExpr??"");return await ${fwdOpen}await ${callExpr}("ego.tabEval",{tab:name,code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{})}));},` +
+    `async run(nodeScript,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.run",{code:String(nodeScript??""),...(opts&&typeof opts==="object"?opts:{}),page:name})));},` +
     `async audit(opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabAudit",{tab:name,...(opts&&typeof opts==="object"?opts:{})}));}` +
     `};}`
   );
