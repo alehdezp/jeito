@@ -1162,15 +1162,45 @@ fn strong_regex_intent(pattern: &str) -> bool {
         || pattern.ends_with('$')
         || pattern.contains(".*")
         || pattern.contains(".+");
-    for character in pattern.chars() {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let character = chars[i];
         if escaped {
             strong = true;
             escaped = false;
+            i += 1;
             continue;
         }
         match character {
             '\\' => escaped = true,
             '[' => {
+                // Code-index brackets like `res.content[0]`, `arr[12]`, `obj["k"]`, `arr[i]`
+                // without regex ranges (`-`), negation (`^`), escapes (`\`), POSIX (`[:`),
+                // or trailing quantifiers (`*`, `+`, `?`, `{`) are member/index access, NOT regex classes.
+                if class_depth == 0 {
+                    if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
+                        let inner: String = chars[i + 1..i + 1 + close_rel].iter().collect();
+                        let next_ch = chars.get(i + 2 + close_rel).copied();
+                        let has_quantifier = matches!(next_ch, Some('*' | '+' | '?' | '{'));
+                        let is_code_index = !has_quantifier
+                            && !inner.is_empty()
+                            && !inner.contains('-')
+                            && !inner.starts_with('^')
+                            && !inner.contains('\\')
+                            && !inner.starts_with(':')
+                            && (inner.chars().all(|c| c.is_ascii_digit())
+                                || (inner.len() >= 2
+                                    && ((inner.starts_with('"') && inner.ends_with('"'))
+                                        || (inner.starts_with('\'') && inner.ends_with('\''))))
+                                || (inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                    && inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')));
+                        if is_code_index {
+                            i += close_rel + 2;
+                            continue;
+                        }
+                    }
+                }
                 class_depth += 1;
                 strong = true;
             }
@@ -1184,6 +1214,7 @@ fn strong_regex_intent(pattern: &str) -> bool {
             '*' | '+' | '?' if class_depth == 0 => strong = true,
             _ => {}
         }
+        i += 1;
     }
     strong
 }
@@ -1300,7 +1331,10 @@ fn scan_request(
             continue;
         }
         if let Some(error) = scan.error {
-            if error == "invalid_utf8" && !is_explicit_file && is_known_binary_asset(&candidate.path) {
+            if (error == "invalid_utf8" || error == "oversized")
+                && !is_explicit_file
+                && is_known_binary_asset(&candidate.path)
+            {
                 continue;
             }
             coverage_complete = false;
@@ -2198,12 +2232,46 @@ fn render_group_block(
     } else {
         let _ = writeln!(text, "### {} · {occurrences} matches", group.path);
     }
-    for row in &group.matches {
-        if row.enrichment == super::scope::MIXED_SCOPES {
+    let mixed_lines: Vec<u32> = group
+        .matches
+        .iter()
+        .filter(|row| row.enrichment == super::scope::MIXED_SCOPES)
+        .map(|row| row.line)
+        .collect();
+    if !mixed_lines.is_empty() {
+        if mixed_lines.len() == 1 {
             let _ = writeln!(
                 text,
                 "Context at line {}: {}",
-                row.line,
+                mixed_lines[0],
+                super::scope::MIXED_SCOPES
+            );
+        } else {
+            let mut ranges: Vec<String> = Vec::new();
+            let mut run_start = mixed_lines[0];
+            let mut run_end = mixed_lines[0];
+            for &ln in &mixed_lines[1..] {
+                if ln <= run_end.saturating_add(1) {
+                    run_end = run_end.max(ln);
+                } else {
+                    ranges.push(if run_start == run_end {
+                        run_start.to_string()
+                    } else {
+                        format!("{run_start}..{run_end}")
+                    });
+                    run_start = ln;
+                    run_end = ln;
+                }
+            }
+            ranges.push(if run_start == run_end {
+                run_start.to_string()
+            } else {
+                format!("{run_start}..{run_end}")
+            });
+            let _ = writeln!(
+                text,
+                "Context at lines {}: {}",
+                ranges.join(", "),
                 super::scope::MIXED_SCOPES
             );
         }

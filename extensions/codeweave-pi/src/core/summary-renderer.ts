@@ -59,7 +59,10 @@ export async function renderSmartSummaryWithMetadata(params: SummaryParams, opti
     if (!text) return undefined;
     const structural = await resolveStructuralBlocks({ path: input.absolutePath, text: input.text ?? "", timeoutMs: options.timeoutMs ?? 2_000, signal: options.signal });
     const blocks = structural ? visibleStructuralBlocks(structural.blocks, text, input.lines) : editableBlocks(result?.entries ?? [], text, input.lines);
-    const narrowHint = `Narrow: read(${JSON.stringify(`${input.displayPath}::Symbol`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`;
+    const isNonSymbolConfig = /\.(?:json|jsonc|jsonl|ndjson|yaml|yml|toml|lock|sum|ini|cfg|csv|tsv|xml|txt|log)$/i.test(input.displayPath);
+    const narrowHint = isNonSymbolConfig
+      ? `Narrow: read(${JSON.stringify(`${input.displayPath}:1..80`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`
+      : `Narrow: read(${JSON.stringify(`${input.displayPath}::Symbol`)}) or read(${JSON.stringify(`${input.displayPath}?/pattern/`)})`;
     const suffix = blocks.length ? `${formatBlockHint(blocks)}\n${narrowHint}` : narrowHint;
     return { text: `${text}\n\n${suffix}`, blocks };
   };

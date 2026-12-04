@@ -283,12 +283,13 @@ test("Stage 8E.4: edit [impact: exported contract changed — verify callers: ..
   });
   assert.doesNotMatch(bodyEdit.text, /exported contract changed/);
 
-  // 2. Exported signature edit: surfaces `[impact: exported contract changed — verify callers: ...]`!
+  // 2. Exported signature edit: unified `computeSignatureCascade` surfaces edit-ready `[1-Hop Break · path:line#HASH]` for both callers!
   const v2 = await readFile(join(root, "src", "pricing.ts"), "utf8");
   const sigEdit = await applyPatch({
     cwd: root,
     patch: `[src/pricing.ts#${computeTag(v2)}]\nREPLACE 1:\n+export function calculatePrice(amount: number, currency: string): number {`,
     isLspWarm: () => false,
   });
-  assert.match(sigEdit.text, /\[impact: exported contract changed — verify callers: [^\]]*checkout\.ts[^\]]*invoice\.ts/);
+  assert.match(sigEdit.text, /\[1-Hop Break · src\/checkout\.ts:\d+#[0-9A-F]{8}\]/);
+  assert.match(sigEdit.text, /\[1-Hop Break · src\/invoice\.ts:\d+#[0-9A-F]{8}\]/);
 });

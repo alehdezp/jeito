@@ -212,13 +212,41 @@ export async function renderContiguousIslands(params: {
   // Cap islands/lines while always preserving highest-priority anchors (ENTRY/DECL/CLUE/WRITE/SINK)
   let selected = merged;
   if (selected.length > maxIslands) {
-    const ranked = selected
-      .map((w, idx) => ({ w, idx }))
-      .sort((a, b) => b.w.priority - a.w.priority || a.idx - b.idx)
-      .slice(0, maxIslands)
-      .sort((a, b) => a.idx - b.idx)
-      .map(x => x.w);
-    selected = ranked;
+    // Guarantee coverage of essential flow roles (DECL, WRITE, GUARD, terminal SINK) before filling remaining slots!
+    const pickedIndices = new Set<number>();
+    const pickFirstWith = (tag: TraceTag) => {
+      const idx = selected.findIndex((w, i) => !pickedIndices.has(i) && w.tags.has(tag));
+      if (idx >= 0) pickedIndices.add(idx);
+    };
+    const pickLastWith = (tag: TraceTag) => {
+      for (let i = selected.length - 1; i >= 0; i--) {
+        if (!pickedIndices.has(i) && selected[i]!.tags.has(tag)) {
+          pickedIndices.add(i);
+          return;
+        }
+      }
+    };
+    pickFirstWith("ENTRY");
+    pickFirstWith("DECL");
+    pickFirstWith("WRITE");
+    pickFirstWith("GUARD");
+    pickLastWith("SINK");
+    const remaining = selected
+      .map((w, idx) => {
+        const roleBonus = (w.tags.has("DECL") ? 6 : 0)
+          + (w.tags.has("WRITE") ? 5 : 0)
+          + (w.tags.has("GUARD") ? 4 : 0)
+          + (w.tags.has("SINK") ? 4 : 0)
+          + (w.tags.has("CLUE") ? 5 : 0);
+        return { w, idx, rank: w.priority * 2 + roleBonus };
+      })
+      .filter(x => !pickedIndices.has(x.idx))
+      .sort((a, b) => b.rank - a.rank || a.idx - b.idx);
+    for (const item of remaining) {
+      if (pickedIndices.size >= maxIslands) break;
+      pickedIndices.add(item.idx);
+    }
+    selected = [...pickedIndices].sort((a, b) => a - b).map(i => selected[i]!);
   }
 
   const bounded: RawWin[] = [];

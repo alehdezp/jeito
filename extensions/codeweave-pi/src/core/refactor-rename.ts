@@ -38,8 +38,8 @@ export interface LspWorkspaceEdit {
 export interface RenameSymbolParams {
   cwd?: string;
   path: string;
-  /** 1-based line number (matching read/grep/edit coordinates). */
-  line: number;
+  /** 1-based line number (matching read/grep/edit coordinates). Optional when `path` carries `::Symbol` or `symbolName` is supplied. */
+  line?: number;
   /** Optional 0-based UTF-16 column offset on `line`. Derived from `symbolName` if omitted. */
   character?: number;
   /** Optional symbol name to locate on `line` when `character` is omitted. */
@@ -140,6 +140,13 @@ function collectWorkspaceEdits(workspaceEdit: LspWorkspaceEdit): Map<string, Lsp
   return byPath;
 }
 
+const RENAME_SKIP_KEYWORDS = new Set([
+  "export", "default", "declare", "abstract", "async", "function", "class", "interface",
+  "type", "enum", "const", "let", "var", "public", "private", "protected", "static",
+  "readonly", "override", "get", "set", "pub", "unsafe", "fn", "struct", "trait",
+  "mod", "impl", "def", "func", "return", "await", "new", "from", "import", "as",
+]);
+
 function resolveCharacterOnLine(lineText: string, character?: number, symbolName?: string): number {
   if (typeof character === "number" && Number.isFinite(character) && character >= 0) {
     return Math.trunc(character);
@@ -152,25 +159,69 @@ function resolveCharacterOnLine(lineText: string, character?: number, symbolName
     const rawIdx = lineText.indexOf(clean);
     if (rawIdx >= 0) return rawIdx;
   }
+  // Match explicit declaration identifier first (`export async function foo`, `class Bar`, `const baz =`, `def qux`, `pub fn run`)
+  const declMatch = /\b(?:function\*?|class|interface|type|enum|const|let|var|struct|trait|fn|def|func)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(lineText);
+  if (declMatch?.[1] && typeof declMatch.index === "number") {
+    const nameIdx = lineText.indexOf(declMatch[1], declMatch.index);
+    if (nameIdx >= 0) return nameIdx;
+  }
+  // Otherwise pick the first non-keyword identifier on the line (skipping `export`, `async`, `default`, etc.)
+  for (const m of lineText.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) {
+    if (m[0] && !RENAME_SKIP_KEYWORDS.has(m[0]) && typeof m.index === "number") {
+      return m.index;
+    }
+  }
   const firstIdent = /[A-Za-z_$][A-Za-z0-9_$]*/.exec(lineText);
   return firstIdent?.index ?? 0;
 }
 
+function parseRenamePathAndSymbol(rawPath: string): { filePath: string; inlineSymbol?: string } {
+  const trimmed = String(rawPath ?? "").trim();
+  const dbl = trimmed.indexOf("::");
+  if (dbl > 0) {
+    const filePath = trimmed.slice(0, dbl).trim();
+    const sym = trimmed.slice(dbl + 2).trim();
+    if (filePath && sym) return { filePath, inlineSymbol: sym };
+  }
+  const single = /^(.+?\.[A-Za-z0-9]+):([A-Za-z_$][A-Za-z0-9_$.]*)$/.exec(trimmed);
+  if (single?.[1] && single[2]) {
+    return { filePath: single[1], inlineSymbol: single[2] };
+  }
+  return { filePath: trimmed };
+}
+
+function findSymbolLineInLines(lines: readonly string[], symbolName: string): number | undefined {
+  const clean = symbolName.includes(".") ? symbolName.split(".").pop()! : symbolName;
+  const esc = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declRe = new RegExp(`\\b(?:function\\*?|class|interface|type|enum|const|let|var|struct|trait|fn|def|func)\\s+${esc}\\b`);
+  for (let i = 0; i < lines.length; i++) {
+    if (declRe.test(lines[i]!)) return i + 1;
+  }
+  const wordRe = new RegExp(`(?<![A-Za-z0-9_$])${esc}(?![A-Za-z0-9_$])`);
+  for (let i = 0; i < lines.length; i++) {
+    if (wordRe.test(lines[i]!)) return i + 1;
+  }
+  return undefined;
+}
+
 export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<RenameSymbolResult> {
-  const effectiveCwd = resolve(params.cwd ?? process.cwd());
+  const rawCwd = resolve(params.cwd ?? process.cwd());
+  const effectiveCwd = (() => { try { return existsSync(rawCwd) ? canonicalExistingPath(rawCwd) : rawCwd; } catch { return rawCwd; } })();
   const newName = String(params.newName ?? "").trim();
   if (!newName || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(newName)) {
     const error = `refactor.renameSymbol refused: invalid identifier newName ${JSON.stringify(params.newName)}.`;
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
-  if (!params.path || !Number.isFinite(params.line) || params.line < 1) {
-    const error = "refactor.renameSymbol requires valid 'path' and 1-based 'line' (>= 1).";
+  const parsedPath = parseRenamePathAndSymbol(params.path);
+  const effectiveSymbolName = params.symbolName?.trim() || parsedPath.inlineSymbol;
+  if (!parsedPath.filePath || (!effectiveSymbolName && (!Number.isFinite(params.line) || (params.line ?? 0) < 1))) {
+    const error = "refactor.renameSymbol requires valid 'path' and 1-based 'line' (>= 1) or 'path::Symbol'.";
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
 
-  const rawAbs = resolve(effectiveCwd, params.path);
+  const rawAbs = resolve(effectiveCwd, parsedPath.filePath);
   if (!existsSync(rawAbs)) {
-    const error = `refactor.renameSymbol refused: file not found (${params.path}).`;
+    const error = `refactor.renameSymbol refused: file not found (${parsedPath.filePath}).`;
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
   const canonicalTarget = (() => { try { return canonicalExistingPath(rawAbs); } catch { return rawAbs; } })();
@@ -179,12 +230,17 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
 
   const targetRaw = readFileSync(canonicalTarget, "utf8");
   const targetLines = normalizeToLF(stripBom(targetRaw).text).split("\n");
-  const line0 = Math.trunc(params.line) - 1;
-  if (line0 < 0 || line0 >= targetLines.length) {
-    const error = `refactor.renameSymbol refused: line ${params.line} out of range (1..${targetLines.length}).`;
+  const resolvedLine1 = Number.isFinite(params.line) && (params.line ?? 0) >= 1
+    ? Math.trunc(params.line!)
+    : (effectiveSymbolName ? findSymbolLineInLines(targetLines, effectiveSymbolName) : undefined);
+  if (!resolvedLine1 || resolvedLine1 < 1 || resolvedLine1 > targetLines.length) {
+    const error = effectiveSymbolName
+      ? `refactor.renameSymbol refused: symbol '${effectiveSymbolName}' not found in ${parsedPath.filePath}.`
+      : `refactor.renameSymbol refused: line ${params.line} out of range (1..${targetLines.length}).`;
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
-  const character0 = resolveCharacterOnLine(targetLines[line0]!, params.character, params.symbolName);
+  const line0 = resolvedLine1 - 1;
+  const character0 = resolveCharacterOnLine(targetLines[line0]!, params.character, effectiveSymbolName);
 
   const provider = params.renameProvider ?? queryLspRename;
   let workspaceEdit: LspWorkspaceEdit | null | undefined;
@@ -255,9 +311,14 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
       }
     }
 
+    const relFromCwd = relative(effectiveCwd, canonFile).replace(/\\/g, "/");
+    const relFromRoot = relative(canonRoot, canonFile).replace(/\\/g, "/");
+    const safeDisplay = relFromCwd && !relFromCwd.startsWith("..")
+      ? relFromCwd
+      : (relFromRoot && !relFromRoot.startsWith("..") ? relFromRoot : canonFile);
     prepared.push({
       canonicalPath: canonFile,
-      displayPath: relative(effectiveCwd, canonFile).replace(/\\/g, "/") || canonFile,
+      displayPath: safeDisplay,
       beforeBytes,
       beforeHash: computeTag(beforeNormalized),
       afterNormalized,

@@ -487,11 +487,23 @@ function resolveAntiBlobRead(
 
   const ext = extname(absPath).toLowerCase();
   const hasDataSelector = Boolean(selectorPart && parseDataSelector(selectorPart));
-  if (!hasDataSelector && st.size < ANTI_BLOB_MIN_BYTES) {
+  const isJsonlExt = ext === ".jsonl" || ext === ".ndjson";
+  if (!hasDataSelector && st.size < ANTI_BLOB_MIN_BYTES && !isJsonlExt) {
     return { kind: "passthrough", resolvedPath: rawRequestPath };
   }
 
   const rawText = readFileSync(absPath, "utf8");
+  if (!hasDataSelector && st.size < ANTI_BLOB_MIN_BYTES && isJsonlExt) {
+    // Trigger ShapeDigest v2 on >=200L .jsonl/.ndjson files even when <32KB!
+    let lineCount = 0;
+    for (let i = 0; i < rawText.length; i++) {
+      if (rawText.charCodeAt(i) === 10) lineCount++;
+    }
+    if (rawText.length > 0 && rawText.charCodeAt(rawText.length - 1) !== 10) lineCount++;
+    if (lineCount < 200) {
+      return { kind: "passthrough", resolvedPath: rawRequestPath };
+    }
+  }
   const parsed = parseJsonOrJsonl(rawText, ext);
   if (!parsed.ok) return { kind: "passthrough", resolvedPath: rawRequestPath };
 
@@ -966,7 +978,7 @@ export function registerReadTool(
         ) {
           staleHashNotice = `[CHANGED: #${requestedHashMatch[1].toUpperCase()} → #${result.tag.toUpperCase()}]\n`;
         }
-        // Recency-bounded repeat full-file dedupe (<=8 turns, same digest, no selector, fresh !== true)
+        // Recency-bounded repeat full-file dedupe (<=8 turns, same digest, bare or :full, fresh !== true)
         const isPlainFullRead = Boolean(
           !inCodemode
           && !isRefused
@@ -974,7 +986,7 @@ export function registerReadTool(
           && !result.image
           && !result.isDirectory
           && !isConditionalHash
-          && !parsedTarget.explicitSelector
+          && (!parsedTarget.explicitSelector || parsedTarget.full === true || explicitFull === true)
           && !parsedTarget.selector
           && !parsedTarget.raw
           && !result.summarized
@@ -1177,11 +1189,16 @@ export function registerReadTool(
           && !/\.mdx?$/i.test(result.canonicalPath)
         ) {
           try {
+            // If symbol selector was fuzzy-recovered (e.g. typo `applyPach` -> `applyPatch`),
+            // pass the corrected symbol name into `[Connected]` caller lookup!
+            const fuzzyArrowMatch = /\[FUZZY-RESOLVED:[^\]]*→\s*([A-Za-z_$][A-Za-z0-9_$.]*)/.exec(result.text);
+            const withinMatch = /^Within:\s+(?:function|method|class|interface|type|enum|struct|trait|member)\s+([A-Za-z_$][A-Za-z0-9_$.]*)/m.exec(result.text);
+            const resolvedConnectedSymbol = fuzzyArrowMatch?.[1] ?? withinMatch?.[1] ?? symbolHint!;
             const connectedFooter = await buildCompactSymbolConnectedFooter({
               cwd: effectiveCwd,
               canonicalPath: result.canonicalPath,
               projectRoot,
-              symbolHint: symbolHint!,
+              symbolHint: resolvedConnectedSymbol,
               primaryText: result.text,
               maxTokens: 180,
               timeoutMs: 600,

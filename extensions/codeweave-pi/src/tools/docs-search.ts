@@ -442,6 +442,13 @@ export function registerDocsSearchTool(
         return parts.length > 0 ? ` [${parts.join(" · ")}]` : "";
       };
       const linesFor = () => items.map((item: any, index: number) => {
+        const isLargeWeakNoise = vaultAnalysis.corpus.totalDocsInScope >= 500
+          && (searched.answerability?.answer_bearing_count ?? 0) === 0
+          && (
+            searched.answerability?.status === "weak_leads_only"
+            || items.every((it: any) => !Number.isFinite(it.finalScore) || it.finalScore < 0.15)
+          );
+        if (isLargeWeakNoise && index >= 3) return "";
         const range = item.startLine && item.endLine ? ` · L${item.startLine}..${item.endLine}` : "";
         const supTarget = supersededByPath.get(item.path);
         const supBadge = supTarget
@@ -464,13 +471,13 @@ export function registerDocsSearchTool(
         const rawSnippet = item.untrustedBadge && typeof item.snippet === "string" && item.snippet.startsWith(item.untrustedBadge)
           ? item.snippet.slice(item.untrustedBadge.length).trim()
           : String(item.snippet ?? "");
-        const snippetLines = index < 12 && rawSnippet
+        const snippetLines = !isLargeWeakNoise && index < 12 && rawSnippet
           ? rawSnippet.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(0, 4)
           : [];
         const preview = snippetLines.length ? `\n${snippetLines.map(line => `   │ ${line}`).join("\n")}` : "";
         const lead = `${item.rank}. ${badgePrefix}${item.readSelector}${range}${fmHeader}${sourceTag}${fetchedTag}${strength}${score}${preview}`;
-        return item.frontmatter?.text ? `${lead}\n${item.frontmatter.text}` : lead;
-      });
+        return !isLargeWeakNoise && item.frontmatter?.text ? `${lead}\n${item.frontmatter.text}` : lead;
+      }).filter(Boolean);
       const mode = semantic.status === "ready" ? "hybrid" : "lexical";
       const ranking = mode === "hybrid"
         ? "lexical + vector + reranker + title/authority priors"
@@ -502,14 +509,22 @@ export function registerDocsSearchTool(
           ? `Docs search: ${queryLabel(query)} · unavailable${reason ? ` (${safeReason(reason)})` : ""} · ${items.length}/${totalCoverageDenom} · page ${page}/${totalPages}`
           : `Docs search: ${queryLabel(query)} · ${mode} · ${items.length}/${totalCoverageDenom}${closureCount > 0 ? ` (+${closureCount} closure)` : ""} · page ${page}/${totalPages}${pageWindow.omitted_before || pageWindow.omitted_after ? ` · omitted=${pageWindow.omitted_before}/${pageWindow.omitted_after}` : ""}${answerabilityTag} · ${latency}`;
         const headerLine2 = `Corpus: ${vaultAnalysis.corpus.matchedDocs}/${vaultAnalysis.corpus.totalDocsInScope} docs${vaultAnalysis.corpus.excludedByGlob > 0 ? ` · excludedByGlob=${vaultAnalysis.corpus.excludedByGlob}` : ""}${nonDocSummary}${vaultAnalysis.corpus.hiddenDocsSkipped && vaultAnalysis.corpus.hiddenDocsSkipped.count > 0 ? ` · hiddenDocsSkipped=${vaultAnalysis.corpus.hiddenDocsSkipped.count}` : ""} · [closure_complete: ${vaultAnalysis.closureComplete}]${supersededByStatusPaths.size > 0 ? ` · superseded=${supersededByStatusPaths.size}` : ""}${seededWinnerReceipts.length > 0 ? ` · winners=${seededWinnerReceipts.join(", ")}` : ""}${vaultAnalysis.corpus.exhaustiveLiteralZero ? " · exhaustiveLiteralZero=true" : ""}${fmTag}`;
+        const isLargeWeakNoise = vaultAnalysis.corpus.totalDocsInScope >= 500
+          && (searched.answerability?.answer_bearing_count ?? 0) === 0
+          && items.length > 0
+          && (
+            searched.answerability?.status === "weak_leads_only"
+            || items.every((it: any) => !Number.isFinite(it.finalScore) || it.finalScore < 0.15)
+          );
         return [
           headerLine1,
           headerLine2,
-          ...(vaultAnalysis.citedPathsMissing.length > 0 ? [`[CITED_PATHS_MISSING] ${vaultAnalysis.citedPathsMissing.slice(0, 5).join(", ")}${vaultAnalysis.citedPathsMissing.length > 5 ? ` (+${vaultAnalysis.citedPathsMissing.length - 5} more)` : ""}`] : []),
+          ...(isLargeWeakNoise ? [`[weak-leads-only · 0 answer-bearing across ${vaultAnalysis.corpus.totalDocsInScope} docs (showing top ${Math.min(3, items.length)} of ${items.length} weak leads; omitted ${Math.max(0, items.length - 3)} low-signal rows)]`] : []),
+          ...(!isLargeWeakNoise && vaultAnalysis.citedPathsMissing.length > 0 ? [`[CITED_PATHS_MISSING] ${vaultAnalysis.citedPathsMissing.slice(0, 5).join(", ")}${vaultAnalysis.citedPathsMissing.length > 5 ? ` (+${vaultAnalysis.citedPathsMissing.length - 5} more)` : ""}`] : []),
           ...(typeof searched.auto_narrowed_note === "string" && searched.auto_narrowed_note ? [`Scope note: ${searched.auto_narrowed_note}`] : []),
           ...(Number(omissions.count ?? 0) ? [`Selector omissions: ${omissions.count} · ${omissions.paths.map((item: any) => `${item.path} (${item.reason})`).join(", ")}`] : []),
           ...(snippetsOmitted ? [`Snippets: omitted for reply budget=${snippetsOmitted} (read selectors retained)`] : []),
-          ...(conflictAlertLines.length > 0 ? conflictAlertLines : []),
+          ...(!isLargeWeakNoise && conflictAlertLines.length > 0 ? conflictAlertLines : []),
           "",
           ...(lines.length ? lines : [filtered.length === 0 && (searched.results?.length ?? 0) > 0 && (params.path || params.glob) ? "No current matching Markdown sections survived the requested path/glob filter." : "No current matching Markdown sections."]),
         ].join("\n");
@@ -552,7 +567,11 @@ export function registerDocsSearchTool(
         }
         text = fittedClaims;
       }
-      if (!inCodemode && items.length > 0) {
+      const weakPageOnlyEarly = items.length > 0 && (
+        items.every((item: any) => item.answerability?.status === "weak_lead")
+        || (searched.answerability?.status === "weak_leads_only" && (searched.answerability?.answer_bearing_count ?? 0) === 0)
+      );
+      if (!inCodemode && items.length > 0 && !weakPageOnlyEarly) {
         try {
           const sid = resolveSeenSessionId(ctx);
           const blocks: string[] = [];
@@ -1356,7 +1375,13 @@ function analyzeDocsCorpusAndClosure(params: {
     });
     for (const cited of extractCitedWorkspacePaths(docText)) {
       if (checksPerformed >= MAX_CITED_CHECKS) break;
-      if (cited.startsWith("~/") || cited.startsWith(".pi/")) continue;
+      if (
+        cited.startsWith("~/")
+        || cited.startsWith(".pi/")
+        || /^%[A-Za-z0-9_]+%/.test(cited)
+        || /^\$\{?[A-Za-z0-9_]+\}?/.test(cited)
+        || /%(?:APPDATA|LOCALAPPDATA|USERPROFILE|HOME|TEMP|TMP)%/i.test(cited)
+      ) continue;
       if (seenMissing.has(cited)) continue;
       checksPerformed++;
       const candidates = [

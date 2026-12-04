@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 const execFileP = promisify(execFile);
@@ -58,6 +59,12 @@ import {
   verifyZeroCallersWithCanary,
   type NegativeProofResult,
 } from "../core/proof-carrying-negatives.ts";
+import { projectNavigationGraphDbPath } from "../core/navigation-config.ts";
+import {
+  buildConceptClusterReport,
+  buildDirTopologyReport,
+  buildMultiQuerySubgraphFusion,
+} from "../core/refs-superpowers.ts";
 
 const VALID_INCLUDES = new Set(["imports", "callers", "docs", "coupled"]);
 const DEFAULT_INCLUDES = ["imports", "callers", "docs"] as const;
@@ -124,6 +131,79 @@ function isScriptOrBenchPath(p: string): boolean {
 const BARE_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const QUALIFIED_MEMBER_RE = /^([A-Za-z_$][A-Za-z0-9_$]*)\.([A-Za-z_$][A-Za-z0-9_$]*)$/;
 const CODE_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|rs|go|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|vue|svelte)$/i;
+const LAZY_IMPORT_WRAPPER_RE = /=\s*(?:React\.)?(?:lazy|lazyWithChunkRetry|dynamic|loadable)\s*\(/;
+
+function levenshteinSmall(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > 3) return 4;
+  let prev = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr.push(Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost));
+    }
+    prev = curr;
+  }
+  return prev[n]!;
+}
+
+function findFuzzySymbolDidYouMean(
+  query: string,
+  projectRoot: string,
+  canonicalCwd: string,
+): Array<{ path: string; line: number; symbol: string; preview: string }> {
+  const clean = query.trim();
+  if (!clean || clean.length < 3 || /\s/.test(clean)) return [];
+  const qLow = clean.toLowerCase();
+  const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();
+  const dbPath = projectNavigationGraphDbPath(canonRoot);
+  if (!existsSync(dbPath)) return [];
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const prefix = clean.slice(0, Math.min(4, clean.length));
+    const rows = db.prepare(
+      "SELECT file_path, name, qualified_name, signature, start_line, is_exported FROM nodes WHERE kind != 'file' AND (name LIKE ? OR qualified_name LIKE ? OR LOWER(name) LIKE ?) LIMIT 400",
+    ).all(`${prefix}%`, `%${prefix}%`, `%${qLow.slice(0, 4)}%`) as Array<{
+      file_path: string; name: string; qualified_name: string; signature: string; start_line: number; is_exported: number;
+    }>;
+    const scored: Array<{ path: string; line: number; symbol: string; preview: string; dist: number; exp: number }> = [];
+    const seen = new Set<string>();
+    for (const r of rows) {
+      const name = String(r.name ?? "");
+      const qname = String(r.qualified_name ?? name);
+      const d1 = levenshteinSmall(qLow, name.toLowerCase());
+      const d2 = levenshteinSmall(qLow, qname.toLowerCase());
+      const dist = Math.min(d1, d2);
+      const isPrefix = name.toLowerCase().startsWith(qLow) || qLow.startsWith(name.toLowerCase());
+      if (dist > 2 && !isPrefix) continue;
+      const abs = resolve(canonRoot, String(r.file_path ?? ""));
+      const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
+      const disp = rel && !rel.startsWith("..") ? rel : String(r.file_path ?? "");
+      const key = `${disp}::${qname}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      scored.push({
+        path: disp,
+        line: Math.max(1, Number(r.start_line ?? 1)),
+        symbol: qname,
+        preview: String(r.signature ?? "").trim(),
+        dist: isPrefix ? Math.min(dist, 1) : dist,
+        exp: Number(r.is_exported ?? 0),
+      });
+    }
+    scored.sort((a, b) => a.dist - b.dist || b.exp - a.exp || a.path.localeCompare(b.path));
+    return scored.slice(0, 5).map(({ path, line, symbol, preview }) => ({ path, line, symbol, preview }));
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -173,6 +253,7 @@ interface ResolvedRefsTarget {
   resolved: string;
   note?: string;
   ambiguous?: Array<{ path: string; line: number; symbol: string; preview: string }>;
+  didYouMean?: Array<{ path: string; line: number; symbol: string; preview: string }>;
   notFound?: boolean;
   clueSpineQuery?: string;
   valueTrace?: {
@@ -327,11 +408,13 @@ async function resolveBareOrFuzzyRefsTarget(
       for (const m of rawMatches as any[]) {
         const p = String(m?.path ?? "").trim();
         if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
+        const previewTxt = String(m?.text ?? "").trim();
+        if (LAZY_IMPORT_WRAPPER_RE.test(previewTxt)) continue;
         const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
         const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
         const display = rel && !rel.startsWith("..") ? rel : p;
         if (!byFile.has(display)) {
-          byFile.set(display, { path: display, line: Number(m?.line ?? 1), preview: String(m?.text ?? "").trim() });
+          byFile.set(display, { path: display, line: Number(m?.line ?? 1), preview: previewTxt });
         }
       }
       const candidates = [...byFile.values()];
@@ -403,6 +486,8 @@ async function resolveBareOrFuzzyRefsTarget(
         const p = String(m?.path ?? "").trim();
         if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
         const txt = String(m?.text ?? "").trim();
+        // Exclude caller-site lazy/dynamic import wrappers (`const X = lazy(() => import('./X'))`, `lazyWithChunkRetry(...)`)
+        if (LAZY_IMPORT_WRAPPER_RE.test(txt)) continue;
         const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
         const rel = relative(canonicalCwd, abs).replace(/\\/g, "/");
         const display = rel && !rel.startsWith("..") ? rel : p;
@@ -427,7 +512,17 @@ async function resolveBareOrFuzzyRefsTarget(
         const topTier = pool.filter(c => c.score === topScore);
         if (topTier.length === 1 && topScore >= 13) {
           const resolved = normalizeGraphTargetSpec(`${topTier[0]!.path}::${trimmed}`);
-          return { resolved, note: `[SYMBOL-RESOLVED: "${trimmed}" → ${topTier[0]!.path}::${trimmed}]` };
+          const otherStrong = pool
+            .slice(1)
+            .filter(c => strongDeclRe.test(c.preview))
+            .slice(0, 4);
+          const otherNote = otherStrong.length > 0
+            ? `\n[Competing definitions (${otherStrong.length}): ${otherStrong.map(c => `${c.path}:${c.line}`).join(", ")} — independent declarations, not callers]`
+            : "";
+          return {
+            resolved,
+            note: `[SYMBOL-RESOLVED: "${trimmed}" → ${topTier[0]!.path}::${trimmed}]${otherNote}`,
+          };
         }
         return {
           resolved: trimmed,
@@ -453,7 +548,8 @@ async function resolveBareOrFuzzyRefsTarget(
         }
       }
     } catch {}
-    return { resolved: trimmed, notFound: true };
+    const didYouMean = findFuzzySymbolDidYouMean(trimmed, projectRoot, canonicalCwd);
+    return { resolved: trimmed, notFound: true, ...(didYouMean.length > 0 ? { didYouMean } : {}) };
   }
 
   return { resolved: trimmed };
@@ -462,6 +558,7 @@ const LEGACY_REFS_ARGS = Symbol.for("jeito.refs.legacyArgs.v1");
 
 export const refsParams = S.object({
   target: S.string("File path, 'path:Symbol' / 'path::Symbol', data/DB/storage target, or directory prefix to inspect relationships for."),
+  queries: S.array(S.string(), "Optional 2..5 targets/symbols/files to fuse into one co-connected subgraph with hub-attenuated Bridge/Intersection Junctions and deduplicated #HASH islands."),
   include: S.array(S.string(), "Optional relationship categories: any subset of ['imports','callers','docs','coupled']. Defaults to ['imports','callers','docs']."),
   bridgeTo: S.string("Optional second endpoint (path, 'path:Symbol' / 'path::Symbol', or directory prefix) to find shortest causal paths."),
   runtimeOnly: S.boolean("When true, exclude TypeScript 'import type'/'export type' edges, type-only references, and test files."),
@@ -473,7 +570,7 @@ export const refsParams = S.object({
     description: "Optional view mode: 'default' (auto-enriches 'path:Symbol'/'path::Symbol' with edit-ready causal neighborhood + auto-routes data/DB/lock/storage targets to shared-state map, keeping imports/callers/docs intact), 'flat' (flat graph edges only without causal neighborhood), 'neighborhood' (1-call edit-ready causal packet), 'compare' (sibling peer outlier matrix), or 'state' (cross-file writers, readers, timers & sync-IO map).",
   },
   limit: S.number("Optional max items per section (1-100, default 15)."),
-}, ["target"]);
+}, []);
 
 export const REFS_OUTPUT_SCHEMA = {
   type: "object",
@@ -497,6 +594,9 @@ export const REFS_OUTPUT_SCHEMA = {
     expectation: { type: "object" },
     negativeProof: { type: "object" },
     trace: { type: "object" },
+    topology: { type: "object" },
+    fusion: { type: "object" },
+    conceptCluster: { type: "object" },
     candidates: { type: "array" },
     complete: { type: "boolean" },
     error: { type: "string" },
@@ -561,8 +661,11 @@ export function registerRefsTool(
       }
       const rawTarget = typeof rawParams?.target === "string" ? rawParams.target.trim() : "";
       const initialTarget = normalizeGraphTargetSpec(rawTarget);
-      if (!initialTarget) {
-        const error = "refs requires a non-empty target (file path or 'path:Symbol').";
+      const rawQueries: string[] = Array.isArray(rawParams?.queries)
+        ? rawParams.queries.filter((q: unknown): q is string => typeof q === "string").map((q: string) => q.trim()).filter(Boolean)
+        : [];
+      if (!initialTarget && rawQueries.length === 0) {
+        const error = "refs requires a non-empty target (file path, directory, symbol, or concept) or queries[] (2..5 targets).";
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
           isError: true,
@@ -570,6 +673,70 @@ export function registerRefsTool(
           structuredContent: { ok: false, status: "error" as const, target: "", complete: false, error },
         };
       }
+      const baseCwdEarly = ctx?.cwd ?? process.cwd();
+      const cwdEarly = typeof rawParams?.cwd === "string" && rawParams.cwd.trim()
+        ? resolve(baseCwdEarly, expandTilde(rawParams.cwd.trim()))
+        : baseCwdEarly;
+      // Wave 3A Superpower #2: Multi-Query Co-Connected Subgraph Fusion (`refs({ queries: [...] })`)
+      if (rawQueries.length >= 2) {
+        const sessionId = resolveSeenSessionId(ctx);
+        const branchEntries = ctx?.sessionManager?.getBranch?.();
+        const fusion = await buildMultiQuerySubgraphFusion({
+          queries: rawQueries.slice(0, 5),
+          cwd: cwdEarly,
+          sessionId,
+          branchEntries,
+          signal,
+          resolveSingleSeed: async (seedQuery: string) => {
+            const resInfo = await resolveBareOrFuzzyRefsTarget(normalizeGraphTargetSpec(seedQuery), cwdEarly, "default", signal);
+            if (resInfo.notFound) return {};
+            if (resInfo.ambiguous && resInfo.ambiguous.length > 0) {
+              const top = resInfo.ambiguous[0]!;
+              const abs = resolve(cwdEarly, expandTilde(top.path));
+              return {
+                path: top.path,
+                canonicalPath: existsSync(abs) ? canonicalExistingPath(abs) : undefined,
+                symbol: top.symbol,
+                line: top.line,
+              };
+            }
+            if (resInfo.valueTrace) {
+              return {
+                path: resInfo.valueTrace.displayPath,
+                canonicalPath: resInfo.valueTrace.canonicalPath,
+                symbol: resInfo.valueTrace.ownerName ? `${resInfo.valueTrace.ownerName}.${resInfo.valueTrace.varName}` : resInfo.valueTrace.varName,
+              };
+            }
+            const spec = parseTargetSpec(resInfo.resolved);
+            if (spec.filePart) {
+              const abs = resolve(cwdEarly, expandTilde(spec.filePart));
+              if (existsSync(abs) && statSync(abs).isFile()) {
+                return {
+                  path: spec.filePart,
+                  canonicalPath: canonicalExistingPath(abs),
+                  ...(spec.symbol ? { symbol: spec.symbol } : {}),
+                };
+              }
+            }
+            return {};
+          },
+        });
+        const targetLabel = rawQueries.slice(0, 5).join(" + ");
+        const structuredContent = {
+          ok: fusion.ok,
+          status: fusion.ok ? ("success" as const) : ("warning" as const),
+          target: targetLabel,
+          fusion,
+          complete: fusion.complete,
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: fusion.text }],
+          details: { target: targetLabel, mode: "subgraph_fusion", complete: fusion.complete, ...(fusion.seen.length > 0 ? { seen: fusion.seen } : {}) },
+          structuredContent,
+        };
+      }
+      const effectiveInitialTarget = initialTarget || normalizeGraphTargetSpec(rawQueries[0] ?? "");
 
       const viewOmitted = rawParams?.view === undefined;
       const rawView = viewOmitted ? "default" : String(rawParams.view).trim().toLowerCase();
@@ -592,15 +759,27 @@ export function registerRefsTool(
         : 15;
 
       // Resolve bare symbols ("applyPatch", "SnapshotStore.record", "PatchSection") and fuzzy file::symbol targets BEFORE view dispatch!
-      const resolvedTargetInfo = await resolveBareOrFuzzyRefsTarget(initialTarget, cwd, rawView, signal);
+      const resolvedTargetInfo = await resolveBareOrFuzzyRefsTarget(effectiveInitialTarget, cwd, rawView, signal);
       if (resolvedTargetInfo.notFound) {
-        const error = `Symbol or file not found: '${rawTarget}'. Pass an existing file path, 'path::Symbol', or view: 'state' for shared-state keys.`;
-        const structuredContent = { ok: false, status: "error" as const, target: rawTarget, complete: true, error };
+        const displayReq = rawTarget || effectiveInitialTarget;
+        const dym = resolvedTargetInfo.didYouMean ?? [];
+        const dymLines = dym.length > 0
+          ? `\nDid you mean:\n${dym.map(c => `  - ${c.symbol} (${c.path}:${c.line})`).join("\n")}`
+          : "";
+        const error = `Symbol or file not found: '${displayReq}'. Pass an existing file path, 'path::Symbol', or view: 'state' for shared-state keys.`;
+        const structuredContent = {
+          ok: false,
+          status: "error" as const,
+          target: displayReq,
+          ...(dym.length > 0 ? { candidates: dym } : {}),
+          complete: true,
+          error,
+        };
         recordLastStructuredResult("refs", rawParams, structuredContent);
         return {
-          content: [{ type: "text" as const, text: `[refs: ${rawTarget}]\n${error}` }],
+          content: [{ type: "text" as const, text: `[refs: ${displayReq}]\n${error}${dymLines}` }],
           isError: true,
-          details: { target: rawTarget, complete: true },
+          details: { target: displayReq, complete: true },
           structuredContent,
         };
       }
@@ -628,17 +807,54 @@ export function registerRefsTool(
       const targetResolveNote = resolvedTargetInfo.note;
 
       // Clue -> Execution Spine for multi-word clues / error messages / feature phrases
+      // Wave 3A Superpower #3: Plain-English Concept -> Connected Cluster Pinning (`potion-code-16M-v2` + BM25F + graph)
       if (resolvedTargetInfo.clueSpineQuery && rawView === "default" && !rawParams?.bridgeTo && !rawParams?.to && !rawParams?.cycles) {
         const sessionId = resolveSeenSessionId(ctx);
         const branchEntries = ctx?.sessionManager?.getBranch?.();
-        const spine: SpineTraceResult = await buildClueSpineTrace({
-          query: resolvedTargetInfo.clueSpineQuery,
-          cwd,
-          limit,
-          sessionId,
-          branchEntries,
-          signal,
-        });
+        const clueQ = resolvedTargetInfo.clueSpineQuery;
+        const words = clueQ.trim().split(/\s+/).filter(Boolean);
+        const looksLikeConceptQuestion = words.length >= 4
+          || /^(?:how|where|what|why|when|which)\b/i.test(clueQ.trim());
+        const [spine, conceptRes] = await Promise.all([
+          buildClueSpineTrace({
+            query: clueQ,
+            cwd,
+            limit,
+            sessionId,
+            branchEntries,
+            signal,
+          }),
+          buildConceptClusterReport({
+            query: clueQ,
+            cwd,
+            limit: Math.min(4, limit),
+            sessionId,
+            branchEntries,
+            signal,
+          }).catch(() => undefined),
+        ]);
+        const spineHasExactPhrase = spine.ok && /exact phrase/i.test(spine.flowHeader);
+        if (conceptRes && conceptRes.ready && conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase))) {
+          const structuredContent = {
+            ok: conceptRes.ok,
+            status: conceptRes.lowConfidence ? ("warning" as const) : ("success" as const),
+            target: rawTarget || effectiveInitialTarget,
+            conceptCluster: conceptRes,
+            ...(spine.ok ? { trace: spine } : {}),
+            complete: conceptRes.complete,
+          };
+          recordLastStructuredResult("refs", rawParams, structuredContent);
+          return {
+            content: [{ type: "text" as const, text: conceptRes.text }],
+            details: {
+              target: rawTarget || effectiveInitialTarget,
+              mode: "concept_cluster",
+              complete: conceptRes.complete,
+              ...(conceptRes.seen.length > 0 ? { seen: conceptRes.seen } : {}),
+            },
+            structuredContent,
+          };
+        }
         const structuredContent = {
           ok: spine.ok,
           status: spine.ok ? ("success" as const) : ("error" as const),
@@ -984,6 +1200,23 @@ export function registerRefsTool(
       };
       const targetIsDir = isDirPath(target);
       const toIsDir = isDirPath(bridgeTo);
+      // Wave 3A Superpower #1: 1-Screen Subsystem Architecture Topology on Directory Targets (`refs("frontend/src/workbench")`)
+      if (targetIsDir && !bridgeTo && !cycles && !expectExpr && rawView !== "flat") {
+        const topo = await buildDirTopologyReport({ target, cwd, limit, signal });
+        const structuredContent = {
+          ok: topo.ok,
+          status: topo.ok ? ("success" as const) : ("warning" as const),
+          target,
+          topology: topo,
+          complete: topo.complete,
+        };
+        recordLastStructuredResult("refs", rawParams, structuredContent);
+        return {
+          content: [{ type: "text" as const, text: topo.text }],
+          details: { target, mode: "dir_topology", complete: topo.complete },
+          structuredContent,
+        };
+      }
       const useReach = cycles || targetIsDir || toIsDir || (Boolean(bridgeTo) && runtimeOnly);
       const hasExplicitInclude = Array.isArray(rawParams?.include) && rawParams.include.length > 0;
       const vaultTargetCanonical = (() => {

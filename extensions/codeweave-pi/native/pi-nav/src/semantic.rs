@@ -51,15 +51,11 @@ static MODEL_CACHE: OnceLock<Mutex<HashMap<ModelCacheKey, Arc<StaticModel>>>> = 
 fn model_cache() -> &'static Mutex<HashMap<ModelCacheKey, Arc<StaticModel>>> {
     MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
-#[cfg(any(feature = "napi-addon", test))]
 const HF_MODEL_REPO_DIR: &str = "models--minishlab--potion-code-16M-v2";
 
-#[cfg(feature = "napi-addon")]
 type DiscoveryEnvKey = (Option<String>, Option<String>, Option<String>, Option<String>);
-#[cfg(feature = "napi-addon")]
 static DISCOVERED_MODEL_CACHE: OnceLock<Mutex<Option<(DiscoveryEnvKey, Option<PathBuf>)>>> = OnceLock::new();
 
-#[cfg(any(feature = "napi-addon", test))]
 fn verify_model_dir_fast_then_sha256(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -81,7 +77,6 @@ fn verify_model_dir_fast_then_sha256(dir: &Path) -> bool {
 /// `$XDG_CACHE_HOME/huggingface/hub`, and `~/.cache/huggingface/hub` for a
 /// snapshot whose `config.json`, `tokenizer.json`, and `model.safetensors`
 /// match the exact pinned SHA-256 digests in `ASSETS`.
-#[cfg(feature = "napi-addon")]
 pub(crate) fn discover_local_model_dir() -> Option<PathBuf> {
     let env_explicit = std::env::var("PI_NAV_SEMANTIC_MODEL_DIR")
         .ok()
@@ -122,7 +117,6 @@ pub(crate) fn discover_local_model_dir() -> Option<PathBuf> {
     found
 }
 
-#[cfg(any(feature = "napi-addon", test))]
 fn discover_local_model_dir_uncached(
     explicit: Option<&str>,
     hf_home: Option<&str>,

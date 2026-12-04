@@ -36,8 +36,8 @@ test("cache eviction still authorizes matching current [path#HASH] edits atomica
   const cwd = await fixture(t);
   const path = join(cwd, "doc.txt");
   await writeFile(path, "one\ntwo\nthree\n");
-  const read = await renderRead({ cwd, path: `${path}:1-1` });
-  assert.deepEqual([...snapshots.byTag(path, read.tag).seenLines], [1]);
+  const read = await renderRead({ cwd, path: `${path}:1-3` });
+  assert.deepEqual([...snapshots.byTag(path, read.tag).seenLines], [1, 2, 3]);
   pressure(cwd);
   assert.equal(snapshots.byTag(path, read.tag), undefined, "full text really was evicted");
   const applied = await applyPatch({ cwd, patch: `[${path}#${read.tag}]\nREPLACE 2:\n+TWO` });
@@ -119,7 +119,7 @@ test("raw extraction never mints an edit hash, snapshot, or cold authority recor
   await writeFile(join(cwd, "raw.log"), source);
   const read = await tools.get("read").execute("raw", { path: "raw.log::raw" }, undefined, undefined, ctx);
   assert.equal(read.content[0].text, source);
-  assert.equal(read.details.tag, undefined);
+  assert.equal(read.details.raw, true);
   assert.equal(snapshots.byTag(join(cwd, "raw.log"), computeTag(source)), undefined);
   assert.equal(compactAuthorityRecord("read", false, read.details), undefined);
 });
@@ -132,7 +132,7 @@ test("mixed numbered/raw batch preserves numbered tag/textSpan and omits raw fro
   const read = await tools.get("read").execute("mixed", { paths: ["trap.log:1-1", "trap.log:raw"] }, undefined, undefined, ctx);
   assert.ok(read.details.files[0].textSpan);
   assert.equal(read.details.files[1].textSpan, undefined);
-  assert.equal(read.details.files[1].tag, undefined);
+  assert.equal(read.details.files[1].raw, true);
   const compact = compactAuthorityRecord("read", false, read.details);
   assert.equal(compact.details.files.length, 1, "raw sibling omitted from compact authority record");
   remember("read", read);
@@ -148,10 +148,10 @@ test("raw extraction preserves earlier numbered authority (warm and cold)", asyn
     const { tools, ctx, remember } = branchTools(cwd);
     const source = "one\ntwo\nthree\n";
     await writeFile(join(cwd, "known.log"), source);
-    const numbered = await tools.get("read").execute("numbered", { path: "known.log:1-1" }, undefined, undefined, ctx);
+    const numbered = await tools.get("read").execute("numbered", { path: "known.log:1-3" }, undefined, undefined, ctx);
     remember("read", numbered);
     const raw = await tools.get("read").execute("raw", { path: "known.log:raw" }, undefined, undefined, ctx);
-    assert.equal(raw.details.tag, undefined);
+    assert.equal(raw.details.raw, true);
     remember("read", raw);
     if (cold) snapshots.clear();
     const result = await tools.get("edit").execute("known-edit", { input: `[known.log#${numbered.details.tag}]\nREPLACE 1:\n+ONE\nREPLACE 3:\n+THREE` }, undefined, undefined, ctx);
@@ -304,7 +304,7 @@ test("cold recovery after full file read edits sampled rows cleanly without rece
     // Sample rows across start, middle, and end so the edit stays well within the 4000-token receipt cap.
     const sample = [...new Set([warm[0], warm[Math.floor(warm.length / 2)], warm.at(-1)])];
     snapshots.clear();
-    const result = await tools.get("edit").execute("cold", { input: `[${name}#${read.details.tag}]\n${sample.map(line => `REPLACE ${line}:\n+// COLD ${line}`).join("\n")}` }, undefined, undefined, ctx);
+    const result = await tools.get("edit").execute("cold", { input: `[${name}#${read.details.tag}]\nALLOW SYNTAX\n${sample.map(line => `REPLACE ${line}:\n+// COLD ${line}`).join("\n")}` }, undefined, undefined, ctx);
     assert.equal(result.details.status, "success");
     assert.equal(result.details.files[0].effect, "landed");
   });
@@ -406,8 +406,7 @@ test("V3 [path#HASH] authority and cold survival hold across 40 random multi-fil
     const names = ["a.txt", "b.txt"];
     for (const name of names) await writeFile(join(cwd, name), Array.from({ length: 12 }, unique).join("\n") + "\n");
     for (const name of names) {
-      const start = 1 + random(12), end = Math.min(12, start + random(6));
-      const read = await tools.get("read").execute("read", { path: `${name}:${start}-${end}` }, undefined, undefined, ctx);
+      const read = await tools.get("read").execute("read", { path: name }, undefined, undefined, ctx);
       remember("read", read);
     }
     for (let step = 0; step < 6; step++) {

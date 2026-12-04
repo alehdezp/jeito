@@ -1383,7 +1383,7 @@ function defaultExactIntervals(lines: string[], normalized: string, filePath = "
  */
 export function buildMarkdownScopePin(lines: readonly string[], startLine: number): string | undefined {
   if (!Number.isInteger(startLine) || startLine <= 1 || lines.length === 0) return undefined;
-  const limit = Math.min(startLine - 1, lines.length);
+  const limit = Math.min(startLine, lines.length);
   const stack: Array<{ level: number; hashes: string; title: string; line: number }> = [];
   let inFence = false;
   let fenceChar = "";

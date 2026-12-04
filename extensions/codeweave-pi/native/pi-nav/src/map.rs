@@ -99,32 +99,30 @@ pub(crate) fn generate_typed(
         let byte_len = meta.as_ref().map_or(0, std::fs::Metadata::len);
         let tokens = estimate_tokens(byte_len);
         let file_type = detect_file_type(path);
-        let typed_symbols = match file_type {
-            FileType::Code(lang) => std::fs::read_to_string(path)
-                .ok()
-                .map(|content| {
-                    let mut symbols = Vec::new();
-                    collect_outline_symbols(
-                        &crate::lang::outline::get_outline_entries(&content, lang),
-                        &mut symbols,
-                    );
-                    symbols
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let symbols = match file_type {
-            FileType::Code(_) => {
+        let (typed_symbols, symbols) = match file_type {
+            FileType::Code(lang) => {
+                let content = std::fs::read_to_string(path).ok();
+                let typed = content
+                    .as_deref()
+                    .map(|text| {
+                        let mut syms = Vec::new();
+                        collect_outline_symbols(
+                            &crate::lang::outline::get_outline_entries(text, lang),
+                            &mut syms,
+                        );
+                        syms
+                    })
+                    .unwrap_or_default();
                 let mtime = meta
                     .and_then(|value| value.modified().ok())
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 let outline = cache.get_or_compute(path, mtime, || {
-                    let content = std::fs::read_to_string(path).unwrap_or_default();
-                    outline::generate(path, file_type, &content, content.as_bytes(), true)
+                    let text = content.as_deref().unwrap_or("");
+                    outline::generate(path, file_type, text, text.as_bytes(), true)
                 });
-                Some(extract_symbol_names(&outline))
+                (typed, Some(extract_symbol_names(&outline)))
             }
-            _ => None,
+            _ => (Vec::new(), None),
         };
         tree.entry(parent.clone()).or_default().push(TreeFileEntry {
             name,

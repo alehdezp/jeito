@@ -73,14 +73,16 @@ export function registerFindTool(
         rejectObsoleteNavigationParams("find", params, ["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget", "maxEntries"]);
         const pattern = typeof params.pattern === "string" ? params.pattern.trim() : "";
         const patterns = Array.isArray(params.patterns) ? params.patterns.map((item: unknown) => typeof item === "string" ? item.trim() : "") : undefined;
-        if (Boolean(pattern) === Boolean(patterns?.length)) throw new ToolCallValidationError("find requires exactly one of pattern or non-empty patterns.", { received: { pattern: params.pattern, patterns: params.patterns } });
+        if (pattern && patterns?.length) throw new ToolCallValidationError("find requires exactly one of pattern or non-empty patterns.", { received: { pattern: params.pattern, patterns: params.patterns } });
         if (patterns?.some((item: string) => !item)) throw new ToolCallValidationError("find patterns must contain only non-empty strings.", { received: params.patterns });
+        const effectivePattern = !pattern && !patterns?.length ? "*" : (pattern || undefined);
+        const defaultBareLimit = !pattern && !patterns?.length && params.maxEntries === undefined && !inCodemode ? 50 : undefined;
         const type = normalizedEnum(params.type ?? "any", "find type", ["any", "file", "directory"], normalizations);
         const visibility = normalizedEnum(params.visibility ?? "project", "find visibility", ["project", "all"], normalizations);
         const sort = normalizedEnum(params.sort ?? "mtime", "find sort", ["mtime", "path"], normalizations);
         const budget = params.budget === undefined ? undefined : normalizedInteger(params.budget, "find budget", 1, 1, 1_000_000, normalizations);
-        const maxEntries = params.maxEntries === undefined ? undefined : normalizedInteger(params.maxEntries, "find limit", 50, 1, 2_000, normalizations);
-        request = { ...params, pattern: pattern || undefined, patterns, type, visibility, sort, budget, maxEntries };
+        const maxEntries = params.maxEntries === undefined ? defaultBareLimit : normalizedInteger(params.maxEntries, "find limit", 50, 1, 2_000, normalizations);
+        request = { ...params, pattern: effectivePattern, patterns, type, visibility, sort, budget, maxEntries };
       } catch (error) {
         const invalid = boundedInvalidToolCallResult("find", asToolCallValidationError(error, { accepted: ["{pattern:'README.md', scope:'.'}", "{patterns:['*.test.mjs','docs/**/*.md'], scope:'.'}"], guidance: ["Supply pattern or patterns, never both."], received: params }));
         return { ...invalid, structuredContent: structuredFindError(validationIssue(invalid)) };
@@ -124,6 +126,15 @@ export function registerFindTool(
           // The backend owns complete entry units. A single bounded rescan
           // reuses its fitter rather than parsing or clipping a rendered list.
           let text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
+          if (typeof request.scope === "string" && request.scope.trim() && request.scope.trim() !== ".") {
+            const relScope = relative(effectiveCwd, resolved.scope).replace(/\\/g, "/").replace(/\/+$/, "") || request.scope.trim().replace(/\/+$/, "");
+            if (relScope && relScope !== "." && !text.includes(`Scope: ${relScope}/`)) {
+              const nlIdx = text.indexOf("\n");
+              text = nlIdx >= 0
+                ? `${text.slice(0, nlIdx)}\nScope: ${relScope}/${text.slice(nlIdx)}`
+                : `${text}\nScope: ${relScope}/`;
+            }
+          }
           const completeness = output.structured.completeness;
           let complete = completeness.complete !== false;
           const returned = Number(completeness.returned ?? 0);
@@ -324,6 +335,9 @@ export function registerFindTool(
           // Native budgets use bytes/4. 875 reserves <=3,500 entry bytes,
           // leaving wrapper space; the complete reply is still counted exactly.
           nativeArgs.budget = retryBudget;
+          if (!inCodemode && (request.maxEntries === undefined || request.maxEntries > 50)) {
+            request.maxEntries = 50;
+          }
         }
         return withheldDiscoveryReply(`The complete reply cannot fit ${replyTokenCap.toLocaleString("en-US")} reference tokens, even after bounded native fitting. Narrow scope or use fewer, shorter patterns; no absence claim is made.`);
       } catch (error) {

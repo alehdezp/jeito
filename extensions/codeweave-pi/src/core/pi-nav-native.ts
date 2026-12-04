@@ -1422,9 +1422,12 @@ export type PiNavSeamAuditOverride = { path: string; content: string | null };
 /** Query `pi-nav`'s read-only `graph.sqlite` (`refs`, `bridge`, `reach`, `connected`, `sibling_cowiring`, `hits_scores`, `seam_audit`, `affected_tests`). */
 export async function graphQueryWithPiNav<T extends Record<string, unknown> = Record<string, unknown>>(request: {
   root: string;
-  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests";
+  op: "refs" | "bridge" | "reach" | "connected" | "sibling_cowiring" | "hits_scores" | "seam_audit" | "affected_tests" | "dir_topology" | "subgraph_fusion" | "concept_cluster";
   target?: string;
   targets?: Array<{ path: string; ranges?: Array<[number, number]> } | string>;
+  seeds?: Array<Record<string, unknown>>;
+  query?: string;
+  scope?: string;
   bridgeTo?: string;
   from?: string;
   to?: string;
@@ -1450,6 +1453,9 @@ export async function graphQueryWithPiNav<T extends Record<string, unknown> = Re
   const args: Record<string, unknown> = { ...(request.extraArgs ?? {}), op: request.op };
   if (request.target !== undefined) args.target = request.target;
   if (request.targets !== undefined) args.targets = request.targets;
+  if (request.seeds !== undefined) args.seeds = request.seeds;
+  if (request.query !== undefined) args.query = request.query;
+  if (request.scope !== undefined) args.scope = request.scope;
   if (request.bridgeTo !== undefined) args.bridgeTo = request.bridgeTo;
   if (request.from !== undefined) args.from = request.from;
   if (request.to !== undefined) args.to = request.to;

@@ -136,13 +136,21 @@ function classifyClaimCategory(item: any, fullText: string, docHead = ""): DocsC
 
 function pickBestClaimText(fullText: string, query: string): string {
   const terms = queryTerms(query);
-  const cleanedLines = fullText
+  // Strip leading YAML frontmatter block (`---\n...\n---`) so `tags:`, `title:`, `updated:` never become claims!
+  const withoutFrontmatter = fullText.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+  const cleanedLines = withoutFrontmatter
     .split(/\r?\n/)
     .map(l => l.replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim())
-    .filter(l => l.length >= 12 && !l.startsWith("```") && !l.startsWith("---"));
+    .filter(l =>
+      l.length >= 12
+      && !l.startsWith("```")
+      && !l.startsWith("---")
+      && !/^!\[[^\]]*\]\([^)]*\)/.test(l)
+      && !/^(?:tags|title|description|status|created|updated|owns|related|audience|supersedes|superseded_by|author|date)\s*:/i.test(l),
+    );
 
   if (cleanedLines.length === 0) {
-    return fullText.replace(/\s+/g, " ").trim().slice(0, 260);
+    return withoutFrontmatter.replace(/\s+/g, " ").trim().slice(0, 260);
   }
 
   let bestLine = cleanedLines[0]!;

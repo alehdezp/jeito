@@ -801,6 +801,12 @@ export function computeDataShapeDigest(
       } else {
         acc.types.add(t);
         acc.typeCounts.set(t, (acc.typeCounts.get(t) ?? 0) + 1);
+        if (t === "bool" && typeof v === "boolean") {
+          const bkey = v ? "true" : "false";
+          const prev = acc.valueCounts.get(bkey);
+          if (prev) prev.count++;
+          else acc.valueCounts.set(bkey, { count: 1, firstRow: rowIdx });
+        }
         rowBytes += k.length + 9;
       }
     }
@@ -908,6 +914,20 @@ export function computeDataShapeDigest(
     } else if (type === "num" && acc.finiteNumCount > 0) {
       shape.min = acc.min;
       shape.max = acc.max;
+    } else if (type === "bool" && acc.valueCounts.size === 2) {
+      const boolTotal = acc.typeCounts.get("bool") ?? acc.presentCount;
+      const sortedBool = [...acc.valueCounts.entries()]
+        .map(([val, info]) => ({ value: val, count: info.count, firstRow: info.firstRow }))
+        .sort((a, b) => b.count - a.count || a.firstRow - b.firstRow);
+      shape.uniqueCount = 2;
+      shape.topValues = sortedBool.slice(0, 1);
+      const minority = sortedBool[1]!;
+      const rareThreshold = Math.max(2, Math.floor(boolTotal * 0.05));
+      if (boolTotal >= 5 && minority.count <= rareThreshold && minority.count < sortedBool[0]!.count) {
+        shape.rareValues = [minority];
+        rareValueLookup.set(col, new Set([minority.value]));
+        hasAnyAnomalySignal = true;
+      }
     } else if ((type === "obj" || type === "arr") && acc.objCount > 0) {
       const avg = Math.round(acc.objBytesSum / acc.objCount);
       const med = computeDataMedian(acc.sizeSamples);
@@ -990,6 +1010,9 @@ export function computeDataShapeDigest(
         if (rareSet && typeof v === "string" && rareSet.has(v)) {
           score += 30;
           reasons.push(`rare:${col.name}=${JSON.stringify(v)}`);
+        } else if (rareSet && typeof v === "boolean" && rareSet.has(String(v))) {
+          score += 35;
+          reasons.push(`rare:${col.name}=${String(v)}`);
         }
         if (col.isSizeOutlier && col.medBytes !== undefined && col.medBytes > 0) {
           const b = typeof v === "string" ? v.length : estimateDataValueBytes(v);
@@ -1095,6 +1118,11 @@ export function computeDataShapeDigest(
         }
         return `${c.name}:str(${c.uniqueCount}u${noteSuffix})`;
       }
+    }
+    if (c.type === "bool" && c.rareValues && c.rareValues.length > 0 && c.topValues && c.topValues.length > 0) {
+      const head = c.topValues[0]!;
+      const rare = c.rareValues[0]!;
+      return `${c.name}:bool(${head.value}:${head.count}, rare:${rare.value}:${rare.count} @r${rare.firstRow}${noteSuffix})`;
     }
     return notes.length > 0 ? `${c.name}:${c.type}(${notes.join(", ")})` : `${c.name}:${c.type}`;
   });
@@ -1458,9 +1486,10 @@ export function projectDataSlice(
     });
   }
 
-  const gcf = gcfRowsForEncode.length > 0
+  const rawGcf = gcfRowsForEncode.length > 0
     ? encodeGeneric(sanitizeForSerialization({ [tableName]: gcfRowsForEncode })).trimEnd()
-    : `GCF profile=generic\n## ${tableName} [0]`;
+    : `## ${tableName} [0]`;
+  const gcf = rawGcf.replace(/^GCF profile=generic\r?\n/, "");
 
   return {
     tableName,

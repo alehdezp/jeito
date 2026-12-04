@@ -266,9 +266,13 @@ test("wide unchanged context lands cleanly and grants full #NEW_HASH follow-up a
   const path = join(cwd, "wide-authority.txt");
   const lines = Array.from({ length: 24 }, (_, index) => `row ${index + 1}`);
   await writeFile(path, `${lines.join("\n")}\n`);
-  const h = header((await renderRead({ cwd, path: `${path}:2-3` })).text);
+  // Partial-island seenLines safety: unseen lines 1 & 4..24 refuse until read; full read grants full authority.
+  const partialH = header((await renderRead({ cwd, path: `${path}:2-3` })).text);
   const body = [...lines];
   body[2] = "NEW";
+  const refusedUnseen = await applyPatchResult({ cwd, patch: `${partialH}\nREPLACE 1..24:\n${body.map(line => `+${line}`).join("\n")}` });
+  assert.equal(refusedUnseen.details.status, "error");
+  const h = header((await renderRead({ cwd, path: `${path}:1-24` })).text);
   const result = await applyPatchResult({ cwd, patch: `${h}\nREPLACE 1..24:\n${body.map(line => `+${line}`).join("\n")}\nINSERT BEFORE 2:\n+INS` });
   assert.equal(result.details.status, "success");
   assert.equal(await readFile(path, "utf8"), `${[lines[0], "INS", lines[1], "NEW", ...lines.slice(3)].join("\n")}\n`);

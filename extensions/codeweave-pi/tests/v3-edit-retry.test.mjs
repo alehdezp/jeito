@@ -20,7 +20,11 @@ test("RETRY ceremony is retired and multi-operation edits under matching [path#H
   const cwd = await fixture();
   const path = join(cwd, "direct.txt");
   await writeFile(path, "one\ntwo\nthree\n");
-  const read = (await renderRead({ cwd, path: `${path}:1-1,3-3` })).text;
+  // Partial-island seenLines guard: editing unseen line 2 after reading only 1,3 refuses safely.
+  const partialRead = (await renderRead({ cwd, path: `${path}:1-1,3-3` })).text;
+  const blocked = await applyPatch({ cwd, patch: `${header(partialRead)}\nREPLACE 1:\n+ONE\nREPLACE 2:\n+TWO\nREPLACE 3:\n+THREE` });
+  assert.equal(blocked.details.status, "error");
+  const read = (await renderRead({ cwd, path: `${path}:1-3` })).text;
   const landed = await applyPatch({ cwd, patch: `${header(read)}\nREPLACE 1:\n+ONE\nREPLACE 2:\n+TWO\nREPLACE 3:\n+THREE` });
   assert.equal(landed.details.status, "success");
   assert.deepEqual(landed.details.residuals, []);

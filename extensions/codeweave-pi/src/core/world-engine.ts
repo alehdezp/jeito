@@ -800,11 +800,19 @@ export async function shootoutWorlds(options: WorldShootoutOptions): Promise<Wor
   };
 
   // Run ALL candidate plans in parallel across independent CoW worlds!
-  const matrix = await Promise.all(planEntries.map(evaluateOnePlan));
+  const fullMatrix = await Promise.all(planEntries.map(evaluateOnePlan));
   const plans: Record<string, WorldShootoutPlanResult> = {};
-  for (const row of matrix) plans[row.name] = row;
+  for (const row of fullMatrix) plans[row.name] = row;
+  // Keep compact non-duplicated summary rows in `matrix` (bulky `testOutput` and detail arrays live once in `plans[name]`)
+  const matrix = fullMatrix.map(row => ({
+    ...row,
+    testOutput: undefined,
+    brokenCallerDetails: [],
+    promiseViolationDetails: [],
+    survivingMutantDetails: [],
+  }));
 
-  const ranked = [...matrix].sort((a, b) =>
+  const ranked = [...fullMatrix].sort((a, b) =>
     planPenaltyScore(a) - planPenaltyScore(b) || a.name.localeCompare(b.name),
   );
   const best = ranked[0];
@@ -814,13 +822,13 @@ export async function shootoutWorlds(options: WorldShootoutOptions): Promise<Wor
   const elapsedMs = Number((performance.now() - started).toFixed(2));
 
   return {
-    ok: matrix.some(r => r.ok),
-    status: matrix.some(r => r.ok) ? "ready" : "error",
+    ok: fullMatrix.some(r => r.ok),
+    status: fullMatrix.some(r => r.ok) ? "ready" : "error",
     plans,
     matrix,
     ...(recommended ? { recommended } : {}),
     elapsedMs,
-    text: formatShootoutMatrix(matrix, recommended, elapsedMs),
+    text: formatShootoutMatrix(fullMatrix, recommended, elapsedMs),
   };
 }
 
@@ -1337,23 +1345,31 @@ export function resolvePackageTestRunner(
     };
   }
 
-  // 4. Non-JS ecosystem detection when no package.json exists (e.g. Repo Pulse / polyglot repos)
-  if (!pkgJson && !options.lang && !runnerHint) {
-    if (existsSync(join(absPkgRoot, "pyproject.toml")) || existsSync(join(absPkgRoot, "pytest.ini")) || existsSync(join(absPkgRoot, "setup.cfg"))) {
-      const foundPy = findPythonVenvBin(absPkgRoot, workspaceRoot);
-      let displayPy = "python3";
+  // 4. Non-JS ecosystem detection when no package.json exists OR package.json has no scripts.test / JS runner (e.g. Travel Ruter polyglot repo)
+  const noJsTestConfig = !pkgJson || (!testScript && !hasVitestConfig && !allDeps.vitest && !allDeps.jest);
+  if (noJsTestConfig && !options.lang && !runnerHint) {
+    const pyDir = (existsSync(join(absPkgRoot, "pyproject.toml")) || existsSync(join(absPkgRoot, "pytest.ini")) || existsSync(join(absPkgRoot, "setup.cfg")))
+      ? absPkgRoot
+      : (existsSync(join(absPkgRoot, "backend", "pyproject.toml")) || existsSync(join(absPkgRoot, "backend", "pytest.ini")))
+        ? join(absPkgRoot, "backend")
+        : undefined;
+    if (pyDir) {
+      const foundPy = findPythonVenvBin(pyDir, workspaceRoot ?? absPkgRoot) ?? findPythonVenvBin(absPkgRoot, workspaceRoot);
+      const hasUv = existsSync(join(absPkgRoot, "uv.lock")) || existsSync(join(pyDir, "uv.lock"));
+      let displayPy = hasUv ? "uv run" : "python3";
       if (foundPy) {
         const relPy = relative(absPkgRoot, foundPy).replace(/\\/g, "/");
         displayPy = relPy && !relPy.startsWith("..") ? relPy : probeShellQuote(foundPy);
       }
+      const pyCmd = foundPy ? `${displayPy} -m pytest` : (hasUv ? "uv run pytest" : "python3 -m pytest");
       return {
         runner: "pytest",
         source: foundPy ? "local_bin" : "ecosystem_fallback",
-        binName: "python3",
+        binName: hasUv && !foundPy ? "uv" : "python3",
         binPath: foundPy,
-        subcommandArgs: ["-m", "pytest"],
+        subcommandArgs: hasUv && !foundPy ? ["run", "pytest"] : ["-m", "pytest"],
         envPrefix: [],
-        command: `${displayPy} -m pytest`,
+        command: pyCmd,
       };
     }
     if (existsSync(join(absPkgRoot, "Cargo.toml"))) {

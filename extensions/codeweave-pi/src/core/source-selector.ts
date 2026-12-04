@@ -650,6 +650,24 @@ async function resolveQualifiedContainerMember(params: {
   for (let ln = pStart; ln <= pEnd; ln++) {
     const line = params.lines[ln - 1] ?? "";
     if (openedBrace && braceDepth === 1 && memberLineRe.test(line)) {
+      // Slice the member/method's exact AST span instead of dumping the entire 250L+ enclosing class!
+      let mEnd = ln;
+      let mBrace = 0;
+      let mOpened = false;
+      for (let scan = ln; scan <= pEnd; scan++) {
+        const sline = params.lines[scan - 1] ?? "";
+        for (let ci = 0; ci < sline.length; ci++) {
+          const ch = sline[ci];
+          if (ch === "{") { mBrace++; mOpened = true; }
+          else if (ch === "}") mBrace = Math.max(0, mBrace - 1);
+        }
+        mEnd = scan;
+        if (mOpened && mBrace === 0) break;
+        if (!mOpened && /[;,]\s*$/.test(sline.trim())) break;
+      }
+      if (mOpened || (pEnd - pStart + 1) > 40) {
+        return { interval: { start: ln, end: mEnd }, context: `member ${params.chunk}` };
+      }
       return { interval: { start: pStart, end: pEnd }, context: `member ${params.chunk}` };
     }
     for (let i = 0; i < line.length; i++) {

@@ -15,6 +15,7 @@ import { computeDigest, computeTag, type Snapshot, type SnapshotBlock, snapshots
 import { extractBlockSymbolInfo, matchSymbolInBlocks, resolveStructuralBlocks, structuralLanguage, type SyntaxDiagnostic } from "./structural-block-resolver.ts";
 import { assertTextLike, detectLineEnding, joinLogicalLines, normalizeToLF, restoreLineEndings, splitLogicalLines, stripBom } from "./text-normalize.ts";
 import { isWarm, primaryServerId, syncWarmDocuments, type LspDiagnostic } from "./lsp-client.ts";
+import { computeSignatureCascade, diffExportedSignatures, extractNewWarmLspErrors, type WarmLspConsumerError } from "./signature-cascade.ts";
 import { peekWarmDiagnostics, queryWarmCodeActions, validateLspPaths, type LspFileResult, type LspValidationResult } from "./lsp-validation.ts";
 import { callAnalysisNavigation } from "./pi-nav-native.ts";
 import { areCompatibleCodeLanguages, CODE_EDGE_EXTS, findDirectImportersFast } from "./edges-footer.ts";
@@ -264,7 +265,7 @@ export async function preparePatchDryRun(params: {
         after: item.afterNormalized,
         signal: params.signal,
         resolveDiagnostics: params.syntaxResolver,
-        mode: "refuse",
+        mode: "gate",
       });
       if (gate?.status === "worsened") {
         syntaxOk = false;
@@ -399,7 +400,7 @@ export async function applyPatch(params: {
       if (
         item.operation === "edit"
         && CODE_IMPACT_EXTS.has(extname(targetPath).toLowerCase())
-        && didEditTouchExportedDeclaration(item.beforeNormalized, item.afterNormalized, item.outcomes)
+        && diffExportedSignatures(targetPath, item.beforeNormalized, item.afterNormalized).kind === "breaking"
       ) {
         try {
           const projectRoot = detectProjectRoot(targetPath).root;
@@ -645,6 +646,7 @@ export async function applyPatch(params: {
   // Automatic inline warm LSP: when a server is ALREADY warm (zero cold-spawn
   // penalty), run a tight <=500ms check on landed code files (+ up to 3 warm 1-hop prod importers
   // when an exported declaration changed) and surface strictly newly introduced errors inline.
+  let warmLspConsumerErrors: WarmLspConsumerError[] = [];
   const warmAutoItems = prepared.filter(item =>
     !item.section.checkLsp
     && item.operation !== "delete"
@@ -681,79 +683,30 @@ export async function applyPatch(params: {
           validationParts,
         });
       }
-      // Surface strictly newly introduced severity === 1 (Error) diagnostics in 1-hop importers,
-      // seeding `[consumerPath#HASH]` in `SnapshotStore` + attaching `±2L` context for up to 2 broken consumers!
-      const oneHopBreakBlocks: string[] = [];
-      for (const impPath of importerPaths) {
-        const impCanon = canonicalMutationPath(impPath);
-        const file = lsp.files.find(result => result.path === impPath || result.path === impCanon || canonicalMutationPath(result.path) === impCanon);
-        if (!file || (file.status !== "diagnostics" && file.status !== ("ok" as unknown))) continue;
-        const diagLine = (d: any): number => {
-          const rLine = (d?.range as { start?: { line?: number } } | undefined)?.start?.line;
-          if (typeof rLine === "number" && Number.isFinite(rLine)) return rLine + 1;
-          if (typeof d?.line === "number" && Number.isFinite(d.line)) return d.line;
-          return 1;
-        };
-        const diagCol = (d: any): number => {
-          const rChar = (d?.range as { start?: { character?: number } } | undefined)?.start?.character;
-          if (typeof rChar === "number" && Number.isFinite(rChar)) return rChar + 1;
-          if (typeof d?.column === "number" && Number.isFinite(d.column)) return d.column;
-          return 1;
-        };
-        const beforeKeys = new Set(
-          (beforeDiagsByPath.get(impPath) ?? beforeDiagsByPath.get(impCanon) ?? [])
-            .filter(d => d.severity === 1)
-            .map(d => `${diagLine(d)}:${d.code ?? ""}:${d.message ?? ""}`),
-        );
-        const newErrors = file.diagnostics.filter(d =>
-          (d.severity === 1 || d.severity === undefined) && !beforeKeys.has(`${diagLine(d)}:${d.code ?? ""}:${d.message ?? ""}`),
-        );
-        if (newErrors.length === 0) continue;
-        const impDisp = displayPath(params.cwd, impPath);
-        const firstErr = newErrors[0]!;
-        const firstLine = diagLine(firstErr);
-        let snapTag = "";
-        let snippetLines: string[] = [];
-        try {
-          const rawContent = await readFile(impCanon, "utf8");
-          if (Buffer.byteLength(rawContent, "utf8") <= 512 * 1024) {
-            const normalized = normalizeToLF(stripBom(rawContent).text);
-            const lines = splitLogicalLines(normalized).lines;
-            const start = Math.max(1, firstLine - 2);
-            const end = Math.min(lines.length, firstLine + 2);
-            const seenLines: number[] = [];
-            for (let ln = start; ln <= end; ln++) {
-              seenLines.push(ln);
-              snippetLines.push(`  ${ln}:${lines[ln - 1] ?? ""}`);
-            }
-            const snap = snapshots.record(impCanon, normalized, seenLines);
-            snapTag = snap.tag;
-          }
-        } catch {}
-        const header = snapTag
-          ? `[1-Hop Break · ${impDisp}:${firstLine}#${snapTag}]`
-          : `[1-Hop Break · ${impDisp}:${firstLine}]`;
-        const errLines = newErrors.slice(0, 2).map(d =>
-          `  ${impDisp}:${diagLine(d)}:${diagCol(d)} error${d.code ? ` [${d.code}]` : ""}: ${d.message ?? "diagnostic"}`,
-        );
-        oneHopBreakBlocks.push([header, ...errLines, ...snippetLines].join("\n"));
-        if (oneHopBreakBlocks.length >= 2) break;
-      }
-      if (oneHopBreakBlocks.length > 0) {
-        validationParts.push(oneHopBreakBlocks.join("\n"));
+      if (importerPaths.length > 0) {
+        warmLspConsumerErrors = extractNewWarmLspErrors({
+          cwd: params.cwd,
+          importerPaths,
+          lspFiles: lsp.files,
+          beforeDiagsByPath,
+          canonicalFn: canonicalMutationPath,
+        });
       }
     } catch {
       for (const item of warmAutoItems) item.confirmation!.lsp = "unconfirmed";
     }
   }
 
-  // Lightweight post-edit blast-radius, lazy Git co-change hint, and high-risk file class notes (<= 120 ms, non-blocking).
+  // Unified AST-driven signature cascade (`0ms` body edits, `<35ms` breaking signature/prop/type edits)
+  // + high-risk file class notes + post-edit symbol span map.
   if (previews.length > 0 && !params.signal?.aborted) {
-    const impactFn = params.computeImpactHint ?? computePostEditImpactHint;
+    const customImpactFn = params.computeImpactHint;
+    let consumedWarmLspErrors = false;
     await Promise.all(previews.map(async preview => {
       const item = preview.item;
       if (item.operation !== "edit") return;
       const targetPath = item.destinationPath ?? item.absolutePath;
+      const targetCanon = canonicalMutationPath(targetPath);
       const afterText = item.finalText ?? item.afterNormalized;
       const touchedRanges = touchedLineRangesFromOutcomes(item.outcomes, item.beforeNormalized, afterText);
       const [notes, symbolMap] = await Promise.all([
@@ -762,12 +715,32 @@ export async function applyPatch(params: {
       ]);
       let hint: string | undefined;
       if (CODE_IMPACT_EXTS.has(extname(targetPath).toLowerCase())) {
-        const exportedChanged = didEditTouchExportedDeclaration(
-          item.beforeNormalized,
-          afterText,
-          item.outcomes,
-        );
-        hint = await impactFn(params.cwd, targetPath, item.display, params.signal, { exportedChanged }).catch(() => undefined);
+        if (customImpactFn) {
+          const exportedChanged = didEditTouchExportedDeclaration(item.beforeNormalized, afterText, item.outcomes);
+          hint = await customImpactFn(params.cwd, targetPath, item.display, params.signal, { exportedChanged }).catch(() => undefined);
+        } else {
+          const relevantWarmErrors = !consumedWarmLspErrors
+            ? warmLspConsumerErrors.filter(e => e.canonicalPath !== targetCanon)
+            : [];
+          if (relevantWarmErrors.length > 0) consumedWarmLspErrors = true;
+          const cascade = await computeSignatureCascade({
+            cwd: params.cwd,
+            absolutePath: targetPath,
+            canonicalPath: targetCanon,
+            display: item.display,
+            beforeText: item.beforeNormalized,
+            afterText,
+            warmLspErrors: relevantWarmErrors,
+            signal: params.signal,
+          }).catch(() => undefined);
+          if (cascade?.packetText) {
+            if (cascade.packetText.includes("[1-Hop Break")) {
+              validationParts.push(cascade.packetText);
+            } else {
+              hint = cascade.packetText;
+            }
+          }
+        }
       }
       const extras = [...(symbolMap ? [symbolMap] : []), ...(hint ? [hint] : []), ...notes];
       if (extras.length > 0) preview.text = `${preview.text}\n${extras.join("\n")}`;
@@ -1305,7 +1278,7 @@ function formatConcreteHunkLabel(hunk: ConcreteHunk): string {
   if (hunk.kind === "delete") return hunk.start === hunk.end ? `DELETE ${hunk.start}` : `DELETE ${hunk.start}..${hunk.end}`;
   if (hunk.position === "head") return "INSERT AT START";
   if (hunk.position === "tail") return "INSERT AT END";
-  return `INSERT ${hunk.position.toUpperCase()} ${hunk.lineNumber}`;
+  return `INSERT ${hunk.position.toUpperCase()} ${"lineNumber" in hunk ? hunk.lineNumber : 1}`;
 }
 
 function formatAuthoredHunkLabel(hunk: Hunk | undefined, fallbackOutcomes: ReadonlyArray<Extract<ChangeOutcome, { status: "accepted" | "repaired" }>>): string {
@@ -1343,8 +1316,8 @@ function formatHunkIndexRanges(oneBased: number[]): string {
   return parts.join(", ");
 }
 
-function clipDiagnosticRow(text: string): string {
-  return text.length > MISMATCH_MAX_COLS ? `${text.slice(0, MISMATCH_MAX_COLS - 1)}…` : text;
+function clipDiagnosticRow(text: string, maxCols = MISMATCH_MAX_COLS): string {
+  return text.length > maxCols ? `${text.slice(0, maxCols - 1)}…` : text;
 }
 
 function hunkBeforeSpan(hunk: ConcreteHunk, totalLines: number): { start: number; end: number } {
@@ -1355,7 +1328,7 @@ function hunkBeforeSpan(hunk: ConcreteHunk, totalLines: number): { start: number
   }
   if (hunk.position === "head") return { start: 1, end: 1 };
   if (hunk.position === "tail") return { start: maxLine, end: maxLine };
-  const anchor = clamp(hunk.lineNumber);
+  const anchor = clamp("lineNumber" in hunk ? hunk.lineNumber : 1);
   return { start: anchor, end: anchor };
 }
 
@@ -2245,6 +2218,14 @@ async function prepareSection(
       if (h.kind === "replace" || h.kind === "delete") {
         const spanStart = Math.max(1, h.start);
         const spanEnd = Math.min(totalLines, h.end);
+        // Certified structural block operations (`REPLACE BLOCK AT N` / `DELETE BLOCK AT N`)
+        // target one AST-certified construct anchored at a seen block header line.
+        const isCertifiedBlockOp = section.hunks.some(
+          ah => (ah.kind === "block_replace" || ah.kind === "block_delete") && ah.anchor === spanStart,
+        );
+        if (isCertifiedBlockOp && seenLines.has(spanStart)) {
+          continue;
+        }
         let firstUnseen: number | undefined;
         let lastUnseen: number | undefined;
         for (let ln = spanStart; ln <= spanEnd; ln++) {
@@ -3391,7 +3372,7 @@ function hunkAnchorLines(hunks: Hunk[], currentLines: readonly string[] = []): n
           }
         }
       }
-    } else {
+    } else if ("anchor" in hunk && typeof hunk.anchor === "number") {
       lines.add(hunk.anchor);
     }
   }

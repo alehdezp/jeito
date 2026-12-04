@@ -392,6 +392,22 @@ CREATE INDEX IF NOT EXISTS idx_edges_tgt_id ON edges(target_id, kind);
 CREATE INDEX IF NOT EXISTS idx_raw_refs_file ON raw_refs(source_file);
 CREATE INDEX IF NOT EXISTS idx_raw_refs_target ON raw_refs(target_name) WHERE ref_kind NOT IN ('import', 'type_import', 'reexport', 'type_reexport');
 CREATE INDEX IF NOT EXISTS idx_raw_refs_hint ON raw_refs(target_hint) WHERE ref_kind IN ('import', 'type_import', 'reexport', 'type_reexport');
+
+CREATE TABLE IF NOT EXISTS node_vectors (
+    node_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    recipe TEXT NOT NULL,
+    vec BLOB NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+    node_id UNINDEXED,
+    file_path,
+    name,
+    qualified_name,
+    signature,
+    tokens
+);
 ";
 
 fn open_graph_writer(db_path: &Path) -> Result<Connection, String> {
@@ -604,6 +620,9 @@ pub(crate) fn classify_file_role(rel_path: &str, head: &[u8]) -> &'static str {
         return "mock";
     }
     if name.ends_with("_test.go")
+        || name == "tests.rs"
+        || name == "test.rs"
+        || (name.starts_with("test_") && name.ends_with(".py"))
         || name.contains(".test.")
         || name.contains(".spec.")
         || name.contains("_test.")
@@ -6613,7 +6632,7 @@ fn apply_extracts_and_resolve(
                  DROP INDEX IF EXISTS idx_raw_refs_hint;",
             );
         }
-        let _ = tx.execute_batch("DELETE FROM files; DELETE FROM nodes; DELETE FROM raw_refs; DELETE FROM edges;");
+        let _ = tx.execute_batch("DELETE FROM files; DELETE FROM nodes; DELETE FROM raw_refs; DELETE FROM edges; DELETE FROM nodes_fts; DELETE FROM node_vectors;");
 
         let mut partial_files = 0usize;
         let mut total_nodes = 0usize;
@@ -6630,6 +6649,12 @@ fn apply_extracts_and_resolve(
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )
                 .map_err(|e| format!("ins_node: {e}"))?;
+            let mut ins_fts = tx
+                .prepare(
+                    "INSERT INTO nodes_fts (node_id, file_path, name, qualified_name, signature, tokens)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| format!("ins_fts: {e}"))?;
             let mut ins_ref = tx
                 .prepare(
                     "INSERT INTO raw_refs (source_file, source_id, ref_kind, target_name, target_hint, alias, line, col)
@@ -6673,6 +6698,22 @@ fn apply_extracts_and_resolve(
                             h,
                         ])
                         .map_err(|e| format!("insert node {}: {e}", n.id))?;
+                    if n.kind != "file" {
+                        let toks = crate::index::graph_wave3a::build_node_fts_tokens(
+                            &n.file_path,
+                            &n.name,
+                            &n.qualified_name,
+                            &n.signature,
+                        );
+                        let _ = ins_fts.execute(params![
+                            n.id,
+                            n.file_path,
+                            n.name,
+                            n.qualified_name,
+                            n.signature,
+                            toks,
+                        ]);
+                    }
                 }
                 for r in persistable_refs {
                     ins_ref
@@ -6850,11 +6891,23 @@ fn apply_extracts_and_resolve(
         let mut del_edges_tgt = tx
             .prepare("DELETE FROM edges WHERE target_file = ?1")
             .map_err(|e| format!("del_edges_tgt: {e}"))?;
+        let mut del_fts = tx
+            .prepare("DELETE FROM nodes_fts WHERE file_path = ?1")
+            .ok();
+        let mut del_vecs = tx
+            .prepare("DELETE FROM node_vectors WHERE node_id LIKE ?1")
+            .ok();
         for f in &touched_files {
             let _ = del_file.execute(params![f]);
             let _ = del_nodes.execute(params![f]);
             let _ = del_refs.execute(params![f]);
             let _ = del_edges_src.execute(params![f]);
+            if let Some(ref mut s) = del_fts {
+                let _ = s.execute(params![f]);
+            }
+            if let Some(ref mut s) = del_vecs {
+                let _ = s.execute(params![format!("{f}::%")]);
+            }
             if !changed_syms.is_empty() || node_ids_changed || deleted.contains(f) {
                 let _ = del_edges_tgt.execute(params![f]);
             }
@@ -6876,6 +6929,12 @@ fn apply_extracts_and_resolve(
                    COALESCE((SELECT hub FROM nodes WHERE id = ?1), 0.0))",
             )
             .map_err(|e| format!("ins_node: {e}"))?;
+        let mut ins_fts = tx
+            .prepare(
+                "INSERT INTO nodes_fts (node_id, file_path, name, qualified_name, signature, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .ok();
         for ext in extracts {
             ins_file
                 .execute(params![
@@ -6905,6 +6964,24 @@ fn apply_extracts_and_resolve(
                         i64::from(n.end_column),
                     ])
                     .map_err(|e| format!("insert node {}: {e}", n.id))?;
+                if n.kind != "file" {
+                    if let Some(ref mut s) = ins_fts {
+                        let toks = crate::index::graph_wave3a::build_node_fts_tokens(
+                            &n.file_path,
+                            &n.name,
+                            &n.qualified_name,
+                            &n.signature,
+                        );
+                        let _ = s.execute(params![
+                            n.id,
+                            n.file_path,
+                            n.name,
+                            n.qualified_name,
+                            n.signature,
+                            toks,
+                        ]);
+                    }
+                }
             }
         }
     }
@@ -7494,6 +7571,9 @@ pub(crate) fn query_graph_with_resolver(
         }
         "seam_audit" => query_seam_audit(&conn, &canonical_root, resolver, args),
         "affected_tests" => query_affected_tests(&conn, &canonical_root, resolver, args),
+        "dir_topology" => crate::index::graph_wave3a::query_dir_topology(&conn, &canonical_root, args),
+        "subgraph_fusion" => crate::index::graph_wave3a::query_subgraph_fusion(&conn, &canonical_root, args),
+        "concept_cluster" => crate::index::graph_wave3a::query_concept_cluster(&conn, &db_path, &canonical_root, args, context),
         other => Err(format!("unknown graphQuery op: {other}")),
     }
 }
@@ -8419,6 +8499,13 @@ fn query_refs(
     let mut symbol_found = symbol.is_none();
     if let Some(ref sym) = symbol {
         target_symbol_names.push((file_path.clone(), sym.clone()));
+        let mut member_method_name: Option<String> = None;
+        if let Some((_owner, member)) = sym.rsplit_once('.') {
+            if !member.is_empty() {
+                member_method_name = Some(member.to_string());
+                target_symbol_names.push((file_path.clone(), member.to_string()));
+            }
+        }
         let mut visited = HashSet::new();
         if let Some((rfile, nid, _)) = resolve_symbol_endpoint(conn, &file_path, sym, 0, &mut visited) {
             resolved_target_files.insert(rfile);
@@ -8434,6 +8521,17 @@ fn query_refs(
                 }
             }
         };
+        if let Some(ref member) = member_method_name {
+            if target_node_ids.is_empty() {
+                if let Ok(rows) = stmt.query_map(params![file_path, member], |r| r.get::<_, String>(0)) {
+                    for nid in rows.flatten() {
+                        if !target_node_ids.contains(&nid) {
+                            target_node_ids.push(nid);
+                        }
+                    }
+                }
+            }
+        }
         symbol_found = !target_node_ids.is_empty();
         // When `includeTypeFamily` is requested (e.g. `refs(view: "compare")`), aggregate
         // constructors (`New<Type>`, `<Type>::new`, `make_<type>`, `create<Type>`),
@@ -8600,6 +8698,83 @@ fn query_refs(
                     }
                 }
             };
+        }
+        // For `Class.method` queries (e.g. `SingleFlight.run`, `V8ReplClient.evaluate`, `SnapshotStore.record`),
+        // also match untyped `instance.method(...)` call sites in files that import `file_path` (directly or via 1-hop barrel).
+        if let Some(ref sym) = symbol {
+            if let Some((_owner, member)) = sym.rsplit_once('.') {
+                if !member.is_empty() {
+                    let mut importing_files: HashSet<String> = HashSet::new();
+                    let mut barrel_files: HashSet<String> = HashSet::new();
+                    if let Ok(mut imp_stmt) = conn.prepare(
+                        "SELECT DISTINCT source_file, kind FROM edges
+                         WHERE target_file = ?1 AND kind IN ('imports', 'reexports', 'type_import', 'type_reexport')",
+                    ) {
+                        for tf in &resolved_target_files {
+                            if let Ok(rows) = imp_stmt.query_map(params![tf], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            }) {
+                                for (sf, kind) in rows.flatten() {
+                                    if kind == "reexports" || kind == "type_reexport" {
+                                        barrel_files.insert(sf.clone());
+                                    }
+                                    importing_files.insert(sf);
+                                }
+                            }
+                        }
+                        for bf in &barrel_files {
+                            if let Ok(rows) = imp_stmt.query_map(params![bf], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            }) {
+                                for (sf, _) in rows.flatten() {
+                                    importing_files.insert(sf);
+                                }
+                            }
+                        }
+                    }
+                    if !importing_files.is_empty() {
+                        if let Ok(mut call_stmt) = conn.prepare(
+                            "SELECT r.source_file, r.source_id, r.line, COALESCE(f.role, 'prod')
+                             FROM raw_refs r
+                             LEFT JOIN files f ON f.path = r.source_file
+                             WHERE r.target_name = ?1
+                               AND r.ref_kind = 'call'
+                               AND r.alias != ''
+                               AND r.source_file = ?2
+                             ORDER BY r.line ASC",
+                        ) {
+                            for imp_file in &importing_files {
+                                if exclude_self && resolved_target_files.contains(imp_file) {
+                                    continue;
+                                }
+                                if let Ok(rows) = call_stmt.query_map(params![member, imp_file], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, i64>(2)? as u32,
+                                        r.get::<_, String>(3)?,
+                                    ))
+                                }) {
+                                    for (sf, sid, line, role) in rows.flatten() {
+                                        if !allow_caller_edge("calls", &role) {
+                                            continue;
+                                        }
+                                        if seen_callers.insert((sf.clone(), line)) {
+                                            caller_rows.push(CallerRow {
+                                                path: sf,
+                                                line,
+                                                symbol: node_display_symbol(&sid),
+                                                role,
+                                                edge_kind: "calls".into(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     } else {
         // File-level callers: direct usage edges first, then fallback to `imports`/`reexports`

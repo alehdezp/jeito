@@ -1059,11 +1059,40 @@ fn collect_by_name<'a>(
     name: &str,
     out: &mut Vec<&'a crate::types::OutlineEntry>,
 ) {
+    if let Some((parent_name, child_name)) = name.rsplit_once('.').or_else(|| name.rsplit_once("::")) {
+        if !parent_name.is_empty() && !child_name.is_empty() {
+            collect_qualified_by_name(entries, parent_name, child_name, out);
+            if !out.is_empty() {
+                return;
+            }
+        }
+    }
     for entry in entries {
         if entry.name == name {
             out.push(entry);
         }
         collect_by_name(&entry.children, name, out);
+    }
+}
+
+fn collect_qualified_by_name<'a>(
+    entries: &'a [crate::types::OutlineEntry],
+    parent_name: &str,
+    child_name: &str,
+    out: &mut Vec<&'a crate::types::OutlineEntry>,
+) {
+    for entry in entries {
+        let owner_matches = entry.name == parent_name
+            || entry.name.ends_with(&format!(" {parent_name}"))
+            || entry.name.ends_with(&format!("::{parent_name}"));
+        if owner_matches {
+            for child in &entry.children {
+                if child.name == child_name {
+                    out.push(child);
+                }
+            }
+        }
+        collect_qualified_by_name(&entry.children, parent_name, child_name, out);
     }
 }
 

@@ -1211,6 +1211,26 @@ export function matchCallerInContent(params: {
   const hits: GraphCallerItem[] = [];
 
   if (symbol) {
+    const escSym = escapeRegExp(symbol.includes(".") ? symbol.split(".").pop()! : symbol);
+    const independentDeclRe = new RegExp(
+      `^(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\*?|class|interface|type|enum|def|fn|pub(?:\\([^)]*\\))?\\s+(?:async\\s+)?(?:fn|struct|trait|enum|type)|struct|trait|func(?:\\s*\\([^)]*\\))?)\\s+${escSym}\\b`,
+    );
+    const candImportsTarget = (() => {
+      if (!JS_TS_EXTS.has(candExt)) return true;
+      const targetStem = basename(targetPath, extname(targetPath));
+      if (targetStem === "index") {
+        const parentDir = basename(dirname(targetPath));
+        if (new RegExp(`['"][^'"\\n]*\\b${escapeRegExp(parentDir)}(?:/index)?(?:\\.[cm]?[jt]sx?)?['"]`).test(candContent)) return true;
+      } else if (new RegExp(`['"][^'"\\n]*\\b${escapeRegExp(targetStem)}(?:\\.[cm]?[jt]sx?)?['"]`).test(candContent)) {
+        return true;
+      }
+      // Also allow barrel imports (e.g. `import { sym } from "./index"` or `"@pkg/..."`)
+      return new RegExp(`import\\s+(?:type\\s+)?(?:\\{[^}]*\\b${escSym}\\b|${escSym}\\b|\\*\\s+as\\s+)`).test(candContent);
+    })();
+    const hasIndependentDecl = rawLines.some(l => independentDeclRe.test(l.trim()));
+    if (hasIndependentDecl && !candImportsTarget) {
+      return hits;
+    }
     const matcher = buildFallbackSymbolMatcher({
       candPath,
       candContent,
@@ -1226,6 +1246,7 @@ export function matchCallerInContent(params: {
         if (!matcher.test(ml)) continue;
         const trimmed = (rawLines[i] ?? "").trim();
         if (isImportOrExportFromLine(trimmed, candExt)) continue;
+        if (independentDeclRe.test(trimmed)) continue;
         seenLines.add(i + 1);
         const enc = findEnclosingSymbolName(rawLines, i);
         hits.push({

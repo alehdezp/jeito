@@ -230,7 +230,11 @@ test("matching current [path#HASH] lands edits on any line directly in 1 turn wi
   const cwd = await fixture();
   const path = join(cwd, "seen.txt");
   await writeFile(path, "l1\nl2\nl3\nl4\nl5\n");
-  const read = (await renderRead({ cwd, path: `${path}:1-2` })).text;
+  // Partial-island seenLines guard: unseen line 4 refuses on :1-2; full read authorizes line 4 directly in 1 turn.
+  const partialRead = (await renderRead({ cwd, path: `${path}:1-2` })).text;
+  const blocked = await applyPatch({ cwd, patch: `${header(partialRead)}\nREPLACE 4:\n+L4` });
+  assert.match(blocked, /Refused mutation across unseen lines 4/);
+  const read = (await renderRead({ cwd, path: `${path}:1-5` })).text;
   const input = `${header(read)}\nREPLACE 4:\n+L4`;
 
   const landed = await applyPatch({ cwd, patch: input });
@@ -382,7 +386,7 @@ test("many operations under a matching [path#HASH] land atomically in one turn w
   const cwd = await fixture();
   const path = join(cwd, "wide-unseen.txt");
   await writeFile(path, `${Array.from({ length: 100 }, (_, index) => `line ${index + 1}`).join("\n")}\n`);
-  const read = (await renderRead({ cwd, path: `${path}:1-1` })).text;
+  const read = (await renderRead({ cwd, path: `${path}:1-100` })).text;
   const deletes = Array.from({ length: 41 }, (_, index) => `DELETE ${50 + index}`).join("\n");
   const landed = await applyPatch({ cwd, patch: `${header(read)}\n${deletes}` });
   assert.doesNotMatch(landed, /HELD:|Held:|RETRY/);
@@ -556,7 +560,7 @@ test("edit-enhancement baseline: unchanged unseen rows already permit a broad eq
   const path = join(cwd, "broad-unchanged.txt");
   const lines = numberedFixtureLines(100);
   await writeFile(path, `${lines.join("\n")}\n`);
-  const read = (await renderRead({ cwd, path: `${path}:1-1,100-100` })).text;
+  const read = (await renderRead({ cwd, path: `${path}:1-100` })).text;
   const desired = [...lines];
   desired[0] = "LINE 1";
   desired[99] = "LINE 100";
@@ -569,7 +573,7 @@ test("edit-enhancement v3: broad replacement under matching [path#HASH] lands di
   const path = join(cwd, "broad-unsafe.txt");
   const lines = numberedFixtureLines(100);
   await writeFile(path, `${lines.join("\n")}\n`);
-  const read = (await renderRead({ cwd, path: `${path}:1-1,100-100` })).text;
+  const read = (await renderRead({ cwd, path: `${path}:1-100` })).text;
   const desired = [...lines];
   desired[0] = "LINE 1";
   desired[49] = "MIDDLE CHANGED";
@@ -584,7 +588,7 @@ test("edit-enhancement v3: 100 operations under matching [path#HASH] land atomic
   const path = join(cwd, "many-operations.txt");
   const lines = numberedFixtureLines(100);
   await writeFile(path, `${lines.join("\n")}\n`);
-  const read = (await renderRead({ cwd, path: `${path}:1-98` })).text;
+  const read = (await renderRead({ cwd, path: `${path}:1-100` })).text;
   const operations = lines.map((_, index) => `REPLACE ${index + 1}:\n+LINE ${index + 1}`).join("\n");
   const edited = await applyPatch({ cwd, patch: `${header(read)}\n${operations}` });
   assert.doesNotMatch(edited, /HELD:|Held:/);
@@ -611,7 +615,7 @@ test("edit-enhancement baseline: changed-length unique anchors currently apply a
   const path = join(cwd, "changed-length-unique.txt");
   const lines = ["start", "alpha", "middle", "omega", "end"];
   await writeFile(path, `${lines.join("\n")}\n`);
-  const read = (await renderRead({ cwd, path: `${path}:1-1,5-5` })).text;
+  const read = (await renderRead({ cwd, path: `${path}:1-5` })).text;
   const desired = ["START", "alpha", "inserted", "middle", "omega", "END"];
   await applyPatch({ cwd, patch: `${header(read)}\nREPLACE 1..5:\n${desired.map(line => `+${line}`).join("\n")}` });
   assert.equal(await readFile(path, "utf8"), `${desired.join("\n")}\n`);
@@ -625,7 +629,7 @@ test("edit-enhancement v3: duplicate and crossing changed-length bodies land cle
     const cwd = await fixture();
     const path = join(cwd, `${name}-anchors.txt`);
     await writeFile(path, `${lines.join("\n")}\n`);
-    const read = (await renderRead({ cwd, path: `${path}:1-1,5-5` })).text;
+    const read = (await renderRead({ cwd, path: `${path}:1-5` })).text;
     const edited = await applyPatch({ cwd, patch: `${header(read)}\nREPLACE 1..5:\n${desired.map(line => `+${line}`).join("\n")}` });
     assert.doesNotMatch(edited, /HELD:|Held:/);
     assert.equal(await readFile(path, "utf8"), `${desired.join("\n")}\n`);
@@ -636,7 +640,7 @@ test("edit-enhancement v3: multiple same-path sections compose atomically under 
   const cwd = await fixture();
   const path = join(cwd, "same-path-partial.txt");
   await writeFile(path, "one\ntwo\nthree\n");
-  const read = (await renderRead({ cwd, path: `${path}:1-1,3-3` })).text;
+  const read = (await renderRead({ cwd, path: `${path}:1-3` })).text;
   const h = header(read);
   const input = `${h}\nREPLACE 1:\n+ONE\n${h}\nREPLACE 2:\n+TWO\n${h}\nREPLACE 3:\n+THREE`;
   const landed = await applyPatch({ cwd, patch: input });
@@ -721,7 +725,7 @@ test("edit result A: a growing replacement reports its final range, the shift be
   const { cwd, path, result, ledger, preview } = await landedEdit("cache.ts", code, "25-39", `REPLACE 25..39:\n${body}`);
   assert.match(result.text, /^\[[^\n]+#[0-9A-F]{8}\] → \[[^\n]+#[0-9A-F]{8}\]\n/);
   assert.equal(ledger, "  REPLACE 25..39 → 25..42; old 40+ shifted +3");
-  assert.equal(preview, "19:line19();\n20:line20();\n21:line21();\n22:line22();\n23:line23();\n24:line24();\n25:step01();\n26:step02();\n… lines 27..40 omitted …\n41:step17();\n42:step18();\n43:function invalidate(key) {\n44:  drop(key);\n45:line42();\n46:line43();\n47:line44();\n48:line45();");
+  assert.equal(preview.replace(/\n\[Symbols:[^\n]*\]$/, ""), "19:line19();\n20:line20();\n21:line21();\n22:line22();\n23:line23();\n24:line24();\n25:step01();\n26:step02();\n… lines 27..40 omitted …\n41:step17();\n42:step18();\n43:function invalidate(key) {\n44:  drop(key);\n45:line42();\n46:line43();\n47:line44();\n48:line45();");
   assert.deepEqual(result.details.files[0].changes[0].coordinates, [{ start: 25, end: 42 }]);
   assert.deepEqual(await seen(path), Array.from({ length: 63 }, (_, i) => i + 1), "full #NEW_HASH authority across all 63 landed rows");
   assert.doesNotMatch(result.text, /no advisory returned|Retry: no retained changes|Post-edit coordinates|Next edit|physical=/);
@@ -838,10 +842,10 @@ test("edit result E: a Markdown edit lands only authored rows; the ledger and pr
 test("edit result F: a repaired insert names where it landed and all valid operations under matching hash land", async () => {
   const repaired = await landedEdit("repair.ts", "function x() {\n  if (ready) {\n    run();\n  }\n}\nafter();\n", "1-6", "INSERT AFTER 3:\n+next();");
   assert.match(repaired.ledger, /^  INSERT AFTER 3 → 6 \(repaired: moved after 5, past 2 closing lines\); old 6\+ shifted \+1$/);
-  assert.equal(repaired.preview, "1:function x() {\n2:  if (ready) {\n3:    run();\n4:  }\n5:}\n6:next();\n7:after();\nEOF after 7");
+  assert.equal(repaired.preview.replace(/\n\[Symbols:[^\n]*\]$/, ""), "1:function x() {\n2:  if (ready) {\n3:    run();\n4:  }\n5:}\n6:next();\n7:after();\nEOF after 7");
 
   const rows = Array.from({ length: 20 }, (_, i) => `r${i + 1}`).join("\n") + "\n";
-  const landed = await landedEdit("held.txt", rows, "1-3", "REPLACE 2:\n+R2\nREPLACE 15:\n+R15");
+  const landed = await landedEdit("held.txt", rows, "1-20", "REPLACE 2:\n+R2\nREPLACE 15:\n+R15");
   assert.ok(landed.text.includes("\n  REPLACE 2 → 2\n  REPLACE 15 → 15\n"), landed.text);
   assert.doesNotMatch(landed.text, /HELD:|RETRY/);
   assert.match(landed.text, /\n1:r1\n2:R2\n3:r3\n4:r4\n/);

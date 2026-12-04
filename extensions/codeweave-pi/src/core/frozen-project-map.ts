@@ -674,6 +674,24 @@ function countGitDirtyFast(projectRoot: string): number | undefined {
 }
 
 function detectPackageManagerFast(root: string): string {
+  const hasJsTestScript = (() => {
+    const pkgPath = join(root, "package.json");
+    if (!existsSync(pkgPath)) return false;
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      const s = pkg?.scripts ?? {};
+      return Boolean(s.test || s["test:run"] || s["test:unit"]);
+    } catch {
+      return false;
+    }
+  })();
+  const hasPythonProject = existsSync(join(root, "pyproject.toml")) || existsSync(join(root, "backend", "pyproject.toml"));
+  const hasUvLock = existsSync(join(root, "uv.lock")) || existsSync(join(root, "backend", "uv.lock"));
+  if (!hasJsTestScript && hasPythonProject) {
+    if (hasUvLock) return "uv";
+    if (existsSync(join(root, "poetry.lock")) || existsSync(join(root, "backend", "poetry.lock"))) return "poetry";
+    return "python";
+  }
   if (existsSync(join(root, "pnpm-lock.yaml"))) return "pnpm";
   if (existsSync(join(root, "bun.lock")) || existsSync(join(root, "bun.lockb"))) return "bun";
   if (existsSync(join(root, "yarn.lock"))) return "yarn";

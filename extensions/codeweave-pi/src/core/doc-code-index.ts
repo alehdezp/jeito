@@ -33,7 +33,7 @@ export function isVaultDocPath(filePath: string): boolean {
 
 const MAX_MD_FILE_BYTES = 256 * 1024;
 const MD_INDEX_RESCAN_MS = 2_000;
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|(?:test_[^/]+\.py)|(?:[^/]+(?:\.(?:test|spec)|_test)\.[^/.]+))$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|(?:tests?\.rs)|(?:test_[^/]+\.py)|(?:[^/]+(?:\.(?:test|spec)|_test)\.[^/.]+))$/i;
 const BACKTICK_RE = /`([^`\n]{2,140})`/g;
 const GENERIC_DOC_BASENAMES = new Set(["readme.md", "agents.md", "contributing.md", "changelog.md"]);
 const BOUNDARY_CONTRACT_EXACT = new Set("architecture.md development.md design.md contract.md openapi.yaml openapi.yml openapi.json swagger.yaml swagger.yml".split(" "));
