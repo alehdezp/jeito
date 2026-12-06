@@ -28,6 +28,7 @@ import { findAffectedTests, formatAffectedTestsHint, type AffectedTestTarget } f
 import { commitShadowEdit, simulateShadowEdit } from "../core/shadow-workspace.ts";
 import { evaluateDiffAttackSurfaceReceipt, type AttackSurfaceFileInput } from "../core/seam-digest.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
+import { validateLandedSyntax } from "../core/syntax-validation.ts";
 import { getSessionSeenLedger } from "../core/session-seen-ledger.ts";
 import { markSubtreePulseShown, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
 
@@ -209,6 +210,7 @@ export function extractAndRecordFailureContext(
 function installSnapshotAuthorityBridge(): void {
   (globalThis as any)[SNAPSHOT_AUTHORITY_BRIDGE_KEY] = {
     extractAndRecordFailureContext,
+    validateLandedSyntax,
     recordSnapshotAuthority(
       canonicalPath: string,
       text: string,
@@ -770,13 +772,13 @@ export function registerEditTool(
       const activeEditLab = findActiveLabForPath(appliedCwd);
       if (activeEditLab && landedFiles.length > 0) {
         const labTags = landedFiles
-          .map((file) => formatLabReceiptTag(file.destination ?? file.path ?? "file", file.hash))
+          .map((file) => formatLabReceiptTag(file.destination ?? file.path ?? "file", file.hash, activeEditLab.branch))
           .join("\n");
         replyText = `${labTags}\n${replyText}`;
       }
       const finalDetails = {
         ...result.details,
-        ...(activeEditLab ? { lab: { active: true, labRoot: activeEditLab.labRoot, baseCwd: activeEditLab.baseCwd } } : {}),
+        ...(activeEditLab ? { lab: { active: true, branch: activeEditLab.branch, labRoot: activeEditLab.labRoot, baseCwd: activeEditLab.baseCwd } } : {}),
         ...(verifyResult ? { verify: verifyResult } : {}),
         ...(affectedTestsSummary ? { affectedTests: affectedTestsSummary } : {}),
         ...(verifyFailureBridge ? { seen: verifyFailureBridge.seen } : {}),

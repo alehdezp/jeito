@@ -57,7 +57,8 @@ import {
 } from "./codemode-probe.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
 import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
-import { getLabDiff, getLabStatus, promoteLab, resetLab, resolveLabSessionId } from "./lab-workspace.ts";
+import { getLabDiff, getLabStatus, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLab } from "./lab-workspace.ts";
+import { buildLabClientJsSnippet, buildOrganPreludeRegexes } from "./organ-contracts.ts";
 
 let _lazyDeltaModPromise: Promise<typeof import("./codemode-delta.ts")> | null = null;
 function loadDeltaMod(): Promise<typeof import("./codemode-delta.ts")> {
@@ -3410,10 +3411,21 @@ function registerLabBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallba
       return getLabStatus({
         baseCwd: resolveBaseCwd(args, ctx),
         sessionId: resolveLabSessionId(ctx),
+        ...(typeof args?.branch === "string" && args.branch.trim() ? { branch: args.branch.trim() } : {}),
         includeDeps: args?.includeDeps === true,
       });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  bridge.set("lab.list", async (args, ctx) => {
+    try {
+      return listLabs({
+        baseCwd: resolveBaseCwd(args, ctx),
+        sessionId: resolveLabSessionId(ctx),
+      });
+    } catch (error) {
+      return { ok: false, active: false, labs: [], branches: [], error: error instanceof Error ? error.message : String(error) };
     }
   });
   bridge.set("lab.diff", async (args, ctx) => {
@@ -3426,6 +3438,10 @@ function registerLabBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallba
       return getLabDiff({
         baseCwd: resolveBaseCwd(args, ctx),
         sessionId: resolveLabSessionId(ctx),
+        ...(typeof args?.branch === "string" && args.branch.trim() ? { branch: args.branch.trim() } : {}),
+        ...(typeof args?.from === "string" && args.from.trim() ? { from: args.from.trim() } : {}),
+        ...(typeof args?.to === "string" && args.to.trim() ? { to: args.to.trim() } : {}),
+        ...(typeof args?.vs === "string" && args.vs.trim() ? { vs: args.vs.trim() } : {}),
         ...(paths ? { paths } : {}),
         includeDeps: args?.includeDeps === true,
       });
@@ -3440,9 +3456,10 @@ function registerLabBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallba
         : typeof args?.path === "string" && args.path.trim()
           ? [args.path.trim()]
           : undefined;
-      return promoteLab({
+      return await promoteLabAsync({
         baseCwd: resolveBaseCwd(args, ctx),
         sessionId: resolveLabSessionId(ctx),
+        ...(typeof args?.branch === "string" && args.branch.trim() ? { branch: args.branch.trim() } : {}),
         ...(paths ? { paths } : {}),
         ...(args?.force === true ? { force: true } : {}),
       });
@@ -3450,11 +3467,41 @@ function registerLabBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallba
       return { ok: false, promotedFiles: [], error: error instanceof Error ? error.message : String(error) };
     }
   });
+  bridge.set("lab.sync", async (args, ctx) => {
+    try {
+      const paths = Array.isArray(args?.paths)
+        ? args.paths.map((p: unknown) => String(p))
+        : typeof args?.path === "string" && args.path.trim()
+          ? [args.path.trim()]
+          : undefined;
+      return syncLab({
+        baseCwd: resolveBaseCwd(args, ctx),
+        sessionId: resolveLabSessionId(ctx),
+        ...(typeof args?.branch === "string" && args.branch.trim() ? { branch: args.branch.trim() } : {}),
+        ...(paths ? { paths } : {}),
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        active: false,
+        labRoot: null,
+        syncedFiles: [],
+        fastForwardedFiles: [],
+        mergedFiles: [],
+        createdFiles: [],
+        deletedFiles: [],
+        conflicts: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
   bridge.set("lab.reset", async (args, ctx) => {
     try {
       return resetLab({
         baseCwd: resolveBaseCwd(args, ctx),
         sessionId: resolveLabSessionId(ctx),
+        ...(typeof args?.branch === "string" && args.branch.trim() ? { branch: args.branch.trim() } : {}),
+        ...(args?.all === true ? { all: true } : {}),
       });
     } catch (error) {
       return { ok: false, removed: false, error: error instanceof Error ? error.message : String(error) };
@@ -3655,7 +3702,7 @@ export const CODEMODE_PRELUDE =
   `if(!globalThis.delta){const _do=(o)=>{if(!o||typeof o!=="object")return{};const{env:_e,binPath:_b,...r}=o;return r;};globalThis.delta={async status(opts={}){return await _rt("delta.status",_do(opts));},async blame(path,opts={}){return await _rt("delta.blame",{..._do(opts),path:String(path??"")});},async notes(path,opts={}){return await _rt("delta.notes",{..._do(opts),path:String(path??"")});},async noteAdd(path,opts={}){return await _rt("delta.noteAdd",{..._do(opts),path:String(path??"")});},async why(path,opts={}){return await _rt("delta.why",{..._do(opts),path:String(path??"")});},async search(query="",opts={}){return await _rt("delta.search",{..._do(opts),query:String(query??"")});},async show(thread,opts={}){return await _rt("delta.show",{..._do(opts),thread});},async tree(thread,opts={}){return await _rt("delta.tree",{..._do(opts),...(thread!==undefined?{thread}:{})});},async send(thread,message,opts={}){return await _rt("delta.send",{..._do(opts),thread:String(thread??""),message:String(message??"")});},async fork(opts={}){return await _rt("delta.fork",_do(opts));},async merge(child,opts={}){return await _rt("delta.merge",{..._do(opts),child:String(child??"")});},async aliasCommit(newRev,oldRev,opts={}){return await _rt("delta.aliasCommit",{..._do(opts),newRev:String(newRev??""),oldRev:String(oldRev??"")});}};}` +
   `if(!globalThis.intent){const _iw=(t,o={})=>{const ex=o&&typeof o==="object"?o:{};if(typeof t==="string"){const s=t.trim();const i=s.indexOf("::");if(i>0)return{path:s.slice(0,i).trim(),symbol:s.slice(i+2).trim(),...ex};if(!/\\s/.test(s)&&!/^[a-zA-Z]+:\\/\\//.test(s)){const cm=/^(.+?\\.[A-Za-z0-9]{1,8}|[^:\\s]*\\/[^:\\s]+):([A-Za-z_$][A-Za-z0-9_$.#]*|\\d+(?:[-.]\\.?\\d+)?)$/.exec(s);if(cm)return{path:cm[1].trim(),symbol:cm[2].trim(),...ex};if(s.includes("/")||/\\.[A-Za-z0-9]{1,8}$/.test(s))return{path:s,...ex};}return{query:s,...ex};}return t&&typeof t==="object"?{...t,...ex}:{...ex};};const _ie=(e,o={})=>{const ex=o&&typeof o==="object"?o:{};return typeof e==="string"?{text:e,...ex}:(e&&typeof e==="object"?{...e,...ex}:{...ex});};globalThis.intent={async why(target,opts={}){return await _rt("intent.why",_iw(target,opts));},async record(entry,opts={}){return await _rt("intent.record",_ie(entry,opts));},async assumption(entry,opts={}){return await _rt("intent.assumption",_ie(entry,opts));}};}` +
   `if(!globalThis.web)globalThis.web={async search(query,opts={}){return await tools.web_search({query,...opts});},async fetch(urls,opts={}){return await tools.web_fetch({urls:Array.isArray(urls)?urls:[urls],...opts});}};` +
-  `if(!globalThis.lab){const _lOpts=(a,b)=>{if(Array.isArray(a))return{paths:a,...(b&&typeof b==="object"?b:{})};if(typeof a==="string")return{paths:[a],...(b&&typeof b==="object"?b:{})};return a&&typeof a==="object"?a:{};};globalThis.lab={async status(opts={}){return await _rt("lab.status",opts&&typeof opts==="object"?opts:{});},async diff(a,b){return await _rt("lab.diff",_lOpts(a,b));},async promote(a,b){return await _rt("lab.promote",_lOpts(a,b));},async reset(opts={}){return await _rt("lab.reset",opts&&typeof opts==="object"?opts:{});}};}` +
+  buildLabClientJsSnippet() +
   // Fluent Thenable Pipe<T> & Zero-Ceremony Top-Level Verbs (read/grep/find/ls/refs/diff/sh/batch)
   `const _pMap=async(xs,fn,lim=8)=>{const arr=Array.from(xs??[]);if(!arr.length)return[];const out=new Array(arr.length);let next=0;const n=Math.min(lim,arr.length);await Promise.all(Array.from({length:n},async()=>{while(next<arr.length){const i=next++;out[i]=await fn(arr[i],i);}}));return out;};` +
   `const _asArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==="object"){if(Array.isArray(v.matches))return v.matches;if(Array.isArray(v.targets))return v.targets;if(Array.isArray(v.items))return v.items;if(Array.isArray(v.entries))return v.entries;if(Array.isArray(v.files))return v.files;if(Array.isArray(v.commits))return v.commits;if(Array.isArray(v.results))return v.results;if(Array.isArray(v.hits))return v.hits;return[v];}return v===undefined||v===null?[]:[v];};` +
@@ -5213,9 +5260,7 @@ function formatCodemodeDescription(nativeDescription: string, excludedTools?: re
   return `${base}\n\n${textbook}\n\n${continuationInstructions}`;
 }
 
-const PRELUDE_TOOL_RE = /\b(?:fs\.(?:read|readText|readJson|readLines|readJsonl|exists|stat|statBatch|list|updateJson)|survey\.(?:code|corpus)|spill\.|frames\.|lib\.|code\.|docs\.|verify\.|graph\.|git\.|gh\.|tx\.|web\.|sh\.|ego\.|visual\.|sessions\.|s1\.|delta\.|intent\.|lab\.)\b|(?<![.$\w])(?:read|grep|find|ls|refs|diff|sh|batch|probe|docs_search|edit|write|lsp_validate|jobs)\s*(?:\(|\.)|(?<![.$\w])\$last\b/;
-const BRIDGE_NS_RE = /\b(?:spill|frames|lib|code|docs|verify|graph|git|gh|ego|visual|sessions|s1|delta|intent|lab)\s*\.|(?<![.$\w])probe\s*(?:\(|\.)/;
-const FS_BRIDGE_RE = /\bfs\.(?:readLines|readJsonl|list|exists|stat|statBatch|updateJson)\b/;
+const { PRELUDE_TOOL_RE, BRIDGE_NS_RE, FS_BRIDGE_RE } = buildOrganPreludeRegexes();
 const NAV_FALLBACK_VERB_RE = /(?<![.$\w])(?:find|ls|refs|docs_search|lsp_validate|jobs)\s*\(/;
 const TX_NS_RE = /\btx\s*\./;
 const STORE_GLOBAL_RE = /(?<![.$\w])(?:store|load)\s*\(|(?<![.$\w])\$last\b/;

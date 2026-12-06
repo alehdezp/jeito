@@ -1,6 +1,7 @@
 // Fail-closed <5ms AST import-safety classifier & workspace library discovery for V8 `ws.*`.
 // Uses the real TypeScript parser (`ts.createSourceFile`, pure lex+parse — no type-checker)
 // to verify zero unguarded top-level side effects (transitively across local relative imports).
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
@@ -1534,29 +1535,35 @@ export function discoverWorkspaceLibs(
   // Collect per-directory candidate buckets first, then distribute fairly via round-robin
   // so a crowded root directory never starves `./lib/`, `./src/lib/`, `./apply/`, or `./scripts/`.
   const buckets: Array<Array<{ absPath: string; relPath: string; stem: string }>> = [];
-  // Priority bucket: zero-repo-pollution saved project tools (`~/.pi/navigation/projects/<slug>-<hash>/tools/*.ts`)
+  // Priority bucket: zero-repo-pollution saved project tools (`~/.pi/navigation/projects/<slug>-<hash>/tools/*.ts`,
+  // keyed by git-common-dir so sibling worktrees share ws.$save helpers on Turn 1, with legacy per-cwd read fallback).
   const toolsDir = projectToolsDir(root);
+  const legacyDir = legacyPerCwdToolsDir(root);
+  const toolDirsToScan = legacyDir !== toolsDir ? [toolsDir, legacyDir] : [toolsDir];
   const savedToolPaths = new Set<string>();
-  if (existsSync(toolsDir)) {
+  const seenToolNames = new Set<string>();
+  const toolBucket: Array<{ absPath: string; relPath: string; stem: string }> = [];
+  for (const dir of toolDirsToScan) {
+    if (!existsSync(dir)) continue;
     try {
-      const entries = readdirSync(toolsDir, { withFileTypes: true })
+      const entries = readdirSync(dir, { withFileTypes: true })
         .filter((e) => e.isFile() && !e.name.startsWith("."))
         .sort((a, b) => a.name.localeCompare(b.name));
-      const toolBucket: Array<{ absPath: string; relPath: string; stem: string }> = [];
       for (const ent of entries) {
         const name = ent.name;
         if (name.endsWith(".d.ts")) continue;
         const ext = extname(name).toLowerCase();
         if (!ALLOWED_EXTS.has(ext)) continue;
         const stem = basename(name, ext);
-        if (!stem) continue;
-        const absPath = join(toolsDir, name);
+        if (!stem || seenToolNames.has(stem)) continue;
+        seenToolNames.add(stem);
+        const absPath = join(dir, name);
         savedToolPaths.add(absPath);
         toolBucket.push({ absPath, relPath: `@tools/${name}`, stem });
       }
-      if (toolBucket.length > 0) buckets.push(toolBucket);
     } catch {}
   }
+  if (toolBucket.length > 0) buckets.push(toolBucket);
   for (const relDir of SCAN_DIRS) {
     const dirAbs = join(root, relDir);
     if (!existsSync(dirAbs)) continue;
@@ -1677,8 +1684,7 @@ const RESERVED_WS_TOOL_NAMES = new Set([
   "then", "catch", "finally", "toJSON", "inspect", "__proto__", "prototype",
 ]);
 
-/** Resolve zero-repo-pollution project tools directory: `~/.pi/navigation/projects/<slug>-<hash>/tools/`. */
-export function projectToolsDir(cwd: string): string {
+function legacyPerCwdToolsDir(cwd: string): string {
   const rawAbs = resolve(cwd || process.cwd());
   let abs = rawAbs;
   try {
@@ -1688,6 +1694,51 @@ export function projectToolsDir(cwd: string): string {
   const slug = rawSlug || "project";
   const hash12 = createHash("sha256").update(abs).digest("hex").slice(0, 12);
   return join(homedir(), ".pi", "navigation", "projects", `${slug}-${hash12}`, "tools");
+}
+
+function hasGitAncestor(dir: string): boolean {
+  let cur = dir;
+  while (true) {
+    if (existsSync(join(cur, ".git"))) return true;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+/**
+ * Resolve zero-repo-pollution project tools directory: `~/.pi/navigation/projects/<slug>-<hash>/tools/`.
+ * Uses `git rev-parse --git-common-dir` (matching `codemode-lib.ts`) so helpers saved via `ws.$save`
+ * in one worktree are immediately discoverable on Turn 1 in sibling worktrees of the same repo.
+ */
+export function projectToolsDir(cwd: string): string {
+  const rawAbs = resolve(cwd || process.cwd());
+  let abs = rawAbs;
+  try {
+    if (existsSync(rawAbs)) abs = realpathSync(rawAbs);
+  } catch {}
+  if (existsSync(abs) && hasGitAncestor(abs)) {
+    try {
+      const rawCommon = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+        cwd: abs,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 2000,
+      }).trim();
+      if (rawCommon) {
+        const resolvedCommon = resolve(abs, rawCommon);
+        const canonicalCommon = existsSync(resolvedCommon) ? realpathSync(resolvedCommon) : resolvedCommon;
+        const repoName = basename(dirname(canonicalCommon)) || basename(abs);
+        const rawSlug = repoName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+        const slug = rawSlug || "workspace";
+        const hash12 = createHash("sha256").update(canonicalCommon).digest("hex").slice(0, 12);
+        return join(homedir(), ".pi", "navigation", "projects", `${slug}-${hash12}`, "tools");
+      }
+    } catch {
+      // Fall back to per-cwd directory when git inspection fails.
+    }
+  }
+  return legacyPerCwdToolsDir(abs);
 }
 
 function buildSavedToolModuleSource(name: string, fnOrCode: string, doc?: string): string {

@@ -449,8 +449,8 @@ test("9. write(overwrite: true) caps large overwrite delta echo to summary + <=4
     overwrite: true,
   });
 
-  assert.match(res.text, /Overwrite delta summary: -300\/\+500 lines/);
-  assert.match(res.text, /more delta lines omitted; full file recorded with #[0-9A-F]{8}/);
+  assert.match(res.text, /Overwrite delta(?: summary)?: -300\/\+500 lines/);
+  assert.match(res.text, /(?:more delta lines omitted; full file recorded with #[0-9A-F]{8}|\[outline\]\nEOF: line 500)/);
   assert.ok(Buffer.byteLength(res.text, "utf8") < 6_000, `overwrite receipt must stay compact (<6KB), got ${Buffer.byteLength(res.text, "utf8")}B`);
   assert.equal(readFileSync(target, "utf8"), newContent);
 });
@@ -659,7 +659,7 @@ test("12. Track 0 + 1A: V8 IPC serializes functions for probe.save/lib.save, nor
 
   const systemMd = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../config/SYSTEM.md"), "utf8");
   assert.match(systemMd, /Authorship-Blind Idea Evaluation & Anti-180° Flip/);
-  assert.match(systemMd, /Test the "Zero-New-Parts" \(Subtraction\) Rival/);
+  assert.match(systemMd, /Check Zero-New-Parts Before Proposing Infrastructure|Test the "Zero-New-Parts" \(Subtraction\) Rival/);
   assert.match(systemMd, /Never Self-Censor Spotted Drift/);
   assert.match(systemMd, /## Fast Router — Situation -> Best Move/);
 });

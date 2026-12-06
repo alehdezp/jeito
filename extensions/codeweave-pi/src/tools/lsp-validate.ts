@@ -80,7 +80,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         if (paths.length !== trimmed.length) normalizations.push("removed duplicate paths");
         if (!paths.length) {
           if (activeLab) {
-            const labSt = getLabStatus({ baseCwd: activeLab.baseCwd, sessionId: resolveLabSessionId(ctx) });
+            const labSt = getLabStatus({ baseCwd: activeLab.baseCwd, sessionId: resolveLabSessionId(ctx), branch: activeLab.branch });
             const labLspExts = /\.(?:ts|tsx|mts|cts|py)$/i;
             const labChanged = [...labSt.modifiedFiles, ...labSt.createdFiles]
               .filter(f => labLspExts.test(f))

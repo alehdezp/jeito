@@ -152,15 +152,15 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       if (activeWriteLab) {
         const landed = result.details.files.find(file => file.effect === "landed");
         if (landed) {
-          result.text = `${formatLabReceiptTag(landed.path ?? params.path, landed.hash)}\n${result.text}`;
+          result.text = `${formatLabReceiptTag(landed.path ?? params.path, landed.hash, activeWriteLab.branch)}\n${result.text}`;
         }
       }
       const finalWriteDetails = activeWriteLab
-        ? { ...result.details, lab: { active: true, labRoot: activeWriteLab.labRoot, baseCwd: activeWriteLab.baseCwd } }
+        ? { ...result.details, lab: { active: true, branch: activeWriteLab.branch, labRoot: activeWriteLab.labRoot, baseCwd: activeWriteLab.baseCwd } }
         : result.details;
       const structuredWrite = structuredWriteResult(result);
       const finalStructuredWrite = activeWriteLab
-        ? { ...structuredWrite, lab: { active: true, labRoot: activeWriteLab.labRoot, baseCwd: activeWriteLab.baseCwd } }
+        ? { ...structuredWrite, lab: { active: true, branch: activeWriteLab.branch, labRoot: activeWriteLab.labRoot, baseCwd: activeWriteLab.baseCwd } }
         : structuredWrite;
       return { content: [{ type: "text", text: result.text }], details: finalWriteDetails, structuredContent: finalStructuredWrite, isError: result.details.status === "error" };
     }
