@@ -20,8 +20,11 @@ import {
   transpileTsxSource,
 } from "./codemode-resilient-loader.ts";
 import {
+  isDotGitInternalPath,
+  isRestrictedReadOnlyContext,
   isSecretWorkspacePath,
   isSensitiveCaptureExpression,
+  isSensitiveSystemPath,
   redactSecretsText,
   redactSecretsValue,
   stripAnsiSgr,
@@ -110,6 +113,7 @@ export interface ProbeExecutionXrayOptions {
   labelB?: string;
   cwd?: string;
   timeoutMs?: number;
+  restricted?: boolean;
 }
 
 export interface ProbeExecutionXrayResult {
@@ -232,6 +236,7 @@ function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
 function resolveTraceTarget(
   rawTarget: string,
   cwd: string,
+  restricted = false,
 ): {
   kind: "js_file" | "js_inline" | "py_file";
   absPath?: string;
@@ -254,21 +259,27 @@ function resolveTraceTarget(
   }
   const rootCanon = canonicalDir(cwd);
   const candidate = isAbsolute(rawFile) ? resolve(rawFile) : resolve(rootCanon, rawFile);
-  if (!isPathWithinRoot(candidate, rootCanon)) {
-    throw new Error(`Refused path outside workspace: ${rawFile}`);
-  }
-  if (isSecretWorkspacePath(candidate)) {
+  if (isSecretWorkspacePath(rawFile) || isSecretWorkspacePath(candidate) || isDotGitInternalPath(rawFile) || isDotGitInternalPath(candidate)) {
     throw new Error(`Refused sensitive file path: ${rawFile}`);
+  }
+  if (isSensitiveSystemPath(rawFile) || isSensitiveSystemPath(candidate)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawFile}`);
+  }
+  if (restricted && !isPathWithinRoot(candidate, rootCanon)) {
+    throw new Error(`Refused path outside workspace: ${rawFile}`);
   }
   if (!existsSync(candidate)) {
     throw new Error(`Target file not found: ${rawFile}`);
   }
   const realTarget = realpathSync(candidate);
-  if (!isPathWithinRoot(realTarget, rootCanon)) {
-    throw new Error(`Refused symlink escaping workspace: ${rawFile}`);
-  }
-  if (isSecretWorkspacePath(realTarget)) {
+  if (isSecretWorkspacePath(realTarget) || isDotGitInternalPath(realTarget)) {
     throw new Error(`Refused sensitive file path: ${rawFile}`);
+  }
+  if (isSensitiveSystemPath(realTarget)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawFile}`);
+  }
+  if (restricted && !isPathWithinRoot(realTarget, rootCanon)) {
+    throw new Error(`Refused symlink escaping workspace: ${rawFile}`);
   }
   const relPath = relative(rootCanon, realTarget).replace(/\\/g, "/");
   const ext = extname(realTarget).toLowerCase();
@@ -2032,7 +2043,7 @@ export async function runExecutionXray(
 
   let resolved: ReturnType<typeof resolveTraceTarget>;
   try {
-    resolved = resolveTraceTarget(opts.target, cwdCanon);
+    resolved = resolveTraceTarget(opts.target, cwdCanon, isRestrictedReadOnlyContext(opts));
   } catch (err) {
     return makeFail(err instanceof Error ? err.message : String(err));
   }

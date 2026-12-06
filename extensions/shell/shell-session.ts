@@ -735,7 +735,7 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
     const record = { id, path, body, created: Date.now(), saved: save, subtitle, clonedFrom };
     if (save) {
       this.bodies.set(id, record);
-      while (this.bodies.size > 20) {
+      while (this.bodies.size > 64) {
         const [oldId, old] = this.bodies.entries().next().value;
         this.bodies.delete(oldId);
         // A command reads an immutable run copy, so pruning a saved cell cannot
@@ -1262,7 +1262,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       if (n > this.codemodeCellN) this.codemodeCellN = n;
     }
     this.codemodeCells.set(id, code);
-    while (this.codemodeCells.size > 10) this.codemodeCells.delete(this.codemodeCells.keys().next().value);
+    while (this.codemodeCells.size > 64) this.codemodeCells.delete(this.codemodeCells.keys().next().value);
     return id;
   }
   getCodemodeCell(id: string): string | undefined { return this.codemodeCells.get(id); }
@@ -1454,14 +1454,15 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       }
       return result;
     }
-    for (const field of ["background", "wait", "raw", "mode", "cwd", "stdin"]) if (p[field] !== undefined && p[field] !== false && !actions.includes("run")) throw new Error(`${field} requires action:['run']; retry with action:['run'] if you meant to execute ${p.id}.`);
     const cloneSpec = String(p.id).split(":");
-    if (actions.includes("clone") !== (cloneSpec.length === 2)) throw new Error("clone requires id:'old:new' and action:['clone']");
     if (cloneSpec.length > 2) throw new Error("Invalid id; clone form is old:new");
-    const body = actions.includes("clone") ? this.cloneBody(cloneSpec[0], cloneSpec[1]) : this.getBody(p.id);
-    const verb = actions.includes("clone") ? `cloned from ${cloneSpec[0]}` : "";
+    const effectiveActions = actions.length > 0 ? actions : (cloneSpec.length === 2 ? [] : ["run"]);
+    for (const field of ["background", "wait", "raw", "mode", "cwd", "stdin"]) if (p[field] !== undefined && p[field] !== false && !effectiveActions.includes("run")) throw new Error(`${field} requires action:['run']; retry with action:['run'] if you meant to execute ${p.id}.`);
+    if (effectiveActions.includes("clone") !== (cloneSpec.length === 2)) throw new Error("clone requires id:'old:new' and action:['clone']");
+    const body = effectiveActions.includes("clone") ? this.cloneBody(cloneSpec[0], cloneSpec[1]) : this.getBody(p.id);
+    const verb = effectiveActions.includes("clone") ? `cloned from ${cloneSpec[0]}` : "";
     const prefix = verb ? `${summaryLine(body, verb)}\n\n` : "";
-    if (actions.includes("show")) {
+    if (effectiveActions.includes("show")) {
       const cred = commandTargetsCredentialFile(body.body);
       const safeBody = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(body.body)
         ? redactSecretsText(body.body, { credentialFile: cred })
@@ -1472,7 +1473,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
         details: { bodyId: body.id },
       };
     }
-    if (actions.includes("run")) {
+    if (effectiveActions.includes("run")) {
       const effectiveCwd = resolveEffectiveCwd(p.cwd, ctx?.cwd, ctx);
       const effectiveCtx = p.cwd !== undefined ? withOverriddenCwd(ctx, effectiveCwd) : ctx;
       const result = await this.runBody(body, wait, effectiveBackground, raw, effectiveCtx, signal, effectivePolicy);
@@ -1480,7 +1481,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       result.content[0].text = runPrefix + result.content[0].text;
       return result;
     }
-    if (actions.includes("clone")) return { content: [{ type: "text", text: prefix.trimEnd() }], details: { bodyId: body.id } };
+    if (effectiveActions.includes("clone")) return { content: [{ type: "text", text: prefix.trimEnd() }], details: { bodyId: body.id } };
     throw new Error("id requires action:['run'] or action:['show']");
   }
   async executeJobs(p: any, signal?: AbortSignal) {
@@ -1501,9 +1502,13 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       if (p.signal) throw new Error("signal cannot be combined with ids; signal one job id at a time");
       const uniqueIds = [...new Set(p.ids.map((v: unknown) => String(v ?? "").trim()))];
       const targetJobs: any[] = [];
+      const unknownIds = new Set<string>();
       for (const jid of uniqueIds) {
-        if (!isJobId(jid) || !this.jobs.has(jid)) throw new Error(`Unknown job ${jid}`);
-        targetJobs.push(this.jobs.get(jid));
+        if (!isJobId(jid) || !this.jobs.has(jid)) {
+          unknownIds.add(jid);
+        } else {
+          targetJobs.push(this.jobs.get(jid));
+        }
       }
       const mode: "all" | "any" = p.mode ?? "all";
       let waitSecs = p.wait ?? 30;
@@ -1521,23 +1526,40 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       const inspectionSignal = signal ? AbortSignal.any([signal, this.outputShutdown.signal]) : this.outputShutdown.signal;
       this.lastPolledJobId = undefined;
       this.lastPolledSnapshotLen = undefined;
-      for (const job of targetJobs) job.waiting++;
       let barrier: { trigger: "all" | "any" | "match" | "wait" | "aborted"; matchedJobId?: string; matchedLine?: string };
-      try {
-        barrier = await waitForJobsBarrier(targetJobs, mode, waitSecs, untilRe, Boolean(p.delta), inspectionSignal);
-        if (barrier.trigger === "aborted") throw abortError();
-      } finally {
-        for (const job of targetJobs) {
-          job.waiting--;
-          this.scheduleCompletion(job);
+      if (targetJobs.length > 0) {
+        for (const job of targetJobs) job.waiting++;
+        try {
+          barrier = await waitForJobsBarrier(targetJobs, mode, waitSecs, untilRe, Boolean(p.delta), inspectionSignal);
+          if (barrier.trigger === "aborted") throw abortError();
+        } finally {
+          for (const job of targetJobs) {
+            job.waiting--;
+            this.scheduleCompletion(job);
+          }
         }
+      } else {
+        barrier = { trigger: "all" };
       }
       const tailLines = p.lines ?? 12;
       const entries: any[] = [];
       const textBlocks: string[] = [];
       let settledCount = 0;
       let anyFailed = false;
-      for (const job of targetJobs) {
+      for (const jid of uniqueIds) {
+        if (unknownIds.has(jid)) {
+          entries.push({
+            jobId: jid,
+            status: "unknown",
+            settled: false,
+            unknown: true,
+            error: `Unknown job ${jid}`,
+            tail: `(unknown job ${jid})`,
+          });
+          textBlocks.push(`- ${jid} [unknown] — Unknown job ${jid}`);
+          continue;
+        }
+        const job = this.jobs.get(jid);
         if (job.settled) {
           settledCount++;
           job.notified = true;
@@ -1588,9 +1610,13 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
         const indentedTail = boundedTail ? boundedTail.split("\n").map(l => `  ${l}`).join("\n") : "  (no output)";
         textBlocks.push(`${headerLine}\n${indentedTail}`);
       }
-      const overallStatus = settledCount === targetJobs.length ? (anyFailed ? "failed" : "completed") : (anyFailed ? "failed" : "running");
+      const unknownList = [...unknownIds];
+      const overallStatus = targetJobs.length === 0
+        ? "unknown"
+        : (settledCount === targetJobs.length ? (anyFailed ? "failed" : "completed") : (anyFailed ? "failed" : "running"));
       const coalescedNote = coalescedIdsWait ? ` (coalesced ${COALESCED_SPIN_WAIT_SECONDS}s soft-wait on running jobs)` : "";
-      const summaryHeader = `jobs barrier [mode=${mode} · trigger=${barrier.trigger} · ${settledCount}/${targetJobs.length} settled]${barrier.matchedJobId ? ` · matched ${barrier.matchedJobId}` : ""}${coalescedNote}`;
+      const unknownNote = unknownList.length > 0 ? ` · ${unknownList.length} unknown` : "";
+      const summaryHeader = `jobs barrier [mode=${mode} · trigger=${barrier.trigger} · ${settledCount}/${targetJobs.length} settled${unknownNote}]${barrier.matchedJobId ? ` · matched ${barrier.matchedJobId}` : ""}${coalescedNote}`;
       const bodyText = `${summaryHeader}\n${textBlocks.join("\n")}${coalescedIdsWait ? `\n${SPIN_POLL_HINT}` : ""}`;
       if (settledCount === targetJobs.length) this.lowWaitSpinStreak = 0;
       return structuredResult({
@@ -1601,6 +1627,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
           trigger: barrier.trigger,
           settledCount,
           totalCount: targetJobs.length,
+          ...(unknownList.length > 0 ? { unknownCount: unknownList.length, unknownIds: unknownList } : {}),
           ...(coalescedIdsWait ? { coalescedWait: true } : {}),
           ...(barrier.matchedJobId ? { matchedJobId: barrier.matchedJobId } : {}),
           ...(barrier.matchedLine !== undefined ? { matchedLine: barrier.matchedLine } : {}),

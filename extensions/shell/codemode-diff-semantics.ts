@@ -18,7 +18,7 @@ import {
   resolveExtensionlessFile,
   transpileTsxSource,
 } from "./codemode-resilient-loader.ts";
-import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 export type DiffDivergenceKind =
   | "SIGN_ZERO_CHANGED"
   | "VALUE_CHANGED"
@@ -37,6 +37,7 @@ export interface DiffSemanticsOptions {
   shrinkBudgetMs?: number;
   inputs?: unknown[];
   spread?: boolean;
+  restricted?: boolean;
 }
 
 export interface DiffEquivalenceClass {
@@ -1218,18 +1219,25 @@ function assertContainedTargetPath(
   rawPath: string,
   resolvedCandidate: string,
   cwd: string,
+  restricted = false,
 ): { absPath: string; fileExists: boolean } {
   const cwdResolved = resolve(cwd);
   const cwdReal = canonicalizeWorkspaceRoot(cwd);
-  if (isSecretWorkspacePath(rawPath) || isSecretWorkspacePath(resolvedCandidate)) {
+  if (isSecretWorkspacePath(rawPath) || isSecretWorkspacePath(resolvedCandidate) || isDotGitInternalPath(rawPath) || isDotGitInternalPath(resolvedCandidate)) {
     throw new Error(`Refused secret/credential file: ${rawPath}`);
+  }
+  if (isSensitiveSystemPath(rawPath) || isSensitiveSystemPath(resolvedCandidate)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawPath}`);
   }
   if (existsSync(resolvedCandidate)) {
     const realTarget = realpathSync(resolvedCandidate);
-    if (isSecretWorkspacePath(realTarget)) {
+    if (isSecretWorkspacePath(realTarget) || isDotGitInternalPath(realTarget)) {
       throw new Error(`Refused secret/credential file: ${rawPath}`);
     }
-    if (!isPathWithinRoot(realTarget, cwdReal)) {
+    if (isSensitiveSystemPath(realTarget)) {
+      throw new Error(`Refused path outside workspace (sensitive system path): ${rawPath}`);
+    }
+    if (restricted && !isPathWithinRoot(realTarget, cwdReal)) {
       throw new Error(`Refused path outside workspace: ${rawPath}`);
     }
     return { absPath: realTarget, fileExists: true };
@@ -1239,8 +1247,10 @@ function assertContainedTargetPath(
     candidateUnderReal = resolvedCandidate;
   } else if (isPathWithinRoot(resolvedCandidate, cwdResolved)) {
     candidateUnderReal = resolve(cwdReal, relative(cwdResolved, resolvedCandidate));
-  } else {
+  } else if (restricted) {
     throw new Error(`Refused path outside workspace: ${rawPath}`);
+  } else {
+    candidateUnderReal = resolvedCandidate;
   }
   let ancestor = dirname(resolvedCandidate);
   while (ancestor && ancestor !== dirname(ancestor) && !existsSync(ancestor)) {
@@ -1248,16 +1258,19 @@ function assertContainedTargetPath(
   }
   if (existsSync(ancestor)) {
     const realAncestor = realpathSync(ancestor);
-    if (!isPathWithinRoot(realAncestor, cwdReal)) {
+    if (restricted && !isPathWithinRoot(realAncestor, cwdReal)) {
       throw new Error(`Refused path outside workspace: ${rawPath}`);
     }
     candidateUnderReal = resolve(realAncestor, relative(ancestor, resolvedCandidate));
-    if (!isPathWithinRoot(candidateUnderReal, cwdReal)) {
+    if (restricted && !isPathWithinRoot(candidateUnderReal, cwdReal)) {
       throw new Error(`Refused path outside workspace: ${rawPath}`);
     }
   }
-  if (isSecretWorkspacePath(candidateUnderReal)) {
+  if (isSecretWorkspacePath(candidateUnderReal) || isDotGitInternalPath(candidateUnderReal)) {
     throw new Error(`Refused secret/credential file: ${rawPath}`);
+  }
+  if (isSensitiveSystemPath(candidateUnderReal)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawPath}`);
   }
   return { absPath: candidateUnderReal, fileExists: false };
 }
@@ -1265,6 +1278,7 @@ function assertContainedTargetPath(
 function parseDiffTarget(
   spec: string,
   cwd: string,
+  restricted = false,
 ): { absPath: string; relPath: string; symbol: string; fileExists: boolean } {
   const raw = String(spec ?? "").trim();
   let sepIdx = raw.lastIndexOf("::");
@@ -1287,7 +1301,7 @@ function parseDiffTarget(
   const cwdReal = canonicalizeWorkspaceRoot(cwd);
   const absCandidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwdReal, rawPath);
   const resolved = resolveExtensionlessFile(absCandidate) ?? resolveAliasOrExtensionless(rawPath, cwdReal) ?? absCandidate;
-  const contained = assertContainedTargetPath(rawPath, resolved, cwdReal);
+  const contained = assertContainedTargetPath(rawPath, resolved, cwdReal, restricted);
   return {
     absPath: contained.absPath,
     relPath: rawPath,
@@ -1785,6 +1799,7 @@ export async function runDiffSemantics(
 ): Promise<DiffSemanticsResult> {
   const started = performance.now();
   const cwd = resolve(opts.cwd || process.cwd());
+  const restricted = isRestrictedReadOnlyContext(opts);
   const baseRef = typeof opts.baseRef === "string" && opts.baseRef.trim() ? opts.baseRef.trim() : "HEAD";
   const timeoutMs = Math.max(50, Math.min(MAX_TIMEOUT_MS, Math.floor(Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS)));
   const shrinkBudgetMs = Math.max(5, Math.min(100, Math.floor(Number(opts.shrinkBudgetMs) || DEFAULT_SHRINK_BUDGET_MS)));
@@ -1794,7 +1809,7 @@ export async function runDiffSemantics(
   let symbol: string;
   let fileExists: boolean;
   try {
-    const parsed = parseDiffTarget(targetSymbol, cwd);
+    const parsed = parseDiffTarget(targetSymbol, cwd, restricted);
     absPath = parsed.absPath;
     relPath = parsed.relPath;
     symbol = parsed.symbol;
@@ -2070,10 +2085,12 @@ export async function runDiffSemantics(
           let value: unknown;
           const allowDirList = Array.from(readAllowDirs);
           const assertRpcReadablePath = (p: string): string => {
-            if (isSecretWorkspacePath(p)) throw new Error(`Refused secret/credential file: ${p}`);
+            if (isSecretWorkspacePath(p) || isDotGitInternalPath(p)) throw new Error(`Refused secret/credential file: ${p}`);
+            if (isSensitiveSystemPath(p)) throw new Error(`Refused path outside workspace (sensitive system path): ${p}`);
             const realP = existsSync(p) ? realpathSync(p) : resolve(p);
-            if (isSecretWorkspacePath(realP)) throw new Error(`Refused secret/credential file: ${p}`);
-            if (!allowDirList.some((root) => isPathWithinRoot(realP, root))) {
+            if (isSecretWorkspacePath(realP) || isDotGitInternalPath(realP)) throw new Error(`Refused secret/credential file: ${p}`);
+            if (isSensitiveSystemPath(realP)) throw new Error(`Refused path outside workspace (sensitive system path): ${p}`);
+            if (restricted && !allowDirList.some((root) => isPathWithinRoot(realP, root))) {
               throw new Error(`Refused path outside workspace: ${p}`);
             }
             return realP;
@@ -2185,6 +2202,7 @@ export async function verifyDiffSemantics(
 ): Promise<VerifyDiffSemanticsResult> {
   const started = performance.now();
   const cwd = resolve(opts.cwd || process.cwd());
+  const restricted = isRestrictedReadOnlyContext(opts);
   const baseRef = typeof opts.baseRef === "string" && opts.baseRef.trim() ? opts.baseRef.trim() : "HEAD";
 
   // Case 1: explicit "path::symbol" or "path:symbol"
@@ -2243,7 +2261,7 @@ export async function verifyDiffSemantics(
     const resolvedCandidate = resolveExtensionlessFile(absCandidate) ?? absCandidate;
     let contained: { absPath: string; fileExists: boolean };
     try {
-      contained = assertContainedTargetPath(rel, resolvedCandidate, cwdReal);
+      contained = assertContainedTargetPath(rel, resolvedCandidate, cwdReal, restricted);
     } catch (err) {
       if (explicitPath) {
         const msg = err instanceof Error ? err.message : String(err);

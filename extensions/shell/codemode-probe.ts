@@ -36,7 +36,7 @@ import {
 import type { EvidenceStore } from "./codemode-evidence.ts";
 import { applyCodemodePatchBody, computeCellHash } from "./codemode-patch.ts";
 import type { CodemodeSharedStore } from "./codemode-store.ts";
-import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue, stripAnsiSgr } from "./secret-redactor.ts";
+import { isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveSystemPath, redactSecretsText, redactSecretsValue, stripAnsiSgr } from "./secret-redactor.ts";
 export type ProbeTestRunner = "auto" | "vitest" | "jest" | "node" | "pytest" | "unittest" | "script" | "custom";
 
 export interface ResolvedPackageTestRunner {
@@ -58,6 +58,7 @@ export interface ProbeTestOptions {
   command?: string;
   timeoutMs?: number;
   cwd?: string;
+  restricted?: boolean;
 }
 
 export interface ProbeTestRunOutcome {
@@ -119,7 +120,7 @@ const NODE_MODULES_WRITABLE_CACHE_DIRS = [".vite-temp", ".vite", ".cache"] as co
 const NODE_MODULES_WRITABLE_CACHE_SET = new Set<string>(NODE_MODULES_WRITABLE_CACHE_DIRS);
 
 const DEFAULT_PROBE_TEST_TIMEOUT_MS = 15_000;
-const MAX_PROBE_TEST_TIMEOUT_MS = 30_000;
+const MAX_PROBE_TEST_TIMEOUT_MS = 180_000;
 const RESILIENT_REGISTER_URL = new URL("./codemode-resilient-register.ts", import.meta.url).href;
 const JSX_EXT_OR_SYNTAX_RE = /\.(?:tsx|jsx)\b|<[A-Z][A-Za-z0-9]*[\s/>]/;
 
@@ -1100,11 +1101,12 @@ export async function runProbeTest(
 ): Promise<ProbeTestResult> {
   const started = performance.now();
   const sourceCanon = canonicalDir(opts.cwd || process.cwd());
+  const restricted = isRestrictedReadOnlyContext(opts);
   let existingRelPath: string | undefined;
   let code = String(opts?.code ?? "");
   if (typeof opts?.path === "string" && opts.path.trim()) {
     const rawTestPath = opts.path.trim();
-    if (isSecretWorkspacePath(rawTestPath)) {
+    if (isSecretWorkspacePath(rawTestPath) || isDotGitInternalPath(rawTestPath) || isSensitiveSystemPath(rawTestPath)) {
       return {
         ok: false,
         status: "ERROR",
@@ -1118,7 +1120,20 @@ export async function runProbeTest(
       };
     }
     const testAbs = isAbsolute(rawTestPath) ? resolve(rawTestPath) : resolve(sourceCanon, rawTestPath);
-    if (!isPathInside(testAbs, sourceCanon)) {
+    if (isSecretWorkspacePath(testAbs) || isDotGitInternalPath(testAbs) || isSensitiveSystemPath(testAbs)) {
+      return {
+        ok: false,
+        status: "ERROR",
+        runner: "node",
+        probeFile: "",
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
+        worktreePassed: false,
+        output: "",
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        error: `Refused secret/credential path for probe.test path: ${rawTestPath}`,
+      };
+    }
+    if (restricted && !isPathInside(testAbs, sourceCanon)) {
       return {
         ok: false,
         status: "ERROR",
@@ -1144,9 +1159,23 @@ export async function runProbeTest(
         error: `probe.test() path not found: ${rawTestPath}`,
       };
     }
-    existingRelPath = relative(sourceCanon, testAbs);
+    const testReal = canonicalDir(testAbs);
+    if (isSecretWorkspacePath(testReal) || isDotGitInternalPath(testReal) || isSensitiveSystemPath(testReal)) {
+      return {
+        ok: false,
+        status: "ERROR",
+        runner: "node",
+        probeFile: "",
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
+        worktreePassed: false,
+        output: "",
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        error: `Refused secret/credential path for probe.test path: ${rawTestPath}`,
+      };
+    }
+    existingRelPath = isPathInside(testReal, sourceCanon) ? relative(sourceCanon, testReal) : undefined;
     if (!code.trim()) {
-      code = readFileSync(testAbs, "utf8");
+      code = readFileSync(testReal, "utf8");
     }
   }
   if (!code.trim()) {
@@ -1166,7 +1195,7 @@ export async function runProbeTest(
   let normalizedNear: string | undefined = existingRelPath;
   if (typeof opts.near === "string" && opts.near.trim()) {
     const rawNear = opts.near.trim();
-    if (isSecretWorkspacePath(rawNear)) {
+    if (isSecretWorkspacePath(rawNear) || isDotGitInternalPath(rawNear) || isSensitiveSystemPath(rawNear)) {
       return {
         ok: false,
         status: "ERROR",
@@ -1180,7 +1209,20 @@ export async function runProbeTest(
       };
     }
     const nearAbs = isAbsolute(rawNear) ? resolve(rawNear) : resolve(sourceCanon, rawNear);
-    if (!isPathInside(nearAbs, sourceCanon)) {
+    if (isSecretWorkspacePath(nearAbs) || isDotGitInternalPath(nearAbs) || isSensitiveSystemPath(nearAbs)) {
+      return {
+        ok: false,
+        status: "ERROR",
+        runner: "node",
+        probeFile: "",
+        worktree: { ok: false, passed: false, exitCode: null, timedOut: false, stdout: "", output: "", durationMs: 0 },
+        worktreePassed: false,
+        output: "",
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        error: `Refused secret/credential path for near: ${rawNear}`,
+      };
+    }
+    if (restricted && !isPathInside(nearAbs, sourceCanon)) {
       return {
         ok: false,
         status: "ERROR",
@@ -1193,7 +1235,7 @@ export async function runProbeTest(
         error: `probe.test() near path escapes workspace root: ${rawNear}`,
       };
     }
-    normalizedNear = relative(sourceCanon, nearAbs);
+    normalizedNear = isPathInside(nearAbs, sourceCanon) ? relative(sourceCanon, nearAbs) : undefined;
   }
 
   const timeoutMs = Math.max(
@@ -1349,6 +1391,7 @@ export interface ProbeMatrixOptions {
   timeoutMs?: number;
   cwd?: string;
   spread?: boolean;
+  restricted?: boolean;
 }
 
 export interface ProbeMatrixAnomaly {
@@ -1701,6 +1744,7 @@ function isPythonExpressionSource(src: string): boolean {
 function parseMatrixTarget(
   target: string,
   cwd: string,
+  restricted = false,
 ):
   | { kind: "inline"; code: string; label: string }
   | { kind: "js_file"; absPath: string; relPath: string; symbol: string; label: string }
@@ -1726,18 +1770,24 @@ function parseMatrixTarget(
   if (!MATRIX_VALID_IDENT_RE.test(symbol)) {
     throw new Error(`Invalid probe.matrix symbol name: ${symbol}`);
   }
-  if (isSecretWorkspacePath(rawPath)) {
+  if (isSecretWorkspacePath(rawPath) || isDotGitInternalPath(rawPath) || isSensitiveSystemPath(rawPath)) {
     throw new Error(`Refused secret/credential path in probe.matrix: ${rawPath}`);
   }
 
   const cwdCanon = canonicalDir(cwd);
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwdCanon, rawPath);
+  if (isSecretWorkspacePath(candidate) || isDotGitInternalPath(candidate) || isSensitiveSystemPath(candidate)) {
+    throw new Error(`Refused secret/credential path in probe.matrix: ${rawPath}`);
+  }
   const resolvedFile = existsSync(candidate) ? candidate : (resolveExtensionlessFile(candidate) ?? candidate);
   if (!existsSync(resolvedFile)) {
     throw new Error(`probe.matrix target file not found: ${rawPath}`);
   }
   const absPath = canonicalDir(resolvedFile);
-  if (!isPathInside(absPath, cwdCanon)) {
+  if (isSecretWorkspacePath(absPath) || isDotGitInternalPath(absPath) || isSensitiveSystemPath(absPath)) {
+    throw new Error(`Refused secret/credential path in probe.matrix: ${rawPath}`);
+  }
+  if (restricted && !isPathInside(absPath, cwdCanon)) {
     throw new Error(`probe.matrix target escapes workspace root: ${rawPath}`);
   }
   const relPath = relative(cwdCanon, absPath).replace(/\\/g, "/");
@@ -2478,7 +2528,7 @@ export async function runProbeMatrix(
 
   try {
     const grid = generateMatrixCells(factors, opts.maxCells);
-    const parsedTarget = parseMatrixTarget(targetStr, cwd);
+    const parsedTarget = parseMatrixTarget(targetStr, cwd, isRestrictedReadOnlyContext(opts));
     const baseRef = typeof opts.baseRef === "string" && opts.baseRef.trim() ? opts.baseRef.trim() : "HEAD";
 
     let rawRows: RawMatrixRowResult[];
@@ -2864,12 +2914,21 @@ export function editProbeDraft(
   return { ...saved, graduateHint: formatProbeGraduateHint(saved.id) };
 }
 
-export function assertSafeWorkspaceWritePath(destPath: string, baseCwd: string): { absPath: string; relPath: string } {
+export function assertSafeWorkspaceWritePath(
+  destPath: string,
+  baseCwd: string,
+  opts?: { restricted?: boolean; readOnly?: boolean; ctx?: any },
+): { absPath: string; relPath: string } {
   const trimmed = String(destPath ?? "").trim();
   if (!trimmed) throw new Error("Destination path must be non-empty");
-  if (isSecretWorkspacePath(trimmed)) {
+  if (isSecretWorkspacePath(trimmed) || isDotGitInternalPath(trimmed) || isSensitiveSystemPath(trimmed)) {
     throw new Error(`Refused secret/credential destination path: ${trimmed}`);
   }
+  const restricted = typeof opts?.restricted === "boolean"
+    ? opts.restricted
+    : (typeof opts?.readOnly === "boolean"
+      ? opts.readOnly
+      : isRestrictedReadOnlyContext(opts?.ctx ?? opts));
   const baseResolved = resolve(baseCwd || process.cwd());
   const baseReal = canonicalDir(baseResolved);
   const basePrefix = baseReal.endsWith(sep) ? baseReal : `${baseReal}${sep}`;
@@ -2885,24 +2944,30 @@ export function assertSafeWorkspaceWritePath(destPath: string, baseCwd: string):
   } else {
     destAbs = resolve(baseReal, trimmed);
   }
-  if (!destAbs.startsWith(basePrefix)) {
+  if (isSecretWorkspacePath(destAbs) || isDotGitInternalPath(destAbs) || isSensitiveSystemPath(destAbs)) {
+    throw new Error(`Refused secret/credential destination path: ${trimmed}`);
+  }
+  const insideWorkspace = destAbs.startsWith(basePrefix);
+  if (restricted && !insideWorkspace) {
     throw new Error(`Destination path escapes workspace root: ${trimmed}`);
   }
   // (a) Unconditionally lstat every path segment inside cwd up to & including destAbs
   // (never gated behind existsSync, which misses dangling symlinks!).
-  const rawRel = relative(baseReal, destAbs);
-  const segments = rawRel.split(/[\\/]+/).filter(Boolean);
-  let cur = baseReal;
-  for (const seg of segments) {
-    cur = join(cur, seg);
-    try {
-      const st = lstatSync(cur);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Refused symlink destination path: ${trimmed}`);
+  if (insideWorkspace) {
+    const rawRel = relative(baseReal, destAbs);
+    const segments = rawRel.split(/[\\/]+/).filter(Boolean);
+    let cur = baseReal;
+    for (const seg of segments) {
+      cur = join(cur, seg);
+      try {
+        const st = lstatSync(cur);
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refused symlink destination path: ${trimmed}`);
+        }
+      } catch (err: any) {
+        if (err?.code === "ENOENT") break;
+        throw err;
       }
-    } catch (err: any) {
-      if (err?.code === "ENOENT") break;
-      throw err;
     }
   }
   try {
@@ -2928,15 +2993,16 @@ export function assertSafeWorkspaceWritePath(destPath: string, baseCwd: string):
     }
   }
   const ancReal = canonicalDir(anc);
-  if (ancReal !== baseReal && !ancReal.startsWith(basePrefix)) {
+  if (restricted && ancReal !== baseReal && !ancReal.startsWith(basePrefix)) {
     throw new Error(`Destination path traverses symlink outside workspace root: ${trimmed}`);
   }
   const canonDest = join(ancReal, relative(anc, destAbs));
-  if (!canonDest.startsWith(basePrefix)) {
+  if (restricted && !canonDest.startsWith(basePrefix)) {
     throw new Error(`Destination path escapes workspace root: ${trimmed}`);
   }
-  const canonRel = relative(baseReal, canonDest);
-  if (isSecretWorkspacePath(canonRel)) {
+  const canonInside = canonDest.startsWith(basePrefix);
+  const canonRel = canonInside ? relative(baseReal, canonDest) : canonDest;
+  if (isSecretWorkspacePath(canonRel) || isSecretWorkspacePath(canonDest) || isDotGitInternalPath(canonDest) || isSensitiveSystemPath(canonDest)) {
     throw new Error(`Refused secret/credential destination path: ${trimmed}`);
   }
   return { absPath: canonDest, relPath: canonRel };
@@ -2946,8 +3012,8 @@ export async function promoteProbeDraft(
   sharedStore: CodemodeSharedStore,
   evidenceStore: EvidenceStore | undefined,
   rawId: unknown,
-  destPath?: string | { overwrite?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal },
-  opts: { overwrite?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal } = {},
+  destPath?: string | { overwrite?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal; restricted?: boolean },
+  opts: { overwrite?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal; restricted?: boolean } = {},
 ): Promise<{ ok: true; probeId: string; path: string; hash: string; lines: number; bytes: number }> {
   let effectiveRawId = rawId;
   let effectiveDestPath = typeof destPath === "string" ? destPath : "";
@@ -2965,7 +3031,10 @@ export async function promoteProbeDraft(
     throw new Error(`Unknown probe draft '${id}'. Run probe.test(code, { id: ${JSON.stringify(id)} }) first.`);
   }
   const baseCwd = effectiveOpts.cwd || effectiveOpts.ctx?.cwd || process.cwd();
-  const { absPath, relPath } = assertSafeWorkspaceWritePath(effectiveDestPath, baseCwd);
+  const { absPath, relPath } = assertSafeWorkspaceWritePath(effectiveDestPath, baseCwd, {
+    restricted: effectiveOpts.restricted,
+    ctx: effectiveOpts.ctx,
+  });
   const overwrite = effectiveOpts.overwrite !== false;
   if (!overwrite && existsSync(absPath)) {
     throw new Error(`Destination already exists (pass overwrite: true): ${relPath}`);

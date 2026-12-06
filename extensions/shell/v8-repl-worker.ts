@@ -3347,11 +3347,17 @@ export class V8ReplEngine {
       if (nextJson === undefined) {
         throw new Error("fs.updateJson mutator produced a non-JSON value (undefined)");
       }
-      return await invokeHostTool("fs.writeJsonAtomic", [{
+      const wr = (await invokeHostTool("fs.writeJsonAtomic", [{
         path: rawPath,
         nextJson,
         ...(opts?.allowRedactedWrite === true ? { allowRedactedWrite: true } : {}),
-      }]);
+      }])) as Record<string, unknown>;
+      if (wr && typeof wr === "object" && (wr as any).ok === false) {
+        const err = new Error(String((wr as any).error || "fs.updateJson write failed"));
+        Object.assign(err, wr);
+        throw err;
+      }
+      return wr;
     };
     const fsTransform = async (
       pathsOrArray: string | Array<string | { path?: string }>,
@@ -3402,7 +3408,9 @@ export class V8ReplEngine {
         ...(opts?.allowSyntax === true ? { allowSyntax: true } : {}),
       }])) as Record<string, unknown>;
       if (res && typeof res === "object" && (res as any).ok === false) {
-        return res;
+        const err = new Error(String((res as any).error || "fs.transform failed"));
+        Object.assign(err, res);
+        throw err;
       }
       return { ...(res && typeof res === "object" ? res : { ok: true }), unchanged };
     };

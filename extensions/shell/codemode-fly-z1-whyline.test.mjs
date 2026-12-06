@@ -371,9 +371,18 @@ test("Zone 1 #4 — 08-session-window (Python) & 02-commercelayer (TS) Pre-Failu
     compare: ["a", "b"],
     at: "../outside.ts:1",
     cwd: work,
+    restricted: true,
   });
   assert.equal(escapeRefusal.ok, false);
   assert.match(escapeRefusal.error ?? "", /Refused/i);
+
+  const etcRefusal = await runWhyline({
+    compare: ["a", "b"],
+    at: "/etc/passwd:1",
+    cwd: work,
+  });
+  assert.equal(etcRefusal.ok, false);
+  assert.match(etcRefusal.error ?? "", /Refused/i);
 });
 
 test("Zone 1 #5 — Edge coverage: async fs/promises whyDidnt, file:line target, whyDid passCmd + Tier-2 pure return transplant + Tier-3 opaqueDiffs, and runProbeWhy xray overload", async (t) => {

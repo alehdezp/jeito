@@ -56,10 +56,94 @@ export const SENSITIVE_ENV_OBJECT_KEY_RE = new RegExp(`^${UPPER_ENV_CREDENTIAL_K
 const SECRET_EXACT_NAMES = new Set([
   "auth.json", "mcp.json", "models.json", "credentials.json",
   "secrets.json", "secrets.yaml", "secrets.yml",
+  "vault.db", "vault.sqlite", "vault.sqlite3", "kubeconfig",
   ".npmrc", ".netrc", ".pypirc",
   "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 ]);
-const SECRET_DIR_SEGMENTS = new Set([".ssh", ".aws", ".gnupg"]);
+const SECRET_DIR_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".kube"]);
+
+const SYSTEM_SENSITIVE_PREFIXES = [
+  "/etc",
+  "/private/etc",
+  "/proc",
+  "/sys",
+  "/var/db/dslocal",
+  "/private/var/db/dslocal",
+];
+
+export function isSensitiveSystemPath(filePath: string): boolean {
+  if (typeof filePath !== "string" || !filePath) return false;
+  const cleaned = stripReadSelectorSuffix(filePath).replace(/\\/g, "/");
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  for (const prefix of SYSTEM_SENSITIVE_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
+  }
+  const segs = lower.split("/").filter(Boolean);
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i] === "keychains" && i > 0 && segs[i - 1] === "library") return true;
+  }
+  if (/^[a-z]:\/windows\/system32\/config(?:\/|$)/i.test(lower)) return true;
+  return false;
+}
+
+export function isDotGitInternalPath(filePath: string): boolean {
+  if (typeof filePath !== "string" || !filePath) return false;
+  const cleaned = stripReadSelectorSuffix(filePath);
+  return /(?:^|[\\/])\.git(?:[\\/]|$)/i.test(cleaned);
+}
+
+/**
+ * Distinguish restricted read-only subagents (`hasEditOrBash === false`) from normal full-allow sessions.
+ */
+export function isRestrictedReadOnlyContext(
+  ctxOrOpts?: {
+    restricted?: boolean;
+    readOnly?: boolean;
+    tools?: unknown;
+    excludedTools?: unknown;
+    getActiveTools?: () => unknown;
+    getRegisteredTools?: () => unknown;
+  },
+  extraTools?: unknown,
+): boolean {
+  if (ctxOrOpts?.restricted === true || ctxOrOpts?.readOnly === true) return true;
+  if (ctxOrOpts?.restricted === false || ctxOrOpts?.readOnly === false) return false;
+  if (process.env.JEITO_REPL_READONLY === "1") return true;
+
+  const extractNames = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      const name = typeof item === "string"
+        ? item.trim()
+        : (item && typeof item === "object" && typeof (item as any).name === "string" ? String((item as any).name).trim() : "");
+      if (name) out.push(name);
+    }
+    return out;
+  };
+
+  const toolSources = [
+    extraTools,
+    ctxOrOpts?.tools,
+    typeof ctxOrOpts?.getActiveTools === "function" ? ctxOrOpts.getActiveTools() : undefined,
+  ];
+  for (const src of toolSources) {
+    const names = extractNames(src);
+    if (names.length > 0) {
+      const hasEditOrBash = names.some((n) => n === "edit" || n === "write" || n === "bash");
+      return !hasEditOrBash;
+    }
+  }
+
+  const excluded = extractNames(ctxOrOpts?.excludedTools);
+  if (excluded.length > 0) {
+    const exSet = new Set(excluded);
+    if (exSet.has("edit") && exSet.has("bash")) return true;
+  }
+
+  return false;
+}
 
 export function stripReadSelectorSuffix(filePath: string): string {
   if (typeof filePath !== "string") return "";
