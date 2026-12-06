@@ -283,3 +283,107 @@ Multi-wave feature work rots when each step bolts another branch onto a keyhole 
 3. **Extend native owners, never sidecar clones:** Before writing a brand-new helper file or duplicating a `create`/`update` validation branch, check existing module exports and sibling files (`refs("src/Peer.tsx", { view: "compare" })`).
 4. **Guard against keyhole complexity ratchets:** If you have edited the same non-test file twice in one wave, pause to read the full enclosing function/module so shared validators stay unified instead of growing twin `if/else` blocks.
 5. **Keep every wave's regressions cumulative:** Run the previous checkpoints' tests alongside the new feature's tests (`&&` chained) so Wave 3 never silently breaks Wave 1, and prefer clean black-box contract tests over brittle implementation-detail mocks.
+
+---
+
+## 10. Incident Forensics Choreography (Dump -> `.sql()` -> `?rev=HEAD` -> `lab.bisect` -> `trace.diff` -> `fc`/`Decimal`/`verify.perturb`)
+
+Treat incident dumps as **executable fixtures, never reading material**. Follow this ordered sequence when debugging opaque async, state, or numeric production incidents:
+
+```ts
+// Step 1: Isolate the exact failing record AND a nearby passing record with SQL (0 manual split/JSON.parse loops!)
+const failing = (await read("dumps/incident.jsonl")).sql(
+  "SELECT * FROM rows WHERE status = 'error' ORDER BY ts DESC LIMIT 3",
+);
+const passing = (await read("dumps/incident.jsonl")).sql(
+  "SELECT * FROM rows WHERE status = 'ok' AND kind = ? LIMIT 1",
+  [failing[0].kind],
+);
+
+// Step 2: Check version mismatch first — reproduce on what actually ran in production!
+const prodMod = await import("./src/engine/settle.ts?rev=HEAD"); // or ?rev=<deployed-sha>
+const prodOut = prodMod.settleBatch(failing[0]);
+
+// Step 3: If behavior diverged across commits/hunks, isolate the single culprit hunk in log2(N) probes
+const culprit = await lab.bisect({ good: "HEAD~1", bad: "current", check: "node --test tests/settle.test.mjs" });
+
+// Step 4: Choose Dynamic vs. Adversarial oracle cleanly:
+//   - Have a failing input -> trace() / trace.diff(passing, failing)
+const diffTrace = await trace.diff(passing[0], failing[0], { fn: "src/engine/settle.ts::settleBatch" });
+//   - Suspect an invariant (rounding, crash recovery, state machine) without a clean minimal input -> fc + Decimal + verify.perturb
+fc.assert(fc.property(fc.integer({ min: 0, max: 500_000 }), fc.integer({ min: 0, max: 10_000 }), (cents, bps) => {
+  const exact = new Decimal(cents).mul(10_000 - bps).div(10_000).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber();
+  return prodMod.applyFee(cents, bps) === exact;
+}));
+const pert = await verify.perturb({
+  target: "src/engine/settle.ts",
+  packs: ["decimal-midpoint", "crash-reopen", "changed-line-mutants"],
+});
+```
+
+**Failure-branch rules (turn every non-hit into a concrete finding):**
+- **Huge ugly failing input:** shrink it first (`fc` / minimal fixture) before reasoning about root cause.
+- **Explicit environment axes:** pass timezone, locale, clock skew, feature flags, and concurrency interleaving (`verify.race`) as explicit inputs rather than assuming host defaults.
+- **`trace` hits nothing:** report the path that *actually* executed — *"never reached"* is itself the causal finding (wrong guard, shadowed handler, or stale version).
+- **`fc` / `probe.fuzz` finds no counterexample:** state the exact generators, bounds, and run count exercised so absence is never overclaimed.
+
+---
+
+## 11. Algebraic Shape + Residue Multi-File Refactors (`3,500+` Files)
+
+When changing a widely-used signature, prop, route, table, or query parameter across a large codebase:
+
+1. **Map both symbol callers AND stringly-coupled cross-stack contracts:**
+   ```ts
+   const [symRefs, routeRefs, sqlRefs, qpRefs] = await all([
+     refs("src/orders/pricing.ts::applyDiscount"),  // partitions callers into Shape A / Shape B / Residue
+     refs("POST /api/orders/quote"),                // cross-stack HTTP contract consumers
+     refs("sql:orders"),                            // SQL table/column references
+     refs("qp:couponBps"),                          // URL query-param consumers
+   ]);
+   ```
+2. **Stage the signature change zero-disk first and diff the two worklists (`refs` vs. virtual `p.lsp()`):**
+   ```ts
+   const p = patch("discount-bps");
+   await p.replaceSymbol("src/orders/pricing.ts::applyDiscount", newSignatureSrc);
+   const virtualBreaks = await p.lsp(); // 0 bytes written to disk!
+   // Compare symRefs vs. virtualBreaks:
+   //   - In refs() but NOT flagged by p.lsp() => loosely typed or `any`-escaped consumer (silent runtime bug!)
+   //   - Flagged by p.lsp() but NOT in refs() => dynamic dispatch, re-export, or reflection
+   ```
+3. **Use algebra for regular shapes and human judgment for Residue:**
+   ```ts
+   // Regular shape class -> deterministic span-confined transform (or `[CALLERS OF file::Sym]` in edit)
+   await p.rewrite(regularShapeSites, (line) => line.replace(/applyDiscount\(([^,]+),\s*0\.(\d+)\)/, "applyDiscount($1, $200)"));
+   // Irregular residue -> explicitly defer, inspect, and resolve one by one
+   for (const site of residueSites) p.defer(site, "dynamic argument expression — verify units manually");
+   for (const res of p.residuals()) {
+     await p.resolve(res, handCraftedFixFor(res));
+   }
+   const finalCheck = await p.lsp();
+   await p.commit({ verify: "npm test" }); // REQUIRED to land staged overlay onto real workspace disk!
+   ```
+4. **Recover cleanly from partial atomic `edit` failures (`RESUME patch_draft_N`):**
+   If a direct multi-file `edit` fails preflight/syntax on 1 file and parks the other `N-1` valid files in `patch_draft_N`, **never re-read or re-type the parked files**:
+   ```text
+   RESUME patch_draft_1
+   [src/orders/checkout.ts#FRESH_HASH]
+   REPLACE MATCH:
+   -  return applyDiscount(subtotal, coupon);
+   +  return applyDiscount(subtotal, couponBps);
+   ```
+5. **State your completeness boundary explicitly:** Name what sits outside the repo graph (external npm consumers, sibling microservices, dynamically constructed route strings) rather than implying closed-world certainty.
+
+---
+
+## 12. Properties-First Greenfield Build -> Graph Transition
+
+1. **Write module contracts and invariants as executable properties first** (domain math, serialization round-trips, crash-reopen recovery) before writing implementation walls.
+2. **Pin external library assumptions to installed versions:** Read `package.json` / lockfile entries first so you never build against a different major version's API.
+3. **Iterate zero-disk with `patch()` or compare two candidate architectures in `@lab:a` vs `@lab:b` on the exact same properties:**
+   ```ts
+   const cmp = await lab.compare(["a", "b"], { test: "npm test", lsp: true });
+   // Promote the winner cleanly to the real checkout once proven:
+   await lab.promote({ branch: cmp.recommended });
+   ```
+4. **Flip on graph seam checks the moment `>=2` modules exist:** Run `refs("src/new-pkg/")` (topology + cycle check) and cross-stack contract checks (`refs("POST /api/...")`, `refs("sql:...")`) so client routes, server handlers, and storage shapes stay locked together from Commit 1.

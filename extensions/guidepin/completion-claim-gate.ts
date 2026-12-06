@@ -17,10 +17,12 @@ import {
   type ToolResultLike,
 } from "./append-salience.ts";
 import { getUnpromotedLabWorkspaceFiles, isLabCwdSpec } from "./lab-workspace.ts";
+import { execFileSync } from "node:child_process";
 
 export const COMPLETION_CLAIM_GATE_ENTRY_TYPE = "harness-completion-claim-gate";
 export const COMPLETION_CLAIM_GATE_TAG = "[completion-claim-gate]";
 export const LAB_UNPROMOTED_TAG = "[lab-unpromoted]";
+export const PATCH_UNCOMMITTED_TAG = "[patch-uncommitted]";
 
 export type EvidenceTier = "L0_NONE" | "L1_STATIC" | "L2_PROXY_OR_MOCK" | "L2_IN_REPO_TEST" | "L3_LIVE_PROVEN";
 export type HandoffMode =
@@ -59,6 +61,7 @@ export interface CompletionGateEvaluation {
     | "unresolved-flaky-suite"
     | "unresolved-lsp-errors"
     | "lab-unpromoted"
+    | "virtual-patch-uncommitted"
     | "proof-calibration"
     | "fork-ready-for-user"
     | "honest-ceiling-escalation"
@@ -80,6 +83,7 @@ export interface CompletionGateEvaluation {
   unresolvedFlakySuites?: UnresolvedBroadSuiteEntry[];
   unresolvedBroadSuites?: UnresolvedBroadSuiteEntry[];
   unpromotedLabFiles?: string[];
+  uncommittedPatchFiles?: string[];
   retractedBeliefs: JustifiedBelief[];
   nudgeMessage?: string;
 }
@@ -1273,7 +1277,7 @@ const LAB_COMPLETION_CLAIM_RE =
   /\b(?:(?:i(?:'ve|\s+have)?\s+)?(?:fixed|implemented|updated|resolved|completed|applied|patched|landed|finished)\b|(?:fix|change|changes|patch|update)\s+(?:is|are|has\s+been|have\s+been)\s+(?:applied|landed|done|complete|ready|in\s+place)\b)/i;
 const LAB_COMPLETION_CLAIM_GLOBAL_RE = new RegExp(LAB_COMPLETION_CLAIM_RE.source, "gi");
 const LAB_SCOPE_QUALIFIER_RE =
-  /\b(?:only\s+in\s+@lab|in\s+@lab\s+only|still\s+in\s+@lab|unpromoted|not\s+(?:yet\s+)?promoted|sandbox\s+only)\b/i;
+  /\b(?:only\s+in\s+@lab|in\s+@lab\s+only|still\s+in\s+@lab|unpromoted|not\s+(?:yet\s+)?promoted|sandbox\s+only|uncommitted\s+(?:virtual\s+)?patch|only\s+in\s+(?:a\s+|the\s+)?virtual\s+patch|in\s+(?:a\s+|the\s+)?virtual\s+patch\s+only|not\s+(?:yet\s+)?committed(?:\s+to\s+disk)?|zero-disk\s+only)\b/i;
 
 const FORK_HANDOFF_RE =
   /👀\s*NEEDS\s+(?:YOUR\s+)?DECISION|\bSpec\s+Fork\b|\bOption\s+A\b[\s\S]{0,160}\bOption\s+B\b|\bWitness\s*:/i;
@@ -1310,8 +1314,6 @@ export function detectUnverifiedCompletionClaim(text: string): { matched: boolea
 }
 
 function detectLabCompletionClaim(text: string): { matched: boolean; snippet?: string } {
-  const strict = detectUnverifiedCompletionClaim(text);
-  if (strict.matched) return strict;
   if (typeof text !== "string" || !text.trim()) return { matched: false };
   const stripped = stripFencedCodeBlocks(text);
   const sentences = stripped
@@ -1322,6 +1324,11 @@ function detectLabCompletionClaim(text: string): { matched: boolean; snippet?: s
     if (LAB_SCOPE_QUALIFIER_RE.test(sentence)) continue;
     for (const clause of splitContrastiveClauses(sentence)) {
       if (CAVEAT_OR_NEGATION_RE.test(clause) || LAB_SCOPE_QUALIFIER_RE.test(clause)) continue;
+      for (const match of clause.matchAll(COMPLETION_CLAIM_GLOBAL_RE)) {
+        if (isClauseNegated(clause, match.index ?? 0)) continue;
+        const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+        return { matched: true, snippet };
+      }
       for (const match of clause.matchAll(LAB_COMPLETION_CLAIM_GLOBAL_RE)) {
         if (isClauseNegated(clause, match.index ?? 0)) continue;
         const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
@@ -1330,6 +1337,59 @@ function detectLabCompletionClaim(text: string): { matched: boolean; snippet?: s
     }
   }
   return { matched: false };
+}
+
+const VIRTUAL_PATCH_CREATE_RE = /(?<![.\w])patch\s*\(/;
+const VIRTUAL_PATCH_MUTATE_RE = /\.\s*(?:edit|replaceFile|replaceSymbol|rewrite|resolve)\s*\(/;
+const VIRTUAL_PATCH_COMMIT_RE = /\.\s*commit\s*\(/;
+const VIRTUAL_PATCH_DRYRUN_COMMIT_RE = /\.\s*commit\s*\(\s*\{[^}]*\bdryRun\s*:\s*true/;
+const VIRTUAL_PATCH_RECEIPT_RE = /(?:\buncommitted\b[^\n]{0,80}\bpatch\b|\bpatch\b[^\n]{0,80}\buncommitted\b|\bLiveV8Patch\b|\[heap:[^\]]*Patch\()/i;
+
+function extractVirtualPatchPaths(event: ToolResultLike, code: string, text: string): string[] {
+  const out = new Set<string>();
+  const add = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const norm = normalizeTrackPath(raw);
+    if (norm && !norm.startsWith("patch_draft_") && (norm.includes("/") || /\.[A-Za-z0-9]{1,8}$/.test(norm))) {
+      out.add(norm);
+    }
+  };
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    for (const key of ["uncommittedPatchFiles", "modifiedFiles", "stagedFiles", "files"]) {
+      const arr = container?.[key];
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (typeof item === "string") add(item);
+          else if (item && typeof item === "object") add((item as Record<string, unknown>).path);
+        }
+      }
+    }
+  }
+  for (const m of code.matchAll(/\.\s*(?:replaceSymbol|replaceFile)\s*\(\s*['"`]([^'"`]+)['"`]/g)) {
+    add(m[1]);
+  }
+  for (const m of code.matchAll(/\[([^#\]\r\n]+)(?:#[0-9A-Fa-f]{4,16})?\]/g)) {
+    add(m[1]);
+  }
+  for (const m of text.matchAll(/"(?:path|modifiedFiles)"\s*:\s*(?:"([^"]+)"|\[\s*"([^"]+)")/g)) {
+    add(m[1] ?? m[2]);
+  }
+  return [...out];
+}
+
+function isGitWorktreeClean(cwd?: string): boolean | undefined {
+  if (!cwd || !cwd.trim()) return undefined;
+  try {
+    const out = execFileSync("git", ["status", "--porcelain"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim().length === 0;
+  } catch {
+    return undefined;
+  }
 }
 
 const LAB_DEP_PATH_RE = /(?:^|\/)(?:node_modules|\.venv|venv|target)(?:\/|$)/i;
@@ -1384,6 +1444,10 @@ export function createCompletionClaimGate() {
   let beliefCounter = 0;
   const mutatedFiles = new Map<string, { path: string; seq: number }>();
   const labMutatedFiles = new Map<string, string>();
+  const uncommittedVirtualPatchFiles = new Map<string, string>();
+  let hasActiveVirtualPatch = false;
+  let lastVirtualPatchSeq = 0;
+  let lastRealDiskMutationSeq = 0;
   let realWorkspaceMutationCount = 0;
   const beliefs: JustifiedBelief[] = [];
   const unresolvedFailedTestFiles = new Map<string, UnresolvedFailedTestEntry>();
@@ -1750,6 +1814,10 @@ export function createCompletionClaimGate() {
       beliefCounter = 0;
       mutatedFiles.clear();
       labMutatedFiles.clear();
+      uncommittedVirtualPatchFiles.clear();
+      hasActiveVirtualPatch = false;
+      lastVirtualPatchSeq = 0;
+      lastRealDiskMutationSeq = 0;
       realWorkspaceMutationCount = 0;
       beliefs.length = 0;
       unresolvedFailedTestFiles.clear();
@@ -1912,6 +1980,20 @@ export function createCompletionClaimGate() {
           return { seq, retracted: [] };
         }
         realWorkspaceMutationCount += 1;
+        lastRealDiskMutationSeq = seq;
+        if (uncommittedVirtualPatchFiles.size > 0) {
+          if (editedPaths.length === 0) {
+            uncommittedVirtualPatchFiles.clear();
+            hasActiveVirtualPatch = false;
+          } else {
+            uncommittedVirtualPatchFiles.delete("(virtual Patch)");
+            for (const rawPath of editedPaths) {
+              const norm = normalizeTrackPath(rawPath);
+              if (norm) uncommittedVirtualPatchFiles.delete(norm);
+            }
+            if (uncommittedVirtualPatchFiles.size === 0) hasActiveVirtualPatch = false;
+          }
+        }
         let hasExecutableEdit = false;
         for (const rawPath of editedPaths) {
           const norm = normalizeTrackPath(rawPath);
@@ -2115,12 +2197,59 @@ export function createCompletionClaimGate() {
         if (ranLabPromote) {
           labMutatedFiles.clear();
           realWorkspaceMutationCount += 1;
+          lastRealDiskMutationSeq = seq;
         } else if (ranLabReset) {
           labMutatedFiles.clear();
+        }
+        const patchCommitted =
+          !isToolError(event)
+          && VIRTUAL_PATCH_COMMIT_RE.test(code)
+          && !VIRTUAL_PATCH_DRYRUN_COMMIT_RE.test(code)
+          && !/"ok"\s*:\s*false\b|patch\.commit(?:\(\))?\s+refused/i.test(text);
+        const patchDroppedAll =
+          !isToolError(event)
+          && /\.\s*drop\s*\(/.test(code)
+          && /"remaining"\s*:\s*\[\s*\]/.test(text);
+        if (!isToolError(event) && VIRTUAL_PATCH_CREATE_RE.test(code)) {
+          hasActiveVirtualPatch = true;
+        }
+        const detailsRec = asRecord(event.details);
+        const scRec = asRecord(event.structuredContent);
+        const explicitUncommittedPatchFiles =
+          (Array.isArray(detailsRec?.uncommittedPatchFiles) && detailsRec.uncommittedPatchFiles.length > 0)
+          || (Array.isArray(scRec?.uncommittedPatchFiles) && scRec.uncommittedPatchFiles.length > 0);
+        const stagedVirtualPatch =
+          !isToolError(event)
+          && !patchCommitted
+          && (
+            explicitUncommittedPatchFiles
+            || (VIRTUAL_PATCH_CREATE_RE.test(code) && VIRTUAL_PATCH_MUTATE_RE.test(code))
+            || (hasActiveVirtualPatch && VIRTUAL_PATCH_MUTATE_RE.test(code))
+            || VIRTUAL_PATCH_RECEIPT_RE.test(text)
+          );
+        if (patchCommitted) {
+          uncommittedVirtualPatchFiles.clear();
+          hasActiveVirtualPatch = false;
+          realWorkspaceMutationCount += 1;
+          lastRealDiskMutationSeq = seq;
+          markWorkspaceMutation(extractEditedPaths(event));
+        } else if (patchDroppedAll) {
+          uncommittedVirtualPatchFiles.clear();
+          hasActiveVirtualPatch = false;
+        } else if (stagedVirtualPatch) {
+          const vpFiles = extractVirtualPatchPaths(event, code, text);
+          if (vpFiles.length > 0) {
+            uncommittedVirtualPatchFiles.delete("(virtual Patch)");
+            for (const f of vpFiles) uncommittedVirtualPatchFiles.set(f, f);
+          } else if (uncommittedVirtualPatchFiles.size === 0) {
+            uncommittedVirtualPatchFiles.set("(virtual Patch)", "(virtual Patch)");
+          }
+          lastVirtualPatchSeq = seq;
         }
         const onlyLabEditInCode = /\bcwd\s*:\s*["'`]@lab(?:[/"'`\\])/.test(code) && !ranLabPromote;
         if (!isLabCodemode && !onlyLabEditInCode && isMutatingCodemode(event, code)) {
           realWorkspaceMutationCount += 1;
+          lastRealDiskMutationSeq = seq;
           markWorkspaceMutation(extractEditedPaths(event));
         }
         // Cross-organ `codemode -> guidepin` LSP outcome bus: track inner `lsp_validate` / `verify.lsp`
@@ -2253,11 +2382,38 @@ export function createCompletionClaimGate() {
       const stripped = stripFencedCodeBlocks(text);
 
       // 0. Unpromoted @lab Settle Guard: edits exist in cwd: "@lab" while the real checkout has 0 edits.
+      const uncommittedPatchFiles = Array.from(uncommittedVirtualPatchFiles.values()).sort();
+      const gitClean =
+        uncommittedPatchFiles.length > 0 || labMutatedFiles.size > 0
+          ? isGitWorktreeClean(opts.cwd)
+          : undefined;
+      if (
+        uncommittedPatchFiles.length > 0
+        && (realWorkspaceMutationCount === 0 || lastVirtualPatchSeq > lastRealDiskMutationSeq || gitClean === true)
+      ) {
+        const patchClaim = detectLabCompletionClaim(text);
+        if (patchClaim.matched) {
+          const preview = uncommittedPatchFiles.length <= 6
+            ? uncommittedPatchFiles.join(", ")
+            : `${uncommittedPatchFiles.slice(0, 6).join(", ")}, +${uncommittedPatchFiles.length - 6} more`;
+          return {
+            ...base,
+            shouldNudge: true,
+            reason: "virtual-patch-uncommitted",
+            matchedClaim: patchClaim.snippet,
+            uncommittedPatchFiles,
+            nudgeMessage: [
+              `${PATCH_UNCOMMITTED_TAG} Uncommitted virtual Patch changes (${preview}) have not been committed to workspace disk yet.`,
+              `Call \`await p.commit()\` (or promote \`@lab\`) and verify workspace \`git status\` before closing.`,
+            ].join("\n"),
+          };
+        }
+      }
       const liveLab = getUnpromotedLabWorkspaceFiles({ sessionId: opts.sessionId, baseCwd: opts.cwd });
       const unpromotedLabFiles = liveLab.active
         ? liveLab.files
         : Array.from(labMutatedFiles.values()).sort();
-      if (unpromotedLabFiles.length > 0 && realWorkspaceMutationCount === 0) {
+      if (unpromotedLabFiles.length > 0 && realWorkspaceMutationCount === 0 && gitClean !== false) {
         const labClaim = detectLabCompletionClaim(text);
         if (labClaim.matched) {
           const preview = unpromotedLabFiles.length <= 6
