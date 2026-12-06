@@ -5,7 +5,7 @@
 // or a leaf `README.md <= 4 KB` in `locales`/`partials`/`schemas`/`adapters`/`tools`),
 // seeds `[docPath#HASH]` in `SnapshotStore` and returns `<=45L` inline once per session.
 
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { detectProjectRoot } from "./project-root.ts";
 import { graphQueryWithPiNav } from "./pi-nav-native.ts";
@@ -52,6 +52,109 @@ const SKIP_DIR_NAMES = new Set([
 const seenBySession = new Map<string, Set<string>>();
 const seenHubDirsBySession = new Map<string, Set<string>>();
 const LOCAL_HUB_FAN_IN_THRESHOLD = 20;
+const projectFolderAgentsCache = new Map<string, { checkedAt: number; hasExternal: boolean }>();
+const PROJECT_FOLDER_AGENTS_TTL_MS = 10_000;
+
+/**
+ * Detect whether the repository already ships a project-local Pi folder-instructions extension
+ * (e.g. `.pi/extensions/read-folder-agents.ts` / `deliver-folder-agents.mjs`) that emits
+ * `--- Folder instructions: <path> ---`. When present, `primeSubfolderConventions` skips
+ * `AGENTS.md` / `AGENTS.override.md` so folder rules are NEVER printed twice verbatim.
+ */
+export function hasProjectFolderAgentsExtension(canonRoot: string): boolean {
+  const now = Date.now();
+  const cached = projectFolderAgentsCache.get(canonRoot);
+  if (cached && now - cached.checkedAt < PROJECT_FOLDER_AGENTS_TTL_MS) {
+    return cached.hasExternal;
+  }
+  let hasExternal = false;
+  const extDir = join(canonRoot, ".pi", "extensions");
+  try {
+    if (existsSync(extDir) && statSync(extDir).isDirectory()) {
+      for (const ent of readdirSync(extDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !/\.(?:[cm]?[jt]s)$/i.test(ent.name)) continue;
+        if (/folder[-_]?agents|agents[-_]?deliver/i.test(ent.name)) {
+          hasExternal = true;
+          break;
+        }
+        try {
+          const content = readFileSync(join(extDir, ent.name), "utf8");
+          if (/deliver-folder-agents|collectFolderAgentsForPaths|---\s*Folder instructions:/i.test(content)) {
+            hasExternal = true;
+            break;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  if (projectFolderAgentsCache.size >= 128) {
+    const oldest = projectFolderAgentsCache.keys().next().value;
+    if (oldest !== undefined) projectFolderAgentsCache.delete(oldest);
+  }
+  projectFolderAgentsCache.set(canonRoot, { checkedAt: now, hasExternal });
+  return hasExternal;
+}
+
+const FOLDER_INSTRUCTIONS_HEADER_RE = /^---\s*Folder instructions:\s*([^\n]+?)\s*---$/gm;
+const SUBFOLDER_CONV_HEADER_RE = /^\[Subfolder Conventions · ([^#\]]+)#[0-9A-Fa-f]{8}\]$/gm;
+
+/**
+ * Deduplicate overlapping `[Subfolder Conventions · <path>#HASH]` and
+ * `--- Folder instructions: <path> ---` blocks in a tool result text, and record any
+ * externally injected folder instruction paths into the session's seen set so later
+ * tool calls never re-emit them.
+ */
+export function deduplicateFolderInstructionsText(
+  text: string,
+  opts?: { sessionId?: string; root?: string },
+): string {
+  if (!text || (!text.includes("[Subfolder Conventions · ") && !text.includes("--- Folder instructions:"))) {
+    return text;
+  }
+  const normalizeDocPath = (raw: string): string => {
+    const clean = raw.trim().replace(/\s+\((?:not added|error reading)[^)]*\)$/i, "").replace(/\\/g, "/").replace(/^\.\//, "");
+    return clean;
+  };
+  // First pass: record any externally injected `--- Folder instructions: <rel> ---` into seenBySession
+  if (opts?.sessionId && opts?.root) {
+    let m: RegExpExecArray | null;
+    FOLDER_INSTRUCTIONS_HEADER_RE.lastIndex = 0;
+    while ((m = FOLDER_INSTRUCTIONS_HEADER_RE.exec(text)) !== null) {
+      const rel = normalizeDocPath(m[1] ?? "");
+      if (rel) markSubfolderConventionSeen(opts.sessionId, resolve(opts.root, rel));
+    }
+  }
+  // Split into sections anchored at either convention header to remove duplicate blocks for the same path
+  const markerRe = /^(?:\[Subfolder Conventions · ([^#\]]+)#[0-9A-Fa-f]{8}\]|---\s*Folder instructions:\s*([^\n]+?)\s*---)$/gm;
+  const markers: Array<{ index: number; path: string; kind: "subconv" | "folder" }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = markerRe.exec(text)) !== null) {
+    const isSub = Boolean(match[1]);
+    const rawP = (match[1] ?? match[2] ?? "").trim();
+    const norm = normalizeDocPath(rawP);
+    if (!norm) continue;
+    markers.push({ index: match.index, path: norm, kind: isSub ? "subconv" : "folder" });
+  }
+  if (markers.length <= 1) return text;
+  const seenPaths = new Set<string>();
+  const kept: string[] = [];
+  if (markers[0]!.index > 0) {
+    kept.push(text.slice(0, markers[0]!.index).trimEnd());
+  }
+  let droppedAny = false;
+  for (let i = 0; i < markers.length; i++) {
+    const cur = markers[i]!;
+    const end = i + 1 < markers.length ? markers[i + 1]!.index : text.length;
+    const chunk = text.slice(cur.index, end).trim();
+    if (seenPaths.has(cur.path)) {
+      droppedAny = true;
+      continue;
+    }
+    seenPaths.add(cur.path);
+    kept.push(chunk);
+  }
+  return droppedAny ? kept.filter(Boolean).join("\n\n") : text;
+}
 
 function getSessionSet(sessionId: string): Set<string> {
   const key = String(sessionId || "default");
@@ -137,6 +240,7 @@ export function resetSubfolderConventionState(sessionId?: string): void {
   if (!sessionId) {
     seenBySession.clear();
     seenHubDirsBySession.clear();
+    projectFolderAgentsCache.clear();
     return;
   }
   seenBySession.delete(String(sessionId));
@@ -184,6 +288,8 @@ export async function primeSubfolderConventions(params: {
   cwd: string;
   targetPath: string;
   projectRoot?: string;
+  /** Optional scope boundary directory: never walk upward past `scopeDir` or emit docs outside it. */
+  scopeDir?: string;
   maxLines?: number;
   signal?: AbortSignal;
   /** Emit `⚠ Local hub fan-in` warnings only on mutating operations (`edit`/`write`), never on read-only `read`/`ls`/`find`. */
@@ -215,6 +321,13 @@ export async function primeSubfolderConventions(params: {
   if (startDir === canonRoot || !startDir.startsWith(`${canonRoot}${sep}`)) {
     return undefined;
   }
+  const canonScopeDir = params.scopeDir ? safeCanonical(resolve(cwd, params.scopeDir)) : undefined;
+  if (canonScopeDir && canonScopeDir !== canonRoot) {
+    if (startDir !== canonScopeDir && !startDir.startsWith(`${canonScopeDir}${sep}`)) {
+      return undefined;
+    }
+  }
+  const skipAgentsFiles = hasProjectFolderAgentsExtension(canonRoot);
 
   const sessionSeen = getSessionSet(sessionId);
   // If the target itself is a convention doc, mark it seen so we don't duplicate it inline.
@@ -227,10 +340,12 @@ export async function primeSubfolderConventions(params: {
   let cur = startDir;
   for (let hop = 0; hop < MAX_WALK_HOPS; hop++) {
     if (cur === canonRoot || !cur.startsWith(`${canonRoot}${sep}`)) break;
+    if (canonScopeDir && canonScopeDir !== canonRoot && cur !== canonScopeDir && !cur.startsWith(`${canonScopeDir}${sep}`)) break;
     const dirName = basename(cur);
     if (!SKIP_DIR_NAMES.has(dirName)) {
       let foundPrimaryInDir = false;
       for (const fname of CONVENTION_FILENAMES) {
+        if (skipAgentsFiles && (fname === "AGENTS.md" || fname === "AGENTS.override.md")) continue;
         const candidate = join(cur, fname);
         if (!existsSync(candidate)) continue;
         try {

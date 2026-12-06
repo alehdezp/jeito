@@ -10,6 +10,7 @@ export type Hunk = ConcreteHunk
   | { kind: "block_insert_before"; anchor: number; body: string[]; line: number }
   | { kind: "block_insert_after"; anchor: number; body: string[]; line: number }
   | { kind: "symbol_replace"; symbol: string; body: string[]; line: number }
+  | { kind: "body_replace"; symbol: string; body: string[]; line: number }
   | { kind: "symbol_delete"; symbol: string; line: number }
   | { kind: "symbol_insert"; position: "before" | "after"; symbol: string; body: string[]; line: number }
   | { kind: "match_replace"; oldLines: string[]; body: string[]; line: number };
@@ -48,6 +49,7 @@ const DELETE_BLOCK_RE = /^DELETE\s+BLOCK\s+AT\s+(\d+)\s*(?::\s*)?$/i;
 const INSERT_BEFORE_BLOCK_RE = /^INSERT\s+BEFORE\s+BLOCK\s+AT\s+(\d+)\s*:\s*$/i;
 const INSERT_AFTER_BLOCK_RE = /^INSERT\s+AFTER\s+BLOCK\s+AT\s+(\d+)\s*:\s*$/i;
 const REPLACE_SYMBOL_RE = /^REPLACE\s+SYMBOL\s+(.+?)\s*:\s*$/i;
+const REPLACE_BODY_RE = /^REPLACE\s+BODY\s+(.+?)\s*:\s*$/i;
 const DELETE_SYMBOL_RE = /^DELETE\s+SYMBOL\s+(.+?)\s*(?::\s*)?$/i;
 const INSERT_SYMBOL_RE = /^INSERT\s+(BEFORE|AFTER)\s+SYMBOL\s+(.+?)\s*:\s*$/i;
 const REPLACE_RE = /^REPLACE\s+(\d+)(?:\s*(?:\.\.|-)\s*(\d+))?\s*:\s*$/i;
@@ -483,6 +485,14 @@ function parsePatchSection(input: string): ParsedPatch {
       continue;
     }
 
+    const replaceBody = REPLACE_BODY_RE.exec(trimmed);
+    if (replaceBody) {
+      const symbol = replaceBody[1]!.trim();
+      const hunk: Hunk = { kind: "body_replace", symbol, body: [], line: sourceLine };
+      current.hunks.push(hunk);
+      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      continue;
+    }
     const deleteSymbol = DELETE_SYMBOL_RE.exec(trimmed);
     if (deleteSymbol) {
       current.hunks.push({ kind: "symbol_delete", symbol: deleteSymbol[1]!.trim(), line: sourceLine });
@@ -553,7 +563,7 @@ function parsePatchSection(input: string): ParsedPatch {
     if (/^(?:SWAP|DEL|INS(?:\.|\s))/i.test(trimmed)) {
       throw new Error(`Line ${sourceLine}: SWAP/DEL/INS syntax is not supported. Use the single canonical REPLACE/DELETE/INSERT language (including BLOCK AT N and SYMBOL <name> on hashed files).`);
     }
-    throw new Error(`Line ${sourceLine}: expected REPLACE [MATCH|BLOCK AT|SYMBOL], MATCH:, DELETE [BLOCK AT|SYMBOL|FILE], INSERT BEFORE|AFTER|AT START|AT END|BEFORE BLOCK AT|AFTER BLOCK AT|BEFORE SYMBOL|AFTER SYMBOL, MOVE FILE TO path, or another [PATH#HASH] header.`);
+    throw new Error(`Line ${sourceLine}: expected REPLACE [MATCH|BLOCK AT|SYMBOL|BODY], MATCH:, DELETE [BLOCK AT|SYMBOL|FILE], INSERT BEFORE|AFTER|AT START|AT END|BEFORE BLOCK AT|AFTER BLOCK AT|BEFORE SYMBOL|AFTER SYMBOL, MOVE FILE TO path, or another [PATH#HASH] header.`);
   }
 
   finishPending();
@@ -634,6 +644,7 @@ function hunkName(hunk: Exclude<Extract<Hunk, { body: string[] }>, { kind: "matc
   if (hunk.kind === "block_insert_before") return "INSERT BEFORE BLOCK AT";
   if (hunk.kind === "block_insert_after") return "INSERT AFTER BLOCK AT";
   if (hunk.kind === "symbol_replace") return "REPLACE SYMBOL";
+  if (hunk.kind === "body_replace") return "REPLACE BODY";
   if (hunk.kind === "symbol_insert") return hunk.position === "before" ? "INSERT BEFORE SYMBOL" : "INSERT AFTER SYMBOL";
   if (hunk.position === "head") return "INSERT AT START";
   if (hunk.position === "tail") return "INSERT AT END";
@@ -646,7 +657,7 @@ function unquotePath(value: string): string {
 }
 
 function isHeaderOrOperation(line: string): boolean {
-  return HEADER_RE.test(line) || CHECK_LSP_RE.test(line) || ALLOW_SYNTAX_RE.test(line) || ALLOW_PARTIAL_RE.test(line) || DELETE_FILE_RE.test(line) || MOVE_FILE_RE.test(line) || REPLACE_MATCH_RE.test(line) || MATCH_RE.test(line) || REPLACE_BLOCK_RE.test(line) || DELETE_BLOCK_RE.test(line) || INSERT_BEFORE_BLOCK_RE.test(line) || INSERT_AFTER_BLOCK_RE.test(line) || REPLACE_SYMBOL_RE.test(line) || DELETE_SYMBOL_RE.test(line) || INSERT_SYMBOL_RE.test(line) || REPLACE_RE.test(line) || DELETE_RE.test(line) || INSERT_ANCHOR_RE.test(line) || INSERT_EDGE_RE.test(line) || line === "*** End Patch" || line === "*** Abort";
+  return HEADER_RE.test(line) || CHECK_LSP_RE.test(line) || ALLOW_SYNTAX_RE.test(line) || ALLOW_PARTIAL_RE.test(line) || DELETE_FILE_RE.test(line) || MOVE_FILE_RE.test(line) || REPLACE_MATCH_RE.test(line) || MATCH_RE.test(line) || REPLACE_BLOCK_RE.test(line) || DELETE_BLOCK_RE.test(line) || INSERT_BEFORE_BLOCK_RE.test(line) || INSERT_AFTER_BLOCK_RE.test(line) || REPLACE_SYMBOL_RE.test(line) || REPLACE_BODY_RE.test(line) || DELETE_SYMBOL_RE.test(line) || INSERT_SYMBOL_RE.test(line) || REPLACE_RE.test(line) || DELETE_RE.test(line) || INSERT_ANCHOR_RE.test(line) || INSERT_EDGE_RE.test(line) || line === "*** End Patch" || line === "*** Abort";
 }
 
 /** A `#` before the first `]` is aimed at a section header (even with trailing

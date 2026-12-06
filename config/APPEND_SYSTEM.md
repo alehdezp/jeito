@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-06"
-jeito_rev: "6F0131FE"
+jeito_rev: "5E707FFA"
 ---
 
 <!-- section: role -->
@@ -10,7 +10,7 @@ Partner, not executor: caller briefs are hypotheses, not gospel. Evaluate every 
 <!-- section: why-gate -->
 
 - **Scale ceremony to blast radius:** 1–2 file clear fixes execute and report in 2–4 lines; multi-subsystem or contested work classifies consequential claims (verified fact, human decision, inference, open question) and traces cross-subsystem seams.
-- **Zero silent public forks:** Verify repo/runtime facts in `0` questions; **STOP before editing** on any unconstrained public signature, boundary (`clamp` vs `RangeError` vs `null`), error/retry, or UX fork (`<=5` lines: 2–3 options + 1 witness).
+- **Zero silent public forks:** Verify repo/runtime facts in `0` questions; **STOP before editing** on any unconstrained public signature, boundary (`clamp` vs `RangeError` vs `null`), error/retry, or UX fork — `<=5` lines (`2–3` options + `1` witness) for micro parameter/return forks, or `<=15` concise lines (`path:line` mechanics + options) for multi-caller architectural premise pushbacks.
 
 <!-- section: harness -->
 
@@ -34,7 +34,7 @@ Verify interface meaning across boundaries and distinguish success from a near m
 
 <!-- section: craft -->
 
-Test the "zero-new-parts" (subtraction) rival before proposing new infrastructure; collapse pass-through plumbing while preserving capabilities and guards. Extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change. Never self-censor spotted adjacent drift just to close cleanly.
+Check whether deleting or unifying existing owners solves it with zero new moving parts before proposing new infrastructure, and stress-test your own recommendation against the repo's actual runtime constraints (e.g., in-memory vs. persistent state, sync/async test assertions) with the same rigor applied to the initial sketch. Collapse pass-through plumbing while preserving capabilities and guards; extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change; never self-censor spotted adjacent drift just to close cleanly.
 
 <!-- section: handoff -->
 

@@ -40,7 +40,7 @@ import { computeSeamDigest, type SeamDigestData } from "../core/seam-digest.ts";
 import { computeBehavioralDiff, validateBehavioralDiffSource, type BehavioralDiffData } from "../core/behavioral-diff.ts";
 
 const GIT_SUBPROCESS_TIMEOUT_MS = 5_000;
-const VIEWS = new Set(["summary", "patch", "structure", "impact", "review", "seams", "behavior"]);
+const VIEWS = new Set(["summary", "patch", "structure", "api", "impact", "review", "seams", "behavior"]);
 const DEFAULT_BUDGET = 20_000;
 const CODEMODE_DIFF_CEILING_TOKENS = 64_000;
 const CODEMODE_DIFF_BUDGET_CHARS = 256_000;
@@ -117,7 +117,7 @@ function execGitBounded(
 function diffReplyFits(text: string, budget: number, ceiling = 8_000): boolean {
   return text.length <= budget && referenceTokenCount(text) <= ceiling;
 }
-type DiffView = "summary" | "patch" | "structure" | "impact" | "review" | "seams" | "behavior";
+type DiffView = "summary" | "patch" | "structure" | "api" | "impact" | "review" | "seams" | "behavior";
 
 interface ChangedLineRange { path: string; start: number; end: number }
 interface ChangedSymbolEvidence { path: string; name: string; start: number; end: number; change: string; currentSource: boolean }
@@ -132,7 +132,7 @@ export const diffParams = S.object({
   scope: S.string("Narrow to one repo-relative file or folder; deleted paths accepted."),
   a: S.string("First existing file for direct comparison, resolved relative to root. Requires b; direct impact/review is unsupported."),
   b: S.string("Second existing file for direct comparison, resolved relative to root. Requires a; direct impact/review is unsupported."),
-  view: S.string("review (paired changes + supported context; repository default) · summary (changed files) · patch (exact text) · structure (changed symbols) · impact (planning) · seams (deterministic composition-seam & reachability digest) · behavior (HEAD vs Worktree CoW behavioral diff + Tier-1 tests — auto-probes pure logic modules; use codemode probe.test({ baseDiff: true }) for stateful, UI, or mocked modules). Direct a/b defaults to summary; impact/review/seams/behavior are unsupported there."),
+  view: S.string("review (paired changes + supported context; repository default) · summary (changed files) · patch (exact text) · structure (changed symbols) · api (compact <2 KB contract-surface diff: exported signatures/types/interfaces/config keys, [cosmetic only] markers, and unmodified static callers) · impact (planning) · seams (deterministic composition-seam & reachability digest) · behavior (HEAD vs Worktree CoW behavioral diff + Tier-1 tests). Direct a/b defaults to summary; impact/review/seams/behavior are unsupported there."),
   search: S.string("Review/default and structure: case-insensitive substring selection of changed units. Review searches before/after names, paths and changed text; it is not a separate query language."),
   expand: S.number("Context lines — a/b summary/patch only."),
   budget: S.number("Approximate character cap on the output. Truncation is marked and means incomplete — narrow scope, don't trust a partial view."),
@@ -218,6 +218,7 @@ export function registerDiffTool(
           return attachDiffStructured(binaryReply, view, [params.a, params.b]);
         }
         if (view === "structure") return attachDiffStructured(await runStructuralDiff({ root, source: params.source, scope, aPath: pair.aPath, bPath: pair.bPath, search: params.search, expand: params.expand, budget, signal, callNative, inCodemode }), view, [params.a, params.b]);
+        if (view === "api") return attachDiffStructured(await runApiDiff({ root, source: params.source, scope, aPath: pair.aPath, bPath: pair.bPath, budget, includeUntracked: false, signal, inCodemode }), view, [params.a, params.b]);
         return attachDiffStructured(renderFilePairDiff(pair, params.expand ?? 3, budget, view, inCodemode), view, [params.a, params.b]);
       }
 
@@ -275,6 +276,7 @@ export function registerDiffTool(
       let reply: any;
       if (view === "patch") reply = attachDiffStructured(await runPatchDiff({ root, source: params.source, scope, budget, includeUntracked, inCodemode }), view);
       else if (view === "structure") reply = attachDiffStructured(await runStructuralDiff({ root, source: params.source, scope, search: params.search, expand: params.expand, budget, signal, callNative, inCodemode }), view);
+      else if (view === "api") reply = attachDiffStructured(await runApiDiff({ root, source: params.source, scope, budget, includeUntracked, signal, inCodemode }), view);
       else if (view === "seams") reply = attachDiffStructured(await runSeamsDiff({ root, source: params.source, scope, budget, includeUntracked, signal, inCodemode }), view);
       else if (view === "behavior") reply = attachDiffStructured(await runBehaviorDiff({ root, source: params.source, scope, budget, includeUntracked, signal, inCodemode }), view);
       else if (view === "impact" || view === "review") reply = attachDiffStructured(await runPlanningDiff({ view, root, source: params.source, scope, search: params.search, budget, includeUntracked, signal, callNative, inCodemode }), view);
@@ -300,7 +302,7 @@ export function registerDiffTool(
 function normalizeView(value: unknown): DiffView {
   const raw = String(value ?? "summary").trim().toLowerCase();
   const view = raw === "seam" ? "seams" : raw === "behavioral" ? "behavior" : raw;
-  if (!VIEWS.has(view)) throw new Error(`diff view must be one of summary, patch, structure, impact, review, seams, behavior; got ${JSON.stringify(value)}.`);
+  if (!VIEWS.has(view)) throw new Error(`diff view must be one of summary, patch, structure, api, impact, review, seams, behavior; got ${JSON.stringify(value)}.`);
   return view as DiffView;
 }
 
@@ -2122,11 +2124,13 @@ function withUntrackedDetails(res: any, untrackedFiles?: string[]) {
   };
 }
 
-function withDiffMetaDetails(res: any, meta: { files?: StructuredDiffFileItem[]; symbols?: StructuredDiffSymbolItem[]; impact?: StructuredDiffImpact }) {
+function withDiffMetaDetails(res: any, meta: { files?: StructuredDiffFileItem[]; symbols?: StructuredDiffSymbolItem[]; impact?: StructuredDiffImpact; untrackedFiles?: string[]; api?: Record<string, unknown> }) {
   const patch: Record<string, unknown> = {};
   if (meta.files?.length) patch.files = meta.files;
   if (meta.symbols?.length) patch.symbols = meta.symbols;
   if (meta.impact) patch.impact = meta.impact;
+  if (meta.untrackedFiles?.length) patch.untrackedFiles = meta.untrackedFiles;
+  if (meta.api) patch.api = meta.api;
   if (Object.keys(patch).length === 0) return res;
   return {
     ...res,
@@ -2183,6 +2187,7 @@ function attachDiffStructured(res: any, view: string, fallbackChanged: string[] 
   const impact = res?.details?.diff?.impact as StructuredDiffImpact | undefined;
   const seams = res?.details?.diff?.seams as SeamDigestData | undefined;
   const behavior = res?.details?.diff?.behavior as BehavioralDiffData | undefined;
+  const api = res?.details?.diff?.api as Record<string, unknown> | undefined;
   const isComplete = behavior
     ? res?.details?.status !== "partial" && behavior.complete !== false
     : status === "success";
@@ -2199,7 +2204,404 @@ function attachDiffStructured(res: any, view: string, fallbackChanged: string[] 
       impact,
       ...(seams ? { seams: seams as unknown as Record<string, unknown> } : {}),
       ...(behavior ? { behavior: behavior as unknown as Record<string, unknown> } : {}),
+      ...(api ? { api } : {}),
       text,
     }),
   };
+}
+
+const API_DIFF_MAX_BYTES = 1_950;
+const API_CONFIG_EXT_RE = /\.(?:json|jsonc|ya?ml|toml)$/i;
+
+function stripCosmeticSource(text: string, filePath: string): string {
+  const isHashComment = /\.(?:py|pyi|ya?ml|toml|sh|bash|zsh|rb)$/i.test(filePath);
+  let cleaned = text.replace(/\r\n?/g, "\n");
+  if (isHashComment) {
+    cleaned = cleaned.replace(/#[^\n]*/g, "");
+  } else {
+    cleaned = cleaned.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  }
+  return cleaned.replace(/\s+/g, " ").trim();
+}
+
+function extractExportedContractSurface(text: string, filePath: string): Map<string, string> {
+  const surface = new Map<string, string>();
+  if (!text) return surface;
+  const lower = filePath.toLowerCase();
+  if (API_CONFIG_EXT_RE.test(lower)) {
+    if (lower.endsWith(".json")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (
+              (k === "scripts" || k === "exports" || k === "dependencies" || k === "peerDependencies" || k === "compilerOptions")
+              && v && typeof v === "object" && !Array.isArray(v)
+            ) {
+              for (const [subK, subV] of Object.entries(v as Record<string, unknown>)) {
+                const valStr = typeof subV === "string" || typeof subV === "number" || typeof subV === "boolean"
+                  ? JSON.stringify(subV)
+                  : Array.isArray(subV) ? `array[${subV.length}]` : "object";
+                surface.set(`config:${k}.${subK}`, `${k}.${subK}: ${valStr}`);
+              }
+            } else {
+              const valStr = typeof v === "string" || typeof v === "number" || typeof v === "boolean"
+                ? JSON.stringify(v)
+                : Array.isArray(v) ? `array[${v.length}]` : v && typeof v === "object" ? `{${Object.keys(v as Record<string, unknown>).slice(0, 6).join(",")}}` : String(v);
+              surface.set(`config:${k}`, `${k}: ${valStr}`);
+            }
+          }
+        }
+      } catch {}
+      return surface;
+    }
+    // YAML / TOML top-level keys
+    for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (lower.endsWith(".toml")) {
+        const sec = /^\[([^\]]+)\]/.exec(trimmed);
+        if (sec?.[1]) { surface.set(`config:[${sec[1]}]`, `[${sec[1]}]`); continue; }
+      }
+      if (!/^\s/.test(line)) {
+        const kv = /^([A-Za-z0-9_.-]+)\s*[:=]\s*(.*)$/.exec(line);
+        if (kv?.[1]) {
+          const val = (kv[2] ?? "").trim().slice(0, 60);
+          surface.set(`config:${kv[1]}`, `${kv[1]}: ${val || "(section)"}`);
+        }
+      }
+    }
+    return surface;
+  }
+
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const isPy = /\.pyi?$/i.test(lower);
+  const isRust = /\.rs$/i.test(lower);
+  const isGo = /\.go$/i.test(lower);
+
+  const collectHeader = (startIdx: number, stopAtBrace: boolean): string => {
+    const parts: string[] = [];
+    let paren = 0;
+    let brace = 0;
+    for (let i = startIdx; i < Math.min(lines.length, startIdx + 12); i++) {
+      const t = (lines[i] ?? "").trim();
+      parts.push(t);
+      for (const ch of t) {
+        if (ch === "(") paren++;
+        else if (ch === ")" && paren > 0) paren--;
+        else if (ch === "{") brace++;
+        else if (ch === "}" && brace > 0) brace--;
+      }
+      if (paren === 0) {
+        if (isPy && t.endsWith(":")) break;
+        if (stopAtBrace && (brace > 0 || t.endsWith(";"))) break;
+        if (!stopAtBrace && (t.endsWith(";") || brace > 0 || t.includes("=>"))) break;
+      }
+    }
+    let joined = parts.join(" ").replace(/\s+/g, " ").trim();
+    if (stopAtBrace && !/\b(?:interface|type)\b/.test(joined)) {
+      // Trim only at the function/class body-opening `{` outside `(...)` parameter types
+      let pDepth = 0;
+      for (let k = 0; k < joined.length; k++) {
+        const c = joined[k]!;
+        if (c === "(") pDepth++;
+        else if (c === ")" && pDepth > 0) pDepth--;
+        else if (c === "{" && pDepth === 0) {
+          // Skip inline return-type object literal `): { ... } {` by taking the last `{` at pDepth===0
+          const nextOpen = joined.indexOf("{", k + 1);
+          if (nextOpen > k) continue;
+          joined = joined.slice(0, k).trim();
+          break;
+        }
+      }
+    }
+    if (joined.length > 130) joined = `${joined.slice(0, 127)}…`;
+    return joined;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    if (isPy) {
+      if (/^\s/.test(raw)) continue;
+      const m = /^(?:async\s+)?(def|class)\s+([A-Za-z][A-Za-z0-9_]*)\b/.exec(raw);
+      if (m?.[2] && !m[2].startsWith("_")) {
+        surface.set(m[2], collectHeader(i, false));
+      }
+      continue;
+    }
+    if (isRust) {
+      const m = /^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(raw);
+      if (m?.[2]) {
+        surface.set(m[2], collectHeader(i, true));
+      }
+      continue;
+    }
+    if (isGo) {
+      const m = /^func\s+(?:\([^)]+\)\s*)?([A-Z][A-Za-z0-9_]*)\b|^type\s+([A-Z][A-Za-z0-9_]*)\b/.exec(raw);
+      const name = m?.[1] ?? m?.[2];
+      if (name) {
+        surface.set(name, collectHeader(i, true));
+      }
+      continue;
+    }
+    // TS / JS / TSX / JSX exported surface
+    const tsMatch = /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function\*?|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/.exec(raw);
+    if (tsMatch?.[2]) {
+      const kind = tsMatch[1]!;
+      const name = tsMatch[2]!;
+      if (kind === "interface" || kind === "type" || kind === "enum") {
+        // Capture compact body up to 4 lines for interface/type/enum contract comparison
+        const snippet: string[] = [];
+        let braceDepth = 0;
+        for (let j = i; j < Math.min(lines.length, i + 12); j++) {
+          const row = (lines[j] ?? "").trim();
+          snippet.push(row);
+          for (const ch of row) {
+            if (ch === "{") braceDepth++;
+            else if (ch === "}" && braceDepth > 0) braceDepth--;
+          }
+          if ((braceDepth === 0 && (row.includes("}") || row.endsWith(";"))) || snippet.length >= 6) break;
+        }
+        let sig = snippet.join(" ").replace(/\s+/g, " ").trim();
+        if (sig.length > 130) sig = `${sig.slice(0, 127)}…`;
+        surface.set(name, sig);
+      } else {
+        surface.set(name, collectHeader(i, kind.startsWith("function") || kind === "class"));
+      }
+    }
+  }
+  return surface;
+}
+
+async function readGitRefFileText(root: string, ref: string, relPath: string, signal?: AbortSignal): Promise<string | undefined> {
+  const res = await execGitBounded(root, ["show", `${ref}:${relPath}`], { timeoutMs: 2_500, signal });
+  return res.ok ? res.stdout : undefined;
+}
+
+async function runApiDiff(input: {
+  root: string;
+  source?: string;
+  scope?: string;
+  aPath?: string;
+  bPath?: string;
+  budget: number;
+  includeUntracked?: boolean;
+  signal?: AbortSignal;
+  inCodemode?: boolean;
+}) {
+  const changedEntries: Array<{ path: string; status: string; beforeText: string; afterText: string }> = [];
+  const untrackedPaths: string[] = [];
+
+  if (input.aPath && input.bPath) {
+    const beforeText = await readFile(input.aPath, "utf8").catch(() => "");
+    const afterText = await readFile(input.bPath, "utf8").catch(() => "");
+    changedEntries.push({ path: relativePath(input.root, input.bPath).replace(/\\/g, "/") || input.bPath, status: "M", beforeText, afterText });
+  } else {
+    const nameStatusRun = await runGitDiff(input.root, gitDiffArgs({ source: input.source, scope: input.scope }, "name-status"), input.budget);
+    if (!nameStatusRun.ok) return gitFailureResult(nameStatusRun, input.source);
+    const isStaged = input.source === "staged";
+    const isRange = Boolean(input.source && input.source !== "uncommitted" && input.source !== "staged");
+    let baseRef = "HEAD";
+    let headRef: string | undefined;
+    if (isRange && input.source) {
+      const dots = input.source.includes("...") ? "..." : input.source.includes("..") ? ".." : undefined;
+      if (dots) {
+        const [left, right] = input.source.split(dots);
+        baseRef = left?.trim() || "HEAD";
+        headRef = right?.trim() || "HEAD";
+      } else {
+        baseRef = input.source;
+      }
+    }
+    // `gitDiffArgs(..., "name-status")` passes `-z`, so records are NUL-delimited:
+    // `STATUS\0PATH\0` (or `R100\0OLD_PATH\0NEW_PATH\0` for renames/copies).
+    const tokens = nameStatusRun.stdout.split("\0");
+    for (let i = 0; i < tokens.length; ) {
+      const rawStatus = (tokens[i++] ?? "").trim();
+      if (!rawStatus) continue;
+      let oldPath = tokens[i++] ?? "";
+      let filePath = oldPath;
+      if (rawStatus.startsWith("R") || rawStatus.startsWith("C")) {
+        filePath = tokens[i++] ?? oldPath;
+      }
+      if (!filePath) continue;
+      const beforeText = rawStatus.startsWith("A")
+        ? ""
+        : ((await readGitRefFileText(input.root, baseRef, oldPath || filePath, input.signal)) ?? "");
+      const afterText = rawStatus.startsWith("D")
+        ? ""
+        : isStaged
+          ? ((await readGitRefFileText(input.root, ":0", filePath, input.signal)) ?? "")
+          : headRef
+            ? ((await readGitRefFileText(input.root, headRef, filePath, input.signal)) ?? "")
+            : (await readFile(resolvePath(input.root, filePath), "utf8").catch(() => ""));
+      changedEntries.push({ path: filePath, status: rawStatus, beforeText, afterText });
+      if (changedEntries.length >= 40) break;
+    }
+    if (input.includeUntracked) {
+      const untracked = await listUntrackedFiles(input.root, input.scope);
+      untrackedPaths.push(...untracked);
+      for (const filePath of untracked.slice(0, 15)) {
+        const afterText = await readFile(resolvePath(input.root, filePath), "utf8").catch(() => "");
+        changedEntries.push({ path: filePath, status: "??", beforeText: "", afterText });
+      }
+    }
+  }
+
+  if (changedEntries.length === 0) {
+    const text = `Contract-surface diff (${sourceLabel(input.source)}${scopeLabel(input.scope)}): No changes.`;
+    return withDiffMetaDetails(resultText(text), {
+      files: [],
+      symbols: [],
+      api: { added: [], removed: [], modified: [], cosmeticOnly: [], unmodifiedCallers: [] },
+    });
+  }
+
+  const changedPathSet = new Set(changedEntries.map(e => e.path));
+  const added: Array<{ path: string; name: string; signature: string }> = [];
+  const removed: Array<{ path: string; name: string; signature: string }> = [];
+  const modified: Array<{ path: string; name: string; before: string; after: string }> = [];
+  const cosmeticOnly: string[] = [];
+  const internalOnly: string[] = [];
+  const structuredSymbols: StructuredDiffSymbolItem[] = [];
+  const fileSummaries: Array<{ path: string; lines: string[] }> = [];
+
+  for (const entry of changedEntries) {
+    const beforeSurf = extractExportedContractSurface(entry.beforeText, entry.path);
+    const afterSurf = extractExportedContractSurface(entry.afterText, entry.path);
+    const perFileLines: string[] = [];
+    for (const [name, afterSig] of afterSurf.entries()) {
+      const beforeSig = beforeSurf.get(name);
+      if (beforeSig === undefined) {
+        added.push({ path: entry.path, name, signature: afterSig });
+        structuredSymbols.push({ path: entry.path, name, change: "added" });
+        perFileLines.push(`  + ${afterSig}`);
+      } else if (beforeSig !== afterSig) {
+        modified.push({ path: entry.path, name, before: beforeSig, after: afterSig });
+        structuredSymbols.push({ path: entry.path, name, change: "modified" });
+        perFileLines.push(`  ~ ${name}: ${beforeSig} -> ${afterSig}`);
+      }
+    }
+    for (const [name, beforeSig] of beforeSurf.entries()) {
+      if (!afterSurf.has(name)) {
+        removed.push({ path: entry.path, name, signature: beforeSig });
+        structuredSymbols.push({ path: entry.path, name, change: "removed" });
+        perFileLines.push(`  - ${beforeSig}`);
+      }
+    }
+    if (perFileLines.length > 0) {
+      fileSummaries.push({ path: entry.path, lines: perFileLines });
+    } else if (entry.status !== "A" && entry.status !== "D" && entry.status !== "??" && stripCosmeticSource(entry.beforeText, entry.path) === stripCosmeticSource(entry.afterText, entry.path)) {
+      cosmeticOnly.push(entry.path);
+    } else {
+      internalOnly.push(entry.path);
+    }
+  }
+
+  // Flag unmodified static callers of modified or removed exported code signatures
+  const callerAlerts: Array<{ path: string; symbol: string; callers: string[] }> = [];
+  const allUnmodifiedCallers = new Set<string>();
+  const breakingByFile = new Map<string, string[]>();
+  for (const m of [...modified, ...removed]) {
+    if (m.name.startsWith("config:")) continue;
+    const list = breakingByFile.get(m.path) ?? [];
+    if (!list.includes(m.name)) list.push(m.name);
+    breakingByFile.set(m.path, list);
+  }
+  for (const [relFile, syms] of breakingByFile.entries()) {
+    const absFile = resolvePath(input.root, relFile);
+    const directImporters = findDirectImportersFast(input.root, absFile, input.root, { maxFiles: 120 });
+    for (const sym of syms.slice(0, 6)) {
+      const callers = new Set<string>();
+      for (const imp of directImporters) {
+        if (changedPathSet.has(imp) || imp === relFile || isTestLikePath(imp)) continue;
+        try {
+          const content = await readFile(resolvePath(input.root, imp), "utf8");
+          if (new RegExp(`\\b${sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(content)) {
+            callers.add(imp);
+          }
+        } catch {}
+      }
+      if (callers.size === 0) {
+        try {
+          const gc = await graphCallers(`${relFile}::${sym}`, { cwd: input.root, limit: 8, runtimeOnly: true, signal: input.signal });
+          for (const item of gc.items) {
+            if (item.path && !changedPathSet.has(item.path) && item.path !== relFile && !isTestLikePath(item.path)) {
+              callers.add(item.path);
+            }
+          }
+        } catch {}
+      }
+      if (callers.size > 0) {
+        const list = [...callers].sort();
+        callerAlerts.push({ path: relFile, symbol: sym, callers: list });
+        for (const c of list) allUnmodifiedCallers.add(c);
+      }
+    }
+  }
+
+  const byteCap = Math.min(input.budget, API_DIFF_MAX_BYTES);
+  const lines: string[] = [
+    `Contract-surface diff (${sourceLabel(input.source)}${scopeLabel(input.scope)} · ${changedEntries.length} file${changedEntries.length === 1 ? "" : "s"} · +${added.length}/~${modified.length}/-${removed.length} exports):`,
+  ];
+  let usedBytes = Buffer.byteLength(lines[0]!, "utf8");
+  let omittedFiles = 0;
+
+  const pushBounded = (row: string): boolean => {
+    const b = Buffer.byteLength(row, "utf8") + 1;
+    if (usedBytes + b > byteCap - 140) return false;
+    lines.push(row);
+    usedBytes += b;
+    return true;
+  };
+
+  for (const fsumm of fileSummaries) {
+    if (!pushBounded(`- ${fsumm.path}:`)) { omittedFiles++; continue; }
+    for (const l of fsumm.lines) {
+      if (!pushBounded(l)) { lines.push("  … (more exports omitted for <2 KB cap)"); break; }
+    }
+  }
+  for (const cPath of cosmeticOnly) {
+    if (!pushBounded(`- ${cPath}: [cosmetic only]`)) omittedFiles++;
+  }
+  if (internalOnly.length > 0) {
+    pushBounded(`Internal-only changes (${internalOnly.length}): ${internalOnly.slice(0, 8).join(", ")}${internalOnly.length > 8 ? ` (+${internalOnly.length - 8})` : ""}`);
+  }
+  if (callerAlerts.length > 0) {
+    pushBounded("Unmodified static callers of changed signatures:");
+    for (const alert of callerAlerts) {
+      const shown = alert.callers.slice(0, 5).join(", ");
+      const more = alert.callers.length > 5 ? ` (+${alert.callers.length - 5})` : "";
+      if (!pushBounded(`- ${alert.symbol} (${alert.path}): ${shown}${more}`)) break;
+    }
+  }
+  if (omittedFiles > 0) {
+    lines.push(`… (+${omittedFiles} file(s) omitted for <2 KB contract budget)`);
+  }
+
+  const text = lines.join("\n");
+  const filesMeta: StructuredDiffFileItem[] = changedEntries.map(e => ({ path: e.path, status: e.status }));
+  const apiPayload = {
+    added,
+    removed,
+    modified,
+    cosmeticOnly,
+    internalOnly,
+    unmodifiedCallers: callerAlerts,
+  };
+  const baseRes = resultText(text, harnessEnvelope({
+    status: omittedFiles > 0 ? "warning" : "success",
+    summary: `Contract-surface diff: +${added.length}/~${modified.length}/-${removed.length} exports across ${changedEntries.length} file(s).`,
+    next_actions: [],
+    artifacts: [],
+  }));
+  return withDiffMetaDetails(baseRes, {
+    files: filesMeta,
+    symbols: structuredSymbols,
+    untrackedFiles: untrackedPaths,
+    ...(allUnmodifiedCallers.size > 0
+      ? { impact: { importers: [...allUnmodifiedCallers], tests: [], docs: [], coupled: [], unmodifiedCallers: [...allUnmodifiedCallers] } }
+      : {}),
+    api: apiPayload,
+  });
 }

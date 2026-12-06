@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, relative, resolve } from "node:path";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { harnessEnvelope, nativeToolResult, referenceTokenCount } from "../core/harness-result.ts";
 import { callPiNav, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, type PiNavCaller } from "../core/pi-nav-native.ts";
 import { CODE_EDGE_EXTS, isTestLikePath } from "../core/edges-footer.ts";
@@ -123,6 +123,7 @@ export function registerFindTool(
           // The backend owns complete entry units. A single bounded rescan
           // reuses its fitter rather than parsing or clipping a rendered list.
           let text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
+          text = clarifyGitOnlyExclusion(text, resolved.scope);
           let relScopePrefix = "";
           if (typeof request.scope === "string" && request.scope.trim() && request.scope.trim() !== ".") {
             const relScope = relative(effectiveCwd, resolved.scope).replace(/\\/g, "/").replace(/\/+$/, "") || request.scope.trim().replace(/\/+$/, "");
@@ -324,20 +325,42 @@ export function registerFindTool(
           if (!inCodemode && !options.callNative && rawEntriesAll.length > 0 && rawEntriesAll.length <= 40) {
             try {
               const sid = resolveSeenSessionId(ctx);
-              const touchedDirs = new Set<string>();
-              const blocks: string[] = [];
+              const canonScope = canonicalProjectPath(resolved.scope);
+              const canonRoot = canonicalProjectPath(root);
+              const dirScores = new Map<string, { count: number; codeCount: number }>();
               for (const ent of rawEntriesAll) {
                 const rawP = typeof ent === "string" ? ent : String(ent?.path ?? "");
                 if (!rawP) continue;
-                const absP = resolve(resolved.scope, rawP);
-                const dirKey = existsSync(absP) ? absP : resolved.scope;
-                if (touchedDirs.has(dirKey)) continue;
-                touchedDirs.add(dirKey);
-                const primed = await primeSubfolderConventions({ sessionId: sid, cwd: effectiveCwd, targetPath: absP, projectRoot: root, signal });
-                if (primed?.text) blocks.push(primed.text);
-                if (blocks.length >= 2) break;
+                const kind = typeof ent === "object" && ent ? String(ent.kind ?? "") : "";
+                const absFromRoot = resolve(root, rawP);
+                const absFromScope = resolve(resolved.scope, rawP);
+                const absP = existsSync(absFromScope) ? absFromScope : existsSync(absFromRoot) ? absFromRoot : absFromScope;
+                const targetDir = kind === "directory" ? absP : dirname(absP);
+                const canonDir = canonicalProjectPath(targetDir);
+                if (canonDir === canonRoot) continue;
+                if (canonDir !== canonScope && !canonDir.startsWith(`${canonScope}${sep}`)) continue;
+                const isCode = kind !== "directory" && CODE_EDGE_EXTS.has(extname(rawP).toLowerCase());
+                const prev = dirScores.get(canonDir) ?? { count: 0, codeCount: 0 };
+                prev.count++;
+                if (isCode) prev.codeCount++;
+                dirScores.set(canonDir, prev);
               }
-              if (blocks.length > 0) conventionSuffix = `\n\n${blocks.join("\n\n")}`;
+              // Prime ONLY the single dominant matched target directory strictly within `resolved.scope`
+              // (never pulling unrelated sibling/meta trees like `ways-of-working/.../AGENTS.md`).
+              const rankedDirs = [...dirScores.entries()]
+                .sort((a, b) => b[1].codeCount - a[1].codeCount || b[1].count - a[1].count || a[0].localeCompare(b[0]));
+              const dominantDir = rankedDirs[0]?.[0];
+              if (dominantDir) {
+                const primed = await primeSubfolderConventions({
+                  sessionId: sid,
+                  cwd: effectiveCwd,
+                  targetPath: dominantDir,
+                  projectRoot: root,
+                  ...(canonScope !== canonRoot ? { scopeDir: canonScope } : {}),
+                  signal,
+                });
+                if (primed?.text) conventionSuffix = `\n\n${primed.text}`;
+              }
             } catch {}
           }
           const response = withToolCallNormalizations(nativeToolResult(`${text}${renderPatternOutcomes(output.structured)}${softLimitNote}${interpretation}${escalationText}${hubCueText}${conventionSuffix}`, structuredForDetails, harnessEnvelope({
@@ -400,4 +423,10 @@ function renderPatternOutcomes(native: any): string {
 
 function compact(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
+}
+
+function clarifyGitOnlyExclusion(text: string, scopeDir: string): string {
+  if (!text.includes("· 1 excluded") || text.includes("scope.exclude")) return text;
+  if (!existsSync(join(scopeDir, ".git"))) return text;
+  return text.replace(/^(Filter: [^\n]*?) · 1 excluded$/m, "$1 · (.git hidden)");
 }

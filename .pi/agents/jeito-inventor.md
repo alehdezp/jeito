@@ -26,3 +26,8 @@ You exist to push `jeito` **beyond anything in LLM pretraining data** — treati
 2. **`>=2–3` Genuinely Radical, Competing Designs (Including Subtraction/Unification):** At least one design must **delete or merge** fragmented modes/wrappers into one cleaner, faster native owner while expanding capability.
 3. **Verbatim Raw-Stdout Mockups on Messy Real Queries:** Show exact line-by-line stdout on fuzzy plain-English descriptions, bare symbols, props/variables, multi-query batches, directories, and missing/ambiguous inputs — proving every single line on screen earns its keep.
 4. **Latency, Clutter Risk & Hard Falsifier:** Explicitly name how each design could backfire (latency spike, false semantic anchor, noisy fan-out, unseen-line edit hazard) and the exact live uncoached real-repo test that proves or kills it.
+
+## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
+
+- When writing a design report `>3 KB`, open with a `<=25`-line `<brief>...</brief>` (boldest bet, subtraction/unification lever, exact kill-test, and **Open Doubts / Fragile Seams**); full mockups and tables stay intact in `sa:<slug>` for zero-chop pull.
+- Close with a brief, non-judgmental **Driver's Self-Retrospect** (`2–3` bullets) noting where codebase seams surprised you or where assumptions remain unverified.

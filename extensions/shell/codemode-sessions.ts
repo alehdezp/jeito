@@ -1177,6 +1177,9 @@ function inspectSessionHeadTail(
   lastEntryRole?: string;
   lastStopReason?: string;
   lastEntryTimestampMs?: number;
+  firstEntryTimestampMs?: number;
+  recentThinkingSummary: string;
+  recentErrorPreviews: Array<{ tool: string; exitCode?: number; snippet: string }>;
 } {
   let id = basename(filePath).replace(/\.jsonl$/i, "");
   let cwd: string | undefined;
@@ -1187,6 +1190,9 @@ function inspectSessionHeadTail(
   let lastEntryRole: string | undefined;
   let lastStopReason: string | undefined;
   let lastEntryTimestampMs: number | undefined;
+  let firstEntryTimestampMs: number | undefined;
+  const recentThinkingSnippets: string[] = [];
+  const recentErrorPreviews: Array<{ tool: string; exitCode?: number; snippet: string }> = [];
   const pendingMap = new Map<string, { id?: string; name: string; startedAtMs?: number }>();
   const pendingUnnamed: Array<{ name: string; startedAtMs?: number }> = [];
   const toolCallNamesById = new Map<string, string>();
@@ -1210,6 +1216,10 @@ function inspectSessionHeadTail(
         if (parsed?.type === "session") {
           if (typeof parsed.id === "string" && parsed.id) id = parsed.id;
           if (typeof parsed.cwd === "string" && parsed.cwd) cwd = parsed.cwd;
+          if (typeof parsed.timestamp === "string") {
+            const headTs = Date.parse(parsed.timestamp);
+            if (Number.isFinite(headTs) && firstEntryTimestampMs === undefined) firstEntryTimestampMs = headTs;
+          }
         } else if (parsed?.type === "model_change" && !model) {
           const prov = typeof parsed.provider === "string" ? parsed.provider : "";
           const mod = typeof parsed.modelId === "string" ? parsed.modelId : "";
@@ -1260,6 +1270,11 @@ function inspectSessionHeadTail(
 
         if (role === "assistant") {
           if (msg.stopReason === "error") recentErrors++;
+          const think = extractMessageThinking(msg.content).trim();
+          if (think) {
+            recentThinkingSnippets.push(cleanSnippet(think, 180));
+            if (recentThinkingSnippets.length > 3) recentThinkingSnippets.shift();
+          }
           if (Array.isArray(msg.content)) {
             for (const block of msg.content) {
               if (block && block.type === "toolCall" && typeof block.name === "string") {
@@ -1290,7 +1305,15 @@ function inspectSessionHeadTail(
           const text = extractMessageText(msg.content);
           const exitCode = extractExitCode(msg, text);
           const isErr = Boolean(msg.isError) || (typeof exitCode === "number" && exitCode !== 0) || ERROR_TEXT_RE.test(text);
-          if (isErr) recentErrors++;
+          if (isErr) {
+            recentErrors++;
+            recentErrorPreviews.push({
+              tool: redactSecretsText(resolvedName),
+              ...(typeof exitCode === "number" ? { exitCode } : {}),
+              snippet: cleanSnippet(text, 200),
+            });
+            if (recentErrorPreviews.length > 5) recentErrorPreviews.shift();
+          }
           lastCompletedTool = { name: resolvedName, status: isErr ? "error" : "ok" };
         }
       }
@@ -1316,6 +1339,9 @@ function inspectSessionHeadTail(
     lastEntryRole,
     lastStopReason,
     lastEntryTimestampMs,
+    firstEntryTimestampMs,
+    recentThinkingSummary: recentThinkingSnippets.join(" | ").slice(0, 420),
+    recentErrorPreviews,
   };
 }
 
@@ -1568,5 +1594,371 @@ export function liveSessions(opts: LiveSessionsOptions = {}): LiveSessionsResult
     totalActive: liveList.length,
     sessions: limited,
     text: redactSecretsText(textLines.join("\n")),
+  };
+}
+
+// ============================================================================
+// v88: One-Shot 64 KB-Tail Peek (`sessions.peek`) & Turn-by-Turn X-Ray (`sessions.xray`)
+// ============================================================================
+
+export interface SessionPeekResult {
+  ok: true;
+  id: string;
+  path: string;
+  name?: string;
+  cwd?: string;
+  model?: string;
+  status: LiveSessionState;
+  elapsedSec: number;
+  lastTool: LiveSessionLastTool | null;
+  pendingTools: string[];
+  mutatedFiles: string[];
+  recentThinkingSummary: string;
+  recentErrors: Array<{ tool: string; exitCode?: number; snippet: string }>;
+  recentErrorCount: number;
+  turns: number;
+  turnsEstimated: boolean;
+  durationMs: number;
+  note: string;
+}
+
+/**
+ * One-shot `<15ms` 64 KB-tail early-framing check on a running or recent session.
+ * Strictly intended as an occasional one-shot sanity check on long-running children — never a polling loop!
+ */
+export function peekSession(
+  pathOrId: string,
+  opts: { rootDir?: string; cwd?: string; nowMs?: number } = {},
+): SessionPeekResult {
+  const started = performance.now();
+  const now = typeof opts.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const rawTarget = String(pathOrId ?? "").trim();
+  if (!rawTarget) throw new Error("sessions.peek requires a session name, id, or path");
+
+  let filePath: string | undefined;
+  let matchedName: string | undefined;
+  try {
+    filePath = resolveSessionFile(rawTarget, { rootDir: opts.rootDir });
+  } catch {
+    // Also match running/recent subagent name via liveSessions() when caller passes a friendly agent slug
+    const live = liveSessions({
+      cwd: opts.cwd,
+      rootDir: opts.rootDir,
+      windowMinutes: 120,
+      limit: 50,
+      allWorkspaces: true,
+      nowMs: now,
+    });
+    const lower = rawTarget.toLowerCase();
+    const hit = live.sessions.find((s) =>
+      (s.name && s.name.toLowerCase() === lower)
+      || (s.name && s.name.toLowerCase().includes(lower))
+      || s.id.toLowerCase().startsWith(lower),
+    );
+    if (hit) {
+      filePath = hit.path;
+      matchedName = hit.name;
+    }
+  }
+  if (!filePath) throw new Error(`Session not found: ${rawTarget}`);
+
+  const st = statSync(filePath);
+  const info = inspectSessionHeadTail(filePath, st.size);
+  const jsonlAgeMs = Math.max(0, now - st.mtimeMs);
+  const pendingNames = info.pendingTools.map((p) => redactSecretsText(p.name));
+
+  let status: LiveSessionState;
+  if (pendingNames.length > 0) {
+    status = "TOOL_RUNNING";
+  } else if (info.lastStopReason === "error" || info.lastStopReason === "aborted") {
+    status = "FAILED";
+  } else if (info.lastEntryRole === "toolResult" || info.lastEntryRole === "user") {
+    status = jsonlAgeMs > LIVE_DEFAULT_STUCK_THRESHOLD_MS ? "THINKING_SUSPECT" : "STREAMING";
+  } else {
+    status = jsonlAgeMs > LIVE_DONE_IDLE_MS ? "DONE" : "IDLE";
+  }
+
+  let lastTool: LiveSessionLastTool | null = null;
+  if (pendingNames.length > 0) {
+    const newestPending = info.pendingTools[info.pendingTools.length - 1];
+    lastTool = {
+      name: pendingNames[pendingNames.length - 1]!,
+      status: "running",
+      elapsedMs: typeof newestPending?.startedAtMs === "number" ? Math.max(0, now - newestPending.startedAtMs) : Math.round(jsonlAgeMs),
+    };
+  } else if (info.lastCompletedTool) {
+    lastTool = {
+      name: redactSecretsText(info.lastCompletedTool.name),
+      status: info.lastCompletedTool.status,
+    };
+  }
+
+  const startTs = info.firstEntryTimestampMs ?? st.birthtimeMs ?? st.mtimeMs;
+  const endTs = status === "DONE" || status === "FAILED"
+    ? (info.lastEntryTimestampMs ?? st.mtimeMs)
+    : now;
+  const elapsedSec = Math.max(0, Math.round((endTs - startTs) / 1000));
+
+  return {
+    ok: true,
+    id: redactSecretsText(info.id),
+    path: filePath,
+    ...(matchedName ? { name: redactSecretsText(matchedName) } : {}),
+    ...(info.cwd ? { cwd: redactSecretsText(info.cwd) } : {}),
+    ...(info.model ? { model: redactSecretsText(info.model) } : {}),
+    status,
+    elapsedSec,
+    lastTool,
+    pendingTools: pendingNames,
+    mutatedFiles: info.mutatedFiles,
+    recentThinkingSummary: info.recentThinkingSummary,
+    recentErrors: info.recentErrorPreviews,
+    recentErrorCount: info.recentErrors,
+    turns: info.turns,
+    turnsEstimated: info.turnsEstimated,
+    durationMs: Number((performance.now() - started).toFixed(2)),
+    note: "One-shot 64KB-tail early-framing check (never call in a polling loop).",
+  };
+}
+
+const XRAY_SHIFT_RE = /\b(?:wait|actually|hold\s+on|however|but\s+wait|caveat|risk|fragile|unsure|not\s+sure|might\s+break|didn't\s+verify|haven't\s+tested|untested|edge[- ]?case|skipped|compromise|shortcut|warning|concern|concern:|doubt|flaky|workaround|careful)\b/i;
+const XRAY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+  "not", "but", "will", "would", "should", "could", "might", "about", "into", "just", "only",
+  "wait", "actually", "however", "there", "their", "they", "them", "then", "than", "when",
+  "where", "which", "what", "still", "need", "needs", "check", "make", "sure", "here",
+]);
+
+function extractThinkingShiftSentences(thinking: string): string[] {
+  if (!thinking) return [];
+  const rawParts = thinking
+    .split(/(?<=[.!?\n])\s+/)
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter((s) => s.length >= 12);
+  const hits: string[] = [];
+  for (const part of rawParts) {
+    if (XRAY_SHIFT_RE.test(part)) {
+      hits.push(cleanSnippet(part, 240));
+      if (hits.length >= 4) break;
+    }
+  }
+  return hits;
+}
+
+function caveatMentionedInReply(caveatSentence: string, replyText: string): boolean {
+  const replyLower = replyText.toLowerCase();
+  if (!replyLower.trim()) return false;
+  const tokens = [...new Set(
+    (caveatSentence.toLowerCase().match(/[a-z0-9_.-]{4,}/g) ?? [])
+      .filter((t) => !XRAY_STOPWORDS.has(t)),
+  )];
+  if (tokens.length === 0) return false;
+  let matched = 0;
+  for (const t of tokens) {
+    if (replyLower.includes(t)) matched++;
+  }
+  return matched >= Math.min(2, tokens.length);
+}
+
+export interface SessionXrayTurn {
+  turn: number;
+  line: number;
+  role: string;
+  timestamp?: string;
+  thinkingSummary?: string;
+  thinkingShifts?: string[];
+  omittedCaveats?: string[];
+  replyPreview: string;
+  toolCalls?: Array<{ name: string; argsPreview: string }>;
+  mutatedFiles?: string[];
+  errors?: Array<{ toolName: string; exitCode?: number; snippet: string }>;
+}
+
+export interface SessionXrayResult {
+  ok: true;
+  id: string;
+  path: string;
+  cwd?: string;
+  model?: string;
+  totalTurns: number;
+  turns: SessionXrayTurn[];
+  thinkingShifts: Array<{ turn: number; snippet: string }>;
+  omittedCaveats: Array<{ turn: number; thinkingExcerpt: string; replyMentioned: false }>;
+  toolErrors: SessionErrorEntry[];
+  mutatedFiles: string[];
+  finalReplyPreview: string;
+}
+
+/**
+ * Clean 1-call turn-by-turn forensic X-Ray extracting `<thinking>` shifts,
+ * hesitations/caveats omitted from the assistant's final reply, tool errors, and mutated files.
+ */
+export function xraySession(
+  pathOrId: string,
+  opts: { from?: number; to?: number; limit?: number; maxChars?: number; rootDir?: string; cwd?: string } = {},
+): SessionXrayResult {
+  let filePath: string;
+  try {
+    filePath = resolveSessionFile(pathOrId, { rootDir: opts.rootDir });
+  } catch (err) {
+    // Fall back to liveSessions name lookup for agent slugs
+    const live = liveSessions({ cwd: opts.cwd, rootDir: opts.rootDir, windowMinutes: 24 * 60, limit: 80, allWorkspaces: true });
+    const lower = String(pathOrId ?? "").trim().toLowerCase();
+    const hit = live.sessions.find((s) =>
+      (s.name && s.name.toLowerCase() === lower)
+      || (s.name && s.name.toLowerCase().includes(lower))
+      || s.id.toLowerCase().startsWith(lower),
+    );
+    if (!hit) throw err;
+    filePath = hit.path;
+  }
+
+  const { lines } = readSessionLines(filePath);
+  const from = Math.max(1, Math.floor(Number(opts.from) || 1));
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 60)));
+  const to = opts.to !== undefined ? Math.max(from, Math.floor(Number(opts.to))) : Number.MAX_SAFE_INTEGER;
+  const maxChars = Math.max(80, Math.min(4000, Math.floor(Number(opts.maxChars) || 400)));
+
+  let id = basename(filePath).replace(/\.jsonl$/i, "");
+  let cwd: string | undefined;
+  let model: string | undefined;
+  let turnIdx = 0;
+  let finalReplyFull = "";
+  const toolCallNamesById = new Map<string, string>();
+  const allMutated = new Set<string>();
+  const allErrors: SessionErrorEntry[] = [];
+  const allShifts: Array<{ turn: number; snippet: string }> = [];
+  const allOmittedCaveats: Array<{ turn: number; thinkingExcerpt: string; replyMentioned: false }> = [];
+  const xrayTurns: SessionXrayTurn[] = [];
+  const assistantTurnRecords: Array<{ turn: number; replyText: string; shiftSentences: string[]; record?: SessionXrayTurn }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+    if (!rawLine.trim()) continue;
+    let entry: any;
+    try { entry = JSON.parse(rawLine); } catch { continue; }
+    if (entry?.type === "session") {
+      if (typeof entry.id === "string" && entry.id) id = entry.id;
+      if (typeof entry.cwd === "string" && entry.cwd) cwd = entry.cwd;
+      continue;
+    }
+    if (entry?.type === "model_change") {
+      const prov = typeof entry.provider === "string" ? entry.provider : "";
+      const mod = typeof entry.modelId === "string" ? entry.modelId : "";
+      if (mod) model = prov ? `${prov}/${mod}` : mod;
+      continue;
+    }
+    if (entry?.type !== "message" || !entry.message) continue;
+    const msg = entry.message;
+    const role = String(msg.role ?? "");
+    if (role === "system") continue;
+    turnIdx++;
+
+    const text = extractMessageText(msg.content);
+    const inRange = turnIdx >= from && turnIdx <= to;
+    let turnRec: SessionXrayTurn | undefined;
+    if (inRange && xrayTurns.length < limit) {
+      turnRec = {
+        turn: turnIdx,
+        line: i + 1,
+        role,
+        ...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
+        replyPreview: cleanSnippet(text, maxChars),
+      };
+      xrayTurns.push(turnRec);
+    }
+
+    if (role === "assistant") {
+      if (text.trim()) finalReplyFull = text;
+      const thinking = extractMessageThinking(msg.content);
+      const shiftSentences = extractThinkingShiftSentences(thinking);
+      for (const s of shiftSentences) {
+        if (allShifts.length < 40) allShifts.push({ turn: turnIdx, snippet: s });
+      }
+      const turnMutated: string[] = [];
+      const calls: Array<{ name: string; argsPreview: string }> = [];
+      if (Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (block?.type === "toolCall" && typeof block.name === "string") {
+            if (typeof block.id === "string") toolCallNamesById.set(block.id, block.name);
+            calls.push({
+              name: block.name,
+              argsPreview: cleanSnippet(typeof block.arguments === "string" ? block.arguments : JSON.stringify(block.arguments ?? {}), 160),
+            });
+            for (const mp of extractMutatedPathsFromToolCall(block.name, block.arguments)) {
+              allMutated.add(mp);
+              if (!turnMutated.includes(mp)) turnMutated.push(mp);
+            }
+          }
+        }
+      }
+      if (turnRec) {
+        if (thinking) turnRec.thinkingSummary = cleanSnippet(thinking, maxChars);
+        if (shiftSentences.length > 0) turnRec.thinkingShifts = shiftSentences;
+        if (calls.length > 0) turnRec.toolCalls = calls;
+        if (turnMutated.length > 0) turnRec.mutatedFiles = turnMutated;
+      }
+      assistantTurnRecords.push({ turn: turnIdx, replyText: text, shiftSentences, record: turnRec });
+    } else if (role === "toolResult") {
+      const toolName = String(msg.toolName || (msg.toolCallId ? toolCallNamesById.get(msg.toolCallId) : "") || "unknown");
+      const exitCode = extractExitCode(msg, text, toolName);
+      const isErr = Boolean(msg.isError)
+        || (typeof exitCode === "number" && exitCode !== 0)
+        || (!msg.isError && exitCode === undefined && isErrorTextEligibleTool(toolName) && ERROR_TEXT_RE.test(text));
+      if (isErr) {
+        const snippet = cleanSnippet(text, 300);
+        if (allErrors.length < 40) {
+          allErrors.push({
+            line: i + 1,
+            turn: turnIdx,
+            toolName: redactSecretsText(toolName),
+            ...(typeof msg.toolCallId === "string" ? { toolCallId: msg.toolCallId } : {}),
+            ...(typeof exitCode === "number" ? { exitCode } : {}),
+            isError: Boolean(msg.isError),
+            snippet,
+          });
+        }
+        if (turnRec) {
+          (turnRec.errors ??= []).push({
+            toolName: redactSecretsText(toolName),
+            ...(typeof exitCode === "number" ? { exitCode } : {}),
+            snippet,
+          });
+        }
+      }
+    }
+  }
+
+  // Compare thinking caveats against both the turn's reply and the session's final assistant reply
+  for (const a of assistantTurnRecords) {
+    if (a.shiftSentences.length === 0) continue;
+    const combinedReply = `${a.replyText}\n${finalReplyFull}`;
+    const omitted: string[] = [];
+    for (const s of a.shiftSentences) {
+      if (!caveatMentionedInReply(s, combinedReply)) {
+        omitted.push(s);
+        if (allOmittedCaveats.length < 25) {
+          allOmittedCaveats.push({ turn: a.turn, thinkingExcerpt: s, replyMentioned: false });
+        }
+      }
+    }
+    if (omitted.length > 0 && a.record) {
+      a.record.omittedCaveats = omitted;
+    }
+  }
+
+  return {
+    ok: true,
+    id: redactSecretsText(id),
+    path: filePath,
+    ...(cwd ? { cwd: redactSecretsText(cwd) } : {}),
+    ...(model ? { model: redactSecretsText(model) } : {}),
+    totalTurns: turnIdx,
+    turns: xrayTurns,
+    thinkingShifts: allShifts,
+    omittedCaveats: allOmittedCaveats,
+    toolErrors: allErrors,
+    mutatedFiles: [...allMutated],
+    finalReplyPreview: cleanSnippet(finalReplyFull, 500),
   };
 }

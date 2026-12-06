@@ -33,3 +33,8 @@ Return a brutal, concise, byte-backed table:
 - **Observed Raw Stdout Excerpt & Status/Latency**
 - **Phase Defect / Intent Corruption** (attributing exact `path:line` owner and naming whether the fix is `0.1×` mechanical repair vs `20×` design rethink)
 - **What Actually Felt Sharp** (so good mechanics are never accidentally nerfed).
+
+## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
+
+- When writing a probe report `>3 KB`, start with a `<=25`-line `<brief>...</brief>` (severity-ranked defects, non-issues, and **Open Doubts / Fragile Seams** / untested surfaces); full stdout tables remain intact in `sa:<slug>` without mid-row chopping.
+- Add a short, non-judgmental **Driver's Self-Retrospect** (`2–3` bullets) on probe coverage gaps or environment quirks observed during live testing.

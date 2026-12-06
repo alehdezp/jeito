@@ -461,6 +461,10 @@ export const DIFF_OUTPUT_SCHEMA = {
       type: "object",
       additionalProperties: true,
     },
+    api: {
+      type: "object",
+      additionalProperties: true,
+    },
     text: { type: "string" },
     error: { type: "string" },
   },
@@ -1454,6 +1458,7 @@ export function structuredDiffResult(input: {
   impact?: StructuredDiffImpact;
   seams?: Record<string, unknown>;
   behavior?: Record<string, unknown>;
+  api?: Record<string, unknown>;
   text: string;
   error?: string;
 }) {
@@ -1497,6 +1502,7 @@ export function structuredDiffResult(input: {
     : undefined;
   const seams = input.seams && typeof input.seams === "object" ? input.seams : undefined;
   const behavior = input.behavior && typeof input.behavior === "object" ? input.behavior : undefined;
+  const api = input.api && typeof input.api === "object" ? input.api : undefined;
   return {
     ok: input.status !== "error",
     status: input.status,
@@ -1509,6 +1515,7 @@ export function structuredDiffResult(input: {
     ...(impact ? { impact } : {}),
     ...(seams ? { seams } : {}),
     ...(behavior ? { behavior } : {}),
+    ...(api ? { api } : {}),
     text: input.text,
     ...(input.error ? { error: shortReason(input.error) } : {}),
   };

@@ -2845,6 +2845,10 @@ export class V8ReplEngine {
     const extractRowsForPipe = (res: any): any[] => {
       if (Array.isArray(res)) return res;
       if (res && typeof res === "object") {
+        // Never fall through to diagnostic `targets` on 0-match `grep` results!
+        if (res.mode === "matches" || (Array.isArray(res.matches) && res.mode !== "ranked")) {
+          return Array.isArray(res.matches) ? res.matches : [];
+        }
         const paths: ReadonlyArray<readonly string[]> = [
           ["matches"],
           ["items"],
@@ -2897,9 +2901,19 @@ export class V8ReplEngine {
         pipe.take = (n: number) => attach(prom.then((res) => (Array.isArray(res) ? res : extractRowsForPipe(res)).slice(0, Math.max(0, n))));
         pipe.filter = (fn: (item: any, idx: number) => boolean) => attach(prom.then((res) => (Array.isArray(res) ? res : extractRowsForPipe(res)).filter(fn)));
         pipe.map = (fn: (item: any, idx: number) => any) => attach(prom.then((res) => (Array.isArray(res) ? res : extractRowsForPipe(res)).map(fn)));
+        pipe.flatMap = (fn: (item: any, idx: number) => any) => attach(prom.then((res) => (Array.isArray(res) ? res : extractRowsForPipe(res)).flatMap(fn)));
+        pipe.pick = (...keys: any[]) => {
+          const ks = keys.flat();
+          return attach(prom.then((res) => (Array.isArray(res) ? res : extractRowsForPipe(res)).map((it: any) => {
+            if (!it || typeof it !== "object") return it;
+            const o: Record<string, unknown> = {};
+            for (const k of ks) if (k in it) o[k] = it[k];
+            return o;
+          })));
+        };
         pipe.sortBy = (keyOrFn: string | ((item: any) => any), desc = false) => attach(prom.then((res) => {
           const arr = [...(Array.isArray(res) ? res : extractRowsForPipe(res))];
-          const dir = desc ? -1 : 1;
+          const dir = desc === true || (desc as unknown) === "desc" || (desc as unknown) === -1 ? -1 : 1;
           arr.sort((a, b) => {
             const ka = typeof keyOrFn === "function" ? keyOrFn(a) : a?.[keyOrFn];
             const kb = typeof keyOrFn === "function" ? keyOrFn(b) : b?.[keyOrFn];
@@ -2912,6 +2926,14 @@ export class V8ReplEngine {
           return arr;
         }));
         pipe.count = () => prom.then((res) => (Array.isArray(res) ? res : extractRowsForPipe(res)).length);
+        pipe.s1Filter = (criterion: string, opts?: Record<string, unknown>) =>
+          attach(prom.then((res) => (globals.s1 as any).filter(extractRowsForPipe(res), criterion, opts)));
+        pipe.s1Rank = (criterion: string, topKOrOpts?: number | Record<string, unknown>, opts?: Record<string, unknown>) => {
+          const o = typeof topKOrOpts === "number"
+            ? { ...(opts ?? {}), topK: topKOrOpts }
+            : (topKOrOpts && typeof topKOrOpts === "object" ? topKOrOpts : opts);
+          return attach(prom.then((res) => (globals.s1 as any).rank(extractRowsForPipe(res), criterion, o)));
+        };
         return pipe;
       };
       return attach(p);
@@ -2924,7 +2946,46 @@ export class V8ReplEngine {
     globals.batch = globals.all;
 
     globals.read = makeToolFn("read", "path");
-    globals.grep = makePipeToolFn("grep", "pattern");
+    globals.grep = (pat?: unknown, pathsOrOpts?: unknown, extra?: Record<string, unknown>) => {
+      let payload: Record<string, unknown>;
+      if (pat instanceof RegExp) {
+        payload = { pattern: pat.source, syntax: "regex", ...(pat.flags.includes("i") ? { case: "insensitive" } : {}) };
+      } else if (pat && typeof pat === "object" && !Array.isArray(pat)) {
+        payload = { ...(pat as Record<string, unknown>) };
+      } else {
+        payload = { pattern: String(pat ?? "") };
+      }
+      if (typeof pathsOrOpts === "string" || Array.isArray(pathsOrOpts)) {
+        payload.paths = pathsOrOpts;
+      } else if (pathsOrOpts && typeof pathsOrOpts === "object") {
+        Object.assign(payload, pathsOrOpts as Record<string, unknown>);
+      }
+      if (extra && typeof extra === "object") Object.assign(payload, extra);
+      return wrapPipeablePromise(
+        invokeHostTool("grep", payload).then((r: any) => {
+          const isRanked = r?.mode === "ranked"
+            || (r?.mode !== "matches" && r?.totalMatches !== 0 && !Array.isArray(r?.matches) && Array.isArray(r?.targets));
+          const arr: any[] = isRanked
+            ? (Array.isArray(r?.targets) ? [...r.targets] : [])
+            : (Array.isArray(r?.matches) ? [...r.matches] : []);
+          const attachProp = (k: string, val: unknown) => {
+            try { Object.defineProperty(arr, k, { value: val, enumerable: false, configurable: true, writable: true }); } catch {}
+          };
+          attachProp("matches", isRanked ? (Array.isArray(r?.matches) ? [...r.matches] : []) : arr);
+          attachProp("targets", isRanked ? arr : (Array.isArray(r?.targets) ? [...r.targets] : undefined));
+          attachProp("mode", r?.mode ?? (isRanked ? "ranked" : "matches"));
+          attachProp("totalMatches", r?.totalMatches ?? (Array.isArray(r?.matches) ? r.matches.length : arr.length));
+          attachProp("complete", r?.complete ?? true);
+          attachProp("textFilesComplete", r?.textFilesComplete ?? (r?.complete ?? true));
+          if (r && typeof r === "object") {
+            for (const k of ["ok", "status", "syntax", "connections", "groups", "conceptLeads", "hubs", "cursor", "partialReason", "skipped", "text", "error"]) {
+              if (k in r) attachProp(k, r[k]);
+            }
+          }
+          return arr;
+        }),
+      );
+    };
     globals.find = makePipeToolFn("find", "pattern");
     globals.ls = makePipeToolFn("ls", "path");
     globals.refs = makePipeToolFn("refs", "target");
@@ -3293,9 +3354,63 @@ export class V8ReplEngine {
         ...(opts?.allowRedactedWrite === true ? { allowRedactedWrite: true } : {}),
       }]);
     };
+    const fsTransform = async (
+      pathsOrArray: string | Array<string | { path?: string }>,
+      fn: (rawText: string, filePath: string) => unknown,
+      opts?: { dryRun?: boolean; allowSyntax?: boolean },
+    ) => {
+      if (this.readOnly) {
+        throw new Error("fs.transform is refused in read-only mode (--permission)");
+      }
+      if (typeof fn !== "function") {
+        throw new TypeError("fs.transform(paths, fn) requires a transform function");
+      }
+      const rawList = Array.isArray(pathsOrArray) ? pathsOrArray : [pathsOrArray];
+      const paths: string[] = [];
+      const seen = new Set<string>();
+      for (const item of rawList) {
+        const p = typeof item === "string"
+          ? item.trim()
+          : (item && typeof item === "object" && typeof item.path === "string" ? item.path.trim() : "");
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          paths.push(p);
+        }
+      }
+      if (paths.length === 0) {
+        return { ok: true, files: [], modified: 0, unchanged: 0 };
+      }
+      const pendingEdits: Array<{ path: string; before: string; after: string }> = [];
+      let unchanged = 0;
+      for (const p of paths) {
+        const rawText = String((await invokeHostTool("fs.read", [p])) ?? "");
+        const next = await fn(rawText, p);
+        if (next === undefined || next === null || next === rawText) {
+          unchanged++;
+          continue;
+        }
+        if (typeof next !== "string") {
+          throw new TypeError(`fs.transform callback for '${p}' must return a string (or undefined/null to leave unchanged)`);
+        }
+        pendingEdits.push({ path: p, before: rawText, after: next });
+      }
+      if (pendingEdits.length === 0) {
+        return { ok: true, files: [], modified: 0, unchanged };
+      }
+      const res = (await invokeHostTool("fs.writeBatchAtomic", [{
+        edits: pendingEdits,
+        ...(opts?.dryRun === true ? { dryRun: true } : {}),
+        ...(opts?.allowSyntax === true ? { allowSyntax: true } : {}),
+      }])) as Record<string, unknown>;
+      if (res && typeof res === "object" && (res as any).ok === false) {
+        return res;
+      }
+      return { ...(res && typeof res === "object" ? res : { ok: true }), unchanged };
+    };
     globals.fs = new Proxy(fsBaseProxy, {
       get(t, prop, recv) {
         if (prop === "updateJson") return fsUpdateJson;
+        if (prop === "transform") return fsTransform;
         return Reflect.get(t, prop, recv);
       },
     });
@@ -3784,7 +3899,12 @@ export class V8ReplEngine {
     const rawUrl = pathToFileURL(info.absPath).href;
     const importUrl = cached ? `${rawUrl}?jeito_mtime=${curMtime}&jeito_r=${++this.wsReloadSeq}` : rawUrl;
     const imported = (await import(importUrl)) as Record<string, unknown>;
-    const modObj: Record<string, unknown> = { ...imported };
+    const directMain = typeof imported[info.stem] === "function"
+      ? (imported[info.stem] as (...a: unknown[]) => unknown)
+      : (typeof imported.default === "function" ? (imported.default as (...a: unknown[]) => unknown) : null);
+    const modObj: Record<string, unknown> = directMain
+      ? Object.assign(function (...callArgs: unknown[]) { return directMain(...callArgs); }, imported)
+      : { ...imported };
     this.wsLoadedModules.set(cacheKey, { absPath: info.absPath, mtimeMs: curMtime, size: curSize, mod: modObj });
     const heapName = `ws.${info.stem}`;
     this.heapBindings.set(heapName, {
@@ -3815,16 +3935,16 @@ export class V8ReplEngine {
     const stems = new Set<string>();
     for (const m of code.matchAll(/\bws\.([A-Za-z_$][\w$]*)\b/g)) {
       const stem = m[1];
-      if (stem && stem !== "$signatures" && stem !== "__list") stems.add(stem);
+      if (stem && stem !== "$signatures" && stem !== "$save" && stem !== "__list") stems.add(stem);
     }
     for (const m of code.matchAll(/\bws\[\s*(['"])([A-Za-z_$][\w$]*)\1\s*\]/g)) {
       const stem = m[2];
-      if (stem && stem !== "$signatures" && stem !== "__list") stems.add(stem);
+      if (stem && stem !== "$signatures" && stem !== "$save" && stem !== "__list") stems.add(stem);
     }
     for (const m of code.matchAll(/\{([^}]+)\}\s*=\s*ws\b/g)) {
       for (const part of m[1]!.split(",")) {
         const clean = part.trim().split(/[:=]/)[0]?.trim();
-        if (clean && /^[A-Za-z_$][\w$]*$/.test(clean) && clean !== "$signatures" && clean !== "__list") {
+        if (clean && /^[A-Za-z_$][\w$]*$/.test(clean) && clean !== "$signatures" && clean !== "$save" && clean !== "__list") {
           stems.add(clean);
         }
       }
@@ -3856,6 +3976,34 @@ export class V8ReplEngine {
         const discovered = discoverWorkspaceLibs(callCwd);
         if (prop === "__list") {
           return () => discovered.safeLibs.map((l) => ({ stem: l.stem, path: l.relPath, exports: l.exports, signatures: l.signatures }));
+        }
+        if (prop === "$save") {
+          return async (name: string, fnOrCode: unknown, doc?: string) => {
+            if (this.readOnly) {
+              throw new Error("ws.$save is refused in read-only mode (--permission)");
+            }
+            const cleanName = String(name ?? "").trim();
+            const codeStr = typeof fnOrCode === "function"
+              ? Function.prototype.toString.call(fnOrCode)
+              : String(fnOrCode ?? "");
+            const saved = await this.hostCall?.("ws.saveTool", [{
+              name: cleanName,
+              code: codeStr,
+              ...(typeof doc === "string" && doc.trim() ? { doc: doc.trim() } : {}),
+              cwd: callCwd,
+            }]);
+            if (!saved || !saved.ok) {
+              throw new Error(saved?.error || `ws.$save("${cleanName}") failed`);
+            }
+            const cacheKey = `${callCwd}::${cleanName}`;
+            this.wsLoadedModules.delete(cacheKey);
+            const refreshed = discoverWorkspaceLibs(callCwd);
+            const matchLib = refreshed.safeLibs.find((l) => l.stem === cleanName);
+            if (matchLib) {
+              await this.loadSafeWsModule(matchLib, callCwd, alsStore);
+            }
+            return saved.value;
+          };
         }
         if (prop === "$signatures") {
           const out: Record<string, Record<string, string>> = {};
@@ -3900,7 +4048,21 @@ export class V8ReplEngine {
         }
         let loadPromise: Promise<Record<string, unknown>> | null = null;
         const ensureLoaded = () => (loadPromise ??= this.loadSafeWsModule(match, callCwd, alsStore));
-        return new Proxy({} as Record<string, unknown>, {
+        const callableTarget = function (..._args: unknown[]) { return undefined; } as unknown as Record<string, unknown>;
+        return new Proxy(callableTarget, {
+          apply(_target, _thisArg, callArgs) {
+            return ensureLoaded().then((loaded) => {
+              const fn = typeof loaded === "function"
+                ? (loaded as (...a: unknown[]) => unknown)
+                : (typeof loaded[prop] === "function"
+                  ? (loaded[prop] as (...a: unknown[]) => unknown)
+                  : (typeof loaded.default === "function" ? (loaded.default as (...a: unknown[]) => unknown) : null));
+              if (!fn) {
+                throw new TypeError(`ws.${prop} is a module namespace, not directly callable — call ws.${prop}.<export>(...)`);
+              }
+              return fn(...callArgs);
+            });
+          },
           get(mt, mProp) {
             if (mProp === "then") { const p = ensureLoaded(); return p.then.bind(p); }
             if (mProp === "catch") { const p = ensureLoaded(); return p.catch.bind(p); }
@@ -4084,7 +4246,11 @@ export class V8ReplEngine {
       }
       if (id.startsWith("a")) return (this.currentSessionSnapshot.turns ?? []).find((t) => t.id === id);
       if (id.startsWith("h")) return (this.currentSessionSnapshot.human ?? []).find((h) => h.id === id);
-      const found = (this.currentSessionSnapshot.runs ?? []).find((r) => r.id === id);
+      const found = (this.currentSessionSnapshot.runs ?? []).find((r) =>
+        r.id === id
+        || r.frameId === id
+        || (Array.isArray(r.aliases) && (r.aliases as unknown[]).includes(id)),
+      );
       return hydrateRun(found);
     };
 

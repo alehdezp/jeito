@@ -332,7 +332,10 @@ export async function executeWrite(params: { cwd: string; path: string; content:
     const summary = !existed ? `Created ${display} (${afterBytes.length} bytes).` : unchanged ? `Unchanged overwrite ${display} (${afterBytes.length} bytes). No content changes; equality at preparation, no write by this call.` : `Overwrote ${display} (${afterBytes.length} bytes). Raw bytes changed.`;
     const file: MutationFile = { path: display, operation: existed ? "write" : "create", effect: "not-landed", status: "failed", confirmation: mutationConfirmation(), changes: [{ status: "accepted", application: "prepared-only", operationLine: 0 }] };
     const details: MutationResult["details"] = { schemaVersion: 1, status: "error", files: [file], changedPaths: [], refreshPaths: [], residuals: [], retry: { available: false, count: 0 } };
-    const minimum = `${header}\n${summary}`;
+    const preparedLineCount = splitLogicalLines(normalized).lines.length;
+    const receiptVerb = !existed ? "written" : unchanged ? "unchanged" : "overwritten";
+    const receiptHeader = `${header} · ${preparedLineCount} line${preparedLineCount === 1 ? "" : "s"} · ${afterBytes.length} bytes · ${receiptVerb}`;
+    const minimum = `${receiptHeader}\n${summary}`;
     try {
       reserveMutationResult(`${minimum}\nWrite failed: phase=filesystem_write category=write_io; final state unconfirmed. Snapshot/authority unconfirmed. Syntax: unavailable after landing. ${MUTATION_WARNING}`, {
         ...details, cancelled: true, changedPaths: [display], refreshPaths: [display],
@@ -400,30 +403,39 @@ export async function executeWrite(params: { cwd: string; path: string; content:
     } catch { file.confirmation.syntax = "unconfirmed"; syntaxStatus = "Syntax: threw after landing; diagnostics unavailable (phase=post-land, category=syntax_validation)."; }
     details.status = file.confirmation.snapshot === "unconfirmed" ? "partial" : "success";
     if (!unchanged) details.changedPaths = details.refreshPaths = [display];
-    let preview = "";
     let omission: string | undefined;
     const finalLines = writtenLines.length ? writtenLines : splitLogicalLines(normalized).lines;
-    if (!existed) { preview = formatNumberedLines(finalLines.slice(0, WRITE_PREVIEW_LINES), 1); if (!preview) omission = "no content rows"; }
-    else if (file.delta!.comparison !== "complete") omission = `comparison ${file.delta!.comparison}${file.delta!.reason ? ` (${file.delta!.reason})` : ""}`;
-    else {
-      const allDeltaLines: string[] = [];
-      let totalOld = 0;
-      let totalNew = 0;
-      for (const group of file.delta!.groups) {
-        totalOld += group.oldRows.length;
-        totalNew += group.newRows.length;
-        allDeltaLines.push(`Net delta at old ${group.oldStart}/new ${group.newStart}:`);
-        for (const row of group.oldRows) allDeltaLines.push(`-${row}`);
-        for (const row of group.newRows) allDeltaLines.push(`+${row}`);
-      }
-      if (allDeltaLines.length <= WRITE_PREVIEW_LINES) {
-        preview = allDeltaLines.join("\n");
-      } else {
-        const shown = allDeltaLines.slice(0, WRITE_PREVIEW_LINES);
-        const omitted = allDeltaLines.length - shown.length;
-        preview = `Overwrite delta summary: -${totalOld}/+${totalNew} lines across ${file.delta!.groups.length} hunk(s) (capped to ${WRITE_PREVIEW_LINES} preview lines):\n${shown.join("\n")}\n... [+${omitted} more delta line${omitted === 1 ? "" : "s"} omitted; full file recorded with #${tag}]`;
+    let preview = "";
+    if (existed && !unchanged) {
+      if (file.delta!.comparison !== "complete") {
+        omission = `comparison ${file.delta!.comparison}${file.delta!.reason ? ` (${file.delta!.reason})` : ""}`;
+      } else if (file.delta!.groups.length > 0) {
+        let totalOld = 0;
+        let totalNew = 0;
+        for (const group of file.delta!.groups) {
+          totalOld += group.oldRows.length;
+          totalNew += group.newRows.length;
+        }
+        preview = `Overwrite delta: -${totalOld}/+${totalNew} lines across ${file.delta!.groups.length} hunk(s).`;
       }
     }
+    const symbolSpanMap = !unchanged && writtenBlocks?.length
+      ? (() => {
+          const infos = extractBlockSymbolInfo(writtenBlocks, finalLines);
+          const seen = new Set<string>();
+          const spans: string[] = [];
+          for (const info of infos) {
+            const key = `${info.block.start}:${info.block.end}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            spans.push(`${info.qualifiedName} ${info.block.start}..${info.block.end}`);
+          }
+          if (spans.length === 0) return "";
+          const shown = spans.slice(0, 14).join(" · ");
+          const extra = spans.length > 14 ? ` (+${spans.length - 14} more)` : "";
+          return `[Symbols: ${shown}${extra}]`;
+        })()
+      : "";
     const outline = unchanged ? "" : formatWriteOutline(absolutePath, finalLines, writtenBlocks, normalized);
     const guardrailNotes = unchanged
       ? []
@@ -447,7 +459,7 @@ export async function executeWrite(params: { cwd: string; path: string; content:
       if (dupNote) guardrailNotes.push(dupNote);
     }
     const guardrailText = guardrailNotes.join("\n");
-    const landedBase = `${minimum}${syntaxStatus ? `\n${syntaxStatus}` : ""}${file.message ? `\n${file.message}` : ""}${omission ? `\nPreview omitted: ${omission}.` : ""}`;
+    const landedBase = `${minimum}${symbolSpanMap ? `\n${symbolSpanMap}` : ""}${syntaxStatus ? `\n${syntaxStatus}` : ""}${file.message ? `\n${file.message}` : ""}${omission ? `\nPreview omitted: ${omission}.` : ""}`;
     const landed = guardrailText && fits(landedBase, guardrailText) ? `${landedBase}\n${guardrailText}` : landedBase;
     const combinedOptional = preview && outline ? `${preview}\n\n${outline}` : (preview || outline);
     const preferOutlineFirst = finalLines.length > WRITE_FULL_SPAN_MAP_MIN_LINES;

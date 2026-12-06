@@ -69,6 +69,8 @@ const APPROVED_BRIDGE_OPS = new Set([
   "fs.readJsonl",
   "fs.statBatch",
   "fs.writeJsonAtomic",
+  "fs.writeBatchAtomic",
+  "ws.saveTool",
   "tx.begin",
   "tx.capture",
   "tx.commit",
@@ -94,7 +96,7 @@ const APPROVED_BRIDGE_OPS = new Set([
 ]);
 
 const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent|lab)[._][A-Za-z0-9_]+$/;
-const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile|extract)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote|lab\.promote)$/;
+const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile|extract)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote|lab\.promote|ws\.saveTool)$/;
 const READ_ONLY_FS_BRIDGE_OPS = new Set(["fs.read", "fs.readLines", "fs.readJson", "fs.readJsonl", "fs.statBatch"]);
 export function isApprovedBridgeOp(op: string): boolean {
   return APPROVED_BRIDGE_OPS.has(op) || APPROVED_BRIDGE_PREFIX_RE.test(op);
@@ -1666,6 +1668,35 @@ if (SOCK && TOKEN) {
         return wr;
       })());
     },
+    transform(pathsOrArr, fn, opts) {
+      return _hintPromise((async () => {
+        if (typeof fn !== "function") throw new TypeError("fs.transform(paths, fn) requires a transform function");
+        const rawList = Array.isArray(pathsOrArr) ? pathsOrArr : [pathsOrArr];
+        const paths = [];
+        const seen = new Set();
+        for (const it of rawList) {
+          const s = typeof it === "string" ? it.trim() : (it && typeof it === "object" && typeof it.path === "string" ? it.path.trim() : "");
+          if (s && !seen.has(s)) { seen.add(s); paths.push(s); }
+        }
+        if (!paths.length) return { ok: true, files: [], modified: 0, unchanged: 0 };
+        const edits = [];
+        let unchanged = 0;
+        for (const p of paths) {
+          const raw = await globalThis.fs.read(p);
+          const next = await fn(raw, p);
+          if (next === undefined || next === null || next === raw) { unchanged++; continue; }
+          if (typeof next !== "string") throw new TypeError("fs.transform callback must return a string");
+          edits.push({ path: p, before: raw, after: next });
+        }
+        if (!edits.length) return { ok: true, files: [], modified: 0, unchanged };
+        const res = await _rt("fs.writeBatchAtomic", {
+          edits,
+          ...(opts && opts.dryRun === true ? { dryRun: true } : {}),
+          ...(opts && opts.allowSyntax === true ? { allowSyntax: true } : {}),
+        });
+        return res && typeof res === "object" && res.ok === false ? res : { ...res, unchanged };
+      })());
+    },
   };
 
   // spill.*
@@ -2244,6 +2275,8 @@ if (SOCK && TOKEN) {
     async digest(pathOrId, opts = {}) { return await _rt("sessions.digest", { target: String(pathOrId ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }); },
     async errors(pathOrId, opts = {}) { return await _rt("sessions.errors", { target: String(pathOrId ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }); },
     async turns(pathOrId, opts = {}) { return await _rt("sessions.turns", { target: String(pathOrId ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }); },
+    async peek(pathOrId, opts = {}) { return await _rt("sessions.peek", { target: String(pathOrId ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }); },
+    async xray(pathOrId, opts = {}) { return await _rt("sessions.xray", { target: String(pathOrId ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }); },
   };
 
   // Clean-room MIT Delta CLI provenance & multiplayer bridge
@@ -2368,7 +2401,7 @@ if (SOCK && TOKEN) {
     else if (pathsOrOpts && typeof pathsOrOpts === "object") Object.assign(payload, pathsOrOpts);
     if (extra && typeof extra === "object") Object.assign(payload, extra);
     return _pipe(Promise.resolve().then(() => tools.grep(payload)).then(r => {
-      const isRanked = r?.mode === "ranked" || ((!Array.isArray(r?.matches) || r.matches.length === 0) && Array.isArray(r?.targets));
+      const isRanked = r?.mode === "ranked" || (r?.mode !== "matches" && r?.totalMatches !== 0 && !Array.isArray(r?.matches) && Array.isArray(r?.targets));
       const arr = isRanked ? (Array.isArray(r?.targets) ? [...r.targets] : []) : (Array.isArray(r?.matches) ? [...r.matches] : []);
       const attach = (k, val) => { try { Object.defineProperty(arr, k, { value: val, enumerable: false, configurable: true, writable: true }); } catch {} };
       attach("matches", isRanked ? (Array.isArray(r?.matches) ? [...r.matches] : []) : arr);
@@ -3817,6 +3850,10 @@ class _SessionsNs:
         return _rpc("bridge", "sessions.errors", {"target": str(target), **opts})
     def turns(self, target, **opts):
         return _rpc("bridge", "sessions.turns", {"target": str(target), **opts})
+    def peek(self, target, **opts):
+        return _rpc("bridge", "sessions.peek", {"target": str(target), **opts})
+    def xray(self, target, **opts):
+        return _rpc("bridge", "sessions.xray", {"target": str(target), **opts})
 class _IntentNs:
     def why(self, target=None, opts=None, **kwargs):
         extra = {**(opts if isinstance(opts, dict) else {}), **kwargs}

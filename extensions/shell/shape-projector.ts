@@ -1182,7 +1182,7 @@ export interface ProjectedSliceResult {
   partialBanner?: string;
 }
 
-const PREDICATE_RE = /^([A-Za-z0-9_.-]+)\s*(!=|>=|<=|~=|==|=|>|<)\s*(.+)$/;
+const PREDICATE_RE = /^([A-Za-z0-9_.-]+)\s*(!=|>=|<=|~=|~|==|=|>|<)\s*(.+)$/;
 const RANGE_RE = /^(\d+)\s*(?:\.\.|-)\s*(\d+)$/;
 const ZERO_BASED_ROW_RANGE_RE = /^@?r(\d+)(?:\s*(?:\.\.|-)\s*(?:@?r)?(\d+))?$/i;
 
@@ -1290,8 +1290,44 @@ export function parseDataSelector(rawSelector: string): DataSelector | null {
         const end = Number(rangeHit[2]);
         range = { start, end, oneBased: false };
       } else {
-        // Predicate bracket DSL (`[key=val]`) intentionally removed — filter rows with JS `.filter()` in REPL.
-        return null;
+        // Parse one or more comma/&-separated predicates like `[status=error]` or `[status=error,code>=500]`
+        const parts: string[] = [];
+        let cur = "";
+        let q: '"' | "'" | null = null;
+        for (let pi = 0; pi < body.length; pi++) {
+          const chP = body[pi]!;
+          if (q) {
+            if (chP === "\\" && pi + 1 < body.length) {
+              cur += chP + body[pi + 1]!;
+              pi++;
+              continue;
+            }
+            if (chP === q) q = null;
+            cur += chP;
+          } else if (chP === '"' || chP === "'") {
+            q = chP;
+            cur += chP;
+          } else if (chP === "," || (chP === "&" && body[pi + 1] === "&")) {
+            if (cur.trim()) parts.push(cur.trim());
+            cur = "";
+            if (chP === "&") pi++;
+          } else {
+            cur += chP;
+          }
+        }
+        if (cur.trim()) parts.push(cur.trim());
+        if (parts.length === 0) return null;
+        for (const part of parts) {
+          const pm = PREDICATE_RE.exec(part);
+          if (!pm) return null;
+          const rawOp = pm[2]!;
+          const normOp: DataPredicate["op"] = rawOp === "==" ? "=" : rawOp === "~" ? "~=" : (rawOp as DataPredicate["op"]);
+          predicates.push({
+            key: pm[1]!,
+            op: normOp,
+            rawValue: unquotePredicateValue(pm[3]!.trim()),
+          });
+        }
       }
       idx = close + 1;
     } else {
