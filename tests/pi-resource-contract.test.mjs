@@ -349,3 +349,33 @@ test("zero source files under extensions/*/ escape their workspace root into sha
   walk(join(SUITE_ROOT, "extensions"));
   assert.deepEqual(offenders, [], `workspace-escaping shared/ imports found: ${offenders.join(", ")}`);
 });
+
+test("zero codeweave-pi source files open graph.sqlite via node:sqlite / DatabaseSync (SIGBUS prevention)", () => {
+  const sqliteRe = /\b(?:node:sqlite|DatabaseSync)\b/;
+  const graphDbRe = /\b(?:graph\.sqlite|projectNavigationGraphDbPath)\b/;
+  const skipDirs = new Set(["node_modules", ".runtime", "vendor", "dist", "target", ".git", ".tmp"]);
+  const offenders = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name)) walk(join(dir, entry.name));
+      } else if (/\.ts$/i.test(entry.name)) {
+        const full = join(dir, entry.name);
+        const src = readFileSync(full, "utf8");
+        const codeOnly = src
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/(^|\s)\/\/.*$/gm, "$1");
+        if (sqliteRe.test(codeOnly) && graphDbRe.test(codeOnly)) {
+          offenders.push(full);
+        }
+      }
+    }
+  };
+  walk(join(SUITE_ROOT, "extensions", "codeweave-pi", "src"));
+  assert.deepEqual(
+    offenders,
+    [],
+    `In-process node:sqlite/DatabaseSync opening of pi-nav's graph.sqlite causes SIGBUS on graph.sqlite-shm; route through graphQueryWithPiNav instead: ${offenders.join(", ")}`,
+  );
+});

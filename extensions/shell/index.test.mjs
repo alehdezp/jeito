@@ -1185,3 +1185,18 @@ test("non-zero verbose 30KB go test output pins deterministic [Failure Summary] 
   const topText = buriedTop.content[0].text;
   assert.match(topText, /^bash \| EXIT 1\n\[Failure Summary \(2 lines from full log\):\ninternal\/gateway\/ofrep_test\.go:34:23: undefined: errs\nFAIL\tgithub\.com\/acme\/svc\/internal\/gateway \[build failed\]\]\n\[Output preview:/);
 });
+
+test("jobs({ delta: true }) after bash soft-wait advances past the already-returned preview without replaying it", async t => {
+  const h = harness(t);
+  const timed = await h.bash({
+    command: `printf 'EARLY_PREVIEW_LINE\\n'; sleep 1.4; printf 'LATE_DELTA_LINE\\n'`,
+    raw: true,
+    wait: 0.8,
+  });
+  assert.equal(timed.details.backgrounded, true);
+  assert.match(timed.content[0].text, /EARLY_PREVIEW_LINE/);
+
+  const deltaPoll = await h.jobs({ id: timed.details.jobId, wait: 2, delta: true });
+  assert.match(deltaPoll.content[0].text, /LATE_DELTA_LINE/, `expected new output after soft-wait:\n${deltaPoll.content[0].text}`);
+  assert.doesNotMatch(deltaPoll.content[0].text, /EARLY_PREVIEW_LINE/, `delta poll must not replay soft-wait preview:\n${deltaPoll.content[0].text}`);
+});

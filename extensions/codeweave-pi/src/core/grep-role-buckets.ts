@@ -2,10 +2,9 @@
 // Shape-Outlier Surfacing, Graph Fan-In Ranking, and Clean Continuation Pagination.
 
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
 import { basename, dirname, extname, resolve } from "node:path";
 
-import { projectNavigationGraphDbPath } from "./navigation-config.ts";
+import { graphQueryWithPiNav } from "./pi-nav-native.ts";
 import { snapshots } from "./snapshot-store.ts";
 
 export interface GrepRoleFileMeta {
@@ -50,6 +49,7 @@ export interface RoleBucketFormatInput {
   nativeTailCursor?: string;
   isNativeComplete: boolean;
   maxRenderBytes?: number;
+  signal?: AbortSignal;
 }
 
 export interface RoleBucketFormatResult {
@@ -249,34 +249,37 @@ function collectMatchLineNumbers(blocks: string[][]): number[] {
   return nums.sort((a, b) => a - b);
 }
 
-/** Fast (<5ms) read-only SQLite lookup of file fan-in (distinct importing files) from graph.sqlite. */
-export function queryGraphFanInMap(sourceRoot: string, relPaths: string[]): Map<string, number> {
+/** Fast read-only file connectivity lookup via Rust `pi-nav` (`op: "file_neighbors"`, zero `node:sqlite`). */
+export async function queryGraphFanInMap(
+  sourceRoot: string,
+  relPaths: string[],
+  signal?: AbortSignal,
+): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (relPaths.length === 0) return out;
   try {
-    const dbPath = projectNavigationGraphDbPath(sourceRoot);
-    if (!dbPath || !existsSync(dbPath)) return out;
-    // Dynamic require/import-free sync load via process.getBuiltinModule when available (Node 22.3+/24)
-    const sqliteMod = (process as unknown as { getBuiltinModule?: (id: string) => any }).getBuiltinModule?.("node:sqlite");
-    if (!sqliteMod?.DatabaseSync) return out;
-    const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const unique = [...new Set(relPaths.map(p => p.replace(/\\/g, "/")))].slice(0, 200);
-      const placeholders = unique.map(() => "?").join(", ");
-      const stmt = db.prepare(
-        `SELECT target_file, COUNT(DISTINCT source_file) AS fan_in FROM edges WHERE target_file IN (${placeholders}) AND source_file != target_file GROUP BY target_file`,
-      );
-      const rows = stmt.all(...unique) as Array<{ target_file: string; fan_in: number }>;
-      for (const row of rows) {
-        if (typeof row.target_file === "string" && typeof row.fan_in === "number" && row.fan_in > 0) {
-          out.set(row.target_file, row.fan_in);
+    const unique = [...new Set(relPaths.map(p => p.replace(/\\/g, "/")))].slice(0, 160);
+    const chunks: string[][] = [];
+    if (unique.length > 0) chunks.push(unique.slice(0, 80));
+    if (unique.length > 80) chunks.push(unique.slice(80, 160));
+    for (const chunk of chunks) {
+      if (signal?.aborted) break;
+      const res = await graphQueryWithPiNav<{ neighbors?: Record<string, string[]> }>({
+        root: sourceRoot,
+        op: "file_neighbors",
+        paths: chunk,
+        timeoutMs: 250,
+        signal,
+      });
+      if (!res?.ready || !res.neighbors || typeof res.neighbors !== "object") continue;
+      for (const [filePath, list] of Object.entries(res.neighbors)) {
+        if (Array.isArray(list) && list.length > 0) {
+          out.set(filePath, list.length);
         }
       }
-    } finally {
-      db.close();
     }
   } catch {
-    // Fail open when graph.sqlite is absent or locked.
+    // Fail open when native graph index is absent or busy.
   }
   return out;
 }
@@ -694,7 +697,7 @@ function formatCollapsedTestOrDataLine(group: ParsedMatchFileGroup): string {
   return `- ${group.path} (${prefix}${count} ${countWord}: ${shownLines}${moreLines})`;
 }
 
-export function formatRoleBucketedMatches(input: RoleBucketFormatInput): RoleBucketFormatResult | undefined {
+export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): Promise<RoleBucketFormatResult | undefined> {
   const lines = input.text.split("\n");
   const firstSectionIdx = lines.findIndex(line => line.startsWith("### "));
   if (firstSectionIdx < 0) return undefined;
@@ -765,8 +768,8 @@ export function formatRoleBucketedMatches(input: RoleBucketFormatInput): RoleBuc
     totalMatches += Math.max(1, g.matchLines.length);
   }
 
-  // Attach graph fan-in in one batched <5ms read-only SQLite lookup
-  const fanInMap = queryGraphFanInMap(input.sourceRoot, fileGroups.map(g => g.path));
+  // Attach graph connectivity in batched native `pi-nav` lookups (zero `node:sqlite` in-process)
+  const fanInMap = await queryGraphFanInMap(input.sourceRoot, fileGroups.map(g => g.path), input.signal);
   for (const g of fileGroups) {
     g.fanIn = fanInMap.get(g.path.replace(/\\/g, "/")) ?? 0;
   }

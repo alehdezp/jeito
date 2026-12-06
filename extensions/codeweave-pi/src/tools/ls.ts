@@ -219,11 +219,12 @@ export function registerLsTool(
           let conventionSuffix = "";
           if (!inCodemode && !options.callNative) {
             try {
-              const primed = primeSubfolderConventions({
+              const primed = await primeSubfolderConventions({
                 sessionId: resolveSeenSessionId(ctx),
                 cwd: effectiveCwd,
                 targetPath: resolved.scope,
                 projectRoot: root,
+                signal,
               });
               if (primed?.text) conventionSuffix = `\n\n${primed.text}`;
             } catch {}

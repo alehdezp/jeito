@@ -6,7 +6,7 @@ import { canonicalExistingPath, displayPath, expandTilde } from "../core/path-re
 import { isSecretWorkspacePath } from "../core/redaction.ts";
 import { computeDigest, snapshots } from "../core/snapshot-store.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "../core/text-normalize.ts";
-import { findDirectImportersFast } from "../core/edges-footer.ts";
+import { findDirectImportersFast, findSiblingTestFile, isTestLikePath } from "../core/edges-footer.ts";
 import { graphCallers } from "../core/graph-primitives.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { validateLspPaths, type LspFileResult, type LspProgress, type LspValidationResult } from "../core/lsp-validation.ts";
@@ -335,6 +335,7 @@ function diagnosticLocation(range: unknown): string | undefined {
 const AUTO_LSP_EXT_RE = /\.(?:ts|tsx|mts|cts|py)$/i;
 const AUTO_LSP_TS_IMPORTER_EXT_RE = /\.(?:ts|tsx|mts|cts)$/i;
 const MAX_AUTO_LSP_DIRECT_IMPORTERS = 12;
+const MAX_AUTO_LSP_DIRECT_TEST_IMPORTERS = 4;
 
 async function discoverDirectWorkspaceImporters(
   cwd: string,
@@ -348,8 +349,9 @@ async function discoverDirectWorkspaceImporters(
     try { seen.add(canonicalExistingPath(f)); } catch {}
     seen.add(resolve(f));
   }
-  const allFound: string[] = [];
-  const tryAddCandidate = (rawPath: string, baseDir: string): boolean => {
+  const prodFound: string[] = [];
+  const testFound: string[] = [];
+  const tryAddCandidate = (rawPath: string, baseDir: string): "prod" | "test" | false => {
     const abs = resolve(baseDir, rawPath);
     if (!AUTO_LSP_TS_IMPORTER_EXT_RE.test(abs)) return false;
     try {
@@ -362,8 +364,12 @@ async function discoverDirectWorkspaceImporters(
     if (seen.has(canon) || seen.has(abs)) return false;
     seen.add(canon);
     seen.add(abs);
-    allFound.push(abs);
-    return true;
+    if (isTestLikePath(abs)) {
+      testFound.push(abs);
+      return "test";
+    }
+    prodFound.push(abs);
+    return "prod";
   };
 
   for (const modFile of tsModified) {
@@ -372,14 +378,21 @@ async function discoverDirectWorkspaceImporters(
     try { canonMod = canonicalExistingPath(modFile); } catch {}
     let projectRoot = cwd;
     try { projectRoot = canonicalExistingPath(detectProjectRoot(canonMod).root || cwd); } catch {}
-    let foundForFile = 0;
+    let foundProdForFile = 0;
+    let foundTestForFile = 0;
+    try {
+      const siblingTest = findSiblingTestFile(cwd, canonMod, projectRoot);
+      if (siblingTest && tryAddCandidate(siblingTest, cwd) === "test") foundTestForFile++;
+    } catch {}
     try {
       const fastImporters = findDirectImportersFast(cwd, canonMod, projectRoot, { deadlineMs: 60, maxFiles: 800 });
       for (const rel of fastImporters) {
-        if (tryAddCandidate(rel, cwd)) foundForFile++;
+        const added = tryAddCandidate(rel, cwd);
+        if (added === "prod") foundProdForFile++;
+        else if (added === "test") foundTestForFile++;
       }
     } catch {}
-    if (foundForFile === 0 && !signal?.aborted) {
+    if ((foundProdForFile === 0 || foundTestForFile === 0) && !signal?.aborted) {
       try {
         const callers = await graphCallers(canonMod, {
           cwd,
@@ -394,9 +407,13 @@ async function discoverDirectWorkspaceImporters(
       } catch {}
     }
   }
+  const selectedTests = testFound.slice(0, MAX_AUTO_LSP_DIRECT_TEST_IMPORTERS);
+  const prodSlots = Math.max(0, MAX_AUTO_LSP_DIRECT_IMPORTERS - selectedTests.length);
+  const selectedProd = prodFound.slice(0, prodSlots);
+  const selected = [...selectedProd, ...selectedTests];
   return {
-    importers: allFound.slice(0, MAX_AUTO_LSP_DIRECT_IMPORTERS),
-    totalImporters: allFound.length,
+    importers: selected,
+    totalImporters: prodFound.length + testFound.length,
   };
 }
 

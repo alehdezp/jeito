@@ -13,6 +13,7 @@ import {
   formatPromptStatus,
 } from "./prompt-sections.ts";
 import {
+  ALIGNMENT_CHECK_ENTRY_TYPE,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
   INPUT_REMINDER,
@@ -23,10 +24,12 @@ import {
   TWO_STRIKE_INVERT_REMINDER,
   buildReminderCapsule,
   collectSessionMetrics,
+  createAlignmentFrictionTracker,
   createDuplicateSpinTracker,
   createTwoStrikeTracker,
   detectStrategicIgnition,
   formatCount,
+  isAlignmentCheckEnabled,
   isStrategicIgnitionEnabled,
   isToolError,
   latestRefreshBucket,
@@ -88,6 +91,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === PLAYBOOK_SURFACED_ENTRY_TYPE) return "⟡ Domain tactical card";
   if (customType === STRATEGY_CUSTOM_TYPE) return "⟡ Strategy cue";
   if (customType === STRATEGIC_IGNITION_ENTRY_TYPE) return "⟡ Zoom-out check";
+  if (customType === ALIGNMENT_CHECK_ENTRY_TYPE) return "⟡ Alignment check";
   return "⟡ Partner lens";
 }
 
@@ -746,9 +750,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(PLAYBOOK_SURFACED_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGY_CUSTOM_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGIC_IGNITION_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(ALIGNMENT_CHECK_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
+  const alignmentTracker = createAlignmentFrictionTracker();
   const completionGate = createCompletionClaimGate();
   const workingSetTracker = createWorkingSetTracker();
   const hookArbiter = getGlobalHookArbiter() ?? installGlobalHookArbiter(createHookArbiter());
@@ -805,6 +811,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     hookArbiter.reset(ctx?.sessionManager?.getSessionId?.());
     signalBus.reset();
     strategyRuntime.resetSession();
+    alignmentTracker.reset();
     nudgedForUserTurn = false;
     beforeSettleHandledForRun = false;
     pendingPrefixResetPrune = false;
@@ -990,6 +997,11 @@ export default function promptRuntime(pi: ExtensionAPI) {
         ? detectStrategicIgnition(prompt)
         : undefined;
     if (strategicIgnition) parts.push(strategicIgnition.cue);
+    const alignmentCheck =
+      isGenuineUserTurn && !isAutoOrSteer && isAlignmentCheckEnabled()
+        ? alignmentTracker.observeUserTurn(prompt)
+        : undefined;
+    if (alignmentCheck) parts.push(alignmentCheck.cue);
 
     let parentMountBlock = "";
     if (!emittedParentMountNotice) {
@@ -1058,6 +1070,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (strategicIgnition) {
       pi.appendEntry(STRATEGIC_IGNITION_ENTRY_TYPE, { at: Date.now(), kind: strategicIgnition.kind });
     }
+    if (alignmentCheck) {
+      pi.appendEntry(ALIGNMENT_CHECK_ENTRY_TYPE, { at: Date.now(), consecutiveChallenges: alignmentCheck.consecutiveChallenges });
+    }
     if (parentMountBlock) {
       pi.appendEntry(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(parentMountBlock, "utf8") });
     }
@@ -1084,6 +1099,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
             ? POST_COMPRESS_RECALL_ENTRY_TYPE
             : parentMountBlock
               ? PARENT_FRAMES_MOUNTED_ENTRY_TYPE
+              : alignmentCheck
+                ? ALIGNMENT_CHECK_ENTRY_TYPE
               : strategicIgnition
                 ? STRATEGIC_IGNITION_ENTRY_TYPE
               : LENS_ENTRY_TYPE,

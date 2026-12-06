@@ -14,7 +14,7 @@ import { refactorExtractModule } from "../src/core/refactor-extract.ts";
 import { computeTag, snapshots } from "../src/core/snapshot-store.ts";
 import { resetSubfolderConventionState } from "../src/core/subfolder-conventions.ts";
 import { shutdownAllLspServices } from "../src/core/lsp-client.ts";
-import { projectNavigationGraphDbPath } from "../src/core/navigation-config.ts";
+import { graphSyncWithPiNav } from "../src/core/pi-nav-native.ts";
 import { checkBridgeOpCapability } from "../../shell/codemode-node-bridge.ts";
 import { CARDS_TEXTBOOK } from "../../shell/codemode-textbook.ts";
 
@@ -522,28 +522,15 @@ test("4. Bare read(big.json) renders Structural JSON Key-Map, batch read detects
     ].join("\n"),
   );
 
-  // Seed graph.sqlite with 24 importers pointing to frontend/src/studio/StudioContext.tsx (>20 hub warning!)
-  const dbPath = projectNavigationGraphDbPath(root);
-  mkdirSync(join(dbPath, ".."), { recursive: true });
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS edges (
-      id INTEGER PRIMARY KEY,
-      source_id TEXT NOT NULL,
-      target_id TEXT NOT NULL,
-      source_file TEXT NOT NULL,
-      target_file TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      line INTEGER NOT NULL,
-      col INTEGER NOT NULL
+  // Create 22 external view importers (+ ViewA & ViewB = 24 total importers) and sync via native pi-nav (zero node:sqlite!)
+  mkdirSync(join(root, "frontend/src/views"), { recursive: true });
+  for (let i = 1; i <= 22; i++) {
+    writeFileSync(
+      join(root, `frontend/src/views/V${i}.tsx`),
+      `import { StudioContext } from "../studio/StudioContext";\nexport const V${i} = () => StudioContext;\n`,
     );
-  `);
-  const ins = db.prepare("INSERT INTO edges (source_id, target_id, source_file, target_file, kind, line, col) VALUES (?, ?, ?, ?, 'import', 1, 1)");
-  for (let i = 1; i <= 24; i++) {
-    ins.run(`s${i}`, "t1", `frontend/src/views/V${i}.tsx`, "frontend/src/studio/StudioContext.tsx");
   }
-  db.close();
+  await graphSyncWithPiNav({ root });
 
   const batchSess = "w8-inv3-batch-sess";
   resetSubfolderConventionState(batchSess);

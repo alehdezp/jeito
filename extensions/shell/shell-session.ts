@@ -1122,9 +1122,9 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
       const rawOrSanitized = job.raw ? view.text : normalizeLeanCtxHints(view.text);
       const output = job.redactCredentials ? redactSecretsText(rawOrSanitized, { credentialFile: true }) : rawOrSanitized;
       const safeView = job.redactCredentials || output !== view.text ? { ...view, text: output } : view;
-      return { text: formatLogView(safeView, job.logPath), output, details: logViewDetails(safeView) };
+      return { text: formatLogView(safeView, job.logPath), output, details: logViewDetails(safeView), snapshotEnd: view.snapshotEnd };
     } catch (error) {
-      return { text: `[Output preview unavailable: ${error.message}]`, output: "", details: { retrievalError: true } };
+      return { text: `[Output preview unavailable: ${error.message}]`, output: "", details: { retrievalError: true }, snapshotEnd: 0 };
     }
   }
   captureNotice(job) {
@@ -1241,6 +1241,9 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       return res;
     }
     this.expose(job);
+    if (typeof preview.snapshotEnd === "number" && preview.snapshotEnd > job.cursor && !("retrievalError" in (preview.details ?? {}))) {
+      job.cursor = preview.snapshotEnd;
+    }
     const pollHint = `[Poll: jobs({ id: "${job.id}", wait: 30, delta: true })]\n`;
     return structuredResult({ content: [{ type: "text", text: `${body.id} → ${job.id} running\n\n${pollHint}${preview.text}` }], details: { ...this.details(job), backgrounded: true, ...preview.details } }, preview.output);
   }

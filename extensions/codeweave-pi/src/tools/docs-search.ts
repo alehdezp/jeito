@@ -578,7 +578,7 @@ export function registerDocsSearchTool(
           for (const it of items.slice(0, 6)) {
             const p = String(it?.path ?? "");
             if (!p) continue;
-            const primed = primeSubfolderConventions({ sessionId: sid, cwd: canonicalCwd, targetPath: p, projectRoot: root });
+            const primed = await primeSubfolderConventions({ sessionId: sid, cwd: canonicalCwd, targetPath: p, projectRoot: root, signal });
             if (primed?.text) blocks.push(primed.text);
             if (blocks.length >= 2) break;
           }

@@ -11,8 +11,13 @@ import { buildPostEditTelemetry, resetUnreadDependentsTelemetry } from "../src/c
 import { executeWrite } from "../src/core/write-core.ts";
 import { extractAndRecordFailureContext } from "../src/tools/edit.ts";
 import { registerEditTool } from "../src/tools/edit.ts";
+import { registerGrepTool, extractFlowSymbolFromPattern } from "../src/tools/grep.ts";
+import { registerLspValidateTool } from "../src/tools/lsp-validate.ts";
 import { registerReadTool } from "../src/tools/read.ts";
 import { registerWriteTool } from "../src/tools/write.ts";
+import { buildRepoPulseCard } from "../src/core/frozen-project-map.ts";
+import { IMAGE_EXTENSIONS } from "../src/core/scan-policy.ts";
+import { shutdownAllLspServices } from "../src/core/lsp-client.ts";
 import { clearSessionSeenLedger, getSessionSeenLedger } from "../src/core/session-seen-ledger.ts";
 import { computeDigest, snapshots } from "../src/core/snapshot-store.ts";
 import { canonicalMutationPath } from "../src/core/path-resolve.ts";
@@ -487,4 +492,132 @@ test("Net 4b: failing codemode cell hydrates UNSEEN imported repo frames with #H
   assert.match(text, /\[failure-context\]/, `expected [failure-context] in codemode failure:\n${text}`);
   assert.match(text, /\[src\/unseen-helper\.ts#[0-9A-F]{8}\]/, `expected unseen imported repo frame hydrated with #HASH:\n${text}`);
   assert.doesNotMatch(text, /\[src\/seen-helper\.ts#/, `seen repo frame must be skipped via SessionSeenLedger:\n${text}`);
+});
+
+// ============================================================================
+// Wave-8 Fast Seal: element-web Live Transcript Catches + SYSTEM.md Soul Rule
+// ============================================================================
+test("Seal 1: grep skips .apng/.avif/.heic/.jxl binary images cleanly with [EXHAUSTIVE over text files · N binary skipped] and extracts getLength (not length) for -> Flow: refs(...)", async (t) => {
+  assert.equal(IMAGE_EXTENSIONS.has(".apng"), true);
+  assert.equal(IMAGE_EXTENSIONS.has(".avif"), true);
+  assert.equal(IMAGE_EXTENSIONS.has(".heic"), true);
+  assert.equal(IMAGE_EXTENSIONS.has(".jxl"), true);
+  assert.equal(extractFlowSymbolFromPattern("\\.getLength\\("), "getLength");
+  assert.equal(extractFlowSymbolFromPattern("\\bapplyDiscount\\b"), "applyDiscount");
+  assert.equal(extractFlowSymbolFromPattern("foo|bar"), undefined);
+
+  const root = makeTempDir("v87-seal-grep-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initGitRepo(root);
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "assets"), { recursive: true });
+  writeFileSync(
+    join(root, "src/Editor.tsx"),
+    [
+      'import { useState } from "react";',
+      "export function Editor({ model }: { model: { getLength(): number } }) {",
+      "  const [length, setLength] = useState(model.getLength());",
+      "  return <div>{length}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  // Binary .apng and .jxl images containing NUL bytes
+  writeFileSync(join(root, "assets/sticker.apng"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+  writeFileSync(join(root, "assets/photo.jxl"), Buffer.from([0xff, 0x0a, 0x00, 0x00, 0x10, 0x20]));
+
+  const pi = makeFakePi();
+  registerGrepTool(pi, { splitRefsMode: true });
+  const grepTool = pi.tools.get("grep");
+  const res = await grepTool.execute("g-seal-1", { pattern: "\\.getLength\\(", output: "matches" }, undefined, undefined, makeCtx(root, "v87-seal-grep"));
+  const txt = res.content[0].text;
+  assert.match(txt, /\[EXHAUSTIVE over text files · 2 binary skipped\]/, `expected honest binary-skipped exhaustive badge:\n${txt}`);
+  assert.doesNotMatch(txt, /Partial coverage; scoped absence not established/, txt);
+  assert.doesNotMatch(txt, /^Target:.*· Partial ·/m, `Target line must not contradict [EXHAUSTIVE over text files]:\n${txt}`);
+  assert.match(txt, /-> Flow: refs\("getLength"\)/, `expected getLength (not length) in Flow hint:\n${txt}`);
+  assert.doesNotMatch(txt, /-> Flow: refs\("length"\)/, txt);
+});
+
+test("Seal 2: batch read [Shared State Across Batch] never truncates this.emit( -> this.emi and never groups generic this.state / this.props across unrelated classes", async (t) => {
+  const root = makeTempDir("v87-seal-batch-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "src"), { recursive: true });
+  writeFileSync(
+    join(root, "src/PanelA.tsx"),
+    "export class PanelA {\n  state = { open: false };\n  props = { id: 'a' };\n  emit(ev: string) { return ev; }\n  run() { this.state.open = true; this.emit('a'); return this.props.id; }\n}\n",
+  );
+  writeFileSync(
+    join(root, "src/PanelB.tsx"),
+    "export class PanelB {\n  state = { open: false };\n  props = { id: 'b' };\n  emit(ev: string) { return ev; }\n  run() { this.state.open = false; this.emit('b'); return this.props.id; }\n}\n",
+  );
+  writeFileSync(
+    join(root, "src/PanelC.tsx"),
+    "export class PanelC {\n  state = { open: true };\n  props = { id: 'c' };\n  emit(ev: string) { return ev; }\n  run() { this.emit('c'); return this.state.open && this.props.id; }\n}\n",
+  );
+
+  const pi = makeFakePi();
+  registerReadTool(pi);
+  const readTool = pi.tools.get("read");
+  const res = await readTool.execute(
+    "r-seal-batch",
+    { paths: ["src/PanelA.tsx", "src/PanelB.tsx", "src/PanelC.tsx"] },
+    undefined,
+    undefined,
+    makeCtx(root, "v87-seal-batch"),
+  );
+  const txt = res.content[0].text;
+  assert.doesNotMatch(txt, /this\.emi\b/, `must never truncate this.emit( to this.emi:\n${txt}`);
+  assert.doesNotMatch(txt, /\[Shared State Across Batch\]/, `unrelated classes with only this.state/this.props/this.emit must not emit Shared State header:\n${txt}`);
+});
+
+test("Seal 3: [Repo Pulse] flags missing package manager binary on PATH (yarn.lock without yarn -> use ./node_modules/.bin/<runner> or npx) and SYSTEM.md §1.1 includes anti-agreement-parroting", async (t) => {
+  const root = makeTempDir("v87-seal-pulse-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initGitRepo(root);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "element-like", scripts: { test: "jest" } }));
+  writeFileSync(join(root, "yarn.lock"), "# yarn lockfile v1\n");
+  writeFileSync(join(root, "index.ts"), "export const x = 1;\n");
+
+  const emptyPathDir = makeTempDir("v87-empty-path-");
+  t.after(() => rmSync(emptyPathDir, { recursive: true, force: true }));
+  const pulse = buildRepoPulseCard(root, { envPath: emptyPathDir });
+  assert.ok(pulse, "expected Repo Pulse card");
+  assert.match(pulse.text, /yarn \(not on PATH -> use \.\/node_modules\/\.bin\/<runner> or npx\)/, pulse.text);
+
+  const systemMd = readFileSync(join(process.cwd(), "config", "SYSTEM.md"), "utf8");
+  assert.match(systemMd, /Zero Performative Agreement or Mirror-Parroting/);
+});
+
+test("Seal 4: zero-arg lsp_validate({}) reserves <=4 direct 1-hop test importers alongside prod importers even when >12 prod importers exist", async (t) => {
+  const root = makeTempDir("v87-seal-lsp-");
+  t.after(async () => {
+    await shutdownAllLspServices();
+    rmSync(root, { recursive: true, force: true });
+  });
+  initGitRepo(root);
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "test"), { recursive: true });
+  writeFileSync(
+    join(root, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmit: true } }),
+  );
+  writeFileSync(join(root, "src/core.ts"), "export function calc(x: number): number { return x + 1; }\n");
+  for (let i = 1; i <= 14; i++) {
+    writeFileSync(join(root, `src/prod${String(i).padStart(2, "0")}.ts`), `import { calc } from "./core.ts";\nexport const v${i} = calc(${i});\n`);
+  }
+  writeFileSync(join(root, "test/core.test.ts"), 'import { calc } from "../src/core.ts";\nexport const bad: number = calc("oops" as unknown as number);\n');
+  execFileSync("git", ["add", "."], { cwd: root });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: root });
+  // Now modify src/core.ts to break test/core.test.ts signature (requires 2nd arg)
+  writeFileSync(join(root, "src/core.ts"), "export function calc(x: number, y: number): number { return x + y; }\n");
+
+  const pi = makeFakePi();
+  registerLspValidateTool(pi);
+  const lspTool = pi.tools.get("lsp_validate");
+  const res = await lspTool.execute("lsp-seal-4", {}, undefined, undefined, makeCtx(root, "v87-seal-lsp"));
+  const checkedPaths = (res.structuredContent?.files ?? []).map((f) => String(f.path ?? ""));
+  assert.ok(
+    checkedPaths.some((p) => p.endsWith("test/core.test.ts")),
+    `expected test/core.test.ts to be included in zero-arg lsp_validate({}) alongside prod importers; checked: ${JSON.stringify(checkedPaths)}`,
+  );
 });

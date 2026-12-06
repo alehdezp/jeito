@@ -1128,7 +1128,10 @@ export function registerGrepTool(
           latestFileMeta = fileMeta;
           let usedCompactRanked = false;
           const compactRankedCredits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }> = [];
-          const binaryOnlySkipped = route === "matches" && onlyCompiledBinaryArtifactsSkipped(output.structured.data);
+          const binarySkipInfo = route === "matches" && !explicitFilesOnly
+            ? inspectBinaryOnlySkipped(output.structured.data)
+            : { onlyBinarySkipped: false, binaryAssetSkippedCount: 0, totalSkippedCount: 0 };
+          const binaryOnlySkipped = binarySkipInfo.onlyBinarySkipped;
           const isMatchesComplete = route === "matches"
             && (coverage?.complete !== false || binaryOnlySkipped)
             && (completeness.complete !== false || binaryOnlySkipped)
@@ -1138,14 +1141,22 @@ export function registerGrepTool(
             authorityText = authorityText
               .split("\n")
               .filter(line => {
-                if (/^Exceptional:\s+/.test(line) && COMPILED_BINARY_ARTIFACT_RE.test(line)) return false;
+                if (/^Exceptional:\s+/.test(line) && isExpectedBinarySkipPath(line)) return false;
                 if (/^Partial coverage; scoped absence not established\.$/.test(line.trim())) return false;
                 return true;
               })
               .map(line => {
-                if (/^Coverage:\s+partial\b/.test(line)) return line.replace(/^Coverage:\s+partial\b/, "Coverage: complete");
-                if (/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?)\s+·\s+(.*)$/.test(line) && COMPILED_BINARY_ARTIFACT_RE.test(line)) {
-                  return line.replace(/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?).*$/, "Target: $1 · Searched · $2");
+                if (/^Coverage:\s+partial\b/.test(line)) {
+                  const suffix = binarySkipInfo.binaryAssetSkippedCount > 0
+                    ? ` (${binarySkipInfo.binaryAssetSkippedCount} binary skipped)`
+                    : "";
+                  return line.replace(/^Coverage:\s+partial\b/, `Coverage: complete${suffix}`);
+                }
+                if (/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?)\s+·\s+(.*)$/.test(line) && isExpectedBinarySkipPath(line)) {
+                  const suffix = binarySkipInfo.binaryAssetSkippedCount > 0
+                    ? ` · ${binarySkipInfo.binaryAssetSkippedCount} binary skipped`
+                    : "";
+                  return line.replace(/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?).*$/, `Target: $1 · Searched · $2${suffix}`);
                 }
                 return line;
               })
@@ -1197,7 +1208,7 @@ export function registerGrepTool(
           if (!usedCompactRanked) {
             baseText = route === "ranked"
               ? renderRankedGrepEvidence(output.structured, sourceRoot, authoredPattern, resolvedGrepInterpretation(output.text, resolvedSyntax), String(nativeArgs.scope ?? output.structured.data.scope ?? sourceRoot), authorityText)
-              : condenseMatchesWireText(clarifyMatchesCoverage(authorityText, coverage), sourceRoot, fileMeta, isMatchesComplete);
+              : condenseMatchesWireText(clarifyMatchesCoverage(authorityText, coverage), sourceRoot, fileMeta, isMatchesComplete, binarySkipInfo.binaryAssetSkippedCount);
           }
           let collapsedTailPaths = new Set<string>();
           appliedBucketCursor = undefined;
@@ -1206,13 +1217,14 @@ export function registerGrepTool(
               ? output.structured.data.cursor
               : undefined;
             const bucketed = requestedExpand !== true && nativeArgs.contextLines === undefined
-              ? formatRoleBucketedMatches({
+              ? await formatRoleBucketedMatches({
                 text: baseText,
                 query: authoredPattern,
                 sourceRoot,
                 fileMeta: roleFileMeta,
                 nativeTailCursor,
                 isNativeComplete: isMatchesComplete,
+                signal,
               })
               : undefined;
             if (bucketed) {
@@ -1629,6 +1641,7 @@ export function registerGrepTool(
             }
             // Surface a compact 1-line `-> Flow: refs("<symbolOrState>")` pull hint when grep lands on
             // React/module state hooks or exported hooks/functions/components so agents pull `refs` directly!
+            const patternFlowSym = extractFlowSymbolFromPattern(authoredPattern);
             let flowPullTarget: string | undefined;
             for (const g of matchGroups) {
               if (flowPullTarget) break;
@@ -1636,7 +1649,19 @@ export function registerGrepTool(
               for (const m of gMatches) {
                 const lineTxt = typeof m.text === "string" ? m.text : "";
                 const stateM = /\b(?:const|let)\s+\[\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*,\s*set[A-Z][a-zA-Z0-9_$]*\s*\]\s*=\s*use(?:State|QueryState)\b/.exec(lineTxt);
-                if (stateM?.[1]) { flowPullTarget = stateM[1]; break; }
+                if (stateM?.[1]) {
+                  const cand = stateM[1];
+                  const candLower = cand.toLowerCase();
+                  const isGenericState = GENERIC_FLOW_STATE_NAMES.has(candLower);
+                  if (patternFlowSym && candLower !== patternFlowSym.toLowerCase()) {
+                    flowPullTarget = patternFlowSym;
+                    break;
+                  }
+                  if (!isGenericState || authoredPattern.trim() === cand) {
+                    flowPullTarget = cand;
+                    break;
+                  }
+                }
                 const expHookM = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function\s+|const\s+)(use[A-Z][A-Za-z0-9_$]*)\b/.exec(lineTxt);
                 if (expHookM?.[1]) { flowPullTarget = expHookM[1]; break; }
               }
@@ -1781,22 +1806,23 @@ export function registerGrepTool(
           // Concise <=2-line ambient `[Graph]` footer on single-identifier `grep("SymbolName")`
           // surfacing runtime prod callers (highlighting barrel/re-export/value-ref callers literal
           // grep missed!) + interface implementations from warm `graph.sqlite`.
+          const graphPatternSymbol = extractFlowSymbolFromPattern(authoredPattern);
           if (
             route === "matches"
             && !continuation
             && !explicitFilesOnly
             && returned > 0
-            && /^[A-Za-z_][A-Za-z0-9_]{2,}$/.test(authoredPattern)
-            && !CONNECTIONS_STOP_IDENTIFIERS.has(authoredPattern.toLowerCase())
+            && Boolean(graphPatternSymbol)
             && remainingBudget() > 40
           ) {
             try {
+              const graphSym = graphPatternSymbol!;
               const groups = nativeRecords(output.structured.data.groups);
               const matchedRelPaths = new Set<string>();
               const defCandidates: string[] = [];
               const fallbackCandidates: string[] = [];
               const isTestFile = (p: string) => /(?:^|\/)(?:__tests__|tests?|spec)\/|(?:\.|_)(?:test|spec)\.[^.]+$|_test\.go$/i.test(p);
-              const escPat = authoredPattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const escPat = graphSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const defLineRe = new RegExp(
                 `(?:^|[;{\\s])(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:async\\s+)?(?:pub(?:\\([^)]*\\))?\\s+)?(?:`
                 + `(?:function\\s*\\*?|class|interface|type|struct|trait|enum|fn|def|func)\\s+${escPat}\\b`
@@ -1811,7 +1837,7 @@ export function registerGrepTool(
                 if (isTestFile(rel)) continue;
                 const ownerName = typeof (g.owner as any)?.name === "string" ? String((g.owner as any).name) : "";
                 const matchesArr = nativeRecords(g.matches);
-                const hasDefLine = ownerName === authoredPattern
+                const hasDefLine = ownerName === graphSym
                   || matchesArr.some(m => typeof m.text === "string" && defLineRe.test(m.text));
                 if (hasDefLine && !defCandidates.includes(rel)) defCandidates.push(rel);
                 else if (!fallbackCandidates.includes(rel)) fallbackCandidates.push(rel);
@@ -1848,7 +1874,7 @@ export function registerGrepTool(
                 }>({
                   root: sourceRoot,
                   op: "refs",
-                  target: `${probeRel}:${authoredPattern}`,
+                  target: `${probeRel}:${graphSym}`,
                   limit: 15,
                   onePerFile: true,
                   runtimeOnly: true,
@@ -1912,7 +1938,7 @@ export function registerGrepTool(
                   return loc;
                 });
                 const more = runtimeCallers.length > 4 ? ` (+${runtimeCallers.length - 4} more)` : "";
-                graphLines.push(`[Graph] ${authoredPattern} prod callers (${runtimeCallers.length}): ${shown.join(", ")}${more}`);
+                graphLines.push(`[Graph] ${graphSym} prod callers (${runtimeCallers.length}): ${shown.join(", ")}${more}`);
               }
               if (implList.length > 0) {
                 const shownImpls = implList.slice(0, 4).map(imp => {
@@ -1920,7 +1946,7 @@ export function registerGrepTool(
                   return imp.symbol ? `${imp.symbol} (${loc})` : loc;
                 });
                 const moreImpls = implList.length > 4 ? ` (+${implList.length - 4} more)` : "";
-                graphLines.push(`[Graph] ${authoredPattern} implementations (${implList.length}): ${shownImpls.join(", ")}${moreImpls}`);
+                graphLines.push(`[Graph] ${graphSym} implementations (${implList.length}): ${shownImpls.join(", ")}${moreImpls}`);
               }
               // Precision Blast-Radius Hub Cue: strictly on multi-file repos (>20 files) with real non-trivial fan-out
               // exceeding inline matches (`prodCallers >= 3 || siblingImpls >= 2`) — 0 cues on leaf helpers or <=20-file repos.
@@ -1937,7 +1963,7 @@ export function registerGrepTool(
                   if (effectiveProdCallers >= 3) cueParts.push(`${effectiveProdCallers} callers`);
                   if (implList.length >= 2) cueParts.push(`${implList.length} peers`);
                   if (cueParts.length > 0) {
-                    graphLines.push(`[Graph: ${cueParts.join(", ")} -> Flow: refs(${JSON.stringify(`${primaryHubRel}::${authoredPattern}`)})]`);
+                    graphLines.push(`[Graph: ${cueParts.join(", ")} -> Flow: refs(${JSON.stringify(`${primaryHubRel}::${graphSym}`)})]`);
                   }
                 }
               }
@@ -2320,7 +2346,7 @@ export function registerGrepTool(
           const nativeData = nativeStructured?.data ?? {};
           const completeness = nativeStructured?.completeness ?? {};
           const coverage = nativeData?.coverage as Record<string, unknown> | undefined;
-          const binaryOnlySkippedFinal = mode === "matches" && onlyCompiledBinaryArtifactsSkipped(nativeData);
+          const binaryOnlySkippedFinal = mode === "matches" && !explicitFilesOnly && inspectBinaryOnlySkipped(nativeData).onlyBinarySkipped;
           const coverageComplete = (coverage?.complete !== false && completeness.complete !== false) || binaryOnlySkippedFinal;
           const cursor = appliedBucketCursor ?? (typeof nativeData?.cursor === "string" && nativeData.cursor ? nativeData.cursor : undefined);
           const effectiveNativeData = appliedBucketCursor ? { ...nativeData, cursor: appliedBucketCursor } : nativeData;
@@ -3430,12 +3456,64 @@ function stripWebCacheFromMatchesOutput(output: NativeOutput, sourceRoot: string
 }
 
 const COMPILED_BINARY_ARTIFACT_RE = /(?:^|\/)(?:native\/pi-nav\/bin\/|\.runtime\/|bin\/(?:aarch64|x86_64|arm64|darwin|linux|win32)[^/]*\/)|\.(?:node|dylib|so|wasm|dll|exe|o|a|rlib|pyc|pyo|class|jar)$/i;
+const BINARY_IMAGE_OR_ASSET_RE = /\.(?:apng|avif|heic|heif|jxl|png|jpe?g|gif|webp|bmp|ico|tiff?|icns|psd|mp3|mp4|wav|ogg|flac|webm|mov|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|tar|7z|bz2|xz|zst|rar|sqlite3?|db|dmg)$/i;
+const GENERIC_FLOW_STATE_NAMES = new Set([
+  "length", "size", "count", "index", "value", "values", "data", "state", "props",
+  "error", "loading", "open", "text", "name", "item", "items", "list", "result",
+  "key", "id", "mode", "status", "type", "flag", "ready", "active", "visible",
+]);
 
-function onlyCompiledBinaryArtifactsSkipped(nativeData: Record<string, unknown> | undefined): boolean {
-  if (!nativeData) return false;
+function isExpectedBinarySkipPath(pathOrLine: string): boolean {
+  if (COMPILED_BINARY_ARTIFACT_RE.test(pathOrLine)) return true;
+  const segments = pathOrLine
+    .replace(/^Exceptional:\s+/i, "")
+    .replace(/^Target:\s+/i, "")
+    .split(/\s+·\s+/)
+    .flatMap(seg => seg.split(/\s*;\s*/));
+  for (const seg of segments) {
+    const cleaned = seg.split(/:\s*(?:oversized|binary(?:_nul)?|invalid_utf8)\b/i)[0]?.trim() ?? "";
+    if (cleaned && BINARY_IMAGE_OR_ASSET_RE.test(cleaned)) return true;
+  }
+  return BINARY_IMAGE_OR_ASSET_RE.test(pathOrLine);
+}
+
+/**
+ * Extract a single clean code identifier from a literal or regex grep pattern
+ * (e.g. `"\\.getLength\\("` -> `"getLength"`, `"\\bapplyDiscount\\b"` -> `"applyDiscount"`),
+ * returning `undefined` on ambiguous alternations/wildcards or stop identifiers.
+ */
+export function extractFlowSymbolFromPattern(pattern: string): string | undefined {
+  const raw = String(pattern ?? "").trim();
+  if (!raw || raw.length > 120) return undefined;
+  if (/[|[\]{}*+?]/.test(raw.replace(/\\./g, ""))) return undefined;
+  // Strip regex assertions/anchors (`\b`, `\B`, `^`, `$`) before unescaping punctuation (`\.`, `\(`)
+  let cleaned = raw
+    .replace(/\\[bB]/g, "")
+    .replace(/^\^+|\$+$/g, "")
+    .replace(/\\([^A-Za-z0-9_])/g, "$1")
+    .trim();
+  // Strip optional member prefix (`this.`, `self.`, `.`) and call/property suffix (`(`, `()`, `:`, `=`)
+  cleaned = cleaned
+    .replace(/^(?:this|self)\./, "")
+    .replace(/^\.+/, "")
+    .replace(/\(\s*\)?\s*$/, "")
+    .replace(/[:=]\s*$/, "")
+    .trim();
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]{2,}$/.test(cleaned)) return undefined;
+  if (CONNECTIONS_STOP_IDENTIFIERS.has(cleaned.toLowerCase())) return undefined;
+  return cleaned;
+}
+
+function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefined): {
+  onlyBinarySkipped: boolean;
+  binaryAssetSkippedCount: number;
+  totalSkippedCount: number;
+} {
+  const none = { onlyBinarySkipped: false, binaryAssetSkippedCount: 0, totalSkippedCount: 0 };
+  if (!nativeData) return none;
   const coverage = nativeData.coverage as Record<string, unknown> | undefined;
-  if (coverage?.more || nativeData.cursor) return false;
-  if (Number(coverage?.omittedExceptions ?? 0) > 0) return false;
+  if (coverage?.more || nativeData.cursor) return none;
+  if (Number(coverage?.omittedExceptions ?? 0) > 0) return none;
   const exceptional = Array.isArray(nativeData.exceptional) ? nativeData.exceptional : [];
   const targets = Array.isArray(nativeData.targets) ? nativeData.targets : [];
   const reasonItems: Array<{ path: string; reason: string }> = [];
@@ -3448,20 +3526,34 @@ function onlyCompiledBinaryArtifactsSkipped(nativeData: Record<string, unknown> 
     const reasons = Array.isArray((row as any)?.reasons) ? (row as any).reasons.map(String) : [];
     for (const rawReason of reasons) {
       const m = /^(.+?):\s*(oversized|binary(?:_nul)?|invalid_utf8)\b/i.exec(rawReason.trim());
-      if (!m) return false;
+      if (!m) return none;
       reasonItems.push({ path: m[1]!.replace(/\\/g, "/"), reason: m[2]! });
     }
   }
-  if (reasonItems.length === 0) return false;
-  return reasonItems.every(item => COMPILED_BINARY_ARTIFACT_RE.test(item.path));
+  if (reasonItems.length === 0) return none;
+  const allExpectedBinary = reasonItems.every(item =>
+    COMPILED_BINARY_ARTIFACT_RE.test(item.path) || BINARY_IMAGE_OR_ASSET_RE.test(item.path),
+  );
+  if (!allExpectedBinary) return none;
+  const uniqueAll = new Set(reasonItems.map(i => i.path));
+  const uniqueBinaryAssets = new Set(
+    reasonItems.filter(i => !COMPILED_BINARY_ARTIFACT_RE.test(i.path) && BINARY_IMAGE_OR_ASSET_RE.test(i.path)).map(i => i.path),
+  );
+  return {
+    onlyBinarySkipped: true,
+    binaryAssetSkippedCount: uniqueBinaryAssets.size,
+    totalSkippedCount: uniqueAll.size,
+  };
 }
 
 const AST_SCOPE_HEADER_RE = /^(\s*)\[(\d+)\.\.(\d+)\]:\s*(function|class|interface|type|enum|const|let|var|variable|method)\s+(.+)$/;
 
-function condenseMatchesWireText(text: string, sourceRoot: string, fileMeta: Map<string, GrepFileMeta>, isExhaustive = true): string {
+function condenseMatchesWireText(text: string, sourceRoot: string, fileMeta: Map<string, GrepFileMeta>, isExhaustive = true, binaryAssetSkippedCount = 0): string {
   const lines = text.split("\n");
   const out: string[] = [];
-  const scopeTag = isExhaustive ? "[EXHAUSTIVE]" : "[PARTIAL]";
+  const scopeTag = isExhaustive
+    ? (binaryAssetSkippedCount > 0 ? `[EXHAUSTIVE over text files · ${binaryAssetSkippedCount} binary skipped]` : "[EXHAUSTIVE]")
+    : "[PARTIAL]";
   let activeMeta: GrepFileMeta | undefined;
   for (const line of lines) {
     if (/^Resolved:\s/.test(line)) {

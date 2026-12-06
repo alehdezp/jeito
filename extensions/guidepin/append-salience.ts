@@ -8,6 +8,8 @@ export const INVERT_ENTRY_TYPE = "harness-2-strike-invert";
 export const DUPLICATE_SPIN_ENTRY_TYPE = "harness-duplicate-spin";
 export const STRATEGIC_IGNITION_ENTRY_TYPE = "harness-strategic-ignition";
 export const STRATEGIC_IGNITION_MARKER = "[Zoom-Out Check]";
+export const ALIGNMENT_CHECK_ENTRY_TYPE = "harness-alignment-check";
+export const ALIGNMENT_CHECK_MARKER = "[Alignment Check]";
 export const TOKEN_INTERVAL = 120_000;
 export const START_OFFSET = 120_000;
 export const MAX_REMINDER_TOKENS = 1200;
@@ -28,6 +30,11 @@ export const STRATEGIC_IGNITION_REMINDER = [
   "[Zoom-Out Check] Goal is sacred; the initial sketch is Hypothesis #0, not a ceiling.",
   "Don't default to safe textbook consensus or passive pros/cons tables — preserve what works, challenge real flaws from concrete mechanics, and test a genuinely simpler, stronger path before committing.",
   "Lead with your clearest recommendation and why; put quality and maintainability first.",
+].join("\n");
+
+export const ALIGNMENT_CHECK_REMINDER = [
+  "[Alignment Check] Repeated user pushback on approach or understanding — stop launching busywork and skip agreement filler ('You're right', 'Got it', mirror-parroting).",
+  "Directly state: (a) what is still unclear in your head + one sharp question with a default, (b) the exact active plan/decision changing right now, or (c) your independent counter-thesis with evidence.",
 ].join("\n");
 
 const NARROW_MECHANICAL_PROMPT_RE =
@@ -64,6 +71,65 @@ export function detectStrategicIgnition(prompt: string): StrategicIgnitionMatch 
   return {
     kind: hasStrategic ? "strategic_design" : "direction_pushback",
     cue: STRATEGIC_IGNITION_REMINDER,
+  };
+}
+
+const EXPLICIT_FILE_EDIT_PATH_RE = /\b[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|md|json|yaml|yml|css|html|sql)\b/i;
+const EXPLICIT_FILE_EDIT_VERB_RE = /\b(?:edit|fix|update|change|patch|write|rename|delete|remove|add|refactor|implement)\b/i;
+
+const ALIGNMENT_CHALLENGE_PROMPT_RE =
+  /\b(?:you(?:'re|\s+are)\s+(?:still\s+)?(?:missing|not\s+(?:getting|listening|understanding|answering)|parroting|agreeing|repeating|guessing|assuming|doing\s+busywork|off\s+track)|you\s+(?:keep|still\s+don't|didn't|missed|dodged|ignored)\b|not\s+what\s+i\s+(?:meant|asked|want|said)|that(?:'s|\s+is)\s+not\s+(?:what|the\s+point|it|right)|stop\s+(?:agreeing|parroting|saying\s+you'?re\s+right|launching|doing\s+busywork|spinning|guessing|repeating)|don't\s+just\s+(?:agree|parrot|repeat|nod|echo)|wrong\s+(?:approach|framing|direction|problem|assumption|posture|premise)|why\s+are\s+you\s+(?:still\s+)?(?:doing|running|launching|editing|ignoring|agreeing)|miss(?:es|ing)\s+the\s+(?:point|forest|goal|actual)|step\s+back|slow\s+down|out\s+of\s+phase|performative\s+agreement|sycophant|mirror[-\s]?parrot)\b/i;
+
+export interface AlignmentFrictionMatch {
+  consecutiveChallenges: number;
+  cue: string;
+}
+
+export interface AlignmentFrictionTracker {
+  observeUserTurn(prompt: string): AlignmentFrictionMatch | undefined;
+  reset(): void;
+  getStreak(): number;
+}
+
+export function isAlignmentCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.JEITO_ALIGNMENT_CHECK !== "0";
+}
+
+export function isAlignmentChallengePrompt(prompt: string): boolean {
+  const text = String(prompt ?? "").trim();
+  if (text.length < 10 || text.includes(ALIGNMENT_CHECK_MARKER)) return false;
+  if (NARROW_MECHANICAL_PROMPT_RE.test(text)) return false;
+  if (EXPLICIT_FILE_EDIT_PATH_RE.test(text) && EXPLICIT_FILE_EDIT_VERB_RE.test(text)) return false;
+  return ALIGNMENT_CHALLENGE_PROMPT_RE.test(text);
+}
+
+/**
+ * Detect >=2 consecutive user messages challenging the agent's approach, understanding,
+ * or posture without requesting a specific file edit, and emit a crisp 2-line `[Alignment Check]`.
+ */
+export function createAlignmentFrictionTracker(): AlignmentFrictionTracker {
+  let consecutiveChallenges = 0;
+  return {
+    observeUserTurn(prompt: string): AlignmentFrictionMatch | undefined {
+      if (isAlignmentChallengePrompt(prompt)) {
+        consecutiveChallenges += 1;
+        if (consecutiveChallenges >= 2) {
+          return {
+            consecutiveChallenges,
+            cue: ALIGNMENT_CHECK_REMINDER,
+          };
+        }
+        return undefined;
+      }
+      consecutiveChallenges = 0;
+      return undefined;
+    },
+    reset(): void {
+      consecutiveChallenges = 0;
+    },
+    getStreak(): number {
+      return consecutiveChallenges;
+    },
   };
 }
 

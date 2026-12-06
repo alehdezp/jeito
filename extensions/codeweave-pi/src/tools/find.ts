@@ -344,7 +344,7 @@ export function registerFindTool(
                 const dirKey = existsSync(absP) ? absP : resolved.scope;
                 if (touchedDirs.has(dirKey)) continue;
                 touchedDirs.add(dirKey);
-                const primed = primeSubfolderConventions({ sessionId: sid, cwd: effectiveCwd, targetPath: absP, projectRoot: root });
+                const primed = await primeSubfolderConventions({ sessionId: sid, cwd: effectiveCwd, targetPath: absP, projectRoot: root, signal });
                 if (primed?.text) blocks.push(primed.text);
                 if (blocks.length >= 2) break;
               }

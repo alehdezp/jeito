@@ -103,10 +103,11 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       if (result.details.files.some(file => file.effect === "landed")) {
         const writeSessionId = resolveSeenSessionId(ctx);
         try {
-          const primed = primeSubfolderConventions({
+          const primed = await primeSubfolderConventions({
             sessionId: writeSessionId,
             cwd: effectiveCwd,
             targetPath: resolve(effectiveCwd, params.path),
+            signal,
           });
           if (primed) {
             result.text = `${result.text}\n\n${primed.text}`;

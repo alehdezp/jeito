@@ -1619,11 +1619,12 @@ export function registerReadTool(
             }
           } catch {}
           try {
-            const primed = primeSubfolderConventions({
+            const primed = await primeSubfolderConventions({
               sessionId: seenSessionId,
               cwd: effectiveCwd,
               targetPath: result.canonicalPath,
               projectRoot,
+              signal,
             });
             if (primed) {
               const candidate = `${text}\n\n${primed.text}`;
@@ -1924,11 +1925,12 @@ export function registerReadTool(
           const primedBlocks: string[] = [];
           for (const f of result.files) {
             if (f.status !== "shown" || !f.canonicalPath) continue;
-            const primed = primeSubfolderConventions({
+            const primed = await primeSubfolderConventions({
               sessionId: seenSessionId,
               cwd: effectiveCwd,
               targetPath: f.canonicalPath,
               projectRoot: batchRoot,
+              signal,
             });
             if (primed) {
               primedBlocks.push(primed.text);
@@ -2361,10 +2363,15 @@ const BATCH_STATE_CODE_EXTS = new Set([
 
 const IGNORED_STATE_NAMES = new Set([
   "length", "size", "name", "type", "value", "values", "keys", "entries", "items",
-  "data", "props", "children", "className", "style", "constructor", "prototype",
-  "toString", "valueOf", "push", "pop", "map", "filter", "forEach", "slice", "join",
+  "data", "state", "props", "context", "refs", "children", "className", "style", "constructor", "prototype",
+  "toString", "valueOf", "push", "pop", "map", "filter", "forEach", "slice", "join", "emit", "setState", "forceUpdate", "render",
+  "mounted", "unmounted", "disposed", "destroyed",
   "logger", "log", "debug", "info", "warn", "error", "config", "options", "client",
   "assertEqual", "assertTrue", "assertFalse", "assertRaises", "assertIn", "assertIsNone",
+]);
+
+const GENERIC_BASE_CLASSES = new Set([
+  "component", "purecomponent", "eventemitter", "typedeventemitter", "error", "object",
 ]);
 
 export function buildBatchSharedStateHeader(
@@ -2378,6 +2385,7 @@ export function buildBatchSharedStateHeader(
 
   interface StateSite { file: string; line: number }
   interface StateEntry {
+    key: string;
     label: string;
     baseNorm: string;
     rawIdent: string;
@@ -2390,6 +2398,7 @@ export function buildBatchSharedStateHeader(
     let entry = byKey.get(key);
     if (!entry) {
       entry = {
+        key,
         label,
         baseNorm: rawIdent.replace(/^_+/, "").toLowerCase(),
         rawIdent,
@@ -2408,7 +2417,15 @@ export function buildBatchSharedStateHeader(
     }
   };
 
-  const loaded: Array<{ fileLabel: string; lines: string[]; ext: string }> = [];
+  const loaded: Array<{
+    fileLabel: string;
+    stemLower: string;
+    lines: string[];
+    ext: string;
+    importedStems: Set<string>;
+    declaredClasses: Set<string>;
+    extendedBases: Set<string>;
+  }> = [];
   const moduleMutables = new Map<string, { fileLabel: string; line: number }>();
   for (const f of codeFiles.slice(0, 12)) {
     let raw = f.rawText;
@@ -2424,7 +2441,23 @@ export function buildBatchSharedStateHeader(
     const fileLabel = basename(f.path ?? f.canonicalPath!);
     const lines = raw.split(/\r?\n/);
     const ext = extname(f.canonicalPath!).toLowerCase();
-    loaded.push({ fileLabel, lines, ext });
+    const stemLower = fileLabel.replace(/\.[^.]+$/, "").toLowerCase();
+    const importedStems = new Set<string>();
+    const declaredClasses = new Set<string>();
+    const extendedBases = new Set<string>();
+    for (const ln of lines) {
+      const impM = /\b(?:from|require\s*\()\s*['"]([^'"]+)['"]/.exec(ln);
+      if (impM?.[1]) {
+        const specBase = basename(impM[1]).replace(/\.[^.]+$/, "").toLowerCase();
+        if (specBase) importedStems.add(specBase);
+      }
+      const clsM = /\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+extends\s+(?:[A-Za-z_$][A-Za-z0-9_$]*\.)*([A-Za-z_$][A-Za-z0-9_$]*))?/.exec(ln);
+      if (clsM?.[1]) declaredClasses.add(clsM[1].toLowerCase());
+      if (clsM?.[2] && !GENERIC_BASE_CLASSES.has(clsM[2].toLowerCase())) {
+        extendedBases.add(clsM[2].toLowerCase());
+      }
+    }
+    loaded.push({ fileLabel, stemLower, lines, ext, importedStems, declaredClasses, extendedBases });
     for (let i = 0; i < lines.length; i++) {
       const ln = lines[i]!;
       const modLet = /^(?:export\s+)?let\s+([A-Za-z_$][A-Za-z0-9_$]{3,})\b/.exec(ln);
@@ -2455,7 +2488,7 @@ export function buildBatchSharedStateHeader(
       const lineNum = i + 1;
 
       // 1. Python `self.<attr>` and JS/TS `this.<prop>`
-      const memberRe = /\b(self|this)\.([A-Za-z_$][A-Za-z0-9_$]{2,})(?!\s*\()/g;
+      const memberRe = /\b(self|this)\.([A-Za-z_$][A-Za-z0-9_$]{2,})\b(?!\s*\()/g;
       let m: RegExpExecArray | null;
       while ((m = memberRe.exec(ln)) !== null) {
         const owner = m[1]!;
@@ -2537,8 +2570,31 @@ export function buildBatchSharedStateHeader(
     }
   }
 
+  const loadedByLabel = new Map(loaded.map(l => [l.fileLabel, l]));
+  const hasCrossClassRelation = (fileLabels: Set<string>): boolean => {
+    const arr = [...fileLabels].map(l => loadedByLabel.get(l)).filter((x): x is NonNullable<typeof x> => Boolean(x));
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        const a = arr[i]!;
+        const b = arr[j]!;
+        if (a.importedStems.has(b.stemLower) || b.importedStems.has(a.stemLower)) return true;
+        for (const base of a.extendedBases) {
+          if (b.extendedBases.has(base) || b.declaredClasses.has(base)) return true;
+        }
+        for (const base of b.extendedBases) {
+          if (a.declaredClasses.has(base)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const shared = [...byKey.values()]
-    .filter(e => e.files.size >= 2 && (e.writers.length > 0 || e.readers.length > 0))
+    .filter(e => {
+      if (e.files.size < 2 || (e.writers.length === 0 && e.readers.length === 0)) return false;
+      if (e.key.startsWith("member:this.")) return hasCrossClassRelation(e.files);
+      return true;
+    })
     .sort((a, b) => {
       const aBoth = a.writers.length > 0 && a.readers.length > 0 ? 1 : 0;
       const bBoth = b.writers.length > 0 && b.readers.length > 0 ? 1 : 0;

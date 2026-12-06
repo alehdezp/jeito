@@ -45,11 +45,12 @@ const DEFAULT_SKIP_DIR_NAMES = new Set([
 const DEFAULT_SKIP_DIR_PATHS = [...VALUE_EXCLUDE_PATHS];
 const DEFAULT_SKIP_FILE_PATHS = [...VALUE_EXCLUDE_FILE_PATHS];
 
-export const IMAGE_EXTENSIONS = new Set([".gif", ".ico", ".jpeg", ".jpg", ".png", ".webp", ".bmp", ".avif", ".heic"]);
+export const IMAGE_EXTENSIONS = new Set([".apng", ".avif", ".bmp", ".gif", ".heic", ".ico", ".jpeg", ".jpg", ".jxl", ".png", ".webp"]);
 
 const BINARY_OR_HEAVY_EXTENSIONS = new Set([
   ".7z",
   ".a",
+  ".apng",
   ".avi",
   ".avif",
   ".bin",
@@ -71,6 +72,7 @@ const BINARY_OR_HEAVY_EXTENSIONS = new Set([
   ".jar",
   ".jpeg",
   ".jpg",
+  ".jxl",
   ".mov",
   ".mp3",
   ".mp4",

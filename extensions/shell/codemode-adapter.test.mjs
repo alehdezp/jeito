@@ -648,10 +648,11 @@ test("Stage 8F / V5: QuickJS defaults to 64,000 internal / 10,500 (42KB) Evidenc
     const cells = new Map();
     const session = cellSession(cells);
     const adapter = createCodemodeAdapter(realNative, session);
+    const sess8f = `test-session-8f-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const realCtx = {
       ...adapterCtx(),
       tools: [],
-      sessionManager: { getBranch: () => [] },
+      sessionManager: { getBranch: () => [], getSessionId: () => sess8f },
       modelRegistry: { getModelsOfType: () => [], getAvailableOfType: async () => [], getModelOfType: () => undefined },
     };
 
@@ -843,10 +844,11 @@ test("V5 Lane 1: raw literals execute 1:1 in real QuickJS, node (transpiled + TS
     const realNative = captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
     const qCells = new Map();
     const qAdapter = createCodemodeAdapter(realNative, cellSession(qCells));
+    const sessLane1 = `test-session-lane1-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const realCtx = {
       ...adapterCtx(),
       tools: [],
-      sessionManager: { getBranch: () => [] },
+      sessionManager: { getBranch: () => [], getSessionId: () => sessLane1 },
       modelRegistry: { getModelsOfType: () => [], getAvailableOfType: async () => [], getModelOfType: () => undefined },
     };
     const rawAndBoom = [
@@ -1358,6 +1360,7 @@ test("V5 Iteration 8B: __jeito_emit forwards images via image(), promotes ReadRe
   const realNative = captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
   const qCells = new Map();
   const qAdapter = createCodemodeAdapter(realNative, cellSession(qCells));
+  const sess8b = `test-session-8b-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const makeCtx = () => ({
     ...adapterCtx(),
     tools: mockTools,
@@ -1366,7 +1369,7 @@ test("V5 Iteration 8B: __jeito_emit forwards images via image(), promotes ReadRe
       const res = await tool.execute("sub", args);
       return { toolCall: { id: "sub", name, arguments: args }, result: res, isError: false };
     },
-    sessionManager: { getBranch: () => [] },
+    sessionManager: { getBranch: () => [], getSessionId: () => sess8b },
     modelRegistry: { getModelsOfType: () => [], getAvailableOfType: async () => [], getModelOfType: () => undefined },
   });
 

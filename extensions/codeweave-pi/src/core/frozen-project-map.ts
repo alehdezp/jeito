@@ -4,9 +4,9 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, join, relative, resolve } from "node:path";
 import { resolveGitDirFast, resolveProjectProfile, type ProjectProfile } from "./project-profile.ts";
 import { canonicalProjectPath, detectProjectRoot, isUnsafePreparationRoot, PACKAGE_ROOT_MARKERS } from "./project-root.ts";
 import { resolvePackageTestRunner } from "./world-engine.ts";
@@ -706,6 +706,35 @@ function detectPackageManagerFast(root: string): string {
   return "none";
 }
 
+const JS_PACKAGE_MANAGERS = new Set(["yarn", "pnpm", "bun", "npm"]);
+const CHECKABLE_PACKAGE_MANAGERS = new Set(["yarn", "pnpm", "bun", "npm", "uv", "poetry", "cargo", "go"]);
+
+/** Pure-FS (<0.5ms) PATH lookup checking whether a package-manager binary is executable on PATH. */
+export function isBinaryOnPathFast(binaryName: string, envPath: string | undefined = process.env.PATH): boolean {
+  if (!binaryName || !envPath) return false;
+  const dirs = envPath.split(delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? ["", ".cmd", ".exe", ".bat"] : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${binaryName}${ext}`);
+      try {
+        accessSync(candidate, fsConstants.X_OK);
+        return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+
+function formatPackageManagerPulseDisplay(pm: string, envPath?: string): string {
+  if (!CHECKABLE_PACKAGE_MANAGERS.has(pm)) return pm;
+  if (isBinaryOnPathFast(pm, envPath)) return pm;
+  if (JS_PACKAGE_MANAGERS.has(pm)) {
+    return `${pm} (not on PATH -> use ./node_modules/.bin/<runner> or npx)`;
+  }
+  return `${pm} (not on PATH)`;
+}
+
 function detectPythonEnvFast(root: string): string {
   if (existsSync(join(root, ".venv", "bin", "python")) || existsSync(join(root, ".venv", "bin", "python3"))) return ".venv";
   if (existsSync(join(root, "venv", "bin", "python")) || existsSync(join(root, "venv", "bin", "python3"))) return "venv";
@@ -840,7 +869,7 @@ function computeSmallRepoScaleFast(root: string): string | undefined {
 /** Build a compact <=2-line neutral factual `[Repo Pulse]` header (`<15ms` pure FS). */
 export function buildRepoPulseCard(
   cwd: string,
-  options: { scopeDir?: string; homeDir?: string; skipGitDirty?: boolean } = {},
+  options: { scopeDir?: string; homeDir?: string; skipGitDirty?: boolean; envPath?: string } = {},
 ): RepoPulseInfo | undefined {
   if (!cwd || !existsSync(cwd)) return undefined;
   const homeDir = options.homeDir ?? homedir();
@@ -857,6 +886,7 @@ export function buildRepoPulseCard(
   const branch = gitInfo ? gitInfo.branch : "no-git";
   const branchPart = gitInfo && dirtyCount !== undefined ? `${branch} (${dirtyCount} dirty)` : branch;
   const pm = detectPackageManagerFast(root);
+  const pmDisplay = formatPackageManagerPulseDisplay(pm, options.envPath);
   const testScript = compactTestScriptDisplay(root, scopeDir);
   const py = detectPythonEnvFast(root);
   const hasRootAgentsMd = existsSync(join(root, "AGENTS.md")) || existsSync(join(root, "AGENTS.override.md"));
@@ -876,7 +906,7 @@ export function buildRepoPulseCard(
     `Repo Pulse`,
     branchPart,
     ...(smallRepoScale ? [smallRepoScale] : []),
-    pm,
+    pmDisplay,
     `test: ${JSON.stringify(testScript)}`,
     `py: ${py}`,
     `AGENTS.md: ${agentsMdDisplay}`,

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  ALIGNMENT_CHECK_ENTRY_TYPE,
+  ALIGNMENT_CHECK_REMINDER,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
   INPUT_REMINDER,
@@ -19,11 +21,13 @@ import {
   activeEntryStart,
   buildReminderCapsule,
   collectSessionMetrics,
+  createAlignmentFrictionTracker,
   createDuplicateSpinTracker,
   createTwoStrikeTracker,
   detectStrategicIgnition,
   estimateStringTokens,
   extractEditedPaths,
+  isAlignmentChallengePrompt,
   isBashFailure,
   isTestFilePath,
   latestRefreshBucket,
@@ -191,6 +195,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     PLAYBOOK_SURFACED_ENTRY_TYPE,
     STRATEGY_CUSTOM_TYPE,
     STRATEGIC_IGNITION_ENTRY_TYPE,
+    ALIGNMENT_CHECK_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
@@ -1374,4 +1379,40 @@ test("Step 0A: failing lsp_validate with isError:false and status:warning+errors
     isError: false,
   });
   assert.ok(second, "2nd failing lsp_validate with warning+errors>0 must fire 2-strike invert");
+});
+
+test("v87 seal: Repeat-Correction / Alignment Friction fires crisp 2-line [Alignment Check] on >=2 consecutive posture/approach challenges and resets on explicit file edits or aligned turns", async () => {
+  assert.equal(partnerMarkerLabel(ALIGNMENT_CHECK_ENTRY_TYPE), "⟡ Alignment check");
+  assert.equal(ALIGNMENT_CHECK_REMINDER.split("\n").length, 2, "[Alignment Check] must be a crisp 2-line anchor");
+  assert.match(ALIGNMENT_CHECK_REMINDER, /\[Alignment Check\]/);
+  assert.match(ALIGNMENT_CHECK_REMINDER, /stop launching busywork/i);
+
+  // Unit tracker: 1 challenge stays silent; 2nd consecutive challenge fires; file-edit request or normal turn resets
+  const tr = createAlignmentFrictionTracker();
+  assert.equal(isAlignmentChallengePrompt("You're still missing the point of what I asked"), true);
+  assert.equal(isAlignmentChallengePrompt("Edit src/foo.ts to fix the wrong approach in handler"), false);
+  assert.equal(tr.observeUserTurn("You're still missing the point of what I asked"), undefined);
+  assert.equal(tr.getStreak(), 1);
+  const hit = tr.observeUserTurn("Stop agreeing with me and parroting what I said — why are you doing busywork?");
+  assert.ok(hit, "2nd consecutive challenge must fire [Alignment Check]");
+  assert.equal(hit.consecutiveChallenges, 2);
+  assert.equal(hit.cue, ALIGNMENT_CHECK_REMINDER);
+
+  // Explicit file edit resets streak cleanly
+  assert.equal(tr.observeUserTurn("Update src/auth.ts to clamp timeout to 30s"), undefined);
+  assert.equal(tr.getStreak(), 0);
+  assert.equal(tr.observeUserTurn("That's not what I meant at all"), undefined);
+  assert.equal(tr.getStreak(), 1);
+
+  // Full guidepin runtime integration via before_agent_start
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, appended, ctx } = setupHarness(10_000);
+    const before = handlers.get("before_agent_start")!;
+    const r1 = await before({ prompt: "That's not what I asked — you missed the actual framing" }, ctx);
+    assert.equal(r1, undefined, "single challenge must not emit [Alignment Check]");
+    const r2 = await before({ prompt: "Stop saying you're right and launching busywork, step back" }, ctx);
+    assert.ok(r2?.message?.content?.includes("[Alignment Check]"), `expected [Alignment Check], got: ${JSON.stringify(r2)}`);
+    assert.equal(r2.message.customType, ALIGNMENT_CHECK_ENTRY_TYPE);
+    assert.ok(appended.some(e => e.customType === ALIGNMENT_CHECK_ENTRY_TYPE));
+  });
 });

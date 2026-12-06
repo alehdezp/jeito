@@ -8,7 +8,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { detectProjectRoot } from "./project-root.ts";
-import { projectNavigationGraphDbPath } from "./navigation-config.ts";
+import { graphQueryWithPiNav } from "./pi-nav-native.ts";
 import { isSecretWorkspacePath } from "./redaction.ts";
 import { snapshots } from "./snapshot-store.ts";
 import { getSessionSeenLedger } from "./session-seen-ledger.ts";
@@ -81,26 +81,45 @@ function getSessionHubDirSet(sessionId: string): Set<string> {
   return set;
 }
 
-function queryLocalSubfolderHighFanInHubs(dirAbs: string, canonRoot: string): Array<{ path: string; fanIn: number }> {
+async function queryLocalSubfolderHighFanInHubs(
+  dirAbs: string,
+  canonRoot: string,
+  signal?: AbortSignal,
+): Promise<Array<{ path: string; fanIn: number }>> {
   try {
-    const dbPath = projectNavigationGraphDbPath(canonRoot);
-    if (!dbPath || !existsSync(dbPath)) return [];
-    const sqliteMod = (process as unknown as { getBuiltinModule?: (id: string) => any }).getBuiltinModule?.("node:sqlite");
-    if (!sqliteMod?.DatabaseSync) return [];
     const relDir = relative(canonRoot, dirAbs).replace(/\\/g, "/").replace(/\/+$/, "");
     if (!relDir || relDir.startsWith("..")) return [];
-    const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const stmt = db.prepare(
-        `SELECT target_file, COUNT(DISTINCT source_file) AS fan_in FROM edges WHERE target_file LIKE ? AND source_file != target_file GROUP BY target_file HAVING fan_in > ? ORDER BY fan_in DESC LIMIT 4`,
-      );
-      const rows = stmt.all(`${relDir}/%`, LOCAL_HUB_FAN_IN_THRESHOLD) as Array<{ target_file: string; fan_in: number }>;
-      return rows
-        .filter(r => typeof r.target_file === "string" && typeof r.fan_in === "number" && r.fan_in > LOCAL_HUB_FAN_IN_THRESHOLD)
-        .map(r => ({ path: r.target_file, fanIn: r.fan_in }));
-    } finally {
-      db.close();
+    const res = await graphQueryWithPiNav<{
+      found?: boolean;
+      hubs?: Array<{ path?: string; internalIn?: number; externalIn?: number }>;
+      entrypoints?: Array<{ path?: string; internalImporters?: number; externalImporters?: number }>;
+    }>({
+      root: canonRoot,
+      op: "dir_topology",
+      target: relDir,
+      limit: 8,
+      timeoutMs: 250,
+      signal,
+    });
+    if (!res?.ready || !res.found) return [];
+    const fanInByPath = new Map<string, number>();
+    const record = (rawPath: unknown, fanIn: number) => {
+      if (typeof rawPath !== "string" || !rawPath.startsWith(`${relDir}/`)) return;
+      if (fanIn > LOCAL_HUB_FAN_IN_THRESHOLD) {
+        const prev = fanInByPath.get(rawPath) ?? 0;
+        if (fanIn > prev) fanInByPath.set(rawPath, fanIn);
+      }
+    };
+    for (const h of res.hubs ?? []) {
+      record(h.path, Number(h.internalIn ?? 0) + Number(h.externalIn ?? 0));
     }
+    for (const e of res.entrypoints ?? []) {
+      record(e.path, Number(e.internalImporters ?? 0) + Number(e.externalImporters ?? 0));
+    }
+    return [...fanInByPath.entries()]
+      .map(([path, fanIn]) => ({ path, fanIn }))
+      .sort((a, b) => b.fanIn - a.fanIn || a.path.localeCompare(b.path))
+      .slice(0, 4);
   } catch {
     return [];
   }
@@ -160,13 +179,14 @@ function isBinaryBuffer(buf: Buffer): boolean {
  * `dirname(realpath(targetPath))` and `projectRoot` (excluding `projectRoot`).
  * Seeds each primed doc into `SnapshotStore` and returns formatted `<=45L` blocks.
  */
-export function primeSubfolderConventions(params: {
+export async function primeSubfolderConventions(params: {
   sessionId: string;
   cwd: string;
   targetPath: string;
   projectRoot?: string;
   maxLines?: number;
-}): SubfolderConventionPrimeResult | undefined {
+  signal?: AbortSignal;
+}): Promise<SubfolderConventionPrimeResult | undefined> {
   const { sessionId, cwd, targetPath } = params;
   if (!targetPath || isSecretWorkspacePath(targetPath)) return undefined;
 
@@ -244,7 +264,7 @@ export function primeSubfolderConventions(params: {
   }
 
   const hubDirSet = getSessionHubDirSet(sessionId);
-  const localHubs = !hubDirSet.has(startDir) ? queryLocalSubfolderHighFanInHubs(startDir, canonRoot) : [];
+  const localHubs = !hubDirSet.has(startDir) ? await queryLocalSubfolderHighFanInHubs(startDir, canonRoot, params.signal) : [];
   const localHubWarningLine = localHubs.length > 0
     ? `⚠ Local hub fan-in (>${LOCAL_HUB_FAN_IN_THRESHOLD} importers): ${localHubs.map(h => `${h.path} (${h.fanIn})`).join(", ")}`
     : undefined;

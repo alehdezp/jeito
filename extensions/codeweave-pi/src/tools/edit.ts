@@ -662,10 +662,11 @@ export function registerEditTool(
           for (const file of landedFiles) {
             const relOrPath = file.destination ?? file.path;
             if (!relOrPath || file.operation === "delete") continue;
-            const primed = primeSubfolderConventions({
+            const primed = await primeSubfolderConventions({
               sessionId,
               cwd: appliedCwd,
               targetPath: resolve(appliedCwd, relOrPath),
+              signal,
             });
             if (primed) {
               replyText = `${replyText}\n\n${primed.text}`;

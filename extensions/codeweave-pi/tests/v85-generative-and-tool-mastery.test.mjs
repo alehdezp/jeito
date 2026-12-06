@@ -350,7 +350,7 @@ test("5. JIT subfolder convention auto-prime seeds SnapshotStore and attaches <=
     // 5d. Also works via primeSubfolderConventions directly on write/edit in a fresh session
     const sess2 = "v85-subconv-sess-2";
     resetSubfolderConventionState(sess2);
-    const primedDirect = primeSubfolderConventions({ sessionId: sess2, cwd: repo, targetPath: targetFile, projectRoot: repo });
+    const primedDirect = await primeSubfolderConventions({ sessionId: sess2, cwd: repo, targetPath: targetFile, projectRoot: repo });
     assert.ok(primedDirect && primedDirect.hits.length === 2);
   } finally {
     rmSync(repo, { recursive: true, force: true });
