@@ -16,14 +16,22 @@ import {
   structuredKindFromUrl,
   type StructuredKind,
 } from "../fetch-handlers/structured.ts";
-import { cacheRoot } from "../fetch-cache.ts";
-import { bodyMetrics, isRawTextUrl, parseLlmOutput, runWebclaw, verticalForUrl } from "../webclaw-spawn.ts";
+import { parseHTML } from "linkedom";
+import TurndownService from "turndown";
+import { cacheRoot, MAX_HTML_SIDECAR_BYTES } from "../fetch-cache.ts";
+import { bodyMetrics, isRawTextUrl, isWebclawSpawnMocked, parseLlmOutput, runWebclaw, verticalForUrl } from "../webclaw-spawn.ts";
 import { clearJsNeed, hasJsNeed, jsNeedsRule, recordJsNeed } from "../js-needs.ts";
 import { assertAllowedDestination, fetchWithDestinationPolicy, type DestinationFetch, type DestinationPolicy } from "../destination-policy.ts";
 
 export interface WebclawAdapterOptions { timeoutMs?: number; responseBytes?: number; destinationPolicy?: DestinationPolicy; fetchImpl?: DestinationFetch }
 
 const DEFAULT_RESPONSE_BYTES = 50 * 1024 * 1024;
+const HTML_SIDECAR_TIMEOUT_MS = 8_000;
+const HTML_SIDECAR_POST_WEBCLAW_GRACE_MS = 1_500;
+
+type DirectProbeOutcome =
+  | { kind: "content"; value: FetchedContent }
+  | { kind: "html"; rawHtml: string };
 
 export function createWebclawAdapter(options: WebclawAdapterOptions = {}): Adapter {
   const timeoutMs = options.timeoutMs ?? 30_000;
@@ -65,13 +73,16 @@ async function fetchOne(url: string, ctx: OpContext, options: WebclawAdapterOpti
   if (parseYouTubeUrl(url)) return extractYouTube(url, { timeoutMs: ctx.timeoutMs, signal: ctx.signal });
   if (isPDF(url)) return fetchPdf(url, ctx, options);
   const structuredEndpoint = isStructuredEndpointUrl(url);
+  let capturedRawHtml: string | undefined;
   if (structuredEndpoint.candidate) {
     const structuredResult = await fetchStructuredData(url, ctx, options, policy, structuredEndpoint);
-    if (structuredResult) return structuredResult;
+    if (structuredResult?.kind === "content") return structuredResult.value;
+    if (structuredResult?.kind === "html") capturedRawHtml = structuredResult.rawHtml;
   }
   if (isRawTextUrl(url)) {
     const rawResult = await fetchRawText(url, ctx, options, policy);
-    if (rawResult) return rawResult;
+    if (rawResult?.kind === "content") return rawResult.value;
+    if (rawResult?.kind === "html") capturedRawHtml ??= rawResult.rawHtml;
   }
   const vertical = verticalForUrl(url);
   if (vertical) {
@@ -82,33 +93,63 @@ async function fetchOne(url: string, ctx: OpContext, options: WebclawAdapterOpti
     // Vertical failure falls through to the generic lane — one attempt total, no double cost.
   }
 
-  const result = await runWebclaw([url, "-f", "llm", "-t", String(Math.max(1, Math.ceil(ctx.timeoutMs / 1000)))], { timeoutMs: ctx.timeoutMs, signal: ctx.signal, destination: { url, policy } });
+  const shouldFetchHtmlSidecar = !capturedRawHtml && (options.fetchImpl !== undefined || !isWebclawSpawnMocked());
+  const sidecarController = shouldFetchHtmlSidecar ? new AbortController() : undefined;
+  const sidecarPromise = sidecarController
+    ? fetchRawHtmlSidecar(url, ctx, options, policy, sidecarController.signal)
+    : undefined;
+
+  let result;
+  try {
+    result = await runWebclaw([url, "-f", "llm", "-t", String(Math.max(1, Math.ceil(ctx.timeoutMs / 1000)))], { timeoutMs: ctx.timeoutMs, signal: ctx.signal, destination: { url, policy } });
+  } catch (error) {
+    sidecarController?.abort();
+    void sidecarPromise?.catch(() => undefined);
+    throw error;
+  }
   if (!result.ok) {
+    sidecarController?.abort();
+    void sidecarPromise?.catch(() => undefined);
     if (ctx.signal?.aborted) throw new ProviderError("aborted", "Fetch aborted by the caller");
     const failure = mapSpawnFailure(result);
     if (failure.failureClass === "unavailable") recordJsNeed(url, { chars: 0, tokens: 0, headings: 0, links: 0, fences: 0, tables: 0, textChars: 0 }, root);
     throw failure;
   }
   const { header, body } = parseLlmOutput(result.stdout);
-  const effectiveUrl = header.url
-    ? (await assertAllowedDestination(header.url, policy, undefined, { isRedirectFromPublic: !destination.privateAllowed })).url.href
-    : url;
+  let effectiveUrl: string;
+  try {
+    effectiveUrl = header.url
+      ? (await assertAllowedDestination(header.url, policy, undefined, { isRedirectFromPublic: !destination.privateAllowed })).url.href
+      : url;
+  } catch (error) {
+    sidecarController?.abort();
+    void sidecarPromise?.catch(() => undefined);
+    throw error;
+  }
   const metrics = bodyMetrics(body);
   if (metrics.textChars === 0) {
+    sidecarController?.abort();
+    void sidecarPromise?.catch(() => undefined);
     recordJsNeed(url, metrics, root);
     throw new ProviderError("empty", `webclaw returned no content for ${url}`);
   }
   if (jsNeedsRule(metrics)) {
+    sidecarController?.abort();
+    void sidecarPromise?.catch(() => undefined);
     recordJsNeed(url, metrics, root);
     throw new ProviderError("unavailable", `webclaw returned a thin shell for ${url}; JS rendering required`);
   }
   // Self-heal: a rich webclaw success invalidates any (stale) record for this prefix.
   clearJsNeed(url, root);
+  const rawHtml = capturedRawHtml ?? (sidecarPromise && sidecarController
+    ? await awaitSidecarWithGrace(sidecarPromise, sidecarController, HTML_SIDECAR_POST_WEBCLAW_GRACE_MS)
+    : undefined);
   return {
     url: effectiveUrl,
     title: header.title ?? effectiveUrl,
     content: body,
     contentType: "text/markdown",
+    ...(rawHtml ? { rawHtml } : {}),
     webclaw: {
       ...(header.description ? { description: header.description } : {}),
       ...(header.author ? { author: header.author } : {}),
@@ -160,6 +201,94 @@ function isHtmlContentType(contentType: string): boolean {
   return /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType);
 }
 
+function boundedRawHtml(html: string): string | undefined {
+  if (!html.trim()) return undefined;
+  return Buffer.byteLength(html, "utf8") <= MAX_HTML_SIDECAR_BYTES ? html : undefined;
+}
+
+function htmlToMarkdown(html: string): { title?: string; markdown: string } {
+  try {
+    const { document } = parseHTML(html);
+    const title = document.querySelector("title")?.textContent?.replace(/\s+/g, " ").trim()
+      || document.querySelector('meta[property="og:title"]')?.getAttribute("content")?.replace(/\s+/g, " ").trim()
+      || undefined;
+    for (const el of document.querySelectorAll("script, style, noscript, template")) el.remove();
+    const root = document.documentElement?.tagName === "HTML" ? (document.body ?? document.documentElement) : document.documentElement;
+    const sourceHtml = root?.innerHTML ?? "";
+    if (!sourceHtml.trim()) return { title, markdown: "" };
+    const td = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
+    return { title, markdown: td.turndown(sourceHtml).trim() };
+  } catch {
+    return { markdown: "" };
+  }
+}
+
+async function fetchRawHtmlSidecar(
+  url: string,
+  ctx: OpContext,
+  options: WebclawAdapterOptions,
+  policy: DestinationPolicy,
+  sidecarSignal: AbortSignal,
+): Promise<string | undefined> {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), Math.min(ctx.timeoutMs, HTML_SIDECAR_TIMEOUT_MS));
+  timer.unref?.();
+  const signals = [timeout.signal, sidecarSignal, ...(ctx.signal ? [ctx.signal] : [])];
+  const signal = AbortSignal.any(signals);
+  try {
+    const { response } = await fetchWithDestinationPolicy(url, {
+      signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/122 Safari/537.36",
+        Accept: "text/html, application/xhtml+xml;q=0.9, */*;q=0.1",
+      },
+    }, policy, options.fetchImpl);
+    if (!response.ok) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      return undefined;
+    }
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!isHtmlContentType(contentType)) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      return undefined;
+    }
+    const declaredLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_HTML_SIDECAR_BYTES) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      return undefined;
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_HTML_SIDECAR_BYTES) return undefined;
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function awaitSidecarWithGrace(
+  promise: Promise<string | undefined>,
+  controller: AbortController,
+  graceMs: number,
+): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve(undefined);
+        }, graceMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function isBinaryMediaContentType(contentType: string): boolean {
   return /\b(?:image\/|audio\/|video\/|application\/zip|application\/gzip|application\/x-tar)\b/i.test(contentType);
 }
@@ -194,7 +323,7 @@ async function fetchStructuredData(
   options: WebclawAdapterOptions,
   policy: DestinationPolicy,
   hint: { explicit: boolean; expectedKind?: StructuredKind },
-): Promise<FetchedContent | null> {
+): Promise<DirectProbeOutcome | null> {
   let fetched: { bytes: Uint8Array; contentType: string; effectiveUrl: string };
   try {
     fetched = await directBytes(url, ctx, options, policy, {
@@ -206,10 +335,13 @@ async function fetchStructuredData(
     throw error;
   }
   if (isPDF(fetched.effectiveUrl) || fetched.contentType.includes("application/pdf")) {
-    return extractPdf(fetched.bytes, fetched.effectiveUrl);
+    return { kind: "content", value: await extractPdf(fetched.bytes, fetched.effectiveUrl) };
   }
-  // If an API or .json/.yaml URL actually returned an HTML page, fall through to webclaw.
-  if (isHtmlContentType(fetched.contentType)) return null;
+  // If an API or .json/.yaml URL actually returned an HTML page, retain its raw HTML for the sidecar and fall through to webclaw.
+  if (isHtmlContentType(fetched.contentType)) {
+    const rawHtml = boundedRawHtml(new TextDecoder().decode(fetched.bytes));
+    return rawHtml ? { kind: "html", rawHtml } : null;
+  }
   if (fetched.contentType && isBinaryMediaContentType(fetched.contentType)) {
     throw new ProviderError("policy", `Structured URL returned unsupported binary content type: ${fetched.contentType}`);
   }
@@ -220,20 +352,26 @@ async function fetchStructuredData(
   const decoded = new TextDecoder().decode(fetched.bytes);
   const formatted = formatStructuredContent(decoded, kind);
   return {
-    url: fetched.effectiveUrl,
-    title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed),
-    content: formatted.content,
-    contentType: formatted.contentType,
+    kind: "content",
+    value: {
+      url: fetched.effectiveUrl,
+      title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed),
+      content: formatted.content,
+      contentType: formatted.contentType,
+    },
   };
 }
 
-async function fetchRawText(url: string, ctx: OpContext, options: WebclawAdapterOptions, policy: DestinationPolicy): Promise<FetchedContent | null> {
+async function fetchRawText(url: string, ctx: OpContext, options: WebclawAdapterOptions, policy: DestinationPolicy): Promise<DirectProbeOutcome | null> {
   const fetched = await directBytes(url, ctx, options, policy);
   if (isPDF(fetched.effectiveUrl) || fetched.contentType.includes("application/pdf")) {
-    return extractPdf(fetched.bytes, fetched.effectiveUrl);
+    return { kind: "content", value: await extractPdf(fetched.bytes, fetched.effectiveUrl) };
   }
-  // If a raw-extension URL actually returned an HTML viewer page, fall through to webclaw.
-  if (isHtmlContentType(fetched.contentType)) return null;
+  // If a raw-extension URL actually returned an HTML viewer page, retain its raw HTML for the sidecar and fall through to webclaw.
+  if (isHtmlContentType(fetched.contentType)) {
+    const rawHtml = boundedRawHtml(new TextDecoder().decode(fetched.bytes));
+    return rawHtml ? { kind: "html", rawHtml } : null;
+  }
   if (fetched.contentType && isBinaryMediaContentType(fetched.contentType)) {
     throw new ProviderError("policy", `Raw text URL returned unsupported binary content type: ${fetched.contentType}`);
   }
@@ -242,14 +380,17 @@ async function fetchRawText(url: string, ctx: OpContext, options: WebclawAdapter
   if (structuredKind) {
     const formatted = formatStructuredContent(decoded, structuredKind);
     return {
-      url: fetched.effectiveUrl,
-      title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed),
-      content: formatted.content,
-      contentType: formatted.contentType,
+      kind: "content",
+      value: {
+        url: fetched.effectiveUrl,
+        title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed),
+        content: formatted.content,
+        contentType: formatted.contentType,
+      },
     };
   }
   const contentType = fetched.contentType || "text/plain";
-  return { url: fetched.effectiveUrl, title: rawTextTitle(url, fetched.effectiveUrl), content: decoded, contentType };
+  return { kind: "content", value: { url: fetched.effectiveUrl, title: rawTextTitle(url, fetched.effectiveUrl), content: decoded, contentType } };
 }
 
 async function fetchConfiguredLocal(url: string, ctx: OpContext, options: WebclawAdapterOptions, policy: DestinationPolicy): Promise<FetchedContent> {
@@ -261,6 +402,20 @@ async function fetchConfiguredLocal(url: string, ctx: OpContext, options: Webcla
   if (structuredKind) {
     const formatted = formatStructuredContent(decoded, structuredKind);
     return { url: fetched.effectiveUrl, title: structuredTitle(url, fetched.effectiveUrl, formatted.parsed), content: formatted.content, contentType: formatted.contentType };
+  }
+  if (isHtmlContentType(fetched.contentType)) {
+    const converted = htmlToMarkdown(decoded);
+    const title = converted.title
+      || /<title[^>]*>([^<]+)<\/title>/i.exec(decoded)?.[1]?.replace(/\s+/g, " ").trim()
+      || fetched.effectiveUrl;
+    const rawHtml = boundedRawHtml(decoded);
+    return {
+      url: fetched.effectiveUrl,
+      title,
+      content: converted.markdown || decoded,
+      contentType: converted.markdown ? "text/markdown" : (fetched.contentType || "text/html"),
+      ...(rawHtml ? { rawHtml } : {}),
+    };
   }
   const title = /<title[^>]*>([^<]+)<\/title>/i.exec(decoded)?.[1]?.replace(/\s+/g, " ").trim() || fetched.effectiveUrl;
   return { url: fetched.effectiveUrl, title, content: decoded, contentType: fetched.contentType || "text/plain" };

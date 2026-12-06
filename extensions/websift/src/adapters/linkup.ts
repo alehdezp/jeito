@@ -204,7 +204,14 @@ export function normalizeLinkupSourcedAnswer(response: LinkupSourcedAnswerRespon
 }
 
 export function normalizeLinkupFetch(url: string, response: LinkupFetchResponse, preferRaw = false): FetchedContent[] {
-  return [{ url, title: url, content: preferRaw && response.rawContent ? response.rawContent : response.markdown, contentType: preferRaw ? response.contentType : "text/markdown" }];
+  const isHtmlRaw = Boolean(response.rawContent && /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(response.contentType ?? ""));
+  return [{
+    url,
+    title: url,
+    content: preferRaw && response.rawContent ? response.rawContent : response.markdown,
+    contentType: preferRaw ? response.contentType : "text/markdown",
+    ...(isHtmlRaw ? { rawHtml: response.rawContent } : {}),
+  }];
 }
 
 export function createLinkupAdapter(fetchImpl: FetchLike = fetch): Adapter {

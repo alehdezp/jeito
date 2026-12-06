@@ -530,6 +530,8 @@ export interface FetchedContent {
   title: string;
   content: string;
   contentType?: string;
+  /** Optional lossless raw HTML captured alongside Markdown extraction for `.cache/web/*.html` sidecars. */
+  rawHtml?: string;
   tavily?: TavilyUsageEnvelope;
   webclaw?: {
     description?: string;

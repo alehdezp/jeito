@@ -104,6 +104,8 @@ export function __setWebclawVersionForTest(reader: WebclawVersionReader | undefi
 let spawnImpl: SpawnWebclaw = defaultSpawnWebclaw;
 /** Test-only hook: swap the process boundary for a fake spawn. */
 export function __setWebclawSpawnForTest(spawn: SpawnWebclaw | undefined): void { spawnImpl = spawn ?? defaultSpawnWebclaw; }
+/** True when a test has replaced the webclaw process spawn seam. */
+export function isWebclawSpawnMocked(): boolean { return spawnImpl !== defaultSpawnWebclaw; }
 
 export async function runWebclaw(args: string[], opts?: SpawnOptions): Promise<SpawnResult> {
   if (opts?.destination) {

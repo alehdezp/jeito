@@ -88,6 +88,7 @@ interface UrlResult {
   title: string;
   status: "cache_hit" | "fresh" | "refresh" | "error";
   path?: string;
+  htmlPath?: string;
   tokens?: number;
   headings?: string[];
   rank?: SnippetRank;
@@ -240,6 +241,7 @@ function entrySmartOpts(entry: CacheEntry, status: string): Parameters<typeof sm
     url: redactUrl(m.sourceUrl),
     ...(m.sourceUrl !== m.canonicalUrl ? { requestedUrl: redactUrl(m.canonicalUrl) } : {}),
     path: entry.path,
+    ...(entry.htmlPath ? { htmlPath: entry.htmlPath } : {}),
     status,
     tokens: m.estimatedTokens,
     body: entry.body,
@@ -480,14 +482,14 @@ async function ensureOne(canonical: string, opts: { mode: ResultMode; queryTerms
     if (!cached || mode === "download") {
       const fetched = await fetchOne(canonical, base);
       if (Buffer.byteLength(fetched.content) > base.config.limits.responseBytes) throw new ProviderError("unavailable", "Content exceeds the responseBytes cap");
-      const entry = writeCache({ canonicalUrl: canonical, sourceUrl: fetched.url ?? canonical, provider: fetched.provider, fetchMode: mode, extract, title: fetched.title, contentType: fetched.contentType, body: fetched.content, createdAt: cached?.meta.created, description: fetched.webclaw?.description, author: fetched.webclaw?.author, language: fetched.webclaw?.language, wordCount: fetched.webclaw?.wordCount }, base.root);
+      const entry = writeCache({ canonicalUrl: canonical, sourceUrl: fetched.url ?? canonical, provider: fetched.provider, fetchMode: mode, extract, title: fetched.title, contentType: fetched.contentType, body: fetched.content, createdAt: cached?.meta.created, description: fetched.webclaw?.description, author: fetched.webclaw?.author, language: fetched.webclaw?.language, wordCount: fetched.webclaw?.wordCount, rawHtml: fetched.rawHtml }, base.root);
       const status = cached ? "refresh" : "fresh";
       const rank = queryTerms ? rankSnippets(entry.body, queryTerms, topN) : undefined;
       const rendered = mode === "download"
         ? { text: await downloadText(entry, status, { queryTerms, topN }), isStructuredJson: false }
         : await pageText(entry, status, { queryTerms, topN, inlineChars: base.config.limits.inlineChars });
       return {
-        url: canonical, canonical, title: fetched.title, status, path: entry.path, tokens: entry.meta.estimatedTokens,
+        url: canonical, canonical, title: fetched.title, status, path: entry.path, ...(entry.htmlPath ? { htmlPath: entry.htmlPath } : {}), tokens: entry.meta.estimatedTokens,
         headings: leadingHeadings(entry.body), rank, provider: fetched.provider, attempts: fetched.attempts, value: fetched, entry,
         text: rendered.text, isStructuredJson: rendered.isStructuredJson,
       };
@@ -496,7 +498,7 @@ async function ensureOne(canonical: string, opts: { mode: ResultMode; queryTerms
     const rank = queryTerms ? rankSnippets(cached.body, queryTerms, topN) : undefined;
     const rendered = await pageText(cached, "cache hit", { queryTerms, topN, inlineChars: base.config.limits.inlineChars });
     return {
-      url: canonical, canonical, title: cached.meta.title, status: "cache_hit", path: cached.path, tokens: cached.meta.estimatedTokens,
+      url: canonical, canonical, title: cached.meta.title, status: "cache_hit", path: cached.path, ...(cached.htmlPath ? { htmlPath: cached.htmlPath } : {}), tokens: cached.meta.estimatedTokens,
       headings: leadingHeadings(cached.body), rank, attempts: [], value, entry: cached,
       text: rendered.text, isStructuredJson: rendered.isStructuredJson,
     };
@@ -709,7 +711,7 @@ function progressText(results: Array<UrlResult | undefined>): string {
 function sourceReceipt(result: UrlResult, config: WebConfig) {
   const provider = result.attempts.at(-1)?.provider ?? result.provider ?? "none";
   const recovery = result.failure ? recoveryAdvice(new ProviderError(result.failure.failureClass, result.failure.message, result.failure.retryAfterMs, result.failure.advice), provider, config, "fetch") : undefined;
-  return { url: redactUrl(result.canonical), status: result.status, ...(result.path ? { path: result.path } : {}), ...(result.tokens !== undefined ? { estimatedTokens: result.tokens } : {}), ...(result.failure ? { failure: { ...result.failure, recovery: recovery?.action } } : {}) };
+  return { url: redactUrl(result.canonical), status: result.status, ...(result.path ? { path: result.path } : {}), ...(result.htmlPath ? { htmlPath: result.htmlPath } : {}), ...(result.tokens !== undefined ? { estimatedTokens: result.tokens } : {}), ...(result.failure ? { failure: { ...result.failure, recovery: recovery?.action } } : {}) };
 }
 
 function progressDetails(results: Array<UrlResult | undefined>, config: WebConfig): ToolDetails {
