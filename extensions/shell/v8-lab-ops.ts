@@ -1,11 +1,11 @@
 // Host-side `@lab` orchestration ops (`patch.lsp`, `lab.compare`, and hunk-level `ddmin` `lab.bisect`).
 // Lives outside `lab-workspace.ts` so `extensions/shell/lab-workspace.ts` stays 100% byte-identical
 // to `shared/lab-workspace.ts`!
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   buildLabChildEnv,
   findActiveLabForSession,
@@ -19,6 +19,7 @@ import {
 import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
 import { computeLineDiffHunks, type LineHunk } from "./v8-patch-object.ts";
 import { splitLogicalLines } from "./v8-tool-decorators.ts";
+import { applySafeTwinOverlayEntry, runShellWithGroupTimeout } from "./v8-trace-engine.ts";
 
 const nodeRequire = createRequire(import.meta.url);
 let cachedTs: typeof import("typescript") | null | undefined;
@@ -70,28 +71,25 @@ function readGitFileAtRef(repoRoot: string, ref: string, relPath: string): strin
   }
 }
 
-function runShellCommandSync(
+async function runShellCommandAsync(
   cmd: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-): { ok: boolean; exitCode: number; durationMs: number; output: string } {
-  const startedAt = performance.now();
-  const res = spawnSync("/bin/sh", ["-lc", cmd], {
+): Promise<{ ok: boolean; exitCode: number; durationMs: number; output: string }> {
+  const res = await runShellWithGroupTimeout({
+    command: cmd,
     cwd,
     env,
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
+    timeoutMs,
+    maxOutputBytes: 4 * 1024 * 1024,
   });
-  const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
-  const exitCode = typeof res.status === "number" ? res.status : (res.error ? 1 : 128);
   const rawOut = [res.stdout || "", res.stderr || ""].filter(Boolean).join("\n").trim();
   const output = redactSecretsText(rawOut).slice(-2000);
   return {
-    ok: exitCode === 0 && !res.error,
-    exitCode,
-    durationMs,
+    ok: res.ok,
+    exitCode: res.exitCode,
+    durationMs: res.wallMs,
     output,
   };
 }
@@ -214,14 +212,8 @@ function writeOverlayIntoRoot(rootDir: string, files: Record<string, string | nu
     if (!rel || rel.includes("..") || isSecretWorkspacePath(resolve(rootDir, rel))) {
       throw new Error(`Refused unsafe or secret path in overlay: ${relRaw}`);
     }
-    const target = resolve(rootDir, rel);
-    if (content === null) {
-      try {
-        if (existsSync(target)) rmSync(target, { force: true });
-      } catch {}
-    } else {
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, content, "utf8");
+    if (!applySafeTwinOverlayEntry(rootDir, rel, content)) {
+      throw new Error(`Refused out-of-root path in overlay: ${relRaw}`);
     }
     written.push(rel);
   }
@@ -374,7 +366,7 @@ export async function runLabCompare(opts: {
         passed: true,
       };
       if (testCmd) {
-        const tRes = runShellCommandSync(testCmd, item.rootDir, item.env, timeoutMs);
+        const tRes = await runShellCommandAsync(testCmd, item.rootDir, item.env, timeoutMs);
         entry.test = tRes;
         if (!tRes.ok) entry.passed = false;
       }
@@ -388,7 +380,7 @@ export async function runLabCompare(opts: {
         const samples: number[] = [];
         let benchOk = true;
         for (let r = 0; r < benchCfg.runs; r++) {
-          const bRes = runShellCommandSync(benchCfg.cmd, item.rootDir, item.env, timeoutMs);
+          const bRes = await runShellCommandAsync(benchCfg.cmd, item.rootDir, item.env, timeoutMs);
           if (!bRes.ok) { benchOk = false; break; }
           samples.push(bRes.durationMs);
         }
@@ -597,6 +589,7 @@ export async function runLabBisect(opts: {
   check: string;
   paths?: string[];
   timeoutMs?: number;
+  maxProbes?: number;
   ctx?: any;
 }): Promise<{
   ok: boolean;
@@ -605,6 +598,8 @@ export async function runLabBisect(opts: {
   bad: string;
   totalHunks: number;
   probesRun: number;
+  maxProbes?: number;
+  budgetExhausted?: boolean;
   culpritHunks: BisectHunkRecord[];
   culpritFiles: string[];
   minimalDiff: string;
@@ -631,6 +626,7 @@ export async function runLabBisect(opts: {
 
   const sessionId = resolveLabSessionId(opts.sessionId ?? opts.ctx);
   const timeoutMs = Math.max(1000, Math.min(120_000, Number(opts.timeoutMs) || 20_000));
+  const maxProbes = Math.max(2, Math.min(256, Math.floor(Number(opts.maxProbes ?? 32) || 32)));
   const repoRoot = resolveGitRoot(opts.baseCwd);
 
   const { paths, readGood, readBad } = listChangedPathsBetween(
@@ -761,28 +757,28 @@ export async function runLabBisect(opts: {
   const labEnv = buildLabChildEnv(bisectLab);
   const memo = new Map<string, { passed: boolean; output: string }>();
   let probesRun = 0;
+  let budgetExhausted = false;
   let lastFailOutput = "";
 
-  const testSubset = (indices: number[]): boolean => {
+  const testSubset = async (indices: number[]): Promise<boolean> => {
     const sorted = [...indices].sort((a, b) => a - b);
     const key = sorted.join(",");
     const cached = memo.get(key);
     if (cached) return cached.passed;
 
+    if (probesRun >= maxProbes) {
+      budgetExhausted = true;
+      return true;
+    }
+
     const activeSet = new Set(sorted);
     for (const fd of fileDiffs) {
-      const target = resolve(bisectLab.labRoot, fd.path);
       const content = reconstructFileWithHunks(fd, activeSet);
-      if (content === null) {
-        try { if (existsSync(target)) rmSync(target, { force: true }); } catch {}
-      } else {
-        mkdirSync(dirname(target), { recursive: true });
-        writeFileSync(target, content, "utf8");
-      }
+      applySafeTwinOverlayEntry(bisectLab.labRoot, fd.path, content);
     }
 
     probesRun++;
-    const run = runShellCommandSync(checkCmd, bisectLab.labRoot, labEnv, timeoutMs);
+    const run = await runShellCommandAsync(checkCmd, bisectLab.labRoot, labEnv, timeoutMs);
     if (!run.ok) lastFailOutput = run.output;
     memo.set(key, { passed: run.ok, output: run.output });
     return run.ok;
@@ -790,7 +786,7 @@ export async function runLabBisect(opts: {
 
   try {
     // 1. Verify boundary conditions
-    const goodPassed = testSubset([]);
+    const goodPassed = await testSubset([]);
     if (!goodPassed) {
       return {
         ok: false,
@@ -808,7 +804,7 @@ export async function runLabBisect(opts: {
     }
 
     const allIndices = allHunks.map((h) => h.index);
-    const badPassed = testSubset(allIndices);
+    const badPassed = await testSubset(allIndices);
     if (badPassed) {
       return {
         ok: false,
@@ -827,7 +823,7 @@ export async function runLabBisect(opts: {
     // 2. Zeller's ddmin delta-debugging to isolate the 1-minimal failing hunk subset
     let current = allIndices;
     let n = 2;
-    while (current.length >= 2) {
+    while (current.length >= 2 && !budgetExhausted) {
       const chunkSize = Math.ceil(current.length / n);
       const chunks: number[][] = [];
       for (let i = 0; i < current.length; i += chunkSize) {
@@ -839,13 +835,16 @@ export async function runLabBisect(opts: {
       // Try subsets (chunks alone)
       for (const chunk of chunks) {
         if (chunk.length === 0 || chunk.length === current.length) continue;
-        if (!testSubset(chunk)) {
+        const passed = await testSubset(chunk);
+        if (budgetExhausted) break;
+        if (!passed) {
           current = chunk;
           n = 2;
           reduced = true;
           break;
         }
       }
+      if (budgetExhausted) break;
       if (reduced) continue;
 
       // Try complements (current minus one chunk)
@@ -853,13 +852,16 @@ export async function runLabBisect(opts: {
         const omit = new Set(chunks[ci]!);
         const comp = current.filter((idx) => !omit.has(idx));
         if (comp.length === 0 || comp.length === current.length) continue;
-        if (!testSubset(comp)) {
+        const passed = await testSubset(comp);
+        if (budgetExhausted) break;
+        if (!passed) {
           current = comp;
           n = Math.max(n - 1, 2);
           reduced = true;
           break;
         }
       }
+      if (budgetExhausted) break;
       if (reduced) continue;
 
       if (n < current.length) {
@@ -888,6 +890,8 @@ export async function runLabBisect(opts: {
       bad,
       totalHunks: allHunks.length,
       probesRun,
+      maxProbes,
+      ...(budgetExhausted ? { budgetExhausted: true } : {}),
       culpritHunks,
       culpritFiles,
       minimalDiff,

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { CodemodeBridgeHandler } from "./codemode-adapter.ts";
 import { buildEgoSpaceMethodSource, buildEgoTabMethodSource } from "./codemode-ego.ts";
 import { CodemodeSharedStore, getSharedCodemodeStore } from "./codemode-store.ts";
-import type { SubCallLspCollector } from "./codemode-v8-host.ts";
+import type { SubCallLspCollector, SubCallVerifyCollector } from "./codemode-v8-host.ts";
 import { buildLabChildEnv, findActiveLabForPath } from "./lab-workspace.ts";
 import {
   buildLabClientJsSnippet,
@@ -78,6 +78,7 @@ const APPROVED_BRIDGE_OPS = new Set([
   "fs.mkdir",
   "fs.copy",
   "fs.write",
+  "fs.rm",
   "fs.writeJsonAtomic",
   "fs.writeBatchAtomic",
   "ws.saveTool",
@@ -355,6 +356,7 @@ export interface StartSocketBridgeOptions {
   sharedStore: CodemodeSharedStore;
   capabilityLedger?: CapabilityLedger;
   lspCollector?: SubCallLspCollector;
+  verifyCollector?: SubCallVerifyCollector;
   callKey?: string;
   getSelfJobId?: () => string | undefined;
   onEmitImage?: (block: { type: "image"; data: string; mimeType: string }) => void;
@@ -456,6 +458,18 @@ export async function startCodemodeSocketBridge(opts: StartSocketBridgeOptions):
             outcome.result?.details,
           );
         }
+        if (opts.verifyCollector) {
+          const outcome = raw && typeof raw === "object" && "result" in raw && raw.result && typeof raw.result === "object"
+            ? raw
+            : { result: raw, isError: raw?.isError };
+          const isErr = Boolean(!unpacked.ok || outcome.isError || outcome.result?.isError);
+          opts.verifyCollector.recordTool(
+            op,
+            args,
+            unpacked.ok ? unpacked.value : outcome.result?.structuredContent,
+            isErr,
+          );
+        }
         return unpacked;
       } catch (err) {
         if (opts.lspCollector && op === "lsp_validate") {
@@ -505,6 +519,9 @@ export async function startCodemodeSocketBridge(opts: StartSocketBridgeOptions):
         if (opts.lspCollector && op === "verify.lsp") {
           const rawErr = Boolean(value && typeof value === "object" && !Array.isArray(value) && (value as any).ok === false);
           opts.lspCollector.record(args, value, rawErr);
+        }
+        if (opts.verifyCollector) {
+          opts.verifyCollector.recordBridgeOp(op, args, value);
         }
         return { ok: true, value };
       } catch (err) {
@@ -1751,6 +1768,15 @@ if (SOCK && TOKEN) {
         : { ...(opts && typeof opts === "object" ? opts : {}), path: String(p ?? ""), content };
       return _hintPromise(_rt("fs.write", payload).then((r) => {
         if (r && r.ok === false) throw new Error(r.error || "fs.write failed");
+        return r;
+      }));
+    },
+    rm(p, opts) {
+      const payload = p && typeof p === "object"
+        ? p
+        : { ...(opts && typeof opts === "object" ? opts : {}), path: String(p ?? "") };
+      return _hintPromise(_rt("fs.rm", payload).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "fs.rm failed");
         return r;
       }));
     },

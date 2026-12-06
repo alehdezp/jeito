@@ -35,7 +35,7 @@ export interface DecorateToolOptions {
   /** Optional secret-path guard for `.sql()` file literals. */
   isSecretPath?: (absPath: string) => boolean;
   /** Optional `#HASH`-guarded atomic commit callback for `.yaml()/.jsonc()/.toml().save()`. */
-  saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions) => Promise<Record<string, unknown>>;
+  saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions, originalText?: string) => Promise<Record<string, unknown>>;
   /** Optional getter for the latest `trace()` result (mounts `trace_calls` virtual table in `.sql()`). */
   getLatestTrace?: () => TraceResultLike | null | undefined;
 }

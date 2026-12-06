@@ -17,7 +17,7 @@ import { createRequire, isBuiltin, registerHooks, SourceMap, stripTypeScriptType
 import * as nodeOs from "node:os";
 import { homedir, tmpdir } from "node:os";
 import * as nodePath from "node:path";
-import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { relative, sep } from "node:path";
 import * as nodeUrl from "node:url";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -1835,7 +1835,19 @@ function canonicalizeWorkspacePath(filePath: string): string {
   try {
     return REAL_FS.realpathSync.native(abs);
   } catch {
-    return abs;
+    // Walk up to the nearest existing ancestor so deleted/non-existent paths under symlinked roots
+    // (e.g. macOS `/tmp` -> `/private/tmp`, `/var/folders` -> `/private/var/folders`) align with repo realpaths.
+    const tail: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(REAL_FS.realpathSync.native(cur), ...tail);
+      } catch {}
+    }
   }
 }
 
@@ -1992,13 +2004,18 @@ function parseWorldTagFromQuery(queryOrUrl?: string): WorldSpecifierTag | null {
   }
 }
 
-function buildWorldTaggedFileUrl(filePath: string, tag: WorldSpecifierTag): string {
-  const u = pathToFileURL(canonicalizeWorkspacePath(filePath));
+function buildWorldTaggedFileUrl(filePath: string, tag: WorldSpecifierTag, readOnly = false): string {
+  const canonPath = canonicalizeWorkspacePath(filePath);
+  const u = pathToFileURL(canonPath);
   if (tag.patchId) {
     u.searchParams.set("__jeito_patch", tag.patchId);
     if (tag.patchVer) u.searchParams.set("__jeito_pv", tag.patchVer);
   } else if (tag.rev) {
     u.searchParams.set("rev", tag.rev);
+    if (tag.rev.startsWith("@lab") && !isNodeModulesPath(canonPath)) {
+      const digest = computeWorkspaceDepDigest(canonPath, readOnly);
+      if (digest) u.searchParams.set("m", digest);
+    }
   }
   return u.href;
 }
@@ -2047,9 +2064,10 @@ function readGitShowCached(repoRoot: string, ref: string, repoRelPath: string): 
 
 function resolveGitPathWithExtensions(repoRoot: string, ref: string, absBasePath: string): string | null {
   const tryPath = (candidateAbs: string): string | null => {
-    const rel = relative(repoRoot, candidateAbs).replace(/\\/g, "/");
+    const canonCandidate = canonicalizeWorkspacePath(candidateAbs);
+    const rel = relative(repoRoot, canonCandidate).replace(/\\/g, "/");
     if (!rel || rel.startsWith("..")) return null;
-    return readGitShowCached(repoRoot, ref, rel) !== null ? candidateAbs : null;
+    return readGitShowCached(repoRoot, ref, rel) !== null ? canonCandidate : null;
   };
   const direct = tryPath(absBasePath);
   if (direct) return direct;
@@ -2185,7 +2203,10 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
         }
         const ext = extname(fp).toLowerCase();
         if (worldTag && !isNodeModulesPath(fp)) {
-          const taggedUrl = buildWorldTaggedFileUrl(fp, worldTag);
+          const worldFile = worldTag.rev?.startsWith("@lab")
+            ? (mapPathIntoLabRoot(fp, worldTag.rev, activeCwd) ?? fp)
+            : fp;
+          const taggedUrl = buildWorldTaggedFileUrl(worldFile, worldTag, readOnly);
           return { shortCircuit: true, url: taggedUrl, format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module" };
         }
         const canonicalUrl = withWorkspaceMtimeUrl(fp, readOnly);
@@ -2246,7 +2267,10 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
           }
           const ext = extname(resolved).toLowerCase();
           if (worldTag && !isNodeModulesPath(resolved)) {
-            const taggedUrl = buildWorldTaggedFileUrl(resolved, worldTag);
+            const worldFile = worldTag.rev?.startsWith("@lab")
+              ? (mapPathIntoLabRoot(resolved, worldTag.rev, activeCwd) ?? resolved)
+              : resolved;
+            const taggedUrl = buildWorldTaggedFileUrl(worldFile, worldTag, readOnly);
             return {
               shortCircuit: true,
               url: taggedUrl,
@@ -2279,7 +2303,10 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
           }
           const ext = extname(resolved).toLowerCase();
           if (worldTag && !isNodeModulesPath(resolved)) {
-            const taggedUrl = buildWorldTaggedFileUrl(resolved, worldTag);
+            const worldFile = worldTag.rev?.startsWith("@lab")
+              ? (mapPathIntoLabRoot(resolved, worldTag.rev, activeCwd) ?? resolved)
+              : resolved;
+            const taggedUrl = buildWorldTaggedFileUrl(worldFile, worldTag, readOnly);
             return { shortCircuit: true, url: taggedUrl, format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module" };
           }
           const canonicalUrl = withWorkspaceMtimeUrl(resolved, readOnly);
@@ -2315,7 +2342,10 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
         const fp = fileURLToPath(res.url.split("?")[0]!);
         if (!isNodeModulesPath(fp)) {
           if (worldTag) {
-            const taggedUrl = buildWorldTaggedFileUrl(fp, worldTag);
+            const worldFile = worldTag.rev?.startsWith("@lab")
+              ? (mapPathIntoLabRoot(fp, worldTag.rev, activeCwd) ?? fp)
+              : fp;
+            const taggedUrl = buildWorldTaggedFileUrl(worldFile, worldTag, readOnly);
             const ext = extname(fp).toLowerCase();
             return { ...res, shortCircuit: true, url: taggedUrl, format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module" };
           }
@@ -2484,7 +2514,8 @@ async function resolveAndImport(
   const querySuffixTop = qIdxTop >= 0 ? specifier.slice(qIdxTop) : "";
   if (specWorldTag?.rev && specWorldTag.rev.startsWith("@lab")) {
     const branch = specWorldTag.rev === "@lab" ? "default" : specWorldTag.rev.slice(5).trim();
-    if (!workerLabRoots.has(branch) && opts?.refreshLabRoots) {
+    const cachedLabRoot = workerLabRoots.get(branch);
+    if ((!cachedLabRoot || !REAL_FS.existsSync(cachedLabRoot)) && opts?.refreshLabRoots) {
       await opts.refreshLabRoots();
     }
   }
@@ -2612,7 +2643,7 @@ async function resolveAndImport(
 
   // Virtual world (`?rev=...` / `?__jeito_patch=...&__jeito_pv=...`) bypasses live disk cache cleanly
   if (specWorldTag) {
-    const taggedUrl = buildWorldTaggedFileUrl(targetPath, specWorldTag);
+    const taggedUrl = buildWorldTaggedFileUrl(targetPath, specWorldTag, readOnly);
     return await import(taggedUrl);
   }
   // Canonical `?m=<mtimeMs>` cache-busting is applied uniformly inside `registerHooks.resolve()`.
@@ -3558,9 +3589,14 @@ export class V8ReplEngine {
       filePath: string,
       nextContent: string,
       saveOpts?: ConfigCstSaveOptions,
+      originalText?: string,
     ): Promise<Record<string, unknown>> => {
       const p = ephemeralPatchFactory("config-cst");
-      await p.replaceFile(filePath, nextContent);
+      await p.replaceFile(
+        filePath,
+        nextContent,
+        originalText !== undefined ? { baseContent: originalText } : undefined,
+      );
       return await p.commit(saveOpts);
     };
     this.framesBridge.setSaveConfigFile(saveConfigFileViaPatch);
@@ -4040,10 +4076,30 @@ export class V8ReplEngine {
     };
     const isReadOnlyFs = this.readOnly;
     const FS_SINGLE_PATH_OPS = new Set(["read", "readText", "readJson", "stat", "exists", "readLines", "readJsonl"]);
+    const fsRm = async (targetPath: unknown, rmOpts?: Record<string, unknown>) => {
+      const rawPath = targetPath && typeof targetPath === "object" && !Array.isArray(targetPath)
+        ? extractPathInput(targetPath)
+        : String(targetPath ?? "").trim();
+      if (!rawPath) {
+        throw new Error("fs.rm(path, opts?) requires a non-empty path");
+      }
+      const activeCwd = evalAls.getStore()?.cwd || this.defaultCwd;
+      const resolvedPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(activeCwd, rawPath);
+      const options = targetPath && typeof targetPath === "object" && !Array.isArray(targetPath) && !rmOpts
+        ? (() => {
+            const { path: _p, ...rest } = targetPath as Record<string, unknown>;
+            return Object.keys(rest).length > 0 ? rest : undefined;
+          })()
+        : (rmOpts && typeof rmOpts === "object" ? rmOpts : undefined);
+      await REAL_FS_PROMISES.rm(resolvedPath, options as any);
+      this.notifyRepoMutation([resolvedPath], this.currentEpoch + 1);
+      return { ok: true, path: rawPath, resolved: resolvedPath };
+    };
     globals.fs = new Proxy(fsBaseProxy, {
       get(t, prop, recv) {
         if (prop === "updateJson") return fsUpdateJson;
         if (prop === "transform") return fsTransform;
+        if (prop === "rm") return fsRm;
         if (isReadOnlyFs && (prop === "mkdir" || prop === "copy" || prop === "write")) {
           return async () => {
             throw new Error(`fs.${String(prop)} is refused in read-only mode (--permission)`);
@@ -6136,11 +6192,11 @@ function extractTopLevelConstLetNames(code: string): Set<string> {
 }
 
 function extractRedundantAmbientImportLabels(code: string, allowFsWrite: boolean): string[] {
+  void allowFsWrite;
   const cleaned = stripJsCommentsForDepScan(code);
-  const importRe = /(?:^|[;\n])[ \t]*import[ \t]+([^;\n"']+?)[ \t]+from[ \t]+["'](node:)?(fs|path|os|crypto)["']/g;
+  const importRe = /(?:^|[;\n])[ \t]*import[ \t]+([^;\n"']+?)[ \t]+from[ \t]+["'](node:)?(path|os|crypto)["']/g;
   const found: string[] = [];
   const seen = new Set<string>();
-  const fsSet = allowFsWrite ? AMBIENT_FS_RW_NAMES : AMBIENT_FS_RO_NAMES;
   let m: RegExpExecArray | null;
   while ((m = importRe.exec(cleaned)) !== null) {
     const clause = m[1]!.trim();
@@ -6160,9 +6216,7 @@ function extractRedundantAmbientImportLabels(code: string, allowFsWrite: boolean
       }
     }
     let redundant = false;
-    if (mod === "fs") {
-      redundant = namedExports.some((n) => fsSet.has(n));
-    } else if (mod === "path") {
+    if (mod === "path") {
       redundant = hasDefaultOrNs || namedExports.some((n) => AMBIENT_PATH_NAMES.has(n));
     } else if (mod === "os") {
       redundant = hasDefaultOrNs || namedExports.some((n) => AMBIENT_OS_NAMES.has(n));

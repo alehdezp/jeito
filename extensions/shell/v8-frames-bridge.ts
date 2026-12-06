@@ -60,7 +60,7 @@ export interface V8FramesBridgeOptions {
   getMutatedAtMs?: (absPath: string) => number | undefined;
   onStaleNotice?: (notice: string) => void;
   onToolValueResolved?: (key: string, value: unknown) => void;
-  saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions) => Promise<Record<string, unknown>>;
+  saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions, originalText?: string) => Promise<Record<string, unknown>>;
   getLatestTrace?: () => TraceResultLike | null | undefined;
 }
 

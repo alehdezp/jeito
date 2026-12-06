@@ -72,6 +72,113 @@ export interface SubCallLspCollector {
   snapshot: () => SubCallLspOutcome | undefined;
 }
 
+const VERIFY_SHELL_CMD_RE =
+  /(?:^|[\s;&|(])(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|type-check|check|lint|build|verify)\b|npx\s+(?:vitest|jest|mocha|tsc|eslint|biome|playwright|cypress)\b|node\b[^\n]*\s--test\b|vitest\b|jest\b|mocha\b|pytest\b|python3?\s+(?:-[^\s]+\s+)*-m\s+(?:unittest|pytest|mypy|pyright|ruff)\b|tsc\b|eslint\b|biome\b|cargo\s+(?:test|check|clippy|build)\b|go\s+(?:test|vet|build)\b|mypy\b|pyright\b|ruff\s+check\b|make\s+(?:test|check|lint|build)\b)/i;
+
+const MASKED_EXIT_SHELL_RE = /(?:(?:\|\||;)\s*(?:true|:)\s*$|set\s+\+e\b)/;
+
+export function isVerificationShellCommand(command: string): boolean {
+  const cmd = String(command ?? "").trim();
+  if (!cmd || MASKED_EXIT_SHELL_RE.test(cmd)) return false;
+  return VERIFY_SHELL_CMD_RE.test(cmd);
+}
+
+export interface SubCallVerifyCollector {
+  recordShell: (command: string, exitCode: number, cwd?: unknown) => void;
+  recordBridgeOp: (op: string, args: unknown, result: unknown) => void;
+  recordTool: (tool: string, args: unknown, val: unknown, isError: boolean) => void;
+  snapshot: () => boolean;
+}
+
+const MUTATING_VERIFY_RESET_BRIDGE_OPS = new Set([
+  "probe.promote",
+  "lab.promote",
+  "fs.write",
+  "fs.writeJsonAtomic",
+  "fs.writeBatchAtomic",
+  "fs.copy",
+  "fs.rm",
+]);
+
+export function createSubCallVerifyCollector(): SubCallVerifyCollector {
+  let verified = false;
+  const isLabCwd = (cwd: unknown): boolean =>
+    typeof cwd === "string" && /^@lab(?:$|[:/\\])/.test(cwd.trim());
+
+  return {
+    recordShell(command: string, exitCode: number, cwd?: unknown) {
+      if (isLabCwd(cwd)) return;
+      if (!isVerificationShellCommand(command)) return;
+      verified = exitCode === 0;
+    },
+    recordBridgeOp(op: string, args: unknown, result: unknown) {
+      const rec = result && typeof result === "object" && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : undefined;
+      const argRec = args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : undefined;
+      if (isLabCwd(argRec?.cwd)) return;
+
+      if (op === "probe.test" || op === "probe.edit") {
+        if (rec) {
+          const wt = rec.worktree && typeof rec.worktree === "object" ? (rec.worktree as Record<string, unknown>) : undefined;
+          const wtPassed = wt?.passed === true || rec.worktreePassed === true;
+          const hasOutcome = wt !== undefined || typeof rec.worktreePassed === "boolean" || op === "probe.test";
+          if (wtPassed && rec.ok !== false && !rec.error) {
+            verified = true;
+          } else if (hasOutcome) {
+            verified = false;
+          }
+        } else if (op === "probe.test") {
+          verified = false;
+        }
+        return;
+      }
+      if (op === "verify.perturb" || op === "verify.test" || op === "verify.race") {
+        verified = Boolean(rec && rec.ok === true);
+        return;
+      }
+      if (MUTATING_VERIFY_RESET_BRIDGE_OPS.has(op)) {
+        verified = false;
+      }
+    },
+    recordTool(tool: string, args: unknown, val: unknown, isError: boolean) {
+      const argRec = args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : undefined;
+      const valRec = val && typeof val === "object" && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : undefined;
+      if (isLabCwd(argRec?.cwd)) return;
+
+      if (tool === "bash") {
+        const cmd = typeof argRec?.command === "string" ? argRec.command : "";
+        const exitCode = isError
+          ? (typeof valRec?.exitCode === "number" && valRec.exitCode !== 0 ? valRec.exitCode : 1)
+          : (typeof valRec?.exitCode === "number" ? valRec.exitCode : 0);
+        this.recordShell(cmd, exitCode, argRec?.cwd);
+        return;
+      }
+      if (tool === "edit") {
+        if (!isError) {
+          const verifyRec = valRec?.verify && typeof valRec.verify === "object"
+            ? (valRec.verify as Record<string, unknown>)
+            : undefined;
+          verified = verifyRec?.ok === true;
+        }
+        return;
+      }
+      if (tool === "write") {
+        if (!isError) verified = false;
+      }
+    },
+    snapshot() {
+      return verified;
+    },
+  };
+}
+
 export function createSubCallLspCollector(): SubCallLspCollector {
   const failedSet = new Set<string>();
   const checkedSet = new Set<string>();
@@ -199,9 +306,10 @@ export function createV8ReplHostToolHandler(opts: {
   evidenceStore?: EvidenceStore;
   capabilityLedger?: { record: (callKey: string, cap: string) => void };
   lspCollector?: SubCallLspCollector;
+  verifyCollector?: SubCallVerifyCollector;
   callKey?: string;
 }): V8ReplHostToolHandler {
-  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, lspCollector, callKey } = opts;
+  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, lspCollector, verifyCollector, callKey } = opts;
   let liveRunSeq = 0;
 
   return async (tool: string, args: unknown) => {
@@ -216,6 +324,9 @@ export function createV8ReplHostToolHandler(opts: {
               .filter(Boolean)
               .join("\n");
         const exitCodeNum = typeof rec.exitCode === "number" ? rec.exitCode : 0;
+        if (verifyCollector && typeof rec.command === "string") {
+          verifyCollector.recordShell(rec.command, exitCodeNum, rec.cwd);
+        }
         if (evidenceStore) {
           try {
             evidenceStore.record({
@@ -374,6 +485,9 @@ export function createV8ReplHostToolHandler(opts: {
           const rawErr = Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as any).ok === false);
           lspCollector.record(payload, raw, rawErr);
         }
+        if (verifyCollector) {
+          verifyCollector.recordBridgeOp(effectiveBridgeOp, payload, raw);
+        }
         if (tool === "tx.fork" && effectiveBridgeOp === "world.shootout") {
           const arrArgs = Array.isArray(args) ? args : [args];
           const forkOpts = arrArgs[1] && typeof arrArgs[1] === "object" ? (arrArgs[1] as Record<string, unknown>) : undefined;
@@ -459,6 +573,14 @@ export function createV8ReplHostToolHandler(opts: {
             : undefined;
           return { ok: true, value: raw, ...(mutatedPath ? { mutatedPaths: mutatedPath } : {}) };
         }
+        if (tool === "fs.rm") {
+          const mutatedPath = raw && typeof raw === "object" && typeof (raw as any).resolved === "string"
+            ? [String((raw as any).resolved)]
+            : (raw && typeof raw === "object" && typeof (raw as any).path === "string"
+                ? [resolve(cwd, String((raw as any).path))]
+                : undefined);
+          return { ok: true, value: raw, ...(mutatedPath ? { mutatedPaths: mutatedPath } : {}) };
+        }
         if (tool === "fs.statBatch") {
           const arr = Array.isArray((raw as any)?.results)
             ? (raw as any).results
@@ -500,6 +622,9 @@ export function createV8ReplHostToolHandler(opts: {
       }
       if (lspCollector && tool === "lsp_validate") {
         lspCollector.record(args, val, isError, outcome?.result?.details);
+      }
+      if (verifyCollector) {
+        verifyCollector.recordTool(tool, args, val, isError);
       }
       if (isError) {
         const isHardRefusal = (s: string): boolean =>
@@ -790,6 +915,7 @@ export function formatV8ReplResult(
     userCode?: string;
     clonedFrom?: string;
     subCallLsp?: SubCallLspOutcome;
+    subCallVerifyOk?: boolean;
   },
 ): {
   content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
@@ -797,7 +923,7 @@ export function formatV8ReplResult(
   details: Record<string, unknown>;
   isError: boolean;
 } {
-  const { evidenceStore, cellId, clonedFrom, subCallLsp } = opts;
+  const { evidenceStore, cellId, clonedFrom, subCallLsp, subCallVerifyOk } = opts;
   const cellHash = typeof opts.userCode === "string" ? computeCellHash(opts.userCode) : undefined;
   const frameId = cellId ? (cellId.startsWith("cm-") ? `cm:${cellId.slice(3)}` : `cm:${cellId}`) : undefined;
 
@@ -931,6 +1057,7 @@ export function formatV8ReplResult(
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
       ...(evalRes.reuseHint ? { reuseHint: evalRes.reuseHint } : {}),
       ...(evalRes.worldState?.uncommittedPatchFiles.length ? { worldState: evalRes.worldState } : {}),
+      ...(subCallVerifyOk === true ? { subCallVerifyOk: true } : {}),
     },
     details: {
       status: "completed",
@@ -949,6 +1076,7 @@ export function formatV8ReplResult(
       ...(evalRes.reuseHint ? { reuseHint: evalRes.reuseHint } : {}),
       ...(clonedFrom ? { clonedFrom } : {}),
       ...(subCallLsp ? { subCallLsp } : {}),
+      ...(subCallVerifyOk === true ? { subCallVerifyOk: true } : {}),
       ...(evalRes.worldState ? { worldState: evalRes.worldState } : {}),
     },
     isError: false,

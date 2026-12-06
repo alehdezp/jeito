@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
 import { applyCodemodePatchBodyWithMeta, buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, formatPatchErrorContext, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
-import { buildLiveSessionSnapshot, createSubCallLspCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector } from "./codemode-v8-host.ts";
+import { buildLiveSessionSnapshot, createSubCallLspCollector, createSubCallVerifyCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector, type SubCallVerifyCollector } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { normalizeCodemodeArgs, normalizeEditArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import { evaluateProbe, loadSavedProbes, normalizeProbeCallArgs, removeContinuousProbe, runSavedProbes, saveContinuousProbe } from "./codemode-resilient-loader.ts";
@@ -2474,6 +2474,24 @@ export function registerShellBridgeOps(options: {
     }
   });
 
+  bridge.set("fs.rm", async (args, ctx) => {
+    try {
+      const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
+      if (!rawPath) return { ok: false, error: "fs.rm(path, opts?) requires a non-empty path" };
+      const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
+      const resolved = isAbsolute(rawPath) ? resolve(rawPath) : resolve(baseCwd, rawPath);
+      rmSync(resolved, {
+        ...(args?.recursive === true ? { recursive: true } : {}),
+        ...(args?.force === true ? { force: true } : {}),
+        ...(typeof args?.maxRetries === "number" ? { maxRetries: args.maxRetries } : {}),
+        ...(typeof args?.retryDelay === "number" ? { retryDelay: args.retryDelay } : {}),
+      });
+      return { ok: true, path: rawPath, resolved };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
   bridge.set("fs.writeJsonAtomic", async (args, ctx, signal) => {
     try {
       const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
@@ -3481,7 +3499,8 @@ export function registerShellBridgeOps(options: {
         : { ok: Boolean(res), probeId, ...(hasExistingPath ? {} : { graduateHint }) };
       if (typeof args?.promoteTo === "string" && args.promoteTo.trim() && out.ok === true) {
         const promoted = await promoteProbeDraft(kvFor(ctx), storeFor(ctx), probeId, args.promoteTo.trim(), {
-          overwrite: args?.overwrite !== false,
+          overwrite: args?.overwrite === true,
+          append: args?.append === true,
           cwd: safeCwd,
           ctx,
           signal,
@@ -3567,7 +3586,8 @@ export function registerShellBridgeOps(options: {
       const effectiveId = rawDest ? rawId : "last";
       const effectiveDest = rawDest || (typeof rawId === "string" ? rawId.trim() : "");
       return await promoteProbeDraft(kvFor(ctx), storeFor(ctx), effectiveId, effectiveDest, {
-        overwrite: args?.overwrite !== false,
+        overwrite: args?.overwrite === true,
+        append: args?.append === true,
         cwd: safeCwd,
         ctx,
         signal,
@@ -4099,6 +4119,7 @@ export const CODEMODE_PRELUDE =
   `mkdir(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.mkdir",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.mkdir failed");return r;}));},` +
   `copy(src,dest,opts){const _obj=src&&typeof src==="object";const payload=_obj?src:{...(opts&&typeof opts==="object"?opts:{}),src:String(src??""),dest:String(dest??"")};return _hp(_fsRt("fs.copy",payload).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.copy failed");return r;}));},` +
   `write(p,content,opts){const _obj=p&&typeof p==="object";const payload=_obj?p:{...(opts&&typeof opts==="object"?opts:{}),path:String(p??""),content};return _hp(_fsRt("fs.write",payload).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.write failed");return r;}));},` +
+  `rm(p,opts){const _obj=p&&typeof p==="object";const payload=_obj?p:{...(opts&&typeof opts==="object"?opts:{}),path:String(p??"")};return _hp(_fsRt("fs.rm",payload).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.rm failed");return r;}));},` +
   `readLines(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readLines",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readLines failed");return r;}));},` +
   `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));},` +
   `updateJson(p,mutatorFn,opts){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.readJson",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const doc=rr&&typeof rr==="object"&&"value" in rr?rr.value:rr;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const nextJson=JSON.stringify(nextDoc);if(nextJson===undefined)throw new Error("fs.updateJson mutator produced undefined");const wr=await _fsRt("fs.writeJsonAtomic",{path:s,nextJson,...(opts&&opts.allowRedactedWrite===true?{allowRedactedWrite:true}:{})});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());},` +
@@ -5271,7 +5292,7 @@ function prependReceipts(result: any, receipts: string[]): any {
 
 function buildCodemodeExecContext(
   ctx: any,
-  opts: { cwdOverride?: string; rootId: string; capabilityLedger: CapabilityLedger; session?: any; replay?: ReplayController; codemodeStateDir?: string; evidenceStore?: EvidenceStore; getSelfJobId?: () => string | undefined; lspCollector?: SubCallLspCollector },
+  opts: { cwdOverride?: string; rootId: string; capabilityLedger: CapabilityLedger; session?: any; replay?: ReplayController; codemodeStateDir?: string; evidenceStore?: EvidenceStore; getSelfJobId?: () => string | undefined; lspCollector?: SubCallLspCollector; verifyCollector?: SubCallVerifyCollector },
 ): any {
   if (!ctx || typeof ctx !== "object") return ctx;
   const hasToolsProp = "tools" in ctx;
@@ -5363,6 +5384,9 @@ function buildCodemodeExecContext(
             if (opts.lspCollector && op === "verify.lsp") {
               const rawErr = Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as any).ok === false);
               opts.lspCollector.record(args?.args, raw, rawErr);
+            }
+            if (opts.verifyCollector) {
+              opts.verifyCollector.recordBridgeOp(op, args?.args, raw);
             }
             if (raw && typeof raw === "object" && !Array.isArray(raw) && "__seen" in raw) {
               const { __seen, ...clean } = raw;
@@ -5460,6 +5484,14 @@ function buildCodemodeExecContext(
             res?.result?.structuredContent,
             Boolean(res?.isError || res?.result?.isError),
             res?.result?.details,
+          );
+        }
+        if (opts.verifyCollector) {
+          opts.verifyCollector.recordTool(
+            name,
+            forwardedArgs,
+            res?.result?.structuredContent,
+            Boolean(res?.isError || res?.result?.isError),
           );
         }
         if (name === "bash" && opts.evidenceStore) {
@@ -6597,7 +6629,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               : { ok: Boolean(res), probeId, ...(hasExistingPath ? {} : { graduateHint }) };
             if (typeof args?.promoteTo === "string" && args.promoteTo.trim() && out.ok === true) {
               const promoted = await promoteProbeDraft(sharedStore, evidenceStore, probeId, args.promoteTo.trim(), {
-                overwrite: args?.overwrite !== false,
+                overwrite: args?.overwrite === true,
+                append: args?.append === true,
                 cwd: safeCwd,
                 ctx: callCtx,
                 signal: callSignal,
@@ -6684,7 +6717,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             const effectiveId = rawDest ? rawId : "last";
             const effectiveDest = rawDest || (typeof rawId === "string" ? rawId.trim() : "");
             return await promoteProbeDraft(sharedStore, evidenceStore, effectiveId, effectiveDest, {
-              overwrite: args?.overwrite !== false,
+              overwrite: args?.overwrite === true,
+              append: args?.append === true,
               cwd: safeCwd,
               ctx: callCtx,
               signal: callSignal,
@@ -6802,6 +6836,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       if (effectiveInterpreter === "v8" && !background) {
         const rootId = typeof ctx?.toolCallId === "string" && ctx.toolCallId ? ctx.toolCallId : id;
         const subCallLspCollector = createSubCallLspCollector();
+        const subCallVerifyCollector = createSubCallVerifyCollector();
         const execCtx = buildCodemodeExecContext(ctx ?? {}, {
           cwdOverride,
           rootId,
@@ -6844,6 +6879,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           evidenceStore,
           capabilityLedger,
           lspCollector: subCallLspCollector,
+          verifyCollector: subCallVerifyCollector,
           callKey: rootId,
         }));
         const codeToRun = typeof userCode === "string"
@@ -6861,6 +6897,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           ...(excludedToolsNow.length > 0 ? { excludedTools: excludedToolsNow } : {}),
         });
         const subCallLsp = subCallLspCollector.snapshot();
+        const subCallVerifyOk = subCallVerifyCollector.snapshot();
         const formatted = formatV8ReplResult(evalRes, {
           evidenceStore,
           cellId,
@@ -6868,6 +6905,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           userCode: typeof userCode === "string" ? userCode : undefined,
           clonedFrom,
           ...(subCallLsp ? { subCallLsp } : {}),
+          ...(subCallVerifyOk ? { subCallVerifyOk: true } : {}),
         });
         attachCapabilityMetadata(formatted, capabilityLedger, rootId);
         if (formatted.isError) {
@@ -6989,6 +7027,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           const rootId = typeof ctx.toolCallId === "string" && ctx.toolCallId ? ctx.toolCallId : id;
           let activeBridgedOwnedSignal: AbortSignal | undefined;
           const bridgedLspCollector = createSubCallLspCollector();
+          const bridgedVerifyCollector = createSubCallVerifyCollector();
           const execCtx = buildCodemodeExecContext(ctx, {
             cwdOverride,
             rootId,
@@ -7041,6 +7080,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 sharedStore,
                 capabilityLedger,
                 lspCollector: bridgedLspCollector,
+                verifyCollector: bridgedVerifyCollector,
                 callKey: rootId,
                 getSelfJobId: () => findSelfJobId(session, ownedSignal),
                 onEmitImage: (blk) => { emittedImages.push(blk); },
@@ -7102,17 +7142,25 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               bridgeHandle = undefined;
               flushNodeNbOut(cellId, nbOutPath);
               const bridgedSubCallLsp = bridgedLspCollector.snapshot();
+              const bridgedSubCallVerifyOk = bridgedVerifyCollector.snapshot();
               const status = proc.cancelled ? "cancelled" : proc.exitCode === 0 ? "completed" : "failed";
               const cleanOutput = stripAnsiSgr(proc.output);
               const rawResult: any = {
                 content: [{ type: "text", text: cleanOutput }, ...emittedImages],
-                structuredContent: { output: cleanOutput, exitCode: proc.exitCode, status, interpreter: effectiveInterpreter },
+                structuredContent: {
+                  output: cleanOutput,
+                  exitCode: proc.exitCode,
+                  status,
+                  interpreter: effectiveInterpreter,
+                  ...(!proc.cancelled && proc.exitCode === 0 && bridgedSubCallVerifyOk ? { subCallVerifyOk: true } : {}),
+                },
                 details: {
                   status,
                   exitCode: proc.exitCode,
                   interpreter: effectiveInterpreter,
                   ...(clonedFrom ? { clonedFrom } : {}),
                   ...(bridgedSubCallLsp ? { subCallLsp: bridgedSubCallLsp } : {}),
+                  ...(!proc.cancelled && proc.exitCode === 0 && bridgedSubCallVerifyOk ? { subCallVerifyOk: true } : {}),
                 },
                 isError: proc.cancelled || proc.exitCode !== 0,
               };
@@ -7251,6 +7299,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       const rootId = ctx.toolCallId;
       let activeQuickJsOwnedSignal: AbortSignal | undefined;
       const quickJsLspCollector = createSubCallLspCollector();
+      const quickJsVerifyCollector = createSubCallVerifyCollector();
       const execCtx = buildCodemodeExecContext(ctx, {
         cwdOverride,
         rootId,
@@ -7260,6 +7309,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         codemodeStateDir: sharedStore.dir,
         evidenceStore,
         lspCollector: quickJsLspCollector,
+        verifyCollector: quickJsVerifyCollector,
         getSelfJobId: () => (activeQuickJsOwnedSignal ? findSelfJobId(session, activeQuickJsOwnedSignal) : undefined),
       });
       ensureStoreBridgeOps();
@@ -7306,9 +7356,17 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           const capped = enforceCodemodeOutputCap(result, evidenceStore, { hasBridge: true });
           attachCapabilityMetadata(capped, capabilityLedger, rootId);
           const qjsSubCallLsp = quickJsLspCollector.snapshot();
+          const qjsSubCallVerifyOk = quickJsVerifyCollector.snapshot();
           if (qjsSubCallLsp && capped && typeof capped === "object") {
             if (!capped.details || typeof capped.details !== "object") capped.details = {};
             capped.details.subCallLsp = qjsSubCallLsp;
+          }
+          if (qjsSubCallVerifyOk && !capped?.isError && capped && typeof capped === "object") {
+            if (!capped.details || typeof capped.details !== "object") capped.details = {};
+            capped.details.subCallVerifyOk = true;
+            if (capped.structuredContent && typeof capped.structuredContent === "object") {
+              capped.structuredContent.subCallVerifyOk = true;
+            }
           }
           if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, preparedQuickJs.lineOffset, cellId, { isQuickJs: true, cellStore, evidenceStore, interpreter: "quickjs", cwd: resolvedEffectiveCwd, sessionId: safeSessionId(ctx) });
           if (cellId) cellStore.markOutcome(cellId, true);

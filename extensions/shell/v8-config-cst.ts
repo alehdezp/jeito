@@ -25,6 +25,7 @@ export interface ConfigCstOptions {
     path: string,
     nextContent: string,
     opts?: ConfigCstSaveOptions,
+    originalText?: string,
   ) => Promise<Record<string, unknown>>;
 }
 
@@ -94,6 +95,7 @@ async function commitConfigCstDocument(
   doc: ConfigCstDocument,
   saveFile?: ConfigCstOptions["saveFile"],
   opts?: ConfigCstSaveOptions,
+  onSaved?: (nextText: string) => void,
 ): Promise<Record<string, unknown>> {
   if (!doc.path) {
     throw new Error(`${doc.kind}().save() requires a file path (open via read("path") first)`);
@@ -105,7 +107,11 @@ async function commitConfigCstDocument(
   if (!saveFile) {
     throw new Error(`${doc.kind}().save() is not connected to an edit/commit handler in this context`);
   }
-  return await saveFile(doc.path, nextText, opts);
+  const res = await saveFile(doc.path, nextText, opts, doc.originalText);
+  if (opts?.dryRun !== true && res && res.ok !== false) {
+    onSaved?.(nextText);
+  }
+  return res;
 }
 
 // ============================================================================
@@ -115,13 +121,16 @@ async function commitConfigCstDocument(
 export function createYamlCstDocument(rawText: string, opts: ConfigCstOptions = {}): ConfigCstDocument {
   const YAML = getLazyYaml();
   const doc = YAML.parseDocument(rawText, { keepSourceTokens: true });
+  let savedOriginalText = rawText;
 
   const handle: ConfigCstDocument = {
     [CONFIG_CST_BRAND]: true,
     kind: "yaml",
     path: opts.path,
     hash: opts.hash,
-    originalText: rawText,
+    get originalText() {
+      return savedOriginalText;
+    },
     get data() {
       return doc.toJS();
     },
@@ -156,14 +165,16 @@ export function createYamlCstDocument(rawText: string, opts: ConfigCstOptions = 
       return doc.toString();
     },
     async save(saveOpts?: ConfigCstSaveOptions) {
-      return await commitConfigCstDocument(this, opts.saveFile, saveOpts);
+      return await commitConfigCstDocument(this, opts.saveFile, saveOpts, (nextText) => {
+        savedOriginalText = nextText;
+      });
     },
     toJSON() {
       return {
         kind: "yaml",
         ...(opts.path ? { path: opts.path } : {}),
         ...(opts.hash ? { hash: opts.hash } : {}),
-        changed: doc.toString() !== rawText,
+        changed: doc.toString() !== savedOriginalText,
         data: doc.toJS(),
       };
     },
@@ -179,6 +190,7 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
   const jsonc = getLazyJsonc();
   const formattingOptions = detectIndentation(rawText);
   let currentText = rawText;
+  let savedOriginalText = rawText;
 
   const parseData = () => {
     const errors: JsoncParser.ParseError[] = [];
@@ -190,7 +202,9 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
     kind: "jsonc",
     path: opts.path,
     hash: opts.hash,
-    originalText: rawText,
+    get originalText() {
+      return savedOriginalText;
+    },
     get data() {
       return parseData();
     },
@@ -228,14 +242,16 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
       return currentText;
     },
     async save(saveOpts?: ConfigCstSaveOptions) {
-      return await commitConfigCstDocument(this, opts.saveFile, saveOpts);
+      return await commitConfigCstDocument(this, opts.saveFile, saveOpts, (nextText) => {
+        savedOriginalText = nextText;
+      });
     },
     toJSON() {
       return {
         kind: "jsonc",
         ...(opts.path ? { path: opts.path } : {}),
         ...(opts.hash ? { hash: opts.hash } : {}),
-        changed: currentText !== rawText,
+        changed: currentText !== savedOriginalText,
         data: parseData(),
       };
     },
@@ -561,8 +577,13 @@ function setDeepObjectValue(root: Record<string, unknown>, path: string[], value
   }
 }
 
-function ensureTableTarget(root: Record<string, unknown>, path: string[], isArrayTable: boolean): Record<string, unknown> {
+function ensureTableTarget(
+  root: Record<string, unknown>,
+  path: string[],
+  isArrayTable: boolean,
+): { target: Record<string, unknown>; canonicalPath: string[] } {
   let cur: Record<string, unknown> = root;
+  const canonicalPath: string[] = [];
   for (let i = 0; i < path.length; i++) {
     const seg = path[i]!;
     const isLast = i === path.length - 1;
@@ -571,20 +592,24 @@ function ensureTableTarget(root: Record<string, unknown>, path: string[], isArra
       const arr = cur[seg] as unknown[];
       const elem: Record<string, unknown> = {};
       arr.push(elem);
-      return elem;
+      canonicalPath.push(seg, String(arr.length - 1));
+      return { target: elem, canonicalPath };
     }
     const existing = cur[seg];
     if (Array.isArray(existing) && existing.length > 0 && typeof existing[existing.length - 1] === "object") {
+      canonicalPath.push(seg, String(existing.length - 1));
       cur = existing[existing.length - 1] as Record<string, unknown>;
     } else if (existing && typeof existing === "object" && !Array.isArray(existing)) {
+      canonicalPath.push(seg);
       cur = existing as Record<string, unknown>;
     } else {
       const next: Record<string, unknown> = {};
       cur[seg] = next;
+      canonicalPath.push(seg);
       cur = next;
     }
   }
-  return cur;
+  return { target: cur, canonicalPath };
 }
 
 function parseTomlCst(src: string): ParsedTomlCst {
@@ -621,8 +646,9 @@ function parseTomlCst(src: string): ParsedTomlCst {
       while (lineEnd < src.length && src[lineEnd] !== "\n") lineEnd++;
       if (src[lineEnd] === "\n") lineEnd++;
 
-      currentSectionPath = headerKeys.keys;
-      currentTarget = ensureTableTarget(data, currentSectionPath, isArrayTable);
+      const ensured = ensureTableTarget(data, headerKeys.keys, isArrayTable);
+      currentSectionPath = ensured.canonicalPath;
+      currentTarget = ensured.target;
       currentSection = {
         path: [...currentSectionPath],
         isArrayTable,
@@ -716,6 +742,7 @@ function getDeepValue(obj: unknown, path: Array<string | number>): unknown {
 
 export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = {}): ConfigCstDocument {
   let currentText = rawText;
+  let savedOriginalText = rawText;
 
   const parseNow = () => parseTomlCst(currentText);
 
@@ -724,7 +751,9 @@ export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = 
     kind: "toml",
     path: opts.path,
     hash: opts.hash,
-    originalText: rawText,
+    get originalText() {
+      return savedOriginalText;
+    },
     get data() {
       return parseNow().data;
     },
@@ -846,14 +875,16 @@ export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = 
       return currentText;
     },
     async save(saveOpts?: ConfigCstSaveOptions) {
-      return await commitConfigCstDocument(this, opts.saveFile, saveOpts);
+      return await commitConfigCstDocument(this, opts.saveFile, saveOpts, (nextText) => {
+        savedOriginalText = nextText;
+      });
     },
     toJSON() {
       return {
         kind: "toml",
         ...(opts.path ? { path: opts.path } : {}),
         ...(opts.hash ? { hash: opts.hash } : {}),
-        changed: currentText !== rawText,
+        changed: currentText !== savedOriginalText,
         data: parseNow().data,
       };
     },

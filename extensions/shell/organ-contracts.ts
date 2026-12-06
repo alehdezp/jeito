@@ -383,6 +383,18 @@ export const ORGAN_CONTRACTS = {
       };
     },
   },
+  "fs.rm": {
+    mutates: false,
+    normalize: ([a0, a1]) => {
+      const obj0 = asObj(a0);
+      const obj1 = asObj(a1);
+      return {
+        payload: obj0
+          ? { ...obj0 }
+          : { path: String(a0 ?? ""), ...(obj1 ?? {}) },
+      };
+    },
+  },
   "fs.updateJson": { bridgeOp: "fs.writeJsonAtomic", mutates: true, clientHook: "fs.updateJson" },
   "fs.transform": { bridgeOp: "fs.writeBatchAtomic", mutates: true, clientHook: "fs.transform" },
 
@@ -1044,6 +1056,11 @@ class _FsNs:
         r = _rpc("bridge", "fs.write", {"path": str(path), "content": content, **opts})
         if isinstance(r, dict) and r.get("ok") is False:
             raise RuntimeError(r.get("error") or "fs.write failed")
+        return r
+    def rm(self, path, **opts):
+        r = _rpc("bridge", "fs.rm", {"path": str(path), **opts})
+        if isinstance(r, dict) and r.get("ok") is False:
+            raise RuntimeError(r.get("error") or "fs.rm failed")
         return r
     def updateJson(self, path, mutator_fn, **opts):
         if not callable(mutator_fn):

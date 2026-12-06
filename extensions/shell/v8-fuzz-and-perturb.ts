@@ -1,6 +1,6 @@
 // Counterexample Shrinking (`fc` + `Decimal` + `probe.fuzz`) & Perturbed-World Oracles
 // (`verify.perturb`: Crash-Reopen Commutativity + Decimal-Midpoint Shadow Sweep + Changed-Line Mutants).
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -24,6 +24,7 @@ import type * as TsType from "typescript";
 import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
 import { computeLineDiffHunks } from "./v8-patch-object.ts";
 import { parseUnifiedDiffText, splitLogicalLines } from "./v8-tool-decorators.ts";
+import { applySafeTwinOverlayEntry, runShellWithGroupTimeout } from "./v8-trace-engine.ts";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -1246,14 +1247,7 @@ function materializeEphemeralTwin(
 
   if (patchOverlay) {
     for (const [rel, content] of Object.entries(patchOverlay)) {
-      const targetAbs = resolve(twinDir, rel);
-      if (!targetAbs.startsWith(twinDir)) continue;
-      if (content === null) {
-        try { rmSync(targetAbs, { force: true }); } catch {}
-      } else {
-        mkdirSync(dirname(targetAbs), { recursive: true });
-        writeFileSync(targetAbs, content, "utf8");
-      }
+      applySafeTwinOverlayEntry(twinDir, rel, content);
     }
   }
   return twinDir;
@@ -1306,17 +1300,16 @@ function autoDetectFastTestCommand(cwd: string, relFiles: string[]): string | nu
   return null;
 }
 
-function runShellSync(cmd: string, cwd: string, timeoutMs: number): { ok: boolean; exitCode: number; output: string } {
-  const res = spawnSync("/bin/sh", ["-lc", cmd], {
+async function runShellAsync(cmd: string, cwd: string, timeoutMs: number): Promise<{ ok: boolean; exitCode: number; output: string }> {
+  const res = await runShellWithGroupTimeout({
+    command: cmd,
     cwd,
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 2 * 1024 * 1024,
+    timeoutMs,
+    maxOutputBytes: 2 * 1024 * 1024,
   });
-  const exitCode = typeof res.status === "number" ? res.status : 1;
   return {
-    ok: exitCode === 0 && !res.error,
-    exitCode,
+    ok: res.ok,
+    exitCode: res.exitCode,
     output: redactSecretsText([res.stdout || "", res.stderr || ""].filter(Boolean).join("\n")).slice(-1000),
   };
 }
@@ -1432,7 +1425,7 @@ export async function runVerifyPerturb(
         if (candidates.length === 0) {
           mutantsOut.skippedReason = "No mutable operators/guards found on changed lines";
         } else {
-          const baseline = runShellSync(testCmd, twinDir, timeoutMs);
+          const baseline = await runShellAsync(testCmd, twinDir, timeoutMs);
           if (!baseline.ok) {
             mutantsOut.skippedReason = `Baseline test command failed (exit ${baseline.exitCode}); skipped mutant sweep`;
           } else {
@@ -1450,7 +1443,7 @@ export async function runVerifyPerturb(
               writeFileSync(targetAbs, lines.join(eol), "utf8");
               mutantsOut.total++;
               try {
-                const run = runShellSync(testCmd, twinDir, timeoutMs);
+                const run = await runShellAsync(testCmd, twinDir, timeoutMs);
                 if (run.ok) {
                   mutantsOut.survived++;
                   mutantsOut.survivors.push({
