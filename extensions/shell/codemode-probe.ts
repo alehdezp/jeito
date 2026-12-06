@@ -3,7 +3,7 @@
 // keeping standalone `extensions/shell` 100% functional with zero workspace dirt.
 
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   cpSync,
   type Dirent,
@@ -3019,13 +3019,303 @@ export function assertSafeWorkspaceWritePath(
   return { absPath: canonDest, relPath: canonRel };
 }
 
+interface ParsedJsImportBlock {
+  startLine: number;
+  endLine: number; // exclusive
+  raw: string;
+  norm: string;
+  isTypeOnly: boolean;
+  specifier?: string;
+  defaultLocal?: string;
+  namespaceLocal?: string;
+  named: Array<{ raw: string; local: string }>;
+  sideEffectOnly: boolean;
+}
+
+function parseJsImportBlocks(lines: string[]): { blocks: ParsedJsImportBlock[]; bodyStartLine: number } {
+  const blocks: ParsedJsImportBlock[] = [];
+  let i = 0;
+  let lastImportEnd = 0;
+  while (i < lines.length) {
+    const trimmed = lines[i]!.trim();
+    if (
+      trimmed === ""
+      || trimmed.startsWith("//")
+      || trimmed.startsWith("#!")
+      || trimmed === '"use strict";'
+      || trimmed === "'use strict';"
+    ) {
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith("/*")) {
+      while (i < lines.length && !lines[i]!.includes("*/")) i++;
+      i++;
+      continue;
+    }
+    if (/^import(?:\s|$|\{|\"|\'|\*)/.test(trimmed) && !/^import\s*\(/.test(trimmed) && !/^import\s*\./.test(trimmed)) {
+      const startLine = i;
+      let acc = lines[i]!;
+      let braceDepth = 0;
+      const countBraces = (s: string) => {
+        for (const ch of s) {
+          if (ch === "{") braceDepth++;
+          else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        }
+      };
+      countBraces(acc);
+      const isCompleteImport = (text: string) =>
+        braceDepth === 0
+        && (/\bfrom\s+["'][^"']+["']\s*;?\s*(?:\/\/.*)?$/.test(text.trim())
+          || /^import\s+["'][^"']+["']\s*;?\s*(?:\/\/.*)?$/.test(text.trim()));
+      while (!isCompleteImport(acc) && i + 1 < lines.length) {
+        i++;
+        acc += `\n${lines[i]!}`;
+        countBraces(lines[i]!);
+      }
+      i++;
+      lastImportEnd = i;
+      const raw = acc;
+      const norm = raw.replace(/\s+/g, " ").trim().replace(/;$/, "");
+      const sideEffectM = /^import\s+["']([^"']+)["']/.exec(norm);
+      if (sideEffectM) {
+        blocks.push({
+          startLine,
+          endLine: i,
+          raw,
+          norm,
+          isTypeOnly: false,
+          specifier: sideEffectM[1]!,
+          named: [],
+          sideEffectOnly: true,
+        });
+        continue;
+      }
+      const fromM = /^import\s+(type\s+)?([\s\S]+?)\s+from\s+["']([^"']+)["']/.exec(norm);
+      if (!fromM) {
+        blocks.push({ startLine, endLine: i, raw, norm, isTypeOnly: false, named: [], sideEffectOnly: false });
+        continue;
+      }
+      const isTypeOnly = Boolean(fromM[1]);
+      const clause = fromM[2]!.trim();
+      const specifier = fromM[3]!;
+      let defaultLocal: string | undefined;
+      let namespaceLocal: string | undefined;
+      const named: Array<{ raw: string; local: string }> = [];
+      const braceIdx = clause.indexOf("{");
+      const beforeBrace = (braceIdx >= 0 ? clause.slice(0, braceIdx) : clause).replace(/,\s*$/, "").trim();
+      if (beforeBrace) {
+        const nsM = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(beforeBrace);
+        if (nsM?.[1]) namespaceLocal = nsM[1];
+        else if (/^[A-Za-z_$][\w$]*$/.test(beforeBrace)) defaultLocal = beforeBrace;
+        else {
+          const parts = beforeBrace.split(",").map((s) => s.trim()).filter(Boolean);
+          for (const p of parts) {
+            const pNs = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(p);
+            if (pNs?.[1]) namespaceLocal = pNs[1];
+            else if (/^[A-Za-z_$][\w$]*$/.test(p)) defaultLocal = p;
+          }
+        }
+      }
+      if (braceIdx >= 0) {
+        const closeIdx = clause.lastIndexOf("}");
+        const inner = closeIdx > braceIdx ? clause.slice(braceIdx + 1, closeIdx) : "";
+        for (const item of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
+          const noType = item.replace(/^type\s+/, "").trim();
+          const asM = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(noType);
+          const local = asM?.[2] ?? (/^[A-Za-z_$][\w$]*$/.test(noType) ? noType : "");
+          if (local) named.push({ raw: item, local });
+        }
+      }
+      blocks.push({
+        startLine,
+        endLine: i,
+        raw,
+        norm,
+        isTypeOnly,
+        specifier,
+        ...(defaultLocal ? { defaultLocal } : {}),
+        ...(namespaceLocal ? { namespaceLocal } : {}),
+        named,
+        sideEffectOnly: false,
+      });
+      continue;
+    }
+    break;
+  }
+  return { blocks, bodyStartLine: lastImportEnd };
+}
+
+function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: string, destPath: string): string {
+  const eol = existingCode.includes("\r\n") ? "\r\n" : "\n";
+  const isPy = /\.py$/i.test(destPath);
+  const existingLines = existingCode.replace(/\r\n/g, "\n").split("\n");
+  const probeLines = probeCode.replace(/\r\n/g, "\n").split("\n");
+
+  if (isPy) {
+    const parsePyImports = (lines: string[]): { imports: Array<{ start: number; end: number; raw: string; norm: string }>; bodyStart: number } => {
+      const imports: Array<{ start: number; end: number; raw: string; norm: string }> = [];
+      let i = 0;
+      let lastEnd = 0;
+      while (i < lines.length) {
+        const t = lines[i]!.trim();
+        if (t === "" || t.startsWith("#")) {
+          i++;
+          continue;
+        }
+        if (/^(?:from\s+\S+\s+import\b|import\s+\S+)/.test(t)) {
+          const start = i;
+          let acc = lines[i]!;
+          let parenDepth = (acc.match(/\(/g)?.length ?? 0) - (acc.match(/\)/g)?.length ?? 0);
+          while (parenDepth > 0 && i + 1 < lines.length) {
+            i++;
+            acc += `\n${lines[i]!}`;
+            parenDepth += (lines[i]!.match(/\(/g)?.length ?? 0) - (lines[i]!.match(/\)/g)?.length ?? 0);
+          }
+          i++;
+          lastEnd = i;
+          imports.push({ start, end: i, raw: acc, norm: acc.replace(/\s+/g, " ").trim() });
+          continue;
+        }
+        break;
+      }
+      return { imports, bodyStart: lastEnd };
+    };
+    const ex = parsePyImports(existingLines);
+    const pr = parsePyImports(probeLines);
+    const seen = new Set(ex.imports.map((im) => im.norm));
+    const newImports = pr.imports.filter((im) => !seen.has(im.norm)).map((im) => im.raw);
+    const probeBody = probeLines.slice(pr.bodyStart).join("\n").trim();
+    const insertAt = ex.bodyStart;
+    const mergedLines = [
+      ...existingLines.slice(0, insertAt),
+      ...newImports,
+      ...existingLines.slice(insertAt),
+    ];
+    const baseText = mergedLines.join("\n").trimEnd();
+    const finalText = probeBody ? `${baseText}\n\n${probeBody}\n` : `${baseText}\n`;
+    return eol === "\r\n" ? finalText.replace(/\n/g, "\r\n") : finalText;
+  }
+
+  const ex = parseJsImportBlocks(existingLines);
+  const pr = parseJsImportBlocks(probeLines);
+  const seenNorms = new Set(ex.blocks.map((b) => b.norm));
+  const boundLocals = new Set<string>();
+  const seenSideEffects = new Set<string>();
+  for (const b of ex.blocks) {
+    if (b.sideEffectOnly && b.specifier) seenSideEffects.add(b.specifier);
+    if (b.defaultLocal) boundLocals.add(b.defaultLocal);
+    if (b.namespaceLocal) boundLocals.add(b.namespaceLocal);
+    for (const n of b.named) boundLocals.add(n.local);
+  }
+
+  // Track per-existing-block named additions so we can cleanly merge `import { a } from "m"` + `import { a, b } from "m"` -> `import { a, b } from "m"`
+  const mergedNamedByBlockIdx = new Map<number, string[]>();
+  const extraImportLines: string[] = [];
+
+  for (const pb of pr.blocks) {
+    if (seenNorms.has(pb.norm)) continue;
+    if (pb.sideEffectOnly) {
+      if (pb.specifier && seenSideEffects.has(pb.specifier)) continue;
+      if (pb.specifier) seenSideEffects.add(pb.specifier);
+      extraImportLines.push(pb.raw);
+      seenNorms.add(pb.norm);
+      continue;
+    }
+    const freshDefault = pb.defaultLocal && !boundLocals.has(pb.defaultLocal) ? pb.defaultLocal : undefined;
+    const freshNs = pb.namespaceLocal && !boundLocals.has(pb.namespaceLocal) ? pb.namespaceLocal : undefined;
+    const freshNamed = pb.named.filter((n) => !boundLocals.has(n.local));
+
+    if (!pb.specifier) {
+      extraImportLines.push(pb.raw);
+      seenNorms.add(pb.norm);
+      continue;
+    }
+    if (!freshDefault && !freshNs && freshNamed.length === 0) {
+      continue;
+    }
+    // If only named specifiers are new and existing file already has a matching named import for this specifier, merge into it!
+    if (!freshDefault && !freshNs && freshNamed.length > 0) {
+      const existingIdx = ex.blocks.findIndex(
+        (eb) =>
+          !eb.sideEffectOnly
+          && eb.specifier === pb.specifier
+          && eb.isTypeOnly === pb.isTypeOnly
+          && eb.named.length > 0,
+      );
+      if (existingIdx >= 0) {
+        const bucket = mergedNamedByBlockIdx.get(existingIdx) ?? [];
+        for (const n of freshNamed) {
+          bucket.push(n.raw);
+          boundLocals.add(n.local);
+        }
+        mergedNamedByBlockIdx.set(existingIdx, bucket);
+        continue;
+      }
+    }
+    if (freshDefault) boundLocals.add(freshDefault);
+    if (freshNs) boundLocals.add(freshNs);
+    for (const n of freshNamed) boundLocals.add(n.local);
+
+    const typePrefix = pb.isTypeOnly ? "type " : "";
+    const clauseParts: string[] = [];
+    if (freshDefault) clauseParts.push(freshDefault);
+    if (freshNs) clauseParts.push(`* as ${freshNs}`);
+    if (freshNamed.length > 0) clauseParts.push(`{ ${freshNamed.map((n) => n.raw).join(", ")} }`);
+    if (clauseParts.length > 0) {
+      const stmt = `import ${typePrefix}${clauseParts.join(", ")} from ${JSON.stringify(pb.specifier)};`;
+      extraImportLines.push(stmt);
+      seenNorms.add(stmt.replace(/;$/, ""));
+    }
+  }
+
+  // Rebuild existing lines with any merged named imports spliced in cleanly
+  const rebuiltExisting: string[] = [];
+  let cursor = 0;
+  for (let bIdx = 0; bIdx < ex.blocks.length; bIdx++) {
+    const eb = ex.blocks[bIdx]!;
+    while (cursor < eb.startLine) {
+      rebuiltExisting.push(existingLines[cursor++]!);
+    }
+    const additions = mergedNamedByBlockIdx.get(bIdx);
+    if (additions && additions.length > 0) {
+      const closeBrace = eb.raw.lastIndexOf("}");
+      if (closeBrace >= 0) {
+        const beforeClose = eb.raw.slice(0, closeBrace);
+        const afterClose = eb.raw.slice(closeBrace);
+        const trimmedBefore = beforeClose.trimEnd();
+        const needsComma = !trimmedBefore.endsWith(",") && !trimmedBefore.endsWith("{");
+        const updatedRaw = `${trimmedBefore}${needsComma ? "," : ""} ${additions.join(", ")} ${afterClose}`;
+        rebuiltExisting.push(...updatedRaw.split("\n"));
+      } else {
+        rebuiltExisting.push(...eb.raw.split("\n"));
+      }
+    } else {
+      rebuiltExisting.push(...eb.raw.split("\n"));
+    }
+    cursor = eb.endLine;
+  }
+  const insertExtraAt = rebuiltExisting.length;
+  if (extraImportLines.length > 0) {
+    rebuiltExisting.splice(insertExtraAt, 0, ...extraImportLines);
+  }
+  while (cursor < existingLines.length) {
+    rebuiltExisting.push(existingLines[cursor++]!);
+  }
+
+  const probeBody = probeLines.slice(pr.bodyStartLine).join("\n").trim();
+  const baseText = rebuiltExisting.join("\n").trimEnd();
+  const finalText = probeBody ? `${baseText}\n\n${probeBody}\n` : `${baseText}\n`;
+  return eol === "\r\n" ? finalText.replace(/\n/g, "\r\n") : finalText;
+}
+
 export async function promoteProbeDraft(
   sharedStore: CodemodeSharedStore,
   evidenceStore: EvidenceStore | undefined,
   rawId: unknown,
-  destPath?: string | { overwrite?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal; restricted?: boolean },
-  opts: { overwrite?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal; restricted?: boolean } = {},
-): Promise<{ ok: true; probeId: string; path: string; hash: string; lines: number; bytes: number }> {
+  destPath?: string | { overwrite?: boolean; append?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal; restricted?: boolean },
+  opts: { overwrite?: boolean; append?: boolean; cwd?: string; ctx?: any; signal?: AbortSignal; restricted?: boolean } = {},
+): Promise<{ ok: true; probeId: string; path: string; hash: string; lines: number; bytes: number; mode?: "created" | "overwritten" | "appended" }> {
   let effectiveRawId = rawId;
   let effectiveDestPath = typeof destPath === "string" ? destPath : "";
   let effectiveOpts = opts;
@@ -3046,20 +3336,40 @@ export async function promoteProbeDraft(
     restricted: effectiveOpts.restricted,
     ctx: effectiveOpts.ctx,
   });
-  const overwrite = effectiveOpts.overwrite !== false;
-  if (!overwrite && existsSync(absPath)) {
-    throw new Error(`Destination already exists (pass overwrite: true): ${relPath}`);
+  const existed = existsSync(absPath);
+  const append = effectiveOpts.append === true;
+  const overwrite = effectiveOpts.overwrite === true;
+  if (existed && !overwrite && !append) {
+    throw new Error(
+      `Destination already exists: ${relPath} (pass { append: true } to merge imports & append to this test file, or { overwrite: true } to replace it)`,
+    );
   }
+  const finalContent = existed && append
+    ? mergeProbeCodeIntoExistingTestFile(readFileSync(absPath, "utf8"), draft.code, relPath)
+    : draft.code;
+  const mode: "created" | "overwritten" | "appended" = !existed ? "created" : (append ? "appended" : "overwritten");
   mkdirSync(dirname(absPath), { recursive: true });
   const tmpPath = `${absPath}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmpPath, draft.code, { encoding: "utf8" });
+    writeFileSync(tmpPath, finalContent, { encoding: "utf8" });
     renameSync(tmpPath, absPath);
   } catch (err) {
     try { rmSync(tmpPath, { force: true }); } catch {}
     throw err;
   }
-  let hash = computeCellHash(draft.code);
+  const withoutBom = finalContent.charCodeAt(0) === 0xfeff ? finalContent.slice(1) : finalContent;
+  const normalizedForHash = withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[ \t\r]+(?=\n|$)/g, "");
+  let hash = createHash("sha256").update(normalizedForHash).digest("hex").slice(0, 8).toUpperCase();
+  const snapBridge = (globalThis as Record<symbol, any>)[Symbol.for("pi.agent.jeito.snapshotAuthority.v1")];
+  if (snapBridge && typeof snapBridge.recordSnapshotAuthority === "function") {
+    try {
+      const realDest = realpathSync(absPath);
+      const lineCount = finalContent === "" ? 0 : finalContent.split(/\r?\n/).length;
+      const seenLines = Array.from({ length: lineCount }, (_, idx) => idx + 1);
+      const rec = snapBridge.recordSnapshotAuthority(realDest, finalContent, seenLines);
+      if (typeof rec?.tag === "string" && rec.tag) hash = rec.tag.toUpperCase();
+    } catch {}
+  }
   if (typeof effectiveOpts.ctx?.executeTool === "function") {
     try {
       const readRes = await effectiveOpts.ctx.executeTool(
@@ -3083,7 +3393,8 @@ export async function promoteProbeDraft(
     probeId: draft.id,
     path: relPath,
     hash,
-    lines: draft.code.split(/\r?\n/).length,
-    bytes: Buffer.byteLength(draft.code, "utf8"),
+    lines: finalContent.split(/\r?\n/).length,
+    bytes: Buffer.byteLength(finalContent, "utf8"),
+    mode,
   };
 }

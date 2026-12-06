@@ -7,6 +7,9 @@ import {
   copyFileSync,
   existsSync,
   mkdtempSync,
+  openSync,
+  readSync,
+  closeSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -14,8 +17,9 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -777,7 +781,156 @@ function mountTraceCallsView(
 // Auto-Loading Single-Quoted File Literals (`FROM 'path/to/data.json'`)
 // ============================================================================
 
-const FILE_LITERAL_CLAUSE_RE = /\b(FROM|JOIN)\s+'([^'\r\n]+\.(?:json|jsonl|ndjson|csv|tsv))'/gi;
+const SQLITE_FILE_EXT_RE = /\.(?:db|sqlite|sqlite3|db3)$/i;
+const SQLITE_LITERAL_RE = /^(.+\.(?:db|sqlite|sqlite3|db3))(?:[:#]([A-Za-z_][A-Za-z0-9_]*))?$/i;
+const FILE_LITERAL_CLAUSE_RE = /\b(FROM|JOIN)\s+'([^'\r\n]+\.(?:json|jsonl|ndjson|csv|tsv|db|sqlite|sqlite3|db3)(?:[:#][A-Za-z_][A-Za-z0-9_]*)?)'/gi;
+const ATTACH_STMT_RE = /^(\s*ATTACH(?:\s+DATABASE)?\s+)'([^'\r\n]+)'(\s+AS\s+)/i;
+
+function isSqliteMagicFile(absPath: string): boolean {
+  let fd: number | undefined;
+  try {
+    if (!existsSync(absPath)) return false;
+    const st = statSync(absPath);
+    if (!st.isFile() || st.size < 16) return false;
+    fd = openSync(absPath, "r");
+    const buf = Buffer.alloc(16);
+    const bytes = readSync(fd, buf, 0, 16, 0);
+    return bytes === 16 && buf.toString("ascii") === "SQLite format 3\0";
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function resolveDirectSqliteTarget(source: unknown, ctx: SqlEngineContext): string | null {
+  const checkCandidate = (raw: string): string | null => {
+    const clean = stripReadSelector(raw).barePath.trim();
+    if (!clean) return null;
+    const abs = isAbsolute(clean) ? resolve(clean) : resolve(ctx.cwd, clean);
+    if (!existsSync(abs)) return null;
+    if (!SQLITE_FILE_EXT_RE.test(clean) && !isSqliteMagicFile(abs)) return null;
+    if (ctx.isSecretPath?.(abs)) {
+      throw new Error(`Refused secret workspace path in sql(): ${raw}`);
+    }
+    return abs;
+  };
+  if (typeof source === "string") {
+    // Only treat single-line path-like strings without whitespace newlines as direct SQLite file args
+    if (source.includes("\n") || source.includes("\r")) return null;
+    return checkCandidate(source);
+  }
+  if (source && typeof source === "object" && !Array.isArray(source)) {
+    const rec = source as Record<string, unknown>;
+    if (typeof rec.path === "string" && rec.path.trim()) {
+      return checkCandidate(rec.path);
+    }
+  }
+  return null;
+}
+
+function introspectDbTables(
+  db: DatabaseSync,
+  dbSchemaName: string | undefined,
+  aliasPrefix: string | undefined,
+  schemas: LoadedTableSchema[],
+): string[] {
+  const masterRef = dbSchemaName ? `${quoteSqlIdent(dbSchemaName)}.sqlite_master` : "sqlite_master";
+  const pragmaPrefix = dbSchemaName ? `${quoteSqlIdent(dbSchemaName)}.` : "";
+  let names: string[] = [];
+  try {
+    const rows = db.prepare(
+      `SELECT name FROM ${masterRef} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name`,
+    ).all() as Array<{ name?: unknown }>;
+    names = rows.map((r) => String(r.name ?? "")).filter(Boolean);
+  } catch {
+    return [];
+  }
+  for (const tbl of names) {
+    let cols: string[] = [];
+    try {
+      const info = db.prepare(`PRAGMA ${pragmaPrefix}table_info(${quoteSqlIdent(tbl)})`).all() as Array<{ name?: unknown }>;
+      cols = info.map((c) => String(c.name ?? "")).filter(Boolean);
+    } catch {}
+    schemas.push({
+      name: dbSchemaName ? `${dbSchemaName}.${tbl}` : tbl,
+      ...(aliasPrefix ? { aliasLabel: `${aliasPrefix}:${tbl}` } : {}),
+      columns: cols,
+    });
+  }
+  return names;
+}
+
+function attachSqliteReadOnly(db: DatabaseSync, absPath: string, alias: string): void {
+  const uri = `${pathToFileURL(absPath).href}?mode=ro`;
+  try {
+    db.exec(`ATTACH DATABASE '${uri.replace(/'/g, "''")}' AS ${quoteSqlIdent(alias)}`);
+  } catch {
+    db.exec(`ATTACH DATABASE '${absPath.replace(/'/g, "''")}' AS ${quoteSqlIdent(alias)}`);
+  }
+}
+
+function splitSqlStatements(sqlText: string): string[] {
+  const stmts: string[] = [];
+  let start = 0;
+  let i = 0;
+  const len = sqlText.length;
+  while (i < len) {
+    const ch = sqlText[i]!;
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      while (i < len) {
+        if (sqlText[i] === quote) {
+          if (sqlText[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "-" && sqlText[i + 1] === "-") {
+      i += 2;
+      while (i < len && sqlText[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && sqlText[i + 1] === "*") {
+      i += 2;
+      while (i < len && !(sqlText[i] === "*" && sqlText[i + 1] === "/")) i++;
+      if (i < len) i += 2;
+      continue;
+    }
+    if (ch === ";") {
+      const piece = sqlText.slice(start, i).trim();
+      if (piece) stmts.push(piece);
+      start = i + 1;
+    }
+    i++;
+  }
+  const tail = sqlText.slice(start).trim();
+  if (tail) stmts.push(tail);
+  return stmts;
+}
+
+function rewriteAttachPath(stmt: string, ctx: SqlEngineContext): string {
+  return stmt.replace(ATTACH_STMT_RE, (full, prefix: string, rawPath: string, suffix: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed === ":memory:" || trimmed.startsWith("file:")) {
+      return full;
+    }
+    const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(ctx.cwd, trimmed);
+    if (ctx.isSecretPath?.(abs)) {
+      throw new Error(`Refused secret workspace path in sql(): ${rawPath}`);
+    }
+    return `${prefix}'${abs.replace(/'/g, "''")}'${suffix}`;
+  });
+}
 
 function rewriteAndMountFileLiterals(
   db: DatabaseSync,
@@ -786,11 +939,54 @@ function rewriteAndMountFileLiterals(
   schemas: LoadedTableSchema[],
 ): string {
   const fileToTable = new Map<string, string>();
+  const attachedSqlite = new Map<string, { alias: string; tables: string[] }>();
   let idx = 0;
+  let dbIdx = 0;
 
   return query.replace(FILE_LITERAL_CLAUSE_RE, (fullMatch, keyword: string, relFile: string) => {
     const cleanFile = relFile.trim();
     if (!cleanFile) return fullMatch;
+
+    const sqliteMatch = SQLITE_LITERAL_RE.exec(cleanFile);
+    if (sqliteMatch) {
+      const dbFile = sqliteMatch[1]!;
+      const explicitTable = sqliteMatch[2];
+      const abs = isAbsolute(dbFile) ? resolve(dbFile) : resolve(ctx.cwd, dbFile);
+      if (ctx.isSecretPath?.(abs)) {
+        throw new Error(`Refused secret workspace path in sql(): ${dbFile}`);
+      }
+      if (!existsSync(abs)) {
+        throw new Error(`sql(): referenced SQLite database not found: '${dbFile}'`);
+      }
+      let info = attachedSqlite.get(abs);
+      if (!info) {
+        const alias = `__extdb_${dbIdx++}`;
+        attachSqliteReadOnly(db, abs, alias);
+        const tables = introspectDbTables(db, alias, `'${dbFile}'`, schemas);
+        info = { alias, tables };
+        attachedSqlite.set(abs, info);
+      }
+      let targetTable = explicitTable;
+      if (!targetTable) {
+        if (info.tables.length === 1) {
+          targetTable = info.tables[0]!;
+        } else {
+          const stem = basename(dbFile, extname(dbFile)).toLowerCase();
+          const stemMatch = info.tables.find((t) => t.toLowerCase() === stem);
+          if (stemMatch) {
+            targetTable = stemMatch;
+          } else if (info.tables.length === 0) {
+            throw new Error(`sql(): SQLite database '${dbFile}' has no user tables`);
+          } else {
+            throw new Error(
+              `sql(): SQLite database '${dbFile}' has multiple tables (${info.tables.join(", ")}). Specify '${dbFile}:${info.tables[0]}' or use sql("${dbFile}", "SELECT ... FROM ${info.tables[0]}") or ATTACH DATABASE '${dbFile}' AS db.`,
+            );
+          }
+        }
+      }
+      return `${keyword} ${quoteSqlIdent(info.alias)}.${quoteSqlIdent(targetTable)}`;
+    }
+
     const existing = fileToTable.get(cleanFile);
     if (existing) return `${keyword} ${quoteSqlIdent(existing)}`;
 
@@ -872,11 +1068,22 @@ function executeSqlCore(
     throw new Error("sql() requires a non-empty SQL query string");
   }
 
-  const db = new DatabaseSync(":memory:");
+  const directSqlitePath = primaryData.hasData
+    ? resolveDirectSqliteTarget(primaryData.source, ctx)
+    : null;
+
+  const db = directSqlitePath
+    ? new DatabaseSync(directSqlitePath, { open: true, readOnly: true })
+    : new DatabaseSync(":memory:");
+  if (directSqlitePath) {
+    try { db.exec("PRAGMA busy_timeout = 1000;"); } catch {}
+  }
   const schemas: LoadedTableSchema[] = [];
 
   try {
-    if (primaryData.hasData) {
+    if (directSqlitePath) {
+      introspectDbTables(db, undefined, undefined, schemas);
+    } else if (primaryData.hasData) {
       const rows = extractRowsFromSource(primaryData.source, ctx);
       const schema = loadRowsIntoTable(db, "t", rows);
       schemas.push(schema);
@@ -884,26 +1091,36 @@ function executeSqlCore(
       db.exec(`CREATE VIEW IF NOT EXISTS "rows" AS SELECT * FROM "t"`);
     }
 
-    // Mount single-quoted file literals (`FROM 'path/to/data.json'`)
+    // Mount single-quoted file literals (`FROM 'path/to/data.json'` or `FROM 'data/events.db'`)
     const rewrittenQuery = rewriteAndMountFileLiterals(db, queryText, ctx, schemas);
 
     // Lazy-mount system views only when referenced in query
-    const needsGraph = /\b(?:code_symbols|code_edges|code_contracts)\b/i.test(rewrittenQuery);
-    const needsFrames = /\bsession_frames\b/i.test(rewrittenQuery);
-    const needsTrace = /\btrace_calls\b/i.test(rewrittenQuery);
-    if (needsGraph) {
-      mountGraphViewsSnapshotSafe(db, ctx, schemas);
-    }
-    if (needsFrames) {
-      mountSessionFramesReadOnly(db, ctx, schemas);
-    }
-    if (needsTrace) {
-      mountTraceCallsView(db, ctx, schemas);
+    if (!directSqlitePath) {
+      const needsGraph = /\b(?:code_symbols|code_edges|code_contracts)\b/i.test(rewrittenQuery);
+      const needsFrames = /\bsession_frames\b/i.test(rewrittenQuery);
+      const needsTrace = /\btrace_calls\b/i.test(rewrittenQuery);
+      if (needsGraph) {
+        mountGraphViewsSnapshotSafe(db, ctx, schemas);
+      }
+      if (needsFrames) {
+        mountSessionFramesReadOnly(db, ctx, schemas);
+      }
+      if (needsTrace) {
+        mountTraceCallsView(db, ctx, schemas);
+      }
     }
 
     try {
-      const stmt = db.prepare(rewrittenQuery);
-      const bound = normalizeSqlBindParams(rewrittenQuery, params);
+      const rawStatements = splitSqlStatements(rewrittenQuery).map((s) => rewriteAttachPath(s, ctx));
+      if (rawStatements.length === 0) {
+        return wrapSqlResultArray([]);
+      }
+      for (let i = 0; i < rawStatements.length - 1; i++) {
+        db.exec(rawStatements[i]!);
+      }
+      const finalSql = rawStatements[rawStatements.length - 1]!;
+      const stmt = db.prepare(finalSql);
+      const bound = normalizeSqlBindParams(finalSql, params);
       let rawOut: unknown[];
       if (bound.mode === "positional") {
         rawOut = stmt.all(...bound.values);
@@ -929,6 +1146,9 @@ function executeSqlCore(
 /**
  * Global `sql(...)` entrypoint for V8 REPL:
  * - `sql("SELECT ... FROM 'data.json' ...")`
+ * - `sql("SELECT ... FROM 'data/events.db' ...")`
+ * - `sql("data/events.db", "EXPLAIN QUERY PLAN SELECT * FROM events WHERE tenant_id = ?", ["acme"])`
+ * - `sql("ATTACH DATABASE 'data/events.db' AS db; EXPLAIN QUERY PLAN SELECT * FROM db.events")`
  * - `sql("SELECT ... FROM session_frames WHERE tool = ?", ["bash"])`
  * - `sql(myArrayOrObj, "SELECT currency, SUM(amount) FROM t GROUP BY 1", params?)`
  */
@@ -940,6 +1160,14 @@ export function runGlobalSql(
 ): SqlResultRows {
   const effectiveCtx: SqlEngineContext = ctx ?? { cwd: process.cwd() };
   if (typeof queryOrData === "string") {
+    if (typeof maybeQueryOrParams === "string" && resolveDirectSqliteTarget(queryOrData, effectiveCtx)) {
+      return executeSqlCore(
+        { hasData: true, source: queryOrData },
+        maybeQueryOrParams,
+        maybeParams,
+        effectiveCtx,
+      );
+    }
     return executeSqlCore({ hasData: false }, queryOrData, maybeQueryOrParams, effectiveCtx);
   }
   if (typeof maybeQueryOrParams !== "string") {

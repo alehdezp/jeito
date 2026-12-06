@@ -27,6 +27,19 @@ const RESOLVE_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cj
 
 /** Global worker-side virtual overlay registry: `patchId -> Map<canonicalAbsPath, content | null (deleted)>`. */
 export const patchOverlayRegistry = new Map<string, Map<string, string | null>>();
+const MAX_PATCH_OVERLAY_ENTRIES = 64;
+
+function touchPatchOverlay(patchId: string, overlayMap: Map<string, string | null>): void {
+  if (patchOverlayRegistry.has(patchId)) {
+    patchOverlayRegistry.delete(patchId);
+  }
+  patchOverlayRegistry.set(patchId, overlayMap);
+  while (patchOverlayRegistry.size > MAX_PATCH_OVERLAY_ENTRIES) {
+    const oldestKey = patchOverlayRegistry.keys().next().value;
+    if (oldestKey === undefined) break;
+    patchOverlayRegistry.delete(oldestKey);
+  }
+}
 
 export function canonOverlayPath(p: string): string {
   const abs = resolve(p);
@@ -55,6 +68,7 @@ export function getPatchOverlayEntry(
 ): { found: true; content: string | null } | { found: false } {
   const map = patchOverlayRegistry.get(patchId);
   if (!map) return { found: false };
+  touchPatchOverlay(patchId, map);
   const canon = canonOverlayPath(absPath);
   if (map.has(canon)) return { found: true, content: map.get(canon)! };
   const resolvedAbs = resolve(absPath);
@@ -66,6 +80,7 @@ export function getPatchOverlayEntry(
 export function resolveVirtualPatchPath(patchId: string, baseAbsPath: string): string | null {
   const map = patchOverlayRegistry.get(patchId);
   if (!map || map.size === 0) return null;
+  touchPatchOverlay(patchId, map);
   const check = (candidate: string): string | null => {
     const canon = canonOverlayPath(candidate);
     if (map.has(canon) && map.get(canon) !== null) return canon;
@@ -664,7 +679,7 @@ export class LiveV8Patch {
     this.id = `patch_${++patchSeq}_${randomBytes(3).toString("hex")}`;
     this.name = (typeof name === "string" && name.trim()) ? name.trim() : this.id;
     this.deps = deps;
-    patchOverlayRegistry.set(this.id, this.overlayMap);
+    touchPatchOverlay(this.id, this.overlayMap);
   }
 
   private resolveTarget(pathInput: string | { path: string }): { relPath: string; absPath: string; canonPath: string } {
@@ -706,6 +721,7 @@ export class LiveV8Patch {
 
   private syncOverlay(entry: StagedPatchFile): void {
     this.overlayMap.set(entry.absPath, entry.content);
+    touchPatchOverlay(this.id, this.overlayMap);
     this.version++;
   }
 
@@ -731,12 +747,17 @@ export class LiveV8Patch {
   async replaceFile(
     pathInput: string | { path: string } | ConfigCstDocument,
     nextContent?: string | ConfigCstDocument,
+    opts?: { baseContent?: string | null },
   ): Promise<{ ok: true; path: string; bytes: number; version: number }> {
     if (isConfigCstDocument(pathInput)) {
       if (!pathInput.path) {
         throw new Error(`patch.replaceFile(${pathInput.kind}Doc) requires a document opened from a file path`);
       }
       const entry = this.ensureEntry(pathInput.path);
+      if (entry.content === entry.baseContent) {
+        entry.baseContent = pathInput.originalText;
+        entry.isNew = false;
+      }
       entry.content = pathInput.toString();
       this.syncOverlay(entry);
       return {
@@ -747,6 +768,13 @@ export class LiveV8Patch {
       };
     }
     const entry = this.ensureEntry(pathInput);
+    if (opts?.baseContent !== undefined) {
+      entry.baseContent = opts.baseContent;
+      entry.isNew = opts.baseContent === null;
+    } else if (isConfigCstDocument(nextContent) && entry.content === entry.baseContent) {
+      entry.baseContent = nextContent.originalText;
+      entry.isNew = false;
+    }
     entry.content = isConfigCstDocument(nextContent) ? nextContent.toString() : String(nextContent ?? "");
     this.syncOverlay(entry);
     return {
@@ -1079,28 +1107,68 @@ export class LiveV8Patch {
     const existingEdits = stagedEntries.filter((e) => !e.isNew);
     const newFiles = stagedEntries.filter((e) => e.isNew && e.content !== null);
 
+    // Stale-base conflict detection before touching disk (0 files written on concurrent edit!)
+    if (opts?.force !== true) {
+      const staleConflicts: Array<{ path: string; reason: string }> = [];
+      for (const e of existingEdits) {
+        const liveDisk = existsSync(e.absPath) ? readFileSync(e.absPath, "utf8") : null;
+        if (liveDisk !== e.baseContent) {
+          staleConflicts.push({
+            path: e.relPath,
+            reason: liveDisk === null
+              ? "file was deleted on disk since patch snapshot"
+              : "file was modified concurrently on disk since patch snapshot",
+          });
+        }
+      }
+      for (const nf of newFiles) {
+        if (existsSync(nf.absPath)) {
+          staleConflicts.push({
+            path: nf.relPath,
+            reason: "new file already exists on disk (concurrent creation)",
+          });
+        }
+      }
+      if (staleConflicts.length > 0) {
+        const summary = staleConflicts.map((c) => `${c.path} (${c.reason})`).join("; ");
+        const err = new Error(
+          `patch.commit() refused atomically (0 files written): stale base / concurrent edit detected in ${summary}. Re-read or pass { force: true } to overwrite.`,
+        );
+        Object.assign(err, { ok: false, conflict: true, staleFiles: staleConflicts });
+        throw err;
+      }
+    }
+
     let editResult: Record<string, unknown> | undefined;
     if (existingEdits.length > 0) {
       // Try compiling into ONE atomic `#HASH`-verified `tools.edit` call first
       let canUseEditTool = true;
       const sections: string[] = [];
       for (const e of existingEdits) {
+        let readRes: Record<string, unknown> | undefined;
         try {
-          const readRes = (await this.deps.invokeHostTool("read", { path: `${e.relPath}:full` })) as Record<string, unknown> | undefined;
-          const hash = readRes && typeof readRes === "object" && typeof readRes.hash === "string" ? readRes.hash : undefined;
-          const liveBase = readRes && typeof readRes === "object" && typeof readRes.rawText === "string"
-            ? readRes.rawText
-            : (e.baseContent ?? "");
-          if (!hash) {
-            canUseEditTool = false;
-            break;
-          }
-          const sec = compileFileEditSection(e.relPath, hash, liveBase, e.content);
-          if (sec) sections.push(sec);
+          readRes = (await this.deps.invokeHostTool("read", { path: `${e.relPath}:full` })) as Record<string, unknown> | undefined;
         } catch {
           canUseEditTool = false;
           break;
         }
+        const hash = readRes && typeof readRes === "object" && typeof readRes.hash === "string" ? readRes.hash : undefined;
+        const liveBase = readRes && typeof readRes === "object" && typeof readRes.rawText === "string"
+          ? readRes.rawText
+          : (e.baseContent ?? "");
+        if (opts?.force !== true && e.baseContent !== null && liveBase !== e.baseContent) {
+          const err = new Error(
+            `patch.commit() refused atomically (0 files written): stale base / concurrent edit detected in ${e.relPath}. Re-read or pass { force: true } to overwrite.`,
+          );
+          Object.assign(err, { ok: false, conflict: true, staleFiles: [{ path: e.relPath, reason: "live content diverged from patch baseContent" }] });
+          throw err;
+        }
+        if (!hash) {
+          canUseEditTool = false;
+          break;
+        }
+        const sec = compileFileEditSection(e.relPath, hash, liveBase, e.content);
+        if (sec) sections.push(sec);
       }
 
       if (canUseEditTool && sections.length > 0) {

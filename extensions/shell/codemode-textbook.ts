@@ -513,7 +513,7 @@ export const CARDS_TEXTBOOK = [
   'const barrier = await jobs(["job-1", "job-2"], { mode: "all", wait: 180 }); // mode: "all" | "any"',
   'await jobs(srv.jobId, { signal: "term" }); // clean process-group shutdown',
   "",
-  "// 6b. Universal FrameStore & auto-spill to ev_xxx (>32 KB in V8 REPL; >42KB (~10.5K-tok) outer cap < 48.8 KB ACP cap)",
+  "// 6b. Universal FrameStore & auto-spill to ev_xxx (>32 KB in V8 REPL; >42 KB (~10.5K-tok) outer cap < 48.8 KB ACP cap)",
   'const lastBash  = await frames.last("bash");                        // retrieves last bash result (even failed!) without re-running',
   'const bashSlice = await frames.slice("last:bash", 1, 80);           // bounded line range from captured frame',
   'const foundAny  = await frames.search("FAIL|Error:");               // 1-arg FTS5 cross-frame search across session+parent (2-arg (id, pat) still works)',

@@ -2,7 +2,7 @@
 // Zero-disk runtime cartographer for Node/TS (V8 `inspector.Session` `Profiler.startPreciseCoverage`)
 // and Python 3.12+ (`sys.monitoring` with `sys.settrace` fallback), filtering strictly to workspace
 // files, merging child-process coverage (e.g. `node --test`), and diffing execution spines/spikes.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -14,10 +14,11 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { delimiter, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { findActiveLabForSession } from "./lab-workspace.ts";
 import { redactSecretsText, stripAnsiSgr } from "./secret-redactor.ts";
@@ -360,6 +361,179 @@ const SKIP_TRACE_TWIN_DIRS = new Set([
   ".next",
 ]);
 
+export interface ShellGroupRunResult {
+  ok: boolean;
+  exitCode: number;
+  wallMs: number;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
+/**
+ * Run `/bin/sh -lc <command>` in its own detached process group and terminate the
+ * ENTIRE process group (`-pid`, SIGTERM -> 250ms SIGKILL) on timeout so child
+ * processes are never orphaned.
+ */
+export function runShellWithGroupTimeout(opts: {
+  command: string;
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  maxOutputBytes?: number;
+}): Promise<ShellGroupRunResult> {
+  const maxBytes = opts.maxOutputBytes ?? 8 * 1024 * 1024;
+  const startedAt = performance.now();
+  return new Promise((resolveRun) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const child = spawn("/bin/sh", ["-lc", opts.command], {
+      cwd: opts.cwd,
+      env: opts.env ?? process.env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const killProcessGroup = (sig: NodeJS.Signals) => {
+      if (typeof child.pid === "number" && child.pid > 0) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {}
+      }
+      try { child.kill(sig); } catch {}
+    };
+
+    const finish = (exitCode: number, errMsg?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      const wallMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      resolveRun({
+        ok: !timedOut && !errMsg && exitCode === 0,
+        exitCode,
+        wallMs,
+        timedOut,
+        stdout,
+        stderr,
+        ...(errMsg ? { error: errMsg } : {}),
+      });
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup("SIGTERM");
+      killGraceTimer = setTimeout(() => {
+        killProcessGroup("SIGKILL");
+      }, 250);
+      killGraceTimer.unref?.();
+    }, Math.max(50, opts.timeoutMs));
+    timeoutTimer.unref?.();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutBytes >= maxBytes) return;
+      const remaining = maxBytes - stdoutBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      stdoutBytes += slice.length;
+      stdout += slice.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= maxBytes) return;
+      const remaining = maxBytes - stderrBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrBytes += slice.length;
+      stderr += slice.toString("utf8");
+    });
+    child.on("error", (err) => {
+      finish(1, err.message);
+    });
+    child.on("close", (code, sig) => {
+      const exitCode = typeof code === "number" ? code : (timedOut ? 124 : (sig ? 128 : 1));
+      finish(exitCode, timedOut ? `Command timed out after ${opts.timeoutMs}ms` : undefined);
+    });
+  });
+}
+
+/**
+ * Safely write or delete an overlay entry inside `twinDir`:
+ * - Enforces strict containment (`abs !== twinDir && abs.startsWith(twinDir + sep)`).
+ * - Materializes any symlinked parent directory (e.g. `node_modules`) into a real directory
+ *   with shallow sibling symlinks and unlinks symlinked leaf targets before writing,
+ *   so temp twins NEVER write through a symlink into the real checkout!
+ */
+export function applySafeTwinOverlayEntry(
+  twinDir: string,
+  rel: string,
+  content: string | null,
+): boolean {
+  const rootAbs = resolve(twinDir);
+  const abs = resolve(rootAbs, rel);
+  if (abs === rootAbs || !abs.startsWith(rootAbs + sep)) return false;
+  const relInside = relative(rootAbs, abs);
+  const segs = relInside.split(sep).filter(Boolean);
+  if (segs.length === 0) return false;
+
+  let cur = rootAbs;
+  for (let i = 0; i < segs.length - 1; i++) {
+    cur = join(cur, segs[i]!);
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      st = null;
+    }
+    if (!st) {
+      if (content === null) return true;
+      mkdirSync(cur, { recursive: true });
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      let realTarget: string | null = null;
+      try { realTarget = realpathSync(cur); } catch { realTarget = null; }
+      unlinkSync(cur);
+      mkdirSync(cur, { recursive: true });
+      if (realTarget) {
+        try {
+          const entries = readdirSync(realTarget, { withFileTypes: true });
+          for (const ent of entries) {
+            const srcChild = join(realTarget, ent.name);
+            const dstChild = join(cur, ent.name);
+            try {
+              symlinkSync(realpathSync(srcChild), dstChild, ent.isDirectory() ? "dir" : "file");
+            } catch {}
+          }
+        } catch {}
+      }
+    } else if (!st.isDirectory()) {
+      if (content === null) return true;
+      unlinkSync(cur);
+      mkdirSync(cur, { recursive: true });
+    }
+  }
+
+  // If leaf target itself is a symlink (e.g. from shallow sibling copy above), unlink it first!
+  try {
+    if (lstatSync(abs).isSymbolicLink()) {
+      unlinkSync(abs);
+    }
+  } catch {}
+
+  if (content === null) {
+    try { rmSync(abs, { force: true }); } catch {}
+  } else {
+    writeFileSync(abs, content, "utf8");
+  }
+  return true;
+}
+
 function materializeTraceTwin(srcCwd: string, patchOverlay: Record<string, string | null>): string {
   const twinDir = mkdtempSync(join(tmpdir(), "jeito-trace-twin-"));
   const copyDir = (fromDir: string, toDir: string, depth: number) => {
@@ -393,14 +567,7 @@ function materializeTraceTwin(srcCwd: string, patchOverlay: Record<string, strin
   copyDir(srcCwd, twinDir, 0);
 
   for (const [rel, content] of Object.entries(patchOverlay)) {
-    const abs = resolve(twinDir, rel);
-    if (!abs.startsWith(twinDir)) continue;
-    if (content === null) {
-      try { rmSync(abs, { force: true }); } catch {}
-    } else {
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, "utf8");
-    }
+    applySafeTwinOverlayEntry(twinDir, rel, content);
   }
   return twinDir;
 }
@@ -531,16 +698,15 @@ export async function runTrace(
       env.PYTHONPATH = existingPyPath ? `${pyDir}${delimiter}${existingPyPath}` : pyDir;
     }
 
-    const startedAt = performance.now();
-    const res = spawnSync("/bin/sh", ["-lc", command], {
+    const res = await runShellWithGroupTimeout({
+      command,
       cwd: execCwd,
       env,
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
+      timeoutMs,
+      maxOutputBytes: 8 * 1024 * 1024,
     });
-    const wallMs = Math.round((performance.now() - startedAt) * 100) / 100;
-    const exitCode = typeof res.status === "number" ? res.status : (res.error ? 1 : 128);
+    const wallMs = res.wallMs;
+    const exitCode = res.exitCode;
     const combinedOut = [res.stdout || "", res.stderr || ""].filter(Boolean).join("\n").trim();
     const stdoutPreview = stripAnsiSgr(redactSecretsText(combinedOut)).slice(-2000);
 
@@ -568,7 +734,7 @@ export async function runTrace(
 
     return {
       __jeitoTraceResult: true,
-      ok: exitCode === 0 && !res.error,
+      ok: res.ok,
       exitCode,
       wallMs,
       runtime,
@@ -578,7 +744,7 @@ export async function runTrace(
       spine,
       ...(focusMatches ? { focusMatches } : {}),
       stdoutPreview,
-      ...(res.error ? { error: res.error.message } : {}),
+      ...(res.error ? { error: res.error } : {}),
     };
   } finally {
     try { rmSync(traceTmpDir, { recursive: true, force: true }); } catch {}
