@@ -70,6 +70,7 @@ interface PendingBody {
   hunk: Exclude<Extract<Hunk, { body: string[] }>, { kind: "match_replace" }>;
   rows: Array<{ text: string; bare: boolean }>;
   oldRows: Array<{ text: string; sourceLine: number }>;
+  entries: Array<{ raw: string; text: string; bare: boolean; isMinus: boolean; sourceLine: number }>;
   deferredBlankCount: number;
 }
 
@@ -234,12 +235,24 @@ function parsePatchSection(input: string): ParsedPatch {
 
   const finishPending = () => {
     if (!pending) return;
+    const isMarkdownBullet = (rawLine: string): boolean => /^\s*-\s(?!\s)/.test(rawLine);
     if (pending.oldRows.length > 0) {
       const hasPlusRows = pending.rows.some(row => !row.bare);
-      if (pending.hunk.kind !== "replace" || !hasPlusRows) {
+      if (pending.hunk.kind === "replace" && hasPlusRows) {
+        pending.hunk.expectedOldLines = pending.oldRows.map(row => row.text);
+      } else if (
+        pending.hunk.kind !== "replace"
+        || pending.rows.length > 0
+        || pending.entries.filter(e => e.isMinus).every(e => isMarkdownBullet(e.raw))
+      ) {
+        // Forgiving Markdown / unprefixed literal replacement:
+        // In INSERT *, REPLACE SYMBOL/BODY/BLOCK, or unprefixed REPLACE N..M: with literal text /
+        // Markdown `- item` bullets, preserve `- ...` rows in exact source order as literal text.
+        pending.rows = pending.entries.map(e => ({ text: e.isMinus ? e.raw : e.text, bare: e.isMinus ? true : e.bare }));
+        pending.oldRows = [];
+      } else {
         throw new Error(`Line ${pending.oldRows[0]!.sourceLine}: '-' rows are not valid; the REPLACE range already names removed lines. Prefix a literal Markdown bullet with '+': '+- item'.`);
       }
-      pending.hunk.expectedOldLines = pending.oldRows.map(row => row.text);
     }
     if (pending.rows.length === 0) {
       throw new Error(`Line ${pending.hunk.line}: ${hunkName(pending.hunk)} requires at least one +TEXT body row.`);
@@ -263,26 +276,39 @@ function parsePatchSection(input: string): ParsedPatch {
 
     if (pending) {
       if (raw.startsWith("+")) {
-        for (let count = 0; count < pending.deferredBlankCount; count++) pending.rows.push({ text: "", bare: true });
+        for (let count = 0; count < pending.deferredBlankCount; count++) {
+          pending.rows.push({ text: "", bare: true });
+          pending.entries.push({ raw: "", text: "", bare: true, isMinus: false, sourceLine });
+        }
         pending.deferredBlankCount = 0;
         pending.rows.push({ text: raw.slice(1), bare: false });
+        pending.entries.push({ raw, text: raw.slice(1), bare: false, isMinus: false, sourceLine });
         continue;
       }
       if (pending.hunk.kind === "replace" && raw.startsWith("-")) {
+        for (let count = 0; count < pending.deferredBlankCount; count++) {
+          pending.entries.push({ raw: "", text: "", bare: true, isMinus: false, sourceLine });
+        }
+        pending.deferredBlankCount = 0;
         pending.oldRows.push({ text: raw.slice(1), sourceLine });
+        pending.entries.push({ raw, text: raw.slice(1), bare: true, isMinus: true, sourceLine });
         continue;
       }
       if (trimmed === "") {
-        if (pending.rows.length > 0) pending.deferredBlankCount++;
+        if (pending.rows.length > 0 || pending.entries.length > 0) pending.deferredBlankCount++;
         continue;
       }
       if (!isHeaderOrOperation(trimmed)) {
-        if (trimmed.startsWith("-")) {
-          throw new Error(`Line ${sourceLine}: '-' rows are not valid; the REPLACE range already names removed lines. Prefix a literal Markdown bullet with '+': '+- item'.`);
+        if (isMistypedSectionHeader(trimmed)) {
+          throw new Error(`Line ${sourceLine}: expected [PATH#HASH] with the eight-hex hash copied from read/edit output (a literal row starting with [ is written +[…).`);
         }
-        for (let count = 0; count < pending.deferredBlankCount; count++) pending.rows.push({ text: "", bare: true });
+        for (let count = 0; count < pending.deferredBlankCount; count++) {
+          pending.rows.push({ text: "", bare: true });
+          pending.entries.push({ raw: "", text: "", bare: true, isMinus: false, sourceLine });
+        }
         pending.deferredBlankCount = 0;
         pending.rows.push({ text: raw, bare: true });
+        pending.entries.push({ raw, text: raw, bare: true, isMinus: false, sourceLine });
         continue;
       }
       finishPending();
@@ -375,7 +401,14 @@ function parsePatchSection(input: string): ParsedPatch {
           continue;
         }
         if (!isHeaderOrOperation(trimmed)) {
-          throw new Error(`Line ${sourceLine}: REPLACE MATCH expects -OLD and +NEW rows (or WITH: before replacement rows).`);
+          // Forgiving unified context: treat unprefixed non-directive lines inside REPLACE MATCH: as unchanged context (' ').
+          flushUnifiedBlanks(" ");
+          pendingMatch.oldRows.push(raw);
+          pendingMatch.newRows.push(raw);
+          (pendingMatch.contextRows ??= []).push(raw);
+          (pendingMatch.unifiedEntries ??= []).push({ kind: " ", text: raw });
+          pendingMatch.lastUnifiedKind = " ";
+          continue;
         }
         finishPendingMatch();
       } else if (pendingMatch.phase === "match") {
@@ -448,7 +481,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const anchor = positiveLine(replaceBlock[1], sourceLine);
       const hunk: Hunk = { kind: "block_replace", anchor, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -463,7 +496,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const anchor = positiveLine(insertAfterBlock[1], sourceLine);
       const hunk: Hunk = { kind: "block_insert_after", anchor, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -472,7 +505,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const anchor = positiveLine(insertBeforeBlock[1], sourceLine);
       const hunk: Hunk = { kind: "block_insert_before", anchor, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -481,7 +514,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const symbol = replaceSymbol[1]!.trim();
       const hunk: Hunk = { kind: "symbol_replace", symbol, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -490,7 +523,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const symbol = replaceBody[1]!.trim();
       const hunk: Hunk = { kind: "body_replace", symbol, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
     const deleteSymbol = DELETE_SYMBOL_RE.exec(trimmed);
@@ -505,7 +538,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const symbol = insertSymbol[2]!.trim();
       const hunk: Hunk = { kind: "symbol_insert", position, symbol, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
     if (REPLACE_MATCH_RE.test(trimmed)) {
@@ -529,7 +562,7 @@ function parsePatchSection(input: string): ParsedPatch {
       const hunk: Hunk = { kind: "replace", start, end, body: [], line: sourceLine };
       validateRange(start, end, sourceLine);
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -548,7 +581,7 @@ function parsePatchSection(input: string): ParsedPatch {
       if (lineNumber < 1) throw new Error(`Line ${sourceLine}: line number must be positive.`);
       const hunk: Hunk = { kind: "insert", position: insertion[1]!.toUpperCase() === "BEFORE" ? "before" : "after", lineNumber, body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -556,7 +589,7 @@ function parsePatchSection(input: string): ParsedPatch {
     if (edge) {
       const hunk: Hunk = { kind: "insert", position: edge[1]!.toUpperCase() === "START" ? "head" : "tail", body: [], line: sourceLine };
       current.hunks.push(hunk);
-      pending = { section: current, hunk, rows: [], oldRows: [], deferredBlankCount: 0 };
+      pending = { section: current, hunk, rows: [], oldRows: [], entries: [], deferredBlankCount: 0 };
       continue;
     }
 
@@ -601,7 +634,6 @@ export function parsePatch(input: string): ParsedPatch {
     const trimmed = (lines[index] ?? "").trim();
     const header = HEADER_RE.exec(trimmed);
     if (header) headers.push({ index, path: unquotePath(header[1]!.trim()), tag: header[2]!.toUpperCase() });
-    else if (isAttemptedHeader(trimmed)) throw new Error(`Line ${index + 1}: expected [PATH#HASH] with the eight-hex hash copied from read/edit output (a literal row starting with [ is written +[…).`);
   }
   if (headers.length === 0) return parsePatchSection(normalized);
   let allowPartial = false;
@@ -632,7 +664,11 @@ export function parsePatch(input: string): ParsedPatch {
         sections.push(section);
       }
     } catch (error) {
-      failures.push({ path: header.path, tag: header.tag, headerLine: header.index + 1, inputOrder, message: error instanceof Error ? error.message : String(error) });
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes("expected [PATH#HASH]") && msg.includes("a literal row starting with [")) {
+        throw error;
+      }
+      failures.push({ path: header.path, tag: header.tag, headerLine: header.index + 1, inputOrder, message: msg });
     }
   }
   return { sections, failures, ...(allowPartial ? { allowPartial: true } : {}) };
@@ -666,6 +702,10 @@ function isHeaderOrOperation(line: string): boolean {
  * (`[workspace]`, `[link](#anchor)`, `[^1]`) are ordinary TOML/markdown body rows. */
 function isAttemptedHeader(line: string): boolean {
   return /^\[[^\]]*#/.test(line);
+}
+
+function isMistypedSectionHeader(line: string): boolean {
+  return !line.includes("](") && /^\[[^\s#\]]+#[0-9A-Fa-f]{4,12}(?:\](?:\s|$)|$)/.test(line);
 }
 
 function positiveLine(value: string | undefined, sourceLine: number): number {

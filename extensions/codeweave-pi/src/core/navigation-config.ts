@@ -159,28 +159,12 @@ export function isDangerousScanRoot(targetPath: string, options: { home?: string
   if (homeRel === "" || (!isAbsolute(homeRel) && homeRel !== ".." && !homeRel.startsWith(`..${sep}`))) {
     return true;
   }
-  const systemTemp = canonicalNavPath(tmpdir());
+  // Keep ONLY root `/`, `/Users`/`/home` ancestors of $HOME, bare `$HOME` itself, and `/System` blocked
+  // from unbounded root walks. Subdirs and user/temp workspaces (`/tmp`, `~/Desktop`, `~/Documents`, etc.) are valid!
   const dangerousExact = new Set<string>([
-    systemTemp,
-    "/tmp",
-    "/private/tmp",
-    "/var",
-    "/private/var",
     "/Users",
     "/home",
-    "/Library",
     "/System",
-    "/Applications",
-    "/opt",
-    "/usr",
-    "/etc",
-    canonicalNavPath(join(home, "Downloads")),
-    canonicalNavPath(join(home, "Desktop")),
-    canonicalNavPath(join(home, "Documents")),
-    canonicalNavPath(join(home, "Library")),
-    canonicalNavPath(join(home, "Movies")),
-    canonicalNavPath(join(home, "Music")),
-    canonicalNavPath(join(home, "Pictures")),
   ]);
   return dangerousExact.has(resolvedTarget);
 }

@@ -2039,65 +2039,128 @@ export async function buildImplicitContractTrace(request: {
   if (request.branchEntries) ledger.syncBranchCompressMarker(request.branchEntries);
 
   const { contract } = request;
-  const escKey = escapeRe(contract.key);
-  const searchPattern = contract.kind === "query_param"
-    ? `(?:useQueryStates?|searchParams\\.(?:get|set|delete|has|append)|params\\.(?:get|set|delete|has)|query\\.(?:get|set)|[?&]${escKey}=|['"\`]${escKey}['"\`])`
-    : contract.kind === "testid_literal"
-      ? `['"\`]${escKey}['"\`]|\\bdata-testid\\s*=\\s*['"\`]?${escKey}\\b`
-      : escapeRe(contract.key);
-
-  const rawHits = await runRgCodeSearch({
-    projectRoot,
-    pattern: contract.kind === "query_param"
-      ? `['"\`]${escKey}['"\`]|[?&]${escKey}=`
-      : contract.kind === "testid_literal"
-        ? `['"\`][^'"\`\\n]*${escKey}[^'"\`\\n]*['"\`]|${escKey}`
-        : searchPattern,
-    fixed: false,
-    ignoreCase: false,
-    maxCountPerFile: 12,
-    signal: request.signal,
-    timeoutMs: 2_000,
-  });
-
-  const qpContextRe = new RegExp(
-    `(?:useQueryStates?|searchParams|URLSearchParams|query|param|href|location|history|replaceState|pushState|router|navigate|link|to=|\\?${escKey}=|&${escKey}=)`,
-    "i",
-  );
-  const writeRe = contract.kind === "query_param"
-    ? /(?:replaceState|pushState|\.set\s*\(|\.delete\s*\(|\.append\s*\(|setSearchParams|navigate\s*\(|href\s*=|[?&][^=]+=)/i
-    : contract.kind === "testid_literal"
-      ? /(?:data-testid\s*=|data-test\s*=|data-cy\s*=|id\s*=|className\s*=|aria-label\s*=|dispatchEvent|emit\s*\()/i
-      : /(?:replaceState|pushState|setItem|removeItem|clear\s*\(|dispatchEvent|postMessage|assign\s*\(|replace\s*\(|document\.cookie\s*=)/i;
-  const readRe = contract.kind === "query_param"
-    ? /(?:useQueryStates?|\.get\s*\(|\.has\s*\(|searchParams|URLSearchParams)/i
-    : contract.kind === "testid_literal"
-      ? /(?:getByTestId|findByTestId|queryByTestId|getAllByTestId|locator\s*\(|querySelector|\[data-testid|addEventListener|on\s*\()/i
-      : /(?:getItem|location\.search|location\.hash|location\.pathname|URLSearchParams|addEventListener|document\.cookie(?!\s*=))/i;
-
   type ContractHit = { canon: string; rel: string; line: number; text: string; role: "WRITE" | "READ" | "SYNC"; isTest: boolean };
   const hitsByFile = new Map<string, { rel: string; isTest: boolean; items: ContractHit[] }>();
 
-  for (const h of rawHits) {
-    if (!CODE_SOURCE_EXT_RE.test(h.path)) continue;
-    if (contract.kind === "query_param" && !qpContextRe.test(h.text)) continue;
-    const abs = isAbsolute(h.path) ? h.path : resolve(projectRoot, h.path);
-    let canon = abs;
-    try { canon = canonicalExistingPath(abs); } catch {}
-    const rel = displayPath(cwd, canon);
-    const isTest = isTestLikePath(rel);
-    const isWrite = writeRe.test(h.text);
-    const isRead = readRe.test(h.text);
-    const role: "WRITE" | "READ" | "SYNC" = (isWrite && isRead) || /useQueryStates?\s*\(/.test(h.text)
-      ? "SYNC"
-      : isWrite ? "WRITE" : "READ";
-    let entry = hitsByFile.get(canon);
-    if (!entry) {
-      entry = { rel, isTest, items: [] };
-      hitsByFile.set(canon, entry);
+  // Query native SQLite `@contract` graph (`pi_nav_graph_query({ op: "contracts" })`) first (<2ms, const-folded).
+  let nativeTarget: string | undefined;
+  if (contract.kind === "query_param") {
+    nativeTarget = `qp:${contract.key}`;
+  } else if (contract.kind === "browser_global") {
+    const storageMatch = /^(?:localStorage|sessionStorage)\.(.+)$/i.exec(contract.key);
+    if (storageMatch?.[1]) nativeTarget = `storage:${storageMatch[1]}`;
+  }
+  let usedNativeContracts = false;
+  if (nativeTarget) {
+    try {
+      const nativeOut = await callPiNav({
+        root: projectRoot,
+        operation: "pi_nav_graph_query",
+        args: { op: "contracts", target: nativeTarget, limit: 100, includeTests: false },
+        timeoutMs: 1_500,
+        signal: request.signal,
+      });
+      const cand = nativeOut?.structured?.data as {
+        ready?: boolean;
+        contractsIndexed?: boolean;
+        writers?: Array<{ path?: string; line?: number; preview?: string; isTest?: boolean; role?: string }>;
+        readers?: Array<{ path?: string; line?: number; preview?: string; isTest?: boolean; role?: string }>;
+      } | undefined;
+      if (cand?.ready === true && cand?.contractsIndexed === true) {
+        const rawWriters = Array.isArray(cand.writers) ? cand.writers : [];
+        const rawReaders = Array.isArray(cand.readers) ? cand.readers : [];
+        if (rawWriters.length + rawReaders.length > 0) {
+          usedNativeContracts = true;
+          const addNativeRow = (row: { path?: string; line?: number; preview?: string; isTest?: boolean; role?: string }, kind: "WRITE" | "READ") => {
+            const rawPath = String(row.path ?? "").trim();
+            if (!rawPath) return;
+            const abs = isAbsolute(rawPath) ? rawPath : resolve(projectRoot, rawPath);
+            let canon = abs;
+            try { canon = canonicalExistingPath(abs); } catch {}
+            const rel = displayPath(cwd, canon);
+            const line = Math.max(1, Number(row.line ?? 1));
+            const isTest = Boolean(row.isTest || row.role === "test" || row.role === "mock" || isTestLikePath(rel));
+            const text = String(row.preview ?? "").trim();
+            let entry = hitsByFile.get(canon);
+            if (!entry) {
+              entry = { rel, isTest, items: [] };
+              hitsByFile.set(canon, entry);
+            }
+            const existing = entry.items.find(i => i.line === line);
+            if (existing) {
+              if (existing.role !== kind) existing.role = "SYNC";
+            } else {
+              const role: "WRITE" | "READ" | "SYNC" = /useQueryStates?\s*\(/.test(text) ? "SYNC" : kind;
+              entry.items.push({ canon, rel, line, text, role, isTest });
+            }
+          };
+          for (const w of rawWriters) addNativeRow(w, "WRITE");
+          for (const r of rawReaders) addNativeRow(r, "READ");
+        }
+      }
+    } catch {
+      // Fall back to bounded rg scan when native graph is unavailable or cold.
     }
-    if (!entry.items.some(i => i.line === h.line)) {
-      entry.items.push({ canon, rel, line: h.line, text: h.text.trim(), role, isTest });
+  }
+
+  if (!usedNativeContracts) {
+    const escKey = escapeRe(contract.key);
+    const searchPattern = contract.kind === "query_param"
+      ? `(?:useQueryStates?|searchParams\\.(?:get|set|delete|has|append)|params\\.(?:get|set|delete|has)|query\\.(?:get|set)|[?&]${escKey}=|['"\`]${escKey}['"\`])`
+      : contract.kind === "testid_literal"
+        ? `['"\`]${escKey}['"\`]|\\bdata-testid\\s*=\\s*['"\`]?${escKey}\\b`
+        : escapeRe(contract.key);
+
+    const rawHits = await runRgCodeSearch({
+      projectRoot,
+      pattern: contract.kind === "query_param"
+        ? `['"\`]${escKey}['"\`]|[?&]${escKey}=`
+        : contract.kind === "testid_literal"
+          ? `['"\`][^'"\`\\n]*${escKey}[^'"\`\\n]*['"\`]|${escKey}`
+          : searchPattern,
+      fixed: false,
+      ignoreCase: false,
+      maxCountPerFile: 12,
+      signal: request.signal,
+      timeoutMs: 2_000,
+    });
+
+    const qpContextRe = new RegExp(
+      `(?:useQueryStates?|searchParams|URLSearchParams|query|param|href|location|history|replaceState|pushState|router|navigate|link|to=|\\?${escKey}=|&${escKey}=)`,
+      "i",
+    );
+    const writeRe = contract.kind === "query_param"
+      ? /(?:replaceState|pushState|\.set\s*\(|\.delete\s*\(|\.append\s*\(|setSearchParams|navigate\s*\(|href\s*=|[?&][^=]+=)/i
+      : contract.kind === "testid_literal"
+        ? /(?:data-testid\s*=|data-test\s*=|data-cy\s*=|id\s*=|className\s*=|aria-label\s*=|dispatchEvent|emit\s*\()/i
+        : /(?:replaceState|pushState|setItem|removeItem|clear\s*\(|dispatchEvent|postMessage|assign\s*\(|replace\s*\(|document\.cookie\s*=)/i;
+    const readRe = contract.kind === "query_param"
+      ? /(?:useQueryStates?|\.get\s*\(|\.has\s*\(|searchParams|URLSearchParams)/i
+      : contract.kind === "testid_literal"
+        ? /(?:getByTestId|findByTestId|queryByTestId|getAllByTestId|locator\s*\(|querySelector|\[data-testid|addEventListener|on\s*\()/i
+        : /(?:getItem|location\.search|location\.hash|location\.pathname|URLSearchParams|addEventListener|document\.cookie(?!\s*=))/i;
+
+    for (const h of rawHits) {
+      if (!CODE_SOURCE_EXT_RE.test(h.path)) continue;
+      if (contract.kind === "query_param" && !qpContextRe.test(h.text)) continue;
+      const abs = isAbsolute(h.path) ? h.path : resolve(projectRoot, h.path);
+      let canon = abs;
+      try { canon = canonicalExistingPath(abs); } catch {}
+      const rel = displayPath(cwd, canon);
+      const isTest = isTestLikePath(rel);
+      const isWrite = writeRe.test(h.text);
+      const isRead = readRe.test(h.text);
+      const role: "WRITE" | "READ" | "SYNC" = (isWrite && isRead) || /useQueryStates?\s*\(/.test(h.text)
+        ? "SYNC"
+        : isWrite ? "WRITE" : "READ";
+      let entry = hitsByFile.get(canon);
+      if (!entry) {
+        entry = { rel, isTest, items: [] };
+        hitsByFile.set(canon, entry);
+      }
+      if (!entry.items.some(i => i.line === h.line)) {
+        entry.items.push({ canon, rel, line: h.line, text: h.text.trim(), role, isTest });
+      }
     }
   }
 

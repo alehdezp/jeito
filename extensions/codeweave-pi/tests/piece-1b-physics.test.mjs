@@ -1370,7 +1370,7 @@ test("15. [Micro-drag 3] REPLACE MATCH accepts unified-diff space-prefixed conte
   assert.equal(res2.details.status, "success", res2.text);
   assert.match(readFileSync(filePath, "utf8"), /const count = 1;\n  const doubled = count \* 2;\n  return <section>/);
 
-  // 15c. Unprefixed (non-space, non-'-', non-'+') line still rejects cleanly
+  // 15c. Unprefixed (non-space, non-'-', non-'+') non-directive line acts as forgiving unchanged context (' ')
   const tag2 = computeTag(readFileSync(filePath, "utf8"));
   const res3 = await applyPatch({
     cwd: root,
@@ -1378,12 +1378,12 @@ test("15. [Micro-drag 3] REPLACE MATCH accepts unified-diff space-prefixed conte
       `[Widget.tsx#${tag2}]`,
       "REPLACE MATCH:",
       "export function Widget({ open }: { open: boolean }) {",
-      "-  const count = 1;",
-      "+  const count = 2;",
+      "-  const label = 'new';",
+      "+  const label = 'forgiven';",
     ].join("\n"),
   });
-  assert.equal(res3.details.status, "error");
-  assert.match(res3.text, /REPLACE MATCH expects -OLD and \+NEW rows/);
+  assert.equal(res3.details.status, "success", res3.text);
+  assert.match(readFileSync(filePath, "utf8"), /const label = 'forgiven';/);
 
   // 15d. [S10B] Completely empty line ("") inside REPLACE MATCH: unified hunk acts as blank context,
   // while blank separator lines between hunks/sections/directives or at EOF are NEVER appended!

@@ -117,9 +117,13 @@ function parseFiniteNumber(value: unknown): number | undefined {
 function rejectUnknownKeys(out: PlainObj, knownKeys: ReadonlySet<string>, toolName: string): void {
   const unknown = Object.keys(out).filter(key => out[key] !== undefined && !knownKeys.has(key));
   if (unknown.length > 0) {
-    throw new Error(
-      `${toolName}: unrecognized parameter(s): ${unknown.join(", ")}. Allowed parameters: ${[...knownKeys].join(", ")}.`,
-    );
+    for (const key of unknown) delete out[key];
+    const warnSym = Symbol.for("jeito.normalizerWarnings.v1");
+    const existing = Array.isArray((out as Record<symbol, unknown>)[warnSym])
+      ? ([...(out as Record<symbol, string[]>)[warnSym]!] as string[])
+      : [];
+    existing.push(`${toolName}: ignored unrecognized parameter(s): ${unknown.join(", ")}.`);
+    Object.defineProperty(out, warnSym, { value: existing, enumerable: false, configurable: true });
   }
 }
 
@@ -185,7 +189,7 @@ export function isSingleColonSymbolAlias(rawSpec: string): boolean {
   if (/^(?:https?|file|ftp|mailto|data|ssh|jeito)$/i.test(base)) return false;
   if (!looksLikeFilePath(base)) return false;
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(suffix)) return false;
-  if (/^(?:full|raw|L\d+)$/i.test(suffix)) return false;
+  if (/^(?:full|raw|skeleton|L\d+)$/i.test(suffix)) return false;
   return true;
 }
 
@@ -593,6 +597,28 @@ export function normalizeRefsArgs(raw: unknown): unknown {
   aliasScalarStringStrict(out, "workdir", "cwd", "refs");
   aliasStringListStrict(out, "targets", "queries", "refs");
 
+  // Promote `refs({ target: ["a", "b"] })` -> `queries: ["a", "b"]` (or scalar `target` for 1-item array).
+  if (Array.isArray(out.target)) {
+    const items = out.target
+      .filter((item): item is string => typeof item === "string")
+      .map(item => item.trim())
+      .filter(Boolean);
+    if (items.length === 1) {
+      out.target = items[0];
+    } else if (items.length >= 2) {
+      if (out.queries === undefined) {
+        out.queries = items;
+        delete out.target;
+      } else if (stableComparable(out.queries) === stableComparable(items)) {
+        delete out.target;
+      } else {
+        throw new Error("refs: conflicting 'target' array and 'queries' provided.");
+      }
+    } else {
+      delete out.target;
+    }
+  }
+
   // Support ergonomic { path/file, symbol } -> target: "path:symbol" when target is omitted
   const pathLike = typeof out.path === "string" ? out.path.trim()
     : typeof out.file === "string" ? out.file.trim()
@@ -997,6 +1023,7 @@ export function normalizeWriteArgs(raw: unknown): unknown {
   aliasScalarStringStrict(out, "workdir", "cwd", "write");
   aliasScalarStringStrict(out, "fromFrames", "fromFrame", "write");
 
+  rejectUnknownKeys(out, WRITE_KNOWN, "write");
   return out;
 }
 

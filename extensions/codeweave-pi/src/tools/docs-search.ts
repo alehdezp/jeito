@@ -120,9 +120,35 @@ export function registerDocsSearchTool(
         return { ...invalid, structuredContent: structuredDocsSearchError(validationIssue(invalid)) };
       }
       const hasExplicitCwd = typeof params.cwd === "string" && params.cwd.trim().length > 0;
-      const effectiveCwd = hasExplicitCwd ? resolveToolCwd(ctx.cwd, String(params.cwd).trim(), ctx).effectiveCwd : ctx.cwd;
       const hasExplicitScope = typeof params.scope === "string" && params.scope.trim().length > 0;
-      const hasEffectiveScope = hasExplicitScope || hasExplicitCwd;
+      const hasExplicitPath = typeof params.path === "string" && params.path.trim().length > 0;
+      // Auto-infer external repo git root (or non-git parent folder) when absolute/`~` path/scope is outside cwd without explicit cwd.
+      const inferredExternalRoot = (() => {
+        if (hasExplicitCwd) return undefined;
+        const rawCandidate = hasExplicitScope
+          ? String(params.scope).trim()
+          : (hasExplicitPath ? String(params.path).trim() : "");
+        if (!rawCandidate || (!rawCandidate.startsWith("/") && !rawCandidate.startsWith("~"))) return undefined;
+        const expanded = expandTilde(rawCandidate);
+        if (!isAbsolute(expanded)) return undefined;
+        const canonBase = (() => { try { return realpathSync(ctx.cwd); } catch { return resolve(ctx.cwd); } })();
+        const baseProj = (() => { try { return realpathSync(detectProjectRoot(canonBase).root); } catch { return canonBase; } })();
+        const canonCand = (() => { try { return realpathSync(expanded); } catch { return resolve(expanded); } })();
+        if (isPathInside(canonBase, canonCand) || isPathInside(baseProj, canonCand)) return undefined;
+        let anchorDir = canonCand;
+        try {
+          if (existsSync(canonCand) && !statSync(canonCand).isDirectory()) anchorDir = dirname(canonCand);
+          else if (!existsSync(canonCand)) anchorDir = dirname(canonCand);
+        } catch {
+          anchorDir = dirname(canonCand);
+        }
+        const det = detectProjectRoot(anchorDir);
+        return isDangerousScanRoot(det.root) && !isDangerousScanRoot(anchorDir) ? anchorDir : det.root;
+      })();
+      const effectiveCwd = hasExplicitCwd
+        ? resolveToolCwd(ctx.cwd, String(params.cwd).trim(), ctx).effectiveCwd
+        : (inferredExternalRoot ?? ctx.cwd);
+      const hasEffectiveScope = hasExplicitScope || hasExplicitCwd || Boolean(inferredExternalRoot);
       const rawScope = resolve(effectiveCwd, hasExplicitScope ? expandTilde(String(params.scope).trim()) : ".");
       const requestedScope = (() => { try { return realpathSync(rawScope); } catch { return rawScope; } })();
       const canonicalCwd = (() => { try { return realpathSync(effectiveCwd); } catch { return resolve(effectiveCwd); } })();
@@ -142,7 +168,6 @@ export function registerDocsSearchTool(
             : canonicalRoot)
         : (isNestedPackageCwd ? canonicalCwd : canonicalRoot);
       const effectiveTarget = hasEffectiveScope ? requestedScope : (isNestedPackageCwd ? canonicalCwd : root);
-      const hasExplicitPath = typeof params.path === "string" && params.path.trim().length > 0;
       // Smart dangerous-root guard (< 2 ms): refuse unbounded scans on system/home roots.
       if (isDangerousScanRoot(effectiveTarget) && !hasExplicitPath) {
         return unavailable(
@@ -240,11 +265,29 @@ export function registerDocsSearchTool(
           searched = await searchDocsWithQmd(batchQueries[0]!, baseSearchOpts);
         } else {
           // Run first query (which handles any one-time auto-index creation), then remaining in parallel
-          const firstRes = await searchDocsWithQmd(batchQueries[0]!, baseSearchOpts);
-          const restRes = await Promise.all(
-            batchQueries.slice(1).map(q => searchDocsWithQmd(q, { ...baseSearchOpts, autoIndexIfMissing: false })),
+          // using Promise.allSettled so 1 query failure never kills sibling queries!
+          const allRes: any[] = [];
+          const batchErrors: unknown[] = [];
+          let firstIndexed = false;
+          try {
+            allRes.push(await searchDocsWithQmd(batchQueries[0]!, baseSearchOpts));
+            firstIndexed = true;
+          } catch (err) {
+            batchErrors.push(err);
+          }
+          const restSettled = await Promise.allSettled(
+            batchQueries.slice(1).map((q, i) =>
+              searchDocsWithQmd(q, { ...baseSearchOpts, autoIndexIfMissing: !firstIndexed && i === 0 ? autoIndexIfMissing : false }),
+            ),
           );
-          const allRes = [firstRes, ...restRes];
+          for (const outcome of restSettled) {
+            if (outcome.status === "fulfilled") allRes.push(outcome.value);
+            else batchErrors.push(outcome.reason);
+          }
+          if (allRes.length === 0) {
+            throw batchErrors[0] ?? new Error("All batch docs_search queries failed.");
+          }
+          const primaryRes = allRes[0]!;
           const mergedByKey = new Map<string, any>();
           let totalLatency = 0;
           let anySaturated = false;
@@ -265,11 +308,11 @@ export function registerDocsSearchTool(
             (a, b) => Number(b?.project_navigation?.qmd?.final_score ?? 0) - Number(a?.project_navigation?.qmd?.final_score ?? 0),
           );
           searched = {
-            ...firstRes,
+            ...primaryRes,
             results: mergedResults,
             latency_ms: totalLatency,
             candidate_window: {
-              ...(firstRes?.candidate_window ?? {}),
+              ...(primaryRes?.candidate_window ?? {}),
               returned: mergedResults.length,
               saturated: anySaturated,
             },

@@ -12,10 +12,16 @@ const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 
 test("destination policy rejects internal ranges and mixed DNS while allowing public and configured local hosts", async () => {
   for (const url of [
-    "http://0.0.0.1", "http://10.1.2.3", "http://127.0.0.1", "http://169.254.169.254",
+    "http://0.0.0.1", "http://10.1.2.3", "http://169.254.169.254",
     "http://172.16.0.1", "http://192.168.1.1", "http://100.100.100.200",
-    "http://[::1]", "http://[fc00::1]", "http://[fe80::1]", "http://[::ffff:127.0.0.1]", "http://[::ffff:10.0.0.1]", "http://[::ffff:169.254.169.254]",
+    "http://[fc00::1]", "http://[fe80::1]", "http://[::ffff:127.0.0.1]", "http://[::ffff:10.0.0.1]", "http://[::ffff:169.254.169.254]",
   ]) await assert.rejects(() => assertAllowedDestination(url, denyPrivate), { failureClass: "policy" }, url);
+
+  // Explicit loopback dev servers are allowed directly without extra config, while DNS rebinding to 127.0.0.1 stays blocked.
+  assert.equal((await assertAllowedDestination("http://127.0.0.1:4173", denyPrivate)).privateAllowed, true);
+  assert.equal((await assertAllowedDestination("http://[::1]:4173", denyPrivate)).privateAllowed, true);
+  assert.equal((await assertAllowedDestination("http://localhost:3000", denyPrivate, async () => [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }])).privateAllowed, true);
+  await assert.rejects(() => assertAllowedDestination("https://rebind.example", denyPrivate, async () => [{ address: "127.0.0.1", family: 4 }]), { failureClass: "policy" });
 
   await assert.rejects(() => assertAllowedDestination("http://metadata.google.internal/latest", denyPrivate, async () => { throw new Error("metadata must reject before DNS"); }), { failureClass: "policy" });
   await assert.rejects(() => assertAllowedDestination("https://mixed.example", denyPrivate, async () => [{ address: "93.184.216.34", family: 4 }, { address: "10.0.0.1", family: 4 }]), { failureClass: "policy" });
@@ -71,13 +77,13 @@ test("host-owned configuration permits an exact local host through address-pinne
 
 test("blocked destinations stop both direct requests and webclaw subprocesses", async () => {
   let fetchCalls = 0;
-  await assert.rejects(() => fetchWithDestinationPolicy("http://127.0.0.1", {}, denyPrivate, async () => { fetchCalls += 1; return new Response("no"); }), { failureClass: "policy" });
+  await assert.rejects(() => fetchWithDestinationPolicy("http://169.254.169.254", {}, denyPrivate, async () => { fetchCalls += 1; return new Response("no"); }), { failureClass: "policy" });
   assert.equal(fetchCalls, 0);
 
   let spawnCalls = 0;
   __setWebclawSpawnForTest(async () => { spawnCalls += 1; return { ok: true, ms: 1, stdout: "", stderr: "" }; });
   try {
-    await assert.rejects(() => runWebclaw(["http://127.0.0.1"], { destination: { url: "http://127.0.0.1", policy: denyPrivate } }), { failureClass: "policy" });
+    await assert.rejects(() => runWebclaw(["http://169.254.169.254"], { destination: { url: "http://169.254.169.254", policy: denyPrivate } }), { failureClass: "policy" });
     assert.equal(spawnCalls, 0);
   } finally {
     __setWebclawSpawnForTest(undefined);
@@ -147,7 +153,7 @@ test("new webclaw releases expose actual operation failures instead of a version
   __setWebclawSpawnForTest(async () => failure);
   try {
     assert.deepEqual(await runWebclaw(["https://public.example", "-f", "llm"], { destination: { url: "https://public.example", policy: denyPrivate } }), failure);
-    await assert.rejects(() => runWebclaw(["http://127.0.0.1"], { destination: { url: "http://127.0.0.1", policy: denyPrivate } }), { failureClass: "policy" });
+    await assert.rejects(() => runWebclaw(["http://169.254.169.254"], { destination: { url: "http://169.254.169.254", policy: denyPrivate } }), { failureClass: "policy" });
   } finally {
     __setDestinationLookupForTest(undefined);
     __setWebclawVersionForTest(undefined);

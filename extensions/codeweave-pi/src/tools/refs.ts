@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 
@@ -62,7 +62,7 @@ import {
   verifyZeroCallersWithCanary,
   type NegativeProofResult,
 } from "../core/proof-carrying-negatives.ts";
-import { projectNavigationGraphDbPath } from "../core/navigation-config.ts";
+import { isDangerousScanRoot, projectNavigationGraphDbPath } from "../core/navigation-config.ts";
 import {
   buildConceptClusterReport,
   buildDirTopologyReport,
@@ -784,6 +784,43 @@ export const REFS_OUTPUT_SCHEMA = {
   },
 } as const;
 function normalizeIncludes(raw: unknown): Array<"imports" | "callers" | "docs" | "coupled"> {
+  return normalizeIncludesInner(raw);
+}
+
+function inferExternalRefsRoot(baseCwd: string, rawTargets: readonly string[]): string | undefined {
+  const canonBase = (() => { try { return canonicalExistingPath(baseCwd); } catch { return resolve(baseCwd); } })();
+  const baseProjRoot = (() => { try { return canonicalExistingPath(detectProjectRoot(canonBase).root); } catch { return canonBase; } })();
+  const isInside = (parent: string, child: string): boolean => {
+    const rel = relative(parent, child);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  };
+  for (const raw of rawTargets) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) continue;
+    const spec = parseTargetSpec(normalizeGraphTargetSpec(trimmed));
+    const fileCandidate = spec.filePart || trimmed;
+    if (!fileCandidate.startsWith("/") && !fileCandidate.startsWith("~")) continue;
+    const expanded = expandTilde(fileCandidate);
+    if (!isAbsolute(expanded)) continue;
+    let absPath = expanded;
+    if (!existsSync(absPath)) continue;
+    try { absPath = canonicalExistingPath(absPath); } catch {}
+    if (isInside(canonBase, absPath) || isInside(baseProjRoot, absPath)) continue;
+    let anchorDir = absPath;
+    try {
+      if (!statSync(absPath).isDirectory()) anchorDir = dirname(absPath);
+    } catch {
+      anchorDir = dirname(absPath);
+    }
+    const detected = detectProjectRoot(anchorDir);
+    return isDangerousScanRoot(detected.root) && !isDangerousScanRoot(anchorDir)
+      ? anchorDir
+      : detected.root;
+  }
+  return undefined;
+}
+
+function normalizeIncludesInner(raw: unknown): Array<"imports" | "callers" | "docs" | "coupled"> {
   if (!Array.isArray(raw) || raw.length === 0) return [...DEFAULT_INCLUDES];
   const out: Array<"imports" | "callers" | "docs" | "coupled"> = [];
   for (const item of raw) {
@@ -855,9 +892,13 @@ export function registerRefsTool(
         };
       }
       const baseCwdEarly = ctx?.cwd ?? process.cwd();
-      const cwdEarly = typeof rawParams?.cwd === "string" && rawParams.cwd.trim()
+      const hasExplicitCwd = typeof rawParams?.cwd === "string" && rawParams.cwd.trim().length > 0;
+      const inferredExternalCwd = hasExplicitCwd
+        ? undefined
+        : inferExternalRefsRoot(baseCwdEarly, rawTarget ? [rawTarget, ...rawQueries] : rawQueries);
+      const cwdEarly = hasExplicitCwd
         ? resolveToolCwd(baseCwdEarly, rawParams.cwd.trim(), ctx).effectiveCwd
-        : baseCwdEarly;
+        : (inferredExternalCwd ?? baseCwdEarly);
       // Wave 3A Superpower #2: Multi-Query Co-Connected Subgraph Fusion (`refs({ queries: [...] })`)
       if (rawQueries.length >= 2) {
         const sessionId = resolveSeenSessionId(ctx);
@@ -951,9 +992,9 @@ export function registerRefsTool(
       }
 
       const baseCwd = ctx?.cwd ?? process.cwd();
-      const cwd = typeof rawParams?.cwd === "string" && rawParams.cwd.trim()
+      const cwd = hasExplicitCwd
         ? resolveToolCwd(baseCwd, rawParams.cwd.trim(), ctx).effectiveCwd
-        : baseCwd;
+        : (inferredExternalCwd ?? baseCwd);
       const limit = typeof rawParams?.limit === "number" && Number.isFinite(rawParams.limit)
         ? Math.max(1, Math.min(100, Math.trunc(rawParams.limit)))
         : 15;

@@ -29,6 +29,7 @@ import { extractBlockSymbolInfo, resolveStructuralBlocks } from "../core/structu
 import { computeTag } from "../core/snapshot-store.ts";
 import { displayPath } from "../core/path-resolve.ts";
 import { looksLikeFrameUri, resolveFrameRead } from "../core/frame-read.ts";
+import { expandGlobFiles, hasGlobPattern } from "../core/walk.ts";
 
 const SUITE_PLAYBOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../docs/playbooks");
 
@@ -1000,6 +1001,29 @@ export function registerReadTool(
       if (branchEntries) seenLedger.syncBranchCompressMarker(branchEntries);
       const activeTurn = seenLedger.advanceTurn(branchEntries);
 
+      // Expand glob patterns (e.g. `src/tools/*.ts:skeleton`, `src/**/*.ts:1..20`) preserving selectors.
+      const rawItemsForGlob = request.path !== undefined ? [request.path] : (request.paths ?? []);
+      const globResult = await expandReadGlobEntries(effectiveCwd, rawItemsForGlob, signal);
+      if (globResult.error) {
+        const errReply = {
+          isError: true,
+          content: [{ type: "text" as const, text: globResult.error }],
+          details: { exists: false, path: globResult.failedPattern ?? rawItemsForGlob[0], refused: false },
+          structuredContent: structuredReadError(globResult.error, { exists: false, path: globResult.failedPattern ?? rawItemsForGlob[0], status: "error" }),
+        };
+        recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+        return errReply;
+      }
+      if (globResult.expanded) {
+        if (globResult.entries.length === 1) {
+          request.path = globResult.entries[0];
+          delete request.paths;
+        } else {
+          request.paths = globResult.entries;
+          delete request.path;
+        }
+      }
+
       if (request.path !== undefined && request.connect) {
         let effectivePath = request.path;
         let fuzzyPrefix = "";
@@ -1096,8 +1120,8 @@ export function registerReadTool(
       }
 
       if (request.path !== undefined) {
-        const localFramePathCheck = resolve(effectiveCwd, expandTilde(request.path.split(/(?:::|\?\/)/, 1)[0] ?? request.path));
-        if (looksLikeFrameUri(request.path) && !existsSync(localFramePathCheck)) {
+        const hasExactLocalFrameFile = !/[\\/]|\.\./.test(request.path) && existsSync(resolve(effectiveCwd, request.path));
+        if (looksLikeFrameUri(request.path) && !hasExactLocalFrameFile) {
           const frameRes = resolveFrameRead({
             rawPath: request.path,
             cwd: effectiveCwd,
@@ -1800,8 +1824,8 @@ export function registerReadTool(
       request.paths = normalizedBatchPaths;
       const isBatchFrameUri = (rawEntry: string): boolean => {
         if (!looksLikeFrameUri(rawEntry)) return false;
-        const localCheck = resolve(effectiveCwd, expandTilde(rawEntry.split(/(?:::|\?\/)/, 1)[0] ?? rawEntry));
-        return !existsSync(localCheck);
+        if (/[\\/]|\.\./.test(rawEntry)) return true;
+        return !existsSync(resolve(effectiveCwd, rawEntry));
       };
       const resolveFrameBatchItem = (idx: number, rawEntry: string, grepPattern?: string) => {
         const frameRes = resolveFrameRead({
@@ -2173,7 +2197,15 @@ function validateReadRequest(params: unknown): { path?: string; paths?: string[]
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Read refused: parameters must be an object with path and/or paths.");
   const value = params as Record<string, unknown>;
   const unknown = Object.keys(value).filter(key => !ALLOWED_READ_KEYS.has(key));
-  if (unknown.length) throw new Error(`Read refused: unknown parameter${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}.`);
+  if (unknown.length) {
+    for (const key of unknown) delete value[key];
+    const warnSym = Symbol.for("jeito.normalizerWarnings.v1");
+    const existing = Array.isArray((value as Record<symbol, unknown>)[warnSym])
+      ? ([...(value as Record<symbol, string[]>)[warnSym]!] as string[])
+      : [];
+    existing.push(`read: ignored unrecognized parameter(s): ${unknown.join(", ")}.`);
+    Object.defineProperty(value, warnSym, { value: existing, enumerable: false, configurable: true });
+  }
   if (value.grep !== undefined && (typeof value.grep !== "string" || !value.grep.trim())) throw new Error("Read refused: grep must be a non-empty string.");
   if (value.context !== undefined && (typeof value.context !== "number" || !Number.isFinite(value.context) || value.context < 0)) throw new Error("Read refused: context must be a non-negative integer (0..20).");
   if (value.connect !== undefined && typeof value.connect !== "boolean") throw new Error("Read refused: connect must be a boolean.");
@@ -2259,6 +2291,54 @@ function validateReadRequest(params: unknown): { path?: string; paths?: string[]
   };
   if (expanded.length === 1) return { path: expanded[0], ...extras };
   return { paths: expanded, ...extras };
+}
+
+const MAX_READ_GLOB_FILES = 24;
+
+async function expandReadGlobEntries(
+  cwd: string,
+  entries: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ expanded: boolean; entries: string[]; error?: string; failedPattern?: string }> {
+  let anyExpanded = false;
+  const out: string[] = [];
+  for (const rawEntry of entries) {
+    if (looksLikeFrameUri(rawEntry) || /^jeito:/i.test(rawEntry)) {
+      out.push(rawEntry);
+      continue;
+    }
+    const inlineGrepMatch = /^(.+?)\?\/(.+)\/([ims]*)$/.exec(rawEntry);
+    const coreEntry = inlineGrepMatch?.[1] ? inlineGrepMatch[1] : rawEntry;
+    const inlineGrepSuffix = inlineGrepMatch?.[1] ? rawEntry.slice(inlineGrepMatch[1].length) : "";
+    const parsed = splitPathSelector(coreEntry);
+    const filePart = parsed.filePath;
+    const selectorSuffix = coreEntry.slice(filePart.length) + inlineGrepSuffix;
+    const expandedPath = expandTilde(filePart);
+    const literalCandidate = isAbsolute(expandedPath) ? expandedPath : resolve(cwd, expandedPath);
+    if (!hasGlobPattern(expandedPath) || existsSync(literalCandidate)) {
+      out.push(rawEntry);
+      continue;
+    }
+    anyExpanded = true;
+    const remaining = Math.max(1, MAX_READ_GLOB_FILES - out.length);
+    const matched = await expandGlobFiles(cwd, expandedPath, { limit: remaining, signal });
+    if (matched.files.length === 0) {
+      return {
+        expanded: true,
+        entries: [],
+        error: `Read error: no files matched glob pattern ${JSON.stringify(filePart)} in ${cwd}.`,
+        failedPattern: filePart,
+      };
+    }
+    for (const absFile of matched.files) {
+      const rel = relative(cwd, absFile).replace(/\\/g, "/");
+      const disp = rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : absFile;
+      out.push(`${disp}${selectorSuffix}`);
+      if (out.length >= MAX_READ_GLOB_FILES) break;
+    }
+    if (out.length >= MAX_READ_GLOB_FILES) break;
+  }
+  return { expanded: anyExpanded, entries: out };
 }
 
 

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { diffArrays } from "diff";
+import type * as TypeScriptModule from "typescript";
 import { withLocalFileMutationQueues } from "./mutation-queue.ts";
 import { displayPath, resolvePath, canonicalMutationPath } from "./path-resolve.ts";
 import { ensureLabPathMaterialized } from "./lab-workspace.ts";
@@ -2667,14 +2669,17 @@ async function resolveSectionHunks(
         const availHint = topAvail ? ` Available symbols: ${topAvail}.` : " Use a concrete REPLACE/DELETE range or REPLACE MATCH:.";
         throw new Error(`Edit rejected: symbol_not_found; ${display} hash #${tag} has no symbol matching ${JSON.stringify(hunk.symbol)}.${availHint}`);
       }
-      if (matches.length > 1) {
-        const candidates = matches
+      const effectiveMatches = hunk.kind === "body_replace"
+        ? filterBodyReplaceCandidates(matches, sourceLines, canonicalPath)
+        : matches;
+      if (effectiveMatches.length > 1) {
+        const candidates = effectiveMatches
           .map(info => `${info.qualifiedName} (${info.block.start}..${info.block.end})`)
           .join("; ");
-        const first = matches[0]!.block;
-        throw new Error(`Edit rejected: symbol_ambiguous; ${display} symbol ${JSON.stringify(hunk.symbol)} matched ${matches.length} declarations: ${candidates}. Use BLOCK AT ${first.start} or REPLACE ${first.start}..${first.end}.`);
+        const first = effectiveMatches[0]!.block;
+        throw new Error(`Edit rejected: symbol_ambiguous; ${display} symbol ${JSON.stringify(hunk.symbol)} matched ${effectiveMatches.length} declarations: ${candidates}. Use BLOCK AT ${first.start} or REPLACE ${first.start}..${first.end}.`);
       }
-      const matched = matches[0]!;
+      const matched = effectiveMatches[0]!;
       const block = matched.block;
       if (hunk.kind === "symbol_replace") {
         resolved.push({ kind: "replace", start: block.start, end: block.end, body: [...hunk.body], line: hunk.line });
@@ -3896,41 +3901,47 @@ function resolveSymbolBodyReplacement(
 
   // Brace-delimited languages: find the exact `{` that pairs with the final closing `}` at `block.end`.
   // This cleanly handles decorators, default object params, and inline TS return types `(): { a: number } {`!
-  const braceStack: Array<{ line: number; col: number }> = [];
   let matchedOpen: { line: number; col: number } | undefined;
   let matchedClose: { line: number; col: number } | undefined;
-  let inBlockComment = false;
-  let quote: "'" | '"' | "`" | undefined;
-  let escaped = false;
-  for (let ln = block.start; ln <= block.end; ln++) {
-    const row = sourceLines[ln - 1] ?? "";
-    for (let c = 0; c < row.length; c++) {
-      const ch = row[c]!;
-      const next = row[c + 1];
-      if (inBlockComment) {
-        if (ch === "*" && next === "/") { inBlockComment = false; c++; }
-        continue;
-      }
-      if (quote) {
-        if (escaped) { escaped = false; continue; }
-        if (ch === "\\") { escaped = true; continue; }
-        if (ch === quote) quote = undefined;
-        continue;
-      }
-      if (ch === "/" && next === "/") break;
-      if (ch === "/" && next === "*") { inBlockComment = true; c++; continue; }
-      if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
-      if (ch === "{") {
-        braceStack.push({ line: ln, col: c });
-      } else if (ch === "}" && braceStack.length > 0) {
-        const opener = braceStack.pop()!;
-        if (braceStack.length === 0) {
-          matchedOpen = opener;
-          matchedClose = { line: ln, col: c };
+  const astBody = findJsTsSymbolBodyRange(sourceLines, block, canonicalPath);
+  if (astBody) {
+    matchedOpen = astBody.open;
+    matchedClose = astBody.close;
+  } else {
+    const braceStack: Array<{ line: number; col: number }> = [];
+    let inBlockComment = false;
+    let quote: "'" | '"' | "`" | undefined;
+    let escaped = false;
+    for (let ln = block.start; ln <= block.end; ln++) {
+      const row = sourceLines[ln - 1] ?? "";
+      for (let c = 0; c < row.length; c++) {
+        const ch = row[c]!;
+        const next = row[c + 1];
+        if (inBlockComment) {
+          if (ch === "*" && next === "/") { inBlockComment = false; c++; }
+          continue;
+        }
+        if (quote) {
+          if (escaped) { escaped = false; continue; }
+          if (ch === "\\") { escaped = true; continue; }
+          if (ch === quote) quote = undefined;
+          continue;
+        }
+        if (ch === "/" && next === "/") break;
+        if (ch === "/" && next === "*") { inBlockComment = true; c++; continue; }
+        if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+        if (ch === "{") {
+          braceStack.push({ line: ln, col: c });
+        } else if (ch === "}" && braceStack.length > 0) {
+          const opener = braceStack.pop()!;
+          if (braceStack.length === 0) {
+            matchedOpen = opener;
+            matchedClose = { line: ln, col: c };
+          }
         }
       }
+      if (quote !== "`") { quote = undefined; escaped = false; }
     }
-    if (quote !== "`") { quote = undefined; escaped = false; }
   }
   if (!matchedOpen || !matchedClose) {
     throw new Error(`Edit rejected: body_not_found; ${display} symbol ${JSON.stringify(symbolName)} (${block.start}..${block.end}) has no brace-delimited body. Use REPLACE SYMBOL ${symbolName}: instead.`);
@@ -3942,16 +3953,14 @@ function resolveSymbolBodyReplacement(
   const closeSuffix = closeLineText.slice(matchedClose.col + 1);
   const closeIndent = /^(\s*)/.exec(closeLineText)?.[1] ?? declIndent;
 
-  const trimmedNonEmpty = replacementBody.map(l => l.trim()).filter(Boolean);
-  const callerWrappedInBraces = trimmedNonEmpty.length > 0
-    && trimmedNonEmpty[0]!.startsWith("{")
-    && trimmedNonEmpty[trimmedNonEmpty.length - 1]!.endsWith("}");
+  const firstNonEmptyIdx = replacementBody.findIndex(l => l.trim().length > 0);
+  let lastNonEmptyIdx = replacementBody.length - 1;
+  while (lastNonEmptyIdx > firstNonEmptyIdx && replacementBody[lastNonEmptyIdx]!.trim().length === 0) lastNonEmptyIdx--;
+  const trimmedSlice = firstNonEmptyIdx >= 0 ? replacementBody.slice(firstNonEmptyIdx, lastNonEmptyIdx + 1) : [];
+  const callerWrappedInBraces = trimmedSlice.length > 0 && isSingleOuterBraceBlock(trimmedSlice, canonicalPath);
 
   if (callerWrappedInBraces) {
-    const firstNonEmptyIdx = replacementBody.findIndex(l => l.trim().length > 0);
-    let lastNonEmptyIdx = replacementBody.length - 1;
-    while (lastNonEmptyIdx > firstNonEmptyIdx && replacementBody[lastNonEmptyIdx]!.trim().length === 0) lastNonEmptyIdx--;
-    const slice = replacementBody.slice(firstNonEmptyIdx, lastNonEmptyIdx + 1);
+    const slice = trimmedSlice;
     if (slice.length === 1) {
       const joined = `${sigPrefix.trimEnd()} ${slice[0]!.trim()}${closeSuffix}`;
       return { start: matchedOpen.line, end: matchedClose.line, lines: [joined] };
@@ -3974,4 +3983,251 @@ function resolveSymbolBodyReplacement(
     end: matchedClose.line,
     lines: [preservedOpenLine, ...replacementBody, preservedCloseLine],
   };
+}
+
+const JS_TS_BODY_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]);
+const requirePatchTs = createRequire(import.meta.url);
+let cachedPatchTs: typeof TypeScriptModule | null | undefined;
+
+function loadPatchTypeScript(): typeof TypeScriptModule | null {
+  if (cachedPatchTs !== undefined) return cachedPatchTs;
+  try {
+    cachedPatchTs = requirePatchTs("typescript") as typeof TypeScriptModule;
+  } catch {
+    cachedPatchTs = null;
+  }
+  return cachedPatchTs;
+}
+
+function scriptKindForPath(ts: typeof TypeScriptModule, filePath: string): TypeScriptModule.ScriptKind {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".tsx") return ts.ScriptKind.TSX;
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return ts.ScriptKind.TS;
+  if (ext === ".jsx") return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+function findJsTsSymbolBodyRange(
+  sourceLines: readonly string[],
+  block: SnapshotBlock,
+  filePath: string,
+): { open: { line: number; col: number }; close: { line: number; col: number } } | undefined {
+  const ext = extname(filePath).toLowerCase();
+  if (!JS_TS_BODY_EXTS.has(ext)) return undefined;
+  const ts = loadPatchTypeScript();
+  if (!ts) return undefined;
+  const sourceText = sourceLines.join("\n");
+  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, scriptKindForPath(ts, filePath));
+
+  const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+  const lcOf = (pos: number) => {
+    const lc = sf.getLineAndCharacterOfPosition(pos);
+    return { line: lc.line + 1, col: lc.character };
+  };
+
+  const nonDecoratorStartLine = (node: TypeScriptModule.Node): number => {
+    if (ts.canHaveDecorators(node)) {
+      const decs = ts.getDecorators(node);
+      if (decs && decs.length > 0) {
+        const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+        if (mods && mods.length > 0) return lineOf(mods[0]!.getStart(sf));
+        const named = (node as { name?: TypeScriptModule.Node }).name;
+        if (named) return lineOf(named.getStart(sf));
+      }
+    }
+    return lineOf(node.getStart(sf));
+  };
+
+  const computeOwnerSpan = (node: TypeScriptModule.Node): { fullStart: number; declStart: number; end: number } => {
+    let owner: TypeScriptModule.Node = node;
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+      let cur = node.parent;
+      while (cur) {
+        if (
+          ts.isParenthesizedExpression(cur)
+          || ts.isAsExpression(cur)
+          || ts.isSatisfiesExpression(cur)
+          || ts.isTypeAssertionExpression(cur)
+          || ts.isNonNullExpression(cur)
+          || ts.isCallExpression(cur)
+        ) {
+          owner = cur;
+          cur = cur.parent;
+          continue;
+        }
+        if (ts.isVariableDeclaration(cur) || ts.isPropertyDeclaration(cur) || ts.isPropertyAssignment(cur) || ts.isExportAssignment(cur)) {
+          owner = cur;
+          if (ts.isVariableDeclaration(cur) && cur.parent && ts.isVariableDeclarationList(cur.parent) && cur.parent.declarations.length === 1) {
+            owner = cur.parent;
+            if (cur.parent.parent && ts.isVariableStatement(cur.parent.parent)) {
+              owner = cur.parent.parent;
+            }
+          }
+        }
+        break;
+      }
+    }
+    const fullStart = lineOf(owner.getStart(sf));
+    const declStart = nonDecoratorStartLine(owner);
+    const end = lineOf(Math.max(owner.getStart(sf), owner.getEnd() - 1));
+    return { fullStart, declStart, end };
+  };
+
+  type BodyCandidate = {
+    score: number;
+    bodySpanLen: number;
+    open: { line: number; col: number };
+    close: { line: number; col: number };
+  };
+  const candidates: BodyCandidate[] = [];
+
+  const visit = (node: TypeScriptModule.Node): void => {
+    let body: TypeScriptModule.Block | undefined;
+    if (
+      (ts.isFunctionDeclaration(node)
+        || ts.isMethodDeclaration(node)
+        || ts.isConstructorDeclaration(node)
+        || ts.isGetAccessorDeclaration(node)
+        || ts.isSetAccessorDeclaration(node)
+        || ts.isFunctionExpression(node)
+        || ts.isArrowFunction(node))
+      && node.body
+      && ts.isBlock(node.body)
+    ) {
+      body = node.body;
+    }
+    if (body) {
+      const openPos = body.getStart(sf);
+      const closePos = body.getEnd() - 1;
+      if (sourceText[openPos] === "{" && sourceText[closePos] === "}") {
+        const open = lcOf(openPos);
+        const close = lcOf(closePos);
+        if (open.line >= block.start && close.line <= block.end) {
+          const span = computeOwnerSpan(node);
+          const nodeStart = lineOf(node.getStart(sf));
+          const nodeDeclStart = nonDecoratorStartLine(node);
+          const nodeEnd = lineOf(Math.max(node.getStart(sf), node.getEnd() - 1));
+          const exactStart = span.fullStart === block.start
+            || span.declStart === block.start
+            || nodeStart === block.start
+            || nodeDeclStart === block.start;
+          const exactEnd = span.end === block.end || nodeEnd === block.end || close.line === block.end;
+          const score = (exactStart ? 4 : 0) + (exactEnd ? 4 : 0) + (close.line === block.end ? 1 : 0);
+          candidates.push({ score, bodySpanLen: closePos - openPos, open, close });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => b.score - a.score || b.bodySpanLen - a.bodySpanLen || a.open.line - b.open.line);
+  return { open: candidates[0]!.open, close: candidates[0]!.close };
+}
+
+function isSingleOuterBraceBlock(slice: readonly string[], filePath: string): boolean {
+  const joined = slice.join("\n").trim();
+  if (!joined.startsWith("{") || !joined.endsWith("}")) return false;
+  const ext = extname(filePath).toLowerCase();
+  if (JS_TS_BODY_EXTS.has(ext)) {
+    const ts = loadPatchTypeScript();
+    if (ts) {
+      const prefix = "function __jeito_body_check__() ";
+      const wrapped = `${prefix}${joined}`;
+      const sf = ts.createSourceFile(filePath, wrapped, ts.ScriptTarget.Latest, true, scriptKindForPath(ts, filePath));
+      if (sf.statements.length !== 1) return false;
+      const stmt = sf.statements[0]!;
+      if (!ts.isFunctionDeclaration(stmt) || !stmt.body) return false;
+      return stmt.body.getStart(sf) === prefix.length && stmt.body.getEnd() === wrapped.length;
+    }
+  }
+  // Non-JS/TS fallback: verify brace depth remains > 0 from index 0 right up to the final `}`.
+  let depth = 0;
+  let inBlockComment = false;
+  let inLineComment = false;
+  let quote: "'" | '"' | "`" | undefined;
+  let escaped = false;
+  for (let i = 0; i < joined.length; i++) {
+    const ch = joined[i]!;
+    const next = joined[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") { inBlockComment = false; i++; }
+      continue;
+    }
+    if (quote) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === "\\") { escaped = true; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "/" && next === "/") { inLineComment = true; i++; continue; }
+    if (ch === "/" && next === "*") { inBlockComment = true; i++; continue; }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth < 0) return false;
+      if (depth === 0 && i < joined.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function filterBodyReplaceCandidates<T extends { block: SnapshotBlock }>(
+  matches: readonly T[],
+  sourceLines: readonly string[],
+  filePath: string,
+): T[] {
+  if (matches.length <= 1) return [...matches];
+  const ext = extname(filePath).toLowerCase();
+  const isJsTs = JS_TS_BODY_EXTS.has(ext);
+  const isPython = /\.pyi?$/i.test(filePath);
+
+  // 1. Filter out bodyless overload signature lines (e.g. TS `function f(x: string): number;`)
+  const withBody = matches.filter(info => {
+    if (isJsTs) return Boolean(findJsTsSymbolBodyRange(sourceLines, info.block, filePath));
+    if (isPython) {
+      for (let ln = info.block.start; ln <= info.block.end; ln++) {
+        if ((sourceLines[ln - 1] ?? "").includes(":")) return true;
+      }
+      return false;
+    }
+    for (let ln = info.block.start; ln <= info.block.end; ln++) {
+      if ((sourceLines[ln - 1] ?? "").includes("{")) return true;
+    }
+    return false;
+  });
+  const pool = withBody.length > 0 ? withBody : [...matches];
+  if (pool.length <= 1) return pool;
+
+  // 2. Deduplicate nested outer/inner spans sharing the same `end` (preferring the declaration span
+  //    over an enclosing `@decorator` wrapper span on decorated TS methods).
+  const byEnd = new Map<number, T[]>();
+  for (const item of pool) {
+    const list = byEnd.get(item.block.end);
+    if (list) list.push(item);
+    else byEnd.set(item.block.end, [item]);
+  }
+  const deduped: T[] = [];
+  for (const group of byEnd.values()) {
+    if (group.length === 1) {
+      deduped.push(group[0]!);
+      continue;
+    }
+    // Prefer non-decorator declaration span (innermost start that still represents the declaration)
+    const sorted = [...group].sort((a, b) => {
+      const aDec = /^\s*@/.test(sourceLines[a.block.start - 1] ?? "") ? 1 : 0;
+      const bDec = /^\s*@/.test(sourceLines[b.block.start - 1] ?? "") ? 1 : 0;
+      if (aDec !== bDec) return aDec - bDec;
+      return b.block.start - a.block.start;
+    });
+    deduped.push(sorted[0]!);
+  }
+  deduped.sort((a, b) => a.block.start - b.block.start || a.block.end - b.block.end);
+  return deduped;
 }

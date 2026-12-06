@@ -22,13 +22,15 @@ import { recordSessionMutationForTelemetry } from "../core/unread-dependents.ts"
 import { evaluateDiffAttackSurfaceReceipt } from "../core/seam-digest.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 import { markSubtreePulseShown, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
+import { resolveFrameRead } from "../core/frame-read.ts";
 
 export const writeParams = S.object({
   path: S.string("Where to create; parent directories are made as needed. If the file exists, write refuses unless overwrite:true."),
   content: S.string("The complete file, written exactly as given (also supports zero-copy `content: \"{{@sa:slug}}\"` or `fromFrame` frame transfer)."),
-  overwrite: S.boolean("Required, exactly true, to replace an existing file. Omit to create."),
+  overwrite: S.boolean("Set true to replace an existing file; false or omitted creates only and refuses if the file already exists."),
   cwd: S.string("Optional working directory (absolute or relative to session cwd) for resolving relative path."),
-}, ["path", "content"]);
+  fromFrame: S.string("Optional saved FrameStore/subagent URI (e.g. 'sa:scout', 'ev_a1b2', 'last:bash') to write directly without re-typing content."),
+}, ["path"]);
 
 export function registerWriteTool(pi: ExtensionAPI): void {
   pi.registerTool({
@@ -45,10 +47,9 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       const params: any = normalizeWriteArgs(rawParams);
       let effectiveCwd = ctx.cwd;
       try {
-        rejectObsoleteNavigationParams("write", params, ["path", "content", "overwrite", "cwd"]);
+        rejectObsoleteNavigationParams("write", params, ["path", "content", "overwrite", "cwd", "fromFrame"]);
         if (typeof params?.path !== "string" || !params.path.trim()) throw new ToolCallValidationError("write path is required and must be non-empty.", { received: params?.path });
-        if (typeof params?.content !== "string") throw new ToolCallValidationError("write content is required and must be a string; an empty string is valid.", { received: typeof params?.content });
-        if (params.overwrite !== undefined && params.overwrite !== true) throw new ToolCallValidationError("write overwrite must be omitted or exactly true.", { received: params.overwrite, guidance: ["Omit overwrite when creating a new file; use overwrite:true only for an intentional whole-file replacement."] });
+        if (params.overwrite !== undefined && typeof params.overwrite !== "boolean") throw new ToolCallValidationError("write overwrite must be a boolean (true to replace existing, false or omitted to create only).", { received: params.overwrite, guidance: ["Use overwrite:false or omit overwrite when creating a new file; use overwrite:true only for an intentional whole-file replacement."] });
         if (params.cwd !== undefined) {
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("write cwd must be a non-empty directory path string.", { received: params.cwd });
@@ -58,6 +59,20 @@ export function registerWriteTool(pi: ExtensionAPI): void {
             throw new ToolCallValidationError(`write cwd does not exist or is not a directory: ${params.cwd}`, { received: params.cwd });
           }
         }
+        if (typeof params.fromFrame === "string" && params.fromFrame.trim() && params.content === undefined) {
+          const rawFrameSpec = params.fromFrame.trim();
+          const frameSpec = /:raw$/i.test(rawFrameSpec) ? rawFrameSpec : `${rawFrameSpec}:raw`;
+          const frameRes = resolveFrameRead({
+            rawPath: frameSpec,
+            cwd: effectiveCwd,
+            sessionId: resolveSeenSessionId(ctx),
+          });
+          if (!frameRes || frameRes.kind !== "handled") {
+            throw new ToolCallValidationError(frameRes?.text ?? `Frame not found: ${params.fromFrame}`, { received: params.fromFrame });
+          }
+          params.content = frameRes.rawText ?? frameRes.text;
+        }
+        if (typeof params?.content !== "string") throw new ToolCallValidationError("write content is required and must be a string; an empty string is valid.", { received: typeof params?.content });
       } catch (error) {
         const invalid = boundedInvalidToolCallResult("write", asToolCallValidationError(error, { accepted: ["create: {path:'new/file.ts', content:'complete content'}", "replace: {path:'existing.ts', content:'complete content', overwrite:true}"], received: params }));
         return { ...invalid, structuredContent: structuredWriteError(invalid.content[0].text, validationIssue(invalid)) };

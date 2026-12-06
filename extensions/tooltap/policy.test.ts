@@ -64,8 +64,15 @@ test("all four access values and absent defaults are explicit, without legacy in
   const legacy = parsePolicy({ policy: { startup: ["read"] } });
   assert.equal(legacy.isLegacyShape, true);
   assert.equal(legacy.tools.read.access, "always");
-  assert.throws(() => parsePolicy({ policy: { unknownTier: ["read"] } }));
-  assert.throws(() => parsePolicy({ tools: { read: { show: "always" } } }));
+  const unknownLegacy = parsePolicy({ policy: { startup: ["read"], unknownTier: ["read"] } });
+  assert.equal(unknownLegacy.tools.read.access, "always");
+  assert.ok(unknownLegacy.warnings?.some(w => /unknownTier/.test(w)));
+  const unknownToolKey = parsePolicy({ tools: { read: { access: "always", show: "always" } } });
+  assert.equal(unknownToolKey.tools.read.access, "always");
+  assert.ok(unknownToolKey.warnings?.some(w => /show/.test(w)));
+  const unknownRootKey = parsePolicy({ customFutureKnob: true, tools: { read: { access: "always" } } });
+  assert.equal(unknownRootKey.tools.read.access, "always");
+  assert.ok(unknownRootKey.warnings?.some(w => /customFutureKnob/.test(w)));
 });
 
 test("global/project inheritance is per field, with exact overrides after server patterns", () => {

@@ -804,26 +804,30 @@ async function fetchFlow(urls: string[], opts: { mode: ResultMode; queryTerms?: 
       const rescueTimeoutMs = single ? DEFAULT_S1_TIMEOUT_MS : Math.min(DEFAULT_S1_TIMEOUT_MS, BATCH_S1_TIMEOUT_MS);
       const rescueTokenBudget = single ? S1_SINGLE_TOKEN_BUDGET : S1_MULTI_TOKEN_BUDGET;
       await Promise.all(selected.map(async ({ result }) => {
-        const { text, receipt, rescue } = await llmRescue(result, rescueQuery, opts.objective, base, rescueTimeoutMs, rescueTokenBudget);
-        result.rescueText = text;
-        if (single) {
-          if (rescue.status === "ok" && result.entry) {
-            const head = smartViewHead(entrySmartOpts(result.entry, result.status)).join("\n");
-            if (!opts.queryTerms) {
-              result.text = `${head}\n\n${rescue.text}`;
-            } else if (result.rank?.notFound) {
-              const qLine = `\nQuery terms: "${opts.queryTerms}" · top-${opts.topN} of ${result.rank.unitCount} units`;
-              const verdict = `No section matched any query term (best score ${result.rank.topScore.toFixed(2)}).`;
-              result.text = `${head}${qLine}\n\n${verdict}\n\n${rescue.text}`;
+        try {
+          const { text, receipt, rescue } = await llmRescue(result, rescueQuery, opts.objective, base, rescueTimeoutMs, rescueTokenBudget);
+          result.rescueText = text;
+          if (single) {
+            if (rescue.status === "ok" && result.entry) {
+              const head = smartViewHead(entrySmartOpts(result.entry, result.status)).join("\n");
+              if (!opts.queryTerms) {
+                result.text = `${head}\n\n${rescue.text}`;
+              } else if (result.rank?.notFound) {
+                const qLine = `\nQuery terms: "${opts.queryTerms}" · top-${opts.topN} of ${result.rank.unitCount} units`;
+                const verdict = `No section matched any query term (best score ${result.rank.topScore.toFixed(2)}).`;
+                result.text = `${head}${qLine}\n\n${verdict}\n\n${rescue.text}`;
+              } else {
+                const qLine = `\nQuery terms: "${opts.queryTerms}" · System One selective delivery`;
+                result.text = `${head}${qLine}\n\n${rescue.text}`;
+              }
             } else {
-              const qLine = `\nQuery terms: "${opts.queryTerms}" · System One selective delivery`;
-              result.text = `${head}${qLine}\n\n${rescue.text}`;
+              result.text += text;
             }
-          } else {
-            result.text += text;
           }
+          result.generation = receipt;
+        } catch (err) {
+          notes.push(`System One rescue skipped for ${result.url}: ${err instanceof Error ? err.message : String(err)}`);
         }
-        result.generation = receipt;
       }));
     }
   }
@@ -1110,13 +1114,10 @@ Batch up to 10 URLs — one bad link never blocks others. Inspect each source's 
       };
       const waitGiven = params.wait !== undefined;
       if (waitGiven && (!Number.isFinite(params.wait) || params.wait! < 0 || params.wait! > 60)) return failure("invalid_input", "wait must be between 0 and 60 seconds", config);
-      const focus = params.focus?.trim() || undefined;
-      if (params.focus !== undefined && !focus) return failure("invalid_input", "focus cannot be blank; omit it or provide terms/question", config);
-      const explicitObjective = params.objective?.trim() || undefined;
-      if (params.objective !== undefined && !explicitObjective) return failure("invalid_input", "objective cannot be blank; omit it or provide the retrieval goal", config);
+      const focus = typeof params.focus === "string" ? (params.focus.trim() || undefined) : undefined;
+      const explicitObjective = typeof params.objective === "string" ? (params.objective.trim() || undefined) : undefined;
       const objective = explicitObjective ?? focus;
-      const explicitQueryTerms = params.query_terms?.trim() || undefined;
-      if (params.query_terms !== undefined && !explicitQueryTerms) return failure("invalid_input", "query_terms cannot be blank; omit it or provide distinctive source vocabulary", config);
+      const explicitQueryTerms = typeof params.query_terms === "string" ? (params.query_terms.trim() || undefined) : undefined;
       const queryTerms = explicitQueryTerms ?? focus;
       const tokens: string[] = [];
       let tokensPreSplit = false;

@@ -805,13 +805,20 @@ test("web_fetch hard-fails only for empty calls, unknown modes, and impossible c
     { mode: "crawl" },
     { urls: "   " },
     { urls: "https://example.com", mode: "craawl" },
-    { urls: "https://example.com", query_terms: "   " },
-    { urls: "https://example.com", objective: "   " },
     { urls: "https://example.com", wait: 61 },
     { urls: "crawl:missing" },
   ]) {
     const result = await tool.execute("id", params, undefined, undefined, ctx);
     assert.equal(result.details.failureClass, "invalid_input", `expected rejection for ${JSON.stringify(params)}`);
+  }
+  // Blank optional focus/query_terms/objective are treated as omitted cleanly instead of failing.
+  for (const params of [
+    { urls: "https://example.com", focus: "   " },
+    { urls: "https://example.com", query_terms: "   " },
+    { urls: "https://example.com", objective: "   " },
+  ]) {
+    const result = await tool.execute("id-blank", params, undefined, undefined, ctx);
+    assert.equal(result.isError ?? false, false, `blank optional should succeed for ${JSON.stringify(params)}`);
   }
 });
 
@@ -986,7 +993,7 @@ test("mixed maps preserve each seed outcome and show failures beside discovery l
     assert.ok(result.details.sources.every(source => !source.fetched && source.evidenceStatus === "lead"));
     assert.equal(updates.at(-1).details.cache.length, 2);
     assert.equal(updates.at(-1).details.status, "partial");
-    const blocked = await tool.execute("blocked-map", { urls: ["https://example.com/good", "http://127.0.0.1/private"], mode: "map" }, undefined, undefined, ctx);
+    const blocked = await tool.execute("blocked-map", { urls: ["https://example.com/good", "http://169.254.169.254/private"], mode: "map" }, undefined, undefined, ctx);
     assert.equal(blocked.details.status, "partial", "a thrown destination-policy rejection is one seed outcome");
     assert.equal(blocked.details.cache.length, 2);
     assert.equal(blocked.details.cache[1].failure.failureClass, "policy");
@@ -1021,7 +1028,7 @@ test("crawl completion receipts survive rejected calls and preserve failure or p
       await new Promise(resolve => setImmediate(resolve));
       const invalidPoll = await tool.execute("invalid-poll", { urls: `crawl:${begin.details.crawlId}`, mode: {} }, undefined, undefined, ctx);
       assert.equal(invalidPoll.details.failureClass, "invalid_input");
-      const rejected = await tool.execute("rejected-crawl", { urls: "http://127.0.0.1/private", mode: "crawl" }, undefined, undefined, ctx);
+      const rejected = await tool.execute("rejected-crawl", { urls: "http://169.254.169.254/private", mode: "crawl" }, undefined, undefined, ctx);
       assert.equal(rejected.details.failureClass, "policy");
       const delivered = await tool.execute("ordinary-fetch", { urls: "https://example.com/demo" }, undefined, undefined, ctx);
       const receipt = delivered.details.completions[0];

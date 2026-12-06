@@ -85,11 +85,10 @@ test("normalizeWebSearchArgs: unambiguous aliases, nullish stripping, scalar->ar
   // Multi-item queries[] is supported natively for concurrent batched web_search (v8.5)
   assert.deepEqual(normalizeWebSearchArgs({ queries: ["q1", "q2"] }), { queries: ["q1", "q2"] });
 
-  // NEVER silently drop unknown non-nullish keys!
-  assert.throws(
-    () => normalizeWebSearchArgs({ query: "rust", bogusFilter: "keep-me" }),
-    /web_search: unrecognized parameter\(s\): bogusFilter/,
-  );
+  // Forgiving intake: unknown extra keys are stripped with a non-enumerable warning instead of crashing.
+  const strippedWs = normalizeWebSearchArgs({ query: "rust", bogusFilter: "keep-me" });
+  assert.deepEqual(strippedWs, { query: "rust" });
+  assert.ok(strippedWs[Symbol.for("jeito.normalizerWarnings.v1")]?.some(w => /bogusFilter/.test(w)));
 
   // Fail closed on conflicting values
   assert.throws(
@@ -147,11 +146,10 @@ test("normalizeWebFetchArgs: aliases, timeout ms/s conversion, refresh->download
     query_terms: "oauth",
   });
 
-  // Fail closed on unknown non-nullish keys (no silent filter dropping!)
-  assert.throws(
-    () => normalizeWebFetchArgs({ urls: "https://a.com", maxDepth: 3 }),
-    /web_fetch: unrecognized parameter\(s\): maxDepth/,
-  );
+  // Forgiving intake: unknown extra keys are stripped with a non-enumerable warning instead of crashing.
+  const strippedWf = normalizeWebFetchArgs({ urls: "https://a.com", maxDepth: 3 });
+  assert.deepEqual(strippedWf, { urls: "https://a.com" });
+  assert.ok(strippedWf[Symbol.for("jeito.normalizerWarnings.v1")]?.some(w => /maxDepth/.test(w)));
 
   // Fail closed on conflicts
   assert.throws(
@@ -287,7 +285,10 @@ test("normalizeRefsArgs, normalizeLspValidateArgs, normalizeContext7Args, normal
     normalizeRefsArgs({ file: "src/a.ts", symbol: "fn", include: "callers", bridge: "src/b.ts", root: "/tmp", view: "shared-state" }),
     { target: "src/a.ts:fn", include: ["callers"], bridgeTo: "src/b.ts", cwd: "/tmp", view: "state" },
   );
-  assert.throws(() => normalizeRefsArgs({ target: "a.ts", bogus: 1 }), /refs: unrecognized parameter\(s\): bogus/);
+  const strippedRefs = normalizeRefsArgs({ target: "a.ts", bogus: 1 });
+  assert.deepEqual(strippedRefs, { target: "a.ts" });
+  assert.ok(strippedRefs[Symbol.for("jeito.normalizerWarnings.v1")]?.some(w => /bogus/.test(w)));
+  assert.deepEqual(normalizeRefsArgs({ target: ["a.ts", "b.ts"] }), { queries: ["a.ts", "b.ts"] });
 
   assert.deepEqual(
     normalizeLspValidateArgs({ file: "src/a.ts", warnings: true, workdir: "/tmp", maxFiles: 10 }),
@@ -297,13 +298,17 @@ test("normalizeRefsArgs, normalizeLspValidateArgs, normalizeContext7Args, normal
     normalizeLspValidateArgs({ target: "src/b.ts", count: 5 }),
     { paths: ["src/b.ts"], limit: 5 },
   );
-  assert.throws(() => normalizeLspValidateArgs({ paths: ["a.ts"], extra: true }), /lsp_validate: unrecognized parameter\(s\): extra/);
+  const strippedLsp = normalizeLspValidateArgs({ paths: ["a.ts"], extra: true });
+  assert.deepEqual(strippedLsp, { paths: ["a.ts"] });
+  assert.ok(strippedLsp[Symbol.for("jeito.normalizerWarnings.v1")]?.some(w => /extra/.test(w)));
 
   assert.deepEqual(
     normalizeContext7Args({ pkg: "zod", question: "email validation", ver: "3.23.0", subtopic: "strings" }),
     { library: "zod", query: "email validation", version: "3.23.0", topic: "strings" },
   );
-  assert.throws(() => normalizeContext7Args({ library: "zod", source: "skillsmp" }), /context7: unrecognized parameter\(s\): source/);
+  const strippedC7 = normalizeContext7Args({ library: "zod", source: "skillsmp" });
+  assert.deepEqual(strippedC7, { library: "zod" });
+  assert.ok(strippedC7[Symbol.for("jeito.normalizerWarnings.v1")]?.some(w => /source/.test(w)));
 
   assert.deepEqual(normalizeWebAnswerArgs({ query: "What is GCF?" }), { question: "What is GCF?" });
   assert.throws(() => normalizeWebAnswerArgs({ question: "a", q: "b" }), /conflicting 'q'/);

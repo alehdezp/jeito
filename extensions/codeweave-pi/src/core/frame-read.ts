@@ -154,6 +154,7 @@ export function parseFrameUri(rawInput: string): ParsedFrameUri | undefined {
     }
   }
   if (!handle) return undefined;
+  if (handle.includes("..") || handle.includes("/") || handle.includes("\\")) return undefined;
 
   // Normalize handle prefix casing for lookup consistency (keep ev_ case-sensitive)
   if (!handle.startsWith("ev_")) {
@@ -489,15 +490,28 @@ function indexFrameMarkdownSections(lines: readonly string[]): FrameMarkdownSect
   const headings: Array<{ title: string; level: number; slug: string; startLine: number }> = [];
   let inFence = false;
   let fenceChar = "";
+  let fenceLen = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    const trimmed = line.trim();
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fenceMatch) {
-      const ch = fenceMatch[1]![0]!;
-      if (!inFence) { inFence = true; fenceChar = ch; }
-      else if (ch === fenceChar) { inFence = false; fenceChar = ""; }
-      continue;
+      const marker = fenceMatch[1]!;
+      const ch = marker[0]!;
+      const len = marker.length;
+      const rest = fenceMatch[2] ?? "";
+      if (!inFence) {
+        if (ch === "~" || !rest.includes("`")) {
+          inFence = true;
+          fenceChar = ch;
+          fenceLen = len;
+          continue;
+        }
+      } else if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(rest)) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        continue;
+      }
     }
     if (inFence) continue;
     const h = /^(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/.exec(line);
@@ -652,7 +666,20 @@ export function resolveFrameRead(params: {
   stateHome?: string;
 }): ResolvedFrameReadResult | undefined {
   const parsed = parseFrameUri(params.rawPath);
-  if (!parsed) return undefined;
+  if (!parsed) {
+    if (looksLikeFrameUri(params.rawPath)) {
+      const display = String(params.rawPath ?? "").trim();
+      const msg = `Invalid or out-of-bounds frame URI: ${display}`;
+      return {
+        kind: "error",
+        displayPath: display,
+        refused: true,
+        text: msg,
+        error: msg,
+      };
+    }
+    return undefined;
+  }
 
   const dirs = resolveCandidateFrameDirs({
     sessionId: params.sessionId,

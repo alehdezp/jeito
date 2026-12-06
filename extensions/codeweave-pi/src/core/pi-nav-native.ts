@@ -1054,6 +1054,7 @@ export async function callPiNav({
     || operation === "pi_nav_graph_query"
     || operation === "pi_nav_symbol_range"
     || operation === "pi_nav_resolve_imports"
+    || operation === "pi_nav_resolve_declaration"
     || operation === "pi_nav_source_proof"
     || (operation === "pi_nav_search" && typeof cursorId !== "string");
   if (isStatelessReadOnlyOp) {

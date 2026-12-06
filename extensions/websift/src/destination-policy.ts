@@ -35,6 +35,8 @@ for (const [network, prefix] of [["10.0.0.0", 8], ["127.0.0.0", 8], ["172.16.0.0
 for (const [network, prefix] of [["::1", 128], ["fc00::", 7]] as const) localDevelopment.addSubnet(network, prefix, "ipv6");
 
 const metadataHosts = new Set(["metadata.google.internal", "metadata.google", "instance-data"]);
+const EXPLICIT_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+const EXPLICIT_LOOPBACK_ADDRS = new Set(["127.0.0.1", "::1"]);
 let lookupImpl: DestinationLookup = nodeLookup as DestinationLookup;
 
 /** Test-only resolver seam; production always uses node:dns/promises. */
@@ -58,13 +60,23 @@ function isLocalDevelopment(address: string): boolean {
   return localDevelopment.check(address, addressType(address));
 }
 
-export async function assertAllowedDestination(raw: string, policy: DestinationPolicy, lookup: DestinationLookup = lookupImpl): Promise<AllowedDestination> {
+function isExplicitLoopbackHost(host: string): boolean {
+  return EXPLICIT_LOOPBACK_HOSTS.has(host);
+}
+
+export async function assertAllowedDestination(
+  raw: string,
+  policy: DestinationPolicy,
+  lookup: DestinationLookup = lookupImpl,
+  options?: { isRedirectFromPublic?: boolean },
+): Promise<AllowedDestination> {
   let url: URL;
   try { url = new URL(raw); } catch { throw new ProviderError("invalid_input", `Invalid destination URL: ${raw}`); }
   if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) throw new ProviderError("policy", "Only HTTP(S) destinations with a host are allowed");
   const host = normalizedHost(url.hostname);
   if (metadataHosts.has(host)) throw new ProviderError("policy", `Blocked cloud-metadata destination: ${host}`);
   const configuredLocal = new Set(policy.allowPrivateHosts.map(normalizedHost)).has(host);
+  const allowDirectLoopback = isExplicitLoopbackHost(host) && !options?.isRedirectFromPublic;
   let addresses: Array<{ address: string; family: number }>;
   if (isIP(host)) addresses = [{ address: host, family: isIP(host) }];
   else {
@@ -76,6 +88,7 @@ export async function assertAllowedDestination(raw: string, policy: DestinationP
   for (const { address } of addresses) {
     if (!isBlocked(address)) continue;
     if (configuredLocal && isLocalDevelopment(address)) { privateAllowed = true; continue; }
+    if (allowDirectLoopback && EXPLICIT_LOOPBACK_ADDRS.has(address)) { privateAllowed = true; continue; }
     throw new ProviderError("policy", `Blocked private or internal destination: ${host}`);
   }
   return { url, privateAllowed, addresses };
@@ -126,10 +139,16 @@ export async function fetchWithDestinationPolicy(
   lookup: DestinationLookup = lookupImpl,
 ): Promise<{ response: Response; requestedUrl: string; effectiveUrl: string; privateAllowed: boolean }> {
   const requested = new URL(raw).href;
+  const startedOnLoopback = isExplicitLoopbackHost(normalizedHost(new URL(requested).hostname));
   let current = requested;
   let privateAllowed = false;
   for (let redirects = 0; ; redirects++) {
-    const allowed = await assertAllowedDestination(current, policy, lookup);
+    const allowed = await assertAllowedDestination(
+      current,
+      policy,
+      lookup,
+      redirects > 0 ? { isRedirectFromPublic: !startedOnLoopback } : undefined,
+    );
     privateAllowed ||= allowed.privateAllowed;
     const response = fetchImpl
       ? await fetchImpl(allowed.url, { ...init, redirect: "manual" })

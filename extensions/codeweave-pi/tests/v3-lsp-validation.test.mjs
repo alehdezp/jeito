@@ -120,12 +120,13 @@ test("scoped validation preserves input order and distinguishes unsupported from
   assert.deepEqual(result.files.map(file => file.status), ["unsupported", "skipped", "unsupported"]);
 });
 
-test("directory scans error instead of silently truncating and explicit external files are accepted", async () => {
+test("directory scans cap cleanly at limit with an explicit overflow note and explicit external files are accepted", async () => {
   const cwd = await fixture();
   await mkdir(join(cwd, "src"));
   await writeFile(join(cwd, "src", "a.txt"), "a\n");
   await writeFile(join(cwd, "src", "b.txt"), "b\n");
-  await assert.rejects(validateLspPaths({ cwd, paths: ["src"], limit: 1 }), /more than 1 files/);
+  const capped = await validateLspPaths({ cwd, paths: ["src"], limit: 1 });
+  assert.match(capped.text, /exceeded limit=1/i);
   const outside = await fixture();
   await writeFile(join(outside, "outside.txt"), "outside\n");
   const external = await validateLspPaths({ cwd, paths: [join(outside, "outside.txt")] });

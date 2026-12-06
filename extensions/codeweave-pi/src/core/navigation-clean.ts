@@ -126,14 +126,25 @@ export interface Lead {
 
 export function rejectObsoleteNavigationParams(tool: string, params: Record<string, unknown>, allowed: string[]): void {
   const allowedSet = new Set(allowed);
-  const unknown = Object.keys(params ?? {}).filter(key => !allowedSet.has(key));
-  const obsolete = unknown.filter(key => OBSOLETE_NAVIGATION_FIELDS.has(key));
-  const rejected = obsolete.length ? obsolete : unknown;
-  if (rejected.length) {
-    throw new ToolCallValidationError(`${tool} rejected clean-break obsolete/unknown field(s): ${rejected.join(", ")}.`, {
-      received: Object.fromEntries(rejected.map(key => [key, params[key]])),
+  const RETIRED_V2_NAV_FIELDS = new Set(["includeLiveSource", "operation", "view", "anchor"]);
+  const unknown = Object.keys(params ?? {}).filter(key => params[key] !== undefined && !allowedSet.has(key));
+  const obsolete = unknown.filter(key => OBSOLETE_NAVIGATION_FIELDS.has(key) || RETIRED_V2_NAV_FIELDS.has(key));
+  if (obsolete.length) {
+    throw new ToolCallValidationError(`${tool} rejected clean-break obsolete/unknown field(s): ${obsolete.join(", ")}.`, {
+      received: Object.fromEntries(obsolete.map(key => [key, params[key]])),
       guidance: ["Use only fields in the current tool schema; legacy aliases and backend selectors are not supported."],
     });
+  }
+  // Forgiving intake: strip unrecognized non-obsolete extra keys with a non-enumerable warning instead of crashing.
+  const extra = unknown.filter(key => !OBSOLETE_NAVIGATION_FIELDS.has(key) && !RETIRED_V2_NAV_FIELDS.has(key));
+  if (extra.length && params && typeof params === "object") {
+    for (const key of extra) delete params[key];
+    const warnSym = Symbol.for("jeito.normalizerWarnings.v1");
+    const existing = Array.isArray((params as Record<symbol, unknown>)[warnSym])
+      ? ([...(params as Record<symbol, string[]>)[warnSym]!] as string[])
+      : [];
+    existing.push(`${tool}: ignored unrecognized parameter(s): ${extra.join(", ")}.`);
+    Object.defineProperty(params, warnSym, { value: existing, enumerable: false, configurable: true });
   }
 }
 export async function resolveNavigationScope(cwd: string, scope?: string): Promise<{ ok: true; scope: string; isFile: boolean } | { ok: false; text: string; envelope: HarnessEnvelope }> {

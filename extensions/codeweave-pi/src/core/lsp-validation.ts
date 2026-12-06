@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, stat, realpath } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { walkFiles } from "./walk.ts";
+import { expandGlobFiles, hasGlobPattern, walkFiles } from "./walk.ts";
+import { expandTilde } from "./path-resolve.ts";
 import { type HarnessEnvelope } from "./harness-result.ts";
 import { isUnconfiguredTypeScriptProject, isWarm, onLspIdleShutdown, peekWarmFileDiagnostics, primaryServerId, queryWarmCodeActions as queryWarmCodeActionsClient, resolveLspProjectRoot, type LspDiagnostic } from "./lsp-client.ts";
 export interface LspFileResult {
@@ -46,7 +47,8 @@ export async function validateLspPaths(input: {
   if (!Array.isArray(input.paths) || input.paths.length === 0) throw new Error("lsp_validate requires at least one path.");
   const rootInput = resolve(input.cwd, input.root ?? ".");
   const root = await realpath(rootInput);
-  const requested = await collectRequestedFiles(root, input.paths, limit, input.signal);
+  const collected = await collectRequestedFiles(root, input.paths, limit, input.signal);
+  const requested = collected.files;
   const dependencies = input.dependencies ?? await loadDefaultDependencies();
   const deadlineMs = boundedDeadline(input.deadlineMs);
 
@@ -127,7 +129,12 @@ export async function validateLspPaths(input: {
 
   const files = keptRequested.map(item => byPath.get(item.path) ?? { path: item.path, status: "unconfirmed" as const, diagnostics: [], note: "Validation did not complete." });
   const provenanceFooter = formatLspProvenanceFooter(root, files, groups);
-  return { root, files, text: renderLspResults(files, provenanceFooter), envelope: lspEnvelope(files) };
+  const overflowNote = collected.overflowCount > 0
+    ? `Note: ${collected.overflowCount} additional file(s) exceeded limit=${limit} and were not checked; narrow paths or raise limit up to 100.`
+    : undefined;
+  const baseText = renderLspResults(files, provenanceFooter);
+  const text = overflowNote ? `${baseText}\n${overflowNote}` : baseText;
+  return { root, files, text, envelope: lspEnvelope(files, overflowNote) };
 }
 
 export async function shutdownLspValidation(): Promise<void> {
@@ -284,13 +291,46 @@ async function loadDefaultDependencies(): Promise<LspDependencies> {
   };
 }
 
-async function collectRequestedFiles(root: string, paths: string[], limit: number, signal?: AbortSignal): Promise<Array<{ path: string; note?: string; fromDirectory?: boolean }>> {
+async function collectRequestedFiles(
+  root: string,
+  paths: string[],
+  limit: number,
+  signal?: AbortSignal,
+): Promise<{ files: Array<{ path: string; note?: string; fromDirectory?: boolean }>; overflowCount: number }> {
   const ordered: Array<{ path: string; note?: string; fromDirectory?: boolean }> = [];
   const seen = new Set<string>();
+  let overflowCount = 0;
   for (const authored of paths) {
     if (signal?.aborted) break;
-    const candidate = isAbsolute(authored) ? authored : resolve(root, authored);
+    const expanded = expandTilde(authored.trim());
+    const candidate = isAbsolute(expanded) ? expanded : resolve(root, expanded);
     const canonical = await realpath(candidate).catch(() => undefined);
+    if (!canonical && hasGlobPattern(expanded)) {
+      const globbed = await expandGlobFiles(root, expanded, { limit: limit + 1, signal });
+      if (globbed.files.length === 0) {
+        ordered.push({ path: candidate, note: `Glob matched 0 files: ${authored}` });
+        continue;
+      }
+      const globCanon: string[] = [];
+      for (const f of globbed.files) {
+        const rp = await realpath(f).catch(() => f);
+        globCanon.push(rp);
+      }
+      globCanon.sort((a, b) => a.localeCompare(b));
+      for (const file of globCanon) {
+        if (seen.has(file)) continue;
+        if (seen.size >= limit) {
+          overflowCount++;
+          continue;
+        }
+        seen.add(file);
+        ordered.push({ path: file, fromDirectory: true });
+      }
+      if (globbed.totalMatched > globbed.files.length) {
+        overflowCount += globbed.totalMatched - globbed.files.length;
+      }
+      continue;
+    }
     if (!canonical) { ordered.push({ path: candidate, note: "Path does not exist." }); continue; }
     const info = await stat(canonical);
     const found: string[] = [];
@@ -304,12 +344,15 @@ async function collectRequestedFiles(root: string, paths: string[], limit: numbe
     found.sort((a, b) => a.localeCompare(b));
     for (const file of found) {
       if (seen.has(file)) continue;
-      if (seen.size >= limit) throw new Error(`lsp_validate resolved more than ${limit} files; narrow paths or raise limit up to 100.`);
+      if (seen.size >= limit) {
+        overflowCount++;
+        continue;
+      }
       seen.add(file);
       ordered.push({ path: file, fromDirectory });
     }
   }
-  return ordered;
+  return { files: ordered, overflowCount };
 }
 
 function cancelled(path: string): LspFileResult { return { path, status: "unconfirmed", diagnostics: [], note: "Cancelled before confirmation." }; }
@@ -427,13 +470,22 @@ function renderLspResults(files: LspFileResult[], provenanceFooter?: string): st
   return rows.join("\n");
 }
 
-function lspEnvelope(files: LspFileResult[]): HarnessEnvelope | undefined {
+function lspEnvelope(files: LspFileResult[], overflowNote?: string): HarnessEnvelope | undefined {
   if (files.length === 0) return undefined;
   const statuses = new Set(files.map(f => f.status));
   const hasUnavailable = statuses.has("unavailable");
   const hasUnconfirmed = statuses.has("unconfirmed");
   const hasUnsupported = statuses.has("unsupported");
-  if (!hasUnavailable && !hasUnconfirmed && !hasUnsupported) return undefined;
+  if (!hasUnavailable && !hasUnconfirmed && !hasUnsupported && !overflowNote) return undefined;
+  if (!hasUnavailable && !hasUnconfirmed && !hasUnsupported && overflowNote) {
+    return {
+      status: "warning",
+      summary: overflowNote,
+      next_actions: ["Narrow paths or raise limit up to 100 to validate omitted files."],
+      artifacts: [],
+      diagnostics: [overflowNote],
+    };
+  }
   const next_actions = new Set<string>();
   let summary: string;
   let status: "success" | "warning" | "error";

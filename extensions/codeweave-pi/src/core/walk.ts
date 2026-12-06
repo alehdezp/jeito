@@ -1,5 +1,8 @@
 import { readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { compileGlobPattern } from "./docs-primitives.ts";
+import { expandTilde } from "./path-resolve.ts";
 import { createScanPolicy, type ScanPolicy, type ScanStats, shouldSkipDirectory, shouldSkipFilePath, throwIfAborted } from "./scan-policy.ts";
 
 export interface WalkFilesOptions {
@@ -79,4 +82,47 @@ export function globToRegExp(glob: string): RegExp {
     else out += ch.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
   }
   return new RegExp(`${out}$`);
+}
+
+const GLOB_META_RE = /[*?{[]/;
+
+export function hasGlobPattern(input: string): boolean {
+  return GLOB_META_RE.test(input);
+}
+
+export async function expandGlobFiles(
+  baseDir: string,
+  rawPattern: string,
+  options: { limit?: number; signal?: AbortSignal; maxWalk?: number } = {},
+): Promise<{ files: string[]; totalMatched: number; truncated: boolean }> {
+  const expanded = expandTilde(rawPattern.trim()).replace(/\\/g, "/");
+  if (!expanded) return { files: [], totalMatched: 0, truncated: false };
+  const absPattern = isAbsolute(expanded)
+    ? expanded
+    : resolve(baseDir, expanded).replace(/\\/g, "/");
+  const parts = absPattern.split("/");
+  let firstMetaIdx = parts.findIndex(part => GLOB_META_RE.test(part));
+  if (firstMetaIdx < 0) firstMetaIdx = parts.length;
+  const staticPrefix = parts.slice(0, firstMetaIdx).join("/") || "/";
+  const relPattern = parts.slice(firstMetaIdx).join("/");
+  if (!relPattern || !existsSync(staticPrefix)) {
+    return { files: [], totalMatched: 0, truncated: false };
+  }
+  const matcher = compileGlobPattern(relPattern);
+  const hasRecursive = relPattern.includes("**");
+  const maxDepth = hasRecursive ? undefined : Math.max(1, relPattern.split("/").filter(Boolean).length);
+  const maxWalk = options.maxWalk ?? 5_000;
+  const matched: string[] = [];
+  for await (const file of walkFiles(staticPrefix, maxWalk, { signal: options.signal, maxDepth })) {
+    const rel = relative(staticPrefix, file).replace(/\\/g, "/");
+    if (matcher(rel)) matched.push(file);
+  }
+  matched.sort((a, b) => a.localeCompare(b));
+  const limit = options.limit ?? matched.length;
+  const truncated = matched.length > limit;
+  return {
+    files: truncated ? matched.slice(0, limit) : matched,
+    totalMatched: matched.length,
+    truncated,
+  };
 }

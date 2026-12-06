@@ -90,7 +90,9 @@ async function fetchOne(url: string, ctx: OpContext, options: WebclawAdapterOpti
     throw failure;
   }
   const { header, body } = parseLlmOutput(result.stdout);
-  const effectiveUrl = header.url ? (await assertAllowedDestination(header.url, policy)).url.href : url;
+  const effectiveUrl = header.url
+    ? (await assertAllowedDestination(header.url, policy, undefined, { isRedirectFromPublic: !destination.privateAllowed })).url.href
+    : url;
   const metrics = bodyMetrics(body);
   if (metrics.textChars === 0) {
     recordJsNeed(url, metrics, root);

@@ -145,14 +145,15 @@ export function registerContext7(pi: ExtensionAPI, registry: AdapterRegistry): v
         const library = typeof params.library === "string" ? params.library.trim() : "";
         const libraryId = params.libraryId?.trim() || (library.startsWith("/") ? library : undefined);
         const exactById = Boolean(libraryId);
-        if (!suppliedQuery && !exactById) {
+        const isResolveMode = params.mode === "resolve";
+        if (!suppliedQuery && !exactById && !isResolveMode) {
           const failure = new ProviderError("invalid_input", 'query is required — e.g. {library:"zod", query:"string email validation"} — unless you pass an exact /owner/repo id.');
           const recovery = recoveryAdvice(failure, "context7", config);
           return { isError: true, content: [{ type: "text", text: `context7 failed: invalid_input. ${failure.message}\nFix: ${recovery.action}` }], details: { provider: "context7", attempts: [], sources: [], fallbackOccurred: false, cached: false, warnings: config.warnings, failureClass: failure.failureClass, recovery }, structuredContent: structuredContext7Error(`invalid_input: ${failure.message}`) };
         }
         const intent: LookupIntent = {
           operation: "lookup", source: "context7",
-          query: suppliedQuery || "overview",
+          query: suppliedQuery || (isResolveMode && library ? library : "overview"),
           library: libraryId ? undefined : library || undefined,
           version: params.version,
           page: 1,

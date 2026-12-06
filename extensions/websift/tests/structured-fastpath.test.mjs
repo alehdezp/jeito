@@ -154,9 +154,9 @@ test("structured fast-path enforces SSRF destination policy and responseBytes ca
     });
 
     await assert.rejects(
-      () => adapter.fetch({ operation: "fetch", url: "http://127.0.0.1/api/jobs.json", mode: "page" }, { timeoutMs: 5000, persist() {}, root: cacheRoot(root) }),
+      () => adapter.fetch({ operation: "fetch", url: "http://169.254.169.254/api/jobs.json", mode: "page" }, { timeoutMs: 5000, persist() {}, root: cacheRoot(root) }),
       (err) => err?.failureClass === "policy",
-      "private/loopback destination must be rejected by SSRF guard",
+      "cloud metadata / private destination must be rejected by SSRF guard",
     );
 
     await assert.rejects(

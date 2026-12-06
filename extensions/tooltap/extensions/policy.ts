@@ -42,6 +42,7 @@ export interface Policy {
   order: string[];
   routing: RoutePattern[];
   routingWarnings: string[];
+  warnings?: string[];
   diagnostics?: boolean;
   notifyOnSessionStart?: boolean;
   showFooterStatus?: boolean;
@@ -276,9 +277,10 @@ function parseRouting(value: unknown): { routing: RoutePattern[]; routingWarning
 export function parsePolicy(value: unknown): Policy {
   if (!isRecord(value)) throw new Error("ToolTap policy must be a mapping");
 
+  const policyWarnings: string[] = [];
   for (const key of Object.keys(value)) {
     if (!MODERN_ROOT_KEYS.has(key) && !LEGACY_ROOT_KEYS.has(key)) {
-      throw new Error("Unknown ToolTap policy field");
+      policyWarnings.push(`Unknown ToolTap policy field ignored: ${key}`);
     }
   }
 
@@ -343,7 +345,10 @@ export function parsePolicy(value: unknown): Policy {
   if (value.policy !== undefined) {
     if (!isRecord(value.policy)) throw new Error("policy must be a mapping");
     for (const [k, v] of Object.entries(value.policy)) {
-      if (!LEGACY_POLICY_KEYS.has(k)) throw new Error("Unknown field in policy");
+      if (!LEGACY_POLICY_KEYS.has(k)) {
+        policyWarnings.push(`Unknown legacy policy field ignored: ${k}`);
+        continue;
+      }
       if (v !== undefined && !isStringArray(v)) throw new Error(`policy.${k} must be a string list`);
     }
     const p = value.policy as Record<string, string[] | undefined>;
@@ -422,7 +427,10 @@ export function parsePolicy(value: unknown): Policy {
     if (!name.trim() || !isRecord(entry)) throw new Error("Invalid tool policy");
     const parsedEntry: ToolPolicy = {};
     for (const [key, field] of Object.entries(entry)) {
-      if (!TOOL_POLICY_KEYS.has(key)) throw new Error("Unknown tool policy field");
+      if (!TOOL_POLICY_KEYS.has(key)) {
+        policyWarnings.push(`Unknown tool policy field ignored on ${name}: ${key}`);
+        continue;
+      }
       const valid =
         key === "access" ? isAccess(field)
           : key === "unlisted" ? typeof field === "boolean"
@@ -485,6 +493,7 @@ export function parsePolicy(value: unknown): Policy {
     order,
     routing,
     routingWarnings,
+    ...(policyWarnings.length > 0 ? { warnings: policyWarnings } : {}),
     ...(diagnostics !== undefined ? { diagnostics } : {}),
     ...(value.notifyOnSessionStart !== undefined ? { notifyOnSessionStart: value.notifyOnSessionStart as boolean } : {}),
     ...(showFooterStatus !== undefined ? { showFooterStatus } : {}),

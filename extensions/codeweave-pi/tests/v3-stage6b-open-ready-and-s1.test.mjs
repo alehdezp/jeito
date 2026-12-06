@@ -129,17 +129,15 @@ test("dangerous system/home roots refuse unbounded scans in < 10 ms while tmpdir
 
   assert.equal(isDangerousScanRoot(homedir()), true);
   assert.equal(isDangerousScanRoot("/"), true);
-  assert.equal(isDangerousScanRoot("/tmp"), true);
-  assert.equal(isDangerousScanRoot("/private/tmp"), true);
   assert.equal(isDangerousScanRoot("/Users"), true);
-  assert.equal(isDangerousScanRoot(join(homedir(), "Downloads")), true);
-  assert.equal(isDangerousScanRoot(join(homedir(), "Desktop")), true);
-  assert.equal(isDangerousScanRoot(join(homedir(), "Documents")), true);
-  assert.equal(isDangerousScanRoot(join(homedir(), "Library")), true);
+  assert.equal(isDangerousScanRoot("/System"), true);
+  assert.equal(isDangerousScanRoot("/tmp"), false);
+  assert.equal(isDangerousScanRoot(join(homedir(), "Desktop")), false);
+  assert.equal(isDangerousScanRoot(join(homedir(), "Documents")), false);
   assert.equal(isDangerousScanRoot(normalTmpProject), false, "mkdtemp project subdir under tmpdir must NOT be blocked");
 
   const tool = makeDocsTool();
-  for (const dangerousCwd of [homedir(), "/tmp"]) {
+  for (const dangerousCwd of [homedir(), "/"]) {
     const started = performance.now();
     const res = await tool.execute("danger-1", { query: "anything" }, undefined, undefined, { cwd: dangerousCwd });
     const elapsed = performance.now() - started;
