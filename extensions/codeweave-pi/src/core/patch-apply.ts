@@ -30,6 +30,15 @@ import { composeMutationText, fits, withTextBudgetNote, MUTATION_REPLY_TOKENS, M
 import { capturedBytes, capturedDelta, displayRows, fitMutationDetails, mutationConfirmation, reserveMutationResult, boundedReason, shiftRows, type MutationResult, type MutationFile, type MutationDetails, type MutationDelta, type PhysicalEffect, type MutationConfirmation } from "./mutation-result.ts";
 import { computeInlineEditGuardrailNotes } from "./edit-guardrails.ts";
 import { getSessionSeenLedger, invalidateSeenFileAcrossSessions } from "./session-seen-ledger.ts";
+import {
+  extractRawSectionsByHeaderLine,
+  formatParkedDraftBanner,
+  mergeResumedPatch,
+  parkedPatchStore,
+  parseResumePatchInput,
+  type ParkedPatchDraft,
+  type ParkedPatchFile,
+} from "./parked-patch-store.ts";
 const WARM_LSP_DEADLINE_MS = 500;
 const QUICKFIX_DEADLINE_MS = 250;
 const IMPACT_HINT_DEADLINE_MS = 120;
@@ -325,9 +334,27 @@ export async function applyPatch(params: {
   recoverAuthority?: RecoverEditAuthority;
 }): Promise<ApplyPatchResult> {
   const isWarmFn = params.isLspWarm ?? isLspWarmForPath;
+  const effectiveSessionId = (params.sessionId && params.sessionId.trim()) ? params.sessionId.trim() : params.cwd;
+  let effectivePatch = params.patch;
+  let resumedMeta: { draftId: string; keptParkedCount: number; updatedCount: number; droppedCount: number } | undefined;
+  const resumeDirective = parseResumePatchInput(params.patch);
+  if (resumeDirective) {
+    const existingDraft = parkedPatchStore.get(effectiveSessionId, resumeDirective.draftId);
+    if (!existingDraft) {
+      throw new Error(`Edit rejected: unknown or expired parked draft '${resumeDirective.draftId}'; no files were written.`);
+    }
+    const merged = mergeResumedPatch(existingDraft, resumeDirective, params.cwd);
+    effectivePatch = merged.mergedPatch;
+    resumedMeta = {
+      draftId: existingDraft.id,
+      keptParkedCount: merged.keptParkedCount,
+      updatedCount: merged.updatedCount,
+      droppedCount: merged.droppedCount,
+    };
+  }
   let parsed;
   try {
-    parsed = parsePatch(params.patch);
+    parsed = parsePatch(effectivePatch);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Edit rejected: syntax_error; no files were written.\n${message}`);
@@ -378,6 +405,7 @@ export async function applyPatch(params: {
   const validationRows: string[] = [];
   const changedPaths: string[] = [];
   let cancelled = false;
+  let parkedDraft: ParkedPatchDraft | undefined;
 
   // Capture warm pre-edit diagnostics BEFORE writing to disk (0 ms when cold; <= 150 ms when warm),
   // plus up to 3 warm 1-hop prod importers when an exported declaration changes (Wave E1).
@@ -504,6 +532,7 @@ export async function applyPatch(params: {
         || (isMultiSectionBatch && actionable.some(item => item.outcomes.some(change => change.status === "rejected")));
       if (batchHasFailure && !allowPartial && staged.length > 0) {
         await cleanupStaged(staged);
+        const validStaged: StagedSection[] = [];
         for (const entry of staged) {
           entry.item.effect = "not-landed";
           entry.item.confirmation = mutationConfirmation();
@@ -519,6 +548,7 @@ export async function applyPatch(params: {
               item: entry.item,
             });
           } else {
+            validStaged.push(entry);
             entry.item.failure = { phase: "atomic_batch", reason: "aborted_atomic" };
             fileOutcomes.push({
               path: entry.item.display,
@@ -527,6 +557,52 @@ export async function applyPatch(params: {
               changes: entry.item.outcomes,
               message: "aborted_atomic (hunks valid — ready to re-submit once failing section is fixed)",
               item: entry.item,
+            });
+          }
+        }
+        const totalSections = parsed.sections.length + parsed.failures.length;
+        if (isMultiSectionBatch && validStaged.length > 0 && validStaged.length < totalSections) {
+          const rawByHeader = extractRawSectionsByHeaderLine(effectivePatch);
+          const parkedFiles: ParkedPatchFile[] = [];
+          for (const entry of validStaged) {
+            const item = entry.item;
+            const matchingRawSlices: string[] = [];
+            for (const sec of parsed.sections) {
+              try {
+                if (canonicalMutationPath(resolvePath(params.cwd, sec.path)) === item.canonicalPath) {
+                  const slice = rawByHeader.get(sec.headerLine);
+                  if (slice) matchingRawSlices.push(slice);
+                }
+              } catch {}
+            }
+            const rawText = matchingRawSlices.length > 0
+              ? matchingRawSlices.join("\n\n")
+              : rawByHeader.get(item.section.headerLine);
+            if (!rawText) continue;
+            parkedFiles.push({
+              canonicalPath: item.canonicalPath,
+              absolutePath: item.absolutePath,
+              display: item.display,
+              operation: item.operation,
+              ...(item.destinationPath ? { destinationPath: item.destinationPath } : {}),
+              ...(item.destinationDisplay ? { destinationDisplay: item.destinationDisplay } : {}),
+              beforeHash: computeTag(item.beforeNormalized),
+              beforeDigest: item.beforeDigest,
+              afterNormalized: item.afterNormalized,
+              rawSectionText: rawText,
+            });
+          }
+          if (parkedFiles.length > 0) {
+            const failedPaths = [
+              ...sectionFailures.map(f => f.path),
+              ...fileOutcomes.filter(o => o.status === "failed").map(o => o.path),
+            ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx);
+            parkedDraft = parkedPatchStore.park({
+              sessionId: effectiveSessionId,
+              cwd: params.cwd,
+              totalSections,
+              failedPaths,
+              files: parkedFiles,
             });
           }
         }
@@ -844,6 +920,15 @@ export async function applyPatch(params: {
   }
   const compactFiles = projectMutationFiles(fileOutcomes, true);
 
+  if (parkedDraft) {
+    const parkBanner = formatParkedDraftBanner(parkedDraft);
+    text = `${parkBanner}\n\n${text}`;
+  } else if (resumedMeta && paths.length > 0) {
+    parkedPatchStore.delete(effectiveSessionId, resumedMeta.draftId);
+    const dropPart = resumedMeta.droppedCount > 0 ? `, ${resumedMeta.droppedCount} dropped` : "";
+    const resumeBanner = `[Resumed ${resumedMeta.draftId} · ${resumedMeta.keptParkedCount} parked + ${resumedMeta.updatedCount} updated section(s) committed${dropPart}]`;
+    text = `${resumeBanner}\n${text}`;
+  }
   // Record full post-mutation row authority (1..lineCount) on every landed edit/move receipt.
   compactFiles.forEach((file, index) => {
     const outcome = fileOutcomes[index]!;
@@ -867,6 +952,8 @@ export async function applyPatch(params: {
     residuals: [],
     retry: { available: false, count: 0 },
     ...(cancelled ? { cancelled: true } : {}),
+    ...(parkedDraft ? { parkedDraftId: parkedDraft.id, parkedCount: parkedDraft.files.length } : {}),
+    ...(resumedMeta && paths.length > 0 ? { resumedDraftId: resumedMeta.draftId } : {}),
   };
   return { text, details: fitMutationDetails(details) };
 }
@@ -1369,7 +1456,7 @@ function reserveEditReceipt(
   try {
     reserveMutationResult(
       `${text}\n${MUTATION_WARNING}\n${items.map(item => `failed ${item.display}: final-state-unconfirmed; restored-after-failure; not-landed; unchanged-at-preparation`).join("\n")}`,
-      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true } satisfies Required<MutationDetails>,
+      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true, parkedDraftId: "patch_draft_999", parkedCount: 99, resumedDraftId: "patch_draft_999" } satisfies Required<MutationDetails>,
     );
   } catch {
     throw new Error("Edit rejected: receipt_cannot_fit; no files were written. Split the invocation by file or operation and retry.");

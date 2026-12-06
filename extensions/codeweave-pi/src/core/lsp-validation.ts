@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, stat, realpath } from "node:fs/promises";
-import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { expandGlobFiles, hasGlobPattern, walkFiles } from "./walk.ts";
 import { expandTilde } from "./path-resolve.ts";
 import { type HarnessEnvelope } from "./harness-result.ts";
@@ -9,9 +10,17 @@ export interface LspFileResult {
   path: string;
   status: "diagnostics" | "clean" | "unconfirmed" | "unsupported" | "unavailable" | "skipped";
   diagnostics: Array<{ severity?: number; message?: string; range?: unknown; source?: string; code?: unknown }>;
+  preExistingDiagnostics?: Array<{ severity?: number; message?: string; range?: unknown; source?: string; code?: unknown }>;
   note?: string;
 }
-export interface LspValidationResult { root: string; files: LspFileResult[]; text: string; envelope?: HarnessEnvelope; }
+export interface LspValidationResult {
+  root: string;
+  files: LspFileResult[];
+  text: string;
+  envelope?: HarnessEnvelope;
+  changedOnly?: boolean;
+  preExistingErrorCount?: number;
+}
 export interface LspProgress { phase: "detecting" | "warming" | "checking"; completed: number; total: number; }
 
 interface LspServiceLike {
@@ -38,6 +47,8 @@ export async function validateLspPaths(input: {
   root?: string;
   limit?: number;
   includeWarnings?: boolean;
+  changedOnly?: boolean;
+  changedContextLines?: number;
   signal?: AbortSignal;
   deadlineMs?: number;
   onProgress?: (progress: LspProgress) => void;
@@ -128,13 +139,55 @@ export async function validateLspPaths(input: {
   }, input.signal);
 
   const files = keptRequested.map(item => byPath.get(item.path) ?? { path: item.path, status: "unconfirmed" as const, diagnostics: [], note: "Validation did not complete." });
-  const provenanceFooter = formatLspProvenanceFooter(root, files, groups);
+  let changedOnlyNote: string | undefined;
+  let preExistingErrorCount = 0;
+  const changedContextLines = Math.max(0, Math.min(20, Math.trunc(input.changedContextLines ?? 2)));
+  if (input.changedOnly === true) {
+    const diffInfo = collectGitChangedLineRanges(root, files, changedContextLines);
+    if (!diffInfo.isGitRepo) {
+      changedOnlyNote = "not a git repository; showing all diagnostics";
+    } else if (!diffInfo.hasHead) {
+      changedOnlyNote = "no git HEAD commit yet; treating all lines as changed";
+    } else {
+      for (const file of files) {
+        if (file.status !== "diagnostics" || file.diagnostics.length === 0) continue;
+        const canon = safeRealpathSync(file.path);
+        if (diffInfo.untrackedCanonicalPaths.has(canon)) continue;
+        const ranges = diffInfo.rangesByCanonicalPath.get(canon) ?? [];
+        const onChanged: LspFileResult["diagnostics"] = [];
+        const outsideDiff: LspFileResult["diagnostics"] = [];
+        for (const diag of file.diagnostics) {
+          const line = extractDiagnosticStartLineOneBased(diag);
+          if (line !== undefined && lineIntersectsRanges(line, ranges)) {
+            onChanged.push(diag);
+          } else {
+            outsideDiff.push(diag);
+          }
+        }
+        if (outsideDiff.length > 0) {
+          file.preExistingDiagnostics = outsideDiff;
+          preExistingErrorCount += outsideDiff.filter(d => Number(d.severity ?? 1) === 1).length;
+        }
+        file.diagnostics = onChanged;
+        if (onChanged.length === 0) {
+          file.status = "clean";
+        }
+      }
+    }
+  }
+  const provenanceFooter = formatLspProvenanceFooter(root, files, groups, input.changedOnly === true);
   const overflowNote = collected.overflowCount > 0
     ? `Note: ${collected.overflowCount} additional file(s) exceeded limit=${limit} and were not checked; narrow paths or raise limit up to 100.`
     : undefined;
-  const baseText = renderLspResults(files, provenanceFooter);
+  const baseText = renderLspResults(files, provenanceFooter, input.changedOnly === true ? { contextLines: changedContextLines, note: changedOnlyNote } : undefined);
   const text = overflowNote ? `${baseText}\n${overflowNote}` : baseText;
-  return { root, files, text, envelope: lspEnvelope(files, overflowNote) };
+  return {
+    root,
+    files,
+    text,
+    envelope: lspEnvelope(files, overflowNote),
+    ...(input.changedOnly === true ? { changedOnly: true, preExistingErrorCount } : {}),
+  };
 }
 
 export async function shutdownLspValidation(): Promise<void> {
@@ -420,7 +473,7 @@ function inspectTsLspProvenance(root: string, tsFiles: LspFileResult[]): { confi
   return { configMode, hasLocalNodeTypes };
 }
 
-function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups: ServerGroup[]): string | undefined {
+function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups: ServerGroup[], changedOnly = false): string | undefined {
   const checkedFiles = files.filter((f) => f.status === "clean" || f.status === "diagnostics");
   if (checkedFiles.length === 0) return undefined;
 
@@ -449,20 +502,247 @@ function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups:
     }
   }
   bits.push(`${checkedFiles.length} file(s) checked`);
+  if (changedOnly) bits.push("changedOnly");
   return `[LSP: ${bits.join(" · ")}]`;
 }
 
-function renderLspResults(files: LspFileResult[], provenanceFooter?: string): string {
+function safeRealpathSync(p: string): string {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+function extractDiagnosticStartLineOneBased(diagnostic: { range?: unknown }): number | undefined {
+  const start = (diagnostic.range as { start?: { line?: unknown } } | undefined)?.start;
+  if (start && typeof start.line === "number" && Number.isSafeInteger(start.line) && start.line >= 0) {
+    return start.line + 1;
+  }
+  return undefined;
+}
+
+function mergeLineIntervals(intervals: Array<{ start: number; end: number }>): Array<{ start: number; end: number }> {
+  if (intervals.length <= 1) return intervals;
+  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const last = merged[merged.length - 1]!;
+    if (cur.start <= last.end + 1) {
+      last.end = Math.max(last.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged;
+}
+
+function lineIntersectsRanges(line: number, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+  for (const r of ranges) {
+    if (line >= r.start && line <= r.end) return true;
+  }
+  return false;
+}
+
+function unquoteGitPath(raw: string): string {
+  if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length >= 2) {
+    try { return JSON.parse(raw); } catch { return raw.slice(1, -1); }
+  }
+  return raw;
+}
+
+/** Parse `git diff -U0 HEAD` output into merged 1-based changed line ranges expanded by `±contextLines`. */
+export function parseGitDiffChangedLineRanges(
+  diffText: string,
+  contextLines = 2,
+): Map<string, Array<{ start: number; end: number }>> {
+  const out = new Map<string, Array<{ start: number; end: number }>>();
+  if (!diffText) return out;
+  const ctx = Math.max(0, Math.trunc(contextLines));
+  let currentFile: string | undefined;
+  const hunkRe = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ ")) {
+      const target = rawLine.slice(4).trim();
+      if (target === "/dev/null") {
+        currentFile = undefined;
+      } else {
+        const unquoted = unquoteGitPath(target);
+        currentFile = unquoted.startsWith("b/") ? unquoted.slice(2) : unquoted;
+      }
+      continue;
+    }
+    if (!currentFile) continue;
+    const m = hunkRe.exec(rawLine);
+    if (!m) continue;
+    const newStart = Number(m[1]);
+    const newCount = m[2] !== undefined ? Number(m[2]) : 1;
+    if (!Number.isFinite(newStart)) continue;
+    const start = Math.max(1, (newStart === 0 ? 1 : newStart) - ctx);
+    const end = newCount === 0
+      ? Math.max(1, (newStart === 0 ? 1 : newStart) + ctx)
+      : newStart + newCount - 1 + ctx;
+    let list = out.get(currentFile);
+    if (!list) {
+      list = [];
+      out.set(currentFile, list);
+    }
+    list.push({ start, end });
+  }
+
+  for (const [k, intervals] of out) {
+    out.set(k, mergeLineIntervals(intervals));
+  }
+  return out;
+}
+
+/** Collect `git diff HEAD` changed line ranges (±contextLines) and untracked paths for checked files. */
+export function collectGitChangedLineRanges(
+  cwd: string,
+  files: readonly LspFileResult[],
+  contextLines = 2,
+): {
+  isGitRepo: boolean;
+  hasHead: boolean;
+  rangesByCanonicalPath: Map<string, Array<{ start: number; end: number }>>;
+  untrackedCanonicalPaths: Set<string>;
+} {
+  const rangesByCanonicalPath = new Map<string, Array<{ start: number; end: number }>>();
+  const untrackedCanonicalPaths = new Set<string>();
+  let gitTop: string;
+  try {
+    gitTop = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3_000,
+    }).trim();
+    if (!gitTop) return { isGitRepo: false, hasHead: false, rangesByCanonicalPath, untrackedCanonicalPaths };
+  } catch {
+    return { isGitRepo: false, hasHead: false, rangesByCanonicalPath, untrackedCanonicalPaths };
+  }
+
+  const canonTop = safeRealpathSync(gitTop);
+  let hasHead = false;
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd: canonTop,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2_000,
+    });
+    hasHead = true;
+  } catch {
+    hasHead = false;
+  }
+  if (!hasHead) {
+    return { isGitRepo: true, hasHead: false, rangesByCanonicalPath, untrackedCanonicalPaths };
+  }
+
+  const relTargets: string[] = [];
+  for (const f of files) {
+    const canon = safeRealpathSync(f.path);
+    const rel = relative(canonTop, canon).replace(/\\/g, "/");
+    if (rel && !rel.startsWith("../") && !isAbsolute(rel)) relTargets.push(rel);
+  }
+
+  if (relTargets.length > 0) {
+    try {
+      const diffText = execFileSync(
+        "git",
+        ["diff", "-U0", "--no-color", "HEAD", "--", ...relTargets],
+        {
+          cwd: canonTop,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: 5_000,
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      );
+      const parsed = parseGitDiffChangedLineRanges(diffText, contextLines);
+      for (const [relPath, ranges] of parsed) {
+        rangesByCanonicalPath.set(safeRealpathSync(resolve(canonTop, relPath)), ranges);
+      }
+    } catch {}
+
+    try {
+      const untrackedRaw = execFileSync(
+        "git",
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", ...relTargets],
+        {
+          cwd: canonTop,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: 3_000,
+          maxBuffer: 2 * 1024 * 1024,
+        },
+      );
+      for (const relPath of untrackedRaw.split("\0")) {
+        if (!relPath) continue;
+        untrackedCanonicalPaths.add(safeRealpathSync(resolve(canonTop, relPath)));
+      }
+    } catch {}
+  }
+
+  return { isGitRepo: true, hasHead: true, rangesByCanonicalPath, untrackedCanonicalPaths };
+}
+
+function formatDiagnosticLine(diagnostic: { severity?: number; message?: string; range?: unknown }): string {
+  const start = (diagnostic.range as { start?: { line?: unknown; character?: unknown } } | undefined)?.start;
+  const loc = start && Number.isSafeInteger(start.line)
+    ? ` at ${Number(start.line) + 1}:${Number.isSafeInteger(start.character) ? Number(start.character) + 1 : 1}`
+    : "";
+  return `  severity ${diagnostic.severity ?? "?"}${loc}: ${diagnostic.message ?? "diagnostic"}`;
+}
+
+function renderLspResults(
+  files: LspFileResult[],
+  provenanceFooter?: string,
+  changedOnlyMeta?: { contextLines: number; note?: string },
+): string {
   if (files.length === 0) return "LSP validation: no files resolved.";
-  const rows = ["LSP validation:"];
+  if (!changedOnlyMeta) {
+    const rows = ["LSP validation:"];
+    for (const file of files) {
+      rows.push(`${file.status === "diagnostics" ? "Diagnostics" : file.status[0]!.toUpperCase() + file.status.slice(1)}: ${file.path}${file.note ? ` — ${file.note}` : ""}`);
+      for (const diagnostic of file.diagnostics) {
+        rows.push(formatDiagnosticLine(diagnostic));
+      }
+    }
+    if (files.some(file => file.status === "unconfirmed")) rows.push("Retry guidance: do not rerun the unchanged validation. Change the diagnostic hypothesis, server/setup state, scope, or input; otherwise retain the result as unconfirmed and use a distinct owning check.");
+    if (provenanceFooter) rows.push(provenanceFooter);
+    return rows.join("\n");
+  }
+
+  const rows = [`LSP validation (changedOnly · git diff HEAD ±${changedOnlyMeta.contextLines}L):`];
+  if (changedOnlyMeta.note) rows.push(`Note: ${changedOnlyMeta.note}`);
+  const newErrorCount = files.reduce((sum, f) => sum + f.diagnostics.length, 0);
+  const newErrorFiles = files.filter(f => f.status === "diagnostics" && f.diagnostics.length > 0).length;
+  rows.push(`New on changed lines (${newErrorCount} diagnostic(s) in ${newErrorFiles} file(s)):`);
   for (const file of files) {
-    rows.push(`${file.status === "diagnostics" ? "Diagnostics" : file.status[0]!.toUpperCase() + file.status.slice(1)}: ${file.path}${file.note ? ` — ${file.note}` : ""}`);
+    const preCount = file.preExistingDiagnostics?.length ?? 0;
+    const preSuffix = preCount > 0 ? ` (${preCount} pre-existing outside diff)` : "";
+    const label = file.status === "diagnostics" ? "Diagnostics" : file.status[0]!.toUpperCase() + file.status.slice(1);
+    rows.push(`${label}: ${file.path}${file.note ? ` — ${file.note}` : ""}${preSuffix}`);
     for (const diagnostic of file.diagnostics) {
-      const start = (diagnostic.range as { start?: { line?: unknown; character?: unknown } } | undefined)?.start;
-      const loc = start && Number.isSafeInteger(start.line)
-        ? ` at ${Number(start.line) + 1}:${Number.isSafeInteger(start.character) ? Number(start.character) + 1 : 1}`
-        : "";
-      rows.push(`  severity ${diagnostic.severity ?? "?"}${loc}: ${diagnostic.message ?? "diagnostic"}`);
+      rows.push(formatDiagnosticLine(diagnostic));
+    }
+  }
+  const preFiles = files.filter(f => (f.preExistingDiagnostics?.length ?? 0) > 0);
+  if (preFiles.length > 0) {
+    const totalPre = preFiles.reduce((sum, f) => sum + (f.preExistingDiagnostics?.length ?? 0), 0);
+    rows.push("");
+    rows.push(`Pre-existing outside diff (${totalPre} diagnostic(s) in ${preFiles.length} file(s) — excluded from failure verdict):`);
+    let shownPre = 0;
+    for (const file of preFiles) {
+      const list = file.preExistingDiagnostics ?? [];
+      rows.push(`  ${file.path} (${list.length}):`);
+      const cap = Math.min(list.length, 5, Math.max(0, 15 - shownPre));
+      for (const diag of list.slice(0, cap)) {
+        rows.push(`  ${formatDiagnosticLine(diag)}`);
+        shownPre++;
+      }
+      if (list.length > cap) {
+        rows.push(`    … +${list.length - cap} more pre-existing diagnostic(s)`);
+      }
     }
   }
   if (files.some(file => file.status === "unconfirmed")) rows.push("Retry guidance: do not rerun the unchanged validation. Change the diagnostic hypothesis, server/setup state, scope, or input; otherwise retain the result as unconfirmed and use a distinct owning check.");

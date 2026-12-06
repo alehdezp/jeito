@@ -2148,7 +2148,7 @@ fn parse_globs(value: Option<&Value>) -> Result<Vec<String>, String> {
         return Err("glob patterns and exclusions must not be empty".into());
     }
     for pattern in &values {
-        globset::Glob::new(pattern.strip_prefix('!').unwrap_or(pattern))
+        crate::walk::compile_glob(pattern.strip_prefix('!').unwrap_or(pattern))
             .map_err(|error| format!("invalid glob {pattern:?}: {error}"))?;
     }
     Ok(values)
@@ -2492,11 +2492,13 @@ fn glob_allows(path: &Path, globs: &[String]) -> bool {
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {
-    let Ok(glob) = globset::Glob::new(pattern) else {
+    let Ok(glob) = crate::walk::compile_glob(pattern) else {
         return false;
     };
     let matcher = glob.compile_matcher();
-    if pattern.contains('/') {
+    let normalized = pattern.replace('\\', "/");
+    let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if trimmed.contains('/') {
         matcher.is_match(path)
     } else {
         path.rsplit('/')

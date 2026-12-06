@@ -26,7 +26,25 @@ export const lspValidateParams = S.object({
   cwd: S.string("Optional working directory for resolving relative paths and selecting the language server root (defaults to session cwd)."),
   limit: S.number("Most files to check in one call (1-100, default 100). A folder bigger than this reports the overflow instead of silently checking only some."),
   includeWarnings: S.boolean("true to also report warnings; default reports errors only."),
+  changedOnly: S.boolean("true to intersect diagnostics against git diff HEAD added/modified line ranges (±2 context lines), separating new errors on changed lines from pre-existing errors outside the diff."),
 }, []);
+
+function normalizeLspValidateWithExtras(raw: unknown): unknown {
+  const hasChangedOnly = Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && "changedOnly" in (raw as Record<string, unknown>));
+  const rawChangedOnly = hasChangedOnly ? (raw as Record<string, unknown>).changedOnly : undefined;
+  const stripped = hasChangedOnly && raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (() => {
+      const copy = { ...(raw as Record<string, unknown>) };
+      delete copy.changedOnly;
+      return copy;
+    })()
+    : raw;
+  const norm = normalizeLspValidateArgs(stripped);
+  if (hasChangedOnly && rawChangedOnly !== undefined && rawChangedOnly !== null && norm && typeof norm === "object" && !Array.isArray(norm)) {
+    return { ...(norm as Record<string, unknown>), changedOnly: rawChangedOnly };
+  }
+  return norm;
+}
 
 export function registerLspValidateTool(pi: ExtensionAPI): void {
   pi.registerTool({
@@ -40,7 +58,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
     parameters: lspValidateParams,
     outputSchema: LSP_VALIDATE_OUTPUT_SCHEMA as any,
     prepareArguments(args: unknown) {
-      const norm = normalizeLspValidateArgs(args) as any;
+      const norm = normalizeLspValidateWithExtras(args) as any;
       if (norm && typeof norm === "object" && !Array.isArray(norm) && "root" in norm) {
         const legacyRoot = norm.root;
         delete norm.root;
@@ -58,11 +76,12 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
       let paths: string[];
       let limit: number;
       let includeWarnings: boolean;
+      let changedOnly = false;
       let effectiveCwd = ctx.cwd;
       let activeLab = findActiveLabForPath(effectiveCwd);
       try {
         const hadScalarPaths = typeof mergedRaw?.paths === "string";
-        params = normalizeLspValidateArgs(mergedRaw);
+        params = normalizeLspValidateWithExtras(mergedRaw);
         if (params.cwd !== undefined) {
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("lsp_validate cwd must be a non-empty directory path string.", { received: params.cwd });
@@ -138,6 +157,8 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         limit = normalizedInteger(params.limit, "lsp_validate limit", 100, 1, 100, normalizations);
         if (params.includeWarnings !== undefined && typeof params.includeWarnings !== "boolean") throw new ToolCallValidationError("lsp_validate includeWarnings must be boolean.", { received: params.includeWarnings });
         includeWarnings = params.includeWarnings === true;
+        if (params.changedOnly !== undefined && typeof params.changedOnly !== "boolean") throw new ToolCallValidationError("lsp_validate changedOnly must be boolean.", { received: params.changedOnly });
+        changedOnly = params.changedOnly === true;
       } catch (error) {
         const invalid = boundedInvalidToolCallResult("lsp_validate", asToolCallValidationError(error, {
           accepted: ["focused files: {paths:['src/a.ts','src/b.ts']}", "bounded directory: {paths:['src/tools'], limit:100}", "explicit broad check: {paths:['.']}"],
@@ -149,7 +170,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
       const progress = (event: LspProgress) => onUpdate?.({ content: [{ type: "text", text: renderProgress(event) }], details: { progress: event } });
       let result: LspValidationResult;
       try {
-        result = await validateLspPaths({ cwd: effectiveCwd, paths, root: params.root ?? (params.cwd ? effectiveCwd : undefined), limit, includeWarnings, signal, onProgress: progress });
+        result = await validateLspPaths({ cwd: effectiveCwd, paths, root: params.root ?? (params.cwd ? effectiveCwd : undefined), limit, includeWarnings, changedOnly, signal, onProgress: progress });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         const full = `LSP validation could not start.\nReason: ${reason}\nNo file was reported clean.`;
@@ -184,7 +205,11 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         const withHydrated = hydrated.blocks.length > 0 ? `${fittedBase}\n\n${hydrated.blocks.join("\n\n")}` : fittedBase;
         reply.content[0].text = referenceTokenCount(withHydrated) <= 4_000 ? withHydrated : fittedBase;
       }
-      const structuredContent = structuredLspResult(displayResult.files, displayResult.envelope?.status);
+      const structuredContent = structuredLspResult(
+        displayResult.files,
+        displayResult.envelope?.status,
+        changedOnly ? { changedOnly: true, preExistingErrors: displayResult.preExistingErrorCount ?? 0 } : undefined,
+      );
       return {
         ...reply,
         structuredContent,

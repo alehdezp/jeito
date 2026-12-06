@@ -1194,7 +1194,7 @@ fn input_globs(value: Option<&Value>) -> Result<Vec<String>, String> {
         return Err("glob limited to 20 patterns".into());
     }
     for pattern in &values {
-        globset::Glob::new(pattern.strip_prefix('!').unwrap_or(pattern))
+        crate::walk::compile_glob(pattern.strip_prefix('!').unwrap_or(pattern))
             .map_err(|error| format!("invalid glob {pattern:?}: {error}"))?;
     }
     Ok(values)

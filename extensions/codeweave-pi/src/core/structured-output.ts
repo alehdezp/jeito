@@ -137,6 +137,8 @@ export const LSP_VALIDATE_OUTPUT_SCHEMA = {
     clean: { type: "boolean" },
     checked: { type: "number" },
     errors: { type: "number" },
+    changedOnly: { type: "boolean" },
+    preExistingErrors: { type: "number" },
     files: {
       type: "array",
       items: {
@@ -509,6 +511,7 @@ export const EDIT_OUTPUT_SCHEMA = {
     },
     shadowId: { type: "string" },
     scorecard: { type: "object" },
+    parkedDraftId: { type: "string" },
     affectedTests: { type: "object" },
     unreadDependents: { type: "array", items: { type: "string" } },
     unverifiedModifiedFiles: { type: "number" },
@@ -708,7 +711,11 @@ export function structuredDocsSearchError(reason: unknown, page = 1, totalPages 
   };
 }
 
-export function structuredLspResult(files: LspFileResult[], envelopeStatus?: string) {
+export function structuredLspResult(
+  files: LspFileResult[],
+  envelopeStatus?: string,
+  options?: { changedOnly?: boolean; preExistingErrors?: number },
+) {
   let checked = 0;
   let errors = 0;
   const skipped: Array<{ path: string; reason: string }> = [];
@@ -746,6 +753,7 @@ export function structuredLspResult(files: LspFileResult[], envelopeStatus?: str
     clean,
     checked,
     errors,
+    ...(options?.changedOnly ? { changedOnly: true, preExistingErrors: options.preExistingErrors ?? 0 } : {}),
     files: projected,
     skipped,
   };
@@ -1558,6 +1566,7 @@ export function structuredEditResult(result: MutationResult, verify?: EditVerify
     files,
     text: result.text,
     ...(verify ? { verify } : {}),
+    ...(typeof result.details.parkedDraftId === "string" ? { parkedDraftId: result.details.parkedDraftId } : {}),
     ...(result.details.status === "error"
       ? { error: shortReason(failed?.message ?? failed?.reason ?? result.text) }
       : {}),

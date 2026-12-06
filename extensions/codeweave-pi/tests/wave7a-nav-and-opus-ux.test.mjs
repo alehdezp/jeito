@@ -164,13 +164,13 @@ test("2. P2 #6 REPLACE MATCH bare empty context line in Python & adjacent omitte
   assert.match(String(parsedLetRedecl.failures[0].message ?? ""), /redeclare 'retries'/);
 });
 
-test("3. Opus M2 auto-unwraps pure re-export stubs in read (1-2 hops, prefers .d.ts / ../src/, <=200 lines)", async (t) => {
+test("3. Opus M2 auto-unwraps pure re-export stubs in read (1-2 hops: .js prefers runtime .js, .d.ts prefers .d.ts)", async (t) => {
   const root = makeTempDir("w7a-stub-unwrap-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const tools = makeRegistry();
   const ctx = makeCtx(root, "w7a-stub-sess");
 
-  // 2-hop node_modules stub -> prefers .d.ts over .js
+  // 2-hop node_modules stub: explicit `.js` unwraps to runtime `.js`, `.d.ts` unwraps to `.d.ts`
   mkdirSync(join(root, "node_modules/fake-nuqs/dist/adapters"), { recursive: true });
   writeFileSync(
     join(root, "node_modules/fake-nuqs/dist/adapters/v8.js"),
@@ -178,6 +178,14 @@ test("3. Opus M2 auto-unwraps pure re-export stubs in read (1-2 hops, prefers .d
   );
   writeFileSync(
     join(root, "node_modules/fake-nuqs/dist/adapters/v7.js"),
+    'export { NuqsAdapter } from "../core.js";\n',
+  );
+  writeFileSync(
+    join(root, "node_modules/fake-nuqs/dist/adapters/v8.d.ts"),
+    'export { NuqsAdapter } from "./v7.js";\n',
+  );
+  writeFileSync(
+    join(root, "node_modules/fake-nuqs/dist/adapters/v7.d.ts"),
     'export { NuqsAdapter } from "../core.js";\n',
   );
   writeFileSync(
@@ -191,8 +199,13 @@ test("3. Opus M2 auto-unwraps pure re-export stubs in read (1-2 hops, prefers .d
 
   const res = await tools.get("read").execute("r-stub", { path: "node_modules/fake-nuqs/dist/adapters/v8.js" }, undefined, undefined, ctx);
   const text = res.content[0].text;
-  assert.match(text, /\[Auto-unwrapped re-export stub -> node_modules\/fake-nuqs\/dist\/core\.d\.ts\]/, text);
-  assert.match(text, /fullPageNavigationOnShallowFalseUpdates/, text);
+  assert.match(text, /\[Auto-unwrapped re-export stub -> node_modules\/fake-nuqs\/dist\/core\.js\]/, text);
+  assert.match(text, /export function NuqsAdapter\(\)/, text);
+
+  const resDts = await tools.get("read").execute("r-stub-dts", { path: "node_modules/fake-nuqs/dist/adapters/v8.d.ts" }, undefined, undefined, ctx);
+  const textDts = resDts.content[0].text;
+  assert.match(textDts, /\[Auto-unwrapped re-export stub -> node_modules\/fake-nuqs\/dist\/core\.d\.ts\]/, textDts);
+  assert.match(textDts, /fullPageNavigationOnShallowFalseUpdates/, textDts);
 });
 
 test("4. Opus M1 cross-file shared-state header on >=3-file batch read + duplicate counter warning", async (t) => {

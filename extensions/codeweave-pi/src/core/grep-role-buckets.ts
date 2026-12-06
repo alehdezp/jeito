@@ -49,6 +49,8 @@ export interface RoleBucketFormatInput {
   nativeTailCursor?: string;
   isNativeComplete: boolean;
   maxRenderBytes?: number;
+  maxTokens?: number;
+  countTokens?: (text: string) => number;
   signal?: AbortSignal;
 }
 
@@ -680,6 +682,136 @@ function renderGroupWithBadge(group: ParsedMatchFileGroup, badge?: string): stri
   return renderedBlocks.join("\n\n");
 }
 
+/**
+ * Render a file group keeping at most `maxMatchLines` representative match rows
+ * (plus exact per-file match count & remaining count) when condensing dense files.
+ */
+function renderCappedGroupWithBadge(
+  group: ParsedMatchFileGroup,
+  badge: string | undefined,
+  maxMatchLines: number,
+): { text: string; shownLines: number[]; truncated: boolean } {
+  const matchRowRe = /^(\d+):/;
+  const totalMatches = Math.max(group.matchLines.length, 1);
+  const rawFirstHeader = group.blocks[0]?.[0] ?? `### ${group.path}`;
+  const firstHeader = group.blocks.length > 1
+    ? rawFirstHeader.replace(/·\s+\d+\s+match(?:es)?\b/, `· ${totalMatches} matches`)
+    : rawFirstHeader;
+  const header = badge ? `${firstHeader} ${badge}` : firstHeader;
+  const keptRows: string[] = [header];
+  const shownLines: number[] = [];
+  let hitRowsKept = 0;
+  let truncated = false;
+
+  for (const blk of group.blocks) {
+    let scopeAddedForBlk = false;
+    const scopeLines: string[] = [];
+    for (let i = 1; i < blk.length; i++) {
+      const line = blk[i] ?? "";
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const m = matchRowRe.exec(line);
+      if (m) {
+        if (hitRowsKept >= maxMatchLines) {
+          truncated = true;
+          break;
+        }
+        if (!scopeAddedForBlk && scopeLines.length > 0) {
+          keptRows.push(...scopeLines.slice(-2));
+          scopeAddedForBlk = true;
+        }
+        const clipped = line.length > 180 ? `${line.slice(0, 179)}…` : line;
+        keptRows.push(clipped);
+        shownLines.push(Number(m[1]));
+        hitRowsKept++;
+      } else if (trimmed.startsWith("[") && hitRowsKept < maxMatchLines) {
+        scopeLines.push(line.length > 140 ? `${line.slice(0, 139)}…` : line);
+      }
+    }
+    if (hitRowsKept >= maxMatchLines && totalMatches > hitRowsKept) {
+      truncated = true;
+      break;
+    }
+  }
+
+  const omittedCount = Math.max(0, totalMatches - shownLines.length);
+  if (omittedCount > 0) {
+    truncated = true;
+    keptRows.push(`… (+${omittedCount} more match${omittedCount === 1 ? "" : "es"} in ${group.path} · ${totalMatches} total)`);
+  }
+  return { text: keptRows.join("\n"), shownLines, truncated };
+}
+
+function parseRawFileGroups(
+  text: string,
+  fileMeta: Map<string, GrepRoleFileMeta>,
+): { preamble: string[]; fileGroups: ParsedMatchFileGroup[]; footer: string[] } | undefined {
+  const lines = text.split("\n");
+  const firstSectionIdx = lines.findIndex(line => line.startsWith("### "));
+  if (firstSectionIdx < 0) return undefined;
+
+  let footerStartIdx = lines.length;
+  for (let i = firstSectionIdx + 1; i < lines.length; i++) {
+    if (FOOTER_START_RE.test(lines[i]!)) {
+      footerStartIdx = i;
+      break;
+    }
+  }
+
+  const preamble = lines.slice(0, firstSectionIdx);
+  while (preamble.length > 0 && preamble[preamble.length - 1] === "") preamble.pop();
+  const bodyLines = lines.slice(firstSectionIdx, footerStartIdx);
+  while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === "") bodyLines.pop();
+  const footer = lines.slice(footerStartIdx);
+
+  const rawBlocks: Array<{ path: string; lines: string[] }> = [];
+  let cur: { path: string; lines: string[] } | undefined;
+  for (const line of bodyLines) {
+    if (line.startsWith("### ")) {
+      if (cur) {
+        while (cur.lines.length > 0 && cur.lines[cur.lines.length - 1] === "") cur.lines.pop();
+        rawBlocks.push(cur);
+      }
+      cur = { path: extractSectionPath(line), lines: [line] };
+    } else if (cur && !line.startsWith("## ")) {
+      cur.lines.push(line);
+    }
+  }
+  if (cur) {
+    while (cur.lines.length > 0 && cur.lines[cur.lines.length - 1] === "") cur.lines.pop();
+    rawBlocks.push(cur);
+  }
+
+  const fileGroups: ParsedMatchFileGroup[] = [];
+  const byPath = new Map<string, ParsedMatchFileGroup>();
+  for (const blk of rawBlocks) {
+    let group = byPath.get(blk.path);
+    if (!group) {
+      const meta = fileMeta.get(blk.path);
+      group = {
+        path: blk.path,
+        blocks: [],
+        originalIndex: fileGroups.length,
+        matchLines: [],
+        hash: meta?.hash ?? extractSectionHash(blk.lines[0] ?? ""),
+        fileLines: meta?.fileLines,
+        lines: meta?.lines,
+        canonicalPath: meta?.canonicalPath,
+        rawText: meta?.rawText,
+        fanIn: 0,
+      };
+      byPath.set(blk.path, group);
+      fileGroups.push(group);
+    }
+    group.blocks.push(blk.lines);
+  }
+
+  for (const g of fileGroups) {
+    g.matchLines = collectMatchLineNumbers(g.blocks);
+  }
+  return { preamble, fileGroups, footer };
+}
+
 function formatCollapsedTestOrDataLine(group: ParsedMatchFileGroup): string {
   const count = group.matchLines.length;
   const countWord = count === 1 ? "hit" : "hits";
@@ -882,13 +1014,23 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
   // Sort owners by fan-in descending, then original order
   owners.sort((a, b) => b.fanIn - a.fanIn || a.originalIndex - b.originalIndex);
 
-  // Render into output budget (~10KB soft cap so rich role-bucketed replies stay crisp!)
-  const maxRenderBytes = input.maxRenderBytes ?? 11_000;
+  // Render into output budget (~10KB soft cap, tightened proportionally to maxTokens when supplied!)
+  const tokenDerivedBytes = input.maxTokens ? Math.max(2_400, Math.floor(input.maxTokens * 2.3)) : 11_000;
+  const maxRenderBytes = Math.min(input.maxRenderBytes ?? 11_000, tokenDerivedBytes);
+  const denseMatchCap = totalMatches > 40 || fileGroups.length > 14 ? 3 : 6;
   const sections: string[] = [];
   const collapsedPaths = new Set<string>();
   const cursorBlocks: BucketCursorBlock[] = [];
   let usedBytes = 0;
   let shownCount = 0;
+  const renderGroupBounded = (g: ParsedMatchFileGroup, badge?: string): { text: string; truncated: boolean } => {
+    const full = renderGroupWithBadge(g, badge);
+    if (g.matchLines.length <= denseMatchCap && Buffer.byteLength(full, "utf8") <= 1_400) {
+      return { text: full, truncated: false };
+    }
+    const capped = renderCappedGroupWithBadge(g, badge, denseMatchCap);
+    return { text: capped.text, truncated: capped.truncated };
+  };
 
   const pushSection = (text: string) => {
     sections.push(text);
@@ -898,10 +1040,43 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
   // 1. Owners / Definitions
   if (owners.length > 0) {
     const ownerChunks: string[] = ["## Owners / Definitions"];
+    const overflowOwners: ParsedMatchFileGroup[] = [];
     for (const g of owners) {
       const fanBadge = g.fanIn > 0 ? `(fan-in: ${g.fanIn})` : undefined;
-      ownerChunks.push(renderGroupWithBadge(g, fanBadge));
-      shownCount++;
+      const { text: rendered, truncated } = renderGroupBounded(g, fanBadge);
+      const renderedBytes = Buffer.byteLength(rendered, "utf8");
+      if (ownerChunks.length > 1 && usedBytes + renderedBytes > maxRenderBytes - 2_400) {
+        overflowOwners.push(g);
+        collapsedPaths.add(g.path);
+        cursorBlocks.push({
+          path: g.path,
+          role: "core",
+          rendered: renderGroupWithBadge(g, fanBadge),
+          canonicalPath: g.canonicalPath,
+          rawText: g.rawText,
+          matchLines: g.matchLines,
+        });
+      } else {
+        ownerChunks.push(rendered);
+        usedBytes += renderedBytes + 2;
+        shownCount++;
+        if (truncated) {
+          collapsedPaths.add(g.path);
+          cursorBlocks.push({
+            path: g.path,
+            role: "core",
+            rendered: renderGroupWithBadge(g, fanBadge),
+            canonicalPath: g.canonicalPath,
+            rawText: g.rawText,
+            matchLines: g.matchLines,
+          });
+        }
+      }
+    }
+    if (overflowOwners.length > 0) {
+      const preview = overflowOwners.slice(0, 6).map(g => `${g.path} (${g.matchLines.length} hits)`).join(", ");
+      const more = overflowOwners.length > 6 ? `, +${overflowOwners.length - 6} more` : "";
+      ownerChunks.push(`… ${overflowOwners.length} more owner file(s) behind cursor: ${preview}${more}`);
     }
     pushSection(ownerChunks.join("\n\n"));
   }
@@ -917,16 +1092,17 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
       const badges: string[] = [];
       if (outlierReason) badges.push(`[SHAPE OUTLIER: ${outlierReason}]`);
       if (g.fanIn > 0) badges.push(`(fan-in: ${g.fanIn})`);
-      const rendered = renderGroupWithBadge(g, badges.length > 0 ? badges.join(" ") : undefined);
+      const badgeStr = badges.length > 0 ? badges.join(" ") : undefined;
+      const { text: rendered, truncated } = renderGroupBounded(g, badgeStr);
       const renderedBytes = Buffer.byteLength(rendered, "utf8");
-      const forceKeep = outlierReason !== undefined || coreShown < 2;
+      const forceKeep = (outlierReason !== undefined && usedBytes + renderedBytes <= maxRenderBytes - 900) || coreShown < 1;
       if (!forceKeep && (coreShown >= maxInlineCore || usedBytes + renderedBytes > maxRenderBytes - 2_200)) {
         overflowCore.push(g);
         collapsedPaths.add(g.path);
         cursorBlocks.push({
           path: g.path,
           role: "core",
-          rendered,
+          rendered: renderGroupWithBadge(g, badgeStr),
           canonicalPath: g.canonicalPath,
           rawText: g.rawText,
           matchLines: g.matchLines,
@@ -936,6 +1112,17 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
         usedBytes += renderedBytes + 2;
         coreShown++;
         shownCount++;
+        if (truncated) {
+          collapsedPaths.add(g.path);
+          cursorBlocks.push({
+            path: g.path,
+            role: "core",
+            rendered: renderGroupWithBadge(g, badgeStr),
+            canonicalPath: g.canonicalPath,
+            rawText: g.rawText,
+            matchLines: g.matchLines,
+          });
+        }
       }
     }
     if (overflowCore.length > 0) {
@@ -950,11 +1137,25 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
   let collapsedSiblingsCount = 0;
   for (const fam of siblingFamilies) {
     const totalFam = fam.siblings.length + 1;
+    const repBadge = fam.representative.fanIn > 0 ? `(representative · fan-in: ${fam.representative.fanIn})` : "(representative)";
+    const { text: repRendered, truncated: repTruncated } = renderGroupBounded(fam.representative, repBadge);
     const famChunks: string[] = [
       `## Sibling Family (${fam.dirLabel} · ${totalFam} files, identical shape: ${fam.shape.label})`,
-      renderGroupWithBadge(fam.representative, fam.representative.fanIn > 0 ? `(representative · fan-in: ${fam.representative.fanIn})` : "(representative)"),
+      repRendered,
     ];
     shownCount++;
+    if (repTruncated) {
+      collapsedPaths.add(fam.representative.path);
+      cursorBlocks.push({
+        path: fam.representative.path,
+        role: "sibling",
+        familyLabel: fam.dirLabel,
+        rendered: renderGroupWithBadge(fam.representative, repBadge),
+        canonicalPath: fam.representative.canonicalPath,
+        rawText: fam.representative.rawText,
+        matchLines: fam.representative.matchLines,
+      });
+    }
     const censusItems = fam.siblings.slice(0, 12).map(s => {
       const sh = shapeByPath.get(s.path);
       const lineNum = sh?.callLine ?? s.matchLines[0];
@@ -1069,5 +1270,218 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
       collapsedSiblings: collapsedSiblingsCount,
       collapsedTestsData: testsAndData.length,
     },
+  };
+}
+
+export interface CondenseMatchesBudgetInput {
+  text: string;
+  query: string;
+  sourceRoot: string;
+  fileMeta: Map<string, GrepRoleFileMeta>;
+  nativeTailCursor?: string;
+  isNativeComplete: boolean;
+  maxTokens: number;
+  countTokens: (text: string) => number;
+}
+
+export interface CondenseMatchesBudgetResult {
+  text: string;
+  bucketCursor?: string;
+  shownLinesByPath: Map<string, number[]>;
+  totalFiles: number;
+  shownFiles: number;
+}
+
+/**
+ * Adaptive matches condenser: guarantees any parseable multi-hit `grep` page fits cleanly within
+ * `maxTokens` (NEVER dropping all matches with a 0-hit ceiling error).
+ * Keeps role-ordered file groups + top representative match lines per file + exact per-file counts
+ * + a working `grep-bucket-*` continuation cursor for every trimmed or deferred file.
+ */
+export function condenseMatchesTextToTokenBudget(
+  input: CondenseMatchesBudgetInput,
+): CondenseMatchesBudgetResult | undefined {
+  const parsed = parseRawFileGroups(input.text, input.fileMeta);
+  if (!parsed || parsed.fileGroups.length === 0) return undefined;
+
+  const { preamble, fileGroups, footer } = parsed;
+  let totalMatches = 0;
+  for (const g of fileGroups) {
+    totalMatches += Math.max(1, g.matchLines.length);
+  }
+
+  // Order production code before tests/data/docs so the condensed page surfaces highest-signal hits first.
+  const ordered = [...fileGroups].sort((a, b) => {
+    const rank = (g: ParsedMatchFileGroup) => {
+      if (TEST_MOCK_GEN_RE.test(g.path)) return 2;
+      if (DATA_FILE_RE.test(g.path) || DOC_FILE_RE.test(g.path)) return 3;
+      if (isOwnerDefinitionGroup(g, input.query)) return 0;
+      return 1;
+    };
+    return rank(a) - rank(b) || a.originalIndex - b.originalIndex;
+  });
+
+  const safePreamble = preamble.map(line => line.replace("[EXHAUSTIVE]", "[SELECTED]"));
+  const baseFooter = footer.filter(line =>
+    !/^\[([^#\]]+)#[A-Fa-f0-9]+\]\s+lines\s/.test(line)
+    && !/^Live source authority\b/.test(line)
+    && !/^More:\s+cursor\s+/.test(line),
+  );
+  const placeholderCursor = `${BUCKET_CURSOR_PREFIX}0000000000000000`;
+
+  const buildCandidate = (maxLinesPerFile: number, maxInlineFiles: number) => {
+    const shownLinesByPath = new Map<string, number[]>();
+    const inlineSections: string[] = [];
+    const cursorBlocks: BucketCursorBlock[] = [];
+    const deferredFiles: ParsedMatchFileGroup[] = [];
+
+    for (let i = 0; i < ordered.length; i++) {
+      const g = ordered[i]!;
+      const role: BucketCursorBlock["role"] = TEST_MOCK_GEN_RE.test(g.path) || DATA_FILE_RE.test(g.path) || DOC_FILE_RE.test(g.path)
+        ? "test_data"
+        : "core";
+      if (i < maxInlineFiles) {
+        const capped = renderCappedGroupWithBadge(g, undefined, maxLinesPerFile);
+        inlineSections.push(capped.text);
+        if (capped.shownLines.length > 0) shownLinesByPath.set(g.path, capped.shownLines);
+        if (capped.truncated) {
+          cursorBlocks.push({
+            path: g.path,
+            role,
+            rendered: renderGroupWithBadge(g),
+            canonicalPath: g.canonicalPath,
+            rawText: g.rawText,
+            matchLines: g.matchLines,
+          });
+        }
+      } else {
+        deferredFiles.push(g);
+        cursorBlocks.push({
+          path: g.path,
+          role,
+          rendered: renderGroupWithBadge(g),
+          canonicalPath: g.canonicalPath,
+          rawText: g.rawText,
+          matchLines: g.matchLines,
+        });
+      }
+    }
+
+    const parts: string[] = [];
+    if (safePreamble.length > 0) parts.push(safePreamble.join("\n"));
+    parts.push(
+      `[Condensed for ${input.maxTokens.toLocaleString("en-US")}-token ceiling · showing ${Math.min(maxInlineFiles, ordered.length)}/${ordered.length} files (${totalMatches} hits in page, up to ${maxLinesPerFile} line(s)/file)]`,
+    );
+    if (inlineSections.length > 0) parts.push(inlineSections.join("\n\n"));
+    if (deferredFiles.length > 0) {
+      const censusLimit = Math.min(deferredFiles.length, 24);
+      const censusLines = deferredFiles.slice(0, censusLimit).map(g => {
+        const cnt = Math.max(1, g.matchLines.length);
+        const lineSample = g.matchLines.slice(0, 3).map(n => `L${n}`).join(", ");
+        return `- ${g.path} (${cnt} hit${cnt === 1 ? "" : "s"}${lineSample ? `: ${lineSample}` : ""})`;
+      });
+      if (deferredFiles.length > censusLimit) {
+        censusLines.push(`… +${deferredFiles.length - censusLimit} more file(s) behind cursor`);
+      }
+      parts.push(`## Remaining Files (${deferredFiles.length} behind cursor)\n${censusLines.join("\n")}`);
+    }
+
+    const needsCursor = cursorBlocks.length > 0 || Boolean(input.nativeTailCursor);
+    const footerLines: string[] = [];
+    if (needsCursor) {
+      const detail = cursorBlocks.length > 0
+        ? `expands ${cursorBlocks.length} condensed/remaining file(s)${input.nativeTailCursor ? " + further matches" : ""}`
+        : "more matches";
+      footerLines.push(`More: cursor ${placeholderCursor} (${detail})`);
+    }
+    footerLines.push(...baseFooter.slice(0, 8));
+    if (footerLines.length > 0) parts.push(footerLines.join("\n"));
+
+    return {
+      previewText: parts.join("\n\n"),
+      cursorBlocks,
+      shownLinesByPath,
+      shownFiles: Math.min(maxInlineFiles, ordered.length),
+    };
+  };
+
+  // Progressive tightening: try (3 lines/file -> 2 -> 1) and shrink inline file count until <= maxTokens.
+  let chosen: ReturnType<typeof buildCandidate> | undefined;
+  const lineTiers = [3, 2, 1];
+  outer: for (const linesPerFile of lineTiers) {
+    const fileCounts = [ordered.length, 16, 10, 6, 4, 2, 1].filter((n, idx, arr) => n <= ordered.length && arr.indexOf(n) === idx);
+    for (const fileCap of fileCounts) {
+      const cand = buildCandidate(linesPerFile, fileCap);
+      if (input.countTokens(cand.previewText) <= input.maxTokens) {
+        chosen = cand;
+        break outer;
+      }
+    }
+  }
+
+  // Extreme fallback (e.g. tiny budget or giant file paths): 0 inline snippets + compact file census + cursor.
+  if (!chosen) {
+    const fallback = buildCandidate(1, 0);
+    if (input.countTokens(fallback.previewText) <= input.maxTokens) {
+      chosen = fallback;
+    } else {
+      const minimalBlocks: BucketCursorBlock[] = ordered.map(g => ({
+        path: g.path,
+        role: "core",
+        rendered: renderGroupWithBadge(g),
+        canonicalPath: g.canonicalPath,
+        rawText: g.rawText,
+        matchLines: g.matchLines,
+      }));
+      const topFiles = ordered.slice(0, 12).map(g => `${g.path} (${Math.max(1, g.matchLines.length)})`).join(", ");
+      const moreFiles = ordered.length > 12 ? `, +${ordered.length - 12} more` : "";
+      const bucketCursor = storeBucketCursor({
+        query: input.query,
+        sourceRoot: input.sourceRoot,
+        remaining: minimalBlocks,
+        nativeTailCursor: input.nativeTailCursor,
+        totalFiles: ordered.length,
+        totalMatches,
+      });
+      const minimalText = [
+        safePreamble[0] ?? `# Search: ${JSON.stringify(input.query)} · [SELECTED]`,
+        `[Condensed for ${input.maxTokens.toLocaleString("en-US")}-token ceiling · ${ordered.length} files, ${totalMatches} hits]`,
+        `Files: ${topFiles}${moreFiles}`,
+        `More: cursor ${bucketCursor} (expands ${minimalBlocks.length} condensed file(s)${input.nativeTailCursor ? " + further matches" : ""})`,
+      ].join("\n");
+      return {
+        text: minimalText,
+        bucketCursor,
+        shownLinesByPath: new Map(),
+        totalFiles: ordered.length,
+        shownFiles: 0,
+      };
+    }
+  }
+
+  let bucketCursor: string | undefined;
+  if (chosen.cursorBlocks.length > 0) {
+    bucketCursor = storeBucketCursor({
+      query: input.query,
+      sourceRoot: input.sourceRoot,
+      remaining: chosen.cursorBlocks,
+      nativeTailCursor: input.nativeTailCursor,
+      totalFiles: ordered.length,
+      totalMatches,
+    });
+  } else if (input.nativeTailCursor) {
+    bucketCursor = input.nativeTailCursor;
+  }
+
+  const finalText = bucketCursor
+    ? chosen.previewText.replace(placeholderCursor, bucketCursor)
+    : chosen.previewText;
+
+  return {
+    text: finalText,
+    bucketCursor,
+    shownLinesByPath: chosen.shownLinesByPath,
+    totalFiles: ordered.length,
+    shownFiles: chosen.shownFiles,
   };
 }

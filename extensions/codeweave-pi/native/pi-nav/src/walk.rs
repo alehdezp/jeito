@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -1155,6 +1155,12 @@ fn append_rescue(
     added
 }
 
+pub(crate) fn compile_glob(raw: &str) -> Result<Glob, globset::Error> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+    GlobBuilder::new(trimmed).literal_separator(true).build()
+}
+
 pub(crate) fn compile_patterns(patterns: &[String]) -> Result<(Option<GlobSet>, Option<GlobSet>), String> {
     let mut includes = GlobSetBuilder::new();
     let mut excludes = GlobSetBuilder::new();
@@ -1164,7 +1170,7 @@ pub(crate) fn compile_patterns(patterns: &[String]) -> Result<(Option<GlobSet>, 
         let (exclude, raw) = pattern
             .strip_prefix('!')
             .map_or((false, pattern.as_str()), |raw| (true, raw));
-        let glob = Glob::new(raw).map_err(|error| format!("invalid glob {pattern:?}: {error}"))?;
+        let glob = compile_glob(raw).map_err(|error| format!("invalid glob {pattern:?}: {error}"))?;
         if exclude {
             excludes.add(glob);
             exclude_count += 1;
@@ -1892,5 +1898,23 @@ mod tests {
             .diagnostics
             .iter()
             .any(|line| line.contains("denied")));
+    }
+
+    #[test]
+    fn non_recursive_path_glob_stays_in_directory_while_bare_glob_stays_recursive() {
+        let (dir_inc, dir_exc) = compile_patterns(&["frontend/src/workbench/*.{ts,tsx}".into()]).unwrap();
+        assert!(matches_patterns(Path::new("frontend/src/workbench/OptionSwitcher.tsx"), dir_inc.as_ref(), dir_exc.as_ref()));
+        assert!(matches_patterns(Path::new("frontend/src/workbench/studioUrl.ts"), dir_inc.as_ref(), dir_exc.as_ref()));
+        assert!(!matches_patterns(Path::new("frontend/src/workbench/views/CalmHome.tsx"), dir_inc.as_ref(), dir_exc.as_ref()));
+        assert!(!matches_patterns(Path::new("frontend/src/workbench/shelf/arc/tabs/proof-tabs.tsx"), dir_inc.as_ref(), dir_exc.as_ref()));
+
+        let (rec_inc, rec_exc) = compile_patterns(&["frontend/src/workbench/**/*.{ts,tsx}".into()]).unwrap();
+        assert!(matches_patterns(Path::new("frontend/src/workbench/OptionSwitcher.tsx"), rec_inc.as_ref(), rec_exc.as_ref()));
+        assert!(matches_patterns(Path::new("frontend/src/workbench/views/CalmHome.tsx"), rec_inc.as_ref(), rec_exc.as_ref()));
+
+        let (bare_inc, bare_exc) = compile_patterns(&["*.tsx".into()]).unwrap();
+        assert!(matches_patterns(Path::new("App.tsx"), bare_inc.as_ref(), bare_exc.as_ref()));
+        assert!(matches_patterns(Path::new("frontend/src/workbench/views/CalmHome.tsx"), bare_inc.as_ref(), bare_exc.as_ref()));
+        assert!(!matches_patterns(Path::new("frontend/src/workbench/studioUrl.ts"), bare_inc.as_ref(), bare_exc.as_ref()));
     }
 }
