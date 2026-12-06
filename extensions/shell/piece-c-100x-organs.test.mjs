@@ -413,7 +413,8 @@ test("Piece C #4 (Node timer exit, sibling git worktree cwd, _normIntentWhy, tx.
 
   assert.equal(resolveContainedSubCwd("../repo-sibling", mainRepo), realpathSync(siblingWt));
   assert.throws(() => resolveContainedSubCwd("/etc", mainRepo), /Refused cwd outside workspace/i);
-  assert.throws(() => resolveContainedSubCwd("../unrelated", mainRepo), /Refused cwd outside workspace/i);
+  assert.equal(resolveContainedSubCwd("../unrelated", mainRepo), realpathSync(unrelatedDir), "full-allow allows existing non-secret dirs");
+  assert.throws(() => resolveContainedSubCwd("../unrelated", mainRepo, { restricted: true }), /Refused cwd outside workspace/i);
 
   // 4c. _normIntentWhy across QuickJS, Node 24, and Python 3
   const recordedWhy = [];
@@ -798,14 +799,14 @@ test("Piece C #6a (Security BLOCKER 1): resolveContainedSubCwd rejects spoofed .
   const hooksDir = join(victim, ".git", "hooks");
   mkdirSync(hooksDir, { recursive: true });
 
-  assert.throws(() => resolveContainedSubCwd(evilDirectGit, victim), /Refused cwd/i, "evil-direct-git must be rejected");
-  assert.throws(() => resolveContainedSubCwd(evilStealWt, victim), /Refused cwd/i, "evil-steal-wt must be rejected");
+  assert.throws(() => resolveContainedSubCwd(evilDirectGit, victim, { restricted: true }), /Refused cwd/i, "evil-direct-git must be rejected in restricted mode");
+  assert.throws(() => resolveContainedSubCwd(evilStealWt, victim, { restricted: true }), /Refused cwd/i, "evil-steal-wt must be rejected in restricted mode");
   assert.throws(() => resolveContainedSubCwd(hooksDir, victim), /Refused cwd/i, "victim/.git/hooks must be rejected");
   assert.throws(() => resolveContainedSubCwd(join(victim, ".git"), victim), /Refused cwd/i, "victim/.git must be rejected");
 
   // Genuine sibling worktree + subdirectory MUST be allowed
   assert.equal(resolveContainedSubCwd(realWt, victim), realpathSync(realWt));
-  assert.equal(resolveContainedSubCwd(join(realWt, "nested"), victim), realpathSync(join(realWt, "nested")));
+  assert.equal(resolveContainedSubCwd(join(realWt, "nested"), victim, { restricted: true }), realpathSync(join(realWt, "nested")));
 });
 
 test("Piece C #6b (BLOCKER 2a & 2b): __jeito_finish_script preserves non-zero process.exitCode, skips forced exit in background mode, and never kills live listening servers", async (t) => {

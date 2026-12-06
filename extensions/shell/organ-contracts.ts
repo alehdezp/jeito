@@ -979,7 +979,7 @@ class _FsNs:
             payload["allowSyntax"] = True
         r = _rpc("bridge", "fs.writeBatchAtomic", payload)
         if isinstance(r, dict) and r.get("ok") is False:
-            return r
+            raise RuntimeError(r.get("error") or "fs.transform failed")
         return {**(r if isinstance(r, dict) else {"ok": True}), "unchanged": unchanged}
 
 class _S1Ns:

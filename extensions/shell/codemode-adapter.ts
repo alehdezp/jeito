@@ -56,7 +56,7 @@ import {
   saveProbeDraft,
 } from "./codemode-probe.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
-import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { getLabDiff, getLabStatus, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLab } from "./lab-workspace.ts";
 import { buildLabClientJsSnippet, buildOrganPreludeRegexes } from "./organ-contracts.ts";
 
@@ -97,7 +97,11 @@ function isForbiddenSecretDir(absPath: string): boolean {
   return false;
 }
 
-export function resolveContainedSubCwd(requestedCwd: unknown, baseCwd?: string): string {
+export function resolveContainedSubCwd(
+  requestedCwd: unknown,
+  baseCwd?: string,
+  opts?: { restricted?: boolean; readOnly?: boolean; ctx?: any; activeTools?: unknown },
+): string {
   const expandHome = (raw: string): string => {
     const t = raw.trim();
     if (t === "~") return homedir();
@@ -118,12 +122,29 @@ export function resolveContainedSubCwd(requestedCwd: unknown, baseCwd?: string):
   }
   const reqStr = expandHome(String(requestedCwd));
   const candidate = isAbsolute(reqStr) ? resolve(reqStr) : resolve(baseReal, reqStr);
+  if (DOT_GIT_SEGMENT_RE.test(candidate) || isForbiddenSecretDir(candidate)) {
+    throw new Error(`Refused cwd inside forbidden .git or secret path: ${reqStr}`);
+  }
+  if (isSensitiveSystemPath(candidate)) {
+    throw new Error(`Refused cwd outside workspace (sensitive system path): ${reqStr}`);
+  }
   if (!existsSync(candidate)) {
     throw new Error(`Refused cwd outside workspace or missing: ${reqStr}`);
   }
   const candidateReal = realpathSync(candidate);
   if (DOT_GIT_SEGMENT_RE.test(candidateReal) || isForbiddenSecretDir(candidateReal)) {
     throw new Error(`Refused cwd inside forbidden .git or secret path: ${reqStr}`);
+  }
+  if (isSensitiveSystemPath(candidateReal)) {
+    throw new Error(`Refused cwd outside workspace (sensitive system path): ${reqStr}`);
+  }
+  const restricted = typeof opts?.restricted === "boolean"
+    ? opts.restricted
+    : (typeof opts?.readOnly === "boolean"
+      ? opts.readOnly
+      : isRestrictedReadOnlyContext(opts?.ctx ?? opts, opts?.activeTools));
+  if (!restricted) {
+    return candidateReal;
   }
   const prefix = baseReal.endsWith(sep) ? baseReal : `${baseReal}${sep}`;
   if (candidateReal === baseReal || candidateReal.startsWith(prefix)) {
@@ -299,8 +320,10 @@ async function executeProbeTestEnhanced(
   ctx: any,
   signal: AbortSignal | undefined,
   fallbackCwd?: string,
+  restricted?: boolean,
 ): Promise<any> {
-  const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd);
+  const isRestricted = restricted ?? isRestrictedReadOnlyContext(ctx);
+  const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd, { restricted: isRestricted, ctx });
   const code = String(args?.code ?? "");
   const testPath = typeof args?.path === "string" && args.path.trim() ? args.path.trim() : undefined;
   const near = typeof args?.near === "string" ? args.near : undefined;
@@ -317,6 +340,7 @@ async function executeProbeTestEnhanced(
     timeoutMs: typeof args?.timeoutMs === "number" ? args.timeoutMs : undefined,
     nodeLoaderUrl: RESILIENT_REGISTER_URL,
     cwd: safeCwd,
+    restricted: isRestricted,
   };
   const worldHandler = bridge.get("world.probeTest");
   const hasCompoundNear = Boolean(near && /\.(?:browser|integration|e2e|unit|component|node|dom|ssr|api|contract|smoke|perf)\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(near));
@@ -475,8 +499,10 @@ async function executeWorldForkPreview(
   signal: AbortSignal | undefined,
   sharedStore: CodemodeSharedStore,
   fallbackCwd?: string,
+  restricted?: boolean,
 ): Promise<any> {
-  const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd);
+  const isRestricted = restricted ?? isRestrictedReadOnlyContext(ctx);
+  const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd, { restricted: isRestricted, ctx });
   const plans = args?.plans && typeof args.plans === "object" ? args.plans : {};
   const preview = typeof args?.preview === "string"
     ? { url: args.preview }
@@ -499,6 +525,7 @@ async function executeWorldForkPreview(
         tokensPath: typeof preview.tokensPath === "string" ? preview.tokensPath : undefined,
         boardWidth: typeof preview.boardWidth === "number" ? preview.boardWidth : undefined,
         cwd: safeCwd,
+        restricted: isRestricted,
       },
       sharedStore,
       signal,
@@ -544,8 +571,10 @@ async function executeWorldDiscriminate(
   ctx: any,
   signal: AbortSignal | undefined,
   fallbackCwd?: string,
+  restricted?: boolean,
 ): Promise<any> {
-  const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd);
+  const isRestricted = restricted ?? isRestrictedReadOnlyContext(ctx);
+  const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd, { restricted: isRestricted, ctx });
   const plans = args?.plans && typeof args.plans === "object" ? args.plans : {};
   const entries = Object.entries(plans);
   if (entries.length < 2) {
@@ -619,7 +648,7 @@ function createVerifyTestWrapper(delegate?: CodemodeBridgeHandler): CodemodeBrid
     const rawObj: Record<string, unknown> = typeof args === "string"
       ? { command: args }
       : (args && typeof args === "object" && !Array.isArray(args) ? { ...(args as Record<string, unknown>) } : {});
-    const safeCwd = resolveContainedSubCwd(rawObj.cwd, ctx?.cwd);
+    const safeCwd = resolveContainedSubCwd(rawObj.cwd, ctx?.cwd, { ctx });
     const explicitCmd = String(rawObj.command ?? rawObj.testCmd ?? rawObj.cmd ?? "").trim();
     const hasSchedule = Boolean(rawObj.schedule);
     const timeoutMs = typeof rawObj.timeoutMs === "number" ? rawObj.timeoutMs : 15_000;
@@ -865,9 +894,9 @@ export function getSharedLibStore(appendEntry?: (customType: string, data?: unkn
   return existing;
 }
 
-function registerDeltaBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallbackCwd?: string): void {
+function registerDeltaBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallbackCwd?: string, getActiveTools?: () => unknown): void {
   const safeDeltaCwd = (args: any, ctx: any): string =>
-    resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd);
+    resolveContainedSubCwd(args?.cwd, ctx?.cwd ?? fallbackCwd, { ctx, activeTools: getActiveTools?.() });
   const safeTimeout = (v: unknown): number | undefined =>
     typeof v === "number" && Number.isFinite(v) ? v : undefined;
   const obj = (args: any): Record<string, any> =>
@@ -1230,12 +1259,14 @@ export function registerShellBridgeOps(options: {
   fallbackSessionKey?: string;
   session?: any;
   getRegisteredTools?: () => unknown;
+  getActiveTools?: () => unknown;
 } = {}): { libStore: CodemodeLibStore } {
   const bridge = getCodemodeBridge();
   const libStore = options.appendEntry ? new CodemodeLibStore(options.appendEntry) : getSharedLibStore();
   (globalThis as any)[CODEMODE_LIB_STORE_KEY] = libStore;
   const storeFor = (ctx: any) => getEvidenceStore(ctx, options.fallbackSessionKey, undefined, { registeredTools: options.getRegisteredTools?.() });
   const kvFor = (ctx: any) => getSharedCodemodeStore(options.session, ctx, options.fallbackSessionKey);
+  const isRestricted = (ctx: any): boolean => isRestrictedReadOnlyContext(ctx, options.getActiveTools?.());
   bridge.set("store.get", async (args, ctx) => ({ ok: true, value: kvFor(ctx).get(String(args?.key ?? "")) }));
   bridge.set("store.set", async (args, ctx) => { kvFor(ctx).set(String(args?.key ?? ""), args?.value); return { ok: true }; });
   bridge.set("store.setMany", async (args, ctx) => { kvFor(ctx).setMany(args?.entries ?? {}); return { ok: true }; });
@@ -1320,7 +1351,7 @@ export function registerShellBridgeOps(options: {
     let destAbs: string;
     let relPath: string;
     try {
-      const checked = assertSafeWorkspaceWritePath(rawDest, ctx?.cwd ? String(ctx.cwd) : process.cwd());
+      const checked = assertSafeWorkspaceWritePath(rawDest, ctx?.cwd ? String(ctx.cwd) : process.cwd(), { restricted: isRestricted(ctx), ctx });
       destAbs = checked.absPath;
       relPath = checked.relPath;
     } catch (err) {
@@ -1497,6 +1528,7 @@ export function registerShellBridgeOps(options: {
   interface ActiveTx {
     txId: string;
     cwdRoot: string;
+    restricted: boolean;
     files: Map<string, TxFileRecord>;
     release: () => void;
     settled: boolean;
@@ -1508,10 +1540,22 @@ export function registerShellBridgeOps(options: {
   const timedOutTxs = new Set<string>();
   const sha256 = (buf: Buffer) => createHash("sha256").update(buf).digest("hex");
   const canonicalCwd = (ctx: any): string => realpathSync(resolve(ctx?.cwd || process.cwd()));
-  const resolveWorkspaceFile = (cwdRoot: string, rawPath: string): string => {
+  const resolveWorkspaceFile = (cwdRoot: string, rawPath: string, restricted = false): string => {
     const trimmed = String(rawPath ?? "").trim();
     if (!trimmed) throw new Error("Transaction path must be non-empty");
+    if (isSecretWorkspacePath(trimmed) || isDotGitInternalPath(trimmed)) {
+      throw new Error(`Refused secret/credential transaction path: ${rawPath}`);
+    }
+    if (isSensitiveSystemPath(trimmed)) {
+      throw new Error(`Transaction path escapes workspace root (sensitive system path): ${rawPath}`);
+    }
     const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwdRoot, trimmed);
+    if (isSecretWorkspacePath(candidate) || isDotGitInternalPath(candidate)) {
+      throw new Error(`Refused secret/credential transaction path: ${rawPath}`);
+    }
+    if (isSensitiveSystemPath(candidate)) {
+      throw new Error(`Transaction path escapes workspace root (sensitive system path): ${rawPath}`);
+    }
     let ancestor = candidate;
     while (!existsSync(ancestor)) {
       const parent = dirname(ancestor);
@@ -1524,7 +1568,13 @@ export function registerShellBridgeOps(options: {
     const realAncestor = realpathSync(ancestor);
     const rel = relative(ancestor, candidate);
     const canonicalTarget = resolve(realAncestor, rel);
-    if (canonicalTarget === cwdRoot || !canonicalTarget.startsWith(cwdRoot + sep)) {
+    if (isSecretWorkspacePath(canonicalTarget) || isDotGitInternalPath(canonicalTarget)) {
+      throw new Error(`Refused secret/credential transaction path: ${rawPath}`);
+    }
+    if (isSensitiveSystemPath(canonicalTarget)) {
+      throw new Error(`Transaction path escapes workspace root (sensitive system path): ${rawPath}`);
+    }
+    if (restricted && (canonicalTarget === cwdRoot || !canonicalTarget.startsWith(cwdRoot + sep))) {
       throw new Error(`Transaction path escapes workspace root: ${rawPath}`);
     }
     // Also guard against symlinks (including broken symlinks) at candidate itself pointing outside cwdRoot.
@@ -1534,7 +1584,10 @@ export function registerShellBridgeOps(options: {
         const linkTarget = readlinkSync(candidate);
         const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(canonicalTarget), linkTarget);
         const realLink = existsSync(candidate) ? realpathSync(candidate) : resolvedLink;
-        if (realLink === cwdRoot || !realLink.startsWith(cwdRoot + sep)) {
+        if (isSecretWorkspacePath(realLink) || isDotGitInternalPath(realLink) || isSensitiveSystemPath(realLink)) {
+          throw new Error(`Transaction symlink target refused: ${rawPath}`);
+        }
+        if (restricted && (realLink === cwdRoot || !realLink.startsWith(cwdRoot + sep))) {
           throw new Error(`Transaction symlink target escapes workspace root: ${rawPath}`);
         }
       }
@@ -1558,7 +1611,7 @@ export function registerShellBridgeOps(options: {
     try {
       for (const [, rec] of [...tx.files.entries()].reverse()) {
         try {
-          const verifiedTarget = resolveWorkspaceFile(tx.cwdRoot, rec.path);
+          const verifiedTarget = resolveWorkspaceFile(tx.cwdRoot, rec.path, tx.restricted);
           const diskExists = existsSync(verifiedTarget);
           if (rec.afterMutationSha256 === undefined) {
             // Mutation threw or never recorded post-mutation state: only no-op when disk still matches pre-state; otherwise report conflict.
@@ -1662,6 +1715,7 @@ export function registerShellBridgeOps(options: {
     const tx: ActiveTx = {
       txId,
       cwdRoot,
+      restricted: isRestricted(ctx),
       files: new Map(),
       release,
       settled: false,
@@ -1675,7 +1729,7 @@ export function registerShellBridgeOps(options: {
   bridge.set("tx.capture", async (args) => {
     const txId = String(args?.txId ?? "");
     const tx = getActiveTxOrThrow(txId);
-    const target = resolveWorkspaceFile(tx.cwdRoot, String(args?.path ?? ""));
+    const target = resolveWorkspaceFile(tx.cwdRoot, String(args?.path ?? ""), tx.restricted);
     if (args?.phase === "after") {
       const rec = tx.files.get(target);
       if (!rec) throw new Error(`Uncaptured transaction file '${args?.path}'`);
@@ -1831,7 +1885,9 @@ export function registerShellBridgeOps(options: {
     if (strPath.startsWith("file://")) {
       try { strPath = fileURLToPath(strPath); } catch {}
     }
-    if (isSecretWorkspacePath(strPath)) return { error: `Refused to read secret/credential file: ${strPath}` };
+    if (isSecretWorkspacePath(strPath) || isDotGitInternalPath(strPath) || isSensitiveSystemPath(strPath)) {
+      return { error: `Refused to read secret/credential file: ${strPath}` };
+    }
     const home = homedir();
     const expanded = strPath === "~"
       ? home
@@ -1858,7 +1914,7 @@ export function registerShellBridgeOps(options: {
         if (existsSync(homeCandidate)) candidate = homeCandidate;
       }
     }
-    if (isSecretWorkspacePath(candidate)) {
+    if (isSecretWorkspacePath(candidate) || isDotGitInternalPath(candidate) || isSensitiveSystemPath(candidate)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
     }
     if (!existsSync(candidate)) return { error: `File not found: ${strPath}` };
@@ -1868,7 +1924,7 @@ export function registerShellBridgeOps(options: {
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
-    if (isSecretWorkspacePath(target)) {
+    if (isSecretWorkspacePath(target) || isDotGitInternalPath(target) || isSensitiveSystemPath(target)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
     }
     let st;
@@ -2015,6 +2071,7 @@ export function registerShellBridgeOps(options: {
     const cappedPaths = rawPaths.slice(0, 10_000);
     let cwdRoot: string;
     try { cwdRoot = canonicalCwd(ctx); } catch { cwdRoot = resolve(ctx?.cwd || process.cwd()); }
+    const restricted = isRestricted(ctx);
     const allowedRoots = getAllowedStatRoots(ctx);
     const results = cappedPaths.map((rawPath: unknown) => {
       let strPath = String(rawPath ?? "").trim();
@@ -2025,7 +2082,7 @@ export function registerShellBridgeOps(options: {
       if (strPath.startsWith("file://")) {
         try { strPath = fileURLToPath(strPath); } catch {}
       }
-      if (isSecretWorkspacePath(strPath) || isForbiddenSecretDir(strPath)) {
+      if (isSecretWorkspacePath(strPath) || isForbiddenSecretDir(strPath) || isSensitiveSystemPath(strPath)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
       }
       const home = homedir();
@@ -2039,10 +2096,10 @@ export function registerShellBridgeOps(options: {
               ? join(home, strPath.slice(8))
               : strPath;
       const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(cwdRoot, expanded);
-      if (isSecretWorkspacePath(candidate) || isForbiddenSecretDir(candidate)) {
+      if (isSecretWorkspacePath(candidate) || isForbiddenSecretDir(candidate) || isSensitiveSystemPath(candidate)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
       }
-      if (!isWithinAllowedStatRoot(candidate, allowedRoots)) {
+      if (restricted && !isWithinAllowedStatRoot(candidate, allowedRoots)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat path outside allowed roots (cwd, /tmp, ~): ${origPath}` };
       }
       if (!existsSync(candidate)) {
@@ -2054,13 +2111,13 @@ export function registerShellBridgeOps(options: {
       } catch (err) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, error: err instanceof Error ? err.message : String(err) };
       }
-      if (isSecretWorkspacePath(target) || isForbiddenSecretDir(target)) {
+      if (isSecretWorkspacePath(target) || isForbiddenSecretDir(target) || isSensitiveSystemPath(target)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
       }
       const isWorkspaceNodeModules =
         isWithinAllowedStatRoot(candidate, [cwdRoot])
         && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
-      if (!isWithinAllowedStatRoot(target, allowedRoots) && !isWorkspaceNodeModules) {
+      if (restricted && !isWithinAllowedStatRoot(target, allowedRoots) && !isWorkspaceNodeModules) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat symlink target outside allowed roots: ${origPath}` };
       }
       try {
@@ -2085,7 +2142,7 @@ export function registerShellBridgeOps(options: {
       const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
       if (!rawPath) return { ok: false, error: "fs.updateJson requires a non-empty file path" };
       const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
-      const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd);
+      const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd, { restricted: isRestricted(ctx), ctx });
       const destAbs = checked.absPath;
       const relPath = checked.relPath;
       let finalText: string;
@@ -2230,7 +2287,7 @@ export function registerShellBridgeOps(options: {
       for (const item of rawEdits) {
         const rawPath = typeof item?.path === "string" ? item.path.trim() : "";
         if (!rawPath) return { ok: false, rolledBack: true, error: "fs.transform edit missing path" };
-        const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd);
+        const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd, { restricted: isRestricted(ctx), ctx });
         const after = typeof item?.after === "string" ? item.after : "";
         const before = existsSync(checked.absPath) ? readFileSync(checked.absPath, "utf8") : (typeof item?.before === "string" ? item.before : "");
         if (!allowSyntax) {
@@ -3006,8 +3063,9 @@ export function registerShellBridgeOps(options: {
   bridge.set("probe.diff", async (args, ctx) => {
     try {
       const target = String(args?.target ?? args?.spec ?? args?.arg0 ?? "");
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
-      return await runDiffSemantics(target, { ...(args ?? {}), cwd: safeCwd });
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
+      return await runDiffSemantics(target, { ...(args ?? {}), cwd: safeCwd, restricted });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -3015,8 +3073,9 @@ export function registerShellBridgeOps(options: {
   bridge.set("verify.diffSemantics", async (args, ctx) => {
     try {
       const pathOrTarget = typeof args?.target === "string" ? args.target : (typeof args?.path === "string" ? args.path : (typeof args?.arg0 === "string" ? args.arg0 : undefined));
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
-      return await verifyDiffSemantics(pathOrTarget, { ...(args ?? {}), cwd: safeCwd });
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
+      return await verifyDiffSemantics(pathOrTarget, { ...(args ?? {}), cwd: safeCwd, restricted });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -3024,8 +3083,9 @@ export function registerShellBridgeOps(options: {
   // Wave D3/S2: One-shot causal intervention X-ray (capture + do() at file:line)
   bridge.set("probe.xray", async (args, ctx, signal) => {
     try {
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
-      return await runProbeXray({ ...(args ?? {}), cwd: safeCwd }, signal);
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
+      return await runProbeXray({ ...(args ?? {}), cwd: safeCwd, restricted }, signal);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -3033,9 +3093,10 @@ export function registerShellBridgeOps(options: {
   // Flying-Car Zone 1: Interrogative causal whyline (whyDidnt / whyDid / compare / xray)
   bridge.set("probe.why", async (args, ctx, signal) => {
     try {
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
       const input = args && typeof args === "object" && !Array.isArray(args) ? { ...args, cwd: safeCwd } : { cmd: String(args ?? ""), cwd: safeCwd };
-      return await runProbeWhy(input, { cwd: safeCwd, signal });
+      return await runProbeWhy(input, { cwd: safeCwd, signal, restricted });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -3043,7 +3104,8 @@ export function registerShellBridgeOps(options: {
   // Flying-Car Zone 2: Direct 3-Plane Chronos schedule bridge op
   bridge.set("probe.schedule", async (args, ctx) => {
     try {
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
       const rawObj = args && typeof args === "object" && !Array.isArray(args) ? args : {};
       return await runChronosSchedule({
         ...(typeof rawObj.cmd === "string" ? { cmd: rawObj.cmd } : {}),
@@ -3061,7 +3123,8 @@ export function registerShellBridgeOps(options: {
   bridge.set("probe.test", async (args, ctx, signal) => {
     try {
       const probeId = normalizeProbeDraftId(args?.id);
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
       const code = String(args?.code ?? "");
       const hasExistingPath = typeof args?.path === "string" && args.path.trim().length > 0;
       if (code.trim() || !hasExistingPath) {
@@ -3074,7 +3137,7 @@ export function registerShellBridgeOps(options: {
           cwd: safeCwd,
         });
       }
-      const res = await executeProbeTestEnhanced(bridge, args, ctx, signal);
+      const res = await executeProbeTestEnhanced(bridge, args, ctx, signal, undefined, restricted);
       const graduateHint = formatProbeGraduateHint(probeId);
       const out: any = res && typeof res === "object"
         ? { ...res, probeId, ...(hasExistingPath ? {} : { graduateHint }) }
@@ -3085,6 +3148,7 @@ export function registerShellBridgeOps(options: {
           cwd: safeCwd,
           ctx,
           signal,
+          restricted,
         });
         out.promoted = promoted;
       }
@@ -3159,7 +3223,8 @@ export function registerShellBridgeOps(options: {
   });
   bridge.set("probe.promote", async (args, ctx, signal) => {
     try {
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
       const rawDest = typeof args?.destPath === "string" ? args.destPath.trim() : "";
       const rawId = args?.id;
       const effectiveId = rawDest ? rawId : "last";
@@ -3169,6 +3234,7 @@ export function registerShellBridgeOps(options: {
         cwd: safeCwd,
         ctx,
         signal,
+        restricted,
       });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -3179,14 +3245,14 @@ export function registerShellBridgeOps(options: {
   }
   bridge.set("world.forkPreview", async (args, ctx, signal) => {
     try {
-      return await executeWorldForkPreview(args, ctx, signal, kvFor(ctx));
+      return await executeWorldForkPreview(args, ctx, signal, kvFor(ctx), undefined, isRestricted(ctx));
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   });
   bridge.set("world.discriminate", async (args, ctx, signal) => {
     try {
-      return await executeWorldDiscriminate(args, ctx, signal);
+      return await executeWorldDiscriminate(args, ctx, signal, undefined, isRestricted(ctx));
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -3194,7 +3260,8 @@ export function registerShellBridgeOps(options: {
   // Wave G2: 2-way off-diagonal state grid probe.matrix(target, factors, opts?)
   bridge.set("probe.matrix", async (args, ctx, signal) => {
     try {
-      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd);
+      const restricted = isRestricted(ctx);
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
       return await runProbeMatrix(args?.target ?? "", args?.factors ?? {}, {
         mapArgs: args?.mapArgs,
         baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
@@ -3205,6 +3272,7 @@ export function registerShellBridgeOps(options: {
         timeoutMs: typeof args?.timeoutMs === "number" ? args.timeoutMs : undefined,
         spread: typeof args?.spread === "boolean" ? args.spread : undefined,
         cwd: safeCwd,
+        restricted,
       }, signal);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -3261,10 +3329,10 @@ export function registerShellBridgeOps(options: {
     runEgoLockBaseline({ ...(args ?? {}), cwd: ctx?.cwd }, undefined, kvFor(ctx), signal),
   );
   bridge.set("ego.compare", async (args, ctx, signal) =>
-    runEgoCompare({ ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
+    runEgoCompare({ ...(args ?? {}), cwd: ctx?.cwd, restricted: isRestricted(ctx) }, kvFor(ctx), signal),
   );
   bridge.set("visual.compare", async (args, ctx, signal) =>
-    runEgoCompare({ ...(args ?? {}), cwd: ctx?.cwd }, kvFor(ctx), signal),
+    runEgoCompare({ ...(args ?? {}), cwd: ctx?.cwd, restricted: isRestricted(ctx) }, kvFor(ctx), signal),
   );
   if (!bridge.has("intent.assumption")) {
     bridge.set("intent.assumption", async (args, ctx, signal) => {
@@ -3396,7 +3464,7 @@ export function registerShellBridgeOps(options: {
     }
   });
   // Wave E2b: Clean-room MIT Delta CLI provenance & multiplayer bridge
-  registerDeltaBridgeOps(bridge);
+  registerDeltaBridgeOps(bridge, undefined, options.getActiveTools);
   registerLabBridgeOps(bridge);
   return { libStore };
 }
@@ -3598,7 +3666,7 @@ export const CODEMODE_PRELUDE =
   `readLines(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readLines",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readLines failed");return r;}));},` +
   `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));},` +
   `updateJson(p,mutatorFn,opts){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.readJson",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const doc=rr&&typeof rr==="object"&&"value" in rr?rr.value:rr;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const nextJson=JSON.stringify(nextDoc);if(nextJson===undefined)throw new Error("fs.updateJson mutator produced undefined");const wr=await _fsRt("fs.writeJsonAtomic",{path:s,nextJson,...(opts&&opts.allowRedactedWrite===true?{allowRedactedWrite:true}:{})});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());},` +
-  `transform(pathsOrArr,fn,opts){return _hp((async()=>{if(typeof fn!=="function")throw new TypeError("fs.transform(paths, fn) requires a transform function");const rawList=Array.isArray(pathsOrArr)?pathsOrArr:[pathsOrArr];const paths=[],seen=new Set();for(const it of rawList){const s=typeof it==="string"?it.trim():(it&&typeof it==="object"&&typeof it.path==="string"?it.path.trim():"");if(s&&!seen.has(s)){seen.add(s);paths.push(s);}}if(!paths.length)return{ok:true,files:[],modified:0,unchanged:0};const edits=[];let unchanged=0;for(const p of paths){const raw=await _fs.read(p);const next=await fn(raw,p);if(next===undefined||next===null||next===raw){unchanged++;continue;}if(typeof next!=="string")throw new TypeError("fs.transform callback must return a string");edits.push({path:p,before:raw,after:next});}if(!edits.length)return{ok:true,files:[],modified:0,unchanged};const res=await _fsRt("fs.writeBatchAtomic",{edits,...(opts&&opts.dryRun===true?{dryRun:true}:{}),...(opts&&opts.allowSyntax===true?{allowSyntax:true}:{})});return res&&typeof res==="object"&&res.ok===false?res:{...res,unchanged};})());}` +
+  `transform(pathsOrArr,fn,opts){return _hp((async()=>{if(typeof fn!=="function")throw new TypeError("fs.transform(paths, fn) requires a transform function");const rawList=Array.isArray(pathsOrArr)?pathsOrArr:[pathsOrArr];const paths=[],seen=new Set();for(const it of rawList){const s=typeof it==="string"?it.trim():(it&&typeof it==="object"&&typeof it.path==="string"?it.path.trim():"");if(s&&!seen.has(s)){seen.add(s);paths.push(s);}}if(!paths.length)return{ok:true,files:[],modified:0,unchanged:0};const edits=[];let unchanged=0;for(const p of paths){const raw=await _fs.read(p);const next=await fn(raw,p);if(next===undefined||next===null||next===raw){unchanged++;continue;}if(typeof next!=="string")throw new TypeError("fs.transform callback must return a string");edits.push({path:p,before:raw,after:next});}if(!edits.length)return{ok:true,files:[],modified:0,unchanged};const res=await _fsRt("fs.writeBatchAtomic",{edits,...(opts&&opts.dryRun===true?{dryRun:true}:{}),...(opts&&opts.allowSyntax===true?{allowSyntax:true}:{})});if(res&&typeof res==="object"&&res.ok===false){const err=new Error(String(res.error||"fs.transform failed"));Object.assign(err,res);throw err;}return{...res,unchanged};})());}` +
   `};globalThis.fs=_fs;}` +
   // s1.* (resilient: catches 402 / Insufficient credits / missing classifier and falls back to __jeito_rt("s1.localFallback") / local BM25)
   `if(!globalThis.s1){` +
@@ -5982,18 +6050,19 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           runEgoCompare({ ...(args ?? {}), cwd: callCtx?.cwd ?? resolvedEffectiveCwd }, sharedStore, callSignal),
         );
         bridge.set("world.forkPreview", async (args, callCtx, callSignal) => {
-          try { return await executeWorldForkPreview(args, callCtx, callSignal, sharedStore, resolvedEffectiveCwd); }
+          try { return await executeWorldForkPreview(args, callCtx, callSignal, sharedStore, resolvedEffectiveCwd, isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.())); }
           catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
         });
         bridge.set("world.discriminate", async (args, callCtx, callSignal) => {
-          try { return await executeWorldDiscriminate(args, callCtx, callSignal, resolvedEffectiveCwd); }
+          try { return await executeWorldDiscriminate(args, callCtx, callSignal, resolvedEffectiveCwd, isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.())); }
           catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
         });
         bridge.set("probe.diff", async (args, callCtx) => {
           try {
             const target = String(args?.target ?? args?.spec ?? args?.arg0 ?? "");
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
-            return await runDiffSemantics(target, { ...(args ?? {}), cwd: safeCwd });
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
+            return await runDiffSemantics(target, { ...(args ?? {}), cwd: safeCwd, restricted });
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
           }
@@ -6001,32 +6070,36 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         bridge.set("verify.diffSemantics", async (args, callCtx) => {
           try {
             const pathOrTarget = typeof args?.target === "string" ? args.target : (typeof args?.path === "string" ? args.path : (typeof args?.arg0 === "string" ? args.arg0 : undefined));
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
-            return await verifyDiffSemantics(pathOrTarget, { ...(args ?? {}), cwd: safeCwd });
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
+            return await verifyDiffSemantics(pathOrTarget, { ...(args ?? {}), cwd: safeCwd, restricted });
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
           }
         });
         bridge.set("probe.xray", async (args, callCtx, callSignal) => {
           try {
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
-            return await runProbeXray({ ...(args ?? {}), cwd: safeCwd }, callSignal);
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
+            return await runProbeXray({ ...(args ?? {}), cwd: safeCwd, restricted }, callSignal);
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
           }
         });
         bridge.set("probe.why", async (args, callCtx, callSignal) => {
           try {
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
             const input = args && typeof args === "object" && !Array.isArray(args) ? { ...args, cwd: safeCwd } : { cmd: String(args ?? ""), cwd: safeCwd };
-            return await runProbeWhy(input, { cwd: safeCwd, signal: callSignal });
+            return await runProbeWhy(input, { cwd: safeCwd, signal: callSignal, restricted });
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
           }
         });
         bridge.set("probe.schedule", async (args, callCtx) => {
           try {
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
             const rawObj = args && typeof args === "object" && !Array.isArray(args) ? args : {};
             return await runChronosSchedule({
               ...(typeof rawObj.cmd === "string" ? { cmd: rawObj.cmd } : {}),
@@ -6043,7 +6116,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         bridge.set("probe.test", async (args, callCtx, callSignal) => {
           try {
             const probeId = normalizeProbeDraftId(args?.id);
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
             const code = String(args?.code ?? "");
             const hasExistingPath = typeof args?.path === "string" && args.path.trim().length > 0;
             if (code.trim() || !hasExistingPath) {
@@ -6057,7 +6131,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 cwd: safeCwd,
               });
             }
-            const res = await executeProbeTestEnhanced(bridge, args, callCtx, callSignal, resolvedEffectiveCwd);
+            const res = await executeProbeTestEnhanced(bridge, args, callCtx, callSignal, resolvedEffectiveCwd, restricted);
             const graduateHint = formatProbeGraduateHint(probeId);
             const out: any = res && typeof res === "object"
               ? { ...res, probeId, ...(hasExistingPath ? {} : { graduateHint }) }
@@ -6068,6 +6142,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 cwd: safeCwd,
                 ctx: callCtx,
                 signal: callSignal,
+                restricted,
               });
               out.promoted = promoted;
             }
@@ -6143,7 +6218,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         });
         bridge.set("probe.promote", async (args, callCtx, callSignal) => {
           try {
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
             const rawDest = typeof args?.destPath === "string" ? args.destPath.trim() : "";
             const rawId = args?.id;
             const effectiveId = rawDest ? rawId : "last";
@@ -6153,6 +6229,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               cwd: safeCwd,
               ctx: callCtx,
               signal: callSignal,
+              restricted,
             });
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -6160,7 +6237,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         });
         bridge.set("probe.matrix", async (args, callCtx, callSignal) => {
           try {
-            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd);
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
             return await runProbeMatrix(args?.target ?? "", args?.factors ?? {}, {
               mapArgs: args?.mapArgs,
               baseDiff: typeof args?.baseDiff === "boolean" ? args.baseDiff : undefined,
@@ -6171,6 +6249,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               timeoutMs: typeof args?.timeoutMs === "number" ? args.timeoutMs : undefined,
               spread: typeof args?.spread === "boolean" ? args.spread : undefined,
               cwd: safeCwd,
+              restricted,
             }, callSignal);
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -6195,7 +6274,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
           }
         });
-        registerDeltaBridgeOps(bridge, resolvedEffectiveCwd);
+        registerDeltaBridgeOps(bridge, resolvedEffectiveCwd, options.getActiveTools);
         registerLabBridgeOps(bridge, resolvedEffectiveCwd);
       };
 

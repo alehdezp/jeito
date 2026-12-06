@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import ts from "typescript";
 import {
@@ -15,7 +16,7 @@ import {
   neutralizeFrameTags,
   slugifyAgentName,
 } from "./codemode-evidence.ts";
-import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
+import { isDotGitInternalPath, isSecretWorkspacePath, isSensitiveSystemPath, redactSecretsText } from "./secret-redactor.ts";
 import { posixQuote } from "./sh-template.ts";
 
 export const ALLOWED_PIPE_NAMESPACES = new Set([
@@ -42,6 +43,8 @@ export interface PipeExpandOptions {
   cwd?: string;
   maxTokenBytes?: number;
   maxCallBytes?: number;
+  /** When true (restricted read-only subagent), confine `{{@file:...}}` to `cwd`. */
+  restricted?: boolean;
   /** Optional fallback cell lookup when resolving `cm:` / `sh:` `.in` before FrameStore records it. */
   lookupCellInput?: (ns: "cm" | "sh", id: string) => string | undefined;
 }
@@ -131,31 +134,58 @@ function extractSymbolFromFile(filePath: string, rawText: string, symbolName: st
   return lines.slice(startIdx, Math.min(lines.length, startIdx + 80)).join("\n");
 }
 
-function resolveContainedWorkspaceFile(rawPath: string, cwd: string): string {
+function expandHomePrefix(raw: string): string {
+  const t = raw.trim();
+  if (t === "~") return homedir();
+  if (t.startsWith("~/") || t.startsWith("~\\")) return join(homedir(), t.slice(2));
+  if (t.startsWith("$HOME/") || t.startsWith("$HOME\\")) return join(homedir(), t.slice(6));
+  if (t.startsWith("${HOME}/") || t.startsWith("${HOME}\\")) return join(homedir(), t.slice(8));
+  return t;
+}
+
+function resolveContainedWorkspaceFile(rawPath: string, cwd: string, restricted = false): string {
   const clean = rawPath.trim();
   if (!clean || clean.includes("\0")) {
     throw new Error(`Invalid file path in {{@file:...}}: ${JSON.stringify(rawPath)}`);
   }
+  if (isSecretWorkspacePath(clean) || isDotGitInternalPath(clean)) {
+    throw new Error(`Refused secret workspace path in {{@file:${rawPath}}}`);
+  }
+  if (isSensitiveSystemPath(clean)) {
+    throw new Error(`Refused sensitive system path in {{@file:${rawPath}}}`);
+  }
   const baseReal = existsSync(cwd) ? realpathSync(cwd) : resolve(cwd);
-  const candidate = isAbsolute(clean) ? resolve(clean) : resolve(baseReal, clean);
+  const expanded = expandHomePrefix(clean);
+  const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(baseReal, expanded);
+  if (isSecretWorkspacePath(candidate) || isDotGitInternalPath(candidate)) {
+    throw new Error(`Refused secret workspace path in {{@file:${rawPath}}}`);
+  }
+  if (isSensitiveSystemPath(candidate)) {
+    throw new Error(`Refused sensitive system path in {{@file:${rawPath}}}`);
+  }
   if (!existsSync(candidate)) {
     throw new Error(`File not found in {{@file:${rawPath}}}`);
   }
   const realTarget = realpathSync(candidate);
-  const basePrefix = baseReal.endsWith(sep) ? baseReal : `${baseReal}${sep}`;
-  if (realTarget !== baseReal && !realTarget.startsWith(basePrefix)) {
-    throw new Error(`Refused path outside workspace in {{@file:${rawPath}}}`);
+  if (isSecretWorkspacePath(realTarget) || isDotGitInternalPath(realTarget)) {
+    throw new Error(`Refused secret workspace path in {{@file:${rawPath}}}`);
+  }
+  if (isSensitiveSystemPath(realTarget)) {
+    throw new Error(`Refused sensitive system path in {{@file:${rawPath}}}`);
+  }
+  if (restricted) {
+    const basePrefix = baseReal.endsWith(sep) ? baseReal : `${baseReal}${sep}`;
+    if (realTarget !== baseReal && !realTarget.startsWith(basePrefix)) {
+      throw new Error(`Refused path outside workspace in {{@file:${rawPath}}}`);
+    }
   }
   if (!statSync(realTarget).isFile()) {
     throw new Error(`Not a regular file in {{@file:${rawPath}}}`);
   }
-  if (isSecretWorkspacePath(realTarget) || isSecretWorkspacePath(clean)) {
-    throw new Error(`Refused secret workspace path in {{@file:${rawPath}}}`);
-  }
   return realTarget;
 }
 
-function resolveFileToken(selector: string, cwd: string): { id: string; text: string; explicitRaw: boolean } {
+function resolveFileToken(selector: string, cwd: string, restricted = false): { id: string; text: string; explicitRaw: boolean } {
   let rest = selector.trim();
   let explicitRaw = false;
   if (rest.endsWith(":raw")) {
@@ -170,14 +200,14 @@ function resolveFileToken(selector: string, cwd: string): { id: string; text: st
     symbolName = rest.slice(symIdx + 2).trim();
     rest = rest.slice(0, symIdx);
   } else {
-    const rangeM = /:(\d+)(?:\.\.|-)(\d+)$/.exec(rest);
+    const rangeM = /:L?(\d+)(?:\.\.|-)L?(\d+)$/i.exec(rest);
     if (rangeM && rangeM.index > 0) {
       lineRange = { start: Number(rangeM[1]), end: Number(rangeM[2]) };
       rest = rest.slice(0, rangeM.index);
     }
   }
 
-  const realTarget = resolveContainedWorkspaceFile(rest, cwd);
+  const realTarget = resolveContainedWorkspaceFile(rest, cwd, restricted);
   const rawContent = readFileSync(realTarget, "utf8");
   let body = rawContent;
   if (symbolName) {
@@ -260,7 +290,7 @@ export function resolvePipeToken(
   const maxTokenBytes = opts.maxTokenBytes ?? MAX_PIPE_TOKEN_BYTES;
 
   if (ns === "file") {
-    const r = resolveFileToken(rawSelector, cwd);
+    const r = resolveFileToken(rawSelector, cwd, opts.restricted === true);
     const text = clipUtf8WithMarker(r.text, maxTokenBytes);
     const sha = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
     return { ns, selector: rawSelector, id: r.id, trust: "workspace", sha256: sha, text, explicitRaw: r.explicitRaw, isDraft: false };
@@ -282,7 +312,7 @@ export function resolvePipeToken(
 
   // Extract optional trailing `:A..B` line slice
   let lineRange: { start: number; end: number } | undefined;
-  const rangeM = /:(\d+)(?:\.\.|-)(\d+)$/.exec(selector);
+  const rangeM = /:L?(\d+)(?:\.\.|-)L?(\d+)$/i.exec(selector);
   if (rangeM && rangeM.index > 0) {
     lineRange = { start: Number(rangeM[1]), end: Number(rangeM[2]) };
     selector = selector.slice(0, rangeM.index);

@@ -472,18 +472,18 @@ function adapterCtx() {
   return { toolCallId: "root", retainToolCalls: () => ({ signal, collectUnreported: baseUsage => ({ usage: baseUsage }), release: async () => {} }) };
 }
 
-test("codemode cells are immutable, ring-buffered at ten, and cleared on dispose", async t => {
+test("codemode cells are immutable, ring-buffered at 64, and cleared on dispose", async t => {
   const session = harness(t);
   assert.equal(session.saveCodemodeCell("body-a"), "cm-1");
   assert.equal(session.saveCodemodeCell("body-b"), "cm-2");
   assert.equal(session.getCodemodeCell("cm-1"), "body-a", "a later save never mutates an earlier cell");
   assert.equal(session.getCodemodeCell("cm-404"), undefined);
-  for (let n = 3; n <= 12; n++) assert.equal(session.saveCodemodeCell(`body-${n}`), `cm-${n}`);
-  assert.equal(session.getCodemodeCell("cm-1"), undefined, "cm-1 evicted on the 11th save");
+  for (let n = 3; n <= 66; n++) assert.equal(session.saveCodemodeCell(`body-${n}`), `cm-${n}`);
+  assert.equal(session.getCodemodeCell("cm-1"), undefined, "cm-1 evicted on the 65th save");
   assert.equal(session.getCodemodeCell("cm-2"), undefined);
   assert.equal(session.getCodemodeCell("cm-3"), "body-3");
-  assert.equal(session.getCodemodeCell("cm-12"), "body-12");
-  assert.equal(session.codemodeCells.size, 10);
+  assert.equal(session.getCodemodeCell("cm-66"), "body-66");
+  assert.equal(session.codemodeCells.size, 64);
   await session.dispose();
   assert.equal(session.codemodeCells.size, 0, "dispose clears session-local cell history");
 });
@@ -547,13 +547,13 @@ test("// @background composes with // @patch; a failing patched run saves a new 
   assert.equal(session.getCodemodeCell("cm-1"), "text(nope);\ntext(2);", "cm-1 is never mutated");
 });
 
-test("eleven failed adapter runs keep only the last ten cells", async t => {
+test("65 failed adapter runs keep only the last 64 cells", async t => {
   const session = harness(t);
   const native = adapterNative({ execute: async () => ({ content: [{ type: "text", text: "Script sandbox failed: boom at codemode.js:1" }], isError: true }) });
   const adapter = createCodemodeAdapter(native, session);
-  for (let n = 1; n <= 11; n++) await adapter.execute("root", { code: `text(${n})` }, undefined, undefined, adapterCtx());
-  assert.equal(session.getCodemodeCell("cm-1"), undefined, "cm-1 evicted on the 11th failure");
-  assert.equal(session.getCodemodeCell("cm-11"), "text(11)");
-  assert.equal(session.codemodeCells.size, 10);
+  for (let n = 1; n <= 65; n++) await adapter.execute("root", { code: `text(${n})` }, undefined, undefined, adapterCtx());
+  assert.equal(session.getCodemodeCell("cm-1"), undefined, "cm-1 evicted on the 65th failure");
+  assert.equal(session.getCodemodeCell("cm-65"), "text(65)");
+  assert.equal(session.codemodeCells.size, 64);
   assert.equal(session.codemodeJobs.size, 0);
 });

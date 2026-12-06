@@ -245,7 +245,7 @@ test("create and clone use the same retention rule, while running scripts keep a
   const first = await h.bash({ command: "# retained cell\nsleep .05\nprintf original", raw: true });
   const inFlight = await h.bash({ id: first.details.bodyId, action: ["run"], raw: true, background: true });
   let source = first.details.bodyId;
-  for (let i = 1; i <= 21; i++) {
+  for (let i = 1; i <= 65; i++) {
     const target = `sh-copy${i}`;
     await h.bash({ id: `${source}:${target}`, action: ["clone"] });
     source = target;
@@ -253,7 +253,7 @@ test("create and clone use the same retention rule, while running scripts keep a
   const finished = await h.jobs({ id: inFlight.details.jobId, wait: 2 });
   assert.match(finished.content[0].text, /original/);
   const listed = await h.bash({ action: ["list"] });
-  assert.equal(listed.content[0].text.split("\n").length, 20);
+  assert.equal(listed.content[0].text.split("\n").length, 64);
   await assert.rejects(() => h.bash({ id: first.details.bodyId, action: ["show"] }), /Unknown bash script/);
   const rerun = await h.bash({ id: source, action: ["run"], raw: true });
   assert.match(rerun.content[0].text, /original/);

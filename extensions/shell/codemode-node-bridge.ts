@@ -1689,7 +1689,12 @@ if (SOCK && TOKEN) {
           ...(opts && opts.dryRun === true ? { dryRun: true } : {}),
           ...(opts && opts.allowSyntax === true ? { allowSyntax: true } : {}),
         });
-        return res && typeof res === "object" && res.ok === false ? res : { ...res, unchanged };
+        if (res && typeof res === "object" && res.ok === false) {
+          const err = new Error(String(res.error || "fs.transform failed"));
+          Object.assign(err, res);
+          throw err;
+        }
+        return { ...res, unchanged };
       })());
     },
   };

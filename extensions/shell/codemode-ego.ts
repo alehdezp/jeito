@@ -20,7 +20,7 @@ import {
   type VisualDiffCluster,
 } from "./codemode-ego-png.ts";
 import type { CodemodeSharedStore } from "./codemode-store.ts";
-import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveSystemPath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 export const EGO_STORE_KEY = "__jeito_ego_state__";
 const EGO_META_SENTINEL = "__JEITO_EGO_META__:";
 const EGO_DEFAULT_TIMEOUT_MS = 60_000;
@@ -4432,6 +4432,7 @@ export interface EgoCompareImageInput {
 }
 
 export interface EgoCompareOptions extends EgoRunOptions {
+  restricted?: boolean;
   // Mode A — Live App Multi-State Strip
   urls?: EgoCompareLiveState[];
   url?: string;
@@ -4487,6 +4488,7 @@ function escapeHtmlText(raw: string): string {
 function loadWorkspaceTokensCss(
   tokensPath: string | undefined,
   cwd?: string,
+  restricted = false,
 ): { ok: true; css: string } | { ok: false; error: string } {
   if (!tokensPath || !tokensPath.trim()) return { ok: true, css: "" };
   const baseDir = resolveCanonicalPath(cwd || process.cwd());
@@ -4494,12 +4496,15 @@ function loadWorkspaceTokensCss(
     ? resolve(tokensPath.trim())
     : resolve(baseDir, tokensPath.trim());
   const canonical = resolveCanonicalPath(candidate);
-  const rootPrefix = baseDir.endsWith(sep) ? baseDir : `${baseDir}${sep}`;
-  if (canonical !== baseDir && !canonical.startsWith(rootPrefix)) {
-    return { ok: false, error: `Refused tokensPath outside workspace: ${tokensPath}` };
-  }
-  if (isSecretWorkspacePath(canonical)) {
+  if (isSecretWorkspacePath(tokensPath) || isSecretWorkspacePath(canonical) || isDotGitInternalPath(tokensPath) || isDotGitInternalPath(canonical)) {
     return { ok: false, error: `Refused sensitive tokensPath: ${tokensPath}` };
+  }
+  if (isSensitiveSystemPath(tokensPath) || isSensitiveSystemPath(canonical)) {
+    return { ok: false, error: `Refused tokensPath outside workspace (sensitive system path): ${tokensPath}` };
+  }
+  const rootPrefix = baseDir.endsWith(sep) ? baseDir : `${baseDir}${sep}`;
+  if (restricted && canonical !== baseDir && !canonical.startsWith(rootPrefix)) {
+    return { ok: false, error: `Refused tokensPath outside workspace: ${tokensPath}` };
   }
   if (extname(canonical).toLowerCase() !== ".css") {
     return { ok: false, error: `tokensPath must be a .css file: ${tokensPath}` };
@@ -4944,7 +4949,7 @@ export async function runEgoCompare(
     }
     const title = String(opts.title ?? "Visual Decision").trim() || "Visual Decision";
     const baselinePreserved = String(opts.baselinePreserved ?? opts.baselineNote ?? "").trim();
-    const tokensRes = loadWorkspaceTokensCss(opts.tokensPath ?? opts.tokensCssPath, opts.cwd);
+    const tokensRes = loadWorkspaceTokensCss(opts.tokensPath ?? opts.tokensCssPath, opts.cwd, isRestrictedReadOnlyContext(opts));
     if (!tokensRes.ok) return makeErr("cards", tokensRes.error);
 
     const boardWidth = Math.max(640, Math.min(1280, Math.floor(Number(opts.boardWidth) || (options.length === 2 ? 960 : 1180))));

@@ -37,6 +37,9 @@ import { transpileTsxSource } from "./codemode-resilient-loader.ts";
 import { runProbeXray, type ProbeXrayOptions, type ProbeXrayResult } from "./codemode-xray.ts";
 import {
   isSecretWorkspacePath,
+  isDotGitInternalPath,
+  isRestrictedReadOnlyContext,
+  isSensitiveSystemPath,
   isSensitiveKeyName,
   redactSecretsText,
   redactSecretsValue,
@@ -140,6 +143,7 @@ export interface WhylineInput {
   timeoutMs?: number;
   env?: Record<string, string>;
   signal?: AbortSignal;
+  restricted?: boolean;
 }
 
 export interface WhylineContextOptions {
@@ -147,6 +151,7 @@ export interface WhylineContextOptions {
   timeoutMs?: number;
   env?: Record<string, string>;
   signal?: AbortSignal;
+  restricted?: boolean;
 }
 
 export interface DominatingGateProof {
@@ -431,25 +436,34 @@ function isPathInside(targetPath: string, rootPath: string): boolean {
   return targetPath === rootPath || targetPath.startsWith(prefix);
 }
 
-function assertContainedFile(rawPath: string, cwdReal: string): string {
-  if (isSecretWorkspacePath(rawPath)) {
+function assertContainedFile(rawPath: string, cwdReal: string, restricted = false): string {
+  if (isSecretWorkspacePath(rawPath) || isDotGitInternalPath(rawPath)) {
     throw new Error(`Refused secret/credential file: ${rawPath}`);
+  }
+  if (isSensitiveSystemPath(rawPath)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawPath}`);
   }
   const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwdReal, rawPath);
-  if (isSecretWorkspacePath(abs)) {
+  if (isSecretWorkspacePath(abs) || isDotGitInternalPath(abs)) {
     throw new Error(`Refused secret/credential file: ${rawPath}`);
   }
+  if (isSensitiveSystemPath(abs)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawPath}`);
+  }
   if (!existsSync(abs)) {
-    if (!isPathInside(abs, cwdReal)) {
+    if (restricted && !isPathInside(abs, cwdReal)) {
       throw new Error(`Refused path outside workspace: ${rawPath}`);
     }
     throw new Error(`File not found: ${rawPath}`);
   }
   const real = realpathSync(abs);
-  if (isSecretWorkspacePath(real)) {
+  if (isSecretWorkspacePath(real) || isDotGitInternalPath(real)) {
     throw new Error(`Refused secret/credential file: ${rawPath}`);
   }
-  if (!isPathInside(real, cwdReal)) {
+  if (isSensitiveSystemPath(real)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawPath}`);
+  }
+  if (restricted && !isPathInside(real, cwdReal)) {
     throw new Error(`Refused path outside workspace: ${rawPath}`);
   }
   return real;
@@ -2970,7 +2984,7 @@ function buildNamedArgs(
 async function runCompareMode(
   compare: [string, string],
   cwdReal: string,
-  opts: { at?: string; target?: string; scenarios?: unknown[]; timeoutMs: number; signal?: AbortSignal },
+  opts: { at?: string; target?: string; scenarios?: unknown[]; timeoutMs: number; signal?: AbortSignal; restricted?: boolean },
 ): Promise<WhylineResult> {
   const started = performance.now();
   const [exprA, exprB] = compare;
@@ -2999,7 +3013,7 @@ async function runCompareMode(
 
   let absPath: string;
   try {
-    absPath = assertContainedFile(rawFile, cwdReal);
+    absPath = assertContainedFile(rawFile, cwdReal, opts.restricted === true);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
@@ -3258,6 +3272,9 @@ export async function runWhyline(
   const started = performance.now();
   const rawCwd = input.cwd ?? ctxOpts.cwd ?? process.cwd();
   const cwdReal = canonicalDir(rawCwd);
+  const restricted = isRestrictedReadOnlyContext({
+    restricted: input.restricted ?? ctxOpts.restricted,
+  });
   const timeoutMs = Math.max(
     250,
     Math.min(MAX_TIMEOUT_MS, Math.floor(Number(input.timeoutMs ?? ctxOpts.timeoutMs) || DEFAULT_TIMEOUT_MS)),
@@ -3284,6 +3301,7 @@ export async function runWhyline(
       scenarios: input.scenarios,
       timeoutMs,
       signal,
+      restricted,
     });
   }
 
@@ -3318,6 +3336,7 @@ export async function runWhyline(
       cwd: cwdReal,
       timeoutMs,
       env,
+      restricted,
     };
     const xr = await runProbeXray(xrayOpts, signal);
     return {

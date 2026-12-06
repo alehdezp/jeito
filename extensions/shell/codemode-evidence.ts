@@ -1101,6 +1101,38 @@ export function neutralizeFrameTags(text: string): string {
   return String(text ?? "").replace(/<(\/?referenced_frame)\b/gi, "&lt;$1");
 }
 
+function splitLogicalLines(text: string): string[] {
+  const s = String(text ?? "");
+  if (!s) return [];
+  const lines = s.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function advanceFenceState(
+  line: string,
+  state: { inFence: boolean; fenceChar: string; fenceLen: number },
+): boolean {
+  const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!fenceMatch) return false;
+  const marker = fenceMatch[1]!;
+  const rest = fenceMatch[2] ?? "";
+  if (!state.inFence) {
+    if (marker[0] === "`" && rest.includes("`")) return false;
+    state.inFence = true;
+    state.fenceChar = marker[0]!;
+    state.fenceLen = marker.length;
+    return true;
+  }
+  if (marker[0] === state.fenceChar && marker.length >= state.fenceLen && /^\s*$/.test(rest)) {
+    state.inFence = false;
+    state.fenceChar = "";
+    state.fenceLen = 0;
+    return true;
+  }
+  return false;
+}
+
 export function parseFrameHandle(raw: string): ParsedFrameHandle | undefined {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return undefined;
@@ -1117,7 +1149,7 @@ export function parseFrameHandle(raw: string): ParsedFrameHandle | undefined {
     selector = noAt.slice(secIdx);
     section = noAt.slice(secIdx + 2).trim();
   } else {
-    const rangeMatch = /:(\d+)(\.\.|-|\+)(\d*)$/.exec(noAt);
+    const rangeMatch = /:L?(\d+)(\.\.|-|\+)(?:L?(\d+))?$/i.exec(noAt);
     if (rangeMatch && rangeMatch.index > 0) {
       handle = noAt.slice(0, rangeMatch.index);
       selector = rangeMatch[0];
@@ -1171,20 +1203,17 @@ export function extractMarkdownSection(
   if (wantSegments.length === 0) return { found: false, startLine: 1, endLine: 1, text: "" };
   const wantLeaf = wantSegments[wantSegments.length - 1]!;
 
-  const lines = rawText.split(/\r?\n/);
+  const lines = splitLogicalLines(rawText);
   const stack: Array<{ level: number; slug: string }> = [];
-  let inFence = false;
+  const fenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
   let matchStart = -1;
   let matchLevel = 0;
   let matchEnd = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (/^\s*(`{3,}|~{3,})/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+    if (advanceFenceState(line, fenceState)) continue;
+    if (fenceState.inFence) continue;
     const hm = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
     if (!hm) continue;
     const lvl = hm[1]!.length;
@@ -3352,7 +3381,7 @@ export class EvidenceStore {
       return { id: meta.canonicalId, text: redactSecretsText(matched.bodyOnly), meta };
     }
     if (parsedHandle?.lineRange) {
-      const lines = loaded.rawText.split(/\r?\n/);
+      const lines = splitLogicalLines(loaded.rawText);
       const start = Math.max(1, parsedHandle.lineRange.start);
       const end = Math.min(lines.length, Math.max(start, parsedHandle.lineRange.end));
       return { id: meta.canonicalId, text: redactSecretsText(lines.slice(start - 1, end).join("\n")), meta };
@@ -3760,7 +3789,7 @@ export class EvidenceStore {
     const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
 
     const rawPattern = String(pattern ?? "");
-    if (!rawPattern) throw new Error("frames.search requires a non-empty pattern");
+    if (!rawPattern.trim()) throw new Error("frames.search requires a non-empty pattern");
     if (rawPattern.length > MAX_SEARCH_PATTERN_LENGTH) {
       throw new Error(`frames.search pattern exceeds max length (${MAX_SEARCH_PATTERN_LENGTH} chars)`);
     }
@@ -4200,7 +4229,7 @@ export class EvidenceStore {
     const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
 
     const rawPattern = String(pattern ?? "");
-    if (!rawPattern) throw new Error("spill.search requires a non-empty pattern");
+    if (!rawPattern.trim()) throw new Error("spill.search requires a non-empty pattern");
     if (rawPattern.length > MAX_SEARCH_PATTERN_LENGTH) {
       throw new Error(`spill.search pattern exceeds max length (${MAX_SEARCH_PATTERN_LENGTH} chars)`);
     }
@@ -5337,29 +5366,16 @@ const DOUBTS_OR_SEAMS_RE = /\b(?:open\s+doubts?|doubts?|fragile\s+seams?|risks?|
 
 /** Parse headings and intact Markdown tables (ignoring fenced code blocks) into a 1-based line-range map. */
 export function parseMarkdownSectionAndTableIndex(markdown: string): MarkdownSectionIndex {
-  const lines = String(markdown ?? "").split(/\r?\n/);
+  const lines = splitLogicalLines(markdown);
   const totalLines = lines.length;
   const rawHeadings: Array<{ level: number; heading: string; startLine: number }> = [];
   const tables: MarkdownTableSpan[] = [];
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
+  const fenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
 
   for (let i = 0; i < totalLines; i++) {
     const line = lines[i]!;
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      if (!inFence) {
-        inFence = true;
-        fenceChar = marker[0]!;
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) continue;
+    if (advanceFenceState(line, fenceState)) continue;
+    if (fenceState.inFence) continue;
 
     const hm = MD_HEADING_RE.exec(line);
     if (hm) {
@@ -5475,10 +5491,10 @@ export function extractSubagentBrief(
   const index = opts.index ?? parseMarkdownSectionAndTableIndex(raw);
 
   const tableSafeSlice = (text: string, lineCap: number, tableList: MarkdownTableSpan[], lineOffset = 0, charCap = 1800): string => {
-    const srcLines = text.split(/\r?\n/);
+    const srcLines = splitLogicalLines(text);
     const out: string[] = [];
     let usedChars = 0;
-    let inFence = false;
+    const fenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
     let fenceStartOutIdx = -1;
     for (let i = 0; i < srcLines.length; i++) {
       if (out.length >= lineCap || usedChars >= charCap) break;
@@ -5501,16 +5517,12 @@ export function extractSubagentBrief(
         continue;
       }
       let line = srcLines[i]!;
-      if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
-        if (!inFence) {
-          inFence = true;
-          fenceStartOutIdx = out.length;
-        } else {
-          inFence = false;
-          fenceStartOutIdx = -1;
-        }
+      const wasInFence = fenceState.inFence;
+      if (advanceFenceState(line, fenceState)) {
+        if (!wasInFence && fenceState.inFence) fenceStartOutIdx = out.length;
+        else if (wasInFence && !fenceState.inFence) fenceStartOutIdx = -1;
       }
-      if (!inFence && line.length > 360) {
+      if (!fenceState.inFence && line.length > 360) {
         line = `${line.slice(0, 357).trimEnd()}…`;
       }
       if (usedChars + line.length + 1 > charCap && out.length > 0) {
@@ -5519,7 +5531,7 @@ export function extractSubagentBrief(
       out.push(line);
       usedChars += line.length + 1;
     }
-    if (inFence && fenceStartOutIdx >= 0) {
+    if (fenceState.inFence && fenceStartOutIdx >= 0) {
       out.splice(fenceStartOutIdx);
     }
     return out.join("\n").trim();
@@ -5543,7 +5555,7 @@ export function extractSubagentBrief(
     && s.startLine > 22,
   );
   if (recSec) {
-    const allLines = raw.split(/\r?\n/);
+    const allLines = splitLogicalLines(raw);
     const recChunk = allLines.slice(recSec.startLine - 1, recSec.endLine).join("\n");
     const remBudget = Math.max(6, maxLines - lead.split(/\r?\n/).length - 1);
     const recSafe = tableSafeSlice(recChunk, remBudget, recSec.tables, recSec.startLine - 1);

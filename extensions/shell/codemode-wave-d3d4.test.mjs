@@ -641,22 +641,29 @@ test("Carbon Blockers 1A, 1B, 1C (probe.diff / verify.diffSemantics): read-only 
     "cert.pem::f",
     "link_env.ts::f",
   ]) {
-    const r = await runDiffSemantics(badTarget, { cwd: work, beforeSource: "export function f(x:number){return x;}", afterSource: "export function f(x:number){return x+1;}" });
+    const r = await runDiffSemantics(badTarget, { cwd: work, restricted: true, beforeSource: "export function f(x:number){return x;}", afterSource: "export function f(x:number){return x+1;}" });
     assert.equal(r.ok, false, `probe.diff must refuse ${badTarget}`);
     assert.match(r.error ?? "", /Refused/i);
   }
-  const badVerifyOutside = await verifyDiffSemantics(outsideFile, { cwd: work });
+  // Secrets and sensitive system paths stay refused even in full-allow mode
+  for (const secretTarget of [".env::f", "auth.json::f", "cert.pem::f", "link_env.ts::f", "/etc/passwd::f"]) {
+    const r = await runDiffSemantics(secretTarget, { cwd: work, beforeSource: "export function f(x:number){return x;}", afterSource: "export function f(x:number){return x+1;}" });
+    assert.equal(r.ok, false, `probe.diff must refuse secret/system ${secretTarget} in full-allow mode`);
+    assert.match(r.error ?? "", /Refused/i);
+  }
+  const badVerifyOutside = await verifyDiffSemantics(outsideFile, { cwd: work, restricted: true });
   assert.equal(badVerifyOutside.ok, false);
   assert.match(badVerifyOutside.error ?? "", /Refused/i);
   const badVerifySecret = await verifyDiffSemantics(".env", { cwd: work });
   assert.equal(badVerifySecret.ok, false);
   assert.match(badVerifySecret.error ?? "", /Refused/i);
 
-  // Adapter bridge must refuse caller args.cwd escaping ctx.cwd
+  // Adapter bridge must refuse caller args.cwd escaping ctx.cwd in restricted read-only subagent mode
   const session = new ShellSession({ appendEntry() {} }, fakeRuntime);
   t.after(async () => { await session.dispose(); });
-  registerShellBridgeOps({ session });
-  const adapter = createCodemodeAdapter(makeNativeCodemode(), session, { sessionKey: `carbon-1b-${Date.now()}` });
+  const readOnlyTools = () => ["read", "grep", "find", "codemode"];
+  registerShellBridgeOps({ session, getActiveTools: readOnlyTools });
+  const adapter = createCodemodeAdapter(makeNativeCodemode(), session, { sessionKey: `carbon-1b-${Date.now()}`, getActiveTools: readOnlyTools });
   const escapeAdapterRes = await adapter.execute(
     "tc-escape",
     {
@@ -761,8 +768,13 @@ test("Carbon Blockers 2A, 2B, 2C (probe.xray): dotted capture & ANSI-colored std
   assert.equal(/1\.\.\d+/.test(etcRes.error ?? ""), false, "must never leak /etc/passwd line count");
 
   for (const badFile of ["../ext.ts", "escape.ts", ".env", "auth.json", "secret_link.ts"]) {
-    const r = await runProbeXray({ file: badFile, line: 1, target: `${badFile}::f`, cwd: work });
+    const r = await runProbeXray({ file: badFile, line: 1, target: `${badFile}::f`, cwd: work, restricted: true });
     assert.equal(r.ok, false, `probe.xray must refuse ${badFile}`);
+    assert.match(r.error ?? "", /Refused/i);
+  }
+  for (const secretFile of [".env", "auth.json", "secret_link.ts"]) {
+    const r = await runProbeXray({ file: secretFile, line: 1, target: `${secretFile}::f`, cwd: work });
+    assert.equal(r.ok, false, `probe.xray must refuse secret ${secretFile} in full-allow mode`);
     assert.match(r.error ?? "", /Refused/i);
   }
 

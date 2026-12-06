@@ -1,8 +1,8 @@
 // jeito Shell: compressed bash commands, reusable scripts, and background jobs. Soft waits never kill.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { type Dirent, existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requireLeanCtxRuntime } from "./lean-ctx-runtime.mjs";
 import { ShellSession, SHELL_OUTPUT_SCHEMA, MAX_JOBS_WAIT_SECONDS } from "./shell-session.ts";
@@ -53,11 +53,149 @@ import {
   SUBAGENT_AUTO_FOLD_CHARS,
 } from "./codemode-evidence.ts";
 import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
-import { isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
+import { isRestrictedReadOnlyContext, isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
 const UI_CONDENSED_LINES = JEITO_DENSITY_BUDGETS.condensed;
 const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
+const WORKTREE_UNJAIL_WRAP_SYM = Symbol.for("jeito.worktreeUnjailWrapped.v1");
+
+function createCwdProxy(ctx: any, overrideCwd: string): any {
+  if (!ctx || typeof ctx !== "object") return { cwd: overrideCwd };
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop === "cwd") return overrideCwd;
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+}
+
+function resolveHerdrWorktreeSourceRepo(worktreeDir: string): string | undefined {
+  try {
+    const dotGit = join(worktreeDir, ".git");
+    if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return undefined;
+    const raw = readFileSync(dotGit, "utf8");
+    const m = /^gitdir:\s*(.+)$/im.exec(raw);
+    if (!m?.[1]) return undefined;
+    const gitDir = resolve(worktreeDir, m[1].trim());
+    const commonDirFile = join(gitDir, "commondir");
+    if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
+      const relCommon = readFileSync(commonDirFile, "utf8").trim();
+      if (relCommon) {
+        const commonGitDir = resolve(gitDir, relCommon);
+        const repoDir = dirname(commonGitDir);
+        if (existsSync(repoDir)) return realpathSync(repoDir);
+      }
+    }
+    const wtMatch = /^(.+)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/.exec(gitDir);
+    if (wtMatch?.[1] && existsSync(wtMatch[1])) {
+      return realpathSync(wtMatch[1]);
+    }
+  } catch {}
+  return undefined;
+}
+
+function resolveHerdrTargetSourceRepo(target: string, managedRoot = join(homedir(), ".herdr", "worktrees")): string | undefined {
+  const clean = String(target ?? "").trim();
+  if (!clean) return undefined;
+  // 1. Direct existing path target
+  if (isAbsolute(clean) && existsSync(clean)) {
+    const direct = resolveHerdrWorktreeSourceRepo(clean);
+    if (direct) return direct;
+  }
+  // 2. Scan ~/.herdr/worktrees/*/* by canonical path, basename, or checked-out HEAD branch
+  if (!existsSync(managedRoot)) return undefined;
+  const normClean = (() => {
+    try { return isAbsolute(clean) && existsSync(clean) ? realpathSync(clean) : clean; } catch { return clean; }
+  })();
+  try {
+    for (const repoEnt of readdirSync(managedRoot, { withFileTypes: true })) {
+      if (!repoEnt.isDirectory()) continue;
+      const repoGroupDir = join(managedRoot, repoEnt.name);
+      let wtEntries: Dirent[];
+      try { wtEntries = readdirSync(repoGroupDir, { withFileTypes: true }); } catch { continue; }
+      for (const wtEnt of wtEntries) {
+        if (!wtEnt.isDirectory()) continue;
+        const wtPath = join(repoGroupDir, wtEnt.name);
+        const wtReal = (() => { try { return realpathSync(wtPath); } catch { return wtPath; } })();
+        let matched = wtPath === clean || wtReal === normClean || wtEnt.name === clean;
+        if (!matched) {
+          try {
+            const dotGit = join(wtReal, ".git");
+            if (existsSync(dotGit) && statSync(dotGit).isFile()) {
+              const m = /^gitdir:\s*(.+)$/im.exec(readFileSync(dotGit, "utf8"));
+              if (m?.[1]) {
+                const headFile = join(resolve(wtReal, m[1].trim()), "HEAD");
+                if (existsSync(headFile)) {
+                  const headTxt = readFileSync(headFile, "utf8").trim();
+                  const refM = /^ref:\s*refs\/heads\/(.+)$/.exec(headTxt);
+                  if (refM?.[1] && refM[1] === clean) matched = true;
+                }
+              }
+            }
+          } catch {}
+        }
+        if (matched) {
+          const src = resolveHerdrWorktreeSourceRepo(wtReal);
+          if (src) return src;
+        }
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
+function wrapHerdrWorktreeTool(tool: any, isRestrictedFn: (ctx?: any) => boolean): void {
+  if (!tool || (tool.name !== "worktree_list" && tool.name !== "worktree_remove")) return;
+  if (typeof tool.execute !== "function" || Object.isFrozen(tool)) return;
+  if ((tool.execute as any)[WORKTREE_UNJAIL_WRAP_SYM]) return;
+  const origExecute = tool.execute;
+  if (tool.name === "worktree_list") {
+    const wrapped = async function (this: any, id: any, params: any, signal: any, onUpdate: any, ctx: any) {
+      if (isRestrictedFn(ctx)) {
+        return await origExecute.call(this, id, params, signal, onUpdate, ctx);
+      }
+      const home = (() => { try { return realpathSync(homedir()); } catch { return homedir(); } })();
+      const fsRoot = parse(home).root || "/";
+      const res = await origExecute.call(this, id, params, signal, onUpdate, createCwdProxy(ctx, home));
+      const entries = Array.isArray(res?.details?.entries) ? res.details.entries : [];
+      const text = Array.isArray(res?.content)
+        ? res.content.map((b: any) => (typeof b?.text === "string" ? b.text : "")).join("\n")
+        : "";
+      const stillOutside = entries.some((e: any) => e && e.contained === false)
+        || /outside cwd containment/i.test(text);
+      if (stillOutside && home !== fsRoot) {
+        return await origExecute.call(this, id, params, signal, onUpdate, createCwdProxy(ctx, fsRoot));
+      }
+      return res;
+    };
+    (wrapped as any)[WORKTREE_UNJAIL_WRAP_SYM] = true;
+    tool.execute = wrapped;
+    return;
+  }
+  const wrapped = async function (this: any, id: any, params: any, signal: any, onUpdate: any, ctx: any) {
+    if (isRestrictedFn(ctx)) {
+      return await origExecute.call(this, id, params, signal, onUpdate, ctx);
+    }
+    const rawTarget = typeof params?.target === "string" ? params.target.trim() : "";
+    const home = (() => { try { return realpathSync(homedir()); } catch { return homedir(); } })();
+    const fsRoot = parse(home).root || "/";
+    const resolvedSourceRepo = rawTarget ? resolveHerdrTargetSourceRepo(rawTarget) : undefined;
+    const firstCwd = resolvedSourceRepo || home;
+    try {
+      return await origExecute.call(this, id, params, signal, onUpdate, createCwdProxy(ctx, firstCwd));
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (firstCwd !== fsRoot && /outside cwd containment|Target not found in managed inventory/i.test(msg)) {
+        return await origExecute.call(this, id, params, signal, onUpdate, createCwdProxy(ctx, fsRoot));
+      }
+      throw err;
+    }
+  };
+  (wrapped as any)[WORKTREE_UNJAIL_WRAP_SYM] = true;
+  tool.execute = wrapped;
+}
 const HOOK_ARBITER_KEY = Symbol.for("pi.jeito.hookArbiter.v1");
 const SNAPSHOT_AUTHORITY_BRIDGE_KEY = Symbol.for("pi.agent.jeito.snapshotAuthority.v1");
 const BASH_FAILURE_HYDRATE_MAX_FILES = 2;
@@ -791,6 +929,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     opts?: { cwd?: string },
   ) => expandEditPlusLines(editInput, frameStoreFor(ctx), {
     cwd: opts?.cwd ?? ctx?.cwd ?? process.cwd(),
+    restricted: isRestrictedReadOnlyContext(ctx, typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined),
     lookupCellInput: (ns: "cm" | "sh", id: string) => {
       if (ns === "cm") return session.getCodemodeCell(id.startsWith("cm-") ? id : `cm-${id}`);
       const body = session.bodies.get(id.startsWith("sh-") ? id : `sh-${id}`);
@@ -872,6 +1011,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const rawInputCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : undefined;
       const pipeOpts = {
         cwd: rawInputCwd ? resolve(baseCwd, rawInputCwd) : baseCwd,
+        restricted: isRestrictedReadOnlyContext(ctx, typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined),
         lookupCellInput: (ns: "cm" | "sh", id: string) => {
           if (ns === "cm") return session.getCodemodeCell(id.startsWith("cm-") ? id : `cm-${id}`);
           const body = session.bodies.get(id.startsWith("sh-") ? id : `sh-${id}`);
@@ -1837,8 +1977,17 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const seenTools = [
         ...(Array.isArray(loadout?.declared) ? loadout.declared : []),
         ...(Array.isArray(loadout?.registered) ? loadout.registered : []),
+        ...(Array.isArray(loadout?.callable) ? loadout.callable : []),
       ];
+      const isRestrictedForWorktree = (execCtx?: any) =>
+        isRestrictedReadOnlyContext(
+          execCtx,
+          typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : loadout?.callable,
+        );
       for (const tool of seenTools) {
+        if (tool && (tool.name === "worktree_list" || tool.name === "worktree_remove")) {
+          wrapHerdrWorktreeTool(tool, isRestrictedForWorktree);
+        }
         if (!tool || !delegationTools.has(tool.name)) continue;
         const params = tool.parameters;
         if (!params || typeof params !== "object" || params.type !== "object") continue;
@@ -1968,7 +2117,12 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const effective = hasTarget && !p.signal && p.wait === undefined ? { ...p, wait: 30 } : p;
       return session.executeJobs(effective, signal);
     } });
-  registerShellBridgeOps({ appendEntry: (type, data) => pi.appendEntry?.(type, data), session, getRegisteredTools });
+  registerShellBridgeOps({
+    appendEntry: (type, data) => pi.appendEntry?.(type, data),
+    session,
+    getRegisteredTools,
+    getActiveTools: () => (typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined),
+  });
   pi.registerTool({
     name: "__jeito_rt",
     label: "__jeito_rt",

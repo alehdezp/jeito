@@ -21,8 +21,11 @@ import {
   transpileTsxSource,
 } from "./codemode-resilient-loader.ts";
 import {
+  isDotGitInternalPath,
+  isRestrictedReadOnlyContext,
   isSecretWorkspacePath,
   isSensitiveCaptureExpression,
+  isSensitiveSystemPath,
   redactSecretsText,
   redactSecretsValue,
   stripAnsiSgr,
@@ -67,6 +70,7 @@ export interface ProbeXrayOptions {
   cwd?: string;
   timeoutMs?: number;
   env?: Record<string, string>;
+  restricted?: boolean;
 }
 
 export interface XrayPassResult {
@@ -136,28 +140,37 @@ function canonicalizeWorkspaceRoot(cwd: string): string {
   }
 }
 
-function resolveTargetFilePath(rawFile: string, cwd: string): string {
+function resolveTargetFilePath(rawFile: string, cwd: string, restricted = false): string {
   const cwdResolved = resolve(cwd);
   const cwdReal = canonicalizeWorkspaceRoot(cwd);
-  if (isSecretWorkspacePath(rawFile)) {
+  if (isSecretWorkspacePath(rawFile) || isDotGitInternalPath(rawFile)) {
     throw new Error(`Refused secret/credential file: ${rawFile}`);
+  }
+  if (isSensitiveSystemPath(rawFile)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawFile}`);
   }
   const absCandidate = isAbsolute(rawFile) ? resolve(rawFile) : resolve(cwdReal, rawFile);
   const resolved = resolveExtensionlessFile(absCandidate) ?? resolveAliasOrExtensionless(rawFile, cwdReal) ?? absCandidate;
-  if (isSecretWorkspacePath(resolved)) {
+  if (isSecretWorkspacePath(resolved) || isDotGitInternalPath(resolved)) {
     throw new Error(`Refused secret/credential file: ${rawFile}`);
   }
-  if (!isPathWithinRoot(resolved, cwdReal) && !isPathWithinRoot(resolved, cwdResolved)) {
+  if (isSensitiveSystemPath(resolved)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawFile}`);
+  }
+  if (restricted && !isPathWithinRoot(resolved, cwdReal) && !isPathWithinRoot(resolved, cwdResolved)) {
     throw new Error(`Refused path outside workspace: ${rawFile}`);
   }
   if (!existsSync(resolved)) {
     throw new Error(`probe.xray() file not found: ${rawFile}`);
   }
   const realTarget = realpathSync(resolved);
-  if (isSecretWorkspacePath(realTarget)) {
+  if (isSecretWorkspacePath(realTarget) || isDotGitInternalPath(realTarget)) {
     throw new Error(`Refused secret/credential file: ${rawFile}`);
   }
-  if (!isPathWithinRoot(realTarget, cwdReal)) {
+  if (isSensitiveSystemPath(realTarget)) {
+    throw new Error(`Refused path outside workspace (sensitive system path): ${rawFile}`);
+  }
+  if (restricted && !isPathWithinRoot(realTarget, cwdReal)) {
     throw new Error(`Refused path outside workspace: ${rawFile}`);
   }
   return realTarget;
@@ -1145,9 +1158,10 @@ export async function runProbeXray(
 
   let absPath: string;
   try {
-    absPath = resolveTargetFilePath(rawFile, cwd);
+    const restricted = isRestrictedReadOnlyContext(opts);
+    absPath = resolveTargetFilePath(rawFile, cwd, restricted);
     if (parsedTarget?.file && parsedTarget.file !== rawFile) {
-      resolveTargetFilePath(parsedTarget.file, cwd);
+      resolveTargetFilePath(parsedTarget.file, cwd, restricted);
     }
   } catch (err) {
     return makeFailure(err instanceof Error ? err.message : String(err));

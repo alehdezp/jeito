@@ -516,10 +516,8 @@ test("v88 #5: Live V8 fs.transform validates syntax atomically with full rollbac
       return "export const b = ((("; // syntax error!
     });
   `, { cwd: work });
-  assert.equal(badRes.ok, true);
-  assert.equal(badRes.value.ok, false);
-  assert.equal(badRes.value.rolledBack, true);
-  assert.match(badRes.value.error, /syntax error/i);
+  assert.equal(badRes.ok, false, "fs.transform must throw on syntax failure (RT-08)");
+  assert.match(badRes.error ?? "", /syntax error/i);
   assert.equal(readFileSync(aPath, "utf8"), "export const a = 'OLD';\n", "file a.ts MUST stay untouched on atomic syntax rollback");
   assert.equal(readFileSync(bPath, "utf8"), "export const b = 'OLD';\n", "file b.ts MUST stay untouched on atomic syntax rollback");
 
