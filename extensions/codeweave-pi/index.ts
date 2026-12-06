@@ -46,6 +46,7 @@ import { evaluateArchitecturalPromises, runDiffMutants, runDocsMatrix, runVerify
 import { auditTestFiles, verifyFailBeforeFix } from "./src/core/test-slop-audit.ts";
 import { clearSessionSeenLedger, resolveSeenSessionId } from "./src/core/session-seen-ledger.ts";
 import { frozenProjectMapManager } from "./src/core/frozen-project-map.ts";
+import { deduplicateFolderInstructionsText } from "./src/core/subfolder-conventions.ts";
 import { resetShapeSessionTracking } from "./src/core/shape-proprioception.ts";
 import { graphBridge, graphCallers, graphCoupled, graphDocs, graphImports } from "./src/core/graph-primitives.ts";
 import { findAffectedTests } from "./src/core/affected-tests.ts";
@@ -1959,12 +1960,30 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     }
     // Pi marks resolved tool calls successful unless this event overrides it.
     // Keep our structured diagnostic; partial/warning results remain usable.
+    let dedupedContentResult: any | undefined;
+    if (Array.isArray(_event?.content)) {
+      const sid = resolveSeenSessionId(ctx);
+      let changed = false;
+      const nextContent = _event.content.map((block: any) => {
+        if (block?.type === "text" && typeof block.text === "string" && (block.text.includes("[Subfolder Conventions · ") || block.text.includes("--- Folder instructions:"))) {
+          const cleaned = deduplicateFolderInstructionsText(block.text, { sessionId: sid, root });
+          if (cleaned !== block.text) {
+            changed = true;
+            return { ...block, text: cleaned };
+          }
+        }
+        return block;
+      });
+      if (changed) {
+        dedupedContentResult = { content: nextContent };
+      }
+    }
     if (PUBLIC_TOOLS.includes(toolName) && _event?.details?.envelope?.status === "error") {
-      return { ...navigationResult, ...catResult, ...editTelemetryResult, ...authorityResult, isError: true };
+      return { ...dedupedContentResult, ...navigationResult, ...catResult, ...editTelemetryResult, ...authorityResult, isError: true };
     }
 
-    if (catResult || editTelemetryResult || navigationResult || authorityResult) {
-      return { ...navigationResult, ...catResult, ...editTelemetryResult, ...authorityResult };
+    if (dedupedContentResult || catResult || editTelemetryResult || navigationResult || authorityResult) {
+      return { ...dedupedContentResult, ...navigationResult, ...catResult, ...editTelemetryResult, ...authorityResult };
     }
     return undefined;
   });

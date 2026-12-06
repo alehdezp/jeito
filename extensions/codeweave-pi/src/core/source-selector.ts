@@ -21,6 +21,7 @@ export interface ParsedSourceReference {
   raw: boolean;
   explicitSelector: boolean;
   full?: boolean;
+  skeleton?: boolean;
   fuzzyMarkdown?: boolean;
 }
 
@@ -60,6 +61,13 @@ export function splitSourceReference(rawPath: string): ParsedSourceReference {
   // Reserve only the single-colon whole-file form; ::full remains a symbol.
   if (candidate.endsWith(":full") && !candidate.endsWith("::full")) {
     return { filePath: candidate.slice(0, -5), raw, full: raw ? undefined : true, explicitSelector: true };
+  }
+  // Signature & Control-Flow Skeleton view (`:skeleton` or `::skeleton`).
+  if (/::skeleton$/i.test(candidate)) {
+    return { filePath: candidate.slice(0, -10), raw, skeleton: true, explicitSelector: true };
+  }
+  if (/:skeleton$/i.test(candidate)) {
+    return { filePath: candidate.slice(0, -9), raw, skeleton: true, explicitSelector: true };
   }
   const doubleColon = candidate.lastIndexOf("::");
   if (doubleColon > 0) {

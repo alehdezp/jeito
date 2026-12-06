@@ -9,7 +9,7 @@ import { callPiNav } from "./pi-nav-native.ts";
 import { canonicalProjectPath, detectProjectRoot } from "./project-root.ts";
 import { computeTag, snapshots, type SnapshotBlock } from "./snapshot-store.ts";
 import { DEFAULT_TAGGED_READ_BYTES, IMAGE_EXTENSIONS, formatBytes, readTextFileSafely, readTextSampleSafely } from "./scan-policy.ts";
-import { renderSmartSummaryWithMetadata } from "./summary-renderer.ts";
+import { renderCodeSkeleton, renderSmartSummaryWithMetadata } from "./summary-renderer.ts";
 import { isSectionSelectorChunk } from "./docs-section-ref.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "./structural-block-resolver.ts";
@@ -80,6 +80,7 @@ export interface ParsedReadPath {
   raw: boolean;
   explicitSelector: boolean;
   full?: boolean;
+  skeleton?: boolean;
   fuzzyMarkdown?: boolean;
 }
 
@@ -445,6 +446,50 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
         authority: { text: normalized, seenLines, blocks },
       };
     }
+  }
+  if (effectiveTarget.skeleton) {
+    const skel = await renderCodeSkeleton({
+      displayPath: display,
+      absolutePath,
+      normalized,
+      lines,
+      signal: params.signal,
+    });
+    if (effectiveTarget.raw) {
+      const body = params.redactSecrets ? redactText(skel.text) : skel.text;
+      return {
+        text: body,
+        rawText: body,
+        ...(rawHashTag ? { tag: rawHashTag } : {}),
+        displayPath: display,
+        canonicalPath,
+        raw: true,
+        summarized: true,
+        complete: false,
+        lineCount: lines.length,
+      };
+    }
+    const seenLines = skel.seenLines.length > 0 ? skel.seenLines : (lines.length ? [1] : []);
+    const seenIntervals = intervalsFromLineNumbers(seenLines);
+    const res = preparedAuthority(
+      display,
+      canonicalPath,
+      normalized,
+      skel.text,
+      seenLines,
+      skel.blocks,
+      seenIntervals,
+      undefined,
+      rawTextFromIntervals(lines, seenIntervals),
+    );
+    res.summarized = true;
+    res.complete = false;
+    res.lineCount = lines.length;
+    if (params.redactSecrets) {
+      res.text = redactText(res.text);
+      if (typeof res.rawText === "string") res.rawText = redactText(res.rawText);
+    }
+    return res;
   }
   if (effectiveTarget.selector && !resolvedSelector) {
     try {
@@ -958,7 +1003,7 @@ async function planBatchGroups(params: { cwd: string; paths: string[]; signal?: 
       ? "image"
       : doubleColonRawSuffix
         ? `doubleColonRaw:${doubleColonRawSuffix}`
-        : `${preflight.target.raw ? "raw" : "text"}:${preflight.target.full ? "full" : preflight.target.selector ? "explicit" : "bare"}`;
+        : `${preflight.target.raw ? "raw" : "text"}:${preflight.target.skeleton ? "skeleton" : preflight.target.full ? "full" : preflight.target.selector ? "explicit" : "bare"}`;
     let bucket = file.buckets.get(key);
     if (!bucket) {
       bucket = { requestIndexes: [], selectors: [], retrySelector: requested, preflight, image, selectorChunks: [] };
@@ -980,7 +1025,7 @@ async function planBatchGroups(params: { cwd: string; paths: string[]; signal?: 
       if (bucketKey.startsWith("doubleColonRaw:")) {
         bucket.retrySelector = `${target.filePath}::${bucketKey.slice("doubleColonRaw:".length)}`;
       } else {
-        const selector = target.full ? ":full" : bucket.selectorChunks.length ? `${bucket.selectorChunks.length === 1 && bucket.selectorChunks[0] === "full" ? "::" : ":"}${bucket.selectorChunks.join(",")}` : "";
+        const selector = target.skeleton ? ":skeleton" : target.full ? ":full" : bucket.selectorChunks.length ? `${bucket.selectorChunks.length === 1 && bucket.selectorChunks[0] === "full" ? "::" : ":"}${bucket.selectorChunks.join(",")}` : "";
         bucket.retrySelector = `${target.filePath}${selector}${target.raw ? ":raw" : ""}`;
       }
       plans.push(bucket);
@@ -1019,13 +1064,80 @@ function failedStrictBatch(requested: number, groups: PreparedBatchGroup[], reas
 
 async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?: AbortSignal; maxBytes?: number; frontmatterExposureState?: MarkdownFrontmatterExposureState; frontmatterMaxBytes?: number; inCodemode?: boolean; redactSecrets?: boolean }, groups: PreparedBatchGroup[]): Promise<BatchReadResult> {
   const requested = params.paths.length;
-  const maxBytes = params.maxBytes ?? (params.inCodemode ? CODEMODE_READ_MAX_BYTES * 2 : 128 * 1024);
+  const DEFAULT_PUBLIC_BATCH_BYTES = 40 * 1024;
+  const explicitMaxBytes = params.maxBytes !== undefined;
+  const maxBytes = params.maxBytes ?? (params.inCodemode ? CODEMODE_READ_MAX_BYTES * 2 : DEFAULT_PUBLIC_BATCH_BYTES);
   const selected = groups.map(group => !group.overflowHint);
   const exceedsBatchCap = (text: string): boolean => {
     if (Buffer.byteLength(text, "utf8") > maxBytes) return true;
     if (params.inCodemode) return false;
     return referenceTokenCount(text) > READ_TEXT_TOKENS;
   };
+  // When a multi-file public batch exceeds the shared 40 KB total-batch budget (without an explicit
+  // strict maxBytes override), deliver earlier files in full and degrade remaining bare files cleanly
+  // to compact structural outlines + exact `:start..end` continuation ranges so ZERO requested files
+  // are ever silently dropped off the bottom by the 48.8 KB wire cap.
+  if (!params.inCodemode && !explicitMaxBytes && groups.length > 1) {
+    const initialText = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+    if (exceedsBatchCap(initialText)) {
+      const perRemainingReserve = 380;
+      let usedBytes = 0;
+      for (let index = 0; index < groups.length; index++) {
+        const group = groups[index]!;
+        if (!selected[index] || group.error || group.image || !group.prepared) {
+          usedBytes += Buffer.byteLength(group.text, "utf8") + 2;
+          continue;
+        }
+        const isExplicitFullOrRange = Boolean(
+          group.preflight?.target.full
+          || group.preflight?.target.raw
+          || group.preflight?.target.explicitSelector,
+        );
+        const remainingAfter = groups.length - index - 1;
+        const reserveForRest = Math.min(remainingAfter * perRemainingReserve, Math.floor(maxBytes * 0.45));
+        const fullBytes = Buffer.byteLength(group.text, "utf8") + 2;
+        if (!isExplicitFullOrRange && usedBytes + fullBytes + reserveForRest > maxBytes) {
+          const degraded = await buildCompactBatchOutlineForGroup(group, params.signal);
+          if (degraded) {
+            group.prepared = degraded;
+            group.text = degraded.text;
+            group.overflowHint = undefined;
+          }
+        }
+        usedBytes += Buffer.byteLength(group.text, "utf8") + 2;
+      }
+      // Second safety pass: if cumulative bytes/tokens STILL exceed cap (e.g. a single large bare
+      // file + several summaries), degrade the largest remaining non-outlined bare group before
+      // ever omitting a file!
+      const outlinedIdx = new Set<number>();
+      let checkText = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+      while (exceedsBatchCap(checkText)) {
+        let bestIdx = -1;
+        let bestBytes = 0;
+        for (let i = 0; i < groups.length; i++) {
+          if (!selected[i] || outlinedIdx.has(i)) continue;
+          const g = groups[i]!;
+          if (g.error || g.image || !g.prepared) continue;
+          const isExplicit = Boolean(g.preflight?.target.full || g.preflight?.target.raw || g.preflight?.target.explicitSelector);
+          if (isExplicit) continue;
+          const b = Buffer.byteLength(g.text, "utf8");
+          if (b > bestBytes && b > 512) {
+            bestBytes = b;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx < 0) break;
+        outlinedIdx.add(bestIdx);
+        const degraded = await buildCompactBatchOutlineForGroup(groups[bestIdx]!, params.signal);
+        if (degraded) {
+          groups[bestIdx]!.prepared = degraded;
+          groups[bestIdx]!.text = degraded.text;
+          groups[bestIdx]!.overflowHint = undefined;
+        }
+        checkText = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+      }
+    }
+  }
   const fit = () => {
     let text = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
     // Drop complete groups, never rows or certified declarations. A large
@@ -1146,6 +1258,75 @@ function detailForGroup(group: PreparedBatchGroup, status: BatchReadStatus, resu
     rawText: (status === "shown" || status === "shown_no_authority") ? result?.rawText : undefined,
     textSpan: status === "shown" ? group.textSpan : undefined,
     reason: reason ? boundedReason(reason) : undefined,
+  };
+}
+
+async function buildCompactBatchOutlineForGroup(
+  group: PreparedBatchGroup,
+  signal?: AbortSignal,
+): Promise<PreparedReadResult | undefined> {
+  const prep = group.prepared;
+  if (!prep || prep.image || prep.raw || prep.isDirectory) return undefined;
+  const display = prep.displayPath ?? group.preflight?.displayPath ?? group.retrySelector;
+  const canonicalPath = prep.canonicalPath ?? group.preflight?.canonicalPath;
+  const sourceText = prep.authority?.text ?? prep.rawText ?? "";
+  const lines = sourceText ? splitLogicalLines(sourceText).lines : [];
+  const totalLines = prep.lineCount ?? lines.length;
+  const totalBytes = Buffer.byteLength(sourceText, "utf8");
+  const tag = prep.tag ?? (canonicalPath && !isWebCacheFile(canonicalPath) && sourceText ? computeTag(sourceText) : undefined);
+  const header = tag
+    ? `[${display}#${tag} · outlined for 40 KB batch budget · ${totalLines}L · ${formatBytes(totalBytes)}]`
+    : `[${display} · outlined for 40 KB batch budget · ${totalLines}L · ${formatBytes(totalBytes)}]`;
+
+  let blocks: SnapshotBlock[] = prep.authority?.blocks ?? prep.blocks ?? [];
+  if (blocks.length === 0 && canonicalPath && sourceText) {
+    const structural = await resolveStructuralBlocks({ path: canonicalPath, text: sourceText, timeoutMs: 400, signal }).catch(() => undefined);
+    if (structural?.blocks?.length) blocks = structural.blocks;
+  }
+  const symbolSummaryParts: string[] = [];
+  if (blocks.length > 0 && lines.length > 0) {
+    const infos = extractBlockSymbolInfo(blocks, lines);
+    const seenSpan = new Set<string>();
+    for (const info of infos) {
+      const key = `${info.block.start}:${info.block.end}`;
+      if (seenSpan.has(key)) continue;
+      seenSpan.add(key);
+      symbolSummaryParts.push(`${info.qualifiedName} :${info.block.start}..${info.block.end}`);
+      if (symbolSummaryParts.length >= 10) break;
+    }
+  } else if (lines.length > 0) {
+    for (let i = 0; i < lines.length && symbolSummaryParts.length < 6; i++) {
+      const t = (lines[i] ?? "").trim();
+      if (/^#{1,4}\s+\S/.test(t) || /^(?:export\s+|function\s+|class\s+|def\s+|pub\s+fn\s+|func\s+)/.test(t)) {
+        const snippet = t.length > 48 ? `${t.slice(0, 45)}…` : t;
+        symbolSummaryParts.push(`L${i + 1}: ${snippet}`);
+      }
+    }
+  }
+
+  const bodyLines: string[] = [header];
+  if (symbolSummaryParts.length > 0) {
+    bodyLines.push(`Outline: ${symbolSummaryParts.join(" · ")}`);
+  }
+  const continueEnd = Math.min(totalLines, 120);
+  bodyLines.push(`Continue: read("${display}:1..${continueEnd}")${totalLines > continueEnd ? ` (total ${totalLines}L)` : ""}`);
+  const text = bodyLines.join("\n");
+  const seenLines = totalLines > 0 ? [1] : [];
+  const seenIntervals = seenLines.length ? [{ start: 1, end: 1 }] : [];
+  return {
+    ...prep,
+    text,
+    rawText: lines.length > 0 ? lines[0] : "",
+    ...(tag ? { tag } : {}),
+    displayPath: display,
+    canonicalPath,
+    intervals: seenIntervals,
+    summarized: true,
+    complete: false,
+    lineCount: totalLines,
+    authority: canonicalPath && sourceText && !isWebCacheFile(canonicalPath)
+      ? { text: sourceText, seenLines, blocks }
+      : undefined,
   };
 }
 

@@ -28,6 +28,7 @@ import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
 import { computeTag } from "../core/snapshot-store.ts";
 import { displayPath } from "../core/path-resolve.ts";
+import { looksLikeFrameUri, resolveFrameRead } from "../core/frame-read.ts";
 
 const SUITE_PLAYBOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../docs/playbooks");
 
@@ -359,15 +360,19 @@ const PATH_DESCRIPTION = "One file, with selectors after it:\n- :20..40 a line r
 export const readParams = {
   type: "object",
   properties: {
-    path: S.string(PATH_DESCRIPTION),
+    path: S.string(PATH_DESCRIPTION.replace(
+      "- :raw plain text",
+      "- :skeleton (or ::skeleton) API & control-flow skeleton (imports summary + signatures, 1-line docs, key branches/returns/throws, exact :start..end anchors);\n- saved FrameStore / subagent handles read-only (no edit hash): 'sa:<slug>', 'sa:<slug>:20..65', 'sa:<slug>::part-2#2', 'ev_<id>::rows[status=error]{id,msg}', 'frame:<id>', 'web:<N>', 'sh:<id>';\n- :raw plain text",
+    )),
     paths: {
       type: "array",
       minItems: 1,
-      maxItems: 8,
+      maxItems: 24,
       items: { type: "string", maxLength: 4096 },
-      description: "Up to 8 files in one call, each keeping its own result and errors. The comma form is the shortcut: 'a.ts:1..10,b.ts:2..8' packs several into one string and is expanded for you.",
+      description: "Up to 24 files in one call under a shared 40 KB total-batch budget (files that fit arrive in full; overflow files degrade cleanly to compact structural outlines + exact :start..end continuation ranges so zero files are dropped). The comma form is the shortcut: 'a.ts:1..10,b.ts:2..8' packs several into one string and is expanded for you.",
     },
-    grep: S.string("Optional regex/literal filter run strictly on the requested file(s) (1..8 files; also supports inline shorthand 'big.ts?/CREATE TABLE/'). Returns merged ±context windows with enclosing AST headers, [path#HASH], and SnapshotStore edit authority."),
+    symbols: S.array(S.string(), "Optional array of symbol names to read from path (e.g. { path: 'src/a.ts', symbols: ['fnA', 'ClassB.methodC'] }) without comma-splitting ambiguity."),
+    grep: S.string("Optional regex/literal filter run strictly on the requested file(s) (1..24 files or saved frames; also supports inline shorthand 'big.ts?/CREATE TABLE/'). Returns merged ±context windows with enclosing AST headers, [path#HASH] on workspace files, and SnapshotStore edit authority."),
     context: S.number("Lines of surrounding context around each grep match (default 3, 0..20)."),
     full: S.boolean("When true, deliver the complete numbered file (equivalent to :full selector)."),
     cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
@@ -1091,6 +1096,55 @@ export function registerReadTool(
       }
 
       if (request.path !== undefined) {
+        const localFramePathCheck = resolve(effectiveCwd, expandTilde(request.path.split(/(?:::|\?\/)/, 1)[0] ?? request.path));
+        if (looksLikeFrameUri(request.path) && !existsSync(localFramePathCheck)) {
+          const frameRes = resolveFrameRead({
+            rawPath: request.path,
+            cwd: effectiveCwd,
+            sessionId: seenSessionId,
+            grep: request.grep,
+            context: request.context,
+          });
+          if (frameRes) {
+            if (frameRes.kind === "not_found" || frameRes.kind === "error") {
+              const errReply = {
+                isError: true,
+                content: [{ type: "text" as const, text: frameRes.text }],
+                details: { exists: frameRes.kind !== "not_found", path: frameRes.displayPath, refused: Boolean(frameRes.refused), frame: true },
+                structuredContent: structuredReadError(frameRes.text, {
+                  exists: frameRes.kind !== "not_found",
+                  path: frameRes.displayPath,
+                  status: frameRes.refused ? "refused" : "error",
+                }),
+              };
+              recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+              return errReply;
+            }
+            const finalText = request.redactSecrets ? redactText(frameRes.text) : frameRes.text;
+            const structured = structuredReadSingle({
+              text: finalText,
+              rawText: frameRes.rawText,
+              displayPath: frameRes.displayPath,
+              lineCount: frameRes.lineCount,
+              complete: frameRes.complete ?? true,
+              summarized: frameRes.summarized ?? false,
+            });
+            const frameReply = {
+              content: [{ type: "text" as const, text: finalText }],
+              details: {
+                ...(frameRes.details ?? {}),
+                path: frameRes.displayPath,
+                frame: true,
+                readOnly: true,
+                complete: frameRes.complete ?? true,
+                summarized: frameRes.summarized ?? false,
+              },
+              structuredContent: structured,
+            };
+            recordLastStructuredResult("read", rawParams, structured, request);
+            return frameReply;
+          }
+        }
         const playbookRes = resolveJeitoPlaybookUri(request.path);
         if (playbookRes.kind === "error") {
           const errReply = {
@@ -1990,7 +2044,7 @@ export function registerReadTool(
     },
   } as any);
 }
-const ALLOWED_READ_KEYS = new Set(["path", "paths", "grep", "context", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
+const ALLOWED_READ_KEYS = new Set(["path", "paths", "symbols", "grep", "context", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
 
 function validateReadRequest(params: unknown): { path?: string; paths?: string[]; grep?: string; context?: number; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string } {
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Read refused: parameters must be an object with path and/or paths.");
@@ -2006,6 +2060,19 @@ function validateReadRequest(params: unknown): { path?: string; paths?: string[]
   if (value.redactSecrets !== undefined && typeof value.redactSecrets !== "boolean") throw new Error("Read refused: redactSecrets must be a boolean.");
   if (value.expect !== undefined && typeof value.expect !== "string") throw new Error("Read refused: expect must be a string.");
   if (value.dedupe !== undefined && value.dedupe !== "session" && value.dedupe !== "none") throw new Error("Read refused: dedupe must be 'session' or 'none'.");
+  let explicitSymbols: string[] | undefined;
+  if (value.symbols !== undefined) {
+    if (!Array.isArray(value.symbols) || value.symbols.length === 0) {
+      throw new Error("Read refused: symbols must be a non-empty array of symbol name strings.");
+    }
+    explicitSymbols = [];
+    for (let i = 0; i < value.symbols.length; i++) {
+      if (typeof value.symbols[i] !== "string" || !(value.symbols[i] as string).trim()) {
+        throw new Error(`Read refused: symbols[${i}] must be a non-empty string.`);
+      }
+      explicitSymbols.push((value.symbols[i] as string).trim().replace(/^:+/, ""));
+    }
+  }
   const hasPath = Object.prototype.hasOwnProperty.call(value, "path");
   const hasPaths = Object.prototype.hasOwnProperty.call(value, "paths");
   if (!hasPath && !hasPaths) throw new Error("Read refused: supply path and/or paths.");
@@ -2031,11 +2098,26 @@ function validateReadRequest(params: unknown): { path?: string; paths?: string[]
   // Expand comma-packed multi-file entries (agents pack "a.md:sel,b.md:sel" into one string).
   const expanded: string[] = [];
   for (const item of items) {
+    if (looksLikeFrameUri(item)) {
+      expanded.push(item);
+      continue;
+    }
     const split = splitMultiFilePaths(item);
     if (split) expanded.push(...split.map(entry => expandTilde(entry)));
     else expanded.push(expandTilde(item));
   }
-  if (expanded.length > 8) throw new Error(`Read refused: ${expanded.length} paths exceed the 8-item batch limit. Split into multiple calls.`);
+  if (explicitSymbols && explicitSymbols.length > 0) {
+    if (expanded.length !== 1) {
+      throw new Error("Read refused: symbols[] requires a single file path.");
+    }
+    const base = expanded[0]!;
+    const parsedBase = splitPathSelector(base);
+    if (parsedBase.explicitSelector) {
+      throw new Error("Read refused: path already carries a selector; do not pass both an inline selector and symbols[].");
+    }
+    expanded[0] = `${base}::${explicitSymbols.join(",")}`;
+  }
+  if (expanded.length > 24) throw new Error(`Read refused: ${expanded.length} paths exceed the 24-item batch limit. Split into multiple calls.`);
   const trimmedCwd = typeof value.cwd === "string" ? value.cwd.trim() : "";
   const trimmedExpect = typeof value.expect === "string" ? value.expect.trim() : "";
   const trimmedGrep = typeof value.grep === "string" ? value.grep.trim() : "";
@@ -2105,7 +2187,7 @@ function splitMultiFilePaths(raw: string): string[] | undefined {
     if (isFileLike(segment) || grouped.length === 0) grouped.push(segment);
     else grouped[grouped.length - 1] += `,${segment}`;
   }
-  return grouped.length >= 2 && grouped.length <= 8 ? grouped : undefined;
+  return grouped.length >= 2 && grouped.length <= 24 ? grouped : undefined;
 }
 
 // ============================================================================

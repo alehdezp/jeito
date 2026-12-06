@@ -8,8 +8,9 @@ import { renderLsCall, renderLsResult } from "../core/tui-render.ts";
 import { asToolCallValidationError, boundedInvalidToolCallResult, normalizedEnum, normalizedInteger, ToolCallValidationError, withToolCallNormalizations } from "../core/tool-call-contract.ts";
 import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
 import { LS_OUTPUT_SCHEMA, recordLastStructuredResult, structuredLsError, structuredLsResult, validationIssue } from "../core/structured-output.ts";
+import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, relative, resolve as resolvePathLocal } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve as resolvePathLocal } from "node:path";
 import { formatBytes } from "../core/scan-policy.ts";
 import { normalizeLsArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
@@ -167,6 +168,9 @@ export function registerLsTool(
           let complete = completeness.complete !== false;
           const returned = Number(completeness.returned ?? 0);
           let text = request.visibility === "project" ? output.text.replace("— live filesystem, complete", "— live filesystem, complete under project ignore rules") : output.text;
+          if (text.includes("· 1 excluded") && !text.includes("scope.exclude") && existsSync(join(resolved.scope, ".git"))) {
+            text = text.replace(/^(Filter: [^\n]*?) · 1 excluded$/m, "$1 · (.git hidden)");
+          }
           let condensedDiagnostic: string | undefined;
           let mdPreviews: Map<string, string> | undefined;
           let softLimitApplied = false;

@@ -1398,6 +1398,7 @@ function formatAuthoredHunkLabel(hunk: Hunk | undefined, fallbackOutcomes: Reado
     if (hunk.kind === "block_insert_before") return `INSERT BEFORE BLOCK AT ${hunk.anchor}`;
     if (hunk.kind === "block_insert_after") return `INSERT AFTER BLOCK AT ${hunk.anchor}`;
     if (hunk.kind === "symbol_replace") return `REPLACE SYMBOL ${hunk.symbol}`;
+    if (hunk.kind === "body_replace") return `REPLACE BODY ${hunk.symbol}`;
     if (hunk.kind === "symbol_delete") return `DELETE SYMBOL ${hunk.symbol}`;
     if (hunk.kind === "symbol_insert") return `INSERT ${hunk.position.toUpperCase()} SYMBOL ${hunk.symbol}`;
     if (hunk.kind === "match_replace") return "REPLACE MATCH";
@@ -2652,7 +2653,7 @@ async function resolveSectionHunks(
       continue;
     }
 
-    if (hunk.kind === "symbol_replace" || hunk.kind === "symbol_delete" || hunk.kind === "symbol_insert") {
+    if (hunk.kind === "symbol_replace" || hunk.kind === "body_replace" || hunk.kind === "symbol_delete" || hunk.kind === "symbol_insert") {
       if (!liveResolved) {
         liveResolved = true;
         const live = await resolveStructuralBlocks({ path: canonicalPath, text, timeoutMs: 2_000, signal }).catch(() => undefined);
@@ -2677,6 +2678,9 @@ async function resolveSectionHunks(
       const block = matched.block;
       if (hunk.kind === "symbol_replace") {
         resolved.push({ kind: "replace", start: block.start, end: block.end, body: [...hunk.body], line: hunk.line });
+      } else if (hunk.kind === "body_replace") {
+        const bodyReplacement = resolveSymbolBodyReplacement(sourceLines, block, hunk.body, canonicalPath, display, hunk.symbol);
+        resolved.push({ kind: "replace", start: bodyReplacement.start, end: bodyReplacement.end, body: bodyReplacement.lines, line: hunk.line });
       } else if (hunk.kind === "symbol_delete") {
         resolved.push({ kind: "delete", start: block.start, end: block.end, line: hunk.line });
       } else {
@@ -2691,6 +2695,8 @@ async function resolveSectionHunks(
       skipRepair.push(false);
       const operation = hunk.kind === "symbol_replace"
         ? "REPLACE SYMBOL"
+        : hunk.kind === "body_replace"
+          ? "REPLACE BODY"
         : hunk.kind === "symbol_delete"
           ? "DELETE SYMBOL"
           : hunk.position === "before"
@@ -3603,6 +3609,8 @@ function editLedger(item: PreparedSection, reserve: boolean, landed = true, oper
                   ? "INSERT AFTER BLOCK AT"
                   : hunk.kind === "symbol_replace"
                     ? "REPLACE SYMBOL"
+                    : hunk.kind === "body_replace"
+                      ? "REPLACE BODY"
                     : hunk.kind === "symbol_delete"
                       ? "DELETE SYMBOL"
                       : hunk.kind === "symbol_insert"
@@ -3796,4 +3804,174 @@ function projectMutationFiles(files: FileOutcome[], compare: boolean): MutationF
     }
     return result;
   });
+}
+
+function resolveSymbolBodyReplacement(
+  sourceLines: readonly string[],
+  block: SnapshotBlock,
+  replacementBody: readonly string[],
+  canonicalPath: string,
+  display: string,
+  symbolName: string,
+): { start: number; end: number; lines: string[] } {
+  const isPython = /\.pyi?$/i.test(canonicalPath);
+  const declLine = sourceLines[block.start - 1] ?? "";
+  const declIndent = /^(\s*)/.exec(declLine)?.[1] ?? "";
+
+  if (isPython) {
+    // Find the signature-terminating `:` at balanced paren/bracket/brace depth 0
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let sigEndLine = -1;
+    let colonCol = -1;
+    for (let ln = block.start; ln <= block.end; ln++) {
+      const row = sourceLines[ln - 1] ?? "";
+      const trimmed = row.trim();
+      if (ln === block.start && trimmed.startsWith("@")) continue;
+      if (sigEndLine < 0 && trimmed.startsWith("@") && paren === 0 && bracket === 0 && brace === 0) continue;
+      let quote: "'" | '"' | undefined;
+      let escaped = false;
+      for (let c = 0; c < row.length; c++) {
+        const ch = row[c]!;
+        if (quote) {
+          if (escaped) { escaped = false; continue; }
+          if (ch === "\\") { escaped = true; continue; }
+          if (ch === quote) quote = undefined;
+          continue;
+        }
+        if (ch === "#") break;
+        if (ch === "'" || ch === '"') { quote = ch; continue; }
+        if (ch === "(") paren++;
+        else if (ch === ")" && paren > 0) paren--;
+        else if (ch === "[") bracket++;
+        else if (ch === "]" && bracket > 0) bracket--;
+        else if (ch === "{") brace++;
+        else if (ch === "}" && brace > 0) brace--;
+        else if (ch === ":" && paren === 0 && bracket === 0 && brace === 0) {
+          sigEndLine = ln;
+          colonCol = c;
+          break;
+        }
+      }
+      if (sigEndLine > 0) break;
+    }
+    if (sigEndLine < 0) {
+      throw new Error(`Edit rejected: body_not_found; ${display} symbol ${JSON.stringify(symbolName)} (${block.start}..${block.end}) has no Python ':' body boundary. Use REPLACE SYMBOL ${symbolName}: instead.`);
+    }
+    const sigLineText = sourceLines[sigEndLine - 1] ?? "";
+    const afterColon = sigLineText.slice(colonCol + 1).trim();
+    const defIndent = /^(\s*)/.exec(sigLineText)?.[1] ?? declIndent;
+    const nonEmptyBody = replacementBody.filter(l => l.trim().length > 0);
+    const minBodyIndent = nonEmptyBody.reduce((min, l) => {
+      const ind = /^(\s*)/.exec(l)?.[1]?.length ?? 0;
+      return Math.min(min, ind);
+    }, Number.POSITIVE_INFINITY);
+    const needsIndent = nonEmptyBody.length > 0 && minBodyIndent <= defIndent.length;
+    const formattedBody = replacementBody.map(l => {
+      if (l.trim().length === 0) return "";
+      return needsIndent ? `${defIndent}    ${l.slice(Math.min(minBodyIndent, l.length))}` : l;
+    });
+    if (sigEndLine === block.end && afterColon.length > 0) {
+      // Single-line `def f(): return 1` -> expand signature line + body
+      return {
+        start: sigEndLine,
+        end: block.end,
+        lines: [sigLineText.slice(0, colonCol + 1), ...formattedBody],
+      };
+    }
+    if (sigEndLine >= block.end) {
+      return {
+        start: sigEndLine,
+        end: block.end,
+        lines: [sigLineText, ...formattedBody],
+      };
+    }
+    return {
+      start: sigEndLine + 1,
+      end: block.end,
+      lines: formattedBody,
+    };
+  }
+
+  // Brace-delimited languages: find the exact `{` that pairs with the final closing `}` at `block.end`.
+  // This cleanly handles decorators, default object params, and inline TS return types `(): { a: number } {`!
+  const braceStack: Array<{ line: number; col: number }> = [];
+  let matchedOpen: { line: number; col: number } | undefined;
+  let matchedClose: { line: number; col: number } | undefined;
+  let inBlockComment = false;
+  let quote: "'" | '"' | "`" | undefined;
+  let escaped = false;
+  for (let ln = block.start; ln <= block.end; ln++) {
+    const row = sourceLines[ln - 1] ?? "";
+    for (let c = 0; c < row.length; c++) {
+      const ch = row[c]!;
+      const next = row[c + 1];
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") { inBlockComment = false; c++; }
+        continue;
+      }
+      if (quote) {
+        if (escaped) { escaped = false; continue; }
+        if (ch === "\\") { escaped = true; continue; }
+        if (ch === quote) quote = undefined;
+        continue;
+      }
+      if (ch === "/" && next === "/") break;
+      if (ch === "/" && next === "*") { inBlockComment = true; c++; continue; }
+      if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+      if (ch === "{") {
+        braceStack.push({ line: ln, col: c });
+      } else if (ch === "}" && braceStack.length > 0) {
+        const opener = braceStack.pop()!;
+        if (braceStack.length === 0) {
+          matchedOpen = opener;
+          matchedClose = { line: ln, col: c };
+        }
+      }
+    }
+    if (quote !== "`") { quote = undefined; escaped = false; }
+  }
+  if (!matchedOpen || !matchedClose) {
+    throw new Error(`Edit rejected: body_not_found; ${display} symbol ${JSON.stringify(symbolName)} (${block.start}..${block.end}) has no brace-delimited body. Use REPLACE SYMBOL ${symbolName}: instead.`);
+  }
+
+  const openLineText = sourceLines[matchedOpen.line - 1] ?? "";
+  const closeLineText = sourceLines[matchedClose.line - 1] ?? "";
+  const sigPrefix = openLineText.slice(0, matchedOpen.col);
+  const closeSuffix = closeLineText.slice(matchedClose.col + 1);
+  const closeIndent = /^(\s*)/.exec(closeLineText)?.[1] ?? declIndent;
+
+  const trimmedNonEmpty = replacementBody.map(l => l.trim()).filter(Boolean);
+  const callerWrappedInBraces = trimmedNonEmpty.length > 0
+    && trimmedNonEmpty[0]!.startsWith("{")
+    && trimmedNonEmpty[trimmedNonEmpty.length - 1]!.endsWith("}");
+
+  if (callerWrappedInBraces) {
+    const firstNonEmptyIdx = replacementBody.findIndex(l => l.trim().length > 0);
+    let lastNonEmptyIdx = replacementBody.length - 1;
+    while (lastNonEmptyIdx > firstNonEmptyIdx && replacementBody[lastNonEmptyIdx]!.trim().length === 0) lastNonEmptyIdx--;
+    const slice = replacementBody.slice(firstNonEmptyIdx, lastNonEmptyIdx + 1);
+    if (slice.length === 1) {
+      const joined = `${sigPrefix.trimEnd()} ${slice[0]!.trim()}${closeSuffix}`;
+      return { start: matchedOpen.line, end: matchedClose.line, lines: [joined] };
+    }
+    const firstMerged = `${sigPrefix.trimEnd()} ${slice[0]!.trimStart()}`;
+    const lastLineRaw = slice[slice.length - 1]!;
+    const lastLine = lastLineRaw.trim() === "}" ? `${closeIndent}}${closeSuffix}` : `${lastLineRaw}${closeSuffix}`;
+    return {
+      start: matchedOpen.line,
+      end: matchedClose.line,
+      lines: [firstMerged, ...slice.slice(1, -1), lastLine],
+    };
+  }
+
+  // Caller provided inner body lines without outer `{` / `}` -> preserve `{` on open line and `}` on close line
+  const preservedOpenLine = `${sigPrefix}{`;
+  const preservedCloseLine = `${closeIndent}}${closeSuffix}`;
+  return {
+    start: matchedOpen.line,
+    end: matchedClose.line,
+    lines: [preservedOpenLine, ...replacementBody, preservedCloseLine],
+  };
 }

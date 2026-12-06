@@ -77,6 +77,7 @@ export interface FrozenProjectMapSnapshot {
   profileName?: string;
   guardrails: string[];
   runtimeSummary?: string;
+  smallRepoFiles?: string[];
 }
 
 export interface BuildProjectMapOptions {
@@ -430,6 +431,34 @@ function discoverTopHubs(root: string, deadline: number): {
   return { codeFileCount: codeFiles.length, hubs, languages };
 }
 
+function listSmallRepoFilesFast(root: string, deadline: number, maxFiles = 15): string[] | undefined {
+  const files: string[] = [];
+  const stack: Array<{ abs: string; rel: string }> = [{ abs: root, rel: "" }];
+  while (stack.length > 0) {
+    if (Date.now() > deadline) return undefined;
+    const cur = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(cur.abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.name === ".git" || SKIP_DIRS.has(ent.name)) continue;
+      const rel = cur.rel ? `${cur.rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        stack.push({ abs: join(cur.abs, ent.name), rel });
+      } else if (ent.isFile()) {
+        files.push(rel);
+        if (files.length > maxFiles) return undefined;
+      }
+    }
+  }
+  if (files.length === 0) return undefined;
+  files.sort((a, b) => a.localeCompare(b));
+  return files;
+}
+
 function formatBoundedProjectMap(input: {
   rootName: string;
   workspaces: string[];
@@ -441,6 +470,7 @@ function formatBoundedProjectMap(input: {
   profileName?: string;
   guardrails: string[];
   runtimeSummary?: string;
+  smallRepoFiles?: string[];
   maxTokens: number;
 }): { text: string; tokenCount: number } {
   let workspaces = [...input.workspaces];
@@ -457,6 +487,9 @@ function formatBoundedProjectMap(input: {
     ];
     if (input.runtimeSummary) {
       lines.push(`- Runtime: ${input.runtimeSummary}`);
+    }
+    if (input.smallRepoFiles && input.smallRepoFiles.length > 0) {
+      lines.push(`- Files (${input.smallRepoFiles.length}): ${input.smallRepoFiles.join(", ")}`);
     }
     if (languages.length > 0) {
       lines.push(`- Languages: ${languages.map(l => `${l.name}: ${l.count}`).join(", ")}`);
@@ -522,6 +555,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
   const { docs: governingDocs, adrDirs } = discoverGoverningDocs(root, deadline);
   const projectLenses = listProjectLenses(root, cwd, homeDir, deadline);
   const { codeFileCount, hubs, languages } = discoverTopHubs(root, deadline);
+  const smallRepoFiles = listSmallRepoFilesFast(root, deadline, 15);
   const guardrails = profile.source === "user" ? profile.guardrails : [];
 
   // Skip empty/stub non-project directories with no real structure, docs, code, lenses, or guardrails.
@@ -532,6 +566,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     && projectLenses.length === 0
     && guardrails.length === 0
     && codeFileCount === 0
+    && (!smallRepoFiles || smallRepoFiles.length === 0)
   ) {
     return undefined;
   }
@@ -571,6 +606,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     profileName: profile.source === "user" ? profile.name : undefined,
     guardrails,
     runtimeSummary,
+    smallRepoFiles,
     maxTokens,
   });
 
@@ -590,6 +626,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     profileName: profile.source === "user" ? profile.name : undefined,
     guardrails,
     ...(runtimeSummary ? { runtimeSummary } : {}),
+    ...(smallRepoFiles ? { smallRepoFiles } : {}),
   };
 }
 

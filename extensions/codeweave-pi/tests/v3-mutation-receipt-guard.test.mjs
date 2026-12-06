@@ -636,7 +636,7 @@ test('cancellation and empty creation keep path effects distinct from preparatio
   assert.equal((await stat(join(cwd, 'empty.txt'))).size, 0);
 });
 
-test('receipt truthfulness: clean syntax is silent and a large write keeps a fitting preview', async () => {
+test('receipt truthfulness: clean syntax is silent and a large write returns a compact receipt without echoing full body', async () => {
   const cwd = await dir();
   const syntaxResolver = async () => ({ diagnostics: [] });
   const written = await executeWrite({ cwd, path: 'clean.ts', content: 'const a = 1;\n', syntaxResolver });
@@ -645,7 +645,8 @@ test('receipt truthfulness: clean syntax is silent and a large write keeps a fit
   assert.doesNotMatch(edited.text, /Syntax/i);
   assert.doesNotMatch(edited.text, /LSP|Clean:/);
   const large = await executeWrite({ cwd, path: 'large.txt', content: `${Array.from({ length: 6000 }, (_, i) => `row ${i}`).join('\n')}\n` });
-  assert.match(large.text, /\n1:row 0\n/);
+  assert.match(large.text, /\[large\.txt#[0-9A-F]{8}\] · 6000 lines · \d+ bytes · written/);
+  assert.doesNotMatch(large.text, /\n1:row 0\n/);
 });
 
 test('receipt truthfulness: bounds and unknown hash failures are stated once, without claiming landed work', async () => {
