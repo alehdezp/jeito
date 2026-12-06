@@ -1798,6 +1798,61 @@ export function registerReadTool(
         return p;
       });
       request.paths = normalizedBatchPaths;
+      const isBatchFrameUri = (rawEntry: string): boolean => {
+        if (!looksLikeFrameUri(rawEntry)) return false;
+        const localCheck = resolve(effectiveCwd, expandTilde(rawEntry.split(/(?:::|\?\/)/, 1)[0] ?? rawEntry));
+        return !existsSync(localCheck);
+      };
+      const resolveFrameBatchItem = (idx: number, rawEntry: string, grepPattern?: string) => {
+        const frameRes = resolveFrameRead({
+          rawPath: rawEntry,
+          cwd: effectiveCwd,
+          sessionId: seenSessionId,
+          grep: grepPattern,
+          context: request.context,
+        });
+        if (!frameRes || frameRes.kind === "not_found" || frameRes.kind === "error") {
+          const msg = frameRes?.text ?? `Frame not found: ${rawEntry}`;
+          return {
+            ok: false as const,
+            complete: false,
+            text: msg,
+            file: {
+              requestIndexes: [idx],
+              selectors: [rawEntry],
+              retrySelector: rawEntry,
+              status: (frameRes?.refused ? "refused" : "error") as "error",
+              mergedRequestCount: 1,
+              path: frameRes?.displayPath ?? rawEntry,
+              frame: true,
+              readOnly: true,
+              reason: msg,
+              error: msg,
+            },
+          };
+        }
+        const finalText = request.redactSecrets ? redactText(frameRes.text) : frameRes.text;
+        return {
+          ok: true as const,
+          complete: frameRes.complete ?? true,
+          text: finalText,
+          file: {
+            requestIndexes: [idx],
+            selectors: [rawEntry],
+            retrySelector: rawEntry,
+            status: "shown_no_authority" as const,
+            mergedRequestCount: 1,
+            path: frameRes.displayPath,
+            frame: true,
+            readOnly: true,
+            lineCount: frameRes.lineCount,
+            complete: frameRes.complete ?? true,
+            summarized: frameRes.summarized ?? false,
+            text: finalText,
+            rawText: frameRes.rawText,
+          },
+        };
+      };
       const hasBatchGrep = request.grep !== undefined || request.paths!.some(p => parseInlineReadGrepShorthand(p).grep !== undefined);
       if (hasBatchGrep) {
         const batchFiles: any[] = [];
@@ -1807,6 +1862,19 @@ export function registerReadTool(
         let allComplete = true;
         for (let idx = 0; idx < request.paths!.length; idx++) {
           const rawEntry = request.paths![idx]!;
+          if (isBatchFrameUri(rawEntry)) {
+            const item = resolveFrameBatchItem(idx, rawEntry, request.grep);
+            if (item.ok) {
+              shownCount++;
+              if (item.complete === false) allComplete = false;
+            } else {
+              errorCount++;
+              allComplete = false;
+            }
+            batchTexts.push(item.text);
+            batchFiles.push(item.file);
+            continue;
+          }
           const inlineEntry = parseInlineReadGrepShorthand(rawEntry);
           const entryGrep = inlineEntry.grep ?? request.grep;
           if (!entryGrep) {
@@ -1914,35 +1982,90 @@ export function registerReadTool(
         return finalReply;
       }
 
-      const resolvedBatchPaths = await Promise.all(
-        request.paths!.map(async rawEntry => {
+      const frameEntries: Array<{ idx: number; rawEntry: string }> = [];
+      const diskEntries: Array<{ idx: number; rawEntry: string }> = [];
+      for (let idx = 0; idx < request.paths!.length; idx++) {
+        const rawEntry = request.paths![idx]!;
+        if (isBatchFrameUri(rawEntry)) frameEntries.push({ idx, rawEntry });
+        else diskEntries.push({ idx, rawEntry });
+      }
+
+      const resolvedDiskPaths = await Promise.all(
+        diskEntries.map(async ({ idx, rawEntry }) => {
           const parsed = splitPathSelector(rawEntry);
           const filePart = parsed.filePath;
-          if (!filePart || isAbsolute(filePart) || filePart.startsWith("~")) return { input: rawEntry };
+          if (!filePart || isAbsolute(filePart) || filePart.startsWith("~")) return { idx, input: rawEntry };
           const abs = resolve(effectiveCwd, filePart);
-          if (existsSync(abs)) return { input: rawEntry };
+          if (existsSync(abs)) return { idx, input: rawEntry };
           const rec = await recoverMissingReadPathWithRepoFuzzy(effectiveCwd, rawEntry, signal);
-          if (rec.kind === "subproject") return { input: rec.fullRequestPath, fuzzyResolved: rec.relPath };
-          if (rec.kind === "suggested") return { input: rawEntry, suggested: rec.candidates };
-          if (rec.kind === "ambiguous_subproject") return { input: rawEntry, suggested: rec.candidates };
-          return { input: rawEntry };
+          if (rec.kind === "subproject") return { idx, input: rec.fullRequestPath, fuzzyResolved: rec.relPath };
+          if (rec.kind === "suggested") return { idx, input: rawEntry, suggested: rec.candidates };
+          if (rec.kind === "ambiguous_subproject") return { idx, input: rawEntry, suggested: rec.candidates };
+          return { idx, input: rawEntry };
         }),
       );
-      const result = await renderReadBatch({ cwd: effectiveCwd, paths: resolvedBatchPaths.map(r => r.input), signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets });
+      const diskResult = resolvedDiskPaths.length > 0
+        ? await renderReadBatch({ cwd: effectiveCwd, paths: resolvedDiskPaths.map(r => r.input), signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets })
+        : { text: "", files: [] as Awaited<ReturnType<typeof renderReadBatch>>["files"], counts: { requested: 0, groups: 0, shown: 0, errors: 0, omitted: 0 }, complete: true };
       const batchHints: string[] = [];
-      for (let i = 0; i < resolvedBatchPaths.length; i++) {
-        const info = resolvedBatchPaths[i]!;
+      for (let i = 0; i < resolvedDiskPaths.length; i++) {
+        const info = resolvedDiskPaths[i]!;
         if (info.fuzzyResolved) {
           batchHints.push(`[FUZZY-RESOLVED: ${info.fuzzyResolved}]`);
         } else if (info.suggested?.length) {
           const missing = splitPathSelector(info.input).filePath;
           batchHints.push(`Closest repo match(es) for ${missing}: ${info.suggested.join(", ")}`);
-          for (const f of result.files) {
+          for (const f of diskResult.files) {
             if (f.status === "error" && (f.path === missing || f.selectors.some(s => s.startsWith(missing)))) {
               f.error = `${f.error ?? "File not found"} Closest repo match(es): ${info.suggested.join(", ")}.`;
             }
           }
         }
+      }
+
+      let result = diskResult;
+      if (frameEntries.length > 0) {
+        const remappedDiskFiles = diskResult.files.map((f: any) => ({
+          ...f,
+          requestIndexes: Array.isArray(f.requestIndexes)
+            ? f.requestIndexes.map((di: number) => resolvedDiskPaths[di]?.idx ?? di)
+            : f.requestIndexes,
+        }));
+        let frameShown = 0;
+        let frameErrors = 0;
+        let frameComplete = true;
+        const frameFiles: any[] = [];
+        for (const fe of frameEntries) {
+          const resolved = resolveFrameBatchItem(fe.idx, fe.rawEntry);
+          if (resolved.ok) {
+            frameShown++;
+            if (resolved.complete === false) frameComplete = false;
+          } else {
+            frameErrors++;
+            frameComplete = false;
+          }
+          frameFiles.push(resolved.file);
+        }
+        const mergedFiles = [...remappedDiskFiles, ...frameFiles].sort((a, b) => {
+          const ai = Array.isArray(a.requestIndexes) && a.requestIndexes.length > 0 ? Math.min(...a.requestIndexes) : 0;
+          const bi = Array.isArray(b.requestIndexes) && b.requestIndexes.length > 0 ? Math.min(...b.requestIndexes) : 0;
+          return ai - bi;
+        });
+        const mergedTexts = mergedFiles
+          .map((f: any) => (typeof f.text === "string" && f.text ? f.text : (f.reason ? `[${f.path ?? f.retrySelector}]\n${f.reason}` : "")))
+          .filter(Boolean);
+        result = {
+          text: mergedTexts.join("\n\n"),
+          files: mergedFiles,
+          counts: {
+            requested: request.paths!.length,
+            groups: mergedFiles.length,
+            shown: diskResult.counts.shown + frameShown,
+            errors: diskResult.counts.errors + frameErrors,
+            omitted: diskResult.counts.omitted,
+          },
+          complete: diskResult.complete && frameComplete && frameErrors === 0,
+        };
       }
       let batchText = batchHints.length > 0 ? `${batchHints.join("\n")}\n${result.text}` : result.text;
       // Opus M1: Cross-file shared-state header on batch `read({ paths })` with >=3 workspace code files

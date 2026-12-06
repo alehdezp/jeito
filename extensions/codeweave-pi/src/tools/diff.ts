@@ -236,6 +236,7 @@ export function registerDiffTool(
         const labDiff = getLabDiff({
           baseCwd: activeDiffLab.baseCwd,
           sessionId: resolveLabSessionId(ctx),
+          branch: activeDiffLab.branch,
           ...(scope ? { paths: [scope] } : {}),
         });
         const changedPaths = labDiff.files.map((f) => f.path);

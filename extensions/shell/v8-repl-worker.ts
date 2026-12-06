@@ -3007,7 +3007,6 @@ export class V8ReplEngine {
       "toJSON",
       "valueOf",
       "toString",
-      "inspect",
       "constructor",
       "prototype",
       "__esModule",
