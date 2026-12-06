@@ -117,6 +117,8 @@ export interface V8ReplClientOptions {
   cwd?: string;
   sessionDir?: string;
   benchDir?: string;
+  framesDbPath?: string;
+  parentFramesDbPath?: string;
   readOnly?: boolean;
   allowShell?: boolean;
   /** Additional directories allowed for `--allow-fs-read` when `readOnly: true`. */
@@ -148,6 +150,8 @@ export class V8ReplClient {
   private readonly cwd: string;
   private readonly sessionDir?: string;
   private readonly benchDir?: string;
+  private readonly framesDbPath?: string;
+  private readonly parentFramesDbPath?: string;
   private readonly readOnly: boolean;
   private readonly allowShell: boolean;
   private readonly allowedReadRoots: string[];
@@ -171,6 +175,8 @@ export class V8ReplClient {
     this.cwd = opts.cwd ? resolve(opts.cwd) : process.cwd();
     this.sessionDir = opts.sessionDir ? resolve(opts.sessionDir) : undefined;
     this.benchDir = opts.benchDir ? resolve(opts.benchDir) : (this.sessionDir ? join(this.sessionDir, "bench") : undefined);
+    this.framesDbPath = opts.framesDbPath ? resolve(opts.framesDbPath) : undefined;
+    this.parentFramesDbPath = opts.parentFramesDbPath ? resolve(opts.parentFramesDbPath) : undefined;
     this.readOnly = Boolean(opts.readOnly);
     this.allowShell = opts.allowShell !== undefined ? Boolean(opts.allowShell) && !this.readOnly : !this.readOnly;
     this.allowedReadRoots = opts.allowedReadRoots ?? [];
@@ -210,6 +216,8 @@ export class V8ReplClient {
         WORKER_DIR,
         this.cwd,
         ...(this.sessionDir ? [this.sessionDir] : []),
+        ...(this.framesDbPath ? [dirname(this.framesDbPath)] : []),
+        ...(this.parentFramesDbPath ? [dirname(this.parentFramesDbPath)] : []),
         ...this.allowedReadRoots,
         ...discoverNodeModulesRoots([WORKER_DIR, this.cwd]),
       ];
@@ -244,6 +252,8 @@ export class V8ReplClient {
         JEITO_REPL_CWD: this.cwd,
         JEITO_REPL_SESSION_DIR: this.sessionDir,
         JEITO_REPL_BENCH_DIR: this.benchDir,
+        ...(this.framesDbPath ? { JEITO_REPL_FRAMES_DB: this.framesDbPath } : {}),
+        ...(this.parentFramesDbPath ? { JEITO_REPL_PARENT_FRAMES_DB: this.parentFramesDbPath } : {}),
         JEITO_REPL_READONLY: this.readOnly ? "1" : "0",
         JEITO_REPL_ALLOW_SHELL: this.allowShell ? "1" : "0",
         JEITO_REPL_SOFT_MEM_MB: String(this.softMemoryLimitMB),

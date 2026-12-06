@@ -642,6 +642,26 @@ export const ORGAN_CONTRACTS = {
   "lab.promote": { mutates: true, normalize: normalizeLabPathsOrOpts },
   "lab.sync": { mutates: false, normalize: normalizeLabBranchOrOpts },
   "lab.reset": { mutates: false, normalize: normalizeLabBranchOrOpts },
+  "lab.compare": {
+    mutates: false,
+    normalize: ([a0, a1]) => {
+      const obj1 = asObj(a1) ?? {};
+      if (Array.isArray(a0)) return { payload: { branches: a0, ...obj1 } };
+      const obj0 = asObj(a0);
+      if (obj0 && !("branches" in obj0) && !("patches" in obj0) && !("test" in obj0) && !("lsp" in obj0) && !("bench" in obj0)) {
+        return { payload: { patches: obj0, ...obj1 } };
+      }
+      return { payload: { ...(obj0 ?? {}), ...obj1 } };
+    },
+  },
+  "lab.bisect": {
+    mutates: false,
+    normalize: ([a0, a1]) => ({
+      payload: typeof a0 === "string"
+        ? { check: a0, ...(asObj(a1) ?? {}) }
+        : { ...(asObj(a0) ?? {}), ...(asObj(a1) ?? {}) },
+    }),
+  },
 
   // 13. refactor.*
   "refactor.rename": { bridgeOp: "refactor.renameSymbol", mutates: true, normalize: normalizeRefactorRename },
@@ -650,7 +670,20 @@ export const ORGAN_CONTRACTS = {
   "refactor.extract": { mutates: true, positional: ["from", "to"] },
 
   // 14. ego.*
-  "ego.run": { mutates: false, forwardImage: true, positional: ["code"] },
+  "ego.run": {
+    mutates: false,
+    forwardImage: true,
+    serializeFns: true,
+    normalize: ([a0, a1]) => {
+      if (typeof a0 === "function") {
+        return { payload: { code: Function.prototype.toString.call(a0), isFn: true, ...(asObj(a1) ?? {}) } };
+      }
+      if (typeof a0 === "string") {
+        return { payload: { code: a0, ...(asObj(a1) ?? {}) } };
+      }
+      return { payload: asObj(a0) ?? {} };
+    },
+  },
   "ego.xray": { mutates: false, forwardImage: true, positional: [] },
   "ego.captureStrip": { mutates: false, forwardImage: true, positional: [] },
   "ego.visualDiff": { mutates: false, forwardImage: true, positional: [] },
@@ -676,6 +709,7 @@ export const ORGAN_CONTRACTS = {
   "ego.reset": { mutates: false, positional: [] },
   "ego.available": { mutates: false, positional: [] },
   "ego.tab": { mutates: false, clientHook: "ego.tab" },
+  "ego.space": { mutates: false, clientHook: "ego.space" },
 
   // 15. visual.*
   "visual.compare": { mutates: false, forwardImage: true, positional: [] },
@@ -717,6 +751,8 @@ export const INTERNAL_BRIDGE_CONTRACTS: Record<string, OrganOpContract> = {
   "ego.tabAudit": { mutates: false, forwardImage: true, positional: ["tab"] },
   "ego.tabEval": { mutates: false, forwardImage: true, positional: ["tab", "code"] },
   "ego.tabClickText": { mutates: false, forwardImage: true, positional: ["tab", "text"] },
+  "ego.tabFillReact": { mutates: false, forwardImage: true, positional: ["tab", "selector", "value"] },
+  "patch.lsp": { mutates: false, positional: [] },
   "probe.runSaved": { mutates: false, positional: [] },
   "world.baseline": { mutates: false, positional: ["command"] },
   "tx.begin": { mutates: true, positional: [] },
@@ -892,7 +928,9 @@ export function buildLabClientJsSnippet(): string {
     `async diff(a,b){return await _rt("lab.diff",_lP(a,b));},` +
     `async promote(a,b){return await _rt("lab.promote",_lP(a,b));},` +
     `async sync(a,b){return await _rt("lab.sync",_lB(a,b));},` +
-    `async reset(a,b){return await _rt("lab.reset",_lB(a,b));}` +
+    `async reset(a,b){return await _rt("lab.reset",_lB(a,b));},` +
+    `async compare(a,b){const o=b&&typeof b==="object"?b:{};const p=Array.isArray(a)?{branches:a,...o}:(a&&typeof a==="object"?{...a,...o}:o);return await _rt("lab.compare",p);},` +
+    `async bisect(a,b){const o=b&&typeof b==="object"?b:{};const p=typeof a==="string"?{check:a,...o}:(a&&typeof a==="object"?{...a,...o}:o);return await _rt("lab.bisect",p);}` +
     `};}`
   );
 }

@@ -4,13 +4,14 @@
 // `FrameStore 50x`, and Pi tools) with >32 KB console.log + return spill into FrameStore.
 import { stripTypeScriptTypes } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { type EvidenceStore, formatEvidenceSize } from "./codemode-evidence.ts";
 import type { CodemodeLibStore } from "./codemode-lib.ts";
 import { computeCellHash } from "./codemode-patch.ts";
 import { checkBridgeOpCapability, restoreStructuredToolPayload } from "./codemode-node-bridge.ts";
 import { evaluateProbe, normalizeProbeCallArgs } from "./codemode-resilient-loader.ts";
 import { executeHostS1Op } from "./codemode-s1-fallback.ts";
+import { findAllActiveLabsForSession, resolveLabSessionId } from "./lab-workspace.ts";
 import { normalizeOrganOpArgs } from "./organ-contracts.ts";
 import { redactSecretsText } from "./secret-redactor.ts";
 import {
@@ -737,6 +738,7 @@ export function buildLiveSessionSnapshot(
           turn: meta.turn ?? 0,
           text: redactSecretsText(textSnippet),
           ...(backingFile ? { file: backingFile } : {}),
+          ...(typeof meta.structuredBlobPath === "string" && meta.structuredBlobPath ? { structuredBlobPath: meta.structuredBlobPath } : {}),
           isError: Boolean(meta.isError),
           createdAt: meta.createdAt,
         };
@@ -746,9 +748,31 @@ export function buildLiveSessionSnapshot(
     } catch {}
   }
 
+  const framesDbPath = evidenceStore?.dbPath;
+  let parentFramesDbPath: string | undefined;
+  if (evidenceStore) {
+    try {
+      const parentId = evidenceStore.getParentSessionId();
+      if (parentId) {
+        const candidate = join(evidenceStore.stateHome, "frames", parentId, "frames.sqlite");
+        if (existsSync(candidate)) parentFramesDbPath = candidate;
+      }
+    } catch {}
+  }
+  const labRoots: Record<string, string> = {};
+  try {
+    const activeLabs = findAllActiveLabsForSession(ctx?.cwd, resolveLabSessionId(ctx));
+    for (const l of activeLabs) {
+      if (l.branch && l.labRoot) labRoots[l.branch] = l.labRoot;
+    }
+  } catch {}
+
   return {
     sessionId,
     sessionDir,
+    ...(framesDbPath ? { framesDbPath } : {}),
+    ...(parentFramesDbPath ? { parentFramesDbPath } : {}),
+    ...(Object.keys(labRoots).length > 0 ? { labRoots } : {}),
     prompts,
     turns,
     runs,

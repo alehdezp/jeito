@@ -937,9 +937,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     let client = activeV8Repls.get(key);
     if (!client) {
       const sharedStore = getSharedCodemodeStore(session, ctx);
+      const fsStore = frameStoreFor(ctx);
       client = new V8ReplClient({
         cwd: resolvedCwd,
         sessionDir: sharedStore.dir,
+        framesDbPath: fsStore?.dbPath,
         ...(readOnly ? { readOnly: true, allowedReadRoots: replOpts?.allowedReadRoots ?? [resolvedCwd] } : {}),
       });
       activeV8Repls.set(key, client);

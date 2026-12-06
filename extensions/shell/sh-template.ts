@@ -645,6 +645,7 @@ export interface ShFn extends ShTaggedFn {
   raw: typeof shRaw;
   file: typeof shFile;
   quote: typeof posixQuote;
+  json: <T = unknown>(first: TemplateStringsArray | string, ...values: ShInterpolation[]) => Promise<T>;
 }
 
 function isTemplateStringsArray(arg: unknown): arg is TemplateStringsArray {
@@ -681,6 +682,15 @@ export function createSh(defaults: ShOptions = {}): ShFn {
   fn.raw = shRaw;
   fn.file = shFile;
   fn.quote = posixQuote;
+  fn.json = async <T = unknown>(first: TemplateStringsArray | string, ...values: ShInterpolation[]): Promise<T> => {
+    if (isTemplateStringsArray(first)) {
+      return await runTemplate(first, values, {}).json<T>();
+    }
+    if (typeof first === "string") {
+      return await runTemplate(["", ""] as unknown as TemplateStringsArray, [shRaw(first)], {}).json<T>();
+    }
+    throw new TypeError("sh.json expects a command string or tagged template `sh.json\\`...\\``");
+  };
   return fn;
 }
 
