@@ -523,6 +523,20 @@ export const ORGAN_CONTRACTS = {
       payload: typeof a0 === "string" ? { target: a0, factors: a1 ?? {}, ...(asObj(a2) ?? {}) } : (asObj(a0) ?? {}),
     }),
   },
+  "probe.fuzz": {
+    mutates: false,
+    serializeFns: true,
+    normalize: ([a0, a1, a2]) => {
+      if (typeof a0 === "string" || typeof a0 === "function") {
+        const target = typeof a0 === "function" ? fnOrString(a0) : a0;
+        if (a1 && typeof a1 === "object" && !Array.isArray(a1) && a2 === undefined) {
+          return { payload: { target, ...(a1 as OrganArgRecord) } };
+        }
+        return { payload: { target, ...(a1 !== undefined ? { arbitraries: a1 } : {}), ...(asObj(a2) ?? {}) } };
+      }
+      return { payload: asObj(a0) ?? {} };
+    },
+  },
   "probe.xray": { mutates: false, serializeFns: true, normalize: normalizeProbeXray },
   "probe.save": {
     mutates: false,
@@ -584,6 +598,14 @@ export const ORGAN_CONTRACTS = {
     normalize: ([a0, a1]) => ({
       payload: typeof a0 === "string" ? { target: a0, path: a0, ...(asObj(a1) ?? {}) } : (asObj(a0) ?? {}),
     }),
+  },
+  "verify.perturb": {
+    mutates: false,
+    normalize: ([a0, a1]) => {
+      if (typeof a0 === "string") return { payload: { files: [a0], ...(asObj(a1) ?? {}) } };
+      if (Array.isArray(a0)) return { payload: { files: a0, ...(asObj(a1) ?? {}) } };
+      return { payload: { ...(asObj(a0) ?? {}), ...(asObj(a1) ?? {}) } };
+    },
   },
 
   // 10. tx.*
@@ -753,6 +775,20 @@ export const INTERNAL_BRIDGE_CONTRACTS: Record<string, OrganOpContract> = {
   "ego.tabClickText": { mutates: false, forwardImage: true, positional: ["tab", "text"] },
   "ego.tabFillReact": { mutates: false, forwardImage: true, positional: ["tab", "selector", "value"] },
   "patch.lsp": { mutates: false, positional: [] },
+  "trace.run": {
+    mutates: false,
+    normalize: ([a0, a1]) => ({
+      payload: typeof a0 === "string" ? { run: a0, ...(asObj(a1) ?? {}) } : { ...(asObj(a0) ?? {}), ...(asObj(a1) ?? {}) },
+    }),
+  },
+  "trace.diff": {
+    mutates: false,
+    normalize: ([a0, a1, a2]) => {
+      const obj0 = asObj(a0);
+      if (obj0 && "base" in obj0 && "candidate" in obj0 && a1 === undefined) return { payload: obj0 };
+      return { payload: { base: a0, candidate: a1, ...(asObj(a2) ?? {}) } };
+    },
+  },
   "probe.runSaved": { mutates: false, positional: [] },
   "world.baseline": { mutates: false, positional: ["command"] },
   "tx.begin": { mutates: true, positional: [] },
@@ -1187,6 +1223,30 @@ _VerifyNs.testAudit = _verify_test_audit
 _VerifyNs.test_audit = _verify_test_audit
 _VerifyNs.failBeforeFix = _verify_fail_before_fix
 _VerifyNs.fail_before_fix = _verify_fail_before_fix
+
+def _verify_perturb(self, target_or_opts=None, **opts):
+    payload = dict(opts)
+    if isinstance(target_or_opts, dict):
+        payload.update(target_or_opts)
+    elif isinstance(target_or_opts, (list, tuple)):
+        payload["files"] = [str(p) for p in target_or_opts]
+    elif isinstance(target_or_opts, str):
+        payload["files"] = [target_or_opts]
+    return _rpc("bridge", "verify.perturb", payload)
+
+def _probe_fuzz(self, target_or_opts=None, arbitraries=None, **opts):
+    payload = dict(opts)
+    if isinstance(target_or_opts, dict) and arbitraries is None:
+        payload.update(target_or_opts)
+    else:
+        if target_or_opts is not None:
+            payload["target"] = str(target_or_opts)
+        if arbitraries is not None:
+            payload["arbitraries"] = arbitraries
+    return _rpc("bridge", "probe.fuzz", payload)
+
+_VerifyNs.perturb = _verify_perturb
+_ProbeNs.fuzz = _probe_fuzz
 
 fs = _FsNs()
 s1 = _S1Ns()

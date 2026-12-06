@@ -178,3 +178,55 @@ const updated = await fs.updateJson("data/tasks.json", (doc) => {
 // -> preserves formatting & untouched secrets; returns exact leaf `changes`
 return { pendingCount: pending.rows?.length ?? 0, visibleCount, changes: updated.changes };
 ```
+
+---
+
+## 7. Irreversible-Safe Authenticated Multi-Tab Browser + JSON / Email Ops Loop
+
+Never use screenshots as memory or text parsers, and never click submit/send/pay/delete without an explicit preview. Run the structured data loop:
+
+```ts
+// Step 1: Isolate accounts/apps into named spaces & tabs (zero ref bleed, native React setter via fillReact)
+const portal = ego.space("ops").tab("portal");
+const inbox  = ego.space("ops").tab("inbox");
+await all([
+  portal.goto("https://portal.example/orders"),
+  inbox.goto("https://mail.example/inbox"),
+]);
+
+// Step 2: Extract structured DOM tables as data (via typed closure ego.run or cached HTML sidecar .$().tables())
+const domExtraction = await ego.run(
+  async (page, task, d) => {
+    const rows = await page.evaluate((sel) => {
+      const trs = Array.from(document.querySelectorAll(`${sel} tbody tr`));
+      return trs.map((tr) => Array.from(tr.querySelectorAll("td")).map((td) => td.textContent?.trim() ?? ""));
+    }, d.tableSel);
+    return { spaceId: task.spaceId, count: rows.length, rows };
+  },
+  { data: { tableSel: "table#pending-orders" } },
+);
+
+// Step 3: Join extracted browser rows against local JSON/CSV export via .sql() to compute exact pending actions
+const localLedger = (await read("data/orders-export.jsonl")).sql(
+  "SELECT id, email, amount_cents, status FROM rows WHERE status = 'pending'",
+);
+```
+
+### Step 4 — Mandatory Dry-Run Preview Gate (Irreversible Actions)
+Before executing any **submit, email send, payment, approval, or destructive delete**:
+1. Emit a compact dry-run preview table naming every target ID, recipient/URL, payload delta, and whether the action is idempotent if retried.
+2. Confirm authorization when the action is external or irreversible (or execute immediately only when the user explicitly authorized the exact batch).
+
+### Step 5 — Execute With React-Safe Primitives & Re-Extract to Verify
+```ts
+// Controlled React inputs require native prototype setter + _valueTracker + bubbling input/change events:
+await portal.fillReact('input[name="trackingCode"]', "TRK-98412");
+await portal.clickText("Confirm Dispatch");
+
+// Always re-extract structured DOM state after acting — never assume a click succeeded!
+const postAudit = await portal.audit({ checkLayout: true });
+```
+
+**DOM-Shift Recovery Branch (Mid-Flow Layout / Rerender Change):**
+- If a selector disappears or an `@eN` ref goes stale mid-flow, **never replay actions blindly** (risk of double-submit or wrong-row mutation).
+- Re-snapshot (`portal.snapshot()`), re-locate the target by semantic label/meaning (`aria-label`, row ID, visible text), verify whether the prior action already landed on the server, and only then continue.

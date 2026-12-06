@@ -1,0 +1,1505 @@
+// Counterexample Shrinking (`fc` + `Decimal` + `probe.fuzz`) & Perturbed-World Oracles
+// (`verify.perturb`: Crash-Reopen Commutativity + Decimal-Midpoint Shadow Sweep + Changed-Line Mutants).
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type DecimalType from "decimal.js";
+import type * as FastCheckType from "fast-check";
+import type * as TsType from "typescript";
+import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
+import { computeLineDiffHunks } from "./v8-patch-object.ts";
+import { parseUnifiedDiffText, splitLogicalLines } from "./v8-tool-decorators.ts";
+
+const nodeRequire = createRequire(import.meta.url);
+
+// ============================================================================
+// 1. Lazy Shadowable `fc` (fast-check v4 + v3 Compat Shims) & `Decimal`
+// ============================================================================
+
+export type FastCheckWithCompat = typeof FastCheckType & {
+  unicodeString: (constraints?: Record<string, unknown>) => unknown;
+  fullUnicodeString: (constraints?: Record<string, unknown>) => unknown;
+  asciiString: (constraints?: Record<string, unknown>) => unknown;
+  hexaString: (constraints?: Record<string, unknown>) => unknown;
+  string16bits: (constraints?: Record<string, unknown>) => unknown;
+  char: () => unknown;
+  unicode: () => unknown;
+  ascii: () => unknown;
+  hexa: () => unknown;
+  char16bits: () => unknown;
+};
+
+let cachedFc: FastCheckWithCompat | undefined;
+export function getLazyFastCheck(): FastCheckWithCompat {
+  if (cachedFc) return cachedFc;
+  const raw = nodeRequire("fast-check") as typeof FastCheckType;
+  const fcObj: Record<string, unknown> = { ...raw };
+  const fcAny = fcObj as any;
+
+  // v3 -> v4 compatibility shims so pretraining habits from either v3 or v4 never throw TypeError
+  if (typeof fcAny.unicodeString !== "function") {
+    fcAny.unicodeString = (c?: Record<string, unknown>) =>
+      raw.string({ ...(c && typeof c === "object" ? c : {}), unit: "grapheme" });
+  }
+  if (typeof fcAny.fullUnicodeString !== "function") {
+    fcAny.fullUnicodeString = (c?: Record<string, unknown>) =>
+      raw.string({ ...(c && typeof c === "object" ? c : {}), unit: "grapheme" });
+  }
+  if (typeof fcAny.asciiString !== "function") {
+    fcAny.asciiString = (c?: Record<string, unknown>) =>
+      raw.string({ ...(c && typeof c === "object" ? c : {}), unit: "grapheme-ascii" });
+  }
+  if (typeof fcAny.hexaString !== "function") {
+    const hexChar = raw.constantFrom(..."0123456789abcdef");
+    fcAny.hexaString = (c?: Record<string, unknown>) =>
+      raw.string({ ...(c && typeof c === "object" ? c : {}), unit: hexChar });
+  }
+  if (typeof fcAny.string16bits !== "function") {
+    fcAny.string16bits = (c?: Record<string, unknown>) =>
+      raw.string({ ...(c && typeof c === "object" ? c : {}), unit: "binary-ascii" });
+  }
+  if (typeof fcAny.char !== "function") {
+    fcAny.char = () => raw.string({ minLength: 1, maxLength: 1 });
+  }
+  if (typeof fcAny.unicode !== "function") {
+    fcAny.unicode = () => raw.string({ minLength: 1, maxLength: 1, unit: "grapheme" });
+  }
+  if (typeof fcAny.ascii !== "function") {
+    fcAny.ascii = () => raw.integer({ min: 0, max: 127 }).map((n) => String.fromCharCode(n));
+  }
+  if (typeof fcAny.hexa !== "function") {
+    fcAny.hexa = () => raw.constantFrom(..."0123456789abcdef");
+  }
+  if (typeof fcAny.char16bits !== "function") {
+    fcAny.char16bits = () => raw.integer({ min: 0, max: 0xffff }).map((n) => String.fromCharCode(n));
+  }
+
+  cachedFc = fcObj as unknown as FastCheckWithCompat;
+  return cachedFc;
+}
+
+let cachedDecimal: typeof DecimalType | undefined;
+export function getLazyDecimal(): typeof DecimalType {
+  if (cachedDecimal) return cachedDecimal;
+  const mod = nodeRequire("decimal.js");
+  cachedDecimal = (mod?.Decimal ?? mod?.default ?? mod) as typeof DecimalType;
+  return cachedDecimal;
+}
+
+let cachedTs: typeof TsType | null | undefined;
+function getLazyTs(): typeof TsType | null {
+  if (cachedTs !== undefined) return cachedTs;
+  try {
+    cachedTs = nodeRequire("typescript") as typeof TsType;
+  } catch {
+    cachedTs = null;
+  }
+  return cachedTs;
+}
+
+// ============================================================================
+// 2. `probe.fuzz(targetOrFn, arbitraries?, opts?)`
+// ============================================================================
+
+export interface ProbeFuzzOptions {
+  numRuns?: number;
+  timeoutMs?: number;
+  seed?: number;
+  cwd?: string;
+  check?: ((output: unknown, ...inputs: unknown[]) => unknown) | string;
+  property?: ((...inputs: unknown[]) => unknown) | string;
+  arbitraries?: unknown;
+}
+
+export interface ProbeFuzzResult {
+  ok: boolean;
+  failed: boolean;
+  target: string;
+  numRuns: number;
+  numSkips: number;
+  numShrinks: number;
+  seed: number;
+  counterexample: unknown[] | null;
+  counterexamplePath: string | null;
+  error: string | null;
+  durationMs: number;
+}
+
+function isFastCheckArbitrary(val: unknown): boolean {
+  return Boolean(
+    val
+    && typeof val === "object"
+    && typeof (val as Record<string, unknown>).generate === "function"
+    && typeof (val as Record<string, unknown>).canShrinkWithoutContext === "function",
+  );
+}
+
+function parseParamNamesFromFn(fn: Function): string[] {
+  const src = Function.prototype.toString.call(fn);
+  const paren = /^[^(]*\(([^)]*)\)/.exec(src);
+  if (paren && paren[1] !== undefined) {
+    return paren[1]
+      .split(",")
+      .map((p) => p.replace(/=[\s\S]*$/, "").replace(/:[\s\S]*$/, "").replace(/^\.\.\./, "").trim())
+      .filter(Boolean);
+  }
+  const arrowSingle = /^(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/.exec(src);
+  return arrowSingle?.[1] ? [arrowSingle[1]] : [];
+}
+
+function inferDefaultArbitrariesForFn(fn: Function, fc: FastCheckWithCompat): unknown[] {
+  const names = parseParamNamesFromFn(fn);
+  if (names.length === 0) {
+    return [
+      fc.oneof(
+        fc.integer({ min: 0, max: 100_000 }).map((n) => n / 1000),
+        fc.integer({ min: -10_000, max: 10_000 }),
+        fc.double({ min: -1e5, max: 1e5, noNaN: true, noDefaultInfinity: true }),
+      ),
+    ];
+  }
+  return names.map((rawName) => {
+    const name = rawName.toLowerCase();
+    if (/^(?:str|text|name|id|key|slug|path|msg|message|code|currency|label|title|input|s)$/.test(name)) {
+      return fc.string({ maxLength: 32 });
+    }
+    if (/^(?:flag|ok|enabled|active|strict|is[a-z]+|has[a-z]+|b)$/.test(name)) {
+      return fc.boolean();
+    }
+    if (/^(?:arr|list|items|rows|values|xs|entries|records)$/.test(name)) {
+      return fc.array(fc.integer({ min: -1000, max: 1000 }), { maxLength: 12 });
+    }
+    if (/^(?:count|index|idx|len|length|limit|size|decimals|scale|precision|retries|page)$/.test(name)) {
+      return fc.integer({ min: 0, max: 100 });
+    }
+    // Numeric / money / general default: decimal-friendly 3dp grid + integers + doubles
+    return fc.oneof(
+      fc.integer({ min: -50_000, max: 50_000 }).map((n) => n / 1000),
+      fc.integer({ min: -10_000, max: 10_000 }),
+      fc.double({ min: -1e5, max: 1e5, noNaN: true, noDefaultInfinity: true }),
+    );
+  });
+}
+
+function resolveArbitrariesList(
+  rawArbitraries: unknown,
+  fn: Function,
+  fc: FastCheckWithCompat,
+): unknown[] {
+  if (rawArbitraries === undefined || rawArbitraries === null) {
+    return inferDefaultArbitrariesForFn(fn, fc);
+  }
+  if (typeof rawArbitraries === "function") {
+    const out = (rawArbitraries as (f: FastCheckWithCompat) => unknown)(fc);
+    return resolveArbitrariesList(out, fn, fc);
+  }
+  if (isFastCheckArbitrary(rawArbitraries)) {
+    return [rawArbitraries];
+  }
+  if (Array.isArray(rawArbitraries)) {
+    if (rawArbitraries.length === 0) return inferDefaultArbitrariesForFn(fn, fc);
+    return rawArbitraries.map((item) => {
+      if (isFastCheckArbitrary(item)) return item;
+      if (typeof item === "string") return parseStringArbitraryDescriptor(item, fc);
+      return fc.constant(item);
+    });
+  }
+  if (typeof rawArbitraries === "string") {
+    return [parseStringArbitraryDescriptor(rawArbitraries, fc)];
+  }
+  return inferDefaultArbitrariesForFn(fn, fc);
+}
+
+function parseStringArbitraryDescriptor(desc: string, fc: FastCheckWithCompat): unknown {
+  const s = desc.trim().toLowerCase();
+  if (s === "int" || s === "integer") return fc.integer();
+  if (s === "nat" || s === "uint") return fc.nat();
+  if (s === "float" || s === "double" || s === "number") return fc.double({ noNaN: true, noDefaultInfinity: true });
+  if (s === "decimal" || s === "money" || s === "amount") {
+    return fc.integer({ min: 0, max: 100_000 }).map((n) => n / 1000);
+  }
+  if (s === "string" || s === "str") return fc.string();
+  if (s === "unicode" || s === "unicodestring") return fc.unicodeString();
+  if (s === "ascii" || s === "asciistring") return fc.asciiString();
+  if (s === "hex" || s === "hexa" || s === "hexastring") return fc.hexaString();
+  if (s === "bool" || s === "boolean") return fc.boolean();
+  // Safe expression evaluation like "fc.integer({ min: 1, max: 100 })"
+  if (s.startsWith("fc.")) {
+    try {
+      const fn = new Function("fc", `return (${desc});`);
+      const arb = fn(fc);
+      if (isFastCheckArbitrary(arb)) return arb;
+    } catch {}
+  }
+  return fc.anything();
+}
+
+async function importTargetModuleSymbol(
+  targetSpec: string,
+  cwd: string,
+): Promise<{ fn: Function; label: string; absPath: string; symbol: string }> {
+  const clean = targetSpec.trim();
+  const dbl = clean.indexOf("::");
+  let relPath = "";
+  let symbol = "";
+  if (dbl > 0) {
+    relPath = clean.slice(0, dbl).trim();
+    symbol = clean.slice(dbl + 2).trim();
+  } else {
+    const colon = clean.lastIndexOf(":");
+    if (colon > 0) {
+      relPath = clean.slice(0, colon).trim();
+      symbol = clean.slice(colon + 1).trim();
+    }
+  }
+  if (!relPath || !symbol) {
+    throw new Error(`Invalid probe.fuzz target '${targetSpec}' (expected 'path/to/mod.ts::fnName' or a live JS function)`);
+  }
+  const absPath = isAbsolute(relPath) ? resolve(relPath) : resolve(cwd, relPath);
+  if (isSecretWorkspacePath(absPath)) {
+    throw new Error(`Refused secret workspace path in probe.fuzz: ${relPath}`);
+  }
+  if (!existsSync(absPath)) {
+    throw new Error(`probe.fuzz target file not found: ${relPath}`);
+  }
+  const url = `${pathToFileURL(absPath).href}?jeito_fuzz=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const mod = await import(url);
+  const fn = mod[symbol] ?? mod.default?.[symbol] ?? (symbol === "default" ? mod.default : undefined);
+  if (typeof fn !== "function") {
+    const available = Object.keys(mod).filter((k) => typeof mod[k] === "function").slice(0, 10);
+    throw new Error(`Export '${symbol}' not found as a function in ${relPath} (available: ${available.join(", ") || "none"})`);
+  }
+  return { fn, label: `${relPath}::${symbol}`, absPath, symbol };
+}
+
+function compileOptionalPredicate(
+  raw: unknown,
+  fc: FastCheckWithCompat,
+  Decimal: typeof DecimalType,
+): Function | undefined {
+  if (typeof raw === "function") return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const fn = new Function("fc", "Decimal", `return (${raw});`)(fc, Decimal);
+    if (typeof fn === "function") return fn;
+  }
+  return undefined;
+}
+
+export async function runProbeFuzz(
+  targetOrFn: unknown,
+  arbitrariesOrOpts?: unknown,
+  maybeOpts?: ProbeFuzzOptions,
+  ctx?: { cwd?: string },
+): Promise<ProbeFuzzResult> {
+  const startedAt = performance.now();
+  const fc = getLazyFastCheck();
+  const Decimal = getLazyDecimal();
+
+  let target: unknown = targetOrFn;
+  let rawArbitraries: unknown = arbitrariesOrOpts;
+  let opts: ProbeFuzzOptions = (maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {}) as ProbeFuzzOptions;
+
+  // Support options-object 1-arg call: `probe.fuzz({ target, arbitraries, check, numRuns, timeoutMs, seed })`
+  if (
+    targetOrFn
+    && typeof targetOrFn === "object"
+    && !Array.isArray(targetOrFn)
+    && !isFastCheckArbitrary(targetOrFn)
+    && ("target" in (targetOrFn as Record<string, unknown>) || "fn" in (targetOrFn as Record<string, unknown>))
+  ) {
+    const obj = targetOrFn as Record<string, unknown>;
+    target = obj.target ?? obj.fn;
+    rawArbitraries = obj.arbitraries ?? obj.arbs ?? arbitrariesOrOpts;
+    opts = { ...(obj as ProbeFuzzOptions), ...opts };
+  } else if (
+    arbitrariesOrOpts
+    && typeof arbitrariesOrOpts === "object"
+    && !Array.isArray(arbitrariesOrOpts)
+    && !isFastCheckArbitrary(arbitrariesOrOpts)
+    && maybeOpts === undefined
+  ) {
+    // 2-arg call: `probe.fuzz(fn, { numRuns: 200, seed: 42 })`
+    opts = arbitrariesOrOpts as ProbeFuzzOptions;
+    rawArbitraries = opts.arbitraries;
+  }
+
+  const cwd = opts.cwd || ctx?.cwd || process.cwd();
+  const numRuns = Math.max(1, Math.min(5000, Math.floor(Number(opts.numRuns ?? 200) || 200)));
+  const timeoutMs = Math.max(20, Math.min(15_000, Math.floor(Number(opts.timeoutMs ?? 500) || 500)));
+
+  let targetFn: Function;
+  let targetLabel = "(fn)";
+  let isModuleTarget = false;
+
+  if (typeof target === "function") {
+    targetFn = target;
+    targetLabel = target.name || "(anonymous)";
+  } else if (typeof target === "string") {
+    const trimmed = target.trim();
+    if (/^(?:async\s+)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/.test(trimmed)) {
+      const compiled = compileOptionalPredicate(trimmed, fc, Decimal);
+      if (!compiled) throw new Error("probe.fuzz() could not compile inline function expression");
+      targetFn = compiled;
+      targetLabel = "(inline)";
+    } else {
+      const resolved = await importTargetModuleSymbol(trimmed, cwd);
+      targetFn = resolved.fn;
+      targetLabel = resolved.label;
+      isModuleTarget = true;
+    }
+  } else {
+    throw new TypeError("probe.fuzz(targetOrFn, arbitraries?, opts?) expects a function or 'path/to/mod.ts::fnName'");
+  }
+
+  const checkFn = compileOptionalPredicate(opts.check ?? opts.property, fc, Decimal);
+  const arbs = resolveArbitrariesList(rawArbitraries, targetFn, fc);
+
+  const invokePredicate = (...inputs: unknown[]): unknown => {
+    if (checkFn && isModuleTarget) {
+      const out = targetFn(...inputs);
+      if (out && typeof (out as Promise<unknown>).then === "function") {
+        return (out as Promise<unknown>).then((resolved) => checkFn(resolved, ...inputs));
+      }
+      return checkFn(out, ...inputs);
+    }
+    if (checkFn && !isModuleTarget) {
+      const out = targetFn(...inputs);
+      if (out && typeof (out as Promise<unknown>).then === "function") {
+        return (out as Promise<unknown>).then((resolved) => checkFn(resolved, ...inputs));
+      }
+      return checkFn(out, ...inputs);
+    }
+    const res = targetFn(...inputs);
+    if (isModuleTarget) {
+      const validateOut = (v: unknown): boolean => {
+        if (typeof v === "number" && Number.isNaN(v)) {
+          throw new Error(`${targetLabel}(${inputs.map((x) => JSON.stringify(x)).join(", ")}) returned NaN`);
+        }
+        return true;
+      };
+      if (res && typeof (res as Promise<unknown>).then === "function") {
+        return (res as Promise<unknown>).then(validateOut);
+      }
+      return validateOut(res);
+    }
+    return res;
+  };
+
+  const isAsync =
+    targetFn.constructor?.name === "AsyncFunction"
+    || checkFn?.constructor?.name === "AsyncFunction";
+
+  const checkParams: Record<string, unknown> = {
+    numRuns,
+    interruptAfterTimeLimit: timeoutMs,
+    markInterruptAsFailure: false,
+    ...(typeof opts.seed === "number" && Number.isFinite(opts.seed) ? { seed: opts.seed } : {}),
+  };
+
+  let runDetails: any;
+  if (isAsync) {
+    const prop = (fc.asyncProperty as any)(...arbs, async (...inputs: unknown[]) => invokePredicate(...inputs));
+    runDetails = await (fc.check as any)(prop, checkParams);
+  } else {
+    const prop = (fc.property as any)(...arbs, (...inputs: unknown[]) => invokePredicate(...inputs));
+    runDetails = (fc.check as any)(prop, checkParams);
+  }
+
+  const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+  const errMsg = runDetails.errorInstance instanceof Error
+    ? runDetails.errorInstance.message
+    : (runDetails.error ? String(runDetails.error) : null);
+
+  return {
+    ok: !runDetails.failed,
+    failed: Boolean(runDetails.failed),
+    target: targetLabel,
+    numRuns: Number(runDetails.numRuns ?? 0),
+    numSkips: Number(runDetails.numSkips ?? 0),
+    numShrinks: Number(runDetails.numShrinks ?? 0),
+    seed: Number(runDetails.seed ?? 0),
+    counterexample: Array.isArray(runDetails.counterexample) ? runDetails.counterexample : null,
+    counterexamplePath: typeof runDetails.counterexamplePath === "string" ? runDetails.counterexamplePath : null,
+    error: errMsg,
+    durationMs,
+  };
+}
+
+// ============================================================================
+// 3. `verify.perturb(targetOrOptions?)` (`<400ms` Mechanical Blind-Spot Sweeper)
+// ============================================================================
+
+export type PerturbSweepName = "reopen" | "decimal" | "mutants";
+
+export interface VerifyPerturbOptions {
+  files?: string[];
+  patch?: Record<string, string | null>;
+  test?: string;
+  testCmd?: string;
+  cwd?: string;
+  sweeps?: PerturbSweepName[];
+  maxMutants?: number;
+  timeoutMs?: number;
+}
+
+export interface PerturbFinding {
+  sweep: PerturbSweepName;
+  severity: "error" | "warning";
+  file: string;
+  symbol?: string;
+  line?: number;
+  message: string;
+  witness: Record<string, unknown>;
+}
+
+export interface VerifyPerturbResult {
+  ok: boolean;
+  status: "clean" | "findings";
+  durationMs: number;
+  filesChecked: string[];
+  findings: PerturbFinding[];
+  sweeps: {
+    reopen: { checked: number; failures: number; findings: PerturbFinding[] };
+    decimal: { checked: number; failures: number; findings: PerturbFinding[] };
+    mutants: {
+      ran: boolean;
+      testCommand?: string;
+      total: number;
+      killed: number;
+      survived: number;
+      survivors: Array<{ file: string; line: number; original: string; mutated: string; operator: string }>;
+      skippedReason?: string;
+    };
+  };
+  summary: string;
+}
+
+const JS_TS_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?)$/i;
+const TEST_FILE_RE = /(?:\.(?:test|spec)\.[^.]+$|(?:^|\/)(?:__tests__|tests)\/)/i;
+const STORE_PARAM_RE = /(?:store|map|repo|repository|db|database|cache|ledger|state|storage|backend|client|journal|index)/i;
+const MUTATING_METHOD_RE = /^(?:process|settle|create|add|append|submit|record|apply|enqueue|next|generate|issue|allocate|write|save|put|run|execute|debit|credit|transfer|book|register|ingest|handle|insert|upsert|emit|post|push|open|start)/i;
+
+function discoverGitModifiedJsTsFiles(cwd: string): string[] {
+  const found = new Set<string>();
+  try {
+    const out = execFileSync("git", ["status", "--porcelain", "-uall"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    for (const line of out.split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      const status = line.slice(0, 2);
+      if (status.includes("D")) continue;
+      let rel = line.slice(3).trim();
+      if (rel.includes(" -> ")) rel = rel.split(" -> ").pop()!.trim();
+      rel = rel.replace(/^"|"$/g, "");
+      if (JS_TS_SOURCE_EXT_RE.test(rel) && !TEST_FILE_RE.test(rel) && existsSync(resolve(cwd, rel))) {
+        found.add(rel);
+      }
+    }
+  } catch {}
+  return [...found];
+}
+
+function getChangedLinesForFiles(
+  cwd: string,
+  relFiles: string[],
+  patchOverlay?: Record<string, string | null>,
+): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  for (const rel of relFiles) {
+    if (patchOverlay && Object.prototype.hasOwnProperty.call(patchOverlay, rel)) {
+      const nextContent = patchOverlay[rel];
+      if (typeof nextContent !== "string") continue;
+      const abs = resolve(cwd, rel);
+      const prevContent = existsSync(abs) ? readFileSync(abs, "utf8") : "";
+      const hunks = computeLineDiffHunks(prevContent, nextContent);
+      const lines: number[] = [];
+      for (const h of hunks) {
+        for (let i = 0; i < h.newCount; i++) lines.push(h.newStart + i);
+      }
+      if (lines.length > 0) out.set(rel, lines);
+      continue;
+    }
+
+    // Try git diff -U0 HEAD -- rel
+    let diffLines: number[] = [];
+    try {
+      const diffText = execFileSync("git", ["diff", "-U0", "HEAD", "--", rel], {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (diffText.trim()) {
+        const parsed = parseUnifiedDiffText(diffText);
+        diffLines = parsed.changedLines[rel]?.added ?? [];
+      }
+    } catch {}
+
+    // If untracked / newly added file with no HEAD diff, include its non-empty code lines
+    if (diffLines.length === 0) {
+      const abs = resolve(cwd, rel);
+      if (existsSync(abs)) {
+        const srcLines = splitLogicalLines(readFileSync(abs, "utf8"));
+        diffLines = srcLines.map((_, idx) => idx + 1);
+      }
+    }
+    if (diffLines.length > 0) out.set(rel, diffLines);
+  }
+  return out;
+}
+
+class UniversalMemoryStore extends Map<unknown, unknown> {
+  private readonly listRecords: unknown[] = [];
+
+  put(key: unknown, value?: unknown): unknown {
+    if (arguments.length === 1 && key && typeof key === "object") {
+      const rec = key as Record<string, unknown>;
+      const k = rec.id ?? rec.key ?? `rec-${this.size + 1}`;
+      this.set(k, rec);
+      this.listRecords.push(rec);
+      return rec;
+    }
+    this.set(key, value);
+    return value;
+  }
+
+  save(keyOrObj: unknown, value?: unknown): unknown {
+    return arguments.length === 1 ? this.put(keyOrObj) : this.put(keyOrObj, value);
+  }
+
+  insert(keyOrObj: unknown, value?: unknown): unknown {
+    return arguments.length === 1 ? this.put(keyOrObj) : this.put(keyOrObj, value);
+  }
+
+  upsert(keyOrObj: unknown, value?: unknown): unknown {
+    return arguments.length === 1 ? this.put(keyOrObj) : this.put(keyOrObj, value);
+  }
+
+  add(item: unknown): unknown {
+    return this.put(item);
+  }
+
+  list(): unknown[] {
+    return [...this.values()];
+  }
+
+  all(): unknown[] {
+    return [...this.values()];
+  }
+
+  getAll(): unknown[] {
+    return [...this.values()];
+  }
+
+  find(key: unknown): unknown {
+    return this.get(key);
+  }
+
+  load(key: unknown): unknown {
+    return this.get(key);
+  }
+
+  read(key: unknown): unknown {
+    return this.get(key);
+  }
+
+  write(key: unknown, val: unknown): unknown {
+    return this.put(key, val);
+  }
+
+  count(): number {
+    return this.size;
+  }
+
+  get records(): unknown[] {
+    return [...this.values()];
+  }
+
+  get items(): unknown[] {
+    return [...this.values()];
+  }
+}
+
+interface AstModuleInspection {
+  reopenCandidates: Array<{
+    name: string;
+    kind: "class" | "factory";
+    paramName: string;
+    methodHints: Array<{ name: string; paramNames: string[]; objectProps: string[] }>;
+  }>;
+  storeClasses: string[];
+  decimalCandidates: Array<{
+    name: string;
+    scale: number;
+    direction: "toMinor" | "toMajor" | "round";
+    paramNames: string[];
+    usesJsRound: boolean;
+    line: number;
+  }>;
+}
+
+function inspectModuleAstForPerturb(source: string, filePath: string): AstModuleInspection {
+  const result: AstModuleInspection = {
+    reopenCandidates: [],
+    storeClasses: [],
+    decimalCandidates: [],
+  };
+  const ts = getLazyTs();
+  if (!ts) return result;
+
+  const scriptKind = /\.tsx$/i.test(filePath)
+    ? ts.ScriptKind.TSX
+    : /\.jsx$/i.test(filePath)
+      ? ts.ScriptKind.JSX
+      : /\.[cm]?js$/i.test(filePath)
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.ES2022, true, scriptKind);
+
+  const hasExportModifier = (node: TsType.Node): boolean => {
+    const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+    return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+  };
+
+  const extractParamMeta = (params: TsType.NodeArray<TsType.ParameterDeclaration>) => {
+    const paramNames: string[] = [];
+    const objectProps: string[] = [];
+    for (const p of params) {
+      if (ts.isIdentifier(p.name)) {
+        paramNames.push(p.name.text);
+        if (p.type && ts.isTypeLiteralNode(p.type)) {
+          for (const mem of p.type.members) {
+            if (ts.isPropertySignature(mem) && mem.name && ts.isIdentifier(mem.name)) {
+              objectProps.push(mem.name.text);
+            }
+          }
+        }
+      } else if (ts.isObjectBindingPattern(p.name)) {
+        paramNames.push("_obj");
+        for (const el of p.name.elements) {
+          if (ts.isIdentifier(el.name)) objectProps.push(el.name.text);
+        }
+      }
+    }
+    return { paramNames, objectProps };
+  };
+
+  const checkDecimalFn = (name: string, bodyText: string, paramNames: string[], pos: number) => {
+    const hasScaling =
+      /\*\s*(?:100|1000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
+      || /\/\s*(?:100|1000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
+      || /\.toFixed\s*\(\s*\d/.test(bodyText)
+      || (/(?:minor|cent|penny|subunit|round|money|currency|amount|price|decimal)/i.test(name) && /Math\.(?:round|floor|ceil|trunc)\(/.test(bodyText));
+    if (!hasScaling) return;
+
+    let scale = 2;
+    const powM = /(?:10\s*\*\*|Math\.pow\(\s*10\s*,)\s*(\d+)/.exec(bodyText);
+    const toFixedM = /\.toFixed\(\s*(\d+)\s*\)/.exec(bodyText);
+    if (powM) scale = Number(powM[1]);
+    else if (toFixedM) scale = Number(toFixedM[1]);
+    else if (/\*\s*1000\b|\/\s*1000\b/.test(bodyText)) scale = 3;
+    else if (/\*\s*10\b|\/\s*10\b/.test(bodyText)) scale = 1;
+
+    const isDivOnly = /\/\s*(?:100|1000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
+      && !/\*\s*(?:100|1000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText);
+    const direction: "toMinor" | "toMajor" | "round" = isDivOnly
+      ? "toMajor"
+      : (toFixedM || /\/\s*(?:100|1000)/.test(bodyText) ? "round" : "toMinor");
+    const usesJsRound = /Math\.(?:round|floor|ceil)\(|toFixed\(/.test(bodyText) && !/\bDecimal\b/.test(bodyText);
+    const line = sf.getLineAndCharacterOfPosition(pos).line + 1;
+    result.decimalCandidates.push({ name, scale, direction, paramNames, usesJsRound, line });
+  };
+
+  for (const stmt of sf.statements) {
+    if (!hasExportModifier(stmt)) continue;
+
+    if (ts.isClassDeclaration(stmt) && stmt.name) {
+      const clsName = stmt.name.text;
+      if (STORE_PARAM_RE.test(clsName)) {
+        result.storeClasses.push(clsName);
+      }
+      let ctorParamName: string | null = null;
+      const methodHints: Array<{ name: string; paramNames: string[]; objectProps: string[] }> = [];
+      for (const mem of stmt.members) {
+        if (ts.isConstructorDeclaration(mem) && mem.parameters.length >= 1) {
+          const p0 = mem.parameters[0]!;
+          const pName = ts.isIdentifier(p0.name) ? p0.name.text : "store";
+          const pType = p0.type ? p0.type.getText(sf) : "";
+          if (STORE_PARAM_RE.test(pName) || STORE_PARAM_RE.test(pType) || mem.parameters.length === 1) {
+            ctorParamName = pName;
+          }
+        }
+        if (ts.isMethodDeclaration(mem) && mem.name && ts.isIdentifier(mem.name)) {
+          const mName = mem.name.text;
+          const meta = extractParamMeta(mem.parameters);
+          methodHints.push({ name: mName, ...meta });
+        }
+      }
+      if (ctorParamName && !STORE_PARAM_RE.test(clsName)) {
+        result.reopenCandidates.push({
+          name: clsName,
+          kind: "class",
+          paramName: ctorParamName,
+          methodHints,
+        });
+      }
+    }
+
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      const fnName = stmt.name.text;
+      const meta = extractParamMeta(stmt.parameters);
+      const bodyText = stmt.body.getText(sf);
+      checkDecimalFn(fnName, bodyText, meta.paramNames, stmt.getStart(sf));
+      if (
+        stmt.parameters.length >= 1
+        && /^(?:create|make|new|open|build|init)/i.test(fnName)
+        && STORE_PARAM_RE.test(meta.paramNames[0] || "")
+      ) {
+        result.reopenCandidates.push({
+          name: fnName,
+          kind: "factory",
+          paramName: meta.paramNames[0]!,
+          methodHints: [],
+        });
+      }
+    }
+
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const fnName = decl.name.text;
+        if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
+          const meta = extractParamMeta(decl.initializer.parameters);
+          const bodyText = decl.initializer.body.getText(sf);
+          checkDecimalFn(fnName, bodyText, meta.paramNames, decl.getStart(sf));
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+function synthesizePerturbArgs(
+  opIdx: number,
+  paramNames: string[],
+  objectProps: string[],
+): unknown[] {
+  const buildObj = (props: string[]) => {
+    const obj: Record<string, unknown> = {
+      id: `item-${opIdx}`,
+      key: `key-${opIdx}`,
+      orderId: `ord-${opIdx}`,
+      accountId: `acct-${opIdx}`,
+      currency: "USD",
+      amount: opIdx * 100,
+      amountMajor: opIdx * 10.5,
+      amountMinor: opIdx * 1000,
+      value: opIdx * 10,
+      name: `entry-${opIdx}`,
+      status: "pending",
+    };
+    for (const p of props) {
+      if (!(p in obj)) {
+        obj[p] = /amount|count|num|qty|price|total|fee|rate|minor|major|cents|size/i.test(p)
+          ? opIdx * 10
+          : `${p}-${opIdx}`;
+      }
+    }
+    return obj;
+  };
+
+  if (paramNames.length === 0) return [];
+  if (paramNames.length === 1) {
+    const p0 = paramNames[0]!.toLowerCase();
+    if (/^(?:amount|num|val|x|cents|minor|major|price|qty)$/.test(p0)) return [opIdx * 100];
+    if (/^(?:id|key|name|slug|code|label|str|text)$/.test(p0)) return [`item-${opIdx}`];
+    return [buildObj(objectProps)];
+  }
+  return paramNames.map((raw, i) => {
+    const p = raw.toLowerCase();
+    if (/amount|num|val|cents|minor|major|price|qty|count|fee|rate|total/.test(p)) return opIdx * 100;
+    if (/currency|ccy/.test(p)) return "USD";
+    if (/id|key|name|slug|code|label|acct|account|order|user|ref/.test(p)) return `${raw}-${opIdx}`;
+    if (/flag|ok|enabled|force|dry/.test(p)) return false;
+    return i === 0 ? buildObj(objectProps) : `arg-${i}-${opIdx}`;
+  });
+}
+
+function extractIdentityToken(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "string" || typeof val === "number") return String(val);
+  if (typeof val === "object" && !Array.isArray(val)) {
+    const rec = val as Record<string, unknown>;
+    for (const k of ["id", "settlementId", "txId", "transactionId", "orderId", "eventId", "batchId", "key", "seq", "sequence", "number", "ref", "receiptId"]) {
+      if (rec[k] !== undefined && rec[k] !== null) return `${k}:${String(rec[k])}`;
+    }
+  }
+  return null;
+}
+
+function createCollaboratorStore(mod: Record<string, unknown>, storeClasses: string[]): { store: any; getSize: () => number } {
+  for (const clsName of storeClasses) {
+    const Ctor = mod[clsName];
+    if (typeof Ctor === "function") {
+      try {
+        const inst = new (Ctor as new () => any)();
+        const getSize = () => {
+          if (typeof inst.size === "number") return inst.size;
+          if (typeof inst.count === "function") return Number(inst.count());
+          if (typeof inst.list === "function") return Number(inst.list()?.length ?? 0);
+          if (typeof inst.all === "function") return Number(inst.all()?.length ?? 0);
+          if (Array.isArray(inst.records)) return inst.records.length;
+          if (inst.map instanceof Map) return inst.map.size;
+          if (inst.data instanceof Map) return inst.data.size;
+          return -1;
+        };
+        return { store: inst, getSize };
+      } catch {}
+    }
+  }
+  const mem = new UniversalMemoryStore();
+  return { store: mem, getSize: () => mem.size };
+}
+
+async function runCrashReopenSweep(
+  files: Array<{ relPath: string; loadPath: string; source: string }>,
+): Promise<{ checked: number; findings: PerturbFinding[] }> {
+  const findings: PerturbFinding[] = [];
+  let checked = 0;
+
+  for (const file of files) {
+    const ast = inspectModuleAstForPerturb(file.source, file.relPath);
+    if (ast.reopenCandidates.length === 0) continue;
+
+    let mod: Record<string, unknown>;
+    try {
+      mod = await import(`${pathToFileURL(file.loadPath).href}?perturb_reopen=${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    } catch {
+      continue;
+    }
+
+    for (const cand of ast.reopenCandidates) {
+      const exported = mod[cand.name];
+      if (typeof exported !== "function") continue;
+      checked++;
+
+      const instantiate = (store: unknown) =>
+        cand.kind === "class"
+          ? new (exported as new (s: unknown) => any)(store)
+          : (exported as (s: unknown) => any)(store);
+
+      let probeInst: any;
+      try {
+        probeInst = instantiate(createCollaboratorStore(mod, ast.storeClasses).store);
+      } catch {
+        continue;
+      }
+      if (!probeInst || typeof probeInst !== "object") continue;
+
+      // Collect candidate mutating methods
+      const protoMethods = Object.getOwnPropertyNames(Object.getPrototypeOf(probeInst) || {})
+        .filter((k) => k !== "constructor" && typeof probeInst[k] === "function");
+      const ownMethods = Object.keys(probeInst).filter((k) => typeof probeInst[k] === "function");
+      const allMethods = [...new Set([...protoMethods, ...ownMethods])];
+      const mutating = allMethods.filter((m) => MUTATING_METHOD_RE.test(m));
+      const methodsToTry = (mutating.length > 0 ? mutating : allMethods).slice(0, 4);
+
+      for (const methodName of methodsToTry) {
+        const hint = cand.methodHints.find((h) => h.name === methodName);
+        const paramNames = hint?.paramNames ?? parseParamNamesFromFn(probeInst[methodName]);
+        const objectProps = hint?.objectProps ?? [];
+
+        const args1 = synthesizePerturbArgs(1, paramNames, objectProps);
+        const args2 = synthesizePerturbArgs(2, paramNames, objectProps);
+        const args3 = synthesizePerturbArgs(3, paramNames, objectProps);
+
+        // Continuous run A: [op1, op2, op3] on single instance
+        const storeA = createCollaboratorStore(mod, ast.storeClasses);
+        let rA1: unknown;
+        let rA2: unknown;
+        let rA3: unknown;
+        try {
+          const instA = instantiate(storeA.store);
+          rA1 = await instA[methodName](...args1);
+          rA2 = await instA[methodName](...args2);
+          rA3 = await instA[methodName](...args3);
+        } catch {
+          // Synthetic args did not fit this method's contract — skip cleanly without false positive
+          continue;
+        }
+
+        // Crash-Reopen run B: [op1, op2], new instance on SAME storeB, [op3]
+        const storeB = createCollaboratorStore(mod, ast.storeClasses);
+        let rB1: unknown;
+        let rB2: unknown;
+        let rB3: unknown;
+        let reopenErr: string | null = null;
+        try {
+          const instB1 = instantiate(storeB.store);
+          rB1 = await instB1[methodName](...args1);
+          rB2 = await instB1[methodName](...args2);
+          const instB2 = instantiate(storeB.store);
+          rB3 = await instB2[methodName](...args3);
+        } catch (err) {
+          reopenErr = err instanceof Error ? err.message : String(err);
+        }
+
+        const idA1 = extractIdentityToken(rA1);
+        const idA2 = extractIdentityToken(rA2);
+        const idA3 = extractIdentityToken(rA3);
+        const idB1 = extractIdentityToken(rB1);
+        const idB2 = extractIdentityToken(rB2);
+        const idB3 = extractIdentityToken(rB3);
+        const sizeA = storeA.getSize();
+        const sizeB = storeB.getSize();
+
+        const idCollidedWithPrior = Boolean(idB3 && (idB3 === idB1 || idB3 === idB2) && idA3 !== idA1 && idA3 !== idA2);
+        const storeShrankOnReopen = sizeA >= 3 && sizeB >= 0 && sizeB < sizeA;
+        const idDiverged = Boolean(idA3 && idB3 && idA3 !== idB3);
+
+        if (reopenErr || idCollidedWithPrior || storeShrankOnReopen || idDiverged) {
+          const reason = reopenErr
+            ? `threw after reopen: ${reopenErr}`
+            : idCollidedWithPrior
+              ? `ID/sequence collision after reopen (${idB3} reused earlier ${idB1 === idB3 ? "op1" : "op2"}; continuous produced ${idA3})`
+              : storeShrankOnReopen
+                ? `store lost entries after reopen (size ${sizeB} vs continuous ${sizeA})`
+                : `output identity diverged after reopen (${idB3} vs continuous ${idA3})`;
+          findings.push({
+            sweep: "reopen",
+            severity: "error",
+            file: file.relPath,
+            symbol: `${cand.name}.${methodName}`,
+            message: `Crash-reopen commutativity violation on ${cand.name}.${methodName}: ${reason}`,
+            witness: {
+              continuousOp3: rA3,
+              reopenOp3: reopenErr ? { error: reopenErr } : rB3,
+              priorIds: [idB1, idB2].filter(Boolean),
+              ...(sizeA >= 0 ? { storeSizeContinuous: sizeA, storeSizeAfterReopen: sizeB } : {}),
+            },
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  return { checked, findings };
+}
+
+const DECIMAL_MIDPOINT_PROBES = [
+  1.005,
+  2.675,
+  35.855,
+  1.015,
+  10.075,
+  0.145,
+  0.285,
+  0.1 + 0.2,
+  19.99,
+  -1.005,
+];
+
+async function runDecimalMidpointSweep(
+  files: Array<{ relPath: string; loadPath: string; source: string }>,
+): Promise<{ checked: number; findings: PerturbFinding[] }> {
+  const findings: PerturbFinding[] = [];
+  let checked = 0;
+  const Decimal = getLazyDecimal();
+
+  for (const file of files) {
+    const ast = inspectModuleAstForPerturb(file.source, file.relPath);
+    if (ast.decimalCandidates.length === 0) continue;
+
+    let mod: Record<string, unknown>;
+    try {
+      mod = await import(`${pathToFileURL(file.loadPath).href}?perturb_dec=${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    } catch {
+      continue;
+    }
+
+    for (const cand of ast.decimalCandidates) {
+      const fn = mod[cand.name];
+      if (typeof fn !== "function") continue;
+      checked++;
+
+      const factor = new Decimal(10).pow(cand.scale);
+      const callWith = (x: number): unknown => {
+        if (cand.paramNames.length <= 1) return (fn as (a: number) => unknown)(x);
+        const p1 = (cand.paramNames[1] || "").toLowerCase();
+        if (/currency|ccy/.test(p1)) return (fn as (a: number, b: string) => unknown)(x, "USD");
+        if (/scale|dec|prec|digits/.test(p1)) return (fn as (a: number, b: number) => unknown)(x, cand.scale);
+        return (fn as (a: number) => unknown)(x);
+      };
+
+      // Quick sanity check on exact integer input (e.g. 2 -> 200 for toMinor, 2 -> 2 for round)
+      let sanityOut: unknown;
+      try {
+        sanityOut = callWith(2);
+      } catch {
+        continue;
+      }
+      const sanityNum = typeof sanityOut === "string" ? Number(sanityOut) : (typeof sanityOut === "number" ? sanityOut : NaN);
+      if (!Number.isFinite(sanityNum)) continue;
+
+      const isToMinorActual = Math.abs(sanityNum - 2 * factor.toNumber()) < 1e-9;
+      const isRoundActual = Math.abs(sanityNum - 2) < 1e-9;
+      if (!isToMinorActual && !isRoundActual) continue;
+
+      const divergences: Array<{ input: number; actual: number; expectedHalfUp: number; expectedHalfEven: number }> = [];
+      let allMatchHalfEven = true;
+
+      for (const x of DECIMAL_MIDPOINT_PROBES) {
+        let out: unknown;
+        try {
+          out = callWith(x);
+        } catch {
+          continue;
+        }
+        const actual = typeof out === "string" ? Number(out) : (typeof out === "number" ? out : NaN);
+        if (!Number.isFinite(actual)) continue;
+
+        const d = new Decimal(x);
+        const expectedHalfUp = isToMinorActual
+          ? d.mul(factor).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()
+          : d.toDecimalPlaces(cand.scale, Decimal.ROUND_HALF_UP).toNumber();
+        const expectedHalfEven = isToMinorActual
+          ? d.mul(factor).toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN).toNumber()
+          : d.toDecimalPlaces(cand.scale, Decimal.ROUND_HALF_EVEN).toNumber();
+
+        if (actual !== expectedHalfEven) allMatchHalfEven = false;
+        if (actual !== expectedHalfUp) {
+          divergences.push({ input: x, actual, expectedHalfUp, expectedHalfEven });
+        }
+      }
+
+      // Flag if binary float drift disagrees with exact Decimal (ignoring clean banker's-rounding implementations!)
+      if (divergences.length > 0 && !allMatchHalfEven) {
+        const first = divergences[0]!;
+        findings.push({
+          sweep: "decimal",
+          severity: "error",
+          file: file.relPath,
+          symbol: cand.name,
+          line: cand.line,
+          message: `IEEE-754 decimal midpoint drift in ${cand.name}(${first.input}) -> ${first.actual} (exact Decimal half-up: ${first.expectedHalfUp})`,
+          witness: {
+            input: first.input,
+            actual: first.actual,
+            expectedDecimalHalfUp: first.expectedHalfUp,
+            totalDivergences: divergences.length,
+            samples: divergences.slice(0, 4),
+          },
+        });
+      }
+    }
+  }
+
+  return { checked, findings };
+}
+
+interface LineMutantCandidate {
+  file: string;
+  line: number;
+  original: string;
+  mutated: string;
+  operator: string;
+}
+
+const MUTATION_RULES: Array<{ name: string; re: RegExp; replace: (m: RegExpExecArray) => string }> = [
+  { name: "strict-eq", re: /===/, replace: () => "!==" },
+  { name: "strict-neq", re: /!==/, replace: () => "===" },
+  { name: "lte-lt", re: /<=/, replace: () => "<" },
+  { name: "gte-gt", re: />=/, replace: () => ">" },
+  { name: "lt-lte", re: /(?<![<=-])<(?![=<])/, replace: () => "<=" },
+  { name: "gt-gte", re: /(?<![>=-])>(?![=>])/, replace: () => ">=" },
+  { name: "and-or", re: /&&/, replace: () => "||" },
+  { name: "or-and", re: /\|\|/, replace: () => "&&" },
+  { name: "bool-true", re: /\btrue\b/, replace: () => "false" },
+  { name: "bool-false", re: /\bfalse\b/, replace: () => "true" },
+  { name: "arith-plus", re: /(\s)\+(\s)/, replace: (m) => `${m[1]}-${m[2]}` },
+  { name: "arith-minus", re: /(\s)-(\s)/, replace: (m) => `${m[1]}+${m[2]}` },
+];
+
+function generateChangedLineMutants(
+  files: Array<{ relPath: string; source: string }>,
+  changedLinesMap: Map<string, number[]>,
+  maxMutants: number,
+): LineMutantCandidate[] {
+  const candidates: LineMutantCandidate[] = [];
+  for (const file of files) {
+    const changed = new Set(changedLinesMap.get(file.relPath) ?? []);
+    if (changed.size === 0) continue;
+    const lines = splitLogicalLines(file.source);
+    for (const lineNo of [...changed].sort((a, b) => a - b)) {
+      if (candidates.length >= maxMutants) break;
+      const line = lines[lineNo - 1];
+      if (!line) continue;
+      const trimmed = line.trim();
+      // Skip comments, imports, type declarations, empty lines
+      if (
+        !trimmed
+        || trimmed.startsWith("//")
+        || trimmed.startsWith("*")
+        || trimmed.startsWith("/*")
+        || /^import\b|^export\s+type\b|^interface\b|^type\s+[A-Za-z]/.test(trimmed)
+      ) {
+        continue;
+      }
+      for (const rule of MUTATION_RULES) {
+        const m = rule.re.exec(line);
+        if (!m) continue;
+        // Avoid mutating inside comments after `//`
+        const commentIdx = line.indexOf("//");
+        if (commentIdx >= 0 && m.index >= commentIdx) continue;
+        // Avoid mutating `=>` arrow syntax
+        if (rule.name === "gt-gte" && m.index > 0 && line[m.index - 1] === "=") continue;
+        const mutated = line.slice(0, m.index) + rule.replace(m) + line.slice(m.index + m[0].length);
+        if (mutated === line) continue;
+        candidates.push({
+          file: file.relPath,
+          line: lineNo,
+          original: trimmed,
+          mutated: mutated.trim(),
+          operator: rule.name,
+        });
+        break;
+      }
+    }
+  }
+  return candidates.slice(0, maxMutants);
+}
+
+const SKIP_TWIN_DIRS = new Set([
+  ".git",
+  ".runtime",
+  ".pi",
+  ".cache",
+  "dist",
+  "target",
+  "coverage",
+  ".venv",
+  "__pycache__",
+  ".next",
+]);
+
+function materializeEphemeralTwin(
+  srcCwd: string,
+  patchOverlay?: Record<string, string | null>,
+): string {
+  const twinDir = mkdtempSync(join(tmpdir(), "jeito-perturb-twin-"));
+  const copyDir = (fromDir: string, toDir: string, depth: number) => {
+    if (depth > 8) return;
+    mkdirSync(toDir, { recursive: true });
+    let entries;
+    try {
+      entries = readdirSync(fromDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (SKIP_TWIN_DIRS.has(ent.name)) continue;
+      const srcPath = join(fromDir, ent.name);
+      const dstPath = join(toDir, ent.name);
+      if (ent.name === "node_modules") {
+        try {
+          symlinkSync(realpathSync(srcPath), dstPath, "dir");
+        } catch {}
+        continue;
+      }
+      if (ent.isSymbolicLink()) {
+        try {
+          const st = lstatSync(srcPath);
+          if (st.isSymbolicLink()) symlinkSync(realpathSync(srcPath), dstPath);
+        } catch {}
+      } else if (ent.isDirectory()) {
+        copyDir(srcPath, dstPath, depth + 1);
+      } else if (ent.isFile()) {
+        try {
+          copyFileSync(srcPath, dstPath);
+        } catch {}
+      }
+    }
+  };
+  copyDir(srcCwd, twinDir, 0);
+
+  if (patchOverlay) {
+    for (const [rel, content] of Object.entries(patchOverlay)) {
+      const targetAbs = resolve(twinDir, rel);
+      if (!targetAbs.startsWith(twinDir)) continue;
+      if (content === null) {
+        try { rmSync(targetAbs, { force: true }); } catch {}
+      } else {
+        mkdirSync(dirname(targetAbs), { recursive: true });
+        writeFileSync(targetAbs, content, "utf8");
+      }
+    }
+  }
+  return twinDir;
+}
+
+function autoDetectFastTestCommand(cwd: string, relFiles: string[]): string | null {
+  // 1. Check sibling/matching test files first for speed (<100ms)
+  const testMatches: string[] = [];
+  for (const rel of relFiles) {
+    const dir = dirname(resolve(cwd, rel));
+    const stem = basename(rel, extname(rel));
+    for (const suffix of [".test.mjs", ".test.ts", ".test.js", ".spec.mjs", ".spec.ts", ".spec.js"]) {
+      const cand = join(dir, `${stem}${suffix}`);
+      if (existsSync(cand)) {
+        testMatches.push(relative(cwd, cand).replace(/\\/g, "/"));
+      }
+    }
+  }
+  if (testMatches.length > 0) {
+    const quoted = testMatches.map((p) => JSON.stringify(p)).join(" ");
+    return `${JSON.stringify(process.execPath)} --experimental-strip-types --test ${quoted}`;
+  }
+
+  // 2. Check top-level or tests/ *.test.* files in small workspaces
+  for (const searchDir of [cwd, join(cwd, "tests"), join(cwd, "test"), join(cwd, "src")]) {
+    if (!existsSync(searchDir)) continue;
+    try {
+      const found = readdirSync(searchDir)
+        .filter((f) => /\.(?:test|spec)\.[cm]?[jt]s$/i.test(f))
+        .slice(0, 6)
+        .map((f) => relative(cwd, join(searchDir, f)).replace(/\\/g, "/"));
+      if (found.length > 0) {
+        const quoted = found.map((p) => JSON.stringify(p)).join(" ");
+        return `${JSON.stringify(process.execPath)} --experimental-strip-types --test ${quoted}`;
+      }
+    } catch {}
+  }
+
+  // 3. Fallback to package.json scripts.test if not default error stub
+  const pkgPath = join(cwd, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      const script = typeof pkg?.scripts?.test === "string" ? pkg.scripts.test.trim() : "";
+      if (script && !/no test specified/i.test(script)) {
+        return script;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function runShellSync(cmd: string, cwd: string, timeoutMs: number): { ok: boolean; exitCode: number; output: string } {
+  const res = spawnSync("/bin/sh", ["-lc", cmd], {
+    cwd,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  const exitCode = typeof res.status === "number" ? res.status : 1;
+  return {
+    ok: exitCode === 0 && !res.error,
+    exitCode,
+    output: redactSecretsText([res.stdout || "", res.stderr || ""].filter(Boolean).join("\n")).slice(-1000),
+  };
+}
+
+export async function runVerifyPerturb(
+  targetOrOpts?: unknown,
+  ctx?: { cwd?: string },
+): Promise<VerifyPerturbResult> {
+  const startedAt = performance.now();
+  let opts: VerifyPerturbOptions = {};
+  if (typeof targetOrOpts === "string") {
+    opts = { files: [targetOrOpts] };
+  } else if (Array.isArray(targetOrOpts)) {
+    opts = { files: targetOrOpts.map(String) };
+  } else if (targetOrOpts && typeof targetOrOpts === "object") {
+    const rec = targetOrOpts as Record<string, unknown>;
+    // Support passing a LiveV8Patch directly (duck-typed via exportStagedMap)
+    if (typeof rec.exportStagedMap === "function") {
+      opts = { patch: (rec.exportStagedMap as () => Record<string, string | null>)() };
+    } else {
+      opts = { ...(rec as VerifyPerturbOptions) };
+      if (rec.patch && typeof rec.patch === "object" && typeof (rec.patch as any).exportStagedMap === "function") {
+        opts.patch = ((rec.patch as any).exportStagedMap as () => Record<string, string | null>)();
+      }
+    }
+  }
+
+  const cwd = resolve(opts.cwd || ctx?.cwd || process.cwd());
+  const sweepsSet = new Set<PerturbSweepName>(
+    Array.isArray(opts.sweeps) && opts.sweeps.length > 0 ? opts.sweeps : ["reopen", "decimal", "mutants"],
+  );
+  const maxMutants = Math.max(1, Math.min(6, Math.floor(Number(opts.maxMutants ?? 6) || 6)));
+  const timeoutMs = Math.max(200, Math.min(15_000, Math.floor(Number(opts.timeoutMs ?? 4000) || 4000)));
+
+  let relFiles: string[] = [];
+  if (Array.isArray(opts.files) && opts.files.length > 0) {
+    relFiles = opts.files
+      .map((f) => (isAbsolute(f) ? relative(cwd, f).replace(/\\/g, "/") : f.replace(/\\/g, "/")))
+      .filter((f) => JS_TS_SOURCE_EXT_RE.test(f));
+  } else if (opts.patch && Object.keys(opts.patch).length > 0) {
+    relFiles = Object.keys(opts.patch).filter((f) => opts.patch![f] !== null && JS_TS_SOURCE_EXT_RE.test(f) && !TEST_FILE_RE.test(f));
+  } else {
+    relFiles = discoverGitModifiedJsTsFiles(cwd);
+  }
+  relFiles = [...new Set(relFiles)].filter((f) => !isSecretWorkspacePath(resolve(cwd, f)));
+
+  let twinDir: string | null = null;
+  const loadedFiles: Array<{ relPath: string; loadPath: string; source: string }> = [];
+
+  try {
+    if (opts.patch || sweepsSet.has("mutants")) {
+      twinDir = materializeEphemeralTwin(cwd, opts.patch);
+    }
+
+    for (const rel of relFiles) {
+      const loadPath = twinDir ? resolve(twinDir, rel) : resolve(cwd, rel);
+      if (!existsSync(loadPath)) continue;
+      loadedFiles.push({
+        relPath: rel,
+        loadPath,
+        source: readFileSync(loadPath, "utf8"),
+      });
+    }
+
+    const allFindings: PerturbFinding[] = [];
+
+    // 1. Crash-Reopen Commutativity Sweep
+    const reopenRes = sweepsSet.has("reopen")
+      ? await runCrashReopenSweep(loadedFiles)
+      : { checked: 0, findings: [] };
+    allFindings.push(...reopenRes.findings);
+
+    // 2. Exact-Decimal Midpoint Shadow Sweep
+    const decimalRes = sweepsSet.has("decimal")
+      ? await runDecimalMidpointSweep(loadedFiles)
+      : { checked: 0, findings: [] };
+    allFindings.push(...decimalRes.findings);
+
+    // 3. Changed-Line Mutant Proof (inside ephemeral twin!)
+    const mutantsOut: VerifyPerturbResult["sweeps"]["mutants"] = {
+      ran: false,
+      total: 0,
+      killed: 0,
+      survived: 0,
+      survivors: [],
+    };
+    if (sweepsSet.has("mutants") && loadedFiles.length > 0 && twinDir) {
+      const testCmd = (opts.test || opts.testCmd || "").trim() || autoDetectFastTestCommand(twinDir, relFiles);
+      if (!testCmd) {
+        mutantsOut.skippedReason = "No test command provided or auto-detected for changed files";
+      } else {
+        mutantsOut.testCommand = testCmd;
+        const changedLinesMap = getChangedLinesForFiles(cwd, relFiles, opts.patch);
+        const candidates = generateChangedLineMutants(loadedFiles, changedLinesMap, maxMutants);
+        if (candidates.length === 0) {
+          mutantsOut.skippedReason = "No mutable operators/guards found on changed lines";
+        } else {
+          const baseline = runShellSync(testCmd, twinDir, timeoutMs);
+          if (!baseline.ok) {
+            mutantsOut.skippedReason = `Baseline test command failed (exit ${baseline.exitCode}); skipped mutant sweep`;
+          } else {
+            mutantsOut.ran = true;
+            for (const cand of candidates) {
+              const targetAbs = resolve(twinDir, cand.file);
+              const originalContent = readFileSync(targetAbs, "utf8");
+              const lines = originalContent.split(/\r?\n/);
+              const eol = originalContent.includes("\r\n") ? "\r\n" : "\n";
+              const idx = cand.line - 1;
+              if (idx < 0 || idx >= lines.length) continue;
+              const origLine = lines[idx]!;
+              const indent = /^([ \t]*)/.exec(origLine)?.[1] ?? "";
+              lines[idx] = `${indent}${cand.mutated}`;
+              writeFileSync(targetAbs, lines.join(eol), "utf8");
+              mutantsOut.total++;
+              try {
+                const run = runShellSync(testCmd, twinDir, timeoutMs);
+                if (run.ok) {
+                  mutantsOut.survived++;
+                  mutantsOut.survivors.push({
+                    file: cand.file,
+                    line: cand.line,
+                    original: cand.original,
+                    mutated: cand.mutated,
+                    operator: cand.operator,
+                  });
+                  allFindings.push({
+                    sweep: "mutants",
+                    severity: "warning",
+                    file: cand.file,
+                    line: cand.line,
+                    message: `Surviving changed-line mutant at ${cand.file}:${cand.line} (${cand.operator}): '${cand.original}' -> '${cand.mutated}' still passed tests`,
+                    witness: {
+                      file: cand.file,
+                      line: cand.line,
+                      original: cand.original,
+                      mutated: cand.mutated,
+                      operator: cand.operator,
+                      testCommand: testCmd,
+                    },
+                  });
+                } else {
+                  mutantsOut.killed++;
+                }
+              } finally {
+                writeFileSync(targetAbs, originalContent, "utf8");
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+    const ok = allFindings.length === 0;
+    const summaryParts = [
+      `reopen:${reopenRes.findings.length}/${reopenRes.checked}`,
+      `decimal:${decimalRes.findings.length}/${decimalRes.checked}`,
+      mutantsOut.ran
+        ? `mutants:${mutantsOut.killed}/${mutantsOut.total} killed (${mutantsOut.survived} survived)`
+        : `mutants:skipped`,
+    ];
+
+    return {
+      ok,
+      status: ok ? "clean" : "findings",
+      durationMs,
+      filesChecked: loadedFiles.map((f) => f.relPath),
+      findings: allFindings,
+      sweeps: {
+        reopen: {
+          checked: reopenRes.checked,
+          failures: reopenRes.findings.length,
+          findings: reopenRes.findings,
+        },
+        decimal: {
+          checked: decimalRes.checked,
+          failures: decimalRes.findings.length,
+          findings: decimalRes.findings,
+        },
+        mutants: mutantsOut,
+      },
+      summary: `[verify.perturb ${ok ? "CLEAN" : "FINDINGS"} · ${durationMs}ms] ${summaryParts.join(" · ")}`,
+    };
+  } finally {
+    if (twinDir) {
+      try { rmSync(twinDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}

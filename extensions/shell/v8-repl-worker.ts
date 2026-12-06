@@ -31,13 +31,27 @@ import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
 import { createHtmlQueryHandle } from "./html-dom.ts";
 import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
+import {
+  getLazyJsonc,
+  getLazyYaml,
+  isConfigCstDocument,
+  type ConfigCstSaveOptions,
+} from "./v8-config-cst.ts";
 import { V8FramesBridge } from "./v8-frames-bridge.ts";
+import {
+  getLazyDecimal,
+  getLazyFastCheck,
+  runProbeFuzz,
+  runVerifyPerturb,
+} from "./v8-fuzz-and-perturb.ts";
 import {
   createPatchFactory,
   getPatchOverlayEntry,
   isLiveV8Patch,
   resolveVirtualPatchPath,
 } from "./v8-patch-object.ts";
+import { runGlobalSql } from "./v8-sql-engine.ts";
+import { runTrace, runTraceDiff } from "./v8-trace-engine.ts";
 import {
   buildTypeErrorShapeWitness,
   decorateCollectionResult,
@@ -3019,6 +3033,7 @@ export class V8ReplEngine {
   }
 
   private buildBaseGlobals(): Record<string, unknown> {
+    const engine = this;
     const appendLog = (prefix: string, args: unknown[]) => {
       const store = evalAls.getStore();
       const line = args
@@ -3314,8 +3329,13 @@ export class V8ReplEngine {
         }
       }
       const activeCwd = store?.cwd || this.defaultCwd;
+      const framePaths = this.framesBridge.getPaths();
       const decorated = decorateToolResult(tool, res.value, {
         cwd: activeCwd,
+        framesDbPath: framePaths.dbPath,
+        parentFramesDbPath: framePaths.parentDbPath,
+        isSecretPath: (abs) => isResolvedSecretFsPath(abs, activeCwd),
+        saveConfigFile: saveConfigFileViaPatch,
         readDiskFile: (rawPath: string) => {
           const abs = isAbsolute(rawPath) ? rawPath : resolve(activeCwd, rawPath);
           if (isResolvedSecretFsPath(abs, activeCwd)) return undefined;
@@ -3508,6 +3528,16 @@ export class V8ReplEngine {
         resolveAndImport(spec, this.defaultCwd, this.sessionDir, this.readOnly, { patchId, patchVersion }),
       notifyMutation: (absPaths) => this.notifyRepoMutation(absPaths, this.currentEpoch + 1),
     });
+    const saveConfigFileViaPatch = async (
+      filePath: string,
+      nextContent: string,
+      saveOpts?: ConfigCstSaveOptions,
+    ): Promise<Record<string, unknown>> => {
+      const p = patchFactory("config-cst");
+      await p.replaceFile(filePath, nextContent);
+      return await p.commit(saveOpts);
+    };
+    this.framesBridge.setSaveConfigFile(saveConfigFileViaPatch);
     globals.patch = patchFactory;
     const baseEditTool = makeToolFn("edit", "input");
     const isTransformOverloadArg = (v: unknown): boolean =>
@@ -3515,6 +3545,12 @@ export class V8ReplEngine {
       || (Array.isArray(v) && v.length === 2)
       || (Boolean(v) && typeof v === "object" && !Array.isArray(v) && ("match" in (v as any) || "find" in (v as any) || "old" in (v as any)));
     globals.edit = async (first?: unknown, second?: unknown, third?: Record<string, unknown>) => {
+      if (isConfigCstDocument(first)) {
+        const saveOpts = typeof second === "string"
+          ? { verify: second }
+          : (second && typeof second === "object" ? (second as ConfigCstSaveOptions) : undefined);
+        return await first.save(saveOpts);
+      }
       if (second !== undefined && isTransformOverloadArg(second)) {
         const p = patchFactory("edit-overload");
         const rw = await p.rewrite(first, second as any);
@@ -3742,6 +3778,31 @@ export class V8ReplEngine {
               return copy;
             });
           }
+          if (prop === "perturb") {
+            const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+            const normArg = (raw: unknown): unknown => {
+              if (isLiveV8Patch(raw)) return { patch: raw.exportStagedMap() };
+              if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                const rec = { ...(raw as Record<string, unknown>) };
+                if (isLiveV8Patch(rec.patch)) rec.patch = rec.patch.exportStagedMap();
+                return rec;
+              }
+              return raw;
+            };
+            const normalized = args.length > 0 ? normArg(args[0]) : {};
+            if (!engine.hostCall) {
+              return await runVerifyPerturb(normalized, { cwd: activeCwd });
+            }
+            try {
+              return await invokeHostTool("verify.perturb", [normalized]);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (!engine.readOnly && /not registered|not connected|unavailable|Unhandled mock tool/i.test(msg)) {
+                return await runVerifyPerturb(normalized, { cwd: activeCwd });
+              }
+              throw err;
+            }
+          }
           return invokeHostTool(`verify.${prop}`, payloadArgs);
         };
       },
@@ -3873,6 +3934,26 @@ export class V8ReplEngine {
             : Reflect.get(t, prop);
         }
         if (typeof prop !== "string") return undefined;
+        if (prop === "fuzz") {
+          return async (targetOrFn?: unknown, arbitrariesOrOpts?: unknown, maybeOpts?: Record<string, unknown>) => {
+            const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+            // Live V8 JS functions (or standalone V8 without hostCall) execute directly in-process
+            // so closures, `Decimal`, and live `fc` arbitraries work with zero serialization loss.
+            if (
+              typeof targetOrFn === "function"
+              || !engine.hostCall
+              || Array.isArray(arbitrariesOrOpts)
+              || (arbitrariesOrOpts && typeof arbitrariesOrOpts === "object" && typeof (arbitrariesOrOpts as any).generate === "function")
+            ) {
+              return await runProbeFuzz(targetOrFn, arbitrariesOrOpts, maybeOpts as any, { cwd: activeCwd });
+            }
+            return invokeHostTool("probe.fuzz", [
+              serializeFunctionsDeep(targetOrFn),
+              ...(arbitrariesOrOpts !== undefined ? [serializeFunctionsDeep(arbitrariesOrOpts)] : []),
+              ...(maybeOpts !== undefined ? [serializeFunctionsDeep(maybeOpts)] : []),
+            ]);
+          };
+        }
         return async (...args: unknown[]) =>
           invokeHostTool(`probe.${prop}`, args.map((arg) => serializeFunctionsDeep(arg)));
       },
@@ -4069,6 +4150,93 @@ export class V8ReplEngine {
     // Shadowable lazy read-only `frames.sqlite` bridge (`last.<tool>`, `last.all(tool)`, `$frame(id)`)
     globals.last = this.framesBridge.buildLastGlobal();
     globals.$frame = (id: string) => this.framesBridge.resolveFrameSync(id);
+    // Native relational SQL engine (`sql(query, params?)` & `sql(data, query, params?)`)
+    globals.sql = (queryOrData: unknown, maybeQueryOrParams?: unknown, maybeParams?: unknown) => {
+      const activeCwd = evalAls.getStore()?.cwd || this.defaultCwd;
+      const framePaths = this.framesBridge.getPaths();
+      return runGlobalSql(queryOrData, maybeQueryOrParams, maybeParams, {
+        cwd: activeCwd,
+        framesDbPath: framePaths.dbPath,
+        parentFramesDbPath: framePaths.parentDbPath,
+        isSecretPath: (abs) => isResolvedSecretFsPath(abs, activeCwd),
+        readDiskFile: (rawPath: string) => {
+          const abs = isAbsolute(rawPath) ? rawPath : resolve(activeCwd, rawPath);
+          if (isResolvedSecretFsPath(abs, activeCwd)) return undefined;
+          try {
+            if (REAL_FS.existsSync(abs)) return REAL_FS.readFileSync(abs, "utf8");
+          } catch {}
+          return undefined;
+        },
+      });
+    };
+    // Shadowable lazy globals (`YAML`, `jsonc`, `fc`, `Decimal`) with 0.0ms cold-start cost
+    const defineLazyShadowableGlobal = (name: string, loader: () => unknown) => {
+      let overridden = false;
+      let overrideVal: unknown;
+      Object.defineProperty(globals, name, {
+        get() {
+          return overridden ? overrideVal : loader();
+        },
+        set(next: unknown) {
+          overridden = true;
+          overrideVal = next;
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    };
+    defineLazyShadowableGlobal("YAML", () => getLazyYaml());
+    defineLazyShadowableGlobal("jsonc", () => getLazyJsonc());
+    defineLazyShadowableGlobal("fc", () => getLazyFastCheck());
+    defineLazyShadowableGlobal("Decimal", () => getLazyDecimal());
+    // Dynamic Execution Cartography (`trace({ run, focus?, cwd? })` & `trace.diff(base, candidate)`)
+    const normalizeTraceArg = (val: unknown): unknown => {
+      if (isLiveV8Patch(val)) return { patch: val.exportStagedMap() };
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const rec = { ...(val as Record<string, unknown>) };
+        if (isLiveV8Patch(rec.patch)) rec.patch = rec.patch.exportStagedMap();
+        return rec;
+      }
+      return val;
+    };
+    const traceFn = async (runOrOpts: unknown, extraOpts?: Record<string, unknown>) => {
+      const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+      const payload: Record<string, unknown> = typeof runOrOpts === "string"
+        ? { run: runOrOpts, ...(extraOpts && typeof extraOpts === "object" ? (normalizeTraceArg(extraOpts) as Record<string, unknown>) : {}) }
+        : { ...(normalizeTraceArg(runOrOpts) as Record<string, unknown>), ...(extraOpts && typeof extraOpts === "object" ? (normalizeTraceArg(extraOpts) as Record<string, unknown>) : {}) };
+      if (!engine.hostCall) {
+        return await runTrace({ ...(payload as any), cwd: typeof payload.cwd === "string" ? payload.cwd : activeCwd });
+      }
+      try {
+        return await invokeHostTool("trace.run", [payload]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!engine.readOnly && /not registered|not connected|unavailable|Unhandled mock tool/i.test(msg)) {
+          return await runTrace({ ...(payload as any), cwd: typeof payload.cwd === "string" ? payload.cwd : activeCwd });
+        }
+        throw err;
+      }
+    };
+    (traceFn as any).run = traceFn;
+    (traceFn as any).diff = async (base: unknown, candidate: unknown, opts?: Record<string, unknown>) => {
+      const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+      const normBase = normalizeTraceArg(base);
+      const normCand = normalizeTraceArg(candidate);
+      const normOpts = opts && typeof opts === "object" ? opts : {};
+      if (!engine.hostCall) {
+        return await runTraceDiff(normBase, normCand, { ...normOpts, cwd: typeof normOpts.cwd === "string" ? normOpts.cwd : activeCwd });
+      }
+      try {
+        return await invokeHostTool("trace.diff", [{ base: normBase, candidate: normCand, ...normOpts }]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!engine.readOnly && /not registered|not connected|unavailable|Unhandled mock tool/i.test(msg)) {
+          return await runTraceDiff(normBase, normCand, { ...normOpts, cwd: typeof normOpts.cwd === "string" ? normOpts.cwd : activeCwd });
+        }
+        throw err;
+      }
+    };
+    globals.trace = traceFn;
     globals.store = async (key: string, value: unknown) => {
       if (key === "_last") this.lastEvalValue = value;
       return invokeHostTool("store.set", [{ key, value }]);
@@ -4162,6 +4330,9 @@ export class V8ReplEngine {
       this.internalKeys.add(webKey);
     }
     this.internalKeys.add("$last");
+    for (const lazyKey of ["YAML", "jsonc", "fc", "Decimal"]) {
+      this.internalKeys.add(lazyKey);
+    }
     this.mainGlobals = { ...this.baseGlobals };
     // Preserve live getter for `data` (object spread above evaluates getters once to undefined)
     Object.defineProperty(this.mainGlobals, "data", {
@@ -4169,8 +4340,10 @@ export class V8ReplEngine {
       enumerable: true,
       configurable: true,
     });
-    const lastDesc = Object.getOwnPropertyDescriptor(this.baseGlobals, "$last");
-    if (lastDesc) Object.defineProperty(this.mainGlobals, "$last", lastDesc);
+    for (const getterKey of ["$last", "YAML", "jsonc", "fc", "Decimal"]) {
+      const desc = Object.getOwnPropertyDescriptor(this.baseGlobals, getterKey);
+      if (desc) Object.defineProperty(this.mainGlobals, getterKey, desc);
+    }
     this.installSyncedWebGlobals(this.mainGlobals);
     this.attachInternalHelpers(this.mainGlobals);
 
@@ -5743,6 +5916,7 @@ const STANDARD_GLOBALS = new Set([
   "path", "os", "url", "assert", "join", "resolve", "dirname", "basename", "extname", "relative",
   "homedir", "tmpdir", "createHash", "randomUUID", "readFileSync", "existsSync", "readdirSync", "statSync",
   "writeFileSync", "mkdirSync", "copyFileSync",
+  "sql", "YAML", "jsonc", "fc", "Decimal", "trace", "patch", "last", "$frame", "parseHTML",
 ]);
 
 function stripStringsAndComments(code: string): string {

@@ -189,3 +189,48 @@ On high-stakes design, stack-selection, or deep research decisions where convent
 2. **Zoom-Out First-Principles Challenger:** Treats the initial sketch as **Hypothesis #0**, proves from concrete mechanics where it breaks or plateaus, and tests at least one non-obvious rival that dissolves multiple constraints at once (never random contrarianism for novelty's sake).
 
 Run 2–4 short turns of direct byte-backed cross-examination, reject polite concessions, and report one clear `➡️` recommendation with the exact falsifier that would flip it.
+
+---
+
+## 9. Zero-Wall V8 Memory (`last.<tool>`, `$frame()`, `sh.json`) & Zero-Disk vs. Disk Discipline
+
+Every prior tool call is already held as a live, decorated object inside the V8 REPL — never re-read a file or re-parse stdout you already captured:
+
+```ts
+// Direct zero-wall access to prior tool outputs (with automatic [STALE: ...] notice if disk changed):
+const callerPaths = last.refs.callers.map((c) => `${c.path}:${c.line}`);
+const readHistory = last.all("read").map((r) => r.path);
+const scoutNote   = $frame("sa:scout");
+const parsedJson  = (await read("data/large.json")).json();
+const npmTree     = await sh.json`npm ls --json --depth=0`;
+```
+
+**Zero-Disk vs. Real-Disk Verification Discipline:**
+- Staging edits in `const p = patch()` (`p.edit`, `p.replaceSymbol`, `p.rewrite`, `await p.lsp()`, `await p.import()`) or inside `cwd: "@lab"` / `"@lab:a"` **never writes to the real workspace checkout**.
+- Always close the loop before claiming completion:
+  1. Call `await p.commit({ verify: "npm test" })` (for virtual `Patch`) or `await lab.promote()` (for `@lab`),
+  2. Confirm real workspace state via `await git.status()` or `diff({})`,
+  3. Never ship a green typecheck or test result that ran strictly against an uncommitted virtual overlay without explicitly labeling it uncommitted.
+
+---
+
+## 10. Topology-Split Multi-Agent Orchestration & Invariant-Only Blind Verification
+
+When coordinating parallel builders and blind verifiers across a multi-subsystem feature:
+
+1. **Cut writer ownership along low-coupling `refs("dir/")` seams (never gut feel):**
+   ```ts
+   const topo = await refs("src/subsystem/");
+   // Assign disjoint directory/file boundaries along the lowest cross-edge cuts in `topo`.
+   ```
+2. **Freeze cross-stack contracts BEFORE launching parallel writers:**
+   - Lock shared TypeScript interfaces, API routes (`POST /api/...`), SQL table columns, and query parameters up front in the parent checkout (or a shared contract commit) so two parallel worktrees never silently drift across a boundary.
+3. **Give blind verifiers properties and invariants — never implementation walkthroughs:**
+   ```text
+   subagent({
+     name: "verify-billing",
+     task: "Blind-verify {{@sa:impl-billing}} against the user's request:\n{{@prompt:last}}\nTest these invariants directly (do NOT trust the summary): (1) half-cent rounding matches Decimal.ROUND_HALF_UP across 0..10000 bps, (2) crash mid-write recovers cleanly, (3) zero unrequested edits outside src/billing/**."
+   })
+   ```
+4. **Parent re-runs key oracles and compares competing branches via `lab.compare`:**
+   - Treat child reports as hypotheses: re-run critical tests, `lsp_validate({})`, and `diff({ view: "seams" })` in the parent checkout, and when two candidate implementations compete compare them objectively with `await lab.compare(["a", "b"], { test: "npm test", lsp: true })`.

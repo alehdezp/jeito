@@ -52,6 +52,40 @@ export interface FileTrackingState {
   lastHash: string;
 }
 
+export interface ParkedDraftSignal {
+  draftId: string;
+  parkedFiles: string[];
+  failedFiles: string[];
+  parkedCount: number;
+  parkedAtSeq: number;
+  resumed: boolean;
+}
+
+export interface BlindGuessLoopSignal {
+  file: string;
+  editCount: number;
+  failingTestCount: number;
+  failingTestCmd: string;
+  runtimeObservations: number;
+}
+
+export type HighRiskCategory = "money" | "persistence";
+
+export interface HighRiskDomainSignal {
+  files: string[];
+  categories: HighRiskCategory[];
+  testsRanAfterEdit: boolean;
+  adversarialCheckRanAfterEdit: boolean;
+}
+
+export type AdHocParseFormat = "json" | "jsonl" | "csv" | "html" | "yaml" | "jsonc" | "toml";
+
+export interface AdHocParseSignal {
+  format: AdHocParseFormat;
+  targetPath: string;
+  patternKind: string;
+}
+
 export interface SignalSnapshot {
   turn: number;
   lastToolName: string;
@@ -93,6 +127,14 @@ export interface SignalSnapshot {
   immunity: HookImmunityContext;
   // Subagent HostReceipt count since last boundary re-anchor
   subagentReceiptsSinceReanchor: number;
+  // Stage 2C 4-signal smart recommender state
+  activeParkedDraft: ParkedDraftSignal | null;
+  lastReadPaths: string[];
+  lastEditPaths: string[];
+  lastEditUsedResume: boolean;
+  blindGuessLoopTarget: BlindGuessLoopSignal | null;
+  highRiskDomainEdits: HighRiskDomainSignal;
+  lastAdHocStructuredParse: AdHocParseSignal | null;
   // Last event seq
   seq: number;
 }
@@ -116,6 +158,65 @@ const EARLY_ERROR_LINE_RES: readonly RegExp[] = [
   /\bSyntaxError[^\n]*?:(\d+):\d+/i,
 ];
 const BRANCH_COMPLEXITY_RE = /\b(?:if|elif|else\s+if|for|while|case|catch|except|switch)\b|&&|\|\||\?\s*[^:?]+\s*:/g;
+const RESUME_DRAFT_INPUT_RE = /(?:^|\n)\s*(?:RESUME\s+(patch_draft_\d+)|\[(patch_draft_\d+)\])/im;
+const PARKED_DRAFT_TEXT_RE = /\b(patch_draft_\d+)\b/i;
+const RUNTIME_TRACE_OBS_RE = /\b(?:trace(?:\s*\.\s*diff)?|probe(?:\s*\.\s*(?:xray|why|diff|test))?|lab\s*\.\s*bisect)\s*\(|\?rev=/;
+const ADVERSARIAL_CHECK_RE = /\b(?:verify\s*\.\s*(?:perturb|race)|probe\s*\.\s*fuzz|fc\s*\.\s*(?:assert|property|check|integer|float|double|string|array|record)|fast-check|new\s+Decimal\b|Decimal\s*\()/;
+const MONEY_SCALING_RE = /(?:\*\s*100\b|\/\s*100\b|\btoFixed\s*\(|\bcents?\b|\bbps\b|\bbasisPoints\b|\broundHalf|\bpriceCents\b|\bamountCents\b|\bcurrency\b)/i;
+const PERSISTENCE_CONCURRENCY_RE = /(?:\bsqlite\b|\bDatabaseSync\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\brenameSync\b|\b(?:class|interface|const|let|var)\s+[A-Za-z0-9_]*Store\b|\bnew\s+[A-Za-z0-9_]*Store\b|\.\s*seq\b|\bnextSeq\b|\blastSeq\b|\bwal\b|\bjournal\b|\bmutex\b|\blockFile\b|\bcheckpoint\b)/;
+const STRUCTURED_HELPER_ALREADY_USED_RE = /(?:\.\s*(?:sql|tables|table|jsonLd|yaml|jsonc|toml)\s*\(|\.\s*\$\s*\(|(?<![.\w])sql\s*\(|fs\s*\.\s*readJsonl\s*\(|::rows\[)/;
+const STRUCTURED_FILE_PATH_RE = /["'`]?([A-Za-z0-9_./-]+\.(?:jsonl|ndjson|jsonc|json|csv|html|htm|yaml|yml|toml)|\.cache\/web\/[A-Za-z0-9_./-]+)["'`]?/i;
+
+function detectAdHocStructuredParse(rawSource: string): AdHocParseSignal | null {
+  const src = String(rawSource ?? "");
+  if (!src.trim()) return null;
+  if (STRUCTURED_HELPER_ALREADY_USED_RE.test(src)) return null;
+
+  const fileMatch = STRUCTURED_FILE_PATH_RE.exec(src);
+  if (!fileMatch?.[1]) return null;
+  const targetPath = fileMatch[1].replace(/^\.\//, "");
+  const lower = targetPath.toLowerCase();
+
+  const isHtml = lower.endsWith(".html") || lower.endsWith(".htm") || lower.includes(".cache/web/");
+  const isYaml = lower.endsWith(".yaml") || lower.endsWith(".yml");
+  const isJsonc = lower.endsWith(".jsonc");
+  const isToml = lower.endsWith(".toml");
+  const isCsv = lower.endsWith(".csv");
+  const isJsonl = lower.endsWith(".jsonl") || lower.endsWith(".ndjson");
+  const isJson = lower.endsWith(".json");
+
+  if (isHtml) {
+    if (
+      /\.match(?:All)?\s*\(\s*\/<|new\s+RegExp\s*\(\s*['"]<|\/<(?:table|tr|td|th|div|a|h[1-6]|script|meta|span|li|p)[^/\n]*\/|\bgrep\s+-[a-zA-Z]*[oPE][^|\n]*</i.test(src)
+    ) {
+      return { format: "html", targetPath, patternKind: "manual HTML regex scraping" };
+    }
+    return null;
+  }
+
+  if (isYaml || isJsonc || isToml) {
+    if (
+      /\.split\s*\(\s*(?:['"](?:\\r)?\\n['"]|\/\\r\?\\n\/)\s*\)[\s\S]{0,240}(?:\.match|\.exec|\.split\s*\(\s*['"]:['"]\s*\)|startsWith)|new\s+RegExp|\/^\s*\\s\*\[?\\w|\bgrep\s+-[a-zA-Z]*\s+['"]\^/i.test(src)
+    ) {
+      const format: AdHocParseFormat = isYaml ? "yaml" : isJsonc ? "jsonc" : "toml";
+      return { format, targetPath, patternKind: `manual ${format.toUpperCase()} line/regex parsing` };
+    }
+    return null;
+  }
+
+  if (isJsonl || isJson || isCsv) {
+    const hasSplitJsonLoop =
+      /\.split\s*\(\s*(?:['"](?:\\r)?\\n['"]|\/\\r\?\\n\/)\s*\)[\s\S]{0,280}(?:JSON\.parse|\.split\s*\(\s*['"],['"]\s*\))/.test(src)
+      || /\bfor\b[\s\S]{0,180}(?:json\.loads|JSON\.parse|\.split\s*\(\s*['"],['"]\s*\))/.test(src)
+      || /\bawk\b[\s\S]{0,120}-F|\bpython3?\s+-c\b[\s\S]{0,260}(?:json\.loads|csv\.reader|split\(['"](?:\\r)?\\n['"]\))/.test(src);
+    if (hasSplitJsonLoop) {
+      const format: AdHocParseFormat = isJsonl ? "jsonl" : isCsv ? "csv" : "json";
+      return { format, targetPath, patternKind: `manual split/${format === "csv" ? "column" : "JSON.parse"} loop` };
+    }
+  }
+
+  return null;
+}
 
 function shortHash(text: string): string {
   return createHash("sha256").update(String(text ?? "")).digest("hex").toUpperCase().slice(0, 8);
@@ -361,6 +462,21 @@ export class SignalRingBuffer {
   private subagentReceiptsSinceReanchor = 0;
   private readonly capacity: number;
 
+  // Stage 2C 4-signal smart recommender state
+  private activeParkedDraft: ParkedDraftSignal | null = null;
+  private lastReadPaths: string[] = [];
+  private lastEditPaths: string[] = [];
+  private lastEditUsedResume = false;
+  private readonly editsInGuessLoopByFile = new Map<string, number>();
+  private failingTestsInGuessLoop = 0;
+  private lastFailingTestCmd = "";
+  private lastGuessLoopFile = "";
+  private runtimeObsInGuessLoop = 0;
+  private readonly highRiskFiles = new Map<string, Set<HighRiskCategory>>();
+  private highRiskTestsRanAfterEdit = false;
+  private highRiskAdversarialRanAfterEdit = false;
+  private lastAdHocStructuredParse: AdHocParseSignal | null = null;
+
   constructor(capacity = SIGNAL_RING_CAPACITY) {
     this.capacity = capacity;
     this.buffer = new Array<SignalRecord | undefined>(capacity);
@@ -422,6 +538,19 @@ export class SignalRingBuffer {
     this.consecutiveEditTurns = 0;
     this.lastVerifyOrGraphTurn = -999;
     this.subagentReceiptsSinceReanchor = 0;
+    this.activeParkedDraft = null;
+    this.lastReadPaths = [];
+    this.lastEditPaths = [];
+    this.lastEditUsedResume = false;
+    this.editsInGuessLoopByFile.clear();
+    this.failingTestsInGuessLoop = 0;
+    this.lastFailingTestCmd = "";
+    this.lastGuessLoopFile = "";
+    this.runtimeObsInGuessLoop = 0;
+    this.highRiskFiles.clear();
+    this.highRiskTestsRanAfterEdit = false;
+    this.highRiskAdversarialRanAfterEdit = false;
+    this.lastAdHocStructuredParse = null;
   }
 
   size(): number {
@@ -449,6 +578,10 @@ export class SignalRingBuffer {
     }
     this.inFlightParallelCalls = 0;
     this.consecutiveEditTurns = 0;
+    this.lastAdHocStructuredParse = null;
+    this.lastReadPaths = [];
+    this.lastEditPaths = [];
+    this.lastEditUsedResume = false;
     this.push({ kind: "user_turn", summary: String(promptText ?? "").slice(0, 80) });
   }
 
@@ -552,6 +685,10 @@ export class SignalRingBuffer {
     this.lastEditDeltaSloc = 0;
     this.lastMutationIsNonTest = false;
     this.runtimeProbesBeforeTool = this.runtimeProbesRun;
+    this.lastReadPaths = [];
+    this.lastEditPaths = [];
+    this.lastEditUsedResume = false;
+    this.lastAdHocStructuredParse = null;
 
     // 1. Track subagent HostReceipts for boundary-reanchor-capsule
     if (!failed && isSubagentHostReceipt(toolName, text, event)) {
@@ -565,6 +702,12 @@ export class SignalRingBuffer {
     if (toolName === "refs" || (toolName === "lsp_validate" && !isLspValidateFailure(event))) {
       this.lastVerifyOrGraphTurn = this.turn;
       this.consecutiveEditTurns = 0;
+      if (toolName === "lsp_validate") {
+        this.editsInGuessLoopByFile.clear();
+        this.failingTestsInGuessLoop = 0;
+        this.lastFailingTestCmd = "";
+        this.runtimeObsInGuessLoop = 0;
+      }
     }
 
     // 3. Track read slices for Keyhole Ratio
@@ -578,6 +721,7 @@ export class SignalRingBuffer {
       for (const rawSel of rawPaths) {
         const key = normalizePathKey(rawSel);
         if (!key) continue;
+        this.lastReadPaths.push(key);
         const f = this.getOrCreateFile(key);
         const ranges = parseLineRangeSelectors(rawSel);
         if (ranges.length > 0) {
@@ -634,6 +778,21 @@ export class SignalRingBuffer {
         this.lastToolTargetPath = p;
         this.lastToolTargetHash = f.lastHash;
         this.lastMutationIsNonTest = !f.isTest;
+        if (!f.isTest) {
+          this.editsInGuessLoopByFile.set(p, (this.editsInGuessLoopByFile.get(p) ?? 0) + 1);
+          this.lastGuessLoopFile = p;
+          const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
+          let addedHighRisk = false;
+          if (MONEY_SCALING_RE.test(body)) { cats.add("money"); addedHighRisk = true; }
+          if (PERSISTENCE_CONCURRENCY_RE.test(body)) { cats.add("persistence"); addedHighRisk = true; }
+          if (addedHighRisk) {
+            this.highRiskFiles.set(p, cats);
+            this.highRiskTestsRanAfterEdit = false;
+            this.highRiskAdversarialRanAfterEdit = false;
+          }
+        } else if (ADVERSARIAL_CHECK_RE.test(body)) {
+          this.highRiskAdversarialRanAfterEdit = true;
+        }
       }
       this.lastMutationLines = lineCount;
       this.lastEditDeltaSloc = lineCount;
@@ -641,35 +800,128 @@ export class SignalRingBuffer {
     }
 
     // 5. Track edit mutations (Keyhole Ratio + complexity/clone delta)
-    if (toolName === "edit" && !failed) {
+    if (toolName === "edit") {
       const editInput = typeof input.input === "string" ? input.input : "";
+      const resumeMatch = RESUME_DRAFT_INPUT_RE.exec(editInput);
+      const det = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
+      const sc = event.structuredContent && typeof event.structuredContent === "object"
+        ? (event.structuredContent as Record<string, unknown>)
+        : undefined;
+      const resumedDraftId =
+        (typeof det?.resumedDraftId === "string" && det.resumedDraftId)
+        || (typeof sc?.resumedDraftId === "string" && sc.resumedDraftId)
+        || resumeMatch?.[1]
+        || resumeMatch?.[2]
+        || "";
+      this.lastEditUsedResume = Boolean(resumedDraftId);
       const metrics = parseEditDeltaMetrics(editInput);
       const editedPaths = metrics.files.length > 0 ? metrics.files : extractEditedPaths(event);
-      this.lastEditDeltaSloc = metrics.deltaSloc;
-      this.lastMutationLines = metrics.addedLines.length;
-      const newShingles = extractAddedShingles(metrics.addedLines);
-      let anyNonTest = false;
-      for (const rawP of editedPaths) {
-        const p = normalizePathKey(rawP);
-        if (!p) continue;
-        const f = this.getOrCreateFile(p);
-        f.editCount += 1;
-        f.totalLines = Math.max(f.totalLines, f.totalLines + Math.max(0, metrics.deltaSloc));
-        f.lastComplexityDelta = metrics.complexityDelta;
-        f.complexityDeltaTotal += Math.max(0, metrics.complexityDelta);
-        for (const s of newShingles) {
-          if (f.addedShingles.has(s)) f.cloneBlockCount += 1;
-          else if (f.addedShingles.size < 2000) f.addedShingles.add(s);
+      this.lastEditPaths = editedPaths.map((p) => normalizePathKey(p)).filter(Boolean);
+
+      // Track auto-parked patch_draft_N on atomic multi-file preflight/syntax failure
+      const parkedDraftId =
+        (typeof det?.parkedDraftId === "string" && det.parkedDraftId)
+        || (typeof sc?.parkedDraftId === "string" && sc.parkedDraftId)
+        || (failed && /\b(?:parked|RESUME)\b/i.test(text) ? (PARKED_DRAFT_TEXT_RE.exec(text)?.[1] ?? "") : "");
+      if (parkedDraftId && !resumedDraftId) {
+        const rawFilesList = Array.isArray(det?.files)
+          ? (det!.files as Array<Record<string, unknown>>)
+          : Array.isArray(sc?.files)
+            ? (sc!.files as Array<Record<string, unknown>>)
+            : [];
+        const failedSet = new Set<string>();
+        const parkedSet = new Set<string>();
+        for (const item of rawFilesList) {
+          const fp = normalizePathKey(typeof item?.path === "string" ? item.path : "");
+          if (!fp) continue;
+          const st = String(item?.status ?? "").toLowerCase();
+          if (st === "error" || st === "failed" || st === "rejected") failedSet.add(fp);
+          else if (st === "parked" || st === "validated" || st === "staged" || st === "ok") parkedSet.add(fp);
         }
-        f.lastHash = shortHash(`${p}:${f.editCount}:${metrics.addedLines.length}`);
-        this.mutatedFiles.add(p);
-        this.lastMutatedFileKey = p;
-        this.lastToolTargetPath = p;
-        this.lastToolTargetHash = f.lastHash;
-        if (!f.isTest) anyNonTest = true;
+        for (const m of text.matchAll(/(?:failed|error|stale|syntax\s+error)[^\n]{0,40}?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)/gi)) {
+          const fp = normalizePathKey(m[1] ?? "");
+          if (fp) failedSet.add(fp);
+        }
+        if (parkedSet.size === 0) {
+          for (const ep of this.lastEditPaths) {
+            if (!failedSet.has(ep)) parkedSet.add(ep);
+          }
+        }
+        const countFromDetails =
+          typeof det?.parkedCount === "number"
+            ? det.parkedCount
+            : typeof sc?.parkedCount === "number"
+              ? sc.parkedCount
+              : 0;
+        const countFromText = Number(/(\d+)\s+(?:valid|validated|parked)\s+file/i.exec(text)?.[1] ?? 0);
+        const parkedCount = Math.max(countFromDetails, countFromText, parkedSet.size);
+        this.activeParkedDraft = {
+          draftId: parkedDraftId,
+          parkedFiles: [...parkedSet],
+          failedFiles: [...failedSet],
+          parkedCount,
+          parkedAtSeq: this.seq + 1,
+          resumed: false,
+        };
+      } else if (!failed && resumedDraftId && this.activeParkedDraft) {
+        if (this.activeParkedDraft.draftId.toLowerCase() === resumedDraftId.toLowerCase()) {
+          this.activeParkedDraft = null;
+        }
       }
-      this.lastMutationIsNonTest = anyNonTest;
-      this.consecutiveEditTurns += 1;
+
+      if (!failed) {
+        const addedBody = metrics.addedLines.join("\n");
+        this.lastEditDeltaSloc = metrics.deltaSloc;
+        this.lastMutationLines = metrics.addedLines.length;
+        const newShingles = extractAddedShingles(metrics.addedLines);
+        let anyNonTest = false;
+        for (const rawP of editedPaths) {
+          const p = normalizePathKey(rawP);
+          if (!p) continue;
+          const f = this.getOrCreateFile(p);
+          f.editCount += 1;
+          f.totalLines = Math.max(f.totalLines, f.totalLines + Math.max(0, metrics.deltaSloc));
+          f.lastComplexityDelta = metrics.complexityDelta;
+          f.complexityDeltaTotal += Math.max(0, metrics.complexityDelta);
+          for (const s of newShingles) {
+            if (f.addedShingles.has(s)) f.cloneBlockCount += 1;
+            else if (f.addedShingles.size < 2000) f.addedShingles.add(s);
+          }
+          f.lastHash = shortHash(`${p}:${f.editCount}:${metrics.addedLines.length}`);
+          this.mutatedFiles.add(p);
+          this.lastMutatedFileKey = p;
+          this.lastToolTargetPath = p;
+          this.lastToolTargetHash = f.lastHash;
+          if (!f.isTest) {
+            anyNonTest = true;
+            this.editsInGuessLoopByFile.set(p, (this.editsInGuessLoopByFile.get(p) ?? 0) + 1);
+            this.lastGuessLoopFile = p;
+            const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
+            let addedHighRisk = false;
+            if (MONEY_SCALING_RE.test(addedBody)) { cats.add("money"); addedHighRisk = true; }
+            if (PERSISTENCE_CONCURRENCY_RE.test(addedBody)) { cats.add("persistence"); addedHighRisk = true; }
+            if (addedHighRisk) {
+              this.highRiskFiles.set(p, cats);
+              this.highRiskTestsRanAfterEdit = false;
+              this.highRiskAdversarialRanAfterEdit = false;
+            }
+          } else if (ADVERSARIAL_CHECK_RE.test(addedBody)) {
+            this.highRiskAdversarialRanAfterEdit = true;
+          }
+        }
+        const verifyObj = det?.verify && typeof det.verify === "object" ? (det.verify as Record<string, unknown>) : undefined;
+        if (verifyObj?.ok === true && this.highRiskFiles.size > 0) {
+          this.highRiskTestsRanAfterEdit = true;
+        }
+        if (verifyObj?.ok === true) {
+          this.editsInGuessLoopByFile.clear();
+          this.failingTestsInGuessLoop = 0;
+          this.lastFailingTestCmd = "";
+          this.runtimeObsInGuessLoop = 0;
+        }
+        this.lastMutationIsNonTest = anyNonTest;
+        this.consecutiveEditTurns += 1;
+      }
     }
 
     // 6. Track codemode scripts, probes, early-line failures, and 3-gram Jaccard
@@ -701,6 +953,18 @@ export class SignalRingBuffer {
       if (/\b(?:verify|probe|lsp_validate)\b/i.test(code) && !failed) {
         this.lastVerifyOrGraphTurn = this.turn;
       }
+      if (!failed && RUNTIME_TRACE_OBS_RE.test(code)) {
+        this.runtimeObsInGuessLoop += 1;
+        this.editsInGuessLoopByFile.clear();
+        this.failingTestsInGuessLoop = 0;
+      }
+      if (!failed && ADVERSARIAL_CHECK_RE.test(code)) {
+        this.highRiskAdversarialRanAfterEdit = true;
+      }
+      if (!failed && this.highRiskFiles.size > 0 && (VERIFY_OR_TEST_BASH_RE.test(code) || PROBE_SAVE_OR_TEST_RE.test(code))) {
+        this.highRiskTestsRanAfterEdit = true;
+      }
+      this.lastAdHocStructuredParse = detectAdHocStructuredParse(code);
       if (codeLines > 0) {
         this.runtimeProbesRun += 1;
         if (this.lastForkTurn >= 0 && this.turn >= this.lastForkTurn) {
@@ -796,7 +1060,23 @@ export class SignalRingBuffer {
       }
       if (!failed && VERIFY_OR_TEST_BASH_RE.test(cmd)) {
         this.lastVerifyOrGraphTurn = this.turn;
+        this.editsInGuessLoopByFile.clear();
+        this.failingTestsInGuessLoop = 0;
+        this.lastFailingTestCmd = "";
+        this.runtimeObsInGuessLoop = 0;
+        if (this.highRiskFiles.size > 0) {
+          this.highRiskTestsRanAfterEdit = true;
+        }
+        if (ADVERSARIAL_CHECK_RE.test(cmd)) {
+          this.highRiskAdversarialRanAfterEdit = true;
+        }
+      } else if (failed && VERIFY_OR_TEST_BASH_RE.test(cmd)) {
+        this.lastFailingTestCmd = cmd.trim();
+        if (this.editsInGuessLoopByFile.size > 0) {
+          this.failingTestsInGuessLoop += 1;
+        }
       }
+      this.lastAdHocStructuredParse = detectAdHocStructuredParse(cmd);
 
       this.lastScriptTool = "bash";
       this.lastScriptLines = cmdLines;
@@ -871,6 +1151,23 @@ export class SignalRingBuffer {
     const turnsSinceVerifyOrGraph =
       this.lastVerifyOrGraphTurn >= 0 ? Math.max(0, this.turn - this.lastVerifyOrGraphTurn) : 999;
 
+    const guessEditCount = this.lastGuessLoopFile ? (this.editsInGuessLoopByFile.get(this.lastGuessLoopFile) ?? 0) : 0;
+    const blindGuessLoopTarget: BlindGuessLoopSignal | null =
+      this.lastGuessLoopFile && guessEditCount >= 2 && this.failingTestsInGuessLoop >= 2 && this.lastFailingTestCmd
+        ? {
+            file: this.lastGuessLoopFile,
+            editCount: guessEditCount,
+            failingTestCount: this.failingTestsInGuessLoop,
+            failingTestCmd: this.lastFailingTestCmd,
+            runtimeObservations: this.runtimeObsInGuessLoop,
+          }
+        : null;
+
+    const highRiskCategorySet = new Set<HighRiskCategory>();
+    for (const cats of this.highRiskFiles.values()) {
+      for (const c of cats) highRiskCategorySet.add(c);
+    }
+
     return {
       turn: this.turn,
       lastToolName: this.lastToolName,
@@ -910,6 +1207,24 @@ export class SignalRingBuffer {
         turnsSinceVerifyOrGraph,
       },
       subagentReceiptsSinceReanchor: this.subagentReceiptsSinceReanchor,
+      activeParkedDraft: this.activeParkedDraft
+        ? {
+            ...this.activeParkedDraft,
+            parkedFiles: [...this.activeParkedDraft.parkedFiles],
+            failedFiles: [...this.activeParkedDraft.failedFiles],
+          }
+        : null,
+      lastReadPaths: [...this.lastReadPaths],
+      lastEditPaths: [...this.lastEditPaths],
+      lastEditUsedResume: this.lastEditUsedResume,
+      blindGuessLoopTarget,
+      highRiskDomainEdits: {
+        files: [...this.highRiskFiles.keys()],
+        categories: [...highRiskCategorySet],
+        testsRanAfterEdit: this.highRiskTestsRanAfterEdit,
+        adversarialCheckRanAfterEdit: this.highRiskAdversarialRanAfterEdit,
+      },
+      lastAdHocStructuredParse: this.lastAdHocStructuredParse ? { ...this.lastAdHocStructuredParse } : null,
       seq: this.seq,
     };
   }

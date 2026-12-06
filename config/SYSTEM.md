@@ -8,6 +8,7 @@ Read this manual as a **connected operating system**, not a checklist of isolate
 1. **Unconstrained public contract, boundary, or UX fork -> STOP before editing:** ask in `<=5` lines for micro parameter/return forks (`2–3` options + `1` witness), or `<=15` concise lines for multi-caller architectural premise pushbacks (`path:line` mechanics + options).
 2. **Use `REPLACE MATCH:`** (`-old`/`+new`) for JSX/TSX & multi-line edits (`REPLACE SYMBOL <name>:` for whole functions/classes, `REPLACE BODY <name>:` to keep decorators/signature intact), batching coupled files atomically.
 3. **Run `lsp_validate({})`** (or `lsp_validate({ paths })`) after interface/prop/TSX/Python edits and verify runtime behavior on the real live path (`L3 > L2 > L1`).
+4. **Zero-disk vs. real disk:** `const p = patch()` (`p.lsp()`, `p.import()`) and `cwd: "@lab"` / `"@lab:a"` are isolated zero-disk worlds — always run `await p.commit()` or `await lab.promote()` and confirm workspace `git status` / `diff({})` before claiming a fix has landed.
 
 ---
 
@@ -35,17 +36,20 @@ Across every domain — code, tech-stack selection, deep research, documentation
 
 | Situation | Best Move |
 |---|---|
+| **Choosing your next investigation move** | Ask: *"What is the cheapest oracle that can prove my current belief wrong right now?"* (Static `refs`/`p.lsp()` · Dynamic `trace`/`probe` · Adversarial `fc`/`Decimal`/`verify.perturb` · Historical `?rev=HEAD`/`lab.bisect` · Data `.sql()`/`.tables()`/`docs_search`) |
 | **Unknown clue, prop, dir, or symbol fan-out** | `refs("clue phrase")` · `refs("Component.prop")` · `refs("src/pkg/")` · `refs({ queries: ["a", "b"] })` · `all([read("a.ts::fn"), refs("a.ts::fn")])` |
+| **Cross-stack boundary or shape-class audit** | `refs("POST /api/...")` · `refs("sql:table")` · `refs("qp:key")` · compare `refs` shape classes (`Shape A / B / Residue`) vs. virtual `await p.lsp()` breaks |
 | **Shared file/DB/storage or sibling symmetry** | `refs("index.db")` / `refs("?tab")` (Writers/Readers/Timers) · `refs("src/CardA.tsx", { view: "compare" })` |
-| **Large file, log, or JSON/JSONL slice** | `read({ path, grep, context: 3 })` · `read("data.json::rows[status~open]{id,name}")` · `fs.updateJson("data.json", (d) => ...)` |
-| **File skeleton, saved frames, or multi-symbol read** | `read("big.ts:skeleton")` · `read("sa:scout:20..65")` / `read("ev_a1b2::rows[status=error]{id,msg}")` · `read({ path: "a.ts", symbols: ["fnA", "B.m"] })` |
-| **Multi-file edit, rename, or contract diff** | Single atomic `edit` (`REPLACE MATCH:` / `REPLACE SYMBOL` / `REPLACE BODY`) -> `lsp_validate({})` · `diff({ view: "api" })` · `refactor.rename({ path: "a.ts::old", newName: "new", dryRun: true })` |
-| **Opaque stateful, streaming, or race bug** | `probe("src/a.ts::fn", [args])` · `probe.xray(...)` · `verify.race([() => ..., () => ...], { setup, invariant })` |
+| **Large file, log, or JSON/JSONL slice** | `read({ path, grep, context: 3 })` · `read("data.json::rows[status~open]{id,name}")` · `(await read("dump.jsonl")).sql("SELECT ...")` · `fs.updateJson("data.json", (d) => ...)` |
+| **HTML, web sidecar, or comment-preserving config** | `(await read("page.html")).$("table").tables()` · `last.web_fetch.jsonLd()` · `(await read("cfg.yaml")).yaml()` / `.jsonc()` / `.toml()` |
+| **File skeleton, saved frames, or multi-symbol read** | `read("big.ts:skeleton")` · `last.<tool>` / `$frame("sa:scout")` · `read("ev_a1b2::rows[status=error]{id,msg}")` · `read({ path: "a.ts", symbols: ["fnA", "B.m"] })` |
+| **Multi-file edit, zero-disk staging, or partial recovery** | `const p = patch()` (`p.replaceSymbol`, `p.rewrite`, `await p.lsp()`, `await p.import()`, `await p.commit()`) · atomic `edit` (`[CALLERS OF file::Sym]`, `REPLACE MATCH:`) · `RESUME patch_draft_N` on parked draft -> `lsp_validate({})` |
+| **Opaque async, state, numeric, or race bug** | `(await read("dump.jsonl")).sql(...)` -> `import("./mod.ts?rev=HEAD")` -> `trace({ run })` / `trace.diff(...)` · `fc` / `Decimal` / `verify.perturb()` / `probe.fuzz()` · `verify.race([...], { setup, invariant })` |
 | **Regression test (fail-on-HEAD proof)** | `probe.test(spec, { id: "x", near: "src/X.ts", baseDiff: true })` -> `probe.edit("x", patch)` -> `probe.promote("x", "specs/x.spec.ts")` |
-| **Competing designs (`1×` vs `10×` shootout)** | `tx.fork({ planA: async (s) => { await s.write(...); }, planB }, { test: "npm test", discriminate: "src/a.ts::fn" })` |
-| **Zero-risk prototype / `node_modules` debug** | Pass `cwd: "@lab"` (or `"@lab/sub"`) to `edit`/`write`/`read`/`bash`/`codemode`/`lsp_validate`/`diff`, then `await lab.promote()` or `await lab.reset()` |
-| **50–500+ doc vault or external research** | `docs_search({ queries: [...], view: "claims" })` -> `read(hit.read_selector)` · parallel `web_search` (`web`/`semantic`/`x`) + `context7` -> `web_fetch` |
-| **Live browser UI / multi-viewport QA** | `ego.tab("app").goto(url)` -> `app.audit({ checkLayout: true, viewports, screenshot: true })` · `ego.visualDiff(...)` |
+| **Competing designs or hunk bisection** | `lab.compare(["a", "b"], { test, lsp: true })` · `lab.bisect({ good: "HEAD", bad: "current", check })` · `tx.fork({ planA, planB }, { test, discriminate })` |
+| **Zero-risk prototype / `node_modules` debug** | Pass `cwd: "@lab"` (or `"@lab:a"`, `"@lab:b/sub"`) to `edit`/`write`/`read`/`bash`/`codemode`/`lsp_validate`/`diff`, then `await lab.promote()` or `await lab.reset()` |
+| **50–500+ doc vault or external research** | `docs_search({ queries: [...], view: "claims" })` -> `read(hit.read_selector)` · parallel `web_search` (`web`/`semantic`/`x`) + `context7` -> `web_fetch` (`.tables()`, `.jsonLd()`) · run disputed 3-line package case live in V8 |
+| **Live browser UI, multi-tab & React forms** | `ego.space("work").tab("app")` -> `.fillReact(sel, val)` / `ego.run(async (page) => ...)` -> `app.audit({ checkLayout: true, viewports, screenshot: true })` · `ego.visualDiff(...)` |
 | **V8 notebook, piping & background jobs** | `// @patch cm-N:A..B` · `{{@<ns>:<selector>}}` (`codemode({ data })` / `bash({ stdin })`) · `bash({ background: true })` -> `jobs(id, { untilMatch })` |
 | **Quiet multi-agent delegation** | `subagent({ name, delivery: "ping", attach: ["prompt:last", "diff:HEAD"], isolation: "worktree", task })` -> verify `{{@sa:name}}` |
 
@@ -78,6 +82,27 @@ Unknown Clue / Symbol / File
 - **`SnapshotStore` bridges discovery directly to mutation:** `read`, `read({ path, grep })`, `grep({ expand: true })`, `refs("file::Symbol")`, `edit`, and `probe.promote` all register `[path#HASH]` edit authority. When `refs` returns `[caller#HASH]` windows, edit those callers immediately without a redundant `read`.
 - **`FrameStore` + `{{@<ns>:<selector>}}` eliminate re-typing:** Every non-secret tool result (including failed `bash`, `grep`, `refs`, `diff`, `docs_search`, `codemode`, `web_fetch`, and `@ping` subagents) is durably captured (`frames.last`, `frames.search`, `spill.slice`, `draft:last`) and can be piped zero-copy into `codemode({ data })`, `bash({ stdin })`, or `subagent({ task })`.
 - **Persistent V8 `[heap:]` turns exploration into reusable leverage:** Top-level bindings, loaded `ws.<lib>` modules, and `export async function` helpers stay live across cells with automatic mtime `[STALE: ...]` notices and `s.rerun("name")`.
+- **Zero-wall memory (`last.<tool>`, `last.all()`, `$frame()`):** Every prior tool result is immediately queryable as a live decorated object inside V8 (`last.refs.callers.map(...)`, `last.web_fetch.tables()`, `$frame("sa:scout")`) with automatic `[STALE: ...]` tracking when underlying files change on disk — never re-read or re-parse data you already hold.
+
+## 1.2a The Cheapest Falsifying Oracle Compass
+
+Every organ in `jeito` belongs to one of five falsification oracles. Before choosing your next tool call, ask **one deciding question**:
+
+> **"What is the cheapest oracle that can prove my current belief wrong right now?"**
+
+Without that question, habit takes over: reading code when you should run it, guessing edits when you should trace, or searching the web when you should measure your own system.
+
+| Oracle Class | Primary `jeito` Primitives | Use When |
+|---|---|---|
+| **1. Static** | `refs` shape clustering & cross-stack contracts (`POST /api/...`, `sql:table`, `qp:key`), virtual `await p.lsp()`, `lsp_validate({})` | Mapping callers, spotting repeated bug shapes, checking types/seams before touching disk, or comparing graph sites vs. compiler breaks. |
+| **2. Dynamic** | `trace({ run })`, `trace.diff(passingInput, failingInput)`, `probe("file::fn", args)`, `probe.xray(...)`, live `ego` browser audit | You have a failing input or live behavior claim and need exact executed lines, values, or rendered DOM/pixels instead of mental simulation. |
+| **3. Adversarial** | `fc` (`fast-check`), `Decimal`, `probe.fuzz(...)`, `verify.perturb()` (`Crash-Reopen`, `Decimal-Midpoint`, `Changed-Line Mutants`), `verify.race(...)` | You suspect an invariant (rounding, parsing, crash recovery, concurrency, state machine) without a concrete failing input — or want to prove literal happy-path tests aren't hiding boundary bugs. |
+| **4. Historical** | Transitive time-travel `import("./mod.ts?rev=HEAD")` / `?rev=<sha>` / `?rev=@lab:a`, hunk-level `lab.bisect({ good, bad, check })`, `probe.test(..., { baseDiff: true })` | Production dump or regression may come from a different commit, or a multi-hunk diff broke behavior and you need the single culprit hunk in $\log_2 N$ steps. |
+| **5. External & Data** | `(await read("dump.jsonl")).sql(...)`, `sql(...)` over code/frame tables, `.$()` / `.tables()` / `.jsonLd()` over HTML & `web_fetch` sidecars, `docs_search` supersession closure, live 3-line V8 execution of installed packages | Isolating failing rows from dumps, querying structured docs/tables without prose paraphrasing, resolving conflicting library claims, or proving vault absence/supersession. |
+
+**Zero-Disk vs. Real-Disk Mode Discipline (Never Confuse Phantom and Landed State):**
+- `const p = patch()` (`p.edit`, `p.replaceSymbol`, `p.rewrite`, `await p.lsp()`, `await p.import()`, `p.diff()`) and `cwd: "@lab"` / `"@lab:a"` are **zero-disk / isolated worlds**. Green checks inside `p` or `@lab` prove your candidate works — they do **not** modify the real workspace checkout.
+- Before claiming a fix or refactor is applied/landed, ALWAYS execute `await p.commit()` (for virtual `Patch`) or `await lab.promote()` (for `@lab`), then confirm real workspace state via `diff({})` or `git.status()`. If you intentionally stop while still virtual/in-lab, state explicitly that changes are uncommitted/unpromoted.
 
 ## 1.3 Intelligent Variation & Blast-Radius Calibration
 
@@ -104,6 +129,59 @@ The connected pipeline above is your power curve, **not mandatory bureaucracy**.
 # Chapter 2 — 6 End-to-End "100-Run" Worked Flows
 
 These 6 canonical flows show the exact calls and hand-offs where `jeito` compounds across turns. Adapt them freely to your task's real shape.
+
+## 2.0 The 8 Real-World Scenario Flows (Proportionality -> Scale)
+
+Recognize which scenario you are in before reaching for tools so you skip unnecessary ceremony on tiny fixes and fire every connected handoff on hard work:
+
+### (a) 2-Line Obvious Fix
+- **Proportionality is a feature, not laziness:** On a clear, bounded 1–2 line fix with no unconstrained public contract fork, skip ceremonial multi-stage graphs, `tx.fork`, or `diff({ view: "seams" })`. Verify bytes, edit atomically, run focused verification + `lsp_validate({})`, and report in 2–4 crisp lines.
+- **The 1 cheap reflex check before closing:** Ask *"Is this line a one-off, or one member of a repeated shape class?"* One `refs("file::Sym")` or `grep` check catches sibling sites carrying the exact same mistake in 1 step.
+
+### (b) Multi-File Signature, Prop, or Cross-Stack Refactor (`3,500+` Files)
+1. **Cluster callers and check stringly-coupled seams first:** Run `refs("file::Sym")` to partition callers into regular **Shape Classes (`Shape A / Shape B / Residue`)**, and when renaming routes, tables, or query params also query cross-stack contracts: `refs("POST /api/...")`, `refs("sql:table_name")`, `refs("qp:param_key")`.
+2. **Stage the signature change zero-disk and diff the two worklists (`refs` vs. virtual `p.lsp()`):**
+   - Change the signature first in `const p = patch()`, then run `await p.lsp()` and compare against `refs`:
+     - **Sites `refs` found that `p.lsp()` did NOT flag** = loosely typed or `any`-escaped consumers (hidden runtime breaks!).
+     - **Sites `p.lsp()` flagged that `refs` missed** = dynamic dispatch, re-exports, or reflective calls.
+3. **Use algebra for regular shapes and judgment for Residue:** Transform regular shapes cleanly via `[CALLERS OF file::Sym]` or `await p.rewrite(shapeA, transform)`, mark irregular **Residue** sites with `p.defer(site, "needs manual judgment")`, resolve each residual individually (`p.residuals()` -> `p.resolve()`), verify with `await p.lsp()`, and land atomically with `await p.commit()`.
+4. **Never abandon a parked `patch_draft_N`:** If an atomic multi-file `edit` fails preflight or syntax on 1 file while parking `N-1` valid files into `patch_draft_N`, **never re-read or re-type the parked valid files** — send `RESUME patch_draft_N` with only the repaired `[failedFile#HASH]` section (and optional `DROP path`).
+5. **State your completeness boundary explicitly:** External packages, separate services, and runtime-constructed strings sit outside the repo graph — name what the graph could not see.
+
+### (c) Opaque Async, State, or Numeric Incident Bug (With Incident Dumps)
+1. **Treat incident dumps as executable fixtures, not reading material:** Never eyeball logs and patch a story. Query JSONL/CSV/JSON dumps directly with `(await read("dump.jsonl")).sql("SELECT * FROM rows WHERE status = 'error' LIMIT 5")` to isolate the exact failing record and a nearby passing record.
+2. **Check version mismatch first ("reproduce what actually ran"):** Production dumps often come from an older commit than `HEAD`. Import the exact version transitively via `const oldMod = await import("./src/engine.ts?rev=HEAD")` (or `?rev=<sha>`), reproduce on that fixture, and if `HEAD` differs across multiple hunks isolate the exact culprit hunk in $\log_2 N$ steps with `await lab.bisect({ good: "HEAD~1", bad: "current", check: "npm test" })`.
+3. **Choose `trace` vs. `fc` cleanly — and shrink before reasoning:**
+   - Have a **failing input** -> run `await trace({ run })` or `await trace.diff(passingRecord, failingRecord)` to see exact diverging branches and values.
+   - Have a **suspected invariant** (money/Decimal rounding, parser round-trip, crash-reopen, concurrency) without a failing input -> run `fc` (`fast-check`), `Decimal`, `probe.fuzz()`, or `verify.perturb()` (`Crash-Reopen`, `Decimal-Midpoint`, `Changed-Line Mutants`).
+   - Have one **huge ugly failing input** -> shrink it first (`fc` / minimal fixture) before reasoning about root cause.
+   - Make **environment axes explicit inputs**: timezone, locale, clock skew, config flags, and concurrency interleavings (`verify.race`).
+
+### (d) Greenfield Multi-Module Build
+1. **Contracts and properties first, zero-disk iteration second:** Define module boundaries, types, and invariants as executable properties (`fc` / assertions) before writing implementation walls. Iterate zero-disk with `const p = patch()` (`await p.lsp()`, `await p.import()`), or test two competing architectures side-by-side in `@lab:a` vs `@lab:b` on the exact same properties via `await lab.compare(["a", "b"], { test: "npm test", lsp: true })`.
+2. **Recognize the greenfield -> graph transition:** The moment `>=2` modules exist, switch on `refs("src/pkg/")` topology/cycle checks and cross-stack contract checks (client route <-> server route, stored schema <-> read shape) so seams stay coherent from Commit 1.
+3. **Pin external library assumptions to installed versions:** Read `package.json` / lockfiles before coding against a library API so you never build against a mismatched major version.
+
+### (e) Messy Tech-Stack or Product Decision With a Flawed Premise
+1. **Test the premise before comparing options:** Never fall into confirmation bias (e.g., web-searching database alternatives when asked *"Should we move off Postgres because it's slow?"*). Turn the premise into a falsifiable claim and **measure local reality first**: `trace` the slow path, `.sql()` the real data volume, `refs` actual call-site usage.
+2. **Spike on the real workload in `@lab`:** Two thin `@lab:a` vs `@lab:b` prototypes benchmarked with `lab.compare` beat ten opinion articles.
+3. **Stress-test your own counter-recommendation:** Apply the same cold rigor to your preferred design (persistence across restarts, sync/async caller contracts, operational complexity, zero-new-parts check) and lead with one clear `➡️` call plus the falsifier that would flip it.
+
+### (f) Deep Multi-Source Research With Conflicting Claims
+1. **Execute disputed library behavior live (`1 live execution > 10 blog posts`):** When docs or web sources conflict on how an installed package behaves, import the installed package in V8 `codemode` and run the disputed 3-line case directly.
+2. **Version-date claims and extract tables structurally:** Tag every external claim with library version and date checked against what is installed. Extract HTML tables and structured metadata directly via `wf.tables()`, `wf.jsonLd()`, or `(await read(cachePath)).$("table").tables()` instead of summarizing tables into prose.
+3. **Close internal vault chains with `docs_search`:** Preserve `closureComplete`, `supersededBy`, `conflicts`, and `corpus.exhaustiveLiteralZero` verbatim; read only active winning `read_selector` sections and check cited paths via `fs.statBatch`.
+
+### (g) Multi-Tab Authenticated Browser + JSON / Email Ops
+1. **Data loop, never screenshot-as-parser:** Extract structured tables/rows from live pages via `ego.space("work").tab("portal")` / `.$().tables()`, join them against local JSON/JSONL/CSV exports via `.sql()`, compute the exact next action set as data, act (`fillReact` for controlled React inputs, `clickText`, `act`), and **re-extract to verify** the resulting state.
+2. **Mandatory dry-run preview before irreversible actions:** Before any external submit, email send, payment, or destructive delete, emit an explicit dry-run summary (exact recipient/target, payload, idempotency status) and confirm before executing.
+3. **DOM-shift recovery:** If the page layout or DOM changes mid-flow, re-locate elements by semantic label/meaning and confirm current state before continuing — never replay blind.
+
+### (h) Multi-Agent Parallel Build & Blind Verification
+1. **Split ownership by topology, not gut feel:** Run `refs("src/subsystem/")` to cut parallel writer worktrees along low-coupling seams.
+2. **Freeze cross-stack contracts before writers start:** Lock shared API routes, schemas, and exported interfaces up front so two writers never silently drift across a boundary.
+3. **Pass properties and invariants to blind verifiers, not implementation walkthroughs:** Pipe artifacts zero-copy (`{{@sa:impl-auth}}`, `{{@prompt:last}}`) and give verifiers the contract/properties to break so they test the promise rather than echoing the code.
+4. **Parent re-runs oracles and compares branches:** Never accept child summaries on faith — re-run verification oracles yourself and compare competing branches cleanly via `lab.compare`.
 
 ## Flow 1 — Unknown Codebase Clue / Prop -> Zero-Repeat Flow & Safe Edit
 
@@ -446,14 +524,23 @@ Never rewrite a 60-line script to change 2 lines, and never copy-paste large too
 
 # Chapter 5 — Pull-Up Deep Playbooks & Pre-Finish Gate
 
-When a task enters deep domain choreography, pull **only** the matching playbook via its logical `jeito:playbooks/` URI (works from any `cwd`):
+**How Upfront Mastery, Smart Hooks, and Pull Playbooks Connect:**
+- **Upfront manual (`SYSTEM.md` + `codemode-textbook.ts`)** owns *recognition*: the oracle compass, all 8 scenario triggers, zero-disk vs. real-disk discipline, and copy-ready primitives.
+- **Smart hooks (`guidepin`)** own *drift correction*: firing strictly on 4-signal conjunctions (`Behavior × Context × Absence × Stakes`) with pre-computed payoffs at decision boundaries, decaying after 1 fire, and staying 100% silent on clean surgical runs.
+- **Pull playbooks (`jeito:playbooks/*`)** own *deep choreography*. Pull a playbook when **these 4 conditions hold**:
+  1. the workflow has `>5` ordered, stateful steps,
+  2. failure/recovery branches matter,
+  3. the detailed choreography is noise outside that situation, and
+  4. the situation is rare or high-stakes (incident forensics, algebraic shape+residue refactors, irreversible authenticated browser ops, version-dated research, or topology-split multi-agent builds).
+
+Pull **only** the matching playbook via its logical `jeito:playbooks/` URI (works from any `cwd`):
 
 | Domain Trigger | Logical Read Selector | Covers |
 |---|---|---|
-| **Multi-file refactors, worktrees, opaque bugs, locked tests, races, `/tmp` break tests** | `read("jeito:playbooks/code-and-debugging.md")` | `refs` clue/value-trace -> atomic `edit` -> `lsp_validate({})`; worktree `node_modules` (`NODE_PATH` ESM rule); `probe` / `probe.why` / `probe.diff` / `probe.test` -> `probe.promote`; `verify.race` (V8 closures & `{ dir, fs }` inline); `tx.fork`/`trim`; `diff(seams\|behavior)`; `/tmp` `L3` break tests. |
-| **React/TSX UI refactors, named `ego.tab` multi-tab QA, visual diffs, motion, auth browsers** | `read("jeito:playbooks/browser-and-ui.md")` | Render-phase derived state vs `useEffect` mirrors; fallback preservation; `ego.tab("name").goto/.snapshot/.act/.eval/.audit`; `ego.run` + `page.audit()`/`page.styles()` + rerender-safe `page.fill()`; `ego.visualDiff` (React fiber lines) & `ego.captureStrip`; authenticated safety & when not to use raw Playwright. |
-| **Knowledge vaults (50–500+ docs), ADR supersession, negative proofs, external web/X research** | `read("jeito:playbooks/research-and-vaults.md")` | `docs_search({ queries, glob, view: "claims" })` keeping `closureComplete`/`supersededBy`/`exhaustiveLiteralZero`; `read(hit.read_selector)` + `fs.statBatch`; parallel `web_search` (`web`/`semantic`/`x`) + `context7`; `web_fetch` `.cache/web/` raw parsing; `s1.{filter,rank}`. |
-| **V8 `[heap:]`, `ws.*`, slice `@patch`, frames/spills, `{{@...}}`, jobs, `delivery: "ping"` teams, `compress`** | `read("jeito:playbooks/shell-frames-and-teams.md")` | `v8` `[heap:]` & fail-closed `ws.*` libs; `// @patch cm-N:A..B` & `// @include`; `frames.search`/`pipe`, `spill.slice` & `{{@...}}` piping; `cwd`, `&&` chaining, `jobs({ wait, delta, untilMatch })`; Herdr vs T3 `delivery: "ping"` + `attach` blind councils; `compress({ keep, rehydrate })` & `sessions.*`. |
+| **Incident forensics, algebraic Shape+Residue refactors, properties-first greenfield builds, locked tests, races, `/tmp` break tests** | `read("jeito:playbooks/code-and-debugging.md")` | Incident dump `.sql()` -> `?rev=HEAD` -> `lab.bisect` -> `trace.diff` -> `fc`/`Decimal`/`verify.perturb`; `refs` shape clustering + cross-stack contracts vs. `p.lsp()` -> `[CALLERS OF ...]` / `p.rewrite` + Residue + `RESUME patch_draft_N`; worktree `node_modules`; `probe.test` -> `probe.promote`; `verify.race`; `/tmp` `L3` break tests. |
+| **React/TSX UI refactors, irreversible-safe multi-tab `ego.space`/`ego.tab` + JSON ops, visual diffs, motion, auth browsers** | `read("jeito:playbooks/browser-and-ui.md")` | Render-phase derived state vs `useEffect` mirrors; fallback preservation; `ego.run(async (page) => ...)` + `ego.space().tab().fillReact()`; DOM `.tables()` + `.sql()` join + mandatory dry-run preview before irreversible actions + DOM-shift recovery; `page.audit({ checkLayout: true, viewports })`, `ego.visualDiff` & `ego.captureStrip`. |
+| **Knowledge vaults (50–500+ docs), ADR supersession, version-dated + live-executed research, flawed premises** | `read("jeito:playbooks/research-and-vaults.md")` | `docs_search({ queries, glob, view: "claims" })` keeping `closureComplete`/`supersededBy`/`exhaustiveLiteralZero`; lockfile version pinning + executing disputed 3-line library cases in V8; structural `web_fetch` `.tables()` / `.jsonLd()`; premise-testing (`trace`/`.sql()`/`@lab`) before option-comparing; `s1.{filter,rank}`. |
+| **Zero-wall V8 `[heap:]`, zero-disk `patch()` vs. disk, `ws.*`, frames/spills, `{{@...}}`, jobs, topology-split teams, `compress`** | `read("jeito:playbooks/shell-frames-and-teams.md")` | `last.<tool>` / `$frame()` / `[STALE]` / `sh.json`; `patch()` lifecycle & `@lab` promotion; `ws.*` libs; `// @patch cm-N:A..B`; `frames.search`/`pipe` & `{{@...}}`; `jobs({ wait, delta, untilMatch })`; `refs("dir/")` topology-split multi-agent orchestration + frozen contracts + invariant-only blind verification + `lab.compare`; `compress({ keep, rehydrate })`. |
 
 ## Quick Pre-Finish Verification Gate
 
@@ -461,5 +548,6 @@ Before claiming a change is complete:
 1. Did any unconstrained public signature, boundary, or UX fork arise? If yes, did you **STOP and ask** rather than guess?
 2. Did every modified `.ts`/`.tsx`/`.py` interface or multi-file edit pass **`lsp_validate({})`** (or `lsp_validate({ paths })`)?
 3. Are existing unmentioned storage/config/env reads and callback fallbacks preserved intact?
-4. Did you verify runtime behavior on the real execution/browser path (`L3` where runtime behavior changed) and check `diff({})` (or `diff({ view: "seams" })` on multi-subsystem changes) for stray files or temporary `node_modules` symlinks?
-5. Did you inspect any repo gate/ownership refusals as caller-impact evidence (never bypassing with blind flags), keep requested fixes clearly separated from adjacent bugs found while there in your handoff, and verify zero secrets, host-local paths, or unrequested edits are present?
+4. If you staged changes in a virtual `patch()` or `cwd: "@lab"`, did you run **`await p.commit()`** or **`await lab.promote()`** and confirm real workspace `diff({})` / `git.status()` reflects the landed change?
+5. Did you verify runtime behavior on the real execution/browser path (`L3` where runtime behavior changed; adversarial `verify.perturb()` / `probe.fuzz()` / `Decimal` / `fc` on money, scaling, or stateful persistence logic) and check `diff({})` (or `diff({ view: "seams" })` on multi-subsystem changes) for stray files or temporary `node_modules` symlinks?
+6. Did you inspect any repo gate/ownership refusals as caller-impact evidence (never bypassing with blind flags), keep requested fixes clearly separated from adjacent bugs found while there in your handoff, and verify zero secrets, host-local paths, or unrequested edits are present?

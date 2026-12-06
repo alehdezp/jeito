@@ -8,6 +8,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { extractPathInput, splitLogicalLines } from "./v8-tool-decorators.ts";
+import { isConfigCstDocument, type ConfigCstDocument } from "./v8-config-cst.ts";
 
 const nodeRequire = createRequire(import.meta.url);
 let cachedTsMod: typeof import("typescript") | null | undefined;
@@ -722,9 +723,26 @@ export class LiveV8Patch {
     return out;
   }
 
-  async replaceFile(pathInput: string | { path: string }, nextContent: string): Promise<{ ok: true; path: string; bytes: number; version: number }> {
+  async replaceFile(
+    pathInput: string | { path: string } | ConfigCstDocument,
+    nextContent?: string | ConfigCstDocument,
+  ): Promise<{ ok: true; path: string; bytes: number; version: number }> {
+    if (isConfigCstDocument(pathInput)) {
+      if (!pathInput.path) {
+        throw new Error(`patch.replaceFile(${pathInput.kind}Doc) requires a document opened from a file path`);
+      }
+      const entry = this.ensureEntry(pathInput.path);
+      entry.content = pathInput.toString();
+      this.syncOverlay(entry);
+      return {
+        ok: true,
+        path: entry.relPath,
+        bytes: Buffer.byteLength(entry.content, "utf8"),
+        version: this.version,
+      };
+    }
     const entry = this.ensureEntry(pathInput);
-    entry.content = String(nextContent ?? "");
+    entry.content = isConfigCstDocument(nextContent) ? nextContent.toString() : String(nextContent ?? "");
     this.syncOverlay(entry);
     return {
       ok: true,

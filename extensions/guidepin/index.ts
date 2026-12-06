@@ -40,6 +40,7 @@ import {
   COMPLETION_CLAIM_GATE_ENTRY_TYPE,
   COMPLETION_CLAIM_GATE_TAG,
   LAB_UNPROMOTED_TAG,
+  PATCH_UNCOMMITTED_TAG,
   createCompletionClaimGate,
   type AssistantMessageLike,
   type CompletionGateEvaluation,
@@ -63,6 +64,10 @@ import {
   STRATEGY_CUSTOM_TYPE,
   createStrategyRuntime,
 } from "./strategy-runtime.ts";
+import {
+  SMART_RECOMMENDER_ENTRY_TYPE,
+  createSmartRecommenderEngine,
+} from "./smart-recommenders.ts";
 
 // Reminders enter once at Pi's persistent conversation boundary. Rewriting
 // the latest user item in each provider request moves the reminder when a new
@@ -73,7 +78,7 @@ export const LENS_ENTRY_TYPE = "harness-partner-lens";
 export const POST_COMPRESS_RECALL_ENTRY_TYPE = "harness-post-compress-recall";
 export const PARENT_FRAMES_MOUNTED_ENTRY_TYPE = "harness-parent-frames-mounted";
 export const HARNESS_NOTE_PREFIX = "[HARNESS-NOTE, NOT USER PROMPT]";
-export { HOOK_ARBITER_SYMBOL, STRATEGY_CUSTOM_TYPE };
+export { HOOK_ARBITER_SYMBOL, SMART_RECOMMENDER_ENTRY_TYPE, STRATEGY_CUSTOM_TYPE };
 const POST_COMPRESS_PIN_MAX_BYTES = 1200;
 const PARENT_FRAMES_MOUNT_MAX_BYTES = 800;
 const ACTIVE_PARENT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -111,6 +116,8 @@ export function isSteerOrAutomatedWakeText(text: string): boolean {
     text.includes("<subagent_report ") ||
     text.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG) ||
     text.trimStart().startsWith(LAB_UNPROMOTED_TAG) ||
+    text.trimStart().startsWith(PATCH_UNCOMMITTED_TAG) ||
+    text.trimStart().startsWith("[smart:") ||
     text.trimStart().startsWith(HARNESS_NOTE_PREFIX)
   );
 }
@@ -757,6 +764,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   const hookArbiter = getGlobalHookArbiter() ?? installGlobalHookArbiter(createHookArbiter());
   const signalBus = new SignalRingBuffer();
   const strategyRuntime = createStrategyRuntime();
+  const smartRecommenders = createSmartRecommenderEngine();
   let isCompacting = false;
   let pendingPostCompressRecall = false;
   let lastObservedCompressedMarkers = 0;
@@ -1185,11 +1193,17 @@ export default function promptRuntime(pi: ExtensionAPI) {
         clusterFiles: trigger.clusterFiles,
         lastCleanHeadSha: trigger.lastCleanHeadSha,
       });
-      reminders.push(
+      const baseInvertMsg =
         trigger.reason === "persistent-failure-fingerprint"
           ? `${TWO_STRIKE_INVERT_REMINDER}\n${trigger.message}`
-          : trigger.message,
-      );
+          : trigger.message;
+      const blindPayoff = smartRecommenders.claimBlindGuessPayoffForInvert(signalSnap, hookArbiter, {
+        sessionId,
+        clusterFiles: trigger.clusterFiles,
+        rawEvent: event as unknown as Record<string, unknown>,
+        rawCtx: ctx as unknown as Record<string, unknown>,
+      });
+      reminders.push(blindPayoff ? `${baseInvertMsg}\n${blindPayoff}` : baseInvertMsg);
       emittedAdvisorySlot = true;
     }
     const spin = spinTracker.observeToolResult(event as never);
@@ -1207,6 +1221,27 @@ export default function promptRuntime(pi: ExtensionAPI) {
           : DUPLICATE_SPIN_REMINDER,
       );
       emittedAdvisorySlot = true;
+    }
+    if (!emittedAdvisorySlot) {
+      try {
+        const smartRes = smartRecommenders.evaluateToolResult(signalSnap, hookArbiter, {
+          sessionId,
+          rawEvent: event as unknown as Record<string, unknown>,
+          rawCtx: ctx as unknown as Record<string, unknown>,
+        });
+        if (smartRes.fired) {
+          pi.appendEntry(SMART_RECOMMENDER_ENTRY_TYPE, {
+            at: Date.now(),
+            recommenderId: smartRes.fired.id,
+            targetHash: smartRes.fired.targetHash,
+            signals: smartRes.fired.signals,
+          });
+          reminders.push(smartRes.fired.text);
+          emittedAdvisorySlot = true;
+        }
+      } catch {
+        // Smart recommender evaluation must never break tool_result flow.
+      }
     }
     if (!emittedAdvisorySlot) {
       try {
@@ -1378,7 +1413,40 @@ export default function promptRuntime(pi: ExtensionAPI) {
       }
     }
 
-    // Priority 2: Compiled conjunctive closeout strategies (e.g. suppressed-fork-closeout.yaml)
+    // Priority 2: 4-Signal Smart Recommenders at settle boundary (e.g. high-risk domain + literal-only tests)
+    try {
+      const smartSettle = smartRecommenders.evaluateBeforeSettle(snap, hookArbiter, {
+        sessionId,
+        assistantMessage: last,
+        completionEval: evaluation,
+        rawEvent: event,
+        rawCtx: ctx,
+      });
+      if (smartSettle.fired) {
+        nudgedForUserTurn = true;
+        pi.appendEntry(SMART_RECOMMENDER_ENTRY_TYPE, {
+          at: Date.now(),
+          via: "agent_before_settle",
+          recommenderId: smartSettle.fired.id,
+          targetHash: smartSettle.fired.targetHash,
+          signals: smartSettle.fired.signals,
+        });
+        return {
+          entries: [
+            {
+              type: "custom_message",
+              customType: SMART_RECOMMENDER_ENTRY_TYPE,
+              recommenderId: smartSettle.fired.id,
+              content: smartSettle.fired.text,
+              display: false,
+            },
+          ],
+          continue: true,
+        };
+      }
+    } catch {}
+
+    // Priority 3: Compiled conjunctive closeout strategies (e.g. suppressed-fork-closeout.yaml)
     try {
       const stratRes = strategyRuntime.evaluateBeforeSettle(snap, hookArbiter, {
         sessionId,
