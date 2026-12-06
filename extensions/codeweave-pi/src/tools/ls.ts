@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, relative, resolve as resolvePathLocal } 
 import { formatBytes } from "../core/scan-policy.ts";
 import { normalizeLsArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
 import { extractMarkdownOperationalPreview } from "../core/markdown-frontmatter.ts";
 import { canonicalNavigationPath, compileLaneCorpusPolicy } from "../core/navigation-corpus-policy.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
@@ -85,7 +86,7 @@ export function registerLsTool(
         return { ...invalid, structuredContent: structuredLsError(validationIssue(invalid)) };
       }
       const effectiveCwd = typeof request.cwd === "string" && request.cwd.trim()
-        ? resolvePathLocal(ctx.cwd, expandTilde(request.cwd.trim()))
+        ? resolveToolCwd(ctx.cwd, request.cwd.trim(), ctx).effectiveCwd
         : ctx.cwd;
       const expandedLsPath = typeof request.path === "string" ? expandTilde(request.path) : undefined;
       const resolved = await resolveNavigationScope(effectiveCwd, expandedLsPath);

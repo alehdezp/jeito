@@ -16,9 +16,11 @@ import {
   splitShellSegmentsWithOps,
   type ToolResultLike,
 } from "./append-salience.ts";
+import { getUnpromotedLabWorkspaceFiles, isLabCwdSpec } from "./lab-workspace.ts";
 
 export const COMPLETION_CLAIM_GATE_ENTRY_TYPE = "harness-completion-claim-gate";
 export const COMPLETION_CLAIM_GATE_TAG = "[completion-claim-gate]";
+export const LAB_UNPROMOTED_TAG = "[lab-unpromoted]";
 
 export type EvidenceTier = "L0_NONE" | "L1_STATIC" | "L2_PROXY_OR_MOCK" | "L2_IN_REPO_TEST" | "L3_LIVE_PROVEN";
 export type HandoffMode =
@@ -56,6 +58,7 @@ export interface CompletionGateEvaluation {
     | "unresolved-failing-test"
     | "unresolved-flaky-suite"
     | "unresolved-lsp-errors"
+    | "lab-unpromoted"
     | "proof-calibration"
     | "fork-ready-for-user"
     | "honest-ceiling-escalation"
@@ -76,6 +79,7 @@ export interface CompletionGateEvaluation {
   unresolvedLspErrorFiles?: string[];
   unresolvedFlakySuites?: UnresolvedBroadSuiteEntry[];
   unresolvedBroadSuites?: UnresolvedBroadSuiteEntry[];
+  unpromotedLabFiles?: string[];
   retractedBeliefs: JustifiedBelief[];
   nudgeMessage?: string;
 }
@@ -1265,6 +1269,11 @@ const LIVE_END_TO_END_CLAIM_RE =
   /\b(?:verified\s+live|loads?\s+(?:cleanly\s+)?in\s+(?:the\s+)?browser|works?\s+end-to-end(?:\s+on\s+real\b)?|confirmed\s+live|live\s+in\s+(?:the\s+)?browser|tested\s+(?:live|against\s+real))\b/i;
 const COMPLETION_CLAIM_GLOBAL_RE = new RegExp(COMPLETION_CLAIM_RE.source, "gi");
 const LIVE_END_TO_END_CLAIM_GLOBAL_RE = new RegExp(LIVE_END_TO_END_CLAIM_RE.source, "gi");
+const LAB_COMPLETION_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?\s+)?(?:fixed|implemented|updated|resolved|completed|applied|patched|landed|finished)\b|(?:fix|change|changes|patch|update)\s+(?:is|are|has\s+been|have\s+been)\s+(?:applied|landed|done|complete|ready|in\s+place)\b)/i;
+const LAB_COMPLETION_CLAIM_GLOBAL_RE = new RegExp(LAB_COMPLETION_CLAIM_RE.source, "gi");
+const LAB_SCOPE_QUALIFIER_RE =
+  /\b(?:only\s+in\s+@lab|in\s+@lab\s+only|still\s+in\s+@lab|unpromoted|not\s+(?:yet\s+)?promoted|sandbox\s+only)\b/i;
 
 const FORK_HANDOFF_RE =
   /👀\s*NEEDS\s+(?:YOUR\s+)?DECISION|\bSpec\s+Fork\b|\bOption\s+A\b[\s\S]{0,160}\bOption\s+B\b|\bWitness\s*:/i;
@@ -1298,6 +1307,42 @@ export function detectUnverifiedCompletionClaim(text: string): { matched: boolea
     }
   }
   return { matched: false };
+}
+
+function detectLabCompletionClaim(text: string): { matched: boolean; snippet?: string } {
+  const strict = detectUnverifiedCompletionClaim(text);
+  if (strict.matched) return strict;
+  if (typeof text !== "string" || !text.trim()) return { matched: false };
+  const stripped = stripFencedCodeBlocks(text);
+  const sentences = stripped
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const sentence of sentences) {
+    if (LAB_SCOPE_QUALIFIER_RE.test(sentence)) continue;
+    for (const clause of splitContrastiveClauses(sentence)) {
+      if (CAVEAT_OR_NEGATION_RE.test(clause) || LAB_SCOPE_QUALIFIER_RE.test(clause)) continue;
+      for (const match of clause.matchAll(LAB_COMPLETION_CLAIM_GLOBAL_RE)) {
+        if (isClauseNegated(clause, match.index ?? 0)) continue;
+        const snippet = sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+        return { matched: true, snippet };
+      }
+    }
+  }
+  return { matched: false };
+}
+
+const LAB_DEP_PATH_RE = /(?:^|\/)(?:node_modules|\.venv|venv|target)(?:\/|$)/i;
+
+function isLabToolEvent(event: ToolResultLike, text: string): boolean {
+  const input = asRecord(event.input);
+  if (isLabCwdSpec(input?.cwd)) return true;
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    const labRec = asRecord(container?.lab);
+    if (labRec?.active === true) return true;
+  }
+  if (/\[\@lab:\s+/i.test(text)) return true;
+  return false;
 }
 
 function detectLiveEndToEndClaim(text: string): { matched: boolean; snippet?: string } {
@@ -1338,6 +1383,8 @@ export function createCompletionClaimGate() {
   let nudgedThisTurn = false;
   let beliefCounter = 0;
   const mutatedFiles = new Map<string, { path: string; seq: number }>();
+  const labMutatedFiles = new Map<string, string>();
+  let realWorkspaceMutationCount = 0;
   const beliefs: JustifiedBelief[] = [];
   const unresolvedFailedTestFiles = new Map<string, UnresolvedFailedTestEntry>();
   const unresolvedLspErrors = new Map<string, { file: string; failedAtSeq: number }>();
@@ -1702,6 +1749,8 @@ export function createCompletionClaimGate() {
       nudgedThisTurn = false;
       beliefCounter = 0;
       mutatedFiles.clear();
+      labMutatedFiles.clear();
+      realWorkspaceMutationCount = 0;
       beliefs.length = 0;
       unresolvedFailedTestFiles.clear();
       unresolvedLspErrors.clear();
@@ -1847,6 +1896,22 @@ export function createCompletionClaimGate() {
         }
 
         const editedPaths = extractEditedPaths(event);
+        if (isLabToolEvent(event, text)) {
+          for (const rawPath of editedPaths) {
+            const norm = normalizeTrackPath(rawPath);
+            if (!norm || LAB_DEP_PATH_RE.test(norm)) continue;
+            labMutatedFiles.set(norm, rawPath);
+          }
+          if (editedPaths.length === 0) {
+            const tagMatch = /\[@lab:\s*([^#\s\]—]+)/.exec(text);
+            if (tagMatch?.[1] && !LAB_DEP_PATH_RE.test(tagMatch[1])) {
+              const norm = normalizeTrackPath(tagMatch[1]);
+              if (norm) labMutatedFiles.set(norm, tagMatch[1]);
+            }
+          }
+          return { seq, retracted: [] };
+        }
+        realWorkspaceMutationCount += 1;
         let hasExecutableEdit = false;
         for (const rawPath of editedPaths) {
           const norm = normalizeTrackPath(rawPath);
@@ -1938,6 +2003,10 @@ export function createCompletionClaimGate() {
       if (toolName === "bash") {
         const input = asRecord(event.input);
         const cmd = typeof input?.command === "string" ? input.command.trim() : "";
+        if (isLabCwdSpec(input?.cwd)) {
+          // Commands executed inside @lab do not mutate or verify the real checkout.
+          return { seq, retracted: retractedNow };
+        }
         const bashCwd = normalizeCanonicalCwd(input?.cwd);
         const jobId = extractJobId(event, text);
         if (jobId && cmd) {
@@ -2040,7 +2109,18 @@ export function createCompletionClaimGate() {
       if (toolName === "codemode") {
         const input = asRecord(event.input);
         const code = typeof input?.code === "string" ? input.code : "";
-        if (isMutatingCodemode(event, code)) {
+        const isLabCodemode = isLabCwdSpec(input?.cwd);
+        const ranLabPromote = !isToolError(event) && /\blab\s*\.\s*promote\b/.test(code) && !/"ok"\s*:\s*false\b/.test(text);
+        const ranLabReset = !isToolError(event) && /\blab\s*\.\s*reset\b/.test(code);
+        if (ranLabPromote) {
+          labMutatedFiles.clear();
+          realWorkspaceMutationCount += 1;
+        } else if (ranLabReset) {
+          labMutatedFiles.clear();
+        }
+        const onlyLabEditInCode = /\bcwd\s*:\s*["'`]@lab(?:[/"'`\\])/.test(code) && !ranLabPromote;
+        if (!isLabCodemode && !onlyLabEditInCode && isMutatingCodemode(event, code)) {
+          realWorkspaceMutationCount += 1;
           markWorkspaceMutation(extractEditedPaths(event));
         }
         // Cross-organ `codemode -> guidepin` LSP outcome bus: track inner `lsp_validate` / `verify.lsp`
@@ -2135,6 +2215,8 @@ export function createCompletionClaimGate() {
       assistantMessage?: AssistantMessageLike;
       isCompacting?: boolean;
       aborted?: boolean;
+      sessionId?: string;
+      cwd?: string;
     }): CompletionGateEvaluation {
       const unverifiedFiles = getUnverifiedFiles();
       const unresolvedTests = getUnresolvedFailedTestFiles();
@@ -2169,6 +2251,28 @@ export function createCompletionClaimGate() {
 
       const text = extractAssistantText(msg);
       const stripped = stripFencedCodeBlocks(text);
+
+      // 0. Unpromoted @lab Settle Guard: edits exist in cwd: "@lab" while the real checkout has 0 edits.
+      const liveLab = getUnpromotedLabWorkspaceFiles({ sessionId: opts.sessionId, baseCwd: opts.cwd });
+      const unpromotedLabFiles = liveLab.active
+        ? liveLab.files
+        : Array.from(labMutatedFiles.values()).sort();
+      if (unpromotedLabFiles.length > 0 && realWorkspaceMutationCount === 0) {
+        const labClaim = detectLabCompletionClaim(text);
+        if (labClaim.matched) {
+          const preview = unpromotedLabFiles.length <= 6
+            ? unpromotedLabFiles.join(", ")
+            : `${unpromotedLabFiles.slice(0, 6).join(", ")}, +${unpromotedLabFiles.length - 6} more`;
+          return {
+            ...base,
+            shouldNudge: true,
+            reason: "lab-unpromoted",
+            matchedClaim: labClaim.snippet,
+            unpromotedLabFiles,
+            nudgeMessage: `${LAB_UNPROMOTED_TAG} Changes exist in cwd: "@lab" (${preview}) while the real workspace is untouched — run lab.promote() (or edit the real workspace) before finishing.`,
+          };
+        }
+      }
 
       const activeSeamBeliefs = getActiveSeamBeliefs();
       const hasUnverifiedMutation = lastMutationSeq > 0 && lastMutationSeq > lastVerifiedSeq;

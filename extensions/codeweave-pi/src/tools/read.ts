@@ -21,6 +21,7 @@ import { getSessionSeenLedger, resolveSeenSessionId } from "../core/session-seen
 import { isSecretWorkspacePath, redactText } from "../core/redaction.ts";
 import { prewarmLspForFile } from "../core/lsp-validation.ts";
 import { expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
 import { snapshots } from "../core/snapshot-store.ts";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
@@ -987,7 +988,7 @@ export function registerReadTool(
         const reply = referenceTokenCount(invalid.content[0].text) <= 8_000 ? invalid : invalidToolCallResult("read", new ToolCallValidationError("The detailed diagnostic exceeds the 8,000-reference-token Read ceiling and was withheld.", { guidance: ["Use documented parameters with shorter paths; nothing ran."] }));
         return { ...reply, structuredContent: structuredReadError(validationIssue(reply)) };
       }
-      const effectiveCwd = request.cwd ? resolve(ctx.cwd, expandTilde(request.cwd)) : ctx.cwd;
+      const effectiveCwd = request.cwd ? resolveToolCwd(ctx.cwd, request.cwd, ctx).effectiveCwd : ctx.cwd;
       const branchEntries = ctx?.sessionManager?.getBranch?.();
       const seenSessionId = resolveSeenSessionId(ctx);
       const seenLedger = getSessionSeenLedger(seenSessionId);

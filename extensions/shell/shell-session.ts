@@ -13,6 +13,7 @@ import { commandTargetsCredentialFile, redactSecretsText } from "./secret-redact
 import { applyCodemodePatchBody, parseLineRangeSpec } from "./codemode-patch.ts";
 import { resolveCodemodeStateDir } from "./codemode-store.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
+import { buildLabChildEnv, findActiveLabForPath, isLabCwdSpec, resolveLabCwd } from "./lab-workspace.ts";
 
 const DEF_WAIT = 10;
 const COALESCED_SPIN_WAIT_SECONDS = 15;
@@ -134,11 +135,14 @@ function expandHomePrefix(rawPath: string): string {
   }
   return trimmed;
 }
-export function resolveEffectiveCwd(rawCwd: unknown, baseCwd?: string): string {
+export function resolveEffectiveCwd(rawCwd: unknown, baseCwd?: string, sessionIdOrCtx?: unknown): string {
   const root = typeof baseCwd === "string" && baseCwd.trim() ? expandHomePrefix(baseCwd) : process.cwd();
   if (rawCwd === undefined) return root;
   if (typeof rawCwd !== "string" || !rawCwd.trim()) {
     throw new Error("cwd must be a non-empty string");
+  }
+  if (isLabCwdSpec(rawCwd)) {
+    return resolveLabCwd(rawCwd, root, sessionIdOrCtx).effectiveCwd;
   }
   const target = resolve(root, expandHomePrefix(rawCwd));
   let st: ReturnType<typeof statSync>;
@@ -898,7 +902,8 @@ exec "$JEITO_SHELL_EXECUTABLE" "$@"
     const shellConfig = settings && typeof piSdk.getShellConfig === "function"
       ? piSdk.getShellConfig(settings.shellPath) : { shell: BASH, args: ["-c"] };
     const cwd = ctx?.cwd ?? process.cwd();
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const activeLab = findActiveLabForPath(cwd);
+    const env: NodeJS.ProcessEnv = activeLab ? buildLabChildEnv(activeLab, process.env) : { ...process.env };
     const pathPrefixes: string[] = [];
     const venvBin = join(cwd, ".venv", "bin");
     if (existsSync(venvBin)) pathPrefixes.push(venvBin);
@@ -1438,7 +1443,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
         effectiveCommand = expandBashIncludes(effectiveCommand, lookupBody);
       }
       const save = Boolean(patchedFrom) || effectiveCommand.replace(/\r\n?/g, "\n").trim().includes("\n");
-      const effectiveCwd = resolveEffectiveCwd(p.cwd, ctx?.cwd);
+      const effectiveCwd = resolveEffectiveCwd(p.cwd, ctx?.cwd, ctx);
       const effectiveCtx = p.cwd !== undefined ? withOverriddenCwd(ctx, effectiveCwd) : ctx;
       const body = this.makeBody(effectiveCommand, { save, clonedFrom: patchedFrom });
       const result = await this.runBody(body, wait, effectiveBackground, raw, effectiveCtx, signal, effectivePolicy);
@@ -1468,7 +1473,7 @@ ${(job.signalErrors || []).join("\n")}` }], details: { ...this.details(job), ...
       };
     }
     if (actions.includes("run")) {
-      const effectiveCwd = resolveEffectiveCwd(p.cwd, ctx?.cwd);
+      const effectiveCwd = resolveEffectiveCwd(p.cwd, ctx?.cwd, ctx);
       const effectiveCtx = p.cwd !== undefined ? withOverriddenCwd(ctx, effectiveCwd) : ctx;
       const result = await this.runBody(body, wait, effectiveBackground, raw, effectiveCtx, signal, effectivePolicy);
       const runPrefix = verb ? `${formatSavedBodyReceipt(body, verb, result)}\n\n` : "";

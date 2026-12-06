@@ -9,6 +9,7 @@ import type { CodemodeBridgeHandler } from "./codemode-adapter.ts";
 import { buildEgoTabMethodSource } from "./codemode-ego.ts";
 import { CodemodeSharedStore, getSharedCodemodeStore } from "./codemode-store.ts";
 import type { SubCallLspCollector } from "./codemode-v8-host.ts";
+import { buildLabChildEnv, findActiveLabForPath } from "./lab-workspace.ts";
 
 export { CodemodeSharedStore, getSharedCodemodeStore };
 
@@ -92,8 +93,8 @@ const APPROVED_BRIDGE_OPS = new Set([
   "shell.jobs",
 ]);
 
-const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent)[._][A-Za-z0-9_]+$/;
-const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile|extract)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote)$/;
+const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent|lab)[._][A-Za-z0-9_]+$/;
+const MUTATING_BRIDGE_OP_RE = /^(?:tx\.[A-Za-z0-9_]+|shadow\.commit|refactor\.(?:rename|renameSymbol|moveFile|extract)|delta\.(?:noteAdd|send|fork|merge|aliasCommit)|intent\.(?:record|assumption)|frames\.pipe|spill\.pipe|probe\.promote|lab\.promote)$/;
 const READ_ONLY_FS_BRIDGE_OPS = new Set(["fs.read", "fs.readLines", "fs.readJson", "fs.readJsonl", "fs.statBatch"]);
 export function isApprovedBridgeOp(op: string): boolean {
   return APPROVED_BRIDGE_OPS.has(op) || APPROVED_BRIDGE_PREFIX_RE.test(op);
@@ -1901,6 +1902,19 @@ if (SOCK && TOKEN) {
   };
   globalThis.refactor = { rename: _refactorRename, renameSymbol: _refactorRename, moveFile: _refactorMoveFile, extract: _refactorExtract };
   globalThis.world = _mkBridgeNs("world", ["fork", "run", "cleanup", "shootout", "probeTest", "trim"]);
+  {
+    const _labOpts = (a, b) => Array.isArray(a)
+      ? { paths: a, ...(b && typeof b === "object" ? b : {}) }
+      : typeof a === "string"
+        ? { paths: [a], ...(b && typeof b === "object" ? b : {}) }
+        : (a && typeof a === "object" ? a : {});
+    globalThis.lab = {
+      async status(opts = {}) { return await _rt("lab.status", opts && typeof opts === "object" ? opts : {}); },
+      async diff(a, b) { return await _rt("lab.diff", _labOpts(a, b)); },
+      async promote(a, b) { return await _rt("lab.promote", _labOpts(a, b)); },
+      async reset(opts = {}) { return await _rt("lab.reset", opts && typeof opts === "object" ? opts : {}); },
+    };
+  }
   globalThis.git = {
     async status(scope) { const r = await _rt("git_query", { action: "status", ...(typeof scope === "string" ? { scope } : scope && typeof scope === "object" ? scope : {}) }); if (r && r.ok === false) throw new Error(r.error || "git.status failed"); return r; },
     async diff(opts = {}) { const o = typeof opts === "string" ? { path: opts } : opts && typeof opts === "object" ? opts : {}; const r = await _rt("git_query", { action: "diff", ...o }); if (r && r.ok === false) throw new Error(r.error || "git.diff failed"); return r; },
@@ -3845,6 +3859,30 @@ class _IntentNs:
             payload = extra
         return _rpc("bridge", "intent.assumption", payload)
 
+class _LabNs:
+    def status(self, **opts):
+        return _rpc("bridge", "lab.status", opts)
+    def diff(self, paths=None, **opts):
+        payload = dict(opts)
+        if isinstance(paths, (list, tuple)):
+            payload["paths"] = [str(p) for p in paths]
+        elif isinstance(paths, str):
+            payload["paths"] = [paths]
+        elif isinstance(paths, dict):
+            payload.update(paths)
+        return _rpc("bridge", "lab.diff", payload)
+    def promote(self, paths=None, **opts):
+        payload = dict(opts)
+        if isinstance(paths, (list, tuple)):
+            payload["paths"] = [str(p) for p in paths]
+        elif isinstance(paths, str):
+            payload["paths"] = [paths]
+        elif isinstance(paths, dict):
+            payload.update(paths)
+        return _rpc("bridge", "lab.promote", payload)
+    def reset(self, **opts):
+        return _rpc("bridge", "lab.reset", opts)
+
 spill = _SpillNs()
 frames = _FramesNs()
 refactor = _RefactorNs()
@@ -3858,6 +3896,7 @@ visual = _VisualNs()
 delta = _DeltaNs()
 sessions = _SessionsNs()
 intent = _IntentNs()
+lab = _LabNs()
 
 
 def __getattr__(name):
@@ -4047,8 +4086,10 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
     ? `${pathPrefixes.join(delimiter)}${existingPath ? `${delimiter}${existingPath}` : ""}`
     : existingPath;
 
+  const activeLab = findActiveLabForPath(opts.cwd);
+  const baseProcEnv = activeLab ? buildLabChildEnv(activeLab, process.env) : process.env;
   const env: Record<string, string | undefined> = {
-    ...process.env,
+    ...baseProcEnv,
     PATH: envPath,
     JEITO_RT_SOCK: opts.socketPath,
     JEITO_RT_TOKEN: opts.token,

@@ -330,6 +330,24 @@ test("intent-normalizer.ts shipping copies are 100% byte-identical to shared/int
   }
 });
 
+test("lab-workspace.ts shipping copies are 100% byte-identical to shared/lab-workspace.ts", () => {
+  const canonicalPath = join(SUITE_ROOT, "shared", "lab-workspace.ts");
+  const canonicalBytes = readFileSync(canonicalPath);
+  const shippingCopies = [
+    join(SUITE_ROOT, "extensions", "codeweave-pi", "src", "core", "lab-workspace.ts"),
+    join(SUITE_ROOT, "extensions", "shell", "lab-workspace.ts"),
+    join(SUITE_ROOT, "extensions", "guidepin", "lab-workspace.ts"),
+  ];
+  for (const copyPath of shippingCopies) {
+    const copyBytes = readFileSync(copyPath);
+    assert.equal(
+      copyBytes.equals(canonicalBytes),
+      true,
+      `${copyPath} must be byte-identical to shared/lab-workspace.ts`,
+    );
+  }
+});
+
 test("zero source files under extensions/*/ escape their workspace root into shared/", () => {
   const escapeRe = /from\s+["'](?:\.\.\/)+shared\//;
   const skipDirs = new Set(["node_modules", ".runtime", "vendor", "dist", "target", ".git", ".tmp"]);

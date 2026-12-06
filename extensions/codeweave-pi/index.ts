@@ -70,6 +70,7 @@ import {
   type WorldPlanInput,
 } from "./src/core/world-engine.ts";
 import { runTrimDiff } from "./src/core/trim-diff.ts";
+import { cleanupSessionLabs, resolveLabSessionId } from "./src/core/lab-workspace.ts";
 import {
   buildPostEditTelemetry,
   isVerificationBashCommand,
@@ -2062,6 +2063,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     frozenProjectMapManager.clearAll();
     shadowStore.clearAll();
     cleanupSessionWorlds(resolveSeenSessionId(ctx));
+    cleanupSessionLabs(resolveLabSessionId(ctx));
     await shutdownQmdDocsRefreshes();
     await shutdownStructuralBlockResolver();
     await shutdownLspValidation();

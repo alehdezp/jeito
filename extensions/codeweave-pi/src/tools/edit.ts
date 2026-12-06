@@ -5,6 +5,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { computeDigest, computeTag, snapshots, type SnapshotBlock } from "../core/snapshot-store.ts";
 import { canonicalMutationPath, expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
+import { buildLabChildEnv, findActiveLabForPath, formatLabReceiptTag } from "../core/lab-workspace.ts";
 import { applyPatch, blocksAfterEdit } from "../core/patch-apply.ts";
 import { normalizeToLF, splitLogicalLines } from "../core/text-normalize.ts";
 import { shiftRows } from "../core/mutation-result.ts";
@@ -256,6 +258,10 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
     const env: NodeJS.ProcessEnv = /\bFORCE_COLOR\b/.test(command)
       ? { ...process.env }
       : { ...cleanEnv, NO_COLOR: "1" };
+    const activeLab = findActiveLabForPath(cwd);
+    if (activeLab) {
+      Object.assign(env, buildLabChildEnv(activeLab, env));
+    }
     const pathPrefixes: string[] = [];
     const venvBin = join(cwd, ".venv", "bin");
     if (existsSync(venvBin)) pathPrefixes.push(venvBin);
@@ -419,7 +425,7 @@ export function registerEditTool(
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("edit cwd must be a non-empty directory path string.", { received: params.cwd });
           }
-          effectiveCwd = resolve(ctx.cwd, expandTilde(params.cwd.trim()));
+          effectiveCwd = resolveToolCwd(ctx.cwd, params.cwd.trim(), ctx).effectiveCwd;
           if (!existsSync(effectiveCwd) || !statSync(effectiveCwd).isDirectory()) {
             throw new ToolCallValidationError(`edit cwd does not exist or is not a directory: ${params.cwd}`, { received: params.cwd });
           }
@@ -761,8 +767,16 @@ export function registerEditTool(
           // Best-effort receipt never blocks or fails edit.
         }
       }
+      const activeEditLab = findActiveLabForPath(appliedCwd);
+      if (activeEditLab && landedFiles.length > 0) {
+        const labTags = landedFiles
+          .map((file) => formatLabReceiptTag(file.destination ?? file.path ?? "file", file.hash))
+          .join("\n");
+        replyText = `${labTags}\n${replyText}`;
+      }
       const finalDetails = {
         ...result.details,
+        ...(activeEditLab ? { lab: { active: true, labRoot: activeEditLab.labRoot, baseCwd: activeEditLab.baseCwd } } : {}),
         ...(verifyResult ? { verify: verifyResult } : {}),
         ...(affectedTestsSummary ? { affectedTests: affectedTestsSummary } : {}),
         ...(verifyFailureBridge ? { seen: verifyFailureBridge.seen } : {}),
@@ -770,6 +784,7 @@ export function registerEditTool(
       const structured = structuredEditResult({ ...result, text: replyText }, verifyResult);
       const finalStructured = {
         ...structured,
+        ...(activeEditLab ? { lab: { active: true, labRoot: activeEditLab.labRoot, baseCwd: activeEditLab.baseCwd } } : {}),
         ...(affectedTestsSummary ? { affectedTests: affectedTestsSummary } : {}),
         ...(verifyFailureBridge ? { failureContext: verifyFailureBridge.failureContext } : {}),
       };

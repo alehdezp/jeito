@@ -41,6 +41,7 @@ Across every domain — code, tech-stack selection, deep research, documentation
 | **Opaque stateful, streaming, or race bug** | `probe("src/a.ts::fn", [args])` · `probe.xray(...)` · `verify.race([() => ..., () => ...], { setup, invariant })` |
 | **Regression test (fail-on-HEAD proof)** | `probe.test(spec, { id: "x", near: "src/X.ts", baseDiff: true })` -> `probe.edit("x", patch)` -> `probe.promote("x", "specs/x.spec.ts")` |
 | **Competing designs (`1×` vs `10×` shootout)** | `tx.fork({ planA: async (s) => { await s.write(...); }, planB }, { test: "npm test", discriminate: "src/a.ts::fn" })` |
+| **Zero-risk prototype / `node_modules` debug** | Pass `cwd: "@lab"` (or `"@lab/sub"`) to `edit`/`write`/`read`/`bash`/`codemode`/`lsp_validate`/`diff`, then `await lab.promote()` or `await lab.reset()` |
 | **50–500+ doc vault or external research** | `docs_search({ queries: [...], view: "claims" })` -> `read(hit.read_selector)` · parallel `web_search` (`web`/`semantic`/`x`) + `context7` -> `web_fetch` |
 | **Live browser UI / multi-viewport QA** | `ego.tab("app").goto(url)` -> `app.audit({ checkLayout: true, viewports, screenshot: true })` · `ego.visualDiff(...)` |
 | **V8 notebook, piping & background jobs** | `// @patch cm-N:A..B` · `{{@<ns>:<selector>}}` (`codemode({ data })` / `bash({ stdin })`) · `bash({ background: true })` -> `jobs(id, { untilMatch })` |
@@ -216,6 +217,12 @@ export async function syncSlotSummary(tag: string) {
   return { tag, events: events.length, slots, rows };
 }
 // -> survives in [heap: syncSlotSummary()] across cells AND callable via tools({ request: "lib:syncSlotSummary", arguments })!
+
+// 5. Instant `<30ms` CoW sandbox twin (`cwd: "@lab"`): prototype boldly or instrument `node_modules/<pkg>` without touching the real checkout!
+//    edit({ cwd: "@lab", input: "[src/app.ts#HASH]\n..." })  // or edit node_modules/pkg/index.js (auto de-symlinks only that <pkg>)
+//    bash({ cwd: "@lab", command: "node --test" })           // runs in isolated twin + sandbox HOME (real workspace 100% untouched)
+const st = await lab.status();  // { active, labRoot, modifiedFiles, deletedFiles, createdFiles } (ignores node_modules debug edits)
+await lab.promote();            // atomically copies workspace source edits -> real checkout (+ seeds #HASHes); or await lab.reset() to discard
 ```
 
 ## Flow 4 — 100-Doc Conflicting Knowledge Vault & External Research

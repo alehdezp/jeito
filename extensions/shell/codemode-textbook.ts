@@ -14,7 +14,7 @@ export const BASELINE_HEADER =
 
 export const CARDS_HEADER =
   "Run TypeScript or JavaScript calling tools. Input is raw TS/JS (no fence), executed by default in a persistent Node 24 V8 REPL (`interpreter: \"v8\"`, live `[heap:]` across turns, resilient `.tsx`/`.css`/tsconfig loader, ShapeDigest v2 auto-spill, 1:1 stripped TS, verbatim `r'''...'''` / `r\"\"\"...\"\"\"` raw string literals with zero backtick/`${}` escaping, top-level `await` and `return` where 1-line verb expressions auto-return) — OR `interpreter: \"node\" | \"quickjs\" | \"python3\"` for isolated Node 24, sandboxed QuickJS, or Python 3 (auto-uses `./.venv`, `builtins.jeito` / `import jeito`). " +
-  "Globals: `read`, `grep`, `find`, `ls`, `refs`, `diff`, `docs_search`, `edit`, `write`, `lsp_validate`, `sh`, `jobs`, `batch`, `all`, `fs`, `git`, `gh`, `s`, `s1`, `frames`, `spill`, `refactor`, `probe`, `verify`, `tx`, `world`, `ego`, `ws`, `visual`, `web`, `sessions`, `intent`, `store`, `load`, `$last`, `pack()`, `data`.";
+  "Globals: `read`, `grep`, `find`, `ls`, `refs`, `diff`, `docs_search`, `edit`, `write`, `lsp_validate`, `sh`, `jobs`, `batch`, `all`, `fs`, `git`, `gh`, `s`, `s1`, `frames`, `spill`, `refactor`, `probe`, `verify`, `tx`, `world`, `lab`, `ego`, `ws`, `visual`, `web`, `sessions`, `intent`, `store`, `load`, `$last`, `pack()`, `data`.";
 
 export const BASELINE_TEXTBOOK = [
   "## Injected Globals (.d.ts)",
@@ -76,6 +76,9 @@ export const CARDS_TEXTBOOK = [
   "// Quiet @ping delegation (0 B ingested until pulled) & draft:last recovery on rejected >=1.5 KB calls:",
   "// subagent({ name: 'impl-auth', delivery: 'ping', attach: ['prompt:last', 'diff:HEAD'], task: 'Implement auth fix' }) -> 🔔 [Subagent ping · sa:impl-auth] -> Verify {{@sa:impl-auth}}",
   "// Baseline HEAD comparison & CoW design shootouts: probe.test(spec, { baseDiff: true }) · tx.fork({ planA: async (s) => { await s.write(...); }, planB }, { test: \"npm test\" })",
+  "// Instant CoW workspace twin (`cwd: \"@lab\"` or `\"@lab/<subpath>\"`) on ordinary read/edit/write/bash/codemode/lsp_validate/diff (auto de-symlinks touched `node_modules/<pkg>`):",
+  "// edit({ cwd: '@lab', input: '[src/a.ts#HASH]\\n...' }) · bash({ cwd: '@lab', command: 'node --test' }) // real checkout untouched",
+  "const labSt = await lab.status(); const labPatch = await lab.diff(); await lab.promote(); // or await lab.reset() to discard",
   "",
   "// Batch independent lookups & multi-step transforms here (1-2 canonical shapes per action).",
   "// 1a. Parallel orchestration: batch({...}) & polymorphic all(Array | PlainObject | cursorFn, { settle? })",

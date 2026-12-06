@@ -39,6 +39,7 @@ import {
 import {
   COMPLETION_CLAIM_GATE_ENTRY_TYPE,
   COMPLETION_CLAIM_GATE_TAG,
+  LAB_UNPROMOTED_TAG,
   createCompletionClaimGate,
   type AssistantMessageLike,
   type CompletionGateEvaluation,
@@ -109,6 +110,7 @@ export function isSteerOrAutomatedWakeText(text: string): boolean {
     /^\s*Continue from where you left off\.\s+The previous attempt was cut off by a stalled provider stream\b/.test(text) ||
     text.includes("<subagent_report ") ||
     text.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG) ||
+    text.trimStart().startsWith(LAB_UNPROMOTED_TAG) ||
     text.trimStart().startsWith(HARNESS_NOTE_PREFIX)
   );
 }
@@ -1327,6 +1329,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
       assistantMessage: last,
       isCompacting: false,
       aborted: false,
+      sessionId,
+      cwd: ctx?.cwd,
     });
     if (evaluation.shouldNudge && evaluation.nudgeMessage) {
       const dec = hookArbiter.claimSettleSlot(
@@ -1420,6 +1424,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
       assistantMessage: last,
       isCompacting: isCompacting || Boolean(ctx?.isCompacting) || Boolean(event?.isCompacting),
       aborted: Boolean(event?.aborted),
+      sessionId: ctx?.sessionManager?.getSessionId?.(),
+      cwd: ctx?.cwd,
     });
     if (evaluation.shouldNudge && evaluation.nudgeMessage) {
       pendingCompletionNudge = {

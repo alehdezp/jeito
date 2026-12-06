@@ -8,6 +8,8 @@ import { harnessEnvelope, nativeToolResult, referenceTokenCount, stripPrivateEvi
 import { nativeLocationLeads, nativeRecords } from "../core/pi-nav-evidence.ts";
 import { callIndexedGraphNavigation, callPiNav, validateRankedCorpus, type NativeOutput, type PiNavCaller } from "../core/pi-nav-native.ts";
 import { canonicalExistingPath, resolvePath } from "../core/path-resolve.ts";
+import { isLabCwdSpec, resolveToolCwd } from "../core/path-resolve.ts";
+import { findActiveLabForPath, getLabDiff, resolveLabSessionId } from "../core/lab-workspace.ts";
 import { canonicalProjectPath, detectProjectRoot } from "../core/project-root.ts";
 import { findDirectImportersFast, findReverseMarkdownDocs, findSiblingTestFile, isTestLikePath } from "../core/edges-footer.ts";
 import { graphCallers, graphCoupled } from "../core/graph-primitives.ts";
@@ -179,7 +181,10 @@ export function registerDiffTool(
         params = normalizeDiffArgs(mergedRaw);
         rejectObsoleteNavigationParams("diff", params, ["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked", "maxEntries"]);
         view = normalizeView(params.view ?? (params.a || params.b ? "summary" : "review"));
-        root = resolvePath(ctx.cwd, params.root ?? params.cwd ?? ".");
+        const rawDiffRoot = params.root ?? params.cwd;
+        root = typeof rawDiffRoot === "string" && isLabCwdSpec(rawDiffRoot)
+          ? resolveToolCwd(ctx.cwd, rawDiffRoot, ctx).effectiveCwd
+          : resolvePath(ctx.cwd, rawDiffRoot ?? ".");
         scope = params.scope;
         if (params.maxEntries !== undefined) {
           if (typeof params.maxEntries !== "number" || !Number.isFinite(params.maxEntries) || params.maxEntries < 1) {
@@ -223,6 +228,29 @@ export function registerDiffTool(
           root = detectProjectRoot(scoped).root;
           scope = relativePath(root, scoped) || ".";
         }
+      }
+
+      const activeDiffLab = findActiveLabForPath(root);
+      if (activeDiffLab && (!params.source || params.source === "uncommitted")) {
+        const labDiff = getLabDiff({
+          baseCwd: activeDiffLab.baseCwd,
+          sessionId: resolveLabSessionId(ctx),
+          ...(scope ? { paths: [scope] } : {}),
+        });
+        const changedPaths = labDiff.files.map((f) => f.path);
+        if (changedPaths.length === 0) {
+          return attachDiffStructured(
+            resultText(`@lab diff (${view}): No workspace changes vs real checkout.`),
+            view,
+            [],
+          );
+        }
+        const summaryLines = labDiff.files.map((f) => `${f.status === "created" ? "A" : f.status === "deleted" ? "D" : "M"} ${f.path}`);
+        const body = view === "summary"
+          ? `@lab diff summary (${changedPaths.length} file${changedPaths.length === 1 ? "" : "s"} vs real checkout):\n${summaryLines.join("\n")}`
+          : `@lab diff (${changedPaths.length} file${changedPaths.length === 1 ? "" : "s"} vs real checkout):\n${summaryLines.join("\n")}\n\n${labDiff.diff}`;
+        const bounded = body.length > budget ? `${body.slice(0, budget)}\n…[truncated at ${budget} chars]` : body;
+        return attachDiffStructured(resultText(bounded), view, changedPaths);
       }
 
       const repo = await resolveGitRepo(root);

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { diffArrays } from "diff";
 import { withLocalFileMutationQueues } from "./mutation-queue.ts";
 import { displayPath, resolvePath, canonicalMutationPath } from "./path-resolve.ts";
+import { ensureLabPathMaterialized } from "./lab-workspace.ts";
 import { type ConcreteHunk, type Hunk, parsePatch, type PatchSection, type PatchSectionFailure } from "./patch-parser.ts";
 import { delimiterImbalance, isStructuralBoundary, repairConcreteHunks } from "./edit-repair.ts";
 import { applyTargetIslands, compileTarget, compileTextTarget, targetIslandToHunk, type TargetIsland } from "./edit-target.ts";
@@ -2218,6 +2219,7 @@ async function prepareSection(
   syntaxResolver?: SyntaxDiagnosticsResolver,
 ): Promise<PreparedSection> {
   let absolutePath = resolvePath(cwd, section.path);
+  ensureLabPathMaterialized(absolutePath);
   let pathRecoveryWarning: string | undefined;
   let info;
   try {
@@ -3721,6 +3723,7 @@ function assertUniqueMutationPaths(prepared: PreparedSection[]): void {
 
 async function prepareMoveDestination(cwd: string, projectRoot: string, sourcePath: string, requested: string): Promise<{ path: string; display: string }> {
   const unresolved = resolvePath(cwd, requested);
+  ensureLabPathMaterialized(unresolved);
   const parent = await realpath(dirname(unresolved)).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") throw new Error(`Edit rejected: destination_parent_missing; parent directory does not exist for ${requested}.`);
     throw error;

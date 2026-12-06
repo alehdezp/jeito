@@ -23,6 +23,7 @@ import { resolveAuthoredDocumentationReference } from "../core/frontmatter-relat
 import { normalizeToLF, splitLogicalLines, stripBom } from "../core/text-normalize.ts";
 import { resolveAutoDocsContext, resolveProjectDocsContext, searchDocsWithQmd } from "../core/qmd-docs-search.ts";
 import { expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
 import { blendPositionAwareRrf, computePositionAwareRrf, ensureDocsSchema, formatUntrustedWebBadge, isWebCacheDocPath, openDocsDatabase, persistS1CacheRows, readWebCacheSidecarMeta, rerankCandidatesWithSystemOne, type S1RerankCandidate } from "../core/docs-engine.ts";
 import { projectNavigationCodeS1CacheDbPath, projectNavigationGraphDbPath } from "../core/navigation-config.ts";
 import { structuredMatchContext } from "../core/structured-match-context.ts";
@@ -219,7 +220,7 @@ export function registerGrepTool(
             throw new ToolCallValidationError("grep cwd must be a directory string.", { received: params.cwd });
           }
           const effectiveCwd = typeof params.cwd === "string" && params.cwd.trim()
-            ? resolve(ctx.cwd, expandTilde(params.cwd.trim()))
+            ? resolveToolCwd(ctx.cwd, params.cwd.trim(), ctx).effectiveCwd
             : ctx.cwd;
           const hasExplicitCwd = typeof params.cwd === "string" && params.cwd.trim().length > 0;
           if (continuation) {
@@ -1077,7 +1078,7 @@ export function registerGrepTool(
           latestSourceRoot = sourceRoot;
           const evidence = nativeSourceEvidence(output.structured, { capability: "grep", backend: "pi-nav", route });
           const effectiveCwd = typeof params.cwd === "string" && params.cwd.trim()
-            ? resolve(ctx.cwd, expandTilde(params.cwd.trim()))
+            ? resolveToolCwd(ctx.cwd, params.cwd.trim(), ctx).effectiveCwd
             : ctx.cwd;
           const authority = await prepareSourceAuthority({
             cwd: effectiveCwd, nativeText: output.text,

@@ -12,6 +12,7 @@ import { queryHumanWhyArcs } from "../core/human-why-arcs.ts";
 import { isTestLikePath } from "../core/edges-footer.ts";
 import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext } from "../core/doc-code-index.ts";
 import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
 import { callPiNav, graphQueryWithPiNav } from "../core/pi-nav-native.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { S } from "../core/schema.ts";
@@ -855,7 +856,7 @@ export function registerRefsTool(
       }
       const baseCwdEarly = ctx?.cwd ?? process.cwd();
       const cwdEarly = typeof rawParams?.cwd === "string" && rawParams.cwd.trim()
-        ? resolve(baseCwdEarly, expandTilde(rawParams.cwd.trim()))
+        ? resolveToolCwd(baseCwdEarly, rawParams.cwd.trim(), ctx).effectiveCwd
         : baseCwdEarly;
       // Wave 3A Superpower #2: Multi-Query Co-Connected Subgraph Fusion (`refs({ queries: [...] })`)
       if (rawQueries.length >= 2) {
@@ -951,7 +952,7 @@ export function registerRefsTool(
 
       const baseCwd = ctx?.cwd ?? process.cwd();
       const cwd = typeof rawParams?.cwd === "string" && rawParams.cwd.trim()
-        ? resolve(baseCwd, expandTilde(rawParams.cwd.trim()))
+        ? resolveToolCwd(baseCwd, rawParams.cwd.trim(), ctx).effectiveCwd
         : baseCwd;
       const limit = typeof rawParams?.limit === "number" && Number.isFinite(rawParams.limit)
         ? Math.max(1, Math.min(100, Math.trunc(rawParams.limit)))

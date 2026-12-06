@@ -3353,6 +3353,7 @@ export class V8ReplEngine {
     globals.delta = makeNamespaceProxy("delta");
     globals.web = makeNamespaceProxy("web");
     globals.survey = makeNamespaceProxy("survey");
+    globals.lab = makeNamespaceProxy("lab");
     globals.store = async (key: string, value: unknown) => {
       if (key === "_last") this.lastEvalValue = value;
       return invokeHostTool("store.set", [{ key, value }]);

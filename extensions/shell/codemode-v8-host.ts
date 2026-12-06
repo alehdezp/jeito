@@ -436,6 +436,16 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
     return { bridgeOp: "world.baseline", payload: typeof a0 === "string" ? { command: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
   }
 
+  // lab.*
+  if (op === "lab.status" || op === "lab.reset") {
+    return { bridgeOp: op, payload: obj0 ?? {} };
+  }
+  if (op === "lab.diff" || op === "lab.promote") {
+    if (Array.isArray(a0)) return { bridgeOp: op, payload: { paths: a0, ...(obj1 ?? {}) } };
+    if (typeof a0 === "string") return { bridgeOp: op, payload: { paths: [a0], ...(obj1 ?? {}) } };
+    return { bridgeOp: op, payload: obj0 ?? {} };
+  }
+
   // Generic fallback: first arg is object, else wrap
   return { bridgeOp: op, payload: obj0 ?? (a0 !== undefined ? { arg0: a0, ...(obj1 ?? {}) } : {}) };
 }

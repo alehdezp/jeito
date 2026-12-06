@@ -1,6 +1,12 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  findActiveLabForPath,
+  isLabCwdSpec,
+  resolveLabCwd,
+  type LabCwdResolution,
+} from "./lab-workspace.ts";
 
 export function cleanPath(input: string): string {
   return input.startsWith("@") ? input.slice(1) : input;
@@ -87,4 +93,33 @@ export function displayPath(cwd: string, absolutePath: string, requested?: strin
     }
   } catch {}
   return absolutePath;
+}
+
+export { isLabCwdSpec, type LabCwdResolution };
+
+/** Resolve tool `cwd` supporting `@lab` / `@lab/<subpath>`, `~`, and relative/absolute dirs. */
+export function resolveToolCwd(
+  baseCwd: string,
+  rawCwd: string | undefined,
+  ctxOrSessionId?: unknown,
+): LabCwdResolution {
+  const trimmed = typeof rawCwd === "string" ? rawCwd.trim() : "";
+  if (!trimmed) {
+    const active = findActiveLabForPath(baseCwd);
+    return {
+      isLab: Boolean(active),
+      effectiveCwd: baseCwd,
+      ...(active ? { lab: active } : {}),
+    };
+  }
+  if (isLabCwdSpec(trimmed)) {
+    return resolveLabCwd(trimmed, baseCwd, ctxOrSessionId);
+  }
+  const effectiveCwd = resolve(baseCwd, expandTilde(trimmed));
+  const active = findActiveLabForPath(effectiveCwd);
+  return {
+    isLab: Boolean(active),
+    effectiveCwd,
+    ...(active ? { lab: active } : {}),
+  };
 }

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { withLocalFileMutationQueue } from "./mutation-queue.ts";
 import { canonicalExistingPath, canonicalMutationPath, displayPath, resolvePath } from "./path-resolve.ts";
+import { ensureLabPathMaterialized } from "./lab-workspace.ts";
 import { formatHeader, formatNumberedLines } from "./read-renderer.ts";
 import { computeDigest, computeTag, snapshots, type SnapshotBlock } from "./snapshot-store.ts";
 import { assertTextLike, normalizeForSnapshot, normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
@@ -305,6 +306,7 @@ export async function checkDuplicateUnreadExportNote(params: {
 
 export async function executeWrite(params: { cwd: string; path: string; content: string; overwrite?: boolean; signal?: AbortSignal; syntaxResolver?: SyntaxDiagnosticsResolver; sessionId?: string }): Promise<MutationResult> {
   const absolutePath = resolvePath(params.cwd, params.path);
+  ensureLabPathMaterialized(absolutePath);
   const display = displayPath(params.cwd, absolutePath, params.path);
   if (referenceTokenCount(display) > MUTATION_REPLY_TOKENS - 100 || Buffer.byteLength(display, "utf8") > MUTATION_TEXT_BYTES - 512) throw receiptCannotFit();
   if (params.content.includes("\u0000")) throw new Error(`Write refused: ${display} looks like binary content.`);

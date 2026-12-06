@@ -10,6 +10,7 @@ import { cloneMarkdownFrontmatterExposureState, commitMarkdownFrontmatterExposur
 import { rejectObsoleteNavigationParams } from "../core/navigation-clean.ts";
 import { DANGEROUS_SCAN_ROOT_ERROR, hasInRepoNavigationState, isDangerousScanRoot } from "../core/navigation-config.ts";
 import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { compileGlobPattern, defaultDocsCacheDbPath, filterDocsNoiseTail, formatCanonicalDocsReadSelector, formatUntrustedWebBadge, isPathInside, isWebCacheDocPath, isWebCacheScope } from "../core/docs-engine.ts";
 import { resolveAutoDocsContext, resolveProjectDocsContext, searchDocsWithQmd } from "../core/qmd-docs-search.ts";
@@ -119,7 +120,7 @@ export function registerDocsSearchTool(
         return { ...invalid, structuredContent: structuredDocsSearchError(validationIssue(invalid)) };
       }
       const hasExplicitCwd = typeof params.cwd === "string" && params.cwd.trim().length > 0;
-      const effectiveCwd = hasExplicitCwd ? resolve(ctx.cwd, expandTilde(String(params.cwd).trim())) : ctx.cwd;
+      const effectiveCwd = hasExplicitCwd ? resolveToolCwd(ctx.cwd, String(params.cwd).trim(), ctx).effectiveCwd : ctx.cwd;
       const hasExplicitScope = typeof params.scope === "string" && params.scope.trim().length > 0;
       const hasEffectiveScope = hasExplicitScope || hasExplicitCwd;
       const rawScope = resolve(effectiveCwd, hasExplicitScope ? expandTilde(String(params.scope).trim()) : ".");

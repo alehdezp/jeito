@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { canonicalExistingPath, displayPath, expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
+import { findActiveLabForPath, getLabStatus, resolveLabSessionId } from "../core/lab-workspace.ts";
 import { isSecretWorkspacePath } from "../core/redaction.ts";
 import { computeDigest, snapshots } from "../core/snapshot-store.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "../core/text-normalize.ts";
@@ -64,7 +66,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("lsp_validate cwd must be a non-empty directory path string.", { received: params.cwd });
           }
-          effectiveCwd = resolve(ctx.cwd, expandTilde(params.cwd.trim()));
+          effectiveCwd = resolveToolCwd(ctx.cwd, params.cwd.trim(), ctx).effectiveCwd;
           if (!existsSync(effectiveCwd) || !statSync(effectiveCwd).isDirectory()) {
             throw new ToolCallValidationError(`lsp_validate cwd does not exist or is not a directory: ${params.cwd}`, { received: params.cwd });
           }
@@ -74,6 +76,30 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         const trimmed: string[] = authored.map((item: unknown) => String(item).trim()).filter((item: string) => item.length > 0);
         paths = [...new Set(trimmed)];
         if (paths.length !== trimmed.length) normalizations.push("removed duplicate paths");
+        if (!paths.length) {
+          const activeLab = findActiveLabForPath(effectiveCwd);
+          if (activeLab) {
+            const labSt = getLabStatus({ baseCwd: activeLab.baseCwd, sessionId: resolveLabSessionId(ctx) });
+            const labLspExts = /\.(?:ts|tsx|mts|cts|py)$/i;
+            const labChanged = [...labSt.modifiedFiles, ...labSt.createdFiles].filter(f => labLspExts.test(f));
+            if (labChanged.length > 0) {
+              paths = labChanged;
+              normalizations.push(`auto-discovered ${labChanged.length} @lab-modified .ts/.tsx/.py file(s)`);
+            } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
+              const emptyText = "LSP validation (@lab): 0 modified or created .ts/.tsx/.mts/.cts/.py files found in @lab.";
+              return {
+                content: [{ type: "text" as const, text: emptyText }],
+                details: {
+                  root: params.root ?? effectiveCwd,
+                  files: [],
+                  autoDiscovered: true,
+                  envelope: harnessEnvelope({ status: "success", summary: emptyText, next_actions: [], artifacts: [], diagnostics: [] }),
+                },
+                structuredContent: structuredLspResult([], "success"),
+              };
+            }
+          }
+        }
         if (!paths.length) {
           const auto = discoverGitModifiedLspFiles(effectiveCwd);
           if (auto.isGitRepo) {

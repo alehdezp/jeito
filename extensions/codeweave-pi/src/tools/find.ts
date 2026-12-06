@@ -13,6 +13,7 @@ import { FIND_OUTPUT_SCHEMA, structuredFindError, structuredFindResult, validati
 import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
 import { normalizeFindArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { formatBytes } from "../core/scan-policy.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
@@ -87,7 +88,7 @@ export function registerFindTool(
         return { ...invalid, structuredContent: structuredFindError(validationIssue(invalid)) };
       }
       const effectiveCwd = typeof request.cwd === "string" && request.cwd.trim()
-        ? resolve(ctx.cwd, expandTilde(request.cwd.trim()))
+        ? resolveToolCwd(ctx.cwd, request.cwd.trim(), ctx).effectiveCwd
         : ctx.cwd;
       const expandedFindScope = typeof request.scope === "string" ? expandTilde(request.scope) : undefined;
       const resolved = await resolveNavigationScope(effectiveCwd, expandedFindScope);

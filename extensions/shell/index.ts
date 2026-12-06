@@ -14,6 +14,7 @@ import { loadSavedProbes, runSavedProbes } from "./codemode-resilient-loader.ts"
 import { getSharedCodemodeStore } from "./codemode-store.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import { registerUserLibDispatcher } from "./codemode-v8-host.ts";
+import { cleanupSessionLabs } from "./lab-workspace.ts";
 import {
   clearPingPolicy,
   consumePingPolicy,
@@ -1978,6 +1979,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   pi.on("session_shutdown", async () => {
     if (activeSessionKey) {
       try { closeEvidenceStore(activeSessionKey); } catch {}
+      try { cleanupSessionLabs(activeSessionKey); } catch {}
       activeSessionKey = undefined;
     }
     if (activeV8Repl) {

@@ -13,6 +13,8 @@ import { WRITE_OUTPUT_SCHEMA, structuredWriteError, structuredWriteResult, valid
 import { normalizeWriteArgs } from "../core/intent-normalizer.ts";
 import { invalidateSeenFileAcrossSessions } from "../core/session-seen-ledger.ts";
 import { canonicalMutationPath, expandTilde } from "../core/path-resolve.ts";
+import { resolveToolCwd } from "../core/path-resolve.ts";
+import { findActiveLabForPath, formatLabReceiptTag } from "../core/lab-workspace.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { syncGraphPathsInBackground } from "../core/pi-nav-native.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
@@ -51,7 +53,7 @@ export function registerWriteTool(pi: ExtensionAPI): void {
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("write cwd must be a non-empty directory path string.", { received: params.cwd });
           }
-          effectiveCwd = resolve(ctx.cwd, expandTilde(params.cwd.trim()));
+          effectiveCwd = resolveToolCwd(ctx.cwd, params.cwd.trim(), ctx).effectiveCwd;
           if (!existsSync(effectiveCwd) || !statSync(effectiveCwd).isDirectory()) {
             throw new ToolCallValidationError(`write cwd does not exist or is not a directory: ${params.cwd}`, { received: params.cwd });
           }
@@ -146,7 +148,21 @@ export function registerWriteTool(pi: ExtensionAPI): void {
           // Best-effort receipt never blocks or fails write.
         }
       }
-      return { content: [{ type: "text", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === "error" };
+      const activeWriteLab = findActiveLabForPath(effectiveCwd);
+      if (activeWriteLab) {
+        const landed = result.details.files.find(file => file.effect === "landed");
+        if (landed) {
+          result.text = `${formatLabReceiptTag(landed.path ?? params.path, landed.hash)}\n${result.text}`;
+        }
+      }
+      const finalWriteDetails = activeWriteLab
+        ? { ...result.details, lab: { active: true, labRoot: activeWriteLab.labRoot, baseCwd: activeWriteLab.baseCwd } }
+        : result.details;
+      const structuredWrite = structuredWriteResult(result);
+      const finalStructuredWrite = activeWriteLab
+        ? { ...structuredWrite, lab: { active: true, labRoot: activeWriteLab.labRoot, baseCwd: activeWriteLab.baseCwd } }
+        : structuredWrite;
+      return { content: [{ type: "text", text: result.text }], details: finalWriteDetails, structuredContent: finalStructuredWrite, isError: result.details.status === "error" };
     }
   });
 }
