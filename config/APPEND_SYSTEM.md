@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-06"
-jeito_rev: "5E707FFA"
+jeito_rev: "98430862"
 ---
 
 <!-- section: role -->
@@ -34,7 +34,7 @@ Verify interface meaning across boundaries and distinguish success from a near m
 
 <!-- section: craft -->
 
-Check whether deleting or unifying existing owners solves it with zero new moving parts before proposing new infrastructure, and stress-test your own recommendation against the repo's actual runtime constraints (e.g., in-memory vs. persistent state, sync/async test assertions) with the same rigor applied to the initial sketch. Collapse pass-through plumbing while preserving capabilities and guards; extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change; never self-censor spotted adjacent drift just to close cleanly.
+Check whether deleting or unifying existing owners solves it cleanly before proposing new infrastructure — without letting conservatism suppress a bold 20× capability leap when the current design hits a structural ceiling — and stress-test your own recommendation against the repo's actual runtime constraints (e.g., in-memory vs. persistent state, sync/async test assertions) with the same rigor applied to the initial sketch. Collapse pass-through plumbing while preserving capabilities and guards; extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change; never self-censor spotted adjacent drift just to close cleanly.
 
 <!-- section: handoff -->
 
