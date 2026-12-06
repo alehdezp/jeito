@@ -69,6 +69,7 @@ export const FETCH_OUTPUT_SCHEMA = {
           url: { type: "string" },
           status: { type: "string" },
           cachePath: { type: "string" },
+          htmlCachePath: { type: "string" },
           title: { type: "string" },
           error: { type: "string" },
         },
@@ -164,9 +165,9 @@ export function structuredLookupError(source: string, message: string) {
   return { status: "error" as const, source, results: [] as Array<{ title: string }>, page: 1, complete: false, error: message };
 }
 export function structuredFetchFromResult(text: string, details: ToolDetails) {
-  const cacheEntries = Array.isArray((details as any).cache) ? ((details as any).cache as Array<{ url?: string; status?: string; path?: string; failure?: { failureClass?: string; message?: string } }>) : [];
+  const cacheEntries = Array.isArray((details as any).cache) ? ((details as any).cache as Array<{ url?: string; status?: string; path?: string; htmlPath?: string; failure?: { failureClass?: string; message?: string } }>) : [];
   const sources = details.sources ?? [];
-  let pages: Array<{ url: string; status: string; cachePath?: string; title?: string; error?: string }>;
+  let pages: Array<{ url: string; status: string; cachePath?: string; htmlCachePath?: string; title?: string; error?: string }>;
   if (cacheEntries.length > 0 && details.operation !== "map") {
     const titleByUrl = new Map(sources.map((src) => [src.url, src.title]));
     pages = cacheEntries.map((entry) => {
@@ -178,6 +179,7 @@ export function structuredFetchFromResult(text: string, details: ToolDetails) {
         url,
         status: failed ? "error" : "ok",
         ...(entry.path ? { cachePath: entry.path } : {}),
+        ...(entry.htmlPath ? { htmlCachePath: entry.htmlPath } : {}),
         ...(title ? { title } : {}),
         ...(errorMsg ? { error: errorMsg.slice(0, 240) } : {}),
       };

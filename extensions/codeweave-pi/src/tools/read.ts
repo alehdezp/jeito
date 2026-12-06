@@ -2716,7 +2716,11 @@ function isTrivialEmptyDts(absPath: string): boolean {
   }
 }
 
-function resolveReexportTargetFile(fromCanonical: string, specifier: string): string | undefined {
+function resolveReexportTargetFile(
+  fromCanonical: string,
+  specifier: string,
+  preferRuntimeJs = false,
+): string | undefined {
   const baseDir = dirname(fromCanonical);
   const rawAbs = resolve(baseDir, specifier);
   const stripped = rawAbs.replace(/\.(?:[cm]?js|jsx|[cm]?ts|tsx|d\.[cm]?ts)$/i, "");
@@ -2735,28 +2739,43 @@ function resolveReexportTargetFile(fromCanonical: string, specifier: string): st
     }
   }
 
-  // 2. Prefer non-empty `.d.ts` / `.d.mts` when target is compiled JS (especially in `node_modules/`)
-  const isJsTarget = /\.(?:[cm]?js|jsx)$/i.test(rawAbs) || !extname(rawAbs);
-  if (isJsTarget) {
-    const dtsCandidates = [
-      `${stripped}.d.ts`,
-      `${stripped}.d.mts`,
-      `${stripped}.d.cts`,
-      join(rawAbs, "index.d.ts"),
-      join(rawAbs, "index.d.mts"),
-    ];
-    for (const dts of dtsCandidates) {
-      if (existsSync(dts)) {
-        try {
-          if (statSync(dts).isFile() && !isTrivialEmptyDts(dts)) {
-            candidates.push(dts);
-          }
-        } catch {}
+  // 2. When the user explicitly requested a runtime JS file (`.js`/`.mjs`/`.cjs`), prefer the
+  // executable runtime sibling (`.js`/`.mjs`/`.cjs`) BEFORE `.d.ts` so runtime inspection
+  // (e.g. `node_modules/nuqs/dist/adapters/react-router/v8.js -> v7.js`) reveals real code.
+  if (preferRuntimeJs) {
+    candidates.push(
+      rawAbs,
+      `${stripped}.js`,
+      `${stripped}.mjs`,
+      `${stripped}.cjs`,
+      join(rawAbs, "index.js"),
+      join(rawAbs, "index.mjs"),
+      join(rawAbs, "index.cjs"),
+    );
+  } else {
+    // Prefer non-empty `.d.ts` / `.d.mts` when target is compiled JS (for `.d.ts`/`.ts` callers)
+    const isJsTarget = /\.(?:[cm]?js|jsx)$/i.test(rawAbs) || !extname(rawAbs);
+    if (isJsTarget) {
+      const dtsCandidates = [
+        `${stripped}.d.ts`,
+        `${stripped}.d.mts`,
+        `${stripped}.d.cts`,
+        join(rawAbs, "index.d.ts"),
+        join(rawAbs, "index.d.mts"),
+      ];
+      for (const dts of dtsCandidates) {
+        if (existsSync(dts)) {
+          try {
+            if (statSync(dts).isFile() && !isTrivialEmptyDts(dts)) {
+              candidates.push(dts);
+            }
+          } catch {}
+        }
       }
     }
   }
 
-  // 3. Direct & standard TS/JS extensions
+  // 3. Direct & standard TS/JS/DTS fallback extensions
   candidates.push(
     rawAbs,
     `${stripped}.ts`,
@@ -2765,11 +2784,16 @@ function resolveReexportTargetFile(fromCanonical: string, specifier: string): st
     `${stripped}.js`,
     `${stripped}.mjs`,
     `${stripped}.cjs`,
+    `${stripped}.d.ts`,
+    `${stripped}.d.mts`,
+    `${stripped}.d.cts`,
     join(rawAbs, "index.ts"),
     join(rawAbs, "index.tsx"),
-    join(rawAbs, "index.d.ts"),
     join(rawAbs, "index.js"),
     join(rawAbs, "index.mjs"),
+    join(rawAbs, "index.cjs"),
+    join(rawAbs, "index.d.ts"),
+    join(rawAbs, "index.d.mts"),
   );
 
   for (const cand of candidates) {
@@ -2811,11 +2835,12 @@ export function autoUnwrapPureReexportStub(params: {
 
   const visited = new Set<string>([canonicalPath]);
   const resolvedTargets: Array<{ canon: string; text: string }> = [];
+  const preferRuntimeJs = /\.[cm]?js$/i.test(canonicalPath);
 
   const visitHop = (fromCanon: string, specs: string[], hop: number) => {
     for (const spec of specs) {
       if (resolvedTargets.length >= 3) break;
-      const targetCanon = resolveReexportTargetFile(fromCanon, spec);
+      const targetCanon = resolveReexportTargetFile(fromCanon, spec, preferRuntimeJs);
       if (!targetCanon || visited.has(targetCanon)) continue;
       visited.add(targetCanon);
       let tRaw: string;

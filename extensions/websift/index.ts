@@ -20,6 +20,7 @@ import { registerContext7 } from "./src/tools/context7-tool.ts";
 import { registerWebLookup } from "./src/tools/web-lookup.ts";
 import { registerWebSearch } from "./src/tools/web-search.ts";
 import { registerWebSearchSpecialists } from "./src/tools/web-search-specialists.ts";
+export { createHtmlQueryHandle, type ExtractedTable, type HtmlQueryHandle, type HtmlSelection } from "./src/html-dom.ts";
 
 export default function jeitoWeb(pi: ExtensionAPI): void {
   const config = loadConfig();

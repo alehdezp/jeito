@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import {
@@ -88,6 +89,8 @@ export interface EgoRunOptions {
   serverName?: string;
   bin?: string;
   cwd?: string;
+  isFn?: boolean;
+  data?: unknown;
 }
 
 export interface EgoImageBlock {
@@ -867,6 +870,37 @@ export function buildEgoWrapperScript(
     `          }`,
     `        };`,
     `      }`,
+    `      if (prop === "fillReact") {`,
+    `        return async (sel, val, opts = {}) => {`,
+    `          if (typeof target.evaluate !== "function") throw new Error("page.fillReact() requires page.evaluate()");`,
+    `          const strVal = String(val ?? "");`,
+    `          const doBlur = !(opts && typeof opts === "object" && opts.blur === false);`,
+    `          const res = await target.evaluate(({ sel: s, val: v, blur: b }) => {`,
+    `            const el = document.querySelector(s);`,
+    `            if (!el) return { ok: false, found: false, error: "Selector not found: " + s };`,
+    `            try { el.focus?.(); } catch {}`,
+    `            const tag = String(el.tagName || "").toLowerCase();`,
+    `            const prevVal = String(el.value ?? "");`,
+    `            const isCe = Boolean(el.isContentEditable === true || el.getAttribute?.("contenteditable") === "" || String(el.getAttribute?.("contenteditable") || "").toLowerCase() === "true");`,
+    `            if (isCe && tag !== "input" && tag !== "textarea" && tag !== "select") {`,
+    `              el.textContent = v;`,
+    `            } else {`,
+    `              const proto = tag === "textarea" ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null) : (tag === "select" ? (typeof HTMLSelectElement !== "undefined" ? HTMLSelectElement.prototype : null) : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null));`,
+    `              const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;`,
+    `              if (desc && typeof desc.set === "function") desc.set.call(el, v);`,
+    `              else el.value = v;`,
+    `              try { const tracker = el._valueTracker; if (tracker && typeof tracker.setValue === "function") tracker.setValue(prevVal); } catch {}`,
+    `            }`,
+    `            try { el.dispatchEvent(typeof InputEvent === "function" ? new InputEvent("input", { bubbles: true, cancelable: true, data: v, inputType: "insertText" }) : new Event("input", { bubbles: true })); } catch { el.dispatchEvent(new Event("input", { bubbles: true })); }`,
+    `            el.dispatchEvent(new Event("change", { bubbles: true }));`,
+    `            if (b) { try { el.dispatchEvent(new Event("blur", { bubbles: true })); } catch {} }`,
+    `            const cur = isCe && tag !== "input" && tag !== "textarea" && tag !== "select" ? String(el.textContent ?? "") : String(el.value ?? "");`,
+    `            return { ok: true, found: true, filled: true, matched: cur === v, tag, valueLength: cur.length };`,
+    `          }, { sel: String(sel ?? ""), val: strVal, blur: doBlur });`,
+    `          if (!res || !res.found) throw new Error(res?.error || ("fillReact: selector not found: " + String(sel ?? "")));`,
+    `          return res;`,
+    `        };`,
+    `      }`,
     `      const v = Reflect.get(target, prop, target);`,
     `      return typeof v === "function" ? v.bind(target) : v;`,
     `    },`,
@@ -950,7 +984,7 @@ function tryParseTrailingJson(text: string): unknown {
 }
 
 export async function runEgoBrowser(
-  jsBody: string,
+  jsBody: string | ((...args: any[]) => unknown),
   opts: EgoRunOptions,
   sharedStore: CodemodeSharedStore,
   signal?: AbortSignal,
@@ -997,7 +1031,8 @@ export async function runEgoBrowser(
   }
   const timeoutMs = Math.max(1000, Math.min(300_000, Math.floor(Number(opts.timeoutMs) || EGO_DEFAULT_TIMEOUT_MS)));
 
-  const script = buildEgoWrapperScript(jsBody, {
+  const compiledBody = compileEgoRunCode(jsBody, { isFn: opts.isFn, data: opts.data });
+  const script = buildEgoWrapperScript(compiledBody, {
     space: effectiveSpace,
     pageLabel: effectivePage,
     targetNativeLabel,
@@ -6253,9 +6288,10 @@ export async function runEgoTabEval(
   const jsBody = !opts.isFn && EGO_NODE_PLAYWRIGHT_RE.test(rawCode)
     ? rawCode
     : buildBrowserPageEvaluateBody(rawCode, opts.isFn, opts.arg);
+  const { isFn: _compiledFn, ...restOpts } = opts;
   const base = await runEgoBrowser(
     jsBody,
-    { ...opts, page: tab },
+    { ...restOpts, page: tab },
     sharedStore,
     signal,
   );
@@ -6271,8 +6307,9 @@ export interface EgoTabClient {
   snapshot(opts?: Record<string, unknown>): Promise<unknown>;
   act(ref: unknown, action?: unknown, opts?: Record<string, unknown>): Promise<unknown>;
   clickText(text: string, opts?: Record<string, unknown>): Promise<unknown>;
+  fillReact(selector: string, value: string, opts?: Record<string, unknown>): Promise<unknown>;
   eval(fnOrExpr: string | ((...args: any[]) => unknown), opts?: Record<string, unknown>): Promise<unknown>;
-  run(nodeScript: string, opts?: Record<string, unknown>): Promise<unknown>;
+  run(nodeScript: string | ((...args: any[]) => unknown), opts?: Record<string, unknown>): Promise<unknown>;
   audit(opts?: Record<string, unknown>): Promise<unknown>;
 }
 
@@ -6394,57 +6431,236 @@ export function createEgoTabClient(
   tabName: unknown,
   callOp: (op: string, payload: Record<string, unknown>) => Promise<unknown>,
   forwardImage?: (res: unknown) => unknown,
+  spaceScope?: string | number | null,
 ): EgoTabClient {
-  const name = String(tabName ?? "").trim() || "main";
+  const rawTab = String(tabName ?? "").trim() || "main";
+  const isUrlTab = /^https?:\/\//i.test(rawTab);
+  const name = isUrlTab
+    ? (rawTab.replace(/^https?:\/\//i, "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "main")
+    : rawTab;
+  const spaceExtra = spaceScope !== undefined && spaceScope !== null && String(spaceScope).trim() !== ""
+    ? { space: spaceScope }
+    : {};
   const fwd = (res: unknown) => (typeof forwardImage === "function" ? forwardImage(res) : res);
   const tagTab = (res: unknown) => (res && typeof res === "object" ? { ...(res as Record<string, unknown>), tab: name } : res);
   return {
     name,
     async goto(url: string, opts: Record<string, unknown> = {}) {
-      return fwd(await callOp("ego.tabGoto", { tab: name, url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
+      return fwd(await callOp("ego.tabGoto", { ...spaceExtra, tab: name, url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
     },
     async snapshot(opts: Record<string, unknown> = {}) {
-      return tagTab(await callOp("ego.snapshot", { ...(opts && typeof opts === "object" ? opts : {}), page: name }));
+      return tagTab(await callOp("ego.snapshot", { ...spaceExtra, ...(isUrlTab ? { url: rawTab } : {}), ...(opts && typeof opts === "object" ? opts : {}), page: name }));
     },
     async act(ref: unknown, action?: unknown, opts: Record<string, unknown> = {}) {
       const payload = ref && typeof ref === "object" && !Array.isArray(ref)
-        ? { ...(ref as Record<string, unknown>), page: name }
-        : { ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name };
+        ? { ...spaceExtra, ...(ref as Record<string, unknown>), page: name }
+        : { ...spaceExtra, ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}), page: name };
       return tagTab(fwd(await callOp("ego.act", payload)));
     },
     async clickText(text: string, opts: Record<string, unknown> = {}) {
-      return tagTab(fwd(await callOp("ego.tabClickText", { tab: name, text: String(text ?? ""), ...(opts && typeof opts === "object" ? opts : {}) })));
+      return tagTab(fwd(await callOp("ego.tabClickText", { ...spaceExtra, tab: name, text: String(text ?? ""), ...(opts && typeof opts === "object" ? opts : {}) })));
+    },
+    async fillReact(selector: string, value: string, opts: Record<string, unknown> = {}) {
+      return tagTab(fwd(await callOp("ego.tabFillReact", { ...spaceExtra, tab: name, selector: String(selector ?? ""), value: String(value ?? ""), ...(opts && typeof opts === "object" ? opts : {}) })));
     },
     async eval(fnOrExpr: string | ((...args: any[]) => unknown), opts: Record<string, unknown> = {}) {
       const isFn = typeof fnOrExpr === "function";
       const code = isFn ? Function.prototype.toString.call(fnOrExpr) : String(fnOrExpr ?? "");
-      return fwd(await callOp("ego.tabEval", { tab: name, code, ...(isFn ? { isFn: true } : {}), ...(opts && typeof opts === "object" ? opts : {}) }));
+      return fwd(await callOp("ego.tabEval", { ...spaceExtra, tab: name, code, ...(isFn ? { isFn: true } : {}), ...(opts && typeof opts === "object" ? opts : {}) }));
     },
-    async run(nodeScript: string, opts: Record<string, unknown> = {}) {
-      return tagTab(fwd(await callOp("ego.run", { code: String(nodeScript ?? ""), ...(opts && typeof opts === "object" ? opts : {}), page: name })));
+    async run(nodeScript: string | ((...args: any[]) => unknown), opts: Record<string, unknown> = {}) {
+      const isFn = typeof nodeScript === "function";
+      const code = isFn ? Function.prototype.toString.call(nodeScript) : String(nodeScript ?? "");
+      return tagTab(fwd(await callOp("ego.run", { ...spaceExtra, code, ...(isFn ? { isFn: true } : {}), ...(opts && typeof opts === "object" ? opts : {}), page: name })));
     },
     async audit(opts: Record<string, unknown> = {}) {
-      return fwd(await callOp("ego.tabAudit", { tab: name, ...(opts && typeof opts === "object" ? opts : {}) }));
+      return fwd(await callOp("ego.tabAudit", { ...spaceExtra, tab: name, ...(opts && typeof opts === "object" ? opts : {}) }));
     },
   };
+}
+
+export interface EgoSpaceClient {
+  readonly space: string | number | null;
+  tab(nameOrUrl: string): EgoTabClient;
+  run(codeOrFn: string | ((...args: any[]) => unknown), opts?: Record<string, unknown>): Promise<unknown>;
+  snapshot(opts?: Record<string, unknown>): Promise<unknown>;
+  audit(opts?: Record<string, unknown>): Promise<unknown>;
+  act(ref: unknown, action?: unknown, opts?: Record<string, unknown>): Promise<unknown>;
+  inspect(opts?: Record<string, unknown>): Promise<unknown>;
+  actSequence(steps: unknown, opts?: Record<string, unknown>): Promise<unknown>;
+}
+
+export function createEgoSpaceClient(
+  spaceIdOrName: string | number | undefined,
+  callOp: (op: string, payload: Record<string, unknown>) => Promise<unknown>,
+  forwardImage?: (res: unknown) => unknown,
+): EgoSpaceClient {
+  const normalizedSpace = spaceIdOrName === undefined || spaceIdOrName === null || String(spaceIdOrName).trim() === ""
+    ? null
+    : (typeof spaceIdOrName === "number" ? spaceIdOrName : String(spaceIdOrName).trim());
+  const spaceExtra = normalizedSpace !== null ? { space: normalizedSpace } : {};
+  const fwd = (res: unknown) => (typeof forwardImage === "function" ? forwardImage(res) : res);
+  return {
+    space: normalizedSpace,
+    tab(nameOrUrl: string) {
+      return createEgoTabClient(nameOrUrl, callOp, forwardImage, normalizedSpace);
+    },
+    async run(codeOrFn: string | ((...args: any[]) => unknown), opts: Record<string, unknown> = {}) {
+      const isFn = typeof codeOrFn === "function";
+      const code = isFn ? Function.prototype.toString.call(codeOrFn) : String(codeOrFn ?? "");
+      return fwd(await callOp("ego.run", { ...spaceExtra, code, ...(isFn ? { isFn: true } : {}), ...(opts && typeof opts === "object" ? opts : {}) }));
+    },
+    async snapshot(opts: Record<string, unknown> = {}) {
+      return await callOp("ego.snapshot", { ...spaceExtra, ...(opts && typeof opts === "object" ? opts : {}) });
+    },
+    async audit(opts: Record<string, unknown> = {}) {
+      return fwd(await callOp("ego.tabAudit", { ...spaceExtra, ...(opts && typeof opts === "object" ? opts : {}) }));
+    },
+    async act(ref: unknown, action?: unknown, opts: Record<string, unknown> = {}) {
+      const payload = ref && typeof ref === "object" && !Array.isArray(ref)
+        ? { ...spaceExtra, ...(ref as Record<string, unknown>) }
+        : { ...spaceExtra, ref: String(ref ?? ""), action, ...(opts && typeof opts === "object" ? opts : {}) };
+      return fwd(await callOp("ego.act", payload));
+    },
+    async inspect(opts: Record<string, unknown> = {}) {
+      const p = typeof opts === "string" ? { url: opts } : (opts && typeof opts === "object" ? opts : {});
+      return await callOp("ego.inspect", { ...spaceExtra, ...p });
+    },
+    async actSequence(steps: unknown, opts: Record<string, unknown> = {}) {
+      const p = Array.isArray(steps) ? { steps, ...(opts && typeof opts === "object" ? opts : {}) } : (steps && typeof steps === "object" ? { ...(steps as Record<string, unknown>), ...(opts && typeof opts === "object" ? opts : {}) } : {});
+      return await callOp("ego.actSequence", { ...spaceExtra, ...p });
+    },
+  };
+}
+
+export async function runEgoTabFillReact(
+  tabNameInput: string,
+  selectorInput: string,
+  valueInput: string,
+  opts: EgoRunOptions & { blur?: boolean },
+  sharedStore: CodemodeSharedStore,
+  signal?: AbortSignal,
+): Promise<EgoRunResult & { tab: string; filled: boolean; matched?: boolean; tag?: string; valueLength?: number }> {
+  const tab = String(tabNameInput ?? "").trim() || "main";
+  const selector = String(selectorInput ?? "").trim();
+  const value = String(valueInput ?? "");
+  if (!selector) {
+    return {
+      ok: false,
+      tab,
+      filled: false,
+      spaceId: null,
+      pageLabel: tab,
+      output: "",
+      exitCode: null,
+      consoleErrors: [],
+      failedRequests: [],
+      error: "ego.tab(name).fillReact(selector, value) requires a non-empty selector",
+    };
+  }
+  const jsBody = `return await page.fillReact(${JSON.stringify(selector)}, ${JSON.stringify(value)}, ${JSON.stringify({ blur: opts.blur !== false })});`;
+  const base = await runEgoBrowser(jsBody, { ...opts, page: tab }, sharedStore, signal);
+  const val = base.value && typeof base.value === "object" && !Array.isArray(base.value)
+    ? (base.value as Record<string, unknown>)
+    : {};
+  return {
+    ...base,
+    tab,
+    filled: Boolean(base.ok && val.filled),
+    ...(typeof val.matched === "boolean" ? { matched: val.matched } : {}),
+    ...(typeof val.tag === "string" ? { tag: val.tag } : {}),
+    ...(typeof val.valueLength === "number" ? { valueLength: val.valueLength } : {}),
+  };
+}
+
+/**
+ * Compile an `ego.run(codeOrFn, opts)` input into executable JS body text for `buildEgoWrapperScript`.
+ * - Real JS/TS closures `async (page, task) => ...` are TS-stripped via Node 24's `stripTypeScriptTypes`
+ *   and invoked cleanly with `(page, task, data)` (while preserving raw string `ego.run("...")` 100% intact).
+ */
+export function compileEgoRunCode(
+  codeOrFn: string | ((...args: any[]) => unknown),
+  opts?: { isFn?: boolean; data?: unknown },
+): string {
+  const isFn = typeof codeOrFn === "function" || opts?.isFn === true;
+  const raw = typeof codeOrFn === "function"
+    ? Function.prototype.toString.call(codeOrFn)
+    : String(codeOrFn ?? "");
+  if (!isFn) {
+    if (opts && opts.data !== undefined) {
+      return `const data = ${JSON.stringify(opts.data)};\n${raw}`;
+    }
+    return raw;
+  }
+  let src = raw.trim();
+  // Normalize object method shorthand (`async run(page) {}` -> `async function run(page) {}`)
+  if (/^async\s+[A-Za-z_$][\w$]*\s*\(/.test(src) && !/^async\s+function\b/.test(src)) {
+    src = src.replace(/^async\s+/, "async function ");
+  } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(src) && !/^(?:function\b|async\s*\()/.test(src)) {
+    src = `function ${src}`;
+  }
+  let stripped = src;
+  try {
+    const wrapped = `const __egoFn = (${src});`;
+    let out: string;
+    try {
+      out = stripTypeScriptTypes(wrapped, { mode: "strip" });
+    } catch {
+      out = stripTypeScriptTypes(wrapped, { mode: "transform" });
+    }
+    const m = /^\s*const\s+__egoFn\s*=\s*([\s\S]+?);\s*$/.exec(out.trim());
+    if (m && m[1]) stripped = m[1].trim();
+  } catch {}
+  const dataLine = opts && opts.data !== undefined
+    ? `const data = ${JSON.stringify(opts.data)};`
+    : `const data = undefined;`;
+  return [
+    dataLine,
+    `const __egoClosureFn = ${stripped};`,
+    `return await __egoClosureFn(page, task, data);`,
+  ].join("\n");
 }
 
 /** Build the serialized JS `tab(tabName) { ... }` method snippet for QuickJS and Node bridge preludes. */
 export function buildEgoTabMethodSource(callExpr: string, forwardExpr?: string): string {
   const fwdOpen = forwardExpr ? `${forwardExpr}(` : "(";
   return (
-    `tab(tabName){` +
-    `const name=String(tabName??"").trim()||"main";` +
+    `tab(tabName,_sp){` +
+    `const rawTab=String(tabName??"").trim()||"main";` +
+    `const isUrl=/^https?:\\/\\//i.test(rawTab);` +
+    `const name=isUrl?(rawTab.replace(/^https?:\\/\\//i,"").replace(/[^A-Za-z0-9._-]+/g,"-").replace(/^-+|-+$/g,"").slice(0,40)||"main"):rawTab;` +
+    `const _sx=_sp!==undefined&&_sp!==null&&String(_sp).trim()!==""?{space:_sp}:{};` +
     `const _tag=(r)=>r&&typeof r==="object"?{...r,tab:name}:r;` +
     `return{` +
     `name,` +
-    `async goto(url,opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabGoto",{tab:name,url:String(url??""),...(opts&&typeof opts==="object"?opts:{})}));},` +
-    `async snapshot(opts={}){return _tag(await ${callExpr}("ego.snapshot",{...(opts&&typeof opts==="object"?opts:{}),page:name}));},` +
-    `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref,page:name}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{}),page:name};return _tag(await ${fwdOpen}await ${callExpr}("ego.act",p)));},` +
-    `async clickText(text,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.tabClickText",{tab:name,text:String(text??""),...(opts&&typeof opts==="object"?opts:{})})));},` +
-    `async eval(fnOrExpr,opts={}){const isFn=typeof fnOrExpr==="function";const code=isFn?Function.prototype.toString.call(fnOrExpr):String(fnOrExpr??"");return await ${fwdOpen}await ${callExpr}("ego.tabEval",{tab:name,code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{})}));},` +
-    `async run(nodeScript,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.run",{code:String(nodeScript??""),...(opts&&typeof opts==="object"?opts:{}),page:name})));},` +
-    `async audit(opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabAudit",{tab:name,...(opts&&typeof opts==="object"?opts:{})}));}` +
+    `async goto(url,opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabGoto",{..._sx,tab:name,url:String(url??""),...(opts&&typeof opts==="object"?opts:{})}));},` +
+    `async snapshot(opts={}){return _tag(await ${callExpr}("ego.snapshot",{..._sx,...(isUrl?{url:rawTab}:{}),...(opts&&typeof opts==="object"?opts:{}),page:name}));},` +
+    `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{..._sx,...ref,page:name}:{..._sx,ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{}),page:name};return _tag(await ${fwdOpen}await ${callExpr}("ego.act",p)));},` +
+    `async clickText(text,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.tabClickText",{..._sx,tab:name,text:String(text??""),...(opts&&typeof opts==="object"?opts:{})})));},` +
+    `async fillReact(selector,value,opts={}){return _tag(await ${fwdOpen}await ${callExpr}("ego.tabFillReact",{..._sx,tab:name,selector:String(selector??""),value:String(value??""),...(opts&&typeof opts==="object"?opts:{})})));},` +
+    `async eval(fnOrExpr,opts={}){const isFn=typeof fnOrExpr==="function";const code=isFn?Function.prototype.toString.call(fnOrExpr):String(fnOrExpr??"");return await ${fwdOpen}await ${callExpr}("ego.tabEval",{..._sx,tab:name,code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{})}));},` +
+    `async run(nodeScript,opts={}){const isFn=typeof nodeScript==="function";const code=isFn?Function.prototype.toString.call(nodeScript):String(nodeScript??"");return _tag(await ${fwdOpen}await ${callExpr}("ego.run",{..._sx,code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{}),page:name})));},` +
+    `async audit(opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabAudit",{..._sx,tab:name,...(opts&&typeof opts==="object"?opts:{})}));}` +
+    `};}`
+  );
+}
+
+/** Build the serialized JS `space(idOrName) { ... }` method snippet (zero newlines for QuickJS & Node). */
+export function buildEgoSpaceMethodSource(callExpr: string, forwardExpr?: string): string {
+  const fwdOpen = forwardExpr ? `${forwardExpr}(` : "(";
+  return (
+    `space(spaceIdOrName){` +
+    `const sp=spaceIdOrName===undefined||spaceIdOrName===null||String(spaceIdOrName).trim()===""?null:(typeof spaceIdOrName==="number"?spaceIdOrName:String(spaceIdOrName).trim());` +
+    `const _sx=sp!==null?{space:sp}:{};` +
+    `return{` +
+    `space:sp,` +
+    `tab(nameOrUrl){return globalThis.ego.tab(nameOrUrl,sp);},` +
+    `async run(codeOrFn,opts={}){const isFn=typeof codeOrFn==="function";const code=isFn?Function.prototype.toString.call(codeOrFn):String(codeOrFn??"");return await ${fwdOpen}await ${callExpr}("ego.run",{..._sx,code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{})}));},` +
+    `async snapshot(opts={}){return await ${callExpr}("ego.snapshot",{..._sx,...(opts&&typeof opts==="object"?opts:{})});},` +
+    `async audit(opts={}){return await ${fwdOpen}await ${callExpr}("ego.tabAudit",{..._sx,...(opts&&typeof opts==="object"?opts:{})}));},` +
+    `async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{..._sx,...ref}:{..._sx,ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{})};return await ${fwdOpen}await ${callExpr}("ego.act",p));},` +
+    `async inspect(opts={}){const p=typeof opts==="string"?{url:opts}:(opts&&typeof opts==="object"?opts:{});return await ${callExpr}("ego.inspect",{..._sx,...p});},` +
+    `async actSequence(steps,opts={}){const p=Array.isArray(steps)?{steps,...(opts&&typeof opts==="object"?opts:{})}:(steps&&typeof steps==="object"?{...steps,...(opts&&typeof opts==="object"?opts:{})}:{});return await ${callExpr}("ego.actSequence",{..._sx,...p});}` +
     `};}`
   );
 }

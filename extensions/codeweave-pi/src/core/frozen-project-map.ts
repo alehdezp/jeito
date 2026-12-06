@@ -74,6 +74,7 @@ export interface FrozenProjectMapSnapshot {
   hubs: Array<{ path: string; inDegree: number }>;
   governingDocs: string[];
   projectLenses: Array<{ name: string; doc: string }>;
+  workspaceLibsHint?: string;
   profileName?: string;
   guardrails: string[];
   runtimeSummary?: string;
@@ -143,6 +144,190 @@ export function resolveProjectLibDir(targetDir: string, homeDir = homedir()): st
   const slug = rawSlug || "project";
   const hash12 = createHash("sha256").update(abs).digest("hex").slice(0, 12);
   return join(homeDir, ".pi", "navigation", "projects", `${slug}-${hash12}`, "lib");
+}
+
+const WS_LIB_SCAN_DIRS = ["lib", "src/lib", "apply", "scripts"] as const;
+const WS_LIB_EXTS = new Set([".mjs", ".ts", ".js"]);
+const WS_LIB_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const WS_LIB_TEST_FILE_RE = /^(?:test[_.-]|spec[_.-])|\.(?:test|spec)\.[^.]+$/i;
+const WS_LIB_CONFIG_FILE_RE =
+  /^(?:eslint|prettier|vitest|jest|vite|webpack|rollup|babel|postcss|tailwind|tsconfig|jsconfig|next|nuxt|svelte|astro|playwright|cypress|drizzle|prisma|turbo|commitlint|lint-staged|nodemon|tsup|esbuild|biome)(?:\.config)?\.[^.]+$|\.config\.[^.]+$/i;
+const WS_LIB_SECRET_RE = /(?:^|\/)(?:\.env(?:\.|$)|[^/]*(?:secret|credential|token|passwd|password|cookie|private[_.-]?key|id_rsa|id_ed25519)[^/]*)/i;
+const WS_LIB_MAX_HEADER_BYTES = 8 * 1024;
+const WS_LIB_MAX_FILE_BYTES = 512 * 1024;
+const WS_LIB_BUDGET_MS = 8;
+
+function resolveProjectToolsDirsFast(root: string, cwd: string, homeDir: string): string[] {
+  const dirs: string[] = [];
+  const addToolsDirFor = (keyPath: string, slugName?: string) => {
+    const abs = resolve(keyPath);
+    const rawSlug = (slugName || basename(abs)).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const slug = rawSlug || "project";
+    const hash12 = createHash("sha256").update(abs).digest("hex").slice(0, 12);
+    const dir = join(homeDir, ".pi", "navigation", "projects", `${slug}-${hash12}`, "tools");
+    if (!dirs.includes(dir)) dirs.push(dir);
+  };
+  // Match `extensions/shell/codemode-ws-libs.ts` git-common-dir hash without spawning git (<0.2ms).
+  const gitDirs = resolveGitDirFast(root);
+  if (gitDirs?.commonDir) {
+    const canonCommon = canonicalProjectPath(gitDirs.commonDir);
+    const repoName = basename(dirname(canonCommon)) || basename(root);
+    addToolsDirFor(canonCommon, repoName);
+  }
+  for (const candidate of [canonicalProjectPath(root), resolve(root), canonicalProjectPath(cwd), resolve(cwd)]) {
+    addToolsDirFor(candidate);
+  }
+  return dirs;
+}
+
+function extractFastExportedNames(source: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: string | undefined) => {
+    if (!name || !WS_LIB_IDENT_RE.test(name) || seen.has(name)) return;
+    seen.add(name);
+    names.push(name);
+  };
+  // Skip files with obvious unguarded CLI top-level side effects (matches ws.* import-safety intent).
+  const hasShebang = source.startsWith("#!");
+  const hasMainGuard = /\bimport\.meta\.url\b|\brequire\.main\b/.test(source);
+  if (hasShebang && !hasMainGuard && /\bprocess\.(?:exit|argv)\b/.test(source)) return [];
+
+  const declRe = /^[ \t]*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
+  for (const m of source.matchAll(declRe)) add(m[1]);
+
+  const namedRe = /^[ \t]*export\s+(?!type\b)\{([^}]{1,400})\}/gm;
+  for (const m of source.matchAll(namedRe)) {
+    for (const part of (m[1] ?? "").split(",")) {
+      const clean = part.replace(/^\s*type\s+/, "").trim();
+      if (!clean || /^type\s+/.test(part.trim())) continue;
+      const asMatch = /^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(clean);
+      const exported = asMatch ? asMatch[2] : clean;
+      if (exported && exported !== "default") add(exported);
+    }
+  }
+  return names;
+}
+
+function readFastWsLibHeader(absPath: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    const st = statSync(absPath);
+    if (!st.isFile() || st.size === 0 || st.size > WS_LIB_MAX_FILE_BYTES) return undefined;
+    fd = openSync(absPath, "r");
+    const len = Math.min(st.size, WS_LIB_MAX_HEADER_BYTES);
+    const buf = Buffer.allocUnsafe(len);
+    const readBytes = readSync(fd, buf, 0, len, 0);
+    return buf.subarray(0, readBytes).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+/** Fast `<8ms` lightweight export header scan for Turn-1 `Project Map` `ws.*` discovery. */
+export function discoverWorkspaceLibsHintFast(
+  root: string,
+  cwd: string,
+  homeDir = homedir(),
+  deadline = Date.now() + WS_LIB_BUDGET_MS,
+): string | undefined {
+  const scanDeadline = Math.min(deadline, Date.now() + WS_LIB_BUDGET_MS);
+  const seenStems = new Set<string>();
+  const found: Array<{ stem: string; exports: string[] }> = [];
+  const maxModules = 6;
+
+  const scanDir = (dirAbs: string, isSavedToolsDir: boolean) => {
+    if (Date.now() >= scanDeadline || found.length >= maxModules + 4) return;
+    if (!existsSync(dirAbs)) return;
+    let entries: Dirent[];
+    try { entries = readdirSync(dirAbs, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    let visited = 0;
+    for (const ent of entries) {
+      if (Date.now() >= scanDeadline || found.length >= maxModules + 4 || ++visited > 40) break;
+      if (!ent.isFile() || ent.name.startsWith(".") || ent.name.endsWith(".d.ts")) continue;
+      const ext = extname(ent.name).toLowerCase();
+      if (!WS_LIB_EXTS.has(ext)) continue;
+      if (!isSavedToolsDir && (WS_LIB_TEST_FILE_RE.test(ent.name) || WS_LIB_CONFIG_FILE_RE.test(ent.name))) continue;
+      const stem = basename(ent.name, ext);
+      if (!WS_LIB_IDENT_RE.test(stem) || seenStems.has(stem)) continue;
+      if (WS_LIB_SECRET_RE.test(ent.name)) continue;
+      const head = readFastWsLibHeader(join(dirAbs, ent.name));
+      if (!head) continue;
+      const exports = extractFastExportedNames(head);
+      if (exports.length === 0) continue;
+      seenStems.add(stem);
+      found.push({ stem, exports });
+    }
+  };
+
+  // Priority 1: saved project tools (`~/.pi/navigation/projects/<slug>-<hash>/tools/`)
+  for (const toolsDir of resolveProjectToolsDirsFast(root, cwd, homeDir)) {
+    scanDir(toolsDir, true);
+  }
+  // Priority 2: workspace library directories (`./lib/`, `./src/lib/`, `./apply/`, `./scripts/`)
+  for (const relDir of WS_LIB_SCAN_DIRS) {
+    scanDir(join(root, relDir), false);
+  }
+
+  if (found.length === 0) return undefined;
+  const shown = found.slice(0, maxModules).map(item => {
+    const expShown = item.exports.slice(0, 3);
+    const expTail = item.exports.length > 3 ? ", …" : "";
+    return `ws.${item.stem}(${expShown.join(", ")}${expTail})`;
+  });
+  const more = found.length > maxModules ? `, +${found.length - maxModules} more` : "";
+  return `[Workspace libs: ${shown.join(", ")}${more}]`;
+}
+
+const MONOREPO_DEP_SUBDIRS = ["frontend", "web", "client", "backend", "server", "api"] as const;
+const MONOREPO_CONTAINER_DIRS = ["packages", "apps", "extensions", "services", "libs"] as const;
+
+/**
+ * Check whether a git worktree already has installed dependencies either at the repo root
+ * or inside monorepo workspace subdirectories (`frontend/node_modules`, `backend/.venv`,
+ * `packages/*\/node_modules`, `apps/*\/node_modules`, etc.) to prevent false alarms.
+ */
+export function hasInstalledWorktreeDepsFast(root: string, workspaces: readonly string[] = []): boolean {
+  if (existsSync(join(root, "node_modules"))) return true;
+  if (
+    existsSync(join(root, ".venv", "bin", "python"))
+    || existsSync(join(root, ".venv", "bin", "python3"))
+    || existsSync(join(root, "venv", "bin", "python"))
+    || existsSync(join(root, "venv", "bin", "python3"))
+  ) {
+    return true;
+  }
+  for (const sub of MONOREPO_DEP_SUBDIRS) {
+    if (existsSync(join(root, sub, "node_modules")) || existsSync(join(root, sub, ".venv")) || existsSync(join(root, sub, "venv"))) {
+      return true;
+    }
+  }
+  for (const ws of workspaces) {
+    if (existsSync(join(root, ws, "node_modules")) || existsSync(join(root, ws, ".venv"))) {
+      return true;
+    }
+  }
+  for (const container of MONOREPO_CONTAINER_DIRS) {
+    const dirAbs = join(root, container);
+    if (!existsSync(dirAbs)) continue;
+    try {
+      const ents = readdirSync(dirAbs, { withFileTypes: true });
+      let checked = 0;
+      for (const ent of ents) {
+        if (++checked > 64) break;
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        if (existsSync(join(dirAbs, ent.name, "node_modules")) || existsSync(join(dirAbs, ent.name, ".venv"))) {
+          return true;
+        }
+      }
+    } catch {}
+  }
+  return false;
 }
 
 function listProjectLenses(root: string, cwd: string, homeDir: string, deadline: number): Array<{ name: string; doc: string }> {
@@ -467,6 +652,7 @@ function formatBoundedProjectMap(input: {
   hubs: Array<{ path: string; inDegree: number }>;
   governingDocs: string[];
   projectLenses: Array<{ name: string; doc: string }>;
+  workspaceLibsHint?: string;
   profileName?: string;
   guardrails: string[];
   runtimeSummary?: string;
@@ -479,6 +665,7 @@ function formatBoundedProjectMap(input: {
   let hubs = [...input.hubs];
   let docs = [...input.governingDocs];
   let lenses = [...input.projectLenses];
+  let workspaceLibsHint = input.workspaceLibsHint;
   let guardrails = [...input.guardrails];
 
   const render = () => {
@@ -500,6 +687,7 @@ function formatBoundedProjectMap(input: {
       lines.push(`- ADRs: ${adrDirs.map(a => `${a.dir} (${a.count} ADRs) -> docs_search`).join(", ")}`);
     }
     if (docs.length > 0) lines.push(`- Governing docs: ${docs.join(", ")}`);
+    if (workspaceLibsHint) lines.push(`- ${workspaceLibsHint}`);
     if (lenses.length > 0) {
       lines.push(`- Project lib.* lenses: ${lenses.map(l => (l.doc ? `${l.name} (${l.doc})` : l.name)).join(", ")}`);
     }
@@ -522,6 +710,7 @@ function formatBoundedProjectMap(input: {
     else if (languages.length > 3) { languages.pop(); }
     else if (guardrails.length > 0) { guardrails.pop(); }
     else if (lenses.length > 0) { lenses.pop(); }
+    else if (workspaceLibsHint) { workspaceLibsHint = undefined; }
     else break;
     text = render();
     tokens = estimateMapTokens(text);
@@ -554,6 +743,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
   const workspaces = discoverWorkspaces(root, deadline);
   const { docs: governingDocs, adrDirs } = discoverGoverningDocs(root, deadline);
   const projectLenses = listProjectLenses(root, cwd, homeDir, deadline);
+  const workspaceLibsHint = discoverWorkspaceLibsHintFast(root, cwd, homeDir, deadline);
   const { codeFileCount, hubs, languages } = discoverTopHubs(root, deadline);
   const smallRepoFiles = listSmallRepoFilesFast(root, deadline, 15);
   const guardrails = profile.source === "user" ? profile.guardrails : [];
@@ -564,6 +754,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     && hubs.length === 0
     && governingDocs.length === 0
     && projectLenses.length === 0
+    && !workspaceLibsHint
     && guardrails.length === 0
     && codeFileCount === 0
     && (!smallRepoFiles || smallRepoFiles.length === 0)
@@ -584,7 +775,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
   const worktreeNodeModulesMissing = Boolean(
     gitInfo?.isWorktree
     && existsSync(join(root, "package.json"))
-    && !existsSync(join(root, "node_modules")),
+    && !hasInstalledWorktreeDepsFast(root, workspaces),
   );
   const runtimeParts: string[] = [];
   if (branchPart) runtimeParts.push(branchPart);
@@ -603,6 +794,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     hubs,
     governingDocs,
     projectLenses,
+    workspaceLibsHint,
     profileName: profile.source === "user" ? profile.name : undefined,
     guardrails,
     runtimeSummary,
@@ -623,6 +815,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     hubs,
     governingDocs,
     projectLenses,
+    ...(workspaceLibsHint ? { workspaceLibsHint } : {}),
     profileName: profile.source === "user" ? profile.name : undefined,
     guardrails,
     ...(runtimeSummary ? { runtimeSummary } : {}),
@@ -968,7 +1161,7 @@ export function buildRepoPulseCard(
   const worktreeNodeModulesMissing = Boolean(
     gitInfo?.isWorktree
     && existsSync(join(root, "package.json"))
-    && !existsSync(join(root, "node_modules")),
+    && !hasInstalledWorktreeDepsFast(root),
   );
 
   const parts = [

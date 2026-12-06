@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use globset::Glob;
+use globset::GlobBuilder;
 
 use crate::error::TilthError;
 use crate::types::estimate_tokens;
@@ -30,7 +30,11 @@ pub fn search_with_visibility(
     scope: &Path,
     visibility: Visibility,
 ) -> Result<GlobResult, TilthError> {
-    let matcher = Glob::new(pattern)
+    let normalized = pattern.replace('\\', "/");
+    let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let matcher = GlobBuilder::new(trimmed)
+        .literal_separator(true)
+        .build()
         .map_err(|error| TilthError::InvalidQuery {
             query: pattern.into(),
             reason: error.to_string(),

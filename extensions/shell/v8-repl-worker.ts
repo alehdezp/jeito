@@ -6,6 +6,7 @@
 //   3. Parallel call isolation (`activeMainEvals > 0` -> prototype-shadowed `vm.createContext` reading `lexicalMirror`)
 //   4. Fast in-process `reset()` (fresh `vm.Context`, same OS process) + RSS telemetry (512 MB soft warning)
 import { AsyncLocalStorage } from "node:async_hooks";
+import { execFileSync } from "node:child_process";
 import nodeAssert from "node:assert/strict";
 import * as nodeCrypto from "node:crypto";
 import { createHash, randomBytes } from "node:crypto";
@@ -25,10 +26,25 @@ import { isDate, isMap, isNativeError, isRegExp, isSet } from "node:util/types";
 import * as vm from "node:vm";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
-import { createEgoTabClient } from "./codemode-ego.ts";
+import { createEgoSpaceClient, createEgoTabClient } from "./codemode-ego.ts";
 import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
 import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
+import { V8FramesBridge } from "./v8-frames-bridge.ts";
+import {
+  createPatchFactory,
+  getPatchOverlayEntry,
+  isLiveV8Patch,
+  resolveVirtualPatchPath,
+} from "./v8-patch-object.ts";
+import {
+  buildTypeErrorShapeWitness,
+  decorateCollectionResult,
+  decorateRawOutputResult,
+  decorateToolResult,
+  extractPathArrayInput,
+  extractPathInput,
+} from "./v8-tool-decorators.ts";
 
 const DEFAULT_SOFT_MEMORY_LIMIT_MB = 512;
 const V8_HEAP_SNAPSHOT_FILENAME = "v8-heap-snapshot.json";
@@ -1286,6 +1302,8 @@ interface EvalCallContext {
   promptsRead: boolean;
   reranNames: Set<string>;
   wsLoadedNames?: Set<string>;
+  staleNotices?: string[];
+  recentToolResults?: Map<string, unknown>;
 }
 
 const evalAls = new AsyncLocalStorage<EvalCallContext>();
@@ -1558,156 +1576,7 @@ const AMBIENT_CRYPTO = Object.freeze({
   randomUUID: nodeCrypto.randomUUID,
 });
 
-const COLLECTION_DELEGATE_METHODS = [
-  "map",
-  "filter",
-  "find",
-  "some",
-  "every",
-  "includes",
-  "at",
-  "slice",
-  "flatMap",
-  "forEach",
-] as const;
-
-function splitReadLogicalLines(src: string): string[] {
-  if (src.length === 0) return [];
-  const normalized = src.replace(/\r\n/g, "\n");
-  const parts = normalized.split("\n");
-  if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
-  return parts;
-}
-
-function decorateReadResult<T>(obj: T): T {
-  if (!obj || typeof obj !== "object") return obj;
-  if (Array.isArray(obj)) {
-    for (const item of obj) decorateReadResult(item);
-    return obj;
-  }
-  const rec = obj as Record<string, unknown>;
-  if (Array.isArray(rec.files)) {
-    for (const item of rec.files) decorateReadResult(item);
-    return obj;
-  }
-  if (rec.ok === false || rec.status === "error") return obj;
-  const hasRaw = Object.prototype.hasOwnProperty.call(rec, "rawText");
-  const hasText = Object.prototype.hasOwnProperty.call(rec, "text");
-  if (!hasRaw && !hasText) return obj;
-  const getSource = (self: any): string => {
-    if (typeof self.rawText === "string") return self.rawText;
-    if (typeof self.text === "string") return self.text;
-    return "";
-  };
-  let cachedSrc: string | undefined;
-  let cachedLines: string[] | undefined;
-  const getLines = (self: any): string[] => {
-    const src = getSource(self);
-    if (cachedLines !== undefined && cachedSrc === src) return cachedLines;
-    cachedSrc = src;
-    cachedLines = splitReadLogicalLines(src);
-    return cachedLines;
-  };
-  const def = (k: string | symbol, descriptor: PropertyDescriptor) => {
-    if (Object.prototype.hasOwnProperty.call(rec, k)) return;
-    try {
-      Object.defineProperty(rec, k, { enumerable: false, configurable: true, ...descriptor });
-    } catch {}
-  };
-  def("lines", {
-    get() { return getLines(this); },
-  });
-  def("json", {
-    value(this: Record<string, unknown>) {
-      const src = getSource(this).trim();
-      const pathStr = typeof this.path === "string" ? this.path : "";
-      const isJsonl = /\.(?:jsonl|ndjson)(?:[:?#]|$)/i.test(pathStr);
-      const parseJsonLines = (text: string): unknown[] =>
-        splitReadLogicalLines(text)
-          .map((l) => l.trim())
-          .filter((l) => l.length > 0)
-          .map((l) => JSON.parse(l));
-      if (isJsonl) {
-        if (!src) return [];
-        try {
-          return parseJsonLines(src);
-        } catch (lineErr) {
-          try {
-            return JSON.parse(src);
-          } catch {
-            throw lineErr;
-          }
-        }
-      }
-      try {
-        return JSON.parse(src);
-      } catch (singleErr) {
-        const nonEmpty = splitReadLogicalLines(src).map((l) => l.trim()).filter((l) => l.length > 0);
-        if (nonEmpty.length >= 2) {
-          try {
-            return nonEmpty.map((l) => JSON.parse(l));
-          } catch {}
-        }
-        throw singleErr;
-      }
-    },
-  });
-  def("at", {
-    value(index: number) { return getLines(this).at(index); },
-  });
-  def("slice", {
-    value(start?: number, end?: number) { return getLines(this).slice(start, end); },
-  });
-  def(Symbol.iterator, {
-    value() { return getLines(this)[Symbol.iterator](); },
-  });
-  def("toString", {
-    value() { return getSource(this); },
-  });
-  return obj;
-}
-
-function decorateCollectionResult<T>(obj: T, prop: "entries" | "matches" | "hits"): T {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
-  const rec = obj as Record<string, unknown>;
-  const getArr = (self: any): unknown[] | null => {
-    if (Array.isArray(self[prop])) return self[prop];
-    if (prop === "matches" && self.mode === "ranked" && Array.isArray(self.targets)) return self.targets;
-    return null;
-  };
-  if (!getArr(rec)) return obj;
-  const def = (k: string | symbol, descriptor: PropertyDescriptor) => {
-    if (Object.prototype.hasOwnProperty.call(rec, k)) return;
-    try {
-      Object.defineProperty(rec, k, { enumerable: false, configurable: true, ...descriptor });
-    } catch {}
-  };
-  def(Symbol.iterator, {
-    value() {
-      const a = getArr(this) ?? [];
-      return a[Symbol.iterator]();
-    },
-  });
-  def("length", {
-    get() {
-      const a = getArr(this);
-      return a ? a.length : 0;
-    },
-  });
-  for (const m of COLLECTION_DELEGATE_METHODS) {
-    def(m, {
-      value(...args: unknown[]) {
-        const a = (getArr(this) ?? []) as any;
-        return a[m](...args);
-      },
-    });
-  }
-  return obj;
-}
-
-function decorateListResult<T>(obj: T): T {
-  return decorateCollectionResult(obj, "entries");
-}
+// Decorators imported from `./v8-tool-decorators.ts` (`decorateToolResult`, `decorateCollectionResult`, etc.).
 
 function blockedFetch(): never {
   const err = new Error("Raw network access ('fetch') is disabled in read-only sandbox; use approved harness tools instead.") as NodeJS.ErrnoException;
@@ -2024,6 +1893,164 @@ function withWorkspaceMtimeUrl(filePath: string, readOnly: boolean): string {
 
 let hooksInstalled = false;
 let workerBenchDir: string | undefined;
+const workerLabRoots = new Map<string, string>();
+const gitRootCache = new Map<string, string | null>();
+const gitTreeObjectCache = new Map<string, string | null>();
+const VALID_WORLD_GIT_REF_RE = /^[A-Za-z0-9._/@^~:-]{1,128}$/;
+
+interface WorldSpecifierTag {
+  rev?: string;
+  patchId?: string;
+  patchVer?: string;
+}
+
+function parseWorldTagFromQuery(queryOrUrl?: string): WorldSpecifierTag | null {
+  if (!queryOrUrl) return null;
+  const qIdx = queryOrUrl.indexOf("?");
+  if (qIdx < 0) return null;
+  try {
+    const sp = new URLSearchParams(queryOrUrl.slice(qIdx + 1));
+    const rev = sp.get("rev") || undefined;
+    const patchId = sp.get("__jeito_patch") || undefined;
+    const patchVer = sp.get("__jeito_pv") || undefined;
+    if (!rev && !patchId) return null;
+    return { ...(rev ? { rev } : {}), ...(patchId ? { patchId } : {}), ...(patchVer ? { patchVer } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+function buildWorldTaggedFileUrl(filePath: string, tag: WorldSpecifierTag): string {
+  const u = pathToFileURL(canonicalizeWorkspacePath(filePath));
+  if (tag.patchId) {
+    u.searchParams.set("__jeito_patch", tag.patchId);
+    if (tag.patchVer) u.searchParams.set("__jeito_pv", tag.patchVer);
+  } else if (tag.rev) {
+    u.searchParams.set("rev", tag.rev);
+  }
+  return u.href;
+}
+
+function resolveGitRootCached(dir: string): string | null {
+  const canon = canonicalizeWorkspacePath(dir);
+  if (gitRootCache.has(canon)) return gitRootCache.get(canon)!;
+  try {
+    const out = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: canon,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const root = out ? canonicalizeWorkspacePath(out) : null;
+    gitRootCache.set(canon, root);
+    return root;
+  } catch {
+    gitRootCache.set(canon, null);
+    return null;
+  }
+}
+
+function readGitShowCached(repoRoot: string, ref: string, repoRelPath: string): string | null {
+  if (!ref || ref.startsWith("-") || !VALID_WORLD_GIT_REF_RE.test(ref) || ref.includes("..")) {
+    throw new Error(`Invalid git rev in import specifier: '${ref}'`);
+  }
+  const normRel = repoRelPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const key = `${repoRoot}\0${ref}\0${normRel}`;
+  if (gitTreeObjectCache.has(key)) return gitTreeObjectCache.get(key)!;
+  try {
+    const content = execFileSync("git", ["show", `${ref}:${normRel}`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (gitTreeObjectCache.size > 512) gitTreeObjectCache.clear();
+    gitTreeObjectCache.set(key, content);
+    return content;
+  } catch {
+    gitTreeObjectCache.set(key, null);
+    return null;
+  }
+}
+
+function resolveGitPathWithExtensions(repoRoot: string, ref: string, absBasePath: string): string | null {
+  const tryPath = (candidateAbs: string): string | null => {
+    const rel = relative(repoRoot, candidateAbs).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("..")) return null;
+    return readGitShowCached(repoRoot, ref, rel) !== null ? candidateAbs : null;
+  };
+  const direct = tryPath(absBasePath);
+  if (direct) return direct;
+  for (const ext of RESOLVE_EXTS) {
+    const hit = tryPath(`${absBasePath}${ext}`);
+    if (hit) return hit;
+  }
+  for (const ext of RESOLVE_EXTS) {
+    const hit = tryPath(join(absBasePath, `index${ext}`));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function mapPathIntoLabRoot(filePath: string, rev: string, baseCwd: string): string | null {
+  const branch = rev === "@lab" ? "default" : rev.slice(5).trim();
+  const labRoot = workerLabRoots.get(branch);
+  if (!labRoot) return null;
+  const canonFile = canonicalizeWorkspacePath(filePath);
+  const canonLab = canonicalizeWorkspacePath(labRoot);
+  if (isInsideDirPath(canonFile, canonLab)) return canonFile;
+  const canonCwd = canonicalizeWorkspacePath(baseCwd);
+  const rel = relative(canonCwd, canonFile);
+  if (rel.startsWith("..")) return null;
+  return join(canonLab, rel);
+}
+
+function transpileVirtualModuleSource(raw: string, filePath: string): { format: "module" | "commonjs"; source: string } {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".json") {
+    return { format: "module", source: `export default ${raw.trim() || "null"};\n` };
+  }
+  if (ext === ".css" || ext === ".scss" || ext === ".sass" || ext === ".less" || ext === ".styl" || ext === ".svg" || ext === ".png") {
+    return { format: "module", source: `export default {};\n` };
+  }
+  if (ext === ".tsx" || ext === ".jsx") {
+    const req = createRequire(import.meta.url);
+    const tsMod = req("typescript");
+    const out = tsMod.transpileModule(raw, {
+      fileName: filePath,
+      compilerOptions: {
+        module: tsMod.ModuleKind.ESNext,
+        target: tsMod.ScriptTarget.ES2022,
+        jsx: tsMod.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    });
+    return { format: "module", source: out.outputText };
+  }
+  if (ext === ".cts") {
+    const req = createRequire(import.meta.url);
+    const tsMod = req("typescript");
+    const out = tsMod.transpileModule(raw, {
+      fileName: filePath,
+      compilerOptions: {
+        module: tsMod.ModuleKind.CommonJS,
+        target: tsMod.ScriptTarget.ES2022,
+        esModuleInterop: true,
+      },
+    });
+    return { format: "commonjs", source: out.outputText };
+  }
+  if (ext === ".ts" || ext === ".mts") {
+    try {
+      return { format: "module", source: stripTypeScriptTypes(raw, { mode: "strip" }) };
+    } catch (err: any) {
+      if (err?.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+        return { format: "module", source: stripTypeScriptTypes(raw, { mode: "transform" }) };
+      }
+      throw err;
+    }
+  }
+  return { format: ext === ".cjs" ? "commonjs" : "module", source: raw };
+}
 function isInsideDirPath(filePath: string, dirPath: string): boolean {
   const normFile = canonicalizeWorkspacePath(filePath);
   const normDir = canonicalizeWorkspacePath(dirPath);
@@ -2048,6 +2075,9 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
   registerHooks({
     resolve(specifier, context, nextResolve) {
       const activeCwd = evalAls.getStore()?.cwd || defaultCwd;
+      const explicitWorldTag = parseWorldTagFromQuery(specifier);
+      const parentWorldTag = parseWorldTagFromQuery(context.parentURL);
+      const worldTag = explicitWorldTag ?? parentWorldTag;
       if (!readOnly && specifier.includes("__jeito_probe=")) {
         const effectiveCtx = context.parentURL?.includes("v8-repl-worker.ts")
           ? { ...context, parentURL: pathToFileURL(join(activeCwd, "__repl__.ts")).href }
@@ -2081,6 +2111,10 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
           throw err;
         }
         const ext = extname(fp).toLowerCase();
+        if (worldTag && !isNodeModulesPath(fp)) {
+          const taggedUrl = buildWorldTaggedFileUrl(fp, worldTag);
+          return { shortCircuit: true, url: taggedUrl, format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module" };
+        }
         const canonicalUrl = withWorkspaceMtimeUrl(fp, readOnly);
         if (readOnly && (ext === ".ts" || ext === ".mts" || ext === ".tsx" || ext === ".jsx" || ext === ".mjs" || ext === ".js")) {
           // Short-circuit in `--permission` mode so Node never walks parent dirs above `--allow-fs-read`
@@ -2107,7 +2141,20 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
         const parentFile = fileURLToPath(context.parentURL.split("?")[0]!);
         const parentDir = dirname(parentFile);
         const cleanRel = specifier.split("?")[0]!;
-        let resolved = resolveWithExtensions(resolve(parentDir, cleanRel));
+        const candidateAbs = resolve(parentDir, cleanRel);
+        let resolved: string | null = null;
+        if (worldTag?.patchId) {
+          resolved = resolveVirtualPatchPath(worldTag.patchId, candidateAbs) ?? resolveWithExtensions(candidateAbs);
+        } else if (worldTag?.rev && worldTag.rev.startsWith("@lab")) {
+          const mapped = mapPathIntoLabRoot(candidateAbs, worldTag.rev, activeCwd);
+          resolved = mapped ? resolveWithExtensions(mapped) : resolveWithExtensions(candidateAbs);
+        } else if (worldTag?.rev) {
+          const gitRoot = resolveGitRootCached(activeCwd);
+          resolved = (gitRoot ? resolveGitPathWithExtensions(gitRoot, worldTag.rev, candidateAbs) : null)
+            ?? resolveWithExtensions(candidateAbs);
+        } else {
+          resolved = resolveWithExtensions(candidateAbs);
+        }
         // When a promoted helper inside $S/bench/*.ts imports `./foo` or `../foo` not found in $S/bench/,
         // fall back cleanly to resolving against active `cwd` (<repo>/foo)!
         const activeBenchDir = evalAls.getStore()?.benchDir || workerBenchDir;
@@ -2125,6 +2172,14 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
             evalAls.getStore()?.readPaths.add(canonicalizeWorkspacePath(resolved));
           }
           const ext = extname(resolved).toLowerCase();
+          if (worldTag && !isNodeModulesPath(resolved)) {
+            const taggedUrl = buildWorldTaggedFileUrl(resolved, worldTag);
+            return {
+              shortCircuit: true,
+              url: taggedUrl,
+              format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module",
+            };
+          }
           const canonicalUrl = withWorkspaceMtimeUrl(resolved, readOnly);
           return {
             shortCircuit: true,
@@ -2141,7 +2196,8 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
       // `#subpath` resolution inside workspace modules
       if (specifier.startsWith("#") && context.parentURL?.startsWith("file:")) {
         const parentDir = dirname(fileURLToPath(context.parentURL.split("?")[0]!));
-        const resolved = resolveHashSubpath(specifier, parentDir);
+        const bareHash = specifier.split("?")[0]!;
+        const resolved = resolveHashSubpath(bareHash, parentDir);
         if (resolved) {
           if (readOnly && isResolvedSecretFsPath(resolved)) {
             const err = new Error(`Importing secret path is blocked in read-only sandbox: ${resolved}`) as NodeJS.ErrnoException;
@@ -2149,6 +2205,10 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
             throw err;
           }
           const ext = extname(resolved).toLowerCase();
+          if (worldTag && !isNodeModulesPath(resolved)) {
+            const taggedUrl = buildWorldTaggedFileUrl(resolved, worldTag);
+            return { shortCircuit: true, url: taggedUrl, format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module" };
+          }
           const canonicalUrl = withWorkspaceMtimeUrl(resolved, readOnly);
           return {
             shortCircuit: true,
@@ -2181,6 +2241,11 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
       if (res.url.startsWith("file:")) {
         const fp = fileURLToPath(res.url.split("?")[0]!);
         if (!isNodeModulesPath(fp)) {
+          if (worldTag) {
+            const taggedUrl = buildWorldTaggedFileUrl(fp, worldTag);
+            const ext = extname(fp).toLowerCase();
+            return { ...res, shortCircuit: true, url: taggedUrl, format: ext === ".cts" || ext === ".cjs" ? "commonjs" : "module" };
+          }
           const canonicalUrl = withWorkspaceMtimeUrl(fp, readOnly);
           if (canonicalUrl !== res.url) {
             return { ...res, url: canonicalUrl };
@@ -2225,6 +2290,47 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
           const err = new Error(`Loading secret path is blocked in read-only sandbox: ${filePath}`) as NodeJS.ErrnoException;
           err.code = "ERR_SECRET_PATH_BLOCKED";
           throw err;
+        }
+        const worldTag = parseWorldTagFromQuery(url);
+        if (worldTag && !isNodeModulesPath(filePath)) {
+          const activeCwd = evalAls.getStore()?.cwd || defaultCwd;
+          if (worldTag.patchId) {
+            const entry = getPatchOverlayEntry(worldTag.patchId, filePath);
+            let raw: string;
+            if (entry.found) {
+              if (entry.content === null) {
+                const err = new Error(`File deleted in patch '${worldTag.patchId}': ${filePath}`) as NodeJS.ErrnoException;
+                err.code = "ENOENT";
+                throw err;
+              }
+              raw = entry.content;
+            } else {
+              raw = REAL_FS.readFileSync(filePath, "utf8");
+            }
+            const out = transpileVirtualModuleSource(raw, filePath);
+            return { shortCircuit: true, format: out.format, source: out.source };
+          }
+          if (worldTag.rev) {
+            if (worldTag.rev.startsWith("@lab")) {
+              const mapped = mapPathIntoLabRoot(filePath, worldTag.rev, activeCwd) ?? filePath;
+              const raw = REAL_FS.readFileSync(mapped, "utf8");
+              const out = transpileVirtualModuleSource(raw, mapped);
+              return { shortCircuit: true, format: out.format, source: out.source };
+            }
+            const gitRoot = resolveGitRootCached(activeCwd);
+            if (!gitRoot) {
+              throw new Error(`Cannot load '${filePath}?rev=${worldTag.rev}': not inside a git repository`);
+            }
+            const rel = relative(gitRoot, canonicalizeWorkspacePath(filePath)).replace(/\\/g, "/");
+            const raw = readGitShowCached(gitRoot, worldTag.rev, rel);
+            if (raw === null) {
+              const err = new Error(`Git object not found: ${worldTag.rev}:${rel}`) as NodeJS.ErrnoException;
+              err.code = "ENOENT";
+              throw err;
+            }
+            const out = transpileVirtualModuleSource(raw, filePath);
+            return { shortCircuit: true, format: out.format, source: out.source };
+          }
         }
         const ext = extname(filePath).toLowerCase();
         if (ext === ".ts" || ext === ".mts") {
@@ -2282,10 +2388,32 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
   });
 }
 
-async function resolveAndImport(specifier: string, defaultCwd: string, defaultSessionDir: string | undefined, readOnly: boolean): Promise<any> {
+async function resolveAndImport(
+  specifier: string,
+  defaultCwd: string,
+  defaultSessionDir: string | undefined,
+  readOnly: boolean,
+  opts?: {
+    patchId?: string;
+    patchVersion?: number;
+    refreshLabRoots?: () => Promise<void>;
+  },
+): Promise<any> {
   const active = evalAls.getStore();
   const cwd = active?.cwd || defaultCwd;
   const sessionDir = active?.sessionDir || defaultSessionDir;
+  const specWorldTag = opts?.patchId
+    ? { patchId: opts.patchId, patchVer: String(opts.patchVersion ?? 1) }
+    : parseWorldTagFromQuery(specifier);
+  const qIdxTop = specifier.indexOf("?");
+  const bareSpecifierTop = qIdxTop >= 0 ? specifier.slice(0, qIdxTop) : specifier;
+  const querySuffixTop = qIdxTop >= 0 ? specifier.slice(qIdxTop) : "";
+  if (specWorldTag?.rev && specWorldTag.rev.startsWith("@lab")) {
+    const branch = specWorldTag.rev === "@lab" ? "default" : specWorldTag.rev.slice(5).trim();
+    if (!workerLabRoots.has(branch) && opts?.refreshLabRoots) {
+      await opts.refreshLabRoots();
+    }
+  }
 
   if (readOnly) {
     if (specifier === "fs" || specifier === "node:fs") {
@@ -2332,34 +2460,43 @@ async function resolveAndImport(specifier: string, defaultCwd: string, defaultSe
   } else if (specifier.startsWith("~/")) {
     const candidate = join(homedir(), specifier.slice(2));
     targetPath = resolveWithExtensions(candidate) ?? candidate;
-  } else if (specifier.startsWith("#")) {
-    targetPath = resolveHashSubpath(specifier, cwd);
+  } else if (bareSpecifierTop.startsWith("#")) {
+    targetPath = resolveHashSubpath(bareSpecifierTop, cwd);
     if (!targetPath) {
       // Fallback to Node native `#subpath` resolution via createRequire
       const req = createRequire(join(cwd, "__repl__.mjs"));
-      targetPath = req.resolve(specifier);
+      targetPath = req.resolve(bareSpecifierTop);
     }
-  } else if (specifier.startsWith("./") || specifier.startsWith("../") || isAbsolute(specifier)) {
-    const qIdx = specifier.indexOf("?");
-    const bareSpec = qIdx >= 0 ? specifier.slice(0, qIdx) : specifier;
-    const querySuffix = qIdx >= 0 ? specifier.slice(qIdx) : "";
-    const abs = isAbsolute(bareSpec) ? bareSpec : resolve(cwd, bareSpec);
-    targetPath = resolveWithExtensions(abs) ?? abs;
-    if (querySuffix && !readOnly && querySuffix.includes("__jeito_probe=")) {
-      return await import(`${pathToFileURL(targetPath).href}${querySuffix}`);
+  } else if (bareSpecifierTop.startsWith("./") || bareSpecifierTop.startsWith("../") || isAbsolute(bareSpecifierTop)) {
+    const abs = isAbsolute(bareSpecifierTop) ? bareSpecifierTop : resolve(cwd, bareSpecifierTop);
+    if (specWorldTag?.patchId) {
+      targetPath = resolveVirtualPatchPath(specWorldTag.patchId, abs) ?? resolveWithExtensions(abs) ?? abs;
+    } else if (specWorldTag?.rev && specWorldTag.rev.startsWith("@lab")) {
+      const mapped = mapPathIntoLabRoot(abs, specWorldTag.rev, cwd);
+      targetPath = (mapped ? resolveWithExtensions(mapped) : null) ?? resolveWithExtensions(abs) ?? (mapped ?? abs);
+    } else if (specWorldTag?.rev) {
+      const gitRoot = resolveGitRootCached(cwd);
+      targetPath = (gitRoot ? resolveGitPathWithExtensions(gitRoot, specWorldTag.rev, abs) : null)
+        ?? resolveWithExtensions(abs)
+        ?? abs;
+    } else {
+      targetPath = resolveWithExtensions(abs) ?? abs;
     }
-  } else if (specifier.startsWith("file://")) {
-    targetPath = fileURLToPath(specifier);
+    if (querySuffixTop && !readOnly && querySuffixTop.includes("__jeito_probe=")) {
+      return await import(`${pathToFileURL(targetPath).href}${querySuffixTop}`);
+    }
+  } else if (bareSpecifierTop.startsWith("file://")) {
+    targetPath = fileURLToPath(bareSpecifierTop);
   } else {
     // Check tsconfig.json paths alias (e.g. `@/utils`) before node_modules resolution
-    const aliasTarget = resolveAliasOrExtensionless(specifier, cwd);
+    const aliasTarget = resolveAliasOrExtensionless(bareSpecifierTop, cwd);
     if (aliasTarget) {
       targetPath = aliasTarget;
     } else {
       // Package specifier resolved relative to per-call `cwd`
       const req = createRequire(join(cwd, "__repl__.mjs"));
       try {
-        targetPath = req.resolve(specifier);
+        targetPath = req.resolve(bareSpecifierTop);
       } catch {
         // Last resort: direct ESM import
         return await import(specifier);
@@ -2389,7 +2526,7 @@ async function resolveAndImport(specifier: string, defaultCwd: string, defaultSe
   }
 
   const ext = extname(targetPath).toLowerCase();
-  if (ext === ".json") {
+  if (ext === ".json" && !specWorldTag) {
     const parsed = JSON.parse(REAL_FS.readFileSync(targetPath, "utf8"));
     return { default: parsed, ...(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) };
   }
@@ -2399,6 +2536,11 @@ async function resolveAndImport(specifier: string, defaultCwd: string, defaultSe
     await loadTypeScriptLazy();
   }
 
+  // Virtual world (`?rev=...` / `?__jeito_patch=...&__jeito_pv=...`) bypasses live disk cache cleanly
+  if (specWorldTag) {
+    const taggedUrl = buildWorldTaggedFileUrl(targetPath, specWorldTag);
+    return await import(taggedUrl);
+  }
   // Canonical `?m=<mtimeMs>` cache-busting is applied uniformly inside `registerHooks.resolve()`.
   const mod = await import(pathToFileURL(targetPath).href);
   return mod;
@@ -2507,6 +2649,8 @@ export interface V8ReplEngineOptions {
   cwd?: string;
   sessionDir?: string;
   benchDir?: string;
+  framesDbPath?: string;
+  parentFramesDbPath?: string;
   readOnly?: boolean;
   allowShell?: boolean;
   softMemoryLimitMB?: number;
@@ -2543,6 +2687,9 @@ export interface SessionSnapshotPayload {
   sessionId?: string;
   sessionDir?: string;
   benchDir?: string;
+  framesDbPath?: string;
+  parentFramesDbPath?: string;
+  labRoots?: Record<string, string>;
   repoMutationEpoch?: number;
   prompts?: Array<Record<string, unknown>>;
   turns?: Array<Record<string, unknown>>;
@@ -2620,6 +2767,8 @@ export class V8ReplEngine {
     runId?: string;
     latestRun?: Record<string, unknown>;
   }>;
+  private readonly framesBridge: V8FramesBridge;
+  private readonly mutatedAtByPath = new Map<string, number>();
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
@@ -2665,6 +2814,27 @@ export class V8ReplEngine {
     this.softMemoryLimitMB = opts.softMemoryLimitMB ?? DEFAULT_SOFT_MEMORY_LIMIT_MB;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30_000;
     this.hostCall = opts.hostCall;
+    this.framesBridge = new V8FramesBridge({
+      dbPath: opts.framesDbPath,
+      parentDbPath: opts.parentFramesDbPath,
+      getCwd: () => evalAls.getStore()?.cwd || this.defaultCwd,
+      isSecretPath: (abs) => isResolvedSecretFsPath(abs, evalAls.getStore()?.cwd || this.defaultCwd),
+      getMutatedAtMs: (canon) => this.mutatedAtByPath.get(canon),
+      onStaleNotice: (notice) => {
+        const st = evalAls.getStore();
+        if (st) {
+          st.staleNotices ??= [];
+          if (!st.staleNotices.includes(notice)) st.staleNotices.push(notice);
+        }
+      },
+      onToolValueResolved: (key, value) => {
+        const st = evalAls.getStore();
+        if (st) {
+          st.recentToolResults ??= new Map();
+          st.recentToolResults.set(key, value);
+        }
+      },
+    });
     this.snapshotOriginalHostWebGlobals();
   }
 
@@ -2885,6 +3055,11 @@ export class V8ReplEngine {
           wrapper.raw = baseSh.raw;
           wrapper.file = baseSh.file;
           wrapper.quote = baseSh.quote;
+          wrapper.json = async <T = unknown>(first: any, ...rest: any[]): Promise<T> => {
+            const res: any = await wrapper(first, ...rest);
+            if (res && typeof res.json === "function") return res.json() as T;
+            throw new SyntaxError("sh.json(): shell command produced no JSON-parseable result");
+          };
           return wrapper;
         })();
 
@@ -2937,7 +3112,21 @@ export class V8ReplEngine {
         : {}),
       fetch: this.readOnly ? blockedFetch : globalThis.fetch,
       WebSocket: this.readOnly ? BlockedWebSocket : (globalThis as any).WebSocket,
-      __import: (spec: string) => resolveAndImport(spec, this.defaultCwd, this.sessionDir, this.readOnly),
+      __import: (spec: string) =>
+        resolveAndImport(spec, this.defaultCwd, this.sessionDir, this.readOnly, {
+          refreshLabRoots: async () => {
+            if (!this.hostCall) return;
+            try {
+              const res = await this.hostCall("lab.list", [{}]);
+              const labs = Array.isArray((res?.value as any)?.labs) ? (res.value as any).labs : [];
+              for (const l of labs) {
+                if (l && typeof l.branch === "string" && typeof l.labRoot === "string") {
+                  workerLabRoots.set(l.branch, l.labRoot);
+                }
+              }
+            } catch {}
+          },
+        }),
       reset: () => {
         this.reset();
         return { ok: true, resetCount: this.resetCount };
@@ -2949,33 +3138,61 @@ export class V8ReplEngine {
     }
 
     // Clean v7 ambient tool & session surface (`all`, `s`/`session`, `data`, bridged Pi tools)
-    globals.all = async (target: any, opts?: { settle?: boolean }) => {
+    const toDualSettled = (r: PromiseSettledResult<unknown>) =>
+      r.status === "fulfilled"
+        ? { ok: true, status: "fulfilled" as const, value: r.value }
+        : {
+            ok: false,
+            status: "rejected" as const,
+            error: r.reason instanceof Error ? r.reason.message : String(r.reason),
+            reason: r.reason,
+          };
+    globals.all = async (target: any, opts?: { settle?: boolean; maxPages?: number; cursor?: unknown }) => {
       const settle = Boolean(opts?.settle);
       if (Array.isArray(target)) {
-        if (settle) return Promise.allSettled(target);
-        return Promise.all(target);
+        if (settle) return (await Promise.allSettled(target.map((v) => Promise.resolve(v)))).map(toDualSettled);
+        return Promise.all(target.map((v) => Promise.resolve(v)));
       }
       if (target && typeof target === "object") {
         const keys = Object.keys(target);
-        const vals = keys.map((k) => target[k]);
-        const resolved = settle ? await Promise.allSettled(vals) : await Promise.all(vals);
+        const vals = keys.map((k) => Promise.resolve(target[k]));
+        const resolved = settle
+          ? (await Promise.allSettled(vals)).map(toDualSettled)
+          : await Promise.all(vals);
         const out: Record<string, unknown> = {};
         for (let i = 0; i < keys.length; i++) out[keys[i]!] = resolved[i];
         return out;
       }
       if (typeof target === "function") {
-        const pages: unknown[] = [];
-        let cursor: unknown = undefined;
-        for (let step = 0; step < 100; step++) {
-          const page = await target(cursor);
-          pages.push(page);
-          const next = page && typeof page === "object"
-            ? ((page as any).nextCursor ?? (page as any).cursor ?? (page as any).meta?.nextCursor)
-            : undefined;
-          if (!next) break;
+        const maxPages = Math.max(1, Math.floor(Number(opts?.maxPages ?? 10) || 10));
+        const items: unknown[] = [];
+        let cursor: unknown = opts?.cursor;
+        let pages = 0;
+        let complete = true;
+        while (pages < maxPages) {
+          const page = await target(cursor, pages);
+          pages++;
+          if (Array.isArray(page)) {
+            items.push(...page);
+            if (page.length === 0) break;
+            cursor = pages;
+            if (pages >= maxPages) complete = false;
+            continue;
+          }
+          if (!page || typeof page !== "object") break;
+          const rec = page as Record<string, unknown>;
+          if (rec.complete === false) complete = false;
+          const chunk = rec.items ?? rec.entries ?? rec.results ?? rec.matches ?? rec.hits ?? rec.files ?? rec.data;
+          if (Array.isArray(chunk)) items.push(...chunk);
+          const next = rec.nextCursor ?? rec.cursor ?? (rec.meta && typeof rec.meta === "object" ? (rec.meta as any).nextCursor : undefined) ?? rec.nextPage ?? rec.next;
+          if (rec.hasMore === false || next === undefined || next === null || next === "" || next === cursor) break;
           cursor = next;
+          if (pages >= maxPages) {
+            complete = false;
+            break;
+          }
         }
-        return pages;
+        return decorateCollectionResult({ items, pages, complete }, "items");
       }
       return target;
     };
@@ -3034,11 +3251,23 @@ export class V8ReplEngine {
         }
         throw new Error(res.error || `Tool '${tool}' failed`);
       }
-      if (tool === "read") return decorateReadResult(res.value);
-      if (tool === "find" || tool === "ls") return decorateListResult(res.value);
-      if (tool === "grep") return decorateCollectionResult(res.value, "matches");
-      if (tool === "docs_search") return decorateCollectionResult(res.value, "hits");
-      return res.value;
+      const activeCwd = store?.cwd || this.defaultCwd;
+      const decorated = decorateToolResult(tool, res.value, {
+        cwd: activeCwd,
+        readDiskFile: (rawPath: string) => {
+          const abs = isAbsolute(rawPath) ? rawPath : resolve(activeCwd, rawPath);
+          if (isResolvedSecretFsPath(abs, activeCwd)) return undefined;
+          try {
+            if (REAL_FS.existsSync(abs)) return REAL_FS.readFileSync(abs, "utf8");
+          } catch {}
+          return undefined;
+        },
+      });
+      if (store && decorated && typeof decorated === "object") {
+        store.recentToolResults ??= new Map();
+        store.recentToolResults.set(tool, decorated);
+      }
+      return decorated;
     };
 
     const makeToolFn = (toolName: string, defaultStringKey?: string) => async (arg?: unknown, extra?: Record<string, unknown>) => {
@@ -3046,7 +3275,11 @@ export class V8ReplEngine {
       if (typeof arg === "string" && defaultStringKey) {
         payload = { [defaultStringKey]: arg, ...(extra && typeof extra === "object" ? extra : {}) };
       } else if (Array.isArray(arg) && (toolName === "read" || toolName === "lsp_validate")) {
-        payload = { paths: arg, ...(extra && typeof extra === "object" ? extra : {}) };
+        payload = { paths: extractPathArrayInput(arg), ...(extra && typeof extra === "object" ? extra : {}) };
+      } else if (arg && typeof arg === "object" && !Array.isArray(arg) && toolName === "refs" && !("target" in (arg as Record<string, unknown>)) && typeof (arg as Record<string, unknown>).path === "string") {
+        payload = { target: String((arg as Record<string, unknown>).path), ...(extra && typeof extra === "object" ? extra : {}) };
+      } else if (arg && typeof arg === "object" && !Array.isArray(arg) && toolName === "lsp_validate" && !("paths" in (arg as Record<string, unknown>)) && typeof (arg as Record<string, unknown>).path === "string") {
+        payload = { paths: [String((arg as Record<string, unknown>).path)], ...(extra && typeof extra === "object" ? extra : {}) };
       } else if (arg === undefined) {
         payload = {};
       }
@@ -3202,7 +3435,36 @@ export class V8ReplEngine {
     globals.refs = makePipeToolFn("refs", "target");
     globals.diff = makeToolFn("diff", "scope");
     globals.docs_search = makeToolFn("docs_search", "query");
-    globals.edit = makeToolFn("edit", "input");
+    const patchFactory = createPatchFactory({
+      getCwd: () => evalAls.getStore()?.cwd || this.defaultCwd,
+      isReadOnly: () => this.readOnly,
+      isSecretPath: (abs) => isResolvedSecretFsPath(abs, evalAls.getStore()?.cwd || this.defaultCwd),
+      invokeHostTool,
+      importInPatch: (spec, patchId, patchVersion) =>
+        resolveAndImport(spec, this.defaultCwd, this.sessionDir, this.readOnly, { patchId, patchVersion }),
+      notifyMutation: (absPaths) => this.notifyRepoMutation(absPaths, this.currentEpoch + 1),
+    });
+    globals.patch = patchFactory;
+    const baseEditTool = makeToolFn("edit", "input");
+    const isTransformOverloadArg = (v: unknown): boolean =>
+      typeof v === "function"
+      || (Array.isArray(v) && v.length === 2)
+      || (Boolean(v) && typeof v === "object" && !Array.isArray(v) && ("match" in (v as any) || "find" in (v as any) || "old" in (v as any)));
+    globals.edit = async (first?: unknown, second?: unknown, third?: Record<string, unknown>) => {
+      if (second !== undefined && isTransformOverloadArg(second)) {
+        const p = patchFactory("edit-overload");
+        const rw = await p.rewrite(first, second as any);
+        if (rw.changedSites === 0) {
+          return { ok: true, status: "noop", files: [], modified: 0, unchanged: rw.unchangedSites };
+        }
+        const commitRes = await p.commit(third);
+        return { ...commitRes, unchanged: rw.unchangedSites };
+      }
+      if (typeof first === "string" && typeof second === "string") {
+        return baseEditTool({ input: first, verify: second });
+      }
+      return baseEditTool(first, second && typeof second === "object" ? (second as Record<string, unknown>) : undefined);
+    };
     globals.write = async (pathOrObj: unknown, content?: string, opts?: Record<string, unknown>) => {
       if (typeof pathOrObj === "string") {
         return invokeHostTool("write", { path: pathOrObj, content: content ?? "", ...(opts ?? {}) });
@@ -3251,8 +3513,24 @@ export class V8ReplEngine {
         if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         if (prop === "tab") {
-          return (tabName: string) =>
-            createEgoTabClient(tabName, (op, payload) => invokeHostTool(op, [payload]));
+          return (tabName: string, spaceScope?: string | number | null) =>
+            createEgoTabClient(tabName, (op, payload) => invokeHostTool(op, [payload]), undefined, spaceScope);
+        }
+        if (prop === "space") {
+          return (spaceIdOrName?: string | number) =>
+            createEgoSpaceClient(spaceIdOrName, (op, payload) => invokeHostTool(op, [payload]));
+        }
+        if (prop === "run") {
+          return async (codeOrFn: unknown, opts?: Record<string, unknown>) => {
+            if (typeof codeOrFn === "function") {
+              return invokeHostTool("ego.run", [{
+                code: Function.prototype.toString.call(codeOrFn),
+                isFn: true,
+                ...(opts && typeof opts === "object" ? opts : {}),
+              }]);
+            }
+            return invokeHostTool("ego.run", opts !== undefined ? [codeOrFn, opts] : [codeOrFn]);
+          };
         }
         return async (...args: unknown[]) => invokeHostTool(`ego.${prop}`, args);
       },
@@ -3581,51 +3859,14 @@ export class V8ReplEngine {
       if (typeof fn !== "function") {
         throw new TypeError("fs.transform(paths, fn) requires a transform function");
       }
-      const rawList = Array.isArray(pathsOrArray) ? pathsOrArray : [pathsOrArray];
-      const paths: string[] = [];
-      const seen = new Set<string>();
-      for (const item of rawList) {
-        const p = typeof item === "string"
-          ? item.trim()
-          : (item && typeof item === "object" && typeof item.path === "string" ? item.path.trim() : "");
-        if (p && !seen.has(p)) {
-          seen.add(p);
-          paths.push(p);
-        }
-      }
-      if (paths.length === 0) {
-        return { ok: true, files: [], modified: 0, unchanged: 0 };
-      }
-      const pendingEdits: Array<{ path: string; before: string; after: string }> = [];
-      let unchanged = 0;
-      for (const p of paths) {
-        const rawText = String((await invokeHostTool("fs.read", [p])) ?? "");
-        const next = await fn(rawText, p);
-        if (next === undefined || next === null || next === rawText) {
-          unchanged++;
-          continue;
-        }
-        if (typeof next !== "string") {
-          throw new TypeError(`fs.transform callback for '${p}' must return a string (or undefined/null to leave unchanged)`);
-        }
-        pendingEdits.push({ path: p, before: rawText, after: next });
-      }
-      if (pendingEdits.length === 0) {
-        return { ok: true, files: [], modified: 0, unchanged };
-      }
-      const res = (await invokeHostTool("fs.writeBatchAtomic", [{
-        edits: pendingEdits,
-        ...(opts?.dryRun === true ? { dryRun: true } : {}),
-        ...(opts?.allowSyntax === true ? { allowSyntax: true } : {}),
-      }])) as Record<string, unknown>;
-      if (res && typeof res === "object" && (res as any).ok === false) {
-        const err = new Error(String((res as any).error || "fs.transform failed"));
-        Object.assign(err, res);
-        throw err;
-      }
-      return { ...(res && typeof res === "object" ? res : { ok: true }), unchanged };
+      return await (globals.edit as any)(
+        pathsOrArray,
+        (rawText: string, site: { path: string }) => fn(rawText, site.path),
+        opts,
+      );
     };
     const isReadOnlyFs = this.readOnly;
+    const FS_SINGLE_PATH_OPS = new Set(["read", "readText", "readJson", "stat", "exists", "readLines", "readJsonl"]);
     globals.fs = new Proxy(fsBaseProxy, {
       get(t, prop, recv) {
         if (prop === "updateJson") return fsUpdateJson;
@@ -3633,6 +3874,21 @@ export class V8ReplEngine {
         if (isReadOnlyFs && (prop === "mkdir" || prop === "copy" || prop === "write")) {
           return async () => {
             throw new Error(`fs.${String(prop)} is refused in read-only mode (--permission)`);
+          };
+        }
+        if (typeof prop === "string" && prop === "statBatch") {
+          return async (arg: unknown, ...rest: unknown[]) => {
+            const normalized = Array.isArray(arg) ? extractPathArrayInput(arg) : arg;
+            return invokeHostTool("fs.statBatch", [normalized, ...rest]);
+          };
+        }
+        if (typeof prop === "string" && FS_SINGLE_PATH_OPS.has(prop)) {
+          return async (arg: unknown, ...rest: unknown[]) => {
+            const extracted = arg && typeof arg === "object" && !Array.isArray(arg) && !("paths" in (arg as Record<string, unknown>))
+              ? extractPathInput(arg)
+              : undefined;
+            if (extracted) return invokeHostTool(`fs.${prop}`, [extracted, ...rest]);
+            return invokeHostTool(`fs.${prop}`, [arg, ...rest]);
           };
         }
         return Reflect.get(t, prop, recv);
@@ -3667,6 +3923,15 @@ export class V8ReplEngine {
           if (prop === "get") {
             return async (...args: unknown[]) => armSpillTruncated(await invokeHostTool(`${ns}.get`, args));
           }
+          if (prop === "last") {
+            return async (...args: unknown[]) => {
+              const res = await invokeHostTool(`${ns}.last`, args);
+              if (typeof res === "string") {
+                return decorateRawOutputResult({ ok: true, text: res }, () => res);
+              }
+              return decorateRawOutputResult(res);
+            };
+          }
           return Reflect.get(t, prop, recv);
         },
       });
@@ -3692,7 +3957,31 @@ export class V8ReplEngine {
     globals.delta = makeNamespaceProxy("delta");
     globals.web = makeNamespaceProxy("web");
     globals.survey = makeNamespaceProxy("survey");
-    globals.lab = makeNamespaceProxy("lab");
+    const labBaseProxy = makeNamespaceProxy("lab");
+    globals.lab = new Proxy(labBaseProxy, {
+      get(t, prop, recv) {
+        if (prop === "compare") {
+          return async (first: unknown, second?: unknown) => {
+            if (first && typeof first === "object" && !Array.isArray(first)) {
+              const rec = first as Record<string, unknown>;
+              const hasPatchValues = Object.values(rec).some((v) => isLiveV8Patch(v));
+              if (hasPatchValues) {
+                const patchesPayload: Record<string, Record<string, string | null>> = {};
+                for (const [k, v] of Object.entries(rec)) {
+                  patchesPayload[k] = isLiveV8Patch(v) ? v.exportStagedMap() : (v as Record<string, string | null>);
+                }
+                return invokeHostTool("lab.compare", [{ patches: patchesPayload, ...(second && typeof second === "object" ? (second as Record<string, unknown>) : {}) }]);
+              }
+            }
+            return invokeHostTool("lab.compare", second !== undefined ? [first, second] : [first]);
+          };
+        }
+        return Reflect.get(t, prop, recv);
+      },
+    });
+    // Shadowable lazy read-only `frames.sqlite` bridge (`last.<tool>`, `last.all(tool)`, `$frame(id)`)
+    globals.last = this.framesBridge.buildLastGlobal();
+    globals.$frame = (id: string) => this.framesBridge.resolveFrameSync(id);
     globals.store = async (key: string, value: unknown) => {
       if (key === "_last") this.lastEvalValue = value;
       return invokeHostTool("store.set", [{ key, value }]);
@@ -3967,9 +4256,11 @@ export class V8ReplEngine {
       this.currentEpoch++;
     }
     if (!Array.isArray(paths) || paths.length === 0) return;
+    const nowMs = Date.now();
     const normalizedMutated = paths.map((raw) => {
       const abs = isAbsolute(raw) ? raw : resolve(this.defaultCwd, raw);
       const canon = canonicalizeWorkspacePath(abs);
+      this.mutatedAtByPath.set(canon, nowMs);
       const rel = relative(this.defaultCwd, abs).replace(/\\/g, "/");
       return { raw, abs, canon, rel };
     });
@@ -4329,14 +4620,17 @@ export class V8ReplEngine {
       const id = String(rawRun.id || "");
       if (id) evalAls.getStore()?.readRuns.add(id);
       const runCopy: Record<string, unknown> = { ...rawRun };
-      if (runCopy.data === undefined && typeof runCopy.file === "string" && REAL_FS.existsSync(runCopy.file)) {
+      if (runCopy.data === undefined) {
         Object.defineProperty(runCopy, "data", {
-          get() {
-            try {
-              return JSON.parse(REAL_FS.readFileSync(String(runCopy.file), "utf8"));
-            } catch {
-              return runCopy.text;
+          get: () => {
+            const fromFrames = this.framesBridge.hydrateRunStructured(rawRun);
+            if (fromFrames !== undefined) return fromFrames;
+            if (typeof runCopy.file === "string" && REAL_FS.existsSync(runCopy.file)) {
+              try {
+                return JSON.parse(REAL_FS.readFileSync(String(runCopy.file), "utf8"));
+              } catch {}
             }
+            return runCopy.text;
           },
           enumerable: true,
           configurable: true,
@@ -4882,10 +5176,18 @@ export class V8ReplEngine {
       promptsRead: false,
       reranNames: new Set<string>(),
       wsLoadedNames: new Set<string>(),
+      staleNotices: [],
+      recentToolResults: new Map<string, unknown>(),
     };
 
     if (req.sessionSnapshot) {
       this.currentSessionSnapshot = req.sessionSnapshot;
+      this.framesBridge.configurePaths(req.sessionSnapshot.framesDbPath, req.sessionSnapshot.parentFramesDbPath);
+      if (req.sessionSnapshot.labRoots && typeof req.sessionSnapshot.labRoots === "object") {
+        for (const [br, lr] of Object.entries(req.sessionSnapshot.labRoots)) {
+          if (typeof lr === "string" && lr) workerLabRoots.set(br, lr);
+        }
+      }
       if (typeof req.sessionSnapshot.repoMutationEpoch === "number" && req.sessionSnapshot.repoMutationEpoch > this.currentEpoch) {
         this.currentEpoch = req.sessionSnapshot.repoMutationEpoch;
       }
@@ -5005,6 +5307,25 @@ export class V8ReplEngine {
         if (errStack && prepared.sourceMap) {
           errStack = remapStackWithSourceMap(errStack, prepared.filename, prepared.sourceMap);
         }
+        if (errName === "TypeError") {
+          try {
+            if (!isolated) await this.syncLexicalMirror();
+            const curBindings = await this.snapshotMainBindings();
+            const shapeWitness = buildTypeErrorShapeWitness(
+              errName,
+              errMsg,
+              errStack,
+              req.code,
+              prepared.filename,
+              curBindings,
+              alsCtx.recentToolResults,
+            );
+            if (shapeWitness) {
+              errMsg = `${errMsg}\n${shapeWitness}`;
+              errStack = errStack ? `${errStack}\n${shapeWitness}` : `${errName}: ${errMsg}`;
+            }
+          } catch {}
+        }
 
         const memory = this.getMemoryStats();
         return {
@@ -5099,6 +5420,11 @@ export class V8ReplEngine {
       this.hydrationNoticeEmitted = true;
       const compactHeap = this.formatCompactHeapSummary(6, heapUpdatedNames);
       const heapManifest = req.emitHeapManifest ? this.formatHeapManifest() : undefined;
+      if (alsCtx.staleNotices && alsCtx.staleNotices.length > 0) {
+        for (const n of alsCtx.staleNotices) {
+          if (!staleNotices.includes(n)) staleNotices.push(n);
+        }
+      }
       const memory = this.getMemoryStats();
       return {
         ok: true,
@@ -5165,6 +5491,7 @@ export class V8ReplEngine {
   }
 
   close(): void {
+    this.framesBridge.close();
     this.restoreHostWebGlobals();
     try {
       this.session.disconnect();
@@ -5184,6 +5511,8 @@ async function runWorkerMain(): Promise<void> {
   const cwd = process.env.JEITO_REPL_CWD || process.cwd();
   const sessionDir = process.env.JEITO_REPL_SESSION_DIR || undefined;
   const benchDir = process.env.JEITO_REPL_BENCH_DIR || (sessionDir ? join(sessionDir, "bench") : undefined);
+  const framesDbPath = process.env.JEITO_REPL_FRAMES_DB || undefined;
+  const parentFramesDbPath = process.env.JEITO_REPL_PARENT_FRAMES_DB || undefined;
   const readOnly = process.env.JEITO_REPL_READONLY === "1";
   const allowShell = process.env.JEITO_REPL_ALLOW_SHELL !== "0" && !readOnly;
   const softMemoryLimitMB = Number(process.env.JEITO_REPL_SOFT_MEM_MB) || DEFAULT_SOFT_MEMORY_LIMIT_MB;
@@ -5217,6 +5546,8 @@ async function runWorkerMain(): Promise<void> {
     cwd,
     sessionDir,
     benchDir,
+    framesDbPath,
+    parentFramesDbPath,
     readOnly,
     allowShell,
     softMemoryLimitMB,

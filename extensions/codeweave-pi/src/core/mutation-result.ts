@@ -94,6 +94,9 @@ export interface MutationDetails {
   residuals: { ordinal: number; path: string; operationLine: number; reason: "unseen" | "stale" }[];
   retry: { available: boolean; count: number };
   cancelled?: boolean;
+  parkedDraftId?: string;
+  parkedCount?: number;
+  resumedDraftId?: string;
 }
 export interface MutationResult { text: string; details: MutationDetails }
 export interface SeenRows { tag: string; digest: string; intervals: { start: number; end: number }[] }

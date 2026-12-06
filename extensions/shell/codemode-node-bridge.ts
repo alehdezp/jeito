@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CodemodeBridgeHandler } from "./codemode-adapter.ts";
-import { buildEgoTabMethodSource } from "./codemode-ego.ts";
+import { buildEgoSpaceMethodSource, buildEgoTabMethodSource } from "./codemode-ego.ts";
 import { CodemodeSharedStore, getSharedCodemodeStore } from "./codemode-store.ts";
 import type { SubCallLspCollector } from "./codemode-v8-host.ts";
 import { buildLabChildEnv, findActiveLabForPath } from "./lab-workspace.ts";
@@ -103,6 +103,7 @@ const APPROVED_BRIDGE_OPS = new Set([
   "nb.flush",
   "nb.hydrate",
   "shell.jobs",
+  "patch.lsp",
 ]);
 
 const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent|lab)[._][A-Za-z0-9_]+$/;
@@ -1055,12 +1056,28 @@ globalThis.text = (v) => {
 };
 
 // 4. pack() & polymorphic all()
+const _decorateCollectionEarly = (r, prop) => {
+  if (!r || typeof r !== "object" || Array.isArray(r) || !Array.isArray(r[prop])) return r;
+  const def = (k, descriptor) => {
+    if (Object.prototype.hasOwnProperty.call(r, k)) return;
+    try { Object.defineProperty(r, k, { enumerable: false, configurable: true, ...descriptor }); } catch {}
+  };
+  def(Symbol.iterator, { value() { return this[prop][Symbol.iterator](); } });
+  def("length", { get() { return this[prop].length; } });
+  for (const m of ["map", "filter", "find", "some", "every", "includes", "at", "slice", "flatMap", "forEach"]) {
+    def(m, { value(...args) { return this[prop][m](...args); } });
+  }
+  return r;
+};
 const _settleReason = (err) => err instanceof Error ? err.message : String(err);
+const _dualSettled = (r) => r.status === "fulfilled"
+  ? { ok: true, status: "fulfilled", value: r.value }
+  : { ok: false, status: "rejected", error: _settleReason(r.reason), reason: r.reason };
 globalThis.all = async (x, o) => {
   if (Array.isArray(x)) {
     if (o?.settle === true) {
       const rs = await Promise.allSettled(x.map((v) => Promise.resolve(v)));
-      return rs.map((r) => r.status === "fulfilled" ? { ok: true, value: r.value } : { ok: false, error: _settleReason(r.reason) });
+      return rs.map(_dualSettled);
     }
     return await Promise.all(x);
   }
@@ -1081,7 +1098,7 @@ globalThis.all = async (x, o) => {
       cursor = next;
       if (pages >= maxPages) { complete = false; break; }
     }
-    return { items, pages, complete };
+    return _decorateCollectionEarly({ items, pages, complete }, "items");
   }
   if (x && typeof x === "object") {
     if (typeof globalThis.batch === "function") return await globalThis.batch(x, o);
@@ -1090,8 +1107,7 @@ globalThis.all = async (x, o) => {
       const rs = await Promise.allSettled(entries.map(([, v]) => Promise.resolve(v)));
       const out = {};
       for (let i = 0; i < entries.length; i++) {
-        const r = rs[i];
-        out[entries[i][0]] = r.status === "fulfilled" ? { ok: true, value: r.value } : { ok: false, error: _settleReason(r.reason) };
+        out[entries[i][0]] = _dualSettled(rs[i]);
       }
       return out;
     }
@@ -1441,12 +1457,21 @@ if (SOCK && TOKEN) {
           _attachRaw(f);
           _decorateReadResult(f);
         }
+        _decorateCollection(r, "files");
+      }
+    } else if (name === "refs" && r && typeof r === "object") {
+      for (const k of ["callers", "imports", "docs", "coupled", "callees", "importers"]) {
+        if (r[k] && typeof r[k] === "object" && Array.isArray(r[k].items)) _decorateCollection(r[k], "items");
       }
     } else if (name === "grep" && r && typeof r === "object") {
       if (typeof r.text === "string" && ((Array.isArray(r.matches) && r.matches.length > 0) || (Array.isArray(r.groups) && r.groups.length > 0))) _hideText(r);
       _decorateCollection(r, "matches");
     } else if (name === "docs_search" && r && typeof r === "object") {
       _decorateCollection(r, "hits");
+    } else if (name === "web_search" && r && typeof r === "object") {
+      _decorateCollection(r, "results");
+    } else if (name === "web_fetch" && r && typeof r === "object") {
+      _decorateCollection(r, "pages");
     } else if ((name === "find" || name === "ls") && r && typeof r === "object") {
       if (Array.isArray(r.entries) && typeof r.text === "string") _hideText(r);
       _attachEntriesIterable(r);
@@ -2272,7 +2297,9 @@ if (SOCK && TOKEN) {
   };
   globalThis.ego = {
     async run(jsBody, opts = {}) {
-      return await _egoFwdImage(await _rt("ego.run", { code: String(jsBody ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
+      const isFn = typeof jsBody === "function";
+      const code = isFn ? Function.prototype.toString.call(jsBody) : String(jsBody ?? "");
+      return await _egoFwdImage(await _rt("ego.run", { code, ...(isFn ? { isFn: true } : {}), ...(opts && typeof opts === "object" ? opts : {}) }));
     },
     async xray(opts = {}) {
       return await _egoFwdImage(await _rt("ego.xray", opts && typeof opts === "object" ? opts : {}));
@@ -2321,6 +2348,7 @@ if (SOCK && TOKEN) {
     async reset() { return await _rt("ego.reset", {}); },
     async available() { return await _rt("ego.available", {}); },
     ${buildEgoTabMethodSource("_rt", "_egoFwdImage")},
+    ${buildEgoSpaceMethodSource("_rt", "_egoFwdImage")},
   };
   globalThis.visual = {
     async compare(spec = {}) {
@@ -3865,13 +3893,26 @@ class _EgoNs:
         return _rpc("bridge", "ego.reset", {})
     def available(self):
         return _rpc("bridge", "ego.available", {})
+    def tab(self, name="main", space=None):
+        return _EgoTab(str(name or "main").strip() or "main", space=space)
+    def space(self, space_id_or_name=None):
+        return _EgoSpace(space_id_or_name)
+class _EgoSpace:
+    def __init__(self, space=None):
+        self.space = space
     def tab(self, name="main"):
-        return _EgoTab(str(name or "main").strip() or "main")
+        return _EgoTab(str(name or "main").strip() or "main", space=self.space)
+    def run(self, code, **opts):
+        if self.space is not None:
+            opts = {"space": self.space, **opts}
+        return ego_run(code, **opts)
 class _EgoTab:
-    def __init__(self, name):
+    def __init__(self, name, space=None):
         self.name = name
+        self.space = space
     def goto(self, url, **opts):
-        return _ego_fwd_image(_rpc("bridge", "ego.tabGoto", {"tab": self.name, "url": str(url), **opts}))
+        extra = {"space": self.space} if self.space is not None else {}
+        return _ego_fwd_image(_rpc("bridge", "ego.tabGoto", {**extra, "tab": self.name, "url": str(url), **opts}))
     def snapshot(self, opts=None, **kwargs):
         payload = {**(opts if isinstance(opts, dict) else {}), **kwargs, "page": self.name}
         res = _rpc("bridge", "ego.snapshot", payload)
@@ -3887,6 +3928,11 @@ class _EgoTab:
         res = _ego_fwd_image(_rpc("bridge", "ego.tabClickText", {"tab": self.name, "text": str(text), **opts}))
         return {**res, "tab": self.name} if isinstance(res, dict) else res
     clickText = click_text
+    def fill_react(self, selector, value, **opts):
+        extra = {"space": self.space} if self.space is not None else {}
+        res = _ego_fwd_image(_rpc("bridge", "ego.tabFillReact", {**extra, "tab": self.name, "selector": str(selector), "value": str(value), **opts}))
+        return {**res, "tab": self.name} if isinstance(res, dict) else res
+    fillReact = fill_react
     def eval(self, code, **opts):
         res = _ego_fwd_image(_rpc("bridge", "ego.tabEval", {"tab": self.name, "code": str(code), **opts}))
         return {**res, "tab": self.name} if isinstance(res, dict) else res
@@ -4031,6 +4077,20 @@ class _LabNs:
         elif isinstance(branch, str) and branch.strip():
             payload["branch"] = branch.strip()
         return _rpc("bridge", "lab.reset", payload)
+    def compare(self, branches_or_opts=None, opts=None, **kwargs):
+        payload = {**(opts if isinstance(opts, dict) else {}), **kwargs}
+        if isinstance(branches_or_opts, (list, tuple)):
+            payload["branches"] = [str(b) for b in branches_or_opts]
+        elif isinstance(branches_or_opts, dict):
+            payload.update(branches_or_opts)
+        return _rpc("bridge", "lab.compare", payload)
+    def bisect(self, check_or_opts=None, opts=None, **kwargs):
+        payload = {**(opts if isinstance(opts, dict) else {}), **kwargs}
+        if isinstance(check_or_opts, str):
+            payload["check"] = check_or_opts
+        elif isinstance(check_or_opts, dict):
+            payload.update(check_or_opts)
+        return _rpc("bridge", "lab.bisect", payload)
 
 spill = _SpillNs()
 frames = _FramesNs()

@@ -469,7 +469,31 @@ function extractParentBustToken(parentURL?: string): string | null {
   }
 }
 
-function decorateWorkspaceFileUrl(urlStr: string, parentBust: string | null): string {
+interface ParentWorldParams {
+  rev: string | null;
+  patchId: string | null;
+  patchVer: string | null;
+}
+
+function extractParentWorldParams(parentURL?: string): ParentWorldParams | null {
+  if (!parentURL || !parentURL.startsWith("file:")) return null;
+  try {
+    const sp = new URL(parentURL).searchParams;
+    const rev = sp.get("rev");
+    const patchId = sp.get("__jeito_patch");
+    const patchVer = sp.get("__jeito_pv");
+    if (!rev && !patchId) return null;
+    return { rev, patchId, patchVer };
+  } catch {
+    return null;
+  }
+}
+
+function decorateWorkspaceFileUrl(
+  urlStr: string,
+  parentBust: string | null,
+  parentWorld: ParentWorldParams | null = null,
+): string {
   if (!urlStr.startsWith("file:")) return urlStr;
   try {
     const u = new URL(urlStr);
@@ -487,6 +511,19 @@ function decorateWorkspaceFileUrl(urlStr: string, parentBust: string | null): st
       canonUrl.search = u.search;
       canonUrl.hash = u.hash;
       u.href = canonUrl.href;
+    }
+    // Propagate virtual world params (`?rev=...` / `?__jeito_patch=...&__jeito_pv=...`) transitively across aliases/relative imports
+    if (parentWorld) {
+      if (parentWorld.rev && !u.searchParams.has("rev") && !u.searchParams.has("__jeito_patch")) {
+        u.searchParams.set("rev", parentWorld.rev);
+      }
+      if (parentWorld.patchId && !u.searchParams.has("__jeito_patch") && !u.searchParams.has("rev")) {
+        u.searchParams.set("__jeito_patch", parentWorld.patchId);
+        if (parentWorld.patchVer) u.searchParams.set("__jeito_pv", parentWorld.patchVer);
+      }
+    }
+    if (u.searchParams.has("rev") || u.searchParams.has("__jeito_patch")) {
+      return u.href;
     }
     // Respect V8 REPL worker's canonical transitive-dep `?m=<digest>` cache-buster without splitting module identity via `__jeito_m`.
     if (u.searchParams.has("m") && !parentBust) {
@@ -525,6 +562,7 @@ export function resilientResolveHook(
   }
 
   const parentBust = extractParentBustToken(context?.parentURL);
+  const parentWorld = extractParentWorldParams(context?.parentURL);
   const parentDir = context?.parentURL && context.parentURL.startsWith("file:")
     ? dirname(fileURLToPath(context.parentURL))
     : defaultLoaderCwd;
@@ -534,7 +572,7 @@ export function resilientResolveHook(
   if (STYLE_EXTENSIONS.has(rawExt) || BINARY_ASSET_EXTENSIONS.has(rawExt)) {
     const resolvedAsset = resolveAliasOrExtensionless(bareSpec, parentDir);
     if (resolvedAsset) {
-      const url = decorateWorkspaceFileUrl(`${pathToFileURL(resolvedAsset).href}${query}`, parentBust);
+      const url = decorateWorkspaceFileUrl(`${pathToFileURL(resolvedAsset).href}${query}`, parentBust, parentWorld);
       return { url, shortCircuit: true };
     }
   }
@@ -543,20 +581,20 @@ export function resilientResolveHook(
   const isRelativeOrAbs = bareSpec.startsWith("./") || bareSpec.startsWith("../") || bareSpec === "." || bareSpec === ".." || isAbsolute(bareSpec);
   const resolvedPath = resolveAliasOrExtensionless(bareSpec, parentDir);
   if (resolvedPath && (!isRelativeOrAbs || !existsSync(resolve(parentDir, bareSpec)) || STYLE_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) || BINARY_ASSET_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) || extname(resolvedPath).toLowerCase() === ".tsx" || extname(resolvedPath).toLowerCase() === ".jsx")) {
-    const url = decorateWorkspaceFileUrl(`${pathToFileURL(resolvedPath).href}${query}`, parentBust);
+    const url = decorateWorkspaceFileUrl(`${pathToFileURL(resolvedPath).href}${query}`, parentBust, parentWorld);
     return { url, shortCircuit: true };
   }
 
   try {
     const res = nextResolve(specifier, context);
-    if (res && typeof res.url === "string" && res.url.startsWith("file:") && (context?.parentURL || parentBust || query.includes("__jeito_"))) {
-      const decorated = decorateWorkspaceFileUrl(res.url, parentBust);
+    if (res && typeof res.url === "string" && res.url.startsWith("file:") && (context?.parentURL || parentBust || parentWorld || query.includes("__jeito_"))) {
+      const decorated = decorateWorkspaceFileUrl(res.url, parentBust, parentWorld);
       if (decorated !== res.url) return { ...res, url: decorated };
     }
     return res;
   } catch (err: any) {
     if (resolvedPath) {
-      const url = decorateWorkspaceFileUrl(`${pathToFileURL(resolvedPath).href}${query}`, parentBust);
+      const url = decorateWorkspaceFileUrl(`${pathToFileURL(resolvedPath).href}${query}`, parentBust, parentWorld);
       return { url, shortCircuit: true };
     }
     if (bareSpec === "react/jsx-runtime" || bareSpec === "react/jsx-dev-runtime") {

@@ -34,6 +34,7 @@ import { normalizeGrepArgs } from "../core/intent-normalizer.ts";
 import { evaluateExpectation } from "../core/expect-check.ts";
 import { getSessionSeenLedger, resolveSeenSessionId, type SessionSeenLedger } from "../core/session-seen-ledger.ts";
 import {
+  condenseMatchesTextToTokenBudget,
   consumeBucketCursorPage,
   formatRoleBucketedMatches,
   isBucketCursor,
@@ -1225,6 +1226,8 @@ export function registerGrepTool(
                 fileMeta: roleFileMeta,
                 nativeTailCursor,
                 isNativeComplete: isMatchesComplete,
+                maxTokens: Math.max(800, maxTokens - 350),
+                countTokens: count,
                 signal,
               })
               : undefined;
@@ -2224,7 +2227,19 @@ export function registerGrepTool(
           return { result, count, requiredTokens, withoutOptionalContext, commitBaseline, commit: async () => {
             await commitBaseline();
             try { commitAttachment?.(); } catch { /* Optional authority never enlarges the checked reply. */ }
-          } };
+          }, condenseMeta: route === "matches" ? {
+            baseText: baselineText,
+            sourceRoot,
+            roleFileMeta,
+            nativeTailCursor: typeof output.structured.data?.cursor === "string" && output.structured.data.cursor
+              ? output.structured.data.cursor
+              : undefined,
+            isMatchesComplete,
+            output,
+            authority,
+            normalizedDetails: normalized.details,
+            envelope,
+          } : undefined };
         };
         const fit = async (initial: NativeOutput, preparedUnavailable = false) => {
           let candidate = initial;
@@ -2236,6 +2251,10 @@ export function registerGrepTool(
           let fittingAttachment: typeof codeOnly;
           const maxRefits = matches ? 8 : 1;
           let lastOverBudget: { result: ReturnType<typeof nativeToolResult>; count: (text: string) => number } | undefined;
+          let lastOverBudgetMatches: {
+            count: (text: string) => number;
+            condenseMeta: NonNullable<Awaited<ReturnType<typeof finish>>["condenseMeta"]>;
+          } | undefined;
           for (let attempt = 0; attempt <= maxRefits; attempt++) {
             // A refused private projection is not a zero-hit result or delivered
             // source-free evidence, and says nothing about the normal page allowance.
@@ -2270,6 +2289,9 @@ export function registerGrepTool(
             }
             if (!matches && !boundedWithheld && prepared.result.details.envelope.status !== "error") {
               lastOverBudget = { result: prepared.result, count: prepared.count };
+            }
+            if (matches && !boundedWithheld && prepared.condenseMeta && prepared.result.details.envelope.status !== "error") {
+              lastOverBudgetMatches = { count: prepared.count, condenseMeta: prepared.condenseMeta };
             }
             if (!origin || allowance === 1 || attempt === maxRefits) break;
             const usedAllowance = matches ? Math.min(allowance, Buffer.byteLength(candidate.text, "utf8")) : allowance;
@@ -2310,6 +2332,68 @@ export function registerGrepTool(
                 content: [{ type: "text" as const, text: truncated }],
               };
               return { result: boundedResult, boundedWithheld: false };
+            }
+          }
+          // Adaptive matches condensing: NEVER throw away real matches on the whole-reply token ceiling!
+          // Preserves fail-closed behavior for opaque/unparseable payloads with 0 file groups.
+          if (matches && lastOverBudgetMatches) {
+            const meta = lastOverBudgetMatches.condenseMeta;
+            const condensed = condenseMatchesTextToTokenBudget({
+              text: meta.baseText,
+              query: authoredPattern,
+              sourceRoot: meta.sourceRoot,
+              fileMeta: meta.roleFileMeta,
+              nativeTailCursor: meta.nativeTailCursor,
+              isNativeComplete: meta.isMatchesComplete,
+              maxTokens,
+              countTokens: lastOverBudgetMatches.count,
+            });
+            if (condensed && lastOverBudgetMatches.count(condensed.text) <= maxTokens) {
+              appliedBucketCursor = condensed.bucketCursor;
+              const shownCredit: Array<{ canonicalPath?: string; tag: string; digest?: string; intervals: Array<{ start: number; end: number }> }> = [];
+              for (const [relPath, lineNums] of condensed.shownLinesByPath) {
+                if (lineNums.length === 0) continue;
+                const item = meta.authority.authorities.find(a =>
+                  a.path === relPath || (a.evidence.canonicalPath ? compactGrepPath(a.evidence.canonicalPath, meta.sourceRoot) === relPath : false),
+                );
+                const canonPath = item?.evidence.canonicalPath;
+                if (!item || !canonPath) continue;
+                const snap = meta.authority.sourceSnapshots.find(s => s.canonicalPath === canonPath);
+                if (snap) {
+                  snapshots.recordTrustedProof(canonPath, snap.text, snap.rawDigest, lineNums);
+                  shownCredit.push({
+                    canonicalPath: canonPath,
+                    tag: item.tag,
+                    digest: item.evidence.wholeFileDigest,
+                    intervals: intervalsFromLineNumbers([...new Set(lineNums)].sort((a, b) => a - b)),
+                  });
+                }
+              }
+              credited = shownCredit;
+              const condensedStructured = {
+                ...meta.output.structured,
+                data: {
+                  ...meta.output.structured.data,
+                  ...(condensed.bucketCursor ? { cursor: condensed.bucketCursor } : {}),
+                },
+                completeness: {
+                  ...meta.output.structured.completeness,
+                  complete: false,
+                },
+              };
+              const condensedResult = nativeToolResult(
+                condensed.text,
+                condensedStructured,
+                harnessEnvelope({
+                  status: "warning",
+                  summary: `Exact search condensed to fit ${maxTokens.toLocaleString("en-US")}-token ceiling (${condensed.shownFiles}/${condensed.totalFiles} files shown; continuation cursor attached).`,
+                  next_actions: condensed.bucketCursor ? [`Continue with grep({ cursor: ${JSON.stringify(condensed.bucketCursor)} }) to inspect remaining files.`] : [],
+                  artifacts: [],
+                  diagnostics: [...(meta.output.structured.diagnostics ?? []), "matches_adaptively_condensed"],
+                }),
+                meta.normalizedDetails,
+              );
+              return { result: condensedResult, boundedWithheld: false };
             }
           }
           const fitting = origin ? "Retained rendering reached its bounded fitting limit."

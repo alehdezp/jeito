@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::dispatch::OperationContext;
 use crate::output::{FileEntry, IncompleteReason, PatternInfo, ToolOutput};
-use globset::Glob;
+use globset::GlobBuilder;
 use serde_json::{json, Value};
 
 use super::resolve_scope;
@@ -480,11 +480,16 @@ impl FileMatcher {
         if input.is_empty() {
             return Err("exclusion pattern must not be empty".into());
         }
-        let normalized = input.replace('\\', "/");
+        let normalized = input
+            .replace('\\', "/")
+            .strip_prefix("./")
+            .map_or_else(|| input.replace('\\', "/"), str::to_string);
         let has_glob = normalized.contains(['*', '?', '[', '{']);
         let kind = if has_glob {
             MatcherKind::Glob(
-                Glob::new(&normalized)
+                GlobBuilder::new(&normalized)
+                    .literal_separator(true)
+                    .build()
                     .map_err(|error| format!("invalid glob {input:?}: {error}"))?
                     .compile_matcher(),
             )
