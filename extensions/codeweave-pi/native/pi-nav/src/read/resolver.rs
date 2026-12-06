@@ -3284,6 +3284,26 @@ fn types_package_specifier(specifier: &str) -> Option<String> {
     }
 }
 
+fn has_node_modules_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == "node_modules")
+}
+
+fn is_contained_dts_path(canon: &Path, pkg_canon: Option<&Path>) -> bool {
+    if !is_dts_path(canon) || !canon.is_file() {
+        return false;
+    }
+    if has_node_modules_component(canon) {
+        return true;
+    }
+    if let Some(pkg) = pkg_canon {
+        if canon.starts_with(pkg) {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_external_dts_entry(
     dts_resolver: &Resolver,
     from_dir: &Path,
@@ -3291,13 +3311,20 @@ fn resolve_external_dts_entry(
 ) -> Option<(PathBuf, Option<String>, Option<String>)> {
     let try_resolve = |spec: &str| -> Option<PathBuf> {
         let res = dts_resolver.resolve(from_dir, spec).ok()?;
+        let res_pkg_canon = res
+            .package_json()
+            .map(|pj| pj.directory().to_path_buf())
+            .map(|d| d.canonicalize().unwrap_or_else(|_| normalize_path(&d)));
         let raw = res.into_path_buf();
         let canon = raw.canonicalize().unwrap_or_else(|_| normalize_path(&raw));
-        if is_dts_path(&canon) && canon.is_file() {
+        if is_contained_dts_path(&canon, res_pkg_canon.as_deref()) {
             return Some(canon);
         }
         if let Some(sib) = probe_sibling_dts(&canon) {
-            return Some(sib.canonicalize().unwrap_or(sib));
+            let sib_canon = sib.canonicalize().unwrap_or_else(|_| normalize_path(&sib));
+            if is_contained_dts_path(&sib_canon, res_pkg_canon.as_deref()) {
+                return Some(sib_canon);
+            }
         }
         // If bare package root resolved to JS entry, check nearest package.json `types`/`typings`.
         let has_subpath = split_bare_package_specifier(spec)
@@ -3305,14 +3332,25 @@ fn resolve_external_dts_entry(
             .unwrap_or(false);
         if !has_subpath {
             if let Some((pkg_dir, pkg_json)) = find_nearest_package_json(&canon) {
+                let pkg_canon = pkg_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| normalize_path(&pkg_dir));
                 for field in ["types", "typings"] {
                     if let Some(rel) = pkg_json.get(field).and_then(serde_json::Value::as_str) {
                         let cand = pkg_dir.join(rel.trim_start_matches("./"));
                         if cand.is_file() {
-                            return Some(cand.canonicalize().unwrap_or(cand));
+                            let cand_canon =
+                                cand.canonicalize().unwrap_or_else(|_| normalize_path(&cand));
+                            if is_contained_dts_path(&cand_canon, Some(&pkg_canon)) {
+                                return Some(cand_canon);
+                            }
                         }
                         if let Some(sib) = probe_sibling_dts(&cand) {
-                            return Some(sib.canonicalize().unwrap_or(sib));
+                            let sib_canon =
+                                sib.canonicalize().unwrap_or_else(|_| normalize_path(&sib));
+                            if is_contained_dts_path(&sib_canon, Some(&pkg_canon)) {
+                                return Some(sib_canon);
+                            }
                         }
                     }
                 }
@@ -3340,25 +3378,36 @@ fn resolve_dts_relative_hop(
     specifier: &str,
 ) -> Option<PathBuf> {
     let parent = from_dts.parent()?;
+    let pkg_canon = find_nearest_package_json(from_dts)
+        .map(|(d, _)| d.canonicalize().unwrap_or_else(|_| normalize_path(&d)));
     if let Ok(res) = dts_resolver.resolve(parent, specifier) {
         let raw = res.into_path_buf();
         let canon = raw.canonicalize().unwrap_or_else(|_| normalize_path(&raw));
-        if is_dts_path(&canon) && canon.is_file() {
+        if is_contained_dts_path(&canon, pkg_canon.as_deref()) {
             return Some(canon);
         }
         if let Some(sib) = probe_sibling_dts(&canon) {
-            return Some(sib.canonicalize().unwrap_or(sib));
+            let sib_canon = sib.canonicalize().unwrap_or_else(|_| normalize_path(&sib));
+            if is_contained_dts_path(&sib_canon, pkg_canon.as_deref()) {
+                return Some(sib_canon);
+            }
         }
     }
     if specifier.starts_with('.') {
         let base = parent.join(specifier);
         if let Some(sib) = probe_sibling_dts(&base) {
-            return Some(sib.canonicalize().unwrap_or(sib));
+            let sib_canon = sib.canonicalize().unwrap_or_else(|_| normalize_path(&sib));
+            if is_contained_dts_path(&sib_canon, pkg_canon.as_deref()) {
+                return Some(sib_canon);
+            }
         }
         for idx in ["index.d.ts", "index.d.mts", "index.d.cts"] {
             let cand = base.join(idx);
             if cand.is_file() {
-                return Some(cand.canonicalize().unwrap_or(cand));
+                let cand_canon = cand.canonicalize().unwrap_or_else(|_| normalize_path(&cand));
+                if is_contained_dts_path(&cand_canon, pkg_canon.as_deref()) {
+                    return Some(cand_canon);
+                }
             }
         }
     }

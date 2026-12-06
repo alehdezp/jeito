@@ -1,10 +1,11 @@
 // Node 24 & Python 3 Unix-socket bridge, cross-interpreter shared store, and CapabilityLedger for jeito codemode.
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { CodemodeBridgeHandler } from "./codemode-adapter.ts";
 import { buildEgoTabMethodSource } from "./codemode-ego.ts";
 import { CodemodeSharedStore, getSharedCodemodeStore } from "./codemode-store.ts";
@@ -874,9 +875,15 @@ globalThis.__jeito_flush_nb = () => {
   }
   if (Object.keys(merged).length === 0) return;
   try {
-    mkdirSync(dirname(NB_OUT_PATH), { recursive: true, mode: 0o700 });
     writeFileSync(NB_OUT_PATH, JSON.stringify(merged), { encoding: "utf8", mode: 0o600 });
-  } catch {}
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      try {
+        mkdirSync(dirname(NB_OUT_PATH), { recursive: true, mode: 0o700 });
+        writeFileSync(NB_OUT_PATH, JSON.stringify(merged), { encoding: "utf8", mode: 0o600 });
+      } catch {}
+    }
+  }
 };
 let _drainBridgeClient = async () => {};
 globalThis.__jeito_finish_script = async () => {
@@ -4095,7 +4102,67 @@ export interface RunBridgedInterpreterOptions {
   nbInPath?: string;
   nbOutPath?: string;
   background?: boolean;
+  readOnly?: boolean;
+  allowedReadRoots?: string[];
+  allowedWriteRoots?: string[];
   publish?: (update: any) => void;
+}
+
+function nodeSupportsPermissionFlag(): boolean {
+  const parts = String(process.versions?.node ?? "").split(".").map((n) => Number.parseInt(n, 10));
+  const major = parts[0] ?? 0;
+  const minor = parts[1] ?? 0;
+  return major > 22 || (major === 22 && minor >= 13);
+}
+
+function expandRealBridgeRoots(paths: string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of paths) {
+    if (!raw) continue;
+    const abs = resolve(raw);
+    out.add(abs);
+    if (process.platform === "darwin" && abs.startsWith("/private/")) {
+      out.add(abs.slice("/private".length));
+    }
+    try {
+      if (existsSync(abs)) {
+        const real = realpathSync(abs);
+        out.add(real);
+        if (process.platform === "darwin" && real.startsWith("/private/")) {
+          out.add(real.slice("/private".length));
+        }
+      } else {
+        const parent = dirname(abs);
+        if (parent && parent !== abs && existsSync(parent)) {
+          const realParent = realpathSync(parent);
+          const realChild = join(realParent, basename(abs));
+          out.add(realChild);
+          if (process.platform === "darwin" && realChild.startsWith("/private/")) {
+            out.add(realChild.slice("/private".length));
+          }
+        }
+      }
+    } catch {}
+  }
+  return [...out];
+}
+
+function discoverBridgeNodeModulesRoots(startDirs: string[]): string[] {
+  const found: string[] = [];
+  for (const start of startDirs) {
+    let dir = resolve(start);
+    for (let i = 0; i < 6; i++) {
+      const nm = join(dir, "node_modules");
+      if (existsSync(nm)) {
+        found.push(nm);
+        try { found.push(realpathSync(nm)); } catch {}
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return found;
 }
 
 export function resolvePythonRuntimeBin(cwd: string): string {
@@ -4116,6 +4183,12 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
   output: string;
   cancelled: boolean;
 }> {
+  if (opts.readOnly && opts.interpreter === "python3") {
+    throw new Error("Read-only subagent cannot spawn unrestricted python3; use default v8");
+  }
+  if (opts.readOnly && opts.interpreter === "node" && !nodeSupportsPermissionFlag()) {
+    throw new Error("Read-only subagent requires Node --permission support for interpreter:'node'; use default v8");
+  }
   const pathPrefixes: string[] = [];
   const effectiveRuntimeBin = opts.interpreter === "python3" && (!opts.runtimeBin || opts.runtimeBin === "python3")
     ? resolvePythonRuntimeBin(opts.cwd)
@@ -4159,13 +4232,45 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
     env.PYTHONDONTWRITEBYTECODE = "1";
   }
 
+  const nodePermissionFlags: string[] = [];
+  if (opts.interpreter === "node" && opts.readOnly) {
+    nodePermissionFlags.push("--permission");
+    const bridgeShellDir = dirname(fileURLToPath(import.meta.url));
+    const readRoots = expandRealBridgeRoots([
+      bridgeShellDir,
+      opts.cwd,
+      opts.scriptPath,
+      ...(opts.clientPath ? [opts.clientPath] : []),
+      ...(opts.dataPath ? [opts.dataPath] : []),
+      ...(opts.nbInPath ? [opts.nbInPath] : []),
+      ...(opts.nbOutPath ? [opts.nbOutPath] : []),
+      ...(opts.allowedReadRoots ?? []),
+      ...discoverBridgeNodeModulesRoots([bridgeShellDir, opts.cwd]),
+    ]);
+    for (const root of readRoots) {
+      nodePermissionFlags.push(`--allow-fs-read=${root}`);
+    }
+    if (opts.allowedWriteRoots && opts.allowedWriteRoots.length > 0) {
+      for (const root of expandRealBridgeRoots(opts.allowedWriteRoots)) {
+        nodePermissionFlags.push(`--allow-fs-write=${root}`);
+      }
+    }
+  }
+
+  const safeReal = (p: string): string => {
+    try { return realpathSync(p); } catch { return resolve(p); }
+  };
+  const execScriptPath = opts.interpreter === "node" ? safeReal(opts.scriptPath) : opts.scriptPath;
+  const execClientPath = opts.interpreter === "node" && opts.clientPath ? safeReal(opts.clientPath) : opts.clientPath;
+
   const argv = opts.interpreter === "node"
     ? [
+        ...nodePermissionFlags,
         "--no-warnings",
         "--disable-warning=ExperimentalWarning",
         "--experimental-transform-types",
-        ...(opts.clientPath ? ["--import", opts.clientPath] : []),
-        opts.scriptPath,
+        ...(execClientPath ? ["--import", execClientPath] : []),
+        execScriptPath,
       ]
     : (opts.pythonBridgeDir ? [join(opts.pythonBridgeDir, "_jeito_runner.py"), opts.scriptPath] : [opts.scriptPath]);
 

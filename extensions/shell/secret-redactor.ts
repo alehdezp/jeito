@@ -129,10 +129,14 @@ export function isRestrictedReadOnlyContext(
     typeof ctxOrOpts?.getActiveTools === "function" ? ctxOrOpts.getActiveTools() : undefined,
   ];
   for (const src of toolSources) {
-    const names = extractNames(src);
+    const names = extractNames(src).filter((n) => n !== "__jeito_rt");
     if (names.length > 0) {
       const hasEditOrBash = names.some((n) => n === "edit" || n === "write" || n === "bash");
-      return !hasEditOrBash;
+      if (hasEditOrBash) return false;
+      const hasCoreReadTool = names.some((n) =>
+        n === "read" || n === "grep" || n === "refs" || n === "find" || n === "ls" || n === "docs_search" || n === "diff" || n === "codemode",
+      );
+      if (hasCoreReadTool) return true;
     }
   }
 

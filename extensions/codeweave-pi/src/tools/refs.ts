@@ -95,6 +95,7 @@ const STATIC_MANIFEST_PATTERN_RE = /^tsconfig\.[^/]+\.json$/i;
 const AUTO_STATE_DATA_EXT_RE = /\.(?:json|db|sqlite|sqlite3|yaml|yml|toml|lock)$/i;
 const AUTO_STATE_STORAGE_KEY_RE = /^(?:(?:localStorage|sessionStorage)\.[A-Za-z0-9_.-]+|(?:process\.)?env\.[A-Z][A-Z0-9_]*)$/i;
 const AUTO_STATE_ENV_VAR_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
+const AUTO_STATE_CONTRACT_RE = /^(?:qp|storage|ctx|env):(?:\*|[A-Za-z0-9_$.-]+)/i;
 const FILE_EXTENSION_SUFFIX_RE = /\.[A-Za-z0-9]{1,8}$/;
 
 function isStaticManifestPath(target: string): boolean {
@@ -116,7 +117,9 @@ function pathExistsInWorkspace(target: string, cwd: string): boolean {
 
 function isAutoStateTarget(target: string, cwd: string): boolean {
   const trimmed = target.trim();
-  if (!trimmed || trimmed.includes(":")) return false;
+  if (!trimmed) return false;
+  if (AUTO_STATE_CONTRACT_RE.test(trimmed)) return true;
+  if (trimmed.includes(":")) return false;
   if (isStaticManifestPath(trimmed)) return false;
   if (AUTO_STATE_DATA_EXT_RE.test(trimmed)) return true;
   if (AUTO_STATE_STORAGE_KEY_RE.test(trimmed)) return true;
@@ -1535,19 +1538,20 @@ export function registerRefsTool(
       const include = needsCallersForExpect && !baseInclude.includes("callers")
         ? [...baseInclude, "callers" as const]
         : baseInclude;
+      const autoStateTarget = isAutoStateTarget(target, cwd);
       const parsedTarget = parseTargetSpec(target);
-      const hasSymbolTarget = !isVaultDocTarget && Boolean(parsedTarget.symbol);
+      const hasSymbolTarget = !isVaultDocTarget && !autoStateTarget && Boolean(parsedTarget.symbol);
 
-      // Auto-route data/DB/lock/storage/env targets to shared-state map when view is omitted
+      // Auto-route data/DB/lock/storage/env/@contract targets to shared-state map in default view
       if (
-        viewOmitted
+        (viewOmitted || (rawView === "default" && AUTO_STATE_CONTRACT_RE.test(target.trim())))
         && !hasExplicitInclude
         && !cycles
         && !bridgeTo
         && !targetIsDir
         && !isVaultDocTarget
         && !hasSymbolTarget
-        && isAutoStateTarget(target, cwd)
+        && autoStateTarget
       ) {
         const stateRes = await buildStateMap(target, { cwd, limit, signal });
         const structuredContent = {

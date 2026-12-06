@@ -57,7 +57,7 @@ import {
 } from "./codemode-probe.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
 import { isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
-import { getLabDiff, getLabStatus, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLab } from "./lab-workspace.ts";
+import { getLabDiff, getLabStatus, isLabCwdSpec, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLabAsync } from "./lab-workspace.ts";
 import { buildLabClientJsSnippet, buildOrganPreludeRegexes } from "./organ-contracts.ts";
 
 let _lazyDeltaModPromise: Promise<typeof import("./codemode-delta.ts")> | null = null;
@@ -1888,6 +1888,14 @@ export function registerShellBridgeOps(options: {
     if (isSecretWorkspacePath(strPath) || isDotGitInternalPath(strPath) || isSensitiveSystemPath(strPath)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
     }
+    const restricted = isRestricted(ctx);
+    let cwdRoot: string;
+    try {
+      cwdRoot = canonicalCwd(ctx);
+    } catch {
+      cwdRoot = resolve(ctx?.cwd || process.cwd());
+    }
+    const restrictedRoots = [...new Set([cwdRoot, safeRealpath(cwdRoot)].filter((r): r is string => typeof r === "string" && r.length > 0))];
     const home = homedir();
     const expanded = strPath === "~"
       ? home
@@ -1902,20 +1910,17 @@ export function registerShellBridgeOps(options: {
     if (isAbsolute(expanded)) {
       candidate = resolve(expanded);
     } else {
-      let cwdRoot: string;
-      try {
-        cwdRoot = canonicalCwd(ctx);
-      } catch {
-        cwdRoot = resolve(ctx?.cwd || process.cwd());
-      }
       candidate = resolve(cwdRoot, expanded);
-      if (!existsSync(candidate) && (expanded.startsWith(".pi/agent/sessions/") || expanded.startsWith(".pi\\agent\\sessions\\"))) {
+      if (!restricted && !existsSync(candidate) && (expanded.startsWith(".pi/agent/sessions/") || expanded.startsWith(".pi\\agent\\sessions\\"))) {
         const homeCandidate = resolve(home, expanded);
         if (existsSync(homeCandidate)) candidate = homeCandidate;
       }
     }
     if (isSecretWorkspacePath(candidate) || isDotGitInternalPath(candidate) || isSensitiveSystemPath(candidate)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
+    }
+    if (restricted && !isWithinAllowedStatRoot(candidate, restrictedRoots)) {
+      return { error: `Refused to read file outside workspace in restricted read-only mode: ${strPath}` };
     }
     if (!existsSync(candidate)) return { error: `File not found: ${strPath}` };
     let target: string;
@@ -1926,6 +1931,12 @@ export function registerShellBridgeOps(options: {
     }
     if (isSecretWorkspacePath(target) || isDotGitInternalPath(target) || isSensitiveSystemPath(target)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
+    }
+    const isWorkspaceNodeModules =
+      isWithinAllowedStatRoot(candidate, restrictedRoots)
+      && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
+    if (restricted && !isWithinAllowedStatRoot(target, restrictedRoots) && !isWorkspaceNodeModules) {
+      return { error: `Refused to read file outside workspace in restricted read-only mode: ${strPath}` };
     }
     let st;
     try { st = statSync(target); } catch (err) {
@@ -2041,6 +2052,9 @@ export function registerShellBridgeOps(options: {
     const rawCwd = resolve(ctx?.cwd || process.cwd());
     let cwdRoot: string;
     try { cwdRoot = canonicalCwd(ctx); } catch { cwdRoot = rawCwd; }
+    if (isRestricted(ctx)) {
+      return [...new Set([cwdRoot, safeRealpath(cwdRoot)].filter((r): r is string => typeof r === "string" && r.length > 0))];
+    }
     const osTmp = resolve(tmpdir());
     const homeDir = resolve(homedir());
     const ghRepos = join(homeDir, ".pi", "github-repos");
@@ -2100,7 +2114,7 @@ export function registerShellBridgeOps(options: {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
       }
       if (restricted && !isWithinAllowedStatRoot(candidate, allowedRoots)) {
-        return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat path outside allowed roots (cwd, /tmp, ~): ${origPath}` };
+        return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat path outside workspace in restricted read-only mode: ${origPath}` };
       }
       if (!existsSync(candidate)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0 };
@@ -3542,7 +3556,7 @@ function registerLabBridgeOps(bridge: Map<string, CodemodeBridgeHandler>, fallba
         : typeof args?.path === "string" && args.path.trim()
           ? [args.path.trim()]
           : undefined;
-      return syncLab({
+      return await syncLabAsync({
         baseCwd: resolveBaseCwd(args, ctx),
         sessionId: resolveLabSessionId(ctx),
         ...(typeof args?.branch === "string" && args.branch.trim() ? { branch: args.branch.trim() } : {}),
@@ -5357,7 +5371,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   getRegisteredTools?: () => unknown;
   getActiveTools?: () => unknown;
   defaultInterpreter?: CodemodeInterpreter;
-  getReplClient?: (ctx?: any) => V8ReplClient;
+  getReplClient?: (ctx?: any, replOpts?: { cwd?: string; readOnly?: boolean; allowedReadRoots?: string[] }) => V8ReplClient;
 } = {}): any {
   if (native?.name !== "codemode" || typeof native.execute !== "function" || native.parameters?.type !== "object" || native.parameters?.properties?.code?.type !== "string") {
     throw new Error("Installed native codemode definition is incompatible with the Shell adapter; keep the predecessor and verify the SDK contract");
@@ -5367,7 +5381,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   const fallbackSessionKey = options.sessionKey || `cm_${randomUUID().slice(0, 10)}`;
   const capabilityLedger = options.capabilityLedger ?? new CapabilityLedger();
   let lastCellStore: CodemodeCellStore | undefined;
-  let ownReplClient: V8ReplClient | undefined;
+  const ownReplClients = new Map<string, V8ReplClient>();
   const announcedWsLibsCwds = new Set<string>();
   const safeSessionId = (c: any): string | undefined => {
     try {
@@ -5764,7 +5778,13 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         execNativeParams = { ...nativeParams, code: targetCell.code };
       }
 
-      const resolvedEffectiveCwd = resolveEffectiveCwd(effectiveRawCwd, ctx?.cwd, ctx);
+      const isRestrictedCall = isRestrictedReadOnlyContext(ctx, options.getActiveTools?.());
+      if (isRestrictedCall && typeof effectiveRawCwd === "string" && isLabCwdSpec(effectiveRawCwd)) {
+        throw new Error(`Refused @lab workspace materialization in restricted read-only subagent context: ${effectiveRawCwd}`);
+      }
+      const resolvedEffectiveCwd = isRestrictedCall
+        ? resolveContainedSubCwd(effectiveRawCwd, ctx?.cwd, { restricted: true, ctx })
+        : resolveEffectiveCwd(effectiveRawCwd, ctx?.cwd, ctx);
       const projectRoot = canonicalProjectRoot(resolvedEffectiveCwd);
       const cwdOverride = effectiveRawCwd !== undefined ? resolvedEffectiveCwd : undefined;
       const evidenceStore = getEvidenceStore(ctx, fallbackSessionKey, undefined, { registeredTools: options.getRegisteredTools?.() });
@@ -6317,13 +6337,26 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         ensureStoreBridgeOps();
         const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "v8", cwdOverride, effectiveData) : undefined);
         activeReplayCellId = cellId;
+        const replKey = `${isRestrictedCall ? "ro" : "rw"}:${resolvedEffectiveCwd}`;
         const repl = options.getReplClient
-          ? options.getReplClient(ctx)
-          : (ownReplClient ??= new V8ReplClient({
+          ? options.getReplClient(ctx, {
               cwd: resolvedEffectiveCwd,
-              sessionDir: sharedStore.dir,
-              defaultTimeoutMs: (options.foregroundWaitSeconds ?? CODEMODE_FOREGROUND_WAIT_SECONDS) * 1000,
-            }));
+              readOnly: isRestrictedCall,
+              ...(isRestrictedCall ? { allowedReadRoots: [resolvedEffectiveCwd] } : {}),
+            })
+          : (() => {
+              let client = ownReplClients.get(replKey);
+              if (!client) {
+                client = new V8ReplClient({
+                  cwd: resolvedEffectiveCwd,
+                  sessionDir: sharedStore.dir,
+                  defaultTimeoutMs: (options.foregroundWaitSeconds ?? CODEMODE_FOREGROUND_WAIT_SECONDS) * 1000,
+                  ...(isRestrictedCall ? { readOnly: true, allowedReadRoots: [resolvedEffectiveCwd] } : {}),
+                });
+                ownReplClients.set(replKey, client);
+              }
+              return client;
+            })();
         repl.setToolHandler(createV8ReplHostToolHandler({
           execCtx,
           cwd: resolvedEffectiveCwd,
@@ -6403,6 +6436,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       }
 
       if (effectiveInterpreter === "node" || effectiveInterpreter === "python3") {
+        if (isRestrictedCall && effectiveInterpreter === "python3") {
+          throw new Error("Read-only subagent cannot spawn unrestricted python3; use default v8");
+        }
         const dir = typeof session?.root === "string" && session.root ? session.root : tmpdir();
         const ext = effectiveInterpreter === "node" ? "mjs" : "py";
         const nodeNotebookOpts: NotebookInjectionOptions | undefined = effectiveInterpreter === "node"
@@ -6560,6 +6596,24 @@ export function createCodemodeAdapter(native: any, session: any, options: {
                 nbInPath,
                 nbOutPath,
                 background: Boolean(background),
+                readOnly: isRestrictedCall,
+                ...(isRestrictedCall
+                  ? {
+                      allowedReadRoots: [
+                        effectiveCwd,
+                        scriptPath,
+                        ...(clientPath ? [clientPath] : []),
+                        ...(dataPath ? [dataPath] : []),
+                        ...(nbInPath ? [nbInPath] : []),
+                        ...(nbOutPath ? [nbOutPath] : []),
+                        sharedStore.dir,
+                      ],
+                      allowedWriteRoots: [
+                        ...(nbOutPath ? [nbOutPath] : []),
+                        sharedStore.dir,
+                      ],
+                    }
+                  : {}),
                 publish,
               });
               // Drain all in-flight socket requests before reading capability counts or releasing lease.
@@ -6615,6 +6669,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         }
 
         // Legacy standalone fallback when ctx.retainToolCalls / ctx.executeTool are omitted (e.g. minimal mock tests).
+        if (isRestrictedCall) {
+          throw new Error(`Read-only subagent cannot run unbridged interpreter "${effectiveInterpreter}"; use default v8`);
+        }
         if (typeof session?.executeBash !== "function") {
           throw new Error(`Codemode interpreter "${effectiveInterpreter}" requires ShellSession.executeBash`);
         }

@@ -77,9 +77,16 @@ function expandRealRoots(paths: string[]): string[] {
     if (!raw) continue;
     const abs = resolve(raw);
     out.add(abs);
+    if (process.platform === "darwin" && abs.startsWith("/private/")) {
+      out.add(abs.slice("/private".length));
+    }
     try {
       if (existsSync(abs)) {
-        out.add(realpathSync(abs));
+        const real = realpathSync(abs);
+        out.add(real);
+        if (process.platform === "darwin" && real.startsWith("/private/")) {
+          out.add(real.slice("/private".length));
+        }
       }
     } catch {}
   }

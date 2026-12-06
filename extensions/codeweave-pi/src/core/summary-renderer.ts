@@ -149,7 +149,7 @@ function summarizeJsonTopLevel(displayPath: string, rawText: string | undefined)
         }
       } catch {}
       const keysTag = sampleKeys.length > 0
-        ? ` · keys (${sampleKeys.length}): ${sampleKeys.slice(0, 10).join(", ")}${sampleKeys.length > 10 ? ` (+${sampleKeys.length - 10} more)` : ""}`
+        ? ` · keys (${sampleKeys.length}): ${sampleKeys.slice(0, 16).join(", ")}${sampleKeys.length > 16 ? ` (+${sampleKeys.length - 16} more)` : ""}`
         : "";
       return `[JSONL summary: ${nonEmpty.length} rows${keysTag}]`;
     }
@@ -159,7 +159,7 @@ function summarizeJsonTopLevel(displayPath: string, rawText: string | undefined)
       const firstObj = parsed.find(x => x && typeof x === "object" && !Array.isArray(x));
       if (firstObj) {
         const keys = Object.keys(firstObj as Record<string, unknown>);
-        itemKeysTag = ` · item keys (${keys.length}): ${keys.slice(0, 10).join(", ")}${keys.length > 10 ? ` (+${keys.length - 10} more)` : ""}`;
+        itemKeysTag = ` · item keys (${keys.length}): ${keys.slice(0, 16).join(", ")}${keys.length > 16 ? ` (+${keys.length - 16} more)` : ""}`;
       }
       return `[JSON summary: top-level array (${parsed.length} items)${itemKeysTag}]`;
     }
@@ -170,8 +170,8 @@ function summarizeJsonTopLevel(displayPath: string, rawText: string | undefined)
         if (v && typeof v === "object") return `${k} {${Object.keys(v as Record<string, unknown>).length}}`;
         return k;
       };
-      const shown = entries.slice(0, 12).map(fmtEntry).join(", ");
-      const extra = entries.length > 12 ? ` (+${entries.length - 12} more)` : "";
+      const shown = entries.slice(0, 16).map(fmtEntry).join(", ");
+      const extra = entries.length > 16 ? ` (+${entries.length - 16} more)` : "";
       return `[JSON top-level keys (${entries.length}): ${shown}${extra}]`;
     }
   } catch {
@@ -332,7 +332,7 @@ function formatJsonItemLabel(item: unknown): string {
   }
   if (picked.length > 0) return picked.join(", ");
   const keys = Object.keys(rec);
-  return keys.length > 0 ? `{${keys.slice(0, 4).join(", ")}${keys.length > 4 ? ", …" : ""}}` : "{}";
+  return keys.length > 0 ? `{${keys.slice(0, 16).join(", ")}${keys.length > 16 ? ", …" : ""}}` : "{}";
 }
 
 function formatLineSpan(startLine: number, endLine: number): string {
@@ -383,8 +383,8 @@ function renderStructuralJsonOutline(
         }
       } else if (v && typeof v === "object") {
         const subKeys = Object.keys(v as Record<string, unknown>);
-        const previewKeys = subKeys.slice(0, 6).join(", ");
-        const extraSub = subKeys.length > 6 ? `, +${subKeys.length - 6}` : "";
+        const previewKeys = subKeys.slice(0, 16).join(", ");
+        const extraSub = subKeys.length > 16 ? `, +${subKeys.length - 16}` : "";
         out.push(`  ${k} (${loc}object {${subKeys.length}}${previewKeys ? `: ${previewKeys}${extraSub}` : ""})`);
       } else {
         out.push(`  ${k} (${loc}${formatJsonItemLabel(v)})`);

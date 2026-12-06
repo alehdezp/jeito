@@ -876,6 +876,22 @@ class JobDoneBlock extends CachedBlock {
 function renderJobDoneEntry(entry, { expanded } = {}, theme) { return new JobDoneBlock(entry?.data, !!expanded, theme); }
 
 export const __jeitoShellUi = { renderBashCall, renderBashResult, renderJobsCall, renderJobsResult, renderJobDoneEntry, resetUiDensityForTests, currentDensity, cycleDensity, countOutputLines, bashOutputLineCount, jobsOutputLineCount, readLogSlice };
+export function resolvePiSettingsPath(env: NodeJS.ProcessEnv = process.env): string {
+  const envDir = String(env.PI_CODING_AGENT_DIR ?? "").trim();
+  const agentDir = envDir ? resolve(envDir) : join(homedir(), ".pi", "agent");
+  return join(agentDir, "settings.json");
+}
+export function isCodemodeEnabledInSettings(env: NodeJS.ProcessEnv = process.env): boolean {
+  const settingsPath = resolvePiSettingsPath(env);
+  if (!existsSync(settingsPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, "utf8"));
+    const mode = parsed?.codemode?.mode;
+    return mode === "on" || mode === "only";
+  } catch {
+    return false;
+  }
+}
 export default function(pi: any, options?: { sessionsDir?: string }) {
   const session = new ShellSession(pi, requireLeanCtxRuntime());
   const capabilityLedger = new CapabilityLedger();
@@ -884,7 +900,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   const toolCallMeta = new Map<string, { command?: string; cwd?: string; paths?: string[]; inputText?: string; rawInputObj?: Record<string, unknown>; agentName?: string; startedAt: number }>();
   const activeToolsCalls = new Map<string, { request?: string; agentName?: string; innerRecorded: Set<string> }>();
   let activeSessionKey: string | undefined;
-  let activeV8Repl: V8ReplClient | undefined;
+  const activeV8Repls = new Map<string, V8ReplClient>();
   let bashFrameSeq = 0;
   const sessionFreshTags = new Map<string, string>();
   const announcedSavedToolsCwds = new Set<string>();
@@ -907,15 +923,28 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     return undefined;
   };
   const frameStoreFor = (ctx?: any) => getFrameStore(ctx, undefined, undefined, { registeredTools: getRegisteredTools() });
-  const getReplClient = (ctx?: any) => {
-    if (!activeV8Repl) {
+  const getReplClient = (
+    ctx?: any,
+    replOpts?: { cwd?: string; readOnly?: boolean; allowedReadRoots?: string[] },
+  ) => {
+    const rawCwd = replOpts?.cwd ?? ctx?.cwd ?? process.cwd();
+    let resolvedCwd = resolve(rawCwd);
+    try { resolvedCwd = realpathSync(resolvedCwd); } catch {}
+    const readOnly = typeof replOpts?.readOnly === "boolean"
+      ? replOpts.readOnly
+      : isRestrictedReadOnlyContext(ctx, typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined);
+    const key = `${readOnly ? "ro" : "rw"}:${resolvedCwd}`;
+    let client = activeV8Repls.get(key);
+    if (!client) {
       const sharedStore = getSharedCodemodeStore(session, ctx);
-      activeV8Repl = new V8ReplClient({
-        cwd: ctx?.cwd ?? process.cwd(),
+      client = new V8ReplClient({
+        cwd: resolvedCwd,
         sessionDir: sharedStore.dir,
+        ...(readOnly ? { readOnly: true, allowedReadRoots: replOpts?.allowedReadRoots ?? [resolvedCwd] } : {}),
       });
+      activeV8Repls.set(key, client);
     }
-    return activeV8Repl;
+    return client;
   };
   registerUserLibDispatcher(() => getSharedLibStore());
   (globalThis as any)[Symbol.for("pi.jeito.stashRejectedDraft.v1")] = (
@@ -956,7 +985,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       // preserves. Older Pi needs the already-prepared native schema bridge.
       if (typeof native.reachesTools !== "function" && sdk.NATIVE_CODEMODE_SCHEMA_DECORATION_API_VERSION !== 1) throw new Error("This Pi predates native reachesTools support");
       installCodemodeRuntime(sdk);
-      pi.registerTool(adapted);
+      const adaptedTool = isCodemodeEnabledInSettings()
+        ? { ...adapted, defaultActive: true }
+        : adapted;
+      pi.registerTool(adaptedTool);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       pi.on("session_start", (_event: any, ctx: any) => ctx.ui?.notify?.(`Shell could not apply codemode continuation to this runtime: ${reason}. Native codemode remains unchanged.`, "error"));
@@ -1758,8 +1790,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       if (Array.isArray(mutFiles)) {
         for (const f of mutFiles) recordSessionFreshFile(f?.path, f?.hash, mutCwd);
       }
-      if (activeV8Repl && Array.isArray(callMeta?.paths) && callMeta.paths.length > 0) {
-        void activeV8Repl.notifyRepoMutation(callMeta.paths).catch(() => {});
+      if (activeV8Repls.size > 0 && Array.isArray(callMeta?.paths) && callMeta.paths.length > 0) {
+        for (const replClient of activeV8Repls.values()) {
+          void replClient.notifyRepoMutation(callMeta.paths).catch(() => {});
+        }
       }
       try {
         const sharedStore = getSharedCodemodeStore(session, ctx);
@@ -1930,10 +1964,12 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     const nextSid = ctx?.sessionManager?.getSessionId?.();
     if (activeSessionKey && activeSessionKey !== nextSid) {
       try { closeEvidenceStore(activeSessionKey); } catch {}
-      if (activeV8Repl) {
-        const oldRepl = activeV8Repl;
-        activeV8Repl = undefined;
-        void oldRepl.dispose().catch(() => {});
+      if (activeV8Repls.size > 0) {
+        const oldRepls = [...activeV8Repls.values()];
+        activeV8Repls.clear();
+        for (const oldRepl of oldRepls) {
+          void oldRepl.dispose().catch(() => {});
+        }
       }
     }
     activeSessionKey = typeof nextSid === "string" && nextSid.trim() ? nextSid : undefined;
@@ -2190,10 +2226,12 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       try { cleanupSessionLabs(activeSessionKey); } catch {}
       activeSessionKey = undefined;
     }
-    if (activeV8Repl) {
-      const replToClose = activeV8Repl;
-      activeV8Repl = undefined;
-      try { await replToClose.dispose(); } catch {}
+    if (activeV8Repls.size > 0) {
+      const replsToClose = [...activeV8Repls.values()];
+      activeV8Repls.clear();
+      for (const replToClose of replsToClose) {
+        try { await replToClose.dispose(); } catch {}
+      }
     }
     activeToolsCalls.clear();
     await session.dispose(); codemodeRoots.clear(); retainedCodemodeRoots.clear();

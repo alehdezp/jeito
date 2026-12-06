@@ -43,6 +43,8 @@ export interface ExtractedParam {
   name: string;
   optional: boolean;
   typeTokens: string;
+  rest?: boolean;
+  isIdentifier?: boolean;
 }
 
 export interface ExtractedMember {
@@ -103,8 +105,19 @@ function extractTsParams(
     const name = p.name.getText(sf).trim() || `arg${idx}`;
     const optional = Boolean(p.questionToken || p.initializer || p.dotDotDotToken);
     const typeTokens = p.type ? normalizeTriviaTokens(p.type.getText(sf)) : "";
-    return { name, optional, typeTokens };
+    const rest = Boolean(p.dotDotDotToken);
+    const isIdentifier = ts.isIdentifier(p.name);
+    return { name, optional, typeTokens, rest, isIdentifier };
   });
+}
+
+function formatCanonicalTsParam(p: ExtractedParam): string {
+  const prefix = p.rest ? "..." : "";
+  const opt = p.optional && !p.rest ? "?" : "";
+  // Positional identifier param names do not affect call-site contracts;
+  // untyped destructured params (`{ a, b }`) still encode their key shape.
+  const namePart = p.isIdentifier === false && !p.typeTokens ? p.name : "";
+  return `${prefix}${namePart}${opt}:${p.typeTokens}`;
 }
 
 function extractTsTypeMembers(
@@ -114,11 +127,20 @@ function extractTsTypeMembers(
 ): Map<string, ExtractedMember> {
   const map = new Map<string, ExtractedMember>();
   for (const m of members) {
-    if (ts.isPropertySignature(m) || ts.isMethodSignature(m)) {
+    if (ts.isPropertySignature(m)) {
       const mname = m.name ? normalizeTriviaTokens(m.name.getText(sf)) : "";
       if (!mname) continue;
       const optional = Boolean(m.questionToken);
       const sig = normalizeTriviaTokens(m.getText(sf));
+      map.set(mname, { name: mname, optional, signatureTokens: sig });
+    } else if (ts.isMethodSignature(m)) {
+      const mname = m.name ? normalizeTriviaTokens(m.name.getText(sf)) : "";
+      if (!mname) continue;
+      const optional = Boolean(m.questionToken);
+      const typeParams = m.typeParameters?.map(tp => normalizeTriviaTokens(tp.getText(sf))).join(",") ?? "";
+      const ps = extractTsParams(ts, sf, m.parameters);
+      const ret = m.type ? normalizeTriviaTokens(m.type.getText(sf)) : "";
+      const sig = `${mname}${optional ? "?" : ""}<${typeParams}>(${ps.map(formatCanonicalTsParam).join(",")}):${ret}`;
       map.set(mname, { name: mname, optional, signatureTokens: sig });
     } else if (ts.isIndexSignatureDeclaration(m) || ts.isCallSignatureDeclaration(m)) {
       const sig = normalizeTriviaTokens(m.getText(sf));
@@ -143,7 +165,7 @@ function extractTsExportedSignatures(filePath: string, sourceText: string): Map<
       const params = extractTsParams(ts, sf, stmt.parameters);
       const typeParams = stmt.typeParameters?.map(tp => normalizeTriviaTokens(tp.getText(sf))).join(",") ?? "";
       const ret = stmt.type ? normalizeTriviaTokens(stmt.type.getText(sf)) : "";
-      const paramStr = params.map(p => `${p.name}${p.optional ? "?" : ""}:${p.typeTokens}`).join(",");
+      const paramStr = params.map(formatCanonicalTsParam).join(",");
       out.set(name, {
         name,
         kind: "function",
@@ -207,14 +229,14 @@ function extractTsExportedSignatures(filePath: string, sourceText: string): Map<
         if (isPrivate) continue;
         if (ts.isConstructorDeclaration(m)) {
           const ps = extractTsParams(ts, sf, m.parameters);
-          const sig = `constructor(${ps.map(p => `${p.name}${p.optional ? "?" : ""}:${p.typeTokens}`).join(",")})`;
+          const sig = `constructor(${ps.map(formatCanonicalTsParam).join(",")})`;
           members.set("constructor", { name: "constructor", optional: false, signatureTokens: sig });
         } else if (ts.isMethodDeclaration(m) && m.name) {
           const mname = normalizeTriviaTokens(m.name.getText(sf));
           if (mname.startsWith("#")) continue;
           const ps = extractTsParams(ts, sf, m.parameters);
           const ret = m.type ? normalizeTriviaTokens(m.type.getText(sf)) : "";
-          const sig = `${mname}(${ps.map(p => `${p.name}${p.optional ? "?" : ""}:${p.typeTokens}`).join(",")}):${ret}`;
+          const sig = `${mname}(${ps.map(formatCanonicalTsParam).join(",")}):${ret}`;
           members.set(mname, { name: mname, optional: Boolean(m.questionToken), signatureTokens: sig });
         } else if (ts.isPropertyDeclaration(m) && m.name) {
           const mname = normalizeTriviaTokens(m.name.getText(sf));
@@ -242,7 +264,7 @@ function extractTsExportedSignatures(filePath: string, sourceText: string): Map<
         if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
           const params = extractTsParams(ts, sf, init.parameters);
           const ret = init.type ? normalizeTriviaTokens(init.type.getText(sf)) : "";
-          const paramStr = params.map(p => `${p.name}${p.optional ? "?" : ""}:${p.typeTokens}`).join(",");
+          const paramStr = params.map(formatCanonicalTsParam).join(",");
           out.set(name, {
             name,
             kind: "function",
@@ -265,6 +287,31 @@ function extractTsExportedSignatures(filePath: string, sourceText: string): Map<
   return out;
 }
 
+function stripPositionalParamNames(sigText: string, lang: "rs" | "go"): string {
+  const openIdx = sigText.indexOf("(");
+  const closeIdx = sigText.indexOf(")", openIdx + 1);
+  if (openIdx < 0 || closeIdx < 0) return sigText;
+  const inner = sigText.slice(openIdx + 1, closeIdx).trim();
+  if (!inner) return sigText;
+  const parts = inner.split(",").map(raw => {
+    const p = raw.trim();
+    if (!p) return "";
+    if (lang === "rs") {
+      if (/^(?:&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?)?self\b/.test(p)) return p;
+      const colon = p.indexOf(":");
+      if (colon > 0 && /^(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*$/.test(p.slice(0, colon).trim())) {
+        return `:${p.slice(colon + 1).trim()}`;
+      }
+      return p;
+    }
+    // Go: `name type` or `name ...type` -> keep type only (preserves `...` rest marker)
+    const goMatch = /^[A-Za-z_][A-Za-z0-9_]*\s+(\.\.\.)?(.+)$/.exec(p);
+    if (goMatch) return `${goMatch[1] ?? ""}${goMatch[2]!.trim()}`;
+    return p;
+  });
+  return `${sigText.slice(0, openIdx + 1)}${parts.join(",")}${sigText.slice(closeIdx)}`;
+}
+
 function extractNonTsExportedSignatures(filePath: string, sourceText: string): Map<string, ExportedDeclSignature> {
   const out = new Map<string, ExportedDeclSignature>();
   const ext = extname(filePath).toLowerCase();
@@ -276,7 +323,10 @@ function extractNonTsExportedSignatures(filePath: string, sourceText: string): M
       if (m) {
         const kindRaw = m[1]!;
         const name = m[2]!;
-        const rest = normalizeTriviaTokens((m[3] ?? "").split("{")[0] ?? "");
+        let rest = normalizeTriviaTokens((m[3] ?? "").split("{")[0] ?? "");
+        if (kindRaw === "fn") {
+          rest = stripPositionalParamNames(rest, "rs");
+        }
         const kind = kindRaw === "fn" ? "function" : kindRaw === "enum" ? "enum" : kindRaw === "type" ? "type" : "struct";
         out.set(name, { name, kind, headerTokens: `${kindRaw} ${name}${rest}` });
       }
@@ -284,7 +334,8 @@ function extractNonTsExportedSignatures(filePath: string, sourceText: string): M
       const mf = /^func\s+(?:\(([^)]+)\)\s+)?([A-Z][A-Za-z0-9_]*)\s*(\([^)]*\)[^{]*)/.exec(line);
       if (mf) {
         const name = mf[1] ? `${normalizeTriviaTokens(mf[1])}.${mf[2]!}` : mf[2]!;
-        out.set(name, { name, kind: "function", headerTokens: `func ${name}${normalizeTriviaTokens(mf[3] ?? "")}` });
+        const sigRest = stripPositionalParamNames(normalizeTriviaTokens(mf[3] ?? ""), "go");
+        out.set(name, { name, kind: "function", headerTokens: `func ${name}${sigRest}` });
       } else {
         const mt = /^type\s+([A-Z][A-Za-z0-9_]*)\s+(struct|interface)\b/.exec(line);
         if (mt) {
@@ -351,6 +402,8 @@ export function diffExportedSignatures(
           const bp = bDecl.params[i]!;
           const ap = aDecl.params[i]!;
           if (bp.typeTokens !== ap.typeTokens) { prefixCompatible = false; break; }
+          if (Boolean(bp.rest) !== Boolean(ap.rest)) { prefixCompatible = false; break; }
+          if (bp.isIdentifier === false && !bp.typeTokens && bp.name !== ap.name) { prefixCompatible = false; break; }
           if (bp.optional && !ap.optional) { prefixCompatible = false; break; }
         }
       }
@@ -451,6 +504,7 @@ export async function computeSignatureCascade(params: {
   beforeText: string;
   afterText: string;
   warmLspErrors?: readonly WarmLspConsumerError[];
+  batchEditedPaths?: ReadonlySet<string>;
   signal?: AbortSignal;
   deadlineMs?: number;
   sessionId?: string;
@@ -495,6 +549,7 @@ export async function computeSignatureCascade(params: {
   const merged = new Map<string, MergedBreak>();
   const addBreak = (entry: MergedBreak) => {
     if (entry.canonicalPath === params.canonicalPath) return;
+    if (params.batchEditedPaths?.has(entry.canonicalPath)) return;
     const key = `${entry.canonicalPath}:${entry.line}`;
     const existing = merged.get(key);
     if (!existing) {

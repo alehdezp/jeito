@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { diffArrays } from "diff";
@@ -586,6 +586,9 @@ export async function applyPatch(params: {
           fileOutcomes.push({ path: entry.item.display, status: "failed", operation: entry.item.operation, changes: entry.item.outcomes, message: error instanceof Error ? error.message : String(error), item: entry.item });
         } finally {
           await cleanupStaged([entry]);
+          if (entry.item.operation === "delete" && entry.item.effect === "landed") {
+            await pruneEmptyParentDirs(dirname(entry.item.canonicalPath), params.cwd).catch(() => {});
+          }
         }
       }
     });
@@ -706,6 +709,17 @@ export async function applyPatch(params: {
   if (previews.length > 0 && !params.signal?.aborted) {
     const customImpactFn = params.computeImpactHint;
     let consumedWarmLspErrors = false;
+    const batchEditedPaths = new Set<string>();
+    for (const preview of previews) {
+      batchEditedPaths.add(canonicalMutationPath(preview.item.destinationPath ?? preview.item.absolutePath));
+    }
+    for (const outcome of fileOutcomes) {
+      if (outcome.status !== "landed" || !outcome.item) continue;
+      batchEditedPaths.add(canonicalMutationPath(outcome.item.canonicalPath));
+      if (outcome.item.destinationPath) {
+        batchEditedPaths.add(canonicalMutationPath(outcome.item.destinationPath));
+      }
+    }
     await Promise.all(previews.map(async preview => {
       const item = preview.item;
       if (item.operation !== "edit") return;
@@ -724,7 +738,7 @@ export async function applyPatch(params: {
           hint = await customImpactFn(params.cwd, targetPath, item.display, params.signal, { exportedChanged }).catch(() => undefined);
         } else {
           const relevantWarmErrors = !consumedWarmLspErrors
-            ? warmLspConsumerErrors.filter(e => e.canonicalPath !== targetCanon)
+            ? warmLspConsumerErrors.filter(e => e.canonicalPath !== targetCanon && !batchEditedPaths.has(e.canonicalPath))
             : [];
           if (relevantWarmErrors.length > 0) consumedWarmLspErrors = true;
           const cascade = await computeSignatureCascade({
@@ -735,6 +749,7 @@ export async function applyPatch(params: {
             beforeText: item.beforeNormalized,
             afterText,
             warmLspErrors: relevantWarmErrors,
+            batchEditedPaths,
             signal: params.signal,
             sessionId: params.sessionId,
           }).catch(() => undefined);
@@ -2055,6 +2070,23 @@ async function stagePrepared(prepared: PreparedSection[]): Promise<StagedSection
     await cleanupStaged(staged);
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Edit rejected: staging_failed; this file did not land; earlier files may have landed.\n${message}`);
+  }
+}
+
+async function pruneEmptyParentDirs(startDir: string, cwdRoot: string): Promise<void> {
+  const rootCanon = canonicalMutationPath(resolve(cwdRoot));
+  const rootPrefix = rootCanon.endsWith(sep) ? rootCanon : `${rootCanon}${sep}`;
+  let cur = canonicalMutationPath(resolve(startDir));
+  while (cur !== rootCanon && cur.startsWith(rootPrefix)) {
+    if (basename(cur) === ".git") break;
+    try {
+      await rmdir(cur);
+    } catch {
+      break;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
   }
 }
 

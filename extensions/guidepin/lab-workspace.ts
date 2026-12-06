@@ -193,6 +193,7 @@ export interface LabSyncResult {
   deletedFiles: string[];
   conflicts: string[];
   conflictDetails?: LabConflictDetail[];
+  syntaxErrors?: Array<{ path: string; text: string }>;
   error?: string;
 }
 
@@ -2084,12 +2085,32 @@ export async function promoteLabAsync(opts: PromoteLabOptions = {}): Promise<Lab
   return commitPromotePlan(planned, opts);
 }
 
-export function syncLab(opts: {
+export interface SyncLabOptions {
   baseCwd?: string;
   sessionId?: unknown;
   branch?: string;
   paths?: readonly string[];
-} = {}): LabSyncResult {
+  validateSyntax?: LabSyntaxValidatorAsync;
+}
+
+type PlannedSyncOp =
+  | { kind: "create"; rel: string; labAbs: string; buf: Buffer; mode: number; sha256: string }
+  | { kind: "fast_forward"; rel: string; labAbs: string; buf: Buffer; mode: number; sha256: string }
+  | { kind: "merge"; rel: string; labAbs: string; buf: Buffer; labBeforeText: string; mode: number; realBuf: Buffer; realSha: string }
+  | { kind: "delete"; rel: string; labAbs: string }
+  | { kind: "baseline_set"; rel: string; buf: Buffer; sha256: string }
+  | { kind: "baseline_delete"; rel: string };
+
+interface SyncPlan {
+  lab: LabInstance;
+  branch: string;
+  baseline: Map<string, LabBaselineEntry>;
+  ops: PlannedSyncOp[];
+  conflicts: string[];
+  conflictDetails: LabConflictDetail[];
+}
+
+function planSyncLab(opts: SyncLabOptions = {}): SyncPlan | LabSyncResult {
   const sid = resolveLabSessionId(opts.sessionId);
   const allLabs = findAllActiveLabsForSession(opts.baseCwd, sid);
   const lab = findActiveLabForSession(opts.baseCwd, sid, opts.branch);
@@ -2123,11 +2144,7 @@ export function syncLab(opts: {
   const baseline = lab.baseline instanceof Map ? lab.baseline : new Map<string, LabBaselineEntry>();
 
   const allPaths = new Set<string>([...baseline.keys(), ...labFiles.keys(), ...baseFiles.keys()]);
-  const syncedFiles: string[] = [];
-  const fastForwardedFiles: string[] = [];
-  const mergedFiles: string[] = [];
-  const createdFiles: string[] = [];
-  const deletedFiles: string[] = [];
+  const ops: PlannedSyncOp[] = [];
   const conflicts: string[] = [];
   const conflictDetails: LabConflictDetail[] = [];
 
@@ -2143,23 +2160,15 @@ export function syncLab(opts: {
       if (!labEntry && realEntry) {
         const buf = readFileSync(realAbs);
         const mode = statSync(realAbs).mode & 0o777;
-        mkdirSync(dirname(labAbs), { recursive: true });
-        const tmpLab = `${labAbs}.__lab_sync_${randomBytes(4).toString("hex")}`;
-        writeFileSync(tmpLab, buf, { mode: mode || 0o644 });
-        renameSync(tmpLab, labAbs);
         const sha256 = createHash("sha256").update(buf).digest("hex");
-        baseline.set(rel, { sha256, size: buf.length });
-        if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, sha256, buf);
-        createdFiles.push(rel);
-        syncedFiles.push(rel);
+        ops.push({ kind: "create", rel, labAbs, buf, mode: mode || 0o644, sha256 });
       } else if (labEntry && realEntry && filesDiffer(labEntry, realEntry)) {
         conflicts.push(rel);
         conflictDetails.push({ path: rel, reason: "created independently in both real workspace and @lab" });
       } else if (labEntry && realEntry) {
         const buf = readFileSync(realAbs);
         const sha256 = createHash("sha256").update(buf).digest("hex");
-        baseline.set(rel, { sha256, size: buf.length });
-        if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, sha256, buf);
+        ops.push({ kind: "baseline_set", rel, buf, sha256 });
       }
       continue;
     }
@@ -2173,12 +2182,9 @@ export function syncLab(opts: {
 
     if (!realEntry) {
       if (!labEntry) {
-        baseline.delete(rel);
+        ops.push({ kind: "baseline_delete", rel });
       } else if (labMatchesB0) {
-        try { unlinkSync(labAbs); } catch {}
-        baseline.delete(rel);
-        deletedFiles.push(rel);
-        syncedFiles.push(rel);
+        ops.push({ kind: "delete", rel, labAbs });
       } else {
         conflicts.push(rel);
         conflictDetails.push({ path: rel, reason: "deleted in real workspace while modified in @lab" });
@@ -2195,14 +2201,8 @@ export function syncLab(opts: {
     if (labMatchesB0) {
       const realBuf = readFileSync(realAbs);
       const mode = statSync(realAbs).mode & 0o777;
-      const tmpLab = `${labAbs}.__lab_sync_${randomBytes(4).toString("hex")}`;
-      writeFileSync(tmpLab, realBuf, { mode: mode || 0o644 });
-      renameSync(tmpLab, labAbs);
       const sha256 = createHash("sha256").update(realBuf).digest("hex");
-      baseline.set(rel, { sha256, size: realBuf.length });
-      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, sha256, realBuf);
-      fastForwardedFiles.push(rel);
-      syncedFiles.push(rel);
+      ops.push({ kind: "fast_forward", rel, labAbs, buf: realBuf, mode: mode || 0o644, sha256 });
       continue;
     }
 
@@ -2210,8 +2210,7 @@ export function syncLab(opts: {
     const labBuf = readFileSync(labAbs);
     if (realBuf.equals(labBuf)) {
       const sha256 = createHash("sha256").update(realBuf).digest("hex");
-      baseline.set(rel, { sha256, size: realBuf.length });
-      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, sha256, realBuf);
+      ops.push({ kind: "baseline_set", rel, buf: realBuf, sha256 });
       continue;
     }
 
@@ -2225,14 +2224,17 @@ export function syncLab(opts: {
     const mergeRes = runThreeWayMergeFile(labAbs, baseBlobAbs, realAbs, `lab:${branch}`, "base", "real", true);
     if (mergeRes.kind === "clean") {
       const mode = statSync(labAbs).mode & 0o777;
-      const tmpLab = `${labAbs}.__lab_sync_${randomBytes(4).toString("hex")}`;
-      writeFileSync(tmpLab, mergeRes.mergedBuf, { mode: mode || 0o644 });
-      renameSync(tmpLab, labAbs);
       const realSha = createHash("sha256").update(realBuf).digest("hex");
-      baseline.set(rel, { sha256: realSha, size: realBuf.length });
-      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, realSha, realBuf);
-      mergedFiles.push(rel);
-      syncedFiles.push(rel);
+      ops.push({
+        kind: "merge",
+        rel,
+        labAbs,
+        buf: mergeRes.mergedBuf,
+        labBeforeText: isBinaryBuffer(labBuf) ? "" : labBuf.toString("utf8"),
+        mode: mode || 0o644,
+        realBuf,
+        realSha,
+      });
     } else if (mergeRes.kind === "conflict") {
       conflicts.push(rel);
       conflictDetails.push({
@@ -2243,6 +2245,56 @@ export function syncLab(opts: {
     } else {
       conflicts.push(rel);
       conflictDetails.push({ path: rel, reason: mergeRes.reason });
+    }
+  }
+
+  return { lab, branch, baseline, ops, conflicts, conflictDetails };
+}
+
+function commitSyncPlan(plan: SyncPlan): LabSyncResult {
+  const { lab, branch, baseline, ops, conflicts, conflictDetails } = plan;
+  const syncedFiles: string[] = [];
+  const fastForwardedFiles: string[] = [];
+  const mergedFiles: string[] = [];
+  const createdFiles: string[] = [];
+  const deletedFiles: string[] = [];
+
+  for (const op of ops) {
+    if (op.kind === "create") {
+      mkdirSync(dirname(op.labAbs), { recursive: true });
+      const tmpLab = `${op.labAbs}.__lab_sync_${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpLab, op.buf, { mode: op.mode });
+      renameSync(tmpLab, op.labAbs);
+      baseline.set(op.rel, { sha256: op.sha256, size: op.buf.length });
+      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, op.sha256, op.buf);
+      createdFiles.push(op.rel);
+      syncedFiles.push(op.rel);
+    } else if (op.kind === "fast_forward") {
+      const tmpLab = `${op.labAbs}.__lab_sync_${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpLab, op.buf, { mode: op.mode });
+      renameSync(tmpLab, op.labAbs);
+      baseline.set(op.rel, { sha256: op.sha256, size: op.buf.length });
+      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, op.sha256, op.buf);
+      fastForwardedFiles.push(op.rel);
+      syncedFiles.push(op.rel);
+    } else if (op.kind === "merge") {
+      const tmpLab = `${op.labAbs}.__lab_sync_${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpLab, op.buf, { mode: op.mode });
+      renameSync(tmpLab, op.labAbs);
+      baseline.set(op.rel, { sha256: op.realSha, size: op.realBuf.length });
+      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, op.realSha, op.realBuf);
+      mergedFiles.push(op.rel);
+      syncedFiles.push(op.rel);
+    } else if (op.kind === "delete") {
+      try { unlinkSync(op.labAbs); } catch {}
+      baseline.delete(op.rel);
+      deletedFiles.push(op.rel);
+      syncedFiles.push(op.rel);
+    } else if (op.kind === "baseline_set") {
+      baseline.set(op.rel, { sha256: op.sha256, size: op.buf.length });
+      if (lab.baseBlobsDir) saveBaseBlobBytes(lab.baseBlobsDir, op.sha256, op.buf);
+    } else if (op.kind === "baseline_delete") {
+      baseline.delete(op.rel);
     }
   }
 
@@ -2269,6 +2321,63 @@ export function syncLab(opts: {
       ? { error: `lab.sync left ${conflicts.length} conflicted file(s) untouched in @lab:${branch} (${conflicts.join(", ")}).` }
       : {}),
   };
+}
+
+export function syncLab(opts: SyncLabOptions = {}): LabSyncResult {
+  const planned = planSyncLab(opts);
+  if (!("ops" in planned)) return planned;
+  return commitSyncPlan(planned);
+}
+
+export async function syncLabAsync(opts: SyncLabOptions = {}): Promise<LabSyncResult> {
+  const planned = planSyncLab(opts);
+  if (!("ops" in planned)) return planned;
+
+  const bridge = (globalThis as Record<PropertyKey, any>)[SNAPSHOT_AUTHORITY_BRIDGE_KEY];
+  const validator: LabSyntaxValidatorAsync | undefined = opts.validateSyntax
+    ?? (typeof bridge?.validateLandedSyntax === "function" ? bridge.validateLandedSyntax : undefined);
+
+  if (validator) {
+    const syntaxErrors: Array<{ path: string; text: string }> = [];
+    for (const op of planned.ops) {
+      if (op.kind !== "merge" || isBinaryBuffer(op.buf)) continue;
+      try {
+        const note = await validator({
+          path: op.labAbs,
+          before: op.labBeforeText,
+          after: op.buf.toString("utf8"),
+          mode: "gate",
+        });
+        if (note && note.status === "worsened") {
+          syntaxErrors.push({ path: op.rel, text: note.text });
+        }
+      } catch {}
+    }
+    if (syntaxErrors.length > 0) {
+      const allConflicts = [...new Set([...planned.conflicts, ...syntaxErrors.map((e) => e.path)])].sort();
+      const allDetails: LabConflictDetail[] = [
+        ...planned.conflictDetails,
+        ...syntaxErrors.map((e) => ({ path: e.path, reason: `syntax gate failed: ${e.text}` })),
+      ];
+      return {
+        ok: false,
+        active: true,
+        branch: planned.branch,
+        labRoot: planned.lab.labRoot,
+        syncedFiles: [],
+        fastForwardedFiles: [],
+        mergedFiles: [],
+        createdFiles: [],
+        deletedFiles: [],
+        conflicts: allConflicts,
+        conflictDetails: allDetails,
+        syntaxErrors,
+        error: `Refused 3-way merged sync: Tree-sitter syntax gate failed on ${syntaxErrors.map((e) => `${e.path} (${e.text})`).join("; ")}. @lab:${planned.branch} left untouched.`,
+      };
+    }
+  }
+
+  return commitSyncPlan(planned);
 }
 
 function unregisterLab(inst: LabInstance): void {
