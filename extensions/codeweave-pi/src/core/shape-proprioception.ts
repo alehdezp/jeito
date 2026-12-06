@@ -757,7 +757,9 @@ const GENERIC_METHOD_TOKENS = new Set([
 ]);
 
 export function buildCliEntrypointReassurance(displayPath: string, lang: FileShapeMetrics["language"]): string {
-  const base = basename(displayPath);
+  const normalized = displayPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!normalized || normalized.includes("/")) return "";
+  const base = basename(normalized);
   const ext = extname(base);
   const stem = basename(base, ext) || "pkg";
   if (lang === "python") {
@@ -767,6 +769,36 @@ export function buildCliEntrypointReassurance(displayPath: string, lang: FileSha
     return `Keeping ${base} as a thin entrypoint importing sibling modules (${stem}/*${ext}) preserves CLI and caller imports 100%`;
   }
   return `Keeping ${base} as a thin coordinator importing sibling modules preserves callers 100%`;
+}
+
+/**
+ * Drop nested functions strictly contained inside a higher-or-equal-CC outer function
+ * in the same file so top-CC tables spotlight distinct hotspots instead of inner closures.
+ */
+export function dedupeNestedFunctions<T extends { startLine: number; endLine: number; cc: number; lines: number }>(
+  fns: readonly T[],
+): T[] {
+  const ordered = [...fns].sort(
+    (a, b) => b.cc - a.cc || b.lines - a.lines || a.startLine - b.startLine,
+  );
+  const kept: T[] = [];
+  for (const cand of ordered) {
+    const contained = kept.some(
+      outer => cand.startLine >= outer.startLine && cand.endLine <= outer.endLine,
+    );
+    if (!contained) kept.push(cand);
+  }
+  return kept;
+}
+
+function normalizeDomainToken(tok: string): string {
+  if (tok === "attrs" || tok === "attributes" || tok === "attribute") return "attr";
+  if (tok.length > 4 && tok.endsWith("ies")) return `${tok.slice(0, -3)}y`;
+  if (tok.length > 4 && tok.endsWith("es") && /(?:sh|ch|x|z|s)es$/.test(tok)) return tok.slice(0, -2);
+  if (tok.length > 4 && tok.endsWith("s") && !tok.endsWith("ss") && !tok.endsWith("us") && !tok.endsWith("is")) {
+    return tok.slice(0, -1);
+  }
+  return tok;
 }
 
 function tokenizeIdentifier(name: string): string[] {
@@ -1017,6 +1049,117 @@ function detectClassMethodSplitSeam(
       }
     }
 
+    // Step 3: When mutual helper calls exceed 0.2n, cluster by method verb/noun prefix + non-ubiquitous fields
+    if (!groupsIdx) {
+      const methodDomainTokens: Set<string>[] = [];
+      const methodLeadToken: (string | undefined)[] = [];
+      const keyMembers = new Map<string, number[]>();
+      for (let i = 0; i < n; i++) {
+        const rawToks = tokenizeIdentifier(clusterable[i]!.name);
+        const domainSet = new Set<string>();
+        let lead: string | undefined;
+        for (const t of rawToks) {
+          if (t.length < 3 || GENERIC_METHOD_TOKENS.has(t)) continue;
+          const norm = normalizeDomainToken(t);
+          if (!lead) lead = norm;
+          domainSet.add(norm);
+        }
+        methodLeadToken.push(lead);
+        methodDomainTokens.push(domainSet);
+        const keysForMethod = new Set<string>();
+        for (const tok of domainSet) keysForMethod.add(`tok:${tok}`);
+        for (const attr of attrsByMethod[i]!) {
+          if (cohesiveAttrs.has(attr)) keysForMethod.add(`attr:${attr}`);
+        }
+        for (const key of keysForMethod) {
+          let arr = keyMembers.get(key);
+          if (!arr) { arr = []; keyMembers.set(key, arr); }
+          arr.push(i);
+        }
+      }
+
+      const maxKeyDf = Math.max(2, Math.floor(n * 0.6));
+      const candidateKeys = [...keyMembers.entries()]
+        .filter(([, members]) => members.length >= 2 && members.length <= maxKeyDf);
+
+      const pairSim = (i: number, j: number): number => {
+        let score = 0;
+        if (methodLeadToken[i] && methodLeadToken[i] === methodLeadToken[j]) score += 2.5;
+        let sharedToks = 0;
+        for (const tok of methodDomainTokens[i]!) {
+          if (methodDomainTokens[j]!.has(tok)) sharedToks++;
+        }
+        score += Math.min(3, sharedToks * 1.5);
+        for (const attr of attrsByMethod[i]!) {
+          if (cohesiveAttrs.has(attr) && attrsByMethod[j]!.has(attr)) {
+            score += 2.5;
+            break;
+          }
+        }
+        if (adj[i]!.has(j)) score += 0.5;
+        return score;
+      };
+
+      const assigned = new Array<boolean>(n).fill(false);
+      const selectedClusters: number[][] = [];
+      for (let round = 0; round < 3; round++) {
+        let bestKey: { members: number[]; weight: number } | undefined;
+        for (const [key, members] of candidateKeys) {
+          const free = members.filter(idx => !assigned[idx]);
+          if (free.length < 2) continue;
+          const freeLines = free.reduce((acc, idx) => acc + clusterable[idx]!.lines, 0);
+          const attrBonus = key.startsWith("attr:") ? 1.15 : 1.0;
+          const weight = freeLines * attrBonus + free.length * 12;
+          if (!bestKey || weight > bestKey.weight) {
+            bestKey = { members: free, weight };
+          }
+        }
+        if (!bestKey) break;
+        for (const idx of bestKey.members) assigned[idx] = true;
+        selectedClusters.push([...bestKey.members]);
+      }
+
+      if (selectedClusters.length >= 2) {
+        // Fold remaining unassigned methods into their highest-affinity cluster when affinity > 0
+        for (let i = 0; i < n; i++) {
+          if (assigned[i]) continue;
+          let bestCluster = -1;
+          let bestAvg = 0;
+          for (let c = 0; c < selectedClusters.length; c++) {
+            const members = selectedClusters[c]!;
+            let sum = 0;
+            for (const m of members) sum += pairSim(i, m);
+            const avg = sum / members.length;
+            if (avg > bestAvg) {
+              bestAvg = avg;
+              bestCluster = c;
+            }
+          }
+          if (bestCluster >= 0 && bestAvg > 0) {
+            selectedClusters[bestCluster]!.push(i);
+            assigned[i] = true;
+          }
+        }
+
+        const clusterOf = new Map<number, number>();
+        for (let c = 0; c < selectedClusters.length; c++) {
+          for (const idx of selectedClusters[c]!) clusterOf.set(idx, c);
+        }
+        let crossEdges = 0;
+        for (let u = 0; u < n; u++) {
+          const cu = clusterOf.get(u);
+          if (cu === undefined) continue;
+          for (const v of adj[u]!) {
+            if (v <= u) continue;
+            const cv = clusterOf.get(v);
+            if (cv !== undefined && cv !== cu) crossEdges++;
+          }
+        }
+        groupsIdx = selectedClusters;
+        bestCut = crossEdges;
+      }
+    }
+
     if (!groupsIdx || groupsIdx.length < 2) continue;
 
     const usedLabels = new Set<string>();
@@ -1142,8 +1285,8 @@ export function checkShapeProprioceptionNote(params: {
   if (!SUPPORTED_SHAPE_EXTS.has(ext) || isTestLikePath(filePath)) return undefined;
 
   const afterLines = afterText.split(/\r?\n/).length;
-  // On `write`, only inspect files > 300 lines (or full overwrites of existing files > 300 lines)
-  if (mode === "write" && afterLines <= 300) return undefined;
+  // Skip trivially tiny files on `write` that cannot hold a CC >= 14 function
+  if (mode === "write" && afterLines < 14) return undefined;
 
   const after = analyzeFileShape(filePath, afterText, display);
   const before = beforeText ? analyzeFileShape(filePath, beforeText, display) : undefined;
@@ -1162,17 +1305,22 @@ export function checkShapeProprioceptionNote(params: {
   }
 
   const findings: string[] = [];
+  const BRANCH_HINT_MIN_CC = 14;
+  const dedupedAfterFns = dedupeNestedFunctions(after.functions);
+  const branchHintFns: FunctionMetric[] = [];
 
   // 1. Per-function growth & branching
   if (mode === "edit" && before) {
     const beforeByName = new Map<string, FunctionMetric>();
     for (const f of before.functions) {
-      const prev = beforeByName.get(f.name);
-      if (!prev || f.lines > prev.lines) beforeByName.set(f.name, f);
+      const key = f.parentClass ? `${f.parentClass}.${f.name}` : f.name;
+      const prev = beforeByName.get(key);
+      if (!prev || f.lines > prev.lines) beforeByName.set(key, f);
     }
     const hotGrown: string[] = [];
     for (const fn of after.functions) {
-      const prev = beforeByName.get(fn.name);
+      const key = fn.parentClass ? `${fn.parentClass}.${fn.name}` : fn.name;
+      const prev = beforeByName.get(key);
       const dLines = fn.lines - (prev?.lines ?? 0);
       const dCC = fn.cc - (prev?.cc ?? 1);
       const isHot = fn.lines >= 80 || fn.cc >= 16;
@@ -1182,13 +1330,31 @@ export function checkShapeProprioceptionNote(params: {
         hotGrown.push(`${fn.name} (${prevTag}${fn.lines}L, CC=${fn.cc}, depth=${fn.maxNesting})`);
       }
     }
+    for (const fn of dedupedAfterFns) {
+      if (fn.cc < BRANCH_HINT_MIN_CC) continue;
+      const key = fn.parentClass ? `${fn.parentClass}.${fn.name}` : fn.name;
+      const prev = beforeByName.get(key);
+      if (!prev || fn.cc > prev.cc) {
+        branchHintFns.push(fn);
+      }
+    }
     if (hotGrown.length > 0) {
       findings.push(`hot fn grew: ${hotGrown.slice(0, 2).join("; ")}`);
+    } else if (branchHintFns.length > 0) {
+      const top = branchHintFns[0]!;
+      const label = top.parentClass ? `${top.parentClass}.${top.name}` : top.name;
+      findings.push(`high-CC fn: ${label} (${top.lines}L, CC=${top.cc}, depth=${top.maxNesting})`);
     }
-  } else if (mode === "write" && afterLines > 300) {
-    const hotFns = after.functions
-      .filter(f => f.lines >= 80 || f.cc >= 16)
-      .sort((a, b) => b.cc - a.cc || b.lines - a.lines);
+  } else if (mode === "write") {
+    for (const fn of dedupedAfterFns) {
+      if (fn.cc >= BRANCH_HINT_MIN_CC) branchHintFns.push(fn);
+    }
+    if (afterLines <= 300 && branchHintFns.length === 0) return undefined;
+    const hotFns = afterLines > 300
+      ? after.functions
+          .filter(f => f.lines >= 80 || f.cc >= 16)
+          .sort((a, b) => b.cc - a.cc || b.lines - a.lines)
+      : branchHintFns;
     if (hotFns.length > 0) {
       const top = hotFns[0]!;
       findings.push(`hot fn: ${top.name} (${top.lines}L, CC=${top.cc}, depth=${top.maxNesting})`);
@@ -1198,7 +1364,7 @@ export function checkShapeProprioceptionNote(params: {
   // 2. Normalized block clones (`>=3` duplicated >=8-line blocks)
   const beforeCloneCount = before?.totalCloneSpans ?? 0;
   const cloneGrew = after.totalCloneSpans > beforeCloneCount;
-  if (after.clones.length > 0 && (mode === "write" || cloneGrew || addedLines > 15)) {
+  if (after.clones.length > 0 && ((mode === "write" && afterLines > 300) || cloneGrew || addedLines > 15)) {
     const c = after.clones[0]!;
     const spansText = c.spans.slice(0, 4).map(s => `L${s.startLine}..L${s.endLine}`).join(", ");
     const more = c.spans.length > 4 ? ` (+${c.spans.length - 4})` : "";
@@ -1207,7 +1373,7 @@ export function checkShapeProprioceptionNote(params: {
 
   // 3. Giant-class method-group seam (`>=300L` classes clustered by self.<method> + self.<attr>)
   const allowClassSeam = Boolean(after.classSplitSeam) && (
-    mode === "write"
+    (mode === "write" && afterLines > 300)
     || findings.length > 0
     || addedLines > 15
   );
@@ -1217,10 +1383,11 @@ export function checkShapeProprioceptionNote(params: {
     const groupSummary = cs.groups
       .map(g => `${g.label} (${g.methods.length}m, ${g.lines}L: [${g.methods.slice(0, 4).join(", ")}${g.methods.length > 4 ? `, +${g.methods.length - 4}` : ""}])`)
       .join(" vs ");
+    const cliSuffix = cs.cliReassurance ? ` — ${cs.cliReassurance}` : "";
     findings.push(
-      `class ${cs.className} (${cs.classLines}L, ${cs.methodCount} methods) split seams (${cs.crossEdges} cross-edge${cs.crossEdges === 1 ? "" : "s"}): ${groupSummary} — ${cs.cliReassurance}`,
+      `class ${cs.className} (${cs.classLines}L, ${cs.methodCount} methods) split seams (${cs.crossEdges} cross-edge${cs.crossEdges === 1 ? "" : "s"}): ${groupSummary}${cliSuffix}`,
     );
-    emittedCliReassurance = true;
+    if (cs.cliReassurance) emittedCliReassurance = true;
   }
 
   // 4. Natural top-level module split-seam (`>=350L` files with `>=2` low-coupling clusters, `<=2` cross-edges)
@@ -1233,16 +1400,24 @@ export function checkShapeProprioceptionNote(params: {
     const s = after.splitSeam;
     const fmtCluster = (names: string[]) =>
       names.length > 5 ? `[${names.slice(0, 5).join(", ")}, +${names.length - 5}]` : `[${names.join(", ")}]`;
-    const cliNote = !emittedCliReassurance && after.language === "python"
-      ? ` — ${buildCliEntrypointReassurance(display, after.language)}`
+    const cliReassurance = !emittedCliReassurance && after.language === "python"
+      ? buildCliEntrypointReassurance(display, after.language)
       : "";
+    const cliNote = cliReassurance ? ` — ${cliReassurance}` : "";
     findings.push(
       `split seam (${s.crossEdges} cross-edge${s.crossEdges === 1 ? "" : "s"}): cluster A: ${fmtCluster(s.clusterA)} · cluster B: ${fmtCluster(s.clusterB)} -> ${s.extractCommand}${cliNote}`,
     );
   }
 
   if (findings.length === 0) return undefined;
-  return `[shape] ${display} (${afterLines}L): ${findings.join(" | ")}`;
+  const line1 = `[shape] ${display} (${afterLines}L): ${findings.join(" | ")}`;
+  if (branchHintFns.length === 0) return line1;
+  const hintTargets = branchHintFns
+    .slice(0, 3)
+    .map(f => `${f.parentClass ? `${f.parentClass}.` : ""}${f.name} [${f.lines}L, CC=${f.cc}]`)
+    .join(", ");
+  const line2 = `[shape] dispatch hint (${hintTargets}): replace long if/elif or switch chains (CC>10) with a dispatch dict (\`HANDLERS[kind]\`) or \`visit_<Kind>\` handlers (<=45L, CC<=10 each).`;
+  return `${line1}\n${line2}`;
 }
 
 export interface ShapeHealthDiffOptions {

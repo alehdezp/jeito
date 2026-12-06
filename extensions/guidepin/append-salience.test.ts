@@ -11,6 +11,8 @@ import {
   ARCH_BUDGET_MARKER,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
+  GREENFIELD_ARCH_ENTRY_TYPE,
+  GREENFIELD_ARCH_MARKER,
   INPUT_REMINDER,
   INVERT_ENTRY_TYPE,
   MAX_REMINDER_TOKENS,
@@ -22,6 +24,7 @@ import {
   TWO_STRIKE_INVERT_REMINDER,
   activeEntryStart,
   buildArchitectureBudgetCard,
+  buildGreenfieldArchitectureCard,
   buildReminderCapsule,
   collectSessionMetrics,
   createAlignmentFrictionTracker,
@@ -200,6 +203,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     STRATEGIC_IGNITION_ENTRY_TYPE,
     ALIGNMENT_CHECK_ENTRY_TYPE,
     ARCH_BUDGET_ENTRY_TYPE,
+    GREENFIELD_ARCH_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
@@ -1492,4 +1496,76 @@ test("lab-independent-mind fixes: natural pushback regex + --session resume rehy
     const res2 = await handlers.get("before_agent_start")!({ prompt: "Check edge case for tuple unpacking", systemPrompt: "fixed" }, ctx);
     assert.equal(res2, undefined, "unchanged monolith must not spam [Architecture Budget] on consecutive micro-turns");
   });
+});
+
+test("Exhaust Lane A: [Greenfield Architecture] Day-1 anchor + cross-package CC>=15 [Architecture Budget] spotlight without submodule root-CLI wording", async (t) => {
+  // 1. Empty workspace + substantial >=500-char build/spec prompt fires [Greenfield Architecture] once
+  const emptyDir = mkdtempSync(join(tmpdir(), "guidepin-greenfield-"));
+  t.after(() => rmSync(emptyDir, { recursive: true, force: true }));
+  const specPrompt = [
+    "Implement a Python static code analyzer CLI (`sith.py`) that 100% solves the specification.",
+    "The tool must support multiple subcommands (`goto`, `refs`, `complete`, `type`) across a multi-file Python project,",
+    "including custom lexer, error-recovering parser, lexical scope builder, control-flow narrowing, and module import resolution.",
+    "Provide clean JSON output for every command, preserve `python sith.py <cmd>` invocation, and handle nested closures, dataclasses,",
+    "star imports, relative imports, and type annotations cleanly across all checkpoints without regressions.",
+  ].join(" ");
+  assert.ok(specPrompt.length >= 500, "test fixture prompt must be >=500 chars");
+
+  const gf = buildGreenfieldArchitectureCard(emptyDir, { prompt: specPrompt });
+  assert.ok(gf, "expected [Greenfield Architecture] card in empty workspace on substantial spec prompt");
+  assert.equal(gf.codeFileCount, 0);
+  assert.equal(gf.cue.split("\n").length, 3, "[Greenfield Architecture] card must be 3 crisp lines");
+  assert.match(gf.cue, /\[Greenfield Architecture\]/);
+  assert.match(gf.cue, /HANDLERS\[kind\]/);
+  assert.match(gf.cue, /visit_<Kind>/);
+  assert.equal(partnerMarkerLabel(GREENFIELD_ARCH_ENTRY_TYPE), "⟡ Greenfield architecture");
+
+  // Short prompt or non-build explanation prompt must NOT trigger
+  assert.equal(buildGreenfieldArchitectureCard(emptyDir, { prompt: "Build a tiny CLI script." }), undefined);
+  assert.equal(
+    buildGreenfieldArchitectureCard(emptyDir, { prompt: "Explain why this error trace occurred:\n" + "line 10 in foo\n".repeat(40) }),
+    undefined,
+  );
+
+  // Live hook check: fires once on Turn 1, stays silent on Turn 2
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, appended, ctx } = setupHarness(5_000);
+    ctx.cwd = emptyDir;
+    const r1 = await handlers.get("before_agent_start")!({ prompt: specPrompt, systemPrompt: "fixed" }, ctx);
+    assert.ok(r1?.message?.content?.includes(GREENFIELD_ARCH_MARKER), `expected [Greenfield Architecture] in Turn 1: ${JSON.stringify(r1)}`);
+    assert.equal(r1.message.customType, GREENFIELD_ARCH_ENTRY_TYPE);
+    assert.ok(appended.some(e => e.customType === GREENFIELD_ARCH_ENTRY_TYPE));
+    const r2 = await handlers.get("before_agent_start")!({ prompt: specPrompt, systemPrompt: "fixed" }, ctx);
+    assert.equal(r2, undefined, "[Greenfield Architecture] must emit at most once per session");
+  });
+
+  // 2. Modular package where EVERY file is <600L, yet >=2 functions across submodules have CC>=15 -> fires [Architecture Budget]
+  const modDir = mkdtempSync(join(tmpdir(), "guidepin-mod-cc-"));
+  t.after(() => rmSync(modDir, { recursive: true, force: true }));
+  mkdirSync(join(modDir, "pkg"), { recursive: true });
+  const makeBranchyFn = (name: string, n: number) => [
+    `def ${name}(node):`,
+    "    acc = 0",
+    ...Array.from({ length: n }, (_, i) => `    ${i === 0 ? "if" : "elif"} node == ${i}:\n        acc += ${i + 1}`),
+    "    return acc",
+    "",
+  ].join("\n");
+  // Keep every file comfortably <300L (well below 600L) but >=1.2KB with CC>=20
+  writeFileSync(join(modDir, "pkg", "flow.py"), makeBranchyFn("compute_flow_state", 32) + "\n" + "# pad\n".repeat(40));
+  writeFileSync(join(modDir, "pkg", "scopes.py"), makeBranchyFn("build_module_info", 28) + "\n" + "# pad\n".repeat(40));
+  writeFileSync(join(modDir, "pkg", "nav.py"), makeBranchyFn("follow_import_chain", 22) + "\n" + "# pad\n".repeat(40));
+  writeFileSync(join(modDir, "pkg", "engine.py"), makeBranchyFn("infer_expr_types", 18) + "\n" + "# pad\n".repeat(40));
+
+  // Already 4 code files -> Greenfield must NOT fire
+  assert.equal(buildGreenfieldArchitectureCard(modDir, { prompt: specPrompt }), undefined);
+
+  const modCard = buildArchitectureBudgetCard(modDir, { prompt: "Add Checkpoint 3 module resolution" });
+  assert.ok(modCard, "expected [Architecture Budget] on <600L modular package with >=2 functions CC>=15");
+  assert.equal(modCard.cue.split("\n").length, 3, "cross-package CC [Architecture Budget] card must be 3 crisp lines");
+  assert.match(modCard.cue, /pkg\/flow\.py::compute_flow_state \[\d+L, CC=33\]/);
+  assert.match(modCard.cue, /pkg\/scopes\.py::build_module_info \[\d+L, CC=29\]/);
+  assert.match(modCard.cue, /pkg\/nav\.py::follow_import_chain \[\d+L, CC=23\]/);
+  assert.match(modCard.cue, /pkg\/engine\.py::infer_expr_types \[\d+L, CC=19\]/);
+  assert.match(modCard.cue, /dispatch dict.*visit_<Kind>/i);
+  assert.doesNotMatch(modCard.cue, /python flow\.py|python engine\.py/, "submodules must never emit root-CLI python <submodule> wording");
 });

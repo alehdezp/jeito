@@ -11,6 +11,7 @@ import { registerDiffTool } from "../src/tools/diff.ts";
 import { applyPatch } from "../src/core/patch-apply.ts";
 import { executeWrite } from "../src/core/write-core.ts";
 import { refactorExtractModule } from "../src/core/refactor-extract.ts";
+import { analyzeFileShape, buildCliEntrypointReassurance } from "../src/core/shape-proprioception.ts";
 import { computeTag, snapshots } from "../src/core/snapshot-store.ts";
 import { resetSubfolderConventionState } from "../src/core/subfolder-conventions.ts";
 import { shutdownAllLspServices } from "../src/core/lsp-client.ts";
@@ -674,4 +675,120 @@ test("5. sith+quinn fixes: write >350L shows un-truncated class/fn span map, gia
   assert.doesNotMatch(diffText, /poll_transmit/, `untouched 588L legacy poll_transmit MUST NEVER appear in diff(summary) Shape health:\n${diffText}`);
   assert.doesNotMatch(diffText, /Shape health: ⚠/, `small clean edit in is_allowed_in_0rtt must NOT emit ⚠ warning:\n${diffText}`);
   assert.match(diffText, /Shape health: max fn \d+L \(mod\.rs::Connection\.is_allowed_in_0rtt\)/, `expected Shape health to measure only modified+grown is_allowed_in_0rtt:\n${diffText}`);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Exhaust Lane A: <350L submodule CC>=14 2-line dispatch hint, relaxed class seam, & root-only CLI reassurance
+// ---------------------------------------------------------------------------
+test("6. Exhaust Lane A: [shape] fires 2-line dispatch hint on <350L submodule with CC>=14, clusters mutually recursive god-class, and restricts CLI reassurance to root files", async (t) => {
+  const root = makeTempDir("w8-lane-a-");
+  t.after(() => { snapshots.clear(); rmSync(root, { recursive: true, force: true }); });
+  initGitRepo(root);
+  mkdirSync(join(root, "sith"), { recursive: true });
+
+  // 6a. Root-only buildCliEntrypointReassurance
+  assert.match(buildCliEntrypointReassurance("sith.py", "python"), /preserves "python sith\.py" 100%/);
+  assert.equal(buildCliEntrypointReassurance("sith/engine.py", "python"), "", "submodule must emit empty CLI reassurance");
+  assert.equal(buildCliEntrypointReassurance("./sith/engine.py", "python"), "", "dot-prefixed submodule must emit empty CLI reassurance");
+
+  // 6b. Write a <350L submodule with a CC>=14 function -> fires 2-line [shape] dispatch hint!
+  const smallSubmodule = [
+    "def complete_source(kind):",
+    "    out = []",
+    ...Array.from({ length: 16 }, (_, i) => `    ${i === 0 ? "if" : "elif"} kind == ${i}:\n        out.append(${i})`),
+    "    return out",
+    "",
+  ].join("\n");
+  const wSub = await executeWrite({ cwd: root, path: "sith/completer.py", content: smallSubmodule });
+  assert.equal(wSub.details.status, "success");
+  assert.match(wSub.text, /\[shape\] sith\/completer\.py \(\d+L\):/, `small <350L submodule with CC>=14 must fire [shape]:\n${wSub.text}`);
+  assert.match(wSub.text, /\[shape\] dispatch hint \(complete_source \[\d+L, CC=17\]\): replace long if\/elif or switch chains/, wSub.text);
+  assert.doesNotMatch(wSub.text, /python completer\.py/, "submodule must never emit root CLI wording");
+
+  // Clean <350L submodule (CC <= 10) stays strictly silent
+  const cleanSub = await executeWrite({ cwd: root, path: "sith/clean_sub.py", content: "def ok(x):\n    return x + 1\n".repeat(15) });
+  assert.doesNotMatch(cleanSub.text, /\[shape\]/, "clean <350L submodule must stay silent");
+
+  // 6c. Edit pushing a small submodule function across CC>=14 -> fires 2-line [shape] dispatch hint!
+  const subHash = wSub.details.files[0].hash;
+  const growSub = await applyPatch({
+    cwd: root,
+    patch: `[sith/completer.py#${subHash}]\nREPLACE MATCH:\n-    return out\n+    elif kind == 16:\n+        out.append(16)\n+    return out\n`,
+  });
+  assert.equal(growSub.details.status, "success");
+  assert.match(growSub.text, /\[shape\] dispatch hint \(complete_source \[\d+L, CC=18\]\)/, growSub.text);
+
+  // 6d. Mutually recursive god-class (>300L, cross-calls > 0.2*n) splits by verb/noun prefix + non-ubiquitous fields, with 0 root-CLI wording on sith/engine.py
+  const padM = (n, p) => Array.from({ length: n }, (_, i) => `        ${p}_${i} = ${i}`).join("\n");
+  const enginePy = [
+    "class Engine:",
+    "    def __init__(self):",
+    "        self.resolver = {}",
+    "        self.type_cache = {}",
+    "        self.binding_stack = []",
+    "",
+    "    def resolve_module_path(self, m):",
+    "        _ = self.resolver.get(m)",
+    "        self.infer_expr_types(m)",
+    "        self.resolve_binding_name(m)",
+    padM(35, "rm1"),
+    "        return self.get_module_exports(m)",
+    "",
+    "    def get_module_exports(self, m):",
+    "        _ = self.resolver.get(m)",
+    "        self.infer_call_types(m)",
+    "        self.resolve_binding_group(m)",
+    padM(35, "rm2"),
+    "        return m",
+    "",
+    "    def register_module_info(self, m):",
+    "        self.resolver[m] = True",
+    "        self.resolve_binding_name(m)",
+    padM(35, "rm3"),
+    "        return m",
+    "",
+    "    def infer_expr_types(self, e):",
+    "        _ = self.type_cache.get(e)",
+    "        self.resolve_module_path(e)",
+    "        self.resolve_binding_name(e)",
+    padM(35, "it1"),
+    "        return self.infer_call_types(e)",
+    "",
+    "    def infer_call_types(self, e):",
+    "        _ = self.type_cache.get(e)",
+    "        self.get_module_exports(e)",
+    "        self.resolve_binding_group(e)",
+    padM(35, "it2"),
+    "        return self.infer_return_types(e)",
+    "",
+    "    def infer_return_types(self, e):",
+    "        _ = self.type_cache.get(e)",
+    "        self.resolve_module_path(e)",
+    padM(35, "it3"),
+    "        return e",
+    "",
+    "    def resolve_binding_name(self, b):",
+    "        self.binding_stack.append(b)",
+    "        self.infer_expr_types(b)",
+    "        self.resolve_module_path(b)",
+    padM(35, "rb1"),
+    "        return self.resolve_binding_group(b)",
+    "",
+    "    def resolve_binding_group(self, b):",
+    "        self.binding_stack.append(b)",
+    "        self.infer_call_types(b)",
+    "        self.get_module_exports(b)",
+    padM(35, "rb2"),
+    "        return b",
+    "",
+  ].join("\n");
+
+  const engineShape = analyzeFileShape(join(root, "sith/engine.py"), enginePy, "sith/engine.py");
+  assert.ok(engineShape.classSplitSeam, "mutually recursive >=300L class Engine must produce a split seam");
+  assert.ok(engineShape.classSplitSeam.groups.length >= 2, `expected >=2 method clusters, got ${engineShape.classSplitSeam.groups.length}`);
+  assert.equal(engineShape.classSplitSeam.cliReassurance, "", "submodule class seam must emit empty cliReassurance");
+
+  const wEng = await executeWrite({ cwd: root, path: "sith/engine.py", content: enginePy });
+  assert.match(wEng.text, /class Engine \(\d+L, 9 methods\) split seams/, wEng.text);
+  assert.doesNotMatch(wEng.text, /python engine\.py/, "sith/engine.py must emit 0 root-CLI message");
 });

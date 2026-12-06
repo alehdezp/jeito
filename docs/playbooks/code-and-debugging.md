@@ -278,6 +278,18 @@ When landing cold in a repo with `>15` files and a fuzzy problem description:
 
 Multi-wave feature work rots when each step bolts another branch onto a keyhole slice without checking existing helpers or cumulative health:
 
-1. **Extend native owners, never sidecar clones:** Before writing a brand-new helper file or duplicating a `create`/`update` validation branch, check existing module exports and sibling files (`refs("src/Peer.tsx", { view: "compare" })`).
-2. **Guard against keyhole complexity ratchets:** If you have edited the same non-test file twice in one wave, pause to read the full enclosing function/module so shared validators stay unified instead of growing twin `if/else` blocks.
-3. **Keep every wave's regressions cumulative:** Run the previous checkpoints' tests alongside the new feature's tests (`&&` chained) so Wave 3 never silently breaks Wave 1, and prefer clean black-box contract tests over brittle implementation-detail mocks.
+1. **Greenfield Day-1 modularity behind a thin entrypoint:** On multi-command CLIs, compilers/analyzers, parsers, servers, or multi-feature systems, create clean sibling modules (`models`, `lexer`/`parser`, `core`, `cli`) behind a thin root entrypoint from File 1 — never dump a `>400L` single-file monolith first (`python entry.py` stays 100% preserved).
+2. **Dispatch-first decomposition (`<=45L`, `CC <= 10`):** Never grow `20–60`-branch `if isinstance(...)` / `elif` / `switch` ladders inside a single function (even inside a clean submodule). Dispatch AST nodes, commands, or protocol variants through a handler map (`HANDLERS[kind]`) or `visit_<Kind>` methods so every handler stays `<=45L` and `CC <= 10`:
+   ```python
+   HANDLERS = {
+       ast.Assign: _handle_assign,
+       ast.FunctionDef: _handle_funcdef,
+       ast.ImportFrom: _handle_import_from,
+   }
+   def handle_stmt(node, ctx):
+       fn = HANDLERS.get(type(node))
+       return fn(node, ctx) if fn else None
+   ```
+3. **Extend native owners, never sidecar clones:** Before writing a brand-new helper file or duplicating a `create`/`update` validation branch, check existing module exports and sibling files (`refs("src/Peer.tsx", { view: "compare" })`).
+4. **Guard against keyhole complexity ratchets:** If you have edited the same non-test file twice in one wave, pause to read the full enclosing function/module so shared validators stay unified instead of growing twin `if/else` blocks.
+5. **Keep every wave's regressions cumulative:** Run the previous checkpoints' tests alongside the new feature's tests (`&&` chained) so Wave 3 never silently breaks Wave 1, and prefer clean black-box contract tests over brittle implementation-detail mocks.

@@ -17,6 +17,7 @@ import {
   ARCH_BUDGET_ENTRY_TYPE,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
+  GREENFIELD_ARCH_ENTRY_TYPE,
   INPUT_REMINDER,
   INVERT_ENTRY_TYPE,
   REFRESH_ENTRY_TYPE,
@@ -24,6 +25,7 @@ import {
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
   buildArchitectureBudgetCard,
+  buildGreenfieldArchitectureCard,
   buildReminderCapsule,
   collectSessionMetrics,
   createAlignmentFrictionTracker,
@@ -96,6 +98,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === STRATEGIC_IGNITION_ENTRY_TYPE) return "⟡ Zoom-out check";
   if (customType === ALIGNMENT_CHECK_ENTRY_TYPE) return "⟡ Alignment check";
   if (customType === ARCH_BUDGET_ENTRY_TYPE) return "⟡ Architecture budget";
+  if (customType === GREENFIELD_ARCH_ENTRY_TYPE) return "⟡ Greenfield architecture";
   return "⟡ Partner lens";
 }
 
@@ -756,6 +759,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(STRATEGIC_IGNITION_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(ALIGNMENT_CHECK_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(ARCH_BUDGET_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(GREENFIELD_ARCH_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
@@ -797,7 +801,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
   } | null = null;
   let startupPromptSnapshot: { path: string; exists: boolean; mtimeMs: number; size: number } | null = null;
   let hotReloadCache: { path: string; mtimeMs: number; size: number; text: string } | null = null;
-  let lastArchBudgetEmitted: { path: string; lines: number } | null = null;
+  let lastArchBudgetEmitted: { path: string; lines: number; topCC?: number } | null = null;
+  let emittedGreenfieldArch = false;
 
   (globalThis as any).__jeitoTaskPhase = () => {
     const snap = completionGate.getStateSnapshot();
@@ -819,6 +824,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     strategyRuntime.resetSession();
     alignmentTracker.reset();
     lastArchBudgetEmitted = null;
+    emittedGreenfieldArch = false;
     nudgedForUserTurn = false;
     beforeSettleHandledForRun = false;
     pendingPrefixResetPrune = false;
@@ -831,6 +837,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     lastObservedCompressedMarkers = countCompressedMarkers(initialEntries);
     playbookTracker.restoreFromBranchEntries(initialEntries);
     emittedParentMountNotice = initialEntries.some((e) => e?.customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
+    emittedGreenfieldArch = initialEntries.some((e) => e?.customType === GREENFIELD_ARCH_ENTRY_TYPE);
     pendingCompletionNudge = null;
     try {
       const agentDir = resolveAgentDir();
@@ -1016,7 +1023,15 @@ export default function promptRuntime(pi: ExtensionAPI) {
         : undefined;
     if (archBudget) {
       parts.push(archBudget.cue);
-      lastArchBudgetEmitted = { path: archBudget.path, lines: archBudget.lines };
+      lastArchBudgetEmitted = { path: archBudget.path, lines: archBudget.lines, topCC: archBudget.topCC };
+    }
+    const greenfieldArch =
+      !archBudget && !emittedGreenfieldArch && isGenuineUserTurn && !isAutoOrSteer && isArchitectureBudgetEnabled() && typeof ctx?.cwd === "string" && ctx.cwd.trim()
+        ? buildGreenfieldArchitectureCard(ctx.cwd.trim(), { prompt, alreadyEmitted: emittedGreenfieldArch })
+        : undefined;
+    if (greenfieldArch) {
+      parts.push(greenfieldArch.cue);
+      emittedGreenfieldArch = true;
     }
 
     let parentMountBlock = "";
@@ -1092,6 +1107,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (archBudget) {
       pi.appendEntry(ARCH_BUDGET_ENTRY_TYPE, { at: Date.now(), path: archBudget.path, lines: archBudget.lines, heaviestSpanLines: archBudget.heaviestSpanLines });
     }
+    if (greenfieldArch) {
+      pi.appendEntry(GREENFIELD_ARCH_ENTRY_TYPE, { at: Date.now(), codeFileCount: greenfieldArch.codeFileCount });
+    }
     if (parentMountBlock) {
       pi.appendEntry(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(parentMountBlock, "utf8") });
     }
@@ -1122,6 +1140,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
                 ? ALIGNMENT_CHECK_ENTRY_TYPE
               : archBudget
                 ? ARCH_BUDGET_ENTRY_TYPE
+              : greenfieldArch
+                ? GREENFIELD_ARCH_ENTRY_TYPE
               : strategicIgnition
                 ? STRATEGIC_IGNITION_ENTRY_TYPE
               : LENS_ENTRY_TYPE,

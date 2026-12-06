@@ -7,6 +7,7 @@ import {
   SUPPORTED_SHAPE_EXTS,
   analyzeFileShape,
   buildCliEntrypointReassurance,
+  dedupeNestedFunctions,
 } from "../codeweave-pi/src/core/shape-proprioception.ts";
 export const REFRESH_ENTRY_TYPE = "append-salience-refresh";
 export const INVERT_ENTRY_TYPE = "harness-2-strike-invert";
@@ -17,6 +18,8 @@ export const ALIGNMENT_CHECK_ENTRY_TYPE = "harness-alignment-check";
 export const ALIGNMENT_CHECK_MARKER = "[Alignment Check]";
 export const ARCH_BUDGET_ENTRY_TYPE = "harness-architecture-budget";
 export const ARCH_BUDGET_MARKER = "[Architecture Budget]";
+export const GREENFIELD_ARCH_ENTRY_TYPE = "harness-greenfield-architecture";
+export const GREENFIELD_ARCH_MARKER = "[Greenfield Architecture]";
 export const TOKEN_INTERVAL = 120_000;
 export const START_OFFSET = 120_000;
 export const MAX_REMINDER_TOKENS = 1200;
@@ -185,15 +188,39 @@ const ARCH_BUDGET_SKIP_DIRS = new Set([
 ]);
 const ARCH_BUDGET_MIN_FILE_LINES = 600;
 const ARCH_BUDGET_MIN_SPAN_LINES = 250;
-const ARCH_BUDGET_MIN_CANDIDATE_BYTES = 10_000;
+const ARCH_BUDGET_MIN_CANDIDATE_BYTES = 400;
 const ARCH_BUDGET_MAX_FILE_BYTES = 512 * 1024;
 const ARCH_BUDGET_MAX_WALK_FILES = 250;
-const ARCH_BUDGET_SCAN_BUDGET_MS = 25;
+const ARCH_BUDGET_MAX_ANALYZE_FILES = 24;
+const ARCH_BUDGET_SCAN_BUDGET_MS = 100;
+const ARCH_BUDGET_HOT_CC = 15;
+const ARCH_BUDGET_MIN_HOT_CC_COUNT = 2;
+const GREENFIELD_MIN_PROMPT_CHARS = 500;
+const GREENFIELD_MAX_CODE_FILES = 2;
+
+const GREENFIELD_BUILD_VERB_RE =
+  /\b(?:implement|build|create|write|design|develop|solve|program|construct|architect)\b/i;
+const GREENFIELD_SYSTEM_SPEC_RE =
+  /\b(?:cli|subcommands?|commands?|compiler|analy[sz]er|linter|type[- ]?checker|interpreter|parser|lexer|ast|lsp|server|daemon|engine|framework|protocol|pipeline|database|query engine|scheduler|orchestrator|simulator|emulator|runtime|specification|multi[- ]?feature|endpoints?|routes?|handlers?|tool|checkpoint)\b/i;
+
+export interface HotFunctionSpot {
+  path: string;
+  name: string;
+  lines: number;
+  cc: number;
+}
 
 export interface ArchitectureBudgetCard {
   path: string;
   lines: number;
   heaviestSpanLines: number;
+  topCC?: number;
+  hotFunctions?: HotFunctionSpot[];
+  cue: string;
+}
+
+export interface GreenfieldArchitectureCard {
+  codeFileCount: number;
   cue: string;
 }
 
@@ -202,14 +229,81 @@ export function isArchitectureBudgetEnabled(env: NodeJS.ProcessEnv = process.env
 }
 
 /**
+ * Greenfield Day-1 modular & dispatch-first anchor (`before_agent_start`):
+ * Fires once in an empty or <=2-code-file workspace on a substantial build/spec prompt
+ * (>=500 chars requesting a multi-command CLI, compiler/analyzer, parser, server, or
+ * multi-feature system) so File 1 starts modular with CC <= 10 dispatch/visitor handlers.
+ */
+export function buildGreenfieldArchitectureCard(
+  cwd: string,
+  opts: { prompt?: string; alreadyEmitted?: boolean } = {},
+): GreenfieldArchitectureCard | undefined {
+  if (opts.alreadyEmitted || !cwd || !existsSync(cwd)) return undefined;
+  const promptText = String(opts.prompt ?? "").trim();
+  if (promptText.length < GREENFIELD_MIN_PROMPT_CHARS) return undefined;
+  if (
+    promptText.includes(GREENFIELD_ARCH_MARKER)
+    || promptText.includes(ARCH_BUDGET_MARKER)
+    || NARROW_MECHANICAL_PROMPT_RE.test(promptText)
+  ) {
+    return undefined;
+  }
+  if (!GREENFIELD_BUILD_VERB_RE.test(promptText) || !GREENFIELD_SYSTEM_SPEC_RE.test(promptText)) {
+    return undefined;
+  }
+
+  const deadline = Date.now() + 20;
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: resolve(cwd), depth: 0 }];
+  let codeFileCount = 0;
+  let walked = 0;
+
+  while (stack.length > 0 && walked < ARCH_BUDGET_MAX_WALK_FILES && Date.now() < deadline) {
+    const { dir, depth } = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (walked >= ARCH_BUDGET_MAX_WALK_FILES || Date.now() >= deadline) break;
+      if (ent.isSymbolicLink()) continue;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (depth < 4 && !ARCH_BUDGET_SKIP_DIRS.has(ent.name) && !ent.name.startsWith(".")) {
+          stack.push({ dir: full, depth: depth + 1 });
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const ext = extname(ent.name).toLowerCase();
+      if (!SUPPORTED_SHAPE_EXTS.has(ext)) continue;
+      const rel = relative(resolve(cwd), full).replace(/\\/g, "/");
+      if (isTestFilePath(rel)) continue;
+      walked += 1;
+      codeFileCount += 1;
+      if (codeFileCount > GREENFIELD_MAX_CODE_FILES) return undefined;
+    }
+  }
+
+  const cue = [
+    `${GREENFIELD_ARCH_MARKER} Design clean sibling modules behind a thin entrypoint from File 1 — never dump a >400L single-file monolith first (a thin root entrypoint importing sibling modules preserves CLI invocation 100%).`,
+    `Keep every function <=45L and CC <= 10: use dispatch maps (\`HANDLERS[kind]\`) or \`visit_<Kind>\` methods for AST/command/protocol variants instead of giant \`if/elif\` or \`switch\` ladders.`,
+    `Split distinct responsibilities (models/types, parser/lexer, core engine, I/O/CLI) into focused sibling files upfront so later waves extend cleanly without structural erosion.`,
+  ].join("\n");
+
+  return { codeFileCount, cue };
+}
+
+/**
  * Pre-checkpoint structural budget card (`before_agent_start`):
- * When a new user turn arrives in a workspace whose largest source file exceeds 600L
- * (with max class or function >= 250L), inject a calm 3-line `[Architecture Budget]` card
- * showing the heaviest file/class spans before Turn-1 `<thinking>`.
+ * Triggers whenever EITHER `maxFileLines >= 600` OR `>=2` distinct workspace functions
+ * have `CC >= 15` (even across a modular 10-file package), spotlighting the top 4
+ * highest-CC functions across the workspace + dispatch-table / `visit_<Kind>` refactor recipe.
  */
 export function buildArchitectureBudgetCard(
   cwd: string,
-  opts: { prompt?: string; lastEmitted?: { path: string; lines: number } | null } = {},
+  opts: { prompt?: string; lastEmitted?: { path: string; lines: number; topCC?: number } | null } = {},
 ): ArchitectureBudgetCard | undefined {
   if (!cwd || !existsSync(cwd)) return undefined;
   const promptText = String(opts.prompt ?? "").trim();
@@ -263,57 +357,101 @@ export function buildArchitectureBudgetCard(
     shape: ReturnType<typeof analyzeFileShape>;
     heaviestSpan: number;
   } | undefined;
+  const allHotCC: Array<HotFunctionSpot & { fileLines: number }> = [];
 
-  for (const cand of candidates.slice(0, 3)) {
+  for (const cand of candidates.slice(0, ARCH_BUDGET_MAX_ANALYZE_FILES)) {
+    if (Date.now() >= deadline) break;
     try {
       const text = readFileSync(cand.abs, "utf8");
       const shape = analyzeFileShape(cand.abs, text, cand.rel);
-      if (shape.totalLines <= ARCH_BUDGET_MIN_FILE_LINES) continue;
       const heaviestSpan = Math.max(shape.maxClassLoc, shape.maxFnLoc);
-      if (heaviestSpan < ARCH_BUDGET_MIN_SPAN_LINES) continue;
-      if (!best || shape.totalLines > best.shape.totalLines) {
-        best = { rel: cand.rel, shape, heaviestSpan };
+      if (shape.totalLines >= ARCH_BUDGET_MIN_FILE_LINES && (heaviestSpan >= ARCH_BUDGET_MIN_SPAN_LINES || shape.maxCC >= ARCH_BUDGET_HOT_CC)) {
+        if (!best || shape.totalLines > best.shape.totalLines) {
+          best = { rel: cand.rel, shape, heaviestSpan };
+        }
+      }
+      for (const fn of dedupeNestedFunctions(shape.functions)) {
+        if (fn.cc >= ARCH_BUDGET_HOT_CC) {
+          const fnLabel = fn.parentClass ? `${fn.parentClass}.${fn.name}` : fn.name;
+          allHotCC.push({ path: cand.rel, name: fnLabel, lines: fn.lines, cc: fn.cc, fileLines: shape.totalLines });
+        }
       }
     } catch {}
   }
 
-  if (!best) return undefined;
+  allHotCC.sort((a, b) => b.cc - a.cc || b.lines - a.lines || a.path.localeCompare(b.path));
+  const hasHotCC = allHotCC.length >= ARCH_BUDGET_MIN_HOT_CC_COUNT;
+  if (!best && !hasHotCC) return undefined;
+
+  const topHot = allHotCC.slice(0, 4);
+  const cardPath = best ? best.rel : topHot[0]!.path;
+  const cardLines = best ? best.shape.totalLines : topHot[0]!.fileLines;
+  const cardHeaviestSpan = best ? best.heaviestSpan : Math.max(...topHot.map(h => h.lines));
+  const topCC = topHot[0]?.cc ?? best?.shape.maxCC ?? 0;
+
   if (
     opts.lastEmitted
-    && opts.lastEmitted.path === best.rel
-    && best.shape.totalLines < opts.lastEmitted.lines + 100
+    && opts.lastEmitted.path === cardPath
+    && cardLines < opts.lastEmitted.lines + 100
+    && topCC <= (opts.lastEmitted.topCC ?? topCC) + 4
   ) {
     return undefined;
   }
 
-  const topSpans: string[] = [];
-  const rankedSpans = [
-    ...best.shape.classes
-      .filter(c => c.isTopLevel)
-      .map(c => ({
-        lines: c.lines,
-        label: `class ${c.name} L${c.startLine}..L${c.endLine} [${c.lines}L, ${c.methods.length} methods]`,
-      })),
-    ...best.shape.functions
-      .filter(f => f.isTopLevel || f.lines >= ARCH_BUDGET_MIN_SPAN_LINES)
-      .map(f => ({
-        lines: f.lines,
-        label: `${f.parentClass ? `${f.parentClass}.` : "fn "}${f.name} L${f.startLine}..L${f.endLine} [${f.lines}L, CC=${f.cc}]`,
-      })),
-  ].sort((a, b) => b.lines - a.lines);
-  for (const sp of rankedSpans.slice(0, 3)) topSpans.push(sp.label);
+  const topHotFormatted = topHot
+    .map(h => `${h.path}::${h.name} [${h.lines}L, CC=${h.cc}]`)
+    .join(", ");
+  const hotFunctions: HotFunctionSpot[] = topHot.map(({ path, name, lines, cc }) => ({ path, name, lines, cc }));
 
-  const cliReassurance = buildCliEntrypointReassurance(best.rel, best.shape.language);
-  const cue = [
-    `${ARCH_BUDGET_MARKER} ${best.rel} is already ${best.shape.totalLines}L (${topSpans.join("; ")}).`,
-    `Before bolting a new feature wave onto this monolith, split cohesive subsystems into clean sibling modules — ${cliReassurance}.`,
-    `Keep new functions compact (<=60L / CC<=12) and extract hot class/module seams before adding more branches.`,
-  ].join("\n");
+  let cue: string;
+  if (best) {
+    const topSpans: string[] = [];
+    const rankedSpans = [
+      ...best.shape.classes
+        .filter(c => c.isTopLevel)
+        .map(c => ({
+          lines: c.lines,
+          label: `class ${c.name} L${c.startLine}..L${c.endLine} [${c.lines}L, ${c.methods.length} methods]`,
+        })),
+      ...best.shape.functions
+        .filter(f => (f.isTopLevel && (f.lines >= 50 || f.cc >= ARCH_BUDGET_HOT_CC)) || f.lines >= ARCH_BUDGET_MIN_SPAN_LINES)
+        .map(f => ({
+          lines: f.lines,
+          label: `${f.parentClass ? `${f.parentClass}.` : "fn "}${f.name} L${f.startLine}..L${f.endLine} [${f.lines}L, CC=${f.cc}]`,
+        })),
+    ].sort((a, b) => b.lines - a.lines);
+    for (const sp of rankedSpans.slice(0, 3)) topSpans.push(sp.label);
+
+    const cliReassurance = buildCliEntrypointReassurance(best.rel, best.shape.language);
+    const splitLine = cliReassurance
+      ? `Before bolting a new feature wave onto this monolith, split cohesive subsystems into clean sibling modules — ${cliReassurance}.`
+      : `Before bolting a new feature wave onto ${best.rel}, split cohesive subsystems into clean sibling modules while preserving existing module imports.`;
+    cue = hasHotCC
+      ? [
+          `${ARCH_BUDGET_MARKER} ${best.rel} is already ${best.shape.totalLines}L (${topSpans.join("; ")}).`,
+          `Top CC>10 hotspots across package (${allHotCC.length} fns >=15): ${topHotFormatted} — replace if/elif or switch chains (CC>10) with a dispatch dict / visit_<Kind> handlers (<=45L, CC<=10 per handler).`,
+          splitLine,
+        ].join("\n")
+      : [
+          `${ARCH_BUDGET_MARKER} ${best.rel} is already ${best.shape.totalLines}L (${topSpans.join("; ")}).`,
+          splitLine,
+          `Keep new functions compact (<=45L / CC<=10): use dispatch dicts or visit_<Kind> handlers instead of mega if/elif or switch ladders.`,
+        ].join("\n");
+  } else {
+    const hotFileCount = new Set(allHotCC.map(h => h.path)).size;
+    cue = [
+      `${ARCH_BUDGET_MARKER} ${allHotCC.length} workspace functions exceed CC>=15 across ${hotFileCount} file${hotFileCount === 1 ? "" : "s"}: ${topHotFormatted}.`,
+      `Replace giant if/elif or switch chains (CC>10) with a dispatch dict (\`HANDLERS[kind]\`) or \`visit_<Kind>\` handlers (<=45L, CC<=10 per handler) instead of keeping mega-functions intact across modules.`,
+      `Decompose the top hotspot before bolting new branches onto it, and keep new functions <=45L / CC<=10.`,
+    ].join("\n");
+  }
 
   return {
-    path: best.rel,
-    lines: best.shape.totalLines,
-    heaviestSpanLines: best.heaviestSpan,
+    path: cardPath,
+    lines: cardLines,
+    heaviestSpanLines: cardHeaviestSpan,
+    topCC,
+    hotFunctions: hotFunctions.length > 0 ? hotFunctions : undefined,
     cue,
   };
 }
