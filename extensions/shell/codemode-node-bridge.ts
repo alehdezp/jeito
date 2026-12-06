@@ -1315,17 +1315,72 @@ if (SOCK && TOKEN) {
     }
     return p;
   };
-  const _attachEntriesIterable = (r) => {
-    if (!r || typeof r !== "object" || !Array.isArray(r.entries)) return r;
+  const _decorateCollection = (r, prop) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+    const getArr = (s) => {
+      if (Array.isArray(s[prop])) return s[prop];
+      if (prop === "matches" && s.mode === "ranked" && Array.isArray(s.targets)) return s.targets;
+      return null;
+    };
+    if (!getArr(r)) return r;
     const def = (k, descriptor) => {
       if (Object.prototype.hasOwnProperty.call(r, k)) return;
       try { Object.defineProperty(r, k, { enumerable: false, configurable: true, ...descriptor }); } catch {}
     };
-    def(Symbol.iterator, { value() { return this.entries[Symbol.iterator](); } });
-    def("length", { get() { return this.entries.length; } });
-    for (const m of ["map", "filter", "flatMap", "forEach", "slice", "some", "every", "includes"]) {
-      def(m, { value(...args) { return this.entries[m](...args); } });
+    def(Symbol.iterator, { value() { return (getArr(this) || [])[Symbol.iterator](); } });
+    def("length", { get() { const a = getArr(this); return a ? a.length : 0; } });
+    for (const m of ["map", "filter", "find", "some", "every", "includes", "at", "slice", "flatMap", "forEach"]) {
+      def(m, { value(...args) { return (getArr(this) || [])[m](...args); } });
     }
+    return r;
+  };
+  const _attachEntriesIterable = (r) => _decorateCollection(r, "entries");
+  const _splitReadLines = (src) => {
+    if (!src) return [];
+    const parts = src.replace(/\\r\\n/g, "\\n").split("\\n");
+    if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+    return parts;
+  };
+  const _decorateReadResult = (r) => {
+    if (!r || typeof r !== "object") return r;
+    if (Array.isArray(r)) { for (const item of r) _decorateReadResult(item); return r; }
+    if (Array.isArray(r.files)) { for (const item of r.files) _decorateReadResult(item); return r; }
+    if (r.ok === false || r.status === "error") return r;
+    if (!Object.prototype.hasOwnProperty.call(r, "rawText") && !Object.prototype.hasOwnProperty.call(r, "text")) return r;
+    const getSource = (s) => typeof s.rawText === "string" ? s.rawText : (typeof s.text === "string" ? s.text : "");
+    let cachedSrc, cachedLines;
+    const getLines = (s) => {
+      const src = getSource(s);
+      if (cachedLines !== undefined && cachedSrc === src) return cachedLines;
+      cachedSrc = src;
+      cachedLines = _splitReadLines(src);
+      return cachedLines;
+    };
+    const def = (k, descriptor) => {
+      if (Object.prototype.hasOwnProperty.call(r, k)) return;
+      try { Object.defineProperty(r, k, { enumerable: false, configurable: true, ...descriptor }); } catch {}
+    };
+    def("lines", { get() { return getLines(this); } });
+    def("json", {
+      value() {
+        const src = getSource(this).trim();
+        const isJl = /\\.(?:jsonl|ndjson)(?:[:?#]|$)/i.test(String(this.path ?? ""));
+        const parseLines = (t) => _splitReadLines(t).map((l) => l.trim()).filter(Boolean).map((l) => JSON.parse(l));
+        if (isJl) {
+          if (!src) return [];
+          try { return parseLines(src); } catch (le) { try { return JSON.parse(src); } catch { throw le; } }
+        }
+        try { return JSON.parse(src); } catch (se) {
+          const ne = _splitReadLines(src).map((l) => l.trim()).filter(Boolean);
+          if (ne.length >= 2) { try { return ne.map((l) => JSON.parse(l)); } catch {} }
+          throw se;
+        }
+      },
+    });
+    def("at", { value(i) { return getLines(this).at(i); } });
+    def("slice", { value(a, b) { return getLines(this).slice(a, b); } });
+    def(Symbol.iterator, { value() { return getLines(this)[Symbol.iterator](); } });
+    def("toString", { value() { return getSource(this); } });
     return r;
   };
   const _attachRaw = (obj) => {
@@ -1374,6 +1429,7 @@ if (SOCK && TOKEN) {
       if (!Array.isArray(r.files)) {
         if (_isExpFull(args)) r.explicitFull = true;
         _attachRaw(r);
+        _decorateReadResult(r);
       } else {
         if (typeof r.text === "string") _hideText(r);
         const reqPaths = Array.isArray(args?.paths) ? args.paths : [];
@@ -1383,10 +1439,14 @@ if (SOCK && TOKEN) {
             f.explicitFull = true;
           }
           _attachRaw(f);
+          _decorateReadResult(f);
         }
       }
     } else if (name === "grep" && r && typeof r === "object") {
       if (typeof r.text === "string" && ((Array.isArray(r.matches) && r.matches.length > 0) || (Array.isArray(r.groups) && r.groups.length > 0))) _hideText(r);
+      _decorateCollection(r, "matches");
+    } else if (name === "docs_search" && r && typeof r === "object") {
+      _decorateCollection(r, "hits");
     } else if ((name === "find" || name === "ls") && r && typeof r === "object") {
       if (Array.isArray(r.entries) && typeof r.text === "string") _hideText(r);
       _attachEntriesIterable(r);
@@ -2469,7 +2529,7 @@ if (SOCK && TOKEN) {
     return _pipe(t && typeof t === "object" ? _call(t) : _call({ target: String(t ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }));
   };
   globalThis.docs_search = (q, scopeOrOpts) => {
-    const _call = (a) => tools.docs_search(a).catch((err) => _rt("nav.docs_search", a).catch(() => { throw err; }));
+    const _call = (a) => tools.docs_search(a).catch((err) => _rt("nav.docs_search", a).catch(() => { throw err; })).then((r) => _decorateCollection(r, "hits"));
     const _opt = typeof scopeOrOpts === "string" ? { scope: scopeOrOpts } : (scopeOrOpts && typeof scopeOrOpts === "object" ? scopeOrOpts : {});
     if (q && typeof q === "object" && !Array.isArray(q)) return _pipe(_call({ ...q, ..._opt }));
     return _pipe(_call({ query: String(q ?? ""), ..._opt }));

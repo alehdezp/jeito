@@ -14,7 +14,7 @@ export const BASELINE_HEADER =
   "Globals: `fs`, `s1`, `spill`, `lib`, `code`, `docs`, `verify`, `tx`, `survey`, `pack()`, `all()`, `data`.";
 
 export const CARDS_HEADER =
-  "Run TypeScript or JavaScript calling tools. Input is raw TS/JS (no fence), executed by default in a persistent Node 24 V8 REPL (`interpreter: \"v8\"`, live `[heap:]` across turns, resilient `.tsx`/`.css`/tsconfig loader, ShapeDigest v2 auto-spill, 1:1 stripped TS, verbatim `r'''...'''` / `r\"\"\"...\"\"\"` raw string literals with zero backtick/`${}` escaping, top-level `await` and `return` where 1-line verb expressions auto-return) — OR `interpreter: \"node\" | \"quickjs\" | \"python3\"` for isolated Node 24, sandboxed QuickJS, or Python 3 (auto-uses `./.venv`, `builtins.jeito` / `import jeito`). " +
+  "Run TypeScript or JavaScript calling tools. Input is raw TS/JS (no fence), executed by default in a persistent Node 24 V8 REPL (`interpreter: \"v8\"`, live `[heap:]` across turns, preloaded shadowable `path`/`join`/`resolve`/`os`/`crypto`/`url`/`assert`/`readFileSync` zero-import stdlib, idiomatic `.lines`/`.json()`/`.at(-1)` & iterable list/search results, resilient `.tsx`/`.css`/tsconfig loader, ShapeDigest v2 auto-spill, 1:1 stripped TS, verbatim `r'''...'''` / `r\"\"\"...\"\"\"` raw string literals with zero backtick/`${}` escaping, top-level `await` and `return` where 1-line verb expressions auto-return) — OR `interpreter: \"node\" | \"quickjs\" | \"python3\"` for isolated Node 24, sandboxed QuickJS, or Python 3 (auto-uses `./.venv`, `builtins.jeito` / `import jeito`). " +
   formatCodemodeGlobalsHeader();
 
 export const BASELINE_TEXTBOOK = [
@@ -63,6 +63,7 @@ export const CARDS_TEXTBOOK = [
   "// =============================================================================",
   "// Default runtime: persistent Node 24 V8 REPL (`interpreter: \"v8\"`). Test 2–5L assumptions alone before embedding in >=80L scripts.",
   "// Top-level & `export` bindings survive across turns in live `[heap:]` (with `[STALE: src/x.ts edited]` on mtime drift + `s.rerun(\"name\")`);",
+  "// Ambient zero-import stdlib (`path`/`join`/`resolve`/`os`/`tmpdir`/`crypto`/`createHash`/`url`/`assert`/`readFileSync`) + idiomatic `(await read(p)).lines`/`.json()`/`.at(-1)` & iterable `find`/`ls`/`grep`/`docs_search` are natively live.",
   "// >32 KB V8 returns auto-spill with Anomaly-First ShapeDigest v2 (`ev_xxx`, inside the 42 KB outer cap).",
   "export const spec = await fs.read(\"src/app.ts\");                     // survives in [heap: spec(10.2KB)] across turns",
   'export async function auditRoutes(g: string) { return await grep(g).take(5); } // live in [heap:] + callable via tools({ request: "lib:auditRoutes", arguments })',

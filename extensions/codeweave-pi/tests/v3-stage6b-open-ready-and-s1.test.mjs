@@ -131,7 +131,9 @@ test("dangerous system/home roots refuse unbounded scans in < 10 ms while tmpdir
   assert.equal(isDangerousScanRoot("/"), true);
   assert.equal(isDangerousScanRoot("/Users"), true);
   assert.equal(isDangerousScanRoot("/System"), true);
-  assert.equal(isDangerousScanRoot("/tmp"), false);
+  assert.equal(isDangerousScanRoot("/tmp"), true);
+  assert.equal(isDangerousScanRoot("/private/tmp"), true);
+  assert.equal(isDangerousScanRoot("/tmp/my-proj"), false);
   assert.equal(isDangerousScanRoot(join(homedir(), "Desktop")), false);
   assert.equal(isDangerousScanRoot(join(homedir(), "Documents")), false);
   assert.equal(isDangerousScanRoot(normalTmpProject), false, "mkdtemp project subdir under tmpdir must NOT be blocked");

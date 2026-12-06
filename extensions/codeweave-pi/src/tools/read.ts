@@ -986,13 +986,20 @@ export function registerReadTool(
     outputSchema: READ_OUTPUT_SCHEMA as any,
     renderCall: renderReadCall,
     renderResult: renderReadResult,
-    prepareArguments(args: unknown) { return normalizeReadWithExtras(args) as any; },
+    prepareArguments(args: unknown) {
+      try {
+        return normalizeReadWithExtras(args) as any;
+      } catch {
+        return args as any;
+      }
+    },
     async execute(toolCallId: string, rawParams: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any) {
-      const params = normalizeReadWithExtras(rawParams);
       const ctxCallId = typeof (ctx as any)?.toolCallId === "string" ? (ctx as any).toolCallId : undefined;
       const inCodemode = Boolean(options.isCodemodeCall?.(toolCallId) || (ctxCallId && options.isCodemodeCall?.(ctxCallId)));
+      let params: unknown = rawParams;
       let request: { path?: string; paths?: string[]; grep?: string; context?: number; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string };
       try {
+        params = normalizeReadWithExtras(rawParams);
         request = validateReadRequest(params);
       } catch (error) {
         const invalid = invalidToolCallResult("read", asToolCallValidationError(error, { accepted: ["{path:'src/file.ts:20..40'}", "{paths:['src/a.ts','src/b.ts:10..20']}", "{path:'src/file.ts::Symbol'}"], guidance: ["Supply path and/or paths."], received: params }));
@@ -1942,6 +1949,119 @@ export function registerReadTool(
         if (/[\\/]|\.\./.test(rawEntry)) return true;
         return !existsSync(resolve(effectiveCwd, rawEntry));
       };
+      const isBatchScratchCell = (rawEntry: string): boolean => {
+        const parsed = splitPathSelector(rawEntry);
+        if (!SCRATCH_CELL_ID_RE.test(parsed.filePath)) return false;
+        if (existsSync(resolve(effectiveCwd, parsed.filePath))) return false;
+        const scratchBridge = (globalThis as Record<symbol, any>)[SCRATCH_CELL_BRIDGE_KEY];
+        return Boolean(scratchBridge && typeof scratchBridge.readCell === "function");
+      };
+      const resolveScratchCellBatchItem = (idx: number, rawEntry: string) => {
+        const parsedCellTarget = splitPathSelector(rawEntry);
+        const scratchBridge = (globalThis as Record<symbol, any>)[SCRATCH_CELL_BRIDGE_KEY];
+        const cellRes = scratchBridge?.readCell?.(parsedCellTarget.filePath, ctx);
+        if (!cellRes || !cellRes.ok) {
+          const errMsg = cellRes?.error ?? `Scratch cell not found: ${parsedCellTarget.filePath}`;
+          return {
+            ok: false as const,
+            complete: false,
+            text: `[${parsedCellTarget.filePath}]\n${errMsg}`,
+            file: {
+              requestIndexes: [idx],
+              selectors: [rawEntry],
+              retrySelector: rawEntry,
+              status: "error" as const,
+              mergedRequestCount: 1,
+              path: parsedCellTarget.filePath,
+              scratchCell: true,
+              reason: errMsg,
+              error: errMsg,
+            },
+          };
+        }
+        const normalizedCell = normalizeToLF(String(cellRes.code ?? ""));
+        const cellLines = splitLogicalLines(normalizedCell).lines;
+        let cellIntervals: Array<{ start: number; end: number }>;
+        if (parsedCellTarget.selector) {
+          try {
+            cellIntervals = parseLineRanges(parsedCellTarget.selector, cellLines.length);
+          } catch (selErr) {
+            const errMsg = selErr instanceof Error ? selErr.message : String(selErr);
+            return {
+              ok: false as const,
+              complete: false,
+              text: `[${cellRes.id}]\n${errMsg}`,
+              file: {
+                requestIndexes: [idx],
+                selectors: [rawEntry],
+                retrySelector: rawEntry,
+                status: "error" as const,
+                mergedRequestCount: 1,
+                path: cellRes.id,
+                scratchCell: true,
+                reason: errMsg,
+                error: errMsg,
+              },
+            };
+          }
+        } else {
+          cellIntervals = cellLines.length ? [{ start: 1, end: cellLines.length }] : [];
+        }
+        const rawSlice = cellIntervals.map(iv => cellLines.slice(iv.start - 1, iv.end).join("\n")).join("\n");
+        const safeRawSlice = request.redactSecrets ? redactText(rawSlice) : rawSlice;
+        if (parsedCellTarget.raw) {
+          return {
+            ok: true as const,
+            complete: true,
+            text: safeRawSlice,
+            file: {
+              requestIndexes: [idx],
+              selectors: [rawEntry],
+              retrySelector: rawEntry,
+              status: "shown" as const,
+              mergedRequestCount: 1,
+              path: cellRes.id,
+              tag: cellRes.hash,
+              intervals: cellIntervals,
+              scratchCell: true,
+              raw: true as const,
+              lineCount: cellLines.length,
+              complete: true,
+              text: safeRawSlice,
+              rawText: safeRawSlice,
+            },
+          };
+        }
+        const isTail = Boolean(parsedCellTarget.selector && /^-\d+$/.test(parsedCellTarget.selector.trim()));
+        const tailNote = isTail && cellIntervals.length === 1
+          ? `lines ${cellIntervals[0]!.start}..${cellIntervals[0]!.end} of ${cellLines.length}\n`
+          : "";
+        const numberedBody = cellIntervals
+          .map(iv => formatNumberedLines(cellLines.slice(iv.start - 1, iv.end), iv.start))
+          .join("\n…\n");
+        const fullText = `[${cellRes.id}#${cellRes.hash}]\n${tailNote}${numberedBody}`;
+        const finalText = request.redactSecrets ? redactText(fullText) : fullText;
+        return {
+          ok: true as const,
+          complete: true,
+          text: finalText,
+          file: {
+            requestIndexes: [idx],
+            selectors: [rawEntry],
+            retrySelector: rawEntry,
+            status: "shown" as const,
+            mergedRequestCount: 1,
+            path: cellRes.id,
+            tag: cellRes.hash,
+            intervals: cellIntervals,
+            scratchCell: true,
+            lineCount: cellLines.length,
+            complete: true,
+            text: finalText,
+            rawText: safeRawSlice,
+          },
+        };
+      };
       const resolveFrameBatchItem = (idx: number, rawEntry: string, grepPattern?: string) => {
         const frameRes = resolveFrameRead({
           rawPath: rawEntry,
@@ -2003,6 +2123,19 @@ export function registerReadTool(
           const rawEntry = request.paths![idx]!;
           if (isBatchFrameUri(rawEntry)) {
             const item = resolveFrameBatchItem(idx, rawEntry, request.grep);
+            if (item.ok) {
+              shownCount++;
+              if (item.complete === false) allComplete = false;
+            } else {
+              errorCount++;
+              allComplete = false;
+            }
+            batchTexts.push(item.text);
+            batchFiles.push(item.file);
+            continue;
+          }
+          if (isBatchScratchCell(rawEntry)) {
+            const item = resolveScratchCellBatchItem(idx, rawEntry);
             if (item.ok) {
               shownCount++;
               if (item.complete === false) allComplete = false;
@@ -2121,11 +2254,12 @@ export function registerReadTool(
         return finalReply;
       }
 
-      const frameEntries: Array<{ idx: number; rawEntry: string }> = [];
+      const virtualEntries: Array<{ idx: number; rawEntry: string; kind: "frame" | "scratch" }> = [];
       const diskEntries: Array<{ idx: number; rawEntry: string }> = [];
       for (let idx = 0; idx < request.paths!.length; idx++) {
         const rawEntry = request.paths![idx]!;
-        if (isBatchFrameUri(rawEntry)) frameEntries.push({ idx, rawEntry });
+        if (isBatchFrameUri(rawEntry)) virtualEntries.push({ idx, rawEntry, kind: "frame" });
+        else if (isBatchScratchCell(rawEntry)) virtualEntries.push({ idx, rawEntry, kind: "scratch" });
         else diskEntries.push({ idx, rawEntry });
       }
 
@@ -2163,29 +2297,31 @@ export function registerReadTool(
       }
 
       let result = diskResult;
-      if (frameEntries.length > 0) {
+      if (virtualEntries.length > 0) {
         const remappedDiskFiles = diskResult.files.map((f: any) => ({
           ...f,
           requestIndexes: Array.isArray(f.requestIndexes)
             ? f.requestIndexes.map((di: number) => resolvedDiskPaths[di]?.idx ?? di)
             : f.requestIndexes,
         }));
-        let frameShown = 0;
-        let frameErrors = 0;
-        let frameComplete = true;
-        const frameFiles: any[] = [];
-        for (const fe of frameEntries) {
-          const resolved = resolveFrameBatchItem(fe.idx, fe.rawEntry);
+        let virtualShown = 0;
+        let virtualErrors = 0;
+        let virtualComplete = true;
+        const virtualFiles: any[] = [];
+        for (const ve of virtualEntries) {
+          const resolved = ve.kind === "scratch"
+            ? resolveScratchCellBatchItem(ve.idx, ve.rawEntry)
+            : resolveFrameBatchItem(ve.idx, ve.rawEntry);
           if (resolved.ok) {
-            frameShown++;
-            if (resolved.complete === false) frameComplete = false;
+            virtualShown++;
+            if (resolved.complete === false) virtualComplete = false;
           } else {
-            frameErrors++;
-            frameComplete = false;
+            virtualErrors++;
+            virtualComplete = false;
           }
-          frameFiles.push(resolved.file);
+          virtualFiles.push(resolved.file);
         }
-        const mergedFiles = [...remappedDiskFiles, ...frameFiles].sort((a, b) => {
+        const mergedFiles = [...remappedDiskFiles, ...virtualFiles].sort((a, b) => {
           const ai = Array.isArray(a.requestIndexes) && a.requestIndexes.length > 0 ? Math.min(...a.requestIndexes) : 0;
           const bi = Array.isArray(b.requestIndexes) && b.requestIndexes.length > 0 ? Math.min(...b.requestIndexes) : 0;
           return ai - bi;
@@ -2199,11 +2335,11 @@ export function registerReadTool(
           counts: {
             requested: request.paths!.length,
             groups: mergedFiles.length,
-            shown: diskResult.counts.shown + frameShown,
-            errors: diskResult.counts.errors + frameErrors,
+            shown: diskResult.counts.shown + virtualShown,
+            errors: diskResult.counts.errors + virtualErrors,
             omitted: diskResult.counts.omitted,
           },
-          complete: diskResult.complete && frameComplete && frameErrors === 0,
+          complete: diskResult.complete && virtualComplete && virtualErrors === 0,
         };
       }
       let batchText = batchHints.length > 0 ? `${batchHints.join("\n")}\n${result.text}` : result.text;

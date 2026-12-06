@@ -147,7 +147,7 @@ export function projectNavigationGraphDbPath(root: string, env: Env = process.en
   return join(externalProjectStateDir(root, env, home), "graph.sqlite");
 }
 
-/** True when `targetPath` is a dangerous system/home root (NOT a subdirectory like `/tmp/mkdtemp-xxx`). */
+/** True when `targetPath` is a dangerous system/home/top-level temp root (NOT a subdirectory like `/tmp/mkdtemp-xxx`). */
 export function isDangerousScanRoot(targetPath: string, options: { home?: string; env?: Env } = {}): boolean {
   const env = options.env ?? process.env;
   const resolvedTarget = canonicalNavPath(targetPath);
@@ -159,12 +159,20 @@ export function isDangerousScanRoot(targetPath: string, options: { home?: string
   if (homeRel === "" || (!isAbsolute(homeRel) && homeRel !== ".." && !homeRel.startsWith(`..${sep}`))) {
     return true;
   }
-  // Keep ONLY root `/`, `/Users`/`/home` ancestors of $HOME, bare `$HOME` itself, and `/System` blocked
-  // from unbounded root walks. Subdirs and user/temp workspaces (`/tmp`, `~/Desktop`, `~/Documents`, etc.) are valid!
+  // Keep ONLY root `/`, `/Users`/`/home` ancestors of $HOME, bare `$HOME` itself, `/System`,
+  // and bare top-level temp/var roots blocked from unbounded root walks.
+  // Every subdirectory (e.g., `/tmp/my-proj`, `/tmp/mkdtemp-*`, `~/Desktop`, `~/Documents`) stays 100% allowed!
   const dangerousExact = new Set<string>([
     "/Users",
     "/home",
     "/System",
+    "/tmp",
+    "/private/tmp",
+    canonicalNavPath(tmpdir()),
+    "/var",
+    "/private/var",
+    "/var/folders",
+    "/private/var/folders",
   ]);
   return dangerousExact.has(resolvedTarget);
 }

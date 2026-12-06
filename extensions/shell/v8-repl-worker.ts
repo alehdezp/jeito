@@ -6,14 +6,19 @@
 //   3. Parallel call isolation (`activeMainEvals > 0` -> prototype-shadowed `vm.createContext` reading `lexicalMirror`)
 //   4. Fast in-process `reset()` (fresh `vm.Context`, same OS process) + RSS telemetry (512 MB soft warning)
 import { AsyncLocalStorage } from "node:async_hooks";
+import nodeAssert from "node:assert/strict";
+import * as nodeCrypto from "node:crypto";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as inspector from "node:inspector/promises";
 import { createRequire, isBuiltin, registerHooks, SourceMap, stripTypeScriptTypes } from "node:module";
+import * as nodeOs from "node:os";
 import { homedir, tmpdir } from "node:os";
+import * as nodePath from "node:path";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { relative, sep } from "node:path";
+import * as nodeUrl from "node:url";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import { isDate, isMap, isNativeError, isRegExp, isSet } from "node:util/types";
@@ -1544,6 +1549,166 @@ const GUARDED_FS_SYM = Symbol.for("jeito.v8repl.guardedFs.v1");
 const GUARDED_FS_PROMISES_SYM = Symbol.for("jeito.v8repl.guardedFsPromises.v1");
 const SAFE_PROCESS_SYM = Symbol.for("jeito.v8repl.safeProcess.v1");
 
+const AMBIENT_CRYPTO = Object.freeze({
+  ...nodeCrypto,
+  subtle: globalThis.crypto?.subtle ?? (nodeCrypto.webcrypto as any)?.subtle,
+  getRandomValues: typeof globalThis.crypto?.getRandomValues === "function"
+    ? globalThis.crypto.getRandomValues.bind(globalThis.crypto)
+    : (nodeCrypto.webcrypto as any)?.getRandomValues?.bind(nodeCrypto.webcrypto),
+  randomUUID: nodeCrypto.randomUUID,
+});
+
+const COLLECTION_DELEGATE_METHODS = [
+  "map",
+  "filter",
+  "find",
+  "some",
+  "every",
+  "includes",
+  "at",
+  "slice",
+  "flatMap",
+  "forEach",
+] as const;
+
+function splitReadLogicalLines(src: string): string[] {
+  if (src.length === 0) return [];
+  const normalized = src.replace(/\r\n/g, "\n");
+  const parts = normalized.split("\n");
+  if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+  return parts;
+}
+
+function decorateReadResult<T>(obj: T): T {
+  if (!obj || typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) {
+    for (const item of obj) decorateReadResult(item);
+    return obj;
+  }
+  const rec = obj as Record<string, unknown>;
+  if (Array.isArray(rec.files)) {
+    for (const item of rec.files) decorateReadResult(item);
+    return obj;
+  }
+  if (rec.ok === false || rec.status === "error") return obj;
+  const hasRaw = Object.prototype.hasOwnProperty.call(rec, "rawText");
+  const hasText = Object.prototype.hasOwnProperty.call(rec, "text");
+  if (!hasRaw && !hasText) return obj;
+  const getSource = (self: any): string => {
+    if (typeof self.rawText === "string") return self.rawText;
+    if (typeof self.text === "string") return self.text;
+    return "";
+  };
+  let cachedSrc: string | undefined;
+  let cachedLines: string[] | undefined;
+  const getLines = (self: any): string[] => {
+    const src = getSource(self);
+    if (cachedLines !== undefined && cachedSrc === src) return cachedLines;
+    cachedSrc = src;
+    cachedLines = splitReadLogicalLines(src);
+    return cachedLines;
+  };
+  const def = (k: string | symbol, descriptor: PropertyDescriptor) => {
+    if (Object.prototype.hasOwnProperty.call(rec, k)) return;
+    try {
+      Object.defineProperty(rec, k, { enumerable: false, configurable: true, ...descriptor });
+    } catch {}
+  };
+  def("lines", {
+    get() { return getLines(this); },
+  });
+  def("json", {
+    value(this: Record<string, unknown>) {
+      const src = getSource(this).trim();
+      const pathStr = typeof this.path === "string" ? this.path : "";
+      const isJsonl = /\.(?:jsonl|ndjson)(?:[:?#]|$)/i.test(pathStr);
+      const parseJsonLines = (text: string): unknown[] =>
+        splitReadLogicalLines(text)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0)
+          .map((l) => JSON.parse(l));
+      if (isJsonl) {
+        if (!src) return [];
+        try {
+          return parseJsonLines(src);
+        } catch (lineErr) {
+          try {
+            return JSON.parse(src);
+          } catch {
+            throw lineErr;
+          }
+        }
+      }
+      try {
+        return JSON.parse(src);
+      } catch (singleErr) {
+        const nonEmpty = splitReadLogicalLines(src).map((l) => l.trim()).filter((l) => l.length > 0);
+        if (nonEmpty.length >= 2) {
+          try {
+            return nonEmpty.map((l) => JSON.parse(l));
+          } catch {}
+        }
+        throw singleErr;
+      }
+    },
+  });
+  def("at", {
+    value(index: number) { return getLines(this).at(index); },
+  });
+  def("slice", {
+    value(start?: number, end?: number) { return getLines(this).slice(start, end); },
+  });
+  def(Symbol.iterator, {
+    value() { return getLines(this)[Symbol.iterator](); },
+  });
+  def("toString", {
+    value() { return getSource(this); },
+  });
+  return obj;
+}
+
+function decorateCollectionResult<T>(obj: T, prop: "entries" | "matches" | "hits"): T {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const rec = obj as Record<string, unknown>;
+  const getArr = (self: any): unknown[] | null => {
+    if (Array.isArray(self[prop])) return self[prop];
+    if (prop === "matches" && self.mode === "ranked" && Array.isArray(self.targets)) return self.targets;
+    return null;
+  };
+  if (!getArr(rec)) return obj;
+  const def = (k: string | symbol, descriptor: PropertyDescriptor) => {
+    if (Object.prototype.hasOwnProperty.call(rec, k)) return;
+    try {
+      Object.defineProperty(rec, k, { enumerable: false, configurable: true, ...descriptor });
+    } catch {}
+  };
+  def(Symbol.iterator, {
+    value() {
+      const a = getArr(this) ?? [];
+      return a[Symbol.iterator]();
+    },
+  });
+  def("length", {
+    get() {
+      const a = getArr(this);
+      return a ? a.length : 0;
+    },
+  });
+  for (const m of COLLECTION_DELEGATE_METHODS) {
+    def(m, {
+      value(...args: unknown[]) {
+        const a = (getArr(this) ?? []) as any;
+        return a[m](...args);
+      },
+    });
+  }
+  return obj;
+}
+
+function decorateListResult<T>(obj: T): T {
+  return decorateCollectionResult(obj, "entries");
+}
+
 function blockedFetch(): never {
   const err = new Error("Raw network access ('fetch') is disabled in read-only sandbox; use approved harness tools instead.") as NodeJS.ErrnoException;
   err.code = "ERR_READONLY_NETWORK_BLOCKED";
@@ -2435,6 +2600,7 @@ export interface V8ReplEvalResponse {
   promotedFunctions?: Array<{ name: string; path: string }>;
   readPaths?: string[];
   promptsRead?: boolean;
+  reuseHint?: string;
 }
 
 export class V8ReplEngine {
@@ -2466,6 +2632,8 @@ export class V8ReplEngine {
   private currentSessionSnapshot: SessionSnapshotPayload = {};
   private currentCallData: unknown = undefined;
   private lastEvalValue: unknown = undefined;
+  private reuseHintEmissions = 0;
+  private cryptoOverridden = false;
   private readonly originalHostWebGlobals = new Map<string, PropertyDescriptor | undefined>();
   private hostWebGlobalsSnapshotted = false;
 
@@ -2552,8 +2720,20 @@ export class V8ReplEngine {
   private installSyncedWebGlobals(target: Record<string, unknown>): void {
     for (const key of V8ReplEngine.SYNCED_WEB_GLOBALS) {
       if (this.readOnly && key === "fetch") continue;
+      if (key === "crypto") {
+        Object.defineProperty(target, key, {
+          enumerable: true,
+          configurable: true,
+          get: () => (this.cryptoOverridden ? (globalThis as Record<string, unknown>).crypto : AMBIENT_CRYPTO),
+          set: (val: unknown) => {
+            this.cryptoOverridden = true;
+            this.setHostWebGlobal(key, val);
+          },
+        });
+        continue;
+      }
       Object.defineProperty(target, key, {
-        enumerable: key === "fetch" || key === "crypto",
+        enumerable: key === "fetch",
         configurable: true,
         get: () => (globalThis as Record<string, unknown>)[key],
         set: (val: unknown) => {
@@ -2568,6 +2748,7 @@ export class V8ReplEngine {
       if (this.readOnly && key === "fetch") continue;
       const desc = Object.getOwnPropertyDescriptor(this.mainGlobals, key);
       if (desc && !desc.get && !desc.set && "value" in desc) {
+        if (key === "crypto") this.cryptoOverridden = true;
         this.setHostWebGlobal(key, desc.value);
         this.installSyncedWebGlobals(this.mainGlobals);
       }
@@ -2727,7 +2908,33 @@ export class V8ReplEngine {
       AbortSignal,
       atob,
       btoa,
-      crypto: globalThis.crypto,
+      crypto: AMBIENT_CRYPTO,
+      // Shadowable ambient Node stdlib globals (writable & configurable on globalThis; never lexical const/let)
+      path: nodePath,
+      os: nodeOs,
+      url: nodeUrl,
+      assert: nodeAssert,
+      join: nodePath.join,
+      resolve: nodePath.resolve,
+      dirname: nodePath.dirname,
+      basename: nodePath.basename,
+      extname: nodePath.extname,
+      relative: nodePath.relative,
+      homedir: nodeOs.homedir,
+      tmpdir: nodeOs.tmpdir,
+      createHash: nodeCrypto.createHash,
+      randomUUID: nodeCrypto.randomUUID,
+      readFileSync: GUARDED_FS.readFileSync,
+      existsSync: GUARDED_FS.existsSync,
+      readdirSync: GUARDED_FS.readdirSync,
+      statSync: GUARDED_FS.statSync,
+      ...(!this.readOnly
+        ? {
+            writeFileSync: GUARDED_FS.writeFileSync,
+            mkdirSync: GUARDED_FS.mkdirSync,
+            copyFileSync: GUARDED_FS.copyFileSync,
+          }
+        : {}),
       fetch: this.readOnly ? blockedFetch : globalThis.fetch,
       WebSocket: this.readOnly ? BlockedWebSocket : (globalThis as any).WebSocket,
       __import: (spec: string) => resolveAndImport(spec, this.defaultCwd, this.sessionDir, this.readOnly),
@@ -2827,6 +3034,10 @@ export class V8ReplEngine {
         }
         throw new Error(res.error || `Tool '${tool}' failed`);
       }
+      if (tool === "read") return decorateReadResult(res.value);
+      if (tool === "find" || tool === "ls") return decorateListResult(res.value);
+      if (tool === "grep") return decorateCollectionResult(res.value, "matches");
+      if (tool === "docs_search") return decorateCollectionResult(res.value, "hits");
       return res.value;
     };
 
@@ -3604,6 +3815,8 @@ export class V8ReplEngine {
     this.hydrationNoticeEmitted = false;
     this.wsLoadedModules.clear();
     this.lastEvalValue = undefined;
+    this.reuseHintEmissions = 0;
+    this.cryptoOverridden = false;
     if (this.sessionDir && !this.readOnly) {
       try { REAL_FS.rmSync(join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME), { force: true }); } catch {}
     }
@@ -4700,6 +4913,16 @@ export class V8ReplEngine {
 
     const isolated = this.activeMainEvals > 0;
     const beforeBindings = !isolated ? await this.snapshotMainBindings() : null;
+    const beforeLongStringsByKey = new Map<string, string>();
+    const beforeLongStringValues = new Map<string, string>();
+    if (!isolated && beforeBindings && this.reuseHintEmissions < 2) {
+      for (const [k, v] of beforeBindings.entries()) {
+        if (typeof v === "string" && v.length >= 28) {
+          beforeLongStringsByKey.set(k, v);
+          if (!beforeLongStringValues.has(v)) beforeLongStringValues.set(v, k);
+        }
+      }
+    }
     const referencedIdents = !isolated ? extractCodeIdentifiers(req.code) : new Set<string>();
     const freshlyDeclared = !isolated ? extractFreshlyDeclaredOrImportedNames(req.code) : new Set<string>();
     const staleNotices: string[] = [];
@@ -4805,6 +5028,7 @@ export class V8ReplEngine {
       }
       const promotedFunctions: Array<{ name: string; path: string }> = [];
       const heapUpdatedNames: string[] = [];
+      let reuseHint: string | undefined;
       if (alsCtx.wsLoadedNames && alsCtx.wsLoadedNames.size > 0) {
         for (const wsName of alsCtx.wsLoadedNames) heapUpdatedNames.push(wsName);
       }
@@ -4814,6 +5038,16 @@ export class V8ReplEngine {
         }
         await this.syncLexicalMirror();
         const afterBindings = await this.snapshotMainBindings();
+        if (this.reuseHintEmissions < 2) {
+          reuseHint = detectLiveHeapReuseHint(
+            req.code,
+            beforeLongStringsByKey,
+            beforeLongStringValues,
+            afterBindings,
+            !this.readOnly,
+          );
+          if (reuseHint) this.reuseHintEmissions++;
+        }
         const runId = req.runId || `cm-${this.evalCount}`;
         const readPathsArr = [...alsCtx.readPaths];
         const readPathMtimes = this.snapshotPathMtimes(readPathsArr);
@@ -4884,6 +5118,7 @@ export class V8ReplEngine {
         ...(promotedFunctions.length > 0 ? { promotedFunctions } : {}),
         ...(alsCtx.readPaths.size > 0 ? { readPaths: [...alsCtx.readPaths] } : {}),
         ...(alsCtx.promptsRead ? { promptsRead: true } : {}),
+        ...(reuseHint ? { reuseHint } : {}),
       };
     } catch (err: any) {
       if (!this.hydrationNoticeEmitted) {
@@ -5086,6 +5321,9 @@ const STANDARD_GLOBALS = new Set([
   "all", "batch", "Pipe", "s", "session", "ego", "s1", "verify", "tx", "data",
   "probe", "refactor", "git", "gh", "fs", "frames", "spill", "lib", "sessions", "intent",
   "graph", "code", "docs", "visual", "delta", "web", "survey", "store", "load", "tools", "reset",
+  "path", "os", "url", "assert", "join", "resolve", "dirname", "basename", "extname", "relative",
+  "homedir", "tmpdir", "createHash", "randomUUID", "readFileSync", "existsSync", "readdirSync", "statSync",
+  "writeFileSync", "mkdirSync", "copyFileSync",
 ]);
 
 function stripStringsAndComments(code: string): string {
@@ -5171,6 +5409,124 @@ function extractFreshlyDeclaredOrImportedNames(code: string): Set<string> {
   }
   return out;
 }
+
+const AMBIENT_FS_RO_NAMES = new Set(["readFileSync", "existsSync", "readdirSync", "statSync"]);
+const AMBIENT_FS_RW_NAMES = new Set(["readFileSync", "existsSync", "readdirSync", "statSync", "writeFileSync", "mkdirSync", "copyFileSync"]);
+const AMBIENT_PATH_NAMES = new Set(["join", "resolve", "dirname", "basename", "extname", "relative"]);
+const AMBIENT_OS_NAMES = new Set(["homedir", "tmpdir"]);
+const AMBIENT_CRYPTO_NAMES = new Set(["createHash", "randomUUID"]);
+
+function extractTopLevelConstLetNames(code: string): Set<string> {
+  const out = new Set<string>();
+  const cleaned = stripJsCommentsForDepScan(code);
+  const directRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = directRe.exec(cleaned)) !== null) {
+    if (m[1]) out.add(m[1]);
+  }
+  const objRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let)[ \t]*\{([^}\r\n]+)\}[ \t]*=/g;
+  while ((m = objRe.exec(cleaned)) !== null) {
+    for (const part of m[1]!.split(",").map((s) => s.trim()).filter(Boolean)) {
+      const noDefault = part.split("=")[0]!.trim().replace(/^\.\.\./, "");
+      const colonParts = noDefault.split(":").map((s) => s.trim());
+      const localName = colonParts.length >= 2 ? colonParts[1]! : colonParts[0]!;
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(localName)) out.add(localName);
+    }
+  }
+  const arrRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let)[ \t]*\[([^\]\r\n]+)\][ \t]*=/g;
+  while ((m = arrRe.exec(cleaned)) !== null) {
+    for (const part of m[1]!.split(",").map((s) => s.trim()).filter(Boolean)) {
+      const localName = part.split("=")[0]!.trim().replace(/^\.\.\./, "");
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(localName)) out.add(localName);
+    }
+  }
+  return out;
+}
+
+function extractRedundantAmbientImportLabels(code: string, allowFsWrite: boolean): string[] {
+  const cleaned = stripJsCommentsForDepScan(code);
+  const importRe = /(?:^|[;\n])[ \t]*import[ \t]+([^;\n"']+?)[ \t]+from[ \t]+["'](node:)?(fs|path|os|crypto)["']/g;
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const fsSet = allowFsWrite ? AMBIENT_FS_RW_NAMES : AMBIENT_FS_RO_NAMES;
+  let m: RegExpExecArray | null;
+  while ((m = importRe.exec(cleaned)) !== null) {
+    const clause = m[1]!.trim();
+    if (/^type(?:\s+\{|\s+\*|\s+[A-Za-z_$])/.test(clause)) continue;
+    const mod = m[3]!;
+    const braceIdx = clause.indexOf("{");
+    const hasDefaultOrNs = braceIdx !== 0;
+    const namedExports: string[] = [];
+    if (braceIdx >= 0) {
+      const closeBrace = clause.indexOf("}", braceIdx);
+      const inner = closeBrace >= 0 ? clause.slice(braceIdx + 1, closeBrace) : clause.slice(braceIdx + 1);
+      for (const part of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (/^type\s+(?!as\b)/.test(part)) continue;
+        const asM = /^([A-Za-z_$][\w$]*)\s+as\s+[A-Za-z_$][\w$]*$/.exec(part);
+        if (asM?.[1]) namedExports.push(asM[1]);
+        else if (/^[A-Za-z_$][\w$]*$/.test(part)) namedExports.push(part);
+      }
+    }
+    let redundant = false;
+    if (mod === "fs") {
+      redundant = namedExports.some((n) => fsSet.has(n));
+    } else if (mod === "path") {
+      redundant = hasDefaultOrNs || namedExports.some((n) => AMBIENT_PATH_NAMES.has(n));
+    } else if (mod === "os") {
+      redundant = hasDefaultOrNs || namedExports.some((n) => AMBIENT_OS_NAMES.has(n));
+    } else if (mod === "crypto") {
+      redundant = hasDefaultOrNs || namedExports.some((n) => AMBIENT_CRYPTO_NAMES.has(n));
+    }
+    if (redundant && !seen.has(mod)) {
+      seen.add(mod);
+      found.push(mod);
+    }
+  }
+  return found;
+}
+
+function detectLiveHeapReuseHint(
+  code: string,
+  beforeLongStringsByKey: Map<string, string>,
+  beforeLongStringValues: Map<string, string>,
+  afterBindings: Map<string, unknown>,
+  allowFsWrite: boolean,
+): string | undefined {
+  const dupNames: string[] = [];
+  const seenDups = new Set<string>();
+  if (beforeLongStringsByKey.size > 0) {
+    const declared = extractTopLevelConstLetNames(code);
+    for (const name of declared) {
+      const val = afterBindings.get(name);
+      if (typeof val !== "string" || val.length < 28) continue;
+      if (beforeLongStringsByKey.get(name) === val) {
+        if (!seenDups.has(name)) {
+          seenDups.add(name);
+          dupNames.push(name);
+        }
+      } else {
+        const existingName = beforeLongStringValues.get(val);
+        if (existingName && !seenDups.has(existingName)) {
+          seenDups.add(existingName);
+          dupNames.push(existingName);
+        }
+      }
+    }
+  }
+  const redundantMods = extractRedundantAmbientImportLabels(code, allowFsWrite);
+  if (dupNames.length === 0 && redundantMods.length === 0) return undefined;
+  const parts: string[] = [];
+  if (dupNames.length > 0) {
+    const shown = dupNames.slice(0, 3).join(", ");
+    const extra = dupNames.length > 3 ? ` +${dupNames.length - 3}` : "";
+    parts.push(`${shown}${extra} already live on heap`);
+  }
+  if (redundantMods.length > 0) {
+    parts.push(`${redundantMods.join("/")} preloaded`);
+  }
+  return `[reuse: ${parts.join("; ")} — reuse bindings directly without re-declaring]`;
+}
+
 function classifyHeapValue(val: unknown): { kind: HeapBindingRecord["kind"]; summary: string } {
   if (typeof val === "function") {
     const dualArr = (val as any)[DUAL_ARRAY_TARGET_SYM];

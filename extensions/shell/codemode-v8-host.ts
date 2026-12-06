@@ -886,6 +886,7 @@ export function formatV8ReplResult(
       ...(evalRes.heapHydratedNames?.length ? { heapHydratedNames: evalRes.heapHydratedNames } : {}),
       ...(evalRes.heapBindingsCount ? { heapBindingsCount: evalRes.heapBindingsCount } : {}),
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
+      ...(evalRes.reuseHint ? { reuseHint: evalRes.reuseHint } : {}),
     },
     details: {
       status: "completed",
@@ -901,6 +902,7 @@ export function formatV8ReplResult(
       ...(evalRes.heapHydratedNames?.length ? { heapHydratedNames: evalRes.heapHydratedNames } : {}),
       ...(evalRes.heapBindingsCount ? { heapBindingsCount: evalRes.heapBindingsCount } : {}),
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
+      ...(evalRes.reuseHint ? { reuseHint: evalRes.reuseHint } : {}),
       ...(clonedFrom ? { clonedFrom } : {}),
       ...(subCallLsp ? { subCallLsp } : {}),
     },
