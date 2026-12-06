@@ -12,7 +12,7 @@ use crate::output::ToolOutput;
 use crate::read::resolver::ModuleResolver;
 use crate::session::Session;
 
-pub(crate) const READ_ONLY_OPERATIONS: [&str; 16] = [
+pub(crate) const READ_ONLY_OPERATIONS: [&str; 17] = [
     "pi_nav_search",
     "pi_nav_files",
     "pi_nav_ls",
@@ -26,6 +26,7 @@ pub(crate) const READ_ONLY_OPERATIONS: [&str; 16] = [
     "pi_nav_session",
     "pi_nav_symbol_range",
     "pi_nav_outline",
+    "pi_nav_resolve_declaration",
     "pi_nav_resolve_imports",
     "pi_nav_graph_sync",
     "pi_nav_graph_query",
@@ -224,6 +225,7 @@ fn rooted_args(
         "pi_nav_files" | "pi_nav_grok" | "pi_nav_map" => &["scope"],
         "pi_nav_ls" | "pi_nav_deps" => &["path", "scope"],
         "pi_nav_read" | "pi_nav_symbol_range" | "pi_nav_resolve_imports" => &["path"],
+        "pi_nav_resolve_declaration" => &["fromFile", "path"],
         "pi_nav_outline" if args.get("suppliedSource").and_then(Value::as_str).is_none() => &["path"],
         "pi_nav_diff" => &["a", "b", "patch"],
 
@@ -414,6 +416,10 @@ pub(crate) fn dispatch_read_only(
         }
         "pi_nav_resolve_imports" => {
             ops::tool_resolve_imports_output(&args, &session.resolver, context)
+                .map_err(NativeError::from_operation)
+        }
+        "pi_nav_resolve_declaration" => {
+            ops::tool_resolve_declaration_output(&args, &session.resolver, &session.cache, context)
                 .map_err(NativeError::from_operation)
         }
         "pi_nav_graph_sync" => {

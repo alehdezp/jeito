@@ -29,7 +29,7 @@ use crate::types::{FileType, Lang, OutlineEntry, OutlineKind};
 use crate::walk::{self, EntryKind, Visibility, WalkOptions};
 
 const GRAPH_APP_ID: i32 = 0x5049_4E47; // "PING"
-const GRAPH_SCHEMA_VERSION: i32 = 2;
+const GRAPH_SCHEMA_VERSION: i32 = 3;
 const MAX_GRAPH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const HITS_ITERATIONS: usize = 15;
 const MAX_BARREL_HOPS: usize = 4;
@@ -513,31 +513,31 @@ pub(crate) fn open_graph_reader(db_path: &Path) -> Result<Option<Connection>, St
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct NodeRecord {
-    id: String,
-    file_path: String,
-    kind: String,
-    name: String,
-    qualified_name: String,
-    receiver_type: Option<String>,
-    signature: String,
-    is_exported: bool,
-    start_line: u32,
-    end_line: u32,
-    start_column: u32,
-    end_column: u32,
+pub(crate) struct NodeRecord {
+    pub(crate) id: String,
+    pub(crate) file_path: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) qualified_name: String,
+    pub(crate) receiver_type: Option<String>,
+    pub(crate) signature: String,
+    pub(crate) is_exported: bool,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) start_column: u32,
+    pub(crate) end_column: u32,
 }
 
 #[derive(Debug, Clone)]
-struct RawRefRecord {
-    source_file: String,
-    source_id: String,
-    ref_kind: String,
-    target_name: String,
-    target_hint: String,
-    alias: String,
-    line: u32,
-    col: u32,
+pub(crate) struct RawRefRecord {
+    pub(crate) source_file: String,
+    pub(crate) source_id: String,
+    pub(crate) ref_kind: String,
+    pub(crate) target_name: String,
+    pub(crate) target_hint: String,
+    pub(crate) alias: String,
+    pub(crate) line: u32,
+    pub(crate) col: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -612,7 +612,7 @@ fn rel_posix(path: &Path, root: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn file_node_id(rel_path: &str) -> String {
+pub(crate) fn file_node_id(rel_path: &str) -> String {
     format!("{rel_path}::<file>")
 }
 
@@ -975,12 +975,23 @@ fn extract_bytes_graph(
         }
     }
 
+    // Single-pass implicit `@contract` edge extraction (`qp:*`, `storage:*`, `ctx:*`, `env:*`)
+    // reusing the already-parsed Tree-sitter AST (`0` extra parses, `0` new SQLite tables).
+    super::contracts::extract_file_contracts(
+        lang,
+        tree.root_node(),
+        content.as_bytes(),
+        rel_path,
+        &nodes,
+        &mut raw_refs,
+    );
+
     // Deduplicate & drop ultra-generic stdlib noise refs per file before persistence (5-8x smaller DB & faster sync)
     // Also deduplicate extracted `nodes` by `n.id` so `nodes` (PRIMARY KEY) and `nodes_fts` (no PK)
     // can never drift on duplicate-line definitions (e.g. bash/sh scripts emitting the same `name@line` twice).
     let mut seen_node_id: HashSet<String> = HashSet::with_capacity(nodes.len());
     nodes.retain(|n| seen_node_id.insert(n.id.clone()));
-    let mut seen_ref: HashSet<(String, String, String, String)> = HashSet::with_capacity(raw_refs.len());
+    let mut seen_ref: HashSet<(String, String, String, String, u32)> = HashSet::with_capacity(raw_refs.len());
     let mut compact_refs: Vec<RawRefRecord> = Vec::with_capacity(raw_refs.len() / 2 + 8);
     for r in raw_refs {
         if matches!(r.ref_kind.as_str(), "call" | "field_access" | "value_ref")
@@ -989,11 +1000,17 @@ fn extract_bytes_graph(
             continue;
         }
         if !matches!(r.ref_kind.as_str(), "import" | "type_import" | "reexport" | "type_reexport") {
+            let line_key = if matches!(r.ref_kind.as_str(), "contract_write" | "contract_read") {
+                r.line
+            } else {
+                0
+            };
             let key = (
                 r.source_id.clone(),
                 r.ref_kind.clone(),
                 r.target_name.clone(),
                 r.target_hint.clone(),
+                line_key,
             );
             if !seen_ref.insert(key) {
                 continue;
@@ -4902,6 +4919,20 @@ fn resolve_file_refs(
         if target_name.is_empty() {
             continue;
         }
+        if matches!(r.ref_kind.as_str(), "contract_write" | "contract_read") {
+            out_edges.push(EdgeRecord {
+                source_id: r.source_id.clone(),
+                target_id: format!("{}::{target_name}", super::contracts::CONTRACT_TARGET_FILE),
+                source_file: source_file.to_string(),
+                target_file: super::contracts::CONTRACT_TARGET_FILE.into(),
+                kind: r.ref_kind.clone(),
+                line: r.line,
+                col: r.col,
+                confidence: 1.0,
+                target_symbol: target_name.to_string(),
+            });
+            continue;
+        }
 
         // Fast path A: Go qualified reference (`pkgAlias.Symbol`)
         if is_go && !r.target_hint.is_empty() {
@@ -5916,7 +5947,7 @@ fn compute_hits_in_memory(
 
     let mut edges_weighted: Vec<(usize, usize, f64)> = Vec::with_capacity(edges.len() * 2);
     for e in edges {
-        if e.source_file == e.target_file {
+        if e.source_file == e.target_file || e.target_file == super::contracts::CONTRACT_TARGET_FILE {
             continue;
         }
         let base_w = match e.kind.as_str() {
@@ -6062,7 +6093,7 @@ fn compute_and_store_hits(conn: &Connection) -> Result<usize, String> {
             })
             .map_err(|e| format!("hits edges map: {e}"))?;
         for (src_id, tgt_id, src_file, tgt_file, kind) in rows.flatten() {
-            if src_file == tgt_file {
+            if src_file == tgt_file || tgt_file == super::contracts::CONTRACT_TARGET_FILE {
                 continue;
             }
             let base_w = match kind.as_str() {
@@ -6883,7 +6914,10 @@ fn collect_persistable_raw_refs<'a>(
     }
     let mut keep: Vec<&'a RawRefRecord> = Vec::with_capacity(raw_refs.len() / 3 + 8);
     for r in raw_refs {
-        let should_keep = matches!(r.ref_kind.as_str(), "import" | "type_import" | "reexport" | "type_reexport" | "implements")
+        let should_keep = matches!(
+            r.ref_kind.as_str(),
+            "import" | "type_import" | "reexport" | "type_reexport" | "implements" | "contract_write" | "contract_read"
+        )
             || r.alias == "embedded"
             || cross_file_sites.contains(&(r.line, r.col))
             || (!r.target_hint.is_empty() && workspace_import_aliases.contains(r.target_hint.as_str()))
@@ -6933,15 +6967,21 @@ fn apply_extracts_and_resolve(
         }
         raw_edges.extend(compute_go_structural_implements(&catalog));
 
-        let mut seen_edge: HashSet<(String, String, String, String)> =
+        let mut seen_edge: HashSet<(String, String, String, String, u32)> =
             HashSet::with_capacity(raw_edges.len());
         let mut deduped_edges: Vec<EdgeRecord> = Vec::with_capacity(raw_edges.len());
         for e in raw_edges {
+            let line_key = if e.target_file == super::contracts::CONTRACT_TARGET_FILE {
+                e.line
+            } else {
+                0
+            };
             let key = (
                 e.source_id.clone(),
                 e.target_id.clone(),
                 e.kind.clone(),
                 e.target_symbol.clone(),
+                line_key,
             );
             if seen_edge.insert(key) {
                 deduped_edges.push(e);
@@ -7565,7 +7605,7 @@ fn apply_extracts_and_resolve(
         new_edges.extend(compute_go_structural_implements(&catalog));
     }
 
-    let mut seen_edge: HashSet<(String, String, String, String)> =
+    let mut seen_edge: HashSet<(String, String, String, String, u32)> =
         HashSet::with_capacity(new_edges.len());
     {
         let mut ins_edge = tx
@@ -7575,11 +7615,17 @@ fn apply_extracts_and_resolve(
             )
             .map_err(|e| format!("ins_edge: {e}"))?;
         for e in new_edges {
+            let line_key = if e.target_file == super::contracts::CONTRACT_TARGET_FILE {
+                e.line
+            } else {
+                0
+            };
             let key = (
                 e.source_id.clone(),
                 e.target_id.clone(),
                 e.kind.clone(),
                 e.target_symbol.clone(),
+                line_key,
             );
             if !seen_edge.insert(key) {
                 continue;
@@ -7716,7 +7762,7 @@ fn parse_target_spec(raw: &str, canonical_root: &Path) -> (String, Option<String
     (rel, sym)
 }
 
-fn read_line_preview(canonical_root: &Path, rel_path: &str, line: u32) -> String {
+pub(crate) fn read_line_preview(canonical_root: &Path, rel_path: &str, line: u32) -> String {
     if line == 0 {
         return String::new();
     }
@@ -7742,7 +7788,7 @@ fn read_line_preview(canonical_root: &Path, rel_path: &str, line: u32) -> String
         .unwrap_or_default()
 }
 
-fn node_display_symbol(node_id: &str) -> Option<String> {
+pub(crate) fn node_display_symbol(node_id: &str) -> Option<String> {
     let rest = node_id.split_once("::")?.1;
     if rest == "<file>" {
         return None;
@@ -7972,6 +8018,7 @@ pub(crate) fn query_graph_with_resolver(
         "did_you_mean_cold" => crate::index::graph_wave3a::query_did_you_mean_cold(&canonical_root, args, context),
         "file_symbol_spans" => crate::index::graph_wave3a::query_file_symbol_spans(&conn, &canonical_root, args),
         "ranked_nodes" => crate::index::graph_wave3a::query_ranked_nodes(&conn, &canonical_root, args),
+        "contracts" => super::contracts::query_contracts(&conn, &canonical_root, args, GRAPH_SCHEMA_VERSION),
         other => Err(format!("unknown graphQuery op: {other}")),
     }
 }
@@ -9755,7 +9802,7 @@ fn query_bridge(
     let mut out_stmt = conn
         .prepare(
             "SELECT source_id, target_id, target_file, kind, line, target_symbol
-             FROM edges WHERE source_file = ?1 AND target_file != ?1
+             FROM edges WHERE source_file = ?1 AND target_file != ?1 AND target_file != '@contract'
              ORDER BY CASE kind WHEN 'calls' THEN 0 WHEN 'implements' THEN 1 WHEN 'imports' THEN 2 WHEN 'reexports' THEN 3 ELSE 4 END
              LIMIT 1000",
         )
@@ -9763,7 +9810,7 @@ fn query_bridge(
     let mut in_stmt = conn
         .prepare(
             "SELECT source_id, target_id, source_file, kind, line, target_symbol
-             FROM edges WHERE target_file = ?1 AND source_file != ?1
+             FROM edges WHERE target_file = ?1 AND source_file != ?1 AND target_file != '@contract'
              ORDER BY CASE kind WHEN 'calls' THEN 0 WHEN 'implements' THEN 1 WHEN 'imports' THEN 2 WHEN 'reexports' THEN 3 ELSE 4 END
              LIMIT 1000",
         )
@@ -12751,13 +12798,13 @@ fn query_affected_tests(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn with_isolated_state_home<F: FnOnce(&Path)>(f: F) {
+    pub(crate) fn with_isolated_state_home<F: FnOnce(&Path)>(f: F) {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let state_dir = tempfile::tempdir().expect("state tempdir");
         let prev = std::env::var("PI_NAV_STATE_HOME").ok();

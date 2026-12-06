@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use oxc_resolver::{ResolveError, ResolveOptions, Resolver, TsconfigDiscovery};
 use serde::Serialize;
 
+use crate::cache::{OutlineCache, ParsedFile, MAX_PARSED_FILE_BYTES};
 use crate::lang::detect_file_type;
 use crate::lang::outline::outline_language;
 use crate::read::imports::normalize_path;
@@ -86,6 +87,7 @@ pub(crate) struct ModuleResolver {
 
 struct ResolverState {
     resolver: Arc<Resolver>,
+    dts_resolver: Arc<Resolver>,
     config_stamp: u64,
 }
 
@@ -95,6 +97,7 @@ impl ModuleResolver {
         Self {
             inner: RwLock::new(ResolverState {
                 resolver: Arc::new(build_oxc_resolver()),
+                dts_resolver: Arc::new(build_dts_oxc_resolver()),
                 config_stamp: stamp,
             }),
         }
@@ -108,6 +111,7 @@ impl ModuleResolver {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.resolver = Arc::new(build_oxc_resolver());
+        guard.dts_resolver = Arc::new(build_dts_oxc_resolver());
         guard.config_stamp = compute_config_stamp(root);
     }
 
@@ -128,9 +132,33 @@ impl ModuleResolver {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.config_stamp != current_stamp {
             guard.resolver = Arc::new(build_oxc_resolver());
+            guard.dts_resolver = Arc::new(build_dts_oxc_resolver());
             guard.config_stamp = current_stamp;
         }
         Arc::clone(&guard.resolver)
+    }
+
+    pub(crate) fn get_dts(&self, root: &Path) -> Arc<Resolver> {
+        let current_stamp = compute_config_stamp(root);
+        {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.config_stamp == current_stamp {
+                return Arc::clone(&guard.dts_resolver);
+            }
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.config_stamp != current_stamp {
+            guard.resolver = Arc::new(build_oxc_resolver());
+            guard.dts_resolver = Arc::new(build_dts_oxc_resolver());
+            guard.config_stamp = current_stamp;
+        }
+        Arc::clone(&guard.dts_resolver)
     }
 
     pub(crate) fn resolve_file_imports(
@@ -1300,16 +1328,31 @@ fn resolve_js_ts_imports(
                 });
             }
             SpecifierResolution::ExternalPackage(pkg_path) => {
+                let rel_pkg = rel_display(&pkg_path, canonical_root);
+                let canon_pkg = pkg_path.to_string_lossy().into_owned();
+                let ext_symbols = imp
+                    .symbols
+                    .iter()
+                    .map(|sym| ResolvedSymbolTarget {
+                        name: sym.imported.clone(),
+                        local_name: sym.local.clone(),
+                        defined_in: rel_pkg.clone(),
+                        canonical_path: canon_pkg.clone(),
+                        start_line: None,
+                        end_line: None,
+                        hops: 0,
+                    })
+                    .collect();
                 results.push(ResolvedImportEntry {
                     specifier: imp.specifier,
                     kind: "external_package",
-                    resolved_path: Some(rel_display(&pkg_path, canonical_root)),
-                    canonical_path: Some(pkg_path.to_string_lossy().into_owned()),
+                    resolved_path: Some(rel_pkg),
+                    canonical_path: Some(canon_pkg),
                     type_only: imp.type_only,
                     start_line: imp.start_line,
                     end_line: imp.end_line,
                     barrel_hops: 0,
-                    symbols: Vec::new(),
+                    symbols: ext_symbols,
                 });
             }
             SpecifierResolution::Builtin => {
@@ -3089,6 +3132,1025 @@ fn resolve_non_js_imports(
     results
 }
 
+const MAX_DTS_BARREL_HOPS: usize = 3;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageApiSymbol {
+    pub name: String,
+    pub kind: String,
+    pub defined_in: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub hops: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageApiCard {
+    pub ok: bool,
+    pub package: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_dts: Option<String>,
+    pub resolved_symbols: Vec<PackageApiSymbol>,
+    pub missing_symbols: Vec<String>,
+    pub card: String,
+    pub line_count: usize,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn build_dts_oxc_resolver() -> Resolver {
+    Resolver::new(ResolveOptions {
+        tsconfig: None,
+        symlinks: true,
+        builtin_modules: true,
+        condition_names: vec![
+            "types".into(),
+            "import".into(),
+            "require".into(),
+            "node".into(),
+            "default".into(),
+        ],
+        extension_alias: vec![
+            (
+                ".js".into(),
+                vec![".d.ts".into(), ".d.mts".into(), ".d.cts".into(), ".ts".into(), ".js".into()],
+            ),
+            (
+                ".mjs".into(),
+                vec![".d.mts".into(), ".d.ts".into(), ".mts".into(), ".mjs".into()],
+            ),
+            (
+                ".cjs".into(),
+                vec![".d.cts".into(), ".d.ts".into(), ".cts".into(), ".cjs".into()],
+            ),
+            (
+                ".jsx".into(),
+                vec![".d.ts".into(), ".tsx".into(), ".jsx".into()],
+            ),
+        ],
+        extensions: vec![
+            ".d.ts".into(),
+            ".d.mts".into(),
+            ".d.cts".into(),
+            ".ts".into(),
+            ".tsx".into(),
+            ".js".into(),
+            ".mjs".into(),
+            ".cjs".into(),
+            ".json".into(),
+        ],
+        main_fields: vec![
+            "types".into(),
+            "typings".into(),
+            "module".into(),
+            "main".into(),
+        ],
+        ..ResolveOptions::default()
+    })
+}
+
+fn is_dts_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.ends_with(".d.ts") || s.ends_with(".d.mts") || s.ends_with(".d.cts")
+}
+
+fn probe_sibling_dts(path: &Path) -> Option<PathBuf> {
+    if is_dts_path(path) && path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname
+        .strip_suffix(".mjs")
+        .or_else(|| fname.strip_suffix(".cjs"))
+        .or_else(|| fname.strip_suffix(".jsx"))
+        .or_else(|| fname.strip_suffix(".js"))
+        .or_else(|| fname.strip_suffix(".mts"))
+        .or_else(|| fname.strip_suffix(".cts"))
+        .or_else(|| fname.strip_suffix(".tsx"))
+        .or_else(|| fname.strip_suffix(".ts"))
+        .unwrap_or(fname);
+    let parent = path.parent()?;
+    for ext in [".d.ts", ".d.mts", ".d.cts"] {
+        let cand = parent.join(format!("{stem}{ext}"));
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_nearest_package_json(start_path: &Path) -> Option<(PathBuf, serde_json::Value)> {
+    let mut cur = if start_path.is_dir() {
+        start_path
+    } else {
+        start_path.parent()?
+    };
+    for _ in 0..8 {
+        let pkg_json = cur.join("package.json");
+        if pkg_json.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pkg_json) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    return Some((cur.to_path_buf(), val));
+                }
+            }
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn types_package_specifier(specifier: &str) -> Option<String> {
+    let (pkg, subpath) = split_bare_package_specifier(specifier)?;
+    if pkg.starts_with("@types/") {
+        return None;
+    }
+    let mangled = if let Some(rest) = pkg.strip_prefix('@') {
+        rest.replace('/', "__")
+    } else {
+        pkg
+    };
+    if subpath.is_empty() {
+        Some(format!("@types/{mangled}"))
+    } else {
+        Some(format!("@types/{mangled}/{subpath}"))
+    }
+}
+
+fn resolve_external_dts_entry(
+    dts_resolver: &Resolver,
+    from_dir: &Path,
+    specifier: &str,
+) -> Option<(PathBuf, Option<String>, Option<String>)> {
+    let try_resolve = |spec: &str| -> Option<PathBuf> {
+        let res = dts_resolver.resolve(from_dir, spec).ok()?;
+        let raw = res.into_path_buf();
+        let canon = raw.canonicalize().unwrap_or_else(|_| normalize_path(&raw));
+        if is_dts_path(&canon) && canon.is_file() {
+            return Some(canon);
+        }
+        if let Some(sib) = probe_sibling_dts(&canon) {
+            return Some(sib.canonicalize().unwrap_or(sib));
+        }
+        // If bare package root resolved to JS entry, check nearest package.json `types`/`typings`.
+        let has_subpath = split_bare_package_specifier(spec)
+            .map(|(_, sub)| !sub.is_empty())
+            .unwrap_or(false);
+        if !has_subpath {
+            if let Some((pkg_dir, pkg_json)) = find_nearest_package_json(&canon) {
+                for field in ["types", "typings"] {
+                    if let Some(rel) = pkg_json.get(field).and_then(serde_json::Value::as_str) {
+                        let cand = pkg_dir.join(rel.trim_start_matches("./"));
+                        if cand.is_file() {
+                            return Some(cand.canonicalize().unwrap_or(cand));
+                        }
+                        if let Some(sib) = probe_sibling_dts(&cand) {
+                            return Some(sib.canonicalize().unwrap_or(sib));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let entry = try_resolve(specifier)
+        .or_else(|| types_package_specifier(specifier).and_then(|t| try_resolve(&t)))?;
+    let (pkg_name, pkg_version) = find_nearest_package_json(&entry)
+        .map(|(_, v)| {
+            (
+                v.get("name").and_then(serde_json::Value::as_str).map(String::from),
+                v.get("version").and_then(serde_json::Value::as_str).map(String::from),
+            )
+        })
+        .unwrap_or((None, None));
+    Some((entry, pkg_name, pkg_version))
+}
+
+fn resolve_dts_relative_hop(
+    dts_resolver: &Resolver,
+    from_dts: &Path,
+    specifier: &str,
+) -> Option<PathBuf> {
+    let parent = from_dts.parent()?;
+    if let Ok(res) = dts_resolver.resolve(parent, specifier) {
+        let raw = res.into_path_buf();
+        let canon = raw.canonicalize().unwrap_or_else(|_| normalize_path(&raw));
+        if is_dts_path(&canon) && canon.is_file() {
+            return Some(canon);
+        }
+        if let Some(sib) = probe_sibling_dts(&canon) {
+            return Some(sib.canonicalize().unwrap_or(sib));
+        }
+    }
+    if specifier.starts_with('.') {
+        let base = parent.join(specifier);
+        if let Some(sib) = probe_sibling_dts(&base) {
+            return Some(sib.canonicalize().unwrap_or(sib));
+        }
+        for idx in ["index.d.ts", "index.d.mts", "index.d.cts"] {
+            let cand = base.join(idx);
+            if cand.is_file() {
+                return Some(cand.canonicalize().unwrap_or(cand));
+            }
+        }
+    }
+    None
+}
+
+fn parse_dts_cached(path: &Path, cache: &OutlineCache) -> Option<Arc<ParsedFile>> {
+    if let Some(parsed) = cache.get_or_parse(path) {
+        return Some(parsed);
+    }
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len() as usize;
+    if len == 0 || len > MAX_PARSED_FILE_BYTES {
+        return None;
+    }
+    let mtime = meta.modified().ok()?;
+    let content = fs::read_to_string(path).ok()?;
+    cache.get_or_parse_source(path, mtime, Arc::new(content))
+}
+
+#[derive(Debug, Clone)]
+struct DtsDeclItem {
+    kind: &'static str,
+    start_line: u32,
+    end_line: u32,
+    doc: Option<String>,
+    signature: String,
+}
+
+struct ParsedDtsModule {
+    /// Top-level declarations keyed by local declaration name (supports overloads / merged decls).
+    declarations: HashMap<String, Vec<DtsDeclItem>>,
+    /// Ordered export names for package overview cards.
+    export_order: Vec<String>,
+    /// Local export aliases (`export { foo$1 as foo, bar }` -> `exported -> local`).
+    local_exports: HashMap<String, String>,
+    /// Re-exports to chase (`export { ... } from`, `export * from`, `export * as ns from`).
+    re_exports: Vec<AstReExport>,
+}
+
+fn extract_jsdoc_one_liner(node: tree_sitter::Node, content: &str) -> Option<String> {
+    let bytes = content.as_bytes();
+    // Walk backwards from `node` to immediately preceding comment sibling (skipping blank lines).
+    let mut prev = node.prev_sibling();
+    while let Some(p) = prev {
+        if p.kind() == "comment" {
+            let gap_lines = node.start_position().row.saturating_sub(p.end_position().row);
+            if gap_lines > 2 {
+                return None;
+            }
+            let raw = p.utf8_text(bytes).ok()?.trim();
+            if !raw.starts_with("/**") {
+                return None;
+            }
+            let inner = raw
+                .trim_start_matches("/**")
+                .trim_end_matches("*/");
+            for raw_line in inner.lines() {
+                let line = raw_line.trim().trim_start_matches('*').trim();
+                if line.is_empty() || line.starts_with('@') || line.starts_with("```") {
+                    continue;
+                }
+                let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    if collapsed.len() > 118 {
+                        let mut end = 115;
+                        while !collapsed.is_char_boundary(end) && end > 0 {
+                            end -= 1;
+                        }
+                        return Some(format!("{}...", &collapsed[..end]));
+                    }
+                    return Some(collapsed);
+                }
+            }
+            return None;
+        }
+        if !p.is_named() {
+            prev = p.prev_sibling();
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+fn compact_dts_signature(raw: &str, kind: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip embedded JSDoc block comments inside interface/class bodies so API cards stay compact.
+    let mut clean_lines: Vec<String> = Vec::new();
+    let mut in_block_comment = false;
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if in_block_comment {
+            if t.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if t.starts_with("/*") {
+            if !t.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        clean_lines.push(line.trim_end().to_string());
+    }
+    if clean_lines.is_empty() {
+        return String::new();
+    }
+    match kind {
+        "function" | "const" => {
+            if clean_lines.len() <= 4 {
+                clean_lines.join("\n")
+            } else {
+                let mut out = clean_lines[..3].join("\n");
+                out.push_str(&format!("\n  // ... (+{} lines)", clean_lines.len() - 3));
+                out
+            }
+        }
+        "interface" | "class" | "enum" | "namespace" => {
+            if clean_lines.len() <= 8 {
+                clean_lines.join("\n")
+            } else {
+                let mut out = Vec::with_capacity(8);
+                out.push(clean_lines[0].clone());
+                for l in clean_lines.iter().skip(1).take(5) {
+                    out.push(l.clone());
+                }
+                let omitted = clean_lines.len().saturating_sub(7);
+                out.push(format!("  // ... (+{omitted} more lines)"));
+                if let Some(last) = clean_lines.last() {
+                    if last.trim() == "}" || last.trim() == "};" {
+                        out.push(last.clone());
+                    } else {
+                        out.push("}".into());
+                    }
+                }
+                out.join("\n")
+            }
+        }
+        _ => {
+            if clean_lines.len() <= 6 {
+                clean_lines.join("\n")
+            } else {
+                let mut out = clean_lines[..5].join("\n");
+                out.push_str(&format!("\n  // ... (+{} lines)", clean_lines.len() - 5));
+                out
+            }
+        }
+    }
+}
+
+fn record_dts_decl_node(
+    outer_node: tree_sitter::Node,
+    decl_node: tree_sitter::Node,
+    content: &str,
+    is_exported: bool,
+    declarations: &mut HashMap<String, Vec<DtsDeclItem>>,
+    export_order: &mut Vec<String>,
+) {
+    let bytes = content.as_bytes();
+    if decl_node.kind() == "ambient_declaration" {
+        let mut c = decl_node.walk();
+        for ch in decl_node.named_children(&mut c) {
+            record_dts_decl_node(outer_node, ch, content, is_exported, declarations, export_order);
+        }
+        return;
+    }
+    let start_line = outer_node.start_position().row as u32 + 1;
+    let end_line = outer_node.end_position().row as u32 + 1;
+    let doc = extract_jsdoc_one_liner(outer_node, content);
+    let raw_text = outer_node.utf8_text(bytes).unwrap_or("");
+
+    let push_item = |name: String,
+                     kind: &'static str,
+                     declarations: &mut HashMap<String, Vec<DtsDeclItem>>,
+                     export_order: &mut Vec<String>| {
+        if name.is_empty() {
+            return;
+        }
+        let sig = compact_dts_signature(raw_text, kind);
+        if sig.is_empty() {
+            return;
+        }
+        if is_exported && !export_order.iter().any(|x| x == &name) {
+            export_order.push(name.clone());
+        }
+        declarations.entry(name.clone()).or_default().push(DtsDeclItem {
+            kind,
+            start_line,
+            end_line,
+            doc: doc.clone(),
+            signature: sig,
+        });
+    };
+
+    match decl_node.kind() {
+        "function_signature" | "function_declaration" | "generator_function_declaration" => {
+            if let Some(name) = decl_node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+            {
+                push_item(name.trim().to_string(), "function", declarations, export_order);
+            }
+        }
+        "interface_declaration" => {
+            if let Some(name) = decl_node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+            {
+                push_item(name.trim().to_string(), "interface", declarations, export_order);
+            }
+        }
+        "type_alias_declaration" => {
+            if let Some(name) = decl_node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+            {
+                push_item(name.trim().to_string(), "type", declarations, export_order);
+            }
+        }
+        "class_declaration" | "abstract_class_declaration" => {
+            if let Some(name) = decl_node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+            {
+                push_item(name.trim().to_string(), "class", declarations, export_order);
+            }
+        }
+        "enum_declaration" => {
+            if let Some(name) = decl_node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+            {
+                push_item(name.trim().to_string(), "enum", declarations, export_order);
+            }
+        }
+        "module" | "internal_module" => {
+            if let Some(name) = decl_node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+            {
+                let clean = unquote_string(name.trim());
+                let final_name = if clean.is_empty() {
+                    name.trim().to_string()
+                } else {
+                    clean
+                };
+                push_item(final_name, "namespace", declarations, export_order);
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let mut c = decl_node.walk();
+            for ch in decl_node.named_children(&mut c) {
+                if ch.kind() == "variable_declarator" {
+                    if let Some(name_node) = ch.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            if let Ok(name) = name_node.utf8_text(bytes) {
+                                push_item(name.trim().to_string(), "const", declarations, export_order);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn analyze_dts_module(path: &Path, cache: &OutlineCache) -> Option<ParsedDtsModule> {
+    let parsed = parse_dts_cached(path, cache)?;
+    let content = parsed.content.as_str();
+    let bytes = content.as_bytes();
+    let root = parsed.tree.root_node();
+
+    let mut declarations: HashMap<String, Vec<DtsDeclItem>> = HashMap::new();
+    let mut export_order: Vec<String> = Vec::new();
+    let mut local_exports: HashMap<String, String> = HashMap::new();
+    let mut re_exports: Vec<AstReExport> = Vec::new();
+
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "export_statement" => {
+                if let Some(source_node) = child.child_by_field_name("source") {
+                    if let Ok(raw_spec) = source_node.utf8_text(bytes) {
+                        let specifier = unquote_string(raw_spec);
+                        if !specifier.is_empty() {
+                            let mut has_clause = false;
+                            let mut c2 = child.walk();
+                            for sub in child.children(&mut c2) {
+                                match sub.kind() {
+                                    "export_clause" => {
+                                        has_clause = true;
+                                        let mut c3 = sub.walk();
+                                        for spec in sub.children(&mut c3) {
+                                            if spec.kind() != "export_specifier" {
+                                                continue;
+                                            }
+                                            let Some(orig) = spec
+                                                .child_by_field_name("name")
+                                                .and_then(|n| n.utf8_text(bytes).ok())
+                                            else {
+                                                continue;
+                                            };
+                                            let exported = spec
+                                                .child_by_field_name("alias")
+                                                .and_then(|n| n.utf8_text(bytes).ok())
+                                                .unwrap_or(orig);
+                                            re_exports.push(AstReExport {
+                                                specifier: specifier.clone(),
+                                                kind: ReExportKind::Named {
+                                                    exported: exported.trim().into(),
+                                                    original: orig.trim().into(),
+                                                },
+                                            });
+                                        }
+                                    }
+                                    "namespace_export" => {
+                                        has_clause = true;
+                                        let mut c3 = sub.walk();
+                                        let alias = sub
+                                            .children(&mut c3)
+                                            .find(|n| n.kind() == "identifier")
+                                            .and_then(|n| n.utf8_text(bytes).ok());
+                                        if let Some(alias) = alias {
+                                            re_exports.push(AstReExport {
+                                                specifier: specifier.clone(),
+                                                kind: ReExportKind::Namespace {
+                                                    exported: alias.trim().into(),
+                                                },
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !has_clause {
+                                re_exports.push(AstReExport {
+                                    specifier,
+                                    kind: ReExportKind::Star,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    // Local export declaration OR Rollup/tsdown `export { Foo$1 as Foo, bar };`
+                    let stmt_text = child.utf8_text(bytes).unwrap_or("");
+                    if stmt_text.trim_start().starts_with("export default") {
+                        let mut c2 = child.walk();
+                        for sub in child.named_children(&mut c2) {
+                            if sub.kind() == "identifier" {
+                                if let Ok(local_id) = sub.utf8_text(bytes) {
+                                    local_exports.insert("default".into(), local_id.trim().into());
+                                    if !export_order.iter().any(|x| x == "default") {
+                                        export_order.push("default".into());
+                                    }
+                                }
+                            } else {
+                                record_dts_decl_node(
+                                    child,
+                                    sub,
+                                    content,
+                                    true,
+                                    &mut declarations,
+                                    &mut export_order,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(decl) = child.child_by_field_name("declaration") {
+                        record_dts_decl_node(
+                            child,
+                            decl,
+                            content,
+                            true,
+                            &mut declarations,
+                            &mut export_order,
+                        );
+                    } else {
+                        let mut c2 = child.walk();
+                        for sub in child.children(&mut c2) {
+                            if sub.kind() == "export_clause" {
+                                let mut c3 = sub.walk();
+                                for spec in sub.children(&mut c3) {
+                                    if spec.kind() != "export_specifier" {
+                                        continue;
+                                    }
+                                    let Some(orig) = spec
+                                        .child_by_field_name("name")
+                                        .and_then(|n| n.utf8_text(bytes).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    let exported = spec
+                                        .child_by_field_name("alias")
+                                        .and_then(|n| n.utf8_text(bytes).ok())
+                                        .unwrap_or(orig);
+                                    let exp_str = exported.trim().to_string();
+                                    let orig_str = orig.trim().to_string();
+                                    if !exp_str.is_empty() && !orig_str.is_empty() {
+                                        local_exports.insert(exp_str.clone(), orig_str);
+                                        if !export_order.iter().any(|x| x == &exp_str) {
+                                            export_order.push(exp_str);
+                                        }
+                                    }
+                                }
+                            } else if sub.is_named() {
+                                record_dts_decl_node(
+                                    child,
+                                    sub,
+                                    content,
+                                    true,
+                                    &mut declarations,
+                                    &mut export_order,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                record_dts_decl_node(
+                    child,
+                    child,
+                    content,
+                    false,
+                    &mut declarations,
+                    &mut export_order,
+                );
+            }
+        }
+    }
+
+    Some(ParsedDtsModule {
+        declarations,
+        export_order,
+        local_exports,
+        re_exports,
+    })
+}
+
+fn chase_dts_symbol(
+    dts_resolver: &Resolver,
+    target_path: &Path,
+    symbol_name: &str,
+    cache: &OutlineCache,
+    mod_cache: &mut HashMap<PathBuf, Option<ParsedDtsModule>>,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Option<(PathBuf, Vec<DtsDeclItem>, usize)> {
+    let parsed_opt = mod_cache
+        .entry(target_path.to_path_buf())
+        .or_insert_with(|| analyze_dts_module(target_path, cache));
+    let parsed = parsed_opt.as_ref()?;
+
+    // 1. Check Rollup/tsdown local export alias (`export { useQueryState$1 as useQueryState }`)
+    if let Some(local_name) = parsed.local_exports.get(symbol_name) {
+        if let Some(items) = parsed.declarations.get(local_name) {
+            return Some((target_path.to_path_buf(), items.clone(), depth));
+        }
+    }
+    // 2. Direct declaration in this module
+    if let Some(items) = parsed.declarations.get(symbol_name) {
+        return Some((target_path.to_path_buf(), items.clone(), depth));
+    }
+    if depth >= MAX_DTS_BARREL_HOPS {
+        return None;
+    }
+
+    let re_exports = parsed.re_exports.clone();
+    // Pass 1: explicit named or namespace re-exports
+    for re_exp in &re_exports {
+        match &re_exp.kind {
+            ReExportKind::Named { exported, original } if exported == symbol_name => {
+                if let Some(next_path) =
+                    resolve_dts_relative_hop(dts_resolver, target_path, &re_exp.specifier)
+                {
+                    if visited.insert(next_path.clone()) {
+                        if let Some(hit) = chase_dts_symbol(
+                            dts_resolver,
+                            &next_path,
+                            original,
+                            cache,
+                            mod_cache,
+                            visited,
+                            depth + 1,
+                        ) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+            ReExportKind::Namespace { exported } if exported == symbol_name => {
+                if let Some(next_path) =
+                    resolve_dts_relative_hop(dts_resolver, target_path, &re_exp.specifier)
+                {
+                    let stub = DtsDeclItem {
+                        kind: "namespace",
+                        start_line: 1,
+                        end_line: 1,
+                        doc: None,
+                        signature: format!(
+                            "export * as {exported} from '{}';",
+                            re_exp.specifier
+                        ),
+                    };
+                    return Some((next_path, vec![stub], depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: wildcard `export * from "./sub"`
+    for re_exp in &re_exports {
+        if !matches!(re_exp.kind, ReExportKind::Star) {
+            continue;
+        }
+        if let Some(next_path) =
+            resolve_dts_relative_hop(dts_resolver, target_path, &re_exp.specifier)
+        {
+            if visited.insert(next_path.clone()) {
+                if let Some(hit) = chase_dts_symbol(
+                    dts_resolver,
+                    &next_path,
+                    symbol_name,
+                    cache,
+                    mod_cache,
+                    visited,
+                    depth + 1,
+                ) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn build_api_symbol_from_decls(
+    requested_name: &str,
+    def_path: &Path,
+    decls: &[DtsDeclItem],
+    hops: usize,
+    canonical_root: &Path,
+) -> PackageApiSymbol {
+    let first = &decls[0];
+    let doc = decls.iter().find_map(|d| d.doc.clone());
+    let start_line = decls.iter().map(|d| d.start_line).min().unwrap_or(1);
+    let end_line = decls.iter().map(|d| d.end_line).max().unwrap_or(start_line);
+    let max_overloads = 3usize;
+    let mut sig_parts: Vec<String> = decls
+        .iter()
+        .take(max_overloads)
+        .map(|d| d.signature.clone())
+        .collect();
+    if decls.len() > max_overloads {
+        sig_parts.push(format!(
+            "// (+{} more overload(s))",
+            decls.len() - max_overloads
+        ));
+    }
+    PackageApiSymbol {
+        name: requested_name.to_string(),
+        kind: first.kind.to_string(),
+        defined_in: display_dts_path(def_path, canonical_root),
+        start_line,
+        end_line,
+        hops,
+        doc,
+        signature: sig_parts.join("\n"),
+    }
+}
+
+/// Display a resolved `.d.ts` path cleanly relative to `canonical_root` or starting at
+/// `node_modules/...` when `node_modules` is symlinked outside a worktree root.
+fn display_dts_path(path: &Path, canonical_root: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(canonical_root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if let Some(idx) = norm.rfind("/node_modules/") {
+        return norm[idx + 1..].to_string();
+    }
+    norm
+}
+
+impl ModuleResolver {
+    /// Resolve an external `node_modules` package (or `@scope/pkg/subpath`) `.d.ts` declaration
+    /// entry, chase up to 3 barrel re-export hops via `OutlineCache`, and return a compact
+    /// (`<= max_lines`, default `<= 60`) exported signature + 1-line JSDoc API card.
+    pub(crate) fn resolve_package_api(
+        &self,
+        specifier: &str,
+        requested_symbols: &[String],
+        from_file: Option<&Path>,
+        project_root: &Path,
+        cache: &OutlineCache,
+        max_lines: usize,
+    ) -> Result<PackageApiCard, String> {
+        let started = Instant::now();
+        let canonical_root = project_root
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_path(project_root));
+        let from_dir = match from_file {
+            Some(p) if p.is_file() => p.parent().unwrap_or(&canonical_root).to_path_buf(),
+            Some(p) if p.is_dir() => p.to_path_buf(),
+            Some(p) => p.parent().unwrap_or(&canonical_root).to_path_buf(),
+            None => canonical_root.clone(),
+        };
+        let dts_resolver = self.get_dts(&canonical_root);
+
+        let Some((entry_dts, pkg_name, pkg_version)) =
+            resolve_external_dts_entry(&dts_resolver, &from_dir, specifier)
+        else {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok(PackageApiCard {
+                ok: false,
+                package: specifier.to_string(),
+                version: None,
+                entry_dts: None,
+                resolved_symbols: Vec::new(),
+                missing_symbols: requested_symbols.to_vec(),
+                card: format!(
+                    "[pkg: {specifier}] No .d.ts declaration found in node_modules."
+                ),
+                line_count: 1,
+                elapsed_ms,
+                reason: Some("declaration_not_found".into()),
+            });
+        };
+
+        let mut mod_cache: HashMap<PathBuf, Option<ParsedDtsModule>> = HashMap::new();
+        let mut resolved_symbols: Vec<PackageApiSymbol> = Vec::new();
+        let mut missing_symbols: Vec<String> = Vec::new();
+
+        if !requested_symbols.is_empty() {
+            for sym in requested_symbols {
+                let mut visited = HashSet::new();
+                visited.insert(entry_dts.clone());
+                if let Some((def_path, decls, hops)) = chase_dts_symbol(
+                    &dts_resolver,
+                    &entry_dts,
+                    sym,
+                    cache,
+                    &mut mod_cache,
+                    &mut visited,
+                    0,
+                ) {
+                    resolved_symbols.push(build_api_symbol_from_decls(
+                        sym,
+                        &def_path,
+                        &decls,
+                        hops,
+                        &canonical_root,
+                    ));
+                } else {
+                    missing_symbols.push(sym.clone());
+                }
+            }
+        } else {
+            // Overview mode: pick top exported symbols from entry .d.ts (chasing 1 barrel hop if barrel-only).
+            let mut overview_names: Vec<String> = Vec::new();
+            if let Some(entry_mod) = mod_cache
+                .entry(entry_dts.clone())
+                .or_insert_with(|| analyze_dts_module(&entry_dts, cache))
+                .as_ref()
+            {
+                for name in &entry_mod.export_order {
+                    if !overview_names.iter().any(|x| x == name) {
+                        overview_names.push(name.clone());
+                    }
+                    if overview_names.len() >= 12 {
+                        break;
+                    }
+                }
+                if overview_names.len() < 12 {
+                    for re_exp in &entry_mod.re_exports {
+                        match &re_exp.kind {
+                            ReExportKind::Named { exported, .. }
+                            | ReExportKind::Namespace { exported } => {
+                                if !overview_names.iter().any(|x| x == exported) {
+                                    overview_names.push(exported.clone());
+                                }
+                            }
+                            ReExportKind::Star => {}
+                        }
+                        if overview_names.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for sym in &overview_names {
+                let mut visited = HashSet::new();
+                visited.insert(entry_dts.clone());
+                if let Some((def_path, decls, hops)) = chase_dts_symbol(
+                    &dts_resolver,
+                    &entry_dts,
+                    sym,
+                    cache,
+                    &mut mod_cache,
+                    &mut visited,
+                    0,
+                ) {
+                    resolved_symbols.push(build_api_symbol_from_decls(
+                        sym,
+                        &def_path,
+                        &decls,
+                        hops,
+                        &canonical_root,
+                    ));
+                }
+            }
+        }
+
+        let entry_rel = display_dts_path(&entry_dts, &canonical_root);
+        let label = match (&pkg_name, &pkg_version) {
+            (Some(n), Some(v)) if n == specifier || specifier.starts_with(&format!("{n}/")) => {
+                format!("{specifier}@{v}")
+            }
+            (_, Some(v)) => format!("{specifier}@{v}"),
+            _ => specifier.to_string(),
+        };
+
+        let mut lines: Vec<String> = vec![format!("[pkg: {label} | {entry_rel}]")];
+        for sym in &resolved_symbols {
+            let sig_lines: Vec<&str> = sym.signature.lines().collect();
+            let remaining = max_lines.saturating_sub(lines.len());
+            // Never leave an orphaned single-line opening brace (`export declare class Foo {`) at the cap.
+            if remaining == 0 || (sig_lines.len() > 1 && remaining < 2) {
+                break;
+            }
+            if let Some(ref doc) = sym.doc {
+                let doc_min_after = if sig_lines.len() > 1 { 2 } else { 1 };
+                if lines.len() + 1 + doc_min_after <= max_lines {
+                    lines.push(format!("// {doc}"));
+                }
+            }
+            let left = max_lines.saturating_sub(lines.len());
+            if sig_lines.len() <= left {
+                for sig_line in sig_lines {
+                    lines.push(sig_line.to_string());
+                }
+            } else if left >= 2 {
+                for sig_line in sig_lines.iter().take(left - 1) {
+                    lines.push((*sig_line).to_string());
+                }
+                let closed = sig_lines.last().is_some_and(|l| l.trim() == "}" || l.trim() == "};");
+                lines.push(if closed {
+                    "  // ... (truncated) }".into()
+                } else {
+                    "  // ... (truncated)".into()
+                });
+                break;
+            } else {
+                break;
+            }
+        }
+        if !missing_symbols.is_empty() && lines.len() < max_lines {
+            lines.push(format!(
+                "// not found in .d.ts: {}",
+                missing_symbols.join(", ")
+            ));
+        }
+        if lines.len() > max_lines {
+            lines.truncate(max_lines);
+        }
+        let line_count = lines.len();
+        let card = lines.join("\n");
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        Ok(PackageApiCard {
+            ok: !resolved_symbols.is_empty(),
+            package: specifier.to_string(),
+            version: pkg_version,
+            entry_dts: Some(entry_rel),
+            resolved_symbols,
+            missing_symbols,
+            card,
+            line_count,
+            elapsed_ms,
+            reason: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3460,5 +4522,112 @@ func New(s st.Store) (*Server, error) {
         let java_imports = resolver.resolve_file_imports(&handler, &root, false).unwrap();
         assert!(java_imports.iter().any(|i| i.resolved_path.as_deref() == Some("svc/src/main/java/com/acme/model/Flag.java")));
         assert!(java_imports.iter().any(|i| i.kind == "builtin" && i.specifier == "java.util.List"));
+    }
+
+    #[test]
+    fn resolves_external_dts_package_api_card_across_3_barrel_hops_and_rollup_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/nuqs/dist/hooks")).unwrap();
+        fs::create_dir_all(root.join("node_modules/@acme/sdk/dist")).unwrap();
+
+        // 1) Barrel-chained package `nuqs` (3 hops: index.d.ts -> barrel.d.ts -> hooks/useQueryState.d.ts)
+        fs::write(
+            root.join("node_modules/nuqs/package.json"),
+            r#"{"name":"nuqs","version":"2.4.1","exports":{".":{"types":"./dist/index.d.ts","import":"./dist/index.mjs"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/nuqs/dist/index.d.ts"),
+            "export * from './barrel';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/nuqs/dist/barrel.d.ts"),
+            "export { useQueryState, type Options } from './hooks/useQueryState';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/nuqs/dist/hooks/useQueryState.d.ts"),
+            r#"
+/**
+ * React state hook synchronized with a URL query string key.
+ * @param key Query parameter name
+ */
+export declare function useQueryState(key: string): [string | null, (v: string | null) => Promise<URLSearchParams>];
+export declare function useQueryState<T>(key: string, options: Options<T>): [T, (v: T) => Promise<URLSearchParams>];
+/** Parser configuration options. */
+export interface Options<T> {
+  defaultValue?: T;
+  shallow?: boolean;
+}
+"#,
+        )
+        .unwrap();
+
+        // 2) Scoped subpath package with Rollup mangled local export aliases (`export { foo$1 as foo }`)
+        fs::write(
+            root.join("node_modules/@acme/sdk/package.json"),
+            r#"{"name":"@acme/sdk","version":"1.2.0","exports":{"./client":{"types":"./dist/client.d.mts","import":"./dist/client.mjs"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/@acme/sdk/dist/client.d.mts"),
+            r#"
+/** Create a configured SDK client instance. */
+declare function createClient$1(opts: { apiKey: string }): { fetch: () => Promise<void> };
+export { createClient$1 as createClient };
+"#,
+        )
+        .unwrap();
+
+        let app_file = root.join("src/App.tsx");
+        fs::write(&app_file, "import { useQueryState } from 'nuqs';\n").unwrap();
+
+        let resolver = ModuleResolver::new(&root);
+        let cache = OutlineCache::new();
+
+        let nuqs_card = resolver
+            .resolve_package_api(
+                "nuqs",
+                &["useQueryState".into(), "Options".into()],
+                Some(&app_file),
+                &root,
+                &cache,
+                60,
+            )
+            .unwrap();
+        assert!(nuqs_card.ok, "nuqs card should succeed: {:?}", nuqs_card);
+        assert_eq!(nuqs_card.version.as_deref(), Some("2.4.1"));
+        assert_eq!(nuqs_card.resolved_symbols.len(), 2);
+        assert_eq!(nuqs_card.resolved_symbols[0].hops, 2);
+        assert!(nuqs_card.resolved_symbols[0]
+            .doc
+            .as_deref()
+            .unwrap_or("")
+            .contains("synchronized with a URL query string"));
+        assert!(nuqs_card.card.contains("useQueryState"));
+        assert!(nuqs_card.line_count <= 60);
+
+        let scoped_card = resolver
+            .resolve_package_api(
+                "@acme/sdk/client",
+                &["createClient".into()],
+                Some(&app_file),
+                &root,
+                &cache,
+                60,
+            )
+            .unwrap();
+        assert!(scoped_card.ok, "scoped card should succeed: {:?}", scoped_card);
+        assert_eq!(scoped_card.resolved_symbols.len(), 1);
+        assert!(scoped_card.card.contains("createClient"));
+        assert!(scoped_card.resolved_symbols[0]
+            .doc
+            .as_deref()
+            .unwrap_or("")
+            .contains("Create a configured SDK client"));
     }
 }

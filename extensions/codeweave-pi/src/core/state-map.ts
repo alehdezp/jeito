@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Dir
 import { basename, extname, join, relative, resolve } from "node:path";
 import { CODE_EDGE_EXTS, SKIP_DIRS, isTestLikePath } from "./doc-code-index.ts";
 import { detectProjectRoot } from "./project-root.ts";
+import { callPiNav, scheduleBackgroundGraphWarmup } from "./pi-nav-native.ts";
 import { normalizeToLF, stripBom } from "./text-normalize.ts";
 
 export type StateContextTag = "timer/interval" | "sync-sqlite" | "http-handler" | "unlocked-write";
@@ -17,6 +18,7 @@ export interface StateAccessSite {
   contexts: StateContextTag[];
   preview: string;
   isTest: boolean;
+  symbol?: string;
 }
 
 export interface StateMapResult {
@@ -27,6 +29,8 @@ export interface StateMapResult {
   readers: StateAccessSite[];
   risks: string[];
   unresolvedAccessors?: string[];
+  source?: "native-contract-graph" | "fallback-scan";
+  canonicalContract?: string;
   text: string;
   error?: string;
 }
@@ -299,9 +303,216 @@ function detectContexts(
 /** Validate whether a target string is specific enough for `view: "state"`. */
 export function isGenericStateTarget(rawTarget: string): boolean {
   const trimmed = rawTarget.trim();
+  if (/^\?[A-Za-z0-9_.-]+/.test(trimmed)) return false;
   if (!trimmed || trimmed.length < 3) return true;
   if (/[./\\:-]/.test(trimmed)) return false;
   return GENERIC_STATE_TARGETS.has(trimmed.toLowerCase());
+}
+
+const EXPLICIT_CONTRACT_TARGET_RE = /^(?:(?:qp|storage|ctx|env):.+|\?[A-Za-z0-9_.-]+|(?:localStorage|sessionStorage)\.[A-Za-z0-9_.-]+|(?:process\.env|import\.meta\.env|Bun\.env|env)\.[A-Za-z_][A-Za-z0-9_]*)$/i;
+const ENV_CONST_CONTRACT_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
+const CONTEXT_NAME_CONTRACT_RE = /^[A-Za-z_$][A-Za-z0-9_$]+Context$/;
+
+function isExplicitContractTarget(target: string): boolean {
+  return EXPLICIT_CONTRACT_TARGET_RE.test(target.trim());
+}
+
+function isCandidateContractTarget(target: string): boolean {
+  const t = target.trim();
+  return isExplicitContractTarget(t) || ENV_CONST_CONTRACT_RE.test(t) || CONTEXT_NAME_CONTRACT_RE.test(t);
+}
+
+interface NativeContractRow {
+  path?: string;
+  line?: number;
+  col?: number;
+  symbol?: string | null;
+  role?: string;
+  isTest?: boolean;
+  preview?: string;
+}
+
+interface NativeContractsResponse {
+  ready?: boolean;
+  contractsIndexed?: boolean;
+  canonicalContract?: string | null;
+  writers?: NativeContractRow[];
+  readers?: NativeContractRow[];
+}
+
+function formatStateMapOutput(params: {
+  target: string;
+  effectiveWriters: StateAccessSite[];
+  effectiveReaders: StateAccessSite[];
+  risks: string[];
+  unresolvedAccessors?: string[];
+  complete: boolean;
+  source: "native-contract-graph" | "fallback-scan";
+  canonicalContract?: string;
+}): StateMapResult {
+  const { target, effectiveWriters, effectiveReaders, risks, complete, source, canonicalContract } = params;
+  const unresolvedAccessors = params.unresolvedAccessors ?? [];
+  const writerFiles = new Set(effectiveWriters.map(w => w.path));
+  const readerFiles = new Set(effectiveReaders.map(r => r.path));
+  const lines: string[] = [
+    `[STATE MAP: ${target}] writers=${effectiveWriters.length} (${writerFiles.size} files) · readers=${effectiveReaders.length} (${readerFiles.size} files)${!complete ? " · INCOMPLETE (unresolved accessors)" : ""}`,
+  ];
+  const fmtSite = (s: StateAccessSite) => {
+    const tagStr = s.contexts.length > 0 ? ` [${s.contexts.join(", ")}]` : "";
+    const symStr = s.symbol ? ` (${s.symbol})` : "";
+    return `  - ${s.path}:${s.line}${symStr}${tagStr} ${s.preview}`;
+  };
+  if (effectiveWriters.length === 0 && effectiveReaders.length === 0 && unresolvedAccessors.length === 0) {
+    lines.push("  No non-comment writers or readers found in workspace.");
+  } else {
+    if (effectiveWriters.length > 0) {
+      lines.push("Writers:");
+      const shown = effectiveWriters.slice(0, 6);
+      for (const w of shown) lines.push(fmtSite(w));
+      if (effectiveWriters.length > shown.length) lines.push(`  … (+${effectiveWriters.length - shown.length} more writer(s))`);
+    }
+    if (effectiveReaders.length > 0 && lines.length < MAX_OUTPUT_LINES - 3) {
+      lines.push("Readers:");
+      const readerBudget = Math.max(1, Math.min(4, MAX_OUTPUT_LINES - lines.length - (risks.length > 0 ? Math.min(risks.length, 3) + 1 : 0)));
+      const shown = effectiveReaders.slice(0, readerBudget);
+      for (const r of shown) lines.push(fmtSite(r));
+      if (effectiveReaders.length > shown.length && lines.length < MAX_OUTPUT_LINES - 1) {
+        lines.push(`  … (+${effectiveReaders.length - shown.length} more reader(s))`);
+      }
+    }
+    if (risks.length > 0 && lines.length < MAX_OUTPUT_LINES) {
+      lines.push("Risks:");
+      for (const risk of risks) {
+        if (lines.length >= MAX_OUTPUT_LINES) break;
+        lines.push(`  - ${risk}`);
+      }
+    }
+    if (unresolvedAccessors.length > 0 && lines.length < MAX_OUTPUT_LINES) {
+      lines.push(`Unresolved accessors (complete: false): ${unresolvedAccessors.slice(0, 4).join(", ")}${unresolvedAccessors.length > 4 ? ` (+${unresolvedAccessors.length - 4})` : ""}`);
+    }
+  }
+  return {
+    ok: true,
+    target,
+    complete,
+    writers: effectiveWriters,
+    readers: effectiveReaders,
+    risks,
+    source,
+    ...(canonicalContract ? { canonicalContract } : {}),
+    ...(unresolvedAccessors.length > 0 ? { unresolvedAccessors } : {}),
+    text: lines.slice(0, MAX_OUTPUT_LINES).join("\n"),
+  };
+}
+
+async function tryNativeContractStateMap(
+  target: string,
+  candidateRoots: string[],
+  includeTests: boolean,
+  signal?: AbortSignal,
+): Promise<StateMapResult | undefined> {
+  if (!isCandidateContractTarget(target)) return undefined;
+  let matchedRoot: string | undefined;
+  let data: NativeContractsResponse | undefined;
+  let sawCold = false;
+  for (const root of candidateRoots) {
+    try {
+      const output = await callPiNav({
+        root,
+        operation: "pi_nav_graph_query",
+        args: { op: "contracts", target, limit: 100, includeTests },
+        timeoutMs: 1_500,
+        signal,
+      });
+      const cand = output?.structured?.data as NativeContractsResponse | undefined;
+      if (cand?.ready === true && cand?.contractsIndexed === true) {
+        const hasHits = (cand.writers?.length ?? 0) + (cand.readers?.length ?? 0) > 0;
+        if (!data || hasHits) {
+          data = cand;
+          matchedRoot = root;
+          if (hasHits) break;
+        }
+      } else {
+        sawCold = true;
+      }
+    } catch {
+      // Try next candidate root
+    }
+  }
+  if (!data || !matchedRoot || data.ready !== true || data.contractsIndexed !== true) {
+    if (sawCold && candidateRoots[0]) scheduleBackgroundGraphWarmup(candidateRoots[0]);
+    return undefined;
+  }
+  const scanRoot = matchedRoot;
+  const rawWriters = Array.isArray(data.writers) ? data.writers : [];
+  const rawReaders = Array.isArray(data.readers) ? data.readers : [];
+  if (!isExplicitContractTarget(target) && rawWriters.length === 0 && rawReaders.length === 0) {
+    return undefined;
+  }
+
+  // Lightweight context check ONLY on the few matched files (zero workspace walk!).
+  const fileLinesCache = new Map<string, string[] | null>();
+  const getMatchedLines = (rel: string): string[] | null => {
+    if (fileLinesCache.has(rel)) return fileLinesCache.get(rel)!;
+    try {
+      const abs = resolve(scanRoot, rel);
+      const st = statSync(abs);
+      if (!st.isFile() || st.size > MAX_FILE_BYTES) {
+        fileLinesCache.set(rel, null);
+        return null;
+      }
+      const lines = normalizeToLF(stripBom(readFileSync(abs, "utf8")).text).split("\n");
+      fileLinesCache.set(rel, lines);
+      return lines;
+    } catch {
+      fileLinesCache.set(rel, null);
+      return null;
+    }
+  };
+
+  const toSite = (row: NativeContractRow, role: "WRITER" | "READER"): StateAccessSite | undefined => {
+    const rel = normRel(String(row.path ?? ""));
+    const line = Math.max(1, Number(row.line ?? 1));
+    if (!rel) return undefined;
+    const contexts: StateContextTag[] = [];
+    const lines = getMatchedLines(rel);
+    if (lines) {
+      const win = lines.slice(Math.max(0, line - 15), Math.min(lines.length, line + 7)).join("\n");
+      if (TIMER_CONTEXT_RE.test(win)) contexts.push("timer/interval");
+      if (HTTP_HANDLER_RE.test(win)) contexts.push("http-handler");
+    }
+    return {
+      path: rel,
+      line,
+      role,
+      contexts,
+      preview: String(row.preview ?? "").trim().replace(/\s+/g, " ").slice(0, 96),
+      isTest: Boolean(row.isTest || row.role === "test" || row.role === "mock" || isTestLikePath(rel)),
+      ...(typeof row.symbol === "string" && row.symbol ? { symbol: row.symbol } : {}),
+    };
+  };
+
+  const writers = rawWriters.map(r => toSite(r, "WRITER")).filter((s): s is StateAccessSite => Boolean(s));
+  const readers = rawReaders.map(r => toSite(r, "READER")).filter((s): s is StateAccessSite => Boolean(s));
+  const writerFiles = new Set(writers.map(w => w.path));
+  const risks: string[] = [];
+  if (writerFiles.size >= 2) {
+    risks.push(`multi-writer: ${writerFiles.size} distinct files mutate ${target}`);
+  }
+  const timerWriters = writers.filter(w => w.contexts.includes("timer/interval"));
+  if (timerWriters.length > 0 && (writerFiles.size >= 2 || readers.length > 0)) {
+    const first = timerWriters[0]!;
+    risks.push(`timer/interval writer (${first.path}:${first.line}) can interleave with concurrent access`);
+  }
+  return formatStateMapOutput({
+    target,
+    effectiveWriters: writers,
+    effectiveReaders: readers,
+    risks,
+    complete: true,
+    source: "native-contract-graph",
+    canonicalContract: typeof data.canonicalContract === "string" ? data.canonicalContract : undefined,
+  });
 }
 
 interface BoundAlias {
@@ -490,26 +701,40 @@ export async function buildStateMap(
   } catch {
     scanRoot = resolve(scanRoot);
   }
+  let canonBaseCwd = scanRoot;
+  try {
+    canonBaseCwd = realpathSync(baseCwd);
+  } catch {
+    canonBaseCwd = resolve(baseCwd);
+  }
   if (!existsSync(scanRoot)) {
     const error = `Workspace root does not exist: ${scanRoot}`;
     return { ok: false, target, complete: false, writers: [], readers: [], risks: [], text: `[STATE MAP: ${target}]\nError: ${error}`, error };
   }
 
-  const isPathOrLiteral = /[./\\-]/.test(target);
-  const targetIsSqlite = /\.(?:db|sqlite\d*)$/i.test(target);
   const targetIsInTests = isTestLikePath(target) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(target);
-  const baseName = isPathOrLiteral ? basename(target.replace(/^~[\\/]/, "")) : target;
-  const storageKeyMatch = /^(localStorage|sessionStorage)\.([A-Za-z0-9_.-]+)$/i.exec(target);
+  // Native `<3ms` `pi-nav` `@contract` fast path (`qp:*`, `storage:*`, `ctx:*`, `env:*`).
+  // Checks both the detected project root and explicit `cwd` (handles monorepo subpackages like `frontend/`).
+  const contractCandidateRoots = canonBaseCwd !== scanRoot ? [canonBaseCwd, scanRoot] : [scanRoot];
+  const nativeResult = await tryNativeContractStateMap(target, contractCandidateRoots, targetIsInTests, options.signal);
+  if (nativeResult) return nativeResult;
+
+  const contractPrefixMatch = /^(?:(qp|storage|ctx|env):|\?)(.+)$/i.exec(target);
+  const effectiveTarget = contractPrefixMatch ? contractPrefixMatch[2]!.trim() : target;
+  const isPathOrLiteral = !contractPrefixMatch && /[./\\-]/.test(effectiveTarget);
+  const targetIsSqlite = /\.(?:db|sqlite\d*)$/i.test(effectiveTarget);
+  const baseName = isPathOrLiteral ? basename(effectiveTarget.replace(/^~[\\/]/, "")) : effectiveTarget;
+  const storageKeyMatch = /^(localStorage|sessionStorage)\.([A-Za-z0-9_.-]+)$/i.exec(effectiveTarget);
   const primaryRe = storageKeyMatch
     ? new RegExp(
-        `(?:${escapeRe(target)}|${escapeRe(storageKeyMatch[1]!)}\\.(?:getItem|setItem|removeItem)\\s*\\(\\s*['"\`]${escapeRe(storageKeyMatch[2]!)}['"\`])`,
+        `(?:${escapeRe(effectiveTarget)}|${escapeRe(storageKeyMatch[1]!)}\\.(?:getItem|setItem|removeItem)\\s*\\(\\s*['"\`]${escapeRe(storageKeyMatch[2]!)}['"\`])`,
         "i",
       )
     : isPathOrLiteral
-      ? new RegExp(`(?:${escapeRe(target)}|${escapeRe(baseName)})`, "i")
-      : new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(target)}(?![A-Za-z0-9_$])`);
+      ? new RegExp(`(?:${escapeRe(effectiveTarget)}|${escapeRe(baseName)})`, "i")
+      : new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(effectiveTarget)}(?![A-Za-z0-9_$])`);
   const purePathConstRhsRe = isPathOrLiteral
-    ? new RegExp(`=\\s*['"\`][^'"\`\\n]*?(?:${escapeRe(target)}|${escapeRe(baseName)})['"\`]\\s*;?\\s*$`, "i")
+    ? new RegExp(`=\\s*['"\`][^'"\`\\n]*?(?:${escapeRe(effectiveTarget)}|${escapeRe(baseName)})['"\`]\\s*;?\\s*$`, "i")
     : null;
 
   const files = collectWorkspaceCodeFiles(scanRoot);
@@ -1058,53 +1283,13 @@ export async function buildStateMap(
     && !(effectiveWriters.length === 0 && effectiveReaders.length === 0 && accessors.length > 0);
 
   // Format strictly <= 18 lines
-  const lines: string[] = [
-    `[STATE MAP: ${target}] writers=${effectiveWriters.length} (${writerFiles.size} files) · readers=${effectiveReaders.length} (${readerFiles.size} files)${!complete ? " · INCOMPLETE (unresolved accessors)" : ""}`,
-  ];
-
-  const fmtSite = (s: StateAccessSite) => {
-    const tagStr = s.contexts.length > 0 ? ` [${s.contexts.join(", ")}]` : "";
-    return `  - ${s.path}:${s.line}${tagStr} ${s.preview}`;
-  };
-
-  if (effectiveWriters.length === 0 && effectiveReaders.length === 0 && unresolvedAccessors.length === 0) {
-    lines.push("  No non-comment writers or readers found in workspace.");
-  } else {
-    if (effectiveWriters.length > 0) {
-      lines.push("Writers:");
-      const shown = effectiveWriters.slice(0, 6);
-      for (const w of shown) lines.push(fmtSite(w));
-      if (effectiveWriters.length > shown.length) lines.push(`  … (+${effectiveWriters.length - shown.length} more writer(s))`);
-    }
-    if (effectiveReaders.length > 0 && lines.length < MAX_OUTPUT_LINES - 3) {
-      lines.push("Readers:");
-      const readerBudget = Math.max(1, Math.min(4, MAX_OUTPUT_LINES - lines.length - (risks.length > 0 ? Math.min(risks.length, 3) + 1 : 0)));
-      const shown = effectiveReaders.slice(0, readerBudget);
-      for (const r of shown) lines.push(fmtSite(r));
-      if (effectiveReaders.length > shown.length && lines.length < MAX_OUTPUT_LINES - 1) {
-        lines.push(`  … (+${effectiveReaders.length - shown.length} more reader(s))`);
-      }
-    }
-    if (risks.length > 0 && lines.length < MAX_OUTPUT_LINES) {
-      lines.push("Risks:");
-      for (const risk of risks) {
-        if (lines.length >= MAX_OUTPUT_LINES) break;
-        lines.push(`  - ${risk}`);
-      }
-    }
-    if (unresolvedAccessors.length > 0 && lines.length < MAX_OUTPUT_LINES) {
-      lines.push(`Unresolved accessors (complete: false): ${unresolvedAccessors.slice(0, 4).join(", ")}${unresolvedAccessors.length > 4 ? ` (+${unresolvedAccessors.length - 4})` : ""}`);
-    }
-  }
-
-  return {
-    ok: true,
+  return formatStateMapOutput({
     target,
-    complete,
-    writers: effectiveWriters,
-    readers: effectiveReaders,
+    effectiveWriters,
+    effectiveReaders,
     risks,
-    ...(unresolvedAccessors.length > 0 ? { unresolvedAccessors } : {}),
-    text: lines.slice(0, MAX_OUTPUT_LINES).join("\n"),
-  };
+    unresolvedAccessors,
+    complete,
+    source: "fallback-scan",
+  });
 }

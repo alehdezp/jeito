@@ -395,7 +395,8 @@ pub(crate) fn query_dir_topology(
             let mut stmt = conn
                 .prepare(
                     "SELECT e.source_file, e.target_file, e.kind, e.target_symbol, COALESCE(f.role, 'prod')
-                     FROM edges e LEFT JOIN files f ON f.path = e.source_file",
+                     FROM edges e LEFT JOIN files f ON f.path = e.source_file
+                     WHERE e.target_file != '@contract'",
                 )
                 .map_err(|e| format!("dir_topology edges: {e}"))?;
             let rows = stmt
@@ -418,8 +419,9 @@ pub(crate) fn query_dir_topology(
                 .prepare(
                     "SELECT e.source_file, e.target_file, e.kind, e.target_symbol, COALESCE(f.role, 'prod')
                      FROM edges e LEFT JOIN files f ON f.path = e.source_file
-                     WHERE e.source_file = ?1 OR e.source_file LIKE ?2
-                        OR e.target_file = ?1 OR e.target_file LIKE ?2",
+                     WHERE e.target_file != '@contract'
+                       AND (e.source_file = ?1 OR e.source_file LIKE ?2
+                        OR e.target_file = ?1 OR e.target_file LIKE ?2)",
                 )
                 .map_err(|e| format!("dir_topology edges: {e}"))?;
             let rows = stmt
@@ -849,7 +851,7 @@ pub(crate) fn query_subgraph_fusion(
             .prepare(
                 "SELECT source_file, target_file, kind, line, target_symbol
                  FROM edges
-                 WHERE source_file != target_file",
+                 WHERE source_file != target_file AND target_file != '@contract'",
             )
             .map_err(|e| format!("fusion edges: {e}"))?;
         let rows = stmt
@@ -1247,7 +1249,7 @@ pub(crate) fn query_file_neighbors(
         .unwrap_or_default();
     let mut neighbors = serde_json::Map::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT source_file, target_file FROM edges WHERE source_file = ?1 OR target_file = ?1 LIMIT 400",
+        "SELECT source_file, target_file FROM edges WHERE (source_file = ?1 OR target_file = ?1) AND target_file != '@contract' LIMIT 400",
     ) {
         for rel in raw_paths {
             let mut set: HashSet<String> = HashSet::new();

@@ -22,7 +22,7 @@ import { graphCallers, parseTargetSpec, type GraphCallersResult } from "./graph-
 import { referenceTokenCount } from "./harness-result.ts";
 import { createMarkdownFrontmatterExposureState, MARKDOWN_FRONTMATTER_BUDGET, type MarkdownFrontmatterExposureState } from "./markdown-frontmatter.ts";
 import { canonicalExistingPath, displayPath, resolvePath } from "./path-resolve.ts";
-import { graphQueryWithPiNav, scheduleBackgroundGraphWarmup, type PiNavCaller } from "./pi-nav-native.ts";
+import { callPiNav, graphQueryWithPiNav, scheduleBackgroundGraphWarmup, type PiNavCaller } from "./pi-nav-native.ts";
 import { detectProjectRoot } from "./project-root.ts";
 import { formatHeader, formatNumberedLines, renderRead, splitPathSelector, type Interval, type ReadExactResult } from "./read-renderer.ts";
 import { getSessionSeenLedger, type SessionSeenLedger } from "./session-seen-ledger.ts";
@@ -40,6 +40,27 @@ export interface SliceNeighborItem {
   kind: "types" | "callers" | "tests" | "docs";
   path: string; canonicalPath: string; hash?: string; intervals?: Interval[];
   symbol?: string; text?: string; elided?: boolean; pointer?: string;
+}
+
+export interface ExternalPackageApiSymbol {
+  name: string;
+  kind: string;
+  definedIn: string;
+  startLine: number;
+  endLine: number;
+  hops: number;
+  doc?: string;
+  signature: string;
+}
+
+export interface ExternalPackageApiCard {
+  package: string;
+  version?: string;
+  entryDts?: string;
+  resolvedSymbols: ExternalPackageApiSymbol[];
+  card: string;
+  lineCount: number;
+  elapsedMs: number;
 }
 export interface ConnectedSliceResult {
   ok: boolean; path?: string; canonicalPath?: string; hash?: string; error?: string;
@@ -121,6 +142,127 @@ const BUILTIN_WRAPPER_TYPES = new Set([
   "Error", "Buffer", "Date", "RegExp", "URL", "AbortSignal", "Uint8Array", "Function", "Object",
 ]);
 const EXTRA_LOW_PRIORITY_DIRS = new Set([...LOW_PRIORITY_DIRS, "eval", "evals", "fixtures"]);
+
+const UBIQUITOUS_REACT_PRIMITIVES = new Set([
+  "React", "Fragment", "StrictMode", "Suspense", "useState", "useEffect", "useLayoutEffect",
+  "useMemo", "useCallback", "useRef", "useReducer", "useId", "useTransition", "useDeferredValue",
+  "forwardRef", "memo", "lazy", "createElement", "cloneElement", "Children", "ReactNode",
+  "ReactElement", "FC", "PropsWithChildren", "CSSProperties", "ChangeEvent", "FormEvent",
+  "MouseEvent", "KeyboardEvent", "SyntheticEvent", "ComponentProps", "HTMLAttributes",
+]);
+
+function extractExternalPackageImportSpecs(
+  sourceText: string,
+  ext: string,
+  usedIdents: Set<string>,
+  workspaceSpecifiers: Set<string>,
+): Array<{ specifier: string; symbols: string[] }> {
+  if (!JS_TS_EXTS.has(ext)) return [];
+  const byPkg = new Map<string, string[]>();
+  const importRe = /^\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm;
+  let m: RegExpExecArray | null;
+  while ((m = importRe.exec(sourceText)) !== null) {
+    const clause = m[1]?.trim() ?? "";
+    const specifier = m[2]?.trim() ?? "";
+    if (!specifier || specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("#")) continue;
+    if (specifier.startsWith("node:") || specifier.startsWith("@/") || specifier.startsWith("~/")) continue;
+    if (workspaceSpecifiers.has(specifier)) continue;
+
+    const picked: string[] = [];
+    const braceM = /\{([\s\S]*?)\}/.exec(clause);
+    if (braceM?.[1]) {
+      for (const part of braceM[1].split(",")) {
+        const cleaned = part.replace(/^\s*type\s+/, "").trim();
+        if (!cleaned) continue;
+        const asParts = cleaned.split(/\s+as\s+/);
+        const orig = asParts[0]?.trim() ?? "";
+        const local = (asParts[1] ?? orig).trim();
+        if (!orig || orig === "*") continue;
+        if (usedIdents.size > 0 && !usedIdents.has(local) && !usedIdents.has(orig)) continue;
+        if ((specifier === "react" || specifier === "react-dom") && UBIQUITOUS_REACT_PRIMITIVES.has(orig)) continue;
+        if (!picked.includes(orig)) picked.push(orig);
+      }
+    } else if (!clause.startsWith("*")) {
+      const defName = clause.split(",")[0]?.trim() ?? "";
+      if (defName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(defName)) {
+        if ((usedIdents.size === 0 || usedIdents.has(defName)) && !(specifier === "react" && defName === "React")) {
+          picked.push("default");
+        }
+      }
+    }
+    if (picked.length > 0) {
+      const existing = byPkg.get(specifier) ?? [];
+      for (const s of picked) if (!existing.includes(s)) existing.push(s);
+      byPkg.set(specifier, existing);
+    }
+  }
+  return [...byPkg.entries()].slice(0, 3).map(([specifier, symbols]) => ({ specifier, symbols: symbols.slice(0, 4) }));
+}
+
+/** Resolve compact `<10ms` external `node_modules` `.d.ts` API cards via native `pi_nav_resolve_declaration`. */
+export async function resolveExternalPackageApiCards(params: {
+  canonicalRoot: string;
+  canonicalPath: string;
+  sourceText: string;
+  ext: string;
+  usedIdents: Set<string>;
+  workspaceSpecifiers?: Set<string>;
+  maxLinesPerPkg?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  callNative?: PiNavCaller;
+}): Promise<ExternalPackageApiCard[]> {
+  if (params.signal?.aborted) return [];
+  const specs = extractExternalPackageImportSpecs(
+    params.sourceText,
+    params.ext,
+    params.usedIdents,
+    params.workspaceSpecifiers ?? new Set<string>(),
+  );
+  if (specs.length === 0) return [];
+  const callNative = params.callNative ?? callPiNav;
+  const cards = await Promise.all(
+    specs.map(async ({ specifier, symbols }) => {
+      try {
+        const output = await callNative({
+          root: params.canonicalRoot,
+          operation: "pi_nav_resolve_declaration",
+          args: {
+            package: specifier,
+            symbols,
+            fromFile: params.canonicalPath,
+            maxLines: params.maxLinesPerPkg ?? 20,
+          },
+          timeoutMs: params.timeoutMs ?? 120,
+          signal: params.signal,
+        });
+        const d = output?.structured?.data as Record<string, unknown> | undefined;
+        if (!d || d.ok !== true || !Array.isArray(d.resolvedSymbols) || d.resolvedSymbols.length === 0) {
+          return undefined;
+        }
+        return {
+          package: String(d.package ?? specifier),
+          ...(typeof d.version === "string" ? { version: d.version } : {}),
+          ...(typeof d.entryDts === "string" ? { entryDts: d.entryDts } : {}),
+          resolvedSymbols: d.resolvedSymbols as ExternalPackageApiSymbol[],
+          card: String(d.card ?? ""),
+          lineCount: Number(d.lineCount ?? 0),
+          elapsedMs: Number(d.elapsedMs ?? 0),
+        } satisfies ExternalPackageApiCard;
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return cards.filter((c): c is ExternalPackageApiCard => Boolean(c));
+}
+
+function compactExternalApiOneLiner(pkg: string, sym: ExternalPackageApiSymbol): string {
+  const firstSigLine = (sym.signature.split("\n")[0] ?? "").trim().replace(/\s+/g, " ");
+  const docSuffix = sym.doc ? ` // ${sym.doc}` : "";
+  const combined = `pkg: ${pkg}::${sym.name} — ${firstSigLine}${docSuffix}`;
+  return combined.length > 150 ? `${combined.slice(0, 147)}...` : combined;
+}
 
 function callerPriorityTier(relPath: string, isTest: boolean): number {
   if (isTest) return 3;
@@ -764,6 +906,32 @@ export async function buildCompactSymbolConnectedFooter(params: {
     for (const row of [...topTypes, ...topCallers]) {
       if (referenceTokenCount(`[Connected]\n${[...kept, row].join("\n")}`) <= maxTokens) kept.push(row);
     }
+    // Surface compact `<10ms` external `node_modules` `.d.ts` API signatures for imported library symbols used in this slice.
+    if (selfMetaForFooter && JS_TS_EXTS.has(ext) && !signal.aborted && remainingMs() >= 15) {
+      const usedSet = new Set<string>([...sigRefs.idents, ...signatureTypeNames]);
+      const extCards = await resolveExternalPackageApiCards({
+        canonicalRoot,
+        canonicalPath,
+        sourceText: selfMetaForFooter.normalized,
+        ext,
+        usedIdents: usedSet,
+        maxLinesPerPkg: 14,
+        timeoutMs: Math.min(remainingMs(), 100),
+        signal,
+      });
+      let addedExt = 0;
+      for (const card of extCards) {
+        for (const sym of card.resolvedSymbols) {
+          if (addedExt >= 2) break;
+          const row = compactExternalApiOneLiner(card.package, sym);
+          if (referenceTokenCount(`[Connected]\n${[...kept, row].join("\n")}`) <= maxTokens) {
+            kept.push(row);
+            addedExt++;
+          }
+        }
+        if (addedExt >= 2) break;
+      }
+    }
     if ((prodCallerCount ?? 0) >= 3 && symbolHint) {
       const canonCwd = (() => { try { return canonicalExistingPath(cwd); } catch { return resolve(cwd); } })();
       const flowHint = `-> Flow: refs("${displayPath(canonCwd, canonicalPath)}::${symbolHint}")`;
@@ -830,6 +998,7 @@ export interface CausalNeighborhoodResult {
   boundaryLines: string[];
   sameFileRefs?: SliceNeighborItem[];
   types: SliceNeighborItem[];
+  externalApis?: ExternalPackageApiCard[];
   callers: CausalNeighborhoodCallerItem[];
   totalCallers?: number;
   state?: { target: string; writers: number; readers: number; text: string };
@@ -1273,7 +1442,7 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
   const goRecHint = symbolHint ? /^\(\*?([A-Za-z_][A-Za-z0-9_]*)\)\.([A-Za-z_][A-Za-z0-9_]*)$/.exec(symbolHint) : null;
   const nativeSymbolHint = goRecHint ? goRecHint[2]! : symbolHint;
   // Warm graph query + boundary inventory + outgoing workspace imports in parallel
-  const [nativeConnected, outgoingItems, boundaryInv] = await Promise.all([
+  const [nativeConnected, outgoingItems, boundaryInv, externalApis] = await Promise.all([
     relTarget && !relTarget.startsWith("..") && !request.signal?.aborted
       ? graphQueryWithPiNav<NativeConnectedResponse>({
           root: canonicalRoot,
@@ -1302,6 +1471,19 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
       includeGitPins: true,
       signal: request.signal,
     }).catch(() => undefined),
+    ownerMeta && JS_TS_EXTS.has(ext) && !request.signal?.aborted
+      ? resolveExternalPackageApiCards({
+          canonicalRoot,
+          canonicalPath: ownerCanonical,
+          sourceText: ownerMeta.normalized,
+          ext,
+          usedIdents: primaryRefs.idents,
+          maxLinesPerPkg: 16,
+          timeoutMs: 180,
+          signal: request.signal,
+          callNative: request.callNative,
+        }).catch(() => [] as ExternalPackageApiCard[])
+      : Promise.resolve([] as ExternalPackageApiCard[]),
   ]);
   if (nativeConnected?.ready === false) scheduleBackgroundGraphWarmup(canonicalRoot);
 
@@ -1554,6 +1736,16 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     });
     if (item) types.push(item);
   }
+  if (externalApis.length > 0) {
+    for (const apiCard of externalApis.slice(0, 2)) {
+      const extBlock = `--- External API (${apiCard.package}${apiCard.version ? `@${apiCard.version}` : ""}) ---\n${apiCard.card}`;
+      const extTokens = referenceTokenCount(extBlock);
+      if (usedTokens + extTokens <= budgetTokens - 350) {
+        usedTokens += extTokens;
+        sectionBlocks.push(extBlock);
+      }
+    }
+  }
 
   // 3. Top 5 production call-site windows (±3 numbered lines + enclosing symbol + [callerPath#HASH], unwrapping barrels!)
   const callers: CausalNeighborhoodCallerItem[] = [];
@@ -1795,6 +1987,7 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     boundaryLines,
     ...(sameFileRefs.length > 0 ? { sameFileRefs } : {}),
     types,
+    ...(externalApis.length > 0 ? { externalApis } : {}),
     callers,
     totalCallers,
     ...(stateSummary ? { state: stateSummary } : {}),
