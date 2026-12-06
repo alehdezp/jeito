@@ -5,10 +5,12 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  attachSqlDecorator,
   decorateRawOutputResult,
   decorateToolResult,
   type DecorateToolOptions,
 } from "./v8-tool-decorators.ts";
+import type { ConfigCstSaveOptions } from "./v8-config-cst.ts";
 
 export const KNOWN_LAST_TOOLS = [
   "refs",
@@ -57,6 +59,7 @@ export interface V8FramesBridgeOptions {
   getMutatedAtMs?: (absPath: string) => number | undefined;
   onStaleNotice?: (notice: string) => void;
   onToolValueResolved?: (key: string, value: unknown) => void;
+  saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions) => Promise<Record<string, unknown>>;
 }
 
 function safeCanon(p: string): string {
@@ -169,6 +172,17 @@ export class V8FramesBridge {
     }
   }
 
+  getPaths(): { dbPath?: string; parentDbPath?: string } {
+    return {
+      dbPath: this.dbPath,
+      parentDbPath: this.parentDbPath || this.discoveredParentDbPath,
+    };
+  }
+
+  setSaveConfigFile(fn?: V8FramesBridgeOptions["saveConfigFile"]): void {
+    this.opts.saveConfigFile = fn;
+  }
+
   close(): void {
     if (this.db) {
       try { this.db.close(); } catch {}
@@ -230,6 +244,10 @@ export class V8FramesBridge {
     const cwd = (frameCwd && existsSync(frameCwd) ? frameCwd : undefined) || this.opts.getCwd();
     return {
       cwd,
+      framesDbPath: this.dbPath,
+      parentFramesDbPath: this.parentDbPath || this.discoveredParentDbPath,
+      isSecretPath: this.opts.isSecretPath,
+      saveConfigFile: this.opts.saveConfigFile,
       readDiskFile: (rawPath: string) => {
         const abs = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
         if (this.opts.isSecretPath?.(abs)) return undefined;
@@ -349,7 +367,7 @@ export class V8FramesBridge {
             ...(row.external_path ? { externalPath: row.external_path } : {}),
             createdAt: row.created_at,
           };
-          structured = decorateRawOutputResult(obj, () => this.readRawTextFromRow(row));
+          structured = decorateRawOutputResult(obj, () => this.readRawTextFromRow(row), decOpts);
           hasStructured = true;
         }
       }
@@ -364,10 +382,11 @@ export class V8FramesBridge {
           const rec = decorated as Record<string, unknown>;
           if (typeof rec.stdout === "string" && rec.stdout.length > 0) return rec.stdout;
           return this.readRawTextFromRow(row);
-        });
+        }, decOpts);
       } else {
         decorated = decorateToolResult(toolName, decorated, decOpts);
       }
+      attachSqlDecorator(decorated, decOpts);
       const { stale, staleFiles } = this.checkStaleness(decorated, row, meta, opts?.emitStaleLabel);
       attachNonEnum(decorated, "_frameId", row.canonical_id);
       attachNonEnum(decorated, "_tool", toolName);

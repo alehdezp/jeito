@@ -3,6 +3,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { createHtmlQueryHandle, type HtmlQueryHandle } from "./html-dom.ts";
+import {
+  createJsoncCstDocument,
+  createTomlCstDocument,
+  createYamlCstDocument,
+  type ConfigCstSaveOptions,
+} from "./v8-config-cst.ts";
+import { runSqlOnResult, type SqlEngineContext } from "./v8-sql-engine.ts";
 
 export const COLLECTION_DELEGATE_METHODS = [
   "map",
@@ -22,6 +29,13 @@ export interface DecorateToolOptions {
   cwd?: string;
   /** Safe file reader callback (must enforce secret-path refusal in the caller). */
   readDiskFile?: (filePath: string) => string | undefined;
+  /** Optional frames.sqlite paths for `.sql()` cross-joins with `session_frames`. */
+  framesDbPath?: string;
+  parentFramesDbPath?: string;
+  /** Optional secret-path guard for `.sql()` file literals. */
+  isSecretPath?: (absPath: string) => boolean;
+  /** Optional `#HASH`-guarded atomic commit callback for `.yaml()/.jsonc()/.toml().save()`. */
+  saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions) => Promise<Record<string, unknown>>;
 }
 
 export function splitLogicalLines(src: string): string[] {
@@ -323,6 +337,75 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
     }
     return getSource(self);
   });
+  const getFullUnclippedText = (self: Record<string, unknown>): string => {
+    const isSummarized =
+      self.summarized === true
+      || self.complete === false
+      || self.status === "summarized"
+      || self.truncated === true
+      || typeof self.blobPath === "string";
+    if (isSummarized) {
+      if (typeof self.blobPath === "string" && existsSync(self.blobPath)) {
+        try {
+          return readFileSync(self.blobPath, "utf8");
+        } catch {}
+      }
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string") return diskRaw;
+    }
+    if (typeof self.rawText === "string") return self.rawText;
+    if (typeof self.path === "string" && typeof self.text === "string" && self.text.startsWith("[")) {
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string") return diskRaw;
+    }
+    return getSource(self);
+  };
+  const buildCstOpts = (self: Record<string, unknown>) => {
+    const rawPath = typeof self.path === "string" ? self.path.trim() : "";
+    const barePath = rawPath ? stripReadSelector(rawPath).barePath : undefined;
+    const hash = typeof self.hash === "string" ? self.hash : undefined;
+    return {
+      ...(barePath ? { path: barePath } : {}),
+      ...(hash ? { hash } : {}),
+      ...(opts?.saveConfigFile ? { saveFile: opts.saveConfigFile } : {}),
+    };
+  };
+  defineNonEnum(rec, "yaml", {
+    value(this: Record<string, unknown>) {
+      return createYamlCstDocument(getFullUnclippedText(this), buildCstOpts(this));
+    },
+  });
+  defineNonEnum(rec, "jsonc", {
+    value(this: Record<string, unknown>) {
+      return createJsoncCstDocument(getFullUnclippedText(this), buildCstOpts(this));
+    },
+  });
+  defineNonEnum(rec, "toml", {
+    value(this: Record<string, unknown>) {
+      return createTomlCstDocument(getFullUnclippedText(this), buildCstOpts(this));
+    },
+  });
+  attachSqlDecorator(rec, opts);
+  return obj;
+}
+
+function buildSqlCtx(opts?: DecorateToolOptions): SqlEngineContext {
+  return {
+    cwd: opts?.cwd || process.cwd(),
+    ...(opts?.framesDbPath ? { framesDbPath: opts.framesDbPath } : {}),
+    ...(opts?.parentFramesDbPath ? { parentFramesDbPath: opts.parentFramesDbPath } : {}),
+    ...(opts?.isSecretPath ? { isSecretPath: opts.isSecretPath } : {}),
+    ...(opts?.readDiskFile ? { readDiskFile: opts.readDiskFile } : {}),
+  };
+}
+
+export function attachSqlDecorator<T>(obj: T, opts?: DecorateToolOptions): T {
+  if (!obj || typeof obj !== "object") return obj;
+  defineNonEnum(obj as Record<string, unknown>, "sql", {
+    value(this: unknown, query: string, params?: unknown) {
+      return runSqlOnResult(this, query, params, buildSqlCtx(opts));
+    },
+  });
   return obj;
 }
 
@@ -556,6 +639,7 @@ export function decorateDiffResult<T>(obj: T): T {
 export function decorateRawOutputResult<T>(
   obj: T,
   readFullRaw?: () => string | undefined,
+  opts?: DecorateToolOptions,
 ): T {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
   const rec = obj as Record<string, unknown>;
@@ -612,6 +696,13 @@ export function decorateRawOutputResult<T>(
       return parseJsonOrJsonlText(raw, typeof this.path === "string" ? this.path : "");
     },
   });
+  defineNonEnum(rec, "sql", {
+    value(this: Record<string, unknown>, query: string, params?: unknown) {
+      const raw = getRaw(this);
+      const pathHint = typeof this.path === "string" ? this.path : "";
+      return runSqlOnResult(pathHint ? { path: pathHint, rawText: raw } : raw, query, params, buildSqlCtx(opts));
+    },
+  });
   return obj;
 }
 
@@ -663,17 +754,18 @@ export function decorateWebFetchResult<T>(obj: T, opts?: DecorateToolOptions): T
 export function decorateToolResult<T>(toolName: string, value: T, opts?: DecorateToolOptions): T {
   if (!value || typeof value !== "object") return value;
   const norm = String(toolName || "").replace(/^tools\./, "").trim();
-  if (norm === "read") return decorateReadResult(value, opts);
-  if (norm === "find" || norm === "ls") return decorateCollectionResult(value, "entries");
-  if (norm === "grep") return decorateCollectionResult(value, "matches");
-  if (norm === "docs_search") return decorateCollectionResult(value, "hits");
-  if (norm === "refs") return decorateRefsResult(value);
-  if (norm === "diff" || norm === "git.diff") return decorateDiffResult(value);
-  if (norm === "web_search" || norm === "web.search") return decorateCollectionResult(value, "results");
-  if (norm === "web_fetch" || norm === "web.fetch") return decorateWebFetchResult(value, opts);
-  if (norm === "git.log") return decorateCollectionResult(value, "commits");
-  if (norm === "bash" || norm === "sh" || norm === "frames.last") return decorateRawOutputResult(value);
-  return value;
+  let out: T = value;
+  if (norm === "read") out = decorateReadResult(value, opts);
+  else if (norm === "find" || norm === "ls") out = decorateCollectionResult(value, "entries");
+  else if (norm === "grep") out = decorateCollectionResult(value, "matches");
+  else if (norm === "docs_search") out = decorateCollectionResult(value, "hits");
+  else if (norm === "refs") out = decorateRefsResult(value);
+  else if (norm === "diff" || norm === "git.diff") out = decorateDiffResult(value);
+  else if (norm === "web_search" || norm === "web.search") out = decorateCollectionResult(value, "results");
+  else if (norm === "web_fetch" || norm === "web.fetch") out = decorateWebFetchResult(value, opts);
+  else if (norm === "git.log") out = decorateCollectionResult(value, "commits");
+  else if (norm === "bash" || norm === "sh" || norm === "frames.last") out = decorateRawOutputResult(value, undefined, opts);
+  return attachSqlDecorator(out, opts);
 }
 
 /** Extract a path string from `string | { path: string }` uniformly. */

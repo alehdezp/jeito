@@ -2784,6 +2784,17 @@ export {
   type XrayTraceStep,
 } from "./codemode-xray.ts";
 
+export {
+  getLazyDecimal,
+  getLazyFastCheck,
+  runProbeFuzz,
+  runVerifyPerturb,
+  type ProbeFuzzOptions,
+  type ProbeFuzzResult,
+  type VerifyPerturbOptions,
+  type VerifyPerturbResult,
+} from "./v8-fuzz-and-perturb.ts";
+
 // ---------------------------------------------------------------------------
 // Stateful Probe Lifecycle: probe.test({ id }) -> probe.edit(id, patch) -> probe.promote(id, destPath)
 // ---------------------------------------------------------------------------

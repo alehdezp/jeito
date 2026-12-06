@@ -106,7 +106,7 @@ const APPROVED_BRIDGE_OPS = new Set([
   "patch.lsp",
 ]);
 
-const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent|lab)[._][A-Za-z0-9_]+$/;
+const APPROVED_BRIDGE_PREFIX_RE = /^(?:spill|frames|lib|graph|docs|verify|code|s1|nav|store|nb|probe|shadow|refactor|world|ego|visual|sessions|delta|intent|lab|trace)[._][A-Za-z0-9_]+$/;
 export function isApprovedBridgeOp(op: string): boolean {
   return APPROVED_BRIDGE_OPS.has(op) || APPROVED_BRIDGE_PREFIX_RE.test(op);
 }
@@ -2001,7 +2001,7 @@ if (SOCK && TOKEN) {
   globalThis.code = _mkBridgeNs("code", ["slice"]);
   globalThis.docs = _mkBridgeNs("docs", ["matrix", "frontmatter", "links"]);
   {
-    const _vNs = _mkBridgeNs("verify", ["test", "claims", "lsp", "testAudit", "failBeforeFix", "closeout", "diffSemantics"]);
+    const _vNs = _mkBridgeNs("verify", ["test", "claims", "lsp", "testAudit", "failBeforeFix", "closeout", "diffSemantics", "perturb"]);
     globalThis.verify = new Proxy(_vNs, {
       get(t, prop) {
         if (prop === "race") {
@@ -2245,6 +2245,14 @@ if (SOCK && TOKEN) {
       if (typeof payload.mapArgs === "function") payload.mapArgs = payload.mapArgs.toString();
       if (typeof payload.check === "function") payload.check = payload.check.toString();
       return await _rt("probe.matrix", payload);
+    };
+    globalThis.probe.fuzz = async (target, arbitraries, opts = {}) => {
+      const payload = (target && typeof target === "object" && !Array.isArray(target) && arbitraries === undefined)
+        ? { ...target }
+        : { target, ...(arbitraries !== undefined ? { arbitraries } : {}), ...(opts && typeof opts === "object" ? opts : {}) };
+      if (typeof payload.target === "function") payload.target = payload.target.toString();
+      if (typeof payload.check === "function") payload.check = payload.check.toString();
+      return await _rt("probe.fuzz", payload);
     };
     globalThis.probe.save = async (name, fnOrSource, opts = {}) => {
       const source = typeof fnOrSource === "function" ? fnOrSource.toString() : String(fnOrSource ?? "");
