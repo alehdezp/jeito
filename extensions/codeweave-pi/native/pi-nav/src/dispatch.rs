@@ -12,7 +12,7 @@ use crate::output::ToolOutput;
 use crate::read::resolver::ModuleResolver;
 use crate::session::Session;
 
-pub(crate) const READ_ONLY_OPERATIONS: [&str; 17] = [
+pub(crate) const READ_ONLY_OPERATIONS: [&str; 20] = [
     "pi_nav_search",
     "pi_nav_files",
     "pi_nav_ls",
@@ -30,6 +30,9 @@ pub(crate) const READ_ONLY_OPERATIONS: [&str; 17] = [
     "pi_nav_resolve_imports",
     "pi_nav_graph_sync",
     "pi_nav_graph_query",
+    "pi_nav_ast_grep",
+    "pi_nav_ast_shapes",
+    "pi_nav_toml_edit",
 ];
 
 pub(crate) struct NativeSession {
@@ -227,6 +230,8 @@ fn rooted_args(
         "pi_nav_read" | "pi_nav_symbol_range" | "pi_nav_resolve_imports" => &["path"],
         "pi_nav_resolve_declaration" => &["fromFile", "path"],
         "pi_nav_outline" if args.get("suppliedSource").and_then(Value::as_str).is_none() => &["path"],
+        "pi_nav_ast_grep" => &["scope"],
+        "pi_nav_toml_edit" if args.get("text").and_then(Value::as_str).is_none() && args.get("suppliedSource").and_then(Value::as_str).is_none() => &["path"],
         "pi_nav_diff" => &["a", "b", "patch"],
 
         _ => &[],
@@ -429,6 +434,15 @@ pub(crate) fn dispatch_read_only(
         "pi_nav_graph_query" => {
             ops::tool_graph_query_output(&args, &session.resolver, context)
                 .map_err(NativeError::from_operation)
+        }
+        "pi_nav_ast_grep" => {
+            ops::tool_ast_grep_output(&args, context).map_err(NativeError::from_operation)
+        }
+        "pi_nav_ast_shapes" => {
+            ops::tool_ast_shapes_output(&args, context).map_err(NativeError::from_operation)
+        }
+        "pi_nav_toml_edit" => {
+            ops::tool_toml_edit_output(&args, context).map_err(NativeError::from_operation)
         }
         "pi_nav_map" => {
             let scope = args

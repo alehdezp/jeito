@@ -55,7 +55,7 @@ test("public navigation schemas are clean-break only", async () => {
     assert.equal(piDefault.getAllTools().some(tool => tool.name === "refs"), true, "refs registers by default when JEITO_SPLIT_REFS !== '0'");
     const splitGrepSchema = piDefault.tool("grep").parameters;
     assert.equal(splitGrepSchema.type, "object", "grep must keep a top-level object schema; a root-level anyOf is rejected with a 400 by DeepSeek/Kimi-class upstreams (e.g. opencode Zen Go)");
-    assert.deepEqual(Object.keys(splitGrepSchema.properties).sort(), ["case", "contextLines", "cursor", "cwd", "expand", "glob", "output", "paths", "pattern", "syntax", "visibility"]);
+    assert.deepEqual(Object.keys(splitGrepSchema.properties).sort(), ["ast", "case", "contextLines", "cursor", "cwd", "expand", "glob", "output", "paths", "pattern", "syntax", "visibility"]);
     assert.equal(Object.hasOwn(splitGrepSchema.properties, "expect"), false, "grep must not advertise unused expect param");
     const refsSchema = piDefault.tool("refs").parameters;
     assert.equal(Object.hasOwn(refsSchema.properties, "expect"), false, "refs must not advertise unused expect param");
@@ -68,7 +68,7 @@ test("public navigation schemas are clean-break only", async () => {
     assert.deepEqual(Object.keys(pi.tool("docs_search").parameters.properties).sort(), ["cwd", "glob", "includeWebCache", "limit", "page", "path", "queries", "query", "scope", "view"]);
     const grepSchema = pi.tool("grep").parameters;
     assert.equal(grepSchema.type, "object", "grep must keep a top-level object schema; a root-level anyOf is rejected with a 400 by DeepSeek/Kimi-class upstreams (e.g. opencode Zen Go)");
-    assert.deepEqual(Object.keys(grepSchema.properties).sort(), ["case", "contextLines", "cursor", "cwd", "expand", "focus", "glob", "output", "paths", "pattern", "syntax", "target", "visibility"]);
+    assert.deepEqual(Object.keys(grepSchema.properties).sort(), ["ast", "case", "contextLines", "cursor", "cwd", "expand", "focus", "glob", "output", "paths", "pattern", "syntax", "target", "visibility"]);
     assert.match(grepSchema.properties.paths.description, /one file\/directory for ranked.*ordered exact targets for matches/is);
     const focusBranches = grepSchema.properties.focus.anyOf;
     assert.deepEqual(focusBranches.map(branch => branch.type), ["array", "string", "object"], "focus accepts a string, a string array, or the recovered {target,evidence} object");

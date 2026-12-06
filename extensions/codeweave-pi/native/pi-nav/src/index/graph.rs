@@ -29,7 +29,7 @@ use crate::types::{FileType, Lang, OutlineEntry, OutlineKind};
 use crate::walk::{self, EntryKind, Visibility, WalkOptions};
 
 const GRAPH_APP_ID: i32 = 0x5049_4E47; // "PING"
-const GRAPH_SCHEMA_VERSION: i32 = 3;
+const GRAPH_SCHEMA_VERSION: i32 = 4;
 const MAX_GRAPH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const HITS_ITERATIONS: usize = 15;
 const MAX_BARREL_HOPS: usize = 4;
@@ -679,6 +679,12 @@ fn is_graph_indexable_lang(lang: Lang) -> bool {
     !matches!(lang, Lang::Dockerfile | Lang::Make)
 }
 
+fn is_sql_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
+}
+
 fn sha256_short(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -881,6 +887,29 @@ fn extract_bytes_graph(
     js_resolver: &Resolver,
     go_mods: &GoModMap,
 ) -> Option<FileExtract> {
+    if is_sql_file(abs_path) {
+        if raw_bytes.len() as u64 > MAX_GRAPH_FILE_BYTES || is_binary(raw_bytes) {
+            return None;
+        }
+        let content = String::from_utf8_lossy(raw_bytes);
+        let role = classify_file_role(rel_path, raw_bytes);
+        let content_hash = sha256_short(raw_bytes);
+        let dir_rel = rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+        let nodes = Vec::new();
+        let mut raw_refs = Vec::new();
+        super::contracts::extract_sql_file_contracts(&content, rel_path, &nodes, &mut raw_refs);
+        return Some(FileExtract {
+            rel_path: rel_path.to_string(),
+            mtime_ns,
+            byte_len,
+            content_hash,
+            role,
+            parse_state: "ok",
+            package_key: dir_rel.to_string(),
+            nodes,
+            raw_refs,
+        });
+    }
     let FileType::Code(lang) = detect_file_type(abs_path) else {
         return None;
     };
@@ -6382,10 +6411,9 @@ fn graph_sync_internal(
                                         .ok();
                                     match fs::metadata(&abs) {
                                         Ok(meta) if meta.is_file() => {
-                                            let FileType::Code(lang) = detect_file_type(&abs) else {
-                                                continue;
-                                            };
-                                            if !is_graph_indexable_lang(lang) || meta.len() > MAX_GRAPH_FILE_BYTES {
+                                            let indexable = is_sql_file(&abs)
+                                                || matches!(detect_file_type(&abs), FileType::Code(lang) if is_graph_indexable_lang(lang));
+                                            if !indexable || meta.len() > MAX_GRAPH_FILE_BYTES {
                                                 continue;
                                             }
                                             let cur_mtime = mtime_ns_of(&meta);
@@ -6584,10 +6612,9 @@ fn graph_sync_internal(
                 continue;
             }
             all_walked_paths.push(abs_path.clone());
-            let FileType::Code(lang) = detect_file_type(&abs_path) else {
-                continue;
-            };
-            if !is_graph_indexable_lang(lang) || entry.size > MAX_GRAPH_FILE_BYTES {
+            let indexable = is_sql_file(&abs_path)
+                || matches!(detect_file_type(&abs_path), FileType::Code(lang) if is_graph_indexable_lang(lang));
+            if !indexable || entry.size > MAX_GRAPH_FILE_BYTES {
                 continue;
             }
             total_source_bytes = total_source_bytes.saturating_add(entry.size);

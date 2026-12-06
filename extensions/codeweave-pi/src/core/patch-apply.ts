@@ -39,6 +39,7 @@ import {
   type ParkedPatchDraft,
   type ParkedPatchFile,
 } from "./parked-patch-store.ts";
+import { expandAstRelationalPatch } from "./ast-relational-edit.ts";
 const WARM_LSP_DEADLINE_MS = 500;
 const QUICKFIX_DEADLINE_MS = 250;
 const IMPACT_HINT_DEADLINE_MS = 120;
@@ -351,6 +352,38 @@ export async function applyPatch(params: {
       updatedCount: merged.updatedCount,
       droppedCount: merged.droppedCount,
     };
+  }
+  const astExpansion = await expandAstRelationalPatch({
+    cwd: params.cwd,
+    patch: effectivePatch,
+    sessionId: effectiveSessionId,
+    signal: params.signal,
+  });
+  if (astExpansion.kind === "residue_parked") {
+    const details: MutationDetails = {
+      schemaVersion: 1,
+      status: "error",
+      files: [],
+      changedPaths: [],
+      refreshPaths: [],
+      residuals: [],
+      retry: { available: true, count: 0 },
+      parkedDraftId: astExpansion.draft.id,
+      parkedCount: astExpansion.draft.files.length,
+      residue: astExpansion.residues.map(r => ({
+        path: r.path,
+        hash: r.hash,
+        line: r.line,
+        endLine: r.endLine,
+        kind: r.kind,
+        shape: r.shape,
+        callText: r.callText,
+      })),
+    };
+    return { text: astExpansion.text, details: fitMutationDetails(details) };
+  }
+  if (astExpansion.kind === "expanded") {
+    effectivePatch = astExpansion.expandedPatch;
   }
   let parsed;
   try {
@@ -1456,7 +1489,7 @@ function reserveEditReceipt(
   try {
     reserveMutationResult(
       `${text}\n${MUTATION_WARNING}\n${items.map(item => `failed ${item.display}: final-state-unconfirmed; restored-after-failure; not-landed; unchanged-at-preparation`).join("\n")}`,
-      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true, parkedDraftId: "patch_draft_999", parkedCount: 99, resumedDraftId: "patch_draft_999" } satisfies Required<MutationDetails>,
+      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true, parkedDraftId: "patch_draft_999", parkedCount: 99, resumedDraftId: "patch_draft_999", residue: [] } satisfies Required<MutationDetails>,
     );
   } catch {
     throw new Error("Edit rejected: receipt_cannot_fit; no files were written. Split the invocation by file or operation and retry.");

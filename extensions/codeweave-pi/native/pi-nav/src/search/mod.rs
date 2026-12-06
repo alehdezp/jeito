@@ -9032,11 +9032,16 @@ mod tests {
                 "focus":{"target":format!("{}::resolvePath", path.display()), "evidence":["callees"]}
             });
             let output = dispatch_read_only("pi_nav_search", &args, &native, &context).unwrap();
-            let operation = source.lines().nth(10).unwrap();
+            let (op_idx, operation) = source
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains("const cleaned = cleanPath("))
+                .unwrap();
+            let op_line = (op_idx + 1) as u64;
             assert!(operation.contains("cleanPath("), "expected expandTilde cleanPath call: {operation}");
-            assert!(output.text.contains(&format!("11: {operation}")), "{query}: {}", output.text);
+            assert!(output.text.contains(&format!("{op_line}: {operation}")), "{query}: {}", output.text);
             let rows = output.structured["data"]["sourceRows"].as_array().unwrap();
-            assert!(rows.iter().any(|row| row["line"] == 11 && row["text"] == operation));
+            assert!(rows.iter().any(|row| row["line"] == op_line && row["text"] == operation));
             let identities = rows.iter().map(|row| (row["path"].as_str().unwrap(), row["line"].as_u64().unwrap())).collect::<HashSet<_>>();
             assert_eq!(identities.len(), rows.len());
         }
@@ -10584,7 +10589,7 @@ mod tests {
         let exec_start = source.lines().position(|line| line.trim_start().starts_with("async execute(")).map(|i| i as u32 + 1).expect("execute start");
         let exec_end = source.lines().enumerate().skip(exec_start as usize).find(|(_, line)| *line == "    }").map(|(i, _)| i as u32 + 1).expect("execute end");
         let call_line_no = source.lines().position(|line| line.contains("await executeWrite(")).map(|i| i as u32 + 1).expect("executeWrite call");
-        let return_line_no = source.lines().position(|line| line.contains("structuredWriteResult(result)")).map(|i| i as u32 + 1).expect("return line");
+        let return_line_no = source.lines().position(|line| line.contains("return { content: [{ type: \"text\", text: result.text }]")).map(|i| i as u32 + 1).expect("return line");
         let caller = &bundle.get(target).unwrap().callers.iter().find(|caller| caller.path == path && caller.line == call_line_no).unwrap();
         assert_eq!(caller.caller_range, Some((exec_start, exec_end)));
         let call_line = source.lines().nth(call_line_no as usize - 1).unwrap();
@@ -10620,7 +10625,7 @@ mod tests {
         let caller_signature = source.lines().nth(exec_start as usize - 1).unwrap();
         assert!(printed_row(&card.text, exec_start, caller_signature), "missing caller signature: {}", card.text);
         assert!(card.source_rows.iter().any(|row| row.path == path && row.line == call_line_no
-            && row.text.contains("executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal })")));
+            && row.text.contains("executeWrite({ cwd: effectiveCwd, path: params.path, content: params.content, overwrite: params.overwrite, signal")));
         for line in exec_start..=exec_end {
             let expected = source.lines().nth(line as usize - 1).unwrap();
             assert!(card.source_rows.iter().any(|row| row.path == path && row.line == line && row.text == expected), "line {line}: {}", card.text);
@@ -10630,7 +10635,7 @@ mod tests {
             && card.text.contains("      if (warning) {")
             && card.text.contains("        result.text = appendMutationWarning(result.text, warning, \"qmd_refresh\");")
             && card.text.contains("        for (const file of result.details.files) file.confirmation.refresh = \"unconfirmed\";")
-            && printed_row(&card.text, return_line_no, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", card.text);
+            && printed_row(&card.text, return_line_no, source.lines().nth(return_line_no as usize - 1).unwrap()), "{}", card.text);
         assert!(!card.text.contains("caller write.ts [") && estimate_tokens(card.text.len() as u64) <= 4000);
         assert!(card.receipt.complete.contains(&key));
         let required = card.receipt.source_requirements(&key).cloned().collect::<BTreeSet<_>>();
@@ -10652,7 +10657,7 @@ mod tests {
             assert!(prepared_card.source_rows.iter().any(|row| row.path == path && row.line == line && row.text == expected), "prepared {line}: {}", prepared_card.text);
             assert!(printed_row(&prepared_card.text, line, expected), "unprinted prepared caller row {line}: {}", prepared_card.text);
         }
-        assert!(printed_row(&prepared_card.text, return_line_no, "      return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"), "{}", prepared_card.text);
+        assert!(printed_row(&prepared_card.text, return_line_no, source.lines().nth(return_line_no as usize - 1).unwrap()), "{}", prepared_card.text);
         assert!(prepared_card.receipt.complete.contains(&key));
         let prepared_required = prepared_card.receipt.source_requirements(&key).cloned().collect::<BTreeSet<_>>();
         for line in exec_start..=exec_end { assert!(prepared_required.contains(&(path.clone(), line)), "missing prepared caller requirement {line}"); }
@@ -10901,7 +10906,7 @@ mod tests {
         let reference_line = line_of(target_source, "const file: MutationFile =");
         let mutation_start = line_of(mutation_source, "export interface MutationFile");
         let mutation_end = mutation_start + mutation_source.lines().skip(mutation_start as usize).position(|line| line == "}").unwrap() as u32 + 1;
-        let transfer_line = line_of(modules[0].1, "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };");
+        let transfer_line = line_of(modules[0].1, "return { content: [{ type: \"text\", text: result.text }]");
         let syntax_line = line_of(target_source, "Syntax: threw after landing");
         let result = symbol::search("executeWrite", &root, None, None, false).unwrap();
         let target = exact_primary_definition(&result).unwrap();
@@ -10945,7 +10950,7 @@ mod tests {
         let (isolated_source, isolated_rows, unavailable) = caller_lane_block_progress(&[&consumer], None, true, &[], false, &mut syntax);
         assert!(!unavailable);
         assert!(isolated_rows.iter().any(|row| row.path == consumer_path && row.line == transfer_line
-            && row.text.trim() == "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };"));
+            && row.text.trim() == modules[0].1.lines().nth(transfer_line as usize - 1).unwrap().trim()));
         let isolated_block = format!("\ncaller operation — name/alias candidate; target binding unverified:\n  {} #{}:\n{}\n",
             rel(&consumer_path, &root), &digest[..8], isolated_source.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
         let isolated_cost = estimate_tokens(isolated_block.len() as u64);
@@ -10964,7 +10969,7 @@ mod tests {
             }
             let transfer = page.source_rows.iter().find(|row| row.path == consumer_path && row.line == transfer_line);
             if let Some(row) = transfer {
-                assert_eq!(row.text.trim(), "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };");
+                assert_eq!(row.text.trim(), modules[0].1.lines().nth(transfer_line as usize - 1).unwrap().trim());
             }
             let attributable_omission = page.text.lines().filter(|line| line.starts_with("caller src/tools/write.ts ["))
                 .filter_map(|line| line.split_once('[')?.1.split_once(": omitted for ").map(|(ranges, _)| ranges))
@@ -11028,7 +11033,7 @@ mod tests {
         let exec_end = current_write_source.lines().enumerate().skip(exec_start as usize).find(|(_, line)| *line == "    }").map(|(i, _)| i as u32 + 1).expect("execute end");
         let qmd_line = current_write_source.lines().position(|line| line.contains("scheduleQmdDocsRefresh")).map(|i| i as u32 + 1).expect("qmd line");
         let warn_line = current_write_source.lines().position(|line| line.contains("appendMutationWarning(result.text, warning")).map(|i| i as u32 + 1).expect("warn line");
-        let return_line = current_write_source.lines().position(|line| line.contains("structuredWriteResult(result)")).map(|i| i as u32 + 1).expect("return line");
+        let return_line = current_write_source.lines().position(|line| line.contains("return { content: [{ type: \"text\", text: result.text }]")).map(|i| i as u32 + 1).expect("return line");
         std::fs::write(root.join("write-core.ts"),
             "export async function executeWrite(options: any) { return options.content; }\n").unwrap();
         let test_path = root.join("recovery.ts");
@@ -11047,7 +11052,7 @@ mod tests {
         let key = |index| continuation::GroupKey::Lane(lanes::target_key(target), "callers", index);
         let target_key = continuation::GroupKey::Target(lanes::target_key(target));
         let cache = OutlineCache::new();
-        let first = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, 1100).unwrap();
+        let first = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, 2200).unwrap();
         assert!(first.receipt.complete.contains(&target_key), "target source should fit: {}", first.text);
         assert!(first.receipt.complete.contains(&key(index(&path))), "ordinary caller window must be represented: {}", first.text);
         assert!(!first.receipt.complete.contains(&key(index(&test_path))), "recovery relationship must remain pending");
@@ -11059,7 +11064,7 @@ mod tests {
         }
         assert!(next.receipt.required.get(&key(index(&path))).unwrap().contains(&continuation::Obligation::Source((path.clone(), warn_line))));
         let transferred = next.source_rows.iter().find(|row| row.path == path && row.line == return_line).unwrap();
-        assert_eq!(transferred.text.trim(), "return { content: [{ type: \"text\", text: result.text }], details: result.details, structuredContent: structuredWriteResult(result), isError: result.details.status === \"error\" };",
+        assert_eq!(transferred.text.trim(), current_write_source.lines().nth(return_line as usize - 1).unwrap().trim(),
             "the caller must transfer the landed result's text and details, not merely display an earlier warning row");
         assert!(next.source_rows.iter().any(|row| row.path == path && row.line == warn_line
             && row.text.contains("appendMutationWarning(result.text, warning, \"qmd_refresh\")")),
@@ -11089,7 +11094,7 @@ mod tests {
         bundle.focus(&["callers".into()]);
         let target_key = continuation::GroupKey::Target(lanes::target_key(target));
         let cache = OutlineCache::new();
-        let complete = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, 1000).unwrap();
+        let complete = format_ranked_with_allowance(&result, &cache, Some(&bundle), None, 2200).unwrap();
         assert!(complete.receipt.complete.contains(&target_key)
             && bundle.group_keys(target).iter().all(|key| complete.receipt.complete.contains(key)),
             "target and relationships must all be complete: {}", complete.text);

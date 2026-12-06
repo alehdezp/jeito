@@ -13,7 +13,9 @@ import { isTestLikePath } from "../core/edges-footer.ts";
 import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext } from "../core/doc-code-index.ts";
 import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
 import { resolveToolCwd } from "../core/path-resolve.ts";
-import { callPiNav, graphQueryWithPiNav } from "../core/pi-nav-native.ts";
+import { astShapesWithPiNav, callPiNav, graphQueryWithPiNav, type PiNavAstShapeCluster } from "../core/pi-nav-native.ts";
+import { computeTag, snapshots } from "../core/snapshot-store.ts";
+import { normalizeToLF, stripBom } from "../core/text-normalize.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { S } from "../core/schema.ts";
 import {
@@ -95,7 +97,8 @@ const STATIC_MANIFEST_PATTERN_RE = /^tsconfig\.[^/]+\.json$/i;
 const AUTO_STATE_DATA_EXT_RE = /\.(?:json|db|sqlite|sqlite3|yaml|yml|toml|lock)$/i;
 const AUTO_STATE_STORAGE_KEY_RE = /^(?:(?:localStorage|sessionStorage)\.[A-Za-z0-9_.-]+|(?:process\.)?env\.[A-Z][A-Z0-9_]*)$/i;
 const AUTO_STATE_ENV_VAR_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
-const AUTO_STATE_CONTRACT_RE = /^(?:qp|storage|ctx|env):(?:\*|[A-Za-z0-9_$.-]+)/i;
+const AUTO_STATE_CONTRACT_RE = /^(?:(?:qp|storage|ctx|env|http|sql|sym):(?:\*|[A-Za-z0-9_$./:{}\[\]<>-]+)|(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/\S+|Symbol\.for\(\s*['"`][^'"`]+['"`]\s*\))$/i;
+const AUTO_STATE_HTTP_ROUTE_RE = /^\/[A-Za-z0-9._:@{}<>\[\]$*-]+(?:\/[A-Za-z0-9._:@{}<>\[\]$*-]+)+$/;
 const FILE_EXTENSION_SUFFIX_RE = /\.[A-Za-z0-9]{1,8}$/;
 
 function isStaticManifestPath(target: string): boolean {
@@ -119,6 +122,7 @@ function isAutoStateTarget(target: string, cwd: string): boolean {
   const trimmed = target.trim();
   if (!trimmed) return false;
   if (AUTO_STATE_CONTRACT_RE.test(trimmed)) return true;
+  if (AUTO_STATE_HTTP_ROUTE_RE.test(trimmed) && !pathExistsInWorkspace(trimmed, cwd)) return true;
   if (trimmed.includes(":")) return false;
   if (isStaticManifestPath(trimmed)) return false;
   if (AUTO_STATE_DATA_EXT_RE.test(trimmed)) return true;
@@ -754,6 +758,7 @@ export const refsParams = S.object({
     description: "Optional view mode: 'default' (auto-enriches 'path:Symbol'/'path::Symbol' with edit-ready causal neighborhood + auto-routes data/DB/lock/storage targets to shared-state map, keeping imports/callers/docs intact), 'flat' (flat graph edges only without causal neighborhood), 'neighborhood' (1-call edit-ready causal packet), 'compare' (sibling peer outlier matrix), or 'state' (cross-file writers, readers, timers & sync-IO map).",
   },
   limit: S.number("Optional max items per section (1-100, default 15)."),
+  includeExternalRepos: S.boolean("When true on cross-stack protocol/contract queries (`http:`, `sql:`, `sym:`, `env:`), also query read-only sibling repos indexed under `~/.pi/navigation/projects/`."),
 }, []);
 
 export const REFS_OUTPUT_SCHEMA = {
@@ -782,6 +787,8 @@ export const REFS_OUTPUT_SCHEMA = {
     fusion: { type: "object" },
     conceptCluster: { type: "object" },
     candidates: { type: "array" },
+    sites: { type: "array" },
+    shapes: { type: "array" },
     complete: { type: "boolean" },
     error: { type: "string" },
   },
@@ -1261,7 +1268,8 @@ export function registerRefsTool(
       }
 
       if (rawView === "state") {
-        const stateRes = await buildStateMap(target, { cwd, limit, signal });
+        const includeExternalRepos = Boolean(mergedParams?.includeExternalRepos ?? rawParams?.includeExternalRepos);
+        const stateRes = await buildStateMap(target, { cwd, limit, signal, includeExternalRepos });
         const structuredContent = {
           ok: stateRes.ok,
           status: !stateRes.ok ? ("error" as const) : (stateRes.complete ? ("success" as const) : ("warning" as const)),
@@ -1544,7 +1552,7 @@ export function registerRefsTool(
 
       // Auto-route data/DB/lock/storage/env/@contract targets to shared-state map in default view
       if (
-        (viewOmitted || (rawView === "default" && AUTO_STATE_CONTRACT_RE.test(target.trim())))
+        (viewOmitted || (rawView === "default" && (AUTO_STATE_CONTRACT_RE.test(target.trim()) || (AUTO_STATE_HTTP_ROUTE_RE.test(target.trim()) && !pathExistsInWorkspace(target.trim(), cwd)))))
         && !hasExplicitInclude
         && !cycles
         && !bridgeTo
@@ -1553,7 +1561,8 @@ export function registerRefsTool(
         && !hasSymbolTarget
         && autoStateTarget
       ) {
-        const stateRes = await buildStateMap(target, { cwd, limit, signal });
+        const includeExternalRepos = Boolean(mergedParams?.includeExternalRepos ?? rawParams?.includeExternalRepos);
+        const stateRes = await buildStateMap(target, { cwd, limit, signal, includeExternalRepos });
         const structuredContent = {
           ok: stateRes.ok,
           status: !stateRes.ok ? ("error" as const) : (stateRes.complete ? ("success" as const) : ("warning" as const)),
@@ -1668,6 +1677,96 @@ export function registerRefsTool(
         tasks.push(graphBridge(target, bridgeTo, { cwd, maxPaths: 3, maxDepth: 6, signal }).then(r => { bridgeRes = r; }));
       }
       await Promise.all(tasks);
+      // Stage 2A: Native AST Call / JSX Shape Clustering (zero-nerf: silent text for 1-4 callers,
+      // crisp 3-5 line Shape Summary for >=5 callers, full `sites[]` & `shapes[]` in structuredContent!)
+      interface EnrichedAstSite {
+        path: string;
+        hash: string;
+        line: number;
+        endLine: number;
+        startByte: number;
+        endByte: number;
+        kind: "call" | "jsx" | "callback" | "reference";
+        shape: string;
+        args: Array<{ text: string; startByte: number; endByte: number; isSpread: boolean; isObjectLiteral?: boolean; keys?: string[]; kwarg?: string }>;
+        hasSpread: boolean;
+        isCallback: boolean;
+        isResidue: boolean;
+        isTest: boolean;
+        callText: string;
+      }
+      let astSites: EnrichedAstSite[] = [];
+      let astShapes: PiNavAstShapeCluster[] = [];
+      if (
+        hasSymbolTarget
+        && parsedTarget.symbol
+        && callersRes?.ok
+        && callersRes.items.length > 0
+        && !signal?.aborted
+      ) {
+        try {
+          const uniqueCallerFiles = new Map<string, { abs: string; display: string }>();
+          const allCallerRefs = [
+            ...callersRes.items,
+            ...(callersRes.overflowItems ?? []),
+          ];
+          for (const item of allCallerRefs) {
+            if (uniqueCallerFiles.size >= 80) break;
+            if (!item.path) continue;
+            try {
+              const abs = canonicalExistingPath(resolve(cwd, expandTilde(item.path)));
+              if (!uniqueCallerFiles.has(abs)) {
+                uniqueCallerFiles.set(abs, { abs, display: item.path });
+              }
+            } catch {}
+          }
+          if (uniqueCallerFiles.size > 0) {
+            const shapeRoot = resolveEffectiveProjectRoot(cwd, [...uniqueCallerFiles.keys()][0]!);
+            const shapesRes = await astShapesWithPiNav({
+              root: shapeRoot,
+              symbol: parsedTarget.symbol,
+              files: [...uniqueCallerFiles.values()].map(f => ({ path: f.abs, display: f.display })),
+              signal,
+            });
+            if (shapesRes?.ok && Array.isArray(shapesRes.sites) && shapesRes.sites.length > 0) {
+              const hashByDisplay = new Map<string, string>();
+              for (const f of uniqueCallerFiles.values()) {
+                try {
+                  const raw = readFileSync(f.abs, "utf8");
+                  const norm = normalizeToLF(stripBom(raw).text);
+                  const tag = computeTag(norm);
+                  hashByDisplay.set(f.display, tag);
+                  const matchedSiteLines = shapesRes.sites
+                    .filter(s => s.path === f.display)
+                    .map(s => s.line);
+                  if (matchedSiteLines.length > 0) {
+                    snapshots.record(f.abs, norm, matchedSiteLines);
+                  }
+                } catch {}
+              }
+              astSites = shapesRes.sites.map(s => ({
+                path: s.path,
+                hash: hashByDisplay.get(s.path) ?? "",
+                line: s.line,
+                endLine: s.endLine,
+                startByte: s.startByte,
+                endByte: s.endByte,
+                kind: s.kind,
+                shape: s.shape,
+                args: s.args,
+                hasSpread: s.hasSpread,
+                isCallback: s.isCallback,
+                isResidue: s.isResidue,
+                isTest: isTestLikePath(s.path),
+                callText: s.callText,
+              }));
+              astShapes = shapesRes.shapes ?? [];
+            }
+          }
+        } catch {
+          // Best-effort shape clustering never degrades refs results.
+        }
+      }
       let negativeProof: NegativeProofResult | undefined;
       let sameFileCallers: Array<{ line: number; preview: string }> = [];
       if (callersRes && callersRes.ok && callersRes.items.length === 0 && !isVaultDocTarget && !targetIsDir) {
@@ -1806,6 +1905,27 @@ export function registerRefsTool(
             : ` [TRUNCATED · showing ${orderedItems.length}/${callersRes.total}]`;
           const scriptTag = scriptItems.length > 0 ? `, ${scriptItems.length} script/bench` : "";
           sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod${scriptTag}, ${testItems.length} test${scanMeta}):${exhaustiveBadge}`);
+          // Zero-Nerf Rule: ONLY print crisp 3-5 line Shape Summary when >= 5 callers/sites exist
+          // (1-4 caller results stay 100% compact with zero extra text bloat!).
+          const totalShapeSites = astSites.length;
+          if ((totalShapeSites >= 5 || callersRes.total >= 5) && astShapes.length > 0) {
+            const normalShapes = astShapes.filter(s => !s.isResidue);
+            const residueShape = astShapes.find(s => s.isResidue);
+            const shapeSummaryParts: string[] = [];
+            if (normalShapes.length > 0) shapeSummaryParts.push(`${normalShapes.length} shape${normalShapes.length === 1 ? "" : "s"}`);
+            if (residueShape) shapeSummaryParts.push(`${residueShape.count} residue`);
+            sections.push(`Call Shapes (${totalShapeSites} sites · ${shapeSummaryParts.join(", ")}):`);
+            for (const sh of normalShapes.slice(0, 4)) {
+              sections.push(`  · ${sh.id} (${sh.count}×): ${sh.signature}`);
+            }
+            if (normalShapes.length > 4) {
+              sections.push(`  · (+${normalShapes.length - 4} more shape class${normalShapes.length - 4 === 1 ? "" : "es"})`);
+            }
+            if (residueShape) {
+              const locs = residueShape.sampleLocations.slice(0, 4).join(", ");
+              sections.push(`  · Residue (${residueShape.count}×): ${residueShape.signature}${locs ? ` [${locs}]` : ""}`);
+            }
+          }
           const nbCallerPaths = new Set(
             (neighborhoodRes?.ok ? (neighborhoodRes.callers ?? []) : []).map(c => c.path),
           );
@@ -2086,6 +2206,8 @@ export function registerRefsTool(
         ...(reachRes ? { reach: reachRes } : {}),
         ...(neighborhoodRes?.ok ? { neighborhood: neighborhoodRes } : {}),
         ...(vaultRes ? { vault: vaultRes } : {}),
+        ...(astSites.length > 0 ? { sites: astSites } : {}),
+        ...(astShapes.length > 0 ? { shapes: astShapes } : {}),
         ...(expectation ? { expectation: { expr: expectation.expr, matched: expectation.matched, ...(expectation.unverified ? { unverified: true } : {}), summary: expectation.summary } } : {}),
         ...(negativeProof ? { negativeProof } : {}),
         complete: allComplete,

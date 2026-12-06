@@ -168,7 +168,8 @@ export interface SeamAlert {
     | "doc-claim-broken"
     | "unreferenced-rule-config"
     | "rule-reader-guarded"
-    | "shared-state-writers";
+    | "shared-state-writers"
+    | "incomplete-extraction";
   severity: "blocker" | "warning";
   message: string;
   paths?: string[];
@@ -2896,6 +2897,27 @@ export async function computeSeamDigest(options: SeamDigestOptions): Promise<Sea
     }
   }
 
+  // 0K. `<3ms` Diff-Deleted Residual-Clone Radar (Stage 2A)
+  if (changedProdCodePaths.length > 0 && !options.signal?.aborted) {
+    try {
+      const clones = detectIncompleteExtractions({
+        root: canonRoot,
+        source,
+        scope,
+        changedPaths: new Set(changedPaths),
+        budgetMs: 5,
+      });
+      for (const finding of clones.slice(0, 4)) {
+        alerts.push({
+          kind: "incomplete-extraction",
+          severity: "warning",
+          message: finding.message,
+          paths: [finding.file, ...finding.clones.map(c => c.path)].slice(0, 6),
+        });
+      }
+    } catch {}
+  }
+
   const seams: SeamDigestData = {
     alerts,
     ...(untrackedArtifacts.length > 0 ? { untrackedArtifacts } : {}),
@@ -3108,6 +3130,270 @@ const MAX_EMITTED_ATTACK_SURFACE_DIGESTS = 256;
 
 export function clearAttackSurfaceReceiptCache(): void {
   emittedAttackSurfaceDigests.clear();
+}
+
+// ---------------------------------------------------------------------------
+// `<3ms` Diff-Deleted Residual-Clone Radar (Stage 2A)
+// ---------------------------------------------------------------------------
+
+export interface IncompleteExtractionFinding {
+  file: string;
+  line: number;
+  literals: string[];
+  extractedSymbol: string;
+  clones: Array<{ path: string; line: number }>;
+  message: string;
+  elapsedMs: number;
+}
+
+const EXTRACT_SKIP_IDENTS = new Set([
+  "if", "else", "for", "while", "switch", "case", "break", "continue", "return", "throw",
+  "try", "catch", "finally", "const", "let", "var", "function", "async", "await", "new",
+  "typeof", "instanceof", "void", "delete", "in", "of", "true", "false", "null", "undefined",
+  "this", "super", "class", "extends", "import", "export", "from", "default", "as", "type",
+  "interface", "enum", "def", "fn", "pub", "mut", "match", "not", "and", "or", "is", "None",
+  "True", "False", "self", "cls", "has", "get", "set", "includes", "some", "every", "filter",
+  "map", "keys", "values", "entries", "length", "size", "trim", "toLowerCase", "toUpperCase",
+  "String", "Number", "Boolean", "Array", "Object", "Set", "Map", "RegExp", "Error",
+]);
+
+function extractDomainLiteralsFromLine(line: string): string[] {
+  const trimmed = line.trim();
+  if (!trimmed || /^(?:import|export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from|from\s+\S+\s+import|use\s+|package\s+|#|\/\/)/.test(trimmed)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val: string) => {
+    if (!seen.has(val)) {
+      seen.add(val);
+      out.push(val);
+    }
+  };
+  // Quoted domain string literals (2..48 chars, no path separators or multi-word prose)
+  const strRe = /(['"`])([^'"`\\\r\n]{2,48})\1/g;
+  for (const m of trimmed.matchAll(strRe)) {
+    const val = m[2]!.trim();
+    if (!val || val.includes("/") || val.includes("\\") || val.includes("://") || /\s{2,}/.test(val)) continue;
+    if ((val.match(/\s/g)?.length ?? 0) > 1) continue;
+    push(val);
+  }
+  // Domain numeric constants in guard/comparison expressions (exclude trivial 0/1)
+  if (/(?:===|!==|==|!=|<=|>=|\bin\b|\bcase\b|\.includes\(|\.has\()/.test(trimmed)) {
+    const noStrings = trimmed.replace(/(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, '""');
+    for (const m of noStrings.matchAll(/(?<![A-Za-z0-9_$])(0x[0-9a-fA-F]+|\d{2,6})(?![A-Za-z0-9_$])/g)) {
+      push(m[1]!);
+    }
+  }
+  return out;
+}
+
+function lineContainsAllDomainLiterals(line: string, literals: string[]): boolean {
+  for (const lit of literals) {
+    if (!line.includes(lit)) return false;
+  }
+  // Verify each literal appears as a real literal token (quoted string or standalone number), not a substring of an identifier.
+  const present = new Set(extractDomainLiteralsFromLine(line));
+  return literals.every(lit => present.has(lit));
+}
+
+function pickExtractedSymbol(deletedLines: string[], addedLines: string[], allFileAddedLines: string[]): string | undefined {
+  const deletedTokens = new Set<string>();
+  for (const dl of deletedLines) {
+    const noStr = dl.replace(/(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, '""');
+    for (const m of noStr.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]{2,})\b/g)) {
+      deletedTokens.add(m[1]!);
+    }
+  }
+  const scoreSymbol = (sym: string, isDecl: boolean): number => {
+    if (EXTRACT_SKIP_IDENTS.has(sym) || deletedTokens.has(sym)) return -1;
+    let s = isDecl ? 40 : 10;
+    if (/^[A-Z][A-Z0-9_]{2,}$/.test(sym)) s += 35; // UPPER_SNAKE constant
+    else if (/^(?:is|has|can|should|check|match|allow|skip|ignore|filter|reserved|valid|guard)[A-Z_]/.test(sym)) s += 30;
+    else if (sym.length >= 6) s += 10;
+    return s;
+  };
+  let best: { sym: string; score: number } | undefined;
+  const consider = (sym: string, isDecl: boolean) => {
+    const sc = scoreSymbol(sym, isDecl);
+    if (sc <= 0) return;
+    if (!best || sc > best.score) best = { sym, score: sc };
+  };
+  // 1. Direct newly-referenced calls / constants in the hunk's `+` lines
+  for (const al of addedLines) {
+    const noStr = al.replace(/(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, '""');
+    for (const m of noStr.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]{2,})\s*(?:\(|\.(?:has|includes|test)\()/g)) {
+      consider(m[1]!, false);
+    }
+    for (const m of noStr.matchAll(/\b([A-Z][A-Z0-9_]{2,})\b/g)) {
+      consider(m[1]!, false);
+    }
+  }
+  // 2. Named constant / helper declarations added in the same file
+  for (const al of allFileAddedLines) {
+    const m = /^\s*(?:export\s+)?(?:const|let|var|function|def|fn|pub\s+const|pub\s+fn)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})\b/.exec(al);
+    if (m?.[1]) consider(m[1], true);
+  }
+  return best?.sym;
+}
+
+export function detectIncompleteExtractions(params: {
+  root: string;
+  source?: string;
+  scope?: string;
+  unifiedDiff?: string;
+  changedPaths?: ReadonlySet<string>;
+  budgetMs?: number;
+}): IncompleteExtractionFinding[] {
+  const t0 = performance.now();
+  const budgetMs = params.budgetMs ?? 5;
+  let diffText = params.unifiedDiff;
+  if (diffText === undefined) {
+    try {
+      const args = buildGitDiffArgs(params.source, params.scope, "patch");
+      diffText = execFileSync("git", args, {
+        cwd: params.root,
+        encoding: "utf8",
+        timeout: 1_500,
+        maxBuffer: 4 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return [];
+    }
+  }
+  if (!diffText || !diffText.includes("\n-")) return [];
+
+  interface ParsedHunk {
+    file: string;
+    newLine: number;
+    deleted: Array<{ line: number; text: string }>;
+    added: string[];
+  }
+  const hunks: ParsedHunk[] = [];
+  const fileAddedLines = new Map<string, string[]>();
+  const diffChangedPaths = new Set<string>(params.changedPaths ?? []);
+
+  let curFile = "";
+  let curHunk: ParsedHunk | undefined;
+  let oldLineNo = 0;
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ b/")) {
+      curFile = normRel(rawLine.slice(6));
+      diffChangedPaths.add(curFile);
+      curHunk = undefined;
+      continue;
+    }
+    if (rawLine.startsWith("@@ ")) {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
+      if (m && curFile && !isTestLikePath(curFile) && CODE_EDGE_EXTS.has(extname(curFile).toLowerCase())) {
+        oldLineNo = Number(m[1]);
+        curHunk = { file: curFile, newLine: Number(m[2]), deleted: [], added: [] };
+        hunks.push(curHunk);
+      } else {
+        curHunk = undefined;
+      }
+      continue;
+    }
+    if (!curHunk) continue;
+    if (rawLine.startsWith("-") && !rawLine.startsWith("---")) {
+      curHunk.deleted.push({ line: oldLineNo, text: rawLine.slice(1) });
+      oldLineNo++;
+    } else if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+      const txt = rawLine.slice(1);
+      curHunk.added.push(txt);
+      const list = fileAddedLines.get(curHunk.file) ?? [];
+      list.push(txt);
+      fileAddedLines.set(curHunk.file, list);
+    }
+  }
+
+  interface ExtractionCandidate {
+    file: string;
+    line: number;
+    literals: string[];
+    extractedSymbol: string;
+  }
+  const candidates: ExtractionCandidate[] = [];
+  const seenCandKey = new Set<string>();
+  for (const h of hunks) {
+    if (h.deleted.length === 0 || h.added.length === 0) continue;
+    const extractedSymbol = pickExtractedSymbol(
+      h.deleted.map(d => d.text),
+      h.added,
+      fileAddedLines.get(h.file) ?? h.added,
+    );
+    if (!extractedSymbol) continue;
+    for (const del of h.deleted) {
+      const lits = extractDomainLiteralsFromLine(del.text);
+      if (lits.length < 2) continue;
+      const key = `${h.file}:${extractedSymbol}:${[...lits].sort().join("|")}`;
+      if (seenCandKey.has(key)) continue;
+      seenCandKey.add(key);
+      candidates.push({
+        file: h.file,
+        line: h.newLine || del.line,
+        literals: lits.slice(0, 6),
+        extractedSymbol,
+      });
+      if (candidates.length >= 8) break;
+    }
+    if (candidates.length >= 8) break;
+  }
+  if (candidates.length === 0) return [];
+
+  const scanStart = performance.now();
+  const workspaceFiles = collectWorkspaceCodeFiles(params.root, 1200, CODE_EDGE_EXTS, { maxDirs: 400, deadlineMs: Math.max(budgetMs, 5) }).files;
+  const findings: IncompleteExtractionFinding[] = [];
+
+  for (const cand of candidates) {
+    if (performance.now() - scanStart > budgetMs * 3) break;
+    const clones: Array<{ path: string; line: number }> = [];
+    const anchorLit = cand.literals[0]!;
+    for (const absFile of workspaceFiles) {
+      if (performance.now() - scanStart > budgetMs * 3) break;
+      const rel = normRel(toDisplayRel(params.root, absFile));
+      if (diffChangedPaths.has(rel) || isTestLikePath(rel)) continue;
+      let raw: string;
+      try {
+        const st = statSync(absFile);
+        if (!st.isFile() || st.size <= 0 || st.size > 256 * 1024) continue;
+        raw = readFileSync(absFile, "utf8");
+      } catch {
+        continue;
+      }
+      if (!raw.includes(anchorLit)) continue;
+      if (!cand.literals.every(lit => raw.includes(lit))) continue;
+      const ext = extname(absFile).toLowerCase();
+      const stripped = stripCommentsPreserveLines(normalizeToLF(stripBom(raw).text), ext);
+      const lines = stripped.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const lnText = lines[i]!;
+        if (!lineContainsAllDomainLiterals(lnText, cand.literals)) continue;
+        // Skip if this line is the actual definition of the extracted constant itself
+        if (new RegExp(`\\b${escapeRegExp(cand.extractedSymbol)}\\b`).test(lnText)) continue;
+        clones.push({ path: rel, line: i + 1 });
+        if (clones.length >= 8) break;
+      }
+      if (clones.length >= 8) break;
+    }
+    if (clones.length > 0) {
+      const litsDisplay = cand.literals.map(l => `'${l}'`).join(", ");
+      const clonesDisplay = clones.slice(0, 4).map(c => `${c.path}:${c.line}`).join(", ")
+        + (clones.length > 4 ? ` (+${clones.length - 4} more)` : "");
+      const message = `[incomplete-extraction] ${cand.file}:${cand.line} extracted (${litsDisplay}) -> ${cand.extractedSymbol}, while ${clones.length} untouched inline clone(s) remain: ${clonesDisplay}`;
+      findings.push({
+        file: cand.file,
+        line: cand.line,
+        literals: cand.literals,
+        extractedSymbol: cand.extractedSymbol,
+        clones,
+        message,
+        elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+      });
+    }
+  }
+  return findings;
 }
 
 function sliceChangedText(content: string, changedRanges?: Array<[number, number]>, contextPad = 2): string {

@@ -82,6 +82,7 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"
 # Local semantic inference only; the application owns pinned assets and admission.
 model2vec-rs = { version = "=0.2.1", default-features = false, features = ["local-only", "onig"] }
 toml = "1.1"
+toml_edit = "0.22"
 
 # In-process Node-API front door (feature-gated; no Tokio runtime).
 napi = { version = "3", optional = true, features = ["napi10", "serde-json"] }

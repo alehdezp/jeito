@@ -1056,6 +1056,9 @@ export async function callPiNav({
     || operation === "pi_nav_resolve_imports"
     || operation === "pi_nav_resolve_declaration"
     || operation === "pi_nav_source_proof"
+    || operation === "pi_nav_ast_grep"
+    || operation === "pi_nav_ast_shapes"
+    || operation === "pi_nav_toml_edit"
     || (operation === "pi_nav_search" && typeof cursorId !== "string");
   if (isStatelessReadOnlyOp) {
     return invoke(rootState, operation, args)
@@ -1214,7 +1217,7 @@ function validateOutput(raw: unknown, operation: string, suppliedSource = false)
   })).byteLength;
   const structuredLimit =
     operation === "pi_nav_files" || operation === "pi_nav_outline" ? MAX_CENSUS_STRUCTURED_BYTES
-    : operation === "pi_nav_semantic_inputs" || operation === "pi_nav_semantic_encode" ? MAX_SEMANTIC_PROJECTION_BYTES
+    : operation === "pi_nav_semantic_inputs" || operation === "pi_nav_semantic_encode" || operation === "pi_nav_ast_grep" || operation === "pi_nav_ast_shapes" || operation === "pi_nav_toml_edit" ? MAX_SEMANTIC_PROJECTION_BYTES
     : MAX_NATIVE_STRUCTURED_BYTES;
   if (structuredBytes > structuredLimit) {
     throw new Error(`[pi-nav:response_too_large] native structured output exceeded ${structuredLimit} bytes (got ${structuredBytes}); payload withheld`);
@@ -1493,6 +1496,171 @@ export async function graphQueryWithPiNav<T extends Record<string, unknown> = Re
   } catch {
     return undefined;
   }
+}
+
+export interface PiNavAstCapture {
+  text: string;
+  startByte: number;
+  endByte: number;
+  startLine: number;
+  endLine: number;
+  isMulti?: boolean;
+}
+
+export interface PiNavAstMatch {
+  file: string;
+  startLine: number;
+  endLine: number;
+  startByte: number;
+  endByte: number;
+  kind: string;
+  text: string;
+  captures: Record<string, PiNavAstCapture>;
+}
+
+export interface PiNavAstGrepResult {
+  ok: boolean;
+  pattern: string;
+  matches: PiNavAstMatch[];
+  totalMatches: number;
+  returnedMatches?: number;
+  filesScanned: number;
+  complete: boolean;
+  truncated: boolean;
+}
+
+export interface PiNavAstShapeArg {
+  text: string;
+  startByte: number;
+  endByte: number;
+  isSpread: boolean;
+  isObjectLiteral?: boolean;
+  keys?: string[];
+  kwarg?: string;
+}
+
+export interface PiNavAstClassifiedSite {
+  path: string;
+  line: number;
+  endLine: number;
+  startByte: number;
+  endByte: number;
+  kind: "call" | "jsx" | "callback" | "reference";
+  shape: string;
+  args: PiNavAstShapeArg[];
+  hasSpread: boolean;
+  isCallback: boolean;
+  isResidue: boolean;
+  callText: string;
+}
+
+export interface PiNavAstShapeCluster {
+  id: string;
+  signature: string;
+  count: number;
+  isResidue: boolean;
+  sampleLocations: string[];
+}
+
+export interface PiNavAstShapesResult {
+  ok: boolean;
+  symbol: string;
+  sites: PiNavAstClassifiedSite[];
+  shapes: PiNavAstShapeCluster[];
+  totalSites: number;
+  residueCount: number;
+}
+
+export interface PiNavTomlEditOp {
+  op: "set" | "delete" | "get";
+  keyPath: string | string[];
+  value?: unknown;
+  inlineTable?: boolean;
+}
+
+export interface PiNavTomlEditResult {
+  ok: boolean;
+  changed: boolean;
+  text: string;
+  operationsApplied: number;
+  values: Record<string, unknown>;
+}
+
+export async function astGrepWithPiNav(request: {
+  root: string;
+  pattern: string;
+  paths?: string | string[];
+  glob?: string | string[];
+  lang?: string;
+  limit?: number;
+  suppliedFiles?: Array<{ path: string; text: string; lang?: string }>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  callNative?: PiNavCaller;
+}): Promise<PiNavAstGrepResult> {
+  const callNative = request.callNative ?? callPiNav;
+  const args: Record<string, unknown> = { pattern: request.pattern };
+  if (request.paths !== undefined) args.paths = request.paths;
+  if (request.glob !== undefined) args.glob = request.glob;
+  if (request.lang !== undefined) args.lang = request.lang;
+  if (request.limit !== undefined) args.limit = request.limit;
+  if (request.suppliedFiles !== undefined) args.suppliedFiles = request.suppliedFiles;
+  const output = await callNative({
+    root: request.root,
+    operation: "pi_nav_ast_grep",
+    args,
+    timeoutMs: request.timeoutMs ?? 8_000,
+    signal: request.signal,
+  });
+  return output.structured.data as unknown as PiNavAstGrepResult;
+}
+
+export async function astShapesWithPiNav(request: {
+  root: string;
+  symbol: string;
+  localNames?: string[];
+  files: Array<{ path: string; display?: string; text?: string; lines?: number[]; localNames?: string[] }>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  callNative?: PiNavCaller;
+}): Promise<PiNavAstShapesResult> {
+  const callNative = request.callNative ?? callPiNav;
+  const args: Record<string, unknown> = {
+    symbol: request.symbol,
+    files: request.files,
+  };
+  if (request.localNames?.length) args.localNames = request.localNames;
+  const output = await callNative({
+    root: request.root,
+    operation: "pi_nav_ast_shapes",
+    args,
+    timeoutMs: request.timeoutMs ?? 4_000,
+    signal: request.signal,
+  });
+  return output.structured.data as unknown as PiNavAstShapesResult;
+}
+
+export async function tomlEditWithPiNav(request: {
+  root: string;
+  path?: string;
+  text?: string;
+  operations: PiNavTomlEditOp[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  callNative?: PiNavCaller;
+}): Promise<PiNavTomlEditResult> {
+  const callNative = request.callNative ?? callPiNav;
+  const args: Record<string, unknown> = { operations: request.operations };
+  if (request.text !== undefined) args.text = request.text;
+  else if (request.path !== undefined) args.path = request.path;
+  const output = await callNative({
+    root: request.root,
+    operation: "pi_nav_toml_edit",
+    args,
+    timeoutMs: request.timeoutMs ?? 3_000,
+    signal: request.signal,
+  });
+  return output.structured.data as unknown as PiNavTomlEditResult;
 }
 
 function canonicalGraphRoot(root: string): string {

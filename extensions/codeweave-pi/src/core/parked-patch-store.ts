@@ -18,6 +18,8 @@ export interface ParkedPatchFile {
   beforeDigest: string;
   afterNormalized: string;
   rawSectionText: string;
+  /** When true (e.g. a file with clean AST rewrites + manual residue), append RESUME hunks instead of replacing parked hunks. */
+  mergeWithOverride?: boolean;
 }
 
 export interface ParkedPatchDraft {
@@ -285,7 +287,18 @@ export function mergeResumedPatch(
     const replacement = overrideKeySets.find(o => !o.consumed && parkedMatchesCandidates(parked, cwd, o.keys));
     if (replacement) {
       replacement.consumed = true;
-      mergedParts.push(replacement.sec.rawText);
+      if (parked.mergeWithOverride) {
+        const baseSection = rewriteSectionHeaderForCwd(parked, cwd, draft.cwd);
+        const nlIdx = replacement.sec.rawText.indexOf("\n");
+        const overrideBody = nlIdx >= 0 ? replacement.sec.rawText.slice(nlIdx + 1).trim() : "";
+        if (overrideBody) {
+          mergedParts.push(`${baseSection}\n${overrideBody}`);
+        } else {
+          mergedParts.push(baseSection);
+        }
+      } else {
+        mergedParts.push(replacement.sec.rawText);
+      }
       updatedCount++;
       continue;
     }

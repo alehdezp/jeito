@@ -267,7 +267,7 @@ export const GREP_OUTPUT_SCHEMA = {
   properties: {
     ok: { type: "boolean" },
     status: { type: "string", enum: ["success", "warning", "error"] },
-    mode: { type: "string", enum: ["matches", "ranked"] },
+    mode: { type: "string", enum: ["matches", "ranked", "ast"] },
     syntax: { type: "string" },
     effectiveSyntax: { type: "string" },
     complete: { type: "boolean" },
@@ -282,6 +282,13 @@ export const GREP_OUTPUT_SCHEMA = {
         properties: {
           path: { type: "string" },
           line: { type: "number" },
+          startLine: { type: "number" },
+          endLine: { type: "number" },
+          startByte: { type: "number" },
+          endByte: { type: "number" },
+          hash: { type: "string" },
+          kind: { type: "string" },
+          captures: { type: "object" },
           symbol: { type: "string" },
           text: { type: "string" },
         },
@@ -512,6 +519,7 @@ export const EDIT_OUTPUT_SCHEMA = {
     shadowId: { type: "string" },
     scorecard: { type: "object" },
     parkedDraftId: { type: "string" },
+    residue: { type: "array" },
     affectedTests: { type: "object" },
     unreadDependents: { type: "array", items: { type: "string" } },
     unverifiedModifiedFiles: { type: "number" },
@@ -1567,6 +1575,7 @@ export function structuredEditResult(result: MutationResult, verify?: EditVerify
     text: result.text,
     ...(verify ? { verify } : {}),
     ...(typeof result.details.parkedDraftId === "string" ? { parkedDraftId: result.details.parkedDraftId } : {}),
+    ...(Array.isArray(result.details.residue) && result.details.residue.length > 0 ? { residue: result.details.residue } : {}),
     ...(result.details.status === "error"
       ? { error: shortReason(failed?.message ?? failed?.reason ?? result.text) }
       : {}),

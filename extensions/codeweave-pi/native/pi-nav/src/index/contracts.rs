@@ -12,12 +12,15 @@
 //! 2. `storage:<key>` — `localStorage`, `sessionStorage`
 //! 3. `ctx:<Name>`    — `createContext` / `<Name.Provider>` / `<Name value={...}>` <-> `useContext(Name)` / `use(Name)` / `<Name.Consumer>`
 //! 4. `env:<VAR>`     — `process.env`, `import.meta.env`, `Bun.env`, `Deno.env`, `os.environ`/`os.getenv`, `std::env::var`/`env!`, `os.Getenv`
+//! 5. `http:<METHOD>:<normalized_route>` — cross-stack HTTP routes (`>=2` static segments) across JS/TS/Python/Go/Rust
+//! 6. `sql:<table_name>`                 — SQL DDL/DML/SELECT table contracts across `.sql` files & query strings
+//! 7. `sym:<global_symbol_key>`          — `Symbol.for("...")` cross-package runtime bridges
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
 use crate::types::Lang;
@@ -66,10 +69,369 @@ fn unquote(raw: &str) -> String {
 
 fn is_valid_contract_key(key: &str) -> bool {
     !key.is_empty()
-        && key.len() <= 128
+        && key.len() <= 192
         && !key.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Normalize an HTTP route path (`>=2` static path segments) converting dynamic segments
+/// (`:id`, `{id}`, `<id>`, `<int:id>`, `${...}`, `*`, `[id]`) into `:param`.
+pub(crate) fn normalize_http_route(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"')
+            || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
+            || (b[0] == b'`' && b[b.len() - 1] == b'`')
+        {
+            s = &s[1..s.len() - 1];
+        }
+    }
+    if let Some(scheme_pos) = s.find("://") {
+        let rest = &s[scheme_pos + 3..];
+        let slash_pos = rest.find('/')?;
+        s = &rest[slash_pos..];
+    } else if s.starts_with("${") {
+        let close = s.find('}')?;
+        s = &s[close + 1..];
+    }
+    if let Some(q) = s.find('?') {
+        s = &s[..q];
+    }
+    if let Some(h) = s.find('#') {
+        s = &s[..h];
+    }
+    let s = s.trim();
+    if !s.starts_with('/') {
+        return None;
+    }
+    let mut out_segs: Vec<String> = Vec::new();
+    let mut static_count = 0usize;
+    for seg in s.split('/') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let is_dynamic = seg.starts_with(':')
+            || (seg.starts_with('{') && seg.ends_with('}'))
+            || (seg.starts_with('<') && seg.ends_with('>'))
+            || (seg.starts_with('[') && seg.ends_with(']'))
+            || seg.contains("${")
+            || seg == "*";
+        if is_dynamic {
+            out_segs.push(":param".to_string());
+        } else {
+            if seg.contains('.') && !seg.starts_with('v') {
+                let ext = seg.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "rs" | "go" | "css"
+                        | "scss" | "html" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "ico"
+                        | "woff" | "woff2" | "map" | "md" | "txt" | "toml" | "yaml" | "yml"
+                ) {
+                    return None;
+                }
+            }
+            static_count += 1;
+            out_segs.push(seg.to_string());
+        }
+    }
+    if static_count < 2 {
+        return None;
+    }
+    Some(format!("/{}", out_segs.join("/")))
+}
+
+fn normalize_http_method(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "GET" => Some("GET"),
+        "POST" => Some("POST"),
+        "PUT" => Some("PUT"),
+        "PATCH" => Some("PATCH"),
+        "DELETE" | "DEL" => Some("DELETE"),
+        "HEAD" => Some("HEAD"),
+        "OPTIONS" => Some("OPTIONS"),
+        "ALL" | "ANY" | "*" => Some("ANY"),
+        _ => None,
+    }
+}
+
+fn push_http_contract(
+    raw_refs: &mut Vec<RawRefRecord>,
+    rel_path: &str,
+    nodes: &[NodeRecord],
+    is_server_handler: bool,
+    method: &str,
+    raw_route: &str,
+    line: u32,
+    col: u32,
+) {
+    let Some(m) = normalize_http_method(method) else {
+        return;
+    };
+    let Some(route) = normalize_http_route(raw_route) else {
+        return;
+    };
+    let key = format!("{m}:{route}");
+    push_contract(raw_refs, rel_path, nodes, is_server_handler, "http", &key, line, col);
+}
+
+fn strip_sql_comments_preserve_lines(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+            }
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_sql_table_ident(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let table_part = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    let unquoted = table_part
+        .trim_matches(|c: char| matches!(c, '"' | '`' | '\'' | '[' | ']'));
+    if unquoted.len() < 2 || unquoted.len() > 64 {
+        return None;
+    }
+    if !unquoted
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !unquoted.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let lower = unquoted.to_ascii_lowercase();
+    const SQL_STOP: &[&str] = &[
+        "select", "from", "where", "join", "inner", "left", "right", "outer", "cross", "into",
+        "values", "set", "table", "if", "not", "exists", "only", "temp", "temporary", "unlogged",
+        "as", "on", "and", "or", "null", "true", "false", "dual", "lateral", "unnest", "json_each",
+        "generate_series", "new", "old", "excluded", "current_timestamp", "default", "order",
+        "group", "limit", "offset", "having", "union", "with", "returning", "cascade", "restrict",
+        "abort", "fail", "ignore", "replace", "rollback", "index", "view", "trigger", "database",
+        "schema", "column", "constraint", "primary", "foreign", "references", "check", "unique",
+    ];
+    if SQL_STOP.contains(&lower.as_str()) {
+        return None;
+    }
+    Some(lower)
+}
+
+pub(crate) fn extract_sql_contracts_from_text(
+    sql: &str,
+    base_line: u32,
+    rel_path: &str,
+    nodes: &[NodeRecord],
+    raw_refs: &mut Vec<RawRefRecord>,
+) {
+    let upper = sql.to_ascii_uppercase();
+    let has_sql_verb = upper.contains("SELECT ")
+        || upper.contains("SELECT\n")
+        || upper.contains("SELECT\t")
+        || upper.contains("INSERT ")
+        || upper.contains("INSERT\n")
+        || upper.contains("UPDATE ")
+        || upper.contains("UPDATE\n")
+        || upper.contains("DELETE ")
+        || upper.contains("DELETE\n")
+        || upper.contains("CREATE ")
+        || upper.contains("ALTER ")
+        || upper.contains("DROP ")
+        || upper.contains("REPLACE ")
+        || upper.contains("TRUNCATE ");
+    if !has_sql_verb {
+        return;
+    }
+
+    let stripped = strip_sql_comments_preserve_lines(sql);
+    let mut tokens: Vec<(String, u32)> = Vec::new();
+    for (line_idx, line_str) in stripped.lines().enumerate() {
+        for raw_tok in line_str.split_whitespace() {
+            let tok = raw_tok.trim_start_matches('(');
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(paren_pos) = tok.find('(') {
+                let head = &tok[..paren_pos];
+                if !head.is_empty() {
+                    tokens.push((head.to_string(), line_idx as u32));
+                }
+                let tail = tok[paren_pos + 1..].trim_end_matches(';');
+                if !tail.is_empty() {
+                    tokens.push((tail.to_string(), line_idx as u32));
+                }
+            } else {
+                tokens.push((tok.to_string(), line_idx as u32));
+            }
+        }
+    }
+    let has_select = tokens
+        .iter()
+        .any(|(t, _)| t.eq_ignore_ascii_case("SELECT"));
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let kw = tokens[i].0.to_ascii_uppercase();
+        let line = base_line + tokens[i].1;
+        match kw.as_str() {
+            "CREATE" => {
+                let mut j = i + 1;
+                while j < tokens.len()
+                    && matches!(
+                        tokens[j].0.to_ascii_uppercase().as_str(),
+                        "TEMP" | "TEMPORARY" | "UNLOGGED" | "OR" | "REPLACE"
+                    )
+                {
+                    j += 1;
+                }
+                if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("TABLE") {
+                    j += 1;
+                    if j + 2 < tokens.len()
+                        && tokens[j].0.eq_ignore_ascii_case("IF")
+                        && tokens[j + 1].0.eq_ignore_ascii_case("NOT")
+                        && tokens[j + 2].0.eq_ignore_ascii_case("EXISTS")
+                    {
+                        j += 3;
+                    }
+                    if j < tokens.len() {
+                        if let Some(tbl) = clean_sql_table_ident(&tokens[j].0) {
+                            push_contract(raw_refs, rel_path, nodes, true, "sql", &tbl, line, 0);
+                        }
+                    }
+                }
+            }
+            "ALTER" | "DROP" => {
+                let mut j = i + 1;
+                if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("TABLE") {
+                    j += 1;
+                    if j + 1 < tokens.len()
+                        && tokens[j].0.eq_ignore_ascii_case("IF")
+                        && tokens[j + 1].0.eq_ignore_ascii_case("EXISTS")
+                    {
+                        j += 2;
+                    }
+                    if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("ONLY") {
+                        j += 1;
+                    }
+                    if j < tokens.len() {
+                        if let Some(tbl) = clean_sql_table_ident(&tokens[j].0) {
+                            push_contract(raw_refs, rel_path, nodes, true, "sql", &tbl, line, 0);
+                        }
+                    }
+                }
+            }
+            "INSERT" | "REPLACE" => {
+                let mut j = i + 1;
+                if j + 1 < tokens.len() && tokens[j].0.eq_ignore_ascii_case("OR") {
+                    j += 2;
+                }
+                if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("INTO") {
+                    j += 1;
+                }
+                if j < tokens.len() {
+                    if let Some(tbl) = clean_sql_table_ident(&tokens[j].0) {
+                        push_contract(raw_refs, rel_path, nodes, true, "sql", &tbl, line, 0);
+                    }
+                }
+            }
+            "UPDATE" => {
+                let mut j = i + 1;
+                if j + 1 < tokens.len() && tokens[j].0.eq_ignore_ascii_case("OR") {
+                    j += 2;
+                }
+                if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("ONLY") {
+                    j += 1;
+                }
+                let has_set_soon = tokens
+                    .get(j + 1..tokens.len().min(j + 6))
+                    .is_some_and(|sl| sl.iter().any(|(t, _)| t.eq_ignore_ascii_case("SET")));
+                if has_set_soon && j < tokens.len() {
+                    if let Some(tbl) = clean_sql_table_ident(&tokens[j].0) {
+                        push_contract(raw_refs, rel_path, nodes, true, "sql", &tbl, line, 0);
+                    }
+                }
+            }
+            "DELETE" => {
+                let mut j = i + 1;
+                if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("FROM") {
+                    j += 1;
+                    if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("ONLY") {
+                        j += 1;
+                    }
+                    if j < tokens.len() {
+                        if let Some(tbl) = clean_sql_table_ident(&tokens[j].0) {
+                            push_contract(raw_refs, rel_path, nodes, true, "sql", &tbl, line, 0);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            "TRUNCATE" => {
+                let mut j = i + 1;
+                if j < tokens.len() && tokens[j].0.eq_ignore_ascii_case("TABLE") {
+                    j += 1;
+                }
+                if j < tokens.len() {
+                    if let Some(tbl) = clean_sql_table_ident(&tokens[j].0) {
+                        push_contract(raw_refs, rel_path, nodes, true, "sql", &tbl, line, 0);
+                    }
+                }
+            }
+            "FROM" | "JOIN" if has_select => {
+                let prev_is_delete = i > 0 && tokens[i - 1].0.eq_ignore_ascii_case("DELETE");
+                if !prev_is_delete && i + 1 < tokens.len() {
+                    if let Some(tbl) = clean_sql_table_ident(&tokens[i + 1].0) {
+                        push_contract(raw_refs, rel_path, nodes, false, "sql", &tbl, line, 0);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+pub(crate) fn extract_sql_file_contracts(
+    content: &str,
+    rel_path: &str,
+    nodes: &[NodeRecord],
+    raw_refs: &mut Vec<RawRefRecord>,
+) {
+    extract_sql_contracts_from_text(content, 1, rel_path, nodes, raw_refs);
+}
 /// Resolve the tightest enclosing non-file `NodeRecord` id for a 1-based line number.
 fn enclosing_node_id(rel_path: &str, nodes: &[NodeRecord], line: u32) -> String {
     let mut best: Option<(&str, u32)> = None;
@@ -160,6 +522,144 @@ struct TsContractEnv {
     storage_vars: HashSet<String>,
     /// Variables created via `createContext(...)`
     context_vars: HashSet<String>,
+    /// Variables bound to `Symbol.for("...")`
+    symbol_for_vars: HashMap<String, String>,
+}
+
+// Helper to classify TS subscript writes/reads of `Symbol.for(...)` bindings.
+fn resolve_ts_symbol_for_index(
+    idx_node: tree_sitter::Node,
+    bytes: &[u8],
+    env: &TsContractEnv,
+) -> Option<String> {
+    let inner = unwrap_ts_expr(idx_node);
+    if let Some(k) = extract_symbol_for_key(inner, bytes, &env.const_strings) {
+        return Some(k);
+    }
+    if inner.kind() == "identifier" {
+        return env.symbol_for_vars.get(text_of(inner, bytes).trim()).cloned();
+    }
+    None
+}
+
+
+
+fn extract_symbol_for_key(
+    node: tree_sitter::Node,
+    bytes: &[u8],
+    consts: &HashMap<String, String>,
+) -> Option<String> {
+    let inner = unwrap_ts_expr(node);
+    if inner.kind() != "call_expression" {
+        return None;
+    }
+    let func = inner.child_by_field_name("function")?;
+    if text_of(func, bytes).trim() != "Symbol.for" {
+        return None;
+    }
+    let args = first_call_args(inner);
+    let first = unwrap_ts_expr(*args.first()?);
+    match first.kind() {
+        "string" | "template_string" => {
+            let v = unquote(text_of(first, bytes));
+            (!v.is_empty()).then_some(v)
+        }
+        "identifier" | "member_expression" => consts.get(text_of(first, bytes).trim()).cloned(),
+        _ => None,
+    }
+}
+
+fn resolve_ts_route_arg(
+    node: tree_sitter::Node,
+    bytes: &[u8],
+    env: &TsContractEnv,
+) -> Option<String> {
+    let inner = unwrap_ts_expr(node);
+    match inner.kind() {
+        "string" => {
+            let v = unquote(text_of(inner, bytes));
+            (!v.is_empty()).then_some(v)
+        }
+        "template_string" => {
+            let raw = text_of(inner, bytes).trim();
+            if raw.len() >= 2 && raw.starts_with('`') && raw.ends_with('`') {
+                Some(raw[1..raw.len() - 1].to_string())
+            } else {
+                None
+            }
+        }
+        "identifier" | "member_expression" => env.const_strings.get(text_of(inner, bytes).trim()).cloned(),
+        _ => None,
+    }
+}
+
+fn extract_ts_fetch_method(opts_node: tree_sitter::Node, bytes: &[u8], env: &TsContractEnv) -> Option<String> {
+    let inner = unwrap_ts_expr(opts_node);
+    if inner.kind() != "object" {
+        return None;
+    }
+    let mut c = inner.walk();
+    for ch in inner.named_children(&mut c) {
+        if ch.kind() == "pair" {
+            if let (Some(k), Some(v)) = (
+                ch.child_by_field_name("key"),
+                ch.child_by_field_name("value"),
+            ) {
+                let ktxt = unquote(text_of(k, bytes));
+                let kname = if ktxt.is_empty() { text_of(k, bytes).trim() } else { ktxt.as_str() };
+                if kname.eq_ignore_ascii_case("method") {
+                    return resolve_ts_string_arg(v, bytes, env);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_ts_axios_url_and_method(
+    opts_node: tree_sitter::Node,
+    bytes: &[u8],
+    env: &TsContractEnv,
+) -> Option<(String, String)> {
+    let inner = unwrap_ts_expr(opts_node);
+    if inner.kind() != "object" {
+        return None;
+    }
+    let mut url = None;
+    let mut method = "GET".to_string();
+    let mut c = inner.walk();
+    for ch in inner.named_children(&mut c) {
+        if ch.kind() == "pair" {
+            if let (Some(k), Some(v)) = (
+                ch.child_by_field_name("key"),
+                ch.child_by_field_name("value"),
+            ) {
+                let ktxt = unquote(text_of(k, bytes));
+                let kname = if ktxt.is_empty() { text_of(k, bytes).trim() } else { ktxt.as_str() };
+                if kname.eq_ignore_ascii_case("url") {
+                    url = resolve_ts_route_arg(v, bytes, env);
+                } else if kname.eq_ignore_ascii_case("method") {
+                    if let Some(m) = resolve_ts_string_arg(v, bytes, env) {
+                        method = m;
+                    }
+                }
+            }
+        }
+    }
+    url.map(|u| (method, u))
+}
+
+fn extract_nextjs_app_router_route(rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let after_app = norm
+        .strip_prefix("app/")
+        .or_else(|| norm.split_once("/app/").map(|(_, r)| r))?;
+    let dir_part = after_app
+        .strip_suffix("/route.ts")
+        .or_else(|| after_app.strip_suffix("/route.tsx"))
+        .or_else(|| after_app.strip_suffix("/route.js"))
+        .or_else(|| after_app.strip_suffix("/route.mjs"))?;
+    normalize_http_route(&format!("/{dir_part}"))
 }
 
 fn unwrap_ts_expr<'a>(mut node: tree_sitter::Node<'a>) -> tree_sitter::Node<'a> {
@@ -361,6 +861,7 @@ fn collect_ts_contract_env(root: tree_sitter::Node, bytes: &[u8]) -> TsContractE
         search_param_setters: HashSet::new(),
         storage_vars: HashSet::new(),
         context_vars: HashSet::new(),
+        symbol_for_vars: HashMap::new(),
     };
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -412,6 +913,9 @@ fn collect_ts_contract_env(root: tree_sitter::Node, bytes: &[u8]) -> TsContractE
 
                             if is_create_context_call(val, bytes) {
                                 env.context_vars.insert(var_name.to_string());
+                            }
+                            if let Some(sym_key) = extract_symbol_for_key(val, bytes, &env.const_strings) {
+                                env.symbol_for_vars.insert(var_name.to_string(), sym_key);
                             }
                             let vtxt = text_of(val, bytes).trim();
                             if matches!(
@@ -554,6 +1058,10 @@ fn try_emit_ts_env_or_storage_target(
                     return true;
                 }
             }
+            if let Some(sym_key) = resolve_ts_symbol_for_index(idx, bytes, env) {
+                push_contract(raw_refs, rel_path, nodes, is_write, "sym", &sym_key, line, col);
+                return true;
+            }
         }
         _ => {}
     }
@@ -635,6 +1143,8 @@ fn extract_ts_contracts(
 ) {
     let env = collect_ts_contract_env(root, bytes);
     let mut handled_call_ids: HashSet<usize> = HashSet::new();
+    // Next.js App Router: `app/api/.../route.ts` exporting GET/POST/PUT/PATCH/DELETE handlers
+    let nextjs_route = extract_nextjs_app_router_route(rel_path);
     let mut stack = vec![root];
 
     while let Some(cur) = stack.pop() {
@@ -642,7 +1152,53 @@ fn extract_ts_contracts(
             continue;
         }
         match cur.kind() {
-            "string" | "template_string" | "comment" | "regex" => continue,
+            "comment" | "regex" => continue,
+            "string" | "template_string" => {
+                let raw_txt = text_of(cur, bytes);
+                let inner = if raw_txt.len() >= 2 {
+                    &raw_txt[1..raw_txt.len() - 1]
+                } else {
+                    ""
+                };
+                extract_sql_contracts_from_text(
+                    inner,
+                    cur.start_position().row as u32 + 1,
+                    rel_path,
+                    nodes,
+                    raw_refs,
+                );
+                continue;
+            }
+            "export_statement" => {
+                if let Some(ref route) = nextjs_route {
+                    let mut ec = cur.walk();
+                    for ch in cur.named_children(&mut ec) {
+                        if matches!(ch.kind(), "function_declaration" | "lexical_declaration") {
+                            let name_opt = if ch.kind() == "function_declaration" {
+                                ch.child_by_field_name("name").map(|n| text_of(n, bytes).trim())
+                            } else {
+                                ch.named_child(0)
+                                    .and_then(|d| d.child_by_field_name("name"))
+                                    .map(|n| text_of(n, bytes).trim())
+                            };
+                            if let Some(method_name) = name_opt {
+                                if matches!(method_name, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS") {
+                                    push_http_contract(
+                                        raw_refs,
+                                        rel_path,
+                                        nodes,
+                                        true,
+                                        method_name,
+                                        route,
+                                        ch.start_position().row as u32 + 1,
+                                        ch.start_position().column as u32,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             "variable_declarator" => {
                 if let (Some(name_node), Some(val_node)) = (
@@ -727,7 +1283,7 @@ fn extract_ts_contracts(
                 }
             }
 
-            "assignment_expression" => {
+            "assignment_expression" | "augmented_assignment_expression" => {
                 if let Some(left) = cur.child_by_field_name("left") {
                     if try_emit_ts_env_or_storage_target(
                         left, bytes, rel_path, nodes, &env, true, raw_refs,
@@ -788,6 +1344,37 @@ fn extract_ts_contracts(
                                     for (k, kline, kcol) in extract_object_literal_keys(*first, bytes) {
                                         push_contract(
                                             raw_refs, rel_path, nodes, true, "qp", &k, kline, kcol,
+                                        );
+                                    }
+                                }
+                            } else if fname == "fetch" {
+                                if let Some(first) = args.first() {
+                                    if let Some(route) = resolve_ts_route_arg(*first, bytes, &env) {
+                                        let method = args
+                                            .get(1)
+                                            .and_then(|o| extract_ts_fetch_method(*o, bytes, &env))
+                                            .unwrap_or_else(|| "GET".to_string());
+                                        push_http_contract(
+                                            raw_refs, rel_path, nodes, false, &method, &route,
+                                            line, col,
+                                        );
+                                    }
+                                }
+                            } else if fname == "axios" {
+                                if let Some(first) = args.first() {
+                                    if let Some((method, route)) = extract_ts_axios_url_and_method(*first, bytes, &env) {
+                                        push_http_contract(
+                                            raw_refs, rel_path, nodes, false, &method, &route,
+                                            line, col,
+                                        );
+                                    } else if let Some(route) = resolve_ts_route_arg(*first, bytes, &env) {
+                                        let method = args
+                                            .get(1)
+                                            .and_then(|o| extract_ts_fetch_method(*o, bytes, &env))
+                                            .unwrap_or_else(|| "GET".to_string());
+                                        push_http_contract(
+                                            raw_refs, rel_path, nodes, false, &method, &route,
+                                            line, col,
                                         );
                                     }
                                 }
@@ -885,6 +1472,73 @@ fn extract_ts_contracts(
                                         cur, prop_txt, true, true, bytes, rel_path, nodes, &env,
                                         raw_refs,
                                     );
+                                }
+                                // `Symbol.for("...")` cross-package runtime bridge
+                                else if obj_txt == "Symbol" && prop_txt == "for" {
+                                    if let Some(first) = args.first() {
+                                        if let Some(key) = resolve_ts_string_arg(*first, bytes, &env) {
+                                            push_contract(
+                                                raw_refs, rel_path, nodes, false, "sym", &key,
+                                                line, col,
+                                            );
+                                        }
+                                    }
+                                }
+                                // `Object.defineProperty(globalThis, Symbol.for("...") | KEY, ...)`
+                                else if obj_txt == "Object" && prop_txt == "defineProperty" {
+                                    if let Some(second) = args.get(1) {
+                                        if let Some(sym_key) = resolve_ts_symbol_for_index(*second, bytes, &env) {
+                                            push_contract(
+                                                raw_refs, rel_path, nodes, true, "sym", &sym_key,
+                                                line, col,
+                                            );
+                                        }
+                                    }
+                                }
+                                // HTTP clients (`axios.post`, `ky.get`, `http.post`, `api.delete`, `globalThis.fetch`)
+                                // and server route handlers (`app.post`, `router.get`, `server.put`, `hono.post`, `fastify.get`)
+                                else if prop_txt == "fetch" && matches!(obj_txt, "window" | "globalThis" | "self") {
+                                    if let Some(first) = args.first() {
+                                        if let Some(route) = resolve_ts_route_arg(*first, bytes, &env) {
+                                            let method = args
+                                                .get(1)
+                                                .and_then(|o| extract_ts_fetch_method(*o, bytes, &env))
+                                                .unwrap_or_else(|| "GET".to_string());
+                                            push_http_contract(
+                                                raw_refs, rel_path, nodes, false, &method, &route,
+                                                line, col,
+                                            );
+                                        }
+                                    }
+                                } else if matches!(
+                                    prop_txt,
+                                    "get" | "post" | "put" | "patch" | "delete" | "del" | "head" | "options" | "all"
+                                ) {
+                                    if let Some(first) = args.first() {
+                                        if let Some(route) = resolve_ts_route_arg(*first, bytes, &env) {
+                                            let recv_low = obj_txt.rsplit('.').next().unwrap_or(obj_txt).to_ascii_lowercase();
+                                            let is_client = matches!(
+                                                recv_low.as_str(),
+                                                "axios" | "ky" | "got" | "superagent" | "httpclient" | "apiclient" | "client" | "api" | "http" | "request"
+                                            );
+                                            let is_server = matches!(
+                                                recv_low.as_str(),
+                                                "app" | "router" | "server" | "fastify" | "hono" | "koa" | "express" | "routes" | "apirouter" | "r"
+                                            ) || (args.len() >= 2 && !is_client);
+                                            if is_client || is_server {
+                                                push_http_contract(
+                                                    raw_refs,
+                                                    rel_path,
+                                                    nodes,
+                                                    is_server && !is_client,
+                                                    prop_txt,
+                                                    &route,
+                                                    line,
+                                                    col,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1013,7 +1667,75 @@ fn extract_python_contracts(
             continue;
         }
         match cur.kind() {
-            "string" | "comment" => continue,
+            "comment" => continue,
+            "string" => {
+                let raw_txt = text_of(cur, bytes);
+                let stripped = unquote(raw_txt);
+                let inner = if stripped.is_empty() { raw_txt } else { stripped.as_str() };
+                extract_sql_contracts_from_text(
+                    inner,
+                    cur.start_position().row as u32 + 1,
+                    rel_path,
+                    nodes,
+                    raw_refs,
+                );
+                continue;
+            }
+            "decorator" => {
+                // FastAPI / Flask decorators: `@app.get("/api/orders")`, `@router.post("/api/orders/{id}")`, `@app.route("/api/orders", methods=["POST"])`
+                if let Some(call_node) = cur.named_child(0).filter(|n| n.kind() == "call") {
+                    if let Some(func) = call_node.child_by_field_name("function") {
+                        let ftxt = text_of(func, bytes).trim();
+                        let method_part = ftxt.rsplit('.').next().unwrap_or("");
+                        let line = cur.start_position().row as u32 + 1;
+                        let col = cur.start_position().column as u32;
+                        if let Some(args_node) = call_node.child_by_field_name("arguments") {
+                            let first_route = args_node
+                                .named_child(0)
+                                .and_then(|a| resolve_py_string(a, bytes, &consts));
+                            if let Some(route) = first_route {
+                                if matches!(
+                                    method_part,
+                                    "get" | "post" | "put" | "patch" | "delete" | "head" | "options"
+                                ) {
+                                    push_http_contract(
+                                        raw_refs, rel_path, nodes, true, method_part, &route, line, col,
+                                    );
+                                } else if method_part == "route" {
+                                    let mut found_methods = Vec::new();
+                                    let mut ac = args_node.walk();
+                                    for ch in args_node.named_children(&mut ac) {
+                                        if ch.kind() == "keyword_argument" {
+                                            let kname = ch
+                                                .child_by_field_name("name")
+                                                .map(|n| text_of(n, bytes).trim())
+                                                .unwrap_or("");
+                                            if kname == "methods" {
+                                                if let Some(val) = ch.child_by_field_name("value") {
+                                                    let mut vc = val.walk();
+                                                    for mnode in val.named_children(&mut vc) {
+                                                        if let Some(ms) = resolve_py_string(mnode, bytes, &consts) {
+                                                            found_methods.push(ms);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if found_methods.is_empty() {
+                                        found_methods.push("GET".to_string());
+                                    }
+                                    for m in found_methods {
+                                        push_http_contract(
+                                            raw_refs, rel_path, nodes, true, &m, &route, line, col,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "assignment" => {
                 if let Some(left) = cur.child_by_field_name("left") {
                     if left.kind() == "subscript" {
@@ -1120,6 +1842,32 @@ fn extract_python_contracts(
                                 }
                             }
                         }
+                    } else if cur.parent().is_none_or(|p| p.kind() != "decorator") {
+                        if let Some((recv, meth)) = ftxt.rsplit_once('.') {
+                            let recv_low = recv.rsplit('.').next().unwrap_or(recv).to_ascii_lowercase();
+                            if matches!(
+                                recv_low.as_str(),
+                                "requests" | "httpx" | "session" | "client" | "aiohttp" | "api"
+                            ) && matches!(meth, "get" | "post" | "put" | "patch" | "delete" | "head" | "options")
+                            {
+                                if let Some(args_node) = cur.child_by_field_name("arguments") {
+                                    if let Some(first) = args_node.named_child(0) {
+                                        if let Some(route) = resolve_py_string(first, bytes, &consts) {
+                                            push_http_contract(
+                                                raw_refs,
+                                                rel_path,
+                                                nodes,
+                                                false,
+                                                meth,
+                                                &route,
+                                                cur.start_position().row as u32 + 1,
+                                                cur.start_position().column as u32,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1199,7 +1947,38 @@ fn extract_rust_contracts(
             continue;
         }
         match cur.kind() {
-            "string_literal" | "raw_string_literal" | "line_comment" | "block_comment" => continue,
+            "line_comment" | "block_comment" => continue,
+            "string_literal" | "raw_string_literal" => {
+                let raw_txt = text_of(cur, bytes);
+                let unq = unquote(raw_txt);
+                let inner = if unq.is_empty() { raw_txt } else { unq.as_str() };
+                extract_sql_contracts_from_text(
+                    inner,
+                    cur.start_position().row as u32 + 1,
+                    rel_path,
+                    nodes,
+                    raw_refs,
+                );
+                continue;
+            }
+            "attribute_item" => {
+                let attr_txt = text_of(cur, bytes);
+                let line = cur.start_position().row as u32 + 1;
+                let col = cur.start_position().column as u32;
+                for meth in ["get", "post", "put", "patch", "delete", "head", "options"] {
+                    let prefix = format!("#[{meth}(");
+                    let prefix_scoped = format!("::{meth}(");
+                    if let Some(pos) = attr_txt.find(&prefix).or_else(|| attr_txt.find(&prefix_scoped)) {
+                        let after = &attr_txt[pos..];
+                        if let Some(q1) = after.find('"') {
+                            if let Some(q2) = after[q1 + 1..].find('"') {
+                                let route = &after[q1 + 1..q1 + 1 + q2];
+                                push_http_contract(raw_refs, rel_path, nodes, true, meth, route, line, col);
+                            }
+                        }
+                    }
+                }
+            }
             "call_expression" => {
                 if let Some(func) = cur.child_by_field_name("function") {
                     let ftxt = text_of(func, bytes).trim();
@@ -1227,6 +2006,51 @@ fn extract_rust_contracts(
                                         cur.start_position().row as u32 + 1,
                                         cur.start_position().column as u32,
                                     );
+                                }
+                            }
+                        }
+                    } else if ftxt.ends_with(".route") {
+                        if let Some(args_node) = cur.child_by_field_name("arguments") {
+                            if let Some(first) = args_node.named_child(0) {
+                                if let Some(route) = resolve_rust_string(first, bytes, &consts) {
+                                    let line = cur.start_position().row as u32 + 1;
+                                    let col = cur.start_position().column as u32;
+                                    let handler_txt = args_node
+                                        .named_child(1)
+                                        .map(|n| text_of(n, bytes))
+                                        .unwrap_or("");
+                                    let mut matched_any = false;
+                                    for meth in ["get", "post", "put", "patch", "delete", "head", "options"] {
+                                        let needle = format!("{meth}(");
+                                        if handler_txt.contains(&needle) {
+                                            push_http_contract(raw_refs, rel_path, nodes, true, meth, &route, line, col);
+                                            matched_any = true;
+                                        }
+                                    }
+                                    if !matched_any {
+                                        push_http_contract(raw_refs, rel_path, nodes, true, "ANY", &route, line, col);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some((_, meth)) = ftxt.rsplit_once('.') {
+                        if matches!(meth, "get" | "post" | "put" | "patch" | "delete") {
+                            if let Some(args_node) = cur.child_by_field_name("arguments") {
+                                if let Some(first) = args_node.named_child(0) {
+                                    if let Some(route) = resolve_rust_string(first, bytes, &consts) {
+                                        if route.starts_with('/') || route.contains("://") {
+                                            push_http_contract(
+                                                raw_refs,
+                                                rel_path,
+                                                nodes,
+                                                false,
+                                                meth,
+                                                &route,
+                                                cur.start_position().row as u32 + 1,
+                                                cur.start_position().column as u32,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1284,7 +2108,20 @@ fn extract_go_contracts(
             continue;
         }
         match cur.kind() {
-            "interpreted_string_literal" | "raw_string_literal" | "comment" => continue,
+            "comment" => continue,
+            "interpreted_string_literal" | "raw_string_literal" => {
+                let raw_txt = text_of(cur, bytes);
+                let unq = unquote(raw_txt);
+                let inner = if unq.is_empty() { raw_txt } else { unq.as_str() };
+                extract_sql_contracts_from_text(
+                    inner,
+                    cur.start_position().row as u32 + 1,
+                    rel_path,
+                    nodes,
+                    raw_refs,
+                );
+                continue;
+            }
             "call_expression" => {
                 if let Some(func) = cur.child_by_field_name("function") {
                     let ftxt = text_of(func, bytes).trim();
@@ -1316,6 +2153,47 @@ fn extract_go_contracts(
                                 }
                             }
                         }
+                    } else if let Some((recv, meth)) = ftxt.rsplit_once('.') {
+                        let line = cur.start_position().row as u32 + 1;
+                        let col = cur.start_position().column as u32;
+                        if let Some(args_node) = cur.child_by_field_name("arguments") {
+                            let first_str = args_node
+                                .named_child(0)
+                                .filter(|n| matches!(n.kind(), "interpreted_string_literal" | "raw_string_literal"))
+                                .map(|n| unquote(text_of(n, bytes)));
+                            if meth == "HandleFunc" || meth == "Handle" {
+                                if let Some(raw_pat) = first_str {
+                                    if let Some((m, r)) = raw_pat.trim().split_once(' ') {
+                                        if normalize_http_method(m).is_some() {
+                                            push_http_contract(raw_refs, rel_path, nodes, true, m, r, line, col);
+                                        }
+                                    } else {
+                                        push_http_contract(raw_refs, rel_path, nodes, true, "ANY", &raw_pat, line, col);
+                                    }
+                                }
+                            } else if recv == "http" && matches!(meth, "Get" | "Post" | "Head") {
+                                if let Some(route) = first_str {
+                                    push_http_contract(raw_refs, rel_path, nodes, false, meth, &route, line, col);
+                                }
+                            } else if recv == "http" && (meth == "NewRequest" || meth == "NewRequestWithContext") {
+                                let method_idx = if meth == "NewRequestWithContext" { 1 } else { 0 };
+                                let url_idx = method_idx + 1;
+                                if let (Some(mn), Some(un)) = (args_node.named_child(method_idx), args_node.named_child(url_idx)) {
+                                    let m = unquote(text_of(mn, bytes));
+                                    let u = unquote(text_of(un, bytes));
+                                    if !m.is_empty() && !u.is_empty() {
+                                        push_http_contract(raw_refs, rel_path, nodes, false, &m, &u, line, col);
+                                    }
+                                }
+                            } else if matches!(
+                                meth,
+                                "Get" | "Post" | "Put" | "Patch" | "Delete" | "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+                            ) {
+                                if let Some(route) = first_str {
+                                    push_http_contract(raw_refs, rel_path, nodes, true, meth, &route, line, col);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1337,10 +2215,52 @@ pub(crate) fn normalize_contract_target(raw: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
-    for prefix in ["qp:", "storage:", "ctx:", "env:"] {
+    for prefix in ["qp:", "storage:", "ctx:", "env:", "sym:"] {
         if let Some(rest) = t.strip_prefix(prefix) {
             let clean = rest.trim();
             return Some(format!("{prefix}{clean}"));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("sql:") {
+        let clean = rest.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            return Some(format!("sql:{clean}"));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("http:") {
+        let rest = rest.trim();
+        if let Some((method, route)) = rest.split_once(':') {
+            let norm_m = if method.trim() == "*" {
+                "*"
+            } else {
+                normalize_http_method(method)?
+            };
+            let norm_r = normalize_http_route(route)?;
+            return Some(format!("http:{norm_m}:{norm_r}"));
+        }
+        if let Some(norm_r) = normalize_http_route(rest) {
+            return Some(format!("http:*:{norm_r}"));
+        }
+    }
+    if let Some(inner) = t
+        .strip_prefix("Symbol.for(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let key = unquote(inner);
+        if !key.is_empty() {
+            return Some(format!("sym:{key}"));
+        }
+    }
+    if let Some((first, rest)) = t.split_once(char::is_whitespace) {
+        if let Some(m) = normalize_http_method(first) {
+            if let Some(norm_r) = normalize_http_route(rest.trim()) {
+                return Some(format!("http:{m}:{norm_r}"));
+            }
+        }
+    }
+    if t.starts_with('/') {
+        if let Some(norm_r) = normalize_http_route(t) {
+            return Some(format!("http:*:{norm_r}"));
         }
     }
     if let Some(rest) = t.strip_prefix('?') {
@@ -1430,7 +2350,10 @@ pub(crate) fn query_contracts(
     // Inventory / prefix mode: `target` is empty, `"*"`, or `"qp:"`/`"storage:"`/`"ctx:"`/`"env:"`
     let is_prefix_list = raw_target.is_empty()
         || raw_target == "*"
-        || matches!(raw_target, "qp:" | "storage:" | "ctx:" | "env:");
+        || matches!(
+            raw_target,
+            "qp:" | "storage:" | "ctx:" | "env:" | "http:" | "sql:" | "sym:"
+        );
     if is_prefix_list {
         let like_pat = if raw_target.is_empty() || raw_target == "*" {
             "%".to_string()
@@ -1479,61 +2402,120 @@ pub(crate) fn query_contracts(
     let canonical = normalize_contract_target(raw_target);
     let mut writers: Vec<Value> = Vec::new();
     let mut readers: Vec<Value> = Vec::new();
-    let mut seen_writer: HashSet<(String, u32)> = HashSet::new();
-    let mut seen_reader: HashSet<(String, u32)> = HashSet::new();
+    let mut seen_writer: HashSet<(String, String, u32)> = HashSet::new();
+    let mut seen_reader: HashSet<(String, String, u32)> = HashSet::new();
     let mut resolved_contract = canonical.clone();
+    let include_external_repos = args
+        .get("includeExternalRepos")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut external_repos_queried: usize = 0;
 
-    let mut collect_for_key = |contract_key: &str| -> Result<usize, String> {
+    let mut collect_from_db = |db_conn: &Connection,
+                               db_root: &Path,
+                               repo_label: Option<&str>,
+                               contract_key: &str|
+     -> Result<usize, String> {
         let mut added = 0usize;
-        let target_id = format!("{CONTRACT_TARGET_FILE}::{contract_key}");
-        let mut stmt = conn
-            .prepare(
-                "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod')
-                 FROM edges e
-                 LEFT JOIN files f ON f.path = e.source_file
-                 WHERE e.target_id = ?1
-                   AND e.target_file = '@contract'
-                 ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
-                          e.source_file ASC,
-                          e.line ASC",
-            )
-            .map_err(|e| format!("contracts lookup: {e}"))?;
-        let rows = stmt
-            .query_map(params![target_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)? as u32,
-                    r.get::<_, i64>(4)? as u32,
-                    r.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(|e| format!("contracts lookup map: {e}"))?;
-        for (sf, sid, kind, line, col, role) in rows.flatten() {
+        let mut row_tuples: Vec<(String, String, String, u32, u32, String, String)> = Vec::new();
+        if let Some(route_part) = contract_key.strip_prefix("http:*:") {
+            let like_pat = format!("http:%:{route_part}");
+            let mut stmt = db_conn
+                .prepare(
+                    "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod'), e.target_symbol
+                     FROM edges e
+                     LEFT JOIN files f ON f.path = e.source_file
+                     WHERE e.target_file = '@contract'
+                       AND e.target_symbol LIKE ?1
+                     ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
+                              e.source_file ASC,
+                              e.line ASC",
+                )
+                .map_err(|e| format!("contracts wildcard lookup: {e}"))?;
+            let rows = stmt
+                .query_map(params![like_pat], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u32,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| format!("contracts wildcard map: {e}"))?;
+            for row in rows.flatten() {
+                row_tuples.push(row);
+            }
+        } else {
+            let target_id = format!("{CONTRACT_TARGET_FILE}::{contract_key}");
+            let mut stmt = db_conn
+                .prepare(
+                    "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod'), e.target_symbol
+                     FROM edges e
+                     LEFT JOIN files f ON f.path = e.source_file
+                     WHERE e.target_id = ?1
+                       AND e.target_file = '@contract'
+                     ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
+                              e.source_file ASC,
+                              e.line ASC",
+                )
+                .map_err(|e| format!("contracts lookup: {e}"))?;
+            let rows = stmt
+                .query_map(params![target_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u32,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| format!("contracts lookup map: {e}"))?;
+            for row in rows.flatten() {
+                row_tuples.push(row);
+            }
+        }
+        for (sf, sid, kind, line, col, role, matched_sym) in row_tuples {
             let is_test = matches!(role.as_str(), "test" | "mock");
             if is_test && !include_tests {
                 continue;
             }
             let is_write = kind == "contract_write";
+            let repo_key = repo_label.unwrap_or("").to_string();
             let dedup = if is_write {
-                seen_writer.insert((sf.clone(), line))
+                seen_writer.insert((repo_key.clone(), sf.clone(), line))
             } else {
-                seen_reader.insert((sf.clone(), line))
+                seen_reader.insert((repo_key.clone(), sf.clone(), line))
             };
             if !dedup {
                 continue;
             }
-            let preview = read_line_preview(canonical_root, &sf, line);
-            let item = json!({
-                "path": sf,
+            let preview = read_line_preview(db_root, &sf, line);
+            let display_path = if let Some(repo) = repo_label {
+                format!("[{repo}] {sf}")
+            } else {
+                sf
+            };
+            let mut item = json!({
+                "path": display_path,
                 "line": line,
                 "col": col,
                 "symbol": node_display_symbol(&sid),
                 "role": role,
                 "isTest": is_test,
                 "preview": preview,
+                "contract": matched_sym,
             });
+            if let Some(repo) = repo_label {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("repo".into(), Value::String(repo.to_string()));
+                    obj.insert("external".into(), Value::Bool(true));
+                }
+            }
             if is_write {
                 writers.push(item);
             } else {
@@ -1545,14 +2527,66 @@ pub(crate) fn query_contracts(
     };
 
     if let Some(ref key) = canonical {
-        let _ = collect_for_key(key)?;
+        let _ = collect_from_db(conn, canonical_root, None, key)?;
     } else {
-        // Bare key fallback: probe across the 4 canonical namespaces in order.
-        for ns in ["qp", "storage", "ctx", "env"] {
+        for ns in ["qp", "storage", "ctx", "env", "sql", "sym"] {
             let candidate = format!("{ns}:{raw_target}");
-            if collect_for_key(&candidate)? > 0 {
+            if collect_from_db(conn, canonical_root, None, &candidate)? > 0 {
                 resolved_contract = Some(candidate);
                 break;
+            }
+        }
+    }
+
+    if include_external_repos {
+        if let Some(ref key) = resolved_contract {
+            let current_db = super::graph::graph_db_path(canonical_root);
+            let projects_dir = super::graph::navigation_state_home().join("projects");
+            if let Ok(entries) = std::fs::read_dir(&projects_dir) {
+                let mut sibling_dbs: Vec<(String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let dir_path = e.path();
+                        let db = dir_path.join("graph.sqlite");
+                        if !db.is_file() || db == current_db {
+                            return None;
+                        }
+                        let slug = dir_path.file_name()?.to_string_lossy().into_owned();
+                        Some((slug, db))
+                    })
+                    .collect();
+                sibling_dbs.sort_by(|a, b| a.0.cmp(&b.0));
+                for (slug, sib_db) in sibling_dbs.into_iter().take(20) {
+                    if started.elapsed().as_millis() > 60 {
+                        break;
+                    }
+                    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                    let Ok(sib_conn) = Connection::open_with_flags(&sib_db, flags) else {
+                        continue;
+                    };
+                    let sib_ver: i32 = sib_conn
+                        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if sib_ver < expected_schema_version {
+                        continue;
+                    }
+                    let sib_root_str: String = sib_conn
+                        .query_row("SELECT value FROM meta WHERE key = 'root'", [], |r| r.get(0))
+                        .unwrap_or_default();
+                    let sib_root = if sib_root_str.is_empty() {
+                        canonical_root.to_path_buf()
+                    } else {
+                        PathBuf::from(&sib_root_str)
+                    };
+                    let label = sib_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&slug)
+                        .to_string();
+                    external_repos_queried += 1;
+                    let _ = collect_from_db(&sib_conn, &sib_root, Some(&label), key);
+                }
             }
         }
     }
@@ -1571,6 +2605,7 @@ pub(crate) fn query_contracts(
         "readers": readers,
         "totalWriters": total_writers,
         "totalReaders": total_readers,
+        "externalReposQueried": external_repos_queried,
         "elapsedMs": started.elapsed().as_millis() as u64,
     }))
 }
@@ -1681,6 +2716,114 @@ pub fn read_key() -> Option<String> {
             )
             .unwrap();
             assert_eq!(env_q["totalReaders"].as_u64().unwrap_or(0), 3, "env readers across TS/Py/Rust: {env_q}");
+        });
+    }
+
+    #[test]
+    fn extracts_cross_stack_http_sql_and_sym_protocols_plus_sibling_federation() {
+        with_isolated_state_home(|_| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            fs::write(root.join("package.json"), r#"{"name":"proto-repo"}"#).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("migrations")).unwrap();
+
+            fs::write(
+                root.join("src/client.ts"),
+                r#"
+const BRIDGE = Symbol.for("pi.jeito.test");
+(globalThis as any)[BRIDGE] = { version: 1 };
+export async function submitOrder(id: string) {
+  return fetch(`/api/orders/${id}`, { method: "POST" });
+}
+export async function createOrder() {
+  return fetch("/api/orders", { method: "POST" });
+}
+export function listOrdersSql(db: any) {
+  return db.prepare("SELECT id, total FROM orders WHERE status = 'open'").all();
+}
+"#,
+            )
+            .unwrap();
+
+            fs::write(
+                root.join("src/server.py"),
+                r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.post("/api/orders/{order_id}")
+def update_order(order_id: str):
+    sql = "UPDATE orders SET status = 'paid' WHERE id = ?"
+    return sql
+
+@app.post("/api/orders")
+def create_order():
+    return "INSERT INTO orders (id) VALUES (?)"
+"#,
+            )
+            .unwrap();
+
+            fs::write(
+                root.join("migrations/001_orders.sql"),
+                "CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, total INTEGER);\n",
+            )
+            .unwrap();
+
+            fs::write(
+                root.join("src/reader.ts"),
+                r#"
+export function readBridge() {
+  return (globalThis as any)[Symbol.for("pi.jeito.test")];
+}
+"#,
+            )
+            .unwrap();
+
+            let resolver = ModuleResolver::new(&root);
+            let sync = graph_sync(&root, &resolver, None, true, None).unwrap();
+            assert!(sync.ok);
+
+            let http_exact = query_graph(&root, &json!({ "op": "contracts", "target": "POST /api/orders" }), None).unwrap();
+            assert_eq!(http_exact["canonicalContract"], "http:POST:/api/orders");
+            assert_eq!(http_exact["totalWriters"].as_u64().unwrap_or(0), 1, "POST /api/orders server: {http_exact}");
+            assert_eq!(http_exact["totalReaders"].as_u64().unwrap_or(0), 1, "POST /api/orders client: {http_exact}");
+
+            let http_param = query_graph(&root, &json!({ "op": "contracts", "target": "/api/orders/:id" }), None).unwrap();
+            assert_eq!(http_param["canonicalContract"], "http:*:/api/orders/:param");
+            assert_eq!(http_param["totalWriters"].as_u64().unwrap_or(0), 1, "param route server: {http_param}");
+            assert_eq!(http_param["totalReaders"].as_u64().unwrap_or(0), 1, "param route client: {http_param}");
+
+            let sql_q = query_graph(&root, &json!({ "op": "contracts", "target": "sql:orders" }), None).unwrap();
+            assert!(sql_q["totalWriters"].as_u64().unwrap_or(0) >= 3, "sql writers (DDL + INSERT + UPDATE): {sql_q}");
+            assert_eq!(sql_q["totalReaders"].as_u64().unwrap_or(0), 1, "sql readers (SELECT): {sql_q}");
+
+            let sym_q = query_graph(&root, &json!({ "op": "contracts", "target": "Symbol.for('pi.jeito.test')" }), None).unwrap();
+            assert_eq!(sym_q["canonicalContract"], "sym:pi.jeito.test");
+            assert_eq!(sym_q["totalWriters"].as_u64().unwrap_or(0), 1, "sym writers: {sym_q}");
+            assert!(sym_q["totalReaders"].as_u64().unwrap_or(0) >= 1, "sym readers: {sym_q}");
+
+            // Sibling repo federation test (`includeExternalRepos: true`)
+            let sib = tempfile::tempdir().unwrap();
+            let sib_root = sib.path().canonicalize().unwrap();
+            fs::write(sib_root.join("package.json"), r#"{"name":"sibling-web"}"#).unwrap();
+            fs::create_dir_all(sib_root.join("src")).unwrap();
+            fs::write(
+                sib_root.join("src/web.ts"),
+                r#"export const go = () => fetch("/api/orders", { method: "POST" });"#,
+            )
+            .unwrap();
+            let sib_resolver = ModuleResolver::new(&sib_root);
+            assert!(graph_sync(&sib_root, &sib_resolver, None, true, None).unwrap().ok);
+
+            let fed = query_graph(
+                &root,
+                &json!({ "op": "contracts", "target": "POST /api/orders", "includeExternalRepos": true }),
+                None,
+            )
+            .unwrap();
+            assert!(fed["totalReaders"].as_u64().unwrap_or(0) >= 2, "federated sibling reader: {fed}");
+            assert!(fed["externalReposQueried"].as_u64().unwrap_or(0) >= 1, "externalReposQueried: {fed}");
         });
     }
 }

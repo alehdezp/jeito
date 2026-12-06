@@ -1,6 +1,7 @@
 mod deps;
 mod diff;
 mod files;
+mod ast_grep;
 mod grok;
 mod graph;
 mod ls;
@@ -12,7 +13,9 @@ mod resolve_imports;
 mod search;
 mod session;
 mod symbol;
+mod toml_edit;
 
+pub(crate) use ast_grep::{tool_ast_grep_output, tool_ast_shapes_output};
 pub(crate) use deps::tool_deps_output;
 pub(crate) use diff::tool_diff_output;
 pub(crate) use files::tool_files_output;
@@ -27,6 +30,7 @@ pub(crate) use savings::tool_savings_output;
 pub(crate) use search::tool_search_output;
 pub(crate) use session::tool_session_output;
 pub(crate) use symbol::tool_symbol_range_output;
+pub(crate) use toml_edit::tool_toml_edit_output;
 #[cfg(feature = "napi-addon")]
 pub(crate) use read::markdown_projection;
 #[cfg(feature = "napi-addon")]

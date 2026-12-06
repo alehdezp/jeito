@@ -62,9 +62,9 @@ test("Bug 1: splitGrepParams exposes 8 occurrence params, Card 3 drops output:'m
   );
   assert.match(CARDS_TEXTBOOK, /tools\.grep\(\{\s*pattern:\s*"prepareSourceAuthority"\s*\}\)/);
 
-  // splitGrepParams has exact 11 crisp params including cwd, output, expand, syntax, and visibility
+  // splitGrepParams has exact 12 crisp params including ast, cwd, output, expand, syntax, and visibility
   const allowedKeys = Object.keys(splitGrepParams.properties).sort();
-  assert.deepEqual(allowedKeys, ["case", "contextLines", "cursor", "cwd", "expand", "glob", "output", "paths", "pattern", "syntax", "visibility"]);
+  assert.deepEqual(allowedKeys, ["ast", "case", "contextLines", "cursor", "cwd", "expand", "glob", "output", "paths", "pattern", "syntax", "visibility"]);
   assert.equal(splitGrepParams.additionalProperties, false);
 
   const pi = makeFakePi();

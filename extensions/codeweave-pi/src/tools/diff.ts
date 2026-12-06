@@ -36,7 +36,7 @@ import { prepareExactLeads } from "../core/source-authority.ts";
 import { DIFF_OUTPUT_SCHEMA, extractDiffChangedPaths, extractPatchChangedPaths, recordLastStructuredResult, structuredDiffError, structuredDiffResult, validationIssue, type StructuredDiffFileItem, type StructuredDiffImpact, type StructuredDiffSymbolItem } from "../core/structured-output.ts";
 import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
 import { normalizeDiffArgs } from "../core/intent-normalizer.ts";
-import { computeSeamDigest, type SeamDigestData } from "../core/seam-digest.ts";
+import { computeSeamDigest, detectIncompleteExtractions, type SeamDigestData } from "../core/seam-digest.ts";
 import { computeBehavioralDiff, validateBehavioralDiffSource, type BehavioralDiffData } from "../core/behavioral-diff.ts";
 
 const GIT_SUBPROCESS_TIMEOUT_MS = 5_000;
@@ -874,6 +874,16 @@ async function runBoundedSummaryStructuralDiff(
 async function runSummaryDiff(input: { root: string; source?: string; scope?: string; budget: number; includeUntracked?: boolean; signal?: AbortSignal; callNative: PiNavCaller; inCodemode?: boolean }) {
   const summaryCeiling = input.inCodemode ? CODEMODE_DIFF_CEILING_TOKENS : 4_000;
   const isUncommitted = !input.source || input.source === "uncommitted";
+  let incompleteExtractionNotes: string[] = [];
+  try {
+    const radar = detectIncompleteExtractions({
+      root: input.root,
+      source: input.source,
+      scope: input.scope,
+      budgetMs: 5,
+    });
+    incompleteExtractionNotes = radar.slice(0, 3).map(r => r.message);
+  } catch {}
   let changed: PorcelainTrackedChange[] = [];
   let untrackedPaths: string[] = [];
   let numstat = new Map<string, ParsedNumstatEntry>();
@@ -966,6 +976,9 @@ async function runSummaryDiff(input: { root: string; source?: string; scope?: st
       lines.push("", structHeader, structural.ok ? compactStructuralSummary(structural.output.structured) : structural.message);
     } else if (structural) {
       lines.push(structural.ok ? "Changed-symbol detail withheld for budget; use view:'structure' with a narrower scope." : "Changed-symbol structure unavailable; diagnostic detail withheld for budget.");
+    }
+    if (incompleteExtractionNotes.length > 0) {
+      lines.push("", ...incompleteExtractionNotes);
     }
     return lines.join("\n");
   };

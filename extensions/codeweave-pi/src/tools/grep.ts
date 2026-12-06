@@ -5,7 +5,7 @@ import { formatHeader, formatNumberedLines, intervalsFromLineNumbers } from "../
 import { computeTag, snapshots } from "../core/snapshot-store.ts";
 import { resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
 import { nativeSourceEvidence, nativeRecords } from "../core/pi-nav-evidence.ts";
-import { callPiNav, callAnalysisNavigation, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
+import { astGrepWithPiNav, callPiNav, callAnalysisNavigation, graphQueryWithPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, rankedCursorDescriptor, scheduleBackgroundGraphWarmup, validateRankedCorpus, MAX_SOURCE_PROOF_FILES, MAX_SOURCE_PROOF_FILE_BYTES, type AnalysisProject, type NativeOutput, type NativeSourceSnapshot, type PiNavCaller } from "../core/pi-nav-native.ts";
 import { canonicalProjectPath, detectNearestPackageRoot, detectProjectRoot, isUnsafePreparationRoot } from "../core/project-root.ts";
 import { rejectObsoleteNavigationParams, resultText } from "../core/navigation-clean.ts";
 import { renderGrepCall, renderGrepResult } from "../core/tui-render.ts";
@@ -54,7 +54,7 @@ const CASES = new Set(["smart", "sensitive", "insensitive"]);
 const VISIBILITIES = new Set(["project", "all"]);
 const FOCUS_EVIDENCE = ["callers", "callees", "uses", "implementations", "documentation"];
 const CONNECTIONS_STOP_IDENTIFIERS = new Set(["get", "set", "run", "map", "log", "err", "res", "req", "ctx", "val", "key", "str", "num", "obj", "arr", "fn", "cb", "id"]);
-const INITIAL_FIELDS = ["pattern", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expect", "maxEntries"];
+const INITIAL_FIELDS = ["pattern", "ast", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expect", "maxEntries"];
 const CONTINUATION_FIELDS = ["cursor", "contextLines", "expand", "expect"];
 // DeepSeek/Kimi-class upstreams (including opencode Zen Go gateways) require
 // function parameters to have a top-level object schema. A root-level anyOf
@@ -65,6 +65,7 @@ const CONTINUATION_FIELDS = ["cursor", "contextLines", "expand", "expect"];
 export const grepParams = {
   ...S.object({
     pattern: S.string("Discover code by behavior or inspect a name. Optional with target; when both are supplied, retain this question while selecting target."),
+    ast: S.string("Optional 17-language structural AST pattern with $VAR, $$$ARGS, and $_ metavariables (e.g. 'applyDiscount($A, $$$B)'). Seeds SnapshotStore #HASHes and returns captures."),
     target: S.string("Known code: preferably file:symbol (file::symbol also accepted), a bare existing file path for file inspection, or a bare/qualified name. No pattern or paths required for standalone inspection."),
     paths: S.union([S.string(), S.array(S.string())], "Where to search: one file/directory for ranked, ordered exact targets for matches (each gets its own status line, zeros included). Omit to search the whole project root. Wildcards don't go here — use glob. ~ and ../ resolve."),
     cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
@@ -89,6 +90,7 @@ const LEGACY_GREP_ARGS = Symbol.for("jeito.grep.legacyArgs.v1");
 export const splitGrepParams = {
   ...S.object({
     pattern: S.string("Exact text/regex pattern OR natural-language mechanism question (auto-routes to [SELECTED] ranked structural code+doc neighborhood when literal search finds 0 matches, or directly with output:'ranked')."),
+    ast: S.string("Optional 17-language structural AST pattern with $VAR, $$$ARGS, and $_ metavariables (e.g. 'applyDiscount($A, $$$B)'). Seeds SnapshotStore #HASHes and returns captures."),
     paths: S.union([S.string(), S.array(S.string())], "Optional file or directory path(s) to constrain the search. Omit to search the whole project root."),
     cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
     glob: S.union([S.string(), S.array(S.string())], "Optional include/exclude glob filter (e.g. 'src/**/*.ts', '!*.test.ts')."),
@@ -130,6 +132,9 @@ export function registerGrepTool(
     prepareArguments(args: unknown) {
       const out = normalizeGrepArgs(args) as any;
       if (out && typeof out === "object" && !Array.isArray(out)) {
+        if (typeof out.ast === "string") {
+          out.ast = out.ast.trim();
+        }
         if (out.query !== undefined) {
           if (out.pattern === undefined) {
             out.pattern = out.query;
@@ -169,6 +174,12 @@ export function registerGrepTool(
         ? { ...stashedLegacy, ...rawParams }
         : rawParams;
       let params: any = normalizeGrepArgs(mergedRawParams);
+      const rawAstPattern = typeof mergedRawParams?.ast === "string"
+        ? mergedRawParams.ast.trim()
+        : (typeof params?.ast === "string" ? params.ast.trim() : "");
+      if (rawAstPattern && typeof params === "object" && params !== null) {
+        params = { ...params, ast: rawAstPattern };
+      }
       const deadline = performance.now() + 25_000;
       const remainingBudget = () => {
         signal?.throwIfAborted();
@@ -324,6 +335,137 @@ export function registerGrepTool(
             if (!cursor) throw new ToolCallValidationError("grep cursor must not be empty.", { received: params.cursor });
             nativeArgs = compact({ cursor, contextLines });
             route = "continuation";
+          } else if (rawAstPattern) {
+            // Stage 2A: 17-language native Tree-sitter structural AST pattern search (`grep({ ast })`)
+            const astLimit = typeof params.maxEntries === "number" && Number.isFinite(params.maxEntries)
+              ? Math.max(1, Math.min(1_000, Math.trunc(params.maxEntries)))
+              : (inCodemode ? 500 : 120);
+            const astRes = await astGrepWithPiNav({
+              root: canonicalRoot,
+              pattern: rawAstPattern,
+              paths: effectiveResolvedPaths,
+              glob: params.glob,
+              limit: astLimit,
+              signal,
+              callNative: callWithinDeadline,
+            });
+            const matchesList = Array.isArray(astRes?.matches) ? astRes.matches : [];
+            const hashByFile = new Map<string, { hash: string; fileLines: number; canonicalPath: string }>();
+            const linesByFile = new Map<string, number[]>();
+            for (const m of matchesList) {
+              const arr = linesByFile.get(m.file) ?? [];
+              for (let ln = m.startLine; ln <= m.endLine; ln++) arr.push(ln);
+              linesByFile.set(m.file, arr);
+            }
+            for (const [relFile, matchedLines] of linesByFile.entries()) {
+              try {
+                const absFile = isAbsolute(relFile) ? relFile : resolve(canonicalRoot, relFile);
+                const canonFile = await realpath(absFile).catch(() => absFile);
+                const rawText = readFileSync(canonFile, "utf8");
+                const normalized = normalizeToLF(stripBom(rawText).text);
+                const fileLines = splitLogicalLines(normalized).lines.length;
+                const hash = computeTag(normalized);
+                snapshots.record(canonFile, normalized, matchedLines);
+                hashByFile.set(relFile, { hash, fileLines, canonicalPath: canonFile });
+              } catch {}
+            }
+            const groupsMap = new Map<string, { path: string; hash?: string; fileLines?: number; matches: Array<{ line: number; text: string }> }>();
+            const structuredMatches = matchesList.map(m => {
+              const meta = hashByFile.get(m.file);
+              const dispPath = (() => {
+                try {
+                  const abs = isAbsolute(m.file) ? m.file : resolve(canonicalRoot, m.file);
+                  const rel = relative(effectiveCwd, abs).replace(/\\/g, "/");
+                  return rel && !rel.startsWith("..") ? rel : m.file;
+                } catch {
+                  return m.file;
+                }
+              })();
+              let grp = groupsMap.get(dispPath);
+              if (!grp) {
+                grp = {
+                  path: dispPath,
+                  ...(meta?.hash ? { hash: meta.hash } : {}),
+                  ...(meta?.fileLines ? { fileLines: meta.fileLines } : {}),
+                  matches: [],
+                };
+                groupsMap.set(dispPath, grp);
+              }
+              const firstLinePreview = m.text.split("\n")[0]!.trim();
+              grp.matches.push({ line: m.startLine, text: firstLinePreview });
+              return {
+                path: dispPath,
+                line: m.startLine,
+                startLine: m.startLine,
+                endLine: m.endLine,
+                startByte: m.startByte,
+                endByte: m.endByte,
+                ...(meta?.hash ? { hash: meta.hash } : {}),
+                kind: m.kind,
+                text: m.text,
+                captures: m.captures ?? {},
+              };
+            });
+            const complete = Boolean(astRes?.complete ?? !astRes?.truncated);
+            const totalMatches = Number(astRes?.totalMatches ?? structuredMatches.length);
+            const badge = complete ? "[EXHAUSTIVE]" : `[TRUNCATED · ${structuredMatches.length}/${totalMatches}]`;
+            const textLines: string[] = [
+              `# AST Search: ${JSON.stringify(rawAstPattern)} · ${badge} · ${totalMatches} match${totalMatches === 1 ? "" : "es"} across ${groupsMap.size} file${groupsMap.size === 1 ? "" : "s"} (${astRes?.filesScanned ?? 0} scanned)`,
+            ];
+            if (structuredMatches.length === 0) {
+              textLines.push("No structural AST matches found.");
+            } else {
+              const byFile = new Map<string, typeof structuredMatches>();
+              for (const sm of structuredMatches) {
+                const list = byFile.get(sm.path) ?? [];
+                list.push(sm);
+                byFile.set(sm.path, list);
+              }
+              for (const [dispPath, fileHits] of byFile.entries()) {
+                const hashTag = fileHits[0]?.hash ? `#${fileHits[0].hash}` : "";
+                textLines.push("", `### [${dispPath}${hashTag}] (${fileHits.length} match${fileHits.length === 1 ? "" : "es"})`);
+                for (const hit of fileHits.slice(0, 25)) {
+                  const rangeTag = hit.endLine > hit.startLine ? `L${hit.startLine}..${hit.endLine}` : `L${hit.startLine}`;
+                  const snippet = hit.text.replace(/\s+/g, " ").trim().slice(0, 140);
+                  const capEntries = Object.entries(hit.captures ?? {})
+                    .map(([k, v]: [string, any]) => `${v?.isMulti ? "$$$" : "$"}${k}=${JSON.stringify(String(v?.text ?? "").slice(0, 48))}`);
+                  const capSuffix = capEntries.length > 0 ? `  [${capEntries.join(", ")}]` : "";
+                  textLines.push(`  ${rangeTag}: ${snippet}${capSuffix}`);
+                }
+                if (fileHits.length > 25) {
+                  textLines.push(`  … (+${fileHits.length - 25} more matches in ${dispPath})`);
+                }
+              }
+            }
+            const renderedText = textLines.join("\n");
+            const structuredContent = {
+              ok: true,
+              status: "success" as const,
+              mode: "ast" as const,
+              syntax: "ast",
+              effectiveSyntax: "ast",
+              complete,
+              text: renderedText,
+              matches: structuredMatches,
+              totalMatches,
+              groups: [...groupsMap.values()],
+            };
+            const reply = {
+              content: [{ type: "text" as const, text: renderedText }],
+              details: {
+                status: "success",
+                mode: "ast",
+                envelope: harnessEnvelope({
+                  status: "success",
+                  summary: `AST search matched ${totalMatches} site(s) across ${groupsMap.size} file(s).`,
+                  next_actions: [],
+                  artifacts: [],
+                }),
+              },
+              structuredContent,
+            };
+            recordLastStructuredResult("grep", rawParams, structuredContent, params);
+            return reply;
           } else {
             const pattern = String(params.pattern ?? "");
             if (!pattern) throw new ToolCallValidationError("grep pattern is required and must not be empty.", { received: params.pattern });
@@ -3031,6 +3173,9 @@ async function normalizeGrepRequest(input: any, cwd: string, notices: string[], 
   params: any; targetFile?: string; fileSubject?: { path: string; question?: string; syntax: "auto" | "symbol" }; focus?: { target?: string; evidence?: string[] };
 }> {
   const params = { ...input };
+  if (typeof params.ast === "string" && params.ast.trim()) {
+    return { params: { ...params, ast: params.ast.trim() } };
+  }
   if (params.query !== undefined) {
     if (params.pattern !== undefined && params.pattern !== params.query) throw new ToolCallValidationError("grep pattern and query disagree; supply the intended question once.", {
       accepted: ["{pattern:'intended text or question'}"],

@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Dir
 import { basename, extname, join, relative, resolve } from "node:path";
 import { CODE_EDGE_EXTS, SKIP_DIRS, isTestLikePath } from "./doc-code-index.ts";
 import { detectProjectRoot } from "./project-root.ts";
-import { callPiNav, scheduleBackgroundGraphWarmup } from "./pi-nav-native.ts";
+import { callPiNav, graphSyncWithPiNav, isSafeGraphSyncRoot, scheduleBackgroundGraphWarmup } from "./pi-nav-native.ts";
 import { normalizeToLF, stripBom } from "./text-normalize.ts";
 
 export type StateContextTag = "timer/interval" | "sync-sqlite" | "http-handler" | "unlocked-write";
@@ -309,12 +309,14 @@ export function isGenericStateTarget(rawTarget: string): boolean {
   return GENERIC_STATE_TARGETS.has(trimmed.toLowerCase());
 }
 
-const EXPLICIT_CONTRACT_TARGET_RE = /^(?:(?:qp|storage|ctx|env):.+|\?[A-Za-z0-9_.-]+|(?:localStorage|sessionStorage)\.[A-Za-z0-9_.-]+|(?:process\.env|import\.meta\.env|Bun\.env|env)\.[A-Za-z_][A-Za-z0-9_]*)$/i;
+const EXPLICIT_CONTRACT_TARGET_RE = /^(?:(?:qp|storage|ctx|env|http|sql|sym):.+|\?[A-Za-z0-9_.-]+|(?:localStorage|sessionStorage)\.[A-Za-z0-9_.-]+|(?:process\.env|import\.meta\.env|Bun\.env|env)\.[A-Za-z_][A-Za-z0-9_]*|(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/\S+|Symbol\.for\(\s*['"`][^'"`]+['"`]\s*\))$/i;
+const BARE_HTTP_ROUTE_CONTRACT_RE = /^\/[A-Za-z0-9._:@{}<>\[\]$*-]+(?:\/[A-Za-z0-9._:@{}<>\[\]$*-]+)+$/;
 const ENV_CONST_CONTRACT_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
 const CONTEXT_NAME_CONTRACT_RE = /^[A-Za-z_$][A-Za-z0-9_$]+Context$/;
 
 function isExplicitContractTarget(target: string): boolean {
-  return EXPLICIT_CONTRACT_TARGET_RE.test(target.trim());
+  const t = target.trim();
+  return EXPLICIT_CONTRACT_TARGET_RE.test(t) || BARE_HTTP_ROUTE_CONTRACT_RE.test(t);
 }
 
 function isCandidateContractTarget(target: string): boolean {
@@ -410,21 +412,39 @@ async function tryNativeContractStateMap(
   candidateRoots: string[],
   includeTests: boolean,
   signal?: AbortSignal,
+  includeExternalRepos = false,
 ): Promise<StateMapResult | undefined> {
   if (!isCandidateContractTarget(target)) return undefined;
   let matchedRoot: string | undefined;
   let data: NativeContractsResponse | undefined;
   let sawCold = false;
+  const queryOnce = async (root: string): Promise<NativeContractsResponse | undefined> => {
+    const output = await callPiNav({
+      root,
+      operation: "pi_nav_graph_query",
+      args: {
+        op: "contracts",
+        target,
+        limit: 100,
+        includeTests,
+        ...(includeExternalRepos ? { includeExternalRepos: true } : {}),
+      },
+      timeoutMs: 1_500,
+      signal,
+    });
+    return output?.structured?.data as NativeContractsResponse | undefined;
+  };
   for (const root of candidateRoots) {
     try {
-      const output = await callPiNav({
-        root,
-        operation: "pi_nav_graph_query",
-        args: { op: "contracts", target, limit: 100, includeTests },
-        timeoutMs: 1_500,
-        signal,
-      });
-      const cand = output?.structured?.data as NativeContractsResponse | undefined;
+      let cand = await queryOnce(root);
+      if ((!cand || cand.ready !== true || cand.contractsIndexed !== true) && isExplicitContractTarget(target) && isSafeGraphSyncRoot(root)) {
+        // Synchronous bounded warmup on cold/stale schema for explicit cross-stack protocol queries
+        // (`POST /api/...`, `sql:orders`, `Symbol.for(...)`, `qp:*`, etc.) so Turn-1 hits immediately.
+        try {
+          await graphSyncWithPiNav({ root, timeoutMs: 2_500, signal });
+          cand = await queryOnce(root);
+        } catch {}
+      }
       if (cand?.ready === true && cand?.contractsIndexed === true) {
         const hasHits = (cand.writers?.length ?? 0) + (cand.readers?.length ?? 0) > 0;
         if (!data || hasHits) {
@@ -677,7 +697,7 @@ function buildMultiLineStatementWindow(lines: string[], idx: number, maxExtraLin
 /** Build a compact (`<=18`-line) cross-file shared-state matrix for a DB, config, lock, table, or store. */
 export async function buildStateMap(
   rawTarget: string,
-  options: { cwd?: string; limit?: number; signal?: AbortSignal } = {},
+  options: { cwd?: string; limit?: number; signal?: AbortSignal; includeExternalRepos?: boolean } = {},
 ): Promise<StateMapResult> {
   const target = String(rawTarget ?? "").trim();
   if (!target || isGenericStateTarget(target)) {
@@ -716,7 +736,13 @@ export async function buildStateMap(
   // Native `<3ms` `pi-nav` `@contract` fast path (`qp:*`, `storage:*`, `ctx:*`, `env:*`).
   // Checks both the detected project root and explicit `cwd` (handles monorepo subpackages like `frontend/`).
   const contractCandidateRoots = canonBaseCwd !== scanRoot ? [canonBaseCwd, scanRoot] : [scanRoot];
-  const nativeResult = await tryNativeContractStateMap(target, contractCandidateRoots, targetIsInTests, options.signal);
+  const nativeResult = await tryNativeContractStateMap(
+    target,
+    contractCandidateRoots,
+    targetIsInTests,
+    options.signal,
+    Boolean(options.includeExternalRepos),
+  );
   if (nativeResult) return nativeResult;
 
   const contractPrefixMatch = /^(?:(qp|storage|ctx|env):|\?)(.+)$/i.exec(target);

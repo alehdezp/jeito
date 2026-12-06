@@ -17,6 +17,7 @@
 // Owned source facts compiled directly in this crate's parser context.
 mod docstring;
 pub(crate) mod tsjs_source;
+pub(crate) mod ast_grep;
 
 pub(crate) mod budget;
 pub mod cache;

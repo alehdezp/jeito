@@ -97,6 +97,7 @@ export interface MutationDetails {
   parkedDraftId?: string;
   parkedCount?: number;
   resumedDraftId?: string;
+  residue?: Array<{ path: string; hash: string; line: number; endLine: number; kind: string; shape: string; callText: string }>;
 }
 export interface MutationResult { text: string; details: MutationDetails }
 export interface SeenRows { tag: string; digest: string; intervals: { start: number; end: number }[] }
