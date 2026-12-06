@@ -401,7 +401,6 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
   const sidecarMeta = {
     url: meta.sourceUrl,
     fetchedAt: meta.fetchedAt,
-    title: meta.title,
     ...diskMeta,
     sha256: meta.contentHash,
   };
@@ -422,6 +421,51 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
 // ---------------------------------------------------------------------------
 
 interface Section { heading: string; text: string; headingLine?: number }
+
+const TOC_DOT_LEADER_RE = /(?:\.{3,}\s*\d+\s*$|\s(?:\.\s){2,}\d+\s*$|\s{4,}\d+\s*$)/;
+const NUMBERED_MULTI_HEADING_RE = /^(\d+(?:\.\d+)+)\.?\s+([A-Z0-9][^\n]{1,105})$/;
+const RFC_TOP_HEADING_RE = /^(\d+)\.\s{2,}([A-Z][^\n]{1,105})$/;
+const RFC_APPENDIX_HEADING_RE = /^(Appendix\s+[A-Z](?:\.\d+)*)\.?\s{2,}([A-Z][^\n]{1,105})$/;
+const NUMBERED_ITEM_START_RE = /^\s*\d+(?:\.\d+)*\.?\s+/;
+
+/** Recognize plain-text numbered spec section headings (e.g. RFC `12.  Streams` or `12.5.  Frames`)
+ *  while strictly rejecting Markdown numbered lists and Table-of-Contents dot-leader lines. */
+export function matchNumberedSpecHeading(lines: string[], idx: number): { level: number; text: string } | null {
+  const line = lines[idx];
+  if (!line || line[0] === " " || line[0] === "\t") return null;
+  const trimmed = line.trimEnd();
+  if (!trimmed || TOC_DOT_LEADER_RE.test(trimmed)) return null;
+  if (idx > 0) {
+    const prev = lines[idx - 1]!;
+    if (prev.trim() !== "" && !prev.includes("\f")) return null;
+  }
+  const next = lines[idx + 1];
+  if (next !== undefined && NUMBERED_ITEM_START_RE.test(next)) return null;
+
+  const multi = NUMBERED_MULTI_HEADING_RE.exec(trimmed);
+  if (multi) {
+    const num = multi[1]!;
+    const title = multi[2]!.trim();
+    if (/[a-z]\.$/.test(title)) return null;
+    return { level: Math.min(6, num.split(".").length), text: `${num}. ${title}`.replace(/\s+/g, " ") };
+  }
+  const top = RFC_TOP_HEADING_RE.exec(trimmed);
+  if (top) {
+    const num = top[1]!;
+    const title = top[2]!.trim();
+    if (/[a-z]\.$/.test(title)) return null;
+    return { level: 1, text: `${num}. ${title}`.replace(/\s+/g, " ") };
+  }
+  const app = RFC_APPENDIX_HEADING_RE.exec(trimmed);
+  if (app) {
+    const num = app[1]!;
+    const title = app[2]!.trim();
+    if (/[a-z]\.$/.test(title)) return null;
+    const dots = (num.match(/\./g) ?? []).length;
+    return { level: Math.min(6, 1 + dots), text: `${num}. ${title}`.replace(/\s+/g, " ") };
+  }
+  return null;
+}
 
 function splitSections(body: string): Section[] {
   const sections: Section[] = [];
@@ -465,6 +509,13 @@ function splitSections(body: string): Section[] {
         }
       }
       index++; // consume underline
+      continue;
+    }
+    const specHeading = matchNumberedSpecHeading(lines, index);
+    if (specHeading) {
+      if (current) sections.push(current);
+      const mdLevel = Math.min(6, Math.max(2, specHeading.level + 1));
+      current = { heading: `${"#".repeat(mdLevel)} ${specHeading.text}`, headingLine: index + 1, text: "" };
       continue;
     }
     if (current) current.text += line + "\n";

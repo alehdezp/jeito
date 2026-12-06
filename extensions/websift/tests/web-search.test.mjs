@@ -119,3 +119,63 @@ test("blank/oversized query, inherited freshness keys, malformed country and mis
   assert.equal(calls, 0);
   assert.equal(siblingCalls(), 0);
 }));
+
+test("web_search escalates normative RFC/spec queries and repeated same-topic searches to verbatim primary-source web_fetch while keeping GCF valid", () => isolated(async () => {
+  const { tool } = setup(async (url) => {
+    const q = new URL(url).searchParams.get("query") ?? "";
+    if (q.includes("ZERO_MISS")) {
+      return Response.json({ query: q, results: [], total_results: 0, page: 0 });
+    }
+    if (q.includes("9000")) {
+      return Response.json({
+        query: q,
+        results: [
+          { title: "RFC 9000 HTML", url: "https://datatracker.ietf.org/doc/html/rfc9000", snippet: "QUIC frame table", position: 1 },
+          { title: "Secondary blog", url: "https://blog.example.com/quic", snippet: "summary", position: 2 },
+        ],
+        total_results: 2,
+        page: 0,
+      });
+    }
+    return Response.json({
+      query: q,
+      results: [
+        { title: "Quinn Docs", url: "https://docs.rs/quinn/latest/quinn/", snippet: "QUIC async implementation", position: 1 },
+      ],
+      total_results: 1,
+      page: 0,
+    });
+  });
+
+  // 1. Exact RFC lookup resolves canonical verbatim primary text URL + web_fetch bridge at top of valid GCF.
+  const rfcRes = await tool.execute("rfc-1", { query: "RFC 9000 Table 3 frame types PATH_CHALLENGE" });
+  assert.equal(rfcRes.isError, undefined);
+  const rfcText = rfcRes.content[0].text;
+  assert.match(rfcText, /PRIMARY SOURCE ESCALATION \(exact spec lookup: RFC 9000\)/);
+  assert.match(rfcText, /web_fetch\(\{ urls: "https:\/\/www\.rfc-editor\.org\/rfc\/rfc9000\.txt", query_terms: "Table 3 frame types PATH_CHALLENGE" \}\)/);
+  assert.equal(rfcRes.details.primarySourceEscalation.reason, "spec_lookup");
+  assert.equal(rfcRes.details.primarySourceEscalation.fetchSuggestion.urls, "https://www.rfc-editor.org/rfc/rfc9000.txt");
+  const decodedRfc = decodeGeneric(rfcText);
+  assert.equal(decodedRfc.evidenceStatus, "lead");
+  assert.equal(decodedRfc.records.length, 2);
+
+  // 2. Even a 0-result RFC search still emits the canonical primary-source web_fetch bridge + marks repeated search #2.
+  const missRes = await tool.execute("rfc-2", { query: "RFC 9000 Table 3 ZERO_MISS" });
+  assert.equal(missRes.isError, undefined);
+  assert.match(missRes.content[0].text, /https:\/\/www\.rfc-editor\.org\/rfc\/rfc9000\.txt/);
+  assert.equal(missRes.details.primarySourceEscalation.reason, "spec_and_repeated");
+  assert.equal(missRes.details.primarySourceEscalation.repeatCount, 2);
+  assert.equal(decodeGeneric(missRes.content[0].text).records.length, 0);
+
+  // 3. Ordinary one-shot non-spec query emits zero escalation noise; repeating the same topic escalates on #2.
+  const firstTopic = await tool.execute("topic-1", { query: "quinn async connection migration setup" });
+  assert.equal(firstTopic.details.primarySourceEscalation, undefined);
+  assert.doesNotMatch(firstTopic.content[0].text, /PRIMARY SOURCE ESCALATION/);
+
+  const repeatTopic = await tool.execute("topic-2", { query: "quinn async connection migration callbacks" });
+  assert.equal(repeatTopic.details.primarySourceEscalation.reason, "repeated_topic");
+  assert.equal(repeatTopic.details.primarySourceEscalation.repeatCount, 2);
+  assert.match(repeatTopic.content[0].text, /PRIMARY SOURCE ESCALATION \(repeated search #2 on this topic\)/);
+  assert.match(repeatTopic.content[0].text, /web_fetch\(\{ urls: "https:\/\/docs\.rs\/quinn\/latest\/quinn\/"/);
+  assert.equal(decodeGeneric(repeatTopic.content[0].text).records.length, 1);
+}));

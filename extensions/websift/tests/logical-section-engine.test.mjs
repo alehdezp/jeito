@@ -610,3 +610,91 @@ test("<5K substantial page with conceptual focus (zero lexical overlap) uses con
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test(">5K focused web_fetch preserves intact <=60L RFC ASCII Table 3 and attaches column headers on >60L RFC & Markdown spec tables", async () => {
+  clearSystemOneRescueCache();
+  __setS1ApiKeyForTest("");
+  const pad = (sec) => Array.from({ length: 60 }, (_, i) =>
+    `   Section ${sec} background transport rule ${i + 1} covering flow control and pacing windows.`
+  ).join("\n\n");
+
+  const rfcTable3 = [
+    "   +=============+======================+=======+======+=============+",
+    "   | Type        | Frame Type Name      | Def.  | Pkts | Spec        |",
+    "   +=============+======================+=======+======+=============+",
+    "   | 0x00        | PADDING              | Sec.  | IH01 | NP          |",
+    "   |             |                      | 19.1  |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "   | 0x19        | RETIRE_CONNECTION_ID | Sec.  | __01 |             |",
+    "   |             |                      | 19.16 |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "   | 0x1a        | PATH_CHALLENGE       | Sec.  | __01 | P           |",
+    "   |             |                      | 19.17 |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "   | 0x1b        | PATH_RESPONSE        | Sec.  | ___1 | P           |",
+    "   |             |                      | 19.18 |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "",
+    "                          Table 3: Frame Types",
+  ];
+
+  const mdLargeTable = [
+    "| Flag | Default | Scope | Description |",
+    "| --- | --- | --- | --- |",
+    ...Array.from({ length: 72 }, (_, i) =>
+      `| --opt-${String(i + 1).padStart(2, "0")} | false | runtime | ${i === 67 ? "QUIC_ZERO_RTT_GUARD_MARKER strict 0-RTT validation flag" : `Routine transport option number ${i + 1} configuration description`} |`
+    ),
+  ];
+
+  const rfcBody = [
+    "1.  Introduction",
+    "",
+    pad("1"),
+    "",
+    "12.  Streams and Frames",
+    "",
+    pad("12"),
+    "",
+    "12.5.  Frames and Frame Types",
+    "",
+    ...rfcTable3,
+    "",
+    "20.  CLI Flag Matrix",
+    "",
+    ...mdLargeTable,
+    "",
+    "21.  Security Considerations",
+    "",
+    pad("21"),
+  ].join("\n");
+
+  assert.ok(estimateTokens(rfcBody) > 5_000, `expected >5K spec fixture, got ${estimateTokens(rfcBody)}`);
+  const { tool, ctx, cwd } = setup(rfcBody, "https://www.rfc-editor.org/rfc/rfc9000.txt", "RFC 9000");
+  try {
+    const resTable3 = await tool.execute("rfc-t3", {
+      urls: "https://www.rfc-editor.org/rfc/rfc9000.txt",
+      query_terms: "Table 3 Frame Types PATH_CHALLENGE RETIRE_CONNECTION_ID",
+    }, undefined, undefined, ctx);
+    assert.equal(resTable3.isError, undefined);
+    const t3Out = resTable3.content[0].text;
+    assert.match(t3Out, /### 12\.5\. Frames and Frame Types/);
+    assert.match(t3Out, /\| Type\s+\| Frame Type Name\s+\| Def\.\s+\| Pkts \| Spec/);
+    assert.match(t3Out, /\| 0x19\s+\| RETIRE_CONNECTION_ID \| Sec\.\s+\| __01/);
+    assert.match(t3Out, /\| 0x1a\s+\| PATH_CHALLENGE\s+\| Sec\.\s+\| __01/);
+    assert.match(t3Out, /Table 3: Frame Types/);
+
+    // Late row #68 inside >60-line Markdown table must arrive with column headers attached!
+    const resLargeMd = await tool.execute("rfc-md-large", {
+      urls: "https://www.rfc-editor.org/rfc/rfc9000.txt",
+      query_terms: "QUIC_ZERO_RTT_GUARD_MARKER",
+    }, undefined, undefined, ctx);
+    assert.equal(resLargeMd.isError, undefined);
+    const mdOut = resLargeMd.content[0].text;
+    assert.match(mdOut, /\[Table header from L\d+-\d+\]/);
+    assert.match(mdOut, /\| Flag \| Default \| Scope \| Description \|/);
+    assert.match(mdOut, /QUIC_ZERO_RTT_GUARD_MARKER/);
+  } finally {
+    __setS1ApiKeyForTest(undefined);
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

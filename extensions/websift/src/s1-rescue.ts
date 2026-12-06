@@ -995,11 +995,22 @@ function finalizeResult(args: {
         "",
       ]
     : [];
-  const blocks = orderedForRender.map(({ unit, score }) => {
+  const blocks = orderedForRender.map(({ unit, score }, idx) => {
     const absStart = unitLineStart(unit) + safeOffset;
     const absEnd = unitLineEnd(unit) + safeOffset;
     const heading = unit.heading || "(root)";
-    return `### ${heading} (score ${score.toFixed(2)} · read lines ${absStart}-${absEnd})\n${unit.text}`;
+    const prev = idx > 0 ? orderedForRender[idx - 1]?.unit : undefined;
+    const sameContiguousTable = Boolean(
+      unit.tableOriginLine !== undefined
+      && prev?.tableOriginLine === unit.tableOriginLine
+      && unitLineEnd(prev) + 8 >= unitLineStart(unit),
+    );
+    const tableHeaderPrefix = unit.tableHeader && !sameContiguousTable
+      ? (unit.tableHeaderStartLine !== undefined && unit.tableHeaderEndLine !== undefined
+          ? `[Table header from L${unit.tableHeaderStartLine + safeOffset}-${unit.tableHeaderEndLine + safeOffset}]\n${unit.tableHeader}\n`
+          : `${unit.tableHeader}\n`)
+      : "";
+    return `### ${heading} (score ${score.toFixed(2)} · read lines ${absStart}-${absEnd})\n${tableHeaderPrefix}${unit.text}`;
   });
   const omittedFooter = useAdaptive ? formatOmittedSectionsFooter(omittedUnits, safeOffset, { cachePath }) : "";
   const lines = [

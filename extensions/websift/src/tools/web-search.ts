@@ -14,6 +14,7 @@ import { runWithFallback } from "../routing.ts";
 import type { Adapter, Attempt, SearchIntent, SearchResultList, ToolDetails } from "../types.ts";
 import { SEARCH_OUTPUT_SCHEMA, structuredSearchError, structuredSearchSuccess } from "../structured-output.ts";
 import { normalizeWebSearchArgs } from "../core/intent-normalizer.ts";
+import { createTopicHistory, evaluatePrimarySourceEscalation } from "../primary-source.ts";
 
 const FRESHNESS_VALUES = ["hour", "day", "week", "month", "year", "all"] as const;
 /** TinyFish accepts a relative freshness window in minutes, not Google tbs syntax. */
@@ -108,6 +109,7 @@ function resolveRegistry(registryOrAdapters: AdapterRegistry | WebSearchAdapters
 /** Register the unified public web_search tool across web (TinyFish), semantic (Exa), x (xAI), and tavily lanes. */
 export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterRegistry | WebSearchAdapters): void {
   const registry = resolveRegistry(registryOrAdapters);
+  const topicHistory = createTopicHistory();
   pi.registerTool({
     name: "web_search",
     label: "websift Search",
@@ -118,7 +120,7 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
     renderCall: renderWebSearchCall as any,
     renderResult: renderWebSearchResult as any,
     promptSnippet: "Discover web, semantic (Exa), X, or Tavily leads via web_search({query, lane?}) or parallel web_search({queries:[...], lane?}). Prefer context7 for unresolved library APIs and web_lookup for Pi extensions or agent skills.",
-    promptGuidelines: ["For unresolved third-party library APIs, prefer context7 with the project's version; if inactive, request it through the available tools control before broad searching. For a new Pi extension or agent-skill capability, check web_lookup for existing ecosystem candidates before designing a custom solution. Choose the lane that matches the evidence gap: web (default, freshness:'all'), semantic (Exa category/domain/neural), x (first-hand X posts with handles/dates), or tavily (regional/alternative general index). Inspect the applied filters and result quality, then read decisive sources with web_fetch. Zero results do not prove absence: diagnose vocabulary, source constraints, and time bounds before the next call."],
+    promptGuidelines: ["For unresolved third-party library APIs, prefer context7 with the project's version; if inactive, request it through the available tools control before broad searching. For a new Pi extension or agent-skill capability, check web_lookup for existing ecosystem candidates before designing a custom solution. Choose the lane that matches the evidence gap: web (default, freshness:'all'), semantic (Exa category/domain/neural), x (first-hand X posts with handles/dates), or tavily (regional/alternative general index). For exact specification tables, RFCs, wire/error codes, or CLI/API flags, never rely on search snippets—fetch the verbatim primary source directly with web_fetch({urls, query_terms}). Inspect the applied filters and result quality, then read decisive sources with web_fetch. Zero results do not prove absence: diagnose vocabulary, source constraints, and time bounds before the next call."],
     prepareArguments(args: unknown) { return normalizeWebSearchArgs(args) as Params; },
     async execute(_toolCallId: string, rawParams: Params, signal: AbortSignal | undefined): Promise<{ content: [{ type: "text"; text: string }]; details: ToolDetails; structuredContent: unknown; isError?: boolean }> {
       const config = loadConfig();
@@ -260,16 +262,31 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
           (details as any).queries = batchQueries;
           if (lane === "web") details.freshness = freshness;
           details.resultCount = mergedList.length;
+          const escalation = evaluatePrimarySourceEscalation({
+            queries: batchQueries,
+            results: mergedList,
+            history: topicHistory,
+          });
+          if (escalation) details.primarySourceEscalation = escalation;
           const batchHeader = `Parallel web_search (${batchQueries.length} queries · ${mergedList.length} unique results${duplicateCount > 0 ? `, ${duplicateCount} duplicate(s) removed` : ""}): ${batchQueries.map(q => JSON.stringify(q)).join(" | ")}`;
           if (!mergedList.length) {
             const text = encodeGcfRecords([], {
               maxChars: config.limits.inlineChars,
-              comments: [batchHeader, "Search completed: 0 results across all queries."],
+              comments: [
+                ...(escalation ? escalation.comments : []),
+                batchHeader,
+                "Search completed: 0 results across all queries.",
+              ],
               metadata: { provider, queries: batchQueries, evidenceStatus: "lead", ...(lane === "web" ? { freshness } : { lane }) },
             });
             return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess([]) };
           }
-          const bodyText = formatSearch(mergedList, config.limits.inlineChars, lane === "web" ? freshness : undefined);
+          const bodyText = formatSearch(
+            mergedList,
+            config.limits.inlineChars,
+            lane === "web" ? freshness : undefined,
+            escalation ? { extraComments: escalation.comments } : undefined,
+          );
           const text = `${batchHeader}\n\n${bodyText}`;
           return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess(mergedList) };
         }
@@ -304,12 +321,20 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
           if (tavilyEnv.usageCredits !== undefined) details.reportedUsageCredits = tavilyEnv.usageCredits;
         }
 
+        const escalation = evaluatePrimarySourceEscalation({
+          queries: [query],
+          results: list,
+          history: topicHistory,
+        });
+        if (escalation) details.primarySourceEscalation = escalation;
+
         if (!list.length) {
           const action = lane === "x"
             ? "Widen the event window or handle scope once; never repeat unchanged and never infer post existence from this zero."
             : "Check whether vocabulary, source constraints, or the applied time filter hid relevant sources. Change the dimension most likely responsible, or read a known primary URL. Zero results do not establish absence.";
           details.recovery = { retryable: true, action };
           const comments = [
+            ...(escalation ? escalation.comments : []),
             lane === "x" ? "Search completed: 0 cited X posts." : "Search completed: 0 results.",
             ...(lane === "x" && xsearchEnv?.synthesis ? [`Provider synthesis: ${xsearchEnv.synthesis.slice(0, 800)}${xsearchEnv.synthesis.length > 800 ? "…" : ""}`] : []),
             `Next: ${action}`,
@@ -326,7 +351,12 @@ export function registerWebSearch(pi: ExtensionAPI, registryOrAdapters: AdapterR
           return { content: [{ type: "text", text }], details, structuredContent: structuredSearchSuccess([]) };
         }
 
-        let text = formatSearch(list, config.limits.inlineChars, lane === "web" ? freshness : undefined);
+        let text = formatSearch(
+          list,
+          config.limits.inlineChars,
+          lane === "web" ? freshness : undefined,
+          escalation ? { extraComments: escalation.comments } : undefined,
+        );
         if (exaEnv?.adjudication && (exaEnv.adjudication.rejected.length > 0 || exaEnv.adjudication.unverifiableCount > 0)) {
           const verdict = exaEnv.adjudication;
           const rejected = verdict.rejected.map((entry) => `${entry.reason} (${entry.count})`).join("; ");

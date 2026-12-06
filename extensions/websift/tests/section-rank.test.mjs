@@ -4,7 +4,7 @@
 // Ranker: heading weighting, relevance floor, not-found contract.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { headingNav, queryDocuments, querySections, rankSnippets, splitRankedUnits, SUB_CHARS, WEAK_SCORE_FLOOR } from "../src/section-rank.ts";
+import { headingNav, MAX_ATOMIC_TABLE_LINES, queryDocuments, querySections, rankSnippets, snippetBlockText, splitRankedUnits, SUB_CHARS, WEAK_SCORE_FLOOR } from "../src/section-rank.ts";
 
 test("heading-looking lines inside code fences do not split sections", () => {
   const body = "# Title\n\n## Real heading\n\n```sh\n# not a heading\nnpm install -g tool\n```\n\nafter the fence\n";
@@ -272,4 +272,108 @@ test("tilde code fences and root-level fences before the first heading are prese
   assert.equal(units[0].heading, "");
   assert.equal(units[0].startLine, 1);
   assert.match(units[0].text, /curl https:\/\/api\.example\.com/);
+});
+
+test("RFC ASCII tables (<=60L atomic & >60L row-split with mid-table page break) and numbered RFC headings stay intact with headers", () => {
+  assert.equal(MAX_ATOMIC_TABLE_LINES, 60);
+  const rfcTable3 = [
+    "   +=============+======================+=======+======+=============+",
+    "   | Type        | Frame Type Name      | Def.  | Pkts | Spec        |",
+    "   +=============+======================+=======+======+=============+",
+    "   | 0x00        | PADDING              | Sec.  | IH01 | NP          |",
+    "   |             |                      | 19.1  |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "   | 0x19        | RETIRE_CONNECTION_ID | Sec.  | __01 |             |",
+    "   |             |                      | 19.16 |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "   | 0x1a        | PATH_CHALLENGE       | Sec.  | __01 | P           |",
+    "   |             |                      | 19.17 |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "   | 0x1b        | PATH_RESPONSE        | Sec.  | ___1 | P           |",
+    "   |             |                      | 19.18 |      |             |",
+    "   +-------------+----------------------+-------+------+-------------+",
+    "",
+    "                          Table 3: Frame Types",
+  ];
+  const hugeTable = [
+    "   +========+==========================+=============+",
+    "   | Code   | Transport Error Name     | Description |",
+    "   +========+==========================+=============+",
+  ];
+  for (let i = 0; i < 30; i++) {
+    if (i === 15) {
+      hugeTable.push(
+        "",
+        "Iyengar & Thomson            Standards Track                  [Page 142]",
+        "\f",
+        "RFC 9000                          QUIC                          May 2021",
+        "",
+        "   +--------+--------------------------+-------------+",
+      );
+    }
+    const name = i === 27 ? "CRYPTO_BUFFER_EXCEEDED" : `TRANSPORT_ERR_${i}`;
+    hugeTable.push(
+      `   | 0x${i.toString(16).padStart(2, "0")}   | ${name.padEnd(24)} | Error #${String(i).padEnd(4)} |`,
+      `   |        |                          | detail row  |`,
+      "   +--------+--------------------------+-------------+",
+    );
+  }
+  hugeTable.push("", "                    Table 7: Transport Error Codes");
+
+  const body = [
+    "Table of Contents",
+    "",
+    "   12.  Streams and Frames . . . . . . . . . . . . . . . . 44",
+    "   12.5.  Frames and Frame Types . . . . . . . . . . . . . 48",
+    "",
+    "12.  Streams and Frames",
+    "",
+    "   Introductory transport text.",
+    "",
+    "12.5.  Frames and Frame Types",
+    "",
+    "   Frame packet applicability summary. ".repeat(40).trim(),
+    "",
+    ...rfcTable3,
+    "",
+    "20.1.  Transport Error Codes",
+    "",
+    ...hugeTable,
+  ].join("\n");
+
+  // TOC dot-leader lines must NOT become headings; real RFC numbered sections MUST.
+  const nav = headingNav(body);
+  assert.deepEqual(
+    nav.map((h) => h.text),
+    ["12. Streams and Frames", "12.5. Frames and Frame Types", "20.1. Transport Error Codes"],
+  );
+
+  // Exact 1-based line-range invariant still holds on every unit (including split >60L table chunks).
+  const bodyLines = body.split("\n");
+  const units = splitRankedUnits(body);
+  for (const u of units) {
+    assert.equal(u.text, bodyLines.slice(u.startLine - 1, u.endLine).join("\n").trim());
+  }
+
+  // Medium <=60L RFC Table 3 stays 100% atomic in 1 unit AND rankSnippets returns the WHOLE table (header + all rows + caption).
+  const t3Units = units.filter((u) => u.text.includes("PATH_CHALLENGE") || u.text.includes("PADDING"));
+  assert.equal(t3Units.length, 1);
+  const t3Snip = rankSnippets(body, "PATH_CHALLENGE", 2).snippets[0];
+  const t3Text = snippetBlockText(t3Snip, 0);
+  assert.match(t3Text, /\| Type\s+\| Frame Type Name/);
+  assert.match(t3Text, /0x00\s+\| PADDING/);
+  assert.match(t3Text, /0x1a\s+\| PATH_CHALLENGE\s+\| Sec\.\s+\| __01/);
+  assert.match(t3Text, /0x1b\s+\| PATH_RESPONSE\s+\| Sec\.\s+\| ___1/);
+  assert.match(t3Text, /Table 3: Frame Types/);
+
+  // Oversized >60L RFC Table 7 splits at row boundaries with tableHeader attached on continuation chunk,
+  // and rankSnippets preserves header rows + "..." gap + matched wrapped row.
+  const errUnit = units.find((u) => u.text.includes("CRYPTO_BUFFER_EXCEEDED"));
+  assert.ok(errUnit?.tableHeader, "continuation chunk of >60L table must carry tableHeader");
+  assert.match(errUnit.tableHeader, /\| Code\s+\| Transport Error Name/);
+  const errSnip = rankSnippets(body, "CRYPTO_BUFFER_EXCEEDED", 2).snippets[0];
+  const errText = snippetBlockText(errSnip, 0);
+  assert.match(errText, /\| Code\s+\| Transport Error Name/);
+  assert.match(errText, /\n  \.\.\.\n/);
+  assert.match(errText, /CRYPTO_BUFFER_EXCEEDED/);
 });

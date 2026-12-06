@@ -296,6 +296,17 @@ function isSubstantialMultiSection(entry: CacheEntry): boolean {
   return splitRankedUnits(entry.body).length >= SELECTIVE_MIN_SECTIONS;
 }
 
+function restoreTableLeadingIndent(text: string): string {
+  const nl = text.indexOf("\n");
+  if (nl < 0) return text;
+  const first = text.slice(0, nl);
+  if (!first.startsWith("+") && !first.startsWith("|")) return text;
+  const secondEnd = text.indexOf("\n", nl + 1);
+  const second = text.slice(nl + 1, secondEnd < 0 ? undefined : secondEnd);
+  const indent = /^([ \t]+)[+|]/.exec(second)?.[1];
+  return indent ? `${indent}${text}` : text;
+}
+
 /** Unified query-selective verbatim renderer for both >5K and substantial <5K pages:
  *  compact Relevance Index + full verbatim matching sections (document order within budget)
  *  + lossless Omitted sections footer with exact 1-based cache line ranges. */
@@ -323,10 +334,21 @@ function renderVerbatimSelection(
       return `${idx + 1}. ## ${s.heading || "(root)"} (score ${s.score.toFixed(2)} · L${absStart}-${absEnd} · ${entry.path}:${absStart}..${absEnd})`;
     }),
   ];
-  const verbatimBlocks = ordered.map((s) => {
+  const verbatimBlocks = ordered.map((s, idx) => {
     const absStart = s.startLine + offset;
     const absEnd = s.endLine + offset;
-    return `### ${s.heading || "(root)"} (score ${s.score.toFixed(2)} · read lines ${absStart}-${absEnd}) · ${entry.path}:${absStart}..${absEnd}\n${s.text}`;
+    const prev = idx > 0 ? ordered[idx - 1] : undefined;
+    const sameContiguousTable = Boolean(
+      s.tableOriginLine !== undefined
+      && prev?.tableOriginLine === s.tableOriginLine
+      && prev.endLine + 8 >= s.startLine,
+    );
+    const tableHeaderPrefix = s.tableHeader && !sameContiguousTable
+      ? (s.tableHeaderStartLine !== undefined && s.tableHeaderEndLine !== undefined
+          ? `[Table header from L${s.tableHeaderStartLine + offset}-${s.tableHeaderEndLine + offset}]\n${s.tableHeader}\n`
+          : `${s.tableHeader}\n`)
+      : "";
+    return `### ${s.heading || "(root)"} (score ${s.score.toFixed(2)} · read lines ${absStart}-${absEnd}) · ${entry.path}:${absStart}..${absEnd}\n${tableHeaderPrefix}${restoreTableLeadingIndent(s.text)}`;
   });
   const omittedFooter = formatOmittedSectionsFooter(selection.omitted, offset, { cachePath: entry.path });
   return [

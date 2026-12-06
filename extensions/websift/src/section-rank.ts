@@ -11,9 +11,10 @@
 // - Robertson BM25F normalizes each field by its own conditional non-empty average length
 //   before combining pseudo-term-frequencies under shared K1 saturation, keeping
 //   WEAK_SCORE_FLOOR = 2.0 calibrated across doc, forum, and code-heavy pages.
-import { estimateTokens } from "./fetch-cache.ts";
+import { estimateTokens, matchNumberedSpecHeading } from "./fetch-cache.ts";
 
 export const SUB_CHARS = 2_400; // max raw chars per ranked unit (atomic tables & code fences stay intact)
+export const MAX_ATOMIC_TABLE_LINES = 60; // keep <=60-line Markdown/ASCII tables intact in one unit
 export const TOP_N = 3; // default ranked sections; callers may pass 1-5
 export const TOP_N_MAX = 5;
 /** Single-URL rescue threshold (ADR-002.003/002.005): a page over 5K with query_terms
@@ -52,6 +53,11 @@ export interface SplitUnit {
   endLine: number; // 1-based, inclusive
   text: string; // raw trimmed body bytes
   chrome: ChromeKind; // deterministic boilerplate classification; never alters cached file bytes
+  tableHeader?: string; // attached header rows+border when a >60-line table is split across chunks
+  tableHeaderStartLine?: number; // 1-based body-relative start line of tableHeader
+  tableHeaderEndLine?: number; // 1-based body-relative end line of tableHeader
+  tableOriginLine?: number; // 1-based body-relative start line of enclosing split table
+  tableCaption?: string; // optional "Table N: ..." caption attached to a table unit
 }
 
 export interface RankedSection extends SplitUnit {
@@ -112,6 +118,11 @@ interface Unit {
   lineInCode: boolean[];
   chrome: ChromeKind;
   documentId?: string;
+  tableHeader?: string;
+  tableHeaderStartLine?: number;
+  tableHeaderEndLine?: number;
+  tableOriginLine?: number;
+  tableCaption?: string;
 }
 
 interface FenceState {
@@ -140,6 +151,7 @@ function isSetextCandidateLine(line: string): boolean {
   if (/^\s*(?:[-*+]\s+|\d+\.\s+)/.test(line)) return false;
   if (/^\s*>/.test(line)) return false;
   if (/^\s*\|/.test(line)) return false;
+  if (isAsciiTableBorderLine(line)) return false;
   if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) return false;
   return true;
 }
@@ -149,6 +161,57 @@ function matchSetextUnderline(line: string | undefined): 1 | 2 | null {
   const m = line.match(/^\s{0,3}(=+|-+)\s*$/);
   if (!m) return null;
   return m[1]![0] === "=" ? 1 : 2;
+}
+
+const TABLE_CAPTION_RE = /^\s*Table\s+\d+[A-Za-z0-9.-]*\s*[:.—–-]\s*\S/i;
+const RFC_PAGE_FOOTER_RE = /\[Page\s+\d+\]\s*$/;
+const RFC_PAGE_HEADER_RE = /^(?:RFC\s+\d+|Internet-Draft)\b/i;
+
+function isAsciiTableBorderLine(line: string): boolean {
+  return /^\s*\+(?:[-=]{2,}\+)+\s*$/.test(line);
+}
+
+function isAsciiTableHeaderBorderLine(line: string): boolean {
+  return /^\s*\+(?:={2,}\+)+\s*$/.test(line);
+}
+
+function isRfcPageBreakLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (line.includes("\f")) return true;
+  if (RFC_PAGE_FOOTER_RE.test(trimmed)) return true;
+  if (RFC_PAGE_HEADER_RE.test(trimmed)) return true;
+  return false;
+}
+
+function hasRfcPageMarker(line: string): boolean {
+  const trimmed = line.trim();
+  return line.includes("\f") || RFC_PAGE_FOOTER_RE.test(trimmed) || RFC_PAGE_HEADER_RE.test(trimmed);
+}
+
+function findAsciiTableResume(lines: string[], lineInCode: boolean[], idx: number): number {
+  let sawMarker = false;
+  const limit = Math.min(lines.length, idx + 10);
+  for (let j = idx; j < limit; j++) {
+    if (lineInCode[j]) return -1;
+    const candidate = lines[j]!;
+    if (isAsciiTableBorderLine(candidate) || isPipeFramedRow(candidate)) {
+      return sawMarker ? j : -1;
+    }
+    if (!isRfcPageBreakLine(candidate)) return -1;
+    if (hasRfcPageMarker(candidate)) sawMarker = true;
+  }
+  return -1;
+}
+
+function isAsciiTableStart(lines: string[], lineInCode: boolean[], idx: number): boolean {
+  if (lineInCode[idx]) return false;
+  const line = lines[idx] ?? "";
+  const next = lines[idx + 1];
+  if (next === undefined || lineInCode[idx + 1]) return false;
+  if (isAsciiTableBorderLine(line) && isPipeFramedRow(next)) return true;
+  if (isPipeFramedRow(line) && isAsciiTableBorderLine(next)) return true;
+  return false;
 }
 
 function isTableSeparatorLine(line: string): boolean {
@@ -162,6 +225,7 @@ function isPipeFramedRow(line: string): boolean {
 
 function isTableStart(lines: string[], lineInCode: boolean[], idx: number): boolean {
   if (lineInCode[idx]) return false;
+  if (isAsciiTableStart(lines, lineInCode, idx)) return true;
   const line = lines[idx] ?? "";
   const next = lines[idx + 1];
   if (next !== undefined && !lineInCode[idx + 1] && line.includes("|") && isTableSeparatorLine(next)) {
@@ -333,6 +397,82 @@ interface AtomicBlock {
   startIdx: number;
   endIdx: number;
   boldSubLead?: boolean;
+  tableGridEndIdx?: number;
+  tableCaption?: string;
+}
+
+interface TableStructure {
+  kind: "ascii" | "markdown" | "pipe";
+  headerStartIdx: number;
+  headerEndIdx: number;
+  rows: Array<{ startIdx: number; endIdx: number }>;
+}
+
+function extractTableStructure(lines: string[], startIdx: number, gridEndIdx: number): TableStructure {
+  const first = lines[startIdx] ?? "";
+  const second = lines[startIdx + 1] ?? "";
+  if (isAsciiTableBorderLine(first) || isAsciiTableBorderLine(second)) {
+    let sawPipe = false;
+    let headerEndIdx = -1;
+    const headerLimit = Math.min(gridEndIdx, startIdx + 10);
+    for (let k = startIdx; k <= headerLimit; k++) {
+      const l = lines[k]!;
+      if (isPipeFramedRow(l)) sawPipe = true;
+      else if (sawPipe && isAsciiTableHeaderBorderLine(l)) { headerEndIdx = k; break; }
+    }
+    if (headerEndIdx < 0) {
+      sawPipe = false;
+      const dashLimit = Math.min(gridEndIdx, startIdx + 6);
+      for (let k = startIdx; k <= dashLimit; k++) {
+        const l = lines[k]!;
+        if (isPipeFramedRow(l)) sawPipe = true;
+        else if (sawPipe && isAsciiTableBorderLine(l)) {
+          for (let m = k + 1; m <= gridEndIdx; m++) {
+            if (isPipeFramedRow(lines[m]!)) { headerEndIdx = k; break; }
+          }
+          break;
+        }
+      }
+    }
+    if (headerEndIdx < 0) headerEndIdx = Math.min(gridEndIdx, startIdx);
+
+    const rows: Array<{ startIdx: number; endIdx: number }> = [];
+    let cursor = headerEndIdx + 1;
+    while (cursor <= gridEndIdx) {
+      while (cursor <= gridEndIdx && !isAsciiTableBorderLine(lines[cursor]!) && !isPipeFramedRow(lines[cursor]!)) {
+        cursor++;
+      }
+      if (cursor > gridEndIdx) break;
+      const rStart = cursor;
+      let sawRowPipe = false;
+      while (cursor <= gridEndIdx) {
+        const l = lines[cursor]!;
+        if (isPipeFramedRow(l)) {
+          sawRowPipe = true;
+          cursor++;
+          continue;
+        }
+        if (isAsciiTableBorderLine(l)) {
+          cursor++;
+          if (sawRowPipe) break;
+          continue;
+        }
+        cursor++;
+      }
+      rows.push({ startIdx: rStart, endIdx: cursor - 1 });
+    }
+    return { kind: "ascii", headerStartIdx: startIdx, headerEndIdx, rows };
+  }
+
+  if (startIdx + 1 <= gridEndIdx && isTableSeparatorLine(second)) {
+    const rows: Array<{ startIdx: number; endIdx: number }> = [];
+    for (let r = startIdx + 2; r <= gridEndIdx; r++) rows.push({ startIdx: r, endIdx: r });
+    return { kind: "markdown", headerStartIdx: startIdx, headerEndIdx: startIdx + 1, rows };
+  }
+
+  const rows: Array<{ startIdx: number; endIdx: number }> = [];
+  for (let r = startIdx + 1; r <= gridEndIdx; r++) rows.push({ startIdx: r, endIdx: r });
+  return { kind: "pipe", headerStartIdx: startIdx, headerEndIdx: startIdx, rows };
 }
 
 const BOLD_SUBLEAD_RE = /^\s*\*\*[^*\n]{2,100}\*\*(?:\s*[:—–-]\s*|\s*$)/;
@@ -357,12 +497,40 @@ function splitAtomicBlocks(lines: string[], lineInCode: boolean[]): AtomicBlock[
     }
     if (isTableStart(lines, lineInCode, i)) {
       const start = i;
-      const hasSep = i + 1 < lines.length && !lineInCode[i + 1] && isTableSeparatorLine(lines[i + 1]!);
-      i += hasSep ? 2 : 1;
-      while (i < lines.length && !lineInCode[i] && lines[i]!.trim() !== "" && (lines[i]!.includes("|") || isPipeFramedRow(lines[i]!))) {
+      const asciiMode = isAsciiTableStart(lines, lineInCode, i);
+      if (asciiMode) {
         i++;
+        while (i < lines.length && !lineInCode[i]) {
+          const cur = lines[i]!;
+          if (isAsciiTableBorderLine(cur) || isPipeFramedRow(cur)) {
+            i++;
+            continue;
+          }
+          const resume = findAsciiTableResume(lines, lineInCode, i);
+          if (resume > i) {
+            i = resume;
+            continue;
+          }
+          break;
+        }
+      } else {
+        const hasSep = i + 1 < lines.length && !lineInCode[i + 1] && isTableSeparatorLine(lines[i + 1]!);
+        i += hasSep ? 2 : 1;
+        while (i < lines.length && !lineInCode[i] && lines[i]!.trim() !== "" && (lines[i]!.includes("|") || isPipeFramedRow(lines[i]!))) {
+          i++;
+        }
       }
-      blocks.push({ kind: "table", startIdx: start, endIdx: i - 1 });
+      const gridEndIdx = i - 1;
+      let endIdx = gridEndIdx;
+      let tableCaption: string | undefined;
+      let cap = i;
+      while (cap < lines.length && cap <= i + 2 && !lineInCode[cap] && lines[cap]!.trim() === "") cap++;
+      if (cap < lines.length && !lineInCode[cap] && TABLE_CAPTION_RE.test(lines[cap]!)) {
+        tableCaption = lines[cap]!.trim();
+        endIdx = cap;
+        i = cap + 1;
+      }
+      blocks.push({ kind: "table", startIdx: start, endIdx, tableGridEndIdx: gridEndIdx, ...(tableCaption ? { tableCaption } : {}) });
       continue;
     }
     if (HR_RE.test(lines[i]!)) {
@@ -469,6 +637,16 @@ function splitUnits(body: string): Unit[] {
       i++; // consume setext underline
       continue;
     }
+    const specHeading = matchNumberedSpecHeading(lines, i);
+    if (specHeading) {
+      push();
+      sawHeading = true;
+      while (headingStack.length > 0 && headingStack[headingStack.length - 1]!.level >= specHeading.level) headingStack.pop();
+      const hierarchy = headingStack.map((h) => h.text);
+      headingStack.push({ level: specHeading.level, text: specHeading.text });
+      current = { heading: specHeading.text, headingLine: i + 1, hierarchy, startLine: i + 2, endLine: i + 2, lines: [], lineInCode: [], chrome: null };
+      continue;
+    }
     if (!current) current = { heading: "", headingLine: i + 1, hierarchy: [], startLine: i + 1, endLine: i + 1, lines: [], lineInCode: [], chrome: null };
     current.lines.push(line);
     current.lineInCode.push(false);
@@ -481,10 +659,22 @@ function splitUnits(body: string): Unit[] {
   for (const unit of units) {
     if (unit.lines.join("\n").length <= SUB_CHARS) { out.push(unit); continue; }
     const blocks = splitAtomicBlocks(unit.lines, unit.lineInCode);
-    const chunks: Array<{ startLine: number; endLine: number; lines: string[]; lineInCode: boolean[] }> = [];
+    type SubChunk = {
+      startLine: number;
+      endLine: number;
+      lines: string[];
+      lineInCode: boolean[];
+      tableHeader?: string;
+      tableHeaderStartLine?: number;
+      tableHeaderEndLine?: number;
+      tableOriginLine?: number;
+      tableCaption?: string;
+    };
+    const chunks: SubChunk[] = [];
     let chunkFirst = -1;
     let chunkLast = -1;
     let chunkChars = 0;
+    let chunkCaption: string | undefined;
     const flush = () => {
       if (chunkFirst >= 0 && chunkLast >= chunkFirst) {
         chunks.push({
@@ -492,11 +682,13 @@ function splitUnits(body: string): Unit[] {
           endLine: unit.startLine + chunkLast,
           lines: unit.lines.slice(chunkFirst, chunkLast + 1),
           lineInCode: unit.lineInCode.slice(chunkFirst, chunkLast + 1),
+          ...(chunkCaption ? { tableCaption: chunkCaption } : {}),
         });
       }
       chunkFirst = -1;
       chunkLast = -1;
       chunkChars = 0;
+      chunkCaption = undefined;
     };
 
     for (const block of blocks) {
@@ -515,7 +707,7 @@ function splitUnits(body: string): Unit[] {
       }
 
       // Code fences and Markdown tables are strictly atomic — never slice mid-fence or mid-table.
-      if (block.kind === "code" || block.kind === "table") {
+      if (block.kind === "code") {
         if (chunkFirst >= 0 && (chunkChars + gapChars + blockChars > SUB_CHARS || chunkChars > SUB_CHARS * 0.55)) {
           flush();
         }
@@ -528,6 +720,86 @@ function splitUnits(body: string): Unit[] {
           chunkLast = block.endIdx;
           chunkChars += gapChars + blockChars;
         }
+        continue;
+      }
+      if (block.kind === "table") {
+        const gridEndIdx = block.tableGridEndIdx ?? block.endIdx;
+        const tableLinesCount = gridEndIdx - block.startIdx + 1;
+        if (tableLinesCount <= MAX_ATOMIC_TABLE_LINES || blockChars <= SUB_CHARS) {
+          if (chunkFirst >= 0 && (chunkChars + gapChars + blockChars > SUB_CHARS || chunkChars > SUB_CHARS * 0.55)) {
+            flush();
+          }
+          if (chunkFirst < 0) {
+            chunkFirst = block.startIdx;
+            chunkLast = block.endIdx;
+            chunkChars = blockChars;
+            chunkCaption = block.tableCaption;
+            if (blockChars > SUB_CHARS) flush();
+          } else {
+            chunkLast = block.endIdx;
+            chunkChars += gapChars + blockChars;
+            if (block.tableCaption && !chunkCaption) chunkCaption = block.tableCaption;
+          }
+          continue;
+        }
+        flush();
+        const structure = extractTableStructure(unit.lines, block.startIdx, gridEndIdx);
+        const headerText = unit.lines.slice(structure.headerStartIdx, structure.headerEndIdx + 1).join("\n");
+        const headerStartLine = unit.startLine + structure.headerStartIdx;
+        const headerEndLine = unit.startLine + structure.headerEndIdx;
+        const originLine = unit.startLine + block.startIdx;
+        if (structure.rows.length <= 1) {
+          chunks.push({
+            startLine: unit.startLine + block.startIdx,
+            endLine: unit.startLine + block.endIdx,
+            lines: unit.lines.slice(block.startIdx, block.endIdx + 1),
+            lineInCode: unit.lineInCode.slice(block.startIdx, block.endIdx + 1),
+            tableOriginLine: originLine,
+            ...(block.tableCaption ? { tableCaption: block.tableCaption } : {}),
+          });
+          continue;
+        }
+        let sliceFirst = block.startIdx;
+        let sliceLast = structure.headerEndIdx;
+        let sliceChars = rangeChars(unit.lines, sliceFirst, sliceLast);
+        let isFirstSlice = true;
+        const emitTableSlice = (isFinal: boolean) => {
+          const finalEnd = isFinal ? block.endIdx : sliceLast;
+          chunks.push({
+            startLine: unit.startLine + sliceFirst,
+            endLine: unit.startLine + finalEnd,
+            lines: unit.lines.slice(sliceFirst, finalEnd + 1),
+            lineInCode: unit.lineInCode.slice(sliceFirst, finalEnd + 1),
+            tableOriginLine: originLine,
+            ...(!isFirstSlice ? {
+              tableHeader: headerText,
+              tableHeaderStartLine: headerStartLine,
+              tableHeaderEndLine: headerEndLine,
+            } : {}),
+            ...(block.tableCaption ? { tableCaption: block.tableCaption } : {}),
+          });
+          isFirstSlice = false;
+        };
+        let hasRowInSlice = false;
+        for (const row of structure.rows) {
+          const rowChars = rangeChars(unit.lines, row.startIdx, row.endIdx);
+          const projectedLines = row.endIdx - sliceFirst + 1;
+          const currentLines = sliceLast - sliceFirst + 1;
+          const wouldExceedLines = projectedLines > MAX_ATOMIC_TABLE_LINES;
+          const softFlush = currentLines >= 28 && sliceChars + rowChars > Math.max(SUB_CHARS, 3_600);
+          if (hasRowInSlice && (wouldExceedLines || softFlush)) {
+            emitTableSlice(false);
+            sliceFirst = row.startIdx;
+            sliceLast = row.endIdx;
+            sliceChars = rowChars;
+            hasRowInSlice = true;
+          } else {
+            sliceLast = row.endIdx;
+            sliceChars += rowChars;
+            hasRowInSlice = true;
+          }
+        }
+        if (hasRowInSlice) emitTableSlice(true);
         continue;
       }
 
@@ -607,6 +879,9 @@ function splitUnits(body: string): Unit[] {
         lines: c.lines,
         lineInCode: c.lineInCode,
         chrome: chunkChrome,
+        ...(c.tableHeader ? { tableHeader: c.tableHeader, tableHeaderStartLine: c.tableHeaderStartLine, tableHeaderEndLine: c.tableHeaderEndLine } : {}),
+        ...(c.tableOriginLine !== undefined ? { tableOriginLine: c.tableOriginLine } : {}),
+        ...(c.tableCaption ? { tableCaption: c.tableCaption } : {}),
       });
     });
   }
@@ -616,15 +891,7 @@ function splitUnits(body: string): Unit[] {
 /** Exported 1-based table-safe, fence-safe unit splitter shared by BM25F ranking,
  *  chrome stripping, and System One rescue. */
 export function splitRankedUnits(body: string): SplitUnit[] {
-  return splitUnits(body).map((u) => ({
-    heading: u.heading,
-    ...(u.sectionHeading ? { sectionHeading: u.sectionHeading } : {}),
-    headingLine: u.headingLine,
-    startLine: u.startLine,
-    endLine: u.endLine,
-    text: u.lines.join("\n").trim(),
-    chrome: u.chrome,
-  }));
+  return splitUnits(body).map(toSplitUnit);
 }
 
 /** Heading-only navigation (ATX levels 1..maxDepth and setext ===/---, outside code fences)
@@ -650,6 +917,11 @@ export function headingNav(body: string, maxDepth = 3): NavHeading[] {
     if (setextLevel !== null) {
       if (setextLevel <= maxDepth) nav.push({ level: setextLevel, text: line.trim(), line: i + 1 });
       i++;
+      continue;
+    }
+    const specHeading = matchNumberedSpecHeading(lines, i);
+    if (specHeading && specHeading.level <= maxDepth) {
+      nav.push({ level: specHeading.level, text: specHeading.text, line: i + 1 });
     }
   }
   return nav;
@@ -755,10 +1027,14 @@ function buildFieldTf(tokens: TokenOcc[]): Map<string, number> {
 }
 
 function indexUnit(unit: Unit, useStem: boolean): IndexedUnit {
-  const headingMeta = tokenizeWithMeta(unit.heading, useStem);
+  const headingText = unit.tableCaption && !unit.heading.toLowerCase().includes(unit.tableCaption.toLowerCase())
+    ? [unit.heading, unit.tableCaption].filter(Boolean).join(" ")
+    : unit.heading;
+  const headingMeta = tokenizeWithMeta(headingText, useStem);
   const hierarchyMeta = tokenizeWithMeta(unit.hierarchy.join(" "), useStem);
   const proseLines: string[] = [];
   const codeLines: string[] = [];
+  if (unit.tableHeader) proseLines.push(unit.tableHeader);
   for (let i = 0; i < unit.lines.length; i++) {
     if (unit.lineInCode[i]) codeLines.push(unit.lines[i]!);
     else proseLines.push(unit.lines[i]!);
@@ -981,6 +1257,9 @@ function toSplitUnit(u: Unit): SplitUnit {
     endLine: u.endLine,
     text: u.lines.join("\n").trim(),
     chrome: u.chrome,
+    ...(u.tableHeader ? { tableHeader: u.tableHeader, tableHeaderStartLine: u.tableHeaderStartLine, tableHeaderEndLine: u.tableHeaderEndLine } : {}),
+    ...(u.tableOriginLine !== undefined ? { tableOriginLine: u.tableOriginLine } : {}),
+    ...(u.tableCaption ? { tableCaption: u.tableCaption } : {}),
   };
 }
 
@@ -1164,10 +1443,7 @@ export function rankSnippets(body: string, query: string, topN = TOP_N): Snippet
   const picked = retried.filter((item) => item.score > 0).slice(0, topN);
   const snippets: RankedSnippet[] = picked.map(({ unit, score }) => {
     const matchLine = bestLine(unit, query);
-    const from = Math.max(unit.startLine, matchLine - 3);
-    const to = Math.min(unit.endLine, matchLine + 3);
-    const context: SnippetContextLine[] = [];
-    for (let line = from; line <= to; line++) context.push({ line, text: unit.lines[line - unit.startLine] ?? "" });
+    const context = buildSnippetContext(unit, matchLine);
     return {
       heading: unit.heading || "(root)",
       headingLine: unit.headingLine,
@@ -1181,6 +1457,64 @@ export function rankSnippets(body: string, query: string, topN = TOP_N): Snippet
   return { snippets, topScore, notFound: snippets.length === 0, unitCount: units.length };
 }
 
+function buildSnippetContext(unit: Unit, matchLine: number): SnippetContextLine[] {
+  const matchIdx = Math.max(0, Math.min(unit.lines.length - 1, matchLine - unit.startLine));
+
+  // Continuation chunk of a >60-line split table: attach table header lines + row-aligned match window.
+  if (unit.tableHeader && unit.tableHeaderStartLine !== undefined) {
+    const headerLines = unit.tableHeader.split("\n");
+    const context: SnippetContextLine[] = headerLines.map((text, idx) => ({
+      line: unit.tableHeaderStartLine! + idx,
+      text,
+    }));
+    let winStart = Math.max(0, matchIdx - 4);
+    let winEnd = Math.min(unit.lines.length - 1, matchIdx + 4);
+    while (winStart > 0 && isPipeFramedRow(unit.lines[winStart]!)) winStart--;
+    while (winEnd + 1 < unit.lines.length && isPipeFramedRow(unit.lines[winEnd]!)) winEnd++;
+    for (let idx = winStart; idx <= winEnd; idx++) {
+      context.push({ line: unit.startLine + idx, text: unit.lines[idx] ?? "" });
+    }
+    return context;
+  }
+
+  // Check whether matchLine sits inside a table block within this unit.
+  const blocks = splitAtomicBlocks(unit.lines, unit.lineInCode);
+  const tableBlock = blocks.find((b) => b.kind === "table" && matchIdx >= b.startIdx && matchIdx <= b.endIdx);
+  if (tableBlock) {
+    const gridEndIdx = tableBlock.tableGridEndIdx ?? tableBlock.endIdx;
+    const gridLineCount = gridEndIdx - tableBlock.startIdx + 1;
+    if (gridLineCount <= MAX_ATOMIC_TABLE_LINES) {
+      const context: SnippetContextLine[] = [];
+      for (let idx = tableBlock.startIdx; idx <= tableBlock.endIdx; idx++) {
+        context.push({ line: unit.startLine + idx, text: unit.lines[idx] ?? "" });
+      }
+      return context;
+    }
+    const structure = extractTableStructure(unit.lines, tableBlock.startIdx, gridEndIdx);
+    const context: SnippetContextLine[] = [];
+    for (let idx = structure.headerStartIdx; idx <= structure.headerEndIdx; idx++) {
+      context.push({ line: unit.startLine + idx, text: unit.lines[idx] ?? "" });
+    }
+    const rowIdx = structure.rows.findIndex((r) => matchIdx >= r.startIdx && matchIdx <= r.endIdx);
+    if (rowIdx >= 0) {
+      const fromRow = Math.max(0, rowIdx - 2);
+      const toRow = Math.min(structure.rows.length - 1, rowIdx + 2);
+      const winStart = Math.max(structure.headerEndIdx + 1, structure.rows[fromRow]!.startIdx);
+      const winEnd = structure.rows[toRow]!.endIdx;
+      for (let idx = winStart; idx <= winEnd; idx++) {
+        context.push({ line: unit.startLine + idx, text: unit.lines[idx] ?? "" });
+      }
+      return context;
+    }
+  }
+
+  const from = Math.max(unit.startLine, matchLine - 3);
+  const to = Math.min(unit.endLine, matchLine + 3);
+  const context: SnippetContextLine[] = [];
+  for (let line = from; line <= to; line++) context.push({ line, text: unit.lines[line - unit.startLine] ?? "" });
+  return context;
+}
+
 /** Compact printable snippet: heading, score, exact read range, and numbered context
  *  lines with ">" on the match line. offset = bodyStartLine - 1 for cached bodies. */
 export function snippetBlockText(snippet: RankedSnippet, offset: number, cachePath?: string): string {
@@ -1188,10 +1522,14 @@ export function snippetBlockText(snippet: RankedSnippet, offset: number, cachePa
   const absEnd = snippet.endLine + offset;
   const selector = cachePath ? ` · ${cachePath}:${absStart}..${absEnd}` : "";
   const head = `### ${snippet.heading || "(root)"} (score ${snippet.score.toFixed(2)} · read lines ${absStart}-${absEnd})${selector}`;
-  const context = snippet.context.map(({ line, text }) => {
+  const context: string[] = [];
+  snippet.context.forEach(({ line, text }, idx) => {
+    if (idx > 0 && line > snippet.context[idx - 1]!.line + 1) {
+      context.push("  ...");
+    }
     const marker = line === snippet.matchLine ? ">" : " ";
     const clipped = text.length > 500 ? `${text.slice(0, 497)}…` : text;
-    return `  ${marker} ${line + offset} | ${clipped}`;
+    context.push(`  ${marker} ${line + offset} | ${clipped}`);
   });
   return [head, ...context].join("\n");
 }

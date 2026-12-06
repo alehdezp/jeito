@@ -26,11 +26,28 @@ function xsearchRecords(results: SearchResult[], decorate: (result: SearchResult
 }
 
 
-export function formatSearch(results: SearchResult[], inlineChars: number, freshness?: string): string {
+export interface FormatSearchOptions {
+  extraComments?: string[];
+  extraMetadata?: Record<string, unknown>;
+}
+
+export function formatSearch(
+  results: SearchResult[],
+  inlineChars: number,
+  freshness?: string,
+  opts?: FormatSearchOptions,
+): string {
   return encodeGcfRecords(xsearchRecords(results), {
     maxChars: inlineChars,
-    comments: ["websift search results are lead-only; fetch surviving sources before citing them."],
-    metadata: { evidenceStatus: "lead", ...(freshness ? { freshness } : {}) },
+    comments: [
+      ...(opts?.extraComments ?? []),
+      "websift search results are lead-only; fetch surviving sources before citing them.",
+    ],
+    metadata: {
+      evidenceStatus: "lead",
+      ...(freshness ? { freshness } : {}),
+      ...(opts?.extraMetadata ?? {}),
+    },
   });
 }
 
