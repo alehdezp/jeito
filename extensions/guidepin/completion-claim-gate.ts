@@ -940,7 +940,7 @@ function broadRunCoversFailedTest(prefixDir: string | undefined, entry: Unresolv
 
 export function formatUnresolvedFailedTestsWarning(files: readonly string[]): string {
   const list = files.join(", ");
-  return `[UNRESOLVED FAILING TEST DROPPED: ${list} exited non-zero earlier and was omitted from later passing runs — re-run ${list} to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure in 1 call via world("HEAD") / probe.test({ baseDiff: true }))`;
+  return `[UNRESOLVED FAILING TEST DROPPED: ${list} exited non-zero earlier and was omitted from later passing runs — re-run ${list} to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure in 1 call via probe.test({ path: "${files[0] ?? "<test-file>"}", baseDiff: true }))`;
 }
 
 export function formatUnresolvedFlakySuiteWarning(entry: UnresolvedBroadSuiteEntry): string {
@@ -951,7 +951,7 @@ export function formatUnresolvedFlakySuiteWarning(entry: UnresolvedBroadSuiteEnt
 
 export function formatUnresolvedBroadSuiteWarning(entry: UnresolvedBroadSuiteEntry): string {
   const keys = entry.failingKeys.length > 0 ? entry.failingKeys.join(", ") : "exit non-zero";
-  return `[UNRESOLVED FAILING TEST SUITE: broad suite "${entry.broadCmd}" failed (${keys}) and has not passed since — re-run "${entry.broadCmd}" to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure in 1 call via world("HEAD") / probe.test({ baseDiff: true }))`;
+  return `[UNRESOLVED FAILING TEST SUITE: broad suite "${entry.broadCmd}" failed (${keys}) and has not passed since — re-run "${entry.broadCmd}" to EXIT 0 before claiming green or committing] (or prove untouched pre-existing HEAD failure in 1 call via probe.test({ path: "<failing-test-file>", baseDiff: true }))`;
 }
 
 function normalizeCanonicalCwd(raw: unknown): string {

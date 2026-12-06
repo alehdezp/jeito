@@ -239,7 +239,6 @@ trustedDescriptionSources:
 # Pi's tool-prompt override API; it never rewrites the provider payload itself.
 toolOverrides:
   bash:
-    description: "Run shell commands for builds, tests, git, and processes (mode: auto/lean/raw; soft waits continue via jobs). Prefer read/grep/find/refs/edit for structured code and doc inspection or mutation."
     manifestBlurb: "Run shell commands for builds, tests, git, and processes; prefer read/grep/find/refs/edit for structured code and doc inspection/mutation"
   powershell:
     manifestBlurb: Run a PowerShell command with optional timeout; enable for Windows- or PowerShell-specific commands and scripts

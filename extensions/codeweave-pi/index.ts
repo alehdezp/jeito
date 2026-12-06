@@ -914,7 +914,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     return refactorRenameSymbol({
       cwd,
       path: String(rawObj.path ?? rawObj.file ?? ""),
-      line: Number(rawObj.line ?? 0),
+      line: typeof rawObj.line === "number" && Number.isFinite(rawObj.line) ? rawObj.line : undefined,
       character: typeof rawObj.character === "number" ? rawObj.character : undefined,
       symbolName: typeof rawObj.symbolName === "string" ? rawObj.symbolName : typeof rawObj.symbol === "string" ? rawObj.symbol : undefined,
       newName: String(rawObj.newName ?? ""),

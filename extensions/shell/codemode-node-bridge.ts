@@ -1880,7 +1880,9 @@ if (SOCK && TOKEN) {
     } else {
       const raw = String(a ?? "");
       const lm = /^(.+):(\\d+)$/.exec(raw);
+      const sm = /^(.+)::([A-Za-z_$][\\w$]*)$/.exec(raw) || /^(.+?\\.[A-Za-z0-9]+):([A-Za-z_$][\\w$.]*)$/.exec(raw);
       if (lm) p = { path: lm[1], line: Number(lm[2]), newName: String(b ?? ""), ...(c && typeof c === "object" ? c : {}) };
+      else if (sm) p = { path: sm[1], symbol: sm[2], newName: String(b ?? ""), ...(c && typeof c === "object" ? c : {}) };
       else p = { path: raw, line: Number(b ?? 0), newName: String(c ?? ""), ...(d && typeof d === "object" ? d : {}) };
     }
     return await _rt("refactor.renameSymbol", p);

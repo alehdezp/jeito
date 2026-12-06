@@ -737,8 +737,8 @@ async function resolveBareOrFuzzyRefsTarget(
 const LEGACY_REFS_ARGS = Symbol.for("jeito.refs.legacyArgs.v1");
 
 export const refsParams = S.object({
-  target: S.string("File path, 'path:Symbol' / 'path::Symbol', data/DB/storage target, or directory prefix to inspect relationships for."),
-  queries: S.array(S.string(), "Optional 2..5 targets/symbols/files to fuse into one co-connected subgraph with hub-attenuated Bridge/Intersection Junctions and deduplicated #HASH islands."),
+  target: S.string("Target to inspect: 'path::Symbol' / 'path:Symbol' (symbol callers + causal neighborhood), 'dir/' (subsystem topology), 'Component.prop' or bare state name (AST value-trace + prop feeders), plain-English clue/error phrase (concept cluster + execution spine), or DB/file/storage/query-param target (e.g. 'index.db', 'cm-store.json', 'localStorage.auth', '?tab') for shared-state Writers/Readers/Timers."),
+  queries: S.array(S.string(), "Optional 2..5 symbols, files, or clues to fuse into one co-connected subgraph (Bridge/Intersection Junctions + deduplicated [path#HASH] islands). Omit 'target' when using 'queries'."),
   include: S.array(S.string(), "Optional relationship categories: any subset of ['imports','callers','docs','coupled']. Defaults to ['imports','callers','docs']."),
   bridgeTo: S.string("Optional second endpoint (path, 'path:Symbol' / 'path::Symbol', or directory prefix) to find shortest causal paths."),
   runtimeOnly: S.boolean("When true, exclude TypeScript 'import type'/'export type' edges, type-only references, and test files."),
@@ -804,8 +804,8 @@ export function registerRefsTool(
     renderShell: "self",
     renderCall: renderRefsCall as any,
     renderResult: renderRefsResult as any,
-    description: "Structural graph, execution spine & AST value-trace in 5 modes: (1) refs('a.ts::fn') -> imports/callers/docs + causal neighborhood; (2) refs('publish tunnel') / error phrase -> Clue->Spine execution flow + contiguous [path#HASH] islands; (3) refs('showEliminated') / refs('OptionSwitcher.config') -> AST def-use value-trace (DECL->WRITE->DERIVE->GUARD->SINK) + prop feeders; (4) refs('index.db') or view:'state' -> shared-state Writers/Readers/Timers; (5) view:'compare' / bridgeTo / cycles. Example: refs({ target: 'src/a.ts::fn' }).",
-    promptGuidelines: ["Use refs({ target: 'src/a.ts:Symbol' }) (or 'src/a.ts::Symbol') for graph edges + edit-ready causal neighborhood (owner + 1-hop types + top prod caller ±3L windows authorized for immediate Turn-2 edit), refs({ target: 'index.db' }) / refs({ target: 'cm-store.json' }) for automatic shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
+    description: "Structural graph, subsystem topology, subgraph fusion, execution spine & AST value-trace: (1) refs('a.ts::fn') -> symbol callers/imports/docs + causal neighborhood [caller#HASH]; (2) refs('src/pkg/') -> dir/ subsystem topology (entry points, hubs, cross-dir edges); (3) refs({ queries: ['symA', 'symB'] }) -> multi-query subgraph fusion & bridge junctions; (4) refs('Component.prop') / refs('stateName') -> AST def-use value-trace (DECL->WRITE->DERIVE->GUARD->SINK) + prop feeders; (5) refs('plain-English clue') -> concept cluster + execution spine; (6) refs('index.db' | 'localStorage.k' | '?param') or view:'state' -> shared-state Writers/Readers/Timers (plus view:'compare', bridgeTo, cycles).",
+    promptGuidelines: ["Use refs({ target: 'src/a.ts::Symbol' }) for symbol callers + edit-ready causal neighborhood [caller#HASH], refs({ target: 'src/pkg/' }) for dir/ subsystem topology, refs({ queries: ['a', 'b'] }) for multi-query subgraph fusion, refs({ target: 'Component.prop' }) for value-trace, refs({ target: 'plain-English clue' }) for concept cluster + execution spine, refs({ target: 'index.db' | '?param' }) for shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
     parameters: refsParams,
     outputSchema: REFS_OUTPUT_SCHEMA as any,
     prepareArguments(args: unknown) {

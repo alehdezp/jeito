@@ -163,7 +163,10 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
     return { bridgeOp: "probe.promote", payload: obj0 ?? {} };
   }
   if (op === "probe.why") {
-    return { bridgeOp: "probe.why", payload: typeof a0 === "string" ? { cmd: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+    return {
+      bridgeOp: "probe.why",
+      payload: typeof a0 === "string" ? { cmd: a0, ...(obj1 ?? {}) } : { ...(obj0 ?? {}), ...(obj1 ?? {}) },
+    };
   }
   if (op === "probe.diff") {
     return { bridgeOp: "probe.diff", payload: typeof a0 === "string" ? { target: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
@@ -180,6 +183,41 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   }
   if (op === "probe.runAll" || op === "probe.runSaved") {
     return { bridgeOp: "probe.runSaved", payload: obj0 ?? {} };
+  }
+  if (op === "probe.xray") {
+    const known = new Set([
+      "file", "line", "at", "runCmd", "cmd", "target", "args", "capture",
+      "do", "cwd", "timeoutMs", "env", "cases", "compareWith", "labelA", "labelB",
+    ]);
+    let payload: Record<string, unknown>;
+    if (typeof a0 === "function" || typeof a0 === "string") {
+      const target = typeof a0 === "function" ? Function.prototype.toString.call(a0) : a0;
+      const ex = obj2 ?? {};
+      if (Array.isArray(a1)) {
+        payload = { target, args: a1, ...ex };
+      } else if (obj1) {
+        if (obj1.cases && typeof obj1.cases === "object") {
+          payload = { target, ...obj1, ...ex };
+        } else {
+          const ks = Object.keys(obj1);
+          if (!ks.some((k) => known.has(k)) && ks.length >= 2 && ks.every((k) => Array.isArray(obj1[k]))) {
+            payload = { target, cases: obj1, ...ex };
+          } else if (ks.some((k) => known.has(k))) {
+            payload = { target, ...obj1, ...ex };
+          } else {
+            payload = { target, args: [obj1], ...ex };
+          }
+        }
+      } else if (a1 !== undefined) {
+        payload = { target, args: [a1], ...ex };
+      } else {
+        payload = { target, args: [], ...ex };
+      }
+    } else {
+      payload = obj0 ? { ...obj0 } : {};
+      if (typeof payload.target === "function") payload.target = Function.prototype.toString.call(payload.target);
+    }
+    return { bridgeOp: "probe.xray", payload };
   }
 
   // ego.*
@@ -282,6 +320,13 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
         payload: { path: symMatch[1], symbol: symMatch[2], newName: String(a1 ?? ""), ...(obj2 ?? {}) },
       };
     }
+    const singleSymMatch = /^(.+?\.[A-Za-z0-9]+):([A-Za-z_$][\w$.]*)$/.exec(raw);
+    if (singleSymMatch) {
+      return {
+        bridgeOp: "refactor.renameSymbol",
+        payload: { path: singleSymMatch[1], symbol: singleSymMatch[2], newName: String(a1 ?? ""), ...(obj2 ?? {}) },
+      };
+    }
     return {
       bridgeOp: "refactor.renameSymbol",
       payload: {
@@ -364,6 +409,31 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   }
   if (op === "tx.commitShadow") {
     return { bridgeOp: "shadow.commit", payload: obj0 ?? { shadowId: String(a0 ?? ""), ...(obj1 ?? {}) } };
+  }
+
+  // world.*
+  if (op === "world.fork") {
+    return { bridgeOp: "world.fork", payload: typeof a0 === "string" ? { input: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "world.run") {
+    return {
+      bridgeOp: "world.run",
+      payload: typeof a0 === "string" && typeof a1 === "string"
+        ? { worldId: a0, command: a1, ...(obj2 ?? {}) }
+        : (obj0 ?? {}),
+    };
+  }
+  if (op === "world.cleanup") {
+    return { bridgeOp: "world.cleanup", payload: typeof a0 === "string" ? { worldId: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "world.probeTest") {
+    return { bridgeOp: "world.probeTest", payload: typeof a0 === "string" ? { code: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "world.trim") {
+    return { bridgeOp: "world.trim", payload: typeof a0 === "string" ? { test: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
+  }
+  if (op === "world.baseline") {
+    return { bridgeOp: "world.baseline", payload: typeof a0 === "string" ? { command: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
   }
 
   // Generic fallback: first arg is object, else wrap

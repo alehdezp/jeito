@@ -91,8 +91,8 @@ test("Hotfix cleanse: logical jeito:playbooks URIs and typed headEquivalence", (
 
   // 2. completion-claim-gate accepts ONLY typed structuredContent.headEquivalence.matchesFailure === true
   const warn1 = formatUnresolvedFailedTestsWarning(["src/unrelated.test.ts"]);
-  assert.match(warn1, /world\("HEAD"\)/);
-  assert.match(warn1, /probe\.test\(\{ baseDiff: true \}\)/);
+  assert.doesNotMatch(warn1, /world\("HEAD"\)/);
+  assert.match(warn1, /probe\.test\(\{ path: "src\/unrelated\.test\.ts", baseDiff: true \}\)/);
   const warn2 = formatUnresolvedBroadSuiteWarning({
     broadSuiteKey: "npm test",
     broadCmd: "npm test",
@@ -103,7 +103,8 @@ test("Hotfix cleanse: logical jeito:playbooks URIs and typed headEquivalence", (
     failingKeys: ["src/unrelated.test.ts"],
     narrowedPasses: [],
   });
-  assert.match(warn2, /world\("HEAD"\)/);
+  assert.doesNotMatch(warn2, /world\("HEAD"\)/);
+  assert.match(warn2, /probe\.test\(\{ path: "<failing-test-file>", baseDiff: true \}\)/);
 
   const gate = createCompletionClaimGate();
   gate.observeToolResult({

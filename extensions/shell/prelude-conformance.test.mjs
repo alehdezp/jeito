@@ -539,14 +539,16 @@ test("6. Textbook & bash/jobs descriptions promote V8 REPL + [heap:] + @patch + 
   assert.match(CARDS_HEADER, /interpreter: "v8"/);
   assert.doesNotMatch(CARDS_HEADER, /executed in QuickJS/);
 
-  // Section 1 (first 30 lines of CARDS_TEXTBOOK) leads with V8 REPL + [heap:] + @patch + {{@...}} + @ping + world("HEAD")
+  // Section 1 (first 30 lines of CARDS_TEXTBOOK) leads with V8 REPL + [heap:] + @patch + {{@...}} + @ping + probe.test/tx.fork
   const first30 = CARDS_TEXTBOOK.split("\n").slice(0, 30).join("\n");
   assert.match(first30, /LIVE NODE 24 V8 REPL/i);
   assert.match(first30, /\[heap:/);
   assert.match(first30, /@patch cm-3:10\.\.30/);
   assert.match(first30, /\{\{@<ns>:<selector>\}\}/);
   assert.match(first30, /@ping/);
-  assert.match(first30, /world\("HEAD"\)/);
+  assert.match(first30, /probe\.test\(spec, \{ baseDiff: true \}\)/);
+  assert.match(first30, /tx\.fork\(/);
+  assert.doesNotMatch(CARDS_TEXTBOOK, /world\("HEAD"\)/, "phantom world(\"HEAD\") must not appear in CARDS_TEXTBOOK");
   assert.match(first30, /2–5L assumptions alone before embedding in >=80L scripts/);
 
   // Zero organ or capability card removed

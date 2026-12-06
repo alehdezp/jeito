@@ -45,6 +45,8 @@ export interface RenameSymbolParams {
   character?: number;
   /** Optional symbol name to locate on `line` when `character` is omitted. */
   symbolName?: string;
+  /** Alias for `symbolName` (used when `path` is a bare file path without `::Symbol`). */
+  symbol?: string;
   newName: string;
   dryRun?: boolean;
   timeoutMs?: number;
@@ -223,7 +225,7 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
   const parsedPath = parseRenamePathAndSymbol(params.path);
-  const effectiveSymbolName = params.symbolName?.trim() || parsedPath.inlineSymbol;
+  const effectiveSymbolName = params.symbolName?.trim() || params.symbol?.trim() || parsedPath.inlineSymbol;
   if (!parsedPath.filePath || (!effectiveSymbolName && (!Number.isFinite(params.line) || (params.line ?? 0) < 1))) {
     const error = "refactor.renameSymbol requires valid 'path' and 1-based 'line' (>= 1) or 'path::Symbol'.";
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
@@ -266,13 +268,13 @@ export async function refactorRenameSymbol(params: RenameSymbolParams): Promise<
   }
 
   if (!workspaceEdit || typeof workspaceEdit !== "object") {
-    const error = `refactor.renameSymbol: LSP returned no rename edits for ${params.path}:${params.line}:${character0}.`;
+    const error = `refactor.renameSymbol: LSP returned no rename edits for ${parsedPath.filePath}:${resolvedLine1}:${character0}.`;
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
 
   const editsByFile = collectWorkspaceEdits(workspaceEdit);
   if (editsByFile.size === 0) {
-    const error = `refactor.renameSymbol: LSP returned an empty WorkspaceEdit for ${params.path}:${params.line}:${character0}.`;
+    const error = `refactor.renameSymbol: LSP returned an empty WorkspaceEdit for ${parsedPath.filePath}:${resolvedLine1}:${character0}.`;
     return { ok: false, status: "error", files: [], totalEdits: 0, text: error, error };
   }
 

@@ -1136,7 +1136,7 @@ test("V5 Iteration 2 Fix 3 & Fix 7: CODEMODE_PRELUDE hides top-level text on bat
 
   // Fix 7: CARDS_TEXTBOOK checks
   assert.doesNotMatch(CARDS_TEXTBOOK, /spill\.put/, "CARDS_TEXTBOOK must not mention spill.put");
-  assert.match(CARDS_TEXTBOOK, />42KB.*auto-spill.*ev_xxx/i);
+  assert.match(CARDS_TEXTBOOK, /auto-spill.*ev_xxx.*>32 KB.*42 KB/i);
   assert.match(CARDS_TEXTBOOK, /spill\.get\(/);
   assert.match(CARDS_TEXTBOOK, /spill\.slice\(/);
   assert.match(CARDS_TEXTBOOK, /spill\.search\(/);

@@ -3131,6 +3131,16 @@ export class V8ReplEngine {
         };
       },
     });
+    const serializeFunctionsDeep = (value: unknown, depth = 0): unknown => {
+      if (typeof value === "function") return Function.prototype.toString.call(value);
+      if (!value || typeof value !== "object" || depth > 4) return value;
+      if (Array.isArray(value)) return value.map((item) => serializeFunctionsDeep(item, depth + 1));
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = serializeFunctionsDeep(v, depth + 1);
+      }
+      return out;
+    };
     const collectTxPlan = async (spec: unknown, extraOpts: Record<string, unknown> = {}) => {
       if (typeof spec === "function") {
         const ops: Array<Record<string, unknown>> = [];
@@ -3236,7 +3246,8 @@ export class V8ReplEngine {
         return async (...args: unknown[]) => invokeHostTool(`${ns}.${prop}`, args);
       },
     });
-    const probeBaseFn = async (...args: unknown[]) => invokeHostTool("probe.call", args);
+    const probeBaseFn = async (...args: unknown[]) =>
+      invokeHostTool("probe.call", args.map((arg) => serializeFunctionsDeep(arg)));
     globals.probe = new Proxy(probeBaseFn, {
       get(t, prop) {
         if (prop === Symbol.toStringTag) return "jeito.probe";
@@ -3247,9 +3258,11 @@ export class V8ReplEngine {
             : Reflect.get(t, prop);
         }
         if (typeof prop !== "string") return undefined;
-        return async (...args: unknown[]) => invokeHostTool(`probe.${prop}`, args);
+        return async (...args: unknown[]) =>
+          invokeHostTool(`probe.${prop}`, args.map((arg) => serializeFunctionsDeep(arg)));
       },
     });
+    globals.world = makeNamespaceProxy("world");
     globals.refactor = makeNamespaceProxy("refactor");
     globals.git = makeNamespaceProxy("git");
     globals.gh = makeNamespaceProxy("gh");
@@ -3321,7 +3334,16 @@ export class V8ReplEngine {
     };
     globals.frames = makeSpillAwareProxy("frames");
     globals.spill = makeSpillAwareProxy("spill");
-    globals.lib = makeNamespaceProxy("lib");
+    const libBaseProxy = makeNamespaceProxy("lib");
+    globals.lib = new Proxy(libBaseProxy, {
+      get(t, prop, recv) {
+        if (prop === "save") {
+          return async (...args: unknown[]) =>
+            invokeHostTool("lib.save", args.map((arg) => serializeFunctionsDeep(arg)));
+        }
+        return Reflect.get(t, prop, recv);
+      },
+    });
     globals.sessions = makeNamespaceProxy("sessions");
     globals.intent = makeNamespaceProxy("intent");
     globals.graph = makeNamespaceProxy("graph");

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ShellSession } from "./shell-session.ts";
 import { createCodemodeAdapter, getCodemodeBridge, registerShellBridgeOps } from "./codemode-adapter.ts";
 import { getEvidenceStore } from "./codemode-evidence.ts";
@@ -12,7 +13,10 @@ import { buildFailureFooter, expandCodemodePatchWithMeta, parseLineRangeSpec, va
 import { createSh, ShResult } from "./sh-template.ts";
 import { runProbeTest } from "./codemode-probe.ts";
 import { resolvePythonRuntimeBin } from "./codemode-node-bridge.ts";
-import { CARDS_TEXTBOOK } from "./codemode-textbook.ts";
+import { CARDS_HEADER, CARDS_TEXTBOOK } from "./codemode-textbook.ts";
+import { V8ReplClient } from "./v8-repl-client.ts";
+import { createV8ReplHostToolHandler } from "./codemode-v8-host.ts";
+import { CodemodeLibStore } from "./codemode-lib.ts";
 import { isMangledLeanOutput, shouldBypassLeanCtxForAuto, shouldPreserveVerbatimOutput } from "./shell-output.mjs";
 import { leanCtxPaths, normalizeLeanCtxHints } from "./lean-ctx-runtime.mjs";
 import { registerReadTool } from "../codeweave-pi/src/tools/read.ts";
@@ -457,7 +461,8 @@ test("10. Logical jeito:playbooks URI (no host path leak) & typed completion-cla
 
   // 10b. completion-claim-gate warning mentions HEAD-equivalence & clears ONLY on genuine clean HEAD check (not dirty worktree!)
   const warnText = formatUnresolvedFailedTestsWarning(["src/unrelated.test.ts"]);
-  assert.match(warnText, /probe\.test\(\{ baseDiff: true \}\)|clean git worktree check against HEAD/);
+  assert.match(warnText, /probe\.test\(\{[^}]*baseDiff:\s*true\s*\}\)/);
+  assert.doesNotMatch(warnText, /world\("HEAD"\)/);
 
   const gate = createCompletionClaimGate();
   gate.observeToolResult({ toolName: "edit", input: { input: "[src/feature.ts#AABBCCDD]\nREPLACE 1:\n+export const x = 1;" }, content: [{ type: "text", text: "ok" }], isError: false });
@@ -575,4 +580,86 @@ test("11. codeweave-pi skips duplicate 'Stack trace hydrated (edit-ready):' when
   );
   const outWithCtx = alreadyHasFailureContext?.content?.map((b) => b.text).join("\n") ?? "";
   assert.doesNotMatch(outWithCtx, /Stack trace hydrated \(edit-ready\):/, "must NOT duplicate hydration when [failure-context] is already present");
+});
+
+test("12. Track 0 + 1A: V8 IPC serializes functions for probe.save/lib.save, normalizes positional probe.xray, binds globals.world, omits line on refactor.rename path::Symbol, and syncs SYSTEM.md soul rules", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jeito-track0-v8-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src", "a.ts"), "export function foo(n: number): number {\n  return n + 1;\n}\n", "utf8");
+
+  const calls = [];
+  const bridge = getCodemodeBridge();
+  const libStore = new CodemodeLibStore(join(dir, ".lib.json"));
+  const hostHandler = createV8ReplHostToolHandler({
+    cwd: dir,
+    libStore,
+    resolveBridgeOp: (op) => {
+      if (op === "world.fork") {
+        return async (payload) => {
+          calls.push({ op, payload });
+          return { ok: true, id: "w_mock", worldId: "w_mock" };
+        };
+      }
+      if (op === "refactor.renameSymbol") {
+        return async (payload) => {
+          calls.push({ op, payload });
+          return { ok: true, status: "success", dryRun: Boolean(payload.dryRun), files: [{ path: "src/a.ts", edits: 1 }], totalEdits: 1 };
+        };
+      }
+      if (op === "probe.save" || op === "probe.list" || op === "probe.remove" || op === "probe.xray") {
+        const real = bridge.get(op);
+        if (typeof real === "function") return real;
+      }
+      if (op === "lib.save") return async (args, ctx) => libStore.save(args, ctx);
+      return bridge.get(op);
+    },
+    execCtx: {
+      cwd: dir,
+      tools: [{ name: "read" }, { name: "edit" }, { name: "write" }],
+      executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "ok" }] } }),
+    },
+  });
+
+  const client = new V8ReplClient({ defaultCwd: dir, toolHandler: hostHandler });
+  t.after(async () => { await client.dispose(); });
+
+  const res = await client.eval(
+    `
+      const ps = await probe.save("inv-track0", async () => true);
+      const pl = await probe.list();
+      await probe.remove("inv-track0");
+      const ls = await lib.save("dblTrack0", async (x) => x * 2, "double x");
+      const xr = await probe.xray("src/a.ts::foo", [41]);
+      const wf = await world.fork({ writes: [{ path: "src/c.ts", content: "export const c = 1;\\n" }] });
+      const rn = await refactor.rename({ path: "src/a.ts::foo", newName: "bar", dryRun: true });
+      return { ps, pl, ls, xr, wf, rn };
+    `,
+    { cwd: dir },
+  );
+  assert.equal(res.ok, true, `V8 eval failed: ${res.error}`);
+  assert.equal(res.value.ps.ok, true);
+  const savedProbe = res.value.pl.probes.find((p) => p.name === "inv-track0");
+  assert.ok(savedProbe, "probe.save must persist entry");
+  assert.match(savedProbe.source, /async\s*\(\)\s*=>\s*true/, "V8 IPC must serialize probe.save function source");
+  assert.equal(res.value.ls.ok, true);
+  assert.equal(res.value.xr.ok, true, `positional probe.xray failed: ${JSON.stringify(res.value.xr)}`);
+  assert.equal(res.value.xr.returnValue, 42);
+  assert.equal(res.value.wf.ok, true);
+  assert.equal(res.value.rn.ok, true);
+  const rnCall = calls.find((c) => c.op === "refactor.renameSymbol");
+  assert.equal(rnCall?.payload?.path, "src/a.ts::foo");
+  assert.equal(rnCall?.payload?.line, undefined);
+  assert.equal(rnCall?.payload?.newName, "bar");
+
+  assert.match(CARDS_HEADER, /`s`,/);
+  assert.match(CARDS_HEADER, /`world`,/);
+  assert.doesNotMatch(CARDS_TEXTBOOK, /world\("HEAD"\)/);
+  assert.match(CARDS_TEXTBOOK, /async \(s\) => \{ await s\.write/);
+
+  const systemMd = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../config/SYSTEM.md"), "utf8");
+  assert.match(systemMd, /Authorship-Blind Idea Evaluation & Anti-180° Flip/);
+  assert.match(systemMd, /Test the "Zero-New-Parts" \(Subtraction\) Rival/);
+  assert.match(systemMd, /Never Self-Censor Spotted Drift/);
+  assert.match(systemMd, /## Fast Router — Situation -> Best Move/);
 });

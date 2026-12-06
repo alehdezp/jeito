@@ -329,9 +329,7 @@ test("legacy policy normalization, precedence, routing specificity, and real hos
   for (const blurbTool of ["subagent_send", "subagent_stop", "subagent_resume", "subagent_cancel", "worktree_list", "worktree_remove"]) {
     assert.ok(repoConfig.tools[blurbTool]?.useWhen, `toolOverrides must include manifestBlurb for ${blurbTool}`);
   }
-  assert.ok(repoConfig.tools.bash?.description, "config/tool.yaml toolOverrides.bash must restore description guidance");
-  assert.match(repoConfig.tools.bash.description!, /read\/grep\/find\/refs\/edit/i);
-  assert.match(repoConfig.tools.bash.description!, /builds.*tests.*git/i);
+  assert.equal(repoConfig.tools.bash?.description, undefined, "config/tool.yaml must not override extensions/shell bash.description");
   assert.ok(repoConfig.tools.bash?.useWhen, "config/tool.yaml toolOverrides.bash must preserve manifestBlurb");
   assert.equal(repoConfig.tools.pi_version.access, "only-name");
   assert.equal(repoConfig.tools.search.access, "disabled");
