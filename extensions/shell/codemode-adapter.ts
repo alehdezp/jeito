@@ -1,7 +1,8 @@
 // Shell owns waiting, asymmetric I/O guards, 42KB ACP-safe Evidence packing, lib.* lenses,
 // 1:1 TypeScript stripping, prelude helpers, and Node 24 / Python 3 Unix-socket bridge dispatch;
 // Pi owns native QuickJS parsing and evaluation.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import ts from "typescript";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -12,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
 import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
-import { createSubCallLspCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector } from "./codemode-v8-host.ts";
+import { buildLiveSessionSnapshot, createSubCallLspCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { normalizeCodemodeArgs, normalizeEditArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import { evaluateProbe, loadSavedProbes, normalizeProbeCallArgs, removeContinuousProbe, runSavedProbes, saveContinuousProbe } from "./codemode-resilient-loader.ts";
@@ -38,7 +39,7 @@ import {
   runEgoVisualDiff,
   runEgoXray,
 } from "./codemode-ego.ts";
-import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
+import { formatWorkspaceLibsHint, saveWorkspaceTool } from "./codemode-ws-libs.ts";
 import { runDiffSemantics, verifyDiffSemantics } from "./codemode-diff-semantics.ts";
 import { runProbeXray } from "./codemode-xray.ts";
 import { runProbeWhy } from "./codemode-whyline.ts";
@@ -54,7 +55,7 @@ import {
   runProbeTest,
   saveProbeDraft,
 } from "./codemode-probe.ts";
-import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, readSessionTurns } from "./codemode-sessions.ts";
+import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
 import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { getLabDiff, getLabStatus, promoteLab, resetLab, resolveLabSessionId } from "./lab-workspace.ts";
 
@@ -2163,6 +2164,189 @@ export function registerShellBridgeOps(options: {
     }
   });
 
+  // v88: Atomic multi-file fs.transform writer with pre-disk syntax validation + rollback + SnapshotStore #HASH seeding
+  const validateCodeSyntaxForTransform = (filePath: string, source: string): { ok: true } | { ok: false; line: number; column: number; message: string } => {
+    const ext = extname(filePath).toLowerCase();
+    if (ext === ".json") {
+      try {
+        JSON.parse(source);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, line: 1, column: 1, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    const tsKindMap: Record<string, ts.ScriptKind> = {
+      ".ts": ts.ScriptKind.TS,
+      ".mts": ts.ScriptKind.TS,
+      ".cts": ts.ScriptKind.TS,
+      ".tsx": ts.ScriptKind.TSX,
+      ".js": ts.ScriptKind.JS,
+      ".mjs": ts.ScriptKind.JS,
+      ".cjs": ts.ScriptKind.JS,
+      ".jsx": ts.ScriptKind.JSX,
+    };
+    const kind = tsKindMap[ext];
+    if (kind !== undefined) {
+      const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true, kind);
+      const diags = (sf as unknown as { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] }).parseDiagnostics ?? [];
+      if (diags.length > 0) {
+        const d = diags[0]!;
+        const pos = typeof d.start === "number" ? sf.getLineAndCharacterOfPosition(d.start) : { line: 0, character: 0 };
+        return {
+          ok: false,
+          line: pos.line + 1,
+          column: pos.character + 1,
+          message: ts.flattenDiagnosticMessageText(d.messageText, " "),
+        };
+      }
+      return { ok: true };
+    }
+    if (ext === ".py") {
+      const pyRes = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], {
+        input: source,
+        encoding: "utf8",
+        timeout: 3000,
+      });
+      if (pyRes.status !== 0 && !pyRes.error) {
+        const msg = (pyRes.stderr || pyRes.stdout || "Python syntax error").trim().split(/\r?\n/).slice(-2).join(" ");
+        return { ok: false, line: 1, column: 1, message: msg };
+      }
+    }
+    return { ok: true };
+  };
+
+  bridge.set("fs.writeBatchAtomic", async (args, ctx, signal) => {
+    try {
+      const rawEdits = Array.isArray(args?.edits) ? args.edits : [];
+      if (rawEdits.length === 0) return { ok: true, files: [], modified: 0 };
+      const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
+      const allowSyntax = args?.allowSyntax === true;
+      const dryRun = args?.dryRun === true;
+
+      const prepared: Array<{ relPath: string; destAbs: string; before: string; after: string }> = [];
+      const syntaxErrors: Array<{ path: string; line: number; column: number; message: string }> = [];
+
+      for (const item of rawEdits) {
+        const rawPath = typeof item?.path === "string" ? item.path.trim() : "";
+        if (!rawPath) return { ok: false, rolledBack: true, error: "fs.transform edit missing path" };
+        const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd);
+        const after = typeof item?.after === "string" ? item.after : "";
+        const before = existsSync(checked.absPath) ? readFileSync(checked.absPath, "utf8") : (typeof item?.before === "string" ? item.before : "");
+        if (!allowSyntax) {
+          const beforeCheck = validateCodeSyntaxForTransform(checked.relPath, before);
+          const afterCheck = validateCodeSyntaxForTransform(checked.relPath, after);
+          if (!afterCheck.ok && beforeCheck.ok) {
+            syntaxErrors.push({ path: checked.relPath, line: afterCheck.line, column: afterCheck.column, message: afterCheck.message });
+          }
+        }
+        prepared.push({ relPath: checked.relPath, destAbs: checked.absPath, before, after });
+      }
+
+      if (syntaxErrors.length > 0) {
+        const first = syntaxErrors[0]!;
+        return {
+          ok: false,
+          rolledBack: true,
+          syntaxErrors,
+          error: `fs.transform refused atomically (0 files written): syntax error in ${first.path}:${first.line}:${first.column} — ${first.message}`,
+        };
+      }
+
+      if (dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          modified: prepared.length,
+          files: prepared.map((p) => ({
+            path: p.relPath,
+            bytes: Buffer.byteLength(p.after, "utf8"),
+            lines: p.after.split(/\r?\n/).length,
+            changed: p.after !== p.before,
+          })),
+        };
+      }
+
+      const written: Array<{ relPath: string; destAbs: string; before: string; existed: boolean }> = [];
+      const outFiles: Array<{ path: string; hash: string; bytes: number; lines: number; changed: boolean }> = [];
+      try {
+        for (const p of prepared) {
+          const existed = existsSync(p.destAbs);
+          mkdirSync(dirname(p.destAbs), { recursive: true });
+          const tmpPath = `${p.destAbs}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+          try {
+            writeFileSync(tmpPath, p.after, { encoding: "utf8" });
+            renameSync(tmpPath, p.destAbs);
+          } catch (writeErr) {
+            try { rmSync(tmpPath, { force: true }); } catch {}
+            throw writeErr;
+          }
+          written.push({ relPath: p.relPath, destAbs: p.destAbs, before: p.before, existed });
+        }
+      } catch (writeErr) {
+        // Roll back every file written so far to exact pre-image
+        for (const w of written.reverse()) {
+          try {
+            if (w.existed) writeFileSync(w.destAbs, w.before, { encoding: "utf8" });
+            else rmSync(w.destAbs, { force: true });
+          } catch {}
+        }
+        return {
+          ok: false,
+          rolledBack: true,
+          error: `fs.transform rolled back after write error: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+        };
+      }
+
+      for (const p of prepared) {
+        const withoutBom = p.after.charCodeAt(0) === 0xfeff ? p.after.slice(1) : p.after;
+        const normalizedForHash = withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[ \t\r]+(?=\n|$)/g, "");
+        let hash = createHash("sha256").update(normalizedForHash).digest("hex").slice(0, 8).toUpperCase();
+        if (typeof ctx?.executeTool === "function") {
+          try {
+            const readRes = await ctx.executeTool("read", { path: `${p.relPath}:1..5` }, { signal, insideCodemode: true });
+            const inner = readRes && typeof readRes === "object" && "result" in readRes ? readRes.result : readRes;
+            const scHash = inner?.structuredContent?.hash ?? inner?.details?.hash;
+            if (typeof scHash === "string" && /^[0-9A-Fa-f]{6,16}$/.test(scHash)) {
+              hash = scHash.toUpperCase();
+            } else if (Array.isArray(inner?.content)) {
+              const txt = inner.content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("\n");
+              const m = /^\[[^\n#\]]+#([0-9A-Fa-f]{6,16})\]/m.exec(txt);
+              if (m?.[1]) hash = m[1].toUpperCase();
+            }
+          } catch {}
+        }
+        outFiles.push({
+          path: p.relPath,
+          hash,
+          bytes: Buffer.byteLength(p.after, "utf8"),
+          lines: p.after.split(/\r?\n/).length,
+          changed: p.after !== p.before,
+        });
+      }
+
+      return { ok: true, modified: outFiles.length, files: outFiles };
+    } catch (error) {
+      return { ok: false, rolledBack: true, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  // v88: ws.$save — zero-repo-pollution project tool persistence
+  bridge.set("ws.saveTool", async (args, ctx) => {
+    try {
+      const baseCwd = typeof args?.cwd === "string" && args.cwd.trim()
+        ? resolveEffectiveCwd(args.cwd, ctx?.cwd)
+        : (ctx?.cwd ? String(ctx.cwd) : process.cwd());
+      return saveWorkspaceTool(
+        baseCwd,
+        String(args?.name ?? ""),
+        String(args?.code ?? args?.source ?? ""),
+        typeof args?.doc === "string" ? args.doc : undefined,
+      );
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
   // Restore last structuredContent for tools.<name> if an external tool_result hook (e.g. billion-context guardrail) stripped structuredContent.
   bridge.set("tool.restoreStructured", async (args) => {
     const toolName = typeof args?.tool === "string" ? args.tool : "";
@@ -3184,6 +3368,32 @@ export function registerShellBridgeOps(options: {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   });
+  bridge.set("sessions.peek", async (args, ctx) => {
+    const denied = rejectCallerSessionsRootDir(args);
+    if (denied) return denied;
+    try {
+      return peekSession(String(args?.target ?? args?.path ?? args?.id ?? args?.name ?? ""), {
+        cwd: typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd : ctx?.cwd,
+      });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  bridge.set("sessions.xray", async (args, ctx) => {
+    const denied = rejectCallerSessionsRootDir(args);
+    if (denied) return denied;
+    try {
+      return xraySession(String(args?.target ?? args?.path ?? args?.id ?? args?.name ?? ""), {
+        from: args?.from,
+        to: args?.to,
+        limit: args?.limit,
+        maxChars: args?.maxChars,
+        cwd: typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd : ctx?.cwd,
+      });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
   // Wave E2b: Clean-room MIT Delta CLI provenance & multiplayer bridge
   registerDeltaBridgeOps(bridge);
   registerLabBridgeOps(bridge);
@@ -3340,7 +3550,8 @@ export const CODEMODE_PRELUDE =
   `list(p="."){return _hp((async()=>{const _ls=_getTool("ls");const r=_ls?await _ls({path:p}):await _fsRt("nav.ls",{path:p});return r?.entries??[];})());},` +
   `readLines(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readLines",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readLines failed");return r;}));},` +
   `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));},` +
-  `updateJson(p,mutatorFn,opts){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.readJson",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const doc=rr&&typeof rr==="object"&&"value" in rr?rr.value:rr;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const nextJson=JSON.stringify(nextDoc);if(nextJson===undefined)throw new Error("fs.updateJson mutator produced undefined");const wr=await _fsRt("fs.writeJsonAtomic",{path:s,nextJson,...(opts&&opts.allowRedactedWrite===true?{allowRedactedWrite:true}:{})});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());}` +
+  `updateJson(p,mutatorFn,opts){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.readJson",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const doc=rr&&typeof rr==="object"&&"value" in rr?rr.value:rr;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const nextJson=JSON.stringify(nextDoc);if(nextJson===undefined)throw new Error("fs.updateJson mutator produced undefined");const wr=await _fsRt("fs.writeJsonAtomic",{path:s,nextJson,...(opts&&opts.allowRedactedWrite===true?{allowRedactedWrite:true}:{})});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());},` +
+  `transform(pathsOrArr,fn,opts){return _hp((async()=>{if(typeof fn!=="function")throw new TypeError("fs.transform(paths, fn) requires a transform function");const rawList=Array.isArray(pathsOrArr)?pathsOrArr:[pathsOrArr];const paths=[],seen=new Set();for(const it of rawList){const s=typeof it==="string"?it.trim():(it&&typeof it==="object"&&typeof it.path==="string"?it.path.trim():"");if(s&&!seen.has(s)){seen.add(s);paths.push(s);}}if(!paths.length)return{ok:true,files:[],modified:0,unchanged:0};const edits=[];let unchanged=0;for(const p of paths){const raw=await _fs.read(p);const next=await fn(raw,p);if(next===undefined||next===null||next===raw){unchanged++;continue;}if(typeof next!=="string")throw new TypeError("fs.transform callback must return a string");edits.push({path:p,before:raw,after:next});}if(!edits.length)return{ok:true,files:[],modified:0,unchanged};const res=await _fsRt("fs.writeBatchAtomic",{edits,...(opts&&opts.dryRun===true?{dryRun:true}:{}),...(opts&&opts.allowSyntax===true?{allowSyntax:true}:{})});return res&&typeof res==="object"&&res.ok===false?res:{...res,unchanged};})());}` +
   `};globalThis.fs=_fs;}` +
   // s1.* (resilient: catches 402 / Insufficient credits / missing classifier and falls back to __jeito_rt("s1.localFallback") / local BM25)
   `if(!globalThis.s1){` +
@@ -3440,7 +3651,7 @@ export const CODEMODE_PRELUDE =
   `globalThis.tx=_txFn;}` +
   `if(!globalThis.probe){const _serProbe=(inp)=>{if(inp&&typeof inp==="object"&&!Array.isArray(inp)){const c={...inp};if(typeof c.gen==="function")c.gen=c.gen.toString();if(typeof c.expect==="function")c.expect=c.expect.toString();return c;}return inp;};const _pFn=(spec,...rest)=>_hp(_rt("probe.eval",{spec:String(spec??""),rest:rest.map((x,i)=>i===0?_serProbe(x):x)}));_pFn.test=async(codeOrOpts,opts={})=>{const p=codeOrOpts&&typeof codeOrOpts==="object"?codeOrOpts:{code:String(codeOrOpts??""),...(opts&&typeof opts==="object"?opts:{})};return await _rt("probe.test",p);};_pFn.edit=async(id,patch,runOpts)=>await _rt("probe.edit",{id:String(id??"last"),patch,...(runOpts!==undefined?{runOpts}:{})});_pFn.promote=async(a,b,c)=>{if(typeof a==="string"&&(b===undefined||(b&&typeof b==="object"&&!Array.isArray(b)))){return await _rt("probe.promote",{id:"last",destPath:a,...(b&&typeof b==="object"?b:{})});}return await _rt("probe.promote",{id:String(a??"last"),destPath:String(b??""),...(c&&typeof c==="object"?c:{})});};_pFn.why=async(input,opts={})=>{const p=typeof input==="string"?{cmd:input,...(opts&&typeof opts==="object"?opts:{})}:{...(input&&typeof input==="object"?input:{}),...(opts&&typeof opts==="object"?opts:{})};if(typeof p.target==="function")p.target=p.target.toString();return await _rt("probe.why",p);};_pFn.matrix=async(target,factors,opts={})=>{const p=(target&&typeof target==="object"&&!Array.isArray(target)&&factors===undefined)?{...target}:{target,factors,...(opts&&typeof opts==="object"?opts:{})};if(typeof p.target==="function")p.target=p.target.toString();if(typeof p.mapArgs==="function")p.mapArgs=p.mapArgs.toString();if(typeof p.check==="function")p.check=p.check.toString();return await _rt("probe.matrix",p);};_pFn.save=async(name,fnOrSource,opts={})=>await _rt("probe.save",{name,source:typeof fnOrSource==="function"?fnOrSource.toString():String(fnOrSource??""),...(opts&&typeof opts==="object"?opts:{})});_pFn.list=async()=>await _rt("probe.list",{});_pFn.remove=async(name)=>await _rt("probe.remove",{name});_pFn.runAll=async(opts={})=>await _rt("probe.runSaved",opts&&typeof opts==="object"?opts:{});_pFn.diff=async(target,opts={})=>await _rt("probe.diff",typeof target==="string"?{target,...(opts&&typeof opts==="object"?opts:{})}:(target&&typeof target==="object"?target:{}));_pFn.xray=async(t,a,o={})=>{const _nx=(x,y,z)=>{if(typeof x==="function"||typeof x==="string"){const target=typeof x==="function"?x.toString():x;const ex=z&&typeof z==="object"?z:{};if(Array.isArray(y))return{target,args:y,...ex};if(y&&typeof y==="object"){if(y.cases&&typeof y.cases==="object")return{target,...y,...ex};const ks=Object.keys(y);const known=new Set(["file","line","at","runCmd","cmd","target","args","capture","do","cwd","timeoutMs","env","cases","compareWith","labelA","labelB"]);if(!ks.some((k)=>known.has(k))&&ks.length>=2&&ks.every((k)=>Array.isArray(y[k])))return{target,cases:y,...ex};if(ks.some((k)=>known.has(k)))return{target,...y,...ex};return{target,args:[y],...ex};}return y!==undefined?{target,args:[y],...ex}:{target,args:[],...ex};}const r=x&&typeof x==="object"?{...x}:{};if(typeof r.target==="function")r.target=r.target.toString();return r;};return await _rt("probe.xray",_nx(t,a,o));};globalThis.probe=_pFn;}` +
   `if(!globalThis.ego){const _egoFwd=(res)=>{if(res&&res.image&&typeof res.image==="object"&&res.image.type==="image"&&typeof res.image.data==="string"&&typeof image==="function"){try{image(res.image);const imgPath=res.pngPath||res.stripPath||res.compositePath||res.screenshotPath;return{...res,image:{forwarded:true,mimeType:res.image.mimeType,...(imgPath?{path:imgPath}:{})}};}catch{}}return res;};const _egoBl=(urlOrOpts,opts={})=>{const p=typeof urlOrOpts==="string"?{url:urlOrOpts,...(opts&&typeof opts==="object"?opts:{})}:{...(urlOrOpts&&typeof urlOrOpts==="object"?urlOrOpts:{}),...(opts&&typeof opts==="object"?opts:{})};return p;};globalThis.ego={async run(jsBody,opts={}){return _egoFwd(await _rt("ego.run",{code:String(jsBody??""),...(opts&&typeof opts==="object"?opts:{})}));},async xray(opts={}){return _egoFwd(await _rt("ego.xray",opts&&typeof opts==="object"?opts:{}));},async captureStrip(opts={}){return _egoFwd(await _rt("ego.captureStrip",opts&&typeof opts==="object"?opts:{}));},async visualDiff(opts={}){return _egoFwd(await _rt("ego.visualDiff",opts&&typeof opts==="object"?opts:{}));},async compare(spec={}){return _egoFwd(await _rt("ego.compare",spec&&typeof spec==="object"?spec:{}));},async snapshot(opts={}){return await _rt("ego.snapshot",opts&&typeof opts==="object"?opts:{});},async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{})};return _egoFwd(await _rt("ego.act",p));},async inspect(opts={}){const p=typeof opts==="string"?{url:opts}:(opts&&typeof opts==="object"?opts:{});return await _rt("ego.inspect",p);},async actSequence(steps,opts={}){const p=Array.isArray(steps)?{steps,...(opts&&typeof opts==="object"?opts:{})}:{...(steps&&typeof steps==="object"?steps:{}),...(opts&&typeof opts==="object"?opts:{})};return await _rt("ego.actSequence",p);},async baselineLock(urlOrOpts,opts={}){return _egoFwd(await _rt("ego.baselineLock",_egoBl(urlOrOpts,opts)));},async lockBaseline(urlOrOpts,opts={}){return _egoFwd(await _rt("ego.lockBaseline",_egoBl(urlOrOpts,opts)));},async state(){return await _rt("ego.state",{});},async reset(){return await _rt("ego.reset",{});},async available(){return await _rt("ego.available",{});},${buildEgoTabMethodSource("_rt", "_egoFwd")}};if(!globalThis.visual){globalThis.visual={async compare(spec={}){return _egoFwd(await _rt("visual.compare",spec&&typeof spec==="object"?spec:{}));}};}}` +
-  `if(!globalThis.sessions){globalThis.sessions={async list(opts={}){return await _rt("sessions.list",opts&&typeof opts==="object"?opts:{});},async live(opts={}){return await _rt("sessions.live",opts&&typeof opts==="object"?opts:{});},async digest(target,opts={}){return await _rt("sessions.digest",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async errors(target,opts={}){return await _rt("sessions.errors",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async turns(target,opts={}){return await _rt("sessions.turns",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});}};}` +
+  `if(!globalThis.sessions){globalThis.sessions={async list(opts={}){return await _rt("sessions.list",opts&&typeof opts==="object"?opts:{});},async live(opts={}){return await _rt("sessions.live",opts&&typeof opts==="object"?opts:{});},async digest(target,opts={}){return await _rt("sessions.digest",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async errors(target,opts={}){return await _rt("sessions.errors",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async turns(target,opts={}){return await _rt("sessions.turns",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async peek(target,opts={}){return await _rt("sessions.peek",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async xray(target,opts={}){return await _rt("sessions.xray",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});}};}` +
   `if(!globalThis.delta){const _do=(o)=>{if(!o||typeof o!=="object")return{};const{env:_e,binPath:_b,...r}=o;return r;};globalThis.delta={async status(opts={}){return await _rt("delta.status",_do(opts));},async blame(path,opts={}){return await _rt("delta.blame",{..._do(opts),path:String(path??"")});},async notes(path,opts={}){return await _rt("delta.notes",{..._do(opts),path:String(path??"")});},async noteAdd(path,opts={}){return await _rt("delta.noteAdd",{..._do(opts),path:String(path??"")});},async why(path,opts={}){return await _rt("delta.why",{..._do(opts),path:String(path??"")});},async search(query="",opts={}){return await _rt("delta.search",{..._do(opts),query:String(query??"")});},async show(thread,opts={}){return await _rt("delta.show",{..._do(opts),thread});},async tree(thread,opts={}){return await _rt("delta.tree",{..._do(opts),...(thread!==undefined?{thread}:{})});},async send(thread,message,opts={}){return await _rt("delta.send",{..._do(opts),thread:String(thread??""),message:String(message??"")});},async fork(opts={}){return await _rt("delta.fork",_do(opts));},async merge(child,opts={}){return await _rt("delta.merge",{..._do(opts),child:String(child??"")});},async aliasCommit(newRev,oldRev,opts={}){return await _rt("delta.aliasCommit",{..._do(opts),newRev:String(newRev??""),oldRev:String(oldRev??"")});}};}` +
   `if(!globalThis.intent){const _iw=(t,o={})=>{const ex=o&&typeof o==="object"?o:{};if(typeof t==="string"){const s=t.trim();const i=s.indexOf("::");if(i>0)return{path:s.slice(0,i).trim(),symbol:s.slice(i+2).trim(),...ex};if(!/\\s/.test(s)&&!/^[a-zA-Z]+:\\/\\//.test(s)){const cm=/^(.+?\\.[A-Za-z0-9]{1,8}|[^:\\s]*\\/[^:\\s]+):([A-Za-z_$][A-Za-z0-9_$.#]*|\\d+(?:[-.]\\.?\\d+)?)$/.exec(s);if(cm)return{path:cm[1].trim(),symbol:cm[2].trim(),...ex};if(s.includes("/")||/\\.[A-Za-z0-9]{1,8}$/.test(s))return{path:s,...ex};}return{query:s,...ex};}return t&&typeof t==="object"?{...t,...ex}:{...ex};};const _ie=(e,o={})=>{const ex=o&&typeof o==="object"?o:{};return typeof e==="string"?{text:e,...ex}:(e&&typeof e==="object"?{...e,...ex}:{...ex});};globalThis.intent={async why(target,opts={}){return await _rt("intent.why",_iw(target,opts));},async record(entry,opts={}){return await _rt("intent.record",_ie(entry,opts));},async assumption(entry,opts={}){return await _rt("intent.assumption",_ie(entry,opts));}};}` +
   `if(!globalThis.web)globalThis.web={async search(query,opts={}){return await tools.web_search({query,...opts});},async fetch(urls,opts={}){return await tools.web_fetch({urls:Array.isArray(urls)?urls:[urls],...opts});}};` +
@@ -3466,7 +3677,7 @@ export const CODEMODE_PRELUDE =
   `const _pipe=(p)=>p instanceof _Pipe?p:new _Pipe(p);` +
   `const _wrapReadArr=(arr)=>{const a=(k,v)=>{try{Object.defineProperty(arr,k,{value:v,enumerable:false,configurable:true,writable:true});}catch{}};a("files",arr);a("ok",arr.every(f=>f?.ok!==false&&f?.status!=="error"));a("complete",arr.every(f=>f?.complete!==false));return arr;};` +
   `globalThis.read??=(target,opts)=>{if(Array.isArray(target))return _pipe(_pMap(target,p=>typeof p==="string"?tools.read({path:p,...(opts&&typeof opts==="object"?opts:{})}):tools.read({...p,...(opts&&typeof opts==="object"?opts:{})}),8).then(_wrapReadArr));if(target&&typeof target==="object")return _pipe(tools.read(opts&&typeof opts==="object"?{...target,...opts}:target));return _pipe(tools.read({path:String(target??""),...(opts&&typeof opts==="object"?opts:{})}));};` +
-  `if(_getTool("grep")){globalThis.grep??=(pat,pathsOrOpts,extra)=>{let payload;if(pat instanceof RegExp){payload={pattern:pat.source,syntax:"regex",...(pat.flags.includes("i")?{case:"insensitive"}:{})};}else if(pat&&typeof pat==="object"){payload={...pat};}else{payload={pattern:String(pat??"")};}if(typeof pathsOrOpts==="string"||Array.isArray(pathsOrOpts))payload.paths=pathsOrOpts;else if(pathsOrOpts&&typeof pathsOrOpts==="object")Object.assign(payload,pathsOrOpts);if(extra&&typeof extra==="object")Object.assign(payload,extra);return _pipe(Promise.resolve().then(()=>tools.grep(payload)).then(r=>{const isRanked=r?.mode==="ranked"||((!Array.isArray(r?.matches)||r.matches.length===0)&&Array.isArray(r?.targets));const arr=isRanked?(Array.isArray(r?.targets)?[...r.targets]:[]):(Array.isArray(r?.matches)?[...r.matches]:[]);const attach=(k,val)=>{try{Object.defineProperty(arr,k,{value:val,enumerable:false,configurable:true,writable:true});}catch{}};attach("matches",isRanked?(Array.isArray(r?.matches)?[...r.matches]:[]):arr);attach("targets",isRanked?arr:(Array.isArray(r?.targets)?[...r.targets]:undefined));attach("mode",r?.mode??(isRanked?"ranked":"matches"));attach("totalMatches",r?.totalMatches??(Array.isArray(r?.matches)?r.matches.length:arr.length));attach("complete",r?.complete??true);attach("textFilesComplete",r?.textFilesComplete??(r?.complete??true));if(r&&typeof r==="object"){for(const k of["ok","status","syntax","connections","groups","conceptLeads","hubs","cursor","partialReason","skipped","text","error"])if(k in r)attach(k,r[k]);}if(isRanked){attach("toJSON",()=>{const out={...(r&&typeof r==="object"?r:{}),mode:r?.mode??"ranked",targets:Array.from(arr),complete:r?.complete??true};return out;});}return arr;}));};}` +
+  `if(_getTool("grep")){globalThis.grep??=(pat,pathsOrOpts,extra)=>{let payload;if(pat instanceof RegExp){payload={pattern:pat.source,syntax:"regex",...(pat.flags.includes("i")?{case:"insensitive"}:{})};}else if(pat&&typeof pat==="object"){payload={...pat};}else{payload={pattern:String(pat??"")};}if(typeof pathsOrOpts==="string"||Array.isArray(pathsOrOpts))payload.paths=pathsOrOpts;else if(pathsOrOpts&&typeof pathsOrOpts==="object")Object.assign(payload,pathsOrOpts);if(extra&&typeof extra==="object")Object.assign(payload,extra);return _pipe(Promise.resolve().then(()=>tools.grep(payload)).then(r=>{const isRanked=r?.mode==="ranked"||(r?.mode!=="matches"&&r?.totalMatches!==0&&!Array.isArray(r?.matches)&&Array.isArray(r?.targets));const arr=isRanked?(Array.isArray(r?.targets)?[...r.targets]:[]):(Array.isArray(r?.matches)?[...r.matches]:[]);const attach=(k,val)=>{try{Object.defineProperty(arr,k,{value:val,enumerable:false,configurable:true,writable:true});}catch{}};attach("matches",isRanked?(Array.isArray(r?.matches)?[...r.matches]:[]):arr);attach("targets",isRanked?arr:(Array.isArray(r?.targets)?[...r.targets]:undefined));attach("mode",r?.mode??(isRanked?"ranked":"matches"));attach("totalMatches",r?.totalMatches??(Array.isArray(r?.matches)?r.matches.length:arr.length));attach("complete",r?.complete??true);attach("textFilesComplete",r?.textFilesComplete??(r?.complete??true));if(r&&typeof r==="object"){for(const k of["ok","status","syntax","connections","groups","conceptLeads","hubs","cursor","partialReason","skipped","text","error"])if(k in r)attach(k,r[k]);}if(isRanked){attach("toJSON",()=>{const out={...(r&&typeof r==="object"?r:{}),mode:r?.mode??"ranked",targets:Array.from(arr),complete:r?.complete??true};return out;});}return arr;}));};}` +
   `globalThis.find??=(pat,scopeOrOpts)=>{const _fn=_getTool("find");const _call=(a)=>(_fn?_fn(a):_rt("nav.find",a)).then(_ae);if(pat&&typeof pat==="object"&&!Array.isArray(pat))return _pipe(_call(pat));const opt=typeof scopeOrOpts==="string"?{scope:scopeOrOpts}:(scopeOrOpts&&typeof scopeOrOpts==="object"?scopeOrOpts:{});return _pipe(_call(Array.isArray(pat)?{patterns:pat,...opt}:{pattern:String(pat??""),...opt}));};` +
   `globalThis.ls??=(p,opts)=>{const _fn=_getTool("ls");const _call=(a)=>(_fn?_fn(a):_rt("nav.ls",a)).then(_ae);return _pipe(p&&typeof p==="object"?_call(p):_call({...(p!==undefined?{path:String(p)}:{}),...(opts&&typeof opts==="object"?opts:{})}));};` +
   `globalThis.refs??=(t,opts)=>{const _fn=_getTool("refs");const _call=(a)=>_fn?_fn(a):_rt("nav.refs",a);return _pipe(t&&typeof t==="object"?_call(t):_call({target:String(t??""),...(opts&&typeof opts==="object"?opts:{})}));};` +
@@ -6004,12 +6215,14 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           ? userCode.replace(/^[ \t]*\/\/ @options:[^\r\n]*(?:\r?\n|$)/, "")
           : "";
         const excludedToolsNow = resolveExcludedTools(ctx);
+        const sessionSnapshot = buildLiveSessionSnapshot(ctx, evidenceStore, sharedStore.dir);
         const evalRes = await repl.eval(codeToRun, {
           filename: cellId ? `${cellId}.ts` : "cell.ts",
           cwd: resolvedEffectiveCwd,
           timeoutMs: effectiveTimeoutMs,
           data: effectiveData,
           runId: cellId,
+          sessionSnapshot,
           ...(excludedToolsNow.length > 0 ? { excludedTools: excludedToolsNow } : {}),
         });
         const subCallLsp = subCallLspCollector.snapshot();

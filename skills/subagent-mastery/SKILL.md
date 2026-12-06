@@ -96,6 +96,24 @@ Bounded child spawns degrade when flooded with parent-only orchestration rituals
 5. **Role tool allowlist & Anti-Lenses:** Specify the tools appropriate for the role (e.g., read-only tools for `challenger` / blind Goldfish judge) and explicit **Drift Traps** (how NOT to think: e.g., *"Do not soften pushback to seek consensus; do not mock internal collaborators"*).
 6. **Strip parent-only blocks:** Do not forward parent orchestration policies, unrelated sibling plans, or multi-session bookkeeping instructions to bounded workers.
 
+### 6-Archetype Parent Prompting Matrix (Avoid Conclusion Leaks & Table Chopping)
+
+Match your delegation prompt to the task archetype and pass zero-copy handles (`attach: ["prompt:last", "sa:builder"]` or `{{@sa:<slug>:L1..L60}}`) instead of pasting 100 lines of prose:
+
+| Archetype | Must Include | Must Omit | Expected Return Shape |
+|---|---|---|---|
+| **Brainstorm / Invention** | Goal + hard constraints + *"treat sketch as Hypothesis #0; propose 2–3 competing mechanisms incl. subtraction"* | Preferred winner or premature file lists | Full mockups in `sa:<slug>` + `<=25L` `<brief>` naming boldest bet, kill-test & **Open Doubts** |
+| **Deep Research** | Exact decision to unblock, date/scope bounds, primary-source bar | Leading thesis (*"find proof that X wins"*) | Evidence matrix + `<=25L` `<brief>` separating verified facts from gaps/conflicts |
+| **Red-Team / Break** | Target artifact/diff handle (`{{@sa:...}}` / `diff:HEAD`) + invariants to break | Author rationale or *"check if this looks good"* | Repro table + `<=25L` `<brief>` ranked by severity + non-issues |
+| **Architecture Proposal** | Non-negotiable constraints, seam boundaries, `>=2` competing options | Pre-baked file list or single-option framing | Option/seam matrix + `<=25L` `<brief>` with recommendation + falsifier |
+| **Implementation** | Exact disjoint file scope, acceptance command, *"STOP on public contract fork"* | Unrelated history or 100L pasted diffs | Changed files + `L1/L2/L3` proof + `<=25L` `<brief>` naming **Open Doubts / Fragile Seams** |
+| **Blind Validation** | Verbatim user prompt (`{{@prompt:last}}`) + target artifact/diff ONLY | Parent hypotheses, builder commentary, prior reviews | Pass/fail verdict per requirement + exact `path:line` defects (`<=25L` `<brief>`) |
+
+### Zero-Burn Return Envelope & One-Shot Session Inspection
+
+- **Auto-fold `>3.5 KB` inline replies:** Long inline `subagent_result` messages are saved intact at `sa:<slug>.md` and auto-folded into: (1) extracted `<brief>` (or table-safe lead summary `<=30L`, never slicing inside Markdown tables), (2) an intact **Section & Table Line-Map** (`read("sa:<slug>:Lstart..Lend")` / `{{@sa:<slug>:Lstart..Lend}}`), and (3) a **3-State Host Verification Receipt** (`[holds]` / `[does not hold]` / `[UNVERIFIED]` + `⚠ Note` if a report omitted Doubts/Fragile Seams).
+- **One-shot early-framing check (never a poll loop):** For a long-running (`>60s`) child, use `sessions.peek(nameOrPath)` in `codemode` (`<15ms` 64 KB-tail check returning `{ status, elapsedSec, lastTool, mutatedFiles, recentThinkingSummary, recentErrors }`). Use `sessions.xray(nameOrPath)` post-run for clean 1-call extraction of `<thinking>` shifts, omitted caveats, tool errors, and mutated files.
+
 ## 5. Multi-Turn Cross-Examination, Zero-Praise Sparring & Independent Breaking
 
 - **Resume and argue across 2–4 short turns (no prompt-and-forget):** Even frontier models carry conventional priors, framing bias, or missed seams in Turn 1. Seed design/review teammates (`challenger`, selective cross-model council) with raw byte outputs and traces rather than your preferred conclusion, treat Turn 1 strictly as an opening hypothesis, and argue across 2–4 short turns (`subagent_send` / `subagent_resume` / `t3_thread_send`) with concrete `path:line` and causal objections until every claim survives scrutiny.

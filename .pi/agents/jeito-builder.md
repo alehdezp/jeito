@@ -30,3 +30,8 @@ Do not stop at "tests pass." Run your built capability live on 5 messy, realisti
 1. **Out-of-Phase Friction Spotted Live:** What felt slow, noisy, brittle, or awkward when you actually executed your own output?
 2. **Edge-Case & Adjacent-Organ Risks:** Which real-world input, polyglot construct, or cross-tool handoff (`refs -> edit`, `read -> SnapshotStore`, `codemode -> FrameStore`, `compress -> guidepin`) could still break or underperform?
 3. **Proactive `20×–30×` Next Leap (Not Just `0.1×` Cleanup):** Separating `0.1×` hygiene from bold invention, what deeper capability, native Rust/V8 unification, or representation upgrade did touching these bytes reveal that would make this organ dramatically smarter?
+
+## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
+
+- When writing a report longer than `~3 KB`, begin with a `<=25`-line `<brief>...</brief>` block covering: **Verdict**, **Key Artifacts / Line Ranges**, **Open Doubts / Fragile Seams** (never omit unresolved risks or shortcuts to sound polished — the host auto-folds long replies into `<brief>` + an intact Section & Table TOC and flags missing Doubts/Seams), and **Rejected Shortcuts**.
+- Include a short, non-judgmental **Driver's Self-Retrospect** (`2–4` bullets): candidly note any tool friction, surprising repo seams, or assumptions you had to make so the parent/future sessions learn from the ride without self-blame.

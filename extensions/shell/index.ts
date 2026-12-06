@@ -44,12 +44,15 @@ import {
   computeChildFramesHostReceipt,
   computeSubagentHostReceipt,
   expandByteZeroJeitoAttach,
+  formatFoldedSubagentEnvelope,
   formatHostReceiptFooter,
   gcExpiredFrameSessions,
   getFrameStore,
   resolveAllowedSubagentSessionFile,
   slugifyAgentName,
+  SUBAGENT_AUTO_FOLD_CHARS,
 } from "./codemode-evidence.ts";
+import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
 import { isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
@@ -746,6 +749,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   let activeV8Repl: V8ReplClient | undefined;
   let bashFrameSeq = 0;
   const sessionFreshTags = new Map<string, string>();
+  const announcedSavedToolsCwds = new Set<string>();
   const recordSessionFreshFile = (rawPath: unknown, hashOrTag: unknown, baseCwd?: string) => {
     if (typeof rawPath !== "string" || !rawPath.trim()) return;
     if (typeof hashOrTag !== "string" || !/^[0-9A-Fa-f]{8,64}$/.test(hashOrTag)) return;
@@ -833,6 +837,21 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             : "");
       if (rawPrompt && rawPrompt.trim()) {
         frameStoreFor(ctx).record({ kind: "prompt", trust: "user", payload: rawPrompt });
+      }
+      // Turn-1 self-advertising for saved project tools (`~/.pi/navigation/projects/<slug>-<hash>/tools/*.ts`)
+      const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? resolve(ctx.cwd) : undefined;
+      if (cwd && !announcedSavedToolsCwds.has(cwd)) {
+        announcedSavedToolsCwds.add(cwd);
+        const savedHint = formatWorkspaceLibsHint(cwd, { savedToolsOnly: true });
+        if (savedHint) {
+          return {
+            message: {
+              customType: "jeito_ws_tools",
+              content: `${savedHint} (call directly in codemode; zero setup required)`,
+              display: false,
+            },
+          };
+        }
       }
     } catch {}
   });
@@ -1716,15 +1735,28 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         msg.details = updatedMessage.details;
         return { message: updatedMessage };
       }
-      const footer = formatHostReceiptFooter(receipt, meta, { abbreviated });
+      const shouldAutoFold = fullReportText.length > SUBAGENT_AUTO_FOLD_CHARS || rawText.length > SUBAGENT_AUTO_FOLD_CHARS;
+      const finalBodyText = shouldAutoFold
+        ? formatFoldedSubagentEnvelope({
+            agentName,
+            fullReportText,
+            meta,
+            receipt,
+            abbreviated,
+          })
+        : `${rawText}\n\n${formatHostReceiptFooter(receipt, meta, { abbreviated })}`;
       const updatedContent = isStringContent
-        ? `${msg.content}\n\n${footer}`
-        : [...(Array.isArray(msg.content) ? msg.content : []), { type: "text", text: `\n\n${footer}` }];
+        ? finalBodyText
+        : shouldAutoFold
+          ? [{ type: "text", text: finalBodyText }]
+          : [...(Array.isArray(msg.content) ? msg.content : []), { type: "text", text: `\n\n${formatHostReceiptFooter(receipt, meta, { abbreviated })}` }];
       const updatedMessage = {
         ...msg,
         content: updatedContent,
         details: {
           ...details,
+          ...(shouldAutoFold ? { resultContent: details.resultContent ?? fullReportText, autoFolded: true } : {}),
+          ...(meta.sectionIndex ? { sectionIndex: meta.sectionIndex } : {}),
           frameHandle: meta.canonicalId,
           framePath: meta.blobPath,
           hostReceipt: receipt,
@@ -1752,6 +1784,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     toolCallMeta.clear();
     activeToolsCalls.clear();
     sessionFreshTags.clear();
+    announcedSavedToolsCwds.clear();
     capabilityLedger.reset();
     session.clearCodemodeCells();
     const nextSid = ctx?.sessionManager?.getSessionId?.();
@@ -1789,6 +1822,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         "t3_thread_send",
         "mcp__t3-code__t3_thread_send",
       ]);
+      const spawnTools = new Set(["subagent", "mcp__t3-code__delegate_task"]);
+      const SUBAGENT_ARCHETYPE_SENTINEL = "Subagent 6-Archetype Prompting";
+      const SUBAGENT_ARCHETYPE_GUIDELINES = [
+        "Subagent 6-Archetype Prompting (match task type; pass {{@sa:...}}/{{@prompt:last}}/attach instead of pasting 100L prose):",
+        "- Brainstorm: give goal + constraints + 'treat sketch as Hypothesis #0; propose 2-3 competing mechanisms incl. subtraction'; omit preferred winner.",
+        "- Research: give exact decision to unblock + date/scope bounds + primary-source bar; omit leading thesis.",
+        "- Red-Team: pass artifact/diff handle + invariants to break; omit author rationale or 'check if this looks good'.",
+        "- Architecture: give non-negotiable constraints + seam boundaries + >=2 options; omit pre-baked file lists.",
+        "- Implementation: give exact disjoint file scope + acceptance check + 'STOP on public contract fork'; omit unrelated history.",
+        "- Blind Validation: pass verbatim user prompt ({{@prompt:last}}) + target artifact/diff ONLY; omit parent hypotheses or builder commentary.",
+        "Long-report contract: ask children writing >3 KB reports to start with a <=25L <brief>...</brief> (verdict, key artifacts, Open Doubts / Fragile Seams); full tables save intact at sa:<slug>.",
+      ];
       const seenTools = [
         ...(Array.isArray(loadout?.declared) ? loadout.declared : []),
         ...(Array.isArray(loadout?.registered) ? loadout.registered : []),
@@ -1812,6 +1857,15 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             items: { type: "string" },
             description: 'Zero-copy frame or file attachments prepended to the task/message (e.g. ["prompt:last", "sa:builder", "file:src/a.ts"]).',
           };
+        }
+        if (spawnTools.has(tool.name) && !Object.isFrozen(tool)) {
+          const existing = Array.isArray(tool.promptGuidelines) ? tool.promptGuidelines : [];
+          const alreadyInjected = existing.some(
+            (line: unknown) => typeof line === "string" && line.includes(SUBAGENT_ARCHETYPE_SENTINEL),
+          );
+          if (!alreadyInjected) {
+            tool.promptGuidelines = [...existing, ...SUBAGENT_ARCHETYPE_GUIDELINES];
+          }
         }
       }
       return undefined;

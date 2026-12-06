@@ -1,7 +1,9 @@
 // Fail-closed <5ms AST import-safety classifier & workspace library discovery for V8 `ws.*`.
 // Uses the real TypeScript parser (`ts.createSourceFile`, pure lex+parse — no type-checker)
 // to verify zero unguarded top-level side effects (transitively across local relative imports).
-import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { isSecretWorkspacePath } from "./secret-redactor.ts";
@@ -22,6 +24,8 @@ export interface WorkspaceLibInfo {
   importSafe: boolean;
   reason?: string;
   violation?: WorkspaceLibViolation;
+  source?: "workspace" | "saved_tool";
+  doc?: string;
   elapsedMs: number;
 }
 
@@ -638,7 +642,14 @@ function formatParamPreview(param: ts.ParameterDeclaration): string {
       const lit = formatTypeLiteralKeys(param.type, isParamOpt);
       if (lit) return lit;
     }
-    return `${isRest ? "..." : ""}${param.name.text}${isParamOpt && !isRest ? "?" : ""}`;
+    const base = `${isRest ? "..." : ""}${param.name.text}${isParamOpt && !isRest ? "?" : ""}`;
+    if (param.type) {
+      const typeText = param.type.getText().replace(/\s+/g, " ").trim();
+      if (typeText && typeText.length <= 24 && !typeText.includes("\n")) {
+        return `${base}: ${typeText}`;
+      }
+    }
+    return base;
   }
   return isParamOpt ? "arg?" : "arg";
 }
@@ -1523,6 +1534,29 @@ export function discoverWorkspaceLibs(
   // Collect per-directory candidate buckets first, then distribute fairly via round-robin
   // so a crowded root directory never starves `./lib/`, `./src/lib/`, `./apply/`, or `./scripts/`.
   const buckets: Array<Array<{ absPath: string; relPath: string; stem: string }>> = [];
+  // Priority bucket: zero-repo-pollution saved project tools (`~/.pi/navigation/projects/<slug>-<hash>/tools/*.ts`)
+  const toolsDir = projectToolsDir(root);
+  const savedToolPaths = new Set<string>();
+  if (existsSync(toolsDir)) {
+    try {
+      const entries = readdirSync(toolsDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !e.name.startsWith("."))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const toolBucket: Array<{ absPath: string; relPath: string; stem: string }> = [];
+      for (const ent of entries) {
+        const name = ent.name;
+        if (name.endsWith(".d.ts")) continue;
+        const ext = extname(name).toLowerCase();
+        if (!ALLOWED_EXTS.has(ext)) continue;
+        const stem = basename(name, ext);
+        if (!stem) continue;
+        const absPath = join(toolsDir, name);
+        savedToolPaths.add(absPath);
+        toolBucket.push({ absPath, relPath: `@tools/${name}`, stem });
+      }
+      if (toolBucket.length > 0) buckets.push(toolBucket);
+    } catch {}
+  }
   for (const relDir of SCAN_DIRS) {
     const dirAbs = join(root, relDir);
     if (!existsSync(dirAbs)) continue;
@@ -1574,7 +1608,24 @@ export function discoverWorkspaceLibs(
   const safeLibs: WorkspaceLibInfo[] = [];
   const unsafeLibs: WorkspaceLibInfo[] = [];
   for (const item of candidateFiles) {
-    const info = classifyModuleImportSafety(item.absPath, { cwd: root, requireExports: true });
+    const isSavedTool = savedToolPaths.has(item.absPath);
+    const info = classifyModuleImportSafety(item.absPath, {
+      cwd: isSavedTool ? toolsDir : root,
+      requireExports: true,
+    });
+    if (isSavedTool) {
+      info.source = "saved_tool";
+      info.relPath = item.relPath;
+      try {
+        const head = readFileSync(item.absPath, "utf8").slice(0, 400);
+        const docMatch = /^\/\*\*\s*([\s\S]*?)\s*\*\//.exec(head.trim());
+        if (docMatch?.[1]) {
+          info.doc = docMatch[1].replace(/^\s*\*\s?/gm, "").replace(/\s+/g, " ").trim().slice(0, 140);
+        }
+      } catch {}
+    } else {
+      info.source = "workspace";
+    }
     candidates.push(info);
     if (info.importSafe) safeLibs.push(info);
     else unsafeLibs.push(info);
@@ -1591,15 +1642,26 @@ export function discoverWorkspaceLibs(
 
 export function formatWorkspaceLibsHint(
   cwd: string,
-  opts: { maxModules?: number; maxExportsPerModule?: number } = {},
+  opts: { maxModules?: number; maxExportsPerModule?: number; savedToolsOnly?: boolean } = {},
 ): string | undefined {
   const maxModules = opts.maxModules ?? 6;
   const maxExportsPerModule = opts.maxExportsPerModule ?? 4;
   const discovered = discoverWorkspaceLibs(cwd);
-  const validSafe = discovered.safeLibs.filter((lib) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(lib.stem));
+  const validSafe = discovered.safeLibs.filter((lib) =>
+    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(lib.stem)
+    && (!opts.savedToolsOnly || lib.source === "saved_tool"),
+  );
   if (validSafe.length === 0) return undefined;
 
   const shown = validSafe.slice(0, maxModules).map((lib) => {
+    if (lib.source === "saved_tool" && lib.signatures[lib.stem]) {
+      const sig = lib.signatures[lib.stem]!;
+      const trimmedSig = sig.replace(/^async\s+/, "");
+      const asyncPrefix = sig.startsWith("async ") ? "async " : "";
+      const argsPart = trimmedSig.startsWith(lib.stem) ? trimmedSig.slice(lib.stem.length) : `(${trimmedSig})`;
+      const docPart = lib.doc ? ` — ${lib.doc}` : "";
+      return `${asyncPrefix}ws.${lib.stem}${argsPart}${docPart}`;
+    }
     const expShown = lib.exports
       .slice(0, maxExportsPerModule)
       .map((name) => lib.signatures[name] ?? name);
@@ -1608,4 +1670,106 @@ export function formatWorkspaceLibsHint(
   });
   const more = validSafe.length > maxModules ? `, +${validSafe.length - maxModules} more` : "";
   return `[Workspace libs: ${shown.join(", ")}${more}]`;
+}
+
+const RESERVED_WS_TOOL_NAMES = new Set([
+  "$save", "$signatures", "__list", "toString", "valueOf", "constructor",
+  "then", "catch", "finally", "toJSON", "inspect", "__proto__", "prototype",
+]);
+
+/** Resolve zero-repo-pollution project tools directory: `~/.pi/navigation/projects/<slug>-<hash>/tools/`. */
+export function projectToolsDir(cwd: string): string {
+  const rawAbs = resolve(cwd || process.cwd());
+  let abs = rawAbs;
+  try {
+    if (existsSync(rawAbs)) abs = realpathSync(rawAbs);
+  } catch {}
+  const rawSlug = basename(abs).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const slug = rawSlug || "project";
+  const hash12 = createHash("sha256").update(abs).digest("hex").slice(0, 12);
+  return join(homedir(), ".pi", "navigation", "projects", `${slug}-${hash12}`, "tools");
+}
+
+function buildSavedToolModuleSource(name: string, fnOrCode: string, doc?: string): string {
+  const cleanDoc = typeof doc === "string" ? doc.trim().replace(/\*\//g, "* /") : "";
+  const docHeader = cleanDoc ? `/** ${cleanDoc} */\n` : "";
+  const trimmed = String(fnOrCode ?? "").trim();
+  if (!trimmed) throw new Error("ws.$save requires a non-empty function or module source string");
+
+  // Already a module with export declarations
+  if (/^\s*export\s+/m.test(trimmed)) {
+    return `${docHeader}${trimmed}\n`;
+  }
+
+  // Named or anonymous function declaration / expression: `(async )?function [fnName](...) { ... }`
+  const fnMatch = /^(async\s+)?function\s*([A-Za-z_$][\w$]*)?\s*(\([\s\S]*)$/.exec(trimmed);
+  if (fnMatch) {
+    const asyncPrefix = fnMatch[1] ?? "";
+    const origName = fnMatch[2];
+    const rest = fnMatch[3]!;
+    if (!origName || origName === name) {
+      return `${docHeader}export ${asyncPrefix}function ${name}${rest}\nexport default ${name};\n`;
+    }
+    return `${docHeader}export ${asyncPrefix}function ${origName}${rest}\nexport { ${origName} as ${name} };\nexport default ${origName};\n`;
+  }
+
+  // Concise method syntax or arrow function: `(args) => ...` or `async (args) => ...` or `x => ...`
+  return `${docHeader}export const ${name} = ${trimmed};\nexport default ${name};\n`;
+}
+
+export interface SaveWorkspaceToolResult {
+  ok: true;
+  name: string;
+  path: string;
+  toolsDir: string;
+  exports: string[];
+  signatures: Record<string, string>;
+  doc?: string;
+}
+
+/**
+ * Save a reusable pure/documented helper into `~/.pi/navigation/projects/<slug>-<hash>/tools/<name>.ts`
+ * (zero git repo pollution!), verify syntax + import-safety fail-closed, and invalidate discovery cache.
+ */
+export function saveWorkspaceTool(
+  cwd: string,
+  name: string,
+  fnOrCode: string,
+  doc?: string,
+): SaveWorkspaceToolResult {
+  const cleanName = String(name ?? "").trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_$]{0,63}$/.test(cleanName) || RESERVED_WS_TOOL_NAMES.has(cleanName)) {
+    throw new Error(`Invalid ws.$save tool name ${JSON.stringify(name)}: must be a valid JS identifier`);
+  }
+  const source = buildSavedToolModuleSource(cleanName, fnOrCode, doc);
+  const toolsDir = projectToolsDir(cwd);
+  mkdirSync(toolsDir, { recursive: true, mode: 0o700 });
+  const destPath = join(toolsDir, `${cleanName}.ts`);
+  const tmpPath = join(toolsDir, `.${cleanName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp.ts`);
+
+  try {
+    writeFileSync(tmpPath, source, { encoding: "utf8", mode: 0o600 });
+    const check = classifyModuleImportSafety(tmpPath, { cwd: toolsDir, requireExports: true });
+    SINGLE_FILE_CACHE.delete(tmpPath);
+    if (!check.importSafe) {
+      try { rmSync(tmpPath, { force: true }); } catch {}
+      throw new Error(`ws.$save("${cleanName}") refused: ${check.reason ?? "module is not import-safe"}`);
+    }
+    renameSync(tmpPath, destPath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+
+  SINGLE_FILE_CACHE.delete(destPath);
+  const finalInfo = classifyModuleImportSafety(destPath, { cwd: toolsDir, requireExports: true });
+  return {
+    ok: true,
+    name: cleanName,
+    path: destPath,
+    toolsDir,
+    exports: finalInfo.exports,
+    signatures: finalInfo.signatures,
+    ...(doc && doc.trim() ? { doc: doc.trim() } : {}),
+  };
 }

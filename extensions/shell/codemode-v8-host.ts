@@ -3,19 +3,22 @@
 // `git.*`, `gh.*`, `fs.*`, `frames.*`, `spill.*`, `lib.*`, `sessions.*`, `intent.*`, `ego.*`, `s1.*`,
 // `FrameStore 50x`, and Pi tools) with >32 KB console.log + return spill into FrameStore.
 import { stripTypeScriptTypes } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type EvidenceStore, formatEvidenceSize } from "./codemode-evidence.ts";
 import type { CodemodeLibStore } from "./codemode-lib.ts";
 import { computeCellHash } from "./codemode-patch.ts";
 import { checkBridgeOpCapability, restoreStructuredToolPayload } from "./codemode-node-bridge.ts";
 import { evaluateProbe, normalizeProbeCallArgs } from "./codemode-resilient-loader.ts";
+import { executeHostS1Op } from "./codemode-s1-fallback.ts";
+import { redactSecretsText } from "./secret-redactor.ts";
 import {
   computeShapeDigest,
   formatReturnForModel,
   sanitizeForSerialization,
 } from "./shape-projector.ts";
 import type { V8ReplHostToolHandler } from "./v8-repl-client.ts";
-import type { V8ReplEvalResponse } from "./v8-repl-worker.ts";
+import type { SessionSnapshotPayload, V8ReplEvalResponse } from "./v8-repl-worker.ts";
 
 export const V8_REPL_SPILL_BYTES = 32 * 1024;
 export const USER_LIB_DISPATCHER_KEY = Symbol.for("pi.jeito.userLibDispatcher.v1");
@@ -95,6 +98,12 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   if (op === "fs.writeJsonAtomic") {
     return { bridgeOp: "fs.writeJsonAtomic", payload: obj0 ?? {} };
   }
+  if (op === "fs.writeBatchAtomic") {
+    return { bridgeOp: "fs.writeBatchAtomic", payload: obj0 ?? {} };
+  }
+  if (op === "ws.saveTool") {
+    return { bridgeOp: "ws.saveTool", payload: obj0 ?? {} };
+  }
 
   // frames.* / spill.*
   if (op === "frames.get" || op === "spill.get") {
@@ -144,6 +153,14 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   }
   if (op === "frames.bundle" || op === "spill.bundle") {
     return { bridgeOp: "spill.bundle", payload: obj0 ?? { header: a0, handles: a1, ...(obj2 ?? {}) } };
+  }
+  if (op === "frames.rank" || op === "spill.rank") {
+    return {
+      bridgeOp: "spill.rank",
+      payload: typeof a0 === "string"
+        ? { id: a0, rubric: String(a1 ?? ""), opts: typeof a2 === "number" ? { topK: a2 } : (obj2 ?? {}) }
+        : (obj0 ?? {}),
+    };
   }
 
   // probe.*
@@ -270,7 +287,7 @@ function normalizeNamespaceOpArgs(op: string, rawArgs: unknown): { bridgeOp: str
   }
 
   // sessions.*
-  if (op === "sessions.digest" || op === "sessions.errors" || op === "sessions.turns") {
+  if (op === "sessions.digest" || op === "sessions.errors" || op === "sessions.turns" || op === "sessions.peek" || op === "sessions.xray") {
     return { bridgeOp: op, payload: typeof a0 === "string" ? { target: a0, ...(obj1 ?? {}) } : (obj0 ?? {}) };
   }
 
@@ -593,6 +610,7 @@ export function createV8ReplHostToolHandler(opts: {
   callKey?: string;
 }): V8ReplHostToolHandler {
   const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, lspCollector, callKey } = opts;
+  let liveRunSeq = 0;
 
   return async (tool: string, args: unknown) => {
     try {
@@ -600,19 +618,21 @@ export function createV8ReplHostToolHandler(opts: {
       if (tool === "sh.recordFrame") {
         const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
         if (callKey) capabilityLedger?.record(callKey, "bash");
+        const output = typeof rec.output === "string"
+          ? rec.output
+          : [typeof rec.stdout === "string" ? rec.stdout : "", typeof rec.stderr === "string" ? rec.stderr : ""]
+              .filter(Boolean)
+              .join("\n");
+        const exitCodeNum = typeof rec.exitCode === "number" ? rec.exitCode : 0;
         if (evidenceStore) {
           try {
-            const output = typeof rec.output === "string"
-              ? rec.output
-              : [typeof rec.stdout === "string" ? rec.stdout : "", typeof rec.stderr === "string" ? rec.stderr : ""]
-                  .filter(Boolean)
-                  .join("\n");
             evidenceStore.record({
               kind: "tool",
               tool: "bash",
               aliases: ["last:bash"],
               trust: "tool",
               payload: output || "(no output)",
+              isError: exitCodeNum !== 0,
               ...(typeof rec.command === "string" && rec.command ? { inputText: rec.command } : {}),
               structuredJson: {
                 id: rec.id,
@@ -626,7 +646,62 @@ export function createV8ReplHostToolHandler(opts: {
             });
           } catch {}
         }
-        return { ok: true, value: { recorded: true } };
+        const liveId = `r_live_${++liveRunSeq}`;
+        return {
+          ok: true,
+          value: { recorded: true },
+          runId: liveId,
+          latestRun: {
+            id: liveId,
+            tool: "bash",
+            text: redactSecretsText(output || "(no output)").slice(0, 2000),
+            exitCode: exitCodeNum,
+            isError: exitCodeNum !== 0,
+            createdAt: new Date().toISOString(),
+          },
+        };
+      }
+      // Direct `s1.{bool,choice,score,filter,rank}` on host (uses modelRegistry.classify or local BM25 fallback)
+      if (tool.startsWith("s1.") && tool !== "s1.localFallback") {
+        const s1Op = tool.slice(3);
+        const arrArgs = Array.isArray(args) ? args : [args];
+        if (callKey) capabilityLedger?.record(callKey, tool);
+        const val = await executeHostS1Op(s1Op, arrArgs, execCtx, signal);
+        return { ok: true, value: val };
+      }
+      // Direct `frames.rank(id, rubric, opts)` / `spill.rank(id, rubric, opts)` via extractRankableItems + host s1.rank
+      if (tool === "frames.rank" || tool === "spill.rank") {
+        const { payload } = normalizeNamespaceOpArgs(tool, args);
+        const rankExtract = resolveBridgeOp("spill.rank");
+        if (typeof rankExtract !== "function") {
+          return { ok: false, error: "Bridge op 'spill.rank' unavailable" };
+        }
+        if (callKey) capabilityLedger?.record(callKey, tool);
+        const extracted = await rankExtract(payload, { ...execCtx, cwd }, signal);
+        if (extracted && typeof extracted === "object" && (extracted as any).ok === false) {
+          return { ok: false, error: String((extracted as any).error || "spill.rank failed") };
+        }
+        const items = Array.isArray((extracted as any)?.items) ? (extracted as any).items : [];
+        if (items.length === 0) return { ok: true, value: [] };
+        const rubric = String(payload.rubric ?? "");
+        const rankOpts = payload.opts && typeof payload.opts === "object" ? payload.opts : undefined;
+        const ranked = (await executeHostS1Op(
+          "rank",
+          [items.map((it: any) => `${String(it?.label ?? "")}\n${String(it?.text ?? "")}`), rubric, rankOpts],
+          execCtx,
+          signal,
+        )) as Array<{ index: number; score: number; _fallback?: string }>;
+        const mapped = (Array.isArray(ranked) ? ranked : []).map((x) => {
+          const src = items[x.index];
+          return {
+            label: src?.label,
+            item: src?.value ?? src?.text,
+            score: x.score,
+            index: x.index,
+            ...(x._fallback ? { _fallback: x._fallback } : {}),
+          };
+        });
+        return { ok: true, value: mapped };
       }
       // Direct `probe("src/a.ts::fn", [arg1, arg2])` or `probe("src/a.ts?__jeito_probe=privFn", [arg1])`
       if (tool === "probe.call") {
@@ -786,6 +861,12 @@ export function createV8ReplHostToolHandler(opts: {
             : undefined;
           return { ok: true, value: raw, ...(mutatedPath ? { mutatedPaths: mutatedPath } : {}) };
         }
+        if (tool === "fs.writeBatchAtomic") {
+          const filesList = raw && typeof raw === "object" && Array.isArray((raw as any).files)
+            ? ((raw as any).files as Array<any>).map((f) => f?.path).filter((p): p is string => typeof p === "string" && p.length > 0).map((p) => resolve(cwd, p))
+            : undefined;
+          return { ok: true, value: raw, ...(filesList && filesList.length > 0 ? { mutatedPaths: filesList } : {}) };
+        }
         return { ok: true, value: raw };
       }
 
@@ -851,9 +932,20 @@ export function createV8ReplHostToolHandler(opts: {
         val = cloned;
       }
       const pathMeta = extractPathsFromToolArgs(tool, args);
+      const liveId = `r_live_${++liveRunSeq}`;
+      const latestRun: Record<string, unknown> = {
+        id: liveId,
+        tool,
+        text: redactSecretsText(text || (typeof val === "string" ? val : "")).slice(0, 2000),
+        ...(val && typeof val === "object" ? { data: sanitizeForSerialization(val) } : {}),
+        isError: false,
+        createdAt: new Date().toISOString(),
+      };
       return {
         ok: true,
         value: val,
+        runId: liveId,
+        latestRun,
         ...pathMeta,
       };
     } catch (err) {
@@ -917,6 +1009,143 @@ function extractForwardedImagesFromValue(
     if (next !== cur) changed = true;
   }
   return changed ? clone : val;
+}
+
+export function buildLiveSessionSnapshot(
+  ctx: any,
+  evidenceStore: EvidenceStore | undefined,
+  sessionDir: string,
+): SessionSnapshotPayload {
+  const sessionId = typeof ctx?.sessionManager?.getSessionId === "function"
+    ? String(ctx.sessionManager.getSessionId() || "")
+    : (evidenceStore?.sessionKey ?? "");
+  const prompts: Array<Record<string, unknown>> = [];
+  const turns: Array<Record<string, unknown>> = [];
+  const runs: Array<Record<string, unknown>> = [];
+  const errors: Array<Record<string, unknown>> = [];
+  const human: Array<Record<string, unknown>> = [];
+
+  const extractBlocksText = (content: unknown): string => {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content
+      .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+      .map((b: any) => b.text)
+      .join("\n");
+  };
+  const extractBlocksThinking = (content: unknown): string => {
+    if (!Array.isArray(content)) return "";
+    return content
+      .filter((b: any) => b && b.type === "thinking" && typeof (b.thinking ?? b.text) === "string")
+      .map((b: any) => String(b.thinking ?? b.text))
+      .join("\n");
+  };
+
+  // 1. Pull user prompts & assistant turns (including thinking) from ctx.sessionManager.getBranch() when available
+  try {
+    const branch = typeof ctx?.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : undefined;
+    if (Array.isArray(branch) && branch.length > 0) {
+      const slice = branch.length > 200 ? branch.slice(-200) : branch;
+      let turnNo = 0;
+      let uSeq = 0;
+      let aSeq = 0;
+      for (const entry of slice) {
+        if (!entry || entry.type !== "message" || !entry.message) continue;
+        const msg = entry.message;
+        const role = String(msg.role ?? "");
+        if (role === "system") continue;
+        turnNo++;
+        if (role === "user") {
+          const txt = redactSecretsText(extractBlocksText(msg.content)).slice(0, 2000);
+          if (txt.trim()) {
+            const rec = {
+              id: `u${++uSeq}`,
+              turn: turnNo,
+              text: txt,
+              ...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
+            };
+            prompts.push(rec);
+            human.push({ ...rec, id: `h${uSeq}` });
+          }
+        } else if (role === "assistant") {
+          const txt = redactSecretsText(extractBlocksText(msg.content)).slice(0, 2000);
+          const think = redactSecretsText(extractBlocksThinking(msg.content)).slice(0, 2000);
+          if (txt.trim() || think.trim()) {
+            turns.push({
+              id: `a${++aSeq}`,
+              turn: turnNo,
+              text: txt,
+              ...(think ? { thinking: think } : {}),
+              ...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
+            });
+          }
+        }
+      }
+    }
+  } catch {}
+
+  // 2. Populate runs, errors, and fallback prompts from FrameStore (frames.sqlite)
+  if (evidenceStore) {
+    try {
+      const listed = evidenceStore.list();
+      const chronological = [...(listed.items ?? [])].reverse().slice(-100);
+      let rSeq = 0;
+      let uSeq = prompts.length;
+      for (const meta of chronological) {
+        if (meta.storage === "tombstone") continue;
+        const frameKind = meta.frameKind ?? "tool";
+        const canonicalId = meta.canonicalId ?? meta.id ?? "";
+        let textSnippet = meta.preview || "";
+        const backingFile = meta.blobPath && existsSync(meta.blobPath)
+          ? meta.blobPath
+          : (meta.externalPath && existsSync(meta.externalPath) ? meta.externalPath : undefined);
+        if (backingFile && meta.bytes <= 32 * 1024) {
+          try {
+            textSnippet = redactSecretsText(readFileSync(backingFile, "utf8")).slice(0, 2000);
+          } catch {}
+        }
+        if (frameKind === "prompt") {
+          if (prompts.length === 0 || !prompts.some((p) => String(p.text ?? "").startsWith(textSnippet.slice(0, 60)))) {
+            const rec = {
+              id: `u${++uSeq}`,
+              frameId: canonicalId,
+              turn: meta.turn ?? uSeq,
+              text: redactSecretsText(textSnippet),
+              createdAt: meta.createdAt,
+            };
+            prompts.push(rec);
+            human.push({ ...rec, id: `h${uSeq}` });
+          }
+          continue;
+        }
+        const runRec: Record<string, unknown> = {
+          id: `r${++rSeq}`,
+          frameId: canonicalId,
+          tool: meta.tool ?? frameKind,
+          kind: frameKind,
+          trust: meta.trust,
+          aliases: meta.aliases,
+          turn: meta.turn ?? 0,
+          text: redactSecretsText(textSnippet),
+          ...(backingFile ? { file: backingFile } : {}),
+          isError: Boolean(meta.isError),
+          createdAt: meta.createdAt,
+        };
+        runs.push(runRec);
+        if (meta.isError) errors.push(runRec);
+      }
+    } catch {}
+  }
+
+  return {
+    sessionId,
+    sessionDir,
+    prompts,
+    turns,
+    runs,
+    errors,
+    human,
+  };
 }
 
 export function formatV8ReplResult(

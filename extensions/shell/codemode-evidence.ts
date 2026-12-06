@@ -24,6 +24,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { isSecretWorkspacePath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { parseDataSelector, sliceAndProject } from "./shape-projector.ts";
 import { formatCommandFamilyDeltaHeader } from "./shell-output.mjs";
 
 export const CODEMODE_MAX_OUTPUT_TOKENS = 10_500;
@@ -862,6 +863,22 @@ function parseEvidencePath(expr: string): PathToken[] {
 
 export function queryEvidencePath(data: unknown, pathExpr?: string): unknown {
   if (!pathExpr || !String(pathExpr).trim() || String(pathExpr).trim() === "$") return data;
+  const trimmedExpr = String(pathExpr).trim();
+  // Wire Layer-C predicate & column-projection selectors (e.g. `rows[status=error]{id,msg}`, `::items[price>10]{name}`)
+  const hasPredicateOrProjection =
+    trimmedExpr.startsWith("::")
+    || /\{[^}]+\}/.test(trimmedExpr)
+    || /\[[^\]]*(?:!=|>=|<=|~=|~|==|=|>|<)[^\]]*\]/.test(trimmedExpr);
+  if (hasPredicateOrProjection) {
+    const parsedSel = parseDataSelector(trimmedExpr);
+    if (parsedSel) {
+      const projected = sliceAndProject(data, trimmedExpr, {
+        maxRows: 500,
+        blobThresholdBytes: 1_000_000,
+      });
+      return projected.rows;
+    }
+  }
   const tokens = parseEvidencePath(pathExpr);
   let cur: any = data;
   let mapped = false;
@@ -926,6 +943,30 @@ export interface HostReceipt {
   claimMismatch?: string;
 }
 
+export interface MarkdownTableSpan {
+  startLine: number;
+  endLine: number;
+  rowCount: number;
+  columns: number;
+  headerPreview?: string;
+}
+
+export interface MarkdownSectionSpan {
+  level: number;
+  heading: string;
+  startLine: number;
+  endLine: number;
+  tables: MarkdownTableSpan[];
+}
+
+export interface MarkdownSectionIndex {
+  totalLines: number;
+  sections: MarkdownSectionSpan[];
+  tables: MarkdownTableSpan[];
+  hasBriefTag: boolean;
+  hasDoubtsSection: boolean;
+}
+
 export interface FrameMeta {
   canonicalId: string;
   aliases: string[];
@@ -956,6 +997,7 @@ export interface FrameMeta {
   turn?: number;
   fileHashes?: Record<string, string>;
   receipt?: HostReceipt;
+  sectionIndex?: MarkdownSectionIndex;
   inputHash?: string;
   inputBlobPath?: string;
   structuredBlobPath?: string;
@@ -1689,37 +1731,101 @@ function readParentSessionIdFromJsonl(sessionFile?: string): string | undefined 
   return undefined;
 }
 
-function buildSafeFts5Query(rawPattern: string, isRegexMode: boolean): string | null {
+const FRAMES_TRIGRAM_MAX_BYTES = 512 * 1024;
+const FRAMES_SEARCH_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
+  "could", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+  "if", "in", "into", "is", "it", "its", "just", "may", "might", "more",
+  "most", "no", "nor", "not", "of", "on", "or", "our", "out", "over",
+  "should", "so", "some", "such", "than", "that", "the", "their", "them",
+  "then", "there", "these", "they", "this", "those", "through", "to", "too",
+  "under", "up", "very", "was", "we", "were", "what", "when", "where",
+  "which", "while", "who", "whom", "why", "will", "with", "would", "you", "your",
+]);
+
+function stemSimpleEnglish(word: string): string {
+  const w = word.toLowerCase();
+  if (w.length <= 3) return w;
+  if (w.endsWith("ies") && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith("ing") && w.length > 5) return w.slice(0, -3);
+  if (w.endsWith("ed") && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith("es") && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith("s") && !w.endsWith("ss") && w.length > 3) return w.slice(0, -1);
+  return w;
+}
+
+interface TieredFtsPlan {
+  phraseQuery: string | null;
+  andQuery: string | null;
+  orQuery: string | null;
+  trigramQuery: string | null;
+  contentTokens: string[];
+  stems: string[];
+}
+
+function buildTieredFts5Plan(rawPattern: string, isRegexMode: boolean): TieredFtsPlan {
   const s = String(rawPattern ?? "").trim();
-  if (!s) return null;
+  if (!s) {
+    return { phraseQuery: null, andQuery: null, orQuery: null, trigramQuery: null, contentTokens: [], stems: [] };
+  }
   // Pure alternation like `FAIL|Error:` -> safe OR query
   if (isRegexMode && s.includes("|") && !/[?*+\\[\]{}()^$]/.test(s)) {
     const branches = s.split("|").map((b) => b.trim()).filter(Boolean);
     const branchQueries: string[] = [];
+    const allTokens: string[] = [];
     for (const branch of branches.slice(0, 8)) {
       const toks = [...branch.matchAll(/[A-Za-z0-9_]{2,}/g)].map((m) => m[0]!);
-      if (toks.length === 0) return null;
+      if (toks.length === 0) {
+        return { phraseQuery: null, andQuery: null, orQuery: null, trigramQuery: null, contentTokens: [], stems: [] };
+      }
+      allTokens.push(...toks);
       branchQueries.push(toks.slice(0, 4).map((t) => `"${t.replace(/"/g, '""')}"*`).join(" AND "));
     }
-    return branchQueries.length > 0 ? branchQueries.map((q) => `(${q})`).join(" OR ") : null;
+    const combined = branchQueries.length > 0 ? branchQueries.map((q) => `(${q})`).join(" OR ") : null;
+    const uniq = [...new Set(allTokens.map((t) => t.toLowerCase()))];
+    return {
+      phraseQuery: null,
+      andQuery: combined,
+      orQuery: null,
+      trigramQuery: null,
+      contentTokens: uniq,
+      stems: [...new Set(uniq.map(stemSimpleEnglish))],
+    };
   }
   // If genuine regex metacharacters with quantifiers/escapes/char-classes are active, let fallback scan handle accurately
   if (isRegexMode && /[?*+\\[\]{}|]/.test(s)) {
-    return null;
+    return { phraseQuery: null, andQuery: null, orQuery: null, trigramQuery: null, contentTokens: [], stems: [] };
   }
-  // Extract safe alphanumeric tokens (>=2 chars) and quote every token so FTS5 operators (AND/OR/NOT/NEAR) & punctuation never cause syntax errors.
-  const tokens: string[] = [];
-  const seen = new Set<string>();
+  const rawTokens: string[] = [];
+  const seenRaw = new Set<string>();
   for (const m of s.matchAll(/[A-Za-z0-9_]{2,}/g)) {
     const tok = m[0]!;
     const lower = tok.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    tokens.push(`"${tok.replace(/"/g, '""')}"*`);
-    if (tokens.length >= 8) break;
+    if (seenRaw.has(lower)) continue;
+    seenRaw.add(lower);
+    rawTokens.push(tok);
+    if (rawTokens.length >= 12) break;
   }
-  if (tokens.length === 0) return null;
-  return tokens.join(" AND ");
+  const nonStop = rawTokens.filter((t) => !FRAMES_SEARCH_STOPWORDS.has(t.toLowerCase()));
+  const effective = (nonStop.length > 0 ? nonStop : rawTokens).slice(0, 8);
+  const quoted = effective.map((t) => `"${t.replace(/"/g, '""')}"*`);
+  const phraseQuery = rawTokens.length >= 2 && !isRegexMode
+    ? `"${s.replace(/"/g, '""')}"`
+    : null;
+  const andQuery = quoted.length > 0 ? quoted.join(" AND ") : null;
+  const orQuery = quoted.length >= 2 ? quoted.join(" OR ") : null;
+  const trigramQuery = !isRegexMode && s.length >= 3
+    ? `"${s.replace(/"/g, '""')}"`
+    : null;
+  const lowerContent = effective.map((t) => t.toLowerCase());
+  return {
+    phraseQuery,
+    andQuery,
+    orQuery,
+    trigramQuery,
+    contentTokens: lowerContent,
+    stems: [...new Set(lowerContent.map(stemSimpleEnglish))],
+  };
 }
 
 function computeOrderedLineDiff(
@@ -1932,6 +2038,20 @@ export class EvidenceStore {
         aliases,
         content,
         tokenize='unicode61'
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS frames_fts_porter USING fts5(
+        frame_id UNINDEXED,
+        tool,
+        aliases,
+        content,
+        tokenize='porter unicode61'
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS frames_fts_trigram USING fts5(
+        frame_id UNINDEXED,
+        tool,
+        aliases,
+        content,
+        tokenize='trigram'
       );
     `);
     // Additive migration for pre-v8 frames.sqlite databases
@@ -2247,18 +2367,41 @@ export class EvidenceStore {
 
     // Index strictly non-tombstone, redacted content in FTS5
     db.prepare("DELETE FROM frames_fts WHERE frame_id = ?").run(meta.canonicalId);
+    try { db.prepare("DELETE FROM frames_fts_porter WHERE frame_id = ?").run(meta.canonicalId); } catch {}
+    try { db.prepare("DELETE FROM frames_fts_trigram WHERE frame_id = ?").run(meta.canonicalId); } catch {}
     if (meta.storage !== "tombstone" && typeof ftsContent === "string" && ftsContent.length > 0) {
       let safeContent = redactSecretsText(stripAcpTags(ftsContent));
-      if (Buffer.byteLength(safeContent, "utf8") > MAX_FTS_CONTENT_BYTES) {
+      const safeBytes = Buffer.byteLength(safeContent, "utf8");
+      if (safeBytes > MAX_FTS_CONTENT_BYTES) {
         const halfChars = Math.floor((MAX_FTS_CONTENT_BYTES - 128) / 2);
         safeContent = `${safeContent.slice(0, halfChars)}\n...[middle omitted]...\n${safeContent.slice(-halfChars)}`;
       }
+      const toolCol = meta.tool ?? meta.kind;
+      const aliasCol = meta.aliases.join(" ");
       db.prepare("INSERT INTO frames_fts (frame_id, tool, aliases, content) VALUES (?, ?, ?, ?)").run(
         meta.canonicalId,
-        meta.tool ?? meta.kind,
-        meta.aliases.join(" "),
+        toolCol,
+        aliasCol,
         safeContent,
       );
+      try {
+        db.prepare("INSERT INTO frames_fts_porter (frame_id, tool, aliases, content) VALUES (?, ?, ?, ?)").run(
+          meta.canonicalId,
+          toolCol,
+          aliasCol,
+          safeContent,
+        );
+      } catch {}
+      if (safeBytes <= FRAMES_TRIGRAM_MAX_BYTES) {
+        try {
+          db.prepare("INSERT INTO frames_fts_trigram (frame_id, tool, aliases, content) VALUES (?, ?, ?, ?)").run(
+            meta.canonicalId,
+            toolCol,
+            aliasCol,
+            safeContent,
+          );
+        } catch {}
+      }
     }
 
     // Auto-pin high-salience handles (ev_xxx spills, web:K fetches, sa:<slug>#N subagents)
@@ -2474,6 +2617,8 @@ export class EvidenceStore {
         try {
           db.prepare("DELETE FROM frames WHERE canonical_id = ?").run(victim.canonicalId);
           db.prepare("DELETE FROM frames_fts WHERE frame_id = ?").run(victim.canonicalId);
+          try { db.prepare("DELETE FROM frames_fts_porter WHERE frame_id = ?").run(victim.canonicalId); } catch {}
+          try { db.prepare("DELETE FROM frames_fts_trigram WHERE frame_id = ?").run(victim.canonicalId); } catch {}
         } catch {}
       }
     }
@@ -2817,6 +2962,7 @@ export class EvidenceStore {
         this.atomicWriteFile(`sa-${slug}.md`, raw, false);
       } catch {}
     }
+    const sectionIndex = input.kind === "subagent" ? parseMarkdownSectionAndTableIndex(raw) : undefined;
     const meta: FrameMeta = {
       canonicalId,
       aliases,
@@ -2850,6 +2996,7 @@ export class EvidenceStore {
       ...(length !== undefined ? { length } : {}),
       ...(input.fileHashes ? { fileHashes: input.fileHashes } : {}),
       ...(input.receipt ? { receipt: input.receipt } : {}),
+      ...(sectionIndex ? { sectionIndex } : {}),
       ...(input.kind === "evidence" ? { id: canonicalId } : {}),
       ...extraMetaFields,
     };
@@ -3639,7 +3786,37 @@ export class EvidenceStore {
     const timeoutMs = Math.max(25, Math.min(2000, Math.floor(Number(opts.timeoutMs) || (useWorkerRegex ? 150 : 250))));
     const deadline = Date.now() + timeoutMs;
     const needle = caseSensitive ? rawPattern : rawPattern.toLowerCase();
-    const ftsQuery = useWorkerRegex ? null : buildSafeFts5Query(rawPattern, useRegex);
+    const ftsPlan = useWorkerRegex
+      ? { phraseQuery: null, andQuery: null, orQuery: null, trigramQuery: null, contentTokens: [], stems: [] }
+      : buildTieredFts5Plan(rawPattern, useRegex);
+    const hasAnyFtsQuery = Boolean(ftsPlan.phraseQuery || ftsPlan.andQuery || ftsPlan.orQuery || ftsPlan.trigramQuery);
+
+    const scoreConceptualLine = (safeLine: string): { score: number; idx: number; len: number } | null => {
+      if (ftsPlan.contentTokens.length === 0) return null;
+      const hay = safeLine.toLowerCase();
+      let matched = 0;
+      let firstIdx = -1;
+      let firstLen = 1;
+      for (let ti = 0; ti < ftsPlan.contentTokens.length; ti++) {
+        const tok = ftsPlan.contentTokens[ti]!;
+        const stem = ftsPlan.stems[ti] ?? tok;
+        let pos = hay.indexOf(tok);
+        let len = tok.length;
+        if (pos < 0 && stem.length >= 3 && stem !== tok) {
+          pos = hay.indexOf(stem);
+          len = stem.length;
+        }
+        if (pos >= 0) {
+          matched++;
+          if (firstIdx < 0 || pos < firstIdx) {
+            firstIdx = pos;
+            firstLen = len;
+          }
+        }
+      }
+      if (matched === 0) return null;
+      return { score: matched / ftsPlan.contentTokens.length, idx: firstIdx, len: firstLen };
+    };
 
     const matchLine = (safeLine: string): { idx: number; len: number } | null => {
       const hay = caseSensitive ? safeLine : safeLine.toLowerCase();
@@ -3760,14 +3937,43 @@ export class EvidenceStore {
     const searchOneDb = async (db: DatabaseSync, source: "self" | "parent", depth: number) => {
       if (hits.length >= limit || timedOut) return;
       let candidateIds: string[] | null = null;
-      if (ftsQuery) {
-        try {
-          const ftsRows = toolFilter
-            ? db.prepare("SELECT frame_id FROM frames_fts WHERE frames_fts MATCH ? AND tool = ? ORDER BY bm25(frames_fts) LIMIT ?").all(ftsQuery, toolFilter, limit * 4)
-            : db.prepare("SELECT frame_id FROM frames_fts WHERE frames_fts MATCH ? ORDER BY bm25(frames_fts) LIMIT ?").all(ftsQuery, limit * 4);
-          candidateIds = (ftsRows as Array<{ frame_id: string }>).map((r) => r.frame_id);
-        } catch {
-          candidateIds = null;
+      const ftsCandidateSet = new Set<string>();
+      if (hasAnyFtsQuery) {
+        const RRF_K = 60;
+        const rrfScores = new Map<string, number>();
+        const runFtsLane = (table: string, query: string | null, weight: number) => {
+          if (!query) return;
+          try {
+            const sql = toolFilter
+              ? `SELECT frame_id FROM ${table} WHERE ${table} MATCH ? AND tool = ? ORDER BY bm25(${table}) LIMIT ?`
+              : `SELECT frame_id FROM ${table} WHERE ${table} MATCH ? ORDER BY bm25(${table}) LIMIT ?`;
+            const rows = (toolFilter
+              ? db.prepare(sql).all(query, toolFilter, limit * 4)
+              : db.prepare(sql).all(query, limit * 4)) as Array<{ frame_id: string }>;
+            for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+              const fid = rows[rIdx]!.frame_id;
+              rrfScores.set(fid, (rrfScores.get(fid) ?? 0) + weight / (RRF_K + rIdx + 1));
+            }
+          } catch {}
+        };
+        // Tiered Porter + Unicode61 (exact phrase > AND > OR BM25) fused with Trigram via RRF
+        runFtsLane("frames_fts_porter", ftsPlan.phraseQuery, 2.2);
+        runFtsLane("frames_fts", ftsPlan.phraseQuery, 1.8);
+        runFtsLane("frames_fts_porter", ftsPlan.andQuery, 1.6);
+        runFtsLane("frames_fts", ftsPlan.andQuery, 1.3);
+        runFtsLane("frames_fts_trigram", ftsPlan.trigramQuery, 1.9);
+        if (ftsPlan.orQuery && rrfScores.size < limit * 2) {
+          runFtsLane("frames_fts_porter", ftsPlan.orQuery, 0.9);
+          runFtsLane("frames_fts", ftsPlan.orQuery, 0.7);
+        }
+        if (rrfScores.size > 0) {
+          candidateIds = [...rrfScores.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, limit * 4)
+            .map(([fid]) => fid);
+          for (const cid of candidateIds) ftsCandidateSet.add(cid);
+        } else {
+          candidateIds = [];
         }
       }
 
@@ -3845,6 +4051,34 @@ export class EvidenceStore {
                 });
               }
             }
+            // Conceptual / Porter-stemmed line fallback when FTS5 (Porter/OR/Trigram) matched the frame
+            // but no single line contained the literal multi-word query phrase verbatim.
+            if (
+              frameMatchCount === 0
+              && !forceLiteral
+              && !useRegex
+              && ftsCandidateSet.has(meta.canonicalId)
+              && ftsPlan.contentTokens.length >= 1
+            ) {
+              const scoredLines: Array<{ line: number; score: number; text: string }> = [];
+              for (let i = 0; i < lines.length; i++) {
+                const origLine = mapSnapshotIndexToOriginalLine(i, meta);
+                if (origLine === null) continue;
+                const safeLine = redactSecretsText(lines[i]!);
+                const cHit = scoreConceptualLine(safeLine);
+                if (!cHit) continue;
+                frameMatchCount++;
+                scoredLines.push({
+                  line: origLine,
+                  score: cHit.score,
+                  text: buildSnippetWindow(safeLine, cHit.idx, cHit.len, MAX_SNIPPET_CHARS),
+                });
+              }
+              scoredLines.sort((a, b) => b.score - a.score || a.line - b.line);
+              for (const sl of scoredLines.slice(0, 5)) {
+                matchedLines.push({ line: sl.line, text: sl.text });
+              }
+            }
             recordFrameHit(meta, source, depth, frameMatchCount, matchedLines);
           }
         }
@@ -3897,7 +4131,7 @@ export class EvidenceStore {
       }
 
       // Seamless fallback scan if FTS5 yielded 0 verified hits (e.g., infix substring, 1-char tokens, punctuation-only, or regex quantifiers)
-      if (!timedOut && (hits.length === 0 || (!ftsQuery && hits.length < limit))) {
+      if (!timedOut && (hits.length === 0 || (!hasAnyFtsQuery && hits.length < limit))) {
         try {
           const fallbackRows = toolFilter
             ? db.prepare(`
@@ -5032,7 +5266,7 @@ export function isTelemetryUnavailableReceipt(receipt: HostReceipt): boolean {
 export function formatHostReceiptFooter(
   receipt: HostReceipt,
   meta: FrameMeta,
-  opts: { abbreviated?: boolean } = {},
+  opts: { abbreviated?: boolean; includeVerificationState?: boolean; missingDoubtsNote?: boolean } = {},
 ): string {
   const shaPart = receipt.gitSha ? `sha=${receipt.gitSha}` : "sha=n/a";
   const diffPart = receipt.diffStat ? `diff=${receipt.diffStat}` : "diff=n/a";
@@ -5066,8 +5300,292 @@ export function formatHostReceiptFooter(
         `[Host receipt: toolErrors=${receipt.toolErrors} | nonZeroBashExits=${exitList} | tests=${testPart}]`,
         `[Host receipt: handle=${meta.canonicalId} (alias ${aliasSlug}, sa:last) | ${statusPart}]`,
       ];
+  if (opts.includeVerificationState) {
+    let mutState: string;
+    let testState: string;
+    let exitState: string;
+    if (telemetryUnavailable) {
+      mutState = "[UNVERIFIED]";
+      testState = "[UNVERIFIED]";
+      exitState = "[UNVERIFIED]";
+    } else {
+      mutState = receipt.status === "aborted" || receipt.status === "failed"
+        ? "[does not hold]"
+        : "[holds]";
+      testState = receipt.claimMismatch || receipt.testsObserved.failed > 0 || (receipt.testsObserved.lastExitCode !== null && receipt.testsObserved.lastExitCode !== 0)
+        ? "[does not hold]"
+        : (receipt.testsObserved.passed > 0 && receipt.testsObserved.lastExitCode === 0 ? "[holds]" : "[UNVERIFIED]");
+      exitState = receipt.nonZeroBashExits.length > 0
+        ? "[does not hold]"
+        : (receipt.status === "verified" ? "[holds]" : "[UNVERIFIED]");
+    }
+    lines.push(`[Verification: mutations=${mutState} | tests=${testState} | exits=${exitState}]`);
+  }
+  if (opts.missingDoubtsNote) {
+    lines.push("⚠ Note: no explicit Doubts/Fragile-Seams section in report");
+  }
   if (opts.abbreviated && meta.blobPath) {
     lines.push(`(Full un-abbreviated report: ${meta.blobPath} | spill.slice("${aliasSlug}", 1, 120))`);
   }
   return lines.join("\n");
+}
+
+export const SUBAGENT_AUTO_FOLD_CHARS = 3500;
+const MD_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+const MD_TABLE_SEP_RE = /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+const DOUBTS_OR_SEAMS_RE = /\b(?:open\s+doubts?|doubts?|fragile\s+seams?|risks?|caveats?|limitations?|unresolved|rejected\s+shortcuts?|trade-?offs?|weaknesses?|edge[- ]cases?|uncertaint(?:y|ies)|self[- ]retrospect)\b/i;
+
+/** Parse headings and intact Markdown tables (ignoring fenced code blocks) into a 1-based line-range map. */
+export function parseMarkdownSectionAndTableIndex(markdown: string): MarkdownSectionIndex {
+  const lines = String(markdown ?? "").split(/\r?\n/);
+  const totalLines = lines.length;
+  const rawHeadings: Array<{ level: number; heading: string; startLine: number }> = [];
+  const tables: MarkdownTableSpan[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (let i = 0; i < totalLines; i++) {
+    const line = lines[i]!;
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    const hm = MD_HEADING_RE.exec(line);
+    if (hm) {
+      rawHeadings.push({
+        level: hm[1]!.length,
+        heading: hm[2]!.trim(),
+        startLine: i + 1,
+      });
+      continue;
+    }
+
+    // Markdown table: header row containing `|` followed immediately by a separator row
+    if (
+      i + 1 < totalLines
+      && line.includes("|")
+      && MD_TABLE_SEP_RE.test(lines[i + 1]!)
+    ) {
+      const startLine = i + 1;
+      const headerCols = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      let endIdx = i + 1;
+      let rowCount = 0;
+      while (endIdx + 1 < totalLines) {
+        const nextLine = lines[endIdx + 1]!;
+        if (!nextLine.trim() || !nextLine.includes("|") || /^\s*(`{3,}|~{3,})/.test(nextLine) || MD_HEADING_RE.test(nextLine)) {
+          break;
+        }
+        endIdx++;
+        rowCount++;
+      }
+      tables.push({
+        startLine,
+        endLine: endIdx + 1,
+        rowCount,
+        columns: headerCols.length,
+        headerPreview: headerCols.slice(0, 4).join(" | ").slice(0, 80),
+      });
+      i = endIdx;
+    }
+  }
+
+  const sections: MarkdownSectionSpan[] = rawHeadings.map((h, idx) => {
+    let endLine = totalLines;
+    for (let j = idx + 1; j < rawHeadings.length; j++) {
+      if (rawHeadings[j]!.level <= h.level) {
+        endLine = rawHeadings[j]!.startLine - 1;
+        break;
+      }
+    }
+    if (endLine < h.startLine) endLine = h.startLine;
+    return {
+      level: h.level,
+      heading: h.heading,
+      startLine: h.startLine,
+      endLine,
+      tables: [],
+    };
+  });
+  // Attach each table strictly to its innermost (most specific) enclosing section
+  for (const t of tables) {
+    let owner: MarkdownSectionSpan | undefined;
+    for (const sec of sections) {
+      if (t.startLine >= sec.startLine && t.endLine <= sec.endLine) {
+        if (!owner || sec.level >= owner.level || (sec.endLine - sec.startLine) < (owner.endLine - owner.startLine)) {
+          owner = sec;
+        }
+      }
+    }
+    if (owner) owner.tables.push(t);
+  }
+
+  const hasBriefTag = /<brief>[\s\S]*?<\/brief>/i.test(markdown);
+  const hasDoubtsSection = sections.some((s) => DOUBTS_OR_SEAMS_RE.test(s.heading))
+    || /(?:^|\n)\s*(?:[-*]\s*)?\*\*[^*\n]*(?:doubts?|fragile\s+seams?|risks?|caveats?|limitations?|unresolved|rejected\s+shortcuts?|trade-?offs?|self[- ]retrospect)[^*\n]*\*\*/i.test(markdown);
+
+  return { totalLines, sections, tables, hasBriefTag, hasDoubtsSection };
+}
+
+/** Format a compact, line-addressed Section & Table TOC for a saved subagent report. */
+export function formatMarkdownSectionToc(index: MarkdownSectionIndex, maxEntries = 18): string {
+  const lines: string[] = [];
+  const attachedTables = new Set<MarkdownTableSpan>();
+  for (const sec of index.sections.slice(0, maxEntries)) {
+    const hashes = "#".repeat(Math.min(4, Math.max(1, sec.level)));
+    const tableNote = sec.tables.length > 0
+      ? " · " + sec.tables.map((t) => `Table (${t.rowCount} rows) [L${t.startLine}..${t.endLine}]`).join(", ")
+      : "";
+    for (const t of sec.tables) attachedTables.add(t);
+    lines.push(`${hashes} ${sec.heading} [L${sec.startLine}..${sec.endLine}]${tableNote}`);
+  }
+  if (index.sections.length > maxEntries) {
+    lines.push(`… (+${index.sections.length - maxEntries} more sections)`);
+  }
+  const orphanTables = index.tables.filter((t) => !attachedTables.has(t));
+  for (const t of orphanTables.slice(0, 6)) {
+    lines.push(`Table (${t.rowCount} rows${t.headerPreview ? `: ${t.headerPreview}` : ""}) [L${t.startLine}..${t.endLine}]`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Extract an intact <=maxLines brief from a subagent report:
+ * - Prefers an explicit `<brief>...</brief>` block.
+ * - Otherwise builds an intact Lead Summary + Recommendations excerpt.
+ * - NEVER slices inside a Markdown table or fenced code block!
+ */
+export function extractSubagentBrief(
+  fullReportText: string,
+  aliasSlug: string,
+  opts: { maxLines?: number; index?: MarkdownSectionIndex } = {},
+): { briefText: string; fromBriefTag: boolean } {
+  const maxLines = Math.max(8, Math.min(40, opts.maxLines ?? 30));
+  const raw = String(fullReportText ?? "");
+  const index = opts.index ?? parseMarkdownSectionAndTableIndex(raw);
+
+  const tableSafeSlice = (text: string, lineCap: number, tableList: MarkdownTableSpan[], lineOffset = 0, charCap = 1800): string => {
+    const srcLines = text.split(/\r?\n/);
+    const out: string[] = [];
+    let usedChars = 0;
+    let inFence = false;
+    let fenceStartOutIdx = -1;
+    for (let i = 0; i < srcLines.length; i++) {
+      if (out.length >= lineCap || usedChars >= charCap) break;
+      const absLine = i + 1 + lineOffset;
+      const table = tableList.find((t) => t.startLine === absLine);
+      if (table) {
+        const tableLen = table.endLine - table.startLine + 1;
+        if (tableLen <= 6 && out.length + tableLen <= lineCap) {
+          for (let tl = table.startLine; tl <= table.endLine; tl++) {
+            const rowStr = srcLines[tl - 1 - lineOffset] ?? "";
+            out.push(rowStr);
+            usedChars += rowStr.length + 1;
+          }
+        } else {
+          const note = `*(Table (${table.rowCount} rows) at L${table.startLine}..${table.endLine} — pull intact via read("${aliasSlug}:${table.startLine}..${table.endLine}"))*`;
+          out.push(note);
+          usedChars += note.length + 1;
+        }
+        i = Math.max(i, table.endLine - 1 - lineOffset);
+        continue;
+      }
+      let line = srcLines[i]!;
+      if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
+        if (!inFence) {
+          inFence = true;
+          fenceStartOutIdx = out.length;
+        } else {
+          inFence = false;
+          fenceStartOutIdx = -1;
+        }
+      }
+      if (!inFence && line.length > 360) {
+        line = `${line.slice(0, 357).trimEnd()}…`;
+      }
+      if (usedChars + line.length + 1 > charCap && out.length > 0) {
+        break;
+      }
+      out.push(line);
+      usedChars += line.length + 1;
+    }
+    if (inFence && fenceStartOutIdx >= 0) {
+      out.splice(fenceStartOutIdx);
+    }
+    return out.join("\n").trim();
+  };
+
+  // Prefer explicit <brief>...</brief>
+  const briefMatch = /<brief>\s*([\s\S]*?)\s*<\/brief>/i.exec(raw);
+  if (briefMatch && briefMatch[1] && briefMatch[1].trim()) {
+    const inner = briefMatch[1].trim();
+    const innerIndex = parseMarkdownSectionAndTableIndex(inner);
+    return {
+      briefText: tableSafeSlice(inner, maxLines, innerIndex.tables, 0),
+      fromBriefTag: true,
+    };
+  }
+
+  // Otherwise: intact Lead Summary + optional Recommendation/Doubts tail without slicing tables
+  const lead = tableSafeSlice(raw, Math.min(maxLines, 22), index.tables, 0);
+  const recSec = index.sections.find((s) =>
+    /\b(?:recommendation|verdict|conclusion|next\s+step|open\s+doubts?|fragile\s+seams?)\b/i.test(s.heading)
+    && s.startLine > 22,
+  );
+  if (recSec) {
+    const allLines = raw.split(/\r?\n/);
+    const recChunk = allLines.slice(recSec.startLine - 1, recSec.endLine).join("\n");
+    const remBudget = Math.max(6, maxLines - lead.split(/\r?\n/).length - 1);
+    const recSafe = tableSafeSlice(recChunk, remBudget, recSec.tables, recSec.startLine - 1);
+    if (recSafe) {
+      return { briefText: `${lead}\n\n${recSafe}`, fromBriefTag: false };
+    }
+  }
+  return { briefText: lead, fromBriefTag: false };
+}
+
+/** Build the >3.5 KB auto-folded subagent return envelope (zero mid-row chopped tables). */
+export function formatFoldedSubagentEnvelope(params: {
+  agentName: string;
+  fullReportText: string;
+  meta: FrameMeta;
+  receipt: HostReceipt;
+  abbreviated: boolean;
+}): string {
+  const { agentName, fullReportText, meta, receipt, abbreviated } = params;
+  const aliasSlug = meta.slug ? `sa:${meta.slug}` : meta.canonicalId;
+  const index = meta.sectionIndex ?? parseMarkdownSectionAndTableIndex(fullReportText);
+  const fullBytes = Buffer.byteLength(fullReportText, "utf8");
+  const { briefText, fromBriefTag } = extractSubagentBrief(fullReportText, aliasSlug, { maxLines: 30, index });
+  const toc = formatMarkdownSectionToc(index);
+  const missingDoubtsNote = !index.hasDoubtsSection;
+  const footer = formatHostReceiptFooter(receipt, meta, {
+    abbreviated,
+    includeVerificationState: true,
+    missingDoubtsNote,
+  });
+
+  const parts: string[] = [
+    `[Subagent "${agentName}" auto-folded (${formatEvidenceSize(fullBytes)}, ${index.totalLines}L) → saved intact at ${aliasSlug}]`,
+    fromBriefTag ? `### Brief (<brief>)\n${briefText}` : `### Lead Summary (intact, <=30L)\n${briefText}`,
+  ];
+  if (toc) {
+    parts.push(
+      `### Intact Section & Table Index\n${toc}\nPull any section intact: read("${aliasSlug}:Lstart..Lend") or {{@${aliasSlug}:Lstart..Lend}}`,
+    );
+  } else {
+    parts.push(`Pull full report intact: read("${aliasSlug}:1..120") or {{@${aliasSlug}:1..120}}`);
+  }
+  parts.push(footer);
+  return parts.join("\n\n");
 }
