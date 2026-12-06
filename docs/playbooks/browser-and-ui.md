@@ -208,7 +208,7 @@ const domExtraction = await ego.run(
 
 // Step 3: Join extracted browser rows against local JSON/CSV export via .sql() to compute exact pending actions
 const localLedger = (await read("data/orders-export.jsonl")).sql(
-  "SELECT id, email, amount_cents, status FROM rows WHERE status = 'pending'",
+  "SELECT id, email, amount_cents, status FROM t WHERE status = 'pending'",
 );
 ```
 

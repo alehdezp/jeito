@@ -293,10 +293,10 @@ Treat incident dumps as **executable fixtures, never reading material**. Follow 
 ```ts
 // Step 1: Isolate the exact failing record AND a nearby passing record with SQL (0 manual split/JSON.parse loops!)
 const failing = (await read("dumps/incident.jsonl")).sql(
-  "SELECT * FROM rows WHERE status = 'error' ORDER BY ts DESC LIMIT 3",
+  "SELECT * FROM t WHERE status = 'error' ORDER BY ts DESC LIMIT 3",
 );
 const passing = (await read("dumps/incident.jsonl")).sql(
-  "SELECT * FROM rows WHERE status = 'ok' AND kind = ? LIMIT 1",
+  "SELECT * FROM t WHERE status = 'ok' AND kind = ? LIMIT 1",
   [failing[0].kind],
 );
 
@@ -308,16 +308,18 @@ const prodOut = prodMod.settleBatch(failing[0]);
 const culprit = await lab.bisect({ good: "HEAD~1", bad: "current", check: "node --test tests/settle.test.mjs" });
 
 // Step 4: Choose Dynamic vs. Adversarial oracle cleanly:
-//   - Have a failing input -> trace() / trace.diff(passing, failing)
-const diffTrace = await trace.diff(passing[0], failing[0], { fn: "src/engine/settle.ts::settleBatch" });
+//   - Have a failing input -> trace() / trace.diff(baseCmdOrTrace, candidatePatchOrLab)
+const baseTrace = await trace({ run: "node --test tests/settle.test.mjs", focus: "src/engine/settle.ts" });
+const diffTrace = await trace.diff(baseTrace, candidatePatch, { focus: "src/engine/settle.ts" });
 //   - Suspect an invariant (rounding, crash recovery, state machine) without a clean minimal input -> fc + Decimal + verify.perturb
 fc.assert(fc.property(fc.integer({ min: 0, max: 500_000 }), fc.integer({ min: 0, max: 10_000 }), (cents, bps) => {
   const exact = new Decimal(cents).mul(10_000 - bps).div(10_000).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber();
   return prodMod.applyFee(cents, bps) === exact;
 }));
 const pert = await verify.perturb({
-  target: "src/engine/settle.ts",
-  packs: ["decimal-midpoint", "crash-reopen", "changed-line-mutants"],
+  files: ["src/engine/settle.ts"],
+  sweeps: ["decimal", "reopen", "mutants"],
+  test: "node --test tests/settle.test.mjs",
 });
 ```
 

@@ -135,6 +135,8 @@ export interface SignalSnapshot {
   blindGuessLoopTarget: BlindGuessLoopSignal | null;
   highRiskDomainEdits: HighRiskDomainSignal;
   lastAdHocStructuredParse: AdHocParseSignal | null;
+  // Live V8 virtual worldState (uncommitted Patch files reported deterministically by V8 REPL)
+  uncommittedPatchFiles: string[];
   // Last event seq
   seq: number;
 }
@@ -476,6 +478,7 @@ export class SignalRingBuffer {
   private highRiskTestsRanAfterEdit = false;
   private highRiskAdversarialRanAfterEdit = false;
   private lastAdHocStructuredParse: AdHocParseSignal | null = null;
+  private uncommittedPatchFiles: string[] = [];
 
   constructor(capacity = SIGNAL_RING_CAPACITY) {
     this.capacity = capacity;
@@ -551,6 +554,7 @@ export class SignalRingBuffer {
     this.highRiskTestsRanAfterEdit = false;
     this.highRiskAdversarialRanAfterEdit = false;
     this.lastAdHocStructuredParse = null;
+    this.uncommittedPatchFiles = [];
   }
 
   size(): number {
@@ -928,6 +932,15 @@ export class SignalRingBuffer {
     if (toolName === "codemode") {
       const code = typeof input.code === "string" ? input.code : "";
       const det = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
+      const worldState = det?.worldState && typeof det.worldState === "object"
+        ? (det.worldState as Record<string, unknown>)
+        : undefined;
+      if (worldState && Array.isArray(worldState.uncommittedPatchFiles)) {
+        this.uncommittedPatchFiles = worldState.uncommittedPatchFiles
+          .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+          .map(normalizePathKey)
+          .filter(Boolean);
+      }
       const usedPatchSym = Symbol.for("pi.agent.codemode.usedPatchDirective.v1");
       const patchMetaSym = Symbol.for("pi.agent.codemode.patchMeta.v1");
       const usedPatchOrId =
@@ -1225,6 +1238,7 @@ export class SignalRingBuffer {
         adversarialCheckRanAfterEdit: this.highRiskAdversarialRanAfterEdit,
       },
       lastAdHocStructuredParse: this.lastAdHocStructuredParse ? { ...this.lastAdHocStructuredParse } : null,
+      uncommittedPatchFiles: [...this.uncommittedPatchFiles],
       seq: this.seq,
     };
   }

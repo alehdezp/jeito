@@ -89,6 +89,75 @@ export function hasAstRelationalSections(patch: string): boolean {
 }
 
 /** Split `pattern => replacement` at the first top-level `=>` outside quotes and balanced brackets. */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Extract local import aliases bound to `symbol` inside a caller file:
+ * - JS/TS ES named imports: `import { Sym as localAlias } from "..."`
+ * - CommonJS destructuring: `const { Sym: localAlias } = require("...")`
+ * - Python imports: `from mod import Sym as local_alias` / `from mod import (Sym as local_alias)`
+ * - Rust use aliases: `use crate::mod::Sym as local_alias;` / `use crate::mod::{Sym as local_alias};`
+ */
+export function extractImportAliasesForSymbol(source: string, symbol: string): string[] {
+  const cleanSym = symbol.trim();
+  if (!cleanSym) return [];
+  const esc = escapeRegExp(cleanSym);
+  const aliases = new Set<string>();
+
+  // 1. JS/TS ES named imports (skip `import type { ... }` and `type Sym as Alias`)
+  const esImportRe = /\bimport\s+(?!type\b)(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([\s\S]*?)\}\s*from\s*['"`]/g;
+  const esSpecRe = new RegExp(`(?:^|,)\\s*(?!type\\s+)${esc}\\s+as\\s+([A-Za-z_$][\\w$]*)\\b`, "g");
+  for (const m of source.matchAll(esImportRe)) {
+    const body = m[1] ?? "";
+    for (const sm of body.matchAll(esSpecRe)) {
+      const alias = sm[1]?.trim();
+      if (alias && alias !== cleanSym) aliases.add(alias);
+    }
+  }
+
+  // 2. CommonJS destructuring: `const { Sym: alias } = require(...)`
+  const cjsRe = /\{([\s\S]*?)\}\s*=\s*require\s*\(/g;
+  const cjsSpecRe = new RegExp(`(?:^|,)\\s*${esc}\\s*:\\s*([A-Za-z_$][\\w$]*)\\b`, "g");
+  for (const m of source.matchAll(cjsRe)) {
+    const body = m[1] ?? "";
+    for (const sm of body.matchAll(cjsSpecRe)) {
+      const alias = sm[1]?.trim();
+      if (alias && alias !== cleanSym) aliases.add(alias);
+    }
+  }
+
+  // 3. Python `from ... import Sym as alias` (inline or parenthesized)
+  const pyRe = /\bfrom\s+[A-Za-z0-9_.]+\s+import\s+(?:\(([\s\S]*?)\)|([^\r\n;]+))/g;
+  const pySpecRe = new RegExp(`\\b${esc}\\s+as\\s+([A-Za-z_][A-Za-z0-9_]*)\\b`, "g");
+  for (const m of source.matchAll(pyRe)) {
+    const body = m[1] ?? m[2] ?? "";
+    for (const sm of body.matchAll(pySpecRe)) {
+      const alias = sm[1]?.trim();
+      if (alias && alias !== cleanSym) aliases.add(alias);
+    }
+  }
+
+  // 4. Rust `use ...::Sym as alias;` / `use ...::{..., Sym as alias};`
+  const rsUseRe = /\buse\s+([^;]+);/g;
+  const rsSpecRe = new RegExp(`(?:::|\\{|,|\\s)${esc}\\s+as\\s+([A-Za-z_][A-Za-z0-9_]*)\\b`, "g");
+  for (const m of source.matchAll(rsUseRe)) {
+    const body = m[1] ?? "";
+    for (const sm of body.matchAll(rsSpecRe)) {
+      const alias = sm[1]?.trim();
+      if (alias && alias !== cleanSym) aliases.add(alias);
+    }
+  }
+
+  return [...aliases];
+}
+
+function substituteSymbolForAlias(text: string, symbol: string, alias: string): string {
+  const re = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(symbol)}(?![A-Za-z0-9_$])`, "g");
+  return text.replace(re, alias);
+}
+
 function splitRewriteRule(raw: string): { pattern: string; replacement: string } | undefined {
   let depth = 0;
   let quote: string | null = null;
@@ -548,12 +617,13 @@ export async function expandAstRelationalPatch(params: {
         continue;
       }
 
-      const fileSources = new Map<string, { display: string; canonicalPath: string; normalized: string; lines: string[]; hash: string; digest: string }>();
+      const fileSources = new Map<string, { display: string; canonicalPath: string; normalized: string; lines: string[]; hash: string; digest: string; aliases: string[] }>();
       for (const cf of callerFiles) {
         try {
           const raw = readFileSync(cf.canonicalPath, "utf8");
           const normalized = normalizeToLF(stripBom(raw).text);
           const lines = splitLogicalLines(normalized).lines;
+          const aliases = extractImportAliasesForSymbol(normalized, parsed.symbol);
           fileSources.set(cf.display, {
             display: cf.display,
             canonicalPath: cf.canonicalPath,
@@ -561,11 +631,12 @@ export async function expandAstRelationalPatch(params: {
             lines,
             hash: computeTag(normalized),
             digest: computeDigest(normalized),
+            aliases,
           });
         } catch {}
       }
 
-      // 1. Classify ALL call/JSX/callback sites via native Rust Tree-sitter AST!
+      // 1. Classify ALL call/JSX/callback sites (including per-file import aliases!) via native Rust Tree-sitter AST!
       const shapeRes = await astShapesWithPiNav({
         root: projectRoot,
         symbol: parsed.symbol,
@@ -573,17 +644,44 @@ export async function expandAstRelationalPatch(params: {
           path: f.canonicalPath,
           display: f.display,
           text: f.normalized,
+          ...(f.aliases.length > 0 ? { localNames: f.aliases } : {}),
         })),
         signal: params.signal,
       });
       const allSites: PiNavAstClassifiedSite[] = Array.isArray(shapeRes?.sites) ? shapeRes.sites : [];
 
-      // 2. Run REWRITE arms top-to-bottom via native Rust 17-language AST matcher!
+      // 2. Run REWRITE arms top-to-bottom via native Rust 17-language AST matcher
+      //    (expanding import-aliased callers cleanly so `disc(100, 10)` rewrites as `disc(...)` without mangling!).
       const suppliedFiles = [...fileSources.values()].map(f => ({
         path: f.display,
         text: f.normalized,
       }));
+      const filesByAlias = new Map<string, Array<{ path: string; text: string }>>();
+      for (const f of fileSources.values()) {
+        for (const alias of f.aliases) {
+          const list = filesByAlias.get(alias) ?? [];
+          list.push({ path: f.display, text: f.normalized });
+          filesByAlias.set(alias, list);
+        }
+      }
       const armMatchesByFile = new Map<string, Array<{ startByte: number; endByte: number; startLine: number; endLine: number; replacement: string }>>();
+
+      const recordArmHits = (hits: PiNavAstMatch[], replacementTemplate: string) => {
+        for (const hit of hits) {
+          const existing = armMatchesByFile.get(hit.file) ?? [];
+          const overlaps = existing.some(e => hit.startByte < e.endByte && hit.endByte > e.startByte);
+          if (overlaps) continue;
+          const rendered = renderRewriteTemplate(replacementTemplate, hit.captures ?? {});
+          existing.push({
+            startByte: hit.startByte,
+            endByte: hit.endByte,
+            startLine: hit.startLine,
+            endLine: hit.endLine,
+            replacement: rendered,
+          });
+          armMatchesByFile.set(hit.file, existing);
+        }
+      };
 
       for (const arm of sec.rewrites) {
         const res = await astGrepWithPiNav({
@@ -594,19 +692,21 @@ export async function expandAstRelationalPatch(params: {
           signal: params.signal,
         });
         const hits: PiNavAstMatch[] = Array.isArray(res?.matches) ? res.matches : [];
-        for (const hit of hits) {
-          const existing = armMatchesByFile.get(hit.file) ?? [];
-          const overlaps = existing.some(e => hit.startByte < e.endByte && hit.endByte > e.startByte);
-          if (overlaps) continue;
-          const rendered = renderRewriteTemplate(arm.replacement, hit.captures ?? {});
-          existing.push({
-            startByte: hit.startByte,
-            endByte: hit.endByte,
-            startLine: hit.startLine,
-            endLine: hit.endLine,
-            replacement: rendered,
+        recordArmHits(hits, arm.replacement);
+
+        for (const [alias, aliasFiles] of filesByAlias.entries()) {
+          const aliasPattern = substituteSymbolForAlias(arm.pattern, parsed.symbol, alias);
+          if (aliasPattern === arm.pattern) continue;
+          const aliasReplacement = substituteSymbolForAlias(arm.replacement, parsed.symbol, alias);
+          const aliasRes = await astGrepWithPiNav({
+            root: projectRoot,
+            pattern: aliasPattern,
+            suppliedFiles: aliasFiles,
+            limit: 1_000,
+            signal: params.signal,
           });
-          armMatchesByFile.set(hit.file, existing);
+          const aliasHits: PiNavAstMatch[] = Array.isArray(aliasRes?.matches) ? aliasRes.matches : [];
+          recordArmHits(aliasHits, aliasReplacement);
         }
       }
 
@@ -617,9 +717,17 @@ export async function expandAstRelationalPatch(params: {
         const covered = fileRewrites.some(rw => rw.startByte <= site.startByte && rw.endByte >= site.endByte);
         if (covered) continue;
 
-        residueFilesSet.add(site.path);
         const fMeta = fileSources.get(site.path);
         if (!fMeta) continue;
+        // Skip CommonJS destructuring import bindings (`const { Sym: alias } = require(...)`)
+        // which Tree-sitter `pair_pattern` can otherwise report as non-call `callback pass` identifiers.
+        if (site.isCallback) {
+          const lineText = fMeta.lines[site.line - 1] ?? "";
+          if (/^\s*(?:const|let|var)\s*\{[^}]*\}\s*=\s*require\s*\(/.test(lineText)) {
+            continue;
+          }
+        }
+        residueFilesSet.add(site.path);
         const { excerpt, start, end } = buildNumberedExcerpt(fMeta.lines, site.line, 3);
         // Seed SnapshotStore with exact #HASH & context lines so user can immediately edit residue in RESUME!
         const seenLines: number[] = [];

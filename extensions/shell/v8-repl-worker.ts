@@ -49,9 +49,11 @@ import {
   getPatchOverlayEntry,
   isLiveV8Patch,
   resolveVirtualPatchPath,
+  type LiveV8Patch,
+  type PatchRuntimeDeps,
 } from "./v8-patch-object.ts";
 import { runGlobalSql } from "./v8-sql-engine.ts";
-import { runTrace, runTraceDiff } from "./v8-trace-engine.ts";
+import { runTrace, runTraceDiff, type TraceResult } from "./v8-trace-engine.ts";
 import {
   buildTypeErrorShapeWitness,
   decorateCollectionResult,
@@ -2797,6 +2799,18 @@ export interface V8ReplEvalRequest {
   excludedTools?: string[];
 }
 
+export interface V8UncommittedPatchSummary {
+  varName: string;
+  name: string;
+  id: string;
+  files: string[];
+}
+
+export interface V8WorldState {
+  uncommittedPatchFiles: string[];
+  uncommittedPatches?: V8UncommittedPatchSummary[];
+}
+
 export interface V8ReplEvalResponse {
   ok: boolean;
   value?: unknown;
@@ -2820,6 +2834,7 @@ export interface V8ReplEvalResponse {
   readPaths?: string[];
   promptsRead?: boolean;
   reuseHint?: string;
+  worldState?: V8WorldState;
 }
 
 export class V8ReplEngine {
@@ -2841,6 +2856,8 @@ export class V8ReplEngine {
   }>;
   private readonly framesBridge: V8FramesBridge;
   private readonly mutatedAtByPath = new Map<string, number>();
+  private readonly trackedPatches = new Set<LiveV8Patch>();
+  private latestTraceResult: TraceResult | null = null;
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
@@ -2892,6 +2909,7 @@ export class V8ReplEngine {
       getCwd: () => evalAls.getStore()?.cwd || this.defaultCwd,
       isSecretPath: (abs) => isResolvedSecretFsPath(abs, evalAls.getStore()?.cwd || this.defaultCwd),
       getMutatedAtMs: (canon) => this.mutatedAtByPath.get(canon),
+      getLatestTrace: () => this.latestTraceResult,
       onStaleNotice: (notice) => {
         const st = evalAls.getStore();
         if (st) {
@@ -3336,6 +3354,7 @@ export class V8ReplEngine {
         parentFramesDbPath: framePaths.parentDbPath,
         isSecretPath: (abs) => isResolvedSecretFsPath(abs, activeCwd),
         saveConfigFile: saveConfigFileViaPatch,
+        getLatestTrace: () => this.latestTraceResult,
         readDiskFile: (rawPath: string) => {
           const abs = isAbsolute(rawPath) ? rawPath : resolve(activeCwd, rawPath);
           if (isResolvedSecretFsPath(abs, activeCwd)) return undefined;
@@ -3519,7 +3538,7 @@ export class V8ReplEngine {
     globals.refs = makePipeToolFn("refs", "target");
     globals.diff = makeToolFn("diff", "scope");
     globals.docs_search = makeToolFn("docs_search", "query");
-    const patchFactory = createPatchFactory({
+    const basePatchDeps: PatchRuntimeDeps = {
       getCwd: () => evalAls.getStore()?.cwd || this.defaultCwd,
       isReadOnly: () => this.readOnly,
       isSecretPath: (abs) => isResolvedSecretFsPath(abs, evalAls.getStore()?.cwd || this.defaultCwd),
@@ -3527,13 +3546,20 @@ export class V8ReplEngine {
       importInPatch: (spec, patchId, patchVersion) =>
         resolveAndImport(spec, this.defaultCwd, this.sessionDir, this.readOnly, { patchId, patchVersion }),
       notifyMutation: (absPaths) => this.notifyRepoMutation(absPaths, this.currentEpoch + 1),
+    };
+    const ephemeralPatchFactory = createPatchFactory(basePatchDeps);
+    const patchFactory = createPatchFactory({
+      ...basePatchDeps,
+      onCreated: (inst) => {
+        this.trackedPatches.add(inst);
+      },
     });
     const saveConfigFileViaPatch = async (
       filePath: string,
       nextContent: string,
       saveOpts?: ConfigCstSaveOptions,
     ): Promise<Record<string, unknown>> => {
-      const p = patchFactory("config-cst");
+      const p = ephemeralPatchFactory("config-cst");
       await p.replaceFile(filePath, nextContent);
       return await p.commit(saveOpts);
     };
@@ -3552,7 +3578,7 @@ export class V8ReplEngine {
         return await first.save(saveOpts);
       }
       if (second !== undefined && isTransformOverloadArg(second)) {
-        const p = patchFactory("edit-overload");
+        const p = ephemeralPatchFactory("edit-overload");
         const rw = await p.rewrite(first, second as any);
         if (rw.changedSites === 0) {
           return { ok: true, status: "noop", files: [], modified: 0, unchanged: rw.unchangedSites };
@@ -4159,6 +4185,7 @@ export class V8ReplEngine {
         framesDbPath: framePaths.dbPath,
         parentFramesDbPath: framePaths.parentDbPath,
         isSecretPath: (abs) => isResolvedSecretFsPath(abs, activeCwd),
+        getLatestTrace: () => this.latestTraceResult,
         readDiskFile: (rawPath: string) => {
           const abs = isAbsolute(rawPath) ? rawPath : resolve(activeCwd, rawPath);
           if (isResolvedSecretFsPath(abs, activeCwd)) return undefined;
@@ -4204,15 +4231,21 @@ export class V8ReplEngine {
       const payload: Record<string, unknown> = typeof runOrOpts === "string"
         ? { run: runOrOpts, ...(extraOpts && typeof extraOpts === "object" ? (normalizeTraceArg(extraOpts) as Record<string, unknown>) : {}) }
         : { ...(normalizeTraceArg(runOrOpts) as Record<string, unknown>), ...(extraOpts && typeof extraOpts === "object" ? (normalizeTraceArg(extraOpts) as Record<string, unknown>) : {}) };
+      const captureTrace = (out: unknown) => {
+        if (out && typeof out === "object" && Array.isArray((out as TraceResult).executedFiles)) {
+          engine.latestTraceResult = out as TraceResult;
+        }
+        return out;
+      };
       if (!engine.hostCall) {
-        return await runTrace({ ...(payload as any), cwd: typeof payload.cwd === "string" ? payload.cwd : activeCwd });
+        return captureTrace(await runTrace({ ...(payload as any), cwd: typeof payload.cwd === "string" ? payload.cwd : activeCwd }));
       }
       try {
-        return await invokeHostTool("trace.run", [payload]);
+        return captureTrace(await invokeHostTool("trace.run", [payload]));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!engine.readOnly && /not registered|not connected|unavailable|Unhandled mock tool/i.test(msg)) {
-          return await runTrace({ ...(payload as any), cwd: typeof payload.cwd === "string" ? payload.cwd : activeCwd });
+          return captureTrace(await runTrace({ ...(payload as any), cwd: typeof payload.cwd === "string" ? payload.cwd : activeCwd }));
         }
         throw err;
       }
@@ -4360,6 +4393,8 @@ export class V8ReplEngine {
   reset(): V8ReplMemoryStats {
     this.resetCount++;
     this.heapBindings.clear();
+    this.trackedPatches.clear();
+    this.latestTraceResult = null;
     this.pendingHydratedHeapNames = [];
     this.hydrationNoticeEmitted = false;
     this.wsLoadedModules.clear();
@@ -4650,6 +4685,56 @@ export class V8ReplEngine {
     if (handles.length > 0) segments.push(`handles ${handles.slice(0, 4).join(", ")}`);
     if (segments.length === 0) return undefined;
     return `[heap: ${segments.join(" · ")}]`;
+  }
+
+  private collectWorldState(bindings?: Map<string, unknown>): V8WorldState {
+    const varNameByPatch = new Map<LiveV8Patch, string>();
+    const seenPatches = new Set<LiveV8Patch>();
+    const registerCandidate = (val: unknown, label?: string) => {
+      if (isLiveV8Patch(val)) {
+        seenPatches.add(val);
+        if (label && !varNameByPatch.has(val)) varNameByPatch.set(val, label);
+      }
+    };
+    if (bindings) {
+      for (const [name, val] of bindings.entries()) {
+        registerCandidate(val, name);
+        if (val && typeof val === "object" && !isLiveV8Patch(val)) {
+          if (Array.isArray(val)) {
+            for (let i = 0; i < Math.min(val.length, 32); i++) {
+              registerCandidate(val[i], `${name}[${i}]`);
+            }
+          } else {
+            let count = 0;
+            for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+              if (++count > 32) break;
+              registerCandidate(v, `${name}.${k}`);
+            }
+          }
+        }
+      }
+    }
+    for (const p of this.trackedPatches) {
+      seenPatches.add(p);
+    }
+    const fileSet = new Set<string>();
+    const uncommittedPatches: V8UncommittedPatchSummary[] = [];
+    for (const p of seenPatches) {
+      if (p.committed) continue;
+      const staged = p.files();
+      if (staged.length === 0) continue;
+      for (const f of staged) fileSet.add(f);
+      uncommittedPatches.push({
+        varName: varNameByPatch.get(p) ?? p.name,
+        name: p.name,
+        id: p.id,
+        files: staged,
+      });
+    }
+    return {
+      uncommittedPatchFiles: [...fileSet].sort(),
+      ...(uncommittedPatches.length > 0 ? { uncommittedPatches } : {}),
+    };
   }
 
   private buildSessionGlobalProxy(): Record<string, unknown> {
@@ -5589,6 +5674,15 @@ export class V8ReplEngine {
         }
 
         const memory = this.getMemoryStats();
+        let errWorldState: V8WorldState | undefined;
+        if (!isolated) {
+          try {
+            await this.syncLexicalMirror();
+            errWorldState = this.collectWorldState(await this.snapshotMainBindings());
+          } catch {
+            errWorldState = this.collectWorldState();
+          }
+        }
         return {
           ok: false,
           error: redactSecretsText(errMsg),
@@ -5600,6 +5694,7 @@ export class V8ReplEngine {
           memory,
           ...(memory.softLimitExceeded ? { memoryWarning: `REPL worker RSS (${memory.rssMB} MB) exceeded soft limit (${memory.softLimitMB} MB); consider reset().` } : {}),
           ...(alsCtx.promptsRead ? { promptsRead: true } : {}),
+          ...(errWorldState ? { worldState: errWorldState } : {}),
         };
       }
 
@@ -5611,6 +5706,7 @@ export class V8ReplEngine {
       const promotedFunctions: Array<{ name: string; path: string }> = [];
       const heapUpdatedNames: string[] = [];
       let reuseHint: string | undefined;
+      let afterBindingsSnapshot: Map<string, unknown> | undefined;
       if (alsCtx.wsLoadedNames && alsCtx.wsLoadedNames.size > 0) {
         for (const wsName of alsCtx.wsLoadedNames) heapUpdatedNames.push(wsName);
       }
@@ -5620,6 +5716,7 @@ export class V8ReplEngine {
         }
         await this.syncLexicalMirror();
         const afterBindings = await this.snapshotMainBindings();
+        afterBindingsSnapshot = afterBindings;
         if (this.reuseHintEmissions < 2) {
           reuseHint = detectLiveHeapReuseHint(
             req.code,
@@ -5687,6 +5784,7 @@ export class V8ReplEngine {
         }
       }
       const memory = this.getMemoryStats();
+      const worldState = !isolated ? this.collectWorldState(afterBindingsSnapshot) : undefined;
       return {
         ok: true,
         value: safeValue,
@@ -5706,6 +5804,7 @@ export class V8ReplEngine {
         ...(alsCtx.readPaths.size > 0 ? { readPaths: [...alsCtx.readPaths] } : {}),
         ...(alsCtx.promptsRead ? { promptsRead: true } : {}),
         ...(reuseHint ? { reuseHint } : {}),
+        ...(worldState ? { worldState } : {}),
       };
     } catch (err: any) {
       if (!this.hydrationNoticeEmitted) {

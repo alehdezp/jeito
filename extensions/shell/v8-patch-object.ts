@@ -537,6 +537,7 @@ export interface PatchRuntimeDeps {
   invokeHostTool: (tool: string, args: unknown) => Promise<unknown>;
   importInPatch: (specifier: string, patchId: string, patchVersion: number) => Promise<unknown>;
   notifyMutation?: (absPaths: string[]) => void;
+  onCreated?: (patch: LiveV8Patch) => void;
 }
 
 interface RewriteSite {
@@ -710,6 +711,10 @@ export class LiveV8Patch {
 
   get currentVersion(): number {
     return this.version;
+  }
+
+  get committed(): boolean {
+    return this.files().length === 0;
   }
 
   /** Export virtual staged overlay map (`relPath -> content | null`) for `patch.lsp` / `lab.compare`. */
@@ -1184,7 +1189,11 @@ export function isLiveV8Patch(val: unknown): val is LiveV8Patch {
 export function createPatchFactory(deps: PatchRuntimeDeps): ((name?: string) => LiveV8Patch) & {
   shootout: (patchesObj: Record<string, LiveV8Patch>, opts?: Record<string, unknown>) => Promise<unknown>;
 } {
-  const factory = ((name?: string) => new LiveV8Patch(name, deps)) as ((name?: string) => LiveV8Patch) & {
+  const factory = ((name?: string) => {
+    const inst = new LiveV8Patch(name, deps);
+    deps.onCreated?.(inst);
+    return inst;
+  }) as ((name?: string) => LiveV8Patch) & {
     shootout: (patchesObj: Record<string, LiveV8Patch>, opts?: Record<string, unknown>) => Promise<unknown>;
   };
   factory.shootout = async (patchesObj: Record<string, LiveV8Patch>, opts: Record<string, unknown> = {}) => {

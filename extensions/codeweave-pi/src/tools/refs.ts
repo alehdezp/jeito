@@ -14,6 +14,7 @@ import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext 
 import { canonicalExistingPath, expandTilde } from "../core/path-resolve.ts";
 import { resolveToolCwd } from "../core/path-resolve.ts";
 import { astShapesWithPiNav, callPiNav, graphQueryWithPiNav, type PiNavAstShapeCluster } from "../core/pi-nav-native.ts";
+import { extractImportAliasesForSymbol } from "../core/ast-relational-edit.ts";
 import { computeTag, snapshots } from "../core/snapshot-store.ts";
 import { normalizeToLF, stripBom } from "../core/text-normalize.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
@@ -852,7 +853,7 @@ export function registerRefsTool(
     renderShell: "self",
     renderCall: renderRefsCall as any,
     renderResult: renderRefsResult as any,
-    description: "Structural graph, subsystem topology, subgraph fusion, execution spine & AST value-trace: (1) refs('a.ts::fn') -> symbol callers/imports/docs + causal neighborhood [caller#HASH]; (2) refs('src/pkg/') -> dir/ subsystem topology (entry points, hubs, cross-dir edges); (3) refs({ queries: ['symA', 'symB'] }) -> multi-query subgraph fusion & bridge junctions; (4) refs('Component.prop') / refs('stateName') -> AST def-use value-trace (DECL->WRITE->DERIVE->GUARD->SINK) + prop feeders; (5) refs('plain-English clue') -> concept cluster + execution spine; (6) refs('index.db' | 'localStorage.k' | '?param') or view:'state' -> shared-state Writers/Readers/Timers (plus view:'compare', bridgeTo, cycles).",
+    description: "Structural graph, shape clustering, cross-stack contracts, subsystem topology, subgraph fusion, execution spine & AST value-trace: (1) refs('a.ts::fn') -> symbol callers/imports/docs + AST shape clusters (Shape A/B/Residue) + causal neighborhood [caller#HASH]; (2) refs('POST /api/...' | 'sql:table' | 'Symbol.for(\"k\")' | '?param') -> cross-stack protocol/storage/env Writers/Readers/Timers; (3) refs('src/pkg/') -> dir/ subsystem topology; (4) refs({ queries: ['symA', 'symB'] }) -> subgraph fusion; (5) refs('Component.prop') -> AST def-use value-trace; (6) refs('plain-English clue') -> concept cluster + spine (plus view:'compare', bridgeTo, cycles).",
     promptGuidelines: ["Use refs({ target: 'src/a.ts::Symbol' }) for symbol callers + edit-ready causal neighborhood [caller#HASH], refs({ target: 'src/pkg/' }) for dir/ subsystem topology, refs({ queries: ['a', 'b'] }) for multi-query subgraph fusion, refs({ target: 'Component.prop' }) for value-trace, refs({ target: 'plain-English clue' }) for concept cluster + execution spine, refs({ target: 'index.db' | '?param' }) for shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
     parameters: refsParams,
     outputSchema: REFS_OUTPUT_SCHEMA as any,
@@ -1722,10 +1723,18 @@ export function registerRefsTool(
           }
           if (uniqueCallerFiles.size > 0) {
             const shapeRoot = resolveEffectiveProjectRoot(cwd, [...uniqueCallerFiles.keys()][0]!);
+            const shapeFilesInput = [...uniqueCallerFiles.values()].map(f => {
+              let localNames: string[] | undefined;
+              try {
+                const aliases = extractImportAliasesForSymbol(readFileSync(f.abs, "utf8"), parsedTarget.symbol!);
+                if (aliases.length > 0) localNames = aliases;
+              } catch {}
+              return { path: f.abs, display: f.display, ...(localNames ? { localNames } : {}) };
+            });
             const shapesRes = await astShapesWithPiNav({
               root: shapeRoot,
               symbol: parsedTarget.symbol,
-              files: [...uniqueCallerFiles.values()].map(f => ({ path: f.abs, display: f.display })),
+              files: shapeFilesInput,
               signal,
             });
             if (shapesRes?.ok && Array.isArray(shapesRes.sites) && shapesRes.sites.length > 0) {

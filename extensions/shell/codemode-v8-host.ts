@@ -823,6 +823,7 @@ export function formatV8ReplResult(
         ...(cellHash ? { cellHash } : {}),
         ...(clonedFrom ? { clonedFrom } : {}),
         ...(subCallLsp ? { subCallLsp } : {}),
+        ...(evalRes.worldState ? { worldState: evalRes.worldState } : {}),
       },
       isError: true,
     };
@@ -894,7 +895,25 @@ export function formatV8ReplResult(
     }
   }
 
-  const finalText = [...headerNotices, ...bodyBlocks].filter((s) => s.length > 0).join("\n");
+  const footerNotices: string[] = [];
+  if (evalRes.worldState && evalRes.worldState.uncommittedPatchFiles.length > 0) {
+    const patches = evalRes.worldState.uncommittedPatches ?? [];
+    if (patches.length === 1) {
+      const up = patches[0]!;
+      const n = up.files.length;
+      footerNotices.push(`[uncommitted patch: ${up.varName} (${n} ${n === 1 ? "file" : "files"} — call await ${up.varName}.commit() to write disk)]`);
+    } else if (patches.length > 1) {
+      const summary = patches
+        .map((u) => `${u.varName} (${u.files.length} ${u.files.length === 1 ? "file" : "files"})`)
+        .join(", ");
+      footerNotices.push(`[uncommitted patches: ${summary} — call await ${patches[0]!.varName}.commit() to write disk]`);
+    } else {
+      const n = evalRes.worldState.uncommittedPatchFiles.length;
+      footerNotices.push(`[uncommitted patch: p (${n} ${n === 1 ? "file" : "files"} — call await p.commit() to write disk)]`);
+    }
+  }
+
+  const finalText = [...headerNotices, ...bodyBlocks, ...footerNotices].filter((s) => s.length > 0).join("\n");
   return {
     content: [{ type: "text", text: finalText || "(ok)" }, ...forwardedImages],
     structuredContent: {
@@ -911,6 +930,7 @@ export function formatV8ReplResult(
       ...(evalRes.heapBindingsCount ? { heapBindingsCount: evalRes.heapBindingsCount } : {}),
       ...(evalRes.heapStaleTags?.length ? { heapStaleTags: evalRes.heapStaleTags } : {}),
       ...(evalRes.reuseHint ? { reuseHint: evalRes.reuseHint } : {}),
+      ...(evalRes.worldState?.uncommittedPatchFiles.length ? { worldState: evalRes.worldState } : {}),
     },
     details: {
       status: "completed",
@@ -929,6 +949,7 @@ export function formatV8ReplResult(
       ...(evalRes.reuseHint ? { reuseHint: evalRes.reuseHint } : {}),
       ...(clonedFrom ? { clonedFrom } : {}),
       ...(subCallLsp ? { subCallLsp } : {}),
+      ...(evalRes.worldState ? { worldState: evalRes.worldState } : {}),
     },
     isError: false,
   };

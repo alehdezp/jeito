@@ -11,6 +11,7 @@ import {
   type DecorateToolOptions,
 } from "./v8-tool-decorators.ts";
 import type { ConfigCstSaveOptions } from "./v8-config-cst.ts";
+import type { TraceResultLike } from "./v8-sql-engine.ts";
 
 export const KNOWN_LAST_TOOLS = [
   "refs",
@@ -60,6 +61,7 @@ export interface V8FramesBridgeOptions {
   onStaleNotice?: (notice: string) => void;
   onToolValueResolved?: (key: string, value: unknown) => void;
   saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions) => Promise<Record<string, unknown>>;
+  getLatestTrace?: () => TraceResultLike | null | undefined;
 }
 
 function safeCanon(p: string): string {
@@ -248,6 +250,7 @@ export class V8FramesBridge {
       parentFramesDbPath: this.parentDbPath || this.discoveredParentDbPath,
       isSecretPath: this.opts.isSecretPath,
       saveConfigFile: this.opts.saveConfigFile,
+      getLatestTrace: this.opts.getLatestTrace,
       readDiskFile: (rawPath: string) => {
         const abs = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
         if (this.opts.isSecretPath?.(abs)) return undefined;

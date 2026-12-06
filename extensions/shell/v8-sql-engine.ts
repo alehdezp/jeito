@@ -31,6 +31,13 @@ function loadPapaLazy(): typeof cachedPapa {
   return cachedPapa;
 }
 
+export interface TraceResultLike {
+  executedFiles?: Array<{
+    path: string;
+    functions?: Array<{ name: string; startLine: number; endLine: number; count: number }>;
+  }>;
+}
+
 export interface SqlEngineContext {
   cwd: string;
   framesDbPath?: string;
@@ -38,6 +45,8 @@ export interface SqlEngineContext {
   graphDbPath?: string;
   isSecretPath?: (absPath: string) => boolean;
   readDiskFile?: (rawPath: string) => string | undefined;
+  latestTrace?: TraceResultLike | null;
+  getLatestTrace?: () => TraceResultLike | null | undefined;
 }
 
 export type SqlRow = Record<string, unknown>;
@@ -67,6 +76,7 @@ const SYSTEM_TABLE_SCHEMAS: Record<string, string[]> = {
   code_edges: ["source_file", "target_file", "target_symbol", "kind", "line", "col", "confidence", "source_id", "target_id"],
   code_contracts: ["source_file", "kind", "target_symbol", "line", "col", "source_id"],
   session_frames: ["canonical_id", "tool", "kind", "slug", "preview", "bytes", "lines", "format", "is_error", "cwd", "created_at", "created_ms", "aliases"],
+  trace_calls: ["file", "name", "start_line", "end_line", "count", "is_dead"],
 };
 
 function quoteSqlIdent(name: string): string {
@@ -721,6 +731,48 @@ function mountSessionFramesReadOnly(
   }
 }
 
+function mountTraceCallsView(
+  db: DatabaseSync,
+  ctx: SqlEngineContext,
+  schemas: LoadedTableSchema[],
+): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS trace_calls (
+      file TEXT, name TEXT, start_line INTEGER, end_line INTEGER, count INTEGER, is_dead INTEGER
+    );
+  `);
+  schemas.push({ name: "trace_calls", columns: [...SYSTEM_TABLE_SCHEMAS.trace_calls!] });
+
+  const traceRes = typeof ctx.getLatestTrace === "function" ? ctx.getLatestTrace() : ctx.latestTrace;
+  const executedFiles = Array.isArray(traceRes?.executedFiles) ? traceRes.executedFiles : [];
+  if (executedFiles.length === 0) return;
+
+  const ins = db.prepare(
+    "INSERT INTO trace_calls (file, name, start_line, end_line, count, is_dead) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  try {
+    db.exec("BEGIN");
+    for (const fileEntry of executedFiles) {
+      const filePath = String(fileEntry?.path ?? "").trim();
+      if (!filePath) continue;
+      for (const fn of fileEntry.functions ?? []) {
+        const count = Number(fn?.count ?? 0) || 0;
+        ins.run(
+          toSqliteCell(filePath),
+          toSqliteCell(fn?.name ?? "<anonymous>"),
+          toSqliteCell(Number(fn?.startLine ?? 1) || 1),
+          toSqliteCell(Number(fn?.endLine ?? fn?.startLine ?? 1) || 1),
+          toSqliteCell(count),
+          count === 0 ? 1 : 0,
+        );
+      }
+    }
+    db.exec("COMMIT");
+  } catch {
+    try { db.exec("ROLLBACK"); } catch {}
+  }
+}
+
 // ============================================================================
 // Auto-Loading Single-Quoted File Literals (`FROM 'path/to/data.json'`)
 // ============================================================================
@@ -828,6 +880,8 @@ function executeSqlCore(
       const rows = extractRowsFromSource(primaryData.source, ctx);
       const schema = loadRowsIntoTable(db, "t", rows);
       schemas.push(schema);
+      // Zero-cost alias so both `FROM t` (canonical) and `FROM rows` work seamlessly.
+      db.exec(`CREATE VIEW IF NOT EXISTS "rows" AS SELECT * FROM "t"`);
     }
 
     // Mount single-quoted file literals (`FROM 'path/to/data.json'`)
@@ -836,11 +890,15 @@ function executeSqlCore(
     // Lazy-mount system views only when referenced in query
     const needsGraph = /\b(?:code_symbols|code_edges|code_contracts)\b/i.test(rewrittenQuery);
     const needsFrames = /\bsession_frames\b/i.test(rewrittenQuery);
+    const needsTrace = /\btrace_calls\b/i.test(rewrittenQuery);
     if (needsGraph) {
       mountGraphViewsSnapshotSafe(db, ctx, schemas);
     }
     if (needsFrames) {
       mountSessionFramesReadOnly(db, ctx, schemas);
+    }
+    if (needsTrace) {
+      mountTraceCallsView(db, ctx, schemas);
     }
 
     try {

@@ -118,6 +118,7 @@ function getLazyTs(): typeof TsType | null {
 
 export interface ProbeFuzzOptions {
   numRuns?: number;
+  runs?: number;
   timeoutMs?: number;
   seed?: number;
   cwd?: string;
@@ -339,7 +340,7 @@ export async function runProbeFuzz(
   }
 
   const cwd = opts.cwd || ctx?.cwd || process.cwd();
-  const numRuns = Math.max(1, Math.min(5000, Math.floor(Number(opts.numRuns ?? 200) || 200)));
+  const numRuns = Math.max(1, Math.min(5000, Math.floor(Number(opts.numRuns ?? opts.runs ?? 200) || 200)));
   const timeoutMs = Math.max(20, Math.min(15_000, Math.floor(Number(opts.timeoutMs ?? 500) || 500)));
 
   let targetFn: Function;
@@ -448,11 +449,13 @@ export type PerturbSweepName = "reopen" | "decimal" | "mutants";
 
 export interface VerifyPerturbOptions {
   files?: string[];
+  target?: string | string[];
   patch?: Record<string, string | null>;
   test?: string;
   testCmd?: string;
   cwd?: string;
   sweeps?: PerturbSweepName[];
+  packs?: string[];
   maxMutants?: number;
   timeoutMs?: number;
 }
@@ -1342,15 +1345,33 @@ export async function runVerifyPerturb(
   }
 
   const cwd = resolve(opts.cwd || ctx?.cwd || process.cwd());
+  const normalizeSweepName = (raw: string): PerturbSweepName | null => {
+    const s = String(raw ?? "").trim().toLowerCase();
+    if (s === "reopen" || s === "crash-reopen") return "reopen";
+    if (s === "decimal" || s === "decimal-midpoint") return "decimal";
+    if (s === "mutants" || s === "changed-line-mutants") return "mutants";
+    return null;
+  };
+  const rawSweeps = Array.isArray(opts.sweeps) && opts.sweeps.length > 0
+    ? opts.sweeps
+    : (Array.isArray(opts.packs) && opts.packs.length > 0 ? opts.packs : ["reopen", "decimal", "mutants"]);
+  const normalizedSweeps = rawSweeps
+    .map((s) => normalizeSweepName(String(s)))
+    .filter((s): s is PerturbSweepName => s !== null);
   const sweepsSet = new Set<PerturbSweepName>(
-    Array.isArray(opts.sweeps) && opts.sweeps.length > 0 ? opts.sweeps : ["reopen", "decimal", "mutants"],
+    normalizedSweeps.length > 0 ? normalizedSweeps : ["reopen", "decimal", "mutants"],
   );
   const maxMutants = Math.max(1, Math.min(6, Math.floor(Number(opts.maxMutants ?? 6) || 6)));
   const timeoutMs = Math.max(200, Math.min(15_000, Math.floor(Number(opts.timeoutMs ?? 4000) || 4000)));
 
   let relFiles: string[] = [];
-  if (Array.isArray(opts.files) && opts.files.length > 0) {
-    relFiles = opts.files
+  const explicitFiles = Array.isArray(opts.files) && opts.files.length > 0
+    ? opts.files
+    : (typeof opts.target === "string" && opts.target.trim()
+        ? [opts.target.trim()]
+        : (Array.isArray(opts.target) && opts.target.length > 0 ? opts.target.map(String) : []));
+  if (explicitFiles.length > 0) {
+    relFiles = explicitFiles
       .map((f) => (isAbsolute(f) ? relative(cwd, f).replace(/\\/g, "/") : f.replace(/\\/g, "/")))
       .filter((f) => JS_TS_SOURCE_EXT_RE.test(f));
   } else if (opts.patch && Object.keys(opts.patch).length > 0) {

@@ -1355,6 +1355,12 @@ function extractVirtualPatchPaths(event: ToolResultLike, code: string, text: str
     }
   };
   for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    const wsRec = asRecord(container?.worldState);
+    if (Array.isArray(wsRec?.uncommittedPatchFiles)) {
+      for (const item of wsRec.uncommittedPatchFiles) {
+        if (typeof item === "string") add(item);
+      }
+    }
     for (const key of ["uncommittedPatchFiles", "modifiedFiles", "stagedFiles", "files"]) {
       const arr = container?.[key];
       if (Array.isArray(arr)) {
@@ -2215,6 +2221,10 @@ export function createCompletionClaimGate() {
         }
         const detailsRec = asRecord(event.details);
         const scRec = asRecord(event.structuredContent);
+        const worldStateRec = asRecord(detailsRec?.worldState) ?? asRecord(scRec?.worldState);
+        const hasDeterministicWorldState = Boolean(
+          worldStateRec && Array.isArray(worldStateRec.uncommittedPatchFiles),
+        );
         const explicitUncommittedPatchFiles =
           (Array.isArray(detailsRec?.uncommittedPatchFiles) && detailsRec.uncommittedPatchFiles.length > 0)
           || (Array.isArray(scRec?.uncommittedPatchFiles) && scRec.uncommittedPatchFiles.length > 0);
@@ -2227,7 +2237,25 @@ export function createCompletionClaimGate() {
             || (hasActiveVirtualPatch && VIRTUAL_PATCH_MUTATE_RE.test(code))
             || VIRTUAL_PATCH_RECEIPT_RE.test(text)
           );
-        if (patchCommitted) {
+        if (hasDeterministicWorldState) {
+          const wsFiles = (worldStateRec!.uncommittedPatchFiles as unknown[])
+            .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+            .map(normalizeTrackPath)
+            .filter(Boolean);
+          if (patchCommitted) {
+            realWorkspaceMutationCount += 1;
+            lastRealDiskMutationSeq = seq;
+            markWorkspaceMutation(extractEditedPaths(event));
+          }
+          uncommittedVirtualPatchFiles.clear();
+          if (wsFiles.length > 0) {
+            for (const f of wsFiles) uncommittedVirtualPatchFiles.set(f, f);
+            hasActiveVirtualPatch = true;
+            lastVirtualPatchSeq = seq;
+          } else {
+            hasActiveVirtualPatch = false;
+          }
+        } else if (patchCommitted) {
           uncommittedVirtualPatchFiles.clear();
           hasActiveVirtualPatch = false;
           realWorkspaceMutationCount += 1;

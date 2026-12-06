@@ -9,7 +9,7 @@ import {
   createYamlCstDocument,
   type ConfigCstSaveOptions,
 } from "./v8-config-cst.ts";
-import { runSqlOnResult, type SqlEngineContext } from "./v8-sql-engine.ts";
+import { runSqlOnResult, type SqlEngineContext, type TraceResultLike } from "./v8-sql-engine.ts";
 
 export const COLLECTION_DELEGATE_METHODS = [
   "map",
@@ -36,6 +36,8 @@ export interface DecorateToolOptions {
   isSecretPath?: (absPath: string) => boolean;
   /** Optional `#HASH`-guarded atomic commit callback for `.yaml()/.jsonc()/.toml().save()`. */
   saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions) => Promise<Record<string, unknown>>;
+  /** Optional getter for the latest `trace()` result (mounts `trace_calls` virtual table in `.sql()`). */
+  getLatestTrace?: () => TraceResultLike | null | undefined;
 }
 
 export function splitLogicalLines(src: string): string[] {
@@ -396,6 +398,7 @@ function buildSqlCtx(opts?: DecorateToolOptions): SqlEngineContext {
     ...(opts?.parentFramesDbPath ? { parentFramesDbPath: opts.parentFramesDbPath } : {}),
     ...(opts?.isSecretPath ? { isSecretPath: opts.isSecretPath } : {}),
     ...(opts?.readDiskFile ? { readDiskFile: opts.readDiskFile } : {}),
+    ...(opts?.getLatestTrace ? { getLatestTrace: opts.getLatestTrace } : {}),
   };
 }
 
