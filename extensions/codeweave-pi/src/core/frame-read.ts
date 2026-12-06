@@ -168,7 +168,7 @@ export function parseFrameUri(rawInput: string): ParsedFrameUri | undefined {
   if (tail) {
     if (tail.startsWith(":")) {
       const candidate = tail.slice(1).trim();
-      if (/^L?\d+(?:(?:\.\.|[-+])L?\d*)?(?:,L?\d+(?:(?:\.\.|[-+])L?\d*)?)*$/i.test(candidate)) {
+      if (/^(?:-\d+|L?\d+(?:(?:\.\.|[-+])L?\d*)?)(?:,(?:-\d+|L?\d+(?:(?:\.\.|[-+])L?\d*)?))*$/i.test(candidate)) {
         lineSelector = candidate;
       } else if (!doubleColonSelector && candidate) {
         // Support single-colon section/key shorthand on frames (e.g. `ev_a1b2:rows` or `sa:scout:part-2#2`)
@@ -880,7 +880,10 @@ export function resolveFrameRead(params: {
     const numbered = intervals
       .map(iv => lines.slice(iv.start - 1, iv.end).map((l, idx) => `${iv.start + idx}:${l}`).join("\n"))
       .join("\n…\n");
-    const header = `[${parsed.displayHandle} · frame · read-only · no edit hash · ${lines.length}L]`;
+    const rangeNote = intervals.length === 1
+      ? `lines ${intervals[0]!.start}..${intervals[0]!.end} of ${lines.length}`
+      : `${lines.length}L`;
+    const header = `[${parsed.displayHandle} · frame · read-only · no edit hash · ${rangeNote}]`;
     return {
       kind: "handled",
       text: `${header}\n${numbered}`,

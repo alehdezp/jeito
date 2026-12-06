@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { requireLeanCtxRuntime } from "./lean-ctx-runtime.mjs";
 import { ShellSession, SHELL_OUTPUT_SCHEMA, MAX_JOBS_WAIT_SECONDS } from "./shell-session.ts";
 import * as piSdk from "@earendil-works/pi-coding-agent";
-import { CapabilityLedger, captureNativeCodemode, createCodemodeAdapter, getCodemodeBridge, getSharedLibStore, registerShellBridgeOps, resolveBridgeHandler } from "./codemode-adapter.ts";
+import { CapabilityLedger, captureNativeCodemode, CODEMODE_CELL_STORE_RESOLVER_KEY, createCodemodeAdapter, getCodemodeBridge, getSharedLibStore, installScratchCellBridge, registerShellBridgeOps, resolveBridgeHandler } from "./codemode-adapter.ts";
 import { checkBridgeOpCapability } from "./codemode-node-bridge.ts";
 import { installCodemodeRuntime } from "./codemode-runtime.ts";
 import { loadSavedProbes, runSavedProbes } from "./codemode-resilient-loader.ts";
@@ -970,6 +970,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     for (const [id, root] of codemodeRoots) if (root === rootId) codemodeRoots.delete(id);
   };
   const sdk = piSdk as any;
+  let registeredCodemodeTool: any;
+  let codemodeCellStoreResolver: ((ctx?: any) => any) | undefined;
   if (typeof sdk.createCodemodeExtension === "function") {
     try {
       const native = captureNativeCodemode(pi, sdk.createCodemodeExtension());
@@ -988,12 +990,36 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       const adaptedTool = isCodemodeEnabledInSettings()
         ? { ...adapted, defaultActive: true }
         : adapted;
+      registeredCodemodeTool = adaptedTool;
+      codemodeCellStoreResolver = adapted?.[CODEMODE_CELL_STORE_RESOLVER_KEY];
       pi.registerTool(adaptedTool);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       pi.on("session_start", (_event: any, ctx: any) => ctx.ui?.notify?.(`Shell could not apply codemode continuation to this runtime: ${reason}. Native codemode remains unchanged.`, "error"));
     }
   }
+  installScratchCellBridge({
+    session,
+    ...(codemodeCellStoreResolver ? { resolveCellStore: codemodeCellStoreResolver } : {}),
+    ...(registeredCodemodeTool
+      ? {
+        runCodemodeCell: async (cellId: string, runOpts: { cwd?: string; ctx?: any; signal?: AbortSignal }) =>
+          registeredCodemodeTool.execute(
+            `edit_cell_${Date.now().toString(36)}`,
+            { id: cellId, action: ["run"], ...(runOpts.cwd ? { cwd: runOpts.cwd } : {}) },
+            runOpts.signal,
+            undefined,
+            runOpts.ctx,
+          ),
+      }
+      : {}),
+    runBashCell: async (cellId: string, runOpts: { cwd?: string; ctx?: any; signal?: AbortSignal }) =>
+      session.executeBash(
+        { id: cellId, action: ["run"], ...(runOpts.cwd ? { cwd: runOpts.cwd } : {}) },
+        runOpts.signal,
+        runOpts.ctx,
+      ),
+  });
   pi.on("before_agent_start", (event: any, ctx?: any) => {
     try {
       const rawPrompt = typeof event?.prompt === "string"

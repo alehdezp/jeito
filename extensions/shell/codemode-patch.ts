@@ -273,7 +273,7 @@ export function validatePatchedJsTsSyntax(code: string, cellId: string, touchedH
   );
 }
 
-function formatPatchErrorContext(cellId: string, cellLines: string[], actualHash: string, focusLine?: number): string {
+export function formatPatchErrorContext(cellId: string, cellLines: string[], actualHash: string, focusLine?: number): string {
   const total = cellLines.length;
   if (total === 0) return `[${cellId}#${actualHash}]\n(empty cell)`;
   const center = focusLine !== undefined && Number.isFinite(focusLine)
@@ -368,10 +368,20 @@ export function expandCodemodePatchWithMeta(
 }
 /** Apply raw patch hunks (REPLACE MATCH: / REPLACE N..M: / INSERT / DELETE) directly to a named source string. */
 export function applyCodemodePatchBody(label: string, cell: string, body: string, rangeSpec?: string): string {
+  return applyCodemodePatchBodyWithMeta(label, cell, body, rangeSpec).code;
+}
+
+/** Apply raw patch hunks directly to a named source string and return touched hunk spans for syntax culprit framing. */
+export function applyCodemodePatchBodyWithMeta(
+  label: string,
+  cell: string,
+  body: string,
+  rangeSpec?: string,
+): { code: string; touchedHunks: TouchedPatchHunk[] } {
   const sparseView = rangeSpec
     ? new SparseCellView(label, String(cell).split(/\r?\n/), parseLineRangeSpec(rangeSpec, String(cell).split(/\r?\n/).length, label))
     : undefined;
-  return mergePatchCellWithMeta(label, cell, body, sparseView).code;
+  return mergePatchCellWithMeta(label, cell, body, sparseView);
 }
 
 function mergePatchCellWithMeta(

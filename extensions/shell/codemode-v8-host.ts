@@ -443,6 +443,21 @@ export function createV8ReplHostToolHandler(opts: {
         if (tool === "fs.list") {
           return { ok: true, value: Array.isArray((raw as any)?.entries) ? (raw as any).entries : raw };
         }
+        if (tool === "fs.readdir") {
+          return { ok: true, value: Array.isArray((raw as any)?.entries) ? (raw as any).entries : raw };
+        }
+        if (tool === "fs.write") {
+          const mutatedPath = raw && typeof raw === "object" && typeof (raw as any).path === "string"
+            ? [resolve(cwd, String((raw as any).path))]
+            : undefined;
+          return { ok: true, value: raw, ...(mutatedPath ? { mutatedPaths: mutatedPath } : {}) };
+        }
+        if (tool === "fs.copy") {
+          const mutatedPath = raw && typeof raw === "object" && typeof (raw as any).dest === "string"
+            ? [resolve(cwd, String((raw as any).dest))]
+            : undefined;
+          return { ok: true, value: raw, ...(mutatedPath ? { mutatedPaths: mutatedPath } : {}) };
+        }
         if (tool === "fs.statBatch") {
           const arr = Array.isArray((raw as any)?.results)
             ? (raw as any).results

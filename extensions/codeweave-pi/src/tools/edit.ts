@@ -41,6 +41,45 @@ const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 export const SNAPSHOT_AUTHORITY_BRIDGE_KEY = Symbol.for("pi.agent.jeito.snapshotAuthority.v1");
 const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
 const EXPAND_EDIT_INPUT_KEY = Symbol.for("pi.jeito.expandEditInput.v1");
+const SCRATCH_CELL_BRIDGE_KEY = Symbol.for("pi.jeito.scratchCellBridge.v1");
+const SCRATCH_CELL_ID_RE = /^(?:cm|sh)-\d+$/i;
+const PATCH_SECTION_HEADER_RE = /^\[([^#\]\r\n]+)#([0-9A-Fa-f]{6,16})\]\s*$/;
+
+interface ParsedScratchCellSection {
+  id: string;
+  hash: string;
+  body: string;
+}
+
+function parseScratchCellEditProgram(
+  input: string,
+  cwd: string,
+): { kind: "none" } | { kind: "mixed"; error: string } | { kind: "scratch"; sections: ParsedScratchCellSection[] } {
+  const lines = input.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+  const headers: Array<{ lineIdx: number; target: string; hash: string; isScratch: boolean }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = PATCH_SECTION_HEADER_RE.exec(lines[i]!);
+    if (!m) continue;
+    const target = m[1]!.trim();
+    const hash = m[2]!.trim().toUpperCase();
+    const isScratch = SCRATCH_CELL_ID_RE.test(target) && !existsSync(resolve(cwd, target));
+    headers.push({ lineIdx: i, target, hash, isScratch });
+  }
+  const scratchCount = headers.filter(h => h.isScratch).length;
+  if (scratchCount === 0) return { kind: "none" };
+  if (scratchCount !== headers.length) {
+    return {
+      kind: "mixed",
+      error: "Edit refused: cannot mix scratch cell sections ([cm-N#HASH]/[sh-N#HASH]) with workspace file sections in one edit call.",
+    };
+  }
+  const sections: ParsedScratchCellSection[] = headers.map((h, idx) => {
+    const nextLineIdx = idx + 1 < headers.length ? headers[idx + 1]!.lineIdx : lines.length;
+    const body = lines.slice(h.lineIdx + 1, nextLineIdx).join("\n");
+    return { id: h.target.toLowerCase(), hash: h.hash, body };
+  });
+  return { kind: "scratch", sections };
+}
 
 const EXCLUDED_FAILURE_DIRS = new Set(["node_modules", "dist", ".git"]);
 const SECRET_FAILURE_FILES = new Set([
@@ -381,6 +420,7 @@ function normalizeEditWithExtras(raw: unknown): unknown {
 export const editParams = S.object({
   input: S.string("The edit program. One or more [PATH#HASH] file sections, each holding operations against the file version identified by #HASH; earlier operations never renumber later anchors. Multi-file batches are all-or-nothing atomic by default (zero files write if any section fails preflight or syntax; pass ALLOW PARTIAL to opt out).\n\nChoose the edit mode that matches your intent:\n- Content-matched replacement (primary for JSX/TSX/HTML/markup and >=5-line edits): REPLACE MATCH: with -OLD and +NEW rows (write --foo for literal '-foo', and '-' or '+' alone for a blank line), OR MATCH: ... WITH: ... The matched old block must match exactly one contiguous slice in the file.\n- Block & Symbol operations (whole functions, classes, and components on any hashed file): REPLACE SYMBOL <name>:, DELETE SYMBOL <name>, INSERT BEFORE|AFTER SYMBOL <name>:, REPLACE BLOCK AT N:, DELETE BLOCK AT N, INSERT BEFORE|AFTER BLOCK AT N: — resolves structural spans automatically via native AST.\n- Line-range operations (strictly for 1–4 unambiguous visible lines): REPLACE N: or REPLACE N..M: plus +TEXT rows (optional -OLD rows paired with +NEW rows verify current lines and auto-snap unique ±2-line slips) · DELETE N or DELETE N..M · INSERT BEFORE|AFTER N: or INSERT AT START|END: plus +TEXT.\n\nCHECK LSP validates the file after it lands (already-warm language servers also report newly introduced errors inline automatically).\n\nDELETE FILE or MOVE FILE TO destination must be the only operation in its file's section.\n\nWhen [PATH#HASH] matches the file on disk, every line, block, symbol, and match operation lands atomically. If #HASH is stale, the section fails cleanly without modifying disk and returns [PATH#CURRENT_HASH] with a numbered context window around the target lines for an immediate retry.\n\nWorked examples:\n\n[src/Card.tsx#A1B2C3D4]\nREPLACE MATCH:\n-  return <div className=\"old\">{item.title}</div>;\n+  return <article className=\"card\">{item.title}</article>;\n\n[src/render.ts#B2C3D4E5]\nREPLACE SYMBOL renderCard:\n+function renderCard(item: Item): string {\n+  return frame(item.title);\n+}\nCHECK LSP"),
   verify: S.string("Optional shell check (<=90s) run in cwd ONLY when all file edits succeed — or pass verify:'auto' to automatically run reverse-graph affected tests for the edited symbols."),
+  // Note: on [cm-N#HASH] / [sh-N#HASH] scratch cell edits, verify:'run' or verify:'auto' immediately executes the updated cell.
   cwd: S.string("Optional working directory (absolute or relative to session cwd) for resolving relative [PATH#HASH] paths and running verify."),
 }, []);
 
@@ -465,6 +505,84 @@ export function registerEditTool(
       const sessionId = ctx.sessionManager?.getSessionId?.() ?? effectiveCwd;
       const recoverAuthority = (path: string, text: string) =>
         recoverDisplayedRows(ctx.sessionManager?.getBranch?.() ?? [], ctx.sessionManager?.getCwd?.() ?? ctx.cwd, path, text);
+
+      // Direct edit on saved [cm-N#HASH] / [sh-N#HASH] scratch cells via Shell's global Symbol bridge
+      if (typeof params.input === "string" && params.shadow !== true && !params.commitShadow) {
+        const scratchPlan = parseScratchCellEditProgram(params.input, effectiveCwd);
+        if (scratchPlan.kind === "mixed") {
+          return {
+            content: [{ type: "text", text: scratchPlan.error }],
+            details: { status: "error", files: [], refreshPaths: [] },
+            structuredContent: structuredEditError(scratchPlan.error, scratchPlan.error),
+            isError: true,
+          };
+        }
+        if (scratchPlan.kind === "scratch") {
+          const scratchBridge = (globalThis as Record<symbol, any>)[SCRATCH_CELL_BRIDGE_KEY];
+          if (!scratchBridge || typeof scratchBridge.patchCell !== "function") {
+            const msg = "Edit refused: scratch cell bridge is unavailable (jeito shell extension not loaded).";
+            return {
+              content: [{ type: "text", text: msg }],
+              details: { status: "error", files: [], refreshPaths: [] },
+              structuredContent: structuredEditError(msg, msg),
+              isError: true,
+            };
+          }
+          const verifyCmdForCell = typeof params.verify === "string" ? params.verify.trim() : "";
+          const outcomes: Array<any> = [];
+          for (const sec of scratchPlan.sections) {
+            const res = await scratchBridge.patchCell({
+              id: sec.id,
+              expectedHash: sec.hash,
+              patchBody: sec.body,
+              verify: verifyCmdForCell || undefined,
+              cwd: params.cwd !== undefined ? effectiveCwd : undefined,
+              ctx,
+              signal,
+            });
+            outcomes.push(res);
+            if (!res.ok) break;
+          }
+          const allOk = outcomes.length === scratchPlan.sections.length && outcomes.every(o => o.ok);
+          const combinedText = outcomes.map(o => o.text).join("\n\n");
+          const lastVerify = [...outcomes].reverse().find(o => o.verify)?.verify;
+          const structuredFiles = outcomes.map(o => ({
+            path: o.id,
+            status: o.ok ? "edited" : "failed",
+            effect: o.ok ? "modified" : "none",
+            ...(o.beforeHash ? { beforeHash: o.beforeHash } : {}),
+            ...(o.hash ? { hash: o.hash } : {}),
+          }));
+          const firstErr = outcomes.find(o => !o.ok)?.error;
+          const structured = {
+            ok: allOk,
+            status: allOk ? ("success" as const) : ("error" as const),
+            files: structuredFiles,
+            text: combinedText,
+            ...(lastVerify ? { verify: lastVerify } : {}),
+            ...(firstErr ? { error: firstErr } : {}),
+          };
+          return {
+            content: [{ type: "text", text: combinedText }],
+            details: {
+              status: allOk ? "success" : "error",
+              scratchCell: true,
+              files: outcomes.map(o => ({
+                path: o.id,
+                beforeId: o.beforeId,
+                status: o.ok ? "landed" : "failed",
+                effect: o.ok ? "landed" : "none",
+                hash: o.hash,
+                beforeHash: o.beforeHash,
+              })),
+              refreshPaths: [],
+              ...(lastVerify ? { verify: lastVerify } : {}),
+            },
+            structuredContent: structured,
+            isError: !allOk,
+          };
+        }
+      }
 
       // Counterfactual Shadow Simulation (`shadow: true`, 0 disk writes!)
       if (params.shadow === true) {

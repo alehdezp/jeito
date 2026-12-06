@@ -28,6 +28,7 @@ export interface ParsedSourceReference {
 export const EXPLICIT_SELECTOR_OUTPUT_BUDGET = 64_000;
 
 const RANGE_CHUNK_RE = /^L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?$/i;
+const TAIL_CHUNK_RE = /^-(\d+)$/;
 
 export function normalizeMarkdownSelectorChunk(chunk: string): string {
   return chunk.trim().replace(/\/#(\d+)$/, "#$1");
@@ -339,7 +340,8 @@ export function mergeSourceIntervals(intervals: SourceInterval[]): SourceInterva
 }
 
 function isRangeSelectorChunk(chunk: string): boolean {
-  return RANGE_CHUNK_RE.test(chunk.trim());
+  const trimmed = chunk.trim();
+  return RANGE_CHUNK_RE.test(trimmed) || TAIL_CHUNK_RE.test(trimmed);
 }
 
 function isQualifiedCodeSymbolChunk(chunk: string): boolean {
@@ -589,6 +591,14 @@ export class PastEofLineSelectorError extends Error {
 }
 
 function parseLineRangeChunk(chunk: string, lineCount: number): SourceInterval {
+  const tailMatch = TAIL_CHUNK_RE.exec(chunk);
+  if (tailMatch) {
+    const count = Number.parseInt(tailMatch[1]!, 10);
+    if (count < 1) throw new Error("Tail selector :-0 is invalid; pass a positive line count like :-5.");
+    if (lineCount === 0) throw new PastEofLineSelectorError(1, 0, "Read refused: file is empty (0 lines).");
+    const start = Math.max(1, lineCount - count + 1);
+    return { start, end: lineCount };
+  }
   const match = RANGE_CHUNK_RE.exec(chunk);
   if (!match) throw unsupportedSelector("file", chunk);
   const start = Number.parseInt(match[1]!, 10);
@@ -612,7 +622,7 @@ function parseLineRangeChunk(chunk: string, lineCount: number): SourceInterval {
 }
 
 function unsupportedSelector(display: string, chunk: string): Error {
-  return new Error(`Read refused: unsupported selector :${chunk} for ${display}. Use :START, :START..END, :START+COUNT, :symbol, :section/path#LEVEL, :raw, or comma-separated selectors.`);
+  return new Error(`Read refused: unsupported selector :${chunk} for ${display}. Use :START, :START..END, :START+COUNT, :-TAIL, :symbol, :section/path#LEVEL, :raw, or comma-separated selectors.`);
 }
 
 

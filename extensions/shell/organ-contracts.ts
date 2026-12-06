@@ -368,6 +368,21 @@ export const ORGAN_CONTRACTS = {
     normalize: ([a0]) => ({ payload: Array.isArray(a0) ? { paths: a0 } : (asObj(a0) ?? {}) }),
   },
   "fs.list": { bridgeOp: "nav.ls", mutates: false, positional: ["path"] },
+  "fs.readdir": { mutates: false, positional: ["path"] },
+  "fs.mkdir": { mutates: true, positional: ["path"] },
+  "fs.copy": { mutates: true, positional: ["src", "dest"] },
+  "fs.write": {
+    mutates: true,
+    normalize: ([a0, a1, a2]) => {
+      const obj0 = asObj(a0);
+      const obj2 = asObj(a2);
+      return {
+        payload: obj0
+          ? { ...obj0 }
+          : { path: String(a0 ?? ""), ...(a1 !== undefined ? { content: a1 } : {}), ...(obj2 ?? {}) },
+      };
+    },
+  },
   "fs.updateJson": { bridgeOp: "fs.writeJsonAtomic", mutates: true, clientHook: "fs.updateJson" },
   "fs.transform": { bridgeOp: "fs.writeBatchAtomic", mutates: true, clientHook: "fs.transform" },
 
@@ -936,6 +951,26 @@ class _FsNs:
     def list(self, path="."):
         r = _rpc("bridge", "nav.ls", {"path": str(path)})
         return r.get("entries", []) if isinstance(r, dict) else r
+    def readdir(self, path=".", **opts):
+        r = _rpc("bridge", "fs.readdir", {"path": str(path), **opts})
+        if isinstance(r, dict) and r.get("ok") is False:
+            raise RuntimeError(r.get("error") or "fs.readdir failed")
+        return r.get("entries", []) if isinstance(r, dict) else r
+    def mkdir(self, path, **opts):
+        r = _rpc("bridge", "fs.mkdir", {"path": str(path), **opts})
+        if isinstance(r, dict) and r.get("ok") is False:
+            raise RuntimeError(r.get("error") or "fs.mkdir failed")
+        return r
+    def copy(self, src, dest, **opts):
+        r = _rpc("bridge", "fs.copy", {"src": str(src), "dest": str(dest), **opts})
+        if isinstance(r, dict) and r.get("ok") is False:
+            raise RuntimeError(r.get("error") or "fs.copy failed")
+        return r
+    def write(self, path, content, **opts):
+        r = _rpc("bridge", "fs.write", {"path": str(path), "content": content, **opts})
+        if isinstance(r, dict) and r.get("ok") is False:
+            raise RuntimeError(r.get("error") or "fs.write failed")
+        return r
     def updateJson(self, path, mutator_fn, **opts):
         if not callable(mutator_fn):
             raise TypeError("fs.updateJson(path, mutator_fn) requires a callable")

@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 import { callPiNav } from "../core/pi-nav-native.ts";
 import { referenceTokenCount } from "../core/harness-result.ts";
 import { createMarkdownFrontmatterExposureState, MARKDOWN_FRONTMATTER_BUDGET, type MarkdownFrontmatterExposureState } from "../core/markdown-frontmatter.ts";
-import { parseInlineReadGrepShorthand, READ_EXPLICIT_FULL_TOKENS, READ_TEXT_TOKENS, renderRead, renderReadBatch, renderReadGrep, splitPathSelector } from "../core/read-renderer.ts";
+import { formatNumberedLines, parseInlineReadGrepShorthand, READ_EXPLICIT_FULL_TOKENS, READ_TEXT_TOKENS, renderRead, renderReadBatch, renderReadGrep, splitPathSelector } from "../core/read-renderer.ts";
+import { parseLineRanges } from "../core/source-selector.ts";
+import { normalizeToLF, splitLogicalLines } from "../core/text-normalize.ts";
 import { S } from "../core/schema.ts";
 import { renderReadCall, renderReadResult } from "../core/tui-render.ts";
 import { asToolCallValidationError, invalidToolCallResult, ToolCallValidationError } from "../core/tool-call-contract.ts";
@@ -32,6 +34,8 @@ import { looksLikeFrameUri, resolveFrameRead } from "../core/frame-read.ts";
 import { expandGlobFiles, hasGlobPattern } from "../core/walk.ts";
 
 const SUITE_PLAYBOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../docs/playbooks");
+const SCRATCH_CELL_BRIDGE_KEY = Symbol.for("pi.jeito.scratchCellBridge.v1");
+const SCRATCH_CELL_ID_RE = /^(?:cm|sh)-\d+$/i;
 
 type PlaybookUriResolution =
   | { kind: "none" }
@@ -353,7 +357,7 @@ async function recoverMissingReadPathWithRepoFuzzy(
     return { kind: "none" };
   }
 }
-const PATH_DESCRIPTION = "One file, with selectors after it:\n- :20..40 a line range (- also accepted) · :20+10 ten lines · :20- to the end;\n- ::name or :name a function or class (single : and :: work identically for code symbols) · ::parent/heading#LEVEL a Markdown section (format below; a repeated heading resolves to its first occurrence, so use its line range for later ones);\n- ?/regex/ multi-hunk #HASH pre-edit slicer (e.g. 'big.ts?/CREATE TABLE/') returning merged ±context windows;\n- .json/.jsonl ShapeDigest v2 selectors like 'data.jsonl::rows:@r0..19' or 'data.json::items{id,status}:1..20';\n- logical suite playbooks via 'jeito:playbooks/<name>.md';\n- comma-separated chunks combine distant regions of the same file in one call;\n- bare path returns the complete numbered file (<=1,000 lines / <=45 KB) or a symbol outline with exact :start..end ranges (all numbered reads return [path#HASH] ready for edit; use :full whenever you want the complete numbered file);\n- :raw plain text (includes hash on workspace files, omitted on .cache/web/); alone for the whole file, or appended to selectors for selected text.\n\nTo read a Markdown section, the selector is the heading lowercased with words joined by '-', punctuation dropped, prefixed by its parent headings joined by '/', ending in #LEVEL where LEVEL is the heading depth (# = 1, ## = 2, ### = 3). So '## The plan proposed, not yet executed' under '# The plan' is ::the-plan/the-plan-proposed-not-yet-executed#2.\n\nImages come back as the picture. Large files return a map of the file with block anchors — follow the named range instead of re-reading.";
+const PATH_DESCRIPTION = "One file, with selectors after it:\n- :20..40 a line range (- also accepted) · :20+10 ten lines · :20- to the end · :-N last N lines (e.g. 'session.jsonl:-5', 'logs/app.log:-30', 'sa:scout:-15');\n- ::name or :name a function or class (single : and :: work identically for code symbols) · ::parent/heading#LEVEL a Markdown section (format below; a repeated heading resolves to its first occurrence, so use its line range for later ones);\n- ?/regex/ multi-hunk #HASH pre-edit slicer (e.g. 'big.ts?/CREATE TABLE/') returning merged ±context windows;\n- .json/.jsonl ShapeDigest v2 selectors like 'data.jsonl::rows:@r0..19' or 'data.json::items{id,status}:1..20' (giant thoughtSignature/base64 blobs >240 chars collapse automatically unless :raw is passed);\n- saved scratch cells 'cm-N' / 'sh-N' returning numbered lines with [cm-N#HASH] ready for edit;\n- logical suite playbooks via 'jeito:playbooks/<name>.md';\n- comma-separated chunks combine distant regions of the same file in one call;\n- bare path returns the complete numbered file (<=1,000 lines / <=45 KB) or a symbol outline with exact :start..end ranges (all numbered reads return [path#HASH] ready for edit; use :full whenever you want the complete numbered file);\n- :raw plain text (includes hash on workspace files, omitted on .cache/web/); alone for the whole file, or appended to selectors for selected text.\n\nTo read a Markdown section, the selector is the heading lowercased with words joined by '-', punctuation dropped, prefixed by its parent headings joined by '/', ending in #LEVEL where LEVEL is the heading depth (# = 1, ## = 2, ### = 3). So '## The plan proposed, not yet executed' under '# The plan' is ::the-plan/the-plan-proposed-not-yet-executed#2.\n\nImages come back as the picture. Large files return a map of the file with block anchors — follow the named range instead of re-reading.";
 
 // DeepSeek requires function parameters to have a top-level object schema.
 // Keep the path/paths exclusivity check in validateReadRequest() so providers
@@ -375,6 +379,7 @@ export const readParams = {
     symbols: S.array(S.string(), "Optional array of symbol names to read from path (e.g. { path: 'src/a.ts', symbols: ['fnA', 'ClassB.methodC'] }) without comma-splitting ambiguity."),
     grep: S.string("Optional regex/literal filter run strictly on the requested file(s) (1..24 files or saved frames; also supports inline shorthand 'big.ts?/CREATE TABLE/'). Returns merged ±context windows with enclosing AST headers, [path#HASH] on workspace files, and SnapshotStore edit authority."),
     context: S.number("Lines of surrounding context around each grep match (default 3, 0..20)."),
+    tail: S.number("Optional positive integer N to read the last N lines of the file or frame with true 1-based line numbers (equivalent to :-N selector)."),
     full: S.boolean("When true, deliver the complete numbered file (equivalent to :full selector)."),
     cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
     redactSecrets: S.boolean("When true, redact secret env values, Bearer tokens, and API-key-like strings from returned text/rawText."),
@@ -384,7 +389,7 @@ export const readParams = {
 const SINGLE_COLON_SYMBOL_SUFFIX_RE = /:[A-Za-z_$][A-Za-z0-9_$.]*$/;
 
 const DATA_FILE_EXT_RE = /\.(?:json|jsonl|ndjson)$/i;
-const EXPLICIT_LINE_SELECTOR_RE = /^:(?:L?\d+(?:\.\.L?\d+|[-+]L?\d*)?(?:,L?\d+(?:\.\.L?\d+|[-+]L?\d*)?)*)$/i;
+const EXPLICIT_LINE_SELECTOR_RE = /^:(?:-\d+|L?\d+(?:\.\.L?\d+|[-+]L?\d*)?)(?:,(?:-\d+|L?\d+(?:\.\.L?\d+|[-+]L?\d*)?))*$/i;
 const ANTI_BLOB_MIN_BYTES = 32 * 1024;
 const ANTI_BLOB_MIN_ROWS = 20;
 const ANTI_BLOB_MAX_BYTES = 25 * 1024 * 1024;
@@ -1167,6 +1172,116 @@ export function registerReadTool(
             };
             recordLastStructuredResult("read", rawParams, structured, request);
             return frameReply;
+          }
+        }
+        const parsedCellTarget = splitPathSelector(request.path);
+        if (
+          SCRATCH_CELL_ID_RE.test(parsedCellTarget.filePath)
+          && !existsSync(resolve(effectiveCwd, parsedCellTarget.filePath))
+        ) {
+          const scratchBridge = (globalThis as Record<symbol, any>)[SCRATCH_CELL_BRIDGE_KEY];
+          if (scratchBridge && typeof scratchBridge.readCell === "function") {
+            const cellRes = scratchBridge.readCell(parsedCellTarget.filePath, ctx);
+            if (!cellRes || !cellRes.ok) {
+              const errMsg = cellRes?.error ?? `Scratch cell not found: ${parsedCellTarget.filePath}`;
+              const errReply = {
+                isError: true,
+                content: [{ type: "text" as const, text: errMsg }],
+                details: { exists: false, path: parsedCellTarget.filePath, scratchCell: true, refused: false },
+                structuredContent: structuredReadError(errMsg, {
+                  exists: false,
+                  path: parsedCellTarget.filePath,
+                  status: "error",
+                }),
+              };
+              recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+              return errReply;
+            }
+            const normalizedCell = normalizeToLF(String(cellRes.code ?? ""));
+            const cellLines = splitLogicalLines(normalizedCell).lines;
+            let cellIntervals: Array<{ start: number; end: number }>;
+            if (parsedCellTarget.selector) {
+              try {
+                cellIntervals = parseLineRanges(parsedCellTarget.selector, cellLines.length);
+              } catch (selErr) {
+                const errMsg = selErr instanceof Error ? selErr.message : String(selErr);
+                const errReply = {
+                  isError: true,
+                  content: [{ type: "text" as const, text: errMsg }],
+                  details: { exists: true, path: cellRes.id, scratchCell: true, refused: true },
+                  structuredContent: structuredReadError(errMsg, {
+                    exists: true,
+                    path: cellRes.id,
+                    status: "refused",
+                  }),
+                };
+                recordLastStructuredResult("read", rawParams, errReply.structuredContent, request);
+                return errReply;
+              }
+            } else {
+              cellIntervals = cellLines.length ? [{ start: 1, end: cellLines.length }] : [];
+            }
+            const rawSlice = cellIntervals.map(iv => cellLines.slice(iv.start - 1, iv.end).join("\n")).join("\n");
+            const safeRawSlice = request.redactSecrets ? redactText(rawSlice) : rawSlice;
+            if (parsedCellTarget.raw) {
+              const structured = structuredReadSingle({
+                text: safeRawSlice,
+                rawText: safeRawSlice,
+                tag: cellRes.hash,
+                displayPath: cellRes.id,
+                raw: true,
+                lineCount: cellLines.length,
+                complete: true,
+              });
+              const reply = {
+                content: [{ type: "text" as const, text: safeRawSlice }],
+                details: {
+                  tag: cellRes.hash,
+                  path: cellRes.id,
+                  scratchCell: true,
+                  kind: cellRes.kind,
+                  ...(cellRes.interpreter ? { interpreter: cellRes.interpreter } : {}),
+                  raw: true,
+                  complete: true,
+                },
+                structuredContent: structured,
+              };
+              recordLastStructuredResult("read", rawParams, structured, request);
+              return reply;
+            }
+            const isTail = Boolean(parsedCellTarget.selector && /^-\d+$/.test(parsedCellTarget.selector.trim()));
+            const tailNote = isTail && cellIntervals.length === 1
+              ? `lines ${cellIntervals[0]!.start}..${cellIntervals[0]!.end} of ${cellLines.length}\n`
+              : "";
+            const numberedBody = cellIntervals
+              .map(iv => formatNumberedLines(cellLines.slice(iv.start - 1, iv.end), iv.start))
+              .join("\n…\n");
+            const fullText = `[${cellRes.id}#${cellRes.hash}]\n${tailNote}${numberedBody}`;
+            const finalText = request.redactSecrets ? redactText(fullText) : fullText;
+            const structured = structuredReadSingle({
+              text: finalText,
+              rawText: safeRawSlice,
+              tag: cellRes.hash,
+              displayPath: cellRes.id,
+              intervals: cellIntervals,
+              lineCount: cellLines.length,
+              complete: true,
+            });
+            const reply = {
+              content: [{ type: "text" as const, text: finalText }],
+              details: {
+                tag: cellRes.hash,
+                path: cellRes.id,
+                scratchCell: true,
+                kind: cellRes.kind,
+                ...(cellRes.interpreter ? { interpreter: cellRes.interpreter } : {}),
+                intervals: cellIntervals,
+                complete: true,
+              },
+              structuredContent: structured,
+            };
+            recordLastStructuredResult("read", rawParams, structured, request);
+            return reply;
           }
         }
         const playbookRes = resolveJeitoPlaybookUri(request.path);
@@ -2191,7 +2306,7 @@ export function registerReadTool(
     },
   } as any);
 }
-const ALLOWED_READ_KEYS = new Set(["path", "paths", "symbols", "grep", "context", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
+const ALLOWED_READ_KEYS = new Set(["path", "paths", "symbols", "grep", "context", "tail", "connect", "fresh", "dedupe", "lines", "symbol", "section", "mode", "full", "cwd", "redactSecrets", "expect"]);
 
 function validateReadRequest(params: unknown): { path?: string; paths?: string[]; grep?: string; context?: number; connect?: boolean; fresh?: boolean; dedupe?: "session" | "none"; cwd?: string; redactSecrets?: boolean; expect?: string } {
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Read refused: parameters must be an object with path and/or paths.");
@@ -2346,7 +2461,7 @@ async function expandReadGlobEntries(
 // paths at once. A comma-separated segment whose file-part (before the first colon) ends with a
 // dot-extension is a distinct file — bare range/section chunks (220-260, section/x#2) never match.
 // Applied to every collected item so merged path+paths inputs also expand correctly.
-const NUMERIC_RANGE_CHUNK = /^\d+(?:\.\.\d+|-\d*|\+\d+)?$/;
+const NUMERIC_RANGE_CHUNK = /^(?:-\d+|\d+(?:\.\.\d+|-\d*|\+\d+)?)$/;
 
 function splitCommasOutsideDelimiters(raw: string): string[] {
   const out: string[] = [];

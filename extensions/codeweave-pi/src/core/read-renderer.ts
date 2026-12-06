@@ -146,6 +146,137 @@ const ATX_HEADING_RE = /^(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/;
 const SETEXT_H1_RE = /^=+\s*$/;
 const SETEXT_H2_RE = /^-+\s*$/;
 const RANGE_CHUNK_RE = /^L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?$/i;
+const TAIL_SELECTOR_ONLY_RE = /^-(\d+)$/;
+const JSON_DATA_EXT_RE = /\.(?:json|jsonl|ndjson)$/i;
+const JSON_OPAQUE_BLOB_MIN_LEN = 240;
+const JSON_OPAQUE_FIELD_RE = /^(?:thought_?signature|encrypted_?content|signature|encryptedData|ciphertext)$/i;
+const CONTIGUOUS_BASE64_LIKE_RE = /^(?:data:[^;,\s]+;base64,)?[A-Za-z0-9+/_=-]{241,}$/;
+const LOOKS_LIKE_FILE_PATH_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|md|mdx|json|jsonl|txt|html|css|yml|yaml|toml|sh)$/i;
+
+function isOpaqueJsonStringBlob(key: string | undefined, value: string): boolean {
+  if (value.length <= JSON_OPAQUE_BLOB_MIN_LEN) return false;
+  if (key && JSON_OPAQUE_FIELD_RE.test(key)) return true;
+  if (!CONTIGUOUS_BASE64_LIKE_RE.test(value)) return false;
+  if (value.startsWith("data:") && value.includes(";base64,")) return true;
+  if (LOOKS_LIKE_FILE_PATH_RE.test(value)) return false;
+  // Avoid collapsing long slash-separated URLs/paths with many segments
+  if (value.includes("/") && value.split("/").length >= 12) {
+    // Real base64 can contain '/', but paths tend to be lowercase-only segments.
+    const hasUpper = /[A-Z]/.test(value);
+    const hasDigitOrPlus = /[0-9+=]/.test(value);
+    if (!hasUpper || !hasDigitOrPlus) return false;
+  }
+  return true;
+}
+
+function formatOmittedBlobPlaceholder(field: string | undefined, len: number): string {
+  return `[${field || "base64"} ${len}ch omitted — pass :raw for verbatim]`;
+}
+
+function collapseOpaqueBlobsInJsonValue(value: unknown, fieldKey?: string): { value: unknown; changed: boolean } {
+  if (typeof value === "string") {
+    if (isOpaqueJsonStringBlob(fieldKey, value)) {
+      return { value: formatOmittedBlobPlaceholder(fieldKey, value.length), changed: true };
+    }
+    return { value, changed: false };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const res = collapseOpaqueBlobsInJsonValue(item, undefined);
+      if (res.changed) changed = true;
+      return res.value;
+    });
+    return changed ? { value: out, changed: true } : { value, changed: false };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const res = collapseOpaqueBlobsInJsonValue(v, k);
+      if (res.changed) changed = true;
+      out[k] = res.value;
+    }
+    return changed ? { value: out, changed: true } : { value, changed: false };
+  }
+  return { value, changed: false };
+}
+
+/**
+ * Collapse giant `thoughtSignature` / `encrypted_content` / contiguous base64-like string values (>240 chars)
+ * on non-:raw `.json`/`.jsonl`/`.ndjson` lines while strictly preserving 1:1 line count.
+ */
+export function collapseJsonOpaqueBlobsInLine(line: string): { line: string; collapsed: boolean } {
+  if (line.length <= JSON_OPAQUE_BLOB_MIN_LEN + 2) return { line, collapsed: false };
+  const trimmed = line.trimStart();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(line);
+      const res = collapseOpaqueBlobsInJsonValue(parsed);
+      if (!res.changed) return { line, collapsed: false };
+      const leadingWs = line.slice(0, line.length - trimmed.length);
+      return { line: leadingWs + JSON.stringify(res.value), collapsed: true };
+    } catch {
+      // Multi-line pretty-printed JSON line — fall through to single-line property/string pass
+    }
+  }
+  let collapsed = false;
+  // 1. Key-value string pairs on pretty-printed JSON lines: `"thoughtSignature": "..."`
+  const replacedPairs = line.replace(
+    /"((?:[^"\\]|\\.)+)"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g,
+    (full, rawKey: string, sep: string, rawVal: string) => {
+      if (rawVal.length <= JSON_OPAQUE_BLOB_MIN_LEN) return full;
+      let key = rawKey;
+      let val = rawVal;
+      try { key = JSON.parse(`"${rawKey}"`); } catch {}
+      try { val = JSON.parse(`"${rawVal}"`); } catch {}
+      if (!isOpaqueJsonStringBlob(key, val)) return full;
+      collapsed = true;
+      return `"${rawKey}"${sep}${JSON.stringify(formatOmittedBlobPlaceholder(key, val.length))}`;
+    },
+  );
+  // 2. Standalone long base64 string elements on a line (e.g. inside multi-line arrays)
+  const finalLine = replacedPairs.replace(
+    /(^|[\s,\[])"((?:[^"\\]|\\.)*)"(?=\s*[,\]}\r\n]|$)/g,
+    (full, prefix: string, rawVal: string) => {
+      if (rawVal.length <= JSON_OPAQUE_BLOB_MIN_LEN) return full;
+      let val = rawVal;
+      try { val = JSON.parse(`"${rawVal}"`); } catch {}
+      if (!isOpaqueJsonStringBlob(undefined, val)) return full;
+      collapsed = true;
+      return `${prefix}${JSON.stringify(formatOmittedBlobPlaceholder(undefined, val.length))}`;
+    },
+  );
+  return { line: finalLine, collapsed };
+}
+
+function collapseJsonDisplayLines(
+  lines: string[],
+  intervals: Interval[],
+  filePath: string,
+  raw: boolean,
+): { displayLines: string[]; collapsedCount: number } {
+  if (raw || !JSON_DATA_EXT_RE.test(filePath) || intervals.length === 0) {
+    return { displayLines: lines, collapsedCount: 0 };
+  }
+  let collapsedCount = 0;
+  let copy: string[] | undefined;
+  for (const iv of intervals) {
+    const from = Math.max(0, iv.start - 1);
+    const to = Math.min(lines.length, iv.end);
+    for (let i = from; i < to; i++) {
+      const orig = lines[i]!;
+      if (orig.length <= JSON_OPAQUE_BLOB_MIN_LEN + 2) continue;
+      const res = collapseJsonOpaqueBlobsInLine(orig);
+      if (res.collapsed) {
+        if (!copy) copy = lines.slice();
+        copy[i] = res.line;
+        collapsedCount++;
+      }
+    }
+  }
+  return { displayLines: copy ?? lines, collapsedCount };
+}
 const LIST_ITEM_RE = /^\s*([-*+]|\d{1,9}[.)])\s+/;
 const BLOCKQUOTE_RE = /^\s*>/;
 const THEMATIC_BREAK_RE = /^ {0,3}([-*_])[ \t]*(?:\1[ \t]*){2,}$/;
@@ -588,7 +719,8 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
   const requestedStartLine = resolvedSelector?.intervals?.[0]?.start;
   if (frontmatter?.intervals.length) intervals = mergeSourceIntervals([...(intervals ?? []), ...frontmatter.intervals]);
   const exactIntervals = intervals ?? [];
-  const blocks = exactIntervals.map(interval => formatNumberedLines(lines.slice(interval.start - 1, interval.end), interval.start));
+  const { displayLines } = collapseJsonDisplayLines(lines, exactIntervals, canonicalPath || display, false);
+  const blocks = exactIntervals.map(interval => formatNumberedLines(displayLines.slice(interval.start - 1, interval.end), interval.start));
   const sourceBody = blocks.join("\n…\n");
   const fmBanner = frontmatter?.intervals.length === 0 && frontmatter.text
     ? frontmatter.text
@@ -596,8 +728,12 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
   const markdownScopePin = !effectiveTarget.full && !effectiveTarget.raw && /\.mdx?$/i.test(canonicalPath) && requestedStartLine !== undefined && requestedStartLine > 1
     ? buildMarkdownScopePin(lines, requestedStartLine)
     : undefined;
+  const isTailSelector = Boolean(effectiveTarget.selector && TAIL_SELECTOR_ONLY_RE.test(effectiveTarget.selector.trim()));
+  const tailNote = isTailSelector && exactIntervals.length === 1
+    ? `lines ${exactIntervals[0]!.start}..${exactIntervals[0]!.end} of ${lines.length}`
+    : "";
   const context = markdownScopePin ? "" : (resolvedSelector?.context.map(value => `Within: ${value}`).join("\n") ?? "");
-  const body = [fmBanner, markdownScopePin ?? "", context, sourceBody].filter(Boolean).join("\n");
+  const body = [fmBanner, tailNote, markdownScopePin ?? "", context, sourceBody].filter(Boolean).join("\n");
   const previewOutput = body ? `${formatHeader(display, "0000")}\n${body}` : formatHeader(display, "0000");
   const bareExactBudget = DEFAULT_EXACT_BUDGET + lines.length * 10 + 2_048;
   const exactBudget = explicitCodemodeRead
@@ -614,7 +750,7 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
 
   const exactSeenLines = lineNumbersFromIntervals(exactIntervals);
   const exactSeen = new Set(exactSeenLines);
-  const deliveredRawText = rawTextFromIntervals(lines, exactIntervals);
+  const deliveredRawText = rawTextFromIntervals(displayLines, exactIntervals);
   const result = preparedAuthority(display, canonicalPath, normalized, body, exactSeenLines, [], exactIntervals, frontmatter, deliveredRawText);
   result.complete = true;
   result.lineCount = lines.length;
@@ -1445,6 +1581,71 @@ function largeFileSummary(display: string, sizeBytes: number): string {
 }
 
 async function renderLargeRangeNoTag(absolutePath: string, display: string, selector: string, raw: boolean, sizeBytes: number, signal?: AbortSignal, inCodemode = false): Promise<string> {
+  const tailOnlyMatch = TAIL_SELECTOR_ONLY_RE.exec(selector.trim());
+  if (tailOnlyMatch) {
+    const tailCount = Number.parseInt(tailOnlyMatch[1]!, 10);
+    if (tailCount < 1) throw new Error("Tail selector :-0 is invalid; pass a positive line count like :-5.");
+    const maxTailLines = inCodemode ? 100_000 : LARGE_RANGE_MAX_LINES;
+    if (tailCount > maxTailLines) {
+      throw new Error(`Read refused: tail selector :-${tailCount} exceeds the ${maxTailLines}-line large-file inspection limit.`);
+    }
+    const ring: { line: number; text: string }[] = [];
+    let currentLine = 0;
+    let bytesSeen = 0;
+    let carry = "";
+    let scanCapped = false;
+    const stream = createReadStream(absolutePath, { encoding: "utf8", highWaterMark: 64 * 1024 });
+    try {
+      for await (const chunk of stream) {
+        if (signal?.aborted) throw new Error("Read aborted before completion.");
+        const text = String(chunk);
+        bytesSeen += Buffer.byteLength(text, "utf8");
+        if (bytesSeen > LARGE_RANGE_SCAN_BYTES) {
+          scanCapped = true;
+          break;
+        }
+        carry += text;
+        let offset = 0;
+        for (const match of carry.matchAll(/\r\n|\r(?!$)|\n/g)) {
+          currentLine++;
+          const end = match.index! + match[0].length;
+          const rowText = raw ? carry.slice(offset, end) : carry.slice(offset, match.index);
+          ring.push({ line: currentLine, text: rowText });
+          if (ring.length > tailCount) ring.shift();
+          offset = end;
+        }
+        carry = carry.slice(offset);
+      }
+      if (!scanCapped && carry.length > 0) {
+        currentLine++;
+        ring.push({ line: currentLine, text: raw ? carry : carry.replace(/\r$/, "") });
+        if (ring.length > tailCount) ring.shift();
+      }
+    } finally {
+      stream.destroy();
+    }
+    if (scanCapped) {
+      if (raw && !inCodemode) throw new Error(`Raw tail extraction stopped at the large-file scan limit (${formatBytes(LARGE_RANGE_SCAN_BYTES)}).`);
+      return `Read refused: ${display}:${selector} exceeds the ${formatBytes(LARGE_RANGE_SCAN_BYTES)} large-file scan cap (${formatBytes(sizeBytes)} file). No edit hash was created.`;
+    }
+    if (currentLine === 0) {
+      if (raw && !inCodemode) throw new Error(`Raw extraction failed: ${boundedSelector(display)} is empty (0 lines).`);
+      return `Read refused: ${display} is empty (0 lines). No edit hash was created.`;
+    }
+    const displayRows = !raw && JSON_DATA_EXT_RE.test(display)
+      ? ring.map(row => ({ line: row.line, text: collapseJsonOpaqueBlobsInLine(row.text).line }))
+      : ring;
+    const body = raw ? displayRows.map(row => row.text).join("") : renderLargeRows(displayRows);
+    const rangeByteCap = inCodemode ? CODEMODE_READ_MAX_BYTES : DEFAULT_EXACT_BUDGET;
+    if (Buffer.byteLength(body, "utf8") > rangeByteCap) {
+      if (raw && !inCodemode) throw new Error(`Raw extraction is too large to return. Request a smaller tail of ${boundedSelector(display)}.`);
+      return `Read refused: exact selector output for ${boundedSelector(display)} exceeds budget (${formatBytes(Buffer.byteLength(body, "utf8"))} > ${formatBytes(rangeByteCap)}). Request a smaller tail count.\nNo edit hash was created.`;
+    }
+    if (raw) return body;
+    const startLine = displayRows[0]!.line;
+    const endLine = displayRows[displayRows.length - 1]!.line;
+    return `[${display} · tail · no edit hash]\nLarge file ${formatBytes(sizeBytes)}; lines ${startLine}..${endLine} of ${currentLine} shown without edit authority.\n${body}\nNo edit hash was created. Use this for inspection only; edits require a fresh [path#HASH] from a safely snapshotable file.`;
+  }
   const intervals = parseBoundedLargeLineRanges(selector, inCodemode);
   const maxEnd = Math.max(...intervals.map(interval => interval.end));
   const minStart = Math.min(...intervals.map(interval => interval.start));
@@ -1494,7 +1695,10 @@ async function renderLargeRangeNoTag(absolutePath: string, display: string, sele
     return `Read refused: line ${minStart} is beyond end of file (${currentLine} lines scanned). No edit hash was created.`;
   }
 
-  const body = raw ? rows.map(row => row.text).join("") : renderLargeRows(rows);
+  const displayRows = !raw && JSON_DATA_EXT_RE.test(display)
+    ? rows.map(row => ({ line: row.line, text: collapseJsonOpaqueBlobsInLine(row.text).line }))
+    : rows;
+  const body = raw ? displayRows.map(row => row.text).join("") : renderLargeRows(displayRows);
   const rangeByteCap = inCodemode ? CODEMODE_READ_MAX_BYTES : DEFAULT_EXACT_BUDGET;
   if (Buffer.byteLength(body, "utf8") > rangeByteCap) {
     if (raw && !inCodemode) throw new Error(`Raw extraction is too large to return. Request a smaller range of ${boundedSelector(display)}.`);
@@ -1880,7 +2084,10 @@ export async function renderReadGrep(params: {
   for (let i = 0; i < windows.length; i++) {
     const w = windows[i]!;
     const within = resolveEnclosingChainForLine(w.matchLines[0]!, structuralBlocks, symbolInfos);
-    const rawSlice = formatNumberedLines(lines.slice(w.start - 1, w.end), w.start);
+    const sliceLines = JSON_DATA_EXT_RE.test(canonicalPath || display)
+      ? lines.slice(w.start - 1, w.end).map(l => collapseJsonOpaqueBlobsInLine(l).line)
+      : lines.slice(w.start - 1, w.end);
+    const rawSlice = formatNumberedLines(sliceLines, w.start);
     const safeSlice = params.redactSecrets ? redactText(rawSlice) : rawSlice;
     const chunk = within ? `Within: ${within}\n${safeSlice}` : safeSlice;
     const chunkTokens = referenceTokenCount(chunk) + 4;

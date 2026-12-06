@@ -74,6 +74,10 @@ const APPROVED_BRIDGE_OPS = new Set([
   "fs.readJson",
   "fs.readJsonl",
   "fs.statBatch",
+  "fs.readdir",
+  "fs.mkdir",
+  "fs.copy",
+  "fs.write",
   "fs.writeJsonAtomic",
   "fs.writeBatchAtomic",
   "ws.saveTool",
@@ -1630,6 +1634,40 @@ if (SOCK && TOKEN) {
     },
     list(p = ".") {
       return _hintPromise(tools.ls({ path: p }).catch(() => _rt("nav.ls", { path: p })).then((r) => r?.entries ?? []));
+    },
+    readdir(p = ".", opts) {
+      const resolvedP = p && typeof p === "object" && typeof p.path === "string" ? p.path : String(p ?? ".");
+      const o = opts && typeof opts === "object" ? opts : {};
+      return _hintPromise(_rt("fs.readdir", { ...o, path: resolvedP }).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "fs.readdir failed");
+        return Array.isArray(r?.entries) ? r.entries : r;
+      }));
+    },
+    mkdir(p, opts) {
+      const resolvedP = p && typeof p === "object" && typeof p.path === "string" ? p.path : String(p ?? "");
+      const o = opts && typeof opts === "object" ? opts : {};
+      return _hintPromise(_rt("fs.mkdir", { ...o, path: resolvedP }).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "fs.mkdir failed");
+        return r;
+      }));
+    },
+    copy(src, dest, opts) {
+      const payload = src && typeof src === "object"
+        ? src
+        : { ...(opts && typeof opts === "object" ? opts : {}), src: String(src ?? ""), dest: String(dest ?? "") };
+      return _hintPromise(_rt("fs.copy", payload).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "fs.copy failed");
+        return r;
+      }));
+    },
+    write(p, content, opts) {
+      const payload = p && typeof p === "object"
+        ? p
+        : { ...(opts && typeof opts === "object" ? opts : {}), path: String(p ?? ""), content };
+      return _hintPromise(_rt("fs.write", payload).then((r) => {
+        if (r && r.ok === false) throw new Error(r.error || "fs.write failed");
+        return r;
+      }));
     },
     readLines(p, opts) {
       const resolvedP = p && typeof p === "object" && typeof p.path === "string" ? p.path : String(p ?? "");

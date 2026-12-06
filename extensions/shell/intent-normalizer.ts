@@ -205,15 +205,15 @@ function hasInlineReadSelector(rawPath: string): boolean {
   const trimmed = rawPath.trim();
   if (/^jeito:playbooks\//i.test(trimmed)) {
     const afterScheme = trimmed.slice("jeito:playbooks/".length);
-    return /(?::\d|::|:full(?::raw)?$|:raw$)/i.test(afterScheme);
+    return /(?::(?:-?\d|L\d)|::|:full(?::raw)?$|:raw$)/i.test(afterScheme);
   }
   const minSplitIdx = minSplitIdxForPath(trimmed);
-  return /(?::\d|::|:full(?::raw)?$|:raw$)/i.test(trimmed.slice(minSplitIdx));
+  return /(?::(?:-?\d|L\d)|::|:full(?::raw)?$|:raw$)/i.test(trimmed.slice(minSplitIdx));
 }
 
 const READ_KNOWN = new Set([
   "path", "paths", "cwd", "connect", "fresh", "dedupe",
-  "lines", "symbol", "section", "mode", "full", "redactSecrets", "expect",
+  "lines", "tail", "symbol", "section", "mode", "full", "redactSecrets", "expect",
   "grep", "context",
 ]);
 const GREP_KNOWN = new Set([
@@ -372,9 +372,40 @@ export function normalizeReadArgs(raw: unknown): unknown {
     if (sel && typeof out.path === "string" && out.path.trim()) {
       const base = out.path.trim();
       if (sel.startsWith(":")) out.path = `${base}${sel}`;
-      else if (/^L?\d+(?:(?:\.\.|[-+])L?\d*)?$/i.test(sel) || sel === "full" || sel === "raw") out.path = `${base}:${sel}`;
+      else if (/^(?:-\d+|L?\d+(?:(?:\.\.|[-+])L?\d*)?)$/i.test(sel) || sel === "full" || sel === "raw") out.path = `${base}:${sel}`;
       else out.path = `${base}::${sel}`;
     }
+  }
+
+  if (out.tail !== undefined) {
+    const parsedTail = parseFiniteNumber(out.tail);
+    if (parsedTail === undefined || !Number.isInteger(parsedTail) || parsedTail < 1) {
+      throw new Error("Read refused: tail must be a positive integer (>= 1).");
+    }
+    const appendTail = (rawEntry: string): string => {
+      const trimmed = rawEntry.trim();
+      if (!trimmed) return rawEntry;
+      let work = trimmed;
+      let rawSuffix = "";
+      if (work.toLowerCase().endsWith("::raw")) {
+        rawSuffix = work.slice(-5);
+        work = work.slice(0, -5);
+      } else if (work.toLowerCase().endsWith(":raw")) {
+        rawSuffix = work.slice(-4);
+        work = work.slice(0, -4);
+      }
+      if (hasInlineReadSelector(work)) {
+        throw new Error("Read refused: path already carries a selector; do not pass both inline selector and tail.");
+      }
+      return `${work}:-${parsedTail}${rawSuffix}`;
+    };
+    if (typeof out.path === "string" && out.path.trim()) {
+      out.path = appendTail(out.path);
+    }
+    if (Array.isArray(out.paths)) {
+      out.paths = out.paths.map((item) => (typeof item === "string" ? appendTail(item) : item));
+    }
+    delete out.tail;
   }
 
   const hasStartEnd = typeof out.startLine === "number" || typeof out.endLine === "number";

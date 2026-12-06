@@ -3414,10 +3414,16 @@ export class V8ReplEngine {
       }
       return { ...(res && typeof res === "object" ? res : { ok: true }), unchanged };
     };
+    const isReadOnlyFs = this.readOnly;
     globals.fs = new Proxy(fsBaseProxy, {
       get(t, prop, recv) {
         if (prop === "updateJson") return fsUpdateJson;
         if (prop === "transform") return fsTransform;
+        if (isReadOnlyFs && (prop === "mkdir" || prop === "copy" || prop === "write")) {
+          return async () => {
+            throw new Error(`fs.${String(prop)} is refused in read-only mode (--permission)`);
+          };
+        }
         return Reflect.get(t, prop, recv);
       },
     });

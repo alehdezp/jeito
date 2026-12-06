@@ -4,14 +4,14 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import ts from "typescript";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
-import { buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
+import { applyCodemodePatchBodyWithMeta, buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, formatPatchErrorContext, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import { buildLiveSessionSnapshot, createSubCallLspCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
@@ -1954,11 +1954,39 @@ export function registerShellBridgeOps(options: {
     const hasLimit = args?.limit !== undefined && args?.limit !== null;
     const rawLimit = Number(args?.limit);
     const limit = hasLimit && Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : Number.POSITIVE_INFINITY;
+    const hasTail = args?.tail !== undefined && args?.tail !== null;
+    const rawTail = hasTail ? Number(args?.tail) : undefined;
+    if (hasTail && (!Number.isFinite(rawTail) || (rawTail as number) < 1)) {
+      return { ok: false, error: "fs.readLines tail must be a positive integer (>= 1)" };
+    }
+    const tail = hasTail ? Math.floor(rawTail as number) : undefined;
     const filter = compileLineFilter(args?.pattern ?? args?.grep);
     const lines: Array<{ line: number; text: string }> = [];
     let responseBytes = 0;
     let truncated = false;
     try {
+      if (tail !== undefined) {
+        const ring: Array<{ line: number; text: string }> = [];
+        const { totalLines, hitByteCap } = await streamWorkspaceLines(resolved.target, FS_READ_MAX_BYTES, (lineNumber, text) => {
+          if (lineNumber < start) return;
+          if (filter && !filter(text)) return;
+          ring.push({ line: lineNumber, text });
+          if (ring.length > tail) ring.shift();
+        });
+        const kept: Array<{ line: number; text: string }> = [];
+        for (let i = ring.length - 1; i >= 0; i--) {
+          const item = ring[i]!;
+          const entryBytes = Buffer.byteLength(item.text, "utf8") + 24;
+          if (kept.length > 0 && responseBytes + entryBytes > FS_RESPONSE_MAX_BYTES) {
+            truncated = true;
+            break;
+          }
+          kept.push(item);
+          responseBytes += entryBytes;
+        }
+        kept.reverse();
+        return { totalLines, lines: kept, complete: !truncated && !hitByteCap };
+      }
       const { totalLines, hitByteCap } = await streamWorkspaceLines(resolved.target, FS_READ_MAX_BYTES, (lineNumber, text) => {
         if (lineNumber < start) return;
         if (filter && !filter(text)) return;
@@ -1976,6 +2004,38 @@ export function registerShellBridgeOps(options: {
     }
   });
 
+  const JSONL_OPAQUE_MIN_LEN = 240;
+  const JSONL_OPAQUE_FIELD_RE = /^(?:thought_?signature|encrypted_?content|signature|encryptedData|ciphertext)$/i;
+  const JSONL_CONTIGUOUS_BASE64_RE = /^(?:data:[^;,\s]+;base64,)?[A-Za-z0-9+/_=-]{241,}$/;
+  const JSONL_FILE_PATH_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|md|mdx|json|jsonl|txt|html|css|yml|yaml|toml|sh)$/i;
+  const isJsonlOpaqueBlob = (key: string | undefined, val: string): boolean => {
+    if (val.length <= JSONL_OPAQUE_MIN_LEN) return false;
+    if (key && JSONL_OPAQUE_FIELD_RE.test(key)) return true;
+    if (!JSONL_CONTIGUOUS_BASE64_RE.test(val)) return false;
+    if (val.startsWith("data:") && val.includes(";base64,")) return true;
+    if (JSONL_FILE_PATH_RE.test(val)) return false;
+    if (val.includes("/") && val.split("/").length >= 12) {
+      if (!/[A-Z]/.test(val) || !/[0-9+=]/.test(val)) return false;
+    }
+    return true;
+  };
+  const collapseJsonlOpaqueValue = (val: unknown, fieldKey?: string): unknown => {
+    if (typeof val === "string") {
+      return isJsonlOpaqueBlob(fieldKey, val)
+        ? `[${fieldKey || "base64"} ${val.length}ch omitted — pass raw:true for verbatim]`
+        : val;
+    }
+    if (Array.isArray(val)) return val.map((item) => collapseJsonlOpaqueValue(item, undefined));
+    if (val && typeof val === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[k] = collapseJsonlOpaqueValue(v, k);
+      }
+      return out;
+    }
+    return val;
+  };
+
   bridge.set("fs.readJsonl", async (args, ctx) => {
     const resolved = resolveReadableWorkspaceFile(ctx, args?.path);
     if ("error" in resolved) return { ok: false, error: resolved.error };
@@ -1984,12 +2044,54 @@ export function registerShellBridgeOps(options: {
     const hasLimit = args?.limit !== undefined && args?.limit !== null;
     const rawLimit = Number(args?.limit);
     const limit = hasLimit && Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : Number.POSITIVE_INFINITY;
+    const hasTail = args?.tail !== undefined && args?.tail !== null;
+    const rawTail = hasTail ? Number(args?.tail) : undefined;
+    if (hasTail && (!Number.isFinite(rawTail) || (rawTail as number) < 1)) {
+      return { ok: false, error: "fs.readJsonl tail must be a positive integer (>= 1)" };
+    }
+    const tail = hasTail ? Math.floor(rawTail as number) : undefined;
+    const rawMode = args?.raw === true;
     const filter = compileLineFilter(args?.pattern ?? args?.grep);
     const rows: Array<{ line: number; data: any }> = [];
     let parseErrors = 0;
     let responseBytes = 0;
     let truncated = false;
     try {
+      if (tail !== undefined) {
+        const ring: Array<{ line: number; text: string }> = [];
+        const { totalLines, hitByteCap } = await streamWorkspaceLines(resolved.target, FS_READ_MAX_BYTES, (lineNumber, text) => {
+          if (lineNumber < start) return;
+          if (text.trim() === "") return;
+          if (filter && !filter(text)) return;
+          ring.push({ line: lineNumber, text });
+          if (ring.length > tail) ring.shift();
+        });
+        const parsedRing: Array<{ line: number; data: any; bytes: number }> = [];
+        for (const item of ring) {
+          let data: any;
+          try {
+            data = JSON.parse(item.text);
+          } catch {
+            parseErrors++;
+            continue;
+          }
+          if (!rawMode) data = collapseJsonlOpaqueValue(data);
+          const serializedLen = rawMode ? Buffer.byteLength(item.text, "utf8") : Buffer.byteLength(JSON.stringify(data), "utf8");
+          parsedRing.push({ line: item.line, data, bytes: serializedLen + 24 });
+        }
+        const kept: Array<{ line: number; data: any }> = [];
+        for (let i = parsedRing.length - 1; i >= 0; i--) {
+          const item = parsedRing[i]!;
+          if (kept.length > 0 && responseBytes + item.bytes > FS_RESPONSE_MAX_BYTES) {
+            truncated = true;
+            break;
+          }
+          kept.push({ line: item.line, data: item.data });
+          responseBytes += item.bytes;
+        }
+        kept.reverse();
+        return { totalLines, rows: kept, parseErrors, complete: !truncated && !hitByteCap };
+      }
       const { totalLines, hitByteCap } = await streamWorkspaceLines(resolved.target, FS_READ_MAX_BYTES, (lineNumber, text) => {
         if (lineNumber < start) return;
         if (text.trim() === "") return;
@@ -2001,7 +2103,8 @@ export function registerShellBridgeOps(options: {
           parseErrors++;
           return;
         }
-        const entryBytes = Buffer.byteLength(text, "utf8") + 24;
+        if (!rawMode) data = collapseJsonlOpaqueValue(data);
+        const entryBytes = (rawMode ? Buffer.byteLength(text, "utf8") : Buffer.byteLength(JSON.stringify(data), "utf8")) + 24;
         if (rows.length < limit && responseBytes + entryBytes <= FS_RESPONSE_MAX_BYTES) {
           rows.push({ line: lineNumber, data });
           responseBytes += entryBytes;
@@ -2149,6 +2252,202 @@ export function registerShellBridgeOps(options: {
       }
     });
     return { ok: true, results };
+  });
+
+  const resolveReadablePathAnyType = (ctx: any, rawPath: unknown): { target: string; isDir: boolean; isFile: boolean; displayPath: string } | { error: string } => {
+    const unwrapped = rawPath && typeof rawPath === "object" && "path" in (rawPath as Record<string, unknown>)
+      ? (rawPath as Record<string, unknown>).path
+      : rawPath;
+    let strPath = String(unwrapped ?? "").trim();
+    if (!strPath) return { error: "Path must be non-empty" };
+    if (strPath.startsWith("file://")) {
+      try { strPath = fileURLToPath(strPath); } catch {}
+    }
+    if (isSecretWorkspacePath(strPath) || isForbiddenSecretDir(strPath) || isDotGitInternalPath(strPath) || isSensitiveSystemPath(strPath)) {
+      return { error: `Refused to access secret/sensitive path: ${strPath}` };
+    }
+    const restricted = isRestricted(ctx);
+    let cwdRoot: string;
+    try { cwdRoot = canonicalCwd(ctx); } catch { cwdRoot = resolve(ctx?.cwd || process.cwd()); }
+    const restrictedRoots = [...new Set([cwdRoot, safeRealpath(cwdRoot)].filter((r): r is string => typeof r === "string" && r.length > 0))];
+    const home = homedir();
+    const expanded = strPath === "~"
+      ? home
+      : strPath.startsWith("~/") || strPath.startsWith("~\\")
+        ? join(home, strPath.slice(2))
+        : strPath.startsWith("$HOME/") || strPath.startsWith("$HOME\\")
+          ? join(home, strPath.slice(6))
+          : strPath.startsWith("${HOME}/") || strPath.startsWith("${HOME}\\")
+            ? join(home, strPath.slice(8))
+            : strPath;
+    const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(cwdRoot, expanded);
+    if (isSecretWorkspacePath(candidate) || isForbiddenSecretDir(candidate) || isDotGitInternalPath(candidate) || isSensitiveSystemPath(candidate)) {
+      return { error: `Refused to access secret/sensitive path: ${strPath}` };
+    }
+    if (restricted && !isWithinAllowedStatRoot(candidate, restrictedRoots)) {
+      return { error: `Refused to access path outside workspace in restricted read-only mode: ${strPath}` };
+    }
+    if (!existsSync(candidate)) return { error: `Path not found: ${strPath}` };
+    let target: string;
+    try { target = realpathSync(candidate); } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+    if (isSecretWorkspacePath(target) || isForbiddenSecretDir(target) || isDotGitInternalPath(target) || isSensitiveSystemPath(target)) {
+      return { error: `Refused to access secret/sensitive path: ${strPath}` };
+    }
+    const isWorkspaceNodeModules =
+      isWithinAllowedStatRoot(candidate, restrictedRoots)
+      && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
+    if (restricted && !isWithinAllowedStatRoot(target, restrictedRoots) && !isWorkspaceNodeModules) {
+      return { error: `Refused to access symlink target outside workspace in restricted read-only mode: ${strPath}` };
+    }
+    try {
+      const st = statSync(target);
+      const rel = isWithinAllowedStatRoot(target, [cwdRoot]) ? (relative(cwdRoot, target) || ".") : target;
+      return { target, isDir: st.isDirectory(), isFile: st.isFile(), displayPath: rel };
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  bridge.set("fs.readdir", async (args, ctx) => {
+    const rawPath = typeof args?.path === "string" && args.path.trim() ? args.path.trim() : ".";
+    const resolved = resolveReadablePathAnyType(ctx, rawPath);
+    if ("error" in resolved) return { ok: false, error: resolved.error };
+    if (!resolved.isDir) return { ok: false, error: `Path is not a directory: ${rawPath}` };
+    try {
+      const withFileTypes = args?.withFileTypes === true;
+      const dirents = readdirSync(resolved.target, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (withFileTypes) {
+        return {
+          ok: true,
+          path: resolved.displayPath,
+          entries: dirents.map((d) => ({
+            name: d.name,
+            isFile: d.isFile(),
+            isDir: d.isDirectory(),
+            isSymlink: d.isSymbolicLink(),
+          })),
+        };
+      }
+      return {
+        ok: true,
+        path: resolved.displayPath,
+        entries: dirents.map((d) => d.name),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  bridge.set("fs.mkdir", async (args, ctx) => {
+    if (isRestricted(ctx)) {
+      return { ok: false, error: "fs.mkdir is refused in restricted read-only mode" };
+    }
+    try {
+      const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
+      if (!rawPath) return { ok: false, error: "fs.mkdir requires a non-empty path" };
+      const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
+      const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd, { restricted: isRestricted(ctx), ctx });
+      const alreadyExisted = existsSync(checked.absPath);
+      const recursive = args?.recursive !== false;
+      mkdirSync(checked.absPath, { recursive });
+      return { ok: true, path: checked.relPath, created: !alreadyExisted };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  bridge.set("fs.copy", async (args, ctx) => {
+    if (isRestricted(ctx)) {
+      return { ok: false, error: "fs.copy is refused in restricted read-only mode" };
+    }
+    try {
+      const rawSrc = typeof args?.src === "string" ? args.src.trim() : "";
+      const rawDest = typeof args?.dest === "string" ? args.dest.trim() : "";
+      if (!rawSrc || !rawDest) return { ok: false, error: "fs.copy(src, dest) requires non-empty src and dest paths" };
+      const srcResolved = resolveReadablePathAnyType(ctx, rawSrc);
+      if ("error" in srcResolved) return { ok: false, error: srcResolved.error };
+      const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
+      const checkedDest = assertSafeWorkspaceWritePath(rawDest, baseCwd, { restricted: isRestricted(ctx), ctx });
+      const overwrite = args?.overwrite !== false;
+      if (!overwrite && existsSync(checkedDest.absPath)) {
+        return { ok: false, error: `Destination already exists: ${rawDest}` };
+      }
+      mkdirSync(dirname(checkedDest.absPath), { recursive: true });
+      if (srcResolved.isDir) {
+        if (args?.recursive === false) {
+          return { ok: false, error: `Source is a directory; pass { recursive: true } to copy: ${rawSrc}` };
+        }
+        cpSync(srcResolved.target, checkedDest.absPath, {
+          recursive: true,
+          force: overwrite,
+          dereference: false,
+          filter: (p) => !isSecretWorkspacePath(p) && !isForbiddenSecretDir(p) && !isDotGitInternalPath(p) && !isSensitiveSystemPath(p),
+        });
+        return { ok: true, src: srcResolved.displayPath, dest: checkedDest.relPath, type: "dir" };
+      }
+      const tmpPath = `${checkedDest.absPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        copyFileSync(srcResolved.target, tmpPath);
+        renameSync(tmpPath, checkedDest.absPath);
+      } catch (copyErr) {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+        throw copyErr;
+      }
+      const bytes = statSync(checkedDest.absPath).size;
+      return { ok: true, src: srcResolved.displayPath, dest: checkedDest.relPath, type: "file", bytes };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  bridge.set("fs.write", async (args, ctx) => {
+    if (isRestricted(ctx)) {
+      return { ok: false, error: "fs.write is refused in restricted read-only mode" };
+    }
+    try {
+      const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
+      if (!rawPath) return { ok: false, error: "fs.write(path, content) requires a non-empty path" };
+      if (typeof args?.content !== "string") {
+        return { ok: false, error: "fs.write(path, content) requires string content" };
+      }
+      const content = args.content;
+      const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
+      const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd, { restricted: isRestricted(ctx), ctx });
+      mkdirSync(dirname(checked.absPath), { recursive: true });
+      const tmpPath = `${checked.absPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        writeFileSync(tmpPath, content, { encoding: "utf8" });
+        renameSync(tmpPath, checked.absPath);
+      } catch (writeErr) {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+        throw writeErr;
+      }
+      const withoutBom = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+      const normalizedForHash = withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[ \t\r]+(?=\n|$)/g, "");
+      let hash = createHash("sha256").update(normalizedForHash).digest("hex").slice(0, 8).toUpperCase();
+      const snapBridge = (globalThis as Record<symbol, any>)[Symbol.for("pi.agent.jeito.snapshotAuthority.v1")];
+      if (snapBridge && typeof snapBridge.recordSnapshotAuthority === "function") {
+        try {
+          const realDest = realpathSync(checked.absPath);
+          const lineCount = content === "" ? 0 : content.split(/\r?\n/).length;
+          const seenLines = Array.from({ length: lineCount }, (_, idx) => idx + 1);
+          const rec = snapBridge.recordSnapshotAuthority(realDest, content, seenLines);
+          if (typeof rec?.tag === "string" && rec.tag) hash = rec.tag.toUpperCase();
+        } catch {}
+      }
+      return {
+        ok: true,
+        path: checked.relPath,
+        hash,
+        bytes: Buffer.byteLength(content, "utf8"),
+        lines: content === "" ? 0 : content.split(/\r?\n/).length,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   bridge.set("fs.writeJsonAtomic", async (args, ctx, signal) => {
@@ -3677,6 +3976,10 @@ export const CODEMODE_PRELUDE =
   `stat(p){return _hp((async()=>{const s=String(p);if(_getTool("__jeito_rt")){try{const br=await _fsRt("fs.statBatch",{paths:[s]});if(br&&br.ok!==false&&Array.isArray(br.results)&&br.results[0]){const e=br.results[0];if(e.refused||e.error)throw new Error(e.error||"fs.stat refused");return{exists:Boolean(e.exists),isFile:Boolean(e.isFile),isDir:Boolean(e.isDir),size:Number(e.size??0),mtimeMs:Number(e.mtimeMs??0)};}}catch(err){if(err&&/refused|secret|credential|outside allowed/i.test(String(err.message??err)))throw err;}}let isDir=false,exists=false;try{const r=await tools.read({path:s+":1..1:raw"});if(!(r&&typeof r==="object"&&(r.status==="error"||r.ok===false)))exists=true;else if(/director|EISDIR/i.test(String(r.error??"")))isDir=true;}catch(e){if(/director|EISDIR/i.test(String(e?.message??e??"")))isDir=true;}if(isDir){try{const _ls=_getTool("ls");const d=_ls?await _ls({path:s}):await _fsRt("nav.ls",{path:s});exists=!(d&&typeof d==="object"&&(d.status==="error"||d.ok===false));}catch{exists=false;}}return{exists,isFile:exists&&!isDir,isDir:exists&&isDir,size:0,mtimeMs:0};})());},` +
   `statBatch(paths){return _hp((async()=>{const list=(Array.isArray(paths)?paths:[paths]).map(String);if(_getTool("__jeito_rt")){try{const br=await _fsRt("fs.statBatch",{paths:list});if(br&&br.ok!==false&&Array.isArray(br.results))return br.results;}catch{}}return await Promise.all(list.map(async p=>{try{return{path:p,...(await _fs.stat(p))};}catch(e){return{path:p,exists:false,isFile:false,isDir:false,size:0,mtimeMs:0,refused:true,error:e?.message||String(e)};}}));})());},` +
   `list(p="."){return _hp((async()=>{const _ls=_getTool("ls");const r=_ls?await _ls({path:p}):await _fsRt("nav.ls",{path:p});return r?.entries??[];})());},` +
+  `readdir(p=".",opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??".");return _hp(_fsRt("fs.readdir",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readdir failed");return Array.isArray(r?.entries)?r.entries:r;}));},` +
+  `mkdir(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.mkdir",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.mkdir failed");return r;}));},` +
+  `copy(src,dest,opts){const _obj=src&&typeof src==="object";const payload=_obj?src:{...(opts&&typeof opts==="object"?opts:{}),src:String(src??""),dest:String(dest??"")};return _hp(_fsRt("fs.copy",payload).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.copy failed");return r;}));},` +
+  `write(p,content,opts){const _obj=p&&typeof p==="object";const payload=_obj?p:{...(opts&&typeof opts==="object"?opts:{}),path:String(p??""),content};return _hp(_fsRt("fs.write",payload).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.write failed");return r;}));},` +
   `readLines(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readLines",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readLines failed");return r;}));},` +
   `readJsonl(p,opts){const _p=p&&typeof p==="object"&&typeof p.path==="string"?p.path:String(p??"");return _hp(_fsRt("fs.readJsonl",{...(opts&&typeof opts==="object"?opts:{}),path:_p}).then(r=>{if(r&&r.ok===false)throw new Error(r.error||"fs.readJsonl failed");return r;}));},` +
   `updateJson(p,mutatorFn,opts){return _hp((async()=>{if(typeof mutatorFn!=="function")throw new TypeError("fs.updateJson(path, mutatorFn) requires a mutator function");const s=String(p??"").trim();if(!s)throw new Error("fs.updateJson requires a non-empty path");const rr=await _fsRt("fs.readJson",{path:s});if(rr&&rr.ok===false)throw new Error(rr.error||"fs.updateJson read failed");const doc=rr&&typeof rr==="object"&&"value" in rr?rr.value:rr;const ret=await mutatorFn(doc);const nextDoc=ret===undefined?doc:ret;const nextJson=JSON.stringify(nextDoc);if(nextJson===undefined)throw new Error("fs.updateJson mutator produced undefined");const wr=await _fsRt("fs.writeJsonAtomic",{path:s,nextJson,...(opts&&opts.allowRedactedWrite===true?{allowRedactedWrite:true}:{})});if(wr&&wr.ok===false)throw new Error(wr.error||"fs.updateJson write failed");return wr;})());},` +
@@ -4812,7 +5115,7 @@ const READ_ONLY_REPLAY_TOOLS = new Set([
   "docs_search", "web_search", "web_fetch", "context7_resolve", "context7_docs",
 ]);
 const READ_ONLY_REPLAY_BRIDGE_OPS = new Set([
-  "git_query", "gh_query", "fs.read", "fs.readLines", "fs.readJsonl", "fs.statBatch",
+  "git_query", "gh_query", "fs.read", "fs.readLines", "fs.readJsonl", "fs.statBatch", "fs.readdir",
   "nav.find", "nav.ls", "nav.refs", "nav.docs_search", "tool.restoreStructured",
   "spill.get", "spill.slice", "spill.search", "spill.list",
   "frames.get", "frames.slice", "frames.search", "frames.list", "frames.last", "frames.pins",
@@ -5501,6 +5804,20 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   const resolveReplayJournal = (ctx?: any): CodemodeReplayJournal =>
     getCodemodeReplayJournal(session, ctx, fallbackSessionKey, { explicitFallbackKey: hasExplicitSessionKey });
 
+  const runSavedCodemodeCellById = async (
+    cellId: string,
+    runOpts: { cwd?: string; ctx?: any; signal?: AbortSignal },
+  ): Promise<any> => {
+    const callId = `edit_cell_${randomUUID().slice(0, 8)}`;
+    return await adapterTool.execute(
+      callId,
+      { id: cellId, action: ["run"], ...(runOpts.cwd ? { cwd: runOpts.cwd } : {}) },
+      runOpts.signal,
+      undefined,
+      runOpts.ctx,
+    );
+  };
+
   const saveNewCell = (
     cellStore: CodemodeCellStore,
     code: string,
@@ -5606,7 +5923,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     }
     return direct;
   };
-  return {
+  const adapterTool: any = {
     ...native,
     description: formatCodemodeDescription(native.description),
     parameters,
@@ -6941,6 +7258,332 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       return native.reachesTools?.(effectiveInput);
     },
   };
+  Object.defineProperty(adapterTool, CODEMODE_CELL_STORE_RESOLVER_KEY, {
+    value: resolveCellStore,
+    enumerable: false,
+    configurable: true,
+  });
+  installScratchCellBridge({
+    session,
+    resolveCellStore,
+    runCodemodeCell: runSavedCodemodeCellById,
+    ...(typeof session?.executeBash === "function"
+      ? {
+        runBashCell: async (cellId: string, runOpts: { cwd?: string; ctx?: any; signal?: AbortSignal }) =>
+          session.executeBash(
+            { id: cellId, action: ["run"], ...(runOpts.cwd ? { cwd: runOpts.cwd } : {}) },
+            runOpts.signal,
+            runOpts.ctx,
+          ),
+      }
+      : {}),
+  });
+  return adapterTool;
+}
+
+export const SCRATCH_CELL_BRIDGE_KEY = Symbol.for("pi.jeito.scratchCellBridge.v1");
+export const CODEMODE_CELL_STORE_RESOLVER_KEY = Symbol.for("pi.jeito.codemodeCellStoreResolver.v1");
+
+export interface ScratchCellReadResult {
+  ok: true;
+  id: string;
+  kind: "cm" | "sh";
+  code: string;
+  hash: string;
+  interpreter?: string;
+  cwd?: string;
+}
+
+export interface ScratchCellBridge {
+  readCell(rawId: string, ctx?: any): ScratchCellReadResult | { ok: false; notFound?: boolean; error: string };
+  patchCell(params: {
+    id: string;
+    expectedHash: string;
+    patchBody: string;
+    allowSyntax?: boolean;
+    verify?: string;
+    cwd?: string;
+    ctx?: any;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: boolean;
+    id: string;
+    beforeId: string;
+    beforeHash?: string;
+    hash?: string;
+    kind: "cm" | "sh";
+    code?: string;
+    lines?: number;
+    interpreter?: string;
+    text: string;
+    error?: string;
+    stale?: boolean;
+    verify?: {
+      ok: boolean;
+      status: "ok" | "failed";
+      exitCode: number | null;
+      output: string;
+    };
+  }>;
+}
+
+export function installScratchCellBridge(opts: {
+  session: any;
+  resolveCellStore?: (ctx?: any) => CodemodeCellStore;
+  runCodemodeCell?: (cellId: string, runOpts: { cwd?: string; ctx?: any; signal?: AbortSignal }) => Promise<any>;
+  runBashCell?: (cellId: string, runOpts: { cwd?: string; ctx?: any; signal?: AbortSignal }) => Promise<any>;
+}): ScratchCellBridge {
+  const SCRATCH_ID_RE = /^(cm|sh)-(\d+)$/i;
+  const ALLOW_SYNTAX_LINE_RE = /^[ \t]*(?:ALLOW|FORCE)[ \t]+SYNTAX[ \t]*$/i;
+  const extractToolText = (res: any): string => {
+    if (!res) return "";
+    if (typeof res === "string") return res;
+    if (Array.isArray(res.content)) {
+      return res.content
+        .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+    }
+    if (typeof res.output === "string") return res.output;
+    return "";
+  };
+  const getStore = (ctx?: any): CodemodeCellStore | undefined => {
+    try {
+      if (opts.resolveCellStore) return opts.resolveCellStore(ctx);
+      return getCodemodeCellStore(opts.session, ctx);
+    } catch {
+      return undefined;
+    }
+  };
+  const bridge: ScratchCellBridge = {
+    readCell(rawId: string, ctx?: any) {
+      const clean = String(rawId ?? "").trim().toLowerCase();
+      const m = SCRATCH_ID_RE.exec(clean);
+      if (!m) {
+        return { ok: false, notFound: true, error: `Invalid scratch cell id: ${rawId}` };
+      }
+      const kind = m[1]!.toLowerCase() as "cm" | "sh";
+      if (kind === "cm") {
+        const store = getStore(ctx);
+        const rec = store?.get(clean);
+        const code = rec?.code ?? opts.session?.getCodemodeCell?.(clean);
+        if (typeof code !== "string") {
+          return { ok: false, notFound: true, error: `Unknown codemode scratch cell: ${clean}` };
+        }
+        return {
+          ok: true,
+          id: clean,
+          kind: "cm",
+          code,
+          hash: computeCellHash(code),
+          ...(rec?.interpreter ? { interpreter: rec.interpreter } : {}),
+          ...(rec?.cwd ? { cwd: rec.cwd } : {}),
+        };
+      }
+      try {
+        const sid = ctx?.sessionManager?.getSessionId?.();
+        if (sid && typeof opts.session?.setSessionId === "function") {
+          opts.session.setSessionId(sid);
+        }
+      } catch {}
+      const bodyRec = opts.session?.bodies?.get?.(clean);
+      if (!bodyRec || typeof bodyRec.body !== "string") {
+        return { ok: false, notFound: true, error: `Unknown bash scratch cell: ${clean}` };
+      }
+      return {
+        ok: true,
+        id: clean,
+        kind: "sh",
+        code: bodyRec.body,
+        hash: computeCellHash(bodyRec.body),
+      };
+    },
+    async patchCell(params) {
+      const cleanId = String(params.id ?? "").trim().toLowerCase();
+      const cur = bridge.readCell(cleanId, params.ctx);
+      const kind: "cm" | "sh" = cleanId.startsWith("sh-") ? "sh" : "cm";
+      if (!cur.ok) {
+        return { ok: false, id: cleanId, beforeId: cleanId, kind, error: cur.error, text: cur.error };
+      }
+      const want = String(params.expectedHash ?? "").trim().toUpperCase();
+      if (!want || (cur.hash !== want && !cur.hash.startsWith(want))) {
+        const curLines = cur.code.split(/\r?\n/);
+        const ctxExcerpt = formatPatchErrorContext(cleanId, curLines, cur.hash, 1);
+        const msg = `Stale scratch cell hash for ${cleanId}: expected #${want || "(none)"}, actual #${cur.hash}.\n${ctxExcerpt}`;
+        return {
+          ok: false,
+          stale: true,
+          id: cleanId,
+          beforeId: cleanId,
+          beforeHash: cur.hash,
+          hash: cur.hash,
+          kind: cur.kind,
+          error: msg,
+          text: msg,
+        };
+      }
+      let sawAllowSyntax = false;
+      const bodyLines = String(params.patchBody ?? "").split(/\r?\n/);
+      const filteredBodyLines = bodyLines.filter((line) => {
+        if (ALLOW_SYNTAX_LINE_RE.test(line)) {
+          sawAllowSyntax = true;
+          return false;
+        }
+        return true;
+      });
+      const cleanedBody = filteredBodyLines.join("\n");
+      const effectiveAllowSyntax = Boolean(params.allowSyntax || sawAllowSyntax);
+      let merged: string;
+      let touchedHunks: TouchedPatchHunk[];
+      try {
+        const applied = applyCodemodePatchBodyWithMeta(cleanId, cur.code, cleanedBody);
+        merged = applied.code;
+        touchedHunks = applied.touchedHunks;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          id: cleanId,
+          beforeId: cleanId,
+          beforeHash: cur.hash,
+          hash: cur.hash,
+          kind: cur.kind,
+          error: msg,
+          text: msg,
+        };
+      }
+      if (cur.kind === "cm" && !effectiveAllowSyntax) {
+        if (cur.interpreter === "python3") {
+          const pyRes = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], {
+            input: merged,
+            encoding: "utf8",
+            timeout: 3000,
+          });
+          if (pyRes.status !== 0 && !pyRes.error) {
+            const pyErr = (pyRes.stderr || pyRes.stdout || "Python syntax error").trim();
+            const msg = `Pre-exec syntax check rejected patch to ${cleanId}: ${pyErr}\nOriginal ${cleanId} was NOT modified.`;
+            return {
+              ok: false,
+              id: cleanId,
+              beforeId: cleanId,
+              beforeHash: cur.hash,
+              hash: cur.hash,
+              kind: cur.kind,
+              error: msg,
+              text: msg,
+            };
+          }
+        } else {
+          try {
+            validatePatchedJsTsSyntax(merged, cleanId, touchedHunks);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return {
+              ok: false,
+              id: cleanId,
+              beforeId: cleanId,
+              beforeHash: cur.hash,
+              hash: cur.hash,
+              kind: cur.kind,
+              error: msg,
+              text: msg,
+            };
+          }
+        }
+      }
+      let newId: string;
+      let savedCode: string;
+      let newHash: string;
+      let interp = cur.interpreter;
+      if (cur.kind === "cm") {
+        const store = getStore(params.ctx);
+        const prevRec = store?.get(cleanId);
+        interp = prevRec?.interpreter ?? cur.interpreter ?? "v8";
+        const effectiveCellCwd = params.cwd ?? prevRec?.cwd ?? cur.cwd;
+        if (store) {
+          const saved = store.save(merged, {
+            interpreter: interp as any,
+            ...(effectiveCellCwd ? { cwd: effectiveCellCwd } : {}),
+            ...(prevRec?.data !== undefined ? { data: prevRec.data } : {}),
+            isTakenId: (candidate: string) => Boolean(opts.session?.getCodemodeCell?.(candidate)),
+          });
+          newId = saved.id;
+        } else {
+          newId = `cm-${Date.now()}`;
+        }
+        opts.session?.saveCodemodeCell?.(newId, merged);
+        savedCode = merged;
+        newHash = computeCellHash(savedCode);
+      } else {
+        if (typeof opts.session?.makeBody !== "function") {
+          const msg = "Bash scratch cell store unavailable; cannot save patched sh-N cell.";
+          return { ok: false, id: cleanId, beforeId: cleanId, beforeHash: cur.hash, hash: cur.hash, kind: "sh", error: msg, text: msg };
+        }
+        const saved = opts.session.makeBody(merged, { save: true, clonedFrom: cleanId });
+        newId = saved.id;
+        savedCode = saved.body;
+        newHash = computeCellHash(savedCode);
+      }
+      const savedLines = savedCode.replace(/\r\n?/g, "\n").split("\n");
+      if (savedLines.length > 1 && savedLines[savedLines.length - 1] === "") savedLines.pop();
+      const previewLines = savedLines.length <= 40
+        ? savedLines.map((l, i) => `${i + 1}:${l}`)
+        : (() => {
+          const focus = touchedHunks[0]?.start ?? 1;
+          const from = Math.max(1, focus - 6);
+          const to = Math.min(savedLines.length, focus + 12);
+          return savedLines.slice(from - 1, to).map((l, i) => `${from + i}:${l}`);
+        })();
+      let replyText = `[${newId}#${newHash}] patched from ${cleanId}#${cur.hash} (${savedLines.length} line${savedLines.length === 1 ? "" : "s"})\n${previewLines.join("\n")}`;
+      let verifyOut: { ok: boolean; status: "ok" | "failed"; exitCode: number | null; output: string } | undefined;
+      const verifyMode = typeof params.verify === "string" ? params.verify.trim().toLowerCase() : "";
+      if ((verifyMode === "run" || verifyMode === "auto") && !params.signal?.aborted) {
+        if (cur.kind === "cm" && typeof opts.runCodemodeCell === "function") {
+          try {
+            const runRes = await opts.runCodemodeCell(newId, { cwd: params.cwd ?? cur.cwd, ctx: params.ctx, signal: params.signal });
+            const output = extractToolText(runRes);
+            const ok = !runRes?.isError;
+            verifyOut = { ok, status: ok ? "ok" : "failed", exitCode: ok ? 0 : 1, output };
+            replyText += `\n\nVerify (${verifyMode} → ${newId}): ${ok ? "ok" : "failed"}${output ? `\n${output}` : ""}`;
+          } catch (runErr) {
+            const output = runErr instanceof Error ? runErr.message : String(runErr);
+            verifyOut = { ok: false, status: "failed", exitCode: 1, output };
+            replyText += `\n\nVerify (${verifyMode} → ${newId}): failed\n${output}`;
+          }
+        } else if (cur.kind === "sh" && typeof opts.runBashCell === "function") {
+          try {
+            const runRes = await opts.runBashCell(newId, { cwd: params.cwd, ctx: params.ctx, signal: params.signal });
+            const output = extractToolText(runRes);
+            const exitCode = typeof runRes?.details?.exitCode === "number"
+              ? runRes.details.exitCode
+              : (runRes?.isError ? 1 : 0);
+            const ok = !runRes?.isError && exitCode === 0;
+            verifyOut = { ok, status: ok ? "ok" : "failed", exitCode, output };
+            replyText += `\n\nVerify (${verifyMode} → ${newId}): ${ok ? "ok (exit 0)" : `failed (exit ${exitCode})`}${output ? `\n${output}` : ""}`;
+          } catch (runErr) {
+            const output = runErr instanceof Error ? runErr.message : String(runErr);
+            verifyOut = { ok: false, status: "failed", exitCode: 1, output };
+            replyText += `\n\nVerify (${verifyMode} → ${newId}): failed\n${output}`;
+          }
+        }
+      }
+      return {
+        ok: true,
+        id: newId,
+        beforeId: cleanId,
+        beforeHash: cur.hash,
+        hash: newHash,
+        kind: cur.kind,
+        code: savedCode,
+        lines: savedLines.length,
+        ...(interp ? { interpreter: interp } : {}),
+        text: replyText,
+        ...(verifyOut ? { verify: verifyOut } : {}),
+      };
+    },
+  };
+  (globalThis as Record<symbol, unknown>)[SCRATCH_CELL_BRIDGE_KEY] = bridge;
+  return bridge;
 }
 
 /** Capture through the public factory. Its closures still use the real extension API. */
