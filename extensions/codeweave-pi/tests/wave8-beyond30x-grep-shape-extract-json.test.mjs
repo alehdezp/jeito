@@ -7,11 +7,12 @@ import test from "node:test";
 
 import { registerGrepTool } from "../src/tools/grep.ts";
 import { registerReadTool } from "../src/tools/read.ts";
+import { registerEditTool } from "../src/tools/edit.ts";
 import { registerDiffTool } from "../src/tools/diff.ts";
 import { applyPatch } from "../src/core/patch-apply.ts";
 import { executeWrite } from "../src/core/write-core.ts";
 import { refactorExtractModule } from "../src/core/refactor-extract.ts";
-import { analyzeFileShape, buildCliEntrypointReassurance } from "../src/core/shape-proprioception.ts";
+import { analyzeFileShape, buildCliEntrypointReassurance, resetShapeSessionTracking } from "../src/core/shape-proprioception.ts";
 import { computeTag, snapshots } from "../src/core/snapshot-store.ts";
 import { resetSubfolderConventionState } from "../src/core/subfolder-conventions.ts";
 import { shutdownAllLspServices } from "../src/core/lsp-client.ts";
@@ -38,6 +39,7 @@ function makeRegistry() {
   };
   registerGrepTool(pi, { splitRefsMode: true });
   registerReadTool(pi);
+  registerEditTool(pi);
   registerDiffTool(pi);
   return tools;
 }
@@ -177,7 +179,7 @@ test("1. Role-bucketed grep ranks Owners -> Core/Shape Outliers -> Collapsed Sib
 // ---------------------------------------------------------------------------
 // 2. Invention 2A: Anti-Slop `[shape]` Proprioception + Strict Silence + diff Summary
 // ---------------------------------------------------------------------------
-test("2. [shape] proprioception fires on hot-fn growth, >=3 normalized clones, & >=350L split-seams; stays strictly silent on clean/small/complexity-reducing edits; surfaces in diff summary", async (t) => {
+test("2. [shape] proprioception fires on >=3 imperative clones and deep nesting (>=4 with +40L); stays silent on clean/small/complexity-reducing edits; diff(summary) omits Shape health", async (t) => {
   const root = makeTempDir("w8-shape-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   initGitRepo(root);
@@ -277,22 +279,30 @@ test("2. [shape] proprioception fires on hot-fn growth, >=3 normalized clones, &
   assert.equal(shrinkEdit.details.status, "success");
   assert.doesNotMatch(shrinkEdit.text, /\[shape\]/, `complexity-reducing edit must stay silent:\n${shrinkEdit.text}`);
 
-  // 2e. Edit that actively GROWS hot function metrics_a (+4 branches, CC 19 -> 23) -> [shape] fires!
+  // 2e. Edit that develops deep nesting (depth >= 4 with >= +40L) in session-created monolith -> [shape] fires!
   const monoHash3 = shrinkEdit.details.files[0].hash;
+  const deepBlock = [
+    "    if code > 0:",
+    "        for item in range(code):",
+    "            if item % 2 == 0:",
+    "                for sub in range(item):",
+    "                    if sub > 1:",
+    ...Array.from({ length: 38 }, (_, i) => `                        acc += sub + ${i}`),
+  ].join("\n");
   const growEdit = await applyPatch({
     cwd: root,
-    patch: `[app/monolith.py#${monoHash3}]\nREPLACE MATCH:\n-    # simplified\n+    if code == 18:\n+        acc += 19\n+    if code == 19:\n+        acc += 20\n+    if code == 20:\n+        acc += 21\n+    if code == 21:\n+        acc += 22\n`,
+    patch: `[app/monolith.py#${monoHash3}]\nREPLACE MATCH:\n-    # simplified\n${deepBlock.split("\n").map(l => `+${l}`).join("\n")}\n`,
   });
   assert.equal(growEdit.details.status, "success");
-  assert.match(growEdit.text, /\[shape\].*hot fn grew: metrics_a/, `active hot-fn growth must fire [shape]:\n${growEdit.text}`);
+  assert.match(growEdit.text, /\[shape\].*deep nesting: metrics_a \(\d+L, depth=5\)/, `deep nesting growth must fire [shape]:\n${growEdit.text}`);
 
-  // 2f. `diff({ view: "summary" })` includes 1-line `Shape health:` summary
+  // 2f. `diff({ view: "summary" })` omits Goodhart `Shape health:` line
   execFileSync("git", ["add", "app/clean.py"], { cwd: root });
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: root });
   const tools = makeRegistry();
   const diffRes = await tools.get("diff").execute("d-shape", { view: "summary" }, undefined, undefined, makeCtx(root, "w8-diff"));
   const diffText = diffRes.content[0].text;
-  assert.match(diffText, /Shape health: .*max fn \d+L .*max CC \d+ .*clone/, `diff summary must include 1-line Shape health:\n${diffText}`);
+  assert.doesNotMatch(diffText, /Shape health:/, `diff summary must not emit Goodhart Shape health:\n${diffText}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -547,11 +557,23 @@ test("4. Bare read(big.json) renders Structural JSON Key-Map, batch read detects
   assert.match(batchText, /\[Shared State Across Batch\]/, batchText);
   assert.match(batchText, /useContext\(StudioContext\).*writers: StudioContext\.tsx:\d+.*readers: ViewA\.tsx:\d+, ViewB\.tsx:\d+/, batchText);
   assert.match(batchText, /\[Subfolder Conventions · frontend\/src\/studio\/AGENTS\.md#[A-F0-9]{8}\]/, batchText);
-  assert.match(batchText, /⚠ Local hub fan-in \(>20 importers\): frontend\/src\/studio\/StudioContext\.tsx \(24\)/, batchText);
+  assert.doesNotMatch(batchText, /⚠ Local hub fan-in/, "read-only batch read must suppress Local hub fan-in warning");
 
   // Second read in same session must NOT re-emit subfolder card or hub warning!
   const secondRead = await readTool.execute("r-batch-ctx-2", { path: "frontend/src/studio/ViewA.tsx" }, undefined, undefined, batchCtx);
   assert.doesNotMatch(secondRead.content[0].text, /\[Subfolder Conventions|⚠ Local hub fan-in/, "must emit once per subfolder per session");
+
+  // Mutating edit in the subfolder DOES surface Local hub fan-in once
+  const editTool = tools.get("edit");
+  const viewAHash = secondRead.structuredContent.hash;
+  const editRes = await editTool.execute(
+    "e-batch-ctx",
+    { input: `[frontend/src/studio/ViewA.tsx#${viewAHash}]\nREPLACE MATCH:\n-export function ViewA() { const ctx = useContext(StudioContext); return <div>{ctx.mode}</div>; }\n+export function ViewA() { const ctx = useContext(StudioContext); return <section>{ctx.mode}</section>; }` },
+    undefined,
+    undefined,
+    batchCtx,
+  );
+  assert.match(editRes.content[0].text, /⚠ Local hub fan-in \(>20 importers\): frontend\/src\/studio\/StudioContext\.tsx \(24\)/, editRes.content[0].text);
 });
 
 // ---------------------------------------------------------------------------
@@ -636,7 +658,7 @@ test("5. sith+quinn fixes: write >350L shows un-truncated class/fn span map, gia
   // Birth-time un-truncated span map sorted by size (Analyzer first, zero `+N more symbols` hiding!)
   assert.match(wRes.text, /class Analyzer L\d+\.\.L\d+ \[\d+L, CC=\d+, 10 methods\]/, `expected un-truncated class Analyzer span map:\n${wRes.text}`);
   assert.doesNotMatch(wRes.text, /\+\d+ more symbols/, "write >350L must never hide symbols behind +N more symbols");
-  // Giant-class method-group seam detection + CLI reassurance
+  // Giant-class method-group seam attaches alongside detected duplicated imperative blocks + CLI reassurance
   assert.match(wRes.text, /class Analyzer \(\d+L, 10 methods\) split seams/, `expected giant-class method split seam:\n${wRes.text}`);
   assert.match(wRes.text, /vs/, "expected multiple named method groups separated by 'vs'");
   assert.match(wRes.text, /Keeping sith\.py as a thin CLI entrypoint importing sibling modules \(sith\/\*\.py\) preserves "python sith\.py" 100%/);
@@ -673,25 +695,25 @@ test("5. sith+quinn fixes: write >350L shows un-truncated class/fn span map, gia
   const diffRes = await tools.get("diff").execute("d-quinn", { view: "summary" }, undefined, undefined, makeCtx(root, "w8-quinn"));
   const diffText = diffRes.content[0].text;
   assert.doesNotMatch(diffText, /poll_transmit/, `untouched 588L legacy poll_transmit MUST NEVER appear in diff(summary) Shape health:\n${diffText}`);
-  assert.doesNotMatch(diffText, /Shape health: ⚠/, `small clean edit in is_allowed_in_0rtt must NOT emit ⚠ warning:\n${diffText}`);
-  assert.match(diffText, /Shape health: max fn \d+L \(mod\.rs::Connection\.is_allowed_in_0rtt\)/, `expected Shape health to measure only modified+grown is_allowed_in_0rtt:\n${diffText}`);
+  assert.doesNotMatch(diffText, /Shape health:/, `diff(summary) must omit Goodhart Shape health line:\n${diffText}`);
 });
 
 // ---------------------------------------------------------------------------
-// 6. Exhaust Lane A: <350L submodule CC>=14 2-line dispatch hint, relaxed class seam, & root-only CLI reassurance
+// 6. Tier-1 Anti-Goodhart Precision: >=350L write floor, 0 dispatch hints, flat 18-variant switch & declarative tables silent, untouched 920L legacy silent
 // ---------------------------------------------------------------------------
-test("6. Exhaust Lane A: [shape] fires 2-line dispatch hint on <350L submodule with CC>=14, clusters mutually recursive god-class, and restricts CLI reassurance to root files", async (t) => {
+test("6. Anti-Goodhart [shape]: >=350L write floor, 0 dispatch hints, 18-variant TS switch + declarative tables + untouched 920L legacy stay strictly silent, while >=350L deep nesting fires", async (t) => {
   const root = makeTempDir("w8-lane-a-");
-  t.after(() => { snapshots.clear(); rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { resetShapeSessionTracking(); snapshots.clear(); rmSync(root, { recursive: true, force: true }); });
   initGitRepo(root);
   mkdirSync(join(root, "sith"), { recursive: true });
+  mkdirSync(join(root, "src"), { recursive: true });
 
   // 6a. Root-only buildCliEntrypointReassurance
   assert.match(buildCliEntrypointReassurance("sith.py", "python"), /preserves "python sith\.py" 100%/);
   assert.equal(buildCliEntrypointReassurance("sith/engine.py", "python"), "", "submodule must emit empty CLI reassurance");
   assert.equal(buildCliEntrypointReassurance("./sith/engine.py", "python"), "", "dot-prefixed submodule must emit empty CLI reassurance");
 
-  // 6b. Write a <350L submodule with a CC>=14 function -> fires 2-line [shape] dispatch hint!
+  // 6b. Write a <350L submodule with CC=17 -> STRICT SILENCE (no >=350L breach, no dispatch hint!)
   const smallSubmodule = [
     "def complete_source(kind):",
     "    out = []",
@@ -699,96 +721,102 @@ test("6. Exhaust Lane A: [shape] fires 2-line dispatch hint on <350L submodule w
     "    return out",
     "",
   ].join("\n");
-  const wSub = await executeWrite({ cwd: root, path: "sith/completer.py", content: smallSubmodule });
+  const wSub = await executeWrite({ cwd: root, path: "sith/completer.py", content: smallSubmodule, sessionId: "w8-lane-a" });
   assert.equal(wSub.details.status, "success");
-  assert.match(wSub.text, /\[shape\] sith\/completer\.py \(\d+L\):/, `small <350L submodule with CC>=14 must fire [shape]:\n${wSub.text}`);
-  assert.match(wSub.text, /\[shape\] dispatch hint \(complete_source \[\d+L, CC=17\]\): replace long if\/elif or switch chains/, wSub.text);
-  assert.doesNotMatch(wSub.text, /python completer\.py/, "submodule must never emit root CLI wording");
+  assert.doesNotMatch(wSub.text, /\[shape\]/, `<350L submodule must stay silent (no Goodhart CC dispatch hint):\n${wSub.text}`);
 
-  // Clean <350L submodule (CC <= 10) stays strictly silent
-  const cleanSub = await executeWrite({ cwd: root, path: "sith/clean_sub.py", content: "def ok(x):\n    return x + 1\n".repeat(15) });
-  assert.doesNotMatch(cleanSub.text, /\[shape\]/, "clean <350L submodule must stay silent");
-
-  // 6c. Edit pushing a small submodule function across CC>=14 -> fires 2-line [shape] dispatch hint!
-  const subHash = wSub.details.files[0].hash;
-  const growSub = await applyPatch({
-    cwd: root,
-    patch: `[sith/completer.py#${subHash}]\nREPLACE MATCH:\n-    return out\n+    elif kind == 16:\n+        out.append(16)\n+    return out\n`,
-  });
-  assert.equal(growSub.details.status, "success");
-  assert.match(growSub.text, /\[shape\] dispatch hint \(complete_source \[\d+L, CC=18\]\)/, growSub.text);
-
-  // 6d. Mutually recursive god-class (>300L, cross-calls > 0.2*n) splits by verb/noun prefix + non-ubiquitous fields, with 0 root-CLI wording on sith/engine.py
-  const padM = (n, p) => Array.from({ length: n }, (_, i) => `        ${p}_${i} = ${i}`).join("\n");
-  const enginePy = [
-    "class Engine:",
-    "    def __init__(self):",
-    "        self.resolver = {}",
-    "        self.type_cache = {}",
-    "        self.binding_stack = []",
-    "",
-    "    def resolve_module_path(self, m):",
-    "        _ = self.resolver.get(m)",
-    "        self.infer_expr_types(m)",
-    "        self.resolve_binding_name(m)",
-    padM(35, "rm1"),
-    "        return self.get_module_exports(m)",
-    "",
-    "    def get_module_exports(self, m):",
-    "        _ = self.resolver.get(m)",
-    "        self.infer_call_types(m)",
-    "        self.resolve_binding_group(m)",
-    padM(35, "rm2"),
-    "        return m",
-    "",
-    "    def register_module_info(self, m):",
-    "        self.resolver[m] = True",
-    "        self.resolve_binding_name(m)",
-    padM(35, "rm3"),
-    "        return m",
-    "",
-    "    def infer_expr_types(self, e):",
-    "        _ = self.type_cache.get(e)",
-    "        self.resolve_module_path(e)",
-    "        self.resolve_binding_name(e)",
-    padM(35, "it1"),
-    "        return self.infer_call_types(e)",
-    "",
-    "    def infer_call_types(self, e):",
-    "        _ = self.type_cache.get(e)",
-    "        self.get_module_exports(e)",
-    "        self.resolve_binding_group(e)",
-    padM(35, "it2"),
-    "        return self.infer_return_types(e)",
-    "",
-    "    def infer_return_types(self, e):",
-    "        _ = self.type_cache.get(e)",
-    "        self.resolve_module_path(e)",
-    padM(35, "it3"),
-    "        return e",
-    "",
-    "    def resolve_binding_name(self, b):",
-    "        self.binding_stack.append(b)",
-    "        self.infer_expr_types(b)",
-    "        self.resolve_module_path(b)",
-    padM(35, "rb1"),
-    "        return self.resolve_binding_group(b)",
-    "",
-    "    def resolve_binding_group(self, b):",
-    "        self.binding_stack.append(b)",
-    "        self.infer_call_types(b)",
-    "        self.get_module_exports(b)",
-    padM(35, "rb2"),
-    "        return b",
-    "",
+  // 6c. Writing an 18-variant exhaustive TypeScript switch with assertNever(ev) (>350L too!) -> STRICT SILENCE!
+  const switchVariants = Array.from({ length: 18 }, (_, i) => [
+    `    case "event_${i}":`,
+    `      return {`,
+    `        category: "lifecycle",`,
+    `        severity: "info",`,
+    `        retryable: false,`,
+    `        notifyCustomer: false,`,
+    `        accountingAction: "none",`,
+    `        summary: \`Handled \${ev.id} (#${i})\`,`,
+    `      };`,
+  ].join("\n"));
+  const exhaustiveSwitchTs = [
+    `export type PaymentEvent = ${Array.from({ length: 18 }, (_, i) => `{ kind: "event_${i}"; id: string }`).join(" | ")};`,
+    `export function assertNever(x: never): never { throw new Error(String(x)); }`,
+    `export function classifyPaymentEvent(ev: PaymentEvent) {`,
+    `  switch (ev.kind) {`,
+    ...switchVariants,
+    `    default:`,
+    `      return assertNever(ev);`,
+    `  }`,
+    `}`,
+    ...Array.from({ length: 200 }, (_, i) => `export const META_${i} = { code: ${i}, active: true };`),
   ].join("\n");
+  const wSwitch = await executeWrite({ cwd: root, path: "src/classifier.ts", content: exhaustiveSwitchTs, sessionId: "w8-lane-a" });
+  assert.equal(wSwitch.details.status, "success");
+  assert.doesNotMatch(wSwitch.text, /\[shape\]/, `18-variant exhaustive TS switch with assertNever must stay strictly silent:\n${wSwitch.text}`);
 
-  const engineShape = analyzeFileShape(join(root, "sith/engine.py"), enginePy, "sith/engine.py");
-  assert.ok(engineShape.classSplitSeam, "mutually recursive >=300L class Engine must produce a split seam");
-  assert.ok(engineShape.classSplitSeam.groups.length >= 2, `expected >=2 method clusters, got ${engineShape.classSplitSeam.groups.length}`);
-  assert.equal(engineShape.classSplitSeam.cliReassurance, "", "submodule class seam must emit empty cliReassurance");
+  // 6d. Declarative EVENT_HANDLERS object table (>=350L) -> 0 false clones!
+  const handlerTableTs = [
+    "export const EVENT_HANDLERS = {",
+    ...Array.from({ length: 40 }, (_, i) => [
+      `  event_${i}: (ev: { id: string }) => ({`,
+      `    category: "lifecycle",`,
+      `    severity: "info",`,
+      `    retryable: false,`,
+      `    notifyCustomer: false,`,
+      `    accountingAction: "none",`,
+      `    summary: \`Event ${i}: \${ev.id}\`,`,
+      `    code: ${i},`,
+      `  }),`,
+    ].join("\n")),
+    "};",
+  ].join("\n");
+  const tableShape = analyzeFileShape(join(root, "src/handlers.ts"), handlerTableTs, "src/handlers.ts");
+  assert.equal(tableShape.clones.length, 0, `declarative object literal table must produce 0 clones, got: ${JSON.stringify(tableShape.clones)}`);
+  const wTable = await executeWrite({ cwd: root, path: "src/handlers.ts", content: handlerTableTs, sessionId: "w8-lane-a" });
+  assert.doesNotMatch(wTable.text, /\[shape\]/, `declarative EVENT_HANDLERS table must stay strictly silent:\n${wTable.text}`);
 
-  const wEng = await executeWrite({ cwd: root, path: "sith/engine.py", content: enginePy });
-  assert.match(wEng.text, /class Engine \(\d+L, 9 methods\) split seams/, wEng.text);
-  assert.doesNotMatch(wEng.text, /python engine\.py/, "sith/engine.py must emit 0 root-CLI message");
+  // 6e. 3-line bugfix in a repo containing an untouched 920L/CC=49 legacy file -> STRICT SILENCE!
+  const legacyLines = [
+    "export function runLegacyBatch(items: number[]): number {",
+    "  let acc = 0;",
+    ...Array.from({ length: 48 }, (_, i) => `  if (items.length === ${i}) { acc += ${i}; }`),
+    ...Array.from({ length: 860 }, (_, i) => `  const pad_${i} = ${i};`),
+    "  return acc;",
+    "}",
+    "export function parseDateRange(end: string): string {",
+    "  return `${end}T00:00:00Z`;",
+    "}",
+  ].join("\n");
+  writeFileSync(join(root, "src/legacyEngine.ts"), legacyLines);
+  const legacyHash = computeTag(legacyLines);
+  const bugfixEdit = await applyPatch({
+    cwd: root,
+    sessionId: "w8-lane-a",
+    patch: `[src/legacyEngine.ts#${legacyHash}]\nREPLACE MATCH:\n-  return \`\${end}T00:00:00Z\`;\n+  return \`\${end}T23:59:59.999Z\`;\n`,
+  });
+  assert.equal(bugfixEdit.details.status, "success");
+  assert.doesNotMatch(bugfixEdit.text, /\[shape\]/, `3-line bugfix in 920L/CC=49 legacy file must stay strictly silent:\n${bugfixEdit.text}`);
+
+  // 6f. Genuine >=350L write with 5-deep tangled nesting (>=40L) -> fires [shape] with deep nesting!
+  const tangledTs = [
+    "export function tangledProcessor(batches: Array<{ active: boolean; rows: Array<{ valid: boolean; tags: string[] }> }>) {",
+    "  let count = 0;",
+    "  for (const batch of batches) {",
+    "    if (batch.active) {",
+    "      for (const row of batch.rows) {",
+    "        if (row.valid) {",
+    "          for (const tag of row.tags) {",
+    ...Array.from({ length: 42 }, (_, i) => `            if (tag === "t${i}") { count += ${i + 1}; }`),
+    "          }",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "  return count;",
+    "}",
+    ...Array.from({ length: 320 }, (_, i) => `export const VAL_${i} = ${i};`),
+  ].join("\n");
+  const wTangled = await executeWrite({ cwd: root, path: "src/tangled.ts", content: tangledTs, sessionId: "w8-lane-a" });
+  assert.equal(wTangled.details.status, "success");
+  assert.match(wTangled.text, /\[shape\] src\/tangled\.ts \(\d+L\): deep nesting: tangledProcessor \(\d+L, depth=[56]\)/, wTangled.text);
+  assert.doesNotMatch(wTangled.text, /dispatch hint|HANDLERS\[kind\]/, "must never emit deleted dispatch hint");
 });

@@ -4,14 +4,13 @@ import {
   areCompatibleCodeLanguages,
   CODE_EDGE_EXTS,
   findDirectImportersFast,
-  findReverseMarkdownDocs,
   isAmbientEdgesEnabled,
   isTestLikePath,
-  toDisplayRel,
 } from "./edges-footer.ts";
 import { canonicalExistingPath, canonicalMutationPath } from "./path-resolve.ts";
 import { detectProjectRoot } from "./project-root.ts";
 import { getSessionSeenLedger, resolveSeenSessionId } from "./session-seen-ledger.ts";
+import { hasExistingCallerPacket } from "./signature-cascade.ts";
 import { snapshots } from "./snapshot-store.ts";
 import { hasStateWriteSignal } from "./state-map.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
@@ -21,7 +20,6 @@ const EXPORT_LINE_RE = /^\s*(?:export\s+(?:default\s+)?(?:declare\s+)?(?:async\s
 const PATCH_EXPORT_CHANGE_RE = /^[+-]\s*(?:export\b|module\.exports\b|exports\.|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\b|(?:async\s+)?def\s+[A-Za-z]|class\s+[A-Za-z]|func\s+(?:\([^)]+\)\s*)?[A-Z])/m;
 const HEADER_MUTATION_RE = /\[([^\]#\n]+)#[0-9A-Fa-f]{4,16}\]\s*(?:→|->)\s*\[([^\]#\n]+)#[0-9A-Fa-f]{4,16}\]/g;
 const VERIFY_BASH_RE = /(?:^|[\s;&|()])(?:(?:npm|pnpm|yarn|bun)\s+(?:test|t|check|typecheck|lint|run\s+(?:test|tests|check|verify|typecheck|lint|build)(?::[\w:-]*)?)|node\s+--test\b|vitest\b|jest\b|mocha\b|pytest\b|mypy\b|pyright\b|ruff\s+check\b|eslint\b|tsc\b|cargo\s+(?:test|check|clippy|nextest)\b|go\s+(?:test|vet)\b|swift\s+test\b|zig\s+build\s+test\b)/i;
-const ROUTER_MARKDOWN_RE = /^(?:agents|readme|claude|contributing)\.md$/i;
 
 interface SessionTelemetryState {
   unverifiedCodeFiles: Set<string>;
@@ -387,14 +385,12 @@ export function buildPostEditTelemetry(event: any, ctx: any): PostEditTelemetryR
 
   const mutatedCanonicals = landed.map(item => item.canonicalPath);
   const mutatedSet = new Set(mutatedCanonicals);
-  let unverifiedCount: number;
   if (hasVerify) {
     // Still record touched files, then clear unverified counter because verify ran.
     recordSessionMutationForTelemetry(sessionId, mutatedCanonicals);
     recordSessionVerificationRun(sessionId);
-    unverifiedCount = 0;
   } else {
-    unverifiedCount = recordSessionMutationForTelemetry(sessionId, mutatedCanonicals);
+    recordSessionMutationForTelemetry(sessionId, mutatedCanonicals);
   }
 
   const state = getState(sessionId);
@@ -421,8 +417,9 @@ export function buildPostEditTelemetry(event: any, ctx: any): PostEditTelemetryR
     symbolsLabel: string;
   }
   const callerBlocks: string[] = [];
-  const unreadAdrRefs: string[] = [];
   const resultTextAlready = extractTextFromContent(event?.content ?? event?.result?.content);
+  // Merge with signature-cascade.ts: if the edit already emitted a `[1-Hop Break ...]` or caller packet, do not emit a second one.
+  const callerPacketAlreadyEmitted = hasExistingCallerPacket(resultTextAlready);
 
   const inspectCallerCallSite = (
     canon: string,
@@ -466,7 +463,7 @@ export function buildPostEditTelemetry(event: any, ctx: any): PostEditTelemetryR
     const { exportTouched, changedExports, behavioralShift, shiftReasons } = analyzeExportEdit(event, file);
 
     // 1. Behavioral-Shift Unseen Caller Net (strictly silent on cosmetic body edits or high fan-out without edge risk).
-    if (exportTouched && behavioralShift) {
+    if (exportTouched && behavioralShift && !callerPacketAlreadyEmitted) {
       const importers = findDirectImportersFast(cwd, file.canonicalPath, projectRoot, { deadlineMs: 30 });
       const symbolRe = changedExports.length > 0
         ? new RegExp(`(?<![A-Za-z0-9_$])(?:${changedExports.map(escapeRegExp).join("|")})(?![A-Za-z0-9_$])`)
@@ -524,41 +521,16 @@ export function buildPostEditTelemetry(event: any, ctx: any): PostEditTelemetryR
         } catch {}
       }
     }
-
-    // 2. Formal governing ADRs / explicit non-router frontmatter `code:` links matching this edited code file.
-    const reverseDocs = findReverseMarkdownDocs({
-      cwd,
-      canonicalPath: file.canonicalPath,
-      projectRoot,
-      includeBacktickCitations: false,
-    });
-    for (const doc of reverseDocs) {
-      if (ROUTER_MARKDOWN_RE.test(basename(doc.canonicalPath))) continue;
-      const relDoc = toDisplayRel(cwd, doc.canonicalPath);
-      const isFormalAdr = doc.authorityRole === "adr" || /(?:^|\/)docs\/(?:decisions|adrs?)\//i.test(relDoc);
-      if (doc.linkKind === "frontmatter_code" || (isFormalAdr && doc.linkKind === "decision_citation")) {
-        if (pushUnread(doc.canonicalPath, relDoc) && !resultTextAlready.includes(relDoc)) {
-          unreadAdrRefs.push(relDoc);
-        }
-      }
-    }
   }
 
   const lines: string[] = [];
   if (callerBlocks.length > 0) {
     lines.push(...callerBlocks);
   }
-  if (unreadAdrRefs.length > 0) {
-    lines.push(`[Governing unread doc: ${unreadAdrRefs.slice(0, 2).join(", ")}]`);
-  }
-  if (unverifiedCount >= 3) {
-    lines.push(`[unverified changes: ${unverifiedCount} files modified since last test/typecheck]`);
-  }
 
   if (lines.length === 0) return undefined;
   return {
     lines,
     ...(unreadOrdered.length > 0 ? { unreadDependents: unreadOrdered } : {}),
-    ...(unverifiedCount >= 3 ? { unverifiedModifiedFiles: unverifiedCount } : {}),
   };
 }

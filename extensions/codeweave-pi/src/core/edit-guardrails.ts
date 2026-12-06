@@ -277,6 +277,7 @@ export function computeInlineEditGuardrailNotes(params: {
   display: string;
   beforeText: string;
   afterText: string;
+  sessionId?: string;
 }): string[] {
   const notes: string[] = [];
   const contractNote = checkContractShiftNote(params.absolutePath, params.beforeText, params.afterText);
@@ -289,6 +290,7 @@ export function computeInlineEditGuardrailNotes(params: {
     beforeText: params.beforeText,
     afterText: params.afterText,
     mode: "edit",
+    sessionId: params.sessionId,
   });
   if (shapeNote) notes.push(shapeNote);
   const docNote = checkBrokenDocRepoPaths({
@@ -310,6 +312,7 @@ export function computeInlineWriteGuardrailNotes(params: {
   display: string;
   beforeText: string;
   afterText: string;
+  sessionId?: string;
 }): string[] {
   const notes: string[] = [];
   if (params.beforeText) {
@@ -324,6 +327,7 @@ export function computeInlineWriteGuardrailNotes(params: {
     beforeText: params.beforeText,
     afterText: params.afterText,
     mode: "write",
+    sessionId: params.sessionId,
   });
   if (shapeNote) notes.push(shapeNote);
   const docNote = checkBrokenDocRepoPaths({

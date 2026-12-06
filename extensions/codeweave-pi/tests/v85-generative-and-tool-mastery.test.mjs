@@ -12,6 +12,7 @@ import {
   runBaselineComparison,
 } from "../src/core/world-engine.ts";
 import {
+  buildProjectMap,
   buildRepoPulseCard,
   resetRepoPulseState,
 } from "../src/core/frozen-project-map.ts";
@@ -259,7 +260,7 @@ test("3. read resolves jeito:playbooks/* from any temp cwd without leaking host 
 // ============================================================================
 // 4. Phase-0 [Repo Pulse] Card (once per session+cwd + worktree node_modules)
 // ============================================================================
-test("4. [Repo Pulse] emits once per session+cwd on cold ls/find and reports missing worktree node_modules", async () => {
+test("4. Turn-1 Project Map folds dirtyCount + test/py + missing worktree node_modules and ls/find emit 0 [Repo Pulse] banners", async () => {
   const baseRepo = makeTempDir("v85-pulse-main-");
   const wtParent = makeTempDir("v85-pulse-wt-");
   const wtDir = join(wtParent, "feature-wt");
@@ -282,7 +283,12 @@ test("4. [Repo Pulse] emits once per session+cwd on cold ls/find and reports mis
     assert.ok(pulse, "buildRepoPulseCard should succeed in git worktree");
     assert.match(pulse.text, /^\[Repo Pulse · feat\/pulse \(1 dirty\) · 2 ts · 2L · pnpm · test: "vitest run" · py: system · AGENTS\.md: yes · worktree node_modules: missing\]$/);
 
-    // First cold ls emits [Repo Pulse]; subsequent find in same session+cwd does NOT repeat it
+    // Turn-1 frozen Project Map carries dirtyCount, test, py, and missing worktree node_modules once
+    const projMap = buildProjectMap(wtDir, { sessionId: "v85-pulse-map-1" });
+    assert.ok(projMap, "expected Turn-1 Project Map snapshot");
+    assert.match(projMap.mapText, /- Runtime: feat\/pulse \(1 dirty\) · .*test: "vitest run" · py: system · worktree node_modules: missing/);
+
+    // Neither ls nor find repeats [Repo Pulse]
     const sessId = "v85-pulse-sess-1";
     resetRepoPulseState(sessId);
     const pi = makeFakePi();
@@ -291,11 +297,10 @@ test("4. [Repo Pulse] emits once per session+cwd on cold ls/find and reports mis
     const ctx = makeCtx(wtDir, sessId);
 
     const lsRes = await pi.tools.get("ls").execute("ls-1", {}, undefined, undefined, ctx);
-    assert.match(lsRes.content[0].text, /\[Repo Pulse · feat\/pulse \(1 dirty\)/);
-    assert.match(lsRes.content[0].text, /worktree node_modules: missing/);
+    assert.doesNotMatch(lsRes.content[0].text, /\[Repo Pulse/, "ls must not repeat [Repo Pulse] footer");
 
     const findRes = await pi.tools.get("find").execute("find-1", { pattern: "*.ts" }, undefined, undefined, ctx);
-    assert.doesNotMatch(findRes.content[0].text, /\[Repo Pulse/, "Repo Pulse must emit at most once per session+cwd");
+    assert.doesNotMatch(findRes.content[0].text, /\[Repo Pulse/, "find must not repeat [Repo Pulse] footer");
   } finally {
     try { git(baseRepo, ["worktree", "remove", "--force", wtDir]); } catch {}
     rmSync(wtParent, { recursive: true, force: true });

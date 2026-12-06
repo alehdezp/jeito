@@ -15,7 +15,6 @@ import { normalizeLsArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
 import { extractMarkdownOperationalPreview } from "../core/markdown-frontmatter.ts";
 import { canonicalNavigationPath, compileLaneCorpusPolicy } from "../core/navigation-corpus-policy.ts";
-import { markRepoPulseShown, peekRepoPulseForSession } from "../core/frozen-project-map.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 
@@ -161,9 +160,6 @@ export function registerLsTool(
           budget: request.budget ?? (inCodemode ? LS_CODEMODE_DEFAULT_BUDGET : undefined),
         });
         let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
-        const pulseCandidate = !options.callNative && !inCodemode
-          ? peekRepoPulseForSession(resolveSeenSessionId(ctx), effectiveCwd, { scopeDir: resolved.scope })
-          : undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
           const output = await callNative({ root, operation: "pi_nav_ls", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
           const completeness = output.structured.completeness;
@@ -215,7 +211,6 @@ export function registerLsTool(
               },
             }
             : output.structured;
-          const pulsePrefix = pulseCandidate ? `${pulseCandidate.info.text}\n` : "";
           let conventionSuffix = "";
           if (!inCodemode && !options.callNative) {
             try {
@@ -229,7 +224,7 @@ export function registerLsTool(
               if (primed?.text) conventionSuffix = `\n\n${primed.text}`;
             } catch {}
           }
-          const renderedBody = `${pulsePrefix}${text}${escalationText}${conventionSuffix}`;
+          const renderedBody = `${text}${escalationText}${conventionSuffix}`;
           const response = withToolCallNormalizations(nativeToolResult(renderedBody, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
             summary: complete ? "Directory shape completed." : (softLimitApplied ? `Directory shape capped to limit=${request.maxEntries} (honest partial result).` : "Directory shape returned an honest partial result."),
@@ -237,7 +232,6 @@ export function registerLsTool(
             diagnostics: [...(output.structured.diagnostics ?? []), ...(condensedDiagnostic ? [condensedDiagnostic] : []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
           })), normalizations);
           if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
-            if (pulseCandidate) markRepoPulseShown(pulseCandidate.key);
             const structuredCap = request.maxEntries !== undefined
               ? request.maxEntries
               : (inCodemode ? LS_CODEMODE_MAX_ENTRIES : undefined);

@@ -13,7 +13,6 @@ import { FIND_OUTPUT_SCHEMA, structuredFindError, structuredFindResult, validati
 import { probeZeroVisibility, shouldProbeZero } from "../core/zero-visibility-probe.ts";
 import { normalizeFindArgs } from "../core/intent-normalizer.ts";
 import { expandTilde } from "../core/path-resolve.ts";
-import { markRepoPulseShown, markSubtreePulseShown, peekRepoPulseForSession, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
 import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { formatBytes } from "../core/scan-policy.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
@@ -118,12 +117,6 @@ export function registerFindTool(
           budget: request.budget ?? (inCodemode ? FIND_CODEMODE_DEFAULT_BUDGET : 3_000),
         });
         let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
-        const pulseCandidate = !options.callNative && !inCodemode
-          ? peekRepoPulseForSession(resolveSeenSessionId(ctx), effectiveCwd, { scopeDir: resolved.scope })
-          : undefined;
-        const subtreePulseCandidate = !options.callNative && !inCodemode
-          ? peekSubtreePulseForSession(resolveSeenSessionId(ctx), resolved.scope, root)
-          : undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
           const output = await callNative({ root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
           // The backend owns complete entry units. A single bounded rescan
@@ -326,11 +319,6 @@ export function registerFindTool(
               },
             }
             : output.structured;
-          const pulseLines = [
-            ...(pulseCandidate ? [pulseCandidate.info.text] : []),
-            ...(subtreePulseCandidate ? [subtreePulseCandidate.text] : []),
-          ];
-          const pulsePrefix = pulseLines.length > 0 ? `${pulseLines.join("\n")}\n` : "";
           let conventionSuffix = "";
           if (!inCodemode && !options.callNative && rawEntriesAll.length > 0 && rawEntriesAll.length <= 40) {
             try {
@@ -351,14 +339,12 @@ export function registerFindTool(
               if (blocks.length > 0) conventionSuffix = `\n\n${blocks.join("\n\n")}`;
             } catch {}
           }
-          const response = withToolCallNormalizations(nativeToolResult(`${pulsePrefix}${text}${renderPatternOutcomes(output.structured)}${softLimitNote}${interpretation}${escalationText}${hubCueText}${conventionSuffix}`, structuredForDetails, harnessEnvelope({
+          const response = withToolCallNormalizations(nativeToolResult(`${text}${renderPatternOutcomes(output.structured)}${softLimitNote}${interpretation}${escalationText}${hubCueText}${conventionSuffix}`, structuredForDetails, harnessEnvelope({
             status: complete ? "success" : "warning",
             summary: complete ? "Path discovery completed." : "Path discovery returned an honest partial result.",
             next_actions: [], artifacts: [], diagnostics: [...(output.structured.diagnostics ?? []), ...(escalationDiagnostic ? [escalationDiagnostic] : [])],
           })), normalizations);
           if (referenceTokenCount(response.content[0].text) <= replyTokenCap) {
-            if (pulseCandidate) markRepoPulseShown(pulseCandidate.key);
-            if (subtreePulseCandidate) markSubtreePulseShown(subtreePulseCandidate.key);
             const structuredCap = request.maxEntries !== undefined
               ? request.maxEntries
               : (inCodemode ? FIND_CODEMODE_MAX_ENTRIES : undefined);

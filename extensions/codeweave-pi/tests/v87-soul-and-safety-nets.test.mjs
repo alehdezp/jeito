@@ -189,6 +189,15 @@ test("Net 1b: Behavioral-Shift Unseen Caller Net is silent on cosmetic body edit
     details: { files: [{ path: "src/hub.ts", effect: "landed", status: "landed", changes: [{ coordinates: [{ start: 2, end: 2 }] }] }] },
   }, makeCtx(highRoot, "v87-net1-high-sess"));
   assert.equal(highShift, undefined, `high fan-out (>12) with no edge risk must stay silent, got: ${JSON.stringify(highShift)}`);
+
+  // 4. Merged with signature-cascade.ts: if [1-Hop Break ...] already emitted on this edit, do NOT emit a 2nd caller packet!
+  const alreadyCascaded = buildPostEditTelemetry({
+    isError: false,
+    input: { input: "[src/price.ts#22222222]\nREPLACE MATCH:\n-  const clean = raw;\n+  if (raw <= 0) return null;" },
+    content: [{ type: "text", text: "[1-Hop Break · src/c1.ts:2#AABBCCDD]\n  src/c1.ts:2 (graph): calls modified resolveDiscount" }],
+    details: { files: [{ path: "src/price.ts", effect: "landed", status: "landed", changes: [{ coordinates: [{ start: 2, end: 2 }] }] }] },
+  }, makeCtx(root, "v87-net1-merged-sess"));
+  assert.equal(alreadyCascaded, undefined, `must emit at most one caller packet per edit when [1-Hop Break] already fired, got: ${JSON.stringify(alreadyCascaded)}`);
 });
 
 // ============================================================================
@@ -568,6 +577,20 @@ test("Seal 2: batch read [Shared State Across Batch] never truncates this.emit( 
   const txt = res.content[0].text;
   assert.doesNotMatch(txt, /this\.emi\b/, `must never truncate this.emit( to this.emi:\n${txt}`);
   assert.doesNotMatch(txt, /\[Shared State Across Batch\]/, `unrelated classes with only this.state/this.props/this.emit must not emit Shared State header:\n${txt}`);
+
+  // Python self.<attr> across unrelated classes must ALSO require hasCrossClassRelation
+  writeFileSync(join(root, "a.py"), "class Lexer:\n    def __init__(self):\n        self.cursor = 0\n    def step(self):\n        return self.cursor\n");
+  writeFileSync(join(root, "b.py"), "class Parser:\n    def __init__(self):\n        self.cursor = 0\n    def peek(self):\n        return self.cursor\n");
+  writeFileSync(join(root, "c.py"), "class Emitter:\n    def __init__(self):\n        self.cursor = 0\n    def emit(self):\n        return self.cursor\n");
+  const pyUnrel = await readTool.execute("r-py-unrel", { paths: ["a.py", "b.py", "c.py"] }, undefined, undefined, makeCtx(root, "v87-seal-py-unrel"));
+  assert.doesNotMatch(pyUnrel.content[0].text, /\[Shared State Across Batch\]/, `unrelated Python classes sharing self.cursor must stay silent:\n${pyUnrel.content[0].text}`);
+
+  // Related Python subclass sharing self.cursor DOES surface
+  writeFileSync(join(root, "base_reader.py"), "class BaseReader:\n    def __init__(self):\n        self.cursor = 0\n");
+  writeFileSync(join(root, "sub_reader.py"), "from base_reader import BaseReader\nclass SubReader(BaseReader):\n    def peek(self):\n        return self.cursor\n");
+  writeFileSync(join(root, "other.py"), "def noop():\n    return 1\n");
+  const pyRel = await readTool.execute("r-py-rel", { paths: ["base_reader.py", "sub_reader.py", "other.py"] }, undefined, undefined, makeCtx(root, "v87-seal-py-rel"));
+  assert.match(pyRel.content[0].text, /\[Shared State Across Batch\][\s\S]*self\.cursor/, `related Python subclass sharing self.cursor must surface:\n${pyRel.content[0].text}`);
 });
 
 test("Seal 3: [Repo Pulse] flags missing package manager binary on PATH (yarn.lock without yarn -> use ./node_modules/.bin/<runner> or npx) and SYSTEM.md §1.1 includes anti-agreement-parroting", async (t) => {

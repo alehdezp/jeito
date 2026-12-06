@@ -35,7 +35,6 @@ import {
 } from "./template-pipe.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import tooltapExtension from "../tooltap/extensions/index.ts";
-import { createDomainPlaybookTracker } from "../guidepin/rehydrate-and-playbooks.ts";
 
 const fakeLeanRoot = mkdtempSync(join(tmpdir(), "jeito-v8-lean-"));
 const fakeLeanPaths = leanCtxPaths(fakeLeanRoot);
@@ -641,12 +640,6 @@ test("5. On-demand @ping across Herdr message_end AND T3 tool_result suppresses 
   assert.equal(herdrInput[usedPingPipeSym], true, "tool_call must stamp non-enumerable ping/pipe symbol when stripping @ping");
   assert.equal(Object.getOwnPropertyDescriptor(herdrInput, usedPingPipeSym)?.enumerable, false, "ping/pipe symbol marker must be non-enumerable");
   assert.equal(JSON.stringify(herdrInput), JSON.stringify({ name: "impl-auth", task: "Implement auth fix cleanly." }));
-  const playbookTracker = createDomainPlaybookTracker();
-  assert.deepEqual(
-    playbookTracker.observeToolResult({ toolName: "subagent", input: herdrInput, content: [{ type: "text", text: "Subagent launched." }] }),
-    [],
-    "shell-frames-and-teams MUST NOT fire on Turn 1 after shell tool_call stripped @ping",
-  );
 
   const herdrMsg = {
     role: "custom",

@@ -19,6 +19,7 @@ import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { recordSessionMutationForTelemetry } from "../core/unread-dependents.ts";
 import { evaluateDiffAttackSurfaceReceipt } from "../core/seam-digest.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
+import { markSubtreePulseShown, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
 
 export const writeParams = S.object({
   path: S.string("Where to create; parent directories are made as needed. If the file exists, write refuses unless overwrite:true."),
@@ -103,11 +104,22 @@ export function registerWriteTool(pi: ExtensionAPI): void {
       if (result.details.files.some(file => file.effect === "landed")) {
         const writeSessionId = resolveSeenSessionId(ctx);
         try {
+          const writeRoot = detectProjectRoot(effectiveCwd).root;
+          const sp = peekSubtreePulseForSession(writeSessionId, resolve(effectiveCwd, params.path), writeRoot);
+          if (sp) {
+            result.text = `${sp.text}\n${result.text}`;
+            markSubtreePulseShown(sp.key);
+          }
+        } catch {
+          // Best-effort subtree pulse never blocks or fails write.
+        }
+        try {
           const primed = await primeSubfolderConventions({
             sessionId: writeSessionId,
             cwd: effectiveCwd,
             targetPath: resolve(effectiveCwd, params.path),
             signal,
+            includeLocalHubWarning: true,
           });
           if (primed) {
             result.text = `${result.text}\n\n${primed.text}`;

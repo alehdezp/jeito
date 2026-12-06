@@ -431,6 +431,7 @@ export async function executeWrite(params: { cwd: string; path: string; content:
           display,
           beforeText: beforeNormalized,
           afterText: normalized,
+          sessionId: params.sessionId,
         });
     if (!existed && !unchanged) {
       const dupNote = await checkDuplicateUnreadExportNote({

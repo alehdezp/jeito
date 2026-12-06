@@ -46,7 +46,7 @@ import { evaluateArchitecturalPromises, runDiffMutants, runDocsMatrix, runVerify
 import { auditTestFiles, verifyFailBeforeFix } from "./src/core/test-slop-audit.ts";
 import { clearSessionSeenLedger, resolveSeenSessionId } from "./src/core/session-seen-ledger.ts";
 import { frozenProjectMapManager } from "./src/core/frozen-project-map.ts";
-import { hydrateBashStackTrace, resolveProjectProfile } from "./src/core/project-profile.ts";
+import { resetShapeSessionTracking } from "./src/core/shape-proprioception.ts";
 import { graphBridge, graphCallers, graphCoupled, graphDocs, graphImports } from "./src/core/graph-primitives.ts";
 import { findAffectedTests } from "./src/core/affected-tests.ts";
 import { commitShadowEdit, forkShadowEdits, shadowStore, simulateShadowEdit, type ShadowPlanInput } from "./src/core/shadow-workspace.ts";
@@ -1657,6 +1657,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     clearSessionSeenLedger();
     resetUnreadDependentsTelemetry();
     frozenProjectMapManager.resetSession(resolveSeenSessionId(ctx));
+    resetShapeSessionTracking(resolveSeenSessionId(ctx));
     shadowStore.clearSession(resolveSeenSessionId(ctx));
   });
   on("session_compact", () => {
@@ -1669,6 +1670,7 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     clearSessionSeenLedger();
     resetUnreadDependentsTelemetry();
     frozenProjectMapManager.resetSession(resolveSeenSessionId(ctx));
+    resetShapeSessionTracking(resolveSeenSessionId(ctx));
     shadowStore.clearSession(resolveSeenSessionId(ctx));
     if (ctx?.hasUI && ctx?.mode === "tui" && typeof ctx.ui?.setWorkingIndicator === "function") {
       ctx.ui.setWorkingIndicator({ frames: ["●"] });
@@ -1810,24 +1812,6 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
           if (isVerificationBashCommand(cmd)) {
             recordSessionVerificationRun(resolveSeenSessionId(ctx));
           }
-        const bashFailed = Boolean(
-          _event?.isError
-          || (typeof _event?.details?.exitCode === "number" && _event.details.exitCode !== 0)
-          || (typeof _event?.structuredContent?.exitCode === "number" && _event.structuredContent.exitCode !== 0),
-        );
-        if (
-          bashFailed
-          && content.length > 0
-          && !content.some((c: any) => typeof c?.text === "string" && (c.text.includes("Stack trace hydrated (edit-ready):") || c.text.includes("[failure-context]")))
-        ) {
-          const outputText = content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).filter(Boolean).join("\n");
-          const profile = resolveProjectProfile(cwd);
-          const hydrated = hydrateBashStackTrace(outputText, cwd, root, profile, resolveSeenSessionId(ctx));
-          if (hydrated.annotations.length > 0) {
-            hints.push(`Stack trace hydrated (edit-ready):\n${hydrated.annotations.join("\n\n")}`);
-            seenRecords.push(...hydrated.seen);
-          }
-        }
         if (hints.length || seenRecords.length) {
           const hintText = hints.join("\n\n");
           const baseDetails = _event?.details && typeof _event.details === "object" ? _event.details : undefined;
@@ -1891,7 +1875,6 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
             .join("\n");
           const newLines = telemetry.lines.filter(line => {
             if (line.startsWith("[unread dependents:") && joinedExisting.includes("[unread dependents:")) return false;
-            if (line.startsWith("[unverified changes:") && joinedExisting.includes("[unverified changes:")) return false;
             return true;
           });
           const baseSc = _event?.structuredContent ?? _event?.result?.structuredContent;

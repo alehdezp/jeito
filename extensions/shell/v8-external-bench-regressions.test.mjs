@@ -18,7 +18,7 @@ import { leanCtxPaths, normalizeLeanCtxHints } from "./lean-ctx-runtime.mjs";
 import { registerReadTool } from "../codeweave-pi/src/tools/read.ts";
 import { executeWrite } from "../codeweave-pi/src/core/write-core.ts";
 import { probeTestInWorld } from "../codeweave-pi/src/core/world-engine.ts";
-import { buildDomainPlaybookCard, createDomainPlaybookTracker } from "../guidepin/rehydrate-and-playbooks.ts";
+import { resolvePlaybooksDir } from "../guidepin/rehydrate-and-playbooks.ts";
 import { createCompletionClaimGate, formatUnresolvedFailedTestsWarning } from "../guidepin/completion-claim-gate.ts";
 import { default as registerShellExtension } from "./index.ts";
 import { default as registerCodeweaveExtension } from "../codeweave-pi/index.ts";
@@ -451,26 +451,11 @@ test("9. write(overwrite: true) caps large overwrite delta echo to summary + <=4
   assert.equal(readFileSync(target, "utf8"), newContent);
 });
 
-test("10. Playbook tool-mount gating, logical jeito:playbooks URI (no host path leak), & typed completion-claim-gate HEAD-equivalence proof", () => {
-  // 10a. Playbook card path hygiene + subagent line gating
-  const noSubCard = buildDomainPlaybookCard("shell-frames-and-teams", "/private/tmp/bench/stage-v8/repo/docs/playbooks", { hasSubagentTools: false });
-  assert.doesNotMatch(noSubCard, /\/private\/tmp|stage-v8/, `staging temp path leaked:\n${noSubCard}`);
-  assert.match(noSubCard, /read\("jeito:playbooks\/shell-frames-and-teams\.md"\)/);
-  assert.doesNotMatch(noSubCard, /@ping|user:model-routing|subagent\.task/, `subagent lines must be omitted when unmounted:\n${noSubCard}`);
+test("10. Logical jeito:playbooks URI (no host path leak) & typed completion-claim-gate HEAD-equivalence proof", () => {
+  // 10a. Logical pull-on-demand playbook URI never leaks host paths
+  assert.equal(resolvePlaybooksDir(), "jeito:playbooks");
 
-  // 10b. Tracker suppresses shell-frames-and-teams on plain 35-line Python bash heredoc
-  const tracker = createDomainPlaybookTracker({
-    playbooksDir: "/private/tmp/stage-v8/repo/docs/playbooks",
-    getRegisteredTools: () => ["read", "edit", "write", "bash"],
-  });
-  const pyBash = [
-    ".venv/bin/python - <<'PY'",
-    ...Array.from({ length: 35 }, (_, i) => `assert ${i} == ${i}`),
-    "PY",
-  ].join("\n");
-  assert.equal(tracker.observeToolResult({ toolName: "bash", input: { command: pyBash }, content: [] }).length, 0);
-
-  // 10c. completion-claim-gate warning mentions HEAD-equivalence & clears ONLY on genuine clean HEAD check (not dirty worktree!)
+  // 10b. completion-claim-gate warning mentions HEAD-equivalence & clears ONLY on genuine clean HEAD check (not dirty worktree!)
   const warnText = formatUnresolvedFailedTestsWarning(["src/unrelated.test.ts"]);
   assert.match(warnText, /probe\.test\(\{ baseDiff: true \}\)|clean git worktree check against HEAD/);
 

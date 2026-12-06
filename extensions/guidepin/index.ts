@@ -14,18 +14,14 @@ import {
 } from "./prompt-sections.ts";
 import {
   ALIGNMENT_CHECK_ENTRY_TYPE,
-  ARCH_BUDGET_ENTRY_TYPE,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
-  GREENFIELD_ARCH_ENTRY_TYPE,
   INPUT_REMINDER,
   INVERT_ENTRY_TYPE,
   REFRESH_ENTRY_TYPE,
   STRATEGIC_IGNITION_ENTRY_TYPE,
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
-  buildArchitectureBudgetCard,
-  buildGreenfieldArchitectureCard,
   buildReminderCapsule,
   collectSessionMetrics,
   createAlignmentFrictionTracker,
@@ -34,7 +30,6 @@ import {
   detectStrategicIgnition,
   formatCount,
   isAlignmentCheckEnabled,
-  isArchitectureBudgetEnabled,
   isStrategicIgnitionEnabled,
   isToolError,
   latestRefreshBucket,
@@ -50,11 +45,9 @@ import {
 } from "./completion-claim-gate.ts";
 import { redactSecretsText } from "../shell/secret-redactor.ts";
 import {
-  PLAYBOOK_SURFACED_ENTRY_TYPE,
   BOUNDARY_REANCHOR_SUBAGENT_THRESHOLD,
   buildBoundaryReanchorCapsule,
   buildInTurnPostCompressRehydration,
-  createDomainPlaybookTracker,
   createWorkingSetTracker,
   extractRehydrateTargetsFromCompressEvent,
 } from "./rehydrate-and-playbooks.ts";
@@ -93,12 +86,9 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === COMPLETION_CLAIM_GATE_ENTRY_TYPE) return "⟡ Completion-claim gate";
   if (customType === POST_COMPRESS_RECALL_ENTRY_TYPE) return "⟡ Post-compress frame recall";
   if (customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE) return "⟡ Parent frames mounted";
-  if (customType === PLAYBOOK_SURFACED_ENTRY_TYPE) return "⟡ Domain tactical card";
   if (customType === STRATEGY_CUSTOM_TYPE) return "⟡ Strategy cue";
   if (customType === STRATEGIC_IGNITION_ENTRY_TYPE) return "⟡ Zoom-out check";
   if (customType === ALIGNMENT_CHECK_ENTRY_TYPE) return "⟡ Alignment check";
-  if (customType === ARCH_BUDGET_ENTRY_TYPE) return "⟡ Architecture budget";
-  if (customType === GREENFIELD_ARCH_ENTRY_TYPE) return "⟡ Greenfield architecture";
   return "⟡ Partner lens";
 }
 
@@ -131,7 +121,6 @@ function isHarnessCustomType(customType: unknown): boolean {
     || ct.startsWith("jeito-")
     || ct.startsWith("harness-")
     || ct === COMPLETION_CLAIM_GATE_ENTRY_TYPE
-    || ct === PLAYBOOK_SURFACED_ENTRY_TYPE
     || ct === STRATEGY_CUSTOM_TYPE
   );
 }
@@ -754,12 +743,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(COMPLETION_CLAIM_GATE_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(POST_COMPRESS_RECALL_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, renderMarker as never);
-  pi.registerEntryRenderer(PLAYBOOK_SURFACED_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGY_CUSTOM_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGIC_IGNITION_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(ALIGNMENT_CHECK_ENTRY_TYPE, renderMarker as never);
-  pi.registerEntryRenderer(ARCH_BUDGET_ENTRY_TYPE, renderMarker as never);
-  pi.registerEntryRenderer(GREENFIELD_ARCH_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
@@ -769,23 +755,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
   const hookArbiter = getGlobalHookArbiter() ?? installGlobalHookArbiter(createHookArbiter());
   const signalBus = new SignalRingBuffer();
   const strategyRuntime = createStrategyRuntime();
-  const getRegisteredToolNames = (): string[] => {
-    const getAll = (pi as unknown as { getAllTools?: () => unknown[] })?.getAllTools;
-    if (typeof getAll !== "function") return [];
-    try {
-      const list = getAll.call(pi);
-      if (!Array.isArray(list)) return [];
-      return list
-        .map((t: any) => (typeof t === "string" ? t : typeof t?.name === "string" ? t.name : ""))
-        .filter(Boolean);
-    } catch {
-      return [];
-    }
-  };
-  const playbookTracker = createDomainPlaybookTracker({
-    useExternalTwoStrike: true,
-    getRegisteredTools: getRegisteredToolNames,
-  });
   let isCompacting = false;
   let pendingPostCompressRecall = false;
   let lastObservedCompressedMarkers = 0;
@@ -801,8 +770,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
   } | null = null;
   let startupPromptSnapshot: { path: string; exists: boolean; mtimeMs: number; size: number } | null = null;
   let hotReloadCache: { path: string; mtimeMs: number; size: number; text: string } | null = null;
-  let lastArchBudgetEmitted: { path: string; lines: number; topCC?: number } | null = null;
-  let emittedGreenfieldArch = false;
 
   (globalThis as any).__jeitoTaskPhase = () => {
     const snap = completionGate.getStateSnapshot();
@@ -823,8 +790,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
     signalBus.reset();
     strategyRuntime.resetSession();
     alignmentTracker.reset();
-    lastArchBudgetEmitted = null;
-    emittedGreenfieldArch = false;
     nudgedForUserTurn = false;
     beforeSettleHandledForRun = false;
     pendingPrefixResetPrune = false;
@@ -835,9 +800,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     const initialEntries = branchEntries(ctx);
     alignmentTracker.restoreFromBranchEntries(initialEntries, isSteerOrAutomatedWakeText);
     lastObservedCompressedMarkers = countCompressedMarkers(initialEntries);
-    playbookTracker.restoreFromBranchEntries(initialEntries);
     emittedParentMountNotice = initialEntries.some((e) => e?.customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
-    emittedGreenfieldArch = initialEntries.some((e) => e?.customType === GREENFIELD_ARCH_ENTRY_TYPE);
     pendingCompletionNudge = null;
     try {
       const agentDir = resolveAgentDir();
@@ -1017,22 +980,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
         ? alignmentTracker.observeUserTurn(prompt)
         : undefined;
     if (alignmentCheck) parts.push(alignmentCheck.cue);
-    const archBudget =
-      isGenuineUserTurn && !isAutoOrSteer && isArchitectureBudgetEnabled() && typeof ctx?.cwd === "string" && ctx.cwd.trim()
-        ? buildArchitectureBudgetCard(ctx.cwd.trim(), { prompt, lastEmitted: lastArchBudgetEmitted })
-        : undefined;
-    if (archBudget) {
-      parts.push(archBudget.cue);
-      lastArchBudgetEmitted = { path: archBudget.path, lines: archBudget.lines, topCC: archBudget.topCC };
-    }
-    const greenfieldArch =
-      !archBudget && !emittedGreenfieldArch && isGenuineUserTurn && !isAutoOrSteer && isArchitectureBudgetEnabled() && typeof ctx?.cwd === "string" && ctx.cwd.trim()
-        ? buildGreenfieldArchitectureCard(ctx.cwd.trim(), { prompt, alreadyEmitted: emittedGreenfieldArch })
-        : undefined;
-    if (greenfieldArch) {
-      parts.push(greenfieldArch.cue);
-      emittedGreenfieldArch = true;
-    }
 
     let parentMountBlock = "";
     if (!emittedParentMountNotice) {
@@ -1057,7 +1004,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
         lastObservedCompressedMarkers = markerCount;
         if (unhydratedDelta > 0) {
           pendingPostCompressRecall = true;
-          playbookTracker.rearmAfterCompress();
         }
       }
       if (pendingPostCompressRecall) {
@@ -1104,12 +1050,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (alignmentCheck) {
       pi.appendEntry(ALIGNMENT_CHECK_ENTRY_TYPE, { at: Date.now(), consecutiveChallenges: alignmentCheck.consecutiveChallenges });
     }
-    if (archBudget) {
-      pi.appendEntry(ARCH_BUDGET_ENTRY_TYPE, { at: Date.now(), path: archBudget.path, lines: archBudget.lines, heaviestSpanLines: archBudget.heaviestSpanLines });
-    }
-    if (greenfieldArch) {
-      pi.appendEntry(GREENFIELD_ARCH_ENTRY_TYPE, { at: Date.now(), codeFileCount: greenfieldArch.codeFileCount });
-    }
     if (parentMountBlock) {
       pi.appendEntry(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(parentMountBlock, "utf8") });
     }
@@ -1138,10 +1078,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
               ? PARENT_FRAMES_MOUNTED_ENTRY_TYPE
               : alignmentCheck
                 ? ALIGNMENT_CHECK_ENTRY_TYPE
-              : archBudget
-                ? ARCH_BUDGET_ENTRY_TYPE
-              : greenfieldArch
-                ? GREENFIELD_ARCH_ENTRY_TYPE
               : strategicIgnition
                 ? STRATEGIC_IGNITION_ENTRY_TYPE
               : LENS_ENTRY_TYPE,
@@ -1270,16 +1206,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
       );
       emittedAdvisorySlot = true;
     }
-    try {
-      const surfacedCards = playbookTracker.observeToolResult(event, { twoStrikeTriggered: Boolean(trigger), cwd: effectiveCwd });
-      for (const item of surfacedCards) {
-        pi.appendEntry(PLAYBOOK_SURFACED_ENTRY_TYPE, { domain: item.domain, at: Date.now() });
-        reminders.push(item.card);
-        emittedAdvisorySlot = true;
-      }
-    } catch {
-      // Domain playbook triggers must never break tool_result flow.
-    }
     if (!emittedAdvisorySlot) {
       try {
         const stratRes = strategyRuntime.evaluateToolResult(signalSnap, hookArbiter, {
@@ -1368,7 +1294,6 @@ export default function promptRuntime(pi: ExtensionAPI) {
     isCompacting = false;
     pendingPostCompressRecall = true;
     pendingPrefixResetPrune = true;
-    playbookTracker.rearmAfterCompress();
   });
   pi.on("session_compact_failed", () => {
     isCompacting = false;

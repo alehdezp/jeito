@@ -743,3 +743,8 @@ export function extractNewWarmLspErrors(params: {
   }
   return out;
 }
+
+/** Return true if an edit result already carries a caller impact/behavioral packet so at most one caller packet emits per edit. */
+export function hasExistingCallerPacket(text: string): boolean {
+  return text.includes("[1-Hop Break") || text.includes("[Behavioral-shift unseen caller");
+}

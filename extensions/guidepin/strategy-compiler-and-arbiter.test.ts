@@ -20,8 +20,6 @@ import {
 } from "./completion-claim-gate.ts";
 import {
   buildBoundaryReanchorCapsule,
-  buildDomainPlaybookCard,
-  createDomainPlaybookTracker,
   resolvePlaybooksDir,
   selectSalientSmallContracts,
 } from "./rehydrate-and-playbooks.ts";
@@ -87,22 +85,11 @@ function createFakePi() {
   return pi;
 }
 
-test("Hotfix cleanse: logical jeito:playbooks URIs, zero >=25L single-signal trigger, and typed headEquivalence", () => {
-  // 1. Playbook cards emit logical URIs `jeito:playbooks/<name>.md` and never leak arbitrary host paths
+test("Hotfix cleanse: logical jeito:playbooks URIs and typed headEquivalence", () => {
+  // 1. Pull-on-demand playbooks resolve via logical URI `jeito:playbooks` (never leaking host paths)
   assert.equal(resolvePlaybooksDir(), "jeito:playbooks");
-  for (const domain of ["browser-and-ui", "research-and-vaults", "shell-frames-and-teams", "code-and-debugging"] as const) {
-    const card = buildDomainPlaybookCard(domain, "/some/arbitrary/host/path/docs/playbooks");
-    assert.match(card, new RegExp(`read\\("jeito:playbooks/${domain}\\.md"\\)`));
-    assert.equal(card.includes("/some/arbitrary/host/path"), false);
-  }
 
-  // 2. Single-signal >=25L codemode/bash script MUST NOT fire shell-frames-and-teams
-  const tracker = createDomainPlaybookTracker({ getRegisteredTools: () => ["read", "edit", "bash", "codemode", "subagent"] });
-  const longScript = Array.from({ length: 40 }, (_, i) => `const v${i} = ${i};`).join("\n");
-  assert.equal(tracker.observeToolResult({ toolName: "codemode", input: { code: longScript }, content: [] }).length, 0);
-  assert.equal(tracker.observeToolResult({ toolName: "bash", input: { command: longScript }, content: [] }).length, 0);
-
-  // 3. completion-claim-gate accepts ONLY typed structuredContent.headEquivalence.matchesFailure === true
+  // 2. completion-claim-gate accepts ONLY typed structuredContent.headEquivalence.matchesFailure === true
   const warn1 = formatUnresolvedFailedTestsWarning(["src/unrelated.test.ts"]);
   assert.match(warn1, /world\("HEAD"\)/);
   assert.match(warn1, /probe\.test\(\{ baseDiff: true \}\)/);

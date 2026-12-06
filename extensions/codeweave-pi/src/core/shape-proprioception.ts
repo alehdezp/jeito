@@ -1,14 +1,14 @@
-// Universal `<12ms` AST/structural `[shape]` proprioception for `edit`, `write` (>300L), and `diff({ view: "summary" })`.
+// Universal `<12ms` AST/structural `[shape]` proprioception for `edit` and `write` (`>=350L`).
 // Detects:
-//   1. Per-function growth & branching (`>=80L` or `CC >= 16` with `ΔCC >= +3` or `Δlines >= +25`)
-//   2. Normalized `>=8`-line block clones (`>=3` disjoint duplicated spans with exact `L<start>..L<end>`)
-//   3. Natural module split-seams on `>=350L` files (`>=2` low-coupling clusters with `<=2` cross-edges + 1-line `refactor.extract(...)`)
-// Strict Silence Invariant: emits 0 lines on clean files, small bugfixes (<=15 added lines not crossing CC>=16 / >=3 clones),
-// or edits that reduce complexity.
+//   1. Deep control-flow nesting (`maxNesting >= 4` with `Δlines >= +40`) on session-created or `+120L` session-grown files
+//   2. Normalized `>=8`-line imperative statement-block clones (`>=3` disjoint duplicated spans, ignoring declarative object/array literal tables)
+//   3. Natural module split-seams attached only when a `>=350L` file already triggers (1) or (2)
+// Strict Silence Invariant: emits 0 lines on untouched brownfield files, small edits, flat exhaustive switch/match dispatch,
+// declarative tables, or edits that reduce complexity.
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 
 import { isTestLikePath } from "./edges-footer.ts";
 import { blankOutStringsAndComments } from "./source-mask.ts";
@@ -180,13 +180,15 @@ function computeCyclomaticComplexity(maskedBody: string, lang: FileShapeMetrics[
     while (pyBranchRe.exec(maskedBody) !== null) cc++;
     return cc;
   }
-  const branchRe = /\b(?:if|for|while|case|catch)\b|&&|\|\||\?(?!\.)/g;
-  while (branchRe.exec(maskedBody) !== null) cc++;
   if (lang === "rust") {
-    // Match arms (`=>`) inside match expressions
-    const armRe = /=>/g;
-    while (armRe.exec(maskedBody) !== null) cc++;
+    // Discount flat 1-level match arms (`=>`); count match expressions and nested control-flow branches.
+    const rustBranchRe = /\b(?:if|for|while|loop|match)\b|&&|\|\|/g;
+    while (rustBranchRe.exec(maskedBody) !== null) cc++;
+    return cc;
   }
+  // Discount flat 1-level `switch` `case` arms; count `switch` itself plus nested branching.
+  const branchRe = /\b(?:if|for|while|switch|catch)\b|&&|\|\||\?(?!\.)/g;
+  while (branchRe.exec(maskedBody) !== null) cc++;
   return cc;
 }
 
@@ -211,6 +213,7 @@ function extractPythonFunctions(maskedLines: string[], rawLines: string[]): Func
     let endIdx = i;
     let maxNest = 0;
     const nestStack: number[] = [];
+    let flatMatchIndent: number | undefined;
 
     for (let j = i + 1; j < maskedLines.length; j++) {
       const ml = maskedLines[j]!;
@@ -228,6 +231,16 @@ function extractPythonFunctions(maskedLines: string[], rawLines: string[]): Func
         break;
       }
       endIdx = j;
+      if (flatMatchIndent !== undefined && ind <= flatMatchIndent && !/^case\b/.test(trimmedMasked)) {
+        flatMatchIndent = undefined;
+      }
+      if (/^match\b/.test(trimmedMasked) && nestStack.length === 0) {
+        flatMatchIndent = ind;
+        continue;
+      }
+      if (/^case\b/.test(trimmedMasked) && flatMatchIndent !== undefined && nestStack.length === 0) {
+        continue;
+      }
       if (/^(?:if|elif|else|for|while|try|except|finally|with|match|case)\b/.test(trimmedMasked)) {
         while (nestStack.length > 0 && nestStack[nestStack.length - 1]! >= ind) nestStack.pop();
         nestStack.push(ind);
@@ -250,23 +263,69 @@ function extractPythonFunctions(maskedLines: string[], rawLines: string[]): Func
   return fns;
 }
 
+const CONTROL_FLOW_BRACE_RE = /\b(?:if|else|for|while|do|try|catch|finally|loop)\b/;
+const FLAT_DISPATCH_BRACE_RE = /\b(?:switch|match)\b/;
+
 function findMatchingBraceLine(maskedLines: string[], startLineIdx: number): { endIdx: number; maxNesting: number } | undefined {
-  let depth = 0;
   let opened = false;
-  let maxDepth = 0;
+  let parenDepth = 0;
+  const braceKinds: Array<"root" | "control" | "flat_dispatch" | "data"> = [];
+  let controlDepth = 0;
+  let maxControlDepth = 0;
   const maxScan = Math.min(maskedLines.length, startLineIdx + 2_500);
   for (let i = startLineIdx; i < maxScan; i++) {
     const ln = maskedLines[i]!;
+    let segStart = 0;
     for (let j = 0; j < ln.length; j++) {
       const ch = ln[j]!;
+      if (!opened) {
+        if (ch === "(") { parenDepth++; continue; }
+        if (ch === ")") { parenDepth = Math.max(0, parenDepth - 1); continue; }
+        if (parenDepth > 0) continue;
+      }
       if (ch === "{") {
-        depth++;
-        opened = true;
-        if (depth > maxDepth) maxDepth = depth;
+        if (!opened) {
+          opened = true;
+          braceKinds.push("root");
+        } else {
+          let headerPrefix = ln.slice(segStart, j).trim();
+          if (!headerPrefix && i > startLineIdx) {
+            for (let k = i - 1; k >= startLineIdx; k--) {
+              const prevTrim = maskedLines[k]!.trim();
+              if (prevTrim) {
+                headerPrefix = prevTrim;
+                break;
+              }
+            }
+          }
+          const topKind = braceKinds[braceKinds.length - 1];
+          if (FLAT_DISPATCH_BRACE_RE.test(headerPrefix)) {
+            if (controlDepth === 0) {
+              braceKinds.push("flat_dispatch");
+            } else {
+              braceKinds.push("control");
+              controlDepth++;
+              if (controlDepth > maxControlDepth) maxControlDepth = controlDepth;
+            }
+          } else if (CONTROL_FLOW_BRACE_RE.test(headerPrefix)) {
+            braceKinds.push("control");
+            controlDepth++;
+            if (controlDepth > maxControlDepth) maxControlDepth = controlDepth;
+          } else if (topKind === "flat_dispatch" && (/\b(?:case|default)\b/.test(headerPrefix) || headerPrefix.includes("=>"))) {
+            braceKinds.push("data");
+          } else {
+            braceKinds.push("data");
+          }
+        }
+        segStart = j + 1;
       } else if (ch === "}") {
-        depth--;
-        if (opened && depth <= 0) {
-          return { endIdx: i, maxNesting: Math.max(0, maxDepth - 1) };
+        const popped = braceKinds.pop();
+        if (popped === "control") {
+          controlDepth = Math.max(0, controlDepth - 1);
+        }
+        segStart = j + 1;
+        if (opened && braceKinds.length === 0) {
+          return { endIdx: i, maxNesting: maxControlDepth };
         }
       }
     }
@@ -447,6 +506,36 @@ function extractBraceLanguageClasses(
   return classes;
 }
 
+const DECLARATIVE_KV_ENTRY_RE = /^(?:['"`][^'"`]+['"`]|[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]+\])\s*:(?!:)/;
+const IMPERATIVE_CONTROL_OR_MUTATION_RE =
+  /^(?:if|elif|else|for|while|try|except|catch|finally|with|throw|raise|await|const|let|var|break|continue|switch|match|do)\b|(?<![=!<>])=(?![=>])|[+\-*/%&|^]=|\+\+|--/;
+const IMPERATIVE_LINE_RE =
+  /^(?:if|elif|else|for|while|try|except|catch|finally|with|throw|raise|await|const|let|var|return|yield|break|continue|switch|match|do)\b|(?<![=!<>])=(?![=>])|[+\-*/%&|^]=|\+\+|--|\(/;
+
+function classifyStatementLine(raw: string): { isImperative: boolean; hasControlOrMutation: boolean } {
+  const trimmed = raw.trim();
+  // Ignore declarative object/dict/struct literal key-value entries (e.g. `category: "lifecycle",` or `kind: (ev) => ({`),
+  // while keeping Python type-annotated assignments (`x: int = 0`) and `case`/`default` labels distinct.
+  if (
+    DECLARATIVE_KV_ENTRY_RE.test(trimmed)
+    && !/^(?:case|default)\b/.test(trimmed)
+    && !/(?<![=!<>])=(?![=>])/.test(trimmed)
+  ) {
+    return { isImperative: false, hasControlOrMutation: false };
+  }
+  // Ignore bare declarative array/literal elements ending with a comma (`"foo",`, `{ a: 1 },`, `["x"],`)
+  if (
+    trimmed.endsWith(",")
+    && !/^(?:if|elif|else|for|while|try|except|catch|finally|with|throw|raise|await|const|let|var|return|yield)\b/.test(trimmed)
+    && !/(?<![=!<>])=(?![=>])/.test(trimmed)
+  ) {
+    return { isImperative: false, hasControlOrMutation: false };
+  }
+  const hasControlOrMutation = IMPERATIVE_CONTROL_OR_MUTATION_RE.test(trimmed);
+  const isImperative = hasControlOrMutation || IMPERATIVE_LINE_RE.test(trimmed);
+  return { isImperative, hasControlOrMutation };
+}
+
 function normalizeStatementLine(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
@@ -465,15 +554,19 @@ function normalizeStatementLine(raw: string): string | undefined {
 
 const CLONE_WINDOW_LINES = 8;
 
-/** Rolling-hash normalized block clone detector (`>=8` logical lines, `>=3` disjoint spans). */
+/** Rolling-hash normalized imperative statement-block clone detector (`>=8` logical lines, `>=3` disjoint spans; ignores declarative object/array literal tables). */
 export function detectNormalizedBlockClones(maskedLines: string[], rawLines: string[]): CloneCluster[] {
-  const stmtLines: Array<{ lineNum: number; norm: string }> = [];
+  const stmtLines: Array<{ lineNum: number; norm: string; isImperative: boolean; hasControlOrMutation: boolean }> = [];
   for (let i = 0; i < maskedLines.length; i++) {
     // Use maskedLines to avoid comments/strings leaking, fallback to rawLines when line had string literals
     const ml = maskedLines[i]!.trim();
     if (!ml) continue;
-    const norm = normalizeStatementLine(rawLines[i] ?? "");
-    if (norm) stmtLines.push({ lineNum: i + 1, norm });
+    const rawLine = rawLines[i] ?? "";
+    const norm = normalizeStatementLine(rawLine);
+    if (norm) {
+      const cls = classifyStatementLine(rawLine);
+      stmtLines.push({ lineNum: i + 1, norm, ...cls });
+    }
   }
   if (stmtLines.length < CLONE_WINDOW_LINES * 3) return [];
 
@@ -483,6 +576,10 @@ export function detectNormalizedBlockClones(maskedLines: string[], rawLines: str
     // Skip low-entropy windows (e.g. 8 identical `$I = $N` lines or repeated boilerplate)
     const distinctLines = new Set(slice.map(s => s.norm));
     if (distinctLines.size < 3) continue;
+    // Skip declarative object/array literal tables: require mostly imperative statements + real control flow or mutation
+    const imperativeCount = slice.filter(s => s.isImperative).length;
+    const controlOrMutationCount = slice.filter(s => s.hasControlOrMutation).length;
+    if (imperativeCount < 5 || controlOrMutationCount < 2) continue;
     const key = createHash("sha1").update(slice.map(s => s.norm).join("\n")).digest("hex").slice(0, 12);
     let list = buckets.get(key);
     if (!list) { list = []; buckets.set(key, list); }
@@ -1267,10 +1364,61 @@ export function analyzeFileShape(filePath: string, text: string, displayPath = f
   };
 }
 
+interface SessionShapeOrigin {
+  createdInSession: boolean;
+  initialLines: number;
+}
+
+const MAX_SHAPE_SESSION_ORIGINS = 512;
+const SHAPE_WRITE_MIN_LINES = 350;
+const SHAPE_SESSION_GROWTH_MIN_LINES = 120;
+const SHAPE_DEEP_NESTING_MIN_DEPTH = 4;
+const SHAPE_DEEP_NESTING_MIN_DELTA_LINES = 40;
+const sessionShapeOrigins = new Map<string, SessionShapeOrigin>();
+
+export function resetShapeSessionTracking(sessionId?: string): void {
+  if (!sessionId) {
+    sessionShapeOrigins.clear();
+    return;
+  }
+  const prefix = `${String(sessionId)}\0`;
+  for (const key of [...sessionShapeOrigins.keys()]) {
+    if (key.startsWith(prefix)) sessionShapeOrigins.delete(key);
+  }
+}
+
+function recordOrGetSessionOrigin(
+  sessionId: string | undefined,
+  filePath: string,
+  mode: "edit" | "write",
+  beforeLines: number,
+): SessionShapeOrigin {
+  let canonPath = resolve(filePath);
+  try {
+    if (existsSync(canonPath)) canonPath = realpathSync(canonPath);
+  } catch {}
+  const key = `${String(sessionId || "default")}\0${canonPath}`;
+  const existing = sessionShapeOrigins.get(key);
+  if (existing) return existing;
+  if (sessionShapeOrigins.size >= MAX_SHAPE_SESSION_ORIGINS) {
+    const oldest = sessionShapeOrigins.keys().next().value;
+    if (oldest !== undefined) sessionShapeOrigins.delete(oldest);
+  }
+  const createdInSession = mode === "write" && beforeLines === 0;
+  const origin: SessionShapeOrigin = {
+    createdInSession,
+    initialLines: createdInSession ? 0 : beforeLines,
+  };
+  sessionShapeOrigins.set(key, origin);
+  return origin;
+}
+
 /**
- * In-trajectory Anti-Slop `[shape]` Proprioception for `edit` & `write` (`>300L`).
- * Strict Silence Invariant: emits `undefined` (`0` lines) on clean files, small bugfixes
- * (`<=15` added lines not crossing `CC >= 16` / `>=3` clones), or edits that reduce complexity.
+ * In-trajectory `[shape]` Proprioception for `edit` & `write` (`>=350L`).
+ * Strict Silence Invariant: fires ONLY when a session-created (`>=350L`) or `+120L` session-grown
+ * file develops deep nesting (`maxNesting >= 4` with `Δlines >= +40`) or `>=3` imperative
+ * statement-block clones. Stays silent on untouched brownfield files, small bugfixes, flat
+ * exhaustive `switch`/`match` dispatch, declarative tables, or complexity-reducing edits.
  */
 export function checkShapeProprioceptionNote(params: {
   filePath: string;
@@ -1278,19 +1426,26 @@ export function checkShapeProprioceptionNote(params: {
   beforeText: string;
   afterText: string;
   mode: "edit" | "write";
+  sessionId?: string;
 }): string | undefined {
-  const { filePath, display, beforeText, afterText, mode } = params;
+  const { filePath, display, beforeText, afterText, mode, sessionId } = params;
   if (!afterText || beforeText === afterText) return undefined;
   const ext = extname(filePath).toLowerCase();
   if (!SUPPORTED_SHAPE_EXTS.has(ext) || isTestLikePath(filePath)) return undefined;
 
   const afterLines = afterText.split(/\r?\n/).length;
-  // Skip trivially tiny files on `write` that cannot hold a CC >= 14 function
-  if (mode === "write" && afterLines < 14) return undefined;
+  const beforeLines = beforeText ? beforeText.split(/\r?\n/).length : 0;
+  const origin = recordOrGetSessionOrigin(sessionId, filePath, mode, beforeLines);
+  const sessionAddedLines = Math.max(0, afterLines - origin.initialLines);
+  const isSessionCreated = origin.createdInSession || (mode === "write" && beforeLines === 0);
+  const isSessionGrown = sessionAddedLines >= SHAPE_SESSION_GROWTH_MIN_LINES;
+
+  // Restore write minimum floor to >=350L; never fire on untouched brownfield files without >=120L session growth.
+  if (mode === "write" && afterLines < SHAPE_WRITE_MIN_LINES) return undefined;
+  if (!isSessionCreated && !isSessionGrown) return undefined;
 
   const after = analyzeFileShape(filePath, afterText, display);
   const before = beforeText ? analyzeFileShape(filePath, beforeText, display) : undefined;
-  const beforeLines = before?.totalLines ?? 0;
   const addedLines = Math.max(0, afterLines - beforeLines);
 
   // Strict silence if edit purely reduced file size AND reduced/preserved maxCC AND reduced/preserved clones
@@ -1305,80 +1460,61 @@ export function checkShapeProprioceptionNote(params: {
   }
 
   const findings: string[] = [];
-  const BRANCH_HINT_MIN_CC = 14;
-  const dedupedAfterFns = dedupeNestedFunctions(after.functions);
-  const branchHintFns: FunctionMetric[] = [];
 
-  // 1. Per-function growth & branching
-  if (mode === "edit" && before) {
+  // 1. Deep control-flow nesting (`maxNesting >= 4` with `Δlines >= +40`)
+  if (before) {
     const beforeByName = new Map<string, FunctionMetric>();
     for (const f of before.functions) {
       const key = f.parentClass ? `${f.parentClass}.${f.name}` : f.name;
       const prev = beforeByName.get(key);
       if (!prev || f.lines > prev.lines) beforeByName.set(key, f);
     }
-    const hotGrown: string[] = [];
+    const deepGrown: FunctionMetric[] = [];
     for (const fn of after.functions) {
+      if (fn.maxNesting < SHAPE_DEEP_NESTING_MIN_DEPTH) continue;
       const key = fn.parentClass ? `${fn.parentClass}.${fn.name}` : fn.name;
       const prev = beforeByName.get(key);
       const dLines = fn.lines - (prev?.lines ?? 0);
-      const dCC = fn.cc - (prev?.cc ?? 1);
-      const isHot = fn.lines >= 80 || fn.cc >= 16;
-      const activelyGrew = dCC >= 3 || dLines >= 25;
-      if (isHot && activelyGrew && (dCC > 0 || dLines > 0)) {
-        const prevTag = prev ? `${prev.lines}L/CC=${prev.cc} -> ` : "";
-        hotGrown.push(`${fn.name} (${prevTag}${fn.lines}L, CC=${fn.cc}, depth=${fn.maxNesting})`);
+      if (
+        dLines >= SHAPE_DEEP_NESTING_MIN_DELTA_LINES
+        || (addedLines >= SHAPE_DEEP_NESTING_MIN_DELTA_LINES && fn.lines >= SHAPE_DEEP_NESTING_MIN_DELTA_LINES && (dLines > 0 || fn.maxNesting > (prev?.maxNesting ?? 0)))
+      ) {
+        deepGrown.push(fn);
       }
     }
-    for (const fn of dedupedAfterFns) {
-      if (fn.cc < BRANCH_HINT_MIN_CC) continue;
-      const key = fn.parentClass ? `${fn.parentClass}.${fn.name}` : fn.name;
-      const prev = beforeByName.get(key);
-      if (!prev || fn.cc > prev.cc) {
-        branchHintFns.push(fn);
-      }
-    }
-    if (hotGrown.length > 0) {
-      findings.push(`hot fn grew: ${hotGrown.slice(0, 2).join("; ")}`);
-    } else if (branchHintFns.length > 0) {
-      const top = branchHintFns[0]!;
+    if (deepGrown.length > 0) {
+      deepGrown.sort((a, b) => b.maxNesting - a.maxNesting || b.lines - a.lines);
+      const top = deepGrown[0]!;
       const label = top.parentClass ? `${top.parentClass}.${top.name}` : top.name;
-      findings.push(`high-CC fn: ${label} (${top.lines}L, CC=${top.cc}, depth=${top.maxNesting})`);
+      findings.push(`deep nesting: ${label} (${top.lines}L, depth=${top.maxNesting})`);
     }
-  } else if (mode === "write") {
-    for (const fn of dedupedAfterFns) {
-      if (fn.cc >= BRANCH_HINT_MIN_CC) branchHintFns.push(fn);
-    }
-    if (afterLines <= 300 && branchHintFns.length === 0) return undefined;
-    const hotFns = afterLines > 300
-      ? after.functions
-          .filter(f => f.lines >= 80 || f.cc >= 16)
-          .sort((a, b) => b.cc - a.cc || b.lines - a.lines)
-      : branchHintFns;
-    if (hotFns.length > 0) {
-      const top = hotFns[0]!;
-      findings.push(`hot fn: ${top.name} (${top.lines}L, CC=${top.cc}, depth=${top.maxNesting})`);
+  } else {
+    const deepFns = after.functions
+      .filter(f => f.maxNesting >= SHAPE_DEEP_NESTING_MIN_DEPTH && f.lines >= SHAPE_DEEP_NESTING_MIN_DELTA_LINES)
+      .sort((a, b) => b.maxNesting - a.maxNesting || b.lines - a.lines);
+    if (deepFns.length > 0) {
+      const top = deepFns[0]!;
+      const label = top.parentClass ? `${top.parentClass}.${top.name}` : top.name;
+      findings.push(`deep nesting: ${label} (${top.lines}L, depth=${top.maxNesting})`);
     }
   }
 
-  // 2. Normalized block clones (`>=3` duplicated >=8-line blocks)
+  // 2. Normalized imperative statement-block clones (`>=3` duplicated >=8-line imperative blocks)
   const beforeCloneCount = before?.totalCloneSpans ?? 0;
   const cloneGrew = after.totalCloneSpans > beforeCloneCount;
-  if (after.clones.length > 0 && ((mode === "write" && afterLines > 300) || cloneGrew || addedLines > 15)) {
+  if (after.clones.length > 0 && ((mode === "write" && beforeLines === 0) || cloneGrew)) {
     const c = after.clones[0]!;
     const spansText = c.spans.slice(0, 4).map(s => `L${s.startLine}..L${s.endLine}`).join(", ");
     const more = c.spans.length > 4 ? ` (+${c.spans.length - 4})` : "";
     findings.push(`${c.count} duplicated >=8L blocks (${spansText}${more})`);
   }
 
-  // 3. Giant-class method-group seam (`>=300L` classes clustered by self.<method> + self.<attr>)
-  const allowClassSeam = Boolean(after.classSplitSeam) && (
-    (mode === "write" && afterLines > 300)
-    || findings.length > 0
-    || addedLines > 15
-  );
+  // Fire ONLY when deep nesting or imperative statement-block clones actually triggered!
+  if (findings.length === 0) return undefined;
+
+  // 3. Attach split-seam guidance only when (1) or (2) already fired on a >=350L file
   let emittedCliReassurance = false;
-  if (allowClassSeam && after.classSplitSeam) {
+  if (afterLines >= SHAPE_WRITE_MIN_LINES && after.classSplitSeam) {
     const cs = after.classSplitSeam;
     const groupSummary = cs.groups
       .map(g => `${g.label} (${g.methods.length}m, ${g.lines}L: [${g.methods.slice(0, 4).join(", ")}${g.methods.length > 4 ? `, +${g.methods.length - 4}` : ""}])`)
@@ -1388,15 +1524,7 @@ export function checkShapeProprioceptionNote(params: {
       `class ${cs.className} (${cs.classLines}L, ${cs.methodCount} methods) split seams (${cs.crossEdges} cross-edge${cs.crossEdges === 1 ? "" : "s"}): ${groupSummary}${cliSuffix}`,
     );
     if (cs.cliReassurance) emittedCliReassurance = true;
-  }
-
-  // 4. Natural top-level module split-seam (`>=350L` files with `>=2` low-coupling clusters, `<=2` cross-edges)
-  const allowSeam = afterLines >= 350 && after.splitSeam && !allowClassSeam && (
-    mode === "write"
-    || findings.length > 0
-    || addedLines > 15
-  );
-  if (allowSeam && after.splitSeam) {
+  } else if (afterLines >= SHAPE_WRITE_MIN_LINES && after.splitSeam) {
     const s = after.splitSeam;
     const fmtCluster = (names: string[]) =>
       names.length > 5 ? `[${names.slice(0, 5).join(", ")}, +${names.length - 5}]` : `[${names.join(", ")}]`;
@@ -1409,15 +1537,7 @@ export function checkShapeProprioceptionNote(params: {
     );
   }
 
-  if (findings.length === 0) return undefined;
-  const line1 = `[shape] ${display} (${afterLines}L): ${findings.join(" | ")}`;
-  if (branchHintFns.length === 0) return line1;
-  const hintTargets = branchHintFns
-    .slice(0, 3)
-    .map(f => `${f.parentClass ? `${f.parentClass}.` : ""}${f.name} [${f.lines}L, CC=${f.cc}]`)
-    .join(", ");
-  const line2 = `[shape] dispatch hint (${hintTargets}): replace long if/elif or switch chains (CC>10) with a dispatch dict (\`HANDLERS[kind]\`) or \`visit_<Kind>\` handlers (<=45L, CC<=10 each).`;
-  return `${line1}\n${line2}`;
+  return `[shape] ${display} (${afterLines}L): ${findings.join(" | ")}`;
 }
 
 export interface ShapeHealthDiffOptions {

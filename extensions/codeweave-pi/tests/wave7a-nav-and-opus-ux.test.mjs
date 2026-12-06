@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { registerReadTool } from "../src/tools/read.ts";
 import { registerFindTool } from "../src/tools/find.ts";
+import { registerEditTool } from "../src/tools/edit.ts";
 import { registerRefsTool } from "../src/tools/refs.ts";
 import { registerDiffTool } from "../src/tools/diff.ts";
 import { applyPatch } from "../src/core/patch-apply.ts";
@@ -40,6 +41,7 @@ function makeRegistry() {
   };
   registerReadTool(pi);
   registerFindTool(pi);
+  registerEditTool(pi);
   registerRefsTool(pi);
   registerDiffTool(pi);
   return tools;
@@ -206,11 +208,11 @@ test("4. Opus M1 cross-file shared-state header on >=3-file batch read + duplica
   );
   writeFileSync(
     join(root, "workers/retry.py"),
-    "class RetryQueue:\n    def schedule(self):\n        self._attempts = 0\n        return len(self.pending_jobs)\n",
+    "from poller import Worker\nclass RetryQueue(Worker):\n    def schedule(self):\n        self._attempts = 0\n        return len(self.pending_jobs)\n",
   );
   writeFileSync(
     join(root, "workers/metrics.py"),
-    "class Metrics:\n    def report(self):\n        return self.pending_jobs\n",
+    "from poller import Worker\nclass Metrics(Worker):\n    def report(self):\n        return self.pending_jobs\n",
   );
 
   const res = await tools.get("read").execute("r-batch", {
@@ -218,11 +220,11 @@ test("4. Opus M1 cross-file shared-state header on >=3-file batch read + duplica
   }, undefined, undefined, ctx);
   const text = res.content[0].text;
   assert.match(text, /^\[Shared State Across Batch\]/m, text);
-  assert.match(text, /self\.pending_jobs \(writers: poller\.py:3; readers: retry\.py:4, metrics\.py:3\)/, text);
+  assert.match(text, /self\.pending_jobs \(writers: poller\.py:3; readers: retry\.py:5, metrics\.py:4\)/, text);
   assert.match(text, /near-duplicate state names: .*attempts.*attempts/, text);
 });
 
-test("5. Opus M4 find({ scope }) prints repo-relative paths + resolvePath guards doubled scope + Opus M3 Subtree Pulse", async (t) => {
+test("5. Opus M4 find({ scope }) prints repo-relative paths + resolvePath guards doubled scope + Subtree Pulse fires only on first edit/write (silent on find/read)", async (t) => {
   const root = makeTempDir("w7a-find-subtree-");
   t.after(() => {
     resetRepoPulseState("w7a-m34-sess");
@@ -256,11 +258,31 @@ test("5. Opus M4 find({ scope }) prints repo-relative paths + resolvePath guards
   const findRes = await tools.get("find").execute("f-m4", { pattern: "*.tsx", scope: "frontend/src/workbench" }, undefined, undefined, ctx);
   const findText = findRes.content[0].text;
   assert.match(findText, /frontend\/src\/workbench\/OptionSwitcher\.tsx/, `find({ scope }) must emit repo-relative paths:\n${findText}`);
-  assert.match(findText, /\[Subtree Pulse · frontend · vitest projects: dom, node, browser/, `find({ scope }) must surface Subtree Pulse:\n${findText}`);
+  assert.doesNotMatch(findText, /\[Subtree Pulse/, `read-only find({ scope }) must NOT emit Subtree Pulse:\n${findText}`);
 
-  // 2nd read in same session does NOT duplicate Subtree Pulse
+  // Read-only read also stays silent (0 Subtree Pulse)
   const readRes = await tools.get("read").execute("r-m3", { path: "frontend/src/workbench/OptionSwitcher.tsx" }, undefined, undefined, ctx);
-  assert.doesNotMatch(readRes.content[0].text, /\[Subtree Pulse/, "Subtree Pulse must emit only once per session+subtree");
+  assert.doesNotMatch(readRes.content[0].text, /\[Subtree Pulse/, "read-only read must NOT emit Subtree Pulse");
+
+  // First edit in frontend/ emits Subtree Pulse once; 2nd edit in same subtree does not repeat it
+  const h1 = readRes.structuredContent.hash;
+  const editRes1 = await tools.get("edit").execute(
+    "e-m3-1",
+    { input: `[frontend/src/workbench/OptionSwitcher.tsx#${h1}]\nREPLACE MATCH:\n-export function OptionSwitcher() { return <button data-testid="option-eliminate">Eliminate</button>; }\n+export function OptionSwitcher() { return <button data-testid="option-eliminate">Remove</button>; }` },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(editRes1.content[0].text, /\[Subtree Pulse · frontend · vitest projects: dom, node, browser/, `first edit in subpackage must emit Subtree Pulse:\n${editRes1.content[0].text}`);
+  const h2 = editRes1.structuredContent.files[0].hash;
+  const editRes2 = await tools.get("edit").execute(
+    "e-m3-2",
+    { input: `[frontend/src/workbench/OptionSwitcher.tsx#${h2}]\nREPLACE MATCH:\n-export function OptionSwitcher() { return <button data-testid="option-eliminate">Remove</button>; }\n+export function OptionSwitcher() { return <button data-testid="option-eliminate">Eliminate</button>; }` },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.doesNotMatch(editRes2.content[0].text, /\[Subtree Pulse/, "Subtree Pulse must emit only once per session+subtree");
 
   // Doubled-scope guard in resolvePath
   const deduped = resolvePath(root, "frontend/src/workbench/frontend/src/workbench/OptionSwitcher.tsx");

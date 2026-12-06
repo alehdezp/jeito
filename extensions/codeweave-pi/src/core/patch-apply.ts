@@ -1206,6 +1206,7 @@ async function computeHighRiskEditNotes(
     display,
     beforeText,
     afterText,
+    sessionId,
   }));
   const adrNotes = computeUnreadGoverningAdrNotes({
     cwd,

@@ -263,7 +263,7 @@ test("2. ambient read edges resolve @scope/pkg barrels + reverse .md code:/ADR l
 // ---------------------------------------------------------------------------
 // 3. Post-edit tool_result unread-dependents & unverified-changes telemetry
 // ---------------------------------------------------------------------------
-test("3. post-edit tool_result hook emits [unread dependents: ...] ONLY for unread importers/ADRs, clears after read, and tracks >=3 unverified changes", async (t) => {
+test("3. post-edit tool_result hook emits [Behavioral-shift unseen caller] ONLY for unread importers, clears after read, and omits duplicate [Governing unread doc] & [unverified changes]", async (t) => {
   const root = makeTempDir("v5-lane34-post-edit-");
   t.after(() => {
     clearSessionSeenLedger();
@@ -316,10 +316,9 @@ test("3. post-edit tool_result hook emits [unread dependents: ...] ONLY for unre
   assert.ok(hooked1, "expected tool_result hook to enrich edit output");
   const hookedText1 = hooked1.content.map(c => c.text).join("\n");
   assert.match(hookedText1, /\[Behavioral-shift unseen caller · src\/consumer\.ts:\d+#[0-9A-Fa-f]{8}\]/);
-  assert.match(hookedText1, /docs\/decisions\/tax-policy\.md/);
+  assert.doesNotMatch(hookedText1, /\[Governing unread doc:/, "duplicate [Governing unread doc] deleted from unread-dependents.ts");
   assert.ok(hooked1.structuredContent.unreadDependents.includes("src/consumer.ts"));
-  assert.ok(hooked1.structuredContent.unreadDependents.includes("docs/decisions/tax-policy.md"));
-  assert.doesNotMatch(hookedText1, /\[unverified changes:/, "only 1 file modified so far");
+  assert.doesNotMatch(hookedText1, /\[unverified changes:/, "duplicate [unverified changes] deleted from unread-dependents.ts");
 
   // Now READ both src/consumer.ts and docs/decisions/tax-policy.md -> SessionSeenLedger marks them seen!
   await readTool.execute("r-cons", { path: "src/consumer.ts" }, undefined, undefined, ctx);
@@ -341,7 +340,7 @@ test("3. post-edit tool_result hook emits [unread dependents: ...] ONLY for unre
   const hookedText2 = hooked2?.content?.map(c => c.text).join("\n") ?? "";
   assert.doesNotMatch(hookedText2, /\[Behavioral-shift unseen caller/, "unseen caller notice must clear once read in session");
 
-  // Mutate 2 more distinct code files (total 3 distinct code files with 0 verification runs) -> emits [unverified changes: 3 ...]
+  // Mutate 2 more distinct code files -> unread-dependents.ts emits 0 duplicate [unverified changes:] banners (completion-claim-gate owns verification)
   const rExtra1 = await readTool.execute("r-ex1", { path: "src/extra1.ts" }, undefined, undefined, ctx);
   const e3 = await editTool.execute("e-3", { input: `[src/extra1.ts#${rExtra1.structuredContent.hash}]\nREPLACE 1:\n+export const a = 10;` }, undefined, undefined, ctx);
   await pi.emitToolResult({ toolName: "edit", toolCallId: "e-3", input: { input: "" }, content: e3.content, details: e3.details, structuredContent: e3.structuredContent, isError: false }, ctx);
@@ -357,25 +356,8 @@ test("3. post-edit tool_result hook emits [unread dependents: ...] ONLY for unre
     structuredContent: e4.structuredContent,
     isError: false,
   }, ctx);
-  const hookedText4 = hooked4.content.map(c => c.text).join("\n");
-  assert.match(hookedText4, /\[unverified changes: 3 files modified since last test\/typecheck\]/);
-  assert.equal(hooked4.structuredContent.unverifiedModifiedFiles, 3);
-
-  // Run a verification bash command -> resets unverified counter!
-  await pi.emitToolResult({ toolName: "bash", toolCallId: "b-test", input: { command: "node --test" }, content: [{ type: "text", text: "ok" }], isError: false }, ctx);
-  const h5 = e4.structuredContent.files[0].hash;
-  const e5 = await editTool.execute("e-5", { input: `[src/extra2.ts#${h5}]\nREPLACE 1:\n+export const b = 21;` }, undefined, undefined, ctx);
-  const hooked5 = await pi.emitToolResult({
-    toolName: "edit",
-    toolCallId: "e-5",
-    input: { input: "" },
-    content: e5.content,
-    details: e5.details,
-    structuredContent: e5.structuredContent,
-    isError: false,
-  }, ctx);
-  const hookedText5 = hooked5?.content?.map(c => c.text).join("\n") ?? "";
-  assert.doesNotMatch(hookedText5, /\[unverified changes:/, "unverified count must reset after test run");
+  const hookedText4 = hooked4?.content?.map(c => c.text).join("\n") ?? "";
+  assert.doesNotMatch(hookedText4, /\[unverified changes:/, "unread-dependents.ts must not duplicate [unverified changes:]");
 });
 
 // ---------------------------------------------------------------------------

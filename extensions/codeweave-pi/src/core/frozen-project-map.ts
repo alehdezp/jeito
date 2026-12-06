@@ -76,6 +76,7 @@ export interface FrozenProjectMapSnapshot {
   projectLenses: Array<{ name: string; doc: string }>;
   profileName?: string;
   guardrails: string[];
+  runtimeSummary?: string;
 }
 
 export interface BuildProjectMapOptions {
@@ -86,6 +87,8 @@ export interface BuildProjectMapOptions {
   configDir?: string;
   profile?: ProjectProfile;
   gitHeadOverride?: string;
+  envPath?: string;
+  skipGitDirty?: boolean;
 }
 
 /** Read current git HEAD commit SHA directly from `.git/HEAD` without spawning git (< 1ms). */
@@ -437,6 +440,7 @@ function formatBoundedProjectMap(input: {
   projectLenses: Array<{ name: string; doc: string }>;
   profileName?: string;
   guardrails: string[];
+  runtimeSummary?: string;
   maxTokens: number;
 }): { text: string; tokenCount: number } {
   let workspaces = [...input.workspaces];
@@ -451,6 +455,9 @@ function formatBoundedProjectMap(input: {
     const lines: string[] = [
       `## Project Map (frozen Turn-1: ${input.rootName}${input.profileName ? ` | profile: ${input.profileName}` : ""})`,
     ];
+    if (input.runtimeSummary) {
+      lines.push(`- Runtime: ${input.runtimeSummary}`);
+    }
     if (languages.length > 0) {
       lines.push(`- Languages: ${languages.map(l => `${l.name}: ${l.count}`).join(", ")}`);
     }
@@ -530,6 +537,29 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
   }
 
   const initialHead = options.gitHeadOverride ?? readGitHeadFast(root);
+  const gitInfo = readGitBranchFast(root);
+  const dirtyCount = gitInfo && !options.skipGitDirty ? countGitDirtyFast(root) : undefined;
+  const branchPart = gitInfo
+    ? (dirtyCount !== undefined ? `${gitInfo.branch} (${dirtyCount} dirty)` : gitInfo.branch)
+    : undefined;
+  const pm = detectPackageManagerFast(root);
+  const pmDisplay = pm !== "none" ? formatPackageManagerPulseDisplay(pm, options.envPath) : undefined;
+  const testScript = compactTestScriptDisplay(root, root);
+  const py = detectPythonEnvFast(root);
+  const worktreeNodeModulesMissing = Boolean(
+    gitInfo?.isWorktree
+    && existsSync(join(root, "package.json"))
+    && !existsSync(join(root, "node_modules")),
+  );
+  const runtimeParts: string[] = [];
+  if (branchPart) runtimeParts.push(branchPart);
+  if (pmDisplay) runtimeParts.push(pmDisplay);
+  if (testScript && testScript !== "none") runtimeParts.push(`test: ${JSON.stringify(testScript)}`);
+  if (py !== "system" || languages.some(l => l.name === "Python") || pm === "uv" || pm === "poetry" || pm === "python" || runtimeParts.length > 0) {
+    runtimeParts.push(`py: ${py}`);
+  }
+  if (worktreeNodeModulesMissing) runtimeParts.push("worktree node_modules: missing");
+  const runtimeSummary = runtimeParts.length > 0 ? runtimeParts.join(" · ") : undefined;
   const formatted = formatBoundedProjectMap({
     rootName: basename(root) || root,
     workspaces,
@@ -540,6 +570,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     projectLenses,
     profileName: profile.source === "user" ? profile.name : undefined,
     guardrails,
+    runtimeSummary,
     maxTokens,
   });
 
@@ -558,6 +589,7 @@ export function buildProjectMap(cwd: string, options: BuildProjectMapOptions = {
     projectLenses,
     profileName: profile.source === "user" ? profile.name : undefined,
     guardrails,
+    ...(runtimeSummary ? { runtimeSummary } : {}),
   };
 }
 

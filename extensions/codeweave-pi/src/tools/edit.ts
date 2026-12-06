@@ -27,6 +27,7 @@ import { commitShadowEdit, simulateShadowEdit } from "../core/shadow-workspace.t
 import { evaluateDiffAttackSurfaceReceipt, type AttackSurfaceFileInput } from "../core/seam-digest.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 import { getSessionSeenLedger } from "../core/session-seen-ledger.ts";
+import { markSubtreePulseShown, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
 
 const EDIT_VERIFY_TIMEOUT_MS = 90_000;
 const EDIT_VERIFY_MAX_BYTES = 256 * 1024;
@@ -687,6 +688,21 @@ export function registerEditTool(
       }
       if (allEditsSucceeded && landedFiles.length > 0 && !signal?.aborted) {
         try {
+          const editRoot = detectProjectRoot(appliedCwd).root;
+          for (const file of landedFiles) {
+            const relOrPath = file.destination ?? file.path;
+            if (!relOrPath || file.operation === "delete") continue;
+            const sp = peekSubtreePulseForSession(sessionId, resolve(appliedCwd, relOrPath), editRoot);
+            if (sp) {
+              replyText = `${sp.text}\n${replyText}`;
+              markSubtreePulseShown(sp.key);
+              break;
+            }
+          }
+        } catch {
+          // Best-effort subtree pulse never blocks or fails edit.
+        }
+        try {
           for (const file of landedFiles) {
             const relOrPath = file.destination ?? file.path;
             if (!relOrPath || file.operation === "delete") continue;
@@ -695,6 +711,7 @@ export function registerEditTool(
               cwd: appliedCwd,
               targetPath: resolve(appliedCwd, relOrPath),
               signal,
+              includeLocalHubWarning: true,
             });
             if (primed) {
               replyText = `${replyText}\n\n${primed.text}`;

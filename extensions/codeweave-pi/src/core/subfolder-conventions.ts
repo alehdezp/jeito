@@ -186,6 +186,8 @@ export async function primeSubfolderConventions(params: {
   projectRoot?: string;
   maxLines?: number;
   signal?: AbortSignal;
+  /** Emit `⚠ Local hub fan-in` warnings only on mutating operations (`edit`/`write`), never on read-only `read`/`ls`/`find`. */
+  includeLocalHubWarning?: boolean;
 }): Promise<SubfolderConventionPrimeResult | undefined> {
   const { sessionId, cwd, targetPath } = params;
   if (!targetPath || isSecretWorkspacePath(targetPath)) return undefined;
@@ -264,7 +266,9 @@ export async function primeSubfolderConventions(params: {
   }
 
   const hubDirSet = getSessionHubDirSet(sessionId);
-  const localHubs = !hubDirSet.has(startDir) ? await queryLocalSubfolderHighFanInHubs(startDir, canonRoot, params.signal) : [];
+  const localHubs = params.includeLocalHubWarning === true && !hubDirSet.has(startDir)
+    ? await queryLocalSubfolderHighFanInHubs(startDir, canonRoot, params.signal)
+    : [];
   const localHubWarningLine = localHubs.length > 0
     ? `⚠ Local hub fan-in (>${LOCAL_HUB_FAN_IN_THRESHOLD} importers): ${localHubs.map(h => `${h.path} (${h.fanIn})`).join(", ")}`
     : undefined;

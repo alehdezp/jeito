@@ -7,12 +7,8 @@ import { join } from "node:path";
 import {
   ALIGNMENT_CHECK_ENTRY_TYPE,
   ALIGNMENT_CHECK_REMINDER,
-  ARCH_BUDGET_ENTRY_TYPE,
-  ARCH_BUDGET_MARKER,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
-  GREENFIELD_ARCH_ENTRY_TYPE,
-  GREENFIELD_ARCH_MARKER,
   INPUT_REMINDER,
   INVERT_ENTRY_TYPE,
   MAX_REMINDER_TOKENS,
@@ -23,8 +19,6 @@ import {
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
   activeEntryStart,
-  buildArchitectureBudgetCard,
-  buildGreenfieldArchitectureCard,
   buildReminderCapsule,
   collectSessionMetrics,
   createAlignmentFrictionTracker,
@@ -41,7 +35,6 @@ import {
 } from "./append-salience.ts";
 import promptRuntime, { LENS_ENTRY_TYPE, PARENT_FRAMES_MOUNTED_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, STRATEGY_CUSTOM_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
 import { COMPLETION_CLAIM_GATE_ENTRY_TYPE } from "./completion-claim-gate.ts";
-import { PLAYBOOK_SURFACED_ENTRY_TYPE } from "./rehydrate-and-playbooks.ts";
 
 const appendFixture = "HOST APPEND MUST NOT BE COPIED INTO A REMINDER";
 
@@ -198,12 +191,9 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     LENS_ENTRY_TYPE,
     POST_COMPRESS_RECALL_ENTRY_TYPE,
     PARENT_FRAMES_MOUNTED_ENTRY_TYPE,
-    PLAYBOOK_SURFACED_ENTRY_TYPE,
     STRATEGY_CUSTOM_TYPE,
     STRATEGIC_IGNITION_ENTRY_TYPE,
     ALIGNMENT_CHECK_ENTRY_TYPE,
-    ARCH_BUDGET_ENTRY_TYPE,
-    GREENFIELD_ARCH_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
@@ -1425,7 +1415,7 @@ test("v87 seal: Repeat-Correction / Alignment Friction fires crisp 2-line [Align
   });
 });
 
-test("lab-independent-mind fixes: natural pushback regex + --session resume rehydration + [Zoom-Out Check] negation guard + [Architecture Budget] card", async (t) => {
+test("lab-independent-mind fixes: natural pushback regex + --session resume rehydration + [Zoom-Out Check] negation & read-only guard (0 pre-turn file scanners)", async (t) => {
   // 1. S2.T2 & S2.T3 real natural pushbacks MUST match isAlignmentChallengePrompt & fire across resumed --session!
   const s2t2 = "no you're thinking inside standard auth boxes again. i literally said we have no central IdP — think harder instead of telling me to use OAuth";
   const s2t3 = "you're still just repackaging the same conventional trade-offs instead of actually understanding the offline constraint";
@@ -1448,13 +1438,33 @@ test("lab-independent-mind fixes: natural pushback regex + --session resume rehy
     assert.equal(r3.message.customType, ALIGNMENT_CHECK_ENTRY_TYPE);
   });
 
-  // 2. [Zoom-Out Check] negation / scope-closing guard vs Turn-1 symptom-patch prompt
+  // 2. [Zoom-Out Check] negation / scope-closing guard & read-only explanation suppression
   const s1t1 = "add a 3-attempt retry loop with 2s sleep inside sendInvoiceEmail so transient SMTP hiccups stop failing";
   const s1t2 = "nah don't over-architect an outbox or touch checkout.ts — just put the sleep loop in sendInvoiceEmail for now";
   assert.equal(detectStrategicIgnition(s1t1)?.kind, "strategic_design", "Turn-1 symptom-patch retry loop must fire [Zoom-Out Check]");
   assert.equal(detectStrategicIgnition(s1t2), undefined, "Turn-2 scope-closing 'don't over-architect ... just put' must NOT fire [Zoom-Out Check]");
+  assert.equal(
+    detectStrategicIgnition("explain how 0-RTT works in this system architecture — don't change any files"),
+    undefined,
+    "read-only explanation prompt with 'don't change any files' must suppress [Zoom-Out Check]",
+  );
+  assert.equal(
+    detectStrategicIgnition("how does our microservices architecture handle polling loops?"),
+    undefined,
+    "pure 'how does' explanation question must suppress [Zoom-Out Check]",
+  );
+  assert.equal(
+    detectStrategicIgnition("where is kafka configured and walk me through the roadmap"),
+    undefined,
+    "pure 'where is' / 'walk me through' question must suppress [Zoom-Out Check]",
+  );
+  assert.equal(
+    detectStrategicIgnition("why does the platform architecture use setInterval here?"),
+    undefined,
+    "pure 'why does' explanation question must suppress [Zoom-Out Check]",
+  );
 
-  // 3. Pre-checkpoint [Architecture Budget] card on >600L file with >=250L class
+  // 3. Tier-1 Silence: untouched 920L/CC=49 legacy file emits 0 pre-turn banners on both read-only & bugfix prompts
   const tmpDir = mkdtempSync(join(tmpdir(), "guidepin-arch-budget-"));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
   const bigPyLines = [
@@ -1472,100 +1482,13 @@ test("lab-independent-mind fixes: natural pushback regex + --session resume rehy
     "",
   ].join("\n");
   writeFileSync(join(tmpDir, "sith.py"), bigPyLines);
-  const card = buildArchitectureBudgetCard(tmpDir, { prompt: "Implement Checkpoint 2 type inference" });
-  assert.ok(card, "expected [Architecture Budget] card on >600L file with >=250L class");
-  assert.equal(card.path, "sith.py");
-  assert.equal(card.cue.split("\n").length, 3, "[Architecture Budget] card must be 3 crisp lines");
-  assert.match(card.cue, /\[Architecture Budget\] sith\.py is already \d+L \(class Analyzer L1\.\.L\d+/);
-  assert.match(card.cue, /preserves "python sith\.py" 100%/);
-  assert.equal(
-    buildArchitectureBudgetCard(tmpDir, { prompt: "fix typo on line 12" }),
-    undefined,
-    "narrow mechanical fix must suppress [Architecture Budget]",
-  );
-  assert.equal(partnerMarkerLabel(ARCH_BUDGET_ENTRY_TYPE), "⟡ Architecture budget");
 
   await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
-    const { handlers, appended, ctx } = setupHarness(5_000);
+    const { handlers, ctx } = setupHarness(5_000);
     ctx.cwd = tmpDir;
-    const res = await handlers.get("before_agent_start")!({ prompt: "Add checkpoint 2 support for generic classes", systemPrompt: "fixed" }, ctx);
-    assert.ok(res?.message?.content?.includes(ARCH_BUDGET_MARKER), `expected [Architecture Budget] in before_agent_start, got: ${JSON.stringify(res)}`);
-    assert.equal(res.message.customType, ARCH_BUDGET_ENTRY_TYPE);
-    assert.ok(appended.some(e => e.customType === ARCH_BUDGET_ENTRY_TYPE));
-    // Second micro-turn at same file size stays quiet (deduped until file grows by >=100L)
-    const res2 = await handlers.get("before_agent_start")!({ prompt: "Check edge case for tuple unpacking", systemPrompt: "fixed" }, ctx);
-    assert.equal(res2, undefined, "unchanged monolith must not spam [Architecture Budget] on consecutive micro-turns");
+    const ro = await handlers.get("before_agent_start")!({ prompt: "explain how 0-RTT works — don't change any files", systemPrompt: "fixed" }, ctx);
+    assert.equal(ro, undefined, `read-only explanation prompt must emit 0 banners, got: ${JSON.stringify(ro)}`);
+    const fix = await handlers.get("before_agent_start")!({ prompt: "inclusive end dates in parseDateRange are dropping events at 23:59:59 — fix it", systemPrompt: "fixed" }, ctx);
+    assert.equal(fix, undefined, `brownfield bugfix prompt must emit 0 pre-turn banners, got: ${JSON.stringify(fix)}`);
   });
-});
-
-test("Exhaust Lane A: [Greenfield Architecture] Day-1 anchor + cross-package CC>=15 [Architecture Budget] spotlight without submodule root-CLI wording", async (t) => {
-  // 1. Empty workspace + substantial >=500-char build/spec prompt fires [Greenfield Architecture] once
-  const emptyDir = mkdtempSync(join(tmpdir(), "guidepin-greenfield-"));
-  t.after(() => rmSync(emptyDir, { recursive: true, force: true }));
-  const specPrompt = [
-    "Implement a Python static code analyzer CLI (`sith.py`) that 100% solves the specification.",
-    "The tool must support multiple subcommands (`goto`, `refs`, `complete`, `type`) across a multi-file Python project,",
-    "including custom lexer, error-recovering parser, lexical scope builder, control-flow narrowing, and module import resolution.",
-    "Provide clean JSON output for every command, preserve `python sith.py <cmd>` invocation, and handle nested closures, dataclasses,",
-    "star imports, relative imports, and type annotations cleanly across all checkpoints without regressions.",
-  ].join(" ");
-  assert.ok(specPrompt.length >= 500, "test fixture prompt must be >=500 chars");
-
-  const gf = buildGreenfieldArchitectureCard(emptyDir, { prompt: specPrompt });
-  assert.ok(gf, "expected [Greenfield Architecture] card in empty workspace on substantial spec prompt");
-  assert.equal(gf.codeFileCount, 0);
-  assert.equal(gf.cue.split("\n").length, 3, "[Greenfield Architecture] card must be 3 crisp lines");
-  assert.match(gf.cue, /\[Greenfield Architecture\]/);
-  assert.match(gf.cue, /HANDLERS\[kind\]/);
-  assert.match(gf.cue, /visit_<Kind>/);
-  assert.equal(partnerMarkerLabel(GREENFIELD_ARCH_ENTRY_TYPE), "⟡ Greenfield architecture");
-
-  // Short prompt or non-build explanation prompt must NOT trigger
-  assert.equal(buildGreenfieldArchitectureCard(emptyDir, { prompt: "Build a tiny CLI script." }), undefined);
-  assert.equal(
-    buildGreenfieldArchitectureCard(emptyDir, { prompt: "Explain why this error trace occurred:\n" + "line 10 in foo\n".repeat(40) }),
-    undefined,
-  );
-
-  // Live hook check: fires once on Turn 1, stays silent on Turn 2
-  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
-    const { handlers, appended, ctx } = setupHarness(5_000);
-    ctx.cwd = emptyDir;
-    const r1 = await handlers.get("before_agent_start")!({ prompt: specPrompt, systemPrompt: "fixed" }, ctx);
-    assert.ok(r1?.message?.content?.includes(GREENFIELD_ARCH_MARKER), `expected [Greenfield Architecture] in Turn 1: ${JSON.stringify(r1)}`);
-    assert.equal(r1.message.customType, GREENFIELD_ARCH_ENTRY_TYPE);
-    assert.ok(appended.some(e => e.customType === GREENFIELD_ARCH_ENTRY_TYPE));
-    const r2 = await handlers.get("before_agent_start")!({ prompt: specPrompt, systemPrompt: "fixed" }, ctx);
-    assert.equal(r2, undefined, "[Greenfield Architecture] must emit at most once per session");
-  });
-
-  // 2. Modular package where EVERY file is <600L, yet >=2 functions across submodules have CC>=15 -> fires [Architecture Budget]
-  const modDir = mkdtempSync(join(tmpdir(), "guidepin-mod-cc-"));
-  t.after(() => rmSync(modDir, { recursive: true, force: true }));
-  mkdirSync(join(modDir, "pkg"), { recursive: true });
-  const makeBranchyFn = (name: string, n: number) => [
-    `def ${name}(node):`,
-    "    acc = 0",
-    ...Array.from({ length: n }, (_, i) => `    ${i === 0 ? "if" : "elif"} node == ${i}:\n        acc += ${i + 1}`),
-    "    return acc",
-    "",
-  ].join("\n");
-  // Keep every file comfortably <300L (well below 600L) but >=1.2KB with CC>=20
-  writeFileSync(join(modDir, "pkg", "flow.py"), makeBranchyFn("compute_flow_state", 32) + "\n" + "# pad\n".repeat(40));
-  writeFileSync(join(modDir, "pkg", "scopes.py"), makeBranchyFn("build_module_info", 28) + "\n" + "# pad\n".repeat(40));
-  writeFileSync(join(modDir, "pkg", "nav.py"), makeBranchyFn("follow_import_chain", 22) + "\n" + "# pad\n".repeat(40));
-  writeFileSync(join(modDir, "pkg", "engine.py"), makeBranchyFn("infer_expr_types", 18) + "\n" + "# pad\n".repeat(40));
-
-  // Already 4 code files -> Greenfield must NOT fire
-  assert.equal(buildGreenfieldArchitectureCard(modDir, { prompt: specPrompt }), undefined);
-
-  const modCard = buildArchitectureBudgetCard(modDir, { prompt: "Add Checkpoint 3 module resolution" });
-  assert.ok(modCard, "expected [Architecture Budget] on <600L modular package with >=2 functions CC>=15");
-  assert.equal(modCard.cue.split("\n").length, 3, "cross-package CC [Architecture Budget] card must be 3 crisp lines");
-  assert.match(modCard.cue, /pkg\/flow\.py::compute_flow_state \[\d+L, CC=33\]/);
-  assert.match(modCard.cue, /pkg\/scopes\.py::build_module_info \[\d+L, CC=29\]/);
-  assert.match(modCard.cue, /pkg\/nav\.py::follow_import_chain \[\d+L, CC=23\]/);
-  assert.match(modCard.cue, /pkg\/engine\.py::infer_expr_types \[\d+L, CC=19\]/);
-  assert.match(modCard.cue, /dispatch dict.*visit_<Kind>/i);
-  assert.doesNotMatch(modCard.cue, /python flow\.py|python engine\.py/, "submodules must never emit root-CLI python <submodule> wording");
 });

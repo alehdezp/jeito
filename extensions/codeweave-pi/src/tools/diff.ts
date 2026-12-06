@@ -36,7 +36,6 @@ import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
 import { normalizeDiffArgs } from "../core/intent-normalizer.ts";
 import { computeSeamDigest, type SeamDigestData } from "../core/seam-digest.ts";
 import { computeBehavioralDiff, validateBehavioralDiffSource, type BehavioralDiffData } from "../core/behavioral-diff.ts";
-import { SUPPORTED_SHAPE_EXTS, summarizeChangedFilesShapeHealth, type ShapeHealthDiffOptions } from "../core/shape-proprioception.ts";
 
 const GIT_SUBPROCESS_TIMEOUT_MS = 5_000;
 const VIEWS = new Set(["summary", "patch", "structure", "impact", "review", "seams", "behavior"]);
@@ -841,109 +840,6 @@ async function runBoundedSummaryStructuralDiff(
   };
 }
 
-function parseUnifiedZeroHunkRangesByFile(diffText: string): Map<string, Array<{ start: number; end: number }>> {
-  const out = new Map<string, Array<{ start: number; end: number }>>();
-  let curPath: string | undefined;
-  for (const rawLine of diffText.split(/\r?\n/)) {
-    if (rawLine.startsWith("+++ ")) {
-      const rest = rawLine.slice(4).trim();
-      if (rest === "/dev/null") {
-        curPath = undefined;
-      } else {
-        curPath = rest.startsWith("b/") ? rest.slice(2) : rest;
-      }
-      continue;
-    }
-    if (!curPath || !rawLine.startsWith("@@ ")) continue;
-    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(rawLine);
-    if (!m) continue;
-    const newStart = Number(m[1]);
-    const newCount = m[2] !== undefined ? Number(m[2]) : 1;
-    if (!Number.isInteger(newStart) || newStart < 1) continue;
-    const start = newStart;
-    const end = newCount > 0 ? newStart + newCount - 1 : newStart;
-    let list = out.get(curPath);
-    if (!list) { list = []; out.set(curPath, list); }
-    list.push({ start, end });
-  }
-  return out;
-}
-
-async function collectModifiedShapeDiffOptions(params: {
-  root: string;
-  source?: string;
-  changed: PorcelainTrackedChange[];
-  untrackedPaths: string[];
-  signal?: AbortSignal;
-}): Promise<ShapeHealthDiffOptions | undefined> {
-  const isProdCode = (p: string) => {
-    const dot = p.lastIndexOf(".");
-    const ext = dot >= 0 ? p.slice(dot).toLowerCase() : "";
-    return SUPPORTED_SHAPE_EXTS.has(ext) && !isTestLikePath(p);
-  };
-
-  const newFiles = new Set<string>();
-  const modifiedTracked: PorcelainTrackedChange[] = [];
-  for (const u of params.untrackedPaths) {
-    if (isProdCode(u)) newFiles.add(u);
-  }
-  for (const c of params.changed) {
-    if (c.status === "D" || !isProdCode(c.path)) continue;
-    if (c.status === "A" || c.status === "??") {
-      newFiles.add(c.path);
-    } else if (modifiedTracked.length < 20) {
-      modifiedTracked.push(c);
-    }
-  }
-  if (modifiedTracked.length === 0 && newFiles.size === 0) return undefined;
-
-  const modifiedLineRangesByFile = new Map<string, Array<{ start: number; end: number }>>();
-  const beforeTextByFile = new Map<string, string>();
-
-  if (modifiedTracked.length > 0) {
-    const isUncommitted = !params.source || params.source === "uncommitted";
-    const trackedPaths = modifiedTracked.map(c => c.path);
-    const diffBaseArgs = params.source === "staged"
-      ? ["-c", "core.quotePath=false", "diff", "--cached", "-U0", "--no-color", "--", ...trackedPaths]
-      : isUncommitted
-        ? ["-c", "core.quotePath=false", "diff", "HEAD", "-U0", "--no-color", "--", ...trackedPaths]
-        : ["-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--end-of-options", params.source!, "--", ...trackedPaths];
-    let diffRun = await execGitBounded(params.root, diffBaseArgs, { timeoutMs: 2_000, signal: params.signal });
-    if (!diffRun.ok && isUncommitted) {
-      diffRun = await execGitBounded(params.root, ["-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--", ...trackedPaths], { timeoutMs: 2_000, signal: params.signal });
-    }
-    if (diffRun.ok && diffRun.stdout) {
-      const parsed = parseUnifiedZeroHunkRangesByFile(diffRun.stdout);
-      for (const [p, ranges] of parsed.entries()) {
-        modifiedLineRangesByFile.set(p, ranges);
-      }
-    }
-
-    let baseRef = "HEAD";
-    if (!isUncommitted && params.source && params.source !== "staged") {
-      const rangeSep = params.source.indexOf("...");
-      const dotsSep = rangeSep >= 0 ? rangeSep : params.source.indexOf("..");
-      baseRef = dotsSep > 0 ? params.source.slice(0, dotsSep) : params.source;
-    }
-    await Promise.all(
-      modifiedTracked.map(async (c) => {
-        if (!modifiedLineRangesByFile.has(c.path)) return;
-        const prevPath = c.previousPath ?? c.path;
-        const showRun = await execGitBounded(params.root, ["show", `${baseRef}:${prevPath}`], {
-          timeoutMs: 1_500,
-          maxBuffer: 512 * 1024,
-          signal: params.signal,
-        });
-        if (showRun.ok && !showRun.overflowed) {
-          beforeTextByFile.set(c.path, showRun.stdout);
-        }
-      }),
-    );
-  }
-
-  return { modifiedLineRangesByFile, beforeTextByFile, newFiles };
-}
-
 async function runSummaryDiff(input: { root: string; source?: string; scope?: string; budget: number; includeUntracked?: boolean; signal?: AbortSignal; callNative: PiNavCaller; inCodemode?: boolean }) {
   const summaryCeiling = input.inCodemode ? CODEMODE_DIFF_CEILING_TOKENS : 4_000;
   const isUncommitted = !input.source || input.source === "uncommitted";
@@ -999,19 +895,6 @@ async function runSummaryDiff(input: { root: string; source?: string; scope?: st
   const showLayerGrouping = presentLayers.length > 1 || (layerCounts.get("generated_or_lock") ?? 0) > 0;
   // Filter out generated_or_lock and keep bounded AST structural analysis alive on up to 40 contracts/core/wiring files.
   const structural = await runBoundedSummaryStructuralDiff(input, changed, Math.min(input.budget, 8000));
-  const shapeTargetPaths = [...changed.filter(c => c.status !== "D").map(c => c.path), ...(includeUntracked ? untrackedPaths : [])];
-  const shapeOptions = await collectModifiedShapeDiffOptions({
-    root: input.root,
-    source: input.source,
-    changed,
-    untrackedPaths: includeUntracked ? untrackedPaths : [],
-    signal: input.signal,
-  });
-  const shapeHealthLine = summarizeChangedFilesShapeHealth(
-    input.root,
-    shapeTargetPaths,
-    shapeOptions,
-  );
   let showStructure = !!structural;
   let shown = Math.min(changed.length, input.inCodemode ? changed.length : 80);
   let shownUntracked = untrackedRows.length;
@@ -1044,9 +927,6 @@ async function runSummaryDiff(input: { root: string; source?: string; scope?: st
       lines.push(...untrackedRows.slice(0, shownUntracked));
       const omittedUntracked = untrackedPaths.length - shownUntracked;
       if (omittedUntracked > 0) lines.push(`... ${omittedUntracked} more untracked file(s) omitted; narrow scope.`);
-    }
-    if (shapeHealthLine) {
-      lines.push("", shapeHealthLine);
     }
     if (showStructure && structural) {
       const structHeader = structural.ok && structural.boundedNote

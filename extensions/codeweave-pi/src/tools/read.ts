@@ -25,7 +25,6 @@ import { snapshots } from "../core/snapshot-store.ts";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
-import { markSubtreePulseShown, peekSubtreePulseForSession } from "../core/frozen-project-map.ts";
 import { computeTag } from "../core/snapshot-store.ts";
 import { displayPath } from "../core/path-resolve.ts";
 
@@ -1609,16 +1608,6 @@ export function registerReadTool(
           && result.canonicalPath
         ) {
           try {
-            const subtreePulse = peekSubtreePulseForSession(seenSessionId, result.canonicalPath, projectRoot);
-            if (subtreePulse) {
-              const candidate = `${subtreePulse.text}\n${text}`;
-              if (referenceTokenCount(candidate) <= tokenCeiling) {
-                text = candidate;
-                markSubtreePulseShown(subtreePulse.key);
-              }
-            }
-          } catch {}
-          try {
             const primed = await primeSubfolderConventions({
               sessionId: seenSessionId,
               cwd: effectiveCwd,
@@ -1908,20 +1897,10 @@ export function registerReadTool(
           batchText = `${sharedHeader}\n\n${batchText}`;
         }
       } catch {}
-      // Opus M3: 1-time Subtree Pulse when batch read touches a subpackage (e.g. `frontend/` with Vitest projects)
       if (!inCodemode) {
         try {
           const batchRoot = detectProjectRoot(effectiveCwd).root;
-          for (const f of result.files) {
-            if (f.status !== "shown" || !f.canonicalPath) continue;
-            const sp = peekSubtreePulseForSession(seenSessionId, f.canonicalPath, batchRoot);
-            if (sp) {
-              batchText = `${sp.text}\n${batchText}`;
-              markSubtreePulseShown(sp.key);
-              break;
-            }
-          }
-          // Wave 8: First-entry local AGENTS.md + local hub fan-in card on batch `read({ paths })` too
+          // First-entry local AGENTS.md conventions on batch `read({ paths })` (local hub warnings suppressed on read-only)
           const primedBlocks: string[] = [];
           for (const f of result.files) {
             if (f.status !== "shown" || !f.canonicalPath) continue;
@@ -2451,6 +2430,30 @@ export function buildBatchSharedStateHeader(
         const specBase = basename(impM[1]).replace(/\.[^.]+$/, "").toLowerCase();
         if (specBase) importedStems.add(specBase);
       }
+      if (ext === ".py") {
+        const pyFromM = /^\s*from\s+(\.*(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*)\s+import\b/.exec(ln);
+        if (pyFromM?.[1]) {
+          const parts = pyFromM[1].replace(/^\.+/, "").split(".").filter(Boolean);
+          const last = parts[parts.length - 1]?.toLowerCase();
+          if (last) importedStems.add(last);
+        }
+        const pyImpM = /^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)/.exec(ln);
+        if (pyImpM?.[1]) {
+          const parts = pyImpM[1].split(".").filter(Boolean);
+          const last = parts[parts.length - 1]?.toLowerCase();
+          if (last) importedStems.add(last);
+        }
+        const pyClsM = /^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:/.exec(ln);
+        if (pyClsM?.[1]) declaredClasses.add(pyClsM[1].toLowerCase());
+        if (pyClsM?.[2]) {
+          for (const rawBase of pyClsM[2].split(",")) {
+            const baseName = rawBase.trim().split(".").pop()?.replace(/\[.*$/, "").trim().toLowerCase();
+            if (baseName && baseName !== "object" && !GENERIC_BASE_CLASSES.has(baseName)) {
+              extendedBases.add(baseName);
+            }
+          }
+        }
+      }
       const clsM = /\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+extends\s+(?:[A-Za-z_$][A-Za-z0-9_$]*\.)*([A-Za-z_$][A-Za-z0-9_$]*))?/.exec(ln);
       if (clsM?.[1]) declaredClasses.add(clsM[1].toLowerCase());
       if (clsM?.[2] && !GENERIC_BASE_CLASSES.has(clsM[2].toLowerCase())) {
@@ -2592,7 +2595,7 @@ export function buildBatchSharedStateHeader(
   const shared = [...byKey.values()]
     .filter(e => {
       if (e.files.size < 2 || (e.writers.length === 0 && e.readers.length === 0)) return false;
-      if (e.key.startsWith("member:this.")) return hasCrossClassRelation(e.files);
+      if (e.key.startsWith("member:this.") || e.key.startsWith("member:self.")) return hasCrossClassRelation(e.files);
       return true;
     })
     .sort((a, b) => {
