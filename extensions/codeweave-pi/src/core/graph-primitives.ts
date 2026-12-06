@@ -1023,6 +1023,9 @@ function buildFallbackSymbolMatcher(params: {
     const namedRe = new RegExp(`import\\s+(?:type\\s+)?\\{[^}]*\\b${escSym}(?:\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*))?\\b[^}]*\\}\\s+from\\s+['"][^'"]*${escStem}`);
     const named = namedRe.exec(candContent);
     if (named?.[1]) return new RegExp(`(?<![.\\w$])${escapeRegExp(named[1])}\\b`);
+    // Also match barrel-imported alias (`import { Sym as alias } from "./index"`)
+    const anyNamedAlias = new RegExp(`import\\s+(?:type\\s+)?\\{[^}]*\\b${escSym}\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\b[^}]*\\}\\s+from\\s+['"]`).exec(candContent);
+    if (anyNamedAlias?.[1]) return new RegExp(`(?<![.\\w$])${escapeRegExp(anyNamedAlias[1])}\\b`);
     const nsRe = new RegExp(`import\\s+\\*\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s+from\\s+['"][^'"]*${escStem}(?:\\.[a-z0-9]+)?['"]`);
     const ns = nsRe.exec(candContent);
     if (ns?.[1] && !named) return new RegExp(`\\b${escapeRegExp(ns[1])}\\.${escSym}\\b`);

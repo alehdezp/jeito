@@ -24,6 +24,7 @@ import { collectWorkspaceCodeFiles, graphCallers, parseTargetSpec, resolveEffect
 import { CODE_EDGE_EXTS } from "./edges-footer.ts";
 import { canonicalExistingPath, canonicalMutationPath, displayPath, expandTilde } from "./path-resolve.ts";
 import { detectProjectRoot } from "./project-root.ts";
+import { isSecretWorkspacePath } from "./redaction.ts";
 import { computeDigest, computeTag, snapshots } from "./snapshot-store.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 import {
@@ -341,8 +342,9 @@ function parseAstRelationalProgram(patch: string): {
   return { allowPartial, allowResidueGlobal, standardSections, astSections };
 }
 
-/** Substitute `$VAR` and `$$$ARGS` captures into a rewrite replacement template, with clean empty-variadic comma trimming. */
-function renderRewriteTemplate(template: string, captures: Record<string, PiNavAstCapture>): string {
+/** Substitute `$VAR` and `$$$ARGS` captures into a rewrite replacement template in one single pass,
+ *  with clean empty-variadic comma trimming and zero double-substitution of `$IDENT` inside captured text. */
+export function renderRewriteTemplate(template: string, captures: Record<string, PiNavAstCapture>): string {
   const lookup = (name: string): PiNavAstCapture | undefined => {
     if (Object.prototype.hasOwnProperty.call(captures, name)) return captures[name];
     const lower = name.toLowerCase();
@@ -352,30 +354,61 @@ function renderRewriteTemplate(template: string, captures: Record<string, PiNavA
     return undefined;
   };
 
-  // First handle `$$$IDENT` with smart empty-capture comma cleanup
-  let out = template.replace(/,\s*\$\$\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, name: string) => {
-    const cap = lookup(name);
-    if (!cap) return full;
-    if (!cap.text.trim()) return "";
-    return `, ${cap.text}`;
-  });
-  out = out.replace(/\$\$\$([A-Za-z_][A-Za-z0-9_]*)\s*,\s*/g, (full, name: string) => {
-    const cap = lookup(name);
-    if (!cap) return full;
-    if (!cap.text.trim()) return "";
-    return `${cap.text}, `;
-  });
-  out = out.replace(/\$\$\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, name: string) => {
-    const cap = lookup(name);
-    return cap ? cap.text : full;
-  });
+  const TOKEN_RE = /\$\$\$([A-Za-z_][A-Za-z0-9_]*)|(?<![A-Za-z0-9_$])\$([A-Za-z_][A-Za-z0-9_]*)/g;
+  type Part =
+    | { kind: "lit"; text: string }
+    | { kind: "cap"; raw: string; isMulti: boolean; cap: PiNavAstCapture | undefined };
+  const parts: Part[] = [];
+  let lastIdx = 0;
+  for (const m of template.matchAll(TOKEN_RE)) {
+    const idx = m.index ?? 0;
+    if (idx > lastIdx) {
+      parts.push({ kind: "lit", text: template.slice(lastIdx, idx) });
+    }
+    const isMulti = m[1] !== undefined;
+    const name = (m[1] ?? m[2])!;
+    parts.push({ kind: "cap", raw: m[0], isMulti, cap: lookup(name) });
+    lastIdx = idx + m[0].length;
+  }
+  if (lastIdx < template.length) {
+    parts.push({ kind: "lit", text: template.slice(lastIdx) });
+  }
 
-  // Then substitute single `$IDENT` captures
-  out = out.replace(/(?<![A-Za-z0-9_$])\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, name: string) => {
-    const cap = lookup(name);
-    return cap ? cap.text : full;
-  });
-  return out;
+  // Resolve captures left-to-right, trimming adjacent literal separator commas on empty `$$$` captures
+  // without ever re-scanning substituted capture text.
+  const rendered: string[] = [];
+  let trimNextLeadingComma = false;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]!;
+    if (p.kind === "lit") {
+      let txt = p.text;
+      if (trimNextLeadingComma) {
+        txt = txt.replace(/^\s*,\s*/, "");
+        trimNextLeadingComma = false;
+      }
+      rendered.push(txt);
+      continue;
+    }
+    if (!p.cap) {
+      trimNextLeadingComma = false;
+      rendered.push(p.raw);
+      continue;
+    }
+    if (p.isMulti && !p.cap.text.trim()) {
+      // Prefer trimming a preceding `, ` in the immediately preceding literal segment;
+      // otherwise trim a following `, ` in the next literal segment.
+      const prevIdx = rendered.length - 1;
+      if (prevIdx >= 0 && parts[i - 1]?.kind === "lit" && /,\s*$/.test(rendered[prevIdx]!)) {
+        rendered[prevIdx] = rendered[prevIdx]!.replace(/,\s*$/, "");
+      } else {
+        trimNextLeadingComma = true;
+      }
+      continue;
+    }
+    trimNextLeadingComma = false;
+    rendered.push(p.cap.text);
+  }
+  return rendered.join("");
 }
 
 function applyEnsureImports(source: string, ensureImports: string[]): string {
@@ -403,66 +436,179 @@ function applyEnsureImports(source: string, ensureImports: string[]): string {
   return updated;
 }
 
+export interface MinimalLineHunk {
+  /** 1-based line number in `beforeLines` where the hunk starts (or insertion point). */
+  beforeStart: number;
+  /** Number of lines in `beforeLines` replaced/deleted (0 for pure insertion). */
+  beforeCount: number;
+  /** Replacement/inserted lines (empty for pure deletion). */
+  newLines: string[];
+}
+
 /**
- * Convert UTF-8 byte-span replacements into minimal concrete `REPLACE start..end:` hunks
- * against `beforeNormalized` so unmodified lines (such as same-file residue calls) stay untouched.
+ * Exact Myers shortest-edit-script line diff producing minimal disjoint hunks.
+ * Guarantees unmodified lines (including same-file residue lines between multi-line
+ * shrink+expand rewrites) are never touched or overlapped.
  */
-function buildMinimalSectionText(
+export function computeMinimalLineHunks(beforeLines: readonly string[], afterLines: readonly string[]): MinimalLineHunk[] {
+  let prefix = 0;
+  const minLen = Math.min(beforeLines.length, afterLines.length);
+  while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) {
+    prefix++;
+  }
+  let beforeEnd = beforeLines.length;
+  let afterEnd = afterLines.length;
+  while (beforeEnd > prefix && afterEnd > prefix && beforeLines[beforeEnd - 1] === afterLines[afterEnd - 1]) {
+    beforeEnd--;
+    afterEnd--;
+  }
+
+  const A = beforeLines.slice(prefix, beforeEnd);
+  const B = afterLines.slice(prefix, afterEnd);
+  const N = A.length;
+  const M = B.length;
+  if (N === 0 && M === 0) return [];
+  if (N === 0) return [{ beforeStart: prefix + 1, beforeCount: 0, newLines: [...B] }];
+  if (M === 0) return [{ beforeStart: prefix + 1, beforeCount: N, newLines: [] }];
+
+  const maxD = Math.min(N + M, 4000);
+  const off = maxD + 1;
+  const v = new Int32Array(2 * maxD + 3);
+  const trace: Int32Array[] = [];
+  let foundD = -1;
+
+  outer: for (let d = 0; d <= maxD; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      const goDown = k === -d || (k !== d && v[off + k - 1]! < v[off + k + 1]!);
+      let x = goDown ? v[off + k + 1]! : v[off + k - 1]! + 1;
+      let y = x - k;
+      while (x < N && y < M && A[x] === B[y]) {
+        x++;
+        y++;
+      }
+      v[off + k] = x;
+      if (x >= N && y >= M) {
+        foundD = d;
+        break outer;
+      }
+    }
+  }
+
+  if (foundD < 0) {
+    return [{ beforeStart: prefix + 1, beforeCount: N, newLines: [...B] }];
+  }
+
+  // Backtrack edit script from (N, M) to (0, 0)
+  type Op = { kind: "eq" | "del" | "ins"; bx: number; ay: number };
+  const revOps: Op[] = [];
+  let x = N;
+  let y = M;
+  for (let d = foundD; d >= 1; d--) {
+    const snap = trace[d]!;
+    const getPrev = (kIdx: number) => snap[kIdx + d + 1]!;
+    const k = x - y;
+    const goDown = k === -d || (k !== d && getPrev(k - 1) < getPrev(k + 1));
+    const prevK = goDown ? k + 1 : k - 1;
+    const prevX = getPrev(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+      revOps.push({ kind: "eq", bx: x, ay: y });
+    }
+    if (x === prevX) {
+      y--;
+      revOps.push({ kind: "ins", bx: x, ay: y });
+    } else {
+      x--;
+      revOps.push({ kind: "del", bx: x, ay: y });
+    }
+  }
+  while (x > 0 && y > 0) {
+    x--;
+    y--;
+    revOps.push({ kind: "eq", bx: x, ay: y });
+  }
+  revOps.reverse();
+
+  // Group contiguous non-equal operations into minimal disjoint hunks
+  const hunks: MinimalLineHunk[] = [];
+  let i = 0;
+  while (i < revOps.length) {
+    if (revOps[i]!.kind === "eq") {
+      i++;
+      continue;
+    }
+    let startBefore = -1;
+    let beforeCount = 0;
+    const newLines: string[] = [];
+    while (i < revOps.length && revOps[i]!.kind !== "eq") {
+      const op = revOps[i]!;
+      if (startBefore < 0) startBefore = op.bx;
+      if (op.kind === "del") {
+        beforeCount++;
+      } else {
+        newLines.push(B[op.ay]!);
+      }
+      i++;
+    }
+    hunks.push({
+      beforeStart: prefix + Math.max(0, startBefore) + 1,
+      beforeCount,
+      newLines,
+    });
+  }
+  return hunks;
+}
+
+/**
+ * Convert before/after normalized text into exact minimal concrete patch hunks
+ * (`REPLACE`, `DELETE`, `INSERT AFTER`, `INSERT AT START`) against `beforeNormalized`
+ * so unmodified lines (such as same-file residue calls) stay completely untouched.
+ */
+export function buildMinimalSectionText(
   display: string,
   hash: string,
   beforeNormalized: string,
   afterNormalized: string,
-  changedLineSpans: Array<{ startLine: number; endLine: number }>,
-  fullRewrite: boolean,
 ): string {
   const beforeLines = splitLogicalLines(beforeNormalized).lines;
   const afterLines = splitLogicalLines(afterNormalized).lines;
 
-  if (fullRewrite || changedLineSpans.length === 0) {
+  if (beforeLines.length === 0) {
+    const body = afterLines.map(l => `+${l}`).join("\n");
+    return `[${display}#${hash}]\nINSERT AT START:\n${body}`;
+  }
+
+  const minimalHunks = computeMinimalLineHunks(beforeLines, afterLines);
+  if (minimalHunks.length === 0) {
     const end = Math.max(1, beforeLines.length);
     const body = afterLines.map(l => `+${l}`).join("\n");
     return `[${display}#${hash}]\nREPLACE 1..${end}:\n${body}`;
   }
 
-  // Compute tight non-overlapping line hunks using prefix/suffix or exact before/after per-span alignment
-  // When byte replacements changed total line count, fall back to minimal diff hunks across the whole file.
-  const lineDelta = afterLines.length - beforeLines.length;
-  if (lineDelta === 0) {
-    const merged: Array<{ start: number; end: number }> = [];
-    const sorted = [...changedLineSpans].sort((a, b) => a.startLine - b.startLine);
-    for (const s of sorted) {
-      const prev = merged[merged.length - 1];
-      if (prev && s.startLine <= prev.end + 1) {
-        prev.end = Math.max(prev.end, s.endLine);
+  const out: string[] = [`[${display}#${hash}]`];
+  for (const h of minimalHunks) {
+    if (h.beforeCount === 0 && h.newLines.length > 0) {
+      const body = h.newLines.map(l => `+${l}`).join("\n");
+      if (h.beforeStart <= 1) {
+        out.push(`INSERT AT START:\n${body}`);
       } else {
-        merged.push({ start: s.startLine, end: s.endLine });
+        out.push(`INSERT AFTER ${h.beforeStart - 1}:\n${body}`);
       }
+    } else if (h.beforeCount > 0 && h.newLines.length === 0) {
+      const s = h.beforeStart;
+      const e = s + h.beforeCount - 1;
+      out.push(s === e ? `DELETE ${s}` : `DELETE ${s}..${e}`);
+    } else if (h.beforeCount > 0 && h.newLines.length > 0) {
+      const s = h.beforeStart;
+      const e = s + h.beforeCount - 1;
+      const body = h.newLines.map(l => `+${l}`).join("\n");
+      out.push(s === e ? `REPLACE ${s}:\n${body}` : `REPLACE ${s}..${e}:\n${body}`);
     }
-    const hunks: string[] = [`[${display}#${hash}]`];
-    for (const span of merged) {
-      const s = Math.max(1, span.start);
-      const e = Math.min(beforeLines.length, span.end);
-      const body = afterLines.slice(s - 1, e).map(l => `+${l}`).join("\n");
-      hunks.push(s === e ? `REPLACE ${s}:\n${body}` : `REPLACE ${s}..${e}:\n${body}`);
-    }
-    return hunks.join("\n");
   }
-
-  // Multi-line expansion/contraction: emit one tight range covering firstChanged..lastChanged
-  let firstDiff = 0;
-  while (firstDiff < beforeLines.length && firstDiff < afterLines.length && beforeLines[firstDiff] === afterLines[firstDiff]) {
-    firstDiff++;
-  }
-  let beforeEnd = beforeLines.length - 1;
-  let afterEnd = afterLines.length - 1;
-  while (beforeEnd >= firstDiff && afterEnd >= firstDiff && beforeLines[beforeEnd] === afterLines[afterEnd]) {
-    beforeEnd--;
-    afterEnd--;
-  }
-  const startLine = firstDiff + 1;
-  const endLine = Math.max(startLine, beforeEnd + 1);
-  const body = afterLines.slice(firstDiff, afterEnd + 1).map(l => `+${l}`).join("\n");
-  return `[${display}#${hash}]\nREPLACE ${startLine}..${endLine}:\n${body}`;
+  return out.join("\n");
 }
 
 function buildNumberedExcerpt(lines: string[], targetLine: number, radius = 3): { excerpt: string; start: number; end: number } {
@@ -475,11 +621,62 @@ function buildNumberedExcerpt(lines: string[], targetLine: number, radius = 3): 
   return { excerpt: rows.join("\n"), start, end };
 }
 
-function applyNonOverlappingByteRewrites(
-  normalized: string,
-  rewrites: Array<{ startByte: number; endByte: number; replacement: string }>,
+interface AstByteMatch {
+  startByte: number;
+  endByte: number;
+  startLine: number;
+  endLine: number;
+  replacementTemplate: string;
+  captures: Record<string, PiNavAstCapture>;
+}
+
+function canRecordNestedMatch(
+  existing: ReadonlyArray<{ startByte: number; endByte: number }>,
+  startByte: number,
+  endByte: number,
+): boolean {
+  for (const e of existing) {
+    // Identical span: earlier REWRITE arm wins.
+    if (e.startByte === startByte && e.endByte === endByte) return false;
+    // Disjoint spans: always ok.
+    if (endByte <= e.startByte || startByte >= e.endByte) continue;
+    // Proper nesting (one strictly/weakly contains the other): allowed for bottom-up rewrite!
+    const eContainsNew = e.startByte <= startByte && e.endByte >= endByte;
+    const newContainsE = startByte <= e.startByte && endByte >= e.endByte;
+    if (eContainsNew || newContainsE) continue;
+    // Partial crossing overlap: reject.
+    return false;
+  }
+  return true;
+}
+
+function spliceChildRewritesIntoRange(
+  buf: Buffer,
+  rangeStart: number,
+  rangeEnd: number,
+  children: ReadonlyArray<{ startByte: number; endByte: number; replacement: string }>,
 ): string {
-  const buf = Buffer.from(normalized, "utf8");
+  const sorted = [...children].sort((a, b) => a.startByte - b.startByte);
+  const parts: Buffer[] = [];
+  let cursor = rangeStart;
+  for (const child of sorted) {
+    if (child.startByte < cursor || child.endByte > rangeEnd) continue;
+    if (child.startByte > cursor) {
+      parts.push(buf.subarray(cursor, child.startByte));
+    }
+    parts.push(Buffer.from(child.replacement, "utf8"));
+    cursor = child.endByte;
+  }
+  if (cursor < rangeEnd) {
+    parts.push(buf.subarray(cursor, rangeEnd));
+  }
+  return Buffer.concat(parts).toString("utf8");
+}
+
+function applyNonOverlappingByteRewritesBuffer(
+  buf: Buffer,
+  rewrites: ReadonlyArray<{ startByte: number; endByte: number; replacement: string }>,
+): string {
   const sorted = [...rewrites].sort((a, b) => b.startByte - a.startByte);
   const parts: Buffer[] = [];
   let cursor = buf.length;
@@ -498,6 +695,50 @@ function applyNonOverlappingByteRewrites(
   return Buffer.concat(parts).toString("utf8");
 }
 
+/**
+ * Apply arbitrarily nested AST matches bottom-up (innermost byte spans first),
+ * splicing already-rewritten child spans cleanly into enclosing outer capture ranges.
+ */
+function applyNestedByteRewrites(
+  sourceBuf: Buffer,
+  matches: readonly AstByteMatch[],
+): string {
+  if (matches.length === 0) return sourceBuf.toString("utf8");
+  const ordered = [...matches].sort(
+    (a, b) => (a.endByte - a.startByte) - (b.endByte - b.startByte) || a.startByte - b.startByte,
+  );
+  let applied: Array<{ startByte: number; endByte: number; replacement: string }> = [];
+
+  for (const m of ordered) {
+    const effectiveCaptures: Record<string, PiNavAstCapture> = {};
+    for (const [k, cap] of Object.entries(m.captures)) {
+      if (cap.endByte > cap.startByte) {
+        const insideCap = applied.filter(
+          c => c.startByte >= cap.startByte && c.endByte <= cap.endByte,
+        );
+        if (insideCap.length > 0) {
+          effectiveCaptures[k] = {
+            ...cap,
+            text: spliceChildRewritesIntoRange(sourceBuf, cap.startByte, cap.endByte, insideCap),
+          };
+          continue;
+        }
+      }
+      effectiveCaptures[k] = cap;
+    }
+    const rendered = renderRewriteTemplate(m.replacementTemplate, effectiveCaptures);
+    // Outer rewrite subsumes all child rewrites contained within [m.startByte, m.endByte].
+    applied = applied.filter(c => !(c.startByte >= m.startByte && c.endByte <= m.endByte));
+    applied.push({
+      startByte: m.startByte,
+      endByte: m.endByte,
+      replacement: rendered,
+    });
+  }
+
+  return applyNonOverlappingByteRewritesBuffer(sourceBuf, applied);
+}
+
 async function discoverCallerFilesForSymbol(params: {
   cwd: string;
   targetSpec: string;
@@ -510,8 +751,10 @@ async function discoverCallerFilesForSymbol(params: {
   const byCanon = new Map<string, { canonicalPath: string; absolutePath: string; display: string }>();
   const addPath = (abs: string) => {
     try {
+      if (isSecretWorkspacePath(abs)) return;
       if (!existsSync(abs) || !statSync(abs).isFile()) return;
       const canon = canonicalExistingPath(abs);
+      if (isSecretWorkspacePath(canon)) return;
       if (canon === ownerCanonical) return;
       if (!byCanon.has(canon)) {
         byCanon.set(canon, {
@@ -601,10 +844,16 @@ export async function expandAstRelationalPatch(params: {
         throw new Error(`Line ${sec.headerLine}: [CALLERS OF ${sec.selector}] must specify '<file>::<Symbol>' (e.g. 'src/pricing.ts::applyDiscount').`);
       }
       const ownerAbs = resolve(params.cwd, expandTilde(parsed.filePart));
+      if (isSecretWorkspacePath(parsed.filePart) || isSecretWorkspacePath(ownerAbs)) {
+        throw new Error(`Edit refused: cannot target secret/credential file: ${parsed.filePart}`);
+      }
       if (!existsSync(ownerAbs)) {
         throw new Error(`Line ${sec.headerLine}: [CALLERS OF ${sec.selector}] owner file does not exist: ${parsed.filePart}`);
       }
       const ownerCanon = canonicalExistingPath(ownerAbs);
+      if (isSecretWorkspacePath(ownerCanon)) {
+        throw new Error(`Edit refused: cannot target secret/credential file: ${parsed.filePart}`);
+      }
       const callerFiles = await discoverCallerFilesForSymbol({
         cwd: params.cwd,
         targetSpec: `${ownerCanon}::${parsed.symbol}`,
@@ -619,6 +868,7 @@ export async function expandAstRelationalPatch(params: {
 
       const fileSources = new Map<string, { display: string; canonicalPath: string; normalized: string; lines: string[]; hash: string; digest: string; aliases: string[] }>();
       for (const cf of callerFiles) {
+        if (isSecretWorkspacePath(cf.display) || isSecretWorkspacePath(cf.canonicalPath)) continue;
         try {
           const raw = readFileSync(cf.canonicalPath, "utf8");
           const normalized = normalizeToLF(stripBom(raw).text);
@@ -664,20 +914,19 @@ export async function expandAstRelationalPatch(params: {
           filesByAlias.set(alias, list);
         }
       }
-      const armMatchesByFile = new Map<string, Array<{ startByte: number; endByte: number; startLine: number; endLine: number; replacement: string }>>();
+      const armMatchesByFile = new Map<string, AstByteMatch[]>();
 
       const recordArmHits = (hits: PiNavAstMatch[], replacementTemplate: string) => {
         for (const hit of hits) {
           const existing = armMatchesByFile.get(hit.file) ?? [];
-          const overlaps = existing.some(e => hit.startByte < e.endByte && hit.endByte > e.startByte);
-          if (overlaps) continue;
-          const rendered = renderRewriteTemplate(replacementTemplate, hit.captures ?? {});
+          if (!canRecordNestedMatch(existing, hit.startByte, hit.endByte)) continue;
           existing.push({
             startByte: hit.startByte,
             endByte: hit.endByte,
             startLine: hit.startLine,
             endLine: hit.endLine,
-            replacement: rendered,
+            replacementTemplate,
+            captures: hit.captures ?? {},
           });
           armMatchesByFile.set(hit.file, existing);
         }
@@ -714,19 +963,11 @@ export async function expandAstRelationalPatch(params: {
       const residueFilesSet = new Set<string>();
       for (const site of allSites) {
         const fileRewrites = armMatchesByFile.get(site.path) ?? [];
-        const covered = fileRewrites.some(rw => rw.startByte <= site.startByte && rw.endByte >= site.endByte);
+        const covered = fileRewrites.some(rw => rw.startByte === site.startByte && rw.endByte === site.endByte);
         if (covered) continue;
 
         const fMeta = fileSources.get(site.path);
         if (!fMeta) continue;
-        // Skip CommonJS destructuring import bindings (`const { Sym: alias } = require(...)`)
-        // which Tree-sitter `pair_pattern` can otherwise report as non-call `callback pass` identifiers.
-        if (site.isCallback) {
-          const lineText = fMeta.lines[site.line - 1] ?? "";
-          if (/^\s*(?:const|let|var)\s*\{[^}]*\}\s*=\s*require\s*\(/.test(lineText)) {
-            continue;
-          }
-        }
         residueFilesSet.add(site.path);
         const { excerpt, start, end } = buildNumberedExcerpt(fMeta.lines, site.line, 3);
         // Seed SnapshotStore with exact #HASH & context lines so user can immediately edit residue in RESUME!
@@ -751,7 +992,7 @@ export async function expandAstRelationalPatch(params: {
         if (rewrites.length === 0) continue;
         const fMeta = fileSources.get(disp);
         if (!fMeta) continue;
-        let after = applyNonOverlappingByteRewrites(fMeta.normalized, rewrites);
+        let after = applyNestedByteRewrites(Buffer.from(fMeta.normalized, "utf8"), rewrites);
         after = applyEnsureImports(after, sec.ensureImports);
         if (after === fMeta.normalized) continue;
 
@@ -764,8 +1005,6 @@ export async function expandAstRelationalPatch(params: {
           fMeta.hash,
           fMeta.normalized,
           after,
-          rewrites.map(r => ({ startLine: r.startLine, endLine: r.endLine })),
-          !hasResidueHere && sec.ensureImports.length > 0,
         );
         rewrittenByCanon.set(fMeta.canonicalPath, {
           canonicalPath: fMeta.canonicalPath,
@@ -791,11 +1030,21 @@ export async function expandAstRelationalPatch(params: {
       const selector = sec.selector.trim();
       const hasGlob = /[*?[\]{}!]/.test(selector);
       const absTarget = hasGlob ? undefined : resolve(params.cwd, expandTilde(selector));
+      if (!hasGlob && (isSecretWorkspacePath(selector) || (absTarget && isSecretWorkspacePath(absTarget)))) {
+        throw new Error(`Edit refused: cannot target secret/credential file: ${selector}`);
+      }
+      if (!hasGlob && absTarget && existsSync(absTarget)) {
+        let canonTarget: string | undefined;
+        try { canonTarget = canonicalExistingPath(absTarget); } catch {}
+        if (canonTarget && isSecretWorkspacePath(canonTarget)) {
+          throw new Error(`Edit refused: cannot target secret/credential file: ${selector}`);
+        }
+      }
       const globArg = hasGlob ? selector : undefined;
       const pathsArg = !hasGlob && absTarget ? absTarget : undefined;
 
-      const matchesByCanon = new Map<string, Array<{ startByte: number; endByte: number; startLine: number; endLine: number; replacement: string }>>();
-      const metaByCanon = new Map<string, { display: string; canonicalPath: string; normalized: string; lines: string[]; hash: string; digest: string }>();
+      const matchesByCanon = new Map<string, AstByteMatch[]>();
+      const metaByCanon = new Map<string, { display: string; canonicalPath: string; rawBuf: Buffer; normalized: string; lines: string[]; hash: string; digest: string }>();
 
       for (const arm of sec.rewrites) {
         const res = await astGrepWithPiNav({
@@ -809,20 +1058,30 @@ export async function expandAstRelationalPatch(params: {
         const hits: PiNavAstMatch[] = Array.isArray(res?.matches) ? res.matches : [];
         for (const hit of hits) {
           const absFile = isAbsolute(hit.file) ? hit.file : resolve(projectRoot, hit.file);
+          if (isSecretWorkspacePath(hit.file) || isSecretWorkspacePath(absFile)) {
+            if (!hasGlob) throw new Error(`Edit refused: cannot target secret/credential file: ${hit.file}`);
+            continue;
+          }
           let canonFile: string;
           try {
             canonFile = canonicalExistingPath(absFile);
           } catch {
             continue;
           }
+          if (isSecretWorkspacePath(canonFile)) {
+            if (!hasGlob) throw new Error(`Edit refused: cannot target secret/credential file: ${hit.file}`);
+            continue;
+          }
           if (!metaByCanon.has(canonFile)) {
             try {
-              const raw = readFileSync(canonFile, "utf8");
+              const rawBuf = readFileSync(canonFile);
+              const raw = rawBuf.toString("utf8");
               const normalized = normalizeToLF(stripBom(raw).text);
               const lines = splitLogicalLines(normalized).lines;
               metaByCanon.set(canonFile, {
                 display: displayPath(params.cwd, canonFile),
                 canonicalPath: canonFile,
+                rawBuf,
                 normalized,
                 lines,
                 hash: computeTag(normalized),
@@ -833,15 +1092,14 @@ export async function expandAstRelationalPatch(params: {
             }
           }
           const existing = matchesByCanon.get(canonFile) ?? [];
-          const overlaps = existing.some(e => hit.startByte < e.endByte && hit.endByte > e.startByte);
-          if (overlaps) continue;
-          const rendered = renderRewriteTemplate(arm.replacement, hit.captures ?? {});
+          if (!canRecordNestedMatch(existing, hit.startByte, hit.endByte)) continue;
           existing.push({
             startByte: hit.startByte,
             endByte: hit.endByte,
             startLine: hit.startLine,
             endLine: hit.endLine,
-            replacement: rendered,
+            replacementTemplate: arm.replacement,
+            captures: hit.captures ?? {},
           });
           matchesByCanon.set(canonFile, existing);
         }
@@ -850,7 +1108,10 @@ export async function expandAstRelationalPatch(params: {
       for (const [canonFile, rewrites] of matchesByCanon.entries()) {
         if (rewrites.length === 0) continue;
         const fMeta = metaByCanon.get(canonFile)!;
-        let after = applyNonOverlappingByteRewrites(fMeta.normalized, rewrites);
+        // Slice raw disk UTF-8 Buffer BEFORE stripBom + normalizeToLF so CRLF (`\r\n`) and
+        // UTF-8 BOM files never drift byte offsets relative to pi-nav's workspace scan!
+        const afterRaw = applyNestedByteRewrites(fMeta.rawBuf, rewrites);
+        let after = normalizeToLF(stripBom(afterRaw).text);
         after = applyEnsureImports(after, sec.ensureImports);
         if (after === fMeta.normalized) continue;
 
@@ -860,8 +1121,6 @@ export async function expandAstRelationalPatch(params: {
           fMeta.hash,
           fMeta.normalized,
           after,
-          rewrites.map(r => ({ startLine: r.startLine, endLine: r.endLine })),
-          sec.ensureImports.length > 0,
         );
         rewrittenByCanon.set(fMeta.canonicalPath, {
           canonicalPath: fMeta.canonicalPath,
@@ -886,9 +1145,16 @@ export async function expandAstRelationalPatch(params: {
   if (anyStrictResidue) {
     const parkedFiles: ParkedPatchFile[] = [];
     for (const std of program.standardSections) {
+      const abs = resolve(params.cwd, expandTilde(std.path));
+      if (isSecretWorkspacePath(std.path) || isSecretWorkspacePath(abs)) {
+        throw new Error(`Edit refused: cannot target secret/credential file: ${std.path}`);
+      }
+      let canon = abs;
+      try { canon = canonicalMutationPath(abs); } catch {}
+      if (isSecretWorkspacePath(canon)) {
+        throw new Error(`Edit refused: cannot target secret/credential file: ${std.path}`);
+      }
       try {
-        const abs = resolve(params.cwd, expandTilde(std.path));
-        const canon = canonicalMutationPath(abs);
         const raw = existsSync(abs) ? readFileSync(abs, "utf8") : "";
         const norm = normalizeToLF(stripBom(raw).text);
         parkedFiles.push({

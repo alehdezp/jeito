@@ -55,11 +55,12 @@ export interface ExtractedMember {
 
 export interface ExportedDeclSignature {
   name: string;
-  kind: "function" | "interface" | "type" | "class" | "enum" | "struct";
+  kind: "function" | "interface" | "type" | "class" | "enum" | "struct" | "reexport";
   params?: ExtractedParam[];
   returnTokens?: string;
   members?: Map<string, ExtractedMember>;
   headerTokens: string;
+  isReexport?: boolean;
 }
 
 export type SignatureDeltaKind = "none" | "additive_optional" | "breaking";
@@ -158,6 +159,23 @@ function extractTsExportedSignatures(filePath: string, sourceText: string): Map<
   const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, scriptKindForExt(ts, ext));
 
   for (const stmt of sf.statements) {
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        const modSpec = stmt.moduleSpecifier ? normalizeTriviaTokens(stmt.moduleSpecifier.getText(sf)) : "";
+        for (const spec of stmt.exportClause.elements) {
+          const exportedName = spec.name.text;
+          const origName = spec.propertyName?.text ?? exportedName;
+          const isTypeOnly = Boolean(stmt.isTypeOnly || spec.isTypeOnly);
+          out.set(exportedName, {
+            name: exportedName,
+            kind: isTypeOnly ? "type" : "reexport",
+            isReexport: true,
+            headerTokens: `reexport:${isTypeOnly ? "type:" : ""}${modSpec}:${origName}`,
+          });
+        }
+      }
+      continue;
+    }
     if (!hasExportModifier(ts, stmt)) continue;
 
     if (ts.isFunctionDeclaration(stmt)) {
@@ -386,6 +404,9 @@ export function diffExportedSignatures(
       breakingNotes.push(`removed export ${name}`);
       continue;
     }
+    // Re-exporting a moved declaration (`export { A } from "..."` or `export type { A } from "..."`)
+    // preserves the exported surface name without removing the export.
+    if (aDecl.isReexport || bDecl.isReexport) continue;
     if (bDecl.headerTokens === aDecl.headerTokens) continue;
     if (bDecl.kind !== aDecl.kind) {
       breakingSymbols.push(name);
@@ -547,9 +568,13 @@ export async function computeSignatureCascade(params: {
     isTest: boolean;
   };
   const merged = new Map<string, MergedBreak>();
+  let coveredByBatchCount = 0;
   const addBreak = (entry: MergedBreak) => {
     if (entry.canonicalPath === params.canonicalPath) return;
-    if (params.batchEditedPaths?.has(entry.canonicalPath)) return;
+    if (params.batchEditedPaths?.has(entry.canonicalPath)) {
+      coveredByBatchCount++;
+      return;
+    }
     const key = `${entry.canonicalPath}:${entry.line}`;
     const existing = merged.get(key);
     if (!existing) {
@@ -647,9 +672,12 @@ export async function computeSignatureCascade(params: {
 
   if (merged.size === 0) {
     if (delta.kind === "breaking") {
+      const callerSummary = coveredByBatchCount > 0
+        ? "all callers updated in batch (0 unedited callers remaining)"
+        : "0 external callers found";
       return {
         delta,
-        packetText: `  [Signature: ${delta.breakingNotes.slice(0, 3).join("; ")} · 0 external callers found]`,
+        packetText: `  [Signature: ${delta.breakingNotes.slice(0, 3).join("; ")} · ${callerSummary}]`,
         seededCallers: 0,
         elapsedMs: Number((performance.now() - started).toFixed(2)),
       };

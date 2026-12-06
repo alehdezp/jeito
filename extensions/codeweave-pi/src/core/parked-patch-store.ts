@@ -6,6 +6,8 @@ import { resolve } from "node:path";
 import { canonicalMutationPath, displayPath } from "./path-resolve.ts";
 
 export const MAX_PARKED_DRAFTS_PER_SESSION = 16;
+export const MAX_PARKED_SESSIONS = 32;
+export const MAX_PARKED_BYTES_PER_SESSION = 16 * 1024 * 1024;
 
 export interface ParkedPatchFile {
   canonicalPath: string;
@@ -47,6 +49,21 @@ const ALLOW_PARTIAL_LINE_RE = /^ALLOW\s+PARTIAL\s*$/i;
 interface SessionDraftBucket {
   nextId: number;
   drafts: Map<string, ParkedPatchDraft>;
+  draftBytes: Map<string, number>;
+  totalBytes: number;
+}
+
+function estimateDraftBytes(draft: ParkedPatchDraft): number {
+  let bytes = 0;
+  for (const fp of draft.failedPaths) bytes += Buffer.byteLength(fp, "utf8");
+  for (const f of draft.files) {
+    bytes += Buffer.byteLength(f.canonicalPath, "utf8");
+    bytes += Buffer.byteLength(f.absolutePath, "utf8");
+    bytes += Buffer.byteLength(f.display, "utf8");
+    bytes += Buffer.byteLength(f.afterNormalized, "utf8");
+    bytes += Buffer.byteLength(f.rawSectionText, "utf8");
+  }
+  return bytes;
 }
 
 export class ParkedPatchStore {
@@ -56,10 +73,29 @@ export class ParkedPatchStore {
     const key = sessionId.trim() || "__default__";
     let existing = this.sessions.get(key);
     if (!existing) {
-      existing = { nextId: 1, drafts: new Map() };
+      while (this.sessions.size >= MAX_PARKED_SESSIONS) {
+        const oldestSession = this.sessions.keys().next().value;
+        if (oldestSession === undefined) break;
+        this.sessions.delete(oldestSession);
+      }
+      existing = { nextId: 1, drafts: new Map(), draftBytes: new Map(), totalBytes: 0 };
+      this.sessions.set(key, existing);
+    } else {
+      // Refresh LRU position
+      this.sessions.delete(key);
       this.sessions.set(key, existing);
     }
     return existing;
+  }
+
+  private evictDraft(bucket: SessionDraftBucket, draftId: string): boolean {
+    const removed = bucket.drafts.delete(draftId);
+    const sz = bucket.draftBytes.get(draftId) ?? 0;
+    bucket.draftBytes.delete(draftId);
+    if (removed) {
+      bucket.totalBytes = Math.max(0, bucket.totalBytes - sz);
+    }
+    return removed;
   }
 
   park(input: {
@@ -80,25 +116,60 @@ export class ParkedPatchStore {
       failedPaths: [...input.failedPaths],
       files: input.files.map(f => ({ ...f })),
     };
-    while (bucket.drafts.size >= MAX_PARKED_DRAFTS_PER_SESSION) {
+    let draftSize = estimateDraftBytes(draft);
+    if (draftSize > MAX_PARKED_BYTES_PER_SESSION) {
+      // Drop redundant `afterNormalized` payload first (`mergeResumedPatch` uses `rawSectionText`).
+      for (const f of draft.files) f.afterNormalized = "";
+      draftSize = estimateDraftBytes(draft);
+    }
+    while (
+      bucket.drafts.size >= MAX_PARKED_DRAFTS_PER_SESSION
+      || (bucket.drafts.size > 0 && bucket.totalBytes + draftSize > MAX_PARKED_BYTES_PER_SESSION)
+    ) {
       const oldestKey = bucket.drafts.keys().next().value;
       if (oldestKey === undefined) break;
-      bucket.drafts.delete(oldestKey);
+      this.evictDraft(bucket, oldestKey);
     }
-    bucket.drafts.set(id, draft);
+    if (draftSize <= MAX_PARKED_BYTES_PER_SESSION) {
+      bucket.drafts.set(id, draft);
+      bucket.draftBytes.set(id, draftSize);
+      bucket.totalBytes += draftSize;
+    }
     return draft;
   }
 
   get(sessionId: string, draftId: string): ParkedPatchDraft | undefined {
     const key = sessionId.trim() || "__default__";
     const normId = draftId.trim().toLowerCase();
-    return this.sessions.get(key)?.drafts.get(normId);
+    const bucket = this.sessions.get(key);
+    if (!bucket) return undefined;
+    // Refresh session LRU on read
+    this.sessions.delete(key);
+    this.sessions.set(key, bucket);
+    const found = bucket.drafts.get(normId);
+    if (found) {
+      // Refresh draft LRU on read
+      bucket.drafts.delete(normId);
+      bucket.drafts.set(normId, found);
+    }
+    return found;
   }
 
   delete(sessionId: string, draftId: string): boolean {
     const key = sessionId.trim() || "__default__";
     const normId = draftId.trim().toLowerCase();
-    return this.sessions.get(key)?.drafts.delete(normId) ?? false;
+    const bucket = this.sessions.get(key);
+    if (!bucket) return false;
+    return this.evictDraft(bucket, normId);
+  }
+
+  sessionBytes(sessionId: string): number {
+    const key = sessionId.trim() || "__default__";
+    return this.sessions.get(key)?.totalBytes ?? 0;
+  }
+
+  sessionCount(): number {
+    return this.sessions.size;
   }
 
   list(sessionId: string): ParkedPatchDraft[] {

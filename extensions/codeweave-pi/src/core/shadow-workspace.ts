@@ -882,6 +882,7 @@ export async function commitShadowEdit(params: {
   sessionId?: string;
   signal?: AbortSignal;
   recoverAuthority?: RecoverEditAuthority;
+  checkLsp?: boolean;
 }): Promise<{ ok: true; entry: ShadowEntry; result: ApplyPatchResult } | { ok: false; error: string; drifted?: Array<{ path: string; expectedHash: string; currentHash: string }> }> {
   const entry = shadowStore.get(params.shadowId, params.sessionId);
   if (!entry) {
@@ -953,6 +954,7 @@ export async function commitShadowEdit(params: {
       signal: params.signal,
       sessionId: params.sessionId ?? entry.sessionId,
       recoverAuthority: params.recoverAuthority,
+      ...(params.checkLsp ? { checkLsp: true } : {}),
     });
     if (result.details.status !== "success") {
       return { ok: true, entry, result };

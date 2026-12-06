@@ -3221,6 +3221,81 @@ fn extract_ts_heritage(
     }
 }
 
+fn emit_ts_value_ref_expr(
+    mut expr: tree_sitter::Node,
+    bytes: &[u8],
+    rel_path: &str,
+    enclosing_id: &str,
+    param_types: &HashMap<String, String>,
+    raw_refs: &mut Vec<RawRefRecord>,
+) {
+    // Unwrap transparent wrappers (`(fn)`, `fn as any`, `fn satisfies Fn`, `fn!`)
+    loop {
+        match expr.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "type_assertion" => {
+                if let Some(inner) = expr.named_child(0) {
+                    expr = inner;
+                    continue;
+                }
+                return;
+            }
+            _ => break,
+        }
+    }
+    match expr.kind() {
+        "identifier" | "shorthand_property_identifier" => {
+            let name = text_of(expr, bytes);
+            if !name.is_empty()
+                && !matches!(
+                    name,
+                    "true" | "false" | "null" | "undefined" | "this" | "super" | "NaN" | "Infinity" | "arguments"
+                )
+            {
+                raw_refs.push(RawRefRecord {
+                    source_file: rel_path.to_string(),
+                    source_id: enclosing_id.to_string(),
+                    ref_kind: "value_ref".into(),
+                    target_name: name.to_string(),
+                    target_hint: String::new(),
+                    alias: String::new(),
+                    line: expr.start_position().row as u32 + 1,
+                    col: expr.start_position().column as u32,
+                });
+            }
+        }
+        "member_expression" => {
+            if let (Some(obj), Some(prop)) = (
+                expr.child_by_field_name("object"),
+                expr.child_by_field_name("property"),
+            ) {
+                let obj_text = text_of(obj, bytes);
+                let prop_text = text_of(prop, bytes);
+                if !prop_text.is_empty() && !obj_text.contains('(') {
+                    let hint = param_types
+                        .get(obj_text)
+                        .cloned()
+                        .unwrap_or_else(|| obj_text.to_string());
+                    raw_refs.push(RawRefRecord {
+                        source_file: rel_path.to_string(),
+                        source_id: enclosing_id.to_string(),
+                        ref_kind: "value_ref".into(),
+                        target_name: prop_text.to_string(),
+                        target_hint: hint,
+                        alias: obj_text.to_string(),
+                        line: expr.start_position().row as u32 + 1,
+                        col: expr.start_position().column as u32,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn walk_ts_refs(
     node: tree_sitter::Node,
     bytes: &[u8],
@@ -3529,6 +3604,64 @@ fn walk_ts_refs(
                     });
                 }
                 continue;
+            }
+            "variable_declarator" => {
+                if let Some(val) = cur.child_by_field_name("value") {
+                    emit_ts_value_ref_expr(val, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "assignment_expression" => {
+                if let Some(rhs) = cur.child_by_field_name("right") {
+                    emit_ts_value_ref_expr(rhs, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "pair" => {
+                if let Some(val) = cur.child_by_field_name("value") {
+                    emit_ts_value_ref_expr(val, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "shorthand_property_identifier" => {
+                if cur.parent().is_some_and(|p| p.kind() == "object") {
+                    emit_ts_value_ref_expr(cur, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "array" => {
+                let mut ac = cur.walk();
+                for ch in cur.named_children(&mut ac) {
+                    emit_ts_value_ref_expr(ch, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "return_statement" => {
+                if let Some(expr) = cur.named_child(0) {
+                    emit_ts_value_ref_expr(expr, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "arrow_function" => {
+                if let Some(body) = cur.child_by_field_name("body") {
+                    if body.kind() != "statement_block" {
+                        emit_ts_value_ref_expr(body, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                    }
+                }
+            }
+            "ternary_expression" => {
+                if let Some(c) = cur.child_by_field_name("consequence") {
+                    emit_ts_value_ref_expr(c, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+                if let Some(a) = cur.child_by_field_name("alternative") {
+                    emit_ts_value_ref_expr(a, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                }
+            }
+            "binary_expression" => {
+                if let Some(op) = cur.child_by_field_name("operator") {
+                    if matches!(text_of(op, bytes), "||" | "??" | "&&") {
+                        if let Some(l) = cur.child_by_field_name("left") {
+                            emit_ts_value_ref_expr(l, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                        }
+                        if let Some(r) = cur.child_by_field_name("right") {
+                            emit_ts_value_ref_expr(r, bytes, rel_path, enclosing_id, param_types, raw_refs);
+                        }
+                    }
+                }
             }
             _ => {}
         }

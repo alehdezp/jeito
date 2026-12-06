@@ -1492,3 +1492,36 @@ test("lab-independent-mind fixes: natural pushback regex + --session resume rehy
     assert.equal(fix, undefined, `brownfield bugfix prompt must emit 0 pre-turn banners, got: ${JSON.stringify(fix)}`);
   });
 });
+
+test("B2b: automated customType, completion-claim-gate, and recommender steer entries NEVER increment [Alignment Check] counter", () => {
+  const tr = createAlignmentFrictionTracker();
+  // Direct observeUserTurn ignores automated gate/steer/recommender prompts even if text matches challenge words
+  assert.equal(
+    tr.observeUserTurn("[completion-claim-gate] Unverified completion claim — stop guessing and wrong approach"),
+    undefined,
+  );
+  assert.equal(tr.getStreak(), 0);
+  assert.equal(
+    tr.observeUserTurn("[smart:verify] Why are you still doing busywork?"),
+    undefined,
+  );
+  assert.equal(tr.getStreak(), 0);
+
+  // restoreFromBranchEntries skips customType entries AND automated gate text injected as role:'user'
+  const streak = tr.restoreFromBranchEntries([
+    {
+      type: "message",
+      customType: COMPLETION_CLAIM_GATE_ENTRY_TYPE,
+      message: { role: "user", content: "You're still missing the point — unverified claim" },
+    },
+    {
+      type: "message",
+      message: { role: "user", content: "[completion-claim-gate] Unverified completion claim — stop guessing and wrong approach" },
+    },
+    {
+      type: "message",
+      message: { role: "user", content: "You're still missing the point of what I asked" },
+    },
+  ]);
+  assert.equal(streak, 1, "only the 1 genuine human challenge must count, never automated gate/customType entries");
+});

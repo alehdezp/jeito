@@ -1213,14 +1213,26 @@ const CODEMODE_TEXT_FAIL_RE =
 function isPassingVerificationCodemode(event: ToolResultLike): boolean {
   if (event.toolName !== "codemode") return false;
   if (isToolError(event)) return false;
+  const detailsRec = asRecord(event.details);
+  const structuredRec = asRecord(event.structuredContent);
+  if (detailsRec?.subCallVerifyOk === false || structuredRec?.subCallVerifyOk === false) return false;
+  const hasExplicitSubCallVerifyOk =
+    detailsRec?.subCallVerifyOk === true || structuredRec?.subCallVerifyOk === true;
   const input = asRecord(event.input);
   const code = typeof input?.code === "string" ? input.code : "";
-  if (!code || (!CODEMODE_VERIFY_CODE_RE.test(code) && !CODEMODE_PYTHON_OR_NODE_VERIFY_RE.test(code))) return false;
+  if (!hasExplicitSubCallVerifyOk && (!code || (!CODEMODE_VERIFY_CODE_RE.test(code) && !CODEMODE_PYTHON_OR_NODE_VERIFY_RE.test(code)))) return false;
   const text = extractResultText(event.content);
-  if (CODEMODE_JSON_FAILURE_RE.test(text)) return false;
-  const hasExplicitPass = CODEMODE_EXPLICIT_PASS_RE.test(text);
-  if (!hasExplicitPass && CODEMODE_TEXT_FAIL_RE.test(text)) return false;
-  for (const container of [asRecord(event.structuredContent), asRecord(event.details)]) {
+  if (!hasExplicitSubCallVerifyOk) {
+    // `probe.test({ baseDiff: true })` legitimately includes `head: { passed: false, exitCode: 1 }`
+    // when proving `HEAD_FAIL -> WORKTREE_PASS`; do not mistake the HEAD baseline failure for a worktree failure.
+    const isBaseDiffWorktreePass =
+      /HEAD_FAIL\s*(?:->|→)\s*WORKTREE_PASS/.test(text)
+      || (/["']worktreePassed["']\s*:\s*true\b/.test(text) && /["']basePassed["']\s*:\s*false\b/.test(text));
+    if (!isBaseDiffWorktreePass && CODEMODE_JSON_FAILURE_RE.test(text)) return false;
+    const hasExplicitPass = isBaseDiffWorktreePass || CODEMODE_EXPLICIT_PASS_RE.test(text);
+    if (!hasExplicitPass && CODEMODE_TEXT_FAIL_RE.test(text)) return false;
+  }
+  for (const container of [structuredRec, detailsRec]) {
     if (!container) continue;
     if (
       container.ok === false
@@ -2335,6 +2347,9 @@ export function createCompletionClaimGate() {
             return { seq, retracted: retractedNow };
           }
           lastVerifiedSeq = seq;
+          const subCallVerifyOk =
+            asRecord(event.details)?.subCallVerifyOk === true
+            || asRecord(event.structuredContent)?.subCallVerifyOk === true;
           if (isEgo || PLAYWRIGHT_CMD_RE.test(code)) {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
           } else if (
@@ -2358,6 +2373,8 @@ export function createCompletionClaimGate() {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
           } else if (LIVE_E2E_TEST_CMD_RE.test(code)) {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
+          } else if (subCallVerifyOk) {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L2_IN_REPO_TEST");
           } else {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L2_PROXY_OR_MOCK");
           }

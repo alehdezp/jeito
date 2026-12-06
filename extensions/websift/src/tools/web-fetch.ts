@@ -242,6 +242,7 @@ function entrySmartOpts(entry: CacheEntry, status: string): Parameters<typeof sm
     ...(m.sourceUrl !== m.canonicalUrl ? { requestedUrl: redactUrl(m.canonicalUrl) } : {}),
     path: entry.path,
     ...(entry.htmlPath ? { htmlPath: entry.htmlPath } : {}),
+    ...(entry.domCue ? { domCue: entry.domCue } : {}),
     status,
     tokens: m.estimatedTokens,
     body: entry.body,

@@ -54,6 +54,10 @@ const HISTORICAL_ROLES = new Set([
 const SUPERSEDED_TEXT_RE = /\b(?:superseded(?:\s+by)?|deprecated|historical\s+only|retired|obsolete|status:\s*(?:superseded|deprecated|historical|archived))\b/i;
 const POSITIVE_RULE_RE = /\b(?:must(?:\s+always)?|always|required|shall|mandatory|enabled\s+by\s+default|allow(?:ed|s)?|use\s+by\s+default)\b/i;
 const NEGATIVE_RULE_RE = /\b(?:must\s+not|never|forbidden|prohibited|shall\s+not|disallowed|disabled\s+by\s+default|do\s+not|cannot|refuse(?:d|s)?)\b/i;
+const PRESCRIPTIVE_REJECT_RE = /\b(?:must\s+(?:not|reject|be\s+rejected|fail|refuse)|never(?:\s+(?:coerce|allow|fallback|fall\s+back|accept|convert|permit))?|forbidden|prohibited|shall\s+not|disallow(?:ed|s)?|disabled\s+by\s+default|do\s+not\s+(?!break\b|fail\b|crash\b|drop\b|lose\b|drift\b|regress\b|leak\b|corrupt\b|stall\b|hang\b|block\b|throw\b|error\b)|cannot|refuse(?:d|s)?|reject(?:ed|s)?)\b/i;
+const PRESCRIPTIVE_ALLOW_RE = /\b(?:coerce(?:d|s|ing)?|fallback|fall\s+back|allow(?:ed|s)?|accept(?:ed|s)?|permit(?:ted|s)?|auto[- ]?convert(?:ed|s)?|silently\s+(?:convert|coerce|map)|treat\s+as|enabled\s+by\s+default|use\s+by\s+default|must(?:\s+always)?|always|required|shall|mandatory)\b/i;
+const STRONG_COERCE_OR_ALLOW_RE = /\b(?:coerce(?:d|s|ing)?|fallback|fall\s+back|allow(?:ed|s)?|accept(?:ed|s)?|permit(?:ted|s)?|auto[- ]?convert(?:ed|s)?|silently\s+(?:convert|coerce|map)|treat\s+as)\b/i;
+const STRONG_REJECT_OR_FORBID_RE = /\b(?:must\s+(?:not|reject|be\s+rejected|refuse)|never(?:\s+(?:coerce|allow|fallback|accept|convert))?|forbidden|prohibited|disallow(?:ed|s)?|reject(?:ed|s)?|refuse(?:d|s)?)\b/i;
 const NUMERIC_RULE_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{1,40})\s*(?:=|:|is|are|cap(?:ped)?\s+at|limit(?:ed)?\s+to|default(?:s)?\s+to|set\s+to|max(?:imum)?|min(?:imum)?)\s*`?(\$?\d[\d_,]*(?:\.\d+)?(?:\s*(?:ms|s|sec|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|k|tokens?|bytes?|%|percent|usd|credits?|x))?)`?/gi;
 const UNIT_NUMBER_RE = /(?:\$(\d[\d_,]*(?:\.\d+)?)\b|\b(\d[\d_,]*(?:\.\d+)?)\s*(%|(?:ms|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|tokens?|bytes?|percent|usd|credits?|retries?|attempts?|hops?)\b))/gi;
 
@@ -162,6 +166,7 @@ function pickBestClaimText(fullText: string, query: string): string {
       if (lower.includes(t)) score += 2;
     }
     if (POSITIVE_RULE_RE.test(line) || NEGATIVE_RULE_RE.test(line)) score += 3;
+    if (STRONG_COERCE_OR_ALLOW_RE.test(line) || STRONG_REJECT_OR_FORBID_RE.test(line)) score += 3;
     if (NUMERIC_RULE_RE.test(line)) score += 3;
     NUMERIC_RULE_RE.lastIndex = 0;
     if (score > bestScore) {
@@ -174,6 +179,65 @@ function pickBestClaimText(fullText: string, query: string): string {
 
 function normalizeUnitVal(raw: string): string {
   return raw.replace(/[_\s,]+/g, "").toLowerCase();
+}
+
+const CODE_OR_QUOTED_TOKEN_RE = /`([^`\r\n]{1,48})`|'([^'\r\n]{1,32})'|"([^"\r\n]{1,32})"/g;
+const IGNORED_CODE_TOKENS = new Set(["the", "and", "for", "with", "from", "into", "this", "that", "see", "note"]);
+
+function extractCodeAndQuotedTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  CODE_OR_QUOTED_TOKEN_RE.lastIndex = 0;
+  for (const m of text.matchAll(CODE_OR_QUOTED_TOKEN_RE)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!raw) continue;
+    const stripped = raw.replace(/^['"`]+|['"`]+$/g, "").trim().toLowerCase();
+    if (stripped.length >= 2 && stripped.length <= 40 && !IGNORED_CODE_TOKENS.has(stripped) && /[a-z0-9]/i.test(stripped)) {
+      tokens.add(stripped);
+    }
+    // Also extract nested inner quoted literals inside backticks like `` `'NO'` `` or `` `country: false` ``
+    for (const inner of raw.matchAll(/['"]([A-Za-z0-9_.-]{2,32})['"]|\b(true|false|null|undefined|nan)\b/gi)) {
+      const tok = (inner[1] ?? inner[2] ?? "").toLowerCase();
+      if (tok.length >= 2 && !IGNORED_CODE_TOKENS.has(tok)) tokens.add(tok);
+    }
+  }
+  return tokens;
+}
+
+interface DirectiveSentence {
+  text: string;
+  polarity: "pos" | "neg";
+  strongAllow: boolean;
+  strongReject: boolean;
+  codeTokens: Set<string>;
+  terms: Set<string>;
+}
+
+function extractDirectiveSentences(fullText: string): DirectiveSentence[] {
+  const body = fullText.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+  const lines = body
+    .split(/\r?\n/)
+    .map(l => l.replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim())
+    .filter(l =>
+      l.length >= 10
+      && !l.startsWith("```")
+      && !l.startsWith("---")
+      && !/^(?:tags|title|description|status|created|updated|owns|related|audience|supersedes|superseded_by|author|date)\s*:/i.test(l),
+    );
+  const out: DirectiveSentence[] = [];
+  for (const line of lines) {
+    const isNeg = PRESCRIPTIVE_REJECT_RE.test(line);
+    const isPos = !isNeg && PRESCRIPTIVE_ALLOW_RE.test(line);
+    if (!isNeg && !isPos) continue;
+    out.push({
+      text: line.slice(0, 260),
+      polarity: isNeg ? "neg" : "pos",
+      strongAllow: !isNeg && STRONG_COERCE_OR_ALLOW_RE.test(line),
+      strongReject: isNeg && STRONG_REJECT_OR_FORBID_RE.test(line),
+      codeTokens: extractCodeAndQuotedTokens(line),
+      terms: new Set(queryTerms(line)),
+    });
+  }
+  return out;
 }
 
 export function buildDocsClaimsLedger(
@@ -312,29 +376,49 @@ export function buildDocsClaimsLedger(
         }
       }
 
-      // 2. Explicit modal rule polarity conflict on shared topic (`must` vs `must not` / `never`)
-      const aNeg = NEGATIVE_RULE_RE.test(a.claim);
-      const aPos = !aNeg && POSITIVE_RULE_RE.test(a.claim);
-      const bNeg = NEGATIVE_RULE_RE.test(b.claim);
-      const bPos = !bNeg && POSITIVE_RULE_RE.test(b.claim);
-      if ((aPos && bNeg) || (aNeg && bPos)) {
-        const GENERIC_RULE_WORDS = new Set(["must", "never", "always", "required", "work", "file", "files", "tool", "tools", "code", "path", "paths", "test", "tests", "mode", "default", "check", "checks", "only", "when", "that", "this", "with", "from", "into", "should", "will"]);
-        const termsA = new Set(queryTerms(a.claim));
-        const termsB = new Set(queryTerms(b.claim));
-        const shared = [...termsA].filter(t => termsB.has(t) && !GENERIC_RULE_WORDS.has(t) && (qTerms.has(t) || t.length >= 5));
-        if (shared.length >= 2) {
-          const key = shared.slice(0, 3).join("+");
-          const dedupeKey = [a.readSelector, b.readSelector, "rule"].sort().join("\0");
-          if (!seenConflictKeys.has(dedupeKey)) {
-            seenConflictKeys.add(dedupeKey);
-            conflicts.push({
-              kind: "rule_conflict",
-              key,
-              reason: `Opposing normative directives on '${key}'`,
-              claimA: { path: a.path, readSelector: a.readSelector, lines: a.lines, claim: a.claim },
-              claimB: { path: b.path, readSelector: b.readSelector, lines: b.lines, claim: b.claim },
-            });
+      // 2. Direct prescriptive polarity conflict across active docs:
+      //    (`must reject / never coerce / forbidden / must not` vs `coerce / allow / fallback / must`)
+      //    on shared code/quoted tokens (e.g. `false`, `'NO'`) or shared domain terms.
+      const GENERIC_RULE_WORDS = new Set(["must", "never", "always", "required", "work", "file", "files", "tool", "tools", "code", "path", "paths", "test", "tests", "mode", "default", "check", "checks", "only", "when", "that", "this", "with", "from", "into", "should", "will", "back", "value", "values"]);
+      const directivesA = extractDirectiveSentences(textA);
+      const directivesB = extractDirectiveSentences(textB);
+      let matchedRuleConflict: { key: string; claimAText: string; claimBText: string } | undefined;
+      for (const sA of directivesA) {
+        if (matchedRuleConflict) break;
+        for (const sB of directivesB) {
+          if (sA.polarity === sB.polarity) continue;
+          const sharedTokens = [...sA.codeTokens].filter(t => sB.codeTokens.has(t));
+          const sharedDomain = [...sA.terms].filter(
+            t => sB.terms.has(t) && !GENERIC_RULE_WORDS.has(t) && (qTerms.has(t) || t.length >= 5),
+          );
+          const hasStrongPair =
+            (sA.strongAllow && sB.strongReject) || (sB.strongAllow && sA.strongReject);
+          const isTokenConflict =
+            sharedTokens.length >= 2
+            || (sharedTokens.length >= 1 && (sharedDomain.length >= 1 || hasStrongPair));
+          const isDomainConflict = sharedDomain.length >= 2;
+          if (isTokenConflict || isDomainConflict) {
+            const keyParts = [...new Set([...sharedTokens, ...sharedDomain])].slice(0, 3);
+            matchedRuleConflict = {
+              key: keyParts.join("+"),
+              claimAText: sA.text,
+              claimBText: sB.text,
+            };
+            break;
           }
+        }
+      }
+      if (matchedRuleConflict) {
+        const dedupeKey = [a.readSelector, b.readSelector, "rule"].sort().join("\0");
+        if (!seenConflictKeys.has(dedupeKey)) {
+          seenConflictKeys.add(dedupeKey);
+          conflicts.push({
+            kind: "rule_conflict",
+            key: matchedRuleConflict.key,
+            reason: `Opposing normative directives on '${matchedRuleConflict.key}'`,
+            claimA: { path: a.path, readSelector: a.readSelector, lines: a.lines, claim: matchedRuleConflict.claimAText },
+            claimB: { path: b.path, readSelector: b.readSelector, lines: b.lines, claim: matchedRuleConflict.claimBText },
+          });
         }
       }
     }

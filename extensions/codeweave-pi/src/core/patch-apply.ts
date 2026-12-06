@@ -326,6 +326,7 @@ export async function applyPatch(params: {
   patch: string;
   signal?: AbortSignal;
   sessionId?: string;
+  checkLsp?: boolean;
   syntaxResolver?: SyntaxDiagnosticsResolver;
   lspValidator?: LspValidator;
   isLspWarm?: (cwd: string, filePath: string) => boolean;
@@ -391,6 +392,13 @@ export async function applyPatch(params: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Edit rejected: syntax_error; no files were written.\n${message}`);
+  }
+  if (params.checkLsp) {
+    for (const section of parsed.sections) {
+      if (section.fileOperation?.kind !== "delete_file") {
+        section.checkLsp = true;
+      }
+    }
   }
 
   let prepared: PreparedSection[] = [];

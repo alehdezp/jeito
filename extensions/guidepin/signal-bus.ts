@@ -963,6 +963,16 @@ export class SignalRingBuffer {
           this.lastVerifyOrGraphTurn = this.turn;
         }
       }
+      if (!failed && det?.subCallVerifyOk === true) {
+        this.lastVerifyOrGraphTurn = this.turn;
+        this.editsInGuessLoopByFile.clear();
+        this.failingTestsInGuessLoop = 0;
+        this.lastFailingTestCmd = "";
+        this.runtimeObsInGuessLoop = 0;
+        if (this.highRiskFiles.size > 0) {
+          this.highRiskTestsRanAfterEdit = true;
+        }
+      }
       if (/\b(?:verify|probe|lsp_validate)\b/i.test(code) && !failed) {
         this.lastVerifyOrGraphTurn = this.turn;
       }

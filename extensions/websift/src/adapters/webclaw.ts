@@ -168,6 +168,7 @@ async function directBytes(
 ): Promise<{ bytes: Uint8Array; contentType: string; effectiveUrl: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ctx.timeoutMs);
+  timer.unref?.();
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
   try {
     const { response, effectiveUrl } = await fetchWithDestinationPolicy(url, {
@@ -181,8 +182,42 @@ async function directBytes(
       const errorBody = await response.text().catch(() => "");
       throw classifyHttpFailure(response.status, response.headers.get("retry-after"), errorBody);
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > (options.responseBytes ?? DEFAULT_RESPONSE_BYTES)) throw new ProviderError("unavailable", "Content exceeds the responseBytes cap");
+    const maxBytes = options.responseBytes ?? DEFAULT_RESPONSE_BYTES;
+    const declaredLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      throw new ProviderError("unavailable", "Content exceeds the responseBytes cap");
+    }
+    let bytes: Uint8Array;
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try { await reader.cancel(); } catch { /* ignore */ }
+            throw new ProviderError("unavailable", "Content exceeds the responseBytes cap");
+          }
+          chunks.push(value);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+      bytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > maxBytes) throw new ProviderError("unavailable", "Content exceeds the responseBytes cap");
+    }
     return { bytes, contentType: response.headers.get("content-type")?.toLowerCase() ?? "", effectiveUrl };
   } catch (error) {
     throw mapFetchFailure(error, ctx.signal);

@@ -321,6 +321,7 @@ test("webclaw public lane captures rawHtml in parallel when fetchImpl is present
     assert.equal(okRes.isError, undefined);
     const okHtml = okRes.structuredContent.pages[0].htmlCachePath;
     assert.ok(okHtml && existsSync(okHtml));
+    assert.match(okRes.content[0].text, /DOM:\s+5 table\(s\),\s+3 JSON-LD block\(s\)\s*->\s*wf\.tables\(\)\s*\/\s*wf\.jsonLd\(\)/);
     assert.equal(createHtmlQueryHandle(readFileSync(okHtml, "utf8"))("#pricing-matrix").table()[0].headers[1], "Pricing / Monthly");
 
     const blockedRes = await webFetch.execute("pub-403", { urls: "https://example.com/forbidden" }, undefined, undefined, { cwd });
@@ -335,5 +336,59 @@ test("webclaw public lane captures rawHtml in parallel when fetchImpl is present
     __setWebclawVersionForTest(undefined);
     __setWebclawSpawnForTest(undefined);
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("P1-11b: webclaw directBytes enforces Content-Length precheck and streaming getReader() byte cap BEFORE buffering", async () => {
+  __setDestinationLookupForTest(async () => [{ address: "93.184.216.34", family: 4 }]);
+  try {
+    // 1. Content-Length precheck cancels stream before reading body
+    let precheckCancelled = false;
+    const adapterPrecheck = createWebclawAdapter({
+      responseBytes: 1024,
+      fetchImpl: async () => {
+        const body = new ReadableStream({
+          pull() {},
+          cancel() { precheckCancelled = true; },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json", "content-length": "5000" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => adapterPrecheck.fetch({ urls: ["https://example.com/huge.json"] }, { timeoutMs: 2_000 }),
+      /responseBytes cap/i,
+    );
+    assert.equal(precheckCancelled, true, "oversized Content-Length must cancel body stream before buffering");
+
+    // 2. Chunked stream without Content-Length aborts as soon as streamed bytes exceed responseBytes
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const adapterStream = createWebclawAdapter({
+      responseBytes: 1024,
+      fetchImpl: async () => {
+        const body = new ReadableStream({
+          pull(controller) {
+            chunksPulled += 1;
+            controller.enqueue(new Uint8Array(600).fill(65));
+          },
+          cancel() { streamCancelled = true; },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => adapterStream.fetch({ urls: ["https://example.com/chunked-huge.json"] }, { timeoutMs: 2_000 }),
+      /responseBytes cap/i,
+    );
+    assert.equal(streamCancelled, true, "chunked stream exceeding responseBytes must cancel reader immediately");
+    assert.ok(chunksPulled <= 3, `must stop pulling chunks immediately past cap (pulled ${chunksPulled})`);
+  } finally {
+    __setDestinationLookupForTest(undefined);
   }
 });

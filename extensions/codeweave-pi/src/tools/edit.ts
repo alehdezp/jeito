@@ -400,7 +400,19 @@ export function boundVerifyOutput(output: string, ok: boolean): string {
 }
 
 function normalizeEditWithExtras(raw: unknown): unknown {
-  const normalized = normalizeEditArgs(raw);
+  // Strip edit-local `lsp` before `normalizeEditArgs` (keeps `shared/intent-normalizer.ts` untouched)
+  // and re-attach cleanly onto the normalized object.
+  let localLsp: unknown = undefined;
+  let hasLocalLsp = false;
+  let inputForNormalizer = raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && "lsp" in raw) {
+    hasLocalLsp = true;
+    localLsp = (raw as Record<string, unknown>).lsp;
+    const copy = { ...(raw as Record<string, unknown>) };
+    delete copy.lsp;
+    inputForNormalizer = copy;
+  }
+  const normalized = normalizeEditArgs(inputForNormalizer);
   if (
     raw && typeof raw === "object" && !Array.isArray(raw)
     && normalized && typeof normalized === "object" && !Array.isArray(normalized)
@@ -412,6 +424,9 @@ function normalizeEditWithExtras(raw: unknown): unknown {
         dst[key] = src[key];
       }
     }
+    if (hasLocalLsp && localLsp !== undefined) {
+      dst.lsp = localLsp;
+    }
     return dst;
   }
   return normalized;
@@ -422,6 +437,7 @@ export const editParams = S.object({
   verify: S.string("Optional shell check (<=90s) run in cwd ONLY when all file edits succeed — or pass verify:'auto' to automatically run reverse-graph affected tests for the edited symbols."),
   // Note: on [cm-N#HASH] / [sh-N#HASH] scratch cell edits, verify:'run' or verify:'auto' immediately executes the updated cell.
   cwd: S.string("Optional working directory (absolute or relative to session cwd) for resolving relative [PATH#HASH] paths and running verify."),
+  lsp: S.boolean("Optional: when true, run LSP type validation on all landed non-deleted files after edits land (equivalent to appending CHECK LSP)."),
 }, []);
 
 export function registerEditTool(
@@ -447,7 +463,7 @@ export function registerEditTool(
       let effectiveCwd = ctx.cwd;
       try {
         params = normalizeEditWithExtras(rawParams);
-        rejectObsoleteNavigationParams("edit", params, ["input", "verify", "cwd", "shadow", "commitShadow"]);
+        rejectObsoleteNavigationParams("edit", params, ["input", "verify", "cwd", "shadow", "commitShadow", "lsp"]);
         const hasInput = typeof params?.input === "string" && params.input.trim().length > 0;
         const hasCommitShadow = typeof params?.commitShadow === "string" && params.commitShadow.trim().length > 0;
         if (hasInput && hasCommitShadow) {
@@ -463,6 +479,7 @@ export function registerEditTool(
           throw new ToolCallValidationError("Cannot combine shadow:true with commitShadow.", { received: params });
         }
         if (params.verify !== undefined && typeof params.verify !== "string") throw new ToolCallValidationError("edit verify must be a shell command string (or 'auto').", { received: params.verify });
+        if (params.lsp !== undefined && typeof params.lsp !== "boolean") throw new ToolCallValidationError("edit lsp must be a boolean.", { received: params.lsp });
         if (params.cwd !== undefined) {
           if (typeof params.cwd !== "string" || !params.cwd.trim()) {
             throw new ToolCallValidationError("edit cwd must be a non-empty directory path string.", { received: params.cwd });
@@ -633,6 +650,7 @@ export function registerEditTool(
           sessionId,
           signal,
           recoverAuthority,
+          ...(params.lsp === true ? { checkLsp: true } : {}),
         });
         if (!committed.ok) {
           return {
@@ -649,6 +667,7 @@ export function registerEditTool(
           result = await applyPatch({
             cwd: effectiveCwd, patch: params.input, signal, sessionId,
             recoverAuthority,
+            ...(params.lsp === true ? { checkLsp: true } : {}),
           });
         } catch (error) {
           if (signal?.aborted && error instanceof Error && error.name === "AbortError") throw error;

@@ -2084,3 +2084,60 @@ test("sith fix: passing codemode python3/node CLI & unittest/pytest executions a
     assert.equal(gate.snapshot().lastVerifiedSeq, 0, `failing output must NOT advance lastVerifiedSeq: ${badOut}`);
   }
 });
+
+test("B2b: codemode details.subCallVerifyOk === true and probe.test({ baseDiff: true }) HEAD_FAIL -> WORKTREE_PASS advance lastVerifiedSeq cleanly", () => {
+  // 1. Explicit details.subCallVerifyOk === true advances lastVerifiedSeq even with concise code/output
+  const gate1 = createCompletionClaimGate();
+  gate1.observeToolResult({
+    toolName: "edit",
+    input: { input: "[tests/settlement.test.ts#AABBCCDD]\nREPLACE 1:\n+ok" },
+    content: [{ type: "text", text: "[tests/settlement.test.ts#AABBCCDD] → [tests/settlement.test.ts#11223344]" }],
+  });
+  gate1.observeToolResult({
+    toolName: "codemode",
+    input: { code: "return await runChecks();" },
+    content: [{ type: "text", text: '{"done":true}' }],
+    details: { subCallVerifyOk: true },
+    isError: false,
+  });
+  const ev1 = gate1.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", stopReason: "stop", content: "All tests pass and the fix is complete." },
+  });
+  assert.equal(ev1.shouldNudge, false, "subCallVerifyOk === true must advance lastVerifiedSeq");
+  assert.ok(gate1.snapshot().lastVerifiedSeq >= gate1.snapshot().lastMutationSeq);
+
+  // 2. probe.test({ baseDiff: true }) returning HEAD_FAIL -> WORKTREE_PASS (with head.passed:false, exitCode:1) advances lastVerifiedSeq
+  const gate2 = createCompletionClaimGate();
+  gate2.observeToolResult({
+    toolName: "edit",
+    input: { input: "[tests/settlement.test.ts#AABBCCDD]\nREPLACE 1:\n+ok" },
+    content: [{ type: "text", text: "[tests/settlement.test.ts#AABBCCDD] → [tests/settlement.test.ts#11223344]" }],
+  });
+  gate2.observeToolResult({
+    toolName: "codemode",
+    input: { code: 'const p = await probe.test({ path: "tests/settlement.test.ts", baseDiff: true }); const r = await sh("npm test"); return { p, r };' },
+    content: [{ type: "text", text: '{"p":{"ok":true,"transition":"HEAD_FAIL -> WORKTREE_PASS","basePassed":false,"worktreePassed":true,"head":{"passed":false,"exitCode":1},"worktree":{"passed":true,"exitCode":0}},"r":{"exitCode":0}}' }],
+    isError: false,
+  });
+  const ev2 = gate2.evaluateAssistantTurn({
+    assistantMessage: { role: "assistant", stopReason: "stop", content: "Verified with baseDiff and npm test — fix is complete." },
+  });
+  assert.equal(ev2.shouldNudge, false, "baseDiff HEAD_FAIL -> WORKTREE_PASS must NOT be mistaken for a worktree failure");
+  assert.ok(gate2.snapshot().lastVerifiedSeq >= gate2.snapshot().lastMutationSeq);
+
+  // 3. Explicit subCallVerifyOk === false blocks lastVerifiedSeq
+  const gate3 = createCompletionClaimGate();
+  gate3.observeToolResult({
+    toolName: "edit",
+    input: { input: "[src/a.ts#AABBCCDD]\nREPLACE 1:\n+ok" },
+    content: [{ type: "text", text: "[src/a.ts#AABBCCDD] → [src/a.ts#11223344]" }],
+  });
+  gate3.observeToolResult({
+    toolName: "codemode",
+    input: { code: 'return await sh("npm test");' },
+    content: [{ type: "text", text: '{"ok":true}' }],
+    details: { subCallVerifyOk: false },
+    isError: false,
+  });
+  assert.equal(gate3.snapshot().lastVerifiedSeq, 0);
+});

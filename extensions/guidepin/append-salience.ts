@@ -121,8 +121,39 @@ export function isAlignmentChallengePrompt(prompt: string): boolean {
   return ALIGNMENT_CHALLENGE_PROMPT_RE.test(text);
 }
 
+function isAutomatedAlignmentEntry(entry: any): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const customType = entry.customType ?? entry.message?.customType;
+  if (typeof customType === "string" && customType.trim().length > 0) return true;
+  if (entry.type === "custom_message" || entry.type === "custom") return true;
+  if (entry.role === "custom" || entry.message?.role === "custom") return true;
+  return false;
+}
+
+function isAutomatedAlignmentNoiseText(text: string): boolean {
+  const trimmed = text.trimStart();
+  if (!trimmed) return true;
+  return (
+    /^\/steer\b/i.test(trimmed)
+    || /^steer:/i.test(trimmed)
+    || /^Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)\b/.test(trimmed)
+    || /^Continue from where you left off\.\s+The previous attempt was cut off by a stalled provider stream\b/.test(trimmed)
+    || text.includes("<subagent_report ")
+    || trimmed.startsWith("[completion-claim-gate]")
+    || trimmed.startsWith("[lab-unpromoted]")
+    || trimmed.startsWith("[patch-uncommitted]")
+    || trimmed.startsWith("[smart:")
+    || trimmed.startsWith("[HARNESS-NOTE, NOT USER PROMPT]")
+    || trimmed.startsWith(STRATEGIC_IGNITION_MARKER)
+    || trimmed.startsWith(ALIGNMENT_CHECK_MARKER)
+    || trimmed.startsWith("[2-Strike Invert]")
+    || trimmed.startsWith("[Duplicate Spin]")
+  );
+}
+
 function extractUserEntryTextForAlignment(entry: any): string | undefined {
   if (!entry || typeof entry !== "object") return undefined;
+  if (isAutomatedAlignmentEntry(entry)) return undefined;
   const isMsgUser = entry.type === "message" && entry.message?.role === "user";
   const isRawUser = !entry.type && entry.role === "user";
   if (!isMsgUser && !isRawUser) return undefined;
@@ -145,6 +176,7 @@ export function createAlignmentFrictionTracker(): AlignmentFrictionTracker {
   let consecutiveChallenges = 0;
   return {
     observeUserTurn(prompt: string): AlignmentFrictionMatch | undefined {
+      if (isAutomatedAlignmentNoiseText(prompt)) return undefined;
       if (isAlignmentChallengePrompt(prompt)) {
         consecutiveChallenges += 1;
         if (consecutiveChallenges >= 2) {
@@ -165,7 +197,7 @@ export function createAlignmentFrictionTracker(): AlignmentFrictionTracker {
       for (let i = start; i < entries.length; i += 1) {
         const text = extractUserEntryTextForAlignment(entries[i]);
         if (!text || !text.trim()) continue;
-        if (isIgnoredUserText?.(text)) continue;
+        if (isAutomatedAlignmentNoiseText(text) || isIgnoredUserText?.(text)) continue;
         if (isAlignmentChallengePrompt(text)) {
           consecutiveChallenges += 1;
         } else {

@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse, stringify } from "yaml";
 import { isJsonContentType, isYamlContentType } from "./fetch-handlers/structured.ts";
+import { createHtmlQueryHandle } from "./html-dom.ts";
 import { nativeMarkdownOutline } from "./pi-nav-outline.ts";
 
 export const TOKEN_CHARS = 4; // deterministic ceil(chars/4) token estimate
@@ -180,7 +181,20 @@ export interface CacheMeta {
   htmlHash?: string;
 }
 
-export interface CacheEntry { path: string; htmlPath?: string; meta: CacheMeta; body: string; bodyStartLine: number; mtimeMs?: number }
+export interface CacheEntry { path: string; htmlPath?: string; domCue?: string; meta: CacheMeta; body: string; bodyStartLine: number; mtimeMs?: number }
+
+function formatHtmlDomCue(html: string): string | undefined {
+  if (!html || !/<table\b|application\/ld\+json/i.test(html)) return undefined;
+  try {
+    const $ = createHtmlQueryHandle(html);
+    const tables = $("table").length;
+    const jsonLd = $.jsonLd().length;
+    if (tables === 0 && jsonLd === 0) return undefined;
+    return `DOM: ${tables} table(s), ${jsonLd} JSON-LD block(s) -> wf.tables() / wf.jsonLd()`;
+  } catch {
+    return undefined;
+  }
+}
 
 export function staleCacheNotice(entry: CacheEntry, nowMs = Date.now()): string | undefined {
   const mtimeMs = entry.mtimeMs;
@@ -366,6 +380,7 @@ export function readCachePath(path: string): CacheEntry | undefined {
   const meta = cacheMeta(parsed.meta);
   if (!meta || createHash("sha256").update(parsed.body).digest("hex") !== meta.contentHash) return undefined;
   let htmlPath: string | undefined;
+  let domCue: string | undefined;
   if (meta.htmlHash) {
     const candidate = htmlSidecarPath(path);
     try {
@@ -374,11 +389,12 @@ export function readCachePath(path: string): CacheEntry | undefined {
         const htmlText = readFileSync(candidate, "utf8");
         if (createHash("sha256").update(htmlText).digest("hex") === meta.htmlHash) {
           htmlPath = candidate;
+          domCue = formatHtmlDomCue(htmlText);
         }
       }
     } catch { /* absent or unreadable sidecar */ }
   }
-  return { path, ...(htmlPath ? { htmlPath } : {}), meta, body: parsed.body, bodyStartLine: parsed.bodyStartLine, ...(mtimeMs !== undefined ? { mtimeMs } : {}) };
+  return { path, ...(htmlPath ? { htmlPath } : {}), ...(domCue ? { domCue } : {}), meta, body: parsed.body, bodyStartLine: parsed.bodyStartLine, ...(mtimeMs !== undefined ? { mtimeMs } : {}) };
 }
 
 export function readCache(canonicalUrl: string, extract: string, root: string): CacheEntry | undefined {
@@ -468,9 +484,11 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     try { unlinkSync(cacheMetaPath(stalePath)); } catch { /* absent */ }
   }
   let writtenHtmlPath: string | undefined;
+  let domCue: string | undefined;
   if (sanitizedHtml !== undefined) {
     atomicWrite(sidecarHtmlTarget, sanitizedHtml);
     writtenHtmlPath = sidecarHtmlTarget;
+    domCue = formatHtmlDomCue(sanitizedHtml);
   } else {
     try { unlinkSync(sidecarHtmlTarget); } catch { /* absent */ }
   }
@@ -489,7 +507,7 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
   const prefix = `---\n${stringify(diskMeta)}---\n`;
   atomicWrite(path, prefix + input.body);
   atomicWrite(cacheMetaPath(path), `${JSON.stringify(sidecarMeta, null, 2)}\n`);
-  return { path, ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}), meta, body: input.body, bodyStartLine: prefix.split("\n").length, mtimeMs: Date.now() };
+  return { path, ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}), ...(domCue ? { domCue } : {}), meta, body: input.body, bodyStartLine: prefix.split("\n").length, mtimeMs: Date.now() };
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +699,7 @@ export interface SmartViewOptions {
   requestedUrl?: string;
   path: string;
   htmlPath?: string;
+  domCue?: string;
   status: string;
   tokens: number;
   body: string;
@@ -721,6 +740,7 @@ export function smartViewHead(opts: SmartViewOptions): string[] {
     ...(opts.requestedUrl && opts.requestedUrl !== opts.url ? [`Requested: ${opts.requestedUrl}`] : []),
     `Cache: ${opts.path} · ~${opts.tokens} tokens · ${cacheStatusText(opts.status)}${opts.fetchedAt ? ` · fetched ${opts.fetchedAt.slice(0, 10)}` : ""}${opts.staleNotice ? ` · ${opts.staleNotice}` : ""}`,
     ...(opts.htmlPath ? [`HTML: ${opts.htmlPath}`] : []),
+    ...(opts.domCue ? [opts.domCue] : []),
     ...(sectionsLine ? [sectionsLine] : []),
     "",
   ];
@@ -859,6 +879,7 @@ export function smartViewIndex(opts: SmartViewOptions): string {
     ...(opts.requestedUrl && opts.requestedUrl !== opts.url ? [`Requested: ${opts.requestedUrl}`] : []),
     `Cache: ${opts.path} · ~${opts.tokens} tokens · ${cacheStatusText(opts.status)}${opts.fetchedAt ? ` · fetched ${opts.fetchedAt.slice(0, 10)}` : ""}${opts.staleNotice ? ` · ${opts.staleNotice}` : ""}`,
     ...(opts.htmlPath ? [`HTML: ${opts.htmlPath}`] : []),
+    ...(opts.domCue ? [opts.domCue] : []),
     ...(sectionsLine ? [sectionsLine] : []),
   ];
   if (!h2.length) {

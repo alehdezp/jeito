@@ -373,6 +373,10 @@ export function registerDocsSearchTool(
       for (const closureItem of vaultAnalysis.closureItems) {
         items.push(closureItem);
       }
+      // `exhaustiveLiteralZero` must ONLY be true when zero hits remain (`never` alongside active hits!).
+      if (items.length > 0) {
+        vaultAnalysis.corpus.exhaustiveLiteralZero = false;
+      }
       const supersededByPath = new Map<string, string>();
       const supersededByStatusPaths = new Set<string>();
       const headMetaCache = new Map<string, ReturnType<typeof extractDocStatusMetadata>>();

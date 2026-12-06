@@ -37,6 +37,7 @@ struct MetavarPlan {
     rewritten: String,
     tokens: HashMap<String, MetavarKind>,
     literal_anchors: Vec<String>,
+    has_repeated_metavars: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +84,8 @@ fn build_metavar_plan(pattern: &str) -> MetavarPlan {
     let len = bytes.len();
     let mut rewritten = String::with_capacity(len + 32);
     let mut tokens: HashMap<String, MetavarKind> = HashMap::new();
+    let mut seen_mv_names: HashSet<String> = HashSet::new();
+    let mut has_repeated_metavars = false;
     let mut idx = 0usize;
     let mut mv_counter = 0usize;
     let mut quote: Option<u8> = None;
@@ -101,17 +104,20 @@ fn build_metavar_plan(pattern: &str) -> MetavarPlan {
     while idx < len {
         let b = bytes[idx];
         if let Some(q) = quote {
-            rewritten.push(b as char);
             if b == b'\\' && idx + 1 < len {
+                rewritten.push('\\');
                 idx += 1;
-                rewritten.push(bytes[idx] as char);
-                idx += 1;
+                let escaped = pattern[idx..].chars().next().unwrap();
+                rewritten.push(escaped);
+                idx += escaped.len_utf8();
                 continue;
             }
+            let ch = pattern[idx..].chars().next().unwrap();
+            rewritten.push(ch);
             if b == q {
                 quote = None;
             }
-            idx += 1;
+            idx += ch.len_utf8();
             continue;
         }
 
@@ -144,6 +150,9 @@ fn build_metavar_plan(pattern: &str) -> MetavarPlan {
                     }
                 }
                 let name = pattern[idx + 3..end].to_string();
+                if !name.is_empty() && !seen_mv_names.insert(name.clone()) {
+                    has_repeated_metavars = true;
+                }
                 let placeholder = format!("__PI_MV_M_{mv_counter}__");
                 mv_counter += 1;
                 tokens.insert(placeholder.clone(), MetavarKind::Multi(name));
@@ -172,6 +181,9 @@ fn build_metavar_plan(pattern: &str) -> MetavarPlan {
                     end += 1;
                 }
                 let name = pattern[idx + 1..end].to_string();
+                if !name.is_empty() && !seen_mv_names.insert(name.clone()) {
+                    has_repeated_metavars = true;
+                }
                 let placeholder = format!("__PI_MV_S_{mv_counter}__");
                 mv_counter += 1;
                 tokens.insert(placeholder.clone(), MetavarKind::Single(name));
@@ -207,6 +219,7 @@ fn build_metavar_plan(pattern: &str) -> MetavarPlan {
         rewritten,
         tokens,
         literal_anchors,
+        has_repeated_metavars,
     }
 }
 
@@ -567,12 +580,24 @@ fn match_child_seq(
     src_bytes: &[u8],
     tokens: &HashMap<String, MetavarKind>,
     env: &mut BTreeMap<String, AstCapture>,
+    mctx: &mut MatchContext<'_>,
+    mut failed_memo: Option<&mut HashSet<(usize, usize)>>,
 ) -> bool {
+    if !mctx.tick() {
+        return false;
+    }
     if pi == p_kids.len() && ti == t_kids.len() {
         return true;
     }
     if pi == p_kids.len() {
         return false;
+    }
+    if !mctx.has_repeated_metavars {
+        if let Some(memo) = failed_memo.as_deref() {
+            if memo.contains(&(pi, ti)) {
+                return false;
+            }
+        }
     }
 
     let p_cur = p_kids[pi];
@@ -621,6 +646,60 @@ fn match_child_seq(
 
         // General backtracking: try consuming `0..=remaining` sibling nodes.
         for k in 0..=remaining {
+            if !mctx.tick() {
+                return false;
+            }
+            if !mctx.has_repeated_metavars {
+                // Defer String capture allocation & BTreeMap clone until the suffix succeeds!
+                if match_child_seq(
+                    p_kids,
+                    pi + 1,
+                    t_kids,
+                    ti + k,
+                    parent_tgt,
+                    pat_bytes,
+                    src_bytes,
+                    tokens,
+                    env,
+                    mctx,
+                    failed_memo.as_deref_mut(),
+                ) {
+                    let cap = if k == 0 {
+                        let anchor_byte = if ti > 0 {
+                            t_kids[ti - 1].end_byte()
+                        } else {
+                            parent_tgt.start_byte()
+                        };
+                        let anchor_line = if ti > 0 {
+                            t_kids[ti - 1].end_position().row as u32 + 1
+                        } else {
+                            parent_tgt.start_position().row as u32 + 1
+                        };
+                        AstCapture {
+                            text: String::new(),
+                            start_byte: anchor_byte,
+                            end_byte: anchor_byte,
+                            start_line: anchor_line,
+                            end_line: anchor_line,
+                            is_multi: true,
+                        }
+                    } else {
+                        let first = t_kids[ti];
+                        let last = t_kids[ti + k - 1];
+                        make_capture(
+                            src_bytes,
+                            first.start_byte(),
+                            last.end_byte(),
+                            first.start_position().row as u32 + 1,
+                            last.end_position().row as u32 + 1,
+                            true,
+                        )
+                    };
+                    bind_capture(env, name, cap);
+                    return true;
+                }
+                continue;
+            }
             let saved = env.clone();
             let cap = if k == 0 {
                 let anchor_byte = if ti > 0 {
@@ -664,21 +743,33 @@ fn match_child_seq(
                     src_bytes,
                     tokens,
                     env,
+                    mctx,
+                    failed_memo.as_deref_mut(),
                 )
             {
                 return true;
             }
             *env = saved;
         }
+        if !mctx.has_repeated_metavars {
+            if let Some(memo) = failed_memo {
+                memo.insert((pi, ti));
+            }
+        }
         return false;
     }
 
     if ti >= t_kids.len() {
+        if !mctx.has_repeated_metavars {
+            if let Some(memo) = failed_memo {
+                memo.insert((pi, ti));
+            }
+        }
         return false;
     }
 
     let saved = env.clone();
-    if match_ast_node(p_cur, t_kids[ti], pat_bytes, src_bytes, tokens, env)
+    if match_ast_node(p_cur, t_kids[ti], pat_bytes, src_bytes, tokens, env, mctx)
         && match_child_seq(
             p_kids,
             pi + 1,
@@ -689,12 +780,54 @@ fn match_child_seq(
             src_bytes,
             tokens,
             env,
+            mctx,
+            failed_memo.as_deref_mut(),
         )
     {
         return true;
     }
     *env = saved;
+    if !mctx.has_repeated_metavars {
+        if let Some(memo) = failed_memo {
+            memo.insert((pi, ti));
+        }
+    }
     false
+}
+
+struct MatchContext<'a> {
+    op: Option<&'a OperationContext>,
+    steps: usize,
+    aborted: bool,
+    has_repeated_metavars: bool,
+}
+
+impl<'a> MatchContext<'a> {
+    fn new(op: Option<&'a OperationContext>, has_repeated_metavars: bool) -> Self {
+        Self {
+            op,
+            steps: 0,
+            aborted: false,
+            has_repeated_metavars,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self) -> bool {
+        if self.aborted {
+            return false;
+        }
+        self.steps = self.steps.wrapping_add(1);
+        if (self.steps & 0xFF) == 0 {
+            if let Some(ctx) = self.op {
+                if ctx.check().is_err() {
+                    self.aborted = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 fn match_ast_node(
@@ -704,7 +837,11 @@ fn match_ast_node(
     src_bytes: &[u8],
     tokens: &HashMap<String, MetavarKind>,
     env: &mut BTreeMap<String, AstCapture>,
+    mctx: &mut MatchContext<'_>,
 ) -> bool {
+    if !mctx.tick() {
+        return false;
+    }
     if let Some(mv) = metavar_of_pattern_node(pat, pat_bytes, tokens) {
         match mv {
             MetavarKind::Wildcard => return true,
@@ -772,9 +909,26 @@ fn match_ast_node(
         }
     }
 
-    match_child_seq(
-        &p_kids, 0, &t_kids, 0, tgt, pat_bytes, src_bytes, tokens, env,
-    )
+    if has_multi_kid && !mctx.has_repeated_metavars {
+        let mut failed_memo: HashSet<(usize, usize)> = HashSet::new();
+        match_child_seq(
+            &p_kids,
+            0,
+            &t_kids,
+            0,
+            tgt,
+            pat_bytes,
+            src_bytes,
+            tokens,
+            env,
+            mctx,
+            Some(&mut failed_memo),
+        )
+    } else {
+        match_child_seq(
+            &p_kids, 0, &t_kids, 0, tgt, pat_bytes, src_bytes, tokens, env, mctx, None,
+        )
+    }
 }
 
 /// Match a structural AST pattern against one in-memory source file.
@@ -784,7 +938,12 @@ fn match_file_source(
     source: &str,
     plan: &MetavarPlan,
     parsed_pat: &ParsedPattern,
+    op_ctx: Option<&OperationContext>,
 ) -> Vec<AstMatch> {
+    let mut mctx = MatchContext::new(op_ctx, plan.has_repeated_metavars);
+    if !mctx.tick() {
+        return Vec::new();
+    }
     // SIMD literal anchor prefilter — skips non-matching files in microseconds!
     let src_bytes = source.as_bytes();
     for anchor in &plan.literal_anchors {
@@ -812,11 +971,14 @@ fn match_file_source(
     let mut matches = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(cur) = stack.pop() {
+        if !mctx.tick() {
+            break;
+        }
         if !is_comment_kind(cur.kind())
             && (pat_is_mv || kinds_compatible(pat_root.kind(), cur.kind()))
         {
             let mut env = BTreeMap::new();
-            if match_ast_node(pat_root, cur, pat_bytes, src_bytes, &plan.tokens, &mut env) {
+            if match_ast_node(pat_root, cur, pat_bytes, src_bytes, &plan.tokens, &mut env, &mut mctx) {
                 let text = cur.utf8_text(src_bytes).unwrap_or("").to_string();
                 matches.push(AstMatch {
                     file: file_display.to_string(),
@@ -968,7 +1130,7 @@ pub(crate) fn run_ast_grep(
                 continue;
             };
             files_scanned += 1;
-            let file_matches = match_file_source(path_str, lang, text, &plan, parsed_pat);
+            let file_matches = match_file_source(path_str, lang, text, &plan, parsed_pat, Some(context));
             all_matches.extend(file_matches);
             if all_matches.len() >= limit {
                 break;
@@ -1113,7 +1275,7 @@ pub(crate) fn run_ast_grep(
             let Some(parsed_pat) = parse_pattern_for_lang(*lang, &plan) else {
                 return Vec::new();
             };
-            match_file_source(rel, *lang, source, &plan, &parsed_pat)
+            match_file_source(rel, *lang, source, &plan, &parsed_pat, Some(context))
         })
         .collect();
 
@@ -1231,6 +1393,56 @@ fn is_declaration_name_parent(parent_kind: &str, node: tree_sitter::Node<'_>, pa
         }
     }
     false
+}
+
+/// Skip CommonJS destructuring import bindings (`const { fn: alias } = require(...)` or
+/// `const { fn } = require(...)`), including multi-line destructuring, so they never report
+/// false-positive callback-pass sites.
+fn is_cjs_require_destructuring_node(node: tree_sitter::Node<'_>, src_bytes: &[u8]) -> bool {
+    let Some(mut cur) = node.parent() else {
+        return false;
+    };
+    let mut saw_pattern = false;
+    loop {
+        match cur.kind() {
+            "pair_pattern"
+            | "shorthand_property_identifier_pattern"
+            | "object_pattern"
+            | "array_pattern"
+            | "rest_pattern"
+            | "assignment_pattern"
+            | "object_assignment_pattern" => {
+                saw_pattern = true;
+                let Some(next) = cur.parent() else {
+                    return false;
+                };
+                cur = next;
+            }
+            "variable_declarator" => {
+                if !saw_pattern {
+                    return false;
+                }
+                let in_name = cur
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.start_byte() <= node.start_byte() && node.end_byte() <= n.end_byte());
+                if !in_name {
+                    return false;
+                }
+                let Some(val) = cur.child_by_field_name("value") else {
+                    return false;
+                };
+                if val.kind() != "call_expression" {
+                    return false;
+                }
+                let Some(func) = val.child_by_field_name("function") else {
+                    return false;
+                };
+                let func_text = func.utf8_text(src_bytes).unwrap_or("").trim();
+                return func_text == "require" || func_text.ends_with(".require");
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn extract_object_keys(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Vec<String> {
@@ -1511,7 +1723,9 @@ pub(crate) fn classify_symbol_sites_in_source(
                 });
                 if line_ok {
                     if let Some(parent) = cur.parent() {
-                        if is_declaration_name_parent(parent.kind(), cur, parent) {
+                        if is_declaration_name_parent(parent.kind(), cur, parent)
+                            || is_cjs_require_destructuring_node(cur, src_bytes)
+                        {
                             continue;
                         }
                         // Check if this identifier is the callee of a call (direct or member `obj.sym(...)`)
@@ -1600,6 +1814,18 @@ pub(crate) fn classify_symbol_sites_in_source(
                                 .unwrap_or(txt)
                                 .trim()
                                 .to_string();
+                            let is_value_alias = matches!(
+                                parent.kind(),
+                                "variable_declarator"
+                                    | "assignment_expression"
+                                    | "pair"
+                                    | "shorthand_property_identifier"
+                                    | "array"
+                                    | "as_expression"
+                                    | "satisfies_expression"
+                                    | "type_assertion"
+                                    | "return_statement"
+                            );
                             sites.push(ClassifiedSite {
                                 path: path_display.to_string(),
                                 line,
@@ -1607,7 +1833,11 @@ pub(crate) fn classify_symbol_sites_in_source(
                                 start_byte: cur.start_byte(),
                                 end_byte: cur.end_byte(),
                                 kind: "callback".to_string(),
-                                shape: "callback pass".to_string(),
+                                shape: if is_value_alias {
+                                    "value alias".to_string()
+                                } else {
+                                    "callback pass".to_string()
+                                },
                                 args: Vec::new(),
                                 has_spread: false,
                                 is_callback: true,
@@ -1793,13 +2023,13 @@ const d = applyDiscount(500);
 "#;
         let plan_eq = build_metavar_plan("clamp($X, $X)");
         let pat_eq = parse_pattern_for_lang(Lang::TypeScript, &plan_eq).unwrap();
-        let hits_eq = match_file_source("a.ts", Lang::TypeScript, ts_src, &plan_eq, &pat_eq);
+        let hits_eq = match_file_source("a.ts", Lang::TypeScript, ts_src, &plan_eq, &pat_eq, None);
         assert_eq!(hits_eq.len(), 1, "repeated $X must enforce equal text: {hits_eq:?}");
         assert_eq!(hits_eq[0].captures["X"].text, "val");
 
         let plan_var = build_metavar_plan("applyDiscount($A, $$$REST)");
         let pat_var = parse_pattern_for_lang(Lang::TypeScript, &plan_var).unwrap();
-        let hits_var = match_file_source("a.ts", Lang::TypeScript, ts_src, &plan_var, &pat_var);
+        let hits_var = match_file_source("a.ts", Lang::TypeScript, ts_src, &plan_var, &pat_var, None);
         assert_eq!(hits_var.len(), 2, "variadic matches both 3-arg and 1-arg: {hits_var:?}");
         assert_eq!(hits_var[0].captures["A"].text, "1000");
         assert_eq!(hits_var[0].captures["REST"].text, "250, \"USD\"");
@@ -1812,7 +2042,7 @@ export const View = () => <PriceTag amount={total} currency="USD" bold />;
 "#;
         let plan_jsx = build_metavar_plan("<PriceTag amount={$AMT} $$$PROPS />");
         let pat_jsx = parse_pattern_for_lang(Lang::Tsx, &plan_jsx).unwrap();
-        let hits_jsx = match_file_source("v.tsx", Lang::Tsx, tsx_src, &plan_jsx, &pat_jsx);
+        let hits_jsx = match_file_source("v.tsx", Lang::Tsx, tsx_src, &plan_jsx, &pat_jsx, None);
         assert_eq!(hits_jsx.len(), 1, "TSX match: {hits_jsx:?}");
         assert_eq!(hits_jsx[0].captures["AMT"].text, "total");
         assert!(hits_jsx[0].captures["PROPS"].text.contains("currency=\"USD\""));
@@ -1827,14 +2057,14 @@ def calc(x, y):
 "#;
         let plan_py = build_metavar_plan("compute($A, $$$ARGS)");
         let pat_py = parse_pattern_for_lang(Lang::Python, &plan_py).unwrap();
-        let hits_py = match_file_source("c.py", Lang::Python, py_src, &plan_py, &pat_py);
+        let hits_py = match_file_source("c.py", Lang::Python, py_src, &plan_py, &pat_py, None);
         assert_eq!(hits_py.len(), 1, "Python match: {hits_py:?}");
         assert_eq!(hits_py[0].captures["A"].text, "x");
         assert_eq!(hits_py[0].captures["ARGS"].text, "y, mode=\"fast\"");
 
         let plan_plus = build_metavar_plan("$L + $R");
         let pat_plus = parse_pattern_for_lang(Lang::Python, &plan_plus).unwrap();
-        let hits_plus = match_file_source("c.py", Lang::Python, py_src, &plan_plus, &pat_plus);
+        let hits_plus = match_file_source("c.py", Lang::Python, py_src, &plan_plus, &pat_plus, None);
         assert_eq!(hits_plus.len(), 1, "$L + $R must not match $L - $R: {hits_plus:?}");
 
         // 4. Rust: `apply_discount($A, $$$REST)` & wildcard `$_`
@@ -1846,7 +2076,7 @@ fn run() {
 "#;
         let plan_rs = build_metavar_plan("apply_discount($AMT, $_, $FLAG)");
         let pat_rs = parse_pattern_for_lang(Lang::Rust, &plan_rs).unwrap();
-        let hits_rs = match_file_source("lib.rs", Lang::Rust, rs_src, &plan_rs, &pat_rs);
+        let hits_rs = match_file_source("lib.rs", Lang::Rust, rs_src, &plan_rs, &pat_rs, None);
         assert_eq!(hits_rs.len(), 2, "Rust match: {hits_rs:?}");
         assert_eq!(hits_rs[0].captures["AMT"].text, "100");
         assert_eq!(hits_rs[0].captures["FLAG"].text, "true");
@@ -1856,7 +2086,7 @@ fn run() {
         let spread_src = "applyDiscount(...args); applyDiscount(100);";
         let plan_single = build_metavar_plan("applyDiscount($A)");
         let pat_single = parse_pattern_for_lang(Lang::TypeScript, &plan_single).unwrap();
-        let hits_single = match_file_source("s.ts", Lang::TypeScript, spread_src, &plan_single, &pat_single);
+        let hits_single = match_file_source("s.ts", Lang::TypeScript, spread_src, &plan_single, &pat_single, None);
         assert_eq!(hits_single.len(), 1, "$A must not match ...args spread: {hits_single:?}");
         assert_eq!(hits_single[0].captures["A"].text, "100");
     }
@@ -1888,5 +2118,59 @@ const d = items.map(applyDiscount);
         assert!(sites[2].has_spread && sites[2].is_residue);
         assert_eq!(sites[3].shape, "callback pass");
         assert!(sites[3].is_callback && sites[3].is_residue);
+    }
+
+    #[test]
+    fn ast_grep_utf8_quoted_literal_and_variadic_memo_and_cjs_destructuring() {
+        // 1. Multi-byte UTF-8 string literal inside AST pattern (`"€"`)
+        let eur_src = "formatCurrency(100, \"€\"); formatCurrency(200, \"$\");\n";
+        let plan_eur = build_metavar_plan("formatCurrency($AMT, \"€\")");
+        let pat_eur = parse_pattern_for_lang(Lang::TypeScript, &plan_eur).unwrap();
+        let hits_eur = match_file_source("eur.ts", Lang::TypeScript, eur_src, &plan_eur, &pat_eur, None);
+        assert_eq!(hits_eur.len(), 1, "UTF-8 euro pattern must match: {hits_eur:?}");
+        assert_eq!(hits_eur[0].captures["AMT"].text, "100");
+
+        // 2. Exponential multi-variadic non-match finishes in milliseconds via (pi, ti) memoization
+        let mut big = String::from("[");
+        for _ in 0..300 {
+            big.push_str("1,");
+        }
+        big.push_str("2]");
+        let plan_exp = build_metavar_plan("[$$$A, $$$B, $$$C, 999999]");
+        let pat_exp = parse_pattern_for_lang(Lang::TypeScript, &plan_exp).unwrap();
+        let t0 = std::time::Instant::now();
+        let hits_exp = match_file_source("exp.ts", Lang::TypeScript, &big, &plan_exp, &pat_exp, None);
+        assert!(hits_exp.is_empty());
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "memoized multi-variadic non-match must not hang: {:?}",
+            t0.elapsed()
+        );
+
+        // 3. CJS destructuring `const { fn: alias } = require(...)` (single-line & multi-line)
+        //    must NOT emit false callback-pass residue sites, while `const calc: any = fn;` MUST.
+        let cjs_src = r#"
+const {
+    applyDiscount: disc,
+    otherFn,
+} = require("./pricing");
+const { applyDiscount } = require("./pricing");
+const aliasRef: any = disc;
+disc(100, 10);
+"#;
+        let names = HashSet::from(["applyDiscount".to_string(), "disc".to_string()]);
+        let sites = classify_symbol_sites_in_source(
+            "src/cjs.ts",
+            Lang::TypeScript,
+            cjs_src,
+            "applyDiscount",
+            &names,
+            None,
+        );
+        assert_eq!(sites.len(), 2, "expected only value alias + call, got: {sites:?}");
+        assert_eq!(sites[0].shape, "value alias");
+        assert!(sites[0].is_residue);
+        assert_eq!(sites[1].shape, "applyDiscount($0, $1)");
+        assert!(!sites[1].is_residue);
     }
 }
