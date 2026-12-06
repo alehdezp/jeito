@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +18,7 @@ import { join } from "node:path";
 import { ShellSession } from "./shell-session.ts";
 import { CODEMODE_PRELUDE, createCodemodeAdapter, registerShellBridgeOps } from "./codemode-adapter.ts";
 import { checkBridgeOpCapability } from "./codemode-node-bridge.ts";
-import { cleanupSessionLabs, getLabStatus, resetLab } from "./lab-workspace.ts";
+import { cleanupSessionLabs, getLabDiff, getLabStatus, promoteLab, resetLab } from "./lab-workspace.ts";
 import { leanCtxPaths } from "./lean-ctx-runtime.mjs";
 import { registerReadTool } from "../codeweave-pi/src/tools/read.ts";
 import { registerEditTool } from "../codeweave-pi/src/tools/edit.ts";
@@ -549,4 +550,205 @@ test("L3.3 guidepin completion-claim-gate blocks premature 'I fixed src/app.ts' 
     cwd: work,
   });
   assert.notEqual(evalAfterPromote.reason, "lab-unpromoted");
+});
+
+test("L3.4 3-way baseline snapshot in lab.promote(): newer baseCwd edits are NEVER overwritten & divergent edits refuse unless { force: true }", async (t) => {
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "jeito-lab-3way-")));
+  const leanRoot = mkdtempSync(join(tmpdir(), "jeito-lab-lean-3way-"));
+  const sessionId = `lab-3way-${Date.now()}`;
+
+  const fakeLean = makeFakeLeanRuntime(leanRoot);
+  const session = new ShellSession({ appendEntry() {} }, { root: fakeLean.root, binary: fakeLean.binary });
+  session.setSessionId(sessionId);
+  registerShellBridgeOps({ session });
+  const toolsMap = registerCodeweaveTools();
+  const ctx = makeFakeCtx(work, sessionId, toolsMap, session);
+  const v8Adapter = createCodemodeAdapter(makeStubNative(), session, {
+    defaultInterpreter: "v8",
+    foregroundWaitSeconds: 30,
+  });
+
+  t.after(async () => {
+    cleanupSessionLabs(sessionId);
+    await session.dispose();
+    rmSync(work, { recursive: true, force: true });
+    rmSync(leanRoot, { recursive: true, force: true });
+  });
+
+  mkdirSync(join(work, "src"), { recursive: true });
+  writeFileSync(join(work, "src", "labEdit.ts"), `export const a = 1;\n`, "utf8");
+  writeFileSync(join(work, "src", "realOnly.ts"), `export const b = "v1";\n`, "utf8");
+  writeFileSync(join(work, "src", "realDeleted.ts"), `export const gone = true;\n`, "utf8");
+  writeFileSync(join(work, "src", "conflict.ts"), `export const c = "base";\n`, "utf8");
+  writeFileSync(join(work, "src", "sameEdit.ts"), `export const s = 1;\n`, "utf8");
+
+  // 1. Materialize @lab and edit ONLY src/labEdit.ts in @lab.
+  const readLabEdit = await toolsMap.get("read").execute("r-lab", { cwd: "@lab", path: "src/labEdit.ts" }, undefined, undefined, ctx);
+  const editLab = await toolsMap.get("edit").execute(
+    "e-lab",
+    {
+      cwd: "@lab",
+      input: `[src/labEdit.ts#${readLabEdit.structuredContent.hash}]\nREPLACE MATCH:\n-export const a = 1;\n+export const a = 2;\n`,
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.notEqual(editLab.isError, true, editLab.content[0].text);
+
+  // 2. AFTER @lab materialization, real baseCwd edits src/realOnly.ts, creates src/realNew.ts, and deletes src/realDeleted.ts.
+  writeFileSync(join(work, "src", "realOnly.ts"), `export const b = "v2-real-newer";\n`, "utf8");
+  writeFileSync(join(work, "src", "realNew.ts"), `export const createdInReal = true;\n`, "utf8");
+  unlinkSync(join(work, "src", "realDeleted.ts"));
+
+  // 3. Status & diff MUST only see src/labEdit.ts — never untouched realOnly/realNew/realDeleted!
+  const st1 = getLabStatus({ baseCwd: work, sessionId });
+  assert.equal(st1.active, true);
+  assert.deepEqual(st1.modifiedFiles, ["src/labEdit.ts"]);
+  assert.deepEqual(st1.createdFiles, []);
+  assert.deepEqual(st1.deletedFiles, []);
+  assert.deepEqual(st1.conflicts, []);
+
+  const diff1 = getLabDiff({ baseCwd: work, sessionId });
+  assert.deepEqual(diff1.modifiedFiles, ["src/labEdit.ts"]);
+  assert.deepEqual(diff1.conflicts, []);
+  assert.doesNotMatch(diff1.diff, /realOnly|realNew|realDeleted/);
+
+  // 4. lab.promote() promotes src/labEdit.ts and NEVER overwrites src/realOnly.ts, deletes src/realNew.ts, or resurrects src/realDeleted.ts!
+  const prom1 = promoteLab({ baseCwd: work, sessionId });
+  assert.equal(prom1.ok, true, prom1.error);
+  assert.deepEqual(prom1.promotedFiles.map((f) => f.path), ["src/labEdit.ts"]);
+  assert.equal(readFileSync(join(work, "src", "labEdit.ts"), "utf8"), `export const a = 2;\n`);
+  assert.equal(readFileSync(join(work, "src", "realOnly.ts"), "utf8"), `export const b = "v2-real-newer";\n`);
+  assert.equal(readFileSync(join(work, "src", "realNew.ts"), "utf8"), `export const createdInReal = true;\n`);
+  assert.equal(existsSync(join(work, "src", "realDeleted.ts")), false);
+
+  // 5. Identical edits in both baseCwd and @lab converge cleanly with 0 conflicts.
+  writeFileSync(join(work, "src", "sameEdit.ts"), `export const s = 42;\n`, "utf8");
+  writeFileSync(join(st1.labRoot, "src", "sameEdit.ts"), `export const s = 42;\n`, "utf8");
+  const stConverged = getLabStatus({ baseCwd: work, sessionId });
+  assert.deepEqual(stConverged.modifiedFiles, []);
+  assert.deepEqual(stConverged.conflicts, []);
+
+  // 6. Conflicting edits to src/conflict.ts in BOTH baseCwd and @lab + clean edit to src/labEdit.ts in @lab.
+  writeFileSync(join(work, "src", "conflict.ts"), `export const c = "real-v2";\n`, "utf8");
+  writeFileSync(join(st1.labRoot, "src", "conflict.ts"), `export const c = "lab-v2";\n`, "utf8");
+  writeFileSync(join(st1.labRoot, "src", "labEdit.ts"), `export const a = 3;\n`, "utf8");
+
+  const stConflict = getLabStatus({ baseCwd: work, sessionId });
+  assert.deepEqual(stConflict.conflicts, ["src/conflict.ts"]);
+  assert.deepEqual(stConflict.modifiedFiles, ["src/conflict.ts", "src/labEdit.ts"]);
+
+  // Full promote without { force: true } MUST refuse atomically and touch zero files.
+  const refused = promoteLab({ baseCwd: work, sessionId });
+  assert.equal(refused.ok, false);
+  assert.deepEqual(refused.conflicts, ["src/conflict.ts"]);
+  assert.deepEqual(refused.promotedFiles, []);
+  assert.match(refused.error ?? "", /conflicted/i);
+  assert.equal(readFileSync(join(work, "src", "conflict.ts"), "utf8"), `export const c = "real-v2";\n`);
+  assert.equal(readFileSync(join(work, "src", "labEdit.ts"), "utf8"), `export const a = 2;\n`);
+
+  // Selective promote of non-conflicted path succeeds while conflict stays untouched.
+  const selective = promoteLab({ baseCwd: work, sessionId, paths: ["src/labEdit.ts"] });
+  assert.equal(selective.ok, true, selective.error);
+  assert.equal(readFileSync(join(work, "src", "labEdit.ts"), "utf8"), `export const a = 3;\n`);
+  assert.equal(readFileSync(join(work, "src", "conflict.ts"), "utf8"), `export const c = "real-v2";\n`);
+
+  // Promoting with { force: true } through V8 codemode lab.promote({ force: true }) overwrites cleanly and updates baseline.
+  const v8Force = await v8Adapter.execute(
+    "cm-v8-lab-force",
+    {
+      interpreter: "v8",
+      code: `
+        const blocked = await lab.promote();
+        const forced = await lab.promote({ force: true });
+        const after = await lab.status();
+        return { blocked, forced, after };
+      `,
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.notEqual(v8Force.isError, true, v8Force.content[0].text);
+  const v8Res = JSON.parse(v8Force.content[0].text.split("\n[cm-")[0]);
+  assert.equal(v8Res.blocked.ok, false);
+  assert.deepEqual(v8Res.blocked.conflicts, ["src/conflict.ts"]);
+  assert.equal(v8Res.forced.ok, true);
+  assert.deepEqual(v8Res.forced.promotedFiles.map((f) => f.path), ["src/conflict.ts"]);
+  assert.equal(readFileSync(join(work, "src", "conflict.ts"), "utf8"), `export const c = "lab-v2";\n`);
+  assert.deepEqual(v8Res.after.modifiedFiles, []);
+  assert.deepEqual(v8Res.after.conflicts, []);
+});
+
+test("L3.5 lsp_validate({ cwd: '@lab' }) displays @lab-relative paths without leaking ~/.pi/navigation/labs/<slug>/work", async (t) => {
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "jeito-lab-lsp-")));
+  const sessionId = `lab-lsp-${Date.now()}`;
+  const toolsMap = registerCodeweaveTools();
+  const fakeSession = { executeBash: async () => ({ content: [{ type: "text", text: "ok" }], details: { exitCode: 0 } }) };
+  const ctx = makeFakeCtx(work, sessionId, toolsMap, fakeSession);
+
+  t.after(async () => {
+    cleanupSessionLabs(sessionId);
+    const { shutdownLspValidation } = await import("../codeweave-pi/src/core/lsp-validation.ts");
+    await shutdownLspValidation().catch(() => {});
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  mkdirSync(join(work, "src"), { recursive: true });
+  writeFileSync(
+    join(work, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { strict: true, noEmit: true, target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext" } }),
+    "utf8",
+  );
+  writeFileSync(join(work, "src", "calc.ts"), `export function add(a: number, b: number): number {\n  return a + b;\n}\n`, "utf8");
+
+  // Introduce a deliberate type error ONLY inside @lab
+  const readCalc = await toolsMap.get("read").execute("r-calc", { cwd: "@lab", path: "src/calc.ts" }, undefined, undefined, ctx);
+  const editBad = await toolsMap.get("edit").execute(
+    "e-calc-bad",
+    {
+      cwd: "@lab",
+      input: `[src/calc.ts#${readCalc.structuredContent.hash}]\nREPLACE MATCH:\n-  return a + b;\n+  const broken: number = "not-a-number";\n+  return a + b + broken;\n`,
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.notEqual(editBad.isError, true, editBad.content[0].text);
+  const st = getLabStatus({ baseCwd: work, sessionId });
+  assert.ok(st.labRoot);
+
+  // Run lsp_validate with cwd: "@lab" and omitted paths (auto-discovery)
+  const lspErr = await toolsMap.get("lsp_validate").execute("lsp-1", { cwd: "@lab" }, undefined, undefined, ctx);
+  const errText = lspErr.content[0].text;
+  assert.match(errText, /Diagnostics:\s+@lab:\s+src\/calc\.ts/);
+  assert.equal(errText.includes(st.labRoot), false, `lsp_validate must not leak labRoot in text:\n${errText}`);
+  assert.doesNotMatch(errText, /\/navigation\/labs\//);
+  assert.equal(lspErr.details.root, "@lab");
+  assert.equal(lspErr.details.files[0]?.path, "@lab: src/calc.ts");
+  assert.equal(lspErr.structuredContent.files[0]?.path, "@lab: src/calc.ts");
+  assert.equal(lspErr.structuredContent.errors > 0, true);
+
+  // Fix the type error inside @lab and re-validate with explicit paths: ["src/calc.ts"]
+  const readBad = await toolsMap.get("read").execute("r-calc-bad", { cwd: "@lab", path: "src/calc.ts" }, undefined, undefined, ctx);
+  const editFix = await toolsMap.get("edit").execute(
+    "e-calc-fix",
+    {
+      cwd: "@lab",
+      input: `[src/calc.ts#${readBad.structuredContent.hash}]\nREPLACE MATCH:\n-  const broken: number = "not-a-number";\n-  return a + b + broken;\n+  return a + b + 1;\n`,
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.notEqual(editFix.isError, true, editFix.content[0].text);
+
+  const lspClean = await toolsMap.get("lsp_validate").execute("lsp-2", { cwd: "@lab", paths: ["src/calc.ts"] }, undefined, undefined, ctx);
+  const cleanText = lspClean.content[0].text;
+  assert.notEqual(lspClean.isError, true, cleanText);
+  assert.match(cleanText, /Clean:\s+@lab:\s+src\/calc\.ts/);
+  assert.equal(cleanText.includes(st.labRoot), false, `clean lsp_validate must not leak labRoot:\n${cleanText}`);
+  assert.equal(lspClean.structuredContent.files[0]?.path, "@lab: src/calc.ts");
+  assert.equal(lspClean.structuredContent.clean, true);
 });

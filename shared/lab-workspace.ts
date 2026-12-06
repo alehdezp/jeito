@@ -53,6 +53,11 @@ const PUBLIC_HASH_LENGTH = 8;
 
 export type LabCloneMethod = "apfs_clonefile" | "reflink" | "copy_with_dep_symlinks";
 
+export interface LabBaselineEntry {
+  sha256: string;
+  size: number;
+}
+
 export interface LabInstance {
   key: string;
   sessionId: string;
@@ -66,6 +71,7 @@ export interface LabInstance {
   createdAt: number;
   cloneMethod: LabCloneMethod;
   materializedDepPackages: Set<string>;
+  baseline: Map<string, LabBaselineEntry>;
 }
 
 interface LabRegistry {
@@ -88,6 +94,7 @@ export interface LabStatusResult {
   modifiedFiles: string[];
   deletedFiles: string[];
   createdFiles: string[];
+  conflicts: string[];
   materializedDeps?: string[];
 }
 
@@ -104,6 +111,7 @@ export interface LabDiffResult {
   modifiedFiles: string[];
   createdFiles: string[];
   deletedFiles: string[];
+  conflicts: string[];
 }
 
 export interface LabPromotedFile {
@@ -115,6 +123,7 @@ export interface LabPromoteResult {
   ok: boolean;
   promotedFiles: LabPromotedFile[];
   deletedFiles?: string[];
+  conflicts?: string[];
   labRoot?: string | null;
   error?: string;
 }
@@ -600,6 +609,7 @@ export function getOrCreateLabWorkspace(baseCwd: string, sessionIdOrCtx?: unknow
 
   const cloneMethod = materializeDirTree(canonBase, workDir, canonBase, safeRealpath(workDir), 0);
   const labRoot = safeRealpath(workDir);
+  const baseline = captureWorkspaceBaseline(labRoot);
 
   const inst: LabInstance = {
     key,
@@ -614,6 +624,7 @@ export function getOrCreateLabWorkspace(baseCwd: string, sessionIdOrCtx?: unknow
     createdAt: Date.now(),
     cloneMethod,
     materializedDepPackages: new Set<string>(),
+    baseline,
   };
 
   reg.byKey.set(key, inst);
@@ -816,6 +827,44 @@ function filesDiffer(a: WalkedFileEntry, b: WalkedFileEntry): boolean {
   }
 }
 
+function computeFileDigest(absPath: string): LabBaselineEntry | undefined {
+  try {
+    const buf = readFileSync(absPath);
+    return {
+      sha256: createHash("sha256").update(buf).digest("hex"),
+      size: buf.length,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function captureWorkspaceBaseline(labRoot: string): Map<string, LabBaselineEntry> {
+  const walked = walkWorkspaceFiles(labRoot, {
+    includeDeps: false,
+    labRootForSymlinkGuard: labRoot,
+    skipExternalSymlinks: true,
+  });
+  const baseline = new Map<string, LabBaselineEntry>();
+  for (const [rel, entry] of walked.entries()) {
+    const digest = computeFileDigest(entry.absPath);
+    if (digest) baseline.set(rel, digest);
+  }
+  return baseline;
+}
+
+function entryMatchesBaseline(
+  entry: WalkedFileEntry,
+  baseline: LabBaselineEntry,
+): { matches: boolean; digest?: LabBaselineEntry } {
+  if (entry.size !== baseline.size) {
+    return { matches: false };
+  }
+  const digest = computeFileDigest(entry.absPath);
+  if (!digest) return { matches: false };
+  return { matches: digest.size === baseline.size && digest.sha256 === baseline.sha256, digest };
+}
+
 export function getLabStatus(opts: {
   baseCwd?: string;
   sessionId?: unknown;
@@ -829,6 +878,7 @@ export function getLabStatus(opts: {
       modifiedFiles: [],
       deletedFiles: [],
       createdFiles: [],
+      conflicts: [],
     };
   }
 
@@ -845,7 +895,9 @@ export function getLabStatus(opts: {
   const modifiedFiles: string[] = [];
   const createdFiles: string[] = [];
   const deletedFiles: string[] = [];
+  const conflicts: string[] = [];
 
+  const labWorkspacePaths = new Set<string>();
   for (const [rel, labEntry] of labFiles.entries()) {
     if (isDepRelativePath(rel)) {
       if (!includeDeps) continue;
@@ -865,26 +917,85 @@ export function getLabStatus(opts: {
       }
       continue;
     }
-    const baseEntry = baseFiles.get(rel);
-    if (!baseEntry) {
-      createdFiles.push(rel);
-    } else if (filesDiffer(labEntry, baseEntry)) {
-      modifiedFiles.push(rel);
-    }
+    labWorkspacePaths.add(rel);
   }
 
-  for (const [rel, baseEntry] of baseFiles.entries()) {
-    if (!labFiles.has(rel)) {
-      // Only count as deleted in @lab if the file existed when @lab was created (or before).
-      if (baseEntry.mtimeMs <= lab.createdAt + 100) {
+  // 3-way baseline comparison: B0 = recorded @lab baseline, L = @lab, R = real baseCwd.
+  // A file is only classified as modified/created/deleted in @lab when L differs from B0,
+  // so newer edits/creations/deletions in baseCwd are NEVER overwritten by untouched @lab copies.
+  const baseline = lab.baseline instanceof Map ? lab.baseline : new Map<string, LabBaselineEntry>();
+  const allWorkspacePaths = new Set<string>([
+    ...baseline.keys(),
+    ...labWorkspacePaths,
+    ...baseFiles.keys(),
+  ]);
+
+  for (const rel of allWorkspacePaths) {
+    const b0 = baseline.get(rel);
+    const labEntry = labFiles.get(rel);
+    const baseEntry = baseFiles.get(rel);
+
+    if (b0) {
+      if (labEntry) {
+        const labVsB0 = entryMatchesBaseline(labEntry, b0);
+        if (labVsB0.matches) {
+          // @lab never modified this file from its baseline snapshot.
+          continue;
+        }
+        if (!baseEntry) {
+          // @lab edited while baseCwd deleted -> conflict.
+          createdFiles.push(rel);
+          conflicts.push(rel);
+          continue;
+        }
+        const baseVsB0 = entryMatchesBaseline(baseEntry, b0);
+        if (baseVsB0.matches) {
+          modifiedFiles.push(rel);
+          continue;
+        }
+        // Both @lab and baseCwd changed from baseline; check if they converged identically.
+        const labDigest = labVsB0.digest ?? computeFileDigest(labEntry.absPath);
+        const baseDigest = baseVsB0.digest ?? computeFileDigest(baseEntry.absPath);
+        if (
+          labDigest &&
+          baseDigest &&
+          labDigest.size === baseDigest.size &&
+          labDigest.sha256 === baseDigest.sha256
+        ) {
+          continue;
+        }
+        modifiedFiles.push(rel);
+        conflicts.push(rel);
+      } else {
+        // @lab deleted a file that existed at baseline.
+        if (!baseEntry) continue;
+        const baseVsB0 = entryMatchesBaseline(baseEntry, b0);
         deletedFiles.push(rel);
+        if (!baseVsB0.matches) {
+          conflicts.push(rel);
+        }
       }
+    } else {
+      if (!labEntry) {
+        // Created in baseCwd after @lab materialized; untouched in @lab.
+        continue;
+      }
+      if (!baseEntry) {
+        createdFiles.push(rel);
+        continue;
+      }
+      if (!filesDiffer(labEntry, baseEntry)) {
+        continue;
+      }
+      modifiedFiles.push(rel);
+      conflicts.push(rel);
     }
   }
 
   modifiedFiles.sort();
   createdFiles.sort();
   deletedFiles.sort();
+  conflicts.sort();
 
   return {
     active: true,
@@ -893,6 +1004,7 @@ export function getLabStatus(opts: {
     modifiedFiles,
     deletedFiles,
     createdFiles,
+    conflicts,
     ...(includeDeps ? { materializedDeps: [...lab.materializedDepPackages].sort() } : {}),
   };
 }
@@ -1096,6 +1208,7 @@ export function getLabDiff(opts: {
       modifiedFiles: [],
       createdFiles: [],
       deletedFiles: [],
+      conflicts: [],
     };
   }
 
@@ -1103,6 +1216,7 @@ export function getLabDiff(opts: {
   const createdFiles = status.createdFiles.filter((p) => matchesFilterSet(p, filterSet));
   const modifiedFiles = status.modifiedFiles.filter((p) => matchesFilterSet(p, filterSet));
   const deletedFiles = status.deletedFiles.filter((p) => matchesFilterSet(p, filterSet));
+  const conflicts = status.conflicts.filter((p) => matchesFilterSet(p, filterSet));
 
   const files: LabDiffFile[] = [
     ...modifiedFiles.map((path) => ({ path, status: "modified" as const })),
@@ -1114,8 +1228,8 @@ export function getLabDiff(opts: {
   for (const f of files) {
     const baseAbs = join(status.baseCwd, f.path);
     const labAbs = join(status.labRoot, f.path);
-    const beforeBuf = f.status === "created" ? null : readFileSync(baseAbs);
-    const afterBuf = f.status === "deleted" ? null : readFileSync(labAbs);
+    const beforeBuf = f.status === "created" || !existsSync(baseAbs) ? null : readFileSync(baseAbs);
+    const afterBuf = f.status === "deleted" || !existsSync(labAbs) ? null : readFileSync(labAbs);
     const patch = formatUnifiedFileDiff(f.path, beforeBuf, afterBuf, 3);
     if (patch) patches.push(patch);
   }
@@ -1128,6 +1242,7 @@ export function getLabDiff(opts: {
     modifiedFiles,
     createdFiles,
     deletedFiles,
+    conflicts,
   };
 }
 
@@ -1135,6 +1250,7 @@ export function promoteLab(opts: {
   baseCwd?: string;
   sessionId?: unknown;
   paths?: readonly string[];
+  force?: boolean;
   recordSnapshot?: (
     canonicalPath: string,
     text: string,
@@ -1181,6 +1297,17 @@ export function promoteLab(opts: {
     includeDeps: false,
   });
   const filterSet = normalizeFilterPaths(opts.paths);
+
+  const matchingConflicts = status.conflicts.filter((p) => matchesFilterSet(p, filterSet)).sort();
+  if (matchingConflicts.length > 0 && opts.force !== true) {
+    return {
+      ok: false,
+      promotedFiles: [],
+      conflicts: matchingConflicts,
+      labRoot: lab.labRoot,
+      error: `Refused to promote ${matchingConflicts.length} conflicted file(s) modified in both real workspace and @lab (${matchingConflicts.join(", ")}). Inspect with lab.diff(), promote non-conflicted files via lab.promote({ paths: [...] }), or pass { force: true } to overwrite.`,
+    };
+  }
 
   const toCopy = [
     ...status.createdFiles.filter((p) => matchesFilterSet(p, filterSet)),
@@ -1276,6 +1403,17 @@ export function promoteLab(opts: {
   }
 
   // Sync @lab baseline timestamp so newly promoted files are baseline-clean.
+  if (lab.baseline instanceof Map) {
+    for (const item of writtenTargets) {
+      lab.baseline.set(item.rel, {
+        sha256: createHash("sha256").update(item.buf).digest("hex"),
+        size: item.buf.length,
+      });
+    }
+    for (const rel of toDelete) {
+      lab.baseline.delete(rel);
+    }
+  }
   lab.createdAt = Date.now();
 
   return {

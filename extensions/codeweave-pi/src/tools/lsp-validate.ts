@@ -59,6 +59,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
       let limit: number;
       let includeWarnings: boolean;
       let effectiveCwd = ctx.cwd;
+      let activeLab = findActiveLabForPath(effectiveCwd);
       try {
         const hadScalarPaths = typeof mergedRaw?.paths === "string";
         params = normalizeLspValidateArgs(mergedRaw);
@@ -71,17 +72,19 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
             throw new ToolCallValidationError(`lsp_validate cwd does not exist or is not a directory: ${params.cwd}`, { received: params.cwd });
           }
         }
+        activeLab = findActiveLabForPath(effectiveCwd);
         const authored = typeof params.paths === "string" ? [params.paths] : Array.isArray(params.paths) ? params.paths : [];
         if (hadScalarPaths || typeof params.paths === "string") normalizations.push("scalar paths → one-item paths array");
         const trimmed: string[] = authored.map((item: unknown) => String(item).trim()).filter((item: string) => item.length > 0);
         paths = [...new Set(trimmed)];
         if (paths.length !== trimmed.length) normalizations.push("removed duplicate paths");
         if (!paths.length) {
-          const activeLab = findActiveLabForPath(effectiveCwd);
           if (activeLab) {
             const labSt = getLabStatus({ baseCwd: activeLab.baseCwd, sessionId: resolveLabSessionId(ctx) });
             const labLspExts = /\.(?:ts|tsx|mts|cts|py)$/i;
-            const labChanged = [...labSt.modifiedFiles, ...labSt.createdFiles].filter(f => labLspExts.test(f));
+            const labChanged = [...labSt.modifiedFiles, ...labSt.createdFiles]
+              .filter(f => labLspExts.test(f))
+              .map(f => resolve(activeLab!.labRoot, f));
             if (labChanged.length > 0) {
               paths = labChanged;
               normalizations.push(`auto-discovered ${labChanged.length} @lab-modified .ts/.tsx/.py file(s)`);
@@ -90,7 +93,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
               return {
                 content: [{ type: "text" as const, text: emptyText }],
                 details: {
-                  root: params.root ?? effectiveCwd,
+                  root: "@lab",
                   files: [],
                   autoDiscovered: true,
                   envelope: harnessEnvelope({ status: "success", summary: emptyText, next_actions: [], artifacts: [], diagnostics: [] }),
@@ -157,28 +160,31 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
           structuredContent: structuredLspError(shownReason),
         };
       }
-      const hydrated = hydrateUnfreshLspErrorFiles(effectiveCwd, result.files, 2);
+      const hydrated = hydrateUnfreshLspErrorFiles(effectiveCwd, result.files, 2, activeLab ? { labPrefix: true } : undefined);
+      const displayResult = activeLab
+        ? rewriteLabLspResult(result, effectiveCwd, activeLab.labRoot)
+        : result;
       const combinedText = hydrated.blocks.length > 0
-        ? `${result.text}\n\n${hydrated.blocks.join("\n\n")}`
-        : result.text;
+        ? `${displayResult.text}\n\n${hydrated.blocks.join("\n\n")}`
+        : displayResult.text;
       const reply = withToolCallNormalizations(
         {
           content: [{ type: "text" as const, text: combinedText }],
           details: {
-            root: result.root,
-            files: result.files,
-            envelope: result.envelope,
+            root: activeLab ? "@lab" : displayResult.root,
+            files: displayResult.files,
+            envelope: displayResult.envelope,
             ...(hydrated.seen.length > 0 ? { seen: hydrated.seen } : {}),
           },
         },
         normalizations,
       );
       if (referenceTokenCount(reply.content[0].text) > 4_000) {
-        const fittedBase = fitLspReply(result.files, normalizations);
+        const fittedBase = fitLspReply(displayResult.files, normalizations);
         const withHydrated = hydrated.blocks.length > 0 ? `${fittedBase}\n\n${hydrated.blocks.join("\n\n")}` : fittedBase;
         reply.content[0].text = referenceTokenCount(withHydrated) <= 4_000 ? withHydrated : fittedBase;
       }
-      const structuredContent = structuredLspResult(result.files, result.envelope?.status);
+      const structuredContent = structuredLspResult(displayResult.files, displayResult.envelope?.status);
       return {
         ...reply,
         structuredContent,
@@ -214,6 +220,7 @@ export function hydrateUnfreshLspErrorFiles(
   cwd: string,
   files: readonly LspFileResult[],
   maxFiles = 2,
+  opts?: { labPrefix?: boolean },
 ): {
   blocks: string[];
   seen: Array<{ path: string; canonicalPath: string; tag: string; digest: string; intervals: Array<{ start: number; end: number }> }>;
@@ -262,7 +269,8 @@ export function hydrateUnfreshLspErrorFiles(
       }
       const snap = snapshots.record(canonPath, normalized, seenLines);
       const disp = displayPath(cwd, canonPath);
-      blocks.push(`[Hydrated · ${disp}:${errLine}#${snap.tag}]\n${excerptLines.join("\n")}`);
+      const headerDisp = opts?.labPrefix ? `@lab: ${disp}` : disp;
+      blocks.push(`[Hydrated · ${headerDisp}:${errLine}#${snap.tag}]\n${excerptLines.join("\n")}`);
       seen.push({
         path: disp,
         canonicalPath: canonPath,
@@ -275,6 +283,65 @@ export function hydrateUnfreshLspErrorFiles(
     }
   }
   return { blocks, seen };
+}
+
+function formatLspLabDisplayPath(
+  effectiveCwd: string,
+  labRoot: string,
+  filePath: string,
+): string {
+  const fromCwd = displayPath(effectiveCwd, filePath);
+  if (fromCwd && !fromCwd.startsWith("/") && !fromCwd.startsWith("..")) {
+    return `@lab: ${fromCwd}`;
+  }
+  const fromLabRoot = displayPath(labRoot, filePath);
+  if (fromLabRoot && !fromLabRoot.startsWith("/") && !fromLabRoot.startsWith("..")) {
+    return `@lab: ${fromLabRoot}`;
+  }
+  return filePath;
+}
+
+function rewriteLabLspResult(
+  result: LspValidationResult,
+  effectiveCwd: string,
+  labRoot: string,
+): LspValidationResult {
+  const pathMap = new Map<string, string>();
+  const files = result.files.map((file) => {
+    const formatted = formatLspLabDisplayPath(effectiveCwd, labRoot, file.path);
+    if (formatted !== file.path) pathMap.set(file.path, formatted);
+    return formatted !== file.path ? { ...file, path: formatted } : file;
+  });
+  const entries = [...pathMap.entries()].sort((a, b) => b[0].length - a[0].length);
+  const prefixes = [...new Set([result.root, effectiveCwd, labRoot])]
+    .filter((p) => typeof p === "string" && p.length > 0)
+    .sort((a, b) => b.length - a.length);
+  const rewriteText = (input: string): string => {
+    let out = input;
+    for (const [raw, formatted] of entries) {
+      out = out.split(raw).join(formatted);
+    }
+    for (const prefix of prefixes) {
+      const withSlash = prefix.endsWith("/") ? prefix : `${prefix}/`;
+      if (out.includes(withSlash)) {
+        out = out.split(withSlash).join("@lab: ");
+      }
+    }
+    return out;
+  };
+  const text = rewriteText(result.text);
+  const envelope = result.envelope
+    ? {
+        ...result.envelope,
+        diagnostics: result.envelope.diagnostics.map((d) => rewriteText(d)),
+      }
+    : undefined;
+  return {
+    ...result,
+    files,
+    text,
+    ...(envelope ? { envelope } : {}),
+  };
 }
 
 function renderProgress(progress: LspProgress): string {
