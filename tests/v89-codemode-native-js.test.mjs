@@ -421,7 +421,7 @@ test("L3.3 multi-cell V8 live-heap reuse & <=2 session-capped [reuse: ...] recei
     assert.equal(c3.isError ?? false, false, c3.content.map((c) => c.text).join("\n"));
     const c3AllText = c3.content.map((b) => b.text).join("\n");
     assert.ok(typeof c3.details.reuseHint === "string", `Expected reuseHint on details; got: ${c3AllText}`);
-    assert.match(c3.details.reuseHint, /^\[reuse: p2 already live on heap; fs preloaded — reuse bindings directly without re-declaring\]$/);
+    assert.match(c3.details.reuseHint, /^\[reuse: p2 already live on heap — reuse bindings directly without re-declaring\]$/);
     assert.ok(c3AllText.includes(c3.details.reuseHint), `Receipt footer should include reuse cue:\n${c3AllText}`);
 
     // Cell 4: 2nd redundant ambient import emits 2nd (final) cue
