@@ -66,6 +66,7 @@ export interface HtmlSelection extends Iterable<HtmlSelection> {
   attr(name: string): string | undefined;
   attrs(): Record<string, string>;
   table(): ExtractedTable[];
+  tables(): ExtractedTable[];
   jsonLd(): unknown[];
 }
 
@@ -77,6 +78,7 @@ export interface HtmlQueryHandle {
   title(): string;
   meta(): Record<string, string>;
   table(): ExtractedTable[];
+  tables(): ExtractedTable[];
   jsonLd(): unknown[];
 }
 
@@ -493,6 +495,9 @@ function createSelection(elements: readonly DomElement[], doc: DomDocument): Htm
     table(): ExtractedTable[] {
       return collectTablesFromElements(items).map(extractSingleTable);
     },
+    tables(): ExtractedTable[] {
+      return collectTablesFromElements(items).map(extractSingleTable);
+    },
     jsonLd(): unknown[] {
       return collectJsonLdFromElements(items);
     },
@@ -545,6 +550,7 @@ export function createHtmlQueryHandle(htmlString: string): HtmlQueryHandle {
       enumerable: true,
     },
     table: { value: () => createSelection(rootElements(), doc).table(), enumerable: true },
+    tables: { value: () => createSelection(rootElements(), doc).table(), enumerable: false },
     jsonLd: { value: () => createSelection(rootElements(), doc).jsonLd(), enumerable: true },
   });
 

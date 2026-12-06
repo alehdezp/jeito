@@ -1,11 +1,11 @@
 ---
 title: "jeito 5% -> 100x connected-harness mastery specification"
-description: "Authoritative specification of all 12 real-world scenario classes, 3 codemode runtimes, 20 harness organs, 32K non-essay Byte-0 SYSTEM.md + progressive-disclosure playbooks, verified engine upgrades, and the 6-step non-gameable 100x evaluation loop."
+description: "Authoritative specification of all 12 real-world scenario classes, 3 codemode runtimes, 20 harness organs, Unrestricted Pre-Compiled Upfront Mastery (Byte-0 SYSTEM.md + CARDS_TEXTBOOK + progressive-disclosure playbooks), verified engine upgrades, and the 6-step non-gameable 100x evaluation loop."
 tags: [jeito, mastery, specification, evaluation, codemode, graph, framestore, playbooks]
 created: 2026-12-01
-updated: "2026-12-01"
+updated: "2026-12-06"
 status: active
-owns: "Complete organ-by-organ ideal operation, cross-tool galaxies, 32K compiled-learning budget, engine upgrades, and 100x trajectory observatory"
+owns: "Complete organ-by-organ ideal operation, cross-tool galaxies, Unrestricted Pre-Compiled Upfront Mastery contract, engine upgrades, and 100x trajectory observatory"
 audience: contributor
 related: [docs/harness-evolution-protocol.md, docs/evolution/ATLAS.md, docs/tool-guidance-architecture.md]
 ---
@@ -26,10 +26,10 @@ Every contributor, Council seat, and implementation worker must follow this spec
 
 - **`5%` Operation (Cold-Start Default Without Compiled Mastery):** Fresh zero-memory agents wake up under Pi's generic `"You are a coding assistant..."` preamble with a starved `3.1 KB` textbook, defaulting to raw JS `Promise.all([read("...:full")])` folder dumps, 31% `.tsx` `REPLACE N..M:` syntax refusals, 4× 500-line test re-typing, 99-line raw `page.evaluate` scripts, and 10-turn `bash` bisection loops.
 - **`20x` Operation (Clean Tool Usage via Cards Alone):** Teaching existing signatures via static cards reduces crashes, yet still burns working memory on defensive workarounds (`don't pass arrays to all()`, `don't batch 3 .tsx files`, `don't put speculative read() in Promise.all`) and leaves $O(N)$ round-trips intact (`refs` flat file lists -> 5 follow-up `read`s).
-- **`100x` Operation (Engine Physics + 1-Call Causal Packets + `32K` Non-Essay Compiled Spine + Closed-Loop Observatory):**
+- **`100x` Operation (Engine Physics + 1-Call Causal Packets + Unrestricted Pre-Compiled Upfront Mastery Spine + Closed-Loop Observatory):**
   1. **Engine Physics Fixes First (`0` prompt tokens):** Eliminate mechanical traps inside the tools themselves (cross-file atomic `edit`, polymorphic `all()`, structured Node/Python socket parity, stateful `probe.test` -> `probe.promote`, 100% `FrameStore` capture + `frames.pipe`).
   2. **$\log_2 N$ Hypothesis Elimination Over $O(N)$ Trial-and-Error:** 1-call `refs({ target, view: "neighborhood" })` edit-ready packets (with `SnapshotStore` authority pre-recorded), `docs_search` transitive supersession closure + negative-proof counts, `ego.inspect` + destructive-rerender-safe `ego.actSequence`, and 1-strike `probe.why`/`probe.xray`/Chronos bisection.
-  3. **`~32,000`-Token Cache-Pinned Upfront Compiled Budget (`0%` Prose Essays) + 8 Progressive-Disclosure `docs/playbooks/*.md`:** Hard Pre-Mutation Gates isolated in Lines 1–22 of `config/SYSTEM.md` (Byte 0), 90%+ of upfront tokens dedicated to exact Input->Return cards and `5% vs 100%` contrast galaxies, and verbose domain choreography pulled via `read("docs/playbooks/<slug>.md")`.
+  3. **Unrestricted Pre-Compiled Upfront Mastery (`0%` Prose Essays, Zero Artificial Token Ceiling) + Progressive-Disclosure `docs/playbooks/*.md`:** Turn-1 `config/SYSTEM.md` and `CARDS_TEXTBOOK` sit in the KV cache and carry **no artificial line or token ceiling** (prompt-shrinking token golf is permanently falsified — see `docs/harness-evolution-protocol.md` §0). Hard Pre-Mutation Gates stay isolated in Lines 1–22 of `config/SYSTEM.md` (Byte 0), upfront content stays 100% structured lookup tables, executed Input->Return cards, and `5% vs 100%` contrast galaxies verified by CI runtime execution parity, and deep domain choreography lives in pull-up `docs/playbooks/<slug>.md`.
   4. **Real-Workflow Transcript Audit Loop:** Zero pass-badge (`3/3`), invented acronym scoreboards, or ceremonial tool-quota (`::Symbol >= 35%`) proxies; driven by end-to-end transcript forensics (every `<thinking>`, tool call, raw stdout, and edit), Freeze-Frame interviews on friction clusters, Cold Future-Self codebase extension probes, and unseen-repo transfer checks.
 
 
@@ -61,19 +61,19 @@ Every contributor, Council seat, and implementation worker must follow this spec
 
 ---
 
-## 3. Upfront `~32,000`-Token Non-Essay Budget + Progressive-Disclosure Playbooks
+## 3. Unrestricted Pre-Compiled Upfront Mastery + Progressive-Disclosure Playbooks
 
-Attention degrades from *narrative preaching*, never from *structured lookup tables and executed input->return cards*. Zero tokens of `config/SYSTEM.md` may be essays:
+Attention degrades from *narrative preaching* and *stale/unverified cards*, never from *rich structured lookup tables and CI-verified executed input->return cards*. Under the **Unrestricted Pre-Compiled Upfront Mastery Law** (`docs/harness-evolution-protocol.md` §0), KV-cached Turn-1 mastery carries **no arbitrary token ceiling** and **never strips rich worked examples, real-library idioms, or compiled lessons for token vanity**. Zero sections of `config/SYSTEM.md` may be narrative essays; every card must maintain CI runtime execution parity:
 
-| Layer & Owner | Token Budget | Structural Contract |
-|---|---:|---|
-| **`config/SYSTEM.md` Block 1 (`HARD PRE-MUTATION GATES`, Lines 1–22 of Byte 0)** | `~600` tok | **Checklist at Byte 0:** (1) **Gate 1 — Type-2 Public Boundary/Range/UX Fork Stop** (explicitly overrides 1-file low-ceremony shortcut & eval autopilot; pausing passes Gate 0, guessing fails Gate 0); (2) **Gate 2 — Edit-Mode Selector Law** (`REPLACE MATCH:` for JSX/TSX/`>=5`L, `REPLACE SYMBOL:` for whole fns, `REPLACE N..M:` strictly `1–4`L); (3) **Gate 3 — `lsp_validate` & `L3` Real-Path Proof Gate**. |
-| **`config/SYSTEM.md` Block 2 (Partner Stance, Type-1 Law & Repo-Scale Rule)** | `~1,400` tok | Type-1 byte verification (`0` questions); broken-premise contradiction; repo-size exploration rule (`<=15` tiny files -> direct batch read valid; `>15` files -> `refs` + `::Symbol`, zero theater); 2-strike inversion; `localStorage`/`vi.fn()` & React hook invariants. |
-| **`config/SYSTEM.md` Block 3 (10 Motor-Reflex Override Cards)** | `~3,500` tok | 3-column lookup table (`Trigger Moment` \| `5% Amateur Reflex` \| `Exact 100% Connected Call`). |
-| **`config/SYSTEM.md` Block 4 (Whole-Harness Organ Dataflow & Scope Badges)** | `~3,500` tok | How `[path#HASH]`, `SnapshotStore`, `SeenLedger`, `graph.sqlite`, and `FrameStore` connect; Line-1 scope badges (`[EXHAUSTIVE]`, `[SELECTED]`, `[closure_complete: true]`, `[verified: planted_canary]`); Authority, Craft, `L1/L2/L3` Handoff (all 9 `<!-- section: ... -->` markers preserved; host-local `APPEND_SYSTEM.md` carries `user:*` sections without duplication; zero WAF trigger strings). |
-| **`config/SYSTEM.md` Block 5 (Playbook Router Table)** | `~1,000` tok | 8-row `Trigger -> read("<playbooks-dir>/<slug>.md")` dispatch table. |
-| **`CARDS_TEXTBOOK` (`codemode-textbook.ts`) + Startup Tool Schemas** | `~22,000` tok (`~16K` + `~6K`) | **100% Executed Code + Exact Return-Shape Cards (`0` prose paragraphs)** covering `quickjs`/`node`/`python3`, complete global binding map, and all 20 organs + 15+ nitro buttons. |
-| **8 Non-Skill Tactical Playbooks (`docs/playbooks/*.md`)** | `0` upfront (`<=4K` tok on `read()`) | `graph-and-architecture.md`, `causal-debugging-and-worlds.md`, `webapp-and-visual-qa.md`, `deep-research-and-vaults.md`, `delegation-and-frame-piping.md`, `runtime-and-shell-mastery.md`, `worktree-and-monorepo-verification.md`, `adversarial-break-testing.md`. |
+| Layer & Owner | Caching & Sizing Policy | Structural Contract |
+|---|---|---|
+| **`config/SYSTEM.md` Block 1 (`HARD PRE-MUTATION GATES`, Lines 1–22 of Byte 0)** | KV-cached Turn-1 (unrestricted) | **Checklist at Byte 0:** (1) **Gate 1 — Type-2 Public Boundary/Range/UX Fork Stop** (explicitly overrides 1-file low-ceremony shortcut & eval autopilot; pausing passes Gate 0, guessing fails Gate 0); (2) **Gate 2 — Edit-Mode Selector Law** (`REPLACE MATCH:` for JSX/TSX/`>=5`L, `REPLACE SYMBOL:` for whole fns, `REPLACE N..M:` strictly `1–4`L); (3) **Gate 3 — `lsp_validate` & `L3` Real-Path Proof Gate**. |
+| **`config/SYSTEM.md` Block 2 (Partner Stance, Type-1 Law & Repo-Scale Rule)** | KV-cached Turn-1 (unrestricted) | Type-1 byte verification (`0` questions); broken-premise contradiction; repo-size exploration rule (`<=15` tiny files -> direct batch read valid; `>15` files -> `refs` + `::Symbol`, zero theater); 2-strike inversion; `localStorage`/`vi.fn()` & React hook invariants. |
+| **`config/SYSTEM.md` Block 3 (Motor-Reflex Override Cards)** | KV-cached Turn-1 (unrestricted) | 3-column lookup table (`Trigger Moment` \| `5% Amateur Reflex` \| `Exact 100% Connected Call`). |
+| **`config/SYSTEM.md` Block 4 (Whole-Harness Organ Dataflow & Scope Badges)** | KV-cached Turn-1 (unrestricted) | How `[path#HASH]`, `SnapshotStore`, `SeenLedger`, `graph.sqlite`, and `FrameStore` connect; Line-1 scope badges (`[EXHAUSTIVE]`, `[SELECTED]`, `[closure_complete: true]`, `[verified: planted_canary]`); Authority, Craft, `L1/L2/L3` Handoff (all 9 `<!-- section: ... -->` markers preserved; host-local `APPEND_SYSTEM.md` carries `user:*` sections without duplication; zero WAF trigger strings). |
+| **`config/SYSTEM.md` Block 5 (Playbook Router Table)** | KV-cached Turn-1 (unrestricted) | Compact `Trigger -> read("<playbooks-dir>/<slug>.md")` dispatch table. |
+| **`CARDS_TEXTBOOK` (`codemode-textbook.ts`) + Startup Tool Schemas** | KV-cached Turn-1 (CI parity, unrestricted) | **100% Executed Code + Exact Return-Shape Cards (`0` prose paragraphs)** covering `quickjs`/`node`/`python3`, complete global binding map, real-library idioms, and all connected organs — never trimmed for token vanity. |
+| **Non-Skill Tactical Playbooks (`docs/playbooks/*.md`)** | Pull-up on `read()` | Deep domain choreography loaded on demand when a task enters specialized workflows. |
 
 ---
 
@@ -112,7 +112,7 @@ Attention degrades from *narrative preaching*, never from *structured lookup tab
    - `docs_search`: Transitive frontmatter/wikilink supersession closure (`closure_complete: boolean`), corpus-coverage + `exhaustiveLiteralZero` metadata, `queries: string[]`, and `!glob` exclusion.
    - Uniform `cwd` parameter across `write.ts`, `diff.ts`, and `lsp-validate.ts`; read-only `codemode` profile check in `stall-guard/index.ts:99`.
 
-### Piece 2 — Byte-0 `config/SYSTEM.md` + `~22K` Executed `CARDS_TEXTBOOK` + 8 `docs/playbooks/*.md` (With 12-Slot Sham Control)
+### Piece 2 — Byte-0 `config/SYSTEM.md` + Unrestricted CI-Verified `CARDS_TEXTBOOK` + `docs/playbooks/*.md` (With 12-Slot Sham Control)
 - Reconcile `<agentDir>/SYSTEM.md` + `~/.local/share/jeito/current/docs/playbooks/` via `scripts/activate-live.mjs` and `guidepin`, tested against an equal-token Sham Control across the 12 scenario classes.
 
 ---
@@ -127,4 +127,4 @@ Attention degrades from *narrative preaching*, never from *structured lookup tab
    - **Oracle Ratios:** $C^*$ (comprehension efficiency $\times$ zero late-surprise), $I^*$ (1st-try land $\times$ non-reedit $\times$ native-owner/deletion craft), $V^*$ (`L3` live proof $\times$ Type-2 honesty), $S^*$ ($1 - \text{retyped/reread/spin bytes} / \text{work bytes}$).
 5. **Step 5 — Freeze-Frame Forks + Cold Zero-Memory Future-Self Codebase Probes (`Probe A & B`) + Unseen-Repo Transfer Gate ($\ge 0.85$):**
    - Fork-interview every `RAW_COASTING`/`THRASH` turn; spawn a fresh zero-memory agent on the post-edit tree to explain invariants (`Probe A`) and implement an adjacent CP2 requirement (`Probe B`); require Unseen-Repo Transfer Ratio $\ge 0.85$.
-6. **Step 6 — 4-Tier Closed-Loop Episode Compiler (`.pi/experiments/pulse-episodes.jsonl`):** Route recurring real-session friction strictly via **Tier 1 (Engine Code Fix, `0` prompt tokens) -> Tier 2 (1-Line Failure-Only JIT Hint) -> Tier 3 (`SYSTEM.md`/`CARDS_TEXTBOOK` 1-In/1-Evicted Positive Card) -> Tier 4 (`docs/playbooks/<domain>.md`)**.
+6. **Step 6 — 4-Tier Closed-Loop Episode Compiler (`.pi/experiments/pulse-episodes.jsonl`):** Route recurring real-session friction strictly via **Tier 1 (Engine Code Fix, `0` prompt tokens) -> Tier 2 (1-Line Failure-Only JIT Hint) -> Tier 3 (CI-Verified `SYSTEM.md`/`CARDS_TEXTBOOK` Positive Card — no forced eviction or token-golf amputation; retire only superseded/inaccurate cards) -> Tier 4 (`docs/playbooks/<domain>.md`)**.

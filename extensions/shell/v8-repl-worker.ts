@@ -28,6 +28,7 @@ import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
 import { createEgoSpaceClient, createEgoTabClient } from "./codemode-ego.ts";
 import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
+import { createHtmlQueryHandle } from "./html-dom.ts";
 import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
 import { V8FramesBridge } from "./v8-frames-bridge.ts";
@@ -1304,6 +1305,7 @@ interface EvalCallContext {
   wsLoadedNames?: Set<string>;
   staleNotices?: string[];
   recentToolResults?: Map<string, unknown>;
+  gitRefShaCache?: Map<string, string>;
 }
 
 const evalAls = new AsyncLocalStorage<EvalCallContext>();
@@ -1897,6 +1899,60 @@ const workerLabRoots = new Map<string, string>();
 const gitRootCache = new Map<string, string | null>();
 const gitTreeObjectCache = new Map<string, string | null>();
 const VALID_WORLD_GIT_REF_RE = /^[A-Za-z0-9._/@^~:-]{1,128}$/;
+const FULL_GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function invalidateEvalGitRefCache(): void {
+  evalAls.getStore()?.gitRefShaCache?.clear();
+}
+
+function resolveGitCommitSha(repoRoot: string, ref: string): string {
+  if (!ref || ref.startsWith("-") || !VALID_WORLD_GIT_REF_RE.test(ref) || ref.includes("..")) {
+    throw new Error(`Invalid git rev in import specifier: '${ref}'`);
+  }
+  if (FULL_GIT_SHA_RE.test(ref)) {
+    return ref.toLowerCase();
+  }
+  const active = evalAls.getStore();
+  const cacheKey = `${repoRoot}\0${ref}`;
+  if (active?.gitRefShaCache?.has(cacheKey)) {
+    return active.gitRefShaCache.get(cacheKey)!;
+  }
+  let resolved = "";
+  try {
+    resolved = execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    try {
+      resolved = execFileSync("git", ["rev-parse", "--verify", `${ref}^{tree}`], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      resolved = "";
+    }
+  }
+  if (!resolved) return ref;
+  const canonical = resolved.toLowerCase();
+  if (active) {
+    active.gitRefShaCache ??= new Map();
+    active.gitRefShaCache.set(cacheKey, canonical);
+  }
+  return canonical;
+}
+
+function resolveWorldTagForCwd(tag: WorldSpecifierTag | null, cwd: string): WorldSpecifierTag | null {
+  if (!tag || !tag.rev || tag.rev.startsWith("@lab") || FULL_GIT_SHA_RE.test(tag.rev)) {
+    return tag;
+  }
+  const gitRoot = resolveGitRootCached(cwd);
+  if (!gitRoot) return tag;
+  const resolvedRev = resolveGitCommitSha(gitRoot, tag.rev);
+  return resolvedRev === tag.rev ? tag : { ...tag, rev: resolvedRev };
+}
 
 interface WorldSpecifierTag {
   rev?: string;
@@ -1953,11 +2009,12 @@ function readGitShowCached(repoRoot: string, ref: string, repoRelPath: string): 
   if (!ref || ref.startsWith("-") || !VALID_WORLD_GIT_REF_RE.test(ref) || ref.includes("..")) {
     throw new Error(`Invalid git rev in import specifier: '${ref}'`);
   }
+  const resolvedRef = resolveGitCommitSha(repoRoot, ref);
   const normRel = repoRelPath.replace(/\\/g, "/").replace(/^\.\//, "");
-  const key = `${repoRoot}\0${ref}\0${normRel}`;
+  const key = `${repoRoot}\0${resolvedRef}\0${normRel}`;
   if (gitTreeObjectCache.has(key)) return gitTreeObjectCache.get(key)!;
   try {
-    const content = execFileSync("git", ["show", `${ref}:${normRel}`], {
+    const content = execFileSync("git", ["show", `${resolvedRef}:${normRel}`], {
       cwd: repoRoot,
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
@@ -2077,7 +2134,7 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
       const activeCwd = evalAls.getStore()?.cwd || defaultCwd;
       const explicitWorldTag = parseWorldTagFromQuery(specifier);
       const parentWorldTag = parseWorldTagFromQuery(context.parentURL);
-      const worldTag = explicitWorldTag ?? parentWorldTag;
+      const worldTag = resolveWorldTagForCwd(explicitWorldTag ?? parentWorldTag, activeCwd);
       if (!readOnly && specifier.includes("__jeito_probe=")) {
         const effectiveCtx = context.parentURL?.includes("v8-repl-worker.ts")
           ? { ...context, parentURL: pathToFileURL(join(activeCwd, "__repl__.ts")).href }
@@ -2402,9 +2459,10 @@ async function resolveAndImport(
   const active = evalAls.getStore();
   const cwd = active?.cwd || defaultCwd;
   const sessionDir = active?.sessionDir || defaultSessionDir;
-  const specWorldTag = opts?.patchId
+  const rawWorldTag = opts?.patchId
     ? { patchId: opts.patchId, patchVer: String(opts.patchVersion ?? 1) }
     : parseWorldTagFromQuery(specifier);
+  const specWorldTag = resolveWorldTagForCwd(rawWorldTag, cwd);
   const qIdxTop = specifier.indexOf("?");
   const bareSpecifierTop = qIdxTop >= 0 ? specifier.slice(0, qIdxTop) : specifier;
   const querySuffixTop = qIdxTop >= 0 ? specifier.slice(qIdxTop) : "";
@@ -2986,6 +3044,7 @@ export class V8ReplEngine {
       ? undefined
       : (() => {
           const recordShFrame = async (res: { id: string; command: string; exitCode: number; stdout: string; stderr: string; output: string; durationMs: number }, boundCwd: string) => {
+            invalidateEvalGitRefCache();
             if (!this.hostCall) return;
             try {
               await this.hostCall("sh.recordFrame", {
@@ -3099,6 +3158,7 @@ export class V8ReplEngine {
       tmpdir: nodeOs.tmpdir,
       createHash: nodeCrypto.createHash,
       randomUUID: nodeCrypto.randomUUID,
+      parseHTML: (htmlString: string) => createHtmlQueryHandle(htmlString),
       readFileSync: GUARDED_FS.readFileSync,
       existsSync: GUARDED_FS.existsSync,
       readdirSync: GUARDED_FS.readdirSync,
@@ -3233,6 +3293,9 @@ export class V8ReplEngine {
       if (Array.isArray(res.mutatedPaths) && res.mutatedPaths.length > 0) {
         this.notifyRepoMutation(res.mutatedPaths, this.currentEpoch + 1);
       }
+      if (tool === "bash" || tool === "sh" || tool.startsWith("git.")) {
+        invalidateEvalGitRefCache();
+      }
       if (!res.ok) {
         const hasStructuredObj =
           res.value !== undefined
@@ -3246,10 +3309,9 @@ export class V8ReplEngine {
         const isHardRefusal = (s: string): boolean =>
           /^\s*INVALID CALL:/i.test(s)
           || /\b(?:Host tool .* not connected|Host tool .* unavailable|Bridge op .* unavailable|capability denied|Security refusal|Secret workspace path refused|Caller-supplied .* disallowed|Unknown tool)\b/i.test(s);
-        if (hasStructuredObj && !isHardRefusal(errText) && !isHardRefusal(valErr)) {
-          return res.value;
+        if (!hasStructuredObj || isHardRefusal(errText) || isHardRefusal(valErr)) {
+          throw new Error(res.error || `Tool '${tool}' failed`);
         }
-        throw new Error(res.error || `Tool '${tool}' failed`);
       }
       const activeCwd = store?.cwd || this.defaultCwd;
       const decorated = decorateToolResult(tool, res.value, {
@@ -3276,6 +3338,8 @@ export class V8ReplEngine {
         payload = { [defaultStringKey]: arg, ...(extra && typeof extra === "object" ? extra : {}) };
       } else if (Array.isArray(arg) && (toolName === "read" || toolName === "lsp_validate")) {
         payload = { paths: extractPathArrayInput(arg), ...(extra && typeof extra === "object" ? extra : {}) };
+      } else if (Array.isArray(arg) && toolName === "web_fetch") {
+        payload = { urls: arg, ...(extra && typeof extra === "object" ? extra : {}) };
       } else if (arg && typeof arg === "object" && !Array.isArray(arg) && toolName === "refs" && !("target" in (arg as Record<string, unknown>)) && typeof (arg as Record<string, unknown>).path === "string") {
         payload = { target: String((arg as Record<string, unknown>).path), ...(extra && typeof extra === "object" ? extra : {}) };
       } else if (arg && typeof arg === "object" && !Array.isArray(arg) && toolName === "lsp_validate" && !("paths" in (arg as Record<string, unknown>)) && typeof (arg as Record<string, unknown>).path === "string") {
@@ -3473,6 +3537,8 @@ export class V8ReplEngine {
     };
     globals.lsp_validate = makeToolFn("lsp_validate", "paths");
     globals.jobs = makeToolFn("jobs", "id");
+    globals.web_fetch = makeToolFn("web_fetch", "urls");
+    globals.web_search = makeToolFn("web_search", "query");
     const PROXY_RESERVED_PROPS = new Set([
       "then",
       "catch",
@@ -3955,7 +4021,28 @@ export class V8ReplEngine {
     globals.docs = makeNamespaceProxy("docs");
     globals.visual = makeNamespaceProxy("visual");
     globals.delta = makeNamespaceProxy("delta");
-    globals.web = makeNamespaceProxy("web");
+    const webFallbackProxy = makeNamespaceProxy("web");
+    globals.web = new Proxy(webFallbackProxy, {
+      get(t, prop, recv) {
+        if (prop === "fetch") {
+          return async (urls: unknown, opts?: Record<string, unknown>) => {
+            if (urls && typeof urls === "object" && !Array.isArray(urls)) {
+              return invokeHostTool("web_fetch", { ...(urls as Record<string, unknown>), ...(opts ?? {}) });
+            }
+            return invokeHostTool("web_fetch", { urls: Array.isArray(urls) ? urls : [urls], ...(opts ?? {}) });
+          };
+        }
+        if (prop === "search") {
+          return async (query: unknown, opts?: Record<string, unknown>) => {
+            if (query && typeof query === "object" && !Array.isArray(query)) {
+              return invokeHostTool("web_search", { ...(query as Record<string, unknown>), ...(opts ?? {}) });
+            }
+            return invokeHostTool("web_search", { query, ...(opts ?? {}) });
+          };
+        }
+        return Reflect.get(t, prop, recv);
+      },
+    });
     globals.survey = makeNamespaceProxy("survey");
     const labBaseProxy = makeNamespaceProxy("lab");
     globals.lab = new Proxy(labBaseProxy, {
@@ -4250,6 +4337,7 @@ export class V8ReplEngine {
   }
 
   notifyRepoMutation(paths: string[], epoch?: number): void {
+    invalidateEvalGitRefCache();
     if (typeof epoch === "number" && epoch > this.currentEpoch) {
       this.currentEpoch = epoch;
     } else {

@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-tui": "0.82.1",
+    "linkedom": "^0.16.0",
     "typescript": "^5.8.0"
   },
   "peerDependencies": {

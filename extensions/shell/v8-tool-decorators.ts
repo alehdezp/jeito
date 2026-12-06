@@ -2,6 +2,7 @@
 // for V8 REPL tool returns, `last.<tool>`, `$frame()`, and `s.last`.
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { createHtmlQueryHandle, type HtmlQueryHandle } from "./html-dom.ts";
 
 export const COLLECTION_DELEGATE_METHODS = [
   "map",
@@ -138,14 +139,65 @@ function readUnclippedTextForReadResult(
   if (!pathStr) return undefined;
   const { barePath, hasPartialSelector } = stripReadSelector(pathStr);
   if (hasPartialSelector || !barePath) return undefined;
+  return readSafeDiskFile(barePath, opts);
+}
+
+function readSafeDiskFile(
+  filePath: string,
+  opts?: DecorateToolOptions,
+): string | undefined {
+  const clean = filePath.trim();
+  if (!clean) return undefined;
   if (typeof opts?.readDiskFile === "function") {
-    return opts.readDiskFile(barePath);
+    return opts.readDiskFile(clean);
   }
-  const abs = isAbsolute(barePath) ? barePath : (opts?.cwd ? resolve(opts.cwd, barePath) : resolve(barePath));
+  const abs = isAbsolute(clean) ? clean : (opts?.cwd ? resolve(opts.cwd, clean) : resolve(clean));
   try {
     if (existsSync(abs)) return readFileSync(abs, "utf8");
   } catch {}
   return undefined;
+}
+
+const MARKUP_EXT_RE = /\.(?:html?|xhtml|svg|xml)(?:[:?#]|$)/i;
+
+function attachDomDecorators(
+  rec: Record<string, unknown>,
+  getHtmlSource: (self: Record<string, unknown>) => string,
+): void {
+  let cachedHtml: string | undefined;
+  let cachedHandle: HtmlQueryHandle | undefined;
+  const getDom = (self: Record<string, unknown>): HtmlQueryHandle => {
+    const html = getHtmlSource(self);
+    if (cachedHandle && cachedHtml === html) return cachedHandle;
+    cachedHtml = html;
+    cachedHandle = createHtmlQueryHandle(html);
+    return cachedHandle;
+  };
+  defineNonEnum(rec, "dom", {
+    value(this: Record<string, unknown>) {
+      return getDom(this);
+    },
+  });
+  defineNonEnum(rec, "$", {
+    value(this: Record<string, unknown>, selector?: unknown) {
+      return getDom(this)(selector as any);
+    },
+  });
+  defineNonEnum(rec, "tables", {
+    value(this: Record<string, unknown>) {
+      return getDom(this).table();
+    },
+  });
+  defineNonEnum(rec, "table", {
+    value(this: Record<string, unknown>) {
+      return getDom(this).table();
+    },
+  });
+  defineNonEnum(rec, "jsonLd", {
+    value(this: Record<string, unknown>) {
+      return getDom(this).jsonLd();
+    },
+  });
 }
 
 /**
@@ -247,6 +299,29 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
     value(this: Record<string, unknown>) {
       return getSource(this);
     },
+  });
+  attachDomDecorators(rec, (self) => {
+    const isSummarized =
+      self.summarized === true
+      || self.complete === false
+      || self.status === "summarized"
+      || self.truncated === true
+      || typeof self.blobPath === "string";
+    if (isSummarized) {
+      if (typeof self.blobPath === "string" && existsSync(self.blobPath)) {
+        try {
+          return readFileSync(self.blobPath, "utf8");
+        } catch {}
+      }
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string") return diskRaw;
+    }
+    if (typeof self.rawText === "string") return self.rawText;
+    if (typeof self.path === "string" && typeof self.text === "string" && self.text.startsWith("[")) {
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string") return diskRaw;
+    }
+    return getSource(self);
   });
   return obj;
 }
@@ -540,6 +615,50 @@ export function decorateRawOutputResult<T>(
   return obj;
 }
 
+/**
+ * Decorate `web_fetch()` (and `last.web_fetch`) results and each child `pages[i]`:
+ * - Preserves non-enumerable collection methods over `.pages`.
+ * - Lazily reads `htmlCachePath` (or `.html`/`.htm`/`.svg`/`.xml` `cachePath`) from disk
+ *   on first `.$()`, `.dom()`, `.tables()`, `.table()`, or `.jsonLd()` call (respecting secret-path refusal).
+ */
+export function decorateWebFetchResult<T>(obj: T, opts?: DecorateToolOptions): T {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const rec = obj as Record<string, unknown>;
+  const readPageHtml = (page: Record<string, unknown>): string | undefined => {
+    if (typeof page.htmlCachePath === "string" && page.htmlCachePath.trim()) {
+      const raw = readSafeDiskFile(page.htmlCachePath, opts);
+      if (typeof raw === "string") return raw;
+    }
+    if (typeof page.cachePath === "string" && MARKUP_EXT_RE.test(page.cachePath.trim())) {
+      const raw = readSafeDiskFile(page.cachePath, opts);
+      if (typeof raw === "string") return raw;
+    }
+    if (typeof page.rawHtml === "string") return page.rawHtml;
+    if (typeof page.html === "string") return page.html;
+    return undefined;
+  };
+  if (Array.isArray(rec.pages)) {
+    for (const page of rec.pages) {
+      if (page && typeof page === "object" && !Array.isArray(page)) {
+        attachDomDecorators(page as Record<string, unknown>, (self) => readPageHtml(self) ?? "");
+      }
+    }
+  }
+  decorateCollectionResult(rec, "pages");
+  attachDomDecorators(rec, (self) => {
+    if (Array.isArray(self.pages)) {
+      for (const page of self.pages) {
+        if (page && typeof page === "object" && !Array.isArray(page)) {
+          const html = readPageHtml(page as Record<string, unknown>);
+          if (typeof html === "string") return html;
+        }
+      }
+    }
+    return readPageHtml(self) ?? "";
+  });
+  return obj;
+}
+
 /** Unified tool-output decorator used across V8 `invokeHostTool`, `last.*`, `$frame()`, and `s.last`. */
 export function decorateToolResult<T>(toolName: string, value: T, opts?: DecorateToolOptions): T {
   if (!value || typeof value !== "object") return value;
@@ -551,7 +670,7 @@ export function decorateToolResult<T>(toolName: string, value: T, opts?: Decorat
   if (norm === "refs") return decorateRefsResult(value);
   if (norm === "diff" || norm === "git.diff") return decorateDiffResult(value);
   if (norm === "web_search" || norm === "web.search") return decorateCollectionResult(value, "results");
-  if (norm === "web_fetch" || norm === "web.fetch") return decorateCollectionResult(value, "pages");
+  if (norm === "web_fetch" || norm === "web.fetch") return decorateWebFetchResult(value, opts);
   if (norm === "git.log") return decorateCollectionResult(value, "commits");
   if (norm === "bash" || norm === "sh" || norm === "frames.last") return decorateRawOutputResult(value);
   return value;

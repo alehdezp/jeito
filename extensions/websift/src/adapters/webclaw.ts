@@ -257,8 +257,37 @@ async function fetchRawHtmlSidecar(
       try { await response.body?.cancel(); } catch { /* ignore */ }
       return undefined;
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_HTML_SIDECAR_BYTES) return undefined;
+    let bytes: Uint8Array;
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_HTML_SIDECAR_BYTES) {
+            try { await reader.cancel(); } catch { /* ignore */ }
+            return undefined;
+          }
+          chunks.push(value);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+      if (totalBytes === 0) return undefined;
+      bytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_HTML_SIDECAR_BYTES) return undefined;
+    }
     return new TextDecoder().decode(bytes);
   } catch {
     return undefined;

@@ -1480,6 +1480,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         }
       } else if (toolName === "web_fetch") {
         const pages = event?.structuredContent?.pages ?? event?.details?.pages;
+        const webCwd = callMeta?.cwd ?? ctx?.cwd ?? process.cwd();
         let recordedAny = false;
         if (Array.isArray(pages) && pages.length > 0) {
           for (let i = 0; i < pages.length; i++) {
@@ -1488,6 +1489,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             const label = typeof page?.title === "string" && page.title
               ? page.title
               : (typeof page?.url === "string" && page.url ? page.url : `web_fetch page ${i + 1}`);
+            const isLastPage = i === pages.length - 1;
+            const structuredForRow = isLastPage
+              ? (event?.structuredContent ?? { status: "success", text: joinedText, pages })
+              : { status: typeof page?.status === "string" ? page.status : "ok", text: typeof page?.text === "string" ? page.text : joinedText, pages: [page] };
             if (cachePath) {
               frames.record({
                 kind: "tool",
@@ -1497,6 +1502,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
                 trust: "untrusted_web",
                 externalPath: cachePath,
                 payload: typeof page?.text === "string" ? page.text : joinedText,
+                structuredJson: structuredForRow,
+                cwd: webCwd,
                 label,
               });
               recordedAny = true;
@@ -1509,6 +1516,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
                 aliases: ["web:last", "last:web_fetch"],
                 trust: "untrusted_web",
                 payload: pageBody,
+                structuredJson: structuredForRow,
+                cwd: webCwd,
                 label,
               });
               recordedAny = true;
@@ -1523,6 +1532,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             aliases: ["web:last", "last:web_fetch"],
             trust: "untrusted_web",
             payload: joinedText,
+            ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : {}),
+            cwd: webCwd,
           });
           recordedAny = true;
         }
@@ -1559,7 +1570,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           frames.record({ kind: "tool", tool: "read", trust: "tool", sourceWorkspacePath: secretPath });
           markInnerRecorded("read");
         } else if (joinedText.trim()) {
-          frames.record({ kind: "tool", tool: "read", trust: "tool", payload: joinedText });
+          frames.record({
+            kind: "tool",
+            tool: "read",
+            trust: "tool",
+            payload: joinedText,
+            ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : {}),
+            cwd: readBaseCwd,
+          });
           markInnerRecorded("read");
         }
       } else if (toolName === "mcp__t3-code__delegate_task" || toolName === "t3_thread_send" || toolName === "mcp__t3-code__t3_thread_send") {

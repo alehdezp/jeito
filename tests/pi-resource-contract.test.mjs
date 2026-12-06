@@ -348,6 +348,23 @@ test("lab-workspace.ts shipping copies are 100% byte-identical to shared/lab-wor
   }
 });
 
+test("html-dom.ts shipping copies are 100% byte-identical to shared/html-dom.ts", () => {
+  const canonicalPath = join(SUITE_ROOT, "shared", "html-dom.ts");
+  const canonicalBytes = readFileSync(canonicalPath);
+  const shippingCopies = [
+    join(SUITE_ROOT, "extensions", "websift", "src", "html-dom.ts"),
+    join(SUITE_ROOT, "extensions", "shell", "html-dom.ts"),
+  ];
+  for (const copyPath of shippingCopies) {
+    const copyBytes = readFileSync(copyPath);
+    assert.equal(
+      copyBytes.equals(canonicalBytes),
+      true,
+      `${copyPath} must be byte-identical to shared/html-dom.ts`,
+    );
+  }
+});
+
 test("zero source files under extensions/*/ escape their workspace root into shared/", () => {
   const escapeRe = /from\s+["'](?:\.\.\/)+shared\//;
   const skipDirs = new Set(["node_modules", ".runtime", "vendor", "dist", "target", ".git", ".tmp"]);
@@ -366,6 +383,26 @@ test("zero source files under extensions/*/ escape their workspace root into sha
   };
   walk(join(SUITE_ROOT, "extensions"));
   assert.deepEqual(offenders, [], `workspace-escaping shared/ imports found: ${offenders.join(", ")}`);
+});
+
+test("zero runtime source files under extensions/shell/ escape into sibling extensions/", () => {
+  const escapeSiblingRe = /(?:from|import)\s*\(?\s*["'](?:\.\.\/)+(?:websift|codeweave-pi|guidepin|tooltap|draft-lift|fff-search|stall-guard|blocklist|idle-hibernate)\//;
+  const skipDirs = new Set(["node_modules", ".runtime", "vendor", "dist", "target", ".git", ".tmp", "tests"]);
+  const offenders = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name)) walk(join(dir, entry.name));
+      } else if (/\.(?:[cm]?[jt]sx?)$/.test(entry.name) && !/\.(?:test|spec)\.[^.]+$/i.test(entry.name)) {
+        const full = join(dir, entry.name);
+        const src = readFileSync(full, "utf8");
+        if (escapeSiblingRe.test(src)) offenders.push(full);
+      }
+    }
+  };
+  walk(join(SUITE_ROOT, "extensions", "shell"));
+  assert.deepEqual(offenders, [], `extensions/shell/ runtime files must stay standalone without sibling-extension imports: ${offenders.join(", ")}`);
 });
 
 test("zero codeweave-pi source files open graph.sqlite via node:sqlite / DatabaseSync (SIGBUS prevention)", () => {
