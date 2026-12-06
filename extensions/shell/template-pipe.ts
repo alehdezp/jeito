@@ -492,17 +492,29 @@ export function expandFileWriteContent(
   return expandSingleHop(content, store, opts, (tok) => tok.text);
 }
 
+const WHOLE_PIPE_TOKEN_RE = /^\{\{@([a-z][a-z0-9_-]*):([^}\r\n]+)\}\}$/;
+const WHOLE_DRAFT_TOKEN_LINE_RE = /^\{\{@draft:([^}\r\n]+)\}\}$/;
+
 /**
- * Expand `{{@<ns>:<selector>}}` strictly inside `+` lines of an `edit` program.
- * NEVER expands `-` lines, `' '` context lines, headers, or directives!
+ * Expand `{{@<ns>:<selector>}}` in an `edit` program:
+ * - When the entire `edit` input is a single `{{@<ns>:<selector>}}` token (e.g. `{{@draft:last.input}}`)
+ *   or contains a standalone `{{@draft:...}}` line outside diff hunks, expand it raw BEFORE `patch-parser`
+ *   validates `[PATH#HASH]` on Line 1.
+ * - Inside normal edit programs, expand `{{@<ns>:<selector>}}` strictly inside `+` lines
+ *   (NEVER expanding `-` lines, `' '` context lines, headers, or directives).
  */
 export function expandEditPlusLines(
   editInput: string,
   store: EvidenceStore,
   opts: PipeExpandOptions = {},
 ): { expanded: boolean; text: string; tokens: ResolvedPipeToken[] } {
-  if (typeof editInput !== "string" || !editInput.includes("{{@")) {
+  if (typeof editInput !== "string" || (!editInput.includes("{{@") && !editInput.includes("\\{{@"))) {
     return { expanded: false, text: editInput, tokens: [] };
+  }
+  const trimmed = editInput.trim();
+  if (WHOLE_PIPE_TOKEN_RE.test(trimmed)) {
+    const res = expandSingleHop(trimmed, store, opts, (tok) => tok.text);
+    return { expanded: res.expanded, text: res.text, tokens: res.tokens };
   }
   const lines = editInput.split(/\r?\n/);
   let expandedAny = false;
@@ -510,6 +522,16 @@ export function expandEditPlusLines(
   const outLines: string[] = [];
   for (const line of lines) {
     if (!line.startsWith("+")) {
+      const trimmedLine = line.trim();
+      if (!line.startsWith("-") && !line.startsWith(" ") && WHOLE_DRAFT_TOKEN_LINE_RE.test(trimmedLine)) {
+        const res = expandSingleHop(trimmedLine, store, opts, (tok) => tok.text);
+        if (res.expanded) {
+          expandedAny = true;
+          allTokens.push(...res.tokens);
+          outLines.push(res.text);
+          continue;
+        }
+      }
       outLines.push(line);
       continue;
     }

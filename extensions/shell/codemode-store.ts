@@ -14,6 +14,7 @@ export interface CodemodeCellRecord {
   code: string;
   interpreter: CodemodeCellInterpreter;
   cwd?: string;
+  data?: Record<string, unknown>;
   ok?: boolean;
   updatedAt: number;
   clonedFrom?: string;
@@ -697,6 +698,7 @@ export class CodemodeCellStore {
   private lastMtimeMs = -1;
   private lastSize = -1;
   private lastIno = -1;
+  private readonly cellDataById = new Map<string, Record<string, unknown>>();
 
   constructor(dir: string) {
     this.dir = dir;
@@ -728,15 +730,20 @@ export class CodemodeCellStore {
         for (const item of list) {
           if (!item || typeof item !== "object") continue;
           if (typeof item.id !== "string" || typeof item.code !== "string") continue;
+          const recData = item.data && typeof item.data === "object" && !Array.isArray(item.data)
+            ? (item.data as Record<string, unknown>)
+            : undefined;
           const rec: CodemodeCellRecord = {
             id: item.id,
             code: item.code,
             interpreter: normalizeInterpreter(item.interpreter),
             ...(typeof item.cwd === "string" && item.cwd ? { cwd: item.cwd } : {}),
+            ...(recData ? { data: recData } : {}),
             ...(typeof item.ok === "boolean" ? { ok: item.ok } : {}),
             updatedAt: typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
             ...(typeof item.clonedFrom === "string" && item.clonedFrom ? { clonedFrom: item.clonedFrom } : {}),
           };
+          if (recData) this.cellDataById.set(rec.id, recData);
           loaded.push(rec);
           const n = parseCellNumber(rec.id);
           if (!rec.clonedFrom && Number.isSafeInteger(n) && n < CODEMODE_CELL_NUMBER_MAX && n > maxNum) maxNum = n;
@@ -759,7 +766,8 @@ export class CodemodeCellStore {
 
   private trimToBudget(): PersistedCellsFile {
     while (this.cells.length > CODEMODE_CELLS_MAX_COUNT) {
-      this.cells.shift();
+      const dropped = this.cells.shift();
+      if (dropped) this.cellDataById.delete(dropped.id);
     }
     let payload: PersistedCellsFile = {
       version: 1,
@@ -767,8 +775,27 @@ export class CodemodeCellStore {
       cells: this.cells,
     };
     let serialized = JSON.stringify(payload);
+    if (Buffer.byteLength(serialized, "utf8") > CODEMODE_CELLS_MAX_BYTES) {
+      for (let i = 0; i < this.cells.length - 1; i++) {
+        if (this.cells[i]?.data) {
+          const { data: _omitted, ...rest } = this.cells[i]!;
+          this.cells[i] = rest;
+          serialized = JSON.stringify(payload);
+          if (Buffer.byteLength(serialized, "utf8") <= CODEMODE_CELLS_MAX_BYTES) break;
+        }
+      }
+    }
+    if (Buffer.byteLength(serialized, "utf8") > CODEMODE_CELLS_MAX_BYTES && this.cells.length > 0) {
+      const lastIdx = this.cells.length - 1;
+      if (this.cells[lastIdx]?.data) {
+        const { data: _omitted, ...rest } = this.cells[lastIdx]!;
+        this.cells[lastIdx] = rest;
+        serialized = JSON.stringify(payload);
+      }
+    }
     while (this.cells.length > 0 && Buffer.byteLength(serialized, "utf8") > CODEMODE_CELLS_MAX_BYTES) {
-      this.cells.shift();
+      const dropped = this.cells.shift();
+      if (dropped) this.cellDataById.delete(dropped.id);
       payload = { version: 1, nextCellNumber: this.nextCellNumber, cells: this.cells };
       serialized = JSON.stringify(payload);
     }
@@ -801,15 +828,20 @@ export class CodemodeCellStore {
     return this.nextCellNumber;
   }
 
+  private hydrateRecord(rec: CodemodeCellRecord): CodemodeCellRecord {
+    const data = rec.data ?? this.cellDataById.get(rec.id);
+    return data ? { ...rec, data } : { ...rec };
+  }
+
   get(id: string): CodemodeCellRecord | undefined {
     this.syncFromDisk();
     const found = this.cells.find((c) => c.id === id);
-    return found ? { ...found } : undefined;
+    return found ? this.hydrateRecord(found) : undefined;
   }
 
   list(): CodemodeCellRecord[] {
     this.syncFromDisk();
-    return this.cells.map((c) => ({ ...c }));
+    return this.cells.map((c) => this.hydrateRecord(c));
   }
 
   /** Save a newly executed script under a monotonic cm-N id. */
@@ -818,6 +850,7 @@ export class CodemodeCellStore {
     opts: {
       interpreter?: CodemodeCellInterpreter;
       cwd?: string;
+      data?: Record<string, unknown>;
       ok?: boolean;
       isTakenId?: (id: string) => boolean;
     } = {},
@@ -837,17 +870,30 @@ export class CodemodeCellStore {
         candidate = allocCandidate();
         spins++;
       }
+      const cleanData = opts.data && typeof opts.data === "object" && !Array.isArray(opts.data)
+        ? opts.data
+        : undefined;
+      let inlineData: Record<string, unknown> | undefined;
+      if (cleanData) {
+        this.cellDataById.set(candidate, cleanData);
+        try {
+          if (Buffer.byteLength(JSON.stringify(cleanData), "utf8") <= 256 * 1024) {
+            inlineData = cleanData;
+          }
+        } catch {}
+      }
       const record: CodemodeCellRecord = {
         id: candidate,
         code,
         interpreter: normalizeInterpreter(opts.interpreter),
         ...(typeof opts.cwd === "string" && opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(inlineData ? { data: inlineData } : {}),
         ...(typeof opts.ok === "boolean" ? { ok: opts.ok } : {}),
         updatedAt: Date.now(),
       };
       this.cells.push(record);
       this.persist();
-      return { ...record };
+      return this.hydrateRecord(record);
     });
   }
 
@@ -884,17 +930,20 @@ export class CodemodeCellStore {
       if (Number.isSafeInteger(num) && num < CODEMODE_CELL_NUMBER_MAX && num >= this.nextCellNumber) {
         this.nextCellNumber = num + 1;
       }
+      const sourceData = source.data ?? this.cellDataById.get(source.id);
+      if (sourceData) this.cellDataById.set(toId, sourceData);
       const cloned: CodemodeCellRecord = {
         id: toId,
         code: source.code,
         interpreter: normalizeInterpreter(source.interpreter),
         ...(typeof source.cwd === "string" && source.cwd ? { cwd: source.cwd } : {}),
+        ...(source.data ? { data: source.data } : {}),
         updatedAt: Date.now(),
         clonedFrom: fromId,
       };
       this.cells.push(cloned);
       this.persist();
-      return { ...cloned };
+      return this.hydrateRecord(cloned);
     });
   }
 }

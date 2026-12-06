@@ -35,6 +35,8 @@ const FAILURE_CONTEXT_RADIUS = 4;
 const FAILURE_CONTEXT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 export const SNAPSHOT_AUTHORITY_BRIDGE_KEY = Symbol.for("pi.agent.jeito.snapshotAuthority.v1");
+const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
+const EXPAND_EDIT_INPUT_KEY = Symbol.for("pi.jeito.expandEditInput.v1");
 
 const EXCLUDED_FAILURE_DIRS = new Set(["node_modules", "dist", ".git"]);
 const SECRET_FAILURE_FILES = new Set([
@@ -425,6 +427,32 @@ export function registerEditTool(
         const invalid = boundedInvalidToolCallResult("edit", asToolCallValidationError(error, { accepted: ["{input:'[src/file.ts#A1B2C3D4]\\nREPLACE 10:\\n+new text'}", "{input:'[src/file.ts#A1B2C3D4]\\nREPLACE SYMBOL foo:\\n+new body', shadow:true}", "{commitShadow:'shd_12345678', verify:'auto'}"], guidance: ["Copy the whole-file hash and current coordinates from read or a prior edit result."], received: params }));
         return { ...invalid, structuredContent: structuredEditError(invalid.content[0].text, validationIssue(invalid)) };
       }
+      // Expand inline `{{@draft:...}}` / `{{@...}}` template references before `patch-parser` validates Line 1
+      // (handles direct `tools.edit(...)` calls from codemode as well as top-level calls where `tool_call` didn't pre-expand).
+      if (
+        typeof params.input === "string"
+        && (params.input.includes("{{@") || params.input.includes("\\{{@"))
+        && (rawParams as any)?.[USED_PING_OR_PIPE_SYMBOL] !== true
+      ) {
+        const expandEditInput = (globalThis as any)[EXPAND_EDIT_INPUT_KEY];
+        if (typeof expandEditInput === "function") {
+          try {
+            const expanded = expandEditInput(params.input, ctx, { cwd: effectiveCwd });
+            if (expanded && typeof expanded.text === "string") {
+              params.input = expanded.text;
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            return {
+              content: [{ type: "text" as const, text: msg }],
+              details: { status: "error", files: [], refreshPaths: [] },
+              structuredContent: structuredEditError(msg, msg),
+              isError: true,
+            };
+          }
+        }
+      }
+
       const sessionId = ctx.sessionManager?.getSessionId?.() ?? effectiveCwd;
       const recoverAuthority = (path: string, text: string) =>
         recoverDisplayedRows(ctx.sessionManager?.getBranch?.() ?? [], ctx.sessionManager?.getCwd?.() ?? ctx.cwd, path, text);

@@ -1,8 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import {
+  SUPPORTED_SHAPE_EXTS,
+  analyzeFileShape,
+  buildCliEntrypointReassurance,
+} from "../codeweave-pi/src/core/shape-proprioception.ts";
 export const REFRESH_ENTRY_TYPE = "append-salience-refresh";
 export const INVERT_ENTRY_TYPE = "harness-2-strike-invert";
 export const DUPLICATE_SPIN_ENTRY_TYPE = "harness-duplicate-spin";
@@ -10,6 +15,8 @@ export const STRATEGIC_IGNITION_ENTRY_TYPE = "harness-strategic-ignition";
 export const STRATEGIC_IGNITION_MARKER = "[Zoom-Out Check]";
 export const ALIGNMENT_CHECK_ENTRY_TYPE = "harness-alignment-check";
 export const ALIGNMENT_CHECK_MARKER = "[Alignment Check]";
+export const ARCH_BUDGET_ENTRY_TYPE = "harness-architecture-budget";
+export const ARCH_BUDGET_MARKER = "[Architecture Budget]";
 export const TOKEN_INTERVAL = 120_000;
 export const START_OFFSET = 120_000;
 export const MAX_REMINDER_TOKENS = 1200;
@@ -40,8 +47,11 @@ export const ALIGNMENT_CHECK_REMINDER = [
 const NARROW_MECHANICAL_PROMPT_RE =
   /\b(?:fix\s+(?:the\s+|a\s+|this\s+)?(?:typo|off-by-one|syntax\s+error|import|lint|indent(?:ation)?|spacing|spelling|1-line|one-line|bug\s+in\s+\S+)|rename\s+\S+\s+to\s+\S+|remove\s+unused\s+\S+|add\s+(?:missing\s+)?import|bump\s+version|update\s+line\s+\d+|change\s+\S+\s+to\s+\S+\s+in\s+\S+)\b/i;
 
+const SCOPE_CLOSING_NEGATION_RE =
+  /\b(?:don'?t|do\s+not|stop|skip|avoid|no\s+need\s+to|not\s+worth)\s+(?:over-?)?(?:architect(?:ing)?|design(?:ing)?|engineer(?:ing)?|build(?:ing)?|rewrit(?:e|ing)|migrat(?:e|ing)|refactor(?:ing)?|complicat(?:e|ing))\b|\b(?:skip\s+the\s+(?:outbox|architecture|redesign|rewrite|queue|refactor|overhaul)|just\s+put\b|keep\s+it\s+simple\s+for\s+now|just\s+do\s+the\s+(?:simple|minimal|scoped)|for\s+now\s+just\b)/i;
+
 const STRATEGIC_DESIGN_PROMPT_RE =
-  /\b(?:tech\s+stack|stack\s+(?:choice|selection|proposal|for)|microservices?|kubernetes|k8s|kafka|graphql\s+federation|system\s+architecture|architect(?:ure|ing)?\s+(?:a|an|the|our|for)|design\s+(?:a|an|the|our)\s+(?:new\s+)?(?:system|service|platform|pipeline|architecture|schema|api|mvp|saas|app)|build(?:ing)?\s+(?:a|an|our)\s+(?:mvp|saas|platform|new\s+(?:service|system|app|product))|from\s+scratch|greenfield|migrate\s+(?:to|from)|rewrite\s+(?:in|with|to)|choose\s+(?:between|a\s+(?:stack|database|framework|queue|broker|architecture))|which\s+(?:stack|database|framework|architecture|approach)\s+should|how\s+should\s+(?:i|we)\s+(?:architect|design|structure|build|approach|choose|scale)|what(?:'s|\s+is)\s+the\s+best\s+(?:architecture|stack|way\s+to\s+(?:design|build|architect|structure))|deep\s+research|compare\s+(?:options|approaches|architectures|stacks|frameworks)|trade-?offs?\s+between|roadmap|rfc|proposal\s+for|setInterval|polling\s+(?:loop|hack|every)|add\s+(?:a\s+)?(?:polling|cron|workaround|hack|band-?aid|retry\s+loop)\s+(?:to|for)|poll\s+(?:every|the\s+state|for\s+changes))\b/i;
+  /\b(?:tech\s+stack|stack\s+(?:choice|selection|proposal|for)|microservices?|kubernetes|k8s|kafka|graphql\s+federation|system\s+architecture|(?<!over-)architect(?:ure|ing)?\s+(?:a|an|the|our|for)|design\s+(?:a|an|the|our)\s+(?:new\s+)?(?:system|service|platform|pipeline|architecture|schema|api|mvp|saas|app)|build(?:ing)?\s+(?:a|an|our)\s+(?:mvp|saas|platform|new\s+(?:service|system|app|product))|from\s+scratch|greenfield|migrate\s+(?:to|from)|rewrite\s+(?:in|with|to)|choose\s+(?:between|a\s+(?:stack|database|framework|queue|broker|architecture))|which\s+(?:stack|database|framework|architecture|approach)\s+should|how\s+should\s+(?:i|we)\s+(?:architect|design|structure|build|approach|choose|scale)|what(?:'s|\s+is)\s+the\s+best\s+(?:architecture|stack|way\s+to\s+(?:design|build|architect|structure))|deep\s+research|compare\s+(?:options|approaches|architectures|stacks|frameworks)|trade-?offs?\s+between|roadmap|rfc|proposal\s+for|setInterval|polling\s+(?:loop|hack|every)|add\s+(?:a\s+)?(?:\d+[-\s]+(?:attempt|step|retry|second|ms)\s+)?(?:polling|cron|workaround|hack|band-?aid|retry\s+loop|sleep\s+loop)(?:\s+[^\n.]{1,40})?\s+(?:to|for|in|inside|into)\b|poll\s+(?:every|the\s+state|for\s+changes))\b/i;
 
 const DIRECTION_PUSHBACK_PROMPT_RE =
   /\b(?:what\s+if\s+we\s+(?:just|instead|switch|add\s+a)|let'?s\s+(?:rethink|pivot|switch\s+to|instead\s+(?:use|build|add)|just\s+(?:poll|wrap|bolt|add\s+a|use))|should\s+we\s+(?:switch\s+to|rewrite|abandon|split\s+into|move\s+to)|instead\s+of\s+[^\n.]{3,60}\s+let'?s)\b/i;
@@ -58,11 +68,13 @@ export function isStrategicIgnitionEnabled(env: NodeJS.ProcessEnv = process.env)
 /**
  * Detect open-ended strategic / stack-selection / architecture / research / multi-step design
  * prompts and mid-session direction/sketch pushback, while staying 100% silent on narrow
- * mechanical, typo, or 1-line surgical fixes.
+ * mechanical, typo, 1-line surgical fixes, and explicit scope-closing rulings.
  */
 export function detectStrategicIgnition(prompt: string): StrategicIgnitionMatch | undefined {
   const text = String(prompt ?? "").trim();
   if (text.length < 24 || text.includes(STRATEGIC_IGNITION_MARKER)) return undefined;
+  // Respect explicit scope-closing / anti-over-architecting rulings (never hijack Turn-2 bounded scope choices).
+  if (SCOPE_CLOSING_NEGATION_RE.test(text)) return undefined;
   const hasStrategic = STRATEGIC_DESIGN_PROMPT_RE.test(text);
   const hasPushback = DIRECTION_PUSHBACK_PROMPT_RE.test(text);
   if (!hasStrategic && !hasPushback) return undefined;
@@ -78,7 +90,7 @@ const EXPLICIT_FILE_EDIT_PATH_RE = /\b[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|g
 const EXPLICIT_FILE_EDIT_VERB_RE = /\b(?:edit|fix|update|change|patch|write|rename|delete|remove|add|refactor|implement)\b/i;
 
 const ALIGNMENT_CHALLENGE_PROMPT_RE =
-  /\b(?:you(?:'re|\s+are)\s+(?:still\s+)?(?:missing|not\s+(?:getting|listening|understanding|answering)|parroting|agreeing|repeating|guessing|assuming|doing\s+busywork|off\s+track)|you\s+(?:keep|still\s+don't|didn't|missed|dodged|ignored)\b|not\s+what\s+i\s+(?:meant|asked|want|said)|that(?:'s|\s+is)\s+not\s+(?:what|the\s+point|it|right)|stop\s+(?:agreeing|parroting|saying\s+you'?re\s+right|launching|doing\s+busywork|spinning|guessing|repeating)|don't\s+just\s+(?:agree|parrot|repeat|nod|echo)|wrong\s+(?:approach|framing|direction|problem|assumption|posture|premise)|why\s+are\s+you\s+(?:still\s+)?(?:doing|running|launching|editing|ignoring|agreeing)|miss(?:es|ing)\s+the\s+(?:point|forest|goal|actual)|step\s+back|slow\s+down|out\s+of\s+phase|performative\s+agreement|sycophant|mirror[-\s]?parrot)\b/i;
+  /(?:(?:^|\n)\s*no(?:\s*,|\s+)(?:you(?:'re|\s+are|\s+keep|\s+still|\s+didn'?t|\s+don'?t)\b|that(?:'s|\s+is)\s+not\b|stop\b|i\s+(?:literally\s+)?said\b|think\s+harder\b)|\b(?:you(?:'re|\s+are)\s+(?:still\s+)?(?:just\s+)?(?:missing|not\s+(?:getting|listening|understanding|answering)|parroting|agreeing|repeating|repackaging|guessing|assuming|doing\s+busywork|off\s+track|thinking\s+(?:inside|in)|giving\s+(?:me\s+)?(?:the\s+same|conventional|textbook|standard)|telling\s+me)|you\s+(?:keep|still\s+don't|didn't|missed|dodged|ignored)\b|(?:still\s+)?(?:just\s+)?(?:repackaging|parroting|missing\s+the\s+point|not\s+understanding)\b|thinking\s+(?:inside|in)\s+[^\n.]{0,40}box(?:es)?|i\s+literally\s+said|think\s+harder|instead\s+of\s+(?:actually\s+)?(?:understanding|listening|thinking|solving|answering)|not\s+what\s+i\s+(?:meant|asked|want|said)|that(?:'s|\s+is)\s+not\s+(?:what|the\s+point|it|right)|stop\s+(?:agreeing|parroting|saying\s+you'?re\s+right|launching|doing\s+busywork|spinning|guessing|repeating|repackaging)|don't\s+just\s+(?:agree|parrot|repeat|repackage|nod|echo)|wrong\s+(?:approach|framing|direction|problem|assumption|posture|premise)|why\s+are\s+you\s+(?:still\s+)?(?:doing|running|launching|editing|ignoring|agreeing)|miss(?:es|ing)\s+the\s+(?:point|forest|goal|actual)|step\s+back|slow\s+down|out\s+of\s+phase|performative\s+agreement|sycophant|mirror[-\s]?parrot)\b)/i;
 
 export interface AlignmentFrictionMatch {
   consecutiveChallenges: number;
@@ -87,6 +99,7 @@ export interface AlignmentFrictionMatch {
 
 export interface AlignmentFrictionTracker {
   observeUserTurn(prompt: string): AlignmentFrictionMatch | undefined;
+  restoreFromBranchEntries(entries: readonly any[], isIgnoredUserText?: (text: string) => boolean): number;
   reset(): void;
   getStreak(): number;
 }
@@ -101,6 +114,22 @@ export function isAlignmentChallengePrompt(prompt: string): boolean {
   if (NARROW_MECHANICAL_PROMPT_RE.test(text)) return false;
   if (EXPLICIT_FILE_EDIT_PATH_RE.test(text) && EXPLICIT_FILE_EDIT_VERB_RE.test(text)) return false;
   return ALIGNMENT_CHALLENGE_PROMPT_RE.test(text);
+}
+
+function extractUserEntryTextForAlignment(entry: any): string | undefined {
+  if (!entry || typeof entry !== "object") return undefined;
+  const isMsgUser = entry.type === "message" && entry.message?.role === "user";
+  const isRawUser = !entry.type && entry.role === "user";
+  if (!isMsgUser && !isRawUser) return undefined;
+  const content = isMsgUser ? entry.message?.content : entry.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part: any) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return undefined;
 }
 
 /**
@@ -124,12 +153,168 @@ export function createAlignmentFrictionTracker(): AlignmentFrictionTracker {
       consecutiveChallenges = 0;
       return undefined;
     },
+    restoreFromBranchEntries(entries: readonly any[], isIgnoredUserText?: (text: string) => boolean): number {
+      consecutiveChallenges = 0;
+      if (!Array.isArray(entries) || entries.length === 0) return 0;
+      const { start } = activeEntryStart(entries as Entry[]);
+      for (let i = start; i < entries.length; i += 1) {
+        const text = extractUserEntryTextForAlignment(entries[i]);
+        if (!text || !text.trim()) continue;
+        if (isIgnoredUserText?.(text)) continue;
+        if (isAlignmentChallengePrompt(text)) {
+          consecutiveChallenges += 1;
+        } else {
+          consecutiveChallenges = 0;
+        }
+      }
+      return consecutiveChallenges;
+    },
     reset(): void {
       consecutiveChallenges = 0;
     },
     getStreak(): number {
       return consecutiveChallenges;
     },
+  };
+}
+
+const ARCH_BUDGET_SKIP_DIRS = new Set([
+  ".git", "node_modules", "target", "dist", "build", "out", ".next", ".nuxt",
+  ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "vendor",
+  ".pi", ".cache", "coverage", ".turbo", ".gradle",
+]);
+const ARCH_BUDGET_MIN_FILE_LINES = 600;
+const ARCH_BUDGET_MIN_SPAN_LINES = 250;
+const ARCH_BUDGET_MIN_CANDIDATE_BYTES = 10_000;
+const ARCH_BUDGET_MAX_FILE_BYTES = 512 * 1024;
+const ARCH_BUDGET_MAX_WALK_FILES = 250;
+const ARCH_BUDGET_SCAN_BUDGET_MS = 25;
+
+export interface ArchitectureBudgetCard {
+  path: string;
+  lines: number;
+  heaviestSpanLines: number;
+  cue: string;
+}
+
+export function isArchitectureBudgetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.JEITO_ARCH_BUDGET !== "0";
+}
+
+/**
+ * Pre-checkpoint structural budget card (`before_agent_start`):
+ * When a new user turn arrives in a workspace whose largest source file exceeds 600L
+ * (with max class or function >= 250L), inject a calm 3-line `[Architecture Budget]` card
+ * showing the heaviest file/class spans before Turn-1 `<thinking>`.
+ */
+export function buildArchitectureBudgetCard(
+  cwd: string,
+  opts: { prompt?: string; lastEmitted?: { path: string; lines: number } | null } = {},
+): ArchitectureBudgetCard | undefined {
+  if (!cwd || !existsSync(cwd)) return undefined;
+  const promptText = String(opts.prompt ?? "").trim();
+  if (promptText && (promptText.includes(ARCH_BUDGET_MARKER) || NARROW_MECHANICAL_PROMPT_RE.test(promptText))) {
+    return undefined;
+  }
+
+  const deadline = Date.now() + ARCH_BUDGET_SCAN_BUDGET_MS;
+  const candidates: Array<{ abs: string; rel: string; size: number }> = [];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: resolve(cwd), depth: 0 }];
+  let walked = 0;
+
+  while (stack.length > 0 && walked < ARCH_BUDGET_MAX_WALK_FILES && Date.now() < deadline) {
+    const { dir, depth } = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (walked >= ARCH_BUDGET_MAX_WALK_FILES || Date.now() >= deadline) break;
+      if (ent.isSymbolicLink()) continue;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (depth < 4 && !ARCH_BUDGET_SKIP_DIRS.has(ent.name) && !ent.name.startsWith(".")) {
+          stack.push({ dir: full, depth: depth + 1 });
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const ext = extname(ent.name).toLowerCase();
+      if (!SUPPORTED_SHAPE_EXTS.has(ext)) continue;
+      const rel = relative(resolve(cwd), full).replace(/\\/g, "/");
+      if (isTestFilePath(rel)) continue;
+      walked += 1;
+      try {
+        const st = statSync(full);
+        if (st.size >= ARCH_BUDGET_MIN_CANDIDATE_BYTES && st.size <= ARCH_BUDGET_MAX_FILE_BYTES) {
+          candidates.push({ abs: full, rel, size: st.size });
+        }
+      } catch {}
+    }
+  }
+
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => b.size - a.size);
+
+  let best: {
+    rel: string;
+    shape: ReturnType<typeof analyzeFileShape>;
+    heaviestSpan: number;
+  } | undefined;
+
+  for (const cand of candidates.slice(0, 3)) {
+    try {
+      const text = readFileSync(cand.abs, "utf8");
+      const shape = analyzeFileShape(cand.abs, text, cand.rel);
+      if (shape.totalLines <= ARCH_BUDGET_MIN_FILE_LINES) continue;
+      const heaviestSpan = Math.max(shape.maxClassLoc, shape.maxFnLoc);
+      if (heaviestSpan < ARCH_BUDGET_MIN_SPAN_LINES) continue;
+      if (!best || shape.totalLines > best.shape.totalLines) {
+        best = { rel: cand.rel, shape, heaviestSpan };
+      }
+    } catch {}
+  }
+
+  if (!best) return undefined;
+  if (
+    opts.lastEmitted
+    && opts.lastEmitted.path === best.rel
+    && best.shape.totalLines < opts.lastEmitted.lines + 100
+  ) {
+    return undefined;
+  }
+
+  const topSpans: string[] = [];
+  const rankedSpans = [
+    ...best.shape.classes
+      .filter(c => c.isTopLevel)
+      .map(c => ({
+        lines: c.lines,
+        label: `class ${c.name} L${c.startLine}..L${c.endLine} [${c.lines}L, ${c.methods.length} methods]`,
+      })),
+    ...best.shape.functions
+      .filter(f => f.isTopLevel || f.lines >= ARCH_BUDGET_MIN_SPAN_LINES)
+      .map(f => ({
+        lines: f.lines,
+        label: `${f.parentClass ? `${f.parentClass}.` : "fn "}${f.name} L${f.startLine}..L${f.endLine} [${f.lines}L, CC=${f.cc}]`,
+      })),
+  ].sort((a, b) => b.lines - a.lines);
+  for (const sp of rankedSpans.slice(0, 3)) topSpans.push(sp.label);
+
+  const cliReassurance = buildCliEntrypointReassurance(best.rel, best.shape.language);
+  const cue = [
+    `${ARCH_BUDGET_MARKER} ${best.rel} is already ${best.shape.totalLines}L (${topSpans.join("; ")}).`,
+    `Before bolting a new feature wave onto this monolith, split cohesive subsystems into clean sibling modules — ${cliReassurance}.`,
+    `Keep new functions compact (<=60L / CC<=12) and extract hot class/module seams before adding more branches.`,
+  ].join("\n");
+
+  return {
+    path: best.rel,
+    lines: best.shape.totalLines,
+    heaviestSpanLines: best.heaviestSpan,
+    cue,
   };
 }
 

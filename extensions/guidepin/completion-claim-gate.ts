@@ -1140,6 +1140,9 @@ export function isNonExecutableDocPath(rawPath: string): boolean {
   return PURE_HUMAN_DOC_BASENAME_RE.test(base);
 }
 
+const CODEMODE_PYTHON_OR_NODE_VERIFY_RE =
+  /\b(?:(?:import|from)\s+(?:unittest|pytest)\b|(?:unittest|pytest)\.(?:main|TestCase|TestLoader|TextTestRunner)\b|subprocess\.(?:run|check_output|check_call|Popen)\s*\(|(?:import|from)\s+["']node:(?:test|assert)["']|\b(?:execFileSync|spawnSync|execSync)\s*\()/;
+
 const CODEMODE_VERIFY_CODE_RE =
   /\b(?:probe\s*(?:\(|\.(?:test|diff|xray|runAll|runSaved)\s*\()|verify\s*\.\s*(?:test|mutants|promises|claims|lsp|testAudit|failBeforeFix|closeout|diffSemantics)\s*\(|ego\s*\.\s*(?:run|xray|captureStrip|visualDiff|snapshot|act)\s*\(|tx\s*\.\s*fork\s*\([\s\S]*?\{[\s\S]*?\btest\b\s*(?::|[,}])|(?:sh|tools\.bash)\s*\([\s\S]*?\b(?:test|vitest|jest|mocha|playwright|pytest|unittest|cargo\s+test|go\s+test|typecheck|tsc|check|build|mypy|pyright|ruff|verify)\b)/i;
 
@@ -1193,7 +1196,7 @@ function isSeamsDiffEvent(event: ToolResultLike, text: string): boolean {
 
 // Note: no leading \b before quotes — `"` is non-word so `\b"` fails to match JSON like `{"ok":false}`!
 const CODEMODE_JSON_FAILURE_RE =
-  /["']ok["']\s*:\s*false\b|["']passed["']\s*:\s*false\b|["']equivalent["']\s*:\s*false\b|["']timedOut["']\s*:\s*true\b|["']isError["']\s*:\s*true\b|["']exitCode["']\s*:\s*[1-9]\d*\b|\bScript failed\b|\bAssertionError\b|\bfailed\s*:\s*[1-9]\d*\b/i;
+  /["']ok["']\s*:\s*false\b|["']passed["']\s*:\s*false\b|["']equivalent["']\s*:\s*false\b|["']timedOut["']\s*:\s*true\b|["']isError["']\s*:\s*true\b|["'](?:exitCode|returncode|status)["']\s*:\s*[1-9]\d*\b|\breturncode\s*=\s*[1-9]\d*\b|\bScript failed\b|\bAssertionError\b|\bCalledProcessError\b|Traceback \(most recent call last\):|\bfailed\s*:\s*[1-9]\d*\b/i;
 const CODEMODE_EXPLICIT_PASS_RE =
   /["']exitCode["']\s*:\s*0\b|(?:^|\s)pass\s+[1-9]\d*\b[\s\S]*?(?:^|\s)fail\s+0\b/i;
 const CODEMODE_TEXT_FAIL_RE =
@@ -1204,7 +1207,7 @@ function isPassingVerificationCodemode(event: ToolResultLike): boolean {
   if (isToolError(event)) return false;
   const input = asRecord(event.input);
   const code = typeof input?.code === "string" ? input.code : "";
-  if (!code || !CODEMODE_VERIFY_CODE_RE.test(code)) return false;
+  if (!code || (!CODEMODE_VERIFY_CODE_RE.test(code) && !CODEMODE_PYTHON_OR_NODE_VERIFY_RE.test(code))) return false;
   const text = extractResultText(event.content);
   if (CODEMODE_JSON_FAILURE_RE.test(text)) return false;
   const hasExplicitPass = CODEMODE_EXPLICIT_PASS_RE.test(text);
@@ -2103,7 +2106,12 @@ export function createCompletionClaimGate() {
           ) {
             maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
           } else if (
-            /\b(?:probe\s*(?:\(|\.(?:test|diff|xray|runAll|runSaved)\s*\()|verify\s*\.\s*(?:test|mutants)\s*\(|tx\s*\.\s*fork\s*\([\s\S]*?\{[\s\S]*?\btest\b\s*(?::|[,}]))/i.test(code)
+            /\b(?:subprocess\.(?:run|check_output|check_call|Popen)|execFileSync|spawnSync|execSync)\s*\(/.test(code)
+            && !MOCK_TEST_CONTENT_RE.test(code)
+          ) {
+            maxEvidenceTier = maxTier(maxEvidenceTier, "L3_LIVE_PROVEN");
+          } else if (
+            /\b(?:probe\s*(?:\(|\.(?:test|diff|xray|runAll|runSaved)\s*\()|verify\s*\.\s*(?:test|mutants)\s*\(|tx\s*\.\s*fork\s*\([\s\S]*?\{[\s\S]*?\btest\b\s*(?::|[,}])|(?:import|from)\s+(?:unittest|pytest)\b|(?:unittest|pytest)\.(?:main|TestCase|TestLoader|TextTestRunner)\b|node:(?:test|assert))/i.test(code)
           ) {
             maxEvidenceTier = maxTier(
               maxEvidenceTier,

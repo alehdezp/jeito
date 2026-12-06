@@ -2027,3 +2027,60 @@ test("Wave 5B: --prefix dir vs cwd: dir vs cd dir && test path normalization cle
     assert.equal(gate.snapshot().unresolvedBroadSuites.length, 0, "matching cwd: frontend pass must clear cd frontend && npm test");
   }
 });
+
+test("sith fix: passing codemode python3/node CLI & unittest/pytest executions advance lastVerifiedSeq while tracebacks/failures do not", () => {
+  const passingCells = [
+    {
+      label: "python3 subprocess CLI check",
+      code: 'import subprocess\nres = subprocess.run(["python3", "sith.py", "sample.py"], capture_output=True, text=True, check=True)\nassert "ok" in res.stdout\nprint("ALL 34 GROUPS PASSED")',
+      out: "ALL 34 GROUPS PASSED",
+    },
+    {
+      label: "python3 unittest",
+      code: 'import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): self.assertEqual(1, 1)\nunittest.main()',
+      out: "Ran 1 test in 0.001s\nOK",
+    },
+    {
+      label: "node execFileSync CLI check",
+      code: 'import { execFileSync } from "node:child_process";\nconst out = execFileSync("node", ["cli.js", "--check"], { encoding: "utf8" });\nreturn { ok: out.includes("ready") };',
+      out: '{"ok":true}',
+    },
+    {
+      label: "node:test suite",
+      code: 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => assert.equal(1, 1));',
+      out: "✔ ok\nℹ pass 1\nℹ fail 0",
+    },
+  ];
+  for (const tc of passingCells) {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({ toolName: "write", input: { path: "sith.py", content: "print('ok')\n" }, content: [{ type: "text", text: "Created sith.py" }] });
+    gate.observeToolResult({
+      toolName: "codemode",
+      input: { interpreter: tc.label.startsWith("python3") ? "python3" : "node", code: tc.code },
+      content: [{ type: "text", text: tc.out }],
+      isError: false,
+    });
+    const ev = gate.evaluateAssistantTurn({
+      assistantMessage: { role: "assistant", stopReason: "stop", content: "Implemented C2 and verified all 34 CLI test groups pass." },
+    });
+    assert.equal(ev.shouldNudge, false, `${tc.label} must advance lastVerifiedSeq and suppress false gate nudge`);
+    assert.ok(gate.snapshot().lastVerifiedSeq > 0);
+  }
+
+  // Failing python traceback or nonzero returncode MUST NOT advance lastVerifiedSeq
+  for (const badOut of [
+    'Traceback (most recent call last):\n  File "cm-1.py", line 2\nAssertionError: expected 1',
+    '{"returncode": 1, "stderr": "boom"}',
+    'CompletedProcess(args=["python3"], returncode=2)',
+  ]) {
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({ toolName: "write", input: { path: "sith.py", content: "print('bad')\n" }, content: [{ type: "text", text: "Created sith.py" }] });
+    gate.observeToolResult({
+      toolName: "codemode",
+      input: { interpreter: "python3", code: 'import subprocess\nres = subprocess.run(["python3", "sith.py"])\nprint(res)' },
+      content: [{ type: "text", text: badOut }],
+      isError: false,
+    });
+    assert.equal(gate.snapshot().lastVerifiedSeq, 0, `failing output must NOT advance lastVerifiedSeq: ${badOut}`);
+  }
+});

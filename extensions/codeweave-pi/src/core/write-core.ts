@@ -12,6 +12,7 @@ import { referenceTokenCount } from "./harness-result.ts";
 import { invalidateCorpusCache } from "./navigation-corpus-policy.ts";
 import { capturedBytes, capturedDelta, displayRows, fitMutationDetails, mutationConfirmation, reserveMutationResult, boundedReason, MUTATION_TEXT_BYTES, MUTATION_TEXT_TOKENS, type MutationResult, type MutationDetails, type MutationDelta, type MutationFile } from "./mutation-result.ts";
 import { computeInlineWriteGuardrailNotes } from "./edit-guardrails.ts";
+import { analyzeFileShape } from "./shape-proprioception.ts";
 import { CODE_EDGE_EXTS, isTestLikePath, toDisplayRel } from "./edges-footer.ts";
 import { graphQueryWithPiNav } from "./pi-nav-native.ts";
 import { detectProjectRoot } from "./project-root.ts";
@@ -57,11 +58,72 @@ function receiptCannotFit(): Error {
 }
 
 const WRITE_OUTLINE_MIN_LINES = 60;
+const WRITE_FULL_SPAN_MAP_MIN_LINES = 350;
 const WRITE_PREVIEW_LINES = 40;
 const WRITE_OUTLINE_MAX_SYMBOLS = 16;
 
-function formatWriteOutline(lines: readonly string[], blocks: readonly SnapshotBlock[] | undefined): string {
-  if (lines.length <= WRITE_OUTLINE_MIN_LINES || !blocks?.length) return "";
+function formatWriteOutline(
+  filePath: string,
+  lines: readonly string[],
+  blocks: readonly SnapshotBlock[] | undefined,
+  fullText: string,
+): string {
+  if (lines.length <= WRITE_OUTLINE_MIN_LINES) return "";
+
+  // For >350L files, ALWAYS emit an un-truncated top-level class/function span map sorted by size
+  // so giant classes/functions are never hidden behind `+N more symbols` ("output-length amnesia").
+  if (lines.length > WRITE_FULL_SPAN_MAP_MIN_LINES) {
+    const shape = analyzeFileShape(filePath, fullText);
+    const spanEntries: Array<{ sortLines: number; startLine: number; row: string }> = [];
+    for (const cls of shape.classes) {
+      if (!cls.isTopLevel) continue;
+      spanEntries.push({
+        sortLines: cls.lines,
+        startLine: cls.startLine,
+        row: `class ${cls.name} L${cls.startLine}..L${cls.endLine} [${cls.lines}L, CC=${cls.maxMethodCC}, ${cls.methods.length} method${cls.methods.length === 1 ? "" : "s"}]`,
+      });
+    }
+    for (const fn of shape.functions) {
+      if (!fn.isTopLevel) continue;
+      spanEntries.push({
+        sortLines: fn.lines,
+        startLine: fn.startLine,
+        row: `fn ${fn.name} L${fn.startLine}..L${fn.endLine} [${fn.lines}L, CC=${fn.cc}]`,
+      });
+    }
+    if (spanEntries.length > 0) {
+      spanEntries.sort((a, b) => b.sortLines - a.sortLines || a.startLine - b.startLine);
+      // Always show EVERY class and every >=20L top-level function un-truncated; cap only tiny <20L helper floods
+      // so write receipts stay compact even on 500-one-liner generated files while never hiding giant classes/functions.
+      const significant = spanEntries.filter(e => e.row.startsWith("class ") || e.sortLines >= 20);
+      const tiny = spanEntries.filter(e => !e.row.startsWith("class ") && e.sortLines < 20);
+      const shownTiny = tiny.slice(0, 24);
+      const omittedTiny = tiny.length - shownTiny.length;
+      const rows = [
+        "[outline]",
+        `EOF: line ${lines.length} (top-level class/function span map sorted by size — ${spanEntries.length} top-level symbol${spanEntries.length === 1 ? "" : "s"})`,
+        ...significant.map(e => e.row),
+        ...shownTiny.map(e => e.row),
+      ];
+      if (omittedTiny > 0) {
+        rows.push(`… (+${omittedTiny} tiny <20L top-level symbol${omittedTiny === 1 ? "" : "s"})`);
+      }
+      return rows.join("\n");
+    }
+    if (blocks?.length) {
+      const infos = extractBlockSymbolInfo(blocks, lines).filter(info => !info.parent);
+      if (infos.length > 0) {
+        infos.sort((a, b) => (b.block.end - b.block.start) - (a.block.end - a.block.start) || a.block.start - b.block.start);
+        return [
+          "[outline]",
+          `EOF: line ${lines.length}`,
+          ...infos.map(info => `${info.qualifiedName}  L${info.block.start}..L${info.block.end} [${info.block.end - info.block.start + 1}L]`),
+        ].join("\n");
+      }
+    }
+  }
+
+  if (!blocks?.length) return "";
   const hasBeyondPreview = blocks.some(b => b.start > WRITE_PREVIEW_LINES || b.end > WRITE_PREVIEW_LINES);
   if (!hasBeyondPreview) return "";
 
@@ -360,7 +422,7 @@ export async function executeWrite(params: { cwd: string; path: string; content:
         preview = `Overwrite delta summary: -${totalOld}/+${totalNew} lines across ${file.delta!.groups.length} hunk(s) (capped to ${WRITE_PREVIEW_LINES} preview lines):\n${shown.join("\n")}\n... [+${omitted} more delta line${omitted === 1 ? "" : "s"} omitted; full file recorded with #${tag}]`;
       }
     }
-    const outline = unchanged ? "" : formatWriteOutline(finalLines, writtenBlocks);
+    const outline = unchanged ? "" : formatWriteOutline(absolutePath, finalLines, writtenBlocks, normalized);
     const guardrailNotes = unchanged
       ? []
       : computeInlineWriteGuardrailNotes({
@@ -385,9 +447,12 @@ export async function executeWrite(params: { cwd: string; path: string; content:
     const landedBase = `${minimum}${syntaxStatus ? `\n${syntaxStatus}` : ""}${file.message ? `\n${file.message}` : ""}${omission ? `\nPreview omitted: ${omission}.` : ""}`;
     const landed = guardrailText && fits(landedBase, guardrailText) ? `${landedBase}\n${guardrailText}` : landedBase;
     const combinedOptional = preview && outline ? `${preview}\n\n${outline}` : (preview || outline);
+    const preferOutlineFirst = finalLines.length > WRITE_FULL_SPAN_MAP_MIN_LINES;
     const optional = combinedOptional && fits(landed, combinedOptional)
       ? combinedOptional
-      : (preview && fits(landed, preview) ? preview : (outline && fits(landed, outline) ? outline : combinedOptional));
+      : preferOutlineFirst
+        ? (outline && fits(landed, outline) ? outline : (preview && fits(landed, preview) ? preview : combinedOptional))
+        : (preview && fits(landed, preview) ? preview : (outline && fits(landed, outline) ? outline : combinedOptional));
     const text = composeMutationText(landed, optional);
     const withheld = Boolean(combinedOptional) && (text === landed || (Boolean(outline) && !text.includes("[outline]")));
     return { text: withTextBudgetNote(text, withheld), details: fitMutationDetails(details) };

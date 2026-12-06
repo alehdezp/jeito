@@ -1024,4 +1024,34 @@ test("6. Carbon Red-Team Blockers (1, 2, 4+S2+RangeError, 5, 6+S1) & Crucible P0
   const patchedOut = patchedRes.content.map((c) => c.text).join("\n");
   assert.match(patchedOut, /\[cm-\d+(?:#[0-9A-Fa-f]+)?[^\]]*patched[^\]]*\]/, "prepareArguments -> execute() must preserve wasPatched metadata");
   assert.equal(/\[cell: cm-\d+\]/.test(patchedOut), false, "must not emit duplicate [cell: cm-N] tag");
+
+  // sith C3/C4 fixes:
+  // (1) expandEditPlusLines expands whole-input `{{@draft:last.input}}` BEFORE patch-parser validates Line 1!
+  const draftStore = getEvidenceStore({ cwd: work, sessionManager: { getSessionId: () => `${sessionId}-draft` } });
+  const bigEditInput = `[app.py#AABBCCDD]\nREPLACE MATCH:\n-old = 1\n+new = 2\n${"# pad\n".repeat(300)}`;
+  const stashed = stashRejectedDraft(draftStore, "edit", { input: bigEditInput });
+  assert.ok(stashed.handle, "large rejected edit payload must stash as draft:last");
+  const expandedEdit = expandEditPlusLines("{{@draft:last.input}}", draftStore, { cwd: work });
+  assert.equal(expandedEdit.expanded, true, "whole-input {{@draft:last.input}} must expand");
+  assert.ok(expandedEdit.text.startsWith("[app.py#AABBCCDD]\nREPLACE MATCH:"), `expected expanded patch header, got: ${expandedEdit.text.slice(0, 80)}`);
+
+  // (2) // @patch _last preserves `data` (`data.draft`) from the patched cell (even after a failed cell!)
+  const failWithData = await adapter.execute(
+    "tc-data-fail",
+    {
+      interpreter: "v8",
+      data: { draft: "HELLO_FROM_DRAFT_42" },
+      code: "const d = (globalThis as any).data?.draft;\nif (d !== 'IMPOSSIBLE') throw new Error('trigger patch');\nreturn d;",
+    },
+    undefined,
+    undefined,
+    execCtx,
+  );
+  assert.equal(failWithData.isError, true, "seed cell must fail so we test // @patch recovery on failed cell");
+  const patchDataPrepared = adapter.prepareArguments({
+    code: "// @patch _last\nREPLACE MATCH:\n-if (d !== 'IMPOSSIBLE') throw new Error('trigger patch');\n+if (!d) throw new Error('missing data.draft');",
+  });
+  const patchDataRes = await adapter.execute("tc-data-patched", { ...patchDataPrepared }, undefined, undefined, execCtx);
+  assert.notEqual(patchDataRes.isError, true, `patched cell must preserve data.draft, got: ${patchDataRes.content.map(c => c.text).join("\n")}`);
+  assert.match(patchDataRes.content.map(c => c.text).join("\n"), /HELLO_FROM_DRAFT_42/);
 });

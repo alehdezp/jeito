@@ -14,6 +14,7 @@ import {
 } from "./prompt-sections.ts";
 import {
   ALIGNMENT_CHECK_ENTRY_TYPE,
+  ARCH_BUDGET_ENTRY_TYPE,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
   INPUT_REMINDER,
@@ -22,6 +23,7 @@ import {
   STRATEGIC_IGNITION_ENTRY_TYPE,
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
+  buildArchitectureBudgetCard,
   buildReminderCapsule,
   collectSessionMetrics,
   createAlignmentFrictionTracker,
@@ -30,6 +32,7 @@ import {
   detectStrategicIgnition,
   formatCount,
   isAlignmentCheckEnabled,
+  isArchitectureBudgetEnabled,
   isStrategicIgnitionEnabled,
   isToolError,
   latestRefreshBucket,
@@ -92,6 +95,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === STRATEGY_CUSTOM_TYPE) return "⟡ Strategy cue";
   if (customType === STRATEGIC_IGNITION_ENTRY_TYPE) return "⟡ Zoom-out check";
   if (customType === ALIGNMENT_CHECK_ENTRY_TYPE) return "⟡ Alignment check";
+  if (customType === ARCH_BUDGET_ENTRY_TYPE) return "⟡ Architecture budget";
   return "⟡ Partner lens";
 }
 
@@ -751,6 +755,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(STRATEGY_CUSTOM_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGIC_IGNITION_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(ALIGNMENT_CHECK_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(ARCH_BUDGET_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
@@ -792,6 +797,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   } | null = null;
   let startupPromptSnapshot: { path: string; exists: boolean; mtimeMs: number; size: number } | null = null;
   let hotReloadCache: { path: string; mtimeMs: number; size: number; text: string } | null = null;
+  let lastArchBudgetEmitted: { path: string; lines: number } | null = null;
 
   (globalThis as any).__jeitoTaskPhase = () => {
     const snap = completionGate.getStateSnapshot();
@@ -812,6 +818,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     signalBus.reset();
     strategyRuntime.resetSession();
     alignmentTracker.reset();
+    lastArchBudgetEmitted = null;
     nudgedForUserTurn = false;
     beforeSettleHandledForRun = false;
     pendingPrefixResetPrune = false;
@@ -820,6 +827,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     pendingPostCompressRecall = false;
     inTurnRehydratedCompressCount = 0;
     const initialEntries = branchEntries(ctx);
+    alignmentTracker.restoreFromBranchEntries(initialEntries, isSteerOrAutomatedWakeText);
     lastObservedCompressedMarkers = countCompressedMarkers(initialEntries);
     playbookTracker.restoreFromBranchEntries(initialEntries);
     emittedParentMountNotice = initialEntries.some((e) => e?.customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
@@ -1002,6 +1010,14 @@ export default function promptRuntime(pi: ExtensionAPI) {
         ? alignmentTracker.observeUserTurn(prompt)
         : undefined;
     if (alignmentCheck) parts.push(alignmentCheck.cue);
+    const archBudget =
+      isGenuineUserTurn && !isAutoOrSteer && isArchitectureBudgetEnabled() && typeof ctx?.cwd === "string" && ctx.cwd.trim()
+        ? buildArchitectureBudgetCard(ctx.cwd.trim(), { prompt, lastEmitted: lastArchBudgetEmitted })
+        : undefined;
+    if (archBudget) {
+      parts.push(archBudget.cue);
+      lastArchBudgetEmitted = { path: archBudget.path, lines: archBudget.lines };
+    }
 
     let parentMountBlock = "";
     if (!emittedParentMountNotice) {
@@ -1073,6 +1089,9 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (alignmentCheck) {
       pi.appendEntry(ALIGNMENT_CHECK_ENTRY_TYPE, { at: Date.now(), consecutiveChallenges: alignmentCheck.consecutiveChallenges });
     }
+    if (archBudget) {
+      pi.appendEntry(ARCH_BUDGET_ENTRY_TYPE, { at: Date.now(), path: archBudget.path, lines: archBudget.lines, heaviestSpanLines: archBudget.heaviestSpanLines });
+    }
     if (parentMountBlock) {
       pi.appendEntry(PARENT_FRAMES_MOUNTED_ENTRY_TYPE, { at: Date.now(), bytes: Buffer.byteLength(parentMountBlock, "utf8") });
     }
@@ -1101,6 +1120,8 @@ export default function promptRuntime(pi: ExtensionAPI) {
               ? PARENT_FRAMES_MOUNTED_ENTRY_TYPE
               : alignmentCheck
                 ? ALIGNMENT_CHECK_ENTRY_TYPE
+              : archBudget
+                ? ARCH_BUDGET_ENTRY_TYPE
               : strategicIgnition
                 ? STRATEGIC_IGNITION_ENTRY_TYPE
               : LENS_ENTRY_TYPE,

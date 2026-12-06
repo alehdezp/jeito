@@ -552,3 +552,126 @@ test("4. Bare read(big.json) renders Structural JSON Key-Map, batch read detects
   const secondRead = await readTool.execute("r-batch-ctx-2", { path: "frontend/src/studio/ViewA.tsx" }, undefined, undefined, batchCtx);
   assert.doesNotMatch(secondRead.content[0].text, /\[Subfolder Conventions|⚠ Local hub fan-in/, "must emit once per subfolder per session");
 });
+
+// ---------------------------------------------------------------------------
+// 5. sith + quinn fixes: Birth-Time write span map, Giant-Class method clustering, & Modified-Only diff Shape health
+// ---------------------------------------------------------------------------
+test("5. sith+quinn fixes: write >350L shows un-truncated class/fn span map, giant-class method clustering fires with CLI reassurance, and diff(summary) ignores untouched 588L legacy functions", async (t) => {
+  const root = makeTempDir("w8-sith-quinn-");
+  t.after(() => { snapshots.clear(); rmSync(root, { recursive: true, force: true }); });
+  initGitRepo(root);
+
+  // 5a. 600L+ Python `class Analyzer` with 3 coherent method subsystems (scope, type_infer, stub_load) + ubiquitous self.errors
+  const padMethod = (n, prefix) => Array.from({ length: n }, (_, i) => `        ${prefix}_${i} = ${i}`).join("\n");
+  const sithPy = [
+    "import sys",
+    "",
+    "class Analyzer:",
+    "    def __init__(self):",
+    "        self.errors = []",
+    "        self.scope_stack = []",
+    "        self.scope_map = {}",
+    "        self.type_env = {}",
+    "        self.type_cache = {}",
+    "        self.stub_paths = []",
+    "        self.stub_index = {}",
+    "",
+    "    def resolve_scope_enter(self, name):",
+    "        self.errors.append(name)",
+    "        self.scope_stack.append(name)",
+    padMethod(48, "sc_a"),
+    "        return self.resolve_scope_lookup(name)",
+    "",
+    "    def resolve_scope_lookup(self, name):",
+    "        self.errors.append(name)",
+    padMethod(48, "sc_b"),
+    "        return self.scope_map.get(name, self.scope_stack)",
+    "",
+    "    def resolve_scope_exit(self):",
+    "        self.errors.append('exit')",
+    padMethod(48, "sc_c"),
+    "        return self.scope_stack.pop()",
+    "",
+    "    def infer_type_expr(self, expr):",
+    "        self.errors.append(expr)",
+    "        self.type_env[expr] = 'int'",
+    padMethod(55, "ty_a"),
+    "        return self.infer_type_call(expr)",
+    "",
+    "    def infer_type_call(self, expr):",
+    "        self.errors.append(expr)",
+    padMethod(55, "ty_b"),
+    "        return self.type_cache.get(expr, self.type_env)",
+    "",
+    "    def infer_type_return(self, expr):",
+    "        self.errors.append(expr)",
+    padMethod(55, "ty_c"),
+    "        return self.type_cache.get(expr)",
+    "",
+    "    def load_stub_file(self, path):",
+    "        self.errors.append(path)",
+    "        self.stub_paths.append(path)",
+    padMethod(55, "st_a"),
+    "        return self.parse_stub_index(path)",
+    "",
+    "    def parse_stub_index(self, path):",
+    "        self.errors.append(path)",
+    padMethod(55, "st_b"),
+    "        return self.stub_index.get(path, self.stub_paths)",
+    "",
+    "    def find_stub_symbol(self, sym):",
+    "        self.errors.append(sym)",
+    padMethod(55, "st_c"),
+    "        return self.stub_index.get(sym)",
+    "",
+    ...Array.from({ length: 20 }, (_, i) => `def helper_${i}(x):\n    return x + ${i}\n`),
+    "def main():",
+    "    return Analyzer()",
+    "",
+  ].join("\n");
+
+  const wRes = await executeWrite({ cwd: root, path: "sith.py", content: sithPy });
+  assert.equal(wRes.details.status, "success");
+  // Birth-time un-truncated span map sorted by size (Analyzer first, zero `+N more symbols` hiding!)
+  assert.match(wRes.text, /class Analyzer L\d+\.\.L\d+ \[\d+L, CC=\d+, 10 methods\]/, `expected un-truncated class Analyzer span map:\n${wRes.text}`);
+  assert.doesNotMatch(wRes.text, /\+\d+ more symbols/, "write >350L must never hide symbols behind +N more symbols");
+  // Giant-class method-group seam detection + CLI reassurance
+  assert.match(wRes.text, /class Analyzer \(\d+L, 10 methods\) split seams/, `expected giant-class method split seam:\n${wRes.text}`);
+  assert.match(wRes.text, /vs/, "expected multiple named method groups separated by 'vs'");
+  assert.match(wRes.text, /Keeping sith\.py as a thin CLI entrypoint importing sibling modules \(sith\/\*\.py\) preserves "python sith\.py" 100%/);
+
+  // 5b. quinn-style Rust file with pre-existing untouched 588L/high-CC `poll_transmit` + tiny surgical edit in `is_allowed_in_0rtt`
+  const connRsBefore = [
+    "pub struct Connection;",
+    "impl Connection {",
+    "    pub fn poll_transmit(&mut self, x: i32) -> i32 {",
+    "        let mut acc = 0;",
+    ...Array.from({ length: 195 }, (_, i) => `        if x == ${i} {\n            acc += ${i};\n        }`),
+    "        acc",
+    "    }",
+    "",
+    "    pub fn is_allowed_in_0rtt(&self, ty: u8) -> bool {",
+    "        ty == 1",
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  mkdirSync(join(root, "src/connection"), { recursive: true });
+  writeFileSync(join(root, "src/connection/mod.rs"), connRsBefore);
+  execFileSync("git", ["add", "sith.py", "src/connection/mod.rs"], { cwd: root });
+  execFileSync("git", ["commit", "-q", "-m", "baseline with legacy poll_transmit"], { cwd: root });
+
+  // Modify ONLY small `is_allowed_in_0rtt` (+4 lines); leave 588L `poll_transmit` completely untouched!
+  const connRsAfter = connRsBefore.replace(
+    "        ty == 1",
+    "        match ty {\n            1 | 2 | 3 => true,\n            _ => false,\n        }",
+  );
+  writeFileSync(join(root, "src/connection/mod.rs"), connRsAfter);
+
+  const tools = makeRegistry();
+  const diffRes = await tools.get("diff").execute("d-quinn", { view: "summary" }, undefined, undefined, makeCtx(root, "w8-quinn"));
+  const diffText = diffRes.content[0].text;
+  assert.doesNotMatch(diffText, /poll_transmit/, `untouched 588L legacy poll_transmit MUST NEVER appear in diff(summary) Shape health:\n${diffText}`);
+  assert.doesNotMatch(diffText, /Shape health: ⚠/, `small clean edit in is_allowed_in_0rtt must NOT emit ⚠ warning:\n${diffText}`);
+  assert.match(diffText, /Shape health: max fn \d+L \(mod\.rs::Connection\.is_allowed_in_0rtt\)/, `expected Shape health to measure only modified+grown is_allowed_in_0rtt:\n${diffText}`);
+});

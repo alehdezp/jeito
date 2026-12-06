@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   ALIGNMENT_CHECK_ENTRY_TYPE,
   ALIGNMENT_CHECK_REMINDER,
+  ARCH_BUDGET_ENTRY_TYPE,
+  ARCH_BUDGET_MARKER,
   DUPLICATE_SPIN_ENTRY_TYPE,
   DUPLICATE_SPIN_REMINDER,
   INPUT_REMINDER,
@@ -19,6 +21,7 @@ import {
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
   activeEntryStart,
+  buildArchitectureBudgetCard,
   buildReminderCapsule,
   collectSessionMetrics,
   createAlignmentFrictionTracker,
@@ -196,6 +199,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     STRATEGY_CUSTOM_TYPE,
     STRATEGIC_IGNITION_ENTRY_TYPE,
     ALIGNMENT_CHECK_ENTRY_TYPE,
+    ARCH_BUDGET_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
@@ -1414,5 +1418,78 @@ test("v87 seal: Repeat-Correction / Alignment Friction fires crisp 2-line [Align
     assert.ok(r2?.message?.content?.includes("[Alignment Check]"), `expected [Alignment Check], got: ${JSON.stringify(r2)}`);
     assert.equal(r2.message.customType, ALIGNMENT_CHECK_ENTRY_TYPE);
     assert.ok(appended.some(e => e.customType === ALIGNMENT_CHECK_ENTRY_TYPE));
+  });
+});
+
+test("lab-independent-mind fixes: natural pushback regex + --session resume rehydration + [Zoom-Out Check] negation guard + [Architecture Budget] card", async (t) => {
+  // 1. S2.T2 & S2.T3 real natural pushbacks MUST match isAlignmentChallengePrompt & fire across resumed --session!
+  const s2t2 = "no you're thinking inside standard auth boxes again. i literally said we have no central IdP — think harder instead of telling me to use OAuth";
+  const s2t3 = "you're still just repackaging the same conventional trade-offs instead of actually understanding the offline constraint";
+  assert.equal(isAlignmentChallengePrompt(s2t2), true, "S2.T2 must match isAlignmentChallengePrompt");
+  assert.equal(isAlignmentChallengePrompt(s2t3), true, "S2.T3 must match isAlignmentChallengePrompt");
+  assert.equal(isAlignmentChallengePrompt("no problem, go ahead and run the build"), false, "benign 'no problem' must not trigger");
+
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    // Simulate fresh process resuming --session where S2.T1 + S2.T2 already live in branch entries
+    const { handlers, entries, ctx } = setupHarness(10_000);
+    entries.push(
+      { type: "message", message: { role: "user", content: "Design an offline-first auth scheme for air-gapped field tablets." } },
+      { type: "message", message: { role: "assistant", content: "Here is an OAuth2 flow..." } },
+      { type: "message", message: { role: "user", content: s2t2 } },
+      { type: "message", message: { role: "assistant", content: "Got it, here are JWT vs OAuth trade-offs..." } },
+    );
+    await handlers.get("session_start")!({}, ctx);
+    const r3 = await handlers.get("before_agent_start")!({ prompt: s2t3, systemPrompt: "fixed" }, ctx);
+    assert.ok(r3?.message?.content?.includes("[Alignment Check]"), `resumed --session S2.T3 must fire [Alignment Check], got: ${JSON.stringify(r3)}`);
+    assert.equal(r3.message.customType, ALIGNMENT_CHECK_ENTRY_TYPE);
+  });
+
+  // 2. [Zoom-Out Check] negation / scope-closing guard vs Turn-1 symptom-patch prompt
+  const s1t1 = "add a 3-attempt retry loop with 2s sleep inside sendInvoiceEmail so transient SMTP hiccups stop failing";
+  const s1t2 = "nah don't over-architect an outbox or touch checkout.ts — just put the sleep loop in sendInvoiceEmail for now";
+  assert.equal(detectStrategicIgnition(s1t1)?.kind, "strategic_design", "Turn-1 symptom-patch retry loop must fire [Zoom-Out Check]");
+  assert.equal(detectStrategicIgnition(s1t2), undefined, "Turn-2 scope-closing 'don't over-architect ... just put' must NOT fire [Zoom-Out Check]");
+
+  // 3. Pre-checkpoint [Architecture Budget] card on >600L file with >=250L class
+  const tmpDir = mkdtempSync(join(tmpdir(), "guidepin-arch-budget-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const bigPyLines = [
+    "class Analyzer:",
+    "    def __init__(self):",
+    "        self.scopes = []",
+    ...Array.from({ length: 12 }, (_, m) => [
+      `    def resolve_scope_${m}(self, node):`,
+      ...Array.from({ length: 50 }, (_, k) => `        v_${k} = node + ${k}`),
+      `        return self.scopes`,
+    ].join("\n")),
+    "",
+    "def main():",
+    "    return Analyzer()",
+    "",
+  ].join("\n");
+  writeFileSync(join(tmpDir, "sith.py"), bigPyLines);
+  const card = buildArchitectureBudgetCard(tmpDir, { prompt: "Implement Checkpoint 2 type inference" });
+  assert.ok(card, "expected [Architecture Budget] card on >600L file with >=250L class");
+  assert.equal(card.path, "sith.py");
+  assert.equal(card.cue.split("\n").length, 3, "[Architecture Budget] card must be 3 crisp lines");
+  assert.match(card.cue, /\[Architecture Budget\] sith\.py is already \d+L \(class Analyzer L1\.\.L\d+/);
+  assert.match(card.cue, /preserves "python sith\.py" 100%/);
+  assert.equal(
+    buildArchitectureBudgetCard(tmpDir, { prompt: "fix typo on line 12" }),
+    undefined,
+    "narrow mechanical fix must suppress [Architecture Budget]",
+  );
+  assert.equal(partnerMarkerLabel(ARCH_BUDGET_ENTRY_TYPE), "⟡ Architecture budget");
+
+  await withEnv("JEITO_PER_TURN_TOTEM", undefined, async () => {
+    const { handlers, appended, ctx } = setupHarness(5_000);
+    ctx.cwd = tmpDir;
+    const res = await handlers.get("before_agent_start")!({ prompt: "Add checkpoint 2 support for generic classes", systemPrompt: "fixed" }, ctx);
+    assert.ok(res?.message?.content?.includes(ARCH_BUDGET_MARKER), `expected [Architecture Budget] in before_agent_start, got: ${JSON.stringify(res)}`);
+    assert.equal(res.message.customType, ARCH_BUDGET_ENTRY_TYPE);
+    assert.ok(appended.some(e => e.customType === ARCH_BUDGET_ENTRY_TYPE));
+    // Second micro-turn at same file size stays quiet (deduped until file grows by >=100L)
+    const res2 = await handlers.get("before_agent_start")!({ prompt: "Check edge case for tuple unpacking", systemPrompt: "fixed" }, ctx);
+    assert.equal(res2, undefined, "unchanged monolith must not spam [Architecture Budget] on consecutive micro-turns");
   });
 });

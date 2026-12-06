@@ -4670,6 +4670,7 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
   interpreter?: CodemodeInterpreter;
   inheritedInterpreter?: CodemodeInterpreter;
   data?: Record<string, unknown>;
+  inheritedData?: Record<string, unknown>;
   id?: string;
   action?: CodemodeAction[];
   cwd?: string;
@@ -4705,6 +4706,7 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
       interpreter,
       inheritedInterpreter: targetRecord?.interpreter,
       data,
+      inheritedData: targetRecord?.data,
       id,
       action,
       cwd,
@@ -4721,6 +4723,7 @@ function prepareShellSource(params: any, session: any, cellStore?: CodemodeCellS
       interpreter,
       inheritedInterpreter: targetRecord?.interpreter,
       data,
+      inheritedData: targetRecord?.data,
       id,
       action,
       cwd,
@@ -4781,7 +4784,7 @@ function enrichCodemodeFailure(
   result: any,
   lineOffset = 0,
   existingCellId?: string,
-  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string; sessionId?: string } = {},
+  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string; data?: Record<string, unknown>; sessionId?: string } = {},
 ): any {
   if (typeof executedCode !== "string" || !Array.isArray(result?.content)) return result;
   let cellId = existingCellId;
@@ -4790,6 +4793,7 @@ function enrichCodemodeFailure(
       const rec = options.cellStore.save(executedCode, {
         interpreter: options.interpreter ?? "quickjs",
         cwd: options.cwd,
+        data: options.data,
         ok: false,
         isTakenId: (candidate) => typeof session?.getCodemodeCell === "function" && session.getCodemodeCell(candidate) !== undefined,
       });
@@ -4874,7 +4878,7 @@ function enrichThrownCodemodeFailure(
   error: unknown,
   lineOffset = 0,
   existingCellId?: string,
-  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string } = {},
+  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string; data?: Record<string, unknown> } = {},
 ): unknown {
   if (typeof executedCode !== "string" || !(error instanceof Error)) return error;
   let cellId = existingCellId;
@@ -4883,6 +4887,7 @@ function enrichThrownCodemodeFailure(
       const rec = options.cellStore.save(executedCode, {
         interpreter: options.interpreter ?? "quickjs",
         cwd: options.cwd,
+        data: options.data,
         ok: false,
         isTakenId: (candidate) => typeof session?.getCodemodeCell === "function" && session.getCodemodeCell(candidate) !== undefined,
       });
@@ -5093,10 +5098,17 @@ export function createCodemodeAdapter(native: any, session: any, options: {
   const resolveReplayJournal = (ctx?: any): CodemodeReplayJournal =>
     getCodemodeReplayJournal(session, ctx, fallbackSessionKey, { explicitFallbackKey: hasExplicitSessionKey });
 
-  const saveNewCell = (cellStore: CodemodeCellStore, code: string, interp: CodemodeInterpreter, cellCwd?: string): string => {
+  const saveNewCell = (
+    cellStore: CodemodeCellStore,
+    code: string,
+    interp: CodemodeInterpreter,
+    cellCwd?: string,
+    cellData?: Record<string, unknown>,
+  ): string => {
     const rec = cellStore.save(code, {
       interpreter: interp,
       cwd: cellCwd,
+      data: cellData,
       isTakenId: (candidate) => typeof session?.getCodemodeCell === "function" && session.getCodemodeCell(candidate) !== undefined,
     });
     if (typeof session?.saveCodemodeCell === "function") {
@@ -5161,6 +5173,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
     patchTargetId?: string;
     inheritedInterpreter?: CodemodeInterpreter;
     inheritedCwd?: string;
+    inheritedData?: Record<string, unknown>;
     at: number;
   };
   const pendingPatchMetaByHash = new Map<string, CarriedPatchMeta>();
@@ -5202,7 +5215,8 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         } catch {}
       }
       const cellStore = resolveCellStore();
-      const { background, interpreter, inheritedInterpreter, data, id: cellIdArg, action, cwd, inheritedCwd, resume, timeoutMs, nativeParams: nativeArgs, wasPatched, patchTargetId } = prepareShellSource(args, session, cellStore);
+      const { background, interpreter, inheritedInterpreter, data, inheritedData, id: cellIdArg, action, cwd, inheritedCwd, resume, timeoutMs, nativeParams: nativeArgs, wasPatched, patchTargetId } = prepareShellSource(args, session, cellStore);
+      const effectivePreparedData = data ?? inheritedData;
       const hasCode = typeof nativeArgs.code === "string";
       if (!hasCode && (cellIdArg !== undefined || action !== undefined)) {
         validateWorkbenchOptions({ hasCode: false, id: cellIdArg, action, background });
@@ -5225,7 +5239,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         ...(action !== undefined ? { action } : {}),
         ...(background !== undefined ? { background } : {}),
         ...(interpreter !== undefined ? { interpreter } : {}),
-        ...(data !== undefined ? { data } : {}),
+        ...(effectivePreparedData !== undefined ? { data: effectivePreparedData } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
         ...(resume !== undefined ? { resume } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -5238,6 +5252,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           patchTargetId,
           inheritedInterpreter,
           inheritedCwd,
+          inheritedData,
           at: Date.now(),
         });
       }
@@ -5269,7 +5284,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       const cellStore = resolveCellStore(ctx);
       const preparedSource = prepareShellSource(params ?? {}, session, cellStore);
       const { background, interpreter, data, id: cellIdArg, action, cwd, resume, timeoutMs, nativeParams } = preparedSource;
-      let { inheritedInterpreter, inheritedCwd, wasPatched, patchTargetId, touchedHunks } = preparedSource;
+      let { inheritedInterpreter, inheritedCwd, inheritedData, wasPatched, patchTargetId, touchedHunks } = preparedSource;
       if (!wasPatched) {
         const carried = consumeCarriedPatchMeta(params, nativeParams?.code);
         if (carried) {
@@ -5277,6 +5292,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           patchTargetId = carried.patchTargetId;
           if (!inheritedInterpreter) inheritedInterpreter = carried.inheritedInterpreter;
           if (!inheritedCwd) inheritedCwd = carried.inheritedCwd;
+          if (inheritedData === undefined) inheritedData = carried.inheritedData;
         }
       }
       const hasCode = typeof nativeParams.code === "string";
@@ -5307,6 +5323,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       let userCode: any = nativeParams.code;
       let effectiveInterpreter: CodemodeInterpreter = interpreter ?? inheritedInterpreter ?? options.defaultInterpreter ?? "quickjs";
       let effectiveRawCwd: string | undefined = cwd ?? inheritedCwd;
+      let effectiveData: Record<string, unknown> | undefined = data ?? inheritedData;
       let execNativeParams = nativeParams;
 
       if (!hasCode && cellIdArg) {
@@ -5354,6 +5371,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         userCode = targetCell.code;
         effectiveInterpreter = interpreter ?? targetCell.interpreter;
         effectiveRawCwd = cwd ?? targetCell.cwd;
+        effectiveData = data ?? targetCell.data;
         execNativeParams = { ...nativeParams, code: targetCell.code };
       }
 
@@ -5393,6 +5411,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             cellStore,
             interpreter: effectiveInterpreter,
             cwd: cwdOverride,
+            data: effectiveData,
           });
         }
         precompiledCode = pre.code;
@@ -5895,7 +5914,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           evidenceStore,
         });
         ensureStoreBridgeOps();
-        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "v8", cwdOverride) : undefined);
+        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "v8", cwdOverride, effectiveData) : undefined);
         activeReplayCellId = cellId;
         const repl = options.getReplClient
           ? options.getReplClient(ctx)
@@ -5923,7 +5942,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           filename: cellId ? `${cellId}.ts` : "cell.ts",
           cwd: resolvedEffectiveCwd,
           timeoutMs: effectiveTimeoutMs,
-          data,
+          data: effectiveData,
           runId: cellId,
           ...(excludedToolsNow.length > 0 ? { excludedTools: excludedToolsNow } : {}),
         });
@@ -5997,7 +6016,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             ? prepareNodeSource(String(precompiledCode ?? userCode ?? ""), nodeNotebookOpts)
             : String(userCode ?? "");
         } catch (error) {
-          throw enrichThrownCodemodeFailure(session, userCode, error, 0, existingCellId, { cellStore, interpreter: effectiveInterpreter, cwd: cwdOverride });
+          throw enrichThrownCodemodeFailure(session, userCode, error, 0, existingCellId, { cellStore, interpreter: effectiveInterpreter, cwd: cwdOverride, data: effectiveData });
         }
         const effectiveCwd = resolvedEffectiveCwd;
         const runtimeBin = effectiveInterpreter === "node"
@@ -6066,7 +6085,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             activeBridgedOwnedSignal = ownedSignal;
             lease = ctx.retainToolCalls();
             options.retainRoot?.(rootId);
-            const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, effectiveInterpreter, cwdOverride) : undefined);
+            const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, effectiveInterpreter, cwdOverride, effectiveData) : undefined);
             activeReplayCellId = cellId;
             if (cellId && !resume) replayJournal.reset(cellId);
             const scriptPath = join(dir, `cm-exec-${randomUUID()}.${ext}`);
@@ -6075,9 +6094,9 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             const pythonBridgeDir = effectiveInterpreter === "python3" ? writePythonBridgeDir(dir) : undefined;
             const { nbInPath, nbOutPath } = prepareNodeNbFiles();
             let dataPath: string | undefined;
-            if (data !== undefined) {
+            if (effectiveData !== undefined) {
               dataPath = join(dir, `cm-data-${randomUUID()}.json`);
-              writeFileSync(dataPath, JSON.stringify(data), { mode: 0o600 });
+              writeFileSync(dataPath, JSON.stringify(effectiveData), { mode: 0o600 });
             }
             const cleanupFiles = () => {
               try { unlinkSync(scriptPath); } catch {}
@@ -6196,16 +6215,16 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         if (typeof session?.executeBash !== "function") {
           throw new Error(`Codemode interpreter "${effectiveInterpreter}" requires ShellSession.executeBash`);
         }
-        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, effectiveInterpreter, cwdOverride) : undefined);
+        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, effectiveInterpreter, cwdOverride, effectiveData) : undefined);
         const scriptPath = join(dir, `cm-exec-${randomUUID()}.${ext}`);
         writeFileSync(scriptPath, scriptContent, { mode: 0o600 });
         const clientPath = effectiveInterpreter === "node" ? writeNodeBridgeClient(dir) : undefined;
         const pythonBridgeDir = effectiveInterpreter === "python3" ? writePythonBridgeDir(dir) : undefined;
         const { nbInPath, nbOutPath } = prepareNodeNbFiles();
         let dataPath: string | undefined;
-        if (data !== undefined) {
+        if (effectiveData !== undefined) {
           dataPath = join(dir, `cm-data-${randomUUID()}.json`);
-          writeFileSync(dataPath, JSON.stringify(data), { mode: 0o600 });
+          writeFileSync(dataPath, JSON.stringify(effectiveData), { mode: 0o600 });
         }
         const cleanupFiles = () => {
           try { unlinkSync(scriptPath); } catch {}
@@ -6313,10 +6332,10 @@ export function createCodemodeAdapter(native: any, session: any, options: {
       let preparedQuickJs: { code: any; lineOffset: number };
       try {
         preparedQuickJs = typeof userCode === "string"
-          ? prepareQuickJsSource(precompiledCode ?? userCode, data, storeSnapshot, qjsNotebookOpts)
+          ? prepareQuickJsSource(precompiledCode ?? userCode, effectiveData, storeSnapshot, qjsNotebookOpts)
           : { code: userCode, lineOffset: 0 };
       } catch (error) {
-        throw enrichThrownCodemodeFailure(session, userCode, error, 0, existingCellId, { isQuickJs: true, cellStore, interpreter: "quickjs", cwd: cwdOverride });
+        throw enrichThrownCodemodeFailure(session, userCode, error, 0, existingCellId, { isQuickJs: true, cellStore, interpreter: "quickjs", cwd: cwdOverride, data: effectiveData });
       }
       const execParams = typeof userCode === "string" ? { ...execNativeParams, code: preparedQuickJs.code } : execNativeParams;
       let lease: any;
@@ -6324,7 +6343,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         activeQuickJsOwnedSignal = ownedSignal;
         lease = ctx.retainToolCalls();
         options.retainRoot?.(rootId);
-        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "quickjs", cwdOverride) : undefined);
+        const cellId = existingCellId ?? (typeof userCode === "string" ? saveNewCell(cellStore, userCode, "quickjs", cwdOverride, effectiveData) : undefined);
         activeReplayCellId = cellId;
         if (cellId && !resume) replayJournal.reset(cellId);
         const runState: { cellId: string; sharedStore: CodemodeSharedStore; hasCaptured: boolean; flushedNbVars?: Record<string, unknown> } | undefined = cellId

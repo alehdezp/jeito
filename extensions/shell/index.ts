@@ -780,6 +780,18 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     argsObj: Record<string, unknown>,
     ctx?: any,
   ) => stashRejectedDraft(frameStoreFor(ctx), toolName, argsObj);
+  (globalThis as any)[Symbol.for("pi.jeito.expandEditInput.v1")] = (
+    editInput: string,
+    ctx?: any,
+    opts?: { cwd?: string },
+  ) => expandEditPlusLines(editInput, frameStoreFor(ctx), {
+    cwd: opts?.cwd ?? ctx?.cwd ?? process.cwd(),
+    lookupCellInput: (ns: "cm" | "sh", id: string) => {
+      if (ns === "cm") return session.getCodemodeCell(id.startsWith("cm-") ? id : `cm-${id}`);
+      const body = session.bodies.get(id.startsWith("sh-") ? id : `sh-${id}`);
+      return typeof body?.body === "string" ? body.body : undefined;
+    },
+  });
   const releaseCodemodeRoot = (rootId: string) => {
     retainedCodemodeRoots.delete(rootId);
     for (const [id, root] of codemodeRoots) if (root === rootId) codemodeRoots.delete(id);

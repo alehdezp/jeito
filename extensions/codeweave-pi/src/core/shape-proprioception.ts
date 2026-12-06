@@ -22,6 +22,19 @@ export interface FunctionMetric {
   maxNesting: number;
   isTopLevel: boolean;
   bodyText: string;
+  parentClass?: string;
+}
+
+export interface ClassMetric {
+  name: string;
+  startLine: number;
+  endLine: number;
+  lines: number;
+  methods: FunctionMetric[];
+  maxMethodCC: number;
+  maxMethodName?: string;
+  totalCC: number;
+  isTopLevel: boolean;
 }
 
 export interface CloneCluster {
@@ -37,20 +50,40 @@ export interface SplitSeamProposal {
   extractCommand: string;
 }
 
+export interface ClassMethodGroup {
+  label: string;
+  methods: string[];
+  lines: number;
+  sharedAttrs: string[];
+}
+
+export interface ClassMethodSplitSeam {
+  className: string;
+  classLines: number;
+  methodCount: number;
+  groups: ClassMethodGroup[];
+  crossEdges: number;
+  cliReassurance: string;
+}
+
 export interface FileShapeMetrics {
   language: "python" | "js_ts" | "rust" | "go" | "other";
   totalLines: number;
   functions: FunctionMetric[];
+  classes: ClassMetric[];
   maxFnLoc: number;
   maxFnName?: string;
+  maxClassLoc: number;
+  maxClassName?: string;
   maxCC: number;
   maxCCName?: string;
   clones: CloneCluster[];
   totalCloneSpans: number;
   splitSeam?: SplitSeamProposal;
+  classSplitSeam?: ClassMethodSplitSeam;
 }
 
-const SUPPORTED_SHAPE_EXTS = new Set([
+export const SUPPORTED_SHAPE_EXTS = new Set([
   ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
   ".py", ".pyi", ".rs", ".go",
 ]);
@@ -282,6 +315,136 @@ function extractBraceLanguageFunctions(maskedLines: string[], lang: "js_ts" | "r
     }
   }
   return fns;
+}
+
+function extractPythonClasses(
+  maskedLines: string[],
+  rawLines: string[],
+  functions: FunctionMetric[],
+): ClassMetric[] {
+  const classes: ClassMetric[] = [];
+  const classRe = /^(\s*)class\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const indentOf = (s: string): number => {
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === " ") n++;
+      else if (s[i] === "\t") n += 4;
+      else break;
+    }
+    return n;
+  };
+
+  for (let i = 0; i < maskedLines.length; i++) {
+    const m = classRe.exec(maskedLines[i]!);
+    if (!m) continue;
+    const baseIndent = indentOf(m[1]!);
+    const name = m[2]!;
+    let endIdx = i;
+    for (let j = i + 1; j < maskedLines.length; j++) {
+      const ml = maskedLines[j]!;
+      const rl = rawLines[j]!;
+      const trimmedMasked = ml.trim();
+      const trimmedRaw = rl.trim();
+      if (!trimmedRaw || trimmedRaw.startsWith("#")) continue;
+      if (!trimmedMasked) {
+        if (indentOf(rl) > baseIndent) endIdx = j;
+        continue;
+      }
+      const ind = indentOf(ml);
+      if (ind <= baseIndent && !trimmedMasked.startsWith(")") && !trimmedMasked.startsWith("]") && !trimmedMasked.startsWith("}")) {
+        break;
+      }
+      endIdx = j;
+    }
+    const startLine = i + 1;
+    const endLine = endIdx + 1;
+    const inside = functions.filter(f => f.startLine > startLine && f.endLine <= endLine);
+    let methodIndent = Infinity;
+    for (const f of inside) {
+      const ind = indentOf(maskedLines[f.startLine - 1] ?? "");
+      if (ind > baseIndent && ind < methodIndent) methodIndent = ind;
+    }
+    const methods = inside.filter(f => indentOf(maskedLines[f.startLine - 1] ?? "") === methodIndent);
+    let maxMethodCC = 1;
+    let maxMethodName: string | undefined;
+    let totalCC = 0;
+    for (const meth of methods) {
+      meth.parentClass = name;
+      totalCC += meth.cc;
+      if (meth.cc >= maxMethodCC) {
+        maxMethodCC = meth.cc;
+        maxMethodName = meth.name;
+      }
+    }
+    classes.push({
+      name,
+      startLine,
+      endLine,
+      lines: endLine - startLine + 1,
+      methods,
+      maxMethodCC,
+      maxMethodName,
+      totalCC,
+      isTopLevel: baseIndent === 0,
+    });
+  }
+  return classes;
+}
+
+function extractBraceLanguageClasses(
+  maskedLines: string[],
+  lang: "js_ts" | "rust" | "go",
+  functions: FunctionMetric[],
+): ClassMetric[] {
+  if (lang === "go") return [];
+  const classes: ClassMetric[] = [];
+  const classRe = lang === "rust"
+    ? /^(\s*)impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/
+    : /^(\s*)(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/;
+  let braceDepth = 0;
+  for (let i = 0; i < maskedLines.length; i++) {
+    const ln = maskedLines[i]!;
+    const depthAtStart = braceDepth;
+    const m = classRe.exec(ln);
+    if (m?.[2]) {
+      const span = findMatchingBraceLine(maskedLines, i);
+      if (span && span.endIdx >= i) {
+        const startLine = i + 1;
+        const endLine = span.endIdx + 1;
+        const inside = functions.filter(f => f.startLine > startLine && f.endLine <= endLine);
+        const methods = inside.filter(f =>
+          !inside.some(other => other !== f && other.startLine < f.startLine && other.endLine >= f.endLine),
+        );
+        let maxMethodCC = 1;
+        let maxMethodName: string | undefined;
+        let totalCC = 0;
+        for (const meth of methods) {
+          meth.parentClass = m[2];
+          totalCC += meth.cc;
+          if (meth.cc >= maxMethodCC) {
+            maxMethodCC = meth.cc;
+            maxMethodName = meth.name;
+          }
+        }
+        classes.push({
+          name: m[2],
+          startLine,
+          endLine,
+          lines: endLine - startLine + 1,
+          methods,
+          maxMethodCC,
+          maxMethodName,
+          totalCC,
+          isTopLevel: depthAtStart === 0,
+        });
+      }
+    }
+    for (let j = 0; j < ln.length; j++) {
+      if (ln[j] === "{") braceDepth++;
+      else if (ln[j] === "}") braceDepth = Math.max(0, braceDepth - 1);
+    }
+  }
+  return classes;
 }
 
 function normalizeStatementLine(raw: string): string | undefined {
@@ -582,13 +745,333 @@ function detectNaturalSplitSeam(
   };
 }
 
+const LIFECYCLE_METHOD_NAMES = new Set([
+  "__init__", "__post_init__", "__repr__", "__str__", "__eq__", "__hash__", "__len__", "__iter__",
+  "__enter__", "__exit__", "constructor", "new", "default",
+]);
+
+const GENERIC_METHOD_TOKENS = new Set([
+  "get", "set", "has", "is", "do", "run", "make", "build", "handle", "process", "check",
+  "helper", "util", "utils", "impl", "internal", "item", "node", "value", "data", "info",
+  "from", "into", "with", "for", "and", "the", "all", "one", "try", "add", "update", "create",
+]);
+
+export function buildCliEntrypointReassurance(displayPath: string, lang: FileShapeMetrics["language"]): string {
+  const base = basename(displayPath);
+  const ext = extname(base);
+  const stem = basename(base, ext) || "pkg";
+  if (lang === "python") {
+    return `Keeping ${base} as a thin CLI entrypoint importing sibling modules (${stem}/*.py) preserves "python ${base}" 100%`;
+  }
+  if (lang === "js_ts") {
+    return `Keeping ${base} as a thin entrypoint importing sibling modules (${stem}/*${ext}) preserves CLI and caller imports 100%`;
+  }
+  return `Keeping ${base} as a thin coordinator importing sibling modules preserves callers 100%`;
+}
+
+function tokenizeIdentifier(name: string): string[] {
+  return name
+    .replace(/^_+/, "")
+    .split(/(?=[A-Z])|_/)
+    .map(w => w.toLowerCase())
+    .filter(w => w.length >= 2);
+}
+
+function inferMethodGroupLabel(
+  methods: FunctionMetric[],
+  exclusiveAttrs: string[],
+  usedLabels: Set<string>,
+): string {
+  const tokenFreq = new Map<string, number>();
+  const pairFreq = new Map<string, number>();
+  for (const m of methods) {
+    const toks = tokenizeIdentifier(m.name);
+    const uniqueToks = new Set(toks);
+    for (const t of uniqueToks) {
+      const weight = GENERIC_METHOD_TOKENS.has(t) ? 0.3 : 1;
+      tokenFreq.set(t, (tokenFreq.get(t) ?? 0) + weight);
+    }
+    if (toks.length >= 2) {
+      const pair = `${toks[0]}_${toks[1]}`;
+      pairFreq.set(pair, (pairFreq.get(pair) ?? 0) + 1);
+    }
+  }
+  for (const attr of exclusiveAttrs) {
+    for (const t of new Set(tokenizeIdentifier(attr))) {
+      if (!GENERIC_METHOD_TOKENS.has(t) && t.length >= 3) {
+        tokenFreq.set(t, (tokenFreq.get(t) ?? 0) + 0.8);
+      }
+    }
+  }
+  const topPair = [...pairFreq.entries()].sort((a, b) => b[1] - a[1])[0];
+  let candidate: string | undefined;
+  if (topPair && topPair[1] >= Math.max(2, Math.ceil(methods.length * 0.5))) {
+    candidate = topPair[0];
+  } else {
+    const ranked = [...tokenFreq.entries()]
+      .filter(([tok]) => tok.length >= 3)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    if (ranked.length >= 2 && ranked[1]![1] >= Math.max(1.5, ranked[0]![1] * 0.55)) {
+      const first = ranked[0]![0];
+      const second = ranked[1]![0];
+      candidate = !GENERIC_METHOD_TOKENS.has(first) && !GENERIC_METHOD_TOKENS.has(second)
+        ? `${first}_${second}`
+        : (!GENERIC_METHOD_TOKENS.has(first) ? first : second);
+    } else if (ranked.length >= 1) {
+      candidate = ranked[0]![0];
+    }
+  }
+  if (!candidate) {
+    candidate = methods[0]?.name.replace(/^_+/, "") || "group";
+  }
+  let finalLabel = candidate;
+  let suffix = 2;
+  while (usedLabels.has(finalLabel)) {
+    finalLabel = `${candidate}_${suffix++}`;
+  }
+  usedLabels.add(finalLabel);
+  return finalLabel;
+}
+
+/**
+ * Cluster methods inside giant classes (`>=300L`) using `self.<method>` / `this.<method>` calls
+ * and non-ubiquitous `self.<attr>` / `this.<attr>` shared-field adjacency.
+ */
+function detectClassMethodSplitSeam(
+  displayPath: string,
+  classes: ClassMetric[],
+  lang: FileShapeMetrics["language"],
+): ClassMethodSplitSeam | undefined {
+  const giantClasses = classes
+    .filter(c => c.lines >= 300)
+    .sort((a, b) => b.lines - a.lines);
+  if (giantClasses.length === 0) return undefined;
+
+  const recvPrefix = lang === "js_ts" ? "this" : "(?:self|cls)";
+  const callRe = new RegExp(`\\b${recvPrefix}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\(`, "g");
+  const attrRe = new RegExp(`\\b${recvPrefix}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\b(?!\\s*\\()`, "g");
+
+  for (const cls of giantClasses) {
+    const seen = new Set<string>();
+    const clusterable: FunctionMetric[] = [];
+    for (const meth of cls.methods) {
+      if (LIFECYCLE_METHOD_NAMES.has(meth.name) || seen.has(meth.name)) continue;
+      seen.add(meth.name);
+      clusterable.push(meth);
+    }
+    const n = clusterable.length;
+    if (n < 4 || n > 120) continue;
+
+    const idxByName = new Map<string, number>();
+    for (let i = 0; i < n; i++) idxByName.set(clusterable[i]!.name, i);
+
+    const adj: Set<number>[] = Array.from({ length: n }, () => new Set<number>());
+    const attrsByMethod: Set<string>[] = Array.from({ length: n }, () => new Set<string>());
+    const attrDocFreq = new Map<string, number>();
+
+    for (let i = 0; i < n; i++) {
+      const body = clusterable[i]!.bodyText;
+      callRe.lastIndex = 0;
+      let cm: RegExpExecArray | null;
+      while ((cm = callRe.exec(body)) !== null) {
+        const target = idxByName.get(cm[1]!);
+        if (target !== undefined && target !== i) {
+          adj[i]!.add(target);
+          adj[target]!.add(i);
+        }
+      }
+      attrRe.lastIndex = 0;
+      let am: RegExpExecArray | null;
+      while ((am = attrRe.exec(body)) !== null) {
+        const attr = am[1]!;
+        if (idxByName.has(attr) || CONTROL_FLOW_KEYWORDS.has(attr)) continue;
+        attrsByMethod[i]!.add(attr);
+      }
+      for (const attr of attrsByMethod[i]!) {
+        attrDocFreq.set(attr, (attrDocFreq.get(attr) ?? 0) + 1);
+      }
+    }
+
+    // Filter out ubiquitous hub attributes (>60% of methods) so shared config/errors don't glue subsystems into one clique.
+    const maxAttrDf = Math.max(2, Math.floor(n * 0.6));
+    const cohesiveAttrs = new Set<string>();
+    for (const [attr, df] of attrDocFreq.entries()) {
+      if (df >= 2 && df <= maxAttrDf) cohesiveAttrs.add(attr);
+    }
+
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        for (const attr of attrsByMethod[i]!) {
+          if (cohesiveAttrs.has(attr) && attrsByMethod[j]!.has(attr)) {
+            adj[i]!.add(j);
+            adj[j]!.add(i);
+            break;
+          }
+        }
+      }
+    }
+
+    // Step 1: Connected components (can cleanly reveal 2 or 3 disjoint subsystems!)
+    const visited = new Array<boolean>(n).fill(false);
+    const components: number[][] = [];
+    for (let i = 0; i < n; i++) {
+      if (visited[i]) continue;
+      const comp: number[] = [];
+      const queue = [i];
+      visited[i] = true;
+      while (queue.length > 0) {
+        const u = queue.shift()!;
+        comp.push(u);
+        for (const v of adj[u]!) {
+          if (!visited[v]) { visited[v] = true; queue.push(v); }
+        }
+      }
+      components.push(comp);
+    }
+
+    let groupsIdx: number[][] | undefined;
+    let bestCut = Infinity;
+
+    const nonTrivialComps = components
+      .filter(c => c.length >= 2)
+      .sort((a, b) => b.length - a.length);
+    if (nonTrivialComps.length >= 2) {
+      groupsIdx = nonTrivialComps.slice(0, 3);
+      bestCut = 0;
+    } else if (components.length >= 2) {
+      const sortedComps = [...components].sort((a, b) => b.length - a.length);
+      const sideA: number[] = [];
+      const sideB: number[] = [];
+      for (const comp of sortedComps) {
+        if (sideA.length <= sideB.length) sideA.push(...comp);
+        else sideB.push(...comp);
+      }
+      if (sideA.length >= 2 && sideB.length >= 2) {
+        groupsIdx = [sideA, sideB];
+        bestCut = 0;
+      }
+    }
+
+    // Step 2: Balanced 2-way min-cut when components have sparse cross-calls
+    if (!groupsIdx) {
+      const minSide = Math.max(2, Math.floor(n * 0.25));
+      const targetHalf = Math.floor(n / 2);
+      const countCut = (inB: boolean[]) => {
+        let cut = 0;
+        for (let u = 0; u < n; u++) {
+          if (inB[u]) continue;
+          for (const v of adj[u]!) if (inB[v]) cut++;
+        }
+        return cut;
+      };
+      let bestA: number[] | undefined;
+      let bestB: number[] | undefined;
+      for (let seed = 0; seed < Math.min(n, 24); seed++) {
+        const inB = new Array<boolean>(n).fill(false);
+        const q = [seed];
+        inB[seed] = true;
+        let bSize = 1;
+        while (q.length > 0 && bSize < targetHalf) {
+          const u = q.shift()!;
+          for (const v of adj[u]!) {
+            if (!inB[v] && bSize < targetHalf) {
+              inB[v] = true;
+              bSize++;
+              q.push(v);
+            }
+          }
+        }
+        if (bSize < minSide || n - bSize < minSide) continue;
+        for (let iter = 0; iter < 12; iter++) {
+          let improved = false;
+          const curCut = countCut(inB);
+          for (let u = 0; u < n; u++) {
+            const nextBSize = inB[u] ? bSize - 1 : bSize + 1;
+            if (nextBSize < minSide || n - nextBSize < minSide) continue;
+            inB[u] = !inB[u];
+            const newCut = countCut(inB);
+            if (newCut < curCut) {
+              bSize = nextBSize;
+              improved = true;
+              break;
+            }
+            inB[u] = !inB[u];
+          }
+          if (!improved) break;
+        }
+        const cut = countCut(inB);
+        if (cut < bestCut) {
+          bestCut = cut;
+          bestA = [];
+          bestB = [];
+          for (let u = 0; u < n; u++) {
+            if (inB[u]) bestB.push(u);
+            else bestA.push(u);
+          }
+          if (bestCut === 0) break;
+        }
+      }
+      const maxAllowedCut = Math.max(3, Math.floor(n * 0.2));
+      if (bestA && bestB && bestCut <= maxAllowedCut && bestA.length >= 2 && bestB.length >= 2) {
+        groupsIdx = [bestA, bestB];
+      }
+    }
+
+    if (!groupsIdx || groupsIdx.length < 2) continue;
+
+    const usedLabels = new Set<string>();
+    const groups: ClassMethodGroup[] = groupsIdx.map(indices => {
+      const sortedIdx = [...indices].sort((a, b) => a - b);
+      const methods = sortedIdx.map(i => clusterable[i]!);
+      const groupAttrCounts = new Map<string, number>();
+      for (const i of sortedIdx) {
+        for (const a of attrsByMethod[i]!) {
+          if (cohesiveAttrs.has(a)) groupAttrCounts.set(a, (groupAttrCounts.get(a) ?? 0) + 1);
+        }
+      }
+      const sharedAttrs = [...groupAttrCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 3)
+        .map(([a]) => a);
+      const label = inferMethodGroupLabel(methods, sharedAttrs, usedLabels);
+      const lines = methods.reduce((acc, m) => acc + m.lines, 0);
+      return {
+        label,
+        methods: methods.map(m => m.name),
+        lines,
+        sharedAttrs,
+      };
+    });
+
+    return {
+      className: cls.name,
+      classLines: cls.lines,
+      methodCount: cls.methods.length,
+      groups,
+      crossEdges: bestCut,
+      cliReassurance: buildCliEntrypointReassurance(displayPath, lang),
+    };
+  }
+  return undefined;
+}
+
 /** Compute fast (`<12ms`) structural metrics for a source file. */
 export function analyzeFileShape(filePath: string, text: string, displayPath = filePath): FileShapeMetrics {
   const lang = detectShapeLanguage(filePath);
   const rawLines = text.split(/\r?\n/);
   const totalLines = rawLines.length;
   if (lang === "other" || totalLines === 0) {
-    return { language: lang, totalLines, functions: [], maxFnLoc: 0, maxCC: 0, clones: [], totalCloneSpans: 0 };
+    return {
+      language: lang,
+      totalLines,
+      functions: [],
+      classes: [],
+      maxFnLoc: 0,
+      maxClassLoc: 0,
+      maxCC: 0,
+      clones: [],
+      totalCloneSpans: 0,
+    };
   }
 
   const maskedText = maskSourceByLang(filePath, text, lang);
@@ -596,6 +1079,9 @@ export function analyzeFileShape(filePath: string, text: string, displayPath = f
   const functions = lang === "python"
     ? extractPythonFunctions(maskedLines, rawLines)
     : extractBraceLanguageFunctions(maskedLines, lang);
+  const classes = lang === "python"
+    ? extractPythonClasses(maskedLines, rawLines, functions)
+    : extractBraceLanguageClasses(maskedLines, lang, functions);
 
   let maxFnLoc = 0;
   let maxFnName: string | undefined;
@@ -605,24 +1091,36 @@ export function analyzeFileShape(filePath: string, text: string, displayPath = f
     if (fn.lines > maxFnLoc) { maxFnLoc = fn.lines; maxFnName = fn.name; }
     if (fn.cc > maxCC) { maxCC = fn.cc; maxCCName = fn.name; }
   }
+  let maxClassLoc = 0;
+  let maxClassName: string | undefined;
+  for (const cls of classes) {
+    if (cls.lines > maxClassLoc) { maxClassLoc = cls.lines; maxClassName = cls.name; }
+  }
 
   const clones = detectNormalizedBlockClones(maskedLines, rawLines);
   const totalCloneSpans = clones.reduce((acc, c) => acc + c.count, 0);
   const splitSeam = totalLines >= 350
     ? detectNaturalSplitSeam(displayPath, maskedText, functions, lang)
     : undefined;
+  const classSplitSeam = maxClassLoc >= 300
+    ? detectClassMethodSplitSeam(displayPath, classes, lang)
+    : undefined;
 
   return {
     language: lang,
     totalLines,
     functions,
+    classes,
     maxFnLoc,
     maxFnName,
+    maxClassLoc,
+    maxClassName,
     maxCC,
     maxCCName,
     clones,
     totalCloneSpans,
     splitSeam,
+    classSplitSeam,
   };
 }
 
@@ -707,8 +1205,26 @@ export function checkShapeProprioceptionNote(params: {
     findings.push(`${c.count} duplicated >=8L blocks (${spansText}${more})`);
   }
 
-  // 3. Natural module split-seam (`>=350L` files with `>=2` low-coupling clusters, `<=2` cross-edges)
-  const allowSeam = afterLines >= 350 && after.splitSeam && (
+  // 3. Giant-class method-group seam (`>=300L` classes clustered by self.<method> + self.<attr>)
+  const allowClassSeam = Boolean(after.classSplitSeam) && (
+    mode === "write"
+    || findings.length > 0
+    || addedLines > 15
+  );
+  let emittedCliReassurance = false;
+  if (allowClassSeam && after.classSplitSeam) {
+    const cs = after.classSplitSeam;
+    const groupSummary = cs.groups
+      .map(g => `${g.label} (${g.methods.length}m, ${g.lines}L: [${g.methods.slice(0, 4).join(", ")}${g.methods.length > 4 ? `, +${g.methods.length - 4}` : ""}])`)
+      .join(" vs ");
+    findings.push(
+      `class ${cs.className} (${cs.classLines}L, ${cs.methodCount} methods) split seams (${cs.crossEdges} cross-edge${cs.crossEdges === 1 ? "" : "s"}): ${groupSummary} — ${cs.cliReassurance}`,
+    );
+    emittedCliReassurance = true;
+  }
+
+  // 4. Natural top-level module split-seam (`>=350L` files with `>=2` low-coupling clusters, `<=2` cross-edges)
+  const allowSeam = afterLines >= 350 && after.splitSeam && !allowClassSeam && (
     mode === "write"
     || findings.length > 0
     || addedLines > 15
@@ -717,8 +1233,11 @@ export function checkShapeProprioceptionNote(params: {
     const s = after.splitSeam;
     const fmtCluster = (names: string[]) =>
       names.length > 5 ? `[${names.slice(0, 5).join(", ")}, +${names.length - 5}]` : `[${names.join(", ")}]`;
+    const cliNote = !emittedCliReassurance && after.language === "python"
+      ? ` — ${buildCliEntrypointReassurance(display, after.language)}`
+      : "";
     findings.push(
-      `split seam (${s.crossEdges} cross-edge${s.crossEdges === 1 ? "" : "s"}): cluster A: ${fmtCluster(s.clusterA)} · cluster B: ${fmtCluster(s.clusterB)} -> ${s.extractCommand}`,
+      `split seam (${s.crossEdges} cross-edge${s.crossEdges === 1 ? "" : "s"}): cluster A: ${fmtCluster(s.clusterA)} · cluster B: ${fmtCluster(s.clusterB)} -> ${s.extractCommand}${cliNote}`,
     );
   }
 
@@ -726,19 +1245,45 @@ export function checkShapeProprioceptionNote(params: {
   return `[shape] ${display} (${afterLines}L): ${findings.join(" | ")}`;
 }
 
-/** 1-line structural health summary for `diff({ view: "summary" })` across changed production code files. */
-export function summarizeChangedFilesShapeHealth(root: string, changedPaths: string[]): string | undefined {
+export interface ShapeHealthDiffOptions {
+  /** Per-file 1-based inclusive edited line spans in the new/working-tree file. */
+  modifiedLineRangesByFile?: Map<string, Array<{ start: number; end: number }>>;
+  /** Per-file baseline text prior to the diff, used to confirm growth vs pre-existing untouched symbols. */
+  beforeTextByFile?: Map<string, string>;
+  /** Newly created or untracked files where every symbol is newly introduced. */
+  newFiles?: Set<string>;
+}
+
+function spanOverlapsAny(start: number, end: number, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+  for (const r of ranges) {
+    if (start <= r.end && end >= r.start) return true;
+  }
+  return false;
+}
+
+/**
+ * 1-line structural health summary for `diff({ view: "summary" })` across changed production code files.
+ * When `options` supplies edited line ranges / baseline text, strictly measures ONLY functions/classes
+ * whose span overlapped edited lines AND grew (never firing alarms on pre-existing untouched legacy functions).
+ */
+export function summarizeChangedFilesShapeHealth(
+  root: string,
+  changedPaths: string[],
+  options?: ShapeHealthDiffOptions,
+): string | undefined {
   const prodCode = changedPaths
     .filter(p => SUPPORTED_SHAPE_EXTS.has(extname(p).toLowerCase()) && !isTestLikePath(p))
     .slice(0, 20);
   if (prodCode.length === 0) return undefined;
+
+  const scopedToModified = Boolean(options?.modifiedLineRangesByFile || options?.beforeTextByFile || options?.newFiles);
 
   let maxFnLoc = 0;
   let maxFnLabel = "";
   let maxCC = 0;
   let maxCCLabel = "";
   let totalClones = 0;
-  let scanned = 0;
+  let measuredUnits = 0;
 
   for (const rel of prodCode) {
     const abs = join(root, rel);
@@ -748,20 +1293,80 @@ export function summarizeChangedFilesShapeHealth(root: string, changedPaths: str
       if (!st.isFile() || st.size > 300 * 1024) continue;
       const text = readFileSync(abs, "utf8");
       const m = analyzeFileShape(abs, text, rel);
-      scanned++;
-      if (m.maxFnLoc > maxFnLoc) {
-        maxFnLoc = m.maxFnLoc;
-        maxFnLabel = m.maxFnName ? `${basename(rel)}::${m.maxFnName}` : basename(rel);
+
+      if (!scopedToModified || options?.newFiles?.has(rel)) {
+        if (m.functions.length > 0 || m.totalCloneSpans > 0) measuredUnits++;
+        if (m.maxFnLoc > maxFnLoc) {
+          maxFnLoc = m.maxFnLoc;
+          maxFnLabel = m.maxFnName ? `${basename(rel)}::${m.maxFnName}` : basename(rel);
+        }
+        if (m.maxCC > maxCC) {
+          maxCC = m.maxCC;
+          maxCCLabel = m.maxCCName ? `${basename(rel)}::${m.maxCCName}` : basename(rel);
+        }
+        totalClones += m.totalCloneSpans;
+        continue;
       }
-      if (m.maxCC > maxCC) {
-        maxCC = m.maxCC;
-        maxCCLabel = m.maxCCName ? `${basename(rel)}::${m.maxCCName}` : basename(rel);
+
+      const ranges = options?.modifiedLineRangesByFile?.get(rel) ?? [];
+      if (ranges.length === 0) continue;
+
+      const beforeText = options?.beforeTextByFile?.get(rel);
+      const before = typeof beforeText === "string" && beforeText.length > 0
+        ? analyzeFileShape(abs, beforeText, rel)
+        : undefined;
+      const beforeByKey = new Map<string, FunctionMetric[]>();
+      if (before) {
+        for (const bf of before.functions) {
+          const key = bf.parentClass ? `${bf.parentClass}.${bf.name}` : bf.name;
+          let list = beforeByKey.get(key);
+          if (!list) { list = []; beforeByKey.set(key, list); }
+          list.push(bf);
+        }
       }
-      totalClones += m.totalCloneSpans;
+
+      for (const fn of m.functions) {
+        if (!spanOverlapsAny(fn.startLine, fn.endLine, ranges)) continue;
+        const key = fn.parentClass ? `${fn.parentClass}.${fn.name}` : fn.name;
+        const prevList = beforeByKey.get(key);
+        let prev: FunctionMetric | undefined;
+        if (prevList && prevList.length > 0) {
+          prev = prevList.reduce((best, cur) =>
+            Math.abs(cur.startLine - fn.startLine) < Math.abs(best.startLine - fn.startLine) ? cur : best,
+          );
+        }
+        const grew = !prev || fn.lines > prev.lines || fn.cc > prev.cc;
+        if (!grew) continue;
+        measuredUnits++;
+        const displaySym = fn.parentClass ? `${basename(rel)}::${fn.parentClass}.${fn.name}` : `${basename(rel)}::${fn.name}`;
+        if (fn.lines > maxFnLoc) {
+          maxFnLoc = fn.lines;
+          maxFnLabel = displaySym;
+        }
+        if (fn.cc > maxCC) {
+          maxCC = fn.cc;
+          maxCCLabel = displaySym;
+        }
+      }
+
+      // Count only clone clusters overlapping edited lines when clone count actually grew
+      const beforeClones = before?.totalCloneSpans ?? 0;
+      if (m.totalCloneSpans > beforeClones) {
+        let touchedCloneSpans = 0;
+        for (const c of m.clones) {
+          if (c.spans.some(s => spanOverlapsAny(s.startLine, s.endLine, ranges))) {
+            touchedCloneSpans += c.count;
+          }
+        }
+        if (touchedCloneSpans > 0) {
+          totalClones += touchedCloneSpans;
+          measuredUnits++;
+        }
+      }
     } catch {}
   }
 
-  if (scanned === 0) return undefined;
+  if (measuredUnits === 0) return undefined;
   const hot = maxFnLoc >= 80 || maxCC >= 16 || totalClones >= 3;
   const locTag = maxFnLabel ? `${maxFnLoc}L (${maxFnLabel})` : `${maxFnLoc}L`;
   const ccTag = maxCCLabel ? `${maxCC} (${maxCCLabel})` : `${maxCC}`;
