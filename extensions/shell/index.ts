@@ -1507,12 +1507,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           const alreadyHydrated = joinedText.includes("[failure-context]") || joinedText.includes("Stack trace hydrated");
           if (isErr && !isCancelled && !alreadyHydrated) {
             const sourceText = joinedText || (typeof logPath === "string" && logPath ? readBoundedLogForFailureSummary(logPath) : "");
+            const stagedFreshTags = new Map(sessionFreshTags);
             const candidateHydration = hydrateBashFailureStackContext(sourceText, cwd, {
               maxFiles: BASH_FAILURE_HYDRATE_MAX_FILES,
               radius: BASH_FAILURE_HYDRATE_RADIUS,
-              freshTagsByPath: sessionFreshTags,
+              freshTagsByPath: stagedFreshTags,
             });
             if (candidateHydration && canClaimHookArbiter(event.toolCallId, "failure-hydration")) {
+              for (const [k, v] of stagedFreshTags) sessionFreshTags.set(k, v);
               bashFailureHydration = candidateHydration;
             }
           }
