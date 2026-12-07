@@ -419,6 +419,40 @@ test("4. L3 multi-range read({ paths }) degrades gracefully inside 40 KB with va
   assert.match(text4b, /\[core\/helper\.go#[0-9A-F]{8}\]/);
   assert.match(text4b, /func Helper\(\) string/);
   assert.match(text4b, /continue:\s*read\("core\/engine_test\.go:[^"]+"\)/);
+  // Two-pass batch streaming (fitReadText -> finishPublicBatch) must preserve the entire omitted tail (including 540..690).
+  const deliveredMatch4b = text4b.match(/Delivered ranges ([0-9.,]+) of \d+/);
+  const contMatch4b = text4b.match(/continue:\s*read\("core\/engine_test\.go:([^"]+)"\)/);
+  assert.ok(deliveredMatch4b && contMatch4b, `expected delivered ranges + continuation in 4b:\n${text4b}`);
+  const expandRanges = (spec) => {
+    const out = [];
+    for (const part of spec.split(",")) {
+      const [s, e] = part.split("..").map(Number);
+      for (let ln = s; ln <= (Number.isFinite(e) ? e : s); ln++) out.push(ln);
+    }
+    return out;
+  };
+  const expected4b = expandRanges("1..150,180..330,360..510,540..690");
+  const actual4b = [...expandRanges(deliveredMatch4b[1]), ...expandRanges(contMatch4b[1])].sort((a, b) => a - b);
+  assert.deepEqual(actual4b, expected4b, "delivered U continue must exactly partition requested multi-range lines across two-pass batch streaming");
+
+  // 4b-bis: Explicit two-pass sibling push (a.ts ~53KB + b.ts ~53KB) must never drop 673..800 from continue!
+  const make850 = (name) => Array.from({ length: 850 }, (_, i) => `export const ${name}_${i + 1} = "${"x".repeat(60)}_${i + 1}";`).join("\n") + "\n";
+  writeFileSync(join(root, "core", "a.ts"), make850("a"));
+  writeFileSync(join(root, "core", "b.ts"), make850("b"));
+  snapshots.clear();
+  const twoPassBatch = await tools.get("read").execute(
+    "r-multi-2pass",
+    { paths: ["core/a.ts:1..200,500..800", "core/b.ts:1..350,550..800"] },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const text2p = twoPassBatch.content[0].text;
+  const del2p = text2p.match(/Delivered ranges ([0-9.,]+) of 850/);
+  const cont2p = text2p.match(/continue:\s*read\("core\/a\.ts:([^"]+)"\)/);
+  assert.ok(del2p && cont2p, `expected exact ranges on two-pass batch:\n${text2p}`);
+  const actual2p = [...expandRanges(del2p[1]), ...expandRanges(cont2p[1])].sort((a, b) => a - b);
+  assert.deepEqual(actual2p, expandRanges("1..200,500..800"), "two-pass batch streaming must never drop lines 673..800");
 
   // 4c. All-oversized single-range batch rescues first file instead of dropping all groups to shown=0!
   snapshots.clear();

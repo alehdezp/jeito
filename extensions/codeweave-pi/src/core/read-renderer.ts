@@ -88,6 +88,8 @@ export interface ParsedReadPath {
 export interface PreparedReadResult extends ReadExactResult {
   authority?: { text: string; seenLines: number[]; blocks: SnapshotBlock[] };
   frontmatter?: { canonicalPath: string; status: MarkdownFrontmatterSelection["status"]; inspected: boolean; digest?: string };
+  requestedIntervals?: Interval[];
+  requestedBlocks?: SnapshotBlock[];
 }
 
 export interface ReadPreflight {
@@ -1008,7 +1010,9 @@ function streamSafeReadPrefix(
   if (!prepared.authority || !prepared.intervals?.length) return undefined;
   const normalizedLines = splitLogicalLines(prepared.authority.text).lines;
   const totalLines = normalizedLines.length;
-  const orderedLines = lineNumbersFromIntervals(prepared.intervals);
+  const sourceIntervals = prepared.requestedIntervals ?? prepared.intervals;
+  const sourceBlocks = prepared.requestedBlocks ?? prepared.authority.blocks;
+  const orderedLines = lineNumbersFromIntervals(sourceIntervals);
   if (orderedLines.length === 0) return undefined;
   const display = prepared.displayPath ?? "";
   const tag = prepared.tag ?? computeTag(prepared.authority.text);
@@ -1038,7 +1042,7 @@ function streamSafeReadPrefix(
       && deliveredIntervals.length === 1
       && omittedIntervals.length === 1
       && omittedIntervals[0]!.start === lastLine + 1;
-    const remainingBlocks = (prepared.authority?.blocks ?? []).filter(b =>
+    const remainingBlocks = sourceBlocks.filter(b =>
       omittedIntervals.some(iv => b.start <= iv.end && b.end >= iv.start),
     );
     const remInfos = remainingBlocks.length > 0 ? extractBlockSymbolInfo(remainingBlocks, normalizedLines).slice(0, 12) : [];
@@ -1089,12 +1093,14 @@ function streamSafeReadPrefix(
   if (bestCount === 0) return undefined;
   const chosen = renderPrefix(bestCount);
   const deliveredSet = new Set(chosen.deliveredLines);
-  const deliveredBlocks = prepared.authority.blocks.filter(b => deliveredSet.has(b.start) && deliveredSet.has(b.end));
+  const deliveredBlocks = sourceBlocks.filter(b => deliveredSet.has(b.start) && deliveredSet.has(b.end));
   return {
     ...prepared,
     text: chosen.text,
     rawText: rawTextFromIntervals(normalizedLines, chosen.deliveredIntervals),
     intervals: chosen.deliveredIntervals,
+    requestedIntervals: sourceIntervals,
+    requestedBlocks: sourceBlocks,
     complete: false,
     ...(prepared.full !== undefined ? { full: false } : {}),
     authority: {
