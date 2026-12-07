@@ -163,17 +163,74 @@ export default function freezeFrameStopper(pi: ExtensionAPI): void {
   return extPath;
 }
 
+function discoverProviderExtensions(agentDir = "") {
+  const explicit = process.env.PI_EVAL_PROVIDER_EXT ?? "";
+  if (explicit && existsSync(explicit)) return [explicit];
+  const baseDir =
+    (agentDir && existsSync(agentDir) ? agentDir : "") ||
+    (process.env.PI_CODING_AGENT_DIR && existsSync(process.env.PI_CODING_AGENT_DIR)
+      ? process.env.PI_CODING_AGENT_DIR
+      : join(homedir(), ".pi", "agent"));
+  const settingsPath = join(baseDir, "settings.json");
+  if (!existsSync(settingsPath)) return [];
+  let settings;
+  try {
+    settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+  } catch {
+    return [];
+  }
+  const pkgs = Array.isArray(settings?.packages) ? settings.packages : [];
+  const found = [];
+  for (const item of pkgs) {
+    const spec = typeof item === "string" ? item : typeof item?.source === "string" ? item.source : "";
+    if (!spec) continue;
+    let pkgDir = "";
+    if (spec.startsWith("git:")) {
+      const rel = spec.slice(4).replace(/^https?:\/\//, "").replace(/\.git$/, "");
+      pkgDir = join(baseDir, "git", rel);
+    } else if (spec.startsWith("npm:")) {
+      const body = spec.slice(4);
+      const atIdx = body.startsWith("@") ? body.indexOf("@", 1) : body.indexOf("@");
+      const pkgName = atIdx > 0 ? body.slice(0, atIdx) : body;
+      pkgDir = join(baseDir, "npm", "node_modules", pkgName);
+    } else if (spec.startsWith("/") || spec.startsWith(".")) {
+      pkgDir = resolve(baseDir, spec);
+    }
+    if (!pkgDir || !existsSync(join(pkgDir, "package.json"))) continue;
+    try {
+      const pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+      const kws = Array.isArray(pkgJson?.keywords) ? pkgJson.keywords.map((k) => String(k).toLowerCase()) : [];
+      const name = String(pkgJson?.name ?? "").toLowerCase();
+      const isProviderPkg =
+        kws.includes("provider") ||
+        kws.includes("pi-provider") ||
+        /(?:provider|antigravity|commandcode|opencode)/i.test(name);
+      if (!isProviderPkg) continue;
+      const exts = Array.isArray(pkgJson?.pi?.extensions) ? pkgJson.pi.extensions : ["./index.ts", "./index.js"];
+      for (const relExt of exts) {
+        const fullExt = resolve(pkgDir, String(relExt));
+        if (existsSync(fullExt) && !/completion/i.test(basename(fullExt))) {
+          found.push(fullExt);
+          break;
+        }
+      }
+    } catch {}
+  }
+  return found;
+}
+
 export function buildInterviewPiArgs({
   forkedSession,
   question,
   model = "",
   thinking = "high",
+  agentDir = "",
   repoRoot = REPO_ROOT,
   stopperExtPath,
 }) {
   const codeweaveExt = join(repoRoot, "extensions", "codeweave-pi", "index.ts");
   const shellExt = join(repoRoot, "extensions", "shell", "index.ts");
-  const providerExt = process.env.PI_EVAL_PROVIDER_EXT ?? "";
+  const providerExts = discoverProviderExtensions(agentDir);
   return [
     "--session", forkedSession,
     "--no-approve",
@@ -183,7 +240,7 @@ export function buildInterviewPiArgs({
     // jeito extensions so the interviewed model sees the exact tool schemas it
     // had during the run (`--no-extensions` never strips explicit `-e` paths).
     "--no-extensions",
-    ...(providerExt && existsSync(providerExt) ? ["-e", providerExt] : []),
+    ...providerExts.flatMap((ext) => ["-e", ext]),
     ...(existsSync(codeweaveExt) ? ["-e", codeweaveExt] : []),
     ...(existsSync(shellExt) ? ["-e", shellExt] : []),
     ...(stopperExtPath ? ["-e", stopperExtPath] : []),
@@ -226,6 +283,7 @@ export function runFreezeFrameInterview({
       question,
       model: resolvedModel,
       thinking,
+      agentDir: resolvedAgentDir,
       repoRoot,
       stopperExtPath,
     });

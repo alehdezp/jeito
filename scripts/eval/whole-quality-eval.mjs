@@ -1521,6 +1521,7 @@ function defaultSocraticPiExecutor({ forkedSession, question, model, thinking, a
     question,
     model,
     thinking,
+    agentDir,
     repoRoot,
     stopperExtPath,
   });
