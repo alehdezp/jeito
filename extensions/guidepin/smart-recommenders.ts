@@ -243,22 +243,57 @@ function buildHighRiskTestsCandidate(
   const hasMoney = hr.categories.includes("money");
   const hasPersistence = hr.categories.includes("persistence");
   const filesLabel = formatFileList(hr.files, 3);
+  const isJsTs = hr.files.some((f) => /\.(?:[cm]?[jt]sx?)$/i.test(f));
+  const isRust = !isJsTs && hr.files.some((f) => /\.rs$/i.test(f));
+  const isGo = !isJsTs && !isRust && hr.files.some((f) => /\.go$/i.test(f));
+  const isPython = !isJsTs && !isRust && !isGo && hr.files.some((f) => /\.py$/i.test(f));
 
   let text: string;
-  if (hasMoney && hasPersistence) {
-    text = [
-      `[smart:high-risk-tests] Edited money/scaling & persistence logic (${filesLabel}) verified with literal tests only.`,
-      `Verify real end-to-end invariants & sibling consistency (Decimal midpoints, crash-reopen via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
-    ].join("\n");
-  } else if (hasMoney) {
-    text = [
-      `[smart:high-risk-tests] Edited money/scaling logic (${filesLabel}) verified with literal tests only.`,
-      `Verify real end-to-end invariants & sibling consistency (Decimal midpoints & rounding boundaries via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
-    ].join("\n");
+  if (isJsTs) {
+    if (hasMoney && hasPersistence) {
+      text = [
+        `[smart:high-risk-tests] Edited money/scaling & persistence logic (${filesLabel}) verified with literal tests only.`,
+        `Verify real end-to-end invariants & sibling consistency (Decimal midpoints, crash-reopen via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+      ].join("\n");
+    } else if (hasMoney) {
+      text = [
+        `[smart:high-risk-tests] Edited money/scaling logic (${filesLabel}) verified with literal tests only.`,
+        `Verify real end-to-end invariants & sibling consistency (Decimal midpoints & rounding boundaries via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+      ].join("\n");
+    } else {
+      text = [
+        `[smart:high-risk-tests] Edited stateful persistence/concurrency logic (${filesLabel}) verified with literal tests only.`,
+        `Verify real end-to-end invariants & sibling consistency (crash-reopen, seq recovery & concurrency via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+      ].join("\n");
+    }
   } else {
+    const domainLabel = hasMoney && hasPersistence
+      ? "financial & persistence logic"
+      : hasMoney
+        ? "financial arithmetic/rounding logic"
+        : "stateful persistence/concurrency logic";
+    const nativeHint = isRust
+      ? (hasMoney && hasPersistence
+          ? "integer-unit rounding boundaries, crash-reopen & property tests via cargo test / proptest"
+          : hasMoney
+            ? "integer-unit rounding boundaries & property tests via cargo test / proptest"
+            : "crash-reopen, seq recovery & concurrency tests via cargo test")
+      : isGo
+        ? (hasMoney && hasPersistence
+            ? "rounding boundaries, crash-reopen & go test -race / fuzzing"
+            : hasMoney
+              ? "rounding boundaries & go test fuzzing (testing.F)"
+              : "crash-reopen, seq recovery & go test -race")
+        : isPython
+          ? (hasMoney && hasPersistence
+              ? "decimal.Decimal midpoints, crash-reopen & Hypothesis/boundary tests"
+              : hasMoney
+                ? "decimal.Decimal midpoints & rounding boundary / Hypothesis tests"
+                : "crash-reopen, seq recovery & concurrency boundary tests")
+          : "native boundary, rounding & crash-reopen property tests";
     text = [
-      `[smart:high-risk-tests] Edited stateful persistence/concurrency logic (${filesLabel}) verified with literal tests only.`,
-      `Verify real end-to-end invariants & sibling consistency (crash-reopen, seq recovery & concurrency via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+      `[smart:high-risk-tests] Edited ${domainLabel} (${filesLabel}) verified with literal tests only.`,
+      `Verify real end-to-end invariants & sibling consistency (${nativeHint}) — skip closing fuzz-count theater.`,
     ].join("\n");
   }
 

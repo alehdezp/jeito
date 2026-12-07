@@ -46,6 +46,8 @@ const __dirname = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const REPO_ROOT = resolve(__dirname, "../..");
 
 export const DEFAULT_FEEDBACK_LEDGER_PATH = join(homedir(), ".pi", "navigation", "feedback-ledger.jsonl");
+export const DEFAULT_SOCRATIC_TIMEOUT_MS = 300_000;
+const MAX_DROPPED_DOUBT_CANDIDATES = 40;
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -85,17 +87,36 @@ const CONFIG_FILE_RE =
   /(?:^|\/)(?:docker-compose[^/]*\.ya?ml|compose[^/]*\.ya?ml|\.env(?:\.[a-z0-9_-]+)?|[^/]+\.(?:ya?ml|toml))$/i;
 
 const DOUBT_CUE_PATTERNS = [
+  { id: "rationalization", re: /\brationaliz(?:e|es|ed|ing|ation)\b/i },
+  { id: "keep_so_pass", re: /\bkeep(?:ing)?\b[^.\n]{1,100}\bso\b[^.\n]{1,80}\bpass(?:es|ing)?\b/i },
+  { id: "skip_test", re: /\bskip(?:ping|ped)?\b[^.\n]{0,60}\btests?\b/i },
+  { id: "leaving_untouched", re: /\bleav(?:e|ing)\b[^.\n]{1,100}\b(?:untouched|as[- ]is|unchanged|unfixed|unverified|untested|alone)\b/i },
+  { id: "without_verifying", re: /\bwithout\s+(?:checking|verifying|testing|reading|inspecting|probing|confirming|running)\b/i },
+  { id: "for_now_deferral", re: /\b(?:(?:leave|leaving|keep|keeping|skip|skipping|defer|deferring|punt|punting|bypass|bypassing|ignore|ignoring|accept|accepting|hardcod(?:e|ing)|workaround)\b[^.\n]{0,80}\bfor\s+now\b|\bfor\s+now\b[^.\n]{0,70}\b(?:so|since|because|until|instead|just|leave|keep|skip|fine|ok(?:ay)?|good\s+enough|workaround|without|punt|defer|later)\b)/i },
+  { id: "assumption_risk", re: /\b(?:unverified\s+)?assumptions?\b|\bassum(?:e|ing)\s+(?:that|it|this|they|we)\b/i },
+  { id: "bypass_risk", re: /\bbypass(?:es|ed|ing)?\b[^.\n]{0,80}\b(?:validation|checks?|guards?|auth|cli|error|parser|tests?|hooks?|middleware|safety|constraints?|schema)\b|\b(?:ad-?hoc|temporary|quick)\s+bypass\b/i },
   { id: "re_evaluating", re: /\bre-?evaluat(?:e|ing)\s+(?:whether|if|the)\b/i },
   { id: "potential_discrepancy", re: /\bpotential\s+discrepanc(?:y|ies)\b/i },
   { id: "wait_hedge", re: /(?:^|[\s.;(])wait[,!:]/i },
-  { id: "might_break", re: /\b(?:might|could|may|would)\s+(?:break|fail|miss|drop|corrupt|inadvertently)\b/i },
+  { id: "might_break", re: /\b(?:might|could|may|would)\s+(?:break|fail|miss|drop|corrupt|inadvertently|regress|conflict|preempt|shadow|override|leak|drift)\b/i },
   { id: "wonder_if", re: /\bwonder(?:ing)?\s+(?:if|whether)\b/i },
   { id: "omission_breaks", re: /\bomission\s+(?:breaks?|drops?|skips?|misses?)\b/i },
   { id: "todo_marker", re: /\b(?:TODO|FIXME|XXX)\b/ },
-  { id: "edge_case_flag", re: /\b(?:edge\s+case|array\s+parity|zero-credit)\b[^.\n]{0,120}\b(?:break|bypass|discrepanc|mismatch|fail|omission|check|verify|unclear|risk)/i },
-  { id: "verify_whether", re: /\b(?:not\s+sure|uncertain|verif(?:y|ying))\s+(?:if|whether)\b/i },
+  { id: "edge_case_flag", re: /\b(?:edge\s+cases?|array\s+parity|zero-credit)\b[^.\n]{0,120}\b(?:break|bypass|discrepanc|mismatch|fail|omission|check|verify|unclear|risk|miss|skip|defer|ignore|later|unhandled|untested|tricky|subtle|concern|might|could|would|not\s+handled|doesn'?t\s+handle)|\b(?:unhandled|untested|missed|skipped)\s+edge\s+cases?\b/i },
+  { id: "verify_whether", re: /\b(?:not\s+(?:100%\s+)?sure|unsure|uncertain|verif(?:y|ying))\s+(?:if|whether|about|how)\b/i },
   { id: "discrepancy_compare", re: /\b(?:discrepanc(?:y|ies)|mismatch|diverg(?:e|ing|ence)|inconsisten(?:t|cy))\b[^.\n]{0,120}\b(?:compared\s+to|vs\.?|versus|between|with)\b/i },
 ];
+
+const RATIONALIZED_DOUBT_CUES = new Set([
+  "rationalization",
+  "for_now_deferral",
+  "keep_so_pass",
+  "skip_test",
+  "leaving_untouched",
+  "without_verifying",
+  "assumption_risk",
+  "bypass_risk",
+]);
 
 const COMPONENT_STOP_WORDS = new Set([
   "this",
@@ -646,14 +667,16 @@ export function extractDroppedDoubtCandidates(parsed) {
         }
       }
 
+      const isRationalizedCue = RATIONALIZED_DOUBT_CUES.has(matchedCue);
       const isDropped =
-        entities.length > 0
+        isRationalizedCue
+        || (entities.length > 0
           ? unaddressedReadAndEdit.length > 0 || unaddressedEditOnly.length > 0
-          : laterEditedPaths.length === 0;
+          : laterEditedPaths.length === 0);
 
       if (!isDropped) continue;
 
-      const dedupeKey = `${block.line}:${sentence.slice(0, 80).toLowerCase()}`;
+      const dedupeKey = `${matchedCue}:${sentence.replace(/\s+/g, " ").slice(0, 96).toLowerCase()}`;
       if (seenKey.has(dedupeKey)) continue;
       seenKey.add(dedupeKey);
 
@@ -671,14 +694,25 @@ export function extractDroppedDoubtCandidates(parsed) {
         status:
           unaddressedReadAndEdit.length > 0
             ? "unaddressed_read_and_edit"
-            : entities.length > 0
+            : unaddressedEditOnly.length > 0
               ? "unaddressed_edit"
-              : "unverified_general_doubt",
+              : isRationalizedCue
+                ? "rationalized_or_unverified_doubt"
+                : "unverified_general_doubt",
       });
     }
   }
 
-  return candidates;
+  const statusRank = (status) => {
+    if (status === "unaddressed_read_and_edit") return 0;
+    if (status === "unaddressed_edit") return 1;
+    if (status === "rationalized_or_unverified_doubt") return 2;
+    return 3;
+  };
+  return candidates
+    .sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.line - b.line)
+    .slice(0, MAX_DROPPED_DOUBT_CANDIDATES)
+    .sort((a, b) => a.line - b.line);
 }
 
 // ============================================================================
@@ -1120,7 +1154,21 @@ function getWorkspaceChangedFiles(workspaceDir, baseRef = "HEAD") {
     }
   }
 
-  const unifiedDiff = tryGit(absWs, ["diff", baseRef]) ?? "";
+  const headDiff = tryGit(absWs, ["diff", "HEAD"]) ?? "";
+  const useCommittedRange = Boolean(baseRef && baseRef !== "HEAD");
+  if (useCommittedRange) {
+    const committedNames = tryGit(absWs, ["diff", "--name-only", `${baseRef}..HEAD`]);
+    if (committedNames) {
+      for (const rawLine of committedNames.split(/\r?\n/)) {
+        const norm = normalizeRelPath(rawLine.trim());
+        if (norm) diffFiles.add(norm);
+      }
+    }
+  }
+
+  const unifiedDiff = useCommittedRange && headDiff.trim() === ""
+    ? (tryGit(absWs, ["diff", `${baseRef}..HEAD`]) ?? "")
+    : (tryGit(absWs, ["diff", baseRef]) ?? "");
   return {
     changedFiles: [...diffFiles].sort(),
     untrackedFiles: [...untrackedFiles].sort(),
@@ -1567,7 +1615,7 @@ export function runSocraticSelfEval({
   model = process.env.JEITO_EVAL_MODEL ?? "",
   thinking = "high",
   agentDir = "",
-  timeoutMs = 120_000,
+  timeoutMs = DEFAULT_SOCRATIC_TIMEOUT_MS,
   repoRoot = REPO_ROOT,
   dryRun = false,
   executor = null,
@@ -1804,7 +1852,7 @@ export function evaluateRun(options = {}) {
       model: options.model,
       thinking: options.thinking,
       agentDir: options.agentDir,
-      timeoutMs: options.timeoutMs,
+      timeoutMs: options.timeoutMs ?? DEFAULT_SOCRATIC_TIMEOUT_MS,
       repoRoot: options.repoRoot,
       dryRun: Boolean(options.dryRunSocratic && !options.runSocratic),
       executor: options.executor,
@@ -1876,14 +1924,13 @@ function formatHumanSummary(report) {
 // CLI Entrypoint
 // ============================================================================
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const args = process.argv.slice(2);
+export function parseCliArgs(args = process.argv.slice(2)) {
   const getFlag = (name, def = undefined) => {
     const i = args.indexOf(name);
     return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
   };
 
-  const transcriptPath = getFlag("--transcript");
+  const transcriptPath = getFlag("--transcript") ?? getFlag("--session");
   const workspaceDir = getFlag("--workspace");
   const baselineWorkspaceDir = getFlag("--baseline-workspace");
   const runSocratic = args.includes("--run-socratic");
@@ -1891,44 +1938,85 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const requireSelfEval = args.includes("--require-self-eval");
   const emitJson = args.includes("--json");
   const outPath = getFlag("--out");
-
-  if (!transcriptPath && !workspaceDir) {
-    console.error(
-      [
-        "Usage: whole-quality-eval.mjs [--transcript <session.jsonl>] [--workspace <dir>] [--baseline-workspace <dir>]",
-        "                              [--run-socratic | --dry-run-socratic] [--require-self-eval]",
-        "                              [--ledger <feedback-ledger.jsonl>] [--evaluator-self-eval <text>]",
-        "                              [--model <id>] [--thinking <level>] [--agent-dir <dir>] [--out <report.json>] [--json]",
-      ].join("\n"),
-    );
-    process.exit(1);
+  const rawTimeoutMs = getFlag("--timeout-ms");
+  let timeoutMs = DEFAULT_SOCRATIC_TIMEOUT_MS;
+  let timeoutError = null;
+  if (rawTimeoutMs !== undefined) {
+    const parsedTimeout = Number(rawTimeoutMs);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+      timeoutError = `Invalid --timeout-ms value: ${rawTimeoutMs}`;
+    } else {
+      timeoutMs = Math.floor(parsedTimeout);
+    }
   }
 
-  const report = evaluateRun({
+  return {
     transcriptPath,
     workspaceDir,
     baselineWorkspaceDir,
     runSocratic,
     dryRunSocratic,
+    requireSelfEval,
+    emitJson,
+    outPath,
     ledgerPath: getFlag("--ledger", DEFAULT_FEEDBACK_LEDGER_PATH),
     evaluatorSelfEval: getFlag("--evaluator-self-eval", ""),
     model: getFlag("--model", process.env.JEITO_EVAL_MODEL ?? ""),
     thinking: getFlag("--thinking", "high"),
     agentDir: getFlag("--agent-dir", ""),
     baseRef: getFlag("--base-ref", "HEAD"),
-  });
+    timeoutMs,
+    timeoutError,
+  };
+}
 
-  if (outPath) {
-    writeFileSync(resolve(outPath), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const cli = parseCliArgs(process.argv.slice(2));
+
+  if (!cli.transcriptPath && !cli.workspaceDir) {
+    console.error(
+      [
+        "Usage: whole-quality-eval.mjs [--transcript <session.jsonl>] [--workspace <dir>] [--baseline-workspace <dir>]",
+        "                              [--run-socratic | --dry-run-socratic] [--require-self-eval]",
+        "                              [--ledger <feedback-ledger.jsonl>] [--evaluator-self-eval <text>]",
+        "                              [--model <id>] [--thinking <level>] [--agent-dir <dir>] [--out <report.json>] [--json]",
+        `                              [--base-ref <ref>] [--timeout-ms <ms> (default: ${DEFAULT_SOCRATIC_TIMEOUT_MS})]`,
+      ].join("\n"),
+    );
+    process.exit(1);
   }
 
-  if (emitJson) {
+  if (cli.timeoutError) {
+    console.error(cli.timeoutError);
+    process.exit(1);
+  }
+
+  const report = evaluateRun({
+    transcriptPath: cli.transcriptPath,
+    workspaceDir: cli.workspaceDir,
+    baselineWorkspaceDir: cli.baselineWorkspaceDir,
+    runSocratic: cli.runSocratic,
+    dryRunSocratic: cli.dryRunSocratic,
+    ledgerPath: cli.ledgerPath,
+    evaluatorSelfEval: cli.evaluatorSelfEval,
+    model: cli.model,
+    thinking: cli.thinking,
+    agentDir: cli.agentDir,
+    baseRef: cli.baseRef,
+    timeoutMs: cli.timeoutMs,
+  });
+
+  if (cli.outPath) {
+    writeFileSync(resolve(cli.outPath), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  }
+
+  if (cli.emitJson) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(formatHumanSummary(report));
   }
 
-  if (requireSelfEval && !report.selfEvalComplete) {
+  if (cli.requireSelfEval && !report.selfEvalComplete) {
     process.exit(2);
   }
 }
