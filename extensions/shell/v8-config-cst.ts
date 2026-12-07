@@ -35,13 +35,14 @@ export interface ConfigCstDocument {
   readonly path?: string;
   readonly hash?: string;
   readonly originalText: string;
+  readonly changed: boolean;
   readonly data: unknown;
   get(path?: ConfigPath): unknown;
   set(path: ConfigPath, value: unknown): this;
   delete(path: ConfigPath): this;
   toString(): string;
   save(opts?: ConfigCstSaveOptions): Promise<Record<string, unknown>>;
-  toJSON(): Record<string, unknown>;
+  toJSON(): unknown;
 }
 
 export function isConfigCstDocument(val: unknown): val is ConfigCstDocument {
@@ -131,6 +132,9 @@ export function createYamlCstDocument(rawText: string, opts: ConfigCstOptions = 
     get originalText() {
       return savedOriginalText;
     },
+    get changed() {
+      return doc.toString() !== savedOriginalText;
+    },
     get data() {
       return doc.toJS();
     },
@@ -170,13 +174,7 @@ export function createYamlCstDocument(rawText: string, opts: ConfigCstOptions = 
       });
     },
     toJSON() {
-      return {
-        kind: "yaml",
-        ...(opts.path ? { path: opts.path } : {}),
-        ...(opts.hash ? { hash: opts.hash } : {}),
-        changed: doc.toString() !== savedOriginalText,
-        data: doc.toJS(),
-      };
+      return doc.toJS();
     },
   };
   return handle;
@@ -204,6 +202,9 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
     hash: opts.hash,
     get originalText() {
       return savedOriginalText;
+    },
+    get changed() {
+      return currentText !== savedOriginalText;
     },
     get data() {
       return parseData();
@@ -247,13 +248,7 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
       });
     },
     toJSON() {
-      return {
-        kind: "jsonc",
-        ...(opts.path ? { path: opts.path } : {}),
-        ...(opts.hash ? { hash: opts.hash } : {}),
-        changed: currentText !== savedOriginalText,
-        data: parseData(),
-      };
+      return parseData();
     },
   };
   return handle;
@@ -754,6 +749,9 @@ export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = 
     get originalText() {
       return savedOriginalText;
     },
+    get changed() {
+      return currentText !== savedOriginalText;
+    },
     get data() {
       return parseNow().data;
     },
@@ -880,13 +878,7 @@ export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = 
       });
     },
     toJSON() {
-      return {
-        kind: "toml",
-        ...(opts.path ? { path: opts.path } : {}),
-        ...(opts.hash ? { hash: opts.hash } : {}),
-        changed: currentText !== savedOriginalText,
-        data: parseNow().data,
-      };
+      return parseNow().data;
     },
   };
   return handle;

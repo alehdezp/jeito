@@ -1325,7 +1325,7 @@ export async function runProbeTest(
         ? {
             text: [
               `[probe.test PASS · ${wtRes.runner}${transition ? ` · ${transition}` : ""}]`,
-              ...(!existingRelPath ? [`-> probe.promote(${JSON.stringify(normalizeProbeDraftId(opts?.id))}, "<dest>")`] : []),
+              ...(!existingRelPath ? [`-> ${formatProbeGraduateHint(opts?.id)}`] : []),
             ].filter(Boolean).join("\n"),
           }
         : {}),
@@ -2825,7 +2825,7 @@ export function normalizeProbeDraftId(rawId?: unknown): string {
 
 export function formatProbeGraduateHint(rawId?: unknown): string {
   const id = normalizeProbeDraftId(rawId);
-  return `probe.promote(${JSON.stringify(id)}, "<dest-spec-path>")`;
+  return `Graduate: probe.promote(${JSON.stringify(id)}, "<new-spec>") or probe.promote(${JSON.stringify(id)}, "<existing-spec>", { append: true })`;
 }
 
 function readDraftMap(sharedStore: CodemodeSharedStore): Record<string, ProbeDraftRecord> {

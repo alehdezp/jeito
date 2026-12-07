@@ -46,11 +46,78 @@ export type FastCheckWithCompat = typeof FastCheckType & {
 };
 
 let cachedFc: FastCheckWithCompat | undefined;
+function enrichFastCheckAssertionError(err: unknown): Error {
+  const baseErr = err instanceof Error ? err : new Error(String(err));
+  const msg = String(baseErr.message || "");
+  const cause = (baseErr as { cause?: unknown }).cause;
+  let causeLine = "";
+  if (cause !== undefined) {
+    if (cause instanceof Error) {
+      const cleanCauseMsg = String(cause.message || "")
+        .replace(/\s*\n\s*/g, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+      causeLine = cleanCauseMsg
+        ? `${cause.name || "Error"}: ${cleanCauseMsg}`
+        : (cause.name || "Error");
+    } else {
+      causeLine = String(cause).replace(/\s*\n\s*/g, " ").trim();
+    }
+  }
+  if (!causeLine) return baseErr;
+  const lines = msg.split(/\r?\n/);
+  const firstLine = (lines[0] || "Property failed").trim();
+  const counterexampleLine = lines.find((l) => /^Counterexample:/i.test(l.trim()))?.trim();
+  const headlineParts = [firstLine];
+  if (counterexampleLine && !firstLine.includes(counterexampleLine)) {
+    headlineParts.push(counterexampleLine);
+  }
+  headlineParts.push(`Cause: ${causeLine}`);
+  const filteredRest = lines
+    .slice(1)
+    .filter((l) => !/^Hint:\s*Enable verbose mode/i.test(l.trim()))
+    .join("\n")
+    .trim();
+  const nextMessage = filteredRest
+    ? `${headlineParts.join(" — ")}\n${filteredRest}`
+    : headlineParts.join(" — ");
+  try {
+    baseErr.message = nextMessage;
+    if (typeof baseErr.stack === "string") {
+      const nl = baseErr.stack.indexOf("\n");
+      const restStack = nl >= 0 ? baseErr.stack.slice(nl) : "";
+      baseErr.stack = `${baseErr.name || "Error"}: ${nextMessage}${restStack}`;
+    }
+    return baseErr;
+  } catch {
+    const wrapped = new Error(nextMessage, { cause });
+    wrapped.name = baseErr.name || "Error";
+    return wrapped;
+  }
+}
+
 export function getLazyFastCheck(): FastCheckWithCompat {
   if (cachedFc) return cachedFc;
   const raw = nodeRequire("fast-check") as typeof FastCheckType;
   const fcObj: Record<string, unknown> = { ...raw };
   const fcAny = fcObj as any;
+
+  // Always surface the inner AssertionError / cause message on line 1 instead of hiding behind "Hint: Enable verbose mode"
+  if (typeof raw.assert === "function") {
+    fcAny.assert = (...args: unknown[]) => {
+      try {
+        const out = (raw.assert as (...a: unknown[]) => unknown)(...args);
+        if (out && typeof (out as PromiseLike<unknown>).then === "function") {
+          return Promise.resolve(out).catch((err) => {
+            throw enrichFastCheckAssertionError(err);
+          });
+        }
+        return out;
+      } catch (err) {
+        throw enrichFastCheckAssertionError(err);
+      }
+    };
+  }
 
   // v3 -> v4 compatibility shims so pretraining habits from either v3 or v4 never throw TypeError
   if (typeof fcAny.unicodeString !== "function") {
@@ -473,7 +540,7 @@ export interface PerturbFinding {
 
 export interface VerifyPerturbResult {
   ok: boolean;
-  status: "clean" | "findings";
+  status: "clean" | "findings" | "no_targets";
   durationMs: number;
   filesChecked: string[];
   findings: PerturbFinding[];
@@ -641,6 +708,13 @@ class UniversalMemoryStore extends Map<unknown, unknown> {
   }
 }
 
+interface DecimalObjectFieldMeta {
+  name: string;
+  optional: boolean;
+  kind: "number" | "string" | "boolean" | "unknown";
+  literalValues?: Array<string | number | boolean>;
+}
+
 interface AstModuleInspection {
   reopenCandidates: Array<{
     name: string;
@@ -654,6 +728,7 @@ interface AstModuleInspection {
     scale: number;
     direction: "toMinor" | "toMajor" | "round";
     paramNames: string[];
+    objectFields: DecimalObjectFieldMeta[];
     usesJsRound: boolean;
     line: number;
   }>;
@@ -682,35 +757,145 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
     return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
   };
 
+  // Index local interfaces & type aliases so `input: ItemTotalInput` resolves its properties & string-literal unions.
+  const localInterfaces = new Map<string, TsType.InterfaceDeclaration>();
+  const localTypeAliases = new Map<string, TsType.TypeNode>();
+  for (const stmt of sf.statements) {
+    if (ts.isInterfaceDeclaration(stmt) && stmt.name) {
+      localInterfaces.set(stmt.name.text, stmt);
+    } else if (ts.isTypeAliasDeclaration(stmt) && stmt.name) {
+      localTypeAliases.set(stmt.name.text, stmt.type);
+    }
+  }
+
+  const classifyFieldType = (
+    typeNode: TsType.TypeNode | undefined,
+    depth = 0,
+  ): { kind: DecimalObjectFieldMeta["kind"]; literalValues?: Array<string | number | boolean> } => {
+    if (!typeNode || depth > 4) return { kind: "unknown" };
+    if (ts.isParenthesizedTypeNode(typeNode)) return classifyFieldType(typeNode.type, depth + 1);
+    if (typeNode.kind === ts.SyntaxKind.NumberKeyword) return { kind: "number" };
+    if (typeNode.kind === ts.SyntaxKind.StringKeyword) return { kind: "string" };
+    if (typeNode.kind === ts.SyntaxKind.BooleanKeyword) return { kind: "boolean" };
+    if (ts.isLiteralTypeNode(typeNode)) {
+      const lit = typeNode.literal;
+      if (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit)) {
+        return { kind: "string", literalValues: [lit.text] };
+      }
+      if (ts.isNumericLiteral(lit)) {
+        return { kind: "number", literalValues: [Number(lit.text)] };
+      }
+      if (lit.kind === ts.SyntaxKind.TrueKeyword) return { kind: "boolean", literalValues: [true] };
+      if (lit.kind === ts.SyntaxKind.FalseKeyword) return { kind: "boolean", literalValues: [false] };
+    }
+    if (ts.isUnionTypeNode(typeNode)) {
+      const literals: Array<string | number | boolean> = [];
+      let inferredKind: DecimalObjectFieldMeta["kind"] = "unknown";
+      for (const branch of typeNode.types) {
+        if (branch.kind === ts.SyntaxKind.UndefinedKeyword || branch.kind === ts.SyntaxKind.NullKeyword) continue;
+        const sub = classifyFieldType(branch, depth + 1);
+        if (inferredKind === "unknown" && sub.kind !== "unknown") inferredKind = sub.kind;
+        if (sub.literalValues) literals.push(...sub.literalValues);
+      }
+      return { kind: inferredKind, ...(literals.length > 0 ? { literalValues: literals } : {}) };
+    }
+    if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+      const aliased = localTypeAliases.get(typeNode.typeName.text);
+      if (aliased) return classifyFieldType(aliased, depth + 1);
+    }
+    return { kind: "unknown" };
+  };
+
+  const extractMembersToFields = (members: TsType.NodeArray<TsType.TypeElement>): DecimalObjectFieldMeta[] => {
+    const fields: DecimalObjectFieldMeta[] = [];
+    for (const mem of members) {
+      if (ts.isPropertySignature(mem) && mem.name && (ts.isIdentifier(mem.name) || ts.isStringLiteral(mem.name))) {
+        const info = classifyFieldType(mem.type);
+        fields.push({
+          name: mem.name.text,
+          optional: Boolean(mem.questionToken),
+          kind: info.kind,
+          ...(info.literalValues ? { literalValues: info.literalValues } : {}),
+        });
+      }
+    }
+    return fields;
+  };
+
+  const resolveObjectTypeFields = (typeNode: TsType.TypeNode | undefined, depth = 0): DecimalObjectFieldMeta[] => {
+    if (!typeNode || depth > 4) return [];
+    if (ts.isParenthesizedTypeNode(typeNode)) return resolveObjectTypeFields(typeNode.type, depth + 1);
+    if (ts.isTypeLiteralNode(typeNode)) return extractMembersToFields(typeNode.members);
+    if (ts.isIntersectionTypeNode(typeNode)) {
+      const merged: DecimalObjectFieldMeta[] = [];
+      const seen = new Set<string>();
+      for (const part of typeNode.types) {
+        for (const f of resolveObjectTypeFields(part, depth + 1)) {
+          if (!seen.has(f.name)) {
+            seen.add(f.name);
+            merged.push(f);
+          }
+        }
+      }
+      return merged;
+    }
+    if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+      const name = typeNode.typeName.text;
+      const iface = localInterfaces.get(name);
+      if (iface) return extractMembersToFields(iface.members);
+      const alias = localTypeAliases.get(name);
+      if (alias) return resolveObjectTypeFields(alias, depth + 1);
+    }
+    return [];
+  };
+
   const extractParamMeta = (params: TsType.NodeArray<TsType.ParameterDeclaration>) => {
     const paramNames: string[] = [];
     const objectProps: string[] = [];
+    const objectFields: DecimalObjectFieldMeta[] = [];
     for (const p of params) {
       if (ts.isIdentifier(p.name)) {
         paramNames.push(p.name.text);
-        if (p.type && ts.isTypeLiteralNode(p.type)) {
-          for (const mem of p.type.members) {
-            if (ts.isPropertySignature(mem) && mem.name && ts.isIdentifier(mem.name)) {
-              objectProps.push(mem.name.text);
-            }
-          }
+        const fields = resolveObjectTypeFields(p.type);
+        for (const f of fields) {
+          objectProps.push(f.name);
+          objectFields.push(f);
         }
       } else if (ts.isObjectBindingPattern(p.name)) {
         paramNames.push("_obj");
+        const typeFields = new Map(resolveObjectTypeFields(p.type).map((f) => [f.name, f]));
         for (const el of p.name.elements) {
-          if (ts.isIdentifier(el.name)) objectProps.push(el.name.text);
+          if (ts.isIdentifier(el.name)) {
+            const propName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+            objectProps.push(propName);
+            const existing = typeFields.get(propName);
+            objectFields.push(
+              existing ?? {
+                name: propName,
+                optional: Boolean(el.initializer),
+                kind: "unknown",
+              },
+            );
+          }
         }
       }
     }
-    return { paramNames, objectProps };
+    return { paramNames, objectProps, objectFields };
   };
 
-  const checkDecimalFn = (name: string, bodyText: string, paramNames: string[], pos: number) => {
+  const checkDecimalFn = (
+    name: string,
+    bodyText: string,
+    paramNames: string[],
+    objectFields: DecimalObjectFieldMeta[],
+    pos: number,
+  ) => {
     const hasScaling =
-      /\*\s*(?:100|1000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
-      || /\/\s*(?:100|1000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
+      /\*\s*(?:100|1000|10_?000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
+      || /\/\s*(?:100|1000|10_?000|10\s*\*\*|Math\.pow\(\s*10)/.test(bodyText)
       || /\.toFixed\s*\(\s*\d/.test(bodyText)
-      || (/(?:minor|cent|penny|subunit|round|money|currency|amount|price|decimal)/i.test(name) && /Math\.(?:round|floor|ceil|trunc)\(/.test(bodyText));
+      || (/(?:minor|cent|penny|subunit|round|money|currency|amount|price|decimal|total|subtotal|tax|discount|rate|fee|quote|invoice|item)/i.test(name)
+        && /Math\.(?:round|floor|ceil|trunc)\(/.test(bodyText));
     if (!hasScaling) return;
 
     let scale = 2;
@@ -728,7 +913,7 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
       : (toFixedM || /\/\s*(?:100|1000)/.test(bodyText) ? "round" : "toMinor");
     const usesJsRound = /Math\.(?:round|floor|ceil)\(|toFixed\(/.test(bodyText) && !/\bDecimal\b/.test(bodyText);
     const line = sf.getLineAndCharacterOfPosition(pos).line + 1;
-    result.decimalCandidates.push({ name, scale, direction, paramNames, usesJsRound, line });
+    result.decimalCandidates.push({ name, scale, direction, paramNames, objectFields, usesJsRound, line });
   };
 
   for (const stmt of sf.statements) {
@@ -770,7 +955,7 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
       const fnName = stmt.name.text;
       const meta = extractParamMeta(stmt.parameters);
       const bodyText = stmt.body.getText(sf);
-      checkDecimalFn(fnName, bodyText, meta.paramNames, stmt.getStart(sf));
+      checkDecimalFn(fnName, bodyText, meta.paramNames, meta.objectFields, stmt.getStart(sf));
       if (
         stmt.parameters.length >= 1
         && /^(?:create|make|new|open|build|init)/i.test(fnName)
@@ -792,7 +977,7 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
         if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
           const meta = extractParamMeta(decl.initializer.parameters);
           const bodyText = decl.initializer.body.getText(sf);
-          checkDecimalFn(fnName, bodyText, meta.paramNames, decl.getStart(sf));
+          checkDecimalFn(fnName, bodyText, meta.paramNames, meta.objectFields, decl.getStart(sf));
         }
       }
     }
@@ -1022,6 +1207,76 @@ const DECIMAL_MIDPOINT_PROBES = [
   -1.005,
 ];
 
+const BPS_FLOAT_DRIFT_TRAPS: ReadonlyArray<{ cents: number; bps: number }> = [
+  { cents: 1000, bps: 8555 }, // 1000 * (1 - 0.8555) = 144.49999999999997 in IEEE-754 (exact: 144.5)
+  { cents: 1000, bps: 8545 }, // 1000 * (1 - 0.8545) = 145.50000000000003 in IEEE-754 (exact: 145.5)
+  { cents: 100, bps: 8550 },  // 100 * (1 - 0.855) = 14.500000000000002
+  { cents: 100, bps: 7150 },  // 100 * (1 - 0.715) = 28.499999999999996 (exact: 28.5 -> 29, JS rounds to 28!)
+  { cents: 100, bps: 7050 },  // 100 * (1 - 0.705) = 29.499999999999996 (exact: 29.5 -> 30, JS rounds to 29!)
+  { cents: 5, bps: 7000 },    // 5 * (1 - 0.7) = 1.5000000000000002
+];
+
+function extractNumericFromReturn(val: unknown): { value: number; key?: string } | null {
+  if (typeof val === "number") return Number.isFinite(val) ? { value: val } : null;
+  if (typeof val === "string" && val.trim() !== "") {
+    const n = Number(val);
+    return Number.isFinite(n) ? { value: n } : null;
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const rec = val as Record<string, unknown>;
+    const preferredKeys = [
+      "totalCents", "netCents", "finalCents", "amountCents", "totalMinor", "minor", "cents",
+      "total", "netTotal", "amount", "subtotalCents", "subtotal", "value", "result",
+    ];
+    for (const k of preferredKeys) {
+      if (k in rec) {
+        const n = typeof rec[k] === "number" ? rec[k] as number : (typeof rec[k] === "string" ? Number(rec[k]) : NaN);
+        if (Number.isFinite(n)) return { value: n, key: k };
+      }
+    }
+    for (const [k, v] of Object.entries(rec)) {
+      if (typeof v === "number" && Number.isFinite(v)) return { value: v, key: k };
+    }
+  }
+  return null;
+}
+
+function synthesizeDefaultOptionBag(
+  fields: readonly DecimalObjectFieldMeta[],
+  overrideLiteralIdx = 0,
+): Record<string, unknown> {
+  const bag: Record<string, unknown> = {};
+  for (const f of fields) {
+    if (f.literalValues && f.literalValues.length > 0) {
+      bag[f.name] = f.literalValues[overrideLiteralIdx % f.literalValues.length];
+      continue;
+    }
+    const lower = f.name.toLowerCase();
+    if (f.kind === "boolean" || /^(?:is|has|include|enable|apply|round|taxable|exempt)/.test(lower)) {
+      bag[f.name] = false;
+    } else if (f.kind === "string" || /currency|ccy|mode|type|country|region|code|sku|id|name/.test(lower)) {
+      if (/currency|ccy/.test(lower)) bag[f.name] = "USD";
+      else if (/tax.*mode|mode/.test(lower)) bag[f.name] = "exclusive";
+      else bag[f.name] = "standard";
+    } else if (/qty|quantity|count|units/.test(lower)) {
+      bag[f.name] = 1;
+    } else if (/bps|basis/.test(lower)) {
+      bag[f.name] = 0;
+    } else if (/tax.*rate|discount.*rate|rate|pct|percent/.test(lower)) {
+      bag[f.name] = 0;
+    } else if (/cents|minor|subunit|penny/.test(lower)) {
+      bag[f.name] = 100;
+    } else if (/scale|digits|precision|decimals/.test(lower)) {
+      bag[f.name] = 2;
+    } else if (f.kind === "number" || /amount|price|total|subtotal|cost|fee|value|major|dollars/.test(lower)) {
+      bag[f.name] = 2;
+    } else if (!f.optional) {
+      bag[f.name] = 1;
+    }
+  }
+  return bag;
+}
+
 async function runDecimalMidpointSweep(
   files: Array<{ relPath: string; loadPath: string; source: string }>,
 ): Promise<{ checked: number; findings: PerturbFinding[] }> {
@@ -1043,6 +1298,181 @@ async function runDecimalMidpointSweep(
     for (const cand of ast.decimalCandidates) {
       const fn = mod[cand.name];
       if (typeof fn !== "function") continue;
+
+      // Options-object signature support (e.g. `calculateItemTotal(input: { unitCents, qty, discountBps?, taxMode })`)
+      if (cand.paramNames.length === 1 && cand.objectFields.length > 0) {
+        const baseBag = synthesizeDefaultOptionBag(cand.objectFields, 0);
+        const majorField = cand.objectFields.find(
+          (f) =>
+            !/cents|minor|bps|basis|qty|quantity|count|scale|digits|precision/i.test(f.name)
+            && (f.kind === "number" || /amount|price|major|dollars|cost|fee|value|total|subtotal/i.test(f.name)),
+        );
+        const centsField = cand.objectFields.find((f) => /cents|minor|subunit/i.test(f.name));
+        const bpsField = cand.objectFields.find((f) => /bps|basis/i.test(f.name));
+
+        let exercised = false;
+        // Mode A: Major-unit decimal field inside options bag (e.g. `{ amount: 1.005 }` / `{ unitPrice: 2.675 }`)
+        if (majorField) {
+          const factor = new Decimal(10).pow(cand.scale);
+          const callBag = (x: number): unknown => (fn as (o: Record<string, unknown>) => unknown)({ ...baseBag, [majorField.name]: x });
+          let sanityOut: unknown;
+          try {
+            sanityOut = callBag(2);
+          } catch {
+            sanityOut = undefined;
+          }
+          const extractedSanity = extractNumericFromReturn(sanityOut);
+          if (extractedSanity) {
+            exercised = true;
+            const isToMinorActual = Math.abs(extractedSanity.value - 2 * factor.toNumber()) < 1e-9;
+            const isRoundActual = Math.abs(extractedSanity.value - 2) < 1e-9;
+            if (isToMinorActual || isRoundActual) {
+              const divergences: Array<{ input: Record<string, unknown>; actual: number; expectedHalfUp: number; expectedHalfEven: number }> = [];
+              let allMatchHalfEven = true;
+              for (const x of DECIMAL_MIDPOINT_PROBES) {
+                let out: unknown;
+                try {
+                  out = callBag(x);
+                } catch {
+                  continue;
+                }
+                const ext = extractNumericFromReturn(out);
+                if (!ext) continue;
+                const d = new Decimal(x);
+                const expectedHalfUp = isToMinorActual
+                  ? d.mul(factor).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()
+                  : d.toDecimalPlaces(cand.scale, Decimal.ROUND_HALF_UP).toNumber();
+                const expectedHalfEven = isToMinorActual
+                  ? d.mul(factor).toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN).toNumber()
+                  : d.toDecimalPlaces(cand.scale, Decimal.ROUND_HALF_EVEN).toNumber();
+                if (ext.value !== expectedHalfEven) allMatchHalfEven = false;
+                if (ext.value !== expectedHalfUp) {
+                  divergences.push({ input: { ...baseBag, [majorField.name]: x }, actual: ext.value, expectedHalfUp, expectedHalfEven });
+                }
+              }
+              if (divergences.length > 0 && !allMatchHalfEven) {
+                const first = divergences[0]!;
+                findings.push({
+                  sweep: "decimal",
+                  severity: "error",
+                  file: file.relPath,
+                  symbol: cand.name,
+                  line: cand.line,
+                  message: `IEEE-754 decimal midpoint drift in ${cand.name}(${JSON.stringify(first.input)}) -> ${first.actual} (exact Decimal half-up: ${first.expectedHalfUp})`,
+                  witness: {
+                    input: first.input,
+                    actual: first.actual,
+                    expectedDecimalHalfUp: first.expectedHalfUp,
+                    totalDivergences: divergences.length,
+                    samples: divergences.slice(0, 4),
+                  },
+                });
+              }
+            }
+          }
+        }
+
+        // Mode B: Integer cents + BPS / tax / discount options bag (e.g. `calculateItemTotal({ unitCents, qty, discountBps?, taxMode })`)
+        if (centsField) {
+          const literalVariants = (() => {
+            const unionField = cand.objectFields.find((f) => f.literalValues && f.literalValues.length > 1);
+            if (!unionField || !unionField.literalValues) return [baseBag];
+            return unionField.literalValues.slice(0, 4).map((lit) => ({ ...baseBag, [unionField.name]: lit }));
+          })();
+          let variantReported = false;
+          for (const variantBase of literalVariants) {
+            let baseOut: unknown;
+            try {
+              baseOut = (fn as (o: Record<string, unknown>) => unknown)(variantBase);
+            } catch {
+              continue;
+            }
+            const baseExt = extractNumericFromReturn(baseOut);
+            if (!baseExt) continue;
+            exercised = true;
+
+            // If function has a BPS discount/fee field, check exact cents*(1 - bps/10000) midpoint traps!
+            if (bpsField && !variantReported) {
+              let out0: ReturnType<typeof extractNumericFromReturn> = null;
+              let out1000: ReturnType<typeof extractNumericFromReturn> = null;
+              try {
+                out0 = extractNumericFromReturn((fn as (o: Record<string, unknown>) => unknown)({ ...variantBase, [centsField.name]: 100, [bpsField.name]: 0 }));
+                out1000 = extractNumericFromReturn((fn as (o: Record<string, unknown>) => unknown)({ ...variantBase, [centsField.name]: 100, [bpsField.name]: 1000 }));
+              } catch {}
+              const isDirectDiscount = Boolean(out0 && out1000 && out0.value === 100 && out1000.value === 90);
+              const isDirectMarkup = Boolean(out0 && out1000 && out0.value === 100 && out1000.value === 110);
+              if (isDirectDiscount || isDirectMarkup) {
+                const divergences: Array<{ input: Record<string, unknown>; actual: number; expectedHalfUp: number; expectedHalfEven: number }> = [];
+                let allMatchHalfEven = true;
+                for (const trap of BPS_FLOAT_DRIFT_TRAPS) {
+                  const probeBag = { ...variantBase, [centsField.name]: trap.cents, [bpsField.name]: trap.bps };
+                  let pOut: unknown;
+                  try {
+                    pOut = (fn as (o: Record<string, unknown>) => unknown)(probeBag);
+                  } catch {
+                    continue;
+                  }
+                  const ext = extractNumericFromReturn(pOut);
+                  if (!ext) continue;
+                  const exactDec = isDirectDiscount
+                    ? new Decimal(trap.cents).mul(10_000 - trap.bps).div(10_000)
+                    : new Decimal(trap.cents).mul(10_000 + trap.bps).div(10_000);
+                  const expectedHalfUp = exactDec.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber();
+                  const expectedHalfEven = exactDec.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN).toNumber();
+                  if (ext.value !== expectedHalfEven) allMatchHalfEven = false;
+                  if (ext.value !== expectedHalfUp) {
+                    divergences.push({ input: probeBag, actual: ext.value, expectedHalfUp, expectedHalfEven });
+                  }
+                }
+                if (divergences.length > 0 && !allMatchHalfEven) {
+                  const first = divergences[0]!;
+                  findings.push({
+                    sweep: "decimal",
+                    severity: "error",
+                    file: file.relPath,
+                    symbol: cand.name,
+                    line: cand.line,
+                    message: `IEEE-754 decimal midpoint drift in ${cand.name}(${JSON.stringify(first.input)}) -> ${first.actual} (exact Decimal half-up: ${first.expectedHalfUp})`,
+                    witness: {
+                      input: first.input,
+                      actual: first.actual,
+                      expectedDecimalHalfUp: first.expectedHalfUp,
+                      totalDivergences: divergences.length,
+                      samples: divergences.slice(0, 4),
+                    },
+                  });
+                  variantReported = true;
+                }
+              } else if (Number.isInteger(baseExt.value)) {
+                // Still check for non-integer floating-point dust when cents output should be integer
+                for (const trap of BPS_FLOAT_DRIFT_TRAPS.slice(0, 3)) {
+                  const probeBag = { ...variantBase, [centsField.name]: trap.cents, [bpsField.name]: trap.bps };
+                  try {
+                    const ext = extractNumericFromReturn((fn as (o: Record<string, unknown>) => unknown)(probeBag));
+                    if (ext && !Number.isInteger(ext.value)) {
+                      findings.push({
+                        sweep: "decimal",
+                        severity: "error",
+                        file: file.relPath,
+                        symbol: cand.name,
+                        line: cand.line,
+                        message: `Non-integer floating-point cent output in ${cand.name}(${JSON.stringify(probeBag)}) -> ${ext.value}`,
+                        witness: { input: probeBag, actual: ext.value },
+                      });
+                      variantReported = true;
+                      break;
+                    }
+                  } catch {}
+                }
+              }
+            }
+          }
+        }
+
+        if (exercised) checked++;
+        continue;
+      }
+
       checked++;
 
       const factor = new Decimal(10).pow(cand.scale);
@@ -1482,9 +1912,17 @@ export async function runVerifyPerturb(
 
     const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
     const ok = allFindings.length === 0;
+    const decimalRequested = sweepsSet.has("decimal");
+    const anyTargetChecked =
+      reopenRes.checked > 0
+      || decimalRes.checked > 0
+      || (mutantsOut.ran && mutantsOut.total > 0);
+    const summaryStatusLabel = !ok ? "FINDINGS" : (anyTargetChecked ? "CLEAN" : "NO_TARGETS");
     const summaryParts = [
       `reopen:${reopenRes.findings.length}/${reopenRes.checked}`,
-      `decimal:${decimalRes.findings.length}/${decimalRes.checked}`,
+      decimalRequested && decimalRes.checked === 0
+        ? `decimal:0/0 (no matching signature)`
+        : `decimal:${decimalRes.findings.length}/${decimalRes.checked}`,
       mutantsOut.ran
         ? `mutants:${mutantsOut.killed}/${mutantsOut.total} killed (${mutantsOut.survived} survived)`
         : `mutants:skipped`,
@@ -1492,7 +1930,7 @@ export async function runVerifyPerturb(
 
     return {
       ok,
-      status: ok ? "clean" : "findings",
+      status: !ok ? "findings" : (anyTargetChecked ? "clean" : "no_targets"),
       durationMs,
       filesChecked: loadedFiles.map((f) => f.relPath),
       findings: allFindings,
@@ -1509,7 +1947,7 @@ export async function runVerifyPerturb(
         },
         mutants: mutantsOut,
       },
-      summary: `[verify.perturb ${ok ? "CLEAN" : "FINDINGS"} · ${durationMs}ms] ${summaryParts.join(" · ")}`,
+      summary: `[verify.perturb ${summaryStatusLabel} · ${durationMs}ms] ${summaryParts.join(" · ")}`,
     };
   } finally {
     if (twinDir) {

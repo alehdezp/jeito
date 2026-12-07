@@ -176,6 +176,25 @@ function readSafeDiskFile(
 
 const MARKUP_EXT_RE = /\.(?:html?|xhtml|svg|xml)(?:[:?#]|$)/i;
 
+/**
+ * Standalone HTML/SVG/XML DOM handle used by V8 & Node `html(str)` / `parseHTML(str)`.
+ * Preserves `shared/html-dom.ts` byte-identity while adding `.$` self-alias and
+ * multi-root HTML fragment wrapping (`<table>...</table><script type="application/ld+json">...`).
+ */
+export function createStandaloneHtmlHandle(htmlString: string): HtmlQueryHandle & { readonly $: HtmlQueryHandle } {
+  const raw = typeof htmlString === "string" ? htmlString : String(htmlString ?? "");
+  const trimmed = raw.replace(/^\uFEFF/, "").trimStart();
+  const isDocOrXml = /^<!doctype\s+html\b|^<html\b|^<\?xml\b|^<svg\b/i.test(trimmed);
+  const normalized = !isDocOrXml && trimmed.startsWith("<")
+    ? `<!doctype html><html><body>${raw}</body></html>`
+    : raw;
+  const handle = createHtmlQueryHandle(normalized) as HtmlQueryHandle & { readonly $: HtmlQueryHandle };
+  if (!Object.prototype.hasOwnProperty.call(handle, "$")) {
+    Object.defineProperty(handle, "$", { value: handle, enumerable: false, configurable: true });
+  }
+  return handle;
+}
+
 function attachDomDecorators(
   rec: Record<string, unknown>,
   getHtmlSource: (self: Record<string, unknown>) => string,
@@ -186,7 +205,7 @@ function attachDomDecorators(
     const html = getHtmlSource(self);
     if (cachedHandle && cachedHtml === html) return cachedHandle;
     cachedHtml = html;
-    cachedHandle = createHtmlQueryHandle(html);
+    cachedHandle = createStandaloneHtmlHandle(html);
     return cachedHandle;
   };
   defineNonEnum(rec, "dom", {
