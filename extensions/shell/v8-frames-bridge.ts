@@ -320,7 +320,7 @@ export class V8FramesBridge {
     if (stale && labelForNotice && this.opts.onStaleNotice) {
       const shown = staleFiles.slice(0, 3).join(", ");
       const suffix = staleFiles.length > 3 ? ` +${staleFiles.length - 3} more` : "";
-      this.opts.onStaleNotice(`[STALE: ${labelForNotice} (${shown}${suffix} edited)]`);
+      this.opts.onStaleNotice(`[stale-frame: ${labelForNotice} (${shown}${suffix} edited) (note: await import() auto-reloads fresh disk bytes)]`);
     }
     return { stale, staleFiles };
   }

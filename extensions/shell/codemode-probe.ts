@@ -26,6 +26,8 @@ import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep }
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
+import { createRequire } from "node:module";
+import type * as TsType from "typescript";
 import {
   buildVirtualPrivateSymbolModule,
   createAssetStubSource,
@@ -3066,8 +3068,8 @@ function parseJsImportBlocks(lines: string[]): { blocks: ParsedJsImportBlock[]; 
       countBraces(acc);
       const isCompleteImport = (text: string) =>
         braceDepth === 0
-        && (/\bfrom\s+["'][^"']+["']\s*;?\s*(?:\/\/.*)?$/.test(text.trim())
-          || /^import\s+["'][^"']+["']\s*;?\s*(?:\/\/.*)?$/.test(text.trim()));
+        && (/\bfrom\s+["'][^"']+["'](?:\s+(?:with|assert)\s*\{[\s\S]*?\})?\s*;?\s*(?:\/\/.*|\/\*[\s\S]*?\*\/)?$/.test(text.trim())
+          || /^import\s+["'][^"']+["'](?:\s+(?:with|assert)\s*\{[\s\S]*?\})?\s*;?\s*(?:\/\/.*|\/\*[\s\S]*?\*\/)?$/.test(text.trim()));
       while (!isCompleteImport(acc) && i + 1 < lines.length) {
         i++;
         acc += `\n${lines[i]!}`;
@@ -3199,6 +3201,88 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
 
   const ex = parseJsImportBlocks(existingLines);
   const pr = parseJsImportBlocks(probeLines);
+  // Also extract any top-level `import` declarations appearing after non-import statements (e.g. `vi.mock(...)`)
+  // via TypeScript's real AST when available so zero duplicate top-level `import` statements can land at EOF.
+  let probeStrippedBodyFromAst: string | null = null;
+  try {
+    const req = createRequire(import.meta.url);
+    const tsMod = req("typescript");
+    const ts: typeof TsType = (tsMod as any).default ?? tsMod;
+    const scriptKind = /\.tsx$/i.test(destPath)
+      ? ts.ScriptKind.TSX
+      : /\.jsx$/i.test(destPath)
+        ? ts.ScriptKind.JSX
+        : /\.[cm]?js$/i.test(destPath)
+          ? ts.ScriptKind.JS
+          : ts.ScriptKind.TS;
+    const parseAstImports = (src: string) => {
+      const sf = ts.createSourceFile(destPath || "spec.ts", src, ts.ScriptTarget.ESNext, true, scriptKind);
+      const parsedBlocks: ParsedJsImportBlock[] = [];
+      const spans: Array<{ start: number; end: number }> = [];
+      for (const stmt of sf.statements) {
+        if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+        const startPos = stmt.getStart(sf);
+        const endPos = stmt.getEnd();
+        const startLine = sf.getLineAndCharacterOfPosition(startPos).line;
+        const endLine = sf.getLineAndCharacterOfPosition(endPos).line + 1;
+        const raw = src.slice(startPos, endPos);
+        const norm = raw.replace(/\s+/g, " ").trim().replace(/;$/, "");
+        const specifier = stmt.moduleSpecifier.text;
+        const ic = stmt.importClause;
+        const sideEffectOnly = !ic;
+        const isTypeOnly = Boolean(ic?.isTypeOnly);
+        const defaultLocal = ic?.name?.text;
+        let namespaceLocal: string | undefined;
+        const named: Array<{ raw: string; local: string }> = [];
+        const nb = ic?.namedBindings;
+        if (nb) {
+          if (ts.isNamespaceImport(nb)) {
+            namespaceLocal = nb.name.text;
+          } else if (ts.isNamedImports(nb)) {
+            for (const el of nb.elements) {
+              const itemRaw = src.slice(el.getStart(sf), el.getEnd()).trim();
+              named.push({ raw: itemRaw, local: el.name.text });
+            }
+          }
+        }
+        parsedBlocks.push({
+          startLine,
+          endLine,
+          raw,
+          norm,
+          isTypeOnly,
+          specifier,
+          ...(defaultLocal ? { defaultLocal } : {}),
+          ...(namespaceLocal ? { namespaceLocal } : {}),
+          named,
+          sideEffectOnly,
+        });
+        spans.push({ start: startPos, end: endPos });
+      }
+      return { parsedBlocks, spans };
+    };
+    const existingNormSrc = existingLines.join("\n");
+    const probeNormSrc = probeLines.join("\n");
+    const exAst = parseAstImports(existingNormSrc);
+    const prAst = parseAstImports(probeNormSrc);
+    if (exAst.parsedBlocks.length > 0) {
+      ex.blocks.splice(0, ex.blocks.length, ...exAst.parsedBlocks);
+    }
+    if (prAst.parsedBlocks.length > 0) {
+      pr.blocks.splice(0, pr.blocks.length, ...prAst.parsedBlocks);
+      // Remove every top-level import span from probe source so body has zero top-level imports even if interleaved with `vi.mock(...)`
+      let cursorPos = 0;
+      let bodyOut = "";
+      for (const sp of prAst.spans) {
+        bodyOut += probeNormSrc.slice(cursorPos, sp.start);
+        cursorPos = sp.end;
+        while (cursorPos < probeNormSrc.length && (probeNormSrc[cursorPos] === " " || probeNormSrc[cursorPos] === "\t")) cursorPos++;
+        if (probeNormSrc[cursorPos] === "\n") cursorPos++;
+      }
+      bodyOut += probeNormSrc.slice(cursorPos);
+      probeStrippedBodyFromAst = bodyOut.trim();
+    }
+  } catch {}
   const seenNorms = new Set(ex.blocks.map((b) => b.norm));
   const boundLocals = new Set<string>();
   const seenSideEffects = new Set<string>();
@@ -3211,6 +3295,7 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
 
   // Track per-existing-block named additions so we can cleanly merge `import { a } from "m"` + `import { a, b } from "m"` -> `import { a, b } from "m"`
   const mergedNamedByBlockIdx = new Map<number, string[]>();
+  const mergedDefaultByBlockIdx = new Map<number, string>();
   const extraImportLines: string[] = [];
 
   for (const pb of pr.blocks) {
@@ -3234,22 +3319,30 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
     if (!freshDefault && !freshNs && freshNamed.length === 0) {
       continue;
     }
-    // If only named specifiers are new and existing file already has a matching named import for this specifier, merge into it!
-    if (!freshDefault && !freshNs && freshNamed.length > 0) {
+    // Merge fresh default and/or named specifiers into an existing matching module import when compatible!
+    if (!freshNs && (freshNamed.length > 0 || freshDefault)) {
       const existingIdx = ex.blocks.findIndex(
         (eb) =>
           !eb.sideEffectOnly
           && eb.specifier === pb.specifier
           && eb.isTypeOnly === pb.isTypeOnly
-          && eb.named.length > 0,
+          && !eb.namespaceLocal
+          && (freshNamed.length === 0 || eb.named.length > 0)
+          && (!freshDefault || (!eb.defaultLocal && !mergedDefaultByBlockIdx.has(ex.blocks.indexOf(eb)))),
       );
       if (existingIdx >= 0) {
-        const bucket = mergedNamedByBlockIdx.get(existingIdx) ?? [];
-        for (const n of freshNamed) {
-          bucket.push(n.raw);
-          boundLocals.add(n.local);
+        if (freshDefault) {
+          mergedDefaultByBlockIdx.set(existingIdx, freshDefault);
+          boundLocals.add(freshDefault);
         }
-        mergedNamedByBlockIdx.set(existingIdx, bucket);
+        if (freshNamed.length > 0) {
+          const bucket = mergedNamedByBlockIdx.get(existingIdx) ?? [];
+          for (const n of freshNamed) {
+            bucket.push(n.raw);
+            boundLocals.add(n.local);
+          }
+          mergedNamedByBlockIdx.set(existingIdx, bucket);
+        }
         continue;
       }
     }
@@ -3272,27 +3365,63 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
   // Rebuild existing lines with any merged named imports spliced in cleanly
   const rebuiltExisting: string[] = [];
   let cursor = 0;
+  if (ex.blocks.length === 0 && extraImportLines.length > 0) {
+    while (cursor < existingLines.length) {
+      const t = existingLines[cursor]!.trim();
+      if (t.startsWith("#!") || t === '"use strict";' || t === "'use strict';" || t.startsWith("//")) {
+        rebuiltExisting.push(existingLines[cursor++]!);
+        continue;
+      }
+      break;
+    }
+  }
   for (let bIdx = 0; bIdx < ex.blocks.length; bIdx++) {
     const eb = ex.blocks[bIdx]!;
     while (cursor < eb.startLine) {
       rebuiltExisting.push(existingLines[cursor++]!);
     }
     const additions = mergedNamedByBlockIdx.get(bIdx);
-    if (additions && additions.length > 0) {
-      const closeBrace = eb.raw.lastIndexOf("}");
-      if (closeBrace >= 0) {
-        const beforeClose = eb.raw.slice(0, closeBrace);
-        const afterClose = eb.raw.slice(closeBrace);
-        const trimmedBefore = beforeClose.trimEnd();
-        const needsComma = !trimmedBefore.endsWith(",") && !trimmedBefore.endsWith("{");
-        const updatedRaw = `${trimmedBefore}${needsComma ? "," : ""} ${additions.join(", ")} ${afterClose}`;
-        rebuiltExisting.push(...updatedRaw.split("\n"));
-      } else {
-        rebuiltExisting.push(...eb.raw.split("\n"));
-      }
-    } else {
-      rebuiltExisting.push(...eb.raw.split("\n"));
+    const addedDefault = mergedDefaultByBlockIdx.get(bIdx);
+    let rawBlock = existingLines.slice(eb.startLine, eb.endLine).join("\n");
+    if (addedDefault) {
+      rawBlock = rawBlock.replace(
+        /^(\s*import\s+(?:type\s+)?)\{/,
+        `$1${addedDefault}, {`,
+      );
     }
+    if (additions && additions.length > 0) {
+      const closeBrace = rawBlock.lastIndexOf("}");
+      if (closeBrace >= 0) {
+        const beforeClose = rawBlock.slice(0, closeBrace);
+        const afterClose = rawBlock.slice(closeBrace);
+        const isMultiline = beforeClose.includes("\n");
+        if (isMultiline) {
+          // Preserve multi-line formatting AND avoid appending after a trailing `//` comment on the last specifier line!
+          const beforeLines = beforeClose.split("\n");
+          let lastCodeIdx = beforeLines.length - 1;
+          while (lastCodeIdx >= 0 && beforeLines[lastCodeIdx]!.trim() === "") lastCodeIdx--;
+          if (lastCodeIdx >= 0) {
+            const lineText = beforeLines[lastCodeIdx]!;
+            const commentIdx = lineText.indexOf("//");
+            const codePart = (commentIdx >= 0 ? lineText.slice(0, commentIdx) : lineText).trimEnd();
+            const commentPart = commentIdx >= 0 ? lineText.slice(commentIdx) : "";
+            if (codePart && !codePart.endsWith(",") && !codePart.endsWith("{")) {
+              beforeLines[lastCodeIdx] = commentPart ? `${codePart}, ${commentPart}` : `${codePart},`;
+            }
+          }
+          const indentMatch = /\n([ \t]+)\S/.exec(beforeClose);
+          const indent = indentMatch?.[1] ?? "  ";
+          const inserted = additions.map((a) => `${indent}${a},`).join("\n");
+          const trimmedHead = beforeLines.slice(0, lastCodeIdx + 1).join("\n");
+          rawBlock = `${trimmedHead}\n${inserted}\n${afterClose}`;
+        } else {
+          const trimmedBefore = beforeClose.trimEnd();
+          const needsComma = !trimmedBefore.endsWith(",") && !trimmedBefore.endsWith("{");
+          rawBlock = `${trimmedBefore}${needsComma ? "," : ""} ${additions.join(", ")} ${afterClose}`;
+        }
+      }
+    }
+    rebuiltExisting.push(...rawBlock.split("\n"));
     cursor = eb.endLine;
   }
   const insertExtraAt = rebuiltExisting.length;
@@ -3303,7 +3432,9 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
     rebuiltExisting.push(existingLines[cursor++]!);
   }
 
-  const probeBody = probeLines.slice(pr.bodyStartLine).join("\n").trim();
+  const probeBody = probeStrippedBodyFromAst !== null
+    ? probeStrippedBodyFromAst
+    : probeLines.slice(pr.bodyStartLine).join("\n").trim();
   const baseText = rebuiltExisting.join("\n").trimEnd();
   const finalText = probeBody ? `${baseText}\n\n${probeBody}\n` : `${baseText}\n`;
   return eol === "\r\n" ? finalText.replace(/\n/g, "\r\n") : finalText;

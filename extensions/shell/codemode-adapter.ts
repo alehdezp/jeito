@@ -2855,8 +2855,10 @@ export function registerShellBridgeOps(options: {
         if (!statusRes.ok) return { ok: false, error: statusRes.stderr.trim() || "git status failed" };
         const records = statusRes.stdout.split("\0");
         let branch = "HEAD";
-        const staged: Array<{ status: string; path: string }> = [];
-        const modified: Array<{ status: string; path: string }> = [];
+        const staged: string[] = [];
+        const modified: string[] = [];
+        const stagedEntries: Array<{ status: string; path: string }> = [];
+        const modifiedEntries: Array<{ status: string; path: string }> = [];
         const untracked: string[] = [];
         for (let i = 0; i < records.length; i++) {
           const rec = records[i];
@@ -2880,8 +2882,14 @@ export function registerShellBridgeOps(options: {
           if (x === "R" || x === "C" || y === "R" || y === "C") {
             i++; // consume original path record emitted by -z for renames/copies
           }
-          if (x !== " " && x !== "?") staged.push({ status: x, path: filePath });
-          if (y !== " " && y !== "?") modified.push({ status: y, path: filePath });
+          if (x !== " " && x !== "?") {
+            staged.push(filePath);
+            stagedEntries.push({ status: x, path: filePath });
+          }
+          if (y !== " " && y !== "?") {
+            modified.push(filePath);
+            modifiedEntries.push({ status: y, path: filePath });
+          }
         }
         const head = headRes.ok && headRes.stdout.trim() ? headRes.stdout.trim() : null;
         return {
@@ -2891,6 +2899,8 @@ export function registerShellBridgeOps(options: {
           staged,
           modified,
           untracked: untracked.sort(),
+          stagedEntries,
+          modifiedEntries,
         };
       }
 
@@ -5177,7 +5187,7 @@ function attachCellMetadata(
       && Boolean(heapSummary)
       && (heapUpdatedCount > 0 || heapBindingsCount > 0 || heapStaleTags.length > 0);
     const stalePart = heapStaleTags.length > 0
-      ? ` ${heapStaleTags.map((s) => `[STALE: ${s}]`).join(" ")}`
+      ? ` ${heapStaleTags.map((s) => `[stale-frame: ${s} (note: await import() auto-reloads fresh disk bytes)]`).join(" ")}`
       : "";
     const heapAndIteratePart = showHeapFooter
       ? ` · heap: ${heapSummary}${stalePart} · iterate: // @patch ${cellId}`

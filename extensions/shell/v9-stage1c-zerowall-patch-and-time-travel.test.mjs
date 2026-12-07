@@ -311,8 +311,8 @@ test("Stage 1C #1: Zero-wall frames.sqlite bridge (last.*, last.all, $frame, [ST
   assert.equal(rStale.value.stale, true);
   assert.equal(rStale.value.frameId, fRead2.canonicalId);
   assert.ok(
-    Array.isArray(rStale.staleNotices) && rStale.staleNotices.some((s) => /\[STALE: last\.read \(src\/b\.ts edited\)\]/.test(s)),
-    `Expected [STALE: last.read (src/b.ts edited)] notice, got: ${JSON.stringify(rStale.staleNotices)}`,
+    Array.isArray(rStale.staleNotices) && rStale.staleNotices.some((s) => /\[stale-frame: last\.read \(src\/b\.ts edited\) \(note: await import\(\) auto-reloads fresh disk bytes\)\]/.test(s)),
+    `Expected [stale-frame: last.read (src/b.ts edited) (note: await import() auto-reloads fresh disk bytes)] notice, got: ${JSON.stringify(rStale.staleNotices)}`,
   );
 
   // 1c. 1-line TypeError shape witness
