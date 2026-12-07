@@ -12,6 +12,7 @@ import {
   type FrameMeta,
   type HostReceipt,
   formatEvidenceSize,
+  hasExplicitSelfEvalOrDoubts,
   isTelemetryUnavailableReceipt,
   neutralizeFrameTags,
   slugifyAgentName,
@@ -824,6 +825,9 @@ export function formatPingReceipt(params: {
     || (receipt && receipt.nonZeroBashExits.length > 0 && receipt.testsObserved.passed === 0),
   );
   const hasMismatch = Boolean(receipt?.claimMismatch);
+  const toolErrorsCount = receipt?.toolErrors ?? 0;
+  const missingSelfEval = Boolean(reportBytes > 1536 && typeof reportText === "string" && !hasExplicitSelfEvalOrDoubts(reportText));
+  const hasAuditWarning = toolErrorsCount > 0 || missingSelfEval;
 
   // Build compact Host Receipt line
   const receiptBits: string[] = [];
@@ -844,6 +848,11 @@ export function formatPingReceipt(params: {
         receiptBits.push(`wt:${receipt.worktreeBranch}(${ahead}${receipt.worktreeDirty ? "dirty" : "clean"})`);
       }
       receiptBits.push(`${receipt.mutatedFiles.length}f`);
+      if (typeof receipt.filesRead === "number" || typeof receipt.diffs === "number") {
+        receiptBits.push(`filesRead=${receipt.filesRead ?? 0} | diffs=${receipt.diffs ?? 0} | toolErrors=${toolErrorsCount}`);
+      } else if (toolErrorsCount > 0) {
+        receiptBits.push(`toolErrors=${toolErrorsCount}`);
+      }
       const t = receipt.testsObserved;
       if (t.passed > 0 || t.failed > 0) {
         receiptBits.push(`tests:${t.passed}p/${t.failed}f`);
@@ -862,6 +871,15 @@ export function formatPingReceipt(params: {
       : extractThreeLineErrorExcerpt(reportText ?? meta.preview);
     const pipeHint = `→ Pipe: {{@${handle}}} | frames.get("${handle}")`;
     return [head, receiptLine, detail, pipeHint].filter(Boolean).join("\n");
+  }
+
+  if (hasAuditWarning) {
+    const warnLine = missingSelfEval
+      ? `[⚠ toolErrors=${toolErrorsCount} | self-eval or doubts missing — verify raw claims / resume child before trusting]`
+      : `[⚠ toolErrors=${toolErrorsCount} — verify raw claims / resume child before trusting]`;
+    const head = `🔔 [Subagent ping · ${handle}] (${timing} saved, 0 B in ctx)`;
+    const pipeHint = `→ Blind review: {{@${handle}}} | frames.get("${handle}")`;
+    return [head, receiptLine, warnLine, pipeHint].join("\n");
   }
 
   // Normal success ping: strictly <= 350 UTF-8 bytes!

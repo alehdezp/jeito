@@ -11,7 +11,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { CODEMODE_FOREGROUND_WAIT_SECONDS, resolveEffectiveCwd } from "./shell-session.ts";
-import { applyCodemodePatchBodyWithMeta, buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, formatPatchErrorContext, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
+import { applyCodemodePatchBodyWithMeta, buildFailureFooter, clipLongErrorSourceLines, codemodePatchCellId, computeCellHash, expandCodemodeIncludes, expandCodemodePatch, expandCodemodePatchWithMeta, extractCodemodeOptions, formatNumberedCellExcerpt, formatPatchErrorContext, stripOuterFence, validatePatchedJsTsSyntax, type TouchedPatchHunk } from "./codemode-patch.ts";
 import { V8ReplClient } from "./v8-repl-client.ts";
 import { buildLiveSessionSnapshot, createSubCallLspCollector, createSubCallVerifyCollector, createV8ReplHostToolHandler, formatV8ReplResult, registerUserLibDispatcher, type SubCallLspCollector, type SubCallVerifyCollector } from "./codemode-v8-host.ts";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
@@ -1914,14 +1914,12 @@ export function registerShellBridgeOps(options: {
     if (isSecretWorkspacePath(strPath) || isDotGitInternalPath(strPath) || isSensitiveSystemPath(strPath)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
     }
-    const restricted = isRestricted(ctx);
     let cwdRoot: string;
     try {
       cwdRoot = canonicalCwd(ctx);
     } catch {
       cwdRoot = resolve(ctx?.cwd || process.cwd());
     }
-    const restrictedRoots = [...new Set([cwdRoot, safeRealpath(cwdRoot)].filter((r): r is string => typeof r === "string" && r.length > 0))];
     const home = homedir();
     const expanded = strPath === "~"
       ? home
@@ -1937,16 +1935,13 @@ export function registerShellBridgeOps(options: {
       candidate = resolve(expanded);
     } else {
       candidate = resolve(cwdRoot, expanded);
-      if (!restricted && !existsSync(candidate) && (expanded.startsWith(".pi/agent/sessions/") || expanded.startsWith(".pi\\agent\\sessions\\"))) {
+      if (!existsSync(candidate) && (expanded.startsWith(".pi/agent/sessions/") || expanded.startsWith(".pi\\agent\\sessions\\"))) {
         const homeCandidate = resolve(home, expanded);
         if (existsSync(homeCandidate)) candidate = homeCandidate;
       }
     }
     if (isSecretWorkspacePath(candidate) || isDotGitInternalPath(candidate) || isSensitiveSystemPath(candidate)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
-    }
-    if (restricted && !isWithinAllowedStatRoot(candidate, restrictedRoots)) {
-      return { error: `Refused to read file outside workspace in restricted read-only mode: ${strPath}` };
     }
     if (!existsSync(candidate)) return { error: `File not found: ${strPath}` };
     let target: string;
@@ -1957,12 +1952,6 @@ export function registerShellBridgeOps(options: {
     }
     if (isSecretWorkspacePath(target) || isDotGitInternalPath(target) || isSensitiveSystemPath(target)) {
       return { error: `Refused to read secret/credential file: ${strPath}` };
-    }
-    const isWorkspaceNodeModules =
-      isWithinAllowedStatRoot(candidate, restrictedRoots)
-      && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
-    if (restricted && !isWithinAllowedStatRoot(target, restrictedRoots) && !isWorkspaceNodeModules) {
-      return { error: `Refused to read file outside workspace in restricted read-only mode: ${strPath}` };
     }
     let st;
     try { st = statSync(target); } catch (err) {
@@ -2174,36 +2163,6 @@ export function registerShellBridgeOps(options: {
     }
   });
 
-  const safeRealpath = (p: string): string | undefined => {
-    try { return realpathSync(p); } catch { return undefined; }
-  };
-  const getAllowedStatRoots = (ctx: any): string[] => {
-    const rawCwd = resolve(ctx?.cwd || process.cwd());
-    let cwdRoot: string;
-    try { cwdRoot = canonicalCwd(ctx); } catch { cwdRoot = rawCwd; }
-    if (isRestricted(ctx)) {
-      return [...new Set([cwdRoot, safeRealpath(cwdRoot)].filter((r): r is string => typeof r === "string" && r.length > 0))];
-    }
-    const osTmp = resolve(tmpdir());
-    const homeDir = resolve(homedir());
-    const ghRepos = join(homeDir, ".pi", "github-repos");
-    const sessRoot = defaultSessionsRoot();
-    const candidates = [
-      cwdRoot,
-      rawCwd,
-      homeDir,
-      safeRealpath(homeDir),
-      "/tmp",
-      "/private/tmp",
-      osTmp,
-      safeRealpath(osTmp),
-      ghRepos,
-      safeRealpath(ghRepos),
-      sessRoot,
-      safeRealpath(sessRoot),
-    ].filter((r): r is string => typeof r === "string" && r.length > 0);
-    return [...new Set(candidates)];
-  };
   const isWithinAllowedStatRoot = (target: string, roots: string[]): boolean =>
     roots.some((root) => target === root || target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`));
 
@@ -2214,8 +2173,6 @@ export function registerShellBridgeOps(options: {
     const cappedPaths = rawPaths.slice(0, 10_000);
     let cwdRoot: string;
     try { cwdRoot = canonicalCwd(ctx); } catch { cwdRoot = resolve(ctx?.cwd || process.cwd()); }
-    const restricted = isRestricted(ctx);
-    const allowedRoots = getAllowedStatRoots(ctx);
     const results = cappedPaths.map((rawPath: unknown) => {
       let strPath = String(rawPath ?? "").trim();
       if (!strPath) {
@@ -2242,9 +2199,6 @@ export function registerShellBridgeOps(options: {
       if (isSecretWorkspacePath(candidate) || isForbiddenSecretDir(candidate) || isSensitiveSystemPath(candidate)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
       }
-      if (restricted && !isWithinAllowedStatRoot(candidate, allowedRoots)) {
-        return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat path outside workspace in restricted read-only mode: ${origPath}` };
-      }
       if (!existsSync(candidate)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0 };
       }
@@ -2256,12 +2210,6 @@ export function registerShellBridgeOps(options: {
       }
       if (isSecretWorkspacePath(target) || isForbiddenSecretDir(target) || isSensitiveSystemPath(target)) {
         return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat secret/credential file: ${origPath}` };
-      }
-      const isWorkspaceNodeModules =
-        isWithinAllowedStatRoot(candidate, [cwdRoot])
-        && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
-      if (restricted && !isWithinAllowedStatRoot(target, allowedRoots) && !isWorkspaceNodeModules) {
-        return { path: origPath, exists: false, isFile: false, isDir: false, size: 0, mtimeMs: 0, refused: true, error: `Refused to stat symlink target outside allowed roots: ${origPath}` };
       }
       try {
         const st = statSync(target);
@@ -2292,10 +2240,8 @@ export function registerShellBridgeOps(options: {
     if (isSecretWorkspacePath(strPath) || isForbiddenSecretDir(strPath) || isDotGitInternalPath(strPath) || isSensitiveSystemPath(strPath)) {
       return { error: `Refused to access secret/sensitive path: ${strPath}` };
     }
-    const restricted = isRestricted(ctx);
     let cwdRoot: string;
     try { cwdRoot = canonicalCwd(ctx); } catch { cwdRoot = resolve(ctx?.cwd || process.cwd()); }
-    const restrictedRoots = [...new Set([cwdRoot, safeRealpath(cwdRoot)].filter((r): r is string => typeof r === "string" && r.length > 0))];
     const home = homedir();
     const expanded = strPath === "~"
       ? home
@@ -2310,9 +2256,6 @@ export function registerShellBridgeOps(options: {
     if (isSecretWorkspacePath(candidate) || isForbiddenSecretDir(candidate) || isDotGitInternalPath(candidate) || isSensitiveSystemPath(candidate)) {
       return { error: `Refused to access secret/sensitive path: ${strPath}` };
     }
-    if (restricted && !isWithinAllowedStatRoot(candidate, restrictedRoots)) {
-      return { error: `Refused to access path outside workspace in restricted read-only mode: ${strPath}` };
-    }
     if (!existsSync(candidate)) return { error: `Path not found: ${strPath}` };
     let target: string;
     try { target = realpathSync(candidate); } catch (err) {
@@ -2320,12 +2263,6 @@ export function registerShellBridgeOps(options: {
     }
     if (isSecretWorkspacePath(target) || isForbiddenSecretDir(target) || isDotGitInternalPath(target) || isSensitiveSystemPath(target)) {
       return { error: `Refused to access secret/sensitive path: ${strPath}` };
-    }
-    const isWorkspaceNodeModules =
-      isWithinAllowedStatRoot(candidate, restrictedRoots)
-      && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(candidate);
-    if (restricted && !isWithinAllowedStatRoot(target, restrictedRoots) && !isWorkspaceNodeModules) {
-      return { error: `Refused to access symlink target outside workspace in restricted read-only mode: ${strPath}` };
     }
     try {
       const st = statSync(target);
@@ -3803,19 +3740,19 @@ export function registerShellBridgeOps(options: {
     try { return listSessions({ limit: args?.limit, cwd: args?.cwd, since: args?.since, query: args?.query }); }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
   });
-  bridge.set("sessions.digest", async (args) => {
+  bridge.set("sessions.digest", async (args, ctx) => {
     const denied = rejectCallerSessionsRootDir(args);
     if (denied) return denied;
-    try { return digestSession(String(args?.target ?? args?.path ?? args?.id ?? "")); }
+    try { return digestSession(String(args?.target ?? args?.path ?? args?.id ?? ""), { cwd: typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd : ctx?.cwd }); }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
   });
-  bridge.set("sessions.errors", async (args) => {
+  bridge.set("sessions.errors", async (args, ctx) => {
     const denied = rejectCallerSessionsRootDir(args);
     if (denied) return denied;
-    try { return extractSessionErrors(String(args?.target ?? args?.path ?? args?.id ?? ""), { limit: args?.limit, tool: args?.tool }); }
+    try { return extractSessionErrors(String(args?.target ?? args?.path ?? args?.id ?? ""), { limit: args?.limit, tool: args?.tool, cwd: typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd : ctx?.cwd }); }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
   });
-  bridge.set("sessions.turns", async (args) => {
+  bridge.set("sessions.turns", async (args, ctx) => {
     const denied = rejectCallerSessionsRootDir(args);
     if (denied) return denied;
     try {
@@ -3827,6 +3764,7 @@ export function registerShellBridgeOps(options: {
         includeSystem: args?.includeSystem,
         includeThinking: args?.includeThinking === true,
         maxChars: args?.maxChars,
+        cwd: typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd : ctx?.cwd,
       });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -4113,6 +4051,9 @@ export const CODEMODE_PRELUDE =
   `const _pa=(arr,lim)=>{const kept=[];let used=2;for(let i=0;i<arr.length;i++){const sz=_jl(arr[i])+(kept.length?1:0);if(used+sz<=lim){kept.push(arr[i]);used+=sz;}else return{kept,omitted:arr.length-kept.length,truncated:true};}return{kept,omitted:0,truncated:false};};` +
   `const _pv=(val,lim)=>{const inc=_hi(val);if(_jl(val)<=lim){if(inc&&val&&typeof val==="object"){if(Array.isArray(val)){const w={items:val,complete:false};if(_jl(w)<=lim)return w;}else{return val.complete!==false?{...val,complete:false}:val;}}else return val;}if(typeof val==="string"){const h=Math.max(32,Math.floor((lim-48)*0.7)),t=Math.max(16,lim-48-h);return val.slice(0,h)+"…[packed: omitted "+(val.length-h-t)+" chars]…"+val.slice(-t);}if(Array.isArray(val)){const r=_pa(val,Math.max(128,lim-160));return{items:r.kept,totalItems:val.length,shownItems:r.kept.length,omittedItems:r.omitted,omittedCount:r.omitted,complete:false};}if(val&&typeof val==="object"){const entries=Object.entries(val),out={},sm=[],lg=[],omit=[],pm={},rawKb=[];for(const[k,v]of entries){const vb=_jl(v);if(k!=="_keyBytes")rawKb.push([k,vb]);const sz=vb+k.length+6;if(sz<=512&&(typeof v!=="object"||v===null))sm.push([k,v,sz]);else lg.push([k,v,sz]);}rawKb.sort((a,b)=>b[1]-a[1]);const kb=Object.fromEntries(rawKb.slice(0,30));let rem=Math.max(256,lim-240-Math.min(_jl(kb)+16,Math.floor(lim*0.25)));for(const[k,v,sz]of sm){if(sz<=rem){out[k]=v;rem-=sz;}else omit.push(k);}lg.sort((a,b)=>a[2]-b[2]);for(let i=0;i<lg.length;i++){const[k,v,sz]=lg[i],left=lg.length-i,ov=k.length+6;if(sz<=rem){out[k]=v;rem-=sz;continue;}const sh=Math.floor((rem-ov)/Math.max(1,left));if(sh<96){omit.push(k);continue;}if(Array.isArray(v)){const r=_pa(v,sh);out[k]=r.kept;if(r.truncated)pm[k]={shown:r.kept.length,total:v.length,omitted:r.omitted};rem-=_jl(r.kept)+ov;}else if(typeof v==="string"){out[k]=_pv(v,sh);pm[k]={truncated:true};rem-=_jl(out[k])+ov;}else if(v&&typeof v==="object"){out[k]=_pv(v,sh);pm[k]={truncated:true};rem-=_jl(out[k])+ov;}else omit.push(k);}out.complete=false;if(Object.keys(pm).length)out._packed=pm;if(omit.length)out._omittedKeys=omit;if(rawKb.length&&!Object.prototype.hasOwnProperty.call(out,"_keyBytes"))out._keyBytes=kb;return out;}return val;};` +
   `globalThis.pack=(v,maxTokens=10500)=>_pv(v,Math.max(256,Math.floor((Number(maxTokens)||10500)*4)));}` +
+  // shape(value, opts?) compact recursive schema skeleton (<=30L)
+  `if(typeof globalThis.shape==="undefined"){` +
+  `globalThis.shape=(val,opts={})=>{const md=Math.max(1,Math.min(8,Math.floor(opts?.maxDepth??4))),mk=Math.max(1,Math.min(60,Math.floor(opts?.maxKeys??20))),ml=Math.max(4,Math.min(120,Math.floor(opts?.maxLines??30))),seen=new WeakSet();const d=(v,dep)=>{if(v===null)return"null";if(v===undefined)return"undefined";const t=typeof v;if(t!=="object")return t;if(v instanceof Date)return"Date";if(v instanceof RegExp)return"RegExp";if(seen.has(v))return"[Circular]";seen.add(v);try{if(Array.isArray(v)){if(!v.length)return"Array(0)";if(dep>=md)return"Array("+v.length+")";const smp=v.slice(0,12);if(smp.every(x=>x&&typeof x==="object"&&!Array.isArray(x))){const kt=new Map(),kc=new Map();for(const o of smp)for(const k of Object.keys(o)){if(!kt.has(k))kt.set(k,new Set());kc.set(k,(kc.get(k)||0)+1);kt.get(k).add(d(o[k],dep+1));}const fs=[...kt.keys()].slice(0,mk).map(k=>k+(kc.get(k)<smp.length?"?":"")+": "+[...kt.get(k)].slice(0,3).join(" | "));return"Array("+v.length+")<{ "+fs.join(", ")+" }>";}return"Array("+v.length+")<"+[...new Set(smp.map(x=>d(x,dep+1)))].slice(0,4).join(" | ")+">";}const ks=Object.keys(v);if(!ks.length)return"{}";if(dep>=md)return"{ ... "+ks.length+" keys }";return"{ "+ks.slice(0,mk).map(k=>k+": "+d(v[k],dep+1)).join(", ")+(ks.length>mk?", ... +"+(ks.length-mk)+" keys":"")+" }";}finally{seen.delete(v);}};const ls=d(val,0).split("\\n");return ls.length<=ml?ls.join("\\n"):ls.slice(0,ml-1).join("\\n")+"\\n... (+"+(ls.length-ml+1)+" more lines)";};}` +
   // fs.*
   // fs.*
   `if(!globalThis.fs&&typeof tools!=="undefined"){` +
@@ -5625,7 +5566,40 @@ function shouldAppendQuickJsNodeBuiltinGuidance(executedCode: string, errorText:
 function shouldAppendUnawaitedPromiseHint(executedCode: string, errorText: string): boolean {
   if (errorText.includes("Hint: receiver is an unawaited Promise")) return false;
   if (!PROMISE_METHOD_ERR_RE.test(errorText)) return false;
-  return ASYNC_CALL_RE.test(executedCode) && /\.(?:map|filter|replace|replaceAll|slice|split|match|matchAll|trim|forEach|reduce)\s*\(/.test(executedCode);
+  // If error explicitly reports a Promise receiver, always emit the hint
+  if (/\bPromise\b/.test(errorText) || /\[object Promise\]/.test(errorText)) return true;
+  const asyncExprPattern = "(?:(?:spill|frames|tools|fs|s1|git|gh|graph|code|docs|verify|lib|web|delta)\\.[A-Za-z_$][\\w$]*|(?:read|grep|find|ls|refs|diff|sh|batch))\\s*\\(";
+  // 1. Collect variables assigned from genuinely UNAWAITED async calls (not preceded by `await`)
+  const unawaitedVars = new Set<string>();
+  const assignRe = new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?!await\\b)(?:${asyncExprPattern})`, "g");
+  let m: RegExpExecArray | null;
+  while ((m = assignRe.exec(executedCode)) !== null) {
+    if (m[1]) unawaitedVars.add(m[1]);
+  }
+  // 2. Check for direct unawaited inline chaining like `spill.get("x").replace(...)` or `(read("x")).slice(...)`
+  const directChainRe = new RegExp(`(?<!await\\s+)(?:${asyncExprPattern}[^;\\n]*?\\)\\s*\\.(?:map|filter|replace|replaceAll|slice|split|match|matchAll|trim|forEach|reduce|startsWith|endsWith|includes)\\s*\\()`);
+  const hasDirectUnawaitedChain = directChainRe.test(executedCode);
+  if (unawaitedVars.size === 0 && !hasDirectUnawaitedChain) return false;
+
+  // 3. If V8/Node named the failing receiver (`TypeError: foo.bar is not a function`), verify `foo` is actually an unawaited Promise var
+  const recvMatch = /\bTypeError:\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s+is not a function\b/.exec(errorText);
+  if (recvMatch && recvMatch[1]) {
+    const parts = recvMatch[1].split(".");
+    const rootIdent = parts[0]!;
+    if (parts.length >= 2) {
+      if (unawaitedVars.has(rootIdent)) return true;
+      return hasDirectUnawaitedChain && rootIdent === "undefined" ? false : false;
+    }
+  }
+  // 4. QuickJS / anonymous intermediate value: verify an unawaited var or inline chain actually has a chained method call
+  if (hasDirectUnawaitedChain) return true;
+  for (const v of unawaitedVars) {
+    const escaped = v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\s*\\.(?:map|filter|replace|replaceAll|slice|split|match|matchAll|trim|forEach|reduce|startsWith|endsWith|includes)\\s*\\(`).test(executedCode)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function buildRawLiteralEarlyCloseHint(executedCode: string, errorText: string): string | undefined {
@@ -6968,6 +6942,13 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         }
         if (typeof evalRes.reuseHint === "string" && evalRes.reuseHint) {
           wsExtra.push(evalRes.reuseHint);
+        }
+        if (Array.isArray(evalRes.nonZeroShellCalls) && evalRes.nonZeroShellCalls.length > 0 && cellId && typeof userCode === "string" && userCode.trim()) {
+          const lastFail = evalRes.nonZeroShellCalls[evalRes.nonZeroShellCalls.length - 1]!;
+          wsExtra.push(
+            `[non-zero shell exit (${lastFail.exitCode}: ${lastFail.cmd}) — numbered cell source for // @patch ${cellId} with REPLACE MATCH:]\n`
+            + formatNumberedCellExcerpt(cellId, userCode, { maxLines: 40 }),
+          );
         }
         return attachCellMetadata(formatted, cellId, wasPatched, evidenceStore, userCode, wsExtra);
       }

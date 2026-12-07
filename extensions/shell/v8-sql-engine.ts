@@ -196,8 +196,14 @@ function parseTextToRows(raw: string, pathHint = ""): unknown[] {
         .map((l) => l.trim())
         .filter(Boolean)
         .map((l) => JSON.parse(l));
-    } catch {
-      // fall through to JSON.parse
+    } catch (jsonlErr) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return unwrapParsedToRows(parsed);
+      } catch {
+        // Never fall through to CSV comma-sniffing on ShapeDigest/numbered prose for .jsonl/.ndjson files
+        throw jsonlErr;
+      }
     }
   }
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
@@ -810,11 +816,17 @@ function resolveDirectSqliteTarget(source: unknown, ctx: SqlEngineContext): stri
     const clean = stripReadSelector(raw).barePath.trim();
     if (!clean) return null;
     const abs = isAbsolute(clean) ? resolve(clean) : resolve(ctx.cwd, clean);
-    if (!existsSync(abs)) return null;
-    if (!SQLITE_FILE_EXT_RE.test(clean) && !isSqliteMagicFile(abs)) return null;
     if (ctx.isSecretPath?.(abs)) {
       throw new Error(`Refused secret workspace path in sql(): ${raw}`);
     }
+    let exists = false;
+    try {
+      exists = existsSync(abs);
+    } catch {
+      return null;
+    }
+    if (!exists) return null;
+    if (!SQLITE_FILE_EXT_RE.test(clean) && !isSqliteMagicFile(abs)) return null;
     return abs;
   };
   if (typeof source === "string") {

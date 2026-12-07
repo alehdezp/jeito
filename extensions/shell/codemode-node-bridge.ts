@@ -747,6 +747,10 @@ _defineLazyGlobal("jsonc", () => _loadCstMod().getLazyJsonc());
 const _parseHtmlFn = (htmlString) => _loadHtmlMod().createStandaloneHtmlHandle(htmlString);
 _defineLazyGlobal("parseHTML", () => _parseHtmlFn);
 _defineLazyGlobal("html", () => _parseHtmlFn);
+const _shapeFn = (value, opts) => _loadHtmlMod().shape(value, opts);
+_defineLazyGlobal("shape", () => _shapeFn);
+const _sqlFn = (a, b, c) => _loadSqlMod().runGlobalSql(a, b, c, { cwd: process.cwd() });
+_defineLazyGlobal("sql", () => _sqlFn);
 
 const SOCK = process.env.JEITO_RT_SOCK || "";
 const TOKEN = process.env.JEITO_RT_TOKEN || "";
@@ -1405,55 +1409,6 @@ if (SOCK && TOKEN) {
   };
   const _decorateReadResult = (r) => {
     if (!r || typeof r !== "object") return r;
-    if (Array.isArray(r)) { for (const item of r) _decorateReadResult(item); return r; }
-    if (Array.isArray(r.files)) { for (const item of r.files) _decorateReadResult(item); return r; }
-    if (r.ok === false || r.status === "error") return r;
-    if (!Object.prototype.hasOwnProperty.call(r, "rawText") && !Object.prototype.hasOwnProperty.call(r, "text")) return r;
-    const getSource = (s) => typeof s.rawText === "string" ? s.rawText : (typeof s.text === "string" ? s.text : "");
-    let cachedSrc, cachedLines;
-    const getLines = (s) => {
-      const src = getSource(s);
-      if (cachedLines !== undefined && cachedSrc === src) return cachedLines;
-      cachedSrc = src;
-      cachedLines = _splitReadLines(src);
-      return cachedLines;
-    };
-    const def = (k, descriptor) => {
-      if (Object.prototype.hasOwnProperty.call(r, k)) return;
-      try { Object.defineProperty(r, k, { enumerable: false, configurable: true, ...descriptor }); } catch {}
-    };
-    def("lines", { get() { return getLines(this); } });
-    def("json", {
-      value() {
-        const src = getSource(this).trim();
-        const isJl = /\\.(?:jsonl|ndjson)(?:[:?#]|$)/i.test(String(this.path ?? ""));
-        const parseLines = (t) => _splitReadLines(t).map((l) => l.trim()).filter(Boolean).map((l) => JSON.parse(l));
-        if (isJl) {
-          if (!src) return [];
-          try { return parseLines(src); } catch (le) { try { return JSON.parse(src); } catch { throw le; } }
-        }
-        try { return JSON.parse(src); } catch (se) {
-          const ne = _splitReadLines(src).map((l) => l.trim()).filter(Boolean);
-          if (ne.length >= 2) { try { return ne.map((l) => JSON.parse(l)); } catch {} }
-          throw se;
-        }
-      },
-    });
-    def("at", { value(i) { return getLines(this).at(i); } });
-    def("slice", { value(a, b) { return getLines(this).slice(a, b); } });
-    def(Symbol.iterator, { value() { return getLines(this)[Symbol.iterator](); } });
-    def("toString", { value() { return getSource(this); } });
-    const getFullText = (s) => {
-      if (typeof s.rawText === "string") return s.rawText;
-      if (typeof s.path === "string" && s.path) {
-        const bare = s.path.split(":", 1)[0];
-        try {
-          const abs = resolve(process.cwd(), bare);
-          if (existsSync(abs)) return readFileSync(abs, "utf8");
-        } catch {}
-      }
-      return getSource(s);
-    };
     const makeSaveFile = () => async (filePath, nextContent, saveOpts) => {
       if (saveOpts && saveOpts.dryRun === true) {
         return { ok: true, status: "dry_run", path: filePath, bytes: Buffer.byteLength(nextContent, "utf8") };
@@ -1463,24 +1418,7 @@ if (SOCK && TOKEN) {
       }
       return await globalThis.fs.write(filePath, nextContent);
     };
-    let cachedHtmlSrc, cachedHtmlHandle;
-    const getDom = (s) => {
-      const src = getFullText(s);
-      if (cachedHtmlHandle && cachedHtmlSrc === src) return cachedHtmlHandle;
-      cachedHtmlSrc = src;
-      cachedHtmlHandle = _loadHtmlMod().createStandaloneHtmlHandle(src);
-      return cachedHtmlHandle;
-    };
-    def("dom", { value() { return getDom(this); } });
-    def("$", { value(sel) { return getDom(this)(sel); } });
-    def("tables", { value() { return getDom(this).tables(); } });
-    def("table", { value() { return getDom(this).table(); } });
-    def("jsonLd", { value() { return getDom(this).jsonLd(); } });
-    def("yaml", { value() { return _loadCstMod().createYamlCstDocument(getFullText(this), { path: typeof this.path === "string" ? this.path.split(":", 1)[0] : undefined, hash: typeof this.hash === "string" ? this.hash : undefined, saveFile: makeSaveFile() }); } });
-    def("jsonc", { value() { return _loadCstMod().createJsoncCstDocument(getFullText(this), { path: typeof this.path === "string" ? this.path.split(":", 1)[0] : undefined, hash: typeof this.hash === "string" ? this.hash : undefined, saveFile: makeSaveFile() }); } });
-    def("toml", { value() { return _loadCstMod().createTomlCstDocument(getFullText(this), { path: typeof this.path === "string" ? this.path.split(":", 1)[0] : undefined, hash: typeof this.hash === "string" ? this.hash : undefined, saveFile: makeSaveFile() }); } });
-    def("sql", { value(query, params) { return _loadSqlMod().runSqlOnResult(this, query, params, { cwd: process.cwd() }); } });
-    return r;
+    return _loadHtmlMod().decorateReadResult(r, { cwd: process.cwd(), saveConfigFile: makeSaveFile() });
   };
   const _attachRaw = (obj) => {
     if (!obj || typeof obj !== "object") return;
@@ -1554,43 +1492,7 @@ if (SOCK && TOKEN) {
     } else if (name === "web_search" && r && typeof r === "object") {
       _decorateCollection(r, "results");
     } else if (name === "web_fetch" && r && typeof r === "object") {
-      _decorateCollection(r, "pages");
-      const _getWebHtml = (self) => {
-        const pages = Array.isArray(self.pages) ? self.pages : [];
-        for (const pg of pages) {
-          if (pg && typeof pg.cachePath === "string" && pg.cachePath) {
-            const htmlCand = pg.cachePath.replace(/\\.[^./\\\\]+$/, ".html");
-            for (const cand of [htmlCand, pg.cachePath]) {
-              try {
-                const abs = resolve(process.cwd(), cand);
-                if (existsSync(abs)) {
-                  const raw = readFileSync(abs, "utf8");
-                  if (/<[a-z][\\s\\S]*>/i.test(raw)) return raw;
-                }
-              } catch {}
-            }
-          }
-        }
-        return typeof self.text === "string" ? self.text : "";
-      };
-      let _wfSrc, _wfDom;
-      const _getWfDom = (self) => {
-        const src = _getWebHtml(self);
-        if (_wfDom && _wfSrc === src) return _wfDom;
-        _wfSrc = src;
-        _wfDom = _loadHtmlMod().createStandaloneHtmlHandle(src);
-        return _wfDom;
-      };
-      const _defWf = (k, fn) => {
-        if (!Object.prototype.hasOwnProperty.call(r, k)) {
-          try { Object.defineProperty(r, k, { enumerable: false, configurable: true, value: fn }); } catch {}
-        }
-      };
-      _defWf("dom", function () { return _getWfDom(this); });
-      _defWf("$", function (sel) { return _getWfDom(this)(sel); });
-      _defWf("tables", function () { return _getWfDom(this).tables(); });
-      _defWf("table", function () { return _getWfDom(this).table(); });
-      _defWf("jsonLd", function () { return _getWfDom(this).jsonLd(); });
+      _loadHtmlMod().decorateWebFetchResult(r, { cwd: process.cwd() });
     } else if ((name === "find" || name === "ls") && r && typeof r === "object") {
       if (Array.isArray(r.entries) && typeof r.text === "string") _hideText(r);
       _attachEntriesIterable(r);
@@ -4496,9 +4398,6 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
   if (opts.readOnly && opts.interpreter === "python3") {
     throw new Error("Read-only subagent cannot spawn unrestricted python3; use default v8");
   }
-  if (opts.readOnly && opts.interpreter === "node" && !nodeSupportsPermissionFlag()) {
-    throw new Error("Read-only subagent requires Node --permission support for interpreter:'node'; use default v8");
-  }
   const pathPrefixes: string[] = [];
   const effectiveRuntimeBin = opts.interpreter === "python3" && (!opts.runtimeBin || opts.runtimeBin === "python3")
     ? resolvePythonRuntimeBin(opts.cwd)
@@ -4542,30 +4441,10 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
     env.PYTHONDONTWRITEBYTECODE = "1";
   }
 
+  // Never pass restrictive `--permission --allow-fs-read=<cwd-only>` flags that break
+  // `/tmp`, `/private/tmp`, `/Volumes`, or external repo reads; secret-file & mutation guards
+  // are enforced at the host bridge layer (`checkBridgeOpCapability`).
   const nodePermissionFlags: string[] = [];
-  if (opts.interpreter === "node" && opts.readOnly) {
-    nodePermissionFlags.push("--permission");
-    const bridgeShellDir = dirname(fileURLToPath(import.meta.url));
-    const readRoots = expandRealBridgeRoots([
-      bridgeShellDir,
-      opts.cwd,
-      opts.scriptPath,
-      ...(opts.clientPath ? [opts.clientPath] : []),
-      ...(opts.dataPath ? [opts.dataPath] : []),
-      ...(opts.nbInPath ? [opts.nbInPath] : []),
-      ...(opts.nbOutPath ? [opts.nbOutPath] : []),
-      ...(opts.allowedReadRoots ?? []),
-      ...discoverBridgeNodeModulesRoots([bridgeShellDir, opts.cwd]),
-    ]);
-    for (const root of readRoots) {
-      nodePermissionFlags.push(`--allow-fs-read=${root}`);
-    }
-    if (opts.allowedWriteRoots && opts.allowedWriteRoots.length > 0) {
-      for (const root of expandRealBridgeRoots(opts.allowedWriteRoots)) {
-        nodePermissionFlags.push(`--allow-fs-write=${root}`);
-      }
-    }
-  }
 
   const safeReal = (p: string): string => {
     try { return realpathSync(p); } catch { return resolve(p); }

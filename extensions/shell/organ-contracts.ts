@@ -843,7 +843,7 @@ export const CODEMODE_GLOBAL_NAMES = [
   "sh", "jobs", "batch", "all",
   "fs", "git", "gh", "s", "s1", "frames", "spill", "refactor", "probe", "verify",
   "tx", "world", "lab", "ego", "ws", "visual", "web", "sessions", "intent", "lib",
-  "store", "load", "$last", "pack()", "data",
+  "store", "load", "$last", "pack()", "shape()", "data",
 ] as const;
 
 export function formatCodemodeGlobalsHeader(): string {

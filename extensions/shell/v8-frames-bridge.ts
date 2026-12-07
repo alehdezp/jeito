@@ -62,6 +62,7 @@ export interface V8FramesBridgeOptions {
   onToolValueResolved?: (key: string, value: unknown) => void;
   saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions, originalText?: string) => Promise<Record<string, unknown>>;
   getLatestTrace?: () => TraceResultLike | null | undefined;
+  cloneToRealm?: <T>(value: T) => T;
 }
 
 function safeCanon(p: string): string {
@@ -146,6 +147,9 @@ export class V8FramesBridge {
   private db: DatabaseSync | null = null;
   private parentDb: DatabaseSync | null = null;
   private discoveredParentDbPath?: string;
+  private snapshotMaxRowId?: number;
+  private readonly inCellTools = new Set<string>();
+  private readonly emittedSiblingNotices = new Set<string>();
   private readonly opts: V8FramesBridgeOptions;
 
   constructor(opts: V8FramesBridgeOptions) {
@@ -183,6 +187,21 @@ export class V8FramesBridge {
 
   setSaveConfigFile(fn?: V8FramesBridgeOptions["saveConfigFile"]): void {
     this.opts.saveConfigFile = fn;
+  }
+
+  /** Pin `last.<tool>` queries to frames committed before the current parallel turn started. */
+  beginEvalSnapshot(snapshotMaxRowId?: number): void {
+    this.snapshotMaxRowId = typeof snapshotMaxRowId === "number" && Number.isFinite(snapshotMaxRowId) && snapshotMaxRowId >= 0
+      ? Math.floor(snapshotMaxRowId)
+      : undefined;
+    this.inCellTools.clear();
+    this.emittedSiblingNotices.clear();
+  }
+
+  /** Allow sequential calls executed INSIDE the active codemode cell to advance `last.<tool>`. */
+  markInCellToolCompleted(toolName: string): void {
+    const clean = String(toolName || "").replace(/^tools\./, "").trim();
+    if (clean) this.inCellTools.add(clean);
   }
 
   close(): void {
@@ -251,6 +270,7 @@ export class V8FramesBridge {
       isSecretPath: this.opts.isSecretPath,
       saveConfigFile: this.opts.saveConfigFile,
       getLatestTrace: this.opts.getLatestTrace,
+      cloneToRealm: this.opts.cloneToRealm,
       readDiskFile: (rawPath: string) => {
         const abs = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
         if (this.opts.isSecretPath?.(abs)) return undefined;
@@ -463,12 +483,31 @@ export class V8FramesBridge {
     if (!clean) return undefined;
     const db = this.getDb();
     let row: RawFrameRow | undefined;
+    const pinnedMaxRowId = this.snapshotMaxRowId !== undefined && !this.inCellTools.has(clean)
+      ? this.snapshotMaxRowId
+      : undefined;
     if (db) {
-      row = db
-        .prepare("SELECT * FROM frames WHERE tool = ? AND storage != 'tombstone' ORDER BY created_ms DESC, rowid DESC LIMIT 1")
-        .get(clean) as RawFrameRow | undefined;
-      if (!row) {
-        row = this.queryRowByHandle(db, `last:${clean}`);
+      if (pinnedMaxRowId !== undefined) {
+        row = db
+          .prepare("SELECT * FROM frames WHERE tool = ? AND storage != 'tombstone' AND rowid <= ? ORDER BY created_ms DESC, rowid DESC LIMIT 1")
+          .get(clean, pinnedMaxRowId) as RawFrameRow | undefined;
+        const sibling = db
+          .prepare("SELECT canonical_id FROM frames WHERE tool = ? AND storage != 'tombstone' AND rowid > ? ORDER BY created_ms DESC, rowid DESC LIMIT 1")
+          .get(clean, pinnedMaxRowId) as { canonical_id?: string } | undefined;
+        if (sibling?.canonical_id && !this.emittedSiblingNotices.has(clean)) {
+          this.emittedSiblingNotices.add(clean);
+          const note = row
+            ? `[last.${clean} pinned to pre-turn frame ${row.canonical_id} — in-turn parallel sibling ${sibling.canonical_id} also ran; inspect via $frame("${sibling.canonical_id}")]`
+            : `[last.${clean}: no pre-turn frame — in-turn parallel sibling ${sibling.canonical_id} ran; inspect via $frame("${sibling.canonical_id}")]`;
+          this.opts.onStaleNotice?.(note);
+        }
+      } else {
+        row = db
+          .prepare("SELECT * FROM frames WHERE tool = ? AND storage != 'tombstone' ORDER BY created_ms DESC, rowid DESC LIMIT 1")
+          .get(clean) as RawFrameRow | undefined;
+        if (!row) {
+          row = this.queryRowByHandle(db, `last:${clean}`);
+        }
       }
     }
     if (!row) {
@@ -492,9 +531,16 @@ export class V8FramesBridge {
     if (!clean) return [];
     const db = this.getDb();
     if (!db) return [];
-    const rows = db
-      .prepare("SELECT * FROM frames WHERE tool = ? AND storage != 'tombstone' ORDER BY created_ms ASC, rowid ASC")
-      .all(clean) as unknown as RawFrameRow[];
+    const pinnedMaxRowId = this.snapshotMaxRowId !== undefined && !this.inCellTools.has(clean)
+      ? this.snapshotMaxRowId
+      : undefined;
+    const rows = pinnedMaxRowId !== undefined
+      ? (db
+          .prepare("SELECT * FROM frames WHERE tool = ? AND storage != 'tombstone' AND rowid <= ? ORDER BY created_ms ASC, rowid ASC")
+          .all(clean, pinnedMaxRowId) as unknown as RawFrameRow[])
+      : (db
+          .prepare("SELECT * FROM frames WHERE tool = ? AND storage != 'tombstone' ORDER BY created_ms ASC, rowid ASC")
+          .all(clean) as unknown as RawFrameRow[]);
     const out: unknown[] = [];
     for (const row of rows) {
       try {

@@ -892,12 +892,14 @@ export function buildLiveSessionSnapshot(
     }
   } catch {}
 
+  const snapshotMaxRowId = evidenceStore?.getTurnBoundaryRowId();
   return {
     sessionId,
     sessionDir,
     ...(framesDbPath ? { framesDbPath } : {}),
     ...(parentFramesDbPath ? { parentFramesDbPath } : {}),
     ...(Object.keys(labRoots).length > 0 ? { labRoots } : {}),
+    ...(typeof snapshotMaxRowId === "number" ? { snapshotMaxRowId } : {}),
     prompts,
     turns,
     runs,
@@ -1080,6 +1082,7 @@ export function formatV8ReplResult(
       ...(subCallLsp ? { subCallLsp } : {}),
       ...(subCallVerifyOk === true ? { subCallVerifyOk: true } : {}),
       ...(evalRes.worldState ? { worldState: evalRes.worldState } : {}),
+      ...(evalRes.nonZeroShellCalls && evalRes.nonZeroShellCalls.length > 0 ? { nonZeroShellCalls: evalRes.nonZeroShellCalls } : {}),
     },
     isError: false,
   };

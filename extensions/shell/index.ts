@@ -1056,7 +1056,29 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       }
     } catch {}
   });
+  const activeTopLevelCallsBySession = new Map<string, Set<string>>();
+  const sessionTurnKey = (ctx?: any): string => {
+    try {
+      const sid = typeof ctx?.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : undefined;
+      if (typeof sid === "string" && sid.trim()) return sid.trim();
+    } catch {}
+    return activeSessionKey || "default";
+  };
   pi.on("tool_call", async (event: { toolCallId: string; toolName: string; parentToolCallId?: string; input?: Record<string, any> }, ctx?: any) => {
+    if (!event.parentToolCallId && event.toolCallId) {
+      try {
+        const sk = sessionTurnKey(ctx);
+        let activeSet = activeTopLevelCallsBySession.get(sk);
+        if (!activeSet) {
+          activeSet = new Set();
+          activeTopLevelCallsBySession.set(sk, activeSet);
+        }
+        if (activeSet.size === 0) {
+          frameStoreFor(ctx).markTurnBoundary();
+        }
+        activeSet.add(event.toolCallId);
+      } catch {}
+    }
     const inherited = event.parentToolCallId ? codemodeRoots.get(event.parentToolCallId) : undefined;
     const root = inherited ?? (["codemode", "codemode-deferred"].includes(event.toolName) ? event.toolCallId : undefined);
     if (root) {
@@ -1395,6 +1417,17 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     if (codemodeRoots.get(event.toolCallId) === event.toolCallId && !retainedCodemodeRoots.has(event.toolCallId)) releaseCodemodeRoot(event.toolCallId);
     const callMeta = toolCallMeta.get(event.toolCallId);
     toolCallMeta.delete(event.toolCallId);
+    const releaseTopLevelTurnSlot = () => {
+      if (!event.toolCallId) return;
+      try {
+        const sk = sessionTurnKey(ctx);
+        const activeSet = activeTopLevelCallsBySession.get(sk);
+        if (activeSet && activeSet.delete(event.toolCallId) && activeSet.size === 0) {
+          frameStoreFor(ctx).clearTurnBoundary();
+        }
+      } catch {}
+    };
+    try {
 
     // Universal 100% FrameStore capture (zero-copy external_path for bash/web_fetch, tombstones for secret paths,
     // including failed bash/jobs, all web_fetch pages[0..N], grep/refs/diff/docs_search/web_search/edit/lsp_validate/read).
@@ -1403,6 +1436,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     let bashElisionFrameUpgrade: string | undefined;
     let bashFailureHydration: BashFailureHydrationResult | undefined;
     let t3PingOverride: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } | undefined;
+    let t3ReceiptFooter: string | undefined;
     let draftStashNotice: string | undefined;
     let subagentYieldNotice: string | undefined;
     try {
@@ -1473,12 +1507,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           const alreadyHydrated = joinedText.includes("[failure-context]") || joinedText.includes("Stack trace hydrated");
           if (isErr && !isCancelled && !alreadyHydrated) {
             const sourceText = joinedText || (typeof logPath === "string" && logPath ? readBoundedLogForFailureSummary(logPath) : "");
+            const stagedFreshTags = new Map(sessionFreshTags);
             const candidateHydration = hydrateBashFailureStackContext(sourceText, cwd, {
               maxFiles: BASH_FAILURE_HYDRATE_MAX_FILES,
               radius: BASH_FAILURE_HYDRATE_RADIUS,
-              freshTagsByPath: sessionFreshTags,
+              freshTagsByPath: stagedFreshTags,
             });
             if (candidateHydration && canClaimHookArbiter(event.toolCallId, "failure-hydration")) {
+              for (const [k, v] of stagedFreshTags) sessionFreshTags.set(k, v);
               bashFailureHydration = candidateHydration;
             }
           }
@@ -1638,6 +1674,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
                 resultContent: joinedText,
               },
             };
+          } else if (!joinedText.includes("[Host receipt:")) {
+            t3ReceiptFooter = formatHostReceiptFooter(receipt, saMeta, {
+              reportText: joinedText,
+              reportBytes: Buffer.byteLength(joinedText, "utf8"),
+            });
           }
         }
       } else if (toolName === "codemode") {
@@ -1707,6 +1748,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
                 resultContent: joinedText,
               },
             };
+          } else if (!joinedText.includes("[Host receipt:")) {
+            t3ReceiptFooter = formatHostReceiptFooter(childReceipt, saMeta, {
+              reportText: joinedText,
+              reportBytes: Buffer.byteLength(joinedText, "utf8"),
+            });
           }
         }
         const lacksExecuteTool = /Runtime context lacks ctx\.executeTool\(\)/.test(joinedText);
@@ -1770,8 +1816,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       return t3PingOverride;
     }
 
-    if (draftStashNotice || subagentYieldNotice) {
+    if (t3ReceiptFooter || draftStashNotice || subagentYieldNotice) {
       const baseContent = Array.isArray(event.content) ? event.content.map((b: any) => (b && typeof b === "object" ? { ...b } : b)) : [];
+      if (t3ReceiptFooter) baseContent.push({ type: "text", text: `\n\n${t3ReceiptFooter}` });
       if (draftStashNotice) baseContent.push({ type: "text", text: `\n${draftStashNotice}` });
       if (subagentYieldNotice) baseContent.push({ type: "text", text: `\n${subagentYieldNotice}` });
       return {
@@ -1862,6 +1909,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       } catch {}
     }
     return undefined;
+    } finally {
+      releaseTopLevelTurnSlot();
+    }
   });
   pi.on("message_end", (event: any, ctx?: any) => {
     try {
@@ -1961,6 +2011,12 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         return { message: updatedMessage };
       }
       const shouldAutoFold = fullReportText.length > SUBAGENT_AUTO_FOLD_CHARS || rawText.length > SUBAGENT_AUTO_FOLD_CHARS;
+      const reportBytes = Buffer.byteLength(fullReportText, "utf8");
+      const nonFoldedFooter = formatHostReceiptFooter(receipt, meta, {
+        abbreviated,
+        reportText: fullReportText,
+        reportBytes,
+      });
       const finalBodyText = shouldAutoFold
         ? formatFoldedSubagentEnvelope({
             agentName,
@@ -1969,12 +2025,12 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             receipt,
             abbreviated,
           })
-        : `${rawText}\n\n${formatHostReceiptFooter(receipt, meta, { abbreviated })}`;
+        : `${rawText}\n\n${nonFoldedFooter}`;
       const updatedContent = isStringContent
         ? finalBodyText
         : shouldAutoFold
           ? [{ type: "text", text: finalBodyText }]
-          : [...(Array.isArray(msg.content) ? msg.content : []), { type: "text", text: `\n\n${formatHostReceiptFooter(receipt, meta, { abbreviated })}` }];
+          : [...(Array.isArray(msg.content) ? msg.content : []), { type: "text", text: `\n\n${nonFoldedFooter}` }];
       const updatedMessage = {
         ...msg,
         content: updatedContent,

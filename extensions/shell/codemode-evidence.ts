@@ -937,6 +937,8 @@ export interface HostReceipt {
   gitSha?: string;
   diffStat?: string;
   mutatedFiles: string[];
+  filesRead?: number;
+  diffs?: number;
   toolErrors: number;
   nonZeroBashExits: Array<{ seq: number; cmd: string; exitCode: number }>;
   testsObserved: { passed: number; failed: number; lastExitCode: number | null };
@@ -1980,6 +1982,7 @@ export class EvidenceStore {
   private readonly initialCwd?: string;
   private ancestorCache: AncestorHandle[] | null = null;
   private ancestorCacheCheckedAt = 0;
+  private turnBoundaryRowId?: number;
 
   constructor(
     sessionKey?: string,
@@ -2157,6 +2160,30 @@ export class EvidenceStore {
       } catch {}
     }
     return this.parentSessionId;
+  }
+
+  getMaxRowId(): number {
+    try {
+      const db = this.ensureDb();
+      const row = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS maxRowId FROM frames").get() as { maxRowId?: number } | undefined;
+      return typeof row?.maxRowId === "number" && Number.isFinite(row.maxRowId) ? row.maxRowId : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  markTurnBoundary(): number {
+    const maxRowId = this.getMaxRowId();
+    this.turnBoundaryRowId = maxRowId;
+    return maxRowId;
+  }
+
+  getTurnBoundaryRowId(): number | undefined {
+    return this.turnBoundaryRowId;
+  }
+
+  clearTurnBoundary(): void {
+    this.turnBoundaryRowId = undefined;
   }
 
   getSessionBaseSha(): string | undefined {
@@ -4886,6 +4913,9 @@ export function computeChildFramesHostReceipt(
       }>;
       if (rows.length === 0) return undefined;
       const mutatedFiles = new Set<string>();
+      const filesReadSet = new Set<string>();
+      let readCallCount = 0;
+      let diffsCount = 0;
       let toolErrors = 0;
       const nonZeroBashExits: Array<{ seq: number; cmd: string; exitCode: number }> = [];
       const testsObserved = { passed: 0, failed: 0, lastExitCode: null as number | null };
@@ -4893,6 +4923,15 @@ export function computeChildFramesHostReceipt(
       for (const r of rows) {
         seq++;
         if (r.is_error) toolErrors++;
+        if (!r.is_error && r.tool === "read") {
+          readCallCount++;
+          for (const hm of String(r.preview ?? "").matchAll(/\[([^\]#\s]+)#/g)) {
+            if (hm[1]) filesReadSet.add(hm[1]);
+          }
+        }
+        if (r.tool === "diff" || ((r.tool === "bash" || r.tool === "jobs") && /\bgit\s+diff\b/i.test(String(r.cmd_family || r.preview || "")))) {
+          diffsCount++;
+        }
         if (!r.is_error && (r.tool === "edit" || r.tool === "write")) {
           for (const hm of String(r.preview ?? "").matchAll(/\[([^\]#\s]+)#/g)) {
             if (hm[1]) mutatedFiles.add(hm[1]);
@@ -4915,6 +4954,8 @@ export function computeChildFramesHostReceipt(
         note: `T3 child FrameStore (${childId}, ${rows.length} frame${rows.length === 1 ? "" : "s"})`,
         ...(baseRow?.value ? { gitSha: baseRow.value.slice(0, 7) } : {}),
         mutatedFiles: [...mutatedFiles],
+        filesRead: Math.max(filesReadSet.size, readCallCount),
+        diffs: diffsCount,
         toolErrors,
         nonZeroBashExits,
         testsObserved,
@@ -5149,6 +5190,9 @@ export function computeSubagentHostReceipt(
   let lastAssistantText = "";
   const toolCallsById = new Map<string, { name: string; args: any; seq: number }>();
   const mutatedSet = new Set<string>();
+  const readFilesSet = new Set<string>();
+  let readCallCount = 0;
+  let diffsCount = 0;
   let toolErrors = 0;
   let callSeq = 0;
   const nonZeroBashExits: Array<{ seq: number; cmd: string; exitCode: number }> = [];
@@ -5190,6 +5234,26 @@ export function computeSubagentHostReceipt(
       const resText = extractTextBlocks(msg.content);
       const isErr = Boolean(msg.isError || msg.structuredContent?.ok === false);
       if (isErr) toolErrors++;
+
+      if (!isErr && toolName === "read") {
+        readCallCount++;
+        if (typeof callInfo?.args?.path === "string" && callInfo.args.path.trim()) {
+          readFilesSet.add(callInfo.args.path.trim().split(/[:?#]/, 1)[0]!);
+        }
+        if (Array.isArray(callInfo?.args?.paths)) {
+          for (const p of callInfo.args.paths) {
+            if (typeof p === "string" && p.trim()) readFilesSet.add(p.trim().split(/[:?#]/, 1)[0]!);
+          }
+        }
+        for (const hm of resText.matchAll(/\[([^\]#\s]+)#/g)) {
+          if (hm[1]) readFilesSet.add(hm[1]);
+        }
+      }
+      if (toolName === "diff") {
+        diffsCount++;
+      } else if ((toolName === "bash" || toolName === "jobs" || toolName === "sh") && /\bgit\s+diff\b/i.test(String(callInfo?.args?.command ?? callInfo?.args?.cmd ?? ""))) {
+        diffsCount++;
+      }
 
       if (!isErr && (toolName === "edit" || toolName === "write")) {
         const scFiles = msg.structuredContent?.files ?? msg.details?.files;
@@ -5274,6 +5338,8 @@ export function computeSubagentHostReceipt(
       ...(gitSha ? { gitSha } : {}),
       ...(diffStat ? { diffStat } : {}),
       mutatedFiles: [...mutatedSet],
+      filesRead: Math.max(readFilesSet.size, readCallCount),
+      diffs: diffsCount,
       toolErrors,
       nonZeroBashExits,
       testsObserved,
@@ -5295,7 +5361,7 @@ export function isTelemetryUnavailableReceipt(receipt: HostReceipt): boolean {
 export function formatHostReceiptFooter(
   receipt: HostReceipt,
   meta: FrameMeta,
-  opts: { abbreviated?: boolean; includeVerificationState?: boolean; missingDoubtsNote?: boolean } = {},
+  opts: { abbreviated?: boolean; includeVerificationState?: boolean; missingDoubtsNote?: boolean; reportText?: string; reportBytes?: number } = {},
 ): string {
   const shaPart = receipt.gitSha ? `sha=${receipt.gitSha}` : "sha=n/a";
   const diffPart = receipt.diffStat ? `diff=${receipt.diffStat}` : "diff=n/a";
@@ -5309,15 +5375,31 @@ export function formatHostReceiptFooter(
     (receipt.testsObserved.lastExitCode !== null ? ` (lastExit=${receipt.testsObserved.lastExitCode})` : "");
   const aliasSlug = meta.slug ? `sa:${meta.slug}` : meta.canonicalId;
   const telemetryUnavailable = isTelemetryUnavailableReceipt(receipt);
+  const effectiveReportBytes = opts.reportBytes
+    ?? (typeof opts.reportText === "string" ? Buffer.byteLength(opts.reportText, "utf8") : (typeof meta.bytes === "number" ? meta.bytes : 0));
+  const missingSelfEval = opts.missingDoubtsNote === true
+    || (typeof opts.reportText === "string" && effectiveReportBytes > 1536 && !hasExplicitSelfEvalOrDoubts(opts.reportText));
+  const hasToolErrors = (receipt.toolErrors ?? 0) > 0;
+  const needsReview = hasToolErrors || missingSelfEval;
+  const warningBanner = needsReview
+    ? (missingSelfEval
+        ? `[⚠ toolErrors=${receipt.toolErrors} | self-eval or doubts missing — verify raw claims / resume child before trusting]`
+        : `[⚠ toolErrors=${receipt.toolErrors} — verify raw claims / resume child before trusting]`)
+    : undefined;
+  const coveragePrefix = ((receipt.filesRead ?? 0) > 0 || (receipt.diffs ?? 0) > 0)
+    ? `filesRead=${receipt.filesRead ?? 0} | diffs=${receipt.diffs ?? 0} | `
+    : "";
   const statusPart = receipt.claimMismatch
     ? `⚠ CLAIM MISMATCH: ${receipt.claimMismatch}`
     : receipt.status === "aborted"
       ? `status=aborted${typeof receipt.exitCode === "number" ? ` (exit ${receipt.exitCode})` : ""}`
       : receipt.status === "failed"
         ? `status=failed${typeof receipt.exitCode === "number" ? ` (exit ${receipt.exitCode})` : ""}`
-        : telemetryUnavailable
-          ? (opts.abbreviated ? "abbreviated" : "ok")
-          : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
+        : needsReview
+          ? `status=needs-review (toolErrors=${receipt.toolErrors}${missingSelfEval ? ", missing self-eval/doubts" : ""})`
+          : telemetryUnavailable
+            ? (opts.abbreviated ? "abbreviated" : "ok")
+            : (receipt.status === "partial" && receipt.note ? `partial (${receipt.note})` : "ok");
 
   const lines = telemetryUnavailable
     ? [
@@ -5326,7 +5408,7 @@ export function formatHostReceiptFooter(
       ]
     : [
         `[Host receipt: ${receipt.status} | ${shaPart} | ${diffPart} | mutated=${mutList}]`,
-        `[Host receipt: toolErrors=${receipt.toolErrors} | nonZeroBashExits=${exitList} | tests=${testPart}]`,
+        `[Host receipt: ${coveragePrefix}toolErrors=${receipt.toolErrors} | nonZeroBashExits=${exitList} | tests=${testPart}]`,
         `[Host receipt: handle=${meta.canonicalId} (alias ${aliasSlug}, sa:last) | ${statusPart}]`,
       ];
   if (opts.includeVerificationState) {
@@ -5350,6 +5432,9 @@ export function formatHostReceiptFooter(
     }
     lines.push(`[Verification: mutations=${mutState} | tests=${testState} | exits=${exitState}]`);
   }
+  if (warningBanner) {
+    lines.push(warningBanner);
+  }
   if (opts.missingDoubtsNote) {
     lines.push("⚠ Note: no explicit Doubts/Fragile-Seams section in report");
   }
@@ -5362,7 +5447,15 @@ export function formatHostReceiptFooter(
 export const SUBAGENT_AUTO_FOLD_CHARS = 3500;
 const MD_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
 const MD_TABLE_SEP_RE = /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
-const DOUBTS_OR_SEAMS_RE = /\b(?:open\s+doubts?|doubts?|fragile\s+seams?|risks?|caveats?|limitations?|unresolved|rejected\s+shortcuts?|trade-?offs?|weaknesses?|edge[- ]cases?|uncertaint(?:y|ies)|self[- ]retrospect)\b/i;
+const DOUBTS_OR_SEAMS_RE = /\b(?:self[- ]honest|self[- ]eval(?:uation)?|open\s+doubts?|what\s+i\s+did(?:n't|\s+not)\s+do|doubts?|fragile\s+seams?|risks?|caveats?|limitations?|unresolved|rejected\s+shortcuts?|trade-?offs?|weaknesses?|edge[- ]cases?|uncertaint(?:y|ies)|self[- ]retrospect)\b/i;
+
+/** Detect whether a subagent report includes an explicit self-critique / doubts section. */
+export function hasExplicitSelfEvalOrDoubts(markdown: string): boolean {
+  if (!markdown || typeof markdown !== "string") return false;
+  const index = parseMarkdownSectionAndTableIndex(markdown);
+  if (index.hasDoubtsSection) return true;
+  return /(?:^|\n)\s*(?:[-*]\s*)?(?:#{1,6}\s+|\*\*)?[^\n]*(?:self[- ]honest|self[- ]eval(?:uation)?|open\s+doubts?|what\s+i\s+did(?:n't|\s+not)\s+do|fragile\s+seams?|self[- ]retrospect)[^\n]*/i.test(markdown);
+}
 
 /** Parse headings and intact Markdown tables (ignoring fenced code blocks) into a 1-based line-range map. */
 export function parseMarkdownSectionAndTableIndex(markdown: string): MarkdownSectionIndex {
@@ -5585,6 +5678,8 @@ export function formatFoldedSubagentEnvelope(params: {
     abbreviated,
     includeVerificationState: true,
     missingDoubtsNote,
+    reportText: fullReportText,
+    reportBytes: fullBytes,
   });
 
   const parts: string[] = [

@@ -63,6 +63,7 @@ import {
   decorateToolResult,
   extractPathArrayInput,
   extractPathInput,
+  shape,
 } from "./v8-tool-decorators.ts";
 
 const DEFAULT_SOFT_MEMORY_LIMIT_MB = 512;
@@ -128,6 +129,31 @@ const FS_SAFE_FD_AND_TYPE_EXPORTS = new Set([
   "fchmod", "fchmodSync", "fchown", "fchownSync", "ftruncate", "ftruncateSync", "futimes", "futimesSync",
   "Stats", "Dirent", "Dir",
 ]);
+
+const FS_READONLY_BLOCKED_METHODS = new Set([
+  "writeFile", "writeFileSync", "appendFile", "appendFileSync",
+  "unlink", "unlinkSync", "rm", "rmSync", "rmdir", "rmdirSync",
+  "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync", "mkdtempDisposableSync",
+  "chmod", "chmodSync", "lchmod", "lchmodSync",
+  "chown", "chownSync", "lchown", "lchownSync",
+  "truncate", "truncateSync",
+  "utimes", "utimesSync", "lutimes", "lutimesSync",
+  "createWriteStream", "WriteStream", "FileWriteStream",
+  "copyFile", "copyFileSync", "rename", "renameSync", "link", "linkSync", "symlink", "symlinkSync", "cp", "cpSync",
+  "write", "writeSync", "writev", "writevSync",
+  "fchmod", "fchmodSync", "fchown", "fchownSync", "ftruncate", "ftruncateSync", "futimes", "futimesSync",
+]);
+
+function isWriteOpenFlags(flags: unknown): boolean {
+  if (flags === undefined || flags === null) return false;
+  if (typeof flags === "string") return /[wa+x]/i.test(flags);
+  if (typeof flags === "number") {
+    const c = REAL_FS.constants;
+    const writeMask = (c.O_WRONLY || 0) | (c.O_RDWR || 0) | (c.O_CREAT || 0) | (c.O_TRUNC || 0) | (c.O_APPEND || 0);
+    return (flags & writeMask) !== 0;
+  }
+  return false;
+}
 
 // Capture genuine fs functions at bootstrap BEFORE any hooks or sandboxing
 const REAL_FS = { ...fs };
@@ -1734,6 +1760,8 @@ interface EvalCallContext {
   recentToolResults?: Map<string, unknown>;
   gitRefShaCache?: Map<string, string>;
   clearedNames: Set<string>;
+  nonZeroShellCalls?: Array<{ cmd: string; exitCode: number }>;
+  cloneToRealm?: <T>(value: T) => T;
 }
 
 const evalAls = new AsyncLocalStorage<EvalCallContext>();
@@ -1834,12 +1862,21 @@ function resolveGuardedFsPathArg(p: unknown, baseCwd?: string): unknown {
   return p;
 }
 
-function createGuardedFsObject<T extends Record<string, any>>(target: T, isPromises: boolean, guardedPromises?: Record<string, any>): T {
+function createGuardedFsObject<T extends Record<string, any>>(
+  target: T,
+  isPromises: boolean,
+  guardedPromises?: Record<string, any>,
+  readOnlyMode = false,
+): T {
   const out: Record<string, any> = {};
   const prefix = isPromises ? "fs.promises" : "fs";
   for (const key of Object.keys(target)) {
     if (key === "default") continue;
     const val = target[key];
+    if (readOnlyMode && typeof val === "function" && FS_READONLY_BLOCKED_METHODS.has(key)) {
+      out[key] = createBlockedFsMethod(`${prefix}.${key}`);
+      continue;
+    }
     if (typeof val === "function" && key === "realpathSync" && !isPromises) {
       const nativeFn = (val as any).native ?? val;
       const wrapped: any = function guardedRealpathSync(...args: unknown[]) {
@@ -1885,6 +1922,11 @@ function createGuardedFsObject<T extends Record<string, any>>(target: T, isPromi
       };
     } else if (typeof val === "function" && FS_PATH_FIRST_ARG_METHODS.has(key)) {
       const wrapped: any = function guardedFsMethod(...args: unknown[]) {
+        if (readOnlyMode && (key === "open" || key === "openSync") && isWriteOpenFlags(args[1])) {
+          const err = new Error(`Method '${prefix}.${key}' with write flags is blocked in read-only sandbox`) as NodeJS.ErrnoException;
+          err.code = "ERR_READONLY_FS_METHOD_BLOCKED";
+          throw err;
+        }
         if (args.length > 0) args[0] = resolveGuardedFsPathArg(args[0]);
         assertNotSecretPath(args[0], `${prefix}.${key}`);
         return val.apply(target, args);
@@ -1991,8 +2033,10 @@ function createGuardedFsObject<T extends Record<string, any>>(target: T, isPromi
   return Object.freeze(out) as T;
 }
 
-const GUARDED_FS_PROMISES = createGuardedFsObject(REAL_FS_PROMISES, true);
-const GUARDED_FS = createGuardedFsObject(REAL_FS, false, GUARDED_FS_PROMISES);
+const GUARDED_FS_PROMISES = createGuardedFsObject(REAL_FS_PROMISES, true, undefined, false);
+const GUARDED_FS = createGuardedFsObject(REAL_FS, false, GUARDED_FS_PROMISES, false);
+const READONLY_GUARDED_FS_PROMISES = createGuardedFsObject(REAL_FS_PROMISES, true, undefined, true);
+const READONLY_GUARDED_FS = createGuardedFsObject(REAL_FS, false, READONLY_GUARDED_FS_PROMISES, true);
 const GUARDED_FS_SYM = Symbol.for("jeito.v8repl.guardedFs.v1");
 const GUARDED_FS_PROMISES_SYM = Symbol.for("jeito.v8repl.guardedFsPromises.v1");
 const SAFE_PROCESS_SYM = Symbol.for("jeito.v8repl.safeProcess.v1");
@@ -2570,8 +2614,8 @@ function installWorkerLoaderHooks(readOnly: boolean, defaultCwd: string, benchDi
   hooksInstalled = true;
 
   if (readOnly) {
-    (globalThis as any)[GUARDED_FS_SYM] = GUARDED_FS;
-    (globalThis as any)[GUARDED_FS_PROMISES_SYM] = GUARDED_FS_PROMISES;
+    (globalThis as any)[GUARDED_FS_SYM] = READONLY_GUARDED_FS;
+    (globalThis as any)[GUARDED_FS_PROMISES_SYM] = READONLY_GUARDED_FS_PROMISES;
     (globalThis as any)[SAFE_PROCESS_SYM] = createSafeProcessProjection(defaultCwd);
   } else {
     // Register resilient loader FIRST (LIFO) so `.tsx`/`.jsx`/`.css`/`.cts`, `tsconfig` paths,
@@ -2938,10 +2982,10 @@ async function resolveAndImport(
 
   if (readOnly) {
     if (specifier === "fs" || specifier === "node:fs") {
-      return Object.freeze({ ...GUARDED_FS, default: GUARDED_FS });
+      return Object.freeze({ ...READONLY_GUARDED_FS, default: READONLY_GUARDED_FS });
     }
     if (specifier === "fs/promises" || specifier === "node:fs/promises") {
-      return Object.freeze({ ...GUARDED_FS_PROMISES, default: GUARDED_FS_PROMISES });
+      return Object.freeze({ ...READONLY_GUARDED_FS_PROMISES, default: READONLY_GUARDED_FS_PROMISES });
     }
     if (specifier === "process" || specifier === "node:process") {
       const safeProc = ((globalThis as any)[SAFE_PROCESS_SYM] ?? createSafeProcessProjection(defaultCwd)) as Record<string, unknown>;
@@ -3420,6 +3464,7 @@ export interface SessionSnapshotPayload {
   parentFramesDbPath?: string;
   labRoots?: Record<string, string>;
   repoMutationEpoch?: number;
+  snapshotMaxRowId?: number;
   prompts?: Array<Record<string, unknown>>;
   turns?: Array<Record<string, unknown>>;
   runs?: Array<Record<string, unknown>>;
@@ -3490,6 +3535,7 @@ export interface V8ReplEvalResponse {
   promptsRead?: boolean;
   reuseHint?: string;
   worldState?: V8WorldState;
+  nonZeroShellCalls?: Array<{ cmd: string; exitCode: number }>;
 }
 
 export class V8ReplEngine {
@@ -3538,6 +3584,7 @@ export class V8ReplEngine {
   private baseGlobals!: Record<string, unknown>;
   private mainGlobals!: Record<string, unknown>;
   private mainContextId = -1;
+  private mainRealmCloner?: <T>(value: T) => T;
   private lexicalMirror: Record<string, unknown> = Object.create(null);
   private internalKeys = new Set<string>();
 
@@ -3566,6 +3613,7 @@ export class V8ReplEngine {
       isSecretPath: (abs) => isResolvedSecretFsPath(abs, evalAls.getStore()?.cwd || this.defaultCwd),
       getMutatedAtMs: (canon) => this.mutatedAtByPath.get(canon),
       getLatestTrace: () => this.latestTraceResult,
+      cloneToRealm: <T>(v: T): T => this.cloneToActiveRealm(v),
       onStaleNotice: (notice) => {
         const st = evalAls.getStore();
         if (st) {
@@ -3593,6 +3641,48 @@ export class V8ReplEngine {
     "Headers",
     "crypto",
   ] as const;
+
+  private buildRealmClonerForContext(sandbox: vm.Context): (<T>(value: T) => T) | undefined {
+    try {
+      const fn = vm.runInContext(
+        `(function __jeitoCloneToRealm(v, seen) {
+          if (v === null || typeof v !== "object") return v;
+          if (v instanceof Date) return new Date(v.getTime());
+          if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+          if (!seen) seen = new WeakMap();
+          if (seen.has(v)) return seen.get(v);
+          if (Array.isArray(v)) {
+            const a = [];
+            seen.set(v, a);
+            for (let i = 0; i < v.length; i++) a[i] = __jeitoCloneToRealm(v[i], seen);
+            return a;
+          }
+          const proto = Object.getPrototypeOf(v);
+          if (proto !== null && proto !== Object.prototype && String(proto?.constructor?.name ?? "") !== "Object") {
+            return v;
+          }
+          const o = proto === null ? Object.create(null) : {};
+          seen.set(v, o);
+          for (const k of Object.keys(v)) o[k] = __jeitoCloneToRealm(v[k], seen);
+          return o;
+        })`,
+        sandbox,
+      );
+      return typeof fn === "function" ? (fn as <T>(value: T) => T) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private cloneToActiveRealm<T>(value: T): T {
+    const cloner = evalAls.getStore()?.cloneToRealm ?? this.mainRealmCloner;
+    if (!cloner || value === null || typeof value !== "object") return value;
+    try {
+      return cloner(value);
+    } catch {
+      return value;
+    }
+  }
 
   private snapshotOriginalHostWebGlobals(): void {
     if (this.hostWebGlobalsSnapshotted) return;
@@ -3719,6 +3809,24 @@ export class V8ReplEngine {
       }
     };
 
+    const emitText = (value: unknown) => {
+      const store = evalAls.getStore();
+      if (!store) return;
+      let formatted: string;
+      if (typeof value === "string") {
+        formatted = value;
+      } else if (value === undefined) {
+        formatted = "";
+      } else {
+        try {
+          formatted = JSON.stringify(value, null, 2);
+        } catch {
+          formatted = inspect(value, { depth: 4, breakLength: 120 });
+        }
+      }
+      store.logs.push(redactSecretsText(formatted));
+    };
+
     const sandboxConsole = Object.freeze({
       log: (...args: unknown[]) => appendLog("", args),
       info: (...args: unknown[]) => appendLog("", args),
@@ -3734,6 +3842,11 @@ export class V8ReplEngine {
       : (() => {
           const recordShFrame = async (res: { id: string; command: string; exitCode: number; stdout: string; stderr: string; output: string; durationMs: number }, boundCwd: string) => {
             invalidateEvalGitRefCache();
+            const st = evalAls.getStore();
+            if (st && typeof res.exitCode === "number" && res.exitCode !== 0) {
+              st.nonZeroShellCalls ??= [];
+              st.nonZeroShellCalls.push({ cmd: String(res.command ?? "").slice(0, 140), exitCode: res.exitCode });
+            }
             if (!this.hostCall) return;
             try {
               await this.hostCall("sh.recordFrame", {
@@ -3813,6 +3926,8 @@ export class V8ReplEngine {
 
     const globals: Record<string, unknown> = {
       console: sandboxConsole,
+      text: emitText,
+      shape: (value: unknown, opts?: Record<string, unknown>) => shape(value, opts as any),
       setTimeout,
       clearTimeout,
       setInterval,
@@ -3986,6 +4101,22 @@ export class V8ReplEngine {
       if (tool === "bash" || tool === "sh" || tool.startsWith("git.")) {
         invalidateEvalGitRefCache();
       }
+      this.framesBridge.markInCellToolCompleted(tool);
+      if (tool === "bash" && store) {
+        const bashRec = res.value && typeof res.value === "object" && !Array.isArray(res.value)
+          ? (res.value as Record<string, unknown>)
+          : undefined;
+        const bashExit = typeof bashRec?.exitCode === "number"
+          ? bashRec.exitCode
+          : (!res.ok || bashRec?.isError === true ? 1 : 0);
+        if (bashExit !== 0) {
+          const cmdStr = args && typeof args === "object" && typeof (args as Record<string, unknown>).command === "string"
+            ? String((args as Record<string, unknown>).command).slice(0, 140)
+            : "bash";
+          store.nonZeroShellCalls ??= [];
+          store.nonZeroShellCalls.push({ cmd: cmdStr, exitCode: bashExit });
+        }
+      }
       if (!res.ok) {
         const hasStructuredObj =
           res.value !== undefined
@@ -4012,6 +4143,7 @@ export class V8ReplEngine {
         isSecretPath: (abs) => isResolvedSecretFsPath(abs, activeCwd),
         saveConfigFile: saveConfigFileViaPatch,
         getLatestTrace: () => this.latestTraceResult,
+        cloneToRealm: <T>(v: T): T => this.cloneToActiveRealm(v),
         readDiskFile: (rawPath: string) => {
           const abs = isAbsolute(rawPath) ? rawPath : resolve(activeCwd, rawPath);
           if (isResolvedSecretFsPath(abs, activeCwd)) return undefined;
@@ -5110,6 +5242,7 @@ export class V8ReplEngine {
     const name = `jeito-repl-main-${++this.ctxSeq}`;
     vm.createContext(this.mainGlobals, { name });
     this.syncErrorConstructors(this.mainGlobals);
+    this.mainRealmCloner = this.buildRealmClonerForContext(this.mainGlobals);
     try {
       const vmObjProto = vm.runInContext("Object.prototype", this.mainGlobals);
       if (vmObjProto && typeof vmObjProto === "object") {
@@ -6295,6 +6428,17 @@ export class V8ReplEngine {
       error: (...args: unknown[]) => appendChildLog("error", args),
       dir: (obj: unknown) => appendChildLog("", [obj]),
     });
+    childSandbox.text = (value: unknown) => {
+      let formatted: string;
+      if (typeof value === "string") formatted = value;
+      else if (value === undefined) formatted = "";
+      else {
+        try { formatted = JSON.stringify(value, null, 2); }
+        catch { formatted = inspect(value, { depth: 4, breakLength: 120 }); }
+      }
+      alsCtx.logs.push(redactSecretsText(formatted));
+    };
+    childSandbox.shape = (value: unknown, opts?: Record<string, unknown>) => shape(value, opts as any);
     childSandbox.__import = (spec: string) =>
       evalAls.run(alsCtx, () => resolveAndImport(spec, alsCtx.cwd, alsCtx.sessionDir, alsCtx.readOnly));
     childSandbox.data = alsCtx.data ?? Object.freeze({});
@@ -6328,6 +6472,7 @@ export class V8ReplEngine {
     const name = `jeito-repl-child-${++this.ctxSeq}`;
     vm.createContext(childSandbox, { name });
     this.syncErrorConstructors(childSandbox);
+    alsCtx.cloneToRealm = this.buildRealmClonerForContext(childSandbox);
     try {
       const childVmObjProto = vm.runInContext("Object.prototype", childSandbox);
       if (childVmObjProto && typeof childVmObjProto === "object") {
@@ -6431,6 +6576,7 @@ export class V8ReplEngine {
     if (req.sessionSnapshot) {
       this.currentSessionSnapshot = req.sessionSnapshot;
       this.framesBridge.configurePaths(req.sessionSnapshot.framesDbPath, req.sessionSnapshot.parentFramesDbPath);
+      this.framesBridge.beginEvalSnapshot(req.sessionSnapshot.snapshotMaxRowId);
       if (req.sessionSnapshot.labRoots && typeof req.sessionSnapshot.labRoots === "object") {
         for (const [br, lr] of Object.entries(req.sessionSnapshot.labRoots)) {
           if (typeof lr === "string" && lr) workerLabRoots.set(br, lr);
@@ -6439,6 +6585,8 @@ export class V8ReplEngine {
       if (typeof req.sessionSnapshot.repoMutationEpoch === "number" && req.sessionSnapshot.repoMutationEpoch > this.currentEpoch) {
         this.currentEpoch = req.sessionSnapshot.repoMutationEpoch;
       }
+    } else {
+      this.framesBridge.beginEvalSnapshot(undefined);
     }
     if (typeof req.epoch === "number" && req.epoch > this.currentEpoch) {
       this.currentEpoch = req.epoch;
@@ -6746,6 +6894,7 @@ export class V8ReplEngine {
         ...(alsCtx.promptsRead ? { promptsRead: true } : {}),
         ...(reuseHint ? { reuseHint } : {}),
         ...(worldState ? { worldState } : {}),
+        ...(alsCtx.nonZeroShellCalls && alsCtx.nonZeroShellCalls.length > 0 ? { nonZeroShellCalls: alsCtx.nonZeroShellCalls } : {}),
       };
     } catch (err: any) {
       if (!this.hydrationNoticeEmitted) {
@@ -6811,6 +6960,14 @@ export class V8ReplEngine {
 // ---------------------------------------------------------------------------
 
 async function runWorkerMain(): Promise<void> {
+  // Keep persistent V8 REPL worker alive if user code leaves an unawaited Promise that rejects after the cell settles.
+  process.on("unhandledRejection", (reason: unknown) => {
+    const st = evalAls.getStore();
+    if (st) {
+      const msg = reason instanceof Error ? reason.message : String(reason);
+      st.logs.push(redactSecretsText(`[unhandledRejection] ${msg}`));
+    }
+  });
   const cwd = process.env.JEITO_REPL_CWD || process.cwd();
   const sessionDir = process.env.JEITO_REPL_SESSION_DIR || undefined;
   const benchDir = process.env.JEITO_REPL_BENCH_DIR || (sessionDir ? join(sessionDir, "bench") : undefined);
@@ -6958,7 +7115,7 @@ const STANDARD_GLOBALS = new Set([
   "path", "os", "url", "assert", "join", "resolve", "dirname", "basename", "extname", "relative",
   "homedir", "tmpdir", "createHash", "randomUUID", "readFileSync", "existsSync", "readdirSync", "statSync",
   "writeFileSync", "mkdirSync", "copyFileSync",
-  "sql", "YAML", "jsonc", "fc", "Decimal", "trace", "patch", "last", "$frame", "parseHTML", "html", "__jeito_import_meta",
+  "text", "shape", "sql", "YAML", "jsonc", "fc", "Decimal", "trace", "patch", "last", "$frame", "parseHTML", "html", "__jeito_import_meta",
 ]);
 
 function stripStringsAndComments(code: string): string {

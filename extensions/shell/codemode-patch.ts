@@ -561,7 +561,9 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
       break;
     }
     if (oldLines.length === 0 || (!sawMinus && !sawPlus)) {
-      throw new Error(`REPLACE MATCH: in ${cellId} requires at least one - or leading-space context line and at least one - or + change line`);
+      const actualHash = computeCellHash(cellLines.join("\n"));
+      const ctx = sparseView ? sparseView.formatContext(actualHash) : formatPatchErrorContext(cellId, cellLines, actualHash, 1);
+      throw new Error(`REPLACE MATCH: in ${cellId} requires at least one - or leading-space context line and at least one - or + change line\n${ctx}`);
     }
     const matches: number[] = sparseView
       ? sparseView.findMatchLines(oldLines)
@@ -594,7 +596,11 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
   };
   const range = (match: RegExpExecArray): { start: number; end: number } => {
     const start = Number(match[1]), end = match[2] !== undefined ? Number(match[2]) : start;
-    if (end < start) throw new Error(`Invalid range ${start}..${end}: the end line must not precede the start`);
+    if (end < start) {
+      const actualHash = computeCellHash(cellLines.join("\n"));
+      const ctx = sparseView ? sparseView.formatContext(actualHash, start) : formatPatchErrorContext(cellId, cellLines, actualHash, start);
+      throw new Error(`Invalid range ${start}..${end}: the end line must not precede the start\n${ctx}`);
+    }
     checkBounds(cellId, start, cellLines);
     checkBounds(cellId, end, cellLines);
     if (sparseView && !sparseView.containsRange(start, end)) {
@@ -634,13 +640,19 @@ function parsePatchHunks(cellId: string, lines: string[], cellLines: string[], s
         throw new Error(`Line ${at} lies outside selected slice ${cellId}:${sparseView.rangeSpec}\n${sparseView.formatContext(actualHash)}`);
       }
       const rows = collectRows();
-      if (!rows.length) throw new Error(`INSERT ${insert[1]} ${at}: requires at least one + row`);
+      if (!rows.length) {
+        const actualHash = computeCellHash(cellLines.join("\n"));
+        const ctx = sparseView ? sparseView.formatContext(actualHash, at) : formatPatchErrorContext(cellId, cellLines, actualHash, at);
+        throw new Error(`INSERT ${insert[1]} ${at}: requires at least one + row\n${ctx}`);
+      }
       hunks.push({ op: "insert", side: insert[1].toLowerCase() as "before" | "after", at, rows });
       continue;
     }
-    throw new Error(`Unrecognized patch directive: ${JSON.stringify(line)}; use REPLACE N..M:, REPLACE MATCH:, -OLD/+NEW, DELETE N..M, or INSERT BEFORE|AFTER N: with + rows`);
+    const actualHash = computeCellHash(cellLines.join("\n"));
+    const ctx = sparseView ? sparseView.formatContext(actualHash, 1) : formatPatchErrorContext(cellId, cellLines, actualHash, 1);
+    throw new Error(`Unrecognized patch directive: ${JSON.stringify(line)}; use REPLACE N..M:, REPLACE MATCH:, -OLD/+NEW, DELETE N..M, or INSERT BEFORE|AFTER N: with + rows\n${ctx}`);
   }
-  validateHunks(cellId, hunks);
+  validateHunks(cellId, hunks, cellLines, sparseView);
   return hunks;
 }
 
@@ -653,15 +665,20 @@ function checkBounds(cellId: string, line: number, cellLines: string[]) {
   }
 }
 
-function validateHunks(cellId: string, hunks: PatchHunk[]) {
+function validateHunks(cellId: string, hunks: PatchHunk[], cellLines?: string[], sparseView?: SparseCellView) {
+  const ctxSuffix = (focus?: number): string => {
+    if (!cellLines || cellLines.length === 0) return "";
+    const actualHash = computeCellHash(cellLines.join("\n"));
+    return `\n${sparseView ? sparseView.formatContext(actualHash, focus) : formatPatchErrorContext(cellId, cellLines, actualHash, focus)}`;
+  };
   const ranges = hunks.filter(hunk => hunk.op !== "insert").sort((a, b) => a.start - b.start);
   for (let i = 1; i < ranges.length; i++) {
-    if (ranges[i].start <= ranges[i - 1].end) throw new Error(`Overlapping patch hunks in ${cellId}: lines ${ranges[i - 1].start}..${ranges[i - 1].end} and ${ranges[i].start}..${ranges[i].end}`);
+    if (ranges[i].start <= ranges[i - 1].end) throw new Error(`Overlapping patch hunks in ${cellId}: lines ${ranges[i - 1].start}..${ranges[i - 1].end} and ${ranges[i].start}..${ranges[i].end}${ctxSuffix(ranges[i].start)}`);
   }
   for (const hunk of hunks) {
     if (hunk.op !== "insert") continue;
     for (const range of ranges) {
-      if (hunk.at >= range.start && hunk.at <= range.end) throw new Error(`Overlapping patch hunks in ${cellId}: INSERT ${hunk.side.toUpperCase()} ${hunk.at} touches lines ${range.start}..${range.end}`);
+      if (hunk.at >= range.start && hunk.at <= range.end) throw new Error(`Overlapping patch hunks in ${cellId}: INSERT ${hunk.side.toUpperCase()} ${hunk.at} touches lines ${range.start}..${range.end}${ctxSuffix(hunk.at)}`);
     }
   }
 }
@@ -692,6 +709,28 @@ function applyPatchHunks(lines: string[], hunks: PatchHunk[]): string[] {
   return merged;
 }
 
+/** Format a bounded 1..K numbered source excerpt of a saved codemode cell for blind-free // @patch iteration. */
+export function formatNumberedCellExcerpt(
+  cellId: string,
+  savedCode: string,
+  opts: { maxLines?: number } = {},
+): string {
+  const lines = String(savedCode ?? "").split(/\r?\n/);
+  const maxLines = Math.max(8, Math.min(80, Math.floor(opts.maxLines ?? 40)));
+  const hash = computeCellHash(savedCode);
+  const rows: string[] = [];
+  if (lines.length <= maxLines) {
+    for (let i = 1; i <= lines.length; i++) rows.push(`  ${i}: ${clipExcerpt(lines[i - 1] ?? "")}`);
+  } else {
+    const head = Math.floor(maxLines / 2);
+    const tail = maxLines - head;
+    for (let i = 1; i <= head; i++) rows.push(`  ${i}: ${clipExcerpt(lines[i - 1] ?? "")}`);
+    rows.push(`  … (${lines.length - maxLines} lines omitted) …`);
+    for (let i = lines.length - tail + 1; i <= lines.length; i++) rows.push(`  ${i}: ${clipExcerpt(lines[i - 1] ?? "")}`);
+  }
+  return `[${cellId}#${hash} · ${lines.length}L]\n${rows.join("\n")}`;
+}
+
 /** The compact repair footer appended to a failed codemode result's content. */
 export function buildFailureFooter(cellId: string, savedCode: string, errorText: string): string {
   const lines = String(savedCode).split(/\r?\n/);
@@ -710,7 +749,10 @@ export function buildFailureFooter(cellId: string, savedCode: string, errorText:
     for (let i = 1; i <= lines.length; i++) rows.push(`  ${i}: ${clipExcerpt(lines[i - 1])}`);
     parts.push(rows.join("\n"));
   }
-  parts.push(`Saved failed script as ${cellId} (${lines.length} line${lines.length === 1 ? "" : "s"}). Patch without rewriting:\n// @patch ${cellId}\nREPLACE ${inBounds ? errorLine : 1}:\n+<fixed line>`);
+  const patchHint = inBounds
+    ? `// @patch ${cellId}\nREPLACE ${errorLine}:\n+<fixed line>`
+    : `// @patch ${cellId}\nREPLACE MATCH:\n-<old line>\n+<fixed line>`;
+  parts.push(`Saved failed script as ${cellId} (${lines.length} line${lines.length === 1 ? "" : "s"}). Patch without rewriting:\n${patchHint}`);
   parts.push("Note: text() output and completed store() checkpoints above were preserved.");
   return parts.join("\n\n");
 }

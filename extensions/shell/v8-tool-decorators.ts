@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { createHtmlQueryHandle, type HtmlQueryHandle } from "./html-dom.ts";
+import { redactSecretsText } from "./secret-redactor.ts";
 import {
   createJsoncCstDocument,
   createTomlCstDocument,
@@ -10,6 +11,159 @@ import {
   type ConfigCstSaveOptions,
 } from "./v8-config-cst.ts";
 import { runSqlOnResult, type SqlEngineContext, type TraceResultLike } from "./v8-sql-engine.ts";
+
+export interface ShapeOptions {
+  maxDepth?: number;
+  maxKeys?: number;
+  maxLines?: number;
+  sampleLen?: number;
+  samples?: boolean;
+}
+
+/**
+ * Compact, recursive type+length+sample schema skeleton of any unfamiliar JSON/API value
+ * bounded to <= 30 lines by default (e.g. `{ benchmarks: Array(533)<{ id: string, rows: number }> }`).
+ */
+export function shape(value: unknown, opts: ShapeOptions = {}): string {
+  const maxDepth = Math.max(1, Math.min(8, Math.floor(opts.maxDepth ?? 4)));
+  const maxKeys = Math.max(1, Math.min(60, Math.floor(opts.maxKeys ?? 20)));
+  const maxLines = Math.max(4, Math.min(120, Math.floor(opts.maxLines ?? 30)));
+  const sampleLen = Math.max(8, Math.min(80, Math.floor(opts.sampleLen ?? 28)));
+  const showSamples = opts.samples !== false;
+  const seen = new WeakSet<object>();
+
+  const fmtSample = (v: unknown): string => {
+    if (!showSamples) return "";
+    if (typeof v === "string") {
+      const clean = redactSecretsText(v).replace(/\s+/g, " ").trim();
+      if (!clean) return "";
+      const clipped = clean.length > sampleLen ? `${clean.slice(0, sampleLen - 1)}…` : clean;
+      return ` (${JSON.stringify(clipped)})`;
+    }
+    if (typeof v === "number" && Number.isFinite(v)) return ` (${v})`;
+    if (typeof v === "boolean") return ` (${v})`;
+    return "";
+  };
+
+  const mergeArrayElementType = (arr: unknown[], depth: number): string => {
+    if (arr.length === 0) return "";
+    const sampleIndices: number[] = [];
+    const headCount = Math.min(arr.length, 16);
+    for (let i = 0; i < headCount; i++) sampleIndices.push(i);
+    if (arr.length > headCount) sampleIndices.push(arr.length - 1);
+    const samples = sampleIndices.map((i) => arr[i]);
+    const allPlainObjs = samples.every((x) => x !== null && typeof x === "object" && !Array.isArray(x) && !(x instanceof Date) && !(x instanceof RegExp));
+    if (allPlainObjs && depth < maxDepth) {
+      const keyTypes = new Map<string, Set<string>>();
+      const keyCount = new Map<string, number>();
+      const keyOrder: string[] = [];
+      for (const obj of samples as Array<Record<string, unknown>>) {
+        for (const k of Object.keys(obj)) {
+          if (!keyTypes.has(k)) {
+            keyTypes.set(k, new Set());
+            keyOrder.push(k);
+          }
+          keyCount.set(k, (keyCount.get(k) ?? 0) + 1);
+          const val = obj[k];
+          const t = describeInline(val, depth + 1, false);
+          keyTypes.get(k)!.add(t);
+        }
+      }
+      const shownKeys = keyOrder.slice(0, maxKeys);
+      const fields = shownKeys.map((k) => {
+        const opt = (keyCount.get(k) ?? 0) < samples.length ? "?" : "";
+        const types = [...(keyTypes.get(k) ?? [])].slice(0, 3).join(" | ");
+        return `${k}${opt}: ${types || "unknown"}`;
+      });
+      if (keyOrder.length > maxKeys) fields.push(`… +${keyOrder.length - maxKeys} keys`);
+      return `{ ${fields.join(", ")} }`;
+    }
+    const kinds = new Set<string>();
+    for (const s of samples) {
+      kinds.add(describeInline(s, depth + 1, false));
+      if (kinds.size >= 4) break;
+    }
+    return [...kinds].join(" | ");
+  };
+
+  const describeInline = (val: unknown, depth: number, includeSample: boolean): string => {
+    if (val === null) return "null";
+    if (val === undefined) return "undefined";
+    const t = typeof val;
+    if (t === "string") return `string${includeSample ? fmtSample(val) : ""}`;
+    if (t === "number") return `number${includeSample ? fmtSample(val) : ""}`;
+    if (t === "boolean") return `boolean${includeSample ? fmtSample(val) : ""}`;
+    if (t === "bigint" || t === "symbol" || t === "function") return t;
+    if (val instanceof Date) return `Date(${Number.isNaN(val.getTime()) ? "Invalid" : val.toISOString()})`;
+    if (val instanceof RegExp) return `RegExp(${val.toString()})`;
+    if (val instanceof Error) return `${val.name}(${JSON.stringify(val.message.slice(0, sampleLen))})`;
+    if (Buffer.isBuffer(val)) return `Buffer(${val.length}B)`;
+    if (ArrayBuffer.isView(val)) return `${val.constructor?.name ?? "TypedArray"}(${val.byteLength}B)`;
+    if (val instanceof Map) return `Map(${val.size})`;
+    if (val instanceof Set) return `Set(${val.size})`;
+    if (seen.has(val as object)) return "[Circular]";
+    seen.add(val as object);
+    try {
+      if (Array.isArray(val)) {
+        if (val.length === 0) return "Array(0)";
+        if (depth >= maxDepth) return `Array(${val.length})`;
+        const elem = mergeArrayElementType(val, depth);
+        return elem ? `Array(${val.length})<${elem}>` : `Array(${val.length})`;
+      }
+      const rec = val as Record<string, unknown>;
+      const keys = Object.keys(rec);
+      if (keys.length === 0) return "{}";
+      if (depth >= maxDepth) return `{ … ${keys.length} keys }`;
+      const shown = keys.slice(0, maxKeys);
+      const parts = shown.map((k) => `${k}: ${describeInline(rec[k], depth + 1, false)}`);
+      if (keys.length > maxKeys) parts.push(`… +${keys.length - maxKeys} keys`);
+      return `{ ${parts.join(", ")} }`;
+    } finally {
+      seen.delete(val as object);
+    }
+  };
+
+  const renderBlock = (val: unknown, depth: number, indent: string): string => {
+    if (val === null || val === undefined || typeof val !== "object" || val instanceof Date || val instanceof RegExp || val instanceof Error || Buffer.isBuffer(val) || ArrayBuffer.isView(val) || val instanceof Map || val instanceof Set) {
+      return describeInline(val, depth, true);
+    }
+    if (seen.has(val as object)) return "[Circular]";
+    if (Array.isArray(val)) {
+      return describeInline(val, depth, false);
+    }
+    const rec = val as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 0) return "{}";
+    const inline = describeInline(val, depth, false);
+    if (inline.length <= 96 && keys.length <= 4 && depth > 0) return inline;
+    if (depth >= maxDepth) return `{ … ${keys.length} keys }`;
+    seen.add(val as object);
+    try {
+      const nextIndent = `${indent}  `;
+      const shown = keys.slice(0, maxKeys);
+      const bodyLines = shown.map((k) => {
+        const child = rec[k];
+        const childStr = (child !== null && typeof child === "object" && !Array.isArray(child) && depth + 1 < maxDepth)
+          ? renderBlock(child, depth + 1, nextIndent)
+          : describeInline(child, depth + 1, depth <= 1);
+        return `${nextIndent}${k}: ${childStr}`;
+      });
+      if (keys.length > maxKeys) {
+        bodyLines.push(`${nextIndent}… (+${keys.length - maxKeys} more keys)`);
+      }
+      return `{\n${bodyLines.join(",\n")}\n${indent}}`;
+    } finally {
+      seen.delete(val as object);
+    }
+  };
+
+  const rawOut = renderBlock(value, 0, "");
+  const lines = rawOut.split("\n");
+  if (lines.length <= maxLines) return rawOut;
+  const kept = lines.slice(0, maxLines - 1);
+  kept.push(`… (+${lines.length - kept.length} more lines)`);
+  return kept.join("\n");
+}
 
 export const COLLECTION_DELEGATE_METHODS = [
   "map",
@@ -38,6 +192,8 @@ export interface DecorateToolOptions {
   saveConfigFile?: (path: string, nextContent: string, opts?: ConfigCstSaveOptions, originalText?: string) => Promise<Record<string, unknown>>;
   /** Optional getter for the latest `trace()` result (mounts `trace_calls` virtual table in `.sql()`). */
   getLatestTrace?: () => TraceResultLike | null | undefined;
+  /** Optional VM-realm cloner so CST/JSON values match strict cross-realm `assert.deepEqual`. */
+  cloneToRealm?: <T>(value: T) => T;
 }
 
 export function splitLogicalLines(src: string): string[] {
@@ -140,6 +296,10 @@ function stripReadSelector(rawPath: string): { barePath: string; hasPartialSelec
     const isFull = /^:?full$/i.test(sel) || /^:?raw$/i.test(sel);
     return { barePath: m[1], hasPartialSelector: !isFull };
   }
+  const dbl = /^(.+?)::(.+)$/.exec(s);
+  if (dbl && dbl[1]) {
+    return { barePath: dbl[1], hasPartialSelector: true };
+  }
   const colonFull = /^(.+?):(?:full|raw)(?::raw)?$/i.exec(s);
   if (colonFull && colonFull[1]) {
     return { barePath: colonFull[1], hasPartialSelector: false };
@@ -233,6 +393,11 @@ function attachDomDecorators(
       return getDom(this).jsonLd();
     },
   });
+  defineNonEnum(rec, "hydration", {
+    value(this: Record<string, unknown>) {
+      return getDom(this).hydration();
+    },
+  });
 }
 
 /**
@@ -279,40 +444,61 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
       return getLines(this);
     },
   });
+  const rehydrate = <U>(val: U): U => {
+    if (!opts?.cloneToRealm || val === null || typeof val !== "object") return val;
+    try { return opts.cloneToRealm(val); } catch { return val; }
+  };
+  const parseReadAsJson = (self: Record<string, unknown>, forceJsonl: boolean): unknown => {
+    const rawPathStr = typeof self.path === "string" ? self.path : "";
+    const pathHint = forceJsonl && !/\.(?:jsonl|ndjson)(?:[:?#]|$)/i.test(rawPathStr)
+      ? `${rawPathStr || "data"}.jsonl`
+      : rawPathStr;
+    const src = getSource(self);
+    const looksLikeDigestOrHeader =
+      /^\[[^\n#\]]+#[0-9A-Fa-f]{6,16}\]/.test(src.trimStart())
+      || /^(?:ShapeDigest|JSONL\b|JSON\b|\/)/i.test(src.trimStart());
+    const isSummarized =
+      self.summarized === true
+      || self.complete === false
+      || self.status === "summarized"
+      || self.truncated === true
+      || typeof self.blobPath === "string"
+      || typeof self.shapeDigest === "string"
+      || looksLikeDigestOrHeader;
+    if (isSummarized) {
+      if (typeof self.blobPath === "string" && existsSync(self.blobPath)) {
+        try {
+          return rehydrate(parseJsonOrJsonlText(readFileSync(self.blobPath, "utf8"), pathHint));
+        } catch {}
+      }
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string" && diskRaw.length > 0) {
+        return rehydrate(parseJsonOrJsonlText(diskRaw, pathHint));
+      }
+    }
+    try {
+      return rehydrate(parseJsonOrJsonlText(src, pathHint));
+    } catch (firstErr) {
+      // Fallback: if read() delivered a numbered/summarized/ShapeDigest representation of a real JSON/JSONL file on disk,
+      // parse the full raw file bytes rather than crashing with a spurious SyntaxError.
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string" && diskRaw.length > 0 && diskRaw !== src) {
+        try {
+          return rehydrate(parseJsonOrJsonlText(diskRaw, pathHint));
+        } catch {}
+      }
+      throw firstErr;
+    }
+  };
   defineNonEnum(rec, "json", {
     value(this: Record<string, unknown>) {
-      const pathStr = typeof this.path === "string" ? this.path : "";
-      const isSummarized =
-        this.summarized === true
-        || this.complete === false
-        || this.status === "summarized"
-        || this.truncated === true
-        || typeof this.blobPath === "string";
-      if (isSummarized) {
-        if (typeof this.blobPath === "string" && existsSync(this.blobPath)) {
-          try {
-            return parseJsonOrJsonlText(readFileSync(this.blobPath, "utf8"), pathStr);
-          } catch {}
-        }
-        const diskRaw = readUnclippedTextForReadResult(this, opts);
-        if (typeof diskRaw === "string" && diskRaw.length > 0) {
-          return parseJsonOrJsonlText(diskRaw, pathStr);
-        }
-      }
-      const src = getSource(this);
-      try {
-        return parseJsonOrJsonlText(src, pathStr);
-      } catch (firstErr) {
-        // Fallback: if read() delivered a numbered/summarized/truncated representation of a real JSON file on disk,
-        // parse the full raw file bytes rather than crashing with a spurious SyntaxError.
-        const diskRaw = readUnclippedTextForReadResult(this, opts);
-        if (typeof diskRaw === "string" && diskRaw.length > 0 && diskRaw !== src) {
-          try {
-            return parseJsonOrJsonlText(diskRaw, pathStr);
-          } catch {}
-        }
-        throw firstErr;
-      }
+      return parseReadAsJson(this, false);
+    },
+  });
+  defineNonEnum(rec, "jsonl", {
+    value(this: Record<string, unknown>) {
+      const parsed = parseReadAsJson(this, true);
+      return Array.isArray(parsed) ? parsed : [parsed];
     },
   });
   defineNonEnum(rec, "at", {
@@ -388,6 +574,7 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
     return {
       ...(barePath ? { path: barePath } : {}),
       ...(hash ? { hash } : {}),
+      ...(opts?.cloneToRealm ? { cloneToRealm: opts.cloneToRealm } : {}),
       ...(opts?.saveConfigFile ? { saveFile: opts.saveConfigFile } : {}),
     };
   };
@@ -718,6 +905,14 @@ export function decorateRawOutputResult<T>(
       return parseJsonOrJsonlText(raw, typeof this.path === "string" ? this.path : "");
     },
   });
+  defineNonEnum(rec, "jsonl", {
+    value(this: Record<string, unknown>) {
+      const raw = getRaw(this);
+      const pathHint = typeof this.path === "string" && this.path ? `${this.path}.jsonl` : "data.jsonl";
+      const parsed = parseJsonOrJsonlText(raw, pathHint);
+      return Array.isArray(parsed) ? parsed : [parsed];
+    },
+  });
   defineNonEnum(rec, "sql", {
     value(this: Record<string, unknown>, query: string, params?: unknown) {
       const raw = getRaw(this);
@@ -745,6 +940,13 @@ export function decorateWebFetchResult<T>(obj: T, opts?: DecorateToolOptions): T
     if (typeof page.cachePath === "string" && MARKUP_EXT_RE.test(page.cachePath.trim())) {
       const raw = readSafeDiskFile(page.cachePath, opts);
       if (typeof raw === "string") return raw;
+    }
+    if (typeof page.cachePath === "string" && page.cachePath.trim()) {
+      const htmlSidecar = page.cachePath.trim().replace(/\.[^./\\]+$/, ".html");
+      if (htmlSidecar !== page.cachePath.trim()) {
+        const raw = readSafeDiskFile(htmlSidecar, opts);
+        if (typeof raw === "string" && /<[a-z][\s\S]*>/i.test(raw)) return raw;
+      }
     }
     if (typeof page.rawHtml === "string") return page.rawHtml;
     if (typeof page.html === "string") return page.html;

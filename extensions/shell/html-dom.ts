@@ -68,6 +68,7 @@ export interface HtmlSelection extends Iterable<HtmlSelection> {
   table(): ExtractedTable[];
   tables(): ExtractedTable[];
   jsonLd(): unknown[];
+  hydration(): Record<string, unknown>;
 }
 
 export interface HtmlQueryHandle {
@@ -80,6 +81,76 @@ export interface HtmlQueryHandle {
   table(): ExtractedTable[];
   tables(): ExtractedTable[];
   jsonLd(): unknown[];
+  hydration(): Record<string, unknown>;
+}
+
+const HYDRATION_SCRIPT_ID_RE = /^(?:__NEXT_DATA__|__NUXT_DATA__|__INITIAL_STATE__|__APOLLO_STATE__|__REMIX_CONTEXT__|__remixContext|__PRELOADED_STATE__|__GATSBY_DATA__|__SVELTEKIT_DATA__|initial-?state|hydration-?data)$/i;
+const HYDRATION_WINDOW_ASSIGN_RE = /(?:window|self|globalThis)\s*\.\s*(__NEXT_DATA__|__NUXT__|__INITIAL_STATE__|__APOLLO_STATE__|__REMIX_CONTEXT__|__remixContext|__PRELOADED_STATE__)\s*=\s*([{\[][\s\S]*)/;
+
+function extractBalancedJsonPrefix(text: string): string | null {
+  const open = text[0];
+  if (open !== "{" && open !== "[") return null;
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === "\\") { esc = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return text.slice(0, i + 1);
+    }
+  }
+  return null;
+}
+
+function collectHydrationFromElements(elements: readonly DomElement[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const seen = new Set<DomElement>();
+  const scripts: DomElement[] = [];
+  for (const el of elements) {
+    if (upperTag(el) === "SCRIPT") {
+      if (!seen.has(el)) { seen.add(el); scripts.push(el); }
+      continue;
+    }
+    for (const s of el.querySelectorAll("script")) {
+      if (!seen.has(s)) { seen.add(s); scripts.push(s); }
+    }
+  }
+  for (const script of scripts) {
+    const typeAttr = (script.getAttribute("type") ?? "").trim().toLowerCase();
+    if (JSON_LD_TYPE_RE.test(typeAttr)) continue;
+    const idAttr = (script.getAttribute("id") ?? "").trim();
+    const raw = (script.textContent ?? "").trim();
+    if (!raw) continue;
+    const isAppJson = /^application\/json(?:\s*;|$)/i.test(typeAttr);
+    if (isAppJson || (idAttr && HYDRATION_SCRIPT_ID_RE.test(idAttr))) {
+      try {
+        const parsed = JSON.parse(raw);
+        const key = idAttr || `json_${Object.keys(out).length}`;
+        if (!(key in out)) out[key] = parsed;
+        continue;
+      } catch {}
+    }
+    const m = HYDRATION_WINDOW_ASSIGN_RE.exec(raw);
+    if (m && m[1] && m[2]) {
+      const jsonSlice = extractBalancedJsonPrefix(m[2].trimStart());
+      if (jsonSlice) {
+        try {
+          if (!(m[1] in out)) out[m[1]] = JSON.parse(jsonSlice);
+        } catch {}
+      }
+    }
+  }
+  return out;
 }
 
 function isSelection(value: unknown): value is HtmlSelection {
@@ -501,6 +572,9 @@ function createSelection(elements: readonly DomElement[], doc: DomDocument): Htm
     jsonLd(): unknown[] {
       return collectJsonLdFromElements(items);
     },
+    hydration(): Record<string, unknown> {
+      return collectHydrationFromElements(items);
+    },
   };
   return selection;
 }
@@ -552,6 +626,7 @@ export function createHtmlQueryHandle(htmlString: string): HtmlQueryHandle {
     table: { value: () => createSelection(rootElements(), doc).table(), enumerable: true },
     tables: { value: () => createSelection(rootElements(), doc).table(), enumerable: false },
     jsonLd: { value: () => createSelection(rootElements(), doc).jsonLd(), enumerable: true },
+    hydration: { value: () => createSelection(rootElements(), doc).hydration(), enumerable: true },
   });
 
   return query;
