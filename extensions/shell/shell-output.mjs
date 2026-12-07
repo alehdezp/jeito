@@ -709,6 +709,7 @@ function extractScopedArgs(tokens, opts = {}) {
 function normalizeSingleVerificationSegment(segment) {
   let s = String(segment ?? "").trim();
   if (!s) return null;
+  if (hasUnquotedChainOperator(s)) return null;
   s = s.replace(VERIFY_SEGMENT_ENV_PREFIX_RE, "").replace(VERIFY_TIMEOUT_PREFIX_RE, "").trim();
   if (!s) return null;
 
@@ -731,7 +732,7 @@ function normalizeSingleVerificationSegment(segment) {
     return formatCmdFamilyWithScope("node --test", filters, targets);
   }
   // npm / pnpm / yarn / bun [--prefix X | --filter X] [run|exec] (test[:sub] | typecheck | lint[:sub])
-  const pkgMatch = /^(npm|pnpm|yarn|bun)\s+(?:(--prefix|--filter|-C)\s+(\S+)\s+)?(?:(?:run|exec)\s+)?(test(?::[A-Za-z0-9_.:-]+)?|typecheck|lint(?::[A-Za-z0-9_.:-]+)?|vitest|jest|tsc|biome|eslint)(?:\s+(.*))?$/.exec(s);
+  const pkgMatch = /^(npm|pnpm|yarn|bun)\s+(?:(--prefix|--filter|-C)\s+(\S+)\s+)?(?:(?:run|exec)\s+)?(test(?::[A-Za-z0-9_.:-]+)?|typecheck(?::[A-Za-z0-9_.:-]+)?|lint(?::[A-Za-z0-9_.:-]+)?|vitest|jest|tsc|biome|eslint)(?:\s+(.*))?$/.exec(s);
   if (pkgMatch) {
     const pm = pkgMatch[1];
     const scopeFlag = pkgMatch[2];
@@ -832,6 +833,67 @@ export function canonicalizeCommandCwd(cwd) {
   }
 }
 
+function hasUnquotedChainOperator(command) {
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (ch === ";") return true;
+    if (ch === "&" && command[i + 1] === "&") return true;
+    if (ch === "|" && command[i + 1] === "|") return true;
+  }
+  return false;
+}
+
+function splitUnquotedAndChain(command) {
+  const segments = [];
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      const seg = command.slice(start, i).trim();
+      if (seg) segments.push(seg);
+      start = i + 2;
+      i++;
+    }
+  }
+  const tail = command.slice(start).trim();
+  if (tail) segments.push(tail);
+  return segments;
+}
+
 /**
  * Normalize verification commands (test, typecheck, lint, build checks) + canonical cwd
  * into a stable (cmdFamily, canonicalCwd) key. Returns null for ordinary shell commands.
@@ -840,21 +902,24 @@ export function normalizeVerificationCommand(command, cwd) {
   const raw = String(command ?? "").trim();
   if (!raw) return null;
   const canonicalCwd = canonicalizeCommandCwd(cwd);
-  const single = normalizeSingleVerificationSegment(raw);
-  if (single) return { cmdFamily: single, canonicalCwd };
 
-  // Support chained verification commands like `npm --prefix a test && npm --prefix b test`
-  if (raw.includes("&&")) {
-    const segments = raw.split(/\s*&&\s*/).map(seg => seg.trim()).filter(Boolean);
+  // Split unquoted `&&` chains BEFORE single-segment normalization so chained commands
+  // like `vitest ... && npm run typecheck && npm run typecheck:tsc` never get merged/sorted together.
+  const andSegments = splitUnquotedAndChain(raw);
+  if (andSegments.length > 1) {
     const families = [];
-    for (const seg of segments) {
+    for (const seg of andSegments) {
       const fam = normalizeSingleVerificationSegment(seg);
       if (fam) families.push(fam);
     }
-    if (families.length > 0 && families.length === segments.length) {
+    if (families.length > 0 && families.length === andSegments.length) {
       return { cmdFamily: families.join(" && "), canonicalCwd };
     }
+    return null;
   }
+
+  const single = normalizeSingleVerificationSegment(raw);
+  if (single) return { cmdFamily: single, canonicalCwd };
   return null;
 }
 

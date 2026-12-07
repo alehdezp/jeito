@@ -7,6 +7,7 @@
 //   4. Fast in-process `reset()` (fresh `vm.Context`, same OS process) + RSS telemetry (512 MB soft warning)
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
+import nodeAssertLoose from "node:assert";
 import nodeAssert from "node:assert/strict";
 import * as nodeCrypto from "node:crypto";
 import { createHash, randomBytes } from "node:crypto";
@@ -28,7 +29,6 @@ import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
 import { createEgoSpaceClient, createEgoTabClient } from "./codemode-ego.ts";
 import { discoverWorkspaceLibs } from "./codemode-ws-libs.ts";
-import { createHtmlQueryHandle } from "./html-dom.ts";
 import { isSecretWorkspacePath, isSensitiveKeyName, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
 import { createSh } from "./sh-template.ts";
 import {
@@ -56,6 +56,7 @@ import { runGlobalSql } from "./v8-sql-engine.ts";
 import { runTrace, runTraceDiff, type TraceResult } from "./v8-trace-engine.ts";
 import {
   buildTypeErrorShapeWitness,
+  createStandaloneHtmlHandle,
   decorateCollectionResult,
   decorateRawOutputResult,
   decorateToolResult,
@@ -709,8 +710,20 @@ function rewriteImportsAndExports(code: string): string {
     if (tok.text === "import") {
       const next = tokens[t + 1];
       if (!next) continue;
-      // Never rewrite `import.meta`
-      if (next.text === ".") continue;
+      // Shim `import.meta` (`import.meta.url`, `import.meta.dirname`, etc.) cleanly inside V8 REPL vm.Context
+      if (next.text === ".") {
+        const metaTok = tokens[t + 2];
+        if (metaTok && metaTok.kind === "ident" && metaTok.text === "meta") {
+          const orig = code.slice(tok.start, metaTok.end);
+          edits.push({
+            start: tok.start,
+            end: metaTok.end,
+            replacement: padNewlines("__jeito_import_meta", orig),
+          });
+          t += 2;
+        }
+        continue;
+      }
       // Rewrite dynamic `import(...)` 1:1 to `__import(...)` at any depth (skipping method definitions `import(...) {`)
       if (next.text === "(") {
         if (prev?.text === "function") continue;
@@ -2540,6 +2553,12 @@ async function resolveAndImport(
 
   // Built-in Node modules
   if (specifier === "sqlite") specifier = "node:sqlite";
+  if (specifier === "node:assert/strict" || specifier === "assert/strict") {
+    return V8_ASSERT_STRICT_MODULE;
+  }
+  if (specifier === "node:assert" || specifier === "assert") {
+    return V8_ASSERT_LOOSE_MODULE;
+  }
   if (specifier.startsWith("node:") || isBuiltin(specifier)) {
     return await import(specifier);
   }
@@ -2737,14 +2756,126 @@ function toIpcSafeValue(value: unknown, seen = new WeakSet<object>(), depth = 0)
     }
 
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = toIpcSafeValue(v, seen, depth + 1);
+    let entries: Array<[string, unknown]>;
+    try {
+      entries = Object.entries(value as Record<string, unknown>);
+    } catch {
+      const ctor = (value as { constructor?: { name?: unknown } }).constructor?.name;
+      return `[${typeof ctor === "string" && ctor ? ctor : "NativeHandle"}]`;
+    }
+    for (const [k, v] of entries) {
+      try {
+        out[k] = toIpcSafeValue(v, seen, depth + 1);
+      } catch {
+        out[k] = "[Unserializable]";
+      }
     }
     return out;
   } finally {
     seen.delete(obj);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Cross-Realm Plain-Object / Built-in Normalizer for V8 `assert`
+// ---------------------------------------------------------------------------
+
+function isCrossRealmPlainObject(val: object): boolean {
+  const proto = Object.getPrototypeOf(val);
+  if (proto === null) return false;
+  if (proto === Object.prototype) return true;
+  return Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(val) === "[object Object]";
+}
+
+function isPlainContainerForWorldState(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== "object") return false;
+  const proto = Object.getPrototypeOf(val);
+  if (proto === null || proto === Object.prototype) return true;
+  return Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(val) === "[object Object]";
+}
+
+function normalizeForCrossRealmAssert(val: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (val === null || typeof val !== "object") return val;
+  const obj = val as object;
+  if (seen.has(obj)) return seen.get(obj);
+  if (Array.isArray(obj)) {
+    const out: unknown[] = new Array(obj.length);
+    seen.set(obj, out);
+    for (let i = 0; i < obj.length; i++) {
+      if (i in obj) out[i] = normalizeForCrossRealmAssert(obj[i], seen);
+    }
+    return out;
+  }
+  if (isDate(obj)) {
+    return obj instanceof Date ? obj : new Date((obj as Date).getTime());
+  }
+  if (isRegExp(obj)) {
+    return obj instanceof RegExp ? obj : new RegExp((obj as RegExp).source, (obj as RegExp).flags);
+  }
+  if (isMap(obj)) {
+    const out = new Map<unknown, unknown>();
+    seen.set(obj, out);
+    for (const [k, v] of (obj as Map<unknown, unknown>).entries()) {
+      out.set(normalizeForCrossRealmAssert(k, seen), normalizeForCrossRealmAssert(v, seen));
+    }
+    return out;
+  }
+  if (isSet(obj)) {
+    const out = new Set<unknown>();
+    seen.set(obj, out);
+    for (const v of (obj as Set<unknown>).values()) {
+      out.add(normalizeForCrossRealmAssert(v, seen));
+    }
+    return out;
+  }
+  if (isCrossRealmPlainObject(obj)) {
+    const out: Record<PropertyKey, unknown> = {};
+    seen.set(obj, out);
+    for (const key of Reflect.ownKeys(obj)) {
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (!desc || !desc.enumerable) continue;
+      out[key] = normalizeForCrossRealmAssert((obj as Record<PropertyKey, unknown>)[key], seen);
+    }
+    return out;
+  }
+  return val;
+}
+
+function createCrossRealmAssert(base: any, strictRef?: any): any {
+  const wrapped: any = function v8Assert(value: unknown, message?: string | Error) {
+    return base(value, message);
+  };
+  for (const key of Reflect.ownKeys(base)) {
+    if (key === "length" || key === "name" || key === "prototype") continue;
+    const desc = Object.getOwnPropertyDescriptor(base, key);
+    if (desc) {
+      try {
+        Object.defineProperty(wrapped, key, desc);
+      } catch {}
+    }
+  }
+  const wrapDeep2 = (method: string) => {
+    if (typeof base[method] !== "function") return;
+    wrapped[method] = (actual: unknown, expected: unknown, message?: string | Error) =>
+      base[method](
+        normalizeForCrossRealmAssert(actual),
+        normalizeForCrossRealmAssert(expected),
+        message,
+      );
+  };
+  wrapDeep2("deepEqual");
+  wrapDeep2("deepStrictEqual");
+  wrapDeep2("notDeepEqual");
+  wrapDeep2("notDeepStrictEqual");
+  wrapDeep2("partialDeepStrictEqual");
+  wrapped.strict = strictRef ?? wrapped;
+  return wrapped;
+}
+
+const V8_ASSERT_STRICT = createCrossRealmAssert(nodeAssert);
+const V8_ASSERT_LOOSE = createCrossRealmAssert(nodeAssertLoose, V8_ASSERT_STRICT);
+const V8_ASSERT_STRICT_MODULE = Object.freeze({ ...V8_ASSERT_STRICT, default: V8_ASSERT_STRICT });
+const V8_ASSERT_LOOSE_MODULE = Object.freeze({ ...V8_ASSERT_LOOSE, default: V8_ASSERT_LOOSE });
 
 // ---------------------------------------------------------------------------
 // Core V8 Inspector REPL Runtime Engine
@@ -2921,6 +3052,7 @@ export class V8ReplEngine {
   private evalCount = 0;
   private resetCount = 0;
   private ctxSeq = 0;
+  private contextGeneration = 0;
   private captureSlotSeq = 0;
   private readonly capturedSlots = new Map<number, unknown>();
   private initialized = false;
@@ -3211,7 +3343,7 @@ export class V8ReplEngine {
       path: nodePath,
       os: nodeOs,
       url: nodeUrl,
-      assert: nodeAssert,
+      assert: V8_ASSERT_STRICT,
       join: nodePath.join,
       resolve: nodePath.resolve,
       dirname: nodePath.dirname,
@@ -3222,7 +3354,8 @@ export class V8ReplEngine {
       tmpdir: nodeOs.tmpdir,
       createHash: nodeCrypto.createHash,
       randomUUID: nodeCrypto.randomUUID,
-      parseHTML: (htmlString: string) => createHtmlQueryHandle(htmlString),
+      parseHTML: (htmlString: string) => createStandaloneHtmlHandle(htmlString),
+      html: (htmlString: string) => createStandaloneHtmlHandle(htmlString),
       readFileSync: GUARDED_FS.readFileSync,
       existsSync: GUARDED_FS.existsSync,
       readdirSync: GUARDED_FS.readdirSync,
@@ -4095,11 +4228,36 @@ export class V8ReplEngine {
       this.notifyRepoMutation([resolvedPath], this.currentEpoch + 1);
       return { ok: true, path: rawPath, resolved: resolvedPath };
     };
+    const fsWithTempDir = async <T = unknown>(
+      fnOrPrefix: ((dir: string) => Promise<T> | T) | string,
+      optsOrFn?: { prefix?: string } | ((dir: string) => Promise<T> | T),
+    ): Promise<T> => {
+      if (isReadOnlyFs) {
+        throw new Error("fs.withTempDir is refused in read-only mode (--permission)");
+      }
+      const fn = typeof fnOrPrefix === "function" ? fnOrPrefix : (typeof optsOrFn === "function" ? optsOrFn : undefined);
+      if (!fn) {
+        throw new TypeError("fs.withTempDir(fn, opts?) requires a callback function");
+      }
+      const rawPrefix = typeof fnOrPrefix === "string"
+        ? fnOrPrefix
+        : (optsOrFn && typeof optsOrFn === "object" && typeof optsOrFn.prefix === "string" ? optsOrFn.prefix : "jeito-tmp-");
+      const safePrefix = rawPrefix.replace(/[^A-Za-z0-9._-]/g, "_") || "jeito-tmp-";
+      const dir = REAL_FS.mkdtempSync(join(tmpdir(), safePrefix));
+      try {
+        return await fn(dir);
+      } finally {
+        try {
+          REAL_FS.rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      }
+    };
     globals.fs = new Proxy(fsBaseProxy, {
       get(t, prop, recv) {
         if (prop === "updateJson") return fsUpdateJson;
         if (prop === "transform") return fsTransform;
         if (prop === "rm") return fsRm;
+        if (prop === "withTempDir") return fsWithTempDir;
         if (isReadOnlyFs && (prop === "mkdir" || prop === "copy" || prop === "write")) {
           return async () => {
             throw new Error(`fs.${String(prop)} is refused in read-only mode (--permission)`);
@@ -4419,6 +4577,7 @@ export class V8ReplEngine {
       this.internalKeys.add(webKey);
     }
     this.internalKeys.add("$last");
+    this.internalKeys.add("__jeito_import_meta");
     for (const lazyKey of ["YAML", "jsonc", "fc", "Decimal"]) {
       this.internalKeys.add(lazyKey);
     }
@@ -4427,6 +4586,23 @@ export class V8ReplEngine {
     Object.defineProperty(this.mainGlobals, "data", {
       get: () => evalAls.getStore()?.data ?? this.currentCallData ?? Object.freeze({}),
       enumerable: true,
+      configurable: true,
+    });
+    Object.defineProperty(this.mainGlobals, "__jeito_import_meta", {
+      get: () => {
+        const activeCwd = evalAls.getStore()?.cwd || this.defaultCwd;
+        const anchorPath = join(activeCwd, "__repl__.mjs");
+        return {
+          url: pathToFileURL(anchorPath).href,
+          dirname: activeCwd,
+          filename: anchorPath,
+          resolve: (spec: string) => {
+            const req = createRequire(anchorPath);
+            return pathToFileURL(req.resolve(spec)).href;
+          },
+        };
+      },
+      enumerable: false,
       configurable: true,
     });
     for (const getterKey of ["$last", "YAML", "jsonc", "fc", "Decimal"]) {
@@ -4444,6 +4620,7 @@ export class V8ReplEngine {
       throw new Error(`Failed to obtain V8 executionContextId for ${name}`);
     }
     this.mainContextId = cid;
+    this.contextGeneration++;
   }
 
   reset(): V8ReplMemoryStats {
@@ -4465,6 +4642,60 @@ export class V8ReplEngine {
     return this.getMemoryStats();
   }
 
+  private rebuildMainContextPreserving(
+    bindingsToKeep: Map<string, unknown>,
+    excludeNames?: ReadonlySet<string>,
+  ): void {
+    this.createFreshMainContext();
+    for (const toolName of ["read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate", "jobs"]) {
+      if (this.excludedTools.has(toolName)) {
+        delete this.mainGlobals[toolName];
+      }
+    }
+    for (const [k, v] of bindingsToKeep.entries()) {
+      if (this.internalKeys.has(k) || excludeNames?.has(k)) continue;
+      try {
+        Object.defineProperty(this.mainGlobals, k, {
+          value: v,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        this.lexicalMirror[k] = v;
+      } catch {}
+    }
+  }
+
+  private clearBindings(name?: string | readonly string[]): { ok: true; cleared: string[] } {
+    const current = new Map<string, unknown>();
+    for (const k of Object.keys(this.mainGlobals)) {
+      if (!this.internalKeys.has(k)) current.set(k, this.mainGlobals[k]);
+    }
+    for (const k of Object.keys(this.lexicalMirror)) {
+      if (!this.internalKeys.has(k)) current.set(k, this.lexicalMirror[k]);
+    }
+    if (name === undefined) {
+      const cleared = [...new Set([...this.heapBindings.keys(), ...current.keys()])];
+      this.heapBindings.clear();
+      this.trackedPatches.clear();
+      this.rebuildMainContextPreserving(new Map());
+      this.persistHeapSnapshotToDisk(new Map());
+      return { ok: true, cleared };
+    }
+    const requested = (Array.isArray(name) ? name : [name]).map((n) => String(n)).filter(Boolean);
+    const targetSet = new Set(requested);
+    const cleared: string[] = [];
+    for (const t of targetSet) {
+      if (this.heapBindings.has(t) || current.has(t)) {
+        cleared.push(t);
+      }
+      this.heapBindings.delete(t);
+      current.delete(t);
+    }
+    this.rebuildMainContextPreserving(current, targetSet);
+    this.persistHeapSnapshotToDisk(current);
+    return { ok: true, cleared };
+  }
   private isJsonSafeForHeapSnapshot(val: unknown, seen = new WeakSet<object>(), depth = 0): boolean {
     if (depth > 32) return false;
     if (val === null) return true;
@@ -4513,33 +4744,32 @@ export class V8ReplEngine {
       }> = [];
       let totalBytes = 0;
       for (const [name, val] of bindings.entries()) {
-        if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
-        if (this.internalKeys.has(name)) continue;
-        if (isSensitiveKeyName(name) || SENSITIVE_HEAP_BINDING_NAME_RE.test(name)) continue;
-        const rec = this.heapBindings.get(name);
-        if (rec && rec.kind !== "data") continue;
-        if (classifyHeapValue(val).kind !== "data") continue;
-        if (!this.isJsonSafeForHeapSnapshot(val)) continue;
-        const redacted = redactSecretsValue(val);
-        let serialized: string;
         try {
-          serialized = JSON.stringify(redacted);
+          if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
+          if (this.internalKeys.has(name)) continue;
+          if (isSensitiveKeyName(name) || SENSITIVE_HEAP_BINDING_NAME_RE.test(name)) continue;
+          const rec = this.heapBindings.get(name);
+          if (rec && rec.kind !== "data") continue;
+          if (classifyHeapValue(val).kind !== "data") continue;
+          if (!this.isJsonSafeForHeapSnapshot(val)) continue;
+          const redacted = redactSecretsValue(val);
+          const serialized = JSON.stringify(redacted);
+          if (!serialized) continue;
+          const itemBytes = Buffer.byteLength(serialized, "utf8");
+          if (itemBytes > V8_HEAP_SNAPSHOT_MAX_ITEM_BYTES) continue;
+          if (totalBytes + itemBytes > V8_HEAP_SNAPSHOT_MAX_TOTAL_BYTES) continue;
+          totalBytes += itemBytes;
+          entries.push({
+            name,
+            value: JSON.parse(serialized),
+            readPaths: rec?.readPaths ?? [],
+            readPathMtimes: rec?.readPathMtimes ?? {},
+            definingRunId: rec?.definingRunId ?? `cm-${this.evalCount}`,
+            definingCwd: rec?.definingCwd ?? this.defaultCwd,
+          });
         } catch {
           continue;
         }
-        if (!serialized) continue;
-        const itemBytes = Buffer.byteLength(serialized, "utf8");
-        if (itemBytes > V8_HEAP_SNAPSHOT_MAX_ITEM_BYTES) continue;
-        if (totalBytes + itemBytes > V8_HEAP_SNAPSHOT_MAX_TOTAL_BYTES) continue;
-        totalBytes += itemBytes;
-        entries.push({
-          name,
-          value: JSON.parse(serialized),
-          readPaths: rec?.readPaths ?? [],
-          readPathMtimes: rec?.readPathMtimes ?? {},
-          definingRunId: rec?.definingRunId ?? `cm-${this.evalCount}`,
-          definingCwd: rec?.definingCwd ?? this.defaultCwd,
-        });
       }
       REAL_FS.mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
       const dest = join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME);
@@ -4747,27 +4977,31 @@ export class V8ReplEngine {
     const varNameByPatch = new Map<LiveV8Patch, string>();
     const seenPatches = new Set<LiveV8Patch>();
     const registerCandidate = (val: unknown, label?: string) => {
-      if (isLiveV8Patch(val)) {
-        seenPatches.add(val);
-        if (label && !varNameByPatch.has(val)) varNameByPatch.set(val, label);
-      }
+      try {
+        if (isLiveV8Patch(val)) {
+          seenPatches.add(val);
+          if (label && !varNameByPatch.has(val)) varNameByPatch.set(val, label);
+        }
+      } catch {}
     };
     if (bindings) {
       for (const [name, val] of bindings.entries()) {
-        registerCandidate(val, name);
-        if (val && typeof val === "object" && !isLiveV8Patch(val)) {
-          if (Array.isArray(val)) {
-            for (let i = 0; i < Math.min(val.length, 32); i++) {
-              registerCandidate(val[i], `${name}[${i}]`);
-            }
-          } else {
-            let count = 0;
-            for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-              if (++count > 32) break;
-              registerCandidate(v, `${name}.${k}`);
+        try {
+          registerCandidate(val, name);
+          if (val && typeof val === "object" && !isLiveV8Patch(val)) {
+            if (Array.isArray(val)) {
+              for (let i = 0; i < Math.min(val.length, 32); i++) {
+                registerCandidate(val[i], `${name}[${i}]`);
+              }
+            } else if (isPlainContainerForWorldState(val)) {
+              let count = 0;
+              for (const [k, v] of Object.entries(val)) {
+                if (++count > 32) break;
+                registerCandidate(v, `${name}.${k}`);
+              }
             }
           }
-        }
+        } catch {}
       }
     }
     for (const p of this.trackedPatches) {
@@ -4776,16 +5010,18 @@ export class V8ReplEngine {
     const fileSet = new Set<string>();
     const uncommittedPatches: V8UncommittedPatchSummary[] = [];
     for (const p of seenPatches) {
-      if (p.committed) continue;
-      const staged = p.files();
-      if (staged.length === 0) continue;
-      for (const f of staged) fileSet.add(f);
-      uncommittedPatches.push({
-        varName: varNameByPatch.get(p) ?? p.name,
-        name: p.name,
-        id: p.id,
-        files: staged,
-      });
+      try {
+        if (p.committed) continue;
+        const staged = p.files();
+        if (staged.length === 0) continue;
+        for (const f of staged) fileSet.add(f);
+        uncommittedPatches.push({
+          varName: varNameByPatch.get(p) ?? p.name,
+          name: p.name,
+          id: p.id,
+          files: staged,
+        });
+      } catch {}
     }
     return {
       uncommittedPatchFiles: [...fileSet].sort(),
@@ -5239,6 +5475,7 @@ export class V8ReplEngine {
         this.reset();
         return { ok: true, resetCount: this.resetCount };
       },
+      clear: (name?: string | readonly string[]) => this.clearBindings(name),
     };
     Object.defineProperty(base, "dir", { get: () => this.sessionDir ?? this.currentSessionSnapshot.sessionDir ?? "", enumerable: true });
     Object.defineProperty(base, "sessionDir", { get: () => this.sessionDir ?? this.currentSessionSnapshot.sessionDir ?? "", enumerable: true });
@@ -5475,6 +5712,22 @@ export class V8ReplEngine {
     childSandbox.__import = (spec: string) =>
       evalAls.run(alsCtx, () => resolveAndImport(spec, alsCtx.cwd, alsCtx.sessionDir, alsCtx.readOnly));
     childSandbox.data = alsCtx.data ?? Object.freeze({});
+    Object.defineProperty(childSandbox, "__jeito_import_meta", {
+      get: () => {
+        const anchorPath = join(alsCtx.cwd, "__repl__.mjs");
+        return {
+          url: pathToFileURL(anchorPath).href,
+          dirname: alsCtx.cwd,
+          filename: anchorPath,
+          resolve: (spec: string) => {
+            const req = createRequire(anchorPath);
+            return pathToFileURL(req.resolve(spec)).href;
+          },
+        };
+      },
+      enumerable: false,
+      configurable: true,
+    });
     const childLastDesc = Object.getOwnPropertyDescriptor(this.baseGlobals, "$last");
     if (childLastDesc) Object.defineProperty(childSandbox, "$last", childLastDesc);
     childSandbox.process = Object.freeze({
@@ -5648,37 +5901,67 @@ export class V8ReplEngine {
       }
     }
     const targetContextId = isolated ? this.createIsolatedChildContext(alsCtx) : this.mainContextId;
+    let evalCtxGen = this.contextGeneration;
+    let rolledBackOnFailure = false;
+    let priorLexicalNames: string[] = [];
     if (!isolated) {
+      try {
+        const lexRes = await this.session.post("Runtime.globalLexicalScopeNames", {
+          executionContextId: this.mainContextId,
+        });
+        if (Array.isArray(lexRes.names)) priorLexicalNames = lexRes.names;
+      } catch {}
       this.activeMainEvals++;
     }
 
     try {
       await this.preloadReferencedWorkspaceLibs(req.code, callCwd, alsCtx);
-      const evalPromise = evalAls.run(alsCtx, () =>
-        this.session.post("Runtime.evaluate", {
-          contextId: targetContextId,
-          expression: prepared.expression,
-          replMode: true,
-          awaitPromise: true,
-          timeout: timeoutMs,
-        } as inspector.Runtime.EvaluateParameterType),
-      ) as Promise<inspector.Runtime.EvaluateReturnType>;
+      const runRuntimeEval = async (ctxId: number): Promise<inspector.Runtime.EvaluateReturnType> => {
+        const evalPromise = evalAls.run(alsCtx, () =>
+          this.session.post("Runtime.evaluate", {
+            contextId: ctxId,
+            expression: prepared.expression,
+            replMode: true,
+            awaitPromise: true,
+            timeout: timeoutMs,
+          } as inspector.Runtime.EvaluateParameterType),
+        ) as Promise<inspector.Runtime.EvaluateReturnType>;
 
-      // Guard against unresolved Promises (since V8 `timeout` preempts synchronous JS loops)
-      let wallTimer: NodeJS.Timeout | undefined;
-      const racePromise = new Promise<inspector.Runtime.EvaluateReturnType>((resolvePromise, rejectPromise) => {
-        wallTimer = setTimeout(() => {
-          rejectPromise(Object.assign(new Error(`Evaluation timed out after ${timeoutMs}ms`), { __jeitoTimeout: true }));
-        }, timeoutMs + 100);
-        wallTimer.unref?.();
-        evalPromise.then(resolvePromise, rejectPromise);
-      });
+        // Guard against unresolved Promises (since V8 `timeout` preempts synchronous JS loops)
+        let wallTimer: NodeJS.Timeout | undefined;
+        const racePromise = new Promise<inspector.Runtime.EvaluateReturnType>((resolvePromise, rejectPromise) => {
+          wallTimer = setTimeout(() => {
+            rejectPromise(Object.assign(new Error(`Evaluation timed out after ${timeoutMs}ms`), { __jeitoTimeout: true }));
+          }, timeoutMs + 100);
+          wallTimer.unref?.();
+          evalPromise.then(resolvePromise, rejectPromise);
+        });
 
-      let res: inspector.Runtime.EvaluateReturnType;
-      try {
-        res = await racePromise;
-      } finally {
-        if (wallTimer) clearTimeout(wallTimer);
+        try {
+          return await racePromise;
+        } finally {
+          if (wallTimer) clearTimeout(wallTimer);
+        }
+      };
+
+      let res = await runRuntimeEval(targetContextId);
+
+      // Auto-heal cross-cell declaration-kind clashes (e.g. `let x` -> `const x`, `function f` -> `const f`)
+      // by migrating prior live bindings onto configurable globalThis properties and retrying ONCE cleanly.
+      if (!isolated && res.exceptionDetails) {
+        const preDesc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "";
+        const redeclMatch = /Identifier '([A-Za-z_$][\w$]*)' has already been declared/.exec(preDesc);
+        const conflictName = redeclMatch?.[1];
+        if (
+          conflictName
+          && (beforeBindings?.has(conflictName) || priorLexicalNames.includes(conflictName))
+        ) {
+          const exclude = new Set<string>(freshlyDeclared);
+          exclude.add(conflictName);
+          this.rebuildMainContextPreserving(beforeBindings ?? new Map(), exclude);
+          evalCtxGen = this.contextGeneration;
+          res = await runRuntimeEval(this.mainContextId);
+        }
       }
 
       if (res.exceptionDetails) {
@@ -5730,11 +6013,17 @@ export class V8ReplEngine {
         }
 
         const memory = this.getMemoryStats();
+        // Transactional rollback on failed cell: never leave half-declared top-level `const`/`let`/`var`/`function`
+        // bindings poisoning subsequent cells or `// @patch` re-runs!
+        if (!isolated && this.contextGeneration === evalCtxGen && freshlyDeclared.size > 0) {
+          this.rebuildMainContextPreserving(beforeBindings ?? new Map());
+          rolledBackOnFailure = true;
+        }
         let errWorldState: V8WorldState | undefined;
         if (!isolated) {
           try {
-            await this.syncLexicalMirror();
-            errWorldState = this.collectWorldState(await this.snapshotMainBindings());
+            if (!rolledBackOnFailure) await this.syncLexicalMirror();
+            errWorldState = this.collectWorldState(rolledBackOnFailure ? (beforeBindings ?? undefined) : await this.snapshotMainBindings());
           } catch {
             errWorldState = this.collectWorldState();
           }
@@ -5766,7 +6055,8 @@ export class V8ReplEngine {
       if (alsCtx.wsLoadedNames && alsCtx.wsLoadedNames.size > 0) {
         for (const wsName of alsCtx.wsLoadedNames) heapUpdatedNames.push(wsName);
       }
-      if (!isolated) {
+      const contextResetByCell = !isolated && this.contextGeneration !== evalCtxGen;
+      if (!isolated && !contextResetByCell) {
         if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
           await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);
         }
@@ -5897,10 +6187,12 @@ export class V8ReplEngine {
       }
       if (!isolated) {
         this.syncRedefinedWebGlobalsFromMain();
-        if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
-          await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);
+        if (!rolledBackOnFailure && this.contextGeneration === evalCtxGen) {
+          if (prepared.wrappedEarlyReturn && prepared.earlyReturnDeclaredNames.length > 0) {
+            await this.resyncShadowedLexicals(prepared.earlyReturnDeclaredNames);
+          }
+          await this.syncLexicalMirror();
         }
-        await this.syncLexicalMirror();
         this.activeMainEvals = Math.max(0, this.activeMainEvals - 1);
       }
     }
@@ -6071,7 +6363,7 @@ const STANDARD_GLOBALS = new Set([
   "path", "os", "url", "assert", "join", "resolve", "dirname", "basename", "extname", "relative",
   "homedir", "tmpdir", "createHash", "randomUUID", "readFileSync", "existsSync", "readdirSync", "statSync",
   "writeFileSync", "mkdirSync", "copyFileSync",
-  "sql", "YAML", "jsonc", "fc", "Decimal", "trace", "patch", "last", "$frame", "parseHTML",
+  "sql", "YAML", "jsonc", "fc", "Decimal", "trace", "patch", "last", "$frame", "parseHTML", "html", "__jeito_import_meta",
 ]);
 
 function stripStringsAndComments(code: string): string {
@@ -6295,13 +6587,17 @@ function classifyHeapValue(val: unknown): { kind: HeapBindingRecord["kind"]; sum
     return { kind: "data", summary: `Array[${val.length}]` };
   }
   if (val && typeof val === "object") {
-    const ctor = (val as any).constructor?.name;
-    if (ctor && ctor !== "Object" && ctor !== "Array") {
-      if (val instanceof Map) return { kind: "data", summary: `Map(${val.size})` };
-      if (val instanceof Set) return { kind: "data", summary: `Set(${val.size})` };
-      return { kind: "handle", summary: String(ctor) };
+    try {
+      const ctor = (val as any).constructor?.name;
+      if (ctor && ctor !== "Object" && ctor !== "Array") {
+        if (isMap(val)) return { kind: "data", summary: `Map(${(val as Map<unknown, unknown>).size})` };
+        if (isSet(val)) return { kind: "data", summary: `Set(${(val as Set<unknown>).size})` };
+        return { kind: "handle", summary: String(ctor) };
+      }
+      return { kind: "data", summary: `Object{${Object.keys(val as Record<string, unknown>).length}}` };
+    } catch {
+      return { kind: "handle", summary: "NativeHandle" };
     }
-    return { kind: "data", summary: `Object{${Object.keys(val as Record<string, unknown>).length}}` };
   }
   if (typeof val === "string") {
     const bytes = Buffer.byteLength(val, "utf8");

@@ -681,11 +681,11 @@ test("Piece 1A #5: Stateful probe.test({ id }) -> probe.edit(id, 'REPLACE MATCH:
   const lc = JSON.parse(lifecycleRes.content[0].text.trim());
   assert.equal(lc.r1Ok, false, "initial assertion 2+2===5 must fail");
   assert.equal(lc.r1Id, "cart");
-  assert.equal(lc.r1Hint, 'probe.promote("cart", "<dest-spec-path>")');
+  assert.equal(lc.r1Hint, 'Graduate: probe.promote("cart", "<new-spec>") or probe.promote("cart", "<existing-spec>", { append: true })');
   assert.equal(lc.r2Ok, true, "patched probe must pass");
   assert.equal(lc.r2Edited, true);
-  assert.equal(lc.r2Hint, 'probe.promote("cart", "<dest-spec-path>")');
-  assert.equal(lc.r2bHint, 'probe.promote("cart", "<dest-spec-path>")');
+  assert.equal(lc.r2Hint, 'Graduate: probe.promote("cart", "<new-spec>") or probe.promote("cart", "<existing-spec>", { append: true })');
+  assert.equal(lc.r2bHint, 'Graduate: probe.promote("cart", "<new-spec>") or probe.promote("cart", "<existing-spec>", { append: true })');
   assert.equal(lc.r3.ok, true);
   assert.equal(lc.r3.path, "specs/cart.test.mjs");
   assert.equal(lc.r3.hash, "CAFEBABE");

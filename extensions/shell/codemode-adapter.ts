@@ -5643,7 +5643,7 @@ function enrichCodemodeFailure(
   result: any,
   lineOffset = 0,
   existingCellId?: string,
-  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string; data?: Record<string, unknown>; sessionId?: string } = {},
+  options: { isQuickJs?: boolean; cellStore?: CodemodeCellStore; evidenceStore?: EvidenceStore; interpreter?: CodemodeInterpreter; cwd?: string; data?: Record<string, unknown>; sessionId?: string; wasPatched?: boolean } = {},
 ): any {
   if (typeof executedCode !== "string" || !Array.isArray(result?.content)) return result;
   let cellId = existingCellId;
@@ -5671,8 +5671,17 @@ function enrichCodemodeFailure(
     result.details.cellId = cellId;
     result.details.cellHash = cellHash;
     result.details.frameId = frameId;
+    if (options.wasPatched) {
+      result.details.patched = true;
+      result.details.usedPatchDirective = true;
+    }
   } else {
-    result.details = { cellId, cellHash, frameId };
+    result.details = {
+      cellId,
+      cellHash,
+      frameId,
+      ...(options.wasPatched ? { patched: true, usedPatchDirective: true } : {}),
+    };
   }
   const adjustedContent = result.content.map((block: any) => {
     if (block?.type === "text" && typeof block.text === "string") {
@@ -6915,6 +6924,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             interpreter: "v8",
             cwd: resolvedEffectiveCwd,
             sessionId: safeSessionId(ctx),
+            wasPatched,
           });
         }
         if (cellId) cellStore.markOutcome(cellId, true);
@@ -7166,7 +7176,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               };
               const capped = enforceCodemodeOutputCap(rawResult, evidenceStore);
               attachCapabilityMetadata(capped, capabilityLedger, rootId);
-              if (capped.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: effectiveCwd, sessionId: safeSessionId(ctx) });
+              if (capped.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: effectiveCwd, sessionId: safeSessionId(ctx), wasPatched });
               if (cellId) cellStore.markOutcome(cellId, true);
               if (effectiveInterpreter === "python3" || !scriptContent.includes("__jeitoTopReturn")) {
                 const parsedOut = tryParseJsonReturnValue(cleanOutput);
@@ -7273,7 +7283,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           return attachCellMetadata(result, cellId, false);
         }
         const capped = enforceCodemodeOutputCap(result, evidenceStore);
-        if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: effectiveCwd, sessionId: safeSessionId(ctx) });
+        if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, 0, cellId, { cellStore, evidenceStore, interpreter: effectiveInterpreter, cwd: effectiveCwd, sessionId: safeSessionId(ctx), wasPatched });
         if (cellId) cellStore.markOutcome(cellId, true);
         if (effectiveInterpreter === "python3" || !scriptContent.includes("__jeitoTopReturn")) {
           const textOut = Array.isArray(capped?.content)
@@ -7368,7 +7378,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
               capped.structuredContent.subCallVerifyOk = true;
             }
           }
-          if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, preparedQuickJs.lineOffset, cellId, { isQuickJs: true, cellStore, evidenceStore, interpreter: "quickjs", cwd: resolvedEffectiveCwd, sessionId: safeSessionId(ctx) });
+          if (capped?.isError) return enrichCodemodeFailure(session, userCode, capped, preparedQuickJs.lineOffset, cellId, { isQuickJs: true, cellStore, evidenceStore, interpreter: "quickjs", cwd: resolvedEffectiveCwd, sessionId: safeSessionId(ctx), wasPatched });
           if (cellId) cellStore.markOutcome(cellId, true);
           if (runState && !runState.hasCaptured) {
             const fallbackVal = extractQuickJsFallbackJsonReturn(capped);

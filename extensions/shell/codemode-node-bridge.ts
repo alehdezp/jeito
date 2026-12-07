@@ -707,17 +707,46 @@ export async function startCodemodeSocketBridge(opts: StartSocketBridgeOptions):
 
 /** Generate the zero-import Node 24 ambient preload module (--import <clientPath> <scriptPath>). */
 const RESILIENT_LOADER_URL = new URL("./codemode-resilient-loader.ts", import.meta.url).href;
+const SHELL_ANCHOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "__node_bridge_anchor__.mjs");
 
 function buildNodeBridgeClientSource(): string {
   return `// Auto-generated Node 24 ambient bridge client for jeito codemode.
 // Note: tx.transaction wraps tools.edit/tools.write; direct node:fs writes are outside tx.
 import { createConnection } from "node:net";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire, registerHooks } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { installResilientLoader, evaluateProbe, normalizeProbeCallArgs, saveContinuousProbe, loadSavedProbes, removeContinuousProbe, runSavedProbes } from ${JSON.stringify(RESILIENT_LOADER_URL)};
+
+const _jeitoShellReq = createRequire(${JSON.stringify(SHELL_ANCHOR_PATH)});
+let _jeitoFuzzMod = null;
+let _jeitoCstMod = null;
+let _jeitoHtmlMod = null;
+let _jeitoSqlMod = null;
+const _loadFuzzMod = () => (_jeitoFuzzMod ??= _jeitoShellReq("./v8-fuzz-and-perturb.ts"));
+const _loadCstMod = () => (_jeitoCstMod ??= _jeitoShellReq("./v8-config-cst.ts"));
+const _loadHtmlMod = () => (_jeitoHtmlMod ??= _jeitoShellReq("./v8-tool-decorators.ts"));
+const _loadSqlMod = () => (_jeitoSqlMod ??= _jeitoShellReq("./v8-sql-engine.ts"));
+const _defineLazyGlobal = (name, loader) => {
+  let overridden = false;
+  let overrideVal;
+  Object.defineProperty(globalThis, name, {
+    get() { return overridden ? overrideVal : loader(); },
+    set(v) { overridden = true; overrideVal = v; },
+    enumerable: false,
+    configurable: true,
+  });
+};
+_defineLazyGlobal("fc", () => _loadFuzzMod().getLazyFastCheck());
+_defineLazyGlobal("Decimal", () => _loadFuzzMod().getLazyDecimal());
+_defineLazyGlobal("YAML", () => _loadCstMod().getLazyYaml());
+_defineLazyGlobal("jsonc", () => _loadCstMod().getLazyJsonc());
+const _parseHtmlFn = (htmlString) => _loadHtmlMod().createStandaloneHtmlHandle(htmlString);
+_defineLazyGlobal("parseHTML", () => _parseHtmlFn);
+_defineLazyGlobal("html", () => _parseHtmlFn);
 
 const SOCK = process.env.JEITO_RT_SOCK || "";
 const TOKEN = process.env.JEITO_RT_TOKEN || "";
@@ -1414,6 +1443,43 @@ if (SOCK && TOKEN) {
     def("slice", { value(a, b) { return getLines(this).slice(a, b); } });
     def(Symbol.iterator, { value() { return getLines(this)[Symbol.iterator](); } });
     def("toString", { value() { return getSource(this); } });
+    const getFullText = (s) => {
+      if (typeof s.rawText === "string") return s.rawText;
+      if (typeof s.path === "string" && s.path) {
+        const bare = s.path.split(":", 1)[0];
+        try {
+          const abs = resolve(process.cwd(), bare);
+          if (existsSync(abs)) return readFileSync(abs, "utf8");
+        } catch {}
+      }
+      return getSource(s);
+    };
+    const makeSaveFile = () => async (filePath, nextContent, saveOpts) => {
+      if (saveOpts && saveOpts.dryRun === true) {
+        return { ok: true, status: "dry_run", path: filePath, bytes: Buffer.byteLength(nextContent, "utf8") };
+      }
+      if (typeof globalThis.write === "function") {
+        return await globalThis.write(filePath, nextContent, { overwrite: true });
+      }
+      return await globalThis.fs.write(filePath, nextContent);
+    };
+    let cachedHtmlSrc, cachedHtmlHandle;
+    const getDom = (s) => {
+      const src = getFullText(s);
+      if (cachedHtmlHandle && cachedHtmlSrc === src) return cachedHtmlHandle;
+      cachedHtmlSrc = src;
+      cachedHtmlHandle = _loadHtmlMod().createStandaloneHtmlHandle(src);
+      return cachedHtmlHandle;
+    };
+    def("dom", { value() { return getDom(this); } });
+    def("$", { value(sel) { return getDom(this)(sel); } });
+    def("tables", { value() { return getDom(this).tables(); } });
+    def("table", { value() { return getDom(this).table(); } });
+    def("jsonLd", { value() { return getDom(this).jsonLd(); } });
+    def("yaml", { value() { return _loadCstMod().createYamlCstDocument(getFullText(this), { path: typeof this.path === "string" ? this.path.split(":", 1)[0] : undefined, hash: typeof this.hash === "string" ? this.hash : undefined, saveFile: makeSaveFile() }); } });
+    def("jsonc", { value() { return _loadCstMod().createJsoncCstDocument(getFullText(this), { path: typeof this.path === "string" ? this.path.split(":", 1)[0] : undefined, hash: typeof this.hash === "string" ? this.hash : undefined, saveFile: makeSaveFile() }); } });
+    def("toml", { value() { return _loadCstMod().createTomlCstDocument(getFullText(this), { path: typeof this.path === "string" ? this.path.split(":", 1)[0] : undefined, hash: typeof this.hash === "string" ? this.hash : undefined, saveFile: makeSaveFile() }); } });
+    def("sql", { value(query, params) { return _loadSqlMod().runSqlOnResult(this, query, params, { cwd: process.cwd() }); } });
     return r;
   };
   const _attachRaw = (obj) => {
@@ -1489,6 +1555,42 @@ if (SOCK && TOKEN) {
       _decorateCollection(r, "results");
     } else if (name === "web_fetch" && r && typeof r === "object") {
       _decorateCollection(r, "pages");
+      const _getWebHtml = (self) => {
+        const pages = Array.isArray(self.pages) ? self.pages : [];
+        for (const pg of pages) {
+          if (pg && typeof pg.cachePath === "string" && pg.cachePath) {
+            const htmlCand = pg.cachePath.replace(/\\.[^./\\\\]+$/, ".html");
+            for (const cand of [htmlCand, pg.cachePath]) {
+              try {
+                const abs = resolve(process.cwd(), cand);
+                if (existsSync(abs)) {
+                  const raw = readFileSync(abs, "utf8");
+                  if (/<[a-z][\\s\\S]*>/i.test(raw)) return raw;
+                }
+              } catch {}
+            }
+          }
+        }
+        return typeof self.text === "string" ? self.text : "";
+      };
+      let _wfSrc, _wfDom;
+      const _getWfDom = (self) => {
+        const src = _getWebHtml(self);
+        if (_wfDom && _wfSrc === src) return _wfDom;
+        _wfSrc = src;
+        _wfDom = _loadHtmlMod().createStandaloneHtmlHandle(src);
+        return _wfDom;
+      };
+      const _defWf = (k, fn) => {
+        if (!Object.prototype.hasOwnProperty.call(r, k)) {
+          try { Object.defineProperty(r, k, { enumerable: false, configurable: true, value: fn }); } catch {}
+        }
+      };
+      _defWf("dom", function () { return _getWfDom(this); });
+      _defWf("$", function (sel) { return _getWfDom(this)(sel); });
+      _defWf("tables", function () { return _getWfDom(this).tables(); });
+      _defWf("table", function () { return _getWfDom(this).table(); });
+      _defWf("jsonLd", function () { return _getWfDom(this).jsonLd(); });
     } else if ((name === "find" || name === "ls") && r && typeof r === "object") {
       if (Array.isArray(r.entries) && typeof r.text === "string") _hideText(r);
       _attachEntriesIterable(r);
@@ -1779,6 +1881,22 @@ if (SOCK && TOKEN) {
         if (r && r.ok === false) throw new Error(r.error || "fs.rm failed");
         return r;
       }));
+    },
+    withTempDir(fnOrPrefix, optsOrFn) {
+      return _hintPromise((async () => {
+        const fn = typeof fnOrPrefix === "function" ? fnOrPrefix : (typeof optsOrFn === "function" ? optsOrFn : null);
+        if (!fn) throw new TypeError("fs.withTempDir(fn, opts?) requires a callback function");
+        const rawPrefix = typeof fnOrPrefix === "string"
+          ? fnOrPrefix
+          : (optsOrFn && typeof optsOrFn === "object" && typeof optsOrFn.prefix === "string" ? optsOrFn.prefix : "jeito-tmp-");
+        const safePrefix = rawPrefix.replace(/[^A-Za-z0-9._-]/g, "_") || "jeito-tmp-";
+        const dir = mkdtempSync(join(tmpdir(), safePrefix));
+        try {
+          return await fn(dir);
+        } finally {
+          try { rmSync(dir, { recursive: true, force: true }); } catch {}
+        }
+      })());
     },
     readLines(p, opts) {
       const resolvedP = p && typeof p === "object" && typeof p.path === "string" ? p.path : String(p ?? "");

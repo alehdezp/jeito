@@ -1722,9 +1722,11 @@ function formatSiblingSummary(
   return lines.join("\n");
 }
 
+export const VERBATIM_SMALL_RETURN_BYTES = 12_288;
+
 export function formatReturnForModel(
   value: unknown,
-  options: { minTableRows?: number; maxRows?: number; maxChars?: number; blobThresholdBytes?: number } = {},
+  options: { minTableRows?: number; maxRows?: number; maxChars?: number; blobThresholdBytes?: number; verbatimSmallBytes?: number } = {},
 ): FormatReturnResult {
   const dual = unwrapDualProxy(value);
   if (dual.unwrapped) {
@@ -1733,6 +1735,7 @@ export function formatReturnForModel(
   const minTableRows = options.minTableRows ?? 8;
   const maxRows = options.maxRows ?? 500;
   const maxChars = options.maxChars ?? 32_768;
+  const verbatimSmallBytes = options.verbatimSmallBytes ?? VERBATIM_SMALL_RETURN_BYTES;
 
   if (typeof value === "string") {
     return { text: value, format: "text" };
@@ -1751,6 +1754,16 @@ export function formatReturnForModel(
 
   const partial = extractPartialSignals(safeValue, 3);
   const withPartialBanner = (body: string): string => (partial.banner ? `${partial.banner}\n${body}` : body);
+
+  // Small return values (<= 12 KB full JSON) stay verbatim instead of collapsing fields to `<280B>` placeholders.
+  const verbatimCap = Math.min(verbatimSmallBytes, maxChars);
+  if (verbatimCap > 0 && estimateValueBytes(safeValue) <= verbatimCap * 2) {
+    const rawJson = JSON.stringify(safeValue, null, 2);
+    if (typeof rawJson === "string" && Buffer.byteLength(rawJson, "utf8") <= verbatimCap) {
+      return { text: withPartialBanner(rawJson), format: "json" };
+    }
+  }
+
   const hasMultilineProseBlob = (rows: Record<string, unknown>[]): boolean => {
     const lim = Math.min(rows.length, 64);
     for (let i = 0; i < lim; i++) {
