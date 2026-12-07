@@ -2148,7 +2148,7 @@ export function createCompletionClaimGate() {
           }
         } else if (isPassingVerificationBash(event)) {
           recordPassingTestRun(cmd, bashCwd);
-          if (/\b(?:tsc|typecheck|type-check)\b/i.test(cmd)) {
+          if (/\b(?:tsc|typecheck|type-check|cargo\s+(?:check|clippy)|pyright|mypy)\b/i.test(cmd)) {
             unresolvedLspErrors.clear();
           }
           lastVerifiedSeq = seq;
@@ -2315,7 +2315,12 @@ export function createCompletionClaimGate() {
         const subCallLsp = asRecord(asRecord(event.details)?.subCallLsp)
           ?? asRecord(asRecord(event.structuredContent)?.subCallLsp);
         let subCallLspFailed = false;
-        if (subCallLsp) {
+        const lspToolUnavailable =
+          subCallLsp?.toolNotFound === true
+          || /\bTool\s+["'`]?lsp_validate["'`]?\s+(?:not\s+found|is\s+not\s+(?:registered|enabled|available))\b/i.test(
+            `${typeof subCallLsp?.error === "string" ? subCallLsp.error : ""}\n${text}`,
+          );
+        if (subCallLsp && !lspToolUnavailable) {
           const rawFailed = Array.isArray(subCallLsp.failedFiles)
             ? subCallLsp.failedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
             : [];
