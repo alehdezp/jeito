@@ -52,6 +52,7 @@ export interface RoleBucketFormatInput {
   maxTokens?: number;
   countTokens?: (text: string) => number;
   signal?: AbortSignal;
+  expandTests?: boolean;
 }
 
 export interface RoleBucketFormatResult {
@@ -96,6 +97,8 @@ const BUCKET_CURSOR_PREFIX = "grep-bucket-";
 const bucketCursorStore = new Map<string, BucketCursorState>();
 
 const TEST_MOCK_GEN_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|fixtures?|testdata|mocks?|generated)\/|(?:\.|_)(?:test|spec|mock)\.[^/.]+$|_test\.go$|\.(?:pb\.go|pb\.ts|pb\.js|pb\.rs|gen\.[^/.]+|generated\.[^/.]+)$|_grpc\.pb\.go$|_pb2\.py$|(^|\/)mock_[^/]+$/i;
+const GENERATED_FILE_RE = /\.(?:pb\.go|pb\.ts|pb\.js|pb\.rs|gen\.[^/.]+|generated\.[^/.]+)$|_grpc\.pb\.go$|_pb2\.py$|(?:^|\/)generated\//i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs)\/|(?:\.|_)(?:test|spec)\.[^/.]+$|_test\.go$/i;
 const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
 const DATA_FILE_RE = /\.(?:json|jsonc|yaml|yml|toml|xml|csv|tsv|po|pot|strings)$/i;
 const LOCALE_PATH_RE = /(?:^|\/)(?:locales?|i18n|translations?|messages|lang|langs)\//i;
@@ -911,15 +914,18 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
 
   const owners: ParsedMatchFileGroup[] = [];
   const prodCallers: ParsedMatchFileGroup[] = [];
-  const testsAndData: ParsedMatchFileGroup[] = [];
+  const testGroups: ParsedMatchFileGroup[] = [];
+  const dataAndDocs: ParsedMatchFileGroup[] = [];
 
   for (const g of fileGroups) {
-    if (TEST_MOCK_GEN_RE.test(g.path)) {
-      testsAndData.push(g);
+    if (TEST_FILE_RE.test(g.path) && !GENERATED_FILE_RE.test(g.path)) {
+      testGroups.push(g);
+    } else if (TEST_MOCK_GEN_RE.test(g.path)) {
+      dataAndDocs.push(g);
     } else if (isDataOrLocaleGroup(g, hasProdCode)) {
-      testsAndData.push(g);
+      dataAndDocs.push(g);
     } else if (hasProdCode && DOC_FILE_RE.test(g.path)) {
-      testsAndData.push(g);
+      dataAndDocs.push(g);
     } else if (isOwnerDefinitionGroup(g, input.query)) {
       owners.push(g);
     } else {
@@ -1015,21 +1021,44 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
   owners.sort((a, b) => b.fanIn - a.fanIn || a.originalIndex - b.originalIndex);
 
   // Render into output budget (~10KB soft cap, tightened proportionally to maxTokens when supplied!)
-  const tokenDerivedBytes = input.maxTokens ? Math.max(2_400, Math.floor(input.maxTokens * 2.3)) : 11_000;
-  const maxRenderBytes = Math.min(input.maxRenderBytes ?? 11_000, tokenDerivedBytes);
-  const denseMatchCap = totalMatches > 40 || fileGroups.length > 14 ? 3 : 6;
+  const totalFullRenderedBytes =
+    Buffer.byteLength(preamble.join("\n"), "utf8")
+    + Buffer.byteLength(footer.join("\n"), "utf8")
+    + fileGroups.reduce((sum, g) => sum + Buffer.byteLength(renderGroupWithBadge(g), "utf8") + 4, 0)
+    + 256;
+  const smallSearchFits = totalMatches <= 80 && totalFullRenderedBytes <= 24_000;
+  const shouldExpandTests = input.expandTests === true
+    ? true
+    : input.expandTests === false
+      ? false
+      : (smallSearchFits || (!hasProdCode && testGroups.length > 0));
+  const baseSoftBytes = smallSearchFits || input.expandTests === true ? 24_000 : 11_000;
+  const tokenMultiplier = smallSearchFits || input.expandTests === true ? 3.2 : 2.3;
+  const tokenDerivedBytes = input.maxTokens ? Math.max(2_400, Math.floor(input.maxTokens * tokenMultiplier)) : baseSoftBytes;
+  const maxRenderBytes = Math.min(input.maxRenderBytes ?? baseSoftBytes, tokenDerivedBytes);
+  const denseMatchCap = smallSearchFits ? 20 : (totalMatches > 40 || fileGroups.length > 14 ? 3 : 6);
   const sections: string[] = [];
   const collapsedPaths = new Set<string>();
   const cursorBlocks: BucketCursorBlock[] = [];
   let usedBytes = 0;
   let shownCount = 0;
+  const singleGroupByteCap = smallSearchFits ? 4_000 : 1_400;
   const renderGroupBounded = (g: ParsedMatchFileGroup, badge?: string): { text: string; truncated: boolean } => {
     const full = renderGroupWithBadge(g, badge);
-    if (g.matchLines.length <= denseMatchCap && Buffer.byteLength(full, "utf8") <= 1_400) {
+    if (g.matchLines.length <= denseMatchCap && Buffer.byteLength(full, "utf8") <= singleGroupByteCap) {
       return { text: full, truncated: false };
     }
     const capped = renderCappedGroupWithBadge(g, badge, denseMatchCap);
     return { text: capped.text, truncated: capped.truncated };
+  };
+  const fitsRemainingBudget = (candidateChunk: string, reserveBytes: number): boolean => {
+    const chunkBytes = Buffer.byteLength(candidateChunk, "utf8") + 2;
+    if (usedBytes + chunkBytes > maxRenderBytes - reserveBytes) return false;
+    if (input.countTokens && input.maxTokens) {
+      const projected = [preamble.join("\n"), ...sections, candidateChunk, footer.join("\n")].filter(Boolean).join("\n\n");
+      if (input.countTokens(projected) > input.maxTokens) return false;
+    }
+    return true;
   };
 
   const pushSection = (text: string) => {
@@ -1085,7 +1114,7 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
   if (coreCallers.length > 0) {
     const coreChunks: string[] = ["## Core & Unique-Shape Callers"];
     let coreShown = 0;
-    const maxInlineCore = 10;
+    const maxInlineCore = smallSearchFits ? 30 : 10;
     const overflowCore: ParsedMatchFileGroup[] = [];
     for (const g of coreCallers) {
       const outlierReason = outlierReasonByPath.get(g.path);
@@ -1095,8 +1124,9 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
       const badgeStr = badges.length > 0 ? badges.join(" ") : undefined;
       const { text: rendered, truncated } = renderGroupBounded(g, badgeStr);
       const renderedBytes = Buffer.byteLength(rendered, "utf8");
+      const coreReserve = smallSearchFits ? 300 : 2_200;
       const forceKeep = (outlierReason !== undefined && usedBytes + renderedBytes <= maxRenderBytes - 900) || coreShown < 1;
-      if (!forceKeep && (coreShown >= maxInlineCore || usedBytes + renderedBytes > maxRenderBytes - 2_200)) {
+      if (!forceKeep && (coreShown >= maxInlineCore || usedBytes + renderedBytes > maxRenderBytes - coreReserve)) {
         overflowCore.push(g);
         collapsedPaths.add(g.path);
         cursorBlocks.push({
@@ -1182,10 +1212,48 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
     }
   }
 
-  // 4. Tests & Data/Locales (collapsed at bottom)
-  if (testsAndData.length > 0) {
+  // 4. Tests (expanded inline for small <=80-match searches, explicit expandTests:true, or test-only scopes)
+  const collapsedTestsAndData: ParsedMatchFileGroup[] = [...dataAndDocs];
+  if (testGroups.length > 0) {
+    const sortedTests = [...testGroups].sort((a, b) => a.path.localeCompare(b.path));
+    if (shouldExpandTests) {
+      const testChunks: string[] = ["## Tests"];
+      const testReserve = dataAndDocs.length > 0 ? 600 : 0;
+      for (const g of sortedTests) {
+        const { text: rendered, truncated } = renderGroupBounded(g);
+        const canFit = testChunks.length === 1 && !hasProdCode
+          ? true
+          : fitsRemainingBudget([...testChunks, rendered].join("\n\n"), testReserve);
+        if (canFit) {
+          testChunks.push(rendered);
+          shownCount++;
+          if (truncated) {
+            collapsedPaths.add(g.path);
+            cursorBlocks.push({
+              path: g.path,
+              role: "test_data",
+              rendered: renderGroupWithBadge(g),
+              canonicalPath: g.canonicalPath,
+              rawText: g.rawText,
+              matchLines: g.matchLines,
+            });
+          }
+        } else {
+          collapsedTestsAndData.push(g);
+        }
+      }
+      if (testChunks.length > 1) {
+        pushSection(testChunks.join("\n\n"));
+      }
+    } else {
+      collapsedTestsAndData.push(...sortedTests);
+    }
+  }
+
+  // 5. Tests & Data/Locales (collapsed at bottom)
+  if (collapsedTestsAndData.length > 0) {
     // Sort data/locales first by size desc, then tests alphabetically
-    const sortedTail = [...testsAndData].sort((a, b) => {
+    const sortedTail = [...collapsedTestsAndData].sort((a, b) => {
       const aData = DATA_FILE_RE.test(a.path) ? 1 : 0;
       const bData = DATA_FILE_RE.test(b.path) ? 1 : 0;
       return bData - aData || (b.fileLines ?? 0) - (a.fileLines ?? 0) || a.path.localeCompare(b.path);
@@ -1268,7 +1336,7 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
       outliers: outlierReasonByPath.size,
       siblingFamilies: siblingFamilies.length,
       collapsedSiblings: collapsedSiblingsCount,
-      collapsedTestsData: testsAndData.length,
+      collapsedTestsData: collapsedTestsAndData.length,
     },
   };
 }

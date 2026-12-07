@@ -761,7 +761,7 @@ export async function buildMultiQuerySubgraphFusion(params: {
   signal?: AbortSignal;
 }): Promise<SubgraphFusionResult> {
   const started = performance.now();
-  const cleanQueries = params.queries.map(q => q.trim()).filter(Boolean).slice(0, 5);
+  const cleanQueries = params.queries.map(q => q.trim()).filter(Boolean).slice(0, 10);
   const canonCwd = (() => { try { return canonicalExistingPath(params.cwd); } catch { return resolve(params.cwd); } })();
   const projectRoot = detectProjectRoot(canonCwd).root;
   const canonRoot = (() => { try { return canonicalExistingPath(projectRoot); } catch { return resolve(projectRoot); } })();

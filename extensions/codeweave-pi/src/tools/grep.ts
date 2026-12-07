@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { harnessEnvelope, nativeToolResult, referenceTokenCount as grepTokenCount } from "../core/harness-result.ts";
+import { harnessEnvelope, MAX_MODEL_DETAILS_BYTES, MAX_MODEL_TEXT_BYTES, nativeToolResult, referenceTokenCount as grepTokenCount } from "../core/harness-result.ts";
 import { prepareExactLeads, prepareSourceAuthority } from "../core/source-authority.ts";
 import { formatHeader, formatNumberedLines, intervalsFromLineNumbers } from "../core/read-renderer.ts";
 import { computeTag, snapshots } from "../core/snapshot-store.ts";
@@ -54,7 +54,8 @@ const CASES = new Set(["smart", "sensitive", "insensitive"]);
 const VISIBILITIES = new Set(["project", "all"]);
 const FOCUS_EVIDENCE = ["callers", "callees", "uses", "implementations", "documentation"];
 const CONNECTIONS_STOP_IDENTIFIERS = new Set(["get", "set", "run", "map", "log", "err", "res", "req", "ctx", "val", "key", "str", "num", "obj", "arr", "fn", "cb", "id"]);
-const INITIAL_FIELDS = ["pattern", "ast", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expect", "maxEntries"];
+const INITIAL_FIELDS = ["pattern", "patterns", "ast", "query", "target", "paths", "cwd", "syntax", "output", "case", "glob", "visibility", "contextLines", "focus", "expand", "expandTests", "expect", "maxEntries"];
+const MAX_GREP_BATCH_PATTERNS = 12;
 const CONTINUATION_FIELDS = ["cursor", "contextLines", "expand", "expect"];
 // DeepSeek/Kimi-class upstreams (including opencode Zen Go gateways) require
 // function parameters to have a top-level object schema. A root-level anyOf
@@ -65,6 +66,7 @@ const CONTINUATION_FIELDS = ["cursor", "contextLines", "expand", "expect"];
 export const grepParams = {
   ...S.object({
     pattern: S.string("Discover code by behavior or inspect a name. Optional with target; when both are supplied, retain this question while selecting target."),
+    patterns: S.array(S.string(), "Optional batch of up to 12 independent exact/regex patterns instead of pattern; runs bounded parallel searches and returns per-pattern hit counts and matches."),
     ast: S.string("Optional 17-language structural AST pattern with $VAR, $$$ARGS, and $_ metavariables (e.g. 'applyDiscount($A, $$$B)'). Seeds SnapshotStore #HASHes and returns captures."),
     target: S.string("Known code: preferably file:symbol (file::symbol also accepted), a bare existing file path for file inspection, or a bare/qualified name. No pattern or paths required for standalone inspection."),
     paths: S.union([S.string(), S.array(S.string())], "Where to search: one file/directory for ranked, ordered exact targets for matches (each gets its own status line, zeros included). Omit to search the whole project root. Wildcards don't go here — use glob. ~ and ../ resolve."),
@@ -80,6 +82,7 @@ export const grepParams = {
     glob: S.union([S.string(), S.array(S.string())], "Optional include/exclude glob filtering for directory candidates; exact files bypass it. Wildcards belong here, not in paths."),
     contextLines: S.number("lines around each hit, like grep -C NUM — matches only, 0-10."),
     expand: S.boolean("Optional (matches): inline the complete numbered enclosing function/section [start..end] for small hits so you can edit immediately without a follow-up read."),
+    expandTests: S.boolean("Optional (matches): true to show test-file matches inline; false to collapse tests; omitted auto-expands tests when total matches <= 80 and rendered text fits <= 24 KB."),
     cursor: S.string("Continue the original ranked investigation or matches audit; cursor alone is canonical. Repeated ranked question, target, focus or scope fields are accepted only when retained metadata proves them unchanged. Other restrictions or changed inputs require a separate call without cursor. Matches alone accepts a contextLines override."),
   }, []),
 };
@@ -90,6 +93,7 @@ const LEGACY_GREP_ARGS = Symbol.for("jeito.grep.legacyArgs.v1");
 export const splitGrepParams = {
   ...S.object({
     pattern: S.string("Exact text/regex pattern OR natural-language mechanism question (auto-routes to [SELECTED] ranked structural code+doc neighborhood when literal search finds 0 matches, or directly with output:'ranked')."),
+    patterns: S.array(S.string(), "Optional batch of up to 12 independent exact/regex patterns instead of pattern; runs bounded parallel searches and returns per-pattern hit counts and matches."),
     ast: S.string("Optional 17-language structural AST pattern with $VAR, $$$ARGS, and $_ metavariables (e.g. 'applyDiscount($A, $$$B)'). Seeds SnapshotStore #HASHes and returns captures."),
     paths: S.union([S.string(), S.array(S.string())], "Optional file or directory path(s) to constrain the search. Omit to search the whole project root."),
     cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
@@ -100,6 +104,7 @@ export const splitGrepParams = {
     visibility: S.string("project (default, respects ignore rules) or all (disables configurable ignores while keeping safety exclusions)."),
     contextLines: S.number("Lines of surrounding context around each match (0-10)."),
     expand: S.boolean("Optional (matches): inline the complete numbered enclosing function/section [start..end] for small hits so you can edit immediately without a follow-up read."),
+    expandTests: S.boolean("Optional (matches): true to show test-file matches inline; false to collapse tests; omitted auto-expands tests when total matches <= 80 and rendered text fits <= 24 KB."),
     cursor: S.string("Continue a paged grep result; cursor alone is canonical."),
   }, []),
 };
@@ -216,6 +221,7 @@ export function registerGrepTool(
       })();
       let resolvedSyntax = "";
       let requestedExpand: boolean | undefined;
+      let requestedExpandTests: boolean | undefined;
       const explicitOutputParam = rawParams?.output !== undefined && rawParams?.output !== null;
       const explicitLiteralOrRegexParam = rawParams?.syntax === "literal" || rawParams?.syntax === "regex";
       const explicitVisibilityParam = rawParams?.visibility !== undefined && rawParams?.visibility !== null;
@@ -235,6 +241,161 @@ export function registerGrepTool(
             ? resolveToolCwd(ctx.cwd, params.cwd.trim(), ctx).effectiveCwd
             : ctx.cwd;
           const hasExplicitCwd = typeof params.cwd === "string" && params.cwd.trim().length > 0;
+          if (params.expandTests !== undefined && typeof params.expandTests !== "boolean") {
+            throw new ToolCallValidationError("grep expandTests must be a boolean.", { received: params.expandTests });
+          }
+          requestedExpandTests = typeof params.expandTests === "boolean" ? params.expandTests : undefined;
+          if (!continuation && params.patterns !== undefined) {
+            if (!Array.isArray(params.patterns) || params.patterns.length === 0) {
+              throw new ToolCallValidationError("grep patterns must be a non-empty array of non-empty strings (up to 12).", { received: params.patterns });
+            }
+            if (typeof params.pattern === "string" && params.pattern.trim()) {
+              throw new ToolCallValidationError("grep requires either pattern or patterns, never both.", { received: { pattern: params.pattern, patterns: params.patterns } });
+            }
+            if (rawAstPattern) {
+              throw new ToolCallValidationError("grep patterns cannot be combined with ast.", { received: { ast: rawAstPattern, patterns: params.patterns } });
+            }
+            const cleanedPatterns: string[] = [];
+            const seenPats = new Set<string>();
+            for (const item of params.patterns) {
+              if (typeof item !== "string" || !item.trim()) {
+                throw new ToolCallValidationError("grep patterns must contain only non-empty strings.", { received: params.patterns });
+              }
+              const trimmed = item.trim();
+              if (!seenPats.has(trimmed)) {
+                seenPats.add(trimmed);
+                cleanedPatterns.push(trimmed);
+              }
+            }
+            if (cleanedPatterns.length > MAX_GREP_BATCH_PATTERNS) {
+              throw new ToolCallValidationError(`grep patterns accepts at most ${MAX_GREP_BATCH_PATTERNS} unique patterns per call (got ${cleanedPatterns.length}).`, { received: params.patterns });
+            }
+            if (cleanedPatterns.length === 1) {
+              params = { ...params, pattern: cleanedPatterns[0] };
+              delete params.patterns;
+            } else {
+              const baseSubParams: Record<string, unknown> = { ...params };
+              delete baseSubParams.patterns;
+              delete baseSubParams.pattern;
+              if (baseSubParams.output === undefined) baseSubParams.output = "matches";
+              const subResults: Array<{ pattern: string; reply: any }> = new Array(cleanedPatterns.length);
+              const concurrency = Math.min(4, cleanedPatterns.length);
+              let nextIdx = 0;
+              await Promise.all(Array.from({ length: concurrency }, async () => {
+                while (true) {
+                  const idx = nextIdx++;
+                  if (idx >= cleanedPatterns.length) break;
+                  const pat = cleanedPatterns[idx]!;
+                  const subReply = await executeGrep(
+                    `${toolCallId}-p${idx}`,
+                    { ...baseSubParams, pattern: pat },
+                    signal,
+                    _onUpdate,
+                    ctx,
+                  );
+                  subResults[idx] = { pattern: pat, reply: subReply };
+                }
+              }));
+              const perPatternSummary: Array<{ pattern: string; totalMatches: number; complete: boolean; files: number; cursor?: string }> = [];
+              const combinedMatches: any[] = [];
+              const combinedGroupsByPath = new Map<string, { path: string; matchCount: number; matches: Array<{ line: number; text: string }> }>();
+              let allComplete = true;
+              let totalAllMatches = 0;
+              for (const entry of subResults) {
+                const sc = entry.reply?.structuredContent ?? {};
+                const subMatches = Array.isArray(sc.matches) ? sc.matches : [];
+                const subGroups = Array.isArray(sc.groups) ? sc.groups : [];
+                const subTotal = typeof sc.totalMatches === "number" ? sc.totalMatches : subMatches.length;
+                const subComplete = Boolean(sc.complete) && sc.status !== "error";
+                if (!subComplete) allComplete = false;
+                totalAllMatches += subTotal;
+                perPatternSummary.push({
+                  pattern: entry.pattern,
+                  totalMatches: subTotal,
+                  complete: subComplete,
+                  files: subGroups.length || new Set(subMatches.map((m: any) => m.path)).size,
+                  ...(typeof sc.cursor === "string" && sc.cursor ? { cursor: sc.cursor } : {}),
+                });
+                for (const m of subMatches) {
+                  if (combinedMatches.length < 400) combinedMatches.push(m);
+                  const mp = String(m.path ?? "");
+                  if (!mp) continue;
+                  let g = combinedGroupsByPath.get(mp);
+                  if (!g) { g = { path: mp, matchCount: 0, matches: [] }; combinedGroupsByPath.set(mp, g); }
+                  if (!g.matches.some(existing => existing.line === m.line && existing.text === m.text)) {
+                    g.matches.push({ line: Number(m.line ?? 0), text: String(m.text ?? "") });
+                    g.matchCount = g.matches.length;
+                  }
+                }
+              }
+              const countLine = `Pattern counts: ${perPatternSummary.map(p => `${JSON.stringify(p.pattern)}=${p.totalMatches}`).join(" · ")}`;
+              const headerLine = `# Batch Search (${cleanedPatterns.length} patterns) · [${allComplete ? "EXHAUSTIVE" : "SELECTED"}]`;
+              const perPatternMaxChars = Math.max(400, Math.floor((Math.min(maxTokens, 4_000) * 3.1) / cleanedPatterns.length));
+              const bodyParts: string[] = [headerLine, countLine];
+              for (let i = 0; i < subResults.length; i++) {
+                const { pattern: pat, reply } = subResults[i]!;
+                const summary = perPatternSummary[i]!;
+                const rawSubText = String(reply?.content?.[0]?.text ?? "").trim();
+                const strippedBody = rawSubText
+                  .split("\n")
+                  .filter(line => !line.startsWith("# Search:") && !line.startsWith("Filter:"))
+                  .join("\n")
+                  .trim();
+                if (summary.totalMatches === 0) {
+                  bodyParts.push(`## Pattern: ${JSON.stringify(pat)} (0 matches)`);
+                } else {
+                  const clipped = strippedBody.length > perPatternMaxChars
+                    ? `${strippedBody.slice(0, perPatternMaxChars).trimEnd()}\n… (clipped for batch budget; run grep({ pattern: ${JSON.stringify(pat)} }) for full hits)`
+                    : strippedBody;
+                  bodyParts.push(`## Pattern: ${JSON.stringify(pat)} (${summary.totalMatches} match${summary.totalMatches === 1 ? "" : "es"}, ${summary.files} file${summary.files === 1 ? "" : "s"})\n${clipped}`);
+                }
+              }
+              let combinedText = bodyParts.join("\n\n");
+              if (grepTokenCount(combinedText) > maxTokens) {
+                const compactParts: string[] = [headerLine, countLine];
+                for (let i = 0; i < subResults.length; i++) {
+                  const { pattern: pat, reply } = subResults[i]!;
+                  const summary = perPatternSummary[i]!;
+                  const sc = reply?.structuredContent ?? {};
+                  const subMatches = Array.isArray(sc.matches) ? sc.matches : [];
+                  const topLines = subMatches.slice(0, 6).map((m: any) => `  - ${m.path}:${m.line}: ${String(m.text ?? "").trim().slice(0, 110)}`);
+                  compactParts.push(
+                    topLines.length > 0
+                      ? `## Pattern: ${JSON.stringify(pat)} (${summary.totalMatches} matches, ${summary.files} files)\n${topLines.join("\n")}`
+                      : `## Pattern: ${JSON.stringify(pat)} (0 matches)`,
+                  );
+                }
+                combinedText = compactParts.join("\n\n");
+                allComplete = false;
+              }
+              const batchStructured = {
+                ok: true,
+                status: allComplete ? ("success" as const) : ("warning" as const),
+                mode: "matches" as const,
+                complete: allComplete,
+                text: combinedText,
+                matches: combinedMatches,
+                totalMatches: totalAllMatches,
+                groups: [...combinedGroupsByPath.values()],
+                patterns: perPatternSummary,
+              };
+              const batchReply = {
+                content: [{ type: "text" as const, text: combinedText }],
+                details: {
+                  status: batchStructured.status,
+                  envelope: harnessEnvelope({
+                    status: batchStructured.status,
+                    summary: `Batch grep across ${cleanedPatterns.length} patterns (${totalAllMatches} total matches).`,
+                    next_actions: [],
+                    artifacts: [],
+                  }),
+                },
+                structuredContent: batchStructured,
+              };
+              recordLastStructuredResult("grep", rawParams, batchReply.structuredContent, params);
+              return batchReply;
+            }
+          }
           if (continuation) {
             const rawCursorStr = typeof params.cursor === "string" ? params.cursor.trim() : "";
             if (isBucketCursor(rawCursorStr)) {
@@ -1389,6 +1550,7 @@ export function registerGrepTool(
                 maxTokens: Math.max(800, maxTokens - 350),
                 countTokens: count,
                 signal,
+                expandTests: requestedExpandTests,
               })
               : undefined;
             if (bucketed) {
@@ -1424,6 +1586,32 @@ export function registerGrepTool(
           if (route === "matches" && returned === 0) {
             // A correct zero needs no source-handoff jargon — pure subtraction.
             baseText = baseText.split("\n").filter(line => !line.startsWith("Source handoff:")).join("\n");
+          }
+          if (
+            route === "matches"
+            && !continuation
+            && returned > 0
+            && (!isMatchesComplete || Boolean(appliedBucketCursor))
+            && splitTopLevelRegexBranches(authoredPattern).length >= 2
+          ) {
+            const liveBranchCounts = computeBranchHitCounts(
+              authoredPattern,
+              output.structured.data,
+              output.text,
+              params.case === "insensitive",
+            );
+            if (liveBranchCounts) {
+              (output.structured.data as Record<string, unknown>).branchCounts = liveBranchCounts;
+              const parts = Object.entries(liveBranchCounts).map(([b, c]) => `${JSON.stringify(b)}: ${c.toLocaleString("en-US")}`);
+              const branchLine = `Branch hit counts (sampled): ${parts.join(" · ")}`;
+              const lines = baseText.split("\n");
+              if (lines[0]?.startsWith("# Search:")) {
+                lines.splice(1, 0, branchLine);
+                baseText = lines.join("\n");
+              } else {
+                baseText = `${branchLine}\n${baseText}`;
+              }
+            }
           }
           if (liveAstFallbackNotice) {
             const withNotice = `${liveAstFallbackNotice}\n${baseText}`;
@@ -2264,7 +2452,45 @@ export function registerGrepTool(
           // All model-facing additions, including input repairs, precede the exact count.
           const normalized = withToolCallNormalizations({ content: [{ type: "text", text }], details: {} as Record<string, unknown> }, normalizations, true);
           const baselineText = normalized.content[0]!.text;
-          const baseline = nativeToolResult(baselineText, output.structured, envelope, normalized.details);
+          const safeStructuredForBaseline = compactNativeStructuredForResult(output.structured);
+          let baseline = nativeToolResult(baselineText, safeStructuredForBaseline, envelope, normalized.details);
+          if (route === "matches" && baseline.details.envelope.status === "error") {
+            const summaryFallback = buildOversizedMatchesSummaryFallback({
+              pattern: authoredPattern,
+              rawText: output.text,
+              nativeData: output.structured.data,
+              sourceRoot,
+              maxTokens,
+              countTokens: count,
+              caseInsensitive: params.case === "insensitive",
+              cursor: appliedBucketCursor ?? (typeof output.structured.data?.cursor === "string" ? output.structured.data.cursor : undefined),
+            });
+            if (summaryFallback) {
+              const fbStructured = compactNativeStructuredForResult({
+                ...output.structured,
+                data: {
+                  ...output.structured.data,
+                  groups: summaryFallback.groups,
+                  matches: summaryFallback.matches,
+                  branchCounts: summaryFallback.branchCounts,
+                  ...(summaryFallback.cursor ? { cursor: summaryFallback.cursor } : {}),
+                },
+                completeness: { ...output.structured.completeness, complete: false, reason: "budget" },
+              });
+              baseline = nativeToolResult(
+                summaryFallback.text,
+                fbStructured,
+                harnessEnvelope({
+                  status: "warning",
+                  summary: `Exact search exceeded output safety ceiling; returning bounded [SELECTED] per-file${summaryFallback.branchCounts ? " & per-branch" : ""} summary.`,
+                  next_actions: ["Narrow by branch, paths, or glob."],
+                  artifacts: [],
+                  diagnostics: [...(output.structured.diagnostics ?? []), "matches_safety_ceiling_summary"],
+                }),
+                normalized.details,
+              );
+            }
+          }
           let result = baseline;
           const keyContext: string[] = [];
           if (route === "matches" && baseline.details.envelope.status !== "error") {
@@ -2282,8 +2508,8 @@ export function registerGrepTool(
             }
             if (keyContext.length) {
               result = nativeToolResult(`${baselineText}\n\nSyntactic key context (matched rows only; aliases not expanded)\n${keyContext.join("\n")}`,
-                output.structured, envelope, normalized.details);
-              if (result.details.envelope.status === "error") result = nativeToolResult(`${baselineText}\n\nStructured key context withheld by the output byte guard; exact matches retained.`, output.structured, envelope, normalized.details);
+                safeStructuredForBaseline, envelope, normalized.details);
+              if (result.details.envelope.status === "error") result = nativeToolResult(`${baselineText}\n\nStructured key context withheld by the output byte guard; exact matches retained.`, safeStructuredForBaseline, envelope, normalized.details);
             }
           }
           let commitAttachment: (() => void) | undefined;
@@ -2298,9 +2524,9 @@ export function registerGrepTool(
             let delivered = false;
             let withoutReceipt: ReturnType<typeof nativeToolResult> | undefined;
             for (const variant of attachment.fallbacks ? [attachment, ...attachment.fallbacks] : [attachment]) {
-              const variantStructured = variant.kind && nativeFocus ? { ...output.structured, data: { ...output.structured.data,
+              const variantStructured = variant.kind && nativeFocus ? { ...safeStructuredForBaseline, data: { ...safeStructuredForBaseline.data,
                 focus: { ...nativeFocus, evidenceStatus: { ...nativeFocus.evidenceStatus,
-                  documentation: variant.kind === "association" ? "source-verified authored association; prose unverified" : "source-verified document lead; code association unverified" } } } } : output.structured;
+                  documentation: variant.kind === "association" ? "source-verified authored association; prose unverified" : "source-verified document lead; code association unverified" } } } } : safeStructuredForBaseline;
               const variantBaseline = variant.kind ? baselineText.split("\n").filter(line => !line.startsWith("Requested documentation evidence unavailable:")).join("\n") : baselineText;
               const variantText = `${variantBaseline}\n\n${variant.text}`;
               const raw = nativeToolResult(variantText, variantStructured, envelope, normalized.details);
@@ -2333,7 +2559,7 @@ export function registerGrepTool(
               if (!variant.evidence.length) { result = raw; delivered = true; break; }
             }
             if (!delivered) {
-              const limited = nativeToolResult(`${baselineText}\n\nDocumentation attachment withheld by the final output allowance; no documentation rows credited.`, output.structured, envelope, normalized.details);
+              const limited = nativeToolResult(`${baselineText}\n\nDocumentation attachment withheld by the final output allowance; no documentation rows credited.`, safeStructuredForBaseline, envelope, normalized.details);
               result = withoutReceipt ?? (limited.details.envelope.status === "error" ? baseline : limited);
             }
           }
@@ -2383,7 +2609,7 @@ export function registerGrepTool(
           const withoutOptionalContext = attach || keyContext.length ? nativeToolResult(`${baselineText}\n\n${attach
             ? "Documentation attachment not delivered within this reply's allowance. Use docs_search with the original question; the code cursor does not page this attachment."
             : "Structured key context withheld within this reply's allowance; exact matches retained."}`,
-            output.structured, { ...envelope, status: "warning" }, normalized.details) : undefined;
+            safeStructuredForBaseline, { ...envelope, status: "warning" }, normalized.details) : undefined;
           return { result, count, requiredTokens, withoutOptionalContext, commitBaseline, commit: async () => {
             await commitBaseline();
             try { commitAttachment?.(); } catch { /* Optional authority never enlarges the checked reply. */ }
@@ -2543,7 +2769,7 @@ export function registerGrepTool(
               };
               const condensedResult = nativeToolResult(
                 condensed.text,
-                condensedStructured,
+                compactNativeStructuredForResult(condensedStructured),
                 harnessEnvelope({
                   status: "warning",
                   summary: `Exact search condensed to fit ${maxTokens.toLocaleString("en-US")}-token ceiling (${condensed.shownFiles}/${condensed.totalFiles} files shown; continuation cursor attached).`,
@@ -2554,6 +2780,45 @@ export function registerGrepTool(
                 meta.normalizedDetails,
               );
               return { result: condensedResult, boundedWithheld: false };
+            }
+          }
+          if (matches) {
+            const summaryFallback = buildOversizedMatchesSummaryFallback({
+              pattern: authoredPattern,
+              rawText: candidate.text,
+              nativeData: candidate.structured.data,
+              sourceRoot: candidate.sourceRoot ?? root,
+              maxTokens,
+              countTokens: grepTokenCount,
+              caseInsensitive: params.case === "insensitive",
+              cursor: appliedBucketCursor ?? (typeof candidate.structured.data?.cursor === "string" ? candidate.structured.data.cursor : undefined),
+            });
+            if (summaryFallback) {
+              const fbStructured = compactNativeStructuredForResult({
+                ...candidate.structured,
+                data: {
+                  ...candidate.structured.data,
+                  groups: summaryFallback.groups,
+                  matches: summaryFallback.matches,
+                  branchCounts: summaryFallback.branchCounts,
+                  ...(summaryFallback.cursor ? { cursor: summaryFallback.cursor } : {}),
+                },
+                completeness: { ...candidate.structured.completeness, complete: false, reason: "budget" },
+              });
+              return {
+                boundedWithheld: false,
+                result: nativeToolResult(
+                  summaryFallback.text,
+                  fbStructured,
+                  harnessEnvelope({
+                    status: "warning",
+                    summary: `Exact search exceeded output ceiling; returning bounded [SELECTED] per-file${summaryFallback.branchCounts ? " & per-branch" : ""} summary.`,
+                    next_actions: ["Narrow by branch, paths, or glob."],
+                    artifacts: [],
+                    diagnostics: [...(candidate.structured.diagnostics ?? []), "matches_safety_ceiling_summary"],
+                  }),
+                ),
+              };
             }
           }
           const fitting = origin ? "Retained rendering reached its bounded fitting limit."
@@ -2646,6 +2911,14 @@ export function registerGrepTool(
               cursor,
             });
           if (
+            mode === "matches"
+            && structuredContent
+            && effectiveNativeData?.branchCounts
+            && typeof effectiveNativeData.branchCounts === "object"
+          ) {
+            (structuredContent as any).branchCounts = effectiveNativeData.branchCounts;
+          }
+          if (
             softMaxMatches !== undefined
             && mode === "matches"
             && structuredContent
@@ -2689,6 +2962,17 @@ export function registerGrepTool(
         return finalReply;
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
+        if (
+          route === "matches"
+          && !continuation
+          && /response_too_large/i.test(reason)
+          && splitTopLevelRegexBranches(authoredPattern).length >= 2
+        ) {
+          const branches = splitTopLevelRegexBranches(authoredPattern).slice(0, MAX_GREP_BATCH_PATTERNS);
+          const subParams: Record<string, unknown> = { ...params, patterns: branches };
+          delete subParams.pattern;
+          return executeGrep(`${toolCallId}-branches`, subParams, signal, _onUpdate, ctx);
+        }
         const capGuidance = /response_too_large/i.test(reason)
           ? route === "matches"
             ? "\nAudit incomplete: no exact result page was delivered. Retry the cursor with contextLines:0, or restart the same audit in smaller path batches. A ranked overview cannot replace exhaustive matches."
@@ -5082,7 +5366,298 @@ async function readLinePreview(absPath: string, lineNumber: number, fallback: st
 }
 
 // Internal export for focused unit tests (path resolution contract). Not a public API.
-export const __grepInternals = { resolveGrepPaths, renderRankedGrepEvidence, renderRankedCertifiedSource, clarifyMatchesCoverage, rankedChargeableText };
+export const __grepInternals = {
+  resolveGrepPaths,
+  renderRankedGrepEvidence,
+  renderRankedCertifiedSource,
+  clarifyMatchesCoverage,
+  rankedChargeableText,
+  splitTopLevelRegexBranches,
+  compactNativeStructuredForResult,
+  buildOversizedMatchesSummaryFallback,
+};
+
+function compactNativeStructuredForResult(structured: NativeOutput["structured"]): NativeOutput["structured"] {
+  const softLimit = Math.floor(MAX_MODEL_DETAILS_BYTES * 0.7);
+  try {
+    if (Buffer.byteLength(JSON.stringify(structured), "utf8") <= softLimit) return structured;
+  } catch {
+    return structured;
+  }
+  const rawData = (structured.data ?? {}) as Record<string, unknown>;
+  const compactData: Record<string, unknown> = { ...rawData };
+  delete compactData.sourceRows;
+  if (Array.isArray(compactData.matches) && compactData.matches.length > 60) {
+    compactData.matches = compactData.matches.slice(0, 60);
+  }
+  if (Array.isArray(compactData.groups)) {
+    compactData.groups = compactData.groups.slice(0, 160).map((g: any) => ({
+      path: String(g?.path ?? ""),
+      matchCount: Number(g?.matchCount ?? (Array.isArray(g?.matches) ? g.matches.length : 0)),
+      matches: Array.isArray(g?.matches) ? g.matches.slice(0, 2) : [],
+    }));
+  }
+  const firstPass: NativeOutput["structured"] = {
+    ...structured,
+    data: compactData,
+    diagnostics: [...(structured.diagnostics ?? []).slice(0, 16)],
+  };
+  try {
+    if (Buffer.byteLength(JSON.stringify(firstPass), "utf8") <= softLimit) return firstPass;
+  } catch {}
+  const ultraCompact: Record<string, unknown> = {
+    ...(typeof rawData.query === "string" ? { query: rawData.query } : {}),
+    ...(typeof rawData.cursor === "string" ? { cursor: rawData.cursor } : {}),
+    ...(rawData.coverage ? { coverage: rawData.coverage } : {}),
+    ...(rawData.branchCounts ? { branchCounts: rawData.branchCounts } : {}),
+    groups: Array.isArray(rawData.groups)
+      ? rawData.groups.slice(0, 80).map((g: any) => ({
+          path: String(g?.path ?? ""),
+          matchCount: Number(g?.matchCount ?? (Array.isArray(g?.matches) ? g.matches.length : 0)),
+          matches: [],
+        }))
+      : [],
+  };
+  return {
+    ...structured,
+    data: ultraCompact,
+    diagnostics: [...(structured.diagnostics ?? []).slice(0, 8)],
+  };
+}
+
+function splitTopLevelRegexBranches(pattern: string): string[] {
+  let src = pattern.trim();
+  if (!src || !src.includes("|")) return [];
+  // Unwrap a single outer (...) or (?:...) wrapper if it spans the entire pattern
+  while (src.startsWith("(") && src.endsWith(")")) {
+    let depth = 0;
+    let inClass = false;
+    let escaped = false;
+    let wrapsAll = true;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i]!;
+      if (escaped) { escaped = false; continue; }
+      if (ch === "\\") { escaped = true; continue; }
+      if (inClass) { if (ch === "]") inClass = false; continue; }
+      if (ch === "[") { inClass = true; continue; }
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0 && i < src.length - 1) { wrapsAll = false; break; }
+      }
+    }
+    if (!wrapsAll) break;
+    const inner = src.slice(1, -1);
+    src = inner.startsWith("?:") ? inner.slice(2) : inner;
+  }
+  const branches: string[] = [];
+  let cur = "";
+  let depth = 0;
+  let inClass = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (escaped) { cur += ch; escaped = false; continue; }
+    if (ch === "\\") { cur += ch; escaped = true; continue; }
+    if (inClass) { cur += ch; if (ch === "]") inClass = false; continue; }
+    if (ch === "[") { inClass = true; cur += ch; continue; }
+    if (ch === "(") { depth++; cur += ch; continue; }
+    if (ch === ")") { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (ch === "|" && depth === 0) {
+      const trimmed = cur.trim();
+      if (trimmed) branches.push(trimmed);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  const tail = cur.trim();
+  if (tail) branches.push(tail);
+  return branches.length >= 2 ? branches : [];
+}
+
+function computeBranchHitCounts(
+  pattern: string,
+  nativeData: Record<string, unknown>,
+  rawText: string,
+  caseInsensitive?: boolean,
+): Record<string, number> | undefined {
+  const branches = splitTopLevelRegexBranches(pattern);
+  if (branches.length < 2) return undefined;
+  const rows: Array<{ text: string }> = [];
+  for (const g of nativeRecords(nativeData?.groups)) {
+    for (const m of nativeRecords(g.matches)) rows.push({ text: String(m.text ?? "") });
+  }
+  if (rows.length === 0) {
+    for (const m of nativeRecords(nativeData?.matches)) rows.push({ text: String(m.text ?? "") });
+  }
+  if (rows.length === 0 && rawText) {
+    for (const m of extractGrepMatches(rawText)) rows.push({ text: m.text });
+  }
+  if (rows.length === 0) return undefined;
+  const counts = new Map<string, number>(branches.map(b => [b, 0]));
+  const flags = caseInsensitive ? "i" : "";
+  const matchers = branches.map(b => {
+    try {
+      const re = new RegExp(b, flags);
+      return { branch: b, test: (line: string) => re.test(line) };
+    } catch {
+      const needle = caseInsensitive ? b.toLowerCase() : b;
+      return { branch: b, test: (line: string) => (caseInsensitive ? line.toLowerCase() : line).includes(needle) };
+    }
+  });
+  for (const row of rows) {
+    for (const m of matchers) {
+      if (m.test(row.text)) counts.set(m.branch, (counts.get(m.branch) ?? 0) + 1);
+    }
+  }
+  return Object.fromEntries(
+    [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
+  );
+}
+
+function buildOversizedMatchesSummaryFallback(input: {
+  pattern: string;
+  rawText: string;
+  nativeData: Record<string, unknown>;
+  sourceRoot: string;
+  maxTokens: number;
+  countTokens: (text: string) => number;
+  caseInsensitive?: boolean;
+  cursor?: string;
+}): {
+  text: string;
+  groups: Array<{ path: string; matchCount: number; matches: Array<{ line: number; text: string }> }>;
+  matches: Array<{ path: string; line: number; text: string }>;
+  branchCounts?: Record<string, number>;
+  cursor?: string;
+} | undefined {
+  const byFile = new Map<string, { path: string; count: number; samples: Array<{ line: number; text: string }> }>();
+  const allRows: Array<{ path: string; line: number; text: string }> = [];
+  const seenRow = new Set<string>();
+  const normPath = (raw: string): string => {
+    if (!raw) return "";
+    if (isAbsolute(raw)) {
+      const rel = relative(input.sourceRoot, raw).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..")) return rel;
+    }
+    return raw.replace(/\\/g, "/");
+  };
+  const addRow = (rawPath: string, line: number, text: string) => {
+    const p = normPath(rawPath);
+    if (!p) return;
+    const key = `${p}:${line}:${text.slice(0, 60)}`;
+    if (seenRow.has(key)) return;
+    seenRow.add(key);
+    let entry = byFile.get(p);
+    if (!entry) { entry = { path: p, count: 0, samples: [] }; byFile.set(p, entry); }
+    entry.count++;
+    const row = { path: p, line, text };
+    if (entry.samples.length < 4) entry.samples.push({ line, text });
+    allRows.push(row);
+  };
+
+  for (const g of nativeRecords(input.nativeData?.groups)) {
+    const p = normPath(String(g.path ?? ""));
+    if (!p) continue;
+    const gMatches = nativeRecords(g.matches);
+    let entry = byFile.get(p);
+    if (!entry) { entry = { path: p, count: 0, samples: [] }; byFile.set(p, entry); }
+    for (const m of gMatches) {
+      addRow(p, Number(m.line ?? 0), String(m.text ?? ""));
+    }
+    const reportedCount = Number(g.matchCount ?? gMatches.length);
+    if (Number.isFinite(reportedCount) && reportedCount > entry.count) {
+      entry.count = reportedCount;
+    }
+  }
+  for (const m of nativeRecords(input.nativeData?.matches)) {
+    addRow(String(m.path ?? ""), Number(m.line ?? 0), String(m.text ?? ""));
+  }
+  if (byFile.size === 0 && input.rawText) {
+    for (const m of extractGrepMatches(input.rawText)) {
+      addRow(m.path, m.line, m.text);
+    }
+  }
+  if (byFile.size === 0 && allRows.length === 0) return undefined;
+
+  const branches = splitTopLevelRegexBranches(input.pattern);
+  let branchCounts: Record<string, number> | undefined;
+  if (branches.length >= 2 && allRows.length > 0) {
+    const counts = new Map<string, number>(branches.map(b => [b, 0]));
+    const flags = input.caseInsensitive ? "i" : "";
+    const matchers = branches.map(b => {
+      try {
+        const re = new RegExp(b, flags);
+        return { branch: b, test: (line: string) => re.test(line) };
+      } catch {
+        const needle = input.caseInsensitive ? b.toLowerCase() : b;
+        return { branch: b, test: (line: string) => (input.caseInsensitive ? line.toLowerCase() : line).includes(needle) };
+      }
+    });
+    for (const row of allRows) {
+      for (const m of matchers) {
+        if (m.test(row.text)) counts.set(m.branch, (counts.get(m.branch) ?? 0) + 1);
+      }
+    }
+    branchCounts = Object.fromEntries(
+      [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
+    );
+  }
+
+  const sortedFiles = [...byFile.values()].sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
+  const totalHits = sortedFiles.reduce((sum, f) => sum + f.count, 0);
+  const lines: string[] = [
+    `# Search: ${JSON.stringify(input.pattern)} · [SELECTED] · Resolved: regex (summary fallback — raw results exceeded output ceiling)`,
+    `Summary: ${totalHits.toLocaleString("en-US")} hits across ${sortedFiles.length} file(s)`,
+  ];
+  if (branchCounts) {
+    const parts = Object.entries(branchCounts).map(([b, c]) => `${JSON.stringify(b)}: ${c.toLocaleString("en-US")}`);
+    lines.push(`Branch hit counts: ${parts.join(" · ")}`);
+  }
+  lines.push("", `## Per-File Hit Counts (top ${Math.min(25, sortedFiles.length)} of ${sortedFiles.length} files)`);
+  for (const f of sortedFiles.slice(0, 25)) {
+    lines.push(`- ${f.path} (${f.count} hit${f.count === 1 ? "" : "s"})`);
+  }
+  if (sortedFiles.length > 25) {
+    lines.push(`… +${sortedFiles.length - 25} more file(s)`);
+  }
+
+  // Pick sample matches prioritizing concise/surgical files plus top files within token budget
+  const sampleMatches: Array<{ path: string; line: number; text: string }> = [];
+  const sampleLines: string[] = ["", "## Sample Matches"];
+  const samplePool = [
+    ...sortedFiles.slice(0, 8),
+    ...sortedFiles.slice(-4).filter(f => !sortedFiles.slice(0, 8).includes(f)),
+  ];
+  const targetTokens = Math.max(400, Math.min(input.maxTokens - 200, 3_200));
+  for (const f of samplePool) {
+    for (const s of f.samples.slice(0, 2)) {
+      const snippet = s.text.trim().replace(/\s+/g, " ").slice(0, 140);
+      const candidateLine = `- ${f.path}:${s.line}: ${snippet}`;
+      const trial = [...lines, ...sampleLines, candidateLine].join("\n");
+      if (input.countTokens(trial) > targetTokens || Buffer.byteLength(trial, "utf8") > MAX_MODEL_TEXT_BYTES - 4_096) break;
+      sampleLines.push(candidateLine);
+      sampleMatches.push({ path: f.path, line: s.line, text: s.text });
+    }
+  }
+  if (sampleMatches.length > 0) lines.push(...sampleLines);
+  if (input.cursor) lines.push("", `More: cursor ${input.cursor}`);
+  lines.push("", `Narrow: re-run grep on a narrower branch, paths, or glob (or use patterns: [...] for separate branch results).`);
+
+  const finalText = lines.join("\n");
+  return {
+    text: finalText,
+    groups: sortedFiles.slice(0, 50).map(f => ({
+      path: f.path,
+      matchCount: f.count,
+      matches: f.samples.slice(0, 2),
+    })),
+    matches: sampleMatches,
+    ...(branchCounts ? { branchCounts } : {}),
+    ...(input.cursor ? { cursor: input.cursor } : {}),
+  };
+}
 
 function truncateRankedTextToBudget(text: string, count: (value: string) => number, maxTokens: number): string | undefined {
   const lines = text.split("\n");

@@ -57,6 +57,10 @@ export class SnapshotStore {
   // post-resume `grep`/`refs` snapshots can still re-earn earlier full-file
   // write/read authority once per session/branch epoch.
   #reearned = new WeakSet<Snapshot>();
+  // Tracks canonical paths created or edited by the current session so unique
+  // `REPLACE MATCH:` edits with a matching `[path#HASH]` never pay a bureaucratic
+  // unseen-line re-read tax on self-authored files.
+  #sessionAuthored = new Map<string, Set<string>>();
 
   constructor(options: { maxVersionsPerPath?: number; maxPaths?: number; maxBytes?: number } = {}) {
     this.#maxVersionsPerPath = options.maxVersionsPerPath ?? 8;
@@ -256,6 +260,9 @@ export class SnapshotStore {
     for (const key of this.#clipped.keys()) {
       if (key.startsWith(`${canonicalPath}\0`)) this.#clipped.delete(key);
     }
+    for (const set of this.#sessionAuthored.values()) {
+      set.delete(canonicalPath);
+    }
   }
 
   relocate(oldCanonicalPath: string, newCanonicalPath: string, digest: string): boolean {
@@ -263,11 +270,37 @@ export class SnapshotStore {
     const matches = source.filter(snapshot => snapshot.digest === digest);
     if (matches.length !== 1 || (this.#versions.get(newCanonicalPath)?.length ?? 0) > 0) return false;
     const snapshot = matches[0]!;
+    const authoredSessions: string[] = [];
+    for (const [sess, set] of this.#sessionAuthored.entries()) {
+      if (set.has(oldCanonicalPath)) authoredSessions.push(sess);
+    }
     this.invalidate(oldCanonicalPath);
     snapshot.canonicalPath = newCanonicalPath;
     this.#versions.set(newCanonicalPath, [snapshot]);
     this.#rememberAuthority(snapshot);
+    for (const sess of authoredSessions) {
+      this.markSessionAuthored(newCanonicalPath, sess === "__default__" ? undefined : sess);
+    }
     return true;
+  }
+
+  markSessionAuthored(canonicalPath: string, sessionId?: string): void {
+    const key = sessionId && sessionId.trim() ? sessionId.trim() : "__default__";
+    let set = this.#sessionAuthored.get(key);
+    if (!set) {
+      if (this.#sessionAuthored.size >= 64) {
+        const oldest = this.#sessionAuthored.keys().next().value;
+        if (oldest) this.#sessionAuthored.delete(oldest);
+      }
+      set = new Set<string>();
+      this.#sessionAuthored.set(key, set);
+    }
+    set.add(canonicalPath);
+  }
+
+  isSessionAuthored(canonicalPath: string, sessionId?: string): boolean {
+    const key = sessionId && sessionId.trim() ? sessionId.trim() : "__default__";
+    return this.#sessionAuthored.get(key)?.has(canonicalPath) === true;
   }
 
   totalBytes(): number {
@@ -289,6 +322,7 @@ export class SnapshotStore {
     this.#authority.clear();
     this.#authorityBytes = 0;
     this.#clipped.clear();
+    this.#sessionAuthored.clear();
   }
 
   /** Grants replayed session-branch rows to a snapshot not yet merged in this epoch; true when merged. */
@@ -323,6 +357,7 @@ export class SnapshotStore {
     this.#authorityBytes = 0;
     this.#clipped.clear();
     this.#reearned = new WeakSet<Snapshot>();
+    this.#sessionAuthored.clear();
   }
 
   #evictToByteLimit(): void {

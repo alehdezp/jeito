@@ -316,7 +316,7 @@ export function sliceUtf16Safe(str: string, start?: number, end?: number): strin
   return str.slice(s, e);
 }
 
-async function runEditVerifyCommand(command: string, cwd: string, signal?: AbortSignal): Promise<EditVerifyResult> {
+export async function runEditVerifyCommand(command: string, cwd: string, signal?: AbortSignal): Promise<EditVerifyResult> {
   return new Promise((resolvePromise) => {
     let settled = false;
     let timedOut = false;

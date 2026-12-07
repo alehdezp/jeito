@@ -222,22 +222,22 @@ const READ_KNOWN = new Set([
   "grep", "context",
 ]);
 const GREP_KNOWN = new Set([
-  "pattern", "query", "target", "paths", "cwd", "syntax", "output", "case",
-  "glob", "visibility", "contextLines", "focus", "cursor", "expand", "expect",
+  "pattern", "patterns", "ast", "query", "target", "paths", "cwd", "syntax", "output", "case",
+  "glob", "visibility", "contextLines", "focus", "cursor", "expand", "expandTests", "expect",
   "maxEntries",
 ]);
 const REFS_KNOWN = new Set([
-  "target", "queries", "include", "bridgeTo", "to", "runtimeOnly", "cycles", "cwd", "view", "limit", "expect",
+  "target", "queries", "include", "bridgeTo", "to", "runtimeOnly", "includeTests", "includeExternalRepos", "cycles", "cwd", "view", "limit", "expect",
 ]);
 const FIND_KNOWN = new Set(["pattern", "patterns", "scope", "cwd", "type", "visibility", "sort", "budget", "maxEntries"]);
 const LS_KNOWN = new Set(["path", "cwd", "view", "depth", "glob", "visibility", "sort", "budget", "maxEntries"]);
 const DIFF_KNOWN = new Set(["root", "cwd", "source", "scope", "a", "b", "view", "search", "expand", "budget", "includeUntracked", "maxEntries"]);
 const EDIT_KNOWN = new Set(["input", "verify", "cwd", "shadow", "commitShadow"]);
-const WRITE_KNOWN = new Set(["path", "content", "overwrite", "cwd", "fromFrame"]);
+const WRITE_KNOWN = new Set(["path", "content", "overwrite", "files", "verify", "lsp", "cwd", "fromFrame"]);
 const BASH_KNOWN = new Set(["command", "id", "action", "background", "wait", "mode", "raw", "cwd", "stdin"]);
 const JOBS_KNOWN = new Set(["id", "ids", "mode", "wait", "untilMatch", "filter", "lines", "delta", "signal"]);
 const CODEMODE_KNOWN = new Set(["code", "background", "interpreter", "data", "id", "action", "cwd", "resume", "timeoutMs"]);
-const LSP_VALIDATE_KNOWN = new Set(["paths", "root", "cwd", "limit", "includeWarnings"]);
+const LSP_VALIDATE_KNOWN = new Set(["paths", "root", "cwd", "limit", "includeWarnings", "changedOnly"]);
 const WEB_FETCH_KNOWN = new Set(["urls", "mode", "objective", "query_terms", "focus", "wait"]);
 const WEB_SEARCH_KNOWN = new Set([
   "query", "queries", "lane", "freshness", "country", "count",

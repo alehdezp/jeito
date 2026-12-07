@@ -1299,21 +1299,32 @@ function analyzeDocsCorpusAndClosure(params: {
   const MAX_CLOSURE_HOPS = 5;
   const MAX_CLOSURE_DOCS = 12;
   let closureCapped = false;
+  const isNormativeClosureEdge = (edgeKind: string) =>
+    edgeKind === "superseded_by" || edgeKind === "supersedes" || edgeKind === "amends" || edgeKind === "amended_by";
 
   while (queue.length > 0) {
     const cur = queue.shift()!;
     if (cur.depth >= MAX_CLOSURE_HOPS) {
-      if ((adj.get(cur.rel) ?? []).some(e => !visited.has(e.targetRel))) closureCapped = true;
+      if ((adj.get(cur.rel) ?? []).some(e => isNormativeClosureEdge(e.edgeKind) && !visited.has(e.targetRel))) {
+        closureCapped = true;
+      }
       continue;
     }
     const parentNode = nodes.get(cur.rel);
-    for (const edge of adj.get(cur.rel) ?? []) {
+    // Expand normative supersession/amendment edges BEFORE casual wikilinks so link fan-out
+    // never crowds out supersession chains or falsely sets closureComplete = false.
+    const orderedEdges = [...(adj.get(cur.rel) ?? [])].sort((a, b) =>
+      (isNormativeClosureEdge(b.edgeKind) ? 1 : 0) - (isNormativeClosureEdge(a.edgeKind) ? 1 : 0),
+    );
+    for (const edge of orderedEdges) {
       if (visited.has(edge.targetRel)) continue;
       if ((edge.edgeKind === "backlink" || edge.edgeKind === "link") && !nodeSupportsBacklinkExpansion(parentNode)) {
         continue;
       }
       if (closureItems.length >= MAX_CLOSURE_DOCS) {
-        closureCapped = true;
+        if (isNormativeClosureEdge(edge.edgeKind)) {
+          closureCapped = true;
+        }
         break;
       }
       visited.add(edge.targetRel);

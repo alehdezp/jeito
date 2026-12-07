@@ -8,9 +8,13 @@ import {
   type HookCandidate,
   type HookDecision,
 } from "./hook-arbiter.ts";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import type {
   AdHocParseSignal,
   BlindGuessLoopSignal,
+  ConfigAddedKeySignal,
+  CoordinatorCohesionSignal,
   HighRiskDomainSignal,
   ParkedDraftSignal,
   SignalSnapshot,
@@ -25,7 +29,10 @@ export type SmartRecommenderId =
   | "smart:resume-draft"
   | "smart:blind-guess-loop"
   | "smart:high-risk-tests"
-  | "smart:structured-query";
+  | "smart:structured-query"
+  | "coordinator-cohesion"
+  | "orphan-config-key"
+  | "tool-escape-redirect";
 
 export interface SmartRecommenderFired {
   id: SmartRecommenderId;
@@ -227,6 +234,223 @@ function buildStructuredParseCandidate(
   };
 }
 
+function buildCoordinatorCohesionCandidate(
+  snap: SignalSnapshot,
+): { candidate: HookCandidate; signals: SmartRecommenderFired["signals"] } | null {
+  const target: CoordinatorCohesionSignal | null = snap.coordinatorCohesionTarget;
+  if (!target) return null;
+  if (snap.lastToolName !== "edit" && snap.lastToolName !== "write") return null;
+  if (snap.lastToolIsError) return null;
+
+  const detail =
+    target.shapeDuplicateBlocks >= 3
+      ? `with ${target.shapeDuplicateBlocks} duplicated >=8L blocks`
+      : `+${Math.max(target.netAddedThisEdit, target.sessionNetLinesAdded)}L across ${target.editCount} edits in session`;
+  const text = [
+    `[coordinator-cohesion] Coordinator ${target.file} is now ${target.totalLines}L (${detail}).`,
+    `Extracting a cohesive sibling module/helper is in-scope maintenance, not scope creep — split before appending more branches.`,
+  ].join("\n");
+
+  return {
+    candidate: {
+      id: "coordinator-cohesion",
+      tier: 1,
+      phase: "tool_result",
+      confidence: 0.96,
+      priority: 36,
+      dedupeKey: "coordinator-cohesion",
+      targetHash: normalizePath(target.file),
+      text,
+      customType: SMART_RECOMMENDER_ENTRY_TYPE,
+    },
+    signals: {
+      behavior:
+        target.reason === "shape_duplicates"
+          ? `${target.shapeDuplicateBlocks} duplicated >=8L blocks reported by [shape]`
+          : `added ${target.netAddedThisEdit} net lines (${target.sessionNetLinesAdded}L total) across ${target.editCount} edits`,
+      context: `production coordinator ${target.file} (${target.totalLines}L > 600L)`,
+      absence: "not yet split into a cohesive sibling module/helper",
+      stakes: "multi-wave god-file creep and rising branch entanglement",
+    },
+  };
+}
+
+function buildToolEscapeRedirectCandidate(
+  snap: SignalSnapshot,
+): { candidate: HookCandidate; signals: SmartRecommenderFired["signals"] } | null {
+  if (snap.lastToolName !== "bash") return null;
+  if (snap.consecutiveBashSearchEscapeCount < 3) return null;
+
+  const count = snap.consecutiveBashSearchEscapeCount;
+  const text = `[tool-escape-redirect] ${count} consecutive bash grep/rg calls — use grep({ patterns, expandTests: true }) or refs("path::Symbol" | "dir/") for structured matches + pre-authorized #HASH windows.`;
+
+  return {
+    candidate: {
+      id: "tool-escape-redirect",
+      tier: 1,
+      phase: "tool_result",
+      confidence: 0.95,
+      priority: 32,
+      dedupeKey: "tool-escape-redirect",
+      targetHash: "session",
+      text,
+      customType: SMART_RECOMMENDER_ENTRY_TYPE,
+    },
+    signals: {
+      behavior: `${count} consecutive bash git grep / rg invocations`,
+      context: "non-test repository search in bash",
+      absence: "jeito grep() / refs() not used across streak",
+      stakes: "losing AST scoping, test expansion, and #HASH edit authority",
+    },
+  };
+}
+
+const ORPHAN_SCAN_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "target",
+  "dist",
+  "build",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  "vendor",
+  ".cache",
+  ".pi",
+  "coverage",
+  ".tox",
+  ".mypy_cache",
+  ".pytest_cache",
+]);
+const ORPHAN_PROD_SOURCE_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|kts|cs|php|sh|bash|zsh|c|cc|cpp|h|hpp|swift|ex|exs|scala|lua|sql|tf|hcl|nginx|conf)$/i;
+const ORPHAN_TEST_PATH_RE =
+  /(?:^|\/)(?:__tests__|tests?|specs?|fixtures?|mocks?)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.[a-z0-9]+$|^test_[^/]+\.py$/i;
+const ORPHAN_SCAN_MAX_FILES = 600;
+const ORPHAN_SCAN_MAX_FILE_BYTES = 256 * 1024;
+const ORPHAN_KEY_ACKNOWLEDGED_RE = /\b(?:unreferenced|unused|no\s+(?:production\s+)?reader|0\s+readers|not\s+yet\s+wired|open\s+doubts?)\b/i;
+
+export function findOrphanConfigKeysInWorkspace(
+  addedConfigKeys: readonly ConfigAddedKeySignal[],
+  cwd?: string,
+): Array<{ key: string; file: string }> {
+  if (!cwd || !addedConfigKeys.length) return [];
+  const root = resolve(cwd);
+  if (!existsSync(root)) return [];
+
+  const keyToFile = new Map<string, string>();
+  const modifiedConfigPaths = new Set<string>();
+  for (const entry of addedConfigKeys) {
+    const normFile = normalizePath(entry.file);
+    if (normFile) modifiedConfigPaths.add(normFile);
+    for (const key of entry.keys) {
+      if (!keyToFile.has(key)) keyToFile.set(key, entry.file);
+    }
+  }
+  const remaining = new Set(keyToFile.keys());
+  if (remaining.size === 0) return [];
+
+  const queue: string[] = [root];
+  let scannedSourceFiles = 0;
+
+  while (queue.length > 0 && scannedSourceFiles < ORPHAN_SCAN_MAX_FILES && remaining.size > 0) {
+    const dir = queue.shift()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (remaining.size === 0 || scannedSourceFiles >= ORPHAN_SCAN_MAX_FILES) break;
+      if (ent.isSymbolicLink()) continue;
+      const fullPath = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!ORPHAN_SCAN_SKIP_DIRS.has(ent.name)) {
+          queue.push(fullPath);
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const rel = normalizePath(relative(root, fullPath));
+      if (!rel || modifiedConfigPaths.has(rel)) continue;
+      if (ORPHAN_TEST_PATH_RE.test(rel)) continue;
+      if (!ORPHAN_PROD_SOURCE_EXT_RE.test(rel)) continue;
+
+      try {
+        const st = statSync(fullPath);
+        if (st.size > ORPHAN_SCAN_MAX_FILE_BYTES) continue;
+        scannedSourceFiles += 1;
+        const body = readFileSync(fullPath, "utf8");
+        for (const key of [...remaining]) {
+          if (body.includes(key) && new RegExp(`\\b${key}\\b`).test(body)) {
+            remaining.delete(key);
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  // Never false-alarm in config-only or empty repos with 0 scanned source files.
+  if (scannedSourceFiles === 0) return [];
+
+  return [...remaining]
+    .sort()
+    .map((key) => ({ key, file: keyToFile.get(key)! }));
+}
+
+function buildOrphanConfigKeyCandidate(
+  snap: SignalSnapshot,
+  assistantText: string,
+  cwd?: string,
+): { candidate: HookCandidate; signals: SmartRecommenderFired["signals"] } | null {
+  if (!snap.addedConfigKeys.length || !cwd) return null;
+  if (FORK_OR_QUESTION_CLOSEOUT_RE.test(assistantText)) return null;
+
+  const orphans = findOrphanConfigKeysInWorkspace(snap.addedConfigKeys, cwd);
+  if (orphans.length === 0) return null;
+
+  // If assistant explicitly disclosed every orphan key as unreferenced/open doubt, stay quiet.
+  if (
+    ORPHAN_KEY_ACKNOWLEDGED_RE.test(assistantText)
+    && orphans.every((o) => assistantText.includes(o.key))
+  ) {
+    return null;
+  }
+
+  const keyList = formatFileList(orphans.map((o) => `\`${o.key}\``), 3);
+  const fileList = formatFileList([...new Set(orphans.map((o) => o.file))], 2);
+  const text = [
+    `[orphan-config-key] Added config key(s) ${keyList} in ${fileList} with 0 readers in repo source files.`,
+    `Wire the production reader/enforcer or remove the unused key (or list it under Open Doubts) before closing.`,
+  ].join("\n");
+
+  const targetHash = orphans.map((o) => `${normalizePath(o.file)}:${o.key}`).join(",");
+  return {
+    candidate: {
+      id: "orphan-config-key",
+      tier: 2,
+      phase: "agent_before_settle",
+      confidence: 0.95,
+      priority: 45,
+      dedupeKey: "orphan-config-key",
+      targetHash,
+      text,
+      customType: SMART_RECOMMENDER_ENTRY_TYPE,
+    },
+    signals: {
+      behavior: "settling after adding new config/env key(s)",
+      context: `added ${orphans.map((o) => o.key).join(", ")} in ${fileList}`,
+      absence: "0 readers found in production source files",
+      stakes: "dead/unwired config key shipped under completion claim",
+    },
+  };
+}
 function buildHighRiskTestsCandidate(
   snap: SignalSnapshot,
   assistantText: string,
@@ -335,6 +559,7 @@ export interface SmartRecommenderEngine {
     arbiter: HookArbiter,
     opts?: {
       sessionId?: string;
+      cwd?: string;
       assistantMessage?: AssistantMessageLike;
       completionEval?: CompletionGateEvaluation;
       rawEvent?: Record<string, unknown> | null;
@@ -364,6 +589,8 @@ export function createSmartRecommenderEngine(): SmartRecommenderEngine {
       const built = [
         buildResumeDraftCandidate(snap),
         buildBlindGuessLoopCandidate(snap),
+        buildCoordinatorCohesionCandidate(snap),
+        buildToolEscapeRedirectCandidate(snap),
         buildStructuredParseCandidate(snap),
       ].filter((x): x is NonNullable<typeof x> => x !== null);
 
@@ -414,32 +641,41 @@ export function createSmartRecommenderEngine(): SmartRecommenderEngine {
       }
 
       const assistantText = extractAssistantPlainText(opts.assistantMessage);
-      const built = buildHighRiskTestsCandidate(snap, assistantText);
-      if (!built) {
+      const candidates = [
+        buildOrphanConfigKeyCandidate(snap, assistantText, opts.cwd),
+        buildHighRiskTestsCandidate(snap, assistantText),
+      ]
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .sort((a, b) => (b.candidate.priority ?? 0) - (a.candidate.priority ?? 0));
+      if (candidates.length === 0) {
         return { fired: null, decisions: [] };
       }
 
-      const decision = arbiter.claimSettleSlot(
-        built.candidate,
-        snap.immunity,
-        opts.sessionId,
-        opts.rawEvent,
-        opts.rawCtx,
-      );
-      if (!decision.accepted || !decision.renderedText) {
-        return { fired: null, decisions: [{ id: built.candidate.id, decision }] };
+      const decisions: Array<{ id: string; decision: HookDecision }> = [];
+      for (const built of candidates) {
+        const decision = arbiter.claimSettleSlot(
+          built.candidate,
+          snap.immunity,
+          opts.sessionId,
+          opts.rawEvent,
+          opts.rawCtx,
+        );
+        decisions.push({ id: built.candidate.id, decision });
+        if (decision.accepted && decision.renderedText) {
+          return {
+            fired: {
+              id: built.candidate.id as SmartRecommenderId,
+              phase: "agent_before_settle",
+              targetHash: built.candidate.targetHash,
+              text: decision.renderedText,
+              signals: built.signals,
+            },
+            decisions,
+          };
+        }
       }
 
-      return {
-        fired: {
-          id: built.candidate.id as SmartRecommenderId,
-          phase: "agent_before_settle",
-          targetHash: built.candidate.targetHash,
-          text: decision.renderedText,
-          signals: built.signals,
-        },
-        decisions: [{ id: built.candidate.id, decision }],
-      };
+      return { fired: null, decisions };
     },
 
     claimBlindGuessPayoffForInvert(snap, arbiter, opts = {}): string | null {

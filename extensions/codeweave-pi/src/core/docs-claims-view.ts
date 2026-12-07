@@ -58,8 +58,38 @@ const PRESCRIPTIVE_REJECT_RE = /\b(?:must\s+(?:not|reject|be\s+rejected|fail|ref
 const PRESCRIPTIVE_ALLOW_RE = /\b(?:coerce(?:d|s|ing)?|fallback|fall\s+back|allow(?:ed|s)?|accept(?:ed|s)?|permit(?:ted|s)?|auto[- ]?convert(?:ed|s)?|silently\s+(?:convert|coerce|map)|treat\s+as|enabled\s+by\s+default|use\s+by\s+default|must(?:\s+always)?|always|required|shall|mandatory)\b/i;
 const STRONG_COERCE_OR_ALLOW_RE = /\b(?:coerce(?:d|s|ing)?|fallback|fall\s+back|allow(?:ed|s)?|accept(?:ed|s)?|permit(?:ted|s)?|auto[- ]?convert(?:ed|s)?|silently\s+(?:convert|coerce|map)|treat\s+as)\b/i;
 const STRONG_REJECT_OR_FORBID_RE = /\b(?:must\s+(?:not|reject|be\s+rejected|refuse)|never(?:\s+(?:coerce|allow|fallback|accept|convert))?|forbidden|prohibited|disallow(?:ed|s)?|reject(?:ed|s)?|refuse(?:d|s)?)\b/i;
-const NUMERIC_RULE_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{1,40})\s*(?:=|:|is|are|cap(?:ped)?\s+at|limit(?:ed)?\s+to|default(?:s)?\s+to|set\s+to|max(?:imum)?|min(?:imum)?)\s*`?(\$?\d[\d_,]*(?:\.\d+)?(?:\s*(?:ms|s|sec|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|k|tokens?|bytes?|%|percent|usd|credits?|x))?)`?/gi;
+const NUMERIC_RULE_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{1,40})\s*(?:=|:|cap(?:ped)?\s+at|limit(?:ed)?\s+to|default(?:s)?\s+to|set\s+to|max(?:imum)?(?:\s+of)?|min(?:imum)?(?:\s+of)?)\s*`?(\$?\d[\d_,]*(?:\.\d+)?(?:\s*(?:ms|s|sec|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|k|tokens?|bytes?|%|percent|usd|credits?|x))?)`?/gi;
 const UNIT_NUMBER_RE = /(?:\$(\d[\d_,]*(?:\.\d+)?)\b|\b(\d[\d_,]*(?:\.\d+)?)\s*(%|(?:ms|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?|d|days?|kb|mb|gb|tokens?|bytes?|percent|usd|credits?|retries?|attempts?|hops?)\b))/gi;
+const NORMATIVE_NUMERIC_CUE_RE = /\b(?:must|shall|default|defaults|limit|cap|capped|ttl|timeout|budget|threshold|retry|retries|sla|quota|policy|window|retention|max|maximum|min|minimum|enforce)\b/i;
+const NON_CONFIG_NUMERIC_KEYS = new Set([
+  "line", "lines", "section", "page", "step", "phase", "tier", "wave", "version", "round",
+  "turn", "turns", "hits", "matches", "count", "total", "rows", "score", "rank", "bytes",
+  "tokens", "files", "items", "errors", "passed", "failed", "elapsed", "latency", "benchmark",
+  "sample", "example", "there", "this", "that", "which", "where", "what", "when", "here",
+  "only", "with", "from", "over", "under", "about", "around", "after", "before", "between",
+  "above", "below", "updated", "created", "date", "status", "schema", "level", "depth", "part",
+]);
+const GENERIC_CONFLICT_WORDS = new Set([
+  "must", "never", "always", "required", "work", "file", "files", "tool", "tools", "code",
+  "path", "paths", "test", "tests", "mode", "default", "check", "checks", "only", "when",
+  "that", "this", "with", "from", "into", "should", "will", "back", "value", "values",
+  "model", "agent", "output", "input", "result", "results", "text", "data", "system", "user",
+  "docs", "document", "section", "line", "lines", "run", "runs", "call", "calls", "time",
+  "repo", "project", "extension", "package", "error", "errors", "change", "changes",
+]);
+const BENCHMARK_GENERIC_UNITS = new Set(["%", "byte", "kb", "mb", "gb", "token"]);
+
+function docSubsystemKey(docPath: string): string | undefined {
+  const norm = docPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const m = /^(?:extensions|packages|apps|services)\/([^/]+)\//.exec(norm);
+  return m?.[1]?.toLowerCase();
+}
+
+function stripFrontmatterAndCodeFences(raw: string): string {
+  return raw
+    .replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+    .replace(/```[\s\S]*?```/g, " ");
+}
 
 function canonicalizeUnit(rawUnit: string): string {
   const u = rawUnit.toLowerCase();
@@ -131,6 +161,8 @@ function classifyClaimCategory(item: any, fullText: string, docHead = ""): DocsC
     || headMeta.nonCurrentRole !== undefined
     || /(?:^|\/)(?:archive|archived|assessments?|deprecated|historical|plans?|superseded|snapshots?)\//i.test(normalizedPath)
     || /(?:^|\/)docs\/assessments\//i.test(normalizedPath)
+    || /(?:^|\/)docs\/evolution\//i.test(normalizedPath)
+    || /(?:^|\/)(?:CHANGELOG|ROADMAP|WORK-PLAN)\.md$/i.test(normalizedPath)
     || SUPERSEDED_TEXT_RE.test(fullText.slice(0, 600))
   ) {
     return "superseded_historical";
@@ -191,7 +223,14 @@ function extractCodeAndQuotedTokens(text: string): Set<string> {
     const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
     if (!raw) continue;
     const stripped = raw.replace(/^['"`]+|['"`]+$/g, "").trim().toLowerCase();
-    if (stripped.length >= 2 && stripped.length <= 40 && !IGNORED_CODE_TOKENS.has(stripped) && /[a-z0-9]/i.test(stripped)) {
+    if (
+      stripped.length >= 2
+      && stripped.length <= 40
+      && !IGNORED_CODE_TOKENS.has(stripped)
+      && !GENERIC_CONFLICT_WORDS.has(stripped)
+      && !/[\\/]|\.(?:ts|tsx|js|jsx|mjs|cjs|rs|go|py|md|json|yaml|yml)$/i.test(stripped)
+      && /[a-z0-9]/i.test(stripped)
+    ) {
       tokens.add(stripped);
     }
     // Also extract nested inner quoted literals inside backticks like `` `'NO'` `` or `` `country: false` ``
@@ -221,6 +260,7 @@ function extractDirectiveSentences(fullText: string): DirectiveSentence[] {
       l.length >= 10
       && !l.startsWith("```")
       && !l.startsWith("---")
+      && !l.startsWith("|")
       && !/^(?:tags|title|description|status|created|updated|owns|related|audience|supersedes|superseded_by|author|date)\s*:/i.test(l),
     );
   const out: DirectiveSentence[] = [];
@@ -278,22 +318,32 @@ export function buildDocsClaimsLedger(
   // Detect explicit numerical & rule conflicts across active normative claims!
   const conflicts: DocsClaimConflict[] = [];
   const seenConflictKeys = new Set<string>();
+  const seenConflictTopicKeys = new Set<string>();
   const qTerms = new Set(queryTerms(query));
+  const MAX_CONFLICTS = 12;
 
   for (let i = 0; i < activeNormative.length; i++) {
+    if (conflicts.length >= MAX_CONFLICTS) break;
     for (let j = i + 1; j < activeNormative.length; j++) {
+      if (conflicts.length >= MAX_CONFLICTS) break;
       const a = activeNormative[i]!;
       const b = activeNormative[j]!;
       if (a.readSelector === b.readSelector) continue;
-      const textA = fullTextByClaim.get(a) ?? a.claim;
-      const textB = fullTextByClaim.get(b) ?? b.claim;
+      // Never fabricate cross-doc conflicts between two sections of the same document
+      // or between two unrelated sub-packages/extensions.
+      if (a.path && b.path && a.path === b.path) continue;
+      const subA = docSubsystemKey(a.path);
+      const subB = docSubsystemKey(b.path);
+      if (subA && subB && subA !== subB) continue;
+      const textA = stripFrontmatterAndCodeFences(fullTextByClaim.get(a) ?? a.claim);
+      const textB = stripFrontmatterAndCodeFences(fullTextByClaim.get(b) ?? b.claim);
 
       // 1a. Named key-value numerical conflicts (e.g. timeout = 30s vs timeout = 60s)
       const valsA = new Map<string, string>();
       NUMERIC_RULE_RE.lastIndex = 0;
       for (const m of textA.matchAll(NUMERIC_RULE_RE)) {
         const key = m[1]!.toLowerCase();
-        if (key.length >= 2 && !["line", "lines", "section", "page", "step", "phase"].includes(key)) {
+        if (key.length >= 3 && !NON_CONFIG_NUMERIC_KEYS.has(key) && !/^\d/.test(key)) {
           valsA.set(key, normalizeUnitVal(m[2]!));
         }
       }
@@ -305,8 +355,10 @@ export function buildDocsClaimsLedger(
         const valA = valsA.get(key);
         if (valA && valA !== valB) {
           const dedupeKey = [a.readSelector, b.readSelector, `num:${key}`].sort().join("\0");
-          if (!seenConflictKeys.has(dedupeKey)) {
+          const topicKey = `num:${key}`;
+          if (!seenConflictKeys.has(dedupeKey) && !seenConflictTopicKeys.has(topicKey)) {
             seenConflictKeys.add(dedupeKey);
+            seenConflictTopicKeys.add(topicKey);
             conflicts.push({
               kind: "numerical_conflict",
               key,
@@ -319,57 +371,65 @@ export function buildDocsClaimsLedger(
         }
       }
 
-      // 1b. Multi-unit quantitative conflicts on shared topic (d, %, h, min, $, ms, sec, credits, retries)
-      {
-        const unitsA = new Map<string, Set<string>>();
-        UNIT_NUMBER_RE.lastIndex = 0;
-        for (const m of textA.matchAll(UNIT_NUMBER_RE)) {
-          const isDollar = m[1] !== undefined;
-          const numStr = normalizeUnitVal(isDollar ? m[1]! : m[2]!);
-          const unit = isDollar ? "$" : canonicalizeUnit(m[3]!);
-          if (!unitsA.has(unit)) unitsA.set(unit, new Set());
-          unitsA.get(unit)!.add(numStr);
-        }
-        UNIT_NUMBER_RE.lastIndex = 0;
-        const termsA = new Set(queryTerms(textA));
-        const termsB = new Set(queryTerms(textB));
-        const sharedTopic = [...termsA].filter(t => termsB.has(t) && (qTerms.has(t) || t.length >= 4));
-        if (sharedTopic.length >= 1) {
-          const unitsB = new Map<string, Set<string>>();
-          for (const m of textB.matchAll(UNIT_NUMBER_RE)) {
-            const isDollar = m[1] !== undefined;
-            const numStr = normalizeUnitVal(isDollar ? m[1]! : m[2]!);
-            const unit = isDollar ? "$" : canonicalizeUnit(m[3]!);
-            if (!unitsB.has(unit)) unitsB.set(unit, new Set());
-            unitsB.get(unit)!.add(numStr);
+      // 1b. Normative sentence-level quantitative conflicts on the exact same query-relevant subject
+      if (!foundKeyConflict) {
+        const extractNormativeUnitSentences = (txt: string) => {
+          const out: Array<{ line: string; terms: Set<string>; units: Map<string, Set<string>> }> = [];
+          for (const rawLine of txt.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (line.length < 12 || !NORMATIVE_NUMERIC_CUE_RE.test(line)) continue;
+            UNIT_NUMBER_RE.lastIndex = 0;
+            const units = new Map<string, Set<string>>();
+            for (const m of line.matchAll(UNIT_NUMBER_RE)) {
+              const isDollar = m[1] !== undefined;
+              const numStr = normalizeUnitVal(isDollar ? m[1]! : m[2]!);
+              const unit = isDollar ? "$" : canonicalizeUnit(m[3]!);
+              if (!units.has(unit)) units.set(unit, new Set());
+              units.get(unit)!.add(numStr);
+            }
+            if (units.size === 0) continue;
+            const terms = new Set(queryTerms(line).filter(t => t.length >= 4 && !GENERIC_CONFLICT_WORDS.has(t)));
+            if (terms.size >= 2) out.push({ line, terms, units });
           }
-          for (const [unit, setB] of unitsB) {
-            const setA = unitsA.get(unit);
-            if (!setA) continue;
-            // Require distinct values (not already shared across both docs)
-            const onlyA = [...setA].filter(v => !setB.has(v));
-            const onlyB = [...setB].filter(v => !setA.has(v));
-            if (onlyA.length > 0 && onlyB.length > 0) {
-              const valA = onlyA[0]!;
-              const valB = onlyB[0]!;
-              const key = `${sharedTopic[0]}:${unit}`;
-              const dedupeKey = [a.readSelector, b.readSelector, `unit:${unit}`].sort().join("\0");
-              const alreadyReportedSamePair = conflicts.some(
-                c => c.kind === "numerical_conflict"
-                  && ((c.claimA.readSelector === a.readSelector && c.claimB.readSelector === b.readSelector)
-                    || (c.claimA.readSelector === b.readSelector && c.claimB.readSelector === a.readSelector))
-                  && c.reason.includes(valA) && c.reason.includes(valB),
-              );
-              if (!seenConflictKeys.has(dedupeKey) && !alreadyReportedSamePair) {
-                seenConflictKeys.add(dedupeKey);
-                const fmtVal = (v: string) => (unit === "$" ? `$${v}` : `${v}${unit}`);
-                conflicts.push({
-                  kind: "numerical_conflict",
-                  key,
-                  reason: `Conflicting ${unit} values on '${sharedTopic[0]}': ${fmtVal(valA)} vs ${fmtVal(valB)}`,
-                  claimA: { path: a.path, readSelector: a.readSelector, lines: a.lines, claim: a.claim },
-                  claimB: { path: b.path, readSelector: b.readSelector, lines: b.lines, claim: b.claim },
-                });
+          return out;
+        };
+        const normA = extractNormativeUnitSentences(textA);
+        const normB = extractNormativeUnitSentences(textB);
+        let foundUnitConflict = false;
+        for (const sA of normA) {
+          if (foundUnitConflict) break;
+          for (const sB of normB) {
+            if (foundUnitConflict) break;
+            const sharedDomain = [...sA.terms].filter(t => sB.terms.has(t));
+            const sharedQueryTerms = sharedDomain.filter(t => qTerms.has(t));
+            if (sharedDomain.length < 2 || (qTerms.size > 0 && sharedQueryTerms.length < 1)) continue;
+            for (const [unit, setB] of sB.units) {
+              const setA = sA.units.get(unit);
+              if (!setA) continue;
+              if (BENCHMARK_GENERIC_UNITS.has(unit) && sharedQueryTerms.length < 2) continue;
+              const onlyA = [...setA].filter(v => !setB.has(v));
+              const onlyB = [...setB].filter(v => !setA.has(v));
+              if (onlyA.length > 0 && onlyB.length > 0) {
+                const valA = onlyA[0]!;
+                const valB = onlyB[0]!;
+                const subject = sharedQueryTerms[0] ?? sharedDomain[0]!;
+                const key = `${subject}:${unit}`;
+                const dedupeKey = [a.readSelector, b.readSelector, `unit:${unit}`].sort().join("\0");
+                const topicKey = `unit:${key}`;
+                if (!seenConflictKeys.has(dedupeKey) && !seenConflictTopicKeys.has(topicKey)) {
+                  seenConflictKeys.add(dedupeKey);
+                  seenConflictTopicKeys.add(topicKey);
+                  const fmtVal = (v: string) => (unit === "$" ? `$${v}` : `${v}${unit}`);
+                  conflicts.push({
+                    kind: "numerical_conflict",
+                    key,
+                    reason: `Conflicting ${unit} values on '${subject}': ${fmtVal(valA)} vs ${fmtVal(valB)}`,
+                    claimA: { path: a.path, readSelector: a.readSelector, lines: a.lines, claim: sA.line.slice(0, 260) },
+                    claimB: { path: b.path, readSelector: b.readSelector, lines: b.lines, claim: sB.line.slice(0, 260) },
+                  });
+                  foundUnitConflict = true;
+                  break;
+                }
               }
             }
           }
@@ -378,8 +438,7 @@ export function buildDocsClaimsLedger(
 
       // 2. Direct prescriptive polarity conflict across active docs:
       //    (`must reject / never coerce / forbidden / must not` vs `coerce / allow / fallback / must`)
-      //    on shared code/quoted tokens (e.g. `false`, `'NO'`) or shared domain terms.
-      const GENERIC_RULE_WORDS = new Set(["must", "never", "always", "required", "work", "file", "files", "tool", "tools", "code", "path", "paths", "test", "tests", "mode", "default", "check", "checks", "only", "when", "that", "this", "with", "from", "into", "should", "will", "back", "value", "values"]);
+      //    strictly requiring shared code/quoted tokens OR a strong opposing allow/reject pair on shared domain terms.
       const directivesA = extractDirectiveSentences(textA);
       const directivesB = extractDirectiveSentences(textB);
       let matchedRuleConflict: { key: string; claimAText: string; claimBText: string } | undefined;
@@ -389,15 +448,22 @@ export function buildDocsClaimsLedger(
           if (sA.polarity === sB.polarity) continue;
           const sharedTokens = [...sA.codeTokens].filter(t => sB.codeTokens.has(t));
           const sharedDomain = [...sA.terms].filter(
-            t => sB.terms.has(t) && !GENERIC_RULE_WORDS.has(t) && (qTerms.has(t) || t.length >= 5),
+            t => sB.terms.has(t) && !GENERIC_CONFLICT_WORDS.has(t) && (qTerms.has(t) || t.length >= 5),
           );
           const hasStrongPair =
             (sA.strongAllow && sB.strongReject) || (sB.strongAllow && sA.strongReject);
+          const hasQueryOverlap =
+            qTerms.size === 0
+            || sharedDomain.some(t => qTerms.has(t))
+            || sharedTokens.some(t => qTerms.has(t));
           const isTokenConflict =
-            sharedTokens.length >= 2
-            || (sharedTokens.length >= 1 && (sharedDomain.length >= 1 || hasStrongPair));
-          const isDomainConflict = sharedDomain.length >= 2;
-          if (isTokenConflict || isDomainConflict) {
+            (sharedTokens.length >= 2 && hasStrongPair)
+            || (hasQueryOverlap && (sharedTokens.length >= 2 || (sharedTokens.length >= 1 && hasStrongPair)));
+          const isStrongDomainConflict =
+            hasStrongPair
+            && sharedDomain.length >= 2
+            && (qTerms.size === 0 || sharedDomain.some(t => qTerms.has(t)));
+          if (isTokenConflict || isStrongDomainConflict) {
             const keyParts = [...new Set([...sharedTokens, ...sharedDomain])].slice(0, 3);
             matchedRuleConflict = {
               key: keyParts.join("+"),
@@ -410,8 +476,10 @@ export function buildDocsClaimsLedger(
       }
       if (matchedRuleConflict) {
         const dedupeKey = [a.readSelector, b.readSelector, "rule"].sort().join("\0");
-        if (!seenConflictKeys.has(dedupeKey)) {
+        const topicKey = `rule:${matchedRuleConflict.key}`;
+        if (!seenConflictKeys.has(dedupeKey) && !seenConflictTopicKeys.has(topicKey)) {
           seenConflictKeys.add(dedupeKey);
+          seenConflictTopicKeys.add(topicKey);
           conflicts.push({
             kind: "rule_conflict",
             key: matchedRuleConflict.key,

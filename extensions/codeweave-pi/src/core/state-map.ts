@@ -44,7 +44,7 @@ const GENERIC_STATE_TARGETS = new Set([
 ]);
 
 const MAX_SCAN_FILES = 1_500;
-const MAX_FILE_BYTES = 512 * 1024;
+const MAX_FILE_BYTES = 1_024 * 1024;
 const MAX_OUTPUT_LINES = 18;
 
 function escapeRe(value: string): string {
@@ -105,16 +105,16 @@ const OPEN_WRITE_MODE_RE = /\bopen(?:Sync)?\s*\([^)]*['"`][wa][^'"`]*['"`]/;
 const SQL_WRITE_RE = /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE\s+[A-Za-z_"`[]+\s+SET|DELETE\s+FROM|REPLACE\s+INTO|VACUUM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE)\b/i;
 const SQL_READ_RE = /\bSELECT\b[\s\S]*?\bFROM\b|\bPRAGMA\b/i;
 const SQL_TX_CONTROL_RE = /^\s*(?:BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
-const SQL_CALLER_RE = /\b(?:prepare|exec|execute|query|run|all|get|sql|sqlite|DatabaseSync|Database|db|conn|cursor|tx)\b/i;
+const SQL_CALLER_RE = /\b(?:prepare|prepare_cached|exec|execute|execute_batch|query|query_row|query_map|run|all|get|sql|sqlite|rusqlite|Connection|DatabaseSync|Database|db|conn|cursor|tx|stmt)\b/i;
 const STORAGE_WRITE_RE = /\b(?:localStorage|sessionStorage)\.(?:setItem|removeItem|clear)\s*\(/;
 const STORAGE_READ_RE = /\b(?:localStorage|sessionStorage)\.(?:getItem|key)\s*\(/;
 const FILE_READ_OR_LOCK_RE = /\b(?:readFileSync|readFile|existsSync|statSync|stat|lstatSync|accessSync|openSync|open|createReadStream|ReadFile|fs::read|read_to_string|withFileLock|acquireLock|flock|lockfile)\s*\(/;
-const DB_HANDLE_RE = /\b(?:DatabaseSync|better-sqlite3|sqlite3?|new\s+Database|sql\.Open)\b/i;
-const DB_OP_RE = /\b(?:DatabaseSync|Database|sqlite3?|prepare|exec|execute|query)\s*\(/i;
+const DB_HANDLE_RE = /\b(?:DatabaseSync|better-sqlite3|sqlite3?|new\s+Database|sql\.Open|rusqlite::Connection|Connection::open(?:_with_flags|_in_memory)?|SqliteConnection::open|SqlitePool::connect)\b/i;
+const DB_OP_RE = /\b(?:DatabaseSync|Database|sqlite3?|prepare|prepare_cached|exec|execute|execute_batch|query|query_row|query_map|open_with_flags)\s*\(/i;
 const PATH_CONSTRUCT_RE = /\b(?:join|resolve|fromFileUrl|filepath\.Join|Path|PathBuf::from)\s*\(/;
 const MUTATION_METHOD_RE = /\.(?:set|delete|clear|push|splice|pop|shift|unshift|add|put|write|exec|run|commit|save|remove|unlink)\s*\(/;
 const TIMER_CONTEXT_RE = /\b(?:setInterval|setTimeout|cron|schedule|watchdog|ticker|newTicker|time\.Tick|threading\.Timer)\b/i;
-const SYNC_SQLITE_RE = /\b(?:DatabaseSync|better-sqlite3|sqlite3|new\s+Database\b|PRAGMA\b|VACUUM\b|db\.exec\s*\(|db\.prepare\s*\()/i;
+const SYNC_SQLITE_RE = /\b(?:DatabaseSync|better-sqlite3|sqlite3|rusqlite|Connection::open(?:_with_flags)?|new\s+Database\b|PRAGMA\b|VACUUM\b|db\.exec\s*\(|db\.prepare\s*\(|\.(?:execute|execute_batch|prepare_cached)\s*\()/i;
 const HTTP_HANDLER_RE = /\b(?:createServer|http\.Server|app\.(?:get|post|put|patch|delete|use|all)|router\.(?:get|post|put|patch|delete)|handleRequest|serveHttp|ServeHTTP|@app\.route|FastAPI|IncomingMessage|ServerResponse)\b/;
 const LOCK_OR_ATOMIC_RE = /\b(?:lock|mutex|flock|proper-lockfile|acquireLock|withLock|withFileLock|BEGIN\s+IMMEDIATE|BEGIN\s+EXCLUSIVE|transaction|\.tmp\b|atomicWrite|renameSync)\b/i;
 const PURE_IMPORT_OR_TYPE_RE = /^\s*(?:import\b|export\s+type\b|type\s+[A-Za-z_$]|interface\s+[A-Za-z_$]|from\s+\S+\s+import\b|use\s+)/;
@@ -191,11 +191,11 @@ function isWriteLine(
       }
       if (new RegExp(`(?<![A-Za-z0-9_$.])${esc}\\s*\\[[^\\]]+\\]\\s*=(?![=>])`).test(outsideStrings)) return true;
     }
-    if (/\b(?:prepare|exec|execute|query)\s*\(/i.test(outsideStrings)) {
-      const sqlLit = /['"`]([^'"`]{3,160})['"`]/.exec(combined)?.[1];
-      if (sqlLit && (SQL_READ_RE.test(sqlLit) || SQL_TX_CONTROL_RE.test(sqlLit))) continue;
-      if (/\bprepare\s*\(/i.test(outsideStrings) && !SQL_WRITE_RE.test(combined)) continue;
-      if (/\bexec\s*\(/i.test(outsideStrings) && !SQL_WRITE_RE.test(combined)) continue;
+    if (/\b(?:prepare|prepare_cached|exec|execute|execute_batch|query|query_row|query_map)\s*\(/i.test(outsideStrings)) {
+      const sqlLit = /['"`]([^'"`]{3,200})['"`]/.exec(combined)?.[1];
+      if (sqlLit && (SQL_READ_RE.test(sqlLit) || SQL_TX_CONTROL_RE.test(sqlLit)) && !SQL_WRITE_RE.test(combined)) continue;
+      if (/\b(?:prepare|prepare_cached)\s*\(/i.test(outsideStrings) && !SQL_WRITE_RE.test(combined)) continue;
+      if (/\b(?:exec|execute|execute_batch)\s*\(/i.test(outsideStrings) && !SQL_WRITE_RE.test(combined)) continue;
     }
     if (new RegExp(`(?<![A-Za-z0-9_$.])${esc}${MUTATION_METHOD_RE.source}`).test(outsideStrings)) return true;
   }
@@ -697,7 +697,7 @@ function buildMultiLineStatementWindow(lines: string[], idx: number, maxExtraLin
 /** Build a compact (`<=18`-line) cross-file shared-state matrix for a DB, config, lock, table, or store. */
 export async function buildStateMap(
   rawTarget: string,
-  options: { cwd?: string; limit?: number; signal?: AbortSignal; includeExternalRepos?: boolean } = {},
+  options: { cwd?: string; limit?: number; signal?: AbortSignal; includeExternalRepos?: boolean; includeTests?: boolean } = {},
 ): Promise<StateMapResult> {
   const target = String(rawTarget ?? "").trim();
   if (!target || isGenericStateTarget(target)) {
@@ -732,7 +732,7 @@ export async function buildStateMap(
     return { ok: false, target, complete: false, writers: [], readers: [], risks: [], text: `[STATE MAP: ${target}]\nError: ${error}`, error };
   }
 
-  const targetIsInTests = isTestLikePath(target) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(target);
+  const targetIsInTests = options.includeTests === true || isTestLikePath(target) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(target);
   // Native `<3ms` `pi-nav` `@contract` fast path (`qp:*`, `storage:*`, `ctx:*`, `env:*`).
   // Checks both the detected project root and explicit `cwd` (handles monorepo subpackages like `frontend/`).
   const contractCandidateRoots = canonBaseCwd !== scanRoot ? [canonBaseCwd, scanRoot] : [scanRoot];
@@ -817,7 +817,7 @@ export async function buildStateMap(
       origLines: normalized.split("\n"),
       stripped,
       strippedLines: stripped.split("\n"),
-      fileHasSyncSqlite: /\b(?:DatabaseSync|better-sqlite3|node:sqlite|sqlite3)\b/.test(stripped),
+      fileHasSyncSqlite: /\b(?:DatabaseSync|better-sqlite3|node:sqlite|sqlite3|rusqlite|Connection::open)\b/.test(stripped),
     };
     if (cachedRawBytes + raw.length <= MAX_CACHED_RAW_BYTES) {
       fileCache.set(entry.abs, parsed);
@@ -933,7 +933,7 @@ export async function buildStateMap(
           const span = findEnclosingClassSpan(strippedLines, i, ext);
           addAlias(tok, span.minLine, span.maxLine, isSqliteBinding, i);
         } else {
-          const bindM = /^\s*(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*(?::[^=]+)?=(?![=>])/.exec(outside)
+          const bindM = /^\s*(export\s+|pub(?:\([^)]*\))?\s+)?(?:const|let(?:\s+mut)?|var|static)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*(?::[^=]+)?=(?![=>])/.exec(outside)
             ?? /^\s*([A-Za-z_][A-Za-z0-9_]{0,40})\s*:?=\s*/.exec(outside);
           if (bindM?.[2] || bindM?.[1]) {
             const isExp = Boolean(bindM[2] ? bindM[1] : false);
@@ -1018,7 +1018,7 @@ export async function buildStateMap(
         const derivesPath = PATH_CONSTRUCT_RE.test(outside) || sl.includes("${" + hitAlias.token);
         if (!derivesHandle && !derivesPath) continue;
         const fnSpan = findEnclosingFunctionSpan(strippedLines, i, ext);
-        const bindM = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*(?::[^=]+)?=(?![=>])/.exec(outside);
+        const bindM = /^\s*(?:export\s+|pub(?:\([^)]*\))?\s+)?(?:const|let(?:\s+mut)?|var|static)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*(?::[^=]+)?=(?![=>])/.exec(outside);
         if (bindM?.[1] && !NON_ALIAS_VARS.has(bindM[1].toLowerCase())) {
           if (fnSpan) {
             if (bindM[1].length >= 1) {
@@ -1097,7 +1097,7 @@ export async function buildStateMap(
             || FILE_READ_OR_LOCK_RE.test(outsideStrings)
             || STORAGE_WRITE_RE.test(outsideStrings)
             || STORAGE_READ_RE.test(outsideStrings)
-            || /\.(?:prepare|exec|execute|query)\s*\(/i.test(outsideStrings)
+            || /\.(?:prepare|prepare_cached|exec|execute|execute_batch|query)\s*\(/i.test(outsideStrings)
             || ((SQL_WRITE_RE.test(combined) || SQL_READ_RE.test(combined)) && SQL_CALLER_RE.test(outsideStrings));
           if (!hasInlineIo) continue;
         }
@@ -1121,6 +1121,38 @@ export async function buildStateMap(
     }
 
     // Pass C: Exported writer helpers (e.g. `compactAuditJournal`) -> Hop 3 timer callers
+    // Rust SQLite module pass: when a `.rs` file references a SQLite DB target (or its stem alongside
+    // `Connection::open` / `rusqlite`) and holds methods writing via `conn.execute` / `execute_batch` / `prepare`,
+    // surface all SQLite writer/reader sites inside that Rust DB owner file cleanly!
+    if (
+      targetIsSqlite
+      && ext === ".rs"
+      && opts.hopLevel <= 1
+      && fileHasSyncSqlite
+      && (
+        opts.triggerRe.test(parsed.stripped)
+        || (baseName && basename(rel, ".rs").toLowerCase() === basename(baseName, extname(baseName)).toLowerCase())
+      )
+    ) {
+      for (let i = 0; i < strippedLines.length; i++) {
+        const sl = strippedLines[i]!;
+        if (!sl.trim() || PURE_IMPORT_OR_TYPE_RE.test(sl)) continue;
+        const outsideSingle = blankQuotedStrings(sl);
+        if (!/\b(?:execute_batch|execute|prepare|prepare_cached|query_row|query_map|Connection::open(?:_with_flags)?)\s*\(/.test(outsideSingle)) {
+          continue;
+        }
+        const rustWindow = buildMultiLineStatementWindow(strippedLines, i, 12);
+        const rustOutside = blankQuotedStrings(rustWindow);
+        if (SQL_WRITE_RE.test(rustWindow)) {
+          if (recordSiteGlobal(parsed, i, "WRITER", rustOutside, true, opts.matchedAccessors)) {
+            fileWriterLineIdxs.push(i);
+          }
+        } else if (SQL_READ_RE.test(rustWindow)) {
+          recordSiteGlobal(parsed, i, "READER", rustOutside, true, opts.matchedAccessors);
+        }
+      }
+    }
+
     if (opts.hopLevel <= 1 && writers.length > fileWritersBefore) {
       const internalWriterFnNames = new Set<string>();
       for (const wIdx of fileWriterLineIdxs) {

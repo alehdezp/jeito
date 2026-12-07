@@ -382,6 +382,22 @@ export const GREP_OUTPUT_SCHEMA = {
     cursor: { type: "string" },
     partialReason: { type: "string" },
     skipped: { type: "number" },
+    branchCounts: { type: "object" },
+    patterns: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["pattern", "totalMatches", "complete"],
+        properties: {
+          pattern: { type: "string" },
+          totalMatches: { type: "number" },
+          complete: { type: "boolean" },
+          files: { type: "number" },
+          cursor: { type: "string" },
+        },
+      },
+    },
     expectation: {
       type: "object",
       additionalProperties: false,
@@ -540,6 +556,36 @@ export const WRITE_OUTPUT_SCHEMA = {
     path: { type: "string" },
     hash: { type: "string" },
     bytes: { type: "number" },
+    files: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path", "status", "effect"],
+        properties: {
+          path: { type: "string" },
+          status: { type: "string" },
+          effect: { type: "string" },
+          hash: { type: "string" },
+          bytes: { type: "number" },
+        },
+      },
+    },
+    verify: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ok", "exitCode", "output"],
+      properties: {
+        ok: { type: "boolean" },
+        exitCode: { type: "number" },
+        output: { type: "string" },
+        timedOut: { type: "boolean" },
+        status: { type: "string" },
+        command: { type: "string" },
+      },
+    },
+    lspClean: { type: "boolean" },
+    lab: { type: "object" },
     text: { type: "string" },
     error: { type: "string" },
   },
@@ -1665,15 +1711,30 @@ export function structuredEditError(text: string, reason?: unknown) {
   };
 }
 
-export function structuredWriteResult(result: MutationResult) {
+export function structuredWriteResult(
+  result: MutationResult,
+  extra?: { verify?: EditVerifyResult; lspClean?: boolean },
+) {
   const file = result.details.files[0];
   const status = result.details.status === "error" ? "error" : result.details.status === "partial" ? "partial" : "success";
+  const files = result.details.files.length > 1
+    ? result.details.files.map(f => ({
+        path: f.path,
+        status: f.status,
+        effect: f.effect,
+        ...(typeof f.hash === "string" ? { hash: f.hash } : {}),
+        ...(typeof f.bytes?.after?.length === "number" ? { bytes: f.bytes.after.length } : {}),
+      }))
+    : undefined;
   return {
     ok: status !== "error",
     status: status as "success" | "partial" | "error",
     ...(file?.path ? { path: file.path } : {}),
     ...(status !== "error" && typeof file?.hash === "string" ? { hash: file.hash } : {}),
     ...(typeof file?.bytes?.after?.length === "number" ? { bytes: file.bytes.after.length } : {}),
+    ...(files ? { files } : {}),
+    ...(extra?.verify ? { verify: extra.verify } : {}),
+    ...(typeof extra?.lspClean === "boolean" ? { lspClean: extra.lspClean } : {}),
     text: result.text,
     ...(status === "error" ? { error: shortReason(file?.message ?? file?.reason ?? result.text) } : {}),
   };

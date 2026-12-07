@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parse, stringify } from "yaml";
 import { isJsonContentType, isYamlContentType } from "./fetch-handlers/structured.ts";
 import { createHtmlQueryHandle } from "./html-dom.ts";
+import { bodyLacksSsrDatasetRows, extractSsrHydrationDatasets, formatSsrDatasetsMarkdown } from "./ssr-hydration-extract.ts";
 import { nativeMarkdownOutline } from "./pi-nav-outline.ts";
 
 export const TOKEN_CHARS = 4; // deterministic ceil(chars/4) token estimate
@@ -251,6 +252,11 @@ export function htmlSidecarPath(filePath: string): string {
   return filePath.replace(/\.(?:md|json|yaml)$/i, "") + ".html";
 }
 
+/** Derive the lossless `.data.json` SSR dataset sidecar path sharing the same stem as a cached `.md` file. */
+export function dataSidecarPath(filePath: string): string {
+  return filePath.replace(/\.(?:md|json|yaml)$/i, "") + ".data.json";
+}
+
 function structuredCacheExtension(contentType?: string): ".json" | ".yaml" | undefined {
   if (isJsonContentType(contentType)) return ".json";
   if (isYamlContentType(contentType)) return ".yaml";
@@ -462,14 +468,43 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
   const ext = structuredCacheExtension(input.contentType) ?? ".md";
   const path = cachePath(input.canonicalUrl, input.extract, root, ext);
   const sidecarHtmlTarget = htmlSidecarPath(path);
+  const sidecarDataTarget = dataSidecarPath(path);
   let sanitizedHtml: string | undefined;
   let htmlHash: string | undefined;
+  let effectiveBody = input.body;
+  let writtenDataPath: string | undefined;
   if (ext === ".md" && typeof input.rawHtml === "string" && input.rawHtml.trim().length > 0) {
     const candidateHtml = redactHtmlSecrets(input.rawHtml, [input.canonicalUrl, input.sourceUrl], input.redactSecrets);
     if (Buffer.byteLength(candidateHtml, "utf8") <= MAX_HTML_SIDECAR_BYTES) {
       sanitizedHtml = candidateHtml;
       htmlHash = createHash("sha256").update(candidateHtml).digest("hex");
+      try {
+        const ssrDatasets = extractSsrHydrationDatasets(sanitizedHtml);
+        if (ssrDatasets.length > 0 && bodyLacksSsrDatasetRows(effectiveBody, ssrDatasets)) {
+          const dataPayload = {
+            sourceUrl: redactUrl(input.sourceUrl),
+            canonicalUrl: redactUrl(input.canonicalUrl),
+            extractedAt: now,
+            datasets: ssrDatasets,
+          };
+          atomicWrite(sidecarDataTarget, `${JSON.stringify(dataPayload, null, 2)}\n`);
+          writtenDataPath = sidecarDataTarget;
+          const relDataPath = relative(root, sidecarDataTarget).replace(/\\/g, "/");
+          const ssrMd = formatSsrDatasetsMarkdown(ssrDatasets, {
+            dataSidecarPath: relDataPath && !relDataPath.startsWith("..") ? relDataPath : sidecarDataTarget,
+          });
+          if (ssrMd) {
+            effectiveBody = `${effectiveBody.trimEnd()}\n\n${ssrMd}\n`;
+          }
+        } else {
+          try { unlinkSync(sidecarDataTarget); } catch { /* absent */ }
+        }
+      } catch {
+        // Best-effort SSR hydration extraction never breaks page caching.
+      }
     }
+  } else {
+    try { unlinkSync(sidecarDataTarget); } catch { /* absent */ }
   }
   const meta: CacheMeta = {
     sourceUrl: redactUrl(input.sourceUrl),
@@ -479,8 +514,8 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     fetchedAt: now,
     provider: input.provider,
     fetchMode: input.fetchMode,
-    contentHash: createHash("sha256").update(input.body).digest("hex"),
-    estimatedTokens: estimateTokens(input.body),
+    contentHash: createHash("sha256").update(effectiveBody).digest("hex"),
+    estimatedTokens: estimateTokens(effectiveBody),
     extract: input.extract,
     title: redactTitle(input.title),
     ...(input.contentType !== undefined ? { contentType: input.contentType } : {}),
@@ -532,6 +567,7 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     ...diskMeta,
     sha256: meta.contentHash,
     ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}),
+    ...(writtenDataPath ? { dataPath: writtenDataPath } : {}),
     ...(hydrationCount > 0 ? { hydrationCount, hydrationKinds } : {}),
   };
   if (ext === ".json" || ext === ".yaml") {
@@ -540,9 +576,9 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     return { path, meta, body: input.body, bodyStartLine: 1, mtimeMs: Date.now() };
   }
   const prefix = `---\n${stringify(diskMeta)}---\n`;
-  atomicWrite(path, prefix + input.body);
+  atomicWrite(path, prefix + effectiveBody);
   atomicWrite(cacheMetaPath(path), `${JSON.stringify(sidecarMeta, null, 2)}\n`);
-  return { path, ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}), ...(domCue ? { domCue } : {}), meta, body: input.body, bodyStartLine: prefix.split("\n").length, mtimeMs: Date.now() };
+  return { path, ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}), ...(domCue ? { domCue } : {}), meta, body: effectiveBody, bodyStartLine: prefix.split("\n").length, mtimeMs: Date.now() };
 }
 
 // ---------------------------------------------------------------------------
