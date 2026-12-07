@@ -300,7 +300,7 @@ test("3. Ambient live [heap:] + iterate: // @patch cm-N footer & [STALE: ...] on
   assert.match(c2Text, /spec\(10\.2KB\)/);
   assert.match(c2Text, /runCheck\(\)/);
 
-  // Advance mod.ts mtime on disk without calling notifyRepoMutation -> next eval stamps [STALE: mod.ts edited]!
+  // Advance mod.ts mtime on disk without calling notifyRepoMutation -> next eval stamps [stale-frame: mod.ts edited ...]
   const modPath = join(work, "mod.ts");
   writeFileSync(modPath, `export const FACTOR = 99;\n`, "utf8");
   const future = new Date(Date.now() + 5_000);
@@ -315,7 +315,7 @@ test("3. Ambient live [heap:] + iterate: // @patch cm-N footer & [STALE: ...] on
   );
   assert.notEqual(c3.isError, true);
   const c3Text = c3.content.map((b) => b.text).join("\n");
-  assert.match(c3Text, /\[STALE: mod\.ts edited\]/, `expected mtime staleness marker in receipt:\n${c3Text}`);
+  assert.match(c3Text, /\[stale-frame: mod\.ts edited \(note: await import\(\) auto-reloads fresh disk bytes\)\]/, `expected mtime staleness marker in receipt:\n${c3Text}`);
 });
 
 test("4. Zero-round-trip bash failure stack #HASH hydrator (max 2 files, ±3L, exclusions, SnapshotStore parity, hookArbiter)", async (t) => {

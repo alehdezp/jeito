@@ -711,7 +711,7 @@ class UniversalMemoryStore extends Map<unknown, unknown> {
 interface DecimalObjectFieldMeta {
   name: string;
   optional: boolean;
-  kind: "number" | "string" | "boolean" | "unknown";
+  kind: "number" | "string" | "boolean" | "array" | "unknown";
   literalValues?: Array<string | number | boolean>;
 }
 
@@ -734,7 +734,47 @@ interface AstModuleInspection {
   }>;
 }
 
-function inspectModuleAstForPerturb(source: string, filePath: string): AstModuleInspection {
+function resolveRelativeTsImportFile(fromAbsFile: string, specifier: string): string | null {
+  if (!fromAbsFile || (!specifier.startsWith("./") && !specifier.startsWith("../"))) return null;
+  const baseDir = dirname(fromAbsFile);
+  const rawBase = resolve(baseDir, specifier);
+  const candidates: string[] = [rawBase];
+  // Support TS ESM `.js`/`.mjs`/`.cjs` import specifiers pointing to `.ts`/`.tsx`/`.mts`/`.cts`
+  const strippedJs = rawBase.replace(/\.(?:[cm]?js|jsx)$/i, "");
+  if (strippedJs !== rawBase) {
+    candidates.push(`${strippedJs}.ts`, `${strippedJs}.tsx`, `${strippedJs}.mts`, `${strippedJs}.cts`, `${strippedJs}.d.ts`);
+  }
+  candidates.push(
+    `${rawBase}.ts`,
+    `${rawBase}.tsx`,
+    `${rawBase}.mts`,
+    `${rawBase}.cts`,
+    `${rawBase}.d.ts`,
+    join(rawBase, "index.ts"),
+    join(rawBase, "index.tsx"),
+    join(rawBase, "index.mts"),
+    join(rawBase, "index.d.ts"),
+  );
+  for (const cand of candidates) {
+    try {
+      if (existsSync(cand) && lstatSync(cand).isFile() && !isSecretWorkspacePath(cand)) {
+        return cand;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+interface PerturbFileTypeEnv {
+  absPath: string;
+  sf: TsType.SourceFile;
+  interfaces: Map<string, TsType.InterfaceDeclaration>;
+  typeAliases: Map<string, TsType.TypeNode>;
+  imports: Map<string, { spec: string; exportedName: string }>;
+  reExports: string[];
+}
+
+function inspectModuleAstForPerturb(source: string, filePath: string, absFilePath?: string): AstModuleInspection {
   const result: AstModuleInspection = {
     reopenCandidates: [],
     storeClasses: [],
@@ -743,40 +783,135 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
   const ts = getLazyTs();
   if (!ts) return result;
 
-  const scriptKind = /\.tsx$/i.test(filePath)
-    ? ts.ScriptKind.TSX
-    : /\.jsx$/i.test(filePath)
-      ? ts.ScriptKind.JSX
-      : /\.[cm]?js$/i.test(filePath)
-        ? ts.ScriptKind.JS
-        : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.ES2022, true, scriptKind);
+  const scriptKindFor = (fp: string): TsType.ScriptKind =>
+    /\.tsx$/i.test(fp)
+      ? ts.ScriptKind.TSX
+      : /\.jsx$/i.test(fp)
+        ? ts.ScriptKind.JSX
+        : /\.[cm]?js$/i.test(fp)
+          ? ts.ScriptKind.JS
+          : ts.ScriptKind.TS;
+
+  const buildTypeEnv = (src: string, fp: string, resolvedAbs: string): PerturbFileTypeEnv => {
+    const parsed = ts.createSourceFile(fp, src, ts.ScriptTarget.ES2022, true, scriptKindFor(fp));
+    const interfaces = new Map<string, TsType.InterfaceDeclaration>();
+    const typeAliases = new Map<string, TsType.TypeNode>();
+    const imports = new Map<string, { spec: string; exportedName: string }>();
+    const reExports: string[] = [];
+    for (const stmt of parsed.statements) {
+      if (ts.isInterfaceDeclaration(stmt) && stmt.name) {
+        interfaces.set(stmt.name.text, stmt);
+      } else if (ts.isTypeAliasDeclaration(stmt) && stmt.name) {
+        typeAliases.set(stmt.name.text, stmt.type);
+      } else if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text;
+        if (spec.startsWith("./") || spec.startsWith("../")) {
+          const nb = stmt.importClause?.namedBindings;
+          if (nb && ts.isNamedImports(nb)) {
+            for (const el of nb.elements) {
+              const localName = el.name.text;
+              const exportedName = el.propertyName ? el.propertyName.text : localName;
+              imports.set(localName, { spec, exportedName });
+            }
+          }
+        }
+      } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text;
+        if (spec.startsWith("./") || spec.startsWith("../")) {
+          if (!stmt.exportClause) {
+            reExports.push(spec);
+          } else if (ts.isNamedExports(stmt.exportClause)) {
+            for (const el of stmt.exportClause.elements) {
+              const exportedName = el.name.text;
+              const origName = el.propertyName ? el.propertyName.text : exportedName;
+              imports.set(exportedName, { spec, exportedName: origName });
+            }
+          }
+        }
+      }
+    }
+    return { absPath: resolvedAbs, sf: parsed, interfaces, typeAliases, imports, reExports };
+  };
+
+  const envCache = new Map<string, PerturbFileTypeEnv | null>();
+  const rootAbs = absFilePath || (isAbsolute(filePath) ? filePath : "");
+  const rootEnv = buildTypeEnv(source, filePath, rootAbs);
+  if (rootAbs) envCache.set(rootAbs, rootEnv);
+  const sf = rootEnv.sf;
+
+  const loadImportedEnv = (fromEnv: PerturbFileTypeEnv, spec: string): PerturbFileTypeEnv | null => {
+    if (!fromEnv.absPath) return null;
+    const targetAbs = resolveRelativeTsImportFile(fromEnv.absPath, spec);
+    if (!targetAbs) return null;
+    if (envCache.has(targetAbs)) return envCache.get(targetAbs) ?? null;
+    if (envCache.size >= 32) return null;
+    envCache.set(targetAbs, null);
+    try {
+      const targetSource = readFileSync(targetAbs, "utf8");
+      const env = buildTypeEnv(targetSource, targetAbs, targetAbs);
+      envCache.set(targetAbs, env);
+      return env;
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveNamedTypeDecl = (
+    name: string,
+    env: PerturbFileTypeEnv,
+    depth = 0,
+    visited = new Set<string>(),
+  ): { kind: "interface"; node: TsType.InterfaceDeclaration; env: PerturbFileTypeEnv }
+    | { kind: "alias"; node: TsType.TypeNode; env: PerturbFileTypeEnv }
+    | null => {
+    if (depth > 6) return null;
+    const visitKey = `${env.absPath || "root"}::${name}`;
+    if (visited.has(visitKey)) return null;
+    visited.add(visitKey);
+    const localIface = env.interfaces.get(name);
+    if (localIface) return { kind: "interface", node: localIface, env };
+    const localAlias = env.typeAliases.get(name);
+    if (localAlias) return { kind: "alias", node: localAlias, env };
+    const imp = env.imports.get(name);
+    if (imp) {
+      const targetEnv = loadImportedEnv(env, imp.spec);
+      if (targetEnv) {
+        const found = resolveNamedTypeDecl(imp.exportedName, targetEnv, depth + 1, visited);
+        if (found) return found;
+      }
+    }
+    for (const reSpec of env.reExports) {
+      const targetEnv = loadImportedEnv(env, reSpec);
+      if (!targetEnv) continue;
+      const found = resolveNamedTypeDecl(name, targetEnv, depth + 1, visited);
+      if (found) return found;
+    }
+    return null;
+  };
 
   const hasExportModifier = (node: TsType.Node): boolean => {
     const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
     return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
   };
 
-  // Index local interfaces & type aliases so `input: ItemTotalInput` resolves its properties & string-literal unions.
-  const localInterfaces = new Map<string, TsType.InterfaceDeclaration>();
-  const localTypeAliases = new Map<string, TsType.TypeNode>();
-  for (const stmt of sf.statements) {
-    if (ts.isInterfaceDeclaration(stmt) && stmt.name) {
-      localInterfaces.set(stmt.name.text, stmt);
-    } else if (ts.isTypeAliasDeclaration(stmt) && stmt.name) {
-      localTypeAliases.set(stmt.name.text, stmt.type);
-    }
-  }
-
   const classifyFieldType = (
     typeNode: TsType.TypeNode | undefined,
+    env: PerturbFileTypeEnv = rootEnv,
     depth = 0,
   ): { kind: DecimalObjectFieldMeta["kind"]; literalValues?: Array<string | number | boolean> } => {
     if (!typeNode || depth > 4) return { kind: "unknown" };
-    if (ts.isParenthesizedTypeNode(typeNode)) return classifyFieldType(typeNode.type, depth + 1);
+    if (ts.isParenthesizedTypeNode(typeNode)) return classifyFieldType(typeNode.type, env, depth + 1);
     if (typeNode.kind === ts.SyntaxKind.NumberKeyword) return { kind: "number" };
     if (typeNode.kind === ts.SyntaxKind.StringKeyword) return { kind: "string" };
     if (typeNode.kind === ts.SyntaxKind.BooleanKeyword) return { kind: "boolean" };
+    if (ts.isArrayTypeNode(typeNode) || ts.isTupleTypeNode(typeNode)) return { kind: "array" };
+    if (
+      ts.isTypeOperatorNode(typeNode)
+      && typeNode.operator === ts.SyntaxKind.ReadonlyKeyword
+      && (ts.isArrayTypeNode(typeNode.type) || ts.isTupleTypeNode(typeNode.type))
+    ) {
+      return { kind: "array" };
+    }
     if (ts.isLiteralTypeNode(typeNode)) {
       const lit = typeNode.literal;
       if (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit)) {
@@ -793,24 +928,31 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
       let inferredKind: DecimalObjectFieldMeta["kind"] = "unknown";
       for (const branch of typeNode.types) {
         if (branch.kind === ts.SyntaxKind.UndefinedKeyword || branch.kind === ts.SyntaxKind.NullKeyword) continue;
-        const sub = classifyFieldType(branch, depth + 1);
+        const sub = classifyFieldType(branch, env, depth + 1);
         if (inferredKind === "unknown" && sub.kind !== "unknown") inferredKind = sub.kind;
         if (sub.literalValues) literals.push(...sub.literalValues);
       }
       return { kind: inferredKind, ...(literals.length > 0 ? { literalValues: literals } : {}) };
     }
     if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
-      const aliased = localTypeAliases.get(typeNode.typeName.text);
-      if (aliased) return classifyFieldType(aliased, depth + 1);
+      const refName = typeNode.typeName.text;
+      if (refName === "Array" || refName === "ReadonlyArray") return { kind: "array" };
+      const resolved = resolveNamedTypeDecl(refName, env, depth + 1);
+      if (resolved && resolved.kind === "alias") {
+        return classifyFieldType(resolved.node, resolved.env, depth + 1);
+      }
     }
     return { kind: "unknown" };
   };
 
-  const extractMembersToFields = (members: TsType.NodeArray<TsType.TypeElement>): DecimalObjectFieldMeta[] => {
+  const extractMembersToFields = (
+    members: TsType.NodeArray<TsType.TypeElement>,
+    env: PerturbFileTypeEnv = rootEnv,
+  ): DecimalObjectFieldMeta[] => {
     const fields: DecimalObjectFieldMeta[] = [];
     for (const mem of members) {
       if (ts.isPropertySignature(mem) && mem.name && (ts.isIdentifier(mem.name) || ts.isStringLiteral(mem.name))) {
-        const info = classifyFieldType(mem.type);
+        const info = classifyFieldType(mem.type, env);
         fields.push({
           name: mem.name.text,
           optional: Boolean(mem.questionToken),
@@ -822,15 +964,54 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
     return fields;
   };
 
-  const resolveObjectTypeFields = (typeNode: TsType.TypeNode | undefined, depth = 0): DecimalObjectFieldMeta[] => {
-    if (!typeNode || depth > 4) return [];
-    if (ts.isParenthesizedTypeNode(typeNode)) return resolveObjectTypeFields(typeNode.type, depth + 1);
-    if (ts.isTypeLiteralNode(typeNode)) return extractMembersToFields(typeNode.members);
+  const resolveInterfaceFields = (
+    iface: TsType.InterfaceDeclaration,
+    env: PerturbFileTypeEnv,
+    depth: number,
+    visitedIfaces: Set<string>,
+  ): DecimalObjectFieldMeta[] => {
+    if (depth > 6) return [];
+    const key = `${env.absPath || "root"}::iface::${iface.name?.text || ""}`;
+    if (visitedIfaces.has(key)) return [];
+    visitedIfaces.add(key);
+    const byName = new Map<string, DecimalObjectFieldMeta>();
+    if (iface.heritageClauses) {
+      for (const hc of iface.heritageClauses) {
+        if (hc.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+        for (const exprWithArgs of hc.types) {
+          if (!ts.isIdentifier(exprWithArgs.expression)) continue;
+          const baseName = exprWithArgs.expression.text;
+          const resolvedBase = resolveNamedTypeDecl(baseName, env, depth + 1);
+          if (!resolvedBase) continue;
+          const baseFields = resolvedBase.kind === "interface"
+            ? resolveInterfaceFields(resolvedBase.node, resolvedBase.env, depth + 1, visitedIfaces)
+            : resolveObjectTypeFields(resolvedBase.node, resolvedBase.env, depth + 1, visitedIfaces);
+          for (const bf of baseFields) {
+            byName.set(bf.name, bf);
+          }
+        }
+      }
+    }
+    for (const ownField of extractMembersToFields(iface.members, env)) {
+      byName.set(ownField.name, ownField);
+    }
+    return [...byName.values()];
+  };
+
+  const resolveObjectTypeFields = (
+    typeNode: TsType.TypeNode | undefined,
+    env: PerturbFileTypeEnv = rootEnv,
+    depth = 0,
+    visitedIfaces = new Set<string>(),
+  ): DecimalObjectFieldMeta[] => {
+    if (!typeNode || depth > 6) return [];
+    if (ts.isParenthesizedTypeNode(typeNode)) return resolveObjectTypeFields(typeNode.type, env, depth + 1, visitedIfaces);
+    if (ts.isTypeLiteralNode(typeNode)) return extractMembersToFields(typeNode.members, env);
     if (ts.isIntersectionTypeNode(typeNode)) {
       const merged: DecimalObjectFieldMeta[] = [];
       const seen = new Set<string>();
       for (const part of typeNode.types) {
-        for (const f of resolveObjectTypeFields(part, depth + 1)) {
+        for (const f of resolveObjectTypeFields(part, env, depth + 1, visitedIfaces)) {
           if (!seen.has(f.name)) {
             seen.add(f.name);
             merged.push(f);
@@ -841,10 +1022,13 @@ function inspectModuleAstForPerturb(source: string, filePath: string): AstModule
     }
     if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
       const name = typeNode.typeName.text;
-      const iface = localInterfaces.get(name);
-      if (iface) return extractMembersToFields(iface.members);
-      const alias = localTypeAliases.get(name);
-      if (alias) return resolveObjectTypeFields(alias, depth + 1);
+      const resolved = resolveNamedTypeDecl(name, env, depth + 1);
+      if (resolved) {
+        if (resolved.kind === "interface") {
+          return resolveInterfaceFields(resolved.node, resolved.env, depth + 1, visitedIfaces);
+        }
+        return resolveObjectTypeFields(resolved.node, resolved.env, depth + 1, visitedIfaces);
+      }
     }
     return [];
   };
@@ -1075,7 +1259,7 @@ async function runCrashReopenSweep(
   let checked = 0;
 
   for (const file of files) {
-    const ast = inspectModuleAstForPerturb(file.source, file.relPath);
+    const ast = inspectModuleAstForPerturb(file.source, file.relPath, file.loadPath);
     if (ast.reopenCandidates.length === 0) continue;
 
     let mod: Record<string, unknown>;
@@ -1247,11 +1431,25 @@ function synthesizeDefaultOptionBag(
 ): Record<string, unknown> {
   const bag: Record<string, unknown> = {};
   for (const f of fields) {
+    if (f.kind === "array") {
+      if (!f.optional) bag[f.name] = [];
+      continue;
+    }
     if (f.literalValues && f.literalValues.length > 0) {
       bag[f.name] = f.literalValues[overrideLiteralIdx % f.literalValues.length];
       continue;
     }
     const lower = f.name.toLowerCase();
+    // Leave optional numeric fields undefined so auxiliary fields (e.g. `shippingCents?: number`, `flatFee?: number`)
+    // never shift baseline `out0` away from `100` in Mode B (bpsField is passed explicitly by Mode B).
+    if (
+      f.optional
+      && (f.kind === "number"
+        || (f.kind === "unknown"
+          && /cents|minor|subunit|penny|amount|price|total|subtotal|cost|fee|value|major|dollars|bps|basis|rate|pct|percent|qty|quantity|count|units|scale|digits|precision|decimals/.test(lower)))
+    ) {
+      continue;
+    }
     if (f.kind === "boolean" || /^(?:is|has|include|enable|apply|round|taxable|exempt)/.test(lower)) {
       bag[f.name] = false;
     } else if (f.kind === "string" || /currency|ccy|mode|type|country|region|code|sku|id|name/.test(lower)) {
@@ -1285,7 +1483,7 @@ async function runDecimalMidpointSweep(
   const Decimal = getLazyDecimal();
 
   for (const file of files) {
-    const ast = inspectModuleAstForPerturb(file.source, file.relPath);
+    const ast = inspectModuleAstForPerturb(file.source, file.relPath, file.loadPath);
     if (ast.decimalCandidates.length === 0) continue;
 
     let mod: Record<string, unknown>;
@@ -1302,12 +1500,16 @@ async function runDecimalMidpointSweep(
       // Options-object signature support (e.g. `calculateItemTotal(input: { unitCents, qty, discountBps?, taxMode })`)
       if (cand.paramNames.length === 1 && cand.objectFields.length > 0) {
         const baseBag = synthesizeDefaultOptionBag(cand.objectFields, 0);
-        const majorField = cand.objectFields.find(
-          (f) =>
-            !/cents|minor|bps|basis|qty|quantity|count|scale|digits|precision/i.test(f.name)
-            && (f.kind === "number" || /amount|price|major|dollars|cost|fee|value|total|subtotal/i.test(f.name)),
-        );
-        const centsField = cand.objectFields.find((f) => /cents|minor|subunit/i.test(f.name));
+        const isMajorCandidate = (f: DecimalObjectFieldMeta): boolean =>
+          f.kind !== "array"
+          && !/cents|minor|bps|basis|qty|quantity|count|scale|digits|precision/i.test(f.name)
+          && (f.kind === "number" || /amount|price|major|dollars|cost|fee|value|total|subtotal/i.test(f.name));
+        const majorField = cand.objectFields.find((f) => !f.optional && isMajorCandidate(f))
+          ?? cand.objectFields.find(isMajorCandidate);
+        const isCentsCandidate = (f: DecimalObjectFieldMeta): boolean =>
+          f.kind !== "array" && /cents|minor|subunit/i.test(f.name);
+        const centsField = cand.objectFields.find((f) => !f.optional && isCentsCandidate(f))
+          ?? cand.objectFields.find(isCentsCandidate);
         const bpsField = cand.objectFields.find((f) => /bps|basis/i.test(f.name));
 
         let exercised = false;
@@ -1473,8 +1675,6 @@ async function runDecimalMidpointSweep(
         continue;
       }
 
-      checked++;
-
       const factor = new Decimal(10).pow(cand.scale);
       const callWith = (x: number): unknown => {
         if (cand.paramNames.length <= 1) return (fn as (a: number) => unknown)(x);
@@ -1493,6 +1693,7 @@ async function runDecimalMidpointSweep(
       }
       const sanityNum = typeof sanityOut === "string" ? Number(sanityOut) : (typeof sanityOut === "number" ? sanityOut : NaN);
       if (!Number.isFinite(sanityNum)) continue;
+      checked++;
 
       const isToMinorActual = Math.abs(sanityNum - 2 * factor.toNumber()) < 1e-9;
       const isRoundActual = Math.abs(sanityNum - 2) < 1e-9;

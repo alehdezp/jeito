@@ -23,8 +23,9 @@ import { relative, sep } from "node:path";
 import * as nodeUrl from "node:url";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
-import { isDate, isMap, isNativeError, isRegExp, isSet } from "node:util/types";
+import { isArrayBuffer, isDataView, isDate, isMap, isNativeError, isRegExp, isSet, isTypedArray } from "node:util/types";
 import * as vm from "node:vm";
+import type * as TsType from "typescript";
 import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { installResilientLoader, resilientLoadHook, resilientResolveHook, resolveAliasOrExtensionless } from "./codemode-resilient-loader.ts";
 import { createEgoSpaceClient, createEgoTabClient } from "./codemode-ego.ts";
@@ -646,30 +647,30 @@ function rewriteSingleImportClause(clause: string, specLiteral: string): string 
   // `import * as ns`
   const nsOnly = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
   if (nsOnly) {
-    return `const ${nsOnly[1]} = await __import(${specLiteral});`;
+    return `var ${nsOnly[1]} = await __import(${specLiteral});`;
   }
   // `import { ... }`
   const namedOnly = /^\{([\s\S]*)\}$/.exec(trimmed);
   if (namedOnly) {
     const { bindings, allTypeOnly } = parseNamedSpecifiers(namedOnly[1]!);
     if (allTypeOnly || bindings.length === 0) return "";
-    return `const { ${bindings.join(", ")} } = await __import(${specLiteral});`;
+    return `var { ${bindings.join(", ")} } = await __import(${specLiteral});`;
   }
   // `import def, * as ns`
   const defAndNs = /^([A-Za-z_$][\w$]*)\s*,\s*\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
   if (defAndNs) {
-    return `const ${defAndNs[2]} = await __import(${specLiteral}), ${defAndNs[1]} = (${defAndNs[2]} && "default" in ${defAndNs[2]} ? ${defAndNs[2]}.default : ${defAndNs[2]});`;
+    return `var ${defAndNs[2]} = await __import(${specLiteral}), ${defAndNs[1]} = (${defAndNs[2]} && "default" in ${defAndNs[2]} ? ${defAndNs[2]}.default : ${defAndNs[2]});`;
   }
   // `import def, { ... }`
   const defAndNamed = /^([A-Za-z_$][\w$]*)\s*,\s*\{([\s\S]*)\}$/.exec(trimmed);
   if (defAndNamed) {
     const { bindings } = parseNamedSpecifiers(defAndNamed[2]!);
     const all = [`default: ${defAndNamed[1]}`, ...bindings];
-    return `const { ${all.join(", ")} } = await __import(${specLiteral});`;
+    return `var { ${all.join(", ")} } = await __import(${specLiteral});`;
   }
   // `import def`
   if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) {
-    return `const { default: ${trimmed} } = await __import(${specLiteral});`;
+    return `var { default: ${trimmed} } = await __import(${specLiteral});`;
   }
   return null;
 }
@@ -694,9 +695,226 @@ function applyEdits(code: string, edits: TextEdit[]): string {
   return out;
 }
 
+const VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function resolveTsScriptKind(ts: typeof TsType, filename: string): TsType.ScriptKind {
+  if (/\.tsx$/i.test(filename)) return ts.ScriptKind.TSX;
+  if (/\.jsx$/i.test(filename)) return ts.ScriptKind.JSX;
+  if (/\.[cm]?js$/i.test(filename)) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+function collectBindingPatternNamesAst(ts: typeof TsType, name: TsType.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    if (name.text && !name.text.startsWith("__jeito_")) out.add(name.text);
+    return;
+  }
+  if (ts.isObjectBindingPattern(name)) {
+    for (const el of name.elements) {
+      collectBindingPatternNamesAst(ts, el.name, out);
+    }
+    return;
+  }
+  if (ts.isArrayBindingPattern(name)) {
+    for (const el of name.elements) {
+      if (ts.isBindingElement(el)) {
+        collectBindingPatternNamesAst(ts, el.name, out);
+      }
+    }
+  }
+}
+
+function hasDeclareModifierAst(ts: typeof TsType, node: TsType.Node): boolean {
+  const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+  return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword));
+}
+
+/** AST-exact extraction of 100% of top-level bound identifier names (imports, multi-line destructuring, vars, functions, classes, enums, export default). */
+function extractTopLevelBoundNamesAst(code: string, filename = "cell.ts"): Set<string> {
+  const out = new Set<string>();
+  const ts = getTypeScriptSync();
+  if (!ts) return out;
+  const sf = ts.createSourceFile(filename, code, ts.ScriptTarget.ESNext, true, resolveTsScriptKind(ts, filename));
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt)) {
+      const ic = stmt.importClause;
+      if (!ic || ic.isTypeOnly) continue;
+      if (ic.name && ic.name.text && !ic.name.text.startsWith("__jeito_")) {
+        out.add(ic.name.text);
+      }
+      const nb = ic.namedBindings;
+      if (nb) {
+        if (ts.isNamespaceImport(nb)) {
+          if (nb.name.text && !nb.name.text.startsWith("__jeito_")) out.add(nb.name.text);
+        } else if (ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (el.isTypeOnly) continue;
+            if (el.name.text && !el.name.text.startsWith("__jeito_")) out.add(el.name.text);
+          }
+        }
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      if (hasDeclareModifierAst(ts, stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        collectBindingPatternNamesAst(ts, decl.name, out);
+      }
+      continue;
+    }
+    if (ts.isFunctionDeclaration(stmt)) {
+      if (hasDeclareModifierAst(ts, stmt) || !stmt.body) continue;
+      if (stmt.name?.text && !stmt.name.text.startsWith("__jeito_")) out.add(stmt.name.text);
+      continue;
+    }
+    if (ts.isClassDeclaration(stmt)) {
+      if (hasDeclareModifierAst(ts, stmt)) continue;
+      if (stmt.name?.text && !stmt.name.text.startsWith("__jeito_")) out.add(stmt.name.text);
+      continue;
+    }
+    if (ts.isEnumDeclaration(stmt)) {
+      if (hasDeclareModifierAst(ts, stmt)) continue;
+      if (stmt.name?.text && !stmt.name.text.startsWith("__jeito_")) out.add(stmt.name.text);
+      continue;
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      out.add("__default");
+    }
+  }
+  return out;
+}
+
+/** AST-exact `import.meta` -> `__jeito_import_meta` rewrite preserving 1:1 lines and never corrupting regex literals, strings, or comments. */
+function rewriteImportMetaAst(code: string, filename = "cell.ts"): string {
+  if (!code.includes("import") || !code.includes("meta")) return code;
+  const ts = getTypeScriptSync();
+  if (!ts) return code;
+  const sf = ts.createSourceFile(filename, code, ts.ScriptTarget.ESNext, true, resolveTsScriptKind(ts, filename));
+  const edits: TextEdit[] = [];
+  const visit = (node: TsType.Node): void => {
+    if (
+      node.kind === ts.SyntaxKind.MetaProperty
+      && (node as TsType.MetaProperty).keywordToken === ts.SyntaxKind.ImportKeyword
+    ) {
+      const start = node.getStart(sf);
+      const end = node.getEnd();
+      const orig = code.slice(start, end);
+      edits.push({
+        start,
+        end,
+        replacement: padNewlines("__jeito_import_meta", orig),
+      });
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return applyEdits(code, edits);
+}
+
+/** Return true if `identName` is eagerly referenced at top level before `declStart` (outside lazy function/method bodies). */
+function isIdentReferencedEagerlyBeforeAst(
+  ts: typeof TsType,
+  sf: TsType.SourceFile,
+  identName: string,
+  declStart: number,
+): boolean {
+  let found = false;
+  const visit = (node: TsType.Node): void => {
+    if (found) return;
+    if (node.getStart(sf) >= declStart) return;
+    if (
+      ts.isFunctionDeclaration(node)
+      || ts.isFunctionExpression(node)
+      || ts.isArrowFunction(node)
+      || ts.isMethodDeclaration(node)
+      || ts.isGetAccessorDeclaration(node)
+      || ts.isSetAccessorDeclaration(node)
+      || ts.isConstructorDeclaration(node)
+    ) {
+      return;
+    }
+    if (ts.isIdentifier(node) && node.text === identName) {
+      const parent = node.parent;
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) return;
+      if (parent && ts.isPropertyAssignment(parent) && parent.name === node) return;
+      if (parent && ts.isBindingElement(parent) && parent.propertyName === node) return;
+      if (parent && ts.isLabeledStatement(parent) && parent.label === node) return;
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const stmt of sf.statements) {
+    if (stmt.getStart(sf) >= declStart) break;
+    visit(stmt);
+    if (found) return true;
+  }
+  return false;
+}
+
+/**
+ * AST-exact top-level declaration rewrite on stripped JS (`node.parent === sourceFile`):
+ * - `const` -> `var  ` (exact 1:1 line AND column!)
+ * - `let`   -> `var`   (exact 1:1 line AND column!)
+ * - `class Name ...` -> `var Name = class Name ...;` (exact 1:1 line!)
+ * - `function Name ...` -> `var Name = function Name ...;` when not eagerly called before declaration (exact 1:1 line!)
+ * Keeps all block-scoped/loop `const`/`let` untouched and enables single-context V8 slot transactions with zero vm.Context rebuilds.
+ */
+function rewriteTopLevelDeclsToVarAst(code: string, filename = "cell.js"): string {
+  const ts = getTypeScriptSync();
+  if (!ts) return code;
+  const sf = ts.createSourceFile(filename, code, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const edits: TextEdit[] = [];
+  const nextNonWsIsSemi = (pos: number): boolean => {
+    let i = pos;
+    while (i < code.length && (code[i] === " " || code[i] === "\t")) i++;
+    return code[i] === ";";
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      const flags = stmt.declarationList.flags;
+      const isUsing = Boolean(flags & ts.NodeFlags.Using);
+      if (isUsing) continue;
+      const isConst = Boolean(flags & ts.NodeFlags.Const);
+      const isLet = Boolean(flags & ts.NodeFlags.Let);
+      if (!isConst && !isLet) continue;
+      const kwStart = stmt.declarationList.getStart(sf);
+      if (isConst && code.slice(kwStart, kwStart + 5) === "const") {
+        edits.push({ start: kwStart, end: kwStart + 5, replacement: "var  " });
+      } else if (isLet && code.slice(kwStart, kwStart + 3) === "let") {
+        edits.push({ start: kwStart, end: kwStart + 3, replacement: "var" });
+      }
+      continue;
+    }
+    if (ts.isClassDeclaration(stmt) && stmt.name?.text) {
+      const start = stmt.getStart(sf);
+      const end = stmt.getEnd();
+      edits.push({ start, end: start, replacement: `var ${stmt.name.text} = ` });
+      if (!nextNonWsIsSemi(end)) {
+        edits.push({ start: end, end, replacement: ";" });
+      }
+      continue;
+    }
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text && stmt.body) {
+      const start = stmt.getStart(sf);
+      if (!isIdentReferencedEagerlyBeforeAst(ts, sf, stmt.name.text, start)) {
+        const end = stmt.getEnd();
+        edits.push({ start, end: start, replacement: `var ${stmt.name.text} = ` });
+        if (!nextNonWsIsSemi(end)) {
+          edits.push({ start: end, end, replacement: ";" });
+        }
+      }
+      continue;
+    }
+  }
+  return applyEdits(code, edits);
+}
+
 /** Rewrite top-level static `import` statements and strip leading `export` keywords with 1:1 line fidelity. */
-function rewriteImportsAndExports(code: string): string {
-  const tokens = scanTokens(code);
+function rewriteImportsAndExports(code: string, filename = "cell.ts"): string {
+  const withMeta = rewriteImportMetaAst(code, filename);
+  const tokens = scanTokens(withMeta);
   const edits: TextEdit[] = [];
 
   for (let t = 0; t < tokens.length; t++) {
@@ -710,20 +928,8 @@ function rewriteImportsAndExports(code: string): string {
     if (tok.text === "import") {
       const next = tokens[t + 1];
       if (!next) continue;
-      // Shim `import.meta` (`import.meta.url`, `import.meta.dirname`, etc.) cleanly inside V8 REPL vm.Context
-      if (next.text === ".") {
-        const metaTok = tokens[t + 2];
-        if (metaTok && metaTok.kind === "ident" && metaTok.text === "meta") {
-          const orig = code.slice(tok.start, metaTok.end);
-          edits.push({
-            start: tok.start,
-            end: metaTok.end,
-            replacement: padNewlines("__jeito_import_meta", orig),
-          });
-          t += 2;
-        }
-        continue;
-      }
+      // `import.meta` is handled AST-exactly by `rewriteImportMetaAst` above so regex literals are never corrupted.
+      if (next.text === ".") continue;
       // Rewrite dynamic `import(...)` 1:1 to `__import(...)` at any depth (skipping method definitions `import(...) {`)
       if (next.text === "(") {
         if (prev?.text === "function") continue;
@@ -760,7 +966,7 @@ function rewriteImportsAndExports(code: string): string {
         }
         if (tokens[endTokIdx + 1]?.text === ";") endTokIdx++;
         const endPos = tokens[endTokIdx]!.end;
-        const orig = code.slice(tok.start, endPos);
+        const orig = withMeta.slice(tok.start, endPos);
         const repl = padNewlines(`await __import(${next.text});`, orig);
         edits.push({ start: tok.start, end: endPos, replacement: repl });
         t = endTokIdx;
@@ -794,8 +1000,8 @@ function rewriteImportsAndExports(code: string): string {
       if (tokens[endTokIdx + 1]?.text === ";") endTokIdx++;
 
       const endPos = tokens[endTokIdx]!.end;
-      const clause = code.slice(tok.end, tokens[fromIdx]!.start);
-      const orig = code.slice(tok.start, endPos);
+      const clause = withMeta.slice(tok.end, tokens[fromIdx]!.start);
+      const orig = withMeta.slice(tok.start, endPos);
       const rewritten = rewriteSingleImportClause(clause, specTok.text);
       if (rewritten !== null) {
         const repl = rewritten === "" ? spacesPreservingNewlines(orig) : padNewlines(rewritten, orig);
@@ -819,7 +1025,7 @@ function rewriteImportsAndExports(code: string): string {
         }
         if (tokens[endTokIdx + 1]?.text === ";") endTokIdx++;
         const endPos = tokens[endTokIdx]!.end;
-        edits.push({ start: tok.start, end: endPos, replacement: spacesPreservingNewlines(code.slice(tok.start, endPos)) });
+        edits.push({ start: tok.start, end: endPos, replacement: spacesPreservingNewlines(withMeta.slice(tok.start, endPos)) });
         t = endTokIdx;
         continue;
       }
@@ -832,7 +1038,7 @@ function rewriteImportsAndExports(code: string): string {
           let endTokIdx = k + 1;
           if (tokens[endTokIdx + 1]?.text === ";") endTokIdx++;
           const endPos = tokens[endTokIdx]!.end;
-          const orig = code.slice(tok.start, endPos);
+          const orig = withMeta.slice(tok.start, endPos);
           edits.push({
             start: tok.start,
             end: endPos,
@@ -866,10 +1072,10 @@ function rewriteImportsAndExports(code: string): string {
           edits.push({
             start: tok.start,
             end: next.end,
-            replacement: spacesPreservingNewlines(code.slice(tok.start, next.end)),
+            replacement: spacesPreservingNewlines(withMeta.slice(tok.start, next.end)),
           });
         } else if (afterDefault) {
-          // `export default <expr>` -> `const __default = (<expr>)` preserving 1:1 newlines
+          // `export default <expr>` -> `var __default = (<expr>)` preserving 1:1 newlines
           let exprEndIdx = t + 2;
           const STMT_STARTERS = new Set([
             "const", "let", "var", "return", "import", "export", "function", "class",
@@ -890,7 +1096,7 @@ function rewriteImportsAndExports(code: string): string {
             }
             if (k > t + 2 && tk.depth === 0) {
               const prevTk = tokens[k - 1]!;
-              const hasNl = /[\r\n]/.test(code.slice(prevTk.end, tk.start));
+              const hasNl = /[\r\n]/.test(withMeta.slice(prevTk.end, tk.start));
               if (
                 hasNl &&
                 !CONTINUING_PREV.has(prevTk.text) &&
@@ -903,11 +1109,11 @@ function rewriteImportsAndExports(code: string): string {
             exprEndIdx = k;
           }
           const exprEndPos = tokens[exprEndIdx]!.end;
-          const headerOrig = code.slice(tok.start, next.end);
+          const headerOrig = withMeta.slice(tok.start, next.end);
           edits.push({
             start: tok.start,
             end: next.end,
-            replacement: padNewlines("const __default = (", headerOrig),
+            replacement: padNewlines("var __default = (", headerOrig),
           });
           edits.push({
             start: exprEndPos,
@@ -933,7 +1139,7 @@ function rewriteImportsAndExports(code: string): string {
     }
   }
 
-  return applyEdits(code, edits);
+  return applyEdits(withMeta, edits);
 }
 
 interface TransformSourceMapInfo {
@@ -1158,7 +1364,7 @@ function extractTopLevelDeclaredNames(tokens: readonly ScanToken[]): string[] {
 const ER_SYNCED_SYM = Symbol.for("jeito.v8repl.erSynced.v1");
 
 /** Find top-level (`fnDepth === 0`) `return` statements and unwrap a trailing `return expr;` into `(expr)` preserving 1:1 line & col. */
-function unwrapTopLevelReturn(code: string): {
+function unwrapTopLevelReturn(code: string, extraDeclaredNames?: readonly string[]): {
   code: string;
   wrappedEarlyReturn: boolean;
   line0PrefixLen: number;
@@ -1220,7 +1426,7 @@ function unwrapTopLevelReturn(code: string): {
     // Early or control-flow top-level return: wrap untouched `code` with an outer `try/finally`
     // whose closure syncs top-level declarations to `globalThis` AFTER user `finally` blocks run,
     // preserving 1:1 line numbers with zero statement-injection edits.
-    const declaredNames = extractTopLevelDeclaredNames(tokens);
+    const declaredNames = [...new Set([...(extraDeclaredNames ?? []), ...extractTopLevelDeclaredNames(tokens)])];
     if (declaredNames.length === 0) {
       const prefix = "await (async () => {";
       return {
@@ -1284,22 +1490,26 @@ export interface PreparedReplCode {
   filename: string;
   wrappedEarlyReturn: boolean;
   earlyReturnDeclaredNames: string[];
+  topLevelBoundNames: string[];
   sourceMap?: TransformSourceMapInfo;
 }
 
 /**
  * 1:1 line-exact (and column-exact) code preparation for Node 24 V8 `replMode: true`:
  * 1. Transpiles `r'''...'''` / `r"""..."""` raw string literals (1:1 lines)
- * 2. Rewrites top-level static `import` -> `const ... = await __import(...)` (1:1 lines)
- * 3. Strips leading top-level `export ` / rewrites `export default <expr>` (1:1 lines)
+ * 2. Extracts 100% of top-level bound identifier names via TS AST & rewrites `import.meta` AST-exactly
+ * 3. Rewrites top-level static `import` -> `var ... = await __import(...)` & strips `export ` (1:1 lines)
  * 4. Strips TypeScript types inside a 0-newline wrapper (1:1 lines & columns, plus SourceMap on `mode: "transform"`)
- * 5. Unwraps trailing depth-0 `return expr;` -> `;     (expr)` so top-level `const`/`let`/`class` persist in REPL
+ * 5. Rewrites top-level `const`/`let`/`class`/`function` -> `var` slots via TS AST (1:1 lines, zero context rebuilds)
+ * 6. Unwraps trailing depth-0 `return expr;` -> `;     (expr)` so top-level bindings persist in REPL
  */
 export function prepareReplCode(code: string, filename = "cell.ts"): PreparedReplCode {
   const step1 = transpileCodemodeRawLiterals(code);
-  const step2 = rewriteImportsAndExports(step1);
+  const topLevelBoundNames = [...extractTopLevelBoundNamesAst(step1, filename)];
+  const step2 = rewriteImportsAndExports(step1, filename);
   const step3 = stripTypesPreserveLines(step2);
-  const step4 = unwrapTopLevelReturn(step3.code);
+  const step3b = rewriteTopLevelDeclsToVarAst(step3.code, filename);
+  const step4 = unwrapTopLevelReturn(step3b, topLevelBoundNames);
   if (step3.sourceMap) {
     step3.sourceMap.earlyReturnLine0PrefixLen = step4.line0PrefixLen;
   }
@@ -1310,6 +1520,7 @@ export function prepareReplCode(code: string, filename = "cell.ts"): PreparedRep
     filename: safeFilename,
     wrappedEarlyReturn: step4.wrappedEarlyReturn,
     earlyReturnDeclaredNames: step4.earlyReturnDeclaredNames,
+    topLevelBoundNames,
     sourceMap: step3.sourceMap,
   };
 }
@@ -1335,6 +1546,7 @@ interface EvalCallContext {
   staleNotices?: string[];
   recentToolResults?: Map<string, unknown>;
   gitRefShaCache?: Map<string, string>;
+  clearedNames: Set<string>;
 }
 
 const evalAls = new AsyncLocalStorage<EvalCallContext>();
@@ -1785,15 +1997,19 @@ function resolveHashSubpath(specifier: string, startDir: string): string | null 
 }
 
 let cachedTs: typeof import("typescript") | null | undefined;
-async function loadTypeScriptLazy(): Promise<typeof import("typescript") | null> {
+function getTypeScriptSync(): typeof import("typescript") | null {
   if (cachedTs !== undefined) return cachedTs;
   try {
-    const mod = await import("typescript");
+    const req = createRequire(import.meta.url);
+    const mod = req("typescript");
     cachedTs = ((mod as any).default ?? mod) || null;
   } catch {
     cachedTs = null;
   }
   return cachedTs ?? null;
+}
+async function loadTypeScriptLazy(): Promise<typeof import("typescript") | null> {
+  return getTypeScriptSync();
 }
 
 function isNodeModulesPath(filePath: string): boolean {
@@ -2780,18 +2996,58 @@ function toIpcSafeValue(value: unknown, seen = new WeakSet<object>(), depth = 0)
 // Cross-Realm Plain-Object / Built-in Normalizer for V8 `assert`
 // ---------------------------------------------------------------------------
 
+const knownVmObjectPrototypes = new WeakSet<object>();
+
+const HOST_TYPED_ARRAY_CTORS: Record<string, new (buf: ArrayBuffer) => ArrayBufferView> = {
+  "[object Int8Array]": Int8Array,
+  "[object Uint8Array]": Uint8Array,
+  "[object Uint8ClampedArray]": Uint8ClampedArray,
+  "[object Int16Array]": Int16Array,
+  "[object Uint16Array]": Uint16Array,
+  "[object Int32Array]": Int32Array,
+  "[object Uint32Array]": Uint32Array,
+  "[object Float32Array]": Float32Array,
+  "[object Float64Array]": Float64Array,
+  "[object BigInt64Array]": BigInt64Array,
+  "[object BigUint64Array]": BigUint64Array,
+  ...((globalThis as any).Float16Array ? { "[object Float16Array]": (globalThis as any).Float16Array } : {}),
+};
+
+function copyExtraEnumerableOwnProps(
+  src: object,
+  dest: object,
+  seen: WeakMap<object, unknown>,
+  skipArrayIndices = false,
+  arrayLen = 0,
+): void {
+  for (const key of Reflect.ownKeys(src)) {
+    if (skipArrayIndices) {
+      if (key === "length") continue;
+      if (typeof key === "string") {
+        const idx = Number(key);
+        if (Number.isInteger(idx) && idx >= 0 && idx < arrayLen && String(idx) === key) continue;
+      }
+    }
+    const desc = Object.getOwnPropertyDescriptor(src, key);
+    if (!desc || !desc.enumerable) continue;
+    (dest as Record<PropertyKey, unknown>)[key] = normalizeForCrossRealmAssert(
+      (src as Record<PropertyKey, unknown>)[key],
+      seen,
+    );
+  }
+}
+
 function isCrossRealmPlainObject(val: object): boolean {
   const proto = Object.getPrototypeOf(val);
   if (proto === null) return false;
-  if (proto === Object.prototype) return true;
-  return Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(val) === "[object Object]";
+  return proto === Object.prototype || knownVmObjectPrototypes.has(proto);
 }
 
 function isPlainContainerForWorldState(val: unknown): val is Record<string, unknown> {
   if (!val || typeof val !== "object") return false;
   const proto = Object.getPrototypeOf(val);
-  if (proto === null || proto === Object.prototype) return true;
-  return Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(val) === "[object Object]";
+  if (proto === null || proto === Object.prototype || knownVmObjectPrototypes.has(proto)) return true;
+  return false;
 }
 
 function normalizeForCrossRealmAssert(val: unknown, seen = new WeakMap<object, unknown>()): unknown {
@@ -2804,13 +3060,59 @@ function normalizeForCrossRealmAssert(val: unknown, seen = new WeakMap<object, u
     for (let i = 0; i < obj.length; i++) {
       if (i in obj) out[i] = normalizeForCrossRealmAssert(obj[i], seen);
     }
+    copyExtraEnumerableOwnProps(obj, out, seen, true, obj.length);
     return out;
   }
+  if (Buffer.isBuffer(obj)) {
+    return obj;
+  }
+  if (isArrayBuffer(obj)) {
+    const ab = obj as ArrayBuffer;
+    if ((ab as unknown) instanceof ArrayBuffer) return ab;
+    const hostAb = new ArrayBuffer(ab.byteLength);
+    new Uint8Array(hostAb).set(new Uint8Array(ab));
+    seen.set(ab, hostAb);
+    copyExtraEnumerableOwnProps(ab, hostAb, seen);
+    return hostAb;
+  }
+  if (isDataView(obj)) {
+    const view = obj as DataView;
+    if ((view as unknown) instanceof DataView) return view;
+    const hostAb = new ArrayBuffer(view.byteLength);
+    new Uint8Array(hostAb).set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+    const dv = new DataView(hostAb);
+    seen.set(view, dv);
+    copyExtraEnumerableOwnProps(view, dv, seen);
+    return dv;
+  }
+  if (isTypedArray(obj)) {
+    const tag = Object.prototype.toString.call(obj);
+    const HostCtor = HOST_TYPED_ARRAY_CTORS[tag];
+    if (HostCtor && !(obj instanceof HostCtor)) {
+      const ta = obj as ArrayBufferView & { length: number };
+      const hostAb = new ArrayBuffer(ta.byteLength);
+      new Uint8Array(hostAb).set(new Uint8Array(ta.buffer, ta.byteOffset, ta.byteLength));
+      const copy = new HostCtor(hostAb);
+      seen.set(obj, copy);
+      copyExtraEnumerableOwnProps(obj, copy, seen, true, ta.length);
+      return copy;
+    }
+    return obj;
+  }
   if (isDate(obj)) {
-    return obj instanceof Date ? obj : new Date((obj as Date).getTime());
+    if (obj instanceof Date) return obj;
+    const copy = new Date((obj as Date).getTime());
+    seen.set(obj, copy);
+    copyExtraEnumerableOwnProps(obj, copy, seen);
+    return copy;
   }
   if (isRegExp(obj)) {
-    return obj instanceof RegExp ? obj : new RegExp((obj as RegExp).source, (obj as RegExp).flags);
+    if (obj instanceof RegExp) return obj;
+    const copy = new RegExp((obj as RegExp).source, (obj as RegExp).flags);
+    copy.lastIndex = (obj as RegExp).lastIndex;
+    seen.set(obj, copy);
+    copyExtraEnumerableOwnProps(obj, copy, seen);
+    return copy;
   }
   if (isMap(obj)) {
     const out = new Map<unknown, unknown>();
@@ -2818,6 +3120,7 @@ function normalizeForCrossRealmAssert(val: unknown, seen = new WeakMap<object, u
     for (const [k, v] of (obj as Map<unknown, unknown>).entries()) {
       out.set(normalizeForCrossRealmAssert(k, seen), normalizeForCrossRealmAssert(v, seen));
     }
+    copyExtraEnumerableOwnProps(obj, out, seen);
     return out;
   }
   if (isSet(obj)) {
@@ -2826,16 +3129,19 @@ function normalizeForCrossRealmAssert(val: unknown, seen = new WeakMap<object, u
     for (const v of (obj as Set<unknown>).values()) {
       out.add(normalizeForCrossRealmAssert(v, seen));
     }
+    copyExtraEnumerableOwnProps(obj, out, seen);
+    return out;
+  }
+  if (Object.getPrototypeOf(obj) === null) {
+    const out: Record<PropertyKey, unknown> = Object.create(null);
+    seen.set(obj, out);
+    copyExtraEnumerableOwnProps(obj, out, seen);
     return out;
   }
   if (isCrossRealmPlainObject(obj)) {
     const out: Record<PropertyKey, unknown> = {};
     seen.set(obj, out);
-    for (const key of Reflect.ownKeys(obj)) {
-      const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (!desc || !desc.enumerable) continue;
-      out[key] = normalizeForCrossRealmAssert((obj as Record<PropertyKey, unknown>)[key], seen);
-    }
+    copyExtraEnumerableOwnProps(obj, out, seen);
     return out;
   }
   return val;
@@ -4615,6 +4921,12 @@ export class V8ReplEngine {
     const name = `jeito-repl-main-${++this.ctxSeq}`;
     vm.createContext(this.mainGlobals, { name });
     this.syncErrorConstructors(this.mainGlobals);
+    try {
+      const vmObjProto = vm.runInContext("Object.prototype", this.mainGlobals);
+      if (vmObjProto && typeof vmObjProto === "object") {
+        knownVmObjectPrototypes.add(vmObjProto);
+      }
+    } catch {}
     const cid = this.contextIdByName.get(name);
     if (typeof cid !== "number") {
       throw new Error(`Failed to obtain V8 executionContextId for ${name}`);
@@ -4642,31 +4954,96 @@ export class V8ReplEngine {
     return this.getMemoryStats();
   }
 
-  private rebuildMainContextPreserving(
-    bindingsToKeep: Map<string, unknown>,
-    excludeNames?: ReadonlySet<string>,
-  ): void {
-    this.createFreshMainContext();
-    for (const toolName of ["read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate", "jobs"]) {
-      if (this.excludedTools.has(toolName)) {
-        delete this.mainGlobals[toolName];
+  private getGlobalSlotDescriptor(name: string): PropertyDescriptor | undefined {
+    if (!VALID_IDENT_RE.test(name)) return undefined;
+    const desc = Object.getOwnPropertyDescriptor(this.mainGlobals, name);
+    if (desc) return desc;
+    try {
+      const existsInVm = vm.runInContext(
+        `Object.prototype.hasOwnProperty.call(globalThis, ${JSON.stringify(name)})`,
+        this.mainGlobals,
+      );
+      if (existsInVm) {
+        return { value: this.mainGlobals[name], writable: true, enumerable: true, configurable: true };
       }
-    }
-    for (const [k, v] of bindingsToKeep.entries()) {
-      if (this.internalKeys.has(k) || excludeNames?.has(k)) continue;
+    } catch {}
+    return undefined;
+  }
+
+  private seedConfigurableGlobalSlot(name: string): void {
+    if (!VALID_IDENT_RE.test(name)) return;
+    const keyLit = JSON.stringify(name);
+    try {
+      vm.runInContext(
+        `(() => {
+          const k = ${keyLit};
+          const d = Object.getOwnPropertyDescriptor(globalThis, k);
+          if (!d || (d.configurable && d.get && !d.set)) {
+            Object.defineProperty(globalThis, k, { value: undefined, writable: true, enumerable: true, configurable: true });
+          }
+        })()`,
+        this.mainGlobals,
+      );
+    } catch {}
+  }
+
+  private setGlobalSlotValueInPlace(name: string, value: unknown): void {
+    if (!VALID_IDENT_RE.test(name)) return;
+    const keyLit = JSON.stringify(name);
+    const slotKey = "__jeito_slot_val";
+    try {
+      Object.defineProperty(this.mainGlobals, slotKey, {
+        value,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
       try {
-        Object.defineProperty(this.mainGlobals, k, {
-          value: v,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-        this.lexicalMirror[k] = v;
-      } catch {}
+        vm.runInContext(`globalThis[${keyLit}] = globalThis[${JSON.stringify(slotKey)}]`, this.mainGlobals);
+      } finally {
+        try { delete this.mainGlobals[slotKey]; } catch {}
+      }
+      this.mainGlobals[name] = value;
+    } catch {}
+  }
+
+  private deleteGlobalSlotInPlace(name: string): void {
+    if (!VALID_IDENT_RE.test(name)) return;
+    const keyLit = JSON.stringify(name);
+    try {
+      const deleted = vm.runInContext(`delete globalThis[${keyLit}]`, this.mainGlobals);
+      if (!deleted) {
+        try { vm.runInContext(`globalThis[${keyLit}] = undefined`, this.mainGlobals); } catch {}
+      }
+    } catch {}
+    try {
+      delete this.mainGlobals[name];
+    } catch {}
+    try {
+      delete this.lexicalMirror[name];
+    } catch {}
+  }
+
+  private restoreGlobalSlotInPlace(
+    name: string,
+    snap: { existed: boolean; desc?: PropertyDescriptor; value: unknown },
+  ): void {
+    if (!VALID_IDENT_RE.test(name)) return;
+    if (!snap.existed) {
+      this.deleteGlobalSlotInPlace(name);
+      return;
     }
+    try {
+      if (snap.desc && (snap.desc.get || snap.desc.set)) {
+        Object.defineProperty(this.mainGlobals, name, snap.desc);
+      } else {
+        this.setGlobalSlotValueInPlace(name, snap.value);
+      }
+    } catch {}
   }
 
   private clearBindings(name?: string | readonly string[]): { ok: true; cleared: string[] } {
+    const activeAls = evalAls.getStore();
     const current = new Map<string, unknown>();
     for (const k of Object.keys(this.mainGlobals)) {
       if (!this.internalKeys.has(k)) current.set(k, this.mainGlobals[k]);
@@ -4678,7 +5055,10 @@ export class V8ReplEngine {
       const cleared = [...new Set([...this.heapBindings.keys(), ...current.keys()])];
       this.heapBindings.clear();
       this.trackedPatches.clear();
-      this.rebuildMainContextPreserving(new Map());
+      for (const k of cleared) {
+        this.deleteGlobalSlotInPlace(k);
+        activeAls?.clearedNames.add(k);
+      }
       this.persistHeapSnapshotToDisk(new Map());
       return { ok: true, cleared };
     }
@@ -4691,8 +5071,16 @@ export class V8ReplEngine {
       }
       this.heapBindings.delete(t);
       current.delete(t);
+      if (this.internalKeys.has(t)) {
+        const origDesc = Object.getOwnPropertyDescriptor(this.baseGlobals, t);
+        if (origDesc) {
+          try { Object.defineProperty(this.mainGlobals, t, origDesc); } catch {}
+        }
+      } else {
+        this.deleteGlobalSlotInPlace(t);
+      }
+      activeAls?.clearedNames.add(t);
     }
-    this.rebuildMainContextPreserving(current, targetSet);
     this.persistHeapSnapshotToDisk(current);
     return { ok: true, cleared };
   }
@@ -4805,7 +5193,8 @@ export class V8ReplEngine {
         if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
         if (this.internalKeys.has(name) || isSensitiveKeyName(name) || SENSITIVE_HEAP_BINDING_NAME_RE.test(name)) continue;
         const safeVal = redactSecretsValue(item.value);
-        this.mainGlobals[name] = safeVal;
+        this.seedConfigurableGlobalSlot(name);
+        this.setGlobalSlotValueInPlace(name, safeVal);
         this.lexicalMirror[name] = safeVal;
         const classified = classifyHeapValue(safeVal);
         this.heapBindings.set(name, {
@@ -5551,7 +5940,13 @@ export class V8ReplEngine {
       volatile: false,
       promptsRead: false,
       reranNames: outerStore?.reranNames ?? new Set<string>(),
+      clearedNames: new Set<string>(),
     };
+    if (!prepared.wrappedEarlyReturn) {
+      for (const boundName of prepared.topLevelBoundNames) {
+        this.seedConfigurableGlobalSlot(boundName);
+      }
+    }
     const res = await evalAls.run(rerunAlsCtx, () =>
       this.session.post("Runtime.evaluate", {
         contextId: this.mainContextId,
@@ -5742,6 +6137,12 @@ export class V8ReplEngine {
     const name = `jeito-repl-child-${++this.ctxSeq}`;
     vm.createContext(childSandbox, { name });
     this.syncErrorConstructors(childSandbox);
+    try {
+      const childVmObjProto = vm.runInContext("Object.prototype", childSandbox);
+      if (childVmObjProto && typeof childVmObjProto === "object") {
+        knownVmObjectPrototypes.add(childVmObjProto);
+      }
+    } catch {}
     const cid = this.contextIdByName.get(name);
     if (typeof cid !== "number") {
       throw new Error(`Failed to obtain V8 child executionContextId for ${name}`);
@@ -5833,6 +6234,7 @@ export class V8ReplEngine {
       wsLoadedNames: new Set<string>(),
       staleNotices: [],
       recentToolResults: new Map<string, unknown>(),
+      clearedNames: new Set<string>(),
     };
 
     if (req.sessionSnapshot) {
@@ -5881,7 +6283,9 @@ export class V8ReplEngine {
       }
     }
     const referencedIdents = !isolated ? extractCodeIdentifiers(req.code) : new Set<string>();
-    const freshlyDeclared = !isolated ? extractFreshlyDeclaredOrImportedNames(req.code) : new Set<string>();
+    const freshlyDeclared = !isolated
+      ? new Set<string>(prepared.topLevelBoundNames)
+      : new Set<string>();
     const staleNotices: string[] = [];
     const upstreamBindingSet = new Set<string>();
     if (!isolated) {
@@ -5903,14 +6307,26 @@ export class V8ReplEngine {
     const targetContextId = isolated ? this.createIsolatedChildContext(alsCtx) : this.mainContextId;
     let evalCtxGen = this.contextGeneration;
     let rolledBackOnFailure = false;
-    let priorLexicalNames: string[] = [];
+    const cellSlotSnapshots = new Map<string, { existed: boolean; desc?: PropertyDescriptor; value: unknown }>();
     if (!isolated) {
-      try {
-        const lexRes = await this.session.post("Runtime.globalLexicalScopeNames", {
-          executionContextId: this.mainContextId,
-        });
-        if (Array.isArray(lexRes.names)) priorLexicalNames = lexRes.names;
-      } catch {}
+      for (const name of prepared.topLevelBoundNames) {
+        if (!VALID_IDENT_RE.test(name) || name.startsWith("__jeito_")) continue;
+        const desc = this.getGlobalSlotDescriptor(name);
+        if (desc) {
+          let value: unknown = undefined;
+          try {
+            value = this.mainGlobals[name];
+          } catch {}
+          cellSlotSnapshots.set(name, { existed: true, desc, value });
+        } else {
+          cellSlotSnapshots.set(name, { existed: false, value: undefined });
+        }
+      }
+      if (!prepared.wrappedEarlyReturn) {
+        for (const name of cellSlotSnapshots.keys()) {
+          this.seedConfigurableGlobalSlot(name);
+        }
+      }
       this.activeMainEvals++;
     }
 
@@ -5944,25 +6360,7 @@ export class V8ReplEngine {
         }
       };
 
-      let res = await runRuntimeEval(targetContextId);
-
-      // Auto-heal cross-cell declaration-kind clashes (e.g. `let x` -> `const x`, `function f` -> `const f`)
-      // by migrating prior live bindings onto configurable globalThis properties and retrying ONCE cleanly.
-      if (!isolated && res.exceptionDetails) {
-        const preDesc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "";
-        const redeclMatch = /Identifier '([A-Za-z_$][\w$]*)' has already been declared/.exec(preDesc);
-        const conflictName = redeclMatch?.[1];
-        if (
-          conflictName
-          && (beforeBindings?.has(conflictName) || priorLexicalNames.includes(conflictName))
-        ) {
-          const exclude = new Set<string>(freshlyDeclared);
-          exclude.add(conflictName);
-          this.rebuildMainContextPreserving(beforeBindings ?? new Map(), exclude);
-          evalCtxGen = this.contextGeneration;
-          res = await runRuntimeEval(this.mainContextId);
-        }
-      }
+      const res = await runRuntimeEval(targetContextId);
 
       if (res.exceptionDetails) {
         const excRemote = res.exceptionDetails.exception;
@@ -6013,17 +6411,23 @@ export class V8ReplEngine {
         }
 
         const memory = this.getMemoryStats();
-        // Transactional rollback on failed cell: never leave half-declared top-level `const`/`let`/`var`/`function`
-        // bindings poisoning subsequent cells or `// @patch` re-runs!
-        if (!isolated && this.contextGeneration === evalCtxGen && freshlyDeclared.size > 0) {
-          this.rebuildMainContextPreserving(beforeBindings ?? new Map());
+        // Single-context in-place transactional rollback on failed cell: restore every top-level bound slot
+        // on the SAME live vm.Context (preserving all existing closures, exported helpers, timers, and s.clear() deletions!).
+        if (!isolated && this.contextGeneration === evalCtxGen && cellSlotSnapshots.size > 0) {
+          for (const [slotName, snap] of cellSlotSnapshots.entries()) {
+            if (alsCtx.clearedNames.has(slotName)) {
+              this.deleteGlobalSlotInPlace(slotName);
+            } else {
+              this.restoreGlobalSlotInPlace(slotName, snap);
+            }
+          }
           rolledBackOnFailure = true;
         }
         let errWorldState: V8WorldState | undefined;
         if (!isolated) {
           try {
             if (!rolledBackOnFailure) await this.syncLexicalMirror();
-            errWorldState = this.collectWorldState(rolledBackOnFailure ? (beforeBindings ?? undefined) : await this.snapshotMainBindings());
+            errWorldState = this.collectWorldState(await this.snapshotMainBindings());
           } catch {
             errWorldState = this.collectWorldState();
           }
@@ -6400,54 +6804,7 @@ function isBindingDeclaredInCode(code: string, name: string): boolean {
  * re-importing/re-declaring a symbol after a repo edit suppresses spurious `[stale: ...]` warnings.
  */
 function extractFreshlyDeclaredOrImportedNames(code: string): Set<string> {
-  const out = new Set<string>();
-  const cleaned = stripJsCommentsForDepScan(code);
-  // 1. Static imports: `import def, { a, b as c } from "..."` / `import * as ns from "..."`
-  const importRe = /(?:^|[;\n])\s*import\s+([^;\n"']+?)\s+from\s+["'][^"']+["']/g;
-  let m: RegExpExecArray | null;
-  while ((m = importRe.exec(cleaned)) !== null) {
-    const clause = m[1]!.trim();
-    if (/^type(?:\s+\{|\s+\*|\s+[A-Za-z_$])/.test(clause)) continue;
-    const nsMatch = /\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(clause);
-    if (nsMatch?.[1]) out.add(nsMatch[1]);
-    const braceIdx = clause.indexOf("{");
-    const head = (braceIdx >= 0 ? clause.slice(0, braceIdx) : clause).replace(/,\s*$/, "").trim();
-    if (head && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(head)) out.add(head);
-    if (braceIdx >= 0) {
-      const closeBrace = clause.indexOf("}", braceIdx);
-      const inner = closeBrace >= 0 ? clause.slice(braceIdx + 1, closeBrace) : clause.slice(braceIdx + 1);
-      for (const part of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
-        if (/^type\s+(?!as\b)/.test(part)) continue;
-        const asM = /^(?:[A-Za-z_$][\w$]*|default)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
-        if (asM?.[1]) out.add(asM[1]);
-        else if (/^[A-Za-z_$][\w$]*$/.test(part)) out.add(part);
-      }
-    }
-  }
-  // 2. Direct top-level declarations: const/let/var/class/function
-  const directDeclRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let|var|class|(?:async[ \t]+)?function\*?)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
-  while ((m = directDeclRe.exec(cleaned)) !== null) {
-    if (m[1]) out.add(m[1]);
-  }
-  // 3. Object destructuring declarations: `const { a, b: c = 1 } = ...`
-  const objDestrRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]*\{([^}\r\n]+)\}[ \t]*=/g;
-  while ((m = objDestrRe.exec(cleaned)) !== null) {
-    for (const part of m[1]!.split(",").map((s) => s.trim()).filter(Boolean)) {
-      const noDefault = part.split("=")[0]!.trim().replace(/^\.\.\./, "");
-      const colonParts = noDefault.split(":").map((s) => s.trim());
-      const localName = colonParts.length >= 2 ? colonParts[1]! : colonParts[0]!;
-      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(localName)) out.add(localName);
-    }
-  }
-  // 4. Array destructuring declarations: `const [a, b] = ...`
-  const arrDestrRe = /(?:^|[;\n])[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]*\[([^\]\r\n]+)\][ \t]*=/g;
-  while ((m = arrDestrRe.exec(cleaned)) !== null) {
-    for (const part of m[1]!.split(",").map((s) => s.trim()).filter(Boolean)) {
-      const localName = part.split("=")[0]!.trim().replace(/^\.\.\./, "");
-      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(localName)) out.add(localName);
-    }
-  }
-  return out;
+  return extractTopLevelBoundNamesAst(transpileCodemodeRawLiterals(code));
 }
 
 const AMBIENT_FS_RO_NAMES = new Set(["readFileSync", "existsSync", "readdirSync", "statSync"]);
