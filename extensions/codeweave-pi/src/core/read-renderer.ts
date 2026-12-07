@@ -1014,7 +1014,8 @@ function streamSafeReadPrefix(
   const tag = prepared.tag ?? computeTag(prepared.authority.text);
   const header = formatHeader(display, tag);
   const requestedEnd = orderedLines[orderedLines.length - 1]!;
-  const isMultiRange = prepared.intervals.length > 1;
+  const canonicalIntervals = intervalsFromLineNumbers(orderedLines);
+  const isMultiRange = canonicalIntervals.length > 1;
   const renderPrefix = (count: number): { text: string; deliveredLines: number[]; deliveredIntervals: Interval[] } => {
     const deliveredLines = orderedLines.slice(0, count);
     const deliveredIntervals = intervalsFromLineNumbers(deliveredLines);
@@ -1033,14 +1034,21 @@ function streamSafeReadPrefix(
     const firstLine = deliveredLines[0]!;
     const lastLine = deliveredLines[deliveredLines.length - 1]!;
     const nextStart = Math.min(totalLines, lastLine + 1);
-    const remainingBlocks = (prepared.authority?.blocks ?? []).filter(b => b.end > lastLine);
+    const isContiguousSingleRange = !isMultiRange
+      && deliveredIntervals.length === 1
+      && omittedIntervals.length === 1
+      && omittedIntervals[0]!.start === lastLine + 1;
+    const remainingBlocks = (prepared.authority?.blocks ?? []).filter(b =>
+      omittedIntervals.some(iv => b.start <= iv.end && b.end >= iv.start),
+    );
     const remInfos = remainingBlocks.length > 0 ? extractBlockSymbolInfo(remainingBlocks, normalizedLines).slice(0, 12) : [];
+    const remRangeLabel = isContiguousSingleRange ? `${nextStart}..${requestedEnd}` : formatIntervalList(omittedIntervals);
     const remSymLine = remInfos.length > 0
-      ? `\nRemaining symbols (${nextStart}..${requestedEnd}): ${remInfos.map(info => `${info.qualifiedName} ${info.block.start}..${info.block.end}`).join(" · ")}`
+      ? `\nRemaining symbols (${remRangeLabel}): ${remInfos.map(info => `${info.qualifiedName} ${info.block.start}..${info.block.end}`).join(" · ")}`
       : "";
-    const continuation = omittedIntervals.length === 1
+    const continuation = isContiguousSingleRange
       ? `Delivered lines ${firstLine}..${lastLine} of ${totalLines} ([#${tag}]); continue: read("${display}:${nextStart}..${requestedEnd}")${remSymLine}`
-      : `Delivered ranges ${formatIntervalList(deliveredIntervals)} of ${totalLines}L ([#${tag}]); omitted tail — continue: read("${display}:${formatIntervalList(omittedIntervals)}")${remSymLine}`;
+      : `Delivered ranges ${formatIntervalList(deliveredIntervals)} of ${totalLines} ([#${tag}]); omitted tail — continue: read("${display}:${formatIntervalList(omittedIntervals)}")${remSymLine}`;
     return {
       text: `${header}\n${body}\n\n${continuation}`,
       deliveredLines,

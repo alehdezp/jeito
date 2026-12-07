@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { StringDecoder } from "node:string_decoder";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "./gcformat.ts";
 import { redactText } from "./redaction.ts";
 import { parseLineRanges } from "./source-selector.ts";
@@ -11,6 +12,8 @@ import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts"
 const FRAME_PREFIX_RE = /^@?(?:parent:)?(?:sa:|ev_|frame:|web:|sh:)/i;
 const MAX_FRAME_READ_BYTES = 4 * 1024 * 1024;
 const MAX_FRAME_TEXT_OUTPUT_BYTES = 40 * 1024;
+const FRAME_STREAM_CHUNK_BYTES = 64 * 1024;
+const MAX_STREAM_SINGLE_LINE_CHARS = 256 * 1024;
 const MAX_ANCESTOR_DEPTH = 4;
 
 export interface ParsedFrameUri {
@@ -568,6 +571,547 @@ function resolveFrameMarkdownSection(lines: readonly string[], rawSelector: stri
   );
 }
 
+function compileFrameGrepRegex(grepPattern: string): RegExp {
+  const regexLit = /^\/(.+)\/([dgimsuvy]*)$/.exec(grepPattern.trim());
+  try {
+    if (regexLit?.[1]) {
+      const flags = (regexLit[2] ?? "").replace(/[gy]/g, "");
+      return new RegExp(regexLit[1], flags);
+    }
+    const hasUpper = /[A-Z]/.test(grepPattern);
+    return new RegExp(grepPattern, hasUpper ? "" : "i");
+  } catch {
+    const escaped = grepPattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(escaped, "i");
+  }
+}
+
+function truncateLineToByteBudget(line: string, maxBytes: number, suffix: string): string {
+  if (Buffer.byteLength(line, "utf8") <= maxBytes) return line;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const target = Math.max(32, maxBytes - suffixBytes);
+  let lo = 0;
+  let hi = Math.min(line.length, target);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(line.slice(0, mid), "utf8") <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  return `${line.slice(0, lo)}${suffix}`;
+}
+
+function forEachFileLineSync(
+  file: string,
+  onLine: (lineNum: number, line: string) => boolean | void,
+  options: { redactChunks?: boolean } = {},
+): { totalLines: number; stoppedEarly: boolean } {
+  const fd = openSync(file, "r");
+  const buf = Buffer.allocUnsafe(FRAME_STREAM_CHUNK_BYTES);
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  let carryOverflowed = false;
+  let firstChunk = true;
+  let lineNum = 0;
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      let piece = decoder.write(buf.subarray(0, bytesRead));
+      if (firstChunk) {
+        if (piece.startsWith("\uFEFF")) piece = piece.slice(1);
+        firstChunk = false;
+      }
+      const lastNl = piece.lastIndexOf("\n");
+      if (lastNl === -1) {
+        if (!carryOverflowed) {
+          if (carry.length + piece.length <= MAX_STREAM_SINGLE_LINE_CHARS) {
+            carry += piece;
+          } else {
+            const room = Math.max(0, MAX_STREAM_SINGLE_LINE_CHARS - carry.length);
+            carry += piece.slice(0, room);
+            carryOverflowed = true;
+          }
+        }
+        continue;
+      }
+      const completePart = (carryOverflowed ? carry : carry + piece.slice(0, lastNl + 1));
+      const trailing = piece.slice(lastNl + 1);
+      // When carry overflowed mid-line, discard bytes up to the first `\n` of this chunk.
+      let chunkText: string;
+      if (carryOverflowed) {
+        const firstNl = piece.indexOf("\n");
+        chunkText = `${carry}\n${piece.slice(firstNl + 1, lastNl + 1)}`;
+      } else {
+        chunkText = completePart;
+      }
+      carry = trailing.length <= MAX_STREAM_SINGLE_LINE_CHARS
+        ? trailing
+        : trailing.slice(0, MAX_STREAM_SINGLE_LINE_CHARS);
+      carryOverflowed = trailing.length > MAX_STREAM_SINGLE_LINE_CHARS;
+      if (options.redactChunks) {
+        chunkText = redactText(chunkText);
+      }
+      let startIdx = 0;
+      let nl = chunkText.indexOf("\n", startIdx);
+      while (nl !== -1) {
+        let line = chunkText.slice(startIdx, nl);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        lineNum++;
+        if (onLine(lineNum, line) === false) {
+          return { totalLines: lineNum, stoppedEarly: true };
+        }
+        startIdx = nl + 1;
+        nl = chunkText.indexOf("\n", startIdx);
+      }
+    }
+    const tailFlush = decoder.end();
+    if (tailFlush && !carryOverflowed) {
+      const room = Math.max(0, MAX_STREAM_SINGLE_LINE_CHARS - carry.length);
+      carry += tailFlush.slice(0, room);
+    }
+    if (carry.length > 0) {
+      let finalLine = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
+      if (options.redactChunks) finalLine = redactText(finalLine);
+      lineNum++;
+      onLine(lineNum, finalLine);
+    }
+    return { totalLines: lineNum, stoppedEarly: false };
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
+}
+
+type StreamRangeSpec =
+  | { kind: "tail"; count: number }
+  | { kind: "range"; start: number; end?: number };
+
+function parseStreamLineSpecs(selector: string): StreamRangeSpec[] {
+  const chunks = selector.split(",").map(c => c.trim()).filter(Boolean);
+  if (chunks.length === 0) throw new Error("Read refused: empty line selector.");
+  const specs: StreamRangeSpec[] = [];
+  for (const chunk of chunks) {
+    const tailMatch = /^-(\d+)$/.exec(chunk);
+    if (tailMatch) {
+      const count = Number.parseInt(tailMatch[1]!, 10);
+      if (count < 1) throw new Error("Tail selector :-0 is invalid; pass a positive line count like :-5.");
+      specs.push({ kind: "tail", count });
+      continue;
+    }
+    const rangeMatch = /^L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?$/i.exec(chunk);
+    if (!rangeMatch) {
+      throw new Error(`Read refused: unsupported line selector :${chunk}.`);
+    }
+    const start = Number.parseInt(rangeMatch[1]!, 10);
+    const sep = rangeMatch[2] === ".." ? "-" : rangeMatch[2];
+    const right = rangeMatch[3] ? Number.parseInt(rangeMatch[3], 10) : undefined;
+    if (start < 1) throw new Error("Line selector 0 is invalid; lines are 1-indexed. Use :1.");
+    if (sep === "-" && right !== undefined && right < start) {
+      throw new Error(`Invalid range ${chunk}: end must be >= start.`);
+    }
+    if (sep === "+") {
+      if (right === undefined || right < 1) throw new Error(`Invalid range ${chunk}: count must be >= 1.`);
+      specs.push({ kind: "range", start, end: start + right - 1 });
+    } else if (sep === "-") {
+      specs.push({ kind: "range", start, end: right });
+    } else {
+      specs.push({ kind: "range", start, end: undefined });
+    }
+  }
+  return specs;
+}
+
+function mergeStreamForwardRanges(ranges: Array<{ start: number; end?: number }>): Array<{ start: number; end?: number }> {
+  if (ranges.length <= 1) return ranges;
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || (a.end ?? Number.POSITIVE_INFINITY) - (b.end ?? Number.POSITIVE_INFINITY));
+  const merged: Array<{ start: number; end?: number }> = [{ ...sorted[0]! }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (prev.end === undefined) continue;
+    if (cur.start <= prev.end + 1) {
+      prev.end = cur.end === undefined ? undefined : Math.max(prev.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged;
+}
+
+function formatIntervalsCompact(intervals: Array<{ start: number; end: number }>): string {
+  return intervals.map(iv => (iv.start === iv.end ? `${iv.start}` : `${iv.start}..${iv.end}`)).join(",");
+}
+
+function intervalsFromSortedLineNums(nums: number[]): Array<{ start: number; end: number }> {
+  if (nums.length === 0) return [];
+  const out: Array<{ start: number; end: number }> = [];
+  let start = nums[0]!;
+  let end = start;
+  for (let i = 1; i < nums.length; i++) {
+    const n = nums[i]!;
+    if (n === end + 1) {
+      end = n;
+    } else {
+      out.push({ start, end });
+      start = n;
+      end = n;
+    }
+  }
+  out.push({ start, end });
+  return out;
+}
+
+function streamSliceLargeFrameFile(params: {
+  file: string;
+  fileBytes: number;
+  displayHandle: string;
+  canonicalId: string;
+  lineSelector: string;
+  raw: boolean;
+}): ResolvedFrameReadResult {
+  let specs: StreamRangeSpec[];
+  try {
+    specs = parseStreamLineSpecs(params.lineSelector);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { kind: "error", displayPath: params.displayHandle, canonicalId: params.canonicalId, refused: true, text: msg, error: msg };
+  }
+  const maxTail = specs.reduce((acc, s) => (s.kind === "tail" ? Math.max(acc, s.count) : acc), 0);
+  const forwardRanges = mergeStreamForwardRanges(
+    specs.filter((s): s is { kind: "range"; start: number; end?: number } => s.kind === "range"),
+  );
+  const hasOpenEnded = forwardRanges.some(r => r.end === undefined);
+  const maxFiniteEnd = !hasOpenEnded && forwardRanges.length > 0
+    ? Math.max(...forwardRanges.map(r => r.end!))
+    : undefined;
+
+  const captured = new Map<number, string>();
+  const tailRing: Array<{ lineNum: number; text: string }> = [];
+  let capturedBytes = 0;
+  let omittedLineObserved: number | undefined;
+  const captureBudget = MAX_FRAME_TEXT_OUTPUT_BYTES + 4096;
+
+  const matchesForward = (lineNum: number): boolean => {
+    for (const r of forwardRanges) {
+      if (lineNum < r.start) return false;
+      if (r.end === undefined || lineNum <= r.end) return true;
+    }
+    return false;
+  };
+
+  const scan = forEachFileLineSync(params.file, (lineNum, line) => {
+    if (maxTail > 0) {
+      const boundedTailLine = truncateLineToByteBudget(line, MAX_FRAME_TEXT_OUTPUT_BYTES, " … [line truncated to 40 KB frame slice cap]");
+      tailRing.push({ lineNum, text: boundedTailLine });
+      if (tailRing.length > maxTail) tailRing.shift();
+    }
+    if (matchesForward(lineNum)) {
+      if (capturedBytes < captureBudget || captured.size === 0) {
+        const bounded = truncateLineToByteBudget(line, MAX_FRAME_TEXT_OUTPUT_BYTES, " … [line truncated to 40 KB frame slice cap]");
+        captured.set(lineNum, bounded);
+        capturedBytes += Buffer.byteLength(bounded, "utf8") + 16;
+      } else {
+        if (omittedLineObserved === undefined) omittedLineObserved = lineNum;
+        if (maxTail === 0) return false;
+      }
+    }
+    if (maxTail === 0 && maxFiniteEnd !== undefined && lineNum >= maxFiniteEnd) {
+      return false;
+    }
+    return true;
+  });
+
+  if (scan.totalLines === 0) {
+    const msg = "Read refused: file is empty (0 lines).";
+    return { kind: "error", displayPath: params.displayHandle, canonicalId: params.canonicalId, refused: true, text: msg, error: msg };
+  }
+
+  // If we scanned to EOF, validate start bounds identically to parseLineRanges.
+  if (!scan.stoppedEarly) {
+    try {
+      parseLineRanges(params.lineSelector, scan.totalLines);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { kind: "error", displayPath: params.displayHandle, canonicalId: params.canonicalId, refused: true, text: msg, error: msg };
+    }
+  }
+
+  if (maxTail > 0) {
+    const resolvedIntervals = parseLineRanges(params.lineSelector, scan.totalLines);
+    for (const entry of tailRing) {
+      if (resolvedIntervals.some(iv => entry.lineNum >= iv.start && entry.lineNum <= iv.end)) {
+        captured.set(entry.lineNum, entry.text);
+      }
+    }
+  }
+
+  const sortedNums = [...captured.keys()].sort((a, b) => a - b);
+  if (sortedNums.length === 0) {
+    const msg = `Line selector ${params.lineSelector} matched 0 lines in ${params.displayHandle}.`;
+    return { kind: "error", displayPath: params.displayHandle, canonicalId: params.canonicalId, refused: true, text: msg, error: msg };
+  }
+
+  const sizeKb = Math.round(params.fileBytes / 1024);
+  const reserveFooterBytes = 240;
+  const effectiveBudget = Math.max(1024, MAX_FRAME_TEXT_OUTPUT_BYTES - reserveFooterBytes);
+  const deliveredNums: number[] = [];
+  const deliveredRawLines: string[] = [];
+  const deliveredDisplayLines: string[] = [];
+  let usedBytes = 0;
+  let truncatedByOutputCap = omittedLineObserved !== undefined;
+  let firstOmittedFromCaptured: number | undefined;
+
+  for (const ln of sortedNums) {
+    const rawLine = redactText(captured.get(ln) ?? "");
+    const displayLine = params.raw ? rawLine : `${ln}:${rawLine}`;
+    const lineBytes = Buffer.byteLength(displayLine, "utf8") + 1;
+    if (deliveredNums.length === 0 && lineBytes > effectiveBudget) {
+      const clipped = truncateLineToByteBudget(rawLine, effectiveBudget - 24, " … [line truncated to 40 KB frame slice cap]");
+      deliveredNums.push(ln);
+      deliveredRawLines.push(clipped);
+      deliveredDisplayLines.push(params.raw ? clipped : `${ln}:${clipped}`);
+      usedBytes += Buffer.byteLength(deliveredDisplayLines[0]!, "utf8") + 1;
+      truncatedByOutputCap = true;
+      continue;
+    }
+    if (deliveredNums.length > 0 && usedBytes + lineBytes > effectiveBudget) {
+      truncatedByOutputCap = true;
+      firstOmittedFromCaptured = ln;
+      break;
+    }
+    deliveredNums.push(ln);
+    deliveredRawLines.push(rawLine);
+    deliveredDisplayLines.push(displayLine);
+    usedBytes += lineBytes;
+  }
+
+  const deliveredIntervals = intervalsFromSortedLineNums(deliveredNums);
+  const rawBody = deliveredRawLines.join("\n");
+  const complete = !truncatedByOutputCap;
+  const lastDelivered = deliveredNums[deliveredNums.length - 1]!;
+  const nextStart = firstOmittedFromCaptured ?? omittedLineObserved ?? (lastDelivered + 1);
+  const hasOmittedRequestedLines = firstOmittedFromCaptured !== undefined || omittedLineObserved !== undefined;
+  const nextContinuationSelector = (() => {
+    if (!truncatedByOutputCap || !hasOmittedRequestedLines) return undefined;
+    if (!scan.stoppedEarly) {
+      const allReq = parseLineRanges(params.lineSelector, scan.totalLines);
+      const rem: Array<{ start: number; end: number }> = [];
+      for (const iv of allReq) {
+        if (iv.end < nextStart) continue;
+        rem.push({ start: Math.max(iv.start, nextStart), end: iv.end });
+      }
+      return rem.length > 0 ? formatIntervalsCompact(rem) : undefined;
+    }
+    const remSpecs: string[] = [];
+    for (const r of forwardRanges) {
+      if (r.end !== undefined && r.end < nextStart) continue;
+      const s = Math.max(r.start, nextStart);
+      remSpecs.push(r.end === undefined ? `${s}-` : (s === r.end ? `${s}` : `${s}..${r.end}`));
+    }
+    return remSpecs.length > 0 ? remSpecs.join(",") : undefined;
+  })();
+
+  if (params.raw) {
+    const finalRaw = truncatedByOutputCap
+      ? (nextContinuationSelector
+        ? `${rawBody}\n… [truncated at 40 KB frame slice cap; continue: read("${params.displayHandle}:${nextContinuationSelector}:raw")]`
+        : rawBody)
+      : rawBody;
+    return {
+      kind: "handled",
+      text: finalRaw,
+      rawText: rawBody,
+      displayPath: params.displayHandle,
+      canonicalId: params.canonicalId,
+      ...(!scan.stoppedEarly ? { lineCount: scan.totalLines } : {}),
+      complete,
+      summarized: !complete,
+      details: { frame: true, canonicalId: params.canonicalId, readOnly: true, streamedLargeFrame: true, fileBytes: params.fileBytes, intervals: deliveredIntervals },
+    };
+  }
+
+  const numberedChunks: string[] = [];
+  let chunkLines: string[] = [];
+  for (let i = 0; i < deliveredNums.length; i++) {
+    if (i > 0 && deliveredNums[i]! !== deliveredNums[i - 1]! + 1) {
+      numberedChunks.push(chunkLines.join("\n"));
+      chunkLines = [];
+    }
+    chunkLines.push(deliveredDisplayLines[i]!);
+  }
+  if (chunkLines.length > 0) numberedChunks.push(chunkLines.join("\n"));
+  const numbered = numberedChunks.join("\n…\n");
+
+  const rangeLabel = deliveredIntervals.length === 1
+    ? `lines ${deliveredIntervals[0]!.start}..${deliveredIntervals[0]!.end}`
+    : `ranges ${formatIntervalsCompact(deliveredIntervals)}`;
+  const sizeNote = scan.stoppedEarly ? ` (${sizeKb} KB external frame)` : ` of ${scan.totalLines} (${sizeKb} KB external frame)`;
+  const header = `[${params.displayHandle} · frame · read-only · no edit hash · ${rangeLabel}${sizeNote}]`;
+  const footer = truncatedByOutputCap
+    ? (nextContinuationSelector
+      ? `\n\nDelivered ${rangeLabel}${scan.stoppedEarly ? "" : ` of ${scan.totalLines}`} (40 KB slice cap); continue: read("${params.displayHandle}:${nextContinuationSelector}")`
+      : `\n\nDelivered ${rangeLabel}${scan.stoppedEarly ? "" : ` of ${scan.totalLines}`} (truncated to 40 KB frame slice cap)`)
+    : "";
+  return {
+    kind: "handled",
+    text: `${header}\n${numbered}${footer}`,
+    rawText: rawBody,
+    displayPath: params.displayHandle,
+    canonicalId: params.canonicalId,
+    ...(!scan.stoppedEarly ? { lineCount: scan.totalLines } : {}),
+    complete,
+    summarized: !complete,
+    details: { frame: true, canonicalId: params.canonicalId, readOnly: true, streamedLargeFrame: true, fileBytes: params.fileBytes, intervals: deliveredIntervals },
+  };
+}
+
+function streamGrepLargeFrameFile(params: {
+  file: string;
+  fileBytes: number;
+  displayHandle: string;
+  canonicalId: string;
+  grepPattern: string;
+  context: number;
+}): ResolvedFrameReadResult {
+  const re = compileFrameGrepRegex(params.grepPattern);
+  const ctx = params.context;
+  const preBuf: Array<{ lineNum: number; text: string }> = [];
+  const keptWindows: Array<{ start: number; end: number; lines: Map<number, string>; matchCount: number }> = [];
+  let totalMatches = 0;
+  let totalWindows = 0;
+  let lastWindowEnd = -1;
+  let usedBytes = 256;
+  let budgetExhausted = false;
+  const maxLineDisplayBytes = 4096;
+
+  const clipLine = (line: string): string =>
+    truncateLineToByteBudget(line, maxLineDisplayBytes, " … [line truncated]");
+
+  const scan = forEachFileLineSync(
+    params.file,
+    (lineNum, line) => {
+      const isMatch = re.test(line);
+      if (isMatch) {
+        totalMatches++;
+        const winStart = Math.max(1, lineNum - ctx);
+        const winEnd = lineNum + ctx;
+        if (totalWindows === 0 || winStart > lastWindowEnd + 1) {
+          totalWindows++;
+        }
+        lastWindowEnd = Math.max(lastWindowEnd, winEnd);
+
+        if (!budgetExhausted) {
+          const prev = keptWindows[keptWindows.length - 1];
+          if (prev && winStart <= prev.end + 1) {
+            for (const p of preBuf) {
+              if (p.lineNum >= winStart && !prev.lines.has(p.lineNum)) {
+                prev.lines.set(p.lineNum, p.text);
+                usedBytes += Buffer.byteLength(p.text, "utf8") + 12;
+              }
+            }
+            const clipped = clipLine(line);
+            if (!prev.lines.has(lineNum)) {
+              prev.lines.set(lineNum, clipped);
+              usedBytes += Buffer.byteLength(clipped, "utf8") + 12;
+            }
+            prev.matchCount++;
+            prev.end = Math.max(prev.end, winEnd);
+          } else {
+            const clipped = clipLine(line);
+            const estNewBytes = preBuf.reduce((acc, p) => acc + Buffer.byteLength(p.text, "utf8") + 12, 0)
+              + Buffer.byteLength(clipped, "utf8") + 16;
+            if (keptWindows.length > 0 && usedBytes + estNewBytes > MAX_FRAME_TEXT_OUTPUT_BYTES) {
+              budgetExhausted = true;
+            } else {
+              const lineMap = new Map<number, string>();
+              for (const p of preBuf) {
+                if (p.lineNum >= winStart) lineMap.set(p.lineNum, p.text);
+              }
+              lineMap.set(lineNum, clipped);
+              keptWindows.push({ start: winStart, end: winEnd, lines: lineMap, matchCount: 1 });
+              usedBytes += estNewBytes;
+            }
+          }
+          if (keptWindows.length > 0 && usedBytes >= MAX_FRAME_TEXT_OUTPUT_BYTES) {
+            budgetExhausted = true;
+          }
+        }
+      } else if (!budgetExhausted && keptWindows.length > 0) {
+        const active = keptWindows[keptWindows.length - 1]!;
+        if (lineNum <= active.end && !active.lines.has(lineNum)) {
+          const clipped = clipLine(line);
+          const addBytes = Buffer.byteLength(clipped, "utf8") + 12;
+          if (usedBytes + addBytes <= MAX_FRAME_TEXT_OUTPUT_BYTES) {
+            active.lines.set(lineNum, clipped);
+            usedBytes += addBytes;
+          } else {
+            budgetExhausted = true;
+          }
+        }
+      }
+
+      if (ctx > 0 && !budgetExhausted) {
+        preBuf.push({ lineNum, text: clipLine(line) });
+        if (preBuf.length > ctx) preBuf.shift();
+      }
+    },
+    { redactChunks: true },
+  );
+
+  const sizeKb = Math.round(params.fileBytes / 1024);
+  const header = `[${params.displayHandle} · frame · read-only · no edit hash · grep=${JSON.stringify(params.grepPattern)} · ${totalMatches} match${totalMatches === 1 ? "" : "es"} (${sizeKb} KB external frame)]`;
+  if (totalMatches === 0) {
+    return {
+      kind: "handled",
+      text: `${header}\n0 matches across ${scan.totalLines} lines.`,
+      rawText: "",
+      displayPath: params.displayHandle,
+      canonicalId: params.canonicalId,
+      lineCount: scan.totalLines,
+      complete: true,
+      summarized: false,
+      details: { frame: true, canonicalId: params.canonicalId, readOnly: true, streamedLargeFrame: true, fileBytes: params.fileBytes, matchedWindows: 0, totalWindows: 0 },
+    };
+  }
+
+  const blocks: string[] = [];
+  const rawChunks: string[] = [];
+  let outBytes = Buffer.byteLength(header, "utf8");
+  let shownWindows = 0;
+  let shownMatches = 0;
+  for (const w of keptWindows) {
+    const sorted = [...w.lines.entries()].sort((a, b) => a[0] - b[0]);
+    const body = sorted.map(([ln, text]) => `${ln}:${text}`).join("\n");
+    const blockBytes = Buffer.byteLength(body, "utf8") + 4;
+    if (shownWindows > 0 && outBytes + blockBytes > MAX_FRAME_TEXT_OUTPUT_BYTES) break;
+    blocks.push(body);
+    rawChunks.push(sorted.map(([, text]) => text).join("\n"));
+    outBytes += blockBytes;
+    shownWindows++;
+    shownMatches += w.matchCount;
+  }
+  const omittedWindows = Math.max(0, totalWindows - shownWindows);
+  const omittedMatches = Math.max(0, totalMatches - shownMatches);
+  const isComplete = omittedWindows === 0 && omittedMatches === 0 && !budgetExhausted;
+  const footer = omittedWindows > 0
+    ? `\n\n… (+${omittedWindows} more match windows / ${omittedMatches} matches omitted for 40 KB cap; narrow grep or slice :start..end)`
+    : omittedMatches > 0
+      ? `\n\n… (+${omittedMatches} more matches omitted for 40 KB cap; narrow grep or slice :start..end)`
+      : "";
+  const finalText = redactText(`${header}\n${blocks.join("\n…\n")}${footer}`);
+  const finalRaw = redactText(rawChunks.join("\n"));
+  return {
+    kind: "handled",
+    text: finalText,
+    rawText: finalRaw,
+    displayPath: params.displayHandle,
+    canonicalId: params.canonicalId,
+    lineCount: scan.totalLines,
+    complete: isComplete,
+    summarized: false,
+    details: { frame: true, canonicalId: params.canonicalId, readOnly: true, streamedLargeFrame: true, fileBytes: params.fileBytes, matchedWindows: shownWindows, totalWindows, shownMatches, totalMatches },
+  };
+}
+
 function buildFrameGrepResult(params: {
   displayHandle: string;
   canonicalId: string;
@@ -575,20 +1119,7 @@ function buildFrameGrepResult(params: {
   grepPattern: string;
   context: number;
 }): ResolvedFrameReadResult {
-  let re: RegExp;
-  const regexLit = /^\/(.+)\/([dgimsuvy]*)$/.exec(params.grepPattern.trim());
-  try {
-    if (regexLit?.[1]) {
-      const flags = (regexLit[2] ?? "").replace(/[gy]/g, "");
-      re = new RegExp(regexLit[1], flags);
-    } else {
-      const hasUpper = /[A-Z]/.test(params.grepPattern);
-      re = new RegExp(params.grepPattern, hasUpper ? "" : "i");
-    }
-  } catch {
-    const escaped = params.grepPattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    re = new RegExp(escaped, "i");
-  }
+  const re = compileFrameGrepRegex(params.grepPattern);
 
   const matchedLines: number[] = [];
   for (let i = 0; i < params.lines.length; i++) {
@@ -718,6 +1249,47 @@ export function resolveFrameRead(params: {
     };
   }
 
+  const effectiveGrep = params.grep ?? parsed.inlineGrep;
+
+  if (rec.storage !== "tombstone") {
+    const backingFile = resolveBackingFile(rec);
+    if (backingFile) {
+      let backingSize = 0;
+      try { backingSize = statSync(backingFile).size; } catch {}
+      if (backingSize > MAX_FRAME_READ_BYTES) {
+        if (effectiveGrep) {
+          return streamGrepLargeFrameFile({
+            file: backingFile,
+            fileBytes: backingSize,
+            displayHandle: parsed.displayHandle,
+            canonicalId: rec.canonicalId,
+            grepPattern: effectiveGrep,
+            context: Math.max(0, Math.min(20, Math.trunc(params.context ?? 3))),
+          });
+        }
+        if (parsed.lineSelector && !parsed.doubleColonSelector) {
+          return streamSliceLargeFrameFile({
+            file: backingFile,
+            fileBytes: backingSize,
+            displayHandle: parsed.displayHandle,
+            canonicalId: rec.canonicalId,
+            lineSelector: parsed.lineSelector,
+            raw: parsed.raw,
+          });
+        }
+        const msg = `Frame ${rec.canonicalId} (${Math.round(backingSize / 1024)} KB) exceeds the 4 MB direct frame read ceiling. Pass a bounded line range (e.g. read("${parsed.displayHandle}:1..80") or read("${parsed.displayHandle}:-50")) or grep (read("${parsed.displayHandle}?/pattern/")).`;
+        return {
+          kind: "error",
+          displayPath: parsed.displayHandle,
+          canonicalId: rec.canonicalId,
+          refused: true,
+          text: msg,
+          error: msg,
+        };
+      }
+    }
+  }
+
   let payload: ReturnType<typeof loadFramePayload>;
   try {
     payload = loadFramePayload(rec);
@@ -733,7 +1305,6 @@ export function resolveFrameRead(params: {
     };
   }
 
-  const effectiveGrep = params.grep ?? parsed.inlineGrep;
   const lines = splitLogicalLines(payload.rawText).lines;
 
   // 1. Grep filter on frame text

@@ -415,18 +415,31 @@ test("Item 4: graph.coupled line/symbol & default limit=15, refs auto-ffi_wire &
   assert.equal(refsLocal.structuredContent.coupled, undefined);
 
   // 4c. structuredGrepMatches textFilesComplete semantics
-  const skippedOnly = structuredGrepMatches({
+  const binaryOnlySkipped = structuredGrepMatches({
     status: "warning",
     complete: false,
     nativeData: {
       matches: [],
-      targets: [{ target: ".", outcome: "partial", candidates: 50, searched: 48, reasons: ["oversized", "binary_nul"] }],
+      targets: [{ target: ".", outcome: "partial", candidates: 50, searched: 48, reasons: ["testdata/bin.pb: binary_nul"] }],
       coverage: { more: false },
     },
   });
-  assert.equal(skippedOnly.complete, false);
-  assert.equal(skippedOnly.partialReason, "skipped_oversized_or_binary_files");
-  assert.equal(skippedOnly.textFilesComplete, true);
+  assert.equal(binaryOnlySkipped.complete, false);
+  assert.equal(binaryOnlySkipped.partialReason, "skipped_oversized_or_binary_files");
+  assert.equal(binaryOnlySkipped.textFilesComplete, true);
+
+  const oversizedSkipped = structuredGrepMatches({
+    status: "warning",
+    complete: false,
+    nativeData: {
+      matches: [],
+      targets: [{ target: ".", outcome: "partial", candidates: 50, searched: 48, reasons: ["big.go: oversized", "testdata/bin.pb: binary_nul"] }],
+      coverage: { more: false, nonBinaryIncomplete: true },
+    },
+  });
+  assert.equal(oversizedSkipped.complete, false);
+  assert.equal(oversizedSkipped.partialReason, "skipped_oversized_or_binary_files");
+  assert.equal(oversizedSkipped.textFilesComplete, false);
 
   const paginated = structuredGrepMatches({
     status: "warning",

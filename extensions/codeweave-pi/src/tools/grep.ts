@@ -1184,6 +1184,7 @@ export function registerGrepTool(
           authoredPattern = String(output.structured.data.query ?? "");
         }
         const explicitFilesOnly = route === "matches" ? await hasExplicitFileTargetsOnly(nativeArgs.paths) : false;
+        const explicitFileTargets = route === "matches" ? await collectExplicitFileTargets(nativeArgs.paths, output.sourceRoot) : new Set<string>();
         const singleExplicitFile = route === "matches" ? await isSingleExplicitFileScope(nativeArgs.paths) : false;
         const hasRealSession = Boolean((ctx as any)?.sessionManager);
         const seenLedger = hasRealSession ? getSessionSeenLedger(resolveSeenSessionId(ctx)) : undefined;
@@ -1289,7 +1290,7 @@ export function registerGrepTool(
           let usedCompactRanked = false;
           const compactRankedCredits: Array<{ canonicalPath: string; text: string; rawDigest: string; tag: string; digest: string; lines: Set<number> }> = [];
           const binarySkipInfo = route === "matches" && !explicitFilesOnly
-            ? inspectBinaryOnlySkipped(output.structured.data)
+            ? inspectBinaryOnlySkipped(output.structured.data, sourceRoot, explicitFileTargets)
             : { onlyBinarySkipped: false, binaryAssetSkippedCount: 0, totalSkippedCount: 0 };
           const binaryOnlySkipped = binarySkipInfo.onlyBinarySkipped;
           const isMatchesComplete = route === "matches"
@@ -2590,7 +2591,9 @@ export function registerGrepTool(
           const nativeData = nativeStructured?.data ?? {};
           const completeness = nativeStructured?.completeness ?? {};
           const coverage = nativeData?.coverage as Record<string, unknown> | undefined;
-          const binaryOnlySkippedFinal = mode === "matches" && !explicitFilesOnly && inspectBinaryOnlySkipped(nativeData).onlyBinarySkipped;
+          const binaryOnlySkippedFinal = mode === "matches"
+            && !explicitFilesOnly
+            && inspectBinaryOnlySkipped(nativeData, latestSourceRoot, explicitFileTargets).onlyBinarySkipped;
           const coverageComplete = (coverage?.complete !== false && completeness.complete !== false) || binaryOnlySkippedFinal;
           const cursor = appliedBucketCursor ?? (typeof nativeData?.cursor === "string" && nativeData.cursor ? nativeData.cursor : undefined);
           const effectiveNativeData = appliedBucketCursor ? { ...nativeData, cursor: appliedBucketCursor } : nativeData;
@@ -3368,6 +3371,39 @@ async function hasExplicitFileTargetsOnly(rawPaths: unknown): Promise<boolean> {
   return true;
 }
 
+async function collectExplicitFileTargets(rawPaths: unknown, sourceRoot?: string): Promise<Set<string>> {
+  const list = typeof rawPaths === "string"
+    ? [rawPaths]
+    : Array.isArray(rawPaths)
+      ? rawPaths.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
+  const targets = new Set<string>();
+  if (list.length === 0) return targets;
+  let canonRoot = sourceRoot;
+  if (sourceRoot) {
+    try { canonRoot = await realpath(sourceRoot); } catch {}
+  }
+  for (const entry of list) {
+    try {
+      if (!(await stat(entry)).isFile()) continue;
+      const normEntry = entry.replace(/\\/g, "/");
+      targets.add(normEntry);
+      let canonEntry = normEntry;
+      try { canonEntry = (await realpath(entry)).replace(/\\/g, "/"); } catch {}
+      targets.add(canonEntry);
+      if (sourceRoot) {
+        const rel = relative(sourceRoot, entry).replace(/\\/g, "/").replace(/^\.\//, "");
+        if (rel && !rel.startsWith("../")) targets.add(rel);
+      }
+      if (canonRoot) {
+        const relCanon = relative(canonRoot, canonEntry).replace(/\\/g, "/").replace(/^\.\//, "");
+        if (relCanon && !relCanon.startsWith("../")) targets.add(relCanon);
+      }
+    } catch {}
+  }
+  return targets;
+}
+
 async function isSingleExplicitFileScope(rawPaths: unknown): Promise<boolean> {
   const list = typeof rawPaths === "string"
     ? [rawPaths]
@@ -3766,13 +3802,29 @@ export function extractFlowSymbolFromPattern(pattern: string): string | undefine
   return cleaned;
 }
 
-function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefined): {
+function inspectBinaryOnlySkipped(
+  nativeData: Record<string, unknown> | undefined,
+  sourceRoot?: string,
+  explicitFileTargets?: ReadonlySet<string>,
+): {
   onlyBinarySkipped: boolean;
   binaryAssetSkippedCount: number;
   totalSkippedCount: number;
 } {
   const none = { onlyBinarySkipped: false, binaryAssetSkippedCount: 0, totalSkippedCount: 0 };
   if (!nativeData) return none;
+  const matchesExplicitFileTarget = (rawPath: string): boolean => {
+    if (!explicitFileTargets || explicitFileTargets.size === 0 || !rawPath) return false;
+    const norm = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (explicitFileTargets.has(norm)) return true;
+    if (sourceRoot) {
+      const abs = resolve(sourceRoot, rawPath).replace(/\\/g, "/");
+      if (explicitFileTargets.has(abs)) return true;
+      const rel = relative(sourceRoot, abs).replace(/\\/g, "/").replace(/^\.\//, "");
+      if (rel && explicitFileTargets.has(rel)) return true;
+    }
+    return false;
+  };
   const coverage = nativeData.coverage as Record<string, unknown> | undefined;
   if (coverage?.more || nativeData.cursor) return none;
   if (coverage?.targetsComplete === false || coverage?.nonBinaryIncomplete === true) return none;
@@ -3799,6 +3851,10 @@ function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefine
   for (const row of targets) {
     const outcome = String((row as any)?.outcome ?? (row as any)?.status ?? "").toLowerCase();
     if (outcome === "error") return none;
+    const reqPath = String((row as any)?.requested ?? (row as any)?.target ?? (row as any)?.path ?? "");
+    if ((outcome === "skipped" || outcome === "partial") && matchesExplicitFileTarget(reqPath)) {
+      return none;
+    }
     const reasons = Array.isArray((row as any)?.reasons) ? (row as any).reasons.map(String) : [];
     for (const rawReason of reasons) {
       const m = /^(.+?):\s*(oversized|binary(?:_nul)?|invalid_utf8)\b/i.exec(rawReason.trim());
@@ -3814,6 +3870,9 @@ function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefine
         totalSkippedCount: nativeBinarySkipped,
       };
     }
+    return none;
+  }
+  if (reasonItems.some(item => matchesExplicitFileTarget(item.path))) {
     return none;
   }
   const isBinarySkipItem = (item: { path: string; reason: string }): boolean => {

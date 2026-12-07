@@ -1306,14 +1306,24 @@ export function structuredGrepMatches(input: {
     input.status === "error" ? "warning" : effectiveComplete ? input.status : "warning";
   const finalStatus: "success" | "warning" | "error" =
     input.status === "error" ? "error" : effectiveStatus;
+  const nonBinaryIncomplete = input.nativeData?.coverage?.nonBinaryIncomplete === true
+    || input.nativeData?.coverage?.targetsComplete === false;
+  const nativeProvedBinaryOnly =
+    input.nativeData?.coverage?.targetsComplete === true
+    && input.nativeData?.coverage?.nonBinaryIncomplete === false
+    && Number(input.nativeData?.coverage?.binarySkipped ?? 0) > 0;
   let partialReason: string | undefined;
   let skippedCount: number | undefined;
+  let binaryOnlySkipped = false;
   if (!effectiveComplete && !cursor && !cappedByMaxMatches && !Boolean(input.nativeData?.coverage?.more)) {
     const rawTargets = Array.isArray(input.nativeData?.targets) ? input.nativeData.targets : [];
     const skippedReasonRe = /(?:^|:\s*)(?:oversized|binary(?:_nul)?|invalid_utf8|generated|minified)\b/i;
+    const binaryOnlyReasonRe = /(?:^|:\s*)binary(?:_nul)?\b/i;
     let totalSkipped = 0;
     let allReasonsAreSkipped = true;
+    let allReasonsAreBinaryOnly = !nonBinaryIncomplete;
     let sawSkipSignal = false;
+    let sawExplicitReason = false;
     for (const row of rawTargets) {
       const outcome = String(row?.outcome ?? row?.status ?? "");
       const candidates = Number(row?.candidates);
@@ -1324,38 +1334,55 @@ export function structuredGrepMatches(input: {
       const reasons = Array.isArray(row?.reasons) ? row.reasons.map(String).filter(Boolean) : [];
       if (outcome === "partial" || outcome === "skipped" || diff > 0 || reasons.length > 0) {
         if (reasons.length > 0) {
+          sawExplicitReason = true;
           if (reasons.every((reason: string) => skippedReasonRe.test(reason))) {
             sawSkipSignal = true;
+            if (!reasons.every((reason: string) => binaryOnlyReasonRe.test(reason))) {
+              allReasonsAreBinaryOnly = false;
+            }
           } else {
             allReasonsAreSkipped = false;
+            allReasonsAreBinaryOnly = false;
           }
         }
         totalSkipped += diff > 0 ? diff : reasons.length;
       } else if (outcome && outcome !== "searched" && outcome !== "complete" && outcome !== "ok") {
         allReasonsAreSkipped = false;
+        allReasonsAreBinaryOnly = false;
       }
     }
     const exceptional = Array.isArray(input.nativeData?.exceptions)
       ? input.nativeData.exceptions
       : (Array.isArray(input.nativeData?.exceptional) ? input.nativeData.exceptional : []);
     if (exceptional.length > 0) {
+      sawExplicitReason = true;
       if (exceptional.every((item: any) => skippedReasonRe.test(String(item?.reason ?? item ?? "")))) {
         sawSkipSignal = true;
         if (totalSkipped === 0) totalSkipped = exceptional.length;
+        if (!exceptional.every((item: any) => binaryOnlyReasonRe.test(String(item?.reason ?? item ?? "")))) {
+          allReasonsAreBinaryOnly = false;
+        }
       } else {
         allReasonsAreSkipped = false;
+        allReasonsAreBinaryOnly = false;
       }
     }
     const omittedExceptions = Number(input.nativeData?.coverage?.omittedExceptions ?? 0);
-    if (Number.isFinite(omittedExceptions) && omittedExceptions > 0 && totalSkipped === 0) {
-      totalSkipped = omittedExceptions;
+    if (Number.isFinite(omittedExceptions) && omittedExceptions > 0) {
+      if (totalSkipped === 0) totalSkipped = omittedExceptions;
+      if (!nativeProvedBinaryOnly) {
+        allReasonsAreBinaryOnly = false;
+      }
     }
     if (allReasonsAreSkipped && sawSkipSignal && totalSkipped > 0) {
       partialReason = "skipped_oversized_or_binary_files";
       skippedCount = totalSkipped;
+      binaryOnlySkipped = allReasonsAreBinaryOnly && (sawExplicitReason || nativeProvedBinaryOnly);
     }
   }
-  const textFilesComplete = finalStatus !== "error" && (effectiveComplete || partialReason === "skipped_oversized_or_binary_files");
+  const textFilesComplete = finalStatus !== "error"
+    && !nonBinaryIncomplete
+    && (effectiveComplete || binaryOnlySkipped);
   const effectiveSyntax = input.effectiveSyntax
     ?? (typeof input.nativeData?.resolvedSyntax === "string" ? input.nativeData.resolvedSyntax : undefined)
     ?? (typeof input.nativeData?.syntax === "string" ? input.nativeData.syntax : undefined);
