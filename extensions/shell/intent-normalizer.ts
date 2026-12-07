@@ -207,6 +207,11 @@ function hasInlineReadSelector(rawPath: string): boolean {
     const afterScheme = trimmed.slice("jeito:playbooks/".length);
     return /(?::(?:-?\d|L\d)|::|:full(?::raw)?$|:raw$)/i.test(afterScheme);
   }
+  const framePrefixMatch = /^(?:frame:(?:sh|cm|tool|web|sa|prompt|draft|ev):[^:\s/]+|(?:sh|cm|tool|web|sa|prompt|draft):[^:\s/]+|ev_[A-Za-z0-9_-]+)/i.exec(trimmed);
+  if (framePrefixMatch) {
+    const afterFrame = trimmed.slice(framePrefixMatch[0].length);
+    return /(?::(?:-?\d|L\d)|::|:full(?::raw)?$|:raw$)/i.test(afterFrame);
+  }
   const minSplitIdx = minSplitIdxForPath(trimmed);
   return /(?::(?:-?\d|L\d)|::|:full(?::raw)?$|:raw$)/i.test(trimmed.slice(minSplitIdx));
 }
