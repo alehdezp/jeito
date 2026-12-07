@@ -65,7 +65,7 @@ function checkNodeVersion(versionStr = process.versions.node) {
   return {
     id: "node",
     status: "ok",
-    summary: `v${versionStr} (--experimental-strip-types supported)`,
+    summary: `v${versionStr} (${process.allowedNodeEnvironmentFlags.has("--experimental-transform-types") ? "--experimental-transform-types" : "--experimental-strip-types"} supported)`,
   };
 }
 

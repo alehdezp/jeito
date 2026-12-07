@@ -29,7 +29,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
-    "test": "node --experimental-transform-types --test tests/*.test.mjs"
+    "test": "node --experimental-strip-types --test tests/*.test.mjs"
   },
   "pi": {
     "extensions": [

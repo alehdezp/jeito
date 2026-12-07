@@ -427,7 +427,10 @@ async function executeProbeTestEnhanced(
         const usesNodeTest = /\bfrom\s+["']node:test["']|\brequire\(["']node:test["']\)/.test(rewritten);
         const needsLoader = whyExt === ".tsx" || whyExt === ".jsx" || whyExt === ".ts" || whyExt === ".mts" || existsSync(join(safeCwd, "tsconfig.json"));
         const loaderPart = needsLoader ? `--import ${JSON.stringify(RESILIENT_REGISTER_URL)} ` : "";
-        cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings --experimental-transform-types ${loaderPart}${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
+        const whyTsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+          ? "--experimental-transform-types"
+          : "--experimental-strip-types";
+        cmdForWhy = `${JSON.stringify(process.execPath)} --no-warnings ${whyTsFlag} ${loaderPart}${usesNodeTest ? "--test " : ""}${JSON.stringify(tmpPath)}`;
       }
     }
   }
@@ -7240,8 +7243,11 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           envParts.push(`PYTHONPATH=${shellQuote(pyPath)}`);
         }
         const envPrefix = `${envParts.join(" ")} `;
+        const bgNodeTsFlag = runtimeBin === process.execPath && process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+          ? "--experimental-transform-types"
+          : "--experimental-strip-types";
         const command = effectiveInterpreter === "node"
-          ? `${envPrefix}${shellQuote(runtimeBin)} --no-warnings --experimental-transform-types --import ${shellQuote(clientPath!)} ${shellQuote(scriptPath)}`
+          ? `${envPrefix}${shellQuote(runtimeBin)} --no-warnings ${bgNodeTsFlag} --import ${shellQuote(clientPath!)} ${shellQuote(scriptPath)}`
           : `${envPrefix}${shellQuote(runtimeBin)} ${pythonBridgeDir ? `${shellQuote(join(pythonBridgeDir, "_jeito_runner.py"))} ` : ""}${shellQuote(scriptPath)}`;
         let result: any;
         try {

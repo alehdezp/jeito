@@ -1380,13 +1380,16 @@ export function resolvePackageTestRunner(
     }
   }
 
+  const fallbackTsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+    ? "--experimental-transform-types"
+    : "--experimental-strip-types";
   return {
     runner: "node:test",
     source: "ecosystem_fallback",
     binName: "node",
-    subcommandArgs: ["--no-warnings", "--experimental-transform-types", "--test"],
+    subcommandArgs: ["--no-warnings", fallbackTsFlag, "--test"],
     envPrefix: [],
-    command: "node --no-warnings --experimental-transform-types --test",
+    command: `node --no-warnings ${fallbackTsFlag} --test`,
   };
 }
 
@@ -1521,7 +1524,9 @@ function resolveProbeRunnerCommand(params: {
   const loaderUrl = resolveWorldProbeNodeLoaderUrl(params.nodeLoaderUrl);
   const useLoader = Boolean(loaderUrl) && shouldAttachWorldNodeLoader(params.code, probeRelInPkg, pkgRoot, sourceCanon);
   const loaderArg = useLoader && loaderUrl ? ` --import ${probeShellQuote(loaderUrl)}` : "";
-  let tsTypeFlag = "--experimental-transform-types";
+  let tsTypeFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+    ? "--experimental-transform-types"
+    : "--experimental-strip-types";
   if (resolved.subcommandArgs.includes("--experimental-strip-types")) {
     tsTypeFlag = "--experimental-strip-types";
   } else {

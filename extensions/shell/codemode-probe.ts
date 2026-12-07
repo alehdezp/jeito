@@ -1072,9 +1072,12 @@ async function executeInWorld(
     cmd = process.execPath;
     const useLoader = shouldAttachResilientNodeLoader(code, near, probeRelPkg, pkgRoot, worldReal);
     const pkgBaseArgs = resolvedRunner.baseArgs ?? [];
+    const defaultTsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+      ? "--experimental-transform-types"
+      : "--experimental-strip-types";
     const tsFlag = pkgBaseArgs.includes("--experimental-strip-types")
       ? "--experimental-strip-types"
-      : "--experimental-transform-types";
+      : defaultTsFlag;
     args = [
       "--no-warnings",
       tsFlag,

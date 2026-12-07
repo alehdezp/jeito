@@ -8,9 +8,12 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SMOKE_SCRIPT = resolve(REPO_ROOT, "scripts", "smoke-clean-install.mjs");
 
 test("clean-machine external-user smoke gate passes with zero leaks and zero tool errors", () => {
+  const tsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+    ? "--experimental-transform-types"
+    : "--experimental-strip-types";
   const res = spawnSync(
     process.execPath,
-    ["--experimental-transform-types", SMOKE_SCRIPT],
+    [tsFlag, SMOKE_SCRIPT],
     {
       cwd: REPO_ROOT,
       encoding: "utf8",

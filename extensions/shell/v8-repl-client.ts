@@ -166,7 +166,10 @@ export class V8ReplClient {
   }
 
   private buildNodeArgs(): string[] {
-    const args: string[] = ["--no-warnings", "--experimental-transform-types"];
+    const tsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+      ? "--experimental-transform-types"
+      : "--experimental-strip-types";
+    const args: string[] = ["--no-warnings", tsFlag];
     // Never pass restrictive `--permission --allow-fs-read=<cwd-only>` flags that crash
     // `/tmp`, `/private/tmp`, `/Volumes`, external repo reads, or `v8-sql-engine.ts`.
     // Read-only write blocking & secret-path refusal are enforced directly in the worker's

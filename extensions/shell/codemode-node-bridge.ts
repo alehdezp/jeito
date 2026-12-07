@@ -4451,13 +4451,22 @@ export async function runBridgedInterpreterProcess(opts: RunBridgedInterpreterOp
   };
   const execScriptPath = opts.interpreter === "node" ? safeReal(opts.scriptPath) : opts.scriptPath;
   const execClientPath = opts.interpreter === "node" && opts.clientPath ? safeReal(opts.clientPath) : opts.clientPath;
+  const nodeTsFlag = (() => {
+    if (opts.interpreter !== "node") return "--experimental-strip-types";
+    if (!effectiveRuntimeBin || effectiveRuntimeBin === process.execPath) {
+      return process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+        ? "--experimental-transform-types"
+        : "--experimental-strip-types";
+    }
+    return "--experimental-strip-types";
+  })();
 
   const argv = opts.interpreter === "node"
     ? [
         ...nodePermissionFlags,
         "--no-warnings",
         "--disable-warning=ExperimentalWarning",
-        "--experimental-transform-types",
+        nodeTsFlag,
         ...(execClientPath ? ["--import", execClientPath] : []),
         execScriptPath,
       ]

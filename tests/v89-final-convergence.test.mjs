@@ -686,15 +686,18 @@ test("Item 8: shell respects PI_CODING_AGENT_DIR settings.json for codemode acti
       console.log(JSON.stringify(res.session.getActiveToolNames()));
       await res.session.dispose();
     `;
+    const tsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
+      ? "--experimental-transform-types"
+      : "--experimental-strip-types";
     const activeOn = JSON.parse(
-      execFileSync(process.execPath, ["--experimental-transform-types", "-e", probeScript], {
+      execFileSync(process.execPath, [tsFlag, "-e", probeScript], {
         cwd: REPO_ROOT,
         env: { ...process.env, PI_CODING_AGENT_DIR: stageOn },
         encoding: "utf8",
       }).trim(),
     );
     const activeOff = JSON.parse(
-      execFileSync(process.execPath, ["--experimental-transform-types", "-e", probeScript], {
+      execFileSync(process.execPath, [tsFlag, "-e", probeScript], {
         cwd: REPO_ROOT,
         env: { ...process.env, PI_CODING_AGENT_DIR: stageOff },
         encoding: "utf8",
