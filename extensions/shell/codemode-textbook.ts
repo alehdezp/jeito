@@ -1,7 +1,7 @@
 // Mode-selectable Mastery Textbook for jeito codemode:
 // - JEITO_TEXTBOOK_MODE="baseline": legacy bare .d.ts any[] + toy snippets (for A/B control)
 // - JEITO_TEXTBOOK_MODE="cards" (default): Pre-Compiled Executed Input->Return Code Cards (zero prose essays)
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectEgoBrowserBin } from "./codemode-ego.ts";
@@ -614,6 +614,323 @@ export const EGO_STANDALONE_NOTE = [
   "// to enable page.audit(), page.styles(), visualDiff, and captureStrip.",
 ].join("\n");
 
+export const NON_JS_BROWSER_POINTER = [
+  "// Browser / React / Chromium QA (ego.*): omitted for this non-JS workspace —",
+  '// pull read("jeito:playbooks/browser-and-ui.md") if a web UI task arises.',
+].join("\n");
+
+export interface WorkspaceStackContext {
+  cwd: string;
+  hasJsTs: boolean;
+  hasRust: boolean;
+  hasGo: boolean;
+  hasPython: boolean;
+  hasEgo: boolean;
+  hasDocsVault: boolean;
+  profile: "js-ts" | "rust" | "go" | "python" | "mixed";
+}
+
+const JS_TS_MANIFESTS = [
+  "package.json",
+  "tsconfig.json",
+  "jsconfig.json",
+  "deno.json",
+  "deno.jsonc",
+  "bun.lock",
+  "bun.lockb",
+];
+const PYTHON_MANIFESTS = [
+  "pyproject.toml",
+  "requirements.txt",
+  "setup.py",
+  "setup.cfg",
+  "Pipfile",
+  "poetry.lock",
+  ".venv",
+];
+
+function safeReaddirBounded(dir: string, cap = 64): string[] {
+  try {
+    const entries = readdirSync(dir);
+    return entries.length > cap ? entries.slice(0, cap) : entries;
+  } catch {
+    return [];
+  }
+}
+
+/** Fast pure-FS (<=1ms, 0 subprocesses) workspace ecosystem detection. */
+export function detectWorkspaceStackSync(
+  cwd?: string,
+  opts: { egoActive?: boolean } = {},
+): WorkspaceStackContext {
+  const dir = resolve(cwd || process.cwd());
+  let hasJsTs = JS_TS_MANIFESTS.some((f) => existsSync(join(dir, f)));
+  const hasRust = existsSync(join(dir, "Cargo.toml"));
+  const hasGo = existsSync(join(dir, "go.mod"));
+  let hasPython = PYTHON_MANIFESTS.some((f) => existsSync(join(dir, f)));
+  let mdCount = 0;
+  let docsDirExists = false;
+  try {
+    const docsPath = join(dir, "docs");
+    docsDirExists = existsSync(docsPath) && statSync(docsPath).isDirectory();
+  } catch {}
+
+  const topEntries = safeReaddirBounded(dir, 64);
+  for (const name of topEntries) {
+    if (!hasJsTs && /\.(?:[cm]?ts|tsx)$/i.test(name)) hasJsTs = true;
+    if (!hasPython && /\.py$/i.test(name)) hasPython = true;
+    if (/\.mdx?$/i.test(name)) mdCount += 1;
+  }
+  if (!hasJsTs && existsSync(join(dir, "src"))) {
+    for (const name of safeReaddirBounded(join(dir, "src"), 48)) {
+      if (/\.(?:[cm]?ts|tsx)$/i.test(name)) {
+        hasJsTs = true;
+        break;
+      }
+    }
+  }
+  if (!docsDirExists && mdCount < 10) {
+    for (const sub of ["doc", "rfc", "rfcs", "adr", "adrs", "notes"]) {
+      const subPath = join(dir, sub);
+      if (existsSync(subPath)) {
+        for (const name of safeReaddirBounded(subPath, 32)) {
+          if (/\.mdx?$/i.test(name)) mdCount += 1;
+        }
+        if (mdCount >= 10) break;
+      }
+    }
+  }
+
+  const hasDocsVault = docsDirExists || mdCount >= 10;
+  const hasEgo = typeof opts.egoActive === "boolean" ? opts.egoActive : Boolean(detectEgoBrowserBin());
+
+  let profile: WorkspaceStackContext["profile"];
+  if (hasJsTs) {
+    profile = "js-ts";
+  } else if (hasRust && !hasGo && !hasPython) {
+    profile = "rust";
+  } else if (hasGo && !hasRust && !hasPython) {
+    profile = "go";
+  } else if (hasPython && !hasRust && !hasGo) {
+    profile = "python";
+  } else {
+    profile = "mixed";
+  }
+
+  return { cwd: dir, hasJsTs, hasRust, hasGo, hasPython, hasEgo, hasDocsVault, profile };
+}
+
+function isPureNonJsWorkspace(stack: WorkspaceStackContext): boolean {
+  return !stack.hasJsTs && (stack.hasRust || stack.hasGo || stack.hasPython);
+}
+
+let activeWorkspaceStackContext: WorkspaceStackContext | null = null;
+
+export function setActiveWorkspaceStackContext(
+  ctxOrCwd: WorkspaceStackContext | string | null,
+  opts?: { egoActive?: boolean },
+): WorkspaceStackContext | null {
+  if (ctxOrCwd === null) {
+    activeWorkspaceStackContext = null;
+    return null;
+  }
+  activeWorkspaceStackContext =
+    typeof ctxOrCwd === "string" ? detectWorkspaceStackSync(ctxOrCwd, opts) : ctxOrCwd;
+  return activeWorkspaceStackContext;
+}
+
+export function getActiveWorkspaceStackContext(): WorkspaceStackContext | null {
+  return activeWorkspaceStackContext;
+}
+
+function buildNonJsCodemodeTextbook(stack: WorkspaceStackContext): string {
+  const stackTags = [
+    stack.hasRust ? "Rust" : null,
+    stack.hasGo ? "Go" : null,
+    stack.hasPython ? "Python" : null,
+  ].filter((x): x is string => Boolean(x));
+  const headingTag = stackTags.length > 0 ? stackTags.join("+") : "Polyglot";
+  const ex = stack.hasGo && !stack.hasRust
+    ? {
+        file: "pkg/core/engine.go",
+        sym: "Engine",
+        glob: "**/*.go",
+        manifest: "go.mod",
+        testCmd: "go test ./...",
+        root: "cmd/run.go::run",
+        rootSlice: "cmd/run.go:1..60",
+        dir: "pkg/core/",
+        srvCmd: "go run ./cmd/server --port 4173",
+        lib: "cobra",
+        libQuery: "subcommand flags",
+      }
+    : stack.hasPython && !stack.hasRust
+      ? {
+          file: "app/core.py",
+          sym: "dispatch",
+          glob: "**/*.py",
+          manifest: "pyproject.toml",
+          testCmd: "pytest -q",
+          root: "app/cli.py::main",
+          rootSlice: "app/cli.py:1..60",
+          dir: "app/",
+          srvCmd: "uvicorn app.server:app --port 4173",
+          lib: "pydantic",
+          libQuery: "model_validate",
+        }
+      : {
+          file: "src/core/engine.rs",
+          sym: "Engine",
+          glob: "**/*.rs",
+          manifest: "Cargo.toml",
+          testCmd: "cargo test",
+          root: "src/main.rs::run",
+          rootSlice: "src/main.rs:1..60",
+          dir: "src/core/",
+          srvCmd: "./target/debug/server --port 4173",
+          lib: "clap",
+          libQuery: "subcommand",
+        };
+  const lines: string[] = [
+    `## jeito Codemode Quick Reference (${headingTag} Workspace)`,
+    "```ts",
+    "// =============================================================================",
+    "// 1. UNIVERSAL CODEMODE CORE (Persistent Node 24 V8 REPL + Python 3 Runtime)",
+    "// =============================================================================",
+    "// Default runtime: persistent Node 24 V8 REPL (`interpreter: \"v8\"`, live `[heap:]` across turns, `r'''...'''` raw strings,",
+    "// ambient `path`/`join`/`resolve`/`os`/`tmpdir`/`crypto`/`assert`/`readFileSync`, `// @patch cm-N:A..B`, `{{@<ns>:<selector>}}`).",
+    "// Zero-wall memory: `last.<tool>`, `last.all(\"read\")`, `$frame(\"sa:scout\")`, `await $last`, `store(k, v)` / `load(k)`, `shape(obj)`, `pack(obj, 8000)`.",
+    `const { hits, callers } = await batch({ hits: grep("handleRequest"), callers: refs("${ex.file}::${ex.sym}") });`,
+    `const settled = await all({ a: read("${ex.rootSlice}"), b: read("missing.txt") }, { settle: true });`,
+    `const { entries } = await find("${ex.glob}"); const tree = await ls(".", { view: "tree", depth: 2 });`,
+    `const raw = await fs.read("${ex.manifest}"); const stats = await fs.statBatch(["${ex.manifest}", "${ex.file}"]);`,
+    'const upd = await fs.updateJson("state.json", (doc) => { doc.ok = true; }); // atomic write + leaf changes + #HASH',
+    'const errs = await fs.readLines("logs/app.log", { tail: 20, grep: "ERROR" }); // or fs.readJsonl("runs/out.jsonl", { tail: 5 })',
+    'const tmpOut = await fs.withTempDir(async (dir) => { await fs.write(join(dir, "in.txt"), "ok"); return dir; });',
+    "",
+    "// =============================================================================",
+    "// 2. CODE GRAPH, ATOMIC EDITS, SQL/HTML/CONFIG & CO-W SANDBOX (@lab)",
+    "// =============================================================================",
+    `const sym = await read("${ex.file}::${ex.sym}"); // ::Symbol body + [Connected] 1-hop types/callers + #HASH`,
+    `const sliced = await read({ path: "${ex.file}", grep: "Config|shutdown", context: 3 }); // #HASH pre-edit windows`,
+    `const nb = await refs("${ex.file}::${ex.sym}");  // callers + [caller#HASH] windows + dir topology refs("${ex.dir}") + clue refs("how shutdown drains")`,
+    `const g = await grep("shutdown", { glob: "${ex.glob}" }); // exact/regex or output: "ranked" conceptual discovery`,
+    `await edit(r'''\n[${ex.file}#A1B2C3D4]\nREPLACE MATCH:\n-  old_call()\n+  new_call()\n''', "auto"); // or RESUME patch_draft_N on partial failure`,
+    'const types = await lsp_validate({});                 // diff-scoped type/compiler check (Rust cargo check, Python, Go, TS)',
+    'const seams = await diff({ view: "seams" });          // or diff({ view: "impact" }) · git.{status,diff,log,show,blame} · gh.{pr,checks}',
+    "// Relational SQL over JSONL/CSV/SQLite/code graphs, HTML DOM tables, and comment-preserving YAML/TOML/JSONC:",
+    'const failing = (await read("dumps/incident.jsonl")).sql("SELECT id, status FROM t WHERE status = \'error\' LIMIT 10");',
+    'const tables  = html(await (await fetch(url)).text()).tables(); // or last.web_fetch.tables() / .jsonLd()',
+    'const cfg     = (await read("config.toml")).toml();             // .yaml() and .jsonc() preserve comments on save',
+    "// Instant CoW sandbox twins (`cwd: \"@lab\"`, \"@lab:a\", \"@lab:b\") & log2(N) hunk bisection (real checkout untouched):",
+    `const culprit = await lab.bisect({ good: "HEAD", bad: "current", check: "${ex.testCmd}" }); // await lab.promote() to land`,
+    "",
+  ];
+
+  lines.push(
+    "// =============================================================================",
+    `// 3. ${headingTag.toUpperCase()} NATIVE CODEMODE RECIPES`,
+    "// =============================================================================",
+  );
+
+  if (stack.hasRust) {
+    lines.push(
+      "// 3a. Rust: 1-turn black-box CLI/binary test matrix in V8 (no throwaway shell scripts)",
+      'const build = await sh("cargo build");',
+      "if (build.exitCode === 0) {",
+      "  const matrix = await fs.withTempDir(async (dir) => {",
+      '    const cases = [["--help"], ["--older-than", "-5d"], ["--input", join(dir, "empty.json")]];',
+      "    const results = [];",
+      "    for (const args of cases) {",
+      '      const r = await sh(`./target/debug/my-cli ${args.map((a) => JSON.stringify(a)).join(" ")}`);',
+      "      results.push({ args, exitCode: r.exitCode, out: r.output.slice(0, 240) });",
+      "    }",
+      "    return results;",
+      "  });",
+      "}",
+      "// Inspect installed crate versions/paths via cargo metadata before writing custom library workarounds:",
+      "const meta = await sh.json`cargo metadata --format-version 1`;",
+      'const cratePkg = meta.packages.find((p) => p.name === "clap"); // read crate source/examples at dirname(cratePkg.manifest_path)',
+      "// Architecture-order reading + verification: read(\"src/main.rs:skeleton\"), refs(\"src/\"), sh(\"cargo test\"), lsp_validate({}).",
+      "",
+    );
+  }
+
+  if (stack.hasGo) {
+    lines.push(
+      "// 3b. Go: Architecture-order package/caller mapping + 1-turn black-box binary & race matrix",
+      'const [rootSym, pkgTopo] = await all([read("cmd/run.go::run"), refs("pkg/core/")]);',
+      'const raceRun = await sh("go test -race -count=1 ./...");',
+      "// Slice structured `go test -json ./...` failures directly in V8:",
+      'const jsonRun = await sh("go test -json ./...");',
+      'const failedTests = jsonRun.output.split("\\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((e) => e?.Action === "fail" && e?.Test);',
+      "// Black-box CLI/HTTP probe matrix against compiled binary in a temp dir:",
+      'const binCheck = await fs.withTempDir(async (dir) => { await sh(`go build -o ${join(dir, "app")} ./cmd/...`); return await sh(`${join(dir, "app")} --help`); });',
+      "",
+    );
+  }
+
+  if (stack.hasPython) {
+    lines.push(
+      '// 3c. Python: 1-turn live library & module probing via interpreter: "python3" (auto-uses ./.venv, ambient `jeito.*` / `import jeito`)',
+      "// Probe installed libraries (e.g. charset_normalizer, pydantic, starlette) or project code directly with 0 throwaway repo files:",
+      "//   codemode({ interpreter: \"python3\", code: `",
+      "//     from decimal import Decimal",
+      "//     import charset_normalizer",
+      "//     from app.core import parse_payload",
+      "//     samples = [b'', b'\\xef\\xbb\\xbfhello', b'caf\\xe9']",
+      "//     results = [(s, str(charset_normalizer.from_bytes(s).best())) for s in samples]",
+      "//     jeito.store('probe_results', results)",
+      "//     print(results)",
+      "//   ` })",
+      "// Fail-on-HEAD regression proof (auto-falls back to stdlib `python3 -m unittest` when pytest is absent):",
+      'const pyBase = await probe.test({ path: "tests/test_app.py", baseDiff: true });',
+      "",
+    );
+  }
+
+  lines.push(
+    "// =============================================================================",
+    "// 4. WEB RESEARCH, DOCS, SHELL JOBS, FRAMES & DELEGATION",
+    "// =============================================================================",
+    `const { web, docs } = await all({ web: tools.web_search({ query: "library api", lane: "web", freshness: "year" }), docs: tools.context7({ library: "${ex.lib}", query: "${ex.libQuery}" }) }, { settle: true });`,
+    'const wf = await tools.web_fetch({ urls: [topUrl], focus: "endpoints, limits" }); // lossless cache at wf.pages[0].cachePath + .tables()/.jsonLd()',
+  );
+
+  if (stack.hasDocsVault) {
+    lines.push(
+      "// Knowledge vault ADR/RFC supersession closure (preserve closureComplete, supersededBy, conflicts, corpus.exhaustiveLiteralZero):",
+      'const claims = await docs_search({ queries: ["policy", "SLA"], glob: "!archive/**", view: "claims", limit: 25 });',
+      'const activeDocs = await read(claims.hits.filter((h) => h.current !== false && !h.superseded).map((h) => h.read_selector));',
+    );
+  } else {
+    lines.push(
+      'const docsHits = await docs_search({ query: "architecture", view: "claims" }); // preserves supersededBy & exhaustiveLiteralZero',
+    );
+  }
+
+  lines.push(
+    `const srv = await tools.bash({ command: "${ex.srvCmd}", background: true });`,
+    'const ready = await jobs(srv.jobId, { wait: 60, delta: true, untilMatch: "Listening|ERROR|FAIL" }); await jobs(srv.jobId, { signal: "term" });',
+    'const lastBash = await frames.last("bash"); const found = await frames.search("FAIL|Error:"); const sec = await spill.slice("ev_xxx", "output", 1, 80);',
+    `const recent = await sessions.list({ limit: 5 }); const why = await intent.why("${ex.root}");`,
+    "// Quiet @ping delegation & zero-copy piping: subagent({ name: 'audit', delivery: 'ping', attach: ['prompt:last', 'diff:HEAD'], task: '...' })",
+    "",
+    NON_JS_BROWSER_POINTER,
+    "",
+    "// =============================================================================",
+    "// 5. PULL-UP DEEP PLAYBOOKS (logical jeito:playbooks URIs — read from any cwd)",
+    "// =============================================================================",
+    '// read("jeito:playbooks/code-and-debugging.md")',
+    '// read("jeito:playbooks/browser-and-ui.md")',
+    '// read("jeito:playbooks/research-and-vaults.md")',
+    '// read("jeito:playbooks/shell-frames-and-teams.md")',
+    "```",
+  );
+
+  return lines.join("\n");
+}
+
 const EGO_SECTION_START_MARKER = "// 5a. ego.run(jsBodyString, opts):";
 const EGO_SECTION_END_MARKER = "\n\n// 5c. Parallel web research, primary-source cache & System One semantic triage";
 
@@ -659,17 +976,53 @@ export function buildCodemodeHeader(
 
 export function buildCodemodeTextbook(
   mode = process.env.JEITO_TEXTBOOK_MODE ?? "cards",
-  opts: { deltaActive?: boolean; egoActive?: boolean; cwd?: string } = {},
+  opts: { deltaActive?: boolean; egoActive?: boolean; cwd?: string; stack?: WorkspaceStackContext } = {},
 ): string {
   if (mode === "baseline") return BASELINE_TEXTBOOK;
   const deltaActive = typeof opts.deltaActive === "boolean" ? opts.deltaActive : isDeltaWorkspaceActiveSync(opts.cwd);
-  const egoActive = typeof opts.egoActive === "boolean" ? opts.egoActive : Boolean(detectEgoBrowserBin());
-  const base = egoActive ? CARDS_TEXTBOOK : applyStandaloneEgoGating(CARDS_TEXTBOOK);
+  const stack: WorkspaceStackContext = opts.stack
+    ? {
+        ...opts.stack,
+        ...(typeof opts.egoActive === "boolean" ? { hasEgo: opts.egoActive } : {}),
+      }
+    : opts.cwd
+      ? detectWorkspaceStackSync(opts.cwd, { egoActive: opts.egoActive })
+      : activeWorkspaceStackContext
+        ? {
+            ...activeWorkspaceStackContext,
+            ...(typeof opts.egoActive === "boolean" ? { hasEgo: opts.egoActive } : {}),
+          }
+        : detectWorkspaceStackSync(process.cwd(), { egoActive: opts.egoActive });
+  const base = isPureNonJsWorkspace(stack)
+    ? buildNonJsCodemodeTextbook(stack)
+    : stack.hasEgo
+      ? CARDS_TEXTBOOK
+      : applyStandaloneEgoGating(CARDS_TEXTBOOK);
   if (!deltaActive) return base;
   const fenceEnd = "\n```";
   return base.endsWith(fenceEnd)
     ? `${base.slice(0, -fenceEnd.length)}\n${DELTA_TEXTBOOK_LINE}${fenceEnd}`
     : `${base}\n${DELTA_TEXTBOOK_LINE}`;
+}
+
+/** Replace the embedded textbook section inside a formatted codemode tool description when session cwd changes stack. */
+export function refreshCodemodeDescriptionForStack(
+  description: string,
+  stack: WorkspaceStackContext,
+  opts: { mode?: string; deltaActive?: boolean } = {},
+): string {
+  const marker = "## jeito Codemode Quick Reference";
+  const start = description.indexOf(marker);
+  if (start < 0) return description;
+  const endToken = "\n```\n\nShell continuation:";
+  const endIdx = description.indexOf(endToken, start);
+  if (endIdx < 0) return description;
+  const nextTextbook = buildCodemodeTextbook(opts.mode, {
+    cwd: stack.cwd,
+    stack,
+    deltaActive: opts.deltaActive,
+  });
+  return `${description.slice(0, start)}${nextTextbook}${description.slice(endIdx + "\n```".length)}`;
 }
 
 export const CODEMODE_HEADER_REPLACEMENT = CARDS_HEADER;

@@ -1441,6 +1441,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     try {
       const smartSettle = smartRecommenders.evaluateBeforeSettle(snap, hookArbiter, {
         sessionId,
+        cwd: ctx?.cwd,
         assistantMessage: last,
         completionEval: evaluation,
         rawEvent: event,

@@ -45,11 +45,29 @@ export interface FileTrackingState {
   totalLines: number;
   seenLinesInWave: Set<number>;
   editCount: number;
+  sessionNetLinesAdded: number;
+  shapeDuplicateBlocks: number;
   complexityDeltaTotal: number;
   lastComplexityDelta: number;
   cloneBlockCount: number;
   addedShingles: Set<string>;
   lastHash: string;
+}
+
+export interface CoordinatorCohesionSignal {
+  file: string;
+  totalLines: number;
+  beforeLines: number;
+  netAddedThisEdit: number;
+  sessionNetLinesAdded: number;
+  editCount: number;
+  shapeDuplicateBlocks: number;
+  reason: "shape_duplicates" | "overgrown_growth";
+}
+
+export interface ConfigAddedKeySignal {
+  file: string;
+  keys: string[];
 }
 
 export interface ParkedDraftSignal {
@@ -136,6 +154,9 @@ export interface SignalSnapshot {
   blindGuessLoopTarget: BlindGuessLoopSignal | null;
   highRiskDomainEdits: HighRiskDomainSignal;
   lastAdHocStructuredParse: AdHocParseSignal | null;
+  coordinatorCohesionTarget: CoordinatorCohesionSignal | null;
+  addedConfigKeys: ConfigAddedKeySignal[];
+  consecutiveBashSearchEscapeCount: number;
   // Live V8 virtual worldState (uncommitted Patch files reported deterministically by V8 REPL)
   uncommittedPatchFiles: string[];
   // Last event seq
@@ -184,11 +205,240 @@ const MONEY_ARITH_OR_ROUNDING_RE = /(?:(?:^|[^/*])(?:\*(?!=|\*)|\/(?![/*])|%)(?!
 const PERSISTENCE_CONCURRENCY_RE = /(?:\bsqlite\b|\bDatabaseSync\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\brenameSync\b|\b(?:class|interface|const|let|var)\s+[A-Za-z0-9_]*Store\b|\bnew\s+[A-Za-z0-9_]*Store\b|\.\s*seq\b|\bnextSeq\b|\blastSeq\b|\bwal\b|\bjournal\b|\bmutex\b|\blockFile\b|\bcheckpoint\b)/;
 const SUBAGENT_EVAL_OR_RESEARCH_RE = /\b(?:eval(?:uat\w*)?|audit\w*|review\w*|research\w*|scout|compare|comparison|diff\b|judge|lens|critic|challenger|retrospect|verif\w*|report|findings?|path:line)\b/i;
 
+const NON_CODE_COORDINATOR_EXT_RE = /\.(?:md|mdx|txt|rst|json|jsonl|ndjson|yaml|yml|toml|lock|csv|tsv|xml|svg|html|htm|css|scss|less|ini|cfg|conf|env|snap|map)$/i;
+const SHAPE_RECEIPT_RE = /^\[shape\]\s+([^\s(]+)\s+\((\d+)L\):(.*)$/gm;
+const SHAPE_DUP_BLOCKS_RE = /(\d+)\s+duplicated\s+>=\s*8L\s+blocks?/i;
+const BASH_SEARCH_ESCAPE_RE = /(?:^|[;&|]\s*)(?:git\s+(?:-[A-Za-z]\s+\S+\s+)*grep\b|rg\b(?:\s|$))/;
+
+const CONFIG_BASENAME_RES: readonly RegExp[] = [
+  /^(?:docker-)?compose[^/]*\.ya?ml$/i,
+  /^\.env(?:\.(?:example|sample|template|defaults?))?$/i,
+  /^config\.(?:ya?ml|jsonc?|toml|env|ini|conf|cfg|properties|ts|js|mjs|cjs|py|go|rs)$/i,
+];
+const CONFIG_KEY_DECL_RE = /^\s*(?:-\s*)?["']?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)["']?\s*(?:=|:)/;
+const TEST_OR_DOC_CONFIG_KEY_RE = /^(?:TEST|MOCK|DUMMY|EXAMPLE|FIXTURE|DEMO|SAMPLE|FAKE|STUB)_/;
+const STANDARD_INFRA_CONFIG_KEYS = new Set([
+  "NODE_ENV",
+  "NODE_OPTIONS",
+  "PYTHONUNBUFFERED",
+  "PYTHONDONTWRITEBYTECODE",
+  "PYTHONPATH",
+  "RUST_LOG",
+  "RUST_BACKTRACE",
+  "GO_ENV",
+  "CGO_ENABLED",
+  "DATABASE_URL",
+  "POSTGRES_USER",
+  "POSTGRES_PASSWORD",
+  "POSTGRES_DB",
+  "POSTGRES_HOST",
+  "POSTGRES_PORT",
+  "MYSQL_ROOT_PASSWORD",
+  "MYSQL_DATABASE",
+  "MYSQL_USER",
+  "MYSQL_PASSWORD",
+  "REDIS_URL",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "CI_COMMIT_SHA",
+  "GITHUB_ACTIONS",
+  "LC_ALL",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "VIRTUAL_ENV",
+  "LD_LIBRARY_PATH",
+  "COMPOSE_PROJECT_NAME",
+  "DOCKER_BUILDKIT",
+  "LOG_LEVEL",
+  "APP_ENV",
+  "RAILS_ENV",
+  "FLASK_ENV",
+  "DJANGO_SETTINGS_MODULE",
+]);
+
+export function isConfigOrEnvFilePath(filePath: string): boolean {
+  const norm = normalizePathKey(filePath);
+  if (!norm) return false;
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  return CONFIG_BASENAME_RES.some((re) => re.test(base));
+}
+
+export function extractUpperSnakeConfigKeys(lines: readonly string[]): Set<string> {
+  const keys = new Set<string>();
+  for (const rawLine of lines) {
+    const stripped = String(rawLine ?? "")
+      .replace(/(?:^|\s)#.*$/, "")
+      .replace(/\/\/.*$/, "");
+    const m = CONFIG_KEY_DECL_RE.exec(stripped);
+    if (!m?.[1]) continue;
+    const key = m[1];
+    if (key.length < 5) continue;
+    if (STANDARD_INFRA_CONFIG_KEYS.has(key)) continue;
+    if (TEST_OR_DOC_CONFIG_KEY_RE.test(key)) continue;
+    keys.add(key);
+  }
+  return keys;
+}
+
+function parseShapeReceipts(text: string): Map<string, { afterLines: number; dupBlocks: number }> {
+  const out = new Map<string, { afterLines: number; dupBlocks: number }>();
+  if (!text || !text.includes("[shape]")) return out;
+  SHAPE_RECEIPT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SHAPE_RECEIPT_RE.exec(text)) !== null) {
+    const key = normalizePathKey(m[1] ?? "");
+    const afterLines = Number(m[2] ?? 0);
+    const body = m[3] ?? "";
+    const dupMatch = SHAPE_DUP_BLOCKS_RE.exec(body);
+    const dupBlocks = dupMatch ? Number(dupMatch[1] ?? 0) : 0;
+    if (key && Number.isFinite(afterLines) && afterLines > 0) {
+      out.set(key, { afterLines, dupBlocks: Number.isFinite(dupBlocks) ? dupBlocks : 0 });
+    }
+  }
+  return out;
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "new",
+  "else",
+  "do",
+]);
+
 function stripCommentsAndStringsForOpScan(line: string): string {
-  return String(line ?? "")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\/\/.*$/, "")
-    .replace(/(["'`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, '""');
+  const src = String(line ?? "");
+  let out = "";
+  let i = 0;
+  let lastToken: "start" | "op" | "keyword" | "value" = "start";
+
+  while (i < src.length) {
+    const ch = src[i]!;
+    const next = src[i + 1] ?? "";
+
+    // Block comment /* ... */
+    if (ch === "/" && next === "*") {
+      const close = src.indexOf("*/", i + 2);
+      out += " ";
+      if (close < 0) break;
+      i = close + 2;
+      continue;
+    }
+
+    // Line comment // ...
+    if (ch === "/" && next === "/") {
+      break;
+    }
+
+    // String / template literals
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += '""';
+      lastToken = "value";
+      continue;
+    }
+
+    // JS/TS regex literal /.../flags (only when `/` starts a regex, never division after a value!)
+    if (ch === "/" && lastToken !== "value") {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < src.length) {
+        const c = src[j]!;
+        if (c === "\\") {
+          j += 2;
+          continue;
+        }
+        if (c === "[") {
+          inClass = true;
+          j += 1;
+          continue;
+        }
+        if (c === "]" && inClass) {
+          inClass = false;
+          j += 1;
+          continue;
+        }
+        if (c === "/" && !inClass) {
+          j += 1;
+          while (j < src.length && /[dgimsuvy]/.test(src[j]!)) j += 1;
+          closed = true;
+          break;
+        }
+        if (c === "\r" || c === "\n") break;
+        j += 1;
+      }
+      if (closed) {
+        out += " ";
+        i = j;
+        lastToken = "value";
+        continue;
+      }
+    }
+
+    // Identifiers / keywords
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[A-Za-z0-9_$]/.test(src[j]!)) j += 1;
+      const word = src.slice(i, j);
+      out += word;
+      lastToken = REGEX_PRECEDING_KEYWORDS.has(word) ? "keyword" : "value";
+      i = j;
+      continue;
+    }
+
+    // Numbers
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[0-9._xXa-fA-Fn]/.test(src[j]!)) j += 1;
+      out += src.slice(i, j);
+      lastToken = "value";
+      i = j;
+      continue;
+    }
+
+    // Whitespace preserves previous token context
+    if (/\s/.test(ch)) {
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Increment/decrement stay value-ending when following a value
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      out += ch + next;
+      i += 2;
+      if (lastToken !== "value") lastToken = "op";
+      continue;
+    }
+
+    out += ch;
+    lastToken = ch === ")" || ch === "]" ? "value" : "op";
+    i += 1;
+  }
+
+  return out;
 }
 
 /**
@@ -416,6 +666,7 @@ function parseEditDeltaMetrics(
   addedLines: string[];
   removedLines: string[];
   addedLinesByFile: Map<string, string[]>;
+  removedLinesByFile: Map<string, string[]>;
   deltaSloc: number;
   complexityDelta: number;
 } {
@@ -424,6 +675,7 @@ function parseEditDeltaMetrics(
   const addedLines: string[] = [];
   const removedLines: string[] = [];
   const addedLinesByFile = new Map<string, string[]>();
+  const removedLinesByFile = new Map<string, string[]>();
   let currentFile = "";
   const pushAdded = (fileKey: string, lineText: string) => {
     addedLines.push(lineText);
@@ -432,6 +684,16 @@ function parseEditDeltaMetrics(
     if (!list) {
       list = [];
       addedLinesByFile.set(fileKey, list);
+    }
+    list.push(lineText);
+  };
+  const pushRemoved = (fileKey: string, lineText: string) => {
+    removedLines.push(lineText);
+    if (!fileKey) return;
+    let list = removedLinesByFile.get(fileKey);
+    if (!list) {
+      list = [];
+      removedLinesByFile.set(fileKey, list);
     }
     list.push(lineText);
   };
@@ -444,13 +706,14 @@ function parseEditDeltaMetrics(
         currentFile = p;
         if (!files.includes(p)) files.push(p);
         if (!addedLinesByFile.has(p)) addedLinesByFile.set(p, []);
+        if (!removedLinesByFile.has(p)) removedLinesByFile.set(p, []);
       }
       continue;
     }
     if (line.startsWith("+") && !line.startsWith("+++")) {
       pushAdded(currentFile, line.slice(1));
     } else if (line.startsWith("-") && !line.startsWith("---")) {
-      removedLines.push(line.slice(1));
+      pushRemoved(currentFile, line.slice(1));
     }
   }
 
@@ -462,6 +725,7 @@ function parseEditDeltaMetrics(
       if (!p) continue;
       if (!files.includes(p)) files.push(p);
       if (!addedLinesByFile.has(p)) addedLinesByFile.set(p, []);
+      if (!removedLinesByFile.has(p)) removedLinesByFile.set(p, []);
       const pushSnippet = (snippet: unknown) => {
         if (typeof snippet !== "string" || !snippet) return;
         for (const l of snippet.split(/\r?\n/)) pushAdded(p, l);
@@ -485,7 +749,7 @@ function parseEditDeltaMetrics(
   }
   const deltaSloc = addedLines.length - removedLines.length;
   const complexityDelta = countComplexity(addedLines.join("\n")) - countComplexity(removedLines.join("\n"));
-  return { files, addedLines, removedLines, addedLinesByFile, deltaSloc, complexityDelta };
+  return { files, addedLines, removedLines, addedLinesByFile, removedLinesByFile, deltaSloc, complexityDelta };
 }
 
 function isSubagentEvalOrResearchReceipt(toolName: string, input: Record<string, unknown>, text: string): boolean {
@@ -593,6 +857,9 @@ export class SignalRingBuffer {
   private highRiskTestsRanAfterEdit = false;
   private highRiskAdversarialRanAfterEdit = false;
   private lastAdHocStructuredParse: AdHocParseSignal | null = null;
+  private coordinatorCohesionTarget: CoordinatorCohesionSignal | null = null;
+  private readonly addedConfigKeysByFile = new Map<string, Set<string>>();
+  private consecutiveBashSearchEscapeCount = 0;
   private uncommittedPatchFiles: string[] = [];
 
   constructor(capacity = SIGNAL_RING_CAPACITY) {
@@ -672,6 +939,9 @@ export class SignalRingBuffer {
     this.highRiskTestsRanAfterEdit = false;
     this.highRiskAdversarialRanAfterEdit = false;
     this.lastAdHocStructuredParse = null;
+    this.coordinatorCohesionTarget = null;
+    this.addedConfigKeysByFile.clear();
+    this.consecutiveBashSearchEscapeCount = 0;
     this.uncommittedPatchFiles = [];
   }
 
@@ -777,6 +1047,8 @@ export class SignalRingBuffer {
         totalLines: 0,
         seenLinesInWave: new Set<number>(),
         editCount: 0,
+        sessionNetLinesAdded: 0,
+        shapeDuplicateBlocks: 0,
         complexityDeltaTotal: 0,
         lastComplexityDelta: 0,
         cloneBlockCount: 0,
@@ -796,6 +1068,10 @@ export class SignalRingBuffer {
 
     this.lastToolName = toolName;
     this.lastToolIsError = failed;
+    this.coordinatorCohesionTarget = null;
+    if (toolName !== "bash") {
+      this.consecutiveBashSearchEscapeCount = 0;
+    }
     this.lastToolTargetPath = "";
     this.lastToolTargetHash = shortHash(`${toolName}:${this.seq}`);
     this.lastScriptTool = "";
@@ -876,6 +1152,15 @@ export class SignalRingBuffer {
           if (Number.isFinite(tot) && tot > f.totalLines) f.totalLines = tot;
         }
       }
+      // Also capture outline summary line count (`680 lines.`) when reading a single file
+      if (this.lastReadPaths.length === 1) {
+        const summaryLines = /^(\d+)\s+lines\./m.exec(text);
+        if (summaryLines?.[1]) {
+          const tot = Number(summaryLines[1]);
+          const f = this.getOrCreateFile(this.lastReadPaths[0]!);
+          if (Number.isFinite(tot) && tot > f.totalLines) f.totalLines = tot;
+        }
+      }
       this.consecutiveEditTurns = 0;
     }
 
@@ -885,12 +1170,58 @@ export class SignalRingBuffer {
       const body = typeof input.content === "string" ? input.content : "";
       const lines = body ? body.split(/\r?\n/) : [];
       const lineCount = lines.length;
+      const shapeByFile = parseShapeReceipts(text);
       if (p) {
         const f = this.getOrCreateFile(p);
-        f.totalLines = Math.max(f.totalLines, lineCount);
+        const beforeLines = f.totalLines;
+        const shapeInfo = shapeByFile.get(p) ?? [...shapeByFile.values()][0];
+        const netDelta = beforeLines > 0 ? Math.max(0, lineCount - beforeLines) : lineCount;
+        f.totalLines = Math.max(f.totalLines, lineCount, shapeInfo?.afterLines ?? 0);
         for (let ln = 1; ln <= Math.min(lineCount, 5000); ln += 1) f.seenLinesInWave.add(ln);
         f.editCount += 1;
+        if (beforeLines > 0) f.sessionNetLinesAdded += netDelta;
+        if (shapeInfo && shapeInfo.dupBlocks > f.shapeDuplicateBlocks) {
+          f.shapeDuplicateBlocks = shapeInfo.dupBlocks;
+        }
         f.lastHash = shortHash(body);
+        if (isConfigOrEnvFilePath(p)) {
+          const keys = extractUpperSnakeConfigKeys(lines);
+          if (keys.size > 0) {
+            const set = this.addedConfigKeysByFile.get(p) ?? new Set<string>();
+            for (const k of keys) set.add(k);
+            this.addedConfigKeysByFile.set(p, set);
+          }
+        }
+        if (!f.isTest && !NON_CODE_COORDINATOR_EXT_RE.test(p)) {
+          const dupBlocks = shapeInfo?.dupBlocks ?? 0;
+          if (f.totalLines > 600 && dupBlocks >= 3) {
+            this.coordinatorCohesionTarget = {
+              file: p,
+              totalLines: f.totalLines,
+              beforeLines,
+              netAddedThisEdit: netDelta,
+              sessionNetLinesAdded: f.sessionNetLinesAdded,
+              editCount: f.editCount,
+              shapeDuplicateBlocks: dupBlocks,
+              reason: "shape_duplicates",
+            };
+          } else if (
+            beforeLines > 600
+            && f.editCount >= 2
+            && (netDelta >= 25 || (f.sessionNetLinesAdded >= 25 && netDelta > 0))
+          ) {
+            this.coordinatorCohesionTarget = {
+              file: p,
+              totalLines: f.totalLines,
+              beforeLines,
+              netAddedThisEdit: netDelta,
+              sessionNetLinesAdded: f.sessionNetLinesAdded,
+              editCount: f.editCount,
+              shapeDuplicateBlocks: f.shapeDuplicateBlocks,
+              reason: "overgrown_growth",
+            };
+          }
+        }
         const addedShingles = extractAddedShingles(lines);
         for (const s of addedShingles) {
           if (f.addedShingles.has(s)) f.cloneBlockCount += 1;
@@ -1000,13 +1331,27 @@ export class SignalRingBuffer {
         this.lastEditDeltaSloc = metrics.deltaSloc;
         this.lastMutationLines = metrics.addedLines.length;
         const newShingles = extractAddedShingles(metrics.addedLines);
+        const shapeByFile = parseShapeReceipts(text);
         let anyNonTest = false;
         for (const rawP of editedPaths) {
           const p = normalizePathKey(rawP);
           if (!p) continue;
           const f = this.getOrCreateFile(p);
+          const fileAddedLines = metrics.addedLinesByFile.has(p)
+            ? metrics.addedLinesByFile.get(p)!
+            : (editedPaths.length === 1 ? metrics.addedLines : []);
+          const fileRemovedLines = metrics.removedLinesByFile.has(p)
+            ? metrics.removedLinesByFile.get(p)!
+            : (editedPaths.length === 1 ? metrics.removedLines : []);
+          const fileNetDelta = fileAddedLines.length - fileRemovedLines.length;
+          const beforeLines = f.totalLines;
+          const shapeInfo = shapeByFile.get(p) ?? (editedPaths.length === 1 ? [...shapeByFile.values()][0] : undefined);
           f.editCount += 1;
-          f.totalLines = Math.max(f.totalLines, f.totalLines + Math.max(0, metrics.deltaSloc));
+          f.totalLines = Math.max(f.totalLines + Math.max(0, fileNetDelta), shapeInfo?.afterLines ?? 0);
+          if (fileNetDelta > 0) f.sessionNetLinesAdded += fileNetDelta;
+          if (shapeInfo && shapeInfo.dupBlocks > f.shapeDuplicateBlocks) {
+            f.shapeDuplicateBlocks = shapeInfo.dupBlocks;
+          }
           f.lastComplexityDelta = metrics.complexityDelta;
           f.complexityDeltaTotal += Math.max(0, metrics.complexityDelta);
           for (const s of newShingles) {
@@ -1018,11 +1363,51 @@ export class SignalRingBuffer {
           this.lastMutatedFileKey = p;
           this.lastToolTargetPath = p;
           this.lastToolTargetHash = f.lastHash;
+          if (isConfigOrEnvFilePath(p)) {
+            const addedKeys = extractUpperSnakeConfigKeys(fileAddedLines);
+            const removedKeys = extractUpperSnakeConfigKeys(fileRemovedLines);
+            const existingSet = this.addedConfigKeysByFile.get(p) ?? new Set<string>();
+            for (const rk of removedKeys) {
+              if (!addedKeys.has(rk)) existingSet.delete(rk);
+            }
+            for (const ak of addedKeys) {
+              if (!removedKeys.has(ak)) existingSet.add(ak);
+            }
+            if (existingSet.size > 0) this.addedConfigKeysByFile.set(p, existingSet);
+            else this.addedConfigKeysByFile.delete(p);
+          }
+          if (!f.isTest && !NON_CODE_COORDINATOR_EXT_RE.test(p)) {
+            const dupBlocks = shapeInfo?.dupBlocks ?? 0;
+            if (f.totalLines > 600 && dupBlocks >= 3) {
+              this.coordinatorCohesionTarget = {
+                file: p,
+                totalLines: f.totalLines,
+                beforeLines,
+                netAddedThisEdit: fileNetDelta,
+                sessionNetLinesAdded: f.sessionNetLinesAdded,
+                editCount: f.editCount,
+                shapeDuplicateBlocks: dupBlocks,
+                reason: "shape_duplicates",
+              };
+            } else if (
+              beforeLines > 600
+              && f.editCount >= 2
+              && (fileNetDelta >= 25 || (f.sessionNetLinesAdded >= 25 && fileNetDelta > 0))
+            ) {
+              this.coordinatorCohesionTarget = {
+                file: p,
+                totalLines: f.totalLines,
+                beforeLines,
+                netAddedThisEdit: fileNetDelta,
+                sessionNetLinesAdded: f.sessionNetLinesAdded,
+                editCount: f.editCount,
+                shapeDuplicateBlocks: f.shapeDuplicateBlocks,
+                reason: "overgrown_growth",
+              };
+            }
+          }
           // Strictly scope high-risk detection to THIS file's added/modified diff lines
           // so a multi-file batch never cross-taints sibling files (e.g. audit.ts).
-          const fileAddedLines = metrics.addedLinesByFile.has(p)
-            ? metrics.addedLinesByFile.get(p)!
-            : (editedPaths.length === 1 ? metrics.addedLines : []);
           const fileAddedBody = fileAddedLines.join("\n");
           if (!f.isTest) {
             anyNonTest = true;
@@ -1203,6 +1588,11 @@ export class SignalRingBuffer {
     // 7. Track bash scripts, 3-gram Jaccard, and runtime probes
     if (toolName === "bash") {
       const cmd = typeof input.command === "string" ? input.command : "";
+      if (BASH_SEARCH_ESCAPE_RE.test(cmd) && !VERIFY_OR_TEST_BASH_RE.test(cmd)) {
+        this.consecutiveBashSearchEscapeCount += 1;
+      } else {
+        this.consecutiveBashSearchEscapeCount = 0;
+      }
       const det = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
       const usedPatchSym = Symbol.for("pi.agent.codemode.usedPatchDirective.v1");
       const usedPatchOrId =
@@ -1394,6 +1784,11 @@ export class SignalRingBuffer {
         adversarialCheckRanAfterEdit: this.highRiskAdversarialRanAfterEdit,
       },
       lastAdHocStructuredParse: this.lastAdHocStructuredParse ? { ...this.lastAdHocStructuredParse } : null,
+      coordinatorCohesionTarget: this.coordinatorCohesionTarget ? { ...this.coordinatorCohesionTarget } : null,
+      addedConfigKeys: [...this.addedConfigKeysByFile.entries()]
+        .filter(([, set]) => set.size > 0)
+        .map(([file, set]) => ({ file, keys: [...set].sort() })),
+      consecutiveBashSearchEscapeCount: this.consecutiveBashSearchEscapeCount,
       uncommittedPatchFiles: [...this.uncommittedPatchFiles],
       seq: this.seq,
     };

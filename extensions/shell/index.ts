@@ -53,6 +53,11 @@ import {
   SUBAGENT_AUTO_FOLD_CHARS,
 } from "./codemode-evidence.ts";
 import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
+import {
+  detectWorkspaceStackSync,
+  refreshCodemodeDescriptionForStack,
+  setActiveWorkspaceStackContext,
+} from "./codemode-textbook.ts";
 import { commandTargetsCredentialFile, isRestrictedReadOnlyContext, isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
@@ -1003,8 +1008,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   const sdk = piSdk as any;
   let registeredCodemodeTool: any;
   let codemodeCellStoreResolver: ((ctx?: any) => any) | undefined;
+  let lastTextbookStackCwd: string | undefined;
   if (typeof sdk.createCodemodeExtension === "function") {
     try {
+      const startupStack = setActiveWorkspaceStackContext(detectWorkspaceStackSync(process.cwd()));
+      lastTextbookStackCwd = startupStack?.cwd;
       const native = captureNativeCodemode(pi, sdk.createCodemodeExtension());
       const adapted = createCodemodeAdapter(native, session, {
         retainRoot: id => { retainedCodemodeRoots.add(id); codemodeRoots.set(id, id); }, releaseRoot: releaseCodemodeRoot,
@@ -2089,6 +2097,23 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   };
   for (const event of ["session_before_switch", "session_before_fork", "session_before_tree"]) pi.on(event, cancelBeforeBranchChange);
   pi.on("session_start", (_event: any, ctx: any) => {
+    if (typeof ctx?.cwd === "string" && ctx.cwd.trim()) {
+      try {
+        const sessionStack = setActiveWorkspaceStackContext(detectWorkspaceStackSync(ctx.cwd));
+        if (
+          sessionStack
+          && sessionStack.cwd !== lastTextbookStackCwd
+          && registeredCodemodeTool
+          && typeof registeredCodemodeTool.description === "string"
+        ) {
+          registeredCodemodeTool.description = refreshCodemodeDescriptionForStack(
+            registeredCodemodeTool.description,
+            sessionStack,
+          );
+          lastTextbookStackCwd = sessionStack.cwd;
+        }
+      } catch {}
+    }
     // This event already belongs to the new session. Old caller IDs must not
     // select raw output there, even if cancellation of old work fails.
     codemodeRoots.clear(); retainedCodemodeRoots.clear();
