@@ -6,6 +6,10 @@ import { DOMParser, parseHTML } from "linkedom";
 const MAX_COLSPAN = 64;
 const MAX_ROWSPAN = 512;
 const JSON_LD_TYPE_RE = /^\s*application\/ld\+json(?:\s*;|$)/i;
+const APPLICATION_JSON_TYPE_RE = /^\s*application\/json(?:\s*;|$)/i;
+const NEXT_FLIGHT_PUSH_RE = /\b__next_f\s*(?:=\s*[^)]+\)\s*)?\.push\s*\(/g;
+const NUXT_ASSIGN_RE = /(?:window|self|globalThis)\.__NUXT__\s*=\s*|(?<![A-Za-z0-9_$.])__NUXT__\s*=\s*/g;
+const WINDOW_STATE_ASSIGN_RE = /(?:window|self|globalThis)\s*\.\s*(__NEXT_DATA__|__INITIAL_STATE__|__APOLLO_STATE__|__REMIX_CONTEXT__|__remixContext|__PRELOADED_STATE__|__GATSBY_DATA__|__SVELTEKIT_DATA__)\s*=\s*/g;
 const PRESERVE_WHITESPACE_TAGS = new Set(["PRE", "CODE", "SCRIPT", "STYLE", "TEXTAREA"]);
 const BLOCK_SEPARATOR_TAGS = new Set([
   "BR", "P", "DIV", "LI", "TR", "TD", "TH", "CAPTION", "TABLE", "UL", "OL", "DL",
@@ -49,6 +53,14 @@ export interface ExtractedTable {
   objects: Record<string, string>[];
 }
 
+export interface HydrationBlock {
+  kind: "next_data" | "next_flight" | "nuxt" | "application_json" | "window_state";
+  id?: string;
+  data: unknown;
+}
+
+export type HydrationResult = HydrationBlock[] & Record<string, unknown>;
+
 export interface HtmlSelection extends Iterable<HtmlSelection> {
   readonly length: number;
   readonly elements: readonly DomElement[];
@@ -68,7 +80,7 @@ export interface HtmlSelection extends Iterable<HtmlSelection> {
   table(): ExtractedTable[];
   tables(): ExtractedTable[];
   jsonLd(): unknown[];
-  hydration(): Record<string, unknown>;
+  hydration(): HydrationResult;
 }
 
 export interface HtmlQueryHandle {
@@ -81,76 +93,7 @@ export interface HtmlQueryHandle {
   table(): ExtractedTable[];
   tables(): ExtractedTable[];
   jsonLd(): unknown[];
-  hydration(): Record<string, unknown>;
-}
-
-const HYDRATION_SCRIPT_ID_RE = /^(?:__NEXT_DATA__|__NUXT_DATA__|__INITIAL_STATE__|__APOLLO_STATE__|__REMIX_CONTEXT__|__remixContext|__PRELOADED_STATE__|__GATSBY_DATA__|__SVELTEKIT_DATA__|initial-?state|hydration-?data)$/i;
-const HYDRATION_WINDOW_ASSIGN_RE = /(?:window|self|globalThis)\s*\.\s*(__NEXT_DATA__|__NUXT__|__INITIAL_STATE__|__APOLLO_STATE__|__REMIX_CONTEXT__|__remixContext|__PRELOADED_STATE__)\s*=\s*([{\[][\s\S]*)/;
-
-function extractBalancedJsonPrefix(text: string): string | null {
-  const open = text[0];
-  if (open !== "{" && open !== "[") return null;
-  const close = open === "{" ? "}" : "]";
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (inStr) {
-      if (esc) { esc = false; continue; }
-      if (ch === "\\") { esc = true; continue; }
-      if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === open) depth++;
-    else if (ch === close) {
-      depth--;
-      if (depth === 0) return text.slice(0, i + 1);
-    }
-  }
-  return null;
-}
-
-function collectHydrationFromElements(elements: readonly DomElement[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  const seen = new Set<DomElement>();
-  const scripts: DomElement[] = [];
-  for (const el of elements) {
-    if (upperTag(el) === "SCRIPT") {
-      if (!seen.has(el)) { seen.add(el); scripts.push(el); }
-      continue;
-    }
-    for (const s of el.querySelectorAll("script")) {
-      if (!seen.has(s)) { seen.add(s); scripts.push(s); }
-    }
-  }
-  for (const script of scripts) {
-    const typeAttr = (script.getAttribute("type") ?? "").trim().toLowerCase();
-    if (JSON_LD_TYPE_RE.test(typeAttr)) continue;
-    const idAttr = (script.getAttribute("id") ?? "").trim();
-    const raw = (script.textContent ?? "").trim();
-    if (!raw) continue;
-    const isAppJson = /^application\/json(?:\s*;|$)/i.test(typeAttr);
-    if (isAppJson || (idAttr && HYDRATION_SCRIPT_ID_RE.test(idAttr))) {
-      try {
-        const parsed = JSON.parse(raw);
-        const key = idAttr || `json_${Object.keys(out).length}`;
-        if (!(key in out)) out[key] = parsed;
-        continue;
-      } catch {}
-    }
-    const m = HYDRATION_WINDOW_ASSIGN_RE.exec(raw);
-    if (m && m[1] && m[2]) {
-      const jsonSlice = extractBalancedJsonPrefix(m[2].trimStart());
-      if (jsonSlice) {
-        try {
-          if (!(m[1] in out)) out[m[1]] = JSON.parse(jsonSlice);
-        } catch {}
-      }
-    }
-  }
-  return out;
+  hydration(): HydrationResult;
 }
 
 function isSelection(value: unknown): value is HtmlSelection {
@@ -475,6 +418,217 @@ function collectJsonLdFromElements(elements: readonly DomElement[]): unknown[] {
   return blocks;
 }
 
+function stripScriptJsonWrappers(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^<!--\s*/, "")
+    .replace(/\s*-->$/, "")
+    .replace(/^\/\*\s*<!\[CDATA\[\s*\*\/\s*/, "")
+    .replace(/\s*\/\*\s*\]\]>\s*\*\/$/, "")
+    .replace(/^<!\[CDATA\[\s*/, "")
+    .replace(/\s*\]\]>$/, "")
+    .trim();
+}
+
+function extractBalancedJsonLiteral(src: string, startIdx: number): { literal: string; endIdx: number } | undefined {
+  let i = startIdx;
+  while (i < src.length && /\s/.test(src[i]!)) i++;
+  if (i >= src.length) return undefined;
+  const open = src[i]!;
+  if (open !== "{" && open !== "[") return undefined;
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let j = i; j < src.length; j++) {
+    const ch = src[j]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === open) {
+      depth++;
+    } else if (ch === close) {
+      depth--;
+      if (depth === 0) {
+        return { literal: src.slice(i, j + 1), endIdx: j + 1 };
+      }
+    }
+  }
+  return undefined;
+}
+
+function parseNextFlightPayload(payload: unknown): unknown {
+  if (typeof payload !== "string") return payload;
+  const trimmed = payload.trim();
+  if (!trimmed) return payload;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch { /* fall through to line-delimited RSC flight parser */ }
+  }
+  const records: Record<string, unknown> = {};
+  let parsedAny = false;
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0 || colon > 16) continue;
+    const key = line.slice(0, colon);
+    if (!/^[0-9a-zA-Z]+$/.test(key)) continue;
+    let val = line.slice(colon + 1).trim();
+    // Next.js flight lines can carry a 1-letter opcode prefix before JSON (`I[...]`, `T...`, `HL[...]`).
+    if (/^[A-Z]{1,2}[\[{]/.test(val)) {
+      const braceIdx = val.search(/[\[{]/);
+      if (braceIdx > 0) val = val.slice(braceIdx);
+    }
+    if (val.startsWith("{") || val.startsWith("[") || val.startsWith('"')) {
+      try {
+        records[key] = JSON.parse(val);
+        parsedAny = true;
+      } catch { /* ignore unparseable flight fragment */ }
+    }
+  }
+  return parsedAny ? records : payload;
+}
+
+function extractNextFlightBlocks(rawScript: string, id?: string): HydrationBlock[] {
+  if (!rawScript.includes("__next_f")) return [];
+  const out: HydrationBlock[] = [];
+  NEXT_FLIGHT_PUSH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = NEXT_FLIGHT_PUSH_RE.exec(rawScript)) !== null) {
+    const argStart = m.index + m[0].length;
+    const lit = extractBalancedJsonLiteral(rawScript, argStart);
+    if (!lit) continue;
+    NEXT_FLIGHT_PUSH_RE.lastIndex = lit.endIdx;
+    try {
+      const arr: unknown = JSON.parse(lit.literal);
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      const data = arr.length >= 2 ? parseNextFlightPayload(arr[1]) : arr[0];
+      out.push({ kind: "next_flight", ...(id ? { id } : {}), data });
+    } catch { /* ignore malformed push payload */ }
+  }
+  return out;
+}
+
+function extractInlineNuxtBlocks(rawScript: string, id?: string): HydrationBlock[] {
+  if (!rawScript.includes("__NUXT__")) return [];
+  const out: HydrationBlock[] = [];
+  NUXT_ASSIGN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = NUXT_ASSIGN_RE.exec(rawScript)) !== null) {
+    const rhsStart = m.index + m[0].length;
+    const lit = extractBalancedJsonLiteral(rawScript, rhsStart);
+    if (!lit) continue;
+    NUXT_ASSIGN_RE.lastIndex = lit.endIdx;
+    try {
+      const parsed: unknown = JSON.parse(lit.literal);
+      out.push({ kind: "nuxt", ...(id ? { id } : {}), data: parsed });
+    } catch { /* ignore non-JSON IIFE Nuxt payloads cleanly */ }
+  }
+  return out;
+}
+
+function collectHydrationFromElements(elements: readonly DomElement[]): HydrationBlock[] {
+  const scripts: DomElement[] = [];
+  const seen = new Set<DomElement>();
+  for (const el of elements) {
+    if (upperTag(el) === "SCRIPT") {
+      if (!seen.has(el)) {
+        seen.add(el);
+        scripts.push(el);
+      }
+      continue;
+    }
+    for (const script of el.querySelectorAll("script")) {
+      if (!seen.has(script)) {
+        seen.add(script);
+        scripts.push(script);
+      }
+    }
+  }
+  const blocks: HydrationBlock[] = [];
+  const attachNamed = (key: string | undefined, value: unknown) => {
+    if (!key || key in Array.prototype || /^\d+$/.test(key) || key === "length") return;
+    if (!Object.prototype.hasOwnProperty.call(blocks, key)) {
+      Object.defineProperty(blocks, key, {
+        value,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+    }
+  };
+  for (const script of scripts) {
+    const rawText = script.textContent ?? "";
+    if (!rawText.trim()) continue;
+    const id = script.getAttribute("id")?.trim() || undefined;
+    const typeAttr = script.getAttribute("type")?.trim() ?? "";
+    if (JSON_LD_TYPE_RE.test(typeAttr)) continue;
+
+    if (id === "__NEXT_DATA__") {
+      const cleaned = stripScriptJsonWrappers(rawText);
+      try {
+        const parsed = JSON.parse(cleaned);
+        blocks.push({ kind: "next_data", id, data: parsed });
+        attachNamed(id, parsed);
+      } catch { /* malformed JSON */ }
+      continue;
+    }
+    if (id === "__NUXT_DATA__") {
+      const cleaned = stripScriptJsonWrappers(rawText);
+      try {
+        const parsed = JSON.parse(cleaned);
+        blocks.push({ kind: "nuxt", id, data: parsed });
+        attachNamed(id, parsed);
+        attachNamed("__NUXT__", parsed);
+      } catch { /* malformed JSON */ }
+      continue;
+    }
+    if (APPLICATION_JSON_TYPE_RE.test(typeAttr)) {
+      const cleaned = stripScriptJsonWrappers(rawText);
+      try {
+        const parsed = JSON.parse(cleaned);
+        blocks.push({ kind: "application_json", ...(id ? { id } : {}), data: parsed });
+        attachNamed(id, parsed);
+      } catch { /* malformed JSON */ }
+      continue;
+    }
+    if (rawText.includes("__next_f")) {
+      blocks.push(...extractNextFlightBlocks(rawText, id));
+    }
+    if (rawText.includes("__NUXT__")) {
+      const nuxtBlocks = extractInlineNuxtBlocks(rawText, id);
+      blocks.push(...nuxtBlocks);
+      if (nuxtBlocks.length > 0) attachNamed("__NUXT__", nuxtBlocks[0]!.data);
+    }
+    WINDOW_STATE_ASSIGN_RE.lastIndex = 0;
+    let wm: RegExpExecArray | null;
+    while ((wm = WINDOW_STATE_ASSIGN_RE.exec(rawText)) !== null) {
+      const stateKey = wm[1]!;
+      const lit = extractBalancedJsonLiteral(rawText, wm.index + wm[0].length);
+      if (!lit) continue;
+      WINDOW_STATE_ASSIGN_RE.lastIndex = lit.endIdx;
+      try {
+        const parsed = JSON.parse(lit.literal);
+        const kind = stateKey === "__NEXT_DATA__" ? "next_data" : "window_state";
+        blocks.push({ kind, id: stateKey, data: parsed });
+        attachNamed(stateKey, parsed);
+      } catch { /* ignore non-JSON assignment */ }
+    }
+  }
+  return blocks as HydrationResult;
+}
+
 function matchesSelector(el: DomElement, selector: string, doc: DomDocument): boolean {
   if (typeof el.matches === "function") {
     try {
@@ -572,7 +726,7 @@ function createSelection(elements: readonly DomElement[], doc: DomDocument): Htm
     jsonLd(): unknown[] {
       return collectJsonLdFromElements(items);
     },
-    hydration(): Record<string, unknown> {
+    hydration(): HydrationBlock[] {
       return collectHydrationFromElements(items);
     },
   };

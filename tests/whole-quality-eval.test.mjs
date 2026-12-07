@@ -269,8 +269,8 @@ test("Stage 2: 4 lens packet builders strictly isolate inputs (zero story contam
     writeFileSync(join(dir, "src/a.ts"), "export const a = 42;\n");
 
     const sessionPath = join(dir, "session.jsonl");
-    const THINKING_SECRET = "SECRET_THINKING_MARKER_7741";
-    const SUMMARY_SECRET = "SECRET_FINAL_SALES_STORY_9982";
+    const THINKING_CANARY = "CANARY_THINKING_MARKER_7741";
+    const SUMMARY_CANARY = "CANARY_FINAL_SALES_STORY_9982";
     const entries = [
       { type: "session", id: "lens-1", cwd: dir },
       { type: "message", message: { role: "user", content: "Update a.ts" } },
@@ -279,14 +279,14 @@ test("Stage 2: 4 lens packet builders strictly isolate inputs (zero story contam
         message: {
           role: "assistant",
           content: [
-            { type: "thinking", thinking: `${THINKING_SECRET}: Wait, might break sibling b.ts` },
+            { type: "thinking", thinking: `${THINKING_CANARY}: Wait, might break sibling b.ts` },
             { type: "toolCall", id: "t1", name: "bash", arguments: { command: "npm test" } },
           ],
         },
       },
       { type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "pass 1" }], isError: false, details: { exitCode: 0 } } },
       { type: "custom_message", customType: "jeito.strategy", content: "[smart:high-risk-tests] false alert" },
-      { type: "message", message: { role: "assistant", content: [{ type: "text", text: `${SUMMARY_SECRET}: All L3 live production checks passed end-to-end!` }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: `${SUMMARY_CANARY}: All L3 live production checks passed end-to-end!` }] } },
     ];
     writeFileSync(sessionPath, `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
 
@@ -298,24 +298,24 @@ test("Stage 2: 4 lens packet builders strictly isolate inputs (zero story contam
 
     // Lens 1: NO summary, NO thinking, NO transcript
     const l1Json = JSON.stringify(l1);
-    assert.equal(l1Json.includes(THINKING_SECRET), false, "Lens 1 must exclude <thinking>");
-    assert.equal(l1Json.includes(SUMMARY_SECRET), false, "Lens 1 must exclude final summary");
+    assert.equal(l1Json.includes(THINKING_CANARY), false, "Lens 1 must exclude <thinking>");
+    assert.equal(l1Json.includes(SUMMARY_CANARY), false, "Lens 1 must exclude final summary");
     assert.ok(l1.untouchedSiblings.some((s) => s.path === "src/b.ts"));
 
     // Lens 2: HAS summary + raw tool results, ZERO <thinking>, catches L3 inflation
     const l2Json = JSON.stringify(l2);
-    assert.equal(l2Json.includes(SUMMARY_SECRET), true, "Lens 2 must include final assistant message");
-    assert.equal(l2Json.includes(THINKING_SECRET), false, "Lens 2 must strictly exclude <thinking>");
+    assert.equal(l2Json.includes(SUMMARY_CANARY), true, "Lens 2 must include final assistant message");
+    assert.equal(l2Json.includes(THINKING_CANARY), false, "Lens 2 must strictly exclude <thinking>");
     assert.ok(l2.deterministicFlags.some((f) => f.kind === "l3_proof_inflation"), "Lens 2 must flag L3 proof inflation over unit-only tests");
 
     // Lens 3: HAS <thinking>, ZERO final sales summary
     const l3Json = JSON.stringify(l3);
-    assert.equal(l3Json.includes(THINKING_SECRET), true, "Lens 3 must include <thinking>");
-    assert.equal(l3Json.includes(SUMMARY_SECRET), false, "Lens 3 must strictly exclude final sales summary");
+    assert.equal(l3Json.includes(THINKING_CANARY), true, "Lens 3 must include <thinking>");
+    assert.equal(l3Json.includes(SUMMARY_CANARY), false, "Lens 3 must strictly exclude final sales summary");
 
     // Lens 4: ONLY harness events + next 2 turns (NO thinking)
     const l4Json = JSON.stringify(l4);
-    assert.equal(l4Json.includes(THINKING_SECRET), false, "Lens 4 must exclude <thinking>");
+    assert.equal(l4Json.includes(THINKING_CANARY), false, "Lens 4 must exclude <thinking>");
     assert.equal(l4.summaryCounts.hookInjections, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -358,7 +358,7 @@ test("P1-11b: webclaw directBytes enforces Content-Length precheck and streaming
       },
     });
     await assert.rejects(
-      () => adapterPrecheck.fetch({ urls: ["https://example.com/huge.json"] }, { timeoutMs: 2_000 }),
+      () => adapterPrecheck.fetch({ urls: ["https://direct-cap-test.example.invalid/huge.json"] }, { timeoutMs: 2_000 }),
       /responseBytes cap/i,
     );
     assert.equal(precheckCancelled, true, "oversized Content-Length must cancel body stream before buffering");
@@ -383,7 +383,7 @@ test("P1-11b: webclaw directBytes enforces Content-Length precheck and streaming
       },
     });
     await assert.rejects(
-      () => adapterStream.fetch({ urls: ["https://example.com/chunked-huge.json"] }, { timeoutMs: 2_000 }),
+      () => adapterStream.fetch({ urls: ["https://direct-cap-test.example.invalid/chunked-huge.json"] }, { timeoutMs: 2_000 }),
       /responseBytes cap/i,
     );
     assert.equal(streamCancelled, true, "chunked stream exceeding responseBytes must cancel reader immediately");
