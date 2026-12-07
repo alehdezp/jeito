@@ -790,6 +790,41 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
         lineCount: lines.length,
       };
     }
+    // Multi-range selectors (e.g. `file.go:1..150,200..400,500..700`) whose combined
+    // size exceeds the raw exactBudget should still stream the earlier ranges that fit
+    // with valid `[path#HASH]` authority + exact omitted-tail continuation selectors.
+    if (!effectiveTarget.raw && exactIntervals.length > 1) {
+      const exactSeenLines = lineNumbersFromIntervals(exactIntervals);
+      const multiPrep = preparedAuthority(
+        display,
+        canonicalPath,
+        normalized,
+        body,
+        exactSeenLines,
+        [],
+        exactIntervals,
+        frontmatter,
+        rawTextFromIntervals(displayLines, exactIntervals),
+      );
+      multiPrep.lineCount = lines.length;
+      const streamed = streamSafeReadPrefix(
+        multiPrep,
+        params.inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS,
+        Math.min(SAFE_READ_PREFIX_BYTES, exactBudget),
+      );
+      if (streamed) {
+        if (streamed.authority) {
+          const seenSet = new Set(streamed.authority.seenLines ?? []);
+          const structural = await resolveStructuralBlocks({ path: absolutePath, text: normalized, timeoutMs: 2_000, signal: params.signal });
+          streamed.authority.blocks = (structural?.blocks ?? []).filter(block => seenSet.has(block.start) && seenSet.has(block.end));
+        }
+        if (params.redactSecrets) {
+          streamed.text = redactText(streamed.text);
+          if (typeof streamed.rawText === "string") streamed.rawText = redactText(streamed.rawText);
+        }
+        return streamed;
+      }
+    }
     const retry = narrowerReadSelector({ text: "", displayPath: display, intervals: exactIntervals, authority: { text: normalized, seenLines: [], blocks: [] } }, params.path);
     const err = `Read refused: exact selector output for ${boundedSelector(display)} exceeds budget (${formatBytes(Buffer.byteLength(previewOutput, "utf8"))} > ${formatBytes(exactBudget)}). ${retry ? `Narrow the selector, e.g. ${boundedSelector(retry)}.` : "No smaller complete line from this file can be verified; use a different target."}\nNo edit hash was created.`;
     return { text: err, displayPath: display, complete: false, refused: true, error: err };
@@ -882,7 +917,7 @@ export async function renderRead(params: { cwd: string; path: string; signal?: A
 
 // Public text fitting is deliberately downstream of preparation and upstream of
 // snapshot/frontmatter commit. Strict internal source proofs do not use it.
-function fitReadText(prepared: PreparedReadResult, requested: string, inCodemode = false, allowPrefixStream = false): { prepared: PreparedReadResult; overflowHint?: string } {
+function fitReadText(prepared: PreparedReadResult, requested: string, inCodemode = false, allowPrefixStream = false, prefixByteCeiling = SAFE_READ_PREFIX_BYTES): { prepared: PreparedReadResult; overflowHint?: string } {
   if (prepared.image || prepared.refused) return { prepared };
   if (inCodemode) {
     const rawBytes = Buffer.byteLength(prepared.rawText ?? prepared.text, "utf8");
@@ -913,13 +948,13 @@ function fitReadText(prepared: PreparedReadResult, requested: string, inCodemode
     const singleLine = splitLogicalLines(normalizeToLF(prepared.text)).lines.length === 1;
     throw new Error(`Raw extraction is too large to return. ${singleLine ? "The selected line cannot fit; process the file locally and return only the needed result." : "Request fewer lines."}`);
   }
-  // Safe 45 KB prefix streaming for single-file :full or explicit range reads:
+  // Safe 45 KB prefix streaming for single-file :full or explicit range/multi-range reads:
   // never refuse hand-written source when a complete-line prefix fits safely.
-  if (allowPrefixStream && !prepared.summarized && prepared.authority && prepared.intervals?.length === 1) {
-    const streamed = streamSafeReadPrefix(prepared, tokenCeiling, SAFE_READ_PREFIX_BYTES);
+  if (allowPrefixStream && !prepared.summarized && prepared.authority && (prepared.intervals?.length ?? 0) >= 1) {
+    const streamed = streamSafeReadPrefix(prepared, tokenCeiling, prefixByteCeiling);
     if (streamed) return { prepared: streamed };
-    const onlyIv = prepared.intervals[0]!;
-    if (onlyIv.start === onlyIv.end) {
+    const onlyIv = prepared.intervals!.length === 1 ? prepared.intervals![0]! : undefined;
+    if (onlyIv && onlyIv.start === onlyIv.end) {
       const normLines = splitLogicalLines(prepared.authority.text).lines;
       const fullLine = normLines[onlyIv.start - 1] ?? "";
       const display = prepared.displayPath ?? parsedReq.filePath;
@@ -961,6 +996,10 @@ function fitReadText(prepared: PreparedReadResult, requested: string, inCodemode
   };
 }
 
+function formatIntervalList(intervals: readonly Interval[]): string {
+  return intervals.map(iv => (iv.start === iv.end ? `${iv.start}` : `${iv.start}..${iv.end}`)).join(",");
+}
+
 function streamSafeReadPrefix(
   prepared: PreparedReadResult,
   tokenCeiling: number,
@@ -975,12 +1014,22 @@ function streamSafeReadPrefix(
   const tag = prepared.tag ?? computeTag(prepared.authority.text);
   const header = formatHeader(display, tag);
   const requestedEnd = orderedLines[orderedLines.length - 1]!;
+  const isMultiRange = prepared.intervals.length > 1;
   const renderPrefix = (count: number): { text: string; deliveredLines: number[]; deliveredIntervals: Interval[] } => {
     const deliveredLines = orderedLines.slice(0, count);
     const deliveredIntervals = intervalsFromLineNumbers(deliveredLines);
+    const omittedLines = orderedLines.slice(count);
+    const omittedIntervals = intervalsFromLineNumbers(omittedLines);
     const body = deliveredIntervals
       .map(interval => formatNumberedLines(normalizedLines.slice(interval.start - 1, interval.end), interval.start))
       .join("\n…\n");
+    if (omittedIntervals.length === 0) {
+      return {
+        text: `${header}\n${body}`,
+        deliveredLines,
+        deliveredIntervals,
+      };
+    }
     const firstLine = deliveredLines[0]!;
     const lastLine = deliveredLines[deliveredLines.length - 1]!;
     const nextStart = Math.min(totalLines, lastLine + 1);
@@ -989,7 +1038,9 @@ function streamSafeReadPrefix(
     const remSymLine = remInfos.length > 0
       ? `\nRemaining symbols (${nextStart}..${requestedEnd}): ${remInfos.map(info => `${info.qualifiedName} ${info.block.start}..${info.block.end}`).join(" · ")}`
       : "";
-    const continuation = `Delivered lines ${firstLine}..${lastLine} of ${totalLines} ([#${tag}]); continue: read("${display}:${nextStart}..${requestedEnd}")${remSymLine}`;
+    const continuation = omittedIntervals.length === 1
+      ? `Delivered lines ${firstLine}..${lastLine} of ${totalLines} ([#${tag}]); continue: read("${display}:${nextStart}..${requestedEnd}")${remSymLine}`
+      : `Delivered ranges ${formatIntervalList(deliveredIntervals)} of ${totalLines}L ([#${tag}]); omitted tail — continue: read("${display}:${formatIntervalList(omittedIntervals)}")${remSymLine}`;
     return {
       text: `${header}\n${body}\n\n${continuation}`,
       deliveredLines,
@@ -1128,6 +1179,7 @@ interface BatchGroupPlan {
 
 interface PreparedBatchGroup extends BatchGroupPlan {
   prepared?: PreparedReadResult;
+  rawPrepared?: PreparedReadResult;
   text: string;
   overflowHint?: string;
   textSpan?: ReadTextSpan;
@@ -1168,9 +1220,23 @@ export async function renderReadBatch(params: {
     }
     try {
       const prepared = await prepareRead({ cwd: params.cwd, path: plan.retrySelector, signal: params.signal, frontmatterExposureState: plannedFrontmatterState, frontmatterMaxBytes: params.frontmatterMaxBytes, inCodemode: params.inCodemode, redactSecrets: params.redactSecrets });
-      const fitted = params.strictAuthority ? { prepared } : fitReadText(prepared, plan.retrySelector, params.inCodemode);
+      const isMultiRangePlan = plan.selectors.length > 1 || Boolean(plan.preflight?.target.selector?.includes(","));
+      const allowBatchPrefixStream = !params.strictAuthority
+        && !params.inCodemode
+        && params.maxBytes === undefined
+        && (plans.length === 1 || isMultiRangePlan);
+      const batchPrefixCap = Math.min(SAFE_READ_PREFIX_BYTES, 40 * 1024 - 256);
+      const fitted = params.strictAuthority
+        ? { prepared }
+        : fitReadText(prepared, plan.retrySelector, params.inCodemode, allowBatchPrefixStream, batchPrefixCap);
       if (!fitted.overflowHint && fitted.prepared.frontmatter?.inspected) commitMarkdownFrontmatterExposure(plannedFrontmatterState, fitted.prepared.frontmatter.canonicalPath, fitted.prepared.frontmatter.digest);
-      groups.push({ ...plan, prepared: fitted.prepared, text: fitted.prepared.text, overflowHint: fitted.overflowHint });
+      groups.push({
+        ...plan,
+        prepared: fitted.prepared,
+        rawPrepared: prepared.authority && !prepared.refused ? prepared : undefined,
+        text: fitted.prepared.text,
+        overflowHint: fitted.overflowHint,
+      });
     } catch (error: any) {
       if (params.signal?.aborted || /aborted/i.test(String(error?.message ?? error))) throw new Error("Read aborted before completion.");
       groups.push({ ...plan, error: String(error?.message ?? error), text: `[${boundedSelector(plan.retrySelector)}]\nRead failed: ${boundedReason(error?.message ?? error)}` });
@@ -1345,6 +1411,60 @@ async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?
       }
     }
   }
+  // Graceful multi-range / oversized explicit-range degradation under the default 40 KB batch cap:
+  // never drop a multi-range or oversized range group to 0 lines when earlier ranges/slices fit with
+  // valid `[path#HASH]` authority and exact continuation selectors for only the omitted tail.
+  if (!params.inCodemode && !explicitMaxBytes) {
+    const preFitText = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+    if (exceedsBatchCap(preFitText)) {
+      const footerReserveBytes = groups.length > 1 ? 480 : 0;
+      const isMultiRangeGroup = (g: PreparedBatchGroup): boolean =>
+        g.selectors.length > 1 || Boolean(g.preflight?.target.selector?.includes(","));
+      let reservedSiblingBytes = 0;
+      let reservedSiblingTokens = 0;
+      for (let i = 0; i < groups.length; i++) {
+        if (!selected[i]) continue;
+        const g = groups[i]!;
+        if (groups.length > 1 && !isMultiRangeGroup(g)) {
+          const b = Buffer.byteLength(g.text, "utf8") + 2;
+          const t = referenceTokenCount(g.text);
+          if (reservedSiblingBytes + b <= maxBytes - footerReserveBytes && reservedSiblingTokens + t <= READ_TEXT_TOKENS - 160) {
+            reservedSiblingBytes += b;
+            reservedSiblingTokens += t;
+          }
+        }
+      }
+      let usedBytes = reservedSiblingBytes;
+      let usedTokens = reservedSiblingTokens;
+      for (let index = 0; index < groups.length; index++) {
+        const group = groups[index]!;
+        if (!selected[index]) continue;
+        if (groups.length > 1 && !isMultiRangeGroup(group)) continue;
+        const canStreamSlices = Boolean(
+          !group.error
+          && !group.image
+          && group.prepared?.authority
+          && !group.prepared.raw
+          && !group.prepared.summarized
+          && (group.prepared.intervals?.length ?? 0) >= 1
+        );
+        if (!canStreamSlices) continue;
+        const remainingBytes = maxBytes - footerReserveBytes - usedBytes;
+        const remainingTokens = READ_TEXT_TOKENS - 160 - usedTokens;
+        if (canStreamSlices && remainingBytes >= 2_048 && remainingTokens >= 512) {
+          const streamed = streamSafeReadPrefix(group.prepared!, remainingTokens, Math.max(1_024, remainingBytes - 256));
+          if (streamed) {
+            group.prepared = streamed;
+            group.text = streamed.text;
+            group.overflowHint = undefined;
+            usedBytes += Buffer.byteLength(group.text, "utf8") + 2;
+            usedTokens += referenceTokenCount(group.text);
+            continue;
+          }
+        }
+      }
+    }
+  }
   const fit = () => {
     let text = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
     // Drop complete groups, never rows or certified declarations. A large
@@ -1356,6 +1476,28 @@ async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?
       const largest = candidates.reduce((best, candidate) => candidate.cost >= best.cost ? candidate : best);
       selected[largest.index] = false;
       text = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+    }
+    // Total-wipeout rescue (public default batch cap only): if every non-error group was
+    // individually over budget so `fit()` dropped all source to 0 shown lines, stream the first
+    // streamable explicit-range group instead of returning an empty batch.
+    if (!params.inCodemode && !explicitMaxBytes && !selected.some((ok, idx) => ok && !groups[idx]?.error)) {
+      const footerReserve = groups.length > 1 ? 480 : 0;
+      for (let index = 0; index < groups.length; index++) {
+        const group = groups[index]!;
+        const candidatePrep = group.prepared?.authority ? group.prepared : group.rawPrepared;
+        if (group.error || group.image || !candidatePrep?.authority || candidatePrep.raw || candidatePrep.summarized || !(candidatePrep.intervals?.length)) {
+          continue;
+        }
+        const streamed = streamSafeReadPrefix(candidatePrep, READ_TEXT_TOKENS - 160, Math.max(1_024, maxBytes - footerReserve - 256));
+        if (streamed) {
+          group.prepared = streamed;
+          group.text = streamed.text;
+          group.overflowHint = undefined;
+          selected[index] = true;
+          text = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+          break;
+        }
+      }
     }
     return text;
   };

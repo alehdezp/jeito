@@ -1301,7 +1301,8 @@ export function registerGrepTool(
             authorityText = authorityText
               .split("\n")
               .filter(line => {
-                if (/^Exceptional:\s+/.test(line) && isExpectedBinarySkipPath(line)) return false;
+                if (/^Exceptional:\s+/.test(line) && isExpectedBinarySkipLine(line)) return false;
+                if (/^…\s+\d+\s+more skipped\/unreadable file outcomes omitted\b/.test(line.trim())) return false;
                 if (/^Partial coverage; scoped absence not established\.$/.test(line.trim())) return false;
                 return true;
               })
@@ -1312,7 +1313,7 @@ export function registerGrepTool(
                     : "";
                   return line.replace(/^Coverage:\s+partial\b/, `Coverage: complete${suffix}`);
                 }
-                if (/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?)\s+·\s+(.*)$/.test(line) && isExpectedBinarySkipPath(line)) {
+                if (/^Target:\s+(.+?)\s+·\s+Partial\s+·\s+(\d+\s+occurrences?)\s+·\s+(.*)$/.test(line) && isExpectedBinarySkipTargetLine(line)) {
                   const suffix = binarySkipInfo.binaryAssetSkippedCount > 0
                     ? ` · ${binarySkipInfo.binaryAssetSkippedCount} binary skipped`
                     : "";
@@ -3723,6 +3724,21 @@ function isExpectedBinarySkipPath(pathOrLine: string): boolean {
   return BINARY_IMAGE_OR_ASSET_RE.test(pathOrLine);
 }
 
+function isExpectedBinarySkipLine(line: string): boolean {
+  if (/·\s*binary(?:_nul)?\s*$/i.test(line.trim())) return true;
+  return isExpectedBinarySkipPath(line);
+}
+
+function isExpectedBinarySkipTargetLine(line: string): boolean {
+  const match = /^Target:\s+.+?\s+·\s+Partial\s+·\s+\d+\s+occurrences?\s+·\s+(.*)$/.exec(line);
+  if (!match?.[1]) return false;
+  const reasons = match[1].split(/\s*;\s*/).map(s => s.trim()).filter(Boolean);
+  if (reasons.length === 0) return false;
+  return reasons.every(reason =>
+    /:\s*binary(?:_nul)?\s*$/i.test(reason) || isExpectedBinarySkipPath(reason),
+  );
+}
+
 /**
  * Extract a single clean code identifier from a literal or regex grep pattern
  * (e.g. `"\\.getLength\\("` -> `"getLength"`, `"\\bapplyDiscount\\b"` -> `"applyDiscount"`),
@@ -3759,8 +3775,20 @@ function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefine
   if (!nativeData) return none;
   const coverage = nativeData.coverage as Record<string, unknown> | undefined;
   if (coverage?.more || nativeData.cursor) return none;
-  if (Number(coverage?.omittedExceptions ?? 0) > 0) return none;
-  const exceptional = Array.isArray(nativeData.exceptional) ? nativeData.exceptional : [];
+  if (coverage?.targetsComplete === false || coverage?.nonBinaryIncomplete === true) return none;
+  const omittedExceptions = Number(coverage?.omittedExceptions ?? 0);
+  const nativeBinarySkipped = typeof coverage?.binarySkipped === "number" && Number.isFinite(coverage.binarySkipped)
+    ? coverage.binarySkipped
+    : undefined;
+  const nativeProvedBinaryOnly =
+    coverage?.targetsComplete === true
+    && coverage?.nonBinaryIncomplete === false
+    && nativeBinarySkipped !== undefined
+    && nativeBinarySkipped > 0;
+  if (omittedExceptions > 0 && !nativeProvedBinaryOnly) return none;
+  const exceptional = Array.isArray(nativeData.exceptions)
+    ? nativeData.exceptions
+    : (Array.isArray(nativeData.exceptional) ? nativeData.exceptional : []);
   const targets = Array.isArray(nativeData.targets) ? nativeData.targets : [];
   const reasonItems: Array<{ path: string; reason: string }> = [];
   for (const item of exceptional as any[]) {
@@ -3769,6 +3797,8 @@ function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefine
     if (p) reasonItems.push({ path: p, reason: r });
   }
   for (const row of targets) {
+    const outcome = String((row as any)?.outcome ?? (row as any)?.status ?? "").toLowerCase();
+    if (outcome === "error") return none;
     const reasons = Array.isArray((row as any)?.reasons) ? (row as any).reasons.map(String) : [];
     for (const rawReason of reasons) {
       const m = /^(.+?):\s*(oversized|binary(?:_nul)?|invalid_utf8)\b/i.exec(rawReason.trim());
@@ -3776,19 +3806,34 @@ function inspectBinaryOnlySkipped(nativeData: Record<string, unknown> | undefine
       reasonItems.push({ path: m[1]!.replace(/\\/g, "/"), reason: m[2]! });
     }
   }
-  if (reasonItems.length === 0) return none;
-  const allExpectedBinary = reasonItems.every(item =>
-    COMPILED_BINARY_ARTIFACT_RE.test(item.path) || BINARY_IMAGE_OR_ASSET_RE.test(item.path),
-  );
+  if (reasonItems.length === 0) {
+    if (nativeProvedBinaryOnly && nativeBinarySkipped !== undefined) {
+      return {
+        onlyBinarySkipped: true,
+        binaryAssetSkippedCount: nativeBinarySkipped,
+        totalSkippedCount: nativeBinarySkipped,
+      };
+    }
+    return none;
+  }
+  const isBinarySkipItem = (item: { path: string; reason: string }): boolean => {
+    if (/^binary(?:_nul)?$/i.test(item.reason)) return true;
+    return COMPILED_BINARY_ARTIFACT_RE.test(item.path) || BINARY_IMAGE_OR_ASSET_RE.test(item.path);
+  };
+  const allExpectedBinary = reasonItems.every(isBinarySkipItem);
   if (!allExpectedBinary) return none;
   const uniqueAll = new Set(reasonItems.map(i => i.path));
   const uniqueBinaryAssets = new Set(
-    reasonItems.filter(i => !COMPILED_BINARY_ARTIFACT_RE.test(i.path) && BINARY_IMAGE_OR_ASSET_RE.test(i.path)).map(i => i.path),
+    reasonItems.filter(i => !COMPILED_BINARY_ARTIFACT_RE.test(i.path)).map(i => i.path),
   );
+  const totalSkippedCount = Math.max(uniqueAll.size, nativeProvedBinaryOnly ? (nativeBinarySkipped ?? 0) : 0);
+  const binaryAssetSkippedCount = omittedExceptions > 0 && nativeProvedBinaryOnly
+    ? Math.max(uniqueBinaryAssets.size, nativeBinarySkipped ?? 0)
+    : uniqueBinaryAssets.size;
   return {
     onlyBinarySkipped: true,
-    binaryAssetSkippedCount: uniqueBinaryAssets.size,
-    totalSkippedCount: uniqueAll.size,
+    binaryAssetSkippedCount,
+    totalSkippedCount,
   };
 }
 

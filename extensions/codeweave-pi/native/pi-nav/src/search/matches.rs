@@ -52,7 +52,8 @@ const MAX_CONTEXT_LINES: u8 = 10;
 const MAX_RENDERED_LINE_BYTES: usize = 2_000;
 const MAX_GROUP_RECORD_BYTES: usize = 64 * 1024;
 const MAX_LEDGER_REASONS: usize = 8;
-const MAX_OWNER_WALK_ENTRIES: usize = 100_000;
+const MAX_OWNER_WALK_ENTRIES: usize = 250_000;
+const MAX_MATCHES_WALK_ENTRIES: usize = 250_000;
 // A tree full of skipped candidates (venvs, build caches) must never turn the
 // response into an exceptions dump — the project-navigation failure rendered
 // ~1.6 MB of "Exceptional:" lines for a single search.
@@ -304,6 +305,10 @@ struct MatchCursorState {
     exceptions: Vec<ExceptionalOutcome>,
     diagnostics: Vec<String>,
     coverage_complete: bool,
+    #[serde(default = "default_true")]
+    targets_complete: bool,
+    #[serde(default)]
+    non_binary_incomplete: bool,
     dataset_path: String,
     group_count: usize,
     total_occurrences: usize,
@@ -332,6 +337,8 @@ struct ScanResult {
     signatures: Vec<SourceSignature>,
     diagnostics: Vec<String>,
     coverage_complete: bool,
+    targets_complete: bool,
+    non_binary_incomplete: bool,
 }
 
 #[cfg(test)]
@@ -950,6 +957,8 @@ pub(crate) fn execute(
             signatures: state.signatures,
             diagnostics: state.diagnostics,
             coverage_complete: state.coverage_complete,
+            targets_complete: state.targets_complete,
+            non_binary_incomplete: state.non_binary_incomplete,
         };
         let output = render_page(
             scan,
@@ -1029,6 +1038,8 @@ pub(crate) fn execute(
             signatures: state.signatures,
             diagnostics: state.diagnostics,
             coverage_complete: state.coverage_complete,
+            targets_complete: state.targets_complete,
+            non_binary_incomplete: state.non_binary_incomplete,
         };
         return render_page(
             scan,
@@ -1303,6 +1314,8 @@ fn scan_request(
         request.directory_admission.as_ref(),
         MAX_OWNER_WALK_ENTRIES,
     )?;
+    let targets_complete = coverage_complete;
+    let mut non_binary_incomplete = !targets_complete;
     let mut retained_request = request.clone();
     if request.directory_admission.is_some() { retained_request.directory_membership = Some(candidate_membership(&candidates)); }
     let expression = if request.syntax == "literal" {
@@ -1408,6 +1421,7 @@ fn scan_request(
                 continue;
             }
             coverage_complete = false;
+            non_binary_incomplete = true;
             let (outcome, reason) = if error == "invalid_utf8" {
                 (TargetOutcome::Skipped, error)
             } else if error == "oversized" {
@@ -1427,6 +1441,7 @@ fn scan_request(
         }
         let Some(signature) = scan.signature else {
             coverage_complete = false;
+            non_binary_incomplete = true;
             let reason = "source identity unavailable";
             mark_candidate_exception(
                 &mut ledger,
@@ -1439,6 +1454,7 @@ fn scan_request(
         };
         if scan.byte_count != signature.size {
             coverage_complete = false;
+            non_binary_incomplete = true;
             let reason = format!(
                 "source changed while streaming: scanned {} of {} bytes",
                 scan.byte_count, signature.size
@@ -1478,6 +1494,7 @@ fn scan_request(
             Ok(bytes) => bytes,
             Err(error) => {
                 coverage_complete = false;
+                non_binary_incomplete = true;
                 let reason = format!("matched snapshot read: {error}");
                 mark_candidate_exception(
                     &mut ledger,
@@ -1501,6 +1518,7 @@ fn scan_request(
         });
         if signature.digest.as_deref() != Some(snapshot_digest.as_str()) {
             coverage_complete = false;
+            non_binary_incomplete = true;
             let reason = "source changed between streaming scan and matched snapshot";
             mark_candidate_exception(
                 &mut ledger,
@@ -1520,6 +1538,7 @@ fn scan_request(
             Ok(content) => Arc::new(content),
             Err(_) => {
                 coverage_complete = false;
+                non_binary_incomplete = true;
                 let reason = "invalid_utf8";
                 mark_candidate_exception(
                     &mut ledger,
@@ -1659,6 +1678,8 @@ fn scan_request(
         signatures,
         diagnostics,
         coverage_complete,
+        targets_complete,
+        non_binary_incomplete,
     })
 }
 
@@ -1884,9 +1905,9 @@ fn plan_targets(
                             .any(|parent| !crate::walk::matches_patterns(parent, None, excludes.as_ref())) { return None; }
                     Some(crate::walk::WalkEntry { path: relative.into(), kind: entry.kind, size: entry.size,
                         modified_ns: entry.modified_ns, token_estimate: entry.token_estimate })
-                }).take(10_001).collect::<Vec<_>>();
-                let capped = entries.len() > 10_000;
-                entries.truncate(10_000);
+                }).take(MAX_MATCHES_WALK_ENTRIES + 1).collect::<Vec<_>>();
+                let capped = entries.len() > MAX_MATCHES_WALK_ENTRIES;
+                entries.truncate(MAX_MATCHES_WALK_ENTRIES);
                 crate::walk::WalkResult { entries, diagnostics: report.diagnostics.clone(), complete: report.complete && !capped,
                     reason: if capped { Some(crate::walk::StopReason::CandidateCap) } else { report.reason },
                     visited: report.visited, policy: report.policy.clone() }
@@ -1900,7 +1921,7 @@ fn plan_targets(
                     patterns: globs.to_vec(),
                     deadline: context.deadline,
                     cancelled: Some(context.cancelled.clone()),
-                    candidate_cap: Some(10_000), // bound runaway dir walks (index backups, node_modules); Partial propagates via report.complete
+                    candidate_cap: Some(MAX_MATCHES_WALK_ENTRIES), // bound runaway dir walks while covering 15K-250K monorepos; Partial propagates via report.complete
                 },
             )? };
             row.candidates = report
@@ -2645,6 +2666,8 @@ fn render_page(
                     exceptions: scan.exceptions.clone(),
                     diagnostics: scan.diagnostics.clone(),
                     coverage_complete: scan.coverage_complete,
+                    targets_complete: scan.targets_complete,
+                    non_binary_incomplete: scan.non_binary_incomplete,
                     dataset_path: scan.dataset_path.to_string_lossy().into_owned(),
                     group_count: scan.group_count,
                     total_occurrences: scan.total_occurrences,
@@ -2676,6 +2699,8 @@ fn render_page(
                 signatures: state.signatures,
                 diagnostics: state.diagnostics,
                 coverage_complete: state.coverage_complete,
+                targets_complete: state.targets_complete,
+                non_binary_incomplete: state.non_binary_incomplete,
             };
             (
                 canonical,
@@ -2931,6 +2956,8 @@ fn render_page(
                 exceptions: scan.exceptions.clone(),
                 diagnostics: scan.diagnostics.clone(),
                 coverage_complete: scan.coverage_complete,
+                targets_complete: scan.targets_complete,
+                non_binary_incomplete: scan.non_binary_incomplete,
                 dataset_path: scan.dataset_path.to_string_lossy().into_owned(),
                 group_count: scan.group_count,
                 total_occurrences: scan.total_occurrences,
@@ -2987,6 +3014,7 @@ fn render_page(
         .map(|(_, group)| serde_json::to_value(group).unwrap_or(Value::Null))
         .collect();
     let target_data = scan.ledger.clone();
+    let binary_skipped_count = scan.exceptions.iter().filter(|e| e.reason == "binary_nul").count();
     let data = json!({
         "mode": "matches",
         "resolved": {
@@ -3006,6 +3034,9 @@ fn render_page(
         "sourceRows": source_rows,
         "coverage": {
             "complete": scan.coverage_complete,
+            "targetsComplete": scan.targets_complete,
+            "nonBinaryIncomplete": scan.non_binary_incomplete,
+            "binarySkipped": binary_skipped_count,
             "occurrences": scan.total_occurrences,
             "literalHintCount": scan.literal_hint_count,
             "groups": scan.group_count,
@@ -3133,6 +3164,10 @@ fn load_verified_source(
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn render_exceptions(text: &mut String, exceptions: &[ExceptionalOutcome]) {

@@ -1230,8 +1230,8 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
 
   // Adjust preamble badge honestly ([EXHAUSTIVE] -> [SELECTED] if collapsed/paginated)
   const adjustedPreamble = preamble.map(line => {
-    if (bucketCursor && line.includes("[EXHAUSTIVE]")) {
-      return line.replace("[EXHAUSTIVE]", "[SELECTED]");
+    if (bucketCursor && /\[EXHAUSTIVE(?:\s+[^\]]+)?\]/.test(line)) {
+      return line.replace(/\[EXHAUSTIVE(?:\s+[^\]]+)?\]/, "[SELECTED]");
     }
     return line;
   });
@@ -1321,7 +1321,7 @@ export function condenseMatchesTextToTokenBudget(
     return rank(a) - rank(b) || a.originalIndex - b.originalIndex;
   });
 
-  const safePreamble = preamble.map(line => line.replace("[EXHAUSTIVE]", "[SELECTED]"));
+  const safePreamble = preamble.map(line => line.replace(/\[EXHAUSTIVE(?:\s+[^\]]+)?\]/, "[SELECTED]"));
   const baseFooter = footer.filter(line =>
     !/^\[([^#\]]+)#[A-Fa-f0-9]+\]\s+lines\s/.test(line)
     && !/^Live source authority\b/.test(line)

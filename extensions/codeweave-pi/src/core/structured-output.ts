@@ -1335,7 +1335,9 @@ export function structuredGrepMatches(input: {
         allReasonsAreSkipped = false;
       }
     }
-    const exceptional = Array.isArray(input.nativeData?.exceptional) ? input.nativeData.exceptional : [];
+    const exceptional = Array.isArray(input.nativeData?.exceptions)
+      ? input.nativeData.exceptions
+      : (Array.isArray(input.nativeData?.exceptional) ? input.nativeData.exceptional : []);
     if (exceptional.length > 0) {
       if (exceptional.every((item: any) => skippedReasonRe.test(String(item?.reason ?? item ?? "")))) {
         sawSkipSignal = true;

@@ -2380,7 +2380,7 @@ async function syncDirectory(path: string): Promise<void> {
 }
 
 function reearned<T extends Snapshot | undefined>(snapshot: T, canonicalPath: string, recoverAuthority?: RecoverEditAuthority): T {
-  if (snapshot) snapshots.reearn(snapshot, text => recoverAuthority?.(canonicalPath, text));
+  if (snapshot && recoverAuthority) snapshots.reearn(snapshot, text => recoverAuthority(canonicalPath, text));
   return snapshot;
 }
 

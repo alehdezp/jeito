@@ -53,7 +53,10 @@ export class SnapshotStore {
   #clipped = new Map<string, Set<number>>();
   #authority = new Map<string, string>();
   #authorityBytes = 0;
-  #forgotten = new WeakSet<Snapshot>();
+  // Tracks snapshots already merged with cold session-branch authority so sparse
+  // post-resume `grep`/`refs` snapshots can still re-earn earlier full-file
+  // write/read authority once per session/branch epoch.
+  #reearned = new WeakSet<Snapshot>();
 
   constructor(options: { maxVersionsPerPath?: number; maxPaths?: number; maxBytes?: number } = {}) {
     this.#maxVersionsPerPath = options.maxVersionsPerPath ?? 8;
@@ -100,6 +103,9 @@ export class SnapshotStore {
       }
       snapshot.blocks = receipt.blocks;
     }
+    // An existing or retained snapshot with `seenLines === undefined` already has
+    // full-file authority; later sparse reads/greps must never narrow it to a subset.
+    const hadFullAuthority = Boolean((existing || retained) && snapshot.seenLines === undefined);
     snapshot.recordedAt = Date.now();
     snapshot.byteLength = byteLength;
     const clipKey = `${canonicalPath}\0${digest}`;
@@ -108,11 +114,17 @@ export class SnapshotStore {
       snapshot.clippedLines?.clear();
       this.#clipped.delete(clipKey);
     }
-    mergeSeenLines(snapshot, seenLines);
+    if (!hadFullAuthority) {
+      mergeSeenLines(snapshot, seenLines);
+    } else if (seenLines !== undefined && snapshot.clippedLines?.size) {
+      for (const ln of seenLines) {
+        if (Number.isInteger(ln) && ln >= 1) snapshot.clippedLines.delete(ln);
+      }
+    }
     if (seenLines !== undefined) {
       const pinned = this.#clipped.get(clipKey);
       if (pinned) {
-        for (const ln of snapshot.seenLines ?? []) pinned.delete(ln);
+        for (const ln of snapshot.seenLines ?? seenLines) pinned.delete(ln);
         if (pinned.size === 0) this.#clipped.delete(clipKey);
       }
     }
@@ -214,7 +226,18 @@ export class SnapshotStore {
   recordSeenLines(canonicalPath: string, tag: string, lines: Iterable<number>): void {
     const snapshot = this.byTag(canonicalPath, tag);
     if (snapshot) {
-      mergeSeenLines(snapshot, lines);
+      if (snapshot.seenLines !== undefined) {
+        mergeSeenLines(snapshot, lines);
+      } else if (snapshot.clippedLines?.size) {
+        for (const line of lines) {
+          if (Number.isInteger(line) && line >= 1) snapshot.clippedLines.delete(line);
+        }
+      }
+      const pinned = this.#clipped.get(`${snapshot.canonicalPath}\0${snapshot.digest}`);
+      if (pinned) {
+        for (const line of lines) pinned.delete(line);
+        if (pinned.size === 0) this.#clipped.delete(`${snapshot.canonicalPath}\0${snapshot.digest}`);
+      }
       this.#rememberAuthority(snapshot);
     }
   }
@@ -261,19 +284,35 @@ export class SnapshotStore {
       snapshot.seenLines = new Set(); // undefined would mean the whole file
       snapshot.blocks = undefined;
       snapshot.clippedLines = undefined;
-      this.#forgotten.add(snapshot);
     }
+    this.#reearned = new WeakSet<Snapshot>();
     this.#authority.clear();
     this.#authorityBytes = 0;
     this.#clipped.clear();
   }
 
-  /** Grants replayed rows to a snapshot whose authority was forgotten; true when it was. */
+  /** Grants replayed session-branch rows to a snapshot not yet merged in this epoch; true when merged. */
   reearn(snapshot: Snapshot, recover: (text: string) => { lines: Iterable<number>; blocks?: SnapshotBlock[] } | undefined): boolean {
-    if (!this.#forgotten.delete(snapshot)) return false;
+    if (this.#reearned.has(snapshot)) return false;
+    this.#reearned.add(snapshot);
     const recovered = recover(snapshot.text);
-    mergeSeenLines(snapshot, recovered?.lines);
-    mergeBlocks(snapshot, recovered?.blocks);
+    if (!recovered) return false;
+    if (snapshot.seenLines !== undefined) {
+      mergeSeenLines(snapshot, recovered.lines);
+    } else if (recovered.lines !== undefined && snapshot.clippedLines?.size) {
+      for (const line of recovered.lines) {
+        if (Number.isInteger(line) && line >= 1) snapshot.clippedLines.delete(line);
+      }
+    }
+    if (recovered.lines !== undefined) {
+      const clipKey = `${snapshot.canonicalPath}\0${snapshot.digest}`;
+      const pinned = this.#clipped.get(clipKey);
+      if (pinned) {
+        for (const line of recovered.lines) pinned.delete(line);
+        if (pinned.size === 0) this.#clipped.delete(clipKey);
+      }
+    }
+    mergeBlocks(snapshot, recovered.blocks);
     this.#rememberAuthority(snapshot);
     return true;
   }
@@ -283,6 +322,7 @@ export class SnapshotStore {
     this.#authority.clear();
     this.#authorityBytes = 0;
     this.#clipped.clear();
+    this.#reearned = new WeakSet<Snapshot>();
   }
 
   #evictToByteLimit(): void {
