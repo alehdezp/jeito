@@ -46,6 +46,7 @@ import { evaluateArchitecturalPromises, runDiffMutants, runDocsMatrix, runVerify
 import { auditTestFiles, verifyFailBeforeFix } from "./src/core/test-slop-audit.ts";
 import { clearSessionSeenLedger, resolveSeenSessionId } from "./src/core/session-seen-ledger.ts";
 import { frozenProjectMapManager } from "./src/core/frozen-project-map.ts";
+import { hydrateBashStackTrace, resolveProjectProfile } from "./src/core/project-profile.ts";
 import { deduplicateFolderInstructionsText } from "./src/core/subfolder-conventions.ts";
 import { resetShapeSessionTracking } from "./src/core/shape-proprioception.ts";
 import { graphBridge, graphCallers, graphCoupled, graphDocs, graphImports } from "./src/core/graph-primitives.ts";
@@ -1814,6 +1815,17 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
           if (isVerificationBashCommand(cmd)) {
             recordSessionVerificationRun(resolveSeenSessionId(ctx));
           }
+        if (_event?.isError && !_event?.details?.cancelled) {
+          const joinedBashText = content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
+          if (!joinedBashText.includes("[failure-context]") && !joinedBashText.includes("Stack trace hydrated")) {
+            const profile = resolveProjectProfile(cwd, { homeDir: process.env.HOME || undefined });
+            const hydrated = hydrateBashStackTrace(joinedBashText, cwd, root, profile, resolveSeenSessionId(ctx));
+            if (hydrated.annotations.length > 0) {
+              hints.push(`Stack trace hydrated (edit-ready):\n${hydrated.annotations.join("\n\n")}`);
+              seenRecords.push(...hydrated.seen);
+            }
+          }
+        }
         if (hints.length || seenRecords.length) {
           const hintText = hints.join("\n\n");
           const baseDetails = _event?.details && typeof _event.details === "object" ? _event.details : undefined;

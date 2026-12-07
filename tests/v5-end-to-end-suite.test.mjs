@@ -578,16 +578,23 @@ test("Cache-Frozen Turn-1 Project Map is byte-identical across Turn 1 & Turn 2 +
   assert.equal(hydrated.seen.length, 1);
 
   // Also test full codeweave-pi tool_result hook on a failing bash call + cold replayBranch edit!
+  const prevHome = process.env.HOME;
+  process.env.HOME = fakeHome;
   const suite = createFullSuiteHarness(root, "e2e-bash-hydrate");
   const bashCtx = suite.makeCtx();
-  const hookOut = await suite.emitEvent("tool_result", {
-    toolName: "bash",
-    toolCallId: "bash_fail_1",
-    input: { command: "docker compose exec app npm test" },
-    content: [{ type: "text", text: "Error: boom\n    at computeFare (/app/src/foo.ts:4:10)" }],
-    details: { exitCode: 1 },
-    isError: true,
-  }, bashCtx);
+  let hookOut;
+  try {
+    hookOut = await suite.emitEvent("tool_result", {
+      toolName: "bash",
+      toolCallId: "bash_fail_1",
+      input: { command: "docker compose exec app npm test" },
+      content: [{ type: "text", text: "Error: boom\n    at computeFare (/app/src/foo.ts:4:10)" }],
+      details: { exitCode: 1 },
+      isError: true,
+    }, bashCtx);
+  } finally {
+    process.env.HOME = prevHome;
+  }
   assert.ok(hookOut?.content?.some(c => typeof c?.text === "string" && c.text.includes("Stack trace hydrated (edit-ready):")), "Failing bash must append hydrated stack trace");
   assert.ok(hookOut?.details?.seen, "Failing bash must attach details.seen");
   const bashSeen = Array.isArray(hookOut.details.seen) ? hookOut.details.seen[0] : hookOut.details.seen;

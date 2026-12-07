@@ -201,7 +201,7 @@ const SNAPSHOT_AUTHORITY_BRIDGE_KEY = Symbol.for("pi.agent.jeito.snapshotAuthori
 const BASH_FAILURE_HYDRATE_MAX_FILES = 2;
 const BASH_FAILURE_HYDRATE_RADIUS = 3;
 const BASH_FAILURE_HYDRATE_MAX_FILE_BYTES = 2 * 1024 * 1024;
-const BASH_FAILURE_EXCLUDED_DIRS = new Set(["node_modules", "dist", ".git"]);
+const BASH_FAILURE_EXCLUDED_DIRS = new Set(["node_modules", "dist", "build", "target", ".git", ".cache"]);
 
 function normalizeForSnapshotDigest(text: string): string {
   const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -222,9 +222,11 @@ function isHiddenOrSecretFailurePath(relOrRawPath: string): boolean {
   if (!relOrRawPath) return true;
   if (isSecretWorkspacePath(relOrRawPath)) return true;
   const segments = relOrRawPath.split(/[\\/]+/).filter(Boolean);
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
     const low = seg.toLowerCase();
     if (BASH_FAILURE_EXCLUDED_DIRS.has(seg)) return true;
+    if (seg === ".pi" && segments[i + 1] === "navigation") return true;
     if (low === ".env" || low.startsWith(".env.")) return true;
     if (low === ".ssh" || low === ".aws" || low === ".gnupg") return true;
   }
@@ -1469,13 +1471,16 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           }
           const isCancelled = Boolean(event?.details?.cancelled || event?.structuredContent?.cancelled);
           const alreadyHydrated = joinedText.includes("[failure-context]") || joinedText.includes("Stack trace hydrated");
-          if (isErr && !isCancelled && !alreadyHydrated && canClaimHookArbiter(event.toolCallId, "failure-hydration")) {
+          if (isErr && !isCancelled && !alreadyHydrated) {
             const sourceText = joinedText || (typeof logPath === "string" && logPath ? readBoundedLogForFailureSummary(logPath) : "");
-            bashFailureHydration = hydrateBashFailureStackContext(sourceText, cwd, {
+            const candidateHydration = hydrateBashFailureStackContext(sourceText, cwd, {
               maxFiles: BASH_FAILURE_HYDRATE_MAX_FILES,
               radius: BASH_FAILURE_HYDRATE_RADIUS,
               freshTagsByPath: sessionFreshTags,
             });
+            if (candidateHydration && canClaimHookArbiter(event.toolCallId, "failure-hydration")) {
+              bashFailureHydration = candidateHydration;
+            }
           }
         }
       } else if (toolName === "web_fetch") {
