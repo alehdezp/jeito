@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, stat, realpath } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -20,6 +20,7 @@ export interface LspValidationResult {
   envelope?: HarnessEnvelope;
   changedOnly?: boolean;
   preExistingErrorCount?: number;
+  preExistingOutsideTouchedCount?: number;
 }
 export interface LspProgress { phase: "detecting" | "warming" | "checking"; completed: number; total: number; }
 
@@ -94,12 +95,91 @@ export async function validateLspPaths(input: {
   const groups = dependencies.groupFiles(supported);
   let warmed = 0;
   let checked = 0;
-  await dependencies.runGroups(groups, Math.max(1, groups.length), async group => {
+  const cargoBuckets = new Map<string, {
+    workspaceRoot: string;
+    packageDirs: Set<string>;
+    packageNames: Set<string>;
+    files: string[];
+  }>();
+  const lspGroups: ServerGroup[] = [];
+  for (const group of groups) {
+    if (!input.dependencies && group.id === "rust") {
+      const remainingForLsp: string[] = [];
+      for (const filePath of group.files) {
+        const cargoInfo = findCargoWorkspaceForFile(filePath);
+        if (cargoInfo && !isWarm(cargoInfo.workspaceRoot, "rust") && !isWarm(cargoInfo.packageDir, "rust")) {
+          let bucket = cargoBuckets.get(cargoInfo.workspaceRoot);
+          if (!bucket) {
+            bucket = {
+              workspaceRoot: cargoInfo.workspaceRoot,
+              packageDirs: new Set(),
+              packageNames: new Set(),
+              files: [],
+            };
+            cargoBuckets.set(cargoInfo.workspaceRoot, bucket);
+          }
+          bucket.packageDirs.add(cargoInfo.packageDir);
+          if (cargoInfo.packageName) bucket.packageNames.add(cargoInfo.packageName);
+          bucket.files.push(filePath);
+        } else {
+          remainingForLsp.push(filePath);
+        }
+      }
+      if (remainingForLsp.length > 0) {
+        lspGroups.push({ ...group, files: remainingForLsp });
+      }
+    } else {
+      lspGroups.push(group);
+    }
+  }
+
+  const cargoToolLabels = new Set<string>();
+  let outsideTouchedPreExistingCount = 0;
+  if (cargoBuckets.size > 0) {
+    const cargoTimeoutMs = Math.min(25_000, deadlineMs);
+    const useClippy = input.changedOnly === true || input.includeWarnings === true;
+    for (const bucket of cargoBuckets.values()) {
+      if (input.signal?.aborted) {
+        for (const p of bucket.files) byPath.set(p, cancelled(p));
+        continue;
+      }
+      input.onProgress?.({ phase: "checking", completed: checked, total: supported.length });
+      const cargoRes = await runCargoJsonDiagnostics({
+        workspaceRoot: bucket.workspaceRoot,
+        packageDirs: [...bucket.packageDirs],
+        packageNames: [...bucket.packageNames],
+        targetPaths: bucket.files,
+        includeWarnings: input.includeWarnings === true,
+        useClippy,
+        timeoutMs: cargoTimeoutMs,
+        signal: input.signal,
+      });
+      if (cargoRes.toolLabel) cargoToolLabels.add(cargoRes.toolLabel);
+      outsideTouchedPreExistingCount += cargoRes.outsideTouchedCount;
+      for (const filePath of bucket.files) {
+        const canon = safeRealpathSync(filePath);
+        if (cargoRes.aborted) {
+          byPath.set(filePath, cancelled(filePath));
+        } else if (cargoRes.timedOut) {
+          byPath.set(filePath, { path: filePath, status: "unconfirmed", diagnostics: [], note: cargoRes.errorNote ?? "Cargo diagnostics timed out before confirmation." });
+        } else if (!cargoRes.ok) {
+          byPath.set(filePath, { path: filePath, status: "unavailable", diagnostics: [], note: cargoRes.errorNote ?? "Cargo diagnostics failed to run." });
+        } else {
+          const diags = cargoRes.diagnosticsByCanonicalPath.get(canon) ?? [];
+          byPath.set(filePath, { path: filePath, status: diags.length > 0 ? "diagnostics" : "clean", diagnostics: diags });
+        }
+        checked++;
+        input.onProgress?.({ phase: "checking", completed: checked, total: supported.length });
+      }
+    }
+  }
+
+  await dependencies.runGroups(lspGroups, Math.max(1, lspGroups.length), async group => {
     if (input.signal?.aborted) {
       for (const path of group.files) byPath.set(path, cancelled(path));
       return;
     }
-    input.onProgress?.({ phase: "warming", completed: warmed, total: groups.length });
+    input.onProgress?.({ phase: "warming", completed: warmed, total: lspGroups.length });
     for (const [groupIndex, path] of group.files.entries()) {
       if (input.signal?.aborted) { byPath.set(path, cancelled(path)); continue; }
       input.onProgress?.({ phase: "checking", completed: checked, total: supported.length });
@@ -130,7 +210,7 @@ export async function validateLspPaths(input: {
       } finally {
         if (groupIndex === 0) {
           warmed++;
-          input.onProgress?.({ phase: "warming", completed: warmed, total: groups.length });
+          input.onProgress?.({ phase: "warming", completed: warmed, total: lspGroups.length });
         }
         checked++;
         input.onProgress?.({ phase: "checking", completed: checked, total: supported.length });
@@ -175,7 +255,14 @@ export async function validateLspPaths(input: {
       }
     }
   }
-  const provenanceFooter = formatLspProvenanceFooter(root, files, groups, input.changedOnly === true);
+  const provenanceFooter = formatLspProvenanceFooter(
+    root,
+    files,
+    lspGroups,
+    input.changedOnly === true,
+    cargoToolLabels,
+    outsideTouchedPreExistingCount,
+  );
   const overflowNote = collected.overflowCount > 0
     ? `Note: ${collected.overflowCount} additional file(s) exceeded limit=${limit} and were not checked; narrow paths or raise limit up to 100.`
     : undefined;
@@ -187,6 +274,7 @@ export async function validateLspPaths(input: {
     text,
     envelope: lspEnvelope(files, overflowNote),
     ...(input.changedOnly === true ? { changedOnly: true, preExistingErrorCount } : {}),
+    ...(outsideTouchedPreExistingCount > 0 ? { preExistingOutsideTouchedCount: outsideTouchedPreExistingCount } : {}),
   };
 }
 
@@ -473,7 +561,14 @@ function inspectTsLspProvenance(root: string, tsFiles: LspFileResult[]): { confi
   return { configMode, hasLocalNodeTypes };
 }
 
-function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups: ServerGroup[], changedOnly = false): string | undefined {
+function formatLspProvenanceFooter(
+  root: string,
+  files: LspFileResult[],
+  groups: ServerGroup[],
+  changedOnly = false,
+  cargoToolLabels?: ReadonlySet<string>,
+  outsideTouchedPreExistingCount = 0,
+): string | undefined {
   const checkedFiles = files.filter((f) => f.status === "clean" || f.status === "diagnostics");
   if (checkedFiles.length === 0) return undefined;
 
@@ -481,6 +576,9 @@ function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups:
   for (const g of groups) {
     if (!g.id) continue;
     serverLabels.add(g.id === "typescript" ? "tsserver" : g.id);
+  }
+  if (cargoToolLabels) {
+    for (const label of cargoToolLabels) serverLabels.add(label);
   }
   if (serverLabels.size === 0) {
     for (const f of checkedFiles) {
@@ -503,7 +601,297 @@ function formatLspProvenanceFooter(root: string, files: LspFileResult[], groups:
   }
   bits.push(`${checkedFiles.length} file(s) checked`);
   if (changedOnly) bits.push("changedOnly");
+  if (outsideTouchedPreExistingCount > 0) {
+    bits.push(`${outsideTouchedPreExistingCount} pre-existing outside touched files`);
+  }
   return `[LSP: ${bits.join(" · ")}]`;
+}
+
+interface CargoWorkspaceInfo {
+  workspaceRoot: string;
+  packageDir: string;
+  packageName?: string;
+}
+
+function parseCargoPackageName(tomlText: string): string | undefined {
+  let inPackage = false;
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    if (line.startsWith("[")) {
+      inPackage = /^\[package\]$/i.test(line);
+      continue;
+    }
+    if (inPackage) {
+      const m = /^name\s*=\s*["']([^"']+)["']/.exec(line);
+      if (m?.[1]) return m[1].trim();
+    }
+  }
+  return undefined;
+}
+
+function hasCargoWorkspaceSection(tomlText: string): boolean {
+  return /^\s*\[workspace\]/m.test(tomlText);
+}
+
+export function findCargoWorkspaceForFile(filePath: string): CargoWorkspaceInfo | undefined {
+  let cur = dirname(resolve(filePath));
+  let packageDir: string | undefined;
+  let packageName: string | undefined;
+  let workspaceRoot: string | undefined;
+  for (let hop = 0; hop < 16; hop++) {
+    const manifest = join(cur, "Cargo.toml");
+    if (existsSync(manifest)) {
+      try {
+        const text = readFileSync(manifest, "utf8");
+        const canonDir = safeRealpathSync(cur);
+        if (!packageDir) {
+          packageDir = canonDir;
+          packageName = parseCargoPackageName(text);
+        }
+        if (hasCargoWorkspaceSection(text)) {
+          workspaceRoot = canonDir;
+        }
+      } catch {}
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (!packageDir) return undefined;
+  return {
+    workspaceRoot: workspaceRoot ?? packageDir,
+    packageDir,
+    packageName,
+  };
+}
+
+function spawnCargoJson(
+  cwd: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; aborted: boolean; spawnError?: string }> {
+  return new Promise((resolvePromise) => {
+    if (signal?.aborted) {
+      resolvePromise({ stdout: "", stderr: "", exitCode: null, timedOut: false, aborted: true });
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let stdout = "";
+    let stderr = "";
+    const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
+    const child = spawn("cargo", args, {
+      cwd,
+      env: { ...process.env, CARGO_TERM_COLOR: "never" },
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const killTree = () => {
+      try {
+        if (child.pid && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {}
+    };
+    const finish = (exitCode: number | null, spawnError?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise({ stdout, stderr, exitCode, timedOut, aborted, ...(spawnError ? { spawnError } : {}) });
+    };
+    const onAbort = () => { aborted = true; killTree(); finish(null); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => { timedOut = true; killTree(); finish(null); }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < MAX_CAPTURE_BYTES) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 256 * 1024) stderr += chunk.toString("utf8");
+    });
+    (child as unknown as NodeJS.EventEmitter).once("error", (err: Error) => finish(null, err.message));
+    (child as unknown as NodeJS.EventEmitter).once("close", (code: number | null) => finish(code));
+  });
+}
+
+async function runCargoJsonDiagnostics(input: {
+  workspaceRoot: string;
+  packageDirs: string[];
+  packageNames: string[];
+  targetPaths: string[];
+  includeWarnings: boolean;
+  useClippy: boolean;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  toolLabel?: string;
+  diagnosticsByCanonicalPath: Map<string, LspFileResult["diagnostics"]>;
+  outsideTouchedCount: number;
+  timedOut?: boolean;
+  aborted?: boolean;
+  errorNote?: string;
+}> {
+  const pkgArgs: string[] = [];
+  const isMultiCrateWorkspace = input.packageDirs.some(d => d !== input.workspaceRoot);
+  if (isMultiCrateWorkspace && input.packageNames.length > 0 && input.packageNames.length <= 8) {
+    for (const pkg of input.packageNames) {
+      pkgArgs.push("-p", pkg);
+    }
+  }
+  const buildArgs = (subcmd: "clippy" | "check"): string[] =>
+    subcmd === "clippy"
+      ? ["clippy", "--tests", "--message-format=json", "--no-deps", ...pkgArgs]
+      : ["check", "--tests", "--message-format=json", ...pkgArgs];
+
+  let activeSubcmd: "clippy" | "check" = input.useClippy ? "clippy" : "check";
+  let run = await spawnCargoJson(input.workspaceRoot, buildArgs(activeSubcmd), input.timeoutMs, input.signal);
+  if (
+    activeSubcmd === "clippy"
+    && !run.aborted
+    && !run.timedOut
+    && !run.spawnError
+    && run.exitCode !== 0
+    && /no such (?:sub)?command|is not installed|not found/i.test(run.stderr)
+  ) {
+    activeSubcmd = "check";
+    run = await spawnCargoJson(input.workspaceRoot, buildArgs("check"), input.timeoutMs, input.signal);
+  }
+
+  const toolLabel = `cargo ${activeSubcmd}`;
+  const diagnosticsByCanonicalPath = new Map<string, LspFileResult["diagnostics"]>();
+  if (run.aborted) {
+    return { ok: false, toolLabel, diagnosticsByCanonicalPath, outsideTouchedCount: 0, aborted: true };
+  }
+  if (run.timedOut) {
+    return {
+      ok: false,
+      toolLabel,
+      diagnosticsByCanonicalPath,
+      outsideTouchedCount: 0,
+      timedOut: true,
+      errorNote: `${toolLabel} timed out after ${Math.round(input.timeoutMs / 1000)}s.`,
+    };
+  }
+  if (run.spawnError) {
+    return {
+      ok: false,
+      toolLabel,
+      diagnosticsByCanonicalPath,
+      outsideTouchedCount: 0,
+      errorNote: `${toolLabel} unavailable: ${run.spawnError}`,
+    };
+  }
+
+  const targetCanonSet = new Set(input.targetPaths.map(p => safeRealpathSync(p)));
+  const seenPerFile = new Map<string, Set<string>>();
+  const outsideKeys = new Set<string>();
+  const maxSeverity = input.includeWarnings ? 2 : 1;
+  let parsedAnyJson = false;
+
+  const resolveCargoSpanFile = (fileName: string): string => {
+    if (isAbsolute(fileName)) return safeRealpathSync(fileName);
+    const fromWs = resolve(input.workspaceRoot, fileName);
+    if (existsSync(fromWs)) return safeRealpathSync(fromWs);
+    for (const dir of input.packageDirs) {
+      const fromPkg = resolve(dir, fileName);
+      if (existsSync(fromPkg)) return safeRealpathSync(fromPkg);
+    }
+    return safeRealpathSync(fromWs);
+  };
+
+  for (const rawLine of run.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    let obj: any;
+    try {
+      obj = JSON.parse(line);
+      parsedAnyJson = true;
+    } catch {
+      continue;
+    }
+    if (obj?.reason !== "compiler-message" || !obj.message || typeof obj.message !== "object") continue;
+    const msg = obj.message as {
+      message?: string;
+      level?: string;
+      code?: { code?: string } | null;
+      spans?: Array<{
+        file_name?: string;
+        line_start?: number;
+        line_end?: number;
+        column_start?: number;
+        column_end?: number;
+        is_primary?: boolean;
+        label?: string | null;
+      }>;
+    };
+    const level = String(msg.level ?? "").toLowerCase();
+    if (level !== "error" && level !== "warning") continue;
+    const severity = level === "error" ? 1 : 2;
+    const spans = Array.isArray(msg.spans) ? msg.spans : [];
+    if (spans.length === 0) continue;
+    const primary = spans.find(s => s?.is_primary) ?? spans[0];
+    if (!primary?.file_name) continue;
+    const canonFile = resolveCargoSpanFile(primary.file_name);
+    const lineStart = Math.max(0, (Number(primary.line_start) || 1) - 1);
+    const colStart = Math.max(0, (Number(primary.column_start) || 1) - 1);
+    const lineEnd = Math.max(lineStart, (Number(primary.line_end) || Number(primary.line_start) || 1) - 1);
+    const colEnd = Math.max(colStart, (Number(primary.column_end) || Number(primary.column_start) || 1) - 1);
+    const codeStr = typeof msg.code?.code === "string" && msg.code.code ? msg.code.code : undefined;
+    const baseMsg = String(msg.message ?? "diagnostic").trim();
+    const labelStr = typeof primary.label === "string" && primary.label.trim() && !baseMsg.includes(primary.label.trim())
+      ? ` (${primary.label.trim()})`
+      : "";
+    const formattedMsg = `${codeStr ? `[${codeStr}] ` : ""}${baseMsg}${labelStr}`;
+    const dedupeKey = `${canonFile}:${lineStart}:${colStart}:${severity}:${codeStr ?? ""}:${baseMsg}`;
+
+    if (targetCanonSet.has(canonFile)) {
+      if (severity > maxSeverity) continue;
+      let fileSeen = seenPerFile.get(canonFile);
+      if (!fileSeen) {
+        fileSeen = new Set();
+        seenPerFile.set(canonFile, fileSeen);
+      }
+      if (fileSeen.has(dedupeKey)) continue;
+      fileSeen.add(dedupeKey);
+      let list = diagnosticsByCanonicalPath.get(canonFile);
+      if (!list) {
+        list = [];
+        diagnosticsByCanonicalPath.set(canonFile, list);
+      }
+      list.push({
+        severity,
+        message: formattedMsg,
+        code: codeStr,
+        source: toolLabel,
+        range: {
+          start: { line: lineStart, character: colStart },
+          end: { line: lineEnd, character: colEnd },
+        },
+      });
+    } else {
+      outsideKeys.add(dedupeKey);
+    }
+  }
+
+  if (!parsedAnyJson && run.exitCode !== 0 && run.stderr.trim()) {
+    return {
+      ok: false,
+      toolLabel,
+      diagnosticsByCanonicalPath,
+      outsideTouchedCount: 0,
+      errorNote: `${toolLabel} failed before emitting diagnostics: ${run.stderr.trim().slice(0, 400)}`,
+    };
+  }
+  return {
+    ok: true,
+    toolLabel,
+    diagnosticsByCanonicalPath,
+    outsideTouchedCount: outsideKeys.size,
+  };
 }
 
 function safeRealpathSync(p: string): string {

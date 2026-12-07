@@ -65,7 +65,7 @@ export function __setLlmAnswerGenerationForTest(enabled: boolean): void { allowN
 
 const parameters = Type.Object({
   urls: Type.Optional(Type.Union([
-    Type.String({ description: "One or more URLs to read — a single address like \"https://example.com/page\", several separated by commas, or an array. Up to 10 per call; extras are dropped and reported back to you. Addresses without https:// get it added automatically. For crawl jobs, mark include/skip with URL patterns: https://example.com/+[blog/*]-[tags/*]. Check a running crawl by passing its handle instead: \"crawl:1\". URLs are shortened in results; page text may still echo your own query parameters." }),
+    Type.String({ description: "One or more URLs to read — a single address like \"https://example.com/page\" or local dev/spec server URLs (\"http://127.0.0.1:...\" / \"http://localhost:...\"), several separated by commas, or an array. Up to 10 per call; extras are dropped and reported back to you. Addresses without http:// or https:// get https:// added automatically. For crawl jobs, mark include/skip with URL patterns: https://example.com/+[blog/*]-[tags/*]. Check a running crawl by passing its handle instead: \"crawl:1\". URLs are shortened in results; page text may still echo your own query parameters." }),
     Type.Array(Type.String(), { maxItems: 10, description: "Up to 10 addresses; each is fetched on its own — one bad link never blocks the rest." }),
   ], { description: "Required: one URL string or a batch array." })),
   mode: Type.Optional(Type.Union([
@@ -1058,7 +1058,7 @@ export function registerWebFetch(pi: ExtensionAPI, registry: AdapterRegistry): v
   const answers = createLlmAnswerJobManager(pi);
   pi.registerTool({
     name: "web_fetch", label: "websift Fetch",
-    description: "Read the URLs you already have — markdown with a greppable `Cache: .cache/web/...` path (GitHub repo URLs clone/reuse `~/.pi/github-repos/<owner>/<repo>` locally; JSON/YAML endpoints retain lossless cached files under `.cache/web/`). Use when you have URLs; for discovery use `web_search`, for library docs use `context7`. `page` is cache-first (cache hit — download to refresh), `download` refreshes (repo clone reused this session); `map` lists links, `crawl` copies a section, `llm_answer` generates a lossy page-bound answer. Example: `web_fetch({urls: 'https://example.com/docs', focus: 'auth refresh'})` → ranked headings + exact read ranges; batch up to 10, one failure never blocks the rest.",
+    description: "Read the URLs you already have — supports remote HTTPS URLs AND local dev/spec servers (`http://127.0.0.1:...` / `http://localhost:...` when permitted or local) — returning markdown with a greppable `Cache: .cache/web/...` path and `.html` DOM sidecars (`DOM:` handles with `wf.tables()` lossless rowspan/colspan expansion and `wf.jsonLd()`; GitHub repo URLs clone/reuse `~/.pi/github-repos/<owner>/<repo>` locally; JSON/YAML endpoints retain lossless cached files under `.cache/web/`). Use when you have URLs; for discovery use `web_search`, for library docs use `context7`. `page` is cache-first (cache hit — download to refresh), `download` refreshes (repo clone reused this session); `map` lists links, `crawl` copies a section, `llm_answer` generates a lossy page-bound answer. Example: `web_fetch({urls: 'https://example.com/docs', focus: 'auth refresh'})` → ranked headings + exact read ranges; batch up to 10, one failure never blocks the rest.",
     parameters,
     outputSchema: FETCH_OUTPUT_SCHEMA,
     renderShell: "self" as const,

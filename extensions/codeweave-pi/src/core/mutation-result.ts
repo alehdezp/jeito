@@ -97,6 +97,7 @@ export interface MutationDetails {
   parkedDraftId?: string;
   parkedCount?: number;
   resumedDraftId?: string;
+  lspClean?: boolean;
   residue?: Array<{ path: string; hash: string; line: number; endLine: number; kind: string; shape: string; callText: string }>;
 }
 export interface MutationResult { text: string; details: MutationDetails }

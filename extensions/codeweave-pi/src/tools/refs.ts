@@ -238,6 +238,265 @@ function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const UNION_LITERAL_STOP_WORDS = new Set([
+  "true", "false", "null", "undefined", "none", "default", "error", "data",
+  "text", "json", "string", "number", "boolean", "object", "auto", "all",
+  "get", "post", "put", "patch", "delete", "head", "options",
+]);
+
+/**
+ * Extract `2..8` distinct non-trivial string literals (`length >= 3`) when a TS/JS
+ * `type` alias, `enum`, or `as const` array declares a closed string-literal union.
+ */
+export function extractUnionOrEnumStringLiterals(sourceText: string, symbolName: string): string[] {
+  if (!sourceText || !symbolName) return [];
+  const esc = escapeRe(symbolName);
+  let body: string | undefined;
+
+  // 1. `type Reviewer = 'alejandro' | 'adrian'` (single or multi-line up to `;` or blank line)
+  const typeRe = new RegExp(`(?:^|[\\r\\n])\\s*(?:export\\s+(?:declare\\s+)?)?type\\s+${esc}\\s*=\\s*([\\s\\S]{1,800}?)(?:;|\\r?\\n\\s*\\r?\\n|\\r?\\n\\s*(?:export|import|const|let|var|function|class|interface|type|enum)\\b|$)`);
+  const typeMatch = typeRe.exec(sourceText);
+  if (typeMatch?.[1]) {
+    body = typeMatch[1];
+  }
+
+  // 2. `enum Reviewer { Alejandro = 'alejandro', Adrian = 'adrian' }`
+  if (!body) {
+    const enumRe = new RegExp(`(?:^|[\\r\\n])\\s*(?:export\\s+(?:declare\\s+)?)?(?:const\\s+)?enum\\s+${esc}\\s*\\{([\\s\\S]{1,1200}?)\\}`);
+    const enumMatch = enumRe.exec(sourceText);
+    if (enumMatch?.[1]) body = enumMatch[1];
+  }
+
+  // 3. `const REVIEWERS = ['alejandro', 'adrian'] as const`
+  if (!body) {
+    const constRe = new RegExp(`(?:^|[\\r\\n])\\s*(?:export\\s+)?const\\s+${esc}(?:\\s*:[^=]+)?\\s*=\\s*\\[([\\s\\S]{1,800}?)\\]\\s*as\\s+const`);
+    const constMatch = constRe.exec(sourceText);
+    if (constMatch?.[1]) body = constMatch[1];
+  }
+
+  if (!body) return [];
+  // Strip line/block comments before extracting string literals
+  const cleaned = body.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\r\n]*/g, "");
+  const literals: string[] = [];
+  const seen = new Set<string>();
+  const litRe = /(['"`])([A-Za-z0-9_.:/-]{3,48})\1/g;
+  let m: RegExpExecArray | null;
+  while ((m = litRe.exec(cleaned)) !== null) {
+    const val = (m[2] ?? "").trim();
+    if (val.length < 3 || UNION_LITERAL_STOP_WORDS.has(val.toLowerCase())) continue;
+    if (!seen.has(val)) {
+      seen.add(val);
+      literals.push(val);
+    }
+  }
+  if (literals.length < 2 || literals.length > 8) return [];
+  return literals;
+}
+
+interface UnionFootprintFile {
+  path: string;
+  members: string[];
+  lines: number[];
+  isTest: boolean;
+  isDefinition: boolean;
+}
+
+interface UnionFootprintResult {
+  symbol: string;
+  members: string[];
+  coOccurringFiles: UnionFootprintFile[];
+  singleMemberFileCount: number;
+}
+
+async function scanUnionLiteralFootprint(params: {
+  projectRoot: string;
+  cwd: string;
+  targetCanon: string;
+  symbol: string;
+  members: string[];
+  signal?: AbortSignal;
+}): Promise<UnionFootprintResult | undefined> {
+  const { projectRoot, cwd, targetCanon, symbol, members, signal } = params;
+  if (members.length < 2 || signal?.aborted) return undefined;
+  const alt = members.map(escapeRe).join("|");
+  const pattern = `['"\`](?:${alt})['"\`]`;
+  let stdout = "";
+  try {
+    const res = await execFileP(
+      "rg",
+      [
+        "-n",
+        "--no-heading",
+        "--color=never",
+        "-S",
+        "-g", "!node_modules/**",
+        "-g", "!.git/**",
+        "-g", "!dist/**",
+        "-g", "!target/**",
+        "-g", "!.runtime/**",
+        "-g", "!.cache/**",
+        "-g", "!*.lock",
+        "-g", "!package-lock.json",
+        "-g", "!*.min.*",
+        pattern,
+        projectRoot,
+      ],
+      { maxBuffer: 4 * 1024 * 1024, timeout: 250, signal },
+    );
+    stdout = res.stdout ?? "";
+  } catch (err: any) {
+    if (err?.code === 1) stdout = "";
+    else if (typeof err?.stdout === "string") stdout = err.stdout;
+    else return undefined;
+  }
+  if (!stdout) {
+    return { symbol, members, coOccurringFiles: [], singleMemberFileCount: 0 };
+  }
+  const memberExtractRe = new RegExp(`['"\`](${alt})['"\`]`, "g");
+  const byCanon = new Map<string, { display: string; members: Set<string>; lines: Set<number> }>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const m = /^(.+?):(\d+):(.*)$/.exec(rawLine);
+    if (!m) continue;
+    const absFile = resolve(projectRoot, m[1]!);
+    const lineNum = Number(m[2]);
+    const lineText = m[3] ?? "";
+    if (!Number.isFinite(lineNum)) continue;
+    let canonFile = absFile;
+    try { canonFile = canonicalExistingPath(absFile); } catch {}
+    let entry = byCanon.get(canonFile);
+    if (!entry) {
+      const rel = relative(cwd, canonFile).replace(/\\/g, "/");
+      const display = rel && !rel.startsWith("..") ? rel : relative(projectRoot, canonFile).replace(/\\/g, "/");
+      entry = { display, members: new Set(), lines: new Set() };
+      byCanon.set(canonFile, entry);
+    }
+    memberExtractRe.lastIndex = 0;
+    let lm: RegExpExecArray | null;
+    while ((lm = memberExtractRe.exec(lineText)) !== null) {
+      if (lm[1]) {
+        entry.members.add(lm[1]);
+        if (entry.lines.size < 8) entry.lines.add(lineNum);
+      }
+    }
+  }
+  const coOccurringFiles: UnionFootprintFile[] = [];
+  let singleMemberFileCount = 0;
+  for (const [canonFile, entry] of byCanon) {
+    if (entry.members.size >= 2) {
+      coOccurringFiles.push({
+        path: entry.display,
+        members: members.filter(mem => entry.members.has(mem)),
+        lines: [...entry.lines].sort((a, b) => a - b),
+        isTest: isTestLikePath(entry.display),
+        isDefinition: canonFile === targetCanon,
+      });
+    } else if (entry.members.size === 1 && canonFile !== targetCanon) {
+      singleMemberFileCount++;
+    }
+  }
+  coOccurringFiles.sort((a, b) =>
+    Number(a.isDefinition) - Number(b.isDefinition)
+    || Number(a.isTest) - Number(b.isTest)
+    || b.members.length - a.members.length
+    || a.path.localeCompare(b.path),
+  );
+  return { symbol, members, coOccurringFiles, singleMemberFileCount };
+}
+
+interface TextMentionsOutsideAstResult {
+  count: number;
+  samples: Array<{ path: string; line: number; preview: string }>;
+}
+
+async function countTextMentionsOutsideAst(params: {
+  projectRoot: string;
+  cwd: string;
+  targetCanon?: string;
+  symbol: string;
+  callerItems: ReadonlyArray<{ path: string; line: number }>;
+  astSites: ReadonlyArray<{ path: string; line: number; endLine?: number }>;
+  signal?: AbortSignal;
+}): Promise<TextMentionsOutsideAstResult | undefined> {
+  const { projectRoot, cwd, targetCanon, symbol, callerItems, astSites, signal } = params;
+  if (!symbol || symbol.length < 3 || signal?.aborted) return undefined;
+  const knownLinesByCanon = new Map<string, Set<number>>();
+  const knownCallerFiles = new Set<string>();
+  const addKnown = (rawPath: string, line: number, endLine?: number) => {
+    if (!rawPath || !Number.isFinite(line)) return;
+    const abs = resolve(cwd, expandTilde(rawPath));
+    let canon = abs;
+    try { canon = canonicalExistingPath(abs); } catch {}
+    knownCallerFiles.add(canon);
+    let set = knownLinesByCanon.get(canon);
+    if (!set) {
+      set = new Set();
+      knownLinesByCanon.set(canon, set);
+    }
+    const last = typeof endLine === "number" && Number.isFinite(endLine) && endLine >= line ? endLine : line;
+    for (let ln = Math.max(1, line - 1); ln <= last + 1; ln++) {
+      set.add(ln);
+    }
+  };
+  for (const c of callerItems) addKnown(c.path, c.line);
+  for (const s of astSites) addKnown(s.path, s.line, s.endLine);
+
+  let stdout = "";
+  try {
+    const res = await execFileP(
+      "rg",
+      [
+        "-n",
+        "--no-heading",
+        "--color=never",
+        "-w",
+        "-F",
+        "-g", "!node_modules/**",
+        "-g", "!.git/**",
+        "-g", "!dist/**",
+        "-g", "!target/**",
+        "-g", "!.runtime/**",
+        "-g", "!.cache/**",
+        "-g", "!*.lock",
+        "-g", "!package-lock.json",
+        symbol,
+        projectRoot,
+      ],
+      { maxBuffer: 4 * 1024 * 1024, timeout: 150, signal },
+    );
+    stdout = res.stdout ?? "";
+  } catch (err: any) {
+    if (err?.code === 1) stdout = "";
+    else if (typeof err?.stdout === "string") stdout = err.stdout;
+    else return undefined;
+  }
+  if (!stdout) return { count: 0, samples: [] };
+
+  let count = 0;
+  const samples: Array<{ path: string; line: number; preview: string }> = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const m = /^(.+?):(\d+):(.*)$/.exec(rawLine);
+    if (!m) continue;
+    const absFile = resolve(projectRoot, m[1]!);
+    const lineNum = Number(m[2]);
+    const lineText = (m[3] ?? "").trim();
+    if (!Number.isFinite(lineNum)) continue;
+    let canonFile = absFile;
+    try { canonFile = canonicalExistingPath(absFile); } catch {}
+    if (targetCanon && canonFile === targetCanon) continue;
+    if (knownLinesByCanon.get(canonFile)?.has(lineNum)) continue;
+    if (knownCallerFiles.has(canonFile) && /^(?:import|export)\b/.test(lineText)) continue;
+    count++;
+    if (samples.length < 5) {
+      const rel = relative(cwd, canonFile).replace(/\\/g, "/");
+      const display = rel && !rel.startsWith("..") ? rel : relative(projectRoot, canonFile).replace(/\\/g, "/");
+      samples.push({ path: display, line: lineNum, preview: lineText.slice(0, 100) });
+    }
+  }
+  return { count, samples };
+}
+
 async function searchCodeDefsWithRg(params: {
   projectRoot: string;
   pattern: string;
@@ -790,6 +1049,8 @@ export const REFS_OUTPUT_SCHEMA = {
     candidates: { type: "array" },
     sites: { type: "array" },
     shapes: { type: "array" },
+    unionFootprint: { type: "object" },
+    textMentionsOutsideAst: { type: "object" },
     complete: { type: "boolean" },
     error: { type: "string" },
   },
@@ -1778,6 +2039,64 @@ export function registerRefsTool(
       }
       let negativeProof: NegativeProofResult | undefined;
       let sameFileCallers: Array<{ line: number; preview: string }> = [];
+      let textMentionsOutsideAst: TextMentionsOutsideAstResult | undefined;
+      let unionFootprint: UnionFootprintResult | undefined;
+      let resolvedTargetCanonForExtras: string | undefined;
+      if (!isVaultDocTarget && !targetIsDir && !bridgeTo && !useReach) {
+        const rawFilePart = parsedTarget.filePart;
+        for (const candidate of [rawFilePart, callersRes?.path ?? "", importsRes?.path ?? ""]) {
+          if (!candidate) continue;
+          try {
+            const abs = resolve(cwd, expandTilde(candidate));
+            if (existsSync(abs) && statSync(abs).isFile()) {
+              resolvedTargetCanonForExtras = canonicalExistingPath(abs);
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (hasSymbolTarget && parsedTarget.symbol && !isVaultDocTarget && !targetIsDir && !signal?.aborted) {
+        const extraRoot = resolvedTargetCanonForExtras
+          ? resolveEffectiveProjectRoot(cwd, resolvedTargetCanonForExtras)
+          : detectProjectRoot(cwd).root;
+        const extraTasks: Array<Promise<void>> = [];
+        if (callersRes?.ok && parsedTarget.symbol.length >= 3) {
+          const allCallerRefs = [...callersRes.items, ...(callersRes.overflowItems ?? [])];
+          extraTasks.push(
+            countTextMentionsOutsideAst({
+              projectRoot: extraRoot,
+              cwd,
+              targetCanon: resolvedTargetCanonForExtras,
+              symbol: parsedTarget.symbol,
+              callerItems: allCallerRefs,
+              astSites,
+              signal,
+            }).then(res => { textMentionsOutsideAst = res; }).catch(() => {}),
+          );
+        }
+        if (resolvedTargetCanonForExtras && /\.(?:[cm]?[jt]sx?)$/i.test(resolvedTargetCanonForExtras)) {
+          try {
+            const st = statSync(resolvedTargetCanonForExtras);
+            if (st.size <= 256 * 1024) {
+              const src = readFileSync(resolvedTargetCanonForExtras, "utf8");
+              const unionMembers = extractUnionOrEnumStringLiterals(src, parsedTarget.symbol);
+              if (unionMembers.length >= 2) {
+                extraTasks.push(
+                  scanUnionLiteralFootprint({
+                    projectRoot: extraRoot,
+                    cwd,
+                    targetCanon: resolvedTargetCanonForExtras,
+                    symbol: parsedTarget.symbol,
+                    members: unionMembers,
+                    signal,
+                  }).then(res => { unionFootprint = res; }).catch(() => {}),
+                );
+              }
+            }
+          } catch {}
+        }
+        if (extraTasks.length > 0) await Promise.all(extraTasks);
+      }
       if (callersRes && callersRes.ok && callersRes.items.length === 0 && !isVaultDocTarget && !targetIsDir) {
         const rawFilePart = target.split("::")[0]?.replace(/:[A-Za-z_$][A-Za-z0-9_$.]*$/, "").trim() ?? "";
         let targetCanon: string | undefined;
@@ -1903,6 +2222,17 @@ export function registerRefsTool(
           } else {
             sections.push(`Callers: none${scanMeta}`);
           }
+          if (textMentionsOutsideAst !== undefined) {
+            if (textMentionsOutsideAst.count === 0) {
+              sections.push("  Text/comment mentions outside AST: 0");
+            } else {
+              const sampleStr = textMentionsOutsideAst.samples.map(s => `${s.path}:${s.line}`).join(", ");
+              const moreStr = textMentionsOutsideAst.count > textMentionsOutsideAst.samples.length
+                ? `, +${textMentionsOutsideAst.count - textMentionsOutsideAst.samples.length} more`
+                : "";
+              sections.push(`  Text/comment mentions outside AST: ${textMentionsOutsideAst.count} (${sampleStr}${moreStr})`);
+            }
+          }
         } else {
           const prodItems = callersRes.items.filter(c => !isTestLikePath(c.path) && !isScriptOrBenchPath(c.path));
           const scriptItems = callersRes.items.filter(c => !isTestLikePath(c.path) && isScriptOrBenchPath(c.path));
@@ -1914,6 +2244,17 @@ export function registerRefsTool(
             : ` [TRUNCATED · showing ${orderedItems.length}/${callersRes.total}]`;
           const scriptTag = scriptItems.length > 0 ? `, ${scriptItems.length} script/bench` : "";
           sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod${scriptTag}, ${testItems.length} test${scanMeta}):${exhaustiveBadge}`);
+          if (textMentionsOutsideAst !== undefined) {
+            if (textMentionsOutsideAst.count === 0) {
+              sections.push("  Text/comment mentions outside AST: 0");
+            } else {
+              const sampleStr = textMentionsOutsideAst.samples.map(s => `${s.path}:${s.line}`).join(", ");
+              const moreStr = textMentionsOutsideAst.count > textMentionsOutsideAst.samples.length
+                ? `, +${textMentionsOutsideAst.count - textMentionsOutsideAst.samples.length} more`
+                : "";
+              sections.push(`  Text/comment mentions outside AST: ${textMentionsOutsideAst.count} (${sampleStr}${moreStr})`);
+            }
+          }
           // Zero-Nerf Rule: ONLY print crisp 3-5 line Shape Summary when >= 5 callers/sites exist
           // (1-4 caller results stay 100% compact with zero extra text bloat!).
           const totalShapeSites = astSites.length;
@@ -1975,6 +2316,23 @@ export function registerRefsTool(
               : "";
             sections.push(`  Overflow callers (${remainingCount}): ${compactTail}${extraAfterOverflow}`);
           }
+        }
+      }
+      if (unionFootprint && unionFootprint.members.length >= 2) {
+        const nonDefCo = unionFootprint.coOccurringFiles.filter(f => !f.isDefinition);
+        const memberPreview = unionFootprint.members.map(m => `'${m}'`).join(" | ");
+        sections.push(`Union Literal Footprint (${unionFootprint.symbol} = ${memberPreview} · ${nonDefCo.length} co-occurring file${nonDefCo.length === 1 ? "" : "s"}):`);
+        for (const f of nonDefCo.slice(0, 12)) {
+          const lineStr = f.lines.slice(0, 4).map(l => `L${l}`).join(", ");
+          const memStr = f.members.map(m => `'${m}'`).join(", ");
+          const testTag = f.isTest ? " [test]" : "";
+          sections.push(`  - ${f.path}${testTag} (${f.members.length}/${unionFootprint.members.length}: ${memStr}${lineStr ? ` · ${lineStr}` : ""})`);
+        }
+        if (nonDefCo.length > 12) {
+          sections.push(`  - (+${nonDefCo.length - 12} more co-occurring file(s))`);
+        }
+        if (unionFootprint.singleMemberFileCount > 0) {
+          sections.push(`  (+${unionFootprint.singleMemberFileCount} file(s) with 1 member only — omitted to preserve >=95% signal)`);
         }
       }
       // Wave E1: Neutral Factual Boundary & Side-Effect Inventory on default refs (NEVER emits "safe to delete")
@@ -2217,6 +2575,8 @@ export function registerRefsTool(
         ...(vaultRes ? { vault: vaultRes } : {}),
         ...(astSites.length > 0 ? { sites: astSites } : {}),
         ...(astShapes.length > 0 ? { shapes: astShapes } : {}),
+        ...(unionFootprint ? { unionFootprint } : {}),
+        ...(textMentionsOutsideAst ? { textMentionsOutsideAst } : {}),
         ...(expectation ? { expectation: { expr: expectation.expr, matched: expectation.matched, ...(expectation.unverified ? { unverified: true } : {}), summary: expectation.summary } } : {}),
         ...(negativeProof ? { negativeProof } : {}),
         complete: allComplete,

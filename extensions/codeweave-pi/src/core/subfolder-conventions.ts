@@ -106,7 +106,13 @@ const SUBFOLDER_CONV_HEADER_RE = /^\[Subfolder Conventions · ([^#\]]+)#[0-9A-Fa
  */
 export function deduplicateFolderInstructionsText(
   text: string,
-  opts?: { sessionId?: string; root?: string },
+  opts?: {
+    sessionId?: string;
+    root?: string;
+    toolName?: string;
+    input?: Record<string, unknown>;
+    structuredContent?: Record<string, unknown>;
+  },
 ): string {
   if (!text || (!text.includes("[Subfolder Conventions · ") && !text.includes("--- Folder instructions:"))) {
     return text;
@@ -115,15 +121,14 @@ export function deduplicateFolderInstructionsText(
     const clean = raw.trim().replace(/\s+\((?:not added|error reading)[^)]*\)$/i, "").replace(/\\/g, "/").replace(/^\.\//, "");
     return clean;
   };
-  // First pass: record any externally injected `--- Folder instructions: <rel> ---` into seenBySession
-  if (opts?.sessionId && opts?.root) {
-    let m: RegExpExecArray | null;
-    FOLDER_INSTRUCTIONS_HEADER_RE.lastIndex = 0;
-    while ((m = FOLDER_INSTRUCTIONS_HEADER_RE.exec(text)) !== null) {
-      const rel = normalizeDocPath(m[1] ?? "");
-      if (rel) markSubfolderConventionSeen(opts.sessionId, resolve(opts.root, rel));
+  const normalizeRelDir = (raw: string): string => {
+    const clean = normalizeDocPath(raw).replace(/\/+$/, "");
+    if (opts?.root && clean.startsWith("/")) {
+      const rel = relative(opts.root, clean).replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+      if (rel && !rel.startsWith("..")) return rel;
     }
-  }
+    return clean;
+  };
   // Split into sections anchored at either convention header to remove duplicate blocks for the same path
   const markerRe = /^(?:\[Subfolder Conventions · ([^#\]]+)#[0-9A-Fa-f]{8}\]|---\s*Folder instructions:\s*([^\n]+?)\s*---)$/gm;
   const markers: Array<{ index: number; path: string; kind: "subconv" | "folder" }> = [];
@@ -135,7 +140,74 @@ export function deduplicateFolderInstructionsText(
     if (!norm) continue;
     markers.push({ index: match.index, path: norm, kind: isSub ? "subconv" : "folder" });
   }
-  if (markers.length <= 1) return text;
+  if (markers.length === 0) return text;
+
+  // Broad-grep relevance gate: on `grep`, keep subfolder AGENTS.md / convention blocks ONLY when
+  // `paths` explicitly targeted that subfolder OR >=30% of returned matches live under that subfolder.
+  let grepMatchCountsByPath: Map<string, number> | undefined;
+  let grepTotalMatches = 0;
+  let grepExplicitDirs: string[] = [];
+  if (opts?.toolName === "grep") {
+    const rawPaths = opts.input?.paths;
+    const pathList = typeof rawPaths === "string"
+      ? [rawPaths]
+      : Array.isArray(rawPaths)
+        ? rawPaths.filter((p): p is string => typeof p === "string")
+        : [];
+    grepExplicitDirs = pathList.map(normalizeRelDir).filter(Boolean);
+
+    grepMatchCountsByPath = new Map<string, number>();
+    const sc = opts.structuredContent;
+    if (sc && Array.isArray(sc.matches) && sc.matches.length > 0) {
+      for (const row of sc.matches as Array<{ path?: unknown }>) {
+        const p = typeof row?.path === "string" ? normalizeRelDir(row.path) : "";
+        if (!p) continue;
+        grepMatchCountsByPath.set(p, (grepMatchCountsByPath.get(p) ?? 0) + 1);
+        grepTotalMatches++;
+      }
+    } else if (sc && Array.isArray(sc.groups) && sc.groups.length > 0) {
+      for (const g of sc.groups as Array<{ path?: unknown; matchCount?: unknown; matches?: unknown[] }>) {
+        const p = typeof g?.path === "string" ? normalizeRelDir(g.path) : "";
+        if (!p) continue;
+        const cnt = typeof g.matchCount === "number" && g.matchCount > 0
+          ? g.matchCount
+          : Array.isArray(g.matches) && g.matches.length > 0 ? g.matches.length : 1;
+        grepMatchCountsByPath.set(p, (grepMatchCountsByPath.get(p) ?? 0) + cnt);
+        grepTotalMatches += cnt;
+      }
+    } else {
+      const bodyBeforeMarkers = text.slice(0, markers[0]!.index);
+      const hdrRe = /^###\s+\[([^#\]]+)#[0-9A-Fa-f]{8}\](?:[^\n]*?·\s*(\d+)\s+match)?/gm;
+      let hm: RegExpExecArray | null;
+      while ((hm = hdrRe.exec(bodyBeforeMarkers)) !== null) {
+        const p = normalizeRelDir(hm[1] ?? "");
+        if (!p) continue;
+        const cnt = hm[2] ? Math.max(1, Number(hm[2])) : 1;
+        grepMatchCountsByPath.set(p, (grepMatchCountsByPath.get(p) ?? 0) + cnt);
+        grepTotalMatches += cnt;
+      }
+    }
+  }
+
+  const isAllowedForBroadGrep = (docRelPath: string): boolean => {
+    if (opts?.toolName !== "grep") return true;
+    const dir = dirname(docRelPath).replace(/\\/g, "/").replace(/^\.$/, "");
+    if (!dir) return true;
+    for (const exp of grepExplicitDirs) {
+      if (exp === dir || exp.startsWith(`${dir}/`) || dir.startsWith(`${exp}/`)) {
+        return true;
+      }
+    }
+    if (!grepMatchCountsByPath || grepTotalMatches === 0) return false;
+    let dirMatches = 0;
+    for (const [mPath, cnt] of grepMatchCountsByPath) {
+      if (mPath === dir || mPath.startsWith(`${dir}/`)) {
+        dirMatches += cnt;
+      }
+    }
+    return dirMatches / grepTotalMatches >= 0.3;
+  };
+
   const seenPaths = new Set<string>();
   const kept: string[] = [];
   if (markers[0]!.index > 0) {
@@ -150,7 +222,14 @@ export function deduplicateFolderInstructionsText(
       droppedAny = true;
       continue;
     }
+    if (!isAllowedForBroadGrep(cur.path)) {
+      droppedAny = true;
+      continue;
+    }
     seenPaths.add(cur.path);
+    if (cur.kind === "folder" && opts?.sessionId && opts?.root) {
+      markSubfolderConventionSeen(opts.sessionId, resolve(opts.root, cur.path));
+    }
     kept.push(chunk);
   }
   return droppedAny ? kept.filter(Boolean).join("\n\n") : text;

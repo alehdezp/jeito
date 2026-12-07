@@ -1966,7 +1966,13 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
       let changed = false;
       const nextContent = _event.content.map((block: any) => {
         if (block?.type === "text" && typeof block.text === "string" && (block.text.includes("[Subfolder Conventions · ") || block.text.includes("--- Folder instructions:"))) {
-          const cleaned = deduplicateFolderInstructionsText(block.text, { sessionId: sid, root });
+          const cleaned = deduplicateFolderInstructionsText(block.text, {
+            sessionId: sid,
+            root,
+            toolName,
+            input: _event?.input && typeof _event.input === "object" ? _event.input : undefined,
+            structuredContent: _event?.structuredContent && typeof _event.structuredContent === "object" ? _event.structuredContent : undefined,
+          });
           if (cleaned !== block.text) {
             changed = true;
             return { ...block, text: cleaned };

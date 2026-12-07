@@ -22,7 +22,7 @@ import { normalizeLspValidateArgs } from "../core/intent-normalizer.ts";
 const LSP_LEGACY_ROOT_SYM = Symbol.for("jeito.lsp.legacyRoot.v1");
 
 export const lspValidateParams = S.object({
-  paths: S.union([S.string(), S.array(S.string())], "Optional files or folders to check. When omitted or empty in a git repo, automatically discovers modified/untracked .ts/.tsx/.mts/.cts/.py files via git status --porcelain PLUS up to 12 direct 1-hop workspace .ts/.tsx importers. A folder checks every file inside it; '.' checks the whole project. A scalar is normalized to a one-item array; explicit external paths are accepted."),
+  paths: S.union([S.string(), S.array(S.string())], "Optional files or folders to check. When omitted or empty in a git repo, automatically discovers modified/untracked .ts/.tsx/.mts/.cts/.py/.rs files via git status --porcelain PLUS up to 12 direct 1-hop workspace .ts/.tsx importers. A folder checks every file inside it; '.' checks the whole project. A scalar is normalized to a one-item array; explicit external paths are accepted."),
   cwd: S.string("Optional working directory for resolving relative paths and selecting the language server root (defaults to session cwd)."),
   limit: S.number("Most files to check in one call (1-100, default 100). A folder bigger than this reports the overflow instead of silently checking only some."),
   includeWarnings: S.boolean("true to also report warnings; default reports errors only."),
@@ -53,7 +53,7 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
     renderShell: "self",
     renderCall: renderLspValidateCall,
     renderResult: renderLspValidateResult,
-    description: "Run LSP diagnostics on the files you name (or omit `paths` / pass `{}` to auto-validate modified/untracked .ts/.tsx/.mts/.cts/.py files via git status + direct 1-hop .ts/.tsx importers) and report what the language server finds — type errors, unresolved names, warnings — with each message and where it points. Pass `changedOnly: true` to separate new errors on git-changed lines from pre-existing errors outside your diff. Use it right after edits, before you build or run, to catch mistakes cheaply without compiling. It checks files and never modifies or runs them. Example: lsp_validate({}) or lsp_validate({paths:['src/tools/write.ts'], changedOnly: true}).",
+    description: "Run LSP/compiler diagnostics on the files you name (or omit `paths` / pass `{}` to auto-validate modified/untracked .ts/.tsx/.mts/.cts/.py/.rs files via git status + direct 1-hop .ts/.tsx importers; Rust `.rs` files in a Cargo workspace automatically run fast diff-scoped `cargo check`/`clippy --message-format=json` when `rust-analyzer` is absent or cold) and report type errors, unresolved names, and warnings with exact locations. Pass `changedOnly: true` to separate new errors on git-changed lines from pre-existing errors outside your diff. Example: lsp_validate({}) or lsp_validate({paths:['src/lib.rs'], changedOnly: true}).",
     promptGuidelines: ["Read the per-file verdict. Clean means the language server found nothing wrong in that file — and nothing more. Diagnostics means it found errors, and it lists each message and where it points. Unconfirmed, Unsupported, Skipped, or Unavailable all mean not verified: treat those files as unchecked, never as clean. A single-file check belongs inside edit (CHECK LSP); run lsp_validate after a batch of edits."],
     parameters: lspValidateParams,
     outputSchema: LSP_VALIDATE_OUTPUT_SCHEMA as any,
@@ -100,15 +100,15 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
         if (!paths.length) {
           if (activeLab) {
             const labSt = getLabStatus({ baseCwd: activeLab.baseCwd, sessionId: resolveLabSessionId(ctx), branch: activeLab.branch });
-            const labLspExts = /\.(?:ts|tsx|mts|cts|py)$/i;
+            const labLspExts = /\.(?:ts|tsx|mts|cts|py|rs)$/i;
             const labChanged = [...labSt.modifiedFiles, ...labSt.createdFiles]
               .filter(f => labLspExts.test(f))
               .map(f => resolve(activeLab!.labRoot, f));
             if (labChanged.length > 0) {
               paths = labChanged;
-              normalizations.push(`auto-discovered ${labChanged.length} @lab-modified .ts/.tsx/.py file(s)`);
+              normalizations.push(`auto-discovered ${labChanged.length} @lab-modified .ts/.tsx/.py/.rs file(s)`);
             } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
-              const emptyText = "LSP validation (@lab): 0 modified or created .ts/.tsx/.mts/.cts/.py files found in @lab.";
+              const emptyText = "LSP validation (@lab): 0 modified or created .ts/.tsx/.mts/.cts/.py/.rs files found in @lab.";
               return {
                 content: [{ type: "text" as const, text: emptyText }],
                 details: {
@@ -132,12 +132,12 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
               normalizations.push(
                 importers.length > 0
                   ? (omittedImporters > 0
-                      ? `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s) + ${importers.length}/${totalImporters} direct 1-hop importers checked; ${omittedImporters} omitted`
-                      : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s) + ${importers.length} direct 1-hop importer(s)`)
-                  : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py file(s)`,
+                      ? `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py/.rs file(s) + ${importers.length}/${totalImporters} direct 1-hop importers checked; ${omittedImporters} omitted`
+                      : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py/.rs file(s) + ${importers.length} direct 1-hop importer(s)`)
+                  : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py/.rs file(s)`,
               );
             } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
-              const emptyText = "LSP validation: 0 modified or untracked .ts/.tsx/.mts/.cts/.py files found via git status.";
+              const emptyText = "LSP validation: 0 modified or untracked .ts/.tsx/.mts/.cts/.py/.rs files found via git status.";
               return {
                 content: [{ type: "text" as const, text: emptyText }],
                 details: {
@@ -208,7 +208,12 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
       const structuredContent = structuredLspResult(
         displayResult.files,
         displayResult.envelope?.status,
-        changedOnly ? { changedOnly: true, preExistingErrors: displayResult.preExistingErrorCount ?? 0 } : undefined,
+        changedOnly || (displayResult.preExistingOutsideTouchedCount ?? 0) > 0
+          ? {
+              ...(changedOnly ? { changedOnly: true, preExistingErrors: displayResult.preExistingErrorCount ?? 0 } : {}),
+              ...(displayResult.preExistingOutsideTouchedCount ? { preExistingOutsideTouched: displayResult.preExistingOutsideTouchedCount } : {}),
+            }
+          : undefined,
       );
       return {
         ...reply,
@@ -450,7 +455,7 @@ function diagnosticLocation(range: unknown): string | undefined {
   return `${Number(start.line) + 1}:${Number(start.character) + 1}`;
 }
 
-const AUTO_LSP_EXT_RE = /\.(?:ts|tsx|mts|cts|py)$/i;
+const AUTO_LSP_EXT_RE = /\.(?:ts|tsx|mts|cts|py|rs)$/i;
 const AUTO_LSP_TS_IMPORTER_EXT_RE = /\.(?:ts|tsx|mts|cts)$/i;
 const MAX_AUTO_LSP_DIRECT_IMPORTERS = 12;
 const MAX_AUTO_LSP_DIRECT_TEST_IMPORTERS = 4;

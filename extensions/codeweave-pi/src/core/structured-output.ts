@@ -139,6 +139,7 @@ export const LSP_VALIDATE_OUTPUT_SCHEMA = {
     errors: { type: "number" },
     changedOnly: { type: "boolean" },
     preExistingErrors: { type: "number" },
+    preExistingOutsideTouched: { type: "number" },
     files: {
       type: "array",
       items: {
@@ -303,6 +304,7 @@ export const GREP_OUTPUT_SCHEMA = {
         required: ["path", "matches"],
         properties: {
           path: { type: "string" },
+          matchCount: { type: "number" },
           fileLines: { type: "number" },
           hash: { type: "string" },
           scope: {
@@ -519,6 +521,7 @@ export const EDIT_OUTPUT_SCHEMA = {
     shadowId: { type: "string" },
     scorecard: { type: "object" },
     parkedDraftId: { type: "string" },
+    lspClean: { type: "boolean" },
     residue: { type: "array" },
     affectedTests: { type: "object" },
     unreadDependents: { type: "array", items: { type: "string" } },
@@ -722,7 +725,7 @@ export function structuredDocsSearchError(reason: unknown, page = 1, totalPages 
 export function structuredLspResult(
   files: LspFileResult[],
   envelopeStatus?: string,
-  options?: { changedOnly?: boolean; preExistingErrors?: number },
+  options?: { changedOnly?: boolean; preExistingErrors?: number; preExistingOutsideTouched?: number },
 ) {
   let checked = 0;
   let errors = 0;
@@ -762,6 +765,9 @@ export function structuredLspResult(
     checked,
     errors,
     ...(options?.changedOnly ? { changedOnly: true, preExistingErrors: options.preExistingErrors ?? 0 } : {}),
+    ...(typeof options?.preExistingOutsideTouched === "number" && options.preExistingOutsideTouched > 0
+      ? { preExistingOutsideTouched: options.preExistingOutsideTouched }
+      : {}),
     files: projected,
     skipped,
   };
@@ -1072,12 +1078,18 @@ export function extractGrepGroups(nativeData: any, fileMeta?: Map<string, GrepFi
   if (!Array.isArray(nativeData?.groups)) return undefined;
   const out: Array<{
     path: string;
+    matchCount: number;
     fileLines?: number;
     hash?: string;
     scope?: Array<{ kind: string; name: string; startLine: number; endLine: number }>;
     readSelector?: string;
     matches: Array<{ line: number; text: string }>;
   }> = [];
+  const byPath = new Map<string, {
+    entry: (typeof out)[number];
+    seenLines: Set<number>;
+    explicitCount: number;
+  }>();
   for (const group of nativeData.groups) {
     const path = typeof group?.path === "string" ? group.path : "";
     if (!path) continue;
@@ -1088,6 +1100,8 @@ export function extractGrepGroups(nativeData: any, fileMeta?: Map<string, GrepFi
       const text = typeof row?.text === "string" ? row.text : "";
       if (Number.isFinite(line)) matches.push({ line, text });
     }
+    const rawExplicitCount = Number(group?.matchCount);
+    const explicitCount = Number.isFinite(rawExplicitCount) && rawExplicitCount >= 0 ? Math.trunc(rawExplicitCount) : 0;
     const rawOutline = Array.isArray(group?.outline) && group.outline.length
       ? group.outline
       : group?.owner ? [group.owner] : [];
@@ -1114,14 +1128,37 @@ export function extractGrepGroups(nativeData: any, fileMeta?: Map<string, GrepFi
       const end = Math.min(rawEnd, start + 119);
       readSelector = `${path}:${start}..${end}`;
     }
-    out.push({
-      path,
-      ...(typeof meta?.fileLines === "number" && Number.isFinite(meta.fileLines) ? { fileLines: meta.fileLines } : {}),
-      ...(typeof meta?.hash === "string" && meta.hash ? { hash: meta.hash } : {}),
-      ...(scope.length ? { scope } : {}),
-      ...(readSelector ? { readSelector } : {}),
-      matches,
-    });
+    const existing = byPath.get(path);
+    if (!existing) {
+      const seenLines = new Set<number>();
+      const dedupedMatches: Array<{ line: number; text: string }> = [];
+      for (const m of matches) {
+        if (seenLines.has(m.line)) continue;
+        seenLines.add(m.line);
+        dedupedMatches.push(m);
+      }
+      const entry: (typeof out)[number] = {
+        path,
+        matchCount: Math.max(dedupedMatches.length, explicitCount),
+        ...(typeof meta?.fileLines === "number" && Number.isFinite(meta.fileLines) ? { fileLines: meta.fileLines } : {}),
+        ...(typeof meta?.hash === "string" && meta.hash ? { hash: meta.hash } : {}),
+        ...(scope.length ? { scope } : {}),
+        ...(readSelector ? { readSelector } : {}),
+        matches: dedupedMatches,
+      };
+      out.push(entry);
+      byPath.set(path, { entry, seenLines, explicitCount });
+    } else {
+      for (const m of matches) {
+        if (existing.seenLines.has(m.line)) continue;
+        existing.seenLines.add(m.line);
+        existing.entry.matches.push(m);
+      }
+      existing.explicitCount += explicitCount;
+      existing.entry.matchCount = Math.max(existing.entry.matches.length, existing.explicitCount);
+      if (!existing.entry.readSelector && readSelector) existing.entry.readSelector = readSelector;
+      if (!existing.entry.scope && scope.length) existing.entry.scope = scope;
+    }
   }
   return out;
 }
@@ -1575,6 +1612,7 @@ export function structuredEditResult(result: MutationResult, verify?: EditVerify
     text: result.text,
     ...(verify ? { verify } : {}),
     ...(typeof result.details.parkedDraftId === "string" ? { parkedDraftId: result.details.parkedDraftId } : {}),
+    ...(result.details.lspClean === true ? { lspClean: true } : {}),
     ...(Array.isArray(result.details.residue) && result.details.residue.length > 0 ? { residue: result.details.residue } : {}),
     ...(result.details.status === "error"
       ? { error: shortReason(failed?.message ?? failed?.reason ?? result.text) }

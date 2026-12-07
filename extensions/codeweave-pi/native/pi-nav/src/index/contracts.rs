@@ -181,6 +181,235 @@ fn push_http_contract(
     push_contract(raw_refs, rel_path, nodes, is_server_handler, "http", &key, line, col);
 }
 
+fn is_http_method_expr_text(raw: &str) -> bool {
+    let t = raw.trim().trim_start_matches('&').trim();
+    if t.is_empty() || t.len() > 80 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "method" | "httpmethod" | "http_method" | "reqmethod" | "req_method"
+    ) {
+        return true;
+    }
+    low.ends_with(".method")
+        || low.ends_with("?.method")
+        || low.ends_with(".method()")
+        || low.ends_with(".command")
+        || low.ends_with(".method.touppercase()")
+        || low.ends_with(".method?.touppercase()")
+        || low.ends_with(".method.upper()")
+}
+
+fn is_http_path_expr_text(raw: &str) -> bool {
+    let t = raw.trim().trim_start_matches('&').trim();
+    if t.is_empty() || t.len() > 100 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "url" | "pathname" | "path" | "reqpath" | "req_path" | "requrl" | "req_url" | "route" | "rawpath"
+    ) {
+        return true;
+    }
+    low.ends_with(".url")
+        || low.ends_with("?.url")
+        || low.ends_with(".pathname")
+        || low.ends_with("?.pathname")
+        || low.ends_with(".path")
+        || low.ends_with("?.path")
+        || low.ends_with(".originalurl")
+        || low.ends_with(".rawurl")
+        || low.ends_with(".path()")
+        || low.ends_with(".url.path")
+        || low.ends_with(".uri().path()")
+        || low.contains(".url?.split(")
+        || low.contains(".url.split(")
+}
+
+fn extract_http_method_from_expr(raw: &str) -> Option<&'static str> {
+    let t = raw.trim().trim_start_matches('&').trim();
+    if t.is_empty() {
+        return None;
+    }
+    let unq = unquote(t);
+    if unq != t {
+        return normalize_http_method(&unq);
+    }
+    // Go: http.MethodPost / Rust: Method::POST / http::Method::POST
+    if let Some(after) = t.strip_prefix("http.Method") {
+        return normalize_http_method(after);
+    }
+    if let Some((_, tail)) = t.rsplit_once("::") {
+        if t.contains("Method::") {
+            return normalize_http_method(tail);
+        }
+    }
+    None
+}
+
+fn extract_http_route_from_expr(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.len() < 4 {
+        return None;
+    }
+    let unq = unquote(t);
+    if unq == t {
+        return None;
+    }
+    normalize_http_route(&unq)
+}
+
+fn collect_condition_http_parts(
+    node: tree_sitter::Node,
+    bytes: &[u8],
+    methods: &mut Vec<&'static str>,
+    routes: &mut Vec<(String, u32, u32)>,
+) {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.is_error() || cur.is_missing() {
+            continue;
+        }
+        match cur.kind() {
+            "binary_expression" | "comparison_operator" => {
+                let left = cur.child_by_field_name("left").or_else(|| cur.named_child(0));
+                let right = cur.child_by_field_name("right").or_else(|| cur.named_child(1));
+                let op = cur.child_by_field_name("operator").map(|n| text_of(n, bytes).trim()).unwrap_or("");
+                let is_eq = op.is_empty() || matches!(op, "===" | "==" | "!==" | "!=");
+                if matches!(op, "&&" | "||" | "and" | "or") {
+                    if let Some(l) = left {
+                        stack.push(l);
+                    }
+                    if let Some(r) = right {
+                        stack.push(r);
+                    }
+                    continue;
+                }
+                if is_eq && !matches!(op, "!==" | "!=") {
+                    if let (Some(l), Some(r)) = (left, right) {
+                        let lt = text_of(l, bytes).trim();
+                        let rt = text_of(r, bytes).trim();
+                        if is_http_method_expr_text(lt) {
+                            if let Some(m) = extract_http_method_from_expr(rt) {
+                                if !methods.contains(&m) {
+                                    methods.push(m);
+                                }
+                            }
+                        } else if is_http_method_expr_text(rt) {
+                            if let Some(m) = extract_http_method_from_expr(lt) {
+                                if !methods.contains(&m) {
+                                    methods.push(m);
+                                }
+                            }
+                        }
+                        if is_http_path_expr_text(lt) {
+                            if let Some(route) = extract_http_route_from_expr(rt) {
+                                routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                            }
+                        } else if is_http_path_expr_text(rt) {
+                            if let Some(route) = extract_http_route_from_expr(lt) {
+                                routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            "call_expression" | "call" => {
+                if let Some(func) = cur.child_by_field_name("function") {
+                    let ftxt = text_of(func, bytes).trim();
+                    let args_node = cur.child_by_field_name("arguments");
+                    // JS/TS/Py/Rust: `req.url.startsWith("/api/...")` / `req.path.startswith("/api/...")` / `path.starts_with("/api/...")`
+                    if let Some((recv, meth)) = ftxt.rsplit_once('.') {
+                        let recv_clean = recv.trim_end_matches('?').trim();
+                        if matches!(meth, "startsWith" | "startswith" | "starts_with")
+                            && is_http_path_expr_text(recv_clean)
+                        {
+                            if let Some(arg0) = args_node.and_then(|a| a.named_child(0)) {
+                                if let Some(route) = extract_http_route_from_expr(text_of(arg0, bytes)) {
+                                    routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    // Go: `strings.HasPrefix(r.URL.Path, "/api/...")`
+                    if ftxt == "strings.HasPrefix" {
+                        if let Some(args) = args_node {
+                            if let (Some(a0), Some(a1)) = (args.named_child(0), args.named_child(1)) {
+                                if is_http_path_expr_text(text_of(a0, bytes)) {
+                                    if let Some(route) = extract_http_route_from_expr(text_of(a1, bytes)) {
+                                        routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = cur.walk();
+        for ch in cur.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn find_enclosing_if_methods(node: tree_sitter::Node, bytes: &[u8]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let mut cur = node.parent();
+    let mut hops = 0usize;
+    while let Some(parent) = cur {
+        hops += 1;
+        if hops > 8 {
+            break;
+        }
+        if matches!(parent.kind(), "if_statement" | "if_expression" | "elif_clause") {
+            if let Some(cond) = parent.child_by_field_name("condition") {
+                let mut dummy_routes = Vec::new();
+                collect_condition_http_parts(cond, bytes, &mut out, &mut dummy_routes);
+            }
+        }
+        cur = parent.parent();
+    }
+    out
+}
+
+fn emit_condition_http_routes(
+    cond: tree_sitter::Node,
+    owner_stmt: tree_sitter::Node,
+    bytes: &[u8],
+    rel_path: &str,
+    nodes: &[NodeRecord],
+    raw_refs: &mut Vec<RawRefRecord>,
+    emitted: &mut HashSet<(String, String, u32)>,
+) {
+    let mut methods = Vec::new();
+    let mut routes = Vec::new();
+    collect_condition_http_parts(cond, bytes, &mut methods, &mut routes);
+    if routes.is_empty() {
+        return;
+    }
+    if methods.is_empty() {
+        methods = find_enclosing_if_methods(owner_stmt, bytes);
+    }
+    if methods.is_empty() {
+        methods.push("ANY");
+    }
+    for (route, line, col) in routes {
+        for &m in &methods {
+            if emitted.insert((m.to_string(), route.clone(), line)) {
+                push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
+            }
+        }
+    }
+}
+
 fn strip_sql_comments_preserve_lines(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -1143,6 +1372,7 @@ fn extract_ts_contracts(
 ) {
     let env = collect_ts_contract_env(root, bytes);
     let mut handled_call_ids: HashSet<usize> = HashSet::new();
+    let mut emitted_raw_http: HashSet<(String, String, u32)> = HashSet::new();
     // Next.js App Router: `app/api/.../route.ts` exporting GET/POST/PUT/PATCH/DELETE handlers
     let nextjs_route = extract_nextjs_app_router_route(rel_path);
     let mut stack = vec![root];
@@ -1579,6 +1809,54 @@ fn extract_ts_contracts(
                 }
             }
 
+            "if_statement" => {
+                if let Some(cond) = cur.child_by_field_name("condition") {
+                    emit_condition_http_routes(
+                        cond, cur, bytes, rel_path, nodes, raw_refs, &mut emitted_raw_http,
+                    );
+                }
+            }
+
+            "switch_statement" => {
+                if let (Some(val), Some(body)) = (cur.child_by_field_name("value"), cur.child_by_field_name("body")) {
+                    let val_txt = text_of(val, bytes).trim().trim_start_matches('(').trim_end_matches(')').trim();
+                    if is_http_path_expr_text(val_txt) {
+                        let mut methods = find_enclosing_if_methods(cur, bytes);
+                        if methods.is_empty() {
+                            methods.push("ANY");
+                        }
+                        let mut sc = body.walk();
+                        for ch in body.named_children(&mut sc) {
+                            if ch.kind() == "switch_case" {
+                                if let Some(case_val) = ch.child_by_field_name("value") {
+                                    if let Some(route) = extract_http_route_from_expr(text_of(case_val, bytes)) {
+                                        let line = case_val.start_position().row as u32 + 1;
+                                        let col = case_val.start_position().column as u32;
+                                        for &m in &methods {
+                                            if emitted_raw_http.insert((m.to_string(), route.clone(), line)) {
+                                                push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            "binary_expression" => {
+                // Standalone `req.method === "POST" && req.url === "/api/..."` outside an `if_statement` condition
+                let inside_if_cond = cur.parent().is_some_and(|p| {
+                    matches!(p.kind(), "parenthesized_expression" | "if_statement" | "binary_expression")
+                });
+                if !inside_if_cond {
+                    emit_condition_http_routes(
+                        cur, cur, bytes, rel_path, nodes, raw_refs, &mut emitted_raw_http,
+                    );
+                }
+            }
+
             _ => {}
         }
         let mut c = cur.walk();
@@ -1661,6 +1939,7 @@ fn extract_python_contracts(
 ) {
     let consts = collect_py_const_strings(root, bytes);
     let mut stack = vec![root];
+    let mut emitted_raw_http: HashSet<(String, String, u32)> = HashSet::new();
 
     while let Some(cur) = stack.pop() {
         if cur.is_error() || cur.is_missing() {
@@ -1871,6 +2150,13 @@ fn extract_python_contracts(
                     }
                 }
             }
+            "if_statement" | "elif_clause" => {
+                if let Some(cond) = cur.child_by_field_name("condition") {
+                    emit_condition_http_routes(
+                        cond, cur, bytes, rel_path, nodes, raw_refs, &mut emitted_raw_http,
+                    );
+                }
+            }
             _ => {}
         }
         let mut c = cur.walk();
@@ -1942,6 +2228,7 @@ fn extract_rust_contracts(
 ) {
     let consts = collect_rust_const_strings(root, bytes);
     let mut stack = vec![root];
+    let mut emitted_raw_http: HashSet<(String, String, u32)> = HashSet::new();
     while let Some(cur) = stack.pop() {
         if cur.is_error() || cur.is_missing() {
             continue;
@@ -2082,6 +2369,52 @@ fn extract_rust_contracts(
                     }
                 }
             }
+            "if_expression" => {
+                if let Some(cond) = cur.child_by_field_name("condition") {
+                    emit_condition_http_routes(
+                        cond, cur, bytes, rel_path, nodes, raw_refs, &mut emitted_raw_http,
+                    );
+                }
+            }
+            "match_arm" => {
+                // Hyper/Tower classic tuple match: `(&Method::POST, "/api/v2/quotas/check") => ...`
+                if let Some(pat) = cur.child_by_field_name("pattern") {
+                    let mut methods = Vec::new();
+                    let mut routes = Vec::new();
+                    let mut pstack = vec![pat];
+                    while let Some(pn) = pstack.pop() {
+                        let ptxt = text_of(pn, bytes).trim();
+                        if pn.kind() == "string_literal" {
+                            if let Some(route) = extract_http_route_from_expr(ptxt) {
+                                routes.push((route, pn.start_position().row as u32 + 1, pn.start_position().column as u32));
+                            }
+                            continue;
+                        }
+                        if let Some(m) = extract_http_method_from_expr(ptxt) {
+                            if !methods.contains(&m) {
+                                methods.push(m);
+                            }
+                            continue;
+                        }
+                        let mut pc = pn.walk();
+                        for ch in pn.named_children(&mut pc) {
+                            pstack.push(ch);
+                        }
+                    }
+                    if !routes.is_empty() {
+                        if methods.is_empty() {
+                            methods.push("ANY");
+                        }
+                        for (route, line, col) in routes {
+                            for &m in &methods {
+                                if emitted_raw_http.insert((m.to_string(), route.clone(), line)) {
+                                    push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         let mut c = cur.walk();
@@ -2103,6 +2436,7 @@ fn extract_go_contracts(
     raw_refs: &mut Vec<RawRefRecord>,
 ) {
     let mut stack = vec![root];
+    let mut emitted_raw_http: HashSet<(String, String, u32)> = HashSet::new();
     while let Some(cur) = stack.pop() {
         if cur.is_error() || cur.is_missing() {
             continue;
@@ -2191,6 +2525,42 @@ fn extract_go_contracts(
                             ) {
                                 if let Some(route) = first_str {
                                     push_http_contract(raw_refs, rel_path, nodes, true, meth, &route, line, col);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "if_statement" => {
+                if let Some(cond) = cur.child_by_field_name("condition") {
+                    emit_condition_http_routes(
+                        cond, cur, bytes, rel_path, nodes, raw_refs, &mut emitted_raw_http,
+                    );
+                }
+            }
+            "expression_switch_statement" => {
+                if let Some(val) = cur.child_by_field_name("value") {
+                    if is_http_path_expr_text(text_of(val, bytes)) {
+                        let mut methods = find_enclosing_if_methods(cur, bytes);
+                        if methods.is_empty() {
+                            methods.push("ANY");
+                        }
+                        let mut sc = cur.walk();
+                        for ch in cur.named_children(&mut sc) {
+                            if ch.kind() == "expression_case" {
+                                if let Some(val_list) = ch.child_by_field_name("value") {
+                                    let mut vc = val_list.walk();
+                                    for item in val_list.named_children(&mut vc) {
+                                        if let Some(route) = extract_http_route_from_expr(text_of(item, bytes)) {
+                                            let line = item.start_position().row as u32 + 1;
+                                            let col = item.start_position().column as u32;
+                                            for &m in &methods {
+                                                if emitted_raw_http.insert((m.to_string(), route.clone(), line)) {
+                                                    push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2450,33 +2820,68 @@ pub(crate) fn query_contracts(
             }
         } else {
             let target_id = format!("{CONTRACT_TARGET_FILE}::{contract_key}");
-            let mut stmt = db_conn
-                .prepare(
-                    "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod'), e.target_symbol
-                     FROM edges e
-                     LEFT JOIN files f ON f.path = e.source_file
-                     WHERE e.target_id = ?1
-                       AND e.target_file = '@contract'
-                     ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
-                              e.source_file ASC,
-                              e.line ASC",
-                )
-                .map_err(|e| format!("contracts lookup: {e}"))?;
-            let rows = stmt
-                .query_map(params![target_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)? as u32,
-                        r.get::<_, i64>(4)? as u32,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                })
-                .map_err(|e| format!("contracts lookup map: {e}"))?;
-            for row in rows.flatten() {
-                row_tuples.push(row);
+            if let Some(rest) = contract_key.strip_prefix("http:") {
+                if let Some((_m, route_part)) = rest.split_once(':') {
+                    let any_id = format!("{CONTRACT_TARGET_FILE}::http:ANY:{route_part}");
+                    let star_id = format!("{CONTRACT_TARGET_FILE}::http:*:{route_part}");
+                    let mut stmt = db_conn
+                        .prepare(
+                            "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod'), e.target_symbol
+                             FROM edges e
+                             LEFT JOIN files f ON f.path = e.source_file
+                             WHERE e.target_id IN (?1, ?2, ?3)
+                               AND e.target_file = '@contract'
+                             ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
+                                      e.source_file ASC,
+                                      e.line ASC",
+                        )
+                        .map_err(|e| format!("contracts http lookup: {e}"))?;
+                    let rows = stmt
+                        .query_map(params![target_id, any_id, star_id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)? as u32,
+                                r.get::<_, i64>(4)? as u32,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                            ))
+                        })
+                        .map_err(|e| format!("contracts http lookup map: {e}"))?;
+                    for row in rows.flatten() {
+                        row_tuples.push(row);
+                    }
+                }
+            } else {
+                let mut stmt = db_conn
+                    .prepare(
+                        "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod'), e.target_symbol
+                         FROM edges e
+                         LEFT JOIN files f ON f.path = e.source_file
+                         WHERE e.target_id = ?1
+                           AND e.target_file = '@contract'
+                         ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
+                                  e.source_file ASC,
+                                  e.line ASC",
+                    )
+                    .map_err(|e| format!("contracts lookup: {e}"))?;
+                let rows = stmt
+                    .query_map(params![target_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)? as u32,
+                            r.get::<_, i64>(4)? as u32,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    })
+                    .map_err(|e| format!("contracts lookup map: {e}"))?;
+                for row in rows.flatten() {
+                    row_tuples.push(row);
+                }
             }
         }
         for (sf, sid, kind, line, col, role, matched_sym) in row_tuples {
@@ -2824,6 +3229,82 @@ export function readBridge() {
             .unwrap();
             assert!(fed["totalReaders"].as_u64().unwrap_or(0) >= 2, "federated sibling reader: {fed}");
             assert!(fed["externalReposQueried"].as_u64().unwrap_or(0) >= 1, "externalReposQueried: {fed}");
+        });
+    }
+
+    #[test]
+    fn extracts_raw_node_http_and_polyglot_comparison_routes() {
+        with_isolated_state_home(|_| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            fs::write(root.join("package.json"), r#"{"name":"raw-http-repo"}"#).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+
+            fs::write(
+                root.join("src/server.ts"),
+                r#"
+export function handleReq(req: any, res: any) {
+  if (req.method === "POST" && req.url === "/api/v2/quotas/check") {
+    res.end("ok");
+    return;
+  }
+  const url = new URL(req.url, "http://localhost");
+  if (url.pathname.startsWith("/api/v2/tokens")) {
+    res.end("tokens");
+  }
+}
+"#,
+            )
+            .unwrap();
+
+            fs::write(
+                root.join("src/client.ts"),
+                r#"
+export async function checkQuota() {
+  return fetch("/api/v2/quotas/check", { method: "POST" });
+}
+"#,
+            )
+            .unwrap();
+
+            fs::write(
+                root.join("src/handler.go"),
+                r#"
+package main
+import "net/http"
+func serve(w http.ResponseWriter, r *http.Request) {
+    if r.Method == http.MethodPost && r.URL.Path == "/api/v2/quotas/check" {
+        w.WriteHeader(200)
+    }
+}
+"#,
+            )
+            .unwrap();
+
+            fs::write(
+                root.join("src/service.rs"),
+                r#"
+fn dispatch(method: &Method, path: &str) {
+    match (method, path) {
+        (&Method::POST, "/api/v2/quotas/check") => {}
+        _ => {}
+    }
+}
+"#,
+            )
+            .unwrap();
+
+            let resolver = ModuleResolver::new(&root);
+            let sync = graph_sync(&root, &resolver, None, true, None).unwrap();
+            assert!(sync.ok);
+
+            let post_q = query_graph(&root, &json!({ "op": "contracts", "target": "POST /api/v2/quotas/check" }), None).unwrap();
+            assert_eq!(post_q["canonicalContract"], "http:POST:/api/v2/quotas/check");
+            assert!(post_q["totalWriters"].as_u64().unwrap_or(0) >= 3, "TS + Go + Rust handlers: {post_q}");
+            assert_eq!(post_q["totalReaders"].as_u64().unwrap_or(0), 1, "TS fetch client: {post_q}");
+
+            let any_q = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/tokens" }), None).unwrap();
+            assert!(any_q["totalWriters"].as_u64().unwrap_or(0) >= 1, "method-agnostic startsWith handler matches GET query: {any_q}");
         });
     }
 }

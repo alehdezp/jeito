@@ -439,6 +439,8 @@ export class SignalRingBuffer {
   private bashCellCounter = 0;
   private lastCodemodeCellLines = 0;
   private lastCodemodeErrorLine = 0;
+  private lastCodemodeInterpreter = "";
+  private lastCodemodeFailed = false;
   private earlyLineFailureStreak = 0;
   private lastScriptTool: "codemode" | "bash" | "" = "";
   private lastScriptLines = 0;
@@ -522,6 +524,8 @@ export class SignalRingBuffer {
     this.bashCellCounter = 0;
     this.lastCodemodeCellLines = 0;
     this.lastCodemodeErrorLine = 0;
+    this.lastCodemodeInterpreter = "";
+    this.lastCodemodeFailed = false;
     this.earlyLineFailureStreak = 0;
     this.lastScriptTool = "";
     this.lastScriptLines = 0;
@@ -923,6 +927,9 @@ export class SignalRingBuffer {
           this.lastFailingTestCmd = "";
           this.runtimeObsInGuessLoop = 0;
         }
+        if (det?.lspClean === true || sc?.lspClean === true) {
+          this.lastVerifyOrGraphTurn = this.turn;
+        }
         this.lastMutationIsNonTest = anyNonTest;
         this.consecutiveEditTurns += 1;
       }
@@ -950,6 +957,18 @@ export class SignalRingBuffer {
         || det?.patched === true
         || det?.usedPatchDirective === true
         || CODEMODE_PATCH_RE.test(code);
+      const curInterpreter = (
+        typeof input.interpreter === "string" && input.interpreter.trim()
+          ? input.interpreter.trim().toLowerCase()
+          : typeof det?.interpreter === "string" && det.interpreter.trim()
+            ? det.interpreter.trim().toLowerCase()
+            : "v8"
+      );
+      const switchedInterpreterAfterFail =
+        this.lastCodemodeFailed
+        && Boolean(this.lastCodemodeInterpreter)
+        && curInterpreter !== this.lastCodemodeInterpreter;
+      const suppressReuse = usedPatchOrId || switchedInterpreterAfterFail;
       const codeLines = code ? code.split(/\r?\n/).length : 0;
       const cellMatch = /\b(cm-\d+)\b/.exec(text);
       if (!usedPatchOrId && codeLines > 0) {
@@ -998,12 +1017,12 @@ export class SignalRingBuffer {
       // Compute 3-gram Jaccard vs recent script history for >=15L codemode cells
       this.lastScriptTool = "codemode";
       this.lastScriptLines = codeLines;
-      this.lastScriptUsedPatchOrId = usedPatchOrId;
+      this.lastScriptUsedPatchOrId = suppressReuse;
       this.lastToolTargetPath = cellId;
       this.lastToolTargetHash = shortHash(code.slice(0, 512));
 
       if (codeLines >= 15) {
-        if (usedPatchOrId) {
+        if (suppressReuse) {
           this.lastScriptMaxJaccard = 0;
           this.lastScriptMatchedCell = "";
         } else {
@@ -1052,6 +1071,8 @@ export class SignalRingBuffer {
         this.earlyLineFailureStreak = 0;
         this.lastCodemodeErrorLine = 0;
       }
+      this.lastCodemodeInterpreter = curInterpreter;
+      this.lastCodemodeFailed = failed;
       this.consecutiveEditTurns = 0;
     }
 

@@ -247,6 +247,22 @@ export function registerGrepTool(
                 };
               }
               const parsedMatches = extractGrepMatches(page.text);
+              const bucketGroupsMap = new Map<string, { path: string; matchCount: number; matches: Array<{ line: number; text: string }> }>();
+              for (const m of parsedMatches) {
+                if (!m.path) continue;
+                let g = bucketGroupsMap.get(m.path);
+                if (!g) {
+                  g = { path: m.path, matchCount: 0, matches: [] };
+                  bucketGroupsMap.set(m.path, g);
+                }
+                g.matches.push({ line: m.line, text: m.text });
+                g.matchCount = g.matches.length;
+              }
+              for (const p of page.returnedPaths) {
+                if (p && !bucketGroupsMap.has(p)) {
+                  bucketGroupsMap.set(p, { path: p, matchCount: 0, matches: [] });
+                }
+              }
               const structured = structuredGrepMatches({
                 status: "success",
                 complete: page.complete,
@@ -254,7 +270,7 @@ export function registerGrepTool(
                 nativeData: {
                   query: page.query,
                   ...(page.nextCursor ? { cursor: page.nextCursor } : {}),
-                  groups: page.returnedPaths.map(p => ({ path: p })),
+                  groups: [...bucketGroupsMap.values()],
                   matches: parsedMatches,
                 },
                 nativeTotal: page.totalMatches,

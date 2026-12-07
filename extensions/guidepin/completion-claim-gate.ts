@@ -2066,6 +2066,23 @@ export function createCompletionClaimGate() {
           const verifyTier = rawVerifyTier === "L0_NONE" ? "L2_PROXY_OR_MOCK" : rawVerifyTier;
           maxEvidenceTier = maxTier(maxEvidenceTier, verifyTier);
         }
+        const editDet = asRecord(event.details);
+        const editSc = asRecord(event.structuredContent);
+        const editLspClean =
+          editDet?.lspClean === true
+          || editSc?.lspClean === true
+          || /\bLSP\b[^\n]*:\s*clean\s*\(0\s+errors?\)/i.test(text);
+        if (editLspClean) {
+          unresolvedLspErrors.delete("(lsp_validate)");
+          for (const editedFile of editedPaths) {
+            for (const [key, entry] of Array.from(unresolvedLspErrors.entries())) {
+              if (pathsMatch(entry.file, editedFile) || pathsMatch(key, editedFile)) {
+                unresolvedLspErrors.delete(key);
+              }
+            }
+          }
+          maxEvidenceTier = maxTier(maxEvidenceTier, "L1_STATIC");
+        }
         return { seq, retracted: retractedNow };
       }
 

@@ -294,6 +294,10 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
     let timedOut = false;
     let headOut = "";
     let tailOut = "";
+    let anchorOut = "";
+    let anchorCarry: string[] = [];
+    let anchorPostLinesLeft = 0;
+    let anchorCaptured = false;
     let overflowed = false;
     const { FORCE_COLOR: _fc, ...cleanEnv } = process.env;
     const env: NodeJS.ProcessEnv = /\bFORCE_COLOR\b/.test(command)
@@ -325,8 +329,28 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
       } catch {}
     };
     const VERIFY_TAIL_RETAIN = 4_096;
+    const VERIFY_ANCHOR_RETAIN = 3_072;
     const append = (chunk: Buffer | string) => {
       const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (!anchorCaptured || anchorPostLinesLeft > 0) {
+        const chunkLines = str.split("\n");
+        for (const ln of chunkLines) {
+          if (!anchorCaptured) {
+            anchorCarry.push(ln);
+            if (anchorCarry.length > 6) anchorCarry.shift();
+            if (VERIFY_FIRST_ERROR_RE.test(ln)) {
+              anchorCaptured = true;
+              anchorOut = anchorCarry.join("\n");
+              anchorPostLinesLeft = 8;
+            }
+          } else if (anchorPostLinesLeft > 0) {
+            if (anchorOut.length + ln.length + 1 <= VERIFY_ANCHOR_RETAIN) {
+              anchorOut += `\n${ln}`;
+            }
+            anchorPostLinesLeft--;
+          }
+        }
+      }
       if (!overflowed && headOut.length + str.length <= EDIT_VERIFY_MAX_BYTES) {
         headOut += str;
         return;
@@ -347,9 +371,16 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-      const rawOut = overflowed
-        ? `${headOut.slice(0, Math.max(0, EDIT_VERIFY_MAX_BYTES - VERIFY_TAIL_RETAIN))}\n...[verify middle omitted]...\n${tailOut}`
-        : headOut;
+      let rawOut: string;
+      if (overflowed) {
+        const headPart = headOut.slice(0, Math.max(0, EDIT_VERIFY_MAX_BYTES - VERIFY_TAIL_RETAIN));
+        const needAnchor = anchorOut && !headPart.includes(anchorOut.slice(0, 80)) && !tailOut.includes(anchorOut.slice(0, 80));
+        rawOut = needAnchor
+          ? `${headPart}\n...[verify middle omitted — first failure anchor]...\n${anchorOut}\n...[verify middle omitted]...\n${tailOut}`
+          : `${headPart}\n...[verify middle omitted]...\n${tailOut}`;
+      } else {
+        rawOut = headOut;
+      }
       resolvePromise({
         ok: !timedOut && exitCode === 0,
         exitCode,
@@ -372,29 +403,44 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
 
 const VERIFY_REPLY_HEAD = 2_000;
 const VERIFY_REPLY_TAIL = 2_048;
-const VERIFY_FAIL_TAIL = 1_536;
-const VERIFY_FAIL_ANCHOR_WINDOW = 2_512;
-const VERIFY_FIRST_ERROR_RE = /\bFAIL\b|✖|Error:|AssertionError|SyntaxError|error\[E/;
+const VERIFY_FAIL_HEAD = 700;
+const VERIFY_FAIL_TAIL = 1_400;
+const VERIFY_FAIL_ANCHOR_WINDOW = 2_000;
+const VERIFY_FIRST_ERROR_RE = /\bERROR\b|error\[E|panicked at|\bFAIL\b|✖|Error:|AssertionError|SyntaxError/;
+const VERIFY_WARN_FALLBACK_RE = /\bWARN\b/;
+const VERIFY_FRAME_SEARCH_HINT = '[search full verify log: frames.search("last:edit", "error|FAIL|panicked")]';
 
 export function boundVerifyOutput(output: string, ok: boolean): string {
   if (output.length <= VERIFY_REPLY_HEAD + VERIFY_REPLY_TAIL) return output;
   if (!ok) {
     const lines = output.split("\n");
-    const errLineIdx = lines.findIndex(line => VERIFY_FIRST_ERROR_RE.test(line));
+    let errLineIdx = lines.findIndex(line => VERIFY_FIRST_ERROR_RE.test(line));
+    if (errLineIdx < 0) {
+      errLineIdx = lines.findIndex(line => VERIFY_WARN_FALLBACK_RE.test(line));
+    }
     if (errLineIdx >= 0) {
       const startLine = Math.max(0, errLineIdx - 5);
+      const endLine = Math.min(lines.length - 1, errLineIdx + 5);
       let anchorOffset = 0;
       for (let i = 0; i < startLine; i++) anchorOffset += lines[i]!.length + 1;
+      let anchorMinEnd = anchorOffset;
+      for (let i = startLine; i <= endLine; i++) anchorMinEnd += lines[i]!.length + 1;
       const tailStart = Math.max(0, output.length - VERIFY_FAIL_TAIL);
-      const prefix = startLine > 0 ? `...[verify ${startLine} leading line(s) omitted]...\n` : "";
+      const headEnd = Math.min(VERIFY_FAIL_HEAD, anchorOffset);
+      const headSlice = headEnd > 0 && anchorOffset > VERIFY_FAIL_HEAD
+        ? `${output.slice(0, headEnd)}\n...[verify ${startLine} leading line(s) omitted — first failure anchor]...\n`
+        : startLine > 0
+          ? `...[verify ${startLine} leading line(s) omitted]...\n`
+          : "";
       if (anchorOffset < tailStart) {
-        const anchorEnd = anchorOffset + VERIFY_FAIL_ANCHOR_WINDOW;
+        const anchorEnd = Math.min(tailStart, Math.max(anchorMinEnd, anchorOffset + VERIFY_FAIL_ANCHOR_WINDOW));
         if (anchorEnd >= tailStart) {
-          return `${prefix}${output.slice(anchorOffset)}`;
+          return `${headSlice}${output.slice(anchorOffset)}\n${VERIFY_FRAME_SEARCH_HINT}`;
         }
-        return `${prefix}${output.slice(anchorOffset, anchorEnd)}\n...[verify middle omitted]...\n${output.slice(tailStart)}`;
+        return `${headSlice}${output.slice(anchorOffset, anchorEnd)}\n...[verify middle omitted]...\n${output.slice(tailStart)}\n${VERIFY_FRAME_SEARCH_HINT}`;
       }
     }
+    return `${output.slice(0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${output.slice(-VERIFY_REPLY_TAIL)}\n${VERIFY_FRAME_SEARCH_HINT}`;
   }
   return `${output.slice(0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${output.slice(-VERIFY_REPLY_TAIL)}`;
 }

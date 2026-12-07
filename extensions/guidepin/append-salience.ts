@@ -854,6 +854,182 @@ export function isTestFilePath(filePath: string): boolean {
   return TEST_FILE_BASENAME_RE.test(base);
 }
 
+/**
+ * Find 1-based line ranges of Rust inline test blocks (`#[cfg(test)]` modules/items
+ * and `#[test]` / `#[tokio::test]` / `#[async_std::test]` / `#[rstest]` functions).
+ */
+export function findRustInlineTestLineRanges(sourceText: string): Array<{ start: number; end: number }> {
+  const lines = sourceText.replace(/\r\n?/g, "\n").split("\n");
+  const ranges: Array<{ start: number; end: number }> = [];
+  const cfgTestRe = /^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
+  const testAttrRe = /^\s*#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test\b|rstest\b|cfg_attr\s*\([^)]*,\s*test\s*\))/;
+
+  const scanBraceSpan = (startIdx: number): number => {
+    let depth = 0;
+    let seenOpen = false;
+    for (let j = startIdx; j < lines.length; j++) {
+      const ln = lines[j]!;
+      // Strip simple line comments so `{` / `}` inside comments don't skew brace depth
+      const code = ln.replace(/\/\/.*$/, "");
+      for (let k = 0; k < code.length; k++) {
+        const ch = code[k];
+        if (ch === "{") {
+          depth++;
+          seenOpen = true;
+        } else if (ch === "}") {
+          depth--;
+          if (seenOpen && depth <= 0) return j;
+        }
+      }
+      if (!seenOpen && /;\s*$/.test(code) && j > startIdx) {
+        return j;
+      }
+    }
+    return lines.length - 1;
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (cfgTestRe.test(line) || testAttrRe.test(line)) {
+      const endIdx = scanBraceSpan(i);
+      ranges.push({ start: i + 1, end: endIdx + 1 });
+      i = endIdx + 1;
+      continue;
+    }
+    i++;
+  }
+  return ranges;
+}
+
+function extractEditLineNumbersForFile(filePath: string, event: ToolResultLike, sourceLines?: string[]): number[] {
+  const normTarget = filePath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  const out = new Set<number>();
+  const sameFile = (raw: unknown): boolean => {
+    if (typeof raw !== "string") return false;
+    const n = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    return n === normTarget || n.endsWith(`/${normTarget}`) || normTarget.endsWith(`/${n}`);
+  };
+
+  for (const container of [asRecord(event.details), asRecord(event.structuredContent)]) {
+    if (!container || !Array.isArray(container.files)) continue;
+    for (const f of container.files as Array<Record<string, unknown>>) {
+      if (!f || typeof f !== "object") continue;
+      if (!sameFile(f.path) && !sameFile(f.destination)) continue;
+      if (Array.isArray(f.changes)) {
+        for (const ch of f.changes as Array<{ coordinates?: Array<{ start?: number; end?: number }> }>) {
+          if (!Array.isArray(ch?.coordinates)) continue;
+          for (const c of ch.coordinates) {
+            if (typeof c?.start === "number" && Number.isFinite(c.start) && c.start >= 1) {
+              out.add(Math.trunc(c.start));
+              if (typeof c.end === "number" && Number.isFinite(c.end) && c.end >= c.start) {
+                out.add(Math.trunc(c.end));
+              }
+            }
+          }
+        }
+      }
+      const delta = asRecord(f.delta);
+      if (delta && Array.isArray(delta.writtenRows)) {
+        for (const row of delta.writtenRows as Array<{ start?: number; end?: number }>) {
+          if (typeof row?.start === "number" && Number.isFinite(row.start) && row.start >= 1) {
+            out.add(Math.trunc(row.start));
+            if (typeof row.end === "number" && Number.isFinite(row.end) && row.end >= row.start) {
+              out.add(Math.trunc(row.end));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const input = asRecord(event.input);
+  const patchInput = typeof input?.input === "string" ? input.input : "";
+  if (patchInput) {
+    const lines = patchInput.replace(/\r\n?/g, "\n").split("\n");
+    let inSection = false;
+    const matchAddedLines: string[] = [];
+    const matchContextLines: string[] = [];
+    let inMatchBlock = false;
+    for (const line of lines) {
+      const hdr = /^\[([^\n#\]]+)#[^\n\]]+\]/.exec(line);
+      if (hdr) {
+        inSection = sameFile(hdr[1]);
+        inMatchBlock = false;
+        continue;
+      }
+      if (!inSection) continue;
+      const lineOp = /^(?:REPLACE|DELETE|INSERT\s+(?:BEFORE|AFTER))(?:\s+BLOCK\s+AT)?\s+(\d+)(?:\.\.(\d+))?/i.exec(line.trim());
+      if (lineOp) {
+        inMatchBlock = false;
+        const a = Number(lineOp[1]);
+        const b = lineOp[2] ? Number(lineOp[2]) : a;
+        if (Number.isFinite(a) && a >= 1) out.add(a);
+        if (Number.isFinite(b) && b >= 1) out.add(b);
+        continue;
+      }
+      const symOp = /^(?:REPLACE|DELETE|INSERT\s+(?:BEFORE|AFTER))\s+SYMBOL\s+([A-Za-z_][A-Za-z0-9_]*)/i.exec(line.trim());
+      if (symOp && sourceLines) {
+        inMatchBlock = false;
+        const fnRe = new RegExp(`\\bfn\\s+${symOp[1]}\\b`);
+        const idx = sourceLines.findIndex(sl => fnRe.test(sl));
+        if (idx >= 0) out.add(idx + 1);
+        continue;
+      }
+      if (/^REPLACE\s+MATCH:/i.test(line.trim())) {
+        inMatchBlock = true;
+        continue;
+      }
+      if (inMatchBlock) {
+        if (line.startsWith("+")) matchAddedLines.push(line.slice(1));
+        else if (line.startsWith(" ")) matchContextLines.push(line.slice(1));
+      }
+    }
+    if (out.size === 0 && sourceLines && (matchAddedLines.length > 0 || matchContextLines.length > 0)) {
+      const needle = matchAddedLines.find(l => l.trim().length >= 8) ?? matchContextLines.find(l => l.trim().length >= 8);
+      if (needle) {
+        const trimmedNeedle = needle.trim();
+        for (let idx = 0; idx < sourceLines.length; idx++) {
+          if (sourceLines[idx]!.includes(trimmedNeedle)) {
+            out.add(idx + 1);
+          }
+        }
+      }
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Returns true when an edit to a `.rs` file falls strictly inside Rust inline `#[cfg(test)]`
+ * or `#[test]` blocks, so iterating on inline Rust unit tests never triggers production churn.
+ */
+export function isRustInlineTestOnlyEdit(filePath: string, event: ToolResultLike, cwd?: string): boolean {
+  if (!/\.rs$/i.test(filePath.trim())) return false;
+  const candidates: string[] = [];
+  const inputCwd = typeof asRecord(event.input)?.cwd === "string" ? String(asRecord(event.input)!.cwd) : undefined;
+  if (inputCwd) candidates.push(resolve(inputCwd, filePath));
+  if (cwd) candidates.push(resolve(cwd, filePath));
+  candidates.push(resolve(filePath));
+
+  let sourceText: string | undefined;
+  for (const abs of candidates) {
+    try {
+      if (existsSync(abs)) {
+        sourceText = readFileSync(abs, "utf8");
+        break;
+      }
+    } catch {}
+  }
+  if (!sourceText) return false;
+  const testRanges = findRustInlineTestLineRanges(sourceText);
+  if (testRanges.length === 0) return false;
+  const sourceLines = sourceText.replace(/\r\n?/g, "\n").split("\n");
+  const editedLines = extractEditLineNumbersForFile(filePath, event, sourceLines);
+  if (editedLines.length === 0) return false;
+  return editedLines.every((ln) => testRanges.some((r) => ln >= r.start && ln <= r.end));
+}
+
 export function resolveFaultLinesPath(cwd: string): string {
   const abs = resolve(cwd);
   const base = basename(abs).toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
@@ -1187,14 +1363,21 @@ export function createTwoStrikeTracker(options: TwoStrikeTrackerOptions = {}) {
       if (toolName === "edit" || toolName === "write") {
         const verify = extractVerifyResult(event);
         const verifyFailed = verify?.ok === false || (typeof verify?.exitCode === "number" && verify.exitCode !== 0);
-        const hasLspError = /\bLSP\b[^\n]*\berror\b/i.test(extractResultText(event.content));
+        const editDetails = asRecord(event.details);
+        const editSc = asRecord(event.structuredContent);
+        const editLspClean = editDetails?.lspClean === true || editSc?.lspClean === true;
+        const editResultText = extractResultText(event.content);
+        const hasLspError =
+          !editLspClean
+          && !/\bLSP\b[^\n]*:\s*clean\s*\(0\s+errors?\)/i.test(editResultText)
+          && /\bLSP\b[^\n]*(?:\b[1-9]\d*\s+(?:new\s+)?error|\bdiagnostics;\s*[1-9]\d*\s+diagnostic|\bthrew after landing|\berror\b)/i.test(editResultText);
         if (!verifyFailed && !hasLspError && verify?.ok !== true && isToolError(event)) {
           // Pre-write rejection (e.g. stale hash / invalid edit); did not mutate disk.
           return null;
         }
 
         const editedPaths = extractEditedPaths(event);
-        const prodPaths = editedPaths.filter((p) => !isTestFilePath(p));
+        const prodPaths = editedPaths.filter((p) => !isTestFilePath(p) && !isRustInlineTestOnlyEdit(p, event, activeCwd));
         const allTestOnly = editedPaths.length > 0 && prodPaths.length === 0;
         const allUntracked =
           !allTestOnly

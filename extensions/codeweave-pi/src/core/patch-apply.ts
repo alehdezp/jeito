@@ -995,6 +995,10 @@ export async function applyPatch(params: {
     ...(cancelled ? { cancelled: true } : {}),
     ...(parkedDraft ? { parkedDraftId: parkedDraft.id, parkedCount: parkedDraft.files.length } : {}),
     ...(resumedMeta && paths.length > 0 ? { resumedDraftId: resumedMeta.draftId } : {}),
+    ...(lspRequested.length > 0 && (() => {
+      const explicitLanded = lspRequested.filter(item => fileOutcomes.some(file => file.item === item && file.status === "landed"));
+      return explicitLanded.length > 0 && explicitLanded.every(item => item.confirmation?.lsp === "clean");
+    })() ? { lspClean: true } : {}),
   };
   return { text, details: fitMutationDetails(details) };
 }
@@ -1117,6 +1121,8 @@ async function recordLspOutcome(input: {
       validationRows.push(`LSP ${display}: ${resolvedPart}${prePart}.`);
     } else if (preExistingCount > 0) {
       validationRows.push(`LSP ${display}: diagnostics; 0 new${prePart}.`);
+    } else if (!warmAuto) {
+      validationRows.push(`LSP ${display}: clean (0 errors).`);
     }
     return;
   }
@@ -1130,7 +1136,11 @@ async function recordLspOutcome(input: {
     return;
   }
 
-  if (status !== "clean") validationRows.push(`LSP ${display}: ${status}${status === "diagnostics" ? `; ${after.length} diagnostic(s)` : ""}.`);
+  if (status === "clean") {
+    validationRows.push(`LSP ${display}: clean (0 errors).`);
+  } else {
+    validationRows.push(`LSP ${display}: ${status}${status === "diagnostics" ? `; ${after.length} diagnostic(s)` : ""}.`);
+  }
   if (status !== "clean" && file) {
     const formatted = status === "diagnostics" && after.length > 0 ? await formatWithQuickfix(after) : [];
     const detailLines = [file.note, ...formatted].filter(Boolean);
@@ -1497,7 +1507,7 @@ function reserveEditReceipt(
   try {
     reserveMutationResult(
       `${text}\n${MUTATION_WARNING}\n${items.map(item => `failed ${item.display}: final-state-unconfirmed; restored-after-failure; not-landed; unchanged-at-preparation`).join("\n")}`,
-      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true, parkedDraftId: "patch_draft_999", parkedCount: 99, resumedDraftId: "patch_draft_999", residue: [] } satisfies Required<MutationDetails>,
+      { schemaVersion: 1, status: "partial", files, changedPaths: items.flatMap(item => landedPaths(item)), refreshPaths: items.flatMap(item => landedPaths(item)), residuals: [], retry: { available: false, count: 0 }, cancelled: true, parkedDraftId: "patch_draft_999", parkedCount: 99, resumedDraftId: "patch_draft_999", lspClean: true, residue: [] } satisfies Required<MutationDetails>,
     );
   } catch {
     throw new Error("Edit rejected: receipt_cannot_fit; no files were written. Split the invocation by file or operation and retry.");
