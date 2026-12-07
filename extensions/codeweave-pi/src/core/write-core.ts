@@ -391,6 +391,7 @@ export async function executeWrite(params: { cwd: string; path: string; content:
       const structural = await resolveStructuralBlocks({ path: canonicalPath, text: normalized, timeoutMs: 2_000, signal: params.signal }).catch(() => undefined);
       writtenBlocks = structural?.blocks;
       snapshots.record(canonicalPath, normalized, lines.map((_, index) => index + 1), writtenBlocks);
+      snapshots.markSessionAuthored(canonicalPath, params.sessionId);
       file.confirmation.snapshot = "recorded"; file.hash = tag; file.digest = digest;
       file.seen = [{ tag, digest, intervals: lines.length ? [{ start: 1, end: lines.length }] : [] }];
       file.confirmation.presentation = "recorded";

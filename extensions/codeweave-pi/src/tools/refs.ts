@@ -1521,11 +1521,12 @@ async function resolveBareOrFuzzyRefsTarget(
 const LEGACY_REFS_ARGS = Symbol.for("jeito.refs.legacyArgs.v1");
 
 export const refsParams = S.object({
-  target: S.string("Target to inspect: 'path::Symbol' / 'path:Symbol' (symbol callers + causal neighborhood), 'dir/' (subsystem topology), 'Component.prop' or bare state name (AST value-trace + prop feeders), plain-English clue/error phrase (concept cluster + execution spine), or DB/file/storage/query-param target (e.g. 'index.db', 'cm-store.json', 'localStorage.auth', '?tab') for shared-state Writers/Readers/Timers."),
-  queries: S.array(S.string(), "Optional 2..5 symbols, files, or clues to fuse into one co-connected subgraph (Bridge/Intersection Junctions + deduplicated [path#HASH] islands). Omit 'target' when using 'queries'."),
+  target: S.string("Target to inspect across TS/JS, Go, Rust, and Python: 'path::Symbol' (e.g. 'src/a.ts::fn', 'pkg/engine.go::Run', 'src/graph.rs::GraphStore', 'app/svc.py::handle') for symbol callers + causal neighborhood, 'dir/' for subsystem topology, 'Component.prop' for AST value-trace, plain-English clue for concept cluster + spine, or DB/file/storage/query-param target (e.g. 'graph.sqlite', 'index.db', 'cm-store.json', '?tab') for shared-state Writers/Readers/Timers."),
+  queries: S.array(S.string(), "Optional 2..10 symbols, files, or clues to fuse into one co-connected subgraph (Bridge/Intersection Junctions + deduplicated [path#HASH] islands). Omit 'target' when using 'queries'."),
   include: S.array(S.string(), "Optional relationship categories: any subset of ['imports','callers','docs','coupled']. Defaults to ['imports','callers','docs']."),
   bridgeTo: S.string("Optional second endpoint (path, 'path:Symbol' / 'path::Symbol', or directory prefix) to find shortest causal paths."),
   runtimeOnly: S.boolean("When true, exclude TypeScript 'import type'/'export type' edges, type-only references, and test files."),
+  includeTests: S.boolean("When true, show test-file callers/writers inline without collapsing them; when false, exclude test files from callers."),
   cycles: S.boolean("When true, run Tarjan SCC cycle detection across files/subtrees and pinpoint barrel cut-points."),
   cwd: S.string("Optional working directory to resolve relative paths against (defaults to session cwd)."),
   view: {
@@ -1628,8 +1629,8 @@ export function registerRefsTool(
     renderShell: "self",
     renderCall: renderRefsCall as any,
     renderResult: renderRefsResult as any,
-    description: "Structural graph, shape clustering, cross-stack contracts, subsystem topology, subgraph fusion, execution spine & AST value-trace: (1) refs('a.ts::fn') -> symbol callers/imports/docs + AST shape clusters (Shape A/B/Residue) + causal neighborhood [caller#HASH]; (2) refs('POST /api/...' | 'sql:table' | 'Symbol.for(\"k\")' | '?param') -> cross-stack protocol/storage/env Writers/Readers/Timers; (3) refs('src/pkg/') -> dir/ subsystem topology; (4) refs({ queries: ['symA', 'symB'] }) -> subgraph fusion; (5) refs('Component.prop') -> AST def-use value-trace; (6) refs('plain-English clue') -> concept cluster + spine (plus view:'compare', bridgeTo, cycles).",
-    promptGuidelines: ["Use refs({ target: 'src/a.ts::Symbol' }) for symbol callers + edit-ready causal neighborhood [caller#HASH], refs({ target: 'src/pkg/' }) for dir/ subsystem topology, refs({ queries: ['a', 'b'] }) for multi-query subgraph fusion, refs({ target: 'Component.prop' }) for value-trace, refs({ target: 'plain-English clue' }) for concept cluster + execution spine, refs({ target: 'index.db' | '?param' }) for shared-state Writers/Readers/Timers, bridgeTo:'src/b.ts' for shortest causal chains, or view:'compare' for sibling peers."],
+    description: "Polyglot structural graph (TypeScript/JS, Go, Rust, Python), shape clustering, cross-stack contracts, subsystem topology, subgraph fusion, execution spine & AST value-trace: (1) refs('pkg/engine.go::Run' | 'src/graph.rs::GraphStore' | 'app/svc.py::handle' | 'src/a.ts::fn') -> symbol callers/imports/docs + AST shape clusters + causal neighborhood [caller#HASH]; (2) refs('graph.sqlite' | 'POST /api/...' | 'sql:table' | '?param') -> cross-stack DB/protocol/storage Writers/Readers/Timers; (3) refs('pkg/engine/') -> dir/ subsystem topology; (4) refs({ queries: ['symA', 'symB', ...] }) (up to 10) -> subgraph fusion; (5) refs('Component.prop') -> AST def-use value-trace; (6) refs('plain-English clue') -> concept cluster + spine (plus includeTests, view:'compare', bridgeTo, cycles).",
+    promptGuidelines: ["Polyglot across Go, Rust, Python, and TS/JS: use refs({ target: 'pkg/engine.go::Run' }) or refs({ target: 'src/graph.rs::GraphStore' }) for callers + [caller#HASH] neighborhood, refs({ target: 'pkg/' }) for dir/ subsystem topology, refs({ queries: ['a', 'b', ...] }) (up to 10) for multi-query subgraph fusion, refs({ target: 'graph.sqlite' | '?param' }) for shared-state Writers/Readers/Timers, pass includeTests:true to expand test callers inline, or bridgeTo:'...' for shortest causal chains."],
     parameters: refsParams,
     outputSchema: REFS_OUTPUT_SCHEMA as any,
     prepareArguments(args: unknown) {
@@ -1669,7 +1670,7 @@ export function registerRefsTool(
         ? rawParams.queries.filter((q: unknown): q is string => typeof q === "string").map((q: string) => q.trim()).filter(Boolean)
         : [];
       if (!initialTarget && rawQueries.length === 0) {
-        const error = "refs requires a non-empty target (file path, directory, symbol, or concept) or queries[] (2..5 targets).";
+        const error = "refs requires a non-empty target (file path, directory, symbol, or concept) or queries[] (2..10 targets).";
         return {
           content: [{ type: "text" as const, text: `INVALID CALL: refs — ${error}` }],
           isError: true,
@@ -1690,7 +1691,7 @@ export function registerRefsTool(
         const sessionId = resolveSeenSessionId(ctx);
         const branchEntries = ctx?.sessionManager?.getBranch?.();
         const fusion = await buildMultiQuerySubgraphFusion({
-          queries: rawQueries.slice(0, 5),
+          queries: rawQueries.slice(0, 10),
           cwd: cwdEarly,
           sessionId,
           branchEntries,
@@ -1886,7 +1887,7 @@ export function registerRefsTool(
             return {};
           },
         });
-        const targetLabel = rawQueries.slice(0, 5).join(" + ");
+        const targetLabel = rawQueries.slice(0, 10).join(" + ");
         const structuredContent = {
           ok: fusion.ok,
           status: fusion.ok ? ("success" as const) : ("warning" as const),
@@ -2183,7 +2184,8 @@ export function registerRefsTool(
 
       if (rawView === "state") {
         const includeExternalRepos = Boolean(mergedParams?.includeExternalRepos ?? rawParams?.includeExternalRepos);
-        const stateRes = await buildStateMap(target, { cwd, limit, signal, includeExternalRepos });
+        const includeTests = rawParams?.includeTests === true;
+        const stateRes = await buildStateMap(target, { cwd, limit, signal, includeExternalRepos, includeTests });
         const structuredContent = {
           ok: stateRes.ok,
           status: !stateRes.ok ? ("error" as const) : (stateRes.complete ? ("success" as const) : ("warning" as const)),
@@ -2886,9 +2888,10 @@ export function registerRefsTool(
             }
           }
         } else {
+          const includeTestsParam = typeof rawParams?.includeTests === "boolean" ? rawParams.includeTests : undefined;
           const prodItems = callersRes.items.filter(c => !isTestLikePath(c.path) && !isScriptOrBenchPath(c.path));
           const scriptItems = callersRes.items.filter(c => !isTestLikePath(c.path) && isScriptOrBenchPath(c.path));
-          const testItems = callersRes.items.filter(c => isTestLikePath(c.path));
+          const testItems = includeTestsParam === false ? [] : callersRes.items.filter(c => isTestLikePath(c.path));
           const orderedItems = [...prodItems, ...scriptItems, ...testItems];
           callersRes = { ...callersRes, items: orderedItems };
           const exhaustiveBadge = callersRes.complete && !callersRes.capped && orderedItems.length >= callersRes.total
@@ -2935,7 +2938,7 @@ export function registerRefsTool(
             (neighborhoodRes?.ok ? (neighborhoodRes.callers ?? []) : []).map(c => c.path),
           );
           const nonProdCount = scriptItems.length + testItems.length;
-          const collapseNonProd = rawView !== "flat" && prodItems.length > 0 && nonProdCount > 3;
+          const collapseNonProd = includeTestsParam !== true && rawView !== "flat" && prodItems.length > 0 && nonProdCount > 3;
           if (prodItems.length > 0) {
             const unshownProd = nbCallerPaths.size > 0
               ? prodItems.filter(c => !nbCallerPaths.has(c.path))

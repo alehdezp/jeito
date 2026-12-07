@@ -405,7 +405,7 @@ export async function applyPatch(params: {
   const sectionFailures: SectionApplyFailure[] = parsed.failures.map(failure => ({ path: failure.path, text: renderParsedSectionFailure(failure) }));
   for (const section of parsed.sections) {
     try {
-      prepared.push(await prepareSection(params.cwd, section, params.signal, params.recoverAuthority, params.syntaxResolver));
+      prepared.push(await prepareSection(params.cwd, section, params.signal, params.recoverAuthority, params.syntaxResolver, params.sessionId));
     } catch (error) {
       sectionFailures.push({ path: section.path, text: sectionFailureText(section.headerLine, error instanceof Error ? error.message : String(error)) });
     }
@@ -659,7 +659,7 @@ export async function applyPatch(params: {
         }
         try {
           await revalidatePrepared([entry.item], "after staging");
-          const committed = await commitStaged([entry], params.signal);
+          const committed = await commitStaged([entry], params.signal, params.sessionId);
           previews.push({ item: entry.item, text: committed });
           changedPaths.push(...landedPaths(entry.item));
           fileOutcomes.push({
@@ -2228,7 +2228,7 @@ async function pruneEmptyParentDirs(startDir: string, cwdRoot: string): Promise<
   }
 }
 
-async function commitStaged(staged: StagedSection[], signal?: AbortSignal): Promise<string> {
+async function commitStaged(staged: StagedSection[], signal?: AbortSignal, sessionId?: string): Promise<string> {
   if (staged.length !== 1) throw new Error(`internal_edit_contract: file-local commit expected one staged file, received ${staged.length}`);
   const entry = staged[0]!;
   try {
@@ -2281,6 +2281,7 @@ async function commitStaged(staged: StagedSection[], signal?: AbortSignal): Prom
       const structural = await resolveStructuralBlocks({ path: entry.item.canonicalPath, text: finalText, timeoutMs: 2_000, signal }).catch(() => undefined);
       const blocks = structural?.blocks ?? entry.item.afterBlocks;
       const snapshot = snapshots.record(entry.item.canonicalPath, finalText, allLines, blocks);
+      snapshots.markSessionAuthored(entry.item.canonicalPath, sessionId);
       entry.item.afterBlocks = blocks;
       entry.item.confirmation!.snapshot = "recorded";
       const result = renderEditResult(entry.item, snapshot.tag);
@@ -2303,6 +2304,7 @@ async function commitStaged(staged: StagedSection[], signal?: AbortSignal): Prom
     } else {
       snapshots.record(entry.item.destinationPath!, entry.item.beforeNormalized, movedLines, blocks);
     }
+    snapshots.markSessionAuthored(entry.item.destinationPath!, sessionId);
     entry.item.confirmation!.snapshot = "recorded";
     entry.item.confirmation!.presentation = "recorded";
     return `${formatHeader(entry.item.destinationDisplay!, entry.item.section.tag)}\nMoved file ${entry.item.display} to ${entry.item.destinationDisplay}.`;
@@ -2390,6 +2392,7 @@ async function prepareSection(
   signal?: AbortSignal,
   recoverAuthority?: RecoverEditAuthority,
   syntaxResolver?: SyntaxDiagnosticsResolver,
+  sessionId?: string,
 ): Promise<PreparedSection> {
   let absolutePath = resolvePath(cwd, section.path);
   ensureLabPathMaterialized(absolutePath);
@@ -2484,6 +2487,8 @@ async function prepareSection(
     seenLines: ReadonlySet<number> | undefined,
     totalLines: number,
     hunks: ConcreteHunk[],
+    fromMatchReplace?: readonly boolean[],
+    allowSessionAuthoredMatchReplace = false,
   ) => {
     if (seenLines === undefined || totalLines <= 0) return;
     let fullFileSeen = seenLines.size >= totalLines;
@@ -2497,7 +2502,11 @@ async function prepareSection(
     }
     if (fullFileSeen) return;
 
-    for (const h of hunks) {
+    for (let hunkIdx = 0; hunkIdx < hunks.length; hunkIdx++) {
+      const h = hunks[hunkIdx]!;
+      if (allowSessionAuthoredMatchReplace && fromMatchReplace?.[hunkIdx] === true) {
+        continue;
+      }
       if (h.kind === "replace" || h.kind === "delete") {
         const spanStart = Math.max(1, h.start);
         const spanEnd = Math.min(totalLines, h.end);
@@ -2551,7 +2560,8 @@ async function prepareSection(
       resolved.hunks,
     );
     const beforeLineList = splitLogicalLines(beforeNormalized).lines;
-    assertNoUnseenRangeMutation(existing?.seenLines, beforeLineList.length, resolved.hunks);
+    const isSessionAuthored = snapshots.isSessionAuthored(canonicalPath, sessionId);
+    assertNoUnseenRangeMutation(existing?.seenLines, beforeLineList.length, resolved.hunks, resolved.fromMatchReplace, isSessionAuthored);
     beforeBlocks = resolved.blocks;
     const repaired = await filterRepairsBySyntaxMonotonicity({
       path: canonicalPath,
@@ -2653,6 +2663,7 @@ async function recoverMissingSectionPath(cwd: string, section: PatchSection, aut
 interface ResolvedSectionHunks {
   hunks: ConcreteHunk[];
   skipRepair: boolean[];
+  fromMatchReplace: boolean[];
   warnings: string[];
   snappedNotes: Map<number, string>;
   blocks?: SnapshotBlock[];
@@ -2712,6 +2723,7 @@ async function resolveSectionHunks(
 ): Promise<ResolvedSectionHunks> {
   const resolved: ConcreteHunk[] = [];
   const skipRepair: boolean[] = [];
+  const fromMatchReplace: boolean[] = [];
   const warnings: string[] = [];
   const snappedNotes = new Map<number, string>();
   const sourceLines = splitLogicalLines(text).lines;
@@ -2794,10 +2806,24 @@ async function resolveSectionHunks(
         resolved.push(hunk);
       }
       skipRepair.push(false);
+      fromMatchReplace.push(false);
       continue;
     }
     if (hunk.kind === "match_replace") {
-      const matches = findExactLineMatches(sourceLines, hunk.oldLines);
+      let matches = findExactLineMatches(sourceLines, hunk.oldLines);
+      let effectiveOldLen = hunk.oldLines.length;
+      let effectiveBody = [...hunk.body];
+      if (matches.length === 0) {
+        const trimmedFallback = findUniqueTrimmedBoundaryLineMatch(sourceLines, hunk.oldLines, hunk.body);
+        if (trimmedFallback?.kind === "ambiguous") {
+          matches = trimmedFallback.matches;
+          effectiveOldLen = trimmedFallback.oldLen;
+        } else if (trimmedFallback?.kind === "unique") {
+          matches = [trimmedFallback.startIdx];
+          effectiveOldLen = trimmedFallback.oldLen;
+          effectiveBody = trimmedFallback.body;
+        }
+      }
       if (matches.length === 0) {
         const nearestHint = formatNearestMatchCandidate(sourceLines, hunk.oldLines);
         throw new Error(`Edit rejected: match_not_found; ${display} (edit input line ${hunk.line}): REPLACE MATCH block did not match any contiguous lines in #${tag}. Check indentation/content or read the target range.${nearestHint}`);
@@ -2805,23 +2831,24 @@ async function resolveSectionHunks(
       if (matches.length > 1) {
         const ranges = matches.map(start => {
           const first = start + 1;
-          const last = start + hunk.oldLines.length;
+          const last = start + effectiveOldLen;
           return first === last ? `${first}` : `${first}..${last}`;
         });
         const firstStart = matches[0]! + 1;
-        const firstEnd = firstStart + hunk.oldLines.length - 1;
+        const firstEnd = firstStart + effectiveOldLen - 1;
         const firstRange = firstStart === firstEnd ? `${firstStart}` : `${firstStart}..${firstEnd}`;
-        const siteContext = formatAmbiguousMatchContexts(sourceLines, matches, hunk.oldLines.length);
+        const siteContext = formatAmbiguousMatchContexts(sourceLines, matches, effectiveOldLen);
         throw new Error(`Edit rejected: match_ambiguous; ${display} (edit input line ${hunk.line}): matched at lines ${ranges.join(" and ")} — add 1–2 surrounding context lines or use REPLACE ${firstRange}:.${siteContext}`);
       }
       const start = matches[0]! + 1;
-      const end = start + hunk.oldLines.length - 1;
+      const end = start + effectiveOldLen - 1;
       resolved.push(
-        hunk.body.length === 0
+        effectiveBody.length === 0
           ? { kind: "delete", start, end, line: hunk.line }
-          : { kind: "replace", start, end, body: [...hunk.body], line: hunk.line },
+          : { kind: "replace", start, end, body: effectiveBody, line: hunk.line },
       );
       skipRepair.push(true);
+      fromMatchReplace.push(true);
       continue;
     }
 
@@ -2868,6 +2895,7 @@ async function resolveSectionHunks(
         });
       }
       skipRepair.push(false);
+      fromMatchReplace.push(false);
       const operation = hunk.kind === "symbol_replace"
         ? "REPLACE SYMBOL"
         : hunk.kind === "body_replace"
@@ -2908,6 +2936,7 @@ async function resolveSectionHunks(
     else if (hunk.kind === "block_insert_before") resolved.push({ kind: "insert", position: "before", lineNumber: block.start, body: [...hunk.body], line: hunk.line });
     else resolved.push({ kind: "insert", position: "after", lineNumber: block.end, body: [...hunk.body], line: hunk.line });
     skipRepair.push(false);
+    fromMatchReplace.push(false);
     const operation = hunk.kind === "block_replace"
       ? "REPLACE BLOCK AT"
       : hunk.kind === "block_delete"
@@ -2917,7 +2946,48 @@ async function resolveSectionHunks(
           : "INSERT AFTER BLOCK AT";
     warnings.push(`Resolved ${operation} ${hunk.anchor} to original lines ${block.start}..${block.end} (${block.label}).`);
   }
-  return { hunks: resolved, skipRepair, warnings, snappedNotes, blocks };
+  return { hunks: resolved, skipRepair, fromMatchReplace, warnings, snappedNotes, blocks };
+}
+
+function findUniqueTrimmedBoundaryLineMatch(
+  source: readonly string[],
+  oldLines: readonly string[],
+  body: readonly string[],
+):
+  | { kind: "unique"; startIdx: number; oldLen: number; body: string[] }
+  | { kind: "ambiguous"; matches: number[]; oldLen: number }
+  | undefined {
+  if (oldLines.length < 2) return undefined;
+  const hasLeadingBlank = oldLines[0]!.trim() === "";
+  const hasTrailingBlank = oldLines[oldLines.length - 1]!.trim() === "";
+  if (!hasLeadingBlank && !hasTrailingBlank) return undefined;
+
+  const variants: Array<{ trimLead: boolean; trimTrail: boolean }> = [];
+  if (hasLeadingBlank) variants.push({ trimLead: true, trimTrail: false });
+  if (hasTrailingBlank) variants.push({ trimLead: false, trimTrail: true });
+  if (hasLeadingBlank && hasTrailingBlank) variants.push({ trimLead: true, trimTrail: true });
+
+  for (const v of variants) {
+    const startSlice = v.trimLead ? 1 : 0;
+    const endSlice = v.trimTrail ? oldLines.length - 1 : oldLines.length;
+    if (endSlice <= startSlice) continue;
+    const trimmedOld = oldLines.slice(startSlice, endSlice);
+    if (!trimmedOld.some(l => l.trim().length > 0)) continue;
+    const hits = findExactLineMatches(source, trimmedOld);
+    if (hits.length === 0) continue;
+    if (hits.length > 1) {
+      return { kind: "ambiguous", matches: hits, oldLen: trimmedOld.length };
+    }
+    let nextBody = [...body];
+    if (v.trimLead && nextBody.length > 0 && nextBody[0]!.trim() === "") {
+      nextBody = nextBody.slice(1);
+    }
+    if (v.trimTrail && nextBody.length > 0 && nextBody[nextBody.length - 1]!.trim() === "") {
+      nextBody = nextBody.slice(0, -1);
+    }
+    return { kind: "unique", startIdx: hits[0]!, oldLen: trimmedOld.length, body: nextBody };
+  }
+  return undefined;
 }
 
 function findExactLineMatches(source: readonly string[], needle: readonly string[]): number[] {

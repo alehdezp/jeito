@@ -265,6 +265,26 @@ export async function validateLspPaths(input: {
     }
   }, input.signal);
 
+  // Package-scoped `go vet` fallback for `.go` files when `gopls` is absent/unavailable.
+  if (!input.dependencies && !input.signal?.aborted) {
+    const unavailableGoFiles = keptRequested
+      .map(item => item.path)
+      .filter(p => extname(p).toLowerCase() === ".go" && byPath.get(p)?.status === "unavailable");
+    if (unavailableGoFiles.length > 0) {
+      const goRes = await runGoVetFallbackForFiles({
+        files: unavailableGoFiles,
+        timeoutMs: Math.min(20_000, deadlineMs),
+        signal: input.signal,
+      });
+      if (goRes.usedGoVet) {
+        cargoToolLabels.add("go vet");
+        for (const [fp, res] of goRes.results) {
+          byPath.set(fp, res);
+        }
+      }
+    }
+  }
+
   const files = keptRequested.map(item => byPath.get(item.path) ?? { path: item.path, status: "unconfirmed" as const, diagnostics: [], note: "Validation did not complete." });
   let changedOnlyNote: string | undefined;
   let preExistingErrorCount = 0;
@@ -1094,6 +1114,122 @@ async function validateLooseRustFileWithRustc(
     toolLabel: "rustc",
     result: { path: filePath, status: "clean", diagnostics: [], note: "checked via standalone rustc (untracked_by_cargo)" },
   };
+}
+
+function findGoModuleRootForFile(filePath: string): string {
+  const canon = safeRealpathSync(filePath);
+  let cur = dirname(canon);
+  for (let depth = 0; depth < 24; depth++) {
+    if (existsSync(join(cur, "go.mod")) || existsSync(join(cur, "go.work"))) {
+      return cur;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirname(canon);
+}
+
+async function runGoVetFallbackForFiles(input: {
+  files: string[];
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ usedGoVet: boolean; results: Map<string, LspFileResult> }> {
+  const results = new Map<string, LspFileResult>();
+  const byModRoot = new Map<string, { files: string[]; pkgDirs: Set<string> }>();
+  for (const fp of input.files) {
+    const modRoot = findGoModuleRootForFile(fp);
+    let bucket = byModRoot.get(modRoot);
+    if (!bucket) {
+      bucket = { files: [], pkgDirs: new Set() };
+      byModRoot.set(modRoot, bucket);
+    }
+    bucket.files.push(fp);
+    bucket.pkgDirs.add(dirname(safeRealpathSync(fp)));
+  }
+
+  let usedGoVet = false;
+  for (const [modRoot, bucket] of byModRoot.entries()) {
+    if (input.signal?.aborted) {
+      for (const fp of bucket.files) results.set(fp, cancelled(fp));
+      continue;
+    }
+    const pkgArgs = [...bucket.pkgDirs].map(dir => {
+      const rel = relative(modRoot, dir).replace(/\\/g, "/");
+      return !rel || rel === "." ? "." : rel.startsWith(".") ? rel : `./${rel}`;
+    });
+    const run = await spawnProcessCapture("go", modRoot, ["vet", ...pkgArgs], input.timeoutMs, input.signal);
+    if (run.spawnError) {
+      for (const fp of bucket.files) {
+        results.set(fp, {
+          path: fp,
+          status: "unavailable",
+          diagnostics: [],
+          note: `gopls unavailable and go vet could not run (${run.spawnError}).`,
+        });
+      }
+      continue;
+    }
+    usedGoVet = true;
+    if (run.timedOut) {
+      for (const fp of bucket.files) {
+        results.set(fp, { path: fp, status: "unconfirmed", diagnostics: [], note: "go vet timed out before confirmation." });
+      }
+      continue;
+    }
+    const combinedOut = `${run.stderr}\n${run.stdout}`;
+    const diagsByCanon = new Map<string, LspFileResult["diagnostics"]>();
+    const unmappedLines: string[] = [];
+    for (const rawLine of combinedOut.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("# ")) continue;
+      const normalizedLine = line.replace(/^vet:\s+/, "");
+      const m = /^([^:\s][^:]*\.go):(\d+)(?::(\d+))?:\s*(.+)$/.exec(normalizedLine);
+      if (m) {
+        const rawFile = m[1]!;
+        const lineNum = Math.max(0, Number.parseInt(m[2]!, 10) - 1);
+        const colNum = m[3] ? Math.max(0, Number.parseInt(m[3]!, 10) - 1) : 0;
+        const message = m[4]!.trim();
+        const absFile = isAbsolute(rawFile) ? rawFile : resolve(modRoot, rawFile);
+        const canonFile = safeRealpathSync(absFile);
+        let list = diagsByCanon.get(canonFile);
+        if (!list) { list = []; diagsByCanon.set(canonFile, list); }
+        list.push({
+          severity: 1,
+          message,
+          source: "go vet",
+          range: {
+            start: { line: lineNum, character: colNum },
+            end: { line: lineNum, character: colNum + 1 },
+          },
+        });
+      } else {
+        unmappedLines.push(line);
+      }
+    }
+    const anyMappedDiag = diagsByCanon.size > 0;
+    for (const fp of bucket.files) {
+      const canon = safeRealpathSync(fp);
+      const diags = diagsByCanon.get(canon) ?? [];
+      if (diags.length > 0) {
+        results.set(fp, { path: fp, status: "diagnostics", diagnostics: diags });
+      } else if (run.exitCode !== 0 && !anyMappedDiag && unmappedLines.length > 0) {
+        results.set(fp, {
+          path: fp,
+          status: "diagnostics",
+          diagnostics: [{
+            severity: 1,
+            message: unmappedLines.slice(0, 3).join(" | ").slice(0, 280),
+            source: "go vet",
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          }],
+        });
+      } else {
+        results.set(fp, { path: fp, status: "clean", diagnostics: [], note: "checked via go vet (gopls fallback)" });
+      }
+    }
+  }
+  return { usedGoVet, results };
 }
 
 async function runCargoBucketDiagnosticsWithFallback(input: {

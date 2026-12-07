@@ -648,9 +648,36 @@ function suggestExtractedTargetPath(displayPath: string, clusterB: string[]): st
   const sep = ext === ".py" ? "_" : "-";
   const suffix = topWord && topWord[1] >= Math.max(2, Math.ceil(clusterB.length / 2)) && topWord[0] !== stem.toLowerCase()
     ? topWord[0]
-    : "helpers";
-  const filename = `${stem}${sep}${suffix}${ext}`;
+    : (["main", "cli", "index", "app"].includes(stem.toLowerCase()) ? "core" : "helpers");
+  const filename = ["main", "cli", "index"].includes(stem.toLowerCase()) && suffix !== "helpers"
+    ? `${suffix}${ext}`
+    : `${stem}${sep}${suffix}${ext}`;
   return dir === "." ? filename : join(dir, filename).replace(/\\/g, "/");
+}
+
+const ENTRYPOINT_FN_NAMES = new Set([
+  "main",
+  "run_cli",
+  "runcli",
+  "cli_main",
+  "climain",
+  "app_main",
+  "appmain",
+  "entrypoint",
+  "entry_point",
+  "start_cli",
+  "startcli",
+  "execute_cli",
+  "executecli",
+  "parse_and_run",
+]);
+
+function isEntrypointFunctionName(name: string, displayPath: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (ENTRYPOINT_FN_NAMES.has(lower)) return true;
+  const stem = basename(displayPath, extname(displayPath)).toLowerCase();
+  if ((stem === "main" || stem === "cli") && (lower === "run" || lower === "cli")) return true;
+  return false;
 }
 
 /** Detect natural module split-seams on `>=350L` files (`>=2` low-coupling clusters with `<=2` cross-edges). */
@@ -827,8 +854,19 @@ function detectNaturalSplitSeam(
   if (bestA.length < bestB.length) {
     [bestA, bestB] = [bestB, bestA];
   }
-  const namesA = bestA.sort((a, b) => a - b).map(i => uniqueTop[i]!.name);
-  const namesB = bestB.sort((a, b) => a - b).map(i => uniqueTop[i]!.name);
+  let namesA = bestA.sort((a, b) => a - b).map(i => uniqueTop[i]!.name);
+  let namesB = bestB.sort((a, b) => a - b).map(i => uniqueTop[i]!.name);
+  const aHasEntry = namesA.some(n => isEntrypointFunctionName(n, displayPath));
+  const bHasEntry = namesB.some(n => isEntrypointFunctionName(n, displayPath));
+  // Never suggest extracting `main`, `run_cli`, or entrypoint functions into `*-helpers.*`!
+  if (bHasEntry && !aHasEntry) {
+    [namesA, namesB] = [namesB, namesA];
+  } else if (bHasEntry) {
+    const keptEntrypoints = namesB.filter(n => isEntrypointFunctionName(n, displayPath));
+    namesB = namesB.filter(n => !isEntrypointFunctionName(n, displayPath));
+    namesA = [...namesA, ...keptEntrypoints];
+  }
+  if (namesB.length < 2) return undefined;
   const suggestedTarget = suggestExtractedTargetPath(displayPath, namesB);
   const extractList = namesB.slice(0, 8).join(",");
   const extractCommand = `refactor.extract({ from: ${JSON.stringify(`${displayPath}::[${extractList}]`)}, to: ${JSON.stringify(suggestedTarget)} })`;
