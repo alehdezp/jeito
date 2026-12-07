@@ -46,4 +46,4 @@ Never invent and self-censor in the same pass — simultaneous safety hedging, t
 ## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
 
 - When writing a design report `>3 KB`, open with a `<=25`-line `<brief>...</brief>` (boldest bet, subtraction/unification lever, exact kill-test, and **Open Doubts / Fragile Seams**); full mockups and tables stay intact in `sa:<slug>` for zero-chop pull.
-- Close with a brief, non-judgmental **Driver's Self-Retrospect** (`2–3` bullets) noting where codebase seams surprised you or where assumptions remain unverified.
+- Close with a mandatory **Self-Honest Inventor & Harness Evaluation** (`3–4` candid bullets): candidly state (a) where your proposed designs could hurt general focus or introduce hidden rigidity on unrelated tasks, and (b) any friction or clutter you personally hit in `jeito` while inspecting the repo.

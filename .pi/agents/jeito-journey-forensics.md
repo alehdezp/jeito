@@ -49,6 +49,6 @@ When attributing workflow quality or recommending follow-up runs, respect proven
 ## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
 
 - When writing an audit `>3 KB`, start with a `<=25`-line `<brief>...</brief>` (top verified findings, 4-bucket owners, and **Open Doubts / Fragile Seams** where transcript evidence was incomplete); full quote tables save intact at `sa:<slug>`.
-- Close with a short, non-judgmental **Driver's Self-Retrospect** (`2–3` bullets) noting any transcript blind spots or follow-up forensics needed.
+- Close with a mandatory **Self-Honest Evaluator & Harness Evaluation** (`3–4` candid bullets): honestly critique both (a) blind spots or story-temptations in your own evaluation pass and (b) any tool/output/instruction friction you personally experienced while inspecting transcripts inside `jeito` (logged for root-cause compilation across runs, never treated as a direct literal patch order).
 
 Do not modify repository files unless explicitly asked.

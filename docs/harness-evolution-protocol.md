@@ -27,8 +27,8 @@ Read and obey this section before running, interpreting, or reporting any harnes
 1. **Forbidden Fake-Progress Claims (NEVER use these to claim harness improvement):**
    - **Task completion or hidden-test pass counts (`3/3`, `4/6`, `9/9`)**, **invented scoreboard acronyms**, and **isolated single-task wins**.
    - **Raw speed (wall-clock seconds), turn counts, tool-call counts, or input/output token reductions** divorced from reasoning and architectural quality.
-   - **`codemode` JavaScript crutches** (`Promise.all([read(wholeFile)...])` or ad-hoc JS parsers) that solve a task at **~5% harness power** while bypassing `refs`, symbol/section slicing, `docs_search`, `FrameStore`, and specialized engines.
-   - **Hiding or deleting unused "nitro buttons" (`Shallow-Friction Kill`)** instead of fixing broken first-contact ergonomics/bridges and teaching agents *when and how* to press them via clear upfront connectivity and pull-up tactical playbooks.
+   - **Tool-adoption or feature-hit counting:** Never score progress by whether an agent called `refs`, `codemode`, `trace`, or a newly added organ. Skipping a specialized tool when a simpler path retires uncertainty cleanly is **good intelligence**; conversely, adding a logical feature that wins its showcase test while degrading general reasoning or cross-file thoroughness elsewhere (`collateral degradation`) is a regression.
+   - **Good-looking completion stories:** Never trust an agent's or evaluator's polished `"Proven Done"` narrative; evaluate actual code/artifact completeness, silent shortcuts, and raw `<thinking>` honesty.
 
 2. **Mandatory Evaluation Standard (~10 Diverse Scenarios, Evolve One Piece at a Time, Proactive End-to-End Transcript Audit):**
    - **Optimize over ourselves (`20×–100×` operational and reasoning power across the full harness):** Retain already-captured external baselines (`agy`, Stock `pi`) as fixed reference floors and **never re-run them redundantly** (capture a missing `agy` baseline once only when adding a genuinely new scenario class).
@@ -41,6 +41,22 @@ Read and obey this section before running, interpreting, or reporting any harnes
         - **(c) Poor tool output quality** (noisy footers, dropped fields, truncation, timeouts, low SNR), or
         - **(d) Broken cross-tool connectivity** (mismatched return shapes across V8/QuickJS/Node/Python, missing `#HASH`/frame handles, broken selector handoffs).
         Pair Pass 2 with **Non-Judgmental Driver's First-Person Retrospects** (mid-flight freeze-frame or post-run candid driver notes on what felt intuitive vs. awkward, zero blame), cross-checking every claim strictly against raw `.jsonl` bytes.
+
+### 0.05 Standing Self-Honest Evaluation, Feedback Compilation & Multi-Lens Batch Law (Mandatory Always — Mechanically Enforced)
+
+1. **Mechanical Enforcement Over Memory (Why Prose Reminders Alone Fail):**
+   - Orchestrators under load repeatedly forget manual post-run interviews and default to `"good run, good feedback"`. Therefore, **every evaluation runner (`scripts/eval/*`) must enforce sequenced self-evaluation mechanically as a required pipeline stage** (a trial or audit is incomplete until its self-eval turns run and append to the feedback ledger), and subagent receipts must flag unverified stories / child `toolErrors`.
+2. **Sequenced Multi-Turn Self-Honest Evaluation on Every Executed Run:**
+   - Always resume the executed agent (`--session`, running on the latest pushed & staged `jeito`) across **sequenced, single-focus prompts**:
+     - *Turn R1 (Own Execution Honesty):* Drop completion polish — where did you guess, cut a corner, hit errors, leave an unverified edge case, or paper over ambiguity?
+     - *Turn R2 (Harness, Ergonomics & Instruction Honesty):* What in the tools, `codemode`, return shapes, or instructions confused you, caused detours, felt rigid, or cluttered your focus?
+     - *Turn R3 (Generalization & Backfire Check):* Could your own suggestion hurt general focus or backfire on a different task class?
+3. **Every Agent Running Latest `jeito` (Including Evaluators) Must Self-Evaluate:**
+   - Keep the latest `jeito` pushed and staged so every evaluator, builder, and researcher runs on current reality — and require **every** agent (including evaluators themselves) to undergo candid self-evaluation of both its own execution blind spots and its lived harness experience.
+4. **Compile & Root-Cause — Never Obey Self-Evaluations Directly:**
+   - Persist all self-evaluations into `~/.pi/navigation/feedback-ledger.jsonl` and **never** turn an agent's raw complaint directly into a patch or hard rule. Surface complaints are symptoms; compile patterns across runs, trace to the true structural/cognitive root cause, and verify whole-harness general intelligence lift before keeping any change.
+5. **Specialized Multi-Agent Lenses Over Batches (Never One Monolithic Judge):**
+   - Split batch evaluation across focused lenses: **(A) Silent-Bug & Good-Story Falsifier** (dead configs, missed callers, swallowed errors, unbacked claims), **(B) Long-Horizon Architecture & Simplicity Critic** (design erosion, library reuse vs wheel-reinvention, intuitive unification), and **(C) Cognitive Reasoning & Friction Trace Lens** (confusion loops, intuition mismatches, collateral degradation across general tasks).
 3. **Unrestricted Pre-Compiled Upfront Mastery Law (`config/SYSTEM.md` + `CARDS_TEXTBOOK` + `docs/playbooks/*.md`):**
    - `jeito` owns Byte 0 via `config/SYSTEM.md` (`customPrompt`) plus `CARDS_TEXTBOOK` (`extensions/shell/codemode-textbook.ts`), replacing generic `"You are a coding assistant..."` preambles with pre-compiled Turn-1 mastery backed by pull-up reference playbooks (`docs/playbooks/*.md`).
    - **Prompt-Shrinking Token Golf Is Permanently Falsified:** Turn-1 system prompt and textbook sit in the KV cache and are our highest-leverage asset. **NEVER impose artificial line or token cuts** on `config/SYSTEM.md` or `CARDS_TEXTBOOK`, and never strip rich worked examples, real-library idioms, or compiled lessons for token vanity. Enforce **CI runtime execution parity** (every documented card executes truthfully against the live runtime) instead of amputating upfront mastery.
@@ -142,7 +158,7 @@ Primary reasoning, byte verification, trace reading, and independent idea origin
 
 1. **Empirical Model-Strength Routing (Hard-Won Specialization — Never Misassign Roles):**
    - **`Neon` (`gemini-4-neon`):** Primary engine for **invention, cross-organ ergonomics, prompt/textbook/card design, and co-owner implementation**.
-   - **Zero-Tool / Zero-Code `Opus 5.5`:** Strictly for **pure conceptual divergence stripped of self-doubt caveats** — run with zero tool/code access so it pushes uncensored `30×–50×` conceptual reframes without getting bogged down in defensive implementation hedging.
+   - **Selective Wise `Opus 5.5` (`antigravity/claude-opus-5-5`, quota-disciplined):** Use wisely on high-leverage batch meta-evaluations, collateral-degradation checks, and conceptual divergence — **strictly read-only and forbidden from fixing/writing code**. Filter every `Opus 5.5` suggestion coldly against agent operability: extract its sharp diagnoses of reasoning blind spots and story-masking, and **reject** its instinct to impose rigid, bureaucratic, or anti-intuitive restrictions on agents.
    - **`Carbon` (`gemini-4-carbon`):** Strictly for **narrow post-build security/AST break-testing and blind diff edge-case audits** — **NEVER** assign `Carbon` to prompt, textbook, or everyday ergonomics design (where overly conservative/adversarial priors produce timid restrictions and token-golf amputations).
    - Supplement with transient specialists for bounded branch builds, live `/tmp` break-tests, and external web/X research whenever stuck or risking reinventing prior art.
 2. **Separate Divergent Generation from Mechanical Breaking + Anti-Sabotage Discipline:** Never let a breaker role censor Phase 1 invention before designs are fully articulated, and never let builders turn docile under `"stay hypothesis-locked"` compliance (enforce strict **file-boundary discipline** across parallel branches while demanding blunt `path:line` upgrades inside owned files). Instill this protocol's lenses and `ATLAS.md` history upfront, cross-examine across `>=2` turns (`subagent_send` / `--resume`), and block both **lazy sabotage** (killing bold ideas over fixable v0.1 warts) and **polite groupthink / pendulum nerfs**.
@@ -161,8 +177,8 @@ Evaluate outcomes in strict priority order (a lower lens never overrides a highe
    Mechanical counterfactual questions against a pre-pinned ground-truth causal edge map (*"what breaks if X changes? where does Y wire? which check governs exclusion?"* — precision/recall over causal edges) paired with a 2-turn read-only Socratic self-critique by the builder session.
 3. **Lens 3 — Held-Out Intelligence Density ($\text{SNR}$ & Anti-Thrash):**
    Across 4+ polyglot repos with a strict 30% held-out query split (covering exact, fuzzy/uncertain, and multi-hop conceptual queries), measure **Causal Signal Ratio** (share of returned context inside gold causal owners, types, prod call sites, and normative docs; `0%` `.pb.go`/mock contamination in top ranks) and **Navigation Thrash Reduction** (fewer dead-end detours and repeat unchanged re-reads).
-4. **Lens 4 — Prompt-Ablated Voluntary Trust & Retention:**
-   Compare unsteered (`APPEND_SYSTEM.md` tool-preference lines stripped) vs. default runs with `bash`/`rg`/raw `read` unrestricted, measuring **Turn-1–3 organic selection**, **mid-session Turn-10 retention**, **citation rate** (share of delivered items cited or edited), and **orchestrator dogfood adoption**.
+4. **Lens 4 — Whole-Harness General Intelligence & Collateral-Regression Immunity:**
+   Test the agent+harness **as a whole** across general, non-feature-targeted tasks every cycle (`0` points for tool-usage frequency). Verify that adding, changing, or simplifying any tool or instruction does not degrade cross-file thoroughness, boundary rigor, or reasoning clarity on unrelated tasks, and that tools feel intuitive without prompt coercion.
 5. **Outer Envelope Only — Cost & Latency:**
    Sanity ceiling against hangs or context-rot blowups; never an optimization objective inside the envelope.
 

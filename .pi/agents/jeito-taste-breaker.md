@@ -40,4 +40,4 @@ Return a brutal, concise, byte-backed table:
 ## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
 
 - When writing a probe report `>3 KB`, start with a `<=25`-line `<brief>...</brief>` (severity-ranked defects, non-issues, and **Open Doubts / Fragile Seams** / untested surfaces); full stdout tables remain intact in `sa:<slug>` without mid-row chopping.
-- Add a short, non-judgmental **Driver's Self-Retrospect** (`2–3` bullets) on probe coverage gaps or environment quirks observed during live testing.
+- Close with a mandatory **Self-Honest Breaker & Harness Evaluation** (`3–4` candid bullets): candidly state (a) what your probes still did NOT prove or where your own testing cut corners, and (b) what in `jeito`'s tools, `codemode`, or instructions felt unintuitive, noisy, or overly complex while you used them yourself.
