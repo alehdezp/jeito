@@ -63,11 +63,16 @@ fn format_entries(
         // so classes inside namespaces show their methods at indent 1.
         if entry.kind == OutlineKind::Module && !entry.children.is_empty() {
             out.push(format_entry(entry, 0, lang));
+            let impl_owner = if lang == Lang::Rust && entry.name.starts_with("impl ") {
+                impl_owner_base(&entry.name)
+            } else {
+                None
+            };
             for child in &entry.children {
                 if out.len() >= max_lines {
                     break;
                 }
-                out.push(format_entry(child, 1, lang));
+                out.push(format_entry_with_owner(child, 1, lang, impl_owner.as_deref()));
                 for grandchild in &child.children {
                     if out.len() >= max_lines {
                         break;
@@ -133,6 +138,23 @@ fn format_imports(imports: &[&str], start: u32, lang: Lang) -> String {
 
 /// Format a single outline entry with optional indentation.
 fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
+    format_entry_with_owner(entry, indent, lang, None)
+}
+
+fn impl_owner_base(impl_name: &str) -> Option<String> {
+    let rest = impl_name.strip_prefix("impl ")?.trim();
+    let target = rest.rsplit_once(" for ").map_or(rest, |(_, t)| t).trim();
+    let base = target.split('<').next().unwrap_or(target).trim();
+    let leaf = base.rsplit("::").next().unwrap_or(base).trim();
+    (!leaf.is_empty()).then(|| leaf.to_string())
+}
+
+fn format_entry_with_owner(
+    entry: &OutlineEntry,
+    indent: usize,
+    lang: Lang,
+    impl_owner: Option<&str>,
+) -> String {
     let prefix = "  ".repeat(indent);
     let range = if entry.start_line == entry.end_line {
         format!("[{}]", entry.start_line)
@@ -175,6 +197,8 @@ fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
         OutlineKind::Module => {
             if lang == Lang::Scala || lang == Lang::Kotlin {
                 "object"
+            } else if lang == Lang::Rust && entry.name.starts_with("impl ") {
+                ""
             } else {
                 "mod"
             }
@@ -182,6 +206,10 @@ fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
         OutlineKind::Import => "import",
         OutlineKind::TestSuite => "suite",
         OutlineKind::TestCase => "test",
+    };
+    let display_name = match (impl_owner, entry.kind) {
+        (Some(owner), OutlineKind::Function) => format!("{owner}::{}", entry.name),
+        _ => entry.name.clone(),
     };
 
     let sig = match &entry.signature {
@@ -201,7 +229,11 @@ fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
         None => String::new(),
     };
 
-    format!("{prefix}{range:<12} {kind_label} {}{sig}{doc}", entry.name)
+    if kind_label.is_empty() {
+        format!("{prefix}{range:<12} {display_name}{sig}{doc}")
+    } else {
+        format!("{prefix}{range:<12} {kind_label} {display_name}{sig}{doc}")
+    }
 }
 
 /// Fallback when tree-sitter grammar isn't available.

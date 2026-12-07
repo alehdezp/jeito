@@ -1516,20 +1516,23 @@ fn classify_call_node(
                 shape_parts.push("...spread".to_string());
                 continue;
             }
-            if arg.kind() == "object" {
+            if matches!(
+                arg.kind(),
+                "object" | "dictionary" | "struct_expression" | "composite_literal"
+            ) {
                 let keys = extract_object_keys(arg, src_bytes);
                 let obj_has_spread = keys.iter().any(|k| k == "...spread");
                 if obj_has_spread {
                     has_spread = true;
                 }
+                // Cluster primary call shapes by arity & structural argument kind (`{...}` vs `{}`),
+                // never baking arbitrary object-literal keys into the bucket key (which shattered
+                // 30 option-bag callers into 23 separate shapes). Extracted keys stay in `args[].keys`
+                // so `run_ast_shapes` can still summarize common shared keys per cluster.
                 let shape_piece = if keys.is_empty() {
                     "{}".to_string()
                 } else {
-                    let mut preview = keys.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-                    if keys.len() > 4 {
-                        preview.push_str(", ...");
-                    }
-                    format!("{{ {preview} }}")
+                    "{...}".to_string()
                 };
                 shape_parts.push(shape_piece);
                 args.push(ShapeArgInfo {
@@ -1539,6 +1542,40 @@ fn classify_call_node(
                     is_spread: obj_has_spread,
                     is_object_literal: true,
                     keys,
+                    kwarg: None,
+                });
+                continue;
+            }
+            if matches!(arg.kind(), "array" | "list") {
+                shape_parts.push("[...]".to_string());
+                args.push(ShapeArgInfo {
+                    text: txt,
+                    start_byte: arg.start_byte(),
+                    end_byte: arg.end_byte(),
+                    is_spread: false,
+                    is_object_literal: false,
+                    keys: Vec::new(),
+                    kwarg: None,
+                });
+                continue;
+            }
+            if matches!(
+                arg.kind(),
+                "arrow_function"
+                    | "function_expression"
+                    | "function"
+                    | "lambda"
+                    | "closure_expression"
+                    | "func_literal"
+            ) {
+                shape_parts.push("fn".to_string());
+                args.push(ShapeArgInfo {
+                    text: txt,
+                    start_byte: arg.start_byte(),
+                    end_byte: arg.end_byte(),
+                    is_spread: false,
+                    is_object_literal: false,
+                    keys: Vec::new(),
                     kwarg: None,
                 });
                 continue;
@@ -1968,13 +2005,50 @@ pub(crate) fn run_ast_shapes(
             .take(5)
             .map(|&i| format!("{}:{}", all_sites[i].path, all_sites[i].line))
             .collect();
-        shapes_json.push(json!({
+        // Summarize common shared object-literal keys inside this cluster without splitting buckets.
+        let mut obj_site_count = 0usize;
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
+        for &i in &idxs {
+            let mut seen_in_site: HashSet<String> = HashSet::new();
+            let mut has_obj = false;
+            for a in &all_sites[i].args {
+                if a.is_object_literal && !a.keys.is_empty() {
+                    has_obj = true;
+                    for k in &a.keys {
+                        if k != "...spread" {
+                            seen_in_site.insert(k.clone());
+                        }
+                    }
+                }
+            }
+            if has_obj {
+                obj_site_count += 1;
+                for k in seen_in_site {
+                    *key_counts.entry(k).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut common_keys: Vec<String> = Vec::new();
+        if obj_site_count > 0 {
+            let min_freq = if obj_site_count == 1 { 1 } else { obj_site_count.div_ceil(2) };
+            let mut pairs: Vec<(String, usize)> = key_counts
+                .into_iter()
+                .filter(|(_, c)| *c >= min_freq)
+                .collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            common_keys = pairs.into_iter().take(4).map(|(k, _)| k).collect();
+        }
+        let mut entry = json!({
             "id": label,
             "signature": sig,
             "count": idxs.len(),
             "isResidue": false,
             "sampleLocations": samples,
-        }));
+        });
+        if !common_keys.is_empty() {
+            entry["commonKeys"] = json!(common_keys);
+        }
+        shapes_json.push(entry);
     }
 
     if !residue_indices.is_empty() {
@@ -2172,5 +2246,47 @@ disc(100, 10);
         assert!(sites[0].is_residue);
         assert_eq!(sites[1].shape, "applyDiscount($0, $1)");
         assert!(!sites[1].is_residue);
+    }
+
+    #[test]
+    fn ast_shapes_clusters_varying_object_literal_keys_into_single_primary_shape() {
+        let mut lines = vec!["import { recordAuditEvent } from \"./audit\";".to_string()];
+        for i in 0..30 {
+            lines.push(format!(
+                "recordAuditEvent(ctx, {{ action: \"ev_{i}\", actorId: u{i}, extra_{i}: true }});"
+            ));
+        }
+        lines.push("recordAuditEvent(ctx, [1, 2], () => ok());".to_string());
+        let src = lines.join("\n");
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("routes.ts");
+        fs::write(&file_path, &src).unwrap();
+        let session = crate::dispatch::NativeSession::new(tmp.path(), false).unwrap();
+        let ctx = crate::dispatch::OperationContext::for_session(
+            &session,
+            crate::dispatch::ReadFormat::Plain,
+            true,
+        );
+        let res = run_ast_shapes(
+            &json!({
+                "symbol": "recordAuditEvent",
+                "files": [{ "path": file_path.to_string_lossy(), "display": "routes.ts" }]
+            }),
+            &ctx,
+        )
+        .unwrap();
+        let shapes = res["shapes"].as_array().unwrap();
+        assert_eq!(shapes.len(), 2, "expected 2 structural shapes (not 23+), got: {shapes:?}");
+        assert_eq!(shapes[0]["signature"], "recordAuditEvent($0, {...})");
+        assert_eq!(shapes[0]["count"], 30);
+        let common: Vec<&str> = shapes[0]["commonKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(common, vec!["action", "actorId"]);
+        assert_eq!(shapes[1]["signature"], "recordAuditEvent($0, [...], fn)");
+        assert_eq!(shapes[1]["count"], 1);
     }
 }

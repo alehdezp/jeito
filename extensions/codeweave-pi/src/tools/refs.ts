@@ -1745,6 +1745,144 @@ export function registerRefsTool(
                 };
               }
             }
+            // Multi-word phrase fallback (e.g. "hold adjustment", "store credit") so
+            // `refs({ queries: [...] })` resolves domain phrases cleanly instead of `[DISJOINT]`.
+            if (/\s/.test(seedQuery) || /[-_]/.test(seedQuery)) {
+              const words = seedQuery
+                .toLowerCase()
+                .split(/[^a-z0-9]+/)
+                .filter(w => w.length >= 2 && !new Set(["the", "and", "for", "with", "from", "into", "that", "this", "how", "when", "where"]).has(w));
+              if (words.length >= 2) {
+                const camel = words[0]! + words.slice(1).map(w => w[0]!.toUpperCase() + w.slice(1)).join("");
+                const pascal = words.map(w => w[0]!.toUpperCase() + w.slice(1)).join("");
+                const snake = words.join("_");
+                for (const ident of [camel, pascal, snake]) {
+                  const identRes = await resolveBareOrFuzzyRefsTarget(ident, cwdEarly, "default", signal).catch(() => undefined);
+                  if (!identRes || identRes.notFound) continue;
+                  if (identRes.ambiguous && identRes.ambiguous.length > 0) {
+                    const cands = identRes.ambiguous
+                      .map(c => {
+                        const abs = resolve(cwdEarly, expandTilde(c.path));
+                        if (!existsSync(abs)) return undefined;
+                        return { path: c.path, canonicalPath: canonicalExistingPath(abs), symbol: c.symbol, line: c.line, preview: c.preview };
+                      })
+                      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+                    if (cands.length > 0) {
+                      const top = cands[0]!;
+                      return { path: top.path, canonicalPath: top.canonicalPath, symbol: top.symbol, line: top.line, ...(cands.length > 1 ? { candidates: cands } : {}) };
+                    }
+                  }
+                  const iSpec = parseTargetSpec(identRes.resolved);
+                  if (iSpec.filePart) {
+                    const abs = resolve(cwdEarly, expandTilde(iSpec.filePart));
+                    if (existsSync(abs) && statSync(abs).isFile()) {
+                      return {
+                        path: iSpec.filePart,
+                        canonicalPath: canonicalExistingPath(abs),
+                        ...(iSpec.symbol ? { symbol: iSpec.symbol } : {}),
+                        ...(identRes.line ? { line: identRes.line } : {}),
+                        note: `[PHRASE-RESOLVED: "${seedQuery}" → ${iSpec.filePart}${iSpec.symbol ? `::${iSpec.symbol}` : ""}]`,
+                      };
+                    }
+                  }
+                }
+                // Concept cluster fallback via graph index
+                const cluster = await buildConceptClusterReport({
+                  query: seedQuery,
+                  cwd: cwdEarly,
+                  limit: 3,
+                  sessionId,
+                  branchEntries,
+                  signal,
+                }).catch(() => undefined);
+                const clusterNodes = cluster?.clusters?.flatMap(cl => cl.nodes) ?? [];
+                if (clusterNodes.length > 0) {
+                  const cands = clusterNodes
+                    .map(n => {
+                      const abs = n.canonicalPath ?? resolve(cwdEarly, expandTilde(n.path));
+                      if (!existsSync(abs)) return undefined;
+                      return {
+                        path: n.path,
+                        canonicalPath: canonicalExistingPath(abs),
+                        symbol: n.name || n.qualifiedName,
+                        line: n.startLine,
+                        preview: n.signature,
+                      };
+                    })
+                    .filter((c): c is NonNullable<typeof c> => Boolean(c));
+                  if (cands.length > 0) {
+                    const top = cands[0]!;
+                    return {
+                      path: top.path,
+                      canonicalPath: top.canonicalPath,
+                      ...(top.symbol ? { symbol: top.symbol } : {}),
+                      line: top.line,
+                      note: `[CONCEPT-RESOLVED: "${seedQuery}" → ${top.path}${top.symbol ? `::${top.symbol}` : ""}]`,
+                      ...(cands.length > 1 ? { candidates: cands } : {}),
+                    };
+                  }
+                }
+                // Tokenized multi-word grep fallback (works even on cold/unindexed workspaces)
+                try {
+                  const projectRoot = detectProjectRoot(cwdEarly).root;
+                  const tokenPattern = words.map(w => escapeRe(w)).join("|");
+                  const rgHits = await searchCodeDefsWithRg({
+                    projectRoot,
+                    pattern: tokenPattern,
+                    signal,
+                    timeoutMs: 1_500,
+                  });
+                  const rawHits = rgHits ?? [];
+                  const byFile = new Map<string, { path: string; abs: string; tokens: Set<string>; line: number; preview: string; hits: number }>();
+                  for (const m of rawHits as any[]) {
+                    const p = String(m?.path ?? "").trim();
+                    if (!p || !CODE_SOURCE_EXT_RE.test(p)) continue;
+                    const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
+                    if (!existsSync(abs)) continue;
+                    const rel = relative(canonicalExistingPath(cwdEarly), abs).replace(/\\/g, "/");
+                    const disp = rel && !rel.startsWith("..") ? rel : p;
+                    const txt = String(m?.text ?? "");
+                    const lowerTxt = `${disp} ${txt}`.toLowerCase();
+                    let rec = byFile.get(disp);
+                    if (!rec) {
+                      rec = { path: disp, abs: canonicalExistingPath(abs), tokens: new Set(), line: Number(m?.line ?? 1), preview: txt.trim(), hits: 0 };
+                      byFile.set(disp, rec);
+                    }
+                    rec.hits++;
+                    for (const w of words) {
+                      if (lowerTxt.includes(w)) rec.tokens.add(w);
+                    }
+                    if (words.every(w => txt.toLowerCase().includes(w))) {
+                      rec.line = Number(m?.line ?? rec.line);
+                      rec.preview = txt.trim();
+                    }
+                  }
+                  const ranked = [...byFile.values()]
+                    .filter(r => r.tokens.size >= Math.min(2, words.length))
+                    .sort((a, b) => {
+                      const aProd = !isTestLikePath(a.path) && !isScriptOrBenchPath(a.path) ? 1 : 0;
+                      const bProd = !isTestLikePath(b.path) && !isScriptOrBenchPath(b.path) ? 1 : 0;
+                      return (b.tokens.size - a.tokens.size) || (bProd - aProd) || (b.hits - a.hits) || a.path.localeCompare(b.path);
+                    });
+                  if (ranked.length > 0) {
+                    const cands = ranked.slice(0, 10).map(r => ({
+                      path: r.path,
+                      canonicalPath: r.abs,
+                      line: r.line,
+                      preview: r.preview,
+                    }));
+                    const top = cands[0]!;
+                    return {
+                      path: top.path,
+                      canonicalPath: top.canonicalPath,
+                      line: top.line,
+                      note: `[TOKEN-RESOLVED: "${seedQuery}" → ${top.path}:${top.line}]`,
+                      ...(cands.length > 1 ? { candidates: cands } : {}),
+                    };
+                  }
+                } catch {}
+              }
+            }
             return {};
           },
         });
@@ -2780,7 +2918,10 @@ export function registerRefsTool(
             if (residueShape) shapeSummaryParts.push(`${residueShape.count} residue`);
             sections.push(`Call Shapes (${totalShapeSites} sites · ${shapeSummaryParts.join(", ")}):`);
             for (const sh of normalShapes.slice(0, 4)) {
-              sections.push(`  · ${sh.id} (${sh.count}×): ${sh.signature}`);
+              const keySuffix = Array.isArray(sh.commonKeys) && sh.commonKeys.length > 0
+                ? ` [common keys: ${sh.commonKeys.join(", ")}]`
+                : "";
+              sections.push(`  · ${sh.id} (${sh.count}×): ${sh.signature}${keySuffix}`);
             }
             if (normalShapes.length > 4) {
               sections.push(`  · (+${normalShapes.length - 4} more shape class${normalShapes.length - 4 === 1 ? "" : "es"})`);

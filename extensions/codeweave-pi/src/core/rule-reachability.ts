@@ -750,3 +750,168 @@ export function auditRuleConfigReachability(
 
   return findings;
 }
+
+export interface OrphanConfigKeyFinding {
+  kind: "orphan-config-key";
+  severity: "warning";
+  configFile: string;
+  line: number;
+  key: string;
+  message: string;
+  paths: string[];
+}
+
+const ORPHAN_CONFIG_FILE_RE = /(?:^|\/)(?:(?:docker-)?compose(?:[.-][^./]+)?\.ya?ml|\.env(?:\.[^/]+)?|[^/]+\.(?:toml|ya?ml))$/i;
+const IGNORED_CONFIG_KEY_NAMES = new Set([
+  "PATH", "HOME", "USER", "SHELL", "PWD", "TERM", "LANG", "LC_ALL", "TZ", "TMPDIR",
+  "NODE_ENV", "NODE_OPTIONS", "NPM_CONFIG_LOGLEVEL", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE",
+  "RUST_LOG", "RUST_BACKTRACE", "RUSTFLAGS", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOROOT", "CGO_ENABLED",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_HOST_AUTH_METHOD", "PGDATA",
+  "MYSQL_ROOT_PASSWORD", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD",
+  "MARIADB_ROOT_PASSWORD", "MARIADB_DATABASE", "REDIS_PASSWORD", "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD",
+  "DOCKER_BUILDKIT", "COMPOSE_PROJECT_NAME", "CI", "GITHUB_ACTIONS",
+]);
+const UPPER_SNAKE_KEY_RE = /^[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+$/;
+const SHELL_SOURCE_EXTS = new Set([".sh", ".bash", ".zsh", ".fish"]);
+
+function extractUpperSnakeKeyFromConfigLine(line: string, relPath: string): string | undefined {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith("#")) return undefined;
+  const base = basename(relPath).toLowerCase();
+  const ext = extname(base);
+  let m: RegExpExecArray | null = null;
+  if (base.startsWith(".env")) {
+    m = /^(?:export\s+)?([A-Z][A-Z0-9_]{4,})\s*=/.exec(trimmed);
+  } else if (ext === ".toml") {
+    m = /^([A-Z][A-Z0-9_]{4,})\s*=/.exec(trimmed);
+  } else {
+    // YAML / docker-compose (`- KEY=val`, `- KEY`, `KEY: val`, `KEY=val`)
+    m = /^(?:-\s*)?['"]?([A-Z][A-Z0-9_]{4,})['"]?\s*(?:=|:|$)/.exec(trimmed);
+  }
+  const key = m?.[1];
+  if (!key) return undefined;
+  if (!UPPER_SNAKE_KEY_RE.test(key)) return undefined;
+  if (IGNORED_CONFIG_KEY_NAMES.has(key)) return undefined;
+  return key;
+}
+
+function collectAllSourceFilesForConfigScan(canonRoot: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (out.length >= MAX_SCAN_FILES || depth > 12) return;
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (out.length >= MAX_SCAN_FILES) return;
+      if (ent.name.startsWith(".") && ent.name !== ".github") continue;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (SKIP_DIRS.has(ent.name)) continue;
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const ext = extname(ent.name).toLowerCase();
+        if (CODE_EDGE_EXTS.has(ext) || SHELL_SOURCE_EXTS.has(ext)) {
+          out.push(full);
+        }
+      }
+    }
+  };
+  walk(canonRoot, 0);
+  return out;
+}
+
+/**
+ * Deterministically detect newly added `UPPER_SNAKE_CASE` env/config keys in
+ * `docker-compose*.yml`, `.env*`, `*.toml`, or `*.yaml` diffs that have `0`
+ * occurrences across repository source files.
+ */
+export function auditOrphanAddedConfigKeys(
+  root: string,
+  changedConfigFiles: ReadonlyArray<{
+    path: string;
+    status: string;
+    addedRanges?: ReadonlyArray<{ start: number; end: number }>;
+    content?: string;
+  }>,
+): OrphanConfigKeyFinding[] {
+  let canonRoot = root;
+  try { canonRoot = realpathSync(root); } catch { canonRoot = resolve(root); }
+
+  const candidates: Array<{ configFile: string; line: number; key: string }> = [];
+  const seenKeys = new Set<string>();
+
+  for (const item of changedConfigFiles) {
+    if (item.status === "D") continue;
+    const rel = normRel(item.path);
+    if (!ORPHAN_CONFIG_FILE_RE.test(rel)) continue;
+    let raw = item.content;
+    if (raw === undefined) {
+      const abs = resolve(canonRoot, rel);
+      if (!existsSync(abs)) continue;
+      try {
+        const st = statSync(abs);
+        if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
+        raw = readFileSync(abs, "utf8");
+      } catch {
+        continue;
+      }
+    }
+    const lines = normalizeToLF(stripBom(raw).text).split("\n");
+    const isWholeNew = item.status === "?" || item.status === "A" || !item.addedRanges || item.addedRanges.length === 0;
+    const ranges = isWholeNew ? [{ start: 1, end: lines.length }] : item.addedRanges!;
+    for (const r of ranges) {
+      const s = Math.max(1, r.start);
+      const e = Math.min(lines.length, r.end);
+      for (let ln = s; ln <= e; ln++) {
+        const key = extractUpperSnakeKeyFromConfigLine(lines[ln - 1] ?? "", rel);
+        if (!key) continue;
+        const dedupe = `${rel}:${key}`;
+        if (seenKeys.has(dedupe)) continue;
+        seenKeys.add(dedupe);
+        candidates.push({ configFile: rel, line: ln, key });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  const sourceFiles = collectAllSourceFilesForConfigScan(canonRoot);
+  const uniqueKeys = [...new Set(candidates.map(c => c.key))];
+  const remainingKeys = new Set(uniqueKeys);
+  const keyRegexByName = new Map<string, RegExp>();
+  for (const k of uniqueKeys) {
+    keyRegexByName.set(k, new RegExp(`(?<![A-Za-z0-9_])${escapeRe(k)}(?![A-Za-z0-9_])`));
+  }
+
+  for (const abs of sourceFiles) {
+    if (remainingKeys.size === 0) break;
+    try {
+      const st = statSync(abs);
+      if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
+      const text = readFileSync(abs, "utf8");
+      for (const key of [...remainingKeys]) {
+        if (text.includes(key) && keyRegexByName.get(key)!.test(text)) {
+          remainingKeys.delete(key);
+        }
+      }
+    } catch {}
+  }
+
+  if (remainingKeys.size === 0) return [];
+
+  const findings: OrphanConfigKeyFinding[] = [];
+  for (const c of candidates) {
+    if (!remainingKeys.has(c.key)) continue;
+    findings.push({
+      kind: "orphan-config-key",
+      severity: "warning",
+      configFile: c.configFile,
+      line: c.line,
+      key: c.key,
+      message: `[ORPHAN CONFIG KEY] ${c.key} added in ${c.configFile}:${c.line} has 0 references across repository source files — verify it is wired at runtime`,
+      paths: [c.configFile],
+    });
+  }
+  return findings;
+}

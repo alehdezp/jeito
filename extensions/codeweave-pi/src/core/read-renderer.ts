@@ -79,6 +79,7 @@ export interface ParsedReadPath {
   selector?: string;
   raw: boolean;
   explicitSelector: boolean;
+  charRange?: { start: number; end: number };
   full?: boolean;
   skeleton?: boolean;
   fuzzyMarkdown?: boolean;
@@ -719,6 +720,33 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
   const requestedStartLine = resolvedSelector?.intervals?.[0]?.start;
   if (frontmatter?.intervals.length) intervals = mergeSourceIntervals([...(intervals ?? []), ...frontmatter.intervals]);
   const exactIntervals = intervals ?? [];
+  // Explicit single-line `@chars=START..END` windowing (or automatic bounded windowing when
+  // a single mega-line exceeds the reply ceiling) avoids dead-end refusals on huge JSONL rows.
+  if (
+    effectiveTarget.charRange
+    && !effectiveTarget.raw
+    && exactIntervals.length === 1
+    && exactIntervals[0]!.start === exactIntervals[0]!.end
+  ) {
+    const lineNo = exactIntervals[0]!.start;
+    const fullLine = lines[lineNo - 1] ?? "";
+    const windowed = renderSingleOversizedLineWindow({
+      display,
+      lineNo,
+      fullLine,
+      requestedRange: effectiveTarget.charRange,
+      tokenCeiling: params.inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS,
+    });
+    return {
+      text: params.redactSecrets ? redactText(windowed.text) : windowed.text,
+      rawText: params.redactSecrets ? redactText(windowed.slice) : windowed.slice,
+      canonicalPath,
+      displayPath: display,
+      intervals: exactIntervals,
+      complete: windowed.complete,
+      lineCount: lines.length,
+    };
+  }
   const { displayLines } = collapseJsonDisplayLines(lines, exactIntervals, canonicalPath || display, false);
   const blocks = exactIntervals.map(interval => formatNumberedLines(displayLines.slice(interval.start - 1, interval.end), interval.start));
   const sourceBody = blocks.join("\n…\n");
@@ -743,6 +771,25 @@ export async function prepareRead(params: { cwd: string; path: string; signal?: 
       : bareExactBudget;
   if (previewOutput.length > exactBudget && !effectiveTarget.explicitSelector && !effectiveTarget.full) return summarize();
   if (previewOutput.length > exactBudget) {
+    if (exactIntervals.length === 1 && exactIntervals[0]!.start === exactIntervals[0]!.end) {
+      const lineNo = exactIntervals[0]!.start;
+      const fullLine = displayLines[lineNo - 1] ?? lines[lineNo - 1] ?? "";
+      const windowed = renderSingleOversizedLineWindow({
+        display,
+        lineNo,
+        fullLine,
+        tokenCeiling: params.inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS,
+      });
+      return {
+        text: params.redactSecrets ? redactText(windowed.text) : windowed.text,
+        rawText: params.redactSecrets ? redactText(windowed.slice) : windowed.slice,
+        canonicalPath,
+        displayPath: display,
+        intervals: exactIntervals,
+        complete: windowed.complete,
+        lineCount: lines.length,
+      };
+    }
     const retry = narrowerReadSelector({ text: "", displayPath: display, intervals: exactIntervals, authority: { text: normalized, seenLines: [], blocks: [] } }, params.path);
     const err = `Read refused: exact selector output for ${boundedSelector(display)} exceeds budget (${formatBytes(Buffer.byteLength(previewOutput, "utf8"))} > ${formatBytes(exactBudget)}). ${retry ? `Narrow the selector, e.g. ${boundedSelector(retry)}.` : "No smaller complete line from this file can be verified; use a different target."}\nNo edit hash was created.`;
     return { text: err, displayPath: display, complete: false, refused: true, error: err };
@@ -871,6 +918,30 @@ function fitReadText(prepared: PreparedReadResult, requested: string, inCodemode
   if (allowPrefixStream && !prepared.summarized && prepared.authority && prepared.intervals?.length === 1) {
     const streamed = streamSafeReadPrefix(prepared, tokenCeiling, SAFE_READ_PREFIX_BYTES);
     if (streamed) return { prepared: streamed };
+    const onlyIv = prepared.intervals[0]!;
+    if (onlyIv.start === onlyIv.end) {
+      const normLines = splitLogicalLines(prepared.authority.text).lines;
+      const fullLine = normLines[onlyIv.start - 1] ?? "";
+      const display = prepared.displayPath ?? parsedReq.filePath;
+      const windowed = renderSingleOversizedLineWindow({
+        display,
+        lineNo: onlyIv.start,
+        fullLine,
+        requestedRange: parsedReq.charRange,
+        tokenCeiling,
+      });
+      return {
+        prepared: {
+          text: windowed.text,
+          rawText: windowed.slice,
+          canonicalPath: prepared.canonicalPath,
+          displayPath: prepared.displayPath,
+          intervals: prepared.intervals,
+          complete: windowed.complete,
+          lineCount: prepared.lineCount,
+        },
+      };
+    }
   }
   const summary = fitStructuralReadMap(prepared);
   if (summary) {
@@ -1571,16 +1642,17 @@ async function renderUnsafeOrLargeRead(params: { absolutePath: string; display: 
       complete: false,
     };
   }
-  const text = await renderLargeRangeNoTag(params.absolutePath, params.display, params.target.selector, params.target.raw, params.sizeBytes, params.signal, params.inCodemode);
+  const text = await renderLargeRangeNoTag(params.absolutePath, params.display, params.target.selector, params.target.raw, params.sizeBytes, params.signal, params.inCodemode, params.target.charRange);
   const refused = text.startsWith("Read refused:");
-  return { text, ...(params.target.raw && !refused ? { rawText: text } : {}), displayPath: params.display, ...(params.target.raw ? { raw: true } : {}), complete: !refused, ...(refused ? { refused: true, error: text } : {}) };
+  const windowedPartial = text.includes("[Oversized line ") && text.includes("continue: read(");
+  return { text, ...(params.target.raw && !refused ? { rawText: text } : {}), displayPath: params.display, ...(params.target.raw ? { raw: true } : {}), complete: !refused && !windowedPartial, ...(refused ? { refused: true, error: text } : {}) };
 }
 
 function largeFileSummary(display: string, sizeBytes: number): string {
   return `[${display} · large file · no edit hash]\n${formatBytes(sizeBytes)} exceeds the ${formatBytes(DEFAULT_TAGGED_READ_BYTES)} hash-snapshot cap; whole-file decode was skipped to protect CPU/RAM.\nNext: use a bounded selector (e.g. ${display}:1..80) for no-hash inspection. Hash edit authority is disabled above this cap.`;
 }
 
-async function renderLargeRangeNoTag(absolutePath: string, display: string, selector: string, raw: boolean, sizeBytes: number, signal?: AbortSignal, inCodemode = false): Promise<string> {
+async function renderLargeRangeNoTag(absolutePath: string, display: string, selector: string, raw: boolean, sizeBytes: number, signal?: AbortSignal, inCodemode = false, charRange?: { start: number; end: number }): Promise<string> {
   const tailOnlyMatch = TAIL_SELECTOR_ONLY_RE.exec(selector.trim());
   if (tailOnlyMatch) {
     const tailCount = Number.parseInt(tailOnlyMatch[1]!, 10);
@@ -1698,6 +1770,18 @@ async function renderLargeRangeNoTag(absolutePath: string, display: string, sele
   const displayRows = !raw && JSON_DATA_EXT_RE.test(display)
     ? rows.map(row => ({ line: row.line, text: collapseJsonOpaqueBlobsInLine(row.text).line }))
     : rows;
+  if (!raw && displayRows.length === 1 && (charRange || Buffer.byteLength(displayRows[0]!.text, "utf8") > (inCodemode ? CODEMODE_READ_MAX_BYTES : DEFAULT_EXACT_BUDGET) || (!inCodemode && referenceTokenCount(displayRows[0]!.text) > READ_TEXT_TOKENS - 200))) {
+    const onlyRow = displayRows[0]!;
+    const rawSingle = rows[0]!.text;
+    const windowed = renderSingleOversizedLineWindow({
+      display,
+      lineNo: onlyRow.line,
+      fullLine: charRange ? rawSingle : onlyRow.text,
+      requestedRange: charRange,
+      tokenCeiling: inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS,
+    });
+    return windowed.text;
+  }
   const body = raw ? displayRows.map(row => row.text).join("") : renderLargeRows(displayRows);
   const rangeByteCap = inCodemode ? CODEMODE_READ_MAX_BYTES : DEFAULT_EXACT_BUDGET;
   if (Buffer.byteLength(body, "utf8") > rangeByteCap) {
@@ -1820,9 +1904,151 @@ function renderRaw(text: string, intervals: Interval[], ranged: boolean): string
 }
 
 const INLINE_READ_GREP_RE = /^(.+?)\?\/(.+)\/([ims]*)$/;
-const READ_GREP_MAX_BYTES = 4 * 1024 * 1024;
+const READ_GREP_MAX_BYTES = 32 * 1024 * 1024;
 const READ_GREP_DEFAULT_CONTEXT = 3;
 const READ_GREP_MAX_CONTEXT = 20;
+const OVERSIZED_LINE_WINDOW_DEFAULT_CHARS = 32_000;
+const READ_GREP_MEGA_LINE_THRESHOLD = 1_200;
+const READ_GREP_MEGA_LINE_RADIUS = 240;
+const READ_GREP_MEGA_LINE_MAX_WINDOWS = 4;
+const MONOLITH_CODE_MIN_LINES = 300;
+const MONOLITH_IMPORTS_MAX_LINES = 25;
+const MONOLITH_AST_EXPAND_MAX_WINDOWS = 6;
+const MONOLITH_AST_EXPAND_MAX_BLOCK_LINES = 60;
+const MONOLITH_CODE_EXTS = new Set([
+  ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx",
+  ".rs", ".py", ".go", ".java", ".kt", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+  ".rb", ".php", ".scala", ".cs", ".swift", ".ex", ".exs",
+]);
+
+function renderSingleOversizedLineWindow(params: {
+  display: string;
+  lineNo: number;
+  fullLine: string;
+  requestedRange?: { start: number; end: number };
+  tokenCeiling: number;
+}): { text: string; slice: string; complete: boolean } {
+  const totalChars = params.fullLine.length;
+  const start1 = Math.max(1, Math.min(totalChars || 1, params.requestedRange?.start ?? 1));
+  const reqEnd1 = params.requestedRange?.end ?? (start1 + OVERSIZED_LINE_WINDOW_DEFAULT_CHARS - 1);
+  let end1 = Math.min(totalChars, Math.max(start1, Math.min(reqEnd1, start1 + OVERSIZED_LINE_WINDOW_DEFAULT_CHARS - 1)));
+  let slice = params.fullLine.slice(start1 - 1, end1);
+  if (Number.isFinite(params.tokenCeiling) && params.tokenCeiling < Number.MAX_SAFE_INTEGER) {
+    const budget = Math.max(256, params.tokenCeiling - 250);
+    while (slice.length > 512 && referenceTokenCount(slice) > budget) {
+      const nextLen = Math.max(512, Math.floor(slice.length * 0.65));
+      end1 = start1 + nextLen - 1;
+      slice = params.fullLine.slice(start1 - 1, end1);
+    }
+  }
+  const complete = start1 === 1 && end1 >= totalChars;
+  const nextStart = end1 + 1;
+  const nextEnd = Math.min(totalChars, nextStart + OVERSIZED_LINE_WINDOW_DEFAULT_CHARS - 1);
+  const header = `[${params.display} · line ${params.lineNo} chars ${start1}..${end1} of ${totalChars} · no edit hash]`;
+  const cont = end1 < totalChars
+    ? `\n[Oversized line ${params.lineNo}: showing chars ${start1}..${end1} of ${totalChars} · continue: read(${JSON.stringify(`${params.display}:${params.lineNo}..${params.lineNo}@chars=${nextStart}..${nextEnd}`)})]`
+    : `\n[Oversized line ${params.lineNo}: showing chars ${start1}..${end1} of ${totalChars} (end of line)]`;
+  return {
+    text: `${header}\n${params.lineNo}:${slice}${cont}`,
+    slice,
+    complete,
+  };
+}
+
+function extractLeadingImportsBlock(lines: readonly string[], ext: string): { start: number; end: number } | undefined {
+  const maxScan = Math.min(lines.length, 160);
+  let firstImport = 0;
+  let lastImport = 0;
+  let inBlockComment = false;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let started = false;
+  const isImportStart = (t: string): boolean => {
+    if (/^(?:import|export\s+\*|export\s+\{[^}]*\}\s+from)\b/.test(t)) return true;
+    if (/^(?:const|let|var)\s+[^=]+=\s*require\s*\(/.test(t)) return true;
+    if (ext === ".rs" && /^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\b/.test(t)) return true;
+    if (ext === ".py" && /^(?:from\s+\S+\s+import|import\s+)/.test(t)) return true;
+    if (ext === ".go" && /^(?:package\s+|import\s+)/.test(t)) return true;
+    if ((ext === ".c" || ext === ".cc" || ext === ".cpp" || ext === ".cxx" || ext === ".h" || ext === ".hpp") && /^#\s*include\b/.test(t)) return true;
+    if ((ext === ".java" || ext === ".kt" || ext === ".scala") && /^(?:package\s+|import\s+)/.test(t)) return true;
+    if (ext === ".cs" && /^using\s+/.test(t)) return true;
+    return false;
+  };
+  for (let i = 0; i < maxScan; i++) {
+    const raw = lines[i] ?? "";
+    const t = raw.trim();
+    if (inBlockComment) {
+      if (t.includes("*/")) inBlockComment = false;
+      continue;
+    }
+    if (!t) continue;
+    if (t.startsWith("#!") && i === 0) continue;
+    if (t.startsWith("//") || t.startsWith("#!") || (ext === ".py" && t.startsWith("#"))) continue;
+    if (t.startsWith("/*")) {
+      if (!t.includes("*/")) inBlockComment = true;
+      continue;
+    }
+    if (ext === ".rs" && (t.startsWith("#![") || t.startsWith("#["))) continue;
+    if (/^['"]use (?:strict|client|server)['"];?$/.test(t)) continue;
+    if (braceDepth > 0 || parenDepth > 0) {
+      lastImport = i + 1;
+      for (const ch of t) {
+        if (ch === "{") braceDepth++;
+        else if (ch === "}" && braceDepth > 0) braceDepth--;
+        else if (ch === "(") parenDepth++;
+        else if (ch === ")" && parenDepth > 0) parenDepth--;
+      }
+      continue;
+    }
+    if (isImportStart(t)) {
+      if (!firstImport) firstImport = i + 1;
+      lastImport = i + 1;
+      started = true;
+      for (const ch of t) {
+        if (ch === "{") braceDepth++;
+        else if (ch === "}" && braceDepth > 0) braceDepth--;
+        else if (ch === "(") parenDepth++;
+        else if (ch === ")" && parenDepth > 0) parenDepth--;
+      }
+      continue;
+    }
+    if (started) break;
+    break;
+  }
+  if (!firstImport || !lastImport) return undefined;
+  return { start: 1, end: lastImport };
+}
+
+function extractMegaLineMatchWindows(
+  line: string,
+  findMatches: (line: string) => Array<{ start: number; end: number }>,
+  radius = READ_GREP_MEGA_LINE_RADIUS,
+  maxWindows = READ_GREP_MEGA_LINE_MAX_WINDOWS,
+): string {
+  const hits = findMatches(line);
+  if (hits.length === 0) {
+    return `${line.slice(0, radius * 2)}… [${Math.max(0, line.length - radius * 2)} chars omitted]`;
+  }
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const hit of hits) {
+    const wStart = Math.max(0, hit.start - radius);
+    const wEnd = Math.min(line.length, hit.end + radius);
+    const prev = merged[merged.length - 1];
+    if (prev && wStart <= prev.end + 16 && (wEnd - prev.start) <= radius * 4) {
+      prev.end = Math.max(prev.end, wEnd);
+    } else {
+      merged.push({ start: wStart, end: wEnd });
+      if (merged.length >= maxWindows) break;
+    }
+  }
+  const parts = merged.map(w => {
+    const lead = w.start > 0 ? "…" : "";
+    const trail = w.end < line.length ? "…" : "";
+    return `@[chars ${w.start + 1}..${w.end} of ${line.length}]: ${lead}${line.slice(w.start, w.end)}${trail}`;
+  });
+  const extra = hits.length > merged.length ? ` (+${hits.length - merged.length} more match(es) on line)` : "";
+  return `${parts.join("  |  ")}${extra}`;
+}
 
 export function parseInlineReadGrepShorthand(raw: string): { path: string; grep?: string } {
   const trimmed = String(raw ?? "").trim();
@@ -1856,27 +2082,58 @@ function hasUnescapedUppercase(pattern: string): boolean {
   return false;
 }
 
-function compileReadGrepMatcher(pattern: string): { test: (line: string) => boolean; mode: "regex" | "literal" } {
-  const trimmed = String(pattern ?? "");
+function compileReadGrepMatcher(pattern: string): {
+  test: (line: string) => boolean;
+  findMatches: (line: string) => Array<{ start: number; end: number }>;
+  mode: "regex" | "literal";
+} {
+  const build = (re: RegExp, mode: "regex" | "literal") => {
+    const globalFlags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+    const findMatches = (line: string): Array<{ start: number; end: number }> => {
+      const out: Array<{ start: number; end: number }> = [];
+      const g = new RegExp(re.source, globalFlags);
+      let m: RegExpExecArray | null;
+      while ((m = g.exec(line)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        out.push({ start, end });
+        if (out.length >= 64) break;
+        if (m[0].length === 0) g.lastIndex++;
+      }
+      return out;
+    };
+    return { test: (line: string) => re.test(line), findMatches, mode };
+  };
+  let trimmed = String(pattern ?? "");
   const slashMatch = /^\/(.+)\/([ims]*)$/.exec(trimmed);
   if (slashMatch && slashMatch[1]) {
     const body = slashMatch[1];
     const flags = slashMatch[2] ?? "";
     try {
-      const re = new RegExp(body, flags);
-      return { test: (line) => re.test(line), mode: "regex" };
+      return build(new RegExp(body, flags), "regex");
     } catch {
-      const lit = new RegExp(escapeRegExpLiteral(body), flags.includes("i") ? "i" : "");
-      return { test: (line) => lit.test(line), mode: "literal" };
+      return build(new RegExp(escapeRegExpLiteral(body), flags.includes("i") ? "i" : ""), "literal");
     }
   }
-  const smartFlags = hasUnescapedUppercase(trimmed) ? "" : "i";
+  let inlineFlags = "";
+  const inlineFlagPrefix = /^\(\?([ims]+)\)/.exec(trimmed);
+  if (inlineFlagPrefix) {
+    inlineFlags = inlineFlagPrefix[1]!;
+    trimmed = trimmed.slice(inlineFlagPrefix[0].length);
+  } else {
+    const inlineGroup = /^\(\?([ims]+):([\s\S]+)\)$/.exec(trimmed);
+    if (inlineGroup) {
+      inlineFlags = inlineGroup[1]!;
+      trimmed = inlineGroup[2]!;
+    }
+  }
+  const baseFlags = inlineFlags || (hasUnescapedUppercase(trimmed) ? "" : "i");
+  const dedupedFlags = [...new Set(baseFlags.split(""))].join("");
   try {
-    const re = new RegExp(trimmed, smartFlags);
-    return { test: (line) => re.test(line), mode: "regex" };
+    return build(new RegExp(trimmed, dedupedFlags), "regex");
   } catch {
-    const lit = new RegExp(escapeRegExpLiteral(trimmed), smartFlags);
-    return { test: (line) => lit.test(line), mode: "literal" };
+    const litFlags = dedupedFlags.includes("i") ? "i" : "";
+    return build(new RegExp(escapeRegExpLiteral(trimmed), litFlags), "literal");
   }
 }
 
@@ -1989,7 +2246,8 @@ export async function renderReadGrep(params: {
   const normalized = normalizeToLF(stripped);
   const { lines } = splitLogicalLines(normalized);
   const isWebCache = isWebCacheFile(canonicalPath);
-  const tag = isWebCache ? undefined : computeTag(normalized);
+  const allowSnapshotTag = !isWebCache && Buffer.byteLength(normalized, "utf8") <= DEFAULT_TAGGED_READ_BYTES;
+  const tag = allowSnapshotTag ? computeTag(normalized) : undefined;
 
   // Optional explicit line-range bounds (e.g. continuation `big.ts:500-` with grep)
   let scanIntervals: Interval[] = lines.length > 0 ? [{ start: 1, end: lines.length }] : [];
@@ -2035,11 +2293,14 @@ export async function renderReadGrep(params: {
     };
   }
 
+  const isJsonDataFile = JSON_DATA_EXT_RE.test(canonicalPath || display);
+  const hasMegaMatchLine = matchLines.some(ln => (lines[ln - 1]?.length ?? 0) > READ_GREP_MEGA_LINE_THRESHOLD);
+  const defaultContext = isJsonDataFile && hasMegaMatchLine ? 0 : READ_GREP_DEFAULT_CONTEXT;
   const ctxRadius = Math.max(
     0,
     Math.min(
       READ_GREP_MAX_CONTEXT,
-      Number.isFinite(params.context) ? Math.trunc(params.context!) : READ_GREP_DEFAULT_CONTEXT,
+      Number.isFinite(params.context) ? Math.trunc(params.context!) : defaultContext,
     ),
   );
   const windows: Array<{ start: number; end: number; matchLines: number[] }> = [];
@@ -2060,7 +2321,7 @@ export async function renderReadGrep(params: {
   let symbolInfos: Array<{ block: SnapshotBlock; name: string; parent?: string }> = [];
   if (ext === ".md" || ext === ".mdx" || ext === ".markdown") {
     structuralBlocks = extractMarkdownHeadingBlocks(lines);
-  } else {
+  } else if (Buffer.byteLength(normalized, "utf8") <= DEFAULT_TAGGED_READ_BYTES) {
     const resolvedBlocks = await resolveStructuralBlocks({
       path: canonicalPath,
       text: normalized,
@@ -2073,6 +2334,38 @@ export async function renderReadGrep(params: {
     }
   }
 
+  // Monolith orientation on code files >300L:
+  // (1) Expand <=6 small hits to their enclosing AST function/JSX block (<=60L) unless context:0.
+  const isMonolithCode = MONOLITH_CODE_EXTS.has(ext) && lines.length > MONOLITH_CODE_MIN_LINES;
+  let effectiveWindows = windows;
+  if (
+    isMonolithCode
+    && params.context !== 0
+    && windows.length <= MONOLITH_AST_EXPAND_MAX_WINDOWS
+    && structuralBlocks.length > 0
+  ) {
+    const expanded: Array<{ start: number; end: number; matchLines: number[] }> = [];
+    for (const w of windows) {
+      let nextStart = w.start;
+      let nextEnd = w.end;
+      const inner = structuralBlocks
+        .filter(b => b.kind !== "heading" && b.start <= w.matchLines[0]! && w.matchLines[0]! <= b.end && (b.end - b.start + 1) <= MONOLITH_AST_EXPAND_MAX_BLOCK_LINES)
+        .sort((a, b) => (a.end - a.start) - (b.end - b.start))[0];
+      if (inner) {
+        nextStart = Math.min(nextStart, inner.start);
+        nextEnd = Math.max(nextEnd, inner.end);
+      }
+      const prev = expanded[expanded.length - 1];
+      if (prev && nextStart <= prev.end + 1) {
+        prev.end = Math.max(prev.end, nextEnd);
+        prev.matchLines = [...new Set([...prev.matchLines, ...w.matchLines])].sort((a, b) => a - b);
+      } else {
+        expanded.push({ start: nextStart, end: nextEnd, matchLines: [...w.matchLines] });
+      }
+    }
+    effectiveWindows = expanded;
+  }
+
   const tokenCeiling = params.inCodemode ? Number.MAX_SAFE_INTEGER : READ_TEXT_TOKENS;
   const renderedBlocks: string[] = [];
   const deliveredIntervals: Interval[] = [];
@@ -2081,12 +2374,48 @@ export async function renderReadGrep(params: {
   let capped = false;
   let nextWindowStart: number | undefined;
 
-  for (let i = 0; i < windows.length; i++) {
-    const w = windows[i]!;
+  // (2) Prepend compact `[Imports: L1..importEnd]` (<=25L) on monolith code files >300L
+  // when the first matched window does not already include the leading imports header.
+  let importsBanner = "";
+  if (isMonolithCode && effectiveWindows.length > 0) {
+    const imp = extractLeadingImportsBlock(lines, ext);
+    if (imp && effectiveWindows[0]!.start > imp.end) {
+      const impCount = imp.end - imp.start + 1;
+      const showEnd = impCount > MONOLITH_IMPORTS_MAX_LINES ? imp.start + 21 : imp.end;
+      const impLines = lines.slice(imp.start - 1, showEnd);
+      const rawImp = formatNumberedLines(impLines, imp.start);
+      const safeImp = params.redactSecrets ? redactText(rawImp) : rawImp;
+      const omittedNote = showEnd < imp.end ? `\n… (+${imp.end - showEnd} more import lines in L1..${imp.end})` : "";
+      const candidateBanner = `[Imports: L${imp.start}..${imp.end}]\n${safeImp}${omittedNote}`;
+      const bannerTokens = referenceTokenCount(candidateBanner) + 6;
+      if (usedTokens + bannerTokens < tokenCeiling * 0.4) {
+        importsBanner = candidateBanner;
+        usedTokens += bannerTokens;
+        deliveredIntervals.push({ start: imp.start, end: showEnd });
+      }
+    }
+  }
+
+  const matchLineSet = new Set(matchLines);
+  let anyMegaWindowed = false;
+  for (let i = 0; i < effectiveWindows.length; i++) {
+    const w = effectiveWindows[i]!;
     const within = resolveEnclosingChainForLine(w.matchLines[0]!, structuralBlocks, symbolInfos);
-    const sliceLines = JSON_DATA_EXT_RE.test(canonicalPath || display)
-      ? lines.slice(w.start - 1, w.end).map(l => collapseJsonOpaqueBlobsInLine(l).line)
-      : lines.slice(w.start - 1, w.end);
+    const sliceLines = lines.slice(w.start - 1, w.end).map((rawLine, idx) => {
+      const ln = w.start + idx;
+      const isMatch = matchLineSet.has(ln);
+      if (rawLine.length > READ_GREP_MEGA_LINE_THRESHOLD) {
+        anyMegaWindowed = true;
+        if (isMatch) {
+          return extractMegaLineMatchWindows(rawLine, matcher.findMatches);
+        }
+        return `${rawLine.slice(0, 180)}… [${rawLine.length - 180} chars omitted]`;
+      }
+      if (isJsonDataFile) {
+        return collapseJsonOpaqueBlobsInLine(rawLine).line;
+      }
+      return rawLine;
+    });
     const rawSlice = formatNumberedLines(sliceLines, w.start);
     const safeSlice = params.redactSecrets ? redactText(rawSlice) : rawSlice;
     const chunk = within ? `Within: ${within}\n${safeSlice}` : safeSlice;
@@ -2103,7 +2432,7 @@ export async function renderReadGrep(params: {
   }
 
   const shownWindows = renderedBlocks.length;
-  const totalWindows = windows.length;
+  const totalWindows = effectiveWindows.length;
   const scopeNote = target.selector ? `in ${display}:${target.selector}` : "in file";
   const badge = capped
     ? `[MATCHED ${shownWindows}/${totalWindows} windows (${deliveredLineCount}/${lines.length} lines) · PARTIAL ${scopeNote} (capped)]`
@@ -2112,7 +2441,8 @@ export async function renderReadGrep(params: {
     ? `\n… ${totalWindows - shownWindows} more window(s) omitted; continue with read({ path: ${JSON.stringify(`${display}:${nextWindowStart}-`)}, grep: ${JSON.stringify(grepPattern)} })`
     : "";
 
-  const body = renderedBlocks.join("\n…\n");
+  const bodyParts = importsBanner ? [importsBanner, renderedBlocks.join("\n…\n")] : [renderedBlocks.join("\n…\n")];
+  const body = bodyParts.join("\n\n");
   const outText = `${badge}\n${header}\n${body}${continuation}`;
   const rawOut = params.redactSecrets
     ? redactText(rawTextFromIntervals(lines, deliveredIntervals))
@@ -2121,7 +2451,7 @@ export async function renderReadGrep(params: {
   // Register exact delivered intervals + #HASH in SnapshotStore so Turn-2 edit lands with 0 extra reads!
   let finalTag = tag;
   let finalDigest: string | undefined;
-  if (!isWebCache && deliveredIntervals.length > 0) {
+  if (allowSnapshotTag && !anyMegaWindowed && deliveredIntervals.length > 0) {
     const deliveredSeenLines = lineNumbersFromIntervals(deliveredIntervals);
     const deliveredBlocks = structuralBlocks.filter(b =>
       deliveredIntervals.some(iv => iv.start <= b.start && iv.end >= b.end),

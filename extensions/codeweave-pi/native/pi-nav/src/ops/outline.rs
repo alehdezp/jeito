@@ -238,6 +238,33 @@ fn label_for_node(
             }
         }
     }
+    if let OutlineGrammar::Code(Lang::Rust) = grammar {
+        if node.kind() == "impl_item" {
+            if let Some(label) = crate::lang::treesitter::extract_impl_label(node, lines) {
+                return format!("impl {label}");
+            }
+        }
+        if node.kind() == "function_item" {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                if let Ok(text) = name_node.utf8_text(source.as_bytes()) {
+                    let fn_name = text.trim();
+                    if !fn_name.is_empty() {
+                        let mut cur = node.parent();
+                        while let Some(p) = cur {
+                            if p.kind() == "impl_item" {
+                                if let Some(base) = crate::lang::treesitter::extract_impl_base_type(p, lines) {
+                                    return format!("{kind} {base}::{fn_name}");
+                                }
+                                break;
+                            }
+                            cur = p.parent();
+                        }
+                        return format!("{kind} {fn_name}");
+                    }
+                }
+            }
+        }
+    }
     if let Some(name_node) = node.child_by_field_name("name") {
         if let Ok(text) = name_node.utf8_text(source.as_bytes()) {
             let trimmed = text.trim();

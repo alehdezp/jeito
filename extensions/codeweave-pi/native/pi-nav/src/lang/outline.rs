@@ -214,8 +214,10 @@ fn node_to_entry(
 
         // Impl blocks (Rust)
         "impl_item" => {
-            let name = find_child_text(node, "type", lines).unwrap_or_else(|| "<impl>".into());
-            (OutlineKind::Module, format!("impl {name}"), None)
+            let label = crate::lang::treesitter::extract_impl_label(node, lines)
+                .or_else(|| find_child_text(node, "type", lines))
+                .unwrap_or_else(|| "<impl>".into());
+            (OutlineKind::Module, format!("impl {label}"), None)
         }
 
         // Objects (Scala companion objects, singletons; Kotlin object declarations)
@@ -348,7 +350,10 @@ fn node_to_entry(
     // Collect children for classes, impls, modules, traits/interfaces
     let is_namespace = matches!(
         kind_str,
-        "namespace_declaration" | "namespace_definition" | "file_scoped_namespace_declaration"
+        "namespace_declaration"
+            | "namespace_definition"
+            | "file_scoped_namespace_declaration"
+            | "mod_item"
     );
     let children = if matches!(
         kind,
@@ -891,8 +896,12 @@ fn elixir_extract_doc_string(node: tree_sitter::Node, lines: &[&str]) -> Option<
         // Single-line: `"text"` or `~s"text"` — strip delimiters and sigil prefix
         let mut text = node_text(node, lines);
         // Strip sigil prefix (~s, ~S, etc.) if present
-        if text.starts_with('~') && text.len() >= 2 {
-            text = text[2..].to_string();
+        if text.starts_with('~') {
+            let mut chars = text.chars();
+            chars.next();
+            if chars.next().is_some() {
+                text = chars.as_str().to_string();
+            }
         }
         let trimmed = text.trim_matches('"').trim();
         if trimmed.is_empty() {

@@ -392,3 +392,76 @@ test("P1-11b: webclaw directBytes enforces Content-Length precheck and streaming
     __setDestinationLookupForTest(undefined);
   }
 });
+
+test("HtmlQueryHandle.hydration() extracts __NEXT_DATA__, application/json, __NUXT__/__NUXT_DATA__, and Next.js __next_f flight chunks + surfaces hydration cue in web_fetch sidecars", async () => {
+  const ssrHtml = `<!doctype html>
+<html>
+<head>
+  <title>SSR Shop</title>
+  <script type="application/ld+json">{"@type":"WebPage","name":"SSR Shop"}</script>
+  <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"sku":"PRO-42","price":2900}},"page":"/pricing"}</script>
+  <script id="boot-config" type="application/json">{"region":"eu-west","flags":{"ssr":true}}</script>
+  <script id="__NUXT_DATA__" type="application/json">[{"user":"ada"},1]</script>
+  <script>window.__NUXT__ = {"state":{"cartCount":3},"serverRendered":true};</script>
+  <script>self.__next_f=self.__next_f||[];self.__next_f.push([1,"1:{\\"tier\\":\\"enterprise\\",\\"seats\\":50}\\n2:[\\"$\\",\\"section\\",null,{\\"title\\":\\"Enterprise\\"}]\\n"]);</script>
+  <script>self.__next_f.push([1,"{\\"directJson\\":true,\\"limit\\":1000}"]);</script>
+</head>
+<body><h1>SSR Shop</h1></body>
+</html>`;
+
+  const $ = createHtmlQueryHandle(ssrHtml);
+  const blocks = $.hydration();
+  assert.equal(blocks.length, 6, `expected 6 hydration blocks, got ${JSON.stringify(blocks)}`);
+  assert.equal(blocks[0].kind, "next_data");
+  assert.equal(blocks[0].id, "__NEXT_DATA__");
+  assert.equal(blocks[0].data.props.pageProps.sku, "PRO-42");
+
+  assert.equal(blocks[1].kind, "application_json");
+  assert.equal(blocks[1].id, "boot-config");
+  assert.equal(blocks[1].data.region, "eu-west");
+
+  assert.equal(blocks[2].kind, "nuxt");
+  assert.equal(blocks[2].id, "__NUXT_DATA__");
+  assert.deepEqual(blocks[2].data, [{ user: "ada" }, 1]);
+
+  assert.equal(blocks[3].kind, "nuxt");
+  assert.equal(blocks[3].data.state.cartCount, 3);
+
+  assert.equal(blocks[4].kind, "next_flight");
+  assert.equal(blocks[4].data["1"].tier, "enterprise");
+  assert.equal(blocks[4].data["2"][3].title, "Enterprise");
+
+  assert.equal(blocks[5].kind, "next_flight");
+  assert.equal(blocks[5].data.directJson, true);
+
+  // Must NOT duplicate JSON-LD inside hydration()
+  assert.ok(blocks.every((b) => b.data?.["@type"] !== "WebPage"));
+
+  // Verify web_fetch sidecar metadata + DOM cue surfaces available hydration blocks
+  const cwd = mkdtempSync(join(tmpdir(), "jeito-websift-hydration-"));
+  __setDestinationLookupForTest(async () => [{ address: "93.184.216.34", family: 4 }]);
+  __setWebclawVersionForTest(async () => "webclaw 0.7.5");
+  __setWebclawSpawnForTest(async (args) => ({
+    ok: true,
+    ms: 10,
+    stdout: `> URL: ${args[0]}\n> Title: SSR Shop\n\n# SSR Shop\n\nRendered content.`,
+    stderr: "",
+  }));
+  const fetchImpl = async () => new Response(ssrHtml, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+  try {
+    const tools = [];
+    registerWebFetch({ registerTool(t) { tools.push(t); }, appendEntry() {}, on() {} }, new AdapterRegistry([createWebclawAdapter({ fetchImpl })]));
+    const res = await tools[0].execute("ssr-1", { urls: "https://example.com/ssr" }, undefined, undefined, { cwd });
+    assert.equal(res.isError, undefined);
+    assert.match(res.content[0].text, /6 hydration block\(s\) \[next_data, application_json, nuxt, next_flight\].*wf\.hydration\(\)/);
+    const cacheFile = res.structuredContent.pages[0].cachePath;
+    const metaJson = JSON.parse(readFileSync(`${cacheFile}.meta.json`, "utf8"));
+    assert.equal(metaJson.hydrationCount, 6);
+    assert.deepEqual(metaJson.hydrationKinds, ["next_data", "application_json", "nuxt", "next_flight"]);
+  } finally {
+    __setDestinationLookupForTest(undefined);
+    __setWebclawVersionForTest(undefined);
+    __setWebclawSpawnForTest(undefined);
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

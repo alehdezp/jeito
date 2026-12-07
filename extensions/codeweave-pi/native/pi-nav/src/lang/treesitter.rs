@@ -203,10 +203,14 @@ pub(crate) fn node_text_simple(node: tree_sitter::Node, lines: &[&str]) -> Strin
     let col_start = node.start_position().column;
     let end_row = node.end_position().row;
     if row < lines.len() && row == end_row {
-        let col_end = node.end_position().column.min(lines[row].len());
-        lines[row][col_start..col_end].to_string()
+        let line = lines[row];
+        let start = line.floor_char_boundary(col_start.min(line.len()));
+        let end = line.ceil_char_boundary(node.end_position().column.min(line.len())).max(start);
+        line[start..end].to_string()
     } else if row < lines.len() {
-        lines[row][col_start..].to_string()
+        let line = lines[row];
+        let start = line.floor_char_boundary(col_start.min(line.len()));
+        line[start..].to_string()
     } else {
         String::new()
     }
@@ -223,6 +227,50 @@ pub(crate) fn extract_impl_trait(node: tree_sitter::Node, lines: &[&str]) -> Opt
 pub(crate) fn extract_impl_type(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
     let type_node = node.child_by_field_name("type")?;
     Some(node_text_simple(type_node, lines))
+}
+
+/// Extract the bare implementing type identifier from a Rust `impl_item`
+/// (e.g. `impl<'a> crate::Connection<'a>` → `Connection`).
+pub(crate) fn extract_impl_base_type(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
+    let mut ty = node.child_by_field_name("type")?;
+    for _ in 0..8 {
+        match ty.kind() {
+            "generic_type" | "reference_type" => {
+                if let Some(inner) = ty.child_by_field_name("type") {
+                    ty = inner;
+                    continue;
+                }
+            }
+            "scoped_type_identifier" => {
+                if let Some(name) = ty.child_by_field_name("name") {
+                    ty = name;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    let raw = node_text_simple(ty, lines);
+    let stripped = raw.split('<').next().unwrap_or(&raw).trim();
+    let leaf = stripped.rsplit("::").next().unwrap_or(stripped).trim();
+    (!leaf.is_empty()).then(|| leaf.to_string())
+}
+
+/// Human-readable label for a Rust `impl_item` (`Connection` or `Display for Connection`).
+pub(crate) fn extract_impl_label(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
+    let ty = extract_impl_type(node, lines)?;
+    let ty = ty.trim();
+    if ty.is_empty() {
+        return None;
+    }
+    if let Some(tr) = extract_impl_trait(node, lines) {
+        let tr = tr.trim();
+        if !tr.is_empty() {
+            return Some(format!("{tr} for {ty}"));
+        }
+    }
+    Some(ty.to_string())
 }
 
 /// Extract implemented interface names from TS/Java class declaration.

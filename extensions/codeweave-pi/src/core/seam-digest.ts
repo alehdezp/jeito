@@ -31,9 +31,15 @@ import {
 import { detectDeadLocalSymbols } from "./verify-closeout.ts";
 import { auditTestFiles } from "./test-slop-audit.ts";
 import { runVerifyClaims } from "./epistemic-claims.ts";
-import { auditRuleConfigReachability, classifyNonCodeFileRole, type RuleConfigFinding } from "./rule-reachability.ts";
+import {
+  auditOrphanAddedConfigKeys,
+  auditRuleConfigReachability,
+  classifyNonCodeFileRole,
+  type OrphanConfigKeyFinding,
+  type RuleConfigFinding,
+} from "./rule-reachability.ts";
 import { buildStateMap, stripCommentsPreserveLines, type StateMapResult } from "./state-map.ts";
-export { auditRuleConfigReachability, classifyNonCodeFileRole, type RuleConfigFinding };
+export { auditOrphanAddedConfigKeys, auditRuleConfigReachability, classifyNonCodeFileRole, type OrphanConfigKeyFinding, type RuleConfigFinding };
 
 const execFileP = promisify(execFile);
 const MAX_READ_BYTES = 512 * 1024;
@@ -168,6 +174,7 @@ export interface SeamAlert {
     | "doc-claim-broken"
     | "unreferenced-rule-config"
     | "rule-reader-guarded"
+    | "orphan-config-key"
     | "shared-state-writers"
     | "incomplete-extraction";
   severity: "blocker" | "warning";
@@ -2784,6 +2791,28 @@ export async function computeSeamDigest(options: SeamDigestOptions): Promise<Sea
       const nonDeletedRel = changedEntries.filter(e => e.status !== "D").map(e => e.path);
       ruleConfigFindings = auditRuleConfigReachability(canonRoot, nonDeletedRel);
       for (const f of ruleConfigFindings.slice(0, 6)) {
+        alerts.push({
+          kind: f.kind,
+          severity: f.severity,
+          message: f.message,
+          paths: f.paths,
+        });
+      }
+    } catch {}
+  }
+  // 0I-b. Orphan Added UPPER_SNAKE_CASE Env/Config Key Check (docker-compose*.yml, .env*, *.toml, *.yaml)
+  if (!options.signal?.aborted) {
+    try {
+      const configInputs = changedEntries
+        .filter(e => e.status !== "D")
+        .map(e => ({
+          path: e.path,
+          status: e.status,
+          addedRanges: addedRanges.get(e.path),
+          ...(isStaged && stagedTextByRel.has(e.path) ? { content: stagedTextByRel.get(e.path) } : {}),
+        }));
+      const orphanKeys = auditOrphanAddedConfigKeys(canonRoot, configInputs);
+      for (const f of orphanKeys.slice(0, 8)) {
         alerts.push({
           kind: f.kind,
           severity: f.severity,

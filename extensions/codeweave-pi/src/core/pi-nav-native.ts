@@ -1560,6 +1560,7 @@ export interface PiNavAstShapeCluster {
   count: number;
   isResidue: boolean;
   sampleLocations: string[];
+  commonKeys?: string[];
 }
 
 export interface PiNavAstShapesResult {

@@ -18,6 +18,7 @@ export interface ResolvedSourceSelector {
 export interface ParsedSourceReference {
   filePath: string;
   selector?: string;
+  charRange?: { start: number; end: number };
   raw: boolean;
   explicitSelector: boolean;
   full?: boolean;
@@ -29,6 +30,15 @@ export const EXPLICIT_SELECTOR_OUTPUT_BUDGET = 64_000;
 
 const RANGE_CHUNK_RE = /^L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?$/i;
 const TAIL_CHUNK_RE = /^-(\d+)$/;
+const CHAR_WINDOW_SUFFIX_RE = /@chars=(\d+)(?:\.\.|-)(\d+)$/i;
+const DATA_FILE_EXT_RE = /\.(?:jsonl?|ndjson|csv|tsv)$/i;
+const DATA_SELECTOR_TOKEN_RE = /^(?:\?.+|@?r\d+(?:\s*(?:\.\.|-)\s*@?r?\d+)?|(?:[A-Za-z_$][A-Za-z0-9_$.-]*)?(?:\{[^}]+\}|\[[^\]]+\])+(?::(?:@?r\d+(?:\s*(?:\.\.|-)\s*@?r?\d+)?|\d+\s*(?:\.\.|-)\s*\d+))?|[A-Za-z_$][A-Za-z0-9_$.-]*:(?:@?r\d+(?:\s*(?:\.\.|-)\s*@?r?\d+)?|\d+\s*(?:\.\.|-)\s*\d+))$/i;
+
+export function isDataSelectorToken(token: string): boolean {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  return DATA_SELECTOR_TOKEN_RE.test(trimmed);
+}
 
 export function normalizeMarkdownSelectorChunk(chunk: string): string {
   return chunk.trim().replace(/\/#(\d+)$/, "#$1");
@@ -59,6 +69,16 @@ export function splitSourceReference(rawPath: string): ParsedSourceReference {
     raw = true;
     candidate = candidate.slice(0, -rawSuffixLength);
   }
+  let charRange: { start: number; end: number } | undefined;
+  const charWin = CHAR_WINDOW_SUFFIX_RE.exec(candidate);
+  if (charWin) {
+    const cStart = Number.parseInt(charWin[1]!, 10);
+    const cEnd = Number.parseInt(charWin[2]!, 10);
+    if (Number.isSafeInteger(cStart) && Number.isSafeInteger(cEnd) && cStart >= 1 && cEnd >= cStart) {
+      charRange = { start: cStart, end: cEnd };
+      candidate = candidate.slice(0, charWin.index);
+    }
+  }
   // Reserve only the single-colon whole-file form; ::full remains a symbol.
   if (candidate.endsWith(":full") && !candidate.endsWith("::full")) {
     return { filePath: candidate.slice(0, -5), raw, full: raw ? undefined : true, explicitSelector: true };
@@ -70,13 +90,24 @@ export function splitSourceReference(rawPath: string): ParsedSourceReference {
   if (/:skeleton$/i.test(candidate)) {
     return { filePath: candidate.slice(0, -9), raw, skeleton: true, explicitSelector: true };
   }
+  // Split data-file `::` selectors (e.g. `file.jsonl::rows{message}:8..8`, `data.json::?query`,
+  // `data.jsonl::rows:@r0..19`) BEFORE `lastIndexOf(":")` / glob expansion so `{col}` braces
+  // inside the selector are never mistaken for shell brace globs in `filePath`.
+  const firstDoubleColon = candidate.indexOf("::");
+  if (firstDoubleColon > 0) {
+    const dataFilePart = candidate.slice(0, firstDoubleColon);
+    const dataSel = candidate.slice(firstDoubleColon + 2).trim();
+    if (DATA_FILE_EXT_RE.test(dataFilePart) && isDataSelectorToken(dataSel)) {
+      return { filePath: dataFilePart, selector: dataSel, ...(charRange ? { charRange } : {}), raw, explicitSelector: true };
+    }
+  }
   const doubleColon = candidate.lastIndexOf("::");
   if (doubleColon > 0) {
     const filePart = candidate.slice(0, doubleColon);
     const selector = candidate.slice(doubleColon + 2).trim();
     const isMd = /\.mdx?$/i.test(filePart);
     if (isSourceSelectorToken(selector) || (isMd && isMarkdownHeadingQueryToken(selector))) {
-      return { filePath: filePart, selector, raw, explicitSelector: true, ...(isMd ? { fuzzyMarkdown: true } : {}) };
+      return { filePath: filePart, selector, ...(charRange ? { charRange } : {}), raw, explicitSelector: true, ...(isMd ? { fuzzyMarkdown: true } : {}) };
     }
   }
   const colon = candidate.lastIndexOf(":");
@@ -84,11 +115,18 @@ export function splitSourceReference(rawPath: string): ParsedSourceReference {
     const filePart = candidate.slice(0, colon);
     const selector = candidate.slice(colon + 1).trim();
     const isWindowsDrive = filePart.length === 1 && /^[A-Za-z]$/.test(filePart) && /^[\\/]/.test(selector);
-    if (!isWindowsDrive && (isSingleColonSymbolAlias(selector) || isSourceSelectorToken(selector))) {
-      return { filePath: filePart, selector, raw, explicitSelector: true };
+    if (
+      !isWindowsDrive
+      && (
+        isSingleColonSymbolAlias(selector)
+        || isSourceSelectorToken(selector)
+        || (DATA_FILE_EXT_RE.test(filePart) && isDataSelectorToken(selector))
+      )
+    ) {
+      return { filePath: filePart, selector, ...(charRange ? { charRange } : {}), raw, explicitSelector: true };
     }
   }
-  if (raw) return { filePath: candidate, raw, explicitSelector: true };
+  if (raw || charRange) return { filePath: candidate, ...(charRange ? { charRange } : {}), raw, explicitSelector: true };
   return { filePath: candidate, raw: false, explicitSelector: false };
 }
 

@@ -2531,6 +2531,7 @@ fn rust_impl_targets_symbol(entry_name: &str, symbol: &str) -> bool {
     let Some(target) = entry_name.strip_prefix("impl ") else {
         return false;
     };
+    let target = target.rsplit_once(" for ").map_or(target, |(_, ty)| ty).trim();
     let base = target
         .split('<')
         .next()

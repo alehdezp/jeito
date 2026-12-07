@@ -361,7 +361,21 @@ export function extractBlockSymbolInfo(
       }
       if (tightest) parent = baseByBlock.get(tightest)?.name;
     }
-    const qualifiedName = parent && parent !== base.name ? `${parent}.${base.name}` : base.name;
+    const alreadyQualified = base.name.includes("::");
+    const isRustImplParent = Boolean(
+      parent
+      && blocks.some(candidate =>
+        candidate.start < block.start
+        && candidate.end >= block.end
+        && /^\s*impl\b/.test(candidate.label)
+        && baseByBlock.get(candidate)?.name === parent,
+      ),
+    );
+    const qualifiedName = alreadyQualified
+      ? base.name
+      : (parent && parent !== base.name
+        ? `${parent}${isRustImplParent ? "::" : "."}${base.name}`
+        : base.name);
     return {
       block,
       name: base.name,

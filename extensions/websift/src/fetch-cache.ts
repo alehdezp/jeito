@@ -183,17 +183,46 @@ export interface CacheMeta {
 
 export interface CacheEntry { path: string; htmlPath?: string; domCue?: string; meta: CacheMeta; body: string; bodyStartLine: number; mtimeMs?: number }
 
-function formatHtmlDomCue(html: string): string | undefined {
-  if (!html || !/<table\b|application\/ld\+json/i.test(html)) return undefined;
+function summarizeHtmlDom(html: string): { domCue?: string; hydrationCount: number; hydrationKinds: string[] } {
+  if (!html || !/<table\b|application\/ld\+json|application\/json|__NEXT_DATA__|__NUXT__|__next_f/i.test(html)) {
+    return { hydrationCount: 0, hydrationKinds: [] };
+  }
   try {
     const $ = createHtmlQueryHandle(html);
     const tables = $("table").length;
     const jsonLd = $.jsonLd().length;
-    if (tables === 0 && jsonLd === 0) return undefined;
-    return `DOM: ${tables} table(s), ${jsonLd} JSON-LD block(s) -> wf.tables() / wf.jsonLd()`;
+    const hydration = $.hydration();
+    const hydrationKinds = [...new Set(hydration.map((h) => h.kind))];
+    if (tables === 0 && jsonLd === 0 && hydration.length === 0) {
+      return { hydrationCount: 0, hydrationKinds: [] };
+    }
+    if (hydration.length === 0) {
+      return {
+        domCue: `DOM: ${tables} table(s), ${jsonLd} JSON-LD block(s) -> wf.tables() / wf.jsonLd()`,
+        hydrationCount: 0,
+        hydrationKinds: [],
+      };
+    }
+    const counts: string[] = [];
+    const verbs: string[] = [];
+    if (tables > 0 || jsonLd > 0) {
+      counts.push(`${tables} table(s), ${jsonLd} JSON-LD block(s)`);
+      verbs.push("wf.tables() / wf.jsonLd()");
+    }
+    counts.push(`${hydration.length} hydration block(s) [${hydrationKinds.join(", ")}]`);
+    verbs.push("wf.hydration()");
+    return {
+      domCue: `DOM: ${counts.join(", ")} -> ${verbs.join(" / ")}`,
+      hydrationCount: hydration.length,
+      hydrationKinds,
+    };
   } catch {
-    return undefined;
+    return { hydrationCount: 0, hydrationKinds: [] };
   }
+}
+
+function formatHtmlDomCue(html: string): string | undefined {
+  return summarizeHtmlDom(html).domCue;
 }
 
 export function staleCacheNotice(entry: CacheEntry, nowMs = Date.now()): string | undefined {
@@ -485,10 +514,15 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
   }
   let writtenHtmlPath: string | undefined;
   let domCue: string | undefined;
+  let hydrationCount = 0;
+  let hydrationKinds: string[] = [];
   if (sanitizedHtml !== undefined) {
     atomicWrite(sidecarHtmlTarget, sanitizedHtml);
     writtenHtmlPath = sidecarHtmlTarget;
-    domCue = formatHtmlDomCue(sanitizedHtml);
+    const domInfo = summarizeHtmlDom(sanitizedHtml);
+    domCue = domInfo.domCue;
+    hydrationCount = domInfo.hydrationCount;
+    hydrationKinds = domInfo.hydrationKinds;
   } else {
     try { unlinkSync(sidecarHtmlTarget); } catch { /* absent */ }
   }
@@ -498,6 +532,7 @@ export function writeCache(input: CacheWriteInput, root: string): CacheEntry {
     ...diskMeta,
     sha256: meta.contentHash,
     ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}),
+    ...(hydrationCount > 0 ? { hydrationCount, hydrationKinds } : {}),
   };
   if (ext === ".json" || ext === ".yaml") {
     atomicWrite(path, input.body);

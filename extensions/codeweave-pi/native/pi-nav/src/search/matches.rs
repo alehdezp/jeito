@@ -672,13 +672,26 @@ impl Sink for MatchSink<'_> {
         let mut prev_col = 0usize;
         self.matcher
             .find_iter(raw, |found| {
-                let start_col = prev_col + text[prev_byte..found.start()].chars().count();
-                let end_col = start_col + text[found.start()..found.end()].chars().count();
-                prev_byte = found.end();
+                // `grep_matcher::Matcher::find_iter` operates on raw bytes and steps +1 byte
+                // after zero-width matches (e.g. `a??`, `.??`, `\b`), which can land inside a
+                // multi-byte UTF-8 codepoint like `'—'` (3 bytes). Skip mid-codepoint zero-width
+                // hits and clamp all byte offsets to valid UTF-8 char boundaries.
+                if found.start() == found.end() && !text.is_char_boundary(found.start()) {
+                    return true;
+                }
+                let mut start = text.floor_char_boundary(found.start().min(text.len()));
+                let mut end = text.ceil_char_boundary(found.end().min(text.len())).max(start);
+                if start < prev_byte {
+                    start = prev_byte;
+                    end = end.max(start);
+                }
+                let start_col = prev_col + text[prev_byte..start].chars().count();
+                let end_col = start_col + text[start..end].chars().count();
+                prev_byte = end;
                 prev_col = end_col;
                 spans.push(MatchSpan {
-                    start_byte: found.start(),
-                    end_byte: found.end(),
+                    start_byte: start,
+                    end_byte: end,
                     start_column: start_col,
                     end_column: end_col,
                 });
@@ -2094,10 +2107,7 @@ fn serialize_bounded_single_match(group: &MatchGroup) -> Result<Vec<u8>, String>
         }
         let text_cap = if row.text_clipped { 4096 } else { 2048 };
         if row.text.len() > text_cap {
-            let mut end = text_cap;
-            while !row.text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = row.text.floor_char_boundary(text_cap);
             row.text.truncate(end);
             row.text_clipped = true;
             row.spans.retain(|span| (span.end_byte as usize) <= end);
@@ -2110,10 +2120,7 @@ fn serialize_bounded_single_match(group: &MatchGroup) -> Result<Vec<u8>, String>
     }
     for row in &mut stripped.matches {
         if row.text.len() > 2048 {
-            let mut end = 2048;
-            while !row.text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = row.text.floor_char_boundary(2048);
             row.text.truncate(end);
             row.text_clipped = true;
             row.spans.retain(|span| (span.end_byte as usize) <= end);
@@ -3166,16 +3173,14 @@ fn bounded_line(value: &str, spans: &[MatchSpan], pattern: &str) -> (String, boo
 
         let mut merged: Vec<SpanWindow> = Vec::new();
         for span in spans {
-            let s_start = span.start_byte.min(value.len());
-            let s_end = span.end_byte.min(value.len()).max(s_start);
-            let mut w_start = s_start.saturating_sub(WINDOW_RADIUS);
-            let mut w_end = (s_end + WINDOW_RADIUS).min(value.len());
-            while w_start < s_start && !value.is_char_boundary(w_start) {
-                w_start += 1;
-            }
-            while w_end > s_end && !value.is_char_boundary(w_end) {
-                w_end -= 1;
-            }
+            let s_start = value.floor_char_boundary(span.start_byte.min(value.len()));
+            let s_end = value.ceil_char_boundary(span.end_byte.min(value.len())).max(s_start);
+            let w_start = value
+                .ceil_char_boundary(s_start.saturating_sub(WINDOW_RADIUS).min(value.len()))
+                .min(s_start);
+            let w_end = value
+                .floor_char_boundary(s_end.saturating_add(WINDOW_RADIUS).min(value.len()))
+                .max(s_end);
             if let Some(last) = merged.last_mut() {
                 if w_start <= last.end && w_end.saturating_sub(last.start) <= MAX_MERGED_WINDOW_BYTES {
                     last.end = last.end.max(w_end);
@@ -3226,17 +3231,14 @@ fn bounded_line(value: &str, spans: &[MatchSpan], pattern: &str) -> (String, boo
     }
     let anchor = spans
         .first()
-        .map_or(0, |span| span.start_byte.min(value.len()));
-    let mut start = anchor.saturating_sub(MAX_RENDERED_LINE_BYTES / 2);
-    let mut end = (start + MAX_RENDERED_LINE_BYTES).min(value.len());
+        .map_or(0, |span| value.floor_char_boundary(span.start_byte.min(value.len())));
+    let mut start = value.ceil_char_boundary(anchor.saturating_sub(MAX_RENDERED_LINE_BYTES / 2).min(value.len()));
+    let mut end = value.floor_char_boundary(start.saturating_add(MAX_RENDERED_LINE_BYTES).min(value.len()));
     if end - start < MAX_RENDERED_LINE_BYTES {
-        start = end.saturating_sub(MAX_RENDERED_LINE_BYTES);
+        start = value.ceil_char_boundary(end.saturating_sub(MAX_RENDERED_LINE_BYTES).min(value.len()));
     }
-    while start < end && !value.is_char_boundary(start) {
-        start += 1;
-    }
-    while end > start && !value.is_char_boundary(end) {
-        end -= 1;
+    if end < start {
+        end = start;
     }
     let prefix = if start > 0 {
         format!("…[{} bytes omitted] ", start)
@@ -5482,5 +5484,44 @@ mod tests {
         .unwrap();
         assert_eq!(with_text.structured["data"]["coverage"]["complete"], false);
         assert!(with_text.text.contains("oversized"));
+    }
+
+    #[test]
+    fn utf8_zero_width_quantifier_and_multibyte_windowing_never_panic() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        // Put an em-dash ('—', 3 bytes) right at byte 185..188 and emojis inside a >2500-byte JSONL line.
+        let line1 = format!("{}—tail foo?? bar 🎉🚀", "a".repeat(185));
+        let line2 = format!(
+            "{{\"text\":\"{}—middle—{}🦀🔥—tail\"}}",
+            "x".repeat(1200),
+            "y".repeat(1600)
+        );
+        let jsonl = root.join("transcript.jsonl");
+        std::fs::write(&jsonl, format!("{line1}\n{line2}\n")).unwrap();
+        let (native, context) = context(&root);
+        for pattern in ["a??", ".??", "—", "🦀", "foo??|🦀"] {
+            let out = execute(
+                &json!({ "pattern": pattern, "syntax": "regex", "paths": [&jsonl], "contextLines": 0 }),
+                &native.cache,
+                &native.session,
+                &context,
+            )
+            .unwrap_or_else(|err| panic!("pattern {pattern:?} must not fail/panic: {err}"));
+            assert!(
+                !out.text.contains("pi-nav:panic"),
+                "pattern {pattern:?} triggered panic: {}",
+                out.text
+            );
+        }
+        // Direct unit check on bounded_line with deliberately unaligned mid-codepoint span bytes.
+        let s = format!("{}—{}🎉{}", "a".repeat(185), "b".repeat(2200), "c".repeat(300));
+        let unaligned = vec![
+            MatchSpan { start_byte: 186, end_byte: 187, start_column: 185, end_column: 186 },
+            MatchSpan { start_byte: 2389, end_byte: 2390, start_column: 2387, end_column: 2388 },
+        ];
+        let (rendered, clipped) = bounded_line(&s, &unaligned, "—");
+        assert!(clipped);
+        assert!(!rendered.is_empty());
     }
 }

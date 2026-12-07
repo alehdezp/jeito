@@ -444,6 +444,7 @@ function resolveAntiBlobRead(
   }
   const isFull = !isRaw && work.toLowerCase().endsWith(":full") && !work.toLowerCase().endsWith("::full");
   if (isRaw || isFull) return { kind: "passthrough", resolvedPath: rawRequestPath };
+  if (/@chars=\d+(?:\.\.|-)\d+$/i.test(work)) return { kind: "passthrough", resolvedPath: rawRequestPath };
 
   let filePart = work;
   let selectorPart: string | undefined;
@@ -2562,7 +2563,16 @@ async function expandReadGlobEntries(
     const coreEntry = inlineGrepMatch?.[1] ? inlineGrepMatch[1] : rawEntry;
     const inlineGrepSuffix = inlineGrepMatch?.[1] ? rawEntry.slice(inlineGrepMatch[1].length) : "";
     const parsed = splitPathSelector(coreEntry);
-    const filePart = parsed.filePath;
+    let filePart = parsed.filePath;
+    const strayDoubleColon = filePart.indexOf("::");
+    if (strayDoubleColon > 0) {
+      const beforeDc = filePart.slice(0, strayDoubleColon);
+      const beforeDcExpanded = expandTilde(beforeDc);
+      const beforeDcCandidate = isAbsolute(beforeDcExpanded) ? beforeDcExpanded : resolve(cwd, beforeDcExpanded);
+      if (/\.(?:jsonl?|ndjson|csv|tsv)$/i.test(beforeDc) || existsSync(beforeDcCandidate)) {
+        filePart = beforeDc;
+      }
+    }
     const selectorSuffix = coreEntry.slice(filePart.length) + inlineGrepSuffix;
     const expandedPath = expandTilde(filePart);
     const literalCandidate = isAbsolute(expandedPath) ? expandedPath : resolve(cwd, expandedPath);

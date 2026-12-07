@@ -9,8 +9,8 @@ use std::path::Path;
 
 use crate::cache::OutlineCache;
 use crate::lang::treesitter::{
-    extract_definition_name, extract_elixir_definition_name, is_elixir_definition,
-    node_text_simple, DEFINITION_KINDS,
+    extract_definition_name, extract_elixir_definition_name, extract_impl_base_type,
+    extract_impl_label, is_elixir_definition, node_text_simple, DEFINITION_KINDS,
 };
 
 /// Type-like node kinds that can enclose a function definition.
@@ -227,6 +227,11 @@ pub(crate) fn walk_to_enclosing_definition<'a>(
             let mut parent = n.parent();
             while let Some(p) = parent {
                 if TYPE_KINDS.contains(&p.kind()) {
+                    if p.kind() == "impl_item" {
+                        if let Some(type_name) = extract_impl_base_type(p, lines) {
+                            return Some((n, format!("{type_name}::{name}"), range));
+                        }
+                    }
                     if let Some(type_name) = extract_definition_name(p, lines) {
                         return Some((n, format!("{type_name}.{name}"), range));
                     }
@@ -491,10 +496,17 @@ pub(crate) fn enclosing_containers_in_tree(
             || TYPE_KINDS.contains(&node.kind())
             || (lang == crate::types::Lang::Swift && node.kind() == "protocol_declaration")
         {
+            let scope_name = if node.kind() == "impl_item" {
+                extract_impl_label(node, &lines)
+                    .or_else(|| extract_impl_base_type(node, &lines))
+                    .unwrap_or_else(|| "<anonymous>".to_string())
+            } else {
+                extract_definition_name(node, &lines)
+                    .unwrap_or_else(|| "<anonymous>".to_string())
+            };
             scopes.push(EnclosingScope {
                 kind: kind_label(node, &lines, lang),
-                name: extract_definition_name(node, &lines)
-                    .unwrap_or_else(|| "<anonymous>".to_string()),
+                name: scope_name,
                 start: node.start_position().row as u32 + 1,
                 end: node.end_position().row as u32 + 1,
             });
@@ -1082,9 +1094,15 @@ fn collect_qualified_by_name<'a>(
     out: &mut Vec<&'a crate::types::OutlineEntry>,
 ) {
     for entry in entries {
+        let impl_base = entry.name.strip_prefix("impl ").map(|rest| {
+            let target = rest.rsplit_once(" for ").map_or(rest, |(_, t)| t).trim();
+            let no_generics = target.split('<').next().unwrap_or(target).trim();
+            no_generics.rsplit("::").next().unwrap_or(no_generics).trim()
+        });
         let owner_matches = entry.name == parent_name
             || entry.name.ends_with(&format!(" {parent_name}"))
-            || entry.name.ends_with(&format!("::{parent_name}"));
+            || entry.name.ends_with(&format!("::{parent_name}"))
+            || impl_base == Some(parent_name);
         if owner_matches {
             for child in &entry.children {
                 if child.name == child_name {
@@ -1545,13 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn enclosing_at_rust_impl_block_does_not_qualify_with_type() {
-        // tree-sitter-rust's `impl_item` exposes its type via a `type` field,
-        // not via the `name`/`identifier`/`declarator` fields that
-        // extract_definition_name probes. So methods inside `impl Foo {...}`
-        // produce the bare function name, not `"Foo.bar"`. Pre-existing
-        // behavior of find_enclosing_function — pinned here so a future
-        // qualifier improvement is an intentional, visible change.
+    fn enclosing_at_rust_impl_block_qualifies_with_type() {
         let tmp = tempfile::tempdir().unwrap();
         let p = write(
             tmp.path(),
@@ -1561,7 +1573,14 @@ mod tests {
         let cache = OutlineCache::new();
         let scope = enclosing_definition_at(&p, 4, &cache).unwrap().unwrap();
         assert_eq!(scope.kind, "function");
-        assert_eq!(scope.name, "bar");
+        assert_eq!(scope.name, "Foo::bar");
+
+        // Enclosing container chain exposes `impl Foo`, not `impl <anonymous>`.
+        let containers = enclosing_containers(&p, "struct Foo;\nimpl Foo {\n    fn bar(&self) {\n        let x = 1;\n    }\n}\n", 4);
+        assert!(
+            containers.iter().any(|c| c.kind == "impl" && c.name == "Foo"),
+            "expected impl Foo container, got: {containers:?}"
+        );
     }
 
     #[test]
@@ -1790,5 +1809,35 @@ mod tests {
             definition_by_name(&p, "foo", None, &cache),
             SymbolLookup::Unverified
         );
+    }
+
+    #[test]
+    fn definition_by_name_resolves_rust_impl_methods_bare_and_qualified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = r#"
+mod inner {
+    pub struct Connection<'a>(&'a str);
+
+    impl<'a> Connection<'a> {
+        pub fn process_payload(&mut self, buf: &[u8]) -> usize {
+            buf.len()
+        }
+    }
+}
+"#;
+        let p = write(tmp.path(), "connection.rs", src);
+        let cache = OutlineCache::new();
+        let SymbolLookup::Found(bare) = definition_by_name(&p, "process_payload", None, &cache) else {
+            panic!("expected Found for bare process_payload");
+        };
+        assert_eq!(bare.name, "process_payload");
+        let SymbolLookup::Found(qual) =
+            definition_by_name(&p, "Connection::process_payload", None, &cache)
+        else {
+            panic!("expected Found for Connection::process_payload");
+        };
+        assert_eq!(qual.name, "process_payload");
+        assert_eq!(qual.body_start, bare.body_start);
+        assert_eq!(qual.body_end, bare.body_end);
     }
 }
