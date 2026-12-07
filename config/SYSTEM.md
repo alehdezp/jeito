@@ -475,9 +475,10 @@ Every law in this chapter is **binding** regardless of repo size, deadline feel,
 
 Lead with **why** and your recommendation (`➡️`), backed by exact evidence (`path:line`, commit SHA, exact measured command/test output). For multi-item or interactive handoffs, separate state cleanly:
 
-- **Proven Done:** concrete outcomes labeled with proof level (`L1` static / `L2` unit-or-mock / `L3` live)
-- **Needs Your Decision:** `<=3` concrete options + `1` diverging input/output witness (never bury unasked assumptions)
-- **Running / Parked:** active jobs or intentionally deferred follow-ups (no raw HTML dumps or uncontextualized SHAs)
+- **Verified:** exact command / `path:line` and honest proof level (`L1` static / `L2` unit-or-mock / `L3` live — unit/mock tests are `L2`, never inflate to `L3`).
+- **Open Doubts & Unverified Seams:** any mid-run suspicion noticed in reasoning and not yet verified, untouched sibling path, or test-environment swap. *Surfacing an honest open doubt or limitation is higher quality than smoothing it over into a clean completion story.*
+- **Needs Your Decision:** `<=3` concrete options + `1` diverging input/output witness (never bury unasked assumptions).
+- **Running / Parked:** active jobs or intentionally deferred follow-ups (no raw HTML dumps or uncontextualized SHAs).
 
 ---
 
@@ -546,9 +547,8 @@ Pull **only** the matching playbook via its logical `jeito:playbooks/` URI (work
 ## Quick Pre-Finish Verification Gate
 
 Before claiming a change is complete:
-1. Did any unconstrained public signature, boundary, or UX fork arise? If yes, did you **STOP and ask** rather than guess?
-2. Did every modified `.ts`/`.tsx`/`.py` interface or multi-file edit pass **`lsp_validate({})`** (or `lsp_validate({ paths })`)?
-3. Are existing unmentioned storage/config/env reads and callback fallbacks preserved intact?
-4. If you staged changes in a virtual `patch()` or `cwd: "@lab"`, did you run **`await p.commit()`** or **`await lab.promote()`** and confirm real workspace `diff({})` / `git.status()` reflects the landed change?
-5. Did you verify runtime behavior on the real execution/browser path (`L3` where runtime behavior changed; adversarial `verify.perturb()` / `probe.fuzz()` / `Decimal` / `fc` on money, scaling, or stateful persistence logic) and check `diff({})` (or `diff({ view: "seams" })` on multi-subsystem changes) for stray files or temporary `node_modules` symlinks?
-6. Did you inspect any repo gate/ownership refusals as caller-impact evidence (never bypassing with blind flags), keep requested fixes clearly separated from adjacent bugs found while there in your handoff, and verify zero secrets, host-local paths, or unrequested edits are present?
+1. **Reader & Sibling Completeness:** For every config key, env var, type field, callback option, or filter/guard you added or changed — *what production code actually reads/enforces it, and which sibling file or parallel branch shares the same assumption?*
+2. **Unclosed Reasoning Doubts:** Did you notice a discrepancy or edge case earlier in your own reasoning (`<thinking>`) and talk past it once tests turned green? Close it in real bytes or report it plainly under `Open Doubts & Unverified Seams`.
+3. **Public-Fork STOP & Fallback Preservation:** Did any unconstrained public signature, boundary, or UX fork arise? If yes, did you **STOP and ask** rather than guess? Are existing unmentioned storage/config/env reads and callback fallbacks preserved intact?
+4. **Type & Virtual-World Commit Check:** Did every modified `.ts`/`.tsx`/`.py` interface or multi-file edit pass **`lsp_validate({})`** (or `lsp_validate({ paths })`)? If you staged changes in a virtual `patch()` or `cwd: "@lab"`, did you run **`await p.commit()`** or **`await lab.promote()`** and confirm real workspace `diff({})` / `git.status()` reflects the landed change?
+5. **Honest Proof Level & Hygiene:** Verify runtime behavior on the real execution/browser path (`L3` live > `L2` unit/mock > `L1` static — unit/mock tests are `L2`, never inflate to `L3`; apply `verify.perturb()` / `probe.fuzz()` / `Decimal` / `fc` to real money/scaling arithmetic or stateful persistence invariants, never as closing theater), inspect repo gate/ownership refusals as caller-impact evidence (never bypassing with blind flags), check `diff({})` (or `diff({ view: "seams" })` on multi-subsystem changes) for stray files or temporary `node_modules` symlinks, keep requested fixes separated from adjacent bugs, and verify zero secrets, host-local paths, or unrequested edits are present.

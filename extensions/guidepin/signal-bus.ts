@@ -127,6 +127,7 @@ export interface SignalSnapshot {
   immunity: HookImmunityContext;
   // Subagent HostReceipt count since last boundary re-anchor
   subagentReceiptsSinceReanchor: number;
+  lastSubagentReceiptEvalOrResearch: boolean;
   // Stage 2C 4-signal smart recommender state
   activeParkedDraft: ParkedDraftSignal | null;
   lastReadPaths: string[];
@@ -164,8 +165,39 @@ const RESUME_DRAFT_INPUT_RE = /(?:^|\n)\s*(?:RESUME\s+(patch_draft_\d+)|\[(patch
 const PARKED_DRAFT_TEXT_RE = /\b(patch_draft_\d+)\b/i;
 const RUNTIME_TRACE_OBS_RE = /\b(?:trace(?:\s*\.\s*diff)?|probe(?:\s*\.\s*(?:xray|why|diff|test))?|lab\s*\.\s*bisect)\s*\(|\?rev=/;
 const ADVERSARIAL_CHECK_RE = /\b(?:verify\s*\.\s*(?:perturb|race)|probe\s*\.\s*fuzz|fc\s*\.\s*(?:assert|property|check|integer|float|double|string|array|record)|fast-check|new\s+Decimal\b|Decimal\s*\()/;
-const MONEY_SCALING_RE = /(?:\*\s*100\b|\/\s*100\b|\btoFixed\s*\(|\bcents?\b|\bbps\b|\bbasisPoints\b|\broundHalf|\bpriceCents\b|\bamountCents\b|\bcurrency\b)/i;
+const MONEY_DOMAIN_TERM_RE = /(?:\*\s*100\b|\/\s*100\b|\bcents?\b|\bbps\b|\bbasisPoints\b|\broundHalf|\bpriceCents\b|\bamountCents\b|\bcurrency\b|\bexchangeRate\b|\btaxRate\b|\bdiscountRate\b|\bprorat(?:e|ion)\b|\bDecimal\b)/i;
+const MONEY_ARITH_OR_ROUNDING_RE = /(?:(?:^|[^/*])(?:\*(?!=|\*)|\/(?![/*])|%)(?!=)|\bMath\s*\.\s*(?:round|floor|ceil|trunc)\s*\(|\.\s*toFixed\s*\(|\b(?:new\s+)?Decimal\b|\broundHalf|\bBigInt\s*\(|\b(?:bps|basisPoints|exchangeRate|taxRate|discountRate|rate|exchange)\b[^;\n]{0,40}(?:[+\-*/%]|\bMath\.|\bDecimal\b))/;
 const PERSISTENCE_CONCURRENCY_RE = /(?:\bsqlite\b|\bDatabaseSync\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\brenameSync\b|\b(?:class|interface|const|let|var)\s+[A-Za-z0-9_]*Store\b|\bnew\s+[A-Za-z0-9_]*Store\b|\.\s*seq\b|\bnextSeq\b|\blastSeq\b|\bwal\b|\bjournal\b|\bmutex\b|\blockFile\b|\bcheckpoint\b)/;
+const SUBAGENT_EVAL_OR_RESEARCH_RE = /\b(?:eval(?:uat\w*)?|audit\w*|review\w*|research\w*|scout|compare|comparison|diff\b|judge|lens|critic|challenger|retrospect|verif\w*|report|findings?|path:line)\b/i;
+
+function stripCommentsAndStringsForOpScan(line: string): string {
+  return String(line ?? "")
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/.*$/, "")
+    .replace(/(["'`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, '""');
+}
+
+/**
+ * Require BOTH a money/scaling domain signal AND actual arithmetic, rounding, or scaling
+ * operations on a file's added/modified lines — passive property forwarding like
+ * `metadata: { amountCents }` or type declarations must never false-trigger money hooks.
+ */
+export function hasMoneyScalingArithmetic(lines: readonly string[]): boolean {
+  let sawMoneyDomain = false;
+  let sawArithmeticOrRounding = false;
+  for (const rawLine of lines) {
+    const cleaned = stripCommentsAndStringsForOpScan(rawLine).trim();
+    if (!cleaned) continue;
+    if (MONEY_DOMAIN_TERM_RE.test(cleaned)) {
+      sawMoneyDomain = true;
+    }
+    if (MONEY_ARITH_OR_ROUNDING_RE.test(cleaned)) {
+      sawArithmeticOrRounding = true;
+    }
+    if (sawMoneyDomain && sawArithmeticOrRounding) return true;
+  }
+  return false;
+}
 const STRUCTURED_HELPER_ALREADY_USED_RE = /(?:\.\s*(?:sql|tables|table|jsonLd|yaml|jsonc|toml)\s*\(|\.\s*\$\s*\(|(?<![.\w])sql\s*\(|fs\s*\.\s*readJsonl\s*\(|::rows\[)/;
 const STRUCTURED_FILE_PATH_RE = /["'`]?([A-Za-z0-9_./-]+\.(?:jsonl|ndjson|jsonc|json|csv|html|htm|yaml|yml|toml)|\.cache\/web\/[A-Za-z0-9_./-]+)["'`]?/i;
 
@@ -362,31 +394,97 @@ function extractAddedShingles(lines: readonly string[]): string[] {
   return shingles;
 }
 
-function parseEditDeltaMetrics(editInput: string): {
+function parseEditDeltaMetrics(
+  editInput: string,
+  structuredEdits?: unknown,
+): {
   files: string[];
   addedLines: string[];
   removedLines: string[];
+  addedLinesByFile: Map<string, string[]>;
   deltaSloc: number;
   complexityDelta: number;
 } {
   const text = String(editInput ?? "");
   const files: string[] = [];
-  for (const m of text.matchAll(/^\[([^\]#]+)(?:#[0-9A-Za-z]+)?\]/gm)) {
-    const p = normalizePathKey(m[1] ?? "");
-    if (p) files.push(p);
-  }
   const addedLines: string[] = [];
   const removedLines: string[] = [];
+  const addedLinesByFile = new Map<string, string[]>();
+  let currentFile = "";
+  const pushAdded = (fileKey: string, lineText: string) => {
+    addedLines.push(lineText);
+    if (!fileKey) return;
+    let list = addedLinesByFile.get(fileKey);
+    if (!list) {
+      list = [];
+      addedLinesByFile.set(fileKey, list);
+    }
+    list.push(lineText);
+  };
+
   for (const line of text.split(/\r?\n/)) {
+    const hdr = /^\[([^\]#]+)(?:#[0-9A-Za-z]+)?\]/.exec(line);
+    if (hdr) {
+      const p = normalizePathKey(hdr[1] ?? "");
+      if (p) {
+        currentFile = p;
+        if (!files.includes(p)) files.push(p);
+        if (!addedLinesByFile.has(p)) addedLinesByFile.set(p, []);
+      }
+      continue;
+    }
     if (line.startsWith("+") && !line.startsWith("+++")) {
-      addedLines.push(line.slice(1));
+      pushAdded(currentFile, line.slice(1));
     } else if (line.startsWith("-") && !line.startsWith("---")) {
       removedLines.push(line.slice(1));
     }
   }
+
+  if (Array.isArray(structuredEdits)) {
+    for (const item of structuredEdits) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const p = normalizePathKey(String(rec.file ?? rec.path ?? ""));
+      if (!p) continue;
+      if (!files.includes(p)) files.push(p);
+      if (!addedLinesByFile.has(p)) addedLinesByFile.set(p, []);
+      const pushSnippet = (snippet: unknown) => {
+        if (typeof snippet !== "string" || !snippet) return;
+        for (const l of snippet.split(/\r?\n/)) pushAdded(p, l);
+      };
+      if (Array.isArray(rec.replace)) {
+        for (const r of rec.replace) {
+          if (Array.isArray(r) && typeof r[2] === "string") pushSnippet(r[2]);
+        }
+      }
+      if (Array.isArray(rec.insertAfter)) {
+        for (const r of rec.insertAfter) {
+          if (Array.isArray(r) && typeof r[1] === "string") pushSnippet(r[1]);
+        }
+      }
+      if (Array.isArray(rec.insertBefore)) {
+        for (const r of rec.insertBefore) {
+          if (Array.isArray(r) && typeof r[1] === "string") pushSnippet(r[1]);
+        }
+      }
+    }
+  }
   const deltaSloc = addedLines.length - removedLines.length;
   const complexityDelta = countComplexity(addedLines.join("\n")) - countComplexity(removedLines.join("\n"));
-  return { files, addedLines, removedLines, deltaSloc, complexityDelta };
+  return { files, addedLines, removedLines, addedLinesByFile, deltaSloc, complexityDelta };
+}
+
+function isSubagentEvalOrResearchReceipt(toolName: string, input: Record<string, unknown>, text: string): boolean {
+  const meta = [
+    typeof input.name === "string" ? input.name : "",
+    typeof input.agent === "string" ? input.agent : "",
+    typeof input.task === "string" ? input.task.slice(0, 400) : "",
+    typeof input.prompt === "string" ? input.prompt.slice(0, 400) : "",
+    text.slice(0, 1200),
+  ].join("\n");
+  if (SUBAGENT_EVAL_OR_RESEARCH_RE.test(meta)) return true;
+  // Any subagent report citing concrete file:line or diff verdicts benefits from firsthand verification.
+  return /\b[A-Za-z0-9_./-]+\.[a-z0-9]{1,5}:\d+\b/.test(text.slice(0, 1500));
 }
 
 function isSubagentHostReceipt(toolName: string, text: string, event: any): boolean {
@@ -464,6 +562,7 @@ export class SignalRingBuffer {
   private consecutiveEditTurns = 0;
   private lastVerifyOrGraphTurn = -999;
   private subagentReceiptsSinceReanchor = 0;
+  private lastSubagentReceiptEvalOrResearch = false;
   private readonly capacity: number;
 
   // Stage 2C 4-signal smart recommender state
@@ -545,6 +644,7 @@ export class SignalRingBuffer {
     this.consecutiveEditTurns = 0;
     this.lastVerifyOrGraphTurn = -999;
     this.subagentReceiptsSinceReanchor = 0;
+    this.lastSubagentReceiptEvalOrResearch = false;
     this.activeParkedDraft = null;
     this.lastReadPaths = [];
     this.lastEditPaths = [];
@@ -697,10 +797,14 @@ export class SignalRingBuffer {
     this.lastEditPaths = [];
     this.lastEditUsedResume = false;
     this.lastAdHocStructuredParse = null;
+    this.lastSubagentReceiptEvalOrResearch = false;
 
     // 1. Track subagent HostReceipts for boundary-reanchor-capsule
     if (!failed && isSubagentHostReceipt(toolName, text, event)) {
       this.subagentReceiptsSinceReanchor += 1;
+      if (isSubagentEvalOrResearchReceipt(toolName, input, text)) {
+        this.lastSubagentReceiptEvalOrResearch = true;
+      }
     }
     if (!failed && (toolName === "compress" || (toolName === "tools" && input.request === "compress"))) {
       this.subagentReceiptsSinceReanchor = 0;
@@ -791,7 +895,7 @@ export class SignalRingBuffer {
           this.lastGuessLoopFile = p;
           const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
           let addedHighRisk = false;
-          if (MONEY_SCALING_RE.test(body)) { cats.add("money"); addedHighRisk = true; }
+          if (hasMoneyScalingArithmetic(body.split(/\r?\n/))) { cats.add("money"); addedHighRisk = true; }
           if (PERSISTENCE_CONCURRENCY_RE.test(body)) { cats.add("persistence"); addedHighRisk = true; }
           if (addedHighRisk) {
             this.highRiskFiles.set(p, cats);
@@ -822,7 +926,7 @@ export class SignalRingBuffer {
         || resumeMatch?.[2]
         || "";
       this.lastEditUsedResume = Boolean(resumedDraftId);
-      const metrics = parseEditDeltaMetrics(editInput);
+      const metrics = parseEditDeltaMetrics(editInput, input.edits);
       const editedPaths = metrics.files.length > 0 ? metrics.files : extractEditedPaths(event);
       this.lastEditPaths = editedPaths.map((p) => normalizePathKey(p)).filter(Boolean);
 
@@ -900,14 +1004,20 @@ export class SignalRingBuffer {
           this.lastMutatedFileKey = p;
           this.lastToolTargetPath = p;
           this.lastToolTargetHash = f.lastHash;
+          // Strictly scope high-risk detection to THIS file's added/modified diff lines
+          // so a multi-file batch never cross-taints sibling files (e.g. audit.ts).
+          const fileAddedLines = metrics.addedLinesByFile.has(p)
+            ? metrics.addedLinesByFile.get(p)!
+            : (editedPaths.length === 1 ? metrics.addedLines : []);
+          const fileAddedBody = fileAddedLines.join("\n");
           if (!f.isTest) {
             anyNonTest = true;
             this.editsInGuessLoopByFile.set(p, (this.editsInGuessLoopByFile.get(p) ?? 0) + 1);
             this.lastGuessLoopFile = p;
             const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
             let addedHighRisk = false;
-            if (MONEY_SCALING_RE.test(addedBody)) { cats.add("money"); addedHighRisk = true; }
-            if (PERSISTENCE_CONCURRENCY_RE.test(addedBody)) { cats.add("persistence"); addedHighRisk = true; }
+            if (hasMoneyScalingArithmetic(fileAddedLines)) { cats.add("money"); addedHighRisk = true; }
+            if (PERSISTENCE_CONCURRENCY_RE.test(fileAddedBody)) { cats.add("persistence"); addedHighRisk = true; }
             if (addedHighRisk) {
               this.highRiskFiles.set(p, cats);
               this.highRiskTestsRanAfterEdit = false;
@@ -1251,6 +1361,7 @@ export class SignalRingBuffer {
         turnsSinceVerifyOrGraph,
       },
       subagentReceiptsSinceReanchor: this.subagentReceiptsSinceReanchor,
+      lastSubagentReceiptEvalOrResearch: this.lastSubagentReceiptEvalOrResearch,
       activeParkedDraft: this.activeParkedDraft
         ? {
             ...this.activeParkedDraft,
