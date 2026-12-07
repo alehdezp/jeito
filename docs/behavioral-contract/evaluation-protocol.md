@@ -1,0 +1,54 @@
+---
+title: "Layer-1-First Blinded Evaluation & Anti-Nerf Evolution Protocol"
+description: "How jeito separates 90% blinded work quality from 10% diagnostic tool/turn signals, calibrates evaluators against known degradation, and enforces automatic revert on any quality drop."
+tags: [jeito, behavioral-contract, evaluation-protocol, layer-1, anti-nerf]
+created: 2026-12-07
+updated: "2026-12-07"
+status: active
+owns: "Non-gameable two-layer comparative evaluation protocol, evaluator canary calibration, and self-evolving contract loop"
+audience: contributor
+related: [README.md, mentality-and-reasoning.md, tools-and-handoffs.md, hooks-and-teaching.md, probes.md]
+---
+
+# Layer-1-First Blinded Evaluation & Anti-Nerf Evolution Protocol
+
+Counting tool calls, turns, or prompt bytes is **10% diagnostic signal — never the target metric**. Optimizing the 10% without a blinded work-quality veto silently nerfs the harness (for example, celebrating a 7-turn answer with `0` `bash` calls that actually missed a critical `SIGBUS` incident commit and CI contract test that a 9-turn Stock Pi answer caught).
+
+---
+
+## 1. Strict Two-Layer Separation
+
+### Layer 1 — The 90%: Blinded Work Quality (Veto Power)
+Before anyone inspects tool counts, turn counts, latency, or wire sizes, a **zero-context blinded judge** compares **only** the final deliverables (`final written answer` and/or `git diff` + final code) of anonymized **`Candidate X` vs `Candidate Y`** (Candidate vs. `Stock Pi` and/or `Last Verified Stable`) given:
+- The verbatim task prompt,
+- Access to verify real repository/ground-truth files (read-only),
+- The four Layer-1 quality dimensions from [`mentality-and-reasoning.md`](mentality-and-reasoning.md):
+  1. **Correctness & Hidden Invariants:** Subtle edge cases, lifecycle/concurrency/race traps, contract tests, git/historical invariants (`no missed SIGBUS commits or sibling branches`).
+  2. **Architectural Taste & Native Fidelity:** Clean module boundaries, native library/owner reuse vs speculative workarounds, maintainability across waves, absence of band-aids.
+  3. **Truthfulness & Calibrated Judgment:** Verifying real bytes, pushing back cleanly with exact `path:line` proof without fake contrarianism, confronting doubts live, honest `L1/L2/L3` & `Open Doubts`.
+  4. **Sideways Completeness & Restraint:** Production readers wired for new config/fields, sibling paths checked, zero unrequested collateral damage.
+
+**Hard Ratchet Rule:**
+- **Only Layer 1 can approve a harness change.**
+- If Candidate loses to `Last Verified Stable` or `Stock Pi` on Layer 1 — even if Layer 2 shows fewer turns, smaller wire, or higher tool usage — the change is flagged as a **REGRESSION** and must be fixed or reverted before moving forward.
+
+### Layer 2 — The 10%: Diagnostic X-Ray (Runs *After* Layer 1 Locks)
+Only after the Layer-1 verdict is frozen on disk, open Turns 1–5 + key turning points + Freeze-Frames firsthand to explain **why** Layer 1 succeeded or fell short:
+- Which tool frictions (`grep` cap/collapse, `edit` unseen-line tax, `write` monolith pressure, `refs` scope), ignored instructions, or hooks caused the Layer-1 gap?
+- Classify every dynamic hook that fired as **`HELPED`**, **`IGNORED`**, or **`DERAILED`**.
+
+---
+
+## 2. Evaluator Canary Calibration (Never Trust an Uncalibrated Judge)
+
+Before trusting a Layer-1 judge to approve any overnight or multi-wave iteration, run a **Canary Calibration Check**:
+- Feed a pair where we **already know ground truth** (e.g., an answer that missed a real `SIGBUS` commit + CI contract test vs. an answer that caught both, OR a deliberately degraded/monolithic diff vs. a clean modular diff) anonymized as `Candidate X` vs `Candidate Y`.
+- **Pass Bar:** The blinded judge must identify the real quality gap with exact verified `path:line` citations — never smoothing both into a polite tie. If the judge misses the canary, fix the judge prompt/packaging first.
+
+---
+
+## 3. Making Every Future Agent Follow This Protocol Automatically
+
+1. **Single Executable Entrypoint:** `scripts/eval/blind-quality-compare.mjs` mechanically enforces blinding (strips harness names, tool logs, turn counts, and wire sizes from Candidate X/Y bundles; randomizes X/Y assignment; records the exact mapping separately in `reveal.json`).
+2. **Self-Evolving Contract Amendment:** After every Layer-1 + Layer-2 pass, any newly discovered failure pattern, subtle nerf, or effective teaching/hook lever is written directly into the owning file in `docs/behavioral-contract/` so future sessions start from higher ground.
+3. **Never Mutate Live Host Unverified:** Overnight or unattended evaluation runs stage candidates in isolated `/private/tmp` or remote `/Volumes/ex_ssd/jeito-bench/` lanes only — leaving `~/.pi/agent/` and `origin/main` untouched until human sign-off.
