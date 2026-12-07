@@ -248,47 +248,547 @@ const UNION_LITERAL_STOP_WORDS = new Set([
  * Extract `2..8` distinct non-trivial string literals (`length >= 3`) when a TS/JS
  * `type` alias, `enum`, or `as const` array declares a closed string-literal union.
  */
+/**
+ * Strip JS/TS `//` and `/* ... *\/` comments while preserving string/template/regex literals
+ * and 1:1 newline offsets.
+ */
+function stripJsTsCommentsPreservingStrings(source: string): string {
+  const out: string[] = [];
+  const len = source.length;
+  let i = 0;
+  let prevSig = "";
+  const templateExprBraces: number[] = [];
+  const canStartRegex = (ch: string): boolean =>
+    !ch || "=([,:;!&|?{}\n\r~^+-*%<>".includes(ch);
+
+  while (i < len) {
+    const ch = source[i]!;
+    const next = i + 1 < len ? source[i + 1]! : "";
+
+    // Single or double quoted string literal
+    if (ch === "'" || ch === "\"") {
+      const quote = ch;
+      out.push(ch);
+      i++;
+      while (i < len) {
+        const c = source[i]!;
+        out.push(c);
+        i++;
+        if (c === "\\" && i < len) {
+          out.push(source[i]!);
+          i++;
+          continue;
+        }
+        if (c === quote || c === "\n") break;
+      }
+      prevSig = quote;
+      continue;
+    }
+
+    // Template literal (handling nested `${ ... }` expressions)
+    if (ch === "`") {
+      out.push(ch);
+      i++;
+      while (i < len) {
+        const c = source[i]!;
+        if (c === "\\" && i + 1 < len) {
+          out.push(c, source[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (c === "$" && i + 1 < len && source[i + 1] === "{") {
+          out.push("${");
+          i += 2;
+          templateExprBraces.push(1);
+          prevSig = "{";
+          break;
+        }
+        out.push(c);
+        i++;
+        if (c === "`") {
+          prevSig = "`";
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Resume template literal when closing `${ ... }`
+    if (templateExprBraces.length > 0) {
+      if (ch === "{") {
+        templateExprBraces[templateExprBraces.length - 1]!++;
+        out.push(ch);
+        i++;
+        prevSig = "{";
+        continue;
+      }
+      if (ch === "}") {
+        templateExprBraces[templateExprBraces.length - 1]!--;
+        out.push(ch);
+        i++;
+        if (templateExprBraces[templateExprBraces.length - 1] === 0) {
+          templateExprBraces.pop();
+          while (i < len) {
+            const c = source[i]!;
+            if (c === "\\" && i + 1 < len) {
+              out.push(c, source[i + 1]!);
+              i += 2;
+              continue;
+            }
+            if (c === "$" && i + 1 < len && source[i + 1] === "{") {
+              out.push("${");
+              i += 2;
+              templateExprBraces.push(1);
+              prevSig = "{";
+              break;
+            }
+            out.push(c);
+            i++;
+            if (c === "`") {
+              prevSig = "`";
+              break;
+            }
+          }
+          continue;
+        }
+        prevSig = "}";
+        continue;
+      }
+    }
+
+    // Line comment `// ...`
+    if (ch === "/" && next === "/") {
+      out.push(" ", " ");
+      i += 2;
+      while (i < len && source[i] !== "\n" && source[i] !== "\r") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+
+    // Block comment `/* ... */`
+    if (ch === "/" && next === "*") {
+      out.push(" ", " ");
+      i += 2;
+      while (i < len) {
+        if (source[i] === "*" && i + 1 < len && source[i + 1] === "/") {
+          out.push(" ", " ");
+          i += 2;
+          break;
+        }
+        out.push(source[i] === "\n" || source[i] === "\r" ? source[i]! : " ");
+        i++;
+      }
+      continue;
+    }
+
+    // Regex literal `/pattern/flags` (avoid treating `//` inside `/https?:\/\//` as comment)
+    if (ch === "/" && next !== "/" && next !== "*" && canStartRegex(prevSig)) {
+      out.push(ch);
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = source[i]!;
+        out.push(c);
+        i++;
+        if (c === "\\" && i < len) {
+          out.push(source[i]!);
+          i++;
+          continue;
+        }
+        if (c === "[") { inClass = true; continue; }
+        if (c === "]") { inClass = false; continue; }
+        if (c === "\n") break;
+        if (c === "/" && !inClass) break;
+      }
+      prevSig = "/";
+      continue;
+    }
+
+    out.push(ch);
+    if (ch !== " " && ch !== "\t") prevSig = ch;
+    i++;
+  }
+  return out.join("");
+}
+
+function scanBalancedBracketBody(
+  text: string,
+  openIdx: number,
+  openChar: "[" | "{",
+  closeChar: "]" | "}",
+): { body: string; endIdx: number } | undefined {
+  if (text[openIdx] !== openChar) return undefined;
+  let depth = 1;
+  let i = openIdx + 1;
+  const len = text.length;
+  while (i < len && depth > 0) {
+    const ch = text[i]!;
+    if (ch === "'" || ch === "\"" || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < len) {
+        const c = text[i]!;
+        i++;
+        if (c === "\\" && i < len) { i++; continue; }
+        if (c === quote || (quote !== "`" && c === "\n")) break;
+      }
+      continue;
+    }
+    if (ch === openChar) depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return { body: text.slice(openIdx + 1, i), endIdx: i };
+      }
+    }
+    i++;
+  }
+  return undefined;
+}
+
+function splitTopLevelPipes(text: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "'" || ch === "\"" || ch === "`") {
+      const quote = ch;
+      cur += ch;
+      i++;
+      while (i < text.length) {
+        const c = text[i]!;
+        cur += c;
+        i++;
+        if (c === "\\" && i < text.length) { cur += text[i]!; i++; continue; }
+        if (c === quote || (quote !== "`" && c === "\n")) break;
+      }
+      continue;
+    }
+    if (ch === "(") depthParen++;
+    else if (ch === ")" && depthParen > 0) depthParen--;
+    else if (ch === "{") depthBrace++;
+    else if (ch === "}" && depthBrace > 0) depthBrace--;
+    else if (ch === "[") depthBracket++;
+    else if (ch === "]" && depthBracket > 0) depthBracket--;
+    else if (ch === "|" && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+      parts.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+    i++;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function extractCodeStringLiteralTokens(
+  source: string,
+  ext: string,
+): Array<{ value: string; line: number }> {
+  const tokens: Array<{ value: string; line: number }> = [];
+  const len = source.length;
+  const isHashCommentLang = ext === ".py" || ext === ".pyi" || ext === ".rb";
+  const isRust = ext === ".rs";
+  const isJsTs = /\.(?:[cm]?[jt]sx?|vue|svelte)$/i.test(ext);
+  let i = 0;
+  let line = 1;
+  let prevSig = "";
+  const templateExprBraces: number[] = [];
+  const canStartRegex = (ch: string): boolean =>
+    !ch || "=([,:;!&|?{}\n\r~^+-*%<>".includes(ch);
+
+  const readTemplateSegment = () => {
+    const startLine = line;
+    let buf = "";
+    let hasInterp = false;
+    while (i < len) {
+      const c = source[i]!;
+      if (c === "\\" && i + 1 < len) {
+        const nx = source[i + 1]!;
+        if (nx === "\n") line++;
+        buf += nx;
+        i += 2;
+        continue;
+      }
+      if (isJsTs && c === "$" && i + 1 < len && source[i + 1] === "{") {
+        hasInterp = true;
+        i += 2;
+        templateExprBraces.push(1);
+        prevSig = "{";
+        return;
+      }
+      if (c === "\n") line++;
+      if (c === "`") {
+        i++;
+        if (!hasInterp) tokens.push({ value: buf, line: startLine });
+        prevSig = "`";
+        return;
+      }
+      buf += c;
+      i++;
+    }
+  };
+
+  while (i < len) {
+    const ch = source[i]!;
+    const next = i + 1 < len ? source[i + 1]! : "";
+
+    if (ch === "\n") {
+      line++;
+      prevSig = "\n";
+      i++;
+      continue;
+    }
+
+    if (isHashCommentLang) {
+      if (ch === "#") {
+        while (i < len && source[i] !== "\n") i++;
+        continue;
+      }
+      if ((ch === "'" || ch === "\"") && source[i + 1] === ch && source[i + 2] === ch) {
+        const q = ch;
+        const startLine = line;
+        i += 3;
+        let buf = "";
+        while (i < len) {
+          if (source[i] === "\\" && i + 1 < len) {
+            if (source[i + 1] === "\n") line++;
+            buf += source[i + 1]!;
+            i += 2;
+            continue;
+          }
+          if (source[i] === q && source[i + 1] === q && source[i + 2] === q) {
+            i += 3;
+            break;
+          }
+          if (source[i] === "\n") line++;
+          buf += source[i]!;
+          i++;
+        }
+        tokens.push({ value: buf, line: startLine });
+        continue;
+      }
+      if (ch === "'" || ch === "\"") {
+        const q = ch;
+        const startLine = line;
+        i++;
+        let buf = "";
+        while (i < len) {
+          const c = source[i]!;
+          if (c === "\\" && i + 1 < len) {
+            buf += source[i + 1]!;
+            i += 2;
+            continue;
+          }
+          if (c === q) { i++; break; }
+          if (c === "\n") break;
+          buf += c;
+          i++;
+        }
+        tokens.push({ value: buf, line: startLine });
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    // Slash-comment languages
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < len && source[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < len) {
+        if (source[i] === "*" && i + 1 < len && source[i + 1] === "/") {
+          i += 2;
+          break;
+        }
+        if (source[i] === "\n") line++;
+        i++;
+      }
+      continue;
+    }
+    if (isJsTs && ch === "/" && next !== "/" && next !== "*" && canStartRegex(prevSig)) {
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = source[i]!;
+        if (c === "\\" && i + 1 < len) { i += 2; continue; }
+        if (c === "[") { inClass = true; i++; continue; }
+        if (c === "]") { inClass = false; i++; continue; }
+        if (c === "\n") break;
+        i++;
+        if (c === "/" && !inClass) break;
+      }
+      prevSig = "/";
+      continue;
+    }
+
+    if (templateExprBraces.length > 0) {
+      if (ch === "{") {
+        templateExprBraces[templateExprBraces.length - 1]!++;
+        prevSig = "{";
+        i++;
+        continue;
+      }
+      if (ch === "}") {
+        templateExprBraces[templateExprBraces.length - 1]!--;
+        i++;
+        if (templateExprBraces[templateExprBraces.length - 1] === 0) {
+          templateExprBraces.pop();
+          readTemplateSegment();
+          continue;
+        }
+        prevSig = "}";
+        continue;
+      }
+    }
+
+    if (ch === "\"" || (!isRust && ch === "'")) {
+      const q = ch;
+      const startLine = line;
+      i++;
+      let buf = "";
+      let closed = false;
+      while (i < len) {
+        const c = source[i]!;
+        if (c === "\\" && i + 1 < len) {
+          buf += source[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (c === q) {
+          i++;
+          closed = true;
+          break;
+        }
+        if (c === "\n") break;
+        buf += c;
+        i++;
+      }
+      if (closed) tokens.push({ value: buf, line: startLine });
+      prevSig = q;
+      continue;
+    }
+
+    if ((isJsTs || ext === ".go") && ch === "`") {
+      i++;
+      readTemplateSegment();
+      continue;
+    }
+
+    if (ch !== " " && ch !== "\t" && ch !== "\r") prevSig = ch;
+    i++;
+  }
+  return tokens;
+}
+
 export function extractUnionOrEnumStringLiterals(sourceText: string, symbolName: string): string[] {
   if (!sourceText || !symbolName) return [];
+  const cleanedSource = stripJsTsCommentsPreservingStrings(sourceText);
   const esc = escapeRe(symbolName);
-  let body: string | undefined;
-
-  // 1. `type Reviewer = 'alejandro' | 'adrian'` (single or multi-line up to `;` or blank line)
-  const typeRe = new RegExp(`(?:^|[\\r\\n])\\s*(?:export\\s+(?:declare\\s+)?)?type\\s+${esc}\\s*=\\s*([\\s\\S]{1,800}?)(?:;|\\r?\\n\\s*\\r?\\n|\\r?\\n\\s*(?:export|import|const|let|var|function|class|interface|type|enum)\\b|$)`);
-  const typeMatch = typeRe.exec(sourceText);
-  if (typeMatch?.[1]) {
-    body = typeMatch[1];
-  }
-
-  // 2. `enum Reviewer { Alejandro = 'alejandro', Adrian = 'adrian' }`
-  if (!body) {
-    const enumRe = new RegExp(`(?:^|[\\r\\n])\\s*(?:export\\s+(?:declare\\s+)?)?(?:const\\s+)?enum\\s+${esc}\\s*\\{([\\s\\S]{1,1200}?)\\}`);
-    const enumMatch = enumRe.exec(sourceText);
-    if (enumMatch?.[1]) body = enumMatch[1];
-  }
-
-  // 3. `const REVIEWERS = ['alejandro', 'adrian'] as const`
-  if (!body) {
-    const constRe = new RegExp(`(?:^|[\\r\\n])\\s*(?:export\\s+)?const\\s+${esc}(?:\\s*:[^=]+)?\\s*=\\s*\\[([\\s\\S]{1,800}?)\\]\\s*as\\s+const`);
-    const constMatch = constRe.exec(sourceText);
-    if (constMatch?.[1]) body = constMatch[1];
-  }
-
-  if (!body) return [];
-  // Strip line/block comments before extracting string literals
-  const cleaned = body.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\r\n]*/g, "");
   const literals: string[] = [];
   const seen = new Set<string>();
-  const litRe = /(['"`])([A-Za-z0-9_.:/-]{3,48})\1/g;
-  let m: RegExpExecArray | null;
-  while ((m = litRe.exec(cleaned)) !== null) {
-    const val = (m[2] ?? "").trim();
-    if (val.length < 3 || UNION_LITERAL_STOP_WORDS.has(val.toLowerCase())) continue;
+  const pushLiteral = (rawVal: string) => {
+    const val = rawVal.trim();
+    if (val.length < 3 || UNION_LITERAL_STOP_WORDS.has(val.toLowerCase())) return;
     if (!seen.has(val)) {
       seen.add(val);
       literals.push(val);
     }
+  };
+
+  // 1. `type Reviewer = 'alejandro' | 'adrian'` (comment-stripped, declaration-bounded, requires `|` union)
+  const typeHeaderRe = new RegExp(
+    `(?:^|[\\r\\n])\\s*(?:export\\s+(?:declare\\s+)?)?type\\s+${esc}(?:\\s*<[^>{}\\r\\n]*>)?\\s*=\\s*`,
+    "g",
+  );
+  let hm: RegExpExecArray | null;
+  while ((hm = typeHeaderRe.exec(cleanedSource)) !== null) {
+    const startIdx = hm.index + hm[0].length;
+    const slice = cleanedSource.slice(startIdx, startIdx + 1200);
+    const stopRe = /;|\r?\n\s*\r?\n|\r?\n\s*(?:export|import|const|let|var|async|function|class|interface|type|enum|default|declare|abstract|namespace|module|return|if|for|while|switch|try)\b/;
+    const stopMatch = stopRe.exec(slice);
+    const rawBody = (stopMatch ? slice.slice(0, stopMatch.index) : slice).trim();
+    if (!rawBody || !rawBody.includes("|")) continue;
+    const arms = splitTopLevelPipes(rawBody).map(a => a.trim()).filter(Boolean);
+    if (arms.length < 2) continue;
+    const exactLitRe = /^(['"`])([A-Za-z0-9_.:/-]{3,48})\1$/;
+    const stmtGuardRe = /^(?:async\s+)?(?:function|const|let|var|class|import|export|return)\b/;
+    let invalidBody = false;
+    const candidateVals: string[] = [];
+    for (const arm of arms) {
+      const strippedArm = arm.replace(/^\(([\s\S]*)\)$/, "$1").trim();
+      if (stmtGuardRe.test(strippedArm)) {
+        invalidBody = true;
+        break;
+      }
+      const lm = exactLitRe.exec(strippedArm);
+      if (lm?.[2]) {
+        candidateVals.push(lm[2]);
+      } else if (strippedArm.includes("{") && !/^string\s*&\s*\{\s*\}$/.test(strippedArm)) {
+        invalidBody = true;
+        break;
+      }
+    }
+    if (!invalidBody && candidateVals.length >= 2) {
+      for (const v of candidateVals) pushLiteral(v);
+      break;
+    }
   }
+
+  // 2. `enum Reviewer { Alejandro = 'alejandro', Adrian = 'adrian' }` (balanced `{ ... }`)
+  if (literals.length === 0) {
+    const enumHeaderRe = new RegExp(
+      `(?:^|[\\r\\n])\\s*(?:export\\s+(?:declare\\s+)?)?(?:const\\s+)?enum\\s+${esc}\\s*\\{`,
+      "g",
+    );
+    const em = enumHeaderRe.exec(cleanedSource);
+    if (em) {
+      const openBrace = em.index + em[0].length - 1;
+      const balanced = scanBalancedBracketBody(cleanedSource, openBrace, "{", "}");
+      if (balanced) {
+        const litRe = /(['"`])([A-Za-z0-9_.:/-]{3,48})\1/g;
+        let m: RegExpExecArray | null;
+        while ((m = litRe.exec(balanced.body)) !== null) {
+          if (m[2]) pushLiteral(m[2]);
+        }
+      }
+    }
+  }
+
+  // 3. `const REVIEWERS = ['alejandro', 'adrian'] as const` (strictly balanced `[ ... ]` followed by `as const`)
+  if (literals.length === 0) {
+    const constHeaderRe = new RegExp(
+      `(?:^|[\\r\\n])\\s*(?:export\\s+)?const\\s+${esc}(?:\\s*:[^=\\r\\n]+)?\\s*=\\s*\\[`,
+      "g",
+    );
+    let cm: RegExpExecArray | null;
+    while ((cm = constHeaderRe.exec(cleanedSource)) !== null) {
+      const openBracket = cm.index + cm[0].length - 1;
+      const balanced = scanBalancedBracketBody(cleanedSource, openBracket, "[", "]");
+      if (!balanced) continue;
+      const afterBracket = cleanedSource.slice(balanced.endIdx + 1, balanced.endIdx + 48);
+      if (!/^\s*(?:as\s+const|satisfies\s+readonly)\b/.test(afterBracket)) continue;
+      const litRe = /(['"`])([A-Za-z0-9_.:/-]{3,48})\1/g;
+      let m: RegExpExecArray | null;
+      while ((m = litRe.exec(balanced.body)) !== null) {
+        if (m[2]) pushLiteral(m[2]);
+      }
+      if (literals.length > 0) break;
+    }
+  }
+
   if (literals.length < 2 || literals.length > 8) return [];
   return literals;
 }
@@ -329,6 +829,7 @@ async function scanUnionLiteralFootprint(params: {
         "--no-heading",
         "--color=never",
         "-S",
+        "-g", RG_CODE_GLOB,
         "-g", "!node_modules/**",
         "-g", "!.git/**",
         "-g", "!dist/**",
@@ -352,32 +853,47 @@ async function scanUnionLiteralFootprint(params: {
   if (!stdout) {
     return { symbol, members, coOccurringFiles: [], singleMemberFileCount: 0 };
   }
-  const memberExtractRe = new RegExp(`['"\`](${alt})['"\`]`, "g");
-  const byCanon = new Map<string, { display: string; members: Set<string>; lines: Set<number> }>();
+  const memberSet = new Set(members);
+  const candidateCanonFiles = new Map<string, string>();
   for (const rawLine of stdout.split(/\r?\n/)) {
     if (!rawLine) continue;
     const m = /^(.+?):(\d+):(.*)$/.exec(rawLine);
     if (!m) continue;
     const absFile = resolve(projectRoot, m[1]!);
-    const lineNum = Number(m[2]);
-    const lineText = m[3] ?? "";
-    if (!Number.isFinite(lineNum)) continue;
     let canonFile = absFile;
     try { canonFile = canonicalExistingPath(absFile); } catch {}
-    let entry = byCanon.get(canonFile);
-    if (!entry) {
+    if (!CODE_SOURCE_EXT_RE.test(canonFile)) continue;
+    if (!candidateCanonFiles.has(canonFile)) {
       const rel = relative(cwd, canonFile).replace(/\\/g, "/");
       const display = rel && !rel.startsWith("..") ? rel : relative(projectRoot, canonFile).replace(/\\/g, "/");
-      entry = { display, members: new Set(), lines: new Set() };
-      byCanon.set(canonFile, entry);
+      candidateCanonFiles.set(canonFile, display);
     }
-    memberExtractRe.lastIndex = 0;
-    let lm: RegExpExecArray | null;
-    while ((lm = memberExtractRe.exec(lineText)) !== null) {
-      if (lm[1]) {
-        entry.members.add(lm[1]);
-        if (entry.lines.size < 8) entry.lines.add(lineNum);
+  }
+  const byCanon = new Map<string, { display: string; members: Set<string>; lines: Set<number> }>();
+  let scannedCandidates = 0;
+  for (const [canonFile, display] of candidateCanonFiles) {
+    if (scannedCandidates >= 250 || signal?.aborted) break;
+    scannedCandidates++;
+    let text: string;
+    try {
+      const st = statSync(canonFile);
+      if (!st.isFile() || st.size > 512 * 1024) continue;
+      text = readFileSync(canonFile, "utf8");
+    } catch {
+      continue;
+    }
+    const extDotIdx = canonFile.lastIndexOf(".");
+    const ext = extDotIdx >= 0 ? canonFile.slice(extDotIdx).toLowerCase() : "";
+    const tokens = extractCodeStringLiteralTokens(text, ext);
+    let entry: { display: string; members: Set<string>; lines: Set<number> } | undefined;
+    for (const tok of tokens) {
+      if (!memberSet.has(tok.value)) continue;
+      if (!entry) {
+        entry = { display, members: new Set(), lines: new Set() };
+        byCanon.set(canonFile, entry);
       }
+      entry.members.add(tok.value);
+      if (entry.lines.size < 8) entry.lines.add(tok.line);
     }
   }
   const coOccurringFiles: UnionFootprintFile[] = [];

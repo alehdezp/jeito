@@ -166,8 +166,9 @@ async function ensureGraphWarmForQuery(root: string, signal?: AbortSignal): Prom
   if (!isSafeGraphSyncRoot(root)) return false;
   try {
     const st = await graphSyncWithPiNav({ root, statusOnly: true, timeoutMs: 800, signal });
-    if (st && "ready" in st && st.ready) return true;
-    const synced = await graphSyncWithPiNav({ root, timeoutMs: 6_000, signal });
+    const indexedFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+    if (st && "ready" in st && st.ready && indexedFiles > 0) return true;
+    const synced = await graphSyncWithPiNav({ root, timeoutMs: 8_000, signal });
     return Boolean(synced && "ok" in synced && synced.ok);
   } catch {
     return false;
@@ -284,8 +285,9 @@ async function syncDirtyGraphTargetsIfNeeded(params: {
 
   if (params.checkGitDirty) {
     const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 800, signal }).catch(() => undefined);
-    if (!st || !("ready" in st) || !st.ready) {
-      await graphSyncWithPiNav({ root: canonRoot, timeoutMs: 6_000, signal }).catch(() => undefined);
+    const indexedFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+    if (!st || !("ready" in st) || !st.ready || indexedFiles === 0) {
+      await graphSyncWithPiNav({ root: canonRoot, timeoutMs: 8_000, signal }).catch(() => undefined);
       return;
     }
     const lastSyncEpochMs = typeof st.lastSyncEpochMs === "number" ? st.lastSyncEpochMs : 0;
@@ -327,6 +329,15 @@ async function syncDirtyGraphTargetsIfNeeded(params: {
           }
         }
       } catch {}
+    }
+  } else {
+    // Never run a partial `paths: [...]` sync onto a cold graph.sqlite — that would create
+    // an incomplete DB containing only the seed files and leave all bridge files unindexed!
+    const st = await graphSyncWithPiNav({ root: canonRoot, statusOnly: true, timeoutMs: 800, signal }).catch(() => undefined);
+    const indexedFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
+    if (!st || !("ready" in st) || !st.ready || indexedFiles === 0) {
+      await graphSyncWithPiNav({ root: canonRoot, timeoutMs: 8_000, signal }).catch(() => undefined);
+      return;
     }
   }
 
@@ -757,6 +768,10 @@ export async function buildMultiQuerySubgraphFusion(params: {
   const ledger: SessionSeenLedger = getSessionSeenLedger(params.sessionId);
   if (params.branchEntries) ledger.syncBranchCompressMarker(params.branchEntries);
 
+  // Warm cold graph.sqlite in parallel with seed resolution so Turn-1 `refs({ queries })`
+  // never hits `[UNINDEXED]` or misses co-localization neighbor edges!
+  const warmPromise = ensureGraphWarmForQuery(canonRoot, params.signal);
+
   // Batch-resolve all 2..5 seeds in parallel
   interface PendingSeed extends FusionSeedResolved {
     candidates?: FusionSeedCandidate[];
@@ -786,6 +801,7 @@ export async function buildMultiQuerySubgraphFusion(params: {
       return { id, query: q, resolved: false, disjoint: true };
     }),
   );
+  await warmPromise;
 
   // Co-localized seed disambiguation: score ambiguous candidates by directory & import
   // proximity to unambiguous sibling seeds in the same `queries[]` batch.
@@ -931,6 +947,35 @@ export async function buildMultiQuerySubgraphFusion(params: {
           timeoutMs: 3_000,
           signal: params.signal,
         }).catch(() => undefined);
+      }
+    } else if (
+      Array.isArray(native.unindexedSeeds)
+      && native.unindexedSeeds.length > 0
+      && isSafeGraphSyncRoot(canonRoot)
+    ) {
+      const unindexedIds = new Set(native.unindexedSeeds.map(String));
+      const missingRels = validSeeds
+        .filter(s => unindexedIds.has(s.id) && s.repoRelPath)
+        .map(s => s.repoRelPath!);
+      if (missingRels.length > 0) {
+        await graphSyncWithPiNav({
+          root: canonRoot,
+          paths: missingRels,
+          skipUnchanged: false,
+          timeoutMs: 4_000,
+          signal: params.signal,
+        }).catch(() => undefined);
+        const retried = await graphQueryWithPiNav<Record<string, any>>({
+          root: canonRoot,
+          op: "subgraph_fusion",
+          seeds: payload,
+          maxDepth: 3,
+          timeoutMs: 3_000,
+          signal: params.signal,
+        }).catch(() => undefined);
+        if (retried && retried.ready !== false) {
+          native = retried;
+        }
       }
     }
   }

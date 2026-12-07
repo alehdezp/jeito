@@ -383,7 +383,7 @@ function renderProgress(progress: LspProgress): string {
 /** The core owns the verdicts; only this public boundary can budget the complete returned text. */
 function fitLspReply(files: LspFileResult[], normalizations: string[]): string {
   const totalDiagnostics = files.reduce((sum, file) => sum + file.diagnostics.length, 0);
-  const statuses = ["diagnostics", "clean", "unconfirmed", "unsupported", "unavailable", "skipped"] as const;
+  const statuses = ["diagnostics", "error", "clean", "unconfirmed", "unsupported", "unavailable", "skipped"] as const;
   const verdicts = statuses.map(status => `${status}=${files.filter(file => file.status === status).length}`).join(" ");
   const suffix = normalizations.length ? `\n\nCall normalization: ${[...new Set(normalizations)].join("; ")}.` : "";
   const retry = files.some(file => file.status === "unconfirmed")

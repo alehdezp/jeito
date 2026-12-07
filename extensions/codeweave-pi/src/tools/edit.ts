@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { StringDecoder } from "node:string_decoder";
 import { computeDigest, computeTag, snapshots, type SnapshotBlock } from "../core/snapshot-store.ts";
 import { canonicalMutationPath, expandTilde } from "../core/path-resolve.ts";
 import { resolveToolCwd } from "../core/path-resolve.ts";
@@ -288,6 +289,33 @@ function stripAnsiSgr(text: string): string {
   return text.replace(ANSI_SGR_RE, "");
 }
 
+/**
+ * UTF-16 surrogate-safe string slice: never splits a surrogate pair (`\uD800..\uDBFF` + `\uDC00..\uDFFF`),
+ * preventing unpaired lone surrogates in bounded tool output.
+ */
+export function sliceUtf16Safe(str: string, start?: number, end?: number): string {
+  const len = str.length;
+  let s = start === undefined ? 0 : start < 0 ? Math.max(0, len + start) : Math.min(len, start);
+  let e = end === undefined ? len : end < 0 ? Math.max(0, len + end) : Math.min(len, end);
+  if (s >= e) return "";
+  if (s > 0 && s < len) {
+    const c = str.charCodeAt(s);
+    const prev = str.charCodeAt(s - 1);
+    if (c >= 0xdc00 && c <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+      s++;
+    }
+  }
+  if (e > s && e < len) {
+    const last = str.charCodeAt(e - 1);
+    const next = str.charCodeAt(e);
+    if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      e--;
+    }
+  }
+  if (s >= e) return "";
+  return str.slice(s, e);
+}
+
 async function runEditVerifyCommand(command: string, cwd: string, signal?: AbortSignal): Promise<EditVerifyResult> {
   return new Promise((resolvePromise) => {
     let settled = false;
@@ -295,10 +323,15 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
     let headOut = "";
     let tailOut = "";
     let anchorOut = "";
+    let anchorErrorLine = "";
     let anchorCarry: string[] = [];
     let anchorPostLinesLeft = 0;
     let anchorCaptured = false;
     let overflowed = false;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    let stdoutPendingLine = "";
+    let stderrPendingLine = "";
     const { FORCE_COLOR: _fc, ...cleanEnv } = process.env;
     const env: NodeJS.ProcessEnv = /\bFORCE_COLOR\b/.test(command)
       ? { ...process.env }
@@ -330,26 +363,40 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
     };
     const VERIFY_TAIL_RETAIN = 4_096;
     const VERIFY_ANCHOR_RETAIN = 3_072;
-    const append = (chunk: Buffer | string) => {
-      const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const ingestLine = (ln: string) => {
       if (!anchorCaptured || anchorPostLinesLeft > 0) {
-        const chunkLines = str.split("\n");
-        for (const ln of chunkLines) {
-          if (!anchorCaptured) {
-            anchorCarry.push(ln);
-            if (anchorCarry.length > 6) anchorCarry.shift();
-            if (VERIFY_FIRST_ERROR_RE.test(ln)) {
-              anchorCaptured = true;
-              anchorOut = anchorCarry.join("\n");
-              anchorPostLinesLeft = 8;
-            }
-          } else if (anchorPostLinesLeft > 0) {
-            if (anchorOut.length + ln.length + 1 <= VERIFY_ANCHOR_RETAIN) {
-              anchorOut += `\n${ln}`;
-            }
-            anchorPostLinesLeft--;
+        if (!anchorCaptured) {
+          anchorCarry.push(ln);
+          if (anchorCarry.length > 6) anchorCarry.shift();
+          if (VERIFY_FIRST_ERROR_RE.test(ln)) {
+            anchorCaptured = true;
+            anchorErrorLine = ln.trim();
+            const pre = anchorCarry.slice(0, -1).map(l => (l.length > 240 ? sliceUtf16Safe(l, 0, 240) : l));
+            const matchedBounded = ln.length > VERIFY_ANCHOR_RETAIN ? sliceUtf16Safe(ln, 0, VERIFY_ANCHOR_RETAIN) : ln;
+            const joined = [...pre, matchedBounded].join("\n");
+            anchorOut = joined.length > VERIFY_ANCHOR_RETAIN
+              ? sliceUtf16Safe(joined, joined.length - VERIFY_ANCHOR_RETAIN)
+              : joined;
+            anchorPostLinesLeft = 8;
           }
+        } else if (anchorPostLinesLeft > 0) {
+          const remainingAnchor = VERIFY_ANCHOR_RETAIN - anchorOut.length - 1;
+          if (remainingAnchor > 0) {
+            anchorOut += `\n${ln.length > remainingAnchor ? sliceUtf16Safe(ln, 0, remainingAnchor) : ln}`;
+          }
+          anchorPostLinesLeft--;
         }
+      }
+    };
+    const appendText = (str: string, stream: "stdout" | "stderr") => {
+      if (!str) return;
+      if (!anchorCaptured || anchorPostLinesLeft > 0) {
+        const combined = (stream === "stdout" ? stdoutPendingLine : stderrPendingLine) + str;
+        const parts = combined.split("\n");
+        const trailing = parts.pop() ?? "";
+        if (stream === "stdout") stdoutPendingLine = trailing;
+        else stderrPendingLine = trailing;
+        for (const ln of parts) ingestLine(ln);
       }
       if (!overflowed && headOut.length + str.length <= EDIT_VERIFY_MAX_BYTES) {
         headOut += str;
@@ -357,24 +404,40 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
       }
       if (!overflowed) {
         const remaining = Math.max(0, EDIT_VERIFY_MAX_BYTES - headOut.length);
-        headOut += str.slice(0, remaining);
-        tailOut = (headOut.slice(-VERIFY_TAIL_RETAIN) + str.slice(remaining)).slice(-VERIFY_TAIL_RETAIN);
+        headOut += sliceUtf16Safe(str, 0, remaining);
+        tailOut = sliceUtf16Safe(sliceUtf16Safe(headOut, -VERIFY_TAIL_RETAIN) + sliceUtf16Safe(str, remaining), -VERIFY_TAIL_RETAIN);
         overflowed = true;
       } else {
-        tailOut = (tailOut + str).slice(-VERIFY_TAIL_RETAIN);
+        tailOut = sliceUtf16Safe(tailOut + str, -VERIFY_TAIL_RETAIN);
       }
     };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      appendText(typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk), "stdout");
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      appendText(typeof chunk === "string" ? chunk : stderrDecoder.write(chunk), "stderr");
+    });
     const finish = (exitCode: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      const flushOut = stdoutDecoder.end();
+      if (flushOut) appendText(flushOut, "stdout");
+      const flushErr = stderrDecoder.end();
+      if (flushErr) appendText(flushErr, "stderr");
+      if (stdoutPendingLine) { ingestLine(stdoutPendingLine); stdoutPendingLine = ""; }
+      if (stderrPendingLine) { ingestLine(stderrPendingLine); stderrPendingLine = ""; }
       let rawOut: string;
       if (overflowed) {
-        const headPart = headOut.slice(0, Math.max(0, EDIT_VERIFY_MAX_BYTES - VERIFY_TAIL_RETAIN));
-        const needAnchor = anchorOut && !headPart.includes(anchorOut.slice(0, 80)) && !tailOut.includes(anchorOut.slice(0, 80));
+        const headPart = sliceUtf16Safe(headOut, 0, Math.max(0, EDIT_VERIFY_MAX_BYTES - VERIFY_TAIL_RETAIN));
+        const anchorProbe = sliceUtf16Safe(anchorErrorLine || anchorOut.trim(), 0, 160);
+        const needAnchor = Boolean(
+          anchorOut
+          && anchorProbe
+          && !headPart.includes(anchorProbe)
+          && !tailOut.includes(anchorProbe),
+        );
         rawOut = needAnchor
           ? `${headPart}\n...[verify middle omitted — first failure anchor]...\n${anchorOut}\n...[verify middle omitted]...\n${tailOut}`
           : `${headPart}\n...[verify middle omitted]...\n${tailOut}`;
@@ -393,11 +456,11 @@ async function runEditVerifyCommand(command: string, cwd: string, signal?: Abort
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => { timedOut = true; killTree(); finish(null); }, EDIT_VERIFY_TIMEOUT_MS);
     timer.unref?.();
-    child.once("error", (err) => {
-      append(err.message);
+    (child as unknown as NodeJS.EventEmitter).once("error", (err: Error) => {
+      appendText(err.message, "stderr");
       finish(null);
     });
-    child.once("close", (code) => finish(code));
+    (child as unknown as NodeJS.EventEmitter).once("close", (code: number | null) => finish(code));
   });
 }
 
@@ -420,29 +483,33 @@ export function boundVerifyOutput(output: string, ok: boolean): string {
     }
     if (errLineIdx >= 0) {
       const startLine = Math.max(0, errLineIdx - 5);
-      const endLine = Math.min(lines.length - 1, errLineIdx + 5);
       let anchorOffset = 0;
       for (let i = 0; i < startLine; i++) anchorOffset += lines[i]!.length + 1;
-      let anchorMinEnd = anchorOffset;
-      for (let i = startLine; i <= endLine; i++) anchorMinEnd += lines[i]!.length + 1;
+      let errLineOffset = anchorOffset;
+      for (let i = startLine; i < errLineIdx; i++) errLineOffset += lines[i]!.length + 1;
+      const effectiveAnchorStart =
+        errLineOffset - anchorOffset >= Math.floor(VERIFY_FAIL_ANCHOR_WINDOW * 0.75)
+          ? errLineOffset
+          : anchorOffset;
       const tailStart = Math.max(0, output.length - VERIFY_FAIL_TAIL);
-      const headEnd = Math.min(VERIFY_FAIL_HEAD, anchorOffset);
-      const headSlice = headEnd > 0 && anchorOffset > VERIFY_FAIL_HEAD
-        ? `${output.slice(0, headEnd)}\n...[verify ${startLine} leading line(s) omitted — first failure anchor]...\n`
+      const headEnd = Math.min(VERIFY_FAIL_HEAD, effectiveAnchorStart);
+      const headSlice = headEnd > 0 && effectiveAnchorStart > VERIFY_FAIL_HEAD
+        ? `${sliceUtf16Safe(output, 0, headEnd)}\n...[verify ${startLine} leading line(s) omitted — first failure anchor]...\n`
         : startLine > 0
           ? `...[verify ${startLine} leading line(s) omitted]...\n`
           : "";
-      if (anchorOffset < tailStart) {
-        const anchorEnd = Math.min(tailStart, Math.max(anchorMinEnd, anchorOffset + VERIFY_FAIL_ANCHOR_WINDOW));
+      if (effectiveAnchorStart < tailStart) {
+        // Strictly cap anchor span at effectiveAnchorStart + VERIFY_FAIL_ANCHOR_WINDOW (never emit 36KB+ single lines!)
+        const anchorEnd = Math.min(tailStart, effectiveAnchorStart + VERIFY_FAIL_ANCHOR_WINDOW);
         if (anchorEnd >= tailStart) {
-          return `${headSlice}${output.slice(anchorOffset)}\n${VERIFY_FRAME_SEARCH_HINT}`;
+          return `${headSlice}${sliceUtf16Safe(output, effectiveAnchorStart)}\n${VERIFY_FRAME_SEARCH_HINT}`;
         }
-        return `${headSlice}${output.slice(anchorOffset, anchorEnd)}\n...[verify middle omitted]...\n${output.slice(tailStart)}\n${VERIFY_FRAME_SEARCH_HINT}`;
+        return `${headSlice}${sliceUtf16Safe(output, effectiveAnchorStart, anchorEnd)}\n...[verify middle omitted]...\n${sliceUtf16Safe(output, tailStart)}\n${VERIFY_FRAME_SEARCH_HINT}`;
       }
     }
-    return `${output.slice(0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${output.slice(-VERIFY_REPLY_TAIL)}\n${VERIFY_FRAME_SEARCH_HINT}`;
+    return `${sliceUtf16Safe(output, 0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${sliceUtf16Safe(output, -VERIFY_REPLY_TAIL)}\n${VERIFY_FRAME_SEARCH_HINT}`;
   }
-  return `${output.slice(0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${output.slice(-VERIFY_REPLY_TAIL)}`;
+  return `${sliceUtf16Safe(output, 0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${sliceUtf16Safe(output, -VERIFY_REPLY_TAIL)}`;
 }
 
 function normalizeEditWithExtras(raw: unknown): unknown {

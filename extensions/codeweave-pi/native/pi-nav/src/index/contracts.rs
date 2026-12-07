@@ -171,6 +171,25 @@ fn push_http_contract(
     line: u32,
     col: u32,
 ) {
+    if let Some(after_excl) = method.strip_prefix("ANY!") {
+        let mut excl: Vec<&'static str> = after_excl
+            .split(',')
+            .filter_map(normalize_http_method)
+            .filter(|&m| m != "ANY")
+            .collect();
+        excl.sort_unstable();
+        excl.dedup();
+        let Some(route) = normalize_http_route(raw_route) else {
+            return;
+        };
+        let key = if excl.is_empty() {
+            format!("ANY:{route}")
+        } else {
+            format!("ANY!{}:{route}", excl.join(","))
+        };
+        push_contract(raw_refs, rel_path, nodes, is_server_handler, "http", &key, line, col);
+        return;
+    }
     let Some(m) = normalize_http_method(method) else {
         return;
     };
@@ -181,12 +200,139 @@ fn push_http_contract(
     push_contract(raw_refs, rel_path, nodes, is_server_handler, "http", &key, line, col);
 }
 
+fn strip_outer_balanced_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth: i32 = 0;
+        let mut in_quote: u8 = 0;
+        let mut escaped = false;
+        let mut closes_at_end = true;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if in_quote != 0 {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    continue;
+                }
+                if b == in_quote {
+                    in_quote = 0;
+                }
+                continue;
+            }
+            if b == b'\'' || b == b'"' || b == b'`' {
+                in_quote = b;
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    closes_at_end = false;
+                    break;
+                }
+            }
+        }
+        if closes_at_end && depth == 0 {
+            s = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn find_top_level_fallback_op(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth_paren: i32 = 0;
+    let mut depth_bracket: i32 = 0;
+    let mut depth_brace: i32 = 0;
+    let mut in_quote: u8 = 0;
+    let mut escaped = false;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if in_quote != 0 {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == in_quote {
+                in_quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            in_quote = b;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = (depth_paren - 1).max(0),
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = (depth_bracket - 1).max(0),
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = (depth_brace - 1).max(0),
+            b'?' if bytes[i + 1] == b'?' && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                return Some(i);
+            }
+            b'|' if bytes[i + 1] == b'|' && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unwrap_http_expr_text(raw: &str) -> &str {
+    let mut s = raw.trim().trim_start_matches('&').trim();
+    for _ in 0..6 {
+        let prev = s;
+        s = strip_outer_balanced_parens(s);
+        s = s.trim().trim_end_matches('!').trim();
+        if let Some(idx) = find_top_level_fallback_op(s) {
+            s = s[..idx].trim();
+        }
+        if let Some(before_as) = s.strip_suffix(" as string").or_else(|| s.strip_suffix(" as any")) {
+            s = before_as.trim();
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
 fn is_http_method_expr_text(raw: &str) -> bool {
-    let t = raw.trim().trim_start_matches('&').trim();
+    let t = unwrap_http_expr_text(raw);
     if t.is_empty() || t.len() > 80 {
         return false;
     }
+    // Unwrap `.toUpperCase()` / `.toLowerCase()` / `.upper()` on parenthesized/nullish receiver like `(req.method ?? "").toUpperCase()`
     let low = t.to_ascii_lowercase();
+    for suffix in [".touppercase()", "?.touppercase()", ".tolowercase()", "?.tolowercase()", ".upper()", ".lower()"] {
+        if let Some(recv_len) = low.len().checked_sub(suffix.len()) {
+            if low.ends_with(suffix) {
+                return is_http_method_expr_text(&t[..recv_len]);
+            }
+        }
+    }
     if matches!(
         low.as_str(),
         "method" | "httpmethod" | "http_method" | "reqmethod" | "req_method"
@@ -203,11 +349,28 @@ fn is_http_method_expr_text(raw: &str) -> bool {
 }
 
 fn is_http_path_expr_text(raw: &str) -> bool {
-    let t = raw.trim().trim_start_matches('&').trim();
-    if t.is_empty() || t.len() > 100 {
+    let t = unwrap_http_expr_text(raw);
+    if t.is_empty() || t.len() > 120 {
         return false;
     }
+    // Unwrap trailing `.split(...)[0]` / `?.split(...)[0]` / `.trim()` on parenthesized or nullish receivers
+    // e.g. `(req.url ?? "").split("?")[0]` or `(req.url || "/").split("?")[0]`
+    for marker in ["?.split(", ".split("] {
+        if let Some(pos) = t.rfind(marker) {
+            let recv = t[..pos].trim();
+            if !recv.is_empty() && is_http_path_expr_text(recv) {
+                return true;
+            }
+        }
+    }
     let low = t.to_ascii_lowercase();
+    for suffix in [".trim()", "?.trim()", ".tolowercase()", "?.tolowercase()"] {
+        if let Some(recv_len) = low.len().checked_sub(suffix.len()) {
+            if low.ends_with(suffix) {
+                return is_http_path_expr_text(&t[..recv_len]);
+            }
+        }
+    }
     if matches!(
         low.as_str(),
         "url" | "pathname" | "path" | "reqpath" | "req_path" | "requrl" | "req_url" | "route" | "rawpath"
@@ -266,52 +429,96 @@ fn collect_condition_http_parts(
     node: tree_sitter::Node,
     bytes: &[u8],
     methods: &mut Vec<&'static str>,
+    excluded_methods: &mut Vec<&'static str>,
     routes: &mut Vec<(String, u32, u32)>,
 ) {
-    let mut stack = vec![node];
-    while let Some(cur) = stack.pop() {
+    let mut stack = vec![(node, false)];
+    while let Some((cur, negated)) = stack.pop() {
         if cur.is_error() || cur.is_missing() {
             continue;
         }
         match cur.kind() {
+            "unary_expression" | "not_operator" => {
+                let is_not = cur.kind() == "not_operator"
+                    || cur
+                        .child_by_field_name("operator")
+                        .map(|n| text_of(n, bytes).trim() == "!")
+                        .unwrap_or_else(|| text_of(cur, bytes).trim_start().starts_with('!'));
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push((ch, if is_not { !negated } else { negated }));
+                }
+                continue;
+            }
             "binary_expression" | "comparison_operator" => {
                 let left = cur.child_by_field_name("left").or_else(|| cur.named_child(0));
                 let right = cur.child_by_field_name("right").or_else(|| cur.named_child(1));
-                let op = cur.child_by_field_name("operator").map(|n| text_of(n, bytes).trim()).unwrap_or("");
-                let is_eq = op.is_empty() || matches!(op, "===" | "==" | "!==" | "!=");
+                let mut op_owned = cur
+                    .child_by_field_name("operator")
+                    .map(|n| text_of(n, bytes).trim().to_string());
+                if op_owned.is_none() && cur.kind() == "comparison_operator" {
+                    // tree-sitter-python exposes comparison operators (`==`, `!=`, `in`, `not in`)
+                    // as anonymous (non-named) children rather than a named `"operator"` field.
+                    let mut c = cur.walk();
+                    let mut parts: Vec<&str> = Vec::new();
+                    for ch in cur.children(&mut c) {
+                        if !ch.is_named() {
+                            let t = text_of(ch, bytes).trim();
+                            if !t.is_empty() {
+                                parts.push(t);
+                            }
+                        }
+                    }
+                    if !parts.is_empty() {
+                        op_owned = Some(parts.join(" "));
+                    }
+                }
+                let op = op_owned.as_deref().unwrap_or("");
                 if matches!(op, "&&" | "||" | "and" | "or") {
+                    // Under negation `!(A && B)` becomes `!A || !B` (not a conjunctive exclusion);
+                    // skip pushing inverted children when negated on `&&` / `and`.
+                    if negated && matches!(op, "&&" | "and") {
+                        continue;
+                    }
                     if let Some(l) = left {
-                        stack.push(l);
+                        stack.push((l, negated));
                     }
                     if let Some(r) = right {
-                        stack.push(r);
+                        stack.push((r, negated));
                     }
                     continue;
                 }
-                if is_eq && !matches!(op, "!==" | "!=") {
+                let is_eq = matches!(op, "===" | "==");
+                let is_neq = matches!(op, "!==" | "!=");
+                if is_eq || is_neq {
+                    let effective_positive = if is_eq { !negated } else { negated };
                     if let (Some(l), Some(r)) = (left, right) {
                         let lt = text_of(l, bytes).trim();
                         let rt = text_of(r, bytes).trim();
                         if is_http_method_expr_text(lt) {
                             if let Some(m) = extract_http_method_from_expr(rt) {
-                                if !methods.contains(&m) {
-                                    methods.push(m);
+                                let dest = if effective_positive { &mut *methods } else { &mut *excluded_methods };
+                                if !dest.contains(&m) {
+                                    dest.push(m);
                                 }
                             }
                         } else if is_http_method_expr_text(rt) {
                             if let Some(m) = extract_http_method_from_expr(lt) {
-                                if !methods.contains(&m) {
-                                    methods.push(m);
+                                let dest = if effective_positive { &mut *methods } else { &mut *excluded_methods };
+                                if !dest.contains(&m) {
+                                    dest.push(m);
                                 }
                             }
                         }
-                        if is_http_path_expr_text(lt) {
-                            if let Some(route) = extract_http_route_from_expr(rt) {
-                                routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
-                            }
-                        } else if is_http_path_expr_text(rt) {
-                            if let Some(route) = extract_http_route_from_expr(lt) {
-                                routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                        if effective_positive {
+                            if is_http_path_expr_text(lt) {
+                                if let Some(route) = extract_http_route_from_expr(rt) {
+                                    routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                                }
+                            } else if is_http_path_expr_text(rt) {
+                                if let Some(route) = extract_http_route_from_expr(lt) {
+                                    routes.push((route, cur.start_position().row as u32 + 1, cur.start_position().column as u32));
+                                }
                             }
                         }
                         continue;
@@ -319,6 +526,9 @@ fn collect_condition_http_parts(
                 }
             }
             "call_expression" | "call" => {
+                if negated {
+                    continue;
+                }
                 if let Some(func) = cur.child_by_field_name("function") {
                     let ftxt = text_of(func, bytes).trim();
                     let args_node = cur.child_by_field_name("arguments");
@@ -355,13 +565,45 @@ fn collect_condition_http_parts(
         }
         let mut c = cur.walk();
         for ch in cur.named_children(&mut c) {
-            stack.push(ch);
+            stack.push((ch, negated));
         }
     }
 }
 
-fn find_enclosing_if_methods(node: tree_sitter::Node, bytes: &[u8]) -> Vec<&'static str> {
-    let mut out = Vec::new();
+fn condition_contains_logical_and(node: tree_sitter::Node, bytes: &[u8]) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        match cur.kind() {
+            "binary_expression" | "boolean_operator" => {
+                let op = cur
+                    .child_by_field_name("operator")
+                    .map(|n| text_of(n, bytes).trim())
+                    .unwrap_or("");
+                if matches!(op, "&&" | "and") {
+                    return true;
+                }
+                if cur.kind() == "boolean_operator" {
+                    let mut c = cur.walk();
+                    for ch in cur.children(&mut c) {
+                        if !ch.is_named() && text_of(ch, bytes).trim() == "and" {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = cur.walk();
+        for ch in cur.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn find_enclosing_if_methods(node: tree_sitter::Node, bytes: &[u8]) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut out_pos = Vec::new();
+    let mut out_excl = Vec::new();
     let mut cur = node.parent();
     let mut hops = 0usize;
     while let Some(parent) = cur {
@@ -371,13 +613,57 @@ fn find_enclosing_if_methods(node: tree_sitter::Node, bytes: &[u8]) -> Vec<&'sta
         }
         if matches!(parent.kind(), "if_statement" | "if_expression" | "elif_clause") {
             if let Some(cond) = parent.child_by_field_name("condition") {
-                let mut dummy_routes = Vec::new();
-                collect_condition_http_parts(cond, bytes, &mut out, &mut dummy_routes);
+                // Never inherit from our own condition subtree.
+                let in_condition =
+                    cond.start_byte() <= node.start_byte() && node.end_byte() <= cond.end_byte();
+                if !in_condition {
+                    let in_consequence = parent
+                        .child_by_field_name("consequence")
+                        .map(|cons| {
+                            cons.start_byte() <= node.start_byte()
+                                && node.end_byte() <= cons.end_byte()
+                        })
+                        .unwrap_or(false);
+                    let mut pos = Vec::new();
+                    let mut neg = Vec::new();
+                    let mut dummy_routes = Vec::new();
+                    collect_condition_http_parts(cond, bytes, &mut pos, &mut neg, &mut dummy_routes);
+                    if in_consequence {
+                        for m in pos {
+                            if !out_pos.contains(&m) {
+                                out_pos.push(m);
+                            }
+                        }
+                        for m in neg {
+                            if !out_excl.contains(&m) {
+                                out_excl.push(m);
+                            }
+                        }
+                    } else {
+                        // Inside `alternative` (`else` / `else if` / `elif` branch):
+                        // NEVER inherit positive `==` methods from the `if` condition!
+                        // When the `if` condition wasn't conjoined with `&&` / `and`, invert polarity:
+                        // `if (req.method === "POST") ... else { /* excludes POST */ }`
+                        // `if (req.method !== "POST") ... else { /* implies POST */ }`
+                        if dummy_routes.is_empty() && !condition_contains_logical_and(cond, bytes) {
+                            for m in neg {
+                                if !out_pos.contains(&m) {
+                                    out_pos.push(m);
+                                }
+                            }
+                            for m in pos {
+                                if !out_excl.contains(&m) {
+                                    out_excl.push(m);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         cur = parent.parent();
     }
-    out
+    (out_pos, out_excl)
 }
 
 fn emit_condition_http_routes(
@@ -390,24 +676,50 @@ fn emit_condition_http_routes(
     emitted: &mut HashSet<(String, String, u32)>,
 ) {
     let mut methods = Vec::new();
+    let mut excluded_methods = Vec::new();
     let mut routes = Vec::new();
-    collect_condition_http_parts(cond, bytes, &mut methods, &mut routes);
+    collect_condition_http_parts(cond, bytes, &mut methods, &mut excluded_methods, &mut routes);
     if routes.is_empty() {
         return;
     }
+    let (enc_pos, enc_excl) = find_enclosing_if_methods(owner_stmt, bytes);
     if methods.is_empty() {
-        methods = find_enclosing_if_methods(owner_stmt, bytes);
+        methods = enc_pos;
     }
-    if methods.is_empty() {
-        methods.push("ANY");
+    for m in enc_excl {
+        if !excluded_methods.contains(&m) {
+            excluded_methods.push(m);
+        }
     }
+    let method_specs: Vec<String> = if !methods.is_empty() {
+        methods.into_iter().map(str::to_string).collect()
+    } else if !excluded_methods.is_empty() {
+        excluded_methods.sort_unstable();
+        excluded_methods.dedup();
+        vec![format!("ANY!{}", excluded_methods.join(","))]
+    } else {
+        vec!["ANY".to_string()]
+    };
     for (route, line, col) in routes {
-        for &m in &methods {
-            if emitted.insert((m.to_string(), route.clone(), line)) {
+        for m in &method_specs {
+            if emitted.insert((m.clone(), route.clone(), line)) {
                 push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
             }
         }
     }
+}
+
+fn resolve_enclosing_http_method_specs(node: tree_sitter::Node, bytes: &[u8]) -> Vec<String> {
+    let (pos, mut excl) = find_enclosing_if_methods(node, bytes);
+    if !pos.is_empty() {
+        return pos.into_iter().map(str::to_string).collect();
+    }
+    if !excl.is_empty() {
+        excl.sort_unstable();
+        excl.dedup();
+        return vec![format!("ANY!{}", excl.join(","))];
+    }
+    vec!["ANY".to_string()]
 }
 
 fn strip_sql_comments_preserve_lines(sql: &str) -> String {
@@ -1821,10 +2133,7 @@ fn extract_ts_contracts(
                 if let (Some(val), Some(body)) = (cur.child_by_field_name("value"), cur.child_by_field_name("body")) {
                     let val_txt = text_of(val, bytes).trim().trim_start_matches('(').trim_end_matches(')').trim();
                     if is_http_path_expr_text(val_txt) {
-                        let mut methods = find_enclosing_if_methods(cur, bytes);
-                        if methods.is_empty() {
-                            methods.push("ANY");
-                        }
+                        let method_specs = resolve_enclosing_http_method_specs(cur, bytes);
                         let mut sc = body.walk();
                         for ch in body.named_children(&mut sc) {
                             if ch.kind() == "switch_case" {
@@ -1832,8 +2141,8 @@ fn extract_ts_contracts(
                                     if let Some(route) = extract_http_route_from_expr(text_of(case_val, bytes)) {
                                         let line = case_val.start_position().row as u32 + 1;
                                         let col = case_val.start_position().column as u32;
-                                        for &m in &methods {
-                                            if emitted_raw_http.insert((m.to_string(), route.clone(), line)) {
+                                        for m in &method_specs {
+                                            if emitted_raw_http.insert((m.clone(), route.clone(), line)) {
                                                 push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
                                             }
                                         }
@@ -2401,7 +2710,7 @@ fn extract_rust_contracts(
                             pstack.push(ch);
                         }
                     }
-                    if !routes.is_empty() {
+                    if !routes.is_empty() && (!methods.is_empty() || rust_match_has_http_context(cur, bytes)) {
                         if methods.is_empty() {
                             methods.push("ANY");
                         }
@@ -2427,6 +2736,72 @@ fn extract_rust_contracts(
 // ---------------------------------------------------------------------------
 // Go Contract Extraction (`env:<VAR>`)
 // ---------------------------------------------------------------------------
+
+fn rust_match_has_http_context(match_arm: tree_sitter::Node, bytes: &[u8]) -> bool {
+    let has_http_token = |txt: &str| -> bool {
+        if txt.contains("Method::")
+            || txt.contains("http::")
+            || txt.contains("hyper::")
+            || txt.contains("axum::")
+            || txt.contains("actix_web::")
+            || txt.contains("warp::")
+            || txt.contains("tower::")
+            || txt.contains("Router")
+            || txt.contains("Request")
+            || txt.contains("Response")
+            || txt.contains("HeaderMap")
+            || txt.contains("StatusCode")
+            || txt.contains(".uri()")
+            || txt.contains(".method()")
+        {
+            return true;
+        }
+        let low = txt.to_ascii_lowercase();
+        low.contains("req.")
+            || low.contains("request.")
+            || low.contains("http_req")
+            || low.contains("req:")
+            || low.contains("request:")
+            || low.contains("method:")
+            || low.contains("uri:")
+            || low.contains("(method,")
+            || low.contains(", method)")
+            || low.contains("&method")
+    };
+    let mut cur = match_arm.parent();
+    let mut hops = 0usize;
+    while let Some(parent) = cur {
+        hops += 1;
+        if hops > 12 {
+            break;
+        }
+        if parent.kind() == "match_expression" {
+            if let Some(val) = parent.child_by_field_name("value") {
+                let vtxt = text_of(val, bytes);
+                if has_http_token(vtxt) {
+                    return true;
+                }
+            }
+        } else if parent.kind() == "function_item" {
+            // Check only the function signature (stop before body) to avoid false matches in unrelated bodies
+            let sig_end = parent
+                .child_by_field_name("body")
+                .map(|b| b.start_byte())
+                .unwrap_or_else(|| parent.end_byte());
+            let sig_start = parent.start_byte();
+            if sig_end > sig_start && sig_end <= bytes.len() {
+                if let Ok(sig_txt) = std::str::from_utf8(&bytes[sig_start..sig_end]) {
+                    if has_http_token(sig_txt) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+        cur = parent.parent();
+    }
+    false
+}
 
 fn extract_go_contracts(
     root: tree_sitter::Node,
@@ -2541,10 +2916,7 @@ fn extract_go_contracts(
             "expression_switch_statement" => {
                 if let Some(val) = cur.child_by_field_name("value") {
                     if is_http_path_expr_text(text_of(val, bytes)) {
-                        let mut methods = find_enclosing_if_methods(cur, bytes);
-                        if methods.is_empty() {
-                            methods.push("ANY");
-                        }
+                        let method_specs = resolve_enclosing_http_method_specs(cur, bytes);
                         let mut sc = cur.walk();
                         for ch in cur.named_children(&mut sc) {
                             if ch.kind() == "expression_case" {
@@ -2554,8 +2926,8 @@ fn extract_go_contracts(
                                         if let Some(route) = extract_http_route_from_expr(text_of(item, bytes)) {
                                             let line = item.start_position().row as u32 + 1;
                                             let col = item.start_position().column as u32;
-                                            for &m in &methods {
-                                                if emitted_raw_http.insert((m.to_string(), route.clone(), line)) {
+                                            for m in &method_specs {
+                                                if emitted_raw_http.insert((m.clone(), route.clone(), line)) {
                                                     push_http_contract(raw_refs, rel_path, nodes, true, m, &route, line, col);
                                                 }
                                             }
@@ -2821,23 +3193,24 @@ pub(crate) fn query_contracts(
         } else {
             let target_id = format!("{CONTRACT_TARGET_FILE}::{contract_key}");
             if let Some(rest) = contract_key.strip_prefix("http:") {
-                if let Some((_m, route_part)) = rest.split_once(':') {
+                if let Some((query_m, route_part)) = rest.split_once(':') {
                     let any_id = format!("{CONTRACT_TARGET_FILE}::http:ANY:{route_part}");
                     let star_id = format!("{CONTRACT_TARGET_FILE}::http:*:{route_part}");
+                    let any_excl_like = format!("http:ANY!%:{route_part}");
                     let mut stmt = db_conn
                         .prepare(
                             "SELECT e.source_file, e.source_id, e.kind, e.line, e.col, COALESCE(f.role, 'prod'), e.target_symbol
                              FROM edges e
                              LEFT JOIN files f ON f.path = e.source_file
-                             WHERE e.target_id IN (?1, ?2, ?3)
-                               AND e.target_file = '@contract'
+                             WHERE e.target_file = '@contract'
+                               AND (e.target_id IN (?1, ?2, ?3) OR e.target_symbol LIKE ?4)
                              ORDER BY CASE WHEN COALESCE(f.role, 'prod') = 'prod' THEN 0 ELSE 1 END,
                                       e.source_file ASC,
                                       e.line ASC",
                         )
                         .map_err(|e| format!("contracts http lookup: {e}"))?;
                     let rows = stmt
-                        .query_map(params![target_id, any_id, star_id], |r| {
+                        .query_map(params![target_id, any_id, star_id, any_excl_like], |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
@@ -2850,6 +3223,16 @@ pub(crate) fn query_contracts(
                         })
                         .map_err(|e| format!("contracts http lookup map: {e}"))?;
                     for row in rows.flatten() {
+                        if let Some(after_excl) = row.6.strip_prefix("http:ANY!") {
+                            let Some((excl_part, matched_route)) = after_excl.split_once(':') else {
+                                continue;
+                            };
+                            if matched_route != route_part
+                                || excl_part.split(',').any(|ex| ex.eq_ignore_ascii_case(query_m))
+                            {
+                                continue;
+                            }
+                        }
                         row_tuples.push(row);
                     }
                 }
@@ -3305,6 +3688,108 @@ fn dispatch(method: &Method, path: &str) {
 
             let any_q = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/tokens" }), None).unwrap();
             assert!(any_q["totalWriters"].as_u64().unwrap_or(0) >= 1, "method-agnostic startsWith handler matches GET query: {any_q}");
+        });
+    }
+
+    #[test]
+    fn seals_else_inversion_python_neq_nullish_url_and_rust_non_http_match() {
+        with_isolated_state_home(|_| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            fs::write(root.join("package.json"), r#"{"name":"seal7a-contracts-repo"}"#).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+
+            // #9.1 else branch inversion + #9.3 nullish/parenthesized req.url
+            fs::write(
+                root.join("src/server.ts"),
+                r#"
+export function handle(req: { method?: string; url?: string }, res: { end: (s: string) => void }) {
+  if (req.method === "POST") {
+    if (req.url === "/api/v2/items/create") { res.end("created"); return; }
+  } else {
+    if (req.url === "/api/v2/items/list") { res.end("listed"); return; }
+  }
+  if (req.method !== "PUT") {
+    // non-PUT
+  } else {
+    if (req.url === "/api/v2/items/replace") { res.end("replaced"); return; }
+  }
+  if ((req.url ?? "").split("?")[0] === "/api/v2/quotas/strict") {
+    res.end("strict");
+    return;
+  }
+  if ((req.url ?? "").startsWith("/api/v2/stream/events")) {
+    res.end("events");
+    return;
+  }
+  if ((req.url || "/").split("?")[0] === "/api/v2/quotas/fallback") {
+    res.end("fallback");
+  }
+}
+"#,
+            )
+            .unwrap();
+
+            // #9.2 Python `!=` operator
+            fs::write(
+                root.join("src/handler.py"),
+                r#"
+def handle(req):
+    if req.method != "DELETE" and req.path == "/api/v2/py/keep":
+        return "kept"
+    return None
+"#,
+            )
+            .unwrap();
+
+            // #9.4 Rust non-HTTP match_arm guard
+            fs::write(
+                root.join("src/config.rs"),
+                r#"
+pub fn is_nginx_config(path: &str) -> bool {
+    match path {
+        "/etc/nginx/nginx_main" => true,
+        _ => false,
+    }
+}
+"#,
+            )
+            .unwrap();
+
+            let resolver = ModuleResolver::new(&root);
+            let sync = graph_sync(&root, &resolver, None, true, None).unwrap();
+            assert!(sync.ok);
+
+            // #9.1: else branch of `if (req.method === "POST")` matches GET and NEVER POST
+            let list_get = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/items/list" }), None).unwrap();
+            assert_eq!(list_get["totalWriters"].as_u64().unwrap_or(0), 1, "GET must match else branch: {list_get}");
+            let list_post = query_graph(&root, &json!({ "op": "contracts", "target": "POST /api/v2/items/list" }), None).unwrap();
+            assert_eq!(list_post["totalWriters"].as_u64().unwrap_or(0), 0, "POST must NOT match else branch of POST: {list_post}");
+            let create_post = query_graph(&root, &json!({ "op": "contracts", "target": "POST /api/v2/items/create" }), None).unwrap();
+            assert_eq!(create_post["totalWriters"].as_u64().unwrap_or(0), 1, "POST must match consequence branch: {create_post}");
+            // Negated `else` branch (`if (req.method !== "PUT") {} else { ... }`) matches PUT and not GET
+            let rep_put = query_graph(&root, &json!({ "op": "contracts", "target": "PUT /api/v2/items/replace" }), None).unwrap();
+            assert_eq!(rep_put["totalWriters"].as_u64().unwrap_or(0), 1, "PUT must match else of !== PUT: {rep_put}");
+            let rep_get = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/items/replace" }), None).unwrap();
+            assert_eq!(rep_get["totalWriters"].as_u64().unwrap_or(0), 0, "GET must NOT match else of !== PUT: {rep_get}");
+
+            // #9.2: Python `!=` must exclude DELETE and allow GET
+            let py_del = query_graph(&root, &json!({ "op": "contracts", "target": "DELETE /api/v2/py/keep" }), None).unwrap();
+            assert_eq!(py_del["totalWriters"].as_u64().unwrap_or(0), 0, "DELETE must be excluded by != DELETE: {py_del}");
+            let py_get = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/py/keep" }), None).unwrap();
+            assert_eq!(py_get["totalWriters"].as_u64().unwrap_or(0), 1, "GET must match != DELETE: {py_get}");
+
+            // #9.3: strict-TS `(req.url ?? "").split("?")[0]` / `.startsWith(...)` / `(req.url || "/")`
+            let strict_q = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/quotas/strict" }), None).unwrap();
+            assert_eq!(strict_q["totalWriters"].as_u64().unwrap_or(0), 1, "nullish split must extract: {strict_q}");
+            let stream_q = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/stream/events" }), None).unwrap();
+            assert_eq!(stream_q["totalWriters"].as_u64().unwrap_or(0), 1, "nullish startsWith must extract: {stream_q}");
+            let fb_q = query_graph(&root, &json!({ "op": "contracts", "target": "GET /api/v2/quotas/fallback" }), None).unwrap();
+            assert_eq!(fb_q["totalWriters"].as_u64().unwrap_or(0), 1, "logical-or split must extract: {fb_q}");
+
+            // #9.4: Rust non-HTTP match_arm must NOT emit HTTP route
+            let nginx_q = query_graph(&root, &json!({ "op": "contracts", "target": "GET /etc/nginx/nginx_main" }), None).unwrap();
+            assert_eq!(nginx_q["totalWriters"].as_u64().unwrap_or(0), 0, "non-HTTP Rust match must emit 0 routes: {nginx_q}");
         });
     }
 }

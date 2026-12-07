@@ -731,7 +731,7 @@ export function structuredLspResult(
   let errors = 0;
   const skipped: Array<{ path: string; reason: string }> = [];
   const projected = files.map((file) => {
-    if (file.status === "clean" || file.status === "diagnostics") checked++;
+    if (file.status === "clean" || file.status === "diagnostics" || file.status === "error") checked++;
     if (file.status === "skipped" || file.status === "unsupported" || file.status === "unavailable") {
       skipped.push({ path: file.path, reason: file.note ?? file.status });
     }
@@ -748,6 +748,12 @@ export function structuredLspResult(
         message: String(d.message ?? "diagnostic"),
       };
     });
+    if (file.status === "error" && !diagnostics.some(d => d.severity === 1)) {
+      errors++;
+      if (file.note) {
+        diagnostics.push({ line: 1, severity: 1, message: file.note });
+      }
+    }
     return {
       path: file.path,
       status: file.status,
