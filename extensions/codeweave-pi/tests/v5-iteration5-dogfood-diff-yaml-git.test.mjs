@@ -443,8 +443,8 @@ test("git.{status,log,show,blame} inside codemode return clean typed objects and
   assert.equal(out.st.branch, "main");
   assert.match(out.st.head, /^[0-9a-f]{7,}$/);
   assert.equal(out.st.clean, false);
-  assert.ok(out.st.staged.some(x => x.path === "src/staged.ts" && x.status === "A"));
-  assert.ok(out.st.modified.some(x => x.path === "src/calc.ts" && x.status === "M"));
+  assert.ok(out.st.staged.includes("src/staged.ts") && out.st.stagedEntries.some(x => x.path === "src/staged.ts" && x.status === "A"));
+  assert.ok(out.st.modified.includes("src/calc.ts") && out.st.modifiedEntries.some(x => x.path === "src/calc.ts" && x.status === "M"));
   assert.ok(out.st.untracked.includes("src/untracked.ts"));
 
   // git.log

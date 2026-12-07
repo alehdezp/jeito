@@ -3,7 +3,7 @@ title: "jeito Ideas, Experiments & Cross-Ecosystem Ledger"
 description: "Complete record of adopted breakthroughs, high-potential candidates under active refinement, under-the-radar external mechanisms to port, and discarded ideas with exact logical and empirical reasons."
 tags: [jeito, evolution, experiments, architecture, research]
 created: 2026-11-30
-updated: "2026-12-06"
+updated: "2026-12-07"
 status: active
 owns: "Permanent review ledger of harness proposals, experiments, refinement candidates, and reasoned rejections"
 audience: contributor
@@ -236,6 +236,17 @@ related: [docs/evolution/ATLAS.md, docs/harness-evolution-protocol.md]
    - **Lead-Agent Charter & Clean Workspace-Switch Continuity:** Durable per-undertaking Lead-Agent Charter (sacred user goal, active hypotheses, hard non-goals, zone boundaries) paired with frictionless cross-worktree / cross-project workspace switching so moving between repos or worktrees never leaks stale caches, wrong cwd assumptions, or half-forgotten branch state.
    - **Sibling-Worktree Working-Set Drift Radar (`PMR-04`)** & **`depPins`-Guarded Workspace Helper Canary Quarantine (`PMR-02`)** (complementing `ws.$save` shipped in `v8.8`).
    - **Anti-Gadget Filter (Hard Boundary):** Zero new top-level tool names, zero LLM-authored AST query DSLs, zero unasked mid-turn prompt banners, zero cloud CRDTs.
+
+### I. `v9`–`v9.6` Algebraic Co-Evolution, Crash-Proof Single-Context V8 & 11-Scenario Blind Step-A / Step-B Proof (`fc69c3a`+)
+*Source: 25 uncoached paired trajectories + 25 forked Driver's First-Person Retrospects across `s1`–`s6b` (`/tmp/jeito-v9-eval-suite`), `r1-travel-ruter` (`15,897` files) & `r2-quinn` (`54,789`-LOC Rust) (`/private/tmp/jeito-v9-realworld-trials`), and `h1` (`46` files) & `h2` (`48` files, `28` callers) (`/tmp/jeito-v95-heldout-suite`), graded strictly feature-blind (`Step A`) by independent `Neon` & `Carbon` panels before opening `_seal.json`, followed by full-transcript 4-case causal dissection (`Step B`, `/tmp/v9r1-step-b-forensics.md`) and 2 rounds of hostile `Carbon` AST/runtime break-testing:*
+1. **Empirically Proven `used+better` Superpowers (`KEEP & LOCK`):**
+   - **Auto-Parked `patch_draft_N` `RESUME` on Partial Multi-File `edit` Refusal:** `5/5` (`100%`) 1-turn recoveries across `s2`, `s3`, `r1`, `r2`, and `h2` (`13/14` files parked & resumed without re-typing a single valid hunk).
+   - **`refs` AST Call-Shape Clustering + Value-Alias Residue (`const calc: any = fn`, spreads, callbacks) + Union-Literal Footprint + `Text/comment mentions outside AST: 0`:** Isolated all hidden untyped residues on Turn 1 in `s1` and `h2` (`27/27` callers + 3 residues across 48 files) and added polyglot `node:http` (`else`-negation-aware `http:ANY!<EXCLUDED>:<route>`) + SQL contract edges in `contracts.rs`.
+   - **Diff-Scoped Polyglot Rust Cargo JSON `lsp_validate` (`--all-targets`, `expansion.span` macro call-site attribution, `build.rs`/upstream-crate failure honesty, `[workspace] exclude` isolation) + Explicit Clean `edit({ lsp: true })` Receipt:** Used organically 4× on `quinn` (`54.7K`-LOC Rust), catching changed-line `clippy` diagnostics while ignoring untouched `spaces.rs` warnings and eliminating `#[cfg(test)]` false `[FAULT-LINE CHURN]`.
+   - **Single-Context TS-AST `var` Slot V8 Workbench (`v8-repl-worker.ts`, deleting `vm.Context`-rebuilding `rebuildMainContextPreserving`):** Eliminated closed-`DatabaseSync` heap poisoning (`-7` wasted turns across `s5`/`s6a`), preserved live closures/timers across failed cells, added cross-realm `TypedArray`/`Object.create(null)`/`RegExp.exec` `assert.deepStrictEqual` + line-1 `fc.assert` inner cause (`-4` wasted turns in `s4`/`s5`), AST `MetaProperty` `import.meta`, V8↔`node` parity, `fs.withTempDir`, `.sql()` (`node:sqlite` + `papaparse`), `web_fetch` `.html` sidecar `.tables()`/`.jsonLd()` (`used organically on s4 Turn 1 -> 7 turns, 0 errors`), `.yaml/.toml/.jsonc().toJSON()`, imported/optional `verify.perturb` + `Decimal`/`fc`, and import-merging `probe.promote(id, dest, { append: true })`.
+   - **`guidepin` 4-Signal Smart Recommenders (`0` false alarms across 16 runs) & `subCallVerifyOk` (`0` false `[completion-claim-gate]` fires):** Directly triggered `verify.race` + `verify.perturb` in `s5` to catch a real multi-process `SQLITE_BUSY` defect missed by baseline, while Wave 5 (`v9.5`) flipped **both** Wave-3 narrow trails (`s2` 2–0 blind sweep via Ousterhout module encapsulation; `s6a` catching `src/server.ts:11` `NaN` `limit` + `durationMs` in 7 turns / 0 errors).
+2. **Discarded / Replaced During Wave 7 (`Why Not`):**
+   - **`vm.Context`-Rebuilding `rebuildMainContextPreserving` (`Deleted in 16c3712`):** Stranded earlier closures, `export function` helpers, and `setTimeout` callbacks in dead `Context #1` and double-executed cell side effects on inner `new Function` `SyntaxError`s; replaced by single-context 1:1 TS-AST `var` slot transactions pre-seeded inside the VM realm.
 ---
 
 ## Tier 4 — Explicitly Discarded Ideas (& Exact Logical / Empirical Reasons Why)

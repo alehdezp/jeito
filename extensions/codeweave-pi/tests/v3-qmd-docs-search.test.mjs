@@ -279,7 +279,7 @@ test("public docs_search exposes progress, ranking evidence, filters, paging, an
   assert.equal(first.details.presentation.items[0].path, "docs/guide.md");
   assert.equal(first.details.presentation.pageWindows[0].complete, false);
   assert.equal(first.details.presentation.pageWindows[0].next_page, 2);
-  assert.match(first.content[0].text, /Search mode: lexical · current document-section evidence active/);
+  assert.match(first.content[0].text, /Docs search: "shared paging marker" · lexical · 1\/3 · page 1\/3/);
   assert.match(first.content[0].text, /Relationship selectors: valid=2 · invalid=1 · ambiguous=0 · unverified=0/);
   const frontmatterTag = /\[docs\/guide\.md#([0-9A-F]{8})\]/.exec(first.content[0].text)?.[1];
   assert.ok(frontmatterTag);

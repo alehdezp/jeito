@@ -3,7 +3,7 @@ title: "jeito Living Evolution Atlas"
 description: "Durable research memory, idea provenance, rejected alternatives (and why not), compression discipline, graph contract, and active experimental queue."
 tags: [jeito, evolution, architecture, experiments, provenance, graph, compression]
 created: 2026-11-29
-updated: "2026-12-06"
+updated: "2026-12-07"
 status: active
 owns: "Living cross-session record of hypotheses, provenance, rejected paths, evaluation criteria, and active research tracks"
 audience: contributor

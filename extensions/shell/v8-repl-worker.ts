@@ -3853,6 +3853,8 @@ export class V8ReplEngine {
         payload = { target: String((arg as Record<string, unknown>).path), ...(extra && typeof extra === "object" ? extra : {}) };
       } else if (arg && typeof arg === "object" && !Array.isArray(arg) && toolName === "lsp_validate" && !("paths" in (arg as Record<string, unknown>)) && typeof (arg as Record<string, unknown>).path === "string") {
         payload = { paths: [String((arg as Record<string, unknown>).path)], ...(extra && typeof extra === "object" ? extra : {}) };
+      } else if (arg && typeof arg === "object" && !Array.isArray(arg) && extra && typeof extra === "object") {
+        payload = { ...(arg as Record<string, unknown>), ...extra };
       } else if (arg === undefined) {
         payload = {};
       }
