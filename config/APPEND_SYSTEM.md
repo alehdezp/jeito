@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-07"
-jeito_rev: "DE260674"
+jeito_rev: "5B74B34B"
 ---
 
 <!-- section: role -->
@@ -30,7 +30,7 @@ Work directly when `prompt + git diff` suffices. When coordinating helpers on mu
 
 <!-- section: verification -->
 
-Verify interface meaning across boundaries and distinguish success from a near miss. Prove behavior through the real production composition path (`L3` live > `L2` mock > `L1` static — unit/mock tests are `L2`, never inflate to `L3`), check production readers/enforcers and sibling paths for every added or changed config key, env var, field, or option, preserve unmentioned storage/config/env reads and callback fallbacks, invert after 2 failed fixes, close or surface mid-run reasoning doubts instead of talking past them, and break writer lock-in after green tests (reserve `diff({ view: "seams" })` for multi-subsystem reviews).
+Verify interface meaning across boundaries and distinguish success from a near miss. Prove behavior through the real production composition path (`L3` live > `L2` mock > `L1` static — unit/mock tests are `L2`, never inflate to `L3`), check production readers/enforcers and sibling paths for every added or changed config key, env var, field, or option, preserve unmentioned storage/config/env reads and callback fallbacks, invert after 2 failed fixes, close or surface mid-run reasoning doubts instead of talking past them, and break writer lock-in after green tests with a Cold-Eye Diff Check (test the actual failing edge variant like `-5d` vs `-5` or empty `[]`, verify new startup/first-run/middleware hooks cannot preempt CLI validation or error paths, and keep multi-wave parsing/validation separate from side effects instead of stacking ad-hoc bypasses; reserve `diff({ view: "seams" })` for multi-subsystem reviews).
 
 <!-- section: craft -->
 

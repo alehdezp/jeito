@@ -75,6 +75,44 @@ const STRATEGIC_DESIGN_PROMPT_RE =
 const DIRECTION_PUSHBACK_PROMPT_RE =
   /\b(?:what\s+if\s+we\s+(?:just|instead|switch|add\s+a)|let'?s\s+(?:rethink|pivot|switch\s+to|instead\s+(?:use|build|add)|just\s+(?:poll|wrap|bolt|add\s+a|use))|should\s+we\s+(?:switch\s+to|rewrite|abandon|split\s+into|move\s+to)|instead\s+of\s+[^\n.]{3,60}\s+let'?s)\b/i;
 
+const LOCKED_TEST_SUITE_RE =
+  /\b(?:do\s+not|don'?t|never)\s+(?:modify|edit|change|touch|alter)\s+(?:any\s+)?(?:existing\s+)?tests?(?:\s+files?)?\b|\b(?:locked|frozen)\s+test\s+suite\b/i;
+
+const EXPLICIT_FIXED_INTERFACE_RE =
+  /\buse\s+the\s+(?:below|following|exact|provided)\s+(?:interface|contract|schema|spec(?:ification)?|api|signature)s?\s*:|\b(?:implement|conform\s+to|match)\s+the\s+(?:exact|below|following)\s+(?:interface|contract|api\s+spec)\b/i;
+
+const CONTRACT_LINE_FIELD_RE =
+  /(?:^|\n)\s*(?:[-*+]\s*)?(?:\*\*|`)?(Path|Name|Endpoint|Method|Input|Output|Request|Response|Params|Returns)(?:\*\*|`)?\s*:/gi;
+
+const CONTRACT_TABLE_ROW_RE =
+  /(?:^|\n)\s*\|[^\n]*\b(Path|Name|Endpoint|Method|Input|Output|Request|Response|Params|Returns)\b[^\n]*\|/gi;
+
+/**
+ * Detect prompts that pin an explicit fixed interface contract or locked test suite
+ * so Turn-0 `[Zoom-Out Check]` stays quiet instead of questioning frozen requirements.
+ */
+export function isFixedInterfaceSpecPrompt(prompt: string): boolean {
+  const text = String(prompt ?? "");
+  if (!text) return false;
+  if (LOCKED_TEST_SUITE_RE.test(text) || EXPLICIT_FIXED_INTERFACE_RE.test(text)) {
+    return true;
+  }
+  const distinctLineFields = new Set<string>();
+  for (const m of text.matchAll(CONTRACT_LINE_FIELD_RE)) {
+    if (m[1]) distinctLineFields.add(m[1].toLowerCase());
+    if (distinctLineFields.size >= 3) return true;
+  }
+  for (const rowMatch of text.matchAll(CONTRACT_TABLE_ROW_RE)) {
+    const row = rowMatch[0] ?? "";
+    const cols = new Set<string>();
+    for (const cm of row.matchAll(/\b(Path|Name|Endpoint|Method|Input|Output|Request|Response|Params|Returns)\b/gi)) {
+      if (cm[1]) cols.add(cm[1].toLowerCase());
+    }
+    if (cols.size >= 3) return true;
+  }
+  return false;
+}
+
 export interface StrategicIgnitionMatch {
   kind: "strategic_design" | "direction_pushback";
   cue: string;
@@ -97,6 +135,8 @@ export function detectStrategicIgnition(prompt: string): StrategicIgnitionMatch 
   // Suppress on pure read-only explanation prompts (never hijack comprehension questions).
   if (EXPLICIT_READONLY_GUARD_RE.test(text)) return undefined;
   if (PURE_READONLY_EXPLANATION_RE.test(text) && !ACTIVE_PROPOSAL_OR_BUILD_RE.test(text)) return undefined;
+  // Suppress on explicit fixed-interface contracts or locked test suites (keep sharp on open-ended sketches).
+  if (isFixedInterfaceSpecPrompt(text)) return undefined;
   const hasStrategic = STRATEGIC_DESIGN_PROMPT_RE.test(text);
   const hasPushback = DIRECTION_PUSHBACK_PROMPT_RE.test(text);
   if (!hasStrategic && !hasPushback) return undefined;

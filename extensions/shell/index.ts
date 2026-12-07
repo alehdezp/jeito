@@ -53,11 +53,38 @@ import {
   SUBAGENT_AUTO_FOLD_CHARS,
 } from "./codemode-evidence.ts";
 import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
-import { isRestrictedReadOnlyContext, isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
+import { commandTargetsCredentialFile, isRestrictedReadOnlyContext, isSecretWorkspacePath, stripAnsiSgr, stripReadSelectorSuffix } from "./secret-redactor.ts";
 
 const UI_MAX_LINES = JEITO_DENSITY_BUDGETS.normal;
 const UI_CONDENSED_LINES = JEITO_DENSITY_BUDGETS.condensed;
 const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1");
+
+/**
+ * Resolve the full uncompressed backing log file for a bash/jobs tool result.
+ * When lean-ctx compressed `logPath` (`logKind: "lean"`), the raw uncompressed
+ * output lives in `recovery.tee.paths` — prefer the last non-empty existing tee
+ * file so `frame:sh:K` always recovers every elided line verbatim.
+ */
+export function resolveFullBashLogPath(event: any): string | undefined {
+  const recovery = event?.details?.recovery ?? event?.structuredContent?.recovery;
+  const rawTeePaths = recovery?.tee?.paths;
+  if (Array.isArray(rawTeePaths)) {
+    for (let i = rawTeePaths.length - 1; i >= 0; i--) {
+      const candidate = rawTeePaths[i];
+      if (typeof candidate !== "string" || !candidate) continue;
+      try {
+        if (existsSync(candidate) && statSync(candidate).size > 0) {
+          return candidate;
+        }
+      } catch {}
+    }
+  }
+  const logPath = event?.details?.logPath ?? event?.structuredContent?.logPath;
+  if (typeof logPath === "string" && logPath.length > 0) {
+    return logPath;
+  }
+  return undefined;
+}
 const WORKTREE_UNJAIL_WRAP_SYM = Symbol.for("jeito.worktreeUnjailWrapped.v1");
 
 function createCwdProxy(ctx: any, overrideCwd: string): any {
@@ -1453,17 +1480,19 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         : "";
       if (toolName === "bash" || toolName === "jobs") {
         const logPath = event?.details?.logPath ?? event?.structuredContent?.logPath;
+        const rawLogPath = resolveFullBashLogPath(event);
         const status = String(event?.details?.status ?? event?.structuredContent?.status ?? "");
         const rawExit = event?.details?.exitCode ?? event?.structuredContent?.exitCode;
         const exitCode = typeof rawExit === "number" && Number.isInteger(rawExit) ? rawExit : (event?.isError ? 1 : 0);
         const isSettled = status !== "running" && status !== "stopped" && (status === "completed" || status === "failed" || typeof rawExit === "number" || Boolean(event?.isError) || status === "");
         const command = String(callMeta?.command ?? event?.details?.command ?? event?.structuredContent?.command ?? "");
         const cwd = String(callMeta?.cwd ?? event?.details?.cwd ?? event?.structuredContent?.cwd ?? ctx?.cwd ?? process.cwd());
+        const credentialFile = Boolean(command && commandTargetsCredentialFile(command));
         const norm = isSettled && command ? normalizeVerificationCommand(command, cwd) : null;
         let failureKeys: string[] | undefined;
         if (norm) {
-          const rawForDiff = (typeof logPath === "string" && logPath)
-            ? (readBoundedLogForFailureSummary(logPath) || joinedText)
+          const rawForDiff = rawLogPath
+            ? (readBoundedLogForFailureSummary(rawLogPath) || joinedText)
             : joinedText;
           failureKeys = extractVerificationFailureKeys(rawForDiff, exitCode);
         }
@@ -1480,13 +1509,14 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
         }
         const recordExtras = {
           isError: isErr,
+          ...(credentialFile ? { credentialFile: true } : {}),
           ...(shAliases.length > 0 ? { aliases: shAliases } : {}),
           ...(command ? { inputText: command } : {}),
           ...(event?.structuredContent !== undefined ? { structuredJson: event.structuredContent } : event?.details !== undefined ? { structuredJson: event.details } : {}),
           ...(norm ? { cmdFamily: norm.cmdFamily, cwd: norm.canonicalCwd, failureKeys } : {}),
         };
-        const recorded = (typeof logPath === "string" && logPath)
-          ? frames.record({ kind: "tool", tool: toolName, trust: "tool", externalPath: logPath, payload: joinedText, ...recordExtras })
+        const recorded = rawLogPath
+          ? frames.record({ kind: "tool", tool: toolName, trust: "tool", externalPath: rawLogPath, payload: joinedText, ...recordExtras })
           : (joinedText ? frames.record({ kind: "tool", tool: toolName, trust: "tool", payload: joinedText, ...recordExtras }) : undefined);
         if (recorded) {
           markInnerRecorded(toolName);
@@ -1506,7 +1536,7 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           const isCancelled = Boolean(event?.details?.cancelled || event?.structuredContent?.cancelled);
           const alreadyHydrated = joinedText.includes("[failure-context]") || joinedText.includes("Stack trace hydrated");
           if (isErr && !isCancelled && !alreadyHydrated) {
-            const sourceText = joinedText || (typeof logPath === "string" && logPath ? readBoundedLogForFailureSummary(logPath) : "");
+            const sourceText = joinedText || (rawLogPath ? readBoundedLogForFailureSummary(rawLogPath) : (typeof logPath === "string" && logPath ? readBoundedLogForFailureSummary(logPath) : ""));
             const stagedFreshTags = new Map(sessionFreshTags);
             const candidateHydration = hydrateBashFailureStackContext(sourceText, cwd, {
               maxFiles: BASH_FAILURE_HYDRATE_MAX_FILES,

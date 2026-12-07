@@ -207,10 +207,10 @@ function extractVerifyOk(event: ToolResultLike): boolean | undefined {
 }
 
 const VERIFICATION_BASH_CMD_RE =
-  /(?:^|[;&|]\s*|\s)(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify|check|build|typecheck|lint)))\b|node\s+(?:[^\n]*\s)?--test\b|(?:(?:npx|bunx)\s+|(?:\S*\/\.bin\/))?(?:vitest|jest|mocha|ava|playwright|tsc|eslint|biome|prettier\s+--check)\b|(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\.|(?:python3?|uv\s+run)\s+[^\n]*(?:pytest|unittest)\b|(?:pytest|ruff\s+check|mypy|pyright|flake8)\b|cargo\s+(?:test|check|clippy)\b|go\s+(?:test|vet|build)\b|make\s+(?:test|check|verify)\b)/i;
+  /(?:^|[;&|]\s*|\s)(?:(?:[^\s;&|]*\/)?(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify|check|build|typecheck|lint)))\b|(?:[^\s;&|]*\/)?node\s+(?:[^\n]*\s)?--test\b|(?:(?:[^\s;&|]*\/)?(?:npx|bunx)\s+|(?:[^\s;&|]*\/))?(?:vitest|jest|mocha|ava|playwright|tsc|eslint|biome|prettier\s+--check)\b|(?:[^\s;&|]*\/)?(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\.|(?:[^\s;&|]*\/)?python(?:3(?:\.\d+)?)?\s+(?:(?:(?!-c\b)[^\n]*\s)?-m\s+(?:pytest|unittest)\b|(?:(?!-c\b)[^\n]*\s)?[^\s;&|]*(?:(?:^|\/)test_[^/\s]+\.py|_test\.py)\b)|(?:[^\s;&|]*\/)?(?:uv|poetry)\s+run\s+[^\n]*(?:pytest|unittest)\b|(?:[^\s;&|]*\/)?(?:pytest|ruff\s+check|mypy|pyright|flake8)\b|(?:[^\s;&|]*\/)?cargo\s+(?:test|check|clippy)\b|(?:[^\s;&|]*\/)?go\s+(?:test|vet|build)\b|(?:[^\s;&|]*\/)?make\s+(?:test|check|verify)\b)/i;
 
 const STATIC_ONLY_CMD_RE =
-  /(?:^|[;&|]\s*|\s)(?:(?:npx\s+)?(?:tsc|eslint|biome|prettier\s+--check)\b|(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?run\s+(?:typecheck|lint))\b|(?:mypy|pyright|ruff\s+check|flake8)\b|cargo\s+(?:check|clippy)\b|go\s+vet\b)/i;
+  /(?:^|[;&|]\s*|\s)(?:(?:(?:[^\s;&|]*\/)?(?:npx|bunx)\s+|(?:[^\s;&|]*\/))?(?:tsc|eslint|biome|prettier\s+--check)\b|(?:[^\s;&|]*\/)?(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?run\s+(?:typecheck|lint))\b|(?:[^\s;&|]*\/)?(?:mypy|pyright|ruff\s+check|flake8)\b|(?:[^\s;&|]*\/)?cargo\s+(?:check|clippy)\b|(?:[^\s;&|]*\/)?go\s+vet\b)/i;
 
 const HTTP_PROXY_CMD_RE =
   /(?:^|[;&|]\s*|\s)(?:curl|wget|http)\b/i;
@@ -416,7 +416,7 @@ function isStaticOnlySegment(rawSegment: string): boolean {
 
   if (isStaticToolCall(baseBin, args)) return true;
 
-  if ((baseBin === "python" || baseBin === "python3") && args[0] === "-m" && args[1]) {
+  if (/^python(?:3(?:\.\d+)?)?$/i.test(baseBin) && args[0] === "-m" && args[1]) {
     const mod = args[1].toLowerCase();
     if (mod === "py_compile" || isStaticToolCall(mod, args.slice(2))) return true;
   }
@@ -513,8 +513,8 @@ function isLiveExecutionSegment(rawSegment: string): boolean {
     return false;
   }
 
-  // 4. `python <script>` / `python3 <script>`
-  if (baseBin === "python" || baseBin === "python3") {
+  // 4. `python <script>` / `python3 <script>` / `.venv/bin/python3.12 <script>`
+  if (/^python(?:3(?:\.\d+)?)?$/i.test(baseBin)) {
     const valueFlags = new Set(["-W", "-X"]);
     let idx = 0;
     while (idx < args.length) {
@@ -565,7 +565,7 @@ function classifySegmentVerificationTier(rawSegment: string): EvidenceTier | nul
     if (PLAYWRIGHT_CMD_RE.test(norm) || LIVE_E2E_TEST_CMD_RE.test(norm)) {
       return "L3_LIVE_PROVEN";
     }
-    if (TEST_RUNNER_CMD_RE.test(norm) || /(?:^|[;&|]\s*|\s)(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\./i.test(norm)) {
+    if (TEST_RUNNER_CMD_RE.test(norm) || /(?:^|[;&|]\s*|\s)(?:[^\s;&|]*\/)?(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\./i.test(norm)) {
       return "L2_IN_REPO_TEST";
     }
     return "L2_PROXY_OR_MOCK";
@@ -607,7 +607,7 @@ const NARROWED_TEST_FLAG_RE =
   /(?:--test-name-pattern(?:=|\s)|(?<!\bpnpm\s)--filter(?:=|\s)|(?:^|\s)(?:-t|--testNamePattern|--grep|-g|-k|--only|--test-only)\b|(?:^|\s)-run(?:=|\s)|\.py::\S+)/;
 
 const TEST_RUNNER_CMD_RE =
-  /(?:^|[;&|]\s*|\s)(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify)))\b|node\s+(?:[^\n]*\s)?--test\b|(?:npx\s+)?(?:vitest|jest|mocha|ava|playwright\s+test|tsx?\s+[^\n]*\.(?:test|spec)\.)\b|(?:python3?|uv\s+run)\s+[^\n]*(?:pytest|unittest)\b|pytest\b|cargo\s+test\b|go\s+test\b|make\s+test\b)/i;
+  /(?:^|[;&|]\s*|\s)(?:(?:[^\s;&|]*\/)?(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify)))\b|(?:[^\s;&|]*\/)?node\s+(?:[^\n]*\s)?--test\b|(?:(?:[^\s;&|]*\/)?(?:npx|bunx)\s+|(?:[^\s;&|]*\/))?(?:vitest|jest|mocha|ava|playwright\s+test|tsx?\s+[^\n]*\.(?:test|spec)\.)\b|(?:[^\s;&|]*\/)?python(?:3(?:\.\d+)?)?\s+(?:(?:(?!-c\b)[^\n]*\s)?-m\s+(?:pytest|unittest)\b|(?:(?!-c\b)[^\n]*\s)?[^\s;&|]*(?:(?:^|\/)test_[^/\s]+\.py|_test\.py)\b)|(?:[^\s;&|]*\/)?(?:uv|poetry)\s+run\s+[^\n]*(?:pytest|unittest)\b|(?:[^\s;&|]*\/)?pytest\b|(?:[^\s;&|]*\/)?cargo\s+test\b|(?:[^\s;&|]*\/)?go\s+test\b|(?:[^\s;&|]*\/)?make\s+test\b)/i;
 
 const GIT_COMMIT_CMD_RE =
   /(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z](?:\s+\S+)?\s+)*commit\b/;

@@ -150,7 +150,7 @@ const FORK_AND_HEDGE_PATTERNS: readonly RegExp[] = [
 
 const TEST_PATH_RE = /(?:^|\/)(?:__tests__|tests?|specs?)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.[a-z0-9]+$|^test_[^/]+\.py$/i;
 const TRIVIAL_ENV_BASH_RE = /^\s*(?:git\s+(?:status|branch|log|rev-parse|diff)|ls\b|pwd\b|which\b|env\b|echo\b|python3?\s+--version\b|node\s+-v\b|pip3?\s+(?:list|show|install)\b|python3?\s+-m\s+(?:venv|pip)\b|source\s+|mkdir\b)/i;
-const VERIFY_OR_TEST_BASH_RE = /\b(?:pytest|unittest|vitest|jest|mocha|ava|uvu|cargo\s+test|go\s+test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|bun\s+test|node\s+(?:--experimental-strip-types\s+)?--test|python3?\b[\s\S]*?(?:assert|test|unittest|pytest))\b/i;
+const VERIFY_OR_TEST_BASH_RE = /\b(?:pytest|unittest|vitest|jest|mocha|ava|uvu|cargo\s+test|go\s+test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|bun\s+test|node\s+(?:--experimental-strip-types\s+)?--test|python(?:3(?:\.\d+)?)?\b[\s\S]*?(?:assert|test|unittest|pytest))\b/i;
 const PROBE_SAVE_OR_TEST_RE = /\bprobe\s*\.\s*(?:save|test|xray|diff|why)\s*\(/i;
 const CODEMODE_PATCH_RE = /^\s*\/\/\s*@patch\b/m;
 const BASH_PATCH_RE = /^\s*#\s*@patch\b/m;
@@ -164,9 +164,9 @@ const BRANCH_COMPLEXITY_RE = /\b(?:if|elif|else\s+if|for|while|case|catch|except
 const RESUME_DRAFT_INPUT_RE = /(?:^|\n)\s*(?:RESUME\s+(patch_draft_\d+)|\[(patch_draft_\d+)\])/im;
 const PARKED_DRAFT_TEXT_RE = /\b(patch_draft_\d+)\b/i;
 const RUNTIME_TRACE_OBS_RE = /\b(?:trace(?:\s*\.\s*diff)?|probe(?:\s*\.\s*(?:xray|why|diff|test))?|lab\s*\.\s*bisect)\s*\(|\?rev=/;
-const ADVERSARIAL_CHECK_RE = /\b(?:verify\s*\.\s*(?:perturb|race)|probe\s*\.\s*fuzz|fc\s*\.\s*(?:assert|property|check|integer|float|double|string|array|record)|fast-check|new\s+Decimal\b|Decimal\s*\()/;
-const MONEY_DOMAIN_TERM_RE = /(?:\*\s*100\b|\/\s*100\b|\bcents?\b|\bbps\b|\bbasisPoints\b|\broundHalf|\bpriceCents\b|\bamountCents\b|\bcurrency\b|\bexchangeRate\b|\btaxRate\b|\bdiscountRate\b|\bprorat(?:e|ion)\b|\bDecimal\b)/i;
-const MONEY_ARITH_OR_ROUNDING_RE = /(?:(?:^|[^/*])(?:\*(?!=|\*)|\/(?![/*])|%)(?!=)|\bMath\s*\.\s*(?:round|floor|ceil|trunc)\s*\(|\.\s*toFixed\s*\(|\b(?:new\s+)?Decimal\b|\broundHalf|\bBigInt\s*\(|\b(?:bps|basisPoints|exchangeRate|taxRate|discountRate|rate|exchange)\b[^;\n]{0,40}(?:[+\-*/%]|\bMath\.|\bDecimal\b))/;
+const ADVERSARIAL_CHECK_RE = /\b(?:verify\s*\.\s*(?:perturb|race)|probe\s*\.\s*fuzz|fc\s*\.\s*(?:assert|property|check|integer|float|double|string|array|record)|fast-check|new\s+Decimal\b|Decimal\s*\(|decimal\.Decimal|proptest|quickcheck|hypothesis|go\s+test\b[^\n]*(?:-race|-fuzz))/;
+const MONEY_DOMAIN_TERM_RE = /(?:\bcents?\b|\busd\b|\beur\b|\bgbp\b|\bcurrency\b|\binvoice(?:s|d|Total|Amount|Cents)?\b|\bledger\b|\bbilling\b|\bpayouts?\b|\brefunds?\b|\bsettlements?\b|\btax(?:es|Rate|Cents|Amount|Total|able)?\b|\bsubtotals?\b|\bprorat(?:e|es|ed|ing|ion)\b|\bdiscounts?\b|\bdiscountRate\b|\bbps\b|\bbasisPoints\b|\bfees?\b|\bbalances?\b|\bcredits?\b|\bdebits?\b|\broundHalf\w*|\bpriceCents\b|\bamountCents\b|\bexchangeRate\b|\bDecimal\b|(?:[a-z0-9]|_)(?:Cents|Currency|Invoice|Billing|Payout|Refund|Settlement|Subtotal|Discount|Bps|BasisPoints)\b|(?:price|amount|fee|tax|credit|debit|balance|total|net|gross|unit)_(?:cents|usd|eur|fee|tax|rate|amount|total)\b)/i;
+const MONEY_ARITH_OR_ROUNDING_RE = /(?:(?:^|[^/*])(?:\*(?!=|\*)|\/(?![/*])|%)(?!=)|\bMath\s*\.\s*(?:round|floor|ceil|trunc)\s*\(|\.\s*toFixed\s*\(|\.\s*(?:round|floor|ceil|trunc)\s*\(|\b(?:new\s+)?Decimal\b|\broundHalf|\bBigInt\s*\(|\b(?:bps|basisPoints|exchangeRate|taxRate|discountRate)\b[^;\n]{0,40}(?:[+\-*/%]|\bMath\.|\bDecimal\b))/;
 const PERSISTENCE_CONCURRENCY_RE = /(?:\bsqlite\b|\bDatabaseSync\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\brenameSync\b|\b(?:class|interface|const|let|var)\s+[A-Za-z0-9_]*Store\b|\bnew\s+[A-Za-z0-9_]*Store\b|\.\s*seq\b|\bnextSeq\b|\blastSeq\b|\bwal\b|\bjournal\b|\bmutex\b|\blockFile\b|\bcheckpoint\b)/;
 const SUBAGENT_EVAL_OR_RESEARCH_RE = /\b(?:eval(?:uat\w*)?|audit\w*|review\w*|research\w*|scout|compare|comparison|diff\b|judge|lens|critic|challenger|retrospect|verif\w*|report|findings?|path:line)\b/i;
 

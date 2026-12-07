@@ -1321,12 +1321,12 @@ function isPathInsideDir(filePath: string, dirPath: string): boolean {
 
 export function isEphemeralTmpPath(filePath: string, cwd?: string): boolean {
   if (!filePath) return false;
+  const normalized = filePath.replace(/\\/g, "/");
+  if (normalized.includes("/jeito-shell-")) return true;
   const effectiveCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : process.cwd();
   if (effectiveCwd && isPathInsideDir(filePath, effectiveCwd)) {
     return false;
   }
-  const normalized = filePath.replace(/\\/g, "/");
-  if (normalized.includes("/jeito-shell-")) return true;
   const candidates: string[] = [];
   try { candidates.push(resolve(filePath)); } catch {}
   try { candidates.push(realpathSync(filePath)); } catch {}
@@ -1365,6 +1365,7 @@ function countNewlinesInRange(fd: number, startOffset: number, endOffset: number
 function readBoundedTextFromFile(
   srcPath: string,
   maxBytes = MAX_DIRECT_READ_BYTES,
+  opts: { credentialFile?: boolean } = {},
 ): {
   text: string;
   bytes: number;
@@ -1395,7 +1396,7 @@ function readBoundedTextFromFile(
       }
       rawText = buf.subarray(0, off).toString("utf8");
       const stripped = stripAcpTags(rawText);
-      const redacted = redactSecretsText(stripped);
+      const redacted = redactSecretsText(stripped, { credentialFile: Boolean(opts.credentialFile) });
       const secretRedacted = redacted !== stripped;
       const bytes = Buffer.byteLength(redacted, "utf8");
       const lines = redacted ? redacted.split(/\r?\n/).length : 0;
@@ -1463,9 +1464,9 @@ function readBoundedTextFromFile(
       const omittedTo = Math.max(omittedFrom, tailStartLine - 1);
 
       const headStripped = stripAcpTags(headClean);
-      const headRedacted = redactSecretsText(headStripped);
+      const headRedacted = redactSecretsText(headStripped, { credentialFile: Boolean(opts.credentialFile) });
       const tailStripped = stripAcpTags(tailClean);
-      const tailRedacted = redactSecretsText(tailStripped);
+      const tailRedacted = redactSecretsText(tailStripped, { credentialFile: Boolean(opts.credentialFile) });
       const secretRedacted = headRedacted !== headStripped || tailRedacted !== tailStripped;
       const marker = `...[middle omitted: ${omittedBytes} bytes, lines ${omittedFrom}..${omittedTo}]...`;
       rawText = tailRedacted
@@ -2705,6 +2706,7 @@ export class EvidenceStore {
           inputText?: string;
           inputHash?: string;
           structuredJson?: unknown;
+          credentialFile?: boolean;
         },
     legacyOpts?: { tool?: string; text?: string; payload?: unknown; trust?: FrameTrust },
   ): FrameMeta {
@@ -2869,10 +2871,12 @@ export class EvidenceStore {
     if (input.externalPath && extSize >= 0 && (extSize > 0 || !input.payload)) {
       const origBytes = extSize;
       const ephemeral = isEphemeralTmpPath(input.externalPath, input.cwd ?? this.initialCwd ?? process.cwd());
-      const bounded = readBoundedTextFromFile(input.externalPath, MAX_DIRECT_READ_BYTES);
+      const bounded = readBoundedTextFromFile(input.externalPath, MAX_DIRECT_READ_BYTES, {
+        credentialFile: Boolean(input.credentialFile),
+      });
       const safeFileBase = canonicalId.replace(/[^A-Za-z0-9_-]/g, "_");
 
-      if (ephemeral && origBytes <= MAX_DIRECT_READ_BYTES) {
+      if ((ephemeral || input.credentialFile) && origBytes <= MAX_DIRECT_READ_BYTES) {
         // Full durable snapshot in blobs/ (0o600) — zero dangling $TMPDIR pointer!
         const snapshotPath = this.atomicWriteFile(`${safeFileBase}.log`, bounded.text, true);
         const sha256 = createHash("sha256").update(bounded.text).digest("hex").slice(0, 16);
@@ -2960,7 +2964,9 @@ export class EvidenceStore {
 
     const isString = typeof input.payload === "string";
     const preRedactedStr = isString ? stripAcpTags(input.payload as string) : undefined;
-    const redacted = isString ? redactSecretsText(preRedactedStr!) : redactSecretsValue(input.payload);
+    const redacted = isString
+      ? redactSecretsText(preRedactedStr!, { credentialFile: Boolean(input.credentialFile) })
+      : redactSecretsValue(input.payload);
     let raw = isString ? (redacted as string) : stripAcpTags(JSON.stringify(redacted, null, 2));
     if (typeof raw !== "string") raw = String(raw ?? "");
     const secretRedacted = isString ? (redacted !== preRedactedStr) : false;
