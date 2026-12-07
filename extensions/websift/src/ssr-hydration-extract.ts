@@ -256,6 +256,34 @@ export function extractSsrHydrationDatasets(htmlString: string): SsrExtractedDat
 export function bodyLacksSsrDatasetRows(body: string, datasets: readonly SsrExtractedDataset[]): boolean {
   const top = datasets[0];
   if (!top || top.rows.length < 3) return false;
+  const hay = body.toLowerCase();
+  // If the SSR dataset pairs string labels with non-trivial numeric metrics
+  // (e.g. a leaderboard whose model names only appeared in `<option>` filter
+  // dropdowns while scores are missing from Markdown), require both label and
+  // at least one formatted metric value to appear in `body`.
+  const metricCols = top.columns.filter(c =>
+    !/^(?:id|rank|index|idx|order|pos|position)$/i.test(c)
+    && top.rows.slice(0, 5).some(row => typeof row[c] === "number" && Number.isFinite(row[c] as number) && Math.abs(row[c] as number) > 0),
+  );
+  if (metricCols.length > 0) {
+    const sampleRows = top.rows.slice(0, 5);
+    let pairedHits = 0;
+    for (const row of sampleRows) {
+      const label = top.columns
+        .map(c => row[c])
+        .find(v => typeof v === "string" && v.trim().length >= 3 && !/^https?:\/\//i.test(v.trim()));
+      const labelFound = typeof label !== "string" || hay.includes(label.trim().toLowerCase());
+      if (!labelFound) continue;
+      const metricFound = metricCols.some(c => {
+        const n = row[c];
+        if (typeof n !== "number" || !Number.isFinite(n)) return false;
+        const forms = new Set([String(n), n.toFixed(1), n.toFixed(2)]);
+        return [...forms].some(f => f.length >= 2 && hay.includes(f));
+      });
+      if (metricFound) pairedHits++;
+    }
+    if (pairedHits < Math.min(2, sampleRows.length)) return true;
+  }
   const probes: string[] = [];
   for (const row of top.rows.slice(0, 5)) {
     const bestVal = top.columns
@@ -270,7 +298,6 @@ export function bodyLacksSsrDatasetRows(body: string, datasets: readonly SsrExtr
     }
   }
   if (probes.length === 0) return false;
-  const hay = body.toLowerCase();
   let hits = 0;
   for (const p of probes) {
     if (hay.includes(p)) hits++;
