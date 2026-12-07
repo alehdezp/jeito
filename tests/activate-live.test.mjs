@@ -489,7 +489,8 @@ test("activate-live updates existing SYSTEM.md while preserving <!-- section: us
       ensureShellRuntime: () => ({ status: "already-ready" }),
     });
     const updatedSystem = readFileSync(join(fakeAgentDir, "SYSTEM.md"), "utf8");
-    assert.ok(updatedSystem.startsWith("# Hard Pre-Mutation Checks"), "updated SYSTEM.md must start with upstream Byte-0 checks");
+    assert.ok(updatedSystem.startsWith("# `jeito` Driver's Manual"), "updated SYSTEM.md must start with upstream Driver's Manual header");
+    assert.ok(updatedSystem.includes("Hard Checks"), "updated SYSTEM.md must include Byte-0 Hard Checks");
     assert.ok(updatedSystem.includes("<!-- section: user:local-guard -->"), "existing user:* section marker must be preserved");
     assert.ok(updatedSystem.includes("Always keep this host-local rule."), "existing user:* section body must be preserved");
     assert.ok(updatedSystem.includes("<!-- section: kit:companion-stack -->"), "existing kit:* section marker must be preserved");

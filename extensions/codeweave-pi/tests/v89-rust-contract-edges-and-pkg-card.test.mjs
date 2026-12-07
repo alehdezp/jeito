@@ -334,13 +334,13 @@ test("v89 <10ms node_modules .d.ts public API card unwraps barrels, Rollup alias
   assert.match(nb.text, /--- External API \(@acme\/router\/nav@3\.1\.0\) ---/);
 });
 
-test("v89 live read-only smoke on real Travel Ruter repo (if present locally)", async (t) => {
-  const travelRuter = process.env.TRAVEL_RUTER_ROOT || join(homedir(), "atlas", "projects", "travel-ruter");
-  if (!existsSync(join(travelRuter, "pyproject.toml"))) {
-    t.skip("Travel Ruter checkout not present on this host");
+test("v89 live read-only smoke on external polyglot monorepo (if DEMO_MONOREPO_ROOT is configured)", async (t) => {
+  const demoMonorepo = process.env.DEMO_MONOREPO_ROOT;
+  if (!demoMonorepo || !existsSync(join(demoMonorepo, "pyproject.toml"))) {
+    t.skip("DEMO_MONOREPO_ROOT checkout not configured on this host");
     return;
   }
-  const stateHome = makeTempDir("v89-tr-state-");
+  const stateHome = makeTempDir("v89-mono-state-");
   const prevStateHome = process.env.PI_NAV_STATE_HOME;
   process.env.PI_NAV_STATE_HOME = stateHome;
   t.after(() => {
@@ -349,10 +349,10 @@ test("v89 live read-only smoke on real Travel Ruter repo (if present locally)", 
     rmSync(stateHome, { recursive: true, force: true });
   });
 
-  // Sync a targeted slice of Travel Ruter (read-only on repo; DB stored in isolated temp stateHome)
-  const frontendRoot = join(travelRuter, "frontend");
+  // Sync a targeted slice of the demo monorepo (read-only on repo; DB stored in isolated temp stateHome)
+  const frontendRoot = join(demoMonorepo, "frontend");
   if (!existsSync(join(frontendRoot, "package.json"))) {
-    t.skip("Travel Ruter frontend/ not present on this host");
+    t.skip("DEMO_MONOREPO_ROOT frontend/ not present on this host");
     return;
   }
   const sync = await graphSyncWithPiNav({
@@ -360,8 +360,8 @@ test("v89 live read-only smoke on real Travel Ruter repo (if present locally)", 
     force: true,
     timeoutMs: 25_000,
   });
-  assert.equal(sync.ok, true, `Travel Ruter targeted sync failed: ${JSON.stringify(sync)}`);
-  assert.ok(sync.totalFiles > 50, `expected real Travel Ruter frontend files indexed (got ${sync.totalFiles})`);
+  assert.equal(sync.ok, true, `demo monorepo targeted sync failed: ${JSON.stringify(sync)}`);
+  assert.ok(sync.totalFiles > 50, `expected real demo monorepo frontend files indexed (got ${sync.totalFiles})`);
 
   // Inventory query across all `@contract` namespaces on real production code in <10ms
   const inv = await callPiNav({
@@ -373,8 +373,8 @@ test("v89 live read-only smoke on real Travel Ruter repo (if present locally)", 
   const invData = inv.structured.data;
   assert.equal(invData.ready, true);
   assert.equal(invData.contractsIndexed, true);
-  assert.ok(Array.isArray(invData.contracts) && invData.contracts.length > 0, "expected live Travel Ruter contracts");
-  assert.ok(Number(invData.elapsedMs) < 10, `Travel Ruter contract inventory must be <10ms, got ${invData.elapsedMs}ms`);
+  assert.ok(Array.isArray(invData.contracts) && invData.contracts.length > 0, "expected live demo monorepo contracts");
+  assert.ok(Number(invData.elapsedMs) < 10, `demo monorepo contract inventory must be <10ms, got ${invData.elapsedMs}ms`);
 
   // Query one live discovered contract through `buildStateMap` (`native-contract-graph` fast path!)
   const firstContract = invData.contracts[0].contract;

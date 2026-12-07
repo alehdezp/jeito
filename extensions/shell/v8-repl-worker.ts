@@ -683,7 +683,8 @@ interface TextEdit {
 
 function applyEdits(code: string, edits: TextEdit[]): string {
   if (edits.length === 0) return code;
-  const sorted = [...edits].sort((a, b) => a.start - b.start);
+  // Sort zero-length insertions before replacements at the same `start` offset so prefixes never get skipped.
+  const sorted = [...edits].sort((a, b) => (a.start - b.start) || (a.end - b.end));
   let out = "";
   let cursor = 0;
   for (const e of sorted) {
@@ -812,8 +813,8 @@ function rewriteImportMetaAst(code: string, filename = "cell.ts"): string {
   return applyEdits(code, edits);
 }
 
-/** Return true if `identName` is eagerly referenced at top level before `declStart` (outside lazy function/method bodies). */
-function isIdentReferencedEagerlyBeforeAst(
+/** Return true if `identName` is referenced anywhere (including inside arrows/functions/methods) before `declStart`. */
+function isIdentReferencedBeforeAst(
   ts: typeof TsType,
   sf: TsType.SourceFile,
   identName: string,
@@ -823,23 +824,16 @@ function isIdentReferencedEagerlyBeforeAst(
   const visit = (node: TsType.Node): void => {
     if (found) return;
     if (node.getStart(sf) >= declStart) return;
-    if (
-      ts.isFunctionDeclaration(node)
-      || ts.isFunctionExpression(node)
-      || ts.isArrowFunction(node)
-      || ts.isMethodDeclaration(node)
-      || ts.isGetAccessorDeclaration(node)
-      || ts.isSetAccessorDeclaration(node)
-      || ts.isConstructorDeclaration(node)
-    ) {
-      return;
-    }
     if (ts.isIdentifier(node) && node.text === identName) {
       const parent = node.parent;
       if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) return;
       if (parent && ts.isPropertyAssignment(parent) && parent.name === node) return;
       if (parent && ts.isBindingElement(parent) && parent.propertyName === node) return;
       if (parent && ts.isLabeledStatement(parent) && parent.label === node) return;
+      if (parent && ts.isMethodDeclaration(parent) && parent.name === node) return;
+      if (parent && ts.isGetAccessorDeclaration(parent) && parent.name === node) return;
+      if (parent && ts.isSetAccessorDeclaration(parent) && parent.name === node) return;
+      if (parent && ts.isPropertyDeclaration(parent) && parent.name === node) return;
       found = true;
       return;
     }
@@ -853,19 +847,37 @@ function isIdentReferencedEagerlyBeforeAst(
   return false;
 }
 
+/** Return the character offset immediately after any leading directive prologue (`"use strict";`), or `0`. */
+function findDirectivePrologueInsertPos(ts: typeof TsType, sf: TsType.SourceFile): number {
+  let pos = 0;
+  for (const stmt of sf.statements) {
+    if (ts.isExpressionStatement(stmt) && ts.isStringLiteral(stmt.expression)) {
+      pos = stmt.getEnd();
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
 /**
  * AST-exact top-level declaration rewrite on stripped JS (`node.parent === sourceFile`):
  * - `const` -> `var  ` (exact 1:1 line AND column!)
  * - `let`   -> `var`   (exact 1:1 line AND column!)
  * - `class Name ...` -> `var Name = class Name ...;` (exact 1:1 line!)
- * - `function Name ...` -> `var Name = function Name ...;` when not eagerly called before declaration (exact 1:1 line!)
- * Keeps all block-scoped/loop `const`/`let` untouched and enables single-context V8 slot transactions with zero vm.Context rebuilds.
+ * - `[async] function[*] Name(...) {}` -> renames declaration to hoisted `function __jeito_fn_N(...) {}`
+ *   and prepends `var Name = Object.defineProperty(__jeito_fn_N, "name", { value: "Name", configurable: true });`
+ *   on Line 1 so BOTH standard JS hoisting (callbacks, arrows, mutual recursion, `withTempDir`) AND
+ *   configurable global slots (`function <-> const/let` cross-cell redeclaration, `s.clear`, rollback) work 100%
+ *   with exact 1:1 stack line numbers and original function names!
  */
-function rewriteTopLevelDeclsToVarAst(code: string, filename = "cell.js"): string {
+function rewriteTopLevelDeclsToVarAst(code: string, filename = "cell.js"): { code: string; line0PrefixLen: number } {
   const ts = getTypeScriptSync();
-  if (!ts) return code;
+  if (!ts) return { code, line0PrefixLen: 0 };
   const sf = ts.createSourceFile(filename, code, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
   const edits: TextEdit[] = [];
+  const hoistedFnDecls: string[] = [];
+  let fnIdx = 0;
   const nextNonWsIsSemi = (pos: number): boolean => {
     let i = pos;
     while (i < code.length && (code[i] === " " || code[i] === "\t")) i++;
@@ -897,18 +909,181 @@ function rewriteTopLevelDeclsToVarAst(code: string, filename = "cell.js"): strin
       continue;
     }
     if (ts.isFunctionDeclaration(stmt) && stmt.name?.text && stmt.body) {
-      const start = stmt.getStart(sf);
-      if (!isIdentReferencedEagerlyBeforeAst(ts, sf, stmt.name.text, start)) {
-        const end = stmt.getEnd();
-        edits.push({ start, end: start, replacement: `var ${stmt.name.text} = ` });
-        if (!nextNonWsIsSemi(end)) {
-          edits.push({ start: end, end, replacement: ";" });
+      const origName = stmt.name.text;
+      if (origName.startsWith("__jeito_")) continue;
+      const internalName = `__jeito_fn_${fnIdx++}`;
+      edits.push({
+        start: stmt.name.getStart(sf),
+        end: stmt.name.getEnd(),
+        replacement: internalName,
+      });
+      hoistedFnDecls.push(
+        `var ${origName}=Object.defineProperty(${internalName},"name",{value:${JSON.stringify(origName)},configurable:true});`,
+      );
+      continue;
+    }
+  }
+  let line0PrefixLen = 0;
+  if (hoistedFnDecls.length > 0) {
+    const insertPos = findDirectivePrologueInsertPos(ts, sf);
+    const prefix = hoistedFnDecls.join("");
+    edits.push({ start: insertPos, end: insertPos, replacement: prefix });
+    if (insertPos === 0) line0PrefixLen = prefix.length;
+  }
+  return { code: applyEdits(code, edits), line0PrefixLen };
+}
+
+/** Collect exact character-offset edits that retarget every bound identifier in a BindingName to `globalThis.<name>`. */
+function collectGlobalThisBindingEdits(
+  ts: typeof TsType,
+  sf: TsType.SourceFile,
+  pattern: TsType.BindingName,
+  edits: TextEdit[],
+): void {
+  if (ts.isIdentifier(pattern)) {
+    edits.push({
+      start: pattern.getStart(sf),
+      end: pattern.getEnd(),
+      replacement: `globalThis.${pattern.text}`,
+    });
+    return;
+  }
+  if (ts.isObjectBindingPattern(pattern)) {
+    for (const el of pattern.elements) {
+      if (el.dotDotDotToken) {
+        if (ts.isIdentifier(el.name)) {
+          edits.push({
+            start: el.name.getStart(sf),
+            end: el.name.getEnd(),
+            replacement: `globalThis.${el.name.text}`,
+          });
+        }
+        continue;
+      }
+      if (!el.propertyName && ts.isIdentifier(el.name)) {
+        edits.push({
+          start: el.name.getStart(sf),
+          end: el.name.getEnd(),
+          replacement: `${el.name.text}: globalThis.${el.name.text}`,
+        });
+        continue;
+      }
+      collectGlobalThisBindingEdits(ts, sf, el.name, edits);
+    }
+    return;
+  }
+  if (ts.isArrayBindingPattern(pattern)) {
+    for (const el of pattern.elements) {
+      if (ts.isOmittedExpression(el)) continue;
+      collectGlobalThisBindingEdits(ts, sf, el.name, edits);
+    }
+  }
+}
+
+/**
+ * AST-exact top-level declaration rewrite for `wrappedEarlyReturn` cells (`await (async () => { ... })()`):
+ * Avoids creating local `var`/`const` bindings inside the early-return IIFE so:
+ * - unreached declarations after an early `return` NEVER hoist `var x = undefined` or wipe prior bindings,
+ * - reads before a later declaration (`if (cached) return cached; const cached = ...;`) see the live prior `globalThis` binding,
+ * - reached declarations assign directly to `globalThis.<name>` at their exact statement position (1:1 lines, full rollback on throw).
+ */
+function rewriteTopLevelDeclsForEarlyReturnAst(code: string, filename = "cell.js"): { code: string; line0PrefixLen: number } {
+  const ts = getTypeScriptSync();
+  if (!ts) return { code, line0PrefixLen: 0 };
+  const sf = ts.createSourceFile(filename, code, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const edits: TextEdit[] = [];
+  const hoistedFnAssigns: string[] = [];
+  let fnIdx = 0;
+  const nextNonWsIsSemi = (pos: number): boolean => {
+    let i = pos;
+    while (i < code.length && (code[i] === " " || code[i] === "\t")) i++;
+    return code[i] === ";";
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      const flags = stmt.declarationList.flags;
+      const isUsing = Boolean(flags & ts.NodeFlags.Using);
+      if (isUsing) continue;
+      const isVar = !Boolean(flags & ts.NodeFlags.Const) && !Boolean(flags & ts.NodeFlags.Let);
+      const decls = stmt.declarationList.declarations;
+      if (decls.length === 0) continue;
+      const kwStart = stmt.declarationList.getStart(sf);
+      const firstDeclStart = decls[0]!.getStart(sf);
+      const firstIsDestructuring = !ts.isIdentifier(decls[0]!.name);
+      const firstIsUninitializedVar = isVar && !decls[0]!.initializer && ts.isIdentifier(decls[0]!.name);
+      // Remove `const ` / `let ` / `var ` keyword (prefixing `;` if statement now opens with `(` for ASI safety).
+      edits.push({
+        start: kwStart,
+        end: firstDeclStart,
+        replacement: firstIsDestructuring || firstIsUninitializedVar ? ";" : "",
+      });
+      for (const decl of decls) {
+        const dStart = decl.getStart(sf);
+        const dEnd = decl.getEnd();
+        if (ts.isIdentifier(decl.name)) {
+          if (decl.initializer) {
+            edits.push({
+              start: decl.name.getStart(sf),
+              end: decl.name.getEnd(),
+              replacement: `globalThis.${decl.name.text}`,
+            });
+          } else if (isVar) {
+            edits.push({
+              start: dStart,
+              end: dEnd,
+              replacement: `(${JSON.stringify(decl.name.text)} in globalThis || (globalThis.${decl.name.text} = void 0))`,
+            });
+          } else {
+            edits.push({
+              start: dStart,
+              end: dEnd,
+              replacement: `globalThis.${decl.name.text} = void 0`,
+            });
+          }
+        } else {
+          edits.push({ start: dStart, end: dStart, replacement: "(" });
+          collectGlobalThisBindingEdits(ts, sf, decl.name, edits);
+          edits.push({ start: dEnd, end: dEnd, replacement: ")" });
         }
       }
       continue;
     }
+    if (ts.isClassDeclaration(stmt) && stmt.name?.text) {
+      const start = stmt.getStart(sf);
+      const end = stmt.getEnd();
+      edits.push({ start, end: start, replacement: `globalThis.${stmt.name.text} = ` });
+      if (!nextNonWsIsSemi(end)) {
+        edits.push({ start: end, end, replacement: ";" });
+      }
+      continue;
+    }
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text && stmt.body) {
+      const origName = stmt.name.text;
+      if (origName.startsWith("__jeito_")) continue;
+      const start = stmt.getStart(sf);
+      const internalName = `__jeito_fn_${fnIdx++}`;
+      edits.push({
+        start: stmt.name.getStart(sf),
+        end: stmt.name.getEnd(),
+        replacement: internalName,
+      });
+      const assignStmt = `globalThis.${origName}=Object.defineProperty(${internalName},"name",{value:${JSON.stringify(origName)},configurable:true});`;
+      if (isIdentReferencedBeforeAst(ts, sf, origName, start)) {
+        hoistedFnAssigns.push(assignStmt);
+      } else {
+        edits.push({ start, end: start, replacement: assignStmt });
+      }
+      continue;
+    }
   }
-  return applyEdits(code, edits);
+  let line0PrefixLen = 0;
+  if (hoistedFnAssigns.length > 0) {
+    const insertPos = findDirectivePrologueInsertPos(ts, sf);
+    const prefix = hoistedFnAssigns.join("");
+    edits.push({ start: insertPos, end: insertPos, replacement: prefix });
+    if (insertPos === 0) line0PrefixLen = prefix.length;
+  }
+  return { code: applyEdits(code, edits), line0PrefixLen };
 }
 
 /** Rewrite top-level static `import` statements and strip leading `export` keywords with 1:1 line fidelity. */
@@ -1508,10 +1683,22 @@ export function prepareReplCode(code: string, filename = "cell.ts"): PreparedRep
   const topLevelBoundNames = [...extractTopLevelBoundNamesAst(step1, filename)];
   const step2 = rewriteImportsAndExports(step1, filename);
   const step3 = stripTypesPreserveLines(step2);
-  const step3b = rewriteTopLevelDeclsToVarAst(step3.code, filename);
-  const step4 = unwrapTopLevelReturn(step3b, topLevelBoundNames);
+  // Check whether top-level return requires early-return IIFE wrapping BEFORE rewriting declarations
+  // so early-return cells never hoist `var x = undefined` inside the IIFE and never shadow/wipe prior bindings.
+  const earlyProbe = unwrapTopLevelReturn(step3.code, topLevelBoundNames);
+  let step4: ReturnType<typeof unwrapTopLevelReturn>;
+  let extraLine0PrefixLen = 0;
+  if (earlyProbe.wrappedEarlyReturn) {
+    const erRewritten = rewriteTopLevelDeclsForEarlyReturnAst(step3.code, filename);
+    extraLine0PrefixLen = erRewritten.line0PrefixLen;
+    step4 = unwrapTopLevelReturn(erRewritten.code, []);
+  } else {
+    const varRewritten = rewriteTopLevelDeclsToVarAst(step3.code, filename);
+    extraLine0PrefixLen = varRewritten.line0PrefixLen;
+    step4 = unwrapTopLevelReturn(varRewritten.code, topLevelBoundNames);
+  }
   if (step3.sourceMap) {
-    step3.sourceMap.earlyReturnLine0PrefixLen = step4.line0PrefixLen;
+    step3.sourceMap.earlyReturnLine0PrefixLen = step4.line0PrefixLen + extraLine0PrefixLen;
   }
   const safeFilename = String(filename || "cell.ts").replace(/[\r\n]/g, "");
   return {
@@ -5048,10 +5235,10 @@ export class V8ReplEngine {
     const activeAls = evalAls.getStore();
     const current = new Map<string, unknown>();
     for (const k of Object.keys(this.mainGlobals)) {
-      if (!this.internalKeys.has(k)) current.set(k, this.mainGlobals[k]);
+      if (!this.internalKeys.has(k) && !k.startsWith("__jeito_")) current.set(k, this.mainGlobals[k]);
     }
     for (const k of Object.keys(this.lexicalMirror)) {
-      if (!this.internalKeys.has(k)) current.set(k, this.lexicalMirror[k]);
+      if (!this.internalKeys.has(k) && !k.startsWith("__jeito_")) current.set(k, this.lexicalMirror[k]);
     }
     if (name === undefined) {
       const cleared = [...new Set([...this.heapBindings.keys(), ...current.keys()])];
@@ -5893,12 +6080,14 @@ export class V8ReplEngine {
   private async snapshotMainBindings(): Promise<Map<string, unknown>> {
     const snap = new Map<string, unknown>();
     for (const k of Object.keys(this.mainGlobals)) {
-      if (!this.internalKeys.has(k)) {
+      if (!this.internalKeys.has(k) && !k.startsWith("__jeito_")) {
         snap.set(k, this.mainGlobals[k]);
       }
     }
     for (const k of Object.keys(this.lexicalMirror)) {
-      snap.set(k, this.lexicalMirror[k]);
+      if (!k.startsWith("__jeito_")) {
+        snap.set(k, this.lexicalMirror[k]);
+      }
     }
     return snap;
   }

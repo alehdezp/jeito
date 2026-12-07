@@ -1526,7 +1526,8 @@ test("CARDS_TEXTBOOK schema parity: matches real outputSchemas and forbids nonex
   assert.doesNotMatch(CARDS_TEXTBOOK, /\bwf\.results\b/, "CARDS_TEXTBOOK must never access .results on web_fetch output");
   assert.doesNotMatch(CARDS_TEXTBOOK, /pages:\s*\[\{[^\n}]*\btext\b/, "FETCH_OUTPUT_SCHEMA pages[] items have no .text property (top-level .text + pages[i].cachePath)");
   assert.doesNotMatch(CARDS_TEXTBOOK, />22K-tok|>88KB|22,000\s*tokens|88,000\s*bytes/i, "CARDS_TEXTBOOK must not contain stale 22K-tok / 88KB cap strings");
-  assert.match(CARDS_TEXTBOOK, />42KB\s*\(~10\.5K-tok\)/, "CARDS_TEXTBOOK must reflect the 42KB (~10.5K-tok) ACP-safe spill ceiling");
+  assert.match(CARDS_TEXTBOOK, />32\s*KB[\s\S]*42\s*KB/, "CARDS_TEXTBOOK must reflect the >32 KB V8 spill inside the 42 KB outer cap");
+  assert.match(CARDS_TEXTBOOK, />42\s*KB\s*\(~10\.5K-tok\)/, "CARDS_TEXTBOOK must reflect the 42 KB (~10.5K-tok) ACP-safe spill ceiling");
 
   // Verify real schema properties and confirm CARDS_TEXTBOOK documents them accurately.
   const fetchProps = Object.keys(FETCH_OUTPUT_SCHEMA.properties);

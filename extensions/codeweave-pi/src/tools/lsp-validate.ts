@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { canonicalExistingPath, displayPath, expandTilde } from "../core/path-resolve.ts";
 import { resolveToolCwd } from "../core/path-resolve.ts";
 import { findActiveLabForPath, getLabStatus, resolveLabSessionId } from "../core/lab-workspace.ts";
@@ -320,11 +320,13 @@ function formatLspLabDisplayPath(
   labRoot: string,
   filePath: string,
 ): string {
-  const fromCwd = displayPath(effectiveCwd, filePath);
+  if (filePath.startsWith("@lab:")) return filePath;
+  const resolved = isAbsolute(filePath) ? filePath : resolve(effectiveCwd, filePath);
+  const fromCwd = displayPath(effectiveCwd, resolved);
   if (fromCwd && !fromCwd.startsWith("/") && !fromCwd.startsWith("..")) {
     return `@lab: ${fromCwd}`;
   }
-  const fromLabRoot = displayPath(labRoot, filePath);
+  const fromLabRoot = displayPath(labRoot, resolved);
   if (fromLabRoot && !fromLabRoot.startsWith("/") && !fromLabRoot.startsWith("..")) {
     return `@lab: ${fromLabRoot}`;
   }
@@ -337,25 +339,38 @@ function rewriteLabLspResult(
   labRoot: string,
 ): LspValidationResult {
   const pathMap = new Map<string, string>();
+  const relMap = new Map<string, string>();
   const files = result.files.map((file) => {
     const formatted = formatLspLabDisplayPath(effectiveCwd, labRoot, file.path);
-    if (formatted !== file.path) pathMap.set(file.path, formatted);
+    if (formatted !== file.path) {
+      pathMap.set(file.path, formatted);
+      if (formatted.startsWith("@lab: ")) {
+        const rel = formatted.slice("@lab: ".length);
+        if (rel && !isAbsolute(rel)) relMap.set(rel, formatted);
+      }
+    }
     return formatted !== file.path ? { ...file, path: formatted } : file;
   });
   const entries = [...pathMap.entries()].sort((a, b) => b[0].length - a[0].length);
+  const relEntries = [...relMap.entries()].sort((a, b) => b[0].length - a[0].length);
   const prefixes = [...new Set([result.root, effectiveCwd, labRoot])]
     .filter((p) => typeof p === "string" && p.length > 0)
     .sort((a, b) => b.length - a.length);
   const rewriteText = (input: string): string => {
     let out = input;
-    for (const [raw, formatted] of entries) {
-      out = out.split(raw).join(formatted);
-    }
     for (const prefix of prefixes) {
       const withSlash = prefix.endsWith("/") ? prefix : `${prefix}/`;
       if (out.includes(withSlash)) {
         out = out.split(withSlash).join("@lab: ");
       }
+    }
+    for (const [raw, formatted] of entries) {
+      if (!raw || formatted === raw || !isAbsolute(raw)) continue;
+      out = out.split(raw).join(formatted);
+    }
+    for (const [rel, formatted] of relEntries) {
+      const escaped = rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = out.replace(new RegExp(`(?<!@lab:\\s|[/\\\\A-Za-z0-9_.-])${escaped}`, "g"), formatted);
     }
     return out;
   };
@@ -363,7 +378,7 @@ function rewriteLabLspResult(
   const envelope = result.envelope
     ? {
         ...result.envelope,
-        diagnostics: result.envelope.diagnostics.map((d) => rewriteText(d)),
+        diagnostics: (result.envelope.diagnostics ?? []).map((d) => rewriteText(d)),
       }
     : undefined;
   return {

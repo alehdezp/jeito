@@ -1345,7 +1345,7 @@ export function resolvePackageTestRunner(
     };
   }
 
-  // 4. Non-JS ecosystem detection when no package.json exists OR package.json has no scripts.test / JS runner (e.g. Travel Ruter polyglot repo)
+  // 4. Non-JS ecosystem detection when no package.json exists OR package.json has no scripts.test / JS runner (e.g. polyglot monorepo)
   const noJsTestConfig = !pkgJson || (!testScript && !hasVitestConfig && !allDeps.vitest && !allDeps.jest);
   if (noJsTestConfig && !options.lang && !runnerHint) {
     const pyDir = (existsSync(join(absPkgRoot, "pyproject.toml")) || existsSync(join(absPkgRoot, "pytest.ini")) || existsSync(join(absPkgRoot, "setup.cfg")))

@@ -133,11 +133,11 @@ test("1. Native did_you_mean ranks computeSnapshotTag #1 over Blocking::compute 
 });
 
 // ============================================================================
-// 2. REPLACE MATCH pure insertions (4 Travel Ruter hunks PASS, D5 trap FAILS)
+// 2. REPLACE MATCH pure insertions (4 large-monorepo hunks PASS, D5 trap FAILS)
 // ============================================================================
-test("2. REPLACE MATCH allows 4 Travel Ruter pure-insertion sibling hunks while still rejecting unanchored & D5 omitted-minus traps", () => {
+test("2. REPLACE MATCH allows 4 large-monorepo pure-insertion sibling hunks while still rejecting unanchored & D5 omitted-minus traps", () => {
   const hash = "AABBCCDD";
-  // 2a. Travel Ruter: useLayoutEffect sibling block
+  // 2a. large-monorepo: useLayoutEffect sibling block
   const p1 = parsePatch([
     `[src/OptionSwitcher.tsx#${hash}]`,
     "REPLACE MATCH:",
@@ -151,7 +151,7 @@ test("2. REPLACE MATCH allows 4 Travel Ruter pure-insertion sibling hunks while 
   ].join("\n"));
   assert.equal(p1.failures.length, 0, `useLayoutEffect pure insertion must succeed: ${JSON.stringify(p1.failures)}`);
 
-  // 2b. Travel Ruter: userEvent.setup() sibling test
+  // 2b. large-monorepo: userEvent.setup() sibling test
   const p2 = parsePatch([
     `[src/studio.test.tsx#${hash}]`,
     "REPLACE MATCH:",
@@ -167,7 +167,7 @@ test("2. REPLACE MATCH allows 4 Travel Ruter pure-insertion sibling hunks while 
   ].join("\n"));
   assert.equal(p2.failures.length, 0, `userEvent.setup() pure insertion must succeed: ${JSON.stringify(p2.failures)}`);
 
-  // 2c. Travel Ruter: type="button" sibling JSX button
+  // 2c. large-monorepo: type="button" sibling JSX button
   const p3 = parsePatch([
     `[src/OptionSwitcher.tsx#${hash}]`,
     "REPLACE MATCH:",
@@ -182,7 +182,7 @@ test("2. REPLACE MATCH allows 4 Travel Ruter pure-insertion sibling hunks while 
   ].join("\n"));
   assert.equal(p3.failures.length, 0, `type="button" pure insertion must succeed: ${JSON.stringify(p3.failures)}`);
 
-  // 2d. Travel Ruter: expect(search.get('compare')).toBe('single')
+  // 2d. large-monorepo: expect(search.get('compare')).toBe('single')
   const p4 = parsePatch([
     `[src/studio.test.tsx#${hash}]`,
     "REPLACE MATCH:",

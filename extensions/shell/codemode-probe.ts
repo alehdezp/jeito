@@ -3032,6 +3032,15 @@ interface ParsedJsImportBlock {
   namespaceLocal?: string;
   named: Array<{ raw: string; local: string }>;
   sideEffectOnly: boolean;
+  stmtStart?: number;
+  stmtEnd?: number;
+  attributesRaw?: string;
+  attributesNorm?: string;
+  namedOpenBracePos?: number;
+  namedCloseBracePos?: number;
+  lastNamedElementStart?: number;
+  lastNamedElementEnd?: number;
+  defaultInsertPos?: number;
 }
 
 function parseJsImportBlocks(lines: string[]): { blocks: ParsedJsImportBlock[]; bodyStartLine: number } {
@@ -3204,6 +3213,9 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
   // Also extract any top-level `import` declarations appearing after non-import statements (e.g. `vi.mock(...)`)
   // via TypeScript's real AST when available so zero duplicate top-level `import` statements can land at EOF.
   let probeStrippedBodyFromAst: string | null = null;
+  let existingAstParsed = false;
+  const existingNormSrc = existingLines.join("\n");
+  const probeNormSrc = probeLines.join("\n");
   try {
     const req = createRequire(import.meta.url);
     const tsMod = req("typescript");
@@ -3232,16 +3244,32 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
         const sideEffectOnly = !ic;
         const isTypeOnly = Boolean(ic?.isTypeOnly);
         const defaultLocal = ic?.name?.text;
+        const attrsNode = (stmt as any).attributes ?? (stmt as any).assertClause;
+        const attributesRaw = attrsNode ? src.slice(attrsNode.getStart(sf), attrsNode.getEnd()).trim() : "";
+        const attributesNorm = attributesRaw.replace(/\s+/g, " ").trim();
         let namespaceLocal: string | undefined;
         const named: Array<{ raw: string; local: string }> = [];
+        let namedOpenBracePos: number | undefined;
+        let namedCloseBracePos: number | undefined;
+        let lastNamedElementStart: number | undefined;
+        let lastNamedElementEnd: number | undefined;
+        let defaultInsertPos: number | undefined;
         const nb = ic?.namedBindings;
         if (nb) {
           if (ts.isNamespaceImport(nb)) {
             namespaceLocal = nb.name.text;
           } else if (ts.isNamedImports(nb)) {
+            namedOpenBracePos = nb.getStart(sf);
+            namedCloseBracePos = nb.getEnd() - 1;
+            if (!ic?.name) defaultInsertPos = namedOpenBracePos;
             for (const el of nb.elements) {
               const itemRaw = src.slice(el.getStart(sf), el.getEnd()).trim();
               named.push({ raw: itemRaw, local: el.name.text });
+            }
+            if (nb.elements.length > 0) {
+              const lastEl = nb.elements[nb.elements.length - 1]!;
+              lastNamedElementStart = lastEl.getStart(sf);
+              lastNamedElementEnd = lastEl.getEnd();
             }
           }
         }
@@ -3256,15 +3284,22 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
           ...(namespaceLocal ? { namespaceLocal } : {}),
           named,
           sideEffectOnly,
+          stmtStart: startPos,
+          stmtEnd: endPos,
+          ...(attributesRaw ? { attributesRaw, attributesNorm } : {}),
+          ...(namedOpenBracePos !== undefined ? { namedOpenBracePos } : {}),
+          ...(namedCloseBracePos !== undefined ? { namedCloseBracePos } : {}),
+          ...(lastNamedElementStart !== undefined ? { lastNamedElementStart } : {}),
+          ...(lastNamedElementEnd !== undefined ? { lastNamedElementEnd } : {}),
+          ...(defaultInsertPos !== undefined ? { defaultInsertPos } : {}),
         });
         spans.push({ start: startPos, end: endPos });
       }
       return { parsedBlocks, spans };
     };
-    const existingNormSrc = existingLines.join("\n");
-    const probeNormSrc = probeLines.join("\n");
     const exAst = parseAstImports(existingNormSrc);
     const prAst = parseAstImports(probeNormSrc);
+    existingAstParsed = true;
     if (exAst.parsedBlocks.length > 0) {
       ex.blocks.splice(0, ex.blocks.length, ...exAst.parsedBlocks);
     }
@@ -3326,8 +3361,10 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
           !eb.sideEffectOnly
           && eb.specifier === pb.specifier
           && eb.isTypeOnly === pb.isTypeOnly
+          && (eb.attributesNorm ?? "") === (pb.attributesNorm ?? "")
           && !eb.namespaceLocal
           && (freshNamed.length === 0 || eb.named.length > 0)
+          && !(eb.isTypeOnly && freshDefault && eb.named.length > 0)
           && (!freshDefault || (!eb.defaultLocal && !mergedDefaultByBlockIdx.has(ex.blocks.indexOf(eb)))),
       );
       if (existingIdx >= 0) {
@@ -3350,92 +3387,179 @@ function mergeProbeCodeIntoExistingTestFile(existingCode: string, probeCode: str
     if (freshNs) boundLocals.add(freshNs);
     for (const n of freshNamed) boundLocals.add(n.local);
 
+    const allSpecifiersFresh =
+      freshDefault === pb.defaultLocal
+      && freshNs === pb.namespaceLocal
+      && freshNamed.length === pb.named.length;
+    if (allSpecifiersFresh && pb.raw) {
+      extraImportLines.push(pb.raw);
+      seenNorms.add(pb.norm);
+      continue;
+    }
     const typePrefix = pb.isTypeOnly ? "type " : "";
     const clauseParts: string[] = [];
     if (freshDefault) clauseParts.push(freshDefault);
     if (freshNs) clauseParts.push(`* as ${freshNs}`);
     if (freshNamed.length > 0) clauseParts.push(`{ ${freshNamed.map((n) => n.raw).join(", ")} }`);
     if (clauseParts.length > 0) {
-      const stmt = `import ${typePrefix}${clauseParts.join(", ")} from ${JSON.stringify(pb.specifier)};`;
+      const attrSuffix = pb.attributesRaw ? ` ${pb.attributesRaw}` : "";
+      const stmt = `import ${typePrefix}${clauseParts.join(", ")} from ${JSON.stringify(pb.specifier)}${attrSuffix};`;
       extraImportLines.push(stmt);
       seenNorms.add(stmt.replace(/;$/, ""));
     }
   }
 
-  // Rebuild existing lines with any merged named imports spliced in cleanly
-  const rebuiltExisting: string[] = [];
-  let cursor = 0;
-  if (ex.blocks.length === 0 && extraImportLines.length > 0) {
-    while (cursor < existingLines.length) {
-      const t = existingLines[cursor]!.trim();
-      if (t.startsWith("#!") || t === '"use strict";' || t === "'use strict';" || t.startsWith("//")) {
-        rebuiltExisting.push(existingLines[cursor++]!);
-        continue;
+  // Rebuild existing source using AST-exact character-offset edits whenever TS AST parsing succeeded
+  // (immune to `// { ok: true }` comments, standalone comment lines inside `{ ... }`, `with { type: "json" }`,
+  // and multiple imports on the same line!).
+  let baseText: string;
+  const canAstSplice =
+    existingAstParsed
+    && ex.blocks.length > 0
+    && ex.blocks.every((b) => typeof b.stmtStart === "number" && typeof b.stmtEnd === "number");
+  if (canAstSplice) {
+    const charEdits: Array<{ pos: number; order: number; text: string }> = [];
+    let editOrder = 0;
+    const hasTrailingCommaBeforeClose = (afterElPos: number, closeBracePos: number): boolean => {
+      let p = afterElPos;
+      while (p < closeBracePos) {
+        const ch = existingNormSrc[p]!;
+        if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+          p++;
+          continue;
+        }
+        if (ch === "/" && existingNormSrc[p + 1] === "/") {
+          const nl = existingNormSrc.indexOf("\n", p + 2);
+          p = nl >= 0 && nl < closeBracePos ? nl + 1 : closeBracePos;
+          continue;
+        }
+        if (ch === "/" && existingNormSrc[p + 1] === "*") {
+          const endC = existingNormSrc.indexOf("*/", p + 2);
+          p = endC >= 0 && endC + 2 <= closeBracePos ? endC + 2 : closeBracePos;
+          continue;
+        }
+        return ch === ",";
       }
-      break;
-    }
-  }
-  for (let bIdx = 0; bIdx < ex.blocks.length; bIdx++) {
-    const eb = ex.blocks[bIdx]!;
-    while (cursor < eb.startLine) {
-      rebuiltExisting.push(existingLines[cursor++]!);
-    }
-    const additions = mergedNamedByBlockIdx.get(bIdx);
-    const addedDefault = mergedDefaultByBlockIdx.get(bIdx);
-    let rawBlock = existingLines.slice(eb.startLine, eb.endLine).join("\n");
-    if (addedDefault) {
-      rawBlock = rawBlock.replace(
-        /^(\s*import\s+(?:type\s+)?)\{/,
-        `$1${addedDefault}, {`,
-      );
-    }
-    if (additions && additions.length > 0) {
-      const closeBrace = rawBlock.lastIndexOf("}");
-      if (closeBrace >= 0) {
-        const beforeClose = rawBlock.slice(0, closeBrace);
-        const afterClose = rawBlock.slice(closeBrace);
-        const isMultiline = beforeClose.includes("\n");
+      return false;
+    };
+    for (let bIdx = 0; bIdx < ex.blocks.length; bIdx++) {
+      const eb = ex.blocks[bIdx]!;
+      const addedDefault = mergedDefaultByBlockIdx.get(bIdx);
+      if (addedDefault && typeof eb.defaultInsertPos === "number") {
+        charEdits.push({ pos: eb.defaultInsertPos, order: editOrder++, text: `${addedDefault}, ` });
+      }
+      const additions = mergedNamedByBlockIdx.get(bIdx);
+      if (
+        additions
+        && additions.length > 0
+        && typeof eb.lastNamedElementEnd === "number"
+        && typeof eb.namedOpenBracePos === "number"
+        && typeof eb.namedCloseBracePos === "number"
+      ) {
+        const namedSpan = existingNormSrc.slice(eb.namedOpenBracePos, eb.namedCloseBracePos);
+        const isMultiline = namedSpan.includes("\n");
         if (isMultiline) {
-          // Preserve multi-line formatting AND avoid appending after a trailing `//` comment on the last specifier line!
-          const beforeLines = beforeClose.split("\n");
-          let lastCodeIdx = beforeLines.length - 1;
-          while (lastCodeIdx >= 0 && beforeLines[lastCodeIdx]!.trim() === "") lastCodeIdx--;
-          if (lastCodeIdx >= 0) {
-            const lineText = beforeLines[lastCodeIdx]!;
-            const commentIdx = lineText.indexOf("//");
-            const codePart = (commentIdx >= 0 ? lineText.slice(0, commentIdx) : lineText).trimEnd();
-            const commentPart = commentIdx >= 0 ? lineText.slice(commentIdx) : "";
-            if (codePart && !codePart.endsWith(",") && !codePart.endsWith("{")) {
-              beforeLines[lastCodeIdx] = commentPart ? `${codePart}, ${commentPart}` : `${codePart},`;
+          const elLineStart = existingNormSrc.lastIndexOf("\n", eb.lastNamedElementStart ?? eb.lastNamedElementEnd) + 1;
+          const elLineEndRaw = existingNormSrc.indexOf("\n", eb.lastNamedElementEnd);
+          const elLineEnd = elLineEndRaw >= 0 ? elLineEndRaw : existingNormSrc.length;
+          if (elLineEnd < eb.namedCloseBracePos) {
+            const linePrefix = existingNormSrc.slice(elLineStart, eb.lastNamedElementStart ?? eb.lastNamedElementEnd);
+            const indentMatch = /^([ \t]+)/.exec(linePrefix);
+            const indent = indentMatch?.[1] ?? "  ";
+            if (!hasTrailingCommaBeforeClose(eb.lastNamedElementEnd, eb.namedCloseBracePos)) {
+              charEdits.push({ pos: eb.lastNamedElementEnd, order: editOrder++, text: "," });
             }
+            const insertedLines = additions.map((a) => `${indent}${a},`).join("\n");
+            charEdits.push({ pos: elLineEnd, order: editOrder++, text: `\n${insertedLines}` });
+          } else {
+            // Last named specifier shares the closing `}` line (e.g. `import { a,\n  b } from "./m";`)
+            charEdits.push({ pos: eb.lastNamedElementEnd, order: editOrder++, text: `, ${additions.join(", ")}` });
           }
-          const indentMatch = /\n([ \t]+)\S/.exec(beforeClose);
-          const indent = indentMatch?.[1] ?? "  ";
-          const inserted = additions.map((a) => `${indent}${a},`).join("\n");
-          const trimmedHead = beforeLines.slice(0, lastCodeIdx + 1).join("\n");
-          rawBlock = `${trimmedHead}\n${inserted}\n${afterClose}`;
         } else {
+          // Single-line named import: insert directly at `lastNamedElementEnd` (never confused by trailing `// { ... }`,
+          // `with { type: "json" }`, or multiple imports on the same line!)
+          charEdits.push({ pos: eb.lastNamedElementEnd, order: editOrder++, text: `, ${additions.join(", ")}` });
+        }
+      }
+    }
+    if (extraImportLines.length > 0) {
+      const lastImport = ex.blocks[ex.blocks.length - 1]!;
+      const afterStmt = lastImport.stmtEnd!;
+      const lineEndRaw = existingNormSrc.indexOf("\n", afterStmt);
+      const lineEnd = lineEndRaw >= 0 ? lineEndRaw : existingNormSrc.length;
+      const restOfLine = existingNormSrc.slice(afterStmt, lineEnd).trim();
+      // If only whitespace or a trailing comment follows the last import on its line, insert after that line;
+      // if another statement follows on the same line, split cleanly right at `stmtEnd`.
+      const onlyCommentOrEmpty =
+        restOfLine === ""
+        || restOfLine.startsWith("//")
+        || (/^\/\*[\s\S]*\*\/$/.test(restOfLine));
+      if (onlyCommentOrEmpty) {
+        charEdits.push({ pos: lineEnd, order: editOrder++, text: `\n${extraImportLines.join("\n")}` });
+      } else {
+        charEdits.push({ pos: afterStmt, order: editOrder++, text: `\n${extraImportLines.join("\n")}\n` });
+      }
+    }
+    // Apply descending by position (and descending by order at equal pos) so earlier offsets never shift.
+    charEdits.sort((a, b) => (b.pos - a.pos) || (b.order - a.order));
+    let spliced = existingNormSrc;
+    for (const ed of charEdits) {
+      spliced = spliced.slice(0, ed.pos) + ed.text + spliced.slice(ed.pos);
+    }
+    baseText = spliced.trimEnd();
+  } else {
+    const rebuiltExisting: string[] = [];
+    let cursor = 0;
+    if (ex.blocks.length === 0 && extraImportLines.length > 0) {
+      while (cursor < existingLines.length) {
+        const t = existingLines[cursor]!.trim();
+        if (t.startsWith("#!") || t === '"use strict";' || t === "'use strict';" || t.startsWith("//")) {
+          rebuiltExisting.push(existingLines[cursor++]!);
+          continue;
+        }
+        break;
+      }
+    }
+    for (let bIdx = 0; bIdx < ex.blocks.length; bIdx++) {
+      const eb = ex.blocks[bIdx]!;
+      while (cursor < eb.startLine) {
+        rebuiltExisting.push(existingLines[cursor++]!);
+      }
+      const additions = mergedNamedByBlockIdx.get(bIdx);
+      const addedDefault = mergedDefaultByBlockIdx.get(bIdx);
+      let rawBlock = existingLines.slice(eb.startLine, eb.endLine).join("\n");
+      if (addedDefault) {
+        rawBlock = rawBlock.replace(
+          /^(\s*import\s+(?:type\s+)?)\{/,
+          `$1${addedDefault}, {`,
+        );
+      }
+      if (additions && additions.length > 0) {
+        const closeBrace = rawBlock.lastIndexOf("}");
+        if (closeBrace >= 0) {
+          const beforeClose = rawBlock.slice(0, closeBrace);
+          const afterClose = rawBlock.slice(closeBrace);
           const trimmedBefore = beforeClose.trimEnd();
           const needsComma = !trimmedBefore.endsWith(",") && !trimmedBefore.endsWith("{");
           rawBlock = `${trimmedBefore}${needsComma ? "," : ""} ${additions.join(", ")} ${afterClose}`;
         }
       }
+      rebuiltExisting.push(...rawBlock.split("\n"));
+      cursor = eb.endLine;
     }
-    rebuiltExisting.push(...rawBlock.split("\n"));
-    cursor = eb.endLine;
-  }
-  const insertExtraAt = rebuiltExisting.length;
-  if (extraImportLines.length > 0) {
-    rebuiltExisting.splice(insertExtraAt, 0, ...extraImportLines);
-  }
-  while (cursor < existingLines.length) {
-    rebuiltExisting.push(existingLines[cursor++]!);
+    const insertExtraAt = rebuiltExisting.length;
+    if (extraImportLines.length > 0) {
+      rebuiltExisting.splice(insertExtraAt, 0, ...extraImportLines);
+    }
+    while (cursor < existingLines.length) {
+      rebuiltExisting.push(existingLines[cursor++]!);
+    }
+    baseText = rebuiltExisting.join("\n").trimEnd();
   }
 
   const probeBody = probeStrippedBodyFromAst !== null
     ? probeStrippedBodyFromAst
     : probeLines.slice(pr.bodyStartLine).join("\n").trim();
-  const baseText = rebuiltExisting.join("\n").trimEnd();
   const finalText = probeBody ? `${baseText}\n\n${probeBody}\n` : `${baseText}\n`;
   return eol === "\r\n" ? finalText.replace(/\n/g, "\r\n") : finalText;
 }

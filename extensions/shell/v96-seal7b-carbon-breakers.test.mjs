@@ -439,3 +439,211 @@ test("7. Smart import-merging probe.promote({ append: true }) & git.status().mod
   assert.equal(st.modifiedEntries[0].status, "M");
   assert.equal(st.stagedEntries[0].status, "A");
 });
+
+test("8. Final-Carbon P0-1: Top-level FunctionDeclarations hoist cleanly across arrows/nested fns/withTempDir while preserving cross-cell redeclaration, s.clear, rollback, and 1:1 stacks", async (t) => {
+  const work = makeTempDir("jeito-seal7b-p01-");
+  const sessDir = makeTempDir("jeito-seal7b-p01-sess-");
+  const repl = new V8ReplClient({ cwd: work, sessionDir: sessDir });
+  t.after(async () => {
+    await repl.dispose();
+    rmSync(work, { recursive: true, force: true });
+    rmSync(sessDir, { recursive: true, force: true });
+  });
+
+  // 8a. Hoisted calls inside .map(arrow), outer->inner, and async fs.withTempDir callback
+  const r1 = await repl.eval(`
+    const mapped = [1, 2, 3].map((x) => transformItem(x));
+    const nested = computeOuter(5);
+    const dirCheck = await fs.withTempDir(async (d) => checkDir(d));
+    function transformItem(x: number) { return x * 10; }
+    function computeOuter(n: number) { return computeInner(n) + 1; }
+    function computeInner(n: number) { return n * 2; }
+    async function checkDir(d: string) { return d.length > 0; }
+    return { mapped, nested, dirCheck, fnName: transformItem.name };
+  `);
+  assert.equal(r1.ok, true, r1.stack || r1.error);
+  assert.deepEqual(r1.value, {
+    mapped: [10, 20, 30],
+    nested: 11,
+    dirCheck: true,
+    fnName: "transformItem",
+  });
+
+  // Ensure internal __jeito_fn_* helper never leaks into s.heap()
+  const heapCheck = await repl.eval(`return s.heap().map((h) => h.name);`);
+  assert.equal(heapCheck.ok, true, heapCheck.stack || heapCheck.error);
+  assert.equal(heapCheck.value.some((n) => String(n).startsWith("__jeito_")), false, `internal helper leaked into heap: ${JSON.stringify(heapCheck.value)}`);
+
+  // 8b. Cross-cell redeclaration: const -> function -> const AND s.clear("foo")
+  const r2 = await repl.eval(`const foo = 1; return foo;`);
+  assert.equal(r2.ok, true, r2.stack || r2.error);
+  assert.equal(r2.value, 1);
+
+  const r3 = await repl.eval(`function foo() { return 2; } return foo();`);
+  assert.equal(r3.ok, true, r3.stack || r3.error);
+  assert.equal(r3.value, 2);
+
+  const r4 = await repl.eval(`const foo = 3; return foo;`);
+  assert.equal(r4.ok, true, r4.stack || r4.error);
+  assert.equal(r4.value, 3);
+
+  const rClear = await repl.eval(`s.clear("foo"); return typeof foo;`);
+  assert.equal(rClear.ok, true, rClear.stack || rClear.error);
+  assert.equal(rClear.value, "undefined");
+
+  // 8c. Throw-rollback on newly declared hoisted function + 1:1 stack line number & original name
+  const rFail = await repl.eval([
+    `const okBefore = 1;`,
+    `function rollbackFn() { return 99; }`,
+    `function boomHere() { throw new Error("boom-line-3"); }`,
+    `boomHere();`,
+  ].join("\n"), { filename: "hoist-stack.ts" });
+  assert.equal(rFail.ok, false);
+  assert.match(rFail.stack || "", /boomHere.*hoist-stack\.ts:3:/, `expected original fn name + exact line 3:\n${rFail.stack}`);
+
+  const rAfterFail = await repl.eval(`return { rollbackFn: typeof rollbackFn, boomHere: typeof boomHere };`);
+  assert.equal(rAfterFail.ok, true, rAfterFail.stack || rAfterFail.error);
+  assert.deepEqual(rAfterFail.value, { rollbackFn: "undefined", boomHere: "undefined" });
+});
+
+test("9. Final-Carbon P0-2: wrappedEarlyReturn never hoists var=undefined or shadows/wipes prior bindings (including imports)", async (t) => {
+  const work = makeTempDir("jeito-seal7b-p02-");
+  const sessDir = makeTempDir("jeito-seal7b-p02-sess-");
+  writeFileSync(join(work, "mod.mjs"), `export const importedVal = 999;\n`, "utf8");
+  const repl = new V8ReplClient({ cwd: work, sessionDir: sessDir });
+  t.after(async () => {
+    await repl.dispose();
+    rmSync(work, { recursive: true, force: true });
+    rmSync(sessDir, { recursive: true, force: true });
+  });
+
+  // 9a. Reproducer A: early return before const redeclaration preserves prior binding
+  const a1 = await repl.eval(`const config = { port: 8080 }; return config.port;`);
+  assert.equal(a1.ok, true, a1.stack || a1.error);
+  assert.equal(a1.value, 8080);
+
+  const a2 = await repl.eval(`
+    if (true) return "fast";
+    const config = { port: 9090 };
+    return config;
+  `);
+  assert.equal(a2.ok, true, a2.stack || a2.error);
+  assert.equal(a2.value, "fast");
+
+  const a3 = await repl.eval(`return config.port;`);
+  assert.equal(a3.ok, true, a3.stack || a3.error);
+  assert.equal(a3.value, 8080);
+
+  // 9b. Reproducer B: reading prior binding before conditional early return + later const redeclaration
+  const b1 = await repl.eval(`const cached = { ok: 1 }; return cached.ok;`);
+  assert.equal(b1.ok, true, b1.stack || b1.error);
+  assert.equal(b1.value, 1);
+
+  const b2 = await repl.eval(`
+    if (cached) return { hit: true, cached };
+    const cached = { ok: 2 };
+    return { hit: false, cached };
+  `);
+  assert.equal(b2.ok, true, b2.stack || b2.error);
+  assert.deepEqual(b2.value, { hit: true, cached: { ok: 1 } });
+
+  // When condition is falsy, later const declaration executes and persists on globalThis!
+  const b3 = await repl.eval(`
+    const flag = false;
+    if (flag) return "skip";
+    const cached = { ok: 2 };
+    return { hit: false, cached };
+  `);
+  assert.equal(b3.ok, true, b3.stack || b3.error);
+  assert.deepEqual(b3.value, { hit: false, cached: { ok: 2 } });
+
+  const b4 = await repl.eval(`return cached.ok;`);
+  assert.equal(b4.ok, true, b4.stack || b4.error);
+  assert.equal(b4.value, 2);
+
+  // 9c. Import after early return does not hoist var=undefined or wipe prior binding
+  const c1 = await repl.eval(`const importedVal = 42; return importedVal;`);
+  assert.equal(c1.ok, true, c1.stack || c1.error);
+  const c2 = await repl.eval(`
+    if (true) return "short-circuit";
+    import { importedVal } from "./mod.mjs";
+    return importedVal;
+  `);
+  assert.equal(c2.ok, true, c2.stack || c2.error);
+  assert.equal(c2.value, "short-circuit");
+  const c3 = await repl.eval(`return importedVal;`);
+  assert.equal(c3.ok, true, c3.stack || c3.error);
+  assert.equal(c3.value, 42);
+});
+
+test("10. Final-Carbon P0-3: AST-exact character-span splicing in probe.promote(append:true) handles trailing brace comments, multiline comment-only lines, with{type:json}, and multi-import lines", async (t) => {
+  const work = makeTempDir("jeito-seal7b-p03-");
+  const storeDir = makeTempDir("jeito-seal7b-p03-store-");
+  t.after(() => {
+    rmSync(work, { recursive: true, force: true });
+    rmSync(storeDir, { recursive: true, force: true });
+  });
+
+  const specPath = join(work, "specs", "tricky.spec.ts");
+  mkdirSync(join(work, "specs"), { recursive: true });
+  writeFileSync(
+    specPath,
+    [
+      `import { describe, it } from "vitest"; // { ok: true }`,
+      `import {`,
+      `  alpha // no comma before standalone comment`,
+      `  // standalone comment inside named imports`,
+      `} from "./alpha";`,
+      `import { one } from "./m1"; import { two } from "./m2";`,
+      `import existingMeta from "./meta.json" with { type: "json" };`,
+      ``,
+      `describe("existing", () => {`,
+      `  it("passes", () => { void alpha; void one; void two; void existingMeta; });`,
+      `});`,
+      ``,
+    ].join("\n"),
+    "utf8",
+  );
+
+  const sharedStore = new CodemodeSharedStore(storeDir);
+  const evidenceStore = getEvidenceStore(storeDir);
+  saveProbeDraft(sharedStore, evidenceStore, {
+    id: "p03-ast-splice",
+    code: [
+      `import { expect, vi } from "vitest";`,
+      `import { beta } from "./alpha";`,
+      `import { three } from "./m1";`,
+      `import { four } from "./m2";`,
+      `import pkgJson from "./pkg.json" with { type: "json" };`,
+      ``,
+      `describe("appended", () => {`,
+      `  it("uses all merged imports", () => {`,
+      `    expect(typeof vi.fn).toBe("function");`,
+      `    void beta; void three; void four; void pkgJson;`,
+      `  });`,
+      `});`,
+    ].join("\n"),
+  });
+
+  const promoted = await promoteProbeDraft(sharedStore, evidenceStore, "p03-ast-splice", "specs/tricky.spec.ts", {
+    append: true,
+    cwd: work,
+  });
+  assert.equal(promoted.ok, true, promoted.error);
+
+  const merged = readFileSync(specPath, "utf8");
+  // 1. Trailing `// { ok: true }` comment preserved AFTER `from "vitest";`, NOT spliced inside comment!
+  assert.match(merged, /import \{ describe, it, expect, vi \} from "vitest"; \/\/ \{ ok: true \}/, `vitest splice broke comment:\n${merged}`);
+  // 2. Multiline import with trailing comment + standalone comment line gets valid comma + `beta,`!
+  assert.match(merged, /alpha, \/\/ no comma before standalone comment\n\s+beta,\n\s+\/\/ standalone comment/, `multiline comment splice failed:\n${merged}`);
+  // 3. Multi-import line spliced both without duplicating the line!
+  assert.match(merged, /import \{ one, three \} from "\.\/m1"; import \{ two, four \} from "\.\/m2";/, `multi-import line corrupted:\n${merged}`);
+  // 4. `with { type: "json" }` import attribute preserved verbatim on new import AND existing import!
+  assert.match(merged, /import existingMeta from "\.\/meta\.json" with \{ type: "json" \};/, `existing json attr lost:\n${merged}`);
+  assert.match(merged, /import pkgJson from "\.\/pkg\.json" with \{ type: "json" \};/, `new json attr lost:\n${merged}`);
+  // 5. Merged TS parses with ZERO syntax errors!
+  const { createRequire } = await import("node:module");
+  const ts = createRequire(import.meta.url)("typescript");
+  const sf = ts.createSourceFile("tricky.spec.ts", merged, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+  assert.equal(sf.parseDiagnostics?.length ?? 0, 0, `merged TS has syntax errors:\n${merged}`);
+});

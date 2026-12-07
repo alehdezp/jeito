@@ -1598,7 +1598,9 @@ export function registerShellBridgeOps(options: {
     if (isSensitiveSystemPath(canonicalTarget)) {
       throw new Error(`Transaction path escapes workspace root (sensitive system path): ${rawPath}`);
     }
-    if (restricted && (canonicalTarget === cwdRoot || !canonicalTarget.startsWith(cwdRoot + sep))) {
+    // Transactional workspace overlays must always remain strictly inside cwdRoot (unlike unrestricted fs.*)
+    // so pre-image snapshots & rollbacks can never mutate or delete arbitrary paths outside the workspace.
+    if (canonicalTarget === cwdRoot || !canonicalTarget.startsWith(cwdRoot + sep)) {
       throw new Error(`Transaction path escapes workspace root: ${rawPath}`);
     }
     // Also guard against symlinks (including broken symlinks) at candidate itself pointing outside cwdRoot.
@@ -1611,7 +1613,7 @@ export function registerShellBridgeOps(options: {
         if (isSecretWorkspacePath(realLink) || isDotGitInternalPath(realLink) || isSensitiveSystemPath(realLink)) {
           throw new Error(`Transaction symlink target refused: ${rawPath}`);
         }
-        if (restricted && (realLink === cwdRoot || !realLink.startsWith(cwdRoot + sep))) {
+        if (realLink === cwdRoot || !realLink.startsWith(cwdRoot + sep)) {
           throw new Error(`Transaction symlink target escapes workspace root: ${rawPath}`);
         }
       }

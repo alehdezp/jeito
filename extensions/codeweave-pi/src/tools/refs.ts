@@ -1565,8 +1565,6 @@ export const REFS_OUTPUT_SCHEMA = {
     candidates: { type: "array" },
     sites: { type: "array" },
     shapes: { type: "array" },
-    unionFootprint: { type: "object" },
-    textMentionsOutsideAst: { type: "object" },
     complete: { type: "boolean" },
     error: { type: "string" },
   },

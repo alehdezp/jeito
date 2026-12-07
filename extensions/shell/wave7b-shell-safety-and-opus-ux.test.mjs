@@ -229,7 +229,7 @@ test("2. probe.test redirects HOME/XDG_STATE_HOME cleanly (0 EPERM), classifies 
       `import { mkdirSync, writeFileSync, readFileSync } from "node:fs";`,
       `import { join } from "node:path";`,
       `test("writes lockfile under HOME and XDG_STATE_HOME", () => {`,
-      `  const lockDir = join(homedir(), ".local", "state", "travel-ruter");`,
+      `  const lockDir = join(homedir(), ".local", "state", "demo-monorepo");`,
       `  mkdirSync(lockDir, { recursive: true });`,
       `  const lockFile = join(lockDir, "laptop-heavy.lock");`,
       `  writeFileSync(lockFile, "pid=123\\n");`,
