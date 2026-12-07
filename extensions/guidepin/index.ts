@@ -20,6 +20,9 @@ import {
   INVERT_ENTRY_TYPE,
   REFRESH_ENTRY_TYPE,
   STRATEGIC_IGNITION_ENTRY_TYPE,
+  SUBAGENT_VERIFY_ENTRY_TYPE,
+  SUBAGENT_VERIFY_MARKER,
+  SUBAGENT_VERIFY_REMINDER,
   TOKEN_INTERVAL,
   TWO_STRIKE_INVERT_REMINDER,
   buildReminderCapsule,
@@ -31,6 +34,7 @@ import {
   formatCount,
   isAlignmentCheckEnabled,
   isStrategicIgnitionEnabled,
+  isSubagentEvalOrResearchWakeText,
   isToolError,
   latestRefreshBucket,
   reminderSourceHash,
@@ -95,6 +99,7 @@ export function partnerMarkerLabel(customType: string): string {
   if (customType === STRATEGY_CUSTOM_TYPE) return "⟡ Strategy cue";
   if (customType === STRATEGIC_IGNITION_ENTRY_TYPE) return "⟡ Zoom-out check";
   if (customType === ALIGNMENT_CHECK_ENTRY_TYPE) return "⟡ Alignment check";
+  if (customType === SUBAGENT_VERIFY_ENTRY_TYPE) return "⟡ Subagent verify";
   return "⟡ Partner lens";
 }
 
@@ -118,6 +123,7 @@ export function isSteerOrAutomatedWakeText(text: string): boolean {
     text.trimStart().startsWith(LAB_UNPROMOTED_TAG) ||
     text.trimStart().startsWith(PATCH_UNCOMMITTED_TAG) ||
     text.trimStart().startsWith("[smart:") ||
+    text.trimStart().startsWith(SUBAGENT_VERIFY_MARKER) ||
     text.trimStart().startsWith(HARNESS_NOTE_PREFIX)
   );
 }
@@ -755,6 +761,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   pi.registerEntryRenderer(STRATEGY_CUSTOM_TYPE, renderMarker as never);
   pi.registerEntryRenderer(STRATEGIC_IGNITION_ENTRY_TYPE, renderMarker as never);
   pi.registerEntryRenderer(ALIGNMENT_CHECK_ENTRY_TYPE, renderMarker as never);
+  pi.registerEntryRenderer(SUBAGENT_VERIFY_ENTRY_TYPE, renderMarker as never);
 
   const tracker = createTwoStrikeTracker();
   const spinTracker = createDuplicateSpinTracker();
@@ -771,6 +778,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   let inTurnRehydratedCompressCount = 0;
   let emittedParentMountNotice = false;
   let nudgedForUserTurn = false;
+  let emittedSubagentVerifyForTurn = false;
   let beforeSettleHandledForRun = false;
   let pendingPrefixResetPrune = false;
   let lastObservedModelId: string | undefined;
@@ -970,6 +978,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
       hookArbiter.onUserTurn(ctx?.sessionManager?.getSessionId?.());
       signalBus.observeUserTurn(prompt);
       nudgedForUserTurn = false;
+      emittedSubagentVerifyForTurn = false;
       beforeSettleHandledForRun = false;
       pendingCompletionNudge = null;
     }
@@ -990,6 +999,12 @@ export default function promptRuntime(pi: ExtensionAPI) {
         ? alignmentTracker.observeUserTurn(prompt)
         : undefined;
     if (alignmentCheck) parts.push(alignmentCheck.cue);
+    const isChildSession = isVerifiedChildForGuidepin(ctx, typeof (pi as any).getAllTools === "function" ? (pi as any).getAllTools() : undefined);
+    if (!isChildSession && !emittedSubagentVerifyForTurn && isSubagentEvalOrResearchWakeText(prompt)) {
+      emittedSubagentVerifyForTurn = true;
+      parts.push(SUBAGENT_VERIFY_REMINDER);
+      pi.appendEntry(SUBAGENT_VERIFY_ENTRY_TYPE, { at: Date.now(), via: "subagent_wake" });
+    }
 
     let parentMountBlock = "";
     if (!emittedParentMountNotice) {
@@ -1241,6 +1256,15 @@ export default function promptRuntime(pi: ExtensionAPI) {
         }
       } catch {
         // Smart recommender evaluation must never break tool_result flow.
+      }
+    }
+    if (!emittedAdvisorySlot && !emittedSubagentVerifyForTurn && signalSnap.lastSubagentReceiptEvalOrResearch) {
+      const isChildForTool = isVerifiedChildForGuidepin(ctx, typeof (pi as any).getAllTools === "function" ? (pi as any).getAllTools() : undefined);
+      if (!isChildForTool) {
+        emittedSubagentVerifyForTurn = true;
+        pi.appendEntry(SUBAGENT_VERIFY_ENTRY_TYPE, { at: Date.now(), via: "tool_result" });
+        reminders.push(SUBAGENT_VERIFY_REMINDER);
+        emittedAdvisorySlot = true;
       }
     }
     if (!emittedAdvisorySlot) {

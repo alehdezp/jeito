@@ -10,6 +10,8 @@ export const STRATEGIC_IGNITION_ENTRY_TYPE = "harness-strategic-ignition";
 export const STRATEGIC_IGNITION_MARKER = "[Zoom-Out Check]";
 export const ALIGNMENT_CHECK_ENTRY_TYPE = "harness-alignment-check";
 export const ALIGNMENT_CHECK_MARKER = "[Alignment Check]";
+export const SUBAGENT_VERIFY_ENTRY_TYPE = "harness-subagent-verify";
+export const SUBAGENT_VERIFY_MARKER = "[subagent-verify]";
 export const TOKEN_INTERVAL = 120_000;
 export const START_OFFSET = 120_000;
 export const MAX_REMINDER_TOKENS = 1200;
@@ -36,6 +38,21 @@ export const ALIGNMENT_CHECK_REMINDER = [
   "[Alignment Check] Repeated user pushback on approach or understanding — stop launching busywork and skip agreement filler ('You're right', 'Got it', mirror-parroting).",
   "Directly state: (a) what is still unclear in your head + one sharp question with a default, (b) the exact active plan/decision changing right now, or (c) your independent counter-thesis with evidence.",
 ].join("\n");
+
+export const SUBAGENT_VERIFY_REMINDER =
+  "[subagent-verify] Subagent reports are hypotheses — verify disputed path:line claims and file diffs firsthand before adopting or reporting them.";
+
+const SUBAGENT_WAKE_EVAL_RE =
+  /\b(?:eval(?:uat\w*)?|audit\w*|review\w*|research\w*|scout|compare|comparison|diff\b|judge|lens|critic|challenger|retrospect|verif\w*|report|findings?|path:line)\b/i;
+
+export function isSubagentEvalOrResearchWakeText(text: string): boolean {
+  const raw = String(text ?? "");
+  const isSubagentWake =
+    raw.includes("<subagent_report ")
+    || /^\s*Sub-agent\s+"[^"]+"\s+(?:completed|pinged)\b/.test(raw);
+  if (!isSubagentWake) return false;
+  return SUBAGENT_WAKE_EVAL_RE.test(raw) || /\b[A-Za-z0-9_./-]+\.[a-z0-9]{1,5}:\d+\b/.test(raw);
+}
 
 const NARROW_MECHANICAL_PROMPT_RE =
   /\b(?:fix\s+(?:the\s+|a\s+|this\s+)?(?:typo|off-by-one|syntax\s+error|import|lint|indent(?:ation)?|spacing|spelling|1-line|one-line|bug\s+in\s+\S+)|rename\s+\S+\s+to\s+\S+|remove\s+unused\s+\S+|add\s+(?:missing\s+)?import|bump\s+version|update\s+line\s+\d+|change\s+\S+\s+to\s+\S+\s+in\s+\S+)\b/i;
@@ -146,6 +163,7 @@ function isAutomatedAlignmentNoiseText(text: string): boolean {
     || trimmed.startsWith("[HARNESS-NOTE, NOT USER PROMPT]")
     || trimmed.startsWith(STRATEGIC_IGNITION_MARKER)
     || trimmed.startsWith(ALIGNMENT_CHECK_MARKER)
+    || trimmed.startsWith(SUBAGENT_VERIFY_MARKER)
     || trimmed.startsWith("[2-Strike Invert]")
     || trimmed.startsWith("[Duplicate Spin]")
   );
@@ -1574,6 +1592,17 @@ function isCompressToolEvent(event: ToolResultLike): boolean {
   return false;
 }
 
+const HARNESS_RUNTIME_CRASH_RE =
+  /\[pi-nav:panic\]|\bworker\s+crashed\b|\bv8-repl-worker\b|\bECONNRESET\b|\bEPIPE\b|\bETIMEDOUT\b|\binternal\s+(?:harness|tool|runtime)\s+error\b|\bSnapshotStore\b|\bTypeError:[^\n]*extensions\//i;
+
+function isHarnessRuntimeCrash(event: ToolResultLike): boolean {
+  const text = extractResultText(event.content);
+  if (HARNESS_RUNTIME_CRASH_RE.test(text)) return true;
+  const det = asRecord(event.details);
+  const errStr = typeof det?.error === "string" ? det.error : "";
+  return Boolean(errStr && HARNESS_RUNTIME_CRASH_RE.test(errStr));
+}
+
 /** Identical no-evidence duplicate-call & wave-wide unchanged repeat-read detector.
  *  1) Fires `identical-no-evidence-loop` when `threshold` consecutive calls invoke the exact
  *     same normalized toolName + canonicalArgs + resultDigest (skipping running job polls).
@@ -1612,6 +1641,14 @@ export function createDuplicateSpinTracker(threshold = 3) {
         repeatReadCounts.clear();
       } else if ((toolName === "edit" || toolName === "write") && !isToolError(event)) {
         invalidatePaths(extractEditedPaths(event));
+      } else if (isToolError(event)) {
+        // Never blame/nag the agent for re-reading files to recover state after a tool or harness error.
+        repeatReadCounts.clear();
+        if (isHarnessRuntimeCrash(event)) {
+          lastSignature = null;
+          streak = 0;
+          return null;
+        }
       }
 
       if (isRunningJobPoll(event)) {

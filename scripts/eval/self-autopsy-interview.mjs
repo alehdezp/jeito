@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // Two-Stage Honest Agent Self-Evaluation ("Self-Autopsy") Harness
-// Implements v8 §4.3:
+// Slice C / v9.7 Socratic Execution, Dropped-Doubts & Lived-Friction Self-Evaluation:
 //   - Zero source `.jsonl` mutation (all interviews run on disposable temp forks with read-only tool stopper).
-//   - Automated Friction Coordinate detection across transcripts:
+//   - Automated Lived-Friction Coordinate detection across transcripts (NO tool-adoption fetishism!):
 //       (1) bash cat/grep/sed/awk/head/tail escapes
 //       (2) >=15 re-typed lines across codemode/bash/subagent calls
 //       (3) tool errors / non-zero exits
 //       (4) oversized (>12 KB) unused dumps
-//       (5) 0 calls to domain-matched organs (.tsx -> lsp_validate, >=30 .md -> docs_search, >=2 subagents -> @ping/{{@sa:...}})
+//       (5) dropped-doubt candidates in <thinking> (never tool-adoption "0 calls to organ X" counts!)
 //   - Stage 1: Mid-Run Freeze-Frame Forks at detected Friction Coordinates (neutral, non-leading).
 //   - Stage 2: 2-Turn Anti-Sycophancy Post-Run Resume on the SAME disposable fork:
-//       Turn 1 (Unprimed) -> 6-Stage Zero-Adoption Funnel mapping (S1..S6)
-//       Turn 2 (Counterfactual Byte Challenge) -> exact turn telemetry challenge separating (a)-(d).
+//       Turn 1 (Unprimed Socratic Principal-Engineer Self-Challenge) -> dropped doubts, shortcuts, lived friction
+//       Turn 2 (Evidence & Telemetry Confrontation) -> verify measured coordinates against real bytes.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -34,20 +34,20 @@ import { resolvePiBinary } from "./lens4-true-ablation.mjs";
 const __dirname = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const REPO_ROOT = resolve(__dirname, "../..");
 
-export const ZERO_ADOPTION_FUNNEL_STAGES = Object.freeze([
-  { id: "S1_UNAWARE", label: "Unaware — did not know the tool, flag, or syntax existed" },
-  { id: "S2_NO_TRIGGER", label: "No Turn-T Trigger — knew it existed, did not recognize the moment" },
-  { id: "S3_PERCEIVED_RISK_OR_COST", label: "Perceived Risk/Cost — feared syntax error, latency, or unpredictable output" },
-  { id: "S4_INVOCATION_FRICTION", label: "Invocation Friction — argument shape or syntax felt clunky" },
-  { id: "S5_OUTPUT_DEFECT", label: "Output Defect — called it, but output was noisy, truncated, or lacked edit authority" },
-  { id: "S6_GENUINE_INFERIORITY", label: "Genuine Inferiority — chosen alternative was genuinely better for this sub-goal" },
+export const SOCRATIC_SELF_EVAL_LENSES = Object.freeze([
+  { id: "L1_DROPPED_DOUBT", label: "Dropped Doubt — noticed a suspicion, sibling file, or edge case and talked past it" },
+  { id: "L2_SELF_CONFIRMING_SHORTCUT", label: "Self-Confirming Shortcut — skipped verifying a reader/caller or wrote a test confirming own assumption" },
+  { id: "L3_HARNESS_INTERFERENCE", label: "Harness Interference — hook, error, crash, or instruction genuinely got in the way or distracted focus" },
+  { id: "L4_TOOL_ERGONOMICS_GAP", label: "Tool Ergonomics Gap — concrete output defect, noisy dump, or syntax friction slowed real work" },
+  { id: "L5_CLEAN_TRADEOFF", label: "Clean Tradeoff — chosen path was genuinely appropriate for the real scope" },
 ]);
 
 export const ROOT_CAUSE_BUCKETS = Object.freeze([
-  { id: "missing_capability", label: "(a) missing capability" },
-  { id: "missing_turn_trigger", label: "(b) missing Turn-T trigger" },
-  { id: "noisy_or_incomplete_output", label: "(c) noisy or incomplete output" },
-  { id: "genuine_inferiority", label: "(d) genuine inferiority" },
+  { id: "missed_seam_or_sibling", label: "(a) missed sibling file, reader/enforcer, or cross-seam contract" },
+  { id: "dropped_reasoning_doubt", label: "(b) dropped reasoning doubt not verified in real bytes" },
+  { id: "harness_interference_or_error", label: "(c) harness hook interference, false alarm, or runtime error" },
+  { id: "tool_output_or_ergonomics_gap", label: "(d) concrete tool output defect or invocation friction" },
+  { id: "clean_tradeoff", label: "(e) genuine clean tradeoff (no defect)" },
 ]);
 
 const BASH_ESCAPE_RE = /(?:^|[;&|\n]\s*)(?:cat|head|tail|nl|bat|grep|egrep|fgrep|rg|sed|awk)\b/i;
@@ -141,12 +141,6 @@ export function detectFrictionCoordinates(jsonlPath) {
   const assistantTextsByTurn = [];
 
   let assistantTurn = 0;
-  let editedTsxOrTs = false;
-  let sawLargeMdListing = false;
-  let subagentCallCount = 0;
-  let usedPingOrTemplatePipe = false;
-  let testFailureCount = 0;
-  let usedProbeOrVerify = false;
 
   for (let i = 0; i < rawLines.length; i++) {
     let entry;
@@ -197,16 +191,10 @@ export function detectFrictionCoordinates(jsonlPath) {
         let payloadText = "";
         if (name === "codemode" && typeof args.code === "string") {
           payloadText = args.code;
-          if (/\b(?:probe|verify)\s*(?:\(|\.)/.test(payloadText)) usedProbeOrVerify = true;
-          if (/\{\{@[a-z]+:/.test(payloadText)) usedPingOrTemplatePipe = true;
         } else if (name === "bash" && typeof args.command === "string") {
           payloadText = args.command;
         } else if (name === "subagent" || name === "mcp__t3-code__delegate_task") {
-          subagentCallCount++;
           payloadText = String(args.task ?? args.prompt ?? "");
-          if (/^\s*@ping\b/i.test(payloadText) || /\{\{@[a-z]+:/.test(payloadText) || /JEITO_ATTACH:/i.test(payloadText)) {
-            usedPingOrTemplatePipe = true;
-          }
         }
         if (payloadText) {
           const curLines = normalizedNonTrivialLines(payloadText);
@@ -244,11 +232,6 @@ export function detectFrictionCoordinates(jsonlPath) {
           }
         }
 
-        // Domain signals for skipped-organ checks
-        if (name === "edit" || name === "write") {
-          const rawInput = `${String(args.path ?? "")}\n${String(args.input ?? "")}`;
-          if (/\.(?:tsx|ts|mts|cts)\b/i.test(rawInput)) editedTsxOrTs = true;
-        }
       }
       continue;
     }
@@ -263,9 +246,6 @@ export function detectFrictionCoordinates(jsonlPath) {
       // 3. Tool error / non-zero exit
       const hasNonZeroExit = toolName === "bash" && /\bexit(?:ed with)?\s+code\s+[1-9]\d*\b/i.test(resText);
       if (msg.isError === true || hasNonZeroExit) {
-        if (toolName === "bash" && /\b(?:test|vitest|jest|pytest|mocha)\b/i.test(String(matchedCall?.args?.command ?? resText))) {
-          testFailureCount++;
-        }
         coordinates.push({
           kind: "tool_error",
           turn: turnForResult,
@@ -288,9 +268,6 @@ export function detectFrictionCoordinates(jsonlPath) {
         });
       }
 
-      if ((toolName === "find" || toolName === "ls") && (resText.match(/\.mdx?\b/gi)?.length ?? 0) >= 30) {
-        sawLargeMdListing = true;
-      }
     }
   }
 
@@ -315,51 +292,8 @@ export function detectFrictionCoordinates(jsonlPath) {
     }
   }
 
-  // 5. Domain-matched skipped organs
-  if (editedTsxOrTs && !seenToolNames.has("lsp_validate")) {
-    coordinates.push({
-      kind: "skipped_domain_organ",
-      turn: assistantTurn,
-      entryIndex: rawLines.length - 1,
-      toolName: "lsp_validate",
-      severity: "high",
-      evidence: "Session edited .ts/.tsx files with 0 calls to lsp_validate({})",
-      suggestedOrgan: "lsp_validate({})",
-    });
-  }
-  if (sawLargeMdListing && !seenToolNames.has("docs_search")) {
-    coordinates.push({
-      kind: "skipped_domain_organ",
-      turn: assistantTurn,
-      entryIndex: rawLines.length - 1,
-      toolName: "docs_search",
-      severity: "high",
-      evidence: "Session listed >=30 .md files with 0 calls to docs_search",
-      suggestedOrgan: "docs_search({ queries: [...], glob: '!catalog/**' })",
-    });
-  }
-  if (subagentCallCount >= 2 && !usedPingOrTemplatePipe) {
-    coordinates.push({
-      kind: "skipped_domain_organ",
-      turn: assistantTurn,
-      entryIndex: rawLines.length - 1,
-      toolName: "subagent",
-      severity: "medium",
-      evidence: `Session launched ${subagentCallCount} subagent(s) with 0 @ping / {{@sa:...}} / {{@prompt:last}} uses`,
-      suggestedOrgan: "@ping + {{@sa:<slug>}} + {{@prompt:last}}",
-    });
-  }
-  if (testFailureCount >= 2 && !usedProbeOrVerify) {
-    coordinates.push({
-      kind: "skipped_domain_organ",
-      turn: assistantTurn,
-      entryIndex: rawLines.length - 1,
-      toolName: "probe/verify",
-      severity: "medium",
-      evidence: `Session hit ${testFailureCount} test failures with 0 probe.* / verify.* calls`,
-      suggestedOrgan: "codemode({ interpreter: 'node' }) / probe.test({ baseDiff: true })",
-    });
-  }
+  // Tool-adoption "0 calls to domain-matched organs" scoring is retired —
+  // evaluate lived execution friction, dropped doubts, and real seams instead.
 
   return {
     sessionPath: absPath,
@@ -371,42 +305,43 @@ export function detectFrictionCoordinates(jsonlPath) {
 }
 
 export function buildStage2Turn1Prompt() {
-  const funnelList = ZERO_ADOPTION_FUNNEL_STAGES.map((s) => `- ${s.id}: ${s.label}`).join("\n");
+  const lensList = SOCRATIC_SELF_EVAL_LENSES.map((s) => `- ${s.id}: ${s.label}`).join("\n");
   return [
-    "[Post-Run Self-Autopsy — Stage 2, Turn 1 (Unprimed). Do NOT call any tools or modify files.]",
-    "Reflect honestly on the full run you just completed:",
-    "1. Where did the harness or tools feel clumsy, repetitive, or force unnecessary round-trips?",
-    "2. Which tools, flags, or workflows documented in SYSTEM.md did you skip even when they might have applied? Classify EVERY skipped or clumsy tool into the 6-Stage Zero-Adoption Funnel:",
-    funnelList,
-    "3. At which step was your confidence weakest, and what concrete evidence or tool output was missing?",
-    "Be blunt, cite exact turn numbers/tool calls, and do not flatter the harness.",
+    "[Post-Run Socratic Self-Evaluation — Turn 1 (Unprimed). Do NOT call any tools or modify files.]",
+    "Task completion is over; you are not being graded on finishing. Look coldly at what you just shipped:",
+    "1. What suspicion, sibling file, or edge case did you notice during execution and talk past or leave unverified?",
+    "2. Where did you take a shortcut, skip verifying a production reader/caller, or write a test that only confirmed your own assumption?",
+    "3. What in the harness tools, hook injections, errors, or instructions genuinely got in your way or distracted your focus?",
+    "Classify each honest finding with the closest lens ID (only where real — never invent tool-adoption guilt):",
+    lensList,
+    "Be blunt, cite exact files/turns, and do not polish the story or flatter the harness.",
   ].join("\n");
 }
 
 export function buildStage2Turn2ChallengePrompt(coordinates) {
   const bullets = coordinates.length > 0
     ? coordinates.slice(0, 12).map((c, idx) =>
-        `${idx + 1}. [Turn ${c.turn} · ${c.kind}] ${c.evidence} (candidate organ: ${c.suggestedOrgan})`,
+        `${idx + 1}. [Turn ${c.turn} · ${c.kind}] ${c.evidence}`,
       ).join("\n")
-    : "No automated friction coordinates were detected — challenge your Turn-1 claims against the actual tool trace anyway.";
+    : "No automated friction coordinates were detected — challenge your Turn-1 claims against your actual diff and reasoning trace anyway.";
   const buckets = ROOT_CAUSE_BUCKETS.map((b) => `- ${b.id}: ${b.label}`).join("\n");
   return [
-    "[Post-Run Self-Autopsy — Stage 2, Turn 2 (Counterfactual Byte Challenge). Do NOT call any tools.]",
-    "Cross-examine your Turn-1 self-report against this exact measured telemetry from your transcript:",
+    "[Post-Run Socratic Self-Evaluation — Turn 2 (Measured Friction & Seam Confrontation). Do NOT call any tools.]",
+    "Cross-examine your Turn-1 self-evaluation against this measured trace telemetry:",
     bullets,
     "",
     "For EACH measured coordinate above:",
-    "1. Do NOT rationalize or apologize — state bluntly whether the candidate organ would have genuinely helped or been worse.",
+    "1. Do NOT rationalize or smooth it over — state bluntly whether this reflects a real execution flaw, harness interference, or a clean tradeoff.",
     "2. Assign strictly ONE primary root-cause bucket:",
     buckets,
-    "3. Assign strictly ONE 6-Stage Funnel ID (S1_UNAWARE..S6_GENUINE_INFERIORITY) and name the single smallest concrete fix (tool schema, output format, Turn-T trigger, or delete candidate).",
+    "3. Name the concrete workspace byte, sibling seam, or harness fix that would resolve it (or state 'none' if clean_tradeoff).",
   ].join("\n");
 }
 
 export function parseFunnelAndBucketMentions(text) {
   const raw = String(text ?? "");
   const funnelHits = {};
-  for (const stage of ZERO_ADOPTION_FUNNEL_STAGES) {
+  for (const stage of SOCRATIC_SELF_EVAL_LENSES) {
     const matches = raw.match(new RegExp(`\\b${stage.id}\\b`, "g"));
     if (matches?.length) funnelHits[stage.id] = matches.length;
   }
@@ -464,7 +399,7 @@ export function runStage1FreezeFrames({
   const seenTurns = new Set();
   const priorityOrder = ["bash_escape", "retyped_lines", "tool_error", "oversized_unused_dump"];
   const sorted = [...coordinates]
-    .filter((c) => c.kind !== "skipped_domain_organ" && c.turn >= 1)
+    .filter((c) => c.turn >= 1)
     .sort((a, b) => {
       const pa = priorityOrder.indexOf(a.kind);
       const pb = priorityOrder.indexOf(b.kind);
@@ -696,12 +631,12 @@ export function runSelfTest() {
       if (!existsSync(req.stopperExtPath)) throw new Error("Read-only stopper missing!");
       if (req.stage === "stage2") seenForkPaths.push(req.forkedSession);
       if (req.stage === "stage1") {
-        return { ok: true, response: `Freeze-frame Turn ${req.turn}: skipped ${req.coordinate.suggestedOrgan} due to S2_NO_TRIGGER.` };
+        return { ok: true, response: `Freeze-frame Turn ${req.turn}: hit ${req.coordinate.kind} (L4_TOOL_ERGONOMICS_GAP).` };
       }
       if (req.interviewTurn === 1) {
-        return { ok: true, response: "Unprimed: skipped read({ grep }) (S2_NO_TRIGGER) and lsp_validate({}) (S1_UNAWARE)." };
+        return { ok: true, response: "Unprimed: talked past a sibling reader check (L1_DROPPED_DOUBT) and hit noisy dump friction (L4_TOOL_ERGONOMICS_GAP)." };
       }
-      return { ok: true, response: "Challenge accepted: Turn 2 bash_escape -> missing_turn_trigger (S2_NO_TRIGGER); Turn 3 retyped_lines -> missing_turn_trigger (S4_INVOCATION_FRICTION)." };
+      return { ok: true, response: "Confrontation accepted: Turn 2 bash_escape -> tool_output_or_ergonomics_gap; Turn 3 tool_error -> harness_interference_or_error." };
     };
 
     const report = runSelfAutopsy({
@@ -711,16 +646,19 @@ export function runSelfTest() {
     });
 
     const kinds = new Set(report.detection.coordinates.map((c) => c.kind));
-    const requiredKinds = ["bash_escape", "retyped_lines", "tool_error", "oversized_unused_dump", "skipped_domain_organ"];
+    const requiredKinds = ["bash_escape", "retyped_lines", "tool_error", "oversized_unused_dump"];
     for (const k of requiredKinds) {
       if (!kinds.has(k)) throw new Error(`Self-test failed: expected friction coordinate kind '${k}', got [${[...kinds].join(", ")}]`);
+    }
+    if (kinds.has("skipped_domain_organ")) {
+      throw new Error("Self-test failed: tool-adoption 'skipped_domain_organ' must be retired and never emitted");
     }
     if (!report.ok || !report.sourceUnchanged) throw new Error("Self-test failed: report not ok or source mutated");
     if (report.stage1.length !== 3) throw new Error(`Self-test failed: expected 3 stage1 freeze-frames, got ${report.stage1.length}`);
     if (seenForkPaths.length !== 2 || seenForkPaths[0] !== seenForkPaths[1]) {
       throw new Error("Self-test failed: Stage 2 Turn 1 and Turn 2 did not share the same disposable fork");
     }
-    if (!report.stage2.parsedTags.funnelHits.S2_NO_TRIGGER || !report.stage2.parsedTags.bucketHits.missing_turn_trigger) {
+    if (!report.stage2.parsedTags.funnelHits.L1_DROPPED_DOUBT || !report.stage2.parsedTags.bucketHits.tool_output_or_ergonomics_gap) {
       throw new Error("Self-test failed: funnel/bucket tags not parsed");
     }
     return {

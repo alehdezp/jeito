@@ -17,6 +17,8 @@ import {
   STRATEGIC_IGNITION_ENTRY_TYPE,
   STRATEGIC_IGNITION_REMINDER,
   TOKEN_INTERVAL,
+  SUBAGENT_VERIFY_ENTRY_TYPE,
+  SUBAGENT_VERIFY_REMINDER,
   TWO_STRIKE_INVERT_REMINDER,
   activeEntryStart,
   buildReminderCapsule,
@@ -35,6 +37,7 @@ import {
 } from "./append-salience.ts";
 import promptRuntime, { LENS_ENTRY_TYPE, PARENT_FRAMES_MOUNTED_ENTRY_TYPE, POST_COMPRESS_RECALL_ENTRY_TYPE, STRATEGY_CUSTOM_TYPE, partnerMarkerLabel, partnerMarkerLine } from "./index.ts";
 import { COMPLETION_CLAIM_GATE_ENTRY_TYPE } from "./completion-claim-gate.ts";
+import { SignalRingBuffer, hasMoneyScalingArithmetic } from "./signal-bus.ts";
 
 const appendFixture = "HOST APPEND MUST NOT BE COPIED INTO A REMINDER";
 
@@ -194,6 +197,7 @@ test("registers factual inflection + prompt + completion-gate hooks, no provider
     STRATEGY_CUSTOM_TYPE,
     STRATEGIC_IGNITION_ENTRY_TYPE,
     ALIGNMENT_CHECK_ENTRY_TYPE,
+    SUBAGENT_VERIFY_ENTRY_TYPE,
   ].sort());
   assert.equal(partnerMarkerLabel(LENS_ENTRY_TYPE), "⟡ Partner lens");
   assert.equal(partnerMarkerLabel(REFRESH_ENTRY_TYPE), "⟡ Partner refresh");
@@ -1524,4 +1528,172 @@ test("B2b: automated customType, completion-claim-gate, and recommender steer en
     },
   ]);
   assert.equal(streak, 1, "only the 1 genuine human challenge must count, never automated gate/customType entries");
+});
+
+test("Slice C: per-file high-risk scoping prevents batch-taint on passive amountCents forwarding and scopes real math strictly to its file", () => {
+  assert.equal(hasMoneyScalingArithmetic(["metadata: { amountCents: ev.amountCents, currency: 'USD' }"]), false);
+  assert.equal(hasMoneyScalingArithmetic(["import { amountCents } from './billing/types';"]), false);
+  assert.equal(hasMoneyScalingArithmetic(["export const tax = Math.round((amountCents * bps) / 10000);"]), true);
+
+  // Case 1: 14-file batch where one caller passively forwards `metadata: { amountCents }` -> 0 high-risk files!
+  const busPassive = new SignalRingBuffer();
+  const passiveBatch = [
+    "[src/telemetry/audit.ts#AAAA1111]",
+    "REPLACE MATCH:",
+    "-export function recordAudit(ev: any) {}",
+    "+export function recordAudit(ev: AuditEvent) { return ev; }",
+    "",
+    "[src/billing/webhook.ts#BBBB2222]",
+    "REPLACE MATCH:",
+    "-recordAudit({ id });",
+    "+recordAudit({ id, metadata: { amountCents: ev.amountCents, currency: ev.currency } });",
+  ].join("\n");
+  const snapPassive = busPassive.observeToolResult({
+    toolName: "edit",
+    input: { input: passiveBatch },
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+  });
+  assert.deepEqual(snapPassive.highRiskDomainEdits.files, [], "passive amountCents forwarding must not taint any file");
+  assert.deepEqual(snapPassive.highRiskDomainEdits.categories, []);
+
+  // Case 2: Multi-file batch where ONLY src/billing/prorate.ts has real money arithmetic -> audit.ts stays untainted!
+  const busReal = new SignalRingBuffer();
+  const mixedBatch = [
+    "[src/telemetry/audit.ts#AAAA1111]",
+    "REPLACE MATCH:",
+    "-export function recordAudit(ev: any) {}",
+    "+export function recordAudit(ev: AuditEvent) { return ev; }",
+    "",
+    "[src/billing/prorate.ts#CCCC3333]",
+    "REPLACE MATCH:",
+    "-export const split = (n: number) => n;",
+    "+export const split = (amountCents: number, bps: number) => Math.round((amountCents * bps) / 10000);",
+  ].join("\n");
+  const snapReal = busReal.observeToolResult({
+    toolName: "edit",
+    input: { input: mixedBatch },
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+  });
+  assert.deepEqual(snapReal.highRiskDomainEdits.files, ["src/billing/prorate.ts"], "only the file with actual math may be marked high-risk");
+  assert.deepEqual(snapReal.highRiskDomainEdits.categories, ["money"]);
+});
+
+test("Slice C: DuplicateSpinTracker clears repeat-read counts on tool/harness runtime errors and never blames post-crash retries", () => {
+  const spin = createDuplicateSpinTracker(3);
+  const body = "[src/app.ts#11223344]\n1:export const x = 1;\n";
+
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/app.ts" }, content: [{ type: "text", text: body }] }), null);
+  assert.equal(spin.observeToolResult({ toolName: "read", input: { path: "src/app.ts" }, content: [{ type: "text", text: body }] }), null);
+
+  // Intervening tool/harness runtime error clears repeat-read guilt so recovery re-reads never nag!
+  assert.equal(
+    spin.observeToolResult({
+      toolName: "codemode",
+      input: { code: "return 1;" },
+      content: [{ type: "text", text: "[pi-nav:panic] v8-repl-worker crashed" }],
+      isError: true,
+    }),
+    null,
+  );
+  assert.equal(
+    spin.observeToolResult({ toolName: "read", input: { path: "src/app.ts" }, content: [{ type: "text", text: body }] }),
+    null,
+    "re-reading after a harness/tool runtime error must not trigger duplicate-spin-guard",
+  );
+
+  // Repeated harness crashes must not trigger identical-no-evidence-loop either
+  for (let i = 0; i < 4; i++) {
+    assert.equal(
+      spin.observeToolResult({
+        toolName: "refs",
+        input: { target: "src/app.ts::x" },
+        content: [{ type: "text", text: "[pi-nav:panic] worker crashed" }],
+        isError: true,
+      }),
+      null,
+    );
+  }
+});
+
+test("Slice C: [subagent-verify] situational anchor fires once per turn on eval/research subagent receipts and never inside child sessions", async () => {
+  assert.equal(partnerMarkerLabel(SUBAGENT_VERIFY_ENTRY_TYPE), "⟡ Subagent verify");
+
+  await withEnv("JEITO_PARENT_SESSION_ID", undefined, async () => {
+    await withEnv("HERDR_AGENT_ID", undefined, async () => {
+      await withEnv("PI_SUBAGENT_ID", undefined, async () => {
+        const handlers = new Map<string, (event: any, ctx: any) => any>();
+        const entries: any[] = [];
+        const pi: any = {
+          on(name: string, fn: any) { handlers.set(name, fn); },
+          registerEntryRenderer() {},
+          appendEntry(customType: string, data: unknown) { entries.push({ customType, data }); },
+          getAllTools: () => ["read", "edit", "subagent"],
+        };
+        promptRuntime(pi);
+        const ctx: any = {
+          cwd: process.cwd(),
+          sessionManager: { getSessionId: () => "parent-sess", getBranch: () => entries },
+        };
+
+        await handlers.get("before_agent_start")!({ prompt: "Run evaluation on h1 and h2", systemPrompt: "sys" }, ctx);
+
+        // First subagent evaluation result -> emits concise 1-line verification anchor once
+        const first = await handlers.get("tool_result")!(
+          {
+            toolName: "subagent",
+            input: { name: "eval-h2", task: "Audit h2 diff between baseline and candidate" },
+            content: [{ type: "text", text: 'Sub-agent "eval-h2" completed. Claim: src/telemetry/audit.ts:12 differs.' }],
+            isError: false,
+          },
+          ctx,
+        );
+        assert.ok(first, "first eval/research subagent receipt must attach [subagent-verify]");
+        assert.ok(
+          first.content.some((b: any) => typeof b.text === "string" && b.text.includes(SUBAGENT_VERIFY_REMINDER)),
+          "must include SUBAGENT_VERIFY_REMINDER",
+        );
+
+        // Second subagent receipt in the SAME turn -> non-spammy, stays silent!
+        const second = await handlers.get("tool_result")!(
+          {
+            toolName: "subagent",
+            input: { name: "eval-h1", task: "Audit h1 diff" },
+            content: [{ type: "text", text: 'Sub-agent "eval-h1" completed. Claim: src/allocator.ts:20 differs.' }],
+            isError: false,
+          },
+          ctx,
+        );
+        const secondText = (second?.content ?? []).map((b: any) => b.text ?? "").join("\n");
+        assert.equal(secondText.includes("[subagent-verify]"), false, "must not spam on second subagent receipt in same turn");
+
+        // Child session (with caller_ping) must stay 100% silent
+        const childHandlers = new Map<string, (event: any, ctx: any) => any>();
+        const childPi: any = {
+          on(name: string, fn: any) { childHandlers.set(name, fn); },
+          registerEntryRenderer() {},
+          appendEntry() {},
+          getAllTools: () => ["read", "edit", "caller_ping"],
+        };
+        promptRuntime(childPi);
+        const childCtx: any = {
+          cwd: process.cwd(),
+          sessionManager: { getSessionId: () => "child-sess", getBranch: () => [] },
+        };
+        await childHandlers.get("before_agent_start")!({ prompt: "Work inside child", systemPrompt: "sys" }, childCtx);
+        const childOut = await childHandlers.get("tool_result")!(
+          {
+            toolName: "subagent",
+            input: { name: "nested", task: "Audit diff" },
+            content: [{ type: "text", text: 'Sub-agent "nested" completed. src/a.ts:1' }],
+            isError: false,
+          },
+          childCtx,
+        );
+        const childText = (childOut?.content ?? []).map((b: any) => b.text ?? "").join("\n");
+        assert.equal(childText.includes("[subagent-verify]"), false, "child session must not receive parent subagent-verify anchor");
+      });
+    });
+  });
 });

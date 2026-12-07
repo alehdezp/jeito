@@ -248,17 +248,17 @@ function buildHighRiskTestsCandidate(
   if (hasMoney && hasPersistence) {
     text = [
       `[smart:high-risk-tests] Edited money/scaling & persistence logic (${filesLabel}) verified with literal tests only.`,
-      `Run verify.perturb() or probe.fuzz() for Decimal midpoints & crash-reopen checks before closing.`,
+      `Verify real end-to-end invariants & sibling consistency (Decimal midpoints, crash-reopen via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
     ].join("\n");
   } else if (hasMoney) {
     text = [
       `[smart:high-risk-tests] Edited money/scaling logic (${filesLabel}) verified with literal tests only.`,
-      `Run verify.perturb() or probe.fuzz() for Decimal midpoints & boundary rounding checks before closing.`,
+      `Verify real end-to-end invariants & sibling consistency (Decimal midpoints & rounding boundaries via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
     ].join("\n");
   } else {
     text = [
       `[smart:high-risk-tests] Edited stateful persistence/concurrency logic (${filesLabel}) verified with literal tests only.`,
-      `Run verify.perturb() or probe.fuzz() for crash-reopen, seq recovery & concurrency checks before closing.`,
+      `Verify real end-to-end invariants & sibling consistency (crash-reopen, seq recovery & concurrency via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
     ].join("\n");
   }
 
