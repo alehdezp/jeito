@@ -4,7 +4,7 @@ import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
-import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
+import { isSecretWorkspacePath, isSensitiveSystemPath, redactSecretsText } from "./secret-redactor.ts";
 const MAX_SCAN_DEPTH = 3;
 const HEADER_PEEK_BYTES = 8 * 1024;
 const MAX_JSONL_BYTES = 32 * 1024 * 1024;
@@ -67,8 +67,12 @@ export interface SessionTurnEntry {
   isError?: boolean;
   exitCode?: number;
   textPreview: string;
+  finalText?: string;
   thinkingChars?: number;
   thinkingPreview?: string;
+  thinking?: string;
+  toolErrors?: Array<{ toolName: string; exitCode?: number; snippet: string }>;
+  hookInjections?: string[];
 }
 
 export function defaultSessionsRoot(overrideDir?: string): string {
@@ -94,6 +98,47 @@ function isAllowedSessionFile(candidate: string, sessionsRoot: string): boolean 
   }
   if (!realCandidate.toLowerCase().endsWith(".jsonl")) return false;
   return realCandidate.startsWith(realRoot + sep);
+}
+
+const SESSION_SECRET_BASENAME_RE = /^(?:\.env(?:\.|$)|vault\.db$|auth\.json$)/i;
+
+function isSecretSessionPath(candidate: string): boolean {
+  const clean = candidate.trim();
+  if (!clean) return true;
+  const base = basename(clean);
+  if (SESSION_SECRET_BASENAME_RE.test(base)) return true;
+  if (isSecretWorkspacePath(clean)) return true;
+  if (isSensitiveSystemPath(clean)) return true;
+  return false;
+}
+
+function validateExternalJsonlFile(candidate: string, origRaw: string): string {
+  if (isSecretSessionPath(candidate)) {
+    throw new Error(`Refused secret/credential path in sessions.* (outside allowed sessions directory): ${origRaw}`);
+  }
+  if (!candidate.toLowerCase().endsWith(".jsonl")) {
+    throw new Error(`Session path outside allowed sessions directory or not a .jsonl file: ${origRaw}`);
+  }
+  if (!existsSync(candidate)) {
+    throw new Error(`Session not found: ${origRaw}`);
+  }
+  let realCandidate: string;
+  try {
+    realCandidate = realpathSync(candidate);
+    if (!statSync(realCandidate).isFile()) {
+      throw new Error(`Session path is not a regular file: ${origRaw}`);
+    }
+  } catch (err) {
+    if (err instanceof Error && /not a regular file/.test(err.message)) throw err;
+    throw new Error(`Session not found: ${origRaw}`);
+  }
+  if (isSecretSessionPath(realCandidate)) {
+    throw new Error(`Refused secret/credential path in sessions.* (outside allowed sessions directory): ${origRaw}`);
+  }
+  if (!realCandidate.toLowerCase().endsWith(".jsonl")) {
+    throw new Error(`Session path outside allowed sessions directory or not a .jsonl file: ${origRaw}`);
+  }
+  return realCandidate;
 }
 
 function collectJsonlFiles(
@@ -159,23 +204,26 @@ function peekSessionHeader(filePath: string): { id?: string; cwd?: string; times
   }
 }
 
-export function resolveSessionFile(pathOrId: string, opts?: { rootDir?: string }): string {
+export function resolveSessionFile(pathOrId: string, opts?: { rootDir?: string; cwd?: string }): string {
   const raw = String(pathOrId ?? "").trim();
   if (!raw) throw new Error("sessions.* requires a session path or session id");
   const root = defaultSessionsRoot(opts?.rootDir);
 
   if (isAbsolute(raw)) {
     const direct = resolve(raw);
-    if (!isAllowedSessionFile(direct, root)) {
-      throw new Error(`Session path outside allowed sessions directory or not a .jsonl file: ${raw}`);
-    }
-    return realpathSync(direct);
+    return validateExternalJsonlFile(direct, raw);
   }
 
   const underRoot = resolve(root, raw);
   const realRoot = existsSync(root) ? realpathSync(root) : resolve(root);
   const escapesRoot = underRoot !== realRoot && !underRoot.startsWith(realRoot + sep) && underRoot !== resolve(root) && !underRoot.startsWith(resolve(root) + sep);
   if (escapesRoot || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(raw)) {
+    if (raw.toLowerCase().endsWith(".jsonl") && opts?.cwd && !isSecretSessionPath(raw)) {
+      const fromCwd = resolve(opts.cwd, raw);
+      if (existsSync(fromCwd)) {
+        return validateExternalJsonlFile(fromCwd, raw);
+      }
+    }
     throw new Error(`Session path outside allowed sessions directory: ${raw}`);
   }
   if (existsSync(underRoot) && statSync(underRoot).isFile()) {
@@ -183,6 +231,12 @@ export function resolveSessionFile(pathOrId: string, opts?: { rootDir?: string }
       throw new Error(`Session path outside allowed sessions directory or not a .jsonl file: ${raw}`);
     }
     return realpathSync(underRoot);
+  }
+  if (raw.toLowerCase().endsWith(".jsonl") && opts?.cwd) {
+    const fromCwd = resolve(opts.cwd, raw);
+    if (existsSync(fromCwd)) {
+      return validateExternalJsonlFile(fromCwd, raw);
+    }
   }
 
   const all = collectJsonlFiles(root, root);
@@ -309,6 +363,31 @@ function extractExitCode(msg: any, text: string, toolName = ""): number | undefi
 function cleanSnippet(text: string, maxLen = 280): string {
   const redacted = redactSecretsText(String(text ?? "").replace(/\s+/g, " ").trim(), { credentialFile: true });
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 1)}…` : redacted;
+}
+
+const HOOK_INJECTION_PATTERNS: RegExp[] = [
+  /<system-reminder>[\s\S]*?<\/system-reminder>/gi,
+  /\[(?:guidepin|Hook|Host receipt|Stashed rejected payload|stale-frame|⚠\s*[^\]]+)[^\]]*\]/gi,
+  /^⚠\s*Note:[^\r\n]+/gim,
+];
+
+function extractHookInjectionsFromText(text: string): string[] {
+  if (!text) return [];
+  const hits: string[] = [];
+  const seen = new Set<string>();
+  for (const re of HOOK_INJECTION_PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const snip = cleanSnippet(m[0], 200);
+      if (snip && !seen.has(snip)) {
+        seen.add(snip);
+        hits.push(snip);
+        if (hits.length >= 8) return hits;
+      }
+    }
+  }
+  return hits;
 }
 
 function readSessionLines(filePath: string): { lines: string[]; sizeBytes: number } {
@@ -520,6 +599,7 @@ export function readSessionTurns(
   let id = basename(filePath).replace(/\.jsonl$/, "");
   let turnIdx = 0;
   const toolCallNamesById = new Map<string, string>();
+  const assistantTurnByCallId = new Map<string, SessionTurnEntry>();
   const out: SessionTurnEntry[] = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -528,12 +608,22 @@ export function readSessionTurns(
     let entry: any;
     try { entry = JSON.parse(rawLine); } catch { continue; }
     if (entry?.type === "session" && typeof entry.id === "string") { id = entry.id; continue; }
+    if (entry?.type === "custom" && typeof entry.content === "string") {
+      const lastOut = out[out.length - 1];
+      if (lastOut) {
+        const inj = cleanSnippet(entry.content, 200);
+        if (inj) (lastOut.hookInjections ??= []).push(inj);
+      }
+      continue;
+    }
     if (entry?.type !== "message" || !entry.message) continue;
     const msg = entry.message;
     const role = String(msg.role ?? "");
     if (role === "system" && !opts.includeSystem) continue;
     turnIdx++;
 
+    const text = extractMessageText(msg.content);
+    const hookHits = extractHookInjectionsFromText(text);
     if (role === "assistant" && Array.isArray(msg.content)) {
       for (const block of msg.content) {
         if (block?.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string") {
@@ -542,32 +632,62 @@ export function readSessionTurns(
       }
     }
 
+    if (role === "toolResult" && typeof msg.toolCallId === "string") {
+      const owner = assistantTurnByCallId.get(msg.toolCallId);
+      if (owner) {
+        const tName = String(msg.toolName || toolCallNamesById.get(msg.toolCallId) || "unknown");
+        const tExit = extractExitCode(msg, text, tName);
+        const tErr = Boolean(msg.isError)
+          || (typeof tExit === "number" && tExit !== 0)
+          || (!msg.isError && tExit === undefined && isErrorTextEligibleTool(tName) && ERROR_TEXT_RE.test(text));
+        if (tErr) {
+          (owner.toolErrors ??= []).push({
+            toolName: redactSecretsText(tName),
+            ...(typeof tExit === "number" ? { exitCode: tExit } : {}),
+            snippet: cleanSnippet(text, 280),
+          });
+        }
+        if (hookHits.length > 0) {
+          const dest = (owner.hookInjections ??= []);
+          for (const h of hookHits) {
+            if (!dest.includes(h) && dest.length < 8) dest.push(h);
+          }
+        }
+      }
+    }
+
     if (turnIdx < from || turnIdx > to) continue;
     if (roleFilter && role.toLowerCase() !== roleFilter) continue;
     if (out.length >= limit) continue;
 
-    const text = extractMessageText(msg.content);
     const record: SessionTurnEntry = {
       turn: turnIdx,
       line: i + 1,
       role,
       ...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
       textPreview: cleanSnippet(text, 320),
+      finalText: cleanSnippet(text, maxThinkingChars),
+      ...(hookHits.length > 0 ? { hookInjections: hookHits } : {}),
     };
     if (role === "assistant") {
       const thinkingText = extractMessageThinking(msg.content);
       record.thinkingChars = thinkingText.length;
       if (includeThinking) {
-        record.thinkingPreview = cleanSnippet(thinkingText, maxThinkingChars);
+        const cleanThinking = cleanSnippet(thinkingText, maxThinkingChars);
+        record.thinkingPreview = cleanThinking;
+        record.thinking = cleanThinking;
       }
       if (Array.isArray(msg.content)) {
         const calls = msg.content
           .filter((b: any) => b?.type === "toolCall" && typeof b.name === "string")
-          .map((b: any) => ({
-            name: String(b.name),
-            ...(typeof b.id === "string" ? { id: b.id } : {}),
-            argsPreview: cleanSnippet(typeof b.arguments === "string" ? b.arguments : JSON.stringify(b.arguments ?? {}), 160),
-          }));
+          .map((b: any) => {
+            if (typeof b.id === "string") assistantTurnByCallId.set(b.id, record);
+            return {
+              name: String(b.name),
+              ...(typeof b.id === "string" ? { id: b.id } : {}),
+              argsPreview: cleanSnippet(typeof b.arguments === "string" ? b.arguments : JSON.stringify(b.arguments ?? {}), 160),
+            };
+          });
         if (calls.length > 0) record.toolCalls = calls;
       }
     }
@@ -577,6 +697,16 @@ export function readSessionTurns(
       record.isError = Boolean(msg.isError);
       const exitCode = extractExitCode(msg, text, record.toolName);
       if (typeof exitCode === "number") record.exitCode = exitCode;
+      const isErr = Boolean(msg.isError)
+        || (typeof exitCode === "number" && exitCode !== 0)
+        || (!msg.isError && exitCode === undefined && isErrorTextEligibleTool(record.toolName) && ERROR_TEXT_RE.test(text));
+      if (isErr) {
+        record.toolErrors = [{
+          toolName: redactSecretsText(record.toolName),
+          ...(typeof exitCode === "number" ? { exitCode } : {}),
+          snippet: cleanSnippet(text, 280),
+        }];
+      }
     }
     out.push(record);
   }
@@ -1229,9 +1359,13 @@ function inspectSessionHeadTail(
     }
 
     // 2. Read <= 64 KB tail (or full file when sizeBytes <= 65536) — ZERO full reads of huge transcripts!
-    const tailOffset = sizeBytes > LIVE_TAIL_BYTES ? sizeBytes - LIVE_TAIL_BYTES : 0;
-    const tailLen = Math.min(sizeBytes, LIVE_TAIL_BYTES);
-    if (tailLen > 0) {
+    // If a single JSONL line exceeds 64 KB and yields 0 complete lines, widen tail step-wise up to 2 MB.
+    const tailBudgets = [LIVE_TAIL_BYTES, 512 * 1024, 2 * 1024 * 1024];
+    let parsedTailLines: string[] = [];
+    for (const budget of tailBudgets) {
+      const tailOffset = sizeBytes > budget ? sizeBytes - budget : 0;
+      const tailLen = Math.min(sizeBytes, budget);
+      if (tailLen <= 0) break;
       const tailBuf = Buffer.allocUnsafe(tailLen);
       const nTail = readSync(fd, tailBuf, 0, tailLen, tailOffset);
       let chunk = tailBuf.subarray(0, nTail).toString("utf8");
@@ -1239,8 +1373,12 @@ function inspectSessionHeadTail(
         const firstNl = chunk.indexOf("\n");
         chunk = firstNl >= 0 ? chunk.slice(firstNl + 1) : "";
       }
-      const lines = chunk.split(/\r?\n/);
-      for (const rawLine of lines) {
+      const candidateLines = chunk.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      parsedTailLines = candidateLines;
+      if (candidateLines.length > 0 || tailOffset === 0) break;
+    }
+    if (parsedTailLines.length > 0) {
+      for (const rawLine of parsedTailLines) {
         if (!rawLine.trim()) continue;
         let entry: any;
         try { entry = JSON.parse(rawLine); } catch { continue; }
@@ -1638,7 +1776,7 @@ export function peekSession(
   let filePath: string | undefined;
   let matchedName: string | undefined;
   try {
-    filePath = resolveSessionFile(rawTarget, { rootDir: opts.rootDir });
+    filePath = resolveSessionFile(rawTarget, { rootDir: opts.rootDir, cwd: opts.cwd });
   } catch {
     // Also match running/recent subagent name via liveSessions() when caller passes a friendly agent slug
     const live = liveSessions({
@@ -1766,12 +1904,16 @@ export interface SessionXrayTurn {
   role: string;
   timestamp?: string;
   thinkingSummary?: string;
+  thinking?: string;
   thinkingShifts?: string[];
   omittedCaveats?: string[];
   replyPreview: string;
+  finalText: string;
   toolCalls?: Array<{ name: string; argsPreview: string }>;
   mutatedFiles?: string[];
   errors?: Array<{ toolName: string; exitCode?: number; snippet: string }>;
+  toolErrors: Array<{ toolName: string; exitCode?: number; snippet: string }>;
+  hookInjections: string[];
 }
 
 export interface SessionXrayResult {
@@ -1799,7 +1941,7 @@ export function xraySession(
 ): SessionXrayResult {
   let filePath: string;
   try {
-    filePath = resolveSessionFile(pathOrId, { rootDir: opts.rootDir });
+    filePath = resolveSessionFile(pathOrId, { rootDir: opts.rootDir, cwd: opts.cwd });
   } catch (err) {
     // Fall back to liveSessions name lookup for agent slugs
     const live = liveSessions({ cwd: opts.cwd, rootDir: opts.rootDir, windowMinutes: 24 * 60, limit: 80, allWorkspaces: true });
@@ -1825,6 +1967,7 @@ export function xraySession(
   let turnIdx = 0;
   let finalReplyFull = "";
   const toolCallNamesById = new Map<string, string>();
+  const assistantTurnRecByCallId = new Map<string, SessionXrayTurn>();
   const allMutated = new Set<string>();
   const allErrors: SessionErrorEntry[] = [];
   const allShifts: Array<{ turn: number; snippet: string }> = [];
@@ -1848,6 +1991,16 @@ export function xraySession(
       if (mod) model = prov ? `${prov}/${mod}` : mod;
       continue;
     }
+    if (entry?.type === "custom" && typeof entry.content === "string") {
+      const lastTurn = xrayTurns[xrayTurns.length - 1];
+      if (lastTurn) {
+        const inj = cleanSnippet(entry.content, 200);
+        if (inj && !lastTurn.hookInjections.includes(inj) && lastTurn.hookInjections.length < 8) {
+          lastTurn.hookInjections.push(inj);
+        }
+      }
+      continue;
+    }
     if (entry?.type !== "message" || !entry.message) continue;
     const msg = entry.message;
     const role = String(msg.role ?? "");
@@ -1855,15 +2008,20 @@ export function xraySession(
     turnIdx++;
 
     const text = extractMessageText(msg.content);
+    const hookHits = extractHookInjectionsFromText(text);
     const inRange = turnIdx >= from && turnIdx <= to;
     let turnRec: SessionXrayTurn | undefined;
     if (inRange && xrayTurns.length < limit) {
+      const cleanText = cleanSnippet(text, maxChars);
       turnRec = {
         turn: turnIdx,
         line: i + 1,
         role,
         ...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
-        replyPreview: cleanSnippet(text, maxChars),
+        replyPreview: cleanText,
+        finalText: cleanText,
+        toolErrors: [],
+        hookInjections: [...hookHits],
       };
       xrayTurns.push(turnRec);
     }
@@ -1880,7 +2038,10 @@ export function xraySession(
       if (Array.isArray(msg.content)) {
         for (const block of msg.content) {
           if (block?.type === "toolCall" && typeof block.name === "string") {
-            if (typeof block.id === "string") toolCallNamesById.set(block.id, block.name);
+            if (typeof block.id === "string") {
+              toolCallNamesById.set(block.id, block.name);
+              if (turnRec) assistantTurnRecByCallId.set(block.id, turnRec);
+            }
             calls.push({
               name: block.name,
               argsPreview: cleanSnippet(typeof block.arguments === "string" ? block.arguments : JSON.stringify(block.arguments ?? {}), 160),
@@ -1893,7 +2054,11 @@ export function xraySession(
         }
       }
       if (turnRec) {
-        if (thinking) turnRec.thinkingSummary = cleanSnippet(thinking, maxChars);
+        if (thinking) {
+          const cleanThinking = cleanSnippet(thinking, maxChars);
+          turnRec.thinkingSummary = cleanThinking;
+          turnRec.thinking = cleanThinking;
+        }
         if (shiftSentences.length > 0) turnRec.thinkingShifts = shiftSentences;
         if (calls.length > 0) turnRec.toolCalls = calls;
         if (turnMutated.length > 0) turnRec.mutatedFiles = turnMutated;
@@ -1905,6 +2070,14 @@ export function xraySession(
       const isErr = Boolean(msg.isError)
         || (typeof exitCode === "number" && exitCode !== 0)
         || (!msg.isError && exitCode === undefined && isErrorTextEligibleTool(toolName) && ERROR_TEXT_RE.test(text));
+      const ownerAssistantTurn = typeof msg.toolCallId === "string" ? assistantTurnRecByCallId.get(msg.toolCallId) : undefined;
+      if (ownerAssistantTurn && hookHits.length > 0) {
+        for (const h of hookHits) {
+          if (!ownerAssistantTurn.hookInjections.includes(h) && ownerAssistantTurn.hookInjections.length < 8) {
+            ownerAssistantTurn.hookInjections.push(h);
+          }
+        }
+      }
       if (isErr) {
         const snippet = cleanSnippet(text, 300);
         if (allErrors.length < 40) {
@@ -1918,12 +2091,17 @@ export function xraySession(
             snippet,
           });
         }
+        const errSummary = {
+          toolName: redactSecretsText(toolName),
+          ...(typeof exitCode === "number" ? { exitCode } : {}),
+          snippet,
+        };
         if (turnRec) {
-          (turnRec.errors ??= []).push({
-            toolName: redactSecretsText(toolName),
-            ...(typeof exitCode === "number" ? { exitCode } : {}),
-            snippet,
-          });
+          (turnRec.errors ??= []).push(errSummary);
+          turnRec.toolErrors.push(errSummary);
+        }
+        if (ownerAssistantTurn && ownerAssistantTurn !== turnRec) {
+          ownerAssistantTurn.toolErrors.push(errSummary);
         }
       }
     }

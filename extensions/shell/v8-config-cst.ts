@@ -21,6 +21,8 @@ export interface ConfigCstSaveOptions {
 export interface ConfigCstOptions {
   path?: string;
   hash?: string;
+  /** Optional VM-realm rehydration cloner so `.data`, `.get()`, and `.toJSON()` satisfy strict cross-realm `assert.deepEqual`. */
+  cloneToRealm?: <T>(value: T) => T;
   saveFile?: (
     path: string,
     nextContent: string,
@@ -47,6 +49,15 @@ export interface ConfigCstDocument {
 
 export function isConfigCstDocument(val: unknown): val is ConfigCstDocument {
   return Boolean(val && typeof val === "object" && (val as Record<symbol, unknown>)[CONFIG_CST_BRAND] === true);
+}
+
+function rehydrateRealmValue<T>(value: T, cloneToRealm?: <U>(v: U) => U): T {
+  if (!cloneToRealm || value === null || typeof value !== "object") return value;
+  try {
+    return cloneToRealm(value);
+  } catch {
+    return value;
+  }
 }
 
 // ============================================================================
@@ -136,16 +147,16 @@ export function createYamlCstDocument(rawText: string, opts: ConfigCstOptions = 
       return doc.toString() !== savedOriginalText;
     },
     get data() {
-      return doc.toJS();
+      return rehydrateRealmValue(doc.toJS(), opts.cloneToRealm);
     },
     get(path?: ConfigPath) {
       const segs = normalizePathSegments(path);
-      if (segs.length === 0) return doc.toJS();
+      if (segs.length === 0) return rehydrateRealmValue(doc.toJS(), opts.cloneToRealm);
       const val = doc.getIn(segs, true);
       if (val && typeof val === "object" && typeof (val as any).toJSON === "function") {
-        return (val as any).toJSON();
+        return rehydrateRealmValue((val as any).toJSON(), opts.cloneToRealm);
       }
-      return val;
+      return rehydrateRealmValue(val, opts.cloneToRealm);
     },
     set(path: ConfigPath, value: unknown) {
       const segs = normalizePathSegments(path);
@@ -174,7 +185,7 @@ export function createYamlCstDocument(rawText: string, opts: ConfigCstOptions = 
       });
     },
     toJSON() {
-      return doc.toJS();
+      return rehydrateRealmValue(doc.toJS(), opts.cloneToRealm);
     },
   };
   return handle;
@@ -207,15 +218,15 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
       return currentText !== savedOriginalText;
     },
     get data() {
-      return parseData();
+      return rehydrateRealmValue(parseData(), opts.cloneToRealm);
     },
     get(path?: ConfigPath) {
       const segs = normalizePathSegments(path);
-      if (segs.length === 0) return parseData();
+      if (segs.length === 0) return rehydrateRealmValue(parseData(), opts.cloneToRealm);
       const tree = jsonc.parseTree(currentText);
       if (!tree) return undefined;
       const node = jsonc.findNodeAtLocation(tree, segs);
-      return node ? jsonc.getNodeValue(node) : undefined;
+      return node ? rehydrateRealmValue(jsonc.getNodeValue(node), opts.cloneToRealm) : undefined;
     },
     set(path: ConfigPath, value: unknown) {
       const segs = normalizePathSegments(path);
@@ -248,7 +259,7 @@ export function createJsoncCstDocument(rawText: string, opts: ConfigCstOptions =
       });
     },
     toJSON() {
-      return parseData();
+      return rehydrateRealmValue(parseData(), opts.cloneToRealm);
     },
   };
   return handle;
@@ -753,13 +764,13 @@ export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = 
       return currentText !== savedOriginalText;
     },
     get data() {
-      return parseNow().data;
+      return rehydrateRealmValue(parseNow().data, opts.cloneToRealm);
     },
     get(path?: ConfigPath) {
       const segs = normalizePathSegments(path);
       const parsed = parseNow();
-      if (segs.length === 0) return parsed.data;
-      return getDeepValue(parsed.data, segs);
+      if (segs.length === 0) return rehydrateRealmValue(parsed.data, opts.cloneToRealm);
+      return rehydrateRealmValue(getDeepValue(parsed.data, segs), opts.cloneToRealm);
     },
     set(path: ConfigPath, value: unknown) {
       const segs = normalizePathSegments(path).map(String);
@@ -878,7 +889,7 @@ export function createTomlCstDocument(rawText: string, opts: ConfigCstOptions = 
       });
     },
     toJSON() {
-      return parseNow().data;
+      return rehydrateRealmValue(parseNow().data, opts.cloneToRealm);
     },
   };
   return handle;

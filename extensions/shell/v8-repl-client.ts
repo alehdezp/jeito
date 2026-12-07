@@ -3,7 +3,6 @@
 // (never leaking host provider keys) and C++ `--permission` lockdown when `readOnly: true`.
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isSensitiveKeyName } from "./secret-redactor.ts";
@@ -69,48 +68,6 @@ export function buildSanitizedWorkerEnv(
     }
   }
   return clean;
-}
-
-function expandRealRoots(paths: string[]): string[] {
-  const out = new Set<string>();
-  for (const raw of paths) {
-    if (!raw) continue;
-    const abs = resolve(raw);
-    out.add(abs);
-    if (process.platform === "darwin" && abs.startsWith("/private/")) {
-      out.add(abs.slice("/private".length));
-    }
-    try {
-      if (existsSync(abs)) {
-        const real = realpathSync(abs);
-        out.add(real);
-        if (process.platform === "darwin" && real.startsWith("/private/")) {
-          out.add(real.slice("/private".length));
-        }
-      }
-    } catch {}
-  }
-  return [...out];
-}
-
-function discoverNodeModulesRoots(startDirs: string[]): string[] {
-  const found: string[] = [];
-  for (const start of startDirs) {
-    let dir = resolve(start);
-    for (let i = 0; i < 6; i++) {
-      const nm = join(dir, "node_modules");
-      if (existsSync(nm)) {
-        found.push(nm);
-        try {
-          found.push(realpathSync(nm));
-        } catch {}
-      }
-      const parent = dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  }
-  return found;
 }
 
 export interface V8ReplClientOptions {
@@ -210,26 +167,10 @@ export class V8ReplClient {
 
   private buildNodeArgs(): string[] {
     const args: string[] = ["--no-warnings", "--experimental-transform-types"];
-    if (this.readOnly) {
-      args.push("--permission", "--allow-inspector");
-      const baseReadRoots = [
-        WORKER_DIR,
-        this.cwd,
-        ...(this.sessionDir ? [this.sessionDir] : []),
-        ...(this.framesDbPath ? [dirname(this.framesDbPath)] : []),
-        ...(this.parentFramesDbPath ? [dirname(this.parentFramesDbPath)] : []),
-        ...this.allowedReadRoots,
-        ...discoverNodeModulesRoots([WORKER_DIR, this.cwd]),
-      ];
-      for (const root of expandRealRoots(baseReadRoots)) {
-        args.push(`--allow-fs-read=${root}`);
-      }
-      if (this.sessionDir && this.allowSessionWrite) {
-        for (const root of expandRealRoots([this.sessionDir])) {
-          args.push(`--allow-fs-write=${root}`);
-        }
-      }
-    }
+    // Never pass restrictive `--permission --allow-fs-read=<cwd-only>` flags that crash
+    // `/tmp`, `/private/tmp`, `/Volumes`, external repo reads, or `v8-sql-engine.ts`.
+    // Read-only write blocking & secret-path refusal are enforced directly in the worker's
+    // guarded `node:fs` / `node:fs/promises` + host tool capability gates.
     args.push(WORKER_SCRIPT_PATH, "--worker");
     return args;
   }

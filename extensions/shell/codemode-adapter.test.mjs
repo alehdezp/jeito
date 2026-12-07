@@ -326,7 +326,8 @@ test("failed scripts are saved as new cells with a numbered excerpt footer; succ
   const timeout = createCodemodeAdapter(nativeDefinition({ execute: async () => ({ content: [{ type: "text", text: "Script timed out: 30s" }], isError: true }) }), session);
   const timedOut = await timeout.execute("root", { code }, undefined, undefined, adapterCtx());
   assert.doesNotMatch(timedOut.content[1].text, /^> \d+:/m);
-  assert.match(timedOut.content[1].text, /REPLACE 1:/);
+  assert.match(timedOut.content[1].text, /REPLACE MATCH:/);
+  assert.doesNotMatch(timedOut.content[1].text, /REPLACE 1:/);
   // Success also mints a monotonic cm-N cell (details.cellId) while preserving the exact result reference.
   const success = { content: [{ type: "text", text: "ok" }] };
   const ok = createCodemodeAdapter(nativeDefinition({ execute: async () => success }), session);

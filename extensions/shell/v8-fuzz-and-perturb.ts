@@ -2113,6 +2113,7 @@ export async function runVerifyPerturb(
 
     const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
     const ok = allFindings.length === 0;
+    const reopenRequested = sweepsSet.has("reopen");
     const decimalRequested = sweepsSet.has("decimal");
     const anyTargetChecked =
       reopenRes.checked > 0
@@ -2120,7 +2121,9 @@ export async function runVerifyPerturb(
       || (mutantsOut.ran && mutantsOut.total > 0);
     const summaryStatusLabel = !ok ? "FINDINGS" : (anyTargetChecked ? "CLEAN" : "NO_TARGETS");
     const summaryParts = [
-      `reopen:${reopenRes.findings.length}/${reopenRes.checked}`,
+      reopenRequested && reopenRes.checked === 0
+        ? `reopen: 0 targets matched (skipped)`
+        : (reopenRequested ? `reopen:${reopenRes.findings.length}/${reopenRes.checked}` : `reopen:skipped`),
       decimalRequested && decimalRes.checked === 0
         ? `decimal:0/0 (no matching signature)`
         : `decimal:${decimalRes.findings.length}/${decimalRes.checked}`,
