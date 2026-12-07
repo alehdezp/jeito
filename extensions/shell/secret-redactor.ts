@@ -1,6 +1,6 @@
 // Shared credential & secret redactor for jeito Shell (bash raw D9 + codemode Evidence store).
 
-const CREDENTIAL_FILE_RE = /(?:^|[\s"'/=,:;(`{])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|(?:auth|mcp|models)\.json)(?:$|[\s"'/;:,|&>)}\]]|$)/i;
+const CREDENTIAL_FILE_RE = /(?:^|[\s"'/=,:;(`{])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|(?:auth|mcp|models|credentials|secrets)\.json)(?:$|[\s"'/;:,|&>)}\]])/i;
 
 const ANSI_SGR_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;

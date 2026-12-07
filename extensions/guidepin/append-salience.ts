@@ -76,7 +76,7 @@ const DIRECTION_PUSHBACK_PROMPT_RE =
   /\b(?:what\s+if\s+we\s+(?:just|instead|switch|add\s+a)|let'?s\s+(?:rethink|pivot|switch\s+to|instead\s+(?:use|build|add)|just\s+(?:poll|wrap|bolt|add\s+a|use))|should\s+we\s+(?:switch\s+to|rewrite|abandon|split\s+into|move\s+to)|instead\s+of\s+[^\n.]{3,60}\s+let'?s)\b/i;
 
 const LOCKED_TEST_SUITE_RE =
-  /\b(?:do\s+not|don'?t|never)\s+(?:modify|edit|change|touch|alter)\s+(?:any\s+)?(?:existing\s+)?tests?(?:\s+files?)?\b|\b(?:locked|frozen)\s+test\s+suite\b/i;
+  /\b(?:do\s+not|don'?t|never)\s+(?:modify|edit|change|touch|alter)\s+(?:any\s+(?:of\s+)?)?(?:the\s+)?(?:existing\s+)?tests?(?:\s+(?:files?|suite))?\b|\b(?:locked|frozen)\s+test\s+suite\b/i;
 
 const EXPLICIT_FIXED_INTERFACE_RE =
   /\buse\s+the\s+(?:below|following|exact|provided)\s+(?:interface|contract|schema|spec(?:ification)?|api|signature)s?\s*:|\b(?:implement|conform\s+to|match)\s+the\s+(?:exact|below|following)\s+(?:interface|contract|api\s+spec)\b/i;
@@ -84,8 +84,9 @@ const EXPLICIT_FIXED_INTERFACE_RE =
 const CONTRACT_LINE_FIELD_RE =
   /(?:^|\n)\s*(?:[-*+]\s*)?(?:\*\*|`)?(Path|Name|Endpoint|Method|Input|Output|Request|Response|Params|Returns)(?:\*\*|`)?\s*:/gi;
 
-const CONTRACT_TABLE_ROW_RE =
-  /(?:^|\n)\s*\|[^\n]*\b(Path|Name|Endpoint|Method|Input|Output|Request|Response|Params|Returns)\b[^\n]*\|/gi;
+const MARKDOWN_TABLE_ROW_RE = /(?:^|\n)\s*\|([^\n]+)\|/g;
+const CONTRACT_TABLE_CELL_LABEL_RE =
+  /^(?:path|name|endpoint|method|http\s+method|input|output|request|request\s+body|response|response\s+body|params|returns)$/i;
 
 /**
  * Detect prompts that pin an explicit fixed interface contract or locked test suite
@@ -102,11 +103,14 @@ export function isFixedInterfaceSpecPrompt(prompt: string): boolean {
     if (m[1]) distinctLineFields.add(m[1].toLowerCase());
     if (distinctLineFields.size >= 3) return true;
   }
-  for (const rowMatch of text.matchAll(CONTRACT_TABLE_ROW_RE)) {
-    const row = rowMatch[0] ?? "";
+  for (const rowMatch of text.matchAll(MARKDOWN_TABLE_ROW_RE)) {
+    const inner = rowMatch[1] ?? "";
     const cols = new Set<string>();
-    for (const cm of row.matchAll(/\b(Path|Name|Endpoint|Method|Input|Output|Request|Response|Params|Returns)\b/gi)) {
-      if (cm[1]) cols.add(cm[1].toLowerCase());
+    for (const rawCell of inner.split("|")) {
+      const cell = rawCell.trim().replace(/^(?:\*\*|\*|`|_)+|(?:\*\*|\*|`|_)+$/g, "").trim();
+      if (CONTRACT_TABLE_CELL_LABEL_RE.test(cell)) {
+        cols.add(cell.toLowerCase());
+      }
     }
     if (cols.size >= 3) return true;
   }

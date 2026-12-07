@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import jeitoShell, { resolveFullBashLogPath } from "./index.ts";
 import { getFrameStore, closeEvidenceStore, isEphemeralTmpPath } from "./codemode-evidence.ts";
+import { commandTargetsCredentialFile } from "./secret-redactor.ts";
 import { LEAN_CTX_VERSION, inspectLeanCtxRuntime, leanCtxPaths, leanCtxTarget, setLeanCtxRuntimeRootForTests } from "./lean-ctx-runtime.mjs";
 import { resolveFrameRead } from "../codeweave-pi/src/core/frame-read.ts";
 
@@ -83,6 +84,7 @@ test("frame:sh:1 recovers full uncompressed 109-line tee log after lean-ctx comp
   };
 
   t.after(async () => {
+    setLeanCtxRuntimeRootForTests(undefined);
     closeEvidenceStore(sessionId);
     if (prevNavHome === undefined) delete process.env.JEITO_NAVIGATION_HOME;
     else process.env.JEITO_NAVIGATION_HOME = prevNavHome;
@@ -209,6 +211,72 @@ test("resolveFullBashLogPath handles empty tee fallback, raw mode, and credentia
   assert.ok(meta.secretRedacted);
 });
 
+test("commandTargetsCredentialFile covers credentials.json & secrets.json and redacts \"key\" in frame:sh:1", async (t) => {
+  assert.equal(commandTargetsCredentialFile("cat credentials.json"), true);
+  assert.equal(commandTargetsCredentialFile("cat ./config/credentials.json"), true);
+  assert.equal(commandTargetsCredentialFile("cat secrets.json"), true);
+  assert.equal(commandTargetsCredentialFile("jq . /tmp/secrets.json"), true);
+  assert.equal(commandTargetsCredentialFile("cat package.json"), false);
+
+  const root = mkdtempSync(join(tmpdir(), "jeito-piano-shell-cred-"));
+  const navHome = join(root, "nav-home");
+  const prevNavHome = process.env.JEITO_NAVIGATION_HOME;
+  const sessionId = `piano-shell-cred-${Date.now()}`;
+  const ctx = {
+    cwd: root,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getEntries: () => [],
+      getBranch: () => [],
+    },
+  };
+  t.after(async () => {
+    setLeanCtxRuntimeRootForTests(undefined);
+    closeEvidenceStore(sessionId);
+    if (prevNavHome === undefined) delete process.env.JEITO_NAVIGATION_HOME;
+    else process.env.JEITO_NAVIGATION_HOME = prevNavHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  process.env.JEITO_NAVIGATION_HOME = navHome;
+  setLeanCtxRuntimeRootForTests(createCompressingLeanRoot(root));
+  writeFileSync(join(root, "credentials.json"), '{"key": "top-secret-cred-json-777", "project": "demo"}\n');
+
+  const { tools, handlers } = createMockPiHarness();
+  const bashTool = tools.get("bash");
+  const cmd = "cat credentials.json";
+  const toolCallId = "call-cred-json";
+
+  for (const fn of handlers.get("tool_call") ?? []) {
+    await fn({ toolName: "bash", toolCallId, input: { command: cmd } }, ctx);
+  }
+  const rawResult = await bashTool.execute(toolCallId, { command: cmd }, undefined, undefined, ctx);
+  for (const fn of handlers.get("tool_result") ?? []) {
+    await fn(
+      {
+        toolName: "bash",
+        toolCallId,
+        input: { command: cmd },
+        content: rawResult.content,
+        details: rawResult.details,
+        structuredContent: rawResult.structuredContent,
+        isError: Boolean(rawResult.isError),
+      },
+      ctx,
+    );
+  }
+
+  const frames = getFrameStore(ctx, sessionId, navHome);
+  const sliced = await frames.slice("sh:1", 1, 10);
+  assert.equal(sliced.text.includes("top-secret-cred-json-777"), false, 'frame:sh:1 must redact "key" from cat credentials.json');
+  assert.match(sliced.text, /"key"\s*:\s*"\[REDACTED\]"/);
+  assert.match(sliced.text, /"project"\s*:\s*"demo"/);
+
+  for (const fn of handlers.get("session_shutdown") ?? []) {
+    await fn({}, ctx);
+  }
+});
+
 const realShellRoot = fileURLToPath(new URL(".", import.meta.url));
 const realLeanInfo = inspectLeanCtxRuntime(realShellRoot);
 
@@ -226,6 +294,7 @@ test("LIVE real lean-ctx binary: frame:sh:1 recovers full raw log when lean-ctx 
     },
   };
   t.after(async () => {
+    setLeanCtxRuntimeRootForTests(undefined);
     closeEvidenceStore(sessionId);
     if (prevNavHome === undefined) delete process.env.JEITO_NAVIGATION_HOME;
     else process.env.JEITO_NAVIGATION_HOME = prevNavHome;

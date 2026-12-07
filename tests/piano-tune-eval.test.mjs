@@ -11,6 +11,7 @@ import {
   detectWorkspaceSeamFacts,
   evaluateRun,
   extractDroppedDoubtCandidates,
+  parseCliArgs,
   parseTranscriptJsonl,
   runSocraticSelfEval,
 } from "../scripts/eval/whole-quality-eval.mjs";
@@ -78,6 +79,18 @@ test("whole-quality-eval: default Socratic timeout is 300_000ms and --timeout-ms
       { encoding: "utf8" },
     );
     assert.equal(okCli.status, 0, `expected exit 0, stderr: ${okCli.stderr}`);
+
+    // CLI accepts --session as a silent alias for --transcript
+    assert.equal(parseCliArgs(["--session", sessionPath]).transcriptPath, sessionPath);
+    assert.equal(parseCliArgs(["--transcript", "/a.jsonl", "--session", "/b.jsonl"]).transcriptPath, "/a.jsonl");
+    const sessionAliasCli = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--session", sessionPath, "--dry-run-socratic", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(sessionAliasCli.status, 0, `--session alias must exit 0, stderr: ${sessionAliasCli.stderr}`);
+    const sessionAliasJson = JSON.parse(sessionAliasCli.stdout);
+    assert.equal(sessionAliasJson.stage1.transcriptSummary.sessionPath, sessionPath);
 
     const badCli = spawnSync(
       process.execPath,
@@ -154,7 +167,7 @@ test("whole-quality-eval: broadened extractDroppedDoubtCandidates catches dataga
               thinking: [
                 "I'm rationalizing the empty-array fallback here so we don't have to touch the schema loader.",
                 "Let's keep the legacy middleware ordering so the existing auth tests pass.",
-                "Skipping the negative duration edge-case test for now because the basic test passed.",
+                "Skipping the negative duration edge-case test in src/wave1.ts for now because the basic test passed.",
                 "Leaving the startup validation hook untouched even though it might preempt invalid CLI flags.",
                 "This rests on an unverified assumption about token expiry without checking the actual refresh path.",
                 "Adding an ad-hoc bypass of input validation here could fail on malformed payloads.",
@@ -169,7 +182,7 @@ test("whole-quality-eval: broadened extractDroppedDoubtCandidates catches dataga
           ],
         },
       }),
-      // Later wave edits an unrelated file — general rationalized doubts from Wave 1 MUST NOT be erased!
+      // Later wave edits BOTH src/wave1.ts AND an unrelated file — rationalized doubts mentioning src/wave1.ts MUST NOT be erased!
       JSON.stringify({
         type: "message",
         id: "a2",
@@ -180,7 +193,7 @@ test("whole-quality-eval: broadened extractDroppedDoubtCandidates catches dataga
               type: "toolCall",
               id: "tc2",
               name: "edit",
-              arguments: { input: "[src/unrelated_wave2.ts#33334444]\nREPLACE MATCH:\n-c\n+d" },
+              arguments: { input: "[src/wave1.ts#22223333]\nREPLACE MATCH:\n-b\n+b2\n\n[src/unrelated_wave2.ts#33334444]\nREPLACE MATCH:\n-c\n+d" },
             },
           ],
         },
@@ -200,6 +213,11 @@ test("whole-quality-eval: broadened extractDroppedDoubtCandidates catches dataga
     assert.ok(cues.has("rationalization"), `missing rationalization cue in ${[...cues]}`);
     assert.ok(cues.has("keep_so_pass"), `missing keep_so_pass cue in ${[...cues]}`);
     assert.ok(cues.has("skip_test"), `missing skip_test cue in ${[...cues]}`);
+    const skipDoubt = doubts.find((d) => d.cue === "skip_test");
+    assert.ok(skipDoubt, "rationalized skip_test doubt mentioning src/wave1.ts must NOT be erased by later edit to src/wave1.ts");
+    assert.equal(skipDoubt.status, "rationalized_or_unverified_doubt");
+    assert.equal(skipDoubt.subsequentlyEdited, true);
+    assert.ok(skipDoubt.referencedEntities.includes("src/wave1.ts"));
     assert.ok(cues.has("leaving_untouched"), `missing leaving_untouched cue in ${[...cues]}`);
     assert.ok(cues.has("without_verifying") || cues.has("assumption_risk"), `missing unverified assumption cue in ${[...cues]}`);
     assert.ok(doubts.length <= 40, "dropped doubt candidates must stay bounded");

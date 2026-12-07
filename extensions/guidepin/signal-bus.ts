@@ -165,7 +165,21 @@ const RESUME_DRAFT_INPUT_RE = /(?:^|\n)\s*(?:RESUME\s+(patch_draft_\d+)|\[(patch
 const PARKED_DRAFT_TEXT_RE = /\b(patch_draft_\d+)\b/i;
 const RUNTIME_TRACE_OBS_RE = /\b(?:trace(?:\s*\.\s*diff)?|probe(?:\s*\.\s*(?:xray|why|diff|test))?|lab\s*\.\s*bisect)\s*\(|\?rev=/;
 const ADVERSARIAL_CHECK_RE = /\b(?:verify\s*\.\s*(?:perturb|race)|probe\s*\.\s*fuzz|fc\s*\.\s*(?:assert|property|check|integer|float|double|string|array|record)|fast-check|new\s+Decimal\b|Decimal\s*\(|decimal\.Decimal|proptest|quickcheck|hypothesis|go\s+test\b[^\n]*(?:-race|-fuzz))/;
-const MONEY_DOMAIN_TERM_RE = /(?:\bcents?\b|\busd\b|\beur\b|\bgbp\b|\bcurrency\b|\binvoice(?:s|d|Total|Amount|Cents)?\b|\bledger\b|\bbilling\b|\bpayouts?\b|\brefunds?\b|\bsettlements?\b|\btax(?:es|Rate|Cents|Amount|Total|able)?\b|\bsubtotals?\b|\bprorat(?:e|es|ed|ing|ion)\b|\bdiscounts?\b|\bdiscountRate\b|\bbps\b|\bbasisPoints\b|\bfees?\b|\bbalances?\b|\bcredits?\b|\bdebits?\b|\broundHalf\w*|\bpriceCents\b|\bamountCents\b|\bexchangeRate\b|\bDecimal\b|(?:[a-z0-9]|_)(?:Cents|Currency|Invoice|Billing|Payout|Refund|Settlement|Subtotal|Discount|Bps|BasisPoints)\b|(?:price|amount|fee|tax|credit|debit|balance|total|net|gross|unit)_(?:cents|usd|eur|fee|tax|rate|amount|total)\b)/i;
+const MONEY_DOMAIN_WORD_RE =
+  /\b(?:cents?|usd|eur|gbp|currency|prices?|pricing|invoice(?:s|d|Total|Amount|Cents)?|ledger|billing|payouts?|refunds?|settlements?|tax(?:es|Rate|Cents|Amount|Total|able)?|subtotals?|prorat(?:e|es|ed|ing|ion)|discounts?|discountRate|bps|basisPoints|fees?|balances?|credits?|debits?|roundHalf\w*|priceCents|amountCents|exchangeRate|Decimal)\b/i;
+// Case-sensitive camelCase financial suffixes (no /i so words like `coffee`, `descents`, `accost`, `caprice` never false-trigger)
+const MONEY_CAMEL_SUFFIX_RE =
+  /(?<=[a-z0-9])(?:Cents?|Currency|Invoice|Billing|Payout|Refund|Settlement|Subtotal|Discount|Bps|BasisPoints|Prices?|Fees?|Costs?|Tax(?:es|Rate)?|Credit|Debit|Balance)\b/;
+const MONEY_SNAKE_TERM_RE =
+  /(?:^|[^a-z0-9_])(?:[a-z0-9]+_+(?:cents?|usd|eur|gbp|prices?|fees?|costs?|tax(?:es)?|invoice|billing|payout|refund|settlement|subtotal|discount|bps)|(?:price|fee|tax|cents|invoice|billing|payout|refund|discount|subtotal|currency)_[a-z0-9_]+|(?:amount|credit|debit|balance|total|net|gross|unit|item|line|order|base|list|sale|retail|shipping|platform)_(?:cents?|usd|eur|gbp|prices?|fees?|costs?|tax|amount|total)|(?:tax|discount|fee|interest|exchange)_rate)\b/i;
+
+function hasMoneyDomainTerm(cleaned: string): boolean {
+  return (
+    MONEY_DOMAIN_WORD_RE.test(cleaned)
+    || MONEY_CAMEL_SUFFIX_RE.test(cleaned)
+    || MONEY_SNAKE_TERM_RE.test(cleaned)
+  );
+}
 const MONEY_ARITH_OR_ROUNDING_RE = /(?:(?:^|[^/*])(?:\*(?!=|\*)|\/(?![/*])|%)(?!=)|\bMath\s*\.\s*(?:round|floor|ceil|trunc)\s*\(|\.\s*toFixed\s*\(|\.\s*(?:round|floor|ceil|trunc)\s*\(|\b(?:new\s+)?Decimal\b|\broundHalf|\bBigInt\s*\(|\b(?:bps|basisPoints|exchangeRate|taxRate|discountRate)\b[^;\n]{0,40}(?:[+\-*/%]|\bMath\.|\bDecimal\b))/;
 const PERSISTENCE_CONCURRENCY_RE = /(?:\bsqlite\b|\bDatabaseSync\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\brenameSync\b|\b(?:class|interface|const|let|var)\s+[A-Za-z0-9_]*Store\b|\bnew\s+[A-Za-z0-9_]*Store\b|\.\s*seq\b|\bnextSeq\b|\blastSeq\b|\bwal\b|\bjournal\b|\bmutex\b|\blockFile\b|\bcheckpoint\b)/;
 const SUBAGENT_EVAL_OR_RESEARCH_RE = /\b(?:eval(?:uat\w*)?|audit\w*|review\w*|research\w*|scout|compare|comparison|diff\b|judge|lens|critic|challenger|retrospect|verif\w*|report|findings?|path:line)\b/i;
@@ -188,7 +202,7 @@ export function hasMoneyScalingArithmetic(lines: readonly string[]): boolean {
   for (const rawLine of lines) {
     const cleaned = stripCommentsAndStringsForOpScan(rawLine).trim();
     if (!cleaned) continue;
-    if (MONEY_DOMAIN_TERM_RE.test(cleaned)) {
+    if (hasMoneyDomainTerm(cleaned)) {
       sawMoneyDomain = true;
     }
     if (MONEY_ARITH_OR_ROUNDING_RE.test(cleaned)) {

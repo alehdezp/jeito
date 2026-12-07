@@ -62,19 +62,32 @@ test("path-prefixed Python/JS/Rust/Go test runners advance lastVerifiedSeq with 
     );
 
     const ev = gate.evaluateAssistantTurn({
-      assistantText: "All 56 tests pass and the checkpoint is complete.",
-      hasToolCalls: false,
+      assistantMessage: {
+        role: "assistant",
+        content: [{ type: "text", text: "All 56 tests pass and the checkpoint is complete." }],
+      },
     });
     assert.equal(ev.shouldNudge, false, `must not false-bounce after passing: ${cmd}`);
+    assert.equal(ev.reason, "no-unverified-mutation", `must evaluate real assistantMessage (not no-assistant-message) for: ${cmd}`);
+    assert.equal(ev.handoffMode, "VERIFIED_CLOSED", `verified run must close cleanly for: ${cmd}`);
   }
 
-  // Ordinary non-test commands (including path-prefixed python -c) MUST remain L0_NONE
+  // Ordinary non-test commands (including mid-argument test-runner tokens!) MUST remain L0_NONE
+  // and MUST NOT advance lastVerifiedSeq or silence the completion-claim gate!
   const nonTestCmds = [
     "python3 -c 'print(1)'",
     ".venv/bin/python -c 'print(1)'",
+    ".venv/bin/python -c \"import pytest; print('ok')\"",
     ".venv/bin/python3.12 -c 'print(\"pytest\")'",
     ".venv/bin/python --version",
     "/usr/local/bin/node -e 'console.log(1)'",
+    "echo .venv/bin/pytest",
+    "pip install pytest",
+    "echo playwright",
+    "which pytest",
+    "git log --grep pytest",
+    "playwright install",
+    "pytest --version",
   ];
   for (const cmd of nonTestCmds) {
     assert.equal(
@@ -82,6 +95,30 @@ test("path-prefixed Python/JS/Rust/Go test runners advance lastVerifiedSeq with 
       "L0_NONE",
       `non-test command must stay L0_NONE: ${cmd}`,
     );
+
+    const gate = createCompletionClaimGate();
+    gate.observeToolResult({
+      toolName: "edit",
+      input: { input: "[src/cli.py#AAAA1111]\nREPLACE MATCH:\n-return 1\n+return 2" },
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+    });
+    gate.observeToolResult({
+      toolName: "bash",
+      input: { command: cmd },
+      content: [{ type: "text", text: "ok\n" }],
+      details: { exitCode: 0 },
+      isError: false,
+    });
+    assert.equal(gate.snapshot().lastVerifiedSeq, 0, `non-test command must NOT advance lastVerifiedSeq: ${cmd}`);
+    const ev = gate.evaluateAssistantTurn({
+      assistantMessage: {
+        role: "assistant",
+        content: [{ type: "text", text: "All tests pass and the fix is complete." }],
+      },
+    });
+    assert.equal(ev.shouldNudge, true, `unverified claim after non-test command must nudge: ${cmd}`);
+    assert.notEqual(ev.reason, "no-assistant-message");
   }
 });
 
@@ -96,12 +133,35 @@ test("3D Rust physics (scale/rate/precision/* 100.0) never triggers money/scalin
     "let climb_rate = vertical_speed * 100.0;",
     "let precision_ratio = (hit_distance / max_range).round();",
     "let ray_dir = vector![pitch.cos(), yaw.sin(), roll_rate * dt];",
+    "let angular_rate = torque * dt;",
+    "let scaled = scale * 100.0;",
+    "let coffee_ratio = beans * 100.0;",
+    "let descents = steps * 100.0;",
   ];
   assert.equal(
     hasMoneyScalingArithmetic(rustPhysicsLines),
     false,
     "3D physics scaling/rate/precision/*100 must NOT classify as money/scaling",
   );
+
+  // Genuine pricing / fee / cost arithmetic (word, camelCase, snake_case) MUST return true
+  const genuineFinancialExpressions = [
+    "const total = price * qty;",
+    "const rounded = Math.round(price * qty * 100) / 100;",
+    "const lineTotal = unitPrice * quantity;",
+    "const orderTotal = totalPrice * (1 - rate);",
+    "const line_total = unit_price * qty;",
+    "const base_total = unit_cost * qty;",
+    "const fee = platformFee * rate;",
+    "const shipping = shippingCost * 1.1;",
+  ];
+  for (const expr of genuineFinancialExpressions) {
+    assert.equal(
+      hasMoneyScalingArithmetic([expr]),
+      true,
+      `genuine financial expression must classify as money/scaling: ${expr}`,
+    );
+  }
 
   const bus = new SignalRingBuffer();
   const arbiter = createHookArbiter();
@@ -204,6 +264,8 @@ test("genuine financial edits in Rust/Go/Python emit language-appropriate advice
 test("[Zoom-Out Check] stays quiet on explicit fixed-interface specs & locked test suites while firing on open-ended sketches", () => {
   const fixedInterfacePrompts = [
     "Build a new CLI service for recli matching every specification below. Do NOT modify any test files.",
+    "Implement the new CLI service cleanly. Do NOT modify the existing tests.",
+    "Build a new parser module for this spec. Never touch the test files.",
     [
       "Design and implement a new REST API service. Use the below Interface:",
       "Path: /api/v1/keys",
@@ -216,6 +278,12 @@ test("[Zoom-Out Check] stays quiet on explicit fixed-interface specs & locked te
       "| Path | Name | Input | Output |",
       "|---|---|---|---|",
       "| /v1/run | startRun | RunRequest | RunResponse |",
+    ].join("\n"),
+    [
+      "Build a new service implementing these endpoints:",
+      "| **Endpoint** | **Method** | **Input** | **Output** |",
+      "|---|---|---|---|",
+      "| /v1/run | POST | RunRequest | RunResponse |",
     ].join("\n"),
     [
       "Build a new service from scratch with the following contract:",
@@ -236,6 +304,12 @@ test("[Zoom-Out Check] stays quiet on explicit fixed-interface specs & locked te
     "add a 3-attempt retry loop with 2s sleep inside sendInvoiceEmail so transient SMTP hiccups stop failing",
     "Design a new notification pipeline architecture and compare options for queueing and delivery.",
     "What if we just poll the database every 500ms instead of wiring event listeners?",
+    [
+      "Design a new edge router architecture and compare options:",
+      "| Option | Request handling | Response latency | Path routing |",
+      "|---|---|---|---|",
+      "| Envoy | async proxy | ~1ms | prefix trie |",
+    ].join("\n"),
   ];
 
   for (const prompt of openEndedPrompts) {

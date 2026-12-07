@@ -206,14 +206,8 @@ function extractVerifyOk(event: ToolResultLike): boolean | undefined {
   return undefined;
 }
 
-const VERIFICATION_BASH_CMD_RE =
-  /(?:^|[;&|]\s*|\s)(?:(?:[^\s;&|]*\/)?(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify|check|build|typecheck|lint)))\b|(?:[^\s;&|]*\/)?node\s+(?:[^\n]*\s)?--test\b|(?:(?:[^\s;&|]*\/)?(?:npx|bunx)\s+|(?:[^\s;&|]*\/))?(?:vitest|jest|mocha|ava|playwright|tsc|eslint|biome|prettier\s+--check)\b|(?:[^\s;&|]*\/)?(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\.|(?:[^\s;&|]*\/)?python(?:3(?:\.\d+)?)?\s+(?:(?:(?!-c\b)[^\n]*\s)?-m\s+(?:pytest|unittest)\b|(?:(?!-c\b)[^\n]*\s)?[^\s;&|]*(?:(?:^|\/)test_[^/\s]+\.py|_test\.py)\b)|(?:[^\s;&|]*\/)?(?:uv|poetry)\s+run\s+[^\n]*(?:pytest|unittest)\b|(?:[^\s;&|]*\/)?(?:pytest|ruff\s+check|mypy|pyright|flake8)\b|(?:[^\s;&|]*\/)?cargo\s+(?:test|check|clippy)\b|(?:[^\s;&|]*\/)?go\s+(?:test|vet|build)\b|(?:[^\s;&|]*\/)?make\s+(?:test|check|verify)\b)/i;
-
 const STATIC_ONLY_CMD_RE =
   /(?:^|[;&|]\s*|\s)(?:(?:(?:[^\s;&|]*\/)?(?:npx|bunx)\s+|(?:[^\s;&|]*\/))?(?:tsc|eslint|biome|prettier\s+--check)\b|(?:[^\s;&|]*\/)?(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?run\s+(?:typecheck|lint))\b|(?:[^\s;&|]*\/)?(?:mypy|pyright|ruff\s+check|flake8)\b|(?:[^\s;&|]*\/)?cargo\s+(?:check|clippy)\b|(?:[^\s;&|]*\/)?go\s+vet\b)/i;
-
-const HTTP_PROXY_CMD_RE =
-  /(?:^|[;&|]\s*|\s)(?:curl|wget|http)\b/i;
 
 const EGO_BROWSER_CODE_RE =
   /\bego\s*\.\s*(?:run|xray|captureStrip|visualDiff|snapshot|act)\s*\(/;
@@ -249,11 +243,39 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
     }
     if (tok === "env") {
       i += 1;
+      while (i < tokens.length) {
+        const envTok = tokens[i]!;
+        if (envTok === "-u" && i + 1 < tokens.length) {
+          i += 2;
+          continue;
+        }
+        if (envTok === "-i" || envTok === "--ignore-environment" || envTok === "--") {
+          i += 1;
+          if (envTok === "--") break;
+          continue;
+        }
+        break;
+      }
       continue;
     }
-    if (tok === "timeout" && i + 1 < tokens.length && /^\d+[smhd]?$/.test(tokens[i + 1]!)) {
-      i += 2;
-      continue;
+    if (tok === "timeout") {
+      let j = i + 1;
+      while (j < tokens.length) {
+        const tFlag = tokens[j]!;
+        if ((tFlag === "-k" || tFlag === "-s" || tFlag === "--kill-after" || tFlag === "--signal") && j + 1 < tokens.length) {
+          j += 2;
+          continue;
+        }
+        if (tFlag.startsWith("-")) {
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      if (j < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/.test(tokens[j]!)) {
+        i = j + 1;
+        continue;
+      }
     }
     break;
   }
@@ -314,58 +336,87 @@ function unwrapCommandInvocation(tokens: readonly string[]): {
   let args = tokens.slice(1);
   let baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
 
-  if ((baseBin === "npx" || baseBin === "bunx") && args.length > 0) {
-    const npxValueFlags = new Set(["-p", "--package", "-c", "--call", "--cache", "--userconfig"]);
-    let idx = 0;
-    while (idx < args.length) {
-      const tok = args[idx]!;
-      if (tok === "--") {
-        idx += 1;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if ((baseBin === "npx" || baseBin === "bunx") && args.length > 0) {
+      const npxValueFlags = new Set(["-p", "--package", "-c", "--call", "--cache", "--userconfig", "--prefix", "-C", "--cwd", "--workspace", "-w", "--dir"]);
+      let idx = 0;
+      while (idx < args.length) {
+        const tok = args[idx]!;
+        if (tok === "--") {
+          idx += 1;
+          break;
+        }
+        if (npxValueFlags.has(tok)) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          idx += 1;
+          continue;
+        }
         break;
       }
-      if (npxValueFlags.has(tok)) {
-        idx += 2;
+      if (idx < args.length) {
+        bin = args[idx]!;
+        args = args.slice(idx + 1);
+        baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
         continue;
       }
-      if (tok.startsWith("-")) {
-        idx += 1;
-        continue;
-      }
-      break;
-    }
-    if (idx < args.length) {
-      bin = args[idx]!;
-      args = args.slice(idx + 1);
-      baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
-    }
-  } else if ((baseBin === "pnpm" || baseBin === "yarn") && (args[0] === "exec" || args[0] === "dlx") && args.length >= 2) {
-    bin = args[1]!;
-    args = args.slice(2);
-    baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
-  } else if (baseBin === "uv" && args[0] === "run" && args.length >= 2) {
-    const uvValueFlags = new Set(["--with", "--python", "-p", "--directory", "-C", "--group", "--extra"]);
-    let idx = 1;
-    while (idx < args.length) {
-      const tok = args[idx]!;
-      if (tok === "--") {
-        idx += 1;
+    } else if ((baseBin === "pnpm" || baseBin === "yarn" || baseBin === "npm") && args.length >= 2) {
+      let idx = 0;
+      while (idx < args.length) {
+        const tok = args[idx]!;
+        if (PM_VALUE_FLAGS.has(tok)) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          idx += 1;
+          continue;
+        }
         break;
       }
-      if (uvValueFlags.has(tok)) {
-        idx += 2;
-        continue;
-      }
-      if (tok.startsWith("-")) {
+      const sub = args[idx];
+      const isExecSub =
+        ((baseBin === "pnpm" || baseBin === "yarn") && (sub === "exec" || sub === "dlx"))
+        || (baseBin === "npm" && sub === "exec");
+      if (isExecSub) {
         idx += 1;
+        if (args[idx] === "--") idx += 1;
+        if (idx < args.length) {
+          bin = args[idx]!;
+          args = args.slice(idx + 1);
+          baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+          continue;
+        }
+      }
+    } else if ((baseBin === "uv" || baseBin === "poetry" || baseBin === "pipenv" || baseBin === "pdm") && args[0] === "run" && args.length >= 2) {
+      const runnerValueFlags = new Set(["--with", "--python", "-p", "--directory", "-C", "--group", "--extra", "--project"]);
+      let idx = 1;
+      while (idx < args.length) {
+        const tok = args[idx]!;
+        if (tok === "--") {
+          idx += 1;
+          break;
+        }
+        if (runnerValueFlags.has(tok)) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (idx < args.length) {
+        bin = args[idx]!;
+        args = args.slice(idx + 1);
+        baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
         continue;
       }
-      break;
     }
-    if (idx < args.length) {
-      bin = args[idx]!;
-      args = args.slice(idx + 1);
-      baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
-    }
+    break;
   }
 
   return { bin, baseBin, args };
@@ -465,12 +516,16 @@ function isLiveExecutionSegment(rawSegment: string): boolean {
   let bin = tokens[0]!;
   let args = tokens.slice(1);
 
-  if (bin === "uv" && args[0] === "run" && args.length >= 2) {
-    bin = args[1]!;
-    args = args.slice(2);
+  const initialBase = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+  if ((initialBase === "uv" || initialBase === "poetry") && args[0] === "run" && args.length >= 2) {
+    const unwrapped = unwrapCommandInvocation(tokens);
+    if (unwrapped) {
+      bin = unwrapped.bin;
+      args = unwrapped.args;
+    }
   }
 
-  const baseBin = bin.includes("/") ? bin.split("/").pop() ?? bin : bin;
+  const baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
 
   // 1. Direct compiled/local binary invocation: ./target/(debug|release)/<bin>, ./bin/<bin>, ./dist/<bin>, /tmp/<bin>
   if (
@@ -546,6 +601,286 @@ export function isLiveExecutionCommand(cmd: string): boolean {
   return getProvenExitZeroSegments(cmd).some((seg) => isLiveExecutionSegment(seg));
 }
 
+const DIRECT_TEST_RUNNER_BINS = new Set(["vitest", "jest", "mocha", "ava", "pytest", "py.test"]);
+const VERSION_OR_HELP_FLAGS = new Set(["-v", "-V", "--version", "-h", "--help"]);
+const PM_VALUE_FLAGS = new Set(["--prefix", "-C", "--cwd", "--workspace", "-w", "--filter", "-F", "--dir"]);
+const MAKE_VALUE_FLAGS = new Set(["-C", "--directory", "-f", "--file", "--makefile", "-j", "--jobs", "-I", "--include-dir", "-o", "--old-file", "-W", "--what-if"]);
+
+interface HeadVerificationResult {
+  isTestRunner: boolean;
+  tier: EvidenceTier;
+}
+
+function isVersionOrHelpOnlyInvocation(args: readonly string[]): boolean {
+  return args.length > 0 && args.every((a) => VERSION_OR_HELP_FLAGS.has(a));
+}
+
+function classifyUnwrappedVerificationCall(
+  baseBin: string,
+  args: readonly string[],
+  norm: string,
+): HeadVerificationResult | null {
+  // 1. Direct test runner binaries (`pytest`, `vitest`, `jest`, `mocha`, `ava`, `py.test`)
+  if (DIRECT_TEST_RUNNER_BINS.has(baseBin)) {
+    if (isVersionOrHelpOnlyInvocation(args)) return null;
+    return {
+      isTestRunner: true,
+      tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+    };
+  }
+
+  // 2. Playwright test runner (`playwright test ...` — never `echo playwright`, `playwright install`, or `--version`)
+  if (baseBin === "playwright") {
+    const firstPos = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    if (firstPos === "test") {
+      return { isTestRunner: true, tier: "L3_LIVE_PROVEN" };
+    }
+    return null;
+  }
+
+  // 3. Package managers (`npm`, `pnpm`, `yarn`, `bun`)
+  if (baseBin === "npm" || baseBin === "pnpm" || baseBin === "yarn" || baseBin === "bun") {
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (PM_VALUE_FLAGS.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = args[idx]?.toLowerCase();
+    const script = args[idx + 1]?.toLowerCase();
+    const isPmTestSub =
+      sub === "test"
+      || (sub === "run" && Boolean(script) && /^(?:test|verify)(?::|$)/i.test(script!))
+      || ((baseBin === "yarn" || baseBin === "pnpm") && Boolean(sub) && /^(?:test|verify)(?::|$)/i.test(sub!));
+    if (isPmTestSub) {
+      const isLive =
+        LIVE_E2E_TEST_CMD_RE.test(norm)
+        || Boolean(script && /\bplaywright\b/i.test(script))
+        || Boolean(sub && /\bplaywright\b/i.test(sub));
+      return {
+        isTestRunner: true,
+        tier: isLive ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+      };
+    }
+    const isPmBuildOrCheck =
+      (sub === "run" && Boolean(script) && /^(?:check|build|typecheck|lint)(?::|$)/i.test(script!))
+      || ((baseBin === "yarn" || baseBin === "pnpm") && Boolean(sub) && /^(?:check|build|typecheck|lint)(?::|$)/i.test(sub!));
+    if (isPmBuildOrCheck) {
+      return { isTestRunner: false, tier: "L2_PROXY_OR_MOCK" };
+    }
+    if (baseBin !== "bun") return null;
+  }
+
+  // 4. JS/TS runtimes (`node --test`, `node/tsx/ts-node/bun <*.test.*|*.spec.*>`, `node ./node_modules/.bin/<runner>`)
+  if (baseBin === "node" || baseBin === "tsx" || baseBin === "ts-node" || baseBin === "bun") {
+    let idx = 0;
+    let sawNodeTestFlag = false;
+    while (idx < args.length) {
+      const a = args[idx]!;
+      if (a === "--") {
+        idx += 1;
+        break;
+      }
+      if (
+        isJsRuntimeSyntaxCheckFlag(a)
+        || a === "-e" || a === "--eval"
+        || a === "-p" || a === "--print"
+        || VERSION_OR_HELP_FLAGS.has(a)
+      ) {
+        return null;
+      }
+      if (baseBin === "node" && a === "--test") {
+        sawNodeTestFlag = true;
+        idx += 1;
+        continue;
+      }
+      if (JS_RUNTIME_VALUE_FLAGS.has(a)) {
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (sawNodeTestFlag) {
+      return {
+        isTestRunner: true,
+        tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+      };
+    }
+    if (idx < args.length) {
+      const pos = args[idx]!;
+      if (NODE_MODULES_OR_BIN_RE.test(pos)) {
+        const toolBase = (pos.includes("/") ? pos.split("/").pop() ?? pos : pos)
+          .replace(/\.[cm]?[jt]s$/i, "")
+          .toLowerCase();
+        if (toolBase && toolBase !== baseBin) {
+          return classifyUnwrappedVerificationCall(toolBase, args.slice(idx + 1), norm);
+        }
+      }
+      if (/\.(?:test|spec)\.[^./]+$/i.test(pos)) {
+        return {
+          isTestRunner: true,
+          tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+        };
+      }
+    }
+    return null;
+  }
+
+  // 5. Python runtimes (`python -m pytest|unittest`, `python test_*.py` / `*_test.py` — NEVER `python -c ...`)
+  if (/^python(?:3(?:\.\d+)?)?$/i.test(baseBin)) {
+    const pyValueFlags = new Set(["-W", "-X"]);
+    let idx = 0;
+    while (idx < args.length) {
+      const a = args[idx]!;
+      if (a === "-c" || VERSION_OR_HELP_FLAGS.has(a)) {
+        return null;
+      }
+      if (a === "-m") {
+        const mod = args[idx + 1]?.toLowerCase();
+        if (mod === "pytest" || mod === "unittest") {
+          if (isVersionOrHelpOnlyInvocation(args.slice(idx + 2))) return null;
+          return {
+            isTestRunner: true,
+            tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+          };
+        }
+        return null;
+      }
+      if (pyValueFlags.has(a)) {
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      if (/(?:^|\/)test_[^/]+\.py$|_test\.py$/i.test(a)) {
+        return {
+          isTestRunner: true,
+          tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+        };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  // 6. Cargo (`cargo test`, including `cargo +nightly test`)
+  if (baseBin === "cargo") {
+    const cargoValueFlags = new Set(["--color", "--config", "-Z"]);
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (tok.startsWith("+")) {
+        idx += 1;
+        continue;
+      }
+      if (cargoValueFlags.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = args[idx]?.toLowerCase();
+    if (sub === "test") {
+      return {
+        isTestRunner: true,
+        tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+      };
+    }
+    return null;
+  }
+
+  // 7. Go (`go test`, `go build`)
+  if (baseBin === "go") {
+    const sub = args[0]?.toLowerCase();
+    if (sub === "test") {
+      return {
+        isTestRunner: true,
+        tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+      };
+    }
+    if (sub === "build") {
+      return { isTestRunner: false, tier: "L2_PROXY_OR_MOCK" };
+    }
+    return null;
+  }
+
+  // 8. Make (`make test`, `make check`, `make verify`)
+  if (baseBin === "make") {
+    const targets: string[] = [];
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (MAKE_VALUE_FLAGS.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        idx += 1;
+        continue;
+      }
+      targets.push(tok.toLowerCase());
+      idx += 1;
+    }
+    if (targets.includes("test")) {
+      return {
+        isTestRunner: true,
+        tier: LIVE_E2E_TEST_CMD_RE.test(norm) ? "L3_LIVE_PROVEN" : "L2_IN_REPO_TEST",
+      };
+    }
+    if (targets.includes("check") || targets.includes("verify")) {
+      return { isTestRunner: false, tier: "L2_PROXY_OR_MOCK" };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function classifyHeadVerificationSegment(rawSegment: string): HeadVerificationResult | null {
+  const norm = normalizeShellSegment(rawSegment);
+  if (!norm) return null;
+  const tokens = stripLeadingEnvAndWrappers(tokenizeShellCommand(norm));
+  const inv = unwrapCommandInvocation(tokens);
+  if (!inv) return null;
+  return classifyUnwrappedVerificationCall(inv.baseBin, inv.args, norm);
+}
+
+function isTestRunnerSegment(rawSegment: string): boolean {
+  return classifyHeadVerificationSegment(rawSegment)?.isTestRunner === true;
+}
+
+function hasTestRunnerCommand(cmd: string): boolean {
+  if (!cmd) return false;
+  return splitShellSegmentsWithOps(cmd).some((seg) => isTestRunnerSegment(seg.text));
+}
+
+function isHttpProxySegment(rawSegment: string): boolean {
+  const norm = normalizeShellSegment(rawSegment);
+  if (!norm) return false;
+  const tokens = stripLeadingEnvAndWrappers(tokenizeShellCommand(norm));
+  if (tokens.length === 0) return false;
+  const bin = tokens[0]!;
+  const baseBin = (bin.includes("/") ? bin.split("/").pop() ?? bin : bin).toLowerCase();
+  return baseBin === "curl" || baseBin === "wget" || baseBin === "http";
+}
+
 function classifySegmentVerificationTier(rawSegment: string): EvidenceTier | null {
   const norm = normalizeShellSegment(rawSegment);
   if (!norm) return null;
@@ -561,17 +896,7 @@ function classifySegmentVerificationTier(rawSegment: string): EvidenceTier | nul
     return "L3_LIVE_PROVEN";
   }
 
-  if (VERIFICATION_BASH_CMD_RE.test(norm)) {
-    if (PLAYWRIGHT_CMD_RE.test(norm) || LIVE_E2E_TEST_CMD_RE.test(norm)) {
-      return "L3_LIVE_PROVEN";
-    }
-    if (TEST_RUNNER_CMD_RE.test(norm) || /(?:^|[;&|]\s*|\s)(?:[^\s;&|]*\/)?(?:node|tsx?|ts-node|bun)\s+[^\n]*\.(?:test|spec)\./i.test(norm)) {
-      return "L2_IN_REPO_TEST";
-    }
-    return "L2_PROXY_OR_MOCK";
-  }
-
-  return null;
+  return classifyHeadVerificationSegment(norm)?.tier ?? null;
 }
 
 export function classifyBashVerificationTier(cmd: string): EvidenceTier {
@@ -606,9 +931,6 @@ const TEST_GLOB_TOKEN_RE =
 const NARROWED_TEST_FLAG_RE =
   /(?:--test-name-pattern(?:=|\s)|(?<!\bpnpm\s)--filter(?:=|\s)|(?:^|\s)(?:-t|--testNamePattern|--grep|-g|-k|--only|--test-only)\b|(?:^|\s)-run(?:=|\s)|\.py::\S+)/;
 
-const TEST_RUNNER_CMD_RE =
-  /(?:^|[;&|]\s*|\s)(?:(?:[^\s;&|]*\/)?(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|verify)))\b|(?:[^\s;&|]*\/)?node\s+(?:[^\n]*\s)?--test\b|(?:(?:[^\s;&|]*\/)?(?:npx|bunx)\s+|(?:[^\s;&|]*\/))?(?:vitest|jest|mocha|ava|playwright\s+test|tsx?\s+[^\n]*\.(?:test|spec)\.)\b|(?:[^\s;&|]*\/)?python(?:3(?:\.\d+)?)?\s+(?:(?:(?!-c\b)[^\n]*\s)?-m\s+(?:pytest|unittest)\b|(?:(?!-c\b)[^\n]*\s)?[^\s;&|]*(?:(?:^|\/)test_[^/\s]+\.py|_test\.py)\b)|(?:[^\s;&|]*\/)?(?:uv|poetry)\s+run\s+[^\n]*(?:pytest|unittest)\b|(?:[^\s;&|]*\/)?pytest\b|(?:[^\s;&|]*\/)?cargo\s+test\b|(?:[^\s;&|]*\/)?go\s+test\b|(?:[^\s;&|]*\/)?make\s+test\b)/i;
-
 const GIT_COMMIT_CMD_RE =
   /(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z](?:\s+\S+)?\s+)*commit\b/;
 const FAILURE_OUTPUT_LINE_RE =
@@ -626,7 +948,7 @@ function hasUnprovenTestRunnerSegment(cmd: string): boolean {
   const segments = splitShellSegmentsWithOps(cmd);
   if (segments.length === 0) return false;
   const provenIndices = getProvenExitZeroSegmentIndices(segments);
-  return segments.some((seg, idx) => !provenIndices.has(idx) && TEST_RUNNER_CMD_RE.test(seg.text));
+  return segments.some((seg, idx) => !provenIndices.has(idx) && isTestRunnerSegment(seg.text));
 }
 
 function hasExplicitTestRunnerFailureOutput(output: string): boolean {
@@ -712,7 +1034,7 @@ function parseTestCommandSegments(
       continue;
     }
     if (provenIndices && !provenIndices.has(i)) continue;
-    if (!TEST_RUNNER_CMD_RE.test(seg)) continue;
+    if (!isTestRunnerSegment(seg)) continue;
     const segPrefix = combineDirs(extractPrefixDirFromCommand(seg) ?? activeCdDir);
     const segNarrowed = NARROWED_TEST_FLAG_RE.test(seg);
     const segFiles = new Set<string>();
@@ -1123,7 +1445,7 @@ function classifyHttpBashVerification(
   if (event.toolName !== "bash") return "none";
   const input = asRecord(event.input);
   const cmd = typeof input?.command === "string" ? input.command.trim() : "";
-  if (!cmd || !getProvenExitZeroSegments(cmd).some((seg) => HTTP_PROXY_CMD_RE.test(seg))) return "none";
+  if (!cmd || !getProvenExitZeroSegments(cmd).some((seg) => isHttpProxySegment(seg))) return "none";
   if (isBashFailure(event) || isToolError(event)) return "failed";
   if (HTTP_ERROR_OUTPUT_RE.test(text) || BARE_HTTP_ERROR_CODE_RE.test(text)) return "failed";
   const hasFrontendUiMutation = mutatedPaths.some((p) => FRONTEND_UI_FILE_RE.test(p));
@@ -2131,7 +2453,7 @@ export function createCompletionClaimGate() {
           jobCwds.set(jobId, bashCwd);
         }
         const failedBash = isBashFailure(event) || isToolError(event);
-        if (cmd && isMutatingBashCommand(cmd) && (!failedBash || TEST_RUNNER_CMD_RE.test(cmd))) {
+        if (cmd && isMutatingBashCommand(cmd) && (!failedBash || hasTestRunnerCommand(cmd))) {
           markWorkspaceMutation();
         }
         const maskedTestFailure =
@@ -2139,7 +2461,7 @@ export function createCompletionClaimGate() {
           && Boolean(cmd)
           && hasUnprovenTestRunnerSegment(cmd)
           && hasExplicitTestRunnerFailureOutput(text);
-        if ((failedBash || maskedTestFailure) && cmd && TEST_RUNNER_CMD_RE.test(cmd)) {
+        if ((failedBash || maskedTestFailure) && cmd && hasTestRunnerCommand(cmd)) {
           const typedHeadEq = extractTypedHeadEquivalence(event);
           if (typedHeadEq) {
             clearUntouchedHeadEquivalentFailures(typedHeadEq);
@@ -2197,7 +2519,7 @@ export function createCompletionClaimGate() {
           && hasUnprovenTestRunnerSegment(jobCmd)
           && hasExplicitTestRunnerFailureOutput(text);
         if (isFailedJobEvent(event, text) || maskedJobFailure) {
-          if (jobCmd && TEST_RUNNER_CMD_RE.test(jobCmd)) {
+          if (jobCmd && hasTestRunnerCommand(jobCmd)) {
             recordFailedTestRun(jobCmd, text, jobCwd);
           } else {
             const attributed = extractFailingTestFilesFromOutput(text, []);

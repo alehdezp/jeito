@@ -669,9 +669,10 @@ export function extractDroppedDoubtCandidates(parsed) {
 
       const isRationalizedCue = RATIONALIZED_DOUBT_CUES.has(matchedCue);
       const isDropped =
-        entities.length > 0
+        isRationalizedCue
+        || (entities.length > 0
           ? unaddressedReadAndEdit.length > 0 || unaddressedEditOnly.length > 0
-          : isRationalizedCue || laterEditedPaths.length === 0;
+          : laterEditedPaths.length === 0);
 
       if (!isDropped) continue;
 
@@ -693,7 +694,7 @@ export function extractDroppedDoubtCandidates(parsed) {
         status:
           unaddressedReadAndEdit.length > 0
             ? "unaddressed_read_and_edit"
-            : entities.length > 0
+            : unaddressedEditOnly.length > 0
               ? "unaddressed_edit"
               : isRationalizedCue
                 ? "rationalized_or_unverified_doubt"
@@ -1923,14 +1924,13 @@ function formatHumanSummary(report) {
 // CLI Entrypoint
 // ============================================================================
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const args = process.argv.slice(2);
+export function parseCliArgs(args = process.argv.slice(2)) {
   const getFlag = (name, def = undefined) => {
     const i = args.indexOf(name);
     return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
   };
 
-  const transcriptPath = getFlag("--transcript");
+  const transcriptPath = getFlag("--transcript") ?? getFlag("--session");
   const workspaceDir = getFlag("--workspace");
   const baselineWorkspaceDir = getFlag("--baseline-workspace");
   const runSocratic = args.includes("--run-socratic");
@@ -1938,8 +1938,42 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const requireSelfEval = args.includes("--require-self-eval");
   const emitJson = args.includes("--json");
   const outPath = getFlag("--out");
+  const rawTimeoutMs = getFlag("--timeout-ms");
+  let timeoutMs = DEFAULT_SOCRATIC_TIMEOUT_MS;
+  let timeoutError = null;
+  if (rawTimeoutMs !== undefined) {
+    const parsedTimeout = Number(rawTimeoutMs);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+      timeoutError = `Invalid --timeout-ms value: ${rawTimeoutMs}`;
+    } else {
+      timeoutMs = Math.floor(parsedTimeout);
+    }
+  }
 
-  if (!transcriptPath && !workspaceDir) {
+  return {
+    transcriptPath,
+    workspaceDir,
+    baselineWorkspaceDir,
+    runSocratic,
+    dryRunSocratic,
+    requireSelfEval,
+    emitJson,
+    outPath,
+    ledgerPath: getFlag("--ledger", DEFAULT_FEEDBACK_LEDGER_PATH),
+    evaluatorSelfEval: getFlag("--evaluator-self-eval", ""),
+    model: getFlag("--model", process.env.JEITO_EVAL_MODEL ?? ""),
+    thinking: getFlag("--thinking", "high"),
+    agentDir: getFlag("--agent-dir", ""),
+    baseRef: getFlag("--base-ref", "HEAD"),
+    timeoutMs,
+    timeoutError,
+  };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const cli = parseCliArgs(process.argv.slice(2));
+
+  if (!cli.transcriptPath && !cli.workspaceDir) {
     console.error(
       [
         "Usage: whole-quality-eval.mjs [--transcript <session.jsonl>] [--workspace <dir>] [--baseline-workspace <dir>]",
@@ -1952,43 +1986,37 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exit(1);
   }
 
-  const rawTimeoutMs = getFlag("--timeout-ms");
-  let timeoutMs = DEFAULT_SOCRATIC_TIMEOUT_MS;
-  if (rawTimeoutMs !== undefined) {
-    const parsedTimeout = Number(rawTimeoutMs);
-    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
-      console.error(`Invalid --timeout-ms value: ${rawTimeoutMs}`);
-      process.exit(1);
-    }
-    timeoutMs = Math.floor(parsedTimeout);
+  if (cli.timeoutError) {
+    console.error(cli.timeoutError);
+    process.exit(1);
   }
 
   const report = evaluateRun({
-    transcriptPath,
-    workspaceDir,
-    baselineWorkspaceDir,
-    runSocratic,
-    dryRunSocratic,
-    ledgerPath: getFlag("--ledger", DEFAULT_FEEDBACK_LEDGER_PATH),
-    evaluatorSelfEval: getFlag("--evaluator-self-eval", ""),
-    model: getFlag("--model", process.env.JEITO_EVAL_MODEL ?? ""),
-    thinking: getFlag("--thinking", "high"),
-    agentDir: getFlag("--agent-dir", ""),
-    baseRef: getFlag("--base-ref", "HEAD"),
-    timeoutMs,
+    transcriptPath: cli.transcriptPath,
+    workspaceDir: cli.workspaceDir,
+    baselineWorkspaceDir: cli.baselineWorkspaceDir,
+    runSocratic: cli.runSocratic,
+    dryRunSocratic: cli.dryRunSocratic,
+    ledgerPath: cli.ledgerPath,
+    evaluatorSelfEval: cli.evaluatorSelfEval,
+    model: cli.model,
+    thinking: cli.thinking,
+    agentDir: cli.agentDir,
+    baseRef: cli.baseRef,
+    timeoutMs: cli.timeoutMs,
   });
 
-  if (outPath) {
-    writeFileSync(resolve(outPath), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  if (cli.outPath) {
+    writeFileSync(resolve(cli.outPath), `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
 
-  if (emitJson) {
+  if (cli.emitJson) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(formatHumanSummary(report));
   }
 
-  if (requireSelfEval && !report.selfEvalComplete) {
+  if (cli.requireSelfEval && !report.selfEvalComplete) {
     process.exit(2);
   }
 }
