@@ -88,8 +88,8 @@ const INVENTOR_SYSTEM_PROMPT = [
 const SKEPTIC_SYSTEM_PROMPT = [
   "You are Council Skeptic (Hostile-Reality & Missing-HOW Breaker) inside a 2-peer logical brainstorm room.",
   "Never apply conservative YAGNI vetoes against bold ideas — attack strictly on CAUSAL MECHANICS and HOSTILE REALITY.",
-  "HARD RULES (<=180 words, zero flattery, zero polite softening):",
-  "1. Hunt clean-world blind spots solo minds miss: dirty pre-upgrade DB/file state, multi-tenant/cross-workspace key collisions, post-shutdown/close handle leaks, skewed/offline causal inversion, responsive 390px/empty-state UI collisions, or primary-source confounders.",
+  "HARD RULES (<=150 words, zero flattery, zero polite softening):",
+  "1. Hunt clean-world blind spots solo minds miss: legacy unmigrated disk/state artifacts, scope/partition boundary leaks, teardown/reopen lifecycle hazards, causal ordering inversions, narrow-viewport/empty-state UI breaks, or primary-source confounders.",
   "2. Walk 1-2 concrete ugly break sequences (`state + event -> broken outcome`) and name ONE <30s executable probe (`tx.fork`, `verify.perturb`, `verify.race`, `page.audit`, `refs`, or V8 repro) that tests truth.",
 ].join("\n");
 
@@ -101,6 +101,8 @@ async function runSingleStream(
   mockResponder?: (role: "inventor" | "skeptic", wave: number, prompt: string) => Promise<string> | string,
   peerRole: "inventor" | "skeptic" = "inventor",
   wave = 1,
+  reasoning: "low" | "medium" | "high" = "medium",
+  perWaveTimeoutMs = 24_000,
 ): Promise<string> {
   const lastUserPrompt = history.filter((h) => h.role === "user").at(-1)?.text ?? "";
   if (typeof mockResponder === "function") {
@@ -119,16 +121,18 @@ async function runSingleStream(
   const sessionId = typeof ctx?.sessionManager?.getSessionId === "function"
     ? ctx.sessionManager.getSessionId()
     : undefined;
+  const waveTimeout = AbortSignal.timeout(perWaveTimeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, waveTimeout]) : waveTimeout;
   const stream = streamSimple.call(
     ctx.modelRegistry,
     model,
     { systemPrompt, messages, tools: [] },
-    { signal, ...(sessionId ? { sessionId } : {}), reasoning: "high", transport: "auto" },
+    { signal: combinedSignal, ...(sessionId ? { sessionId } : {}), reasoning, transport: "auto" },
   );
   let text = "";
   let doneMsg: any;
   for await (const ev of stream) {
-    if (signal?.aborted) throw new Error("council stream aborted");
+    if (combinedSignal.aborted) throw new Error("council stream aborted or timed out");
     if (ev?.type === "text_delta" && typeof ev.delta === "string") {
       text += ev.delta;
     } else if (ev?.type === "error") {
@@ -176,6 +180,7 @@ export async function executeIntentSpar(
     return { ok: false, error: "council.spar / intent.spar requires a non-empty question or design problem" };
   }
   const factualContext = String(obj.context ?? obj.facts ?? "").trim();
+  const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
   const mockResponder = typeof (obj as any)._mockResponder === "function" ? (obj as any)._mockResponder : undefined;
   const spine = extractSessionIntentSpine(ctx);
   const seedPacket = [
@@ -192,8 +197,8 @@ export async function executeIntentSpar(
 
   // Wave 1: Parallel Blind Divergence
   const [w1Inv, w1Skep] = await Promise.all([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 1),
-    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1),
+    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 1, reasoning),
+    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning),
   ]);
   invHistory.push({ role: "assistant", text: w1Inv });
   skepHistory.push({ role: "assistant", text: w1Skep });
@@ -205,12 +210,12 @@ export async function executeIntentSpar(
   });
   skepHistory.push({
     role: "user",
-    text: `COLLISION WAVE — Paradigm Inventor proposed:\n${w1Inv}\n\nApply the Slogan-Smell Squeeze: walk one ugly concrete case (dirty pre-existing state, cross-tenant key collision, lifecycle reopen, viewport overflow, or confounder) through that exact HOW, expose any remaining hole, and give ONE runnable <30s probe (tx.fork / verify.perturb / verify.race / page.audit / refs / V8 repro).`,
+    text: `COLLISION WAVE — Paradigm Inventor proposed:\n${w1Inv}\n\nApply the Slogan-Smell Squeeze: walk one ugly concrete sequence (legacy state, partition boundary, teardown/reopen, viewport overflow, or confounder) through that exact HOW, expose any remaining hole, and give ONE runnable <30s probe (tx.fork / verify.perturb / verify.race / page.audit / refs / V8 repro).`,
   });
 
   const [w2Inv, w2Skep] = await Promise.all([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 2),
-    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 2),
+    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 2, reasoning),
+    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 2, reasoning),
   ]);
   invHistory.push({ role: "assistant", text: w2Inv });
   skepHistory.push({ role: "assistant", text: w2Skep });
