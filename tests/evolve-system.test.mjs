@@ -34,6 +34,7 @@ import {
   buildExecutionJudgePrompt,
   computeBothOrdersConsensus,
   extractConversationDialogue,
+  extractFinalAssistantText,
   scrubHarnessTells,
 } from "../scripts/eval/blind-quality-compare.mjs";
 
@@ -537,6 +538,28 @@ test("9. Two-Turn Silence-Safe Driver Reflection: honors silence without Turn-2 
     assert.equal(activeRes.turnsRun, 2);
     assert.match(activeRes.turn2, /Retract nested web loops/);
     assert.equal(isSilentDriverReflection("`NOTHING_WORTH_CHANGING`."), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("10. extractFinalAssistantText preserves main post-human deliverable when a synthetic [smart:*] hook triggers a verification addendum", () => {
+  const dir = makeTempDir("evolve-handoff-");
+  try {
+    const sess = join(dir, "hook-split.jsonl");
+    writeFileSync(
+      sess,
+      [
+        JSON.stringify({ message: { role: "user", content: "Build and verify v0 end to end." } }),
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Main Handoff: L3 desktop 1280x800 and mobile 390x844 verified; start with npm start." }] } }),
+        JSON.stringify({ message: { role: "user", content: "[smart:high-risk-tests] Edited money/scaling logic verified with literal tests only." } }),
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Verification Addendum: fixed IEEE-754 midpoint rounding and killed 6/6 mutants." }] } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const combined = extractFinalAssistantText(sess);
+    assert.match(combined, /Main Handoff: L3 desktop 1280x800 and mobile 390x844 verified/);
+    assert.match(combined, /Verification Addendum: fixed IEEE-754 midpoint rounding/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

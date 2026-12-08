@@ -77,20 +77,33 @@ function parseArgs(argv) {
   return opts;
 }
 
-function extractFinalAssistantText(sessionPath) {
+const SYNTHETIC_HOOK_USER_RE =
+  /^\s*(?:\[smart:|\[Zoom-Out Check\]|\[Alignment Check\]|\[completion-claim-gate\]|\[HARNESS-NOTE|\[UNRESOLVED FAILING TEST|\[2-strike-invert\]|Continue from where you left off\.)/i;
+
+export function extractFinalAssistantText(sessionPath) {
   if (!sessionPath || !existsSync(sessionPath)) return "";
   const lines = readFileSync(sessionPath, "utf8").trim().split("\n").filter(Boolean);
-  let last = "";
+  let repliesSinceLastRealHuman = [];
   for (const line of lines) {
     let o;
     try { o = JSON.parse(line); } catch { continue; }
     const m = o.message || o;
-    if (m.role === "assistant" && Array.isArray(m.content)) {
+    if (m.role === "user") {
+      const uTxt = typeof m.content === "string"
+        ? m.content.trim()
+        : Array.isArray(m.content)
+          ? m.content.filter((b) => b.type === "text" && b.text).map((b) => b.text).join("\n").trim()
+          : "";
+      if (uTxt && !SYNTHETIC_HOOK_USER_RE.test(uTxt)) {
+        repliesSinceLastRealHuman = [];
+      }
+    } else if (m.role === "assistant" && Array.isArray(m.content)) {
       const txt = m.content.filter((b) => b.type === "text" && b.text).map((b) => b.text).join("\n").trim();
-      if (txt) last = txt;
+      if (txt) repliesSinceLastRealHuman.push(txt);
     }
   }
-  return last;
+  if (repliesSinceLastRealHuman.length <= 1) return repliesSinceLastRealHuman[0] || "";
+  return repliesSinceLastRealHuman.join("\n\n---\n\n");
 }
 
 function extractUserPromptFromSession(sessionPath) {
