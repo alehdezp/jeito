@@ -600,3 +600,28 @@ test("/prompt status, diff, and edit (interactive + non-interactive) work end to
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("guidepin registers built-in Flexible Brainstorm Council roles on pi-herdr-subagents:roles:discover:v1", () => {
+  const registeredDirs: string[] = [];
+  const eventListeners = new Map<string, (payload: any) => void>();
+  const mockPi: any = {
+    on: () => {},
+    registerCommand: () => {},
+    registerEntryRenderer: () => {},
+    registerMessageRenderer: () => {},
+    appendEntry: () => {},
+    events: {
+      on(topic: string, fn: (payload: any) => void) {
+        eventListeners.set(topic, fn);
+        return () => eventListeners.delete(topic);
+      },
+    },
+  };
+  promptRuntime(mockPi);
+  const listener = eventListeners.get("pi-herdr-subagents:roles:discover:v1");
+  assert.ok(listener, "expected role-pack discovery listener to be registered");
+  listener!({ apiVersion: 1, register: (p: string) => registeredDirs.push(p) });
+  assert.equal(registeredDirs.length, 1);
+  assert.ok(existsSync(join(registeredDirs[0]!, "council-inventor.md")));
+  assert.ok(existsSync(join(registeredDirs[0]!, "council-skeptic.md")));
+});

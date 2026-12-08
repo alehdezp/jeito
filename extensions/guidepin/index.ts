@@ -1585,4 +1585,23 @@ export default function promptRuntime(pi: ExtensionAPI) {
       (pi as any).sendUserMessage(msg, { deliverAs: "followUp" });
     }
   });
+
+  // Register jeito's built-in Flexible Brainstorm Council roles (`council-inventor`, `council-skeptic`)
+  // through pi-herdr-agents' standard role-pack discovery bus (100% inert when Herdr is absent).
+  const bundledRolesDir = fileURLToPath(new URL("../../roles", import.meta.url));
+  if (existsSync(bundledRolesDir) && typeof (pi as any).events?.on === "function") {
+    const unsubscribeRoles = (pi as any).events.on(
+      "pi-herdr-subagents:roles:discover:v1",
+      (request: { apiVersion?: number; register?: (path: string) => void }) => {
+        if (request?.apiVersion === 1 && typeof request.register === "function") {
+          request.register(bundledRolesDir);
+        }
+      },
+    );
+    if (typeof unsubscribeRoles === "function") {
+      pi.on("session_shutdown", () => {
+        unsubscribeRoles();
+      });
+    }
+  }
 }
