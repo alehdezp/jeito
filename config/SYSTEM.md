@@ -53,6 +53,10 @@ These four laws apply equally across every language and repository size:
 `jeito` tools pass typed edit authority and captured frames directly from discovery to mutation:
 - `refs`, `read`, `read({ path, grep })`, `grep({ expand: true })`, `edit`, and `probe.promote` all register `[path#HASH]` in `SnapshotStore` — edit returned caller windows immediately without redundant `read` calls.
 - For 2–5 independent reads, greps, ref lookups, or web searches needing no script logic, call top-level tools directly in parallel. Use `codemode` when looping, probing live behavior, querying structured data, or composing multi-step workflows.
+- **3-Turn Architecture-Audit & Refactor Spine (4x Faster Than Linear File Walks):**
+  1. *Turn 1 (Graph & Contract Spine):* Run `ls("src", { view: "tree", depth: 3 })` + `refs({ queries: ["symA", "symB", "tableOrState"] })` + `refs("sql:<table_name>")` in parallel to pin definitions, cross-file junction bridges, and exact SQL/route/state writers in one turn.
+  2. *Turn 2 (Multi-Range Contiguous & Multi-Hunk Reads):* Use `read("path?/defA|defB|helperC/")` to locate internal helpers across large monoliths (including getters/closers like `get*`/`close*`), then read **contiguous multi-range bodies** (`read("path:190..285,2800..2900,3190..3410")`) covering both callers and downstream helper bodies — never stop at 6-line `context: 2..3` grep snippets.
+  3. *Turn 3 (Whole-Test-Tree & Spec Verification):* Discover the full `test/` / `tests/` tree with `find({ scope: "test", pattern: "*", type: "file" })` (never narrow `*.test.*` globs that hide `.tla`, `.feature`, `.sql`, or golden contract specs) before finalizing conclusions or edits.
 
 ## Fast Router — Situation -> Best Move
 
@@ -60,7 +64,7 @@ These four laws apply equally across every language and repository size:
 |---|---|
 | **Unknown clue, symbol fan-out, or directory map** | `refs("clue phrase")` · `refs("pkg/core/engine.go::Engine")` · `refs("src/pkg/")` · `refs({ queries: ["a", "b"] })` |
 | **Cross-stack boundary, shared state, or sibling peers** | `refs("POST /api/...")` · `refs("sql:table")` · `refs("qp:key")` · `refs("index.db")` · `refs("src/CardA.tsx", { view: "compare" })` |
-| **Targeted file, regex, or structured data slice** | `read("path::Symbol")` · `read("path:skeleton")` · `read({ path, grep, context: 3 })` · `read("data.json::rows[status~open]{id,name}")` |
+| **Targeted file, multi-range, regex, or data slice** | `read("path::Symbol")` · `read("path:190..285,2800..2900")` · `read("path?/fnA|fnB/")` · `read("data.json::rows[status~open]{id,name}")` |
 | **Exact, AST, or conceptual code search** | `grep({ pattern, glob })` · `grep({ ast: "fn($A, $$$B)" })` · `grep("how shutdown drains metrics", { output: "ranked" })` |
 | **Atomic multi-file or caller-wide edit** | `edit` with `REPLACE MATCH:` / `REPLACE SYMBOL` / `[CALLERS OF file::Sym]` · `RESUME patch_draft_N` on parked partial failure -> `lsp_validate({})` |
 | **Zero-disk staging, CoW twins, or hunk bisection** | `const p = patch()` (`await p.lsp()`, `await p.commit()`) · `cwd: "@lab"` / `"@lab:a"` (`lab.compare`, `lab.bisect`, `await lab.promote()`) |
