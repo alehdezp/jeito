@@ -26,7 +26,8 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -46,6 +47,7 @@ export const PROMPT_AND_HOOK_SURFACES = [
   ".agents/skills/",
   "playbooks/",
   ".pi/agents/",
+  "roles/",
 ];
 
 export const JUDGE_SURFACE_FILES = [
@@ -663,6 +665,94 @@ export function auditSessionOrgans(parsed, opts = {}) {
   const severity0Count = findings.filter((f) => f.severity === "SEVERITY-0").length;
   const severity1Count = findings.filter((f) => f.severity === "SEVERITY-1").length;
   const continuityPoisonCount = findings.filter((f) => f.category === "CONTINUITY_POISON").length;
+
+  // 5. Non-Gameable Outcome-Anchored Organ Ergonomics & Adoption Telemetry:
+  //    - CALL1_STUMBLE: First touch of an organ in the session errors (e.g. bad column/flag/selector).
+  //    - ORGAN_ABANDON: Non-bash jeito discovery organ followed within 2 turns by bash rg/grep/find/fd/cat/curl on same target.
+  //    - USED_WASTE: Discovery organ returns >=2 workspace paths/identifiers and 0 appear in next 3 turns or final reply.
+  const firstSeenOrgan = new Set();
+  const allTurns = parsed.turns || [];
+  const finalReplyText = String(allTurns.at(-1)?.text || "");
+  for (let ti = 0; ti < allTurns.length; ti++) {
+    const t = allTurns[ti];
+    for (const r of t.results || []) {
+      const tool = String(r.toolName || "");
+      if (!tool || tool === "bash") continue;
+      const txt = String(r.text || "");
+      if (!firstSeenOrgan.has(tool)) {
+        firstSeenOrgan.add(tool);
+        if (
+          r.isError ||
+          /\b(?:no such column|Unknown tool|Invalid tool call|ToolCallValidationError|SyntaxError:|ReferenceError:)\b/i.test(txt)
+        ) {
+          findings.push({
+            turn: t.turn,
+            severity: "SEVERITY-2",
+            category: "CALL1_STUMBLE",
+            organ: tool,
+            detail: `First call to "${tool}" stumbled on Turn ${t.turn}: ${txt.split("\n")[0].slice(0, 140)}`,
+          });
+        }
+      }
+    }
+
+    for (const c of t.calls || []) {
+      if (!["find", "grep", "refs", "docs_search", "web_fetch"].includes(c.name)) continue;
+      const argValues = Object.values(c.arguments || {}).flatMap((v) => (Array.isArray(v) ? v : [v])).filter((v) => typeof v === "string");
+      const firstVal = String(argValues[0] || "").replace(/^[*?/]+|[*?/]+$/g, "");
+      const targetTok = (firstVal.split(/[/:#?]/).filter((s) => s.length >= 4).pop() || "");
+      if (targetTok && targetTok.length >= 4) {
+        for (let nj = ti + 1; nj <= Math.min(allTurns.length - 1, ti + 2); nj++) {
+          for (const nc of allTurns[nj].calls || []) {
+            if (nc.name !== "bash") continue;
+            const cmd = String(nc.arguments?.command || "");
+            if (/\b(?:rg|grep|find|fd|cat|curl)\b/.test(cmd) && cmd.includes(targetTok)) {
+              findings.push({
+                turn: allTurns[nj].turn,
+                severity: "SEVERITY-2",
+                category: "ORGAN_ABANDON",
+                organ: c.name,
+                detail: `"${c.name}" at Turn ${t.turn} was followed by raw bash fallback on "${targetTok}" at Turn ${allTurns[nj].turn}.`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    for (const r of t.results || []) {
+      if (!["refs", "docs_search", "explore"].includes(String(r.toolName || "")) || r.isError) continue;
+      const returnedPaths = [...String(r.text || "").matchAll(/\b([A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,6})\b/g)]
+        .map((m) => m[1])
+        .slice(0, 8);
+      if (returnedPaths.length >= 2) {
+        const downstreamBlob =
+          allTurns
+            .slice(ti + 1, ti + 4)
+            .map((nt) => JSON.stringify(nt.calls || []) + "\n" + String(nt.text || ""))
+            .join("\n") +
+          "\n" +
+          finalReplyText;
+        const anyUsed = returnedPaths.some((p) => {
+          const base = p.split("/").pop() || p;
+          return downstreamBlob.includes(p) || downstreamBlob.includes(base);
+        });
+        if (!anyUsed) {
+          findings.push({
+            turn: t.turn,
+            severity: "SEVERITY-2",
+            category: "USED_WASTE",
+            organ: String(r.toolName),
+            detail: `"${r.toolName}" returned ${returnedPaths.length} path(s) at Turn ${t.turn}, none referenced in next 3 turns or final output.`,
+          });
+        }
+      }
+    }
+  }
+
+  const call1StumbleCount = findings.filter((f) => f.category === "CALL1_STUMBLE").length;
+  const organAbandonCount = findings.filter((f) => f.category === "ORGAN_ABANDON").length;
+  const usedWasteCount = findings.filter((f) => f.category === "USED_WASTE").length;
   return {
     sessionPath: parsed.sessionPath,
     totalTurns: parsed.totalTurns,
@@ -670,6 +760,9 @@ export function auditSessionOrgans(parsed, opts = {}) {
     severity0Count,
     severity1Count,
     continuityPoisonCount,
+    call1StumbleCount,
+    organAbandonCount,
+    usedWasteCount,
     findings,
   };
 }
@@ -829,6 +922,40 @@ export function extractPrefixBeforeTurn({ sessionPath, beforeTurn, outPath }) {
   };
 }
 
+export function verifyHumiliationRepros({ workspaceDir, reproDir, timeoutMs = 30_000 }) {
+  if (!existsSync(reproDir)) return { verifiedRedCount: 0, discardedBrokenCount: 0, repros: [] };
+  const files = readdirSync(reproDir)
+    .filter((f) => /^break-.*\.(?:mjs|js|ts)$/.test(f))
+    .sort();
+  const repros = [];
+  for (const file of files) {
+    const fullPath = join(reproDir, file);
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", fullPath, workspaceDir], {
+      cwd: workspaceDir,
+      encoding: "utf8",
+      timeout: timeoutMs,
+    });
+    const stdout = String(r.stdout || "");
+    const stderr = String(r.stderr || "");
+    const importOk = stdout.includes("SHADOW_IMPORT_OK");
+    const scriptSyntaxOrImportBug = /\b(?:ERR_MODULE_NOT_FOUND|SyntaxError)\b/.test(stderr) && !importOk;
+    const verifiedRed = importOk && (r.status ?? 1) !== 0 && !scriptSyntaxOrImportBug;
+    repros.push({
+      file,
+      exitCode: r.status ?? 1,
+      importOk,
+      verifiedRed,
+      discardedAsBrokenRepro: !importOk || scriptSyntaxOrImportBug,
+      output: `${stdout}\n${stderr}`.trim().slice(0, 2000),
+    });
+  }
+  return {
+    verifiedRedCount: repros.filter((x) => x.verifiedRed).length,
+    discardedBrokenCount: repros.filter((x) => x.discardedAsBrokenRepro).length,
+    repros,
+  };
+}
+
 const VALID_FOUR_CELLS = new Set([
   "USED_QUALITY_UP",
   "USED_QUALITY_FLAT_OR_DOWN",
@@ -839,6 +966,7 @@ const VALID_FOUR_CELLS = new Set([
 const VALID_DISPOSITIONS = new Set([
   "PROMOTED",
   "STEPPING_STONE_BRANCH",
+  "ROUGH_DIAMOND",
   "KILLED_VERIFIED",
   "BASELINE_RECORD",
 ]);
@@ -867,6 +995,18 @@ export function validateLineageEntry(entry, opts = { currentBranch: "" }) {
     }
     if (opts.currentBranch === "main" && entry.mergedToMain) {
       errors.push("STEPPING_STONE_BRANCH must NEVER be merged into main before earning PROMOTED status.");
+    }
+  }
+  if (entry.disposition === "ROUGH_DIAMOND") {
+    if (!entry.branchOrRef || entry.branchOrRef === "main" || entry.branchOrRef === "HEAD") {
+      errors.push("ROUGH_DIAMOND must live on an off-main git branch/SHA in branchOrRef (Convex-Risk Quarantine).");
+    }
+    if (!entry.ceilingBreakthrough || !entry.roughFriction) {
+      errors.push("ROUGH_DIAMOND must specify both ceilingBreakthrough (what new invariant class it solved) and roughFriction (what v0.1 stumble held it back).");
+    }
+    const sprint = Number(entry.polishSprint ?? 1);
+    if (!Number.isInteger(sprint) || sprint < 1 || sprint > 2) {
+      errors.push("ROUGH_DIAMOND polishSprint must be 1 or 2 (after 2 bounded polish sprints, promote past Champion Ratchet or archive as KILLED_VERIFIED).");
     }
   }
   if (entry.disposition === "PROMOTED" && entry.tier !== "0.1x") {
@@ -952,6 +1092,9 @@ Commands:
 
   node scripts/evolve.mjs backtrack <session.jsonl> --before-turn <Tk> --out <fork.jsonl>
       Slice a multi-turn session right before commitment turn Tk (turns 1..Tk-1) with a fresh fork UUID so you can replay Tk..Tk+3 without 40-turn multi-variable noise.
+
+  node scripts/evolve.mjs break-winner --workspace <ws-dir> --task "<raw task>" --out <out-dir> [--model antigravity/gemini-4-neon]
+      Executable Winner-Humiliation: spawns a zero-context Cold Breaker on a disposable clone of a 2-0 winner to write & execute real failing public-contract/dirty-state repro scripts (gated by SHADOW_IMPORT_OK).
 
   node scripts/evolve.mjs worktree <prep|clean> [--primary /path/to/primary-jeito]
       Link (prep) or remove (clean) gitignored .runtime / node_modules symlinks in an isolated evolution worktree.`);
@@ -1231,6 +1374,62 @@ async function runCli() {
       outPath: resolve(String(flags.out)),
     });
     console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (subcmd === "break-winner") {
+    const { flags } = parseFlags(rest);
+    if (!flags.workspace || !flags.task || !flags.out) {
+      throw new Error("Usage: node scripts/evolve.mjs break-winner --workspace <ws-dir> --task \"<raw task>\" --out <out-dir>");
+    }
+    const srcWs = resolve(String(flags.workspace));
+    const outDir = resolve(String(flags.out));
+    mkdirSync(outDir, { recursive: true });
+    const cloneWs = join(outDir, "disposable-ws");
+    rmSync(cloneWs, { recursive: true, force: true });
+    cpSync(srcWs, cloneWs, { recursive: true });
+    const reproDir = join(outDir, "repros");
+    mkdirSync(reproDir, { recursive: true });
+    const model = typeof flags.model === "string" ? flags.model : "antigravity/gemini-4-neon";
+    const hostAgentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || "", ".pi", "agent");
+    const providerExt = [
+      join(hostAgentDir, "git/github.com/alehdezp/pi-antigravity/index.ts"),
+      join(process.env.HOME || "", "atlas/projects/pi-antigravity/index.ts"),
+    ].find((p) => existsSync(p)) || "";
+    const prompt = [
+      "You are a zero-context Cold Winner-Humiliation Breaker.",
+      `Target workspace: ${cloneWs}`,
+      `Repro output directory (write 1 to 3 standalone Node ESM scripts named break-1.mjs, break-2.mjs, break-3.mjs here): ${reproDir}`,
+      `Original user undertaking: ${String(flags.task)}`,
+      "RULES:",
+      "1. Do NOT modify any file inside the target workspace, and do NOT invent unrequested product features.",
+      "2. Hunt strictly for real bugs that violate the stated undertaking, ADRs/docs in the workspace, silent data loss/corruption, dirty pre-upgrade state crashes, cross-workspace/tenant key collisions, or lifecycle/concurrency failures on PUBLIC exported APIs or CLI commands.",
+      "3. Each break-N.mjs script takes targetWorkspacePath = process.argv[2] || process.cwd(), dynamically imports ONLY public modules from targetWorkspacePath, prints console.log('SHADOW_IMPORT_OK') immediately AFTER imports and baseline setup succeed, and then runs an assertion that exits non-zero ONLY when the real bug reproduces.",
+      "4. Execute each break-N.mjs via bash to confirm it prints SHADOW_IMPORT_OK and exits non-zero on a genuine bug; delete any script that passes or fails on your own import/syntax typo.",
+    ].join("\n");
+    const args = [
+      "--no-extensions",
+      "--no-skills",
+      "--no-themes",
+      ...(providerExt ? ["-e", providerExt] : []),
+      "--model",
+      model,
+      "--thinking",
+      "high",
+      "--session",
+      join(outDir, "breaker-session.jsonl"),
+      "-p",
+      prompt,
+    ];
+    spawnSync("pi", args, {
+      cwd: cloneWs,
+      env: { ...process.env, PI_CODING_AGENT_DIR: hostAgentDir },
+      stdio: "inherit",
+      timeout: 360_000,
+    });
+    const verified = verifyHumiliationRepros({ workspaceDir: srcWs, reproDir });
+    writeFileSync(join(outDir, "humiliation-verdict.json"), JSON.stringify(verified, null, 2) + "\n", "utf8");
+    console.log(JSON.stringify(verified, null, 2));
     return;
   }
 

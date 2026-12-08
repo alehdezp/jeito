@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,7 @@ import {
   validateLineageEntry,
   evaluateRealityInvariants,
   extractPrefixBeforeTurn,
+  verifyHumiliationRepros,
 } from "../scripts/evolve.mjs";
 import {
   buildCeilingJudgePrompt,
@@ -399,6 +400,98 @@ test("7. evaluateRealityInvariants blocks MEDIOCRE_WIN and extractPrefixBeforeTu
     const forkText = readFileSync(forkPath, "utf8");
     assert.match(forkText, /Turn 1 ok/);
     assert.equal(forkText.includes("Turn 2 wrong lock-in"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("8. Convex-Risk Engine: ROUGH_DIAMOND quarantine, CALL1_STUMBLE / ORGAN_ABANDON / USED_WASTE telemetry, and SHADOW_IMPORT_OK humiliation gate", () => {
+  const dir = makeTempDir("evolve-v4-");
+  try {
+    // ROUGH_DIAMOND validation
+    assert.equal(
+      validateLineageEntry({
+        id: "EXP-MOON",
+        baseCommit: "03236cc",
+        hypothesis: "Mind-World Co-Branching",
+        disposition: "ROUGH_DIAMOND",
+        branchOrRef: "main",
+        ceilingBreakthrough: "Solved dirty DB",
+        roughFriction: "Call-1 timeout",
+        polishSprint: 1,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateLineageEntry({
+        id: "EXP-MOON",
+        baseCommit: "03236cc",
+        hypothesis: "Mind-World Co-Branching",
+        disposition: "ROUGH_DIAMOND",
+        branchOrRef: "feat/moonshot-v1",
+        ceilingBreakthrough: "Solved dirty DB",
+        roughFriction: "Call-1 schema stumble",
+        polishSprint: 2,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateLineageEntry({
+        id: "EXP-MOON-EXPIRED",
+        baseCommit: "03236cc",
+        hypothesis: "Expired sprint 3",
+        disposition: "ROUGH_DIAMOND",
+        branchOrRef: "feat/moonshot-v1",
+        ceilingBreakthrough: "Solved dirty DB",
+        roughFriction: "Still broken",
+        polishSprint: 3,
+      }).ok,
+      false,
+    );
+
+    // CALL1_STUMBLE + ORGAN_ABANDON + USED_WASTE
+    const sess = join(dir, "stumble.jsonl");
+    writeFileSync(
+      sess,
+      [
+        JSON.stringify({ message: { role: "user", content: "Check incident" } }),
+        JSON.stringify({
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "t1", name: "codemode", arguments: { code: "dump.sql('SELECT kind FROM t')" } },
+              { type: "toolCall", id: "t2", name: "find", arguments: { pattern: "FOUNDER-VISION" } },
+              { type: "toolCall", id: "t3", name: "refs", arguments: { target: "src/unused.ts" } },
+            ],
+          },
+        }),
+        JSON.stringify({ message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", isError: true, content: "Error: no such column: kind" } }),
+        JSON.stringify({ message: { role: "toolResult", toolCallId: "t2", toolName: "find", content: "0 matches" } }),
+        JSON.stringify({ message: { role: "toolResult", toolCallId: "t3", toolName: "refs", content: "src/alpha/one.ts:10\nsrc/beta/two.ts:20" } }),
+        JSON.stringify({
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "t4", name: "bash", arguments: { command: "fd FOUNDER-VISION ." } }],
+          },
+        }),
+        JSON.stringify({ message: { role: "toolResult", toolCallId: "t4", toolName: "bash", content: "docs/FOUNDER-VISION.md" } }),
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Found docs/FOUNDER-VISION.md." }] } }),
+      ].join("\n") + "\n",
+    );
+    const audit = auditSessionOrgans(parseSessionTranscript(sess));
+    assert.equal(audit.call1StumbleCount, 1);
+    assert.equal(audit.organAbandonCount, 1);
+    assert.equal(audit.usedWasteCount, 1);
+
+    // SHADOW_IMPORT_OK gate rejects broken syntax/import repros and counts only genuine assertion failures
+    const reproDir = join(dir, "repros");
+    mkdirSync(reproDir, { recursive: true });
+    writeFileSync(join(reproDir, "break-1.mjs"), "import './nonexistent-private.mjs';\n", "utf8");
+    writeFileSync(join(reproDir, "break-2.mjs"), "console.log('SHADOW_IMPORT_OK');\nprocess.exit(1);\n", "utf8");
+    writeFileSync(join(reproDir, "break-3.mjs"), "console.log('SHADOW_IMPORT_OK');\nprocess.exit(0);\n", "utf8");
+    const hum = verifyHumiliationRepros({ workspaceDir: dir, reproDir });
+    assert.equal(hum.verifiedRedCount, 1);
+    assert.equal(hum.discardedBrokenCount, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
