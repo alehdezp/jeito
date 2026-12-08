@@ -18,6 +18,8 @@ Read and follow this protocol before changing any tool contract, ranking/retriev
 
 **Living Research & Anti-Drift Memory:** Read [`docs/evolution/ATLAS.md`](evolution/ATLAS.md) alongside this protocol — and re-anchor against it before and after every `compress` fold so idea provenance, user taste corrections, and *why alternatives were rejected* are never lost to summary drift.
 
+**Fresh-Session Orientation (Read Before Any Source Code):** If you are starting a fresh session to audit, recover regressions, or evolve `jeito`, read [`docs/FRESH-SESSION-START-HERE.md`](FRESH-SESSION-START-HERE.md) top-to-bottom first for the complete zero-code whole-system architecture map, historical commit landmarks, and prior-session failure post-mortem.
+
 ---
 
 ## 0. Hard Law: What NEVER Counts as Progress (`5% -> 100%` Operational Mastery Over Pass Badges)

@@ -20,6 +20,7 @@ Use the document that owns the question. Historical ADRs explain prior decisions
 
 | Question | Owner |
 |---|---|
+| Starting a fresh session to challenge, debug, or evolve `jeito` as a whole system (before reading any code)? | [`FRESH-SESSION-START-HERE.md`](FRESH-SESSION-START-HERE.md) |
 | How do I explain an extension in its README and choose its visuals? | [`extension-readme-writing.md`](extension-readme-writing.md) |
 | What is jeito and which extension should I open? | [`README.md`](../README.md) |
 | How do I install the suite or one extension from Git/a checkout? | [`getting-started.md`](getting-started.md) |

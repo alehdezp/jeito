@@ -12,6 +12,8 @@ related: [../behavioral-contract/README.md, ../behavioral-contract/evaluation-pr
 
 # Overnight Evaluation & System-UX Dossier (2026-12-07 → 2026-12-08)
 
+> **IMPORTANT AUDIT NOTICE (READ [`../FRESH-SESSION-START-HERE.md`](../FRESH-SESSION-START-HERE.md) FIRST):** Only the raw run artifacts and blind-judge outcomes below are empirical observations. **Do NOT treat the causal diagnoses in this document (such as "Premature Epistemic Satisfaction", "Narrow-Slice Stopping Syndrome", or claims that cutting `SYSTEM.md` `66.8 → 20.2 KB` was zero-nerf) as established truth.** Multiple variables changed simultaneously across recent commits without controlled isolation against earlier baselines; challenge and re-verify every causal hypothesis from raw turn-by-turn transcripts.
+
 > **Safety & Host State:** Live `~/.pi/agent/` was **NOT modified**, `origin/main` was **NOT pushed**, your 5 unstaged `jeito-project-map` files in `~/atlas/projects/jeito` stayed **100% untouched**, and `mini-lan` stayed completely healthy (`17 GiB` used on `/` unchanged, `61 GiB` free on `/Volumes/ex_ssd`, `lowpowermode 1`, all 22 pre-existing OrbStack containers untouched, `0` leftover benchmark containers). Local `main` is at **`e2a8eb2`** (`+1` commit for this dossier).
 
 ---
